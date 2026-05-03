@@ -1,0 +1,9 @@
+compiler2025-main/
+Test_Cases/
+target/
+.codex
+.toolchains/
+temp_result/
+srcipts/
+docs/
+arch_middle_and_backend/

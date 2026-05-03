@@ -1,0 +1,74 @@
+use starlight_compiler::{CompileOptions, compile_to_asm};
+
+#[test]
+fn emits_minimal_main() {
+    let source = "int main(){ return 0; }";
+    let asm = match compile_to_asm(source, CompileOptions::default()) {
+        Ok(asm) => asm,
+        Err(err) => panic!("{err}"),
+    };
+    assert!(asm.contains(".globl main"));
+    assert!(asm.contains("li t0, 0"));
+    assert!(asm.contains("mv a0, t0"));
+}
+
+#[test]
+fn emits_control_flow_and_calls() {
+    let source = r#"
+        int inc(int x) { return x + 1; }
+        int main() {
+            int i = 0;
+            int acc = 0;
+            while (i < 4) {
+                acc = acc + inc(i);
+                i = i + 1;
+            }
+            putint(acc);
+            return acc;
+        }
+    "#;
+    let asm = match compile_to_asm(source, CompileOptions { optimize: true }) {
+        Ok(asm) => asm,
+        Err(err) => panic!("{err}"),
+    };
+    assert!(asm.contains("call inc"));
+    assert!(asm.contains("call putint"));
+    assert!(asm.contains("while_head"));
+}
+
+#[test]
+fn emits_shape_aware_array_initializers() {
+    let source = r#"
+        int main() {
+            int a[4][2] = {1, 2, {3}, {5}, 7, 8};
+            return a[2][1];
+        }
+    "#;
+    let asm = match compile_to_asm(source, CompileOptions::default()) {
+        Ok(asm) => asm,
+        Err(err) => panic!("{err}"),
+    };
+    assert!(asm.contains("zero_init"));
+    assert!(asm.contains("li t0, 5"));
+    assert!(asm.contains("li t0, 7"));
+}
+
+#[test]
+fn emits_float_operations_and_calls() {
+    let source = r#"
+        float add(float a, float b) { return a + b; }
+        int main() {
+            float x = add(1.5, 2);
+            putfloat(x);
+            return x;
+        }
+    "#;
+    let asm = match compile_to_asm(source, CompileOptions::default()) {
+        Ok(asm) => asm,
+        Err(err) => panic!("{err}"),
+    };
+    assert!(asm.contains("fadd.s"));
+    assert!(asm.contains("call add"));
+    assert!(asm.contains("call putfloat"));
+    assert!(asm.contains("fcvt.w.s"));
+}
