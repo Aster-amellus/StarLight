@@ -13,14 +13,17 @@ workdir="${2:-/tmp/starlight-riscv-case}"
 mkdir -p "$workdir"
 
 base="$(basename "$case_path" .sy)"
+hir="$workdir/$base.hir"
 asm="$workdir/$base.s"
 elf="$workdir/$base.elf"
 stdout_file="$workdir/$base.stdout"
 stderr_file="$workdir/$base.stderr"
 
 if [[ -n "${COMPILER_BIN:-}" ]]; then
+  "$COMPILER_BIN" "$case_path" --emit-hir -o "$hir"
   "$COMPILER_BIN" "$case_path" -S -o "$asm"
 else
+  cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -- "$case_path" --emit-hir -o "$hir"
   cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -- "$case_path" -S -o "$asm"
 fi
 
