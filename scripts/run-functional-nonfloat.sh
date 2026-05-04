@@ -18,7 +18,7 @@ source "$ROOT/scripts/riscv-env.sh"
 
 {
   printf 'compiler=%s\n' "${COMPILER_BIN:-cargo run}"
-  printf 'backend=%s\n' "${STARLIGHT_BACKEND:-ast}"
+  printf 'backend=mir\n'
   "$RISCV_GCC" --version | sed -n '1p'
   "$QEMU_RISCV64" --version | sed -n '1p'
   printf 'sysroot=%s\n' "$RISCV_SYSROOT"

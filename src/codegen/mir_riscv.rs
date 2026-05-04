@@ -756,12 +756,9 @@ impl MirRiscvCodegen {
         cx: &FunctionContext,
     ) -> Result<bool, CompileError> {
         match place {
-            Place::Local(local) => Ok(function
-                .locals
-                .get(*local)
-                .is_some_and(|local| {
-                    local.object.is_some() && !matches!(local.ty, MirType::Pointer { .. })
-                })),
+            Place::Local(local) => Ok(function.locals.get(*local).is_some_and(|local| {
+                local.object.is_some() && !matches!(local.ty, MirType::Pointer { .. })
+            })),
             Place::Global(symbol) => Ok(function.symbol != *symbol),
             Place::Deref(_) | Place::Index { .. } => {
                 let _ = cx;

@@ -33,7 +33,8 @@ fn emits_control_flow_and_calls() {
     };
     assert!(asm.contains("call inc"));
     assert!(asm.contains("call putint"));
-    assert!(asm.contains("while_head"));
+    assert!(asm.contains(".L_main_bb"));
+    assert!(asm.contains("beqz"));
 }
 
 #[test]
@@ -48,7 +49,7 @@ fn emits_shape_aware_array_initializers() {
         Ok(asm) => asm,
         Err(err) => panic!("{err}"),
     };
-    assert!(asm.contains("zero_init"));
+    assert!(asm.contains("sw zero"));
     assert!(asm.contains("li t0, 5"));
     assert!(asm.contains("li t0, 7"));
 }

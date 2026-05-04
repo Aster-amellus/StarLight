@@ -8,7 +8,6 @@ pub mod hir;
 pub mod mir;
 
 use codegen::mir_riscv::MirRiscvCodegen;
-use codegen::riscv::RiscvCodegen;
 use error::CompileError;
 use frontend::parser::Parser;
 
@@ -18,9 +17,7 @@ pub struct CompileOptions {
 }
 
 pub fn compile_to_asm(source: &str, options: CompileOptions) -> Result<String, CompileError> {
-    let mut parser = Parser::new(source)?;
-    let program = parser.parse_program()?;
-    RiscvCodegen::new(options).emit_program(&program)
+    compile_to_asm_via_mir(source, options)
 }
 
 pub fn compile_to_asm_via_mir(

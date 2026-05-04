@@ -20,9 +20,6 @@ elf="$workdir/$base.elf"
 stdout_file="$workdir/$base.stdout"
 stderr_file="$workdir/$base.stderr"
 asm_mode=("-S")
-if [[ "${STARLIGHT_BACKEND:-ast}" == "mir" ]]; then
-  asm_mode=("--emit-mir-asm")
-fi
 
 if [[ -n "${COMPILER_BIN:-}" ]]; then
   "$COMPILER_BIN" "$case_path" --emit-hir -o "$hir"
