@@ -7,6 +7,7 @@ pub mod hir;
 #[path = "mir/lib.rs"]
 pub mod mir;
 
+use codegen::mir_riscv::MirRiscvCodegen;
 use codegen::riscv::RiscvCodegen;
 use error::CompileError;
 use frontend::parser::Parser;
@@ -20,6 +21,14 @@ pub fn compile_to_asm(source: &str, options: CompileOptions) -> Result<String, C
     let mut parser = Parser::new(source)?;
     let program = parser.parse_program()?;
     RiscvCodegen::new(options).emit_program(&program)
+}
+
+pub fn compile_to_asm_via_mir(
+    source: &str,
+    options: CompileOptions,
+) -> Result<String, CompileError> {
+    let program = build_mir(source)?;
+    MirRiscvCodegen::new(options).emit_program(&program)
 }
 
 pub fn build_typed_hir(source: &str) -> Result<hir::HirProgram, CompileError> {
