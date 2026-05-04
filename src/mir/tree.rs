@@ -1,0 +1,223 @@
+use crate::collection::{Arena, Id};
+use crate::hir::symbol::{FunctionSig, SymbolId, SymbolTable};
+use crate::hir::tree::GlobalInit;
+use crate::hir::types::{ConstValue, HirType, ScalarType, ValueType, product_or_one};
+
+pub type LocalId = Id<LocalDecl>;
+pub type BasicBlockId = Id<BasicBlock>;
+
+#[derive(Debug, Clone)]
+pub struct MirProgram {
+    pub symbols: SymbolTable,
+    pub globals: Vec<MirGlobal>,
+    pub functions: Vec<MirFunction>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MirGlobal {
+    pub symbol: SymbolId,
+    pub ty: MirType,
+    pub object: Option<MirObjectType>,
+    pub init: GlobalInit,
+}
+
+#[derive(Debug, Clone)]
+pub struct MirFunction {
+    pub symbol: SymbolId,
+    pub sig: FunctionSig,
+    pub locals: Arena<LocalDecl>,
+    pub blocks: Arena<BasicBlock>,
+    pub entry: BasicBlockId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MirType {
+    Void,
+    I32,
+    F32,
+    Pointer { pointee: ScalarType },
+}
+
+impl MirType {
+    pub fn from_hir(ty: HirType) -> Self {
+        match ty {
+            HirType::Void => Self::Void,
+            HirType::I32 => Self::I32,
+            HirType::F32 => Self::F32,
+            HirType::Pointer { pointee } => Self::Pointer { pointee },
+        }
+    }
+
+    pub fn from_value(ty: ValueType) -> Self {
+        match ty {
+            ValueType::Void => Self::Void,
+            ValueType::Scalar(ScalarType::I32) => Self::I32,
+            ValueType::Scalar(ScalarType::F32) => Self::F32,
+            ValueType::Pointer { pointee } => Self::Pointer { pointee },
+        }
+    }
+
+    pub fn scalar(self) -> Option<ScalarType> {
+        match self {
+            Self::I32 => Some(ScalarType::I32),
+            Self::F32 => Some(ScalarType::F32),
+            Self::Void | Self::Pointer { .. } => None,
+        }
+    }
+
+    pub fn name(self) -> String {
+        match self {
+            Self::Void => "void".to_string(),
+            Self::I32 => "i32".to_string(),
+            Self::F32 => "f32".to_string(),
+            Self::Pointer { pointee } => format!("*{}", pointee.name()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirObjectType {
+    pub element: ScalarType,
+    pub dims: Vec<usize>,
+}
+
+impl MirObjectType {
+    pub fn element_count(&self) -> usize {
+        product_or_one(&self.dims)
+    }
+
+    pub fn display(&self) -> String {
+        let dims = self
+            .dims
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join("][");
+        format!("[{}; {dims}]", self.element.name())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalKind {
+    Param,
+    Source,
+    Temp,
+    ReturnSlot,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalDecl {
+    pub name: Option<String>,
+    pub ty: MirType,
+    pub object: Option<MirObjectType>,
+    pub kind: LocalKind,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BasicBlock {
+    pub statements: Vec<Statement>,
+    pub terminator: Terminator,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Place {
+    Local(LocalId),
+    Global(SymbolId),
+    Deref(LocalId),
+    Index {
+        base: Box<Place>,
+        index: Operand,
+        stride: usize,
+        element: ScalarType,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Operand {
+    Const(ConstValue),
+    Copy(Box<Place>),
+    Move(Box<Place>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Rvalue {
+    Use(Operand),
+    Unary {
+        op: MirUnaryOp,
+        arg: Operand,
+        ty: ScalarType,
+    },
+    Binary {
+        op: MirBinaryOp,
+        lhs: Operand,
+        rhs: Operand,
+        ty: ScalarType,
+    },
+    Cast {
+        arg: Operand,
+        from: ScalarType,
+        to: ScalarType,
+    },
+    AddressOf(Place),
+    Load(Place),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirUnaryOp {
+    Pos,
+    Neg,
+    Not,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirBinaryOp {
+    Or,
+    And,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Statement {
+    Assign {
+        place: Place,
+        rvalue: Rvalue,
+    },
+    Store {
+        address: Operand,
+        value: Operand,
+        ty: ScalarType,
+    },
+    ZeroInit {
+        place: Place,
+        elements: usize,
+        element: ScalarType,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Terminator {
+    Goto(BasicBlockId),
+    SwitchBool {
+        discr: Operand,
+        false_target: BasicBlockId,
+        true_target: BasicBlockId,
+    },
+    Call {
+        callee: SymbolId,
+        args: Vec<Operand>,
+        destination: Option<Place>,
+        target: BasicBlockId,
+    },
+    Return(Option<Operand>),
+    Unreachable,
+}

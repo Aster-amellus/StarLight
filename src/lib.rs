@@ -4,6 +4,8 @@ pub mod error;
 pub mod frontend;
 #[path = "hir/lib.rs"]
 pub mod hir;
+#[path = "mir/lib.rs"]
+pub mod mir;
 
 use codegen::riscv::RiscvCodegen;
 use error::CompileError;
@@ -29,4 +31,14 @@ pub fn build_typed_hir(source: &str) -> Result<hir::HirProgram, CompileError> {
 pub fn compile_to_hir_dump(source: &str) -> Result<String, CompileError> {
     let program = build_typed_hir(source)?;
     Ok(hir::dump_hir(&program))
+}
+
+pub fn build_mir(source: &str) -> Result<mir::MirProgram, CompileError> {
+    let program = build_typed_hir(source)?;
+    mir::build_mir(&program)
+}
+
+pub fn compile_to_mir_dump(source: &str) -> Result<String, CompileError> {
+    let program = build_mir(source)?;
+    Ok(mir::dump_mir(&program))
 }

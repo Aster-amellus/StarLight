@@ -47,6 +47,7 @@ impl<T> fmt::Debug for Id<T> {
     }
 }
 
+#[derive(Debug, Clone)]
 pub struct Arena<T> {
     items: Vec<T>,
 }

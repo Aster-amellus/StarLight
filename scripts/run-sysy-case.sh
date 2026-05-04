@@ -14,6 +14,7 @@ mkdir -p "$workdir"
 
 base="$(basename "$case_path" .sy)"
 hir="$workdir/$base.hir"
+mir="$workdir/$base.mir"
 asm="$workdir/$base.s"
 elf="$workdir/$base.elf"
 stdout_file="$workdir/$base.stdout"
@@ -21,9 +22,11 @@ stderr_file="$workdir/$base.stderr"
 
 if [[ -n "${COMPILER_BIN:-}" ]]; then
   "$COMPILER_BIN" "$case_path" --emit-hir -o "$hir"
+  "$COMPILER_BIN" "$case_path" --emit-mir -o "$mir"
   "$COMPILER_BIN" "$case_path" -S -o "$asm"
 else
   cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -- "$case_path" --emit-hir -o "$hir"
+  cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -- "$case_path" --emit-mir -o "$mir"
   cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -- "$case_path" -S -o "$asm"
 fi
 

@@ -3,7 +3,9 @@ use std::fs;
 use std::process::ExitCode;
 use std::thread;
 
-use starlight_compiler::{CompileOptions, compile_to_asm, compile_to_hir_dump};
+use starlight_compiler::{
+    CompileOptions, compile_to_asm, compile_to_hir_dump, compile_to_mir_dump,
+};
 
 #[derive(Debug)]
 struct Cli {
@@ -17,6 +19,7 @@ struct Cli {
 enum OutputMode {
     Assembly,
     Hir,
+    Mir,
 }
 
 fn main() -> ExitCode {
@@ -54,10 +57,10 @@ fn run() -> Result<(), String> {
             },
         ),
         OutputMode::Hir => compile_to_hir_dump(&source),
+        OutputMode::Mir => compile_to_mir_dump(&source),
     }
     .map_err(|err| err.to_string())?;
-    fs::write(&cli.output, output)
-        .map_err(|err| format!("failed to write '{}': {err}", cli.output))
+    fs::write(&cli.output, output).map_err(|err| format!("failed to write '{}': {err}", cli.output))
 }
 
 fn parse_cli(args: Vec<String>) -> Result<Cli, String> {
@@ -75,6 +78,10 @@ fn parse_cli(args: Vec<String>) -> Result<Cli, String> {
             }
             "--emit-hir" => {
                 set_output_mode(&mut mode, OutputMode::Hir)?;
+                i += 1;
+            }
+            "--emit-mir" => {
+                set_output_mode(&mut mode, OutputMode::Mir)?;
                 i += 1;
             }
             "-O1" => {
@@ -104,14 +111,15 @@ fn parse_cli(args: Vec<String>) -> Result<Cli, String> {
         input: input.ok_or_else(|| "missing input file".to_string())?,
         output: output.ok_or_else(|| "missing output path; pass -o <file>".to_string())?,
         optimize,
-        mode: mode.ok_or_else(|| "missing output mode; pass -S or --emit-hir".to_string())?,
+        mode: mode
+            .ok_or_else(|| "missing output mode; pass -S, --emit-hir, or --emit-mir".to_string())?,
     })
 }
 
 fn set_output_mode(mode: &mut Option<OutputMode>, new_mode: OutputMode) -> Result<(), String> {
     if let Some(old_mode) = mode {
         if *old_mode != new_mode {
-            return Err("-S and --emit-hir are mutually exclusive".to_string());
+            return Err("-S, --emit-hir, and --emit-mir are mutually exclusive".to_string());
         }
     } else {
         *mode = Some(new_mode);
@@ -149,6 +157,18 @@ mod tests {
         assert_eq!(cli.output, "testcase.hir");
         assert!(!cli.optimize);
         assert_eq!(cli.mode, OutputMode::Hir);
+    }
+
+    #[test]
+    fn parses_mir_mode() {
+        let cli = match parse_cli(args(&["testcase.sy", "--emit-mir", "-o", "testcase.mir"])) {
+            Ok(cli) => cli,
+            Err(err) => panic!("{err}"),
+        };
+        assert_eq!(cli.input, "testcase.sy");
+        assert_eq!(cli.output, "testcase.mir");
+        assert!(!cli.optimize);
+        assert_eq!(cli.mode, OutputMode::Mir);
     }
 
     #[test]

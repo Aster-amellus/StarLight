@@ -57,7 +57,7 @@ pub struct Symbol {
     pub signature: Option<FunctionSig>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct SymbolTable {
     symbols: Arena<Symbol>,
 }
