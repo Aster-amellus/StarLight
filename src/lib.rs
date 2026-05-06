@@ -24,7 +24,10 @@ pub fn compile_to_asm_via_mir(
     source: &str,
     options: CompileOptions,
 ) -> Result<String, CompileError> {
-    let program = build_mir(source)?;
+    let mut program = build_mir(source)?;
+    if options.optimize {
+        mir::run_o1_passes(&mut program)?;
+    }
     MirRiscvCodegen::new(options).emit_program(&program)
 }
 
