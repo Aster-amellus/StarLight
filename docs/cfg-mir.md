@@ -1,48 +1,46 @@
-# CFG MIR Design
+# CFG MIR 设计
 
-CFG MIR is StarLight's first explicit control-flow graph IR. It can be built
-and dumped for inspection, and the default `-S` assembly path lowers through
-MIR before RV64GC code generation.
+CFG MIR 是 StarLight 的第一个显式控制流图 IR。它可以被构建并转储以供检查，
+默认的 `-S` 汇编路径在 RV64GC 代码生成之前通过 MIR 降级。
 
-The intended pipeline is:
+预期的流水线是：
 
 ```text
 source -> AST -> typed HIR -> CFG MIR -> RISC-V lowering
 ```
 
-## Goals
+## 目标
 
-MIR exists to make control flow, evaluation order, temporaries, and memory
-writes explicit before target lowering.
+MIR 的存在是为了在目标降级之前将控制流、求值顺序、临时变量和
+内存写入显式化。
 
-CFG MIR owns:
+CFG MIR 拥有：
 
-- basic block construction;
-- explicit branch edges for `if`, `while`, `break`, and `continue`;
-- short-circuit lowering for `&&` and `||`;
-- expression flattening into typed locals and operands;
-- call evaluation order and return destinations;
-- local variable and temporary declarations;
-- local aggregate zero-fill and explicit stores;
-- the stable text format consumed by tests and review.
+- 基本块构建；
+- `if`、`while`、`break` 和 `continue` 的显式分支边；
+- `&&` 和 `||` 的短路降级；
+- 将表达式展平为带类型的局部变量和操作数；
+- 调用求值顺序和返回目标；
+- 局部变量和临时变量声明；
+- 局部聚合零填充和显式存储；
+- 用于测试和审查的稳定文本格式。
 
-CFG MIR must not own:
+CFG MIR 不得拥有：
 
-- source name resolution;
-- expression type inference;
-- implicit cast insertion;
-- array shape normalization;
-- RISC-V ABI register assignment;
-- stack frame layout;
-- instruction selection;
-- register allocation.
+- 源码名称解析；
+- 表达式类型推断；
+- 隐式转换插入；
+- 数组形状规范化；
+- RISC-V ABI 寄存器分配；
+- 栈帧布局；
+- 指令选择；
+- 寄存器分配。
 
-Those first four belong to HIR. The target-specific decisions belong to the
-RISC-V backend.
+前四项属于 HIR。目标特定决策属于 RISC-V 后端。
 
-## Module Layout
+## 模块布局
 
-MIR is one logical module under the existing single Cargo package:
+MIR 是现有单一 Cargo package 下的一个逻辑模块：
 
 ```text
 src/
@@ -54,12 +52,12 @@ src/
     tree.rs
 ```
 
-This mirrors the current HIR module style and avoids `mod.rs`. The root library
-exposes it through `#[path = "mir/lib.rs"] pub mod mir;`.
+这与当前 HIR 模块风格一致，且避免使用 `mod.rs`。根库通过
+`#[path = "mir/lib.rs"] pub mod mir;` 暴露它。
 
-## Type Model
+## 类型模型
 
-MIR reuses HIR's canonical target-independent type model:
+MIR 复用 HIR 的规范化、目标无关类型模型：
 
 ```rust
 pub enum ScalarType {
@@ -75,25 +73,24 @@ pub enum MirType {
 }
 ```
 
-Arrays are not first-class MIR values. Array objects appear as local or global
-allocations with element type and dimensions in declaration metadata. Places
-and address operands describe indexing.
+数组不是一等 MIR 值。数组对象以局部或全局分配的形式出现，
+在声明元数据中带有元素类型和维度。位置和地址操作数描述索引。
 
-## IDs
+## ID
 
-MIR should use typed IDs from `src/collection.rs`:
+MIR 应使用 `src/collection.rs` 中的类型化 ID：
 
 ```rust
 pub type LocalId = Id<LocalDecl>;
 pub type BasicBlockId = Id<BasicBlock>;
 ```
 
-IDs are stable within one function. Dump output should print locals as `%0`,
-`%1`, and blocks as `bb0`, `bb1` in allocation order.
+ID 在一个函数内是稳定的。转储输出应按分配顺序将局部变量输出为
+`%0`、`%1`，将基本块输出为 `bb0`、`bb1`。
 
-## Program And Functions
+## Program 和 Function
 
-MIR keeps globals separate from function bodies:
+MIR 将全局变量与函数体分离：
 
 ```rust
 pub struct MirProgram {
@@ -117,14 +114,12 @@ pub struct MirFunction {
 }
 ```
 
-Function signatures can reuse HIR `FunctionSig`. MIR lowering must not mutate
-the HIR symbol table; it should copy or reference the symbol information it
-needs.
+函数签名可复用 HIR 的 `FunctionSig`。MIR 降级不得修改 HIR 符号表；
+它应复制或引用所需的符号信息。
 
-## Locals
+## 局部变量
 
-Every parameter, source local, compiler temporary, and optional return slot is a
-local:
+每个参数、源码局部变量、编译器临时变量和可选的返回槽都是局部变量：
 
 ```rust
 pub enum LocalKind {
@@ -147,13 +142,12 @@ pub struct MirObjectType {
 }
 ```
 
-Scalar locals have `object = None`. Array locals have pointer-like addressable
-storage represented through `object = Some(...)`; their value type is not copied
-as a scalar.
+标量局部变量 `object = None`。数组局部变量通过 `object = Some(...)`
+表示为类指针的可寻址存储；它们的值类型不作为标量复制。
 
-## Places
+## Place
 
-MIR places describe readable or writable storage:
+MIR Place 描述可读或可写的存储位置：
 
 ```rust
 pub enum Place {
@@ -169,17 +163,17 @@ pub enum Place {
 }
 ```
 
-Rules:
+规则：
 
-- `Place::Local` may refer to a scalar, pointer, or aggregate object;
-- `Place::Global` is addressable storage for global objects;
-- `Place::Deref` uses a pointer-typed local as memory;
-- `Index` is row-major and carries a compile-time stride in elements;
-- address computation is target-independent at MIR level.
+- `Place::Local` 可引用标量、指针或聚合对象；
+- `Place::Global` 是全局对象的可寻址存储；
+- `Place::Deref` 将指针类型局部变量用作内存；
+- `Index` 按行优先排列，携带编译时跨步（以元素计）；
+- 地址计算在 MIR 层面是目标无关的。
 
-## Operands And Rvalues
+## Operand 和 Rvalue
 
-Operands are already evaluated values:
+Operand 是已求值的值：
 
 ```rust
 pub enum Operand {
@@ -189,7 +183,7 @@ pub enum Operand {
 }
 ```
 
-Rvalues compute a value or address:
+Rvalue 计算值或地址：
 
 ```rust
 pub enum Rvalue {
@@ -213,12 +207,12 @@ pub enum Rvalue {
 }
 ```
 
-Operators should be typed by their operands and destination. Ambiguous dump
-names must carry suffixes such as `add.i32`, `add.f32`, and `cast.i32.f32`.
+运算符应按其操作数和目标带类型标记。歧义转储名称必须带后缀，
+例如 `add.i32`、`add.f32` 和 `cast.i32.f32`。
 
-## Statements
+## Statement
 
-Statements have no control-flow edge:
+语句没有控制流边：
 
 ```rust
 pub enum Statement {
@@ -239,14 +233,13 @@ pub enum Statement {
 }
 ```
 
-Use `Assign` for locals and direct places when the destination is known. Use
-`Store` when lowering through computed addresses is clearer for the backend.
-The first MIR implementation can keep both forms and simplify once RISC-V
-lowering exposes the cleaner boundary.
+当目标已知时，对局部变量和直接位置使用 `Assign`。当通过计算地址降级
+对后端更清晰时使用 `Store`。首个 MIR 实现可保留两种形式，
+待 RISC-V 降级暴露更清晰的边界后再简化。
 
-## Terminators
+## Terminator
 
-Every basic block ends with exactly one terminator:
+每个基本块恰好以一个终结指令结束：
 
 ```rust
 pub struct BasicBlock {
@@ -272,16 +265,15 @@ pub enum Terminator {
 }
 ```
 
-Function calls are terminators so the backend sees the full ABI boundary and
-the successor block in one node.
+函数调用是终结指令，以便后端在一个节点中看到完整的 ABI 边界
+和后续基本块。
 
-`SwitchBool` branches on SysY truth values. HIR does not lower `f32` conditions
-as integer casts; MIR lowering must create compare-against-zero operands before
-using `SwitchBool`.
+`SwitchBool` 按 SysY 真值分支。HIR 不将 `f32` 条件作为整型转换降级；
+MIR 降级必须在使用 `SwitchBool` 之前创建与零比较的操作数。
 
-## Builder Interface
+## Builder 接口
 
-The lowering API should be explicit:
+降级 API 应是显式的：
 
 ```rust
 pub struct MirBuilder;
@@ -296,7 +288,7 @@ pub trait LowerHirToMir {
 }
 ```
 
-Dumping should be a separate interface:
+转储应是独立的接口：
 
 ```rust
 pub trait MirDump {
@@ -306,7 +298,7 @@ pub trait MirDump {
 pub fn dump_mir(program: &MirProgram) -> String;
 ```
 
-Simple MIR passes can share a later trait:
+简单的 MIR 遍可共享后续的 trait：
 
 ```rust
 pub trait MirPass {
@@ -315,76 +307,70 @@ pub trait MirPass {
 }
 ```
 
-Do not add pass infrastructure until at least one real MIR pass exists. The
-first pass module should live beside the builder and dump modules, for example
-`src/mir/passes.rs`, and should keep target-independent cleanup separate from
-RISC-V peephole emission.
+在至少有一个真正的 MIR 遍之前，不要添加遍基础设施。首个遍模块
+应与构建器和转储模块并列，例如 `src/mir/passes.rs`，
+并将目标无关清理与 RISC-V 窥孔发射分离。
 
-## Lowering Rules
+## 降级规则
 
-HIR statements lower as follows:
+HIR 语句降级如下：
 
 ```text
-HirStmt::Block      -> nested declaration lowering in current function context
-HirStmt::Empty      -> no statements
-HirStmt::Expr       -> lower expression and discard operand
-HirStmt::Assign     -> lower target place, lower value, assign/store
-HirStmt::If         -> condition block plus then/else/join blocks
-HirStmt::While      -> head/body/exit blocks
-HirStmt::Break      -> goto innermost loop exit
-HirStmt::Continue   -> goto innermost loop head
-HirStmt::Return     -> lower return operand, Return
+HirStmt::Block      -> 当前函数上下文中的嵌套声明降级
+HirStmt::Empty      -> 无语句
+HirStmt::Expr       -> 降级表达式并丢弃操作数
+HirStmt::Assign     -> 降级目标位置，降级值，assign/store
+HirStmt::If         -> 条件块加上 then/else/join 块
+HirStmt::While      -> head/body/exit 块
+HirStmt::Break      -> goto 最内层循环出口
+HirStmt::Continue   -> goto 最内层循环头部
+HirStmt::Return     -> 降级返回值，Return
 ```
 
-HIR expressions lower as follows:
+HIR 表达式降级如下：
 
 ```text
 Const               -> Operand::Const
 Place scalar        -> Operand::Copy(place)
-Place array/pointer -> AddressOf(place) into temp when needed
-Unary/Binary/Cast   -> lower operands, assign rvalue to temp
-Call                -> lower args, Terminator::Call, optional temp destination
+Place array/pointer -> AddressOf(place) 到临时变量（需要时）
+Unary/Binary/Cast   -> 降级操作数，将 rvalue 赋给临时变量
+Call                -> 降级参数，Terminator::Call，可选的临时变量目标
 ```
 
-Short-circuit `&&` and `||` must lower to blocks, not eager binary operations.
+短路 `&&` 和 `||` 必须降级为基本块，而非急切的二元运算。
 
-## Initializers
+## Initializer
 
-HIR has already normalized aggregate initializers. MIR should lower local array
-initialization as:
+HIR 已经规范化了聚合初始器。MIR 应将局部数组初始化降级为：
 
 ```text
 zero_init place, element_count
-store explicit non-zero or dynamic initializer elements
+为显式的非零或动态初始器元素发出 store
 ```
 
-Global initializer words stay outside function MIR and are emitted as global
-data by the backend.
+全局初始器字值在函数 MIR 之外，由后端作为全局数据发射。
 
-## Backend Boundary
+## 后端边界
 
-The RISC-V backend consumes MIR after this phase. It should be able to answer
-all target-specific questions without consulting AST:
+RISC-V 后端在此阶段之后消费 MIR。它应能在不查阅 AST 的情况下
+回答所有目标特定问题：
 
-- which local needs stack storage;
-- which value is integer or float;
-- where calls happen;
-- which operands are passed to calls;
-- which block labels are branch targets;
-- which globals need data emission.
+- 哪些局部变量需要栈存储；
+- 哪些值是整型或浮点型；
+- 调用发生在哪里；
+- 哪些操作数被传递给调用；
+- 哪些块标签是分支目标；
+- 哪些全局变量需要数据发射。
 
-The backend may still consult symbol names for labels and external runtime
-calls, but it must not redo semantic checks.
+后端仍可查阅符号名称用于标签和外部运行时调用，
+但不得重做语义检查。
 
-## Current Acceptance
+## 当前验收标准
 
-The current MIR implementation includes data structures, HIR lowering, dumps,
-and default RISC-V lowering. It is accepted when:
+当前 MIR 实现包括数据结构、HIR 降级、转储和默认 RISC-V 降级。验收条件：
 
-- MIR builds for every `Test_Cases/functional/*.sy`;
-- selected MIR snapshots cover scalar expressions, arrays, calls, loops, and
-  short-circuit logic;
-- `compiler testcase.sy --emit-mir -o testcase.mir` writes deterministic text;
-- `compiler testcase.sy -S -o testcase.s` writes MIR backend assembly;
-- `scripts/run-functional-all.sh` still reports the established passing
-  functional summary.
+- MIR 可为每个 `Test_Cases/functional/*.sy` 构建；
+- 选定的 MIR 快照覆盖标量表达式、数组、调用、循环和短路逻辑；
+- `compiler testcase.sy --emit-mir -o testcase.mir` 写入确定性文本；
+- `compiler testcase.sy -S -o testcase.s` 写入 MIR 后端汇编；
+- `scripts/run-functional-all.sh` 仍报告已确立的通过功能汇总。

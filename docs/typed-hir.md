@@ -1,24 +1,21 @@
-# Typed HIR Design
+# 类型化 HIR 设计
 
-Typed HIR is StarLight's first semantic IR after parsing. It keeps the source
-program structured, but makes name resolution, typing, casts, constants, array
-shapes, and initializer layout explicit before any control-flow or backend
-lowering happens.
+类型化 HIR 是 StarLight 解析后的第一个语义 IR。它保持源程序的结构化，
+但在任何控制流或后端降级发生之前，将名称解析、类型检查、转换、
+常量、数组形状和初始化布局显式化。
 
-Typed HIR is now both a dumpable artifact and the semantic input for the
-default assembly path:
+类型化 HIR 现在既是可转储的产物，也是默认汇编路径的语义输入：
 
 ```text
 parse -> AST -> typed HIR check/dump
 parse -> AST -> typed HIR -> CFG MIR -> RISC-V backend
 ```
 
-The old direct AST assembly backend has been removed, so `compile_to_asm`
-lowers through HIR and MIR.
+旧的 AST 直出汇编后端已删除，因此 `compile_to_asm` 通过 HIR 和 MIR 降级。
 
-## Module Layout
+## 模块布局
 
-Typed HIR is one logical module under the existing single Cargo package:
+类型化 HIR 是现有单一 Cargo package 下的一个逻辑模块：
 
 ```text
 src/
@@ -33,10 +30,10 @@ src/
     dump.rs
 ```
 
-`src/hir/lib.rs` is the HIR module entry point. Do not use `mod.rs`, and do not
-split HIR into a separate Cargo crate for this phase.
+`src/hir/lib.rs` 是 HIR 模块入口点。不要使用 `mod.rs`，
+并且在此阶段不要将 HIR 拆分为独立的 Cargo crate。
 
-The root library exposes HIR through:
+根库通过以下方式暴露 HIR：
 
 ```rust
 pub mod collection;
@@ -48,69 +45,67 @@ pub fn build_typed_hir(source: &str) -> Result<hir::HirProgram, CompileError>;
 pub fn compile_to_hir_dump(source: &str) -> Result<String, CompileError>;
 ```
 
-## Responsibilities
+## 职责
 
-Typed HIR owns:
+类型化 HIR 拥有：
 
-- global, function, runtime, parameter, and local name resolution;
-- lexical scopes and shadowing;
-- function signatures and argument checking;
-- expression type checking and explicit cast insertion;
-- const scalar evaluation;
-- array dimension evaluation;
-- aggregate initializer normalization;
-- stable text dumps for review and tests.
+- 全局、函数、运行时、参数和局部名称解析；
+- 词法作用域和名称遮蔽；
+- 函数签名和参数检查；
+- 表达式类型检查和显式转换插入；
+- 常量标量求值；
+- 数组维度求值；
+- 聚合初始化规范化；
+- 用于审查和测试的稳定文本转储。
 
-Typed HIR does not own:
+类型化 HIR 不拥有：
 
-- CFG construction;
-- register allocation;
-- stack layout;
-- ABI register assignment;
-- instruction selection;
-- target-specific peephole optimization.
+- CFG 构建；
+- 寄存器分配；
+- 栈布局；
+- ABI 寄存器分配；
+- 指令选择；
+- 目标特定窥孔优化。
 
-Those later responsibilities belong to MIR and the RISC-V backend.
+这些后续职责属于 MIR 和 RISC-V 后端。
 
-## AST To HIR Lowering
+## AST 到 HIR 降级
 
-HIR is built from `frontend::ast::Program` after parsing succeeds. The AST
-keeps source structure; HIR resolves that structure into semantic objects.
+HIR 从 `frontend::ast::Program` 构建，在解析成功之后。AST
+保留源码结构；HIR 将该结构解析为语义对象。
 
-Lowering map:
+降级映射：
 
 ```text
 ast::Program         -> HirProgram
-ast::Item::Decl      -> HirGlobal or HirDecl, selected by scope
-ast::Function        -> HirFunction and a Function symbol
-ast::Param           -> Param symbol plus ParamSig
-ast::Block           -> HirBlock with lexical scope
-ast::Stmt            -> HirStmt with typed children
-ast::Expr            -> HirExpr with ValueType
-ast::LValue          -> HirPlace with SymbolId and PlaceType
-ast::Init            -> HirInit or GlobalInit
+ast::Item::Decl      -> HirGlobal 或 HirDecl，按作用域选择
+ast::Function        -> HirFunction 和一个 Function 符号
+ast::Param           -> Param 符号加上 ParamSig
+ast::Block           -> 带词法作用域的 HirBlock
+ast::Stmt            -> 带类型子节点的 HirStmt
+ast::Expr            -> 带 ValueType 的 HirExpr
+ast::LValue          -> 带 SymbolId 和 PlaceType 的 HirPlace
+ast::Init            -> HirInit 或 GlobalInit
 ```
 
-Important semantic changes during lowering:
+降级过程中的重要语义变化：
 
-- source names become stable `SymbolId` values;
-- source `int`, `float`, and `void` become HIR scalar, value, and function
-  return types;
-- runtime library functions are inserted before user symbols;
-- `starttime()` and `stoptime()` calls gain the implicit `i32:0` argument used
-  by the contest runtime;
-- integer literals become `i32` values when materialized;
-- float literal spelling becomes single-precision IEEE-754 bits;
-- implicit numeric conversions become explicit `Cast` nodes;
-- array dimensions become checked `usize` values;
-- aggregate initializer lists become normalized row-major entries.
+- 源码名称变为稳定的 `SymbolId` 值；
+- 源码 `int`、`float` 和 `void` 变为 HIR 标量、值和函数返回类型；
+- 运行时库函数在用户符号之前插入；
+- `starttime()` 和 `stoptime()` 调用获得竞赛运行时使用的隐式 `i32:0` 参数；
+- 整型字面量具体化时变为 `i32` 值；
+- 浮点字面量拼写变为单精度 IEEE-754 位模式；
+- 隐式数值转换变为显式 `Cast` 节点；
+- 数组维度变为经检查的 `usize` 值；
+- 聚合初始化列表变为规范化的行优先条目。
 
-See `docs/frontend-ast.md` for the parser AST boundary and
-`docs/compiler-architecture.md` for the full pipeline context.
+参见 `docs/frontend-ast.md` 了解解析器 AST 边界，
+`docs/compiler-architecture.md` 了解完整的流水线上下文。
 
-## Type Model
+## 类型模型
 
-HIR uses target-independent SysY value types:
+HIR 使用目标无关的 SysY 值类型：
 
 ```rust
 pub enum ScalarType {
@@ -137,18 +132,17 @@ pub struct ArrayType {
 }
 ```
 
-Rules:
+规则：
 
-- `int` maps to `i32`.
-- `float` maps to `f32`.
-- `void` is valid only as a function return type.
-- array objects are represented by `ArrayType` on the symbol.
-- array parameters are pointer-like values; the first dimension is omitted and
-  later dimensions remain as stride metadata.
-- array decay is explicit in call argument typing: a place with remaining array
-  rank can be passed to a pointer parameter.
+- `int` 映射为 `i32`。
+- `float` 映射为 `f32`。
+- `void` 仅作为函数返回类型有效。
+- 数组对象由符号上的 `ArrayType` 表示。
+- 数组参数是类指针值；第一维被省略，后续维度保留为跨步元数据。
+- 数组退化在调用参数类型检查中是显式的：具有剩余数组秩的位置可以
+  传递给指针参数。
 
-Constants use a representation that is stable for dumps:
+常量使用对转储稳定的表示：
 
 ```rust
 pub enum ConstValue {
@@ -157,12 +151,12 @@ pub enum ConstValue {
 }
 ```
 
-`F32` stores the IEEE-754 bit pattern. Dumps print it as `f32:0x<8 hex>` to
-avoid decimal formatting drift.
+`F32` 存储 IEEE-754 位模式。转储将其输出为 `f32:0x<8位十六进制>`
+以避免十进制格式化偏差。
 
-## Symbols
+## 符号
 
-All named entities receive a stable `SymbolId`.
+所有命名实体获得稳定的 `SymbolId`。
 
 ```rust
 pub enum SymbolKind {
@@ -196,14 +190,13 @@ pub struct ParamSig {
 }
 ```
 
-The builder owns a scope stack. The global scope contains runtime functions,
-user function declarations, and globals. Each function creates a parameter scope
-and nested block scopes. Reusing a name in the same scope is an error; shadowing
-an outer scope is allowed.
+构建器拥有一个作用域栈。全局作用域包含运行时函数、用户函数声明
+和全局变量。每个函数创建一个参数作用域和嵌套的块作用域。
+在同一作用域中重复使用名称是错误；遮蔽外部作用域是允许的。
 
-## HIR Tree
+## HIR 树
 
-The program keeps symbols and structured declarations:
+Program 持有符号和结构化声明：
 
 ```rust
 pub struct HirProgram {
@@ -224,7 +217,7 @@ pub struct HirBlock {
 }
 ```
 
-Statements remain source-structured:
+语句保持源码结构化：
 
 ```rust
 pub enum HirStmt {
@@ -240,7 +233,7 @@ pub enum HirStmt {
 }
 ```
 
-Expressions always carry their final type:
+表达式始终携带其最终类型：
 
 ```rust
 pub struct HirExpr {
@@ -258,7 +251,7 @@ pub enum HirExprKind {
 }
 ```
 
-A place describes a source-level memory location:
+Place 描述源码级内存位置：
 
 ```rust
 pub struct HirPlace {
@@ -268,33 +261,31 @@ pub struct HirPlace {
 }
 ```
 
-`PlaceType` tells whether a place denotes a scalar element, a still-aggregate
-array object, or a pointer-like array parameter.
+`PlaceType` 表示一个位置是标量元素、仍为聚合的数组对象还是类指针的数组参数。
 
-## Cast and Operator Rules
+## 转换和运算符规则
 
-For arithmetic and comparison:
+对于算术和比较：
 
-- if either operand is `f32`, both operands are converted to `f32`;
-- otherwise both operands are `i32`;
-- `%` is only valid for `i32`;
-- comparison results are `i32`;
-- logical `&&`, `||`, and `!` results are `i32`;
-- `void` cannot participate in any value expression.
+- 如果任一操作数是 `f32`，两个操作数都转换为 `f32`；
+- 否则两个操作数都是 `i32`；
+- `%` 仅对 `i32` 有效；
+- 比较结果为 `i32`；
+- 逻辑 `&&`、`||` 和 `!` 结果为 `i32`；
+- `void` 不能参与任何值表达式。
 
-Implicit SysY conversions are represented as:
+隐式 SysY 转换表示为：
 
 ```rust
 HirExprKind::Cast { expr, to }
 ```
 
-Truth conversion for control flow is not represented as an integer cast because
-`f32 -> bool` is not the same as `fcvt.w.s`; MIR lowering will lower scalar
-conditions to typed compare-against-zero logic.
+控制流的真值转换不作为整型转换表示，因为 `f32 -> bool` 不同于
+`fcvt.w.s`；MIR 降级将把标量条件降级为带类型的与零比较逻辑。
 
-## Initializers
+## 初始化列表
 
-Array initializers are normalized before MIR:
+数组初始化列表在 MIR 之前规范化：
 
 ```rust
 pub struct NormalizedInit {
@@ -309,19 +300,19 @@ pub enum GlobalInit {
 }
 ```
 
-Rules:
+规则：
 
-- `elements.len() == product(dims)`;
-- `None` means implicit zero-fill;
-- scalar initializer entries advance by one element;
-- nested initializer lists advance by the child aggregate size;
-- an empty list leaves all entries as `None`;
-- global initializers must const-evaluate to words;
-- local initializers keep typed `HirExpr` entries for runtime lowering later.
+- `elements.len() == product(dims)`；
+- `None` 表示隐式零填充；
+- 标量初始器条目前进一个元素；
+- 嵌套初始器列表按子聚合大小前进；
+- 空列表将所有条目设为 `None`；
+- 全局初始器必须能常量求值为字值；
+- 局部初始器保留带类型的 `HirExpr` 条目供后续运行时降级。
 
-## Builder Interface
+## Builder 接口
 
-The public builder API is:
+公开的构建器 API 为：
 
 ```rust
 pub struct HirBuilder;
@@ -334,7 +325,7 @@ impl HirBuilder {
 pub fn build_typed_hir(ast: &frontend::ast::Program) -> Result<HirProgram, CompileError>;
 ```
 
-Useful traits:
+有用的 trait：
 
 ```rust
 pub trait TypeOf {
@@ -350,9 +341,9 @@ pub trait HirDump {
 }
 ```
 
-## Runtime Functions
+## 运行时函数
 
-The HIR builder installs SysY runtime signatures before user code:
+HIR 构建器在用户代码之前安装 SysY 运行时签名：
 
 ```text
 getint() -> i32
@@ -369,21 +360,20 @@ starttime(i32) -> void
 stoptime(i32) -> void
 ```
 
-Source calls to `starttime()` and `stoptime()` are rewritten in HIR as calls
-with an implicit `i32:0` argument to match the current backend behavior.
+源码中对 `starttime()` 和 `stoptime()` 的调用在 HIR 中被重写为
+带有隐式 `i32:0` 参数的调用，以匹配当前后端行为。
 
-## Dump Format
+## 转储格式
 
-HIR dumps are deterministic ASCII text and do not use Rust `Debug` output.
+HIR 转储是确定性的 ASCII 文本，不使用 Rust `Debug` 输出。
 
-The CLI can write HIR directly:
+CLI 可直接写入 HIR：
 
 ```sh
 compiler testcase.sy --emit-hir -o testcase.hir
 ```
 
-The functional runners also place HIR dumps beside generated assembly and real
-output comparison artifacts:
+功能性运行器也会在生成的汇编和实际输出对比产物旁边放置 HIR 转储：
 
 ```text
 temp_result/functional-all/<case>/<case>.hir
@@ -393,10 +383,10 @@ temp_result/functional-all/<case>/actual.out
 temp_result/functional-all/<case>/diff.txt
 ```
 
-`--emit-hir` is mutually exclusive with `-S`. `-O1` is accepted for CLI
-compatibility but has no effect on the HIR dump.
+`--emit-hir` 与 `-S` 互斥。`-O1` 为 CLI 兼容性而接受，
+但对 HIR 转储无影响。
 
-Example:
+示例：
 
 ```text
 hir module
@@ -410,30 +400,29 @@ fn main() -> i32 {
 }
 ```
 
-Conventions:
+约定：
 
-- source names are printed where available;
-- expression output includes final type at statement boundaries;
-- casts are explicit;
-- flattened array initializers print `zero` for implicit zero-fill;
-- float constants print as bit patterns;
-- symbol iteration follows insertion order, not map order.
+- 尽可能输出源码名称；
+- 表达式输出在语句边界包含最终类型；
+- 转换是显式的；
+- 展平的数组初始化列表对隐式零填充输出 `zero`；
+- 浮点常量输出为位模式；
+- 符号迭代遵循插入顺序，而非映射顺序。
 
-## Diagnostics
+## 诊断
 
-The first implementation reuses `CompileError`. Because the current AST does
-not attach spans to every node, HIR diagnostics may be spanless. The builder
-must diagnose:
+首个实现复用 `CompileError`。由于当前 AST 未为每个节点附加源码位置，
+HIR 诊断可能没有位置信息。构建器必须诊断：
 
-- duplicate definitions in the same scope;
-- undefined names;
-- assignment to const scalar bindings;
-- void values in expressions or arguments;
-- wrong function argument count;
-- invalid scalar conversions;
-- non-scalar array indices;
-- too many array indices;
-- non-positive array dimensions;
-- non-constant global initializers.
+- 同一作用域中的重复定义；
+- 未定义的名称；
+- 对 const 标量绑定赋值；
+- 表达式或参数中的 void 值；
+- 函数参数数量错误；
+- 无效的标量转换；
+- 非标量数组索引；
+- 数组索引过多；
+- 非正数数组维度；
+- 非常量全局初始化列表。
 
-Span-rich HIR diagnostics can be added after AST nodes carry source spans.
+带源码位置的 HIR 诊断可在 AST 节点携带源码位置后添加。

@@ -1,12 +1,11 @@
-# StarLight IR Text Format
+# StarLight IR 文本格式
 
-IR dumps are debugging and regression artifacts. They should be stable enough
-for diff-based review and should live beside generated assembly and output
-artifacts.
+IR 转储是调试和回归测试产物。它们应足够稳定以便进行基于 diff 的审查，
+并应与生成的汇编和输出产物放在一起。
 
-## Artifact Location
+## 产物位置
 
-For a functional case:
+对于功能测试用例：
 
 ```text
 temp_result/functional-all/<case>/<case>.hir
@@ -17,7 +16,7 @@ temp_result/functional-all/<case>/actual.out
 temp_result/functional-all/<case>/diff.txt
 ```
 
-HIR and MIR dumps are currently implemented and can be generated with:
+HIR 和 MIR 转储目前已实现，可通过以下命令生成：
 
 ```sh
 compiler testcase.sy --emit-hir -o testcase.hir
@@ -26,23 +25,22 @@ compiler testcase.sy -S -o testcase.s
 compiler testcase.sy --emit-mir-asm -o testcase.s
 ```
 
-## General Rules
+## 通用规则
 
-- Use ASCII text.
-- Use two spaces for indentation.
-- Print source names when available.
-- Use deterministic local IDs: `%0`, `%1`, `%2`.
-- Use deterministic block IDs: `bb0`, `bb1`, `bb2`.
-- Print types explicitly on definitions and casts.
-- Print float constants as `f32:0x<8 hex bits>` to avoid decimal drift.
-- Print int constants as signed decimal `i32:<value>`.
-- Do not use Rust `Debug` output as the final dump format.
-- Do not print addresses, pointer values, hash map order, or host-specific
-  paths.
+- 使用 ASCII 文本。
+- 使用两个空格缩进。
+- 尽量输出源码名称。
+- 使用确定性局部变量 ID：`%0, %1, %2`。
+- 使用确定性基本块 ID：`bb0, bb1, bb2`。
+- 在定义和转换处显式输出类型。
+- 浮点常量输出为 `f32:0x<8位十六进制>` 以避免十进制偏差。
+- 整型常量输出为有符号十进制 `i32:<值>`。
+- 不要使用 Rust `Debug` 输出作为最终转储格式。
+- 不要输出地址、指针值、哈希表顺序或主机相关路径。
 
-## HIR Dump Shape
+## HIR 转储格式
 
-Recommended HIR layout:
+推荐的 HIR 布局：
 
 ```text
 hir module
@@ -55,15 +53,15 @@ fn add(a: f32, b: f32) -> f32 {
 }
 ```
 
-Conventions:
+约定：
 
-- expression lines include final type after `:`;
-- casts are explicit: `cast<i32 -> f32>(x)`;
-- array initializers print flattened entries in row-major order;
-- implicit zero-fill prints as `zero`;
-- lvalues print as `name[index][index]`.
+- 表达式行末尾以 `:` 后跟最终类型；
+- 转换是显式的：`cast<i32 -> f32>(x)`；
+- 数组初始化列表以行优先顺序输出展平条目；
+- 隐式零填充输出为 `zero`；
+- 左值输出为 `name[index][index]`。
 
-Representative HIR examples:
+典型的 HIR 示例：
 
 ```text
 let x: f32 = cast<i32 -> f32>(i32:2)
@@ -71,12 +69,12 @@ if x: f32 then structured-stmt
 call putfloat(x: f32): i32
 ```
 
-HIR remains structured, so `if` and `while` may print as nested statements.
-Truth conversion is handled by MIR lowering, not as a HIR boolean cast.
+HIR 保持结构化，因此 `if` 和 `while` 可输出为嵌套语句。
+真值转换由 MIR 降级处理，而非 HIR 中的布尔转换。
 
-## MIR Dump Shape
+## MIR 转储格式
 
-Recommended MIR layout:
+推荐的 MIR 布局：
 
 ```text
 mir fn add(%0: f32, %1: f32) -> f32 {
@@ -89,7 +87,7 @@ mir fn add(%0: f32, %1: f32) -> f32 {
 }
 ```
 
-For control flow:
+控制流：
 
 ```text
 bb0:
@@ -103,7 +101,7 @@ bb2:
   return i32:0
 ```
 
-For memory:
+内存操作：
 
 ```text
 %3 = addr_of local %arr
@@ -112,30 +110,29 @@ store.i32 place %arr[%i], copy %value
 %4 = load.f32 place %matrix[%row, %col]
 ```
 
-For calls:
+调用：
 
 ```text
 call putfarray(copy %len, addr_of %arr) -> %ret then bb3
 ```
 
-Conventions:
+约定：
 
-- every instruction that creates or writes a local states the destination;
-- operation names carry type suffixes where ambiguity matters, such as
-  `add.i32`, `add.f32`, `cast.i32.f32`;
-- branches target block labels only;
-- call nodes print the callee name, typed operands, optional destination, and
-  next block.
+- 每条创建或写入局部变量的指令均声明目标；
+- 在歧义重要的情况下，操作名带类型后缀，例如 `add.i32`、`add.f32`、
+  `cast.i32.f32`；
+- 分支仅指向基本块标签；
+- 调用节点输出被调用者名称、带类型操作数、可选目标以及下一基本块。
 
-## Snapshot Policy
+## 快照策略
 
-Use snapshot-style tests sparingly:
+谨慎使用快照风格测试：
 
-- one scalar integer case;
-- one float conversion/call case;
-- one nested array initializer case;
-- one loop with break/continue;
-- one many-argument call case.
+- 一个标量整型用例；
+- 一个浮点转换/调用用例；
+- 一个嵌套数组初始化用例；
+- 一个带 break/continue 的循环用例；
+- 一个多参数调用用例。
 
-The full functional suite remains the authoritative behavior test. IR snapshots
-exist to catch structural regressions, not to replace runtime validation.
+完整的功能测试套件仍然是最权威的行为测试。IR 快照用于捕获结构回归，
+而非替代运行时验证。

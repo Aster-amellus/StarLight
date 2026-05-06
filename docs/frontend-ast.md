@@ -1,10 +1,9 @@
-# Frontend AST Design
+# 前端 AST 设计
 
-The frontend AST is the direct output of parsing SysY source. It preserves the
-program's structured syntax and source spelling where later semantic phases
-still need it. It is intentionally not typed and not lowered.
+前端 AST 是解析 SysY 源码的直接输出。它保留程序的结构化语法和
+源码拼写，以供后续语义阶段仍需使用的内容。它有意不做类型检查也不做降级。
 
-The current pipeline is:
+当前流水线为：
 
 ```text
 source -> lexer tokens -> parser AST
@@ -12,12 +11,11 @@ AST -> typed HIR builder/dump
 AST -> typed HIR -> CFG MIR -> RV64GC backend
 ```
 
-The AST is the parser/semantic-analysis boundary. The default assembly path no
-longer lowers directly from AST.
+AST 是解析器/语义分析边界。默认汇编路径不再直接从 AST 降级。
 
-## Module Layout
+## 模块布局
 
-The frontend is one logical module under the existing single Cargo package:
+前端是现有单一 Cargo package 下的一个逻辑模块：
 
 ```text
 src/
@@ -29,7 +27,7 @@ src/
     parser.rs
 ```
 
-`src/frontend.rs` is the module entry point:
+`src/frontend.rs` 是模块入口点：
 
 ```rust
 pub mod ast;
@@ -37,36 +35,35 @@ pub mod lexer;
 pub mod parser;
 ```
 
-This keeps the project in the standard `src/lib.rs` plus `src/*.rs` layout and
-does not use `mod.rs`.
+这保持项目在标准的 `src/lib.rs` 加 `src/*.rs` 布局中，不使用 `mod.rs`。
 
-## Ownership
+## 职责
 
-The AST owns:
+AST 拥有：
 
-- top-level declaration and function structure;
-- source-level block, statement, expression, and initializer nesting;
-- source names as strings;
-- literal spelling for float tokens;
-- parsed integer literal values;
-- parser-level syntax errors.
+- 顶层声明和函数结构；
+- 源码级块、语句、表达式和初始化列表的嵌套；
+- 以字符串形式保留的源码名称；
+- 浮点 token 的字面量拼写；
+- 已解析的整型字面值；
+- 解析器级语法错误。
 
-The AST must not own:
+AST 不得拥有：
 
-- name resolution;
-- lexical scope validation beyond syntactic structure;
-- final expression types;
-- implicit casts;
-- const evaluation;
-- array initializer flattening;
-- control-flow graph construction;
-- target ABI or register decisions.
+- 名称解析；
+- 超出语法结构的词法作用域验证；
+- 最终表达式类型；
+- 隐式转换；
+- 常量求值；
+- 数组初始化列表展平；
+- 控制流图构建；
+- 目标 ABI 或寄存器决策。
 
-Those semantic responsibilities begin in typed HIR.
+这些语义职责从类型化 HIR 开始。
 
-## Parser Interface
+## Parser 接口
 
-The parser API is deliberately small:
+解析器 API 刻意保持简洁：
 
 ```rust
 pub struct Parser;
@@ -77,13 +74,13 @@ impl Parser {
 }
 ```
 
-The parser consumes all tokens up to EOF. It returns `CompileError` for invalid
-syntax, unsupported `void` variables, assignment to non-lvalues, unterminated
-blocks, and token-level lexical errors passed through from the lexer.
+解析器消费所有 token 直到 EOF。它对无效语法、不支持的 `void` 变量、
+对非左值赋值、未终止的代码块以及从词法分析器传递过来的 token 级
+词法错误返回 `CompileError`。
 
-## Program Shape
+## Program 形态
 
-The root AST keeps source order:
+根 AST 保持源码顺序：
 
 ```rust
 pub struct Program {
@@ -96,13 +93,12 @@ pub enum Item {
 }
 ```
 
-Top-level declarations and functions are not resolved against each other in the
-AST. Duplicate definitions, undefined names, and function signature checks are
-HIR builder responsibilities.
+顶层声明和函数在 AST 中不互相解析。重复定义、未定义名称和
+函数签名检查是 HIR 构建器的职责。
 
-## Types
+## 类型
 
-The AST type enum mirrors source keywords:
+AST 类型枚举镜像源码关键字：
 
 ```rust
 pub enum Type {
@@ -112,16 +108,15 @@ pub enum Type {
 }
 ```
 
-Rules at this layer:
+此层的规则：
 
-- `void` is allowed in `Function.ret`;
-- `void` variables are rejected by the parser;
-- `int` and `float` keep source-level spelling and are mapped to HIR `i32` and
-  `f32` later.
+- `void` 允许在 `Function.ret` 中使用；
+- `void` 变量被解析器拒绝；
+- `int` 和 `float` 保留源码级拼写，后续映射为 HIR 的 `i32` 和 `f32`。
 
-## Declarations And Initializers
+## 声明和初始化列表
 
-Declarations are grouped exactly as parsed:
+声明完全按照解析时的分组：
 
 ```rust
 pub struct Decl {
@@ -142,17 +137,17 @@ pub enum Init {
 }
 ```
 
-The AST does not evaluate dimensions or normalize initializer lists. Examples:
+AST 不求值维度，也不规范化初始化列表。示例：
 
-- `int a[2][3]` stores two dimension expressions;
-- `int a[4] = {1, {2}, 3}` keeps the nested brace shape;
-- empty initializer lists are represented as `Init::List(Vec::new())`.
+- `int a[2][3]` 存储两个维度表达式；
+- `int a[4] = {1, {2}, 3}` 保留嵌套大括号形状；
+- 空初始化列表表示为 `Init::List(Vec::new())`。
 
-HIR lowers this to concrete array shapes and flattened row-major initializers.
+HIR 将其降级为具体的数组形状和展平的行优先初始化列表。
 
-## Functions And Parameters
+## 函数和参数
 
-Functions keep their source signature and structured body:
+函数保留其源码签名和结构化函数体：
 
 ```rust
 pub struct Function {
@@ -169,19 +164,18 @@ pub struct Param {
 }
 ```
 
-Array parameters use `None` for the omitted first dimension:
+数组参数对省略的第一维使用 `None`：
 
 ```text
 int a[]        -> dims = [None]
 int a[][4][5]  -> dims = [None, Some(4), Some(5)]
 ```
 
-The AST does not decide pointer type, stride metadata, or whether an argument
-can decay to a pointer. HIR performs those checks.
+AST 不决定指针类型、跨步元数据或参数能否退化为指针。HIR 执行这些检查。
 
-## Blocks And Statements
+## 基本块和语句
 
-Blocks and statements are source-structured:
+基本块和语句是源码结构化的：
 
 ```rust
 pub struct Block {
@@ -206,16 +200,15 @@ pub enum Stmt {
 }
 ```
 
-The parser resolves the syntactic ambiguity between expression statements and
-assignments by first parsing an expression. If `=` follows, the parsed
-expression must be `Expr::LValue`.
+解析器通过先解析表达式来解决表达式语句和赋值之间的语法歧义。
+如果后面跟着 `=`，则已解析的表达式必须是 `Expr::LValue`。
 
-The AST does not validate whether `break` or `continue` appears inside a loop.
-That belongs to the HIR/MIR lowering boundary once loop context is explicit.
+AST 不验证 `break` 或 `continue` 是否出现在循环内。
+这属于 HIR/MIR 降级边界，一旦循环上下文显式化后处理。
 
-## Expressions
+## 表达式
 
-Expressions preserve parsed precedence as a tree:
+表达式以树结构保留解析时的优先级：
 
 ```rust
 pub enum Expr {
@@ -228,7 +221,7 @@ pub enum Expr {
 }
 ```
 
-Operators are source-level:
+运算符是源码级的：
 
 ```rust
 pub enum UnaryOp {
@@ -254,19 +247,17 @@ pub enum BinaryOp {
 }
 ```
 
-Expression rules:
+表达式规则：
 
-- `Expr::Float(String)` keeps the token spelling so hexadecimal float literals
-  can be interpreted exactly during semantic lowering;
-- integer literals are parsed into `i64` first and later materialized as `i32`
-  where SysY requires it;
-- no AST expression has a final type;
-- short-circuit operators remain ordinary binary syntax until MIR lowers them
-  into block edges.
+- `Expr::Float(String)` 保留 token 拼写，以便在语义降级时精确解释
+  十六进制浮点字面量；
+- 整型字面量首先解析为 `i64`，后续在 SysY 要求处具体化为 `i32`；
+- 没有任何 AST 表达式具有最终类型；
+- 短路运算符保持普通二元语法，直到 MIR 将其降级为基本块边。
 
-## LValues
+## LValue
 
-LValues are name plus index expressions:
+LValue 是名称加上索引表达式：
 
 ```rust
 pub struct LValue {
@@ -275,38 +266,36 @@ pub struct LValue {
 }
 ```
 
-The AST does not know whether the name is a scalar, array, pointer parameter, or
-function. HIR resolves the base symbol and computes the final place type after
-applying indices.
+AST 不知道名称是标量、数组、指针参数还是函数。
+HIR 解析基符号并在应用索引后计算最终的 Place 类型。
 
-## AST To HIR Lowering
+## AST 到 HIR 降级
 
-The lowering contract is:
+降级契约为：
 
 ```text
 ast::Program         -> HirProgram
-ast::Item::Decl      -> HirGlobal or HirDecl, depending on scope
-ast::Function        -> HirFunction plus FunctionSig symbol
-ast::Param           -> Param symbol plus ParamSig
-ast::Block           -> HirBlock with pushed lexical scope
-ast::Stmt            -> HirStmt with typed subexpressions
-ast::Expr            -> HirExpr with ValueType
-ast::LValue          -> HirPlace with SymbolId and PlaceType
-ast::Init            -> HirInit or GlobalInit
+ast::Item::Decl      -> HirGlobal 或 HirDecl，取决于作用域
+ast::Function        -> HirFunction 加上 FunctionSig 符号
+ast::Param           -> Param 符号加上 ParamSig
+ast::Block           -> 带有压入的词法作用域的 HirBlock
+ast::Stmt            -> 带有类型子表达式的 HirStmt
+ast::Expr            -> 带有 ValueType 的 HirExpr
+ast::LValue          -> 带有 SymbolId 和 PlaceType 的 HirPlace
+ast::Init            -> HirInit 或 GlobalInit
 ```
 
-Important conversion points:
+重要转换点：
 
-- source names become `SymbolId`;
-- source `Type` becomes `HirType`, `ScalarType`, or `ValueType`;
-- float literal strings become IEEE-754 single-precision bits;
-- implicit SysY conversions become explicit HIR casts;
-- array dimensions become checked `usize` values;
-- aggregate initializers become `NormalizedInit` or `GlobalInit`.
+- 源码名称变为 `SymbolId`；
+- 源码 `Type` 变为 `HirType`、`ScalarType` 或 `ValueType`；
+- 浮点字面量字符串变为 IEEE-754 单精度位模式；
+- 隐式 SysY 转换变为显式 HIR 转换；
+- 数组维度变为经检查的 `usize` 值；
+- 聚合初始化列表变为 `NormalizedInit` 或 `GlobalInit`。
 
-## Dump Policy
+## 转储策略
 
-There is no AST dump CLI in the current plan. The AST is an implementation
-boundary, while HIR and MIR dumps are intended review artifacts. If an AST dump
-is needed later, it should be added only as a parser debugging tool and should
-not become the canonical semantic output.
+当前计划中没有 AST 转储 CLI。AST 是实现边界，
+而 HIR 和 MIR 转储是预期的审查产物。如果以后需要 AST 转储，
+应仅作为解析器调试工具添加，而不应成为规范的语义输出。

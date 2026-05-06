@@ -1,104 +1,101 @@
-# StarLight IR Design
+# StarLight IR 设计
 
-StarLight now uses an explicit IR pipeline for default assembly generation:
+StarLight 现在使用显式的 IR 流水线进行默认汇编生成：
 
 ```text
 AST -> typed HIR -> CFG MIR -> RISC-V lowering
 ```
 
-The purpose of this split is correctness first: name resolution, typing,
-constant evaluation, aggregate initialization, and ABI lowering should each
-have one owner instead of being inferred inside the final assembly emitter.
+这种划分的目的是首先保证正确性：名称解析、类型检查、
+常量求值、聚合初始化和 ABI 降级应各自有明确的所有者，
+而不是在最终的汇编发射器中推断。
 
-## Current Baseline
+## 当前基线
 
-The current compiler already has an end-to-end correctness baseline:
+当前编译器已具备端到端正确性基线：
 
-- language coverage: SysY integer and float scalar values, arrays, constants,
-  functions, calls, control flow, short-circuit logic, and runtime I/O calls;
-- initialization: shape-aware aggregate initialization and implicit zero-fill;
-- target: RV64GC with hard-float ABI, linked by GCC 13.3 against the contest
-  sysroot and run with `/usr/bin/qemu-riscv64 -L <sysroot>`;
-- regression suite: `scripts/run-functional-all.sh` currently passes all
-  functional cases with `passed=100 failed=0 skipped=0`.
+- 语言覆盖：SysY 整型和浮点型标量值、数组、常量、函数、
+  调用、控制流、短路逻辑以及运行时 I/O 调用；
+- 初始化：形状感知的聚合初始化和隐式零填充；
+- 目标：RV64GC，hard-float ABI，由 GCC 13.3 针对竞赛 sysroot
+  链接，使用 `/usr/bin/qemu-riscv64 -L <sysroot>` 运行；
+- 回归测试套件：`scripts/run-functional-all.sh` 当前所有
+  功能测试用例通过，`passed=100 failed=0 skipped=0`。
 
-This baseline is the oracle for later MIR pass and backend work. No optimizer
-or lowering change is accepted unless this result remains true.
+此基线是后续 MIR 遍和后端工作的 oracle。任何优化器或降级变更
+必须保持此结果为真，否则不予接受。
 
-## Frontend AST Boundary
+## 前端 AST 边界
 
-The parser AST is documented in `docs/frontend-ast.md`. It is the direct
-structured syntax tree produced by `Parser::parse_program` and intentionally
-does not perform semantic lowering.
+解析器 AST 在 `docs/frontend-ast.md` 中描述。它是
+`Parser::parse_program` 生成的直接结构化语法树，有意不执行语义降级。
 
-AST owns source shape:
+AST 拥有源码形态：
 
-- declarations, functions, blocks, statements, expressions, and initializer
-  lists;
-- source names as strings;
-- integer literal values and float literal spelling;
-- parser-level syntax validation.
+- 声明、函数、块、语句、表达式和初始化列表；
+- 以字符串形式保留的源码名称；
+- 整型字面值和浮点字面量拼写；
+- 解析器级语法验证。
 
-AST does not own final types, name resolution, const evaluation, cast
-insertion, initializer normalization, CFG construction, or backend lowering.
-Typed HIR starts at that boundary.
+AST 不拥有最终类型、名称解析、常量求值、转换插入、
+初始化规范化、CFG 构建或后端降级。类型化 HIR 从此边界开始。
 
-## Shared Types
+## 共享类型
 
-Use one canonical type model across HIR, MIR, and backend lowering:
+在 HIR、MIR 和后端降级中使用同一个规范的类型模型：
 
 ```text
 Type = Void | I32 | F32 | Ptr { pointee: ScalarType }
 ScalarType = I32 | F32
 ```
 
-Mapping from frontend syntax:
+从前端语法到类型的映射：
 
-- `int` lowers to `I32`.
-- `float` lowers to `F32`.
-- `void` is valid only as a function return type.
-- array objects keep element type plus dimensions in symbol metadata.
-- array parameters lower to pointer-like values; the first dimension is not a
-  runtime length, and later dimensions are compile-time strides.
+- `int` 降级为 `I32`。
+- `float` 降级为 `F32`。
+- `void` 仅作为函数返回类型有效。
+- 数组对象在符号元数据中保留元素类型和维度。
+- 数组参数降级为类指针值；第一维不是运行时长度，
+  后续维度为编译时跨步。
 
-Use one constant representation:
+使用统一的常量表示：
 
 ```text
 ConstValue = Int(i32) | Float(f32)
 ```
 
-Rules:
+规则：
 
-- integer constants are truncated to `i32` when materialized;
-- float constants are materialized as IEEE-754 single precision `f32`;
-- hexadecimal float literals are parsed before HIR construction;
-- implicit conversions are represented explicitly as casts after HIR typing.
+- 整型常量具体化时截断为 `i32`；
+- 浮点常量具体化为 IEEE-754 单精度 `f32`；
+- 十六进制浮点字面量在 HIR 构建之前解析；
+- 隐式转换在 HIR 类型检查后表示为显式转换。
 
-## Typed HIR
+## 类型化 HIR
 
-Typed HIR is the semantic form of the parsed AST. It should keep structured
-syntax but make all semantic decisions explicit.
+类型化 HIR 是解析后 AST 的语义形式。它应保留结构化语法，
+但将所有语义决策显式化。
 
-HIR owns:
+HIR 拥有：
 
-- global and local name resolution;
-- lexical scopes and shadowing;
-- function signatures, including runtime library signatures;
-- const scalar evaluation;
-- expression typing;
-- insertion of explicit casts;
-- array dimension evaluation;
-- aggregate initializer normalization.
+- 全局和局部名称解析；
+- 词法作用域和遮蔽；
+- 函数签名，包括运行时库签名；
+- 常量标量求值；
+- 表达式类型检查；
+- 显式转换的插入；
+- 数组维度求值；
+- 聚合初始化规范化。
 
-HIR must not own:
+HIR 不得拥有：
 
-- register allocation;
-- stack layout;
-- target ABI register selection;
-- instruction selection;
-- CFG-level optimization.
+- 寄存器分配；
+- 栈布局；
+- 目标 ABI 寄存器选择；
+- 指令选择；
+- CFG 级优化。
 
-Recommended HIR shape:
+推荐的 HIR 形态：
 
 ```text
 HirProgram {
@@ -119,7 +116,7 @@ HirExpr {
 }
 ```
 
-Important expression kinds:
+重要的表达式种类：
 
 - `Const(ConstValue)`
 - `Place(HirPlace)`
@@ -128,29 +125,29 @@ Important expression kinds:
 - `Binary { op, lhs, rhs }`
 - `Cast { expr, to }`
 
-HIR places should describe source-level memory locations:
+HIR 位置应描述源码级内存位置：
 
 ```text
 HirPlace { base: SymbolId, indices: Vec<HirExpr>, result: PlaceType }
 ```
 
-The HIR builder must reject or diagnose:
+HIR 构建器必须拒绝或诊断：
 
-- undefined names;
-- assigning to const scalar bindings;
-- using `void` as a value;
-- wrong function argument count;
-- non-scalar array indices;
-- too many array indices.
+- 未定义的名称；
+- 对 const 标量绑定赋值；
+- 将 `void` 用作值；
+- 函数参数数量错误；
+- 非标量数组索引；
+- 数组索引过多。
 
-The detailed first-version Typed HIR specification is in `docs/typed-hir.md`.
-HIR is now part of the default assembly path:
+详细的初版类型化 HIR 规范见 `docs/typed-hir.md`。
+HIR 现在已是默认汇编路径的一部分：
 
 ```text
 parse -> AST -> typed HIR -> CFG MIR -> RISC-V backend
 ```
 
-The CLI can write HIR and MIR side-path artifacts:
+CLI 可生成 HIR 和 MIR 旁路产物：
 
 ```sh
 compiler testcase.sy --emit-hir -o testcase.hir
@@ -158,14 +155,13 @@ compiler testcase.sy --emit-mir -o testcase.mir
 compiler testcase.sy --emit-mir-asm -o testcase.s
 ```
 
-The default assembly backend must continue to pass the full functional suite
-after every MIR change.
+默认汇编后端在每次 MIR 变更后必须继续通过完整的功能测试套件。
 
-## Aggregate Initialization
+## 聚合初始化
 
-Aggregate initialization should be normalized before MIR.
+聚合初始化应在 MIR 之前规范化。
 
-For each array object, HIR should produce:
+对于每个数组对象，HIR 应生成：
 
 ```text
 NormalizedInit {
@@ -175,29 +171,29 @@ NormalizedInit {
 }
 ```
 
-Rules:
+规则：
 
-- `elements.len() == product(dims)`.
-- `None` means implicit zero-fill.
-- nested brace lists advance by child aggregate size.
-- scalar entries advance by one element.
-- an empty list leaves all entries as `None`.
-- const global initializers are converted to `Vec<ConstValue>` immediately.
-- local runtime initializers keep `Option<HirExpr>` so MIR can emit stores only
-  for explicit non-zero or dynamic values after zero-fill.
+- `elements.len() == product(dims)`。
+- `None` 表示隐式零填充。
+- 嵌套大括号列表按子聚合大小前进。
+- 标量条目前进一个元素。
+- 空列表将所有条目设为 `None`。
+- 常量全局初始化列表立即转换为 `Vec<ConstValue>`。
+- 局部运行时初始化列表保留 `Option<HirExpr>`，以便 MIR
+  在零填充后仅为显式的非零或动态值发出存储。
 
-This keeps the already-fixed SysY/C initializer behavior out of the backend.
+这使已修复的 SysY/C 初始化行为脱离后端。
 
 ## CFG MIR
 
-MIR is the first control-flow graph form. It is lower-level than HIR:
+MIR 是第一个控制流图形式。它比 HIR 更底层：
 
-- no nested expressions;
-- every temporary has a concrete type;
-- each function is a list of basic blocks;
-- each basic block has statements and exactly one terminator.
+- 无嵌套表达式；
+- 每个临时变量有具体类型；
+- 每个函数是一组基本块；
+- 每个基本块有若干语句和恰好一个终结指令。
 
-Recommended MIR shape:
+推荐的 MIR 形态：
 
 ```text
 MirFunction {
@@ -214,7 +210,7 @@ BasicBlock {
 }
 ```
 
-Core MIR concepts:
+核心 MIR 概念：
 
 ```text
 Operand = Const(ConstValue) | Copy(Box<Place>) | Move(Box<Place>)
@@ -222,13 +218,13 @@ Place = Local(LocalId) | Global(SymbolId) | Deref(LocalId) | Index { base, index
 Rvalue = Use(Operand) | Unary | Binary | Cast | AddressOf(Place) | Load(Place)
 ```
 
-Statements:
+语句：
 
 - `Assign { place, rvalue }`
 - `Store { address, value, ty }`
 - `ZeroInit { place, elements, element }`
 
-Terminators:
+终结指令：
 
 - `Goto(BlockId)`
 - `SwitchBool { discr, false_target, true_target }`
@@ -236,42 +232,41 @@ Terminators:
 - `Return(Option<Operand>)`
 - `Unreachable`
 
-`break`, `continue`, `if`, `while`, and short-circuit operators are lowered to
-explicit block edges. Function calls are MIR terminators so argument evaluation
-and return destination are visible to later passes.
+`break`、`continue`、`if`、`while` 和短路运算符被降级为
+显式的基本块边。函数调用是 MIR 终结指令，以便参数求值
+和返回目标对后续遍历可见。
 
-The complete first CFG MIR design contract is in `docs/cfg-mir.md`. That
-document defines the intended module layout, IDs, locals, places, operands,
-rvalues, statements, terminators, builder interface, dump interface, and
-lowering rules.
+完整的首个 CFG MIR 设计契约见 `docs/cfg-mir.md`。该文档定义了
+预期的模块布局、ID、局部变量、位置、操作数、右值、语句、
+终结指令、构建器接口、转储接口和降级规则。
 
-## Backend Boundary
+## 后端边界
 
-RISC-V lowering consumes MIR, not HIR or AST.
+RISC-V 降级消费 MIR，而非 HIR 或 AST。
 
-The RISC-V backend owns:
+RISC-V 后端拥有：
 
-- mapping MIR types to integer or float register classes;
-- RV64GC hard-float ABI assignment for arguments and returns;
-- stack frame layout;
-- local spill slots;
-- global object emission;
-- instruction selection.
+- 将 MIR 类型映射到整型或浮点寄存器类；
+- RV64GC hard-float ABI 参数和返回值分配；
+- 栈帧布局；
+- 局部溢出槽；
+- 全局对象发射；
+- 指令选择。
 
-The backend must not redo:
+后端不得重做：
 
-- name resolution;
-- expression typing;
-- implicit cast insertion;
-- aggregate initializer shape handling;
-- constant folding beyond target materialization.
+- 名称解析；
+- 表达式类型推断；
+- 隐式转换插入；
+- 聚合初始化形状处理；
+- 超出目标具体化范围的常量折叠。
 
-The old direct AST assembly emitter has been removed. New backend work should
-target MIR or later target-specific peephole emission.
+旧的 AST 直出汇编发射器已删除。新的后端工作应面向 MIR
+或后续的目标特定窥孔发射。
 
-## Module Layout
+## 模块布局
 
-Keep this as a single Cargo package. Add logical modules under `src/`:
+保持单一 Cargo package。在 `src/` 下添加逻辑模块：
 
 ```text
 src/hir/lib.rs
@@ -279,16 +274,15 @@ src/mir/lib.rs
 src/codegen/mir_riscv.rs
 ```
 
-If typed IDs or arenas become useful, add them under:
+如果需要类型化 ID 或 Arena，添加到：
 
 ```text
 src/collection.rs
 ```
 
-Do not create workspace crates for the first IR migration.
+首次 IR 迁移不要创建工作区 crate。
 
-Typed HIR is already organized as a directory module with `src/hir/lib.rs` as
-its entry point:
+类型化 HIR 已组织为目录模块，以 `src/hir/lib.rs` 为入口点：
 
 ```text
 src/hir/lib.rs
@@ -299,4 +293,4 @@ src/hir/builder.rs
 src/hir/dump.rs
 ```
 
-Do not use `mod.rs`.
+不要使用 `mod.rs`。
