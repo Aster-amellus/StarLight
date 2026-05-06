@@ -17,7 +17,14 @@ temp_result/functional-all/<case>/actual.out
 temp_result/functional-all/<case>/diff.txt
 ```
 
-HIR/MIR dumps are not required before the corresponding implementation phase.
+HIR and MIR dumps are currently implemented and can be generated with:
+
+```sh
+compiler testcase.sy --emit-hir -o testcase.hir
+compiler testcase.sy --emit-mir -o testcase.mir
+compiler testcase.sy -S -o testcase.s
+compiler testcase.sy --emit-mir-asm -o testcase.s
+```
 
 ## General Rules
 
@@ -60,11 +67,12 @@ Representative HIR examples:
 
 ```text
 let x: f32 = cast<i32 -> f32>(i32:2)
-if cast<f32 -> bool>(x) then bb-like-structured-stmt
-call putfloat(x: f32) -> i32
+if x: f32 then structured-stmt
+call putfloat(x: f32): i32
 ```
 
 HIR remains structured, so `if` and `while` may print as nested statements.
+Truth conversion is handled by MIR lowering, not as a HIR boolean cast.
 
 ## MIR Dump Shape
 

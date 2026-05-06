@@ -1,24 +1,29 @@
 # StarLight Compiler
 
-Initial Rust 1.85 / Edition 2024 SysY compiler scaffold targeting RV64GC assembly.
+Rust 1.85 / Edition 2024 SysY compiler targeting RV64GC assembly.
 
 The executable follows the contest CLI shape:
 
 ```sh
 compiler testcase.sy -S -o testcase.s
 compiler testcase.sy -S -o testcase.s -O1
+compiler testcase.sy --emit-hir -o testcase.hir
+compiler testcase.sy --emit-mir -o testcase.mir
+compiler testcase.sy --emit-mir-asm -o testcase.s
 ```
 
-The first implementation focuses on a correct, reviewable baseline:
+The implementation focuses on a correct, reviewable baseline:
 
 - no third-party crates;
 - Cargo-standard `src/lib.rs` plus `src/main.rs`;
 - no `mod.rs` files;
 - handwritten lexer/parser and a simple RV64GC backend;
-- room for TIR/MIR passes without committing to heavy abstractions too early.
+- room for HIR/MIR passes without committing to heavy abstractions too early.
 
 Current backend coverage:
 
+- default `-S`: typed HIR to CFG MIR to RV64GC backend;
+- `--emit-mir-asm`: explicit MIR-to-RV64GC assembly output for debugging;
 - supported: integer and float globals, local variables, constants, arrays,
   functions, calls, control flow, short-circuit logic, `starttime`/`stoptime`
   lowering, SysY runtime I/O calls, and RV64GC assembly accepted by
@@ -46,9 +51,9 @@ scripts/bench-vs-gcc.sh
 
 The functional batch runners write real comparison artifacts under
 `temp_result/functional-nonfloat/` or `temp_result/functional-all/`: each case
-directory contains the generated assembly (`*.s`), linked ELF, `expected.out`,
-`actual.out`, `diff.txt`, and runtime logs. Future IR dumps should be placed
-beside the assembly in the same case directory.
+directory contains the generated HIR (`*.hir`), generated assembly (`*.s`),
+generated MIR (`*.mir`), linked ELF, `expected.out`, `actual.out`, `diff.txt`,
+and runtime logs.
 
 The scripts prefer the workspace-local contest-style toolchain at
 `.toolchains/contest-riscv64-gcc13` when present:
@@ -76,15 +81,21 @@ GCC baseline comparison:
   simple SysY integer constants can be used as C file-scope array bounds. The
   normalized C copy is saved as `*.gcc.c` beside `*.gcc.s`.
 
-Next-phase IR and backend design notes:
+Architecture reading path:
 
+- `docs/compiler-architecture.md`: current end-to-end architecture, data flow,
+  key data structures, backend bottlenecks, and optimization entry points.
+- `docs/frontend-ast.md`
 - `docs/typed-hir.md`
-- `docs/next-design.md`
+- `docs/cfg-mir.md`
 - `docs/ir-design.md`
 - `docs/ir-migration.md`
 - `docs/ir-text-format.md`
+- `docs/next-design.md`
 
-Typed HIR is currently implemented as a side path for semantic checking and
-stable dumps. Library users can call `build_typed_hir(source)` or
-`compile_to_hir_dump(source)`; assembly generation still uses the existing
-AST-to-RV64GC backend.
+Typed HIR is available for semantic checking and stable dumps. Library users
+can call `build_typed_hir(source)` or
+`compile_to_hir_dump(source)`. CFG MIR is the default lowering input for
+assembly generation through `compile_to_asm(source, options)`, and can still be
+inspected through `build_mir(source)` and `compile_to_mir_dump(source)`.
+The old direct AST assembly backend has been removed.

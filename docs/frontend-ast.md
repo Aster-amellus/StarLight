@@ -8,12 +8,12 @@ The current pipeline is:
 
 ```text
 source -> lexer tokens -> parser AST
-AST -> current RISC-V backend
 AST -> typed HIR builder/dump
+AST -> typed HIR -> CFG MIR -> RV64GC backend
 ```
 
-The AST remains the compatibility boundary while HIR, MIR, and the final
-backend migration are introduced incrementally.
+The AST is the parser/semantic-analysis boundary. The default assembly path no
+longer lowers directly from AST.
 
 ## Module Layout
 

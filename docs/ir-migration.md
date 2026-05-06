@@ -1,30 +1,26 @@
-# StarLight IR Migration Plan
+# StarLight IR Migration Status
 
-The migration should be incremental. Each step must preserve the current
-functional baseline before the next step starts.
-
-## Step 0: Freeze the Baseline
-
-Before adding IR implementation, record the current state:
-
-```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --all-features
-scripts/run-functional-all.sh
-```
-
-Acceptance:
+The IR migration is complete for the default compiler path. The current public
+assembly pipeline is:
 
 ```text
-SUMMARY passed=99 failed=0 skipped=0
+source -> AST -> typed HIR -> CFG MIR -> RV64GC assembly
 ```
 
-The generated artifacts remain under `temp_result/functional-all/`.
+The removed path was:
 
-## Step 1: Add Typed HIR Design And Data Structures
+```text
+source -> AST -> direct RV64GC assembly
+```
 
-Add `docs/typed-hir.md` and a directory-backed HIR module:
+`src/codegen/riscv.rs`, `--emit-ast-asm`, and `STARLIGHT_BACKEND=ast` are no
+longer part of the project.
+
+## Completed Milestones
+
+## Step 1: Typed HIR Design And Data Structures
+
+Typed HIR lives under:
 
 ```text
 src/hir/lib.rs
@@ -35,149 +31,135 @@ src/hir/builder.rs
 src/hir/dump.rs
 ```
 
-The HIR module must be managed by `src/hir/lib.rs`; do not use `mod.rs`.
-Include the type model, symbol IDs, function signatures, typed expressions,
-places, statements, and normalized initializers described in
-`docs/typed-hir.md`.
+It owns semantic checks, symbol IDs, type information, explicit casts, const
+evaluation, and normalized initializers.
 
-Do not switch code generation yet.
+## Step 2: AST To Typed HIR
 
-Acceptance:
+`build_typed_hir(source)` parses source into AST and builds `HirProgram`.
 
-- parser and current backend behavior are unchanged;
-- new HIR structs compile and have focused unit tests for construction helpers;
-- full functional suite still passes.
+The builder:
 
-## Step 2: Build HIR From AST
+- installs SysY runtime signatures;
+- collects user function signatures before lowering bodies;
+- resolves names with lexical scopes;
+- evaluates const scalars and array dimensions;
+- inserts explicit scalar casts;
+- normalizes aggregate initializers.
 
-Add a HIR builder that consumes `frontend::ast::Program`.
+## Step 3: HIR Artifact Output
 
-The builder must:
-
-- collect function signatures before lowering bodies;
-- install runtime library signatures;
-- resolve names with lexical scopes;
-- evaluate const scalars and array dimensions;
-- normalize aggregate initializers;
-- attach final types to every expression;
-- insert explicit casts for int/float conversions.
-
-The public assembly compile path still uses the current backend. Add only
-library-level HIR APIs in this step:
-
-```rust
-build_typed_hir(source)
-compile_to_hir_dump(source)
-```
-
-Acceptance:
-
-- add unit tests for `04_arr_defn3`, `95_float`, and shadowing from
-  `54_hidden_var`;
-- HIR construction succeeds for all functional cases;
-- full functional suite still passes through the old backend.
-
-## Step 3: Add HIR Dump
-
-Add stable HIR text output under `src/hir/dump.rs`.
-
-The dump must:
-
-- be deterministic across runs;
-- use stable function/global names from the source;
-- print explicit casts;
-- print normalized initializer entries;
-- avoid memory addresses, hash map iteration order, or debug formatting.
-
-Add a CLI flag only after the dump format is stable:
+The CLI can emit stable HIR text:
 
 ```sh
 compiler testcase.sy --emit-hir -o testcase.hir
 ```
 
-Until the CLI flag exists, tests can call the library-level dump function.
+Functional runners write `<case>.hir` beside generated assembly and real output
+artifacts under `temp_result/`.
 
-Acceptance:
+## Step 4: CFG MIR Design And Implementation
 
-- selected HIR snapshot tests cover arrays, float casts, calls, and loops;
-- full functional suite still passes.
+CFG MIR lives under:
 
-## Step 4: Add CFG MIR Data Structures
+```text
+src/mir/lib.rs
+src/mir/tree.rs
+src/mir/builder.rs
+src/mir/dump.rs
+```
 
-Add `src/mir.rs` with function bodies, locals, places, operands, rvalues,
-statements, basic blocks, and terminators.
+MIR owns explicit basic blocks, locals, places, operands, rvalues, statements,
+and terminators. It lowers structured HIR control flow, including `if`,
+`while`, `break`, `continue`, and short-circuit `&&` / `||`, into block edges.
 
-Do not lower from HIR yet.
+## Step 5: MIR Artifact Output
 
-Acceptance:
-
-- MIR structs compile;
-- unit tests can build a minimal `main -> return 0` MIR body;
-- full functional suite still passes.
-
-## Step 5: Lower HIR To MIR
-
-Implement HIR-to-MIR lowering.
-
-Required behavior:
-
-- create locals for params, variables, and temporaries;
-- lower expression trees into flat operands and rvalues;
-- lower assignments into place writes;
-- lower `if`, `while`, `break`, `continue`, `&&`, and `||` into block edges;
-- lower calls into `Terminator::Call`;
-- lower returns into writes to the return place plus `Return`;
-- lower normalized local array initialization into `ZeroInit` plus explicit
-  stores.
-
-Acceptance:
-
-- MIR construction succeeds for all functional cases;
-- add tests for `69_expr_eval`, `87_many_params`, and `99_matrix_tran`;
-- full functional suite still passes through the old backend.
-
-## Step 6: Add MIR Dump
-
-Extend `ir_dump.rs` with stable MIR text output.
-
-Add a CLI flag after the format is stable:
+The CLI can emit stable MIR text:
 
 ```sh
 compiler testcase.sy --emit-mir -o testcase.mir
 ```
 
-Acceptance:
+The dump lists globals, function locals, basic blocks, statements, and
+terminators in deterministic order.
 
-- each function dump lists locals, block labels, statements, and terminators;
-- selected MIR snapshots are stable;
-- full functional suite still passes.
+## Step 6: MIR To RV64GC Backend
 
-## Step 7: Lower MIR To RISC-V
+Default assembly generation consumes MIR:
 
-Refactor `src/codegen/riscv.rs` so the backend consumes MIR.
-
-Keep the old AST backend available internally until the MIR backend passes the
-full suite. The final public path should become:
-
-```text
-parse -> HIR -> MIR -> RISC-V
+```sh
+compiler testcase.sy -S -o testcase.s
 ```
 
-Acceptance:
+The debug alias also consumes MIR:
+
+```sh
+compiler testcase.sy --emit-mir-asm -o testcase.s
+```
+
+Both modes use `codegen::mir_riscv::MirRiscvCodegen`.
+
+Acceptance for the completed migration:
 
 - generated assembly links with the contest GCC 13.3 RV64GC sysroot;
-- `scripts/run-functional-all.sh` reports `passed=99 failed=0 skipped=0`;
-- remove or quarantine the old direct AST backend only after the MIR backend is
-  the default and fully passing.
+- `scripts/run-functional-all.sh` reports `passed=100 failed=0 skipped=0`;
+- old AST assembly backend entry points are absent from CLI, scripts, and code.
 
-## Step 8: Only Then Add Optimization Passes
+## Current Validation Gate
 
-After MIR codegen is correct, add simple MIR passes in small increments:
+Before changing IR or backend behavior, run:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+scripts/run-functional-all.sh temp_result/functional-all
+```
+
+Expected functional summary:
+
+```text
+SUMMARY passed=100 failed=0 skipped=0
+```
+
+## Next Phase: O1 Optimization
+
+The next phase should add a real MIR pass pipeline, not another IR layer.
+
+Recommended first module:
+
+```text
+src/mir/passes.rs
+```
+
+Recommended public entry:
+
+```rust
+pub trait MirPass {
+    fn name(&self) -> &'static str;
+    fn run(&mut self, program: &mut MirProgram) -> Result<(), CompileError>;
+}
+
+pub fn run_o1_passes(program: &mut MirProgram) -> Result<(), CompileError>;
+```
+
+`CompileOptions.optimize` should select this pass pipeline between MIR
+construction and RISC-V lowering:
+
+```text
+build_mir -> run_o1_passes -> MirRiscvCodegen
+```
+
+First low-risk passes:
 
 - simplify empty blocks and redundant gotos;
-- constant fold MIR rvalues;
+- constant fold MIR integer rvalues;
 - remove unreachable blocks;
-- remove dead temporaries.
+- remove dead temporary assignments with no side effects.
 
-Do not add SSA, register allocation, MemorySSA, or larger optimizations before
-the MIR backend is correct.
+Backend work should be target-specific and local, for example immediate-form
+instruction selection and reducing stack traffic for obviously dead temps.
+
+Do not add SSA, global register allocation, MemorySSA, or broad alias analysis
+before the MIR pass pipeline and benchmark comparison are stable.

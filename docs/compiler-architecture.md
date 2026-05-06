@@ -1,0 +1,568 @@
+# StarLight Compiler Architecture
+
+本文是 StarLight 的主架构文档。它面向第一次接手这个项目的人，目标是让读者知道每一层为什么存在、每个关键数据结构负责什么、当前代码为什么正确但慢，以及后续优化应该从哪里下手。
+
+当前默认编译路径是：
+
+```text
+source.sy
+  -> frontend::lexer
+  -> frontend::parser
+  -> frontend::ast::Program
+  -> hir::HirProgram
+  -> mir::MirProgram
+  -> codegen::mir_riscv::MirRiscvCodegen
+  -> RV64GC assembly
+```
+
+旧的 AST 直出汇编后端已经删除。`-S` 和 `--emit-mir-asm` 都走 MIR 到 RISC-V 的路径。
+
+## Project Shape
+
+StarLight 是一个单 Cargo package：
+
+```text
+Cargo.toml
+src/
+  lib.rs
+  main.rs
+  collection.rs
+  error.rs
+  frontend.rs
+  frontend/
+  hir/
+  mir/
+  codegen.rs
+  codegen/
+tests/
+scripts/
+docs/
+```
+
+约束：
+
+- Rust edition 2024，MSRV 为 Rust 1.85。
+- 不使用第三方 crate。
+- 不使用 `mod.rs`。
+- `src/lib.rs` 是库入口，`src/main.rs` 是 CLI 薄壳。
+- HIR 和 MIR 是 `src/hir/lib.rs`、`src/mir/lib.rs` 管理的目录模块。
+
+`Cargo.toml` 开启了 workspace lint：
+
+```toml
+unsafe_code = "forbid"
+unwrap_used = "warn"
+expect_used = "warn"
+todo = "warn"
+dbg_macro = "warn"
+```
+
+所以这个项目更偏“比赛可复现工程”，不是依赖丰富的生态型 CLI 项目。
+
+## Public API And CLI
+
+库入口在 `src/lib.rs`：
+
+```rust
+pub fn compile_to_asm(source: &str, options: CompileOptions) -> Result<String, CompileError>;
+pub fn compile_to_asm_via_mir(source: &str, options: CompileOptions) -> Result<String, CompileError>;
+pub fn build_typed_hir(source: &str) -> Result<hir::HirProgram, CompileError>;
+pub fn compile_to_hir_dump(source: &str) -> Result<String, CompileError>;
+pub fn build_mir(source: &str) -> Result<mir::MirProgram, CompileError>;
+pub fn compile_to_mir_dump(source: &str) -> Result<String, CompileError>;
+```
+
+核心调用链：
+
+```text
+compile_to_asm
+  -> compile_to_asm_via_mir
+  -> build_mir
+  -> build_typed_hir
+  -> Parser::parse_program
+  -> MirRiscvCodegen::emit_program
+```
+
+CLI 在 `src/main.rs`，支持：
+
+```sh
+compiler testcase.sy -S -o testcase.s
+compiler testcase.sy -S -o testcase.s -O1
+compiler testcase.sy --emit-hir -o testcase.hir
+compiler testcase.sy --emit-mir -o testcase.mir
+compiler testcase.sy --emit-mir-asm -o testcase.s
+```
+
+`-O1` 会解析到 `CompileOptions.optimize`。当前它还没有接入 MIR pass pipeline，所以它是下一阶段优化工作的预留入口。
+
+`main` 会启动 64 MiB 栈的 worker thread。这个设计是为了应对深递归表达式、深嵌套语句和大测试样例，避免默认线程栈不足。
+
+## Shared Infrastructure
+
+### Error
+
+`src/error.rs` 定义：
+
+```rust
+Span
+Diagnostic
+CompileError
+```
+
+`CompileError` 是整个编译管线的统一错误类型。当前很多 AST/HIR 节点没有完整 span，所以不少语义错误是 spanless diagnostic。更好的错误体验应从 lexer token span 一路传到 AST/HIR。
+
+### Typed IDs And Arena
+
+`src/collection.rs` 定义：
+
+```rust
+Id<T>
+Arena<T>
+```
+
+`Id<T>` 是带 phantom type 的 `u32` 索引。典型别名：
+
+```rust
+pub type SymbolId = Id<Symbol>;
+pub type LocalId = Id<LocalDecl>;
+pub type BasicBlockId = Id<BasicBlock>;
+```
+
+好处是 `SymbolId`、`LocalId`、`BasicBlockId` 不能互相误用。
+
+`Arena<T>` 是 `Vec<T>` 包装，`push` 返回稳定 ID，`iter` 按插入顺序遍历。这个设计让 symbol、local、basic block 的 dump 顺序稳定。
+
+限制是：Arena 当前不支持删除。未来 MIR pass 如果要删 block 或 local，通常要选择：
+
+- 重建 arena 并 remap IDs；
+- 或保留 arena，逻辑上跳过不可达块；
+- 或在 pass 后做一次 compact。
+
+优化阶段应优先选择重建和 remap，避免 backend 看到悬空 block target。
+
+## Frontend AST
+
+AST 在 `src/frontend/ast.rs`，由 `Lexer` 和 `Parser` 产生。
+
+AST 的职责是保留源码语法结构，不做语义分析：
+
+```rust
+Program { items }
+Item::Decl | Item::Function
+Stmt::Block | Empty | Expr | Assign | If | While | Break | Continue | Return
+Expr::Int | Float | LValue | Call | Unary | Binary
+```
+
+AST 中名字仍是 `String`，类型仍是 source-level `ast::Type`，数组维度仍是 `Vec<Expr>`。
+
+AST 不负责：
+
+- 名字解析；
+- 类型检查；
+- implicit cast；
+- const evaluation；
+- initializer flatten；
+- CFG construction；
+- ABI 和寄存器选择。
+
+这些语义从 typed HIR 开始。
+
+### Parser Boundary
+
+`Parser::new(source)` 先跑 lexer，保存 token 列表。`parse_program` 消费 token 到 EOF。
+
+表达式解析使用分层优先级/递归下降。赋值语句的处理方式是：先解析一个表达式，如果后面跟 `=`，要求这个表达式必须是 `Expr::LValue`。
+
+`Expr::Float(String)` 保留 token 原始拼写，是为了让 HIR 正确处理十六进制浮点字面量。
+
+## Typed HIR
+
+HIR 在 `src/hir/`。它是 AST 之后的第一层语义 IR。
+
+HIR 的职责：
+
+- 安装 SysY runtime 函数签名；
+- 收集函数签名；
+- 收集全局声明；
+- 建立函数体；
+- 名字解析；
+- lexical scope 和 shadowing；
+- 类型检查；
+- 插入显式 cast；
+- const scalar 求值；
+- array dimension 求值；
+- aggregate initializer 归一化。
+
+入口：
+
+```rust
+pub fn build_typed_hir(ast: &ast::Program) -> Result<HirProgram, CompileError>;
+```
+
+核心流程在 `HirBuilder::build`：
+
+```text
+install_runtime_functions
+collect_function_signatures
+collect_global_decls
+build_function_bodies
+```
+
+这个顺序很重要。函数签名先收集，函数体里就可以调用后面定义的函数；全局符号先进入表，局部构建时才能正确 shadow。
+
+### Symbol Model
+
+`src/hir/symbol.rs` 定义：
+
+```rust
+SymbolTable
+ScopeStack
+Symbol
+SymbolKind
+FunctionSig
+ParamSig
+```
+
+`SymbolKind` 区分：
+
+```rust
+ConstScalar
+GlobalObject
+LocalObject
+Param
+Function
+RuntimeFunction
+```
+
+`ScopeStack` 使用 `Vec<BTreeMap<String, SymbolId>>`。查找从内层到外层，插入只检查当前作用域是否重复。
+
+`ParamSig::array(element, dims)` 表示数组参数衰变成 pointer-like 参数。首维不作为运行时长度，后续维度用于 stride。
+
+### Type Model
+
+`src/hir/types.rs` 定义：
+
+```rust
+ScalarType = I32 | F32
+HirType = Void | I32 | F32 | Pointer { pointee }
+ValueType = Void | Scalar(ScalarType) | Pointer { pointee }
+ArrayType { element, dims }
+ConstValue = I32(i32) | F32(u32)
+```
+
+`ConstValue::F32` 存的是 IEEE-754 bits，不存 `f32` 本身。这让 dump 和比较稳定，不受十进制格式影响。
+
+### HIR Tree
+
+`src/hir/tree.rs` 的核心节点：
+
+```rust
+HirProgram { symbols, globals, functions }
+HirFunction { symbol, ret, params, body }
+HirExpr { ty, kind }
+HirPlace { base, indices, result }
+NormalizedInit { element, dims, elements }
+```
+
+`HirExpr` 每个表达式都有 `ValueType`。隐式 int/float 转换在 HIR 中变成显式：
+
+```rust
+HirExprKind::Cast { expr, to }
+```
+
+`HirPlace` 的 `base` 已经是 `SymbolId`，不再是字符串。`result` 描述索引后的结果类型：
+
+```rust
+Scalar
+Array
+Pointer
+```
+
+数组初始化在 HIR 归一化。局部数组 initializer 保留为：
+
+```rust
+Vec<Option<HirExpr>>
+```
+
+`None` 表示隐式零填充，`Some(expr)` 表示显式元素。全局初始化会变成 `GlobalInit::Zero` 或 `GlobalInit::ConstWords`。
+
+### HIR Design Tradeoff
+
+HIR 仍保留结构化语句和嵌套表达式。这让语义分析清楚，但不适合做 CFG 优化。不要在 HIR 做 basic block、跳转清理、寄存器分配或 ABI lowering。
+
+## CFG MIR
+
+MIR 在 `src/mir/`。它是第一层显式控制流图 IR，也是后续优化的主要位置。
+
+入口：
+
+```rust
+pub fn build_mir(hir: &HirProgram) -> Result<MirProgram, CompileError>;
+```
+
+核心结构：
+
+```rust
+MirProgram {
+    symbols: SymbolTable,
+    globals: Vec<MirGlobal>,
+    functions: Vec<MirFunction>,
+}
+
+MirFunction {
+    symbol: SymbolId,
+    sig: FunctionSig,
+    locals: Arena<LocalDecl>,
+    blocks: Arena<BasicBlock>,
+    entry: BasicBlockId,
+}
+```
+
+一个 basic block 是：
+
+```rust
+BasicBlock {
+    statements: Vec<Statement>,
+    terminator: Terminator,
+}
+```
+
+MIR 的核心思想是：块内是线性语句，块尾是唯一控制流出口。
+
+### Locals
+
+`LocalKind`：
+
+```rust
+Param
+Source
+Temp
+ReturnSlot
+```
+
+- `Param` 是函数参数；
+- `Source` 是源码变量或数组对象；
+- `Temp` 是 lowering 表达式时产生的临时值；
+- `ReturnSlot` 是调用/返回等需要显式存放返回值时的槽。
+
+当前 MIR 会产生大量 `Temp`，后端又会为每个 local 分配栈槽。这是性能差的主要原因之一。
+
+### Place, Operand, Rvalue
+
+`Place` 描述内存位置：
+
+```rust
+Local(LocalId)
+Global(SymbolId)
+Deref(LocalId)
+Index { base, index, stride, element }
+```
+
+`Operand` 描述可读值：
+
+```rust
+Const(ConstValue)
+Copy(Box<Place>)
+Move(Box<Place>)
+```
+
+`Rvalue` 描述赋值右侧：
+
+```rust
+Use(Operand)
+Unary { op, arg, ty }
+Binary { op, lhs, rhs, ty }
+Cast { arg, from, to }
+AddressOf(Place)
+Load(Place)
+```
+
+`Statement`：
+
+```rust
+Assign { place, rvalue }
+Store { address, value, ty }
+ZeroInit { place, elements, element }
+```
+
+`Terminator`：
+
+```rust
+Goto(target)
+SwitchBool { discr, false_target, true_target }
+Call { callee, args, destination, target }
+Return(value)
+Unreachable
+```
+
+函数调用被设计成 terminator，而不是普通 rvalue。这样 backend 能清楚看到 ABI boundary，后续 pass 也能把 call 当成强副作用边界。
+
+### HIR To MIR Lowering
+
+MIR lowering 的核心在 `src/mir/builder.rs::FunctionBuilder`。
+
+结构化语句转换：
+
+```text
+block      -> 线性 lower block items
+if         -> cond block + then/else/join blocks
+while      -> head/body/exit blocks
+break      -> goto loop exit
+continue   -> goto loop head
+return     -> Return terminator
+```
+
+表达式转换：
+
+```text
+const       -> Operand::Const
+scalar place -> Operand::Copy(place)
+array place  -> AddressOf(place) into temp
+unary/binary/cast -> lower operands, assign rvalue to temp
+call        -> Terminator::Call + destination temp
+```
+
+短路逻辑 `&&` 和 `||` 在 MIR lowering 中展开成 blocks，不允许后端再看到 eager `And`/`Or`。
+
+## RISC-V Backend
+
+后端在 `src/codegen/mir_riscv.rs`。它消费 `MirProgram`，不再访问 AST 或 HIR tree。
+
+主要职责：
+
+- 发射 `.text` 和 `.data`；
+- 为每个函数建立 stack frame；
+- 保存/恢复 `ra` 和 `s0`；
+- 根据 RISC-V hard-float ABI 存放参数；
+- 为 MIR local 分配栈槽；
+- 把 `Place` 转成地址；
+- 把 `Operand` 装入 `t0` 或 `ft0`；
+- 发射整数/浮点算术、比较、转换；
+- 发射 call、return、branch、global data。
+
+当前策略是 stack-heavy：
+
+```text
+load lhs
+push lhs to stack
+load rhs
+pop lhs to t1/ft1
+compute
+store temp
+reload temp later
+```
+
+这个策略正确、简单、容易 debug，但性能差。benchmark 分数低是合理的，不是因为 MIR pipeline 错，而是因为 temp 和栈流量太多。
+
+### Backend Boundaries
+
+后端可以做：
+
+- ABI register assignment；
+- stack frame layout；
+- instruction selection；
+- immediate materialization；
+- target-specific peephole。
+
+后端不应该做：
+
+- 名字解析；
+- 类型检查；
+- 隐式 cast 插入；
+- initializer 语义解释；
+- CFG 语义优化。
+
+## Dumps And Artifacts
+
+HIR dump：
+
+```sh
+compiler testcase.sy --emit-hir -o testcase.hir
+```
+
+MIR dump：
+
+```sh
+compiler testcase.sy --emit-mir -o testcase.mir
+```
+
+Assembly：
+
+```sh
+compiler testcase.sy -S -o testcase.s
+```
+
+Functional runner 会在 `temp_result/functional-all/<case>/` 下生成：
+
+```text
+<case>.hir
+<case>.mir
+<case>.s
+<case>.elf
+expected.out
+actual.out
+diff.txt
+run.err
+```
+
+这些 artifact 是调试 correctness 的第一入口。
+
+## Testing And Validation
+
+Rust 侧：
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+```
+
+RISC-V functional：
+
+```sh
+scripts/run-functional-all.sh temp_result/functional-all
+```
+
+GCC baseline：
+
+```sh
+RUNS=3 TIMEOUT=20s scripts/bench-vs-gcc.sh Test_Cases/RISCV-1 temp_result/bench-vs-gcc
+```
+
+Functional 是 correctness oracle。Benchmark 只能在 correctness 全绿后使用。
+
+## Optimization Entry Points
+
+优化不应放在 AST，也不应优先放在 HIR。
+
+推荐顺序：
+
+```text
+AST: syntax only
+HIR: semantic only
+MIR: target-independent optimization
+RISC-V backend: target-specific peephole and ABI lowering
+```
+
+第一批 low-hanging fruit：
+
+- `SimplifyCfg`：删不可达块，折叠空块和多余 goto；
+- `ConstFold`：折叠整数常量的一元、二元、比较和安全 cast；
+- `DeadTempElim`：删除无 use、无副作用的 temp 赋值；
+- backend peephole：`x + const` 使用 `addi`，减少 `li + addw`；
+- frame cleanup：不为完全未引用的 temp 分配栈槽。
+
+可作为亮点但风险更高的优化：
+
+- `mem2reg-lite`：局部 scalar temp 寄存器化；
+- `LoopInvariantCodeMotion-lite`：只提升无 call/store 影响的简单循环不变量；
+- `StrengthReduction`：数组 stride 乘法、乘以 2 的幂改 shift；
+- conservative alias analysis：先只证明不同 local/global object 不 alias，所有 pointer param 保守 alias。
+
+不要第一批就上 SSA、全局寄存器分配、MemorySSA 或复杂 AA。当前基础设施还不够，先让 pass pipeline 和 benchmark 闭环稳定。
+
+## Known Cleanup Notes
+
+- `docs/cfg-mir.md` 是正式 MIR 设计文档，应保留。
+- `docs/architecture-analysis.md` 曾是旧架构快照，现在只作为跳转说明，避免保存过期的 AST 后端信息。
+- 根目录 `07_const_var_defn3.sy` 的删除状态不属于架构文档范畴，整理文档时不处理。

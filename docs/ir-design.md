@@ -1,7 +1,6 @@
 # StarLight IR Design
 
-StarLight should move from the current direct AST-to-RV64GC backend to an
-explicit pipeline:
+StarLight now uses an explicit IR pipeline for default assembly generation:
 
 ```text
 AST -> typed HIR -> CFG MIR -> RISC-V lowering
@@ -21,10 +20,28 @@ The current compiler already has an end-to-end correctness baseline:
 - target: RV64GC with hard-float ABI, linked by GCC 13.3 against the contest
   sysroot and run with `/usr/bin/qemu-riscv64 -L <sysroot>`;
 - regression suite: `scripts/run-functional-all.sh` currently passes all
-  functional cases with `passed=99 failed=0 skipped=0`.
+  functional cases with `passed=100 failed=0 skipped=0`.
 
-This baseline is the oracle while IR is introduced. No IR migration step is
-accepted unless this result remains true.
+This baseline is the oracle for later MIR pass and backend work. No optimizer
+or lowering change is accepted unless this result remains true.
+
+## Frontend AST Boundary
+
+The parser AST is documented in `docs/frontend-ast.md`. It is the direct
+structured syntax tree produced by `Parser::parse_program` and intentionally
+does not perform semantic lowering.
+
+AST owns source shape:
+
+- declarations, functions, blocks, statements, expressions, and initializer
+  lists;
+- source names as strings;
+- integer literal values and float literal spelling;
+- parser-level syntax validation.
+
+AST does not own final types, name resolution, const evaluation, cast
+insertion, initializer normalization, CFG construction, or backend lowering.
+Typed HIR starts at that boundary.
 
 ## Shared Types
 
@@ -90,14 +107,14 @@ HirProgram {
 }
 
 HirFunction {
-  name: SymbolId,
-  ret: Type,
+  symbol: SymbolId,
+  ret: HirType,
   params: Vec<HirParam>,
   body: HirBlock,
 }
 
 HirExpr {
-  ty: Type,
+  ty: ValueType,
   kind: HirExprKind,
 }
 ```
@@ -105,7 +122,7 @@ HirExpr {
 Important expression kinds:
 
 - `Const(ConstValue)`
-- `LValue(HirPlace)`
+- `Place(HirPlace)`
 - `Call { callee, args }`
 - `Unary { op, expr }`
 - `Binary { op, lhs, rhs }`
@@ -114,7 +131,7 @@ Important expression kinds:
 HIR places should describe source-level memory locations:
 
 ```text
-HirPlace = Symbol(SymbolId) + indices: Vec<HirExpr>
+HirPlace { base: SymbolId, indices: Vec<HirExpr>, result: PlaceType }
 ```
 
 The HIR builder must reject or diagnose:
@@ -127,15 +144,22 @@ The HIR builder must reject or diagnose:
 - too many array indices.
 
 The detailed first-version Typed HIR specification is in `docs/typed-hir.md`.
-That phase keeps HIR as a side path:
+HIR is now part of the default assembly path:
 
 ```text
-parse -> AST -> typed HIR check/dump
-parse -> AST -> current RISC-V backend
+parse -> AST -> typed HIR -> CFG MIR -> RISC-V backend
 ```
 
-The current backend must not be switched to HIR until the later MIR migration
-step is ready.
+The CLI can write HIR and MIR side-path artifacts:
+
+```sh
+compiler testcase.sy --emit-hir -o testcase.hir
+compiler testcase.sy --emit-mir -o testcase.mir
+compiler testcase.sy --emit-mir-asm -o testcase.s
+```
+
+The default assembly backend must continue to pass the full functional suite
+after every MIR change.
 
 ## Aggregate Initialization
 
@@ -177,10 +201,11 @@ Recommended MIR shape:
 
 ```text
 MirFunction {
-  name: SymbolId,
+  symbol: SymbolId,
   sig: FunctionSig,
-  locals: Vec<LocalDecl>,
-  blocks: Vec<BasicBlock>,
+  locals: Arena<LocalDecl>,
+  blocks: Arena<BasicBlock>,
+  entry: BasicBlockId,
 }
 
 BasicBlock {
@@ -192,27 +217,33 @@ BasicBlock {
 Core MIR concepts:
 
 ```text
-Operand = Const(ConstValue) | Copy(Place) | Move(Place)
+Operand = Const(ConstValue) | Copy(Box<Place>) | Move(Box<Place>)
 Place = Local(LocalId) | Global(SymbolId) | Deref(LocalId) | Index { base, index, stride }
-Rvalue = Use(Operand) | UnaryOp | BinaryOp | Cast | AddressOf(Place)
+Rvalue = Use(Operand) | Unary | Binary | Cast | AddressOf(Place) | Load(Place)
 ```
 
 Statements:
 
 - `Assign { place, rvalue }`
-- `Store { address, value }`
-- `ZeroInit { place, elements }`
+- `Store { address, value, ty }`
+- `ZeroInit { place, elements, element }`
 
 Terminators:
 
 - `Goto(BlockId)`
-- `SwitchInt { discr, zero, nonzero }`
-- `Call { func, args, destination, next }`
-- `Return`
+- `SwitchBool { discr, false_target, true_target }`
+- `Call { callee, args, destination, target }`
+- `Return(Option<Operand>)`
+- `Unreachable`
 
 `break`, `continue`, `if`, `while`, and short-circuit operators are lowered to
 explicit block edges. Function calls are MIR terminators so argument evaluation
 and return destination are visible to later passes.
+
+The complete first CFG MIR design contract is in `docs/cfg-mir.md`. That
+document defines the intended module layout, IDs, locals, places, operands,
+rvalues, statements, terminators, builder interface, dump interface, and
+lowering rules.
 
 ## Backend Boundary
 
@@ -235,17 +266,17 @@ The backend must not redo:
 - aggregate initializer shape handling;
 - constant folding beyond target materialization.
 
-The existing direct emitter can be kept as a reference implementation until MIR
-lowering passes the full functional suite.
+The old direct AST assembly emitter has been removed. New backend work should
+target MIR or later target-specific peephole emission.
 
 ## Module Layout
 
 Keep this as a single Cargo package. Add logical modules under `src/`:
 
 ```text
-src/hir.rs
-src/mir.rs
-src/ir_dump.rs
+src/hir/lib.rs
+src/mir/lib.rs
+src/codegen/mir_riscv.rs
 ```
 
 If typed IDs or arenas become useful, add them under:
@@ -256,8 +287,8 @@ src/collection.rs
 
 Do not create workspace crates for the first IR migration.
 
-For the Typed HIR phase specifically, HIR is organized as a directory module
-with `src/hir/lib.rs` as its entry point:
+Typed HIR is already organized as a directory module with `src/hir/lib.rs` as
+its entry point:
 
 ```text
 src/hir/lib.rs

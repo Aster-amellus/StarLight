@@ -5,15 +5,16 @@ program structured, but makes name resolution, typing, casts, constants, array
 shapes, and initializer layout explicit before any control-flow or backend
 lowering happens.
 
-The first implementation is intentionally a side path:
+Typed HIR is now both a dumpable artifact and the semantic input for the
+default assembly path:
 
 ```text
-parse -> AST -> current RISC-V backend
 parse -> AST -> typed HIR check/dump
+parse -> AST -> typed HIR -> CFG MIR -> RISC-V backend
 ```
 
-`compile_to_asm` stays on the current AST backend until later MIR and backend
-migration steps are ready.
+The old direct AST assembly backend has been removed, so `compile_to_asm`
+lowers through HIR and MIR.
 
 ## Module Layout
 
@@ -70,6 +71,42 @@ Typed HIR does not own:
 - target-specific peephole optimization.
 
 Those later responsibilities belong to MIR and the RISC-V backend.
+
+## AST To HIR Lowering
+
+HIR is built from `frontend::ast::Program` after parsing succeeds. The AST
+keeps source structure; HIR resolves that structure into semantic objects.
+
+Lowering map:
+
+```text
+ast::Program         -> HirProgram
+ast::Item::Decl      -> HirGlobal or HirDecl, selected by scope
+ast::Function        -> HirFunction and a Function symbol
+ast::Param           -> Param symbol plus ParamSig
+ast::Block           -> HirBlock with lexical scope
+ast::Stmt            -> HirStmt with typed children
+ast::Expr            -> HirExpr with ValueType
+ast::LValue          -> HirPlace with SymbolId and PlaceType
+ast::Init            -> HirInit or GlobalInit
+```
+
+Important semantic changes during lowering:
+
+- source names become stable `SymbolId` values;
+- source `int`, `float`, and `void` become HIR scalar, value, and function
+  return types;
+- runtime library functions are inserted before user symbols;
+- `starttime()` and `stoptime()` calls gain the implicit `i32:0` argument used
+  by the contest runtime;
+- integer literals become `i32` values when materialized;
+- float literal spelling becomes single-precision IEEE-754 bits;
+- implicit numeric conversions become explicit `Cast` nodes;
+- array dimensions become checked `usize` values;
+- aggregate initializer lists become normalized row-major entries.
+
+See `docs/frontend-ast.md` for the parser AST boundary and
+`docs/compiler-architecture.md` for the full pipeline context.
 
 ## Type Model
 
@@ -338,6 +375,26 @@ with an implicit `i32:0` argument to match the current backend behavior.
 ## Dump Format
 
 HIR dumps are deterministic ASCII text and do not use Rust `Debug` output.
+
+The CLI can write HIR directly:
+
+```sh
+compiler testcase.sy --emit-hir -o testcase.hir
+```
+
+The functional runners also place HIR dumps beside generated assembly and real
+output comparison artifacts:
+
+```text
+temp_result/functional-all/<case>/<case>.hir
+temp_result/functional-all/<case>/<case>.s
+temp_result/functional-all/<case>/expected.out
+temp_result/functional-all/<case>/actual.out
+temp_result/functional-all/<case>/diff.txt
+```
+
+`--emit-hir` is mutually exclusive with `-S`. `-O1` is accepted for CLI
+compatibility but has no effect on the HIR dump.
 
 Example:
 
