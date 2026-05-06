@@ -82,6 +82,17 @@ impl<T> Arena<T> {
             .map(|(index, item)| (Id::from_raw(index as u32), item))
     }
 
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (Id<T>, &mut T)> {
+        self.items
+            .iter_mut()
+            .enumerate()
+            .map(|(index, item)| (Id::from_raw(index as u32), item))
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = Id<T>> {
+        (0..self.items.len()).map(|index| Id::from_raw(index as u32))
+    }
+
     pub fn len(&self) -> usize {
         self.items.len()
     }
