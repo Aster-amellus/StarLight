@@ -1,6 +1,10 @@
 pub mod cfg;
 pub mod const_fold;
+pub mod copy_prop;
+pub mod cse_local;
 pub mod dead_temp;
+pub mod inline_small;
+pub mod inst_simplify;
 
 use crate::error::CompileError;
 use crate::mir::MirProgram;
@@ -14,8 +18,29 @@ pub fn run_o1_passes(program: &mut MirProgram) -> Result<(), CompileError> {
     let mut simplify_cfg = cfg::SimplifyCfg;
     simplify_cfg.run(program)?;
 
+    let mut inline_small = inline_small::InlineSmall;
+    inline_small.run(program)?;
+
+    let mut simplify_cfg = cfg::SimplifyCfg;
+    simplify_cfg.run(program)?;
+
+    let mut inst_simplify = inst_simplify::InstSimplify;
+    inst_simplify.run(program)?;
+
+    let mut copy_prop = copy_prop::CopyProp;
+    copy_prop.run(program)?;
+
     let mut const_fold = const_fold::ConstFold;
     const_fold.run(program)?;
+
+    let mut cse_local = cse_local::CseLocal;
+    cse_local.run(program)?;
+
+    let mut copy_prop = copy_prop::CopyProp;
+    copy_prop.run(program)?;
+
+    let mut inst_simplify = inst_simplify::InstSimplify;
+    inst_simplify.run(program)?;
 
     let mut simplify_cfg = cfg::SimplifyCfg;
     simplify_cfg.run(program)?;

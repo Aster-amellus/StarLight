@@ -1,0 +1,367 @@
+use std::collections::BTreeMap;
+
+use crate::error::CompileError;
+use crate::mir::passes::MirPass;
+use crate::mir::{
+    BasicBlock, BasicBlockId, LocalDecl, LocalId, MirFunction, MirProgram, MirType, Operand, Place,
+    Rvalue, Statement, Terminator,
+};
+
+pub struct InlineSmall;
+
+impl MirPass for InlineSmall {
+    fn name(&self) -> &'static str {
+        "inline-small"
+    }
+
+    fn run(&mut self, program: &mut MirProgram) -> Result<(), CompileError> {
+        let candidates = program
+            .functions
+            .iter()
+            .filter(|function| is_inline_candidate(function))
+            .map(|function| (function.symbol.raw(), function.clone()))
+            .collect::<BTreeMap<_, _>>();
+
+        for function in &mut program.functions {
+            inline_function(function, &candidates)?;
+        }
+        Ok(())
+    }
+}
+
+fn inline_function(
+    function: &mut MirFunction,
+    candidates: &BTreeMap<u32, MirFunction>,
+) -> Result<(), CompileError> {
+    let block_ids = function.blocks.ids().collect::<Vec<_>>();
+    for block_id in block_ids {
+        let terminator = function
+            .blocks
+            .get(block_id)
+            .map(|block| block.terminator.clone());
+        let Some(Terminator::Call {
+            callee,
+            args,
+            destination,
+            target,
+        }) = terminator
+        else {
+            continue;
+        };
+        if callee == function.symbol {
+            continue;
+        }
+        let Some(callee_function) = candidates.get(&callee.raw()) else {
+            continue;
+        };
+        inline_call(
+            function,
+            block_id,
+            callee_function,
+            &args,
+            destination.as_ref(),
+            target,
+        )?;
+    }
+    Ok(())
+}
+
+fn inline_call(
+    caller: &mut MirFunction,
+    call_block: BasicBlockId,
+    callee: &MirFunction,
+    args: &[Operand],
+    destination: Option<&Place>,
+    continuation: BasicBlockId,
+) -> Result<(), CompileError> {
+    let mut local_map = BTreeMap::<u32, LocalId>::new();
+    for (local_id, local) in callee.locals.iter() {
+        let mapped = caller.locals.push(clone_inline_local(local));
+        local_map.insert(local_id.raw(), mapped);
+    }
+
+    let mut block_map = BTreeMap::<u32, BasicBlockId>::new();
+    for block_id in callee.blocks.ids() {
+        let mapped = caller.blocks.push(BasicBlock {
+            statements: Vec::new(),
+            terminator: Terminator::Unreachable,
+        });
+        block_map.insert(block_id.raw(), mapped);
+    }
+
+    for (block_id, block) in callee.blocks.iter() {
+        let mapped_id = mapped_block(&block_map, block_id)?;
+        let mapped = if let Some(return_block) =
+            map_return_block(block, &local_map, destination, continuation)?
+        {
+            return_block
+        } else {
+            BasicBlock {
+                statements: block
+                    .statements
+                    .iter()
+                    .map(|statement| map_statement(statement, &local_map))
+                    .collect::<Result<Vec<_>, _>>()?,
+                terminator: map_inline_terminator(&block.terminator, &local_map, &block_map)?,
+            }
+        };
+        let Some(mapped_block) = caller.blocks.get_mut(mapped_id) else {
+            return Err(CompileError::new(
+                "internal error: missing inlined MIR block",
+            ));
+        };
+        *mapped_block = mapped;
+    }
+
+    let entry = mapped_block(&block_map, callee.entry)?;
+    let param_locals = callee
+        .locals
+        .iter()
+        .filter(|(_, local)| local.kind == crate::mir::LocalKind::Param)
+        .map(|(local_id, _)| mapped_local(&local_map, local_id))
+        .collect::<Result<Vec<_>, _>>()?;
+    if param_locals.len() != args.len() {
+        return Err(CompileError::new(
+            "internal error: inline argument count does not match callee params",
+        ));
+    }
+
+    let Some(block) = caller.blocks.get_mut(call_block) else {
+        return Err(CompileError::new(
+            "internal error: missing call block during inline",
+        ));
+    };
+    for (param, arg) in param_locals.into_iter().zip(args.iter()) {
+        block.statements.push(Statement::Assign {
+            place: Place::Local(param),
+            rvalue: Rvalue::Use(arg.clone()),
+        });
+    }
+    block.terminator = Terminator::Goto(entry);
+    Ok(())
+}
+
+fn is_inline_candidate(function: &MirFunction) -> bool {
+    if function.sig.params.iter().any(|param| param.is_pointer()) {
+        return false;
+    }
+    if function.blocks.len() > 16 {
+        return false;
+    }
+    let mut statement_count = 0usize;
+    for (_, local) in function.locals.iter() {
+        if local.object.is_some() || matches!(local.ty, MirType::Pointer { .. }) {
+            return false;
+        }
+    }
+    for (_, block) in function.blocks.iter() {
+        statement_count += block.statements.len();
+        if statement_count > 80 {
+            return false;
+        }
+        if block
+            .statements
+            .iter()
+            .any(statement_has_memory_side_effect)
+        {
+            return false;
+        }
+        if matches!(block.terminator, Terminator::Call { .. }) {
+            return false;
+        }
+    }
+    true
+}
+
+fn statement_has_memory_side_effect(statement: &Statement) -> bool {
+    match statement {
+        Statement::Assign { place, rvalue } => {
+            !matches!(place, Place::Local(_)) || rvalue_has_memory_effect(rvalue)
+        }
+        Statement::Store { .. } | Statement::ZeroInit { .. } => true,
+    }
+}
+
+fn rvalue_has_memory_effect(rvalue: &Rvalue) -> bool {
+    matches!(rvalue, Rvalue::AddressOf(_) | Rvalue::Load(_))
+}
+
+fn clone_inline_local(local: &LocalDecl) -> LocalDecl {
+    LocalDecl {
+        name: local.name.clone(),
+        ty: local.ty,
+        object: local.object.clone(),
+        kind: match local.kind {
+            crate::mir::LocalKind::Param | crate::mir::LocalKind::ReturnSlot => {
+                crate::mir::LocalKind::Temp
+            }
+            other => other,
+        },
+    }
+}
+
+fn map_statement(
+    statement: &Statement,
+    local_map: &BTreeMap<u32, LocalId>,
+) -> Result<Statement, CompileError> {
+    match statement {
+        Statement::Assign { place, rvalue } => Ok(Statement::Assign {
+            place: map_place(place, local_map)?,
+            rvalue: map_rvalue(rvalue, local_map)?,
+        }),
+        Statement::Store { address, value, ty } => Ok(Statement::Store {
+            address: map_operand(address, local_map)?,
+            value: map_operand(value, local_map)?,
+            ty: *ty,
+        }),
+        Statement::ZeroInit {
+            place,
+            elements,
+            element,
+        } => Ok(Statement::ZeroInit {
+            place: map_place(place, local_map)?,
+            elements: *elements,
+            element: *element,
+        }),
+    }
+}
+
+fn map_inline_terminator(
+    terminator: &Terminator,
+    local_map: &BTreeMap<u32, LocalId>,
+    block_map: &BTreeMap<u32, BasicBlockId>,
+) -> Result<Terminator, CompileError> {
+    match terminator {
+        Terminator::Goto(target) => Ok(Terminator::Goto(mapped_block(block_map, *target)?)),
+        Terminator::SwitchBool {
+            discr,
+            false_target,
+            true_target,
+        } => Ok(Terminator::SwitchBool {
+            discr: map_operand(discr, local_map)?,
+            false_target: mapped_block(block_map, *false_target)?,
+            true_target: mapped_block(block_map, *true_target)?,
+        }),
+        Terminator::Call {
+            callee,
+            args,
+            destination,
+            target,
+        } => Ok(Terminator::Call {
+            callee: *callee,
+            args: args
+                .iter()
+                .map(|arg| map_operand(arg, local_map))
+                .collect::<Result<Vec<_>, _>>()?,
+            destination: destination
+                .as_ref()
+                .map(|place| map_place(place, local_map))
+                .transpose()?,
+            target: mapped_block(block_map, *target)?,
+        }),
+        Terminator::Return(_) => Err(CompileError::new(
+            "internal error: inline return must be handled by block rewrite",
+        )),
+        Terminator::Unreachable => Ok(Terminator::Unreachable),
+    }
+}
+
+fn map_return_block(
+    block: &BasicBlock,
+    local_map: &BTreeMap<u32, LocalId>,
+    destination: Option<&Place>,
+    continuation: BasicBlockId,
+) -> Result<Option<BasicBlock>, CompileError> {
+    let Terminator::Return(value) = &block.terminator else {
+        return Ok(None);
+    };
+    let mut mapped = BasicBlock {
+        statements: block
+            .statements
+            .iter()
+            .map(|statement| map_statement(statement, local_map))
+            .collect::<Result<Vec<_>, _>>()?,
+        terminator: Terminator::Goto(continuation),
+    };
+    if let (Some(destination), Some(value)) = (destination, value) {
+        mapped.statements.push(Statement::Assign {
+            place: destination.clone(),
+            rvalue: Rvalue::Use(map_operand(value, local_map)?),
+        });
+    }
+    Ok(Some(mapped))
+}
+
+fn map_rvalue(rvalue: &Rvalue, local_map: &BTreeMap<u32, LocalId>) -> Result<Rvalue, CompileError> {
+    match rvalue {
+        Rvalue::Use(operand) => Ok(Rvalue::Use(map_operand(operand, local_map)?)),
+        Rvalue::Unary { op, arg, ty } => Ok(Rvalue::Unary {
+            op: *op,
+            arg: map_operand(arg, local_map)?,
+            ty: *ty,
+        }),
+        Rvalue::Binary { op, lhs, rhs, ty } => Ok(Rvalue::Binary {
+            op: *op,
+            lhs: map_operand(lhs, local_map)?,
+            rhs: map_operand(rhs, local_map)?,
+            ty: *ty,
+        }),
+        Rvalue::Cast { arg, from, to } => Ok(Rvalue::Cast {
+            arg: map_operand(arg, local_map)?,
+            from: *from,
+            to: *to,
+        }),
+        Rvalue::AddressOf(place) => Ok(Rvalue::AddressOf(map_place(place, local_map)?)),
+        Rvalue::Load(place) => Ok(Rvalue::Load(map_place(place, local_map)?)),
+    }
+}
+
+fn map_operand(
+    operand: &Operand,
+    local_map: &BTreeMap<u32, LocalId>,
+) -> Result<Operand, CompileError> {
+    match operand {
+        Operand::Const(value) => Ok(Operand::Const(*value)),
+        Operand::Copy(place) => Ok(Operand::Copy(Box::new(map_place(place, local_map)?))),
+        Operand::Move(place) => Ok(Operand::Move(Box::new(map_place(place, local_map)?))),
+    }
+}
+
+fn map_place(place: &Place, local_map: &BTreeMap<u32, LocalId>) -> Result<Place, CompileError> {
+    match place {
+        Place::Local(local) => Ok(Place::Local(mapped_local(local_map, *local)?)),
+        Place::Global(symbol) => Ok(Place::Global(*symbol)),
+        Place::Deref(local) => Ok(Place::Deref(mapped_local(local_map, *local)?)),
+        Place::Index {
+            base,
+            index,
+            stride,
+            element,
+        } => Ok(Place::Index {
+            base: Box::new(map_place(base, local_map)?),
+            index: map_operand(index, local_map)?,
+            stride: *stride,
+            element: *element,
+        }),
+    }
+}
+
+fn mapped_local(
+    local_map: &BTreeMap<u32, LocalId>,
+    local: LocalId,
+) -> Result<LocalId, CompileError> {
+    local_map
+        .get(&local.raw())
+        .copied()
+        .ok_or_else(|| CompileError::new("internal error: missing inline local map entry"))
+}
+
+fn mapped_block(
+    block_map: &BTreeMap<u32, BasicBlockId>,
+    block: BasicBlockId,
+) -> Result<BasicBlockId, CompileError> {
+    block_map
+        .get(&block.raw())
+        .copied()
+        .ok_or_else(|| CompileError::new("internal error: missing inline block map entry"))
+}
