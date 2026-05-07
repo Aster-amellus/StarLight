@@ -83,11 +83,11 @@ fn pure_rvalue_key(rvalue: &Rvalue) -> Option<String> {
         Rvalue::Unary { .. } | Rvalue::Binary { .. } | Rvalue::Cast { .. } => {
             Some(format!("{rvalue:?}"))
         }
-        Rvalue::Use(Operand::Const(_)) => Some(format!("{rvalue:?}")),
+        Rvalue::Use(Operand::Const(_)) | Rvalue::AddressOf(_) => Some(format!("{rvalue:?}")),
         Rvalue::Use(Operand::Copy(place)) if matches!(place.as_ref(), Place::Local(_)) => {
             Some(format!("{rvalue:?}"))
         }
-        Rvalue::Use(_) | Rvalue::AddressOf(_) | Rvalue::Load(_) => None,
+        Rvalue::Use(_) | Rvalue::Load(_) => None,
     }
 }
 
