@@ -1,92 +1,27 @@
-use std::collections::HashMap;
-
 use crate::CompileOptions;
 use crate::error::CompileError;
 use crate::hir::symbol::{ParamSig, SymbolId};
 use crate::hir::tree::GlobalInit;
 use crate::hir::types::{ConstValue, ScalarType};
 use crate::mir::{
-    BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram, MirType,
-    MirUnaryOp, Operand, Place, Rvalue, Statement, Terminator,
+    LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram, MirType, MirUnaryOp,
+    Operand, Place, Rvalue, Statement, Terminator,
 };
 
-use super::machine::{PhysReg, RegClass, RegisterAssignments};
+use super::asm::{
+    align_to, emit_addi_or_li_add, emit_adjust_sp, emit_load_double, emit_load_float,
+    emit_load_reg, emit_load_word, emit_move_float_reg, emit_signed_div_pow2, emit_signed_rem_pow2,
+    emit_store_double, emit_store_float, emit_store_reg, emit_store_word,
+};
+use super::frame::{FunctionContext, LocalSlot};
+use super::machine::{PhysReg, RegClass};
 use super::regalloc::allocate_function_registers;
-
-#[derive(Debug, Clone)]
-struct LocalSlot {
-    offset: i64,
-    ty: MirType,
-    bytes: i64,
-}
-
-#[derive(Debug)]
-struct FunctionContext {
-    asm: Vec<String>,
-    local_slots: HashMap<u32, LocalSlot>,
-    stack_used: i64,
-    label_base: String,
-    epilogue_label: String,
-    reg_assignments: RegisterAssignments,
-    saved_int_offsets: Vec<(PhysReg, i64)>,
-    saved_float_offsets: Vec<(PhysReg, i64)>,
-}
 
 struct BinaryArgs<'a> {
     op: MirBinaryOp,
     lhs: &'a Operand,
     rhs: &'a Operand,
     ty: ScalarType,
-}
-
-impl FunctionContext {
-    fn new(function_name: &str, reg_assignments: RegisterAssignments) -> Self {
-        let mut stack_used = 16;
-        let mut saved_int_offsets = Vec::new();
-        for reg in reg_assignments.used_int_regs() {
-            stack_used += 8;
-            saved_int_offsets.push((*reg, -stack_used));
-        }
-        let mut saved_float_offsets = Vec::new();
-        for reg in reg_assignments.used_float_regs() {
-            stack_used += 8;
-            saved_float_offsets.push((*reg, -stack_used));
-        }
-        Self {
-            asm: Vec::new(),
-            local_slots: HashMap::new(),
-            stack_used,
-            label_base: function_name.to_string(),
-            epilogue_label: format!(".L_{function_name}_epilogue"),
-            reg_assignments,
-            saved_int_offsets,
-            saved_float_offsets,
-        }
-    }
-
-    fn line(&mut self, text: impl Into<String>) {
-        self.asm.push(text.into());
-    }
-
-    fn block_label(&self, block: BasicBlockId) -> String {
-        format!(".L_{}_bb{}", self.label_base, block.raw())
-    }
-
-    fn alloc(&mut self, bytes: i64, align: i64) -> i64 {
-        self.stack_used = align_to(self.stack_used, align);
-        self.stack_used += align_to(bytes, align);
-        -self.stack_used
-    }
-
-    fn slot(&self, local: LocalId) -> Result<&LocalSlot, CompileError> {
-        self.local_slots
-            .get(&local.raw())
-            .ok_or_else(|| CompileError::new("internal error: missing MIR local slot"))
-    }
-
-    fn allocated_reg(&self, local: LocalId) -> Option<PhysReg> {
-        self.reg_assignments.get(local)
-    }
 }
 
 pub struct MirRiscvCodegen {
@@ -530,7 +465,30 @@ impl MirRiscvCodegen {
         let rhs = args.rhs;
         let ty = args.ty;
         let mir_ty = scalar_mir_type(ty);
+        if ty == ScalarType::I32 {
+            if let Some(divisor) = const_positive_power_of_two(rhs) {
+                match op {
+                    MirBinaryOp::Div => {
+                        self.emit_operand(program, function, lhs, mir_ty, cx)?;
+                        emit_signed_div_pow2(&mut cx.asm, divisor);
+                        return Ok(());
+                    }
+                    MirBinaryOp::Rem => {
+                        self.emit_operand(program, function, lhs, mir_ty, cx)?;
+                        emit_signed_rem_pow2(&mut cx.asm, divisor);
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+        }
         self.emit_operand(program, function, lhs, mir_ty, cx)?;
+        if ty == ScalarType::I32 && self.is_simple_int_operand(function, rhs) {
+            cx.line("\tmv t1, t0");
+            self.emit_simple_int_operand(function, rhs, "t0", cx)?;
+            self.emit_i32_binary_from_regs(op, cx)?;
+            return Ok(());
+        }
         self.push_value(mir_ty, cx);
         self.emit_operand(program, function, rhs, mir_ty, cx)?;
         self.pop_lhs_value(mir_ty, cx);
@@ -587,6 +545,122 @@ impl MirRiscvCodegen {
             MirBinaryOp::And | MirBinaryOp::Or => {
                 return Err(CompileError::new(
                     "internal error: short-circuit op should be lowered to blocks",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_i32_binary_from_regs(
+        &self,
+        op: MirBinaryOp,
+        cx: &mut FunctionContext,
+    ) -> Result<(), CompileError> {
+        match op {
+            MirBinaryOp::Eq => {
+                cx.line("\tsub t0, t1, t0");
+                cx.line("\tseqz t0, t0");
+            }
+            MirBinaryOp::Ne => {
+                cx.line("\tsub t0, t1, t0");
+                cx.line("\tsnez t0, t0");
+            }
+            MirBinaryOp::Lt => cx.line("\tslt t0, t1, t0"),
+            MirBinaryOp::Le => {
+                cx.line("\tslt t0, t0, t1");
+                cx.line("\txori t0, t0, 1");
+            }
+            MirBinaryOp::Gt => cx.line("\tslt t0, t0, t1"),
+            MirBinaryOp::Ge => {
+                cx.line("\tslt t0, t1, t0");
+                cx.line("\txori t0, t0, 1");
+            }
+            MirBinaryOp::Add => cx.line("\taddw t0, t1, t0"),
+            MirBinaryOp::Sub => cx.line("\tsubw t0, t1, t0"),
+            MirBinaryOp::Mul => cx.line("\tmulw t0, t1, t0"),
+            MirBinaryOp::Div => cx.line("\tdivw t0, t1, t0"),
+            MirBinaryOp::Rem => cx.line("\tremw t0, t1, t0"),
+            MirBinaryOp::And | MirBinaryOp::Or => {
+                return Err(CompileError::new(
+                    "internal error: short-circuit op should be lowered to blocks",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn is_simple_int_operand(&self, function: &MirFunction, operand: &Operand) -> bool {
+        match operand {
+            Operand::Const(_) => true,
+            Operand::Copy(place) | Operand::Move(place) => {
+                let Place::Local(local) = place.as_ref() else {
+                    return false;
+                };
+                function
+                    .locals
+                    .get(*local)
+                    .is_none_or(|local| local.object.is_none())
+            }
+        }
+    }
+
+    fn emit_simple_int_operand(
+        &self,
+        function: &MirFunction,
+        operand: &Operand,
+        dst: &str,
+        cx: &mut FunctionContext,
+    ) -> Result<(), CompileError> {
+        match operand {
+            Operand::Const(value) => {
+                cx.line(format!("\tli {dst}, {}", value.to_i32()));
+                Ok(())
+            }
+            Operand::Copy(place) | Operand::Move(place) => {
+                let Place::Local(local) = place.as_ref() else {
+                    return Err(CompileError::new(
+                        "internal error: complex operand used in simple integer path",
+                    ));
+                };
+                if function
+                    .locals
+                    .get(*local)
+                    .is_some_and(|local| local.object.is_some())
+                {
+                    return Err(CompileError::new(
+                        "internal error: object local used in simple integer path",
+                    ));
+                }
+                self.emit_simple_int_local(*local, dst, cx)
+            }
+        }
+    }
+
+    fn emit_simple_int_local(
+        &self,
+        local: LocalId,
+        dst: &str,
+        cx: &mut FunctionContext,
+    ) -> Result<(), CompileError> {
+        if let Some(reg) = cx.allocated_reg(local) {
+            if reg.class() != RegClass::Int {
+                return Err(CompileError::new(
+                    "internal error: non-integer register used as an integer value",
+                ));
+            }
+            cx.line(format!("\tmv {dst}, {}", reg.name()));
+            return Ok(());
+        }
+
+        let slot = cx.slot(local)?;
+        let ty = slot.ty;
+        let offset = slot.offset;
+        match ty {
+            MirType::I32 => emit_load_word(&mut cx.asm, dst, "s0", offset, "t6"),
+            MirType::Pointer { .. } => emit_load_reg(&mut cx.asm, dst, "s0", offset, "t6"),
+            MirType::F32 | MirType::Void => {
+                return Err(CompileError::new(
+                    "internal error: non-integer local used as an integer value",
                 ));
             }
         }
@@ -957,110 +1031,14 @@ fn symbol_name(program: &MirProgram, id: SymbolId) -> Result<String, CompileErro
         .ok_or_else(|| CompileError::new("internal error: invalid symbol id"))
 }
 
-fn align_to(value: i64, align: i64) -> i64 {
-    ((value + align - 1) / align) * align
-}
-
-fn is_imm12(value: i64) -> bool {
-    (-2048..=2047).contains(&value)
-}
-
-fn emit_addi_or_li_add(out: &mut Vec<String>, dst: &str, base: &str, imm: i64, tmp: &str) {
-    if imm == 0 {
-        out.push(format!("\tmv {dst}, {base}"));
-    } else if is_imm12(imm) {
-        out.push(format!("\taddi {dst}, {base}, {imm}"));
+fn const_positive_power_of_two(operand: &Operand) -> Option<i32> {
+    let Operand::Const(value) = operand else {
+        return None;
+    };
+    let value = value.to_i32();
+    if value > 0 && (value & (value - 1)) == 0 {
+        Some(value)
     } else {
-        out.push(format!("\tli {tmp}, {imm}"));
-        out.push(format!("\tadd {dst}, {base}, {tmp}"));
-    }
-}
-
-fn emit_store_reg(out: &mut Vec<String>, src: &str, base: &str, offset: i64, tmp: &str) {
-    if is_imm12(offset) {
-        out.push(format!("\tsd {src}, {offset}({base})"));
-    } else {
-        out.push(format!("\tli {tmp}, {offset}"));
-        out.push(format!("\tadd {tmp}, {base}, {tmp}"));
-        out.push(format!("\tsd {src}, 0({tmp})"));
-    }
-}
-
-fn emit_store_word(out: &mut Vec<String>, src: &str, base: &str, offset: i64, tmp: &str) {
-    if is_imm12(offset) {
-        out.push(format!("\tsw {src}, {offset}({base})"));
-    } else {
-        out.push(format!("\tli {tmp}, {offset}"));
-        out.push(format!("\tadd {tmp}, {base}, {tmp}"));
-        out.push(format!("\tsw {src}, 0({tmp})"));
-    }
-}
-
-fn emit_load_reg(out: &mut Vec<String>, dst: &str, base: &str, offset: i64, tmp: &str) {
-    if is_imm12(offset) {
-        out.push(format!("\tld {dst}, {offset}({base})"));
-    } else {
-        out.push(format!("\tli {tmp}, {offset}"));
-        out.push(format!("\tadd {tmp}, {base}, {tmp}"));
-        out.push(format!("\tld {dst}, 0({tmp})"));
-    }
-}
-
-fn emit_store_float(out: &mut Vec<String>, src: &str, base: &str, offset: i64, tmp: &str) {
-    if is_imm12(offset) {
-        out.push(format!("\tfsw {src}, {offset}({base})"));
-    } else {
-        out.push(format!("\tli {tmp}, {offset}"));
-        out.push(format!("\tadd {tmp}, {base}, {tmp}"));
-        out.push(format!("\tfsw {src}, 0({tmp})"));
-    }
-}
-
-fn emit_load_float(out: &mut Vec<String>, dst: &str, base: &str, offset: i64, tmp: &str) {
-    if is_imm12(offset) {
-        out.push(format!("\tflw {dst}, {offset}({base})"));
-    } else {
-        out.push(format!("\tli {tmp}, {offset}"));
-        out.push(format!("\tadd {tmp}, {base}, {tmp}"));
-        out.push(format!("\tflw {dst}, 0({tmp})"));
-    }
-}
-
-fn emit_store_double(out: &mut Vec<String>, src: &str, base: &str, offset: i64, tmp: &str) {
-    if is_imm12(offset) {
-        out.push(format!("\tfsd {src}, {offset}({base})"));
-    } else {
-        out.push(format!("\tli {tmp}, {offset}"));
-        out.push(format!("\tadd {tmp}, {base}, {tmp}"));
-        out.push(format!("\tfsd {src}, 0({tmp})"));
-    }
-}
-
-fn emit_load_double(out: &mut Vec<String>, dst: &str, base: &str, offset: i64, tmp: &str) {
-    if is_imm12(offset) {
-        out.push(format!("\tfld {dst}, {offset}({base})"));
-    } else {
-        out.push(format!("\tli {tmp}, {offset}"));
-        out.push(format!("\tadd {tmp}, {base}, {tmp}"));
-        out.push(format!("\tfld {dst}, 0({tmp})"));
-    }
-}
-
-fn emit_move_float_reg(out: &mut Vec<String>, dst: &str, src: &str) {
-    out.push(format!("\tfsgnj.s {dst}, {src}, {src}"));
-}
-
-fn emit_adjust_sp(out: &mut Vec<String>, amount: i64) {
-    if amount == 0 {
-        return;
-    }
-    if is_imm12(amount) {
-        out.push(format!("\taddi sp, sp, {amount}"));
-    } else if amount < 0 {
-        out.push(format!("\tli t6, {}", -amount));
-        out.push("\tsub sp, sp, t6".to_string());
-    } else {
-        out.push(format!("\tli t6, {amount}"));
-        out.push("\tadd sp, sp, t6".to_string());
+        None
     }
 }
