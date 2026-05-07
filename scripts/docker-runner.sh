@@ -275,13 +275,38 @@ run_timed() {
   local warmup
 
   for warmup in $(seq 1 "$warmup_runs"); do
+    local warmup_status
     set +e
     if [[ -n "$input_file" && -f "$input_file" ]]; then
       timeout "$timeout_limit" "$ROOT/scripts/riscv-run.sh" "$elf" <"$input_file" >"${stdout_prefix}.warmup${warmup}" 2>"${stderr_prefix}.warmup${warmup}"
     else
       timeout "$timeout_limit" "$ROOT/scripts/riscv-run.sh" "$elf" >"${stdout_prefix}.warmup${warmup}" 2>"${stderr_prefix}.warmup${warmup}"
     fi
+    warmup_status=$?
     set -e
+    if [[ "$warmup_status" == "124" ]]; then
+      normalize_sysy_output "${stdout_prefix}.warmup${warmup}" "$warmup_status"
+      cp "${stdout_prefix}.warmup${warmup}" "${stdout_prefix}.best"
+      cp "${stderr_prefix}.warmup${warmup}" "${stderr_prefix}.best"
+      printf 'NA\n' >"${time_prefix}.best"
+      printf '%s\n' "$warmup_status" >"${time_prefix}.status.best"
+      printf 'NA\n' >"${time_prefix}.spread_pct"
+      {
+        printf 'runs=%s\n' "$runs"
+        printf 'iterations=%s\n' "$iterations"
+        printf 'warmup_runs=%s\n' "$warmup_runs"
+        printf 'time_mode=%s\n' "$time_mode"
+        printf 'selected_run=warmup%s\n' "$warmup"
+        printf 'selected_sec=NA\n'
+        printf 'min_sec=NA\n'
+        printf 'median_sec=NA\n'
+        printf 'max_sec=NA\n'
+        printf 'spread_pct=NA\n'
+        printf 'timeout_during=warmup\n'
+      } >"${time_prefix}.stats"
+      cat "${time_prefix}.best"
+      return 0
+    fi
   done
 
   : >"$times_file"
@@ -296,12 +321,14 @@ run_timed() {
     local elapsed_ns
     local elapsed
     local iteration
+    local attempted_iterations=0
     local last_status=0
     local batch_status=0
     local statuses=""
 
     start_ns="$(date +%s%N)"
     for iteration in $(seq 1 "$iterations"); do
+      attempted_iterations="$iteration"
       local iter_stdout="${stdout_file}.iter${iteration}"
       local iter_stderr="${stderr_file}.iter${iteration}"
       set +e
@@ -317,6 +344,7 @@ run_timed() {
       statuses="${statuses}${statuses:+,}${last_status}"
       if [[ "$last_status" == "124" ]]; then
         batch_status=124
+        break
       fi
     done
     end_ns="$(date +%s%N)"
@@ -325,20 +353,47 @@ run_timed() {
     if [[ "$batch_status" != "124" ]]; then
       batch_status="$last_status"
     fi
+    if [[ "$attempted_iterations" -eq 0 ]]; then
+      attempted_iterations=1
+    fi
 
-    printf 'start_ns=%s\nend_ns=%s\nelapsed_ns=%s\niterations=%s\nper_run_ns=%.0f\nstatus=%s\nstatuses=%s\n' \
+    printf 'start_ns=%s\nend_ns=%s\nelapsed_ns=%s\niterations=%s\nplanned_iterations=%s\nper_run_ns=%.0f\nstatus=%s\nstatuses=%s\n' \
       "$start_ns" \
       "$end_ns" \
       "$elapsed_ns" \
+      "$attempted_iterations" \
       "$iterations" \
-      "$(awk -v ns="$elapsed_ns" -v it="$iterations" 'BEGIN { print ns / it }')" \
+      "$(awk -v ns="$elapsed_ns" -v it="$attempted_iterations" 'BEGIN { print ns / it }')" \
       "$batch_status" \
       "$statuses" >"$time_file"
     printf '%s\n' "$batch_status" >"$status_file"
     normalize_sysy_output "$stdout_file" "$last_status"
-    elapsed="$(awk -v ns="$elapsed_ns" -v it="$iterations" 'BEGIN { printf "%.9f", ns / it / 1000000000 }')"
+    elapsed="$(awk -v ns="$elapsed_ns" -v it="$attempted_iterations" 'BEGIN { printf "%.9f", ns / it / 1000000000 }')"
     printf '%s\n' "$elapsed" >"$elapsed_file"
     printf '%s\t%s\t%s\t%s\n' "$run" "$elapsed" "$elapsed_ns" "$batch_status" >>"$times_file"
+    if [[ "$batch_status" == "124" ]]; then
+      cp "$stdout_file" "${stdout_prefix}.best"
+      cp "$stderr_file" "${stderr_prefix}.best"
+      cp "$time_file" "${time_prefix}.raw.best"
+      cp "$elapsed_file" "${time_prefix}.best"
+      cp "$status_file" "${time_prefix}.status.best"
+      printf '0\n' >"${time_prefix}.spread_pct"
+      {
+        printf 'runs=%s\n' "$runs"
+        printf 'iterations=%s\n' "$iterations"
+        printf 'warmup_runs=%s\n' "$warmup_runs"
+        printf 'time_mode=%s\n' "$time_mode"
+        printf 'selected_run=%s\n' "$run"
+        printf 'selected_sec=%s\n' "$elapsed"
+        printf 'min_sec=%s\n' "$elapsed"
+        printf 'median_sec=%s\n' "$elapsed"
+        printf 'max_sec=%s\n' "$elapsed"
+        printf 'spread_pct=0\n'
+        printf 'timeout_during=run\n'
+      } >"${time_prefix}.stats"
+      cat "${time_prefix}.best"
+      return 0
+    fi
   done
 
   sort -k2,2n "$times_file" >"$sorted_file"

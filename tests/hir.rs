@@ -99,6 +99,24 @@ fn types_runtime_calls_and_implicit_timers() {
 }
 
 #[test]
+fn resolves_global_const_in_param_array_dims() {
+    let dump = hir_dump(
+        r#"
+        const int N = 4;
+        int sum(int a[][N]) {
+            return a[1][2];
+        }
+        int main() {
+            int a[2][N];
+            return sum(a);
+        }
+        "#,
+    );
+    assert!(dump.contains("fn sum(a: [i32; 4]) -> i32"));
+    assert!(dump.contains("call sum(a: *i32): i32"));
+}
+
+#[test]
 fn reports_core_hir_diagnostics() {
     assert!(hir_error("int main(){ return missing; }").contains("undefined symbol"));
     assert!(hir_error("int f(int x){ return x; } int main(){ return f(); }").contains("expects 1"));

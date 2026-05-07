@@ -38,8 +38,8 @@ impl HirBuilder {
 
     pub fn build(mut self, program: &ast::Program) -> Result<HirProgram, CompileError> {
         self.install_runtime_functions()?;
-        self.collect_function_signatures(program)?;
         self.collect_global_decls(program)?;
+        self.collect_function_signatures(program)?;
         self.build_function_bodies(program)?;
         Ok(HirProgram {
             symbols: self.symbols,
