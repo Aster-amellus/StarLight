@@ -70,6 +70,8 @@ pub fn build_typed_hir(source: &str) -> Result<hir::HirProgram, CompileError>;
 pub fn compile_to_hir_dump(source: &str) -> Result<String, CompileError>;
 pub fn build_mir(source: &str) -> Result<mir::MirProgram, CompileError>;
 pub fn compile_to_mir_dump(source: &str) -> Result<String, CompileError>;
+pub fn build_lir(source: &str, options: CompileOptions) -> Result<lir::LirProgram, CompileError>;
+pub fn compile_to_lir_dump(source: &str, options: CompileOptions) -> Result<String, CompileError>;
 ```
 
 核心调用链：
@@ -80,6 +82,8 @@ compile_to_asm
   -> build_mir
   -> build_typed_hir
   -> Parser::parse_program
+  -> run_o1_passes, if -O1
+  -> lower_mir_to_lir
   -> MirRiscvCodegen::emit_program
 ```
 
@@ -90,10 +94,13 @@ compiler testcase.sy -S -o testcase.s
 compiler testcase.sy -S -o testcase.s -O1
 compiler testcase.sy --emit-hir -o testcase.hir
 compiler testcase.sy --emit-mir -o testcase.mir
+compiler testcase.sy --emit-lir -o testcase.lir
 compiler testcase.sy --emit-mir-asm -o testcase.s
 ```
 
-`-O1` 会解析到 `CompileOptions.optimize`。当前它还没有接入 MIR pass pipeline，所以它是下一阶段优化工作的预留入口。
+`-O1` 会解析到 `CompileOptions.optimize`，并启用 `run_o1_passes`。当前 O1
+仍是保守流水线：只做可证明等价的 MIR 局部优化和少量 RISC-V 后端清理，
+不做 SSA、MemorySSA、图染色寄存器分配或复杂循环优化。
 
 `main` 会启动 64 MiB 栈的 worker thread。这个设计是为了应对深递归表达式、深嵌套语句和大测试样例，避免默认线程栈不足。
 
@@ -483,16 +490,17 @@ MIR optimized
 
 当前实现是这个形态的 v1 过渡版：
 
-- 已有：MIR O1 passes、frame object discovery 的保守子集、
+- 已有：MIR O1 passes、可 dump 的 LIR、frame object discovery 的保守子集、
   scalar local eligibility、CFG liveness、live interval、linear scan、
   callee-saved 保存恢复、大栈调整安全发射；
-- 还没有：独立 LIR 指令层、LIR peephole、真正的 spill rewrite、
+- 还没有：完全基于 LIR 的 assembly emitter、LIR peephole、真正的 spill rewrite、
   call-clobber aware caller-saved 分配、frame layout finalization 的独立阶段。
 
-这意味着现在的寄存器分配是“在 MIR local 上做保守寄存器化”，而不是完整
-Machine IR 后端。它的 correctness 依赖 CFG live-in/live-out，不能再退回
-只按文本顺序第一次/最后一次出现来建 interval；否则 loop backedge 会把仍然
-活跃的 loop-invariant 值误判为死亡，导致寄存器复用错误。
+这意味着现在的寄存器分配仍是“在 MIR local 上做保守寄存器化”，而不是完整
+Machine IR 后端。LIR 已经成为可产物化的后端边界，但最终发射器仍在过渡中。
+它的 correctness 依赖 CFG live-in/live-out，不能再退回只按文本顺序第一次/
+最后一次出现来建 interval；否则 loop backedge 会把仍然活跃的
+loop-invariant 值误判为死亡，导致寄存器复用错误。
 
 ### Backend Boundaries
 
@@ -525,6 +533,12 @@ MIR dump：
 
 ```sh
 compiler testcase.sy --emit-mir -o testcase.mir
+```
+
+LIR dump：
+
+```sh
+compiler testcase.sy --emit-lir -o testcase.lir
 ```
 
 Assembly：
@@ -593,9 +607,21 @@ RISC-V backend: target-specific peephole and ABI lowering
 
 - `SimplifyCfg`：删不可达块，折叠空块和多余 goto；
 - `ConstFold`：折叠整数常量的一元、二元、比较和安全 cast；
+- `InstSimplify` / `CopyProp` / `CseLocal`：清理代数恒等式、copy 链和重复纯表达式；
+- `LoadStoreForward`：在单个 basic block 内转发完全相同 place 的安全重复 load；
+- `BoolBranchSimplify`：把唯一前驱的 `if cond { x = 1 } else { x = 0 }`
+  形态收敛为局部 bool 值赋值；
 - `DeadTempElim`：删除无 use、无副作用的 temp 赋值；
-- backend peephole：`x + const` 使用 `addi`，减少 `li + addw`；
-- frame cleanup：不为完全未引用的 temp 分配栈槽。
+- backend peephole：删除 `mv x, x`、跳到下一条 label 的 `j`、显然冗余的
+  `addi x, x, 0`；
+- backend lowering：数组 index 常见路径不再用 `sp` 临时保存 base，2 的幂
+  stride 使用 shift；power-of-two signed div/rem 的大 mask 使用合法
+  `li + and`，避免非法 `andi`。
+
+这一阶段参考了 `~/goat_compiler_2025` 的 RV backend pipeline，但只迁移当前
+非 SSA emitter 能安全承载的规则：小立即数 `addiw` 合并、简单常量乘法
+strength reduction、useless move/fallthrough jump cleanup。goat 的 `Mem2Reg`、
+`GVN`、`Alias`、`DSE`、`LICM`、`SCEV` 仍应等 LIR/SSA 和分析基础补齐后再做。
 
 可作为亮点但风险更高的优化：
 
@@ -607,6 +633,14 @@ RISC-V backend: target-specific peephole and ABI lowering
 下一阶段不要直接跳到 SSA、图染色寄存器分配、MemorySSA 或复杂 AA。当前
 v1 分配器应先用 functional 和 GCC baseline benchmark 闭环稳定，再决定是否
 升级为完整 Machine IR + spill rewrite。
+
+Benchmark 结果解释要区分三类情况：GCC baseline 自身输出不符合 expected、
+StarLight 输出不符合 expected、双方都正确但 StarLight 较慢。Runner 会把
+SysY `main` 返回值追加进 `actual.out`，所以普通非 0 返回值不是进程错误，
+应交给 expected diff 判定。只有双方输出都符合 expected 的 `PASS` case 才进入
+平均分；`GCC_OUTPUT_FAIL`、`STARLIGHT_OUTPUT_FAIL`、timeout、compile/link
+fail 都应保留产物但不计分。如果双方同时失败，`status` 会用 `+` 保留组合
+原因，例如 `GCC_RUNTIME_FAIL+STARLIGHT_TIMEOUT+GCC_OUTPUT_FAIL`。
 
 ## Known Cleanup Notes
 

@@ -9,6 +9,7 @@ compiler testcase.sy -S -o testcase.s
 compiler testcase.sy -S -o testcase.s -O1
 compiler testcase.sy --emit-hir -o testcase.hir
 compiler testcase.sy --emit-mir -o testcase.mir
+compiler testcase.sy --emit-lir -o testcase.lir
 compiler testcase.sy --emit-mir-asm -o testcase.s
 ```
 
@@ -23,6 +24,7 @@ The implementation focuses on a correct, reviewable baseline:
 Current backend coverage:
 
 - default `-S`: typed HIR to CFG MIR to RV64GC backend;
+- `--emit-lir`: backend LIR dump after MIR lowering and optional O1 passes;
 - `--emit-mir-asm`: explicit MIR-to-RV64GC assembly output for debugging;
 - supported: integer and float globals, local variables, constants, arrays,
   functions, calls, control flow, short-circuit logic, `starttime`/`stoptime`
@@ -101,6 +103,13 @@ GCC baseline comparison:
 - The score is `gcc_seconds / starlight_seconds * 100`, so GCC is the 100-point
   baseline and higher is better. `summary.tsv` includes an `AVERAGE` row whose
   `score` column averages scored `PASS` cases.
+- Only cases where both GCC and StarLight match the expected output are scored.
+  The runner appends the SysY `main` return value to `actual.out`, so a non-zero
+  return value is judged by the expected-output diff rather than treated as a
+  process failure. Compile failures, link failures, output mismatches, and
+  timeouts keep their artifacts but have `score=NA`. If both sides have issues,
+  `status` is a `+`-joined list such as
+  `GCC_RUNTIME_FAIL+STARLIGHT_TIMEOUT+GCC_OUTPUT_FAIL`.
 - Timings use untimed warmup, multiple measured batches, and multiple QEMU
   executions per batch. `gcc_sec` and `starlight_sec` are selected per-run
   average seconds, defaulting to the median batch. `gcc_spread_pct` and

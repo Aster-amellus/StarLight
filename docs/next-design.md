@@ -31,6 +31,7 @@ scripts/docker-test.sh
 ```sh
 compiler testcase.sy --emit-hir -o testcase.hir
 compiler testcase.sy --emit-mir -o testcase.mir
+compiler testcase.sy --emit-lir -o testcase.lir
 compiler testcase.sy --emit-mir-asm -o testcase.s
 ```
 
@@ -41,18 +42,22 @@ temp_result/docker-functional-all/summary.tsv:
 SUMMARY passed=100 failed=0 skipped=0
 ```
 
-## 下一步工程任务
+## 当前阶段工程任务
 
-下一步实现是 `-O1` 优化流水线：
+当前阶段是在已有 `-O1` 优化流水线上补齐 correctness、benchmark
+可信度和低风险性能优化：
 
 ```text
 build_mir -> run_o1_passes -> MirRiscvCodegen
 ```
 
-从低风险 MIR 遍开始：
+已落地的 MIR 遍包括：
 
 - 简化空基本块和冗余跳转；
 - 对安全的整型右值进行常量折叠；
+- 简化代数恒等式、copy 链和重复纯表达式；
+- 对完全相同的局部内存 place 做单 basic block 内 load-store forwarding；
+- 将简单 `if cond { x = 1 } else { x = 0 }` join 分支化为 bool 值赋值；
 - 删除不可达基本块；
 - 删除无副作用的死临时赋值。
 
@@ -61,7 +66,26 @@ build_mir -> run_o1_passes -> MirRiscvCodegen
 local 仍然保留内存身份。当前 liveness 是 CFG live-in/live-out，不再是
 简单文本区间，因此能正确处理 loop backedge。
 
-下一步后端应演进为独立 LIR 流水线：
+本阶段后端补齐了三类低风险问题：
+
+- RISC-V `andi` 只支持 12-bit signed immediate。power-of-two signed
+  div/rem 的大 mask 必须用 `li + and`，否则 `crypto-*` 这类样例会链接失败。
+- 常见 `Place::Index` 地址计算不再用 `sp` push/pop 保存 base，简单 index
+  走 scratch register；2 的幂 byte stride 使用 `slli`。
+- 发射后做极小 peephole：删 `mv x, x`、`addi x, x, 0` 和跳到紧邻下一 label
+  的 `j`，以及相邻反向 `mv`/`fsgnj.s` move。
+
+参考 `~/goat_compiler_2025` 时，只迁移了当前 IR/后端可以安全表达的子集：
+
+- RV `InstCombine` 中的 `li + addw/subw -> addiw`；
+- RV `StrengthReduct` 中的简单常量乘法：`0`、`1`、`-1`、2 的幂、两个 bit
+  相加的正整数；
+- RV late peephole 中的 useless move 和 fallthrough jump cleanup。
+
+goat 的 `Mem2Reg`、`GVN`、`Alias`、`DSE`、`LICM`、`SCEV` 依赖 SSA、别名分析和
+循环规范形态，不能直接搬到当前 MIR。后续应先补 LIR/SSA 边界，再逐步复刻这些 pass。
+
+后续后端仍应演进为独立 LIR 流水线：
 
 ```text
 MIR optimized
@@ -76,5 +100,25 @@ MIR optimized
   -> Assembly emission
 ```
 
-短期优化优先做目标特定 peephole、strength reduction 和 call/loop 热点修正。
-不要直接跳到 SSA、图染色寄存器分配、MemorySSA 或广泛的别名分析。
+短期优化优先继续做通用 memory/address cleanup、scalar promotion、
+简单 LICM 和 induction-variable strength reduction。不要直接跳到 SSA、
+图染色寄存器分配、MemorySSA 或广泛的别名分析。
+
+## Benchmark 判定
+
+`scripts/docker-test.sh bench` 的分数只统计双方都正确的 `PASS` case。
+Runner 会把 SysY `main` 返回值追加到 `actual.out`，所以普通非 0 返回值
+不是 runtime failure，而是 expected-output 的一部分。如果 GCC baseline
+自身输出不符合 expected，则该样例保留 `.s`、`actual.out`、`diff.txt`
+和 timing artifacts，但不进入平均分。这样可以避免把 `03_sort1` 这类
+baseline 不可信样例误算成 StarLight 性能分。若 GCC 和 StarLight 同时
+失败，`status` 会保留组合原因，例如
+`GCC_RUNTIME_FAIL+STARLIGHT_TIMEOUT+GCC_OUTPUT_FAIL`。
+
+正式测速前要先确认没有旧 Docker/QEMU 进程抢 CPU。推荐命令：
+
+```sh
+RUNS=5 BENCH_ITERATIONS=3 BENCH_WARMUP_RUNS=1 BENCH_TIME_MODE=median \
+  SCORE_PRECISION=12 STARLIGHT_DOCKER_BUILD=0 \
+  scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-stage-riscv1
+```

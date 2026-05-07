@@ -460,6 +460,29 @@ run_timed() {
   cat "${time_prefix}.best"
 }
 
+append_status() {
+  local current="$1"
+  local next="$2"
+
+  if [[ "$current" == "PASS" ]]; then
+    printf '%s\n' "$next"
+  elif [[ "$current" == *"$next"* ]]; then
+    printf '%s\n' "$current"
+  else
+    printf '%s+%s\n' "$current" "$next"
+  fi
+}
+
+is_runtime_signal_status() {
+  local status="$1"
+  local stderr_file="$2"
+
+  [[ "$status" =~ ^[0-9]+$ ]] || return 1
+  [[ "$status" -ge 128 ]] || return 1
+  [[ -f "$stderr_file" ]] || return 1
+  grep -Eq 'dumped core|core dumped|Segmentation fault|Illegal instruction|Bus error|Floating point exception' "$stderr_file"
+}
+
 run_bench() {
   local cases_dir="${1:-$ROOT/Test_Cases/h_functional}"
   local out_root="${2:-$ROOT/temp_result/docker-bench-vs-gcc}"
@@ -571,9 +594,14 @@ run_bench() {
       cp "$starlight_dir/stderr.best" "$starlight_dir/run.stderr"
 
       if [[ "$gcc_run_status" == "124" ]]; then
-        status="GCC_TIMEOUT"
-      elif [[ "$starlight_run_status" == "124" ]]; then
-        status="STARLIGHT_TIMEOUT"
+        status="$(append_status "$status" "GCC_TIMEOUT")"
+      elif is_runtime_signal_status "$gcc_run_status" "$gcc_dir/run.stderr"; then
+        status="$(append_status "$status" "GCC_RUNTIME_FAIL")"
+      fi
+      if [[ "$starlight_run_status" == "124" ]]; then
+        status="$(append_status "$status" "STARLIGHT_TIMEOUT")"
+      elif is_runtime_signal_status "$starlight_run_status" "$starlight_dir/run.stderr"; then
+        status="$(append_status "$status" "STARLIGHT_RUNTIME_FAIL")"
       fi
 
       if [[ -f "$expected" ]]; then
@@ -591,16 +619,17 @@ run_bench() {
           : >"$starlight_dir/diff.txt"
         fi
 
-        if [[ "$status" == "PASS" && "$gcc_output_ok" -eq 0 ]]; then
-          status="GCC_OUTPUT_FAIL"
-        elif [[ "$status" == "PASS" && "$starlight_output_ok" -eq 0 ]]; then
-          status="STARLIGHT_OUTPUT_FAIL"
+        if [[ "$gcc_output_ok" -eq 0 ]]; then
+          status="$(append_status "$status" "GCC_OUTPUT_FAIL")"
+        fi
+        if [[ "$starlight_output_ok" -eq 0 ]]; then
+          status="$(append_status "$status" "STARLIGHT_OUTPUT_FAIL")"
         fi
       fi
 
       if ! diff -u "$gcc_dir/actual.out" "$starlight_dir/actual.out" >"$diff_file"; then
         if [[ "$status" == "PASS" && ! -f "$expected" ]]; then
-          status="OUTPUT_MISMATCH"
+          status="$(append_status "$status" "OUTPUT_MISMATCH")"
         fi
       fi
 
