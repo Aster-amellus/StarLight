@@ -4,7 +4,10 @@ use starlight_compiler::hir::{
 };
 use starlight_compiler::mir::passes::cfg::SimplifyCfg;
 use starlight_compiler::mir::passes::const_fold::ConstFold;
+use starlight_compiler::mir::passes::copy_prop::CopyProp;
+use starlight_compiler::mir::passes::cse_local::CseLocal;
 use starlight_compiler::mir::passes::dead_temp::DeadTempElim;
+use starlight_compiler::mir::passes::inst_simplify::InstSimplify;
 use starlight_compiler::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirPass,
     MirProgram, MirType, Operand, Place, Rvalue, Statement, Terminator, run_o1_passes,
@@ -244,6 +247,145 @@ fn const_fold_keeps_division_by_zero_runtime_behavior() {
 }
 
 #[test]
+fn inst_simplify_rewrites_basic_i32_identities() {
+    let mut locals = Arena::new();
+    let x = push_i32_local(&mut locals, "x");
+    let add = push_temp_i32_local(&mut locals, "add");
+    let mul = push_temp_i32_local(&mut locals, "mul");
+    let eq = push_temp_i32_local(&mut locals, "eq");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(add),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(x), const_i32(0)),
+            },
+            Statement::Assign {
+                place: Place::Local(mul),
+                rvalue: binary_i32(MirBinaryOp::Mul, copy_local(x), const_i32(0)),
+            },
+            Statement::Assign {
+                place: Place::Local(eq),
+                rvalue: binary_i32(MirBinaryOp::Eq, copy_local(x), copy_local(x)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(add))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = InstSimplify;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 0);
+    assert_eq!(
+        block.statements[0],
+        Statement::Assign {
+            place: Place::Local(add),
+            rvalue: Rvalue::Use(copy_local(x)),
+        }
+    );
+    assert_eq!(block.statements[1], assign_i32(mul, 0));
+    assert_eq!(block.statements[2], assign_i32(eq, 1));
+}
+
+#[test]
+fn copy_prop_rewrites_copy_chain_and_clears_on_store() {
+    let mut locals = Arena::new();
+    let x = push_i32_local(&mut locals, "x");
+    let first = push_temp_i32_local(&mut locals, "first");
+    let second = push_temp_i32_local(&mut locals, "second");
+    let after_store = push_temp_i32_local(&mut locals, "after_store");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            assign_i32(x, 7),
+            Statement::Assign {
+                place: Place::Local(first),
+                rvalue: Rvalue::Use(copy_local(x)),
+            },
+            Statement::Assign {
+                place: Place::Local(second),
+                rvalue: Rvalue::Use(copy_local(first)),
+            },
+            Statement::Store {
+                address: const_i32(0),
+                value: copy_local(second),
+                ty: ScalarType::I32,
+            },
+            Statement::Assign {
+                place: Place::Local(after_store),
+                rvalue: Rvalue::Use(copy_local(x)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(second))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = CopyProp;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 0);
+    assert_eq!(block.statements[1], assign_i32(first, 7));
+    assert_eq!(block.statements[2], assign_i32(second, 7));
+    assert_eq!(
+        block.statements[4],
+        Statement::Assign {
+            place: Place::Local(after_store),
+            rvalue: Rvalue::Use(copy_local(x)),
+        }
+    );
+    assert_eq!(
+        block.terminator,
+        Terminator::Return(Some(copy_local(second)))
+    );
+}
+
+#[test]
+fn cse_local_reuses_repeated_pure_temp_expression() {
+    let mut locals = Arena::new();
+    let a = push_i32_local(&mut locals, "a");
+    let b = push_i32_local(&mut locals, "b");
+    let first = push_temp_i32_local(&mut locals, "first");
+    let second = push_temp_i32_local(&mut locals, "second");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(first),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(a), copy_local(b)),
+            },
+            Statement::Assign {
+                place: Place::Local(second),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(a), copy_local(b)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(second))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = CseLocal;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 0);
+    assert_eq!(
+        block.statements[1],
+        Statement::Assign {
+            place: Place::Local(second),
+            rvalue: Rvalue::Use(copy_local(first)),
+        }
+    );
+}
+
+#[test]
 fn o1_folds_const_temp_branch_and_removes_dead_temp_assignment() {
     let mut locals = Arena::new();
     let temp = push_temp_i32_local(&mut locals, "cond");
@@ -398,6 +540,19 @@ fn assign_i32(local: LocalId, value: i32) -> Statement {
         place: Place::Local(local),
         rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(value))),
     }
+}
+
+fn binary_i32(op: MirBinaryOp, lhs: Operand, rhs: Operand) -> Rvalue {
+    Rvalue::Binary {
+        op,
+        lhs,
+        rhs,
+        ty: ScalarType::I32,
+    }
+}
+
+fn const_i32(value: i32) -> Operand {
+    Operand::Const(ConstValue::I32(value))
 }
 
 fn copy_local(local: LocalId) -> Operand {

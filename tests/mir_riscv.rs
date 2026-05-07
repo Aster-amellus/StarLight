@@ -7,6 +7,13 @@ fn mir_asm(source: &str) -> String {
     }
 }
 
+fn optimized_mir_asm(source: &str) -> String {
+    match compile_to_asm_via_mir(source, CompileOptions { optimize: true }) {
+        Ok(asm) => asm,
+        Err(err) => panic!("{err}"),
+    }
+}
+
 #[test]
 fn emits_minimal_main_from_mir() {
     let asm = mir_asm("int main(){ return 3; }");
@@ -109,4 +116,58 @@ fn emits_large_call_stack_adjustments_without_illegal_addi() {
     assert!(!asm.contains("addi sp, sp, 11136"));
     assert!(asm.contains("\tli t6, 5536"));
     assert!(asm.contains("\tli t6, 11136"));
+}
+
+#[test]
+fn strength_reduces_signed_div_rem_by_power_of_two() {
+    let asm = mir_asm(
+        r#"
+        int main() {
+            int x = getint();
+            return x / 16 + x % 16;
+        }
+        "#,
+    );
+    assert!(asm.contains("sraiw"));
+    assert!(asm.contains("slliw"));
+    assert!(!asm.contains("divw"));
+    assert!(!asm.contains("remw"));
+}
+
+#[test]
+fn avoids_stack_temp_for_simple_i32_binary_rhs() {
+    let asm = optimized_mir_asm(
+        r#"
+        int main() {
+            int x = getint();
+            int y = getint();
+            return x < y;
+        }
+        "#,
+    );
+    assert!(asm.contains("slt"));
+    assert!(!asm.contains("\taddi sp, sp, -8"));
+}
+
+#[test]
+fn inlines_small_loop_function_at_o1() {
+    let asm = optimized_mir_asm(
+        r#"
+        const int base = 16;
+        int getNumPos(int num, int pos) {
+            int i = 0;
+            while (i < pos) {
+                num = num / base;
+                i = i + 1;
+            }
+            return num % base;
+        }
+        int main() {
+            return getNumPos(getint(), 2);
+        }
+        "#,
+    );
+    assert!(!asm.contains("call getNumPos"));
+    assert!(asm.contains("sraiw"));
+    assert!(asm.contains("slliw"));
 }
