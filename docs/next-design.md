@@ -56,6 +56,25 @@ build_mir -> run_o1_passes -> MirRiscvCodegen
 - 删除不可达基本块；
 - 删除无副作用的死临时赋值。
 
-后端窥孔优化仅用于目标特定的发射质量提升，例如立即数形式的
-算术运算或避免为死临时变量分配栈槽。在 MIR 遍流水线验证通过之前，
-不要添加 SSA、全局寄存器分配、MemorySSA 或广泛的别名分析。
+后端已经加入 v1 线性扫描寄存器分配：没有内存身份的 scalar local/temp
+可以进入 `s*`/`fs*` callee-saved register，数组、全局和 address-taken
+local 仍然保留内存身份。当前 liveness 是 CFG live-in/live-out，不再是
+简单文本区间，因此能正确处理 loop backedge。
+
+下一步后端应演进为独立 LIR 流水线：
+
+```text
+MIR optimized
+  -> Frame object discovery
+  -> Instruction selection to LIR
+  -> LIR cleanup
+  -> Liveness / live interval construction
+  -> Linear scan register allocation
+  -> Spill rewrite
+  -> Frame layout finalization
+  -> Prologue / epilogue insertion
+  -> Assembly emission
+```
+
+短期优化优先做目标特定 peephole、strength reduction 和 call/loop 热点修正。
+不要直接跳到 SSA、图染色寄存器分配、MemorySSA 或广泛的别名分析。

@@ -17,7 +17,7 @@ The implementation focuses on a correct, reviewable baseline:
 - no third-party crates;
 - Cargo-standard `src/lib.rs` plus `src/main.rs`;
 - no `mod.rs` files;
-- handwritten lexer/parser and a simple RV64GC backend;
+- handwritten lexer/parser and a MIR-based RV64GC backend;
 - room for HIR/MIR passes without committing to heavy abstractions too early.
 
 Current backend coverage:
@@ -28,8 +28,8 @@ Current backend coverage:
   functions, calls, control flow, short-circuit logic, `starttime`/`stoptime`
   lowering, SysY runtime I/O calls, and RV64GC assembly accepted by
   `riscv64-linux-gnu-gcc`;
-- not yet supported: SIMD/RVV, real HIR/MIR pass pipelines, MemorySSA, and
-  optimized register allocation.
+- not yet supported: SIMD/RVV, SSA, MemorySSA, global graph-coloring register
+  allocation, and advanced loop optimizations.
 
 Docker validation is the primary path. It fixes the build and runtime
 environment to Rust 1.85, RV64GC GCC/sysroot, and `qemu-riscv64` inside the

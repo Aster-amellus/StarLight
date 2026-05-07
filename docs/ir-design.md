@@ -272,7 +272,7 @@ RISC-V 后端拥有：
 ```text
 src/hir/lib.rs
 src/mir/lib.rs
-src/codegen/mir_riscv.rs
+src/codegen/riscv/lib.rs
 ```
 
 如果需要类型化 ID 或 Arena，添加到：

@@ -7,7 +7,7 @@ pub mod hir;
 #[path = "mir/lib.rs"]
 pub mod mir;
 
-use codegen::mir_riscv::MirRiscvCodegen;
+use codegen::riscv::MirRiscvCodegen;
 use error::CompileError;
 use frontend::parser::Parser;
 

@@ -11,7 +11,7 @@ source.sy
   -> frontend::ast::Program
   -> hir::HirProgram
   -> mir::MirProgram
-  -> codegen::mir_riscv::MirRiscvCodegen
+  -> codegen::riscv::MirRiscvCodegen
   -> RV64GC assembly
 ```
 
@@ -426,33 +426,73 @@ call        -> Terminator::Call + destination temp
 
 ## RISC-V Backend
 
-后端在 `src/codegen/mir_riscv.rs`。它消费 `MirProgram`，不再访问 AST 或 HIR tree。
+后端在 `src/codegen/riscv/`，由 `src/codegen/riscv/lib.rs` 导出。
+它消费 `MirProgram`，不再访问 AST 或 HIR tree。
 
 主要职责：
 
 - 发射 `.text` 和 `.data`；
 - 为每个函数建立 stack frame；
-- 保存/恢复 `ra` 和 `s0`；
+- 保存/恢复 `ra`、`s0` 和 v1 分配到的 callee-saved 寄存器；
 - 根据 RISC-V hard-float ABI 存放参数；
-- 为 MIR local 分配栈槽；
+- 为仍需内存身份的 MIR local 分配栈槽；
+- 对 scalar local/temp 做 v1 线性扫描寄存器分配；
 - 把 `Place` 转成地址；
 - 把 `Operand` 装入 `t0` 或 `ft0`；
 - 发射整数/浮点算术、比较、转换；
 - 发射 call、return、branch、global data。
 
-当前策略是 stack-heavy：
+当前策略是 hybrid：
 
 ```text
-load lhs
-push lhs to stack
-load rhs
-pop lhs to t1/ft1
-compute
-store temp
-reload temp later
+scalar local/temp -> linear scan -> s*/fs* where possible
+object/address-taken local -> stack slot
+expression scratch -> t0/t1 or ft0/ft1
+call overflow args -> stack call area
 ```
 
-这个策略正确、简单、容易 debug，但性能差。benchmark 分数低是合理的，不是因为 MIR pipeline 错，而是因为 temp 和栈流量太多。
+v1 寄存器分配不是完整 Machine IR 图染色：它先用 MIR local 的 live interval
+做保守线性扫描，把可证明没有内存身份的 scalar local/temp 放入
+callee-saved register。数组、全局对象、被取地址的 local 仍然走内存。
+这能减少大量 temp reload/store，同时保持当前后端容易 debug。
+
+`src/codegen/riscv/` 的边界：
+
+- `machine.rs`：寄存器类、物理寄存器、虚拟寄存器、live interval、
+  register assignment；
+- `regalloc.rs`：从 MIR 收集 eligible scalar local，构造 interval，
+  用 linear scan 分配 `s1-s11` 和 `fs0-fs11`；
+- `emit.rs`：栈帧、ABI、指令选择和最终汇编发射。
+
+### Backend Pipeline
+
+合理的长期后端形态应是：
+
+```text
+MIR optimized
+  -> Frame object discovery
+  -> Instruction selection to LIR
+  -> LIR cleanup
+  -> Liveness / live interval construction
+  -> Linear scan register allocation
+  -> Spill rewrite
+  -> Frame layout finalization
+  -> Prologue / epilogue insertion
+  -> Assembly emission
+```
+
+当前实现是这个形态的 v1 过渡版：
+
+- 已有：MIR O1 passes、frame object discovery 的保守子集、
+  scalar local eligibility、CFG liveness、live interval、linear scan、
+  callee-saved 保存恢复、大栈调整安全发射；
+- 还没有：独立 LIR 指令层、LIR peephole、真正的 spill rewrite、
+  call-clobber aware caller-saved 分配、frame layout finalization 的独立阶段。
+
+这意味着现在的寄存器分配是“在 MIR local 上做保守寄存器化”，而不是完整
+Machine IR 后端。它的 correctness 依赖 CFG live-in/live-out，不能再退回
+只按文本顺序第一次/最后一次出现来建 interval；否则 loop backedge 会把仍然
+活跃的 loop-invariant 值误判为死亡，导致寄存器复用错误。
 
 ### Backend Boundaries
 
@@ -462,6 +502,7 @@ reload temp later
 - stack frame layout；
 - instruction selection；
 - immediate materialization；
+- scalar local register allocation；
 - target-specific peephole。
 
 后端不应该做：
@@ -558,12 +599,14 @@ RISC-V backend: target-specific peephole and ABI lowering
 
 可作为亮点但风险更高的优化：
 
-- `mem2reg-lite`：局部 scalar temp 寄存器化；
+- `mem2reg-lite`：已落地为后端 v1 线性扫描 scalar register allocation；
 - `LoopInvariantCodeMotion-lite`：只提升无 call/store 影响的简单循环不变量；
 - `StrengthReduction`：数组 stride 乘法、乘以 2 的幂改 shift；
 - conservative alias analysis：先只证明不同 local/global object 不 alias，所有 pointer param 保守 alias。
 
-不要第一批就上 SSA、全局寄存器分配、MemorySSA 或复杂 AA。当前基础设施还不够，先让 pass pipeline 和 benchmark 闭环稳定。
+下一阶段不要直接跳到 SSA、图染色寄存器分配、MemorySSA 或复杂 AA。当前
+v1 分配器应先用 functional 和 GCC baseline benchmark 闭环稳定，再决定是否
+升级为完整 Machine IR + spill rewrite。
 
 ## Known Cleanup Notes
 

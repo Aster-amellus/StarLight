@@ -68,3 +68,45 @@ fn emits_float_ops_from_mir() {
     assert!(asm.contains("call putfloat"));
     assert!(asm.contains("fcvt.w.s"));
 }
+
+#[test]
+fn keeps_scalar_locals_in_callee_saved_registers() {
+    let asm = mir_asm(
+        r#"
+        int main() {
+            int x = 1;
+            int y = x + 2;
+            return y;
+        }
+        "#,
+    );
+    assert!(asm.contains("\tmv s1, t0"));
+    assert!(asm.contains("\tmv t0, s1"));
+}
+
+#[test]
+fn emits_large_call_stack_adjustments_without_illegal_addi() {
+    let params = (0..700)
+        .map(|index| format!("int p{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let args = (0..700)
+        .map(|index| index.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let source = format!(
+        r#"
+        int f({params}) {{
+            return p0;
+        }}
+        int main() {{
+            return f({args});
+        }}
+        "#
+    );
+    let asm = mir_asm(&source);
+    assert!(!asm.contains("addi sp, sp, -5536"));
+    assert!(!asm.contains("addi sp, sp, 11136"));
+    assert!(asm.contains("\tli t6, 5536"));
+    assert!(asm.contains("\tli t6, 11136"));
+}

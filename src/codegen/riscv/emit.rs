@@ -10,6 +10,9 @@ use crate::mir::{
     MirUnaryOp, Operand, Place, Rvalue, Statement, Terminator,
 };
 
+use super::machine::{PhysReg, RegClass, RegisterAssignments};
+use super::regalloc::allocate_function_registers;
+
 #[derive(Debug, Clone)]
 struct LocalSlot {
     offset: i64,
@@ -24,6 +27,9 @@ struct FunctionContext {
     stack_used: i64,
     label_base: String,
     epilogue_label: String,
+    reg_assignments: RegisterAssignments,
+    saved_int_offsets: Vec<(PhysReg, i64)>,
+    saved_float_offsets: Vec<(PhysReg, i64)>,
 }
 
 struct BinaryArgs<'a> {
@@ -34,13 +40,27 @@ struct BinaryArgs<'a> {
 }
 
 impl FunctionContext {
-    fn new(function_name: &str) -> Self {
+    fn new(function_name: &str, reg_assignments: RegisterAssignments) -> Self {
+        let mut stack_used = 16;
+        let mut saved_int_offsets = Vec::new();
+        for reg in reg_assignments.used_int_regs() {
+            stack_used += 8;
+            saved_int_offsets.push((*reg, -stack_used));
+        }
+        let mut saved_float_offsets = Vec::new();
+        for reg in reg_assignments.used_float_regs() {
+            stack_used += 8;
+            saved_float_offsets.push((*reg, -stack_used));
+        }
         Self {
             asm: Vec::new(),
             local_slots: HashMap::new(),
-            stack_used: 16,
+            stack_used,
             label_base: function_name.to_string(),
             epilogue_label: format!(".L_{function_name}_epilogue"),
+            reg_assignments,
+            saved_int_offsets,
+            saved_float_offsets,
         }
     }
 
@@ -62,6 +82,10 @@ impl FunctionContext {
         self.local_slots
             .get(&local.raw())
             .ok_or_else(|| CompileError::new("internal error: missing MIR local slot"))
+    }
+
+    fn allocated_reg(&self, local: LocalId) -> Option<PhysReg> {
+        self.reg_assignments.get(local)
     }
 }
 
@@ -116,7 +140,8 @@ impl MirRiscvCodegen {
         out: &mut Vec<String>,
     ) -> Result<(), CompileError> {
         let name = symbol_name(program, function.symbol)?;
-        let mut cx = FunctionContext::new(&name);
+        let reg_assignments = allocate_function_registers(function);
+        let mut cx = FunctionContext::new(&name, reg_assignments);
         self.bind_locals(function, &mut cx);
         let frame_size = align_to(cx.stack_used, 16);
 
@@ -127,6 +152,12 @@ impl MirRiscvCodegen {
         emit_store_reg(out, "ra", "sp", frame_size - 8, "t6");
         emit_store_reg(out, "s0", "sp", frame_size - 16, "t6");
         emit_addi_or_li_add(out, "s0", "sp", frame_size, "t6");
+        for (reg, offset) in &cx.saved_int_offsets {
+            emit_store_reg(out, reg.name(), "s0", *offset, "t6");
+        }
+        for (reg, offset) in &cx.saved_float_offsets {
+            emit_store_double(out, reg.name(), "s0", *offset, "t6");
+        }
         self.store_params(function, &cx, out)?;
         for (block_id, block) in function.blocks.iter() {
             cx.line(format!("{}:", cx.block_label(block_id)));
@@ -137,7 +168,13 @@ impl MirRiscvCodegen {
         }
         cx.line(format!("{}:", cx.epilogue_label));
 
-        out.extend(cx.asm);
+        out.extend(cx.asm.iter().cloned());
+        for (reg, offset) in &cx.saved_float_offsets {
+            emit_load_double(out, reg.name(), "s0", *offset, "t6");
+        }
+        for (reg, offset) in &cx.saved_int_offsets {
+            emit_load_reg(out, reg.name(), "s0", *offset, "t6");
+        }
         emit_load_reg(out, "ra", "s0", -8, "t6");
         emit_load_reg(out, "s0", "s0", -16, "t6");
         emit_adjust_sp(out, frame_size);
@@ -148,6 +185,9 @@ impl MirRiscvCodegen {
 
     fn bind_locals(&self, function: &MirFunction, cx: &mut FunctionContext) {
         for (id, local) in function.locals.iter() {
+            if cx.allocated_reg(id).is_some() {
+                continue;
+            }
             let bytes = local_size(local);
             let offset = cx.alloc(bytes, 8);
             cx.local_slots.insert(
@@ -180,25 +220,48 @@ impl MirRiscvCodegen {
                 function.sig.params.get(index).ok_or_else(|| {
                     CompileError::new("internal error: missing MIR parameter sig")
                 })?;
-            let slot = cx.slot(*local_id)?;
             let ty = param_mir_type(sig);
             match ty {
                 MirType::F32 => {
+                    let allocated = cx.allocated_reg(*local_id);
                     if float_index < 8 {
-                        emit_store_float(out, &format!("fa{float_index}"), "s0", slot.offset, "t6");
+                        let src = format!("fa{float_index}");
+                        if let Some(reg) = allocated {
+                            emit_move_float_reg(out, reg.name(), &src);
+                        } else {
+                            let slot = cx.slot(*local_id)?;
+                            emit_store_float(out, &src, "s0", slot.offset, "t6");
+                        }
                     } else {
                         emit_load_float(out, "ft0", "s0", (stack_index * 8) as i64, "t6");
-                        emit_store_float(out, "ft0", "s0", slot.offset, "t6");
+                        if let Some(reg) = allocated {
+                            emit_move_float_reg(out, reg.name(), "ft0");
+                        } else {
+                            let slot = cx.slot(*local_id)?;
+                            emit_store_float(out, "ft0", "s0", slot.offset, "t6");
+                        }
                         stack_index += 1;
                     }
                     float_index += 1;
                 }
                 MirType::I32 | MirType::Pointer { .. } => {
+                    let allocated = cx.allocated_reg(*local_id);
                     if int_index < 8 {
-                        self.store_int_reg_to_slot(out, &format!("a{int_index}"), slot, local.ty);
+                        let src = format!("a{int_index}");
+                        if let Some(reg) = allocated {
+                            out.push(format!("\tmv {}, {src}", reg.name()));
+                        } else {
+                            let slot = cx.slot(*local_id)?;
+                            self.store_int_reg_to_slot(out, &src, slot, local.ty);
+                        }
                     } else {
                         emit_load_reg(out, "t0", "s0", (stack_index * 8) as i64, "t6");
-                        self.store_int_reg_to_slot(out, "t0", slot, local.ty);
+                        if let Some(reg) = allocated {
+                            out.push(format!("\tmv {}, t0", reg.name()));
+                        } else {
+                            let slot = cx.slot(*local_id)?;
+                            self.store_int_reg_to_slot(out, "t0", slot, local.ty);
+                        }
                         stack_index += 1;
                     }
                     int_index += 1;
@@ -344,10 +407,10 @@ impl MirRiscvCodegen {
         let call_area = align_to((stack_call_arg_count(&arg_tys) * 8) as i64, 16);
         let pad = (16 - ((temp_bytes + call_area) % 16)) % 16;
         if pad > 0 {
-            cx.line(format!("\taddi sp, sp, -{pad}"));
+            emit_adjust_sp(&mut cx.asm, -pad);
         }
         if call_area > 0 {
-            cx.line(format!("\taddi sp, sp, -{call_area}"));
+            emit_adjust_sp(&mut cx.asm, -call_area);
         }
 
         let mut int_index = 0usize;
@@ -389,7 +452,7 @@ impl MirRiscvCodegen {
         cx.line(format!("\tcall {}", runtime_name(&symbol.name)));
         let cleanup = temp_bytes + call_area + pad;
         if cleanup > 0 {
-            cx.line(format!("\taddi sp, sp, {cleanup}"));
+            emit_adjust_sp(&mut cx.asm, cleanup);
         }
 
         if let Some(destination) = destination {
@@ -576,6 +639,12 @@ impl MirRiscvCodegen {
         expected: MirType,
         cx: &mut FunctionContext,
     ) -> Result<(), CompileError> {
+        if let Place::Local(local) = place {
+            if let Some(reg) = cx.allocated_reg(*local) {
+                self.emit_reg_to_value(expected, reg, cx);
+                return Ok(());
+            }
+        }
         if matches!(expected, MirType::Pointer { .. })
             && self.place_is_object(function, place, cx)?
         {
@@ -594,6 +663,12 @@ impl MirRiscvCodegen {
         ty: MirType,
         cx: &mut FunctionContext,
     ) -> Result<(), CompileError> {
+        if let Place::Local(local) = place {
+            if let Some(reg) = cx.allocated_reg(*local) {
+                self.emit_value_to_reg(ty, reg, cx);
+                return Ok(());
+            }
+        }
         self.push_value(ty, cx);
         self.emit_place_addr(program, function, place, cx)?;
         cx.line("\tmv t3, t0");
@@ -616,6 +691,11 @@ impl MirRiscvCodegen {
     ) -> Result<(), CompileError> {
         match place {
             Place::Local(local) => {
+                if cx.allocated_reg(*local).is_some() {
+                    return Err(CompileError::new(
+                        "internal error: register local unexpectedly needs an address",
+                    ));
+                }
                 let offset = cx.slot(*local)?.offset;
                 emit_addi_or_li_add(&mut cx.asm, "t0", "s0", offset, "t6");
                 Ok(())
@@ -625,8 +705,7 @@ impl MirRiscvCodegen {
                 Ok(())
             }
             Place::Deref(local) => {
-                let offset = cx.slot(*local)?.offset;
-                emit_load_reg(&mut cx.asm, "t0", "s0", offset, "t6");
+                self.emit_local_int_value(*local, "t0", cx)?;
                 Ok(())
             }
             Place::Index {
@@ -711,6 +790,46 @@ impl MirRiscvCodegen {
         cx.line("\taddi sp, sp, 8");
     }
 
+    fn emit_reg_to_value(&self, ty: MirType, reg: PhysReg, cx: &mut FunctionContext) {
+        match ty {
+            MirType::F32 => emit_move_float_reg(&mut cx.asm, "ft0", reg.name()),
+            MirType::I32 | MirType::Pointer { .. } => {
+                cx.line(format!("\tmv t0, {}", reg.name()));
+            }
+            MirType::Void => {}
+        }
+    }
+
+    fn emit_value_to_reg(&self, ty: MirType, reg: PhysReg, cx: &mut FunctionContext) {
+        match ty {
+            MirType::F32 => emit_move_float_reg(&mut cx.asm, reg.name(), "ft0"),
+            MirType::I32 | MirType::Pointer { .. } => {
+                cx.line(format!("\tmv {}, t0", reg.name()));
+            }
+            MirType::Void => {}
+        }
+    }
+
+    fn emit_local_int_value(
+        &self,
+        local: LocalId,
+        dst: &str,
+        cx: &mut FunctionContext,
+    ) -> Result<(), CompileError> {
+        if let Some(reg) = cx.allocated_reg(local) {
+            if reg.class() != RegClass::Int {
+                return Err(CompileError::new(
+                    "internal error: non-integer register used as an address",
+                ));
+            }
+            cx.line(format!("\tmv {dst}, {}", reg.name()));
+        } else {
+            let offset = cx.slot(local)?.offset;
+            emit_load_reg(&mut cx.asm, dst, "s0", offset, "t6");
+        }
+        Ok(())
+    }
+
     fn store_int_reg_to_slot(
         &self,
         out: &mut Vec<String>,
@@ -728,12 +847,18 @@ impl MirRiscvCodegen {
     fn place_type(
         &self,
         program: &MirProgram,
-        _function: &MirFunction,
+        function: &MirFunction,
         place: &Place,
         cx: &FunctionContext,
     ) -> Result<MirType, CompileError> {
         match place {
-            Place::Local(local) => Ok(cx.slot(*local)?.ty),
+            Place::Local(local) => {
+                if let Some(local) = function.locals.get(*local) {
+                    Ok(local.ty)
+                } else {
+                    Ok(cx.slot(*local)?.ty)
+                }
+            }
             Place::Global(symbol) => {
                 let symbol = program
                     .symbols
@@ -899,6 +1024,30 @@ fn emit_load_float(out: &mut Vec<String>, dst: &str, base: &str, offset: i64, tm
         out.push(format!("\tadd {tmp}, {base}, {tmp}"));
         out.push(format!("\tflw {dst}, 0({tmp})"));
     }
+}
+
+fn emit_store_double(out: &mut Vec<String>, src: &str, base: &str, offset: i64, tmp: &str) {
+    if is_imm12(offset) {
+        out.push(format!("\tfsd {src}, {offset}({base})"));
+    } else {
+        out.push(format!("\tli {tmp}, {offset}"));
+        out.push(format!("\tadd {tmp}, {base}, {tmp}"));
+        out.push(format!("\tfsd {src}, 0({tmp})"));
+    }
+}
+
+fn emit_load_double(out: &mut Vec<String>, dst: &str, base: &str, offset: i64, tmp: &str) {
+    if is_imm12(offset) {
+        out.push(format!("\tfld {dst}, {offset}({base})"));
+    } else {
+        out.push(format!("\tli {tmp}, {offset}"));
+        out.push(format!("\tadd {tmp}, {base}, {tmp}"));
+        out.push(format!("\tfld {dst}, 0({tmp})"));
+    }
+}
+
+fn emit_move_float_reg(out: &mut Vec<String>, dst: &str, src: &str) {
+    out.push(format!("\tfsgnj.s {dst}, {src}, {src}"));
 }
 
 fn emit_adjust_sp(out: &mut Vec<String>, amount: i64) {

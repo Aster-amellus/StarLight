@@ -96,7 +96,7 @@ compiler testcase.sy -S -o testcase.s
 compiler testcase.sy --emit-mir-asm -o testcase.s
 ```
 
-两种模式均使用 `codegen::mir_riscv::MirRiscvCodegen`。
+两种模式均使用 `codegen::riscv::MirRiscvCodegen`。
 
 已完成的迁移验收标准：
 
@@ -154,8 +154,8 @@ build_mir -> run_o1_passes -> MirRiscvCodegen
 - 删除不可达基本块；
 - 删除无副作用的死临时赋值。
 
-后端工作应是目标特定且局部的，例如立即数形式指令选择和减少
-明显死临时变量的栈流量。
+后端工作应是目标特定且局部的，例如立即数形式指令选择、减少
+明显死临时变量的栈流量，以及当前已落地的 v1 scalar local 线性扫描分配。
 
-在 MIR 遍流水线和基准测试对比稳定之前，不要添加 SSA、全局寄存器分配、
+在 MIR 遍流水线和基准测试对比稳定之前，不要升级到 SSA、图染色分配、
 MemorySSA 或广泛的别名分析。
