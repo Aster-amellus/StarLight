@@ -492,7 +492,7 @@ Assembly：
 compiler testcase.sy -S -o testcase.s
 ```
 
-Functional runner 会在 `temp_result/functional-all/<case>/` 下生成：
+Functional runner 会在 `temp_result/docker-functional-all/<case>/` 下生成：
 
 ```text
 <case>.hir
@@ -509,24 +509,23 @@ run.err
 
 ## Testing And Validation
 
-Rust 侧：
+默认验证入口是 Docker，避免宿主机 QEMU/sysroot 差异影响 correctness
+或 benchmark 结果：
 
 ```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --all-features
+scripts/docker-test.sh
 ```
 
 RISC-V functional：
 
 ```sh
-scripts/run-functional-all.sh temp_result/functional-all
+scripts/docker-test.sh functional Test_Cases/functional temp_result/docker-functional-all
 ```
 
 GCC baseline：
 
 ```sh
-RUNS=3 TIMEOUT=20s scripts/bench-vs-gcc.sh Test_Cases/RISCV-1 temp_result/bench-vs-gcc
+RUNS=5 BENCH_ITERATIONS=5 TIMEOUT=60s scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-vs-gcc
 ```
 
 Functional 是 correctness oracle。Benchmark 只能在 correctness 全绿后使用。

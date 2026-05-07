@@ -376,11 +376,11 @@ compiler testcase.sy --emit-hir -o testcase.hir
 功能性运行器也会在生成的汇编和实际输出对比产物旁边放置 HIR 转储：
 
 ```text
-temp_result/functional-all/<case>/<case>.hir
-temp_result/functional-all/<case>/<case>.s
-temp_result/functional-all/<case>/expected.out
-temp_result/functional-all/<case>/actual.out
-temp_result/functional-all/<case>/diff.txt
+temp_result/docker-functional-all/<case>/<case>.hir
+temp_result/docker-functional-all/<case>/<case>.s
+temp_result/docker-functional-all/<case>/expected.out
+temp_result/docker-functional-all/<case>/actual.out
+temp_result/docker-functional-all/<case>/diff.txt
 ```
 
 `--emit-hir` 与 `-S` 互斥。`-O1` 为 CLI 兼容性而接受，

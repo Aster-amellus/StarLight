@@ -8,12 +8,12 @@ IR 转储是调试和回归测试产物。它们应足够稳定以便进行基�
 对于功能测试用例：
 
 ```text
-temp_result/functional-all/<case>/<case>.hir
-temp_result/functional-all/<case>/<case>.mir
-temp_result/functional-all/<case>/<case>.s
-temp_result/functional-all/<case>/expected.out
-temp_result/functional-all/<case>/actual.out
-temp_result/functional-all/<case>/diff.txt
+temp_result/docker-functional-all/<case>/<case>.hir
+temp_result/docker-functional-all/<case>/<case>.mir
+temp_result/docker-functional-all/<case>/<case>.s
+temp_result/docker-functional-all/<case>/expected.out
+temp_result/docker-functional-all/<case>/actual.out
+temp_result/docker-functional-all/<case>/diff.txt
 ```
 
 HIR 和 MIR 转储目前已实现，可通过以下命令生成：

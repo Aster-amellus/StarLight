@@ -19,8 +19,9 @@ AST -> typed HIR -> CFG MIR -> RISC-V lowering
 - 初始化：形状感知的聚合初始化和隐式零填充；
 - 目标：RV64GC，hard-float ABI，由 GCC 13.3 针对竞赛 sysroot
   链接，使用 `/usr/bin/qemu-riscv64 -L <sysroot>` 运行；
-- 回归测试套件：`scripts/run-functional-all.sh` 当前所有
-  功能测试用例通过，`passed=100 failed=0 skipped=0`。
+- 回归测试套件：`scripts/docker-test.sh functional Test_Cases/functional
+  temp_result/docker-functional-all` 当前所有功能测试用例通过，
+  `passed=100 failed=0 skipped=0`。
 
 此基线是后续 MIR 遍和后端工作的 oracle。任何优化器或降级变更
 必须保持此结果为真，否则不予接受。

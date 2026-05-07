@@ -101,7 +101,8 @@ compiler testcase.sy --emit-mir-asm -o testcase.s
 已完成的迁移验收标准：
 
 - 生成的汇编可与竞赛 GCC 13.3 RV64GC sysroot 链接；
-- `scripts/run-functional-all.sh` 报告 `passed=100 failed=0 skipped=0`；
+- `scripts/docker-test.sh functional Test_Cases/functional temp_result/docker-functional-all`
+  报告 `passed=100 failed=0 skipped=0`；
 - 旧的 AST 汇编后端入口点已从 CLI、脚本和代码中移除。
 
 ## 当前验证关卡
@@ -109,15 +110,13 @@ compiler testcase.sy --emit-mir-asm -o testcase.s
 在修改 IR 或后端行为之前，运行：
 
 ```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --all-features
-scripts/run-functional-all.sh temp_result/functional-all
+scripts/docker-test.sh
 ```
 
 预期的功能测试汇总：
 
 ```text
+temp_result/docker-functional-all/summary.tsv:
 SUMMARY passed=100 failed=0 skipped=0
 ```
 

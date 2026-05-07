@@ -31,52 +31,71 @@ Current backend coverage:
 - not yet supported: SIMD/RVV, real HIR/MIR pass pipelines, MemorySSA, and
   optimized register allocation.
 
-Validation:
+Docker validation is the primary path. It fixes the build and runtime
+environment to Rust 1.85, RV64GC GCC/sysroot, and `qemu-riscv64` inside the
+container:
 
 ```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --all-features
+scripts/docker-test.sh
 ```
 
-RISC-V local run:
+Use the local proxy when Docker image build or package download is slow:
 
 ```sh
-scripts/run-sysy-case.sh Test_Cases/functional/00_main.sy
-scripts/run-gcc-case.sh Test_Cases/functional/00_main.sy
-scripts/run-functional-nonfloat.sh
-scripts/run-functional-all.sh
-scripts/bench-vs-gcc.sh
+STARLIGHT_DOCKER_PROXY=127.0.0.1:7890 scripts/docker-test.sh
 ```
 
-The functional batch runners write real comparison artifacts under
-`temp_result/functional-nonfloat/` or `temp_result/functional-all/`: each case
-directory contains the generated HIR (`*.hir`), generated assembly (`*.s`),
-generated MIR (`*.mir`), linked ELF, `expected.out`, `actual.out`, `diff.txt`,
-and runtime logs.
+The default Docker run performs:
 
-The scripts prefer the workspace-local contest-style toolchain at
-`.toolchains/contest-riscv64-gcc13` when present:
+1. `cargo fmt --all --check`
+2. `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+3. `cargo test --workspace --all-features`
+4. functional correctness under QEMU, writing
+   `temp_result/docker-functional-all/`
+5. GCC `-O2` baseline comparison, writing
+   `temp_result/docker-bench-vs-gcc/`
 
-- GCC: Ubuntu `riscv64-linux-gnu-gcc-13` 13.3.0;
-- sysroot: Ubuntu 24.04 RISC-V cross libc;
-- QEMU: `/usr/bin/qemu-riscv64`, not the older `/usr/local/bin/qemu-riscv64`.
+Useful Docker subcommands:
 
-Override with `RISCV_GCC`, `RISCV_SYSROOT`, `RISCV_BINUTILS_DIR`, or
-`QEMU_RISCV64` when needed.
+```sh
+scripts/docker-test.sh functional Test_Cases/functional temp_result/docker-functional-all
+scripts/docker-test.sh neo-functional
+scripts/docker-test.sh case Test_Cases/functional/00_main.sy temp_result/docker-case/00_main
+RUNS=5 BENCH_ITERATIONS=5 TIMEOUT=60s scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-vs-gcc
+STARLIGHT_SKIP_BENCH=1 scripts/docker-test.sh
+```
+
+The functional runner writes real comparison artifacts under
+`temp_result/docker-functional-all/`: each case directory contains generated
+HIR (`*.hir`), generated MIR (`*.mir`), generated assembly (`*.s`), linked ELF,
+`expected.out`, `actual.out`, `diff.txt`, and runtime logs.
+
+Inside Docker, the RISC-V toolchain is fixed to:
+
+- GCC: Ubuntu 24.04 `riscv64-linux-gnu-gcc`;
+- sysroot: `/usr/riscv64-linux-gnu`;
+- QEMU: `/usr/bin/qemu-riscv64`.
 
 GCC baseline comparison:
 
-- `scripts/run-gcc-case.sh` compiles one SysY file as C with the contest GCC
-  and writes GCC assembly plus run output into the selected work directory.
-- `scripts/bench-vs-gcc.sh` compares StarLight runtime against GCC `-O2` under
-  QEMU and writes per-case GCC/StarLight assembly, output, diffs, and timing
-  into `temp_result/bench-vs-gcc/`.
+- `scripts/docker-test.sh bench` compares StarLight runtime against GCC `-O2`
+  under QEMU and writes per-case GCC/StarLight assembly, output, diffs, and
+  timing into `temp_result/docker-bench-vs-gcc/`.
 - The score is `gcc_seconds / starlight_seconds * 100`, so GCC is the 100-point
   baseline and higher is better. `summary.tsv` includes an `AVERAGE` row whose
-  `score` column averages scored `PASS` cases. Timings are measured with
-  nanosecond wall-clock deltas and printed with microsecond precision. Set
-  `TIMEOUT=20s` or `RUNS=3` when a slower, more stable run is acceptable.
+  `score` column averages scored `PASS` cases.
+- Timings use untimed warmup, multiple measured batches, and multiple QEMU
+  executions per batch. `gcc_sec` and `starlight_sec` are selected per-run
+  average seconds, defaulting to the median batch. `gcc_spread_pct` and
+  `starlight_spread_pct` show `(max - min) / median * 100` across measured
+  batches; high spread means the host/container is too noisy for that case.
+- Precision knobs: `RUNS` defaults to `5`, `BENCH_ITERATIONS` to `3`,
+  `BENCH_WARMUP_RUNS` to `1`, `BENCH_TIME_MODE` to `median`, and
+  `SCORE_PRECISION` to `9`.
+- Very small programs are still dominated by QEMU process startup. Use
+  `Test_Cases/h_functional` or `Test_Cases/RISCV-1` for useful speed signals;
+  if `*_spread_pct` is high, increase `RUNS`/`BENCH_ITERATIONS` or rerun on a
+  quieter host.
 - GCC baseline input is lightly normalized by `scripts/sysy-to-gcc.awk` so
   simple SysY integer constants can be used as C file-scope array bounds. The
   normalized C copy is saved as `*.gcc.c` beside `*.gcc.s`.

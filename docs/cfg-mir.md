@@ -373,4 +373,5 @@ RISC-V 后端在此阶段之后消费 MIR。它应能在不查阅 AST 的情况�
 - 选定的 MIR 快照覆盖标量表达式、数组、调用、循环和短路逻辑；
 - `compiler testcase.sy --emit-mir -o testcase.mir` 写入确定性文本；
 - `compiler testcase.sy -S -o testcase.s` 写入 MIR 后端汇编；
-- `scripts/run-functional-all.sh` 仍报告已确立的通过功能汇总。
+- `scripts/docker-test.sh functional Test_Cases/functional
+  temp_result/docker-functional-all` 仍报告已确立的通过功能汇总。

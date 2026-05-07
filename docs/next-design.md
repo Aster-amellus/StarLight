@@ -23,10 +23,7 @@ StarLight 目前已有可工作的 HIR、CFG MIR 和 MIR 到 RV64GC 后端。
 基线检查：
 
 ```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --all-features
-scripts/run-functional-all.sh
+scripts/docker-test.sh
 ```
 
 可直接生成 IR 产物：
@@ -40,6 +37,7 @@ compiler testcase.sy --emit-mir-asm -o testcase.s
 每个 IR 实现里程碑的验收标准仍然是：
 
 ```text
+temp_result/docker-functional-all/summary.tsv:
 SUMMARY passed=100 failed=0 skipped=0
 ```
 
