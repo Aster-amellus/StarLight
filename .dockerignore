@@ -1,0 +1,9 @@
+.git/
+.codex/
+.toolchains/
+target/
+temp_result/
+compiler2025-main/
+Test_Cases/
+arch_middle_and_backend/
+srcipts/

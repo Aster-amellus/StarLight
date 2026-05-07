@@ -52,8 +52,20 @@ The default Docker run performs:
 3. `cargo test --workspace --all-features`
 4. functional correctness under QEMU, writing
    `temp_result/docker-functional-all/`
-5. GCC `-O2` baseline comparison, writing
-   `temp_result/docker-bench-vs-gcc/`
+5. neo functional correctness, if `~/neo-compiler` is mounted by the wrapper,
+   writing `temp_result/docker-neo-functional/`
+6. GCC `-O2` baseline comparison for every local benchmark suite:
+   `Test_Cases/h_functional`, `Test_Cases/RISCV-1`, and `Test_Cases/RISCV-2`,
+   writing per-suite output under `temp_result/docker-bench-vs-gcc/`
+
+The top-level all-run summary is written to:
+
+```text
+temp_result/docker-all/summary.tsv
+```
+
+The all runner continues after a suite failure so later suites still produce
+artifacts, then exits non-zero if any required suite failed.
 
 Useful Docker subcommands:
 
@@ -63,6 +75,7 @@ scripts/docker-test.sh neo-functional
 scripts/docker-test.sh case Test_Cases/functional/00_main.sy temp_result/docker-case/00_main
 RUNS=5 BENCH_ITERATIONS=5 TIMEOUT=60s scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-vs-gcc
 STARLIGHT_SKIP_BENCH=1 scripts/docker-test.sh
+STARLIGHT_SKIP_NEO=1 scripts/docker-test.sh
 ```
 
 The functional runner writes real comparison artifacts under
@@ -81,6 +94,10 @@ GCC baseline comparison:
 - `scripts/docker-test.sh bench` compares StarLight runtime against GCC `-O2`
   under QEMU and writes per-case GCC/StarLight assembly, output, diffs, and
   timing into `temp_result/docker-bench-vs-gcc/`.
+- Default `all` writes separate benchmark summaries under
+  `temp_result/docker-bench-vs-gcc/h_functional/`,
+  `temp_result/docker-bench-vs-gcc/riscv-1/`, and
+  `temp_result/docker-bench-vs-gcc/riscv-2/`.
 - The score is `gcc_seconds / starlight_seconds * 100`, so GCC is the 100-point
   baseline and higher is better. `summary.tsv` includes an `AVERAGE` row whose
   `score` column averages scored `PASS` cases.

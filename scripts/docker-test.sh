@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+IMAGE="${STARLIGHT_DOCKER_IMAGE:-starlight-rv64gc-test}"
+COMMAND="${1:-all}"
+
+usage() {
+  cat <<'USAGE'
+usage: scripts/docker-test.sh [all|check|functional|functional-nonfloat|neo-functional|bench|case|shell] [args...]
+
+default:
+  all (Rust checks, functional tests, neo functional if mounted, and all local GCC -O2 benchmark suites)
+
+common examples:
+  scripts/docker-test.sh
+  STARLIGHT_DOCKER_PROXY=127.0.0.1:7890 scripts/docker-test.sh
+  scripts/docker-test.sh functional Test_Cases/functional temp_result/docker-functional-all
+  scripts/docker-test.sh neo-functional
+  RUNS=5 BENCH_ITERATIONS=5 TIMEOUT=60s scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-vs-gcc
+  scripts/docker-test.sh case Test_Cases/functional/00_main.sy temp_result/docker-case/00_main
+
+environment:
+  STARLIGHT_DOCKER_IMAGE    Docker image tag, default starlight-rv64gc-test
+  STARLIGHT_DOCKER_PROXY    proxy host:port or URL, e.g. 127.0.0.1:7890
+  STARLIGHT_DOCKER_BUILD    set to 0 to skip docker build
+  STARLIGHT_OPT             compiler optimization flag, default -O1
+  STARLIGHT_SKIP_BENCH      set to 1 to skip all GCC -O2 bench suites in all mode
+  STARLIGHT_SKIP_NEO        set to 1 to skip neo functional in all mode
+  NEO_HOST_ROOT             host path mounted as /neo-compiler, default ~/neo-compiler
+  RUNS                      measured timing batches, default 5
+  BENCH_ITERATIONS          qemu executions per measured batch, default 3
+  BENCH_WARMUP_RUNS         untimed warmup executions, default 1
+  BENCH_TIME_MODE           median or best, default median
+  SCORE_PRECISION           score decimal places, default 9
+USAGE
+}
+
+if [[ "$COMMAND" == "-h" || "$COMMAND" == "--help" ]]; then
+  usage
+  exit 0
+fi
+shift || true
+
+if [[ -z "${STARLIGHT_OPT+x}" ]]; then
+  STARLIGHT_OPT="-O1"
+fi
+
+proxy="${STARLIGHT_DOCKER_PROXY:-${DOCKER_PROXY:-}}"
+build_args=(-t "$IMAGE")
+run_args=(
+  --rm
+  -v "$ROOT:/w"
+  -w /w
+  --user "$(id -u):$(id -g)"
+  -e HOME=/tmp
+  -e CARGO_HOME=/cargo-home
+  -e STARLIGHT_OPT="$STARLIGHT_OPT"
+)
+
+for var in \
+  STARLIGHT_SKIP_BENCH \
+  STARLIGHT_SKIP_NEO \
+  STARLIGHT_SKIP_FLOAT \
+  BENCH_CASES_DIR \
+  BENCH_OUT_ROOT \
+  RUNS \
+  BENCH_ITERATIONS \
+  BENCH_WARMUP_RUNS \
+  BENCH_TIME_MODE \
+  SCORE_PRECISION \
+  TIMEOUT \
+  GCC_OPT
+do
+  if [[ -n "${!var+x}" ]]; then
+    run_args+=(-e "$var=${!var}")
+  fi
+done
+
+if [[ -n "$proxy" ]]; then
+  case "$proxy" in
+    http://*|https://*) proxy_url="$proxy" ;;
+    *) proxy_url="http://$proxy" ;;
+  esac
+  build_args+=(
+    --network host
+    --build-arg "http_proxy=$proxy_url"
+    --build-arg "https_proxy=$proxy_url"
+    --build-arg "HTTP_PROXY=$proxy_url"
+    --build-arg "HTTPS_PROXY=$proxy_url"
+  )
+  run_args+=(
+    --network host
+    -e "http_proxy=$proxy_url"
+    -e "https_proxy=$proxy_url"
+    -e "HTTP_PROXY=$proxy_url"
+    -e "HTTPS_PROXY=$proxy_url"
+  )
+fi
+
+neo_host="${NEO_HOST_ROOT:-$HOME/neo-compiler}"
+if [[ -d "$neo_host" ]]; then
+  run_args+=(-v "$neo_host:/neo-compiler:ro" -e NEO_ROOT=/neo-compiler)
+fi
+
+if [[ "${STARLIGHT_DOCKER_BUILD:-1}" != "0" ]]; then
+  docker build "${build_args[@]}" "$ROOT"
+fi
+
+if [[ "$COMMAND" == "shell" ]]; then
+  exec docker run -it "${run_args[@]}" "$IMAGE" bash
+fi
+
+exec docker run "${run_args[@]}" "$IMAGE" bash scripts/docker-runner.sh "$COMMAND" "$@"

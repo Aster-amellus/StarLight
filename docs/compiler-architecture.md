@@ -528,7 +528,12 @@ GCC baseline：
 RUNS=5 BENCH_ITERATIONS=5 TIMEOUT=60s scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-vs-gcc
 ```
 
-Functional 是 correctness oracle。Benchmark 只能在 correctness 全绿后使用。
+默认 `scripts/docker-test.sh` 会继续执行所有 suite：Rust checks、
+`Test_Cases/functional`、可挂载时的 neo functional，以及
+`Test_Cases/h_functional`、`Test_Cases/RISCV-1`、`Test_Cases/RISCV-2`
+三组 GCC `-O2` baseline。总汇总写入
+`temp_result/docker-all/summary.tsv`。Functional 是 correctness oracle。
+Benchmark 只能在 correctness 全绿后作为速度信号使用。
 
 ## Optimization Entry Points
 

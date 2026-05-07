@@ -1,0 +1,660 @@
+#!/usr/bin/env bash
+set -euo pipefail
+shopt -s nullglob
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+RISCV_ENV_LOADED=0
+
+usage() {
+  cat <<'USAGE'
+usage: scripts/docker-runner.sh <all|check|functional|functional-nonfloat|neo-functional|bench|case> [args...]
+USAGE
+}
+
+run_all_suite() {
+  local summary="$1"
+  local name="$2"
+  local out_path="$3"
+  shift 3
+  local start_ns
+  local end_ns
+  local elapsed_ns
+  local status
+
+  printf 'RUN\t%s\t%s\tNA\tstarted\n' "$name" "$out_path" | tee -a "$summary"
+  start_ns="$(date +%s%N)"
+  set +e
+  "$@"
+  status=$?
+  set -e
+  end_ns="$(date +%s%N)"
+  elapsed_ns=$((end_ns - start_ns))
+
+  if [[ "$status" -eq 0 ]]; then
+    printf 'PASS\t%s\t%s\t%.3f\tstatus=0\n' "$name" "$out_path" "$(awk -v ns="$elapsed_ns" 'BEGIN { print ns / 1000000000 }')" | tee -a "$summary"
+  else
+    printf 'FAIL\t%s\t%s\t%.3f\tstatus=%s\n' "$name" "$out_path" "$(awk -v ns="$elapsed_ns" 'BEGIN { print ns / 1000000000 }')" "$status" | tee -a "$summary"
+  fi
+
+  return "$status"
+}
+
+skip_all_suite() {
+  local summary="$1"
+  local name="$2"
+  local reason="$3"
+
+  printf 'SKIP\t%s\tNA\tNA\t%s\n' "$name" "$reason" | tee -a "$summary"
+}
+
+ensure_riscv_env() {
+  if [[ "$RISCV_ENV_LOADED" -eq 0 ]]; then
+    source "$ROOT/scripts/riscv-env.sh"
+    RISCV_ENV_LOADED=1
+  fi
+}
+
+ensure_runtime_lib() {
+  if [[ ! -f "$ROOT/compiler2025-main/libsysy_riscv.a" ]]; then
+    echo "missing $ROOT/compiler2025-main/libsysy_riscv.a" >&2
+    echo "mount or restore compiler2025-main before running RISC-V tests" >&2
+    exit 127
+  fi
+}
+
+ensure_compiler() {
+  if [[ -z "${COMPILER_BIN:-}" ]]; then
+    cargo build --release --quiet --manifest-path "$ROOT/Cargo.toml"
+    COMPILER_BIN="$ROOT/target/release/compiler"
+  fi
+  export COMPILER_BIN
+}
+
+compiler_opt_args() {
+  if [[ -n "${STARLIGHT_OPT:-}" ]]; then
+    printf '%s\n' "$STARLIGHT_OPT"
+  fi
+}
+
+normalize_sysy_output() {
+  local stdout_file="$1"
+  local status="$2"
+
+  if [[ -s "$stdout_file" ]]; then
+    local last_byte
+    last_byte="$(tail -c 1 "$stdout_file" | od -An -tx1 | tr -d ' \n')"
+    if [[ "$last_byte" != "0a" ]]; then
+      printf '\n' >>"$stdout_file"
+    fi
+  fi
+  printf '%s\n' "$status" >>"$stdout_file"
+}
+
+is_float_related() {
+  local case_path="$1"
+  grep -Eq '(^|[^[:alnum:]_])float([^[:alnum:]_]|$)|getfloat|getfarray|putfloat|putfarray' "$case_path"
+}
+
+write_toolchain_report() {
+  local out_root="$1"
+  mkdir -p "$out_root"
+  ensure_riscv_env
+  {
+    printf 'compiler=%s\n' "${COMPILER_BIN:-cargo build --release}"
+    printf 'starlight_opt=%s\n' "${STARLIGHT_OPT:-none}"
+    "$RISCV_GCC" --version | sed -n '1p'
+    "$QEMU_RISCV64" --version | sed -n '1p'
+    printf 'sysroot=%s\n' "$RISCV_SYSROOT"
+    printf 'march=%s\n' "$RISCV_MARCH"
+    printf 'mabi=%s\n' "$RISCV_MABI"
+  } >"$out_root/toolchain.txt"
+}
+
+run_checks() {
+  cargo fmt --all --check
+  cargo clippy --workspace --all-targets --all-features -- -D warnings
+  cargo test --workspace --all-features
+}
+
+run_case() {
+  local case_path="$1"
+  local workdir="$2"
+  local input_file="${3:-}"
+  local base
+  local hir
+  local mir
+  local asm
+  local elf
+  local stdout_file
+  local stderr_file
+  local opt_args=()
+
+  ensure_compiler
+  ensure_riscv_env
+  ensure_runtime_lib
+
+  mkdir -p "$workdir"
+  base="$(basename "$case_path" .sy)"
+  hir="$workdir/$base.hir"
+  mir="$workdir/$base.mir"
+  asm="$workdir/$base.s"
+  elf="$workdir/$base.elf"
+  stdout_file="$workdir/$base.stdout"
+  stderr_file="$workdir/$base.stderr"
+
+  while IFS= read -r opt; do
+    opt_args+=("$opt")
+  done < <(compiler_opt_args)
+
+  "$COMPILER_BIN" "$case_path" "${opt_args[@]}" --emit-hir -o "$hir"
+  "$COMPILER_BIN" "$case_path" "${opt_args[@]}" --emit-mir -o "$mir"
+  "$COMPILER_BIN" "$case_path" "${opt_args[@]}" -S -o "$asm"
+
+  "$ROOT/scripts/riscv-link.sh" "$asm" "$elf"
+
+  set +e
+  if [[ -n "$input_file" && -f "$input_file" ]]; then
+    "$ROOT/scripts/riscv-run.sh" "$elf" <"$input_file" >"$stdout_file" 2>"$stderr_file"
+  else
+    "$ROOT/scripts/riscv-run.sh" "$elf" >"$stdout_file" 2>"$stderr_file"
+  fi
+  local status=$?
+  set -e
+
+  normalize_sysy_output "$stdout_file" "$status"
+  cat "$stdout_file"
+}
+
+run_functional() {
+  local cases_dir="${1:-$ROOT/Test_Cases/functional}"
+  local out_root="${2:-$ROOT/temp_result/docker-functional-all}"
+  local summary="$out_root/summary.tsv"
+  local skip_float="${STARLIGHT_SKIP_FLOAT:-0}"
+  local sources_dir="$cases_dir"
+  local layout="flat"
+  local case_paths=()
+  local passed=0
+  local failed=0
+  local skipped=0
+
+  if [[ -d "$cases_dir/sources" && -d "$cases_dir/outputs" ]]; then
+    layout="neo"
+    sources_dir="$cases_dir/sources"
+  fi
+
+  mkdir -p "$out_root"
+  ensure_compiler
+  write_toolchain_report "$out_root"
+  : >"$summary"
+
+  case_paths=("$sources_dir"/*.sy)
+  if [[ "${#case_paths[@]}" -eq 0 ]]; then
+    echo "no SysY cases found in $sources_dir" >&2
+    exit 2
+  fi
+
+  for case_path in "${case_paths[@]}"; do
+    local base
+    local case_dir
+    local expected
+    local input_file
+
+    base="$(basename "$case_path" .sy)"
+    case_dir="$out_root/$base"
+    mkdir -p "$case_dir"
+
+    if [[ "$layout" == "neo" ]]; then
+      expected="$cases_dir/outputs/$base.out"
+      input_file="$cases_dir/inputs/$base.in"
+    else
+      expected="${case_path%.sy}.out"
+      input_file="${case_path%.sy}.in"
+    fi
+
+    if [[ "$skip_float" != "0" ]] && is_float_related "$case_path"; then
+      printf 'SKIP\t%s\tfloat-related\n' "$base" | tee -a "$summary"
+      skipped=$((skipped + 1))
+      continue
+    fi
+
+    if [[ ! -f "$expected" ]]; then
+      printf 'SKIP\t%s\texpected-missing\n' "$base" | tee -a "$summary"
+      skipped=$((skipped + 1))
+      continue
+    fi
+
+    cp "$expected" "$case_dir/expected.out"
+
+    if run_case "$case_path" "$case_dir" "$input_file" >"$case_dir/actual.out" 2>"$case_dir/run.err"; then
+      if diff -u "$case_dir/expected.out" "$case_dir/actual.out" >"$case_dir/diff.txt"; then
+        printf 'PASS\t%s\n' "$base" | tee -a "$summary"
+        passed=$((passed + 1))
+      else
+        printf 'FAIL\t%s\toutput-mismatch\t%s\n' "$base" "$case_dir/diff.txt" | tee -a "$summary"
+        failed=$((failed + 1))
+      fi
+    else
+      printf 'FAIL\t%s\tcompile-link-run-error\t%s\n' "$base" "$case_dir/run.err" | tee -a "$summary"
+      failed=$((failed + 1))
+    fi
+  done
+
+  printf 'SUMMARY\tpassed=%s\tfailed=%s\tskipped=%s\twork=%s\n' "$passed" "$failed" "$skipped" "$out_root" | tee -a "$summary"
+  if [[ "$failed" -gt 0 ]]; then
+    return 1
+  fi
+}
+
+run_neo_functional() {
+  local neo_root="${NEO_ROOT:-/neo-compiler}"
+  local cases_dir="${1:-$neo_root/src/test/resources/functional}"
+  local out_root="${2:-$ROOT/temp_result/docker-neo-functional}"
+
+  if [[ ! -d "$cases_dir/sources" || ! -d "$cases_dir/outputs" ]]; then
+    echo "missing neo functional resources: $cases_dir" >&2
+    echo "set NEO_HOST_ROOT on the host or NEO_ROOT inside the container" >&2
+    exit 2
+  fi
+
+  run_functional "$cases_dir" "$out_root"
+}
+
+run_timed() {
+  local elf="$1"
+  local input_file="$2"
+  local stdout_prefix="$3"
+  local stderr_prefix="$4"
+  local time_prefix="$5"
+  local runs="${RUNS:-5}"
+  local iterations="${BENCH_ITERATIONS:-3}"
+  local warmup_runs="${BENCH_WARMUP_RUNS:-1}"
+  local timeout_limit="${TIMEOUT:-60s}"
+  local time_mode="${BENCH_TIME_MODE:-median}"
+  local times_file="${time_prefix}.times.tsv"
+  local sorted_file="${time_prefix}.times.sorted.tsv"
+  local warmup
+
+  for warmup in $(seq 1 "$warmup_runs"); do
+    set +e
+    if [[ -n "$input_file" && -f "$input_file" ]]; then
+      timeout "$timeout_limit" "$ROOT/scripts/riscv-run.sh" "$elf" <"$input_file" >"${stdout_prefix}.warmup${warmup}" 2>"${stderr_prefix}.warmup${warmup}"
+    else
+      timeout "$timeout_limit" "$ROOT/scripts/riscv-run.sh" "$elf" >"${stdout_prefix}.warmup${warmup}" 2>"${stderr_prefix}.warmup${warmup}"
+    fi
+    set -e
+  done
+
+  : >"$times_file"
+  for run in $(seq 1 "$runs"); do
+    local stdout_file="${stdout_prefix}.run${run}"
+    local stderr_file="${stderr_prefix}.run${run}"
+    local time_file="${time_prefix}.run${run}"
+    local elapsed_file="${time_prefix}.elapsed.run${run}"
+    local status_file="${time_prefix}.status.run${run}"
+    local start_ns
+    local end_ns
+    local elapsed_ns
+    local elapsed
+    local iteration
+    local last_status=0
+    local batch_status=0
+    local statuses=""
+
+    start_ns="$(date +%s%N)"
+    for iteration in $(seq 1 "$iterations"); do
+      local iter_stdout="${stdout_file}.iter${iteration}"
+      local iter_stderr="${stderr_file}.iter${iteration}"
+      set +e
+      if [[ -n "$input_file" && -f "$input_file" ]]; then
+        timeout "$timeout_limit" "$ROOT/scripts/riscv-run.sh" "$elf" <"$input_file" >"$iter_stdout" 2>"$iter_stderr"
+      else
+        timeout "$timeout_limit" "$ROOT/scripts/riscv-run.sh" "$elf" >"$iter_stdout" 2>"$iter_stderr"
+      fi
+      last_status=$?
+      set -e
+      cp "$iter_stdout" "$stdout_file"
+      cp "$iter_stderr" "$stderr_file"
+      statuses="${statuses}${statuses:+,}${last_status}"
+      if [[ "$last_status" == "124" ]]; then
+        batch_status=124
+      fi
+    done
+    end_ns="$(date +%s%N)"
+    elapsed_ns=$((end_ns - start_ns))
+
+    if [[ "$batch_status" != "124" ]]; then
+      batch_status="$last_status"
+    fi
+
+    printf 'start_ns=%s\nend_ns=%s\nelapsed_ns=%s\niterations=%s\nper_run_ns=%.0f\nstatus=%s\nstatuses=%s\n' \
+      "$start_ns" \
+      "$end_ns" \
+      "$elapsed_ns" \
+      "$iterations" \
+      "$(awk -v ns="$elapsed_ns" -v it="$iterations" 'BEGIN { print ns / it }')" \
+      "$batch_status" \
+      "$statuses" >"$time_file"
+    printf '%s\n' "$batch_status" >"$status_file"
+    normalize_sysy_output "$stdout_file" "$last_status"
+    elapsed="$(awk -v ns="$elapsed_ns" -v it="$iterations" 'BEGIN { printf "%.9f", ns / it / 1000000000 }')"
+    printf '%s\n' "$elapsed" >"$elapsed_file"
+    printf '%s\t%s\t%s\t%s\n' "$run" "$elapsed" "$elapsed_ns" "$batch_status" >>"$times_file"
+  done
+
+  sort -k2,2n "$times_file" >"$sorted_file"
+  local metrics
+  local min_sec
+  local median_sec
+  local max_sec
+  local spread_pct
+  local median_run
+  local selected_run
+  local selected_time
+  metrics="$(awk '
+    {
+      n += 1;
+      run[n] = $1;
+      sec[n] = $2;
+    }
+    END {
+      if (n == 0) {
+        exit 1;
+      }
+      min = sec[1];
+      max = sec[n];
+      if (n % 2 == 1) {
+        mid = int((n + 1) / 2);
+        median = sec[mid];
+        median_run = run[mid];
+      } else {
+        mid = int(n / 2);
+        median = (sec[mid] + sec[mid + 1]) / 2;
+        median_run = run[mid];
+      }
+      spread = median > 0 ? ((max - min) / median) * 100 : 0;
+      printf "%.9f %.9f %.9f %.6f %s", min, median, max, spread, median_run;
+    }
+  ' "$sorted_file")"
+  read -r min_sec median_sec max_sec spread_pct median_run <<<"$metrics"
+  if [[ "$time_mode" == "best" ]]; then
+    selected_run="$(awk 'NR == 1 { print $1 }' "$sorted_file")"
+    selected_time="$min_sec"
+  else
+    selected_run="$median_run"
+    selected_time="$median_sec"
+  fi
+
+  cp "${stdout_prefix}.run${selected_run}" "${stdout_prefix}.best"
+  cp "${stderr_prefix}.run${selected_run}" "${stderr_prefix}.best"
+  cp "${time_prefix}.run${selected_run}" "${time_prefix}.raw.best"
+  printf '%s\n' "$selected_time" >"${time_prefix}.best"
+  cp "${time_prefix}.status.run${selected_run}" "${time_prefix}.status.best"
+  {
+    printf 'runs=%s\n' "$runs"
+    printf 'iterations=%s\n' "$iterations"
+    printf 'warmup_runs=%s\n' "$warmup_runs"
+    printf 'time_mode=%s\n' "$time_mode"
+    printf 'selected_run=%s\n' "$selected_run"
+    printf 'selected_sec=%s\n' "$selected_time"
+    printf 'min_sec=%s\n' "$min_sec"
+    printf 'median_sec=%s\n' "$median_sec"
+    printf 'max_sec=%s\n' "$max_sec"
+    printf 'spread_pct=%s\n' "$spread_pct"
+  } >"${time_prefix}.stats"
+  printf '%s\n' "$spread_pct" >"${time_prefix}.spread_pct"
+  cat "${time_prefix}.best"
+}
+
+run_bench() {
+  local cases_dir="${1:-$ROOT/Test_Cases/h_functional}"
+  local out_root="${2:-$ROOT/temp_result/docker-bench-vs-gcc}"
+  local summary="$out_root/summary.tsv"
+  local total_score=0
+  local scored_count=0
+  local pass_count=0
+  local fail_count=0
+  local opt_args=()
+  local precision="${SCORE_PRECISION:-9}"
+  local case_paths=()
+
+  ensure_compiler
+  ensure_riscv_env
+  ensure_runtime_lib
+  write_toolchain_report "$out_root"
+  {
+    printf 'cases_dir=%s\n' "$cases_dir"
+    printf 'runs=%s\n' "${RUNS:-5}"
+    printf 'bench_iterations=%s\n' "${BENCH_ITERATIONS:-3}"
+    printf 'bench_warmup_runs=%s\n' "${BENCH_WARMUP_RUNS:-1}"
+    printf 'bench_time_mode=%s\n' "${BENCH_TIME_MODE:-median}"
+    printf 'timeout=%s\n' "${TIMEOUT:-60s}"
+    printf 'gcc_opt=%s\n' "${GCC_OPT:--O2}"
+    printf 'score_precision=%s\n' "$precision"
+  } >>"$out_root/toolchain.txt"
+
+  while IFS= read -r opt; do
+    opt_args+=("$opt")
+  done < <(compiler_opt_args)
+
+  printf 'case\tstatus\tgcc_sec\tstarlight_sec\tgcc_spread_pct\tstarlight_spread_pct\tscore\tgcc_asm\tstarlight_asm\tdiff\n' >"$summary"
+
+  case_paths=("$cases_dir"/*.sy)
+  if [[ "${#case_paths[@]}" -eq 0 ]]; then
+    echo "no SysY cases found in $cases_dir" >&2
+    exit 2
+  fi
+
+  for case_path in "${case_paths[@]}"; do
+    local base
+    local case_dir
+    local gcc_dir
+    local starlight_dir
+    local expected
+    local input_file
+    local gcc_src
+    local gcc_asm
+    local gcc_elf
+    local starlight_asm
+    local starlight_elf
+    local diff_file
+    local status="PASS"
+    local score="NA"
+    local gcc_sec="NA"
+    local starlight_sec="NA"
+    local gcc_spread_pct="NA"
+    local starlight_spread_pct="NA"
+
+    base="$(basename "$case_path" .sy)"
+    case_dir="$out_root/$base"
+    gcc_dir="$case_dir/gcc"
+    starlight_dir="$case_dir/starlight"
+    mkdir -p "$gcc_dir" "$starlight_dir"
+
+    expected="${case_path%.sy}.out"
+    input_file="${case_path%.sy}.in"
+    gcc_src="$gcc_dir/$base.gcc.c"
+    gcc_asm="$gcc_dir/$base.gcc.s"
+    gcc_elf="$gcc_dir/$base.gcc.elf"
+    starlight_asm="$starlight_dir/$base.starlight.s"
+    starlight_elf="$starlight_dir/$base.starlight.elf"
+    diff_file="$case_dir/diff.txt"
+
+    awk -f "$ROOT/scripts/sysy-to-gcc.awk" "$case_path" >"$gcc_src"
+
+    if ! "$RISCV_GCC" \
+      -B "$RISCV_BINUTILS_DIR/" \
+      -x c \
+      -std=gnu11 \
+      -include "$ROOT/scripts/gcc-sysy.h" \
+      -Wno-implicit-function-declaration \
+      -Wno-incompatible-pointer-types \
+      -Wno-int-conversion \
+      -march="$RISCV_MARCH" \
+      -mabi="$RISCV_MABI" \
+      "${GCC_OPT:--O2}" \
+      -S "$gcc_src" \
+      -o "$gcc_asm" >"$gcc_dir/compile.stdout" 2>"$gcc_dir/compile.stderr"; then
+      status="GCC_COMPILE_FAIL"
+    elif ! "$ROOT/scripts/riscv-link.sh" "$gcc_asm" "$gcc_elf" >"$gcc_dir/link.stdout" 2>"$gcc_dir/link.stderr"; then
+      status="GCC_LINK_FAIL"
+    elif ! "$COMPILER_BIN" "$case_path" "${opt_args[@]}" -S -o "$starlight_asm" >"$starlight_dir/compile.stdout" 2>"$starlight_dir/compile.stderr"; then
+      status="STARLIGHT_COMPILE_FAIL"
+    elif ! "$ROOT/scripts/riscv-link.sh" "$starlight_asm" "$starlight_elf" >"$starlight_dir/link.stdout" 2>"$starlight_dir/link.stderr"; then
+      status="STARLIGHT_LINK_FAIL"
+    else
+      gcc_sec="$(run_timed "$gcc_elf" "$input_file" "$gcc_dir/stdout" "$gcc_dir/stderr" "$gcc_dir/time")"
+      starlight_sec="$(run_timed "$starlight_elf" "$input_file" "$starlight_dir/stdout" "$starlight_dir/stderr" "$starlight_dir/time")"
+      gcc_spread_pct="$(cat "$gcc_dir/time.spread_pct")"
+      starlight_spread_pct="$(cat "$starlight_dir/time.spread_pct")"
+      local gcc_run_status
+      local starlight_run_status
+      gcc_run_status="$(cat "$gcc_dir/time.status.best")"
+      starlight_run_status="$(cat "$starlight_dir/time.status.best")"
+      cp "$gcc_dir/stdout.best" "$gcc_dir/actual.out"
+      cp "$starlight_dir/stdout.best" "$starlight_dir/actual.out"
+      cp "$gcc_dir/stderr.best" "$gcc_dir/run.stderr"
+      cp "$starlight_dir/stderr.best" "$starlight_dir/run.stderr"
+
+      if [[ "$gcc_run_status" == "124" ]]; then
+        status="GCC_TIMEOUT"
+      elif [[ "$starlight_run_status" == "124" ]]; then
+        status="STARLIGHT_TIMEOUT"
+      fi
+
+      if [[ -f "$expected" ]]; then
+        cp "$expected" "$case_dir/expected.out"
+        local gcc_output_ok=1
+        local starlight_output_ok=1
+        if ! diff -u "$expected" "$gcc_dir/actual.out" >"$gcc_dir/diff.txt"; then
+          gcc_output_ok=0
+        else
+          : >"$gcc_dir/diff.txt"
+        fi
+        if ! diff -u "$expected" "$starlight_dir/actual.out" >"$starlight_dir/diff.txt"; then
+          starlight_output_ok=0
+        else
+          : >"$starlight_dir/diff.txt"
+        fi
+
+        if [[ "$status" == "PASS" && "$gcc_output_ok" -eq 0 ]]; then
+          status="GCC_OUTPUT_FAIL"
+        elif [[ "$status" == "PASS" && "$starlight_output_ok" -eq 0 ]]; then
+          status="STARLIGHT_OUTPUT_FAIL"
+        fi
+      fi
+
+      if ! diff -u "$gcc_dir/actual.out" "$starlight_dir/actual.out" >"$diff_file"; then
+        if [[ "$status" == "PASS" && ! -f "$expected" ]]; then
+          status="OUTPUT_MISMATCH"
+        fi
+      fi
+
+      if [[ "$status" == "PASS" ]]; then
+        score="$(awk -v g="$gcc_sec" -v s="$starlight_sec" -v p="$precision" 'BEGIN { if (s > 0) printf "%.*f", p, (g / s) * 100; else print "NA" }')"
+        total_score="$(awk -v t="$total_score" -v x="$score" 'BEGIN { printf "%.9f", t + x }')"
+        scored_count=$((scored_count + 1))
+        pass_count=$((pass_count + 1))
+      fi
+    fi
+
+    if [[ "$status" != "PASS" ]]; then
+      fail_count=$((fail_count + 1))
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$base" "$status" "$gcc_sec" "$starlight_sec" "$gcc_spread_pct" "$starlight_spread_pct" "$score" "$gcc_asm" "$starlight_asm" "$diff_file" | tee -a "$summary"
+  done
+
+  local avg_score="NA"
+  if [[ "$scored_count" -gt 0 ]]; then
+    avg_score="$(awk -v t="$total_score" -v n="$scored_count" -v p="$precision" 'BEGIN { printf "%.*f", p, t / n }')"
+  fi
+  printf 'AVERAGE\tSCORED_ONLY\tNA\tNA\tNA\tNA\t%s\tNA\tNA\tNA\n' "$avg_score" | tee -a "$summary"
+  printf 'SUMMARY\tpass=%s\tfail=%s\tscored=%s\tavg_score=%s\twork=%s\n' "$pass_count" "$fail_count" "$scored_count" "$avg_score" "$out_root" | tee -a "$summary"
+  if [[ "$fail_count" -gt 0 ]]; then
+    return 1
+  fi
+}
+
+run_all() {
+  local out_root="${STARLIGHT_ALL_OUT_ROOT:-$ROOT/temp_result/docker-all}"
+  local summary="$out_root/summary.tsv"
+  local failed=0
+  local neo_cases="${NEO_ROOT:-/neo-compiler}/src/test/resources/functional"
+
+  mkdir -p "$out_root"
+  printf 'event\tname\tpath\tseconds\tstatus_or_reason\n' >"$summary"
+
+  run_all_suite "$summary" "rust-checks" "$ROOT/target" run_checks || failed=$((failed + 1))
+  run_all_suite "$summary" "functional" "$ROOT/temp_result/docker-functional-all" \
+    run_functional "$ROOT/Test_Cases/functional" "$ROOT/temp_result/docker-functional-all" || failed=$((failed + 1))
+
+  if [[ "${STARLIGHT_SKIP_NEO:-0}" == "1" ]]; then
+    skip_all_suite "$summary" "neo-functional" "STARLIGHT_SKIP_NEO=1"
+  elif [[ -d "$neo_cases/sources" && -d "$neo_cases/outputs" ]]; then
+    run_all_suite "$summary" "neo-functional" "$ROOT/temp_result/docker-neo-functional" \
+      run_neo_functional "$neo_cases" "$ROOT/temp_result/docker-neo-functional" || failed=$((failed + 1))
+  else
+    skip_all_suite "$summary" "neo-functional" "missing $neo_cases"
+  fi
+
+  if [[ "${STARLIGHT_SKIP_BENCH:-0}" == "1" ]]; then
+    skip_all_suite "$summary" "bench-h-functional" "STARLIGHT_SKIP_BENCH=1"
+    skip_all_suite "$summary" "bench-riscv-1" "STARLIGHT_SKIP_BENCH=1"
+    skip_all_suite "$summary" "bench-riscv-2" "STARLIGHT_SKIP_BENCH=1"
+  else
+    run_all_suite "$summary" "bench-h-functional" "$ROOT/temp_result/docker-bench-vs-gcc/h_functional" \
+      run_bench "$ROOT/Test_Cases/h_functional" "$ROOT/temp_result/docker-bench-vs-gcc/h_functional" || failed=$((failed + 1))
+    run_all_suite "$summary" "bench-riscv-1" "$ROOT/temp_result/docker-bench-vs-gcc/riscv-1" \
+      run_bench "$ROOT/Test_Cases/RISCV-1" "$ROOT/temp_result/docker-bench-vs-gcc/riscv-1" || failed=$((failed + 1))
+    run_all_suite "$summary" "bench-riscv-2" "$ROOT/temp_result/docker-bench-vs-gcc/riscv-2" \
+      run_bench "$ROOT/Test_Cases/RISCV-2" "$ROOT/temp_result/docker-bench-vs-gcc/riscv-2" || failed=$((failed + 1))
+  fi
+
+  if [[ "$failed" -gt 0 ]]; then
+    printf 'SUMMARY\tfailed=%s\twork=%s\n' "$failed" "$out_root" | tee -a "$summary"
+    return 1
+  fi
+
+  printf 'SUMMARY\tfailed=0\twork=%s\n' "$out_root" | tee -a "$summary"
+}
+
+main() {
+  local command="${1:-all}"
+  shift || true
+
+  case "$command" in
+    all)
+      run_all
+      ;;
+    check)
+      run_checks
+      ;;
+    functional)
+      run_functional "${1:-$ROOT/Test_Cases/functional}" "${2:-$ROOT/temp_result/docker-functional-all}"
+      ;;
+    functional-nonfloat)
+      STARLIGHT_SKIP_FLOAT=1 run_functional "${1:-$ROOT/Test_Cases/functional}" "${2:-$ROOT/temp_result/docker-functional-nonfloat}"
+      ;;
+    neo-functional)
+      run_neo_functional "${1:-}" "${2:-}"
+      ;;
+    bench)
+      run_bench "${1:-$ROOT/Test_Cases/h_functional}" "${2:-$ROOT/temp_result/docker-bench-vs-gcc}"
+      ;;
+    case)
+      if [[ $# -lt 1 ]]; then
+        echo "usage: scripts/docker-test.sh case <case.sy> [workdir]" >&2
+        exit 2
+      fi
+      run_case "$1" "${2:-$ROOT/temp_result/docker-case/$(basename "$1" .sy)}" "${1%.sy}.in"
+      ;;
+    -h|--help)
+      usage
+      ;;
+    *)
+      usage >&2
+      exit 2
+      ;;
+  esac
+}
+
+main "$@"
