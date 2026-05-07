@@ -1,7 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::collection::Arena;
 use crate::error::CompileError;
+use crate::mir::analysis::SsaLitePlan;
 use crate::mir::{
     BasicBlockId, LocalDecl, LocalId, MirFunction, MirProgram, MirType, Operand, Place, Rvalue,
     Statement, Terminator,
@@ -40,13 +41,20 @@ pub fn lower_mir_to_lir(program: &MirProgram) -> Result<LirProgram, CompileError
 }
 
 fn lower_function(function: &MirFunction) -> Result<LirFunction, CompileError> {
-    let address_taken = address_taken_locals(function);
+    let ssa_plan = SsaLitePlan::new(function);
     let mut vregs = Arena::new();
     let mut frame_objects = Arena::new();
     let mut bindings = HashMap::<u32, LocalBinding>::new();
 
     for (local_id, local) in function.locals.iter() {
-        let binding = if local.object.is_some() || address_taken.contains(&local_id) {
+        let binding = if ssa_plan.is_promotable(local_id) {
+            LocalBinding::VReg(vregs.push(VRegDecl {
+                name: local.name.clone(),
+                ty: local.ty,
+                kind: local.kind,
+                source: Some(local_id),
+            }))
+        } else {
             LocalBinding::Frame(frame_objects.push(FrameObject {
                 name: local.name.clone(),
                 ty: local.ty,
@@ -55,13 +63,6 @@ fn lower_function(function: &MirFunction) -> Result<LirFunction, CompileError> {
                 source: Some(local_id),
                 bytes: local_size(local),
                 align: 8,
-            }))
-        } else {
-            LocalBinding::VReg(vregs.push(VRegDecl {
-                name: local.name.clone(),
-                ty: local.ty,
-                kind: local.kind,
-                source: Some(local_id),
             }))
         };
         bindings.insert(local_id.raw(), binding);
@@ -261,32 +262,6 @@ fn map_block(
         .get(&block.raw())
         .copied()
         .ok_or_else(|| CompileError::new("internal error: missing LIR block mapping"))
-}
-
-fn address_taken_locals(function: &MirFunction) -> HashSet<LocalId> {
-    let mut out = HashSet::new();
-    for (_, block) in function.blocks.iter() {
-        for statement in &block.statements {
-            if let Statement::Assign {
-                rvalue: Rvalue::AddressOf(place),
-                ..
-            } = statement
-            {
-                collect_address_taken_place(place, &mut out);
-            }
-        }
-    }
-    out
-}
-
-fn collect_address_taken_place(place: &Place, out: &mut HashSet<LocalId>) {
-    match place {
-        Place::Local(local) => {
-            out.insert(*local);
-        }
-        Place::Index { base, .. } => collect_address_taken_place(base, out),
-        Place::Global(_) | Place::Deref(_) => {}
-    }
 }
 
 fn local_size(local: &LocalDecl) -> i64 {

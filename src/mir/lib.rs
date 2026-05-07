@@ -1,3 +1,5 @@
+#[path = "analysis/lib.rs"]
+pub mod analysis;
 pub mod builder;
 pub mod dump;
 #[path = "passes/lib.rs"]

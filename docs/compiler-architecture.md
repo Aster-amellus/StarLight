@@ -632,6 +632,9 @@ strength reduction、useless move/fallthrough jump cleanup。goat 的 `Mem2Reg`�
 - `LoopInvariantCodeMotion-lite`：只提升无 call/store 影响的简单循环不变量；
 - `StrengthReduction`：数组 stride 乘法、乘以 2 的幂改 shift；
 - conservative alias analysis：先只证明不同 local/global object 不 alias，所有 pointer param 保守 alias。
+- `src/mir/analysis/lib.rs` 已提供 CFG predecessor/successor、dominator、
+  dominance frontier、natural loop 和 `SsaLitePlan`。LIR lowering 现在用
+  `SsaLitePlan` 决定 scalar local 进入 vreg 还是 frame object。
 
 下一阶段不要直接跳到 SSA、图染色寄存器分配、MemorySSA 或复杂 AA。当前
 v1 分配器应先用 functional 和 GCC baseline benchmark 闭环稳定，再决定是否

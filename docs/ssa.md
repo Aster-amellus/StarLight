@@ -1,9 +1,10 @@
 # SSA-lite Design
 
-SSA-lite is the planned scalar optimization layer between MIR and LIR. It should
-not replace MIR as the source-of-truth IR yet. Its first version exists to make
-goat-style `Mem2Reg`, `GVN`, and simple loop optimizations possible without
-introducing MemorySSA or broad alias analysis.
+SSA-lite is the scalar optimization layer between MIR and LIR. It does not
+replace MIR as the source-of-truth IR yet. Its first implemented milestone
+provides reusable CFG analysis and a scalar-promotion plan used by LIR lowering;
+later milestones can add explicit phi construction, GVN, and loop optimizations
+without introducing MemorySSA or broad alias analysis.
 
 ## Scope
 
@@ -12,26 +13,37 @@ Promote only scalar locals that satisfy all of these rules:
 - not an array or aggregate (`object == None`);
 - type is `i32`, `f32`, or pointer;
 - the local is never address-taken;
-- all definitions are direct `Assign { place: Local(local), ... }`;
-- the local is not mutated through `Store`, `Deref`, or unknown pointer alias.
 
-Everything else remains memory in MIR/LIR. Arrays, globals, pointer parameters,
-and address-taken locals are intentionally out of scope for v1.
+Everything else remains memory in MIR/LIR. Arrays, globals and address-taken
+locals are intentionally out of scope for v1. Pointer parameters may still be
+promoted as pointer values; the memory they point to is not promoted.
 
 ## Required Analysis
 
-SSA-lite needs reusable CFG analysis:
+The implemented MIR analysis module is `src/mir/analysis/lib.rs`. It provides:
 
 - predecessor/successor lists;
-- reverse postorder;
 - dominators and immediate dominators;
 - dominance frontier;
-- critical-edge splitting for out-of-SSA copies.
+- natural loop discovery from backedges;
+- `SsaLitePlan`, which identifies promotable scalar locals.
 
 These analyses should live under MIR, not RISC-V codegen, because they are useful
 for `SimplifyCfg`, future GVN, LICM-lite, and SSA construction.
 
-## Construction
+## Current Lowering Contract
+
+`src/lir/lower.rs` uses `SsaLitePlan` as the mem2reg-lite boundary:
+
+- promotable scalar local -> `LirPlace::VReg`;
+- array / aggregate / address-taken local -> `LirPlace::FrameObject`.
+
+This is not full SSA yet: LIR vregs are mutable storage candidates after
+out-of-SSA, not single-assignment values with phi nodes. The benefit is still
+real: scalar values enter LIR register allocation directly, while memory objects
+stay explicit frame objects.
+
+## Future Phi Construction
 
 For each promotable local:
 
