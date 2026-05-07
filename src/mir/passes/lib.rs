@@ -17,8 +17,14 @@ pub fn run_o1_passes(program: &mut MirProgram) -> Result<(), CompileError> {
     let mut const_fold = const_fold::ConstFold;
     const_fold.run(program)?;
 
+    let mut simplify_cfg = cfg::SimplifyCfg;
+    simplify_cfg.run(program)?;
+
     let mut dead_temp = dead_temp::DeadTempElim;
     dead_temp.run(program)?;
+
+    let mut simplify_cfg = cfg::SimplifyCfg;
+    simplify_cfg.run(program)?;
 
     Ok(())
 }

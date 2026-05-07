@@ -1,11 +1,13 @@
 use starlight_compiler::collection::Arena;
 use starlight_compiler::hir::{
-    ConstValue, FunctionSig, HirType, Symbol, SymbolId, SymbolKind, SymbolTable,
+    ConstValue, FunctionSig, HirType, ScalarType, Symbol, SymbolId, SymbolKind, SymbolTable,
 };
 use starlight_compiler::mir::passes::cfg::SimplifyCfg;
+use starlight_compiler::mir::passes::const_fold::ConstFold;
+use starlight_compiler::mir::passes::dead_temp::DeadTempElim;
 use starlight_compiler::mir::{
-    BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirFunction, MirPass, MirProgram,
-    MirType, Operand, Place, Rvalue, Statement, Terminator,
+    BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirPass,
+    MirProgram, MirType, Operand, Place, Rvalue, Statement, Terminator, run_o1_passes,
 };
 
 #[test]
@@ -168,6 +170,153 @@ fn simplify_cfg_does_not_merge_entry_target() {
     );
 }
 
+#[test]
+fn const_fold_folds_binary_and_rewrites_later_temp_use() {
+    let mut locals = Arena::new();
+    let temp = push_temp_i32_local(&mut locals, "tmp");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(temp),
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::Add,
+                lhs: Operand::Const(ConstValue::I32(1)),
+                rhs: Operand::Const(ConstValue::I32(2)),
+                ty: ScalarType::I32,
+            },
+        }],
+        terminator: Terminator::Return(Some(copy_local(temp))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = ConstFold;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    let block = test_block(function, 0);
+    assert_eq!(block.statements[0], assign_i32(temp, 3));
+    assert_eq!(
+        block.terminator,
+        Terminator::Return(Some(Operand::Const(ConstValue::I32(3))))
+    );
+}
+
+#[test]
+fn const_fold_keeps_division_by_zero_runtime_behavior() {
+    let mut locals = Arena::new();
+    let temp = push_temp_i32_local(&mut locals, "tmp");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(temp),
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::Div,
+                lhs: Operand::Const(ConstValue::I32(1)),
+                rhs: Operand::Const(ConstValue::I32(0)),
+                ty: ScalarType::I32,
+            },
+        }],
+        terminator: Terminator::Return(Some(copy_local(temp))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = ConstFold;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    let block = test_block(function, 0);
+    assert!(matches!(
+        block.statements[0],
+        Statement::Assign {
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::Div,
+                ..
+            },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn o1_folds_const_temp_branch_and_removes_dead_temp_assignment() {
+    let mut locals = Arena::new();
+    let temp = push_temp_i32_local(&mut locals, "cond");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(temp),
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::Ne,
+                lhs: Operand::Const(ConstValue::I32(1)),
+                rhs: Operand::Const(ConstValue::I32(0)),
+                ty: ScalarType::I32,
+            },
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(temp),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(Operand::Const(ConstValue::I32(1)))),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(Operand::Const(ConstValue::I32(2)))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    if let Err(err) = run_o1_passes(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    assert_eq!(function.blocks.len(), 1);
+    let block = test_block(function, 0);
+    assert!(block.statements.is_empty());
+    assert_eq!(
+        block.terminator,
+        Terminator::Return(Some(Operand::Const(ConstValue::I32(2))))
+    );
+}
+
+#[test]
+fn dead_temp_elim_removes_transitively_unused_temp_assignments() {
+    let mut locals = Arena::new();
+    let first = push_temp_i32_local(&mut locals, "first");
+    let second = push_temp_i32_local(&mut locals, "second");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            assign_i32(first, 1),
+            Statement::Assign {
+                place: Place::Local(second),
+                rvalue: Rvalue::Use(copy_local(first)),
+            },
+        ],
+        terminator: Terminator::Return(Some(Operand::Const(ConstValue::I32(0)))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = DeadTempElim;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    assert!(test_block(function, 0).statements.is_empty());
+}
+
 fn program_with_const_branch() -> MirProgram {
     let (symbols, function_symbol) = symbol_table_with_main();
     let mut blocks = Arena::new();
@@ -232,6 +381,15 @@ fn push_i32_local(locals: &mut Arena<LocalDecl>, name: &str) -> LocalId {
         ty: MirType::I32,
         object: None,
         kind: LocalKind::Source,
+    })
+}
+
+fn push_temp_i32_local(locals: &mut Arena<LocalDecl>, name: &str) -> LocalId {
+    locals.push(LocalDecl {
+        name: Some(name.to_string()),
+        ty: MirType::I32,
+        object: None,
+        kind: LocalKind::Temp,
     })
 }
 
