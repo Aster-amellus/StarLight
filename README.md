@@ -18,12 +18,12 @@ The implementation focuses on a correct, reviewable baseline:
 - no third-party crates;
 - Cargo-standard `src/lib.rs` plus `src/main.rs`;
 - no `mod.rs` files;
-- handwritten lexer/parser and a MIR-based RV64GC backend;
+- handwritten lexer/parser and an LIR-based RV64GC backend;
 - room for HIR/MIR passes without committing to heavy abstractions too early.
 
 Current backend coverage:
 
-- default `-S`: typed HIR to CFG MIR to RV64GC backend;
+- default `-S`: typed HIR to CFG MIR to LIR to RV64GC backend;
 - `--emit-lir`: backend LIR dump after MIR lowering and optional O1 passes;
 - `--emit-mir-asm`: explicit MIR-to-RV64GC assembly output for debugging;
 - supported: integer and float globals, local variables, constants, arrays,
@@ -146,7 +146,8 @@ Architecture reading path:
 
 Typed HIR is available for semantic checking and stable dumps. Library users
 can call `build_typed_hir(source)` or
-`compile_to_hir_dump(source)`. CFG MIR is the default lowering input for
-assembly generation through `compile_to_asm(source, options)`, and can still be
-inspected through `build_mir(source)` and `compile_to_mir_dump(source)`.
+`compile_to_hir_dump(source)`. LIR is the default lowering input for assembly
+generation through `compile_to_asm(source, options)`. CFG MIR can still be
+inspected through `build_mir(source)` and `compile_to_mir_dump(source)`, and
+the MIR emitter is retained for `--emit-mir-asm` differential debugging.
 The old direct AST assembly backend has been removed.

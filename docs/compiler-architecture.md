@@ -11,11 +11,13 @@ source.sy
   -> frontend::ast::Program
   -> hir::HirProgram
   -> mir::MirProgram
-  -> codegen::riscv::MirRiscvCodegen
+  -> lir::LirProgram
+  -> codegen::riscv::LirRiscvCodegen
   -> RV64GC assembly
 ```
 
-旧的 AST 直出汇编后端已经删除。`-S` 和 `--emit-mir-asm` 都走 MIR 到 RISC-V 的路径。
+旧的 AST 直出汇编后端已经删除。`-S` 走 LIR 到 RISC-V 的路径，
+`--emit-mir-asm` 保留为 MIR emitter 调试入口。
 
 ## Project Shape
 
@@ -78,13 +80,13 @@ pub fn compile_to_lir_dump(source: &str, options: CompileOptions) -> Result<Stri
 
 ```text
 compile_to_asm
-  -> compile_to_asm_via_mir
+  -> build_lir
   -> build_mir
   -> build_typed_hir
   -> Parser::parse_program
   -> run_o1_passes, if -O1
   -> lower_mir_to_lir
-  -> MirRiscvCodegen::emit_program
+  -> LirRiscvCodegen::emit_program
 ```
 
 CLI 在 `src/main.rs`，支持：
@@ -467,9 +469,11 @@ callee-saved register。数组、全局对象、被取地址的 local 仍然走�
 
 - `machine.rs`：寄存器类、物理寄存器、虚拟寄存器、live interval、
   register assignment；
-- `regalloc.rs`：从 MIR 收集 eligible scalar local，构造 interval，
+- `lir_regalloc.rs`：从 LIR vreg 收集 CFG live-in/live-out，构造 interval，
   用 linear scan 分配 `s1-s11` 和 `fs0-fs11`；
-- `emit.rs`：栈帧、ABI、指令选择和最终汇编发射。
+- `lir_emit.rs`：当前默认 `-S` 的栈帧、ABI、指令选择和最终汇编发射；
+- `regalloc.rs` / `emit.rs`：旧 MIR emitter，保留给 `--emit-mir-asm`
+  做差分调试。
 
 ### Backend Pipeline
 
@@ -488,18 +492,17 @@ MIR optimized
   -> Assembly emission
 ```
 
-当前实现是这个形态的 v1 过渡版：
+当前实现是这个形态的 v1 版：
 
 - 已有：MIR O1 passes、可 dump 的 LIR、frame object discovery 的保守子集、
-  scalar local eligibility、CFG liveness、live interval、linear scan、
-  callee-saved 保存恢复、大栈调整安全发射；
-- 还没有：完全基于 LIR 的 assembly emitter、LIR peephole、真正的 spill rewrite、
+  LIR vreg eligibility、CFG liveness、live interval、linear scan、
+  callee-saved 保存恢复、大栈调整安全发射、LIR 默认 assembly emitter；
+- 还没有：独立的 LIR peephole pass、真正的 spill rewrite、
   call-clobber aware caller-saved 分配、frame layout finalization 的独立阶段。
 
-这意味着现在的寄存器分配仍是“在 MIR local 上做保守寄存器化”，而不是完整
-Machine IR 后端。LIR 已经成为可产物化的后端边界，但最终发射器仍在过渡中。
-它的 correctness 依赖 CFG live-in/live-out，不能再退回只按文本顺序第一次/
-最后一次出现来建 interval；否则 loop backedge 会把仍然活跃的
+LIR 已经成为可产物化的后端边界和默认发射输入。它的 correctness 依赖
+CFG live-in/live-out，不能再退回只按文本顺序第一次/最后一次出现来建
+interval；否则 loop backedge 会把仍然活跃的
 loop-invariant 值误判为死亡，导致寄存器复用错误。
 
 ### Backend Boundaries

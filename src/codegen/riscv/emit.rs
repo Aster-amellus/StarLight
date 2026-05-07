@@ -3,16 +3,16 @@ use crate::error::CompileError;
 use crate::hir::symbol::{ParamSig, SymbolId};
 use crate::hir::tree::GlobalInit;
 use crate::hir::types::{ConstValue, ScalarType};
-use crate::lir::LirProgram;
 use crate::mir::{
     LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram, MirType, MirUnaryOp,
     Operand, Place, Rvalue, Statement, Terminator,
 };
 
 use super::asm::{
-    align_to, cleanup_asm_lines, emit_addi_or_li_add, emit_adjust_sp, emit_load_double,
-    emit_load_float, emit_load_reg, emit_load_word, emit_move_float_reg, emit_signed_div_pow2,
-    emit_signed_rem_pow2, emit_store_double, emit_store_float, emit_store_reg, emit_store_word,
+    align_to, cleanup_asm_lines, emit_addi_or_li_add, emit_adjust_sp, emit_const_words,
+    emit_load_double, emit_load_float, emit_load_reg, emit_load_word, emit_move_float_reg,
+    emit_signed_div_pow2, emit_signed_rem_pow2, emit_store_double, emit_store_float,
+    emit_store_reg, emit_store_word,
 };
 use super::frame::{FunctionContext, LocalSlot};
 use super::machine::{PhysReg, RegClass};
@@ -32,16 +32,6 @@ pub struct MirRiscvCodegen {
 impl MirRiscvCodegen {
     pub fn new(options: CompileOptions) -> Self {
         Self { options }
-    }
-
-    pub fn emit_lir_program(
-        self,
-        mir_program: &MirProgram,
-        lir_program: &LirProgram,
-    ) -> Result<String, CompileError> {
-        debug_assert_eq!(mir_program.functions.len(), lir_program.functions.len());
-        debug_assert_eq!(mir_program.globals.len(), lir_program.globals.len());
-        self.emit_program(mir_program)
     }
 
     pub fn emit_program(self, program: &MirProgram) -> Result<String, CompileError> {
@@ -1225,22 +1215,5 @@ fn emit_i32_mul_const(value: i32, cx: &mut FunctionContext) {
             cx.line("\taddw t0, t1, t0");
         }
         _ => {}
-    }
-}
-
-fn emit_const_words(out: &mut Vec<String>, words: &[u32]) {
-    let mut index = 0usize;
-    while index < words.len() {
-        if words[index] != 0 {
-            out.push(format!("\t.word 0x{:08x}", words[index]));
-            index += 1;
-            continue;
-        }
-
-        let start = index;
-        while index < words.len() && words[index] == 0 {
-            index += 1;
-        }
-        out.push(format!("\t.zero {}", (index - start) * 4));
     }
 }

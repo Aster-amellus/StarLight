@@ -11,11 +11,9 @@ and late cleanup.
 HIR -> MIR -> MIR O1 passes -> LIR -> LIR cleanup/regalloc -> RISC-V assembly
 ```
 
-The current implementation is a transition step: `compile_to_asm` builds LIR
-before assembly emission, but the final RISC-V emitter still reads MIR for the
-remaining ABI and stack-frame details. The next backend refactor should move
-instruction selection, liveness, register allocation, and assembly emission onto
-LIR directly.
+The default `compile_to_asm` path now emits assembly from LIR. The old MIR
+emitter is still kept behind `--emit-mir-asm` for debugging and differential
+inspection, but it is no longer the production `-S` path.
 
 ## Data Model
 
@@ -60,5 +58,7 @@ The first LIR cleanup passes should move existing backend peepholes out of
 - fold address `base + offset` into load/store offsets;
 - remove jumps to the next block.
 
-After that, liveness and linear scan should operate over LIR vregs instead of
-MIR locals, with explicit spill rewrite and frame layout finalization.
+LIR liveness and linear scan already operate over LIR vregs. The remaining
+backend work is to split explicit spill rewrite, frame layout finalization, and
+late peephole into independent LIR passes instead of keeping them inside the
+assembly emitter.

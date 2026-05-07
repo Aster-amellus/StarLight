@@ -48,7 +48,7 @@ SUMMARY passed=100 failed=0 skipped=0
 可信度和低风险性能优化：
 
 ```text
-build_mir -> run_o1_passes -> MirRiscvCodegen
+build_mir -> run_o1_passes -> lower_mir_to_lir -> LirRiscvCodegen
 ```
 
 已落地的 MIR 遍包括：
@@ -61,10 +61,10 @@ build_mir -> run_o1_passes -> MirRiscvCodegen
 - 删除不可达基本块；
 - 删除无副作用的死临时赋值。
 
-后端已经加入 v1 线性扫描寄存器分配：没有内存身份的 scalar local/temp
-可以进入 `s*`/`fs*` callee-saved register，数组、全局和 address-taken
-local 仍然保留内存身份。当前 liveness 是 CFG live-in/live-out，不再是
-简单文本区间，因此能正确处理 loop backedge。
+后端已经加入 v1 LIR 线性扫描寄存器分配：没有内存身份的 vreg 可以进入
+`s*`/`fs*` callee-saved register，数组、全局和 address-taken local 会在
+LIR lowering 时变成 frame object 并保留内存身份。当前 liveness 是 CFG
+live-in/live-out，不再是简单文本区间，因此能正确处理 loop backedge。
 
 本阶段后端补齐了三类低风险问题：
 
@@ -85,7 +85,7 @@ local 仍然保留内存身份。当前 liveness 是 CFG live-in/live-out，不�
 goat 的 `Mem2Reg`、`GVN`、`Alias`、`DSE`、`LICM`、`SCEV` 依赖 SSA、别名分析和
 循环规范形态，不能直接搬到当前 MIR。后续应先补 LIR/SSA 边界，再逐步复刻这些 pass。
 
-后续后端仍应演进为独立 LIR 流水线：
+后续后端仍应继续拆分为更独立的 LIR 流水线：
 
 ```text
 MIR optimized

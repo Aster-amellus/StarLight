@@ -9,7 +9,7 @@ pub mod lir;
 #[path = "mir/lib.rs"]
 pub mod mir;
 
-use codegen::riscv::MirRiscvCodegen;
+use codegen::riscv::{LirRiscvCodegen, MirRiscvCodegen};
 use error::CompileError;
 use frontend::parser::Parser;
 
@@ -19,7 +19,8 @@ pub struct CompileOptions {
 }
 
 pub fn compile_to_asm(source: &str, options: CompileOptions) -> Result<String, CompileError> {
-    compile_to_asm_via_mir(source, options)
+    let program = build_lir(source, options)?;
+    LirRiscvCodegen::new(options).emit_program(&program)
 }
 
 pub fn compile_to_asm_via_mir(
@@ -30,8 +31,7 @@ pub fn compile_to_asm_via_mir(
     if options.optimize {
         mir::run_o1_passes(&mut program)?;
     }
-    let lir_program = lir::lower_mir_to_lir(&program)?;
-    MirRiscvCodegen::new(options).emit_lir_program(&program, &lir_program)
+    MirRiscvCodegen::new(options).emit_program(&program)
 }
 
 pub fn build_typed_hir(source: &str) -> Result<hir::HirProgram, CompileError> {

@@ -314,9 +314,26 @@ pub(crate) fn emit_adjust_sp(out: &mut Vec<String>, amount: i64) {
     }
 }
 
+pub(crate) fn emit_const_words(out: &mut Vec<String>, words: &[u32]) {
+    let mut index = 0usize;
+    while index < words.len() {
+        if words[index] != 0 {
+            out.push(format!("\t.word 0x{:08x}", words[index]));
+            index += 1;
+            continue;
+        }
+
+        let start = index;
+        while index < words.len() && words[index] == 0 {
+            index += 1;
+        }
+        out.push(format!("\t.zero {}", (index - start) * 4));
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::cleanup_asm_lines;
+    use super::{cleanup_asm_lines, emit_const_words};
 
     #[test]
     fn cleanup_removes_redundant_moves_and_fallthrough_jump() {
@@ -345,6 +362,21 @@ mod tests {
         assert_eq!(
             cleanup_asm_lines(lines),
             vec!["\tfsgnj.s ft1, ft2, ft2".to_string()]
+        );
+    }
+
+    #[test]
+    fn const_words_use_zero_for_zero_runs() {
+        let mut out = Vec::new();
+        emit_const_words(&mut out, &[0, 0, 7, 0]);
+
+        assert_eq!(
+            out,
+            vec![
+                "\t.zero 8".to_string(),
+                "\t.word 0x00000007".to_string(),
+                "\t.zero 4".to_string()
+            ]
         );
     }
 }

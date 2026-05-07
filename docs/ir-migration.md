@@ -144,7 +144,7 @@ pub fn run_o1_passes(program: &mut MirProgram) -> Result<(), CompileError>;
 `CompileOptions.optimize` 应在 MIR 构建和 RISC-V 降级之间选择此遍流水线：
 
 ```text
-build_mir -> run_o1_passes -> MirRiscvCodegen
+build_mir -> run_o1_passes -> lower_mir_to_lir -> LirRiscvCodegen
 ```
 
 首批低风险遍：
