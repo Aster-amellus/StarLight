@@ -122,16 +122,34 @@ fn loop_local_def_counts(
             .get(*block_id)
             .ok_or_else(|| CompileError::new("internal error: invalid LICM loop block"))?;
         for statement in &block.statements {
-            if let Statement::Assign {
-                place: Place::Local(local),
-                ..
-            } = statement
-            {
-                *counts.entry(*local).or_insert(0) += 1;
+            match statement {
+                Statement::Assign { place, .. } | Statement::ZeroInit { place, .. } => {
+                    count_place_definition(place, &mut counts);
+                }
+                Statement::Store { .. } => {}
             }
+        }
+        if let Terminator::Call {
+            destination: Some(destination),
+            ..
+        } = &block.terminator
+        {
+            count_place_definition(destination, &mut counts);
         }
     }
     Ok(counts)
+}
+
+fn count_place_definition(place: &Place, counts: &mut HashMap<LocalId, usize>) {
+    match place {
+        Place::Local(local) => {
+            *counts.entry(*local).or_insert(0) += 1;
+        }
+        Place::Index { base, .. } => {
+            count_place_definition(base, counts);
+        }
+        Place::Global(_) | Place::Deref(_) => {}
+    }
 }
 
 fn outside_local_uses(
@@ -207,12 +225,8 @@ fn operand_is_loop_invariant(operand: &Operand, def_counts: &HashMap<LocalId, us
 
 fn place_is_loop_invariant(place: &Place, def_counts: &HashMap<LocalId, usize>) -> bool {
     match place {
-        Place::Local(local) | Place::Deref(local) => !def_counts.contains_key(local),
-        Place::Global(_) => true,
-        Place::Index { base, index, .. } => {
-            place_is_loop_invariant(base, def_counts)
-                && operand_is_loop_invariant(index, def_counts)
-        }
+        Place::Local(local) => !def_counts.contains_key(local),
+        Place::Global(_) | Place::Deref(_) | Place::Index { .. } => false,
     }
 }
 

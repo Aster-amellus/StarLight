@@ -658,6 +658,61 @@ fn licm_lite_hoists_loop_invariant_temp_to_preheader() {
     assert_eq!(test_block(function, 2).statements.len(), 2);
 }
 
+#[test]
+fn licm_lite_does_not_hoist_global_reads() {
+    let mut locals = Arena::new();
+    let cond = push_i32_local(&mut locals, "cond");
+    let temp = push_temp_i32_local(&mut locals, "global_plus_one");
+    let global = SymbolId::from_raw(1);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(cond, 1)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(cond),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(temp),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_global(global), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Global(global),
+                rvalue: Rvalue::Use(copy_local(temp)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(Operand::Const(ConstValue::I32(0)))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = LicmLite;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    assert_eq!(test_block(function, 0).statements.len(), 1);
+    assert_eq!(
+        test_block(function, 2).statements[0],
+        Statement::Assign {
+            place: Place::Local(temp),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_global(global), const_i32(1)),
+        }
+    );
+}
+
 fn program_with_const_branch() -> MirProgram {
     let (symbols, function_symbol) = symbol_table_with_main();
     let mut blocks = Arena::new();
@@ -756,6 +811,10 @@ fn const_i32(value: i32) -> Operand {
 
 fn copy_local(local: LocalId) -> Operand {
     Operand::Copy(Box::new(Place::Local(local)))
+}
+
+fn copy_global(symbol: SymbolId) -> Operand {
+    Operand::Copy(Box::new(Place::Global(symbol)))
 }
 
 fn indexed_global_place(index: LocalId) -> Place {

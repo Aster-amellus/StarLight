@@ -90,6 +90,40 @@ normalize_sysy_output() {
   printf '%s\n' "$status" >>"$stdout_file"
 }
 
+select_case_paths() {
+  local cases_dir="$1"
+  local filter="${2:-}"
+  local -n out_ref="$3"
+
+  out_ref=()
+  if [[ -z "$filter" ]]; then
+    out_ref=("$cases_dir"/*.sy)
+    return
+  fi
+
+  filter="${filter//,/ }"
+  local item
+  for item in $filter; do
+    local path
+    if [[ "$item" == *.sy ]]; then
+      if [[ "$item" == /* ]]; then
+        path="$item"
+      else
+        path="$ROOT/$item"
+      fi
+    else
+      path="$cases_dir/$item.sy"
+    fi
+
+    if [[ -f "$path" ]]; then
+      out_ref+=("$path")
+    else
+      echo "selected case not found: $item (looked for $path)" >&2
+      return 2
+    fi
+  done
+}
+
 is_float_related() {
   local case_path="$1"
   grep -Eq '(^|[^[:alnum:]_])float([^[:alnum:]_]|$)|getfloat|getfarray|putfloat|putfarray' "$case_path"
@@ -187,7 +221,7 @@ run_functional() {
   write_toolchain_report "$out_root"
   : >"$summary"
 
-  case_paths=("$sources_dir"/*.sy)
+  select_case_paths "$sources_dir" "${FUNCTIONAL_CASES:-${CASES:-}}" case_paths
   if [[ "${#case_paths[@]}" -eq 0 ]]; then
     echo "no SysY cases found in $sources_dir" >&2
     exit 2
@@ -516,7 +550,7 @@ run_bench() {
 
   printf 'case\tstatus\tgcc_sec\tstarlight_sec\tgcc_spread_pct\tstarlight_spread_pct\tscore\tgcc_asm\tstarlight_asm\tdiff\n' >"$summary"
 
-  case_paths=("$cases_dir"/*.sy)
+  select_case_paths "$cases_dir" "${BENCH_CASES:-${CASES:-}}" case_paths
   if [[ "${#case_paths[@]}" -eq 0 ]]; then
     echo "no SysY cases found in $cases_dir" >&2
     exit 2

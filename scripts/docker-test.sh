@@ -18,6 +18,7 @@ common examples:
   scripts/docker-test.sh functional Test_Cases/functional temp_result/docker-functional-all
   scripts/docker-test.sh neo-functional
   RUNS=5 BENCH_ITERATIONS=5 TIMEOUT=60s scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-vs-gcc
+  BENCH_CASES="crypto-1 crypto-2 crypto-3" scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-hotspots/crypto
   scripts/docker-test.sh case Test_Cases/functional/00_main.sy temp_result/docker-case/00_main
 
 environment:
@@ -33,6 +34,8 @@ environment:
   BENCH_WARMUP_RUNS         untimed warmup executions, default 1
   BENCH_TIME_MODE           median or best, default median
   SCORE_PRECISION           score decimal places, default 9
+  FUNCTIONAL_CASES          whitespace/comma separated functional case names or .sy paths
+  BENCH_CASES               whitespace/comma separated benchmark case names or .sy paths
 USAGE
 }
 
@@ -69,6 +72,9 @@ for var in \
   BENCH_WARMUP_RUNS \
   BENCH_TIME_MODE \
   SCORE_PRECISION \
+  FUNCTIONAL_CASES \
+  CASES \
+  BENCH_CASES \
   TIMEOUT \
   GCC_OPT
 do

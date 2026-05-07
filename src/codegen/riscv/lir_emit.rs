@@ -1160,10 +1160,11 @@ impl LirRiscvCodegen {
         place: &LirPlace,
     ) -> Result<bool, CompileError> {
         match place {
-            LirPlace::FrameObject(object) => Ok(function
-                .frame_objects
-                .get(*object)
-                .is_some_and(|object| object.object.is_some())),
+            LirPlace::FrameObject(object) => {
+                Ok(function.frame_objects.get(*object).is_some_and(|object| {
+                    object.object.is_some() && !matches!(object.ty, MirType::Pointer { .. })
+                }))
+            }
             LirPlace::Global(symbol) => Ok(program
                 .globals
                 .iter()

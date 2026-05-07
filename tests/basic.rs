@@ -73,3 +73,21 @@ fn emits_float_operations_and_calls() {
     assert!(asm.contains("call putfloat"));
     assert!(asm.contains("fcvt.w.s"));
 }
+
+#[test]
+fn indexes_pointer_params_by_loaded_pointer() {
+    let source = r#"
+        int read(int a[]) { return a[1]; }
+        int main() {
+            int a[2] = {3, 4};
+            return read(a);
+        }
+    "#;
+    let asm = match compile_to_asm(source, CompileOptions::default()) {
+        Ok(asm) => asm,
+        Err(err) => panic!("{err}"),
+    };
+    let read = asm.split("\nmain:").next().unwrap_or("");
+    assert!(read.contains("\tld t0, -24(s0)\n\tmv t5, t0"));
+    assert!(!read.contains("\taddi t0, s0, -24\n\tmv t5, t0"));
+}

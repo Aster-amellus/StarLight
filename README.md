@@ -76,6 +76,8 @@ scripts/docker-test.sh functional Test_Cases/functional temp_result/docker-funct
 scripts/docker-test.sh neo-functional
 scripts/docker-test.sh case Test_Cases/functional/00_main.sy temp_result/docker-case/00_main
 RUNS=5 BENCH_ITERATIONS=5 TIMEOUT=60s scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-vs-gcc
+BENCH_CASES="crypto-1 crypto-2 crypto-3" scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-hotspots/crypto
+scripts/docker-hotspot-suite.sh loop-address temp_result/docker-hotspots-loop-address
 scripts/bench-hotspots.sh temp_result/docker-bench-vs-gcc/riscv-1/summary.tsv
 STARLIGHT_SKIP_BENCH=1 scripts/docker-test.sh
 STARLIGHT_SKIP_NEO=1 scripts/docker-test.sh
@@ -131,6 +133,10 @@ GCC baseline comparison:
   line/instruction ratios plus simple StarLight instruction-mix counts for
   load/store, frame access, stack adjustment, div/rem, call, branch, move, and
   immediate/address materialization hotspots.
+- Iteration should use targeted suites instead of full benchmark runs.
+  `BENCH_CASES` and `FUNCTIONAL_CASES` select whitespace/comma separated case
+  names or `.sy` paths. `scripts/docker-hotspot-suite.sh` wraps the common
+  subsets: `smoke`, `code-size`, `arith`, `loop-address`, and `all-hotspots`.
 
 Architecture reading path:
 

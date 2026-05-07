@@ -1,8 +1,8 @@
 # StarLight 下一步设计
 
-StarLight 目前已有可工作的 HIR、CFG MIR 和 MIR 到 RV64GC 后端。
-默认的 `-S` 汇编路径现在通过 MIR 降级。旧的 AST 直出 RV64GC
-汇编后端已被移除。
+StarLight 目前已有可工作的 HIR、CFG MIR、LIR 和 RV64GC 后端。
+默认的 `-S` 汇编路径现在是 `MIR -> LIR -> RV64GC`。保留的
+`--emit-mir-asm` 只用于 A/B 调试；旧的 AST 直出 RV64GC 汇编后端已被移除。
 
 详细设计文档：
 
@@ -145,3 +145,25 @@ scripts/bench-hotspots.sh --limit 30 temp_result/docker-bench-vs-gcc/*/summary.t
 `bench-hotspots.sh` 找最差样例，再对这些样例检查 MIR/LIR/assembly。
 只有当 `PASS` case 的低分热点、汇编膨胀和指令混合同时改善，才认为优化
 真正闭环。
+
+日常迭代不要每次跑全量 benchmark。高分且汇编体积正常的样例只需要在
+release gate 或大范围 correctness 变更后再跑。按修改类型选择小集合：
+
+```sh
+scripts/docker-hotspot-suite.sh smoke temp_result/docker-hotspots-smoke
+scripts/docker-hotspot-suite.sh code-size temp_result/docker-hotspots-code-size
+scripts/docker-hotspot-suite.sh arith temp_result/docker-hotspots-arith
+scripts/docker-hotspot-suite.sh loop-address temp_result/docker-hotspots-loop-address
+```
+
+底层 runner 也支持手动选择：
+
+```sh
+BENCH_CASES="crypto-1 crypto-2 crypto-3 h-1-03" \
+  RUNS=5 BENCH_ITERATIONS=3 STARLIGHT_DOCKER_BUILD=0 \
+  scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-selected
+
+FUNCTIONAL_CASES="00_main 03_arr_defn2 28_while_test3 87_many_params" \
+  STARLIGHT_DOCKER_BUILD=0 \
+  scripts/docker-test.sh functional Test_Cases/functional temp_result/docker-functional-selected
+```
