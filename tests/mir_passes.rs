@@ -2,12 +2,14 @@ use starlight_compiler::collection::Arena;
 use starlight_compiler::hir::{
     ConstValue, FunctionSig, HirType, ScalarType, Symbol, SymbolId, SymbolKind, SymbolTable,
 };
+use starlight_compiler::mir::passes::bool_branch::BoolBranchSimplify;
 use starlight_compiler::mir::passes::cfg::SimplifyCfg;
 use starlight_compiler::mir::passes::const_fold::ConstFold;
 use starlight_compiler::mir::passes::copy_prop::CopyProp;
 use starlight_compiler::mir::passes::cse_local::CseLocal;
 use starlight_compiler::mir::passes::dead_temp::DeadTempElim;
 use starlight_compiler::mir::passes::inst_simplify::InstSimplify;
+use starlight_compiler::mir::passes::load_store::LoadStoreForward;
 use starlight_compiler::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirPass,
     MirProgram, MirType, Operand, Place, Rvalue, Statement, Terminator, run_o1_passes,
@@ -386,6 +388,140 @@ fn cse_local_reuses_repeated_pure_temp_expression() {
 }
 
 #[test]
+fn cse_local_reuses_repeated_address_expression() {
+    let mut locals = Arena::new();
+    let index = push_i32_local(&mut locals, "index");
+    let first = push_temp_i32_local(&mut locals, "first_addr");
+    let second = push_temp_i32_local(&mut locals, "second_addr");
+    let indexed = indexed_global_place(index);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(first),
+                rvalue: Rvalue::AddressOf(indexed.clone()),
+            },
+            Statement::Assign {
+                place: Place::Local(second),
+                rvalue: Rvalue::AddressOf(indexed),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(second))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = CseLocal;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 0);
+    assert_eq!(
+        block.statements[1],
+        Statement::Assign {
+            place: Place::Local(second),
+            rvalue: Rvalue::Use(copy_local(first)),
+        }
+    );
+}
+
+#[test]
+fn load_store_forward_reuses_repeated_index_load() {
+    let mut locals = Arena::new();
+    let index = push_i32_local(&mut locals, "index");
+    let first = push_temp_i32_local(&mut locals, "first");
+    let second = push_temp_i32_local(&mut locals, "second");
+    let indexed = indexed_global_place(index);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(first),
+                rvalue: Rvalue::Use(Operand::Copy(Box::new(indexed.clone()))),
+            },
+            Statement::Assign {
+                place: Place::Local(second),
+                rvalue: binary_i32(
+                    MirBinaryOp::Add,
+                    Operand::Copy(Box::new(indexed)),
+                    const_i32(1),
+                ),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(second))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = LoadStoreForward;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 0);
+    assert_eq!(
+        block.statements[1],
+        Statement::Assign {
+            place: Place::Local(second),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_local(first), const_i32(1)),
+        }
+    );
+}
+
+#[test]
+fn bool_branch_simplify_rewrites_one_zero_join_to_value() {
+    let mut locals = Arena::new();
+    let flag = push_i32_local(&mut locals, "flag");
+    let out = push_i32_local(&mut locals, "out");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(flag),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(out, 0)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(out, 1)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(out))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = BoolBranchSimplify;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 0);
+    assert_eq!(block.statements.len(), 1);
+    assert!(matches!(
+        block.statements[0],
+        Statement::Assign {
+            place: Place::Local(local),
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::Ne,
+                ..
+            },
+        } if local == out
+    ));
+    assert_eq!(
+        block.terminator,
+        Terminator::Goto(BasicBlockId::from_raw(3))
+    );
+}
+
+#[test]
 fn o1_folds_const_temp_branch_and_removes_dead_temp_assignment() {
     let mut locals = Arena::new();
     let temp = push_temp_i32_local(&mut locals, "cond");
@@ -557,6 +693,15 @@ fn const_i32(value: i32) -> Operand {
 
 fn copy_local(local: LocalId) -> Operand {
     Operand::Copy(Box::new(Place::Local(local)))
+}
+
+fn indexed_global_place(index: LocalId) -> Place {
+    Place::Index {
+        base: Box::new(Place::Global(SymbolId::from_raw(1))),
+        index: copy_local(index),
+        stride: 1,
+        element: ScalarType::I32,
+    }
 }
 
 fn test_block(function: &MirFunction, raw: u32) -> &BasicBlock {
