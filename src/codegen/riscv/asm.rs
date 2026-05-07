@@ -2,8 +2,142 @@ pub(crate) fn align_to(value: i64, align: i64) -> i64 {
     ((value + align - 1) / align) * align
 }
 
+pub(crate) fn cleanup_asm_lines(lines: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut index = 0usize;
+    while index < lines.len() {
+        let line = &lines[index];
+        if is_redundant_self_move(line)
+            || is_redundant_self_float_move(line)
+            || is_redundant_self_addi_zero(line)
+        {
+            index += 1;
+            continue;
+        }
+        if jumps_to_next_label(line, &lines[index + 1..]) {
+            index += 1;
+            continue;
+        }
+        let normalized = normalize_addi_zero(line);
+        if let Some(next) = lines.get(index + 1) {
+            let next_normalized = normalize_addi_zero(next);
+            if are_inverse_moves(&normalized, &next_normalized) {
+                out.push(normalized);
+                index += 2;
+                continue;
+            }
+        }
+        out.push(normalized);
+        index += 1;
+    }
+    out
+}
+
 fn is_imm12(value: i64) -> bool {
     (-2048..=2047).contains(&value)
+}
+
+fn is_redundant_self_move(line: &str) -> bool {
+    parse_move(line).is_some_and(|(dst, src)| dst == src)
+}
+
+fn is_redundant_self_float_move(line: &str) -> bool {
+    parse_float_move(line).is_some_and(|(dst, src)| dst == src)
+}
+
+fn is_redundant_self_addi_zero(line: &str) -> bool {
+    let trimmed = line.trim();
+    let Some(rest) = trimmed.strip_prefix("addi ") else {
+        return false;
+    };
+    let parts = split_operands(rest);
+    parts.len() == 3 && parts[0] == parts[1] && parts[2] == "0"
+}
+
+fn normalize_addi_zero(line: &str) -> String {
+    let trimmed = line.trim();
+    let Some(rest) = trimmed.strip_prefix("addi ") else {
+        return line.to_string();
+    };
+    let parts = split_operands(rest);
+    if parts.len() == 3 && parts[2] == "0" {
+        format!("\tmv {}, {}", parts[0], parts[1])
+    } else {
+        line.to_string()
+    }
+}
+
+fn split_operands(rest: &str) -> Vec<&str> {
+    rest.split(',').map(str::trim).collect()
+}
+
+fn are_inverse_moves(first: &str, second: &str) -> bool {
+    if let (Some((first_dst, first_src)), Some((second_dst, second_src))) =
+        (parse_move(first), parse_move(second))
+    {
+        return first_dst == second_src && first_src == second_dst;
+    }
+
+    if let (Some((first_dst, first_src)), Some((second_dst, second_src))) =
+        (parse_float_move(first), parse_float_move(second))
+    {
+        return first_dst == second_src && first_src == second_dst;
+    }
+
+    false
+}
+
+fn parse_move(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("mv ")?;
+    let parts = split_operands(rest);
+    if parts.len() == 2 {
+        Some((parts[0], parts[1]))
+    } else {
+        None
+    }
+}
+
+fn parse_float_move(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("fsgnj.s ")?;
+    let parts = split_operands(rest);
+    if parts.len() == 3 && parts[1] == parts[2] {
+        Some((parts[0], parts[1]))
+    } else {
+        None
+    }
+}
+
+fn jumps_to_next_label(line: &str, following: &[String]) -> bool {
+    let trimmed = line.trim();
+    let Some(target) = trimmed.strip_prefix("j ") else {
+        return false;
+    };
+    let Some(next_label) = following
+        .iter()
+        .map(|line| line.trim())
+        .find(|line| !line.is_empty())
+    else {
+        return false;
+    };
+    let target_label = format!("{target}:");
+    next_label == target_label.as_str()
+}
+
+pub(crate) fn emit_and_imm_or_li_and(
+    out: &mut Vec<String>,
+    dst: &str,
+    src: &str,
+    imm: i64,
+    tmp: &str,
+) {
+    if is_imm12(imm) {
+        out.push(format!("\tandi {dst}, {src}, {imm}"));
+    } else {
+        out.push(format!("\tli {tmp}, {imm}"));
+        out.push(format!("\tand {dst}, {src}, {tmp}"));
+    }
 }
 
 pub(crate) fn emit_addi_or_li_add(
@@ -144,7 +278,7 @@ pub(crate) fn emit_signed_div_pow2(out: &mut Vec<String>, divisor: i32) {
     let shift = divisor.trailing_zeros();
     let mask = divisor - 1;
     out.push("\tsraiw t1, t0, 31".to_string());
-    out.push(format!("\tandi t1, t1, {mask}"));
+    emit_and_imm_or_li_and(out, "t1", "t1", i64::from(mask), "t6");
     out.push("\taddw t0, t0, t1".to_string());
     out.push(format!("\tsraiw t0, t0, {shift}"));
 }
@@ -158,7 +292,7 @@ pub(crate) fn emit_signed_rem_pow2(out: &mut Vec<String>, divisor: i32) {
     let mask = divisor - 1;
     out.push("\tmv t1, t0".to_string());
     out.push("\tsraiw t3, t0, 31".to_string());
-    out.push(format!("\tandi t3, t3, {mask}"));
+    emit_and_imm_or_li_and(out, "t3", "t3", i64::from(mask), "t6");
     out.push("\taddw t0, t0, t3".to_string());
     out.push(format!("\tsraiw t0, t0, {shift}"));
     out.push(format!("\tslliw t0, t0, {shift}"));
@@ -177,5 +311,40 @@ pub(crate) fn emit_adjust_sp(out: &mut Vec<String>, amount: i64) {
     } else {
         out.push(format!("\tli t6, {amount}"));
         out.push("\tadd sp, sp, t6".to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cleanup_asm_lines;
+
+    #[test]
+    fn cleanup_removes_redundant_moves_and_fallthrough_jump() {
+        let lines = vec![
+            "\tmv t0, t0".to_string(),
+            "\taddi t1, t2, 0".to_string(),
+            "\tmv t2, t1".to_string(),
+            "\tj .L_next".to_string(),
+            ".L_next:".to_string(),
+        ];
+
+        assert_eq!(
+            cleanup_asm_lines(lines),
+            vec!["\tmv t1, t2".to_string(), ".L_next:".to_string()]
+        );
+    }
+
+    #[test]
+    fn cleanup_removes_redundant_float_moves() {
+        let lines = vec![
+            "\tfsgnj.s ft0, ft0, ft0".to_string(),
+            "\tfsgnj.s ft1, ft2, ft2".to_string(),
+            "\tfsgnj.s ft2, ft1, ft1".to_string(),
+        ];
+
+        assert_eq!(
+            cleanup_asm_lines(lines),
+            vec!["\tfsgnj.s ft1, ft2, ft2".to_string()]
+        );
     }
 }

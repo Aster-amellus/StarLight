@@ -4,6 +4,8 @@ pub mod error;
 pub mod frontend;
 #[path = "hir/lib.rs"]
 pub mod hir;
+#[path = "lir/lib.rs"]
+pub mod lir;
 #[path = "mir/lib.rs"]
 pub mod mir;
 
@@ -28,7 +30,8 @@ pub fn compile_to_asm_via_mir(
     if options.optimize {
         mir::run_o1_passes(&mut program)?;
     }
-    MirRiscvCodegen::new(options).emit_program(&program)
+    let lir_program = lir::lower_mir_to_lir(&program)?;
+    MirRiscvCodegen::new(options).emit_lir_program(&program, &lir_program)
 }
 
 pub fn build_typed_hir(source: &str) -> Result<hir::HirProgram, CompileError> {
@@ -50,4 +53,17 @@ pub fn build_mir(source: &str) -> Result<mir::MirProgram, CompileError> {
 pub fn compile_to_mir_dump(source: &str) -> Result<String, CompileError> {
     let program = build_mir(source)?;
     Ok(mir::dump_mir(&program))
+}
+
+pub fn build_lir(source: &str, options: CompileOptions) -> Result<lir::LirProgram, CompileError> {
+    let mut program = build_mir(source)?;
+    if options.optimize {
+        mir::run_o1_passes(&mut program)?;
+    }
+    lir::lower_mir_to_lir(&program)
+}
+
+pub fn compile_to_lir_dump(source: &str, options: CompileOptions) -> Result<String, CompileError> {
+    let program = build_lir(source, options)?;
+    Ok(lir::dump_lir(&program))
 }

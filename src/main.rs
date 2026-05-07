@@ -5,7 +5,7 @@ use std::thread;
 
 use starlight_compiler::{
     CompileOptions, compile_to_asm, compile_to_asm_via_mir, compile_to_hir_dump,
-    compile_to_mir_dump,
+    compile_to_lir_dump, compile_to_mir_dump,
 };
 
 #[derive(Debug)]
@@ -20,6 +20,7 @@ struct Cli {
 enum OutputMode {
     Assembly,
     Hir,
+    Lir,
     Mir,
     MirAssembly,
 }
@@ -59,6 +60,12 @@ fn run() -> Result<(), String> {
             },
         ),
         OutputMode::Hir => compile_to_hir_dump(&source),
+        OutputMode::Lir => compile_to_lir_dump(
+            &source,
+            CompileOptions {
+                optimize: cli.optimize,
+            },
+        ),
         OutputMode::Mir => compile_to_mir_dump(&source),
         OutputMode::MirAssembly => compile_to_asm_via_mir(
             &source,
@@ -90,6 +97,10 @@ fn parse_cli(args: Vec<String>) -> Result<Cli, String> {
             }
             "--emit-mir" => {
                 set_output_mode(&mut mode, OutputMode::Mir)?;
+                i += 1;
+            }
+            "--emit-lir" => {
+                set_output_mode(&mut mode, OutputMode::Lir)?;
                 i += 1;
             }
             "--emit-mir-asm" => {
@@ -124,7 +135,8 @@ fn parse_cli(args: Vec<String>) -> Result<Cli, String> {
         output: output.ok_or_else(|| "missing output path; pass -o <file>".to_string())?,
         optimize,
         mode: mode.ok_or_else(|| {
-            "missing output mode; pass -S, --emit-hir, --emit-mir, or --emit-mir-asm".to_string()
+            "missing output mode; pass -S, --emit-hir, --emit-mir, --emit-lir, or --emit-mir-asm"
+                .to_string()
         })?,
     })
 }
@@ -133,7 +145,8 @@ fn set_output_mode(mode: &mut Option<OutputMode>, new_mode: OutputMode) -> Resul
     if let Some(old_mode) = mode {
         if *old_mode != new_mode {
             return Err(
-                "-S, --emit-hir, --emit-mir, and --emit-mir-asm are mutually exclusive".to_string(),
+                "-S, --emit-hir, --emit-mir, --emit-lir, and --emit-mir-asm are mutually exclusive"
+                    .to_string(),
             );
         }
     } else {
@@ -184,6 +197,24 @@ mod tests {
         assert_eq!(cli.output, "testcase.mir");
         assert!(!cli.optimize);
         assert_eq!(cli.mode, OutputMode::Mir);
+    }
+
+    #[test]
+    fn parses_lir_mode() {
+        let cli = match parse_cli(args(&[
+            "testcase.sy",
+            "--emit-lir",
+            "-O1",
+            "-o",
+            "testcase.lir",
+        ])) {
+            Ok(cli) => cli,
+            Err(err) => panic!("{err}"),
+        };
+        assert_eq!(cli.input, "testcase.sy");
+        assert_eq!(cli.output, "testcase.lir");
+        assert!(cli.optimize);
+        assert_eq!(cli.mode, OutputMode::Lir);
     }
 
     #[test]

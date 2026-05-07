@@ -55,7 +55,7 @@ fn emits_calls_and_arrays_from_mir() {
     );
     assert!(asm.contains("call putarray"));
     assert!(asm.contains("sw zero"));
-    assert!(asm.contains("mul"));
+    assert!(asm.contains("mul") || asm.contains("slli"));
 }
 
 #[test]
@@ -88,7 +88,9 @@ fn keeps_scalar_locals_in_callee_saved_registers() {
         "#,
     );
     assert!(asm.contains("\tmv s1, t0"));
-    assert!(asm.contains("\tmv t0, s1"));
+    assert!(asm.contains("\tmv s2, t0"));
+    assert!(!asm.contains("\tsw t0,"));
+    assert!(!asm.contains("\tlw t0,"));
 }
 
 #[test]
@@ -135,6 +137,24 @@ fn strength_reduces_signed_div_rem_by_power_of_two() {
 }
 
 #[test]
+fn emits_legal_large_masks_for_power_of_two_div_rem() {
+    let asm = mir_asm(
+        r#"
+        int main() {
+            int x = getint();
+            return x / 131072 + x % 1073741824;
+        }
+        "#,
+    );
+    assert!(!asm.contains("andi t1, t1, 131071"));
+    assert!(!asm.contains("andi t3, t3, 1073741823"));
+    assert!(asm.contains("\tli t6, 131071"));
+    assert!(asm.contains("\tand t1, t1, t6"));
+    assert!(asm.contains("\tli t6, 1073741823"));
+    assert!(asm.contains("\tand t3, t3, t6"));
+}
+
+#[test]
 fn avoids_stack_temp_for_simple_i32_binary_rhs() {
     let asm = optimized_mir_asm(
         r#"
@@ -147,6 +167,55 @@ fn avoids_stack_temp_for_simple_i32_binary_rhs() {
     );
     assert!(asm.contains("slt"));
     assert!(!asm.contains("\taddi sp, sp, -8"));
+}
+
+#[test]
+fn combines_small_i32_immediates_like_goat_rv_instcombine() {
+    let asm = mir_asm(
+        r#"
+        int main() {
+            int x = getint();
+            return x + 7 + (x - 5);
+        }
+        "#,
+    );
+    assert!(asm.contains("\taddiw t0, t0, 7"));
+    assert!(asm.contains("\taddiw t0, t0, -5"));
+    assert!(!asm.contains("\tli t0, 7"));
+    assert!(!asm.contains("\tli t0, 5"));
+}
+
+#[test]
+fn strength_reduces_i32_mul_by_simple_constants() {
+    let asm = mir_asm(
+        r#"
+        int main() {
+            int x = getint();
+            return x * 8 + x * 10;
+        }
+        "#,
+    );
+    assert!(asm.contains("\tslliw t0, t0, 3"));
+    assert!(asm.contains("\tslliw t1, t0, 1") || asm.contains("\tslliw t1, s1, 1"));
+    assert!(asm.contains("\tslliw t0, t0, 3") || asm.contains("\tslliw t0, s1, 3"));
+    assert!(asm.contains("\taddw t0, t1, t0"));
+    assert!(!asm.contains("\tmulw"));
+}
+
+#[test]
+fn avoids_stack_temp_for_simple_index_address() {
+    let asm = optimized_mir_asm(
+        r#"
+        int a[4];
+        int main() {
+            int i = getint();
+            return a[i];
+        }
+        "#,
+    );
+    assert!(asm.contains("\tslli t0, t0, 2"));
+    assert!(!asm.contains("\tsd t0, 0(sp)"));
+    assert!(!asm.contains("\tld t3, 0(sp)"));
 }
 
 #[test]

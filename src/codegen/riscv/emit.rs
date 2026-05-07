@@ -3,15 +3,16 @@ use crate::error::CompileError;
 use crate::hir::symbol::{ParamSig, SymbolId};
 use crate::hir::tree::GlobalInit;
 use crate::hir::types::{ConstValue, ScalarType};
+use crate::lir::LirProgram;
 use crate::mir::{
     LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram, MirType, MirUnaryOp,
     Operand, Place, Rvalue, Statement, Terminator,
 };
 
 use super::asm::{
-    align_to, emit_addi_or_li_add, emit_adjust_sp, emit_load_double, emit_load_float,
-    emit_load_reg, emit_load_word, emit_move_float_reg, emit_signed_div_pow2, emit_signed_rem_pow2,
-    emit_store_double, emit_store_float, emit_store_reg, emit_store_word,
+    align_to, cleanup_asm_lines, emit_addi_or_li_add, emit_adjust_sp, emit_load_double,
+    emit_load_float, emit_load_reg, emit_load_word, emit_move_float_reg, emit_signed_div_pow2,
+    emit_signed_rem_pow2, emit_store_double, emit_store_float, emit_store_reg, emit_store_word,
 };
 use super::frame::{FunctionContext, LocalSlot};
 use super::machine::{PhysReg, RegClass};
@@ -31,6 +32,16 @@ pub struct MirRiscvCodegen {
 impl MirRiscvCodegen {
     pub fn new(options: CompileOptions) -> Self {
         Self { options }
+    }
+
+    pub fn emit_lir_program(
+        self,
+        mir_program: &MirProgram,
+        lir_program: &LirProgram,
+    ) -> Result<String, CompileError> {
+        debug_assert_eq!(mir_program.functions.len(), lir_program.functions.len());
+        debug_assert_eq!(mir_program.globals.len(), lir_program.globals.len());
+        self.emit_program(mir_program)
     }
 
     pub fn emit_program(self, program: &MirProgram) -> Result<String, CompileError> {
@@ -65,7 +76,7 @@ impl MirRiscvCodegen {
         }
 
         let _ = self.options.optimize;
-        Ok(out.join("\n") + "\n")
+        Ok(cleanup_asm_lines(out).join("\n") + "\n")
     }
 
     fn emit_function(
@@ -481,6 +492,14 @@ impl MirRiscvCodegen {
                     _ => {}
                 }
             }
+            if self.emit_i32_const_rhs_binary(program, function, op, lhs, rhs, cx)? {
+                return Ok(());
+            }
+            if matches!(op, MirBinaryOp::Add | MirBinaryOp::Mul)
+                && self.emit_i32_const_lhs_binary(program, function, op, lhs, rhs, cx)?
+            {
+                return Ok(());
+            }
         }
         self.emit_operand(program, function, lhs, mir_ty, cx)?;
         if ty == ScalarType::I32 && self.is_simple_int_operand(function, rhs) {
@@ -549,6 +568,83 @@ impl MirRiscvCodegen {
             }
         }
         Ok(())
+    }
+
+    fn emit_i32_const_rhs_binary(
+        &self,
+        program: &MirProgram,
+        function: &MirFunction,
+        op: MirBinaryOp,
+        lhs: &Operand,
+        rhs: &Operand,
+        cx: &mut FunctionContext,
+    ) -> Result<bool, CompileError> {
+        let Some(value) = const_i32(rhs) else {
+            return Ok(false);
+        };
+        match op {
+            MirBinaryOp::Add if value == 0 => {
+                self.emit_operand(program, function, lhs, MirType::I32, cx)?;
+                Ok(true)
+            }
+            MirBinaryOp::Add if is_imm12_i32(value) => {
+                self.emit_operand(program, function, lhs, MirType::I32, cx)?;
+                cx.line(format!("\taddiw t0, t0, {value}"));
+                Ok(true)
+            }
+            MirBinaryOp::Sub if value == 0 => {
+                self.emit_operand(program, function, lhs, MirType::I32, cx)?;
+                Ok(true)
+            }
+            MirBinaryOp::Sub if is_imm12_i64(-i64::from(value)) => {
+                self.emit_operand(program, function, lhs, MirType::I32, cx)?;
+                cx.line(format!("\taddiw t0, t0, {}", -i64::from(value)));
+                Ok(true)
+            }
+            MirBinaryOp::Mul => {
+                if !can_strength_reduce_i32_mul(value) {
+                    return Ok(false);
+                }
+                self.emit_operand(program, function, lhs, MirType::I32, cx)?;
+                emit_i32_mul_const(value, cx);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn emit_i32_const_lhs_binary(
+        &self,
+        program: &MirProgram,
+        function: &MirFunction,
+        op: MirBinaryOp,
+        lhs: &Operand,
+        rhs: &Operand,
+        cx: &mut FunctionContext,
+    ) -> Result<bool, CompileError> {
+        let Some(value) = const_i32(lhs) else {
+            return Ok(false);
+        };
+        match op {
+            MirBinaryOp::Add if value == 0 => {
+                self.emit_operand(program, function, rhs, MirType::I32, cx)?;
+                Ok(true)
+            }
+            MirBinaryOp::Add if is_imm12_i32(value) => {
+                self.emit_operand(program, function, rhs, MirType::I32, cx)?;
+                cx.line(format!("\taddiw t0, t0, {value}"));
+                Ok(true)
+            }
+            MirBinaryOp::Mul => {
+                if !can_strength_reduce_i32_mul(value) {
+                    return Ok(false);
+                }
+                self.emit_operand(program, function, rhs, MirType::I32, cx)?;
+                emit_i32_mul_const(value, cx);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     fn emit_i32_binary_from_regs(
@@ -724,6 +820,11 @@ impl MirRiscvCodegen {
         {
             return self.emit_place_addr(program, function, place, cx);
         }
+        if let Place::Local(local) = place {
+            let slot = cx.slot(*local)?.clone();
+            self.emit_load_slot_to_value(&slot, expected, cx);
+            return Ok(());
+        }
         self.emit_place_addr(program, function, place, cx)?;
         self.emit_load_from_addr(expected, cx);
         Ok(())
@@ -740,6 +841,15 @@ impl MirRiscvCodegen {
         if let Place::Local(local) = place {
             if let Some(reg) = cx.allocated_reg(*local) {
                 self.emit_value_to_reg(ty, reg, cx);
+                return Ok(());
+            }
+            if function
+                .locals
+                .get(*local)
+                .is_none_or(|local| local.object.is_none())
+            {
+                let slot = cx.slot(*local)?.clone();
+                self.emit_store_value_to_slot(&slot, ty, cx);
                 return Ok(());
             }
         }
@@ -788,17 +898,34 @@ impl MirRiscvCodegen {
                 stride,
                 ..
             } => {
-                self.emit_place_addr(program, function, base, cx)?;
-                cx.line("\taddi sp, sp, -8");
-                cx.line("\tsd t0, 0(sp)");
-                self.emit_operand(program, function, index, MirType::I32, cx)?;
-                cx.line("\tld t3, 0(sp)");
-                cx.line("\taddi sp, sp, 8");
-                cx.line(format!("\tli t4, {}", (*stride as i64) * 4));
-                cx.line("\tmul t0, t0, t4");
-                cx.line("\tadd t0, t3, t0");
+                if self.is_simple_int_operand(function, index) {
+                    self.emit_place_addr(program, function, base, cx)?;
+                    cx.line("\tmv t5, t0");
+                    self.emit_simple_int_operand(function, index, "t0", cx)?;
+                    self.emit_scale_index(*stride, cx);
+                    cx.line("\tadd t0, t5, t0");
+                } else {
+                    self.emit_place_addr(program, function, base, cx)?;
+                    cx.line("\taddi sp, sp, -8");
+                    cx.line("\tsd t0, 0(sp)");
+                    self.emit_operand(program, function, index, MirType::I32, cx)?;
+                    cx.line("\tld t3, 0(sp)");
+                    cx.line("\taddi sp, sp, 8");
+                    self.emit_scale_index(*stride, cx);
+                    cx.line("\tadd t0, t3, t0");
+                }
                 Ok(())
             }
+        }
+    }
+
+    fn emit_scale_index(&self, stride: usize, cx: &mut FunctionContext) {
+        let byte_stride = (stride as i64) * 4;
+        if byte_stride > 0 && (byte_stride & (byte_stride - 1)) == 0 {
+            cx.line(format!("\tslli t0, t0, {}", byte_stride.trailing_zeros()));
+        } else {
+            cx.line(format!("\tli t4, {byte_stride}"));
+            cx.line("\tmul t0, t0, t4");
         }
     }
 
@@ -807,6 +934,24 @@ impl MirRiscvCodegen {
             MirType::I32 => cx.line("\tlw t0, 0(t0)"),
             MirType::Pointer { .. } => cx.line("\tld t0, 0(t0)"),
             MirType::F32 => cx.line("\tflw ft0, 0(t0)"),
+            MirType::Void => {}
+        }
+    }
+
+    fn emit_load_slot_to_value(&self, slot: &LocalSlot, ty: MirType, cx: &mut FunctionContext) {
+        match ty {
+            MirType::I32 => emit_load_word(&mut cx.asm, "t0", "s0", slot.offset, "t6"),
+            MirType::Pointer { .. } => emit_load_reg(&mut cx.asm, "t0", "s0", slot.offset, "t6"),
+            MirType::F32 => emit_load_float(&mut cx.asm, "ft0", "s0", slot.offset, "t6"),
+            MirType::Void => {}
+        }
+    }
+
+    fn emit_store_value_to_slot(&self, slot: &LocalSlot, ty: MirType, cx: &mut FunctionContext) {
+        match ty {
+            MirType::I32 => emit_store_word(&mut cx.asm, "t0", "s0", slot.offset, "t6"),
+            MirType::Pointer { .. } => emit_store_reg(&mut cx.asm, "t0", "s0", slot.offset, "t6"),
+            MirType::F32 => emit_store_float(&mut cx.asm, "ft0", "s0", slot.offset, "t6"),
             MirType::Void => {}
         }
     }
@@ -1040,5 +1185,47 @@ fn const_positive_power_of_two(operand: &Operand) -> Option<i32> {
         Some(value)
     } else {
         None
+    }
+}
+
+fn const_i32(operand: &Operand) -> Option<i32> {
+    let Operand::Const(value) = operand else {
+        return None;
+    };
+    Some(value.to_i32())
+}
+
+fn is_imm12_i32(value: i32) -> bool {
+    is_imm12_i64(i64::from(value))
+}
+
+fn is_imm12_i64(value: i64) -> bool {
+    (-2048..=2047).contains(&value)
+}
+
+fn can_strength_reduce_i32_mul(value: i32) -> bool {
+    matches!(value, -1..=1) || (value > 0 && value.count_ones() <= 2)
+}
+
+fn emit_i32_mul_const(value: i32, cx: &mut FunctionContext) {
+    match value {
+        0 => cx.line("\tli t0, 0"),
+        1 => {}
+        -1 => cx.line("\tnegw t0, t0"),
+        value if value > 0 && value.count_ones() == 1 => {
+            cx.line(format!("\tslliw t0, t0, {}", value.trailing_zeros()));
+        }
+        value if value > 0 && value.count_ones() == 2 => {
+            let low = value.trailing_zeros();
+            let high = (value & !(1_i32 << low)).trailing_zeros();
+            if low == 0 {
+                cx.line("\tmv t1, t0");
+            } else {
+                cx.line(format!("\tslliw t1, t0, {low}"));
+            }
+            cx.line(format!("\tslliw t0, t0, {high}"));
+            cx.line("\taddw t0, t1, t0");
+        }
+        _ => {}
     }
 }
