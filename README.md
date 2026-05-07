@@ -76,6 +76,7 @@ scripts/docker-test.sh functional Test_Cases/functional temp_result/docker-funct
 scripts/docker-test.sh neo-functional
 scripts/docker-test.sh case Test_Cases/functional/00_main.sy temp_result/docker-case/00_main
 RUNS=5 BENCH_ITERATIONS=5 TIMEOUT=60s scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-vs-gcc
+scripts/bench-hotspots.sh temp_result/docker-bench-vs-gcc/riscv-1/summary.tsv
 STARLIGHT_SKIP_BENCH=1 scripts/docker-test.sh
 STARLIGHT_SKIP_NEO=1 scripts/docker-test.sh
 ```
@@ -125,6 +126,11 @@ GCC baseline comparison:
 - GCC baseline input is lightly normalized by `scripts/sysy-to-gcc.awk` so
   simple SysY integer constants can be used as C file-scope array bounds. The
   normalized C copy is saved as `*.gcc.c` beside `*.gcc.s`.
+- `scripts/bench-hotspots.sh` reads existing `summary.tsv` files and ranks the
+  lowest-scoring `PASS` cases without rerunning Docker/QEMU. It adds assembly
+  line/instruction ratios plus simple StarLight instruction-mix counts for
+  load/store, frame access, stack adjustment, div/rem, call, branch, move, and
+  immediate/address materialization hotspots.
 
 Architecture reading path:
 

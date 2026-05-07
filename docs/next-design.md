@@ -122,3 +122,23 @@ RUNS=5 BENCH_ITERATIONS=3 BENCH_WARMUP_RUNS=1 BENCH_TIME_MODE=median \
   SCORE_PRECISION=12 STARLIGHT_DOCKER_BUILD=0 \
   scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-stage-riscv1
 ```
+
+测速之后先用现有 artifact 做热点排序，不要靠肉眼翻完整汇编：
+
+```sh
+scripts/bench-hotspots.sh temp_result/docker-bench-stage-riscv1/summary.tsv
+scripts/bench-hotspots.sh --limit 30 temp_result/docker-bench-vs-gcc/*/summary.tsv
+```
+
+这个报告只读取 `summary.tsv`、GCC 汇编和 StarLight 汇编，不会重新编译或
+运行 QEMU。默认只统计 `PASS` case，按分数从低到高排序，并补充：
+
+- `slowdown`：`starlight_sec / gcc_sec`；
+- `asm_line_ratio` / `instr_ratio`：StarLight 相对 GCC 的汇编膨胀；
+- StarLight 汇编中的 load/store、frame reference、`sp` 调整、div/rem、
+  call、branch、move、`li`/`la` 计数。
+
+下一阶段每做一个优化 pass，都应该先固定一组 benchmark artifact，跑
+`bench-hotspots.sh` 找最差样例，再对这些样例检查 MIR/LIR/assembly。
+只有当 `PASS` case 的低分热点、汇编膨胀和指令混合同时改善，才认为优化
+真正闭环。
