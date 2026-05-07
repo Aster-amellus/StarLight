@@ -67,9 +67,7 @@ impl MirRiscvCodegen {
                 match &global.init {
                     GlobalInit::Zero => out.push(format!("\t.zero {bytes}")),
                     GlobalInit::ConstWords(words) => {
-                        for value in words {
-                            out.push(format!("\t.word 0x{value:08x}"));
-                        }
+                        emit_const_words(&mut out, words);
                     }
                 }
             }
@@ -1227,5 +1225,22 @@ fn emit_i32_mul_const(value: i32, cx: &mut FunctionContext) {
             cx.line("\taddw t0, t1, t0");
         }
         _ => {}
+    }
+}
+
+fn emit_const_words(out: &mut Vec<String>, words: &[u32]) {
+    let mut index = 0usize;
+    while index < words.len() {
+        if words[index] != 0 {
+            out.push(format!("\t.word 0x{:08x}", words[index]));
+            index += 1;
+            continue;
+        }
+
+        let start = index;
+        while index < words.len() && words[index] == 0 {
+            index += 1;
+        }
+        out.push(format!("\t.zero {}", (index - start) * 4));
     }
 }
