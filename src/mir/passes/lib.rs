@@ -6,6 +6,7 @@ pub mod cse_local;
 pub mod dead_temp;
 pub mod inline_small;
 pub mod inst_simplify;
+pub mod licm;
 pub mod load_store;
 
 use crate::error::CompileError;
@@ -40,6 +41,9 @@ pub fn run_o1_passes(program: &mut MirProgram) -> Result<(), CompileError> {
 
     let mut load_store = load_store::LoadStoreForward;
     load_store.run(program)?;
+
+    let mut licm = licm::LicmLite;
+    licm.run(program)?;
 
     let mut copy_prop = copy_prop::CopyProp;
     copy_prop.run(program)?;

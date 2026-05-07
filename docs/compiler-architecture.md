@@ -612,6 +612,8 @@ RISC-V backend: target-specific peephole and ABI lowering
 - `ConstFold`：折叠整数常量的一元、二元、比较和安全 cast；
 - `InstSimplify` / `CopyProp` / `CseLocal`：清理代数恒等式、copy 链和重复纯表达式；
 - `LoadStoreForward`：在单个 basic block 内转发完全相同 place 的安全重复 load；
+- `LicmLite`：对有唯一 preheader 的 natural loop，保守提升 loop-invariant
+  temp 表达式；
 - `BoolBranchSimplify`：把唯一前驱的 `if cond { x = 1 } else { x = 0 }`
   形态收敛为局部 bool 值赋值；
 - `DeadTempElim`：删除无 use、无副作用的 temp 赋值；
@@ -619,7 +621,8 @@ RISC-V backend: target-specific peephole and ABI lowering
   `addi x, x, 0`；
 - backend lowering：数组 index 常见路径不再用 `sp` 临时保存 base，2 的幂
   stride 使用 shift；power-of-two signed div/rem 的大 mask 使用合法
-  `li + and`，避免非法 `andi`。
+  `li + and`，避免非法 `andi`；store-through-address 使用 scratch register
+  保存待写整数值，避免每次写内存都 push/pop 栈顶。
 
 这一阶段参考了 `~/goat_compiler_2025` 的 RV backend pipeline，但只迁移当前
 非 SSA emitter 能安全承载的规则：小立即数 `addiw` 合并、简单常量乘法

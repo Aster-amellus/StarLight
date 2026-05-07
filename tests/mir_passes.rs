@@ -9,6 +9,7 @@ use starlight_compiler::mir::passes::copy_prop::CopyProp;
 use starlight_compiler::mir::passes::cse_local::CseLocal;
 use starlight_compiler::mir::passes::dead_temp::DeadTempElim;
 use starlight_compiler::mir::passes::inst_simplify::InstSimplify;
+use starlight_compiler::mir::passes::licm::LicmLite;
 use starlight_compiler::mir::passes::load_store::LoadStoreForward;
 use starlight_compiler::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirPass,
@@ -593,6 +594,68 @@ fn dead_temp_elim_removes_transitively_unused_temp_assignments() {
 
     let function = &program.functions[0];
     assert!(test_block(function, 0).statements.is_empty());
+}
+
+#[test]
+fn licm_lite_hoists_loop_invariant_temp_to_preheader() {
+    let mut locals = Arena::new();
+    let n = push_i32_local(&mut locals, "n");
+    let i = push_i32_local(&mut locals, "i");
+    let cond = push_i32_local(&mut locals, "cond");
+    let invariant = push_temp_i32_local(&mut locals, "invariant");
+    let next_i = push_temp_i32_local(&mut locals, "next_i");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(n, 5), assign_i32(i, 0), assign_i32(cond, 1)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(cond),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(3),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(invariant),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(n), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(next_i),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(i), copy_local(invariant)),
+            },
+            Statement::Assign {
+                place: Place::Local(i),
+                rvalue: Rvalue::Use(copy_local(next_i)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(i))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = LicmLite;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    assert_eq!(test_block(function, 0).statements.len(), 4);
+    assert_eq!(
+        test_block(function, 0).statements.last(),
+        Some(&Statement::Assign {
+            place: Place::Local(invariant),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_local(n), const_i32(1)),
+        })
+    );
+    assert_eq!(test_block(function, 2).statements.len(), 2);
 }
 
 fn program_with_const_branch() -> MirProgram {

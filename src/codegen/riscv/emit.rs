@@ -221,7 +221,7 @@ impl MirRiscvCodegen {
             }
             Statement::Store { address, value, ty } => {
                 self.emit_operand(program, function, value, scalar_mir_type(*ty), cx)?;
-                self.push_value(scalar_mir_type(*ty), cx);
+                self.preserve_value_for_address(*ty, cx);
                 self.emit_operand(
                     program,
                     function,
@@ -230,7 +230,7 @@ impl MirRiscvCodegen {
                     cx,
                 )?;
                 cx.line("\tmv t3, t0");
-                self.pop_value(scalar_mir_type(*ty), cx);
+                self.restore_value_after_address(*ty, cx);
                 self.emit_store_value_to_addr(*ty, "t3", cx);
                 Ok(())
             }
@@ -841,10 +841,10 @@ impl MirRiscvCodegen {
                 return Ok(());
             }
         }
-        self.push_value(ty, cx);
+        self.preserve_value_for_address_type(ty, cx);
         self.emit_place_addr(program, function, place, cx)?;
         cx.line("\tmv t3, t0");
-        self.pop_value(ty, cx);
+        self.restore_value_after_address_type(ty, cx);
         match ty {
             MirType::I32 => cx.line("\tsw t0, 0(t3)"),
             MirType::Pointer { .. } => cx.line("\tsd t0, 0(t3)"),
@@ -852,6 +852,30 @@ impl MirRiscvCodegen {
             MirType::Void => {}
         }
         Ok(())
+    }
+
+    fn preserve_value_for_address(&self, ty: ScalarType, cx: &mut FunctionContext) {
+        if ty == ScalarType::I32 {
+            cx.line("\tmv t2, t0");
+        }
+    }
+
+    fn restore_value_after_address(&self, ty: ScalarType, cx: &mut FunctionContext) {
+        if ty == ScalarType::I32 {
+            cx.line("\tmv t0, t2");
+        }
+    }
+
+    fn preserve_value_for_address_type(&self, ty: MirType, cx: &mut FunctionContext) {
+        if matches!(ty, MirType::I32 | MirType::Pointer { .. }) {
+            cx.line("\tmv t2, t0");
+        }
+    }
+
+    fn restore_value_after_address_type(&self, ty: MirType, cx: &mut FunctionContext) {
+        if matches!(ty, MirType::I32 | MirType::Pointer { .. }) {
+            cx.line("\tmv t0, t2");
+        }
     }
 
     fn emit_place_addr(
@@ -977,15 +1001,6 @@ impl MirRiscvCodegen {
             MirType::I32 | MirType::Pointer { .. } => cx.line("\tsd t0, 0(sp)"),
             MirType::Void => {}
         }
-    }
-
-    fn pop_value(&self, ty: MirType, cx: &mut FunctionContext) {
-        match ty {
-            MirType::F32 => cx.line("\tflw ft0, 0(sp)"),
-            MirType::I32 | MirType::Pointer { .. } => cx.line("\tld t0, 0(sp)"),
-            MirType::Void => {}
-        }
-        cx.line("\taddi sp, sp, 8");
     }
 
     fn pop_lhs_value(&self, ty: MirType, cx: &mut FunctionContext) {

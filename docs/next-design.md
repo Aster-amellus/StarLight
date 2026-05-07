@@ -58,6 +58,7 @@ build_mir -> run_o1_passes -> lower_mir_to_lir -> LirRiscvCodegen
 - 简化代数恒等式、copy 链和重复纯表达式；
 - 对完全相同的局部内存 place 做单 basic block 内 load-store forwarding；
 - 将简单 `if cond { x = 1 } else { x = 0 }` join 分支化为 bool 值赋值；
+- 在有唯一 preheader 的 natural loop 中，保守提升 loop-invariant temp 表达式；
 - 删除不可达基本块；
 - 删除无副作用的死临时赋值。
 
@@ -72,6 +73,8 @@ live-in/live-out，不再是简单文本区间，因此能正确处理 loop back
   div/rem 的大 mask 必须用 `li + and`，否则 `crypto-*` 这类样例会链接失败。
 - 常见 `Place::Index` 地址计算不再用 `sp` push/pop 保存 base，简单 index
   走 scratch register；2 的幂 byte stride 使用 `slli`。
+- store-through-address 发射不再用 `sp` 临时保存待写整数值，改用 scratch
+  register；浮点 store 直接保留 `ft0`。
 - 发射后做极小 peephole：删 `mv x, x`、`addi x, x, 0` 和跳到紧邻下一 label
   的 `j`，以及相邻反向 `mv`/`fsgnj.s` move。
 
