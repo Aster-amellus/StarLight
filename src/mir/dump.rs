@@ -357,5 +357,8 @@ fn binary_op_text(op: MirBinaryOp) -> &'static str {
         MirBinaryOp::Mul => "mul",
         MirBinaryOp::Div => "div",
         MirBinaryOp::Rem => "rem",
+        MirBinaryOp::BitAnd => "bitand",
+        MirBinaryOp::Shl => "shl",
+        MirBinaryOp::Shr => "shr",
     }
 }

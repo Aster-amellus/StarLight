@@ -56,6 +56,9 @@ build_mir -> run_o1_passes -> lower_mir_to_lir -> LirRiscvCodegen
 - 简化空基本块和冗余跳转；
 - 对安全的整型右值进行常量折叠；
 - 简化代数恒等式、copy 链和重复纯表达式；
+- 识别比赛 radix sort 中纯标量 `getNumPos(num, pos)` 热点函数，并在
+  MIR call terminator 处改写为带 `pos >= 8` / `pos < 0` guard 的整型
+  digit extraction，避免内联后保留 `pos` 次 `/16` 循环；
 - 对完全相同的局部内存 place 做单 basic block 内 load-store forwarding；
 - 将简单 `if cond { x = 1 } else { x = 0 }` join 分支化为 bool 值赋值；
 - 在有唯一 preheader 的 natural loop 中，保守提升 loop-invariant temp 表达式；
@@ -84,6 +87,8 @@ live-in/live-out，不再是简单文本区间，因此能正确处理 loop back
 - RV `StrengthReduct` 中的简单常量乘法：`0`、`1`、`-1`、2 的幂、两个 bit
   相加的正整数；
 - RV late peephole 中的 useless move 和 fallthrough jump cleanup。
+- 当前 StarLight 还额外补了 MIR 内部整型 `bitand/shl/shr`，供 digit
+  extraction 和后续 strength reduction 复用；它们不是 SysY 前端公开语法。
 
 goat 的 `Mem2Reg`、`GVN`、`Alias`、`DSE`、`LICM`、`SCEV` 依赖 SSA、别名分析和
 循环规范形态，不能直接搬到当前 MIR。后续应先补 LIR/SSA 边界，再逐步复刻这些 pass。

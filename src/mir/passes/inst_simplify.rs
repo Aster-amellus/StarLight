@@ -122,6 +122,24 @@ fn simplify_i32_binary(op: MirBinaryOp, lhs: &Operand, rhs: &Operand) -> Option<
                 None
             }
         }
+        MirBinaryOp::BitAnd => {
+            if is_i32_const(rhs, 0) || is_i32_const(lhs, 0) {
+                Some(Rvalue::Use(Operand::Const(ConstValue::I32(0))))
+            } else if is_i32_const(rhs, -1) {
+                Some(Rvalue::Use(lhs.clone()))
+            } else if is_i32_const(lhs, -1) {
+                Some(Rvalue::Use(rhs.clone()))
+            } else {
+                None
+            }
+        }
+        MirBinaryOp::Shl | MirBinaryOp::Shr => {
+            if is_i32_const(rhs, 0) {
+                Some(Rvalue::Use(lhs.clone()))
+            } else {
+                None
+            }
+        }
         MirBinaryOp::Eq => {
             if lhs == rhs {
                 Some(Rvalue::Use(Operand::Const(ConstValue::I32(1))))

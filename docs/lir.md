@@ -55,6 +55,8 @@ The first LIR cleanup passes should move existing backend peepholes out of
 - delete redundant `mv`/float moves;
 - combine small immediates into `addiw`;
 - strength-reduce simple constant multiplication;
+- emit MIR-internal integer `bitand`, `shl`, and arithmetic `shr` without going
+  back through memory temporaries;
 - fold address `base + offset` into load/store offsets;
 - remove jumps to the next block.
 

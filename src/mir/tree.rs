@@ -184,6 +184,9 @@ pub enum MirBinaryOp {
     Mul,
     Div,
     Rem,
+    BitAnd,
+    Shl,
+    Shr,
 }
 
 #[derive(Debug, Clone, PartialEq)]

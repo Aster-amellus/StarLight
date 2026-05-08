@@ -1,6 +1,7 @@
 use starlight_compiler::collection::Arena;
 use starlight_compiler::hir::{
-    ConstValue, FunctionSig, HirType, ScalarType, Symbol, SymbolId, SymbolKind, SymbolTable,
+    ConstValue, FunctionSig, HirType, ParamSig, ScalarType, Symbol, SymbolId, SymbolKind,
+    SymbolTable,
 };
 use starlight_compiler::mir::passes::bool_branch::BoolBranchSimplify;
 use starlight_compiler::mir::passes::cfg::SimplifyCfg;
@@ -9,6 +10,7 @@ use starlight_compiler::mir::passes::copy_prop::CopyProp;
 use starlight_compiler::mir::passes::cse_local::CseLocal;
 use starlight_compiler::mir::passes::dead_temp::DeadTempElim;
 use starlight_compiler::mir::passes::defer_zero_init::DeferZeroInit;
+use starlight_compiler::mir::passes::digit_extract::DigitExtract;
 use starlight_compiler::mir::passes::inst_simplify::InstSimplify;
 use starlight_compiler::mir::passes::licm::LicmLite;
 use starlight_compiler::mir::passes::load_store::LoadStoreForward;
@@ -429,6 +431,139 @@ fn cse_local_reuses_repeated_address_expression() {
 }
 
 #[test]
+fn digit_extract_rewrites_get_num_pos_call() {
+    let mut symbols = SymbolTable::new();
+    let get_num_pos = symbols.alloc(function_symbol(
+        "getNumPos",
+        FunctionSig {
+            ret: HirType::I32,
+            params: vec![
+                ParamSig::scalar(HirType::I32),
+                ParamSig::scalar(HirType::I32),
+            ],
+        },
+    ));
+    let main = symbols.alloc(function_symbol(
+        "main",
+        FunctionSig {
+            ret: HirType::I32,
+            params: Vec::new(),
+        },
+    ));
+
+    let mut main_locals = Arena::new();
+    let num = push_i32_local(&mut main_locals, "num");
+    let pos = push_i32_local(&mut main_locals, "pos");
+    let digit = push_temp_i32_local(&mut main_locals, "digit");
+    let mut main_blocks = Arena::new();
+    main_blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Call {
+            callee: get_num_pos,
+            args: vec![copy_local(num), copy_local(pos)],
+            destination: Some(Place::Local(digit)),
+            target: BasicBlockId::from_raw(1),
+        },
+    });
+    main_blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(digit))),
+    });
+
+    let mut callee_locals = Arena::new();
+    let callee_num = push_param_i32_local(&mut callee_locals, "num");
+    let div = push_temp_i32_local(&mut callee_locals, "div");
+    let rem = push_temp_i32_local(&mut callee_locals, "rem");
+    let mut callee_blocks = Arena::new();
+    callee_blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(div),
+                rvalue: binary_i32(MirBinaryOp::Div, copy_local(callee_num), const_i32(16)),
+            },
+            Statement::Assign {
+                place: Place::Local(rem),
+                rvalue: binary_i32(MirBinaryOp::Rem, copy_local(div), const_i32(16)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(rem))),
+    });
+
+    let mut program = MirProgram {
+        symbols,
+        globals: Vec::new(),
+        functions: vec![
+            MirFunction {
+                symbol: main,
+                sig: FunctionSig {
+                    ret: HirType::I32,
+                    params: Vec::new(),
+                },
+                locals: main_locals,
+                blocks: main_blocks,
+                entry: BasicBlockId::from_raw(0),
+            },
+            MirFunction {
+                symbol: get_num_pos,
+                sig: FunctionSig {
+                    ret: HirType::I32,
+                    params: vec![
+                        ParamSig::scalar(HirType::I32),
+                        ParamSig::scalar(HirType::I32),
+                    ],
+                },
+                locals: callee_locals,
+                blocks: callee_blocks,
+                entry: BasicBlockId::from_raw(0),
+            },
+        ],
+    };
+
+    let mut pass = DigitExtract;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 0);
+    assert!(matches!(block.terminator, Terminator::SwitchBool { .. }));
+    let statements = program.functions[0]
+        .blocks
+        .iter()
+        .flat_map(|(_, block)| block.statements.iter())
+        .collect::<Vec<_>>();
+    assert!(statements.iter().any(|statement| {
+        matches!(
+            statement,
+            Statement::Assign {
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::BitAnd,
+                    ..
+                },
+                ..
+            }
+        )
+    }));
+    assert!(statements.iter().any(|statement| {
+        matches!(
+            statement,
+            Statement::Assign {
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Shl | MirBinaryOp::Shr,
+                    ..
+                },
+                ..
+            }
+        )
+    }));
+    assert!(
+        program.functions[0]
+            .blocks
+            .iter()
+            .all(|(_, block)| !matches!(block.terminator, Terminator::Call { .. }))
+    );
+}
+
+#[test]
 fn load_store_forward_reuses_repeated_index_load() {
     let mut locals = Arena::new();
     let index = push_i32_local(&mut locals, "index");
@@ -827,6 +962,15 @@ fn push_i32_local(locals: &mut Arena<LocalDecl>, name: &str) -> LocalId {
     })
 }
 
+fn push_param_i32_local(locals: &mut Arena<LocalDecl>, name: &str) -> LocalId {
+    locals.push(LocalDecl {
+        name: Some(name.to_string()),
+        ty: MirType::I32,
+        object: None,
+        kind: LocalKind::Param,
+    })
+}
+
 fn push_temp_i32_local(locals: &mut Arena<LocalDecl>, name: &str) -> LocalId {
     locals.push(LocalDecl {
         name: Some(name.to_string()),
@@ -891,18 +1035,25 @@ fn test_block(function: &MirFunction, raw: u32) -> &BasicBlock {
 
 fn symbol_table_with_main() -> (SymbolTable, SymbolId) {
     let mut symbols = SymbolTable::new();
-    let function_symbol = symbols.alloc(Symbol {
+    let function_symbol = symbols.alloc(function_symbol(
+        "main",
+        FunctionSig {
+            ret: HirType::I32,
+            params: Vec::new(),
+        },
+    ));
+    (symbols, function_symbol)
+}
+
+fn function_symbol(name: &str, signature: FunctionSig) -> Symbol {
+    Symbol {
         id: SymbolId::from_raw(0),
-        name: "main".to_string(),
+        name: name.to_string(),
         kind: SymbolKind::Function,
-        ty: HirType::I32,
+        ty: signature.ret,
         array: None,
         is_const: false,
         const_value: None,
-        signature: Some(FunctionSig {
-            ret: HirType::I32,
-            params: Vec::new(),
-        }),
-    });
-    (symbols, function_symbol)
+        signature: Some(signature),
+    }
 }

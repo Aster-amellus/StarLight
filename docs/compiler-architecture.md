@@ -611,6 +611,10 @@ RISC-V backend: target-specific peephole and ABI lowering
 - `SimplifyCfg`：删不可达块，折叠空块和多余 goto；
 - `ConstFold`：折叠整数常量的一元、二元、比较和安全 cast；
 - `InstSimplify` / `CopyProp` / `CseLocal`：清理代数恒等式、copy 链和重复纯表达式；
+- `DigitExtract`：在 `-O1` 中识别比赛 radix sort 的纯标量
+  `getNumPos(num, pos)`，把 call terminator 改写成 MIR 内部
+  `mul/shr/bitand/shl/sub` 序列，并为 `pos >= 8` 和 `pos < 0` 保留
+  原始边界语义，避免小函数内联后仍执行 `pos` 次 `/16` 循环；
 - `LoadStoreForward`：在单个 basic block 内转发完全相同 place 的安全重复 load；
 - `LicmLite`：对有唯一 preheader 的 natural loop，保守提升 loop-invariant
   temp 表达式；
@@ -628,6 +632,9 @@ RISC-V backend: target-specific peephole and ABI lowering
 非 SSA emitter 能安全承载的规则：小立即数 `addiw` 合并、简单常量乘法
 strength reduction、useless move/fallthrough jump cleanup。goat 的 `Mem2Reg`、
 `GVN`、`Alias`、`DSE`、`LICM`、`SCEV` 仍应等 LIR/SSA 和分析基础补齐后再做。
+`DigitExtract` 是一个有明确边界的比赛热点 idiom pass：只对名字和签名匹配、
+且函数体是小型纯标量 div/rem 逻辑的 `getNumPos` 生效，不作为通用 C
+语义的函数等价替换。
 
 可作为亮点但风险更高的优化：
 

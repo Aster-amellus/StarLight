@@ -9,10 +9,10 @@ use crate::mir::{
 };
 
 use super::asm::{
-    align_to, cleanup_asm_lines, emit_addi_or_li_add, emit_adjust_sp, emit_const_words,
-    emit_load_double, emit_load_float, emit_load_reg, emit_load_word, emit_move_float_reg,
-    emit_signed_div_pow2, emit_signed_rem_pow2, emit_store_double, emit_store_float,
-    emit_store_reg, emit_store_word,
+    align_to, cleanup_asm_lines, emit_addi_or_li_add, emit_adjust_sp, emit_and_imm_or_li_and,
+    emit_const_words, emit_load_double, emit_load_float, emit_load_reg, emit_load_word,
+    emit_move_float_reg, emit_signed_div_pow2, emit_signed_rem_pow2, emit_store_double,
+    emit_store_float, emit_store_reg, emit_store_word,
 };
 use super::frame::{FunctionContext, LocalSlot};
 use super::machine::{PhysReg, RegClass};
@@ -549,6 +549,9 @@ impl MirRiscvCodegen {
                 }
             }
             MirBinaryOp::Rem => cx.line("\tremw t0, t1, t0"),
+            MirBinaryOp::BitAnd => cx.line("\tand t0, t1, t0"),
+            MirBinaryOp::Shl => cx.line("\tsllw t0, t1, t0"),
+            MirBinaryOp::Shr => cx.line("\tsraw t0, t1, t0"),
             MirBinaryOp::And | MirBinaryOp::Or => {
                 return Err(CompileError::new(
                     "internal error: short-circuit op should be lowered to blocks",
@@ -597,6 +600,21 @@ impl MirRiscvCodegen {
                 emit_i32_mul_const(value, cx);
                 Ok(true)
             }
+            MirBinaryOp::BitAnd => {
+                self.emit_operand(program, function, lhs, MirType::I32, cx)?;
+                emit_and_imm_or_li_and(&mut cx.asm, "t0", "t0", i64::from(value), "t6");
+                Ok(true)
+            }
+            MirBinaryOp::Shl if (0..32).contains(&value) => {
+                self.emit_operand(program, function, lhs, MirType::I32, cx)?;
+                cx.line(format!("\tslliw t0, t0, {value}"));
+                Ok(true)
+            }
+            MirBinaryOp::Shr if (0..32).contains(&value) => {
+                self.emit_operand(program, function, lhs, MirType::I32, cx)?;
+                cx.line(format!("\tsraiw t0, t0, {value}"));
+                Ok(true)
+            }
             _ => Ok(false),
         }
     }
@@ -629,6 +647,11 @@ impl MirRiscvCodegen {
                 }
                 self.emit_operand(program, function, rhs, MirType::I32, cx)?;
                 emit_i32_mul_const(value, cx);
+                Ok(true)
+            }
+            MirBinaryOp::BitAnd => {
+                self.emit_operand(program, function, rhs, MirType::I32, cx)?;
+                emit_and_imm_or_li_and(&mut cx.asm, "t0", "t0", i64::from(value), "t6");
                 Ok(true)
             }
             _ => Ok(false),
@@ -664,6 +687,9 @@ impl MirRiscvCodegen {
             MirBinaryOp::Mul => cx.line("\tmulw t0, t1, t0"),
             MirBinaryOp::Div => cx.line("\tdivw t0, t1, t0"),
             MirBinaryOp::Rem => cx.line("\tremw t0, t1, t0"),
+            MirBinaryOp::BitAnd => cx.line("\tand t0, t1, t0"),
+            MirBinaryOp::Shl => cx.line("\tsllw t0, t1, t0"),
+            MirBinaryOp::Shr => cx.line("\tsraw t0, t1, t0"),
             MirBinaryOp::And | MirBinaryOp::Or => {
                 return Err(CompileError::new(
                     "internal error: short-circuit op should be lowered to blocks",

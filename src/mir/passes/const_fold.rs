@@ -270,7 +270,23 @@ fn fold_binary(
             .to_i32()
             .checked_rem(rhs.to_i32())
             .map(crate::hir::ConstValue::I32),
+        MirBinaryOp::BitAnd => Some(crate::hir::ConstValue::I32(lhs.to_i32() & rhs.to_i32())),
+        MirBinaryOp::Shl => fold_i32_shift(lhs.to_i32(), rhs.to_i32(), i32::wrapping_shl),
+        MirBinaryOp::Shr => {
+            fold_i32_shift(lhs.to_i32(), rhs.to_i32(), |value, shift| value >> shift)
+        }
     }
+}
+
+fn fold_i32_shift(
+    value: i32,
+    shift: i32,
+    op: impl FnOnce(i32, u32) -> i32,
+) -> Option<crate::hir::ConstValue> {
+    if !(0..32).contains(&shift) {
+        return None;
+    }
+    Some(crate::hir::ConstValue::I32(op(value, shift as u32)))
 }
 
 fn const_for_local(
