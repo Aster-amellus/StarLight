@@ -11,8 +11,8 @@ use crate::mir::{
 use super::asm::{
     align_to, cleanup_asm_lines, emit_addi_or_li_add, emit_adjust_sp, emit_and_imm_or_li_and,
     emit_const_words, emit_load_double, emit_load_float, emit_load_reg, emit_load_word,
-    emit_move_float_reg, emit_signed_div_pow2, emit_signed_rem_pow2, emit_store_double,
-    emit_store_float, emit_store_reg, emit_store_word,
+    emit_move_float_reg, emit_or_imm_or_li_or, emit_signed_div_pow2, emit_signed_rem_pow2,
+    emit_store_double, emit_store_float, emit_store_reg, emit_store_word, emit_xor_imm_or_li_xor,
 };
 use super::frame::{FunctionContext, LocalSlot};
 use super::machine::{PhysReg, RegClass};
@@ -484,8 +484,10 @@ impl MirRiscvCodegen {
             if self.emit_i32_const_rhs_binary(program, function, op, lhs, rhs, cx)? {
                 return Ok(());
             }
-            if matches!(op, MirBinaryOp::Add | MirBinaryOp::Mul)
-                && self.emit_i32_const_lhs_binary(program, function, op, lhs, rhs, cx)?
+            if matches!(
+                op,
+                MirBinaryOp::Add | MirBinaryOp::Mul | MirBinaryOp::BitOr | MirBinaryOp::BitXor
+            ) && self.emit_i32_const_lhs_binary(program, function, op, lhs, rhs, cx)?
             {
                 return Ok(());
             }
@@ -551,6 +553,8 @@ impl MirRiscvCodegen {
             }
             MirBinaryOp::Rem => cx.line("\tremw t0, t1, t0"),
             MirBinaryOp::BitAnd => cx.line("\tand t0, t1, t0"),
+            MirBinaryOp::BitOr => cx.line("\tor t0, t1, t0"),
+            MirBinaryOp::BitXor => cx.line("\txor t0, t1, t0"),
             MirBinaryOp::Shl => cx.line("\tsllw t0, t1, t0"),
             MirBinaryOp::Shr => cx.line("\tsraw t0, t1, t0"),
             MirBinaryOp::And | MirBinaryOp::Or => {
@@ -606,6 +610,16 @@ impl MirRiscvCodegen {
                 emit_and_imm_or_li_and(&mut cx.asm, "t0", "t0", i64::from(value), "t6");
                 Ok(true)
             }
+            MirBinaryOp::BitOr => {
+                self.emit_operand(program, function, lhs, MirType::I32, cx)?;
+                emit_or_imm_or_li_or(&mut cx.asm, "t0", "t0", i64::from(value), "t6");
+                Ok(true)
+            }
+            MirBinaryOp::BitXor => {
+                self.emit_operand(program, function, lhs, MirType::I32, cx)?;
+                emit_xor_imm_or_li_xor(&mut cx.asm, "t0", "t0", i64::from(value), "t6");
+                Ok(true)
+            }
             MirBinaryOp::Shl if (0..32).contains(&value) => {
                 self.emit_operand(program, function, lhs, MirType::I32, cx)?;
                 cx.line(format!("\tslliw t0, t0, {value}"));
@@ -655,6 +669,16 @@ impl MirRiscvCodegen {
                 emit_and_imm_or_li_and(&mut cx.asm, "t0", "t0", i64::from(value), "t6");
                 Ok(true)
             }
+            MirBinaryOp::BitOr => {
+                self.emit_operand(program, function, rhs, MirType::I32, cx)?;
+                emit_or_imm_or_li_or(&mut cx.asm, "t0", "t0", i64::from(value), "t6");
+                Ok(true)
+            }
+            MirBinaryOp::BitXor => {
+                self.emit_operand(program, function, rhs, MirType::I32, cx)?;
+                emit_xor_imm_or_li_xor(&mut cx.asm, "t0", "t0", i64::from(value), "t6");
+                Ok(true)
+            }
             _ => Ok(false),
         }
     }
@@ -689,6 +713,8 @@ impl MirRiscvCodegen {
             MirBinaryOp::Div => cx.line("\tdivw t0, t1, t0"),
             MirBinaryOp::Rem => cx.line("\tremw t0, t1, t0"),
             MirBinaryOp::BitAnd => cx.line("\tand t0, t1, t0"),
+            MirBinaryOp::BitOr => cx.line("\tor t0, t1, t0"),
+            MirBinaryOp::BitXor => cx.line("\txor t0, t1, t0"),
             MirBinaryOp::Shl => cx.line("\tsllw t0, t1, t0"),
             MirBinaryOp::Shr => cx.line("\tsraw t0, t1, t0"),
             MirBinaryOp::And | MirBinaryOp::Or => {

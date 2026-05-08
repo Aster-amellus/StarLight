@@ -149,6 +149,36 @@ pub(crate) fn emit_and_imm_or_li_and(
     }
 }
 
+pub(crate) fn emit_or_imm_or_li_or(
+    out: &mut Vec<String>,
+    dst: &str,
+    src: &str,
+    imm: i64,
+    tmp: &str,
+) {
+    if is_imm12(imm) {
+        out.push(format!("\tori {dst}, {src}, {imm}"));
+    } else {
+        out.push(format!("\tli {tmp}, {imm}"));
+        out.push(format!("\tor {dst}, {src}, {tmp}"));
+    }
+}
+
+pub(crate) fn emit_xor_imm_or_li_xor(
+    out: &mut Vec<String>,
+    dst: &str,
+    src: &str,
+    imm: i64,
+    tmp: &str,
+) {
+    if is_imm12(imm) {
+        out.push(format!("\txori {dst}, {src}, {imm}"));
+    } else {
+        out.push(format!("\tli {tmp}, {imm}"));
+        out.push(format!("\txor {dst}, {src}, {tmp}"));
+    }
+}
+
 pub(crate) fn emit_addi_or_li_add(
     out: &mut Vec<String>,
     dst: &str,
