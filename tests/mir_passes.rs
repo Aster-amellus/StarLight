@@ -16,6 +16,7 @@ use starlight_compiler::mir::passes::inst_simplify::InstSimplify;
 use starlight_compiler::mir::passes::licm::LicmLite;
 use starlight_compiler::mir::passes::load_store::LoadStoreForward;
 use starlight_compiler::mir::passes::rem_abs::AbsRem2ToBitAnd;
+use starlight_compiler::mir::passes::update_store::ReuseUpdateStoreAddress;
 use starlight_compiler::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirPass,
     MirProgram, MirType, Operand, Place, Rvalue, Statement, Terminator, run_o1_passes,
@@ -715,6 +716,68 @@ fn load_store_forward_reuses_repeated_index_load() {
         Statement::Assign {
             place: Place::Local(second),
             rvalue: binary_i32(MirBinaryOp::Add, copy_local(first), const_i32(1)),
+        }
+    );
+}
+
+#[test]
+fn reuse_update_store_address_introduces_address_temp() {
+    let mut locals = Arena::new();
+    let index = push_i32_local(&mut locals, "i");
+    let value = push_temp_i32_local(&mut locals, "value");
+    let indexed = indexed_global_place(index);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(value),
+                rvalue: binary_i32(
+                    MirBinaryOp::Add,
+                    Operand::Copy(Box::new(indexed.clone())),
+                    const_i32(1),
+                ),
+            },
+            Statement::Assign {
+                place: indexed.clone(),
+                rvalue: Rvalue::Use(copy_local(value)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(value))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = ReuseUpdateStoreAddress;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let addr = LocalId::from_raw(2);
+    let block = test_block(&program.functions[0], 0);
+    assert_eq!(
+        block.statements[0],
+        Statement::Assign {
+            place: Place::Local(addr),
+            rvalue: Rvalue::AddressOf(indexed),
+        }
+    );
+    assert_eq!(
+        block.statements[1],
+        Statement::Assign {
+            place: Place::Local(value),
+            rvalue: binary_i32(
+                MirBinaryOp::Add,
+                Operand::Copy(Box::new(Place::Deref(addr))),
+                const_i32(1),
+            ),
+        }
+    );
+    assert_eq!(
+        block.statements[2],
+        Statement::Store {
+            address: copy_local(addr),
+            value: copy_local(value),
+            ty: ScalarType::I32,
         }
     );
 }

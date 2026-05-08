@@ -21,6 +21,11 @@ pub(crate) fn cleanup_asm_lines(lines: Vec<String>) -> Vec<String> {
         let normalized = normalize_addi_zero(line);
         if let Some(next) = lines.get(index + 1) {
             let next_normalized = normalize_addi_zero(next);
+            if normalized == next_normalized && is_move_like(&normalized) {
+                out.push(normalized);
+                index += 2;
+                continue;
+            }
             if are_inverse_moves(&normalized, &next_normalized) {
                 out.push(normalized);
                 index += 2;
@@ -107,6 +112,10 @@ fn parse_float_move(line: &str) -> Option<(&str, &str)> {
     } else {
         None
     }
+}
+
+fn is_move_like(line: &str) -> bool {
+    parse_move(line).is_some() || parse_float_move(line).is_some()
 }
 
 fn jumps_to_next_label(line: &str, following: &[String]) -> bool {
@@ -362,6 +371,24 @@ mod tests {
         assert_eq!(
             cleanup_asm_lines(lines),
             vec!["\tfsgnj.s ft1, ft2, ft2".to_string()]
+        );
+    }
+
+    #[test]
+    fn cleanup_collapses_duplicate_moves() {
+        let lines = vec![
+            "\tmv s2, s1".to_string(),
+            "\tmv s2, s1".to_string(),
+            "\tfsgnj.s fs1, fs2, fs2".to_string(),
+            "\tfsgnj.s fs1, fs2, fs2".to_string(),
+        ];
+
+        assert_eq!(
+            cleanup_asm_lines(lines),
+            vec![
+                "\tmv s2, s1".to_string(),
+                "\tfsgnj.s fs1, fs2, fs2".to_string()
+            ]
         );
     }
 

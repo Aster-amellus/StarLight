@@ -104,7 +104,27 @@ fn emits_integer_not_without_redundant_truth_normalization() {
         Ok(asm) => asm,
         Err(err) => panic!("{err}"),
     };
-    assert!(asm.contains("\tseqz t0, t0"));
+    assert!(asm.contains("\tseqz "));
     assert!(!asm.contains("\tsnez t0, t0\n\tseqz t0, t0"));
-    assert!(!asm.contains("\tandi t0, t0, 1"));
+    assert!(!asm.contains("\tsnez s1, s1\n\tseqz s1, s1"));
+    assert!(!asm.contains("\tsnez s2, s2\n\tseqz s2, s2"));
+    assert!(!asm.contains("\tsnez s3, s3\n\tseqz s3, s3"));
+    assert!(!asm.contains("\tandi "));
+}
+
+#[test]
+fn writes_simple_i32_assignments_directly_to_allocated_registers() {
+    let source = r#"
+        int main() {
+            int x = getint();
+            int y = x + 7;
+            return y;
+        }
+    "#;
+    let asm = match compile_to_asm(source, CompileOptions { optimize: true }) {
+        Ok(asm) => asm,
+        Err(err) => panic!("{err}"),
+    };
+    assert!(!asm.contains("\taddiw t0, t0, 7"));
+    assert!(asm.contains("\taddiw s2, s2, 7") || asm.contains("\taddiw s1, s1, 7"));
 }

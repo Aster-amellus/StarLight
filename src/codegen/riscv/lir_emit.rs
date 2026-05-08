@@ -26,6 +26,14 @@ struct BinaryArgs<'a> {
     ty: ScalarType,
 }
 
+struct DirectI32BinaryArgs<'a> {
+    dst_vreg: VRegId,
+    dst: &'a str,
+    op: MirBinaryOp,
+    lhs: &'a LirOperand,
+    rhs: &'a LirOperand,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum ParamTarget {
     VReg(VRegId),
@@ -255,6 +263,9 @@ impl LirRiscvCodegen {
         match statement {
             LirStatement::Assign { place, rvalue } => {
                 let ty = self.place_type(program, function, place, cx)?;
+                if self.emit_direct_assign(function, place, rvalue, ty, cx)? {
+                    return Ok(());
+                }
                 self.emit_rvalue(program, function, rvalue, ty, cx)?;
                 self.emit_store_place(program, function, place, ty, cx)
             }
@@ -288,6 +299,178 @@ impl LirRiscvCodegen {
                 let _ = element;
                 Ok(())
             }
+        }
+    }
+
+    fn emit_direct_assign(
+        &self,
+        function: &LirFunction,
+        place: &LirPlace,
+        rvalue: &LirRvalue,
+        ty: MirType,
+        cx: &mut LirFunctionContext,
+    ) -> Result<bool, CompileError> {
+        let LirPlace::VReg(dst_vreg) = place else {
+            return Ok(false);
+        };
+        if !matches!(ty, MirType::I32 | MirType::Pointer { .. }) {
+            return Ok(false);
+        }
+        let Some(dst_reg) = cx.allocated_reg(*dst_vreg) else {
+            return Ok(false);
+        };
+        if dst_reg.class() != RegClass::Int {
+            return Ok(false);
+        }
+        let dst = dst_reg.name();
+        match rvalue {
+            LirRvalue::Use(operand) if self.is_simple_int_operand(function, operand) => {
+                self.emit_simple_int_operand(function, operand, dst, cx)?;
+                Ok(true)
+            }
+            LirRvalue::Unary {
+                op,
+                arg,
+                ty: ScalarType::I32,
+            } if self.is_simple_int_operand(function, arg) => {
+                self.emit_simple_int_operand(function, arg, dst, cx)?;
+                match op {
+                    MirUnaryOp::Pos => {}
+                    MirUnaryOp::Neg => cx.line(format!("\tnegw {dst}, {dst}")),
+                    MirUnaryOp::Not => cx.line(format!("\tseqz {dst}, {dst}")),
+                }
+                Ok(true)
+            }
+            LirRvalue::Binary {
+                op,
+                lhs,
+                rhs,
+                ty: ScalarType::I32,
+            } => self.emit_direct_i32_binary(
+                function,
+                DirectI32BinaryArgs {
+                    dst_vreg: *dst_vreg,
+                    dst,
+                    op: *op,
+                    lhs,
+                    rhs,
+                },
+                cx,
+            ),
+            LirRvalue::Binary { .. } => Ok(false),
+            LirRvalue::Use(_)
+            | LirRvalue::Unary { .. }
+            | LirRvalue::Cast { .. }
+            | LirRvalue::AddressOf(_)
+            | LirRvalue::Load(_) => Ok(false),
+        }
+    }
+
+    fn emit_direct_i32_binary(
+        &self,
+        function: &LirFunction,
+        args: DirectI32BinaryArgs<'_>,
+        cx: &mut LirFunctionContext,
+    ) -> Result<bool, CompileError> {
+        let dst_vreg = args.dst_vreg;
+        let dst = args.dst;
+        let op = args.op;
+        let lhs = args.lhs;
+        let rhs = args.rhs;
+        if let Some(value) = const_i32(rhs) {
+            return self.emit_direct_i32_const_rhs_binary(function, dst, op, lhs, value, cx);
+        }
+        if matches!(
+            op,
+            MirBinaryOp::Add | MirBinaryOp::Mul | MirBinaryOp::BitAnd
+        ) {
+            if let Some(value) = const_i32(lhs) {
+                return self.emit_direct_i32_const_rhs_binary(function, dst, op, rhs, value, cx);
+            }
+        }
+        if !self.is_simple_int_operand(function, lhs) || !self.is_simple_int_operand(function, rhs)
+        {
+            return Ok(false);
+        }
+        if !matches!(
+            op,
+            MirBinaryOp::Eq
+                | MirBinaryOp::Ne
+                | MirBinaryOp::Lt
+                | MirBinaryOp::Le
+                | MirBinaryOp::Gt
+                | MirBinaryOp::Ge
+                | MirBinaryOp::Add
+                | MirBinaryOp::Sub
+                | MirBinaryOp::Mul
+                | MirBinaryOp::BitAnd
+                | MirBinaryOp::Shl
+                | MirBinaryOp::Shr
+        ) {
+            return Ok(false);
+        }
+        if operand_mentions_vreg(rhs, dst_vreg) {
+            self.emit_simple_int_operand(function, rhs, "t1", cx)?;
+            self.emit_simple_int_operand(function, lhs, dst, cx)?;
+        } else {
+            self.emit_simple_int_operand(function, lhs, dst, cx)?;
+            self.emit_simple_int_operand(function, rhs, "t1", cx)?;
+        }
+        emit_i32_binary_from_named_regs(op, dst, "t1", cx)
+    }
+
+    fn emit_direct_i32_const_rhs_binary(
+        &self,
+        function: &LirFunction,
+        dst: &str,
+        op: MirBinaryOp,
+        lhs: &LirOperand,
+        value: i32,
+        cx: &mut LirFunctionContext,
+    ) -> Result<bool, CompileError> {
+        if !self.is_simple_int_operand(function, lhs) {
+            return Ok(false);
+        }
+        match op {
+            MirBinaryOp::Add if value == 0 => {
+                self.emit_simple_int_operand(function, lhs, dst, cx)?;
+                Ok(true)
+            }
+            MirBinaryOp::Add if is_imm12_i32(value) => {
+                self.emit_simple_int_operand(function, lhs, dst, cx)?;
+                cx.line(format!("\taddiw {dst}, {dst}, {value}"));
+                Ok(true)
+            }
+            MirBinaryOp::Sub if value == 0 => {
+                self.emit_simple_int_operand(function, lhs, dst, cx)?;
+                Ok(true)
+            }
+            MirBinaryOp::Sub if is_imm12_i64(-i64::from(value)) => {
+                self.emit_simple_int_operand(function, lhs, dst, cx)?;
+                cx.line(format!("\taddiw {dst}, {dst}, {}", -i64::from(value)));
+                Ok(true)
+            }
+            MirBinaryOp::Mul if can_strength_reduce_i32_mul(value) => {
+                self.emit_simple_int_operand(function, lhs, dst, cx)?;
+                emit_i32_mul_const_to(value, dst, cx);
+                Ok(true)
+            }
+            MirBinaryOp::BitAnd => {
+                self.emit_simple_int_operand(function, lhs, dst, cx)?;
+                emit_and_imm_or_li_and(&mut cx.asm, dst, dst, i64::from(value), "t6");
+                Ok(true)
+            }
+            MirBinaryOp::Shl if (0..32).contains(&value) => {
+                self.emit_simple_int_operand(function, lhs, dst, cx)?;
+                cx.line(format!("\tslliw {dst}, {dst}, {value}"));
+                Ok(true)
+            }
+            MirBinaryOp::Shr if (0..32).contains(&value) => {
+                self.emit_simple_int_operand(function, lhs, dst, cx)?;
+                cx.line(format!("\tsraiw {dst}, {dst}, {value}"));
+                Ok(true)
+            }
+            _ => Ok(false),
         }
     }
 
@@ -1351,6 +1534,85 @@ fn is_imm12_i64(value: i64) -> bool {
 
 fn can_strength_reduce_i32_mul(value: i32) -> bool {
     matches!(value, -1..=1) || (value > 0 && value.count_ones() <= 2)
+}
+
+fn emit_i32_binary_from_named_regs(
+    op: MirBinaryOp,
+    dst: &str,
+    rhs: &str,
+    cx: &mut LirFunctionContext,
+) -> Result<bool, CompileError> {
+    match op {
+        MirBinaryOp::Eq => {
+            cx.line(format!("\tsub {dst}, {dst}, {rhs}"));
+            cx.line(format!("\tseqz {dst}, {dst}"));
+        }
+        MirBinaryOp::Ne => {
+            cx.line(format!("\tsub {dst}, {dst}, {rhs}"));
+            cx.line(format!("\tsnez {dst}, {dst}"));
+        }
+        MirBinaryOp::Lt => cx.line(format!("\tslt {dst}, {dst}, {rhs}")),
+        MirBinaryOp::Le => {
+            cx.line(format!("\tslt {dst}, {rhs}, {dst}"));
+            cx.line(format!("\txori {dst}, {dst}, 1"));
+        }
+        MirBinaryOp::Gt => cx.line(format!("\tslt {dst}, {rhs}, {dst}")),
+        MirBinaryOp::Ge => {
+            cx.line(format!("\tslt {dst}, {dst}, {rhs}"));
+            cx.line(format!("\txori {dst}, {dst}, 1"));
+        }
+        MirBinaryOp::Add => cx.line(format!("\taddw {dst}, {dst}, {rhs}")),
+        MirBinaryOp::Sub => cx.line(format!("\tsubw {dst}, {dst}, {rhs}")),
+        MirBinaryOp::Mul => cx.line(format!("\tmulw {dst}, {dst}, {rhs}")),
+        MirBinaryOp::BitAnd => cx.line(format!("\tand {dst}, {dst}, {rhs}")),
+        MirBinaryOp::Shl => cx.line(format!("\tsllw {dst}, {dst}, {rhs}")),
+        MirBinaryOp::Shr => cx.line(format!("\tsraw {dst}, {dst}, {rhs}")),
+        MirBinaryOp::Div | MirBinaryOp::Rem | MirBinaryOp::And | MirBinaryOp::Or => {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn operand_mentions_vreg(operand: &LirOperand, vreg: VRegId) -> bool {
+    match operand {
+        LirOperand::Const(_) => false,
+        LirOperand::Copy(place) | LirOperand::Move(place) => place_mentions_vreg(place, vreg),
+    }
+}
+
+fn place_mentions_vreg(place: &LirPlace, vreg: VRegId) -> bool {
+    match place {
+        LirPlace::VReg(candidate) => *candidate == vreg,
+        LirPlace::FrameObject(_) | LirPlace::Global(_) => false,
+        LirPlace::Deref(address) => operand_mentions_vreg(address, vreg),
+        LirPlace::Index { base, index, .. } => {
+            place_mentions_vreg(base, vreg) || operand_mentions_vreg(index, vreg)
+        }
+    }
+}
+
+fn emit_i32_mul_const_to(value: i32, dst: &str, cx: &mut LirFunctionContext) {
+    match value {
+        0 => cx.line(format!("\tli {dst}, 0")),
+        1 => {}
+        -1 => cx.line(format!("\tnegw {dst}, {dst}")),
+        value if value > 0 && value.count_ones() == 1 => {
+            cx.line(format!("\tslliw {dst}, {dst}, {}", value.trailing_zeros()));
+        }
+        value if value > 0 && value.count_ones() == 2 => {
+            let low = value.trailing_zeros();
+            let high = (value & !(1_i32 << low)).trailing_zeros();
+            if low == 0 {
+                cx.line(format!("\tmv t1, {dst}"));
+            } else {
+                cx.line(format!("\tslliw t1, {dst}, {low}"));
+            }
+            cx.line(format!("\tslliw {dst}, {dst}, {high}"));
+            cx.line(format!("\taddw {dst}, t1, {dst}"));
+        }
+        _ => {}
+    }
 }
 
 fn emit_i32_mul_const(value: i32, cx: &mut LirFunctionContext) {

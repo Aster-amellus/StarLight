@@ -12,6 +12,7 @@ pub mod inst_simplify;
 pub mod licm;
 pub mod load_store;
 pub mod rem_abs;
+pub mod update_store;
 
 use crate::error::CompileError;
 use crate::mir::MirProgram;
@@ -63,6 +64,9 @@ pub fn run_o1_passes(program: &mut MirProgram) -> Result<(), CompileError> {
 
     let mut load_store = load_store::LoadStoreForward;
     load_store.run(program)?;
+
+    let mut update_store = update_store::ReuseUpdateStoreAddress;
+    update_store.run(program)?;
 
     let mut licm = licm::LicmLite;
     licm.run(program)?;
