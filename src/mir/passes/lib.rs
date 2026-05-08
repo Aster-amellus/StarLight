@@ -1,4 +1,5 @@
 pub mod bool_branch;
+pub mod bool_canonical;
 pub mod cfg;
 pub mod const_fold;
 pub mod copy_prop;
@@ -12,6 +13,7 @@ pub mod inst_simplify;
 pub mod licm;
 pub mod load_store;
 pub mod rem_abs;
+pub mod sccp_lite;
 pub mod update_store;
 
 use crate::error::CompileError;
@@ -56,6 +58,12 @@ pub fn run_o1_passes(program: &mut MirProgram) -> Result<(), CompileError> {
     let mut copy_prop = copy_prop::CopyProp;
     copy_prop.run(program)?;
 
+    let mut sccp_lite = sccp_lite::SccpLite;
+    sccp_lite.run(program)?;
+
+    let mut simplify_cfg = cfg::SimplifyCfg;
+    simplify_cfg.run(program)?;
+
     let mut const_fold = const_fold::ConstFold;
     const_fold.run(program)?;
 
@@ -80,6 +88,12 @@ pub fn run_o1_passes(program: &mut MirProgram) -> Result<(), CompileError> {
     let mut rem_abs = rem_abs::AbsRem2ToBitAnd;
     rem_abs.run(program)?;
 
+    let mut bool_canonical = bool_canonical::BoolCfgCanonicalize;
+    bool_canonical.run(program)?;
+
+    let mut simplify_cfg = cfg::SimplifyCfg;
+    simplify_cfg.run(program)?;
+
     let mut bool_branch = bool_branch::BoolBranchSimplify;
     bool_branch.run(program)?;
 
@@ -91,6 +105,9 @@ pub fn run_o1_passes(program: &mut MirProgram) -> Result<(), CompileError> {
 
     let mut copy_prop = copy_prop::CopyProp;
     copy_prop.run(program)?;
+
+    let mut cse_local = cse_local::CseLocal;
+    cse_local.run(program)?;
 
     let mut dead_temp = dead_temp::DeadTempElim;
     dead_temp.run(program)?;

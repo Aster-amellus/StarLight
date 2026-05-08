@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use crate::error::CompileError;
 use crate::mir::passes::MirPass;
 use crate::mir::{
-    BasicBlock, LocalId, LocalKind, MirFunction, MirProgram, Operand, Place, Rvalue, Statement,
-    Terminator,
+    BasicBlock, BasicBlockId, LocalId, LocalKind, MirFunction, MirProgram, Operand, Place, Rvalue,
+    Statement, Terminator,
 };
 
 pub struct CseLocal;
@@ -22,32 +22,51 @@ impl MirPass for CseLocal {
 
     fn run(&mut self, program: &mut MirProgram) -> Result<(), CompileError> {
         for function in &mut program.functions {
-            eliminate_function(function);
+            eliminate_function(function)?;
         }
         Ok(())
     }
 }
 
-fn eliminate_function(function: &mut MirFunction) {
+fn eliminate_function(function: &mut MirFunction) -> Result<(), CompileError> {
     let local_kinds = function
         .locals
         .iter()
         .map(|(_, local)| local.kind)
         .collect::<Vec<_>>();
-    for (_, block) in function.blocks.iter_mut() {
-        eliminate_block(block, &local_kinds);
+    let pred_count = predecessor_counts(function)?;
+    let mut incoming = vec![None; function.blocks.len()];
+    let block_ids = function.blocks.ids().collect::<Vec<_>>();
+    for block_id in block_ids {
+        let index = block_index(function, block_id)?;
+        let mut exprs = incoming[index].take().unwrap_or_default();
+        let Some(block) = function.blocks.get_mut(block_id) else {
+            return Err(CompileError::new("internal error: missing MIR block"));
+        };
+        eliminate_block(block, &local_kinds, &mut exprs);
+        let Terminator::Goto(target) = block.terminator else {
+            continue;
+        };
+        let target_index = block_index(function, target)?;
+        if pred_count[target_index] == 1 && target.raw() > block_id.raw() {
+            incoming[target_index] = Some(exprs);
+        }
     }
+    Ok(())
 }
 
-fn eliminate_block(block: &mut BasicBlock, local_kinds: &[LocalKind]) {
-    let mut exprs = BTreeMap::<String, CachedExpr>::new();
+fn eliminate_block(
+    block: &mut BasicBlock,
+    local_kinds: &[LocalKind],
+    exprs: &mut BTreeMap<String, CachedExpr>,
+) {
     for statement in &mut block.statements {
         match statement {
             Statement::Assign {
                 place: Place::Local(local),
                 rvalue,
             } => {
-                kill_local(*local, &mut exprs);
+                kill_local(*local, exprs);
                 if !is_temp(local_kinds, *local) {
                     continue;
                 }
@@ -66,7 +85,7 @@ fn eliminate_block(block: &mut BasicBlock, local_kinds: &[LocalKind]) {
                 }
             }
             Statement::Assign { place, .. } => {
-                kill_place_write(place, &mut exprs);
+                kill_place_write(place, exprs);
             }
             Statement::Store { .. } | Statement::ZeroInit { .. } => {
                 exprs.clear();
@@ -75,6 +94,40 @@ fn eliminate_block(block: &mut BasicBlock, local_kinds: &[LocalKind]) {
     }
     if matches!(&block.terminator, Terminator::Call { .. }) {
         exprs.clear();
+    }
+}
+
+fn predecessor_counts(function: &MirFunction) -> Result<Vec<usize>, CompileError> {
+    let mut pred_count = vec![0; function.blocks.len()];
+    for (_, block) in function.blocks.iter() {
+        for target in successors(block) {
+            pred_count[block_index(function, target)?] += 1;
+        }
+    }
+    Ok(pred_count)
+}
+
+fn successors(block: &BasicBlock) -> Vec<BasicBlockId> {
+    match &block.terminator {
+        Terminator::Goto(target) | Terminator::Call { target, .. } => vec![*target],
+        Terminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        } => vec![*false_target, *true_target],
+        Terminator::Return(_) | Terminator::Unreachable => Vec::new(),
+    }
+}
+
+fn block_index(function: &MirFunction, block_id: BasicBlockId) -> Result<usize, CompileError> {
+    let index = block_id.raw() as usize;
+    if index < function.blocks.len() {
+        Ok(index)
+    } else {
+        Err(CompileError::new(format!(
+            "internal error: MIR block bb{} is out of range",
+            block_id.raw()
+        )))
     }
 }
 

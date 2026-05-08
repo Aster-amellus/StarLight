@@ -271,6 +271,8 @@ fn fold_binary(
             .checked_rem(rhs.to_i32())
             .map(crate::hir::ConstValue::I32),
         MirBinaryOp::BitAnd => Some(crate::hir::ConstValue::I32(lhs.to_i32() & rhs.to_i32())),
+        MirBinaryOp::BitOr => Some(crate::hir::ConstValue::I32(lhs.to_i32() | rhs.to_i32())),
+        MirBinaryOp::BitXor => Some(crate::hir::ConstValue::I32(lhs.to_i32() ^ rhs.to_i32())),
         MirBinaryOp::Shl => fold_i32_shift(lhs.to_i32(), rhs.to_i32(), i32::wrapping_shl),
         MirBinaryOp::Shr => {
             fold_i32_shift(lhs.to_i32(), rhs.to_i32(), |value, shift| value >> shift)

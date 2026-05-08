@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
@@ -24,17 +24,31 @@ impl MirPass for InstSimplify {
 }
 
 fn simplify_function(function: &mut MirFunction) {
+    let local_kinds = function
+        .locals
+        .iter()
+        .map(|(_, local)| local.kind)
+        .collect::<Vec<_>>();
     for (_, block) in function.blocks.iter_mut() {
-        simplify_block(block);
+        simplify_block(block, &local_kinds);
     }
 }
 
-fn simplify_block(block: &mut BasicBlock) {
+fn simplify_block(block: &mut BasicBlock, local_kinds: &[crate::mir::LocalKind]) {
     let mut bool_locals = HashSet::new();
+    let mut defs = HashMap::<LocalId, Rvalue>::new();
     for statement in &mut block.statements {
         if let Statement::Assign { place, rvalue } = statement {
-            simplify_rvalue(rvalue, &bool_locals);
+            if let Place::Local(local) = place {
+                defs.remove(local);
+            } else {
+                defs.clear();
+            }
+            simplify_rvalue(rvalue, &bool_locals, &defs);
             update_bool_local(place, rvalue, &mut bool_locals);
+            update_local_def(place, rvalue, local_kinds, &mut defs);
+        } else {
+            defs.clear();
         }
     }
     if let Terminator::Return(Some(operand)) = &mut block.terminator {
@@ -42,7 +56,11 @@ fn simplify_block(block: &mut BasicBlock) {
     }
 }
 
-fn simplify_rvalue(rvalue: &mut Rvalue, bool_locals: &HashSet<LocalId>) {
+fn simplify_rvalue(
+    rvalue: &mut Rvalue,
+    bool_locals: &HashSet<LocalId>,
+    defs: &HashMap<LocalId, Rvalue>,
+) {
     match rvalue {
         Rvalue::Use(operand) => simplify_operand(operand),
         Rvalue::Unary { op, arg, ty } => {
@@ -68,6 +86,8 @@ fn simplify_rvalue(rvalue: &mut Rvalue, bool_locals: &HashSet<LocalId>) {
             if *ty == ScalarType::I32 {
                 if let Some(replacement) = simplify_i32_binary(*op, lhs, rhs, bool_locals) {
                     *rvalue = replacement;
+                } else if let Some(replacement) = simplify_gate_binary(*op, lhs, rhs, defs) {
+                    *rvalue = replacement;
                 }
             }
         }
@@ -78,6 +98,22 @@ fn simplify_rvalue(rvalue: &mut Rvalue, bool_locals: &HashSet<LocalId>) {
             }
         }
         Rvalue::AddressOf(_) | Rvalue::Load(_) => {}
+    }
+}
+
+fn update_local_def(
+    place: &Place,
+    rvalue: &Rvalue,
+    local_kinds: &[crate::mir::LocalKind],
+    defs: &mut HashMap<LocalId, Rvalue>,
+) {
+    let Place::Local(local) = place else {
+        return;
+    };
+    if is_temp(local_kinds, *local) && rvalue_is_pure_local(rvalue) {
+        defs.insert(*local, rvalue.clone());
+    } else {
+        defs.remove(local);
     }
 }
 
@@ -149,6 +185,32 @@ fn simplify_i32_binary(
                 Some(Rvalue::Use(lhs.clone()))
             } else if is_i32_const(lhs, -1) {
                 Some(Rvalue::Use(rhs.clone()))
+            } else if is_i32_const(rhs, 1) && operand_is_bool(lhs, bool_locals) {
+                Some(Rvalue::Use(lhs.clone()))
+            } else if is_i32_const(lhs, 1) && operand_is_bool(rhs, bool_locals) {
+                Some(Rvalue::Use(rhs.clone()))
+            } else {
+                None
+            }
+        }
+        MirBinaryOp::BitOr => {
+            if is_i32_const(rhs, 0) {
+                Some(Rvalue::Use(lhs.clone()))
+            } else if is_i32_const(lhs, 0) {
+                Some(Rvalue::Use(rhs.clone()))
+            } else if lhs == rhs {
+                Some(Rvalue::Use(lhs.clone()))
+            } else {
+                None
+            }
+        }
+        MirBinaryOp::BitXor => {
+            if is_i32_const(rhs, 0) {
+                Some(Rvalue::Use(lhs.clone()))
+            } else if is_i32_const(lhs, 0) {
+                Some(Rvalue::Use(rhs.clone()))
+            } else if lhs == rhs {
+                Some(Rvalue::Use(Operand::Const(ConstValue::I32(0))))
             } else {
                 None
             }
@@ -187,6 +249,81 @@ fn simplify_i32_binary(
     }
 }
 
+fn simplify_gate_binary(
+    op: MirBinaryOp,
+    lhs: &Operand,
+    rhs: &Operand,
+    defs: &HashMap<LocalId, Rvalue>,
+) -> Option<Rvalue> {
+    if op != MirBinaryOp::BitAnd {
+        return None;
+    }
+    xor_from_or_and_not(lhs, rhs, defs).or_else(|| xor_from_or_and_not(rhs, lhs, defs))
+}
+
+fn xor_from_or_and_not(
+    maybe_or: &Operand,
+    maybe_not_and: &Operand,
+    defs: &HashMap<LocalId, Rvalue>,
+) -> Option<Rvalue> {
+    let (or_lhs, or_rhs) = binary_def(maybe_or, defs, MirBinaryOp::BitOr)?;
+    let (and_lhs, and_rhs) = not_of_binary_def(maybe_not_and, defs, MirBinaryOp::BitAnd)?;
+    if !same_operand_pair(or_lhs, or_rhs, and_lhs, and_rhs) {
+        return None;
+    }
+    Some(Rvalue::Binary {
+        op: MirBinaryOp::BitXor,
+        lhs: or_lhs.clone(),
+        rhs: or_rhs.clone(),
+        ty: ScalarType::I32,
+    })
+}
+
+fn binary_def<'a>(
+    operand: &Operand,
+    defs: &'a HashMap<LocalId, Rvalue>,
+    expected: MirBinaryOp,
+) -> Option<(&'a Operand, &'a Operand)> {
+    let Rvalue::Binary { op, lhs, rhs, ty } = local_def(operand, defs)? else {
+        return None;
+    };
+    if *op == expected && *ty == ScalarType::I32 {
+        Some((lhs, rhs))
+    } else {
+        None
+    }
+}
+
+fn not_of_binary_def<'a>(
+    operand: &Operand,
+    defs: &'a HashMap<LocalId, Rvalue>,
+    expected: MirBinaryOp,
+) -> Option<(&'a Operand, &'a Operand)> {
+    let Rvalue::Unary {
+        op: MirUnaryOp::Not,
+        arg,
+        ..
+    } = local_def(operand, defs)?
+    else {
+        return None;
+    };
+    binary_def(arg, defs, expected)
+}
+
+fn local_def<'a>(operand: &Operand, defs: &'a HashMap<LocalId, Rvalue>) -> Option<&'a Rvalue> {
+    let Operand::Copy(place) = operand else {
+        return None;
+    };
+    let Place::Local(local) = place.as_ref() else {
+        return None;
+    };
+    defs.get(local)
+}
+
+fn same_operand_pair(a: &Operand, b: &Operand, c: &Operand, d: &Operand) -> bool {
+    (a == c && b == d) || (a == d && b == c)
+}
+
 fn rvalue_is_bool(rvalue: &Rvalue, bool_locals: &HashSet<LocalId>) -> bool {
     match rvalue {
         Rvalue::Use(operand) => operand_is_bool(operand, bool_locals),
@@ -194,17 +331,23 @@ fn rvalue_is_bool(rvalue: &Rvalue, bool_locals: &HashSet<LocalId>) -> bool {
             op: MirUnaryOp::Not,
             ..
         } => true,
-        Rvalue::Binary { op, .. } => matches!(
-            op,
-            MirBinaryOp::Or
-                | MirBinaryOp::And
-                | MirBinaryOp::Eq
-                | MirBinaryOp::Ne
-                | MirBinaryOp::Lt
-                | MirBinaryOp::Le
-                | MirBinaryOp::Gt
-                | MirBinaryOp::Ge
-        ),
+        Rvalue::Binary { op, lhs, rhs, .. } => {
+            matches!(
+                op,
+                MirBinaryOp::Or
+                    | MirBinaryOp::And
+                    | MirBinaryOp::Eq
+                    | MirBinaryOp::Ne
+                    | MirBinaryOp::Lt
+                    | MirBinaryOp::Le
+                    | MirBinaryOp::Gt
+                    | MirBinaryOp::Ge
+            ) || (matches!(
+                op,
+                MirBinaryOp::BitAnd | MirBinaryOp::BitOr | MirBinaryOp::BitXor
+            ) && operand_is_bool(lhs, bool_locals)
+                && operand_is_bool(rhs, bool_locals))
+        }
         Rvalue::Unary { .. } | Rvalue::Cast { .. } | Rvalue::AddressOf(_) | Rvalue::Load(_) => {
             false
         }
@@ -230,4 +373,29 @@ fn operand_const(operand: &Operand) -> Option<ConstValue> {
         Operand::Const(value) => Some(*value),
         Operand::Copy(_) | Operand::Move(_) => None,
     }
+}
+
+fn rvalue_is_pure_local(rvalue: &Rvalue) -> bool {
+    match rvalue {
+        Rvalue::Use(operand) => operand_is_local_or_const(operand),
+        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => operand_is_local_or_const(arg),
+        Rvalue::Binary { lhs, rhs, .. } => {
+            operand_is_local_or_const(lhs) && operand_is_local_or_const(rhs)
+        }
+        Rvalue::AddressOf(_) | Rvalue::Load(_) => false,
+    }
+}
+
+fn operand_is_local_or_const(operand: &Operand) -> bool {
+    match operand {
+        Operand::Const(_) => true,
+        Operand::Copy(place) => matches!(place.as_ref(), Place::Local(_)),
+        Operand::Move(_) => false,
+    }
+}
+
+fn is_temp(local_kinds: &[crate::mir::LocalKind], local: LocalId) -> bool {
+    local_kinds
+        .get(local.raw() as usize)
+        .is_some_and(|kind| *kind == crate::mir::LocalKind::Temp)
 }

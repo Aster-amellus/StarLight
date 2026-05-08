@@ -185,6 +185,8 @@ pub enum MirBinaryOp {
     Div,
     Rem,
     BitAnd,
+    BitOr,
+    BitXor,
     Shl,
     Shr,
 }
