@@ -11,6 +11,7 @@ use starlight_compiler::mir::passes::cse_local::CseLocal;
 use starlight_compiler::mir::passes::dead_temp::DeadTempElim;
 use starlight_compiler::mir::passes::defer_zero_init::DeferZeroInit;
 use starlight_compiler::mir::passes::digit_extract::DigitExtract;
+use starlight_compiler::mir::passes::function_dce::FunctionDce;
 use starlight_compiler::mir::passes::inst_simplify::InstSimplify;
 use starlight_compiler::mir::passes::licm::LicmLite;
 use starlight_compiler::mir::passes::load_store::LoadStoreForward;
@@ -564,6 +565,78 @@ fn digit_extract_rewrites_get_num_pos_call() {
 }
 
 #[test]
+fn function_dce_removes_functions_unreachable_from_main() {
+    let mut symbols = SymbolTable::new();
+    let main = symbols.alloc(function_symbol(
+        "main",
+        FunctionSig {
+            ret: HirType::I32,
+            params: Vec::new(),
+        },
+    ));
+    let used = symbols.alloc(function_symbol(
+        "used",
+        FunctionSig {
+            ret: HirType::I32,
+            params: Vec::new(),
+        },
+    ));
+    let unused = symbols.alloc(function_symbol(
+        "unused",
+        FunctionSig {
+            ret: HirType::I32,
+            params: Vec::new(),
+        },
+    ));
+
+    let mut main_blocks = Arena::new();
+    main_blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Call {
+            callee: used,
+            args: Vec::new(),
+            destination: None,
+            target: BasicBlockId::from_raw(1),
+        },
+    });
+    main_blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(const_i32(0))),
+    });
+
+    let mut program = MirProgram {
+        symbols,
+        globals: Vec::new(),
+        functions: vec![
+            MirFunction {
+                symbol: main,
+                sig: FunctionSig {
+                    ret: HirType::I32,
+                    params: Vec::new(),
+                },
+                locals: Arena::new(),
+                blocks: main_blocks,
+                entry: BasicBlockId::from_raw(0),
+            },
+            function_returning_const(used, 1),
+            function_returning_const(unused, 2),
+        ],
+    };
+
+    let mut pass = FunctionDce;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let remaining = program
+        .functions
+        .iter()
+        .map(|function| function.symbol)
+        .collect::<Vec<_>>();
+    assert_eq!(remaining, vec![main, used]);
+}
+
+#[test]
 fn load_store_forward_reuses_repeated_index_load() {
     let mut locals = Arena::new();
     let index = push_i32_local(&mut locals, "index");
@@ -1055,5 +1128,23 @@ fn function_symbol(name: &str, signature: FunctionSig) -> Symbol {
         is_const: false,
         const_value: None,
         signature: Some(signature),
+    }
+}
+
+fn function_returning_const(symbol: SymbolId, value: i32) -> MirFunction {
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(const_i32(value))),
+    });
+    MirFunction {
+        symbol,
+        sig: FunctionSig {
+            ret: HirType::I32,
+            params: Vec::new(),
+        },
+        locals: Arena::new(),
+        blocks,
+        entry: BasicBlockId::from_raw(0),
     }
 }

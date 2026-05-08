@@ -62,6 +62,8 @@ build_mir -> run_o1_passes -> lower_mir_to_lir -> LirRiscvCodegen
 - 对完全相同的局部内存 place 做单 basic block 内 load-store forwarding；
 - 将简单 `if cond { x = 1 } else { x = 0 }` join 分支化为 bool 值赋值；
 - 在有唯一 preheader 的 natural loop 中，保守提升 loop-invariant temp 表达式；
+- 从 `main` 出发删除不可达用户函数，避免已内联或已特化的小函数继续进入
+  LIR/assembly；
 - 删除不可达基本块；
 - 删除无副作用的死临时赋值。
 

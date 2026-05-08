@@ -6,6 +6,7 @@ pub mod cse_local;
 pub mod dead_temp;
 pub mod defer_zero_init;
 pub mod digit_extract;
+pub mod function_dce;
 pub mod inline_small;
 pub mod inst_simplify;
 pub mod licm;
@@ -40,6 +41,9 @@ pub fn run_o1_passes(program: &mut MirProgram) -> Result<(), CompileError> {
 
     let mut inline_small = inline_small::InlineSmall;
     inline_small.run(program)?;
+
+    let mut function_dce = function_dce::FunctionDce;
+    function_dce.run(program)?;
 
     let mut simplify_cfg = cfg::SimplifyCfg;
     simplify_cfg.run(program)?;

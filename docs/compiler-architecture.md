@@ -620,6 +620,8 @@ RISC-V backend: target-specific peephole and ABI lowering
   temp 表达式；
 - `BoolBranchSimplify`：把唯一前驱的 `if cond { x = 1 } else { x = 0 }`
   形态收敛为局部 bool 值赋值；
+- `FunctionDce`：从 `main` 出发保留仍可达的用户函数，删除被内联或
+  `DigitExtract` 特化后不再被调用的小函数，降低汇编体积；
 - `DeadTempElim`：删除无 use、无副作用的 temp 赋值；
 - backend peephole：删除 `mv x, x`、跳到下一条 label 的 `j`、显然冗余的
   `addi x, x, 0`；
