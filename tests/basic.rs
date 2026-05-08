@@ -91,3 +91,20 @@ fn indexes_pointer_params_by_loaded_pointer() {
     assert!(read.contains("\tld t0, -24(s0)\n\tmv t5, t0"));
     assert!(!read.contains("\taddi t0, s0, -24\n\tmv t5, t0"));
 }
+
+#[test]
+fn emits_integer_not_without_redundant_truth_normalization() {
+    let source = r#"
+        int main() {
+            int x = getint();
+            return !x;
+        }
+    "#;
+    let asm = match compile_to_asm(source, CompileOptions::default()) {
+        Ok(asm) => asm,
+        Err(err) => panic!("{err}"),
+    };
+    assert!(asm.contains("\tseqz t0, t0"));
+    assert!(!asm.contains("\tsnez t0, t0\n\tseqz t0, t0"));
+    assert!(!asm.contains("\tandi t0, t0, 1"));
+}

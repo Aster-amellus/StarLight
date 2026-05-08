@@ -454,9 +454,10 @@ impl LirRiscvCodegen {
                         ScalarType::F32 => cx.line("\tfneg.s ft0, ft0"),
                     },
                     MirUnaryOp::Not => {
-                        self.emit_truth_from_reg(*ty, cx);
+                        if *ty == ScalarType::F32 {
+                            self.emit_truth_from_reg(*ty, cx);
+                        }
                         cx.line("\tseqz t0, t0");
-                        cx.line("\tandi t0, t0, 1");
                     }
                 }
                 Ok(())

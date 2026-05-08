@@ -772,6 +772,52 @@ fn bool_branch_simplify_rewrites_one_zero_join_to_value() {
 }
 
 #[test]
+fn bool_branch_output_is_simplified_after_o1() {
+    let mut locals = Arena::new();
+    let flag = push_i32_local(&mut locals, "flag");
+    let cond = push_temp_i32_local(&mut locals, "cond");
+    let out = push_temp_i32_local(&mut locals, "out");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(cond),
+            rvalue: binary_i32(MirBinaryOp::Ne, copy_local(flag), const_i32(0)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(cond),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(out, 0)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(out, 1)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(out))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    if let Err(err) = run_o1_passes(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    assert_eq!(function.blocks.len(), 1);
+    assert_eq!(test_block(function, 0).statements.len(), 1);
+    assert_eq!(
+        test_block(function, 0).terminator,
+        Terminator::Return(Some(copy_local(cond)))
+    );
+}
+
+#[test]
 fn abs_rem2_to_bitand_removes_negative_remainder_arm() {
     let mut locals = Arena::new();
     let input = push_i32_local(&mut locals, "input");

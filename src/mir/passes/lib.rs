@@ -79,8 +79,14 @@ pub fn run_o1_passes(program: &mut MirProgram) -> Result<(), CompileError> {
     let mut bool_branch = bool_branch::BoolBranchSimplify;
     bool_branch.run(program)?;
 
+    let mut inst_simplify = inst_simplify::InstSimplify;
+    inst_simplify.run(program)?;
+
     let mut simplify_cfg = cfg::SimplifyCfg;
     simplify_cfg.run(program)?;
+
+    let mut copy_prop = copy_prop::CopyProp;
+    copy_prop.run(program)?;
 
     let mut dead_temp = dead_temp::DeadTempElim;
     dead_temp.run(program)?;
