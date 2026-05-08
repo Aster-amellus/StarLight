@@ -4,6 +4,7 @@ pub mod const_fold;
 pub mod copy_prop;
 pub mod cse_local;
 pub mod dead_temp;
+pub mod defer_zero_init;
 pub mod inline_small;
 pub mod inst_simplify;
 pub mod licm;
@@ -18,6 +19,12 @@ pub trait MirPass {
 }
 
 pub fn run_o1_passes(program: &mut MirProgram) -> Result<(), CompileError> {
+    let mut simplify_cfg = cfg::SimplifyCfg;
+    simplify_cfg.run(program)?;
+
+    let mut defer_zero_init = defer_zero_init::DeferZeroInit;
+    defer_zero_init.run(program)?;
+
     let mut simplify_cfg = cfg::SimplifyCfg;
     simplify_cfg.run(program)?;
 

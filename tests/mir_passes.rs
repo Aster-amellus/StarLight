@@ -8,6 +8,7 @@ use starlight_compiler::mir::passes::const_fold::ConstFold;
 use starlight_compiler::mir::passes::copy_prop::CopyProp;
 use starlight_compiler::mir::passes::cse_local::CseLocal;
 use starlight_compiler::mir::passes::dead_temp::DeadTempElim;
+use starlight_compiler::mir::passes::defer_zero_init::DeferZeroInit;
 use starlight_compiler::mir::passes::inst_simplify::InstSimplify;
 use starlight_compiler::mir::passes::licm::LicmLite;
 use starlight_compiler::mir::passes::load_store::LoadStoreForward;
@@ -597,6 +598,52 @@ fn dead_temp_elim_removes_transitively_unused_temp_assignments() {
 }
 
 #[test]
+fn defer_zero_init_moves_entry_zeroing_after_early_return_guard() {
+    let mut locals = Arena::new();
+    let arr = push_i32_local(&mut locals, "arr");
+    let cond = push_i32_local(&mut locals, "cond");
+    let value = push_i32_local(&mut locals, "value");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![zero_init_i32(arr, 4), assign_i32(cond, 1)],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(cond),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(value, 7)],
+        terminator: Terminator::Return(Some(copy_local(value))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = DeferZeroInit;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    assert_eq!(
+        test_block(function, 0).statements,
+        vec![assign_i32(cond, 1)]
+    );
+    assert_eq!(
+        test_block(function, 3).statements,
+        vec![zero_init_i32(arr, 4), assign_i32(value, 7)]
+    );
+}
+
+#[test]
 fn licm_lite_hoists_loop_invariant_temp_to_preheader() {
     let mut locals = Arena::new();
     let n = push_i32_local(&mut locals, "n");
@@ -793,6 +840,14 @@ fn assign_i32(local: LocalId, value: i32) -> Statement {
     Statement::Assign {
         place: Place::Local(local),
         rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(value))),
+    }
+}
+
+fn zero_init_i32(local: LocalId, elements: usize) -> Statement {
+    Statement::ZeroInit {
+        place: Place::Local(local),
+        elements,
+        element: ScalarType::I32,
     }
 }
 
