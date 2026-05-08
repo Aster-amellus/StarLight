@@ -299,6 +299,45 @@ fn inst_simplify_rewrites_basic_i32_identities() {
 }
 
 #[test]
+fn inst_simplify_removes_redundant_bool_ne_zero() {
+    let mut locals = Arena::new();
+    let lhs = push_i32_local(&mut locals, "lhs");
+    let rhs = push_i32_local(&mut locals, "rhs");
+    let cmp = push_temp_i32_local(&mut locals, "cmp");
+    let normalized = push_temp_i32_local(&mut locals, "normalized");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(cmp),
+                rvalue: binary_i32(MirBinaryOp::Lt, copy_local(lhs), copy_local(rhs)),
+            },
+            Statement::Assign {
+                place: Place::Local(normalized),
+                rvalue: binary_i32(MirBinaryOp::Ne, copy_local(cmp), const_i32(0)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(normalized))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = InstSimplify;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 0);
+    assert_eq!(
+        block.statements[1],
+        Statement::Assign {
+            place: Place::Local(normalized),
+            rvalue: Rvalue::Use(copy_local(cmp)),
+        }
+    );
+}
+
+#[test]
 fn copy_prop_rewrites_copy_chain_and_clears_on_store() {
     let mut locals = Arena::new();
     let x = push_i32_local(&mut locals, "x");

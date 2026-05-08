@@ -610,7 +610,8 @@ RISC-V backend: target-specific peephole and ABI lowering
 
 - `SimplifyCfg`：删不可达块，折叠空块和多余 goto；
 - `ConstFold`：折叠整数常量的一元、二元、比较和安全 cast；
-- `InstSimplify` / `CopyProp` / `CseLocal`：清理代数恒等式、copy 链和重复纯表达式；
+- `InstSimplify` / `CopyProp` / `CseLocal`：清理代数恒等式、冗余 bool
+  normalize、copy 链和重复纯表达式；
 - `DigitExtract`：在 `-O1` 中识别比赛 radix sort 的纯标量
   `getNumPos(num, pos)`，把 call terminator 改写成 MIR 内部
   `mul/shr/bitand/shl/sub` 序列，并为 `pos >= 8` 和 `pos < 0` 保留

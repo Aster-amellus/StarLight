@@ -55,7 +55,7 @@ build_mir -> run_o1_passes -> lower_mir_to_lir -> LirRiscvCodegen
 
 - 简化空基本块和冗余跳转；
 - 对安全的整型右值进行常量折叠；
-- 简化代数恒等式、copy 链和重复纯表达式；
+- 简化代数恒等式、冗余 bool normalize、copy 链和重复纯表达式；
 - 识别比赛 radix sort 中纯标量 `getNumPos(num, pos)` 热点函数，并在
   MIR call terminator 处改写为带 `pos >= 8` / `pos < 0` guard 的整型
   digit extraction，避免内联后保留 `pos` 次 `/16` 循环；
