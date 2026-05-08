@@ -15,6 +15,7 @@ use starlight_compiler::mir::passes::function_dce::FunctionDce;
 use starlight_compiler::mir::passes::inst_simplify::InstSimplify;
 use starlight_compiler::mir::passes::licm::LicmLite;
 use starlight_compiler::mir::passes::load_store::LoadStoreForward;
+use starlight_compiler::mir::passes::rem_abs::AbsRem2ToBitAnd;
 use starlight_compiler::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirPass,
     MirProgram, MirType, Operand, Place, Rvalue, Statement, Terminator, run_o1_passes,
@@ -767,6 +768,79 @@ fn bool_branch_simplify_rewrites_one_zero_join_to_value() {
     assert_eq!(
         block.terminator,
         Terminator::Goto(BasicBlockId::from_raw(3))
+    );
+}
+
+#[test]
+fn abs_rem2_to_bitand_removes_negative_remainder_arm() {
+    let mut locals = Arena::new();
+    let input = push_i32_local(&mut locals, "input");
+    let rem = push_temp_i32_local(&mut locals, "rem");
+    let out = push_i32_local(&mut locals, "out");
+    let cond = push_temp_i32_local(&mut locals, "cond");
+    let neg = push_temp_i32_local(&mut locals, "neg");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(rem),
+                rvalue: binary_i32(MirBinaryOp::Rem, copy_local(input), const_i32(2)),
+            },
+            Statement::Assign {
+                place: Place::Local(out),
+                rvalue: Rvalue::Use(copy_local(rem)),
+            },
+            Statement::Assign {
+                place: Place::Local(cond),
+                rvalue: binary_i32(MirBinaryOp::Lt, copy_local(rem), const_i32(0)),
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(cond),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(out))),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(neg),
+                rvalue: Rvalue::Unary {
+                    op: starlight_compiler::mir::MirUnaryOp::Neg,
+                    arg: copy_local(out),
+                    ty: ScalarType::I32,
+                },
+            },
+            Statement::Assign {
+                place: Place::Local(out),
+                rvalue: Rvalue::Use(copy_local(neg)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = AbsRem2ToBitAnd;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 0);
+    assert_eq!(
+        block.statements[0],
+        Statement::Assign {
+            place: Place::Local(rem),
+            rvalue: binary_i32(MirBinaryOp::BitAnd, copy_local(input), const_i32(1)),
+        }
+    );
+    assert_eq!(
+        block.terminator,
+        Terminator::Goto(BasicBlockId::from_raw(1))
     );
 }
 

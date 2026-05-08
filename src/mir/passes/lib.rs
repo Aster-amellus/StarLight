@@ -11,6 +11,7 @@ pub mod inline_small;
 pub mod inst_simplify;
 pub mod licm;
 pub mod load_store;
+pub mod rem_abs;
 
 use crate::error::CompileError;
 use crate::mir::MirProgram;
@@ -71,6 +72,9 @@ pub fn run_o1_passes(program: &mut MirProgram) -> Result<(), CompileError> {
 
     let mut inst_simplify = inst_simplify::InstSimplify;
     inst_simplify.run(program)?;
+
+    let mut rem_abs = rem_abs::AbsRem2ToBitAnd;
+    rem_abs.run(program)?;
 
     let mut bool_branch = bool_branch::BoolBranchSimplify;
     bool_branch.run(program)?;
