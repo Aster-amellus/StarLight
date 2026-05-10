@@ -9,6 +9,7 @@ compiler testcase.sy -S -o testcase.s
 compiler testcase.sy -S -o testcase.s -O1
 compiler testcase.sy --emit-hir -o testcase.hir
 compiler testcase.sy --emit-mir -o testcase.mir
+compiler testcase.sy --emit-ssa -o testcase.ssa
 compiler testcase.sy --emit-lir -o testcase.lir
 compiler testcase.sy --emit-mir-asm -o testcase.s
 ```
@@ -24,14 +25,16 @@ The implementation focuses on a correct, reviewable baseline:
 Current backend coverage:
 
 - default `-S`: typed HIR to CFG MIR to LIR to RV64GC backend;
+- `--emit-ssa`: scalar SSA dump after MIR construction for architecture work;
 - `--emit-lir`: backend LIR dump after MIR lowering and optional O1 passes;
 - `--emit-mir-asm`: explicit MIR-to-RV64GC assembly output for debugging;
 - supported: integer and float globals, local variables, constants, arrays,
   functions, calls, control flow, short-circuit logic, `starttime`/`stoptime`
   lowering, SysY runtime I/O calls, and RV64GC assembly accepted by
   `riscv64-linux-gnu-gcc`;
-- not yet supported: SIMD/RVV, SSA, MemorySSA, global graph-coloring register
-  allocation, and advanced loop optimizations.
+- not yet supported: SIMD/RVV, SSA-driven optimization in the default backend,
+  MemorySSA, global graph-coloring register allocation, and advanced loop
+  optimizations.
 
 Docker validation is the primary path. It fixes the build and runtime
 environment to Rust 1.85, RV64GC GCC/sysroot, and `qemu-riscv64` inside the
@@ -145,6 +148,7 @@ Architecture reading path:
 - `docs/frontend-ast.md`
 - `docs/typed-hir.md`
 - `docs/cfg-mir.md`
+- `docs/ssa.md`
 - `docs/ir-design.md`
 - `docs/ir-migration.md`
 - `docs/ir-text-format.md`

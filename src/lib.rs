@@ -8,6 +8,8 @@ pub mod hir;
 pub mod lir;
 #[path = "mir/lib.rs"]
 pub mod mir;
+#[path = "ssa/lib.rs"]
+pub mod ssa;
 
 use codegen::riscv::{LirRiscvCodegen, MirRiscvCodegen};
 use error::CompileError;
@@ -53,6 +55,16 @@ pub fn build_mir(source: &str) -> Result<mir::MirProgram, CompileError> {
 pub fn compile_to_mir_dump(source: &str) -> Result<String, CompileError> {
     let program = build_mir(source)?;
     Ok(mir::dump_mir(&program))
+}
+
+pub fn build_ssa(source: &str) -> Result<ssa::SsaProgram, CompileError> {
+    let program = build_mir(source)?;
+    ssa::build_ssa(&program)
+}
+
+pub fn compile_to_ssa_dump(source: &str) -> Result<String, CompileError> {
+    let program = build_ssa(source)?;
+    Ok(ssa::dump_ssa(&program))
 }
 
 pub fn build_lir(source: &str, options: CompileOptions) -> Result<lir::LirProgram, CompileError> {

@@ -72,6 +72,8 @@ pub fn build_typed_hir(source: &str) -> Result<hir::HirProgram, CompileError>;
 pub fn compile_to_hir_dump(source: &str) -> Result<String, CompileError>;
 pub fn build_mir(source: &str) -> Result<mir::MirProgram, CompileError>;
 pub fn compile_to_mir_dump(source: &str) -> Result<String, CompileError>;
+pub fn build_ssa(source: &str) -> Result<ssa::SsaProgram, CompileError>;
+pub fn compile_to_ssa_dump(source: &str) -> Result<String, CompileError>;
 pub fn build_lir(source: &str, options: CompileOptions) -> Result<lir::LirProgram, CompileError>;
 pub fn compile_to_lir_dump(source: &str, options: CompileOptions) -> Result<String, CompileError>;
 ```
@@ -96,13 +98,14 @@ compiler testcase.sy -S -o testcase.s
 compiler testcase.sy -S -o testcase.s -O1
 compiler testcase.sy --emit-hir -o testcase.hir
 compiler testcase.sy --emit-mir -o testcase.mir
+compiler testcase.sy --emit-ssa -o testcase.ssa
 compiler testcase.sy --emit-lir -o testcase.lir
 compiler testcase.sy --emit-mir-asm -o testcase.s
 ```
 
 `-O1` 会解析到 `CompileOptions.optimize`，并启用 `run_o1_passes`。当前 O1
 仍是保守流水线：只做可证明等价的 MIR 局部优化和少量 RISC-V 后端清理，
-不做 SSA、MemorySSA、图染色寄存器分配或复杂循环优化。
+不把 SSA 接入默认 codegen，也不做 MemorySSA、图染色寄存器分配或复杂循环优化。
 
 `main` 会启动 64 MiB 栈的 worker thread。这个设计是为了应对深递归表达式、深嵌套语句和大测试样例，避免默认线程栈不足。
 
@@ -538,6 +541,12 @@ MIR dump：
 compiler testcase.sy --emit-mir -o testcase.mir
 ```
 
+SSA dump：
+
+```sh
+compiler testcase.sy --emit-ssa -o testcase.ssa
+```
+
 LIR dump：
 
 ```sh
@@ -648,10 +657,12 @@ strength reduction、useless move/fallthrough jump cleanup。goat 的 `Mem2Reg`�
 - `src/mir/analysis/lib.rs` 已提供 CFG predecessor/successor、dominator、
   dominance frontier、natural loop 和 `SsaLitePlan`。LIR lowering 现在用
   `SsaLitePlan` 决定 scalar local 进入 vreg 还是 frame object。
+- `src/ssa/` 已提供显式 scalar SSA dump，包含 phi placement 和
+  dominator-tree rename；它还没有作为默认 LIR lowering 输入。
 
-下一阶段不要直接跳到 SSA、图染色寄存器分配、MemorySSA 或复杂 AA。当前
-v1 分配器应先用 functional 和 GCC baseline benchmark 闭环稳定，再决定是否
-升级为完整 Machine IR + spill rewrite。
+下一阶段不要直接跳到图染色寄存器分配、MemorySSA 或复杂 AA。当前 v1
+分配器和新 SSA 边界应先用 functional 和 GCC baseline benchmark 闭环稳定，
+再决定是否升级为完整 Machine IR + spill rewrite。
 
 Benchmark 结果解释要区分三类情况：GCC baseline 自身输出不符合 expected、
 StarLight 输出不符合 expected、双方都正确但 StarLight 较慢。Runner 会把

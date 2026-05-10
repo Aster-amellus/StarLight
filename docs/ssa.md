@@ -1,10 +1,16 @@
 # SSA-lite Design
 
-SSA-lite is the scalar optimization layer between MIR and LIR. It does not
-replace MIR as the source-of-truth IR yet. Its first implemented milestone
-provides reusable CFG analysis and a scalar-promotion plan used by LIR lowering;
-later milestones can add explicit phi construction, GVN, and loop optimizations
-without introducing MemorySSA or broad alias analysis.
+SSA-lite is the scalar optimization layer being built between MIR and LIR. It
+does not replace MIR as the source-of-truth IR yet. The current implementation
+has two pieces:
+
+- MIR analysis plus `SsaLitePlan`, used by LIR lowering for scalar promotion;
+- an explicit scalar SSA dump path, built from MIR with phi placement and
+  dominator-tree rename.
+
+The default `-S` backend still lowers MIR to LIR directly. SSA exists now as a
+reviewable architecture boundary for the next optimization passes, not as a
+production codegen input.
 
 ## Scope
 
@@ -43,36 +49,40 @@ out-of-SSA, not single-assignment values with phi nodes. The benefit is still
 real: scalar values enter LIR register allocation directly, while memory objects
 stay explicit frame objects.
 
-## Future Phi Construction
+## Current SSA Construction
 
-For each promotable local:
+`src/ssa/` defines a separate `SsaProgram` instead of mutating MIR in place:
 
-1. collect all blocks with direct definitions;
-2. insert phi nodes at dominance frontiers;
-3. walk the dominator tree with a per-local value stack;
-4. rewrite reads to the current SSA value;
-5. rewrite writes to new SSA values;
-6. fill phi incoming values for each successor edge.
+```text
+SsaValueId
+SsaBlockId
+SsaStatement
+SsaPhi { dst, source, incomings }
+SsaTerminator
+```
+
+It is available through:
+
+```sh
+compiler testcase.sy --emit-ssa -o testcase.ssa
+```
+
+For each promotable local, the builder:
+
+1. collects all blocks with direct definitions;
+2. inserts phi nodes at dominance frontiers;
+3. walks the dominator tree with a per-local value stack;
+4. rewrites reads to the current SSA value;
+5. rewrites writes to new SSA values;
+6. fills phi incoming values for each successor edge.
 
 Uninitialized paths should use SysY's existing zero-initialization convention for
 locals. This matches the current goat `Mem2Reg` fallback behavior and keeps
 functional tests deterministic.
 
-## Representation
-
-First version can be a separate `SsaProgram` instead of mutating MIR in place:
-
-```text
-SsaValueId
-SsaBlockId
-SsaInst { dst: Option<SsaValueId>, kind }
-SsaPhi { dst, incomings: Vec<(SsaBlockId, SsaValueId)> }
-SsaTerminator
-```
-
-The explicit out-of-SSA lowering will insert parallel copies on predecessor
-edges and then feed LIR. If an edge is critical, split it before inserting
-copies.
+The explicit out-of-SSA lowering is not implemented yet. It will insert parallel
+copies on predecessor edges and then feed LIR. If an edge is critical, split it
+before inserting copies.
 
 ## First Optimization Passes
 

@@ -15,6 +15,8 @@ StarLight 目前已有可工作的 HIR、CFG MIR、LIR 和 RV64GC 后端。
 - `docs/cfg-mir.md`：CFG MIR 设计及当前 v0 实现契约，
   包括局部变量、基本块、位置、操作数、右值、语句、终结指令、
   降级接口和转储接口。
+- `docs/ssa.md`：SSA-lite 设计、当前显式 SSA dump、phi 构造边界以及
+  后续 SSA 优化入口。
 - `docs/ir-design.md`：IR 模型、类型规则、聚合初始化、MIR 形态
   及后端边界。
 - `docs/ir-migration.md`：已完成的迁移状态及下一步 O1 优化工作。
@@ -31,6 +33,7 @@ scripts/docker-test.sh
 ```sh
 compiler testcase.sy --emit-hir -o testcase.hir
 compiler testcase.sy --emit-mir -o testcase.mir
+compiler testcase.sy --emit-ssa -o testcase.ssa
 compiler testcase.sy --emit-lir -o testcase.lir
 compiler testcase.sy --emit-mir-asm -o testcase.s
 ```

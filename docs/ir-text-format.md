@@ -10,17 +10,20 @@ IR 转储是调试和回归测试产物。它们应足够稳定以便进行基�
 ```text
 temp_result/docker-functional-all/<case>/<case>.hir
 temp_result/docker-functional-all/<case>/<case>.mir
+temp_result/docker-functional-all/<case>/<case>.ssa
 temp_result/docker-functional-all/<case>/<case>.s
 temp_result/docker-functional-all/<case>/expected.out
 temp_result/docker-functional-all/<case>/actual.out
 temp_result/docker-functional-all/<case>/diff.txt
 ```
 
-HIR 和 MIR 转储目前已实现，可通过以下命令生成：
+HIR、MIR、SSA 和 LIR 转储目前已实现，可通过以下命令生成：
 
 ```sh
 compiler testcase.sy --emit-hir -o testcase.hir
 compiler testcase.sy --emit-mir -o testcase.mir
+compiler testcase.sy --emit-ssa -o testcase.ssa
+compiler testcase.sy --emit-lir -o testcase.lir
 compiler testcase.sy -S -o testcase.s
 compiler testcase.sy --emit-mir-asm -o testcase.s
 ```
@@ -123,6 +126,32 @@ call putfarray(copy %len, addr_of %arr) -> %ret then bb3
   `cast.i32.f32`；
 - 分支仅指向基本块标签；
 - 调用节点输出被调用者名称、带类型操作数、可选目标以及下一基本块。
+
+## SSA 转储格式
+
+SSA 转储布局与 MIR 类似，但 scalar local 的读写会变成 `$<id>` SSA value：
+
+```text
+ssa fn main() -> i32 {
+  values:
+    $0: i32 ; source %0 ; initial_zero
+
+  bb0:
+    $1 = add.i32 $0, i32:1
+    goto bb1
+
+  bb1:
+    $2 = phi %0 [bb0: $1, bb2: $3]
+    return $2
+}
+```
+
+约定：
+
+- `%<id>` 仍表示 MIR local 或内存 place；
+- `$<id>` 表示 SSA value；
+- `phi` 显式记录原始 local 和每条 predecessor edge 的 incoming value；
+- array、global、address-taken local 和 store/load 仍以 place 形式输出。
 
 ## 快照策略
 
