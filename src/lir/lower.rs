@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::collection::Arena;
 use crate::error::CompileError;
@@ -10,7 +10,7 @@ use crate::mir::{
 
 use super::tree::{
     FrameObject, FrameObjectId, LirBlock, LirBlockId, LirFunction, LirGlobal, LirOperand, LirPlace,
-    LirProgram, LirRvalue, LirStatement, LirTerminator, VRegDecl, VRegId,
+    LirProgram, LirRvalue, LirStatement, LirTerminator, RematKind, VRegDecl, VRegId,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -42,6 +42,7 @@ pub fn lower_mir_to_lir(program: &MirProgram) -> Result<LirProgram, CompileError
 
 fn lower_function(function: &MirFunction) -> Result<LirFunction, CompileError> {
     let ssa_plan = SsaLitePlan::new(function);
+    let remat_info = detect_remat_info(function, &ssa_plan);
     let mut vregs = Arena::new();
     let mut frame_objects = Arena::new();
     let mut bindings = HashMap::<u32, LocalBinding>::new();
@@ -53,6 +54,7 @@ fn lower_function(function: &MirFunction) -> Result<LirFunction, CompileError> {
                 ty: local.ty,
                 kind: local.kind,
                 source: Some(local_id),
+                remat: remat_info.get(&local_id.raw()).copied(),
             }))
         } else {
             LocalBinding::Frame(frame_objects.push(FrameObject {
@@ -276,4 +278,59 @@ fn local_size(local: &LocalDecl) -> i64 {
         MirType::I32 | MirType::F32 => 4,
         MirType::Pointer { .. } => 8,
     }
+}
+
+fn detect_remat_info(function: &MirFunction, ssa_plan: &SsaLitePlan) -> HashMap<u32, RematKind> {
+    let mut remat = HashMap::new();
+    let mut defined = HashSet::new();
+
+    for (_, block) in function.blocks.iter() {
+        for statement in &block.statements {
+            if let Statement::Assign {
+                place: Place::Local(local),
+                rvalue,
+            } = statement
+            {
+                if !ssa_plan.is_promotable(*local) {
+                    continue;
+                }
+                if !defined.insert(local.raw()) {
+                    remat.remove(&local.raw());
+                    continue;
+                }
+                match rvalue {
+                    Rvalue::Use(Operand::Const(value)) => {
+                        remat.insert(local.raw(), RematKind::Const(*value));
+                    }
+                    Rvalue::AddressOf(Place::Global(symbol)) => {
+                        remat.insert(local.raw(), RematKind::GlobalAddr(*symbol));
+                    }
+                    _ => {
+                        remat.insert(local.raw(), RematKind::Zero);
+                        remat.remove(&local.raw());
+                    }
+                }
+            }
+        }
+    }
+
+    remat
+}
+
+pub fn function_is_leaf(function: &MirFunction) -> bool {
+    for (_, block) in function.blocks.iter() {
+        if matches!(block.terminator, Terminator::Call { .. }) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn function_has_calls(function: &LirFunction) -> bool {
+    for (_, block) in function.blocks.iter() {
+        if matches!(block.terminator, LirTerminator::Call { .. }) {
+            return true;
+        }
+    }
+    false
 }

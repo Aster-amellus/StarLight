@@ -35,12 +35,20 @@ pub struct LirFunction {
     pub entry: LirBlockId,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RematKind {
+    Const(crate::hir::types::ConstValue),
+    GlobalAddr(SymbolId),
+    Zero,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct VRegDecl {
     pub name: Option<String>,
     pub ty: MirType,
     pub kind: LocalKind,
     pub source: Option<LocalId>,
+    pub remat: Option<RematKind>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

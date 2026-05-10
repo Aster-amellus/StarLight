@@ -8,12 +8,16 @@ pub mod dead_temp;
 pub mod defer_zero_init;
 pub mod digit_extract;
 pub mod function_dce;
+pub mod gvn;
+pub mod if_convert;
 pub mod inline_small;
 pub mod inst_simplify;
+pub mod ivsr;
 pub mod licm;
 pub mod load_store;
 pub mod rem_abs;
 pub mod sccp_lite;
+pub mod unroll;
 pub mod update_store;
 
 use crate::error::CompileError;

@@ -611,7 +611,12 @@ RISC-V backend: target-specific peephole and ABI lowering
 - `SimplifyCfg`：删不可达块，折叠空块和多余 goto；
 - `ConstFold`：折叠整数常量的一元、二元、比较和安全 cast；
 - `InstSimplify` / `CopyProp` / `CseLocal`：清理代数恒等式、冗余 bool
-  normalize、copy 链和重复纯表达式；
+  normalize、copy 链和重复纯表达式；`CseLocal` 可在唯一前驱的 forward
+  goto 链上传递纯表达式缓存；
+- `SccpLite`：只做常量、布尔分支和不可达边发现，不引入 phi/mem2reg；
+- `BoolCfgCanonicalize`：把 lowering 生成的纯 `&&` / `||` 值 CFG 收敛成
+  `ne + bitand/bitor` 标量表达式；它只移动唯一前驱 RHS block 中的纯 temp
+  赋值，遇到 call/store/load/index/deref 会保守跳过；
 - `DigitExtract`：在 `-O1` 中识别比赛 radix sort 的纯标量
   `getNumPos(num, pos)`，把 call terminator 改写成 MIR 内部
   `mul/shr/bitand/shl/sub` 序列，并为 `pos >= 8` 和 `pos < 0` 保留
@@ -620,12 +625,13 @@ RISC-V backend: target-specific peephole and ABI lowering
 - `LicmLite`：对有唯一 preheader 的 natural loop，保守提升 loop-invariant
   temp 表达式；
 - `BoolBranchSimplify`：把唯一前驱的 `if cond { x = 1 } else { x = 0 }`
-  形态收敛为局部 bool 值赋值；
+  形态收敛为局部 bool 值赋值；它处理分支赋值到值的局部折叠，
+  `BoolCfgCanonicalize` 处理短路值 CFG 到标量表达式的折叠；
 - `FunctionDce`：从 `main` 出发保留仍可达的用户函数，删除被内联或
   `DigitExtract` 特化后不再被调用的小函数，降低汇编体积；
 - `DeadTempElim`：删除无 use、无副作用的 temp 赋值；
 - backend peephole：删除 `mv x, x`、跳到下一条 label 的 `j`、显然冗余的
-  `addi x, x, 0`；
+  `addi x, x, 0`，并让 `and/or/xor` 常量 RHS 走立即数或 `li + op`；
 - backend lowering：数组 index 常见路径不再用 `sp` 临时保存 base，2 的幂
   stride 使用 shift；power-of-two signed div/rem 的大 mask 使用合法
   `li + and`，避免非法 `andi`；store-through-address 使用 scratch register

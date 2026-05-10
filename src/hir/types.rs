@@ -125,7 +125,7 @@ impl ArrayType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConstValue {
     I32(i32),
     F32(u32),

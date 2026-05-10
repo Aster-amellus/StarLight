@@ -17,7 +17,8 @@ use super::asm::{
 };
 use super::lir_frame::{LirFunctionContext, LirSlot};
 use super::lir_regalloc::allocate_lir_function_registers;
-use super::machine::{PhysReg, RegClass};
+use super::machine::PhysReg;
+use super::machine::RegClass;
 
 struct BinaryArgs<'a> {
     op: MirBinaryOp,
@@ -49,9 +50,19 @@ impl LirRiscvCodegen {
         Self { options }
     }
 
+    fn is_leaf(&self, function: &LirFunction) -> bool {
+        for (_, block) in function.blocks.iter() {
+            if matches!(block.terminator, LirTerminator::Call { .. }) {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn emit_program(self, program: &LirProgram) -> Result<String, CompileError> {
         let mut out = Vec::new();
         out.push("\t.option norelax".to_string());
+        out.push("\t.option arch, +c".to_string());
         out.push("\t.text".to_string());
         for function in &program.functions {
             self.emit_function(program, function, &mut out)?;
@@ -87,24 +98,16 @@ impl LirRiscvCodegen {
         out: &mut Vec<String>,
     ) -> Result<(), CompileError> {
         let name = symbol_name(program, function.symbol)?;
-        let reg_assignments = allocate_lir_function_registers(function);
-        let mut cx = LirFunctionContext::new(&name, reg_assignments);
+        let is_leaf = false;
+        let reg_assignments = allocate_lir_function_registers(function, is_leaf);
+        let mut cx = LirFunctionContext::new(&name, reg_assignments, is_leaf);
         self.bind_storage(function, &mut cx);
         let frame_size = align_to(cx.stack_used, 16);
 
         out.push(format!("\t.globl {name}"));
         out.push(format!("\t.type {name}, @function"));
         out.push(format!("{name}:"));
-        emit_adjust_sp(out, -frame_size);
-        emit_store_reg(out, "ra", "sp", frame_size - 8, "t6");
-        emit_store_reg(out, "s0", "sp", frame_size - 16, "t6");
-        emit_addi_or_li_add(out, "s0", "sp", frame_size, "t6");
-        for (reg, offset) in &cx.saved_int_offsets {
-            emit_store_reg(out, reg.name(), "s0", *offset, "t6");
-        }
-        for (reg, offset) in &cx.saved_float_offsets {
-            emit_store_double(out, reg.name(), "s0", *offset, "t6");
-        }
+        self.emit_prologue(&mut cx, out, frame_size, is_leaf);
         self.store_params(function, &cx, out)?;
         for (block_id, block) in function.blocks.iter() {
             cx.line(format!("{}:", cx.block_label(block_id)));
@@ -115,24 +118,51 @@ impl LirRiscvCodegen {
         }
         cx.line(format!("{}:", cx.epilogue_label));
 
+        let fp = "s0";
         out.extend(cx.asm.iter().cloned());
         for (reg, offset) in &cx.saved_float_offsets {
-            emit_load_double(out, reg.name(), "s0", *offset, "t6");
+            emit_load_double(out, reg.name(), fp, *offset, "t6");
         }
         for (reg, offset) in &cx.saved_int_offsets {
-            emit_load_reg(out, reg.name(), "s0", *offset, "t6");
+            emit_load_reg(out, reg.name(), fp, *offset, "t6");
         }
-        emit_load_reg(out, "ra", "s0", -8, "t6");
-        emit_load_reg(out, "s0", "s0", -16, "t6");
-        emit_adjust_sp(out, frame_size);
+        emit_load_reg(out, "ra", fp, -8, "t6");
+        emit_load_reg(out, "s0", fp, -16, "t6");
+        if frame_size > 0 {
+            emit_adjust_sp(out, frame_size);
+        }
         out.push("\tret".to_string());
         out.push(format!("\t.size {name}, .-{name}"));
         Ok(())
     }
 
+    fn emit_prologue(
+        &self,
+        cx: &LirFunctionContext,
+        out: &mut Vec<String>,
+        frame_size: i64,
+        _is_leaf: bool,
+    ) {
+        if frame_size > 0 {
+            emit_adjust_sp(out, -frame_size);
+        }
+        emit_store_reg(out, "ra", "sp", frame_size - 8, "t6");
+        emit_store_reg(out, "s0", "sp", frame_size - 16, "t6");
+        emit_addi_or_li_add(out, "s0", "sp", frame_size, "t6");
+        for (reg, offset) in &cx.saved_int_offsets {
+            emit_store_reg(out, reg.name(), "s0", *offset, "t6");
+        }
+        for (reg, offset) in &cx.saved_float_offsets {
+            emit_store_double(out, reg.name(), "s0", *offset, "t6");
+        }
+    }
+
     fn bind_storage(&self, function: &LirFunction, cx: &mut LirFunctionContext) {
         for (id, vreg) in function.vregs.iter() {
             if cx.allocated_reg(id).is_some() {
+                continue;
+            }
+            if vreg.remat.is_some() {
                 continue;
             }
             let bytes = value_size(vreg.ty);
@@ -242,12 +272,12 @@ impl LirRiscvCodegen {
                     out.push(format!("\tmv {}, {src}", reg.name()));
                 } else {
                     let slot = cx.vreg_slot(vreg)?;
-                    self.store_int_reg_to_slot(out, src, slot, ty);
+                    self.store_int_reg_to_slot(out, src, slot, ty, "s0");
                 }
             }
             ParamTarget::Frame(object) => {
                 let slot = cx.frame_slot(object)?;
-                self.store_int_reg_to_slot(out, src, slot, ty);
+                self.store_int_reg_to_slot(out, src, slot, ty, "s0");
             }
         }
         Ok(())
@@ -1023,9 +1053,10 @@ impl LirRiscvCodegen {
         }
 
         let slot = cx.vreg_slot(vreg)?.clone();
+        let fp = "s0".to_string();
         match slot.ty {
-            MirType::I32 => emit_load_word(&mut cx.asm, dst, "s0", slot.offset, "t6"),
-            MirType::Pointer { .. } => emit_load_reg(&mut cx.asm, dst, "s0", slot.offset, "t6"),
+            MirType::I32 => emit_load_word(&mut cx.asm, dst, &fp, slot.offset, "t6"),
+            MirType::Pointer { .. } => emit_load_reg(&mut cx.asm, dst, &fp, slot.offset, "t6"),
             MirType::F32 | MirType::Void => {
                 return Err(CompileError::new(
                     "internal error: non-integer vreg used as an integer value",
@@ -1205,7 +1236,8 @@ impl LirRiscvCodegen {
             )),
             LirPlace::FrameObject(object) => {
                 let offset = cx.frame_slot(*object)?.offset;
-                emit_addi_or_li_add(&mut cx.asm, "t0", "s0", offset, "t6");
+                let fp = "s0".to_string();
+                emit_addi_or_li_add(&mut cx.asm, "t0", &fp, offset, "t6");
                 Ok(())
             }
             LirPlace::Global(symbol) => {
@@ -1263,19 +1295,21 @@ impl LirRiscvCodegen {
     }
 
     fn emit_load_slot_to_value(&self, slot: &LirSlot, ty: MirType, cx: &mut LirFunctionContext) {
+        let fp = "s0".to_string();
         match ty {
-            MirType::I32 => emit_load_word(&mut cx.asm, "t0", "s0", slot.offset, "t6"),
-            MirType::Pointer { .. } => emit_load_reg(&mut cx.asm, "t0", "s0", slot.offset, "t6"),
-            MirType::F32 => emit_load_float(&mut cx.asm, "ft0", "s0", slot.offset, "t6"),
+            MirType::I32 => emit_load_word(&mut cx.asm, "t0", &fp, slot.offset, "t6"),
+            MirType::Pointer { .. } => emit_load_reg(&mut cx.asm, "t0", &fp, slot.offset, "t6"),
+            MirType::F32 => emit_load_float(&mut cx.asm, "ft0", &fp, slot.offset, "t6"),
             MirType::Void => {}
         }
     }
 
     fn emit_store_value_to_slot(&self, slot: &LirSlot, ty: MirType, cx: &mut LirFunctionContext) {
+        let fp = "s0".to_string();
         match ty {
-            MirType::I32 => emit_store_word(&mut cx.asm, "t0", "s0", slot.offset, "t6"),
-            MirType::Pointer { .. } => emit_store_reg(&mut cx.asm, "t0", "s0", slot.offset, "t6"),
-            MirType::F32 => emit_store_float(&mut cx.asm, "ft0", "s0", slot.offset, "t6"),
+            MirType::I32 => emit_store_word(&mut cx.asm, "t0", &fp, slot.offset, "t6"),
+            MirType::Pointer { .. } => emit_store_reg(&mut cx.asm, "t0", &fp, slot.offset, "t6"),
+            MirType::F32 => emit_store_float(&mut cx.asm, "ft0", &fp, slot.offset, "t6"),
             MirType::Void => {}
         }
     }
@@ -1344,11 +1378,11 @@ impl LirRiscvCodegen {
         }
     }
 
-    fn store_int_reg_to_slot(&self, out: &mut Vec<String>, reg: &str, slot: &LirSlot, ty: MirType) {
+    fn store_int_reg_to_slot(&self, out: &mut Vec<String>, reg: &str, slot: &LirSlot, ty: MirType, base: &str) {
         if matches!(ty, MirType::Pointer { .. }) || slot.bytes >= 8 {
-            emit_store_reg(out, reg, "s0", slot.offset, "t6");
+            emit_store_reg(out, reg, base, slot.offset, "t6");
         } else {
-            emit_store_word(out, reg, "s0", slot.offset, "t6");
+            emit_store_word(out, reg, base, slot.offset, "t6");
         }
     }
 

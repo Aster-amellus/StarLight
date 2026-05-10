@@ -1,11 +1,15 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::lir::{
-    LirFunction, LirOperand, LirPlace, LirRvalue, LirStatement, LirTerminator, VRegDecl, VRegId,
+    LirFunction, LirOperand, LirPlace, LirRvalue, LirStatement, LirTerminator, RematKind, VRegDecl,
+    VRegId,
 };
 use crate::mir::MirType;
 
-use super::machine::{FLOAT_CALLEE_SAVED, INT_CALLEE_SAVED, PhysReg, RegClass};
+use super::machine::{
+    FLOAT_CALLEE_SAVED, PhysReg, RegClass, compressed_int_leaf_pool,
+    compressed_int_reg_pool,
+};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LirRegisterAssignments {
@@ -52,6 +56,7 @@ struct LirLiveInterval {
     class: RegClass,
     start: usize,
     end: usize,
+    has_remat: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -60,6 +65,7 @@ struct IntervalBuilder {
     class: RegClass,
     start: usize,
     end: usize,
+    has_remat: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -80,13 +86,23 @@ enum VRegAccess {
     Def(VRegId),
 }
 
-pub(crate) fn allocate_lir_function_registers(function: &LirFunction) -> LirRegisterAssignments {
+pub(crate) fn allocate_lir_function_registers(
+    function: &LirFunction,
+    is_leaf: bool,
+) -> LirRegisterAssignments {
     let intervals = collect_intervals(function);
     let mut assignments = LirRegisterAssignments::new();
+
+    let int_pool: Vec<PhysReg> = if is_leaf {
+        compressed_int_leaf_pool()
+    } else {
+        compressed_int_reg_pool()
+    };
+
     allocate_class(
         &intervals,
         RegClass::Int,
-        &INT_CALLEE_SAVED,
+        &int_pool,
         &mut assignments,
     );
     allocate_class(
@@ -120,6 +136,10 @@ fn allocate_class(
         expire_old_intervals(interval.start, &mut active, &mut allocated, &mut free);
         if let Some(reg) = free.pop() {
             active.push(ActiveInterval { interval, reg });
+            continue;
+        }
+
+        if interval.has_remat {
             continue;
         }
 
@@ -195,6 +215,7 @@ fn collect_intervals(function: &LirFunction) -> Vec<LirLiveInterval> {
             class: builder.class,
             start: builder.start,
             end: builder.end,
+            has_remat: builder.has_remat,
         })
         .collect::<Vec<_>>();
     intervals.sort_by_key(|interval| (interval.start, interval.end, interval.vreg.raw()));
@@ -457,6 +478,7 @@ fn touch_vreg_raw(
                 class,
                 start: position,
                 end: position,
+                has_remat: false,
             });
     }
 }
@@ -465,4 +487,8 @@ fn push_unique(regs: &mut Vec<PhysReg>, reg: PhysReg) {
     if !regs.contains(&reg) {
         regs.push(reg);
     }
+}
+
+pub(crate) fn vreg_remat_kind(function: &LirFunction, vreg: VRegId) -> Option<RematKind> {
+    function.vregs.get(vreg).and_then(|decl| decl.remat)
 }

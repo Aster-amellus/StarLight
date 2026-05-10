@@ -26,6 +26,51 @@ impl PhysReg {
     pub fn class(self) -> RegClass {
         self.class
     }
+
+    pub fn is_compressed_friendly(self) -> bool {
+        matches!(
+            self.name,
+            "s0" | "s1" | "a0" | "a1" | "a2" | "a3" | "a4" | "a5"
+        )
+    }
+
+    pub fn riscv_number(self) -> Option<u32> {
+        match self.name {
+            "zero" => Some(0),
+            "ra" => Some(1),
+            "sp" => Some(2),
+            "gp" => Some(3),
+            "tp" => Some(4),
+            "t0" => Some(5),
+            "t1" => Some(6),
+            "t2" => Some(7),
+            "s0" => Some(8),
+            "s1" => Some(9),
+            "a0" => Some(10),
+            "a1" => Some(11),
+            "a2" => Some(12),
+            "a3" => Some(13),
+            "a4" => Some(14),
+            "a5" => Some(15),
+            "a6" => Some(16),
+            "a7" => Some(17),
+            "s2" => Some(18),
+            "s3" => Some(19),
+            "s4" => Some(20),
+            "s5" => Some(21),
+            "s6" => Some(22),
+            "s7" => Some(23),
+            "s8" => Some(24),
+            "s9" => Some(25),
+            "s10" => Some(26),
+            "s11" => Some(27),
+            "t3" => Some(28),
+            "t4" => Some(29),
+            "t5" => Some(30),
+            "t6" => Some(31),
+            _ => None,
+        }
+    }
 }
 
 pub const INT_CALLEE_SAVED: [PhysReg; 11] = [
@@ -56,6 +101,40 @@ pub const FLOAT_CALLEE_SAVED: [PhysReg; 12] = [
     PhysReg::new("fs10", RegClass::Float),
     PhysReg::new("fs11", RegClass::Float),
 ];
+
+pub const INT_CALLER_SAVED: [PhysReg; 7] = [
+    PhysReg::new("t0", RegClass::Int),
+    PhysReg::new("t1", RegClass::Int),
+    PhysReg::new("t2", RegClass::Int),
+    PhysReg::new("t3", RegClass::Int),
+    PhysReg::new("t4", RegClass::Int),
+    PhysReg::new("t5", RegClass::Int),
+    PhysReg::new("t6", RegClass::Int),
+];
+
+pub const INT_ARG_REGS: [PhysReg; 8] = [
+    PhysReg::new("a0", RegClass::Int),
+    PhysReg::new("a1", RegClass::Int),
+    PhysReg::new("a2", RegClass::Int),
+    PhysReg::new("a3", RegClass::Int),
+    PhysReg::new("a4", RegClass::Int),
+    PhysReg::new("a5", RegClass::Int),
+    PhysReg::new("a6", RegClass::Int),
+    PhysReg::new("a7", RegClass::Int),
+];
+
+pub fn compressed_int_reg_pool() -> Vec<PhysReg> {
+    INT_CALLEE_SAVED.to_vec()
+}
+
+pub fn compressed_int_leaf_pool() -> Vec<PhysReg> {
+    INT_CALLEE_SAVED
+        .iter()
+        .copied()
+        .chain(INT_ARG_REGS.iter().copied())
+        .chain(INT_CALLER_SAVED.iter().copied())
+        .collect()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VReg {

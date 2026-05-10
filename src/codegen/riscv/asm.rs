@@ -2,6 +2,50 @@ pub(crate) fn align_to(value: i64, align: i64) -> i64 {
     ((value + align - 1) / align) * align
 }
 
+pub(crate) fn is_compressed_reg(name: &str) -> bool {
+    matches!(name, "s0" | "s1" | "a0" | "a1" | "a2" | "a3" | "a4" | "a5")
+}
+
+pub(crate) fn is_c_lw_offset(offset: i64) -> bool {
+    (0..=124).contains(&offset) && offset % 4 == 0
+}
+
+pub(crate) fn is_c_sw_offset(offset: i64) -> bool {
+    (0..=124).contains(&offset) && offset % 4 == 0
+}
+
+pub(crate) fn is_c_ld_offset(offset: i64) -> bool {
+    (0..=248).contains(&offset) && offset % 8 == 0
+}
+
+pub(crate) fn is_c_sd_offset(offset: i64) -> bool {
+    (0..=248).contains(&offset) && offset % 8 == 0
+}
+
+pub(crate) fn is_c_imm(imm: i32) -> bool {
+    (-32..=31).contains(&imm) && imm != 0
+}
+
+pub(crate) fn is_c_li_imm(imm: i32) -> bool {
+    (-32..=31).contains(&imm)
+}
+
+pub(crate) fn is_c_j_range(offset: i64) -> bool {
+    (-2048..=2046).contains(&offset) && offset % 2 == 0
+}
+
+pub(crate) fn is_c_branch_range(offset: i64) -> bool {
+    (-256..=254).contains(&offset) && offset % 2 == 0
+}
+
+pub(crate) fn is_imm12_i32(value: i32) -> bool {
+    is_imm12_i64(i64::from(value))
+}
+
+pub(crate) fn is_imm12_i64(value: i64) -> bool {
+    (-2048..=2047).contains(&value)
+}
+
 pub(crate) fn cleanup_asm_lines(lines: Vec<String>) -> Vec<String> {
     let mut out = Vec::with_capacity(lines.len());
     let mut index = 0usize;
@@ -10,6 +54,8 @@ pub(crate) fn cleanup_asm_lines(lines: Vec<String>) -> Vec<String> {
         if is_redundant_self_move(line)
             || is_redundant_self_float_move(line)
             || is_redundant_self_addi_zero(line)
+            || is_redundant_or_zero(line)
+            || is_redundant_add_zero(line)
         {
             index += 1;
             continue;
@@ -28,6 +74,11 @@ pub(crate) fn cleanup_asm_lines(lines: Vec<String>) -> Vec<String> {
             }
             if are_inverse_moves(&normalized, &next_normalized) {
                 out.push(normalized);
+                index += 2;
+                continue;
+            }
+            if let Some(merged) = try_merge_li_store(line, next) {
+                out.push(merged);
                 index += 2;
                 continue;
             }
@@ -57,6 +108,67 @@ fn is_redundant_self_addi_zero(line: &str) -> bool {
     };
     let parts = split_operands(rest);
     parts.len() == 3 && parts[0] == parts[1] && parts[2] == "0"
+}
+
+fn is_redundant_li_zero(line: &str) -> bool {
+    let trimmed = line.trim();
+    let Some(rest) = trimmed.strip_prefix("li ") else {
+        return false;
+    };
+    let parts = split_operands(rest);
+    parts.len() == 2 && parts[1] == "0"
+}
+
+fn is_redundant_or_zero(line: &str) -> bool {
+    let trimmed = line.trim();
+    let Some(rest) = trimmed.strip_prefix("or ") else {
+        return false;
+    };
+    let parts = split_operands(rest);
+    parts.len() == 3 && parts[0] == parts[1] && parts[2] == "zero"
+}
+
+fn is_redundant_add_zero(line: &str) -> bool {
+    let trimmed = line.trim();
+    let Some(rest) = trimmed.strip_prefix("add ") else {
+        return false;
+    };
+    let parts = split_operands(rest);
+    parts.len() == 3 && parts[0] == parts[1] && parts[2] == "zero"
+}
+
+fn try_merge_li_store(first: &str, second: &str) -> Option<String> {
+    let t_first = first.trim();
+    let t_second = second.trim();
+    let (li_dst, li_val) = parse_li(t_first)?;
+    let (sw_src, sw_base, sw_off) = parse_sw(t_second)?;
+    if li_dst != sw_src {
+        return None;
+    }
+    Some(format!("\tli t6, {li_val}\n\tsw t6, {sw_off}({sw_base})"))
+}
+
+fn parse_li(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix("li ")?;
+    let parts = split_operands(rest);
+    (parts.len() == 2).then_some((parts[0], parts[1]))
+}
+
+fn parse_sw(line: &str) -> Option<(&str, &str, &str)> {
+    let rest = line.strip_prefix("sw ")?;
+    let parts = split_operands(rest);
+    if parts.len() == 2 {
+        let offset_base = parse_mem_operand(parts[1])?;
+        Some((parts[0], offset_base.0, offset_base.1))
+    } else {
+        None
+    }
+}
+
+fn parse_mem_operand(op: &str) -> Option<(&str, &str)> {
+    let (offset, rest) = op.split_once('(')?;
+    let base = rest.strip_suffix(')')?;
+    Some((base, offset))
 }
 
 fn normalize_addi_zero(line: &str) -> String {
@@ -197,7 +309,10 @@ pub(crate) fn emit_addi_or_li_add(
 }
 
 pub(crate) fn emit_store_reg(out: &mut Vec<String>, src: &str, base: &str, offset: i64, tmp: &str) {
-    if is_imm12(offset) {
+    if is_compressed_reg(src) && is_compressed_reg(base) && is_c_sd_offset(offset) {
+        let c_off = offset / 8;
+        out.push(format!("\tc.sd {src}, {c_off}({base})"));
+    } else if is_imm12(offset) {
         out.push(format!("\tsd {src}, {offset}({base})"));
     } else {
         out.push(format!("\tli {tmp}, {offset}"));
@@ -213,7 +328,10 @@ pub(crate) fn emit_store_word(
     offset: i64,
     tmp: &str,
 ) {
-    if is_imm12(offset) {
+    if is_compressed_reg(src) && is_compressed_reg(base) && is_c_sw_offset(offset) {
+        let c_off = offset / 4;
+        out.push(format!("\tc.sw {src}, {c_off}({base})"));
+    } else if is_imm12(offset) {
         out.push(format!("\tsw {src}, {offset}({base})"));
     } else {
         out.push(format!("\tli {tmp}, {offset}"));
@@ -223,7 +341,10 @@ pub(crate) fn emit_store_word(
 }
 
 pub(crate) fn emit_load_reg(out: &mut Vec<String>, dst: &str, base: &str, offset: i64, tmp: &str) {
-    if is_imm12(offset) {
+    if is_compressed_reg(dst) && is_compressed_reg(base) && is_c_ld_offset(offset) {
+        let c_off = offset / 8;
+        out.push(format!("\tc.ld {dst}, {c_off}({base})"));
+    } else if is_imm12(offset) {
         out.push(format!("\tld {dst}, {offset}({base})"));
     } else {
         out.push(format!("\tli {tmp}, {offset}"));
@@ -233,7 +354,10 @@ pub(crate) fn emit_load_reg(out: &mut Vec<String>, dst: &str, base: &str, offset
 }
 
 pub(crate) fn emit_load_word(out: &mut Vec<String>, dst: &str, base: &str, offset: i64, tmp: &str) {
-    if is_imm12(offset) {
+    if is_compressed_reg(dst) && is_compressed_reg(base) && is_c_lw_offset(offset) {
+        let c_off = offset / 4;
+        out.push(format!("\tc.lw {dst}, {c_off}({base})"));
+    } else if is_imm12(offset) {
         out.push(format!("\tlw {dst}, {offset}({base})"));
     } else {
         out.push(format!("\tli {tmp}, {offset}"));
@@ -249,7 +373,10 @@ pub(crate) fn emit_store_float(
     offset: i64,
     tmp: &str,
 ) {
-    if is_imm12(offset) {
+    if is_compressed_reg(base) && is_c_sw_offset(offset) {
+        let c_off = offset / 4;
+        out.push(format!("\tc.fsw {src}, {c_off}({base})"));
+    } else if is_imm12(offset) {
         out.push(format!("\tfsw {src}, {offset}({base})"));
     } else {
         out.push(format!("\tli {tmp}, {offset}"));
@@ -265,7 +392,10 @@ pub(crate) fn emit_load_float(
     offset: i64,
     tmp: &str,
 ) {
-    if is_imm12(offset) {
+    if is_compressed_reg(base) && is_c_lw_offset(offset) {
+        let c_off = offset / 4;
+        out.push(format!("\tc.flw {dst}, {c_off}({base})"));
+    } else if is_imm12(offset) {
         out.push(format!("\tflw {dst}, {offset}({base})"));
     } else {
         out.push(format!("\tli {tmp}, {offset}"));
@@ -281,7 +411,10 @@ pub(crate) fn emit_store_double(
     offset: i64,
     tmp: &str,
 ) {
-    if is_imm12(offset) {
+    if is_compressed_reg(base) && is_c_sd_offset(offset) {
+        let c_off = offset / 8;
+        out.push(format!("\tc.fsd {src}, {c_off}({base})"));
+    } else if is_imm12(offset) {
         out.push(format!("\tfsd {src}, {offset}({base})"));
     } else {
         out.push(format!("\tli {tmp}, {offset}"));
@@ -297,12 +430,44 @@ pub(crate) fn emit_load_double(
     offset: i64,
     tmp: &str,
 ) {
-    if is_imm12(offset) {
+    if is_compressed_reg(base) && is_c_ld_offset(offset) {
+        let c_off = offset / 8;
+        out.push(format!("\tc.fld {dst}, {c_off}({base})"));
+    } else if is_imm12(offset) {
         out.push(format!("\tfld {dst}, {offset}({base})"));
     } else {
         out.push(format!("\tli {tmp}, {offset}"));
         out.push(format!("\tadd {tmp}, {base}, {tmp}"));
         out.push(format!("\tfld {dst}, 0({tmp})"));
+    }
+}
+
+pub(crate) fn emit_move_reg_compressed(out: &mut Vec<String>, dst: &str, src: &str) {
+    if is_compressed_reg(dst) || is_compressed_reg(src) {
+        out.push(format!("\tc.mv {dst}, {src}"));
+    } else {
+        out.push(format!("\tmv {dst}, {src}"));
+    }
+}
+
+pub(crate) fn emit_addi_compressed(out: &mut Vec<String>, dst: &str, src: &str, imm: i32) {
+    if imm != 0 && (is_compressed_reg(dst) || is_compressed_reg(src)) && is_c_imm(imm) {
+        out.push(format!("\tc.addi {dst}, {imm}"));
+    } else if is_imm12_i64(i64::from(imm)) {
+        out.push(format!("\taddi {dst}, {src}, {imm}"));
+    } else {
+        out.push(format!("\tli t6, {imm}"));
+        out.push(format!("\tadd {dst}, {src}, t6"));
+    }
+}
+
+pub(crate) fn emit_li_compressed(out: &mut Vec<String>, dst: &str, imm: i32) {
+    if imm == 0 {
+        out.push(format!("\tc.li {dst}, 0"));
+    } else if is_compressed_reg(dst) && is_c_li_imm(imm) {
+        out.push(format!("\tc.li {dst}, {imm}"));
+    } else {
+        out.push(format!("\tli {dst}, {imm}"));
     }
 }
 
@@ -342,7 +507,9 @@ pub(crate) fn emit_adjust_sp(out: &mut Vec<String>, amount: i64) {
     if amount == 0 {
         return;
     }
-    if is_imm12(amount) {
+    if (-32..=31).contains(&amount) && amount != 0 {
+        out.push(format!("\tc.addi sp, {amount}"));
+    } else if is_imm12(amount) {
         out.push(format!("\taddi sp, sp, {amount}"));
     } else if amount < 0 {
         out.push(format!("\tli t6, {}", -amount));
@@ -419,6 +586,18 @@ mod tests {
                 "\tmv s2, s1".to_string(),
                 "\tfsgnj.s fs1, fs2, fs2".to_string()
             ]
+        );
+    }
+
+    #[test]
+    fn cleanup_removes_redundant_or_zero() {
+        let lines = vec![
+            "\tor t0, t0, zero".to_string(),
+            "\tmv t1, t2".to_string(),
+        ];
+        assert_eq!(
+            cleanup_asm_lines(lines),
+            vec!["\tmv t1, t2".to_string()]
         );
     }
 

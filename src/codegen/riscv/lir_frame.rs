@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 
 use crate::error::CompileError;
-use crate::lir::{FrameObjectId, LirBlockId, VRegId};
+use crate::lir::{FrameObjectId, LirBlockId, RematKind, VRegId};
 use crate::mir::MirType;
 
-use super::asm::align_to;
-use super::lir_regalloc::LirRegisterAssignments;
+use super::asm::{align_to};
+use super::lir_regalloc::{LirRegisterAssignments, vreg_remat_kind};
 use super::machine::PhysReg;
 
 #[derive(Debug, Clone)]
@@ -25,11 +25,17 @@ pub(crate) struct LirFunctionContext {
     pub(crate) epilogue_label: String,
     pub(crate) saved_int_offsets: Vec<(PhysReg, i64)>,
     pub(crate) saved_float_offsets: Vec<(PhysReg, i64)>,
+    pub(crate) is_leaf: bool,
+    pub(crate) uses_fp: bool,
     reg_assignments: LirRegisterAssignments,
 }
 
 impl LirFunctionContext {
-    pub(crate) fn new(function_name: &str, reg_assignments: LirRegisterAssignments) -> Self {
+    pub(crate) fn new(
+        function_name: &str,
+        reg_assignments: LirRegisterAssignments,
+        _is_leaf: bool,
+    ) -> Self {
         let mut stack_used = 16;
         let mut saved_int_offsets = Vec::new();
         for reg in reg_assignments.used_int_regs() {
@@ -51,6 +57,8 @@ impl LirFunctionContext {
             saved_int_offsets,
             saved_float_offsets,
             reg_assignments,
+            is_leaf: false,
+            uses_fp: true,
         }
     }
 
@@ -68,6 +76,14 @@ impl LirFunctionContext {
         -self.stack_used
     }
 
+    pub(crate) fn alloc_compressed(&mut self, bytes: i64, align: i64, want_compressed: bool) -> i64 {
+        if !want_compressed || !self.uses_fp {
+            return self.alloc(bytes, align);
+        }
+        let offset = self.alloc(bytes, align);
+        offset
+    }
+
     pub(crate) fn vreg_slot(&self, vreg: VRegId) -> Result<&LirSlot, CompileError> {
         self.vreg_slots
             .get(&vreg.raw())
@@ -82,5 +98,13 @@ impl LirFunctionContext {
 
     pub(crate) fn allocated_reg(&self, vreg: VRegId) -> Option<PhysReg> {
         self.reg_assignments.get(vreg)
+    }
+
+    pub(crate) fn has_remat(&self, function: &crate::lir::LirFunction, vreg: VRegId) -> Option<RematKind> {
+        vreg_remat_kind(function, vreg)
+    }
+
+    pub(crate) fn frame_register(&self) -> &str {
+        if self.uses_fp { "s0" } else { "sp" }
     }
 }

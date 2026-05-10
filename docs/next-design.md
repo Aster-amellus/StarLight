@@ -56,6 +56,10 @@ build_mir -> run_o1_passes -> lower_mir_to_lir -> LirRiscvCodegen
 - 简化空基本块和冗余跳转；
 - 对安全的整型右值进行常量折叠；
 - 简化代数恒等式、冗余 bool normalize、copy 链和重复纯表达式；
+- 补齐 MIR `bitand/bitor/bitxor` 到 LIR/RISC-V 的闭环，并在后端优先发射
+  `andi/ori/xori` 或 `li + and/or/xor`；
+- 用 `SccpLite` 传播常量布尔分支，用 `BoolCfgCanonicalize` 将纯短路值
+  CFG 收敛为线性 bool 标量表达式；
 - 识别比赛 radix sort 中纯标量 `getNumPos(num, pos)` 热点函数，并在
   MIR call terminator 处改写为带 `pos >= 8` / `pos < 0` guard 的整型
   digit extraction，避免内联后保留 `pos` 次 `/16` 循环；

@@ -4,6 +4,7 @@ use starlight_compiler::hir::{
     SymbolTable,
 };
 use starlight_compiler::mir::passes::bool_branch::BoolBranchSimplify;
+use starlight_compiler::mir::passes::bool_canonical::BoolCfgCanonicalize;
 use starlight_compiler::mir::passes::cfg::SimplifyCfg;
 use starlight_compiler::mir::passes::const_fold::ConstFold;
 use starlight_compiler::mir::passes::copy_prop::CopyProp;
@@ -16,6 +17,7 @@ use starlight_compiler::mir::passes::inst_simplify::InstSimplify;
 use starlight_compiler::mir::passes::licm::LicmLite;
 use starlight_compiler::mir::passes::load_store::LoadStoreForward;
 use starlight_compiler::mir::passes::rem_abs::AbsRem2ToBitAnd;
+use starlight_compiler::mir::passes::sccp_lite::SccpLite;
 use starlight_compiler::mir::passes::update_store::ReuseUpdateStoreAddress;
 use starlight_compiler::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirPass,
@@ -340,6 +342,63 @@ fn inst_simplify_removes_redundant_bool_ne_zero() {
 }
 
 #[test]
+fn inst_simplify_combines_boolean_xor_gate() {
+    let mut locals = Arena::new();
+    let a = push_i32_local(&mut locals, "a");
+    let b = push_i32_local(&mut locals, "b");
+    let or_value = push_temp_i32_local(&mut locals, "or_value");
+    let and_value = push_temp_i32_local(&mut locals, "and_value");
+    let not_and = push_temp_i32_local(&mut locals, "not_and");
+    let out = push_temp_i32_local(&mut locals, "out");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(or_value),
+                rvalue: binary_i32(MirBinaryOp::BitOr, copy_local(a), copy_local(b)),
+            },
+            Statement::Assign {
+                place: Place::Local(and_value),
+                rvalue: binary_i32(MirBinaryOp::BitAnd, copy_local(a), copy_local(b)),
+            },
+            Statement::Assign {
+                place: Place::Local(not_and),
+                rvalue: Rvalue::Unary {
+                    op: starlight_compiler::mir::MirUnaryOp::Not,
+                    arg: copy_local(and_value),
+                    ty: ScalarType::I32,
+                },
+            },
+            Statement::Assign {
+                place: Place::Local(out),
+                rvalue: binary_i32(
+                    MirBinaryOp::BitAnd,
+                    copy_local(or_value),
+                    copy_local(not_and),
+                ),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(out))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = InstSimplify;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 0);
+    assert_eq!(
+        block.statements[3],
+        Statement::Assign {
+            place: Place::Local(out),
+            rvalue: binary_i32(MirBinaryOp::BitXor, copy_local(a), copy_local(b)),
+        }
+    );
+}
+
+#[test]
 fn copy_prop_rewrites_copy_chain_and_clears_on_store() {
     let mut locals = Arena::new();
     let x = push_i32_local(&mut locals, "x");
@@ -391,6 +450,45 @@ fn copy_prop_rewrites_copy_chain_and_clears_on_store() {
     assert_eq!(
         block.terminator,
         Terminator::Return(Some(copy_local(second)))
+    );
+}
+
+#[test]
+fn cse_local_reuses_forward_goto_expression() {
+    let mut locals = Arena::new();
+    let a = push_i32_local(&mut locals, "a");
+    let b = push_i32_local(&mut locals, "b");
+    let first = push_temp_i32_local(&mut locals, "first");
+    let second = push_temp_i32_local(&mut locals, "second");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(first),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_local(a), copy_local(b)),
+        }],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(second),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_local(a), copy_local(b)),
+        }],
+        terminator: Terminator::Return(Some(copy_local(second))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = CseLocal;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        test_block(&program.functions[0], 1).statements[0],
+        Statement::Assign {
+            place: Place::Local(second),
+            rvalue: Rvalue::Use(copy_local(first)),
+        }
     );
 }
 
@@ -831,6 +929,110 @@ fn bool_branch_simplify_rewrites_one_zero_join_to_value() {
     assert_eq!(
         block.terminator,
         Terminator::Goto(BasicBlockId::from_raw(3))
+    );
+}
+
+#[test]
+fn bool_cfg_canonicalize_rewrites_short_circuit_or_value() {
+    let mut locals = Arena::new();
+    let lhs = push_i32_local(&mut locals, "lhs");
+    let rhs = push_i32_local(&mut locals, "rhs");
+    let rhs_bool = push_temp_i32_local(&mut locals, "rhs_bool");
+    let out = push_temp_i32_local(&mut locals, "out");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(lhs),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(rhs_bool),
+            rvalue: binary_i32(MirBinaryOp::Ne, copy_local(rhs), const_i32(0)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(rhs_bool),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(out, 1)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(4)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(out, 0)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(4)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(out))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = BoolCfgCanonicalize;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 0);
+    assert_eq!(
+        block.terminator,
+        Terminator::Goto(BasicBlockId::from_raw(4))
+    );
+    assert!(matches!(
+        block.statements.last(),
+        Some(Statement::Assign {
+            place: Place::Local(local),
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::BitOr,
+                ..
+            },
+        }) if *local == out
+    ));
+}
+
+#[test]
+fn sccp_lite_rewrites_constant_branch_discriminant() {
+    let mut locals = Arena::new();
+    let flag = push_temp_i32_local(&mut locals, "flag");
+    let out = push_i32_local(&mut locals, "out");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(flag, 1)],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(flag),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(out, 0)],
+        terminator: Terminator::Return(Some(copy_local(out))),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(out, 2)],
+        terminator: Terminator::Return(Some(copy_local(out))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = SccpLite;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        test_block(&program.functions[0], 0).terminator,
+        Terminator::SwitchBool {
+            discr: const_i32(1),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(2),
+        }
     );
 }
 
