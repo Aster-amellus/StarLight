@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use crate::error::CompileError;
 use crate::mir::passes::MirPass;
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalId, LocalKind, MirFunction, MirProgram, Operand, Place, Rvalue,
-    Statement, Terminator,
+    BasicBlock, BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram, Operand,
+    Place, Rvalue, Statement, Terminator,
 };
 
 pub struct CseLocal;
@@ -133,8 +133,17 @@ fn block_index(function: &MirFunction, block_id: BasicBlockId) -> Result<usize, 
 
 fn pure_rvalue_key(rvalue: &Rvalue) -> Option<String> {
     match rvalue {
-        Rvalue::Unary { .. } | Rvalue::Binary { .. } | Rvalue::Cast { .. } => {
-            Some(format!("{rvalue:?}"))
+        Rvalue::Unary { op, arg, ty } => Some(format!("unary:{op:?}:{ty:?}:{}", operand_key(arg))),
+        Rvalue::Binary { op, lhs, rhs, ty } => {
+            let mut lhs = operand_key(lhs);
+            let mut rhs = operand_key(rhs);
+            if is_commutative(*op) && rhs < lhs {
+                std::mem::swap(&mut lhs, &mut rhs);
+            }
+            Some(format!("binary:{op:?}:{ty:?}:{lhs}:{rhs}"))
+        }
+        Rvalue::Cast { arg, from, to } => {
+            Some(format!("cast:{from:?}:{to:?}:{}", operand_key(arg)))
         }
         Rvalue::Use(Operand::Const(_)) | Rvalue::AddressOf(_) => Some(format!("{rvalue:?}")),
         Rvalue::Use(Operand::Copy(place)) if matches!(place.as_ref(), Place::Local(_)) => {
@@ -142,6 +151,23 @@ fn pure_rvalue_key(rvalue: &Rvalue) -> Option<String> {
         }
         Rvalue::Use(_) | Rvalue::Load(_) => None,
     }
+}
+
+fn is_commutative(op: MirBinaryOp) -> bool {
+    matches!(
+        op,
+        MirBinaryOp::Eq
+            | MirBinaryOp::Ne
+            | MirBinaryOp::Add
+            | MirBinaryOp::Mul
+            | MirBinaryOp::BitAnd
+            | MirBinaryOp::BitOr
+            | MirBinaryOp::BitXor
+    )
+}
+
+fn operand_key(operand: &Operand) -> String {
+    format!("{operand:?}")
 }
 
 fn kill_place_write(place: &Place, exprs: &mut BTreeMap<String, CachedExpr>) {

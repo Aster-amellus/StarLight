@@ -620,7 +620,10 @@ RISC-V backend: target-specific peephole and ABI lowering
 - `SimplifyCfg`：删不可达块，折叠空块和多余 goto；
 - `ConstFold`：折叠整数常量的一元、二元、比较和安全 cast；
 - `InstSimplify` / `CopyProp` / `CseLocal`：清理代数恒等式、冗余 bool
-  normalize、copy 链和重复纯表达式；
+  normalize、copy 链和重复纯表达式；`CseLocal` 会对交换律安全的纯二元
+  表达式做 key 归一，以复用 `a ^ b` / `b ^ a` 这类同块计算；
+- `SccpLite`：在 CFG 上传播局部常量，能把常量 `SwitchBool` 直接改写为
+  `Goto`，再交给 `SimplifyCfg` 删除不可达边；
 - `DigitExtract`：在 `-O1` 中识别比赛 radix sort 的纯标量
   `getNumPos(num, pos)`，把 call terminator 改写成 MIR 内部
   `mul/shr/bitand/shl/sub` 序列，并为 `pos >= 8` 和 `pos < 0` 保留
@@ -630,11 +633,16 @@ RISC-V backend: target-specific peephole and ABI lowering
   temp 表达式；
 - `BoolBranchSimplify`：把唯一前驱的 `if cond { x = 1 } else { x = 0 }`
   形态收敛为局部 bool 值赋值；
+- `BoolCfgCanonicalize`：把短路值表达式生成的固定 `&&` / `||` CFG 形态
+  收敛为 `bitand` / `bitor` 标量 MIR，再交给后续 pass 清掉空块；
+- `BitPackSimplify`：保守识别低位打包片段，把 `x * 2 + bit` 收敛为
+  `(x << 1) | bit`，并只在操作数已证明非负时把 `/ 2` 改为算术右移；
 - `FunctionDce`：从 `main` 出发保留仍可达的用户函数，删除被内联或
   `DigitExtract` 特化后不再被调用的小函数，降低汇编体积；
 - `DeadTempElim`：删除无 use、无副作用的 temp 赋值；
-- backend peephole：删除 `mv x, x`、跳到下一条 label 的 `j`、显然冗余的
-  `addi x, x, 0`；
+- LIR cleanup / backend peephole：O1 LIR lowering 后会做块内 vreg copy
+  propagation 和 dead vreg 赋值删除；最终汇编 cleanup 继续删除 `mv x, x`、
+  跳到下一条 label 的 `j`、显然冗余的 `addi x, x, 0`；
 - backend lowering：数组 index 常见路径不再用 `sp` 临时保存 base，2 的幂
   stride 使用 shift；power-of-two signed div/rem 的大 mask 使用合法
   `li + and`，避免非法 `andi`；store-through-address 使用 scratch register

@@ -47,10 +47,16 @@ Address-taken analysis is conservative and only promotes locals when every use i
 still value-like. This matches the current RISC-V register allocator's safety
 boundary.
 
-## Near-Term LIR Passes
+## LIR Cleanup
 
-The first LIR cleanup passes should move existing backend peepholes out of
-`emit.rs`:
+Optimized builds now run a small LIR cleanup pass after MIR-to-LIR lowering and
+before register allocation:
+
+- block-local vreg copy propagation;
+- removal of vreg assignments that become unused and whose rvalue has no memory
+  read or other side effect.
+
+The remaining backend peepholes still live at assembly cleanup time:
 
 - delete redundant `mv`/float moves;
 - combine small immediates into `addiw`;
@@ -62,5 +68,5 @@ The first LIR cleanup passes should move existing backend peepholes out of
 
 LIR liveness and linear scan already operate over LIR vregs. The remaining
 backend work is to split explicit spill rewrite, frame layout finalization, and
-late peephole into independent LIR passes instead of keeping them inside the
-assembly emitter.
+more late peepholes into independent LIR passes instead of keeping them inside
+the assembly emitter.

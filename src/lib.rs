@@ -72,7 +72,11 @@ pub fn build_lir(source: &str, options: CompileOptions) -> Result<lir::LirProgra
     if options.optimize {
         mir::run_o1_passes(&mut program)?;
     }
-    lir::lower_mir_to_lir(&program)
+    let mut program = lir::lower_mir_to_lir(&program)?;
+    if options.optimize {
+        lir::run_lir_cleanup(&mut program)?;
+    }
+    Ok(program)
 }
 
 pub fn compile_to_lir_dump(source: &str, options: CompileOptions) -> Result<String, CompileError> {

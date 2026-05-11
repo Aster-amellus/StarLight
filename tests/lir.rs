@@ -1,3 +1,12 @@
+use starlight_compiler::collection::Arena;
+use starlight_compiler::hir::{
+    ConstValue, FunctionSig, HirType, ScalarType, SymbolId, SymbolTable,
+};
+use starlight_compiler::lir::{
+    LirBlock, LirFunction, LirOperand, LirPlace, LirProgram, LirRvalue, LirStatement,
+    LirTerminator, VRegDecl, run_lir_cleanup,
+};
+use starlight_compiler::mir::{BasicBlockId, LocalKind, MirBinaryOp, MirType};
 use starlight_compiler::{CompileOptions, build_lir, compile_to_lir_dump};
 
 fn lir_dump(source: &str) -> String {
@@ -37,6 +46,73 @@ fn lowers_scalars_to_vregs_and_arrays_to_frame_objects() {
 }
 
 #[test]
+fn lir_cleanup_propagates_block_local_vreg_copies_and_removes_dead_copy() {
+    let mut vregs = Arena::new();
+    let a = vregs.push(vreg("a"));
+    let b = vregs.push(vreg("b"));
+    let c = vregs.push(vreg("c"));
+    let mut blocks = Arena::new();
+    blocks.push(LirBlock {
+        source: BasicBlockId::from_raw(0),
+        statements: vec![
+            LirStatement::Assign {
+                place: LirPlace::VReg(b),
+                rvalue: LirRvalue::Use(copy_vreg(a)),
+            },
+            LirStatement::Assign {
+                place: LirPlace::VReg(c),
+                rvalue: LirRvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs: copy_vreg(b),
+                    rhs: LirOperand::Const(ConstValue::I32(1)),
+                    ty: ScalarType::I32,
+                },
+            },
+        ],
+        terminator: LirTerminator::Return(Some(copy_vreg(c))),
+    });
+    let mut program = LirProgram {
+        symbols: SymbolTable::new(),
+        globals: Vec::new(),
+        functions: vec![LirFunction {
+            symbol: SymbolId::from_raw(0),
+            sig: FunctionSig {
+                ret: HirType::I32,
+                params: Vec::new(),
+            },
+            vregs,
+            frame_objects: Arena::new(),
+            blocks,
+            entry: starlight_compiler::lir::LirBlockId::from_raw(0),
+        }],
+    };
+
+    if let Err(err) = run_lir_cleanup(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = program.functions[0]
+        .blocks
+        .get(starlight_compiler::lir::LirBlockId::from_raw(0));
+    let Some(block) = block else {
+        panic!("missing block");
+    };
+    assert_eq!(block.statements.len(), 1);
+    assert_eq!(
+        block.statements[0],
+        LirStatement::Assign {
+            place: LirPlace::VReg(c),
+            rvalue: LirRvalue::Binary {
+                op: MirBinaryOp::Add,
+                lhs: copy_vreg(a),
+                rhs: LirOperand::Const(ConstValue::I32(1)),
+                ty: ScalarType::I32,
+            },
+        }
+    );
+}
+
+#[test]
 fn builds_lir_for_all_functional_cases() {
     let handle = match std::thread::Builder::new()
         .name("lir-functional-cases".to_string())
@@ -50,6 +126,19 @@ fn builds_lir_for_all_functional_cases() {
         Ok(()) => {}
         Err(_) => panic!("LIR functional test thread panicked"),
     }
+}
+
+fn vreg(name: &str) -> VRegDecl {
+    VRegDecl {
+        name: Some(name.to_string()),
+        ty: MirType::I32,
+        kind: LocalKind::Temp,
+        source: None,
+    }
+}
+
+fn copy_vreg(vreg: starlight_compiler::lir::VRegId) -> LirOperand {
+    LirOperand::Copy(Box::new(LirPlace::VReg(vreg)))
 }
 
 fn builds_lir_for_all_functional_cases_inner() {

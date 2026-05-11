@@ -205,6 +205,19 @@ fn rewrite_terminator(
         Terminator::Goto(_) | Terminator::Unreachable => Ok(()),
         Terminator::SwitchBool { discr, .. } => {
             rewrite_operand(discr, state);
+            if let Terminator::SwitchBool {
+                discr: Operand::Const(value),
+                false_target,
+                true_target,
+            } = terminator
+            {
+                let target = if value.is_true() {
+                    *true_target
+                } else {
+                    *false_target
+                };
+                *terminator = Terminator::Goto(target);
+            }
             Ok(())
         }
         Terminator::Call {

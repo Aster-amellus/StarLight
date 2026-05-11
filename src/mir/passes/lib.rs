@@ -1,3 +1,4 @@
+pub mod bit_pack;
 pub mod bool_branch;
 pub mod bool_canonical;
 pub mod cfg;
@@ -87,6 +88,9 @@ pub fn run_o1_passes(program: &mut MirProgram) -> Result<(), CompileError> {
 
     let mut rem_abs = rem_abs::AbsRem2ToBitAnd;
     rem_abs.run(program)?;
+
+    let mut bit_pack = bit_pack::BitPackSimplify;
+    bit_pack.run(program)?;
 
     let mut bool_canonical = bool_canonical::BoolCfgCanonicalize;
     bool_canonical.run(program)?;
