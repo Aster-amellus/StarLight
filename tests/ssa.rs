@@ -1,7 +1,14 @@
-use starlight_compiler::{build_ssa, compile_to_ssa_dump};
+use starlight_compiler::{CompileOptions, build_ssa, compile_to_ssa_dump_with_options};
 
 fn ssa_dump(source: &str) -> String {
-    match compile_to_ssa_dump(source) {
+    match compile_to_ssa_dump_with_options(source, CompileOptions::default()) {
+        Ok(dump) => dump,
+        Err(err) => panic!("{err}"),
+    }
+}
+
+fn optimized_ssa_dump(source: &str) -> String {
+    match compile_to_ssa_dump_with_options(source, CompileOptions { optimize: true }) {
         Ok(dump) => dump,
         Err(err) => panic!("{err}"),
     }
@@ -47,6 +54,42 @@ fn keeps_arrays_as_places_and_promotes_scalar_index() {
     );
     assert!(dump.contains("zero_init.i32 %"));
     assert!(dump.contains("[$"));
+}
+
+#[test]
+fn optimized_ssa_eliminates_trivial_phi_and_folds_return() {
+    let dump = optimized_ssa_dump(
+        r#"
+        int main() {
+            int x = 0;
+            if (getint()) {
+                x = 7;
+            } else {
+                x = 7;
+            }
+            return x;
+        }
+        "#,
+    );
+    assert!(!dump.contains(" = phi "));
+    assert!(dump.contains("return i32:7"));
+}
+
+#[test]
+fn optimized_ssa_reuses_repeated_scalar_expression() {
+    let dump = optimized_ssa_dump(
+        r#"
+        int main() {
+            int a = getint();
+            int b = getint();
+            int x = a + b;
+            int y = b + a;
+            return x + y;
+        }
+        "#,
+    );
+    let add_count = dump.matches("add.i32").count();
+    assert_eq!(add_count, 2);
 }
 
 #[test]

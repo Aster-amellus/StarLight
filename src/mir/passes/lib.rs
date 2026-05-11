@@ -5,6 +5,7 @@ pub mod cfg;
 pub mod const_fold;
 pub mod copy_prop;
 pub mod cse_local;
+pub mod dead_store;
 pub mod dead_temp;
 pub mod defer_zero_init;
 pub mod digit_extract;
@@ -76,6 +77,9 @@ pub fn run_o1_passes(program: &mut MirProgram) -> Result<(), CompileError> {
 
     let mut update_store = update_store::ReuseUpdateStoreAddress;
     update_store.run(program)?;
+
+    let mut dead_store = dead_store::DeadStoreElim;
+    dead_store.run(program)?;
 
     let mut licm = licm::LicmLite;
     licm.run(program)?;

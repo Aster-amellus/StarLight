@@ -629,6 +629,8 @@ RISC-V backend: target-specific peephole and ABI lowering
   `mul/shr/bitand/shl/sub` 序列，并为 `pos >= 8` 和 `pos < 0` 保留
   原始边界语义，避免小函数内联后仍执行 `pos` 次 `/16` 循环；
 - `LoadStoreForward`：在单个 basic block 内转发完全相同 place 的安全重复 load；
+- `DeadStoreElim`：在单个 basic block 内做 exact-alias DSE，只删除
+  非 address-taken scalar local、global 或常量下标对象上被覆盖且中间无读的写；
 - `LicmLite`：对有唯一 preheader 的 natural loop，保守提升 loop-invariant
   temp 表达式；
 - `BoolBranchSimplify`：把唯一前驱的 `if cond { x = 1 } else { x = 0 }`
@@ -651,7 +653,8 @@ RISC-V backend: target-specific peephole and ABI lowering
 这一阶段参考了 `~/goat_compiler_2025` 的 RV backend pipeline，但只迁移当前
 非 SSA emitter 能安全承载的规则：小立即数 `addiw` 合并、简单常量乘法
 strength reduction、useless move/fallthrough jump cleanup。goat 的 `Mem2Reg`、
-`GVN`、`Alias`、`DSE`、`LICM`、`SCEV` 仍应等 LIR/SSA 和分析基础补齐后再做。
+`GVN`、`Alias`、`DSE`、`LICM`、`SCEV` 仍应等 LIR/SSA 和分析基础补齐后再做；
+当前只落地了 SSA dump 上的标量 cleanup 和 MIR 中单块 exact-alias DSE。
 `DigitExtract` 是一个有明确边界的比赛热点 idiom pass：只对名字和签名匹配、
 且函数体是小型纯标量 div/rem 逻辑的 `getNumPos` 生效，不作为通用 C
 语义的函数等价替换。
@@ -661,12 +664,14 @@ strength reduction、useless move/fallthrough jump cleanup。goat 的 `Mem2Reg`�
 - `mem2reg-lite`：已落地为后端 v1 线性扫描 scalar register allocation；
 - `LoopInvariantCodeMotion-lite`：只提升无 call/store 影响的简单循环不变量；
 - `StrengthReduction`：数组 stride 乘法、乘以 2 的幂改 shift；
-- conservative alias analysis：先只证明不同 local/global object 不 alias，所有 pointer param 保守 alias。
+- conservative alias analysis：当前 `DeadStoreElim` 只证明不同 local/global
+  object 以及常量下标对象的 exact non-alias，所有 pointer param 和动态下标保守 alias。
 - `src/mir/analysis/lib.rs` 已提供 CFG predecessor/successor、dominator、
   dominance frontier、natural loop 和 `SsaLitePlan`。LIR lowering 现在用
   `SsaLitePlan` 决定 scalar local 进入 vreg 还是 frame object。
-- `src/ssa/` 已提供显式 scalar SSA dump，包含 phi placement 和
-  dominator-tree rename；它还没有作为默认 LIR lowering 输入。
+- `src/ssa/` 已提供显式 scalar SSA dump，包含 phi placement、
+  dominator-tree rename，以及 `--emit-ssa -O1` 下的 trivial phi、copy、
+  constant 和块内 GVN cleanup；它还没有作为默认 LIR lowering 输入。
 
 下一阶段不要直接跳到图染色寄存器分配、MemorySSA 或复杂 AA。当前 v1
 分配器和新 SSA 边界应先用 functional 和 GCC baseline benchmark 闭环稳定，

@@ -58,12 +58,33 @@ pub fn compile_to_mir_dump(source: &str) -> Result<String, CompileError> {
 }
 
 pub fn build_ssa(source: &str) -> Result<ssa::SsaProgram, CompileError> {
-    let program = build_mir(source)?;
-    ssa::build_ssa(&program)
+    build_ssa_with_options(source, CompileOptions::default())
+}
+
+pub fn build_ssa_with_options(
+    source: &str,
+    options: CompileOptions,
+) -> Result<ssa::SsaProgram, CompileError> {
+    let mut program = build_mir(source)?;
+    if options.optimize {
+        mir::run_o1_passes(&mut program)?;
+    }
+    let mut program = ssa::build_ssa(&program)?;
+    if options.optimize {
+        ssa::optimize_ssa(&mut program);
+    }
+    Ok(program)
 }
 
 pub fn compile_to_ssa_dump(source: &str) -> Result<String, CompileError> {
-    let program = build_ssa(source)?;
+    compile_to_ssa_dump_with_options(source, CompileOptions::default())
+}
+
+pub fn compile_to_ssa_dump_with_options(
+    source: &str,
+    options: CompileOptions,
+) -> Result<String, CompileError> {
+    let program = build_ssa_with_options(source, options)?;
     Ok(ssa::dump_ssa(&program))
 }
 

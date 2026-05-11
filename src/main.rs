@@ -5,7 +5,7 @@ use std::thread;
 
 use starlight_compiler::{
     CompileOptions, compile_to_asm, compile_to_asm_via_mir, compile_to_hir_dump,
-    compile_to_lir_dump, compile_to_mir_dump, compile_to_ssa_dump,
+    compile_to_lir_dump, compile_to_mir_dump, compile_to_ssa_dump_with_options,
 };
 
 #[derive(Debug)]
@@ -68,7 +68,12 @@ fn run() -> Result<(), String> {
             },
         ),
         OutputMode::Mir => compile_to_mir_dump(&source),
-        OutputMode::Ssa => compile_to_ssa_dump(&source),
+        OutputMode::Ssa => compile_to_ssa_dump_with_options(
+            &source,
+            CompileOptions {
+                optimize: cli.optimize,
+            },
+        ),
         OutputMode::MirAssembly => compile_to_asm_via_mir(
             &source,
             CompileOptions {

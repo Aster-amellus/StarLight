@@ -9,6 +9,7 @@ use starlight_compiler::mir::passes::cfg::SimplifyCfg;
 use starlight_compiler::mir::passes::const_fold::ConstFold;
 use starlight_compiler::mir::passes::copy_prop::CopyProp;
 use starlight_compiler::mir::passes::cse_local::CseLocal;
+use starlight_compiler::mir::passes::dead_store::DeadStoreElim;
 use starlight_compiler::mir::passes::dead_temp::DeadTempElim;
 use starlight_compiler::mir::passes::defer_zero_init::DeferZeroInit;
 use starlight_compiler::mir::passes::digit_extract::DigitExtract;
@@ -762,6 +763,84 @@ fn load_store_forward_reuses_repeated_index_load() {
 }
 
 #[test]
+fn dead_store_elim_removes_overwritten_scalar_and_const_index_writes() {
+    let mut locals = Arena::new();
+    let x = push_i32_local(&mut locals, "x");
+    let arr = locals.push(LocalDecl {
+        name: Some("arr".to_string()),
+        ty: MirType::I32,
+        object: Some(starlight_compiler::mir::MirObjectType {
+            element: ScalarType::I32,
+            dims: vec![2],
+        }),
+        kind: LocalKind::Source,
+    });
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            assign_i32(x, 1),
+            assign_i32(x, 2),
+            Statement::Assign {
+                place: const_index_local_place(arr, 0),
+                rvalue: Rvalue::Use(const_i32(3)),
+            },
+            Statement::Assign {
+                place: const_index_local_place(arr, 0),
+                rvalue: Rvalue::Use(const_i32(4)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(x))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = DeadStoreElim;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 0);
+    assert_eq!(block.statements.len(), 2);
+    assert_eq!(block.statements[0], assign_i32(x, 2));
+    assert_eq!(
+        block.statements[1],
+        Statement::Assign {
+            place: const_index_local_place(arr, 0),
+            rvalue: Rvalue::Use(const_i32(4)),
+        }
+    );
+}
+
+#[test]
+fn dead_store_elim_keeps_write_read_before_overwrite() {
+    let mut locals = Arena::new();
+    let x = push_i32_local(&mut locals, "x");
+    let y = push_i32_local(&mut locals, "y");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            assign_i32(x, 1),
+            Statement::Assign {
+                place: Place::Local(y),
+                rvalue: Rvalue::Use(copy_local(x)),
+            },
+            assign_i32(x, 2),
+        ],
+        terminator: Terminator::Return(Some(copy_local(y))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = DeadStoreElim;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 0);
+    assert_eq!(block.statements.len(), 3);
+}
+
+#[test]
 fn reuse_update_store_address_introduces_address_temp() {
     let mut locals = Arena::new();
     let index = push_i32_local(&mut locals, "i");
@@ -1492,6 +1571,15 @@ fn indexed_global_place(index: LocalId) -> Place {
     Place::Index {
         base: Box::new(Place::Global(SymbolId::from_raw(1))),
         index: copy_local(index),
+        stride: 1,
+        element: ScalarType::I32,
+    }
+}
+
+fn const_index_local_place(base: LocalId, index: i32) -> Place {
+    Place::Index {
+        base: Box::new(Place::Local(base)),
+        index: const_i32(index),
         stride: 1,
         element: ScalarType::I32,
     }

@@ -80,18 +80,22 @@ Uninitialized paths should use SysY's existing zero-initialization convention fo
 locals. This matches the current goat `Mem2Reg` fallback behavior and keeps
 functional tests deterministic.
 
-The explicit out-of-SSA lowering is not implemented yet. It will insert parallel
-copies on predecessor edges and then feed LIR. If an edge is critical, split it
-before inserting copies.
+Optimized SSA dumps are available with `--emit-ssa -O1`. This path first runs
+the normal MIR O1 pipeline, then builds SSA and applies scalar SSA cleanup. It is
+still an architecture/inspection path, not the production `-S` lowering input.
 
 ## First Optimization Passes
 
-Implement only these after SSA construction is tested:
+The implemented SSA cleanup pass performs:
 
 - trivial phi elimination;
 - SSA copy propagation;
 - sparse constant propagation for integer/floating constants;
-- dominator-based local GVN for pure unary/binary/cast expressions.
+- block-local GVN for pure unary/binary/cast expressions.
 
-Do not implement MemorySSA, full alias analysis, LICM, SCEV, or graph-coloring
-register allocation in the first SSA milestone.
+The explicit out-of-SSA lowering is still the next production-codegen step. It
+should insert parallel copies on predecessor edges and split critical edges
+before feeding LIR.
+
+Do not add full MemorySSA, LICM, SCEV, or graph-coloring register allocation to
+the SSA dump path itself; those belong in the MIR/LIR production pipeline.

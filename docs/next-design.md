@@ -95,8 +95,10 @@ live-in/live-out，不再是简单文本区间，因此能正确处理 loop back
 - 当前 StarLight 还额外补了 MIR 内部整型 `bitand/shl/shr`，供 digit
   extraction 和后续 strength reduction 复用；它们不是 SysY 前端公开语法。
 
-goat 的 `Mem2Reg`、`GVN`、`Alias`、`DSE`、`LICM`、`SCEV` 依赖 SSA、别名分析和
-循环规范形态，不能直接搬到当前 MIR。后续应先补 LIR/SSA 边界，再逐步复刻这些 pass。
+goat 的 `Mem2Reg`、全局 `GVN`、完整 `Alias`、`LICM`、`SCEV` 依赖 SSA、
+别名分析和循环规范形态，不能直接搬到当前 MIR。当前 StarLight 已经补上
+`--emit-ssa -O1` 的标量 SSA cleanup，以及 MIR 单块 exact-alias DSE；
+后续再逐步复刻更完整的 pass。
 
 后续后端仍应继续拆分为更独立的 LIR 流水线：
 
