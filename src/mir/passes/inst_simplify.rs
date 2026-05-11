@@ -178,6 +178,28 @@ fn simplify_i32_binary(
                 None
             }
         }
+        MirBinaryOp::And => {
+            if is_i32_const(rhs, 0) || is_i32_const(lhs, 0) {
+                Some(Rvalue::Use(Operand::Const(ConstValue::I32(0))))
+            } else if is_i32_const(rhs, 1) {
+                Some(bool_norm_rvalue(lhs, bool_locals))
+            } else if is_i32_const(lhs, 1) {
+                Some(bool_norm_rvalue(rhs, bool_locals))
+            } else {
+                None
+            }
+        }
+        MirBinaryOp::Or => {
+            if is_i32_const(rhs, 1) || is_i32_const(lhs, 1) {
+                Some(Rvalue::Use(Operand::Const(ConstValue::I32(1))))
+            } else if is_i32_const(rhs, 0) {
+                Some(bool_norm_rvalue(lhs, bool_locals))
+            } else if is_i32_const(lhs, 0) {
+                Some(bool_norm_rvalue(rhs, bool_locals))
+            } else {
+                None
+            }
+        }
         MirBinaryOp::BitAnd => {
             if is_i32_const(rhs, 0) || is_i32_const(lhs, 0) {
                 Some(Rvalue::Use(Operand::Const(ConstValue::I32(0))))
@@ -198,6 +220,10 @@ fn simplify_i32_binary(
                 Some(Rvalue::Use(lhs.clone()))
             } else if is_i32_const(lhs, 0) {
                 Some(Rvalue::Use(rhs.clone()))
+            } else if (is_i32_const(rhs, 1) && operand_is_bool(lhs, bool_locals))
+                || (is_i32_const(lhs, 1) && operand_is_bool(rhs, bool_locals))
+            {
+                Some(Rvalue::Use(Operand::Const(ConstValue::I32(1))))
             } else if lhs == rhs {
                 Some(Rvalue::Use(lhs.clone()))
             } else {
@@ -240,12 +266,22 @@ fn simplify_i32_binary(
                 None
             }
         }
-        MirBinaryOp::Or
-        | MirBinaryOp::And
-        | MirBinaryOp::Lt
-        | MirBinaryOp::Le
-        | MirBinaryOp::Gt
-        | MirBinaryOp::Ge => None,
+        MirBinaryOp::Lt | MirBinaryOp::Le | MirBinaryOp::Gt | MirBinaryOp::Ge => None,
+    }
+}
+
+fn bool_norm_rvalue(operand: &Operand, bool_locals: &HashSet<LocalId>) -> Rvalue {
+    if let Some(value) = operand_const(operand) {
+        return Rvalue::Use(Operand::Const(ConstValue::I32(i32::from(value.is_true()))));
+    }
+    if operand_is_bool(operand, bool_locals) {
+        return Rvalue::Use(operand.clone());
+    }
+    Rvalue::Binary {
+        op: MirBinaryOp::Ne,
+        lhs: operand.clone(),
+        rhs: Operand::Const(ConstValue::I32(0)),
+        ty: ScalarType::I32,
     }
 }
 

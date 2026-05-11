@@ -5,6 +5,7 @@ use starlight_compiler::hir::{
 };
 use starlight_compiler::mir::passes::bit_pack::BitPackSimplify;
 use starlight_compiler::mir::passes::bool_branch::BoolBranchSimplify;
+use starlight_compiler::mir::passes::bool_canonical::BoolCfgCanonicalize;
 use starlight_compiler::mir::passes::cfg::SimplifyCfg;
 use starlight_compiler::mir::passes::const_fold::ConstFold;
 use starlight_compiler::mir::passes::copy_prop::CopyProp;
@@ -301,6 +302,74 @@ fn inst_simplify_rewrites_basic_i32_identities() {
     );
     assert_eq!(block.statements[1], assign_i32(mul, 0));
     assert_eq!(block.statements[2], assign_i32(eq, 1));
+}
+
+#[test]
+fn inst_simplify_rewrites_logical_and_or_constant_gates() {
+    let mut locals = Arena::new();
+    let x = push_i32_local(&mut locals, "x");
+    let cmp = push_temp_i32_local(&mut locals, "cmp");
+    let and_zero = push_temp_i32_local(&mut locals, "and_zero");
+    let or_one = push_temp_i32_local(&mut locals, "or_one");
+    let or_zero = push_temp_i32_local(&mut locals, "or_zero");
+    let and_one = push_temp_i32_local(&mut locals, "and_one");
+    let bit_or_one = push_temp_i32_local(&mut locals, "bit_or_one");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(cmp),
+                rvalue: binary_i32(MirBinaryOp::Ne, copy_local(x), const_i32(0)),
+            },
+            Statement::Assign {
+                place: Place::Local(and_zero),
+                rvalue: binary_i32(MirBinaryOp::And, copy_local(x), const_i32(0)),
+            },
+            Statement::Assign {
+                place: Place::Local(or_one),
+                rvalue: binary_i32(MirBinaryOp::Or, copy_local(x), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(or_zero),
+                rvalue: binary_i32(MirBinaryOp::Or, copy_local(x), const_i32(0)),
+            },
+            Statement::Assign {
+                place: Place::Local(and_one),
+                rvalue: binary_i32(MirBinaryOp::And, copy_local(cmp), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(bit_or_one),
+                rvalue: binary_i32(MirBinaryOp::BitOr, copy_local(cmp), const_i32(1)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(or_zero))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = InstSimplify;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 0);
+    assert_eq!(block.statements[1], assign_i32(and_zero, 0));
+    assert_eq!(block.statements[2], assign_i32(or_one, 1));
+    assert_eq!(
+        block.statements[3],
+        Statement::Assign {
+            place: Place::Local(or_zero),
+            rvalue: binary_i32(MirBinaryOp::Ne, copy_local(x), const_i32(0)),
+        }
+    );
+    assert_eq!(
+        block.statements[4],
+        Statement::Assign {
+            place: Place::Local(and_one),
+            rvalue: Rvalue::Use(copy_local(cmp)),
+        }
+    );
+    assert_eq!(block.statements[5], assign_i32(bit_or_one, 1));
 }
 
 #[test]
@@ -1001,6 +1070,193 @@ fn bool_branch_output_is_simplified_after_o1() {
 }
 
 #[test]
+fn bool_cfg_canonicalize_rewrites_or_value_cfg_to_bitor() {
+    let mut locals = Arena::new();
+    let lhs = push_i32_local(&mut locals, "lhs");
+    let rhs = push_i32_local(&mut locals, "rhs");
+    let out = push_temp_i32_local(&mut locals, "out");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(lhs),
+            false_target: BasicBlockId::from_raw(4),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(out, 1)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(out, 0)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(out))),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(rhs),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = BoolCfgCanonicalize;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 0);
+    assert_eq!(
+        block.terminator,
+        Terminator::Goto(BasicBlockId::from_raw(3))
+    );
+    assert_eq!(block.statements.len(), 3);
+    assert_bool_norm(&block.statements[0], lhs);
+    assert_bool_norm(&block.statements[1], rhs);
+    let (lhs_norm, rhs_norm) = match (&block.statements[0], &block.statements[1]) {
+        (
+            Statement::Assign {
+                place: Place::Local(lhs_norm),
+                ..
+            },
+            Statement::Assign {
+                place: Place::Local(rhs_norm),
+                ..
+            },
+        ) => (*lhs_norm, *rhs_norm),
+        _ => panic!("expected bool normalization assignments"),
+    };
+    assert_binary_assign(
+        &block.statements[2],
+        out,
+        MirBinaryOp::BitOr,
+        copy_local(lhs_norm),
+        copy_local(rhs_norm),
+    );
+}
+
+#[test]
+fn bool_cfg_canonicalize_rewrites_and_value_cfg_to_bitand() {
+    let mut locals = Arena::new();
+    let lhs = push_i32_local(&mut locals, "lhs");
+    let rhs = push_i32_local(&mut locals, "rhs");
+    let out = push_temp_i32_local(&mut locals, "out");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(lhs),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(4),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(out, 1)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(out, 0)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(out))),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(rhs),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = BoolCfgCanonicalize;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 0);
+    assert_eq!(
+        block.terminator,
+        Terminator::Goto(BasicBlockId::from_raw(3))
+    );
+    assert_eq!(block.statements.len(), 3);
+    assert!(matches!(
+        block.statements[2],
+        Statement::Assign {
+            place: Place::Local(local),
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::BitAnd,
+                ..
+            },
+        } if local == out
+    ));
+}
+
+#[test]
+fn bool_cfg_canonicalize_rejects_shared_false_arm() {
+    let mut locals = Arena::new();
+    let lhs = push_i32_local(&mut locals, "lhs");
+    let rhs = push_i32_local(&mut locals, "rhs");
+    let out = push_temp_i32_local(&mut locals, "out");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(lhs),
+            false_target: BasicBlockId::from_raw(4),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(out, 1)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(out, 0)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(out))),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(rhs),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = BoolCfgCanonicalize;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert!(matches!(
+        test_block(&program.functions[0], 0).terminator,
+        Terminator::SwitchBool { .. }
+    ));
+}
+
+#[test]
 fn abs_rem2_to_bitand_removes_negative_remainder_arm() {
     let mut locals = Arena::new();
     let input = push_i32_local(&mut locals, "input");
@@ -1553,6 +1809,36 @@ fn binary_i32(op: MirBinaryOp, lhs: Operand, rhs: Operand) -> Rvalue {
         rhs,
         ty: ScalarType::I32,
     }
+}
+
+fn assert_bool_norm(statement: &Statement, local: LocalId) {
+    let Statement::Assign {
+        place: Place::Local(_),
+        rvalue: Rvalue::Binary { op, lhs, rhs, ty },
+    } = statement
+    else {
+        panic!("expected bool normalization assignment");
+    };
+    assert_eq!(*op, MirBinaryOp::Ne);
+    assert_eq!(lhs, &copy_local(local));
+    assert_eq!(rhs, &const_i32(0));
+    assert_eq!(*ty, ScalarType::I32);
+}
+
+fn assert_binary_assign(
+    statement: &Statement,
+    local: LocalId,
+    op: MirBinaryOp,
+    lhs: Operand,
+    rhs: Operand,
+) {
+    assert_eq!(
+        statement,
+        &Statement::Assign {
+            place: Place::Local(local),
+            rvalue: binary_i32(op, lhs, rhs),
+        }
+    );
 }
 
 fn const_i32(value: i32) -> Operand {

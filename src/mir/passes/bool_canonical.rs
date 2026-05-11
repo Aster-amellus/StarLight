@@ -126,7 +126,7 @@ fn match_or_shape(
     let Some((rhs_discr, false_block, rhs_true_block)) = switch_bool(function, rhs_block)? else {
         return Ok(None);
     };
-    if rhs_true_block != true_block {
+    if rhs_true_block != true_block || !has_pred_count(function, false_block, pred_count, 1)? {
         return Ok(None);
     }
     let Some(true_arm) = bool_assign_arm(function, true_block, 1)? else {
@@ -165,7 +165,7 @@ fn match_and_shape(
     let Some((rhs_discr, rhs_false_block, true_block)) = switch_bool(function, rhs_block)? else {
         return Ok(None);
     };
-    if rhs_false_block != false_block {
+    if rhs_false_block != false_block || !has_pred_count(function, true_block, pred_count, 1)? {
         return Ok(None);
     }
     let Some(false_arm) = bool_assign_arm(function, false_block, 0)? else {
