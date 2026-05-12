@@ -64,6 +64,7 @@ fn trivial_phi_value(phi: &SsaPhi) -> Option<SsaValueId> {
 fn simplify_statements(function: &mut SsaFunction) -> bool {
     let mut changed = false;
     let mut replacements = BTreeMap::<u32, SsaOperand>::new();
+    let phi_incomings = phi_incoming_values(function);
 
     for (_, block) in function.blocks.iter_mut() {
         let mut exprs = BTreeMap::<String, SsaValueId>::new();
@@ -75,21 +76,46 @@ fn simplify_statements(function: &mut SsaFunction) -> bool {
                 SsaStatement::Assign { dst, mut rvalue } => {
                     rewrite_rvalue(&mut rvalue, &replacements);
                     if let Some(value) = fold_rvalue(&rvalue) {
-                        replacements.insert(dst.raw(), SsaOperand::Const(value));
-                        changed = true;
+                        let replacement = SsaOperand::Const(value);
+                        if phi_incomings.contains(&dst.raw()) {
+                            let folded = SsaRvalue::Use(replacement.clone());
+                            replacements.insert(dst.raw(), replacement);
+                            if rvalue != folded {
+                                changed = true;
+                            }
+                            rewritten.push(SsaStatement::Assign {
+                                dst,
+                                rvalue: folded,
+                            });
+                        } else {
+                            replacements.insert(dst.raw(), replacement);
+                            changed = true;
+                        }
                         continue;
                     }
                     if let SsaRvalue::Use(operand @ (SsaOperand::Const(_) | SsaOperand::Value(_))) =
                         &rvalue
                     {
-                        replacements.insert(dst.raw(), operand.clone());
-                        changed = true;
+                        if phi_incomings.contains(&dst.raw()) {
+                            replacements.insert(dst.raw(), operand.clone());
+                            rewritten.push(SsaStatement::Assign { dst, rvalue });
+                        } else {
+                            replacements.insert(dst.raw(), operand.clone());
+                            changed = true;
+                        }
                         continue;
                     }
                     if let Some(key) = pure_rvalue_key(&rvalue) {
                         if let Some(existing) = exprs.get(&key).copied() {
-                            replacements.insert(dst.raw(), SsaOperand::Value(existing));
+                            let replacement = SsaOperand::Value(existing);
+                            replacements.insert(dst.raw(), replacement.clone());
                             changed = true;
+                            if phi_incomings.contains(&dst.raw()) {
+                                rewritten.push(SsaStatement::Assign {
+                                    dst,
+                                    rvalue: SsaRvalue::Use(replacement),
+                                });
+                            }
                             continue;
                         }
                         exprs.insert(key, dst);
@@ -130,6 +156,18 @@ fn simplify_statements(function: &mut SsaFunction) -> bool {
         rewrite_function(function, &replacements);
     }
     changed
+}
+
+fn phi_incoming_values(function: &SsaFunction) -> std::collections::BTreeSet<u32> {
+    let mut values = std::collections::BTreeSet::new();
+    for (_, block) in function.blocks.iter() {
+        for phi in &block.phis {
+            for incoming in &phi.incomings {
+                values.insert(incoming.value.raw());
+            }
+        }
+    }
+    values
 }
 
 fn eliminate_replaced_phis(

@@ -1,0 +1,507 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use crate::collection::Arena;
+use crate::error::CompileError;
+use crate::hir::tree::GlobalInit;
+use crate::hir::types::ConstValue;
+use crate::mir::analysis::SsaLitePlan;
+use crate::mir::{LocalDecl, LocalId, LocalKind, MirFunction, MirProgram, MirType};
+use crate::ssa::{
+    SsaBlockId, SsaCallDestination, SsaFunction, SsaOperand, SsaPlace, SsaProgram, SsaRvalue,
+    SsaStatement, SsaTerminator, SsaValueDecl, SsaValueId, SsaValueOrigin,
+};
+
+use super::tree::{
+    FrameObject, FrameObjectId, LirBlock, LirBlockId, LirFunction, LirGlobal, LirOperand, LirPlace,
+    LirProgram, LirRvalue, LirStatement, LirTerminator, VRegDecl, VRegId,
+};
+
+pub fn lower_ssa_to_lir(
+    mir_program: &MirProgram,
+    ssa_program: &SsaProgram,
+) -> Result<LirProgram, CompileError> {
+    if mir_program.functions.len() != ssa_program.functions.len() {
+        return Err(CompileError::new(
+            "internal error: MIR/SSA function count mismatch",
+        ));
+    }
+
+    Ok(LirProgram {
+        symbols: mir_program.symbols.clone(),
+        globals: mir_program
+            .globals
+            .iter()
+            .map(|global| LirGlobal {
+                symbol: global.symbol,
+                ty: global.ty,
+                object: global.object.clone(),
+                init: match &global.init {
+                    GlobalInit::Zero => GlobalInit::Zero,
+                    GlobalInit::ConstWords(words) => GlobalInit::ConstWords(words.clone()),
+                },
+            })
+            .collect(),
+        functions: mir_program
+            .functions
+            .iter()
+            .zip(ssa_program.functions.iter())
+            .map(|(mir_function, ssa_function)| {
+                FunctionLowerer::new(mir_function, ssa_function).lower()
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LocalBinding {
+    Frame(FrameObjectId),
+}
+
+struct FunctionLowerer<'a> {
+    mir_function: &'a MirFunction,
+    ssa_function: &'a SsaFunction,
+    vregs: Arena<VRegDecl>,
+    frame_objects: Arena<FrameObject>,
+    blocks: Arena<LirBlock>,
+    value_bindings: HashMap<u32, VRegId>,
+    local_bindings: HashMap<u32, LocalBinding>,
+    block_map: HashMap<u32, LirBlockId>,
+    initial_zero_values: HashSet<u32>,
+}
+
+impl<'a> FunctionLowerer<'a> {
+    fn new(mir_function: &'a MirFunction, ssa_function: &'a SsaFunction) -> Self {
+        Self {
+            mir_function,
+            ssa_function,
+            vregs: Arena::new(),
+            frame_objects: Arena::new(),
+            blocks: Arena::new(),
+            value_bindings: HashMap::new(),
+            local_bindings: HashMap::new(),
+            block_map: HashMap::new(),
+            initial_zero_values: HashSet::new(),
+        }
+    }
+
+    fn lower(mut self) -> Result<LirFunction, CompileError> {
+        self.bind_frame_objects();
+        self.seed_blocks();
+        self.lower_blocks()?;
+        self.insert_phi_copies()?;
+        self.insert_initial_zero_defs()?;
+        let entry = self.map_block(self.ssa_function.entry)?;
+
+        Ok(LirFunction {
+            symbol: self.ssa_function.symbol,
+            sig: self.ssa_function.sig.clone(),
+            vregs: self.vregs,
+            frame_objects: self.frame_objects,
+            blocks: self.blocks,
+            entry,
+        })
+    }
+
+    fn bind_frame_objects(&mut self) {
+        let ssa_plan = SsaLitePlan::new(self.mir_function);
+        for (local_id, local) in self.mir_function.locals.iter() {
+            if ssa_plan.is_promotable(local_id) {
+                continue;
+            }
+            let frame = self.frame_objects.push(FrameObject {
+                name: local.name.clone(),
+                ty: local.ty,
+                object: local.object.clone(),
+                kind: local.kind,
+                source: Some(local_id),
+                bytes: local_size(local),
+                align: 8,
+            });
+            self.local_bindings
+                .insert(local_id.raw(), LocalBinding::Frame(frame));
+        }
+    }
+
+    fn seed_blocks(&mut self) {
+        for (block_id, block) in self.ssa_function.blocks.iter() {
+            let lir_id = self.blocks.next_id();
+            self.block_map.insert(block_id.raw(), lir_id);
+            self.blocks.push(LirBlock {
+                source: block.source,
+                statements: Vec::new(),
+                terminator: LirTerminator::Unreachable,
+            });
+        }
+    }
+
+    fn lower_blocks(&mut self) -> Result<(), CompileError> {
+        for (block_id, block) in self.ssa_function.blocks.iter() {
+            let statements = block
+                .statements
+                .iter()
+                .map(|statement| self.lower_statement(statement))
+                .collect::<Result<Vec<_>, _>>()?;
+            let terminator = self.lower_terminator(&block.terminator)?;
+            let lir_id = self.map_block(block_id)?;
+            let Some(lir_block) = self.blocks.get_mut(lir_id) else {
+                return Err(CompileError::new("internal error: missing LIR SSA block"));
+            };
+            lir_block.statements = statements;
+            lir_block.terminator = terminator;
+        }
+        Ok(())
+    }
+
+    fn lower_statement(&mut self, statement: &SsaStatement) -> Result<LirStatement, CompileError> {
+        match statement {
+            SsaStatement::Assign { dst, rvalue } => Ok(LirStatement::Assign {
+                place: LirPlace::VReg(self.value_vreg(*dst)?),
+                rvalue: self.lower_rvalue(rvalue)?,
+            }),
+            SsaStatement::AssignPlace { place, rvalue } => Ok(LirStatement::Assign {
+                place: self.lower_place(place)?,
+                rvalue: self.lower_rvalue(rvalue)?,
+            }),
+            SsaStatement::Store { address, value, ty } => Ok(LirStatement::Store {
+                address: self.lower_operand(address)?,
+                value: self.lower_operand(value)?,
+                ty: *ty,
+            }),
+            SsaStatement::ZeroInit {
+                place,
+                elements,
+                element,
+            } => Ok(LirStatement::ZeroInit {
+                place: self.lower_place(place)?,
+                elements: *elements,
+                element: *element,
+            }),
+        }
+    }
+
+    fn lower_rvalue(&mut self, rvalue: &SsaRvalue) -> Result<LirRvalue, CompileError> {
+        match rvalue {
+            SsaRvalue::Use(operand) => Ok(LirRvalue::Use(self.lower_operand(operand)?)),
+            SsaRvalue::Unary { op, arg, ty } => Ok(LirRvalue::Unary {
+                op: *op,
+                arg: self.lower_operand(arg)?,
+                ty: *ty,
+            }),
+            SsaRvalue::Binary { op, lhs, rhs, ty } => Ok(LirRvalue::Binary {
+                op: *op,
+                lhs: self.lower_operand(lhs)?,
+                rhs: self.lower_operand(rhs)?,
+                ty: *ty,
+            }),
+            SsaRvalue::Cast { arg, from, to } => Ok(LirRvalue::Cast {
+                arg: self.lower_operand(arg)?,
+                from: *from,
+                to: *to,
+            }),
+            SsaRvalue::AddressOf(place) => Ok(LirRvalue::AddressOf(self.lower_place(place)?)),
+            SsaRvalue::Load(place) => Ok(LirRvalue::Load(self.lower_place(place)?)),
+        }
+    }
+
+    fn lower_terminator(
+        &mut self,
+        terminator: &SsaTerminator,
+    ) -> Result<LirTerminator, CompileError> {
+        match terminator {
+            SsaTerminator::Goto(target) => Ok(LirTerminator::Goto(self.map_block(*target)?)),
+            SsaTerminator::SwitchBool {
+                discr,
+                false_target,
+                true_target,
+            } => Ok(LirTerminator::SwitchBool {
+                discr: self.lower_operand(discr)?,
+                false_target: self.map_block(*false_target)?,
+                true_target: self.map_block(*true_target)?,
+            }),
+            SsaTerminator::Call {
+                callee,
+                args,
+                destination,
+                target,
+            } => Ok(LirTerminator::Call {
+                callee: *callee,
+                args: args
+                    .iter()
+                    .map(|arg| self.lower_operand(arg))
+                    .collect::<Result<Vec<_>, _>>()?,
+                destination: destination
+                    .as_ref()
+                    .map(|destination| self.lower_call_destination(destination))
+                    .transpose()?,
+                target: self.map_block(*target)?,
+            }),
+            SsaTerminator::Return(Some(value)) => {
+                Ok(LirTerminator::Return(Some(self.lower_operand(value)?)))
+            }
+            SsaTerminator::Return(None) => Ok(LirTerminator::Return(None)),
+            SsaTerminator::Unreachable => Ok(LirTerminator::Unreachable),
+        }
+    }
+
+    fn lower_call_destination(
+        &mut self,
+        destination: &SsaCallDestination,
+    ) -> Result<LirPlace, CompileError> {
+        match destination {
+            SsaCallDestination::Value(value) => Ok(LirPlace::VReg(self.value_vreg(*value)?)),
+            SsaCallDestination::Place(place) => self.lower_place(place),
+        }
+    }
+
+    fn lower_operand(&mut self, operand: &SsaOperand) -> Result<LirOperand, CompileError> {
+        match operand {
+            SsaOperand::Const(value) => Ok(LirOperand::Const(*value)),
+            SsaOperand::Value(value) => Ok(LirOperand::Copy(Box::new(LirPlace::VReg(
+                self.value_vreg(*value)?,
+            )))),
+            SsaOperand::CopyPlace(place) => {
+                Ok(LirOperand::Copy(Box::new(self.lower_place(place)?)))
+            }
+            SsaOperand::MovePlace(place) => {
+                Ok(LirOperand::Move(Box::new(self.lower_place(place)?)))
+            }
+        }
+    }
+
+    fn lower_place(&mut self, place: &SsaPlace) -> Result<LirPlace, CompileError> {
+        match place {
+            SsaPlace::Local(local) => match self.local_binding(*local)? {
+                LocalBinding::Frame(frame) => Ok(LirPlace::FrameObject(frame)),
+            },
+            SsaPlace::Global(symbol) => Ok(LirPlace::Global(*symbol)),
+            SsaPlace::Deref(address) => Ok(LirPlace::Deref(Box::new(self.lower_operand(address)?))),
+            SsaPlace::Index {
+                base,
+                index,
+                stride,
+                element,
+            } => Ok(LirPlace::Index {
+                base: Box::new(self.lower_place(base)?),
+                index: self.lower_operand(index)?,
+                stride: *stride,
+                element: *element,
+            }),
+        }
+    }
+
+    fn insert_phi_copies(&mut self) -> Result<(), CompileError> {
+        let mut edge_copies = BTreeMap::<(u32, u32), Vec<LirStatement>>::new();
+        for (block_id, block) in self.ssa_function.blocks.iter() {
+            for phi in &block.phis {
+                let dst = self.value_vreg(phi.dst)?;
+                for incoming in &phi.incomings {
+                    let src = self.value_vreg(incoming.value)?;
+                    if src == dst {
+                        continue;
+                    }
+                    edge_copies
+                        .entry((incoming.block.raw(), block_id.raw()))
+                        .or_default()
+                        .push(LirStatement::Assign {
+                            place: LirPlace::VReg(dst),
+                            rvalue: LirRvalue::Use(LirOperand::Copy(Box::new(LirPlace::VReg(src)))),
+                        });
+                }
+            }
+        }
+
+        for ((pred_raw, succ_raw), copies) in edge_copies {
+            let pred = self.map_block(SsaBlockId::from_raw(pred_raw))?;
+            let succ = self.map_block(SsaBlockId::from_raw(succ_raw))?;
+            if self.edge_needs_split(pred, succ)? {
+                let source = self
+                    .blocks
+                    .get(pred)
+                    .map(|block| block.source)
+                    .ok_or_else(|| CompileError::new("internal error: missing phi predecessor"))?;
+                let split = self.blocks.next_id();
+                self.blocks.push(LirBlock {
+                    source,
+                    statements: copies,
+                    terminator: LirTerminator::Goto(succ),
+                });
+                self.redirect_edge(pred, succ, split)?;
+            } else {
+                let Some(block) = self.blocks.get_mut(pred) else {
+                    return Err(CompileError::new("internal error: missing phi predecessor"));
+                };
+                block.statements.extend(copies);
+            }
+        }
+        Ok(())
+    }
+
+    fn insert_initial_zero_defs(&mut self) -> Result<(), CompileError> {
+        if self.initial_zero_values.is_empty() {
+            return Ok(());
+        }
+        let mut values = self.initial_zero_values.iter().copied().collect::<Vec<_>>();
+        values.sort_unstable();
+        let mut statements = Vec::new();
+        for raw in values {
+            let value = SsaValueId::from_raw(raw);
+            let vreg = self.value_vreg(value)?;
+            let decl = self.ssa_value(value)?;
+            statements.push(LirStatement::Assign {
+                place: LirPlace::VReg(vreg),
+                rvalue: LirRvalue::Use(LirOperand::Const(zero_value(decl.ty))),
+            });
+        }
+        let entry = self.map_block(self.ssa_function.entry)?;
+        let Some(block) = self.blocks.get_mut(entry) else {
+            return Err(CompileError::new("internal error: missing LIR entry block"));
+        };
+        statements.append(&mut block.statements);
+        block.statements = statements;
+        Ok(())
+    }
+
+    fn edge_needs_split(&self, pred: LirBlockId, succ: LirBlockId) -> Result<bool, CompileError> {
+        let block = self
+            .blocks
+            .get(pred)
+            .ok_or_else(|| CompileError::new("internal error: missing phi predecessor"))?;
+        let successors = unique_successors(&block.terminator);
+        Ok(matches!(block.terminator, LirTerminator::Call { .. })
+            || successors.len() > 1 && successors.contains(&succ))
+    }
+
+    fn redirect_edge(
+        &mut self,
+        pred: LirBlockId,
+        from: LirBlockId,
+        to: LirBlockId,
+    ) -> Result<(), CompileError> {
+        let Some(block) = self.blocks.get_mut(pred) else {
+            return Err(CompileError::new("internal error: missing phi predecessor"));
+        };
+        redirect_terminator_target(&mut block.terminator, from, to);
+        Ok(())
+    }
+
+    fn value_vreg(&mut self, value: SsaValueId) -> Result<VRegId, CompileError> {
+        if let Some(vreg) = self.value_bindings.get(&value.raw()).copied() {
+            return Ok(vreg);
+        }
+        let decl = self.ssa_value(value)?;
+        let origin = decl.origin;
+        let ty = decl.ty;
+        let source = decl.source;
+        let kind = match origin {
+            SsaValueOrigin::Param(_) => LocalKind::Param,
+            SsaValueOrigin::InitialZero
+            | SsaValueOrigin::Phi { .. }
+            | SsaValueOrigin::Statement
+            | SsaValueOrigin::Call => LocalKind::Temp,
+        };
+        let name = source
+            .and_then(|local| self.mir_function.locals.get(local))
+            .and_then(|local| local.name.clone());
+        let vreg = self.vregs.push(VRegDecl {
+            name,
+            ty,
+            kind,
+            source,
+        });
+        if matches!(origin, SsaValueOrigin::InitialZero) {
+            self.initial_zero_values.insert(value.raw());
+        }
+        self.value_bindings.insert(value.raw(), vreg);
+        Ok(vreg)
+    }
+
+    fn ssa_value(&self, value: SsaValueId) -> Result<&SsaValueDecl, CompileError> {
+        self.ssa_function
+            .values
+            .get(value)
+            .ok_or_else(|| CompileError::new("internal error: missing SSA value"))
+    }
+
+    fn local_binding(&self, local: LocalId) -> Result<LocalBinding, CompileError> {
+        self.local_bindings
+            .get(&local.raw())
+            .copied()
+            .ok_or_else(|| CompileError::new("internal error: missing SSA local frame binding"))
+    }
+
+    fn map_block(&self, block: SsaBlockId) -> Result<LirBlockId, CompileError> {
+        self.block_map
+            .get(&block.raw())
+            .copied()
+            .ok_or_else(|| CompileError::new("internal error: missing SSA/LIR block mapping"))
+    }
+}
+
+fn unique_successors(terminator: &LirTerminator) -> Vec<LirBlockId> {
+    let mut successors = Vec::new();
+    match terminator {
+        LirTerminator::Goto(target) | LirTerminator::Call { target, .. } => {
+            push_unique_block(&mut successors, *target);
+        }
+        LirTerminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        } => {
+            push_unique_block(&mut successors, *false_target);
+            push_unique_block(&mut successors, *true_target);
+        }
+        LirTerminator::Return(_) | LirTerminator::Unreachable => {}
+    }
+    successors
+}
+
+fn redirect_terminator_target(terminator: &mut LirTerminator, from: LirBlockId, to: LirBlockId) {
+    match terminator {
+        LirTerminator::Goto(target) | LirTerminator::Call { target, .. } => {
+            if *target == from {
+                *target = to;
+            }
+        }
+        LirTerminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        } => {
+            if *false_target == from {
+                *false_target = to;
+            }
+            if *true_target == from {
+                *true_target = to;
+            }
+        }
+        LirTerminator::Return(_) | LirTerminator::Unreachable => {}
+    }
+}
+
+fn push_unique_block(blocks: &mut Vec<LirBlockId>, block: LirBlockId) {
+    if !blocks.contains(&block) {
+        blocks.push(block);
+    }
+}
+
+fn zero_value(ty: MirType) -> ConstValue {
+    match ty {
+        MirType::F32 => ConstValue::F32(0.0f32.to_bits()),
+        MirType::Void | MirType::I32 | MirType::Pointer { .. } => ConstValue::I32(0),
+    }
+}
+
+fn local_size(local: &LocalDecl) -> i64 {
+    if matches!(local.ty, MirType::Pointer { .. }) {
+        return 8;
+    }
+    if let Some(object) = &local.object {
+        return (object.element_count() as i64 * 4).max(4);
+    }
+    match local.ty {
+        MirType::Void => 0,
+        MirType::I32 | MirType::F32 => 4,
+        MirType::Pointer { .. } => 8,
+    }
+}

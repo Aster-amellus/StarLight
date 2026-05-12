@@ -16,6 +16,13 @@ fn lir_dump(source: &str) -> String {
     }
 }
 
+fn optimized_lir_dump(source: &str) -> String {
+    match compile_to_lir_dump(source, CompileOptions { optimize: true }) {
+        Ok(dump) => dump,
+        Err(err) => panic!("{err}"),
+    }
+}
+
 #[test]
 fn dumps_minimal_lir() {
     let dump = lir_dump("int main(){ return 0; }");
@@ -205,6 +212,45 @@ fn lir_cleanup_eliminates_repeated_commutative_binary() {
     };
     assert_eq!(block.statements.len(), 1);
     assert_eq!(block.terminator, LirTerminator::Return(Some(copy_vreg(c))));
+}
+
+#[test]
+fn optimized_lir_lowers_ssa_phi_constants_on_critical_edges() {
+    let dump = optimized_lir_dump(
+        r#"
+        int main() {
+            int x = 0;
+            if (getint()) {
+                x = 1;
+            }
+            return x;
+        }
+        "#,
+    );
+
+    assert!(dump.contains("branch "));
+    assert!(dump.matches(" ; from bb1:").count() >= 2);
+    assert!(dump.contains(" = i32:0"));
+    assert!(dump.contains(" = i32:1"));
+}
+
+#[test]
+fn optimized_lir_lowers_ssa_phi_after_call_edges() {
+    let dump = optimized_lir_dump(
+        r#"
+        int main() {
+            int x = 0;
+            if (getint()) {
+                x = getint();
+            }
+            return x;
+        }
+        "#,
+    );
+
+    assert!(dump.matches("call getint()").count() >= 2);
+    assert!(dump.contains(" = i32:0"));
+    assert!(dump.contains(" = copy %v"));
 }
 
 #[test]
