@@ -24,6 +24,18 @@ impl LirRegisterAssignments {
 
     pub(crate) fn assign(&mut self, vreg: VRegId, reg: PhysReg) {
         self.by_vreg.insert(vreg.raw(), reg);
+        self.record_saved_reg(reg);
+    }
+
+    fn rebuild_saved_regs(&mut self) {
+        self.saved_int.clear();
+        self.saved_float.clear();
+        for reg in self.by_vreg.values().copied().collect::<Vec<_>>() {
+            self.record_saved_reg(reg);
+        }
+    }
+
+    fn record_saved_reg(&mut self, reg: PhysReg) {
         match reg.class() {
             RegClass::Int => {
                 if is_callee_saved(reg) {
@@ -94,6 +106,7 @@ enum VRegAccess {
 
 pub(crate) fn allocate_lir_function_registers(function: &LirFunction) -> LirRegisterAssignments {
     let intervals = collect_intervals(function);
+    let copy_hints = collect_copy_hints(function);
     let mut assignments = LirRegisterAssignments::new();
     allocate_class(
         &intervals,
@@ -109,6 +122,7 @@ pub(crate) fn allocate_lir_function_registers(function: &LirFunction) -> LirRegi
         &FLOAT_CALLEE_SAVED,
         &mut assignments,
     );
+    coalesce_copy_hints(&intervals, &copy_hints, &mut assignments);
     assignments
 }
 
@@ -195,6 +209,52 @@ fn choose_free_reg(allowed: &[PhysReg], active: &[ActiveInterval]) -> Option<Phy
         .find(|reg| !active.iter().any(|active| active.reg == *reg))
 }
 
+fn coalesce_copy_hints(
+    intervals: &[LirLiveInterval],
+    copy_hints: &HashMap<u32, u32>,
+    assignments: &mut LirRegisterAssignments,
+) {
+    let by_vreg = intervals
+        .iter()
+        .map(|interval| (interval.vreg.raw(), *interval))
+        .collect::<HashMap<_, _>>();
+
+    for (dst, src) in copy_hints {
+        let (Some(dst_interval), Some(src_interval)) = (by_vreg.get(dst), by_vreg.get(src)) else {
+            continue;
+        };
+        if dst_interval.class != src_interval.class
+            || !copy_intervals_compatible(*src_interval, *dst_interval)
+        {
+            continue;
+        }
+        let Some(reg) = assignments.get(src_interval.vreg) else {
+            continue;
+        };
+        if dst_interval.crosses_call && !is_callee_saved(reg) {
+            continue;
+        }
+        if intervals.iter().any(|other| {
+            other.vreg != dst_interval.vreg
+                && other.vreg != src_interval.vreg
+                && assignments.get(other.vreg) == Some(reg)
+                && intervals_overlap(*other, *dst_interval)
+        }) {
+            continue;
+        }
+        assignments.assign(dst_interval.vreg, reg);
+    }
+    assignments.rebuild_saved_regs();
+}
+
+fn copy_intervals_compatible(src: LirLiveInterval, dst: LirLiveInterval) -> bool {
+    src.end <= dst.start || dst.end <= src.start
+}
+
+fn intervals_overlap(lhs: LirLiveInterval, rhs: LirLiveInterval) -> bool {
+    lhs.start <= rhs.end && rhs.start <= lhs.end
+}
+
 fn collect_intervals(function: &LirFunction) -> Vec<LirLiveInterval> {
     let eligible = eligible_vregs(function);
     let mut blocks = collect_block_liveness(function, &eligible);
@@ -230,6 +290,29 @@ fn collect_intervals(function: &LirFunction) -> Vec<LirLiveInterval> {
         .collect::<Vec<_>>();
     intervals.sort_by_key(|interval| (interval.start, interval.end, interval.vreg.raw()));
     intervals
+}
+
+fn collect_copy_hints(function: &LirFunction) -> HashMap<u32, u32> {
+    let eligible = eligible_vregs(function);
+    let mut hints = HashMap::new();
+    for (_, block) in function.blocks.iter() {
+        for statement in &block.statements {
+            let LirStatement::Assign {
+                place: LirPlace::VReg(dst),
+                rvalue: LirRvalue::Use(LirOperand::Copy(src)),
+            } = statement
+            else {
+                continue;
+            };
+            let LirPlace::VReg(src) = src.as_ref() else {
+                continue;
+            };
+            if eligible.get(&dst.raw()) == eligible.get(&src.raw()) {
+                hints.insert(dst.raw(), src.raw());
+            }
+        }
+    }
+    hints
 }
 
 fn collect_block_liveness(
@@ -569,6 +652,55 @@ mod tests {
 
         assert_eq!(reg.class(), RegClass::Int);
         assert!(reg.name().starts_with('s'));
+    }
+
+    #[test]
+    fn coalesces_copy_boundary_intervals() {
+        let mut vreg_arena = Arena::new();
+        let src = vreg_arena.push(VRegDecl {
+            name: Some("src".to_string()),
+            ty: MirType::I32,
+            kind: LocalKind::Temp,
+            source: None,
+        });
+        let dst = vreg_arena.push(VRegDecl {
+            name: Some("dst".to_string()),
+            ty: MirType::I32,
+            kind: LocalKind::Temp,
+            source: None,
+        });
+        let mut blocks = Arena::new();
+        let entry = blocks.next_id();
+        blocks.push(LirBlock {
+            source: BasicBlockId::from_raw(0),
+            statements: vec![
+                LirStatement::Assign {
+                    place: LirPlace::VReg(src),
+                    rvalue: LirRvalue::Use(LirOperand::Const(ConstValue::I32(1))),
+                },
+                LirStatement::Assign {
+                    place: LirPlace::VReg(dst),
+                    rvalue: LirRvalue::Use(LirOperand::Copy(Box::new(LirPlace::VReg(src)))),
+                },
+            ],
+            terminator: LirTerminator::Return(Some(LirOperand::Copy(Box::new(LirPlace::VReg(
+                dst,
+            ))))),
+        });
+        let function = LirFunction {
+            symbol: SymbolId::from_raw(0),
+            sig: FunctionSig {
+                ret: HirType::I32,
+                params: Vec::new(),
+            },
+            vregs: vreg_arena,
+            frame_objects: Arena::new(),
+            blocks,
+            entry,
+        };
+        let assignments = allocate_lir_function_registers(&function);
+
+        assert_eq!(assignments.get(src), assignments.get(dst));
     }
 
     fn pressure_function(keep_first_live_across_call: bool) -> (LirFunction, Vec<VRegId>) {
