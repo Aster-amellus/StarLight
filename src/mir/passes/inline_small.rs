@@ -9,7 +9,9 @@ use crate::mir::{
 
 pub struct InlineSmall;
 
-const MAX_INLINE_ROUNDS: usize = 4;
+const MAX_INLINE_BLOCKS: usize = 32;
+const MAX_INLINE_STATEMENTS: usize = 320;
+const MAX_INLINE_ROUNDS: usize = 8;
 
 impl MirPass for InlineSmall {
     fn name(&self) -> &'static str {
@@ -156,7 +158,7 @@ fn inline_call(
 }
 
 fn is_inline_candidate(function: &MirFunction) -> bool {
-    if function.blocks.len() > 16 {
+    if function.blocks.len() > MAX_INLINE_BLOCKS {
         return false;
     }
     let mut statement_count = 0usize;
@@ -171,7 +173,7 @@ fn is_inline_candidate(function: &MirFunction) -> bool {
     }
     for (_, block) in function.blocks.iter() {
         statement_count += block.statements.len();
-        if statement_count > 80 {
+        if statement_count > MAX_INLINE_STATEMENTS {
             return false;
         }
         if matches!(block.terminator, Terminator::Call { .. }) {
