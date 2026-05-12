@@ -128,3 +128,62 @@ fn writes_simple_i32_assignments_directly_to_allocated_registers() {
     assert!(!asm.contains("\taddiw t0, t0, 7"));
     assert!(asm.contains("\taddiw s2, s2, 7") || asm.contains("\taddiw s1, s1, 7"));
 }
+
+#[test]
+fn emits_zero_globals_in_bss_and_const_globals_in_data() {
+    let source = r#"
+        int zero_arr[1024];
+        int const_arr[2] = {1, 2};
+        int main() {
+            return const_arr[0];
+        }
+    "#;
+    let asm = match compile_to_asm(source, CompileOptions::default()) {
+        Ok(asm) => asm,
+        Err(err) => panic!("{err}"),
+    };
+    assert!(asm.contains("\t.data\n"));
+    assert!(asm.contains("const_arr:\n\t.word 0x00000001"));
+    assert!(asm.contains("\t.bss\n"));
+    assert!(asm.contains("zero_arr:\n\t.zero 4096"));
+}
+
+#[test]
+fn cascades_small_function_inlining_at_o1() {
+    let source = r#"
+        int leaf(int x) {
+            return x + 1;
+        }
+        int mid(int x) {
+            return leaf(x) + leaf(x);
+        }
+        int main() {
+            return mid(getint());
+        }
+    "#;
+    let asm = match compile_to_asm(source, CompileOptions { optimize: true }) {
+        Ok(asm) => asm,
+        Err(err) => panic!("{err}"),
+    };
+    assert!(!asm.contains("call leaf"));
+    assert!(!asm.contains("call mid"));
+}
+
+#[test]
+fn inlines_small_pointer_helpers_at_o1() {
+    let source = r#"
+        int bump(int a[], int i) {
+            a[i] = a[i] + 1;
+            return a[i];
+        }
+        int main() {
+            int a[4] = {1, 2, 3, 4};
+            return bump(a, getint() % 4);
+        }
+    "#;
+    let asm = match compile_to_asm(source, CompileOptions { optimize: true }) {
+        Ok(asm) => asm,
+        Err(err) => panic!("{err}"),
+    };
+    assert!(!asm.contains("call bump"));
+}

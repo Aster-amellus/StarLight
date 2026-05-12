@@ -240,3 +240,17 @@ fn inlines_small_loop_function_at_o1() {
     assert!(asm.contains("sraiw"));
     assert!(asm.contains("slliw"));
 }
+
+#[test]
+fn mir_debug_codegen_emits_zero_globals_in_bss() {
+    let asm = mir_asm(
+        r#"
+        int zero_arr[1024];
+        int main() {
+            return 0;
+        }
+        "#,
+    );
+    assert!(asm.contains("\t.bss\n"));
+    assert!(asm.contains("zero_arr:\n\t.zero 4096"));
+}

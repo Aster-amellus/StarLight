@@ -584,6 +584,55 @@ fn cse_local_reuses_repeated_address_expression() {
 }
 
 #[test]
+fn cse_local_reuses_expression_in_unique_branch_successor() {
+    let mut locals = Arena::new();
+    let flag = push_i32_local(&mut locals, "flag");
+    let a = push_i32_local(&mut locals, "a");
+    let b = push_i32_local(&mut locals, "b");
+    let first = push_temp_i32_local(&mut locals, "first");
+    let second = push_temp_i32_local(&mut locals, "second");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(first),
+            rvalue: binary_i32(MirBinaryOp::Mul, copy_local(a), copy_local(b)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(flag),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(second),
+            rvalue: binary_i32(MirBinaryOp::Mul, copy_local(a), copy_local(b)),
+        }],
+        terminator: Terminator::Return(Some(copy_local(second))),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(first))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = CseLocal;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 1);
+    assert_eq!(
+        block.statements[0],
+        Statement::Assign {
+            place: Place::Local(second),
+            rvalue: Rvalue::Use(copy_local(first)),
+        }
+    );
+}
+
+#[test]
 fn digit_extract_rewrites_get_num_pos_call() {
     let mut symbols = SymbolTable::new();
     let get_num_pos = symbols.alloc(function_symbol(
@@ -824,6 +873,59 @@ fn load_store_forward_reuses_repeated_index_load() {
     let block = test_block(&program.functions[0], 0);
     assert_eq!(
         block.statements[1],
+        Statement::Assign {
+            place: Place::Local(second),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_local(first), const_i32(1)),
+        }
+    );
+}
+
+#[test]
+fn load_store_forward_reuses_index_load_in_unique_branch_successor() {
+    let mut locals = Arena::new();
+    let flag = push_i32_local(&mut locals, "flag");
+    let index = push_i32_local(&mut locals, "index");
+    let first = push_temp_i32_local(&mut locals, "first");
+    let second = push_temp_i32_local(&mut locals, "second");
+    let indexed = indexed_global_place(index);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(first),
+            rvalue: Rvalue::Use(Operand::Copy(Box::new(indexed.clone()))),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(flag),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(second),
+            rvalue: binary_i32(
+                MirBinaryOp::Add,
+                Operand::Copy(Box::new(indexed)),
+                const_i32(1),
+            ),
+        }],
+        terminator: Terminator::Return(Some(copy_local(second))),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(first))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = LoadStoreForward;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 1);
+    assert_eq!(
+        block.statements[0],
         Statement::Assign {
             place: Place::Local(second),
             rvalue: binary_i32(MirBinaryOp::Add, copy_local(first), const_i32(1)),
