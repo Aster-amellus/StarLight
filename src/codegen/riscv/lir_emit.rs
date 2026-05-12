@@ -1595,7 +1595,7 @@ impl LirRiscvCodegen {
         let byte_stride = (stride as i64) * 4;
         if byte_stride > 0 && (byte_stride & (byte_stride - 1)) == 0 {
             cx.line(format!("\tslli t0, t0, {}", byte_stride.trailing_zeros()));
-        } else {
+        } else if byte_stride <= 0 || !emit_i64_scale_const(byte_stride, cx) {
             cx.line(format!("\tli t4, {byte_stride}"));
             cx.line("\tmul t0, t0, t4");
         }
@@ -2131,5 +2131,67 @@ fn emit_i32_mul_const(value: i32, cx: &mut LirFunctionContext) {
             cx.line("\taddw t0, t1, t0");
         }
         _ => {}
+    }
+}
+
+fn emit_i64_scale_const(value: i64, cx: &mut LirFunctionContext) -> bool {
+    if let Some(shifts) = shift_terms(value, 3) {
+        emit_shift_sum_to_t0(&shifts, cx);
+        return true;
+    }
+
+    let Some(high_shift) = next_power_two_shift(value) else {
+        return false;
+    };
+    let high_value = 1_i64 << high_shift;
+    let remainder = high_value - value;
+    let Some(remainder_shifts) = shift_terms(remainder, 2) else {
+        return false;
+    };
+    cx.line(format!("\tslli t4, t0, {high_shift}"));
+    emit_shift_sum_to_reg("t1", &remainder_shifts, cx);
+    cx.line("\tsub t0, t4, t1");
+    true
+}
+
+fn shift_terms(value: i64, max_terms: usize) -> Option<Vec<u32>> {
+    if value <= 0 || value.count_ones() as usize > max_terms {
+        return None;
+    }
+    let mut terms = Vec::new();
+    for shift in 0..63 {
+        if value & (1_i64 << shift) != 0 {
+            terms.push(shift);
+        }
+    }
+    Some(terms)
+}
+
+fn next_power_two_shift(value: i64) -> Option<u32> {
+    (1..63).find(|shift| (1_i64 << shift) > value)
+}
+
+fn emit_shift_sum_to_t0(shifts: &[u32], cx: &mut LirFunctionContext) {
+    emit_shift_sum_to_reg("t4", shifts, cx);
+    cx.line("\tmv t0, t4");
+}
+
+fn emit_shift_sum_to_reg(dst: &str, shifts: &[u32], cx: &mut LirFunctionContext) {
+    let Some((first, rest)) = shifts.split_first() else {
+        return;
+    };
+    let temp = if dst == "t1" { "t0" } else { "t1" };
+    emit_shifted_copy(dst, "t0", *first, cx);
+    for shift in rest {
+        emit_shifted_copy(temp, "t0", *shift, cx);
+        cx.line(format!("\tadd {dst}, {dst}, {temp}"));
+    }
+}
+
+fn emit_shifted_copy(dst: &str, src: &str, shift: u32, cx: &mut LirFunctionContext) {
+    if shift == 0 {
+        emit_move_int(&mut cx.asm, dst, src);
+    } else {
+        cx.line(format!("\tslli {dst}, {src}, {shift}"));
     }
 }

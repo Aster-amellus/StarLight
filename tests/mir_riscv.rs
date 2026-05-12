@@ -255,6 +255,23 @@ fn avoids_stack_temp_for_simple_index_address() {
 }
 
 #[test]
+fn strength_reduces_large_lir_index_strides() {
+    let asm = lir_asm(
+        r#"
+        int a[4][500];
+        int main() {
+            int i = getint() % 4;
+            int j = getint() % 500;
+            return a[i][j];
+        }
+        "#,
+    );
+    assert!(asm.contains("\tslli t4, t0, 11"));
+    assert!(asm.contains("\tsub t0, t4, t1"));
+    assert!(!asm.contains("\tli t4, 2000\n\tmul t0, t0, t4"));
+}
+
+#[test]
 fn inlines_small_loop_function_at_o1() {
     let asm = optimized_mir_asm(
         r#"
