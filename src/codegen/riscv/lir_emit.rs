@@ -34,11 +34,30 @@ struct DirectI32BinaryArgs<'a> {
     rhs: &'a LirOperand,
 }
 
+struct StagedCallArgs<'a> {
+    program: &'a LirProgram,
+    function: &'a LirFunction,
+    callee_name: &'a str,
+    args: &'a [LirOperand],
+    destination: Option<&'a LirPlace>,
+    arg_tys: &'a [MirType],
+    ret_ty: MirType,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum ParamTarget {
     VReg(VRegId),
     Frame(FrameObjectId),
 }
+
+#[derive(Debug, Clone, Copy)]
+struct AbiArgReg {
+    name: &'static str,
+    class: RegClass,
+}
+
+const INT_ARG_REGS: [&str; 8] = ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7"];
+const FLOAT_ARG_REGS: [&str; 8] = ["fa0", "fa1", "fa2", "fa3", "fa4", "fa5", "fa6", "fa7"];
 
 pub struct LirRiscvCodegen {
     options: CompileOptions,
@@ -193,6 +212,9 @@ impl LirRiscvCodegen {
         out: &mut Vec<String>,
     ) -> Result<(), CompileError> {
         let params = param_targets(function);
+        if self.param_staging_needed(function, cx, &params) {
+            return self.store_params_staged(function, cx, out, &params);
+        }
         let mut int_index = 0usize;
         let mut float_index = 0usize;
         let mut stack_index = 0usize;
@@ -227,6 +249,97 @@ impl LirRiscvCodegen {
                 }
                 MirType::Void => {}
             }
+        }
+        Ok(())
+    }
+
+    fn param_staging_needed(
+        &self,
+        function: &LirFunction,
+        cx: &LirFunctionContext,
+        params: &[ParamTarget],
+    ) -> bool {
+        let sources = param_source_registers(function);
+        for (index, target) in params.iter().enumerate() {
+            let Some(target_reg) = param_target_reg(cx, *target) else {
+                continue;
+            };
+            if sources.iter().skip(index + 1).flatten().any(|source| {
+                source.class == target_reg.class() && source.name == target_reg.name()
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn store_params_staged(
+        &self,
+        function: &LirFunction,
+        cx: &LirFunctionContext,
+        out: &mut Vec<String>,
+        params: &[ParamTarget],
+    ) -> Result<(), CompileError> {
+        let sources = param_source_registers(function);
+        let mut stage_offsets = Vec::with_capacity(sources.len());
+        let mut next_offset = 0i64;
+        for source in &sources {
+            if source.is_some() {
+                stage_offsets.push(Some(next_offset));
+                next_offset += 8;
+            } else {
+                stage_offsets.push(None);
+            }
+        }
+
+        let stage_bytes = align_to(next_offset, 16);
+        if stage_bytes > 0 {
+            emit_adjust_sp(out, -stage_bytes);
+        }
+        for (source, offset) in sources.iter().zip(stage_offsets.iter()) {
+            let (Some(source), Some(offset)) = (source, offset) else {
+                continue;
+            };
+            match source.class {
+                RegClass::Int => emit_store_reg(out, source.name, "sp", *offset, "t6"),
+                RegClass::Float => emit_store_float(out, source.name, "sp", *offset, "t6"),
+            }
+        }
+
+        let mut stack_index = 0usize;
+        for (index, target) in params.iter().enumerate() {
+            let sig =
+                function.sig.params.get(index).ok_or_else(|| {
+                    CompileError::new("internal error: missing LIR parameter sig")
+                })?;
+            let ty = param_mir_type(sig);
+            match ty {
+                MirType::F32 => {
+                    if let Some(offset) = stage_offsets[index] {
+                        emit_load_float(out, "ft0", "sp", offset, "t6");
+                        self.store_param_float(cx, out, *target, "ft0")?;
+                    } else {
+                        emit_load_float(out, "ft0", "s0", (stack_index * 8) as i64, "t6");
+                        self.store_param_float(cx, out, *target, "ft0")?;
+                        stack_index += 1;
+                    }
+                }
+                MirType::I32 | MirType::Pointer { .. } => {
+                    if let Some(offset) = stage_offsets[index] {
+                        emit_load_reg(out, "t0", "sp", offset, "t6");
+                        self.store_param_int(cx, out, *target, "t0", ty)?;
+                    } else {
+                        emit_load_reg(out, "t0", "s0", (stack_index * 8) as i64, "t6");
+                        self.store_param_int(cx, out, *target, "t0", ty)?;
+                        stack_index += 1;
+                    }
+                }
+                MirType::Void => {}
+            }
+        }
+
+        if stage_bytes > 0 {
+            emit_adjust_sp(out, stage_bytes);
         }
         Ok(())
     }
@@ -605,6 +718,21 @@ impl LirRiscvCodegen {
             })
             .collect::<Vec<_>>();
 
+        if self.call_arg_staging_needed(args, &arg_tys, cx) {
+            return self.emit_call_with_staged_args(
+                StagedCallArgs {
+                    program,
+                    function,
+                    callee_name: &symbol.name,
+                    args,
+                    destination,
+                    arg_tys: &arg_tys,
+                    ret_ty: MirType::from_hir(sig.ret),
+                },
+                cx,
+            );
+        }
+
         let call_area = align_to((stack_call_arg_count(&arg_tys) * 8) as i64, 16);
         if call_area > 0 {
             emit_adjust_sp(&mut cx.asm, -call_area);
@@ -662,6 +790,96 @@ impl LirRiscvCodegen {
             self.emit_call_result(program, function, destination, ret_ty, cx)?;
         }
         Ok(())
+    }
+
+    fn emit_call_with_staged_args(
+        &self,
+        call: StagedCallArgs<'_>,
+        cx: &mut LirFunctionContext,
+    ) -> Result<(), CompileError> {
+        for (arg, ty) in call.args.iter().zip(call.arg_tys.iter().copied()) {
+            self.emit_operand(call.program, call.function, arg, ty, cx)?;
+            self.push_value(ty, cx);
+        }
+
+        let temp_bytes = (call.args.len() * 8) as i64;
+        let call_area = align_to((stack_call_arg_count(call.arg_tys) * 8) as i64, 16);
+        let pad = (16 - ((temp_bytes + call_area) % 16)) % 16;
+        if pad > 0 {
+            emit_adjust_sp(&mut cx.asm, -pad);
+        }
+        if call_area > 0 {
+            emit_adjust_sp(&mut cx.asm, -call_area);
+        }
+
+        let mut int_index = 0usize;
+        let mut float_index = 0usize;
+        let mut stack_index = 0usize;
+        for (index, ty) in call.arg_tys.iter().copied().enumerate() {
+            let offset = call_area + pad + ((call.args.len() - 1 - index) * 8) as i64;
+            match ty {
+                MirType::F32 => {
+                    if float_index < 8 {
+                        emit_load_float(
+                            &mut cx.asm,
+                            FLOAT_ARG_REGS[float_index],
+                            "sp",
+                            offset,
+                            "t6",
+                        );
+                    } else {
+                        emit_load_float(&mut cx.asm, "ft0", "sp", offset, "t6");
+                        emit_store_float(&mut cx.asm, "ft0", "sp", (stack_index * 8) as i64, "t6");
+                        stack_index += 1;
+                    }
+                    float_index += 1;
+                }
+                MirType::I32 | MirType::Pointer { .. } => {
+                    if int_index < 8 {
+                        emit_load_reg(&mut cx.asm, INT_ARG_REGS[int_index], "sp", offset, "t6");
+                    } else {
+                        emit_load_reg(&mut cx.asm, "t0", "sp", offset, "t6");
+                        emit_store_reg(&mut cx.asm, "t0", "sp", (stack_index * 8) as i64, "t6");
+                        stack_index += 1;
+                    }
+                    int_index += 1;
+                }
+                MirType::Void => {}
+            }
+        }
+
+        cx.line(format!("\tcall {}", runtime_name(call.callee_name)));
+        let cleanup = temp_bytes + call_area + pad;
+        if cleanup > 0 {
+            emit_adjust_sp(&mut cx.asm, cleanup);
+        }
+
+        if let Some(destination) = call.destination {
+            self.emit_call_result(call.program, call.function, destination, call.ret_ty, cx)?;
+        }
+        Ok(())
+    }
+
+    fn call_arg_staging_needed(
+        &self,
+        args: &[LirOperand],
+        arg_tys: &[MirType],
+        cx: &LirFunctionContext,
+    ) -> bool {
+        let targets = call_arg_register_targets(arg_tys);
+        for (index, target) in targets.iter().enumerate() {
+            let Some(target) = target else {
+                continue;
+            };
+            if args.iter().skip(index + 1).any(|arg| {
+                operand_allocated_regs(arg, cx)
+                    .iter()
+                    .any(|reg| reg.class() == target.class && reg.name() == target.name)
+            }) {
+                return true;
+            }
+        }
+        false
     }
 
     fn emit_int_arg_to_reg(
@@ -1575,6 +1793,104 @@ fn param_targets(function: &LirFunction) -> Vec<ParamTarget> {
     }
     params.sort_by_key(|(source, _)| *source);
     params.into_iter().map(|(_, target)| target).collect()
+}
+
+fn param_source_registers(function: &LirFunction) -> Vec<Option<AbiArgReg>> {
+    let mut sources = Vec::new();
+    let mut int_index = 0usize;
+    let mut float_index = 0usize;
+    for param in &function.sig.params {
+        match param_mir_type(param) {
+            MirType::F32 => {
+                sources.push((float_index < FLOAT_ARG_REGS.len()).then(|| AbiArgReg {
+                    name: FLOAT_ARG_REGS[float_index],
+                    class: RegClass::Float,
+                }));
+                float_index += 1;
+            }
+            MirType::I32 | MirType::Pointer { .. } => {
+                sources.push((int_index < INT_ARG_REGS.len()).then(|| AbiArgReg {
+                    name: INT_ARG_REGS[int_index],
+                    class: RegClass::Int,
+                }));
+                int_index += 1;
+            }
+            MirType::Void => sources.push(None),
+        }
+    }
+    sources
+}
+
+fn param_target_reg(cx: &LirFunctionContext, target: ParamTarget) -> Option<PhysReg> {
+    match target {
+        ParamTarget::VReg(vreg) => cx.allocated_reg(vreg),
+        ParamTarget::Frame(_) => None,
+    }
+}
+
+fn call_arg_register_targets(arg_tys: &[MirType]) -> Vec<Option<AbiArgReg>> {
+    let mut targets = Vec::with_capacity(arg_tys.len());
+    let mut int_index = 0usize;
+    let mut float_index = 0usize;
+    for ty in arg_tys {
+        match ty {
+            MirType::F32 => {
+                targets.push((float_index < FLOAT_ARG_REGS.len()).then(|| AbiArgReg {
+                    name: FLOAT_ARG_REGS[float_index],
+                    class: RegClass::Float,
+                }));
+                float_index += 1;
+            }
+            MirType::I32 | MirType::Pointer { .. } => {
+                targets.push((int_index < INT_ARG_REGS.len()).then(|| AbiArgReg {
+                    name: INT_ARG_REGS[int_index],
+                    class: RegClass::Int,
+                }));
+                int_index += 1;
+            }
+            MirType::Void => targets.push(None),
+        }
+    }
+    targets
+}
+
+fn operand_allocated_regs(operand: &LirOperand, cx: &LirFunctionContext) -> Vec<PhysReg> {
+    let mut regs = Vec::new();
+    match operand {
+        LirOperand::Copy(place) | LirOperand::Move(place) => {
+            place_allocated_regs(place, cx, &mut regs);
+        }
+        LirOperand::Const(_) => {}
+    }
+    regs
+}
+
+fn place_allocated_regs(place: &LirPlace, cx: &LirFunctionContext, out: &mut Vec<PhysReg>) {
+    match place {
+        LirPlace::VReg(vreg) => {
+            if let Some(reg) = cx.allocated_reg(*vreg) {
+                push_unique_reg(out, reg);
+            }
+        }
+        LirPlace::Deref(address) => {
+            for reg in operand_allocated_regs(address, cx) {
+                push_unique_reg(out, reg);
+            }
+        }
+        LirPlace::Index { base, index, .. } => {
+            place_allocated_regs(base, cx, out);
+            for reg in operand_allocated_regs(index, cx) {
+                push_unique_reg(out, reg);
+            }
+        }
+        LirPlace::FrameObject(_) | LirPlace::Global(_) => {}
+    }
+}
+
+fn push_unique_reg(regs: &mut Vec<PhysReg>, reg: PhysReg) {
+    if !regs.contains(&reg) {
+        regs.push(reg);
+    }
 }
 
 fn place_element_type(

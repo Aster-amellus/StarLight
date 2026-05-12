@@ -32,12 +32,12 @@ impl LirFunctionContext {
     pub(crate) fn new(function_name: &str, reg_assignments: LirRegisterAssignments) -> Self {
         let mut stack_used = 16;
         let mut saved_int_offsets = Vec::new();
-        for reg in reg_assignments.used_int_regs() {
+        for reg in reg_assignments.saved_int_regs() {
             stack_used += 8;
             saved_int_offsets.push((*reg, -stack_used));
         }
         let mut saved_float_offsets = Vec::new();
-        for reg in reg_assignments.used_float_regs() {
+        for reg in reg_assignments.saved_float_regs() {
             stack_used += 8;
             saved_float_offsets.push((*reg, -stack_used));
         }

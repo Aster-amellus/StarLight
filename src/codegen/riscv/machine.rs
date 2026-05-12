@@ -42,6 +42,17 @@ pub const INT_CALLEE_SAVED: [PhysReg; 11] = [
     PhysReg::new("s11", RegClass::Int),
 ];
 
+pub const INT_CALLER_SAVED_ALLOCATABLE: [PhysReg; 8] = [
+    PhysReg::new("a0", RegClass::Int),
+    PhysReg::new("a1", RegClass::Int),
+    PhysReg::new("a2", RegClass::Int),
+    PhysReg::new("a3", RegClass::Int),
+    PhysReg::new("a4", RegClass::Int),
+    PhysReg::new("a5", RegClass::Int),
+    PhysReg::new("a6", RegClass::Int),
+    PhysReg::new("a7", RegClass::Int),
+];
+
 pub const FLOAT_CALLEE_SAVED: [PhysReg; 12] = [
     PhysReg::new("fs0", RegClass::Float),
     PhysReg::new("fs1", RegClass::Float),
@@ -56,6 +67,24 @@ pub const FLOAT_CALLEE_SAVED: [PhysReg; 12] = [
     PhysReg::new("fs10", RegClass::Float),
     PhysReg::new("fs11", RegClass::Float),
 ];
+
+pub const FLOAT_CALLER_SAVED_ALLOCATABLE: [PhysReg; 8] = [
+    PhysReg::new("fa0", RegClass::Float),
+    PhysReg::new("fa1", RegClass::Float),
+    PhysReg::new("fa2", RegClass::Float),
+    PhysReg::new("fa3", RegClass::Float),
+    PhysReg::new("fa4", RegClass::Float),
+    PhysReg::new("fa5", RegClass::Float),
+    PhysReg::new("fa6", RegClass::Float),
+    PhysReg::new("fa7", RegClass::Float),
+];
+
+pub fn is_callee_saved(reg: PhysReg) -> bool {
+    match reg.class() {
+        RegClass::Int => INT_CALLEE_SAVED.contains(&reg),
+        RegClass::Float => FLOAT_CALLEE_SAVED.contains(&reg),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VReg {

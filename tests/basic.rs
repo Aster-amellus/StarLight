@@ -126,7 +126,10 @@ fn writes_simple_i32_assignments_directly_to_allocated_registers() {
         Err(err) => panic!("{err}"),
     };
     assert!(!asm.contains("\taddiw t0, t0, 7"));
-    assert!(asm.contains("\taddiw s2, s2, 7") || asm.contains("\taddiw s1, s1, 7"));
+    assert!(
+        (0..=7).any(|index| asm.contains(&format!("\taddiw a{index}, a{index}, 7")))
+            || (1..=11).any(|index| asm.contains(&format!("\taddiw s{index}, s{index}, 7")))
+    );
 }
 
 #[test]

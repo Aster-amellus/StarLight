@@ -5,13 +5,16 @@ use crate::lir::{
 };
 use crate::mir::MirType;
 
-use super::machine::{FLOAT_CALLEE_SAVED, INT_CALLEE_SAVED, PhysReg, RegClass};
+use super::machine::{
+    FLOAT_CALLEE_SAVED, FLOAT_CALLER_SAVED_ALLOCATABLE, INT_CALLEE_SAVED,
+    INT_CALLER_SAVED_ALLOCATABLE, PhysReg, RegClass, is_callee_saved,
+};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LirRegisterAssignments {
     by_vreg: HashMap<u32, PhysReg>,
-    used_int: Vec<PhysReg>,
-    used_float: Vec<PhysReg>,
+    saved_int: Vec<PhysReg>,
+    saved_float: Vec<PhysReg>,
 }
 
 impl LirRegisterAssignments {
@@ -22,8 +25,16 @@ impl LirRegisterAssignments {
     pub(crate) fn assign(&mut self, vreg: VRegId, reg: PhysReg) {
         self.by_vreg.insert(vreg.raw(), reg);
         match reg.class() {
-            RegClass::Int => push_unique(&mut self.used_int, reg),
-            RegClass::Float => push_unique(&mut self.used_float, reg),
+            RegClass::Int => {
+                if is_callee_saved(reg) {
+                    push_unique(&mut self.saved_int, reg);
+                }
+            }
+            RegClass::Float => {
+                if is_callee_saved(reg) {
+                    push_unique(&mut self.saved_float, reg);
+                }
+            }
         }
     }
 
@@ -31,12 +42,12 @@ impl LirRegisterAssignments {
         self.by_vreg.get(&vreg.raw()).copied()
     }
 
-    pub(crate) fn used_int_regs(&self) -> &[PhysReg] {
-        &self.used_int
+    pub(crate) fn saved_int_regs(&self) -> &[PhysReg] {
+        &self.saved_int
     }
 
-    pub(crate) fn used_float_regs(&self) -> &[PhysReg] {
-        &self.used_float
+    pub(crate) fn saved_float_regs(&self) -> &[PhysReg] {
+        &self.saved_float
     }
 }
 
@@ -52,6 +63,7 @@ struct LirLiveInterval {
     class: RegClass,
     start: usize,
     end: usize,
+    crosses_call: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -86,12 +98,14 @@ pub(crate) fn allocate_lir_function_registers(function: &LirFunction) -> LirRegi
     allocate_class(
         &intervals,
         RegClass::Int,
+        &INT_CALLER_SAVED_ALLOCATABLE,
         &INT_CALLEE_SAVED,
         &mut assignments,
     );
     allocate_class(
         &intervals,
         RegClass::Float,
+        &FLOAT_CALLER_SAVED_ALLOCATABLE,
         &FLOAT_CALLEE_SAVED,
         &mut assignments,
     );
@@ -101,7 +115,8 @@ pub(crate) fn allocate_lir_function_registers(function: &LirFunction) -> LirRegi
 fn allocate_class(
     intervals: &[LirLiveInterval],
     class: RegClass,
-    regs: &[PhysReg],
+    caller_saved: &[PhysReg],
+    callee_saved: &[PhysReg],
     assignments: &mut LirRegisterAssignments,
 ) {
     let mut class_intervals = intervals
@@ -111,14 +126,22 @@ fn allocate_class(
         .collect::<Vec<_>>();
     class_intervals.sort_by_key(|interval| (interval.start, interval.end, interval.vreg.raw()));
 
-    let mut free = regs.to_vec();
-    free.reverse();
     let mut active = Vec::<ActiveInterval>::new();
     let mut allocated = Vec::<ActiveInterval>::new();
+    let caller_then_callee = caller_saved
+        .iter()
+        .chain(callee_saved.iter())
+        .copied()
+        .collect::<Vec<_>>();
 
     for interval in class_intervals {
-        expire_old_intervals(interval.start, &mut active, &mut allocated, &mut free);
-        if let Some(reg) = free.pop() {
+        expire_old_intervals(interval.start, &mut active, &mut allocated);
+        let allowed = if interval.crosses_call {
+            callee_saved
+        } else {
+            &caller_then_callee
+        };
+        if let Some(reg) = choose_free_reg(allowed, &active) {
             active.push(ActiveInterval { interval, reg });
             continue;
         }
@@ -126,6 +149,7 @@ fn allocate_class(
         let Some(spill_index) = active
             .iter()
             .enumerate()
+            .filter(|(_, active)| allowed.contains(&active.reg))
             .max_by_key(|(_, active)| active.interval.end)
             .map(|(index, _)| index)
         else {
@@ -152,13 +176,11 @@ fn expire_old_intervals(
     start: usize,
     active: &mut Vec<ActiveInterval>,
     allocated: &mut Vec<ActiveInterval>,
-    free: &mut Vec<PhysReg>,
 ) {
     let mut index = 0;
     while index < active.len() {
         if active[index].interval.end < start {
             let expired = active.swap_remove(index);
-            free.push(expired.reg);
             allocated.push(expired);
         } else {
             index += 1;
@@ -166,10 +188,18 @@ fn expire_old_intervals(
     }
 }
 
+fn choose_free_reg(allowed: &[PhysReg], active: &[ActiveInterval]) -> Option<PhysReg> {
+    allowed
+        .iter()
+        .copied()
+        .find(|reg| !active.iter().any(|active| active.reg == *reg))
+}
+
 fn collect_intervals(function: &LirFunction) -> Vec<LirLiveInterval> {
     let eligible = eligible_vregs(function);
     let mut blocks = collect_block_liveness(function, &eligible);
     solve_liveness(&mut blocks);
+    let crosses_call = collect_call_crosses(function, &blocks, &eligible);
 
     let mut builders = HashMap::<u32, IntervalBuilder>::new();
     for block in &blocks {
@@ -195,6 +225,7 @@ fn collect_intervals(function: &LirFunction) -> Vec<LirLiveInterval> {
             class: builder.class,
             start: builder.start,
             end: builder.end,
+            crosses_call: crosses_call.contains(&builder.vreg.raw()),
         })
         .collect::<Vec<_>>();
     intervals.sort_by_key(|interval| (interval.start, interval.end, interval.vreg.raw()));
@@ -290,6 +321,46 @@ fn solve_liveness(blocks: &mut [BlockLiveness]) {
             }
         }
     }
+}
+
+fn collect_call_crosses(
+    function: &LirFunction,
+    blocks: &[BlockLiveness],
+    eligible: &HashMap<u32, RegClass>,
+) -> HashSet<u32> {
+    let mut crosses = HashSet::new();
+    for ((_, block), liveness) in function.blocks.iter().zip(blocks.iter()) {
+        let LirTerminator::Call { destination, .. } = &block.terminator else {
+            continue;
+        };
+
+        let direct_destination = destination.as_ref().and_then(|place| {
+            if let LirPlace::VReg(vreg) = place {
+                Some(vreg.raw())
+            } else {
+                None
+            }
+        });
+        for raw in &liveness.live_out {
+            if Some(*raw) != direct_destination && eligible.contains_key(raw) {
+                crosses.insert(*raw);
+            }
+        }
+
+        if let Some(destination) = destination {
+            let mut accesses = Vec::new();
+            collect_place_address_uses(destination, &mut accesses);
+            for access in accesses {
+                if let VRegAccess::Use(vreg) = access {
+                    let raw = vreg.raw();
+                    if eligible.contains_key(&raw) {
+                        crosses.insert(raw);
+                    }
+                }
+            }
+        }
+    }
+    crosses
 }
 
 fn eligible_vregs(function: &LirFunction) -> HashMap<u32, RegClass> {
@@ -464,5 +535,104 @@ fn touch_vreg_raw(
 fn push_unique(regs: &mut Vec<PhysReg>, reg: PhysReg) {
     if !regs.contains(&reg) {
         regs.push(reg);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collection::Arena;
+    use crate::hir::symbol::{FunctionSig, SymbolId};
+    use crate::hir::types::{ConstValue, HirType};
+    use crate::lir::{LirBlock, LirBlockId, LirFunction};
+    use crate::mir::{BasicBlockId, LocalKind};
+
+    #[test]
+    fn allocates_caller_saved_for_call_dead_intervals() {
+        let (function, vregs) = pressure_function(false);
+        let assignments = allocate_lir_function_registers(&function);
+
+        assert!(vregs.iter().any(|vreg| {
+            assignments
+                .get(*vreg)
+                .is_some_and(|reg| reg.class() == RegClass::Int && reg.name().starts_with('a'))
+        }));
+    }
+
+    #[test]
+    fn keeps_call_live_intervals_in_callee_saved_registers() {
+        let (function, vregs) = pressure_function(true);
+        let assignments = allocate_lir_function_registers(&function);
+        let Some(reg) = assignments.get(vregs[0]) else {
+            panic!("live-across-call vreg should be allocated");
+        };
+
+        assert_eq!(reg.class(), RegClass::Int);
+        assert!(reg.name().starts_with('s'));
+    }
+
+    fn pressure_function(keep_first_live_across_call: bool) -> (LirFunction, Vec<VRegId>) {
+        let mut vreg_arena = Arena::new();
+        let mut vregs = Vec::new();
+        for index in 0..13 {
+            vregs.push(vreg_arena.push(VRegDecl {
+                name: Some(format!("v{index}")),
+                ty: MirType::I32,
+                kind: LocalKind::Temp,
+                source: None,
+            }));
+        }
+
+        let mut statements = Vec::new();
+        for (index, vreg) in vregs.iter().copied().enumerate() {
+            statements.push(LirStatement::Assign {
+                place: LirPlace::VReg(vreg),
+                rvalue: LirRvalue::Use(LirOperand::Const(ConstValue::I32(index as i32))),
+            });
+        }
+
+        let mut blocks = Arena::new();
+        let entry = blocks.next_id();
+        let after_call = LirBlockId::from_raw(1);
+        let args = vregs
+            .iter()
+            .skip(if keep_first_live_across_call { 1 } else { 0 })
+            .copied()
+            .map(|vreg| LirOperand::Copy(Box::new(LirPlace::VReg(vreg))))
+            .collect::<Vec<_>>();
+        blocks.push(LirBlock {
+            source: BasicBlockId::from_raw(0),
+            statements,
+            terminator: LirTerminator::Call {
+                callee: SymbolId::from_raw(0),
+                args,
+                destination: None,
+                target: after_call,
+            },
+        });
+        blocks.push(LirBlock {
+            source: BasicBlockId::from_raw(1),
+            statements: Vec::new(),
+            terminator: if keep_first_live_across_call {
+                LirTerminator::Return(Some(LirOperand::Copy(Box::new(LirPlace::VReg(vregs[0])))))
+            } else {
+                LirTerminator::Return(Some(LirOperand::Const(ConstValue::I32(0))))
+            },
+        });
+
+        (
+            LirFunction {
+                symbol: SymbolId::from_raw(0),
+                sig: FunctionSig {
+                    ret: HirType::I32,
+                    params: Vec::new(),
+                },
+                vregs: vreg_arena,
+                frame_objects: Arena::new(),
+                blocks,
+                entry,
+            },
+            vregs,
+        )
     }
 }
