@@ -40,16 +40,18 @@ fn eliminate_function(function: &mut MirFunction) -> Result<(), CompileError> {
     for block_id in block_ids {
         let index = block_index(function, block_id)?;
         let mut exprs = incoming[index].take().unwrap_or_default();
-        let Some(block) = function.blocks.get_mut(block_id) else {
-            return Err(CompileError::new("internal error: missing MIR block"));
+        let targets = {
+            let Some(block) = function.blocks.get_mut(block_id) else {
+                return Err(CompileError::new("internal error: missing MIR block"));
+            };
+            eliminate_block(block, &local_kinds, &mut exprs);
+            forward_successors(block)
         };
-        eliminate_block(block, &local_kinds, &mut exprs);
-        let Terminator::Goto(target) = block.terminator else {
-            continue;
-        };
-        let target_index = block_index(function, target)?;
-        if pred_count[target_index] == 1 && target.raw() > block_id.raw() {
-            incoming[target_index] = Some(exprs);
+        for target in targets {
+            let target_index = block_index(function, target)?;
+            if pred_count[target_index] == 1 && target.raw() > block_id.raw() {
+                incoming[target_index] = Some(exprs.clone());
+            }
         }
     }
     Ok(())
@@ -116,6 +118,18 @@ fn successors(block: &BasicBlock) -> Vec<BasicBlockId> {
             ..
         } => vec![*false_target, *true_target],
         Terminator::Return(_) | Terminator::Unreachable => Vec::new(),
+    }
+}
+
+fn forward_successors(block: &BasicBlock) -> Vec<BasicBlockId> {
+    match &block.terminator {
+        Terminator::Goto(target) => vec![*target],
+        Terminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        } => vec![*false_target, *true_target],
+        Terminator::Call { .. } | Terminator::Return(_) | Terminator::Unreachable => Vec::new(),
     }
 }
 

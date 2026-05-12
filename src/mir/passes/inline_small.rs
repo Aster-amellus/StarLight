@@ -3,11 +3,13 @@ use std::collections::BTreeMap;
 use crate::error::CompileError;
 use crate::mir::passes::MirPass;
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalDecl, LocalId, MirFunction, MirProgram, MirType, Operand, Place,
-    Rvalue, Statement, Terminator,
+    BasicBlock, BasicBlockId, LocalDecl, LocalId, MirFunction, MirProgram, Operand, Place, Rvalue,
+    Statement, Terminator,
 };
 
 pub struct InlineSmall;
+
+const MAX_INLINE_ROUNDS: usize = 4;
 
 impl MirPass for InlineSmall {
     fn name(&self) -> &'static str {
@@ -15,15 +17,25 @@ impl MirPass for InlineSmall {
     }
 
     fn run(&mut self, program: &mut MirProgram) -> Result<(), CompileError> {
-        let candidates = program
-            .functions
-            .iter()
-            .filter(|function| is_inline_candidate(function))
-            .map(|function| (function.symbol.raw(), function.clone()))
-            .collect::<BTreeMap<_, _>>();
+        for _ in 0..MAX_INLINE_ROUNDS {
+            let candidates = program
+                .functions
+                .iter()
+                .filter(|function| is_inline_candidate(function))
+                .map(|function| (function.symbol.raw(), function.clone()))
+                .collect::<BTreeMap<_, _>>();
 
-        for function in &mut program.functions {
-            inline_function(function, &candidates)?;
+            if candidates.is_empty() {
+                break;
+            }
+
+            let mut changed = false;
+            for function in &mut program.functions {
+                changed |= inline_function(function, &candidates)?;
+            }
+            if !changed {
+                break;
+            }
         }
         Ok(())
     }
@@ -32,7 +44,8 @@ impl MirPass for InlineSmall {
 fn inline_function(
     function: &mut MirFunction,
     candidates: &BTreeMap<u32, MirFunction>,
-) -> Result<(), CompileError> {
+) -> Result<bool, CompileError> {
+    let mut changed = false;
     let block_ids = function.blocks.ids().collect::<Vec<_>>();
     for block_id in block_ids {
         let terminator = function
@@ -62,8 +75,9 @@ fn inline_function(
             destination.as_ref(),
             target,
         )?;
+        changed = true;
     }
-    Ok(())
+    Ok(changed)
 }
 
 fn inline_call(
@@ -142,15 +156,16 @@ fn inline_call(
 }
 
 fn is_inline_candidate(function: &MirFunction) -> bool {
-    if function.sig.params.iter().any(|param| param.is_pointer()) {
-        return false;
-    }
     if function.blocks.len() > 16 {
         return false;
     }
     let mut statement_count = 0usize;
     for (_, local) in function.locals.iter() {
-        if local.object.is_some() || matches!(local.ty, MirType::Pointer { .. }) {
+        if local
+            .object
+            .as_ref()
+            .is_some_and(|object| !object.dims.is_empty())
+        {
             return false;
         }
     }
@@ -159,31 +174,11 @@ fn is_inline_candidate(function: &MirFunction) -> bool {
         if statement_count > 80 {
             return false;
         }
-        if block
-            .statements
-            .iter()
-            .any(statement_has_memory_side_effect)
-        {
-            return false;
-        }
         if matches!(block.terminator, Terminator::Call { .. }) {
             return false;
         }
     }
     true
-}
-
-fn statement_has_memory_side_effect(statement: &Statement) -> bool {
-    match statement {
-        Statement::Assign { place, rvalue } => {
-            !matches!(place, Place::Local(_)) || rvalue_has_memory_effect(rvalue)
-        }
-        Statement::Store { .. } | Statement::ZeroInit { .. } => true,
-    }
-}
-
-fn rvalue_has_memory_effect(rvalue: &Rvalue) -> bool {
-    matches!(rvalue, Rvalue::AddressOf(_) | Rvalue::Load(_))
 }
 
 fn clone_inline_local(local: &LocalDecl) -> LocalDecl {

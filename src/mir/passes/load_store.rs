@@ -2,7 +2,10 @@ use std::collections::BTreeMap;
 
 use crate::error::CompileError;
 use crate::mir::passes::MirPass;
-use crate::mir::{BasicBlock, LocalId, MirProgram, Operand, Place, Rvalue, Statement, Terminator};
+use crate::mir::{
+    BasicBlock, BasicBlockId, LocalId, MirFunction, MirProgram, Operand, Place, Rvalue, Statement,
+    Terminator,
+};
 
 pub struct LoadStoreForward;
 
@@ -19,44 +22,65 @@ impl MirPass for LoadStoreForward {
 
     fn run(&mut self, program: &mut MirProgram) -> Result<(), CompileError> {
         for function in &mut program.functions {
-            for (_, block) in function.blocks.iter_mut() {
-                forward_block(block);
-            }
+            forward_function(function)?;
         }
         Ok(())
     }
 }
 
-fn forward_block(block: &mut BasicBlock) {
-    let mut memory = BTreeMap::<String, CachedValue>::new();
+fn forward_function(function: &mut MirFunction) -> Result<(), CompileError> {
+    let pred_count = predecessor_counts(function)?;
+    let mut incoming = vec![None; function.blocks.len()];
+    let block_ids = function.blocks.ids().collect::<Vec<_>>();
+    for block_id in block_ids {
+        let index = block_index(function, block_id)?;
+        let mut memory = incoming[index].take().unwrap_or_default();
+        let targets = {
+            let Some(block) = function.blocks.get_mut(block_id) else {
+                return Err(CompileError::new("internal error: missing MIR block"));
+            };
+            forward_block(block, &mut memory);
+            forward_successors(block)
+        };
+        for target in targets {
+            let target_index = block_index(function, target)?;
+            if pred_count[target_index] == 1 && target.raw() > block_id.raw() {
+                incoming[target_index] = Some(memory.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn forward_block(block: &mut BasicBlock, memory: &mut BTreeMap<String, CachedValue>) {
     for statement in &mut block.statements {
         match statement {
             Statement::Assign { place, rvalue } => {
-                rewrite_place_operands(place, &memory);
-                rewrite_rvalue_operands(rvalue, &memory);
+                rewrite_place_operands(place, memory);
+                rewrite_rvalue_operands(rvalue, memory);
                 match place {
                     Place::Local(local) => {
-                        kill_local(*local, &mut memory);
-                        record_local_load(*local, rvalue, &mut memory);
+                        kill_local(*local, memory);
+                        record_local_load(*local, rvalue, memory);
                     }
                     Place::Global(_) | Place::Deref(_) | Place::Index { .. } => {
                         memory.clear();
-                        record_memory_write(place, rvalue, &mut memory);
+                        record_memory_write(place, rvalue, memory);
                     }
                 }
             }
             Statement::Store { address, value, .. } => {
-                rewrite_operand(address, &memory);
-                rewrite_operand(value, &memory);
+                rewrite_operand(address, memory);
+                rewrite_operand(value, memory);
                 memory.clear();
             }
             Statement::ZeroInit { place, .. } => {
-                rewrite_place_operands(place, &memory);
+                rewrite_place_operands(place, memory);
                 memory.clear();
             }
         }
     }
-    rewrite_terminator(&mut block.terminator, &mut memory);
+    rewrite_terminator(&mut block.terminator, memory);
 }
 
 fn record_local_load(local: LocalId, rvalue: &Rvalue, memory: &mut BTreeMap<String, CachedValue>) {
@@ -114,6 +138,52 @@ fn rewrite_terminator(terminator: &mut Terminator, memory: &mut BTreeMap<String,
         }
         Terminator::Return(Some(value)) => rewrite_operand(value, memory),
         Terminator::Return(None) => {}
+    }
+}
+
+fn predecessor_counts(function: &MirFunction) -> Result<Vec<usize>, CompileError> {
+    let mut pred_count = vec![0; function.blocks.len()];
+    for (_, block) in function.blocks.iter() {
+        for target in successors(block) {
+            pred_count[block_index(function, target)?] += 1;
+        }
+    }
+    Ok(pred_count)
+}
+
+fn successors(block: &BasicBlock) -> Vec<BasicBlockId> {
+    match &block.terminator {
+        Terminator::Goto(target) | Terminator::Call { target, .. } => vec![*target],
+        Terminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        } => vec![*false_target, *true_target],
+        Terminator::Return(_) | Terminator::Unreachable => Vec::new(),
+    }
+}
+
+fn forward_successors(block: &BasicBlock) -> Vec<BasicBlockId> {
+    match &block.terminator {
+        Terminator::Goto(target) => vec![*target],
+        Terminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        } => vec![*false_target, *true_target],
+        Terminator::Call { .. } | Terminator::Return(_) | Terminator::Unreachable => Vec::new(),
+    }
+}
+
+fn block_index(function: &MirFunction, block_id: BasicBlockId) -> Result<usize, CompileError> {
+    let index = block_id.raw() as usize;
+    if index < function.blocks.len() {
+        Ok(index)
+    } else {
+        Err(CompileError::new(format!(
+            "internal error: MIR block bb{} is out of range",
+            block_id.raw()
+        )))
     }
 }
 
