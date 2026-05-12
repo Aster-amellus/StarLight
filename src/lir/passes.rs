@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 
 use crate::error::CompileError;
+use crate::hir::types::{ConstValue, ScalarType};
 use crate::lir::{
     LirFunction, LirOperand, LirPlace, LirProgram, LirRvalue, LirStatement, LirTerminator, VRegId,
 };
+use crate::mir::{MirBinaryOp, MirUnaryOp};
 
 pub fn run_lir_cleanup(program: &mut LirProgram) -> Result<(), CompileError> {
     for function in &mut program.functions {
@@ -13,21 +15,45 @@ pub fn run_lir_cleanup(program: &mut LirProgram) -> Result<(), CompileError> {
 }
 
 fn cleanup_function(function: &mut LirFunction) {
-    for (_, block) in function.blocks.iter_mut() {
-        cleanup_block(block);
+    loop {
+        let mut changed = false;
+        for (_, block) in function.blocks.iter_mut() {
+            changed |= cleanup_block(block);
+        }
+        changed |= remove_dead_vreg_assignments(function);
+        if !changed {
+            break;
+        }
     }
-    remove_dead_vreg_assignments(function);
 }
 
-fn cleanup_block(block: &mut crate::lir::LirBlock) {
+#[derive(Debug, Clone)]
+struct CseEntry {
+    value: VRegId,
+    uses: Vec<VRegId>,
+}
+
+fn cleanup_block(block: &mut crate::lir::LirBlock) -> bool {
     let mut copies = HashMap::<u32, VRegId>::new();
+    let mut pure_values = HashMap::<String, CseEntry>::new();
+    let mut changed = false;
     for statement in &mut block.statements {
+        let before = statement.clone();
         match statement {
             LirStatement::Assign { place, rvalue } => {
                 rewrite_rvalue(rvalue, &copies);
                 rewrite_place_address_operands(place, &copies);
+                simplify_rvalue(rvalue);
                 if let LirPlace::VReg(vreg) = place {
                     kill_vreg(*vreg, &mut copies);
+                    kill_cse_vreg(*vreg, &mut pure_values);
+                    if let Some((key, uses)) = pure_rvalue_key(rvalue) {
+                        if let Some(entry) = pure_values.get(&key) {
+                            *rvalue = LirRvalue::Use(copy_vreg(entry.value));
+                        } else {
+                            pure_values.insert(key, CseEntry { value: *vreg, uses });
+                        }
+                    }
                     if let LirRvalue::Use(LirOperand::Copy(src)) = rvalue {
                         if let LirPlace::VReg(src) = src.as_ref() {
                             if *src != *vreg {
@@ -45,11 +71,16 @@ fn cleanup_block(block: &mut crate::lir::LirBlock) {
                 rewrite_place_address_operands(place, &copies);
             }
         }
+        changed |= *statement != before;
     }
+    let before = block.terminator.clone();
     rewrite_terminator(&mut block.terminator, &mut copies);
+    changed |= block.terminator != before;
+    changed
 }
 
-fn remove_dead_vreg_assignments(function: &mut LirFunction) {
+fn remove_dead_vreg_assignments(function: &mut LirFunction) -> bool {
+    let mut removed_any = false;
     loop {
         let uses = vreg_use_counts(function);
         let mut changed = false;
@@ -67,10 +98,325 @@ fn remove_dead_vreg_assignments(function: &mut LirFunction) {
             });
             changed |= block.statements.len() != old_len;
         }
+        removed_any |= changed;
         if !changed {
             break;
         }
     }
+    removed_any
+}
+
+fn simplify_rvalue(rvalue: &mut LirRvalue) -> bool {
+    let Some(replacement) = simplified_rvalue(rvalue) else {
+        return false;
+    };
+    *rvalue = replacement;
+    true
+}
+
+fn simplified_rvalue(rvalue: &LirRvalue) -> Option<LirRvalue> {
+    match rvalue {
+        LirRvalue::Unary {
+            op: MirUnaryOp::Pos,
+            arg,
+            ..
+        } => Some(LirRvalue::Use(arg.clone())),
+        LirRvalue::Binary { op, lhs, rhs, ty } if *ty == ScalarType::I32 => {
+            simplify_i32_binary(*op, lhs, rhs)
+        }
+        _ => None,
+    }
+}
+
+fn simplify_i32_binary(op: MirBinaryOp, lhs: &LirOperand, rhs: &LirOperand) -> Option<LirRvalue> {
+    if let (Some(lhs_value), Some(rhs_value)) = (const_i32(lhs), const_i32(rhs)) {
+        if let Some(value) = fold_i32_binary(op, lhs_value, rhs_value) {
+            return Some(LirRvalue::Use(LirOperand::Const(ConstValue::I32(value))));
+        }
+    }
+
+    match op {
+        MirBinaryOp::Add => {
+            if is_const_i32(rhs, 0) {
+                Some(LirRvalue::Use(lhs.clone()))
+            } else if is_const_i32(lhs, 0) {
+                Some(LirRvalue::Use(rhs.clone()))
+            } else {
+                None
+            }
+        }
+        MirBinaryOp::Sub => {
+            if is_const_i32(rhs, 0) {
+                Some(LirRvalue::Use(lhs.clone()))
+            } else {
+                None
+            }
+        }
+        MirBinaryOp::Mul => {
+            if is_const_i32(lhs, 0) || is_const_i32(rhs, 0) {
+                Some(LirRvalue::Use(LirOperand::Const(ConstValue::I32(0))))
+            } else if is_const_i32(rhs, 1) {
+                Some(LirRvalue::Use(lhs.clone()))
+            } else if is_const_i32(lhs, 1) {
+                Some(LirRvalue::Use(rhs.clone()))
+            } else {
+                None
+            }
+        }
+        MirBinaryOp::Div => {
+            if is_const_i32(rhs, 1) {
+                Some(LirRvalue::Use(lhs.clone()))
+            } else {
+                None
+            }
+        }
+        MirBinaryOp::Rem => {
+            if is_const_i32(rhs, 1) {
+                Some(LirRvalue::Use(LirOperand::Const(ConstValue::I32(0))))
+            } else {
+                None
+            }
+        }
+        MirBinaryOp::BitAnd => {
+            if is_const_i32(lhs, 0) || is_const_i32(rhs, 0) {
+                Some(LirRvalue::Use(LirOperand::Const(ConstValue::I32(0))))
+            } else if is_const_i32(rhs, -1) {
+                Some(LirRvalue::Use(lhs.clone()))
+            } else if is_const_i32(lhs, -1) {
+                Some(LirRvalue::Use(rhs.clone()))
+            } else {
+                None
+            }
+        }
+        MirBinaryOp::BitOr | MirBinaryOp::BitXor => {
+            if is_const_i32(rhs, 0) {
+                Some(LirRvalue::Use(lhs.clone()))
+            } else if is_const_i32(lhs, 0) {
+                Some(LirRvalue::Use(rhs.clone()))
+            } else {
+                None
+            }
+        }
+        MirBinaryOp::Shl | MirBinaryOp::Shr => {
+            if is_const_i32(rhs, 0) {
+                Some(LirRvalue::Use(lhs.clone()))
+            } else {
+                None
+            }
+        }
+        MirBinaryOp::Eq | MirBinaryOp::Le | MirBinaryOp::Ge if same_simple_operand(lhs, rhs) => {
+            Some(LirRvalue::Use(LirOperand::Const(ConstValue::I32(1))))
+        }
+        MirBinaryOp::Ne | MirBinaryOp::Lt | MirBinaryOp::Gt if same_simple_operand(lhs, rhs) => {
+            Some(LirRvalue::Use(LirOperand::Const(ConstValue::I32(0))))
+        }
+        MirBinaryOp::And => {
+            if is_const_i32(lhs, 0) || is_const_i32(rhs, 0) {
+                Some(LirRvalue::Use(LirOperand::Const(ConstValue::I32(0))))
+            } else if is_const_i32(rhs, 1) {
+                Some(LirRvalue::Use(lhs.clone()))
+            } else if is_const_i32(lhs, 1) {
+                Some(LirRvalue::Use(rhs.clone()))
+            } else {
+                None
+            }
+        }
+        MirBinaryOp::Or => {
+            if is_const_i32(lhs, 1) || is_const_i32(rhs, 1) {
+                Some(LirRvalue::Use(LirOperand::Const(ConstValue::I32(1))))
+            } else if is_const_i32(rhs, 0) {
+                Some(LirRvalue::Use(lhs.clone()))
+            } else if is_const_i32(lhs, 0) {
+                Some(LirRvalue::Use(rhs.clone()))
+            } else {
+                None
+            }
+        }
+        MirBinaryOp::Eq
+        | MirBinaryOp::Ne
+        | MirBinaryOp::Lt
+        | MirBinaryOp::Le
+        | MirBinaryOp::Gt
+        | MirBinaryOp::Ge => None,
+    }
+}
+
+fn fold_i32_binary(op: MirBinaryOp, lhs: i32, rhs: i32) -> Option<i32> {
+    match op {
+        MirBinaryOp::Or => Some(i32::from(lhs != 0 || rhs != 0)),
+        MirBinaryOp::And => Some(i32::from(lhs != 0 && rhs != 0)),
+        MirBinaryOp::Eq => Some(i32::from(lhs == rhs)),
+        MirBinaryOp::Ne => Some(i32::from(lhs != rhs)),
+        MirBinaryOp::Lt => Some(i32::from(lhs < rhs)),
+        MirBinaryOp::Le => Some(i32::from(lhs <= rhs)),
+        MirBinaryOp::Gt => Some(i32::from(lhs > rhs)),
+        MirBinaryOp::Ge => Some(i32::from(lhs >= rhs)),
+        MirBinaryOp::Add => Some(lhs.wrapping_add(rhs)),
+        MirBinaryOp::Sub => Some(lhs.wrapping_sub(rhs)),
+        MirBinaryOp::Mul => Some(lhs.wrapping_mul(rhs)),
+        MirBinaryOp::Div => {
+            if rhs == 0 || (lhs == i32::MIN && rhs == -1) {
+                None
+            } else {
+                Some(lhs / rhs)
+            }
+        }
+        MirBinaryOp::Rem => {
+            if rhs == 0 || (lhs == i32::MIN && rhs == -1) {
+                None
+            } else {
+                Some(lhs % rhs)
+            }
+        }
+        MirBinaryOp::BitAnd => Some(lhs & rhs),
+        MirBinaryOp::BitOr => Some(lhs | rhs),
+        MirBinaryOp::BitXor => Some(lhs ^ rhs),
+        MirBinaryOp::Shl => shift_amount(rhs).map(|rhs| lhs.wrapping_shl(rhs)),
+        MirBinaryOp::Shr => shift_amount(rhs).map(|rhs| lhs.wrapping_shr(rhs)),
+    }
+}
+
+fn shift_amount(value: i32) -> Option<u32> {
+    (0..32).contains(&value).then_some(value as u32)
+}
+
+fn const_i32(operand: &LirOperand) -> Option<i32> {
+    match operand {
+        LirOperand::Const(ConstValue::I32(value)) => Some(*value),
+        LirOperand::Const(ConstValue::F32(_)) | LirOperand::Copy(_) | LirOperand::Move(_) => None,
+    }
+}
+
+fn is_const_i32(operand: &LirOperand, expected: i32) -> bool {
+    const_i32(operand) == Some(expected)
+}
+
+fn same_simple_operand(lhs: &LirOperand, rhs: &LirOperand) -> bool {
+    match (lhs, rhs) {
+        (LirOperand::Const(_), LirOperand::Const(_)) => lhs == rhs,
+        (LirOperand::Copy(lhs), LirOperand::Copy(rhs)) => {
+            matches!((lhs.as_ref(), rhs.as_ref()), (LirPlace::VReg(a), LirPlace::VReg(b)) if a == b)
+        }
+        _ => false,
+    }
+}
+
+fn pure_rvalue_key(rvalue: &LirRvalue) -> Option<(String, Vec<VRegId>)> {
+    let key = match rvalue {
+        LirRvalue::Unary { op, arg, ty } => {
+            format!("unary:{op:?}:{ty:?}:{}", operand_key(arg))
+        }
+        LirRvalue::Binary { op, lhs, rhs, ty } => {
+            let lhs = operand_key(lhs);
+            let rhs = operand_key(rhs);
+            if commutative_op(*op) && rhs < lhs {
+                format!("binary:{op:?}:{ty:?}:{rhs}:{lhs}")
+            } else {
+                format!("binary:{op:?}:{ty:?}:{lhs}:{rhs}")
+            }
+        }
+        LirRvalue::Cast { arg, from, to } => {
+            format!("cast:{from:?}:{to:?}:{}", operand_key(arg))
+        }
+        LirRvalue::AddressOf(place) => format!("addr:{}", place_key(place)),
+        LirRvalue::Use(_) | LirRvalue::Load(_) => return None,
+    };
+    let mut uses = Vec::new();
+    collect_rvalue_vregs(rvalue, &mut uses);
+    Some((key, uses))
+}
+
+fn commutative_op(op: MirBinaryOp) -> bool {
+    matches!(
+        op,
+        MirBinaryOp::Eq
+            | MirBinaryOp::Ne
+            | MirBinaryOp::Add
+            | MirBinaryOp::Mul
+            | MirBinaryOp::BitAnd
+            | MirBinaryOp::BitOr
+            | MirBinaryOp::BitXor
+            | MirBinaryOp::And
+            | MirBinaryOp::Or
+    )
+}
+
+fn operand_key(operand: &LirOperand) -> String {
+    match operand {
+        LirOperand::Const(ConstValue::I32(value)) => format!("i32:{value}"),
+        LirOperand::Const(ConstValue::F32(bits)) => format!("f32:{bits}"),
+        LirOperand::Copy(place) | LirOperand::Move(place) => {
+            format!("place:{}", place_key(place))
+        }
+    }
+}
+
+fn place_key(place: &LirPlace) -> String {
+    match place {
+        LirPlace::VReg(vreg) => format!("v{}", vreg.raw()),
+        LirPlace::FrameObject(object) => format!("fo{}", object.raw()),
+        LirPlace::Global(symbol) => format!("global{}", symbol.raw()),
+        LirPlace::Deref(address) => format!("deref({})", operand_key(address)),
+        LirPlace::Index {
+            base,
+            index,
+            stride,
+            element,
+        } => format!(
+            "index({},{},{stride},{element:?})",
+            place_key(base),
+            operand_key(index)
+        ),
+    }
+}
+
+fn collect_rvalue_vregs(rvalue: &LirRvalue, out: &mut Vec<VRegId>) {
+    match rvalue {
+        LirRvalue::Use(operand) => collect_operand_vregs(operand, out),
+        LirRvalue::Unary { arg, .. } | LirRvalue::Cast { arg, .. } => {
+            collect_operand_vregs(arg, out);
+        }
+        LirRvalue::Binary { lhs, rhs, .. } => {
+            collect_operand_vregs(lhs, out);
+            collect_operand_vregs(rhs, out);
+        }
+        LirRvalue::AddressOf(place) | LirRvalue::Load(place) => {
+            collect_place_vregs(place, out);
+        }
+    }
+}
+
+fn collect_operand_vregs(operand: &LirOperand, out: &mut Vec<VRegId>) {
+    match operand {
+        LirOperand::Copy(place) | LirOperand::Move(place) => collect_place_vregs(place, out),
+        LirOperand::Const(_) => {}
+    }
+}
+
+fn collect_place_vregs(place: &LirPlace, out: &mut Vec<VRegId>) {
+    match place {
+        LirPlace::VReg(vreg) => push_unique_vreg(out, *vreg),
+        LirPlace::Deref(address) => collect_operand_vregs(address, out),
+        LirPlace::Index { base, index, .. } => {
+            collect_place_vregs(base, out);
+            collect_operand_vregs(index, out);
+        }
+        LirPlace::FrameObject(_) | LirPlace::Global(_) => {}
+    }
+}
+
+fn push_unique_vreg(vregs: &mut Vec<VRegId>, vreg: VRegId) {
+    if !vregs.contains(&vreg) {
+        vregs.push(vreg);
+    }
+}
+
+fn kill_cse_vreg(vreg: VRegId, pure_values: &mut HashMap<String, CseEntry>) {
+    pure_values.retain(|_, entry| entry.value != vreg && !entry.uses.contains(&vreg));
+}
+
+fn copy_vreg(vreg: VRegId) -> LirOperand {
+    LirOperand::Copy(Box::new(LirPlace::VReg(vreg)))
 }
 
 fn rewrite_terminator(terminator: &mut LirTerminator, copies: &mut HashMap<u32, VRegId>) {
