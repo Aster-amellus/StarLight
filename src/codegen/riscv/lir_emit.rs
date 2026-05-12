@@ -57,9 +57,16 @@ impl LirRiscvCodegen {
             self.emit_function(program, function, &mut out)?;
         }
 
-        if !program.globals.is_empty() {
+        if program
+            .globals
+            .iter()
+            .any(|global| matches!(global.init, GlobalInit::ConstWords(_)))
+        {
             out.push("\t.data".to_string());
             for global in &program.globals {
+                let GlobalInit::ConstWords(words) = &global.init else {
+                    continue;
+                };
                 let name = symbol_name(program, global.symbol)?;
                 let bytes = global
                     .object
@@ -69,10 +76,30 @@ impl LirRiscvCodegen {
                 out.push(format!("\t.globl {name}"));
                 out.push(format!("\t.p2align {}", if bytes >= 8 { 3 } else { 2 }));
                 out.push(format!("{name}:"));
-                match &global.init {
-                    GlobalInit::Zero => out.push(format!("\t.zero {bytes}")),
-                    GlobalInit::ConstWords(words) => emit_const_words(&mut out, words),
+                emit_const_words(&mut out, words);
+            }
+        }
+
+        if program
+            .globals
+            .iter()
+            .any(|global| matches!(global.init, GlobalInit::Zero))
+        {
+            out.push("\t.bss".to_string());
+            for global in &program.globals {
+                if !matches!(global.init, GlobalInit::Zero) {
+                    continue;
                 }
+                let name = symbol_name(program, global.symbol)?;
+                let bytes = global
+                    .object
+                    .as_ref()
+                    .map(|object| object.element_count() as i64 * 4)
+                    .unwrap_or(4);
+                out.push(format!("\t.globl {name}"));
+                out.push(format!("\t.p2align {}", if bytes >= 8 { 3 } else { 2 }));
+                out.push(format!("{name}:"));
+                out.push(format!("\t.zero {bytes}"));
             }
         }
 
