@@ -266,7 +266,7 @@ impl LirRiscvCodegen {
         match target {
             ParamTarget::VReg(vreg) => {
                 if let Some(reg) = cx.allocated_reg(vreg) {
-                    out.push(format!("\tmv {}, {src}", reg.name()));
+                    emit_move_int(out, reg.name(), src);
                 } else {
                     let slot = cx.vreg_slot(vreg)?;
                     self.store_int_reg_to_slot(out, src, slot, ty);
@@ -312,6 +312,13 @@ impl LirRiscvCodegen {
                 element,
             } => {
                 self.emit_place_addr(program, function, place, cx)?;
+                if *elements <= 32 {
+                    for index in 0..*elements {
+                        cx.line(format!("\tsw zero, {}(t0)", index * 4));
+                    }
+                    let _ = element;
+                    return Ok(());
+                }
                 cx.line("\tmv t1, t0");
                 cx.line(format!("\tli t2, {elements}"));
                 let loop_label = format!(".L_{}_zero_{}", cx.label_base, cx.asm.len());
@@ -553,7 +560,9 @@ impl LirRiscvCodegen {
                 let ret_ty = MirType::from_hir(function.sig.ret);
                 self.emit_operand(program, function, value, ret_ty, cx)?;
                 match ret_ty {
-                    MirType::I32 | MirType::Pointer { .. } => cx.line("\tmv a0, t0"),
+                    MirType::I32 | MirType::Pointer { .. } => {
+                        emit_move_int(&mut cx.asm, "a0", "t0");
+                    }
                     MirType::F32 => cx.line("\tfsgnj.s fa0, ft0, ft0"),
                     MirType::Void => {}
                 }
@@ -585,24 +594,18 @@ impl LirRiscvCodegen {
             .signature
             .as_ref()
             .ok_or_else(|| CompileError::new("internal error: missing call signature"))?;
-        let mut arg_tys = Vec::new();
-        for (index, arg) in args.iter().enumerate() {
-            let ty = sig
-                .params
-                .get(index)
-                .map(param_mir_type)
-                .unwrap_or(MirType::I32);
-            self.emit_operand(program, function, arg, ty, cx)?;
-            self.push_value(ty, cx);
-            arg_tys.push(ty);
-        }
+        let arg_tys = args
+            .iter()
+            .enumerate()
+            .map(|(index, _)| {
+                sig.params
+                    .get(index)
+                    .map(param_mir_type)
+                    .unwrap_or(MirType::I32)
+            })
+            .collect::<Vec<_>>();
 
-        let temp_bytes = (args.len() * 8) as i64;
         let call_area = align_to((stack_call_arg_count(&arg_tys) * 8) as i64, 16);
-        let pad = (16 - ((temp_bytes + call_area) % 16)) % 16;
-        if pad > 0 {
-            emit_adjust_sp(&mut cx.asm, -pad);
-        }
         if call_area > 0 {
             emit_adjust_sp(&mut cx.asm, -call_area);
         }
@@ -610,20 +613,19 @@ impl LirRiscvCodegen {
         let mut int_index = 0usize;
         let mut float_index = 0usize;
         let mut stack_index = 0usize;
-        for (index, ty) in arg_tys.iter().copied().enumerate() {
-            let offset = call_area + pad + ((args.len() - 1 - index) * 8) as i64;
+        for (arg, ty) in args.iter().zip(arg_tys.iter().copied()) {
             match ty {
                 MirType::F32 => {
                     if float_index < 8 {
-                        emit_load_float(
-                            &mut cx.asm,
+                        self.emit_float_arg_to_reg(
+                            program,
+                            function,
+                            arg,
                             &format!("fa{float_index}"),
-                            "sp",
-                            offset,
-                            "t6",
-                        );
+                            cx,
+                        )?;
                     } else {
-                        emit_load_float(&mut cx.asm, "ft0", "sp", offset, "t6");
+                        self.emit_operand(program, function, arg, ty, cx)?;
                         emit_store_float(&mut cx.asm, "ft0", "sp", (stack_index * 8) as i64, "t6");
                         stack_index += 1;
                     }
@@ -631,9 +633,16 @@ impl LirRiscvCodegen {
                 }
                 MirType::I32 | MirType::Pointer { .. } => {
                     if int_index < 8 {
-                        emit_load_reg(&mut cx.asm, &format!("a{int_index}"), "sp", offset, "t6");
+                        self.emit_int_arg_to_reg(
+                            program,
+                            function,
+                            arg,
+                            ty,
+                            &format!("a{int_index}"),
+                            cx,
+                        )?;
                     } else {
-                        emit_load_reg(&mut cx.asm, "t0", "sp", offset, "t6");
+                        self.emit_operand(program, function, arg, ty, cx)?;
                         emit_store_reg(&mut cx.asm, "t0", "sp", (stack_index * 8) as i64, "t6");
                         stack_index += 1;
                     }
@@ -644,21 +653,115 @@ impl LirRiscvCodegen {
         }
 
         cx.line(format!("\tcall {}", runtime_name(&symbol.name)));
-        let cleanup = temp_bytes + call_area + pad;
-        if cleanup > 0 {
-            emit_adjust_sp(&mut cx.asm, cleanup);
+        if call_area > 0 {
+            emit_adjust_sp(&mut cx.asm, call_area);
         }
 
         if let Some(destination) = destination {
             let ret_ty = MirType::from_hir(sig.ret);
-            match ret_ty {
-                MirType::I32 | MirType::Pointer { .. } => cx.line("\tmv t0, a0"),
-                MirType::F32 => cx.line("\tfsgnj.s ft0, fa0, fa0"),
-                MirType::Void => return Ok(()),
-            }
-            self.emit_store_place(program, function, destination, ret_ty, cx)?;
+            self.emit_call_result(program, function, destination, ret_ty, cx)?;
         }
         Ok(())
+    }
+
+    fn emit_int_arg_to_reg(
+        &self,
+        program: &LirProgram,
+        function: &LirFunction,
+        arg: &LirOperand,
+        ty: MirType,
+        dst: &str,
+        cx: &mut LirFunctionContext,
+    ) -> Result<(), CompileError> {
+        if self.is_simple_int_operand(function, arg) {
+            self.emit_simple_int_operand(function, arg, dst, cx)
+        } else {
+            self.emit_operand(program, function, arg, ty, cx)?;
+            emit_move_int(&mut cx.asm, dst, "t0");
+            Ok(())
+        }
+    }
+
+    fn emit_float_arg_to_reg(
+        &self,
+        program: &LirProgram,
+        function: &LirFunction,
+        arg: &LirOperand,
+        dst: &str,
+        cx: &mut LirFunctionContext,
+    ) -> Result<(), CompileError> {
+        self.emit_operand(program, function, arg, MirType::F32, cx)?;
+        emit_move_float_reg(&mut cx.asm, dst, "ft0");
+        Ok(())
+    }
+
+    fn emit_call_result(
+        &self,
+        program: &LirProgram,
+        function: &LirFunction,
+        destination: &LirPlace,
+        ret_ty: MirType,
+        cx: &mut LirFunctionContext,
+    ) -> Result<(), CompileError> {
+        match ret_ty {
+            MirType::I32 | MirType::Pointer { .. } => match destination {
+                LirPlace::VReg(vreg) => {
+                    if let Some(reg) = cx.allocated_reg(*vreg) {
+                        emit_move_int(&mut cx.asm, reg.name(), "a0");
+                    } else {
+                        let slot = cx.vreg_slot(*vreg)?.clone();
+                        self.store_int_reg_to_slot(&mut cx.asm, "a0", &slot, ret_ty);
+                    }
+                    Ok(())
+                }
+                LirPlace::FrameObject(object) => {
+                    let frame = function.frame_objects.get(*object).ok_or_else(|| {
+                        CompileError::new("internal error: invalid LIR frame object")
+                    })?;
+                    if frame.object.is_none() {
+                        let slot = cx.frame_slot(*object)?.clone();
+                        self.store_int_reg_to_slot(&mut cx.asm, "a0", &slot, ret_ty);
+                        Ok(())
+                    } else {
+                        emit_move_int(&mut cx.asm, "t0", "a0");
+                        self.emit_store_place(program, function, destination, ret_ty, cx)
+                    }
+                }
+                LirPlace::Global(_) | LirPlace::Deref(_) | LirPlace::Index { .. } => {
+                    emit_move_int(&mut cx.asm, "t0", "a0");
+                    self.emit_store_place(program, function, destination, ret_ty, cx)
+                }
+            },
+            MirType::F32 => match destination {
+                LirPlace::VReg(vreg) => {
+                    if let Some(reg) = cx.allocated_reg(*vreg) {
+                        emit_move_float_reg(&mut cx.asm, reg.name(), "fa0");
+                    } else {
+                        let slot = cx.vreg_slot(*vreg)?.clone();
+                        emit_store_float(&mut cx.asm, "fa0", "s0", slot.offset, "t6");
+                    }
+                    Ok(())
+                }
+                LirPlace::FrameObject(object) => {
+                    let frame = function.frame_objects.get(*object).ok_or_else(|| {
+                        CompileError::new("internal error: invalid LIR frame object")
+                    })?;
+                    if frame.object.is_none() {
+                        let slot = cx.frame_slot(*object)?.clone();
+                        emit_store_float(&mut cx.asm, "fa0", "s0", slot.offset, "t6");
+                        Ok(())
+                    } else {
+                        emit_move_float_reg(&mut cx.asm, "ft0", "fa0");
+                        self.emit_store_place(program, function, destination, ret_ty, cx)
+                    }
+                }
+                LirPlace::Global(_) | LirPlace::Deref(_) | LirPlace::Index { .. } => {
+                    emit_move_float_reg(&mut cx.asm, "ft0", "fa0");
+                    self.emit_store_place(program, function, destination, ret_ty, cx)
+                }
+            },
+            MirType::Void => Ok(()),
+        }
     }
 
     fn emit_rvalue(
@@ -1045,7 +1148,7 @@ impl LirRiscvCodegen {
                     "internal error: non-integer register used as an integer value",
                 ));
             }
-            cx.line(format!("\tmv {dst}, {}", reg.name()));
+            emit_move_int(&mut cx.asm, dst, reg.name());
             return Ok(());
         }
 
@@ -1355,7 +1458,7 @@ impl LirRiscvCodegen {
         match ty {
             MirType::F32 => emit_move_float_reg(&mut cx.asm, "ft0", reg.name()),
             MirType::I32 | MirType::Pointer { .. } => {
-                cx.line(format!("\tmv t0, {}", reg.name()));
+                emit_move_int(&mut cx.asm, "t0", reg.name());
             }
             MirType::Void => {}
         }
@@ -1365,7 +1468,7 @@ impl LirRiscvCodegen {
         match ty {
             MirType::F32 => emit_move_float_reg(&mut cx.asm, reg.name(), "ft0"),
             MirType::I32 | MirType::Pointer { .. } => {
-                cx.line(format!("\tmv {}, t0", reg.name()));
+                emit_move_int(&mut cx.asm, reg.name(), "t0");
             }
             MirType::Void => {}
         }
@@ -1643,6 +1746,12 @@ fn emit_i32_binary_from_named_regs(
         }
     }
     Ok(true)
+}
+
+fn emit_move_int(out: &mut Vec<String>, dst: &str, src: &str) {
+    if dst != src {
+        out.push(format!("\tmv {dst}, {src}"));
+    }
 }
 
 fn operand_mentions_vreg(operand: &LirOperand, vreg: VRegId) -> bool {

@@ -1,4 +1,4 @@
-use starlight_compiler::{CompileOptions, compile_to_asm_via_mir};
+use starlight_compiler::{CompileOptions, compile_to_asm, compile_to_asm_via_mir};
 
 fn mir_asm(source: &str) -> String {
     match compile_to_asm_via_mir(source, CompileOptions::default()) {
@@ -9,6 +9,13 @@ fn mir_asm(source: &str) -> String {
 
 fn optimized_mir_asm(source: &str) -> String {
     match compile_to_asm_via_mir(source, CompileOptions { optimize: true }) {
+        Ok(asm) => asm,
+        Err(err) => panic!("{err}"),
+    }
+}
+
+fn lir_asm(source: &str) -> String {
+    match compile_to_asm(source, CompileOptions::default()) {
         Ok(asm) => asm,
         Err(err) => panic!("{err}"),
     }
@@ -56,6 +63,35 @@ fn emits_calls_and_arrays_from_mir() {
     assert!(asm.contains("call putarray"));
     assert!(asm.contains("sw zero"));
     assert!(asm.contains("mul") || asm.contains("slli"));
+}
+
+#[test]
+fn passes_register_call_args_without_stack_bounce() {
+    let asm = lir_asm(
+        r#"
+        int main() {
+            putch(10);
+            return 0;
+        }
+        "#,
+    );
+    assert!(asm.contains("\tli a0, 10\n\tcall putch"));
+    assert!(!asm.contains("\tsd t0, 0(sp)\n\tld a0,"));
+}
+
+#[test]
+fn unrolls_small_zero_init() {
+    let asm = lir_asm(
+        r#"
+        int main() {
+            int a[4] = {1};
+            return a[3];
+        }
+        "#,
+    );
+    assert!(asm.contains("\tsw zero, 0(t0)"));
+    assert!(asm.contains("\tsw zero, 12(t0)"));
+    assert!(!asm.contains("_zero_"));
 }
 
 #[test]

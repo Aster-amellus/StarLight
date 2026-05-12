@@ -187,7 +187,9 @@ pub(crate) fn emit_addi_or_li_add(
     tmp: &str,
 ) {
     if imm == 0 {
-        out.push(format!("\tmv {dst}, {base}"));
+        if dst != base {
+            out.push(format!("\tmv {dst}, {base}"));
+        }
     } else if is_imm12(imm) {
         out.push(format!("\taddi {dst}, {base}, {imm}"));
     } else {
@@ -307,7 +309,9 @@ pub(crate) fn emit_load_double(
 }
 
 pub(crate) fn emit_move_float_reg(out: &mut Vec<String>, dst: &str, src: &str) {
-    out.push(format!("\tfsgnj.s {dst}, {src}, {src}"));
+    if dst != src {
+        out.push(format!("\tfsgnj.s {dst}, {src}, {src}"));
+    }
 }
 
 pub(crate) fn emit_signed_div_pow2(out: &mut Vec<String>, divisor: i32) {
