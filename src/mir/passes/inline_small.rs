@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::CompileError;
 use crate::mir::passes::MirPass;
@@ -20,10 +20,11 @@ impl MirPass for InlineSmall {
 
     fn run(&mut self, program: &mut MirProgram) -> Result<(), CompileError> {
         for _ in 0..MAX_INLINE_ROUNDS {
+            let call_graph = collect_call_graph(program);
             let candidates = program
                 .functions
                 .iter()
-                .filter(|function| is_inline_candidate(function))
+                .filter(|function| is_inline_candidate(function, &call_graph))
                 .map(|function| (function.symbol.raw(), function.clone()))
                 .collect::<BTreeMap<_, _>>();
 
@@ -157,30 +158,57 @@ fn inline_call(
     Ok(())
 }
 
-fn is_inline_candidate(function: &MirFunction) -> bool {
+fn collect_call_graph(program: &MirProgram) -> BTreeMap<u32, Vec<u32>> {
+    program
+        .functions
+        .iter()
+        .map(|function| {
+            let mut callees = Vec::new();
+            for (_, block) in function.blocks.iter() {
+                if let Terminator::Call { callee, .. } = block.terminator {
+                    let callee = callee.raw();
+                    if !callees.contains(&callee) {
+                        callees.push(callee);
+                    }
+                }
+            }
+            (function.symbol.raw(), callees)
+        })
+        .collect()
+}
+
+fn is_inline_candidate(function: &MirFunction, call_graph: &BTreeMap<u32, Vec<u32>>) -> bool {
     if function.blocks.len() > MAX_INLINE_BLOCKS {
         return false;
     }
-    let mut statement_count = 0usize;
-    for (_, local) in function.locals.iter() {
-        if local
-            .object
-            .as_ref()
-            .is_some_and(|object| !object.dims.is_empty())
-        {
-            return false;
-        }
+    if function_is_recursive(function.symbol.raw(), call_graph) {
+        return false;
     }
+    let mut statement_count = 0usize;
     for (_, block) in function.blocks.iter() {
         statement_count += block.statements.len();
         if statement_count > MAX_INLINE_STATEMENTS {
             return false;
         }
-        if matches!(block.terminator, Terminator::Call { .. }) {
-            return false;
-        }
     }
     true
+}
+
+fn function_is_recursive(symbol: u32, call_graph: &BTreeMap<u32, Vec<u32>>) -> bool {
+    let mut stack = call_graph.get(&symbol).cloned().unwrap_or_default();
+    let mut seen = BTreeSet::new();
+    while let Some(callee) = stack.pop() {
+        if callee == symbol {
+            return true;
+        }
+        if !seen.insert(callee) {
+            continue;
+        }
+        if let Some(next) = call_graph.get(&callee) {
+            stack.extend(next.iter().copied());
+        }
+    }
+    false
 }
 
 fn clone_inline_local(local: &LocalDecl) -> LocalDecl {

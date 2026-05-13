@@ -15,6 +15,7 @@ use starlight_compiler::mir::passes::dead_temp::DeadTempElim;
 use starlight_compiler::mir::passes::defer_zero_init::DeferZeroInit;
 use starlight_compiler::mir::passes::digit_extract::DigitExtract;
 use starlight_compiler::mir::passes::function_dce::FunctionDce;
+use starlight_compiler::mir::passes::inline_small::InlineSmall;
 use starlight_compiler::mir::passes::inst_simplify::InstSimplify;
 use starlight_compiler::mir::passes::licm::LicmLite;
 use starlight_compiler::mir::passes::load_store::LoadStoreForward;
@@ -1027,6 +1028,326 @@ fn digit_extract_rewrites_get_num_pos_call() {
             .iter()
             .all(|(_, block)| !matches!(block.terminator, Terminator::Call { .. }))
     );
+}
+
+#[test]
+fn inline_small_inlines_leaf_function_with_array_local() {
+    let mut symbols = SymbolTable::new();
+    let main = symbols.alloc(function_symbol(
+        "main",
+        FunctionSig {
+            ret: HirType::I32,
+            params: Vec::new(),
+        },
+    ));
+    let callee = symbols.alloc(function_symbol(
+        "callee",
+        FunctionSig {
+            ret: HirType::I32,
+            params: Vec::new(),
+        },
+    ));
+
+    let mut main_locals = Arena::new();
+    let result = push_i32_local(&mut main_locals, "result");
+    let mut main_blocks = Arena::new();
+    main_blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Call {
+            callee,
+            args: Vec::new(),
+            destination: Some(Place::Local(result)),
+            target: BasicBlockId::from_raw(1),
+        },
+    });
+    main_blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(result))),
+    });
+
+    let mut callee_locals = Arena::new();
+    let arr = callee_locals.push(LocalDecl {
+        name: Some("arr".to_string()),
+        ty: MirType::I32,
+        object: Some(starlight_compiler::mir::MirObjectType {
+            element: ScalarType::I32,
+            dims: vec![4],
+        }),
+        kind: LocalKind::Source,
+    });
+    let mut callee_blocks = Arena::new();
+    callee_blocks.push(BasicBlock {
+        statements: vec![zero_init_i32(arr, 4)],
+        terminator: Terminator::Return(Some(const_i32(7))),
+    });
+
+    let mut program = MirProgram {
+        symbols,
+        globals: Vec::new(),
+        functions: vec![
+            MirFunction {
+                symbol: main,
+                sig: FunctionSig {
+                    ret: HirType::I32,
+                    params: Vec::new(),
+                },
+                locals: main_locals,
+                blocks: main_blocks,
+                entry: BasicBlockId::from_raw(0),
+            },
+            MirFunction {
+                symbol: callee,
+                sig: FunctionSig {
+                    ret: HirType::I32,
+                    params: Vec::new(),
+                },
+                locals: callee_locals,
+                blocks: callee_blocks,
+                entry: BasicBlockId::from_raw(0),
+            },
+        ],
+    };
+
+    let mut pass = InlineSmall;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let main_function = &program.functions[0];
+    assert!(
+        main_function
+            .blocks
+            .iter()
+            .all(|(_, block)| !matches!(block.terminator, Terminator::Call { .. }))
+    );
+    assert!(main_function.locals.iter().any(|(_, local)| {
+        local
+            .object
+            .as_ref()
+            .is_some_and(|object| object.dims.as_slice() == [4])
+    }));
+}
+
+#[test]
+fn inline_small_inlines_non_recursive_nested_calls() {
+    let mut symbols = SymbolTable::new();
+    let main = symbols.alloc(function_symbol(
+        "main",
+        FunctionSig {
+            ret: HirType::I32,
+            params: Vec::new(),
+        },
+    ));
+    let wrapper = symbols.alloc(function_symbol(
+        "wrapper",
+        FunctionSig {
+            ret: HirType::I32,
+            params: Vec::new(),
+        },
+    ));
+    let leaf = symbols.alloc(function_symbol(
+        "leaf",
+        FunctionSig {
+            ret: HirType::I32,
+            params: Vec::new(),
+        },
+    ));
+
+    let mut main_locals = Arena::new();
+    let main_result = push_i32_local(&mut main_locals, "result");
+    let mut main_blocks = Arena::new();
+    main_blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Call {
+            callee: wrapper,
+            args: Vec::new(),
+            destination: Some(Place::Local(main_result)),
+            target: BasicBlockId::from_raw(1),
+        },
+    });
+    main_blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(main_result))),
+    });
+
+    let mut wrapper_locals = Arena::new();
+    let wrapper_result = push_temp_i32_local(&mut wrapper_locals, "result");
+    let mut wrapper_blocks = Arena::new();
+    wrapper_blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Call {
+            callee: leaf,
+            args: Vec::new(),
+            destination: Some(Place::Local(wrapper_result)),
+            target: BasicBlockId::from_raw(1),
+        },
+    });
+    wrapper_blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(wrapper_result))),
+    });
+
+    let leaf_locals = Arena::new();
+    let mut leaf_blocks = Arena::new();
+    leaf_blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(const_i32(11))),
+    });
+
+    let mut program = MirProgram {
+        symbols,
+        globals: Vec::new(),
+        functions: vec![
+            MirFunction {
+                symbol: main,
+                sig: FunctionSig {
+                    ret: HirType::I32,
+                    params: Vec::new(),
+                },
+                locals: main_locals,
+                blocks: main_blocks,
+                entry: BasicBlockId::from_raw(0),
+            },
+            MirFunction {
+                symbol: wrapper,
+                sig: FunctionSig {
+                    ret: HirType::I32,
+                    params: Vec::new(),
+                },
+                locals: wrapper_locals,
+                blocks: wrapper_blocks,
+                entry: BasicBlockId::from_raw(0),
+            },
+            MirFunction {
+                symbol: leaf,
+                sig: FunctionSig {
+                    ret: HirType::I32,
+                    params: Vec::new(),
+                },
+                locals: leaf_locals,
+                blocks: leaf_blocks,
+                entry: BasicBlockId::from_raw(0),
+            },
+        ],
+    };
+
+    let mut pass = InlineSmall;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let main_function = &program.functions[0];
+    assert!(
+        main_function
+            .blocks
+            .iter()
+            .all(|(_, block)| !matches!(block.terminator, Terminator::Call { .. }))
+    );
+    assert!(
+        main_function
+            .blocks
+            .iter()
+            .flat_map(|(_, block)| block.statements.iter())
+            .any(|statement| matches!(
+                statement,
+                Statement::Assign {
+                    rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(11))),
+                    ..
+                }
+            ))
+    );
+}
+
+#[test]
+fn inline_small_rejects_recursive_candidates() {
+    let mut symbols = SymbolTable::new();
+    let main = symbols.alloc(function_symbol(
+        "main",
+        FunctionSig {
+            ret: HirType::I32,
+            params: Vec::new(),
+        },
+    ));
+    let recursive = symbols.alloc(function_symbol(
+        "recursive",
+        FunctionSig {
+            ret: HirType::I32,
+            params: Vec::new(),
+        },
+    ));
+
+    let mut main_locals = Arena::new();
+    let main_result = push_i32_local(&mut main_locals, "result");
+    let mut main_blocks = Arena::new();
+    main_blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Call {
+            callee: recursive,
+            args: Vec::new(),
+            destination: Some(Place::Local(main_result)),
+            target: BasicBlockId::from_raw(1),
+        },
+    });
+    main_blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(main_result))),
+    });
+
+    let mut recursive_locals = Arena::new();
+    let recursive_result = push_temp_i32_local(&mut recursive_locals, "result");
+    let mut recursive_blocks = Arena::new();
+    recursive_blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Call {
+            callee: recursive,
+            args: Vec::new(),
+            destination: Some(Place::Local(recursive_result)),
+            target: BasicBlockId::from_raw(1),
+        },
+    });
+    recursive_blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(recursive_result))),
+    });
+
+    let mut program = MirProgram {
+        symbols,
+        globals: Vec::new(),
+        functions: vec![
+            MirFunction {
+                symbol: main,
+                sig: FunctionSig {
+                    ret: HirType::I32,
+                    params: Vec::new(),
+                },
+                locals: main_locals,
+                blocks: main_blocks,
+                entry: BasicBlockId::from_raw(0),
+            },
+            MirFunction {
+                symbol: recursive,
+                sig: FunctionSig {
+                    ret: HirType::I32,
+                    params: Vec::new(),
+                },
+                locals: recursive_locals,
+                blocks: recursive_blocks,
+                entry: BasicBlockId::from_raw(0),
+            },
+        ],
+    };
+
+    let mut pass = InlineSmall;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert!(program.functions[0].blocks.iter().any(|(_, block)| {
+        matches!(
+            block.terminator,
+            Terminator::Call { callee, .. } if callee == recursive
+        )
+    }));
 }
 
 #[test]
