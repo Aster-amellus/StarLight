@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::CompileError;
 use crate::mir::passes::MirPass;
@@ -22,12 +22,13 @@ impl MirPass for CopyProp {
 }
 
 fn propagate_function(function: &mut MirFunction) {
+    let address_taken = address_taken_locals(function);
     for (_, block) in function.blocks.iter_mut() {
-        propagate_block(block);
+        propagate_block(block, &address_taken);
     }
 }
 
-fn propagate_block(block: &mut BasicBlock) {
+fn propagate_block(block: &mut BasicBlock, address_taken: &BTreeSet<u32>) {
     let mut copies = BTreeMap::<u32, Operand>::new();
     for statement in &mut block.statements {
         match statement {
@@ -36,23 +37,27 @@ fn propagate_block(block: &mut BasicBlock) {
                 rewrite_rvalue_operands(rvalue, &copies);
                 if let Place::Local(local) = place {
                     kill_local(*local, &mut copies);
-                    if let Rvalue::Use(operand) = rvalue {
-                        if let Some(operand) = simple_replacement(operand, *local) {
-                            copies.insert(local.raw(), operand);
+                    if !address_taken.contains(&local.raw()) {
+                        if let Rvalue::Use(operand) = rvalue {
+                            if let Some(operand) =
+                                simple_replacement(operand, *local, address_taken)
+                            {
+                                copies.insert(local.raw(), operand);
+                            }
                         }
                     }
                 } else {
-                    copies.clear();
+                    retain_safe_across_memory_write(&mut copies, address_taken);
                 }
             }
             Statement::Store { address, value, .. } => {
                 rewrite_operand(address, &copies);
                 rewrite_operand(value, &copies);
-                copies.clear();
+                retain_safe_across_memory_write(&mut copies, address_taken);
             }
             Statement::ZeroInit { place, .. } => {
                 rewrite_place_operands(place, &copies);
-                copies.clear();
+                retain_safe_across_memory_write(&mut copies, address_taken);
             }
         }
     }
@@ -124,14 +129,67 @@ fn rewrite_place_operands(place: &mut Place, copies: &BTreeMap<u32, Operand>) {
     }
 }
 
-fn simple_replacement(operand: &Operand, assigned: LocalId) -> Option<Operand> {
+fn simple_replacement(
+    operand: &Operand,
+    assigned: LocalId,
+    address_taken: &BTreeSet<u32>,
+) -> Option<Operand> {
     match operand {
         Operand::Const(_) => Some(operand.clone()),
         Operand::Copy(place) => match place.as_ref() {
-            Place::Local(local) if *local != assigned => Some(operand.clone()),
+            Place::Local(local) if *local != assigned && !address_taken.contains(&local.raw()) => {
+                Some(operand.clone())
+            }
             _ => None,
         },
         Operand::Move(_) => None,
+    }
+}
+
+fn retain_safe_across_memory_write(
+    copies: &mut BTreeMap<u32, Operand>,
+    address_taken: &BTreeSet<u32>,
+) {
+    copies.retain(|assigned, operand| {
+        !address_taken.contains(assigned)
+            && operand_safe_across_memory_write(operand, address_taken)
+    });
+}
+
+fn operand_safe_across_memory_write(operand: &Operand, address_taken: &BTreeSet<u32>) -> bool {
+    match operand {
+        Operand::Const(_) => true,
+        Operand::Copy(place) => matches!(
+            place.as_ref(),
+            Place::Local(local) if !address_taken.contains(&local.raw())
+        ),
+        Operand::Move(_) => false,
+    }
+}
+
+fn address_taken_locals(function: &MirFunction) -> BTreeSet<u32> {
+    let mut locals = BTreeSet::new();
+    for (_, block) in function.blocks.iter() {
+        for statement in &block.statements {
+            if let Statement::Assign {
+                rvalue: Rvalue::AddressOf(place),
+                ..
+            } = statement
+            {
+                mark_addressed_place(place, &mut locals);
+            }
+        }
+    }
+    locals
+}
+
+fn mark_addressed_place(place: &Place, out: &mut BTreeSet<u32>) {
+    match place {
+        Place::Local(local) => {
+            out.insert(local.raw());
+        }
+        Place::Global(_) | Place::Deref(_) => {}
+        Place::Index { base, .. } => mark_addressed_place(base, out),
     }
 }
 

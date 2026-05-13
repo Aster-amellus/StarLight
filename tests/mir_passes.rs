@@ -695,7 +695,7 @@ fn inst_simplify_removes_redundant_bool_ne_zero() {
 }
 
 #[test]
-fn copy_prop_rewrites_copy_chain_and_clears_on_store() {
+fn copy_prop_rewrites_copy_chain_across_unrelated_store() {
     let mut locals = Arena::new();
     let x = push_i32_local(&mut locals, "x");
     let first = push_temp_i32_local(&mut locals, "first");
@@ -737,15 +737,70 @@ fn copy_prop_rewrites_copy_chain_and_clears_on_store() {
     assert_eq!(block.statements[1], assign_i32(first, 7));
     assert_eq!(block.statements[2], assign_i32(second, 7));
     assert_eq!(
-        block.statements[4],
+        block.statements[3],
+        Statement::Store {
+            address: const_i32(0),
+            value: const_i32(7),
+            ty: ScalarType::I32,
+        }
+    );
+    assert_eq!(block.statements[4], assign_i32(after_store, 7));
+    assert_eq!(block.terminator, Terminator::Return(Some(const_i32(7))));
+}
+
+#[test]
+fn copy_prop_does_not_forward_address_taken_local_across_store() {
+    let mut locals = Arena::new();
+    let x = push_i32_local(&mut locals, "x");
+    let ptr = push_temp_pointer_local(&mut locals, "ptr");
+    let first = push_temp_i32_local(&mut locals, "first");
+    let after_store = push_temp_i32_local(&mut locals, "after_store");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            assign_i32(x, 7),
+            Statement::Assign {
+                place: Place::Local(ptr),
+                rvalue: Rvalue::AddressOf(Place::Local(x)),
+            },
+            Statement::Assign {
+                place: Place::Local(first),
+                rvalue: Rvalue::Use(copy_local(x)),
+            },
+            Statement::Store {
+                address: copy_local(ptr),
+                value: const_i32(9),
+                ty: ScalarType::I32,
+            },
+            Statement::Assign {
+                place: Place::Local(after_store),
+                rvalue: Rvalue::Use(copy_local(first)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(after_store))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = CopyProp;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 0);
+    assert_eq!(
+        block.statements[2],
         Statement::Assign {
-            place: Place::Local(after_store),
+            place: Place::Local(first),
             rvalue: Rvalue::Use(copy_local(x)),
         }
     );
     assert_eq!(
-        block.terminator,
-        Terminator::Return(Some(copy_local(second)))
+        block.statements[4],
+        Statement::Assign {
+            place: Place::Local(after_store),
+            rvalue: Rvalue::Use(copy_local(first)),
+        }
     );
 }
 
