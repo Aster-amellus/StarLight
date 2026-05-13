@@ -382,15 +382,39 @@ run_neo_functional() {
   run_functional "$cases_dir" "$out_root"
 }
 
+bench_default_runs() {
+  if [[ "${STARLIGHT_BENCH_PROFILE:-local}" == "full" ]]; then
+    printf '5\n'
+  else
+    printf '3\n'
+  fi
+}
+
+bench_default_iterations() {
+  if [[ "${STARLIGHT_BENCH_PROFILE:-local}" == "full" ]]; then
+    printf '3\n'
+  else
+    printf '1\n'
+  fi
+}
+
+bench_default_warmup_runs() {
+  if [[ "${STARLIGHT_BENCH_PROFILE:-local}" == "full" ]]; then
+    printf '1\n'
+  else
+    printf '0\n'
+  fi
+}
+
 run_timed() {
   local elf="$1"
   local input_file="$2"
   local stdout_prefix="$3"
   local stderr_prefix="$4"
   local time_prefix="$5"
-  local runs="${RUNS:-5}"
-  local iterations="${BENCH_ITERATIONS:-3}"
-  local warmup_runs="${BENCH_WARMUP_RUNS:-1}"
+  local runs="${RUNS:-$(bench_default_runs)}"
+  local iterations="${BENCH_ITERATIONS:-$(bench_default_iterations)}"
+  local warmup_runs="${BENCH_WARMUP_RUNS:-$(bench_default_warmup_runs)}"
   local timeout_limit="${TIMEOUT:-60s}"
   local time_mode="${BENCH_TIME_MODE:-median}"
   local time_source="${BENCH_TIME_SOURCE:-wall}"
@@ -651,9 +675,9 @@ run_bench() {
   write_toolchain_report "$out_root"
   {
     printf 'cases_dir=%s\n' "$cases_dir"
-    printf 'runs=%s\n' "${RUNS:-5}"
-    printf 'bench_iterations=%s\n' "${BENCH_ITERATIONS:-3}"
-    printf 'bench_warmup_runs=%s\n' "${BENCH_WARMUP_RUNS:-1}"
+    printf 'runs=%s\n' "${RUNS:-$(bench_default_runs)}"
+    printf 'bench_iterations=%s\n' "${BENCH_ITERATIONS:-$(bench_default_iterations)}"
+    printf 'bench_warmup_runs=%s\n' "${BENCH_WARMUP_RUNS:-$(bench_default_warmup_runs)}"
     printf 'bench_time_mode=%s\n' "${BENCH_TIME_MODE:-median}"
     printf 'bench_time_source=%s\n' "${BENCH_TIME_SOURCE:-wall}"
     printf 'bench_output_oracle=%s\n' "${BENCH_OUTPUT_ORACLE:-gcc}"

@@ -119,14 +119,14 @@ GCC baseline comparison:
   return value is judged by the output diff rather than treated as a process
   failure. Compile failures, link failures, output mismatches, and timeouts keep
   their artifacts but have `score=NA`.
-- Timings use untimed warmup, multiple measured batches, and multiple QEMU
-  executions per batch. `gcc_sec` and `starlight_sec` are selected per-run
-  average seconds, defaulting to the median batch. `gcc_spread_pct` and
-  `starlight_spread_pct` show `(max - min) / median * 100` across measured
-  batches; high spread means the host/container is too noisy for that case.
-- Precision knobs: `RUNS` defaults to `5`, `BENCH_ITERATIONS` to `3`,
-  `BENCH_WARMUP_RUNS` to `1`, `BENCH_TIME_MODE` to `median`, and
-  `SCORE_PRECISION` to `9`.
+- Local-profile timings default to 3 measured QEMU runs per compiler
+  (`RUNS=3`, `BENCH_ITERATIONS=1`, no warmup). Use
+  `STARLIGHT_BENCH_PROFILE=full` or set `RUNS`/`BENCH_ITERATIONS` explicitly
+  when you need the older heavier sampling. `gcc_sec` and `starlight_sec` are
+  selected per-run average seconds, defaulting to the median batch.
+- Precision knobs: `BENCH_TIME_MODE` defaults to `median`, and
+  `SCORE_PRECISION` to `9`. `RUNS`, `BENCH_ITERATIONS`, and
+  `BENCH_WARMUP_RUNS` use the local/full profile defaults unless explicitly set.
 - Very small programs are still dominated by QEMU process startup. Use
   `Test_Cases/h_functional` or `Test_Cases/RISCV-1` for useful speed signals;
   if `*_spread_pct` is high, increase `RUNS`/`BENCH_ITERATIONS` or rerun on a

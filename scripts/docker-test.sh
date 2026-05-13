@@ -29,13 +29,13 @@ environment:
   STARLIGHT_SKIP_BENCH      set to 1 to skip all GCC -O2 bench suites in all mode
   STARLIGHT_SKIP_NEO        set to 1 to skip neo functional in all mode
   NEO_HOST_ROOT             host path mounted as /neo-compiler, default ~/neo-compiler
-  RUNS                      measured timing batches, default 5
-  BENCH_ITERATIONS          qemu executions per measured batch, default 3
-  BENCH_WARMUP_RUNS         untimed warmup executions, default 1
+  RUNS                      measured timing batches, default local=3, full=5
+  BENCH_ITERATIONS          qemu executions per measured batch, default local=1, full=3
+  BENCH_WARMUP_RUNS         untimed warmup executions, default local=0, full=1
   BENCH_TIME_MODE           median or best, default median
   BENCH_TIME_SOURCE         wall, auto, or sysy; default wall matches the local runner process time
   BENCH_OUTPUT_ORACLE       gcc or expected; default gcc compares StarLight output with GCC output
-  STARLIGHT_BENCH_PROFILE   local or full, default local; local skips known-bad local benchmark cases
+  STARLIGHT_BENCH_PROFILE   local or full, default local; local uses quick timing and skips known-bad cases
   SCORE_PRECISION           score decimal places, default 9
   FUNCTIONAL_CASES          whitespace/comma separated functional case names or .sy paths
   BENCH_CASES               whitespace/comma separated benchmark case names or .sy paths
