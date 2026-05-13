@@ -1276,6 +1276,44 @@ fn dead_store_elim_keeps_write_read_before_overwrite() {
 }
 
 #[test]
+fn dead_store_elim_keeps_tracking_unrelated_writes_across_load() {
+    let mut locals = Arena::new();
+    let x = push_i32_local(&mut locals, "x");
+    let loaded = push_temp_i32_local(&mut locals, "loaded");
+    let global = SymbolId::from_raw(1);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            assign_i32(x, 1),
+            Statement::Assign {
+                place: Place::Local(loaded),
+                rvalue: Rvalue::Load(Place::Global(global)),
+            },
+            assign_i32(x, 2),
+        ],
+        terminator: Terminator::Return(Some(copy_local(x))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = DeadStoreElim;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 0);
+    assert_eq!(block.statements.len(), 2);
+    assert!(matches!(
+        &block.statements[0],
+        Statement::Assign {
+            place: Place::Local(local),
+            rvalue: Rvalue::Load(Place::Global(symbol)),
+        } if *local == loaded && *symbol == global
+    ));
+    assert_eq!(block.statements[1], assign_i32(x, 2));
+}
+
+#[test]
 fn reuse_update_store_address_introduces_address_temp() {
     let mut locals = Arena::new();
     let index = push_i32_local(&mut locals, "i");

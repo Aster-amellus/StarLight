@@ -64,11 +64,7 @@ fn eliminate_block(
     for (index, statement) in block.statements.iter().enumerate() {
         kill_reads(statement, &mut last_write, local_info, address_taken);
         match statement {
-            Statement::Assign { place, rvalue } => {
-                if !rvalue_is_side_effect_free(rvalue) {
-                    last_write.clear();
-                    continue;
-                }
+            Statement::Assign { place, .. } => {
                 record_write(
                     index,
                     place,
@@ -314,10 +310,6 @@ fn place_has_const_index_path(place: &Place) -> bool {
         }
         Place::Deref(_) => false,
     }
-}
-
-fn rvalue_is_side_effect_free(rvalue: &Rvalue) -> bool {
-    !matches!(rvalue, Rvalue::Load(_))
 }
 
 fn address_taken_locals(function: &MirFunction) -> HashSet<LocalId> {
