@@ -52,6 +52,60 @@ pub fn lower_ssa_to_lir(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SsaLirProfitability {
+    pub block_count: usize,
+    pub phi_count: usize,
+    pub phi_copy_count: usize,
+    pub loop_phi_copy_count: usize,
+    pub estimated_edge_copy_cost: usize,
+}
+
+impl SsaLirProfitability {
+    pub fn should_lower_via_ssa(self) -> bool {
+        self.estimated_edge_copy_cost <= 8 && self.loop_phi_copy_count <= 4
+    }
+}
+
+pub fn estimate_ssa_lir_profitability(function: &SsaFunction) -> SsaLirProfitability {
+    let mut phi_count = 0usize;
+    let mut phi_copy_count = 0usize;
+    let mut loop_phi_copy_count = 0usize;
+    let mut edge_copy_counts = BTreeMap::<(u32, u32), usize>::new();
+
+    for (block_id, block) in function.blocks.iter() {
+        phi_count += block.phis.len();
+        for phi in &block.phis {
+            for incoming in &phi.incomings {
+                if incoming.value == phi.dst {
+                    continue;
+                }
+                phi_copy_count += 1;
+                *edge_copy_counts
+                    .entry((incoming.block.raw(), block_id.raw()))
+                    .or_default() += 1;
+                if incoming.block.raw() >= block_id.raw() {
+                    loop_phi_copy_count += 1;
+                }
+            }
+        }
+    }
+
+    let estimated_edge_copy_cost = edge_copy_counts
+        .values()
+        .copied()
+        .map(|copies| copies + usize::from(copies > 1))
+        .sum();
+
+    SsaLirProfitability {
+        block_count: function.blocks.len(),
+        phi_count,
+        phi_copy_count,
+        loop_phi_copy_count,
+        estimated_edge_copy_cost,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum LocalBinding {
     Frame(FrameObjectId),

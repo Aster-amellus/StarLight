@@ -4,11 +4,12 @@ use starlight_compiler::hir::{
 };
 use starlight_compiler::lir::{
     LirBlock, LirFunction, LirOperand, LirPlace, LirProgram, LirRvalue, LirStatement,
-    LirTerminator, VRegDecl, run_lir_cleanup,
+    LirTerminator, VRegDecl, estimate_ssa_lir_profitability, run_lir_cleanup,
 };
 use starlight_compiler::mir::{BasicBlockId, LocalKind, MirBinaryOp, MirType};
 use starlight_compiler::{
-    CompileOptions, build_lir, build_lir_via_ssa, compile_to_lir_dump, compile_to_lir_dump_via_ssa,
+    CompileOptions, build_lir, build_lir_via_ssa, build_ssa_with_options, compile_to_lir_dump,
+    compile_to_lir_dump_via_ssa,
 };
 
 fn lir_dump(source: &str) -> String {
@@ -296,6 +297,56 @@ fn optimized_lir_lowers_loop_phi_swaps_as_parallel_copies() {
     });
 
     assert!(has_phi_temp);
+}
+
+#[test]
+fn ssa_lir_profitability_accepts_low_phi_functions() {
+    let program = match build_ssa_with_options(
+        "int main(){ int a = 1; int b = 2; return a + b; }",
+        CompileOptions { optimize: true },
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let estimate = estimate_ssa_lir_profitability(&program.functions[0]);
+
+    assert_eq!(estimate.phi_copy_count, 0);
+    assert!(estimate.should_lower_via_ssa());
+}
+
+#[test]
+fn ssa_lir_profitability_rejects_loop_phi_copy_pressure() {
+    let program = match build_ssa_with_options(
+        r#"
+        int main() {
+            int n = getint();
+            int a = 1;
+            int b = 2;
+            int c = 3;
+            int d = 4;
+            int e = 5;
+            int i = 0;
+            while (i < n) {
+                int t = a;
+                a = b;
+                b = c;
+                c = d;
+                d = e;
+                e = t;
+                i = i + 1;
+            }
+            return a + b + c + d + e;
+        }
+        "#,
+        CompileOptions { optimize: true },
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let estimate = estimate_ssa_lir_profitability(&program.functions[0]);
+
+    assert!(estimate.loop_phi_copy_count > 4);
+    assert!(!estimate.should_lower_via_ssa());
 }
 
 #[test]
