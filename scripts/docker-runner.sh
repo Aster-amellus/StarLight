@@ -393,7 +393,7 @@ run_timed() {
   local warmup_runs="${BENCH_WARMUP_RUNS:-1}"
   local timeout_limit="${TIMEOUT:-60s}"
   local time_mode="${BENCH_TIME_MODE:-median}"
-  local time_source="${BENCH_TIME_SOURCE:-auto}"
+  local time_source="${BENCH_TIME_SOURCE:-wall}"
   local times_file="${time_prefix}.times.tsv"
   local sorted_file="${time_prefix}.times.sorted.tsv"
   local warmup
@@ -655,7 +655,8 @@ run_bench() {
     printf 'bench_iterations=%s\n' "${BENCH_ITERATIONS:-3}"
     printf 'bench_warmup_runs=%s\n' "${BENCH_WARMUP_RUNS:-1}"
     printf 'bench_time_mode=%s\n' "${BENCH_TIME_MODE:-median}"
-    printf 'bench_time_source=%s\n' "${BENCH_TIME_SOURCE:-auto}"
+    printf 'bench_time_source=%s\n' "${BENCH_TIME_SOURCE:-wall}"
+    printf 'bench_output_oracle=%s\n' "${BENCH_OUTPUT_ORACLE:-gcc}"
     printf 'bench_profile=%s\n' "${STARLIGHT_BENCH_PROFILE:-local}"
     printf 'bench_skip_cases=%s\n' "${BENCH_SKIP_CASES:-}"
     printf 'timeout=%s\n' "${TIMEOUT:-60s}"
@@ -695,6 +696,7 @@ run_bench() {
     local starlight_asm
     local starlight_elf
     local diff_file
+    local output_oracle="${BENCH_OUTPUT_ORACLE:-gcc}"
     local status="PASS"
     local score="NA"
     local gcc_sec="NA"
@@ -766,31 +768,21 @@ run_bench() {
 
       if [[ -f "$expected" ]]; then
         cp "$expected" "$case_dir/expected.out"
-        local gcc_output_ok=1
-        local starlight_output_ok=1
-        if ! diff -u "$expected" "$gcc_dir/actual.out" >"$gcc_dir/diff.txt"; then
-          gcc_output_ok=0
-        else
-          : >"$gcc_dir/diff.txt"
-        fi
-        if ! diff -u "$expected" "$starlight_dir/actual.out" >"$starlight_dir/diff.txt"; then
-          starlight_output_ok=0
-        else
-          : >"$starlight_dir/diff.txt"
-        fi
+        diff -u "$expected" "$gcc_dir/actual.out" >"$gcc_dir/diff.txt" || true
+        diff -u "$expected" "$starlight_dir/actual.out" >"$starlight_dir/diff.txt" || true
+      fi
 
-        if [[ "$gcc_output_ok" -eq 0 ]]; then
+      if [[ "$output_oracle" == "expected" && -f "$expected" ]]; then
+        if [[ -s "$gcc_dir/diff.txt" ]]; then
           status="$(append_status "$status" "GCC_OUTPUT_FAIL")"
         fi
-        if [[ "$starlight_output_ok" -eq 0 ]]; then
+        if [[ -s "$starlight_dir/diff.txt" ]]; then
           status="$(append_status "$status" "STARLIGHT_OUTPUT_FAIL")"
         fi
       fi
 
       if ! diff -u "$gcc_dir/actual.out" "$starlight_dir/actual.out" >"$diff_file"; then
-        if [[ "$status" == "PASS" && ! -f "$expected" ]]; then
-          status="$(append_status "$status" "OUTPUT_MISMATCH")"
-        fi
+        status="$(append_status "$status" "OUTPUT_MISMATCH")"
       fi
 
       if [[ "$status" == "PASS" ]]; then

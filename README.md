@@ -102,6 +102,9 @@ GCC baseline comparison:
 - `scripts/docker-test.sh bench` compares StarLight runtime against GCC `-O2`
   under QEMU and writes per-case GCC/StarLight assembly, output, diffs, and
   timing into `temp_result/docker-bench-vs-gcc/`.
+- QEMU timing is only a local trend signal for optimization work. The contest
+  RISC-V performance target is BOOM v3 on FPGA, so hardware timings from the
+  platform are authoritative.
 - Default `all` writes separate benchmark summaries under
   `temp_result/docker-bench-vs-gcc/h_functional/`,
   `temp_result/docker-bench-vs-gcc/riscv-1/`, and
@@ -109,13 +112,13 @@ GCC baseline comparison:
 - The score is `gcc_seconds / starlight_seconds * 100`, so GCC is the 100-point
   baseline and higher is better. `summary.tsv` includes an `AVERAGE` row whose
   `score` column averages scored `PASS` cases.
-- Only cases where both GCC and StarLight match the expected output are scored.
+- By default, benchmark output is scored against GCC output
+  (`BENCH_OUTPUT_ORACLE=gcc`) because local performance `.out` files can be
+  stale. Use `BENCH_OUTPUT_ORACLE=expected` for a strict expected-output check.
   The runner appends the SysY `main` return value to `actual.out`, so a non-zero
-  return value is judged by the expected-output diff rather than treated as a
-  process failure. Compile failures, link failures, output mismatches, and
-  timeouts keep their artifacts but have `score=NA`. If both sides have issues,
-  `status` is a `+`-joined list such as
-  `GCC_RUNTIME_FAIL+STARLIGHT_TIMEOUT+GCC_OUTPUT_FAIL`.
+  return value is judged by the output diff rather than treated as a process
+  failure. Compile failures, link failures, output mismatches, and timeouts keep
+  their artifacts but have `score=NA`.
 - Timings use untimed warmup, multiple measured batches, and multiple QEMU
   executions per batch. `gcc_sec` and `starlight_sec` are selected per-run
   average seconds, defaulting to the median batch. `gcc_spread_pct` and
