@@ -21,6 +21,13 @@ fn lir_asm(source: &str) -> String {
     }
 }
 
+fn optimized_lir_asm(source: &str) -> String {
+    match compile_to_asm(source, CompileOptions { optimize: true }) {
+        Ok(asm) => asm,
+        Err(err) => panic!("{err}"),
+    }
+}
+
 #[test]
 fn emits_minimal_main_from_mir() {
     let asm = mir_asm("int main(){ return 3; }");
@@ -269,6 +276,23 @@ fn strength_reduces_large_lir_index_strides() {
     assert!(asm.contains("\tslli t4, t0, 11"));
     assert!(asm.contains("\tsub t0, t4, t1"));
     assert!(!asm.contains("\tli t4, 2000\n\tmul t0, t0, t4"));
+}
+
+#[test]
+fn fuses_i32_compare_into_lir_branch() {
+    let asm = optimized_lir_asm(
+        r#"
+        int main() {
+            int x = getint();
+            if (x < 10) {
+                return 1;
+            }
+            return 0;
+        }
+        "#,
+    );
+    assert!(asm.contains("\tbge "));
+    assert!(!asm.contains("\tslt "));
 }
 
 #[test]

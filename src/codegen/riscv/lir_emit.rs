@@ -4,8 +4,8 @@ use crate::hir::symbol::{ParamSig, SymbolId};
 use crate::hir::tree::GlobalInit;
 use crate::hir::types::{ConstValue, ScalarType};
 use crate::lir::{
-    FrameObjectId, LirFunction, LirOperand, LirPlace, LirProgram, LirRvalue, LirStatement,
-    LirTerminator, VRegId,
+    FrameObjectId, LirBlock, LirFunction, LirOperand, LirPlace, LirProgram, LirRvalue,
+    LirStatement, LirTerminator, VRegId,
 };
 use crate::mir::{LocalKind, MirBinaryOp, MirType, MirUnaryOp};
 
@@ -32,6 +32,14 @@ struct DirectI32BinaryArgs<'a> {
     op: MirBinaryOp,
     lhs: &'a LirOperand,
     rhs: &'a LirOperand,
+}
+
+struct CompareBranchArgs<'a> {
+    op: MirBinaryOp,
+    lhs: &'a LirOperand,
+    rhs: &'a LirOperand,
+    false_label: String,
+    true_label: String,
 }
 
 struct StagedCallArgs<'a> {
@@ -152,12 +160,23 @@ impl LirRiscvCodegen {
             emit_store_double(out, reg.name(), "s0", *offset, "t6");
         }
         self.store_params(function, &cx, out)?;
+        let vreg_uses = lir_vreg_use_counts(function);
         for (block_id, block) in function.blocks.iter() {
             cx.line(format!("{}:", cx.block_label(block_id)));
-            for statement in &block.statements {
+            let fused_branch = self.fused_compare_branch(block, &vreg_uses, &cx);
+            let statement_count = if fused_branch.is_some() {
+                block.statements.len().saturating_sub(1)
+            } else {
+                block.statements.len()
+            };
+            for statement in &block.statements[..statement_count] {
                 self.emit_statement(program, function, statement, &mut cx)?;
             }
-            self.emit_terminator(program, function, &block.terminator, &mut cx)?;
+            if let Some(branch) = fused_branch {
+                self.emit_i32_compare_branch(program, function, branch, &mut cx)?;
+            } else {
+                self.emit_terminator(program, function, &block.terminator, &mut cx)?;
+            }
         }
         cx.line(format!("{}:", cx.epilogue_label));
 
@@ -447,6 +466,81 @@ impl LirRiscvCodegen {
                 Ok(())
             }
         }
+    }
+
+    fn fused_compare_branch<'a>(
+        &self,
+        block: &'a LirBlock,
+        vreg_uses: &[usize],
+        cx: &LirFunctionContext,
+    ) -> Option<CompareBranchArgs<'a>> {
+        let LirTerminator::SwitchBool {
+            discr: LirOperand::Copy(discr),
+            false_target,
+            true_target,
+        } = &block.terminator
+        else {
+            return None;
+        };
+        let LirPlace::VReg(discr) = discr.as_ref() else {
+            return None;
+        };
+        if vreg_uses.get(discr.raw() as usize).copied() != Some(1) {
+            return None;
+        }
+        let LirStatement::Assign {
+            place: LirPlace::VReg(dst),
+            rvalue:
+                LirRvalue::Binary {
+                    op,
+                    lhs,
+                    rhs,
+                    ty: ScalarType::I32,
+                },
+        } = block.statements.last()?
+        else {
+            return None;
+        };
+        if dst != discr || !branchable_i32_compare(*op) {
+            return None;
+        }
+        Some(CompareBranchArgs {
+            op: *op,
+            lhs,
+            rhs,
+            false_label: cx.block_label(*false_target),
+            true_label: cx.block_label(*true_target),
+        })
+    }
+
+    fn emit_i32_compare_branch(
+        &self,
+        program: &LirProgram,
+        function: &LirFunction,
+        args: CompareBranchArgs<'_>,
+        cx: &mut LirFunctionContext,
+    ) -> Result<(), CompileError> {
+        self.emit_operand(program, function, args.lhs, MirType::I32, cx)?;
+        if self.is_simple_int_operand(function, args.rhs) {
+            cx.line("\tmv t1, t0");
+            self.emit_simple_int_operand(function, args.rhs, "t0", cx)?;
+        } else {
+            self.push_value(MirType::I32, cx);
+            self.emit_operand(program, function, args.rhs, MirType::I32, cx)?;
+            self.pop_lhs_value(MirType::I32, cx);
+        }
+        let false_branch = match args.op {
+            MirBinaryOp::Eq => "bne t1, t0",
+            MirBinaryOp::Ne => "beq t1, t0",
+            MirBinaryOp::Lt => "bge t1, t0",
+            MirBinaryOp::Le => "blt t0, t1",
+            MirBinaryOp::Gt => "bge t0, t1",
+            MirBinaryOp::Ge => "blt t1, t0",
+            _ => unreachable!("branchable_i32_compare filtered non-compare op"),
+        };
+        cx.line(format!("\t{false_branch}, {}", args.false_label));
+        cx.line(format!("\tj {}", args.true_label));
+        Ok(())
     }
 
     fn emit_direct_assign(
@@ -2085,6 +2179,113 @@ fn place_mentions_vreg(place: &LirPlace, vreg: VRegId) -> bool {
         LirPlace::Index { base, index, .. } => {
             place_mentions_vreg(base, vreg) || operand_mentions_vreg(index, vreg)
         }
+    }
+}
+
+fn branchable_i32_compare(op: MirBinaryOp) -> bool {
+    matches!(
+        op,
+        MirBinaryOp::Eq
+            | MirBinaryOp::Ne
+            | MirBinaryOp::Lt
+            | MirBinaryOp::Le
+            | MirBinaryOp::Gt
+            | MirBinaryOp::Ge
+    )
+}
+
+fn lir_vreg_use_counts(function: &LirFunction) -> Vec<usize> {
+    let mut counts = vec![0; function.vregs.len()];
+    for (_, block) in function.blocks.iter() {
+        for statement in &block.statements {
+            count_statement_vreg_uses(statement, &mut counts);
+        }
+        count_terminator_vreg_uses(&block.terminator, &mut counts);
+    }
+    counts
+}
+
+fn count_statement_vreg_uses(statement: &LirStatement, counts: &mut [usize]) {
+    match statement {
+        LirStatement::Assign { place, rvalue } => {
+            count_place_address_vreg_uses(place, counts);
+            count_rvalue_vreg_uses(rvalue, counts);
+        }
+        LirStatement::Store { address, value, .. } => {
+            count_operand_vreg_uses(address, counts);
+            count_operand_vreg_uses(value, counts);
+        }
+        LirStatement::ZeroInit { place, .. } => count_place_address_vreg_uses(place, counts),
+    }
+}
+
+fn count_terminator_vreg_uses(terminator: &LirTerminator, counts: &mut [usize]) {
+    match terminator {
+        LirTerminator::SwitchBool { discr, .. } => count_operand_vreg_uses(discr, counts),
+        LirTerminator::Call {
+            args, destination, ..
+        } => {
+            for arg in args {
+                count_operand_vreg_uses(arg, counts);
+            }
+            if let Some(destination) = destination {
+                count_place_address_vreg_uses(destination, counts);
+            }
+        }
+        LirTerminator::Return(Some(value)) => count_operand_vreg_uses(value, counts),
+        LirTerminator::Goto(_) | LirTerminator::Return(None) | LirTerminator::Unreachable => {}
+    }
+}
+
+fn count_rvalue_vreg_uses(rvalue: &LirRvalue, counts: &mut [usize]) {
+    match rvalue {
+        LirRvalue::Use(operand) => count_operand_vreg_uses(operand, counts),
+        LirRvalue::Unary { arg, .. } | LirRvalue::Cast { arg, .. } => {
+            count_operand_vreg_uses(arg, counts);
+        }
+        LirRvalue::Binary { lhs, rhs, .. } => {
+            count_operand_vreg_uses(lhs, counts);
+            count_operand_vreg_uses(rhs, counts);
+        }
+        LirRvalue::AddressOf(place) | LirRvalue::Load(place) => {
+            count_place_address_vreg_uses(place, counts);
+        }
+    }
+}
+
+fn count_operand_vreg_uses(operand: &LirOperand, counts: &mut [usize]) {
+    match operand {
+        LirOperand::Copy(place) | LirOperand::Move(place) => {
+            count_place_value_vreg_uses(place, counts);
+        }
+        LirOperand::Const(_) => {}
+    }
+}
+
+fn count_place_value_vreg_uses(place: &LirPlace, counts: &mut [usize]) {
+    match place {
+        LirPlace::VReg(vreg) => {
+            if let Some(count) = counts.get_mut(vreg.raw() as usize) {
+                *count += 1;
+            }
+        }
+        LirPlace::Deref(address) => count_operand_vreg_uses(address, counts),
+        LirPlace::Index { base, index, .. } => {
+            count_place_address_vreg_uses(base, counts);
+            count_operand_vreg_uses(index, counts);
+        }
+        LirPlace::FrameObject(_) | LirPlace::Global(_) => {}
+    }
+}
+
+fn count_place_address_vreg_uses(place: &LirPlace, counts: &mut [usize]) {
+    match place {
+        LirPlace::Deref(address) => count_operand_vreg_uses(address, counts),
+        LirPlace::Index { base, index, .. } => {
+            count_place_address_vreg_uses(base, counts);
+            count_operand_vreg_uses(index, counts);
+        }
+        LirPlace::VReg(_) | LirPlace::FrameObject(_) | LirPlace::Global(_) => {}
     }
 }
 
