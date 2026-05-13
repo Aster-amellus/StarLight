@@ -211,7 +211,7 @@ fn choose_free_reg(allowed: &[PhysReg], active: &[ActiveInterval]) -> Option<Phy
 
 fn coalesce_copy_hints(
     intervals: &[LirLiveInterval],
-    copy_hints: &HashMap<u32, u32>,
+    copy_hints: &[(u32, u32)],
     assignments: &mut LirRegisterAssignments,
 ) {
     let by_vreg = intervals
@@ -292,9 +292,9 @@ fn collect_intervals(function: &LirFunction) -> Vec<LirLiveInterval> {
     intervals
 }
 
-fn collect_copy_hints(function: &LirFunction) -> HashMap<u32, u32> {
+fn collect_copy_hints(function: &LirFunction) -> Vec<(u32, u32)> {
     let eligible = eligible_vregs(function);
-    let mut hints = HashMap::new();
+    let mut hints = Vec::new();
     for (_, block) in function.blocks.iter() {
         for statement in &block.statements {
             let LirStatement::Assign {
@@ -308,7 +308,10 @@ fn collect_copy_hints(function: &LirFunction) -> HashMap<u32, u32> {
                 continue;
             };
             if eligible.get(&dst.raw()) == eligible.get(&src.raw()) {
-                hints.insert(dst.raw(), src.raw());
+                let hint = (dst.raw(), src.raw());
+                if !hints.contains(&hint) {
+                    hints.push(hint);
+                }
             }
         }
     }
@@ -701,6 +704,70 @@ mod tests {
         let assignments = allocate_lir_function_registers(&function);
 
         assert_eq!(assignments.get(src), assignments.get(dst));
+    }
+
+    #[test]
+    fn collects_all_copy_hints_for_redefined_destination() {
+        let mut vreg_arena = Arena::new();
+        let src = vreg_arena.push(VRegDecl {
+            name: Some("src".to_string()),
+            ty: MirType::I32,
+            kind: LocalKind::Temp,
+            source: None,
+        });
+        let dst = vreg_arena.push(VRegDecl {
+            name: Some("dst".to_string()),
+            ty: MirType::I32,
+            kind: LocalKind::Temp,
+            source: None,
+        });
+        let late_src = vreg_arena.push(VRegDecl {
+            name: Some("late_src".to_string()),
+            ty: MirType::I32,
+            kind: LocalKind::Temp,
+            source: None,
+        });
+        let mut blocks = Arena::new();
+        let entry = blocks.next_id();
+        blocks.push(LirBlock {
+            source: BasicBlockId::from_raw(0),
+            statements: vec![
+                LirStatement::Assign {
+                    place: LirPlace::VReg(src),
+                    rvalue: LirRvalue::Use(LirOperand::Const(ConstValue::I32(1))),
+                },
+                LirStatement::Assign {
+                    place: LirPlace::VReg(dst),
+                    rvalue: LirRvalue::Use(LirOperand::Copy(Box::new(LirPlace::VReg(src)))),
+                },
+                LirStatement::Assign {
+                    place: LirPlace::VReg(late_src),
+                    rvalue: LirRvalue::Use(LirOperand::Const(ConstValue::I32(2))),
+                },
+                LirStatement::Assign {
+                    place: LirPlace::VReg(dst),
+                    rvalue: LirRvalue::Use(LirOperand::Copy(Box::new(LirPlace::VReg(late_src)))),
+                },
+            ],
+            terminator: LirTerminator::Return(Some(LirOperand::Copy(Box::new(LirPlace::VReg(
+                dst,
+            ))))),
+        });
+        let function = LirFunction {
+            symbol: SymbolId::from_raw(0),
+            sig: FunctionSig {
+                ret: HirType::I32,
+                params: Vec::new(),
+            },
+            vregs: vreg_arena,
+            frame_objects: Arena::new(),
+            blocks,
+            entry,
+        };
+        let hints = collect_copy_hints(&function);
+
+        assert!(hints.contains(&(dst.raw(), src.raw())));
+        assert!(hints.contains(&(dst.raw(), late_src.raw())));
     }
 
     fn pressure_function(keep_first_live_across_call: bool) -> (LirFunction, Vec<VRegId>) {
