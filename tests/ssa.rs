@@ -1,3 +1,4 @@
+use starlight_compiler::ssa::{dump_ssa, optimize_ssa};
 use starlight_compiler::{CompileOptions, build_ssa, compile_to_ssa_dump_with_options};
 
 fn ssa_dump(source: &str) -> String {
@@ -12,6 +13,15 @@ fn optimized_ssa_dump(source: &str) -> String {
         Ok(dump) => dump,
         Err(err) => panic!("{err}"),
     }
+}
+
+fn ssa_optimized_without_mir_o1_dump(source: &str) -> String {
+    let mut program = match build_ssa(source) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    optimize_ssa(&mut program);
+    dump_ssa(&program)
 }
 
 #[test]
@@ -90,6 +100,43 @@ fn optimized_ssa_reuses_repeated_scalar_expression() {
     );
     let add_count = dump.matches("add.i32").count();
     assert_eq!(add_count, 2);
+}
+
+#[test]
+fn optimized_ssa_reuses_dominated_scalar_expression() {
+    let dump = ssa_optimized_without_mir_o1_dump(
+        r#"
+        int main() {
+            int a = getint();
+            int b = getint();
+            int x = a + b;
+            if (a) {
+                int y = b + a;
+                return x + y;
+            }
+            return x;
+        }
+        "#,
+    );
+    let add_count = dump.matches("add.i32").count();
+
+    assert_eq!(add_count, 2);
+}
+
+#[test]
+fn optimized_ssa_removes_dead_scalar_assignments() {
+    let dump = ssa_optimized_without_mir_o1_dump(
+        r#"
+        int main() {
+            int a = getint();
+            int y = (a + 1) * (a + 2);
+            return a;
+        }
+        "#,
+    );
+
+    assert!(!dump.contains("mul.i32"));
+    assert!(!dump.contains("add.i32"));
 }
 
 #[test]
