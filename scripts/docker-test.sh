@@ -33,9 +33,11 @@ environment:
   BENCH_ITERATIONS          qemu executions per measured batch, default 3
   BENCH_WARMUP_RUNS         untimed warmup executions, default 1
   BENCH_TIME_MODE           median or best, default median
+  STARLIGHT_BENCH_PROFILE   local or full, default local; local skips known-bad local benchmark cases
   SCORE_PRECISION           score decimal places, default 9
   FUNCTIONAL_CASES          whitespace/comma separated functional case names or .sy paths
   BENCH_CASES               whitespace/comma separated benchmark case names or .sy paths
+  BENCH_SKIP_CASES          whitespace/comma separated benchmark case names or .sy paths to skip
 USAGE
 }
 
@@ -71,10 +73,12 @@ for var in \
   BENCH_ITERATIONS \
   BENCH_WARMUP_RUNS \
   BENCH_TIME_MODE \
+  STARLIGHT_BENCH_PROFILE \
   SCORE_PRECISION \
   FUNCTIONAL_CASES \
   CASES \
   BENCH_CASES \
+  BENCH_SKIP_CASES \
   TIMEOUT \
   GCC_OPT
 do

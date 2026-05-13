@@ -124,6 +124,70 @@ select_case_paths() {
   done
 }
 
+case_in_list() {
+  local case_path="$1"
+  local list="$2"
+  local base
+  base="$(basename "$case_path" .sy)"
+  list="${list//,/ }"
+
+  local item
+  for item in $list; do
+    local item_base
+    item_base="$(basename "$item" .sy)"
+    if [[ "$base" == "$item_base" || "$case_path" == "$item" || "$case_path" == "$ROOT/$item" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+default_bench_skip_cases() {
+  local cases_dir="$1"
+  local selected_cases="$2"
+  local profile="${STARLIGHT_BENCH_PROFILE:-local}"
+
+  if [[ "$profile" == "full" || -n "$selected_cases" ]]; then
+    return
+  fi
+
+  case "$(basename "$cases_dir")" in
+    RISCV-1)
+      # These are not useful in the local Docker/QEMU loop:
+      # 03_sort1 crashes in both GCC and StarLight locally after spending a long
+      # time in StarLight; 03_sort2 has a 133 MiB input and commonly times out.
+      printf '03_sort1 03_sort2\n'
+      ;;
+  esac
+}
+
+filter_bench_skips() {
+  local cases_dir="$1"
+  local selected_cases="$2"
+  local -n cases_ref="$3"
+  local -n skipped_ref="$4"
+  local skip_cases="${BENCH_SKIP_CASES:-}"
+  local default_skips
+
+  default_skips="$(default_bench_skip_cases "$cases_dir" "$selected_cases")"
+  skip_cases="${skip_cases}${skip_cases:+ }${default_skips}"
+  skipped_ref=()
+  if [[ -z "$skip_cases" ]]; then
+    return
+  fi
+
+  local kept=()
+  local case_path
+  for case_path in "${cases_ref[@]}"; do
+    if case_in_list "$case_path" "$skip_cases"; then
+      skipped_ref+=("$case_path")
+    else
+      kept+=("$case_path")
+    fi
+  done
+  cases_ref=("${kept[@]}")
+}
+
 is_float_related() {
   local case_path="$1"
   grep -Eq '(^|[^[:alnum:]_])float([^[:alnum:]_]|$)|getfloat|getfarray|putfloat|putfarray' "$case_path"
@@ -525,9 +589,12 @@ run_bench() {
   local scored_count=0
   local pass_count=0
   local fail_count=0
+  local skip_count=0
   local opt_args=()
   local precision="${SCORE_PRECISION:-9}"
   local case_paths=()
+  local skipped_case_paths=()
+  local selected_cases="${BENCH_CASES:-${CASES:-}}"
 
   ensure_compiler
   ensure_riscv_env
@@ -539,6 +606,8 @@ run_bench() {
     printf 'bench_iterations=%s\n' "${BENCH_ITERATIONS:-3}"
     printf 'bench_warmup_runs=%s\n' "${BENCH_WARMUP_RUNS:-1}"
     printf 'bench_time_mode=%s\n' "${BENCH_TIME_MODE:-median}"
+    printf 'bench_profile=%s\n' "${STARLIGHT_BENCH_PROFILE:-local}"
+    printf 'bench_skip_cases=%s\n' "${BENCH_SKIP_CASES:-}"
     printf 'timeout=%s\n' "${TIMEOUT:-60s}"
     printf 'gcc_opt=%s\n' "${GCC_OPT:--O2}"
     printf 'score_precision=%s\n' "$precision"
@@ -550,11 +619,18 @@ run_bench() {
 
   printf 'case\tstatus\tgcc_sec\tstarlight_sec\tgcc_spread_pct\tstarlight_spread_pct\tscore\tgcc_asm\tstarlight_asm\tdiff\n' >"$summary"
 
-  select_case_paths "$cases_dir" "${BENCH_CASES:-${CASES:-}}" case_paths
+  select_case_paths "$cases_dir" "$selected_cases" case_paths
   if [[ "${#case_paths[@]}" -eq 0 ]]; then
     echo "no SysY cases found in $cases_dir" >&2
     exit 2
   fi
+  filter_bench_skips "$cases_dir" "$selected_cases" case_paths skipped_case_paths
+  for case_path in "${skipped_case_paths[@]}"; do
+    local base
+    base="$(basename "$case_path" .sy)"
+    skip_count=$((skip_count + 1))
+    printf '%s\tSKIP\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tlocal-bench-skip\n' "$base" | tee -a "$summary"
+  done
 
   for case_path in "${case_paths[@]}"; do
     local base
@@ -686,7 +762,7 @@ run_bench() {
     avg_score="$(awk -v t="$total_score" -v n="$scored_count" -v p="$precision" 'BEGIN { printf "%.*f", p, t / n }')"
   fi
   printf 'AVERAGE\tSCORED_ONLY\tNA\tNA\tNA\tNA\t%s\tNA\tNA\tNA\n' "$avg_score" | tee -a "$summary"
-  printf 'SUMMARY\tpass=%s\tfail=%s\tscored=%s\tavg_score=%s\twork=%s\n' "$pass_count" "$fail_count" "$scored_count" "$avg_score" "$out_root" | tee -a "$summary"
+  printf 'SUMMARY\tpass=%s\tfail=%s\tskip=%s\tscored=%s\tavg_score=%s\twork=%s\n' "$pass_count" "$fail_count" "$skip_count" "$scored_count" "$avg_score" "$out_root" | tee -a "$summary"
   if [[ "$fail_count" -gt 0 ]]; then
     return 1
   fi
