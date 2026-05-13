@@ -14,6 +14,7 @@ pub mod inline_small;
 pub mod inst_simplify;
 pub mod licm;
 pub mod load_store;
+pub mod loop_address;
 pub mod rem_abs;
 pub mod sccp_lite;
 pub mod update_store;
@@ -83,6 +84,9 @@ pub fn run_o1_passes(program: &mut MirProgram) -> Result<(), CompileError> {
 
     let mut licm = licm::LicmLite;
     licm.run(program)?;
+
+    let mut loop_address = loop_address::LoopAddressStrengthReduce;
+    loop_address.run(program)?;
 
     let mut copy_prop = copy_prop::CopyProp;
     copy_prop.run(program)?;
