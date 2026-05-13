@@ -2419,6 +2419,80 @@ fn licm_lite_hoists_loop_invariant_temp_to_preheader() {
 }
 
 #[test]
+fn licm_lite_hoists_loop_invariant_logical_and_or() {
+    let mut locals = Arena::new();
+    let n = push_i32_local(&mut locals, "n");
+    let flag = push_i32_local(&mut locals, "flag");
+    let i = push_i32_local(&mut locals, "i");
+    let cond = push_i32_local(&mut locals, "cond");
+    let and_value = push_temp_i32_local(&mut locals, "and_value");
+    let or_value = push_temp_i32_local(&mut locals, "or_value");
+    let next_i = push_temp_i32_local(&mut locals, "next_i");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            assign_i32(n, 5),
+            assign_i32(flag, 1),
+            assign_i32(i, 0),
+            assign_i32(cond, 1),
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(cond),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(and_value),
+                rvalue: binary_i32(MirBinaryOp::And, copy_local(n), copy_local(flag)),
+            },
+            Statement::Assign {
+                place: Place::Local(or_value),
+                rvalue: binary_i32(MirBinaryOp::Or, copy_local(n), copy_local(flag)),
+            },
+            Statement::Assign {
+                place: Place::Local(next_i),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(i), copy_local(and_value)),
+            },
+            Statement::Assign {
+                place: Place::Local(i),
+                rvalue: Rvalue::Use(copy_local(next_i)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(i))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = LicmLite;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    let preheader = test_block(function, 0);
+    assert!(preheader.statements.contains(&Statement::Assign {
+        place: Place::Local(and_value),
+        rvalue: binary_i32(MirBinaryOp::And, copy_local(n), copy_local(flag)),
+    }));
+    assert!(preheader.statements.contains(&Statement::Assign {
+        place: Place::Local(or_value),
+        rvalue: binary_i32(MirBinaryOp::Or, copy_local(n), copy_local(flag)),
+    }));
+    assert_eq!(test_block(function, 2).statements.len(), 2);
+}
+
+#[test]
 fn licm_lite_does_not_hoist_global_reads() {
     let mut locals = Arena::new();
     let cond = push_i32_local(&mut locals, "cond");

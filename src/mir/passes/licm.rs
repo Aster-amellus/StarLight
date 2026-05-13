@@ -210,10 +210,7 @@ fn rvalue_is_loop_invariant(rvalue: &Rvalue, def_counts: &HashMap<LocalId, usize
 }
 
 fn is_safe_hoist_binary(op: MirBinaryOp, ty: ScalarType) -> bool {
-    !matches!(
-        (op, ty),
-        (MirBinaryOp::Div | MirBinaryOp::Rem, _) | (MirBinaryOp::And | MirBinaryOp::Or, _)
-    )
+    !matches!((op, ty), (MirBinaryOp::Div | MirBinaryOp::Rem, _))
 }
 
 fn operand_is_loop_invariant(operand: &Operand, def_counts: &HashMap<LocalId, usize>) -> bool {
