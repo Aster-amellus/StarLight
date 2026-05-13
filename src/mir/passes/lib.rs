@@ -16,6 +16,7 @@ pub mod licm;
 pub mod load_store;
 pub mod loop_address;
 pub mod rem_abs;
+pub mod rem_eq_zero_to_bitand;
 pub mod sccp_lite;
 pub mod update_store;
 
@@ -96,6 +97,9 @@ pub fn run_o1_passes(program: &mut MirProgram) -> Result<(), CompileError> {
 
     let mut rem_abs = rem_abs::AbsRem2ToBitAnd;
     rem_abs.run(program)?;
+
+    let mut rem_eq_zero = rem_eq_zero_to_bitand::RemEqZeroToBitAnd;
+    rem_eq_zero.run(program)?;
 
     let mut bit_pack = bit_pack::BitPackSimplify;
     bit_pack.run(program)?;
