@@ -291,7 +291,7 @@ fn fuses_i32_compare_into_lir_branch() {
         }
         "#,
     );
-    assert!(asm.contains("\tbge "));
+    assert!(asm.contains("\tblt ") || asm.contains("\tbge "));
     assert!(!asm.contains("\tslt "));
 }
 

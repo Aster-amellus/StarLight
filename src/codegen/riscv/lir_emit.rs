@@ -4,7 +4,7 @@ use crate::hir::symbol::{ParamSig, SymbolId};
 use crate::hir::tree::GlobalInit;
 use crate::hir::types::{ConstValue, ScalarType};
 use crate::lir::{
-    FrameObjectId, LirBlock, LirFunction, LirOperand, LirPlace, LirProgram, LirRvalue,
+    FrameObjectId, LirBlock, LirBlockId, LirFunction, LirOperand, LirPlace, LirProgram, LirRvalue,
     LirStatement, LirTerminator, VRegId,
 };
 use crate::mir::{LocalKind, MirBinaryOp, MirType, MirUnaryOp};
@@ -40,6 +40,7 @@ struct CompareBranchArgs<'a> {
     rhs: &'a LirOperand,
     false_label: String,
     true_label: String,
+    next_label: Option<String>,
 }
 
 struct StagedCallArgs<'a> {
@@ -161,9 +162,14 @@ impl LirRiscvCodegen {
         }
         self.store_params(function, &cx, out)?;
         let vreg_uses = lir_vreg_use_counts(function);
-        for (block_id, block) in function.blocks.iter() {
+        let block_ids = function.blocks.ids().collect::<Vec<_>>();
+        for (position, block_id) in block_ids.iter().copied().enumerate() {
+            let Some(block) = function.blocks.get(block_id) else {
+                return Err(CompileError::new("internal error: missing LIR block"));
+            };
+            let next_block = block_ids.get(position + 1).copied();
             cx.line(format!("{}:", cx.block_label(block_id)));
-            let fused_branch = self.fused_compare_branch(block, &vreg_uses, &cx);
+            let fused_branch = self.fused_compare_branch(block, &vreg_uses, next_block, &cx);
             let statement_count = if fused_branch.is_some() {
                 block.statements.len().saturating_sub(1)
             } else {
@@ -175,7 +181,7 @@ impl LirRiscvCodegen {
             if let Some(branch) = fused_branch {
                 self.emit_i32_compare_branch(program, function, branch, &mut cx)?;
             } else {
-                self.emit_terminator(program, function, &block.terminator, &mut cx)?;
+                self.emit_terminator(program, function, &block.terminator, next_block, &mut cx)?;
             }
         }
         cx.line(format!("{}:", cx.epilogue_label));
@@ -472,6 +478,7 @@ impl LirRiscvCodegen {
         &self,
         block: &'a LirBlock,
         vreg_uses: &[usize],
+        next_block: Option<LirBlockId>,
         cx: &LirFunctionContext,
     ) -> Option<CompareBranchArgs<'a>> {
         let LirTerminator::SwitchBool {
@@ -510,6 +517,7 @@ impl LirRiscvCodegen {
             rhs,
             false_label: cx.block_label(*false_target),
             true_label: cx.block_label(*true_target),
+            next_label: next_block.map(|block| cx.block_label(block)),
         })
     }
 
@@ -529,17 +537,16 @@ impl LirRiscvCodegen {
             self.emit_operand(program, function, args.rhs, MirType::I32, cx)?;
             self.pop_lhs_value(MirType::I32, cx);
         }
-        let false_branch = match args.op {
-            MirBinaryOp::Eq => "bne t1, t0",
-            MirBinaryOp::Ne => "beq t1, t0",
-            MirBinaryOp::Lt => "bge t1, t0",
-            MirBinaryOp::Le => "blt t0, t1",
-            MirBinaryOp::Gt => "bge t0, t1",
-            MirBinaryOp::Ge => "blt t1, t0",
-            _ => unreachable!("branchable_i32_compare filtered non-compare op"),
-        };
-        cx.line(format!("\t{false_branch}, {}", args.false_label));
-        cx.line(format!("\tj {}", args.true_label));
+        if args.next_label.as_deref() == Some(args.false_label.as_str()) {
+            let true_branch = i32_compare_true_branch(args.op);
+            cx.line(format!("\t{true_branch}, {}", args.true_label));
+        } else {
+            let false_branch = i32_compare_false_branch(args.op);
+            cx.line(format!("\t{false_branch}, {}", args.false_label));
+            if args.next_label.as_deref() != Some(args.true_label.as_str()) {
+                cx.line(format!("\tj {}", args.true_label));
+            }
+        }
         Ok(())
     }
 
@@ -736,11 +743,14 @@ impl LirRiscvCodegen {
         program: &LirProgram,
         function: &LirFunction,
         terminator: &LirTerminator,
+        next_block: Option<LirBlockId>,
         cx: &mut LirFunctionContext,
     ) -> Result<(), CompileError> {
         match terminator {
             LirTerminator::Goto(target) => {
-                cx.line(format!("\tj {}", cx.block_label(*target)));
+                if Some(*target) != next_block {
+                    cx.line(format!("\tj {}", cx.block_label(*target)));
+                }
                 Ok(())
             }
             LirTerminator::SwitchBool {
@@ -749,8 +759,14 @@ impl LirRiscvCodegen {
                 true_target,
             } => {
                 self.emit_operand(program, function, discr, MirType::I32, cx)?;
-                cx.line(format!("\tbeqz t0, {}", cx.block_label(*false_target)));
-                cx.line(format!("\tj {}", cx.block_label(*true_target)));
+                if Some(*false_target) == next_block {
+                    cx.line(format!("\tbnez t0, {}", cx.block_label(*true_target)));
+                } else {
+                    cx.line(format!("\tbeqz t0, {}", cx.block_label(*false_target)));
+                    if Some(*true_target) != next_block {
+                        cx.line(format!("\tj {}", cx.block_label(*true_target)));
+                    }
+                }
                 Ok(())
             }
             LirTerminator::Call {
@@ -760,7 +776,9 @@ impl LirRiscvCodegen {
                 target,
             } => {
                 self.emit_call(program, function, *callee, args, destination.as_ref(), cx)?;
-                cx.line(format!("\tj {}", cx.block_label(*target)));
+                if Some(*target) != next_block {
+                    cx.line(format!("\tj {}", cx.block_label(*target)));
+                }
                 Ok(())
             }
             LirTerminator::Return(Some(value)) => {
@@ -2192,6 +2210,30 @@ fn branchable_i32_compare(op: MirBinaryOp) -> bool {
             | MirBinaryOp::Gt
             | MirBinaryOp::Ge
     )
+}
+
+fn i32_compare_false_branch(op: MirBinaryOp) -> &'static str {
+    match op {
+        MirBinaryOp::Eq => "bne t1, t0",
+        MirBinaryOp::Ne => "beq t1, t0",
+        MirBinaryOp::Lt => "bge t1, t0",
+        MirBinaryOp::Le => "blt t0, t1",
+        MirBinaryOp::Gt => "bge t0, t1",
+        MirBinaryOp::Ge => "blt t1, t0",
+        _ => unreachable!("branchable_i32_compare filtered non-compare op"),
+    }
+}
+
+fn i32_compare_true_branch(op: MirBinaryOp) -> &'static str {
+    match op {
+        MirBinaryOp::Eq => "beq t1, t0",
+        MirBinaryOp::Ne => "bne t1, t0",
+        MirBinaryOp::Lt => "blt t1, t0",
+        MirBinaryOp::Le => "bge t0, t1",
+        MirBinaryOp::Gt => "blt t0, t1",
+        MirBinaryOp::Ge => "bge t1, t0",
+        _ => unreachable!("branchable_i32_compare filtered non-compare op"),
+    }
 }
 
 fn lir_vreg_use_counts(function: &LirFunction) -> Vec<usize> {
