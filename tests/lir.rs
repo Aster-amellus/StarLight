@@ -254,6 +254,49 @@ fn optimized_lir_lowers_ssa_phi_after_call_edges() {
 }
 
 #[test]
+fn optimized_lir_lowers_loop_phi_swaps_as_parallel_copies() {
+    let program = match build_lir(
+        r#"
+        int main() {
+            int a = 1;
+            int b = 2;
+            int i = 0;
+            while (i < 3) {
+                int t = a;
+                a = b;
+                b = t;
+                i = i + 1;
+            }
+            return a * 10 + b;
+        }
+        "#,
+        CompileOptions { optimize: true },
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let function = &program.functions[0];
+    let has_phi_temp = function.blocks.iter().any(|(_, block)| {
+        block.statements.iter().any(|statement| {
+            let LirStatement::Assign {
+                place: LirPlace::VReg(vreg),
+                rvalue: LirRvalue::Use(LirOperand::Copy(_)),
+            } = statement
+            else {
+                return false;
+            };
+            function
+                .vregs
+                .get(*vreg)
+                .map(|decl| decl.source.is_none())
+                .unwrap_or(false)
+        })
+    });
+
+    assert!(has_phi_temp);
+}
+
+#[test]
 fn builds_lir_for_all_functional_cases() {
     let handle = match std::thread::Builder::new()
         .name("lir-functional-cases".to_string())

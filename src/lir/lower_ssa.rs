@@ -57,6 +57,12 @@ enum LocalBinding {
     Frame(FrameObjectId),
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PhiCopy {
+    dst: VRegId,
+    src: VRegId,
+}
+
 struct FunctionLowerer<'a> {
     mir_function: &'a MirFunction,
     ssa_function: &'a SsaFunction,
@@ -290,7 +296,7 @@ impl<'a> FunctionLowerer<'a> {
     }
 
     fn insert_phi_copies(&mut self) -> Result<(), CompileError> {
-        let mut edge_copies = BTreeMap::<(u32, u32), Vec<LirStatement>>::new();
+        let mut edge_copies = BTreeMap::<(u32, u32), Vec<PhiCopy>>::new();
         for (block_id, block) in self.ssa_function.blocks.iter() {
             for phi in &block.phis {
                 let dst = self.value_vreg(phi.dst)?;
@@ -302,10 +308,7 @@ impl<'a> FunctionLowerer<'a> {
                     edge_copies
                         .entry((incoming.block.raw(), block_id.raw()))
                         .or_default()
-                        .push(LirStatement::Assign {
-                            place: LirPlace::VReg(dst),
-                            rvalue: LirRvalue::Use(LirOperand::Copy(Box::new(LirPlace::VReg(src)))),
-                        });
+                        .push(PhiCopy { dst, src });
                 }
             }
         }
@@ -313,6 +316,7 @@ impl<'a> FunctionLowerer<'a> {
         for ((pred_raw, succ_raw), copies) in edge_copies {
             let pred = self.map_block(SsaBlockId::from_raw(pred_raw))?;
             let succ = self.map_block(SsaBlockId::from_raw(succ_raw))?;
+            let copies = self.resolve_parallel_phi_copies(copies)?;
             if self.edge_needs_split(pred, succ)? {
                 let source = self
                     .blocks
@@ -334,6 +338,47 @@ impl<'a> FunctionLowerer<'a> {
             }
         }
         Ok(())
+    }
+
+    fn resolve_parallel_phi_copies(
+        &mut self,
+        mut copies: Vec<PhiCopy>,
+    ) -> Result<Vec<LirStatement>, CompileError> {
+        copies.retain(|copy| copy.dst != copy.src);
+        let mut statements = Vec::new();
+        while !copies.is_empty() {
+            if let Some(index) = copies
+                .iter()
+                .position(|copy| !copies.iter().any(|other| other.src == copy.dst))
+            {
+                let copy = copies.remove(index);
+                statements.push(phi_copy_statement(copy.dst, copy.src));
+                continue;
+            }
+
+            let copy = copies[0];
+            let temp = self.new_phi_temp(copy.src)?;
+            statements.push(phi_copy_statement(temp, copy.src));
+            for pending in &mut copies {
+                if pending.src == copy.src {
+                    pending.src = temp;
+                }
+            }
+        }
+        Ok(statements)
+    }
+
+    fn new_phi_temp(&mut self, src: VRegId) -> Result<VRegId, CompileError> {
+        let src = self
+            .vregs
+            .get(src)
+            .ok_or_else(|| CompileError::new("internal error: missing phi copy source vreg"))?;
+        Ok(self.vregs.push(VRegDecl {
+            name: None,
+            ty: src.ty,
+            kind: LocalKind::Temp,
+            source: None,
+        }))
     }
 
     fn insert_initial_zero_defs(&mut self) -> Result<(), CompileError> {
@@ -482,6 +527,13 @@ fn redirect_terminator_target(terminator: &mut LirTerminator, from: LirBlockId, 
 fn push_unique_block(blocks: &mut Vec<LirBlockId>, block: LirBlockId) {
     if !blocks.contains(&block) {
         blocks.push(block);
+    }
+}
+
+fn phi_copy_statement(dst: VRegId, src: VRegId) -> LirStatement {
+    LirStatement::Assign {
+        place: LirPlace::VReg(dst),
+        rvalue: LirRvalue::Use(LirOperand::Copy(Box::new(LirPlace::VReg(src)))),
     }
 }
 
