@@ -97,18 +97,21 @@ pub fn build_lir(source: &str, options: CompileOptions) -> Result<lir::LirProgra
     if options.optimize {
         let mut ssa_program = ssa::build_ssa(&mir_program)?;
         ssa::optimize_ssa(&mut ssa_program);
-        let ssa_lir_program = lir::lower_ssa_to_lir(&mir_program, &ssa_program)?;
+        let mut ssa_lir_program = lir::lower_ssa_to_lir(&mir_program, &ssa_program)?;
+        lir::run_lir_cleanup(&mut lir_program)?;
+        lir::run_lir_cleanup(&mut ssa_lir_program)?;
         for ((target, source), ssa_function) in lir_program
             .functions
             .iter_mut()
             .zip(ssa_lir_program.functions)
             .zip(ssa_program.functions.iter())
         {
-            if lir::estimate_ssa_lir_profitability(ssa_function).should_lower_via_ssa() {
+            if lir::estimate_ssa_lir_profitability(ssa_function)
+                .should_lower_via_ssa_with_lir_cost(target, &source)
+            {
                 *target = source;
             }
         }
-        lir::run_lir_cleanup(&mut lir_program)?;
     }
     Ok(lir_program)
 }

@@ -65,6 +65,88 @@ impl SsaLirProfitability {
     pub fn should_lower_via_ssa(self) -> bool {
         self.estimated_edge_copy_cost <= 8 && self.loop_phi_copy_count <= 4
     }
+
+    pub fn should_lower_via_ssa_with_lir_cost(
+        self,
+        direct: &LirFunction,
+        ssa: &LirFunction,
+    ) -> bool {
+        if self.loop_phi_copy_count > 16 || self.estimated_edge_copy_cost > 64 {
+            return false;
+        }
+        let direct_cost = estimate_lir_function_cost(direct);
+        let ssa_cost = estimate_lir_function_cost(ssa)
+            + self.estimated_edge_copy_cost
+            + self.loop_phi_copy_count;
+        if ssa_cost < direct_cost {
+            return true;
+        }
+        self.should_lower_via_ssa() && ssa_cost <= direct_cost.saturating_add(2)
+    }
+}
+
+pub fn estimate_lir_function_cost(function: &LirFunction) -> usize {
+    let statement_cost = function
+        .blocks
+        .iter()
+        .map(|(_, block)| block.statements.iter().map(statement_cost).sum::<usize>())
+        .sum::<usize>();
+    let terminator_cost = function
+        .blocks
+        .iter()
+        .map(|(_, block)| terminator_cost(&block.terminator))
+        .sum::<usize>();
+    statement_cost + terminator_cost + function.frame_objects.len() * 2 + function.vregs.len() / 8
+}
+
+fn statement_cost(statement: &LirStatement) -> usize {
+    match statement {
+        LirStatement::Assign { place, rvalue } => 1 + place_cost(place) + rvalue_cost(rvalue),
+        LirStatement::Store { address, value, .. } => {
+            1 + operand_cost(address) + operand_cost(value)
+        }
+        LirStatement::ZeroInit { elements, .. } => 2 + (*elements).min(16),
+    }
+}
+
+fn terminator_cost(terminator: &LirTerminator) -> usize {
+    match terminator {
+        LirTerminator::Goto(_) => 1,
+        LirTerminator::SwitchBool { discr, .. } => 1 + operand_cost(discr),
+        LirTerminator::Call {
+            args, destination, ..
+        } => {
+            2 + args.iter().map(operand_cost).sum::<usize>()
+                + destination.as_ref().map(place_cost).unwrap_or(0)
+        }
+        LirTerminator::Return(Some(value)) => 1 + operand_cost(value),
+        LirTerminator::Return(None) | LirTerminator::Unreachable => 1,
+    }
+}
+
+fn rvalue_cost(rvalue: &LirRvalue) -> usize {
+    match rvalue {
+        LirRvalue::Use(operand) => operand_cost(operand),
+        LirRvalue::Unary { arg, .. } | LirRvalue::Cast { arg, .. } => 1 + operand_cost(arg),
+        LirRvalue::Binary { lhs, rhs, .. } => 1 + operand_cost(lhs) + operand_cost(rhs),
+        LirRvalue::AddressOf(place) | LirRvalue::Load(place) => 1 + place_cost(place),
+    }
+}
+
+fn operand_cost(operand: &LirOperand) -> usize {
+    match operand {
+        LirOperand::Const(_) => 0,
+        LirOperand::Copy(place) | LirOperand::Move(place) => place_cost(place),
+    }
+}
+
+fn place_cost(place: &LirPlace) -> usize {
+    match place {
+        LirPlace::VReg(_) => 0,
+        LirPlace::FrameObject(_) | LirPlace::Global(_) => 1,
+        LirPlace::Deref(address) => 1 + operand_cost(address),
+        LirPlace::Index { base, index, .. } => 2 + place_cost(base) + operand_cost(index),
+    }
 }
 
 pub fn estimate_ssa_lir_profitability(function: &SsaFunction) -> SsaLirProfitability {
