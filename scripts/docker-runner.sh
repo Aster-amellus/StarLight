@@ -188,6 +188,31 @@ filter_bench_skips() {
   cases_ref=("${kept[@]}")
 }
 
+sysy_seconds_from_stderr() {
+  local stderr_file="$1"
+  awk '
+    /^TOTAL:/ {
+      line = $0
+      sub(/^TOTAL:[[:space:]]*/, "", line)
+      if (line ~ /^[0-9]+H-[0-9]+M-[0-9]+S-[0-9]+us$/) {
+        gsub(/H-|M-|S-|us/, " ", line)
+        split(line, parts)
+        h = parts[1]
+        m = parts[2]
+        s = parts[3]
+        us = parts[4]
+        found = 1
+      }
+    }
+    END {
+      if (!found) {
+        exit 1
+      }
+      printf "%.9f\n", h * 3600 + m * 60 + s + us / 1000000
+    }
+  ' "$stderr_file"
+}
+
 is_float_related() {
   local case_path="$1"
   grep -Eq '(^|[^[:alnum:]_])float([^[:alnum:]_]|$)|getfloat|getfarray|putfloat|putfarray' "$case_path"
@@ -368,6 +393,7 @@ run_timed() {
   local warmup_runs="${BENCH_WARMUP_RUNS:-1}"
   local timeout_limit="${TIMEOUT:-60s}"
   local time_mode="${BENCH_TIME_MODE:-median}"
+  local time_source="${BENCH_TIME_SOURCE:-auto}"
   local times_file="${time_prefix}.times.tsv"
   local sorted_file="${time_prefix}.times.sorted.tsv"
   local warmup
@@ -423,12 +449,15 @@ run_timed() {
     local last_status=0
     local batch_status=0
     local statuses=""
+    local sysy_total_sec="0"
+    local sysy_count=0
 
     start_ns="$(date +%s%N)"
     for iteration in $(seq 1 "$iterations"); do
       attempted_iterations="$iteration"
       local iter_stdout="${stdout_file}.iter${iteration}"
       local iter_stderr="${stderr_file}.iter${iteration}"
+      local iter_sysy_sec=""
       set +e
       if [[ -n "$input_file" && -f "$input_file" ]]; then
         timeout "$timeout_limit" "$ROOT/scripts/riscv-run.sh" "$elf" <"$input_file" >"$iter_stdout" 2>"$iter_stderr"
@@ -437,6 +466,12 @@ run_timed() {
       fi
       last_status=$?
       set -e
+      if [[ "$last_status" != "124" ]]; then
+        if iter_sysy_sec="$(sysy_seconds_from_stderr "$iter_stderr")"; then
+          sysy_total_sec="$(awk -v total="$sysy_total_sec" -v iter="$iter_sysy_sec" 'BEGIN { printf "%.9f", total + iter }')"
+          sysy_count=$((sysy_count + 1))
+        fi
+      fi
       cp "$iter_stdout" "$stdout_file"
       cp "$iter_stderr" "$stderr_file"
       statuses="${statuses}${statuses:+,}${last_status}"
@@ -455,18 +490,32 @@ run_timed() {
       attempted_iterations=1
     fi
 
-    printf 'start_ns=%s\nend_ns=%s\nelapsed_ns=%s\niterations=%s\nplanned_iterations=%s\nper_run_ns=%.0f\nstatus=%s\nstatuses=%s\n' \
+    printf 'start_ns=%s\nend_ns=%s\nelapsed_ns=%s\niterations=%s\nplanned_iterations=%s\nper_run_ns=%.0f\ntime_source=%s\nsysy_count=%s\nsysy_total_sec=%s\nstatus=%s\nstatuses=%s\n' \
       "$start_ns" \
       "$end_ns" \
       "$elapsed_ns" \
       "$attempted_iterations" \
       "$iterations" \
       "$(awk -v ns="$elapsed_ns" -v it="$attempted_iterations" 'BEGIN { print ns / it }')" \
+      "$time_source" \
+      "$sysy_count" \
+      "$sysy_total_sec" \
       "$batch_status" \
       "$statuses" >"$time_file"
     printf '%s\n' "$batch_status" >"$status_file"
     normalize_sysy_output "$stdout_file" "$last_status"
     elapsed="$(awk -v ns="$elapsed_ns" -v it="$attempted_iterations" 'BEGIN { printf "%.9f", ns / it / 1000000000 }')"
+    if [[ "$batch_status" != "124" ]]; then
+      if [[ "$time_source" == "sysy" ]]; then
+        if [[ "$sysy_count" -ne "$attempted_iterations" ]]; then
+          printf 'missing SysY TOTAL timer in %s\n' "$stderr_file" >&2
+          return 2
+        fi
+        elapsed="$(awk -v total="$sysy_total_sec" -v count="$sysy_count" 'BEGIN { printf "%.9f", total / count }')"
+      elif [[ "$time_source" == "auto" && "$sysy_count" -eq "$attempted_iterations" ]]; then
+        elapsed="$(awk -v total="$sysy_total_sec" -v count="$sysy_count" 'BEGIN { printf "%.9f", total / count }')"
+      fi
+    fi
     printf '%s\n' "$elapsed" >"$elapsed_file"
     printf '%s\t%s\t%s\t%s\n' "$run" "$elapsed" "$elapsed_ns" "$batch_status" >>"$times_file"
     if [[ "$batch_status" == "124" ]]; then
@@ -606,6 +655,7 @@ run_bench() {
     printf 'bench_iterations=%s\n' "${BENCH_ITERATIONS:-3}"
     printf 'bench_warmup_runs=%s\n' "${BENCH_WARMUP_RUNS:-1}"
     printf 'bench_time_mode=%s\n' "${BENCH_TIME_MODE:-median}"
+    printf 'bench_time_source=%s\n' "${BENCH_TIME_SOURCE:-auto}"
     printf 'bench_profile=%s\n' "${STARLIGHT_BENCH_PROFILE:-local}"
     printf 'bench_skip_cases=%s\n' "${BENCH_SKIP_CASES:-}"
     printf 'timeout=%s\n' "${TIMEOUT:-60s}"
