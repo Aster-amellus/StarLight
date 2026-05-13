@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::CompileError;
 use crate::mir::passes::MirPass;
@@ -34,6 +34,7 @@ fn eliminate_function(function: &mut MirFunction) -> Result<(), CompileError> {
         .iter()
         .map(|(_, local)| local.kind)
         .collect::<Vec<_>>();
+    let address_taken = address_taken_locals(function);
     let pred_count = predecessor_counts(function)?;
     let mut incoming = vec![None; function.blocks.len()];
     let block_ids = function.blocks.ids().collect::<Vec<_>>();
@@ -44,7 +45,7 @@ fn eliminate_function(function: &mut MirFunction) -> Result<(), CompileError> {
             let Some(block) = function.blocks.get_mut(block_id) else {
                 return Err(CompileError::new("internal error: missing MIR block"));
             };
-            eliminate_block(block, &local_kinds, &mut exprs);
+            eliminate_block(block, &local_kinds, &address_taken, &mut exprs);
             forward_successors(block)
         };
         for target in targets {
@@ -60,6 +61,7 @@ fn eliminate_function(function: &mut MirFunction) -> Result<(), CompileError> {
 fn eliminate_block(
     block: &mut BasicBlock,
     local_kinds: &[LocalKind],
+    address_taken: &BTreeSet<u32>,
     exprs: &mut BTreeMap<String, CachedExpr>,
 ) {
     for statement in &mut block.statements {
@@ -87,10 +89,10 @@ fn eliminate_block(
                 }
             }
             Statement::Assign { place, .. } => {
-                kill_place_write(place, exprs);
+                kill_place_write(place, address_taken, exprs);
             }
             Statement::Store { .. } | Statement::ZeroInit { .. } => {
-                exprs.clear();
+                kill_memory_write(address_taken, exprs);
             }
         }
     }
@@ -184,15 +186,57 @@ fn operand_key(operand: &Operand) -> String {
     format!("{operand:?}")
 }
 
-fn kill_place_write(place: &Place, exprs: &mut BTreeMap<String, CachedExpr>) {
+fn kill_place_write(
+    place: &Place,
+    address_taken: &BTreeSet<u32>,
+    exprs: &mut BTreeMap<String, CachedExpr>,
+) {
     match place {
         Place::Local(local) => kill_local(*local, exprs),
-        Place::Global(_) | Place::Deref(_) | Place::Index { .. } => exprs.clear(),
+        Place::Global(_) | Place::Deref(_) | Place::Index { .. } => {
+            kill_memory_write(address_taken, exprs);
+        }
     }
+}
+
+fn kill_memory_write(address_taken: &BTreeSet<u32>, exprs: &mut BTreeMap<String, CachedExpr>) {
+    exprs.retain(|_, cached| {
+        !address_taken.contains(&cached.local.raw())
+            && cached
+                .uses
+                .iter()
+                .all(|local| !address_taken.contains(&local.raw()))
+    });
 }
 
 fn kill_local(local: LocalId, exprs: &mut BTreeMap<String, CachedExpr>) {
     exprs.retain(|_, cached| cached.local != local && !cached.uses.contains(&local));
+}
+
+fn address_taken_locals(function: &MirFunction) -> BTreeSet<u32> {
+    let mut locals = BTreeSet::new();
+    for (_, block) in function.blocks.iter() {
+        for statement in &block.statements {
+            if let Statement::Assign {
+                rvalue: Rvalue::AddressOf(place),
+                ..
+            } = statement
+            {
+                mark_addressed_place(place, &mut locals);
+            }
+        }
+    }
+    locals
+}
+
+fn mark_addressed_place(place: &Place, out: &mut BTreeSet<u32>) {
+    match place {
+        Place::Local(local) => {
+            out.insert(local.raw());
+        }
+        Place::Global(_) | Place::Deref(_) => {}
+        Place::Index { base, .. } => mark_addressed_place(base, out),
+    }
 }
 
 fn rvalue_uses(rvalue: &Rvalue) -> Vec<LocalId> {

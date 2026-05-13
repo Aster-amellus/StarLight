@@ -844,6 +844,99 @@ fn cse_local_reuses_repeated_pure_temp_expression() {
 }
 
 #[test]
+fn cse_local_reuses_pure_expression_across_unrelated_store() {
+    let mut locals = Arena::new();
+    let a = push_i32_local(&mut locals, "a");
+    let b = push_i32_local(&mut locals, "b");
+    let first = push_temp_i32_local(&mut locals, "first");
+    let second = push_temp_i32_local(&mut locals, "second");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(first),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(a), copy_local(b)),
+            },
+            Statement::Store {
+                address: const_i32(0),
+                value: const_i32(1),
+                ty: ScalarType::I32,
+            },
+            Statement::Assign {
+                place: Place::Local(second),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(a), copy_local(b)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(second))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = CseLocal;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 0);
+    assert_eq!(
+        block.statements[2],
+        Statement::Assign {
+            place: Place::Local(second),
+            rvalue: Rvalue::Use(copy_local(first)),
+        }
+    );
+}
+
+#[test]
+fn cse_local_kills_address_taken_expression_across_store() {
+    let mut locals = Arena::new();
+    let a = push_i32_local(&mut locals, "a");
+    let b = push_i32_local(&mut locals, "b");
+    let ptr = push_temp_pointer_local(&mut locals, "ptr");
+    let first = push_temp_i32_local(&mut locals, "first");
+    let second = push_temp_i32_local(&mut locals, "second");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(ptr),
+                rvalue: Rvalue::AddressOf(Place::Local(a)),
+            },
+            Statement::Assign {
+                place: Place::Local(first),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(a), copy_local(b)),
+            },
+            Statement::Store {
+                address: copy_local(ptr),
+                value: const_i32(1),
+                ty: ScalarType::I32,
+            },
+            Statement::Assign {
+                place: Place::Local(second),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(a), copy_local(b)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(second))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = CseLocal;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 0);
+    assert_eq!(
+        block.statements[3],
+        Statement::Assign {
+            place: Place::Local(second),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_local(a), copy_local(b)),
+        }
+    );
+}
+
+#[test]
 fn cse_local_reuses_commuted_pure_temp_expression() {
     let mut locals = Arena::new();
     let a = push_i32_local(&mut locals, "a");
