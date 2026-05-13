@@ -92,17 +92,42 @@ pub fn build_lir(source: &str, options: CompileOptions) -> Result<lir::LirProgra
     let mut program = build_mir(source)?;
     if options.optimize {
         mir::run_o1_passes(&mut program)?;
-        let mut ssa_program = ssa::build_ssa(&program)?;
-        ssa::optimize_ssa(&mut ssa_program);
-        let mut program = lir::lower_ssa_to_lir(&program, &ssa_program)?;
-        lir::run_lir_cleanup(&mut program)?;
-        return Ok(program);
     }
-    let program = lir::lower_mir_to_lir(&program)?;
+    let mut program = lir::lower_mir_to_lir(&program)?;
+    if options.optimize {
+        lir::run_lir_cleanup(&mut program)?;
+    }
+    Ok(program)
+}
+
+pub fn build_lir_via_ssa(
+    source: &str,
+    options: CompileOptions,
+) -> Result<lir::LirProgram, CompileError> {
+    let mut program = build_mir(source)?;
+    if options.optimize {
+        mir::run_o1_passes(&mut program)?;
+    }
+    let mut ssa_program = ssa::build_ssa(&program)?;
+    if options.optimize {
+        ssa::optimize_ssa(&mut ssa_program);
+    }
+    let mut program = lir::lower_ssa_to_lir(&program, &ssa_program)?;
+    if options.optimize {
+        lir::run_lir_cleanup(&mut program)?;
+    }
     Ok(program)
 }
 
 pub fn compile_to_lir_dump(source: &str, options: CompileOptions) -> Result<String, CompileError> {
     let program = build_lir(source, options)?;
+    Ok(lir::dump_lir(&program))
+}
+
+pub fn compile_to_lir_dump_via_ssa(
+    source: &str,
+    options: CompileOptions,
+) -> Result<String, CompileError> {
+    let program = build_lir_via_ssa(source, options)?;
     Ok(lir::dump_lir(&program))
 }

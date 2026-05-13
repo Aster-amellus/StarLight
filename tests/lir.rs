@@ -7,7 +7,9 @@ use starlight_compiler::lir::{
     LirTerminator, VRegDecl, run_lir_cleanup,
 };
 use starlight_compiler::mir::{BasicBlockId, LocalKind, MirBinaryOp, MirType};
-use starlight_compiler::{CompileOptions, build_lir, compile_to_lir_dump};
+use starlight_compiler::{
+    CompileOptions, build_lir, build_lir_via_ssa, compile_to_lir_dump, compile_to_lir_dump_via_ssa,
+};
 
 fn lir_dump(source: &str) -> String {
     match compile_to_lir_dump(source, CompileOptions::default()) {
@@ -17,7 +19,7 @@ fn lir_dump(source: &str) -> String {
 }
 
 fn optimized_lir_dump(source: &str) -> String {
-    match compile_to_lir_dump(source, CompileOptions { optimize: true }) {
+    match compile_to_lir_dump_via_ssa(source, CompileOptions { optimize: true }) {
         Ok(dump) => dump,
         Err(err) => panic!("{err}"),
     }
@@ -255,7 +257,7 @@ fn optimized_lir_lowers_ssa_phi_after_call_edges() {
 
 #[test]
 fn optimized_lir_lowers_loop_phi_swaps_as_parallel_copies() {
-    let program = match build_lir(
+    let program = match build_lir_via_ssa(
         r#"
         int main() {
             int a = 1;
