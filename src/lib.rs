@@ -89,15 +89,28 @@ pub fn compile_to_ssa_dump_with_options(
 }
 
 pub fn build_lir(source: &str, options: CompileOptions) -> Result<lir::LirProgram, CompileError> {
-    let mut program = build_mir(source)?;
+    let mut mir_program = build_mir(source)?;
     if options.optimize {
-        mir::run_o1_passes(&mut program)?;
+        mir::run_o1_passes(&mut mir_program)?;
     }
-    let mut program = lir::lower_mir_to_lir(&program)?;
+    let mut lir_program = lir::lower_mir_to_lir(&mir_program)?;
     if options.optimize {
-        lir::run_lir_cleanup(&mut program)?;
+        let mut ssa_program = ssa::build_ssa(&mir_program)?;
+        ssa::optimize_ssa(&mut ssa_program);
+        let ssa_lir_program = lir::lower_ssa_to_lir(&mir_program, &ssa_program)?;
+        for ((target, source), ssa_function) in lir_program
+            .functions
+            .iter_mut()
+            .zip(ssa_lir_program.functions)
+            .zip(ssa_program.functions.iter())
+        {
+            if lir::estimate_ssa_lir_profitability(ssa_function).should_lower_via_ssa() {
+                *target = source;
+            }
+        }
+        lir::run_lir_cleanup(&mut lir_program)?;
     }
-    Ok(program)
+    Ok(lir_program)
 }
 
 pub fn build_lir_via_ssa(

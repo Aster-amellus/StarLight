@@ -350,6 +350,31 @@ fn ssa_lir_profitability_rejects_loop_phi_copy_pressure() {
 }
 
 #[test]
+fn optimized_lir_uses_ssa_for_profitable_dominated_cse() {
+    let dump = match compile_to_lir_dump(
+        r#"
+        int main() {
+            int a = getint();
+            int b = getint();
+            int x = a + b;
+            if (a) {
+                int y = b + a;
+                return x + y;
+            }
+            return x;
+        }
+        "#,
+        CompileOptions { optimize: true },
+    ) {
+        Ok(dump) => dump,
+        Err(err) => panic!("{err}"),
+    };
+    let add_count = dump.matches("add.i32").count();
+
+    assert_eq!(add_count, 2);
+}
+
+#[test]
 fn builds_lir_for_all_functional_cases() {
     let handle = match std::thread::Builder::new()
         .name("lir-functional-cases".to_string())
