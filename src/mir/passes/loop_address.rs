@@ -92,7 +92,6 @@ struct Candidate {
     stride: usize,
     element: ScalarType,
     use_count: usize,
-    has_nonzero_offset: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -375,7 +374,7 @@ fn collect_candidates(
     }
     let mut candidates = by_key
         .into_values()
-        .filter(|candidate| candidate.use_count >= 2 && candidate.has_nonzero_offset)
+        .filter(|candidate| candidate.use_count >= 2)
         .collect::<Vec<_>>();
     candidates.sort_by(|lhs, rhs| lhs.key.cmp(&rhs.key));
     for candidate in &mut candidates {
@@ -456,7 +455,7 @@ fn collect_place_candidates(
     affine_defs: &HashMap<LocalId, AffineIndex>,
     out: &mut HashMap<String, Candidate>,
 ) {
-    if let Some((target, stride, element, offset)) =
+    if let Some((target, stride, element, _)) =
         candidate_target(place, induction, def_counts, affine_defs)
     {
         let key = format!("{target:?}");
@@ -467,10 +466,8 @@ fn collect_place_candidates(
             stride,
             element,
             use_count: 0,
-            has_nonzero_offset: false,
         });
         candidate.use_count += 1;
-        candidate.has_nonzero_offset |= offset != 0;
     }
     if let Place::Index { base, index, .. } = place {
         collect_place_candidates(base, induction, def_counts, affine_defs, out);

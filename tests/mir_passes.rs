@@ -263,11 +263,12 @@ fn const_fold_keeps_division_by_zero_runtime_behavior() {
 }
 
 #[test]
-fn loop_address_strength_rejects_zero_offset_only_index() {
+fn loop_address_strength_reduces_repeated_zero_offset_index() {
     let mut locals = Arena::new();
     let i = push_i32_local(&mut locals, "i");
     let sum = push_i32_local(&mut locals, "sum");
     let cmp = push_temp_i32_local(&mut locals, "cmp");
+    let pair = push_temp_i32_local(&mut locals, "pair");
     let value = push_temp_i32_local(&mut locals, "value");
     let next = push_temp_i32_local(&mut locals, "next");
     let mut blocks = Arena::new();
@@ -290,12 +291,16 @@ fn loop_address_strength_rejects_zero_offset_only_index() {
     blocks.push(BasicBlock {
         statements: vec![
             Statement::Assign {
-                place: Place::Local(value),
+                place: Place::Local(pair),
                 rvalue: binary_i32(
                     MirBinaryOp::Add,
-                    copy_local(sum),
+                    copy_place(indexed_global_place(i)),
                     copy_place(indexed_global_place(i)),
                 ),
+            },
+            Statement::Assign {
+                place: Place::Local(value),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(sum), copy_local(pair)),
             },
             Statement::Assign {
                 place: Place::Local(sum),
@@ -324,12 +329,25 @@ fn loop_address_strength_rejects_zero_offset_only_index() {
     }
 
     let function = &program.functions[0];
-    assert!(
-        !function
-            .locals
-            .iter()
-            .any(|(_, local)| local.name.as_deref() == Some("idx.ptr"))
-    );
+    let ptr = match function
+        .locals
+        .iter()
+        .find_map(|(id, local)| (local.name.as_deref() == Some("idx.ptr")).then_some(id))
+    {
+        Some(ptr) => ptr,
+        None => panic!("missing idx.ptr local"),
+    };
+    let body = test_block(function, 2);
+    assert!(body.statements.iter().any(|statement| {
+        let Statement::Assign {
+            rvalue: Rvalue::Binary { lhs, rhs, .. },
+            ..
+        } = statement
+        else {
+            return false;
+        };
+        operand_is_deref(lhs, ptr) || operand_is_deref(rhs, ptr)
+    }));
 }
 
 #[test]
@@ -3137,6 +3155,13 @@ fn operand_is_index_from_deref(operand: &Operand, local: LocalId, offset: i32) -
                     ..
                 } if base.as_ref() == &Place::Deref(local) && *actual == offset
             )
+    )
+}
+
+fn operand_is_deref(operand: &Operand, local: LocalId) -> bool {
+    matches!(
+        operand,
+        Operand::Copy(place) | Operand::Move(place) if place.as_ref() == &Place::Deref(local)
     )
 }
 
