@@ -25,7 +25,7 @@ environment:
   STARLIGHT_DOCKER_IMAGE    Docker image tag, default starlight-rv64gc-test
   STARLIGHT_DOCKER_PROXY    proxy host:port or URL, e.g. 127.0.0.1:7890
   STARLIGHT_DOCKER_BUILD    set to 0 to skip docker build
-  STARLIGHT_OPT             compiler optimization flag, default -O1
+  STARLIGHT_OPT             compiler optimization flag override; functional/case default none, bench default -O1
   STARLIGHT_SKIP_BENCH      set to 1 to skip all GCC -O2 bench suites in all mode
   STARLIGHT_SKIP_NEO        set to 1 to skip neo functional in all mode
   NEO_HOST_ROOT             host path mounted as /neo-compiler, default ~/neo-compiler
@@ -49,10 +49,6 @@ if [[ "$COMMAND" == "-h" || "$COMMAND" == "--help" ]]; then
 fi
 shift || true
 
-if [[ -z "${STARLIGHT_OPT+x}" ]]; then
-  STARLIGHT_OPT="-O1"
-fi
-
 proxy="${STARLIGHT_DOCKER_PROXY:-${DOCKER_PROXY:-}}"
 build_args=(-t "$IMAGE")
 run_args=(
@@ -62,8 +58,11 @@ run_args=(
   --user "$(id -u):$(id -g)"
   -e HOME=/tmp
   -e CARGO_HOME=/cargo-home
-  -e STARLIGHT_OPT="$STARLIGHT_OPT"
 )
+
+if [[ -n "${STARLIGHT_OPT+x}" ]]; then
+  run_args+=(-e STARLIGHT_OPT="$STARLIGHT_OPT")
+fi
 
 for var in \
   STARLIGHT_SKIP_BENCH \

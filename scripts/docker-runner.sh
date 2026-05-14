@@ -64,15 +64,29 @@ ensure_runtime_lib() {
 
 ensure_compiler() {
   if [[ -z "${COMPILER_BIN:-}" ]]; then
-    cargo build --release --quiet --manifest-path "$ROOT/Cargo.toml"
+    cargo build --release --locked --offline --quiet --manifest-path "$ROOT/Cargo.toml"
     COMPILER_BIN="$ROOT/target/release/compiler"
   fi
   export COMPILER_BIN
 }
 
 compiler_opt_args() {
-  if [[ -n "${STARLIGHT_OPT:-}" ]]; then
-    printf '%s\n' "$STARLIGHT_OPT"
+  local default_opt="${1:-}"
+  local opt="${STARLIGHT_OPT-$default_opt}"
+
+  if [[ -n "$opt" ]]; then
+    printf '%s\n' "$opt"
+  fi
+}
+
+compiler_opt_label() {
+  local default_opt="${1:-}"
+  local opt="${STARLIGHT_OPT-$default_opt}"
+
+  if [[ -n "$opt" ]]; then
+    printf '%s\n' "$opt"
+  else
+    printf 'none\n'
   fi
 }
 
@@ -220,11 +234,12 @@ is_float_related() {
 
 write_toolchain_report() {
   local out_root="$1"
+  local default_opt="${2:-}"
   mkdir -p "$out_root"
   ensure_riscv_env
   {
     printf 'compiler=%s\n' "${COMPILER_BIN:-cargo build --release}"
-    printf 'starlight_opt=%s\n' "${STARLIGHT_OPT:-none}"
+    printf 'starlight_opt=%s\n' "$(compiler_opt_label "$default_opt")"
     "$RISCV_GCC" --version | sed -n '1p'
     "$QEMU_RISCV64" --version | sed -n '1p'
     printf 'sysroot=%s\n' "$RISCV_SYSROOT"
@@ -235,8 +250,8 @@ write_toolchain_report() {
 
 run_checks() {
   cargo fmt --all --check
-  cargo clippy --workspace --all-targets --all-features -- -D warnings
-  cargo test --workspace --all-features
+  cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
+  cargo test --workspace --all-features --locked --offline
 }
 
 run_case() {
@@ -672,7 +687,7 @@ run_bench() {
   ensure_compiler
   ensure_riscv_env
   ensure_runtime_lib
-  write_toolchain_report "$out_root"
+  write_toolchain_report "$out_root" "-O1"
   {
     printf 'cases_dir=%s\n' "$cases_dir"
     printf 'runs=%s\n' "${RUNS:-$(bench_default_runs)}"
@@ -690,7 +705,7 @@ run_bench() {
 
   while IFS= read -r opt; do
     opt_args+=("$opt")
-  done < <(compiler_opt_args)
+  done < <(compiler_opt_args "-O1")
 
   printf 'case\tstatus\tgcc_sec\tstarlight_sec\tgcc_spread_pct\tstarlight_spread_pct\tscore\tgcc_asm\tstarlight_asm\tdiff\n' >"$summary"
 
