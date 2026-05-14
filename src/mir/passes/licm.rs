@@ -11,6 +11,15 @@ use crate::mir::{
 
 pub struct LicmLite;
 
+struct HoistContext<'a> {
+    def_counts: &'a HashMap<LocalId, usize>,
+    outside_uses: &'a HashSet<LocalId>,
+    doms: &'a DominatorTree,
+    exit_successors: &'a [BasicBlockId],
+    latch: BasicBlockId,
+    can_hoist_loads: bool,
+}
+
 impl MirPass for LicmLite {
     fn name(&self) -> &'static str {
         "licm-lite"
@@ -50,6 +59,14 @@ fn hoist_loop(
     let outside_uses = outside_local_uses(function, &loop_blocks);
     let can_hoist_loads = loop_is_read_only(function, &loop_blocks)?;
     let exit_successors = loop_exit_successors(cfg, &loop_blocks);
+    let hoist_context = HoistContext {
+        def_counts: &def_counts,
+        outside_uses: &outside_uses,
+        doms,
+        exit_successors: &exit_successors,
+        latch: natural_loop.latch,
+        can_hoist_loads,
+    };
     let mut by_block = HashMap::<u32, Vec<usize>>::new();
     let mut hoisted = Vec::new();
 
@@ -58,17 +75,7 @@ fn hoist_loop(
             continue;
         };
         for (index, statement) in block.statements.iter().enumerate() {
-            if is_hoistable_statement(
-                function,
-                *block_id,
-                statement,
-                &def_counts,
-                &outside_uses,
-                doms,
-                &exit_successors,
-                natural_loop.latch,
-                can_hoist_loads,
-            ) {
+            if is_hoistable_statement(function, *block_id, statement, &hoist_context) {
                 by_block.entry(block_id.raw()).or_default().push(index);
                 hoisted.push(statement.clone());
             }
@@ -232,12 +239,7 @@ fn is_hoistable_statement(
     function: &MirFunction,
     block_id: BasicBlockId,
     statement: &Statement,
-    def_counts: &HashMap<LocalId, usize>,
-    outside_uses: &HashSet<LocalId>,
-    doms: &DominatorTree,
-    exit_successors: &[BasicBlockId],
-    latch: BasicBlockId,
-    can_hoist_loads: bool,
+    context: &HoistContext<'_>,
 ) -> bool {
     let Statement::Assign {
         place: Place::Local(dst),
@@ -252,21 +254,24 @@ fn is_hoistable_statement(
     if local.kind != LocalKind::Temp || local.object.is_some() {
         return false;
     }
-    if def_counts.get(dst).copied().unwrap_or(0) != 1 {
+    if context.def_counts.get(dst).copied().unwrap_or(0) != 1 {
         return false;
     }
-    let block_dominates_exits = exit_successors
+    let block_dominates_exits = context
+        .exit_successors
         .iter()
-        .all(|exit| doms.dominates(block_id, *exit));
-    if outside_uses.contains(dst) && !block_dominates_exits {
+        .all(|exit| context.doms.dominates(block_id, *exit));
+    if context.outside_uses.contains(dst) && !block_dominates_exits {
         return false;
     }
     if matches!(rvalue, Rvalue::Load(_))
-        && (!can_hoist_loads || !block_dominates_exits || !doms.dominates(block_id, latch))
+        && (!context.can_hoist_loads
+            || !block_dominates_exits
+            || !context.doms.dominates(block_id, context.latch))
     {
         return false;
     }
-    rvalue_is_loop_invariant(rvalue, def_counts, can_hoist_loads)
+    rvalue_is_loop_invariant(rvalue, context.def_counts, context.can_hoist_loads)
 }
 
 fn rvalue_is_loop_invariant(

@@ -167,15 +167,13 @@ fn simplify_i32_binary(
                     rhs: Operand::Const(ConstValue::I32(shift)),
                     ty: ScalarType::I32,
                 })
-            } else if let Some(shift) = positive_power_of_two_shift(lhs) {
-                Some(Rvalue::Binary {
+            } else {
+                positive_power_of_two_shift(lhs).map(|shift| Rvalue::Binary {
                     op: MirBinaryOp::Shl,
                     lhs: rhs.clone(),
                     rhs: Operand::Const(ConstValue::I32(shift)),
                     ty: ScalarType::I32,
                 })
-            } else {
-                None
             }
         }
         MirBinaryOp::Div => {
