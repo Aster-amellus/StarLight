@@ -225,6 +225,15 @@ fn optimized_ssa_promotes_non_escaping_scalar_address_store() {
 }
 
 #[test]
+fn optimized_ssa_inserts_phi_for_branching_scalar_address_stores() {
+    let dump = optimized_branching_alias_store_dump();
+
+    assert!(!dump.contains("store.i32"));
+    assert_eq!(dump.matches(" = phi ").count(), 1);
+    assert!(dump.contains("return $"));
+}
+
+#[test]
 fn optimized_ssa_reuses_repeated_global_load_without_write() {
     let dump = optimized_manual_load_dump(false);
 
@@ -320,6 +329,76 @@ fn optimized_manual_load_dump(with_write: bool) -> String {
             object: None,
             init: GlobalInit::Zero,
         }],
+        functions: vec![MirFunction {
+            symbol: SymbolId::from_raw(0),
+            sig: FunctionSig {
+                params: Vec::new(),
+                ret: HirType::I32,
+            },
+            locals,
+            blocks,
+            entry: BasicBlockId::from_raw(0),
+        }],
+    }) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+
+    optimize_ssa(&mut program);
+    dump_ssa(&program)
+}
+
+fn optimized_branching_alias_store_dump() -> String {
+    let mut locals = Arena::new();
+    let x = locals.push(LocalDecl {
+        name: Some("x".to_string()),
+        ty: MirType::I32,
+        object: None,
+        kind: LocalKind::Source,
+    });
+    let p = locals.push(LocalDecl {
+        name: Some("p".to_string()),
+        ty: MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+        object: None,
+        kind: LocalKind::Temp,
+    });
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(p),
+            rvalue: Rvalue::AddressOf(Place::Local(x)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Const(ConstValue::I32(1)),
+            true_target: BasicBlockId::from_raw(1),
+            false_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Store {
+            address: Operand::Copy(Box::new(Place::Local(p))),
+            value: Operand::Const(ConstValue::I32(7)),
+            ty: ScalarType::I32,
+        }],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Store {
+            address: Operand::Copy(Box::new(Place::Local(p))),
+            value: Operand::Const(ConstValue::I32(9)),
+            ty: ScalarType::I32,
+        }],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(x))))),
+    });
+    let mut program = match build_ssa_program(&MirProgram {
+        symbols: SymbolTable::new(),
+        globals: Vec::new(),
         functions: vec![MirFunction {
             symbol: SymbolId::from_raw(0),
             sig: FunctionSig {

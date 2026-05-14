@@ -55,7 +55,13 @@ impl<'a> FunctionBuilder<'a> {
             .iter()
             .map(|(pointer, target)| (pointer.raw(), *target))
             .collect();
-        let phi_locals = place_phi_nodes(function, &cfg, &doms, &promotable);
+        let phi_locals = place_phi_nodes(
+            function,
+            &cfg,
+            &doms,
+            &promotable,
+            ssa_plan.scalar_address_aliases(),
+        );
         let dom_children = dominator_children(function, &doms);
         let param_indices = param_indices(function);
         Self {
@@ -286,6 +292,19 @@ impl<'a> FunctionBuilder<'a> {
                     .collect::<Result<Vec<_>, _>>()?;
                 let destination = match destination {
                     Some(Place::Local(local)) if self.is_promotable(local) => {
+                        let dst = self.new_value(local, SsaValueOrigin::Call)?;
+                        self.push_value(local, dst);
+                        pushed.push(local);
+                        Some(SsaCallDestination::Value(dst))
+                    }
+                    Some(place)
+                        if self
+                            .scalar_alias_for_place(&place)
+                            .is_some_and(|local| self.is_promotable(local)) =>
+                    {
+                        let local = self.scalar_alias_for_place(&place).ok_or_else(|| {
+                            CompileError::new("internal error: missing scalar alias")
+                        })?;
                         let dst = self.new_value(local, SsaValueOrigin::Call)?;
                         self.push_value(local, dst);
                         pushed.push(local);
@@ -524,10 +543,11 @@ fn place_phi_nodes(
     cfg: &Cfg,
     doms: &DominatorTree,
     promotable: &HashSet<LocalId>,
+    scalar_address_aliases: &HashMap<LocalId, LocalId>,
 ) -> Vec<Vec<LocalId>> {
     let mut phi_locals = vec![Vec::new(); function.blocks.len()];
     let frontier = doms.dominance_frontier(cfg);
-    let defs = definition_blocks(function, promotable);
+    let defs = definition_blocks(function, promotable, scalar_address_aliases);
 
     for local in promotable {
         let mut worklist = defs
@@ -562,31 +582,76 @@ fn place_phi_nodes(
 fn definition_blocks(
     function: &MirFunction,
     promotable: &HashSet<LocalId>,
+    scalar_address_aliases: &HashMap<LocalId, LocalId>,
 ) -> HashMap<LocalId, HashSet<BasicBlockId>> {
     let mut defs = HashMap::<LocalId, HashSet<BasicBlockId>>::new();
     for (block_id, block) in function.blocks.iter() {
         for statement in &block.statements {
-            if let Statement::Assign {
-                place: Place::Local(local),
-                ..
-            } = statement
-            {
-                if promotable.contains(local) {
-                    defs.entry(*local).or_default().insert(block_id);
+            match statement {
+                Statement::Assign { place, .. } => {
+                    if let Some(local) =
+                        place_defines_promotable_scalar(place, promotable, scalar_address_aliases)
+                    {
+                        defs.entry(local).or_default().insert(block_id);
+                    }
                 }
+                Statement::Store { address, .. } => {
+                    if let Some(local) = address_defines_promotable_scalar(
+                        address,
+                        promotable,
+                        scalar_address_aliases,
+                    ) {
+                        defs.entry(local).or_default().insert(block_id);
+                    }
+                }
+                Statement::ZeroInit { .. } => {}
             }
         }
         if let Terminator::Call {
-            destination: Some(Place::Local(local)),
+            destination: Some(destination),
             ..
         } = &block.terminator
         {
-            if promotable.contains(local) {
-                defs.entry(*local).or_default().insert(block_id);
+            if let Some(local) =
+                place_defines_promotable_scalar(destination, promotable, scalar_address_aliases)
+            {
+                defs.entry(local).or_default().insert(block_id);
             }
         }
     }
     defs
+}
+
+fn place_defines_promotable_scalar(
+    place: &Place,
+    promotable: &HashSet<LocalId>,
+    scalar_address_aliases: &HashMap<LocalId, LocalId>,
+) -> Option<LocalId> {
+    match place {
+        Place::Local(local) if promotable.contains(local) => Some(*local),
+        Place::Deref(pointer) => scalar_address_aliases
+            .get(pointer)
+            .copied()
+            .filter(|local| promotable.contains(local)),
+        Place::Local(_) | Place::Global(_) | Place::Index { .. } => None,
+    }
+}
+
+fn address_defines_promotable_scalar(
+    address: &Operand,
+    promotable: &HashSet<LocalId>,
+    scalar_address_aliases: &HashMap<LocalId, LocalId>,
+) -> Option<LocalId> {
+    let (Operand::Copy(place) | Operand::Move(place)) = address else {
+        return None;
+    };
+    let Place::Local(pointer) = place.as_ref() else {
+        return None;
+    };
+    scalar_address_aliases
+        .get(pointer)
+        .copied()
+        .filter(|local| promotable.contains(local))
 }
 
 fn dominator_children(function: &MirFunction, doms: &DominatorTree) -> Vec<Vec<BasicBlockId>> {
