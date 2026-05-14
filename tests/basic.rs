@@ -205,3 +205,18 @@ fn inlines_medium_arithmetic_helpers_at_o1() {
     };
     assert!(!asm.contains("call helper"));
 }
+
+#[test]
+fn inlines_larger_arithmetic_helpers_at_o1() {
+    let mut source = String::from("int helper(int x) {");
+    for _ in 0..220 {
+        source.push_str("x = x + 1;");
+    }
+    source.push_str("return x;} int main() { return helper(getint()); }");
+
+    let asm = match compile_to_asm(&source, CompileOptions { optimize: true }) {
+        Ok(asm) => asm,
+        Err(err) => panic!("{err}"),
+    };
+    assert!(!asm.contains("call helper"));
+}

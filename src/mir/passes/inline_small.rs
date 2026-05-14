@@ -9,9 +9,9 @@ use crate::mir::{
 
 pub struct InlineSmall;
 
-const MAX_INLINE_BLOCKS: usize = 32;
-const MAX_INLINE_STATEMENTS: usize = 320;
-const MAX_INLINE_ROUNDS: usize = 8;
+const MAX_INLINE_BLOCKS: usize = 64;
+const MAX_INLINE_STATEMENTS: usize = 640;
+const MAX_INLINE_ROUNDS: usize = 12;
 
 impl MirPass for InlineSmall {
     fn name(&self) -> &'static str {
