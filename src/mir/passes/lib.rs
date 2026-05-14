@@ -18,6 +18,7 @@ pub mod loop_address;
 pub mod rem_abs;
 pub mod rem_eq_zero_to_bitand;
 pub mod sccp_lite;
+pub mod tail_recursion;
 pub mod update_store;
 
 use crate::error::CompileError;
@@ -49,6 +50,9 @@ pub fn run_o1_passes(program: &mut MirProgram) -> Result<(), CompileError> {
 
     let mut inline_small = inline_small::InlineSmall;
     inline_small.run(program)?;
+
+    let mut tail_recursion = tail_recursion::TailRecursionElim;
+    tail_recursion.run(program)?;
 
     let mut function_dce = function_dce::FunctionDce;
     function_dce.run(program)?;

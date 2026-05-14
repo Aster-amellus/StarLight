@@ -1,3 +1,4 @@
+use starlight_compiler::build_mir;
 use starlight_compiler::collection::Arena;
 use starlight_compiler::hir::{
     ConstValue, FunctionSig, HirType, ParamSig, ScalarType, Symbol, SymbolId, SymbolKind,
@@ -23,6 +24,7 @@ use starlight_compiler::mir::passes::loop_address::LoopAddressStrengthReduce;
 use starlight_compiler::mir::passes::rem_abs::AbsRem2ToBitAnd;
 use starlight_compiler::mir::passes::rem_eq_zero_to_bitand::RemEqZeroToBitAnd;
 use starlight_compiler::mir::passes::sccp_lite::SccpLite;
+use starlight_compiler::mir::passes::tail_recursion::TailRecursionElim;
 use starlight_compiler::mir::passes::update_store::ReuseUpdateStoreAddress;
 use starlight_compiler::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirPass,
@@ -399,6 +401,98 @@ fn loop_address_strength_reduces_single_zero_offset_index() {
             },
         ],
         terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(sum))),
+    });
+    let mut program = program_with_main(locals, blocks);
+
+    let mut pass = LoopAddressStrengthReduce;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    let ptr = match function
+        .locals
+        .iter()
+        .find_map(|(id, local)| (local.name.as_deref() == Some("idx.ptr")).then_some(id))
+    {
+        Some(ptr) => ptr,
+        None => panic!("missing idx.ptr local"),
+    };
+    let body = test_block(function, 2);
+    assert!(body.statements.iter().any(|statement| {
+        let Statement::Assign {
+            rvalue: Rvalue::Binary { lhs, rhs, .. },
+            ..
+        } = statement
+        else {
+            return false;
+        };
+        operand_is_deref(lhs, ptr) || operand_is_deref(rhs, ptr)
+    }));
+}
+
+#[test]
+fn loop_address_strength_reduces_conditional_latch_backedge() {
+    let mut locals = Arena::new();
+    let i = push_i32_local(&mut locals, "i");
+    let sum = push_i32_local(&mut locals, "sum");
+    let cmp = push_temp_i32_local(&mut locals, "cmp");
+    let value = push_temp_i32_local(&mut locals, "value");
+    let next = push_temp_i32_local(&mut locals, "next");
+    let again = push_temp_i32_local(&mut locals, "again");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(i, 0), assign_i32(sum, 0)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(cmp),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(i), const_i32(100)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(cmp),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(value),
+                rvalue: binary_i32(
+                    MirBinaryOp::Add,
+                    copy_local(sum),
+                    copy_place(indexed_global_place(i)),
+                ),
+            },
+            Statement::Assign {
+                place: Place::Local(sum),
+                rvalue: Rvalue::Use(copy_local(value)),
+            },
+            Statement::Assign {
+                place: Place::Local(next),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(i), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(i),
+                rvalue: Rvalue::Use(copy_local(next)),
+            },
+            Statement::Assign {
+                place: Place::Local(again),
+                rvalue: binary_i32(MirBinaryOp::Lt, copy_local(i), const_i32(100)),
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(again),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(1),
+        },
     });
     blocks.push(BasicBlock {
         statements: Vec::new(),
@@ -1696,6 +1790,138 @@ fn inline_small_rejects_recursive_candidates() {
             block.terminator,
             Terminator::Call { callee, .. } if callee == recursive
         )
+    }));
+}
+
+#[test]
+fn tail_recursion_elim_uses_loop_locals_not_entry_params() {
+    let mut symbols = SymbolTable::new();
+    let fun = symbols.alloc(function_symbol(
+        "fun",
+        FunctionSig {
+            ret: HirType::I32,
+            params: vec![
+                ParamSig::scalar(HirType::I32),
+                ParamSig::scalar(HirType::I32),
+            ],
+        },
+    ));
+    let mut locals = Arena::new();
+    let n = push_param_i32_local(&mut locals, "n");
+    let acc = push_param_i32_local(&mut locals, "acc");
+    let next_n = push_temp_i32_local(&mut locals, "next_n");
+    let next_acc = push_temp_i32_local(&mut locals, "next_acc");
+    let call_result = push_temp_i32_local(&mut locals, "call_result");
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Call {
+            callee: fun,
+            args: vec![copy_local(next_n), copy_local(next_acc)],
+            destination: Some(Place::Local(call_result)),
+            target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(call_result))),
+    });
+    let mut program = MirProgram {
+        symbols,
+        globals: Vec::new(),
+        functions: vec![MirFunction {
+            symbol: fun,
+            sig: FunctionSig {
+                ret: HirType::I32,
+                params: vec![
+                    ParamSig::scalar(HirType::I32),
+                    ParamSig::scalar(HirType::I32),
+                ],
+            },
+            locals,
+            blocks,
+            entry: BasicBlockId::from_raw(0),
+        }],
+    };
+
+    let mut pass = TailRecursionElim;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    assert_ne!(function.entry, BasicBlockId::from_raw(0));
+
+    let prologue = test_block(function, function.entry.raw());
+    assert_eq!(
+        prologue.terminator,
+        Terminator::Goto(BasicBlockId::from_raw(0))
+    );
+    assert!(prologue.statements.iter().any(|statement| matches!(
+        statement,
+        Statement::Assign {
+            place: Place::Local(local),
+            rvalue: Rvalue::Use(value),
+        } if *local != n && operand_local(value) == Some(n)
+    )));
+    assert!(prologue.statements.iter().any(|statement| matches!(
+        statement,
+        Statement::Assign {
+            place: Place::Local(local),
+            rvalue: Rvalue::Use(value),
+        } if *local != acc && operand_local(value) == Some(acc)
+    )));
+
+    let block = test_block(function, 0);
+    assert_eq!(
+        block.terminator,
+        Terminator::Goto(BasicBlockId::from_raw(0))
+    );
+    assert!(block.statements.iter().any(|statement| matches!(
+        statement,
+        Statement::Assign {
+            rvalue: Rvalue::Use(value),
+            ..
+        } if operand_local(value) == Some(next_n)
+    )));
+    assert!(block.statements.iter().any(|statement| matches!(
+        statement,
+        Statement::Assign {
+            rvalue: Rvalue::Use(value),
+            ..
+        } if operand_local(value) == Some(next_acc)
+    )));
+}
+
+#[test]
+fn tail_recursion_elim_removes_h103_self_calls_at_o1() {
+    let source = match std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Test_Cases/RISCV-1/h-1-03.sy"),
+    ) {
+        Ok(source) => source,
+        Err(err) => panic!("{err}"),
+    };
+    let mut program = match build_mir(&source) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+
+    if let Err(err) = run_o1_passes(&mut program) {
+        panic!("{err}");
+    }
+
+    let fun = program
+        .symbols
+        .iter()
+        .find_map(|(symbol_id, symbol)| (symbol.name == "fun").then_some(symbol_id))
+        .expect("missing fun symbol");
+    let function = program
+        .functions
+        .iter()
+        .find(|function| function.symbol == fun)
+        .expect("missing fun function");
+    assert!(function.blocks.iter().all(|(_, block)| {
+        !matches!(block.terminator, Terminator::Call { callee, .. } if callee == fun)
     }));
 }
 
@@ -3712,6 +3938,16 @@ fn const_i32(value: i32) -> Operand {
 
 fn copy_local(local: LocalId) -> Operand {
     Operand::Copy(Box::new(Place::Local(local)))
+}
+
+fn operand_local(operand: &Operand) -> Option<LocalId> {
+    match operand {
+        Operand::Copy(place) | Operand::Move(place) => match place.as_ref() {
+            Place::Local(local) => Some(*local),
+            Place::Global(_) | Place::Deref(_) | Place::Index { .. } => None,
+        },
+        Operand::Const(_) => None,
+    }
 }
 
 fn copy_place(place: Place) -> Operand {

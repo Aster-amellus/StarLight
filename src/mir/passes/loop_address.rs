@@ -43,7 +43,7 @@ fn optimize_loop(
     let Some(preheader) = unique_goto_preheader(function, cfg, natural_loop)? else {
         return Ok(());
     };
-    if !is_simple_goto_latch(function, natural_loop) {
+    if !is_supported_latch(function, natural_loop) {
         return Ok(());
     }
     let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
@@ -124,11 +124,19 @@ fn unique_goto_preheader(
     )
 }
 
-fn is_simple_goto_latch(function: &MirFunction, natural_loop: &NaturalLoop) -> bool {
+fn is_supported_latch(function: &MirFunction, natural_loop: &NaturalLoop) -> bool {
     function
         .blocks
         .get(natural_loop.latch)
-        .map(|block| matches!(block.terminator, Terminator::Goto(target) if target == natural_loop.header))
+        .map(|block| match block.terminator {
+            Terminator::Goto(target) => target == natural_loop.header,
+            Terminator::SwitchBool {
+                false_target,
+                true_target,
+                ..
+            } => false_target == natural_loop.header || true_target == natural_loop.header,
+            Terminator::Call { .. } | Terminator::Return(_) | Terminator::Unreachable => false,
+        })
         .unwrap_or(false)
 }
 
