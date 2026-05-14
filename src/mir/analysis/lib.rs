@@ -1,7 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::mir::{
-    BasicBlockId, LocalId, MirFunction, MirType, Place, Rvalue, Statement, Terminator,
+    BasicBlockId, LocalId, MirFunction, MirType, Operand, Place, Rvalue, Statement, Terminator,
 };
 
 #[derive(Debug, Clone)]
@@ -188,24 +188,34 @@ impl LoopInfo {
 #[derive(Debug, Clone)]
 pub struct SsaLitePlan {
     promotable_scalars: HashSet<LocalId>,
+    scalar_address_aliases: HashMap<LocalId, LocalId>,
 }
 
 impl SsaLitePlan {
     pub fn new(function: &MirFunction) -> Self {
-        let mut promotable_scalars = HashSet::new();
         let address_taken = address_taken_locals(function);
+        let scalar_address_aliases = non_escaping_scalar_address_aliases(function);
+        let scalar_address_targets = scalar_address_aliases
+            .values()
+            .copied()
+            .collect::<HashSet<_>>();
+        let mut promotable_scalars = HashSet::new();
         for (local_id, local) in function.locals.iter() {
             if local.object.is_none()
                 && matches!(
                     local.ty,
                     MirType::I32 | MirType::F32 | MirType::Pointer { .. }
                 )
-                && !address_taken.contains(&local_id)
+                && (!address_taken.contains(&local_id)
+                    || scalar_address_targets.contains(&local_id))
             {
                 promotable_scalars.insert(local_id);
             }
         }
-        Self { promotable_scalars }
+        Self {
+            promotable_scalars,
+            scalar_address_aliases,
+        }
     }
 
     pub fn is_promotable(&self, local: LocalId) -> bool {
@@ -214,6 +224,14 @@ impl SsaLitePlan {
 
     pub fn promotable_scalars(&self) -> &HashSet<LocalId> {
         &self.promotable_scalars
+    }
+
+    pub fn scalar_address_alias(&self, pointer: LocalId) -> Option<LocalId> {
+        self.scalar_address_aliases.get(&pointer).copied()
+    }
+
+    pub fn scalar_address_aliases(&self) -> &HashMap<LocalId, LocalId> {
+        &self.scalar_address_aliases
     }
 }
 
@@ -315,6 +333,174 @@ fn address_taken_locals(function: &MirFunction) -> HashSet<LocalId> {
         }
     }
     out
+}
+
+fn non_escaping_scalar_address_aliases(function: &MirFunction) -> HashMap<LocalId, LocalId> {
+    let mut address_counts = HashMap::<LocalId, usize>::new();
+    let mut alias_defs = HashMap::<LocalId, Vec<LocalId>>::new();
+
+    for (_, block) in function.blocks.iter() {
+        for statement in &block.statements {
+            let Statement::Assign { place, rvalue } = statement else {
+                continue;
+            };
+            let Rvalue::AddressOf(Place::Local(target)) = rvalue else {
+                continue;
+            };
+            if !is_scalar_address_target(function, *target) {
+                continue;
+            }
+            *address_counts.entry(*target).or_default() += 1;
+            if let Place::Local(pointer) = place {
+                if is_pointer_local(function, *pointer) {
+                    alias_defs.entry(*pointer).or_default().push(*target);
+                }
+            }
+        }
+    }
+
+    let mut valid_aliases = Vec::<(LocalId, LocalId)>::new();
+    let mut valid_counts = HashMap::<LocalId, usize>::new();
+    for (pointer, targets) in alias_defs {
+        if targets.len() != 1 {
+            continue;
+        }
+        let target = targets[0];
+        if alias_uses_do_not_escape(function, pointer, target) {
+            valid_aliases.push((pointer, target));
+            *valid_counts.entry(target).or_default() += 1;
+        }
+    }
+
+    valid_aliases
+        .into_iter()
+        .filter(|(_, target)| address_counts.get(target) == valid_counts.get(target))
+        .collect()
+}
+
+fn is_scalar_address_target(function: &MirFunction, local: LocalId) -> bool {
+    function
+        .locals
+        .get(local)
+        .is_some_and(|decl| decl.object.is_none() && matches!(decl.ty, MirType::I32 | MirType::F32))
+}
+
+fn is_pointer_local(function: &MirFunction, local: LocalId) -> bool {
+    function
+        .locals
+        .get(local)
+        .is_some_and(|decl| matches!(decl.ty, MirType::Pointer { .. }))
+}
+
+fn alias_uses_do_not_escape(function: &MirFunction, pointer: LocalId, target: LocalId) -> bool {
+    for (_, block) in function.blocks.iter() {
+        for statement in &block.statements {
+            if !statement_allows_scalar_alias(statement, pointer, target) {
+                return false;
+            }
+        }
+        if !terminator_allows_scalar_alias(&block.terminator, pointer) {
+            return false;
+        }
+    }
+    true
+}
+
+fn statement_allows_scalar_alias(statement: &Statement, pointer: LocalId, target: LocalId) -> bool {
+    match statement {
+        Statement::Assign { place, rvalue } => {
+            if matches!(
+                (place, rvalue),
+                (Place::Local(local), Rvalue::AddressOf(Place::Local(addressed)))
+                    if *local == pointer && *addressed == target
+            ) {
+                return true;
+            }
+            if place_contains_local(place, pointer)
+                && !matches!(place, Place::Deref(local) if *local == pointer)
+            {
+                return false;
+            }
+            rvalue_allows_scalar_alias(rvalue, pointer)
+        }
+        Statement::Store { address, value, .. } => {
+            (!operand_contains_local(address, pointer)
+                || operand_is_local_pointer(address, pointer))
+                && operand_allows_scalar_alias_read(value, pointer)
+        }
+        Statement::ZeroInit { place, .. } => !place_contains_local(place, pointer),
+    }
+}
+
+fn terminator_allows_scalar_alias(terminator: &Terminator, pointer: LocalId) -> bool {
+    match terminator {
+        Terminator::SwitchBool { discr, .. } => operand_allows_scalar_alias_read(discr, pointer),
+        Terminator::Call {
+            args, destination, ..
+        } => {
+            args.iter()
+                .all(|arg| operand_allows_scalar_alias_read(arg, pointer))
+                && destination
+                    .as_ref()
+                    .is_none_or(|place| !place_contains_local(place, pointer))
+        }
+        Terminator::Return(Some(value)) => operand_allows_scalar_alias_read(value, pointer),
+        Terminator::Goto(_) | Terminator::Return(None) | Terminator::Unreachable => true,
+    }
+}
+
+fn rvalue_allows_scalar_alias(rvalue: &Rvalue, pointer: LocalId) -> bool {
+    match rvalue {
+        Rvalue::Use(operand) => operand_allows_scalar_alias_read(operand, pointer),
+        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
+            operand_allows_scalar_alias_read(arg, pointer)
+        }
+        Rvalue::Binary { lhs, rhs, .. } => {
+            operand_allows_scalar_alias_read(lhs, pointer)
+                && operand_allows_scalar_alias_read(rhs, pointer)
+        }
+        Rvalue::Load(place) => place_allows_scalar_alias_read(place, pointer),
+        Rvalue::AddressOf(place) => !place_contains_local(place, pointer),
+    }
+}
+
+fn operand_allows_scalar_alias_read(operand: &Operand, pointer: LocalId) -> bool {
+    match operand {
+        Operand::Const(_) => true,
+        Operand::Copy(place) | Operand::Move(place) => {
+            place_allows_scalar_alias_read(place, pointer)
+        }
+    }
+}
+
+fn place_allows_scalar_alias_read(place: &Place, pointer: LocalId) -> bool {
+    matches!(place, Place::Deref(local) if *local == pointer)
+        || !place_contains_local(place, pointer)
+}
+
+fn operand_is_local_pointer(operand: &Operand, pointer: LocalId) -> bool {
+    matches!(
+        operand,
+        Operand::Copy(place) | Operand::Move(place)
+            if matches!(place.as_ref(), Place::Local(local) if local == &pointer)
+    )
+}
+
+fn place_contains_local(place: &Place, needle: LocalId) -> bool {
+    match place {
+        Place::Local(local) | Place::Deref(local) => *local == needle,
+        Place::Index { base, index, .. } => {
+            place_contains_local(base, needle) || operand_contains_local(index, needle)
+        }
+        Place::Global(_) => false,
+    }
+}
+
+fn operand_contains_local(operand: &Operand, needle: LocalId) -> bool {
+    match operand {
+        Operand::Const(_) => false,
+        Operand::Copy(place) | Operand::Move(place) => place_contains_local(place, needle),
+    }
 }
 
 fn collect_address_taken_place(place: &Place, out: &mut HashSet<LocalId>) {

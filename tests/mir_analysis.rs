@@ -87,6 +87,98 @@ fn ssa_lite_plan_promotes_only_non_address_taken_scalars() {
     assert!(!plan.is_promotable(arr));
 }
 
+#[test]
+fn ssa_lite_plan_promotes_non_escaping_scalar_address_alias() {
+    let mut locals = Arena::new();
+    let x = push_local(&mut locals, "x", MirType::I32, None);
+    let p = push_local(
+        &mut locals,
+        "p",
+        MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+        None,
+    );
+
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(p),
+                rvalue: Rvalue::AddressOf(Place::Local(x)),
+            },
+            Statement::Store {
+                address: Operand::Copy(Box::new(Place::Local(p))),
+                value: Operand::Const(starlight_compiler::hir::ConstValue::I32(7)),
+                ty: ScalarType::I32,
+            },
+        ],
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(x))))),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::I32,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+
+    let plan = SsaLitePlan::new(&function);
+    assert!(plan.is_promotable(x));
+    assert_eq!(plan.scalar_address_alias(p), Some(x));
+}
+
+#[test]
+fn ssa_lite_plan_rejects_escaping_scalar_address_alias() {
+    let mut locals = Arena::new();
+    let x = push_local(&mut locals, "x", MirType::I32, None);
+    let p = push_local(
+        &mut locals,
+        "p",
+        MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+        None,
+    );
+
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(p),
+            rvalue: Rvalue::AddressOf(Place::Local(x)),
+        }],
+        terminator: Terminator::Call {
+            callee: SymbolId::from_raw(1),
+            args: vec![Operand::Copy(Box::new(Place::Local(p)))],
+            destination: None,
+            target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(x))))),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::I32,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+
+    let plan = SsaLitePlan::new(&function);
+    assert!(!plan.is_promotable(x));
+    assert_eq!(plan.scalar_address_alias(p), None);
+}
+
 fn branch_join_function() -> MirFunction {
     let mut locals = Arena::new();
     let cond = push_local(&mut locals, "cond", MirType::I32, None);

@@ -1,4 +1,12 @@
-use starlight_compiler::ssa::{dump_ssa, optimize_ssa};
+use starlight_compiler::collection::Arena;
+use starlight_compiler::hir::{
+    ConstValue, FunctionSig, HirType, ScalarType, SymbolId, SymbolTable,
+};
+use starlight_compiler::mir::{
+    BasicBlock, BasicBlockId, LocalDecl, LocalKind, MirFunction, MirProgram, MirType, Operand,
+    Place, Rvalue, Statement, Terminator,
+};
+use starlight_compiler::ssa::{build_ssa as build_ssa_program, dump_ssa, optimize_ssa};
 use starlight_compiler::{CompileOptions, build_ssa, compile_to_ssa_dump_with_options};
 
 fn ssa_dump(source: &str) -> String {
@@ -157,6 +165,63 @@ fn optimized_ssa_does_not_reuse_global_expression_across_global_write() {
     let global_add_count = dump.matches("add.i32 copy @g, i32:1").count();
 
     assert_eq!(global_add_count, 2);
+}
+
+#[test]
+fn optimized_ssa_promotes_non_escaping_scalar_address_store() {
+    let mut locals = Arena::new();
+    let x = locals.push(LocalDecl {
+        name: Some("x".to_string()),
+        ty: MirType::I32,
+        object: None,
+        kind: LocalKind::Source,
+    });
+    let p = locals.push(LocalDecl {
+        name: Some("p".to_string()),
+        ty: MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+        object: None,
+        kind: LocalKind::Temp,
+    });
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(p),
+                rvalue: Rvalue::AddressOf(Place::Local(x)),
+            },
+            Statement::Store {
+                address: Operand::Copy(Box::new(Place::Local(p))),
+                value: Operand::Const(ConstValue::I32(7)),
+                ty: ScalarType::I32,
+            },
+        ],
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(x))))),
+    });
+    let mut program = match build_ssa_program(&MirProgram {
+        symbols: SymbolTable::new(),
+        globals: Vec::new(),
+        functions: vec![MirFunction {
+            symbol: SymbolId::from_raw(0),
+            sig: FunctionSig {
+                params: Vec::new(),
+                ret: HirType::I32,
+            },
+            locals,
+            blocks,
+            entry: BasicBlockId::from_raw(0),
+        }],
+    }) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+
+    optimize_ssa(&mut program);
+    let dump = dump_ssa(&program);
+
+    assert!(!dump.contains("store.i32"));
+    assert!(dump.contains("return i32:7"));
 }
 
 #[test]

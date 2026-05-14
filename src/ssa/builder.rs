@@ -34,6 +34,7 @@ struct FunctionBuilder<'a> {
     function: &'a MirFunction,
     cfg: Cfg,
     promotable: HashSet<LocalId>,
+    scalar_address_aliases: HashMap<u32, LocalId>,
     phi_locals: Vec<Vec<LocalId>>,
     dom_children: Vec<Vec<BasicBlockId>>,
     param_indices: HashMap<u32, usize>,
@@ -47,7 +48,13 @@ impl<'a> FunctionBuilder<'a> {
     fn new(function: &'a MirFunction) -> Self {
         let cfg = Cfg::new(function);
         let doms = DominatorTree::new(function, &cfg);
-        let promotable = SsaLitePlan::new(function).promotable_scalars().clone();
+        let ssa_plan = SsaLitePlan::new(function);
+        let promotable = ssa_plan.promotable_scalars().clone();
+        let scalar_address_aliases = ssa_plan
+            .scalar_address_aliases()
+            .iter()
+            .map(|(pointer, target)| (pointer.raw(), *target))
+            .collect();
         let phi_locals = place_phi_nodes(function, &cfg, &doms, &promotable);
         let dom_children = dominator_children(function, &doms);
         let param_indices = param_indices(function);
@@ -55,6 +62,7 @@ impl<'a> FunctionBuilder<'a> {
             function,
             cfg,
             promotable,
+            scalar_address_aliases,
             phi_locals,
             dom_children,
             param_indices,
@@ -187,6 +195,20 @@ impl<'a> FunctionBuilder<'a> {
         pushed: &mut Vec<LocalId>,
     ) -> Result<(), CompileError> {
         match statement {
+            Statement::Assign { place, rvalue }
+                if self
+                    .scalar_alias_for_place(&place)
+                    .is_some_and(|local| self.is_promotable(local)) =>
+            {
+                let local = self
+                    .scalar_alias_for_place(&place)
+                    .ok_or_else(|| CompileError::new("internal error: missing scalar alias"))?;
+                let rvalue = self.rename_rvalue(rvalue)?;
+                let dst = self.new_value(local, SsaValueOrigin::Statement)?;
+                self.push_value(local, dst);
+                pushed.push(local);
+                out.push(SsaStatement::Assign { dst, rvalue });
+            }
             Statement::Assign {
                 place: Place::Local(local),
                 rvalue,
@@ -203,6 +225,19 @@ impl<'a> FunctionBuilder<'a> {
                 out.push(SsaStatement::AssignPlace { place, rvalue });
             }
             Statement::Store { address, value, ty } => {
+                if let Some(local) = self.scalar_alias_for_address_operand(&address) {
+                    if self.is_promotable(local) {
+                        let value = self.rename_operand(value)?;
+                        let dst = self.new_value(local, SsaValueOrigin::Statement)?;
+                        self.push_value(local, dst);
+                        pushed.push(local);
+                        out.push(SsaStatement::Assign {
+                            dst,
+                            rvalue: SsaRvalue::Use(value),
+                        });
+                        return Ok(());
+                    }
+                }
                 let address = self.rename_operand(address)?;
                 let value = self.rename_operand(value)?;
                 out.push(SsaStatement::Store { address, value, ty });
@@ -316,7 +351,16 @@ impl<'a> FunctionBuilder<'a> {
                 to,
             }),
             Rvalue::AddressOf(place) => Ok(SsaRvalue::AddressOf(self.rename_place(place)?)),
-            Rvalue::Load(place) => Ok(SsaRvalue::Load(self.rename_place(place)?)),
+            Rvalue::Load(place) => {
+                if let Some(local) = self.scalar_alias_for_place(&place) {
+                    if self.is_promotable(local) {
+                        return Ok(SsaRvalue::Use(SsaOperand::Value(
+                            self.current_value(local)?,
+                        )));
+                    }
+                }
+                Ok(SsaRvalue::Load(self.rename_place(place)?))
+            }
         }
     }
 
@@ -327,11 +371,29 @@ impl<'a> FunctionBuilder<'a> {
                 Place::Local(local) if self.is_promotable(*local) => {
                     Ok(SsaOperand::Value(self.current_value(*local)?))
                 }
+                _ if self
+                    .scalar_alias_for_place(place.as_ref())
+                    .is_some_and(|local| self.is_promotable(local)) =>
+                {
+                    let local = self
+                        .scalar_alias_for_place(place.as_ref())
+                        .ok_or_else(|| CompileError::new("internal error: missing scalar alias"))?;
+                    Ok(SsaOperand::Value(self.current_value(local)?))
+                }
                 _ => Ok(SsaOperand::CopyPlace(Box::new(self.rename_place(*place)?))),
             },
             Operand::Move(place) => match place.as_ref() {
                 Place::Local(local) if self.is_promotable(*local) => {
                     Ok(SsaOperand::Value(self.current_value(*local)?))
+                }
+                _ if self
+                    .scalar_alias_for_place(place.as_ref())
+                    .is_some_and(|local| self.is_promotable(local)) =>
+                {
+                    let local = self
+                        .scalar_alias_for_place(place.as_ref())
+                        .ok_or_else(|| CompileError::new("internal error: missing scalar alias"))?;
+                    Ok(SsaOperand::Value(self.current_value(local)?))
                 }
                 _ => Ok(SsaOperand::MovePlace(Box::new(self.rename_place(*place)?))),
             },
@@ -362,6 +424,23 @@ impl<'a> FunctionBuilder<'a> {
             Ok(SsaOperand::Value(self.current_value(local)?))
         } else {
             Ok(SsaOperand::CopyPlace(Box::new(SsaPlace::Local(local))))
+        }
+    }
+
+    fn scalar_alias_for_place(&self, place: &Place) -> Option<LocalId> {
+        match place {
+            Place::Deref(pointer) => self.scalar_address_aliases.get(&pointer.raw()).copied(),
+            Place::Local(_) | Place::Global(_) | Place::Index { .. } => None,
+        }
+    }
+
+    fn scalar_alias_for_address_operand(&self, operand: &Operand) -> Option<LocalId> {
+        match operand {
+            Operand::Copy(place) | Operand::Move(place) => match place.as_ref() {
+                Place::Local(pointer) => self.scalar_address_aliases.get(&pointer.raw()).copied(),
+                Place::Global(_) | Place::Deref(_) | Place::Index { .. } => None,
+            },
+            Operand::Const(_) => None,
         }
     }
 
