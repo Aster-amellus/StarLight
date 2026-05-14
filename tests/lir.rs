@@ -170,6 +170,35 @@ fn lir_cleanup_simplifies_i32_identity_chains() {
 }
 
 #[test]
+fn lir_cleanup_removes_self_vreg_copy() {
+    let mut vregs = Arena::new();
+    let a = vregs.push(vreg("a"));
+    let mut blocks = Arena::new();
+    blocks.push(LirBlock {
+        source: BasicBlockId::from_raw(0),
+        statements: vec![LirStatement::Assign {
+            place: LirPlace::VReg(a),
+            rvalue: LirRvalue::Use(copy_vreg(a)),
+        }],
+        terminator: LirTerminator::Return(Some(copy_vreg(a))),
+    });
+    let mut program = one_block_program(vregs, blocks);
+
+    if let Err(err) = run_lir_cleanup(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = program.functions[0]
+        .blocks
+        .get(starlight_compiler::lir::LirBlockId::from_raw(0));
+    let Some(block) = block else {
+        panic!("missing block");
+    };
+    assert!(block.statements.is_empty());
+    assert_eq!(block.terminator, LirTerminator::Return(Some(copy_vreg(a))));
+}
+
+#[test]
 fn lir_cleanup_eliminates_repeated_commutative_binary() {
     let mut vregs = Arena::new();
     let a = vregs.push(vreg("a"));
@@ -439,9 +468,9 @@ fn optimized_lir_lowers_ssa_phi_constants_on_critical_edges() {
     );
 
     assert!(dump.contains("branch "));
-    assert!(dump.matches(" ; from bb1:").count() >= 2);
     assert!(dump.contains(" = i32:0"));
     assert!(dump.contains(" = i32:1"));
+    assert_eq!(dump.matches(" = copy %v").count(), 0);
 }
 
 #[test]

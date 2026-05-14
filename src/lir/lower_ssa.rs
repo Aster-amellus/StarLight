@@ -159,7 +159,7 @@ pub fn estimate_ssa_lir_profitability(function: &SsaFunction) -> SsaLirProfitabi
         phi_count += block.phis.len();
         for phi in &block.phis {
             for incoming in &phi.incomings {
-                if incoming.value == phi.dst {
+                if phi_copy_is_coalesced(function, phi.dst, incoming.value) {
                     continue;
                 }
                 phi_copy_count += 1;
@@ -188,6 +188,19 @@ pub fn estimate_ssa_lir_profitability(function: &SsaFunction) -> SsaLirProfitabi
     }
 }
 
+fn phi_copy_is_coalesced(function: &SsaFunction, dst: SsaValueId, incoming: SsaValueId) -> bool {
+    if dst == incoming {
+        return true;
+    }
+    let Some(dst) = function.values.get(dst) else {
+        return false;
+    };
+    let Some(incoming) = function.values.get(incoming) else {
+        return false;
+    };
+    dst.source.is_some() && dst.source == incoming.source && dst.ty == incoming.ty
+}
+
 #[derive(Debug, Clone, Copy)]
 enum LocalBinding {
     Frame(FrameObjectId),
@@ -206,6 +219,7 @@ struct FunctionLowerer<'a> {
     frame_objects: Arena<FrameObject>,
     blocks: Arena<LirBlock>,
     value_bindings: HashMap<u32, VRegId>,
+    source_bindings: HashMap<u32, VRegId>,
     local_bindings: HashMap<u32, LocalBinding>,
     block_map: HashMap<u32, LirBlockId>,
     initial_zero_values: HashSet<u32>,
@@ -220,6 +234,7 @@ impl<'a> FunctionLowerer<'a> {
             frame_objects: Arena::new(),
             blocks: Arena::new(),
             value_bindings: HashMap::new(),
+            source_bindings: HashMap::new(),
             local_bindings: HashMap::new(),
             block_map: HashMap::new(),
             initial_zero_values: HashSet::new(),
@@ -573,6 +588,15 @@ impl<'a> FunctionLowerer<'a> {
         let origin = decl.origin;
         let ty = decl.ty;
         let source = decl.source;
+        if let Some(source) = source {
+            if let Some(vreg) = self.source_bindings.get(&source.raw()).copied() {
+                if matches!(origin, SsaValueOrigin::InitialZero) {
+                    self.initial_zero_values.insert(value.raw());
+                }
+                self.value_bindings.insert(value.raw(), vreg);
+                return Ok(vreg);
+            }
+        }
         let kind = match origin {
             SsaValueOrigin::Param(_) => LocalKind::Param,
             SsaValueOrigin::InitialZero
@@ -593,6 +617,9 @@ impl<'a> FunctionLowerer<'a> {
             self.initial_zero_values.insert(value.raw());
         }
         self.value_bindings.insert(value.raw(), vreg);
+        if let Some(source) = source {
+            self.source_bindings.insert(source.raw(), vreg);
+        }
         Ok(vreg)
     }
 

@@ -282,6 +282,16 @@ fn cleanup_block(block: &mut crate::lir::LirBlock) -> bool {
     changed
 }
 
+fn assignment_is_self_copy(place: &LirPlace, rvalue: &LirRvalue) -> bool {
+    let LirPlace::VReg(dst) = place else {
+        return false;
+    };
+    let LirRvalue::Use(LirOperand::Copy(src)) = rvalue else {
+        return false;
+    };
+    matches!(src.as_ref(), LirPlace::VReg(src) if src == dst)
+}
+
 fn remove_dead_vreg_assignments(function: &mut LirFunction) -> bool {
     let mut removed_any = false;
     loop {
@@ -295,8 +305,9 @@ fn remove_dead_vreg_assignments(function: &mut LirFunction) -> bool {
                     LirStatement::Assign {
                         place: LirPlace::VReg(vreg),
                         rvalue,
-                    } if uses.get(vreg.raw() as usize).copied().unwrap_or(0) == 0
-                        && removable_rvalue(rvalue)
+                    } if assignment_is_self_copy(&LirPlace::VReg(*vreg), rvalue)
+                        || uses.get(vreg.raw() as usize).copied().unwrap_or(0) == 0
+                            && removable_rvalue(rvalue)
                 )
             });
             changed |= block.statements.len() != old_len;
