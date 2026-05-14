@@ -48,6 +48,7 @@ fn hoist_loop(
     let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
     let def_counts = loop_local_def_counts(function, &loop_blocks)?;
     let outside_uses = outside_local_uses(function, &loop_blocks);
+    let can_hoist_loads = loop_is_read_only(function, &loop_blocks)?;
     let exit_successors = loop_exit_successors(cfg, &loop_blocks);
     let mut by_block = HashMap::<u32, Vec<usize>>::new();
     let mut hoisted = Vec::new();
@@ -65,6 +66,8 @@ fn hoist_loop(
                 &outside_uses,
                 doms,
                 &exit_successors,
+                natural_loop.latch,
+                can_hoist_loads,
             ) {
                 by_block.entry(block_id.raw()).or_default().push(index);
                 hoisted.push(statement.clone());
@@ -150,6 +153,40 @@ fn loop_local_def_counts(
     Ok(counts)
 }
 
+fn loop_is_read_only(
+    function: &MirFunction,
+    loop_blocks: &HashSet<BasicBlockId>,
+) -> Result<bool, CompileError> {
+    for block_id in loop_blocks {
+        let block = function
+            .blocks
+            .get(*block_id)
+            .ok_or_else(|| CompileError::new("internal error: invalid LICM loop block"))?;
+        for statement in &block.statements {
+            match statement {
+                Statement::Assign {
+                    place: Place::Local(local),
+                    ..
+                } => {
+                    let Some(local) = function.locals.get(*local) else {
+                        return Err(CompileError::new("internal error: invalid LICM local"));
+                    };
+                    if local.object.is_some() {
+                        return Ok(false);
+                    }
+                }
+                Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => {
+                    return Ok(false);
+                }
+            }
+        }
+        if matches!(block.terminator, Terminator::Call { .. }) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn count_place_definition(place: &Place, counts: &mut HashMap<LocalId, usize>) {
     match place {
         Place::Local(local) => {
@@ -199,6 +236,8 @@ fn is_hoistable_statement(
     outside_uses: &HashSet<LocalId>,
     doms: &DominatorTree,
     exit_successors: &[BasicBlockId],
+    latch: BasicBlockId,
+    can_hoist_loads: bool,
 ) -> bool {
     let Statement::Assign {
         place: Place::Local(dst),
@@ -216,17 +255,25 @@ fn is_hoistable_statement(
     if def_counts.get(dst).copied().unwrap_or(0) != 1 {
         return false;
     }
-    if outside_uses.contains(dst)
-        && !exit_successors
-            .iter()
-            .all(|exit| doms.dominates(block_id, *exit))
+    let block_dominates_exits = exit_successors
+        .iter()
+        .all(|exit| doms.dominates(block_id, *exit));
+    if outside_uses.contains(dst) && !block_dominates_exits {
+        return false;
+    }
+    if matches!(rvalue, Rvalue::Load(_))
+        && (!can_hoist_loads || !block_dominates_exits || !doms.dominates(block_id, latch))
     {
         return false;
     }
-    rvalue_is_loop_invariant(rvalue, def_counts)
+    rvalue_is_loop_invariant(rvalue, def_counts, can_hoist_loads)
 }
 
-fn rvalue_is_loop_invariant(rvalue: &Rvalue, def_counts: &HashMap<LocalId, usize>) -> bool {
+fn rvalue_is_loop_invariant(
+    rvalue: &Rvalue,
+    def_counts: &HashMap<LocalId, usize>,
+    can_hoist_loads: bool,
+) -> bool {
     match rvalue {
         Rvalue::Use(operand) => operand_is_loop_invariant(operand, def_counts),
         Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
@@ -237,7 +284,8 @@ fn rvalue_is_loop_invariant(rvalue: &Rvalue, def_counts: &HashMap<LocalId, usize
                 && operand_is_loop_invariant(lhs, def_counts)
                 && operand_is_loop_invariant(rhs, def_counts)
         }
-        Rvalue::AddressOf(_) | Rvalue::Load(_) => false,
+        Rvalue::Load(place) => can_hoist_loads && load_place_is_loop_invariant(place, def_counts),
+        Rvalue::AddressOf(_) => false,
     }
 }
 
@@ -256,6 +304,17 @@ fn place_is_loop_invariant(place: &Place, def_counts: &HashMap<LocalId, usize>) 
     match place {
         Place::Local(local) => !def_counts.contains_key(local),
         Place::Global(_) | Place::Deref(_) | Place::Index { .. } => false,
+    }
+}
+
+fn load_place_is_loop_invariant(place: &Place, def_counts: &HashMap<LocalId, usize>) -> bool {
+    match place {
+        Place::Local(local) | Place::Deref(local) => !def_counts.contains_key(local),
+        Place::Global(_) => true,
+        Place::Index { base, index, .. } => {
+            load_place_is_loop_invariant(base, def_counts)
+                && operand_is_loop_invariant(index, def_counts)
+        }
     }
 }
 
