@@ -1,10 +1,10 @@
 use starlight_compiler::collection::Arena;
 use starlight_compiler::hir::{
-    ConstValue, FunctionSig, HirType, ScalarType, SymbolId, SymbolTable,
+    ConstValue, FunctionSig, GlobalInit, HirType, ScalarType, SymbolId, SymbolTable,
 };
 use starlight_compiler::mir::{
-    BasicBlock, BasicBlockId, LocalDecl, LocalKind, MirFunction, MirProgram, MirType, Operand,
-    Place, Rvalue, Statement, Terminator,
+    BasicBlock, BasicBlockId, LocalDecl, LocalKind, MirFunction, MirGlobal, MirProgram, MirType,
+    Operand, Place, Rvalue, Statement, Terminator,
 };
 use starlight_compiler::ssa::{build_ssa as build_ssa_program, dump_ssa, optimize_ssa};
 use starlight_compiler::{CompileOptions, build_ssa, compile_to_ssa_dump_with_options};
@@ -225,6 +225,27 @@ fn optimized_ssa_promotes_non_escaping_scalar_address_store() {
 }
 
 #[test]
+fn optimized_ssa_reuses_repeated_global_load_without_write() {
+    let dump = optimized_manual_load_dump(false);
+
+    assert_eq!(dump.matches("load @").count(), 1);
+}
+
+#[test]
+fn optimized_ssa_keeps_global_load_after_global_write() {
+    let dump = optimized_manual_load_dump(true);
+
+    assert_eq!(dump.matches("load @").count(), 2);
+}
+
+#[test]
+fn optimized_ssa_keeps_global_load_after_branch_write() {
+    let dump = optimized_branch_write_load_dump();
+
+    assert_eq!(dump.matches("load @").count(), 2);
+}
+
+#[test]
 fn optimized_ssa_removes_dead_scalar_assignments() {
     let dump = ssa_optimized_without_mir_o1_dump(
         r#"
@@ -238,6 +259,173 @@ fn optimized_ssa_removes_dead_scalar_assignments() {
 
     assert!(!dump.contains("mul.i32"));
     assert!(!dump.contains("add.i32"));
+}
+
+fn optimized_manual_load_dump(with_write: bool) -> String {
+    let global = SymbolId::from_raw(1);
+    let mut locals = Arena::new();
+    let first = locals.push(LocalDecl {
+        name: Some("first".to_string()),
+        ty: MirType::I32,
+        object: None,
+        kind: LocalKind::Temp,
+    });
+    let second = locals.push(LocalDecl {
+        name: Some("second".to_string()),
+        ty: MirType::I32,
+        object: None,
+        kind: LocalKind::Temp,
+    });
+    let sum = locals.push(LocalDecl {
+        name: Some("sum".to_string()),
+        ty: MirType::I32,
+        object: None,
+        kind: LocalKind::Temp,
+    });
+    let mut statements = vec![Statement::Assign {
+        place: Place::Local(first),
+        rvalue: Rvalue::Load(Place::Global(global)),
+    }];
+    if with_write {
+        statements.push(Statement::Assign {
+            place: Place::Global(global),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(5))),
+        });
+    }
+    statements.extend([
+        Statement::Assign {
+            place: Place::Local(second),
+            rvalue: Rvalue::Load(Place::Global(global)),
+        },
+        Statement::Assign {
+            place: Place::Local(sum),
+            rvalue: Rvalue::Binary {
+                op: starlight_compiler::mir::MirBinaryOp::Add,
+                lhs: Operand::Copy(Box::new(Place::Local(first))),
+                rhs: Operand::Copy(Box::new(Place::Local(second))),
+                ty: ScalarType::I32,
+            },
+        },
+    ]);
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements,
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(sum))))),
+    });
+    let mut program = match build_ssa_program(&MirProgram {
+        symbols: SymbolTable::new(),
+        globals: vec![MirGlobal {
+            symbol: global,
+            ty: MirType::I32,
+            object: None,
+            init: GlobalInit::Zero,
+        }],
+        functions: vec![MirFunction {
+            symbol: SymbolId::from_raw(0),
+            sig: FunctionSig {
+                params: Vec::new(),
+                ret: HirType::I32,
+            },
+            locals,
+            blocks,
+            entry: BasicBlockId::from_raw(0),
+        }],
+    }) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+
+    optimize_ssa(&mut program);
+    dump_ssa(&program)
+}
+
+fn optimized_branch_write_load_dump() -> String {
+    let global = SymbolId::from_raw(1);
+    let mut locals = Arena::new();
+    let first = locals.push(LocalDecl {
+        name: Some("first".to_string()),
+        ty: MirType::I32,
+        object: None,
+        kind: LocalKind::Temp,
+    });
+    let second = locals.push(LocalDecl {
+        name: Some("second".to_string()),
+        ty: MirType::I32,
+        object: None,
+        kind: LocalKind::Temp,
+    });
+    let sum = locals.push(LocalDecl {
+        name: Some("sum".to_string()),
+        ty: MirType::I32,
+        object: None,
+        kind: LocalKind::Temp,
+    });
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(first),
+            rvalue: Rvalue::Load(Place::Global(global)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Const(ConstValue::I32(1)),
+            true_target: BasicBlockId::from_raw(1),
+            false_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Global(global),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(5))),
+        }],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(second),
+                rvalue: Rvalue::Load(Place::Global(global)),
+            },
+            Statement::Assign {
+                place: Place::Local(sum),
+                rvalue: Rvalue::Binary {
+                    op: starlight_compiler::mir::MirBinaryOp::Add,
+                    lhs: Operand::Copy(Box::new(Place::Local(first))),
+                    rhs: Operand::Copy(Box::new(Place::Local(second))),
+                    ty: ScalarType::I32,
+                },
+            },
+        ],
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(sum))))),
+    });
+    let mut program = match build_ssa_program(&MirProgram {
+        symbols: SymbolTable::new(),
+        globals: vec![MirGlobal {
+            symbol: global,
+            ty: MirType::I32,
+            object: None,
+            init: GlobalInit::Zero,
+        }],
+        functions: vec![MirFunction {
+            symbol: SymbolId::from_raw(0),
+            sig: FunctionSig {
+                params: Vec::new(),
+                ret: HirType::I32,
+            },
+            locals,
+            blocks,
+            entry: BasicBlockId::from_raw(0),
+        }],
+    }) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+
+    optimize_ssa(&mut program);
+    dump_ssa(&program)
 }
 
 #[test]

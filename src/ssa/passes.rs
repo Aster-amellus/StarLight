@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::{MirBinaryOp, MirUnaryOp};
@@ -174,55 +174,25 @@ fn phi_incoming_values(function: &SsaFunction) -> std::collections::BTreeSet<u32
 
 fn global_cse(function: &mut SsaFunction) -> bool {
     let doms = SsaDominatorTree::new(function);
+    let dom_children = doms.children();
     let phi_incomings = phi_incoming_values(function);
-    let mut exprs = BTreeMap::<String, Vec<SsaValueId>>::new();
-    let mut value_blocks = HashMap::<u32, SsaBlockId>::new();
+    let memory_readonly = function_memory_readonly(function);
     let mut replacements = BTreeMap::<u32, SsaOperand>::new();
+    let mut exprs = BTreeMap::<SsaExprKey, SsaValueId>::new();
+    let mut memory = SsaMemoryState::default();
     let mut changed = false;
 
-    for (block_id, block) in function.blocks.iter_mut() {
-        for phi in &block.phis {
-            value_blocks.insert(phi.dst.raw(), block_id);
-        }
-
-        let old_len = block.statements.len();
-        let mut rewritten = Vec::with_capacity(old_len);
-        for mut statement in block.statements.drain(..) {
-            rewrite_statement(&mut statement, &replacements);
-            match statement {
-                SsaStatement::Assign { dst, mut rvalue } => {
-                    rewrite_rvalue(&mut rvalue, &replacements);
-                    value_blocks.insert(dst.raw(), block_id);
-                    let Some(key) = global_rvalue_key(&rvalue) else {
-                        rewritten.push(SsaStatement::Assign { dst, rvalue });
-                        continue;
-                    };
-                    if let Some(existing) =
-                        dominating_expr_value(&key, block_id, &exprs, &value_blocks, &doms)
-                    {
-                        let replacement = SsaOperand::Value(existing);
-                        replacements.insert(dst.raw(), replacement.clone());
-                        changed = true;
-                        if phi_incomings.contains(&dst.raw()) {
-                            rewritten.push(SsaStatement::Assign {
-                                dst,
-                                rvalue: SsaRvalue::Use(replacement),
-                            });
-                        }
-                        continue;
-                    }
-                    exprs.entry(key).or_default().push(dst);
-                    rewritten.push(SsaStatement::Assign { dst, rvalue });
-                }
-                other => rewritten.push(other),
-            }
-        }
-        if rewritten.len() != old_len {
-            changed = true;
-        }
-        block.statements = rewritten;
-        rewrite_terminator(&mut block.terminator, &replacements);
-    }
+    global_cse_block(
+        function,
+        function.entry,
+        &dom_children,
+        &phi_incomings,
+        memory_readonly,
+        &mut exprs,
+        &mut memory,
+        &mut replacements,
+        &mut changed,
+    );
 
     if !replacements.is_empty() {
         changed |= eliminate_replaced_phis(function, &mut replacements);
@@ -231,18 +201,105 @@ fn global_cse(function: &mut SsaFunction) -> bool {
     changed
 }
 
-fn dominating_expr_value(
-    key: &str,
-    block: SsaBlockId,
-    exprs: &BTreeMap<String, Vec<SsaValueId>>,
-    value_blocks: &HashMap<u32, SsaBlockId>,
-    doms: &SsaDominatorTree,
-) -> Option<SsaValueId> {
-    exprs.get(key)?.iter().copied().find(|value| {
-        value_blocks
-            .get(&value.raw())
-            .copied()
-            .is_some_and(|def_block| doms.dominates(def_block, block))
+#[allow(clippy::too_many_arguments)]
+fn global_cse_block(
+    function: &mut SsaFunction,
+    block_id: SsaBlockId,
+    dom_children: &[Vec<SsaBlockId>],
+    phi_incomings: &BTreeSet<u32>,
+    memory_readonly: bool,
+    exprs: &mut BTreeMap<SsaExprKey, SsaValueId>,
+    memory: &mut SsaMemoryState,
+    replacements: &mut BTreeMap<u32, SsaOperand>,
+    changed: &mut bool,
+) {
+    let Some(block) = function.blocks.get_mut(block_id) else {
+        return;
+    };
+
+    let old_len = block.statements.len();
+    let mut rewritten = Vec::with_capacity(old_len);
+    for mut statement in block.statements.drain(..) {
+        rewrite_statement(&mut statement, replacements);
+        match statement {
+            SsaStatement::Assign { dst, mut rvalue } => {
+                rewrite_rvalue(&mut rvalue, replacements);
+                let Some(key) = global_rvalue_key(&rvalue, memory, memory_readonly) else {
+                    rewritten.push(SsaStatement::Assign { dst, rvalue });
+                    continue;
+                };
+                if let Some(existing) = exprs.get(&key).copied() {
+                    let replacement = SsaOperand::Value(existing);
+                    replacements.insert(dst.raw(), replacement.clone());
+                    *changed = true;
+                    if phi_incomings.contains(&dst.raw()) {
+                        rewritten.push(SsaStatement::Assign {
+                            dst,
+                            rvalue: SsaRvalue::Use(replacement),
+                        });
+                    }
+                    continue;
+                }
+                exprs.insert(key, dst);
+                rewritten.push(SsaStatement::Assign { dst, rvalue });
+            }
+            SsaStatement::AssignPlace { place, rvalue } => {
+                memory.bump_place_write(&place);
+                rewritten.push(SsaStatement::AssignPlace { place, rvalue });
+            }
+            SsaStatement::Store { address, value, ty } => {
+                memory.bump_unknown();
+                rewritten.push(SsaStatement::Store { address, value, ty });
+            }
+            SsaStatement::ZeroInit {
+                place,
+                elements,
+                element,
+            } => {
+                memory.bump_place_write(&place);
+                rewritten.push(SsaStatement::ZeroInit {
+                    place,
+                    elements,
+                    element,
+                });
+            }
+        }
+    }
+    if rewritten.len() != old_len {
+        *changed = true;
+    }
+    block.statements = rewritten;
+    rewrite_terminator(&mut block.terminator, replacements);
+    memory.bump_terminator_effect(&block.terminator);
+
+    let children = dom_children
+        .get(block_id.raw() as usize)
+        .cloned()
+        .unwrap_or_default();
+    for child in children {
+        let mut child_exprs = exprs.clone();
+        let mut child_memory = memory.clone();
+        global_cse_block(
+            function,
+            child,
+            dom_children,
+            phi_incomings,
+            memory_readonly,
+            &mut child_exprs,
+            &mut child_memory,
+            replacements,
+            changed,
+        );
+    }
+}
+
+fn function_memory_readonly(function: &SsaFunction) -> bool {
+    function.blocks.iter().all(|(_, block)| {
+        block
+            .statements
+            .iter()
+            .all(|statement| matches!(statement, SsaStatement::Assign { .. }))
+            && !matches!(block.terminator, SsaTerminator::Call { .. })
     })
 }
 
@@ -366,6 +423,7 @@ fn removable_rvalue(rvalue: &SsaRvalue) -> bool {
 #[derive(Debug, Clone)]
 struct SsaDominatorTree {
     doms: Vec<Vec<bool>>,
+    entry: SsaBlockId,
 }
 
 impl SsaDominatorTree {
@@ -416,15 +474,40 @@ impl SsaDominatorTree {
             }
         }
 
-        Self { doms }
+        Self {
+            doms,
+            entry: function.entry,
+        }
     }
 
-    fn dominates(&self, dominator: SsaBlockId, block: SsaBlockId) -> bool {
-        self.doms
-            .get(block.raw() as usize)
-            .and_then(|row| row.get(dominator.raw() as usize))
-            .copied()
-            .unwrap_or(false)
+    fn children(&self) -> Vec<Vec<SsaBlockId>> {
+        let mut children = vec![Vec::new(); self.doms.len()];
+        for block in 0..self.doms.len() {
+            let block_id = SsaBlockId::from_raw(block as u32);
+            if block_id == self.entry {
+                continue;
+            }
+            if let Some(idom) = self.immediate_dominator(block_id) {
+                children[idom.raw() as usize].push(block_id);
+            }
+        }
+        children
+    }
+
+    fn immediate_dominator(&self, block: SsaBlockId) -> Option<SsaBlockId> {
+        let block_index = block.raw() as usize;
+        let strict_doms = (0..self.doms.len())
+            .filter(|dom| *dom != block_index && self.doms[block_index][*dom])
+            .collect::<Vec<_>>();
+        for candidate in &strict_doms {
+            if strict_doms
+                .iter()
+                .all(|other| *other == *candidate || self.doms[*candidate][*other])
+            {
+                return Some(SsaBlockId::from_raw(*candidate as u32));
+            }
+        }
+        None
     }
 }
 
@@ -763,23 +846,173 @@ fn local_rvalue_key(rvalue: &SsaRvalue) -> Option<String> {
     }
 }
 
-fn global_rvalue_key(rvalue: &SsaRvalue) -> Option<String> {
-    match rvalue {
-        SsaRvalue::Unary { op, arg, ty } => {
-            Some(format!("unary:{op:?}:{ty:?}:{}", global_operand_key(arg)?))
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum SsaExprKey {
+    Unary {
+        op: u8,
+        ty: u8,
+        arg: SsaOperandKey,
+    },
+    Binary {
+        op: u8,
+        ty: u8,
+        lhs: SsaOperandKey,
+        rhs: SsaOperandKey,
+    },
+    Cast {
+        from: u8,
+        to: u8,
+        arg: SsaOperandKey,
+    },
+    AddressOf(SsaPlaceKey),
+    Load {
+        place: SsaPlaceKey,
+        stamp: MemoryStamp,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum SsaOperandKey {
+    Const(ConstKey),
+    Value(u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum SsaPlaceKey {
+    Local(u32),
+    Global(u32),
+    Deref(Box<SsaOperandKey>),
+    Index {
+        base: Box<SsaPlaceKey>,
+        index: Box<SsaOperandKey>,
+        stride: usize,
+        element: u8,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ConstKey {
+    I32(i32),
+    F32(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct MemoryStamp {
+    unknown: u32,
+    class: u8,
+    id: u32,
+    version: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SsaMemoryState {
+    unknown: u32,
+    globals: BTreeMap<u32, u32>,
+    locals: BTreeMap<u32, u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemoryClass {
+    Global(u32),
+    Local(u32),
+    Unknown,
+}
+
+impl SsaMemoryState {
+    fn read_stamp(&self, place: &SsaPlace) -> MemoryStamp {
+        match memory_class(place) {
+            MemoryClass::Global(symbol) => MemoryStamp {
+                unknown: self.unknown,
+                class: 1,
+                id: symbol,
+                version: self.globals.get(&symbol).copied().unwrap_or(0),
+            },
+            MemoryClass::Local(local) => MemoryStamp {
+                unknown: self.unknown,
+                class: 2,
+                id: local,
+                version: self.locals.get(&local).copied().unwrap_or(0),
+            },
+            MemoryClass::Unknown => MemoryStamp {
+                unknown: self.unknown,
+                class: 0,
+                id: 0,
+                version: 0,
+            },
         }
+    }
+
+    fn bump_place_write(&mut self, place: &SsaPlace) {
+        match memory_class(place) {
+            MemoryClass::Global(symbol) => {
+                *self.globals.entry(symbol).or_default() += 1;
+            }
+            MemoryClass::Local(local) => {
+                *self.locals.entry(local).or_default() += 1;
+            }
+            MemoryClass::Unknown => self.bump_unknown(),
+        }
+    }
+
+    fn bump_unknown(&mut self) {
+        self.unknown = self.unknown.wrapping_add(1);
+    }
+
+    fn bump_terminator_effect(&mut self, terminator: &SsaTerminator) {
+        if let SsaTerminator::Call { destination, .. } = terminator {
+            self.bump_unknown();
+            if let Some(SsaCallDestination::Place(place)) = destination {
+                self.bump_place_write(place);
+            }
+        }
+    }
+}
+
+fn memory_class(place: &SsaPlace) -> MemoryClass {
+    match place {
+        SsaPlace::Global(symbol) => MemoryClass::Global(symbol.raw()),
+        SsaPlace::Local(local) => MemoryClass::Local(local.raw()),
+        SsaPlace::Index { base, .. } => memory_class(base),
+        SsaPlace::Deref(_) => MemoryClass::Unknown,
+    }
+}
+
+fn global_rvalue_key(
+    rvalue: &SsaRvalue,
+    memory: &SsaMemoryState,
+    memory_readonly: bool,
+) -> Option<SsaExprKey> {
+    match rvalue {
+        SsaRvalue::Unary { op, arg, ty } => Some(SsaExprKey::Unary {
+            op: unary_key(*op),
+            ty: scalar_key(*ty),
+            arg: global_operand_key(arg)?,
+        }),
         SsaRvalue::Binary { op, lhs, rhs, ty } => {
             let mut lhs = global_operand_key(lhs)?;
             let mut rhs = global_operand_key(rhs)?;
             if is_commutative(*op) && rhs < lhs {
                 std::mem::swap(&mut lhs, &mut rhs);
             }
-            Some(format!("binary:{op:?}:{ty:?}:{lhs}:{rhs}"))
+            Some(SsaExprKey::Binary {
+                op: binary_key(*op),
+                ty: scalar_key(*ty),
+                lhs,
+                rhs,
+            })
         }
-        SsaRvalue::Cast { arg, from, to } => {
-            Some(format!("cast:{from:?}:{to:?}:{}", global_operand_key(arg)?))
-        }
-        SsaRvalue::Use(_) | SsaRvalue::AddressOf(_) | SsaRvalue::Load(_) => None,
+        SsaRvalue::Cast { arg, from, to } => Some(SsaExprKey::Cast {
+            from: scalar_key(*from),
+            to: scalar_key(*to),
+            arg: global_operand_key(arg)?,
+        }),
+        SsaRvalue::AddressOf(place) => Some(SsaExprKey::AddressOf(global_place_key(place)?)),
+        SsaRvalue::Load(place) if memory_readonly => Some(SsaExprKey::Load {
+            place: global_place_key(place)?,
+            stamp: memory.read_stamp(place),
+        }),
+        SsaRvalue::Load(_) => None,
+        SsaRvalue::Use(_) => None,
     }
 }
 
@@ -800,10 +1033,77 @@ fn operand_key(operand: &SsaOperand) -> String {
     format!("{operand:?}")
 }
 
-fn global_operand_key(operand: &SsaOperand) -> Option<String> {
+fn global_operand_key(operand: &SsaOperand) -> Option<SsaOperandKey> {
     match operand {
-        SsaOperand::Const(_) | SsaOperand::Value(_) => Some(operand_key(operand)),
+        SsaOperand::Const(value) => Some(SsaOperandKey::Const(const_key(*value))),
+        SsaOperand::Value(value) => Some(SsaOperandKey::Value(value.raw())),
         SsaOperand::CopyPlace(_) | SsaOperand::MovePlace(_) => None,
+    }
+}
+
+fn global_place_key(place: &SsaPlace) -> Option<SsaPlaceKey> {
+    match place {
+        SsaPlace::Local(local) => Some(SsaPlaceKey::Local(local.raw())),
+        SsaPlace::Global(symbol) => Some(SsaPlaceKey::Global(symbol.raw())),
+        SsaPlace::Deref(address) => {
+            Some(SsaPlaceKey::Deref(Box::new(global_operand_key(address)?)))
+        }
+        SsaPlace::Index {
+            base,
+            index,
+            stride,
+            element,
+        } => Some(SsaPlaceKey::Index {
+            base: Box::new(global_place_key(base)?),
+            index: Box::new(global_operand_key(index)?),
+            stride: *stride,
+            element: scalar_key(*element),
+        }),
+    }
+}
+
+fn const_key(value: ConstValue) -> ConstKey {
+    match value {
+        ConstValue::I32(value) => ConstKey::I32(value),
+        ConstValue::F32(bits) => ConstKey::F32(bits),
+    }
+}
+
+fn scalar_key(ty: ScalarType) -> u8 {
+    match ty {
+        ScalarType::I32 => 0,
+        ScalarType::F32 => 1,
+    }
+}
+
+fn unary_key(op: MirUnaryOp) -> u8 {
+    match op {
+        MirUnaryOp::Pos => 0,
+        MirUnaryOp::Neg => 1,
+        MirUnaryOp::Not => 2,
+    }
+}
+
+fn binary_key(op: MirBinaryOp) -> u8 {
+    match op {
+        MirBinaryOp::Or => 0,
+        MirBinaryOp::And => 1,
+        MirBinaryOp::Eq => 2,
+        MirBinaryOp::Ne => 3,
+        MirBinaryOp::Lt => 4,
+        MirBinaryOp::Le => 5,
+        MirBinaryOp::Gt => 6,
+        MirBinaryOp::Ge => 7,
+        MirBinaryOp::Add => 8,
+        MirBinaryOp::Sub => 9,
+        MirBinaryOp::Mul => 10,
+        MirBinaryOp::Div => 11,
+        MirBinaryOp::Rem => 12,
+        MirBinaryOp::BitAnd => 13,
+        MirBinaryOp::BitOr => 14,
+        MirBinaryOp::BitXor => 15,
+        MirBinaryOp::Shl => 16,
+        MirBinaryOp::Shr => 17,
     }
 }
 
