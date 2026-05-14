@@ -53,7 +53,7 @@ struct StagedCallArgs<'a> {
     ret_ty: MirType,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParamTarget {
     VReg(VRegId),
     Frame(FrameObjectId),
@@ -243,20 +243,21 @@ impl LirRiscvCodegen {
         let mut int_index = 0usize;
         let mut float_index = 0usize;
         let mut stack_index = 0usize;
-        for (index, target) in params.iter().enumerate() {
-            let sig =
-                function.sig.params.get(index).ok_or_else(|| {
-                    CompileError::new("internal error: missing LIR parameter sig")
-                })?;
+        for (index, sig) in function.sig.params.iter().enumerate() {
+            let target = params.get(index).copied().flatten();
             let ty = param_mir_type(sig);
             match ty {
                 MirType::F32 => {
                     if float_index < 8 {
                         let src = format!("fa{float_index}");
-                        self.store_param_float(cx, out, *target, &src)?;
+                        if let Some(target) = target {
+                            self.store_param_float(cx, out, target, &src)?;
+                        }
                     } else {
-                        emit_load_float(out, "ft0", "s0", (stack_index * 8) as i64, "t6");
-                        self.store_param_float(cx, out, *target, "ft0")?;
+                        if let Some(target) = target {
+                            emit_load_float(out, "ft0", "s0", (stack_index * 8) as i64, "t6");
+                            self.store_param_float(cx, out, target, "ft0")?;
+                        }
                         stack_index += 1;
                     }
                     float_index += 1;
@@ -264,10 +265,14 @@ impl LirRiscvCodegen {
                 MirType::I32 | MirType::Pointer { .. } => {
                     if int_index < 8 {
                         let src = format!("a{int_index}");
-                        self.store_param_int(cx, out, *target, &src, ty)?;
+                        if let Some(target) = target {
+                            self.store_param_int(cx, out, target, &src, ty)?;
+                        }
                     } else {
-                        emit_load_reg(out, "t0", "s0", (stack_index * 8) as i64, "t6");
-                        self.store_param_int(cx, out, *target, "t0", ty)?;
+                        if let Some(target) = target {
+                            emit_load_reg(out, "t0", "s0", (stack_index * 8) as i64, "t6");
+                            self.store_param_int(cx, out, target, "t0", ty)?;
+                        }
                         stack_index += 1;
                     }
                     int_index += 1;
@@ -282,10 +287,13 @@ impl LirRiscvCodegen {
         &self,
         function: &LirFunction,
         cx: &LirFunctionContext,
-        params: &[ParamTarget],
+        params: &[Option<ParamTarget>],
     ) -> bool {
         let sources = param_source_registers(function);
         for (index, target) in params.iter().enumerate() {
+            let Some(target) = target else {
+                continue;
+            };
             let Some(target_reg) = param_target_reg(cx, *target) else {
                 continue;
             };
@@ -303,7 +311,7 @@ impl LirRiscvCodegen {
         function: &LirFunction,
         cx: &LirFunctionContext,
         out: &mut Vec<String>,
-        params: &[ParamTarget],
+        params: &[Option<ParamTarget>],
     ) -> Result<(), CompileError> {
         let sources = param_source_registers(function);
         let mut stage_offsets = Vec::with_capacity(sources.len());
@@ -332,30 +340,35 @@ impl LirRiscvCodegen {
         }
 
         let mut stack_index = 0usize;
-        for (index, target) in params.iter().enumerate() {
-            let sig =
-                function.sig.params.get(index).ok_or_else(|| {
-                    CompileError::new("internal error: missing LIR parameter sig")
-                })?;
+        for (index, sig) in function.sig.params.iter().enumerate() {
+            let target = params.get(index).copied().flatten();
             let ty = param_mir_type(sig);
             match ty {
                 MirType::F32 => {
                     if let Some(offset) = stage_offsets[index] {
-                        emit_load_float(out, "ft0", "sp", offset, "t6");
-                        self.store_param_float(cx, out, *target, "ft0")?;
+                        if let Some(target) = target {
+                            emit_load_float(out, "ft0", "sp", offset, "t6");
+                            self.store_param_float(cx, out, target, "ft0")?;
+                        }
                     } else {
-                        emit_load_float(out, "ft0", "s0", (stack_index * 8) as i64, "t6");
-                        self.store_param_float(cx, out, *target, "ft0")?;
+                        if let Some(target) = target {
+                            emit_load_float(out, "ft0", "s0", (stack_index * 8) as i64, "t6");
+                            self.store_param_float(cx, out, target, "ft0")?;
+                        }
                         stack_index += 1;
                     }
                 }
                 MirType::I32 | MirType::Pointer { .. } => {
                     if let Some(offset) = stage_offsets[index] {
-                        emit_load_reg(out, "t0", "sp", offset, "t6");
-                        self.store_param_int(cx, out, *target, "t0", ty)?;
+                        if let Some(target) = target {
+                            emit_load_reg(out, "t0", "sp", offset, "t6");
+                            self.store_param_int(cx, out, target, "t0", ty)?;
+                        }
                     } else {
-                        emit_load_reg(out, "t0", "s0", (stack_index * 8) as i64, "t6");
-                        self.store_param_int(cx, out, *target, "t0", ty)?;
+                        if let Some(target) = target {
+                            emit_load_reg(out, "t0", "s0", (stack_index * 8) as i64, "t6");
+                            self.store_param_int(cx, out, target, "t0", ty)?;
+                        }
                         stack_index += 1;
                     }
                 }
@@ -1887,24 +1900,27 @@ impl LirRiscvCodegen {
     }
 }
 
-fn param_targets(function: &LirFunction) -> Vec<ParamTarget> {
-    let mut params = Vec::new();
+fn param_targets(function: &LirFunction) -> Vec<Option<ParamTarget>> {
+    let mut params = vec![None; function.sig.params.len()];
     for (id, vreg) in function.vregs.iter() {
         if vreg.kind == LocalKind::Param {
             if let Some(source) = vreg.source {
-                params.push((source.raw(), ParamTarget::VReg(id)));
+                if let Some(slot) = params.get_mut(source.raw() as usize) {
+                    *slot = Some(ParamTarget::VReg(id));
+                }
             }
         }
     }
     for (id, object) in function.frame_objects.iter() {
         if object.kind == LocalKind::Param {
             if let Some(source) = object.source {
-                params.push((source.raw(), ParamTarget::Frame(id)));
+                if let Some(slot) = params.get_mut(source.raw() as usize) {
+                    *slot = Some(ParamTarget::Frame(id));
+                }
             }
         }
     }
-    params.sort_by_key(|(source, _)| *source);
-    params.into_iter().map(|(_, target)| target).collect()
+    params
 }
 
 fn param_source_registers(function: &LirFunction) -> Vec<Option<AbiArgReg>> {
@@ -2436,5 +2452,65 @@ fn emit_shifted_copy(dst: &str, src: &str, shift: u32, cx: &mut LirFunctionConte
         emit_move_int(&mut cx.asm, dst, src);
     } else {
         cx.line(format!("\tslli {dst}, {src}, {shift}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collection::Arena;
+    use crate::hir::symbol::{FunctionSig, ParamSig, SymbolId};
+    use crate::hir::types::HirType;
+    use crate::lir::{LirBlock, LirFunction, VRegDecl};
+    use crate::mir::{BasicBlockId, LocalId, LocalKind, MirType};
+
+    #[test]
+    fn param_targets_preserve_unused_parameter_slots() {
+        let mut vregs = Arena::new();
+        let first = vregs.push(VRegDecl {
+            name: Some("first".to_string()),
+            ty: MirType::I32,
+            kind: LocalKind::Param,
+            source: Some(LocalId::from_raw(0)),
+        });
+        let third = vregs.push(VRegDecl {
+            name: Some("third".to_string()),
+            ty: MirType::I32,
+            kind: LocalKind::Param,
+            source: Some(LocalId::from_raw(2)),
+        });
+        let mut blocks = Arena::new();
+        let entry = blocks.next_id();
+        blocks.push(LirBlock {
+            source: BasicBlockId::from_raw(0),
+            statements: Vec::new(),
+            terminator: LirTerminator::Return(None),
+        });
+        let function = LirFunction {
+            symbol: SymbolId::from_raw(0),
+            sig: FunctionSig {
+                ret: HirType::Void,
+                params: vec![
+                    ParamSig::scalar(HirType::I32),
+                    ParamSig::scalar(HirType::I32),
+                    ParamSig::scalar(HirType::I32),
+                ],
+            },
+            vregs,
+            frame_objects: Arena::new(),
+            blocks,
+            entry,
+        };
+
+        let targets = param_targets(&function);
+
+        assert_eq!(
+            targets,
+            vec![
+                Some(ParamTarget::VReg(first)),
+                None,
+                Some(ParamTarget::VReg(third)),
+            ]
+        );
     }
 }
