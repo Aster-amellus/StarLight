@@ -332,6 +332,25 @@ fn fuses_i32_compare_into_lir_branch() {
 }
 
 #[test]
+fn fuses_i32_zero_compare_without_loading_zero() {
+    let asm = optimized_lir_asm(
+        r#"
+        int main() {
+            int x = getint();
+            if (x > 0) {
+                return 1;
+            }
+            return 0;
+        }
+        "#,
+    );
+    assert!(asm.contains("zero, "));
+    assert!(!asm.contains("\tli t0, 0\n\tblt"));
+    assert!(!asm.contains("\tli t0, 0\n\tbge"));
+    assert!(!asm.contains("\tslt "));
+}
+
+#[test]
 fn inlines_small_loop_function_at_o1() {
     let asm = optimized_mir_asm(
         r#"

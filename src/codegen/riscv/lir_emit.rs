@@ -544,6 +544,28 @@ impl LirRiscvCodegen {
         args: CompareBranchArgs<'_>,
         cx: &mut LirFunctionContext,
     ) -> Result<(), CompileError> {
+        if const_i32(args.rhs) == Some(0) {
+            self.emit_operand(program, function, args.lhs, MirType::I32, cx)?;
+            emit_i32_zero_compare_branch(
+                args.op,
+                &args.false_label,
+                &args.true_label,
+                args.next_label.as_deref(),
+                cx,
+            );
+            return Ok(());
+        }
+        if const_i32(args.lhs) == Some(0) {
+            self.emit_operand(program, function, args.rhs, MirType::I32, cx)?;
+            emit_i32_zero_compare_branch(
+                reverse_compare(args.op),
+                &args.false_label,
+                &args.true_label,
+                args.next_label.as_deref(),
+                cx,
+            );
+            return Ok(());
+        }
         self.emit_operand(program, function, args.lhs, MirType::I32, cx)?;
         if self.is_simple_int_operand(function, args.rhs) {
             cx.line("\tmv t1, t0");
@@ -2342,6 +2364,61 @@ fn i32_compare_true_branch(op: MirBinaryOp) -> &'static str {
         MirBinaryOp::Le => "bge t0, t1",
         MirBinaryOp::Gt => "blt t0, t1",
         MirBinaryOp::Ge => "bge t1, t0",
+        _ => unreachable!("branchable_i32_compare filtered non-compare op"),
+    }
+}
+
+fn emit_i32_zero_compare_branch(
+    op: MirBinaryOp,
+    false_label: &str,
+    true_label: &str,
+    next_label: Option<&str>,
+    cx: &mut LirFunctionContext,
+) {
+    if next_label == Some(false_label) {
+        let true_branch = i32_zero_compare_true_branch(op);
+        cx.line(format!("\t{true_branch}, {true_label}"));
+    } else {
+        let false_branch = i32_zero_compare_false_branch(op);
+        cx.line(format!("\t{false_branch}, {false_label}"));
+        if next_label != Some(true_label) {
+            cx.line(format!("\tj {true_label}"));
+        }
+    }
+}
+
+fn reverse_compare(op: MirBinaryOp) -> MirBinaryOp {
+    match op {
+        MirBinaryOp::Eq => MirBinaryOp::Eq,
+        MirBinaryOp::Ne => MirBinaryOp::Ne,
+        MirBinaryOp::Lt => MirBinaryOp::Gt,
+        MirBinaryOp::Le => MirBinaryOp::Ge,
+        MirBinaryOp::Gt => MirBinaryOp::Lt,
+        MirBinaryOp::Ge => MirBinaryOp::Le,
+        _ => unreachable!("branchable_i32_compare filtered non-compare op"),
+    }
+}
+
+fn i32_zero_compare_false_branch(op: MirBinaryOp) -> &'static str {
+    match op {
+        MirBinaryOp::Eq => "bne t0, zero",
+        MirBinaryOp::Ne => "beq t0, zero",
+        MirBinaryOp::Lt => "bge t0, zero",
+        MirBinaryOp::Le => "blt zero, t0",
+        MirBinaryOp::Gt => "bge zero, t0",
+        MirBinaryOp::Ge => "blt t0, zero",
+        _ => unreachable!("branchable_i32_compare filtered non-compare op"),
+    }
+}
+
+fn i32_zero_compare_true_branch(op: MirBinaryOp) -> &'static str {
+    match op {
+        MirBinaryOp::Eq => "beq t0, zero",
+        MirBinaryOp::Ne => "bne t0, zero",
+        MirBinaryOp::Lt => "blt t0, zero",
+        MirBinaryOp::Le => "bge zero, t0",
+        MirBinaryOp::Gt => "blt zero, t0",
+        MirBinaryOp::Ge => "bge t0, zero",
         _ => unreachable!("branchable_i32_compare filtered non-compare op"),
     }
 }

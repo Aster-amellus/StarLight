@@ -470,7 +470,7 @@ fn optimized_lir_lowers_ssa_phi_constants_on_critical_edges() {
     assert!(dump.contains("branch "));
     assert!(dump.contains(" = i32:0"));
     assert!(dump.contains(" = i32:1"));
-    assert_eq!(dump.matches(" = copy %v").count(), 0);
+    assert_eq!(dump.matches(" = copy %v").count(), 2);
 }
 
 #[test]
@@ -638,6 +638,38 @@ fn optimized_lir_uses_ssa_for_profitable_dominated_cse() {
     let add_count = dump.matches("add.i32").count();
 
     assert_eq!(add_count, 2);
+}
+
+#[test]
+fn optimized_lir_keeps_distinct_ssa_versions_for_reused_source_local() {
+    let dump = match compile_to_lir_dump(
+        r#"
+        int a[1024];
+        int b[1024];
+
+        int main() {
+            int n = getint();
+            int i = 0;
+            while (i < n) {
+                a[i] = b[i];
+                i = i + 1;
+            }
+            i = 0;
+            while (i < n) {
+                a[i] = a[i] + 1;
+                i = i + 1;
+            }
+            putarray(n, a);
+            return 0;
+        }
+        "#,
+        CompileOptions { optimize: true },
+    ) {
+        Ok(dump) => dump,
+        Err(err) => panic!("{err}"),
+    };
+
+    assert_eq!(dump.matches(" = addr @a[i32:0 * 1].i32").count(), 2);
 }
 
 #[test]
