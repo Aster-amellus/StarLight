@@ -545,6 +545,9 @@ impl LirRiscvCodegen {
         if self.is_simple_int_operand(function, args.rhs) {
             cx.line("\tmv t1, t0");
             self.emit_simple_int_operand(function, args.rhs, "t0", cx)?;
+        } else if self.is_reorderable_simple_int_operand(function, args.lhs) {
+            self.emit_operand(program, function, args.rhs, MirType::I32, cx)?;
+            self.emit_simple_int_operand(function, args.lhs, "t1", cx)?;
         } else {
             self.push_value(MirType::I32, cx);
             self.emit_operand(program, function, args.rhs, MirType::I32, cx)?;
@@ -1205,6 +1208,12 @@ impl LirRiscvCodegen {
             self.emit_i32_binary_from_regs(op, cx)?;
             return Ok(());
         }
+        if ty == ScalarType::I32 && self.is_reorderable_simple_int_operand(function, lhs) {
+            self.emit_operand(program, function, rhs, mir_ty, cx)?;
+            self.emit_simple_int_operand(function, lhs, "t1", cx)?;
+            self.emit_i32_binary_from_regs(op, cx)?;
+            return Ok(());
+        }
         self.push_value(mir_ty, cx);
         self.emit_operand(program, function, rhs, mir_ty, cx)?;
         self.pop_lhs_value(mir_ty, cx);
@@ -1444,6 +1453,26 @@ impl LirRiscvCodegen {
                     .get(*vreg)
                     .is_none_or(|vreg| !matches!(vreg.ty, MirType::F32 | MirType::Void))
             }
+        }
+    }
+
+    fn is_reorderable_simple_int_operand(
+        &self,
+        function: &LirFunction,
+        operand: &LirOperand,
+    ) -> bool {
+        match operand {
+            LirOperand::Const(_) => true,
+            LirOperand::Copy(place) => {
+                let LirPlace::VReg(vreg) = place.as_ref() else {
+                    return false;
+                };
+                function
+                    .vregs
+                    .get(*vreg)
+                    .is_none_or(|vreg| !matches!(vreg.ty, MirType::F32 | MirType::Void))
+            }
+            LirOperand::Move(_) => false,
         }
     }
 

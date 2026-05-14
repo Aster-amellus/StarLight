@@ -213,6 +213,23 @@ fn avoids_stack_temp_for_simple_i32_binary_rhs() {
 }
 
 #[test]
+fn avoids_stack_temp_for_simple_lhs_complex_lir_rhs() {
+    let asm = optimized_lir_asm(
+        r#"
+        int a[16];
+        int main() {
+            int x = getint();
+            int i = getint() % 16;
+            return x + a[i];
+        }
+        "#,
+    );
+    assert!(asm.contains("\taddw "));
+    assert!(!asm.contains("\tsd t0, 0(sp)"));
+    assert!(!asm.contains("\tld t1, 0(sp)"));
+}
+
+#[test]
 fn combines_small_i32_immediates_like_goat_rv_instcombine() {
     let asm = mir_asm(
         r#"
