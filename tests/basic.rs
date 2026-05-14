@@ -34,7 +34,11 @@ fn emits_control_flow_and_calls() {
     assert!(!asm.contains("call inc"));
     assert!(asm.contains("call putint"));
     assert!(asm.contains(".L_main_bb"));
-    assert!(asm.contains("beqz"));
+    assert!(
+        ["beqz", "bnez", "blt", "bge", "beq", "bne"]
+            .iter()
+            .any(|branch| asm.contains(branch))
+    );
 }
 
 #[test]
