@@ -160,6 +160,20 @@ fn simplify_i32_binary(
                 Some(Rvalue::Use(lhs.clone()))
             } else if is_i32_const(lhs, 1) {
                 Some(Rvalue::Use(rhs.clone()))
+            } else if let Some(shift) = positive_power_of_two_shift(rhs) {
+                Some(Rvalue::Binary {
+                    op: MirBinaryOp::Shl,
+                    lhs: lhs.clone(),
+                    rhs: Operand::Const(ConstValue::I32(shift)),
+                    ty: ScalarType::I32,
+                })
+            } else if let Some(shift) = positive_power_of_two_shift(lhs) {
+                Some(Rvalue::Binary {
+                    op: MirBinaryOp::Shl,
+                    lhs: rhs.clone(),
+                    rhs: Operand::Const(ConstValue::I32(shift)),
+                    ty: ScalarType::I32,
+                })
             } else {
                 None
             }
@@ -402,6 +416,11 @@ fn operand_is_bool(operand: &Operand, bool_locals: &HashSet<LocalId>) -> bool {
 
 fn is_i32_const(operand: &Operand, expected: i32) -> bool {
     operand_const(operand).is_some_and(|value| value.to_i32() == expected)
+}
+
+fn positive_power_of_two_shift(operand: &Operand) -> Option<i32> {
+    let value = operand_const(operand)?.to_i32();
+    (value > 1 && (value & (value - 1)) == 0).then_some(value.trailing_zeros() as i32)
 }
 
 fn operand_const(operand: &Operand) -> Option<ConstValue> {

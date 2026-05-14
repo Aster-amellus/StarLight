@@ -588,6 +588,63 @@ fn inst_simplify_rewrites_basic_i32_identities() {
 }
 
 #[test]
+fn inst_simplify_rewrites_i32_mul_by_power_of_two_to_shift() {
+    let mut locals = Arena::new();
+    let x = push_i32_local(&mut locals, "x");
+    let rhs_pow2 = push_temp_i32_local(&mut locals, "rhs_pow2");
+    let lhs_pow2 = push_temp_i32_local(&mut locals, "lhs_pow2");
+    let non_pow2 = push_temp_i32_local(&mut locals, "non_pow2");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(rhs_pow2),
+                rvalue: binary_i32(MirBinaryOp::Mul, copy_local(x), const_i32(4096)),
+            },
+            Statement::Assign {
+                place: Place::Local(lhs_pow2),
+                rvalue: binary_i32(MirBinaryOp::Mul, const_i32(4), copy_local(x)),
+            },
+            Statement::Assign {
+                place: Place::Local(non_pow2),
+                rvalue: binary_i32(MirBinaryOp::Mul, copy_local(x), const_i32(12)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(rhs_pow2))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = InstSimplify;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 0);
+    assert_eq!(
+        block.statements[0],
+        Statement::Assign {
+            place: Place::Local(rhs_pow2),
+            rvalue: binary_i32(MirBinaryOp::Shl, copy_local(x), const_i32(12)),
+        }
+    );
+    assert_eq!(
+        block.statements[1],
+        Statement::Assign {
+            place: Place::Local(lhs_pow2),
+            rvalue: binary_i32(MirBinaryOp::Shl, copy_local(x), const_i32(2)),
+        }
+    );
+    assert_eq!(
+        block.statements[2],
+        Statement::Assign {
+            place: Place::Local(non_pow2),
+            rvalue: binary_i32(MirBinaryOp::Mul, copy_local(x), const_i32(12)),
+        }
+    );
+}
+
+#[test]
 fn inst_simplify_rewrites_logical_and_or_constant_gates() {
     let mut locals = Arena::new();
     let x = push_i32_local(&mut locals, "x");
