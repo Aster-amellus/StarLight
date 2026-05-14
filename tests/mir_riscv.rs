@@ -87,6 +87,25 @@ fn passes_register_call_args_without_stack_bounce() {
 }
 
 #[test]
+fn stages_only_call_args_that_would_be_clobbered() {
+    let asm = lir_asm(
+        r#"
+        int foo(int a, int b, int c) {
+            return a + b + c;
+        }
+        int keep(int p0, int p1, int p2) {
+            return foo(p1, p0, p2);
+        }
+        int main() {
+            return keep(1, 2, 3);
+        }
+        "#,
+    );
+    assert!(asm.contains("\tcall foo"));
+    assert!(asm.matches("\tsd t0, 0(sp)").count() <= 1, "{asm}");
+}
+
+#[test]
 fn unrolls_small_zero_init() {
     let asm = lir_asm(
         r#"

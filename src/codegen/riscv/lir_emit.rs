@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::CompileOptions;
 use crate::error::CompileError;
 use crate::hir::symbol::{ParamSig, SymbolId};
@@ -50,6 +52,7 @@ struct StagedCallArgs<'a> {
     args: &'a [LirOperand],
     destination: Option<&'a LirPlace>,
     arg_tys: &'a [MirType],
+    stage_flags: &'a [bool],
     ret_ty: MirType,
 }
 
@@ -846,7 +849,8 @@ impl LirRiscvCodegen {
             })
             .collect::<Vec<_>>();
 
-        if self.call_arg_staging_needed(args, &arg_tys, cx) {
+        let stage_flags = self.call_arg_stage_flags(args, &arg_tys, cx);
+        if stage_flags.iter().any(|stage| *stage) {
             return self.emit_call_with_staged_args(
                 StagedCallArgs {
                     program,
@@ -855,6 +859,7 @@ impl LirRiscvCodegen {
                     args,
                     destination,
                     arg_tys: &arg_tys,
+                    stage_flags: &stage_flags,
                     ret_ty: MirType::from_hir(sig.ret),
                 },
                 cx,
@@ -925,12 +930,20 @@ impl LirRiscvCodegen {
         call: StagedCallArgs<'_>,
         cx: &mut LirFunctionContext,
     ) -> Result<(), CompileError> {
-        for (arg, ty) in call.args.iter().zip(call.arg_tys.iter().copied()) {
+        let staged_indices = call
+            .stage_flags
+            .iter()
+            .enumerate()
+            .filter_map(|(index, stage)| stage.then_some(index))
+            .collect::<Vec<_>>();
+        for index in &staged_indices {
+            let arg = &call.args[*index];
+            let ty = call.arg_tys[*index];
             self.emit_operand(call.program, call.function, arg, ty, cx)?;
             self.push_value(ty, cx);
         }
 
-        let temp_bytes = (call.args.len() * 8) as i64;
+        let temp_bytes = (staged_indices.len() * 8) as i64;
         let call_area = align_to((stack_call_arg_count(call.arg_tys) * 8) as i64, 16);
         let pad = (16 - ((temp_bytes + call_area) % 16)) % 16;
         if pad > 0 {
@@ -943,20 +956,49 @@ impl LirRiscvCodegen {
         let mut int_index = 0usize;
         let mut float_index = 0usize;
         let mut stack_index = 0usize;
+        let staged_offsets = staged_indices
+            .iter()
+            .enumerate()
+            .map(|(position, index)| {
+                (
+                    *index,
+                    call_area + pad + ((staged_indices.len() - 1 - position) * 8) as i64,
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
         for (index, ty) in call.arg_tys.iter().copied().enumerate() {
-            let offset = call_area + pad + ((call.args.len() - 1 - index) * 8) as i64;
             match ty {
                 MirType::F32 => {
                     if float_index < 8 {
-                        emit_load_float(
-                            &mut cx.asm,
-                            FLOAT_ARG_REGS[float_index],
-                            "sp",
-                            offset,
-                            "t6",
-                        );
+                        if let Some(offset) = staged_offsets.get(&index) {
+                            emit_load_float(
+                                &mut cx.asm,
+                                FLOAT_ARG_REGS[float_index],
+                                "sp",
+                                *offset,
+                                "t6",
+                            );
+                        } else {
+                            self.emit_float_arg_to_reg(
+                                call.program,
+                                call.function,
+                                &call.args[index],
+                                FLOAT_ARG_REGS[float_index],
+                                cx,
+                            )?;
+                        }
                     } else {
-                        emit_load_float(&mut cx.asm, "ft0", "sp", offset, "t6");
+                        if let Some(offset) = staged_offsets.get(&index) {
+                            emit_load_float(&mut cx.asm, "ft0", "sp", *offset, "t6");
+                        } else {
+                            self.emit_operand(
+                                call.program,
+                                call.function,
+                                &call.args[index],
+                                ty,
+                                cx,
+                            )?;
+                        }
                         emit_store_float(&mut cx.asm, "ft0", "sp", (stack_index * 8) as i64, "t6");
                         stack_index += 1;
                     }
@@ -964,9 +1006,36 @@ impl LirRiscvCodegen {
                 }
                 MirType::I32 | MirType::Pointer { .. } => {
                     if int_index < 8 {
-                        emit_load_reg(&mut cx.asm, INT_ARG_REGS[int_index], "sp", offset, "t6");
+                        if let Some(offset) = staged_offsets.get(&index) {
+                            emit_load_reg(
+                                &mut cx.asm,
+                                INT_ARG_REGS[int_index],
+                                "sp",
+                                *offset,
+                                "t6",
+                            );
+                        } else {
+                            self.emit_int_arg_to_reg(
+                                call.program,
+                                call.function,
+                                &call.args[index],
+                                ty,
+                                INT_ARG_REGS[int_index],
+                                cx,
+                            )?;
+                        }
                     } else {
-                        emit_load_reg(&mut cx.asm, "t0", "sp", offset, "t6");
+                        if let Some(offset) = staged_offsets.get(&index) {
+                            emit_load_reg(&mut cx.asm, "t0", "sp", *offset, "t6");
+                        } else {
+                            self.emit_operand(
+                                call.program,
+                                call.function,
+                                &call.args[index],
+                                ty,
+                                cx,
+                            )?;
+                        }
                         emit_store_reg(&mut cx.asm, "t0", "sp", (stack_index * 8) as i64, "t6");
                         stack_index += 1;
                     }
@@ -988,26 +1057,22 @@ impl LirRiscvCodegen {
         Ok(())
     }
 
-    fn call_arg_staging_needed(
+    fn call_arg_stage_flags(
         &self,
         args: &[LirOperand],
         arg_tys: &[MirType],
         cx: &LirFunctionContext,
-    ) -> bool {
+    ) -> Vec<bool> {
         let targets = call_arg_register_targets(arg_tys);
-        for (index, target) in targets.iter().enumerate() {
-            let Some(target) = target else {
-                continue;
-            };
-            if args.iter().skip(index + 1).any(|arg| {
-                operand_allocated_regs(arg, cx)
-                    .iter()
+        let mut flags = vec![false; args.len()];
+        for (index, arg) in args.iter().enumerate() {
+            let regs = operand_allocated_regs(arg, cx);
+            flags[index] = targets.iter().take(index).flatten().any(|target| {
+                regs.iter()
                     .any(|reg| reg.class() == target.class && reg.name() == target.name)
-            }) {
-                return true;
-            }
+            });
         }
-        false
+        flags
     }
 
     fn emit_int_arg_to_reg(
