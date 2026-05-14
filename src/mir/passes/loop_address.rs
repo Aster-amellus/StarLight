@@ -374,7 +374,7 @@ fn collect_candidates(
     }
     let mut candidates = by_key
         .into_values()
-        .filter(|candidate| candidate.use_count >= 2)
+        .filter(|candidate| candidate.use_count >= 1)
         .collect::<Vec<_>>();
     candidates.sort_by(|lhs, rhs| lhs.key.cmp(&rhs.key));
     for candidate in &mut candidates {
