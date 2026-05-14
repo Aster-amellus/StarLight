@@ -888,6 +888,49 @@ fn cse_local_reuses_pure_expression_across_unrelated_store() {
 }
 
 #[test]
+fn cse_local_kills_global_dependent_expression_across_global_write() {
+    let mut locals = Arena::new();
+    let a = push_i32_local(&mut locals, "a");
+    let first = push_temp_i32_local(&mut locals, "first");
+    let second = push_temp_i32_local(&mut locals, "second");
+    let global = SymbolId::from_raw(1);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(first),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_global(global), copy_local(a)),
+            },
+            Statement::Assign {
+                place: Place::Global(global),
+                rvalue: Rvalue::Use(const_i32(5)),
+            },
+            Statement::Assign {
+                place: Place::Local(second),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_global(global), copy_local(a)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(second))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = CseLocal;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 0);
+    assert_eq!(
+        block.statements[2],
+        Statement::Assign {
+            place: Place::Local(second),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_global(global), copy_local(a)),
+        }
+    );
+}
+
+#[test]
 fn cse_local_kills_address_taken_expression_across_store() {
     let mut locals = Arena::new();
     let a = push_i32_local(&mut locals, "a");

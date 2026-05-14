@@ -107,7 +107,7 @@ fn simplify_statements(function: &mut SsaFunction) -> bool {
                         }
                         continue;
                     }
-                    if let Some(key) = pure_rvalue_key(&rvalue) {
+                    if let Some(key) = local_rvalue_key(&rvalue) {
                         if let Some(existing) = exprs.get(&key).copied() {
                             let replacement = SsaOperand::Value(existing);
                             replacements.insert(dst.raw(), replacement.clone());
@@ -193,7 +193,7 @@ fn global_cse(function: &mut SsaFunction) -> bool {
                 SsaStatement::Assign { dst, mut rvalue } => {
                     rewrite_rvalue(&mut rvalue, &replacements);
                     value_blocks.insert(dst.raw(), block_id);
-                    let Some(key) = pure_rvalue_key(&rvalue) else {
+                    let Some(key) = global_rvalue_key(&rvalue) else {
                         rewritten.push(SsaStatement::Assign { dst, rvalue });
                         continue;
                     };
@@ -743,7 +743,7 @@ fn fold_shift(value: i32, shift: i32, op: impl FnOnce(i32, u32) -> i32) -> Optio
     Some(ConstValue::I32(op(value, shift as u32)))
 }
 
-fn pure_rvalue_key(rvalue: &SsaRvalue) -> Option<String> {
+fn local_rvalue_key(rvalue: &SsaRvalue) -> Option<String> {
     match rvalue {
         SsaRvalue::Unary { op, arg, ty } => {
             Some(format!("unary:{op:?}:{ty:?}:{}", operand_key(arg)))
@@ -758,6 +758,26 @@ fn pure_rvalue_key(rvalue: &SsaRvalue) -> Option<String> {
         }
         SsaRvalue::Cast { arg, from, to } => {
             Some(format!("cast:{from:?}:{to:?}:{}", operand_key(arg)))
+        }
+        SsaRvalue::Use(_) | SsaRvalue::AddressOf(_) | SsaRvalue::Load(_) => None,
+    }
+}
+
+fn global_rvalue_key(rvalue: &SsaRvalue) -> Option<String> {
+    match rvalue {
+        SsaRvalue::Unary { op, arg, ty } => {
+            Some(format!("unary:{op:?}:{ty:?}:{}", global_operand_key(arg)?))
+        }
+        SsaRvalue::Binary { op, lhs, rhs, ty } => {
+            let mut lhs = global_operand_key(lhs)?;
+            let mut rhs = global_operand_key(rhs)?;
+            if is_commutative(*op) && rhs < lhs {
+                std::mem::swap(&mut lhs, &mut rhs);
+            }
+            Some(format!("binary:{op:?}:{ty:?}:{lhs}:{rhs}"))
+        }
+        SsaRvalue::Cast { arg, from, to } => {
+            Some(format!("cast:{from:?}:{to:?}:{}", global_operand_key(arg)?))
         }
         SsaRvalue::Use(_) | SsaRvalue::AddressOf(_) | SsaRvalue::Load(_) => None,
     }
@@ -778,6 +798,13 @@ fn is_commutative(op: MirBinaryOp) -> bool {
 
 fn operand_key(operand: &SsaOperand) -> String {
     format!("{operand:?}")
+}
+
+fn global_operand_key(operand: &SsaOperand) -> Option<String> {
+    match operand {
+        SsaOperand::Const(_) | SsaOperand::Value(_) => Some(operand_key(operand)),
+        SsaOperand::CopyPlace(_) | SsaOperand::MovePlace(_) => None,
+    }
 }
 
 fn operand_const(operand: &SsaOperand) -> Option<ConstValue> {

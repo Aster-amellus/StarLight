@@ -215,6 +215,14 @@ fn index_place_element(place: &LirPlace) -> Option<ScalarType> {
 struct CseEntry {
     value: VRegId,
     uses: Vec<VRegId>,
+    memory_deps: Vec<MemoryDep>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemoryDep {
+    Global(u32),
+    FrameObject(u32),
+    Unknown,
 }
 
 fn cleanup_block(block: &mut crate::lir::LirBlock) -> bool {
@@ -231,11 +239,18 @@ fn cleanup_block(block: &mut crate::lir::LirBlock) -> bool {
                 if let LirPlace::VReg(vreg) = place {
                     kill_vreg(*vreg, &mut copies);
                     kill_cse_vreg(*vreg, &mut pure_values);
-                    if let Some((key, uses)) = pure_rvalue_key(rvalue) {
+                    if let Some((key, uses, memory_deps)) = pure_rvalue_key(rvalue) {
                         if let Some(entry) = pure_values.get(&key) {
                             *rvalue = LirRvalue::Use(copy_vreg(entry.value));
                         } else {
-                            pure_values.insert(key, CseEntry { value: *vreg, uses });
+                            pure_values.insert(
+                                key,
+                                CseEntry {
+                                    value: *vreg,
+                                    uses,
+                                    memory_deps,
+                                },
+                            );
                         }
                     }
                     if let LirRvalue::Use(LirOperand::Copy(src)) = rvalue {
@@ -245,14 +260,18 @@ fn cleanup_block(block: &mut crate::lir::LirBlock) -> bool {
                             }
                         }
                     }
+                } else {
+                    kill_cse_memory_write(place, &mut pure_values);
                 }
             }
             LirStatement::Store { address, value, .. } => {
                 rewrite_operand(address, &copies);
                 rewrite_operand(value, &copies);
+                kill_all_memory_cse(&mut pure_values);
             }
             LirStatement::ZeroInit { place, .. } => {
                 rewrite_place_address_operands(place, &copies);
+                kill_cse_memory_write(place, &mut pure_values);
             }
         }
         changed |= *statement != before;
@@ -485,14 +504,14 @@ fn same_simple_operand(lhs: &LirOperand, rhs: &LirOperand) -> bool {
     }
 }
 
-fn pure_rvalue_key(rvalue: &LirRvalue) -> Option<(String, Vec<VRegId>)> {
+fn pure_rvalue_key(rvalue: &LirRvalue) -> Option<(String, Vec<VRegId>, Vec<MemoryDep>)> {
     let key = match rvalue {
         LirRvalue::Unary { op, arg, ty } => {
-            format!("unary:{op:?}:{ty:?}:{}", operand_key(arg))
+            format!("unary:{op:?}:{ty:?}:{}", cse_operand_key(arg)?)
         }
         LirRvalue::Binary { op, lhs, rhs, ty } => {
-            let lhs = operand_key(lhs);
-            let rhs = operand_key(rhs);
+            let lhs = cse_operand_key(lhs)?;
+            let rhs = cse_operand_key(rhs)?;
             if commutative_op(*op) && rhs < lhs {
                 format!("binary:{op:?}:{ty:?}:{rhs}:{lhs}")
             } else {
@@ -500,14 +519,16 @@ fn pure_rvalue_key(rvalue: &LirRvalue) -> Option<(String, Vec<VRegId>)> {
             }
         }
         LirRvalue::Cast { arg, from, to } => {
-            format!("cast:{from:?}:{to:?}:{}", operand_key(arg))
+            format!("cast:{from:?}:{to:?}:{}", cse_operand_key(arg)?)
         }
         LirRvalue::AddressOf(place) => format!("addr:{}", place_key(place)),
         LirRvalue::Use(_) | LirRvalue::Load(_) => return None,
     };
     let mut uses = Vec::new();
     collect_rvalue_vregs(rvalue, &mut uses);
-    Some((key, uses))
+    let mut memory_deps = Vec::new();
+    collect_rvalue_memory_deps(rvalue, &mut memory_deps)?;
+    Some((key, uses, memory_deps))
 }
 
 fn commutative_op(op: MirBinaryOp) -> bool {
@@ -532,6 +553,15 @@ fn operand_key(operand: &LirOperand) -> String {
         LirOperand::Copy(place) | LirOperand::Move(place) => {
             format!("place:{}", place_key(place))
         }
+    }
+}
+
+fn cse_operand_key(operand: &LirOperand) -> Option<String> {
+    match operand {
+        LirOperand::Const(ConstValue::I32(value)) => Some(format!("i32:{value}")),
+        LirOperand::Const(ConstValue::F32(bits)) => Some(format!("f32:{bits}")),
+        LirOperand::Copy(place) => Some(format!("place:{}", place_key(place))),
+        LirOperand::Move(_) => None,
     }
 }
 
@@ -570,6 +600,57 @@ fn collect_rvalue_vregs(rvalue: &LirRvalue, out: &mut Vec<VRegId>) {
     }
 }
 
+fn collect_rvalue_memory_deps(rvalue: &LirRvalue, out: &mut Vec<MemoryDep>) -> Option<()> {
+    match rvalue {
+        LirRvalue::Use(operand) => collect_operand_memory_deps(operand, out),
+        LirRvalue::Unary { arg, .. } | LirRvalue::Cast { arg, .. } => {
+            collect_operand_memory_deps(arg, out)
+        }
+        LirRvalue::Binary { lhs, rhs, .. } => {
+            collect_operand_memory_deps(lhs, out)?;
+            collect_operand_memory_deps(rhs, out)
+        }
+        LirRvalue::AddressOf(_) => Some(()),
+        LirRvalue::Load(place) => collect_place_memory_deps(place, out),
+    }
+}
+
+fn collect_operand_memory_deps(operand: &LirOperand, out: &mut Vec<MemoryDep>) -> Option<()> {
+    match operand {
+        LirOperand::Const(_) => Some(()),
+        LirOperand::Copy(place) => collect_place_memory_deps(place, out),
+        LirOperand::Move(_) => None,
+    }
+}
+
+fn collect_place_memory_deps(place: &LirPlace, out: &mut Vec<MemoryDep>) -> Option<()> {
+    match place {
+        LirPlace::VReg(_) => Some(()),
+        LirPlace::FrameObject(object) => {
+            push_memory_dep(out, MemoryDep::FrameObject(object.raw()));
+            Some(())
+        }
+        LirPlace::Global(symbol) => {
+            push_memory_dep(out, MemoryDep::Global(symbol.raw()));
+            Some(())
+        }
+        LirPlace::Deref(_) => {
+            push_memory_dep(out, MemoryDep::Unknown);
+            Some(())
+        }
+        LirPlace::Index { base, index, .. } => {
+            collect_place_memory_deps(base, out)?;
+            collect_operand_memory_deps(index, out)
+        }
+    }
+}
+
+fn push_memory_dep(out: &mut Vec<MemoryDep>, dep: MemoryDep) {
+    if !out.contains(&dep) {
+        out.push(dep);
+    }
+}
+
 fn collect_operand_vregs(operand: &LirOperand, out: &mut Vec<VRegId>) {
     match operand {
         LirOperand::Copy(place) | LirOperand::Move(place) => collect_place_vregs(place, out),
@@ -597,6 +678,31 @@ fn push_unique_vreg(vregs: &mut Vec<VRegId>, vreg: VRegId) {
 
 fn kill_cse_vreg(vreg: VRegId, pure_values: &mut HashMap<String, CseEntry>) {
     pure_values.retain(|_, entry| entry.value != vreg && !entry.uses.contains(&vreg));
+}
+
+fn kill_cse_memory_write(place: &LirPlace, pure_values: &mut HashMap<String, CseEntry>) {
+    match memory_write_dep(place) {
+        Some(dep) => pure_values.retain(|_, entry| !entry_killed_by_memory_write(entry, dep)),
+        None => kill_all_memory_cse(pure_values),
+    }
+}
+
+fn memory_write_dep(place: &LirPlace) -> Option<MemoryDep> {
+    match place {
+        LirPlace::Global(symbol) => Some(MemoryDep::Global(symbol.raw())),
+        LirPlace::FrameObject(object) => Some(MemoryDep::FrameObject(object.raw())),
+        LirPlace::Index { base, .. } => memory_write_dep(base),
+        LirPlace::VReg(_) => None,
+        LirPlace::Deref(_) => None,
+    }
+}
+
+fn entry_killed_by_memory_write(entry: &CseEntry, written: MemoryDep) -> bool {
+    entry.memory_deps.contains(&MemoryDep::Unknown) || entry.memory_deps.contains(&written)
+}
+
+fn kill_all_memory_cse(pure_values: &mut HashMap<String, CseEntry>) {
+    pure_values.retain(|_, entry| entry.memory_deps.is_empty());
 }
 
 fn copy_vreg(vreg: VRegId) -> LirOperand {

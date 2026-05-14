@@ -218,6 +218,127 @@ fn lir_cleanup_eliminates_repeated_commutative_binary() {
 }
 
 #[test]
+fn lir_cleanup_kills_global_dependent_cse_after_global_write() {
+    let mut vregs = Arena::new();
+    let first = vregs.push(vreg("first"));
+    let second = vregs.push(vreg("second"));
+    let global = SymbolId::from_raw(1);
+    let mut blocks = Arena::new();
+    blocks.push(LirBlock {
+        source: BasicBlockId::from_raw(0),
+        statements: vec![
+            LirStatement::Assign {
+                place: LirPlace::VReg(first),
+                rvalue: LirRvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs: copy_place(LirPlace::Global(global)),
+                    rhs: LirOperand::Const(ConstValue::I32(1)),
+                    ty: ScalarType::I32,
+                },
+            },
+            LirStatement::Assign {
+                place: LirPlace::Global(global),
+                rvalue: LirRvalue::Use(LirOperand::Const(ConstValue::I32(5))),
+            },
+            LirStatement::Assign {
+                place: LirPlace::VReg(second),
+                rvalue: LirRvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs: copy_place(LirPlace::Global(global)),
+                    rhs: LirOperand::Const(ConstValue::I32(1)),
+                    ty: ScalarType::I32,
+                },
+            },
+        ],
+        terminator: LirTerminator::Return(Some(copy_vreg(second))),
+    });
+    let mut program = one_block_program(vregs, blocks);
+
+    if let Err(err) = run_lir_cleanup(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = program.functions[0]
+        .blocks
+        .get(starlight_compiler::lir::LirBlockId::from_raw(0));
+    let Some(block) = block else {
+        panic!("missing block");
+    };
+    assert_eq!(block.statements.len(), 2);
+    assert_eq!(
+        block.terminator,
+        LirTerminator::Return(Some(copy_vreg(second)))
+    );
+    assert!(matches!(
+        block.statements[1],
+        LirStatement::Assign {
+            place: LirPlace::VReg(vreg),
+            rvalue: LirRvalue::Binary { .. },
+        } if vreg == second
+    ));
+}
+
+#[test]
+fn lir_cleanup_keeps_vreg_cse_across_memory_store() {
+    let mut vregs = Arena::new();
+    let a = vregs.push(vreg("a"));
+    let b = vregs.push(vreg("b"));
+    let c = vregs.push(vreg("c"));
+    let d = vregs.push(vreg("d"));
+    let ptr = vregs.push(vreg_ty(
+        "ptr",
+        MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+    ));
+    let mut blocks = Arena::new();
+    blocks.push(LirBlock {
+        source: BasicBlockId::from_raw(0),
+        statements: vec![
+            LirStatement::Assign {
+                place: LirPlace::VReg(c),
+                rvalue: LirRvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs: copy_vreg(a),
+                    rhs: copy_vreg(b),
+                    ty: ScalarType::I32,
+                },
+            },
+            LirStatement::Store {
+                address: copy_vreg(ptr),
+                value: copy_vreg(a),
+                ty: ScalarType::I32,
+            },
+            LirStatement::Assign {
+                place: LirPlace::VReg(d),
+                rvalue: LirRvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs: copy_vreg(b),
+                    rhs: copy_vreg(a),
+                    ty: ScalarType::I32,
+                },
+            },
+        ],
+        terminator: LirTerminator::Return(Some(copy_vreg(d))),
+    });
+    let mut program = one_block_program(vregs, blocks);
+
+    if let Err(err) = run_lir_cleanup(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = program.functions[0]
+        .blocks
+        .get(starlight_compiler::lir::LirBlockId::from_raw(0));
+    let Some(block) = block else {
+        panic!("missing block");
+    };
+    assert_eq!(block.statements.len(), 2);
+    assert!(matches!(block.statements[1], LirStatement::Store { .. }));
+    assert_eq!(block.terminator, LirTerminator::Return(Some(copy_vreg(c))));
+}
+
+#[test]
 fn lir_cleanup_hoists_repeated_index_row_bases() {
     let mut vregs = Arena::new();
     let base = vregs.push(vreg_ty(

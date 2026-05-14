@@ -124,6 +124,42 @@ fn optimized_ssa_reuses_dominated_scalar_expression() {
 }
 
 #[test]
+fn optimized_ssa_keeps_block_local_place_cse() {
+    let dump = ssa_optimized_without_mir_o1_dump(
+        r#"
+        int g;
+        int main() {
+            int x = g + 1;
+            int y = g + 1;
+            return x + y;
+        }
+        "#,
+    );
+    let add_count = dump.matches("add.i32").count();
+
+    assert_eq!(add_count, 2);
+}
+
+#[test]
+fn optimized_ssa_does_not_reuse_global_expression_across_global_write() {
+    let dump = ssa_optimized_without_mir_o1_dump(
+        r#"
+        int g;
+        int main() {
+            g = 1;
+            int x = g + 1;
+            g = 5;
+            int y = g + 1;
+            return x * 10 + y;
+        }
+        "#,
+    );
+    let global_add_count = dump.matches("add.i32 copy @g, i32:1").count();
+
+    assert_eq!(global_add_count, 2);
+}
+
+#[test]
 fn optimized_ssa_removes_dead_scalar_assignments() {
     let dump = ssa_optimized_without_mir_o1_dump(
         r#"
