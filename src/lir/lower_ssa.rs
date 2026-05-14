@@ -71,15 +71,13 @@ impl SsaLirProfitability {
         direct: &LirFunction,
         ssa: &LirFunction,
     ) -> bool {
-        if self.loop_phi_copy_count > 16 || self.estimated_edge_copy_cost > 64 {
-            return false;
-        }
         let direct_cost = estimate_lir_function_cost(direct);
-        let ssa_cost = estimate_lir_function_cost(ssa)
-            + self.estimated_edge_copy_cost
-            + self.loop_phi_copy_count;
+        let ssa_cost = estimate_lir_function_cost(ssa);
         if ssa_cost < direct_cost {
             return true;
+        }
+        if self.loop_phi_copy_count > 16 || self.estimated_edge_copy_cost > 64 {
+            return false;
         }
         self.should_lower_via_ssa() && ssa_cost <= direct_cost.saturating_add(2)
     }

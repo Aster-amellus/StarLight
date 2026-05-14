@@ -4,7 +4,7 @@ use starlight_compiler::hir::{
 };
 use starlight_compiler::lir::{
     LirBlock, LirFunction, LirOperand, LirPlace, LirProgram, LirRvalue, LirStatement,
-    LirTerminator, VRegDecl, estimate_ssa_lir_profitability, run_lir_cleanup,
+    LirTerminator, SsaLirProfitability, VRegDecl, estimate_ssa_lir_profitability, run_lir_cleanup,
 };
 use starlight_compiler::mir::{BasicBlockId, LocalKind, MirBinaryOp, MirType};
 use starlight_compiler::{
@@ -586,6 +586,36 @@ fn ssa_lir_profitability_rejects_loop_phi_copy_pressure() {
 }
 
 #[test]
+fn ssa_lir_profitability_uses_actual_lir_cost_before_phi_penalty() {
+    let direct = one_statement_lir(MirBinaryOp::Add);
+    let ssa = empty_lir();
+    let estimate = SsaLirProfitability {
+        block_count: 3,
+        phi_count: 8,
+        phi_copy_count: 24,
+        loop_phi_copy_count: 12,
+        estimated_edge_copy_cost: 40,
+    };
+
+    assert!(estimate.should_lower_via_ssa_with_lir_cost(&direct, &ssa));
+}
+
+#[test]
+fn ssa_lir_profitability_rejects_expensive_ssa_path() {
+    let direct = empty_lir();
+    let ssa = one_statement_lir(MirBinaryOp::Add);
+    let estimate = SsaLirProfitability {
+        block_count: 3,
+        phi_count: 8,
+        phi_copy_count: 24,
+        loop_phi_copy_count: 12,
+        estimated_edge_copy_cost: 40,
+    };
+
+    assert!(!estimate.should_lower_via_ssa_with_lir_cost(&direct, &ssa));
+}
+
+#[test]
 fn optimized_lir_uses_ssa_for_profitable_dominated_cse() {
     let dump = match compile_to_lir_dump(
         r#"
@@ -676,6 +706,48 @@ fn one_block_program(vregs: Arena<VRegDecl>, blocks: Arena<LirBlock>) -> LirProg
             entry: starlight_compiler::lir::LirBlockId::from_raw(0),
         }],
     }
+}
+
+fn empty_lir() -> LirFunction {
+    let mut blocks = Arena::new();
+    blocks.push(LirBlock {
+        source: BasicBlockId::from_raw(0),
+        statements: Vec::new(),
+        terminator: LirTerminator::Return(Some(LirOperand::Const(ConstValue::I32(0)))),
+    });
+    LirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            ret: HirType::I32,
+            params: Vec::new(),
+        },
+        vregs: Arena::new(),
+        frame_objects: Arena::new(),
+        blocks,
+        entry: starlight_compiler::lir::LirBlockId::from_raw(0),
+    }
+}
+
+fn one_statement_lir(op: MirBinaryOp) -> LirFunction {
+    let mut vregs = Arena::new();
+    let a = vregs.push(vreg("a"));
+    let b = vregs.push(vreg("b"));
+    let out = vregs.push(vreg("out"));
+    let mut blocks = Arena::new();
+    blocks.push(LirBlock {
+        source: BasicBlockId::from_raw(0),
+        statements: vec![LirStatement::Assign {
+            place: LirPlace::VReg(out),
+            rvalue: LirRvalue::Binary {
+                op,
+                lhs: copy_vreg(a),
+                rhs: copy_vreg(b),
+                ty: ScalarType::I32,
+            },
+        }],
+        terminator: LirTerminator::Return(Some(copy_vreg(out))),
+    });
+    one_block_program(vregs, blocks).functions.remove(0)
 }
 
 fn builds_lir_for_all_functional_cases_inner() {
