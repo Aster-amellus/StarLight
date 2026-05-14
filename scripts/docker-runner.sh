@@ -680,7 +680,7 @@ run_bench() {
     printf 'bench_warmup_runs=%s\n' "${BENCH_WARMUP_RUNS:-$(bench_default_warmup_runs)}"
     printf 'bench_time_mode=%s\n' "${BENCH_TIME_MODE:-median}"
     printf 'bench_time_source=%s\n' "${BENCH_TIME_SOURCE:-wall}"
-    printf 'bench_output_oracle=%s\n' "${BENCH_OUTPUT_ORACLE:-gcc}"
+    printf 'bench_output_oracle=%s\n' "${BENCH_OUTPUT_ORACLE:-auto}"
     printf 'bench_profile=%s\n' "${STARLIGHT_BENCH_PROFILE:-local}"
     printf 'bench_skip_cases=%s\n' "${BENCH_SKIP_CASES:-}"
     printf 'timeout=%s\n' "${TIMEOUT:-60s}"
@@ -720,7 +720,7 @@ run_bench() {
     local starlight_asm
     local starlight_elf
     local diff_file
-    local output_oracle="${BENCH_OUTPUT_ORACLE:-gcc}"
+    local output_oracle="${BENCH_OUTPUT_ORACLE:-auto}"
     local status="PASS"
     local score="NA"
     local gcc_sec="NA"
@@ -796,17 +796,22 @@ run_bench() {
         diff -u "$expected" "$starlight_dir/actual.out" >"$starlight_dir/diff.txt" || true
       fi
 
-      if [[ "$output_oracle" == "expected" && -f "$expected" ]]; then
-        if [[ -s "$gcc_dir/diff.txt" ]]; then
-          status="$(append_status "$status" "GCC_OUTPUT_FAIL")"
-        fi
+      if [[ "$output_oracle" == "auto" && ! -f "$expected" ]]; then
+        output_oracle="gcc"
+      fi
+
+      if [[ "$output_oracle" == "expected" && ! -f "$expected" ]]; then
+        status="$(append_status "$status" "EXPECTED_MISSING")"
+      elif [[ "$output_oracle" == "expected" || "$output_oracle" == "auto" ]]; then
         if [[ -s "$starlight_dir/diff.txt" ]]; then
           status="$(append_status "$status" "STARLIGHT_OUTPUT_FAIL")"
         fi
       fi
 
       if ! diff -u "$gcc_dir/actual.out" "$starlight_dir/actual.out" >"$diff_file"; then
-        status="$(append_status "$status" "OUTPUT_MISMATCH")"
+        if [[ "$output_oracle" == "gcc" ]]; then
+          status="$(append_status "$status" "OUTPUT_MISMATCH")"
+        fi
       fi
 
       if [[ "$status" == "PASS" ]]; then
