@@ -3044,6 +3044,127 @@ fn licm_lite_hoists_loop_invariant_temp_to_preheader() {
 }
 
 #[test]
+fn licm_lite_hoists_live_out_invariant_from_loop_header() {
+    let mut locals = Arena::new();
+    let n = push_i32_local(&mut locals, "n");
+    let i = push_i32_local(&mut locals, "i");
+    let cond = push_i32_local(&mut locals, "cond");
+    let invariant = push_temp_i32_local(&mut locals, "invariant");
+    let next_i = push_temp_i32_local(&mut locals, "next_i");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(n, 5), assign_i32(i, 0), assign_i32(cond, 1)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(invariant),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_local(n), const_i32(1)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(cond),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(next_i),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(i), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(i),
+                rvalue: Rvalue::Use(copy_local(next_i)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(invariant))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = LicmLite;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    assert_eq!(
+        test_block(function, 0).statements.last(),
+        Some(&Statement::Assign {
+            place: Place::Local(invariant),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_local(n), const_i32(1)),
+        })
+    );
+    assert!(test_block(function, 1).statements.is_empty());
+}
+
+#[test]
+fn licm_lite_keeps_live_out_invariant_when_body_may_not_execute() {
+    let mut locals = Arena::new();
+    let n = push_i32_local(&mut locals, "n");
+    let i = push_i32_local(&mut locals, "i");
+    let cond = push_i32_local(&mut locals, "cond");
+    let invariant = push_temp_i32_local(&mut locals, "invariant");
+    let next_i = push_temp_i32_local(&mut locals, "next_i");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(n, 5), assign_i32(i, 0), assign_i32(cond, 1)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(cond),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(invariant),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(n), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(next_i),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(i), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(i),
+                rvalue: Rvalue::Use(copy_local(next_i)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(invariant))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = LicmLite;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    assert_eq!(test_block(function, 0).statements.len(), 3);
+    assert_eq!(
+        test_block(function, 2).statements[0],
+        Statement::Assign {
+            place: Place::Local(invariant),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_local(n), const_i32(1)),
+        }
+    );
+}
+
+#[test]
 fn licm_lite_hoists_loop_invariant_logical_and_or() {
     let mut locals = Arena::new();
     let n = push_i32_local(&mut locals, "n");

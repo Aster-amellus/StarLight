@@ -30,7 +30,7 @@ fn optimize_function(function: &mut MirFunction) -> Result<(), CompileError> {
     let loops = LoopInfo::new(function, &cfg, &doms);
 
     for natural_loop in loops.loops {
-        hoist_loop(function, &cfg, &natural_loop)?;
+        hoist_loop(function, &cfg, &doms, &natural_loop)?;
     }
     Ok(())
 }
@@ -38,6 +38,7 @@ fn optimize_function(function: &mut MirFunction) -> Result<(), CompileError> {
 fn hoist_loop(
     function: &mut MirFunction,
     cfg: &Cfg,
+    doms: &DominatorTree,
     natural_loop: &NaturalLoop,
 ) -> Result<(), CompileError> {
     let Some(preheader) = unique_goto_preheader(function, cfg, natural_loop)? else {
@@ -47,6 +48,7 @@ fn hoist_loop(
     let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
     let def_counts = loop_local_def_counts(function, &loop_blocks)?;
     let outside_uses = outside_local_uses(function, &loop_blocks);
+    let exit_successors = loop_exit_successors(cfg, &loop_blocks);
     let mut by_block = HashMap::<u32, Vec<usize>>::new();
     let mut hoisted = Vec::new();
 
@@ -55,7 +57,15 @@ fn hoist_loop(
             continue;
         };
         for (index, statement) in block.statements.iter().enumerate() {
-            if is_hoistable_statement(function, statement, &def_counts, &outside_uses) {
+            if is_hoistable_statement(
+                function,
+                *block_id,
+                statement,
+                &def_counts,
+                &outside_uses,
+                doms,
+                &exit_successors,
+            ) {
                 by_block.entry(block_id.raw()).or_default().push(index);
                 hoisted.push(statement.clone());
             }
@@ -169,11 +179,26 @@ fn outside_local_uses(
     uses
 }
 
+fn loop_exit_successors(cfg: &Cfg, loop_blocks: &HashSet<BasicBlockId>) -> Vec<BasicBlockId> {
+    let mut exits = Vec::new();
+    for block in loop_blocks {
+        for successor in cfg.successors(*block) {
+            if !loop_blocks.contains(successor) && !exits.contains(successor) {
+                exits.push(*successor);
+            }
+        }
+    }
+    exits
+}
+
 fn is_hoistable_statement(
     function: &MirFunction,
+    block_id: BasicBlockId,
     statement: &Statement,
     def_counts: &HashMap<LocalId, usize>,
     outside_uses: &HashSet<LocalId>,
+    doms: &DominatorTree,
+    exit_successors: &[BasicBlockId],
 ) -> bool {
     let Statement::Assign {
         place: Place::Local(dst),
@@ -185,10 +210,17 @@ fn is_hoistable_statement(
     let Some(local) = function.locals.get(*dst) else {
         return false;
     };
-    if local.kind != LocalKind::Temp || local.object.is_some() || outside_uses.contains(dst) {
+    if local.kind != LocalKind::Temp || local.object.is_some() {
         return false;
     }
     if def_counts.get(dst).copied().unwrap_or(0) != 1 {
+        return false;
+    }
+    if outside_uses.contains(dst)
+        && !exit_successors
+            .iter()
+            .all(|exit| doms.dominates(block_id, *exit))
+    {
         return false;
     }
     rvalue_is_loop_invariant(rvalue, def_counts)
