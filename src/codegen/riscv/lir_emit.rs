@@ -446,6 +446,18 @@ impl LirRiscvCodegen {
                 if self.emit_direct_assign(function, place, rvalue, ty, cx)? {
                     return Ok(());
                 }
+                // For I32 stores to non-VReg places with a simple rvalue, compute
+                // address into t3 first to avoid preserve/restore of t0.
+                if matches!(ty, MirType::I32)
+                    && !matches!(place, LirPlace::VReg(_))
+                    && self.rvalue_is_simple_int(function, rvalue)
+                {
+                    self.emit_place_addr(program, function, place, cx)?;
+                    cx.line("\tmv t3, t0");
+                    self.emit_simple_int_rvalue(function, rvalue, "t0", cx)?;
+                    cx.line("\tsw t0, 0(t3)");
+                    return Ok(());
+                }
                 self.emit_rvalue(program, function, rvalue, ty, cx)?;
                 self.emit_store_place(program, function, place, ty, cx)
             }
@@ -1643,6 +1655,26 @@ impl LirRiscvCodegen {
             }
         }
         Ok(())
+    }
+
+    fn rvalue_is_simple_int(&self, function: &LirFunction, rvalue: &LirRvalue) -> bool {
+        match rvalue {
+            LirRvalue::Use(operand) => self.is_simple_int_operand(function, operand),
+            _ => false,
+        }
+    }
+
+    fn emit_simple_int_rvalue(
+        &self,
+        function: &LirFunction,
+        rvalue: &LirRvalue,
+        dst: &str,
+        cx: &mut LirFunctionContext,
+    ) -> Result<(), CompileError> {
+        let LirRvalue::Use(operand) = rvalue else {
+            return Err(CompileError::new("internal error: not a simple int rvalue"));
+        };
+        self.emit_simple_int_operand(function, operand, dst, cx)
     }
 
     fn emit_operand(
