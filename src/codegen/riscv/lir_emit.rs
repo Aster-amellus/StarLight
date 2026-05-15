@@ -451,13 +451,23 @@ impl LirRiscvCodegen {
                 self.emit_store_place(program, function, place, ty, cx)
             }
             LirStatement::Store { address, value, ty } => {
-                self.emit_operand(program, function, value, scalar_mir_type(*ty), cx)?;
+                // When address is a simple int operand, compute address first into t3,
+                // then value into t0/ft0 — no preserve/restore needed.
                 let address_ty = self.operand_type(program, function, address, cx)?;
-                self.preserve_value_for_address(*ty, cx);
-                self.emit_operand(program, function, address, address_ty, cx)?;
-                cx.line("\tmv t3, t0");
-                self.restore_value_after_address(*ty, cx);
-                self.emit_store_value_to_addr(*ty, "t3", cx);
+                if *ty == ScalarType::I32
+                    && self.is_simple_int_operand(function, address)
+                {
+                    self.emit_simple_int_operand(function, address, "t3", cx)?;
+                    self.emit_operand(program, function, value, scalar_mir_type(*ty), cx)?;
+                    self.emit_store_value_to_addr(*ty, "t3", cx);
+                } else {
+                    self.emit_operand(program, function, value, scalar_mir_type(*ty), cx)?;
+                    self.preserve_value_for_address(*ty, cx);
+                    self.emit_operand(program, function, address, address_ty, cx)?;
+                    cx.line("\tmv t3, t0");
+                    self.restore_value_after_address(*ty, cx);
+                    self.emit_store_value_to_addr(*ty, "t3", cx);
+                }
                 Ok(())
             }
             LirStatement::ZeroInit {
@@ -1811,21 +1821,31 @@ impl LirRiscvCodegen {
                 stride,
                 ..
             } => {
-                if self.is_simple_int_operand(function, index) {
+                // When index is simple and base is a leaf (Global/FrameObject), compute
+                // index first to avoid the mv t5,t0 save/restore pattern.
+                if self.is_simple_int_operand(function, index)
+                    && matches!(base.as_ref(), LirPlace::Global(_) | LirPlace::FrameObject(_))
+                {
+                    self.emit_simple_int_operand(function, index, "t0", cx)?;
+                    self.emit_scale_index(*stride, cx);
+                    cx.line("\tmv t5, t0");
+                    self.emit_place_addr(program, function, base, cx)?;
+                    cx.line("\tadd t0, t0, t5");
+                } else if self.is_simple_int_operand(function, index) {
                     self.emit_place_addr(program, function, base, cx)?;
                     cx.line("\tmv t5, t0");
                     self.emit_simple_int_operand(function, index, "t0", cx)?;
                     self.emit_scale_index(*stride, cx);
                     cx.line("\tadd t0, t5, t0");
                 } else {
-                    self.emit_place_addr(program, function, base, cx)?;
+                    self.emit_operand(program, function, index, MirType::I32, cx)?;
+                    self.emit_scale_index(*stride, cx);
                     cx.line("\taddi sp, sp, -8");
                     cx.line("\tsd t0, 0(sp)");
-                    self.emit_operand(program, function, index, MirType::I32, cx)?;
+                    self.emit_place_addr(program, function, base, cx)?;
                     cx.line("\tld t3, 0(sp)");
                     cx.line("\taddi sp, sp, 8");
-                    self.emit_scale_index(*stride, cx);
-                    cx.line("\tadd t0, t3, t0");
+                    cx.line("\tadd t0, t0, t3");
                 }
                 Ok(())
             }

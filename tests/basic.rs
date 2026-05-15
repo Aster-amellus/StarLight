@@ -92,6 +92,7 @@ fn indexes_pointer_params_by_loaded_pointer() {
         Err(err) => panic!("{err}"),
     };
     let read = asm.split("\nmain:").next().unwrap_or("");
+    // Index is computed after base for Deref base (pointer param loaded from stack).
     assert!(read.contains("\tld t0, -24(s0)\n\tmv t5, t0"));
     assert!(!read.contains("\taddi t0, s0, -24\n\tmv t5, t0"));
 }
