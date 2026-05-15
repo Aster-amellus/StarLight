@@ -102,12 +102,31 @@ STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh functional Test_Cases/h_function
 STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-vs-gcc/riscv-1
 ```
 
-2026-05-15 本地记录的状态：
+2026-05-16 本地记录的状态：
 
 - `Test_Cases/functional`：`passed=100 failed=0 skipped=0`。
 - `Test_Cases/h_functional`：`passed=40 failed=0 skipped=0`。
 - `Test_Cases/RISCV-1`：`pass=57 fail=0 skip=2`，本地 QEMU 平均分约
-  `77.26-77.30`，具体分数会随 timing 抖动变化。
+  `77.5-77.8`，具体分数会随 timing 抖动变化。
+
+## 2026-05-16 优化改进
+
+本轮优化聚焦于消除冗余 `mv` 指令和改进 LICM/loop address：
+
+1. **emit_place_addr Index 优化**：当 base 是 Global/FrameObject 时，先计算
+   index 再计算 base，消除 `mv t5, t0` save/restore。
+2. **compare-branch copy chain fusion**：`fused_compare_branch` 追踪 copy
+   chain，使 compare 结果经过 mv 链仍可融合为直接分支指令。
+3. **LICM AddressOf hoisting**：允许 loop-invariant 的 AddressOf 表达式被
+   提升到 preheader。
+4. **LICM non-aliased load hoisting**：跟踪循环内写入的 global 集合，允许
+   从未写入 global 的 load 被提升，即使循环有其他写操作。
+5. **loop address loop-invariant base**：替换保守的 `place_address_uses_loop_defs`
+   为 `base_is_loop_invariant`，允许 base 使用 loop-invariant 的 temp。
+6. **Store emit 优化**：当 value 是 simple int operand 时，先计算 address
+   再加载 value，消除 `mv t2,t0 / mv t0,t2` preserve/restore。
+7. **Assign-to-Index 优化**：对 int/pointer 类型的 Assign 到 Index/Global/Deref
+   place，当 rvalue 是 simple Use(vreg) 时，先计算地址再加载值。
 
 ## 后续方向
 

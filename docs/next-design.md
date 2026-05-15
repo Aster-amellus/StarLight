@@ -49,11 +49,11 @@ RISCV-1 性能/正确性 gate：
 STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-vs-gcc/riscv-1
 ```
 
-2026-05-15 本地记录的状态：
+2026-05-16 本地记录的状态：
 
 - `functional`：`passed=100 failed=0 skipped=0`。
 - `h_functional`：`passed=40 failed=0 skipped=0`。
-- `RISCV-1`：`pass=57 fail=0 skip=2`，本地 QEMU 平均分约 `77.26-77.30`。
+- `RISCV-1`：`pass=57 fail=0 skip=2`，本地 QEMU 平均分约 `77.5-77.8`。
 
 QEMU timing 是迭代信号，不是最终硬件分数。提交优化前看 pass/fail，
 再看相同机器、相同 profile 下的热点变化。
