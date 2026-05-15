@@ -173,15 +173,14 @@ impl LirRiscvCodegen {
             let next_block = block_ids.get(position + 1).copied();
             cx.line(format!("{}:", cx.block_label(block_id)));
             let fused_branch = self.fused_compare_branch(block, &vreg_uses, next_block, &cx);
-            let statement_count = if fused_branch.is_some() {
-                block.statements.len().saturating_sub(1)
-            } else {
-                block.statements.len()
-            };
-            for statement in &block.statements[..statement_count] {
+            let skip_idx = fused_branch.as_ref().map(|(_, idx)| *idx);
+            for (i, statement) in block.statements.iter().enumerate() {
+                if skip_idx == Some(i) {
+                    continue;
+                }
                 self.emit_statement(program, function, statement, &mut cx)?;
             }
-            if let Some(branch) = fused_branch {
+            if let Some((branch, _)) = fused_branch {
                 self.emit_i32_compare_branch(program, function, branch, &mut cx)?;
             } else {
                 self.emit_terminator(program, function, &block.terminator, next_block, &mut cx)?;
@@ -506,7 +505,7 @@ impl LirRiscvCodegen {
         vreg_uses: &[usize],
         next_block: Option<LirBlockId>,
         cx: &LirFunctionContext,
-    ) -> Option<CompareBranchArgs<'a>> {
+    ) -> Option<(CompareBranchArgs<'a>, usize)> {
         let LirTerminator::SwitchBool {
             discr: LirOperand::Copy(discr),
             false_target,
@@ -518,11 +517,12 @@ impl LirRiscvCodegen {
         let LirPlace::VReg(discr) = discr.as_ref() else {
             return None;
         };
-        if vreg_uses.get(discr.raw() as usize).copied() != Some(1) {
-            return None;
-        }
+        // Follow copy chain: discr -> copy -> ... -> compare
+        let compare_vreg = resolve_copy_chain(*discr, &block.statements, vreg_uses)?;
+        let (compare_idx, compare_stmt) = block.statements.iter().enumerate().rev().find(|(_, s)| {
+            matches!(s, LirStatement::Assign { place: LirPlace::VReg(v), .. } if *v == compare_vreg)
+        })?;
         let LirStatement::Assign {
-            place: LirPlace::VReg(dst),
             rvalue:
                 LirRvalue::Binary {
                     op,
@@ -530,21 +530,25 @@ impl LirRiscvCodegen {
                     rhs,
                     ty: ScalarType::I32,
                 },
-        } = block.statements.last()?
+            ..
+        } = compare_stmt
         else {
             return None;
         };
-        if dst != discr || !branchable_i32_compare(*op) {
+        if !branchable_i32_compare(*op) {
             return None;
         }
-        Some(CompareBranchArgs {
-            op: *op,
-            lhs,
-            rhs,
-            false_label: cx.block_label(*false_target),
-            true_label: cx.block_label(*true_target),
-            next_label: next_block.map(|block| cx.block_label(block)),
-        })
+        Some((
+            CompareBranchArgs {
+                op: *op,
+                lhs,
+                rhs,
+                false_label: cx.block_label(*false_target),
+                true_label: cx.block_label(*true_target),
+                next_label: next_block.map(|block| cx.block_label(block)),
+            },
+            compare_idx,
+        ))
     }
 
     fn emit_i32_compare_branch(
@@ -2348,6 +2352,46 @@ fn place_mentions_vreg(place: &LirPlace, vreg: VRegId) -> bool {
         LirPlace::Deref(address) => operand_mentions_vreg(address, vreg),
         LirPlace::Index { base, index, .. } => {
             place_mentions_vreg(base, vreg) || operand_mentions_vreg(index, vreg)
+        }
+    }
+}
+
+/// Follow copy chain from `start` through single-use copies to find the source vreg.
+/// Returns the vreg that is the ultimate source (which should be a compare result).
+fn resolve_copy_chain(
+    start: VRegId,
+    statements: &[LirStatement],
+    vreg_uses: &[usize],
+) -> Option<VRegId> {
+    let mut current = start;
+    let mut depth = 0usize;
+    loop {
+        if vreg_uses.get(current.raw() as usize).copied() != Some(1) {
+            return None;
+        }
+        // Find the single assignment to current
+        let def = statements.iter().rev().find(|s| {
+            matches!(s, LirStatement::Assign { place: LirPlace::VReg(v), .. } if *v == current)
+        })?;
+        match def {
+            LirStatement::Assign {
+                rvalue: LirRvalue::Use(LirOperand::Copy(src)),
+                ..
+            } => {
+                let LirPlace::VReg(src_vreg) = src.as_ref() else {
+                    return Some(current);
+                };
+                current = *src_vreg;
+                depth += 1;
+                if depth > 4 {
+                    return None;
+                }
+            }
+            LirStatement::Assign {
+                rvalue: LirRvalue::Binary { ty: ScalarType::I32, .. },
+                ..
+            } => return Some(current),
+            _ => return None,
         }
     }
 }
