@@ -18,6 +18,7 @@ struct HoistContext<'a> {
     exit_successors: &'a [BasicBlockId],
     latch: BasicBlockId,
     can_hoist_loads: bool,
+    written_globals: &'a HashSet<u32>,
 }
 
 impl MirPass for LicmLite {
@@ -58,6 +59,7 @@ fn hoist_loop(
     let def_counts = loop_local_def_counts(function, &loop_blocks)?;
     let outside_uses = outside_local_uses(function, &loop_blocks);
     let can_hoist_loads = loop_is_read_only(function, &loop_blocks)?;
+    let written_globals = loop_written_globals(function, &loop_blocks)?;
     let exit_successors = loop_exit_successors(cfg, &loop_blocks);
     let hoist_context = HoistContext {
         def_counts: &def_counts,
@@ -66,6 +68,7 @@ fn hoist_loop(
         exit_successors: &exit_successors,
         latch: natural_loop.latch,
         can_hoist_loads,
+        written_globals: &written_globals,
     };
     let mut by_block = HashMap::<u32, Vec<usize>>::new();
     let mut hoisted = Vec::new();
@@ -265,11 +268,12 @@ fn is_hoistable_statement(
         return false;
     }
     if matches!(rvalue, Rvalue::Load(_))
-        && (!context.can_hoist_loads
-            || !block_dominates_exits
-            || !context.doms.dominates(block_id, context.latch))
+        && (!block_dominates_exits || !context.doms.dominates(block_id, context.latch))
     {
         return false;
+    }
+    if let Rvalue::Load(_) = rvalue {
+        return rvalue_is_loop_invariant_load(rvalue, context.def_counts, context.written_globals);
     }
     rvalue_is_loop_invariant(rvalue, context.def_counts, context.can_hoist_loads)
 }
@@ -332,6 +336,73 @@ fn load_place_is_loop_invariant(place: &Place, def_counts: &HashMap<LocalId, usi
             load_place_is_loop_invariant(base, def_counts)
                 && operand_is_loop_invariant(index, def_counts)
         }
+    }
+}
+
+fn rvalue_is_loop_invariant_load(
+    rvalue: &Rvalue,
+    def_counts: &HashMap<LocalId, usize>,
+    written_globals: &HashSet<u32>,
+) -> bool {
+    let Rvalue::Load(place) = rvalue else {
+        return false;
+    };
+    load_place_not_aliased(place, def_counts, written_globals)
+}
+
+fn load_place_not_aliased(
+    place: &Place,
+    def_counts: &HashMap<LocalId, usize>,
+    written_globals: &HashSet<u32>,
+) -> bool {
+    match place {
+        Place::Local(local) | Place::Deref(local) => !def_counts.contains_key(local),
+        Place::Global(symbol) => !written_globals.contains(&symbol.raw()),
+        Place::Index { base, index, .. } => {
+            load_place_not_aliased(base, def_counts, written_globals)
+                && operand_is_loop_invariant(index, def_counts)
+        }
+    }
+}
+
+fn loop_written_globals(
+    function: &MirFunction,
+    loop_blocks: &HashSet<BasicBlockId>,
+) -> Result<HashSet<u32>, CompileError> {
+    let mut globals = HashSet::new();
+    for block_id in loop_blocks {
+        let block = function
+            .blocks
+            .get(*block_id)
+            .ok_or_else(|| CompileError::new("internal error: invalid LICM loop block"))?;
+        for statement in &block.statements {
+            match statement {
+                Statement::Assign { place, .. } | Statement::ZeroInit { place, .. } => {
+                    collect_written_globals(place, &mut globals);
+                }
+                Statement::Store { address, .. } => {
+                    collect_operand_written_globals(address, &mut globals);
+                }
+            }
+        }
+    }
+    Ok(globals)
+}
+
+fn collect_written_globals(place: &Place, out: &mut HashSet<u32>) {
+    match place {
+        Place::Global(symbol) => {
+            out.insert(symbol.raw());
+        }
+        Place::Index { base, .. } => collect_written_globals(base, out),
+        Place::Local(_) | Place::Deref(_) => {}
+    }
+}
+
+fn collect_operand_written_globals(operand: &Operand, out: &mut HashSet<u32>) {
+    match operand {
+        Operand::Copy(place) | Operand::Move(place) => collect_written_globals(place, out),
+        Operand::Const(_) => {}
     }
 }
 
