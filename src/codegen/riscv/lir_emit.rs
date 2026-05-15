@@ -446,16 +446,17 @@ impl LirRiscvCodegen {
                 if self.emit_direct_assign(function, place, rvalue, ty, cx)? {
                     return Ok(());
                 }
-                // For I32 stores to non-VReg places with a simple rvalue, compute
+                // For int/pointer stores to non-VReg places with a simple rvalue, compute
                 // address into t3 first to avoid preserve/restore of t0.
-                if matches!(ty, MirType::I32)
+                if matches!(ty, MirType::I32 | MirType::Pointer { .. })
                     && !matches!(place, LirPlace::VReg(_))
                     && self.rvalue_is_simple_int(function, rvalue)
                 {
                     self.emit_place_addr(program, function, place, cx)?;
                     cx.line("\tmv t3, t0");
                     self.emit_simple_int_rvalue(function, rvalue, "t0", cx)?;
-                    cx.line("\tsw t0, 0(t3)");
+                    let store_op = if matches!(ty, MirType::Pointer { .. }) { "sd" } else { "sw" };
+                    cx.line(format!("\t{store_op} t0, 0(t3)"));
                     return Ok(());
                 }
                 self.emit_rvalue(program, function, rvalue, ty, cx)?;
