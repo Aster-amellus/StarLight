@@ -112,9 +112,10 @@ GCC baseline comparison:
 - The score is `gcc_seconds / starlight_seconds * 100`, so GCC is the 100-point
   baseline and higher is better. `summary.tsv` includes an `AVERAGE` row whose
   `score` column averages scored `PASS` cases.
-- By default, benchmark output is scored against GCC output
-  (`BENCH_OUTPUT_ORACLE=gcc`) because local performance `.out` files can be
-  stale. Use `BENCH_OUTPUT_ORACLE=expected` for a strict expected-output check.
+- By default, benchmark output uses `BENCH_OUTPUT_ORACLE=auto`: existing `.out`
+  files are accepted when StarLight matches them, otherwise StarLight is compared
+  against GCC output because local performance `.out` files can be stale. Use
+  `BENCH_OUTPUT_ORACLE=expected` for a strict expected-output check.
   The runner appends the SysY `main` return value to `actual.out`, so a non-zero
   return value is judged by the output diff rather than treated as a process
   failure. Compile failures, link failures, output mismatches, and timeouts keep

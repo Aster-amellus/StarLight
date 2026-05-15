@@ -34,7 +34,7 @@ environment:
   BENCH_WARMUP_RUNS         untimed warmup executions, default local=0, full=1
   BENCH_TIME_MODE           median or best, default median
   BENCH_TIME_SOURCE         wall, auto, or sysy; default wall matches the local runner process time
-  BENCH_OUTPUT_ORACLE       auto, gcc, or expected; default auto uses expected .out when present
+  BENCH_OUTPUT_ORACLE       auto, gcc, or expected; default auto accepts matching expected .out, else compares with GCC
   STARLIGHT_BENCH_PROFILE   local or full, default local; local uses quick timing and skips known-bad cases
   SCORE_PRECISION           score decimal places, default 9
   FUNCTIONAL_CASES          whitespace/comma separated functional case names or .sy paths

@@ -811,13 +811,17 @@ run_bench() {
         diff -u "$expected" "$starlight_dir/actual.out" >"$starlight_dir/diff.txt" || true
       fi
 
-      if [[ "$output_oracle" == "auto" && ! -f "$expected" ]]; then
-        output_oracle="gcc"
+      if [[ "$output_oracle" == "auto" ]]; then
+        if [[ -f "$expected" && ! -s "$starlight_dir/diff.txt" ]]; then
+          output_oracle="expected"
+        else
+          output_oracle="gcc"
+        fi
       fi
 
       if [[ "$output_oracle" == "expected" && ! -f "$expected" ]]; then
         status="$(append_status "$status" "EXPECTED_MISSING")"
-      elif [[ "$output_oracle" == "expected" || "$output_oracle" == "auto" ]]; then
+      elif [[ "$output_oracle" == "expected" ]]; then
         if [[ -s "$starlight_dir/diff.txt" ]]; then
           status="$(append_status "$status" "STARLIGHT_OUTPUT_FAIL")"
         fi
