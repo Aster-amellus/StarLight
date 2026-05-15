@@ -1865,11 +1865,13 @@ impl LirRiscvCodegen {
                 stride,
                 ..
             } => {
-                // When index is simple and base is a leaf (Global/FrameObject), compute
+                // When index is simple and base is a leaf or simple Deref, compute
                 // index first to avoid the mv t5,t0 save/restore pattern.
-                if self.is_simple_int_operand(function, index)
-                    && matches!(base.as_ref(), LirPlace::Global(_) | LirPlace::FrameObject(_))
-                {
+                let base_is_leaf = matches!(
+                    base.as_ref(),
+                    LirPlace::Global(_) | LirPlace::FrameObject(_)
+                ) || matches!(base.as_ref(), LirPlace::Deref(addr) if self.is_simple_int_operand(function, addr));
+                if self.is_simple_int_operand(function, index) && base_is_leaf {
                     self.emit_simple_int_operand(function, index, "t0", cx)?;
                     self.emit_scale_index(*stride, cx);
                     cx.line("\tmv t5, t0");
