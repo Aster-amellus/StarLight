@@ -1798,10 +1798,17 @@ impl LirRiscvCodegen {
         ty: MirType,
         cx: &mut LirFunctionContext,
     ) -> Result<(), CompileError> {
-        self.preserve_value_for_address_type(ty, cx);
-        self.emit_place_addr(program, function, place, cx)?;
-        cx.line("\tmv t3, t0");
-        self.restore_value_after_address_type(ty, cx);
+        // For leaf places, compute address directly into t3 to avoid mv t3, t0.
+        if matches!(place, LirPlace::Global(_) | LirPlace::FrameObject(_)) {
+            self.preserve_value_for_address_type(ty, cx);
+            self.emit_place_addr_to(program, function, place, "t3", cx)?;
+            self.restore_value_after_address_type(ty, cx);
+        } else {
+            self.preserve_value_for_address_type(ty, cx);
+            self.emit_place_addr(program, function, place, cx)?;
+            cx.line("\tmv t3, t0");
+            self.restore_value_after_address_type(ty, cx);
+        }
         match ty {
             MirType::I32 => cx.line("\tsw t0, 0(t3)"),
             MirType::Pointer { .. } => cx.line("\tsd t0, 0(t3)"),
@@ -1842,22 +1849,41 @@ impl LirRiscvCodegen {
         place: &LirPlace,
         cx: &mut LirFunctionContext,
     ) -> Result<(), CompileError> {
+        self.emit_place_addr_to(program, function, place, "t0", cx)
+    }
+
+    fn emit_place_addr_to(
+        &self,
+        program: &LirProgram,
+        function: &LirFunction,
+        place: &LirPlace,
+        dst: &str,
+        cx: &mut LirFunctionContext,
+    ) -> Result<(), CompileError> {
         match place {
             LirPlace::VReg(_) => Err(CompileError::new(
                 "internal error: vreg unexpectedly needs an address",
             )),
             LirPlace::FrameObject(object) => {
                 let offset = cx.frame_slot(*object)?.offset;
-                emit_addi_or_li_add(&mut cx.asm, "t0", "s0", offset, "t6");
+                emit_addi_or_li_add(&mut cx.asm, dst, "s0", offset, "t6");
                 Ok(())
             }
             LirPlace::Global(symbol) => {
-                cx.line(format!("\tla t0, {}", symbol_name(program, *symbol)?));
+                cx.line(format!("\tla {dst}, {}", symbol_name(program, *symbol)?));
                 Ok(())
             }
             LirPlace::Deref(address) => {
-                let ty = self.operand_type(program, function, address, cx)?;
-                self.emit_operand(program, function, address, ty, cx)
+                if dst != "t0" && self.is_simple_int_operand(function, address) {
+                    self.emit_simple_int_operand(function, address, dst, cx)
+                } else {
+                    let ty = self.operand_type(program, function, address, cx)?;
+                    self.emit_operand(program, function, address, ty, cx)?;
+                    if dst != "t0" {
+                        emit_move_int(&mut cx.asm, dst, "t0");
+                    }
+                    Ok(())
+                }
             }
             LirPlace::Index {
                 base,
@@ -1872,26 +1898,26 @@ impl LirRiscvCodegen {
                     LirPlace::Global(_) | LirPlace::FrameObject(_)
                 ) || matches!(base.as_ref(), LirPlace::Deref(addr) if self.is_simple_int_operand(function, addr));
                 if self.is_simple_int_operand(function, index) && base_is_leaf {
-                    self.emit_simple_int_operand(function, index, "t0", cx)?;
-                    self.emit_scale_index(*stride, cx);
-                    cx.line("\tmv t5, t0");
-                    self.emit_place_addr(program, function, base, cx)?;
-                    cx.line("\tadd t0, t0, t5");
+                    self.emit_simple_int_operand(function, index, dst, cx)?;
+                    self.emit_scale_index_to(*stride, dst, cx);
+                    cx.line(format!("\tmv t5, {dst}"));
+                    self.emit_place_addr_to(program, function, base, dst, cx)?;
+                    cx.line(format!("\tadd {dst}, {dst}, t5"));
                 } else if self.is_simple_int_operand(function, index) {
-                    self.emit_place_addr(program, function, base, cx)?;
-                    cx.line("\tmv t5, t0");
-                    self.emit_simple_int_operand(function, index, "t0", cx)?;
-                    self.emit_scale_index(*stride, cx);
-                    cx.line("\tadd t0, t5, t0");
+                    self.emit_place_addr_to(program, function, base, dst, cx)?;
+                    cx.line(format!("\tmv t5, {dst}"));
+                    self.emit_simple_int_operand(function, index, dst, cx)?;
+                    self.emit_scale_index_to(*stride, dst, cx);
+                    cx.line(format!("\tadd {dst}, t5, {dst}"));
                 } else {
                     self.emit_operand(program, function, index, MirType::I32, cx)?;
                     self.emit_scale_index(*stride, cx);
                     cx.line("\taddi sp, sp, -8");
                     cx.line("\tsd t0, 0(sp)");
-                    self.emit_place_addr(program, function, base, cx)?;
+                    self.emit_place_addr_to(program, function, base, dst, cx)?;
                     cx.line("\tld t3, 0(sp)");
                     cx.line("\taddi sp, sp, 8");
-                    cx.line("\tadd t0, t0, t3");
+                    cx.line(format!("\tadd {dst}, {dst}, t3"));
                 }
                 Ok(())
             }
@@ -1899,12 +1925,16 @@ impl LirRiscvCodegen {
     }
 
     fn emit_scale_index(&self, stride: usize, cx: &mut LirFunctionContext) {
+        self.emit_scale_index_to(stride, "t0", cx);
+    }
+
+    fn emit_scale_index_to(&self, stride: usize, dst: &str, cx: &mut LirFunctionContext) {
         let byte_stride = (stride as i64) * 4;
         if byte_stride > 0 && (byte_stride & (byte_stride - 1)) == 0 {
-            cx.line(format!("\tslli t0, t0, {}", byte_stride.trailing_zeros()));
-        } else if byte_stride <= 0 || !emit_i64_scale_const(byte_stride, cx) {
+            cx.line(format!("\tslli {dst}, {dst}, {}", byte_stride.trailing_zeros()));
+        } else if byte_stride <= 0 || !emit_i64_scale_const_to(byte_stride, dst, cx) {
             cx.line(format!("\tli t4, {byte_stride}"));
-            cx.line("\tmul t0, t0, t4");
+            cx.line(format!("\tmul {dst}, {dst}, t4"));
         }
     }
 
@@ -2671,11 +2701,41 @@ fn emit_i32_mul_const(value: i32, cx: &mut LirFunctionContext) {
 }
 
 fn emit_i64_scale_const(value: i64, cx: &mut LirFunctionContext) -> bool {
-    if let Some(shifts) = shift_terms(value, 3) {
-        emit_shift_sum_to_t0(&shifts, cx);
+    emit_i64_scale_const_to(value, "t0", cx)
+}
+
+fn emit_i64_scale_const_to(value: i64, dst: &str, cx: &mut LirFunctionContext) -> bool {
+    if dst == "t0" {
+        if let Some(shifts) = shift_terms(value, 3) {
+            emit_shift_sum_to_t0(&shifts, cx);
+            return true;
+        }
+        let Some(high_shift) = next_power_two_shift(value) else {
+            return false;
+        };
+        let high_value = 1_i64 << high_shift;
+        let remainder = high_value - value;
+        let Some(remainder_shifts) = shift_terms(remainder, 2) else {
+            return false;
+        };
+        cx.line(format!("\tslli t4, t0, {high_shift}"));
+        emit_shift_sum_to_reg("t1", &remainder_shifts, cx);
+        cx.line("\tsub t0, t4, t1");
         return true;
     }
-
+    // For non-t0 destinations, handle simple shift-add decompositions
+    if let Some(shifts) = shift_terms(value, 3) {
+        let Some((first, rest)) = shifts.split_first() else {
+            return false;
+        };
+        cx.line(format!("\tslli t4, {dst}, {first}"));
+        for shift in rest {
+            cx.line(format!("\tslli t1, {dst}, {shift}"));
+            cx.line("\tadd t4, t4, t1");
+        }
+        cx.line(format!("\tmv {dst}, t4"));
+        return true;
+    }
     let Some(high_shift) = next_power_two_shift(value) else {
         return false;
     };
@@ -2684,9 +2744,16 @@ fn emit_i64_scale_const(value: i64, cx: &mut LirFunctionContext) -> bool {
     let Some(remainder_shifts) = shift_terms(remainder, 2) else {
         return false;
     };
-    cx.line(format!("\tslli t4, t0, {high_shift}"));
-    emit_shift_sum_to_reg("t1", &remainder_shifts, cx);
-    cx.line("\tsub t0, t4, t1");
+    cx.line(format!("\tslli t4, {dst}, {high_shift}"));
+    let Some((first, rest)) = remainder_shifts.split_first() else {
+        return false;
+    };
+    cx.line(format!("\tslli t1, {dst}, {first}"));
+    for shift in rest {
+        cx.line(format!("\tslli t3, {dst}, {shift}"));
+        cx.line("\tadd t1, t1, t3");
+    }
+    cx.line(format!("\tsub {dst}, t4, t1"));
     true
 }
 
