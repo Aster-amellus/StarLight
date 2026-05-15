@@ -450,10 +450,17 @@ impl LirRiscvCodegen {
                 self.emit_store_place(program, function, place, ty, cx)
             }
             LirStatement::Store { address, value, ty } => {
-                // When address is a simple int operand, compute address first into t3,
-                // then value into t0/ft0 — no preserve/restore needed.
+                // When value is a simple int operand, compute address first into t3,
+                // then value into t0 — no preserve/restore needed.
                 let address_ty = self.operand_type(program, function, address, cx)?;
                 if *ty == ScalarType::I32
+                    && self.is_simple_int_operand(function, value)
+                {
+                    self.emit_operand(program, function, address, address_ty, cx)?;
+                    cx.line("\tmv t3, t0");
+                    self.emit_simple_int_operand(function, value, "t0", cx)?;
+                    self.emit_store_value_to_addr(*ty, "t3", cx);
+                } else if *ty == ScalarType::I32
                     && self.is_simple_int_operand(function, address)
                 {
                     self.emit_simple_int_operand(function, address, "t3", cx)?;
