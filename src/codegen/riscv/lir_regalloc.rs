@@ -76,6 +76,7 @@ struct LirLiveInterval {
     start: usize,
     end: usize,
     crosses_call: bool,
+    use_count: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -164,7 +165,13 @@ fn allocate_class(
             .iter()
             .enumerate()
             .filter(|(_, active)| allowed.contains(&active.reg))
-            .max_by_key(|(_, active)| active.interval.end)
+            .max_by_key(|(_, active)| {
+                // Prefer spilling intervals with low use density (few uses per unit length).
+                // This avoids spilling loop-carried variables that are used every iteration.
+                let span = active.interval.end.saturating_sub(active.interval.start).max(1);
+                let density = active.interval.use_count * 1000 / span;
+                (active.interval.end, std::cmp::Reverse(density))
+            })
             .map(|(index, _)| index)
         else {
             continue;
@@ -260,6 +267,7 @@ fn collect_intervals(function: &LirFunction) -> Vec<LirLiveInterval> {
     let mut blocks = collect_block_liveness(function, &eligible);
     solve_liveness(&mut blocks);
     let crosses_call = collect_call_crosses(function, &blocks, &eligible);
+    let use_counts = collect_vreg_use_counts(function, &eligible);
 
     let mut builders = HashMap::<u32, IntervalBuilder>::new();
     for block in &blocks {
@@ -286,6 +294,7 @@ fn collect_intervals(function: &LirFunction) -> Vec<LirLiveInterval> {
             start: builder.start,
             end: builder.end,
             crosses_call: crosses_call.contains(&builder.vreg.raw()),
+            use_count: use_counts.get(&builder.vreg.raw()).copied().unwrap_or(0),
         })
         .collect::<Vec<_>>();
     intervals.sort_by_key(|interval| (interval.start, interval.end, interval.vreg.raw()));
@@ -447,6 +456,34 @@ fn collect_call_crosses(
         }
     }
     crosses
+}
+
+fn collect_vreg_use_counts(
+    function: &LirFunction,
+    eligible: &HashMap<u32, RegClass>,
+) -> HashMap<u32, usize> {
+    let mut counts = HashMap::new();
+    for (_, block) in function.blocks.iter() {
+        for statement in &block.statements {
+            for access in statement_accesses(statement) {
+                if let VRegAccess::Use(vreg) = access {
+                    let raw = vreg.raw();
+                    if eligible.contains_key(&raw) {
+                        *counts.entry(raw).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        for access in terminator_accesses(&block.terminator) {
+            if let VRegAccess::Use(vreg) = access {
+                let raw = vreg.raw();
+                if eligible.contains_key(&raw) {
+                    *counts.entry(raw).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    counts
 }
 
 fn eligible_vregs(function: &LirFunction) -> HashMap<u32, RegClass> {
