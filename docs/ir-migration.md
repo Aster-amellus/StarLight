@@ -1,9 +1,15 @@
 # StarLight IR 迁移状态
 
-默认编译器路径的 IR 迁移已经完成。当前的公开汇编流水线为：
+默认编译器路径的 AST 后端迁移已经完成。当前公开汇编流水线为：
 
 ```text
-source -> AST -> typed HIR -> CFG MIR -> RV64GC assembly
+source
+  -> AST
+  -> typed HIR
+  -> CFG MIR
+  -> optional MIR O1 passes
+  -> LIR candidate selection
+  -> RV64GC assembly
 ```
 
 已移除的路径为：
@@ -13,149 +19,104 @@ source -> AST -> direct RV64GC assembly
 ```
 
 `src/codegen/riscv.rs`、`--emit-ast-asm` 和 `STARLIGHT_BACKEND=ast`
-已不再属于本项目。
+已不再属于本项目。`--emit-mir-asm` 是保留的 MIR 调试后端，不是默认
+`-S` 路径。
 
-## 已完成的里程碑
+## 当前入口
 
-## 步骤 1：类型化 HIR 设计与数据结构
+库入口在 `src/lib.rs`：
 
-类型化 HIR 位于：
+- `compile_to_asm`：默认公开汇编入口，调用 `build_lir` 后交给
+  `LirRiscvCodegen`。
+- `compile_to_asm_via_mir`：调试入口，运行可选 MIR O1 后交给
+  `MirRiscvCodegen`。
+- `build_typed_hir` / `compile_to_hir_dump`：语义 HIR 构建和转储。
+- `build_mir` / `compile_to_mir_dump`：CFG MIR 构建和转储。
+- `build_ssa_with_options` / `compile_to_ssa_dump_with_options`：可选 MIR O1
+  后的 scalar SSA 构建、cleanup 和转储。
+- `build_lir` / `compile_to_lir_dump`：默认 LIR 构建和转储。
+- `build_lir_via_ssa` / `compile_to_lir_dump_via_ssa`：强制 SSA-to-LIR
+  路径，用于调试默认 selector。
 
-```text
-src/hir/lib.rs
-src/hir/types.rs
-src/hir/symbol.rs
-src/hir/tree.rs
-src/hir/builder.rs
-src/hir/dump.rs
-```
-
-它负责语义检查、符号 ID、类型信息、显式转换、常量求值
-和规范化初始化。
-
-## 步骤 2：AST 到类型化 HIR
-
-`build_typed_hir(source)` 将源码解析为 AST 并构建 `HirProgram`。
-
-构建器：
-
-- 安装 SysY 运行时函数签名；
-- 在降级函数体之前收集用户函数签名；
-- 用词法作用域解析名称；
-- 求值常量标量和数组维度；
-- 插入显式标量转换；
-- 规范化聚合初始化列表。
-
-## 步骤 3：HIR 产物输出
-
-CLI 可输出稳定的 HIR 文本：
-
-```sh
-compiler testcase.sy --emit-hir -o testcase.hir
-```
-
-功能性运行脚本在 `temp_result/` 下的生成汇编和实际输出产物旁边
-写入 `<case>.hir`。
-
-## 步骤 4：CFG MIR 设计与实现
-
-CFG MIR 位于：
-
-```text
-src/mir/lib.rs
-src/mir/tree.rs
-src/mir/builder.rs
-src/mir/dump.rs
-```
-
-MIR 拥有显式的基本块、局部变量、位置、操作数、右值、语句和终结指令。
-它将结构化的 HIR 控制流——包括 `if`、`while`、`break`、`continue`
-以及短路 `&&` / `||`——降级为基本块边。
-
-## 步骤 5：MIR 产物输出
-
-CLI 可输出稳定的 MIR 文本：
-
-```sh
-compiler testcase.sy --emit-mir -o testcase.mir
-```
-
-转储以确定性顺序列出全局变量、函数局部变量、基本块、语句和终结指令。
-
-## 步骤 6：MIR 到 RV64GC 后端
-
-默认汇编生成消费 MIR：
+CLI 入口在 `src/main.rs`，当前输出模式为：
 
 ```sh
 compiler testcase.sy -S -o testcase.s
-```
-
-调试别名同样消费 MIR：
-
-```sh
+compiler testcase.sy -S -o testcase.s -O1
+compiler testcase.sy --emit-hir -o testcase.hir
+compiler testcase.sy --emit-mir -o testcase.mir
+compiler testcase.sy --emit-ssa -o testcase.ssa
+compiler testcase.sy --emit-lir -o testcase.lir
 compiler testcase.sy --emit-mir-asm -o testcase.s
 ```
 
-两种模式均使用 `codegen::riscv::MirRiscvCodegen`。
+## 已完成的里程碑
 
-已完成的迁移验收标准：
+1. 类型化 HIR：
+   `src/hir/` 负责语义检查、符号 ID、类型信息、显式转换、常量求值
+   和规范化初始化。
 
-- 生成的汇编可与竞赛 GCC 13.3 RV64GC sysroot 链接；
-- `scripts/docker-test.sh functional Test_Cases/functional temp_result/docker-functional-all`
-  报告 `passed=100 failed=0 skipped=0`；
-- 旧的 AST 汇编后端入口点已从 CLI、脚本和代码中移除。
+2. CFG MIR：
+   `src/mir/` 负责显式基本块、局部变量、位置、操作数、右值、语句和
+   终结指令。结构化 HIR 控制流、短路逻辑、调用边界和局部数组初始化
+   都在这里显式化。
+
+3. LIR 默认后端：
+   `src/lir/` 是默认后端 IR。直接 MIR-to-LIR 通过 `src/lir/lower.rs`
+   分离 vreg 和 frame object；最终 `-S` 由 `LirRiscvCodegen` 发射。
+
+4. MIR O1 pass 流水线：
+   `src/mir/passes/lib.rs` 已提供 `MirPass` 和 `run_o1_passes`，当前包含
+   CFG 简化、延迟零初始化、常量折叠、small inline、尾递归消除、
+   function DCE、inst simplify、copy propagation、SCCP-lite、局部 CSE、
+   load/store forwarding、update-store 地址复用、单块 DSE、LICM-lite、
+   loop address strength reduction、rem/bit idiom、bool CFG canonicalize、
+   bool branch simplify 和 dead temp cleanup。
+
+5. SSA-LIR 候选路径：
+   `src/ssa/` 构造 scalar SSA 并执行 trivial phi、copy、constant 和块内
+   GVN cleanup。`src/lir/lower_ssa.rs` 将 SSA 降回 LIR，phi copy 只在
+   incoming value 与 dst 是同一个 SSA value 时视作已合并，避免按 MIR
+   source local 误合并不同 reaching definition。
+
+6. 函数级 LIR 选择：
+   `build_lir(..., -O1)` 会构造直接 LIR 与 SSA-LIR 两条候选，分别运行
+   LIR cleanup，再用 phi copy 压力和最终 LIR 成本按函数选择。直接 LIR
+   是始终保留的回退路径。
+
+7. Benchmark oracle：
+   `BENCH_OUTPUT_ORACLE=auto` 的规则是：如果存在 `.out` 且 StarLight
+   完全匹配 expected，则用 expected；否则使用 GCC 输出做差分 oracle。
+   `BENCH_OUTPUT_ORACLE=expected` 才是严格 expected-output 模式。Runner
+   会把 SysY `main` 返回值追加到 `actual.out`，因此非零返回值应由输出
+   diff 判定。
 
 ## 当前验证关卡
 
-在修改 IR 或后端行为之前，运行：
+修改 IR 或默认后端行为前，至少保持以下关卡可复现：
 
 ```sh
-scripts/docker-test.sh
+cargo test --locked --offline
+STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh functional Test_Cases/functional temp_result/docker-functional-impl
+STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh functional Test_Cases/h_functional temp_result/docker-hfunctional-impl
+STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-vs-gcc/riscv-1
 ```
 
-预期的功能测试汇总：
+2026-05-15 本地记录的状态：
 
-```text
-temp_result/docker-functional-all/summary.tsv:
-SUMMARY passed=100 failed=0 skipped=0
-```
+- `Test_Cases/functional`：`passed=100 failed=0 skipped=0`。
+- `Test_Cases/h_functional`：`passed=40 failed=0 skipped=0`。
+- `Test_Cases/RISCV-1`：`pass=57 fail=0 skip=2`，本地 QEMU 平均分约
+  `77.26-77.30`，具体分数会随 timing 抖动变化。
 
-## 下一阶段：O1 优化
+## 后续方向
 
-下一阶段应添加真正的 MIR 遍流水线，而非再增加一层 IR。
+迁移阶段已经结束。后续不再新增“临时后端”或恢复 AST 发射路径，重点是：
 
-推荐的首个模块：
+- 先维持 correctness gate，全量 functional/h_functional 必须为 0 fail；
+- 用现有 benchmark artifact 和 `scripts/bench-hotspots.sh` 定位低分簇；
+- 继续在 MIR/SSA/LIR 明确边界上补小 pass；
+- 将复杂循环、MemorySSA、图染色寄存器分配和大范围 alias analysis 留到
+  LIR/SSA 选择稳定且有 verifier/成本模型支撑之后。
 
-```text
-src/mir/passes.rs
-```
-
-推荐的公开入口：
-
-```rust
-pub trait MirPass {
-    fn name(&self) -> &'static str;
-    fn run(&mut self, program: &mut MirProgram) -> Result<(), CompileError>;
-}
-
-pub fn run_o1_passes(program: &mut MirProgram) -> Result<(), CompileError>;
-```
-
-`CompileOptions.optimize` 应在 MIR 构建和 RISC-V 降级之间选择此遍流水线：
-
-```text
-build_mir -> run_o1_passes -> lower_mir_to_lir -> LirRiscvCodegen
-```
-
-首批低风险遍：
-
-- 简化空基本块和冗余跳转；
-- 常量折叠 MIR 整型右值；
-- 删除不可达基本块；
-- 删除无副作用的死临时赋值。
-
-后端工作应是目标特定且局部的，例如立即数形式指令选择、减少
-明显死临时变量的栈流量，以及当前已落地的 v1 scalar local 线性扫描分配。
-
-在 MIR 遍流水线和基准测试对比稳定之前，不要升级到 SSA、图染色分配、
-MemorySSA 或广泛的别名分析。
+更细的任务拆分见 `docs/next-design.md`。

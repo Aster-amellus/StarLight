@@ -1,181 +1,218 @@
 # StarLight 下一步设计
 
-StarLight 目前已有可工作的 HIR、CFG MIR、LIR 和 RV64GC 后端。
-默认的 `-S` 汇编路径现在是 `MIR -> LIR -> RV64GC`。保留的
-`--emit-mir-asm` 只用于 A/B 调试；旧的 AST 直出 RV64GC 汇编后端已被移除。
-
-详细设计文档：
-
-- `docs/compiler-architecture.md`：当前端到端架构、数据流、
-  重要数据结构、后端瓶颈以及优化插入点。
-- `docs/frontend-ast.md`：解析器 AST 边界、数据结构、纯语法职责
-  以及 AST 到 HIR 的降级契约。
-- `docs/typed-hir.md`：完整的类型化 HIR 设计，包括模块布局、语义职责、
-  数据结构、构建器接口、trait、产物输出及转储格式。
-- `docs/cfg-mir.md`：CFG MIR 设计及当前 v0 实现契约，
-  包括局部变量、基本块、位置、操作数、右值、语句、终结指令、
-  降级接口和转储接口。
-- `docs/ssa.md`：SSA-lite 设计、当前显式 SSA dump、phi 构造边界以及
-  后续 SSA 优化入口。
-- `docs/ir-design.md`：IR 模型、类型规则、聚合初始化、MIR 形态
-  及后端边界。
-- `docs/ir-migration.md`：已完成的迁移状态及下一步 O1 优化工作。
-- `docs/ir-text-format.md`：稳定的 HIR/MIR 转储格式及产物布局。
-
-基线检查：
-
-```sh
-scripts/docker-test.sh
-```
-
-可直接生成 IR 产物：
-
-```sh
-compiler testcase.sy --emit-hir -o testcase.hir
-compiler testcase.sy --emit-mir -o testcase.mir
-compiler testcase.sy --emit-ssa -o testcase.ssa
-compiler testcase.sy --emit-lir -o testcase.lir
-compiler testcase.sy --emit-mir-asm -o testcase.s
-```
-
-每个 IR 实现里程碑的验收标准仍然是：
+StarLight 目前已有可工作的 AST、typed HIR、CFG MIR、SSA、LIR 和
+RV64GC 后端。默认 `-S` 汇编路径是：
 
 ```text
-temp_result/docker-functional-all/summary.tsv:
-SUMMARY passed=100 failed=0 skipped=0
+source
+  -> AST
+  -> typed HIR
+  -> CFG MIR
+  -> optional MIR O1 passes
+  -> direct LIR and optional SSA-LIR candidates
+  -> per-function LIR selection
+  -> RV64GC assembly
 ```
 
-## 当前阶段工程任务
+`--emit-mir-asm` 只用于 A/B 调试。旧的 AST 直出 RV64GC 汇编后端已经删除。
 
-当前阶段是在已有 `-O1` 优化流水线上补齐 correctness、benchmark
-可信度和低风险性能优化：
+## 阅读入口
 
-```text
-build_mir -> run_o1_passes -> lower_mir_to_lir -> LirRiscvCodegen
-```
+- `docs/compiler-architecture.md`：当前端到端架构、数据流、关键数据结构、
+  后端瓶颈和优化插入点。
+- `docs/frontend-ast.md`：解析器 AST 边界、纯语法职责和 AST 到 HIR 的
+  降级契约。
+- `docs/typed-hir.md`：类型化 HIR 的语义职责、数据结构、构建器接口和
+  转储格式。
+- `docs/cfg-mir.md`：CFG MIR 的局部变量、基本块、位置、操作数、右值、
+  语句、终结指令、pass 接口和降级规则。
+- `docs/ssa.md`：scalar SSA 构造、SSA cleanup、SSA-to-LIR 和选择边界。
+- `docs/lir.md`：默认后端 IR、frame object/vreg 边界、LIR cleanup 和
+  register allocation 边界。
+- `docs/ir-design.md`：跨层 IR 职责划分。
+- `docs/ir-migration.md`：已完成的迁移状态和当前验证关卡。
+- `docs/ir-text-format.md`：HIR/MIR/SSA/LIR 文本产物和快照策略。
 
-已落地的 MIR 遍包括：
+## 当前验证基线
 
-- 简化空基本块和冗余跳转；
-- 对安全的整型右值进行常量折叠；
-- 简化代数恒等式、冗余 bool normalize、copy 链和重复纯表达式；
-- 识别比赛 radix sort 中纯标量 `getNumPos(num, pos)` 热点函数，并在
-  MIR call terminator 处改写为带 `pos >= 8` / `pos < 0` guard 的整型
-  digit extraction，避免内联后保留 `pos` 次 `/16` 循环；
-- 对完全相同的局部内存 place 做单 basic block 内 load-store forwarding；
-- 将简单 `if cond { x = 1 } else { x = 0 }` join 分支化为 bool 值赋值；
-- 在有唯一 preheader 的 natural loop 中，保守提升 loop-invariant temp 表达式；
-- 从 `main` 出发删除不可达用户函数，避免已内联或已特化的小函数继续进入
-  LIR/assembly；
-- 删除不可达基本块；
-- 删除无副作用的死临时赋值。
-
-后端已经加入 v1 LIR 线性扫描寄存器分配：没有内存身份的 vreg 可以进入
-`s*`/`fs*` callee-saved register，数组、全局和 address-taken local 会在
-LIR lowering 时变成 frame object 并保留内存身份。当前 liveness 是 CFG
-live-in/live-out，不再是简单文本区间，因此能正确处理 loop backedge。
-
-本阶段后端补齐了三类低风险问题：
-
-- RISC-V `andi` 只支持 12-bit signed immediate。power-of-two signed
-  div/rem 的大 mask 必须用 `li + and`，否则 `crypto-*` 这类样例会链接失败。
-- 常见 `Place::Index` 地址计算不再用 `sp` push/pop 保存 base，简单 index
-  走 scratch register；2 的幂 byte stride 使用 `slli`。
-- store-through-address 发射不再用 `sp` 临时保存待写整数值，改用 scratch
-  register；浮点 store 直接保留 `ft0`。
-- 发射后做极小 peephole：删 `mv x, x`、`addi x, x, 0` 和跳到紧邻下一 label
-  的 `j`，以及相邻反向 `mv`/`fsgnj.s` move。
-
-参考 `~/goat_compiler_2025` 时，只迁移了当前 IR/后端可以安全表达的子集：
-
-- RV `InstCombine` 中的 `li + addw/subw -> addiw`；
-- RV `StrengthReduct` 中的简单常量乘法：`0`、`1`、`-1`、2 的幂、两个 bit
-  相加的正整数；
-- RV late peephole 中的 useless move 和 fallthrough jump cleanup。
-- 当前 StarLight 还额外补了 MIR 内部整型 `bitand/shl/shr`，供 digit
-  extraction 和后续 strength reduction 复用；它们不是 SysY 前端公开语法。
-
-goat 的 `Mem2Reg`、全局 `GVN`、完整 `Alias`、`LICM`、`SCEV` 依赖 SSA、
-别名分析和循环规范形态，不能直接搬到当前 MIR。当前 StarLight 已经补上
-`--emit-ssa -O1` 的标量 SSA cleanup，以及 MIR 单块 exact-alias DSE；
-后续再逐步复刻更完整的 pass。
-
-后续后端仍应继续拆分为更独立的 LIR 流水线：
-
-```text
-MIR optimized
-  -> Frame object discovery
-  -> Instruction selection to LIR
-  -> LIR cleanup
-  -> Liveness / live interval construction
-  -> Linear scan register allocation
-  -> Spill rewrite
-  -> Frame layout finalization
-  -> Prologue / epilogue insertion
-  -> Assembly emission
-```
-
-短期优化优先继续做通用 memory/address cleanup、scalar promotion、
-简单 LICM 和 induction-variable strength reduction。不要直接跳到 SSA、
-图染色寄存器分配、MemorySSA 或广泛的别名分析。
-
-## Benchmark 判定
-
-`scripts/docker-test.sh bench` 的分数只统计双方都正确的 `PASS` case。
-Runner 会把 SysY `main` 返回值追加到 `actual.out`，所以普通非 0 返回值
-不是 runtime failure，而是 expected-output 的一部分。如果 GCC baseline
-自身输出不符合 expected，则该样例保留 `.s`、`actual.out`、`diff.txt`
-和 timing artifacts，但不进入平均分。这样可以避免把 `03_sort1` 这类
-baseline 不可信样例误算成 StarLight 性能分。若 GCC 和 StarLight 同时
-失败，`status` 会保留组合原因，例如
-`GCC_RUNTIME_FAIL+STARLIGHT_TIMEOUT+GCC_OUTPUT_FAIL`。
-
-正式测速前要先确认没有旧 Docker/QEMU 进程抢 CPU。推荐命令：
+宽口径 correctness gate：
 
 ```sh
-RUNS=5 BENCH_ITERATIONS=3 BENCH_WARMUP_RUNS=1 BENCH_TIME_MODE=median \
-  SCORE_PRECISION=12 STARLIGHT_DOCKER_BUILD=0 \
-  scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-stage-riscv1
+cargo test --locked --offline
+STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh functional Test_Cases/functional temp_result/docker-functional-impl
+STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh functional Test_Cases/h_functional temp_result/docker-hfunctional-impl
 ```
 
-测速之后先用现有 artifact 做热点排序，不要靠肉眼翻完整汇编：
+RISCV-1 性能/正确性 gate：
 
 ```sh
-scripts/bench-hotspots.sh temp_result/docker-bench-stage-riscv1/summary.tsv
-scripts/bench-hotspots.sh --limit 30 temp_result/docker-bench-vs-gcc/*/summary.tsv
+STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-vs-gcc/riscv-1
 ```
 
-这个报告只读取 `summary.tsv`、GCC 汇编和 StarLight 汇编，不会重新编译或
-运行 QEMU。默认只统计 `PASS` case，按分数从低到高排序，并补充：
+2026-05-15 本地记录的状态：
 
-- `slowdown`：`starlight_sec / gcc_sec`；
-- `asm_line_ratio` / `instr_ratio`：StarLight 相对 GCC 的汇编膨胀；
-- StarLight 汇编中的 load/store、frame reference、`sp` 调整、div/rem、
-  call、branch、move、`li`/`la` 计数。
+- `functional`：`passed=100 failed=0 skipped=0`。
+- `h_functional`：`passed=40 failed=0 skipped=0`。
+- `RISCV-1`：`pass=57 fail=0 skip=2`，本地 QEMU 平均分约 `77.26-77.30`。
 
-下一阶段每做一个优化 pass，都应该先固定一组 benchmark artifact，跑
-`bench-hotspots.sh` 找最差样例，再对这些样例检查 MIR/LIR/assembly。
-只有当 `PASS` case 的低分热点、汇编膨胀和指令混合同时改善，才认为优化
-真正闭环。
+QEMU timing 是迭代信号，不是最终硬件分数。提交优化前看 pass/fail，
+再看相同机器、相同 profile 下的热点变化。
 
-日常迭代不要每次跑全量 benchmark。高分且汇编体积正常的样例只需要在
-release gate 或大范围 correctness 变更后再跑。按修改类型选择小集合：
+## 已完成但要守住的边界
+
+- AST 后端和 `STARLIGHT_BACKEND=ast` 已删除，不要恢复。
+- 默认后端是 LIR；MIR emitter 只服务 `--emit-mir-asm`。
+- `-O1` 已接入 MIR O1、SSA cleanup、SSA-to-LIR 候选、LIR cleanup 和
+  后端 peephole。
+- SSA-LIR phi copy 只能按 SSA value identity 合并，不能按 MIR source local
+  合并。
+- Benchmark 默认 oracle 是 `BENCH_OUTPUT_ORACLE=auto`：StarLight 匹配
+  expected 时用 expected，否则用 GCC 输出做差分。严格 expected 模式必须
+  显式设置 `BENCH_OUTPUT_ORACLE=expected`。
+
+## 下一步任务
+
+每个任务应独立提交。除纯文档提交外，代码改动至少跑 `cargo test` 和对应
+热点子集；影响后端或 IR 选择的提交必须重新跑 functional/h_functional。
+
+### P0 Correctness And Regression
+
+目标：任何性能 pass 都不能重新引入 `STARLIGHT_OUTPUT_FAIL`。
+
+- 为 SSA-to-LIR phi copy 增加回归样例，覆盖同一个 MIR source local 在不同
+  SSA definition 下经过 loop/call 后回写的形态。
+- 保持 `fft0/fft1/fft2` 在 RISCV-1 下为 `PASS`；如果失败，先查
+  `src/lir/lower_ssa.rs` 的 phi copy、initial-zero 和 call destination
+  降级，不把它当作普通性能问题。
+- 给 benchmark oracle 的 `auto/expected/gcc` 行为补脚本级小测试或最小
+  文档化 fixture，避免后续把 stale `.out` 再误判为 StarLight 错误。
+
+验收：
 
 ```sh
-scripts/docker-hotspot-suite.sh smoke temp_result/docker-hotspots-smoke
-scripts/docker-hotspot-suite.sh code-size temp_result/docker-hotspots-code-size
-scripts/docker-hotspot-suite.sh arith temp_result/docker-hotspots-arith
+cargo test --locked --offline
+STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh functional Test_Cases/functional temp_result/docker-functional-impl
+STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh functional Test_Cases/h_functional temp_result/docker-hfunctional-impl
+BENCH_CASES="fft0 fft1 fft2" STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-fft
+```
+
+### P1 Loop And Address Strength Reduction
+
+目标：降低 `01_mm*`、`matmul*`、`transpose*`、Game of Life 的重复
+`slli/add/mv` 和 frame traffic。
+
+- 扩展 `LoopAddressStrengthReduce` 的适用范围，但仍要求唯一 preheader、
+  可证明回边和可证明 IV 更新位置；不要为了覆盖 case 破坏 CFG 安全条件。
+- 增加行基址加列指针递推：把 `base[i * C + j]` 的内层循环降为
+  `row_base + j` 或列指针自增。
+- 在 LIR 层保留可复用的邻接行指针，为 `gameoflife-oscillator` 和
+  `gameoflife-p61glidergun` 的 8 邻域访问减少重复地址构造。
+- 为每个新规则记录触发计数或在 dump 中可观察的形态，避免 silent no-op。
+
+代表用例：
+
+```sh
 scripts/docker-hotspot-suite.sh loop-address temp_result/docker-hotspots-loop-address
+BENCH_CASES="01_mm1 01_mm2 01_mm3 transpose2 matmul2 gameoflife-oscillator gameoflife-p61glidergun" \
+  STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-loop-address
 ```
 
-底层 runner 也支持手动选择：
+验收：相关 case 的 StarLight assembly 中 `slli/add/mv` 和 frame reference
+下降，且 score 不因额外 phi/copy 明显倒退。
+
+### P2 Branch And Compare Lowering
+
+目标：降低 `if-combine2/3` 的 `li`、`mv`、`slt` 和空跳转链。
+
+- 扩展 LIR compare-branch fusion，使比较结果经过纯 copy/mv 链仍可直接融合。
+- 对 `branch (cmp x, const)` 生成直接分支序列；零比较继续走 `beqz/bnez`
+  或 `bltz/bgez` 等短路径。
+- 在 MIR 层只做可证明等价的 CFG/branch canonicalization，不做数组批量赋值
+  或语义更激进的 case 特化。
+
+代表用例：
 
 ```sh
-BENCH_CASES="crypto-1 crypto-2 crypto-3 h-1-03" \
-  RUNS=5 BENCH_ITERATIONS=3 STARLIGHT_DOCKER_BUILD=0 \
-  scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-selected
-
-FUNCTIONAL_CASES="00_main 03_arr_defn2 28_while_test3 87_many_params" \
-  STARLIGHT_DOCKER_BUILD=0 \
-  scripts/docker-test.sh functional Test_Cases/functional temp_result/docker-functional-selected
+BENCH_CASES="if-combine1 if-combine2 if-combine3" \
+  STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-if-combine
 ```
+
+验收：`if-combine3` 的 `mv`、`li`、比较指令数下降，functional/h_functional
+保持 0 fail。
+
+### P3 Crypto Idioms
+
+目标：提升 `crypto-1/2/3`，但不引入有符号溢出或 `%` 语义错误。
+
+- 先内联小型纯 bit helper：`_and`、`_xor`、`_or`、`_not`、小 `rotl*`
+  包装函数。必须保持预算，禁止递归和大数组函数误内联。
+- rotate idiom 只能在语义已证明时启用。`x * 2^k + x % 2^k` 不是无条件
+  32-bit rotate-left，因为 SysY 整数是有符号语义，`%` 和溢出都需要证明。
+- 在 MIR/SSA 中补 non-negative 或 bit-width facts 后，再考虑把 rotate
+  发成 `shl/shr/or`。
+
+代表用例：
+
+```sh
+scripts/docker-hotspot-suite.sh arith temp_result/docker-hotspots-arith
+BENCH_CASES="crypto-1 crypto-2 crypto-3" \
+  STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-crypto
+```
+
+验收：`call`、`div/rem`、`mv` 指令数下降；输出仍与 oracle 一致。
+
+### P4 SSA/LIR Selector And Diagnostics
+
+目标：让 SSA-LIR 的收益和风险可观测。
+
+- 输出或记录每个函数的直接 LIR cost、SSA-LIR cost、phi copy count、
+  loop phi copy count 和最终选择。
+- 对 selector 增加小测试：高 phi pressure 的循环应回退直接 LIR；简单
+  scalar-heavy 函数应选择 SSA-LIR。
+- 继续保持 source-local coalescing 禁止规则，除非有更强的 SSA 等价证明。
+
+验收：调试信息能解释每个低分 case 为什么走或不走 SSA-LIR；`fft*` 和
+loop-heavy case 不出现 correctness 回归。
+
+### P5 Floating-Point Oracle Notes
+
+目标：不要把 expected/GCC 的浮点一 ulp 差异误判成编译器错误。
+
+- `h-10-02/03` 一类 case 需要区分 expected 与 GCC 的差异；GCC 可能发出
+  fused floating instruction，产生一 ulp 差别。
+- benchmark 文档和 runner 行为必须继续说明 `BENCH_OUTPUT_ORACLE=auto`
+  的优先级。
+
+验收：strict expected、auto 和 gcc 三种模式的行为都可解释，文档与脚本
+一致。
+
+## 验证节奏
+
+窄改动：
+
+```sh
+cargo test --locked --offline
+STARLIGHT_DOCKER_BUILD=0 scripts/docker-hotspot-suite.sh smoke temp_result/docker-hotspots-smoke
+```
+
+IR/后端改动：
+
+```sh
+cargo test --locked --offline
+STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh functional Test_Cases/functional temp_result/docker-functional-impl
+STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh functional Test_Cases/h_functional temp_result/docker-hfunctional-impl
+```
+
+性能提交：
+
+```sh
+scripts/bench-hotspots.sh --limit 30 temp_result/docker-bench-vs-gcc/riscv-1/summary.tsv
+STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-vs-gcc/riscv-1
+```
+
+接受标准：
+
+- functional/h_functional 全 PASS；
+- RISCV-1 不再出现 `STARLIGHT_OUTPUT_FAIL`；
+- 至少一个低分代表簇有可解释的 assembly 指标改善；
+- 文档同步到对应 pass 的边界、验证命令和已知风险。
