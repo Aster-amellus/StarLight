@@ -107,7 +107,7 @@ STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_re
 - `Test_Cases/functional`：`passed=100 failed=0 skipped=0`。
 - `Test_Cases/h_functional`：`passed=40 failed=0 skipped=0`。
 - `Test_Cases/RISCV-1`：`pass=57 fail=0 skip=2`，本地 QEMU 平均分约
-  `77.5-77.8`，具体分数会随 timing 抖动变化。
+  `77.9`，具体分数会随 timing 抖动变化。
 
 ## 2026-05-16 优化改进
 
@@ -127,6 +127,10 @@ STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_re
    再加载 value，消除 `mv t2,t0 / mv t0,t2` preserve/restore。
 7. **Assign-to-Index 优化**：对 int/pointer 类型的 Assign 到 Index/Global/Deref
    place，当 rvalue 是 simple Use(vreg) 时，先计算地址再加载值。
+8. **emit_place_addr_to 重构**：支持写入指定寄存器（如 t3），对 leaf place
+   直接写入目标寄存器，消除 `mv t3, t0`。
+9. **use-density spill heuristic**：寄存器分配 spill 选择考虑 use density，
+   避免 spill 循环内高频使用的变量。
 
 ## 后续方向
 
