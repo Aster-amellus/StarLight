@@ -702,7 +702,10 @@ fn local_rvalue_is_loop_invariant(
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
 ) -> bool {
-    // Find the single definition of this local in the function
+    // Only allow a single definition; find it within the loop blocks only
+    if def_counts.get(&local).copied().unwrap_or(0) != 1 {
+        return false;
+    }
     for (_, block) in function.blocks.iter() {
         for statement in &block.statements {
             if let Statement::Assign { place: Place::Local(dst), rvalue } = statement {
