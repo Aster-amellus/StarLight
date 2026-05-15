@@ -25,16 +25,17 @@ The implementation focuses on a correct, reviewable baseline:
 Current backend coverage:
 
 - default `-S`: typed HIR to CFG MIR to LIR to RV64GC backend;
-- `--emit-ssa`: scalar SSA dump after MIR construction for architecture work;
-- `--emit-lir`: backend LIR dump after MIR lowering and optional O1 passes;
+- `-S -O1`: MIR O1 plus per-function selection between direct LIR and
+  SSA-to-LIR candidates before RV64GC emission;
+- `--emit-ssa`: scalar SSA dump after MIR construction and optional O1 passes;
+- `--emit-lir`: backend LIR dump from the same path used by default assembly;
 - `--emit-mir-asm`: explicit MIR-to-RV64GC assembly output for debugging;
 - supported: integer and float globals, local variables, constants, arrays,
   functions, calls, control flow, short-circuit logic, `starttime`/`stoptime`
   lowering, SysY runtime I/O calls, and RV64GC assembly accepted by
   `riscv64-linux-gnu-gcc`;
-- not yet supported: SIMD/RVV, SSA-driven optimization in the default backend,
-  MemorySSA, global graph-coloring register allocation, and advanced loop
-  optimizations.
+- not yet supported: SIMD/RVV, MemorySSA, global graph-coloring register
+  allocation, and advanced loop optimizations.
 
 Docker validation is the primary path. It fixes the build and runtime
 environment to Rust 1.85, RV64GC GCC/sysroot, and `qemu-riscv64` inside the
@@ -89,7 +90,9 @@ STARLIGHT_SKIP_NEO=1 scripts/docker-test.sh
 The functional runner writes real comparison artifacts under
 `temp_result/docker-functional-all/`: each case directory contains generated
 HIR (`*.hir`), generated MIR (`*.mir`), generated assembly (`*.s`), linked ELF,
-`expected.out`, `actual.out`, `diff.txt`, and runtime logs.
+`expected.out`, `actual.out`, `diff.txt`, and runtime logs. SSA/LIR dumps are
+available through `--emit-ssa` and `--emit-lir`, but the functional runner does
+not save them automatically.
 
 Inside Docker, the RISC-V toolchain is fixed to:
 
@@ -153,6 +156,7 @@ Architecture reading path:
 - `docs/typed-hir.md`
 - `docs/cfg-mir.md`
 - `docs/ssa.md`
+- `docs/lir.md`
 - `docs/ir-design.md`
 - `docs/ir-migration.md`
 - `docs/ir-text-format.md`

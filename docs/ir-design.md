@@ -3,7 +3,7 @@
 StarLight 现在使用显式的 IR 流水线进行默认汇编生成：
 
 ```text
-AST -> typed HIR -> CFG MIR -> RISC-V lowering
+AST -> typed HIR -> CFG MIR -> LIR -> RISC-V lowering
 ```
 
 这种划分的目的是首先保证正确性：名称解析、类型检查、
@@ -62,13 +62,13 @@ ScalarType = I32 | F32
 使用统一的常量表示：
 
 ```text
-ConstValue = Int(i32) | Float(f32)
+ConstValue = I32(i32) | F32(u32)
 ```
 
 规则：
 
 - 整型常量具体化时截断为 `i32`；
-- 浮点常量具体化为 IEEE-754 单精度 `f32`；
+- 浮点常量具体化为 IEEE-754 单精度位模式；
 - 十六进制浮点字面量在 HIR 构建之前解析；
 - 隐式转换在 HIR 类型检查后表示为显式转换。
 
@@ -145,14 +145,16 @@ HIR 构建器必须拒绝或诊断：
 HIR 现在已是默认汇编路径的一部分：
 
 ```text
-parse -> AST -> typed HIR -> CFG MIR -> RISC-V backend
+parse -> AST -> typed HIR -> CFG MIR -> LIR -> RISC-V backend
 ```
 
-CLI 可生成 HIR 和 MIR 旁路产物：
+CLI 可生成 HIR、MIR、SSA 和 LIR 旁路产物：
 
 ```sh
 compiler testcase.sy --emit-hir -o testcase.hir
 compiler testcase.sy --emit-mir -o testcase.mir
+compiler testcase.sy --emit-ssa -o testcase.ssa
+compiler testcase.sy --emit-lir -o testcase.lir
 compiler testcase.sy --emit-mir-asm -o testcase.s
 ```
 
@@ -237,15 +239,17 @@ Rvalue = Use(Operand) | Unary | Binary | Cast | AddressOf(Place) | Load(Place)
 显式的基本块边。函数调用是 MIR 终结指令，以便参数求值
 和返回目标对后续遍历可见。
 
-完整的首个 CFG MIR 设计契约见 `docs/cfg-mir.md`。该文档定义了
-预期的模块布局、ID、局部变量、位置、操作数、右值、语句、
-终结指令、构建器接口、转储接口和降级规则。
+完整的 CFG MIR 设计契约见 `docs/cfg-mir.md`。该文档定义了
+当前模块布局、ID、局部变量、位置、操作数、右值、语句、
+终结指令、构建器接口、pass 接口、转储接口和降级规则。
 
-## 后端边界
+## LIR 和后端边界
 
-RISC-V 降级消费 MIR，而非 HIR 或 AST。
+默认 RISC-V 降级消费 LIR，而非 HIR 或 AST。MIR 是目标无关 CFG 和
+优化边界；LIR 是默认后端 IR，负责把可寄存器分配的 scalar vreg 与仍需
+内存身份的 frame object 分开。`--emit-mir-asm` 保留为调试后端入口。
 
-RISC-V 后端拥有：
+LIR/RISC-V 后端拥有：
 
 - 将 MIR 类型映射到整型或浮点寄存器类；
 - RV64GC hard-float ABI 参数和返回值分配；
@@ -262,8 +266,8 @@ RISC-V 后端拥有：
 - 聚合初始化形状处理；
 - 超出目标具体化范围的常量折叠。
 
-旧的 AST 直出汇编发射器已删除。新的后端工作应面向 MIR
-或后续的目标特定窥孔发射。
+旧的 AST 直出汇编发射器已删除。新的后端工作应面向 MIR pass、SSA/LIR
+边界或目标特定的 LIR/RISC-V 发射，而不是恢复 AST 后端。
 
 ## 模块布局
 
@@ -272,6 +276,8 @@ RISC-V 后端拥有：
 ```text
 src/hir/lib.rs
 src/mir/lib.rs
+src/ssa/lib.rs
+src/lir/lib.rs
 src/codegen/riscv/lib.rs
 ```
 

@@ -8,10 +8,12 @@
 
 ```text
 parse -> AST -> typed HIR check/dump
-parse -> AST -> typed HIR -> CFG MIR -> RISC-V backend
+parse -> AST -> typed HIR -> CFG MIR -> LIR -> RISC-V backend
 ```
 
-旧的 AST 直出汇编后端已删除，因此 `compile_to_asm` 通过 HIR 和 MIR 降级。
+旧的 AST 直出汇编后端已删除，因此 `compile_to_asm` 通过 HIR、MIR
+和 LIR 降级。`-O1` 会在 MIR 后运行优化，并按函数在直接 LIR 与
+SSA-to-LIR 之间选择更便宜的候选。
 
 ## 模块布局
 
@@ -61,13 +63,15 @@ pub fn compile_to_hir_dump(source: &str) -> Result<String, CompileError>;
 类型化 HIR 不拥有：
 
 - CFG 构建；
+- CFG 优化；
+- SSA 构造和 phi copy 降级；
 - 寄存器分配；
 - 栈布局；
 - ABI 寄存器分配；
 - 指令选择；
 - 目标特定窥孔优化。
 
-这些后续职责属于 MIR 和 RISC-V 后端。
+这些后续职责属于 MIR、SSA/LIR 和 RISC-V 后端。
 
 ## AST 到 HIR 降级
 

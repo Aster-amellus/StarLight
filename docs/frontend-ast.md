@@ -8,10 +8,12 @@
 ```text
 source -> lexer tokens -> parser AST
 AST -> typed HIR builder/dump
-AST -> typed HIR -> CFG MIR -> RV64GC backend
+AST -> typed HIR -> CFG MIR -> LIR -> RV64GC backend
 ```
 
 AST 是解析器/语义分析边界。默认汇编路径不再直接从 AST 降级。
+`-O1` 会在 MIR 之后运行优化，并可能按函数选择 SSA-to-LIR 路径；
+这不改变 AST 的纯语法职责。
 
 ## 模块布局
 

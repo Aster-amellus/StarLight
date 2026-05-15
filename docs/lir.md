@@ -8,12 +8,23 @@ and late cleanup.
 ## Pipeline Position
 
 ```text
-HIR -> MIR -> MIR O1 passes -> LIR -> LIR cleanup/regalloc -> RISC-V assembly
+HIR -> MIR -> optional MIR O1 passes -> LIR candidates -> LIR cleanup/regalloc -> RISC-V assembly
 ```
 
 The default `compile_to_asm` path now emits assembly from LIR. The old MIR
 emitter is still kept behind `--emit-mir-asm` for debugging and differential
 inspection, but it is no longer the production `-S` path.
+
+Without `-O1`, `build_lir` lowers MIR directly through `src/lir/lower.rs`.
+With `-O1`, it builds two candidates:
+
+- direct MIR-to-LIR after MIR O1 passes;
+- SSA-to-LIR after the same MIR O1 passes plus scalar SSA cleanup.
+
+Both candidates run LIR cleanup. The final `LirProgram` is selected per
+function by `estimate_ssa_lir_profitability(...).should_lower_via_ssa_with_lir_cost(...)`,
+so direct LIR remains the fallback when phi copies or LIR cost make SSA-LIR
+unprofitable.
 
 ## Data Model
 
@@ -29,8 +40,10 @@ inspection, but it is no longer the production `-S` path.
 - `LirOperand`, `LirRvalue`, `LirStatement`, and `LirTerminator` mirror MIR
   control/value structure while using LIR places.
 
-This is intentionally not SSA yet. A `VReg` is a machine-value storage candidate,
-not a single-assignment value.
+Direct MIR-to-LIR `VReg`s are mutable machine-value storage candidates. SSA-LIR
+`VReg`s come from explicit SSA values and phi lowering, but LIR itself is still
+the machine-shaped IR consumed by register allocation, not the source-of-truth
+semantic IR.
 
 ## Lowering Rules
 
@@ -47,10 +60,24 @@ Address-taken analysis is conservative and only promotes locals when every use i
 still value-like. This matches the current RISC-V register allocator's safety
 boundary.
 
+`src/lir/lower_ssa.rs` lowers `SsaProgram` back to LIR:
+
+- non-promotable MIR locals still become frame objects;
+- SSA values become vregs;
+- phi nodes become edge copies, with critical edges split as needed;
+- initial zero values are materialized at entry when SysY local initialization
+  requires them;
+- phi copies are treated as already coalesced only when the incoming SSA value
+  is exactly the destination SSA value.
+
+The last rule is deliberate: values that originated from the same MIR source
+local may still represent different reaching definitions. Coalescing them by
+source local can miscompile loops and call destinations.
+
 ## LIR Cleanup
 
 Optimized builds now run a small LIR cleanup pass after MIR-to-LIR lowering and
-before register allocation:
+after SSA-to-LIR lowering, before register allocation:
 
 - block-local vreg copy propagation;
 - removal of vreg assignments that become unused and whose rvalue has no memory

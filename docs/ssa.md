@@ -1,16 +1,18 @@
 # SSA-lite Design
 
-SSA-lite is the scalar optimization layer being built between MIR and LIR. It
-does not replace MIR as the source-of-truth IR yet. The current implementation
-has two pieces:
+SSA-lite is the scalar optimization layer between MIR and LIR. It does not
+replace MIR as the source-of-truth IR, but it is now part of the optimized
+codegen candidate set. The current implementation has three pieces:
 
 - MIR analysis plus `SsaLitePlan`, used by LIR lowering for scalar promotion;
 - an explicit scalar SSA dump path, built from MIR with phi placement and
-  dominator-tree rename.
+  dominator-tree rename;
+- SSA-to-LIR lowering, used by `build_lir(..., -O1)` when the per-function
+  profitability and LIR cost model select it.
 
-The default `-S` backend still lowers MIR to LIR directly. SSA exists now as a
-reviewable architecture boundary for the next optimization passes, not as a
-production codegen input.
+The default `-S` backend still has a direct MIR-to-LIR fallback. With `-O1`,
+StarLight builds both direct LIR and SSA-LIR candidates, runs LIR cleanup on
+both, then selects the cheaper candidate per function.
 
 ## Scope
 
@@ -81,8 +83,7 @@ locals. This matches the current goat `Mem2Reg` fallback behavior and keeps
 functional tests deterministic.
 
 Optimized SSA dumps are available with `--emit-ssa -O1`. This path first runs
-the normal MIR O1 pipeline, then builds SSA and applies scalar SSA cleanup. It is
-still an architecture/inspection path, not the production `-S` lowering input.
+the normal MIR O1 pipeline, then builds SSA and applies scalar SSA cleanup.
 
 ## First Optimization Passes
 
@@ -93,9 +94,23 @@ The implemented SSA cleanup pass performs:
 - sparse constant propagation for integer/floating constants;
 - block-local GVN for pure unary/binary/cast expressions.
 
-The explicit out-of-SSA lowering is still the next production-codegen step. It
-should insert parallel copies on predecessor edges and split critical edges
-before feeding LIR.
+## SSA To LIR
+
+`src/lir/lower_ssa.rs` lowers optimized SSA back to LIR:
+
+- promotable SSA values become LIR vregs;
+- arrays, globals, address-taken locals and memory effects remain as places;
+- phi nodes become edge copies, with edge splitting when needed;
+- SysY initial-zero values are materialized at function entry;
+- phi copy coalescing is only allowed for identical SSA value IDs.
+
+Do not coalesce by MIR source local alone. A source local can have multiple SSA
+definitions in different control-flow regions, and treating them as identical
+can reuse the wrong call result or loop-carried value.
+
+The selector is intentionally conservative. SSA-LIR is rejected when loop phi
+copy pressure or estimated edge-copy cost is high, unless the final LIR cost is
+clearly lower than the direct path.
 
 Do not add full MemorySSA, LICM, SCEV, or graph-coloring register allocation to
 the SSA dump path itself; those belong in the MIR/LIR production pipeline.

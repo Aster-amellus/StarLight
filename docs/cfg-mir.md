@@ -3,11 +3,15 @@
 CFG MIR 是 StarLight 的第一个显式控制流图 IR。它可以被构建并转储以供检查，
 默认的 `-S` 汇编路径在 RV64GC 代码生成之前通过 MIR 降级。
 
-预期的流水线是：
+当前流水线是：
 
 ```text
-source -> AST -> typed HIR -> CFG MIR -> RISC-V lowering
+source -> AST -> typed HIR -> CFG MIR -> LIR -> RISC-V lowering
 ```
+
+`-O1` 会在 MIR 后运行目标无关优化；随后默认后端构造直接 LIR 与
+SSA-to-LIR 候选，并按函数选择更便宜的 LIR。`--emit-mir-asm` 仍可直接
+从 MIR 发射汇编，用于差分调试。
 
 ## 目标
 
@@ -49,8 +53,10 @@ src/
   lib.rs
   mir/
     lib.rs
+    analysis/lib.rs
     builder.rs
     dump.rs
+    passes/lib.rs
     tree.rs
 ```
 
@@ -103,7 +109,8 @@ pub struct MirProgram {
 
 pub struct MirGlobal {
     pub symbol: SymbolId,
-    pub ty: MirObjectType,
+    pub ty: MirType,
+    pub object: Option<MirObjectType>,
     pub init: GlobalInit,
 }
 
@@ -193,11 +200,13 @@ pub enum Rvalue {
     Unary {
         op: MirUnaryOp,
         arg: Operand,
+        ty: ScalarType,
     },
     Binary {
         op: MirBinaryOp,
         lhs: Operand,
         rhs: Operand,
+        ty: ScalarType,
     },
     Cast {
         arg: Operand,
@@ -275,7 +284,7 @@ MIR 降级必须在使用 `SwitchBool` 之前创建与零比较的操作数。
 
 ## Builder 接口
 
-降级 API 应是显式的：
+降级 API 是显式的：
 
 ```rust
 pub struct MirBuilder;
@@ -285,9 +294,7 @@ impl MirBuilder {
     pub fn build(self, hir: &HirProgram) -> Result<MirProgram, CompileError>;
 }
 
-pub trait LowerHirToMir {
-    fn lower_to_mir(&self) -> Result<MirProgram, CompileError>;
-}
+pub fn build_mir(hir: &HirProgram) -> Result<MirProgram, CompileError>;
 ```
 
 转储应是独立的接口：
@@ -300,18 +307,19 @@ pub trait MirDump {
 pub fn dump_mir(program: &MirProgram) -> String;
 ```
 
-简单的 MIR 遍可共享后续的 trait：
+MIR pass 基础设施已经存在于 `src/mir/passes/`：
 
 ```rust
 pub trait MirPass {
     fn name(&self) -> &'static str;
     fn run(&mut self, program: &mut MirProgram) -> Result<(), CompileError>;
 }
+
+pub fn run_o1_passes(program: &mut MirProgram) -> Result<(), CompileError>;
 ```
 
-在至少有一个真正的 MIR 遍之前，不要添加遍基础设施。首个遍模块
-应与构建器和转储模块并列，例如 `src/mir/passes.rs`，
-并将目标无关清理与 RISC-V 窥孔发射分离。
+`run_o1_passes` 只应包含目标无关或明确 MIR 级的优化。RISC-V 指令选择、
+寄存器分配、frame layout 和后端 peephole 仍属于 LIR/RISC-V 后端。
 
 ## 降级规则
 
@@ -352,10 +360,11 @@ zero_init place, element_count
 
 全局初始器字值在函数 MIR 之外，由后端作为全局数据发射。
 
-## 后端边界
+## LIR/后端边界
 
-RISC-V 后端在此阶段之后消费 MIR。它应能在不查阅 AST 的情况下
-回答所有目标特定问题：
+默认 RISC-V 后端在此阶段之后消费 LIR，而不是直接消费 MIR。MIR 应能在
+不查阅 AST 的情况下回答所有目标无关问题，LIR 再把标量 vreg、frame
+object、call、branch 和 machine-shaped place 显式化：
 
 - 哪些局部变量需要栈存储；
 - 哪些值是整型或浮点型；
@@ -364,16 +373,18 @@ RISC-V 后端在此阶段之后消费 MIR。它应能在不查阅 AST 的情况�
 - 哪些块标签是分支目标；
 - 哪些全局变量需要数据发射。
 
-后端仍可查阅符号名称用于标签和外部运行时调用，
+LIR/RISC-V 后端仍可查阅符号名称用于标签和外部运行时调用，
 但不得重做语义检查。
 
 ## 当前验收标准
 
-当前 MIR 实现包括数据结构、HIR 降级、转储和默认 RISC-V 降级。验收条件：
+当前 MIR 实现包括数据结构、HIR 降级、转储、MIR O1 pass 入口以及
+默认 LIR 降级。验收条件：
 
 - MIR 可为每个 `Test_Cases/functional/*.sy` 构建；
 - 选定的 MIR 快照覆盖标量表达式、数组、调用、循环和短路逻辑；
 - `compiler testcase.sy --emit-mir -o testcase.mir` 写入确定性文本；
-- `compiler testcase.sy -S -o testcase.s` 写入 MIR 后端汇编；
+- `compiler testcase.sy -S -o testcase.s` 写入 LIR 后端汇编；
+- `compiler testcase.sy --emit-mir-asm -o testcase.s` 写入 MIR 调试后端汇编；
 - `scripts/docker-test.sh functional Test_Cases/functional
   temp_result/docker-functional-all` 仍报告已确立的通过功能汇总。

@@ -10,14 +10,14 @@ IR 转储是调试和回归测试产物。它们应足够稳定以便进行基�
 ```text
 temp_result/docker-functional-all/<case>/<case>.hir
 temp_result/docker-functional-all/<case>/<case>.mir
-temp_result/docker-functional-all/<case>/<case>.ssa
 temp_result/docker-functional-all/<case>/<case>.s
 temp_result/docker-functional-all/<case>/expected.out
 temp_result/docker-functional-all/<case>/actual.out
 temp_result/docker-functional-all/<case>/diff.txt
 ```
 
-HIR、MIR、SSA 和 LIR 转储目前已实现，可通过以下命令生成：
+功能测试 runner 当前自动保存 HIR、MIR 和最终 assembly。SSA 和 LIR
+转储目前已实现，但需要通过 CLI 显式生成：
 
 ```sh
 compiler testcase.sy --emit-hir -o testcase.hir
@@ -129,7 +129,8 @@ call putfarray(copy %len, addr_of %arr) -> %ret then bb3
 
 ## SSA 转储格式
 
-SSA 转储布局与 MIR 类似，但 scalar local 的读写会变成 `$<id>` SSA value：
+SSA 转储布局与 MIR 类似，但可提升 scalar local 的读写会变成 `$<id>`
+SSA value：
 
 ```text
 ssa fn main() -> i32 {
@@ -152,6 +153,33 @@ ssa fn main() -> i32 {
 - `$<id>` 表示 SSA value；
 - `phi` 显式记录原始 local 和每条 predecessor edge 的 incoming value；
 - array、global、address-taken local 和 store/load 仍以 place 形式输出。
+
+`--emit-ssa -O1` 会先运行 MIR O1 pass，再构造 SSA 并执行 SSA cleanup。
+默认 `-S -O1` 还会把 SSA 候选降到 LIR，但只在函数级成本模型认为收益
+足够时采用该 SSA-LIR 候选。
+
+## LIR 转储格式
+
+LIR 是默认后端 IR。它保留 MIR 的 CFG 结构，但把没有内存身份的标量
+降为 virtual register，把数组、聚合和 address-taken local 降为
+frame object：
+
+```text
+lir fn main() -> i32 {
+  vregs:
+    v0: i32
+
+  frame_objects:
+    f0 arr: [i32; 4]
+
+  bb0:
+    v0 = add.i32 i32:1, i32:2
+    return copy v0
+}
+```
+
+`--emit-lir -O1` 使用与默认 assembly 相同的 `build_lir` 路径：
+先运行 MIR O1，再构造直接 LIR 与 SSA-LIR 候选，清理后按函数选择。
 
 ## 快照策略
 

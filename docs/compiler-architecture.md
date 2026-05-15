@@ -11,13 +11,15 @@ source.sy
   -> frontend::ast::Program
   -> hir::HirProgram
   -> mir::MirProgram
+  -> optional MIR O1 passes
   -> lir::LirProgram
   -> codegen::riscv::LirRiscvCodegen
   -> RV64GC assembly
 ```
 
 旧的 AST 直出汇编后端已经删除。`-S` 走 LIR 到 RISC-V 的路径，
-`--emit-mir-asm` 保留为 MIR emitter 调试入口。
+`--emit-mir-asm` 保留为 MIR emitter 调试入口。`-O1` 会同时构造直接
+MIR-to-LIR 与 SSA-to-LIR 候选，并按函数使用 LIR 成本模型选择。
 
 ## Project Shape
 
@@ -34,6 +36,8 @@ src/
   frontend/
   hir/
   mir/
+  ssa/
+  lir/
   codegen.rs
   codegen/
 tests/
@@ -73,9 +77,13 @@ pub fn compile_to_hir_dump(source: &str) -> Result<String, CompileError>;
 pub fn build_mir(source: &str) -> Result<mir::MirProgram, CompileError>;
 pub fn compile_to_mir_dump(source: &str) -> Result<String, CompileError>;
 pub fn build_ssa(source: &str) -> Result<ssa::SsaProgram, CompileError>;
+pub fn build_ssa_with_options(source: &str, options: CompileOptions) -> Result<ssa::SsaProgram, CompileError>;
 pub fn compile_to_ssa_dump(source: &str) -> Result<String, CompileError>;
+pub fn compile_to_ssa_dump_with_options(source: &str, options: CompileOptions) -> Result<String, CompileError>;
 pub fn build_lir(source: &str, options: CompileOptions) -> Result<lir::LirProgram, CompileError>;
+pub fn build_lir_via_ssa(source: &str, options: CompileOptions) -> Result<lir::LirProgram, CompileError>;
 pub fn compile_to_lir_dump(source: &str, options: CompileOptions) -> Result<String, CompileError>;
+pub fn compile_to_lir_dump_via_ssa(source: &str, options: CompileOptions) -> Result<String, CompileError>;
 ```
 
 核心调用链：
@@ -88,8 +96,12 @@ compile_to_asm
   -> Parser::parse_program
   -> run_o1_passes, if -O1
   -> lower_mir_to_lir
+  -> lower_ssa_to_lir and function-level candidate selection, if -O1
   -> LirRiscvCodegen::emit_program
 ```
+
+`build_lir` 在 `-O1` 下会同时清理直接 LIR 与 SSA-LIR 候选；当 SSA
+候选的 phi copy 压力和最终 LIR 成本都可接受时，才替换该函数的直接 LIR。
 
 CLI 在 `src/main.rs`，支持：
 
@@ -103,9 +115,10 @@ compiler testcase.sy --emit-lir -o testcase.lir
 compiler testcase.sy --emit-mir-asm -o testcase.s
 ```
 
-`-O1` 会解析到 `CompileOptions.optimize`，并启用 `run_o1_passes`。当前 O1
-仍是保守流水线：只做可证明等价的 MIR 局部优化和少量 RISC-V 后端清理，
-不把 SSA 接入默认 codegen，也不做 MemorySSA、图染色寄存器分配或复杂循环优化。
+`-O1` 会解析到 `CompileOptions.optimize`，并启用 MIR O1、SSA cleanup、
+LIR cleanup 和后端 peephole。当前 O1 仍是保守流水线：只做可证明等价的
+MIR/SSA/LIR 局部优化和目标相关清理；不做 MemorySSA、图染色寄存器分配
+或复杂循环变换。
 
 `main` 会启动 64 MiB 栈的 worker thread。这个设计是为了应对深递归表达式、深嵌套语句和大测试样例，避免默认线程栈不足。
 
@@ -439,7 +452,8 @@ call        -> Terminator::Call + destination temp
 ## RISC-V Backend
 
 后端在 `src/codegen/riscv/`，由 `src/codegen/riscv/lib.rs` 导出。
-它消费 `MirProgram`，不再访问 AST 或 HIR tree。
+默认 `-S` 后端消费 `LirProgram`，不再访问 AST 或 HIR tree。
+旧 MIR emitter 仍消费 `MirProgram`，只服务 `--emit-mir-asm` 调试。
 
 主要职责：
 
@@ -447,8 +461,8 @@ call        -> Terminator::Call + destination temp
 - 为每个函数建立 stack frame；
 - 保存/恢复 `ra`、`s0` 和 v1 分配到的 callee-saved 寄存器；
 - 根据 RISC-V hard-float ABI 存放参数；
-- 为仍需内存身份的 MIR local 分配栈槽；
-- 对 scalar local/temp 做 v1 线性扫描寄存器分配；
+- 为仍需内存身份的 LIR frame object 分配栈槽；
+- 对 LIR vreg 做 v1 线性扫描寄存器分配；
 - 把 `Place` 转成地址；
 - 把 `Operand` 装入 `t0` 或 `ft0`；
 - 发射整数/浮点算术、比较、转换；
@@ -463,8 +477,8 @@ expression scratch -> t0/t1 or ft0/ft1
 call overflow args -> stack call area
 ```
 
-v1 寄存器分配不是完整 Machine IR 图染色：它先用 MIR local 的 live interval
-做保守线性扫描，把可证明没有内存身份的 scalar local/temp 放入
+v1 寄存器分配不是完整 Machine IR 图染色：它先用 LIR vreg 的 live interval
+做保守线性扫描，把可证明没有内存身份的 scalar value 放入
 callee-saved register。数组、全局对象、被取地址的 local 仍然走内存。
 这能减少大量 temp reload/store，同时保持当前后端容易 debug。
 
@@ -572,7 +586,9 @@ diff.txt
 run.err
 ```
 
-这些 artifact 是调试 correctness 的第一入口。
+这些 artifact 是调试 correctness 的第一入口。SSA/LIR dump 也已实现，
+但 functional runner 不自动保存；需要用 `--emit-ssa` 或 `--emit-lir`
+显式生成。
 
 ## Testing And Validation
 
@@ -642,6 +658,15 @@ RISC-V backend: target-specific peephole and ABI lowering
 - `FunctionDce`：从 `main` 出发保留仍可达的用户函数，删除被内联或
   `DigitExtract` 特化后不再被调用的小函数，降低汇编体积；
 - `DeadTempElim`：删除无 use、无副作用的 temp 赋值；
+- `TailRecursionElim`：只处理自尾递归、返回值直接来自 call、call 后无
+  副作用语句的安全形态，把 `call current_fn(args); return result`
+  改写为参数/局部赋值后回到函数入口循环头；
+- `LoopAddressStrengthReduce`：在可证明安全的循环中把重复数组地址计算
+  降成递推地址，当前覆盖保守的自然循环和部分条件 latch 形态；
+- `RemEqZeroToBitAnd` / `AbsRem2ToBitAnd`：把已证明可用的 `% 2` 判定或
+  `abs(x) % 2` 类模式改成 bitand；
+- `ReuseUpdateStoreAddress`：复用 update-store 形态中的地址计算，减少
+  重复 `Index` 降级成本；
 - LIR cleanup / backend peephole：O1 LIR lowering 后会做块内 vreg copy
   propagation 和 dead vreg 赋值删除；最终汇编 cleanup 继续删除 `mv x, x`、
   跳到下一条 label 的 `j`、显然冗余的 `addi x, x, 0`；
@@ -671,19 +696,20 @@ strength reduction、useless move/fallthrough jump cleanup。goat 的 `Mem2Reg`�
   `SsaLitePlan` 决定 scalar local 进入 vreg 还是 frame object。
 - `src/ssa/` 已提供显式 scalar SSA dump，包含 phi placement、
   dominator-tree rename，以及 `--emit-ssa -O1` 下的 trivial phi、copy、
-  constant 和块内 GVN cleanup；它还没有作为默认 LIR lowering 输入。
+  constant 和块内 GVN cleanup；`-S -O1` 会把 SSA 降到 LIR 候选，但只在
+  函数级成本模型选择时采用。
 
 下一阶段不要直接跳到图染色寄存器分配、MemorySSA 或复杂 AA。当前 v1
 分配器和新 SSA 边界应先用 functional 和 GCC baseline benchmark 闭环稳定，
 再决定是否升级为完整 Machine IR + spill rewrite。
 
-Benchmark 结果解释要区分三类情况：GCC baseline 自身输出不符合 expected、
-StarLight 输出不符合 expected、双方都正确但 StarLight 较慢。Runner 会把
-SysY `main` 返回值追加进 `actual.out`，所以普通非 0 返回值不是进程错误，
-应交给 expected diff 判定。只有双方输出都符合 expected 的 `PASS` case 才进入
-平均分；`GCC_OUTPUT_FAIL`、`STARLIGHT_OUTPUT_FAIL`、timeout、compile/link
-fail 都应保留产物但不计分。如果双方同时失败，`status` 会用 `+` 保留组合
-原因，例如 `GCC_RUNTIME_FAIL+STARLIGHT_TIMEOUT+GCC_OUTPUT_FAIL`。
+Benchmark 结果解释要区分三类情况：现有 expected 是否可信、StarLight
+是否和可信 oracle 一致、双方都正确但 StarLight 较慢。Runner 会把 SysY
+`main` 返回值追加进 `actual.out`，所以普通非 0 返回值不是进程错误，应交给
+output diff 判定。默认 `BENCH_OUTPUT_ORACLE=auto`：如果存在 `.out` 且
+StarLight 与 expected 完全一致，则用 expected；否则改用 GCC 输出做差分
+oracle。`BENCH_OUTPUT_ORACLE=expected` 才是严格 expected-output 检查。
+timeout、compile/link fail 和输出不一致都会保留产物但不计分。
 
 ## Known Cleanup Notes
 
