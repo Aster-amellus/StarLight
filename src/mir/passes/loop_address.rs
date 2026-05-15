@@ -370,9 +370,10 @@ fn collect_candidates(
         let Some(block) = function.blocks.get(*block_id) else {
             continue;
         };
-        for statement in &block.statements {
+        for statement in block.statements.clone() {
             collect_statement_candidates(
-                statement,
+                function,
+                &statement,
                 induction,
                 def_counts,
                 affine_defs,
@@ -399,6 +400,7 @@ fn collect_candidates(
 }
 
 fn collect_statement_candidates(
+    function: &MirFunction,
     statement: &Statement,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
@@ -407,20 +409,21 @@ fn collect_statement_candidates(
 ) {
     match statement {
         Statement::Assign { place, rvalue } => {
-            collect_place_candidates(place, induction, def_counts, affine_defs, out);
-            collect_rvalue_candidates(rvalue, induction, def_counts, affine_defs, out);
+            collect_place_candidates(function, place, induction, def_counts, affine_defs, out);
+            collect_rvalue_candidates(function, rvalue, induction, def_counts, affine_defs, out);
         }
         Statement::Store { address, value, .. } => {
-            collect_operand_candidates(address, induction, def_counts, affine_defs, out);
-            collect_operand_candidates(value, induction, def_counts, affine_defs, out);
+            collect_operand_candidates(function, address, induction, def_counts, affine_defs, out);
+            collect_operand_candidates(function, value, induction, def_counts, affine_defs, out);
         }
         Statement::ZeroInit { place, .. } => {
-            collect_place_candidates(place, induction, def_counts, affine_defs, out);
+            collect_place_candidates(function, place, induction, def_counts, affine_defs, out);
         }
     }
 }
 
 fn collect_rvalue_candidates(
+    function: &MirFunction,
     rvalue: &Rvalue,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
@@ -429,22 +432,23 @@ fn collect_rvalue_candidates(
 ) {
     match rvalue {
         Rvalue::Use(operand) => {
-            collect_operand_candidates(operand, induction, def_counts, affine_defs, out);
+            collect_operand_candidates(function, operand, induction, def_counts, affine_defs, out);
         }
         Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
-            collect_operand_candidates(arg, induction, def_counts, affine_defs, out);
+            collect_operand_candidates(function, arg, induction, def_counts, affine_defs, out);
         }
         Rvalue::Binary { lhs, rhs, .. } => {
-            collect_operand_candidates(lhs, induction, def_counts, affine_defs, out);
-            collect_operand_candidates(rhs, induction, def_counts, affine_defs, out);
+            collect_operand_candidates(function, lhs, induction, def_counts, affine_defs, out);
+            collect_operand_candidates(function, rhs, induction, def_counts, affine_defs, out);
         }
         Rvalue::AddressOf(place) | Rvalue::Load(place) => {
-            collect_place_candidates(place, induction, def_counts, affine_defs, out);
+            collect_place_candidates(function, place, induction, def_counts, affine_defs, out);
         }
     }
 }
 
 fn collect_operand_candidates(
+    function: &MirFunction,
     operand: &Operand,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
@@ -452,11 +456,12 @@ fn collect_operand_candidates(
     out: &mut HashMap<String, Candidate>,
 ) {
     if let Operand::Copy(place) | Operand::Move(place) = operand {
-        collect_place_candidates(place, induction, def_counts, affine_defs, out);
+        collect_place_candidates(function, place, induction, def_counts, affine_defs, out);
     }
 }
 
 fn collect_place_candidates(
+    function: &MirFunction,
     place: &Place,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
@@ -464,7 +469,7 @@ fn collect_place_candidates(
     out: &mut HashMap<String, Candidate>,
 ) {
     if let Some((target, stride, element, _)) =
-        candidate_target(place, induction, def_counts, affine_defs)
+        candidate_target(function, place, induction, def_counts, affine_defs)
     {
         let key = format!("{target:?}");
         let candidate = out.entry(key.clone()).or_insert(Candidate {
@@ -478,12 +483,13 @@ fn collect_place_candidates(
         candidate.use_count += 1;
     }
     if let Place::Index { base, index, .. } = place {
-        collect_place_candidates(base, induction, def_counts, affine_defs, out);
-        collect_operand_candidates(index, induction, def_counts, affine_defs, out);
+        collect_place_candidates(function, base, induction, def_counts, affine_defs, out);
+        collect_operand_candidates(function, index, induction, def_counts, affine_defs, out);
     }
 }
 
 fn candidate_target(
+    function: &MirFunction,
     place: &Place,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
@@ -499,7 +505,7 @@ fn candidate_target(
         return None;
     };
     let affine = affine_operand(index, induction, affine_defs)?;
-    if place_address_uses_loop_defs(base, def_counts) {
+    if !base_is_loop_invariant(function, base, induction, def_counts) {
         return None;
     }
     let target = Place::Index {
@@ -656,24 +662,91 @@ fn rewrite_place(
     }
 }
 
-fn place_address_uses_loop_defs(place: &Place, def_counts: &HashMap<LocalId, usize>) -> bool {
+/// Returns true if `place` (used as an array base) is loop-invariant w.r.t. the inner loop.
+/// A place is loop-invariant if it doesn't depend on the current induction variable and
+/// any loop-defined temps it uses are themselves loop-invariant (defined once, pure rvalue).
+fn base_is_loop_invariant(
+    function: &MirFunction,
+    place: &Place,
+    induction: LocalId,
+    def_counts: &HashMap<LocalId, usize>,
+) -> bool {
     match place {
-        Place::Local(local) => def_counts.contains_key(local),
-        Place::Index { base, index, .. } => {
-            place_address_uses_loop_defs(base, def_counts)
-                || operand_uses_loop_defs(index, def_counts)
+        Place::Global(_) => true,
+        Place::Local(local) => {
+            if *local == induction {
+                return false;
+            }
+            // If defined in the loop, check it's defined once with a loop-invariant rvalue
+            if def_counts.contains_key(local) {
+                return local_rvalue_is_loop_invariant(function, *local, induction, def_counts);
+            }
+            true
         }
-        Place::Deref(local) => def_counts.contains_key(local),
-        Place::Global(_) => false,
+        Place::Index { base, index, .. } => {
+            base_is_loop_invariant(function, base, induction, def_counts)
+                && operand_is_loop_invariant_for_base(index, induction, def_counts)
+        }
+        Place::Deref(local) => {
+            if *local == induction {
+                return false;
+            }
+            !def_counts.contains_key(local)
+        }
     }
 }
 
-fn operand_uses_loop_defs(operand: &Operand, def_counts: &HashMap<LocalId, usize>) -> bool {
-    match operand {
-        Operand::Copy(place) | Operand::Move(place) => {
-            place_address_uses_loop_defs(place, def_counts)
+fn local_rvalue_is_loop_invariant(
+    function: &MirFunction,
+    local: LocalId,
+    induction: LocalId,
+    def_counts: &HashMap<LocalId, usize>,
+) -> bool {
+    // Find the single definition of this local in the function
+    for (_, block) in function.blocks.iter() {
+        for statement in &block.statements {
+            if let Statement::Assign { place: Place::Local(dst), rvalue } = statement {
+                if *dst == local {
+                    return rvalue_is_loop_invariant_for_base(rvalue, induction, def_counts);
+                }
+            }
         }
-        Operand::Const(_) => false,
+    }
+    false
+}
+
+fn rvalue_is_loop_invariant_for_base(
+    rvalue: &Rvalue,
+    induction: LocalId,
+    def_counts: &HashMap<LocalId, usize>,
+) -> bool {
+    match rvalue {
+        Rvalue::Use(op) => operand_is_loop_invariant_for_base(op, induction, def_counts),
+        Rvalue::Binary { lhs, rhs, .. } => {
+            operand_is_loop_invariant_for_base(lhs, induction, def_counts)
+                && operand_is_loop_invariant_for_base(rhs, induction, def_counts)
+        }
+        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
+            operand_is_loop_invariant_for_base(arg, induction, def_counts)
+        }
+        Rvalue::AddressOf(_) | Rvalue::Load(_) => false,
+    }
+}
+
+fn operand_is_loop_invariant_for_base(
+    operand: &Operand,
+    induction: LocalId,
+    def_counts: &HashMap<LocalId, usize>,
+) -> bool {
+    match operand {
+        Operand::Const(_) => true,
+        Operand::Copy(place) | Operand::Move(place) => match place.as_ref() {
+            Place::Local(local) => {
+                *local != induction && !def_counts.contains_key(local)
+            }
+            Place::Global(_) => true,
+            _ => false,
+        },
     }
 }
 
