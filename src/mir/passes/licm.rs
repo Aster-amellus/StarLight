@@ -290,7 +290,7 @@ fn rvalue_is_loop_invariant(
                 && operand_is_loop_invariant(rhs, def_counts)
         }
         Rvalue::Load(place) => can_hoist_loads && load_place_is_loop_invariant(place, def_counts),
-        Rvalue::AddressOf(_) => false,
+        Rvalue::AddressOf(place) => address_of_place_is_loop_invariant(place, def_counts),
     }
 }
 
@@ -309,6 +309,18 @@ fn place_is_loop_invariant(place: &Place, def_counts: &HashMap<LocalId, usize>) 
     match place {
         Place::Local(local) => !def_counts.contains_key(local),
         Place::Global(_) | Place::Deref(_) | Place::Index { .. } => false,
+    }
+}
+
+fn address_of_place_is_loop_invariant(place: &Place, def_counts: &HashMap<LocalId, usize>) -> bool {
+    match place {
+        Place::Local(local) => !def_counts.contains_key(local),
+        Place::Global(_) => true,
+        Place::Deref(local) => !def_counts.contains_key(local),
+        Place::Index { base, index, .. } => {
+            address_of_place_is_loop_invariant(base, def_counts)
+                && operand_is_loop_invariant(index, def_counts)
+        }
     }
 }
 
