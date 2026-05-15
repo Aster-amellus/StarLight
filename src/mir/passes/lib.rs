@@ -15,6 +15,7 @@ pub mod inst_simplify;
 pub mod licm;
 pub mod load_store;
 pub mod loop_address;
+pub mod loop_unroll;
 pub mod rem_abs;
 pub mod rem_eq_zero_to_bitand;
 pub mod sccp_lite;
@@ -92,6 +93,9 @@ pub fn run_o1_passes(program: &mut MirProgram) -> Result<(), CompileError> {
 
     let mut loop_address = loop_address::LoopAddressStrengthReduce;
     loop_address.run(program)?;
+
+    let mut loop_unroll = loop_unroll::LoopUnroll;
+    loop_unroll.run(program)?;
 
     let mut copy_prop = copy_prop::CopyProp;
     copy_prop.run(program)?;
