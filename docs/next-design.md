@@ -70,6 +70,10 @@ QEMU timing 是迭代信号，不是最终硬件分数。提交优化前看 pass
 - 数学不变量：循环状态 `(args, acc)` 表示 `acc + F(args)`。base case
   返回 `acc + base(args)`；recursive case 用模 `2^32` 加法结合律把
   `acc + F(lhs) + F(rhs)` 化为 `(acc + F(lhs)) + F(rhs)`。
+- O1 pass pipeline 已在 `TailRecursionElim` 后追加第二轮 `InlineSmall`。
+  对 `h-1-01/02/03`，`fun` 先被尾递归消成 loop，再被内联进 `main`；
+  `main` 中 `call fun` 从 1 降到 0，`fun:` 标签被 `FunctionDce` 删除。
+  本地 QEMU 子集均为 PASS，平均分从 `81.504996744` 到 `84.504092010`。
 
 ## 已完成但要守住的边界
 
@@ -79,6 +83,8 @@ QEMU timing 是迭代信号，不是最终硬件分数。提交优化前看 pass
   后端 peephole。
 - `TailRecursionElim` 的 sibling 自递归规则只能按上述数学不变量扩展；
   不要把它泛化到非结合运算、浮点或共享 continuation block。
+- 第二轮 `InlineSmall` 只复用既有候选判定和预算；不要放宽递归拒绝规则
+  来追求 call 数下降。
 - SSA-LIR phi copy 只能按 SSA value identity 合并，不能按 MIR source local
   合并。
 - Benchmark 默认 oracle 是 `BENCH_OUTPUT_ORACLE=auto`：StarLight 匹配
@@ -113,15 +119,15 @@ BENCH_CASES="fft0 fft1 fft2" STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh ben
 
 ### P1 Call Reduction Follow-Up
 
-目标：继续利用 FPGA 上 call/ret 成本高的事实，先降低递归和小函数调用数。
+目标：继续利用 FPGA 上 call/ret 成本高的事实，扩展已完成的递归 call
+reduction，但不破坏当前保守边界。
 
-- 内联已被 `TailRecursionElim` 变成 loop 的小函数到调用者循环，优先
-  `h-1-01/02/03`。必须使用函数体大小、递归性和数组对象约束，避免把大
-  数组函数或仍递归的函数误内联。
 - 为 h-9 sibling recursion 增加热点脚本统计：记录 `fib` 内 self call 数、
   `.tail.acc` 是否存在、递归体跳转数和最终汇编 `call fib` 数。
 - 若要进一步把 `f(a)+f(b)` 的左支也去 call，必须改成显式 worklist/stack
   或 CPS-like continuation；这会改变局部状态模型，不能在当前 pass 里顺手做。
+- 如果继续扩展小函数内联，必须沿用函数体大小、递归性和数组对象约束，
+  避免把大数组函数或仍递归的函数误内联。
 
 代表用例：
 

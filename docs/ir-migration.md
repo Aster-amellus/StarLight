@@ -152,6 +152,18 @@ case 返回 `acc + base(args)`，recursive case 用模 `2^32` 加法结合律把
 `f(a) - f(b)`、乘法组合、浮点组合或共享 continuation，需要单独证明
 代数性质和求值顺序。
 
+## 2026-05-17 h-1 tail-loop 内联
+
+`run_o1_passes` 现在在 `TailRecursionElim` 后再运行一轮 `InlineSmall`。
+第一轮 `InlineSmall` 仍在尾递归消除前处理普通非递归小函数；第二轮只给
+已经被尾递归消除变成 loop 的小函数一次进入 caller 的机会，然后
+`FunctionDce` 删除不再可达的函数体。
+
+代表效果是 RISCV-1 `h-1-01/02/03`：`fun` 内 self call 已由
+`TailRecursionElim` 消除，第二轮内联后 `main` 中 `call fun` 从 1 变为 0，
+`fun:` 标签也被 DCE 删除。该改动不放宽 `InlineSmall` 的递归拒绝、block
+预算或 statement 预算，因此不会把仍递归的函数或大数组函数强行内联。
+
 ## 后续方向
 
 迁移阶段已经结束。后续不再新增“临时后端”或恢复 AST 发射路径，重点是：

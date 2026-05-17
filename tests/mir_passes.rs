@@ -1894,7 +1894,7 @@ fn tail_recursion_elim_uses_loop_locals_not_entry_params() {
 }
 
 #[test]
-fn tail_recursion_elim_removes_h103_self_calls_at_o1() {
+fn o1_inlines_h103_loop_after_tail_recursion_elim() {
     let source = match std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Test_Cases/RISCV-1/h-1-03.sy"),
     ) {
@@ -1915,13 +1915,17 @@ fn tail_recursion_elim_removes_h103_self_calls_at_o1() {
         .iter()
         .find_map(|(symbol_id, symbol)| (symbol.name == "fun").then_some(symbol_id))
         .expect("missing fun symbol");
-    let function = program
-        .functions
-        .iter()
-        .find(|function| function.symbol == fun)
-        .expect("missing fun function");
-    assert!(function.blocks.iter().all(|(_, block)| {
-        !matches!(block.terminator, Terminator::Call { callee, .. } if callee == fun)
+    assert!(
+        program
+            .functions
+            .iter()
+            .all(|function| function.symbol != fun),
+        "fun should be inlined into main and removed by FunctionDce"
+    );
+    assert!(program.functions.iter().all(|function| {
+        function.blocks.iter().all(|(_, block)| {
+            !matches!(block.terminator, Terminator::Call { callee, .. } if callee == fun)
+        })
     }));
 }
 

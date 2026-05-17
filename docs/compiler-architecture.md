@@ -657,6 +657,10 @@ RISC-V backend: target-specific peephole and ABI lowering
   `(x << 1) | bit`，并只在操作数已证明非负时把 `/ 2` 改为算术右移；
 - `FunctionDce`：从 `main` 出发保留仍可达的用户函数，删除被内联或
   `DigitExtract` 特化后不再被调用的小函数，降低汇编体积；
+- `InlineSmall`：在 `-O1` 中运行两次。第一轮在 `TailRecursionElim` 前，
+  处理已经非递归的小 helper；第二轮在 `TailRecursionElim` 后，让刚被
+  消成 loop 的小自递归函数进入 caller，再交给 `FunctionDce` 删除无调用
+  函数。该策略不放宽递归判定或内联预算；
 - `DeadTempElim`：删除无 use、无副作用的 temp 赋值；
 - `TailRecursionElim`：处理两类自递归。第一类是直接尾递归，把
   `call current_fn(args); return result` 改写为参数/局部赋值后回到函数
