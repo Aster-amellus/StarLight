@@ -15,7 +15,7 @@ source -> AST -> typed HIR -> CFG MIR -> LIR -> RV64GC assembly
 
 `-O1` 会先运行 MIR O1 pass，然后同时构造直接 MIR-to-LIR 与
 SSA-to-LIR 两条候选路径，并按函数用 LIR 成本模型选择是否采用 SSA-LIR。
-`--emit-mir-asm` 仍保留为 MIR emitter 调试入口，但不是默认 `-S` 路径。
+旧 MIR-to-RISC-V emitter 已删除；MIR 仍可通过 `--emit-mir` 作为 IR dump 检查。
 
 当前详细参考文档：
 

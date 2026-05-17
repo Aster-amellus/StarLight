@@ -18,7 +18,7 @@ source.sy
 ```
 
 旧的 AST 直出汇编后端已经删除。`-S` 走 LIR 到 RISC-V 的路径，
-`--emit-mir-asm` 保留为 MIR emitter 调试入口。`-O1` 会同时构造直接
+旧 MIR-to-RISC-V emitter 已删除。`-O1` 会同时构造直接
 MIR-to-LIR 与 SSA-to-LIR 候选，并按函数使用 LIR 成本模型选择。
 
 ## Project Shape
@@ -71,7 +71,6 @@ dbg_macro = "warn"
 
 ```rust
 pub fn compile_to_asm(source: &str, options: CompileOptions) -> Result<String, CompileError>;
-pub fn compile_to_asm_via_mir(source: &str, options: CompileOptions) -> Result<String, CompileError>;
 pub fn build_typed_hir(source: &str) -> Result<hir::HirProgram, CompileError>;
 pub fn compile_to_hir_dump(source: &str) -> Result<String, CompileError>;
 pub fn build_mir(source: &str) -> Result<mir::MirProgram, CompileError>;
@@ -112,7 +111,6 @@ compiler testcase.sy --emit-hir -o testcase.hir
 compiler testcase.sy --emit-mir -o testcase.mir
 compiler testcase.sy --emit-ssa -o testcase.ssa
 compiler testcase.sy --emit-lir -o testcase.lir
-compiler testcase.sy --emit-mir-asm -o testcase.s
 ```
 
 `-O1` 会解析到 `CompileOptions.optimize`，并启用 MIR O1、SSA cleanup、
@@ -453,7 +451,6 @@ call        -> Terminator::Call + destination temp
 
 后端在 `src/codegen/riscv/`，由 `src/codegen/riscv/lib.rs` 导出。
 默认 `-S` 后端消费 `LirProgram`，不再访问 AST 或 HIR tree。
-旧 MIR emitter 仍消费 `MirProgram`，只服务 `--emit-mir-asm` 调试。
 
 主要职责：
 
@@ -489,8 +486,6 @@ callee-saved register。数组、全局对象、被取地址的 local 仍然走�
 - `lir_regalloc.rs`：从 LIR vreg 收集 CFG live-in/live-out，构造 interval，
   用 linear scan 分配 `s1-s11` 和 `fs0-fs11`；
 - `lir_emit.rs`：当前默认 `-S` 的栈帧、ABI、指令选择和最终汇编发射；
-- `regalloc.rs` / `emit.rs`：旧 MIR emitter，保留给 `--emit-mir-asm`
-  做差分调试。
 
 ### Backend Pipeline
 

@@ -14,7 +14,7 @@ source
   -> RV64GC assembly
 ```
 
-`--emit-mir-asm` 只用于 A/B 调试。旧的 AST 直出 RV64GC 汇编后端已经删除。
+旧的 AST 直出 RV64GC 汇编后端和 MIR-to-RISC-V 调试后端都已经删除。
 
 ## 阅读入口
 
@@ -78,7 +78,7 @@ QEMU timing 是迭代信号，不是最终硬件分数。提交优化前看 pass
 ## 已完成但要守住的边界
 
 - AST 后端和 `STARLIGHT_BACKEND=ast` 已删除，不要恢复。
-- 默认后端是 LIR；MIR emitter 只服务 `--emit-mir-asm`。
+- 默认后端是 LIR；MIR 不再有独立汇编 emitter。
 - `-O1` 已接入 MIR O1、SSA cleanup、SSA-to-LIR 候选、LIR cleanup 和
   后端 peephole。
 - `TailRecursionElim` 的 sibling 自递归规则只能按上述数学不变量扩展；

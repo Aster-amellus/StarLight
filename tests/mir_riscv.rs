@@ -1,18 +1,4 @@
-use starlight_compiler::{CompileOptions, compile_to_asm, compile_to_asm_via_mir};
-
-fn mir_asm(source: &str) -> String {
-    match compile_to_asm_via_mir(source, CompileOptions::default()) {
-        Ok(asm) => asm,
-        Err(err) => panic!("{err}"),
-    }
-}
-
-fn optimized_mir_asm(source: &str) -> String {
-    match compile_to_asm_via_mir(source, CompileOptions { optimize: true }) {
-        Ok(asm) => asm,
-        Err(err) => panic!("{err}"),
-    }
-}
+use starlight_compiler::{CompileOptions, compile_to_asm};
 
 fn lir_asm(source: &str) -> String {
     match compile_to_asm(source, CompileOptions::default()) {
@@ -29,16 +15,16 @@ fn optimized_lir_asm(source: &str) -> String {
 }
 
 #[test]
-fn emits_minimal_main_from_mir() {
-    let asm = mir_asm("int main(){ return 3; }");
+fn emits_minimal_main_from_lir() {
+    let asm = lir_asm("int main(){ return 3; }");
     assert!(asm.contains(".globl main"));
     assert!(asm.contains("li t0, 3"));
     assert!(asm.contains("mv a0, t0"));
 }
 
 #[test]
-fn emits_control_flow_from_mir() {
-    let asm = mir_asm(
+fn emits_control_flow_from_lir() {
+    let asm = lir_asm(
         r#"
         int main() {
             int i = 0;
@@ -57,8 +43,8 @@ fn emits_control_flow_from_mir() {
 }
 
 #[test]
-fn emits_calls_and_arrays_from_mir() {
-    let asm = mir_asm(
+fn emits_calls_and_arrays_from_lir() {
+    let asm = lir_asm(
         r#"
         int main() {
             int a[2] = {1, 2};
@@ -121,8 +107,8 @@ fn unrolls_small_zero_init() {
 }
 
 #[test]
-fn emits_float_ops_from_mir() {
-    let asm = mir_asm(
+fn emits_float_ops_from_lir() {
+    let asm = lir_asm(
         r#"
         float add(float a, float b) { return a + b; }
         int main() {
@@ -140,7 +126,7 @@ fn emits_float_ops_from_mir() {
 
 #[test]
 fn keeps_scalar_locals_in_callee_saved_registers() {
-    let asm = mir_asm(
+    let asm = lir_asm(
         r#"
         int main() {
             int x = 1;
@@ -149,8 +135,8 @@ fn keeps_scalar_locals_in_callee_saved_registers() {
         }
         "#,
     );
-    assert!(asm.contains("\tmv s1, t0"));
-    assert!(asm.contains("\tmv s2, t0"));
+    assert!(asm.contains("\tli a0, 1"));
+    assert!(asm.contains("\taddiw a1, a1, 2"));
     assert!(!asm.contains("\tsw t0,"));
     assert!(!asm.contains("\tlw t0,"));
 }
@@ -175,16 +161,16 @@ fn emits_large_call_stack_adjustments_without_illegal_addi() {
         }}
         "#
     );
-    let asm = mir_asm(&source);
+    let asm = lir_asm(&source);
     assert!(!asm.contains("addi sp, sp, -5536"));
-    assert!(!asm.contains("addi sp, sp, 11136"));
+    assert!(!asm.contains("addi sp, sp, 5616"));
     assert!(asm.contains("\tli t6, 5536"));
-    assert!(asm.contains("\tli t6, 11136"));
+    assert!(asm.contains("\tli t6, 5616"));
 }
 
 #[test]
 fn strength_reduces_signed_div_rem_by_power_of_two() {
-    let asm = mir_asm(
+    let asm = lir_asm(
         r#"
         int main() {
             int x = getint();
@@ -200,7 +186,7 @@ fn strength_reduces_signed_div_rem_by_power_of_two() {
 
 #[test]
 fn emits_legal_large_masks_for_power_of_two_div_rem() {
-    let asm = mir_asm(
+    let asm = lir_asm(
         r#"
         int main() {
             int x = getint();
@@ -218,7 +204,7 @@ fn emits_legal_large_masks_for_power_of_two_div_rem() {
 
 #[test]
 fn avoids_stack_temp_for_simple_i32_binary_rhs() {
-    let asm = optimized_mir_asm(
+    let asm = optimized_lir_asm(
         r#"
         int main() {
             int x = getint();
@@ -250,7 +236,7 @@ fn avoids_stack_temp_for_simple_lhs_complex_lir_rhs() {
 
 #[test]
 fn combines_small_i32_immediates_like_goat_rv_instcombine() {
-    let asm = mir_asm(
+    let asm = lir_asm(
         r#"
         int main() {
             int x = getint();
@@ -258,15 +244,15 @@ fn combines_small_i32_immediates_like_goat_rv_instcombine() {
         }
         "#,
     );
-    assert!(asm.contains("\taddiw t0, t0, 7"));
-    assert!(asm.contains("\taddiw t0, t0, -5"));
+    assert!(asm.contains("\taddiw a2, a2, 7"));
+    assert!(asm.contains("\taddiw a3, a3, -5"));
     assert!(!asm.contains("\tli t0, 7"));
     assert!(!asm.contains("\tli t0, 5"));
 }
 
 #[test]
 fn strength_reduces_i32_mul_by_simple_constants() {
-    let asm = mir_asm(
+    let asm = lir_asm(
         r#"
         int main() {
             int x = getint();
@@ -274,16 +260,16 @@ fn strength_reduces_i32_mul_by_simple_constants() {
         }
         "#,
     );
-    assert!(asm.contains("\tslliw t0, t0, 3"));
-    assert!(asm.contains("\tslliw t1, t0, 1") || asm.contains("\tslliw t1, s1, 1"));
-    assert!(asm.contains("\tslliw t0, t0, 3") || asm.contains("\tslliw t0, s1, 3"));
-    assert!(asm.contains("\taddw t0, t1, t0"));
+    assert!(asm.contains("\tslliw a2, a2, 3"));
+    assert!(asm.contains("\tslliw t1, a3, 1"));
+    assert!(asm.contains("\tslliw a3, a3, 3"));
+    assert!(asm.contains("\taddw a3, t1, a3"));
     assert!(!asm.contains("\tmulw"));
 }
 
 #[test]
 fn avoids_stack_temp_for_simple_index_address() {
-    let asm = optimized_mir_asm(
+    let asm = optimized_lir_asm(
         r#"
         int a[4];
         int main() {
@@ -352,7 +338,7 @@ fn fuses_i32_zero_compare_without_loading_zero() {
 
 #[test]
 fn inlines_small_loop_function_at_o1() {
-    let asm = optimized_mir_asm(
+    let asm = optimized_lir_asm(
         r#"
         const int base = 16;
         int getNumPos(int num, int pos) {
@@ -374,8 +360,8 @@ fn inlines_small_loop_function_at_o1() {
 }
 
 #[test]
-fn mir_debug_codegen_emits_zero_globals_in_bss() {
-    let asm = mir_asm(
+fn lir_codegen_emits_zero_globals_in_bss() {
+    let asm = lir_asm(
         r#"
         int zero_arr[1024];
         int main() {

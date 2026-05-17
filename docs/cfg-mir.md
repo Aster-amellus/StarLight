@@ -10,8 +10,7 @@ source -> AST -> typed HIR -> CFG MIR -> LIR -> RISC-V lowering
 ```
 
 `-O1` 会在 MIR 后运行目标无关优化；随后默认后端构造直接 LIR 与
-SSA-to-LIR 候选，并按函数选择更便宜的 LIR。`--emit-mir-asm` 仍可直接
-从 MIR 发射汇编，用于差分调试。
+SSA-to-LIR 候选，并按函数选择更便宜的 LIR。MIR 不再直接发射汇编。
 
 ## 目标
 
@@ -385,6 +384,5 @@ LIR/RISC-V 后端仍可查阅符号名称用于标签和外部运行时调用，
 - 选定的 MIR 快照覆盖标量表达式、数组、调用、循环和短路逻辑；
 - `compiler testcase.sy --emit-mir -o testcase.mir` 写入确定性文本；
 - `compiler testcase.sy -S -o testcase.s` 写入 LIR 后端汇编；
-- `compiler testcase.sy --emit-mir-asm -o testcase.s` 写入 MIR 调试后端汇编；
 - `scripts/docker-test.sh functional Test_Cases/functional
   temp_result/docker-functional-all` 仍报告已确立的通过功能汇总。

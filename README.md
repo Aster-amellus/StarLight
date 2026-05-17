@@ -11,7 +11,6 @@ compiler testcase.sy --emit-hir -o testcase.hir
 compiler testcase.sy --emit-mir -o testcase.mir
 compiler testcase.sy --emit-ssa -o testcase.ssa
 compiler testcase.sy --emit-lir -o testcase.lir
-compiler testcase.sy --emit-mir-asm -o testcase.s
 ```
 
 The implementation focuses on a correct, reviewable baseline:
@@ -29,7 +28,6 @@ Current backend coverage:
   SSA-to-LIR candidates before RV64GC emission;
 - `--emit-ssa`: scalar SSA dump after MIR construction and optional O1 passes;
 - `--emit-lir`: backend LIR dump from the same path used by default assembly;
-- `--emit-mir-asm`: explicit MIR-to-RV64GC assembly output for debugging;
 - supported: integer and float globals, local variables, constants, arrays,
   functions, calls, control flow, short-circuit logic, `starttime`/`stoptime`
   lowering, SysY runtime I/O calls, and RV64GC assembly accepted by
@@ -166,6 +164,5 @@ Typed HIR is available for semantic checking and stable dumps. Library users
 can call `build_typed_hir(source)` or
 `compile_to_hir_dump(source)`. LIR is the default lowering input for assembly
 generation through `compile_to_asm(source, options)`. CFG MIR can still be
-inspected through `build_mir(source)` and `compile_to_mir_dump(source)`, and
-the MIR emitter is retained for `--emit-mir-asm` differential debugging.
+inspected through `build_mir(source)` and `compile_to_mir_dump(source)`.
 The old direct AST assembly backend has been removed.

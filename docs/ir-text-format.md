@@ -25,7 +25,6 @@ compiler testcase.sy --emit-mir -o testcase.mir
 compiler testcase.sy --emit-ssa -o testcase.ssa
 compiler testcase.sy --emit-lir -o testcase.lir
 compiler testcase.sy -S -o testcase.s
-compiler testcase.sy --emit-mir-asm -o testcase.s
 ```
 
 ## 通用规则

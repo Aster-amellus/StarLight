@@ -1,7 +1,3 @@
-use std::collections::HashMap;
-
-use crate::mir::LocalId;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RegClass {
     Int,
@@ -83,72 +79,5 @@ pub fn is_callee_saved(reg: PhysReg) -> bool {
     match reg.class() {
         RegClass::Int => INT_CALLEE_SAVED.contains(&reg),
         RegClass::Float => FLOAT_CALLEE_SAVED.contains(&reg),
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct VReg {
-    raw: u32,
-    class: RegClass,
-}
-
-impl VReg {
-    pub const fn new(raw: u32, class: RegClass) -> Self {
-        Self { raw, class }
-    }
-
-    pub fn raw(self) -> u32 {
-        self.raw
-    }
-
-    pub fn class(self) -> RegClass {
-        self.class
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LiveInterval {
-    pub local: LocalId,
-    pub vreg: VReg,
-    pub start: usize,
-    pub end: usize,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct RegisterAssignments {
-    by_local: HashMap<u32, PhysReg>,
-    used_int: Vec<PhysReg>,
-    used_float: Vec<PhysReg>,
-}
-
-impl RegisterAssignments {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn assign(&mut self, local: LocalId, reg: PhysReg) {
-        self.by_local.insert(local.raw(), reg);
-        match reg.class() {
-            RegClass::Int => push_unique(&mut self.used_int, reg),
-            RegClass::Float => push_unique(&mut self.used_float, reg),
-        }
-    }
-
-    pub fn get(&self, local: LocalId) -> Option<PhysReg> {
-        self.by_local.get(&local.raw()).copied()
-    }
-
-    pub fn used_int_regs(&self) -> &[PhysReg] {
-        &self.used_int
-    }
-
-    pub fn used_float_regs(&self) -> &[PhysReg] {
-        &self.used_float
-    }
-}
-
-fn push_unique(regs: &mut Vec<PhysReg>, reg: PhysReg) {
-    if !regs.contains(&reg) {
-        regs.push(reg);
     }
 }

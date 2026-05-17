@@ -19,8 +19,7 @@ source -> AST -> direct RV64GC assembly
 ```
 
 `src/codegen/riscv.rs`、`--emit-ast-asm` 和 `STARLIGHT_BACKEND=ast`
-已不再属于本项目。`--emit-mir-asm` 是保留的 MIR 调试后端，不是默认
-`-S` 路径。
+已不再属于本项目。旧 MIR-to-RISC-V 调试后端也已删除；MIR 只保留 IR dump 和优化输入职责。
 
 ## 当前入口
 
@@ -28,8 +27,6 @@ source -> AST -> direct RV64GC assembly
 
 - `compile_to_asm`：默认公开汇编入口，调用 `build_lir` 后交给
   `LirRiscvCodegen`。
-- `compile_to_asm_via_mir`：调试入口，运行可选 MIR O1 后交给
-  `MirRiscvCodegen`。
 - `build_typed_hir` / `compile_to_hir_dump`：语义 HIR 构建和转储。
 - `build_mir` / `compile_to_mir_dump`：CFG MIR 构建和转储。
 - `build_ssa_with_options` / `compile_to_ssa_dump_with_options`：可选 MIR O1
@@ -47,7 +44,6 @@ compiler testcase.sy --emit-hir -o testcase.hir
 compiler testcase.sy --emit-mir -o testcase.mir
 compiler testcase.sy --emit-ssa -o testcase.ssa
 compiler testcase.sy --emit-lir -o testcase.lir
-compiler testcase.sy --emit-mir-asm -o testcase.s
 ```
 
 ## 已完成的里程碑

@@ -11,9 +11,7 @@ and late cleanup.
 HIR -> MIR -> optional MIR O1 passes -> LIR candidates -> LIR cleanup/regalloc -> RISC-V assembly
 ```
 
-The default `compile_to_asm` path now emits assembly from LIR. The old MIR
-emitter is still kept behind `--emit-mir-asm` for debugging and differential
-inspection, but it is no longer the production `-S` path.
+The default `compile_to_asm` path emits assembly from LIR. The old MIR-to-RISC-V emitter has been removed, so MIR remains available as an IR dump rather than an assembly backend.
 
 Without `-O1`, `build_lir` lowers MIR directly through `src/lir/lower.rs`.
 With `-O1`, it builds two candidates:

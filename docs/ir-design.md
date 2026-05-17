@@ -155,7 +155,6 @@ compiler testcase.sy --emit-hir -o testcase.hir
 compiler testcase.sy --emit-mir -o testcase.mir
 compiler testcase.sy --emit-ssa -o testcase.ssa
 compiler testcase.sy --emit-lir -o testcase.lir
-compiler testcase.sy --emit-mir-asm -o testcase.s
 ```
 
 默认汇编后端在每次 MIR 变更后必须继续通过完整的功能测试套件。
@@ -247,7 +246,7 @@ Rvalue = Use(Operand) | Unary | Binary | Cast | AddressOf(Place) | Load(Place)
 
 默认 RISC-V 降级消费 LIR，而非 HIR 或 AST。MIR 是目标无关 CFG 和
 优化边界；LIR 是默认后端 IR，负责把可寄存器分配的 scalar vreg 与仍需
-内存身份的 frame object 分开。`--emit-mir-asm` 保留为调试后端入口。
+内存身份的 frame object 分开。旧 MIR-to-RISC-V 调试后端已删除。
 
 LIR/RISC-V 后端拥有：
 

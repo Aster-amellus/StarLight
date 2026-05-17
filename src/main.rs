@@ -4,8 +4,8 @@ use std::process::ExitCode;
 use std::thread;
 
 use starlight_compiler::{
-    CompileOptions, compile_to_asm, compile_to_asm_via_mir, compile_to_hir_dump,
-    compile_to_lir_dump, compile_to_mir_dump, compile_to_ssa_dump_with_options,
+    CompileOptions, compile_to_asm, compile_to_hir_dump, compile_to_lir_dump, compile_to_mir_dump,
+    compile_to_ssa_dump_with_options,
 };
 
 #[derive(Debug)]
@@ -22,7 +22,6 @@ enum OutputMode {
     Hir,
     Lir,
     Mir,
-    MirAssembly,
     Ssa,
 }
 
@@ -74,12 +73,6 @@ fn run() -> Result<(), String> {
                 optimize: cli.optimize,
             },
         ),
-        OutputMode::MirAssembly => compile_to_asm_via_mir(
-            &source,
-            CompileOptions {
-                optimize: cli.optimize,
-            },
-        ),
     }
     .map_err(|err| err.to_string())?;
     fs::write(&cli.output, output).map_err(|err| format!("failed to write '{}': {err}", cli.output))
@@ -114,10 +107,6 @@ fn parse_cli(args: Vec<String>) -> Result<Cli, String> {
                 set_output_mode(&mut mode, OutputMode::Lir)?;
                 i += 1;
             }
-            "--emit-mir-asm" => {
-                set_output_mode(&mut mode, OutputMode::MirAssembly)?;
-                i += 1;
-            }
             "-O1" => {
                 optimize = true;
                 i += 1;
@@ -146,7 +135,8 @@ fn parse_cli(args: Vec<String>) -> Result<Cli, String> {
         output: output.ok_or_else(|| "missing output path; pass -o <file>".to_string())?,
         optimize,
         mode: mode.ok_or_else(|| {
-            "missing output mode; pass -S, --emit-hir, --emit-mir, --emit-ssa, --emit-lir, or --emit-mir-asm".to_string()
+            "missing output mode; pass -S, --emit-hir, --emit-mir, --emit-ssa, or --emit-lir"
+                .to_string()
         })?,
     })
 }
@@ -155,7 +145,7 @@ fn set_output_mode(mode: &mut Option<OutputMode>, new_mode: OutputMode) -> Resul
     if let Some(old_mode) = mode {
         if *old_mode != new_mode {
             return Err(
-                "-S, --emit-hir, --emit-mir, --emit-ssa, --emit-lir, and --emit-mir-asm are mutually exclusive"
+                "-S, --emit-hir, --emit-mir, --emit-ssa, and --emit-lir are mutually exclusive"
                     .to_string(),
             );
         }
@@ -237,18 +227,6 @@ mod tests {
         assert_eq!(cli.output, "testcase.ssa");
         assert!(!cli.optimize);
         assert_eq!(cli.mode, OutputMode::Ssa);
-    }
-
-    #[test]
-    fn parses_mir_assembly_mode() {
-        let cli = match parse_cli(args(&["testcase.sy", "--emit-mir-asm", "-o", "testcase.s"])) {
-            Ok(cli) => cli,
-            Err(err) => panic!("{err}"),
-        };
-        assert_eq!(cli.input, "testcase.sy");
-        assert_eq!(cli.output, "testcase.s");
-        assert!(!cli.optimize);
-        assert_eq!(cli.mode, OutputMode::MirAssembly);
     }
 
     #[test]
