@@ -213,6 +213,9 @@ BENCH_CASES="h-1-01 h-1-02 h-1-03 h-9-01 h-9-02 h-9-03" \
   可证明回边和可证明 IV 更新位置；不要为了覆盖 case 破坏 CFG 安全条件。
 - 增加行基址加列指针递推：把 `base[i * C + j]` 的内层循环降为
   `row_base + j` 或列指针自增。
+- 已完成第一步：MIR `LoopAddressStrengthReduce` 可识别
+  `base[row + j + c]` 中 loop-invariant `row` prefix，并规范成
+  `Index(Index(base, row), j + c)` 后创建递推 pointer。
 - 在 LIR 层保留可复用的邻接行指针，为 `gameoflife-oscillator` 和
   `gameoflife-p61glidergun` 的 8 邻域访问减少重复地址构造。
 - 为每个新规则记录触发计数或在 dump 中可观察的形态，避免 silent no-op。

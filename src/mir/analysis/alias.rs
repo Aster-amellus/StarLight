@@ -10,6 +10,7 @@ pub enum MemoryKey {
     Global(u32),
     DerefLocal(u32),
     ConstIndex { base: MemoryBase, repr: String },
+    ExactPlace { base: MemoryBase, repr: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -80,6 +81,18 @@ impl AliasFacts {
             return None;
         };
         Some(MemoryKey::DerefLocal(local.raw()))
+    }
+
+    pub fn exact_place_key(&self, place: &Place) -> Option<MemoryKey> {
+        match place {
+            Place::Local(_) => None,
+            Place::Global(_) | Place::Deref(_) | Place::Index { .. } => {
+                Some(MemoryKey::ExactPlace {
+                    base: self.place_base(place),
+                    repr: format!("{place:?}"),
+                })
+            }
+        }
     }
 
     pub fn place_base(&self, place: &Place) -> MemoryBase {
@@ -192,7 +205,7 @@ fn key_base(key: &MemoryKey) -> MemoryBase {
         MemoryKey::Local(local) => MemoryBase::Local(*local),
         MemoryKey::Global(symbol) => MemoryBase::Global(*symbol),
         MemoryKey::DerefLocal(local) => MemoryBase::DerefLocal(*local),
-        MemoryKey::ConstIndex { base, .. } => *base,
+        MemoryKey::ConstIndex { base, .. } | MemoryKey::ExactPlace { base, .. } => *base,
     }
 }
 

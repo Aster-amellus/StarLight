@@ -97,12 +97,12 @@ fn record_local_load(
 ) {
     match rvalue {
         Rvalue::Use(Operand::Copy(place)) => {
-            if let Some(key) = alias.precise_place_key(place) {
+            if let Some(key) = load_cache_key(place, alias) {
                 memory.insert(key, cached_copy_local(local));
             }
         }
         Rvalue::Load(place) => {
-            if let Some(key) = alias.precise_place_key(place) {
+            if let Some(key) = load_cache_key(place, alias) {
                 memory.insert(key, cached_copy_local(local));
             }
         }
@@ -117,7 +117,7 @@ fn record_memory_write(
     memory: &mut BTreeMap<MemoryKey, CachedValue>,
     alias: &AliasFacts,
 ) {
-    let Some(key) = alias.precise_place_key(place) else {
+    let Some(key) = load_cache_key(place, alias) else {
         return;
     };
     let Rvalue::Use(value) = rvalue else {
@@ -233,7 +233,7 @@ fn rewrite_operand(
     match operand {
         Operand::Const(_) | Operand::Move(_) => {}
         Operand::Copy(place) => {
-            if let Some(key) = alias.precise_place_key(place) {
+            if let Some(key) = load_cache_key(place, alias) {
                 if let Some(cached) = memory.get(&key) {
                     *operand = cached.value.clone();
                     return;
@@ -269,6 +269,12 @@ fn cached_copy_local(local: LocalId) -> CachedValue {
         value: Operand::Copy(Box::new(Place::Local(local))),
         uses: vec![local],
     }
+}
+
+fn load_cache_key(place: &Place, alias: &AliasFacts) -> Option<MemoryKey> {
+    alias
+        .precise_place_key(place)
+        .or_else(|| alias.exact_place_key(place))
 }
 
 fn kill_may_alias_place(

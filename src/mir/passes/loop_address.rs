@@ -94,10 +94,11 @@ struct Candidate {
     use_count: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct AffineIndex {
     base: LocalId,
     offset: i32,
+    prefix: Option<Operand>,
 }
 
 fn unique_goto_preheader(
@@ -306,7 +307,7 @@ fn affine_defs_for_induction(
             {
                 continue;
             }
-            if let Some(affine) = affine_rvalue(rvalue, induction, &defs) {
+            if let Some(affine) = affine_rvalue(rvalue, induction, &defs, def_counts) {
                 defs.insert(*local, affine);
             }
         }
@@ -318,6 +319,7 @@ fn affine_rvalue(
     rvalue: &Rvalue,
     induction: LocalId,
     defs: &HashMap<LocalId, AffineIndex>,
+    def_counts: &HashMap<LocalId, usize>,
 ) -> Option<AffineIndex> {
     match rvalue {
         Rvalue::Use(operand) => affine_operand(operand, induction, defs),
@@ -328,25 +330,28 @@ fn affine_rvalue(
             ty: ScalarType::I32,
         } => match op {
             MirBinaryOp::Add => {
-                if let Some(lhs) = affine_operand(lhs, induction, defs) {
-                    const_i32(rhs).map(|offset| AffineIndex {
-                        base: lhs.base,
-                        offset: lhs.offset.wrapping_add(offset),
-                    })
-                } else if let Some(rhs) = affine_operand(rhs, induction, defs) {
-                    const_i32(lhs).map(|offset| AffineIndex {
-                        base: rhs.base,
-                        offset: rhs.offset.wrapping_add(offset),
-                    })
+                let lhs_affine = affine_operand(lhs, induction, defs);
+                let rhs_affine = affine_operand(rhs, induction, defs);
+                if lhs_affine.is_some() && rhs_affine.is_some() {
+                    None
+                } else if let Some(lhs) = lhs_affine {
+                    if let Some(offset) = const_i32(rhs) {
+                        Some(lhs.with_offset(offset))
+                    } else {
+                        lhs.with_prefix(rhs, induction, def_counts)
+                    }
+                } else if let Some(rhs) = rhs_affine {
+                    if let Some(offset) = const_i32(lhs) {
+                        Some(rhs.with_offset(offset))
+                    } else {
+                        rhs.with_prefix(lhs, induction, def_counts)
+                    }
                 } else {
                     None
                 }
             }
             MirBinaryOp::Sub => affine_operand(lhs, induction, defs).and_then(|lhs| {
-                const_i32(rhs).map(|offset| AffineIndex {
-                    base: lhs.base,
-                    offset: lhs.offset.wrapping_sub(offset),
-                })
+                const_i32(rhs).map(|offset| lhs.with_offset(offset.wrapping_neg()))
             }),
             _ => None,
         },
@@ -508,13 +513,57 @@ fn candidate_target(
     if !base_is_loop_invariant(function, base, induction, def_counts) {
         return None;
     }
+    let target_base = prefixed_base_place(base, affine.prefix.clone(), *stride, *element);
     let target = Place::Index {
-        base: base.clone(),
+        base: Box::new(target_base),
         index: copy_local(affine.base),
         stride: *stride,
         element: *element,
     };
     Some((target, *stride, *element, affine.offset))
+}
+
+impl AffineIndex {
+    fn with_offset(self, offset: i32) -> Self {
+        Self {
+            base: self.base,
+            offset: self.offset.wrapping_add(offset),
+            prefix: self.prefix,
+        }
+    }
+
+    fn with_prefix(
+        self,
+        operand: &Operand,
+        induction: LocalId,
+        def_counts: &HashMap<LocalId, usize>,
+    ) -> Option<Self> {
+        if self.prefix.is_some() || !operand_is_affine_prefix(operand, induction, def_counts) {
+            return None;
+        }
+        Some(Self {
+            base: self.base,
+            offset: self.offset,
+            prefix: Some(operand.clone()),
+        })
+    }
+}
+
+fn prefixed_base_place(
+    base: &Place,
+    prefix: Option<Operand>,
+    stride: usize,
+    element: ScalarType,
+) -> Place {
+    match prefix {
+        Some(index) => Place::Index {
+            base: Box::new(base.clone()),
+            index,
+            stride,
+            element,
+        },
+        None => base.clone(),
+    }
 }
 
 fn apply_candidates(
@@ -639,7 +688,12 @@ fn rewrite_place(
                 return;
             };
             let normalized = Place::Index {
-                base: base.clone(),
+                base: Box::new(prefixed_base_place(
+                    base,
+                    affine.prefix.clone(),
+                    *stride,
+                    *element,
+                )),
                 index: copy_local(affine.base),
                 stride: *stride,
                 element: *element,
@@ -755,6 +809,39 @@ fn operand_is_loop_invariant_for_base(
     }
 }
 
+fn operand_is_affine_prefix(
+    operand: &Operand,
+    induction: LocalId,
+    def_counts: &HashMap<LocalId, usize>,
+) -> bool {
+    let Operand::Copy(place) = operand else {
+        return false;
+    };
+    match place.as_ref() {
+        Place::Local(local) => *local != induction && !def_counts.contains_key(local),
+        Place::Global(_) => true,
+        Place::Deref(_) | Place::Index { .. } => {
+            base_is_prefix_loop_invariant(place, induction, def_counts)
+        }
+    }
+}
+
+fn base_is_prefix_loop_invariant(
+    place: &Place,
+    induction: LocalId,
+    def_counts: &HashMap<LocalId, usize>,
+) -> bool {
+    match place {
+        Place::Global(_) => true,
+        Place::Local(local) => *local != induction && !def_counts.contains_key(local),
+        Place::Deref(local) => *local != induction && !def_counts.contains_key(local),
+        Place::Index { base, index, .. } => {
+            base_is_prefix_loop_invariant(base, induction, def_counts)
+                && operand_is_loop_invariant_for_base(index, induction, def_counts)
+        }
+    }
+}
+
 fn affine_operand(
     operand: &Operand,
     induction: LocalId,
@@ -765,8 +852,9 @@ fn affine_operand(
             Place::Local(local) if *local == induction => Some(AffineIndex {
                 base: induction,
                 offset: 0,
+                prefix: None,
             }),
-            Place::Local(local) => defs.get(local).copied(),
+            Place::Local(local) => defs.get(local).cloned(),
             Place::Global(_) | Place::Deref(_) | Place::Index { .. } => None,
         },
         Operand::Const(_) => None,

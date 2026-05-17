@@ -669,7 +669,8 @@ RISC-V backend: target-specific peephole and ABI lowering
   local assignment。该 pass 为函数内部新增 `.tail.acc`，保留左支普通 call，
   把右支参数写入 loop locals 后跳回入口；
 - `LoopAddressStrengthReduce`：在可证明安全的循环中把重复数组地址计算
-  降成递推地址，当前覆盖保守的自然循环和部分条件 latch 形态；
+  降成递推地址，当前覆盖保守的自然循环、部分条件 latch、邻接 index 和
+  `row + col` 这类 loop-invariant prefix flat index；
 - `RemEqZeroToBitAnd` / `AbsRem2ToBitAnd`：把已证明可用的 `% 2` 判定或
   `abs(x) % 2` 类模式改成 bitand；
 - `ReuseUpdateStoreAddress`：复用 update-store 形态中的地址计算，减少

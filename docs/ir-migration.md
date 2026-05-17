@@ -160,6 +160,22 @@ load/store forwarding 在遇到写入时只清除 may-alias 的缓存/last-write
 loop 内没有 may-alias write、load 地址 loop-invariant、且原有支配条件成立时
 启用。该阶段不做 MemorySSA，也不跨 call 保留内存事实。
 
+## 2026-05-18 loop address invariant prefix
+
+`LoopAddressStrengthReduce` 现在除 `i`、`i+c` 外，还识别 flat index 里的
+loop-invariant prefix：`base[row + j + c]` 会规范成
+`Index(Index(base, row), j + c)` 后再创建递推 pointer。数学依据是行优先线性
+地址：
+
+```text
+addr(base[(row + j + c) * stride])
+== addr((base[row * stride])[(j + c) * stride])
+```
+
+该规则只接受 prefix 是 loop-invariant 的 copy place，且仍要求唯一 preheader、
+受支持 latch、IV step 可证明。动态 prefix、loop-defined prefix、pointer deref
+和无法证明的 base 仍保守跳过。
+
 ## 2026-05-18 two-address emit 收敛
 
 RISC-V integer binary lowering 现在对 simple i32 operands 使用 named-register
