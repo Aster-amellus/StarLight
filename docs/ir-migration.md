@@ -129,6 +129,18 @@ STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_re
 9. **use-density spill heuristic**：寄存器分配 spill 选择考虑 use density，
    避免 spill 循环内高频使用的变量。
 
+## 2026-05-18 two-address emit 收敛
+
+RISC-V integer binary lowering 现在对 simple i32 operands 使用 named-register
+路径：lhs 直接进入 `t0`，rhs 直接进入 `t1`，再发 `op t0, t0, t1`。这替代了
+旧路径中的 `lhs -> t0; mv t1, t0; rhs -> t0; op t0, t1, t0`，因此在两个操作数
+都是 vreg/const 的常见路径上少发一条 `mv`，同时不改变非 simple operand 的
+栈保存回退路径。
+
+该规则只改变发射顺序，不改变 MIR/LIR 语义。非交换运算仍保持 lhs/rhs 顺序；
+交换律只由已有 const-lhs/const-rhs 规则处理，避免把 move operand 或复杂 place
+错误重排。
+
 ## 2026-05-17 h-9 sibling 自递归优化
 
 `TailRecursionElim` 现在除了直接自尾递归，还覆盖 RISCV-1 `h-9-01/02/03`

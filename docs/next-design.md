@@ -144,6 +144,9 @@ BENCH_CASES="h-1-01 h-1-02 h-1-03 h-9-01 h-9-02 h-9-03" \
 目标：降低所有 case 中由 three-address LIR 到 RISC-V two-address 指令
 发射产生的 `mv` 爆炸。
 
+- 已完成第一步：simple i32 operands 的通用 binary lowering 改为
+  `lhs -> t0`、`rhs -> t1`、`op t0, t0, t1`，不再固定生成
+  `mv t1, t0`。该规则不重排非交换运算，也不处理复杂 place。
 - 梳理 `src/codegen/riscv/emit/value.rs` 和 `src/codegen/riscv/emit/statement.rs`
   中二元运算的目标寄存器选择，让
   `dst = dst op rhs`、`dst = lhs op dst`、commutative op 三种情况直接复用

@@ -678,7 +678,9 @@ RISC-V backend: target-specific peephole and ABI lowering
 - backend lowering：数组 index 常见路径不再用 `sp` 临时保存 base，2 的幂
   stride 使用 shift；power-of-two signed div/rem 的大 mask 使用合法
   `li + and`，避免非法 `andi`；store-through-address 使用 scratch register
-  保存待写整数值，避免每次写内存都 push/pop 栈顶。
+  保存待写整数值，避免每次写内存都 push/pop 栈顶；simple i32 binary
+  operands 直接按 `lhs -> t0`、`rhs -> t1` 发 named-register 指令，避免
+  旧 two-address 路径中固定的 `mv t1, t0`。
 
 这一阶段参考了 `~/goat_compiler_2025` 的 RV backend pipeline，但只迁移当前
 非 SSA emitter 能安全承载的规则：小立即数 `addiw` 合并、简单常量乘法

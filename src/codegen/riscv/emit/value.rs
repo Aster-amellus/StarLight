@@ -93,19 +93,12 @@ impl LirRiscvCodegen {
                 return Ok(());
             }
         }
+        if ty == ScalarType::I32 {
+            if self.emit_i32_simple_binary(program, function, op, lhs, rhs, cx)? {
+                return Ok(());
+            }
+        }
         self.emit_operand(program, function, lhs, mir_ty, cx)?;
-        if ty == ScalarType::I32 && self.is_simple_int_operand(function, rhs) {
-            cx.line("\tmv t1, t0");
-            self.emit_simple_int_operand(function, rhs, "t0", cx)?;
-            self.emit_i32_binary_from_regs(op, cx)?;
-            return Ok(());
-        }
-        if ty == ScalarType::I32 && self.is_reorderable_simple_int_operand(function, lhs) {
-            self.emit_operand(program, function, rhs, mir_ty, cx)?;
-            self.emit_simple_int_operand(function, lhs, "t1", cx)?;
-            self.emit_i32_binary_from_regs(op, cx)?;
-            return Ok(());
-        }
         self.push_value(mir_ty, cx);
         self.emit_operand(program, function, rhs, mir_ty, cx)?;
         self.pop_lhs_value(mir_ty, cx);
@@ -171,6 +164,36 @@ impl LirRiscvCodegen {
             }
         }
         Ok(())
+    }
+
+    fn emit_i32_simple_binary(
+        &self,
+        program: &LirProgram,
+        function: &LirFunction,
+        op: MirBinaryOp,
+        lhs: &LirOperand,
+        rhs: &LirOperand,
+        cx: &mut LirFunctionContext,
+    ) -> Result<bool, CompileError> {
+        if self.is_simple_int_operand(function, lhs) && self.is_simple_int_operand(function, rhs) {
+            self.emit_simple_int_operand(function, lhs, "t0", cx)?;
+            self.emit_simple_int_operand(function, rhs, "t1", cx)?;
+            return emit_i32_binary_from_named_regs(op, "t0", "t1", cx);
+        }
+        if self.is_simple_int_operand(function, rhs)
+            && !self.is_reorderable_simple_int_operand(function, lhs)
+        {
+            self.emit_operand(program, function, lhs, MirType::I32, cx)?;
+            self.emit_simple_int_operand(function, rhs, "t1", cx)?;
+            return emit_i32_binary_from_named_regs(op, "t0", "t1", cx);
+        }
+        if self.is_reorderable_simple_int_operand(function, lhs) {
+            self.emit_operand(program, function, rhs, MirType::I32, cx)?;
+            self.emit_simple_int_operand(function, lhs, "t1", cx)?;
+            self.emit_i32_binary_from_regs(op, cx)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub(super) fn emit_i32_const_rhs_binary(

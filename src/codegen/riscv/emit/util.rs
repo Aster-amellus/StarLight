@@ -117,14 +117,14 @@ pub(super) fn emit_i32_binary_from_named_regs(
         MirBinaryOp::Add => cx.line(format!("\taddw {dst}, {dst}, {rhs}")),
         MirBinaryOp::Sub => cx.line(format!("\tsubw {dst}, {dst}, {rhs}")),
         MirBinaryOp::Mul => cx.line(format!("\tmulw {dst}, {dst}, {rhs}")),
+        MirBinaryOp::Div => cx.line(format!("\tdivw {dst}, {dst}, {rhs}")),
+        MirBinaryOp::Rem => cx.line(format!("\tremw {dst}, {dst}, {rhs}")),
         MirBinaryOp::BitAnd => cx.line(format!("\tand {dst}, {dst}, {rhs}")),
         MirBinaryOp::BitOr => cx.line(format!("\tor {dst}, {dst}, {rhs}")),
         MirBinaryOp::BitXor => cx.line(format!("\txor {dst}, {dst}, {rhs}")),
         MirBinaryOp::Shl => cx.line(format!("\tsllw {dst}, {dst}, {rhs}")),
         MirBinaryOp::Shr => cx.line(format!("\tsraw {dst}, {dst}, {rhs}")),
-        MirBinaryOp::Div | MirBinaryOp::Rem | MirBinaryOp::And | MirBinaryOp::Or => {
-            return Ok(false);
-        }
+        MirBinaryOp::And | MirBinaryOp::Or => return Ok(false),
     }
     Ok(true)
 }
