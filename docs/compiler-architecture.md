@@ -687,8 +687,9 @@ RISC-V backend: target-specific peephole and ABI lowering
 这一阶段参考了 `~/goat_compiler_2025` 的 RV backend pipeline，但只迁移当前
 非 SSA emitter 能安全承载的规则：小立即数 `addiw` 合并、简单常量乘法
 strength reduction、useless move/fallthrough jump cleanup。goat 的 `Mem2Reg`、
-`GVN`、`Alias`、`DSE`、`LICM`、`SCEV` 仍应等 LIR/SSA 和分析基础补齐后再做；
-当前只落地了 SSA dump 上的标量 cleanup 和 MIR 中单块 exact-alias DSE。
+`GVN`、`MemorySSA`、`SCEV` 仍应等 LIR/SSA 和分析基础补齐后再做；当前已落地
+SSA dump 上的标量 cleanup，以及 MIR `AliasFacts` 支撑的单块 DSE、
+load/store forwarding 和保守 LICM load 判定。
 `DigitExtract` 是一个有明确边界的比赛热点 idiom pass：只对名字和签名匹配、
 且函数体是小型纯标量 div/rem 逻辑的 `getNumPos` 生效，不作为通用 C
 语义的函数等价替换。
@@ -708,8 +709,10 @@ pass 先保留左支普通 call 得到 `left = F(lhs_args)`，再令
 - `mem2reg-lite`：已落地为后端 v1 线性扫描 scalar register allocation；
 - `LoopInvariantCodeMotion-lite`：只提升无 call/store 影响的简单循环不变量；
 - `StrengthReduction`：数组 stride 乘法、乘以 2 的幂改 shift；
-- conservative alias analysis：当前 `DeadStoreElim` 只证明不同 local/global
-  object 以及常量下标对象的 exact non-alias，所有 pointer param 和动态下标保守 alias。
+- conservative alias analysis：`src/mir/analysis/alias.rs` 把 memory object
+  归一为 local/global/deref-local/const-index/unknown；不同 local/global
+  证明 `NoAlias`，相同 exact key 证明 `MustAlias`，pointer param、deref 和
+  动态下标仍保守 `MayAlias`。
 - `src/mir/analysis/lib.rs` 已提供 CFG predecessor/successor、dominator、
   dominance frontier、natural loop 和 `SsaLitePlan`。LIR lowering 现在用
   `SsaLitePlan` 决定 scalar local 进入 vreg 还是 frame object。

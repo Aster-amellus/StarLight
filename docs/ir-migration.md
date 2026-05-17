@@ -147,6 +147,19 @@ use；在 BOOM/RV64GC 上，避免热点 vreg spill 能减少与真实数组访�
 `ld/sd`。该改动不改变 liveness、ABI 或寄存器类别约束；若寄存器不足，仍会
 按现有策略保守地让部分 vreg 留在 frame slot。
 
+## 2026-05-18 conservative MIR alias facts
+
+`src/mir/analysis/alias.rs` 新增共享 `AliasFacts`，把 memory access 归一为
+local、global、deref-local、constant-index 和 unknown。当前数学边界是：
+不同 local/global object 为 `NoAlias`；完全相同的 precise key 为 `MustAlias`；
+pointer param、deref-local、dynamic index 和 unknown 都是 `MayAlias`。
+
+`DeadStoreElim`、`LoadStoreForward` 和 `LicmLite` 已改用该共享事实。DSE 和
+load/store forwarding 在遇到写入时只清除 may-alias 的缓存/last-write，而
+不再把无关 global/local/constant-index 全部清空。LICM 的 load hoist 只在
+loop 内没有 may-alias write、load 地址 loop-invariant、且原有支配条件成立时
+启用。该阶段不做 MemorySSA，也不跨 call 保留内存事实。
+
 ## 2026-05-18 two-address emit 收敛
 
 RISC-V integer binary lowering 现在对 simple i32 operands 使用 named-register

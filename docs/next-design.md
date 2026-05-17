@@ -175,7 +175,22 @@ BENCH_CASES="h-1-01 h-1-02 h-1-03 h-9-01 h-9-02 h-9-03" \
 验收：`mm/matmul/transpose/gameoflife` 的 frame reference 不上升，热点 vreg
 更少落到 stack；functional/h_functional 仍为 0 fail。
 
-### P3 Floating-Point Emit
+### P3 Conservative Alias And Memory Cleanup
+
+目标：减少无关 memory write 对 DSE、load/store forwarding 和 LICM 的误杀。
+
+- 已完成第一步：`AliasFacts` 归一 local/global/deref-local/const-index/unknown，
+  exact key 为 `MustAlias`，不同 local/global 为 `NoAlias`，pointer/dynamic
+  访问保守 `MayAlias`。
+- 已接入 `DeadStoreElim`、`LoadStoreForward` 和 `LicmLite`。写入只杀
+  may-alias 的 memory fact；call 仍清空所有 memory fact。
+- 后续如果继续扩展，应先补 escape/param no-alias 证明，再考虑 MemorySSA；
+  不要在当前 pass 里按字符串猜测动态数组不别名。
+
+验收：functional/h_functional 仍为 0 fail；memory-heavy case 指令数不因
+保守清空过多而倒退。
+
+### P3.5 Floating-Point Emit
 
 目标：降低 `h-2-01/02/03` 的浮点路径开销，同时保持 soft/hard-float ABI
 边界清楚。

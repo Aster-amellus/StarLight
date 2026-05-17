@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::error::CompileError;
+use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
 use crate::mir::passes::MirPass;
 use crate::mir::{
     BasicBlock, BasicBlockId, LocalId, MirFunction, MirProgram, Operand, Place, Rvalue, Statement,
@@ -29,6 +30,7 @@ impl MirPass for LoadStoreForward {
 }
 
 fn forward_function(function: &mut MirFunction) -> Result<(), CompileError> {
+    let alias = AliasFacts::new(function);
     let pred_count = predecessor_counts(function)?;
     let mut incoming = vec![None; function.blocks.len()];
     let block_ids = function.blocks.ids().collect::<Vec<_>>();
@@ -39,7 +41,7 @@ fn forward_function(function: &mut MirFunction) -> Result<(), CompileError> {
             let Some(block) = function.blocks.get_mut(block_id) else {
                 return Err(CompileError::new("internal error: missing MIR block"));
             };
-            forward_block(block, &mut memory);
+            forward_block(block, &mut memory, &alias);
             forward_successors(block)
         };
         for target in targets {
@@ -52,46 +54,55 @@ fn forward_function(function: &mut MirFunction) -> Result<(), CompileError> {
     Ok(())
 }
 
-fn forward_block(block: &mut BasicBlock, memory: &mut BTreeMap<String, CachedValue>) {
+fn forward_block(
+    block: &mut BasicBlock,
+    memory: &mut BTreeMap<MemoryKey, CachedValue>,
+    alias: &AliasFacts,
+) {
     for statement in &mut block.statements {
         match statement {
             Statement::Assign { place, rvalue } => {
-                rewrite_place_operands(place, memory);
-                rewrite_rvalue_operands(rvalue, memory);
+                rewrite_place_operands(place, memory, alias);
+                rewrite_rvalue_operands(rvalue, memory, alias);
                 match place {
                     Place::Local(local) => {
                         kill_local(*local, memory);
-                        record_local_load(*local, rvalue, memory);
+                        record_local_load(*local, rvalue, memory, alias);
                     }
                     Place::Global(_) | Place::Deref(_) | Place::Index { .. } => {
-                        memory.clear();
-                        record_memory_write(place, rvalue, memory);
+                        kill_may_alias_place(place, memory, alias);
+                        record_memory_write(place, rvalue, memory, alias);
                     }
                 }
             }
             Statement::Store { address, value, .. } => {
-                rewrite_operand(address, memory);
-                rewrite_operand(value, memory);
-                memory.clear();
+                rewrite_operand(address, memory, alias);
+                rewrite_operand(value, memory, alias);
+                kill_may_alias_address(address, memory, alias);
             }
             Statement::ZeroInit { place, .. } => {
-                rewrite_place_operands(place, memory);
-                memory.clear();
+                rewrite_place_operands(place, memory, alias);
+                kill_may_alias_place(place, memory, alias);
             }
         }
     }
-    rewrite_terminator(&mut block.terminator, memory);
+    rewrite_terminator(&mut block.terminator, memory, alias);
 }
 
-fn record_local_load(local: LocalId, rvalue: &Rvalue, memory: &mut BTreeMap<String, CachedValue>) {
+fn record_local_load(
+    local: LocalId,
+    rvalue: &Rvalue,
+    memory: &mut BTreeMap<MemoryKey, CachedValue>,
+    alias: &AliasFacts,
+) {
     match rvalue {
         Rvalue::Use(Operand::Copy(place)) => {
-            if let Some(key) = memory_place_key(place) {
+            if let Some(key) = alias.precise_place_key(place) {
                 memory.insert(key, cached_copy_local(local));
             }
         }
         Rvalue::Load(place) => {
-            if let Some(key) = memory_place_key(place) {
+            if let Some(key) = alias.precise_place_key(place) {
                 memory.insert(key, cached_copy_local(local));
             }
         }
@@ -100,8 +111,13 @@ fn record_local_load(local: LocalId, rvalue: &Rvalue, memory: &mut BTreeMap<Stri
     }
 }
 
-fn record_memory_write(place: &Place, rvalue: &Rvalue, memory: &mut BTreeMap<String, CachedValue>) {
-    let Some(key) = memory_place_key(place) else {
+fn record_memory_write(
+    place: &Place,
+    rvalue: &Rvalue,
+    memory: &mut BTreeMap<MemoryKey, CachedValue>,
+    alias: &AliasFacts,
+) {
+    let Some(key) = alias.precise_place_key(place) else {
         return;
     };
     let Rvalue::Use(value) = rvalue else {
@@ -121,22 +137,26 @@ fn record_memory_write(place: &Place, rvalue: &Rvalue, memory: &mut BTreeMap<Str
     }
 }
 
-fn rewrite_terminator(terminator: &mut Terminator, memory: &mut BTreeMap<String, CachedValue>) {
+fn rewrite_terminator(
+    terminator: &mut Terminator,
+    memory: &mut BTreeMap<MemoryKey, CachedValue>,
+    alias: &AliasFacts,
+) {
     match terminator {
         Terminator::Goto(_) | Terminator::Unreachable => {}
-        Terminator::SwitchBool { discr, .. } => rewrite_operand(discr, memory),
+        Terminator::SwitchBool { discr, .. } => rewrite_operand(discr, memory, alias),
         Terminator::Call {
             args, destination, ..
         } => {
             for arg in args {
-                rewrite_operand(arg, memory);
+                rewrite_operand(arg, memory, alias);
             }
             if let Some(destination) = destination {
-                rewrite_place_operands(destination, memory);
+                rewrite_place_operands(destination, memory, alias);
             }
             memory.clear();
         }
-        Terminator::Return(Some(value)) => rewrite_operand(value, memory),
+        Terminator::Return(Some(value)) => rewrite_operand(value, memory, alias),
         Terminator::Return(None) => {}
     }
 }
@@ -187,44 +207,58 @@ fn block_index(function: &MirFunction, block_id: BasicBlockId) -> Result<usize, 
     }
 }
 
-fn rewrite_rvalue_operands(rvalue: &mut Rvalue, memory: &BTreeMap<String, CachedValue>) {
+fn rewrite_rvalue_operands(
+    rvalue: &mut Rvalue,
+    memory: &BTreeMap<MemoryKey, CachedValue>,
+    alias: &AliasFacts,
+) {
     match rvalue {
-        Rvalue::Use(operand) => rewrite_operand(operand, memory),
-        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => rewrite_operand(arg, memory),
+        Rvalue::Use(operand) => rewrite_operand(operand, memory, alias),
+        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => rewrite_operand(arg, memory, alias),
         Rvalue::Binary { lhs, rhs, .. } => {
-            rewrite_operand(lhs, memory);
-            rewrite_operand(rhs, memory);
+            rewrite_operand(lhs, memory, alias);
+            rewrite_operand(rhs, memory, alias);
         }
-        Rvalue::AddressOf(place) | Rvalue::Load(place) => rewrite_place_operands(place, memory),
+        Rvalue::AddressOf(place) | Rvalue::Load(place) => {
+            rewrite_place_operands(place, memory, alias)
+        }
     }
 }
 
-fn rewrite_operand(operand: &mut Operand, memory: &BTreeMap<String, CachedValue>) {
+fn rewrite_operand(
+    operand: &mut Operand,
+    memory: &BTreeMap<MemoryKey, CachedValue>,
+    alias: &AliasFacts,
+) {
     match operand {
         Operand::Const(_) | Operand::Move(_) => {}
         Operand::Copy(place) => {
-            if let Some(key) = memory_place_key(place) {
+            if let Some(key) = alias.precise_place_key(place) {
                 if let Some(cached) = memory.get(&key) {
                     *operand = cached.value.clone();
                     return;
                 }
             }
-            rewrite_place_operands(place, memory);
+            rewrite_place_operands(place, memory, alias);
         }
     }
 }
 
-fn rewrite_place_operands(place: &mut Place, memory: &BTreeMap<String, CachedValue>) {
+fn rewrite_place_operands(
+    place: &mut Place,
+    memory: &BTreeMap<MemoryKey, CachedValue>,
+    alias: &AliasFacts,
+) {
     match place {
         Place::Local(_) | Place::Global(_) | Place::Deref(_) => {}
         Place::Index { base, index, .. } => {
-            rewrite_place_operands(base, memory);
-            rewrite_operand(index, memory);
+            rewrite_place_operands(base, memory, alias);
+            rewrite_operand(index, memory, alias);
         }
     }
 }
 
-fn kill_local(local: LocalId, memory: &mut BTreeMap<String, CachedValue>) {
+fn kill_local(local: LocalId, memory: &mut BTreeMap<MemoryKey, CachedValue>) {
     memory.retain(|_, cached| {
         !cached.uses.contains(&local) && !operand_mentions_local(&cached.value, local)
     });
@@ -237,11 +271,20 @@ fn cached_copy_local(local: LocalId) -> CachedValue {
     }
 }
 
-fn memory_place_key(place: &Place) -> Option<String> {
-    match place {
-        Place::Local(_) => None,
-        Place::Global(_) | Place::Deref(_) | Place::Index { .. } => Some(format!("{place:?}")),
-    }
+fn kill_may_alias_place(
+    place: &Place,
+    memory: &mut BTreeMap<MemoryKey, CachedValue>,
+    alias: &AliasFacts,
+) {
+    memory.retain(|key, _| !alias.key_may_alias_place(key, place));
+}
+
+fn kill_may_alias_address(
+    address: &Operand,
+    memory: &mut BTreeMap<MemoryKey, CachedValue>,
+    alias: &AliasFacts,
+) {
+    memory.retain(|key, _| !alias.key_may_alias_address(key, address));
 }
 
 fn is_cacheable_value(value: &Operand) -> bool {

@@ -1,3 +1,5 @@
+pub mod alias;
+
 use std::collections::{HashMap, HashSet};
 
 use crate::mir::{
