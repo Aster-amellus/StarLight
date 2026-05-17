@@ -229,7 +229,6 @@ struct InductionInfo {
     step: i32,
 }
 
-
 fn analyze_latch(
     function: &MirFunction,
     natural_loop: &NaturalLoop,
@@ -278,7 +277,11 @@ fn find_step_one_induction(
             continue;
         };
         for statement in &block.statements {
-            if let Statement::Assign { place: Place::Local(local), .. } = statement {
+            if let Statement::Assign {
+                place: Place::Local(local),
+                ..
+            } = statement
+            {
                 *def_counts.entry(*local).or_default() += 1;
             }
         }
@@ -302,7 +305,10 @@ fn find_step_one_induction(
         }
         if let Some(step) = induction_step(*local, rvalue) {
             if step == 1 || step == -1 {
-                return Ok(InductionInfo { local: *local, step });
+                return Ok(InductionInfo {
+                    local: *local,
+                    step,
+                });
             }
         }
     }
@@ -329,9 +335,7 @@ fn induction_step(local: LocalId, rvalue: &Rvalue) -> Option<i32> {
                 None
             }
         }
-        MirBinaryOp::Sub if operand_local(lhs) == Some(local) => {
-            operand_const_i32(rhs).map(|v| -v)
-        }
+        MirBinaryOp::Sub if operand_local(lhs) == Some(local) => operand_const_i32(rhs).map(|v| -v),
         _ => None,
     }
 }
@@ -370,7 +374,11 @@ fn loop_defined_locals(
             continue;
         };
         for statement in &block.statements {
-            if let Statement::Assign { place: Place::Local(local), .. } = statement {
+            if let Statement::Assign {
+                place: Place::Local(local),
+                ..
+            } = statement
+            {
                 if !locals.contains(local) {
                     locals.push(*local);
                 }
@@ -391,7 +399,11 @@ fn remap_statement(statement: &Statement, local_map: &BTreeMap<u32, LocalId>) ->
             value: remap_operand(value, local_map),
             ty: *ty,
         },
-        Statement::ZeroInit { place, elements, element } => Statement::ZeroInit {
+        Statement::ZeroInit {
+            place,
+            elements,
+            element,
+        } => Statement::ZeroInit {
             place: remap_place(place, local_map),
             elements: *elements,
             element: *element,
@@ -405,9 +417,7 @@ fn remap_terminator(
     local_map: &BTreeMap<u32, LocalId>,
 ) -> Terminator {
     match terminator {
-        Terminator::Goto(target) => {
-            Terminator::Goto(remap_block(*target, block_map))
-        }
+        Terminator::Goto(target) => Terminator::Goto(remap_block(*target, block_map)),
         Terminator::SwitchBool {
             discr,
             false_target,
@@ -417,8 +427,15 @@ fn remap_terminator(
             false_target: remap_block(*false_target, block_map),
             true_target: remap_block(*true_target, block_map),
         },
-        Terminator::Return(value) => Terminator::Return(value.as_ref().map(|v| remap_operand(v, local_map))),
-        Terminator::Call { callee, args, destination, target } => Terminator::Call {
+        Terminator::Return(value) => {
+            Terminator::Return(value.as_ref().map(|v| remap_operand(v, local_map)))
+        }
+        Terminator::Call {
+            callee,
+            args,
+            destination,
+            target,
+        } => Terminator::Call {
             callee: *callee,
             args: args.iter().map(|a| remap_operand(a, local_map)).collect(),
             destination: destination.as_ref().map(|p| remap_place(p, local_map)),
@@ -437,7 +454,12 @@ fn remap_place(place: &Place, local_map: &BTreeMap<u32, LocalId>) -> Place {
         Place::Local(local) => Place::Local(remap_local(*local, local_map)),
         Place::Global(symbol) => Place::Global(*symbol),
         Place::Deref(local) => Place::Deref(remap_local(*local, local_map)),
-        Place::Index { base, index, stride, element } => Place::Index {
+        Place::Index {
+            base,
+            index,
+            stride,
+            element,
+        } => Place::Index {
             base: Box::new(remap_place(base, local_map)),
             index: remap_operand(index, local_map),
             stride: *stride,

@@ -455,7 +455,11 @@ impl LirRiscvCodegen {
                     self.emit_place_addr(program, function, place, cx)?;
                     cx.line("\tmv t3, t0");
                     self.emit_simple_int_rvalue(function, rvalue, "t0", cx)?;
-                    let store_op = if matches!(ty, MirType::Pointer { .. }) { "sd" } else { "sw" };
+                    let store_op = if matches!(ty, MirType::Pointer { .. }) {
+                        "sd"
+                    } else {
+                        "sw"
+                    };
                     cx.line(format!("\t{store_op} t0, 0(t3)"));
                     return Ok(());
                 }
@@ -466,16 +470,12 @@ impl LirRiscvCodegen {
                 // When value is a simple int operand, compute address first into t3,
                 // then value into t0 — no preserve/restore needed.
                 let address_ty = self.operand_type(program, function, address, cx)?;
-                if *ty == ScalarType::I32
-                    && self.is_simple_int_operand(function, value)
-                {
+                if *ty == ScalarType::I32 && self.is_simple_int_operand(function, value) {
                     self.emit_operand(program, function, address, address_ty, cx)?;
                     cx.line("\tmv t3, t0");
                     self.emit_simple_int_operand(function, value, "t0", cx)?;
                     self.emit_store_value_to_addr(*ty, "t3", cx);
-                } else if *ty == ScalarType::I32
-                    && self.is_simple_int_operand(function, address)
-                {
+                } else if *ty == ScalarType::I32 && self.is_simple_int_operand(function, address) {
                     self.emit_simple_int_operand(function, address, "t3", cx)?;
                     self.emit_operand(program, function, value, scalar_mir_type(*ty), cx)?;
                     self.emit_store_value_to_addr(*ty, "t3", cx);
@@ -1931,7 +1931,10 @@ impl LirRiscvCodegen {
     fn emit_scale_index_to(&self, stride: usize, dst: &str, cx: &mut LirFunctionContext) {
         let byte_stride = (stride as i64) * 4;
         if byte_stride > 0 && (byte_stride & (byte_stride - 1)) == 0 {
-            cx.line(format!("\tslli {dst}, {dst}, {}", byte_stride.trailing_zeros()));
+            cx.line(format!(
+                "\tslli {dst}, {dst}, {}",
+                byte_stride.trailing_zeros()
+            ));
         } else if byte_stride <= 0 || !emit_i64_scale_const_to(byte_stride, dst, cx) {
             cx.line(format!("\tli t4, {byte_stride}"));
             cx.line(format!("\tmul {dst}, {dst}, t4"));
@@ -2442,9 +2445,9 @@ fn resolve_copy_chain(
             return None;
         }
         // Find the single assignment to current
-        let def = statements.iter().rev().find(|s| {
-            matches!(s, LirStatement::Assign { place: LirPlace::VReg(v), .. } if *v == current)
-        })?;
+        let def = statements.iter().rev().find(
+            |s| matches!(s, LirStatement::Assign { place: LirPlace::VReg(v), .. } if *v == current),
+        )?;
         match def {
             LirStatement::Assign {
                 rvalue: LirRvalue::Use(LirOperand::Copy(src)),
@@ -2460,7 +2463,11 @@ fn resolve_copy_chain(
                 }
             }
             LirStatement::Assign {
-                rvalue: LirRvalue::Binary { ty: ScalarType::I32, .. },
+                rvalue:
+                    LirRvalue::Binary {
+                        ty: ScalarType::I32,
+                        ..
+                    },
                 ..
             } => return Some(current),
             _ => return None,

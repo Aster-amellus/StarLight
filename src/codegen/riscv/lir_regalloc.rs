@@ -168,7 +168,11 @@ fn allocate_class(
             .max_by_key(|(_, active)| {
                 // Prefer spilling intervals with low use density (few uses per unit length).
                 // This avoids spilling loop-carried variables that are used every iteration.
-                let span = active.interval.end.saturating_sub(active.interval.start).max(1);
+                let span = active
+                    .interval
+                    .end
+                    .saturating_sub(active.interval.start)
+                    .max(1);
                 let density = active.interval.use_count * 1000 / span;
                 (active.interval.end, std::cmp::Reverse(density))
             })

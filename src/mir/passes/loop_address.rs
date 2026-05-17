@@ -708,7 +708,11 @@ fn local_rvalue_is_loop_invariant(
     }
     for (_, block) in function.blocks.iter() {
         for statement in &block.statements {
-            if let Statement::Assign { place: Place::Local(dst), rvalue } = statement {
+            if let Statement::Assign {
+                place: Place::Local(dst),
+                rvalue,
+            } = statement
+            {
                 if *dst == local {
                     return rvalue_is_loop_invariant_for_base(rvalue, induction, def_counts);
                 }
@@ -744,9 +748,7 @@ fn operand_is_loop_invariant_for_base(
     match operand {
         Operand::Const(_) => true,
         Operand::Copy(place) | Operand::Move(place) => match place.as_ref() {
-            Place::Local(local) => {
-                *local != induction && !def_counts.contains_key(local)
-            }
+            Place::Local(local) => *local != induction && !def_counts.contains_key(local),
             Place::Global(_) => true,
             _ => false,
         },
