@@ -1,8 +1,8 @@
 pub mod machine;
+mod regalloc;
 
 mod asm;
-mod lir_emit;
-mod lir_frame;
-mod lir_regalloc;
+#[path = "emit/lib.rs"]
+mod emit;
 
-pub use lir_emit::LirRiscvCodegen;
+pub use emit::LirRiscvCodegen;

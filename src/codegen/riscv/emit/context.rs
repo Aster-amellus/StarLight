@@ -4,9 +4,9 @@ use crate::error::CompileError;
 use crate::lir::{FrameObjectId, LirBlockId, VRegId};
 use crate::mir::MirType;
 
-use super::asm::align_to;
-use super::lir_regalloc::LirRegisterAssignments;
-use super::machine::PhysReg;
+use super::super::asm::align_to;
+use super::super::machine::PhysReg;
+use super::super::regalloc::LirRegisterAssignments;
 
 #[derive(Debug, Clone)]
 pub(crate) struct LirSlot {
