@@ -77,6 +77,7 @@ struct LirLiveInterval {
     end: usize,
     crosses_call: bool,
     use_count: usize,
+    weighted_use_count: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -91,6 +92,7 @@ struct IntervalBuilder {
 struct BlockLiveness {
     start: usize,
     end: usize,
+    loop_depth: usize,
     events: Vec<(usize, Vec<VRegAccess>)>,
     uses: HashSet<u32>,
     defs: HashSet<u32>,
@@ -166,15 +168,19 @@ fn allocate_class(
             .enumerate()
             .filter(|(_, active)| allowed.contains(&active.reg))
             .max_by_key(|(_, active)| {
-                // Prefer spilling intervals with low use density (few uses per unit length).
-                // This avoids spilling loop-carried variables that are used every iteration.
+                // Prefer spilling intervals with low hot-use density. A loop use is weighted
+                // higher than a cold use because spill traffic competes with real memory ops.
                 let span = active
                     .interval
                     .end
                     .saturating_sub(active.interval.start)
                     .max(1);
-                let density = active.interval.use_count * 1000 / span;
-                (active.interval.end, std::cmp::Reverse(density))
+                let density = active.interval.weighted_use_count * 1000 / span;
+                (
+                    active.interval.end,
+                    std::cmp::Reverse(density),
+                    std::cmp::Reverse(active.interval.use_count),
+                )
             })
             .map(|(index, _)| index)
         else {
@@ -272,6 +278,7 @@ fn collect_intervals(function: &LirFunction) -> Vec<LirLiveInterval> {
     solve_liveness(&mut blocks);
     let crosses_call = collect_call_crosses(function, &blocks, &eligible);
     let use_counts = collect_vreg_use_counts(function, &eligible);
+    let weighted_use_counts = collect_weighted_vreg_use_counts(&blocks, &eligible);
 
     let mut builders = HashMap::<u32, IntervalBuilder>::new();
     for block in &blocks {
@@ -299,6 +306,10 @@ fn collect_intervals(function: &LirFunction) -> Vec<LirLiveInterval> {
             end: builder.end,
             crosses_call: crosses_call.contains(&builder.vreg.raw()),
             use_count: use_counts.get(&builder.vreg.raw()).copied().unwrap_or(0),
+            weighted_use_count: weighted_use_counts
+                .get(&builder.vreg.raw())
+                .copied()
+                .unwrap_or(0),
         })
         .collect::<Vec<_>>();
     intervals.sort_by_key(|interval| (interval.start, interval.end, interval.vreg.raw()));
@@ -337,7 +348,8 @@ fn collect_block_liveness(
 ) -> Vec<BlockLiveness> {
     let mut blocks = Vec::new();
     let mut position = 0usize;
-    for (_, block) in function.blocks.iter() {
+    let loop_depths = collect_block_loop_depths(function);
+    for (index, (_, block)) in function.blocks.iter().enumerate() {
         let start = position;
         let mut events = Vec::new();
         let mut uses = HashSet::new();
@@ -359,6 +371,7 @@ fn collect_block_liveness(
         blocks.push(BlockLiveness {
             start,
             end,
+            loop_depth: loop_depths.get(index).copied().unwrap_or(0),
             events,
             uses,
             defs,
@@ -488,6 +501,137 @@ fn collect_vreg_use_counts(
         }
     }
     counts
+}
+
+fn collect_weighted_vreg_use_counts(
+    blocks: &[BlockLiveness],
+    eligible: &HashMap<u32, RegClass>,
+) -> HashMap<u32, usize> {
+    let mut counts = HashMap::new();
+    for block in blocks {
+        let weight = loop_use_weight(block.loop_depth);
+        for (_, accesses) in &block.events {
+            for access in accesses {
+                if let VRegAccess::Use(vreg) = access {
+                    let raw = vreg.raw();
+                    if eligible.contains_key(&raw) {
+                        *counts.entry(raw).or_insert(0) += weight;
+                    }
+                }
+            }
+        }
+    }
+    counts
+}
+
+fn collect_block_loop_depths(function: &LirFunction) -> Vec<usize> {
+    let block_count = function.blocks.len();
+    if block_count == 0 {
+        return Vec::new();
+    }
+
+    let mut successors = vec![Vec::new(); block_count];
+    let mut predecessors = vec![Vec::new(); block_count];
+    for (index, (_, block)) in function.blocks.iter().enumerate() {
+        let succs = terminator_successors(&block.terminator, block_count);
+        successors[index] = succs.clone();
+        for succ in succs {
+            if !predecessors[succ].contains(&index) {
+                predecessors[succ].push(index);
+            }
+        }
+    }
+
+    let entry = function.entry.raw() as usize;
+    if entry >= block_count {
+        return vec![0; block_count];
+    }
+    let dominators = compute_dominators(entry, &predecessors);
+    let mut loop_blocks_by_header = HashMap::<usize, HashSet<usize>>::new();
+    for latch in 0..block_count {
+        for &header in &successors[latch] {
+            if dominators[latch].contains(&header) {
+                loop_blocks_by_header
+                    .entry(header)
+                    .or_default()
+                    .extend(collect_natural_loop_nodes(header, latch, &predecessors));
+            }
+        }
+    }
+
+    let mut depths = vec![0usize; block_count];
+    for loop_blocks in loop_blocks_by_header.values() {
+        for block in loop_blocks {
+            depths[*block] += 1;
+        }
+    }
+    depths
+}
+
+fn compute_dominators(entry: usize, predecessors: &[Vec<usize>]) -> Vec<HashSet<usize>> {
+    let block_count = predecessors.len();
+    let all_blocks = (0..block_count).collect::<HashSet<_>>();
+    let mut dominators = vec![all_blocks; block_count];
+    dominators[entry] = [entry].into_iter().collect();
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in 0..block_count {
+            if block == entry {
+                continue;
+            }
+            let mut new_doms = if predecessors[block].is_empty() {
+                HashSet::new()
+            } else {
+                let mut intersection = dominators[predecessors[block][0]].clone();
+                for pred in predecessors[block].iter().skip(1) {
+                    intersection.retain(|candidate| dominators[*pred].contains(candidate));
+                }
+                intersection
+            };
+            new_doms.insert(block);
+            if new_doms != dominators[block] {
+                dominators[block] = new_doms;
+                changed = true;
+            }
+        }
+    }
+
+    dominators
+}
+
+fn collect_natural_loop_nodes(
+    header: usize,
+    latch: usize,
+    predecessors: &[Vec<usize>],
+) -> HashSet<usize> {
+    let mut loop_blocks = HashSet::new();
+    let mut worklist = vec![latch];
+    loop_blocks.insert(header);
+    loop_blocks.insert(latch);
+
+    while let Some(block) = worklist.pop() {
+        if block == header {
+            continue;
+        }
+        for pred in &predecessors[block] {
+            if loop_blocks.insert(*pred) && *pred != header {
+                worklist.push(*pred);
+            }
+        }
+    }
+
+    loop_blocks
+}
+
+fn loop_use_weight(loop_depth: usize) -> usize {
+    match loop_depth {
+        0 => 1,
+        1 => 8,
+        2 => 32,
+        _ => 128,
+    }
 }
 
 fn eligible_vregs(function: &LirFunction) -> HashMap<u32, RegClass> {
@@ -811,6 +955,82 @@ mod tests {
         assert!(hints.contains(&(dst.raw(), late_src.raw())));
     }
 
+    #[test]
+    fn weights_vreg_uses_inside_natural_loops() {
+        let mut vreg_arena = Arena::new();
+        let loop_value = vreg_arena.push(VRegDecl {
+            name: Some("loop_value".to_string()),
+            ty: MirType::I32,
+            kind: LocalKind::Temp,
+            source: None,
+        });
+        let cold_value = vreg_arena.push(VRegDecl {
+            name: Some("cold_value".to_string()),
+            ty: MirType::I32,
+            kind: LocalKind::Temp,
+            source: None,
+        });
+
+        let mut blocks = Arena::new();
+        let entry = blocks.next_id();
+        let header = LirBlockId::from_raw(1);
+        let exit = LirBlockId::from_raw(2);
+        blocks.push(LirBlock {
+            source: BasicBlockId::from_raw(0),
+            statements: vec![
+                assign_const(loop_value, 1),
+                assign_const(cold_value, 2),
+                LirStatement::Assign {
+                    place: LirPlace::VReg(cold_value),
+                    rvalue: LirRvalue::Use(LirOperand::Copy(Box::new(LirPlace::VReg(cold_value)))),
+                },
+            ],
+            terminator: LirTerminator::Goto(header),
+        });
+        blocks.push(LirBlock {
+            source: BasicBlockId::from_raw(1),
+            statements: vec![LirStatement::Assign {
+                place: LirPlace::VReg(loop_value),
+                rvalue: LirRvalue::Use(LirOperand::Copy(Box::new(LirPlace::VReg(loop_value)))),
+            }],
+            terminator: LirTerminator::SwitchBool {
+                discr: LirOperand::Copy(Box::new(LirPlace::VReg(loop_value))),
+                false_target: exit,
+                true_target: header,
+            },
+        });
+        blocks.push(LirBlock {
+            source: BasicBlockId::from_raw(2),
+            statements: Vec::new(),
+            terminator: LirTerminator::Return(Some(LirOperand::Copy(Box::new(LirPlace::VReg(
+                loop_value,
+            ))))),
+        });
+        let function = LirFunction {
+            symbol: SymbolId::from_raw(0),
+            sig: FunctionSig {
+                ret: HirType::I32,
+                params: Vec::new(),
+            },
+            vregs: vreg_arena,
+            frame_objects: Arena::new(),
+            blocks,
+            entry,
+        };
+        let intervals = collect_intervals(&function);
+        let loop_interval = intervals
+            .iter()
+            .find(|interval| interval.vreg == loop_value)
+            .unwrap();
+        let cold_interval = intervals
+            .iter()
+            .find(|interval| interval.vreg == cold_value)
+            .unwrap();
+
+        assert!(loop_interval.weighted_use_count > loop_interval.use_count);
+        assert_eq!(cold_interval.weighted_use_count, cold_interval.use_count);
+    }
+
     fn pressure_function(keep_first_live_across_call: bool) -> (LirFunction, Vec<VRegId>) {
         let mut vreg_arena = Arena::new();
         let mut vregs = Vec::new();
@@ -874,5 +1094,12 @@ mod tests {
             },
             vregs,
         )
+    }
+
+    fn assign_const(vreg: VRegId, value: i32) -> LirStatement {
+        LirStatement::Assign {
+            place: LirPlace::VReg(vreg),
+            rvalue: LirRvalue::Use(LirOperand::Const(ConstValue::I32(value))),
+        }
     }
 }

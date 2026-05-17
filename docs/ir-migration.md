@@ -126,8 +126,26 @@ STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_re
    place，当 rvalue 是 simple Use(vreg) 时，先计算地址再加载值。
 8. **emit_place_addr_to 重构**：支持写入指定寄存器（如 t3），对 leaf place
    直接写入目标寄存器，消除 `mv t3, t0`。
-9. **use-density spill heuristic**：寄存器分配 spill 选择考虑 use density，
-   避免 spill 循环内高频使用的变量。
+9. **loop-aware spill heuristic**：寄存器分配 spill 选择考虑 loop-depth
+   weighted use density，避免 spill 循环内高频使用的变量。
+
+## 2026-05-18 loop-aware LIR allocation cost
+
+LIR register allocator 在构造 live interval 时会从 LIR CFG 识别 natural loop
+深度，并把 use count 加权为：
+
+```text
+depth 0 -> 1
+depth 1 -> 8
+depth 2 -> 32
+depth >= 3 -> 128
+```
+
+spill 选择仍然是线性扫描中的局部选择，但 tie-break 从普通 use density 改为
+weighted use density。数学上这对应把一次 loop body 内 use 近似看成多次动态
+use；在 BOOM/RV64GC 上，避免热点 vreg spill 能减少与真实数组访存竞争的
+`ld/sd`。该改动不改变 liveness、ABI 或寄存器类别约束；若寄存器不足，仍会
+按现有策略保守地让部分 vreg 留在 frame slot。
 
 ## 2026-05-18 two-address emit 收敛
 

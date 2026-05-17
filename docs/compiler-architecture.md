@@ -484,7 +484,9 @@ callee-saved register。数组、全局对象、被取地址的 local 仍然走�
 - `machine.rs`：寄存器类、物理寄存器、虚拟寄存器、live interval、
   register assignment；
 - `regalloc.rs`：从 LIR vreg 收集 CFG live-in/live-out，构造 interval，
-  用 linear scan 分配 `s1-s11` 和 `fs0-fs11`；
+  用 linear scan 分配 caller/callee saved integer 和 float register；spill
+  选择使用 loop-depth weighted use density，减少热点循环里的 IV、
+  accumulator 和 base pointer 落到 frame slot；
 - `emit/`：当前默认 `-S` 的栈帧、ABI、指令选择和最终汇编发射，已拆成
   `program.rs`、`function.rs`、`abi.rs`、`statement.rs`、`branch.rs`、
   `value.rs`、`place.rs` 和 `util.rs`；

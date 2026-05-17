@@ -161,6 +161,20 @@ BENCH_CASES="h-1-01 h-1-02 h-1-03 h-9-01 h-9-02 h-9-03" \
 
 验收：汇编 `mv` 数整体下降；非交换运算和 call boundary 不产生结果差异。
 
+### P2.5 Loop-Aware Register Allocation Cost
+
+目标：减少热点循环里由 allocator 决策造成的 spill load/store。
+
+- 已完成第一步：LIR regalloc 从 CFG backedge 推导 natural loop depth，并用
+  `1/8/32/128` 的 loop-depth weight 计算 use density。
+- 该启发式只影响线性扫描里的 spill candidate 排序，不改变 liveness、
+  ABI register class 或 copy coalescing 正确性条件。
+- 后续如果要继续提升，应先记录每个函数的 spill slot 数、loop 内 reload/store
+  计数，再决定是否升级到显式 spill rewrite 或更强 allocator。
+
+验收：`mm/matmul/transpose/gameoflife` 的 frame reference 不上升，热点 vreg
+更少落到 stack；functional/h_functional 仍为 0 fail。
+
 ### P3 Floating-Point Emit
 
 目标：降低 `h-2-01/02/03` 的浮点路径开销，同时保持 soft/hard-float ABI
