@@ -58,12 +58,27 @@ STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_re
 QEMU timing 是迭代信号，不是最终硬件分数。提交优化前看 pass/fail，
 再看相同机器、相同 profile 下的热点变化。
 
+## 2026-05-17 已落地优化
+
+- `TailRecursionElim` 已覆盖 `h-9-01/02/03` 的受限加法型 sibling 自递归：
+  `return f(lhs_args) + f(rhs_args)`。该规则保持左支普通 call，把右支变成
+  `.tail.acc` 累加后的 loop jump，因此 `fib` 递归体内的 self call 数从
+  2 降到 1。
+- 安全边界：只处理 `i32` 返回、两个 self call 和 `add + return` 形成
+  唯一前驱线性 CFG 链、第二个 call 前只有 local assignment 的形态。
+  它不改 ABI，不是通用 sibling-call 优化。
+- 数学不变量：循环状态 `(args, acc)` 表示 `acc + F(args)`。base case
+  返回 `acc + base(args)`；recursive case 用模 `2^32` 加法结合律把
+  `acc + F(lhs) + F(rhs)` 化为 `(acc + F(lhs)) + F(rhs)`。
+
 ## 已完成但要守住的边界
 
 - AST 后端和 `STARLIGHT_BACKEND=ast` 已删除，不要恢复。
 - 默认后端是 LIR；MIR emitter 只服务 `--emit-mir-asm`。
 - `-O1` 已接入 MIR O1、SSA cleanup、SSA-to-LIR 候选、LIR cleanup 和
   后端 peephole。
+- `TailRecursionElim` 的 sibling 自递归规则只能按上述数学不变量扩展；
+  不要把它泛化到非结合运算、浮点或共享 continuation block。
 - SSA-LIR phi copy 只能按 SSA value identity 合并，不能按 MIR source local
   合并。
 - Benchmark 默认 oracle 是 `BENCH_OUTPUT_ORACLE=auto`：StarLight 匹配
@@ -96,7 +111,61 @@ STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh functional Test_Cases/h_function
 BENCH_CASES="fft0 fft1 fft2" STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-fft
 ```
 
-### P1 Loop And Address Strength Reduction
+### P1 Call Reduction Follow-Up
+
+目标：继续利用 FPGA 上 call/ret 成本高的事实，先降低递归和小函数调用数。
+
+- 内联已被 `TailRecursionElim` 变成 loop 的小函数到调用者循环，优先
+  `h-1-01/02/03`。必须使用函数体大小、递归性和数组对象约束，避免把大
+  数组函数或仍递归的函数误内联。
+- 为 h-9 sibling recursion 增加热点脚本统计：记录 `fib` 内 self call 数、
+  `.tail.acc` 是否存在、递归体跳转数和最终汇编 `call fib` 数。
+- 若要进一步把 `f(a)+f(b)` 的左支也去 call，必须改成显式 worklist/stack
+  或 CPS-like continuation；这会改变局部状态模型，不能在当前 pass 里顺手做。
+
+代表用例：
+
+```sh
+BENCH_CASES="h-1-01 h-1-02 h-1-03 h-9-01 h-9-02 h-9-03" \
+  STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-call-reduction
+```
+
+验收：h-1 系列不再出现被消除后的小 loop 函数 call 热点；h-9 系列保持
+递归体内最多 1 个 self call，functional/h_functional 仍为 0 fail。
+
+### P2 Two-Address Emit And Copy Pressure
+
+目标：降低所有 case 中由 three-address LIR 到 RISC-V two-address 指令
+发射产生的 `mv` 爆炸。
+
+- 梳理 `src/codegen/riscv/lir_emit.rs` 中二元运算的目标寄存器选择，让
+  `dst = dst op rhs`、`dst = lhs op dst`、commutative op 三种情况直接复用
+  目标寄存器。
+- 在 LIR cleanup 中保留 copy coalescing 的可观测统计：删除的 copy 数、
+  无法删除的原因、涉及 call-clobber 的边界。
+- 数学依据：对交换律运算 `+/*/&/|/^`，`lhs op rhs == rhs op lhs`，可选择
+  已在目标寄存器中的操作数；对非交换运算只能在操作数顺序不变或目标等于
+  lhs 时消除 copy。
+
+代表用例：RISCV-1 全量 bench 和 `if-combine3`、`crypto-*`、`sort_search*`。
+
+验收：汇编 `mv` 数整体下降；非交换运算和 call boundary 不产生结果差异。
+
+### P3 Floating-Point Emit
+
+目标：降低 `h-2-01/02/03` 的浮点路径开销，同时保持 soft/hard-float ABI
+边界清楚。
+
+- 检查 float compare、float-to-int/int-to-float、runtime call fallback 是否
+  产生多余 move 或栈保存。
+- 对可直接发射的 RV64GC 浮点指令，避免绕行整数 vreg 或临时 frame slot。
+- 数学依据：只合并 IEEE 754 下无舍入点变化的 move/copy；不得把两个浮点
+  运算重关联，也不得默认启用 FMA。
+
+验收：`h-2-01/02/03` 的 `mv`、frame reference 和 runtime helper call 下降；
+浮点 oracle 行为仍按 `BENCH_OUTPUT_ORACLE` 可解释。
+
+### P4 Loop And Address Strength Reduction
 
 目标：降低 `01_mm*`、`matmul*`、`transpose*`、Game of Life 的重复
 `slli/add/mv` 和 frame traffic。
@@ -120,7 +189,7 @@ BENCH_CASES="01_mm1 01_mm2 01_mm3 transpose2 matmul2 gameoflife-oscillator gameo
 验收：相关 case 的 StarLight assembly 中 `slli/add/mv` 和 frame reference
 下降，且 score 不因额外 phi/copy 明显倒退。
 
-### P2 Branch And Compare Lowering
+### P5 Branch And Compare Lowering
 
 目标：降低 `if-combine2/3` 的 `li`、`mv`、`slt` 和空跳转链。
 
@@ -140,7 +209,7 @@ BENCH_CASES="if-combine1 if-combine2 if-combine3" \
 验收：`if-combine3` 的 `mv`、`li`、比较指令数下降，functional/h_functional
 保持 0 fail。
 
-### P3 Crypto Idioms
+### P6 Crypto Idioms
 
 目标：提升 `crypto-1/2/3`，但不引入有符号溢出或 `%` 语义错误。
 
@@ -161,7 +230,20 @@ BENCH_CASES="crypto-1 crypto-2 crypto-3" \
 
 验收：`call`、`div/rem`、`mv` 指令数下降；输出仍与 oracle 一致。
 
-### P4 SSA/LIR Selector And Diagnostics
+### P7 Swap Pattern For Sort/Search
+
+目标：降低 `sort_search*` 中固定 swap 片段的冗余 load/store/move。
+
+- 只识别同一数组、两个下标、临时变量完整支配的三赋值 swap：
+  `tmp = a[i]; a[i] = a[j]; a[j] = tmp`。
+- 数学依据：在 exact-alias 证明 `i`、`j` 对同一 base 的两个访问且中间无
+  其他写时，该序列等价于交换两个内存单元。若 `i == j`，序列等价于 no-op，
+  但只有在比较已证明时才能删除。
+- 优先在 MIR exact place 层做识别；不要在 RISC-V 文本层按 load/store 字符串猜。
+
+验收：`sort_search*` 指令数下降；动态下标 alias 证明不足时必须保守跳过。
+
+### P8 SSA/LIR Selector And Diagnostics
 
 目标：让 SSA-LIR 的收益和风险可观测。
 
@@ -174,7 +256,7 @@ BENCH_CASES="crypto-1 crypto-2 crypto-3" \
 验收：调试信息能解释每个低分 case 为什么走或不走 SSA-LIR；`fft*` 和
 loop-heavy case 不出现 correctness 回归。
 
-### P5 Floating-Point Oracle Notes
+### P9 Floating-Point Oracle Notes
 
 目标：不要把 expected/GCC 的浮点一 ulp 差异误判成编译器错误。
 

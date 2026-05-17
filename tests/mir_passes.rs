@@ -1926,6 +1926,46 @@ fn tail_recursion_elim_removes_h103_self_calls_at_o1() {
 }
 
 #[test]
+fn tail_recursion_elim_turns_h901_second_recursive_call_into_loop() {
+    let source = match std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Test_Cases/RISCV-1/h-9-01.sy"),
+    ) {
+        Ok(source) => source,
+        Err(err) => panic!("{err}"),
+    };
+    let mut program = match build_mir(&source) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+
+    if let Err(err) = run_o1_passes(&mut program) {
+        panic!("{err}");
+    }
+
+    let fib = program
+        .symbols
+        .iter()
+        .find_map(|(symbol_id, symbol)| (symbol.name == "fib").then_some(symbol_id))
+        .expect("missing fib symbol");
+    let function = program
+        .functions
+        .iter()
+        .find(|function| function.symbol == fib)
+        .expect("missing fib function");
+    let self_calls = function
+        .blocks
+        .iter()
+        .filter(|(_, block)| {
+            matches!(block.terminator, Terminator::Call { callee, .. } if callee == fib)
+        })
+        .count();
+    assert_eq!(self_calls, 1);
+    assert!(function.locals.iter().any(|(_, local)| {
+        local.name.as_deref() == Some(".tail.acc") && local.ty == MirType::I32
+    }));
+}
+
+#[test]
 fn function_dce_removes_functions_unreachable_from_main() {
     let mut symbols = SymbolTable::new();
     let main = symbols.alloc(function_symbol(

@@ -658,9 +658,13 @@ RISC-V backend: target-specific peephole and ABI lowering
 - `FunctionDce`：从 `main` 出发保留仍可达的用户函数，删除被内联或
   `DigitExtract` 特化后不再被调用的小函数，降低汇编体积；
 - `DeadTempElim`：删除无 use、无副作用的 temp 赋值；
-- `TailRecursionElim`：只处理自尾递归、返回值直接来自 call、call 后无
-  副作用语句的安全形态，把 `call current_fn(args); return result`
-  改写为参数/局部赋值后回到函数入口循环头；
+- `TailRecursionElim`：处理两类自递归。第一类是直接尾递归，把
+  `call current_fn(args); return result` 改写为参数/局部赋值后回到函数
+  入口循环头。第二类是受限的加法型 sibling 自递归：
+  `return current_fn(lhs_args) + current_fn(rhs_args)`，要求两个 call 和
+  最终 `add + return` 形成唯一前驱的线性 CFG 链，并且第二个 call 前只有
+  local assignment。该 pass 为函数内部新增 `.tail.acc`，保留左支普通 call，
+  把右支参数写入 loop locals 后跳回入口；
 - `LoopAddressStrengthReduce`：在可证明安全的循环中把重复数组地址计算
   降成递推地址，当前覆盖保守的自然循环和部分条件 latch 形态；
 - `RemEqZeroToBitAnd` / `AbsRem2ToBitAnd`：把已证明可用的 `% 2` 判定或
@@ -683,6 +687,16 @@ strength reduction、useless move/fallthrough jump cleanup。goat 的 `Mem2Reg`�
 `DigitExtract` 是一个有明确边界的比赛热点 idiom pass：只对名字和签名匹配、
 且函数体是小型纯标量 div/rem 逻辑的 `getNumPos` 生效，不作为通用 C
 语义的函数等价替换。
+
+加法型 sibling 自递归的正确性依赖一个函数内循环不变量：循环状态
+`(args, acc)` 表示原函数语义中的 `acc + F(args)`。base case 返回
+`acc + base(args)`。递归 case 原式为 `acc + F(lhs_args) + F(rhs_args)`；
+pass 先保留左支普通 call 得到 `left = F(lhs_args)`，再令
+`acc := acc + left`，把参数切换为 `rhs_args` 并跳回入口。StarLight 当前
+整数 lowering 按 RV32 `addw` 的 32-bit 结果建模，因此加法在模 `2^32`
+环上满足结合律，`(acc + left) + F(rhs_args)` 与原式等价。这个规则不是
+通用 sibling-call 优化；它不改函数 ABI，也不处理乘法、减法、浮点或
+有共享 continuation block 的形态。
 
 可作为亮点但风险更高的优化：
 

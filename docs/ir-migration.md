@@ -67,8 +67,8 @@ compiler testcase.sy --emit-mir-asm -o testcase.s
 
 4. MIR O1 pass 流水线：
    `src/mir/passes/lib.rs` 已提供 `MirPass` 和 `run_o1_passes`，当前包含
-   CFG 简化、延迟零初始化、常量折叠、small inline、尾递归消除、
-   function DCE、inst simplify、copy propagation、SCCP-lite、局部 CSE、
+   CFG 简化、延迟零初始化、常量折叠、small inline、尾递归/加法型
+   sibling 自递归消除、function DCE、inst simplify、copy propagation、SCCP-lite、局部 CSE、
    load/store forwarding、update-store 地址复用、单块 DSE、LICM-lite、
    loop address strength reduction、rem/bit idiom、bool CFG canonicalize、
    bool branch simplify 和 dead temp cleanup。
@@ -131,6 +131,26 @@ STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_re
    直接写入目标寄存器，消除 `mv t3, t0`。
 9. **use-density spill heuristic**：寄存器分配 spill 选择考虑 use density，
    避免 spill 循环内高频使用的变量。
+
+## 2026-05-17 h-9 sibling 自递归优化
+
+`TailRecursionElim` 现在除了直接自尾递归，还覆盖 RISCV-1 `h-9-01/02/03`
+中的受限形态：
+
+```text
+return current_fn(lhs_args) + current_fn(rhs_args)
+```
+
+触发条件保持保守：两个 self call 和最终 `add + return` 必须是唯一前驱的
+线性 CFG 链；第二个 call 前只能有 local assignment；返回类型必须是
+`i32`。pass 在函数内部创建 `.tail.acc`，保持左支 call 不变，把右支改成
+参数赋值后跳回入口。数学不变量是 `(args, acc) == acc + F(args)`；base
+case 返回 `acc + base(args)`，recursive case 用模 `2^32` 加法结合律把
+`acc + F(lhs) + F(rhs)` 变成 `(acc + F(lhs)) + F(rhs)`。
+
+这不是通用 sibling-call 或 continuation pass。后续若要覆盖
+`f(a) - f(b)`、乘法组合、浮点组合或共享 continuation，需要单独证明
+代数性质和求值顺序。
 
 ## 后续方向
 
