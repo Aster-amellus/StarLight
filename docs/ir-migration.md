@@ -59,7 +59,8 @@ compiler testcase.sy --emit-lir -o testcase.lir
 
 3. LIR 默认后端：
    `src/lir/` 是默认后端 IR。直接 MIR-to-LIR 通过 `src/lir/lower.rs`
-   分离 vreg 和 frame object；最终 `-S` 由 `LirRiscvCodegen` 发射。
+   分离 vreg 和 frame object；最终 `-S` 由 `src/codegen/riscv/emit/`
+   发射。
 
 4. MIR O1 pass 流水线：
    `src/mir/passes/lib.rs` 已提供 `MirPass` 和 `run_o1_passes`，当前包含

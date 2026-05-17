@@ -144,7 +144,8 @@ BENCH_CASES="h-1-01 h-1-02 h-1-03 h-9-01 h-9-02 h-9-03" \
 目标：降低所有 case 中由 three-address LIR 到 RISC-V two-address 指令
 发射产生的 `mv` 爆炸。
 
-- 梳理 `src/codegen/riscv/lir_emit.rs` 中二元运算的目标寄存器选择，让
+- 梳理 `src/codegen/riscv/emit/value.rs` 和 `src/codegen/riscv/emit/statement.rs`
+  中二元运算的目标寄存器选择，让
   `dst = dst op rhs`、`dst = lhs op dst`、commutative op 三种情况直接复用
   目标寄存器。
 - 在 LIR cleanup 中保留 copy coalescing 的可观测统计：删除的 copy 数、

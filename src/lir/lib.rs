@@ -1,6 +1,7 @@
 pub mod dump;
 pub mod lower;
 pub mod lower_ssa;
+#[path = "passes/lib.rs"]
 pub mod passes;
 pub mod tree;
 
