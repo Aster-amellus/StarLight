@@ -544,9 +544,9 @@ Allocation matrix 和 GreedyRA skeleton 也已经落在
 `src/codegen/riscv/machine/matrix.rs` 与
 `src/codegen/riscv/machine/regalloc.rs`。当前能力包括：
 physreg/vreg/fixed-reg 干扰查询、assign/unassign、按 live interval priority
-分配、C/RVC compact GPR 作为 tie-breaker，以及无法分配时的 spill 标记。
-它还没有做 eviction、live-range split 或 spill rewrite，因此不能替换默认
-后端。
+分配、C/RVC compact GPR 作为 tie-breaker、eviction/cascade 入口，以及
+无法分配时的 split/spill plan 标记。它还没有做真实 live-range split 或
+spill rewrite，因此不能替换默认后端。
 
 ### Backend Boundaries
 

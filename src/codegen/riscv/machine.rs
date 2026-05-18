@@ -30,7 +30,7 @@ pub use matrix::{MachineAllocationError, MachineAllocationInterference, MachineA
 pub use opcode::{MachineOpcode, OperandProfile, PseudoOpcode, RvExtension, RvOpcode};
 pub use regalloc::{
     GreedyMachineAllocation, GreedyMachineAllocationStats, GreedyMachineAllocator,
-    GreedyMachineAllocatorConfig,
+    GreedyMachineAllocatorConfig, MachineSplitPlan, MachineSplitReason,
 };
 pub use slot::{SlotIndex, SlotPhase};
 pub use target::Rv64GcTarget;

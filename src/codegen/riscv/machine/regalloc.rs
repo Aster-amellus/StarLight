@@ -1,20 +1,24 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use super::{
-    MachineAllocationMatrix, MachineFunction, MachineLiveInterval, MachineVRegId, PhysReg,
-    RegClass, Rv64GcTarget, analyze_machine_liveness,
+    MachineAllocationInterference, MachineAllocationMatrix, MachineFunction, MachineLiveInterval,
+    MachineVRegId, PhysReg, RegClass, Rv64GcTarget, analyze_machine_liveness,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GreedyMachineAllocatorConfig {
     pub prefer_compressed_regs: bool,
+    pub enable_eviction: bool,
+    pub max_eviction_cascade: u32,
 }
 
 impl Default for GreedyMachineAllocatorConfig {
     fn default() -> Self {
         Self {
             prefer_compressed_regs: true,
+            enable_eviction: true,
+            max_eviction_cascade: 8,
         }
     }
 }
@@ -23,6 +27,7 @@ impl Default for GreedyMachineAllocatorConfig {
 pub struct GreedyMachineAllocation {
     pub assignments: BTreeMap<u32, PhysReg>,
     pub spilled: Vec<MachineVRegId>,
+    pub split_plans: Vec<MachineSplitPlan>,
     pub stats: GreedyMachineAllocationStats,
 }
 
@@ -30,19 +35,35 @@ pub struct GreedyMachineAllocation {
 pub struct GreedyMachineAllocationStats {
     pub allocated: usize,
     pub spilled: usize,
+    pub evicted: usize,
     pub compact_gpr_assignments: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineSplitPlan {
+    pub vreg: MachineVRegId,
+    pub reason: MachineSplitReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MachineSplitReason {
+    RegisterClassExhausted,
+    EvictionCascadeLimit,
+    FixedRegisterInterference,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct QueueItem {
     priority: AllocationPriority,
     vreg: MachineVRegId,
+    cascade: u32,
 }
 
 impl Ord for QueueItem {
     fn cmp(&self, other: &Self) -> Ordering {
         self.priority
             .cmp(&other.priority)
+            .then_with(|| other.cascade.cmp(&self.cascade))
             .then_with(|| other.vreg.raw().cmp(&self.vreg.raw()))
     }
 }
@@ -95,29 +116,59 @@ impl GreedyMachineAllocator {
             queue.push(QueueItem {
                 priority: interval_priority(interval),
                 vreg: interval.vreg,
+                cascade: 0,
             });
         }
 
         let mut spilled = Vec::new();
+        let mut split_plans = Vec::new();
         let mut stats = GreedyMachineAllocationStats::default();
         while let Some(item) = queue.pop() {
+            if matrix.assigned_reg(item.vreg).is_some() {
+                continue;
+            }
             let Some(interval) = liveness.intervals.get(&item.vreg.raw()) else {
                 continue;
             };
-            let Some(reg) = self.choose_register(interval, &matrix) else {
-                spilled.push(item.vreg);
-                stats.spilled += 1;
-                continue;
-            };
-            if matrix.assign(item.vreg, reg).is_ok() {
-                stats.allocated += 1;
-                if self.target.is_compressed_allocatable_gpr(reg) {
-                    stats.compact_gpr_assignments += 1;
+            if let Some(reg) = self.choose_register(interval, &matrix) {
+                if matrix.assign(item.vreg, reg).is_ok() {
+                    continue;
                 }
-            } else {
-                spilled.push(item.vreg);
-                stats.spilled += 1;
             }
+
+            if self.config.enable_eviction {
+                match self.try_evict_and_assign(interval, item, &mut matrix, &liveness.intervals) {
+                    EvictionOutcome::Assigned { evicted } => {
+                        stats.evicted += evicted.len();
+                        for vreg in evicted {
+                            let Some(interval) = liveness.intervals.get(&vreg.raw()) else {
+                                continue;
+                            };
+                            queue.push(QueueItem {
+                                priority: interval_priority(interval),
+                                vreg,
+                                cascade: item.cascade + 1,
+                            });
+                        }
+                        continue;
+                    }
+                    EvictionOutcome::CascadeLimit => {
+                        spilled.push(item.vreg);
+                        split_plans.push(MachineSplitPlan {
+                            vreg: item.vreg,
+                            reason: MachineSplitReason::EvictionCascadeLimit,
+                        });
+                        continue;
+                    }
+                    EvictionOutcome::NoCandidate => {}
+                }
+            }
+
+            spilled.push(item.vreg);
+            split_plans.push(MachineSplitPlan {
+                vreg: item.vreg,
+                reason: self.spill_reason(interval, &matrix),
+            });
         }
 
         let assignments = liveness
@@ -127,14 +178,97 @@ impl GreedyMachineAllocator {
                 let vreg = MachineVRegId::from_raw(*raw);
                 matrix.assigned_reg(vreg).map(|reg| (*raw, reg))
             })
-            .collect();
+            .collect::<BTreeMap<_, _>>();
         spilled.sort_by_key(|vreg| vreg.raw());
         spilled.dedup_by_key(|vreg| vreg.raw());
+        split_plans.sort_by_key(|plan| plan.vreg.raw());
+        split_plans.dedup_by_key(|plan| plan.vreg.raw());
+
+        stats.allocated = assignments.len();
+        stats.spilled = spilled.len();
+        stats.compact_gpr_assignments = assignments
+            .values()
+            .filter(|reg| self.target.is_compressed_allocatable_gpr(**reg))
+            .count();
 
         GreedyMachineAllocation {
             assignments,
             spilled,
+            split_plans,
             stats,
+        }
+    }
+
+    fn try_evict_and_assign(
+        &self,
+        interval: &MachineLiveInterval,
+        item: QueueItem,
+        matrix: &mut MachineAllocationMatrix<'_>,
+        intervals: &BTreeMap<u32, MachineLiveInterval>,
+    ) -> EvictionOutcome {
+        if item.cascade >= self.config.max_eviction_cascade {
+            return EvictionOutcome::CascadeLimit;
+        }
+        let mut candidates = self
+            .target
+            .allocatable_regs(interval.class)
+            .iter()
+            .copied()
+            .enumerate()
+            .filter_map(|(index, reg)| {
+                let interferences = matrix.interferences(interval, reg);
+                if interferences.is_empty() {
+                    return None;
+                }
+                let evicted = collect_evictable_vregs(interval, &interferences, intervals, self)?;
+                if evicted.is_empty() {
+                    return None;
+                }
+                Some((
+                    evicted.len(),
+                    self.register_rank(interval.class, reg, index),
+                    reg,
+                    evicted,
+                ))
+            })
+            .collect::<Vec<_>>();
+        candidates.sort_by_key(|(evicted_count, rank, _, _)| (*evicted_count, *rank));
+        let Some((_, _, reg, evicted)) = candidates.into_iter().next() else {
+            return EvictionOutcome::NoCandidate;
+        };
+
+        let evicted = evicted.into_iter().collect::<Vec<_>>();
+        for vreg in &evicted {
+            matrix.unassign(*vreg);
+        }
+        if matrix.assign(interval.vreg, reg).is_err() {
+            return EvictionOutcome::NoCandidate;
+        }
+        EvictionOutcome::Assigned { evicted }
+    }
+
+    fn spill_reason(
+        &self,
+        interval: &MachineLiveInterval,
+        matrix: &MachineAllocationMatrix<'_>,
+    ) -> MachineSplitReason {
+        let mut saw_fixed = false;
+        for reg in self.target.allocatable_regs(interval.class) {
+            let interferences = matrix.interferences(interval, *reg);
+            if interferences.iter().any(|interference| {
+                matches!(
+                    interference,
+                    MachineAllocationInterference::FixedUse { .. }
+                        | MachineAllocationInterference::FixedDef { .. }
+                )
+            }) {
+                saw_fixed = true;
+            }
+        }
+        if saw_fixed {
+            MachineSplitReason::FixedRegisterInterference
+        } else {
+            MachineSplitReason::RegisterClassExhausted
         }
     }
 
@@ -166,6 +300,51 @@ impl GreedyMachineAllocator {
         };
         let caller_penalty = if super::is_callee_saved(reg) { 1 } else { 0 };
         (compact_penalty, caller_penalty, target_order)
+    }
+}
+
+enum EvictionOutcome {
+    Assigned { evicted: Vec<MachineVRegId> },
+    CascadeLimit,
+    NoCandidate,
+}
+
+fn collect_evictable_vregs(
+    interval: &MachineLiveInterval,
+    interferences: &[MachineAllocationInterference],
+    intervals: &BTreeMap<u32, MachineLiveInterval>,
+    allocator: &GreedyMachineAllocator,
+) -> Option<Vec<MachineVRegId>> {
+    let mut evicted = BTreeSet::<u32>::new();
+    for interference in interferences {
+        match interference {
+            MachineAllocationInterference::AssignedVReg { vreg, .. } => {
+                let occupant = intervals.get(&vreg.raw())?;
+                if !allocator.occupant_can_be_evicted(interval, occupant) {
+                    return None;
+                }
+                evicted.insert(vreg.raw());
+            }
+            MachineAllocationInterference::FixedUse { .. }
+            | MachineAllocationInterference::FixedDef { .. }
+            | MachineAllocationInterference::ReservedReg { .. }
+            | MachineAllocationInterference::WrongClass { .. } => return None,
+        }
+    }
+    if evicted.is_empty() {
+        None
+    } else {
+        Some(evicted.into_iter().map(MachineVRegId::from_raw).collect())
+    }
+}
+
+impl GreedyMachineAllocator {
+    fn occupant_can_be_evicted(
+        &self,
+        current: &MachineLiveInterval,
+        occupant: &MachineLiveInterval,
+    ) -> bool {
+        interval_priority(current) > interval_priority(occupant)
     }
 }
 
@@ -408,11 +587,152 @@ mod tests {
             Rv64GcTarget::default(),
             GreedyMachineAllocatorConfig {
                 prefer_compressed_regs: false,
+                ..GreedyMachineAllocatorConfig::default()
             },
         )
         .allocate(&function);
 
         assert_eq!(allocation.assignments.get(&value.raw()), Some(&T0));
         assert_ne!(allocation.assignments.get(&value.raw()), Some(&S1));
+    }
+
+    #[test]
+    fn eviction_prefers_higher_priority_interval_on_occupied_matrix() {
+        let mut function = MachineFunction::new(SymbolId::from_raw(0), "evict");
+        let entry = function.entry;
+        let cold = function.add_vreg(RegClass::Int, None, Some("cold".to_string()));
+        let hot = function.add_vreg(RegClass::Int, None, Some("hot".to_string()));
+        let sink = function.add_vreg(RegClass::Int, None, Some("sink".to_string()));
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(cold)),
+                    MachineOperand::imm(1),
+                ],
+            ),
+        );
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(hot)),
+                    MachineOperand::imm(2),
+                ],
+            ),
+        );
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Addw),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(sink)),
+                    MachineOperand::reg(MachineReg::virt(hot)),
+                    MachineOperand::reg(MachineReg::virt(cold)),
+                ],
+            ),
+        );
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Addw),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(sink)),
+                    MachineOperand::reg(MachineReg::virt(sink)),
+                    MachineOperand::reg(MachineReg::virt(hot)),
+                ],
+            ),
+        );
+
+        let liveness = super::super::analyze_machine_liveness(&function);
+        let allocator = GreedyMachineAllocator::new(
+            Rv64GcTarget::default(),
+            GreedyMachineAllocatorConfig::default(),
+        );
+        let mut matrix =
+            super::super::MachineAllocationMatrix::new(Rv64GcTarget::default(), &liveness);
+        let cold_interval = liveness.intervals.get(&cold.raw()).expect("cold interval");
+        let hot_interval = liveness.intervals.get(&hot.raw()).expect("hot interval");
+        matrix.assign(cold, A0).expect("assign cold");
+
+        let outcome = allocator.try_evict_and_assign(
+            hot_interval,
+            QueueItem {
+                priority: interval_priority(hot_interval),
+                vreg: hot,
+                cascade: 0,
+            },
+            &mut matrix,
+            &liveness.intervals,
+        );
+
+        assert!(allocator.occupant_can_be_evicted(hot_interval, cold_interval));
+        assert!(matches!(outcome, EvictionOutcome::Assigned { evicted } if evicted == vec![cold]));
+        assert_eq!(matrix.assigned_reg(hot), Some(A0));
+        assert_eq!(matrix.assigned_reg(cold), None);
+    }
+
+    #[test]
+    fn spill_plans_record_unallocated_values() {
+        let mut function = MachineFunction::new(SymbolId::from_raw(0), "spill_plans");
+        let entry = function.entry;
+        let mut values = Vec::new();
+        for index in 0..28 {
+            let value = function.add_vreg(RegClass::Int, None, Some(format!("v{index}")));
+            values.push(value);
+            function.append_inst(
+                entry,
+                MachineInst::new(
+                    MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                    vec![
+                        MachineOperand::reg(MachineReg::virt(value)),
+                        MachineOperand::imm(index),
+                    ],
+                ),
+            );
+        }
+        let sink = function.add_vreg(RegClass::Int, None, Some("sink".to_string()));
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(sink)),
+                    MachineOperand::imm(0),
+                ],
+            ),
+        );
+        for value in values {
+            function.append_inst(
+                entry,
+                MachineInst::new(
+                    MachineOpcode::Rv(RvOpcode::Addw),
+                    vec![
+                        MachineOperand::reg(MachineReg::virt(sink)),
+                        MachineOperand::reg(MachineReg::virt(sink)),
+                        MachineOperand::reg(MachineReg::virt(value)),
+                    ],
+                ),
+            );
+        }
+
+        let allocation = GreedyMachineAllocator::new(
+            Rv64GcTarget::default(),
+            GreedyMachineAllocatorConfig {
+                enable_eviction: false,
+                ..GreedyMachineAllocatorConfig::default()
+            },
+        )
+        .allocate(&function);
+
+        assert_eq!(allocation.spilled.len(), allocation.split_plans.len());
+        assert!(
+            allocation
+                .split_plans
+                .iter()
+                .all(|plan| plan.reason == MachineSplitReason::RegisterClassExhausted)
+        );
     }
 }

@@ -99,10 +99,10 @@ Machine IR skeleton now exists under `src/codegen/riscv/machine/`; it models
 machine blocks, virtual/physical registers, frame indexes, opcode operand
 constraints, target register sets, verifier, dumps, SlotIndex numbering and
 machine live intervals with holes. The same namespace also has the first
-allocation matrix and GreedyRA skeleton for assignment experiments. It is not
-yet the default emitter input.
+allocation matrix and GreedyRA skeleton with eviction/cascade and split-plan
+bookkeeping for assignment experiments. It is not yet the default emitter input.
 
 The remaining backend work is to lower LIR into this Machine IR, build
-Machine lowering, complete eviction/splitting/spill rewrite around the GreedyRA
-skeleton, then split frame layout finalization, RVC compression and late
-peepholes out of the assembly emitter.
+Machine lowering, complete live-range splitting/spill rewrite around the
+GreedyRA skeleton, then split frame layout finalization, RVC compression and
+late peepholes out of the assembly emitter.
