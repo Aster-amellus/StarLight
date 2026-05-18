@@ -138,7 +138,7 @@ impl MachineVerifier<'_> {
                 }
             }
             PseudoOpcode::ParallelCopy => {
-                if !operands.len().is_multiple_of(2) {
+                if operands.len() % 2 != 0 {
                     return Err(self.error_at(
                         block_raw,
                         inst_index,
