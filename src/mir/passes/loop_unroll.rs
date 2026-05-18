@@ -5,8 +5,8 @@ use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, NaturalLoop};
 use crate::mir::passes::MirPass;
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, Operand, Place,
-    Rvalue, Statement, Terminator,
+    BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram,
+    MirType, Operand, Place, Rvalue, Statement, Terminator,
 };
 
 pub struct LoopUnroll;
@@ -47,8 +47,8 @@ fn try_unroll_loop(
     };
 
     let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
-    let loop_shape = analyze_loop_shape(function, natural_loop, &loop_blocks)?;
-    find_step_one_induction(function, natural_loop, &loop_blocks)?;
+    let induction = find_step_one_induction(function, natural_loop, &loop_blocks)?;
+    let loop_shape = analyze_loop_shape(function, natural_loop, &loop_blocks, induction)?;
 
     let body_size: usize = natural_loop
         .blocks
@@ -82,6 +82,13 @@ fn unroll_by_two(
     natural_loop: &NaturalLoop,
     loop_shape: LoopShape,
 ) -> Result<(), CompileError> {
+    match loop_shape {
+        LoopShape::HeaderTest(info) => {
+            return unroll_header_test_by_two(function, natural_loop, info);
+        }
+        LoopShape::BottomTest => {}
+    }
+
     let mut block_map = BTreeMap::<u32, BasicBlockId>::new();
     let local_map = BTreeMap::<u32, LocalId>::new();
 
@@ -113,11 +120,11 @@ fn unroll_by_two(
 
     let cloned_header = block_map[&natural_loop.header.raw()];
     let cloned_latch = block_map[&natural_loop.latch.raw()];
-    retarget_original_continue(function, natural_loop, loop_shape, cloned_header)?;
+    retarget_original_continue(function, natural_loop, LoopShape::BottomTest, cloned_header)?;
     retarget_cloned_backedge(
         function,
         natural_loop,
-        loop_shape,
+        LoopShape::BottomTest,
         cloned_latch,
         cloned_header,
     )?;
@@ -125,21 +132,36 @@ fn unroll_by_two(
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum LoopShape {
     BottomTest,
-    HeaderTest,
+    HeaderTest(HeaderTestInfo),
+}
+
+#[derive(Debug, Clone)]
+struct HeaderTestInfo {
+    body_target: BasicBlockId,
+    exit_target: BasicBlockId,
+    bound: Operand,
+    induction: LocalId,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct InductionInfo {
+    local: LocalId,
+    step: i32,
 }
 
 fn analyze_loop_shape(
     function: &MirFunction,
     natural_loop: &NaturalLoop,
     loop_blocks: &HashSet<BasicBlockId>,
+    induction: InductionInfo,
 ) -> Result<LoopShape, CompileError> {
     if analyze_bottom_test_loop(function, natural_loop).is_ok() {
         return Ok(LoopShape::BottomTest);
     }
-    analyze_header_test_loop(function, natural_loop, loop_blocks)
+    analyze_header_test_loop(function, natural_loop, loop_blocks, induction)
 }
 
 fn analyze_bottom_test_loop(
@@ -171,6 +193,7 @@ fn analyze_header_test_loop(
     function: &MirFunction,
     natural_loop: &NaturalLoop,
     loop_blocks: &HashSet<BasicBlockId>,
+    induction: InductionInfo,
 ) -> Result<LoopShape, CompileError> {
     let header = function
         .blocks
@@ -193,20 +216,254 @@ fn analyze_header_test_loop(
         return Err(CompileError::new("latch not goto header"));
     }
 
-    let false_in_loop = loop_blocks.contains(false_target);
-    let true_in_loop = loop_blocks.contains(true_target);
-    if false_in_loop == true_in_loop {
+    if !loop_blocks.contains(true_target) || loop_blocks.contains(false_target) {
         return Err(CompileError::new("unsupported header targets"));
     }
-    let body_target = if true_in_loop {
-        *true_target
-    } else {
-        *false_target
-    };
-    if loop_blocks.len() != 2 || body_target != natural_loop.latch {
+    if loop_blocks.len() != 2 || *true_target != natural_loop.latch {
         return Err(CompileError::new("unsupported header-tested body"));
     }
-    Ok(LoopShape::HeaderTest)
+    if induction.step != 1 {
+        return Err(CompileError::new("unsupported header-tested induction"));
+    }
+    let bound = header_test_bound(function, natural_loop.header, loop_blocks, induction.local)?;
+    Ok(LoopShape::HeaderTest(HeaderTestInfo {
+        body_target: *true_target,
+        exit_target: *false_target,
+        bound,
+        induction: induction.local,
+    }))
+}
+
+fn header_test_bound(
+    function: &MirFunction,
+    header_id: BasicBlockId,
+    loop_blocks: &HashSet<BasicBlockId>,
+    induction: LocalId,
+) -> Result<Operand, CompileError> {
+    let loop_defined = loop_defined_locals(function, loop_blocks);
+    let header = function
+        .blocks
+        .get(header_id)
+        .ok_or_else(|| CompileError::new("missing header"))?;
+    let Terminator::SwitchBool { discr, .. } = &header.terminator else {
+        return Err(CompileError::new("header not conditional"));
+    };
+
+    let Some(condition) = header_condition_bound(header, discr, induction) else {
+        return Err(CompileError::new("unsupported header condition"));
+    };
+    if !header_condition_is_self_contained(header, &condition.locals) {
+        return Err(CompileError::new("unsupported header condition statements"));
+    }
+    if !safe_header_bound(&condition.bound, &loop_defined) {
+        return Err(CompileError::new("header bound is loop-defined"));
+    }
+    Ok(condition.bound)
+}
+
+#[derive(Debug, Clone)]
+struct HeaderCondition {
+    bound: Operand,
+    locals: HashSet<LocalId>,
+}
+
+fn header_condition_bound(
+    header: &BasicBlock,
+    discr: &Operand,
+    induction: LocalId,
+) -> Option<HeaderCondition> {
+    let discr_local = operand_local(discr)?;
+    let mut locals = HashSet::new();
+    let bound = header_condition_bound_from_local(header, discr_local, induction, &mut locals)?;
+    Some(HeaderCondition { bound, locals })
+}
+
+fn header_condition_bound_from_local(
+    header: &BasicBlock,
+    local: LocalId,
+    induction: LocalId,
+    locals: &mut HashSet<LocalId>,
+) -> Option<Operand> {
+    if !locals.insert(local) {
+        return None;
+    }
+    for statement in header.statements.iter().rev() {
+        let Statement::Assign {
+            place: Place::Local(def),
+            rvalue,
+        } = statement
+        else {
+            continue;
+        };
+        if *def != local {
+            continue;
+        }
+        match rvalue {
+            Rvalue::Binary {
+                op: MirBinaryOp::Lt,
+                lhs,
+                rhs,
+                ty: ScalarType::I32,
+            } if operand_local(lhs) == Some(induction) => return Some(rhs.clone()),
+            Rvalue::Binary {
+                op: MirBinaryOp::Ne,
+                lhs,
+                rhs,
+                ty: ScalarType::I32,
+            } if is_i32_zero(rhs) => {
+                return header_condition_bound_from_local(
+                    header,
+                    operand_local(lhs)?,
+                    induction,
+                    locals,
+                );
+            }
+            Rvalue::Binary {
+                op: MirBinaryOp::Ne,
+                lhs,
+                rhs,
+                ty: ScalarType::I32,
+            } if is_i32_zero(lhs) => {
+                return header_condition_bound_from_local(
+                    header,
+                    operand_local(rhs)?,
+                    induction,
+                    locals,
+                );
+            }
+            Rvalue::Use(operand) => {
+                return header_condition_bound_from_local(
+                    header,
+                    operand_local(operand)?,
+                    induction,
+                    locals,
+                );
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn header_condition_is_self_contained(
+    header: &BasicBlock,
+    condition_locals: &HashSet<LocalId>,
+) -> bool {
+    header.statements.iter().all(|statement| {
+        matches!(
+            statement,
+            Statement::Assign {
+                place: Place::Local(local),
+                ..
+            } if condition_locals.contains(local)
+        )
+    })
+}
+
+fn safe_header_bound(bound: &Operand, loop_defined: &HashSet<LocalId>) -> bool {
+    match bound {
+        Operand::Const(_) => true,
+        Operand::Copy(place) | Operand::Move(place) => {
+            matches!(place.as_ref(), Place::Local(local) if !loop_defined.contains(local))
+        }
+    }
+}
+
+fn is_i32_zero(operand: &Operand) -> bool {
+    matches!(operand, Operand::Const(ConstValue::I32(0)))
+}
+
+fn unroll_header_test_by_two(
+    function: &mut MirFunction,
+    natural_loop: &NaturalLoop,
+    info: HeaderTestInfo,
+) -> Result<(), CompileError> {
+    let original_body = function
+        .blocks
+        .get(info.body_target)
+        .cloned()
+        .ok_or_else(|| CompileError::new("missing header-tested body"))?;
+    if !matches!(original_body.terminator, Terminator::Goto(target) if target == natural_loop.header)
+    {
+        return Err(CompileError::new("header-tested body not goto header"));
+    }
+
+    let first_cmp = push_temp(function, ".unroll.first_cmp", MirType::I32);
+    let next_iv = push_temp(function, ".unroll.next_iv", MirType::I32);
+    let second_cmp = push_temp(function, ".unroll.second_cmp", MirType::I32);
+    let pair_cmp = push_temp(function, ".unroll.pair_cmp", MirType::I32);
+    let remainder_cmp = push_temp(function, ".unroll.remainder_cmp", MirType::I32);
+
+    let second_body = function.blocks.push(BasicBlock {
+        statements: original_body.statements.clone(),
+        terminator: Terminator::Goto(natural_loop.header),
+    });
+    let remainder_header = function.blocks.push(BasicBlock {
+        statements: vec![assign_binary_i32(
+            remainder_cmp,
+            MirBinaryOp::Lt,
+            copy_local(info.induction),
+            info.bound.clone(),
+        )],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(remainder_cmp),
+            false_target: info.exit_target,
+            true_target: BasicBlockId::from_raw(0),
+        },
+    });
+    let remainder_body = function.blocks.push(BasicBlock {
+        statements: original_body.statements,
+        terminator: Terminator::Goto(info.exit_target),
+    });
+
+    let Some(header) = function.blocks.get_mut(natural_loop.header) else {
+        return Err(CompileError::new("missing header"));
+    };
+    header.statements = vec![
+        assign_binary_i32(
+            first_cmp,
+            MirBinaryOp::Lt,
+            copy_local(info.induction),
+            info.bound.clone(),
+        ),
+        assign_binary_i32(
+            next_iv,
+            MirBinaryOp::Add,
+            copy_local(info.induction),
+            const_i32(1),
+        ),
+        assign_binary_i32(
+            second_cmp,
+            MirBinaryOp::Lt,
+            copy_local(next_iv),
+            info.bound.clone(),
+        ),
+        assign_binary_i32(
+            pair_cmp,
+            MirBinaryOp::BitAnd,
+            copy_local(first_cmp),
+            copy_local(second_cmp),
+        ),
+    ];
+    header.terminator = Terminator::SwitchBool {
+        discr: copy_local(pair_cmp),
+        false_target: remainder_header,
+        true_target: info.body_target,
+    };
+
+    let Some(body) = function.blocks.get_mut(info.body_target) else {
+        return Err(CompileError::new("missing header-tested body"));
+    };
+    body.terminator = Terminator::Goto(second_body);
+
+    let Some(block) = function.blocks.get_mut(remainder_header) else {
+        return Err(CompileError::new("missing remainder header"));
+    };
+    if let Terminator::SwitchBool { true_target, .. } = &mut block.terminator {
+        *true_target = remainder_body;
+    }
+
+    Ok(())
 }
 
 fn retarget_original_continue(
@@ -237,12 +494,12 @@ fn retarget_original_continue(
                 Err(CompileError::new("latch doesn't branch to header"))
             }
         }
-        (Terminator::Goto(target), LoopShape::HeaderTest) if *target == natural_loop.header => {
+        (Terminator::Goto(target), LoopShape::HeaderTest(_)) if *target == natural_loop.header => {
             *target = cloned_header;
             Ok(())
         }
         (_, LoopShape::BottomTest) => Err(CompileError::new("latch not conditional")),
-        (_, LoopShape::HeaderTest) => Err(CompileError::new("latch not goto header")),
+        (_, LoopShape::HeaderTest(_)) => Err(CompileError::new("latch not goto header")),
     }
 }
 
@@ -273,12 +530,14 @@ fn retarget_cloned_backedge(
             }
             Ok(())
         }
-        (Terminator::Goto(target), LoopShape::HeaderTest) if *target == cloned_header => {
+        (Terminator::Goto(target), LoopShape::HeaderTest(_)) if *target == cloned_header => {
             *target = natural_loop.header;
             Ok(())
         }
         (_, LoopShape::BottomTest) => Err(CompileError::new("cloned latch not conditional")),
-        (_, LoopShape::HeaderTest) => Err(CompileError::new("cloned latch not goto cloned header")),
+        (_, LoopShape::HeaderTest(_)) => {
+            Err(CompileError::new("cloned latch not goto cloned header"))
+        }
     }
 }
 
@@ -286,7 +545,7 @@ fn find_step_one_induction(
     function: &MirFunction,
     natural_loop: &NaturalLoop,
     loop_blocks: &HashSet<BasicBlockId>,
-) -> Result<(), CompileError> {
+) -> Result<InductionInfo, CompileError> {
     let mut def_counts = HashMap::<LocalId, usize>::new();
     for block_id in loop_blocks {
         let Some(block) = function.blocks.get(*block_id) else {
@@ -324,8 +583,11 @@ fn find_step_one_induction(
             continue;
         };
         if def_counts.get(local).copied().unwrap_or(0) == 1 {
-            if matches!(induction_step(*local, rvalue), Some(1 | -1)) {
-                return Ok(());
+            if let Some(step @ (1 | -1)) = induction_step(*local, rvalue) {
+                return Ok(InductionInfo {
+                    local: *local,
+                    step,
+                });
             }
         }
         if let Some(induction) = temp_induction(
@@ -339,11 +601,33 @@ fn find_step_one_induction(
     Err(CompileError::new("no step-1 induction"))
 }
 
+fn loop_defined_locals(
+    function: &MirFunction,
+    loop_blocks: &HashSet<BasicBlockId>,
+) -> HashSet<LocalId> {
+    let mut locals = HashSet::new();
+    for block_id in loop_blocks {
+        let Some(block) = function.blocks.get(*block_id) else {
+            continue;
+        };
+        for statement in &block.statements {
+            if let Statement::Assign {
+                place: Place::Local(local),
+                ..
+            } = statement
+            {
+                locals.insert(*local);
+            }
+        }
+    }
+    locals
+}
+
 fn temp_induction(
     first: Option<&Statement>,
     second: Option<&Statement>,
     def_counts: &HashMap<LocalId, usize>,
-) -> Option<()> {
+) -> Option<InductionInfo> {
     let Statement::Assign {
         place: Place::Local(temp),
         rvalue,
@@ -364,7 +648,43 @@ fn temp_induction(
     if def_counts.get(local).copied().unwrap_or(0) != 1 {
         return None;
     }
-    matches!(induction_step(*local, rvalue), Some(1 | -1)).then_some(())
+    let step = induction_step(*local, rvalue)?;
+    if !matches!(step, 1 | -1) {
+        return None;
+    }
+    Some(InductionInfo {
+        local: *local,
+        step,
+    })
+}
+
+fn push_temp(function: &mut MirFunction, name: &str, ty: MirType) -> LocalId {
+    function.locals.push(LocalDecl {
+        name: Some(name.to_string()),
+        ty,
+        object: None,
+        kind: LocalKind::Temp,
+    })
+}
+
+fn assign_binary_i32(local: LocalId, op: MirBinaryOp, lhs: Operand, rhs: Operand) -> Statement {
+    Statement::Assign {
+        place: Place::Local(local),
+        rvalue: Rvalue::Binary {
+            op,
+            lhs,
+            rhs,
+            ty: ScalarType::I32,
+        },
+    }
+}
+
+fn copy_local(local: LocalId) -> Operand {
+    Operand::Copy(Box::new(Place::Local(local)))
+}
+
+fn const_i32(value: i32) -> Operand {
+    Operand::Const(ConstValue::I32(value))
 }
 
 fn induction_step(local: LocalId, rvalue: &Rvalue) -> Option<i32> {
