@@ -386,9 +386,10 @@ fn collect_candidates(
             );
         }
     }
+    let allow_single_use_candidates = by_key.len() <= 4;
     let mut candidates = by_key
         .into_values()
-        .filter(|candidate| candidate.use_count >= 1)
+        .filter(|candidate| allow_single_use_candidates || candidate.use_count >= 2)
         .collect::<Vec<_>>();
     candidates.sort_by(|lhs, rhs| lhs.key.cmp(&rhs.key));
     for candidate in &mut candidates {

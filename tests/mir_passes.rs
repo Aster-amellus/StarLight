@@ -356,7 +356,7 @@ fn loop_address_strength_reduces_repeated_zero_offset_index() {
 }
 
 #[test]
-fn loop_address_strength_reduces_single_zero_offset_index() {
+fn loop_address_strength_keeps_single_candidate_for_low_pressure_loop() {
     let mut locals = Arena::new();
     let i = push_i32_local(&mut locals, "i");
     let sum = push_i32_local(&mut locals, "sum");
@@ -439,6 +439,112 @@ fn loop_address_strength_reduces_single_zero_offset_index() {
 }
 
 #[test]
+fn loop_address_strength_skips_single_use_candidates_under_pressure() {
+    let mut locals = Arena::new();
+    let i = push_i32_local(&mut locals, "i");
+    let sum = push_i32_local(&mut locals, "sum");
+    let cmp = push_temp_i32_local(&mut locals, "cmp");
+    let v0 = push_temp_i32_local(&mut locals, "v0");
+    let v1 = push_temp_i32_local(&mut locals, "v1");
+    let v2 = push_temp_i32_local(&mut locals, "v2");
+    let v3 = push_temp_i32_local(&mut locals, "v3");
+    let v4 = push_temp_i32_local(&mut locals, "v4");
+    let acc0 = push_temp_i32_local(&mut locals, "acc0");
+    let acc1 = push_temp_i32_local(&mut locals, "acc1");
+    let acc2 = push_temp_i32_local(&mut locals, "acc2");
+    let acc3 = push_temp_i32_local(&mut locals, "acc3");
+    let next = push_temp_i32_local(&mut locals, "next");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(i, 0), assign_i32(sum, 0)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(cmp),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(i), const_i32(100)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(cmp),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(v0),
+                rvalue: Rvalue::Use(copy_place(indexed_global_stride_place(i, 1))),
+            },
+            Statement::Assign {
+                place: Place::Local(v1),
+                rvalue: Rvalue::Use(copy_place(indexed_global_stride_place(i, 2))),
+            },
+            Statement::Assign {
+                place: Place::Local(v2),
+                rvalue: Rvalue::Use(copy_place(indexed_global_stride_place(i, 3))),
+            },
+            Statement::Assign {
+                place: Place::Local(v3),
+                rvalue: Rvalue::Use(copy_place(indexed_global_stride_place(i, 4))),
+            },
+            Statement::Assign {
+                place: Place::Local(v4),
+                rvalue: Rvalue::Use(copy_place(indexed_global_stride_place(i, 5))),
+            },
+            Statement::Assign {
+                place: Place::Local(acc0),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(v0), copy_local(v1)),
+            },
+            Statement::Assign {
+                place: Place::Local(acc1),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(acc0), copy_local(v2)),
+            },
+            Statement::Assign {
+                place: Place::Local(acc2),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(acc1), copy_local(v3)),
+            },
+            Statement::Assign {
+                place: Place::Local(acc3),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(acc2), copy_local(v4)),
+            },
+            Statement::Assign {
+                place: Place::Local(sum),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(sum), copy_local(acc3)),
+            },
+            Statement::Assign {
+                place: Place::Local(next),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(i), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(i),
+                rvalue: Rvalue::Use(copy_local(next)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(sum))),
+    });
+    let mut program = program_with_main(locals, blocks);
+
+    let mut pass = LoopAddressStrengthReduce;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    assert!(
+        function
+            .locals
+            .iter()
+            .all(|(_, local)| local.name.as_deref() != Some("idx.ptr"))
+    );
+}
+
+#[test]
 fn loop_address_strength_reduces_conditional_latch_backedge() {
     let mut locals = Arena::new();
     let i = push_i32_local(&mut locals, "i");
@@ -470,13 +576,13 @@ fn loop_address_strength_reduces_conditional_latch_backedge() {
                 place: Place::Local(value),
                 rvalue: binary_i32(
                     MirBinaryOp::Add,
-                    copy_local(sum),
+                    copy_place(indexed_global_place(i)),
                     copy_place(indexed_global_place(i)),
                 ),
             },
             Statement::Assign {
                 place: Place::Local(sum),
-                rvalue: Rvalue::Use(copy_local(value)),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(sum), copy_local(value)),
             },
             Statement::Assign {
                 place: Place::Local(next),
@@ -679,13 +785,13 @@ fn loop_address_strength_reduces_invariant_prefixed_index() {
                 place: Place::Local(value),
                 rvalue: binary_i32(
                     MirBinaryOp::Add,
-                    copy_local(sum),
+                    copy_place(indexed_global_place(idx)),
                     copy_place(indexed_global_place(idx)),
                 ),
             },
             Statement::Assign {
                 place: Place::Local(sum),
-                rvalue: Rvalue::Use(copy_local(value)),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(sum), copy_local(value)),
             },
             Statement::Assign {
                 place: Place::Local(next),
@@ -4910,10 +5016,14 @@ fn copy_global(symbol: SymbolId) -> Operand {
 }
 
 fn indexed_global_place(index: LocalId) -> Place {
+    indexed_global_stride_place(index, 1)
+}
+
+fn indexed_global_stride_place(index: LocalId, stride: usize) -> Place {
     Place::Index {
         base: Box::new(Place::Global(SymbolId::from_raw(1))),
         index: copy_local(index),
-        stride: 1,
+        stride,
         element: ScalarType::I32,
     }
 }

@@ -670,7 +670,9 @@ RISC-V backend: target-specific peephole and ABI lowering
   把右支参数写入 loop locals 后跳回入口；
 - `LoopAddressStrengthReduce`：在可证明安全的循环中把重复数组地址计算
   降成递推地址，当前覆盖保守的自然循环、部分条件 latch、邻接 index 和
-  `row + col` 这类 loop-invariant prefix flat index；
+  `row + col` 这类 loop-invariant prefix flat index；candidate gate 是
+  pressure-aware，候选数少时保留 single-use 指针递推，候选数多时只保留
+  至少两次使用的地址，避免为一批单次访问增加过多 live pointer；
 - `ReductionExpand`：只处理 `i32` 加法 reduction，把单 accumulator 拆成
   两个独立 accumulator。正确性依赖模 `2^32` 加法结合律；浮点、
   混合加减和 accumulator 参与地址计算的循环都跳过；

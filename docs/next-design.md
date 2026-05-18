@@ -284,8 +284,10 @@ frame reference 下降，且 score 不因额外 phi/copy 明显倒退。
 - 将 `MaterializeRepeatedLoads` 扩展到跨单一后继 basic block 的直线形态，
   但只允许 unique predecessor / unique successor，并沿用 may-alias write kill。
 - 继续改善 `LoopAddressStrengthReduce` 的 candidate gate 和
-  `AddressOf(Index(...))` latch 自增发射：只为动态收益足够的地址创建
-  `idx.ptr`，并确保最终 RV64GC 尽量是 `addi ptr, ptr, imm12`。
+  `AddressOf(Index(...))` latch 自增发射：candidate gate 已改为 pressure-aware，
+  候选数少时保留 single-use 递推以覆盖矩阵内层指针滚动；候选数多时要求
+  同一规范化地址至少出现两次，避免为一批单次邻域访问创建过多 `idx.ptr`。
+  后续还要确保最终 RV64GC 尽量是 `addi ptr, ptr, imm12`。
 
 ### P4.5 LIR Local Load-Use Scheduling
 

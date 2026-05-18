@@ -808,7 +808,7 @@ fn optimized_lir_keeps_distinct_ssa_versions_for_reused_source_local() {
             }
             i = 0;
             while (i < n) {
-                a[i] = a[i] + 1;
+                a[i] = a[i] + a[i] + 1;
                 i = i + 1;
             }
             putarray(n, a);

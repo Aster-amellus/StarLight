@@ -352,6 +352,19 @@ imm12 的 offset 仍走原有地址计算路径。正确性边界是 RISC-V load
 immediate 与显式 `base + offset` 访问同一地址；收益来自少一条地址生成指令，
 并减少 memory-heavy loop 里与 BOOM 双发射前端竞争的 `mv/addi`。
 
+## 2026-05-18 loop-address candidate pressure gate
+
+`LoopAddressStrengthReduce` 的 candidate gate 现在是 pressure-aware：
+如果 loop 内规范化地址候选数不超过 4 个，仍允许 single-use candidate 创建
+`idx.ptr`，因为矩阵内层指针滚动通常能摊销 preheader init 和 latch update；
+如果候选数更多，则要求同一规范化地址至少出现两次，避免为一批单次邻域访问
+创建过多 live pointer。
+
+该 gate 不改变地址等价证明，只改变收益边界：低 pressure loop 保留矩阵类
+single-use 指针递推；高 pressure loop 只保留重复访问、邻接 offset 访问和
+loop-invariant prefix 的多次访问。单个被过滤的 `base[i]` 保留原始 Index
+形态，交给后端 indexed immediate / shift-add 路径。
+
 ## 后续方向
 
 迁移阶段已经结束。后续不再新增“临时后端”或恢复 AST 发射路径，重点是：
