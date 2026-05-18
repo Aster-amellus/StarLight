@@ -96,3 +96,65 @@ impl LirRiscvCodegen {
         }
     }
 }
+
+/// Layout blocks in reverse-postorder for better fallthrough behavior.
+/// This puts loop bodies before their exits, reducing unconditional jumps.
+fn layout_blocks(function: &LirFunction) -> Vec<LirBlockId> {
+    let block_count = function.blocks.len();
+    if block_count == 0 {
+        return Vec::new();
+    }
+
+    let mut visited = vec![false; block_count];
+    let mut postorder = Vec::with_capacity(block_count);
+
+    fn dfs(
+        function: &LirFunction,
+        block_id: LirBlockId,
+        visited: &mut [bool],
+        postorder: &mut Vec<LirBlockId>,
+    ) {
+        let idx = block_id.raw() as usize;
+        if idx >= visited.len() || visited[idx] {
+            return;
+        }
+        visited[idx] = true;
+
+        let Some(block) = function.blocks.get(block_id) else {
+            return;
+        };
+
+        match &block.terminator {
+            LirTerminator::Goto(target) => {
+                dfs(function, *target, visited, postorder);
+            }
+            LirTerminator::SwitchBool {
+                false_target,
+                true_target,
+                ..
+            } => {
+                // Visit true (likely back-edge/cold) first so false (fallthrough) comes later in RPO
+                dfs(function, *true_target, visited, postorder);
+                dfs(function, *false_target, visited, postorder);
+            }
+            LirTerminator::Call { target, .. } => {
+                dfs(function, *target, visited, postorder);
+            }
+            LirTerminator::Return(_) | LirTerminator::Unreachable => {}
+        }
+
+        postorder.push(block_id);
+    }
+
+    dfs(function, function.entry, &mut visited, &mut postorder);
+
+    // Add any unreachable blocks at the end
+    for id in function.blocks.ids() {
+        if !visited[id.raw() as usize] {
+            postorder.push(id);
+        }
+    }
+
+    postorder.reverse();
+    postorder
+}

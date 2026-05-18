@@ -19,7 +19,6 @@ fn optimize_function(function: &mut SsaFunction) {
         changed |= eliminate_trivial_phis(function);
         changed |= simplify_statements(function);
         changed |= global_cse(function);
-        changed |= balance_expression_trees(function);
         changed |= eliminate_dead_assignments(function);
         if !changed {
             break;
