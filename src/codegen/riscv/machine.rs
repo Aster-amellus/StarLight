@@ -12,6 +12,8 @@ pub mod opcode;
 pub mod regalloc;
 #[path = "machine/slot.rs"]
 pub mod slot;
+#[path = "machine/spill.rs"]
+pub mod spill;
 #[path = "machine/target.rs"]
 pub mod target;
 #[path = "machine/verify.rs"]
@@ -33,6 +35,7 @@ pub use regalloc::{
     GreedyMachineAllocatorConfig, MachineSplitPlan, MachineSplitReason,
 };
 pub use slot::{SlotIndex, SlotPhase};
+pub use spill::{MachineSpillRewriteResult, rewrite_machine_spills};
 pub use target::Rv64GcTarget;
 pub use verify::verify_machine_function;
 

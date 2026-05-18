@@ -546,7 +546,13 @@ Allocation matrix 和 GreedyRA skeleton 也已经落在
 physreg/vreg/fixed-reg 干扰查询、assign/unassign、按 live interval priority
 分配、C/RVC compact GPR 作为 tie-breaker、eviction/cascade 入口，以及
 无法分配时的 split/spill plan 标记。它还没有做真实 live-range split 或
-spill rewrite，因此不能替换默认后端。
+完整 Machine emitter，因此不能替换默认后端。
+
+Spill rewrite 基础设施已经落到
+`src/codegen/riscv/machine/spill.rs`。它能为 spilled vreg 分配 frame object，
+在 use 前插入 `pseudo.spill.load`，在 def 后插入 `pseudo.spill.store`，
+并返回 rewrite 后需要再次分配的新 vreg。当前还没有把
+`allocate -> rewrite -> re-run liveness/RA` 做成完整主循环。
 
 ### Backend Boundaries
 

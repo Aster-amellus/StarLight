@@ -181,9 +181,12 @@ BENCH_CASES="h-1-01 h-1-02 h-1-03 h-9-01 h-9-02 h-9-03" \
   分配、用 C/RVC compact GPR 做次级选择，具备 eviction/cascade 入口，并把
   不可分配 interval 记录为 split/spill plan。它仍是实验层，尚未做真实
   live-range split 或 rewrite。
+- 已完成 Machine spill rewrite 基础：spilled vreg 会拿到独立 frame object，
+  use 前插入 `pseudo.spill.load`，def 后插入 `pseudo.spill.store`，并返回
+  rewrite 后新建 vreg。下一步要把它接成 `allocate -> rewrite -> re-run`
+  主循环。
 - 后续不再继续强化旧 linear scan。完整 GreedyRA 的顺序是：
-  `LIR -> Machine lowering -> live-range splitting -> spill rewrite
-  -> frame finalization`。
+  `LIR -> Machine lowering -> allocate/rewrite/reallocate -> frame finalization`。
 - C/RVC 进入新 allocator 的方式是 target cost hook：compact GPR 只作为
   次级 tie-breaker，不能压过 spill cost。实际 `c.*` 发射或 assembler
   compression 统计放在 RA 后 compression/emit 阶段。
