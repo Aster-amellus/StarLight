@@ -201,20 +201,68 @@ impl MachineFunction {
     }
 
     pub fn block_successors(&self, block: &MachineBlock) -> Vec<MachineBlockId> {
-        let Some(inst) = block.insts.last() else {
-            return Vec::new();
-        };
-        match inst.opcode {
-            MachineOpcode::Rv(opcode) if opcode.is_branch() => inst
-                .operands
-                .iter()
-                .filter_map(|operand| match operand {
-                    MachineOperand::Block(block) => Some(*block),
-                    _ => None,
-                })
-                .collect(),
-            MachineOpcode::Pseudo(super::PseudoOpcode::Return) => Vec::new(),
-            _ => Vec::new(),
+        let mut successors = Vec::new();
+        for inst in block.insts.iter().rev() {
+            match inst.opcode {
+                MachineOpcode::Rv(opcode) if opcode.is_branch() => {
+                    for operand in &inst.operands {
+                        let MachineOperand::Block(block) = operand else {
+                            continue;
+                        };
+                        if !successors.contains(block) {
+                            successors.push(*block);
+                        }
+                    }
+                }
+                MachineOpcode::Pseudo(super::PseudoOpcode::Return) => break,
+                _ if successors.is_empty() => continue,
+                _ => break,
+            }
         }
+        successors
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::hir::symbol::SymbolId;
+
+    use super::super::target::{A0, ZERO};
+    use super::{MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg};
+    use crate::codegen::riscv::machine::RvOpcode;
+
+    #[test]
+    fn block_successors_include_conditional_and_fallthrough_jumps() {
+        let mut function = MachineFunction::new(SymbolId::from_raw(0), "succ");
+        let entry = function.entry;
+        let false_block = function.append_block(Some("false".to_string()));
+        let true_block = function.append_block(Some("true".to_string()));
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Beq),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(A0)),
+                    MachineOperand::reg(MachineReg::phys(ZERO)),
+                    MachineOperand::block(false_block),
+                ],
+            ),
+        );
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Jal),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(ZERO)),
+                    MachineOperand::block(true_block),
+                ],
+            ),
+        );
+
+        let block = function.blocks.get(entry).expect("entry block");
+        let successors = function.block_successors(block);
+
+        assert!(successors.contains(&false_block));
+        assert!(successors.contains(&true_block));
     }
 }
