@@ -21,6 +21,7 @@ use starlight_compiler::mir::passes::inst_simplify::InstSimplify;
 use starlight_compiler::mir::passes::licm::LicmLite;
 use starlight_compiler::mir::passes::load_store::LoadStoreForward;
 use starlight_compiler::mir::passes::loop_address::LoopAddressStrengthReduce;
+use starlight_compiler::mir::passes::loop_unroll::LoopUnroll;
 use starlight_compiler::mir::passes::reduction_expand::ReductionExpand;
 use starlight_compiler::mir::passes::rem_abs::AbsRem2ToBitAnd;
 use starlight_compiler::mir::passes::rem_eq_zero_to_bitand::RemEqZeroToBitAnd;
@@ -925,6 +926,79 @@ fn reduction_expand_splits_i32_accumulator_after_unroll() {
             rvalue: binary_i32(MirBinaryOp::Add, copy_local(sum), copy_local(split_acc)),
         }
     );
+}
+
+#[test]
+fn loop_unroll_accepts_header_tested_while_loop() {
+    let mut locals = Arena::new();
+    let i = push_i32_local(&mut locals, "i");
+    let cmp = push_temp_i32_local(&mut locals, "cmp");
+    let doubled = push_temp_i32_local(&mut locals, "doubled");
+    let next = push_temp_i32_local(&mut locals, "next");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(i, 0)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(cmp),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(i), const_i32(8)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(cmp),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(doubled),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(i), copy_local(i)),
+            },
+            Statement::Assign {
+                place: Place::Local(next),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(i), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(i),
+                rvalue: Rvalue::Use(copy_local(next)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(i))),
+    });
+    let mut program = program_with_main(locals, blocks);
+
+    let mut pass = LoopUnroll;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    assert_eq!(
+        test_block(function, 2).terminator,
+        Terminator::Goto(BasicBlockId::from_raw(4))
+    );
+    assert_eq!(
+        test_block(function, 5).terminator,
+        Terminator::Goto(BasicBlockId::from_raw(1))
+    );
+    assert!(matches!(
+        test_block(function, 4).terminator,
+        Terminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        } if false_target == BasicBlockId::from_raw(3)
+            && true_target == BasicBlockId::from_raw(5)
+    ));
+    assert_eq!(function.locals.len(), 4);
 }
 
 #[test]

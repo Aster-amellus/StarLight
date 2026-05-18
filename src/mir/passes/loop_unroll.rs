@@ -5,8 +5,8 @@ use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, NaturalLoop};
 use crate::mir::passes::MirPass;
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram,
-    MirType, Operand, Place, Rvalue, Statement, Terminator,
+    BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, Operand, Place,
+    Rvalue, Statement, Terminator,
 };
 
 pub struct LoopUnroll;
@@ -46,9 +46,9 @@ fn try_unroll_loop(
         return Err(CompileError::new("no preheader"));
     };
 
-    let latch_info = analyze_latch(function, natural_loop)?;
     let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
-    let induction = find_step_one_induction(function, natural_loop, &loop_blocks)?;
+    let loop_shape = analyze_loop_shape(function, natural_loop, &loop_blocks)?;
+    find_step_one_induction(function, natural_loop, &loop_blocks)?;
 
     let body_size: usize = natural_loop
         .blocks
@@ -69,72 +69,31 @@ fn try_unroll_loop(
         }
     }
 
-    unroll_by_two(function, natural_loop, &latch_info, induction)
+    unroll_by_two(function, natural_loop, loop_shape)
 }
 
-/// Unroll by 2: duplicate the loop body. The latch now increments by 2 and
-/// the exit condition is checked with the doubled step. A remainder iteration
-/// handles the odd case.
+/// Unroll by 2 by duplicating one loop iteration in the CFG.
 ///
 /// Before: header -> body -> latch(cond -> header | exit)
-/// After:  header -> body -> mid_inc -> body' -> latch(cond -> header | exit)
-///         with latch incrementing by 2 and a remainder block before exit.
+/// After:  header -> body -> latch(cond -> cloned_header | exit)
+///         cloned_header -> body' -> cloned_latch(cond -> header | exit)
 fn unroll_by_two(
     function: &mut MirFunction,
     natural_loop: &NaturalLoop,
-    latch_info: &LatchInfo,
-    induction: InductionInfo,
+    loop_shape: LoopShape,
 ) -> Result<(), CompileError> {
-    // Clone all loop body blocks (except we'll handle the latch specially)
     let mut block_map = BTreeMap::<u32, BasicBlockId>::new();
-    let mut local_map = BTreeMap::<u32, LocalId>::new();
+    let local_map = BTreeMap::<u32, LocalId>::new();
 
-    // Create fresh locals for the cloned body (only Temp locals defined in loop)
-    let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
-    let defined_locals = loop_defined_locals(function, &loop_blocks);
-    for local_id in &defined_locals {
-        if *local_id == induction.local {
-            continue;
-        }
-        let Some(local) = function.locals.get(*local_id) else {
-            continue;
-        };
-        if local.kind != LocalKind::Temp {
-            continue;
-        }
-        let cloned = function.locals.push(LocalDecl {
-            name: local.name.clone().map(|n| format!("{n}.u")),
-            ty: local.ty,
-            object: None,
-            kind: LocalKind::Temp,
-        });
-        local_map.insert(local_id.raw(), cloned);
-    }
-
-    // Create cloned blocks for all loop blocks except the latch
-    let body_blocks: Vec<BasicBlockId> = natural_loop
-        .blocks
-        .iter()
-        .copied()
-        .filter(|b| *b != natural_loop.latch)
-        .collect();
-
-    for block_id in &body_blocks {
+    for block_id in &natural_loop.blocks {
         let new_id = function.blocks.push(BasicBlock {
             statements: Vec::new(),
             terminator: Terminator::Unreachable,
         });
         block_map.insert(block_id.raw(), new_id);
     }
-    // The cloned latch goes to the original header (back edge)
-    let cloned_latch = function.blocks.push(BasicBlock {
-        statements: Vec::new(),
-        terminator: Terminator::Unreachable,
-    });
-    block_map.insert(natural_loop.latch.raw(), cloned_latch);
 
-    // Fill cloned blocks with remapped statements and terminators
-    for block_id in &body_blocks {
+    for block_id in &natural_loop.blocks {
         let Some(original) = function.blocks.get(*block_id).cloned() else {
             continue;
         };
@@ -152,117 +111,174 @@ fn unroll_by_two(
         }
     }
 
-    // Fill cloned latch: same as original latch but with remapped locals
-    // and the back edge goes to original header
-    let Some(original_latch) = function.blocks.get(natural_loop.latch).cloned() else {
-        return Err(CompileError::new("missing latch"));
-    };
-    let cloned_latch_block = BasicBlock {
-        statements: original_latch
-            .statements
-            .iter()
-            .map(|s| remap_statement(s, &local_map))
-            .collect(),
-        terminator: remap_terminator(&original_latch.terminator, &block_map, &local_map),
-    };
-    if let Some(b) = function.blocks.get_mut(cloned_latch) {
-        *b = cloned_latch_block;
-    }
-
-    // Modify the original latch: instead of branching back to header,
-    // branch to the cloned header (first cloned body block)
     let cloned_header = block_map[&natural_loop.header.raw()];
-    let Some(latch_block) = function.blocks.get_mut(natural_loop.latch) else {
-        return Err(CompileError::new("missing latch"));
-    };
-    match &mut latch_block.terminator {
-        Terminator::SwitchBool {
-            false_target,
-            true_target,
-            ..
-        } => {
-            if *true_target == natural_loop.header {
-                *true_target = cloned_header;
-            } else if *false_target == natural_loop.header {
-                *false_target = cloned_header;
-            }
-        }
-        _ => return Err(CompileError::new("latch not conditional")),
-    }
-
-    // Fix the cloned latch: its back edge should go to the original header
-    let Some(cloned_latch_b) = function.blocks.get_mut(cloned_latch) else {
-        return Err(CompileError::new("missing cloned latch"));
-    };
-    match &mut cloned_latch_b.terminator {
-        Terminator::SwitchBool {
-            false_target,
-            true_target,
-            ..
-        } => {
-            // The cloned latch's "continue" target should be the original header
-            let cloned_header_in_map = block_map.get(&natural_loop.header.raw()).copied();
-            if Some(*true_target) == cloned_header_in_map {
-                *true_target = natural_loop.header;
-            } else if Some(*false_target) == cloned_header_in_map {
-                *false_target = natural_loop.header;
-            }
-        }
-        _ => {}
-    }
+    let cloned_latch = block_map[&natural_loop.latch.raw()];
+    retarget_original_continue(function, natural_loop, loop_shape, cloned_header)?;
+    retarget_cloned_backedge(
+        function,
+        natural_loop,
+        loop_shape,
+        cloned_latch,
+        cloned_header,
+    )?;
 
     Ok(())
 }
 
 #[derive(Debug, Clone, Copy)]
-struct LatchInfo {
-    exit_target: BasicBlockId,
-    #[allow(dead_code)]
-    continue_target: BasicBlockId,
-    #[allow(dead_code)]
-    discr: LocalId,
+enum LoopShape {
+    BottomTest,
+    HeaderTest,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct InductionInfo {
-    local: LocalId,
-    step: i32,
-}
-
-fn analyze_latch(
+fn analyze_loop_shape(
     function: &MirFunction,
     natural_loop: &NaturalLoop,
-) -> Result<LatchInfo, CompileError> {
-    let block = function
+    loop_blocks: &HashSet<BasicBlockId>,
+) -> Result<LoopShape, CompileError> {
+    if analyze_bottom_test_loop(function, natural_loop).is_ok() {
+        return Ok(LoopShape::BottomTest);
+    }
+    analyze_header_test_loop(function, natural_loop, loop_blocks)
+}
+
+fn analyze_bottom_test_loop(
+    function: &MirFunction,
+    natural_loop: &NaturalLoop,
+) -> Result<(), CompileError> {
+    let latch = function
         .blocks
         .get(natural_loop.latch)
         .ok_or_else(|| CompileError::new("missing latch"))?;
 
     let Terminator::SwitchBool {
-        discr,
         false_target,
         true_target,
-    } = &block.terminator
+        ..
+    } = &latch.terminator
     else {
         return Err(CompileError::new("latch is not conditional"));
     };
 
-    let discr_local = operand_local(discr).ok_or_else(|| CompileError::new("discr not local"))?;
-
-    if *true_target == natural_loop.header {
-        Ok(LatchInfo {
-            exit_target: *false_target,
-            continue_target: *true_target,
-            discr: discr_local,
-        })
-    } else if *false_target == natural_loop.header {
-        Ok(LatchInfo {
-            exit_target: *true_target,
-            continue_target: *false_target,
-            discr: discr_local,
-        })
+    if *true_target == natural_loop.header || *false_target == natural_loop.header {
+        Ok(())
     } else {
         Err(CompileError::new("latch doesn't branch to header"))
+    }
+}
+
+fn analyze_header_test_loop(
+    function: &MirFunction,
+    natural_loop: &NaturalLoop,
+    loop_blocks: &HashSet<BasicBlockId>,
+) -> Result<LoopShape, CompileError> {
+    let header = function
+        .blocks
+        .get(natural_loop.header)
+        .ok_or_else(|| CompileError::new("missing header"))?;
+    let Terminator::SwitchBool {
+        false_target,
+        true_target,
+        ..
+    } = &header.terminator
+    else {
+        return Err(CompileError::new("header not conditional"));
+    };
+
+    let latch = function
+        .blocks
+        .get(natural_loop.latch)
+        .ok_or_else(|| CompileError::new("missing latch"))?;
+    if !matches!(latch.terminator, Terminator::Goto(target) if target == natural_loop.header) {
+        return Err(CompileError::new("latch not goto header"));
+    }
+
+    let false_in_loop = loop_blocks.contains(false_target);
+    let true_in_loop = loop_blocks.contains(true_target);
+    if false_in_loop == true_in_loop {
+        return Err(CompileError::new("unsupported header targets"));
+    }
+    let body_target = if true_in_loop {
+        *true_target
+    } else {
+        *false_target
+    };
+    if loop_blocks.len() != 2 || body_target != natural_loop.latch {
+        return Err(CompileError::new("unsupported header-tested body"));
+    }
+    Ok(LoopShape::HeaderTest)
+}
+
+fn retarget_original_continue(
+    function: &mut MirFunction,
+    natural_loop: &NaturalLoop,
+    loop_shape: LoopShape,
+    cloned_header: BasicBlockId,
+) -> Result<(), CompileError> {
+    let Some(block) = function.blocks.get_mut(natural_loop.latch) else {
+        return Err(CompileError::new("missing latch"));
+    };
+    match (&mut block.terminator, loop_shape) {
+        (
+            Terminator::SwitchBool {
+                false_target,
+                true_target,
+                ..
+            },
+            LoopShape::BottomTest,
+        ) => {
+            if *true_target == natural_loop.header {
+                *true_target = cloned_header;
+                Ok(())
+            } else if *false_target == natural_loop.header {
+                *false_target = cloned_header;
+                Ok(())
+            } else {
+                Err(CompileError::new("latch doesn't branch to header"))
+            }
+        }
+        (Terminator::Goto(target), LoopShape::HeaderTest) if *target == natural_loop.header => {
+            *target = cloned_header;
+            Ok(())
+        }
+        (_, LoopShape::BottomTest) => Err(CompileError::new("latch not conditional")),
+        (_, LoopShape::HeaderTest) => Err(CompileError::new("latch not goto header")),
+    }
+}
+
+fn retarget_cloned_backedge(
+    function: &mut MirFunction,
+    natural_loop: &NaturalLoop,
+    loop_shape: LoopShape,
+    cloned_latch: BasicBlockId,
+    cloned_header: BasicBlockId,
+) -> Result<(), CompileError> {
+    let Some(block) = function.blocks.get_mut(cloned_latch) else {
+        return Err(CompileError::new("missing cloned latch"));
+    };
+    match (&mut block.terminator, loop_shape) {
+        (
+            Terminator::SwitchBool {
+                false_target,
+                true_target,
+                ..
+            },
+            LoopShape::BottomTest,
+        ) => {
+            if *true_target == cloned_header {
+                *true_target = natural_loop.header;
+            }
+            if *false_target == cloned_header {
+                *false_target = natural_loop.header;
+            }
+            Ok(())
+        }
+        (Terminator::Goto(target), LoopShape::HeaderTest) if *target == cloned_header => {
+            *target = natural_loop.header;
+            Ok(())
+        }
+        (_, LoopShape::BottomTest) => Err(CompileError::new("cloned latch not conditional")),
+        (_, LoopShape::HeaderTest) => Err(CompileError::new("cloned latch not goto cloned header")),
     }
 }
 
@@ -270,7 +286,7 @@ fn find_step_one_induction(
     function: &MirFunction,
     natural_loop: &NaturalLoop,
     loop_blocks: &HashSet<BasicBlockId>,
-) -> Result<InductionInfo, CompileError> {
+) -> Result<(), CompileError> {
     let mut def_counts = HashMap::<LocalId, usize>::new();
     for block_id in loop_blocks {
         let Some(block) = function.blocks.get(*block_id) else {
@@ -292,27 +308,63 @@ fn find_step_one_induction(
         .get(natural_loop.latch)
         .ok_or_else(|| CompileError::new("missing latch"))?;
 
-    for statement in &latch.statements {
+    for (index, statement) in latch.statements.iter().enumerate() {
         let Statement::Assign {
             place: Place::Local(local),
             rvalue,
         } = statement
         else {
+            if let Some(induction) = temp_induction(
+                latch.statements.get(index),
+                latch.statements.get(index + 1),
+                &def_counts,
+            ) {
+                return Ok(induction);
+            }
             continue;
         };
-        if def_counts.get(local).copied().unwrap_or(0) != 1 {
-            continue;
-        }
-        if let Some(step) = induction_step(*local, rvalue) {
-            if step == 1 || step == -1 {
-                return Ok(InductionInfo {
-                    local: *local,
-                    step,
-                });
+        if def_counts.get(local).copied().unwrap_or(0) == 1 {
+            if matches!(induction_step(*local, rvalue), Some(1 | -1)) {
+                return Ok(());
             }
+        }
+        if let Some(induction) = temp_induction(
+            latch.statements.get(index),
+            latch.statements.get(index + 1),
+            &def_counts,
+        ) {
+            return Ok(induction);
         }
     }
     Err(CompileError::new("no step-1 induction"))
+}
+
+fn temp_induction(
+    first: Option<&Statement>,
+    second: Option<&Statement>,
+    def_counts: &HashMap<LocalId, usize>,
+) -> Option<()> {
+    let Statement::Assign {
+        place: Place::Local(temp),
+        rvalue,
+    } = first?
+    else {
+        return None;
+    };
+    let Statement::Assign {
+        place: Place::Local(local),
+        rvalue: Rvalue::Use(Operand::Copy(value)),
+    } = second?
+    else {
+        return None;
+    };
+    if value.as_ref() != &Place::Local(*temp) {
+        return None;
+    }
+    if def_counts.get(local).copied().unwrap_or(0) != 1 {
+        return None;
+    }
+    matches!(induction_step(*local, rvalue), Some(1 | -1)).then_some(())
 }
 
 fn induction_step(local: LocalId, rvalue: &Rvalue) -> Option<i32> {
@@ -362,30 +414,6 @@ fn unique_goto_preheader(
         matches!(block.terminator, Terminator::Goto(target) if target == natural_loop.header)
             .then_some(*preheader),
     )
-}
-
-fn loop_defined_locals(
-    function: &MirFunction,
-    loop_blocks: &HashSet<BasicBlockId>,
-) -> Vec<LocalId> {
-    let mut locals = Vec::new();
-    for block_id in loop_blocks {
-        let Some(block) = function.blocks.get(*block_id) else {
-            continue;
-        };
-        for statement in &block.statements {
-            if let Statement::Assign {
-                place: Place::Local(local),
-                ..
-            } = statement
-            {
-                if !locals.contains(local) {
-                    locals.push(*local);
-                }
-            }
-        }
-    }
-    locals
 }
 
 fn remap_statement(statement: &Statement, local_map: &BTreeMap<u32, LocalId>) -> Statement {

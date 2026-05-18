@@ -233,6 +233,10 @@ accumulator。
 - 已完成第一步：MIR `LoopAddressStrengthReduce` 可识别
   `base[row + j + c]` 中 loop-invariant `row` prefix，并规范成
   `Index(Index(base, row), j + c)` 后创建递推 pointer。
+- 已完成第二步：`LoopUnroll` 现在同时支持 bottom-tested `do-while` 和
+  header-tested `while`。SysY 的内层 `while` 循环不再因为 latch 是 `Goto`
+  而被跳过；当前仍只接受小 body、唯一 preheader、无 call 和 step 为
+  `+/-1` 的 IV。
 - 在 LIR 层保留可复用的邻接行指针，为 `gameoflife-oscillator` 和
   `gameoflife-p61glidergun` 的 8 邻域访问减少重复地址构造。
 - 为每个新规则记录触发计数或在 dump 中可观察的形态，避免 silent no-op。

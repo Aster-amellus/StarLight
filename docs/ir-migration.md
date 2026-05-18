@@ -220,6 +220,30 @@ LIR cleanup 新增一个局部 load-use scheduler，只在单 basic block 内把
 load-use latency；如果地址依赖或 memory side effect 无法证明独立，pass
 保守跳过。
 
+## 2026-05-18 header-tested while unroll
+
+`LoopUnroll` 现在同时支持两种自然循环形态：
+
+```text
+bottom-tested: header -> body -> latch(SwitchBool -> header | exit)
+header-tested: header(SwitchBool -> body | exit) -> body/latch(Goto header)
+```
+
+SysY 源码只有 `while`，内层循环通常是第二种形态。此前 `analyze_latch`
+只接受 latch 上的 `SwitchBool`，导致 `mm1` 这类 body 很小的内层 `j` 循环
+因为 latch 是 `Goto` 而完全无法展开。
+
+新实现保留唯一 preheader、body statement 数上限、无 call 和 step 为
+`+/-1` 的 IV 检查。对 header-tested while，第一份 body 的 latch 被改成
+跳到复制 header，复制 header 重新检查条件，复制 body/latch 执行第二次
+迭代后再回原 header。MIR local 是可变局部变量，因此复制体复用原 local，
+不额外制造 `.u` 临时，避免 loop-address 递推指针被拆成未初始化的新状态。
+
+语义依据是循环展开的标准分块等价：若单次迭代转移函数为 `F`、条件为 `C`，
+则 `while C(s) { s = F(s) }` 可改写为每轮最多执行两次
+`if C(s) { s = F(s) }`。中间复制 header 保留第二次条件检查，所以奇数迭代
+和提前退出都仍按原 while 语义执行。
+
 ## 2026-05-17 h-9 sibling 自递归优化
 
 `TailRecursionElim` 现在除了直接自尾递归，还覆盖 RISCV-1 `h-9-01/02/03`

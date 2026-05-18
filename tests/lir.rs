@@ -655,6 +655,7 @@ fn optimized_lir_lowers_loop_phi_swaps_as_parallel_copies() {
                 int t = a;
                 a = b;
                 b = t;
+                putint(i);
                 i = i + 1;
             }
             return a * 10 + b;
