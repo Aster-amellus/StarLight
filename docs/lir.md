@@ -103,7 +103,8 @@ allocation matrix and GreedyRA skeleton with eviction/cascade and split-plan
 bookkeeping for assignment experiments. A Machine spill rewrite pass can create
 frame slots and insert `pseudo.spill.load/store` around spilled vregs. It is not
 yet the default emitter input, but the GreedyRA driver now runs the
-allocate/rewrite/reallocate loop internally.
+allocate/rewrite/reallocate loop internally and has an `allocate_in_place` path
+for a later Machine emitter.
 
 The remaining backend work is to lower LIR into this Machine IR, build
 Machine lowering, then split frame layout finalization, RVC compression and late

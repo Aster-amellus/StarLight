@@ -554,6 +554,9 @@ Spill rewrite 基础设施已经落到
 并返回 rewrite 后需要再次分配的新 vreg。GreedyRA driver 已经接上
 `allocate -> rewrite -> re-run liveness/RA` 主循环；下一步仍是 Machine
 lowering、frame finalization 和 emitter/compression 接入。
+需要保留 rewrite 后 MachineFunction 给 emitter 时，用
+`allocate_in_place`；寄存器分配结果可通过
+`apply_machine_register_assignments` 写回物理寄存器 operand。
 
 ### Backend Boundaries
 

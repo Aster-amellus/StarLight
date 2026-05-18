@@ -39,6 +39,24 @@ pub use spill::{MachineSpillRewriteResult, rewrite_machine_spills};
 pub use target::Rv64GcTarget;
 pub use verify::verify_machine_function;
 
+pub fn apply_machine_register_assignments(
+    function: &mut MachineFunction,
+    assignments: &std::collections::BTreeMap<u32, PhysReg>,
+) {
+    for (_, block) in function.blocks.iter_mut() {
+        for inst in &mut block.insts {
+            for operand in &mut inst.operands {
+                let MachineOperand::Reg(MachineReg::Virt(vreg)) = operand else {
+                    continue;
+                };
+                if let Some(reg) = assignments.get(&vreg.raw()).copied() {
+                    *operand = MachineOperand::reg(MachineReg::phys(reg));
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RegClass {
     Int,

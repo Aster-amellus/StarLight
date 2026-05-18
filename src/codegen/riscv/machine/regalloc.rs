@@ -115,22 +115,26 @@ impl GreedyMachineAllocator {
     }
 
     pub fn allocate(&self, function: &MachineFunction) -> GreedyMachineAllocation {
-        let mut function = function.clone();
-        let mut final_allocation = self.allocate_without_rewrite(&function);
+        let mut rewritten = function.clone();
+        self.allocate_in_place(&mut rewritten)
+    }
+
+    pub fn allocate_in_place(&self, function: &mut MachineFunction) -> GreedyMachineAllocation {
+        let mut final_allocation = self.allocate_without_rewrite(function);
         let mut rewrite_rounds = 0usize;
         let mut reloads_inserted = 0usize;
         let mut spill_stores_inserted = 0usize;
         while !final_allocation.spilled.is_empty()
             && rewrite_rounds < self.config.max_spill_rewrite_rounds
         {
-            let rewrite = rewrite_machine_spills(&mut function, &final_allocation.spilled);
+            let rewrite = rewrite_machine_spills(function, &final_allocation.spilled);
             if rewrite.new_vregs.is_empty() {
                 break;
             }
             rewrite_rounds += 1;
             reloads_inserted += rewrite.loads_inserted;
             spill_stores_inserted += rewrite.stores_inserted;
-            final_allocation = self.allocate_without_rewrite(&function);
+            final_allocation = self.allocate_without_rewrite(function);
         }
         final_allocation.stats.rewrite_rounds = rewrite_rounds;
         final_allocation.stats.reloads_inserted = reloads_inserted;
@@ -657,6 +661,77 @@ mod tests {
         assert!(allocation.stats.rewrite_rounds > 0);
         assert!(allocation.stats.reloads_inserted > 0);
         assert!(allocation.stats.spill_stores_inserted > 0);
+    }
+
+    #[test]
+    fn allocate_in_place_leaves_rewritten_machine_function_for_emission() {
+        let mut function = MachineFunction::new(SymbolId::from_raw(0), "in_place");
+        let entry = function.entry;
+        let mut values = Vec::new();
+        for index in 0..28 {
+            let value = function.add_vreg(RegClass::Int, None, Some(format!("v{index}")));
+            values.push(value);
+            function.append_inst(
+                entry,
+                MachineInst::new(
+                    MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                    vec![
+                        MachineOperand::reg(MachineReg::virt(value)),
+                        MachineOperand::imm(index),
+                    ],
+                ),
+            );
+        }
+        let acc = function.add_vreg(RegClass::Int, None, Some("acc".to_string()));
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(acc)),
+                    MachineOperand::imm(0),
+                ],
+            ),
+        );
+        for value in values {
+            function.append_inst(
+                entry,
+                MachineInst::new(
+                    MachineOpcode::Rv(RvOpcode::Addw),
+                    vec![
+                        MachineOperand::reg(MachineReg::virt(acc)),
+                        MachineOperand::reg(MachineReg::virt(acc)),
+                        MachineOperand::reg(MachineReg::virt(value)),
+                    ],
+                ),
+            );
+        }
+
+        let allocation = GreedyMachineAllocator::new(
+            Rv64GcTarget::default(),
+            GreedyMachineAllocatorConfig::default(),
+        )
+        .allocate_in_place(&mut function);
+        super::super::apply_machine_register_assignments(&mut function, &allocation.assignments);
+
+        assert!(allocation.spilled.is_empty());
+        assert!(!function.frame_objects.is_empty());
+        assert!(function.blocks.iter().any(|(_, block)| {
+            block.insts.iter().any(|inst| {
+                matches!(
+                    inst.opcode,
+                    MachineOpcode::Pseudo(PseudoOpcode::SpillLoad | PseudoOpcode::SpillStore)
+                )
+            })
+        }));
+        assert!(function.blocks.iter().all(|(_, block)| {
+            block.insts.iter().all(|inst| {
+                inst.operands.iter().all(|operand| {
+                    !matches!(operand, MachineOperand::Reg(MachineReg::Virt(vreg))
+                        if allocation.assignments.contains_key(&vreg.raw()))
+                })
+            })
+        }));
     }
 
     #[test]

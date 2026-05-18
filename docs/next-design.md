@@ -184,7 +184,8 @@ BENCH_CASES="h-1-01 h-1-02 h-1-03 h-9-01 h-9-02 h-9-03" \
 - 已完成 Machine spill rewrite 基础：spilled vreg 会拿到独立 frame object，
   use 前插入 `pseudo.spill.load`，def 后插入 `pseudo.spill.store`，并返回
   rewrite 后新建 vreg。GreedyRA driver 已经接成 `allocate -> rewrite ->
-  re-run` 主循环，rewrite 轮次、reload/store 数量进入 stats。
+  re-run` 主循环，rewrite 轮次、reload/store 数量进入 stats，并提供
+  `allocate_in_place` 给后续 Machine emitter 使用。
 - 后续不再继续强化旧 linear scan。完整 GreedyRA 的顺序是：
   `LIR -> Machine lowering -> frame finalization -> Machine emission/compression`。
 - C/RVC 进入新 allocator 的方式是 target cost hook：compact GPR 只作为
