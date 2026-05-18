@@ -203,7 +203,7 @@ impl SsaLitePlan {
             .collect::<HashSet<_>>();
         let mut promotable_scalars = HashSet::new();
         for (local_id, local) in function.locals.iter() {
-            if local.object.is_none()
+            if (local.object.is_none() || matches!(local.ty, MirType::Pointer { .. }))
                 && matches!(
                     local.ty,
                     MirType::I32 | MirType::F32 | MirType::Pointer { .. }

@@ -19,6 +19,7 @@ use starlight_compiler::mir::passes::function_dce::FunctionDce;
 use starlight_compiler::mir::passes::inline_small::InlineSmall;
 use starlight_compiler::mir::passes::inst_simplify::InstSimplify;
 use starlight_compiler::mir::passes::licm::LicmLite;
+use starlight_compiler::mir::passes::load_materialize::MaterializeRepeatedLoads;
 use starlight_compiler::mir::passes::load_store::LoadStoreForward;
 use starlight_compiler::mir::passes::loop_address::LoopAddressStrengthReduce;
 use starlight_compiler::mir::passes::loop_unroll::LoopUnroll;
@@ -982,23 +983,63 @@ fn loop_unroll_accepts_header_tested_while_loop() {
 
     let function = &program.functions[0];
     assert_eq!(
+        test_block(function, 1).terminator,
+        Terminator::SwitchBool {
+            discr: copy_local(LocalId::from_raw(7)),
+            false_target: BasicBlockId::from_raw(5),
+            true_target: BasicBlockId::from_raw(2),
+        }
+    );
+    assert_binary_assign(
+        &test_block(function, 1).statements[0],
+        LocalId::from_raw(4),
+        MirBinaryOp::Lt,
+        copy_local(i),
+        const_i32(8),
+    );
+    assert_binary_assign(
+        &test_block(function, 1).statements[1],
+        LocalId::from_raw(5),
+        MirBinaryOp::Add,
+        copy_local(i),
+        const_i32(1),
+    );
+    assert_binary_assign(
+        &test_block(function, 1).statements[2],
+        LocalId::from_raw(6),
+        MirBinaryOp::Lt,
+        copy_local(LocalId::from_raw(5)),
+        const_i32(8),
+    );
+    assert_binary_assign(
+        &test_block(function, 1).statements[3],
+        LocalId::from_raw(7),
+        MirBinaryOp::BitAnd,
+        copy_local(LocalId::from_raw(4)),
+        copy_local(LocalId::from_raw(6)),
+    );
+    assert_eq!(
         test_block(function, 2).terminator,
         Terminator::Goto(BasicBlockId::from_raw(4))
     );
     assert_eq!(
-        test_block(function, 5).terminator,
+        test_block(function, 4).terminator,
         Terminator::Goto(BasicBlockId::from_raw(1))
     );
     assert!(matches!(
-        test_block(function, 4).terminator,
+        test_block(function, 5).terminator,
         Terminator::SwitchBool {
             false_target,
             true_target,
             ..
         } if false_target == BasicBlockId::from_raw(3)
-            && true_target == BasicBlockId::from_raw(5)
+            && true_target == BasicBlockId::from_raw(6)
     ));
-    assert_eq!(function.locals.len(), 4);
+    assert_eq!(
+        test_block(function, 6).terminator,
+        Terminator::Goto(BasicBlockId::from_raw(3))
+    );
+    assert_eq!(function.locals.len(), 9);
 }
 
 #[test]
@@ -4427,6 +4468,168 @@ fn licm_lite_does_not_hoist_global_reads() {
             rvalue: binary_i32(MirBinaryOp::Add, copy_global(global), const_i32(1)),
         }
     );
+}
+
+#[test]
+fn materialize_repeated_loads_reuses_stable_pointer_origin_across_noalias_store() {
+    let mut locals = Arena::new();
+    let a = push_temp_pointer_local(&mut locals, "a");
+    let c = push_temp_pointer_local(&mut locals, "c");
+    let c_row = push_temp_pointer_local(&mut locals, "c_row");
+    let c_addr = push_temp_pointer_local(&mut locals, "c_addr");
+    let first = push_temp_i32_local(&mut locals, "first");
+    let second = push_temp_i32_local(&mut locals, "second");
+    let global_a = SymbolId::from_raw(1);
+    let global_c = SymbolId::from_raw(2);
+    let load_a = Place::Index {
+        base: Box::new(Place::Deref(a)),
+        index: const_i32(0),
+        stride: 1,
+        element: ScalarType::I32,
+    };
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(a),
+                rvalue: Rvalue::AddressOf(Place::Global(global_a)),
+            },
+            Statement::Assign {
+                place: Place::Local(c),
+                rvalue: Rvalue::AddressOf(Place::Global(global_c)),
+            },
+            Statement::Assign {
+                place: Place::Local(c_row),
+                rvalue: Rvalue::AddressOf(Place::Index {
+                    base: Box::new(Place::Deref(c)),
+                    index: const_i32(0),
+                    stride: 1,
+                    element: ScalarType::I32,
+                }),
+            },
+            Statement::Assign {
+                place: Place::Local(c_addr),
+                rvalue: Rvalue::AddressOf(Place::Deref(c_row)),
+            },
+            Statement::Assign {
+                place: Place::Local(first),
+                rvalue: binary_i32(MirBinaryOp::Mul, copy_place(load_a.clone()), const_i32(2)),
+            },
+            Statement::Store {
+                address: copy_local(c_addr),
+                value: copy_local(first),
+                ty: ScalarType::I32,
+            },
+            Statement::Assign {
+                place: Place::Local(c_row),
+                rvalue: Rvalue::AddressOf(Place::Index {
+                    base: Box::new(Place::Deref(c_row)),
+                    index: const_i32(1),
+                    stride: 1,
+                    element: ScalarType::I32,
+                }),
+            },
+            Statement::Assign {
+                place: Place::Local(second),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_place(load_a.clone()), const_i32(3)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(second))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = MaterializeRepeatedLoads;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 0);
+    let materialized = block
+        .statements
+        .iter()
+        .filter_map(|statement| match statement {
+            Statement::Assign {
+                place: Place::Local(local),
+                rvalue: Rvalue::Use(Operand::Copy(place)),
+            } if place.as_ref() == &load_a => Some(*local),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(materialized.len(), 1);
+    assert!(matches!(
+        &block.statements.last(),
+        Some(Statement::Assign {
+            place: Place::Local(local),
+            rvalue: Rvalue::Binary { lhs, .. },
+        }) if *local == second && lhs == &copy_local(materialized[0])
+    ));
+}
+
+#[test]
+fn materialize_repeated_loads_does_not_reuse_across_may_alias_store() {
+    let mut locals = Arena::new();
+    let a = push_temp_pointer_local(&mut locals, "a");
+    let a_addr = push_temp_pointer_local(&mut locals, "a_addr");
+    let first = push_temp_i32_local(&mut locals, "first");
+    let second = push_temp_i32_local(&mut locals, "second");
+    let global_a = SymbolId::from_raw(1);
+    let load_a = Place::Index {
+        base: Box::new(Place::Deref(a)),
+        index: const_i32(0),
+        stride: 1,
+        element: ScalarType::I32,
+    };
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(a),
+                rvalue: Rvalue::AddressOf(Place::Global(global_a)),
+            },
+            Statement::Assign {
+                place: Place::Local(a_addr),
+                rvalue: Rvalue::AddressOf(load_a.clone()),
+            },
+            Statement::Assign {
+                place: Place::Local(first),
+                rvalue: binary_i32(MirBinaryOp::Mul, copy_place(load_a.clone()), const_i32(2)),
+            },
+            Statement::Store {
+                address: copy_local(a_addr),
+                value: const_i32(9),
+                ty: ScalarType::I32,
+            },
+            Statement::Assign {
+                place: Place::Local(second),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_place(load_a.clone()), const_i32(3)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(second))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = MaterializeRepeatedLoads;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 0);
+    assert!(matches!(
+        &block.statements[2],
+        Statement::Assign {
+            place: Place::Local(local),
+            rvalue: Rvalue::Binary { lhs, .. },
+        } if *local == first && lhs == &copy_place(load_a.clone())
+    ));
+    assert!(matches!(
+        &block.statements[4],
+        Statement::Assign {
+            place: Place::Local(local),
+            rvalue: Rvalue::Binary { lhs, .. },
+        } if *local == second && lhs == &copy_place(load_a)
+    ));
 }
 
 fn program_with_const_branch() -> MirProgram {

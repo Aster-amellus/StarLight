@@ -821,7 +821,14 @@ fn optimized_lir_keeps_distinct_ssa_versions_for_reused_source_local() {
         Err(err) => panic!("{err}"),
     };
 
-    assert_eq!(dump.matches(" = addr @a[i32:0 * 1].i32").count(), 2);
+    let a_base = dump
+        .lines()
+        .find(|line| line.contains(" = addr @a[i32:0 * 1].i32"))
+        .and_then(|line| line.trim().split(" = ").next())
+        .unwrap_or("");
+    assert_eq!(dump.matches(" = addr @a[i32:0 * 1].i32").count(), 1);
+    assert!(!a_base.is_empty());
+    assert!(dump.contains(&format!(" = copy {a_base}")));
 }
 
 #[test]

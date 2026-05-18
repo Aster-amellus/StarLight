@@ -67,7 +67,7 @@ compiler testcase.sy --emit-lir -o testcase.lir
    CFG 简化、延迟零初始化、常量折叠、small inline、尾递归/加法型
    sibling 自递归消除、function DCE、inst simplify、copy propagation、SCCP-lite、局部 CSE、
    load/store forwarding、update-store 地址复用、单块 DSE、LICM-lite、
-   loop address strength reduction、rem/bit idiom、bool CFG canonicalize、
+   loop address strength reduction、repeated-load materialization、rem/bit idiom、bool CFG canonicalize、
    bool branch simplify 和 dead temp cleanup。
 
 5. SSA-LIR 候选路径：
@@ -175,6 +175,45 @@ addr(base[(row + j + c) * stride])
 该规则只接受 prefix 是 loop-invariant 的 copy place，且仍要求唯一 preheader、
 受支持 latch、IV step 可证明。动态 prefix、loop-defined prefix、pointer deref
 和无法证明的 base 仍保守跳过。
+
+## 2026-05-18 header-tested loop unroll and repeated-load materialization
+
+`LoopUnroll` 现在同时支持 bottom-tested 和 header-tested 小循环。SysY 的
+`while` 会降成：
+
+```text
+header(cond -> body | exit) -> body -> latch(goto header)
+```
+
+旧实现只接受 latch 上的条件分支，因此 `01_mm1` 的内层 `j` loop 虽然
+body 很小，仍不会展开。当前 header-tested 规则只接受单 body/latch、唯一
+preheader、无 call、step 为 `+1` 的 induction variable，以及可从 header
+条件中提取的 loop-invariant bound。展开后先检查 `i < bound && i + 1 < bound`，
+成对执行两个 body；剩余一次迭代通过 remainder header/body 保留原语义。
+
+这一步单独做完后，`01_mm1` 仍可能没有明显提升。根因是展开后的两个 body
+仍各自从 `A[i][k]` load 一次，而 BOOM v3 的 LSU 单发会让重复 load 直接
+竞争真实 `B/C` 访存。`MaterializeRepeatedLoads` 因此在 MIR 层把同一 basic
+block 内重复且稳定的 scalar memory operand materialize 到一个 temp：
+
+```text
+t = load A[i][k]
+mul t, B[k][j]
+...
+mul t, B[k][j + 1]
+```
+
+数学边界是：对同一个 `MemoryKey k`，如果两次读取之间没有 may-alias write，
+则内存状态在 `k` 上不变，第二次 `load(k)` 可替换为第一次的值。pass 按语句
+顺序模拟候选，不跨 call，不跨 may-alias store，也会在地址依赖 local 被重写
+时杀掉缓存。
+
+为支持这个判断，`AliasFacts` 增加了 pointer-origin tracking：由
+`AddressOf(Global/Local/Index/Deref)` 或 pointer copy 得到的 pointer local
+会尽量追踪到 structured `MemoryBase`。不同 global/local base 仍为
+`NoAlias`；未知来源、冲突来源和 call destination 仍保守退回 `MayAlias`。
+因此它能证明 `A[i][k]` 和写 `C[i][j]` 不别名，但不会把未知 pointer 参数
+当成 no-alias。
 
 ## 2026-05-18 two-address emit 收敛
 

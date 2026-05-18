@@ -184,6 +184,10 @@ BENCH_CASES="h-1-01 h-1-02 h-1-03 h-9-01 h-9-02 h-9-03" \
   访问保守 `MayAlias`。
 - 已接入 `DeadStoreElim`、`LoadStoreForward` 和 `LicmLite`。写入只杀
   may-alias 的 memory fact；call 仍清空所有 memory fact。
+- 已完成 pointer-origin tracking：pointer local 如果来自 `AddressOf` 或
+  pointer copy，会尽量追踪到 structured `MemoryBase`。这让 unroll 后的
+  `A[i][k]` load 可以跨写 `C[i][j]` 保持有效，但未知 pointer、冲突来源和
+  call destination 仍保守为 `MayAlias`。
 - 后续如果继续扩展，应先补 escape/param no-alias 证明，再考虑 MemorySSA；
   不要在当前 pass 里按字符串猜测动态数组不别名。
 
@@ -237,6 +241,11 @@ accumulator。
   header-tested `while`。SysY 的内层 `while` 循环不再因为 latch 是 `Goto`
   而被跳过；当前仍只接受小 body、唯一 preheader、无 call 和 step 为
   `+/-1` 的 IV。
+- 已完成第三步：`MaterializeRepeatedLoads` 在 unroll 后 materialize
+  同一 basic block 内重复且稳定的 scalar load。`01_mm1` 的内层 `j` loop
+  曾经展开后仍没有明显提升，根因是两个展开 body 仍分别 load `A[i][k]`；
+  当前 LIR 中 pair-unrolled 热点块会先生成 `load.cse` temp，再让两次
+  multiply 复用它，从而每两个 `j` 迭代减少一次 `A` load。
 - 在 LIR 层保留可复用的邻接行指针，为 `gameoflife-oscillator` 和
   `gameoflife-p61glidergun` 的 8 邻域访问减少重复地址构造。
 - 为每个新规则记录触发计数或在 dump 中可观察的形态，避免 silent no-op。
@@ -249,8 +258,17 @@ BENCH_CASES="01_mm1 01_mm2 01_mm3 transpose2 matmul2 gameoflife-oscillator gameo
   STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-loop-address
 ```
 
-验收：相关 case 的 StarLight assembly 中 `slli/add/mv` 和 frame reference
-下降，且 score 不因额外 phi/copy 明显倒退。
+验收：相关 case 的 StarLight assembly 中 `slli/add/mv`、重复 load 和
+frame reference 下降，且 score 不因额外 phi/copy 明显倒退。
+
+后续任务：
+
+- 给 `MaterializeRepeatedLoads` 增加 pass-level 触发统计或 debug dump 标记，
+  方便 benchmark 中区分 “unroll 没触发” 和 “unroll 触发但 load 未复用”。
+- 扩展到跨单一后继 basic block 的直线形态，但只允许 unique predecessor /
+  unique successor，并沿用 may-alias write kill。
+- 继续改善 `LoopAddressStrengthReduce` 的 `AddressOf(Index(...))` latch
+  自增发射，确保最终 RV64GC 尽量是 `addi ptr, ptr, imm12`。
 
 ### P4.5 LIR Local Load-Use Scheduling
 
