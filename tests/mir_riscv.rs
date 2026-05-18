@@ -284,6 +284,44 @@ fn avoids_stack_temp_for_simple_index_address() {
 }
 
 #[test]
+fn folds_const_pointer_index_into_load_offset() {
+    let asm = lir_asm(
+        r#"
+        int read(int a[]) {
+            return a[1];
+        }
+        int main() {
+            int a[2] = {3, 4};
+            return read(a);
+        }
+        "#,
+    );
+    let read = asm.split("\nmain:").next().unwrap_or("");
+    assert!(read.contains("\tlw t0, 4("), "{read}");
+    assert!(!read.contains("\taddi t0, t0, 4\n\tlw t0, 0(t0)"));
+}
+
+#[test]
+fn folds_const_pointer_index_into_store_offset() {
+    let asm = lir_asm(
+        r#"
+        void write(int a[], int x) {
+            a[1] = x;
+        }
+        int main() {
+            int a[2] = {0, 0};
+            write(a, 7);
+            return a[1];
+        }
+        "#,
+    );
+    let write = asm.split("\nmain:").next().unwrap_or("");
+    assert!(write.contains("\tsw t0, 4("), "{write}");
+    assert!(!write.contains("\taddi t0, t0, 4\n\tmv t3, t0"));
+    assert!(!write.contains("\tsw t0, 0(t3)"));
+}
+
+#[test]
 fn strength_reduces_large_lir_index_strides() {
     let asm = lir_asm(
         r#"

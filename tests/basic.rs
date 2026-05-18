@@ -94,7 +94,8 @@ fn indexes_pointer_params_by_loaded_pointer() {
     let read = asm.split("\nmain:").next().unwrap_or("");
     // Indexing a pointer parameter must use the loaded pointer value, not the
     // address of the parameter's stack slot.
-    assert!(read.contains("\tmv t0, a0\n\taddi t0, t0, 4\n\tlw t0, 0(t0)"));
+    assert!(read.contains("\tlw t0, 4("));
+    assert!(!read.contains("\taddi t0, t0, 4\n\tlw t0, 0(t0)"));
     assert!(!read.contains("\taddi t0, s0,"));
 }
 

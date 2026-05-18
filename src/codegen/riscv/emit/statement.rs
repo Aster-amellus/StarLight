@@ -21,6 +21,12 @@ impl LirRiscvCodegen {
                     && !matches!(place, LirPlace::VReg(_))
                     && self.rvalue_is_simple_int(function, rvalue)
                 {
+                    if let Some((base, offset)) = self.simple_indexed_base_offset(function, place) {
+                        self.emit_simple_int_operand(function, base, "t3", cx)?;
+                        self.emit_simple_int_rvalue(function, rvalue, "t0", cx)?;
+                        self.emit_store_value_to_base_offset(ty, "t3", offset, cx);
+                        return Ok(());
+                    }
                     self.emit_place_addr(program, function, place, cx)?;
                     cx.line("\tmv t3, t0");
                     self.emit_simple_int_rvalue(function, rvalue, "t0", cx)?;

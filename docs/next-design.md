@@ -251,6 +251,12 @@ accumulator。
   同一 basic block 内重复且稳定的 scalar load。它适合配合未来
   memory-aware unroll 使用；在当前阶段，它不再作为“让通用 unroll 处理
   memory loop”的补救手段。
+- 已完成第五步：RV64GC 后端对
+  `Index(Deref(simple_ptr), const, stride)` 直接发 `lw/sw/flw/fsw imm(base)`。
+  数学依据是地址等式
+  `addr(ptr[k]) = ptr + k * stride * sizeof(i32/f32)`；当 byte offset 落在
+  imm12 时，把显式 `addi` 折进 load/store immediate 不改变内存位置，并减少
+  BOOM LSU 前的地址生成指令。
 - 在 LIR 层保留可复用的邻接行指针，为 `gameoflife-oscillator` 和
   `gameoflife-p61glidergun` 的 8 邻域访问减少重复地址构造。
 - 为每个新规则记录触发计数或在 dump 中可观察的形态，避免 silent no-op。
@@ -277,8 +283,9 @@ frame reference 下降，且 score 不因额外 phi/copy 明显倒退。
   `mm/gameoflife/transpose` 这类 loop。
 - 将 `MaterializeRepeatedLoads` 扩展到跨单一后继 basic block 的直线形态，
   但只允许 unique predecessor / unique successor，并沿用 may-alias write kill。
-- 继续改善 `LoopAddressStrengthReduce` 的 `AddressOf(Index(...))` latch
-  自增发射，确保最终 RV64GC 尽量是 `addi ptr, ptr, imm12`。
+- 继续改善 `LoopAddressStrengthReduce` 的 candidate gate 和
+  `AddressOf(Index(...))` latch 自增发射：只为动态收益足够的地址创建
+  `idx.ptr`，并确保最终 RV64GC 尽量是 `addi ptr, ptr, imm12`。
 
 ### P4.5 LIR Local Load-Use Scheduling
 

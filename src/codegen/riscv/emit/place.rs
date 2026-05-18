@@ -21,6 +21,11 @@ impl LirRiscvCodegen {
         {
             return self.emit_place_addr(program, function, place, cx);
         }
+        if let Some((base, offset)) = self.simple_indexed_base_offset(function, place) {
+            self.emit_simple_int_operand(function, base, "t3", cx)?;
+            self.emit_load_value_from_base_offset(expected, "t3", offset, cx);
+            return Ok(());
+        }
         match place {
             LirPlace::VReg(vreg) => {
                 let slot = cx.vreg_slot(*vreg)?.clone();
@@ -84,6 +89,13 @@ impl LirRiscvCodegen {
         ty: MirType,
         cx: &mut LirFunctionContext,
     ) -> Result<(), CompileError> {
+        if let Some((base, offset)) = self.simple_indexed_base_offset(function, place) {
+            self.preserve_value_for_address_type(ty, cx);
+            self.emit_simple_int_operand(function, base, "t3", cx)?;
+            self.restore_value_after_address_type(ty, cx);
+            self.emit_store_value_to_base_offset(ty, "t3", offset, cx);
+            return Ok(());
+        }
         // For leaf places, compute address directly into t3 to avoid mv t3, t0.
         if matches!(place, LirPlace::Global(_) | LirPlace::FrameObject(_)) {
             self.preserve_value_for_address_type(ty, cx);
@@ -102,6 +114,31 @@ impl LirRiscvCodegen {
             MirType::Void => {}
         }
         Ok(())
+    }
+
+    pub(super) fn simple_indexed_base_offset<'a>(
+        &self,
+        function: &LirFunction,
+        place: &'a LirPlace,
+    ) -> Option<(&'a LirOperand, i64)> {
+        let LirPlace::Index {
+            base,
+            index,
+            stride,
+            ..
+        } = place
+        else {
+            return None;
+        };
+        let LirPlace::Deref(address) = base.as_ref() else {
+            return None;
+        };
+        let offset = i64::from(const_i32(index)?) * *stride as i64 * 4;
+        if is_imm12_i64(offset) && self.is_simple_int_operand(function, address) {
+            Some((address, offset))
+        } else {
+            None
+        }
     }
 
     pub(super) fn preserve_value_for_address(&self, ty: ScalarType, cx: &mut LirFunctionContext) {
@@ -260,6 +297,21 @@ impl LirRiscvCodegen {
         }
     }
 
+    pub(super) fn emit_load_value_from_base_offset(
+        &self,
+        ty: MirType,
+        base: &str,
+        offset: i64,
+        cx: &mut LirFunctionContext,
+    ) {
+        match ty {
+            MirType::I32 => emit_load_word(&mut cx.asm, "t0", base, offset, "t6"),
+            MirType::Pointer { .. } => emit_load_reg(&mut cx.asm, "t0", base, offset, "t6"),
+            MirType::F32 => emit_load_float(&mut cx.asm, "ft0", base, offset, "t6"),
+            MirType::Void => {}
+        }
+    }
+
     pub(super) fn emit_load_slot_to_value(
         &self,
         slot: &LirSlot,
@@ -297,6 +349,21 @@ impl LirRiscvCodegen {
         match ty {
             ScalarType::I32 => cx.line(format!("\tsw t0, 0({addr})")),
             ScalarType::F32 => cx.line(format!("\tfsw ft0, 0({addr})")),
+        }
+    }
+
+    pub(super) fn emit_store_value_to_base_offset(
+        &self,
+        ty: MirType,
+        base: &str,
+        offset: i64,
+        cx: &mut LirFunctionContext,
+    ) {
+        match ty {
+            MirType::I32 => emit_store_word(&mut cx.asm, "t0", base, offset, "t6"),
+            MirType::Pointer { .. } => emit_store_reg(&mut cx.asm, "t0", base, offset, "t6"),
+            MirType::F32 => emit_store_float(&mut cx.asm, "ft0", base, offset, "t6"),
+            MirType::Void => {}
         }
     }
 

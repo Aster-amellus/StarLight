@@ -340,6 +340,18 @@ case 返回 `acc + base(args)`，recursive case 用模 `2^32` 加法结合律把
 `fun:` 标签也被 DCE 删除。该改动不放宽 `InlineSmall` 的递归拒绝、block
 预算或 statement 预算，因此不会把仍递归的函数或大数组函数强行内联。
 
+## 2026-05-18 indexed load/store immediate lowering
+
+RV64GC 后端在 `src/codegen/riscv/emit/place.rs` 中识别
+`Index(Deref(simple_ptr), const, stride)`。当 `const * stride * 4` 落在
+imm12 范围内时，load/store 直接发成 `lw/sw/flw/fsw imm(base)`，而不是先
+`addi` 算出元素地址再访问 `0(addr)`。
+
+该规则只处理 simple integer pointer operand，复杂 base、动态 index 和超出
+imm12 的 offset 仍走原有地址计算路径。正确性边界是 RISC-V load/store
+immediate 与显式 `base + offset` 访问同一地址；收益来自少一条地址生成指令，
+并减少 memory-heavy loop 里与 BOOM 双发射前端竞争的 `mv/addi`。
+
 ## 后续方向
 
 迁移阶段已经结束。后续不再新增“临时后端”或恢复 AST 发射路径，重点是：
