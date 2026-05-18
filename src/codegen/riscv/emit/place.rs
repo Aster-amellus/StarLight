@@ -181,6 +181,21 @@ impl LirRiscvCodegen {
                 stride,
                 ..
             } => {
+                // Fast path: Index(Deref(vreg), Const(n), stride) → addi dst, vreg, n*stride*4
+                if let (LirPlace::Deref(addr), LirOperand::Const(ConstValue::I32(idx_val))) =
+                    (base.as_ref(), index)
+                {
+                    let byte_offset = *idx_val as i64 * *stride as i64 * 4;
+                    if (-2048..=2047).contains(&byte_offset)
+                        && self.is_simple_int_operand(function, addr)
+                    {
+                        self.emit_simple_int_operand(function, addr, dst, cx)?;
+                        if byte_offset != 0 {
+                            cx.line(format!("\taddi {dst}, {dst}, {byte_offset}"));
+                        }
+                        return Ok(());
+                    }
+                }
                 // When index is simple and base is a leaf or simple Deref, compute
                 // index first to avoid the mv t5,t0 save/restore pattern.
                 let base_is_leaf = matches!(
