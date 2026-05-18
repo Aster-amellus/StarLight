@@ -4,8 +4,12 @@ pub mod dump;
 pub mod ir;
 #[path = "machine/liveness.rs"]
 pub mod liveness;
+#[path = "machine/matrix.rs"]
+pub mod matrix;
 #[path = "machine/opcode.rs"]
 pub mod opcode;
+#[path = "machine/regalloc.rs"]
+pub mod regalloc;
 #[path = "machine/slot.rs"]
 pub mod slot;
 #[path = "machine/target.rs"]
@@ -22,7 +26,12 @@ pub use liveness::{
     MachineBlockLiveness, MachineLiveInterval, MachineLiveIntervals, MachineLiveSegment,
     MachineRegAccess, analyze_machine_liveness,
 };
+pub use matrix::{MachineAllocationError, MachineAllocationInterference, MachineAllocationMatrix};
 pub use opcode::{MachineOpcode, OperandProfile, PseudoOpcode, RvExtension, RvOpcode};
+pub use regalloc::{
+    GreedyMachineAllocation, GreedyMachineAllocationStats, GreedyMachineAllocator,
+    GreedyMachineAllocatorConfig,
+};
 pub use slot::{SlotIndex, SlotPhase};
 pub use target::Rv64GcTarget;
 pub use verify::verify_machine_function;

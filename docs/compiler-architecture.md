@@ -540,6 +540,14 @@ early/late slot 记录 uses/defs、固定物理寄存器 use/def、call-crossing
 状态和带 hole 的 live segments。下一步是在这些 interval 上建立 allocation
 matrix，而不是继续修改旧 LIR linear scan。
 
+Allocation matrix 和 GreedyRA skeleton 也已经落在
+`src/codegen/riscv/machine/matrix.rs` 与
+`src/codegen/riscv/machine/regalloc.rs`。当前能力包括：
+physreg/vreg/fixed-reg 干扰查询、assign/unassign、按 live interval priority
+分配、C/RVC compact GPR 作为 tie-breaker，以及无法分配时的 spill 标记。
+它还没有做 eviction、live-range split 或 spill rewrite，因此不能替换默认
+后端。
+
 ### Backend Boundaries
 
 后端可以做：

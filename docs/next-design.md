@@ -176,9 +176,13 @@ BENCH_CASES="h-1-01 h-1-02 h-1-03 h-9-01 h-9-02 h-9-03" \
 - 已完成 Machine liveness 基础：SlotIndex 使用 instruction early/late
   slots，live intervals 保留 hole，记录 use/def slots、fixed physreg
   use/def 和跨 call 状态。它还没有参与默认 `-S` 发射。
+- 已完成 Machine allocation matrix 与 GreedyRA skeleton：matrix 能检查
+  vreg/physreg/fixed-reg 干扰并支持 assign/unassign；allocator 能按 priority
+  分配、用 C/RVC compact GPR 做次级选择，并把不可分配 interval 记录为 spill。
+  它仍是实验层，尚未做 eviction、split 或 rewrite。
 - 后续不再继续强化旧 linear scan。完整 GreedyRA 的顺序是：
-  `LIR -> Machine lowering -> allocation matrix -> priority queue/eviction
-  -> live-range splitting -> spill rewrite -> frame finalization`。
+  `LIR -> Machine lowering -> eviction/cascade -> live-range splitting
+  -> spill rewrite -> frame finalization`。
 - C/RVC 进入新 allocator 的方式是 target cost hook：compact GPR 只作为
   次级 tie-breaker，不能压过 spill cost。实际 `c.*` 发射或 assembler
   compression 统计放在 RA 后 compression/emit 阶段。
