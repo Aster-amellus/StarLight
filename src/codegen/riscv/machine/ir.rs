@@ -1,0 +1,202 @@
+use crate::collection::{Arena, Id};
+use crate::hir::symbol::SymbolId;
+use crate::lir::LirBlockId;
+use crate::mir::MirType;
+
+use super::{MachineOpcode, PhysReg, RegClass};
+
+pub type MachineVRegId = Id<MachineVRegDecl>;
+pub type MachineFrameObjectId = Id<MachineFrameObject>;
+pub type MachineBlockId = Id<MachineBlock>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MachineReg {
+    Phys(PhysReg),
+    Virt(MachineVRegId),
+}
+
+impl MachineReg {
+    pub fn phys(reg: PhysReg) -> Self {
+        Self::Phys(reg)
+    }
+
+    pub fn virt(reg: MachineVRegId) -> Self {
+        Self::Virt(reg)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineVRegDecl {
+    pub class: RegClass,
+    pub ty: Option<MirType>,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineFrameObject {
+    pub bytes: i64,
+    pub align: i64,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MachineOperand {
+    Reg(MachineReg),
+    Imm(i64),
+    Block(MachineBlockId),
+    FrameIndex(MachineFrameObjectId),
+    Symbol(SymbolId),
+    Label(String),
+}
+
+impl MachineOperand {
+    pub fn reg(reg: MachineReg) -> Self {
+        Self::Reg(reg)
+    }
+
+    pub fn imm(value: i64) -> Self {
+        Self::Imm(value)
+    }
+
+    pub fn block(block: MachineBlockId) -> Self {
+        Self::Block(block)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineInst {
+    pub opcode: MachineOpcode,
+    pub operands: Vec<MachineOperand>,
+    pub implicit_uses: Vec<PhysReg>,
+    pub implicit_defs: Vec<PhysReg>,
+}
+
+impl MachineInst {
+    pub fn new(opcode: MachineOpcode, operands: Vec<MachineOperand>) -> Self {
+        Self {
+            opcode,
+            operands,
+            implicit_uses: Vec::new(),
+            implicit_defs: Vec::new(),
+        }
+    }
+
+    pub fn with_implicits(
+        mut self,
+        implicit_uses: Vec<PhysReg>,
+        implicit_defs: Vec<PhysReg>,
+    ) -> Self {
+        self.implicit_uses = implicit_uses;
+        self.implicit_defs = implicit_defs;
+        self
+    }
+
+    pub fn is_call(&self) -> bool {
+        matches!(
+            self.opcode,
+            MachineOpcode::Pseudo(super::PseudoOpcode::Call)
+        )
+    }
+
+    pub fn is_branch(&self) -> bool {
+        match self.opcode {
+            MachineOpcode::Rv(opcode) => opcode.is_branch(),
+            MachineOpcode::Pseudo(super::PseudoOpcode::Return) => true,
+            MachineOpcode::Pseudo(_) => false,
+        }
+    }
+
+    pub fn may_load(&self) -> bool {
+        match self.opcode {
+            MachineOpcode::Rv(opcode) => opcode.may_load(),
+            MachineOpcode::Pseudo(super::PseudoOpcode::SpillLoad) => true,
+            MachineOpcode::Pseudo(_) => false,
+        }
+    }
+
+    pub fn may_store(&self) -> bool {
+        match self.opcode {
+            MachineOpcode::Rv(opcode) => opcode.may_store(),
+            MachineOpcode::Pseudo(super::PseudoOpcode::SpillStore) => true,
+            MachineOpcode::Pseudo(_) => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineBlock {
+    pub lir_source: Option<LirBlockId>,
+    pub label: Option<String>,
+    pub insts: Vec<MachineInst>,
+}
+
+impl MachineBlock {
+    pub fn new(label: impl Into<Option<String>>) -> Self {
+        Self {
+            lir_source: None,
+            label: label.into(),
+            insts: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MachineFunction {
+    pub symbol: SymbolId,
+    pub name: String,
+    pub vregs: Arena<MachineVRegDecl>,
+    pub frame_objects: Arena<MachineFrameObject>,
+    pub blocks: Arena<MachineBlock>,
+    pub entry: MachineBlockId,
+}
+
+impl MachineFunction {
+    pub fn new(symbol: SymbolId, name: impl Into<String>) -> Self {
+        let mut blocks = Arena::new();
+        let entry = blocks.push(MachineBlock::new(Some("entry".to_string())));
+        Self {
+            symbol,
+            name: name.into(),
+            vregs: Arena::new(),
+            frame_objects: Arena::new(),
+            blocks,
+            entry,
+        }
+    }
+
+    pub fn append_block(&mut self, label: impl Into<Option<String>>) -> MachineBlockId {
+        self.blocks.push(MachineBlock::new(label))
+    }
+
+    pub fn append_inst(&mut self, block: MachineBlockId, inst: MachineInst) {
+        if let Some(block) = self.blocks.get_mut(block) {
+            block.insts.push(inst);
+        }
+    }
+
+    pub fn add_vreg(
+        &mut self,
+        class: RegClass,
+        ty: Option<MirType>,
+        name: impl Into<Option<String>>,
+    ) -> MachineVRegId {
+        self.vregs.push(MachineVRegDecl {
+            class,
+            ty,
+            name: name.into(),
+        })
+    }
+
+    pub fn add_frame_object(
+        &mut self,
+        bytes: i64,
+        align: i64,
+        name: impl Into<Option<String>>,
+    ) -> MachineFrameObjectId {
+        self.frame_objects.push(MachineFrameObject {
+            bytes,
+            align,
+            name: name.into(),
+        })
+    }
+}

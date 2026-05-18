@@ -1,3 +1,23 @@
+#[path = "machine/dump.rs"]
+pub mod dump;
+#[path = "machine/ir.rs"]
+pub mod ir;
+#[path = "machine/opcode.rs"]
+pub mod opcode;
+#[path = "machine/target.rs"]
+pub mod target;
+#[path = "machine/verify.rs"]
+pub mod verify;
+
+pub use dump::dump_machine_function;
+pub use ir::{
+    MachineBlock, MachineBlockId, MachineFrameObject, MachineFrameObjectId, MachineFunction,
+    MachineInst, MachineOperand, MachineReg, MachineVRegDecl, MachineVRegId,
+};
+pub use opcode::{MachineOpcode, OperandProfile, PseudoOpcode, RvExtension, RvOpcode};
+pub use target::Rv64GcTarget;
+pub use verify::verify_machine_function;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RegClass {
     Int,

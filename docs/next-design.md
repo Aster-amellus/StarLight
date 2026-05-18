@@ -169,8 +169,16 @@ BENCH_CASES="h-1-01 h-1-02 h-1-03 h-9-01 h-9-02 h-9-03" \
   `1/8/32/128` 的 loop-depth weight 计算 use density。
 - 该启发式只影响线性扫描里的 spill candidate 排序，不改变 liveness、
   ABI register class 或 copy coalescing 正确性条件。
-- 后续如果要继续提升，应先记录每个函数的 spill slot 数、loop 内 reload/store
-  计数，再决定是否升级到显式 spill rewrite 或更强 allocator。
+- 已完成 Machine 后端基础层第一步：`src/codegen/riscv/machine/` 现在有
+  MachineFunction/MachineBlock/MachineInst、RV64GC opcode/operand constraint、
+  target register sets、verifier 和 dump。默认 `-S` 仍走 LIR 字符串 emitter，
+  新层只作为 GreedyRA 前置基础。
+- 后续不再继续强化旧 linear scan。完整 GreedyRA 的顺序是：
+  `LIR -> Machine lowering -> SlotIndex/live intervals with holes -> allocation matrix
+  -> priority queue/eviction -> live-range splitting -> spill rewrite -> frame finalization`。
+- C/RVC 进入新 allocator 的方式是 target cost hook：compact GPR 只作为
+  次级 tie-breaker，不能压过 spill cost。实际 `c.*` 发射或 assembler
+  compression 统计放在 RA 后 compression/emit 阶段。
 
 验收：`mm/matmul/transpose/gameoflife` 的 frame reference 不上升，热点 vreg
 更少落到 stack；functional/h_functional 仍为 0 fail。

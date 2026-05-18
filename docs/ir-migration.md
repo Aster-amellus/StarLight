@@ -89,6 +89,13 @@ compiler testcase.sy --emit-lir -o testcase.lir
    会把 SysY `main` 返回值追加到 `actual.out`，因此非零返回值应由输出
    diff 判定。
 
+8. Machine 后端基础层：
+   `src/codegen/riscv/machine/` 已建立 RV64GC machine IR skeleton，包括
+   machine block/instruction/operand、virtual/physical register、frame index、
+   RV64GC opcode/operand constraint、target register set、verifier 和 dump。
+   该层是完整 GreedyRA 的前置条件；默认 `-S` 仍由 LIR emitter 生成汇编，
+   尚未切换到 Machine emitter。
+
 ## 当前验证关卡
 
 修改 IR 或默认后端行为前，至少保持以下关卡可复现：

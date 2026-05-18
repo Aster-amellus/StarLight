@@ -481,6 +481,9 @@ callee-saved register。数组、全局对象、被取地址的 local 仍然走�
 
 `src/codegen/riscv/` 的边界：
 
+- `machine/`：RV64GC machine IR、opcode/operand constraint、target profile、
+  verifier 和 dump；这是后续 GreedyRA 与显式 spill rewrite 的基础层，
+  但默认 `-S` 仍未切到 machine emitter；
 - `machine.rs`：寄存器类、物理寄存器、虚拟寄存器、live interval、
   register assignment；
 - `regalloc.rs`：从 LIR vreg 收集 CFG live-in/live-out，构造 interval，
@@ -513,13 +516,22 @@ MIR optimized
 - 已有：MIR O1 passes、可 dump 的 LIR、frame object discovery 的保守子集、
   LIR vreg eligibility、CFG liveness、live interval、linear scan、
   callee-saved 保存恢复、大栈调整安全发射、LIR 默认 assembly emitter；
-- 还没有：独立的 LIR peephole pass、真正的 spill rewrite、
-  call-clobber aware caller-saved 分配、frame layout finalization 的独立阶段。
+- 还没有：完整 Machine emitter、真正的 GreedyRA、独立的 LIR peephole pass、
+  真正的 spill rewrite、call-clobber aware caller-saved 分配、
+  frame layout finalization 的独立阶段。
 
 LIR 已经成为可产物化的后端边界和默认发射输入。它的 correctness 依赖
 CFG live-in/live-out，不能再退回只按文本顺序第一次/最后一次出现来建
 interval；否则 loop backedge 会把仍然活跃的
 loop-invariant 值误判为死亡，导致寄存器复用错误。
+
+Machine IR skeleton 已经单独存在，但默认路径还没切过去。下一步的正确
+顺序不是“直接在字符串 emitter 里堆更多规则”，而是：
+
+```text
+LIR -> Machine lowering -> SlotIndex/live intervals -> GreedyRA -> spill rewrite
+     -> frame finalization -> assembly emission / compression
+```
 
 ### Backend Boundaries
 
