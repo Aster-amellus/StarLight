@@ -454,6 +454,157 @@ fn lir_cleanup_hoists_repeated_index_row_bases() {
 }
 
 #[test]
+fn lir_cleanup_schedules_independent_load_before_alu_use() {
+    let mut vregs = Arena::new();
+    let addr_a = vregs.push(vreg("addr_a"));
+    let addr_b = vregs.push(vreg("addr_b"));
+    let loaded_a = vregs.push(vreg("loaded_a"));
+    let loaded_b = vregs.push(vreg("loaded_b"));
+    let sum = vregs.push(vreg("sum"));
+    let out = vregs.push(vreg("out"));
+    let mut blocks = Arena::new();
+    blocks.push(LirBlock {
+        source: BasicBlockId::from_raw(0),
+        statements: vec![
+            LirStatement::Assign {
+                place: LirPlace::VReg(loaded_a),
+                rvalue: LirRvalue::Load(LirPlace::Deref(Box::new(copy_vreg(addr_a)))),
+            },
+            LirStatement::Assign {
+                place: LirPlace::VReg(sum),
+                rvalue: LirRvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs: copy_vreg(loaded_a),
+                    rhs: LirOperand::Const(ConstValue::I32(1)),
+                    ty: ScalarType::I32,
+                },
+            },
+            LirStatement::Assign {
+                place: LirPlace::VReg(loaded_b),
+                rvalue: LirRvalue::Load(LirPlace::Deref(Box::new(copy_vreg(addr_b)))),
+            },
+            LirStatement::Assign {
+                place: LirPlace::VReg(out),
+                rvalue: LirRvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs: copy_vreg(sum),
+                    rhs: copy_vreg(loaded_b),
+                    ty: ScalarType::I32,
+                },
+            },
+        ],
+        terminator: LirTerminator::Return(Some(copy_vreg(out))),
+    });
+    let mut program = one_block_program(vregs, blocks);
+
+    if let Err(err) = run_lir_cleanup(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = program.functions[0]
+        .blocks
+        .get(starlight_compiler::lir::LirBlockId::from_raw(0))
+        .expect("missing block");
+    assert_eq!(load_destination(&block.statements[0]), Some(loaded_a));
+    assert_eq!(load_destination(&block.statements[1]), Some(loaded_b));
+    assert_eq!(assign_destination(&block.statements[2]), Some(sum));
+}
+
+#[test]
+fn lir_cleanup_keeps_load_after_address_definition() {
+    let mut vregs = Arena::new();
+    let base = vregs.push(vreg("base"));
+    let addr = vregs.push(vreg("addr"));
+    let loaded = vregs.push(vreg("loaded"));
+    let out = vregs.push(vreg("out"));
+    let mut blocks = Arena::new();
+    blocks.push(LirBlock {
+        source: BasicBlockId::from_raw(0),
+        statements: vec![
+            LirStatement::Assign {
+                place: LirPlace::VReg(addr),
+                rvalue: LirRvalue::AddressOf(LirPlace::Deref(Box::new(copy_vreg(base)))),
+            },
+            LirStatement::Assign {
+                place: LirPlace::VReg(loaded),
+                rvalue: LirRvalue::Load(LirPlace::Deref(Box::new(copy_vreg(addr)))),
+            },
+            LirStatement::Assign {
+                place: LirPlace::VReg(out),
+                rvalue: LirRvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs: copy_vreg(loaded),
+                    rhs: LirOperand::Const(ConstValue::I32(1)),
+                    ty: ScalarType::I32,
+                },
+            },
+        ],
+        terminator: LirTerminator::Return(Some(copy_vreg(out))),
+    });
+    let mut program = one_block_program(vregs, blocks);
+
+    if let Err(err) = run_lir_cleanup(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = program.functions[0]
+        .blocks
+        .get(starlight_compiler::lir::LirBlockId::from_raw(0))
+        .expect("missing block");
+    assert_eq!(assign_destination(&block.statements[0]), Some(addr));
+    assert_eq!(load_destination(&block.statements[1]), Some(loaded));
+}
+
+#[test]
+fn lir_cleanup_keeps_load_after_same_destination_definition() {
+    let mut vregs = Arena::new();
+    let addr = vregs.push(vreg("addr"));
+    let value = vregs.push(vreg("value"));
+    let out = vregs.push(vreg("out"));
+    let mut blocks = Arena::new();
+    blocks.push(LirBlock {
+        source: BasicBlockId::from_raw(0),
+        statements: vec![
+            LirStatement::Assign {
+                place: LirPlace::VReg(value),
+                rvalue: LirRvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs: LirOperand::Const(ConstValue::I32(1)),
+                    rhs: LirOperand::Const(ConstValue::I32(2)),
+                    ty: ScalarType::I32,
+                },
+            },
+            LirStatement::Assign {
+                place: LirPlace::VReg(value),
+                rvalue: LirRvalue::Load(LirPlace::Deref(Box::new(copy_vreg(addr)))),
+            },
+            LirStatement::Assign {
+                place: LirPlace::VReg(out),
+                rvalue: LirRvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs: copy_vreg(value),
+                    rhs: LirOperand::Const(ConstValue::I32(1)),
+                    ty: ScalarType::I32,
+                },
+            },
+        ],
+        terminator: LirTerminator::Return(Some(copy_vreg(out))),
+    });
+    let mut program = one_block_program(vregs, blocks);
+
+    if let Err(err) = run_lir_cleanup(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = program.functions[0]
+        .blocks
+        .get(starlight_compiler::lir::LirBlockId::from_raw(0))
+        .expect("missing block");
+    assert_eq!(assign_destination(&block.statements[0]), Some(value));
+    assert_eq!(load_destination(&block.statements[1]), Some(value));
+}
+
+#[test]
 fn optimized_lir_lowers_ssa_phi_constants_on_critical_edges() {
     let dump = optimized_lir_dump(
         r#"
@@ -720,6 +871,30 @@ fn assert_index_uses_row_addr(operand: &LirOperand, row_addr: starlight_compiler
         panic!("expected cached row address deref");
     };
     assert_eq!(address.as_ref(), &copy_vreg(row_addr));
+}
+
+fn assign_destination(statement: &LirStatement) -> Option<starlight_compiler::lir::VRegId> {
+    match statement {
+        LirStatement::Assign {
+            place: LirPlace::VReg(vreg),
+            ..
+        } => Some(*vreg),
+        LirStatement::Assign { .. }
+        | LirStatement::Store { .. }
+        | LirStatement::ZeroInit { .. } => None,
+    }
+}
+
+fn load_destination(statement: &LirStatement) -> Option<starlight_compiler::lir::VRegId> {
+    match statement {
+        LirStatement::Assign {
+            place: LirPlace::VReg(vreg),
+            rvalue: LirRvalue::Load(_),
+        } => Some(*vreg),
+        LirStatement::Assign { .. }
+        | LirStatement::Store { .. }
+        | LirStatement::ZeroInit { .. } => None,
+    }
 }
 
 fn one_block_program(vregs: Arena<VRegDecl>, blocks: Arena<LirBlock>) -> LirProgram {

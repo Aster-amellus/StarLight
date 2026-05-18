@@ -248,6 +248,21 @@ BENCH_CASES="01_mm1 01_mm2 01_mm3 transpose2 matmul2 gameoflife-oscillator gameo
 验收：相关 case 的 StarLight assembly 中 `slli/add/mv` 和 frame reference
 下降，且 score 不因额外 phi/copy 明显倒退。
 
+### P4.5 LIR Local Load-Use Scheduling
+
+目标：在不改变 memory order 的前提下，把独立 load 提前，缓解 load-use
+latency。
+
+- 已完成第一步：LIR cleanup 在单 basic block 内把 `v = load(addr)` 向前穿过
+  纯 vreg arithmetic/copy/cast/address-of。
+- 不跨 store、call、terminator、其他 memory read，也不跨会定义 load 地址
+  依赖 vreg 或同一个 destination vreg 的语句。
+- 数学依据：若被交换的纯语句既不读 load 结果、也不定义 load 地址依赖，且
+  两者之间没有 memory side effect，则交换保持 SSA/LIR 数据依赖和内存语义。
+
+验收：`cargo test --test lir lir_cleanup_` 通过；memory-heavy case 汇编中
+独立 load 更靠前，functional/h_functional 保持 0 fail。
+
 ### P5 Branch And Compare Lowering
 
 目标：降低 `if-combine2/3` 的 `li`、`mv`、`slt` 和空跳转链。

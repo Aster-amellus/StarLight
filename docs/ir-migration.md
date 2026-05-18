@@ -208,6 +208,18 @@ sum_before_loop + sum(iterations)
 混合加减、`% mod` 链和 accumulator 参与地址计算的情况。浮点点积仍属于后续
 FP emit/fast-math 策略问题，不能在这里改变 IEEE 754 求和顺序。
 
+## 2026-05-18 LIR local load-use scheduling
+
+LIR cleanup 新增一个局部 load-use scheduler，只在单 basic block 内把
+`v = load(addr)` 向前移动，且只跨过纯 vreg 算术、copy、cast 或 `AddressOf`。
+它不跨 store、call、terminator、其他 memory read，也不跨会定义 load 地址
+依赖 vreg 或同一个 load destination vreg 的语句。
+
+该规则不改变内存顺序，只是把独立 load 更早暴露给 BOOM 的 issue queue。
+在 BOOM/RV64GC 上，load 地址越早 ready，LSU 单发瓶颈下越有机会隐藏
+load-use latency；如果地址依赖或 memory side effect 无法证明独立，pass
+保守跳过。
+
 ## 2026-05-17 h-9 sibling 自递归优化
 
 `TailRecursionElim` 现在除了直接自尾递归，还覆盖 RISCV-1 `h-9-01/02/03`

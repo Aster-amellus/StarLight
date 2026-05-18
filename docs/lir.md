@@ -78,6 +78,9 @@ Optimized builds now run a small LIR cleanup pass after MIR-to-LIR lowering and
 after SSA-to-LIR lowering, before register allocation:
 
 - block-local vreg copy propagation;
+- conservative local load-use scheduling that moves independent loads earlier
+  without crossing memory writes, calls, terminators, address dependencies, or
+  an earlier assignment to the same destination vreg;
 - removal of vreg assignments that become unused and whose rvalue has no memory
   read or other side effect.
 
