@@ -188,6 +188,26 @@ RISC-V integer binary lowering 现在对 simple i32 operands 使用 named-regist
 交换律只由已有 const-lhs/const-rhs 规则处理，避免把 move operand 或复杂 place
 错误重排。
 
+## 2026-05-18 integer reduction expansion
+
+`ReductionExpand` 是一个保守 MIR pass，用于把单 accumulator 的 `i32` 加法
+reduction 拆成两个独立 accumulator。当前只接受唯一 preheader、header 条件
+退出、body 同时也是 latch 且回到 header、header 条件依赖 step=1 IV、无 call、
+无 memory write 的自然循环。header 条件不能依赖其他 loop-defined 状态，
+accumulator 除了 reduction update 之外不能在循环内被读取或重新定义。
+
+转换后的数学不变量是：
+
+```text
+sum_before_loop + sum(iterations)
+== acc0(partition 0) + acc1(partition 1)
+```
+
+其中两个 partition 分别处理相邻展开迭代，exit merge 再执行一次 `acc0 + acc1`。
+该等价性依赖 `i32` 加法的二进制补码模 `2^32` 结合律；因此 pass 不处理 `f32`、
+混合加减、`% mod` 链和 accumulator 参与地址计算的情况。浮点点积仍属于后续
+FP emit/fast-math 策略问题，不能在这里改变 IEEE 754 求和顺序。
+
 ## 2026-05-17 h-9 sibling 自递归优化
 
 `TailRecursionElim` 现在除了直接自尾递归，还覆盖 RISCV-1 `h-9-01/02/03`

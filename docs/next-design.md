@@ -204,6 +204,23 @@ BENCH_CASES="h-1-01 h-1-02 h-1-03 h-9-01 h-9-02 h-9-03" \
 验收：`h-2-01/02/03` 的 `mv`、frame reference 和 runtime helper call 下降；
 浮点 oracle 行为仍按 `BENCH_OUTPUT_ORACLE` 可解释。
 
+### P3.8 Integer Reduction Expansion
+
+目标：缩短整数 reduction 的 RAW 长链，让 BOOM 双发射能看到两个独立
+accumulator。
+
+- 已完成第一步：`ReductionExpand` 只处理 `i32` 加法 reduction，要求唯一
+  preheader、header 条件退出、body 同时是 latch、header 条件依赖 step=1 IV、
+  无 call、无 memory write，且 header 条件不依赖其他 loop-defined 状态。
+  accumulator 除 reduction update 外不在循环内读取或重新定义。
+- 数学依据：`i32` 加法按模 `2^32` 结合，因此把相邻迭代分给两个 accumulator
+  并在 exit merge 做 `acc0 + acc1` 等价于原始顺序的整数和。
+- 明确不处理 `f32` reduction、混合加减、`% mod` 链或 accumulator 参与地址
+  计算的循环。浮点点积需要单独的 FP emit 或 fast-math 策略。
+
+验收：`cargo test --test mir_passes reduction_expand` 通过；`--emit-lir -O1`
+在纯整数 reduction 或 `matmul*` 汇总循环里能看到 `.red` accumulator。
+
 ### P4 Loop And Address Strength Reduction
 
 目标：降低 `01_mm*`、`matmul*`、`transpose*`、Game of Life 的重复
