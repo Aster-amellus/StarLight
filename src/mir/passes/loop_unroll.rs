@@ -60,6 +60,10 @@ fn try_unroll_loop(
         return Err(CompileError::new("body too large or empty"));
     }
 
+    if loop_touches_memory(function, &loop_blocks) {
+        return Err(CompileError::new("generic unroll skips memory loops"));
+    }
+
     for block_id in &natural_loop.blocks {
         let Some(block) = function.blocks.get(*block_id) else {
             continue;
@@ -599,6 +603,83 @@ fn find_step_one_induction(
         }
     }
     Err(CompileError::new("no step-1 induction"))
+}
+
+fn loop_touches_memory(function: &MirFunction, loop_blocks: &HashSet<BasicBlockId>) -> bool {
+    for block_id in loop_blocks {
+        let Some(block) = function.blocks.get(*block_id) else {
+            continue;
+        };
+        for statement in &block.statements {
+            if statement_touches_memory(statement) {
+                return true;
+            }
+        }
+        if terminator_touches_memory(&block.terminator) {
+            return true;
+        }
+    }
+    false
+}
+
+fn statement_touches_memory(statement: &Statement) -> bool {
+    match statement {
+        Statement::Assign { place, rvalue } => {
+            place_value_touches_memory(place) || rvalue_touches_memory(rvalue)
+        }
+        Statement::Store { .. } | Statement::ZeroInit { .. } => true,
+    }
+}
+
+fn terminator_touches_memory(terminator: &Terminator) -> bool {
+    match terminator {
+        Terminator::SwitchBool { discr, .. } => operand_touches_memory(discr),
+        Terminator::Call {
+            args, destination, ..
+        } => {
+            args.iter().any(operand_touches_memory)
+                || destination.as_ref().is_some_and(place_value_touches_memory)
+        }
+        Terminator::Return(Some(value)) => operand_touches_memory(value),
+        Terminator::Goto(_) | Terminator::Return(None) | Terminator::Unreachable => false,
+    }
+}
+
+fn rvalue_touches_memory(rvalue: &Rvalue) -> bool {
+    match rvalue {
+        Rvalue::Use(operand) => operand_touches_memory(operand),
+        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => operand_touches_memory(arg),
+        Rvalue::Binary { lhs, rhs, .. } => {
+            operand_touches_memory(lhs) || operand_touches_memory(rhs)
+        }
+        Rvalue::AddressOf(place) => place_address_touches_memory(place),
+        Rvalue::Load(_) => true,
+    }
+}
+
+fn operand_touches_memory(operand: &Operand) -> bool {
+    match operand {
+        Operand::Copy(place) | Operand::Move(place) => {
+            place_value_touches_memory(place) || place_address_touches_memory(place)
+        }
+        Operand::Const(_) => false,
+    }
+}
+
+fn place_value_touches_memory(place: &Place) -> bool {
+    match place {
+        Place::Local(_) => false,
+        Place::Global(_) | Place::Deref(_) | Place::Index { .. } => true,
+    }
+}
+
+fn place_address_touches_memory(place: &Place) -> bool {
+    match place {
+        Place::Index { base, index, .. } => {
+            place_address_touches_memory(base) || operand_touches_memory(index)
+        }
+        Place::Local(_) | Place::Global(_) | Place::Deref(_) => false,
+    }
 }
 
 fn loop_defined_locals(

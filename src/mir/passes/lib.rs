@@ -105,6 +105,8 @@ pub fn run_o1_passes(program: &mut MirProgram) -> Result<(), CompileError> {
     let mut loop_unroll = loop_unroll::LoopUnroll;
     loop_unroll.run(program)?;
 
+    run_after_loop_transforms(program)?;
+
     let mut load_materialize = load_materialize::MaterializeRepeatedLoads;
     load_materialize.run(program)?;
 
@@ -155,6 +157,30 @@ pub fn run_o1_passes(program: &mut MirProgram) -> Result<(), CompileError> {
 
     let mut copy_prop = copy_prop::CopyProp;
     copy_prop.run(program)?;
+
+    let mut dead_temp = dead_temp::DeadTempElim;
+    dead_temp.run(program)?;
+
+    let mut simplify_cfg = cfg::SimplifyCfg;
+    simplify_cfg.run(program)?;
+
+    Ok(())
+}
+
+fn run_after_loop_transforms(program: &mut MirProgram) -> Result<(), CompileError> {
+    // Loop transforms duplicate MIR statements. Re-run scalar cleanup before
+    // SSA/LIR so regalloc does not inherit stale copies.
+    let mut simplify_cfg = cfg::SimplifyCfg;
+    simplify_cfg.run(program)?;
+
+    let mut inst_simplify = inst_simplify::InstSimplify;
+    inst_simplify.run(program)?;
+
+    let mut copy_prop = copy_prop::CopyProp;
+    copy_prop.run(program)?;
+
+    let mut cse_local = cse_local::CseLocal;
+    cse_local.run(program)?;
 
     let mut dead_temp = dead_temp::DeadTempElim;
     dead_temp.run(program)?;

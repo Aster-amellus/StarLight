@@ -671,6 +671,19 @@ RISC-V backend: target-specific peephole and ABI lowering
 - `LoopAddressStrengthReduce`：在可证明安全的循环中把重复数组地址计算
   降成递推地址，当前覆盖保守的自然循环、部分条件 latch、邻接 index 和
   `row + col` 这类 loop-invariant prefix flat index；
+- `ReductionExpand`：只处理 `i32` 加法 reduction，把单 accumulator 拆成
+  两个独立 accumulator。正确性依赖模 `2^32` 加法结合律；浮点、
+  混合加减和 accumulator 参与地址计算的循环都跳过；
+- `LoopUnroll`：只作为纯 scalar loop 的小型通用展开。它能识别
+  bottom-tested 与 header-tested while，但只要 loop 读写 memory 就拒绝；
+  memory loop 必须由 loop-address、LICM、load materialization 或后续
+  memory-aware unroll 成本模型处理；
+- `run_o1_passes` 在 `ReductionExpand` / `LoopUnroll` 后重跑 scalar cleanup。
+  loop 复制后的 MIR 必须先清掉局部 copy 和死 temp，再进入 SSA/LIR 和
+  寄存器分配；memory/loop-address pass 不在这个阶段二次运行；
+- `MaterializeRepeatedLoads`：在同一 basic block 内把 alias 可证明稳定的
+  重复 scalar load materialize 到 temp，降低 LSU 压力；它不跨 call 或
+  may-alias write；
 - `RemEqZeroToBitAnd` / `AbsRem2ToBitAnd`：把已证明可用的 `% 2` 判定或
   `abs(x) % 2` 类模式改成 bitand；
 - `ReuseUpdateStoreAddress`：复用 update-store 形态中的地址计算，减少

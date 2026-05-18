@@ -67,7 +67,8 @@ compiler testcase.sy --emit-lir -o testcase.lir
    CFG 简化、延迟零初始化、常量折叠、small inline、尾递归/加法型
    sibling 自递归消除、function DCE、inst simplify、copy propagation、SCCP-lite、局部 CSE、
    load/store forwarding、update-store 地址复用、单块 DSE、LICM-lite、
-   loop address strength reduction、repeated-load materialization、rem/bit idiom、bool CFG canonicalize、
+   loop address strength reduction、integer reduction expansion、scalar-only loop unroll、
+   loop 变换后的 scalar cleanup、repeated-load materialization、rem/bit idiom、bool CFG canonicalize、
    bool branch simplify 和 dead temp cleanup。
 
 5. SSA-LIR 候选路径：
@@ -176,10 +177,10 @@ addr(base[(row + j + c) * stride])
 受支持 latch、IV step 可证明。动态 prefix、loop-defined prefix、pointer deref
 和无法证明的 base 仍保守跳过。
 
-## 2026-05-18 header-tested loop unroll and repeated-load materialization
+## 2026-05-18 loop unroll hardening and repeated-load materialization
 
-`LoopUnroll` 现在同时支持 bottom-tested 和 header-tested 小循环。SysY 的
-`while` 会降成：
+`LoopUnroll` 仍同时识别 bottom-tested 和 header-tested 小循环。SysY 的
+`while` 常降成：
 
 ```text
 header(cond -> body | exit) -> body -> latch(goto header)
@@ -188,13 +189,24 @@ header(cond -> body | exit) -> body -> latch(goto header)
 旧实现只接受 latch 上的条件分支，因此 `01_mm1` 的内层 `j` loop 虽然
 body 很小，仍不会展开。当前 header-tested 规则只接受单 body/latch、唯一
 preheader、无 call、step 为 `+1` 的 induction variable，以及可从 header
-条件中提取的 loop-invariant bound。展开后先检查 `i < bound && i + 1 < bound`，
-成对执行两个 body；剩余一次迭代通过 remainder header/body 保留原语义。
+条件中提取的 loop-invariant bound。
 
-这一步单独做完后，`01_mm1` 仍可能没有明显提升。根因是展开后的两个 body
-仍各自从 `A[i][k]` load 一次，而 BOOM v3 的 LSU 单发会让重复 load 直接
-竞争真实 `B/C` 访存。`MaterializeRepeatedLoads` 因此在 MIR 层把同一 basic
-block 内重复且稳定的 scalar memory operand materialize 到一个 temp：
+对 `01_mm*`、`gameoflife` 这类 memory loop 的实测说明：通用 unroll 不能只用
+body statement 数判断收益。和 origin/main 热点汇编相比，展开 memory loop
+会减少一部分 `slli/add`，但同时显著增加静态 `lw/sw`、`mv`、栈帧和 spill；
+BOOM v3 的 LSU 单发会让这些额外访存覆盖掉控制流收益。因此当前
+`LoopUnroll` 对任何触碰 memory 的循环保守拒绝，只承担纯 scalar loop 的
+小型展开。memory loop 后续必须使用专门的 memory-aware unroll 成本模型。
+
+`run_o1_passes` 也在 `ReductionExpand`/`LoopUnroll` 后重新执行 scalar cleanup：
+`SimplifyCfg`、`InstSimplify`、`CopyProp`、`CseLocal` 和 `DeadTempElim`。loop
+复制会制造新的 copy 和死 temp；如果直接进入 SSA/LIR，寄存器分配会看到
+放大的 live range。memory/loop-address pass 不在这个阶段二次运行，避免在
+变换后的 CFG 上重复外提 load 或改写内存地址。
+
+`MaterializeRepeatedLoads` 保留为 loop 变换后的 memory cleanup：它在 MIR
+层把同一 basic block 内重复且稳定的 scalar memory operand materialize 到
+一个 temp：
 
 ```text
 t = load A[i][k]
@@ -212,8 +224,8 @@ mul t, B[k][j + 1]
 `AddressOf(Global/Local/Index/Deref)` 或 pointer copy 得到的 pointer local
 会尽量追踪到 structured `MemoryBase`。不同 global/local base 仍为
 `NoAlias`；未知来源、冲突来源和 call destination 仍保守退回 `MayAlias`。
-因此它能证明 `A[i][k]` 和写 `C[i][j]` 不别名，但不会把未知 pointer 参数
-当成 no-alias。
+因此它能证明 exact base 不冲突的重复读取，但不会把未知 pointer 参数
+当成 no-alias，也不再作为通用 memory loop unroll 的补救手段。
 
 ## 2026-05-18 two-address emit 收敛
 
@@ -269,19 +281,32 @@ header-tested: header(SwitchBool -> body | exit) -> body/latch(Goto header)
 ```
 
 SysY 源码只有 `while`，内层循环通常是第二种形态。此前 `analyze_latch`
-只接受 latch 上的 `SwitchBool`，导致 `mm1` 这类 body 很小的内层 `j` 循环
-因为 latch 是 `Goto` 而完全无法展开。
+只接受 latch 上的 `SwitchBool`，导致 header-tested 小循环因为 latch 是
+`Goto` 而完全无法展开。
 
-新实现保留唯一 preheader、body statement 数上限、无 call 和 step 为
-`+/-1` 的 IV 检查。对 header-tested while，第一份 body 的 latch 被改成
-跳到复制 header，复制 header 重新检查条件，复制 body/latch 执行第二次
-迭代后再回原 header。MIR local 是可变局部变量，因此复制体复用原 local，
-不额外制造 `.u` 临时，避免 loop-address 递推指针被拆成未初始化的新状态。
+新实现保留唯一 preheader、body statement 数上限、无 call、step 为 `+/-1`
+的 IV 检查，以及上文的 memory-free guard。对 header-tested while，当前
+实现不复制完整 header，而是在原 header 中构造成对执行的 guard：
+
+```text
+pair = (i < bound) & (i + 1 < bound)
+if pair:
+    body
+    body'
+    goto header
+else:
+    if i < bound:
+        body_once
+    goto exit
+```
+
+这样奇数尾迭代由 remainder header/body 处理。MIR local 是可变局部变量，
+两份 body 复用原 local；额外 local 只用于 pair/remainder 条件。
 
 语义依据是循环展开的标准分块等价：若单次迭代转移函数为 `F`、条件为 `C`，
-则 `while C(s) { s = F(s) }` 可改写为每轮最多执行两次
-`if C(s) { s = F(s) }`。中间复制 header 保留第二次条件检查，所以奇数迭代
-和提前退出都仍按原 while 语义执行。
+则 `while C(s) { s = F(s) }` 可改写为每轮在 `C(s) && C(F(s))` 成立时执行
+`F(F(s))`，否则执行至多一次 `F(s)` 后退出。`bound` 必须 loop-invariant，
+否则无法在 header 中安全构造 `i + 1 < bound`。
 
 ## 2026-05-17 h-9 sibling 自递归优化
 

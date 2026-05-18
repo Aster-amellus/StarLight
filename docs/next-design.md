@@ -185,9 +185,9 @@ BENCH_CASES="h-1-01 h-1-02 h-1-03 h-9-01 h-9-02 h-9-03" \
 - 已接入 `DeadStoreElim`、`LoadStoreForward` 和 `LicmLite`。写入只杀
   may-alias 的 memory fact；call 仍清空所有 memory fact。
 - 已完成 pointer-origin tracking：pointer local 如果来自 `AddressOf` 或
-  pointer copy，会尽量追踪到 structured `MemoryBase`。这让 unroll 后的
-  `A[i][k]` load 可以跨写 `C[i][j]` 保持有效，但未知 pointer、冲突来源和
-  call destination 仍保守为 `MayAlias`。
+  pointer copy，会尽量追踪到 structured `MemoryBase`。这让 repeated-load
+  materialization 和未来 memory-aware unroll 能在 exact base 不冲突时复用
+  稳定 load；未知 pointer、冲突来源和 call destination 仍保守为 `MayAlias`。
 - 后续如果继续扩展，应先补 escape/param no-alias 证明，再考虑 MemorySSA；
   不要在当前 pass 里按字符串猜测动态数组不别名。
 
@@ -237,15 +237,20 @@ accumulator。
 - 已完成第一步：MIR `LoopAddressStrengthReduce` 可识别
   `base[row + j + c]` 中 loop-invariant `row` prefix，并规范成
   `Index(Index(base, row), j + c)` 后创建递推 pointer。
-- 已完成第二步：`LoopUnroll` 现在同时支持 bottom-tested `do-while` 和
-  header-tested `while`。SysY 的内层 `while` 循环不再因为 latch 是 `Goto`
-  而被跳过；当前仍只接受小 body、唯一 preheader、无 call 和 step 为
-  `+/-1` 的 IV。
-- 已完成第三步：`MaterializeRepeatedLoads` 在 unroll 后 materialize
-  同一 basic block 内重复且稳定的 scalar load。`01_mm1` 的内层 `j` loop
-  曾经展开后仍没有明显提升，根因是两个展开 body 仍分别 load `A[i][k]`；
-  当前 LIR 中 pair-unrolled 热点块会先生成 `load.cse` temp，再让两次
-  multiply 复用它，从而每两个 `j` 迭代减少一次 `A` load。
+- 已完成第二步：`LoopUnroll` 同时识别 bottom-tested `do-while` 和
+  header-tested `while`，但通用展开现在只允许不触碰内存的纯 scalar loop。
+  `01_mm*` 的回退说明 memory loop 不能只按 body statement 数展开：
+  当前版本相对 origin/main 虽减少部分 `slli/add`，但静态 `lw/sw` 和
+  spill 明显增加，BOOM 的 LSU 单发会把这些额外访存直接变成瓶颈。
+- 已完成第三步：`run_o1_passes` 在 `ReductionExpand`/`LoopUnroll` 后增加
+  一轮 scalar cleanup：`SimplifyCfg`、`InstSimplify`、`CopyProp`、
+  `CseLocal` 和 `DeadTempElim`。loop 复制后必须先清掉局部 copy 和死 temp，
+  再进入 SSA/LIR 和寄存器分配；memory/loop-address pass 不在这里二次运行，
+  避免基于变换后 CFG 重复外提或改写内存地址。
+- 已完成第四步：`MaterializeRepeatedLoads` 仍在 loop 变换后 materialize
+  同一 basic block 内重复且稳定的 scalar load。它适合配合未来
+  memory-aware unroll 使用；在当前阶段，它不再作为“让通用 unroll 处理
+  memory loop”的补救手段。
 - 在 LIR 层保留可复用的邻接行指针，为 `gameoflife-oscillator` 和
   `gameoflife-p61glidergun` 的 8 邻域访问减少重复地址构造。
 - 为每个新规则记录触发计数或在 dump 中可观察的形态，避免 silent no-op。
@@ -263,10 +268,15 @@ frame reference 下降，且 score 不因额外 phi/copy 明显倒退。
 
 后续任务：
 
-- 给 `MaterializeRepeatedLoads` 增加 pass-level 触发统计或 debug dump 标记，
-  方便 benchmark 中区分 “unroll 没触发” 和 “unroll 触发但 load 未复用”。
-- 扩展到跨单一后继 basic block 的直线形态，但只允许 unique predecessor /
-  unique successor，并沿用 may-alias write kill。
+- 给 `LoopUnroll` 和 `MaterializeRepeatedLoads` 增加 pass-level 触发统计或
+  debug dump 标记，方便 benchmark 中区分 “因 memory cost 被拒绝”、
+  “unroll 没触发” 和 “load 未复用”。
+- 重新设计 memory-aware unroll。成本模型至少要估计 memory op 数、
+  loop-carried scalar 定义数、展开后的 live temp 数、代码大小和可能 spill；
+  只有在不增加 loop 内 frame reference 且能减少 LSU 压力时才允许处理
+  `mm/gameoflife/transpose` 这类 loop。
+- 将 `MaterializeRepeatedLoads` 扩展到跨单一后继 basic block 的直线形态，
+  但只允许 unique predecessor / unique successor，并沿用 may-alias write kill。
 - 继续改善 `LoopAddressStrengthReduce` 的 `AddressOf(Index(...))` latch
   自增发射，确保最终 RV64GC 尽量是 `addi ptr, ptr, imm12`。
 

@@ -794,7 +794,7 @@ fn optimized_lir_uses_ssa_for_profitable_dominated_cse() {
 
 #[test]
 fn optimized_lir_keeps_distinct_ssa_versions_for_reused_source_local() {
-    let dump = match compile_to_lir_dump(
+    let dump = match compile_to_lir_dump_via_ssa(
         r#"
         int a[1024];
         int b[1024];
@@ -829,6 +829,31 @@ fn optimized_lir_keeps_distinct_ssa_versions_for_reused_source_local() {
     assert_eq!(dump.matches(" = addr @a[i32:0 * 1].i32").count(), 1);
     assert!(!a_base.is_empty());
     assert!(dump.contains(&format!(" = copy {a_base}")));
+}
+
+#[test]
+fn optimized_lir_does_not_apply_generic_unroll_to_memory_loops() {
+    let dump = match compile_to_lir_dump(
+        r#"
+        int a[16];
+
+        int main() {
+            int n = getint();
+            int i = 0;
+            while (i < n) {
+                a[i] = i;
+                i = i + 1;
+            }
+            return a[0];
+        }
+        "#,
+        CompileOptions { optimize: true },
+    ) {
+        Ok(dump) => dump,
+        Err(err) => panic!("{err}"),
+    };
+
+    assert!(!dump.contains(".unroll."));
 }
 
 #[test]
