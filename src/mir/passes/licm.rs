@@ -407,6 +407,8 @@ fn loop_written_memory(
                 Statement::Assign { place, .. } | Statement::ZeroInit { place, .. } => {
                     if let Some(key) = alias.precise_place_key(place) {
                         written.insert(key);
+                    } else if let Some(key) = alias.exact_place_key(place) {
+                        written.insert(key);
                     } else if place_may_write_memory(function, place) {
                         has_unknown = true;
                     }
