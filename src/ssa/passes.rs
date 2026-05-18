@@ -320,9 +320,7 @@ fn balance_expression_trees(function: &mut SsaFunction) -> bool {
                         defs.insert(dst.raw(), (*op, lhs.clone(), rhs.clone()));
 
                         // Check if this is a chain: (x op y) op z where x op y has single use
-                        if let Some(balanced) =
-                            try_balance(&defs, &uses, *op, lhs, rhs, dst)
-                        {
+                        if let Some(balanced) = try_balance(&defs, &uses, *op, lhs, rhs, dst) {
                             rewritten.extend(balanced);
                             changed = true;
                             continue;
