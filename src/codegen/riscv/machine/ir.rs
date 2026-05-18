@@ -199,4 +199,22 @@ impl MachineFunction {
             name: name.into(),
         })
     }
+
+    pub fn block_successors(&self, block: &MachineBlock) -> Vec<MachineBlockId> {
+        let Some(inst) = block.insts.last() else {
+            return Vec::new();
+        };
+        match inst.opcode {
+            MachineOpcode::Rv(opcode) if opcode.is_branch() => inst
+                .operands
+                .iter()
+                .filter_map(|operand| match operand {
+                    MachineOperand::Block(block) => Some(*block),
+                    _ => None,
+                })
+                .collect(),
+            MachineOpcode::Pseudo(super::PseudoOpcode::Return) => Vec::new(),
+            _ => Vec::new(),
+        }
+    }
 }

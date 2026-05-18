@@ -97,10 +97,10 @@ The remaining backend peepholes still live at assembly cleanup time:
 LIR liveness and linear scan already operate over LIR vregs. A new RV64GC
 Machine IR skeleton now exists under `src/codegen/riscv/machine/`; it models
 machine blocks, virtual/physical registers, frame indexes, opcode operand
-constraints, target register sets, verifier, and dumps. It is not yet the
-default emitter input.
+constraints, target register sets, verifier, dumps, SlotIndex numbering and
+machine live intervals with holes. It is not yet the default emitter input.
 
 The remaining backend work is to lower LIR into this Machine IR, build
-SlotIndex/live intervals with holes, replace the current LIR linear scan with
-GreedyRA, then split explicit spill rewrite, frame layout finalization, RVC
-compression and late peepholes out of the assembly emitter.
+an allocation matrix over those intervals, replace the current LIR linear scan
+with GreedyRA, then split explicit spill rewrite, frame layout finalization,
+RVC compression and late peepholes out of the assembly emitter.

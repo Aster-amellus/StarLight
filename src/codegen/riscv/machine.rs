@@ -2,8 +2,12 @@
 pub mod dump;
 #[path = "machine/ir.rs"]
 pub mod ir;
+#[path = "machine/liveness.rs"]
+pub mod liveness;
 #[path = "machine/opcode.rs"]
 pub mod opcode;
+#[path = "machine/slot.rs"]
+pub mod slot;
 #[path = "machine/target.rs"]
 pub mod target;
 #[path = "machine/verify.rs"]
@@ -14,7 +18,12 @@ pub use ir::{
     MachineBlock, MachineBlockId, MachineFrameObject, MachineFrameObjectId, MachineFunction,
     MachineInst, MachineOperand, MachineReg, MachineVRegDecl, MachineVRegId,
 };
+pub use liveness::{
+    MachineBlockLiveness, MachineLiveInterval, MachineLiveIntervals, MachineLiveSegment,
+    MachineRegAccess, analyze_machine_liveness,
+};
 pub use opcode::{MachineOpcode, OperandProfile, PseudoOpcode, RvExtension, RvOpcode};
+pub use slot::{SlotIndex, SlotPhase};
 pub use target::Rv64GcTarget;
 pub use verify::verify_machine_function;
 

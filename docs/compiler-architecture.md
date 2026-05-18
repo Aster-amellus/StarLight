@@ -533,6 +533,13 @@ LIR -> Machine lowering -> SlotIndex/live intervals -> GreedyRA -> spill rewrite
      -> frame finalization -> assembly emission / compression
 ```
 
+其中 SlotIndex/live interval 基础设施已经落地到
+`src/codegen/riscv/machine/slot.rs` 和
+`src/codegen/riscv/machine/liveness.rs`。它按 machine instruction 的
+early/late slot 记录 uses/defs、固定物理寄存器 use/def、call-crossing
+状态和带 hole 的 live segments。下一步是在这些 interval 上建立 allocation
+matrix，而不是继续修改旧 LIR linear scan。
+
 ### Backend Boundaries
 
 后端可以做：
