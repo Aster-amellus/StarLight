@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use super::{
     MachineAllocationInterference, MachineAllocationMatrix, MachineFunction, MachineLiveInterval,
     MachineVRegId, PhysReg, RegClass, Rv64GcTarget, analyze_machine_liveness,
+    rewrite_machine_spills,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11,6 +12,7 @@ pub struct GreedyMachineAllocatorConfig {
     pub prefer_compressed_regs: bool,
     pub enable_eviction: bool,
     pub max_eviction_cascade: u32,
+    pub max_spill_rewrite_rounds: usize,
 }
 
 impl Default for GreedyMachineAllocatorConfig {
@@ -19,6 +21,7 @@ impl Default for GreedyMachineAllocatorConfig {
             prefer_compressed_regs: true,
             enable_eviction: true,
             max_eviction_cascade: 8,
+            max_spill_rewrite_rounds: 4,
         }
     }
 }
@@ -36,6 +39,9 @@ pub struct GreedyMachineAllocationStats {
     pub allocated: usize,
     pub spilled: usize,
     pub evicted: usize,
+    pub rewrite_rounds: usize,
+    pub reloads_inserted: usize,
+    pub spill_stores_inserted: usize,
     pub compact_gpr_assignments: usize,
 }
 
@@ -109,10 +115,37 @@ impl GreedyMachineAllocator {
     }
 
     pub fn allocate(&self, function: &MachineFunction) -> GreedyMachineAllocation {
+        let mut function = function.clone();
+        let mut final_allocation = self.allocate_without_rewrite(&function);
+        let mut rewrite_rounds = 0usize;
+        let mut reloads_inserted = 0usize;
+        let mut spill_stores_inserted = 0usize;
+        while !final_allocation.spilled.is_empty()
+            && rewrite_rounds < self.config.max_spill_rewrite_rounds
+        {
+            let rewrite = rewrite_machine_spills(&mut function, &final_allocation.spilled);
+            if rewrite.new_vregs.is_empty() {
+                break;
+            }
+            rewrite_rounds += 1;
+            reloads_inserted += rewrite.loads_inserted;
+            spill_stores_inserted += rewrite.stores_inserted;
+            final_allocation = self.allocate_without_rewrite(&function);
+        }
+        final_allocation.stats.rewrite_rounds = rewrite_rounds;
+        final_allocation.stats.reloads_inserted = reloads_inserted;
+        final_allocation.stats.spill_stores_inserted = spill_stores_inserted;
+        final_allocation
+    }
+
+    fn allocate_without_rewrite(&self, function: &MachineFunction) -> GreedyMachineAllocation {
         let liveness = analyze_machine_liveness(function);
         let mut matrix = MachineAllocationMatrix::new(self.target, &liveness);
         let mut queue = BinaryHeap::new();
         for interval in liveness.intervals.values() {
+            if interval.segments.is_empty() {
+                continue;
+            }
             queue.push(QueueItem {
                 priority: interval_priority(interval),
                 vreg: interval.vreg,
@@ -559,12 +592,71 @@ mod tests {
 
         let allocation = GreedyMachineAllocator::new(
             Rv64GcTarget::default(),
-            GreedyMachineAllocatorConfig::default(),
+            GreedyMachineAllocatorConfig {
+                max_spill_rewrite_rounds: 0,
+                ..GreedyMachineAllocatorConfig::default()
+            },
         )
         .allocate(&function);
 
         assert!(!allocation.spilled.is_empty());
         assert_eq!(allocation.stats.spilled, allocation.spilled.len());
+    }
+
+    #[test]
+    fn rewrite_loop_eliminates_simple_register_pressure_spills() {
+        let mut function = MachineFunction::new(SymbolId::from_raw(0), "rewrite_loop");
+        let entry = function.entry;
+        let mut values = Vec::new();
+        for index in 0..28 {
+            let value = function.add_vreg(RegClass::Int, None, Some(format!("v{index}")));
+            values.push(value);
+            function.append_inst(
+                entry,
+                MachineInst::new(
+                    MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                    vec![
+                        MachineOperand::reg(MachineReg::virt(value)),
+                        MachineOperand::imm(index),
+                    ],
+                ),
+            );
+        }
+        let acc = function.add_vreg(RegClass::Int, None, Some("acc".to_string()));
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(acc)),
+                    MachineOperand::imm(0),
+                ],
+            ),
+        );
+        for value in values {
+            function.append_inst(
+                entry,
+                MachineInst::new(
+                    MachineOpcode::Rv(RvOpcode::Addw),
+                    vec![
+                        MachineOperand::reg(MachineReg::virt(acc)),
+                        MachineOperand::reg(MachineReg::virt(acc)),
+                        MachineOperand::reg(MachineReg::virt(value)),
+                    ],
+                ),
+            );
+        }
+
+        let allocation = GreedyMachineAllocator::new(
+            Rv64GcTarget::default(),
+            GreedyMachineAllocatorConfig::default(),
+        )
+        .allocate(&function);
+
+        assert!(allocation.spilled.is_empty());
+        assert!(allocation.stats.rewrite_rounds > 0);
+        assert!(allocation.stats.reloads_inserted > 0);
+        assert!(allocation.stats.spill_stores_inserted > 0);
     }
 
     #[test]

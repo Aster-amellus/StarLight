@@ -551,8 +551,9 @@ physreg/vreg/fixed-reg 干扰查询、assign/unassign、按 live interval priori
 Spill rewrite 基础设施已经落到
 `src/codegen/riscv/machine/spill.rs`。它能为 spilled vreg 分配 frame object，
 在 use 前插入 `pseudo.spill.load`，在 def 后插入 `pseudo.spill.store`，
-并返回 rewrite 后需要再次分配的新 vreg。当前还没有把
-`allocate -> rewrite -> re-run liveness/RA` 做成完整主循环。
+并返回 rewrite 后需要再次分配的新 vreg。GreedyRA driver 已经接上
+`allocate -> rewrite -> re-run liveness/RA` 主循环；下一步仍是 Machine
+lowering、frame finalization 和 emitter/compression 接入。
 
 ### Backend Boundaries
 

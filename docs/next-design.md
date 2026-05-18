@@ -183,10 +183,10 @@ BENCH_CASES="h-1-01 h-1-02 h-1-03 h-9-01 h-9-02 h-9-03" \
   live-range split 或 rewrite。
 - 已完成 Machine spill rewrite 基础：spilled vreg 会拿到独立 frame object，
   use 前插入 `pseudo.spill.load`，def 后插入 `pseudo.spill.store`，并返回
-  rewrite 后新建 vreg。下一步要把它接成 `allocate -> rewrite -> re-run`
-  主循环。
+  rewrite 后新建 vreg。GreedyRA driver 已经接成 `allocate -> rewrite ->
+  re-run` 主循环，rewrite 轮次、reload/store 数量进入 stats。
 - 后续不再继续强化旧 linear scan。完整 GreedyRA 的顺序是：
-  `LIR -> Machine lowering -> allocate/rewrite/reallocate -> frame finalization`。
+  `LIR -> Machine lowering -> frame finalization -> Machine emission/compression`。
 - C/RVC 进入新 allocator 的方式是 target cost hook：compact GPR 只作为
   次级 tie-breaker，不能压过 spill cost。实际 `c.*` 发射或 assembler
   compression 统计放在 RA 后 compression/emit 阶段。
