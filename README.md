@@ -149,8 +149,16 @@ GCC baseline comparison:
 
 Architecture reading path:
 
+- `docs/onboarding.md`: two-day newcomer path, commands, IR reading order,
+  hotspot workflow, and handoff checklist.
 - `docs/compiler-architecture.md`: current end-to-end architecture, data flow,
   key data structures, backend bottlenecks, and optimization entry points.
+- `docs/compiler-comparison.md`: detailed comparison with the three local
+  compilers under `~/compilers` and the GCC baseline.
+- `docs/optimization-principles.md`: optimization invariants, discrete-math
+  models, and BOOM v3 hardware implications.
+- `docs/maintainer-guide.md`: code ownership boundaries, pass-writing rules,
+  refactor rules, and validation matrix.
 - `docs/frontend-ast.md`
 - `docs/typed-hir.md`
 - `docs/cfg-mir.md`

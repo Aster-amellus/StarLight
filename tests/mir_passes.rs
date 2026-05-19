@@ -1,3 +1,5 @@
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use starlight_compiler::build_mir;
 use starlight_compiler::collection::Arena;
 use starlight_compiler::hir::{

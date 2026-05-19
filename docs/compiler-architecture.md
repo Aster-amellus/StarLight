@@ -2,6 +2,11 @@
 
 本文是 StarLight 的主架构文档。它面向第一次接手这个项目的人，目标是让读者知道每一层为什么存在、每个关键数据结构负责什么、当前代码为什么正确但慢，以及后续优化应该从哪里下手。
 
+如果你是第一次接手，请先读 `docs/onboarding.md`；如果你要设计优化，
+同时读 `docs/optimization-principles.md`；如果你要对照其他队伍的编译器，
+读 `docs/compiler-comparison.md`；如果你要动代码结构，读
+`docs/maintainer-guide.md`。
+
 当前默认编译路径是：
 
 ```text

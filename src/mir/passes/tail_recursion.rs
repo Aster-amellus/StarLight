@@ -336,13 +336,13 @@ fn rewrite_tail_call(
             "internal error: missing tail recursion block",
         ));
     };
-    for (temp, arg) in staged_args.iter().copied().zip(args.into_iter()) {
+    for (temp, arg) in staged_args.iter().copied().zip(args) {
         block.statements.push(Statement::Assign {
             place: Place::Local(temp),
             rvalue: Rvalue::Use(arg),
         });
     }
-    for (param, temp) in params.iter().copied().zip(staged_args.into_iter()) {
+    for (param, temp) in params.iter().copied().zip(staged_args) {
         block.statements.push(Statement::Assign {
             place: Place::Local(param),
             rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(temp)))),
@@ -390,13 +390,13 @@ fn rewrite_sibling_call(
             ty: ScalarType::I32,
         },
     });
-    for (temp, arg) in staged_args.iter().copied().zip(args.into_iter()) {
+    for (temp, arg) in staged_args.iter().copied().zip(args) {
         block.statements.push(Statement::Assign {
             place: Place::Local(temp),
             rvalue: Rvalue::Use(arg),
         });
     }
-    for (param, temp) in params.iter().copied().zip(staged_args.into_iter()) {
+    for (param, temp) in params.iter().copied().zip(staged_args) {
         block.statements.push(Statement::Assign {
             place: Place::Local(param),
             rvalue: Rvalue::Use(copy_local(temp)),

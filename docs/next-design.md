@@ -18,8 +18,15 @@ source
 
 ## 阅读入口
 
+- `docs/onboarding.md`：两天上手路径、常用命令、IR dump 阅读顺序和热点
+  定位流程。
 - `docs/compiler-architecture.md`：当前端到端架构、数据流、关键数据结构、
   后端瓶颈和优化插入点。
+- `docs/compiler-comparison.md`：StarLight、`~/compilers` 下三个本地编译器
+  和 GCC baseline 的详细对比。
+- `docs/optimization-principles.md`：每类优化的数学不变量、保守边界和
+  BOOM v3 硬件含义。
+- `docs/maintainer-guide.md`：新增 pass、拆模块、验证和文档同步规则。
 - `docs/frontend-ast.md`：解析器 AST 边界、纯语法职责和 AST 到 HIR 的
   降级契约。
 - `docs/typed-hir.md`：类型化 HIR 的语义职责、数据结构、构建器接口和
