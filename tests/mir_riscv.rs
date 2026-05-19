@@ -89,6 +89,26 @@ fn emits_minimal_main_from_lir() {
 }
 
 #[test]
+fn default_asm_does_not_emit_compressed_instructions() {
+    let asm = lir_asm(
+        r#"
+        int main() {
+            int a[8] = {1};
+            int i = getint() % 8;
+            if (i == 0) {
+                return a[0];
+            }
+            return a[i] + 1;
+        }
+        "#,
+    );
+    assert!(
+        !asm.lines().any(|line| line.trim_start().starts_with("c.")),
+        "{asm}"
+    );
+}
+
+#[test]
 fn emits_control_flow_from_lir() {
     let asm = lir_asm(
         r#"

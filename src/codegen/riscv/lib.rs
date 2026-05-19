@@ -9,8 +9,8 @@ use crate::lir::LirProgram;
 use self::asm::cleanup_asm_lines;
 use self::machine::{
     GreedyMachineAllocator, GreedyMachineAllocatorConfig, Rv64GcTarget,
-    apply_machine_register_assignments, compress_machine_inst, dump_machine_function,
-    emit_machine_function, lower_lir_function_to_machine, verify_machine_function,
+    apply_machine_register_assignments, dump_machine_function, emit_machine_function,
+    lower_lir_function_to_machine, verify_machine_function,
 };
 
 pub fn emit_program(
@@ -55,20 +55,11 @@ pub fn emit_program(
             )));
         }
         apply_machine_register_assignments(&mut machine, &allocation.assignments);
-        compress_machine_function(&mut machine);
         verify_machine_function(&machine)?;
         out.extend(emit_machine_function(&machine, &program.symbols)?);
     }
     emit_globals(program, &mut out)?;
     Ok(cleanup_asm_lines(out).join("\n") + "\n")
-}
-
-fn compress_machine_function(function: &mut machine::MachineFunction) {
-    for (_, block) in function.blocks.iter_mut() {
-        for inst in &mut block.insts {
-            compress_machine_inst(inst);
-        }
-    }
 }
 
 fn emit_globals(program: &LirProgram, out: &mut Vec<String>) -> Result<(), CompileError> {
