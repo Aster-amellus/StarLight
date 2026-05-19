@@ -29,9 +29,11 @@ use starlight_compiler::mir::passes::rem_eq_zero_to_bitand::RemEqZeroToBitAnd;
 use starlight_compiler::mir::passes::sccp_lite::SccpLite;
 use starlight_compiler::mir::passes::tail_recursion::TailRecursionElim;
 use starlight_compiler::mir::passes::update_store::ReuseUpdateStoreAddress;
+use starlight_compiler::mir::passes::zero_init_loop::LargeZeroInitLoop;
 use starlight_compiler::mir::{
-    BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirPass,
-    MirProgram, MirType, Operand, Place, Rvalue, Statement, Terminator, run_o1_passes,
+    BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction,
+    MirObjectType, MirPass, MirProgram, MirType, Operand, Place, Rvalue, Statement, Terminator,
+    run_o1_passes,
 };
 
 #[test]
@@ -4141,6 +4143,62 @@ fn defer_zero_init_moves_entry_zeroing_after_early_return_guard() {
 }
 
 #[test]
+fn large_zero_init_loop_lowers_large_zero_mem_to_counted_store_loop() {
+    let mut locals = Arena::new();
+    let arr = push_i32_array_local(&mut locals, "arr", 128);
+    let value = push_i32_local(&mut locals, "value");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![zero_init_i32(arr, 128), assign_i32(value, 7)],
+        terminator: Terminator::Return(Some(copy_local(value))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = LargeZeroInitLoop;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    let zero_ptr = local_named(function, "zero.ptr");
+    assert_eq!(function.blocks.len(), 4);
+    assert!(!function.blocks.iter().any(|(_, block)| {
+        block
+            .statements
+            .iter()
+            .any(|statement| matches!(statement, Statement::ZeroInit { .. }))
+    }));
+
+    assert_eq!(test_block(function, 0).statements.len(), 2);
+    assert_eq!(
+        test_block(function, 0).terminator,
+        Terminator::Goto(BasicBlockId::from_raw(1))
+    );
+    assert!(matches!(
+        test_block(function, 1).terminator,
+        Terminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        } if false_target == BasicBlockId::from_raw(3)
+            && true_target == BasicBlockId::from_raw(2)
+    ));
+    assert!(matches!(
+        test_block(function, 2).statements.first(),
+        Some(Statement::Store {
+            address,
+            value: Operand::Const(ConstValue::I32(0)),
+            ty: ScalarType::I32,
+        }) if *address == copy_local(zero_ptr)
+    ));
+    assert_eq!(
+        test_block(function, 3).statements,
+        vec![assign_i32(value, 7)]
+    );
+}
+
+#[test]
 fn licm_lite_hoists_loop_invariant_temp_to_preheader() {
     let mut locals = Arena::new();
     let n = push_i32_local(&mut locals, "n");
@@ -4861,6 +4919,18 @@ fn push_i32_local(locals: &mut Arena<LocalDecl>, name: &str) -> LocalId {
     })
 }
 
+fn push_i32_array_local(locals: &mut Arena<LocalDecl>, name: &str, elements: usize) -> LocalId {
+    locals.push(LocalDecl {
+        name: Some(name.to_string()),
+        ty: MirType::I32,
+        object: Some(MirObjectType {
+            element: ScalarType::I32,
+            dims: vec![elements],
+        }),
+        kind: LocalKind::Source,
+    })
+}
+
 fn push_f32_local(locals: &mut Arena<LocalDecl>, name: &str) -> LocalId {
     locals.push(LocalDecl {
         name: Some(name.to_string()),
@@ -5043,6 +5113,15 @@ fn test_block(function: &MirFunction, raw: u32) -> &BasicBlock {
         panic!("missing test block bb{raw}");
     };
     block
+}
+
+fn local_named(function: &MirFunction, name: &str) -> LocalId {
+    for (local, decl) in function.locals.iter() {
+        if decl.name.as_deref() == Some(name) {
+            return local;
+        }
+    }
+    panic!("missing local {name}");
 }
 
 fn symbol_table_with_main() -> (SymbolTable, SymbolId) {

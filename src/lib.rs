@@ -81,6 +81,7 @@ pub fn build_lir(source: &str, options: CompileOptions) -> Result<lir::LirProgra
     if options.optimize {
         mir::run_o1_passes(&mut mir_program)?;
     }
+    mir::lower_large_zero_inits(&mut mir_program)?;
     let mut lir_program = lir::lower_mir_to_lir(&mir_program)?;
     if options.optimize {
         let mut ssa_program = ssa::build_ssa(&mir_program)?;
@@ -112,6 +113,7 @@ pub fn build_lir_via_ssa(
     if options.optimize {
         mir::run_o1_passes(&mut program)?;
     }
+    mir::lower_large_zero_inits(&mut program)?;
     let mut ssa_program = ssa::build_ssa(&program)?;
     if options.optimize {
         ssa::optimize_ssa(&mut ssa_program);

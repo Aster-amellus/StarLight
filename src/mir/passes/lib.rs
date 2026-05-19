@@ -23,6 +23,7 @@ pub mod rem_eq_zero_to_bitand;
 pub mod sccp_lite;
 pub mod tail_recursion;
 pub mod update_store;
+pub mod zero_init_loop;
 
 use crate::error::CompileError;
 use crate::mir::MirProgram;
@@ -41,6 +42,8 @@ pub fn run_o1_passes(program: &mut MirProgram) -> Result<(), CompileError> {
 
     let mut simplify_cfg = cfg::SimplifyCfg;
     simplify_cfg.run(program)?;
+
+    lower_large_zero_inits(program)?;
 
     let mut const_fold = const_fold::ConstFold;
     const_fold.run(program)?;
@@ -165,6 +168,11 @@ pub fn run_o1_passes(program: &mut MirProgram) -> Result<(), CompileError> {
     simplify_cfg.run(program)?;
 
     Ok(())
+}
+
+pub fn lower_large_zero_inits(program: &mut MirProgram) -> Result<(), CompileError> {
+    let mut large_zero_init = zero_init_loop::LargeZeroInitLoop;
+    large_zero_init.run(program)
 }
 
 fn run_after_loop_transforms(program: &mut MirProgram) -> Result<(), CompileError> {
