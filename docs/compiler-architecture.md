@@ -664,6 +664,9 @@ RISC-V backend: target-specific peephole and ABI lowering
   消成 loop 的小自递归函数进入 caller，再交给 `FunctionDce` 删除无调用
   函数。该策略不放宽递归判定或内联预算；
 - `DeadTempElim`：删除无 use、无副作用的 temp 赋值；
+- `LargeZeroInitLoop`：在 LIR lowering 前把局部大块 `ZeroInit` 降成
+  pointer/count 形式的顺序清零循环，避免后端把大数组初始化展开成海量
+  store；小数组仍保留 `ZeroInit`，由后端直接展开；
 - `TailRecursionElim`：处理两类自递归。第一类是直接尾递归，把
   `call current_fn(args); return result` 改写为参数/局部赋值后回到函数
   入口循环头。第二类是受限的加法型 sibling 自递归：
@@ -690,12 +693,27 @@ RISC-V backend: target-specific peephole and ABI lowering
   重复 scalar load materialize 到 temp，降低 LSU 压力；它不跨 call 或
   may-alias write；
 - `RemEqZeroToBitAnd` / `AbsRem2ToBitAnd`：把已证明可用的 `% 2` 判定或
-  `abs(x) % 2` 类模式改成 bitand；
+  `abs(x) % 2` 类模式改成 bitand；当 non-negative facts 能证明左值非负时，
+  `% pow2` 也会改写成 bitand，`/ pow2` 改写成 shift。未知符号值仍保持
+  signed div/rem，避免破坏 SysY 的取整和取余语义；
 - `ReuseUpdateStoreAddress`：复用 update-store 形态中的地址计算，减少
   重复 `Index` 降级成本；
 - LIR cleanup / backend peephole：O1 LIR lowering 后会做块内 vreg copy
   propagation 和 dead vreg 赋值删除；最终汇编 cleanup 继续删除 `mv x, x`、
-  跳到下一条 label 的 `j`、显然冗余的 `addi x, x, 0`；
+  跳到下一条 label 的 `j`、显然冗余的 `addi x, x, 0`，并在地址寄存器
+  已死时把相邻 `addi addr, base, imm; load/store off(addr)` 折成单条
+  带偏移访存；当 `li/add/addi/load/la` 等单定义指令后紧跟 `mv`，且原
+  目标寄存器之后已死时，会把定义直接改到 `mv` 目标上；`li r, 0; sw r`
+  在 `r` 已死时改成 `sw zero`，减少 BOOMv3 前端和 rename 阶段的无用 uop；
+- machine block layout：后端发射汇编前会按 successor 贪心重排 basic
+  block，使无条件跳转目标优先成为下一条 label；如果 jump 目标已排过，
+  则尝试让条件分支目标成为 fallthrough，交给最终 asm cleanup 做 branch
+  inversion。这主要降低 BOOMv3 前端在 loop header、if ladder 和 call
+  continuation 上的无条件跳转压力；
+- machine frame emission：没有 call、frame object、outgoing stack arg 和
+  callee-saved 使用的 leaf function 不再建立栈帧；有 frame 但无 call 的
+  leaf function 不保存/恢复 `ra`。这让 `_or` 等 crypto helper 和
+  `if-combine` 的 leaf frame code 少掉固定 prologue/epilogue 指令；
 - backend lowering：数组 index 常见路径不再用 `sp` 临时保存 base，2 的幂
   stride 使用 shift；power-of-two signed div/rem 的大 mask 使用合法
   `li + and`，避免非法 `andi`；store-through-address 使用 scratch register

@@ -21,21 +21,30 @@ pub fn emit_machine_function(
     let mut out = Vec::new();
     let saved_regs = used_callee_saved_regs(function);
     let frame = layout_machine_frame(function, &saved_regs);
+    let has_calls = function_has_calls(function);
+    let needs_frame = has_calls
+        || !function.frame_objects.is_empty()
+        || !saved_regs.is_empty()
+        || function.max_outgoing_arg_bytes > 0;
     out.push(format!("\t.globl {}", function.name));
     out.push(format!("\t.type {}, @function", function.name));
     out.push(format!("{}:", function.name));
-    emit_adjust_sp(&mut out, -frame.frame_size);
-    emit_store_reg(&mut out, "ra", "sp", frame.frame_size - 8, "t6");
-    emit_store_reg(&mut out, "s0", "sp", frame.frame_size - 16, "t6");
-    emit_addi_or_li_add(&mut out, "s0", "sp", frame.frame_size, "t6");
-    for (reg, offset) in &frame.saved_int_offsets {
-        emit_store_reg(&mut out, reg.name(), "s0", *offset, "t6");
-    }
-    for (reg, offset) in &frame.saved_float_offsets {
-        emit_store_double(&mut out, reg.name(), "s0", *offset, "t6");
+    if needs_frame {
+        emit_adjust_sp(&mut out, -frame.frame_size);
+        if has_calls {
+            emit_store_reg(&mut out, "ra", "sp", frame.frame_size - 8, "t6");
+        }
+        emit_store_reg(&mut out, "s0", "sp", frame.frame_size - 16, "t6");
+        emit_addi_or_li_add(&mut out, "s0", "sp", frame.frame_size, "t6");
+        for (reg, offset) in &frame.saved_int_offsets {
+            emit_store_reg(&mut out, reg.name(), "s0", *offset, "t6");
+        }
+        for (reg, offset) in &frame.saved_float_offsets {
+            emit_store_double(&mut out, reg.name(), "s0", *offset, "t6");
+        }
     }
 
-    let block_ids = function.blocks.ids().collect::<Vec<_>>();
+    let block_ids = layout_machine_blocks(function);
     for block_id in block_ids {
         let Some(block) = function.blocks.get(block_id) else {
             return Err(CompileError::new("internal error: missing machine block"));
@@ -47,18 +56,122 @@ pub fn emit_machine_function(
     }
 
     out.push(format!(".L_{}_epilogue:", function.name));
-    for (reg, offset) in &frame.saved_float_offsets {
-        emit_load_double(&mut out, reg.name(), "s0", *offset, "t6");
+    if needs_frame {
+        for (reg, offset) in &frame.saved_float_offsets {
+            emit_load_double(&mut out, reg.name(), "s0", *offset, "t6");
+        }
+        for (reg, offset) in &frame.saved_int_offsets {
+            emit_load_reg(&mut out, reg.name(), "s0", *offset, "t6");
+        }
+        if has_calls {
+            emit_load_reg(&mut out, "ra", "s0", -8, "t6");
+        }
+        emit_load_reg(&mut out, "s0", "s0", -16, "t6");
+        emit_adjust_sp(&mut out, frame.frame_size);
     }
-    for (reg, offset) in &frame.saved_int_offsets {
-        emit_load_reg(&mut out, reg.name(), "s0", *offset, "t6");
-    }
-    emit_load_reg(&mut out, "ra", "s0", -8, "t6");
-    emit_load_reg(&mut out, "s0", "s0", -16, "t6");
-    emit_adjust_sp(&mut out, frame.frame_size);
     out.push("\tret".to_string());
     out.push(format!("\t.size {}, .-{}", function.name, function.name));
     Ok(out)
+}
+
+fn layout_machine_blocks(function: &MachineFunction) -> Vec<MachineBlockId> {
+    let mut out = Vec::with_capacity(function.blocks.len());
+    let mut seen = vec![false; function.blocks.len()];
+    let mut next = Some(function.entry);
+
+    while out.len() < function.blocks.len() {
+        let Some(start) = next
+            .filter(|block| block_is_unseen(*block, &seen))
+            .or_else(|| first_unseen_block(function, &seen))
+        else {
+            break;
+        };
+
+        let mut current = start;
+        loop {
+            let raw = current.raw() as usize;
+            if raw >= seen.len() || seen[raw] {
+                break;
+            }
+            seen[raw] = true;
+            out.push(current);
+
+            let Some(block) = function.blocks.get(current) else {
+                break;
+            };
+            let Some(fallthrough) = preferred_fallthrough_successor(block, &seen) else {
+                break;
+            };
+            current = fallthrough;
+        }
+        next = None;
+    }
+
+    out
+}
+
+fn first_unseen_block(function: &MachineFunction, seen: &[bool]) -> Option<MachineBlockId> {
+    function
+        .blocks
+        .ids()
+        .find(|block| block_is_unseen(*block, seen))
+}
+
+fn block_is_unseen(block: MachineBlockId, seen: &[bool]) -> bool {
+    seen.get(block.raw() as usize).is_some_and(|seen| !*seen)
+}
+
+fn preferred_fallthrough_successor(
+    block: &super::MachineBlock,
+    seen: &[bool],
+) -> Option<MachineBlockId> {
+    let jump = block
+        .insts
+        .last()
+        .and_then(unconditional_jump_target)
+        .filter(|target| block_is_unseen(*target, seen));
+    if jump.is_some() {
+        return jump;
+    }
+
+    block
+        .insts
+        .iter()
+        .rev()
+        .skip(1)
+        .find_map(conditional_branch_target)
+        .filter(|target| block_is_unseen(*target, seen))
+}
+
+fn unconditional_jump_target(inst: &MachineInst) -> Option<MachineBlockId> {
+    match inst.opcode {
+        MachineOpcode::Rv(RvOpcode::Jal) => match inst.operands.as_slice() {
+            [
+                MachineOperand::Reg(MachineReg::Phys(reg)),
+                MachineOperand::Block(target),
+            ] if *reg == ZERO => Some(*target),
+            _ => None,
+        },
+        MachineOpcode::Rv(RvOpcode::CJ) => match inst.operands.as_slice() {
+            [MachineOperand::Block(target)] => Some(*target),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn conditional_branch_target(inst: &MachineInst) -> Option<MachineBlockId> {
+    match inst.opcode {
+        MachineOpcode::Rv(opcode) if opcode.is_branch() => {
+            inst.operands.iter().find_map(|operand| {
+                let MachineOperand::Block(target) = operand else {
+                    return None;
+                };
+                Some(*target)
+            })
+        }
+        _ => None,
+    }
 }
 
 fn emit_inst(
@@ -314,6 +427,13 @@ fn used_callee_saved_regs(function: &MachineFunction) -> Vec<PhysReg> {
     regs
 }
 
+fn function_has_calls(function: &MachineFunction) -> bool {
+    function
+        .blocks
+        .iter()
+        .any(|(_, block)| block.insts.iter().any(MachineInst::is_call))
+}
+
 fn format_operand(operand: &MachineOperand) -> Result<String, CompileError> {
     match operand {
         MachineOperand::Reg(reg) => Ok(match reg {
@@ -498,4 +618,161 @@ pub fn hard_s0() -> MachineOperand {
 
 pub fn hard_ra() -> MachineOperand {
     MachineOperand::reg(MachineReg::phys(RA))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::hir::symbol::{SymbolId, SymbolTable};
+
+    use super::super::target::{A0, ZERO};
+    use super::*;
+
+    #[test]
+    fn leaf_function_without_frame_objects_omits_stack_frame() {
+        let mut function = MachineFunction::new(SymbolId::from_raw(0), "leaf");
+        let entry = function.entry;
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(A0)),
+                    MachineOperand::imm(3),
+                ],
+            ),
+        );
+        function.append_inst(
+            entry,
+            MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), vec![]),
+        );
+
+        let asm = emit_machine_function(&function, &SymbolTable::new())
+            .expect("emit leaf")
+            .join("\n");
+
+        assert!(!asm.contains("addi sp, sp"), "{asm}");
+        assert!(!asm.contains("sd ra"), "{asm}");
+        assert!(!asm.contains("sd s0"), "{asm}");
+        assert!(asm.contains("\tli a0, 3"), "{asm}");
+        assert!(asm.contains("\tret"), "{asm}");
+    }
+
+    #[test]
+    fn leaf_function_with_frame_omits_ra_save() {
+        let mut function = MachineFunction::new(SymbolId::from_raw(0), "frame_leaf");
+        function.add_frame_object(16, 16, Some("local".to_string()));
+
+        let asm = emit_machine_function(&function, &SymbolTable::new())
+            .expect("emit frame leaf")
+            .join("\n");
+
+        assert!(asm.contains("addi sp, sp"), "{asm}");
+        assert!(asm.contains("sd s0"), "{asm}");
+        assert!(!asm.contains("sd ra"), "{asm}");
+        assert!(!asm.contains("ld ra"), "{asm}");
+    }
+
+    #[test]
+    fn block_layout_prefers_unconditional_branch_successor() {
+        let mut function = MachineFunction::new(SymbolId::from_raw(0), "layout");
+        let entry = function.entry;
+        let false_block = function.append_block(Some("false".to_string()));
+        let true_block = function.append_block(Some("true".to_string()));
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Beq),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(A0)),
+                    MachineOperand::reg(MachineReg::phys(ZERO)),
+                    MachineOperand::block(false_block),
+                ],
+            ),
+        );
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Jal),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(ZERO)),
+                    MachineOperand::block(true_block),
+                ],
+            ),
+        );
+
+        let order = layout_machine_blocks(&function)
+            .into_iter()
+            .map(MachineBlockId::raw)
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            order,
+            vec![entry.raw(), true_block.raw(), false_block.raw()]
+        );
+    }
+
+    #[test]
+    fn block_layout_uses_conditional_target_when_jump_target_is_already_seen() {
+        let mut function = MachineFunction::new(SymbolId::from_raw(0), "layout");
+        let entry = function.entry;
+        let true_block = function.append_block(Some("true".to_string()));
+        let branch_block = function.append_block(Some("branch".to_string()));
+        let false_block = function.append_block(Some("false".to_string()));
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Jal),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(ZERO)),
+                    MachineOperand::block(true_block),
+                ],
+            ),
+        );
+        function.append_inst(
+            true_block,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Jal),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(ZERO)),
+                    MachineOperand::block(branch_block),
+                ],
+            ),
+        );
+        function.append_inst(
+            branch_block,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Beq),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(A0)),
+                    MachineOperand::reg(MachineReg::phys(ZERO)),
+                    MachineOperand::block(false_block),
+                ],
+            ),
+        );
+        function.append_inst(
+            branch_block,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Jal),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(ZERO)),
+                    MachineOperand::block(true_block),
+                ],
+            ),
+        );
+
+        let order = layout_machine_blocks(&function)
+            .into_iter()
+            .map(MachineBlockId::raw)
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            order,
+            vec![
+                entry.raw(),
+                true_block.raw(),
+                branch_block.raw(),
+                false_block.raw()
+            ]
+        );
+    }
 }

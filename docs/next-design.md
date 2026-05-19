@@ -321,11 +321,27 @@ latency。
 
 目标：降低 `if-combine2/3` 的 `li`、`mv`、`slt` 和空跳转链。
 
+- 已完成机器块布局：发射前按 successor 贪心排序，让 jump target 或可反转的
+  branch target 尽量成为下一条 label；现有 asm cleanup 因而能删掉更多
+  `jal zero`。
+- 已完成相邻地址折叠：当 `addi addr, base, imm` 后紧跟 load/store，且
+  `addr` 后续已死时，最终 asm cleanup 会折成 `load/store imm+off(base)`。
+- 已完成死目标寄存器的 def+move 合并：`addiw a0, i, 1; mv i, a0`
+  这类形态在 `a0` 后续已死时改成直接定义 `i`；`li r, 0; sw r, off(base)`
+  改成 `sw zero, off(base)`。本地热点静态汇编里 `crypto-1` 从约
+  `512 instr / 98 mv` 降到 `433 instr / 28 mv`，`matmul2` 从
+  `233 / 79 mv` 降到 `196 / 42 mv`。
+- 已完成 leaf frame 收敛：无 call 且无 frame 需求的函数不建栈帧；有 frame
+  但无 call 的 leaf 不保存 `ra`。
 - 扩展 LIR compare-branch fusion，使比较结果经过纯 copy/mv 链仍可直接融合。
 - 对 `branch (cmp x, const)` 生成直接分支序列；零比较继续走 `beqz/bnez`
   或 `bltz/bgez` 等短路径。
 - 在 MIR 层只做可证明等价的 CFG/branch canonicalization，不做数组批量赋值
   或语义更激进的 case 特化。
+- 本地 compiler 对比脚本放在忽略目录
+  `scripts/fpga-analysis/compare-compilers.sh`，输出默认写到
+  `temp_result/compiler-compare/<time>/static-summary.tsv`；该脚本只做静态
+  汇编对比，运行分数仍用 `scripts/docker-test.sh bench`。
 
 代表用例：
 

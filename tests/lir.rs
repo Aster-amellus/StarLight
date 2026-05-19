@@ -738,8 +738,8 @@ fn ssa_lir_profitability_rejects_loop_phi_copy_pressure() {
 }
 
 #[test]
-fn ssa_lir_profitability_uses_actual_lir_cost_before_phi_penalty() {
-    let direct = one_statement_lir(MirBinaryOp::Add);
+fn ssa_lir_profitability_accepts_clear_cost_win_after_phi_pressure() {
+    let direct = many_statement_lir(MirBinaryOp::Add, 64);
     let ssa = empty_lir();
     let estimate = SsaLirProfitability {
         block_count: 3,
@@ -969,6 +969,10 @@ fn empty_lir() -> LirFunction {
 }
 
 fn one_statement_lir(op: MirBinaryOp) -> LirFunction {
+    many_statement_lir(op, 1)
+}
+
+fn many_statement_lir(op: MirBinaryOp, count: usize) -> LirFunction {
     let mut vregs = Arena::new();
     let a = vregs.push(vreg("a"));
     let b = vregs.push(vreg("b"));
@@ -976,15 +980,17 @@ fn one_statement_lir(op: MirBinaryOp) -> LirFunction {
     let mut blocks = Arena::new();
     blocks.push(LirBlock {
         source: BasicBlockId::from_raw(0),
-        statements: vec![LirStatement::Assign {
-            place: LirPlace::VReg(out),
-            rvalue: LirRvalue::Binary {
-                op,
-                lhs: copy_vreg(a),
-                rhs: copy_vreg(b),
-                ty: ScalarType::I32,
-            },
-        }],
+        statements: (0..count)
+            .map(|_| LirStatement::Assign {
+                place: LirPlace::VReg(out),
+                rvalue: LirRvalue::Binary {
+                    op,
+                    lhs: copy_vreg(a),
+                    rhs: copy_vreg(b),
+                    ty: ScalarType::I32,
+                },
+            })
+            .collect(),
         terminator: LirTerminator::Return(Some(copy_vreg(out))),
     });
     one_block_program(vregs, blocks).functions.remove(0)

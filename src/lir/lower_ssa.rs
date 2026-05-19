@@ -73,13 +73,25 @@ impl SsaLirProfitability {
     ) -> bool {
         let direct_cost = estimate_lir_function_cost(direct);
         let ssa_cost = estimate_lir_function_cost(ssa);
-        if ssa_cost < direct_cost {
-            return true;
-        }
-        if self.loop_phi_copy_count > 16 || self.estimated_edge_copy_cost > 64 {
+        let pressure_penalty = self.boom_pressure_penalty();
+        if self.loop_phi_copy_count > 24 || self.estimated_edge_copy_cost > 96 {
             return false;
         }
-        self.should_lower_via_ssa() && ssa_cost <= direct_cost.saturating_add(2)
+        if ssa_cost.saturating_add(pressure_penalty) < direct_cost {
+            return true;
+        }
+        if self.loop_phi_copy_count > 12 || self.estimated_edge_copy_cost > 48 {
+            return false;
+        }
+        self.should_lower_via_ssa()
+            && ssa_cost.saturating_add(pressure_penalty) <= direct_cost.saturating_add(1)
+    }
+
+    fn boom_pressure_penalty(self) -> usize {
+        self.loop_phi_copy_count
+            .saturating_mul(3)
+            .saturating_add(self.estimated_edge_copy_cost / 2)
+            .saturating_add(self.phi_copy_count / 4)
     }
 }
 
@@ -94,27 +106,31 @@ pub fn estimate_lir_function_cost(function: &LirFunction) -> usize {
         .iter()
         .map(|(_, block)| terminator_cost(&block.terminator))
         .sum::<usize>();
-    statement_cost + terminator_cost + function.frame_objects.len() * 2 + function.vregs.len() / 8
+    statement_cost
+        + terminator_cost
+        + function.blocks.len() * 2
+        + function.frame_objects.len() * 6
+        + function.vregs.len() / 6
 }
 
 fn statement_cost(statement: &LirStatement) -> usize {
     match statement {
         LirStatement::Assign { place, rvalue } => 1 + place_cost(place) + rvalue_cost(rvalue),
         LirStatement::Store { address, value, .. } => {
-            1 + operand_cost(address) + operand_cost(value)
+            4 + operand_cost(address) + operand_cost(value)
         }
-        LirStatement::ZeroInit { elements, .. } => 2 + (*elements).min(16),
+        LirStatement::ZeroInit { elements, .. } => 4 + (*elements).min(16),
     }
 }
 
 fn terminator_cost(terminator: &LirTerminator) -> usize {
     match terminator {
-        LirTerminator::Goto(_) => 1,
-        LirTerminator::SwitchBool { discr, .. } => 1 + operand_cost(discr),
+        LirTerminator::Goto(_) => 2,
+        LirTerminator::SwitchBool { discr, .. } => 3 + operand_cost(discr),
         LirTerminator::Call {
             args, destination, ..
         } => {
-            2 + args.iter().map(operand_cost).sum::<usize>()
+            4 + args.iter().map(operand_cost).sum::<usize>()
                 + destination.as_ref().map(place_cost).unwrap_or(0)
         }
         LirTerminator::Return(Some(value)) => 1 + operand_cost(value),

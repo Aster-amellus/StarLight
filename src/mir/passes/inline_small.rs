@@ -11,7 +11,11 @@ pub struct InlineSmall;
 
 const MAX_INLINE_BLOCKS: usize = 64;
 const MAX_INLINE_STATEMENTS: usize = 640;
-const MAX_INLINE_ROUNDS: usize = 12;
+const MAX_INLINE_ROUNDS: usize = 8;
+const MAX_CALLER_BLOCKS_AFTER_INLINE: usize = 128;
+const MAX_CALLER_STATEMENTS_AFTER_INLINE: usize = 1600;
+const LARGE_CALLER_STATEMENTS: usize = 512;
+const MAX_LOOP_CALLEE_STATEMENTS_IN_LARGE_CALLER: usize = 160;
 
 impl MirPass for InlineSmall {
     fn name(&self) -> &'static str {
@@ -70,6 +74,9 @@ fn inline_function(
         let Some(callee_function) = candidates.get(&callee.raw()) else {
             continue;
         };
+        if !inline_call_is_profitable(function, callee_function) {
+            continue;
+        }
         inline_call(
             function,
             block_id,
@@ -81,6 +88,24 @@ fn inline_function(
         changed = true;
     }
     Ok(changed)
+}
+
+fn inline_call_is_profitable(caller: &MirFunction, callee: &MirFunction) -> bool {
+    let caller_statements = function_statement_count(caller);
+    let callee_statements = function_statement_count(callee);
+    if caller.blocks.len() + callee.blocks.len() > MAX_CALLER_BLOCKS_AFTER_INLINE {
+        return false;
+    }
+    if caller_statements + callee_statements > MAX_CALLER_STATEMENTS_AFTER_INLINE {
+        return false;
+    }
+    if caller_statements > LARGE_CALLER_STATEMENTS
+        && function_has_backedge(callee)
+        && callee_statements > MAX_LOOP_CALLEE_STATEMENTS_IN_LARGE_CALLER
+    {
+        return false;
+    }
+    true
 }
 
 fn inline_call(
@@ -192,6 +217,35 @@ fn is_inline_candidate(function: &MirFunction, call_graph: &BTreeMap<u32, Vec<u3
         }
     }
     true
+}
+
+fn function_statement_count(function: &MirFunction) -> usize {
+    function
+        .blocks
+        .iter()
+        .map(|(_, block)| block.statements.len())
+        .sum()
+}
+
+fn function_has_backedge(function: &MirFunction) -> bool {
+    function.blocks.iter().any(|(block_id, block)| {
+        terminator_successors(&block.terminator)
+            .into_iter()
+            .any(|successor| successor.raw() <= block_id.raw())
+    })
+}
+
+fn terminator_successors(terminator: &Terminator) -> Vec<BasicBlockId> {
+    match terminator {
+        Terminator::Goto(target) => vec![*target],
+        Terminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        } => vec![*false_target, *true_target],
+        Terminator::Call { target, .. } => vec![*target],
+        Terminator::Return(_) | Terminator::Unreachable => Vec::new(),
+    }
 }
 
 fn function_is_recursive(symbol: u32, call_graph: &BTreeMap<u32, Vec<u32>>) -> bool {

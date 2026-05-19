@@ -3735,6 +3735,72 @@ fn rem_eq_zero_to_bitand_rewrites_value_remainder_for_nonnegative_value() {
 }
 
 #[test]
+fn rem_eq_zero_to_bitand_rewrites_nonnegative_div_pow2_to_shift_across_blocks() {
+    let mut locals = Arena::new();
+    let input = push_i32_local(&mut locals, "input");
+    let div = push_temp_i32_local(&mut locals, "div");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(input, 32000)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(div),
+            rvalue: binary_i32(MirBinaryOp::Div, copy_local(input), const_i32(256)),
+        }],
+        terminator: Terminator::Return(Some(copy_local(div))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = RemEqZeroToBitAnd;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 1);
+    assert_eq!(
+        block.statements[0],
+        Statement::Assign {
+            place: Place::Local(div),
+            rvalue: binary_i32(MirBinaryOp::Shr, copy_local(input), const_i32(8)),
+        }
+    );
+}
+
+#[test]
+fn rem_eq_zero_to_bitand_keeps_div_pow2_for_unknown_value() {
+    let mut locals = Arena::new();
+    let input = push_param_i32_local(&mut locals, "input");
+    let div = push_temp_i32_local(&mut locals, "div");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(div),
+            rvalue: binary_i32(MirBinaryOp::Div, copy_local(input), const_i32(256)),
+        }],
+        terminator: Terminator::Return(Some(copy_local(div))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = RemEqZeroToBitAnd;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 0);
+    assert_eq!(
+        block.statements[0],
+        Statement::Assign {
+            place: Place::Local(div),
+            rvalue: binary_i32(MirBinaryOp::Div, copy_local(input), const_i32(256)),
+        }
+    );
+}
+
+#[test]
 fn rem_eq_zero_to_bitand_proves_nonnegative_callee_param_from_calls() {
     let mut symbols = SymbolTable::new();
     let main = symbols.alloc(function_symbol(

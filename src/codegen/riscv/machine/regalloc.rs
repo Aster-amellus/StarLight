@@ -265,7 +265,7 @@ impl GreedyMachineAllocator {
                 }
                 Some((
                     evicted.len(),
-                    self.register_rank(interval.class, reg, index),
+                    self.register_rank(interval, reg, index),
                     reg,
                     evicted,
                 ))
@@ -324,18 +324,28 @@ impl GreedyMachineAllocator {
             .enumerate()
             .filter(|(_, reg)| matrix.can_assign(interval, *reg))
             .collect::<Vec<_>>();
-        candidates.sort_by_key(|(index, reg)| self.register_rank(interval.class, *reg, *index));
+        candidates.sort_by_key(|(index, reg)| self.register_rank(interval, *reg, *index));
         candidates.first().map(|(_, reg)| *reg)
     }
 
-    fn register_rank(&self, class: RegClass, reg: PhysReg, target_order: usize) -> (u8, u8, usize) {
+    fn register_rank(
+        &self,
+        interval: &MachineLiveInterval,
+        reg: PhysReg,
+        target_order: usize,
+    ) -> (u8, u8, usize) {
+        let prefer_compact = self.config.prefer_compressed_regs
+            && interval.class == RegClass::Int
+            && interval_is_small_enough_for_compact_bias(interval);
         let compact_penalty = if self.config.prefer_compressed_regs
-            && class == RegClass::Int
+            && prefer_compact
             && self.target.is_compressed_allocatable_gpr(reg)
         {
             0
-        } else {
+        } else if prefer_compact {
             1
+        } else {
+            0
         };
         let caller_penalty = if super::is_callee_saved(reg) { 1 } else { 0 };
         (compact_penalty, caller_penalty, target_order)
@@ -399,6 +409,11 @@ fn interval_priority(interval: &MachineLiveInterval) -> AllocationPriority {
     }
 }
 
+fn interval_is_small_enough_for_compact_bias(interval: &MachineLiveInterval) -> bool {
+    let access_count = interval.uses.len().saturating_add(interval.defs.len()) as u32;
+    !interval.crosses_call && access_count <= 4 && interval_length(interval) <= 24
+}
+
 fn interval_length(interval: &MachineLiveInterval) -> u32 {
     let mut total = 0u32;
     for segment in &interval.segments {
@@ -415,7 +430,7 @@ fn interval_length(interval: &MachineLiveInterval) -> u32 {
 mod tests {
     use crate::hir::symbol::SymbolId;
 
-    use super::super::target::{A0, A1, A2, S1, T0};
+    use super::super::target::{A0, A1, A2, S1, T0, T1, T2};
     use super::super::{
         MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg, PseudoOpcode,
         RegClass, Rv64GcTarget, RvOpcode,
@@ -766,6 +781,60 @@ mod tests {
 
         assert_eq!(allocation.assignments.get(&value.raw()), Some(&T0));
         assert_ne!(allocation.assignments.get(&value.raw()), Some(&S1));
+    }
+
+    #[test]
+    fn compact_preference_does_not_override_hot_interval_order() {
+        let mut function = MachineFunction::new(SymbolId::from_raw(0), "hot");
+        let entry = function.entry;
+        let value = function.add_vreg(RegClass::Int, None, Some("value".to_string()));
+        let acc = function.add_vreg(RegClass::Int, None, Some("acc".to_string()));
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(value)),
+                    MachineOperand::imm(1),
+                ],
+            ),
+        );
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(acc)),
+                    MachineOperand::imm(0),
+                ],
+            ),
+        );
+        for _ in 0..8 {
+            function.append_inst(
+                entry,
+                MachineInst::new(
+                    MachineOpcode::Rv(RvOpcode::Addw),
+                    vec![
+                        MachineOperand::reg(MachineReg::virt(acc)),
+                        MachineOperand::reg(MachineReg::virt(acc)),
+                        MachineOperand::reg(MachineReg::virt(value)),
+                    ],
+                ),
+            );
+        }
+
+        let allocation = GreedyMachineAllocator::new(
+            Rv64GcTarget::default(),
+            GreedyMachineAllocatorConfig::default(),
+        )
+        .allocate(&function);
+
+        let assigned = allocation.assignments.get(&value.raw()).copied();
+        assert!(
+            matches!(assigned, Some(reg) if reg == T0 || reg == T1 || reg == T2),
+            "hot interval should stay in the target-order temporary bank"
+        );
+        assert_ne!(assigned, Some(A0));
     }
 
     #[test]

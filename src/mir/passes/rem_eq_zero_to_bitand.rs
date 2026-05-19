@@ -38,7 +38,7 @@ fn optimize_function(function: &mut MirFunction, facts: Option<&FunctionNonNegat
 
         rewrite_zero_divisibility_guard(block, &use_counts);
         if let Some(state) = in_state {
-            rewrite_nonnegative_remainders(block, state);
+            rewrite_nonnegative_pow2_arithmetic(block, state);
         }
     }
 }
@@ -87,30 +87,47 @@ fn rewrite_zero_divisibility_guard(block: &mut BasicBlock, use_counts: &HashMap<
     }
 }
 
-fn rewrite_nonnegative_remainders(block: &mut BasicBlock, mut state: Vec<bool>) {
+fn rewrite_nonnegative_pow2_arithmetic(block: &mut BasicBlock, mut state: Vec<bool>) {
     for statement in &mut block.statements {
-        if rem_lhs_is_nonnegative_pow2(statement, &state) {
-            rewrite_rem_statement_to_bitand(statement);
-        }
+        rewrite_nonnegative_pow2_statement(statement, &state);
         transfer_statement_nonnegative(statement, &mut state);
     }
 }
 
-fn rem_lhs_is_nonnegative_pow2(statement: &Statement, state: &[bool]) -> bool {
+fn rewrite_nonnegative_pow2_statement(statement: &mut Statement, state: &[bool]) {
     let Statement::Assign {
         rvalue:
             Rvalue::Binary {
-                op: MirBinaryOp::Rem,
+                op,
                 lhs,
-                rhs: Operand::Const(ConstValue::I32(divisor)),
+                rhs,
                 ty: ScalarType::I32,
             },
         ..
     } = statement
     else {
-        return false;
+        return;
     };
-    is_positive_pow2(*divisor) && operand_is_nonnegative(lhs, state)
+    if !operand_is_nonnegative(lhs, state) {
+        return;
+    }
+    let Operand::Const(ConstValue::I32(divisor)) = rhs else {
+        return;
+    };
+    if !is_positive_pow2(*divisor) {
+        return;
+    }
+    match op {
+        MirBinaryOp::Rem => {
+            *op = MirBinaryOp::BitAnd;
+            *rhs = Operand::Const(ConstValue::I32(*divisor - 1));
+        }
+        MirBinaryOp::Div => {
+            *op = MirBinaryOp::Shr;
+            *rhs = Operand::Const(ConstValue::I32(divisor.trailing_zeros() as i32));
+        }
+        _ => {}
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -798,14 +815,6 @@ fn match_rem_switch(stmt: &Statement, discr_local: LocalId) -> Option<i32> {
 
 fn rewrite_rem_to_bitand(block: &mut BasicBlock, idx: usize) {
     let Statement::Assign { rvalue, .. } = &mut block.statements[idx] else {
-        return;
-    };
-
-    rewrite_rem_rvalue_to_bitand(rvalue);
-}
-
-fn rewrite_rem_statement_to_bitand(statement: &mut Statement) {
-    let Statement::Assign { rvalue, .. } = statement else {
         return;
     };
 

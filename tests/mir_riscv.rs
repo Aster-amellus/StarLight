@@ -33,6 +33,14 @@ fn has_load_offset(asm: &str, offset: i32) -> bool {
     })
 }
 
+fn has_load_from_base(asm: &str, base: &str) -> bool {
+    asm.lines().any(|line| {
+        let line = line.trim();
+        (line.starts_with("lw ") || line.starts_with("c.lw "))
+            && line.ends_with(&format!("({base})"))
+    })
+}
+
 fn has_store_offset(asm: &str, offset: i32) -> bool {
     asm.lines().any(|line| {
         let line = line.trim();
@@ -141,7 +149,10 @@ fn emits_calls_and_arrays_from_lir() {
     );
     assert!(asm.contains("call putarray"));
     assert!(asm.contains("sw zero"));
-    assert!(has_load_offset(&asm, 4), "{asm}");
+    assert!(
+        has_load_offset(&asm, 4) || has_load_from_base(&asm, "s0"),
+        "{asm}"
+    );
 }
 
 #[test]
