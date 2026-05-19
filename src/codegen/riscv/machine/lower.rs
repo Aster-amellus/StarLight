@@ -1,0 +1,1988 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::codegen::riscv::asm::align_to;
+use crate::error::CompileError;
+use crate::hir::symbol::{FunctionSig, ParamSig, SymbolId, SymbolTable};
+use crate::hir::types::{ConstValue, ScalarType};
+use crate::lir::{
+    FrameObjectId, LirBlockId, LirFunction, LirOperand, LirPlace, LirRvalue, LirStatement,
+    LirTerminator,
+};
+use crate::mir::{LocalKind, MirBinaryOp, MirType, MirUnaryOp};
+
+use super::target::{
+    A0, A1, A2, A3, A4, A5, A6, A7, FA0, FA1, FA2, FA3, FA4, FA5, FA6, FA7, FT0, FT1, RA, T0, T1,
+    T2, T3, T4, T5, T6, ZERO,
+};
+use super::{
+    MachineBlockId, MachineFrameObjectId, MachineFunction, MachineInst, MachineOpcode,
+    MachineOperand, MachineReg, MachineVRegId, PhysReg, PseudoOpcode, RegClass, RvOpcode,
+};
+
+const INT_ARG_REGS: [PhysReg; 8] = [A0, A1, A2, A3, A4, A5, A6, A7];
+const FLOAT_ARG_REGS: [PhysReg; 8] = [FA0, FA1, FA2, FA3, FA4, FA5, FA6, FA7];
+const CALLER_CLOBBERED_INT: [PhysReg; 16] = [
+    RA, T0, T1, T2, T3, T4, T5, T6, A0, A1, A2, A3, A4, A5, A6, A7,
+];
+const CALLER_CLOBBERED_FLOAT: [PhysReg; 20] = [
+    FT0,
+    FT1,
+    FA0,
+    FA1,
+    FA2,
+    FA3,
+    FA4,
+    FA5,
+    FA6,
+    FA7,
+    super::target::FT2,
+    super::target::FT3,
+    super::target::FT4,
+    super::target::FT5,
+    super::target::FT6,
+    super::target::FT7,
+    super::target::FT8,
+    super::target::FT9,
+    super::target::FT10,
+    super::target::FT11,
+];
+
+#[derive(Debug, Clone, Copy)]
+enum ParamTarget {
+    VReg(MachineVRegId),
+    Frame(MachineFrameObjectId),
+}
+
+#[derive(Debug)]
+struct LowerContext<'a> {
+    symbols: &'a SymbolTable,
+    lir: &'a LirFunction,
+    machine: MachineFunction,
+    vregs: BTreeMap<u32, MachineVRegId>,
+    frames: BTreeMap<u32, MachineFrameObjectId>,
+    blocks: BTreeMap<u32, MachineBlockId>,
+    current_block: MachineBlockId,
+    temp_index: usize,
+}
+
+pub fn lower_lir_function_to_machine(
+    symbols: &SymbolTable,
+    function: &LirFunction,
+) -> Result<MachineFunction, CompileError> {
+    let name = symbols
+        .get(function.symbol)
+        .map(|symbol| symbol.name.clone())
+        .ok_or_else(|| CompileError::new("internal error: invalid function symbol"))?;
+    let mut cx = LowerContext::new(symbols, function, name)?;
+    cx.lower_params()?;
+    let vreg_uses = lir_vreg_use_counts(function);
+    let block_ids = function.blocks.ids().collect::<Vec<_>>();
+    for block_id in block_ids {
+        cx.current_block = cx.block(block_id)?;
+        let Some(block) = function.blocks.get(block_id) else {
+            return Err(CompileError::new("internal error: missing LIR block"));
+        };
+        if let LirTerminator::SwitchBool {
+            discr,
+            false_target,
+            true_target,
+        } = &block.terminator
+        {
+            if let Some(fused) = find_fused_compare_branch(discr, &block.statements, &vreg_uses) {
+                for (index, statement) in block.statements.iter().enumerate() {
+                    if fused.skip_statement_indices.contains(&index) {
+                        continue;
+                    }
+                    cx.lower_statement(statement)?;
+                }
+                cx.lower_compare_branch(
+                    fused.op,
+                    fused.lhs,
+                    fused.rhs,
+                    *false_target,
+                    *true_target,
+                )?;
+                continue;
+            }
+        }
+        for statement in &block.statements {
+            cx.lower_statement(statement)?;
+        }
+        cx.lower_terminator(&block.terminator)?;
+    }
+    Ok(cx.machine)
+}
+
+impl<'a> LowerContext<'a> {
+    fn new(
+        symbols: &'a SymbolTable,
+        lir: &'a LirFunction,
+        name: String,
+    ) -> Result<Self, CompileError> {
+        let mut machine = MachineFunction::new(lir.symbol, name);
+        let mut vregs = BTreeMap::new();
+        for (id, vreg) in lir.vregs.iter() {
+            if let Some(class) = reg_class_for_type(vreg.ty) {
+                let machine_id = machine.add_vreg(class, Some(vreg.ty), vreg.name.clone());
+                vregs.insert(id.raw(), machine_id);
+            }
+        }
+        let mut frames = BTreeMap::new();
+        for (id, object) in lir.frame_objects.iter() {
+            let frame = machine.add_frame_object(object.bytes, object.align, object.name.clone());
+            frames.insert(id.raw(), frame);
+        }
+        let mut blocks = BTreeMap::new();
+        for (id, _) in lir.blocks.iter() {
+            let block = machine.append_block(Some(format!("bb{}", id.raw())));
+            if let Some(machine_block) = machine.blocks.get_mut(block) {
+                machine_block.lir_source = Some(id);
+            }
+            blocks.insert(id.raw(), block);
+        }
+        let current_block = machine.entry;
+        Ok(Self {
+            symbols,
+            lir,
+            machine,
+            vregs,
+            frames,
+            blocks,
+            current_block,
+            temp_index: 0,
+        })
+    }
+
+    fn lower_params(&mut self) -> Result<(), CompileError> {
+        let params = self.param_targets();
+        let mut int_index = 0usize;
+        let mut float_index = 0usize;
+        let mut stack_index = 0usize;
+        for (index, param) in self.lir.sig.params.iter().enumerate() {
+            let target = params.get(index).copied().flatten();
+            match param_mir_type(param) {
+                MirType::F32 => {
+                    if float_index < FLOAT_ARG_REGS.len() {
+                        if let Some(target) = target {
+                            self.store_param(
+                                target,
+                                MachineReg::phys(FLOAT_ARG_REGS[float_index]),
+                            )?;
+                        }
+                    } else {
+                        let slot = self.stack_arg_frame(stack_index);
+                        stack_index += 1;
+                        if let Some(target) = target {
+                            let tmp = self.temp(RegClass::Float, Some(MirType::F32), "param_stack");
+                            self.inst(
+                                MachineOpcode::Rv(RvOpcode::Flw),
+                                vec![
+                                    reg(MachineReg::virt(tmp)),
+                                    reg(MachineReg::phys(super::target::S0)),
+                                    MachineOperand::imm(slot),
+                                ],
+                            );
+                            self.store_param(target, MachineReg::virt(tmp))?;
+                        }
+                    }
+                    float_index += 1;
+                }
+                MirType::I32 | MirType::Pointer { .. } => {
+                    if int_index < INT_ARG_REGS.len() {
+                        if let Some(target) = target {
+                            self.store_param(target, MachineReg::phys(INT_ARG_REGS[int_index]))?;
+                        }
+                    } else {
+                        let slot = self.stack_arg_frame(stack_index);
+                        stack_index += 1;
+                        if let Some(target) = target {
+                            let tmp = self.temp(
+                                RegClass::Int,
+                                Some(MirType::Pointer {
+                                    pointee: ScalarType::I32,
+                                }),
+                                "param_stack",
+                            );
+                            self.inst(
+                                MachineOpcode::Rv(RvOpcode::Ld),
+                                vec![
+                                    reg(MachineReg::virt(tmp)),
+                                    reg(MachineReg::phys(super::target::S0)),
+                                    MachineOperand::imm(slot),
+                                ],
+                            );
+                            self.store_param(target, MachineReg::virt(tmp))?;
+                        }
+                    }
+                    int_index += 1;
+                }
+                MirType::Void => {}
+            }
+        }
+        self.jump(self.lir.entry)?;
+        Ok(())
+    }
+
+    fn stack_arg_frame(&self, stack_index: usize) -> i64 {
+        (stack_index * 8) as i64
+    }
+
+    fn store_param(&mut self, target: ParamTarget, src: MachineReg) -> Result<(), CompileError> {
+        match target {
+            ParamTarget::VReg(dst) => {
+                self.inst(
+                    MachineOpcode::Pseudo(PseudoOpcode::Copy),
+                    vec![reg(MachineReg::virt(dst)), reg(src)],
+                );
+            }
+            ParamTarget::Frame(frame) => {
+                let ty = self
+                    .lir_frame_by_machine(frame)
+                    .map(|(_, object)| object.ty)
+                    .unwrap_or(MirType::I32);
+                self.store_to_frame(frame, src, ty);
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_statement(&mut self, statement: &LirStatement) -> Result<(), CompileError> {
+        match statement {
+            LirStatement::Assign { place, rvalue } => {
+                let ty = self.place_type(place)?;
+                if let Some(dst) = self.place_vreg(place) {
+                    let value = self.lower_rvalue(rvalue, ty)?;
+                    self.inst(
+                        MachineOpcode::Pseudo(PseudoOpcode::Copy),
+                        vec![reg(MachineReg::virt(dst)), reg(value)],
+                    );
+                    return Ok(());
+                }
+                let value = self.lower_rvalue(rvalue, ty)?;
+                self.store_place(place, value, ty)
+            }
+            LirStatement::Store { address, value, ty } => {
+                let addr = self.lower_operand(address, MirType::Pointer { pointee: *ty })?;
+                let val = self.lower_operand(value, scalar_mir_type(*ty))?;
+                self.store_addr(addr, val, scalar_mir_type(*ty));
+                Ok(())
+            }
+            LirStatement::ZeroInit {
+                place,
+                elements,
+                element,
+            } => {
+                let base = self.place_address(place)?;
+                let zero = self.zero_value(scalar_mir_type(*element));
+                for index in 0..*elements {
+                    self.store_addr_offset(
+                        base,
+                        zero,
+                        scalar_mir_type(*element),
+                        (index as i64) * 4,
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn lower_terminator(&mut self, terminator: &LirTerminator) -> Result<(), CompileError> {
+        match terminator {
+            LirTerminator::Goto(target) => {
+                self.jump(*target)?;
+            }
+            LirTerminator::SwitchBool {
+                discr,
+                false_target,
+                true_target,
+            } => {
+                let value = self.lower_operand(discr, MirType::I32)?;
+                self.inst(
+                    MachineOpcode::Rv(RvOpcode::Beq),
+                    vec![
+                        reg(value),
+                        reg(MachineReg::phys(ZERO)),
+                        MachineOperand::block(self.block(*false_target)?),
+                    ],
+                );
+                self.jump(*true_target)?;
+            }
+            LirTerminator::Call {
+                callee,
+                args,
+                destination,
+                target,
+            } => {
+                self.lower_call(*callee, args, destination.as_ref())?;
+                self.jump(*target)?;
+            }
+            LirTerminator::Return(Some(value)) => {
+                let ret_ty = MirType::from_hir(self.lir.sig.ret);
+                let reg_value = self.lower_operand(value, ret_ty)?;
+                let ret_reg = match ret_ty {
+                    MirType::F32 => FA0,
+                    MirType::I32 | MirType::Pointer { .. } => A0,
+                    MirType::Void => ZERO,
+                };
+                if ret_ty != MirType::Void {
+                    self.inst(
+                        MachineOpcode::Pseudo(PseudoOpcode::Copy),
+                        vec![reg(MachineReg::phys(ret_reg)), reg(reg_value)],
+                    );
+                }
+                self.inst(MachineOpcode::Pseudo(PseudoOpcode::Return), Vec::new());
+            }
+            LirTerminator::Return(None) => {
+                self.inst(MachineOpcode::Pseudo(PseudoOpcode::Return), Vec::new());
+            }
+            LirTerminator::Unreachable => {}
+        }
+        Ok(())
+    }
+
+    fn lower_compare_branch(
+        &mut self,
+        op: MirBinaryOp,
+        lhs: &LirOperand,
+        rhs: &LirOperand,
+        false_target: LirBlockId,
+        true_target: LirBlockId,
+    ) -> Result<(), CompileError> {
+        if const_i32(rhs) == Some(0) {
+            let lhs = self.lower_operand(lhs, MirType::I32)?;
+            self.emit_zero_compare_branch(op, lhs, false_target, true_target)?;
+            return Ok(());
+        }
+        if const_i32(lhs) == Some(0) {
+            let rhs = self.lower_operand(rhs, MirType::I32)?;
+            self.emit_zero_compare_branch(reverse_compare(op), rhs, false_target, true_target)?;
+            return Ok(());
+        }
+
+        let lhs = self.lower_operand(lhs, MirType::I32)?;
+        let rhs = self.lower_operand(rhs, MirType::I32)?;
+        let (opcode, lhs, rhs) = false_compare_branch(op, lhs, rhs);
+        self.inst(
+            MachineOpcode::Rv(opcode),
+            vec![
+                reg(lhs),
+                reg(rhs),
+                MachineOperand::block(self.block(false_target)?),
+            ],
+        );
+        self.jump(true_target)?;
+        Ok(())
+    }
+
+    fn emit_zero_compare_branch(
+        &mut self,
+        op: MirBinaryOp,
+        value: MachineReg,
+        false_target: LirBlockId,
+        true_target: LirBlockId,
+    ) -> Result<(), CompileError> {
+        let (opcode, lhs, rhs) = false_zero_compare_branch(op, value);
+        self.inst(
+            MachineOpcode::Rv(opcode),
+            vec![
+                reg(lhs),
+                reg(rhs),
+                MachineOperand::block(self.block(false_target)?),
+            ],
+        );
+        self.jump(true_target)?;
+        Ok(())
+    }
+
+    fn lower_call(
+        &mut self,
+        callee: SymbolId,
+        args: &[LirOperand],
+        destination: Option<&LirPlace>,
+    ) -> Result<(), CompileError> {
+        let sig = self
+            .symbols
+            .get(callee)
+            .and_then(|symbol| symbol.signature.as_ref())
+            .cloned()
+            .ok_or_else(|| CompileError::new("internal error: missing call signature"))?;
+        self.stage_call_args(args, &sig)?;
+        self.inst_with_implicits(
+            MachineOpcode::Pseudo(PseudoOpcode::Call),
+            vec![MachineOperand::Symbol(callee)],
+            caller_clobbered_uses_for_call(args, &sig),
+            caller_clobbered_defs_for_call(&sig),
+        );
+        if let Some(destination) = destination {
+            let ret_ty = MirType::from_hir(sig.ret);
+            let src = match ret_ty {
+                MirType::F32 => MachineReg::phys(FA0),
+                MirType::I32 | MirType::Pointer { .. } => MachineReg::phys(A0),
+                MirType::Void => return Ok(()),
+            };
+            if let Some(dst) = self.place_vreg(destination) {
+                self.inst(
+                    MachineOpcode::Pseudo(PseudoOpcode::Copy),
+                    vec![reg(MachineReg::virt(dst)), reg(src)],
+                );
+            } else {
+                self.store_place(destination, src, ret_ty)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_call_args(
+        &mut self,
+        args: &[LirOperand],
+        sig: &FunctionSig,
+    ) -> Result<(), CompileError> {
+        let arg_tys = args
+            .iter()
+            .enumerate()
+            .map(|(index, _)| {
+                sig.params
+                    .get(index)
+                    .map(param_mir_type)
+                    .unwrap_or(MirType::I32)
+            })
+            .collect::<Vec<_>>();
+        let call_area = align_to((stack_call_arg_count(&arg_tys) * 8) as i64, 16);
+        if call_area > self.machine.max_outgoing_arg_bytes {
+            self.machine.max_outgoing_arg_bytes = call_area;
+        }
+
+        let values = args
+            .iter()
+            .zip(arg_tys.iter().copied())
+            .map(|(arg, ty)| self.lower_operand(arg, ty).map(|value| (value, ty)))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut int_index = 0usize;
+        let mut float_index = 0usize;
+        let mut stack_index = 0usize;
+        for (value, ty) in values.iter().copied() {
+            match ty {
+                MirType::F32 => {
+                    if float_index >= FLOAT_ARG_REGS.len() {
+                        self.store_outgoing_stack_arg(value, ty, stack_index);
+                        stack_index += 1;
+                    }
+                    float_index += 1;
+                }
+                MirType::I32 | MirType::Pointer { .. } => {
+                    if int_index >= INT_ARG_REGS.len() {
+                        self.store_outgoing_stack_arg(value, ty, stack_index);
+                        stack_index += 1;
+                    }
+                    int_index += 1;
+                }
+                MirType::Void => {}
+            }
+        }
+
+        let mut copies = Vec::new();
+        let mut int_index = 0usize;
+        let mut float_index = 0usize;
+        for (value, ty) in values {
+            match ty {
+                MirType::F32 => {
+                    if float_index < FLOAT_ARG_REGS.len() {
+                        copies.push(reg(MachineReg::phys(FLOAT_ARG_REGS[float_index])));
+                        copies.push(reg(value));
+                    }
+                    float_index += 1;
+                }
+                MirType::I32 | MirType::Pointer { .. } => {
+                    if int_index < INT_ARG_REGS.len() {
+                        copies.push(reg(MachineReg::phys(INT_ARG_REGS[int_index])));
+                        copies.push(reg(value));
+                    }
+                    int_index += 1;
+                }
+                MirType::Void => {}
+            }
+        }
+        self.inst(MachineOpcode::Pseudo(PseudoOpcode::ParallelCopy), copies);
+        Ok(())
+    }
+
+    fn store_outgoing_stack_arg(&mut self, value: MachineReg, ty: MirType, stack_index: usize) {
+        let value = match ty {
+            MirType::F32 | MirType::Pointer { .. } => value,
+            MirType::I32 => self.sign_extend_i32_to_i64(value),
+            MirType::Void => return,
+        };
+        self.inst(
+            MachineOpcode::Rv(match ty {
+                MirType::F32 => RvOpcode::Fsw,
+                MirType::I32 | MirType::Pointer { .. } => RvOpcode::Sd,
+                MirType::Void => return,
+            }),
+            vec![
+                reg(value),
+                reg(MachineReg::phys(super::target::SP)),
+                MachineOperand::imm((stack_index * 8) as i64),
+            ],
+        );
+    }
+
+    fn sign_extend_i32_to_i64(&mut self, value: MachineReg) -> MachineReg {
+        let dst = self.temp(RegClass::Int, Some(MirType::I32), "sext_i32");
+        self.inst(
+            MachineOpcode::Rv(RvOpcode::Addiw),
+            vec![
+                reg(MachineReg::virt(dst)),
+                reg(value),
+                MachineOperand::imm(0),
+            ],
+        );
+        MachineReg::virt(dst)
+    }
+
+    fn lower_rvalue(
+        &mut self,
+        rvalue: &LirRvalue,
+        expected: MirType,
+    ) -> Result<MachineReg, CompileError> {
+        match rvalue {
+            LirRvalue::Use(operand) => self.lower_operand(operand, expected),
+            LirRvalue::Unary { op, arg, ty } => {
+                let arg = self.lower_operand(arg, scalar_mir_type(*ty))?;
+                let dst = self.temp(
+                    reg_class_for_scalar(*ty),
+                    Some(scalar_mir_type(*ty)),
+                    "unary",
+                );
+                match (op, ty) {
+                    (MirUnaryOp::Pos, _) => self.inst(
+                        MachineOpcode::Pseudo(PseudoOpcode::Copy),
+                        vec![reg(MachineReg::virt(dst)), reg(arg)],
+                    ),
+                    (MirUnaryOp::Neg, ScalarType::I32) => self.inst(
+                        MachineOpcode::Rv(RvOpcode::Subw),
+                        vec![
+                            reg(MachineReg::virt(dst)),
+                            reg(MachineReg::phys(ZERO)),
+                            reg(arg),
+                        ],
+                    ),
+                    (MirUnaryOp::Neg, ScalarType::F32) => self.inst(
+                        MachineOpcode::Rv(RvOpcode::FsgnjnS),
+                        vec![reg(MachineReg::virt(dst)), reg(arg), reg(arg)],
+                    ),
+                    (MirUnaryOp::Not, ScalarType::I32) => self.inst(
+                        MachineOpcode::Rv(RvOpcode::Sltiu),
+                        vec![reg(MachineReg::virt(dst)), reg(arg), MachineOperand::imm(1)],
+                    ),
+                    (MirUnaryOp::Not, ScalarType::F32) => {
+                        let zero = self.temp(RegClass::Float, Some(MirType::F32), "fzero");
+                        let eq = self.temp(RegClass::Int, Some(MirType::I32), "feqz");
+                        self.inst(
+                            MachineOpcode::Rv(RvOpcode::FcvtSW),
+                            vec![reg(MachineReg::virt(zero)), reg(MachineReg::phys(ZERO))],
+                        );
+                        self.inst(
+                            MachineOpcode::Rv(RvOpcode::FeqS),
+                            vec![
+                                reg(MachineReg::virt(eq)),
+                                reg(arg),
+                                reg(MachineReg::virt(zero)),
+                            ],
+                        );
+                        return Ok(MachineReg::virt(eq));
+                    }
+                }
+                Ok(MachineReg::virt(dst))
+            }
+            LirRvalue::Binary { op, lhs, rhs, ty } => self.lower_binary(*op, lhs, rhs, *ty),
+            LirRvalue::Cast { arg, from, to } => self.lower_cast(arg, *from, *to),
+            LirRvalue::AddressOf(place) => self.place_address(place),
+            LirRvalue::Load(place) => self.load_place(place, expected),
+        }
+    }
+
+    fn lower_binary(
+        &mut self,
+        op: MirBinaryOp,
+        lhs: &LirOperand,
+        rhs: &LirOperand,
+        ty: ScalarType,
+    ) -> Result<MachineReg, CompileError> {
+        let mir_ty = scalar_mir_type(ty);
+        if ty == ScalarType::I32 {
+            if let Some(value) = const_i32(rhs) {
+                if let Some(result) = self.lower_i32_const_rhs_binary(op, lhs, value)? {
+                    return Ok(result);
+                }
+            }
+            if matches!(
+                op,
+                MirBinaryOp::Add
+                    | MirBinaryOp::Mul
+                    | MirBinaryOp::BitAnd
+                    | MirBinaryOp::BitOr
+                    | MirBinaryOp::BitXor
+            ) {
+                if let Some(value) = const_i32(lhs) {
+                    if let Some(result) = self.lower_i32_const_rhs_binary(op, rhs, value)? {
+                        return Ok(result);
+                    }
+                }
+            }
+        }
+        let lhs = self.lower_operand(lhs, mir_ty)?;
+        let rhs = self.lower_operand(rhs, mir_ty)?;
+        let result_ty = if is_comparison_op(op) {
+            MirType::I32
+        } else {
+            mir_ty
+        };
+        let dst = self.temp(
+            reg_class_for_type(result_ty).unwrap_or_else(|| reg_class_for_scalar(ty)),
+            Some(result_ty),
+            "bin",
+        );
+        match (op, ty) {
+            (MirBinaryOp::Eq, ScalarType::I32) => {
+                let tmp = self.temp(RegClass::Int, Some(MirType::I32), "cmp");
+                self.inst(
+                    MachineOpcode::Rv(RvOpcode::Sub),
+                    vec![reg(MachineReg::virt(tmp)), reg(lhs), reg(rhs)],
+                );
+                self.inst(
+                    MachineOpcode::Rv(RvOpcode::Sltiu),
+                    vec![
+                        reg(MachineReg::virt(dst)),
+                        reg(MachineReg::virt(tmp)),
+                        MachineOperand::imm(1),
+                    ],
+                );
+            }
+            (MirBinaryOp::Ne, ScalarType::I32) => {
+                let tmp = self.temp(RegClass::Int, Some(MirType::I32), "cmp");
+                self.inst(
+                    MachineOpcode::Rv(RvOpcode::Sub),
+                    vec![reg(MachineReg::virt(tmp)), reg(lhs), reg(rhs)],
+                );
+                self.inst(
+                    MachineOpcode::Rv(RvOpcode::Sltu),
+                    vec![
+                        reg(MachineReg::virt(dst)),
+                        reg(MachineReg::phys(ZERO)),
+                        reg(MachineReg::virt(tmp)),
+                    ],
+                );
+            }
+            (MirBinaryOp::Lt, ScalarType::I32) => self.rv3(RvOpcode::Slt, dst, lhs, rhs),
+            (MirBinaryOp::Le, ScalarType::I32) => {
+                self.rv3(RvOpcode::Slt, dst, rhs, lhs);
+                self.inst(
+                    MachineOpcode::Rv(RvOpcode::Xori),
+                    vec![
+                        reg(MachineReg::virt(dst)),
+                        reg(MachineReg::virt(dst)),
+                        MachineOperand::imm(1),
+                    ],
+                );
+            }
+            (MirBinaryOp::Gt, ScalarType::I32) => self.rv3(RvOpcode::Slt, dst, rhs, lhs),
+            (MirBinaryOp::Ge, ScalarType::I32) => {
+                self.rv3(RvOpcode::Slt, dst, lhs, rhs);
+                self.inst(
+                    MachineOpcode::Rv(RvOpcode::Xori),
+                    vec![
+                        reg(MachineReg::virt(dst)),
+                        reg(MachineReg::virt(dst)),
+                        MachineOperand::imm(1),
+                    ],
+                );
+            }
+            (MirBinaryOp::Add, ScalarType::I32) => self.rv3(RvOpcode::Addw, dst, lhs, rhs),
+            (MirBinaryOp::Sub, ScalarType::I32) => self.rv3(RvOpcode::Subw, dst, lhs, rhs),
+            (MirBinaryOp::Mul, ScalarType::I32) => self.rv3(RvOpcode::Mulw, dst, lhs, rhs),
+            (MirBinaryOp::Div, ScalarType::I32) => self.rv3(RvOpcode::Divw, dst, lhs, rhs),
+            (MirBinaryOp::Rem, ScalarType::I32) => self.rv3(RvOpcode::Remw, dst, lhs, rhs),
+            (MirBinaryOp::BitAnd, ScalarType::I32) => self.rv3(RvOpcode::And, dst, lhs, rhs),
+            (MirBinaryOp::BitOr, ScalarType::I32) => self.rv3(RvOpcode::Or, dst, lhs, rhs),
+            (MirBinaryOp::BitXor, ScalarType::I32) => self.rv3(RvOpcode::Xor, dst, lhs, rhs),
+            (MirBinaryOp::Shl, ScalarType::I32) => self.rv3(RvOpcode::Sllw, dst, lhs, rhs),
+            (MirBinaryOp::Shr, ScalarType::I32) => self.rv3(RvOpcode::Sraw, dst, lhs, rhs),
+            (MirBinaryOp::Eq, ScalarType::F32) => self.rv3(RvOpcode::FeqS, dst, lhs, rhs),
+            (MirBinaryOp::Ne, ScalarType::F32) => {
+                self.rv3(RvOpcode::FeqS, dst, lhs, rhs);
+                self.inst(
+                    MachineOpcode::Rv(RvOpcode::Xori),
+                    vec![
+                        reg(MachineReg::virt(dst)),
+                        reg(MachineReg::virt(dst)),
+                        MachineOperand::imm(1),
+                    ],
+                );
+            }
+            (MirBinaryOp::Lt, ScalarType::F32) => self.rv3(RvOpcode::FltS, dst, lhs, rhs),
+            (MirBinaryOp::Le, ScalarType::F32) => self.rv3(RvOpcode::FleS, dst, lhs, rhs),
+            (MirBinaryOp::Gt, ScalarType::F32) => self.rv3(RvOpcode::FltS, dst, rhs, lhs),
+            (MirBinaryOp::Ge, ScalarType::F32) => self.rv3(RvOpcode::FleS, dst, rhs, lhs),
+            (MirBinaryOp::Add, ScalarType::F32) => self.rv3(RvOpcode::FaddS, dst, lhs, rhs),
+            (MirBinaryOp::Sub, ScalarType::F32) => self.rv3(RvOpcode::FsubS, dst, lhs, rhs),
+            (MirBinaryOp::Mul, ScalarType::F32) => self.rv3(RvOpcode::FmulS, dst, lhs, rhs),
+            (MirBinaryOp::Div, ScalarType::F32) => self.rv3(RvOpcode::FdivS, dst, lhs, rhs),
+            (MirBinaryOp::And | MirBinaryOp::Or, _) => {
+                return Err(CompileError::new(
+                    "internal error: short-circuit op should not reach machine lowering",
+                ));
+            }
+            (
+                MirBinaryOp::Rem
+                | MirBinaryOp::BitAnd
+                | MirBinaryOp::BitOr
+                | MirBinaryOp::BitXor
+                | MirBinaryOp::Shl
+                | MirBinaryOp::Shr,
+                ScalarType::F32,
+            ) => {
+                return Err(CompileError::new("internal error: invalid float binary op"));
+            }
+        }
+        Ok(MachineReg::virt(dst))
+    }
+
+    fn lower_i32_const_rhs_binary(
+        &mut self,
+        op: MirBinaryOp,
+        lhs: &LirOperand,
+        value: i32,
+    ) -> Result<Option<MachineReg>, CompileError> {
+        let lhs = self.lower_operand(lhs, MirType::I32)?;
+        let dst = self.temp(RegClass::Int, Some(MirType::I32), "bin_imm");
+        match op {
+            MirBinaryOp::Add if is_imm12(i64::from(value)) => {
+                self.inst(
+                    MachineOpcode::Rv(RvOpcode::Addiw),
+                    vec![
+                        reg(MachineReg::virt(dst)),
+                        reg(lhs),
+                        MachineOperand::imm(i64::from(value)),
+                    ],
+                );
+            }
+            MirBinaryOp::Sub if is_imm12(-i64::from(value)) => {
+                self.inst(
+                    MachineOpcode::Rv(RvOpcode::Addiw),
+                    vec![
+                        reg(MachineReg::virt(dst)),
+                        reg(lhs),
+                        MachineOperand::imm(-i64::from(value)),
+                    ],
+                );
+            }
+            MirBinaryOp::BitAnd if is_imm12(i64::from(value)) => {
+                self.inst(
+                    MachineOpcode::Rv(RvOpcode::Andi),
+                    vec![
+                        reg(MachineReg::virt(dst)),
+                        reg(lhs),
+                        MachineOperand::imm(i64::from(value)),
+                    ],
+                );
+            }
+            MirBinaryOp::BitOr if is_imm12(i64::from(value)) => {
+                self.inst(
+                    MachineOpcode::Rv(RvOpcode::Ori),
+                    vec![
+                        reg(MachineReg::virt(dst)),
+                        reg(lhs),
+                        MachineOperand::imm(i64::from(value)),
+                    ],
+                );
+            }
+            MirBinaryOp::BitXor if is_imm12(i64::from(value)) => {
+                self.inst(
+                    MachineOpcode::Rv(RvOpcode::Xori),
+                    vec![
+                        reg(MachineReg::virt(dst)),
+                        reg(lhs),
+                        MachineOperand::imm(i64::from(value)),
+                    ],
+                );
+            }
+            MirBinaryOp::BitAnd => {
+                self.rv_i32_const_reg_op(RvOpcode::And, dst, lhs, value);
+            }
+            MirBinaryOp::BitOr => {
+                self.rv_i32_const_reg_op(RvOpcode::Or, dst, lhs, value);
+            }
+            MirBinaryOp::BitXor => {
+                self.rv_i32_const_reg_op(RvOpcode::Xor, dst, lhs, value);
+            }
+            MirBinaryOp::Shl if (0..32).contains(&value) => {
+                self.inst(
+                    MachineOpcode::Rv(RvOpcode::Slliw),
+                    vec![
+                        reg(MachineReg::virt(dst)),
+                        reg(lhs),
+                        MachineOperand::imm(i64::from(value)),
+                    ],
+                );
+            }
+            MirBinaryOp::Shr if (0..32).contains(&value) => {
+                self.inst(
+                    MachineOpcode::Rv(RvOpcode::Sraiw),
+                    vec![
+                        reg(MachineReg::virt(dst)),
+                        reg(lhs),
+                        MachineOperand::imm(i64::from(value)),
+                    ],
+                );
+            }
+            MirBinaryOp::Mul if self.lower_i32_mul_const(lhs, dst, value) => {}
+            MirBinaryOp::Div if is_positive_power_of_two_i32(value) => {
+                self.lower_i32_div_pow2(lhs, dst, value);
+            }
+            MirBinaryOp::Rem if is_positive_power_of_two_i32(value) => {
+                self.lower_i32_rem_pow2(lhs, dst, value);
+            }
+            _ => return Ok(None),
+        }
+        Ok(Some(MachineReg::virt(dst)))
+    }
+
+    fn rv_i32_const_reg_op(
+        &mut self,
+        opcode: RvOpcode,
+        dst: MachineVRegId,
+        lhs: MachineReg,
+        value: i32,
+    ) {
+        let rhs = self.const_reg(ConstValue::I32(value), MirType::I32);
+        self.inst(
+            MachineOpcode::Rv(opcode),
+            vec![reg(MachineReg::virt(dst)), reg(lhs), reg(rhs)],
+        );
+    }
+
+    fn lower_i32_mul_const(&mut self, lhs: MachineReg, dst: MachineVRegId, value: i32) -> bool {
+        if value == 0 {
+            self.inst(
+                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                vec![reg(MachineReg::virt(dst)), MachineOperand::imm(0)],
+            );
+            return true;
+        }
+        if value == 1 {
+            self.inst(
+                MachineOpcode::Pseudo(PseudoOpcode::Copy),
+                vec![reg(MachineReg::virt(dst)), reg(lhs)],
+            );
+            return true;
+        }
+        if value == -1 {
+            self.inst(
+                MachineOpcode::Rv(RvOpcode::Subw),
+                vec![
+                    reg(MachineReg::virt(dst)),
+                    reg(MachineReg::phys(ZERO)),
+                    reg(lhs),
+                ],
+            );
+            return true;
+        }
+        if value <= 0 {
+            return false;
+        }
+        let value = value as u32;
+        if value.is_power_of_two() {
+            self.inst(
+                MachineOpcode::Rv(RvOpcode::Slliw),
+                vec![
+                    reg(MachineReg::virt(dst)),
+                    reg(lhs),
+                    MachineOperand::imm(i64::from(value.trailing_zeros())),
+                ],
+            );
+            return true;
+        }
+        if let Some(parts) = shift_add_parts(value, 3) {
+            let result = self.lower_shift_add(lhs, &parts);
+            self.inst(
+                MachineOpcode::Pseudo(PseudoOpcode::Copy),
+                vec![reg(MachineReg::virt(dst)), reg(result)],
+            );
+            return true;
+        }
+        if let Some((base_shift, subtract_parts)) = shift_sub_parts(value, 2) {
+            let base = self.shift_i32_left(lhs, base_shift);
+            let subtract = self.lower_shift_add(lhs, &subtract_parts);
+            self.inst(
+                MachineOpcode::Rv(RvOpcode::Subw),
+                vec![reg(MachineReg::virt(dst)), reg(base), reg(subtract)],
+            );
+            return true;
+        }
+        false
+    }
+
+    fn lower_shift_add(&mut self, value: MachineReg, shifts: &[u32]) -> MachineReg {
+        let mut iter = shifts.iter().copied();
+        let mut acc = self.shift_i32_left(value, iter.next().unwrap_or(0));
+        for shift in iter {
+            let rhs = self.shift_i32_left(value, shift);
+            let dst = self.temp(RegClass::Int, Some(MirType::I32), "mul_add");
+            self.inst(
+                MachineOpcode::Rv(RvOpcode::Addw),
+                vec![reg(MachineReg::virt(dst)), reg(acc), reg(rhs)],
+            );
+            acc = MachineReg::virt(dst);
+        }
+        acc
+    }
+
+    fn shift_i32_left(&mut self, value: MachineReg, shift: u32) -> MachineReg {
+        if shift == 0 {
+            return value;
+        }
+        let dst = self.temp(RegClass::Int, Some(MirType::I32), "mul_shift");
+        self.inst(
+            MachineOpcode::Rv(RvOpcode::Slliw),
+            vec![
+                reg(MachineReg::virt(dst)),
+                reg(value),
+                MachineOperand::imm(i64::from(shift)),
+            ],
+        );
+        MachineReg::virt(dst)
+    }
+
+    fn lower_i32_div_pow2(&mut self, lhs: MachineReg, dst: MachineVRegId, divisor: i32) {
+        if divisor == 1 {
+            self.inst(
+                MachineOpcode::Pseudo(PseudoOpcode::Copy),
+                vec![reg(MachineReg::virt(dst)), reg(lhs)],
+            );
+            return;
+        }
+        let shift = divisor.trailing_zeros();
+        let adjusted = self.signed_div_pow2_adjusted(lhs, divisor);
+        self.inst(
+            MachineOpcode::Rv(RvOpcode::Sraiw),
+            vec![
+                reg(MachineReg::virt(dst)),
+                reg(adjusted),
+                MachineOperand::imm(i64::from(shift)),
+            ],
+        );
+    }
+
+    fn lower_i32_rem_pow2(&mut self, lhs: MachineReg, dst: MachineVRegId, divisor: i32) {
+        if divisor == 1 {
+            self.inst(
+                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                vec![reg(MachineReg::virt(dst)), MachineOperand::imm(0)],
+            );
+            return;
+        }
+        let shift = divisor.trailing_zeros();
+        let adjusted = self.signed_div_pow2_adjusted(lhs, divisor);
+        let quotient_scaled = self.temp(RegClass::Int, Some(MirType::I32), "rem_scaled");
+        self.inst(
+            MachineOpcode::Rv(RvOpcode::Sraiw),
+            vec![
+                reg(MachineReg::virt(quotient_scaled)),
+                reg(adjusted),
+                MachineOperand::imm(i64::from(shift)),
+            ],
+        );
+        self.inst(
+            MachineOpcode::Rv(RvOpcode::Slliw),
+            vec![
+                reg(MachineReg::virt(quotient_scaled)),
+                reg(MachineReg::virt(quotient_scaled)),
+                MachineOperand::imm(i64::from(shift)),
+            ],
+        );
+        self.inst(
+            MachineOpcode::Rv(RvOpcode::Subw),
+            vec![
+                reg(MachineReg::virt(dst)),
+                reg(lhs),
+                reg(MachineReg::virt(quotient_scaled)),
+            ],
+        );
+    }
+
+    fn signed_div_pow2_adjusted(&mut self, lhs: MachineReg, divisor: i32) -> MachineReg {
+        let mask = divisor - 1;
+        let sign = self.temp(RegClass::Int, Some(MirType::I32), "div_sign");
+        let bias = self.temp(RegClass::Int, Some(MirType::I32), "div_bias");
+        let adjusted = self.temp(RegClass::Int, Some(MirType::I32), "div_adjusted");
+        self.inst(
+            MachineOpcode::Rv(RvOpcode::Sraiw),
+            vec![
+                reg(MachineReg::virt(sign)),
+                reg(lhs),
+                MachineOperand::imm(31),
+            ],
+        );
+        if is_imm12(i64::from(mask)) {
+            self.inst(
+                MachineOpcode::Rv(RvOpcode::Andi),
+                vec![
+                    reg(MachineReg::virt(bias)),
+                    reg(MachineReg::virt(sign)),
+                    MachineOperand::imm(i64::from(mask)),
+                ],
+            );
+        } else {
+            let mask_reg = self.const_reg(ConstValue::I32(mask), MirType::I32);
+            self.inst(
+                MachineOpcode::Rv(RvOpcode::And),
+                vec![
+                    reg(MachineReg::virt(bias)),
+                    reg(MachineReg::virt(sign)),
+                    reg(mask_reg),
+                ],
+            );
+        }
+        self.inst(
+            MachineOpcode::Rv(RvOpcode::Addw),
+            vec![
+                reg(MachineReg::virt(adjusted)),
+                reg(lhs),
+                reg(MachineReg::virt(bias)),
+            ],
+        );
+        MachineReg::virt(adjusted)
+    }
+
+    fn lower_cast(
+        &mut self,
+        arg: &LirOperand,
+        from: ScalarType,
+        to: ScalarType,
+    ) -> Result<MachineReg, CompileError> {
+        let value = self.lower_operand(arg, scalar_mir_type(from))?;
+        if from == to {
+            return Ok(value);
+        }
+        let dst = self.temp(reg_class_for_scalar(to), Some(scalar_mir_type(to)), "cast");
+        match (from, to) {
+            (ScalarType::I32, ScalarType::F32) => self.inst(
+                MachineOpcode::Rv(RvOpcode::FcvtSW),
+                vec![reg(MachineReg::virt(dst)), reg(value)],
+            ),
+            (ScalarType::F32, ScalarType::I32) => self.inst(
+                MachineOpcode::Rv(RvOpcode::FcvtWS),
+                vec![reg(MachineReg::virt(dst)), reg(value)],
+            ),
+            _ => {}
+        }
+        Ok(MachineReg::virt(dst))
+    }
+
+    fn lower_operand(
+        &mut self,
+        operand: &LirOperand,
+        expected: MirType,
+    ) -> Result<MachineReg, CompileError> {
+        match operand {
+            LirOperand::Const(value) => Ok(self.const_reg(*value, expected)),
+            LirOperand::Copy(place) | LirOperand::Move(place) => self.place_value(place, expected),
+        }
+    }
+
+    fn const_reg(&mut self, value: ConstValue, expected: MirType) -> MachineReg {
+        match expected {
+            MirType::F32 => {
+                let bits = match value {
+                    ConstValue::F32(bits) => bits as i32,
+                    ConstValue::I32(value) => value,
+                };
+                let int_tmp = self.temp(RegClass::Int, Some(MirType::I32), "fconst_bits");
+                let dst = self.temp(RegClass::Float, Some(MirType::F32), "fconst");
+                self.inst(
+                    MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                    vec![
+                        reg(MachineReg::virt(int_tmp)),
+                        MachineOperand::imm(i64::from(bits)),
+                    ],
+                );
+                match value {
+                    ConstValue::F32(_) => self.inst(
+                        MachineOpcode::Rv(RvOpcode::FmvWX),
+                        vec![reg(MachineReg::virt(dst)), reg(MachineReg::virt(int_tmp))],
+                    ),
+                    ConstValue::I32(_) => self.inst(
+                        MachineOpcode::Rv(RvOpcode::FcvtSW),
+                        vec![reg(MachineReg::virt(dst)), reg(MachineReg::virt(int_tmp))],
+                    ),
+                }
+                MachineReg::virt(dst)
+            }
+            MirType::I32 | MirType::Pointer { .. } => {
+                let dst = self.temp(RegClass::Int, Some(expected), "const");
+                self.inst(
+                    MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                    vec![
+                        reg(MachineReg::virt(dst)),
+                        MachineOperand::imm(i64::from(value.to_i32())),
+                    ],
+                );
+                MachineReg::virt(dst)
+            }
+            MirType::Void => MachineReg::phys(ZERO),
+        }
+    }
+
+    fn zero_value(&mut self, ty: MirType) -> MachineReg {
+        match ty {
+            MirType::F32 => {
+                let dst = self.temp(RegClass::Float, Some(MirType::F32), "fzero");
+                self.inst(
+                    MachineOpcode::Rv(RvOpcode::FmvWX),
+                    vec![reg(MachineReg::virt(dst)), reg(MachineReg::phys(ZERO))],
+                );
+                MachineReg::virt(dst)
+            }
+            MirType::I32 | MirType::Pointer { .. } => MachineReg::phys(ZERO),
+            MirType::Void => MachineReg::phys(ZERO),
+        }
+    }
+
+    fn place_value(
+        &mut self,
+        place: &LirPlace,
+        expected: MirType,
+    ) -> Result<MachineReg, CompileError> {
+        if let Some(vreg) = self.place_vreg(place) {
+            return Ok(MachineReg::virt(vreg));
+        }
+        if matches!(expected, MirType::Pointer { .. }) && self.place_is_object(place) {
+            return self.place_address(place);
+        }
+        self.load_place(place, expected)
+    }
+
+    fn load_place(
+        &mut self,
+        place: &LirPlace,
+        expected: MirType,
+    ) -> Result<MachineReg, CompileError> {
+        if let Some((base, offset)) = self.const_index_base_offset(place)? {
+            return Ok(self.load_addr_offset(base, expected, offset));
+        }
+        let addr = self.place_address(place)?;
+        Ok(self.load_addr(addr, expected))
+    }
+
+    fn store_place(
+        &mut self,
+        place: &LirPlace,
+        value: MachineReg,
+        ty: MirType,
+    ) -> Result<(), CompileError> {
+        if let Some(vreg) = self.place_vreg(place) {
+            self.inst(
+                MachineOpcode::Pseudo(PseudoOpcode::Copy),
+                vec![reg(MachineReg::virt(vreg)), reg(value)],
+            );
+            return Ok(());
+        }
+        if let LirPlace::FrameObject(frame) = place {
+            if self
+                .lir
+                .frame_objects
+                .get(*frame)
+                .is_some_and(|object| object.object.is_none())
+            {
+                self.store_to_frame(self.frame(*frame)?, value, ty);
+                return Ok(());
+            }
+        }
+        if let Some((base, offset)) = self.const_index_base_offset(place)? {
+            self.store_addr_offset(base, value, ty, offset);
+            return Ok(());
+        }
+        let addr = self.place_address(place)?;
+        self.store_addr(addr, value, ty);
+        Ok(())
+    }
+
+    fn const_index_base_offset(
+        &mut self,
+        place: &LirPlace,
+    ) -> Result<Option<(MachineReg, i64)>, CompileError> {
+        let LirPlace::Index {
+            base,
+            index: LirOperand::Const(ConstValue::I32(index)),
+            stride,
+            ..
+        } = place
+        else {
+            return Ok(None);
+        };
+        let offset = i64::from(*index) * (*stride as i64) * 4;
+        if !is_imm12(offset) {
+            return Ok(None);
+        }
+        Ok(Some((self.place_address(base)?, offset)))
+    }
+
+    fn place_address(&mut self, place: &LirPlace) -> Result<MachineReg, CompileError> {
+        match place {
+            LirPlace::VReg(_) => Err(CompileError::new(
+                "internal error: vreg unexpectedly needs an address",
+            )),
+            LirPlace::FrameObject(frame) => {
+                let dst = self.temp(
+                    RegClass::Int,
+                    Some(MirType::Pointer {
+                        pointee: ScalarType::I32,
+                    }),
+                    "frameaddr",
+                );
+                self.inst(
+                    MachineOpcode::Pseudo(PseudoOpcode::FrameAddress),
+                    vec![
+                        reg(MachineReg::virt(dst)),
+                        MachineOperand::FrameIndex(self.frame(*frame)?),
+                    ],
+                );
+                Ok(MachineReg::virt(dst))
+            }
+            LirPlace::Global(symbol) => {
+                let dst = self.temp(
+                    RegClass::Int,
+                    Some(MirType::Pointer {
+                        pointee: ScalarType::I32,
+                    }),
+                    "globaladdr",
+                );
+                self.inst(
+                    MachineOpcode::Pseudo(PseudoOpcode::LoadAddress),
+                    vec![reg(MachineReg::virt(dst)), MachineOperand::Symbol(*symbol)],
+                );
+                Ok(MachineReg::virt(dst))
+            }
+            LirPlace::Deref(address) => self.lower_operand(
+                address,
+                MirType::Pointer {
+                    pointee: ScalarType::I32,
+                },
+            ),
+            LirPlace::Index {
+                base,
+                index,
+                stride,
+                ..
+            } => {
+                if let LirOperand::Const(ConstValue::I32(index)) = index {
+                    let offset = i64::from(*index) * (*stride as i64) * 4;
+                    if is_imm12(offset) {
+                        let base = self.place_address(base)?;
+                        if offset == 0 {
+                            return Ok(base);
+                        }
+                        let dst = self.temp(
+                            RegClass::Int,
+                            Some(MirType::Pointer {
+                                pointee: ScalarType::I32,
+                            }),
+                            "idxaddr",
+                        );
+                        self.inst(
+                            MachineOpcode::Rv(RvOpcode::Addi),
+                            vec![
+                                reg(MachineReg::virt(dst)),
+                                reg(base),
+                                MachineOperand::imm(offset),
+                            ],
+                        );
+                        return Ok(MachineReg::virt(dst));
+                    }
+                }
+                let base = self.place_address(base)?;
+                let index = self.lower_operand(index, MirType::I32)?;
+                let scaled = self.temp(RegClass::Int, Some(MirType::I32), "idxscale");
+                let scale = (*stride as i64) * 4;
+                if scale > 0 && (scale & (scale - 1)) == 0 {
+                    self.inst(
+                        MachineOpcode::Rv(RvOpcode::Slli),
+                        vec![
+                            reg(MachineReg::virt(scaled)),
+                            reg(index),
+                            MachineOperand::imm(i64::from(scale.trailing_zeros())),
+                        ],
+                    );
+                } else {
+                    let lowered = i32::try_from(scale)
+                        .ok()
+                        .is_some_and(|scale| self.lower_i32_mul_const(index, scaled, scale));
+                    if !lowered {
+                        let scale_reg = self.const_reg(ConstValue::I32(scale as i32), MirType::I32);
+                        self.inst(
+                            MachineOpcode::Rv(RvOpcode::Mulw),
+                            vec![reg(MachineReg::virt(scaled)), reg(index), reg(scale_reg)],
+                        );
+                    }
+                }
+                let dst = self.temp(
+                    RegClass::Int,
+                    Some(MirType::Pointer {
+                        pointee: ScalarType::I32,
+                    }),
+                    "idxaddr",
+                );
+                self.inst(
+                    MachineOpcode::Rv(RvOpcode::Add),
+                    vec![
+                        reg(MachineReg::virt(dst)),
+                        reg(base),
+                        reg(MachineReg::virt(scaled)),
+                    ],
+                );
+                Ok(MachineReg::virt(dst))
+            }
+        }
+    }
+
+    fn load_addr(&mut self, addr: MachineReg, ty: MirType) -> MachineReg {
+        self.load_addr_offset(addr, ty, 0)
+    }
+
+    fn load_addr_offset(&mut self, addr: MachineReg, ty: MirType, offset: i64) -> MachineReg {
+        let class = reg_class_for_type(ty).unwrap_or(RegClass::Int);
+        let dst = self.temp(class, Some(ty), "load");
+        let opcode = match ty {
+            MirType::I32 => RvOpcode::Lw,
+            MirType::Pointer { .. } => RvOpcode::Ld,
+            MirType::F32 => RvOpcode::Flw,
+            MirType::Void => return MachineReg::phys(ZERO),
+        };
+        self.inst(
+            MachineOpcode::Rv(opcode),
+            vec![
+                reg(MachineReg::virt(dst)),
+                reg(addr),
+                MachineOperand::imm(offset),
+            ],
+        );
+        MachineReg::virt(dst)
+    }
+
+    fn store_addr(&mut self, addr: MachineReg, value: MachineReg, ty: MirType) {
+        self.store_addr_offset(addr, value, ty, 0);
+    }
+
+    fn store_addr_offset(&mut self, addr: MachineReg, value: MachineReg, ty: MirType, offset: i64) {
+        let opcode = match ty {
+            MirType::I32 => RvOpcode::Sw,
+            MirType::Pointer { .. } => RvOpcode::Sd,
+            MirType::F32 => RvOpcode::Fsw,
+            MirType::Void => return,
+        };
+        self.inst(
+            MachineOpcode::Rv(opcode),
+            vec![reg(value), reg(addr), MachineOperand::imm(offset)],
+        );
+    }
+
+    fn store_to_frame(&mut self, frame: MachineFrameObjectId, value: MachineReg, ty: MirType) {
+        let addr = self.temp(
+            RegClass::Int,
+            Some(MirType::Pointer {
+                pointee: ScalarType::I32,
+            }),
+            "frameaddr",
+        );
+        self.inst(
+            MachineOpcode::Pseudo(PseudoOpcode::FrameAddress),
+            vec![
+                reg(MachineReg::virt(addr)),
+                MachineOperand::FrameIndex(frame),
+            ],
+        );
+        self.store_addr(MachineReg::virt(addr), value, ty);
+    }
+
+    fn jump(&mut self, target: LirBlockId) -> Result<(), CompileError> {
+        self.inst(
+            MachineOpcode::Rv(RvOpcode::Jal),
+            vec![
+                reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(self.block(target)?),
+            ],
+        );
+        Ok(())
+    }
+
+    fn rv3(&mut self, opcode: RvOpcode, dst: MachineVRegId, lhs: MachineReg, rhs: MachineReg) {
+        self.inst(
+            MachineOpcode::Rv(opcode),
+            vec![reg(MachineReg::virt(dst)), reg(lhs), reg(rhs)],
+        );
+    }
+
+    fn inst(&mut self, opcode: MachineOpcode, operands: Vec<MachineOperand>) {
+        self.machine
+            .append_inst(self.current_block, MachineInst::new(opcode, operands));
+    }
+
+    fn inst_with_implicits(
+        &mut self,
+        opcode: MachineOpcode,
+        operands: Vec<MachineOperand>,
+        implicit_uses: Vec<PhysReg>,
+        implicit_defs: Vec<PhysReg>,
+    ) {
+        self.machine.append_inst(
+            self.current_block,
+            MachineInst::new(opcode, operands).with_implicits(implicit_uses, implicit_defs),
+        );
+    }
+
+    fn temp(&mut self, class: RegClass, ty: Option<MirType>, prefix: &str) -> MachineVRegId {
+        let index = self.temp_index;
+        self.temp_index += 1;
+        self.machine
+            .add_vreg(class, ty, Some(format!("{prefix}.{index}")))
+    }
+
+    fn place_vreg(&self, place: &LirPlace) -> Option<MachineVRegId> {
+        let LirPlace::VReg(vreg) = place else {
+            return None;
+        };
+        self.vregs.get(&vreg.raw()).copied()
+    }
+
+    fn frame(&self, frame: FrameObjectId) -> Result<MachineFrameObjectId, CompileError> {
+        self.frames
+            .get(&frame.raw())
+            .copied()
+            .ok_or_else(|| CompileError::new("internal error: missing machine frame object"))
+    }
+
+    fn block(&self, block: LirBlockId) -> Result<MachineBlockId, CompileError> {
+        self.blocks
+            .get(&block.raw())
+            .copied()
+            .ok_or_else(|| CompileError::new("internal error: missing machine block"))
+    }
+
+    fn param_targets(&self) -> Vec<Option<ParamTarget>> {
+        let mut params = vec![None; self.lir.sig.params.len()];
+        for (id, vreg) in self.lir.vregs.iter() {
+            if vreg.kind == LocalKind::Param {
+                if let (Some(source), Some(machine)) = (vreg.source, self.vregs.get(&id.raw())) {
+                    if let Some(slot) = params.get_mut(source.raw() as usize) {
+                        *slot = Some(ParamTarget::VReg(*machine));
+                    }
+                }
+            }
+        }
+        for (id, object) in self.lir.frame_objects.iter() {
+            if object.kind == LocalKind::Param {
+                if let (Some(source), Some(machine)) = (object.source, self.frames.get(&id.raw())) {
+                    if let Some(slot) = params.get_mut(source.raw() as usize) {
+                        *slot = Some(ParamTarget::Frame(*machine));
+                    }
+                }
+            }
+        }
+        params
+    }
+
+    fn place_type(&self, place: &LirPlace) -> Result<MirType, CompileError> {
+        match place {
+            LirPlace::VReg(vreg) => self
+                .lir
+                .vregs
+                .get(*vreg)
+                .map(|vreg| vreg.ty)
+                .ok_or_else(|| CompileError::new("internal error: invalid LIR vreg")),
+            LirPlace::FrameObject(frame) => self
+                .lir
+                .frame_objects
+                .get(*frame)
+                .map(|object| object.ty)
+                .ok_or_else(|| CompileError::new("internal error: invalid LIR frame object")),
+            LirPlace::Global(symbol) => self
+                .symbols
+                .get(*symbol)
+                .map(|symbol| MirType::from_hir(symbol.ty))
+                .ok_or_else(|| CompileError::new("internal error: invalid global symbol")),
+            LirPlace::Deref(address) => Ok(match self.operand_type(address)? {
+                MirType::Pointer { pointee } => scalar_mir_type(pointee),
+                _ => MirType::I32,
+            }),
+            LirPlace::Index { element, .. } => Ok(scalar_mir_type(*element)),
+        }
+    }
+
+    fn operand_type(&self, operand: &LirOperand) -> Result<MirType, CompileError> {
+        match operand {
+            LirOperand::Const(value) => Ok(match value {
+                ConstValue::I32(_) => MirType::I32,
+                ConstValue::F32(_) => MirType::F32,
+            }),
+            LirOperand::Copy(place) | LirOperand::Move(place) => self.place_type(place),
+        }
+    }
+
+    fn place_is_object(&self, place: &LirPlace) -> bool {
+        match place {
+            LirPlace::FrameObject(frame) => {
+                self.lir.frame_objects.get(*frame).is_some_and(|object| {
+                    object.object.is_some() && !matches!(object.ty, MirType::Pointer { .. })
+                })
+            }
+            LirPlace::Global(symbol) => self
+                .symbols
+                .get(*symbol)
+                .is_some_and(|symbol| symbol.array.is_some()),
+            LirPlace::VReg(_) | LirPlace::Deref(_) | LirPlace::Index { .. } => false,
+        }
+    }
+
+    fn lir_frame_by_machine(
+        &self,
+        frame: MachineFrameObjectId,
+    ) -> Option<(FrameObjectId, &crate::lir::FrameObject)> {
+        self.frames.iter().find_map(|(lir_raw, machine)| {
+            (*machine == frame).then(|| {
+                let id = FrameObjectId::from_raw(*lir_raw);
+                self.lir.frame_objects.get(id).map(|object| (id, object))
+            })?
+        })
+    }
+}
+
+fn caller_clobbered_uses_for_call(args: &[LirOperand], sig: &FunctionSig) -> Vec<PhysReg> {
+    let mut regs = Vec::new();
+    let mut int_index = 0usize;
+    let mut float_index = 0usize;
+    for (index, _) in args.iter().enumerate() {
+        let ty = sig
+            .params
+            .get(index)
+            .map(param_mir_type)
+            .unwrap_or(MirType::I32);
+        match ty {
+            MirType::F32 => {
+                if float_index < FLOAT_ARG_REGS.len() {
+                    regs.push(FLOAT_ARG_REGS[float_index]);
+                }
+                float_index += 1;
+            }
+            MirType::I32 | MirType::Pointer { .. } => {
+                if int_index < INT_ARG_REGS.len() {
+                    regs.push(INT_ARG_REGS[int_index]);
+                }
+                int_index += 1;
+            }
+            MirType::Void => {}
+        }
+    }
+    regs
+}
+
+fn caller_clobbered_defs_for_call(sig: &FunctionSig) -> Vec<PhysReg> {
+    let mut defs = Vec::new();
+    defs.extend(CALLER_CLOBBERED_INT);
+    defs.extend(CALLER_CLOBBERED_FLOAT);
+    match MirType::from_hir(sig.ret) {
+        MirType::F32 => {
+            if !defs.contains(&FA0) {
+                defs.push(FA0);
+            }
+        }
+        MirType::I32 | MirType::Pointer { .. } => {
+            if !defs.contains(&A0) {
+                defs.push(A0);
+            }
+        }
+        MirType::Void => {}
+    }
+    defs
+}
+
+fn reg(reg_value: MachineReg) -> MachineOperand {
+    MachineOperand::reg(reg_value)
+}
+
+fn reg_class_for_type(ty: MirType) -> Option<RegClass> {
+    match ty {
+        MirType::I32 | MirType::Pointer { .. } => Some(RegClass::Int),
+        MirType::F32 => Some(RegClass::Float),
+        MirType::Void => None,
+    }
+}
+
+fn reg_class_for_scalar(ty: ScalarType) -> RegClass {
+    match ty {
+        ScalarType::I32 => RegClass::Int,
+        ScalarType::F32 => RegClass::Float,
+    }
+}
+
+fn is_comparison_op(op: MirBinaryOp) -> bool {
+    matches!(
+        op,
+        MirBinaryOp::Eq
+            | MirBinaryOp::Ne
+            | MirBinaryOp::Lt
+            | MirBinaryOp::Le
+            | MirBinaryOp::Gt
+            | MirBinaryOp::Ge
+    )
+}
+
+#[derive(Debug)]
+struct FusedCompareBranch<'a> {
+    skip_statement_indices: BTreeSet<usize>,
+    op: MirBinaryOp,
+    lhs: &'a LirOperand,
+    rhs: &'a LirOperand,
+}
+
+fn find_fused_compare_branch<'a>(
+    discr: &LirOperand,
+    statements: &'a [LirStatement],
+    vreg_uses: &[usize],
+) -> Option<FusedCompareBranch<'a>> {
+    let LirOperand::Copy(discr) = discr else {
+        return None;
+    };
+    let LirPlace::VReg(discr) = discr.as_ref() else {
+        return None;
+    };
+
+    let mut current = *discr;
+    let mut skip_statement_indices = BTreeSet::new();
+    for _ in 0..=4 {
+        if vreg_uses.get(current.raw() as usize).copied() != Some(1) {
+            return None;
+        }
+        let (index, statement) = statements.iter().enumerate().rev().find(|(_, statement)| {
+            matches!(
+                statement,
+                LirStatement::Assign {
+                    place: LirPlace::VReg(vreg),
+                    ..
+                } if *vreg == current
+            )
+        })?;
+
+        match statement {
+            LirStatement::Assign {
+                rvalue: LirRvalue::Use(LirOperand::Copy(src)),
+                ..
+            } => {
+                skip_statement_indices.insert(index);
+                let LirPlace::VReg(src) = src.as_ref() else {
+                    return None;
+                };
+                current = *src;
+            }
+            LirStatement::Assign {
+                rvalue:
+                    LirRvalue::Binary {
+                        op,
+                        lhs,
+                        rhs,
+                        ty: ScalarType::I32,
+                    },
+                ..
+            } if is_comparison_op(*op) => {
+                skip_statement_indices.insert(index);
+                return Some(FusedCompareBranch {
+                    skip_statement_indices,
+                    op: *op,
+                    lhs,
+                    rhs,
+                });
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn lir_vreg_use_counts(function: &LirFunction) -> Vec<usize> {
+    let mut counts = vec![0; function.vregs.len()];
+    for (_, block) in function.blocks.iter() {
+        for statement in &block.statements {
+            count_statement_vreg_uses(statement, &mut counts);
+        }
+        count_terminator_vreg_uses(&block.terminator, &mut counts);
+    }
+    counts
+}
+
+fn count_statement_vreg_uses(statement: &LirStatement, counts: &mut [usize]) {
+    match statement {
+        LirStatement::Assign { place, rvalue } => {
+            count_place_address_vreg_uses(place, counts);
+            count_rvalue_vreg_uses(rvalue, counts);
+        }
+        LirStatement::Store { address, value, .. } => {
+            count_operand_vreg_uses(address, counts);
+            count_operand_vreg_uses(value, counts);
+        }
+        LirStatement::ZeroInit { place, .. } => count_place_address_vreg_uses(place, counts),
+    }
+}
+
+fn count_terminator_vreg_uses(terminator: &LirTerminator, counts: &mut [usize]) {
+    match terminator {
+        LirTerminator::SwitchBool { discr, .. } => count_operand_vreg_uses(discr, counts),
+        LirTerminator::Call {
+            args, destination, ..
+        } => {
+            for arg in args {
+                count_operand_vreg_uses(arg, counts);
+            }
+            if let Some(destination) = destination {
+                count_place_address_vreg_uses(destination, counts);
+            }
+        }
+        LirTerminator::Return(Some(value)) => count_operand_vreg_uses(value, counts),
+        LirTerminator::Goto(_) | LirTerminator::Return(None) | LirTerminator::Unreachable => {}
+    }
+}
+
+fn count_rvalue_vreg_uses(rvalue: &LirRvalue, counts: &mut [usize]) {
+    match rvalue {
+        LirRvalue::Use(operand) => count_operand_vreg_uses(operand, counts),
+        LirRvalue::Unary { arg, .. } | LirRvalue::Cast { arg, .. } => {
+            count_operand_vreg_uses(arg, counts);
+        }
+        LirRvalue::Binary { lhs, rhs, .. } => {
+            count_operand_vreg_uses(lhs, counts);
+            count_operand_vreg_uses(rhs, counts);
+        }
+        LirRvalue::AddressOf(place) | LirRvalue::Load(place) => {
+            count_place_address_vreg_uses(place, counts);
+        }
+    }
+}
+
+fn count_operand_vreg_uses(operand: &LirOperand, counts: &mut [usize]) {
+    match operand {
+        LirOperand::Const(_) => {}
+        LirOperand::Copy(place) | LirOperand::Move(place) => {
+            count_place_value_vreg_uses(place, counts);
+        }
+    }
+}
+
+fn count_place_value_vreg_uses(place: &LirPlace, counts: &mut [usize]) {
+    match place {
+        LirPlace::VReg(vreg) => {
+            if let Some(count) = counts.get_mut(vreg.raw() as usize) {
+                *count += 1;
+            }
+        }
+        LirPlace::Deref(address) => count_operand_vreg_uses(address, counts),
+        LirPlace::Index { base, index, .. } => {
+            count_place_value_vreg_uses(base, counts);
+            count_operand_vreg_uses(index, counts);
+        }
+        LirPlace::FrameObject(_) | LirPlace::Global(_) => {}
+    }
+}
+
+fn count_place_address_vreg_uses(place: &LirPlace, counts: &mut [usize]) {
+    match place {
+        LirPlace::Deref(address) => count_operand_vreg_uses(address, counts),
+        LirPlace::Index { base, index, .. } => {
+            count_place_address_vreg_uses(base, counts);
+            count_operand_vreg_uses(index, counts);
+        }
+        LirPlace::VReg(_) | LirPlace::FrameObject(_) | LirPlace::Global(_) => {}
+    }
+}
+
+fn false_compare_branch(
+    op: MirBinaryOp,
+    lhs: MachineReg,
+    rhs: MachineReg,
+) -> (RvOpcode, MachineReg, MachineReg) {
+    match op {
+        MirBinaryOp::Eq => (RvOpcode::Bne, lhs, rhs),
+        MirBinaryOp::Ne => (RvOpcode::Beq, lhs, rhs),
+        MirBinaryOp::Lt => (RvOpcode::Bge, lhs, rhs),
+        MirBinaryOp::Le => (RvOpcode::Blt, rhs, lhs),
+        MirBinaryOp::Gt => (RvOpcode::Bge, rhs, lhs),
+        MirBinaryOp::Ge => (RvOpcode::Blt, lhs, rhs),
+        _ => unreachable!("is_comparison_op filtered non-compare op"),
+    }
+}
+
+fn false_zero_compare_branch(
+    op: MirBinaryOp,
+    value: MachineReg,
+) -> (RvOpcode, MachineReg, MachineReg) {
+    match op {
+        MirBinaryOp::Eq => (RvOpcode::Bne, value, MachineReg::phys(ZERO)),
+        MirBinaryOp::Ne => (RvOpcode::Beq, value, MachineReg::phys(ZERO)),
+        MirBinaryOp::Lt => (RvOpcode::Bge, value, MachineReg::phys(ZERO)),
+        MirBinaryOp::Le => (RvOpcode::Blt, MachineReg::phys(ZERO), value),
+        MirBinaryOp::Gt => (RvOpcode::Bge, MachineReg::phys(ZERO), value),
+        MirBinaryOp::Ge => (RvOpcode::Blt, value, MachineReg::phys(ZERO)),
+        _ => unreachable!("is_comparison_op filtered non-compare op"),
+    }
+}
+
+fn reverse_compare(op: MirBinaryOp) -> MirBinaryOp {
+    match op {
+        MirBinaryOp::Eq => MirBinaryOp::Eq,
+        MirBinaryOp::Ne => MirBinaryOp::Ne,
+        MirBinaryOp::Lt => MirBinaryOp::Gt,
+        MirBinaryOp::Le => MirBinaryOp::Ge,
+        MirBinaryOp::Gt => MirBinaryOp::Lt,
+        MirBinaryOp::Ge => MirBinaryOp::Le,
+        _ => unreachable!("is_comparison_op filtered non-compare op"),
+    }
+}
+
+fn scalar_mir_type(ty: ScalarType) -> MirType {
+    match ty {
+        ScalarType::I32 => MirType::I32,
+        ScalarType::F32 => MirType::F32,
+    }
+}
+
+fn param_mir_type(param: &ParamSig) -> MirType {
+    MirType::from_hir(param.ty)
+}
+
+fn stack_call_arg_count(arg_tys: &[MirType]) -> usize {
+    let mut int_count = 0usize;
+    let mut float_count = 0usize;
+    let mut stack_count = 0usize;
+    for ty in arg_tys {
+        match ty {
+            MirType::F32 => {
+                if float_count >= FLOAT_ARG_REGS.len() {
+                    stack_count += 1;
+                }
+                float_count += 1;
+            }
+            MirType::I32 | MirType::Pointer { .. } => {
+                if int_count >= INT_ARG_REGS.len() {
+                    stack_count += 1;
+                }
+                int_count += 1;
+            }
+            MirType::Void => {}
+        }
+    }
+    stack_count
+}
+
+fn const_i32(operand: &LirOperand) -> Option<i32> {
+    let LirOperand::Const(value) = operand else {
+        return None;
+    };
+    Some(value.to_i32())
+}
+
+fn is_imm12(value: i64) -> bool {
+    (-2048..=2047).contains(&value)
+}
+
+fn is_positive_power_of_two_i32(value: i32) -> bool {
+    value > 0 && (value & (value - 1)) == 0
+}
+
+fn shift_add_parts(value: u32, max_parts: u32) -> Option<Vec<u32>> {
+    let parts = (0..32)
+        .filter(|bit| (value & (1u32 << bit)) != 0)
+        .collect::<Vec<_>>();
+    if parts.len() <= max_parts as usize {
+        Some(parts)
+    } else {
+        None
+    }
+}
+
+fn shift_sub_parts(value: u32, max_sub_parts: u32) -> Option<(u32, Vec<u32>)> {
+    let base_shift = 32 - value.leading_zeros();
+    if base_shift >= 31 {
+        return None;
+    }
+    let base = 1u32 << base_shift;
+    let diff = base.checked_sub(value)?;
+    let parts = shift_add_parts(diff, max_sub_parts)?;
+    Some((base_shift, parts))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{CompileOptions, build_lir};
+
+    use super::super::{MachineOpcode, PseudoOpcode, RvOpcode};
+    use super::*;
+
+    #[test]
+    fn parameter_setup_uses_dedicated_machine_entry_block() {
+        let source = r#"
+int f(int n) {
+    while (n > 0) {
+        n = n - 1;
+    }
+    return n;
+}
+"#;
+        let program = build_lir(source, CompileOptions { optimize: true }).expect("lir");
+        let function = program
+            .functions
+            .iter()
+            .find(|function| {
+                program
+                    .symbols
+                    .get(function.symbol)
+                    .map(|symbol| symbol.name == "f")
+                    .unwrap_or(false)
+            })
+            .expect("function f");
+        let machine =
+            lower_lir_function_to_machine(&program.symbols, function).expect("machine lowering");
+        let entry = machine.blocks.get(machine.entry).expect("machine entry");
+
+        assert_eq!(entry.lir_source, None);
+        assert!(
+            entry
+                .insts
+                .iter()
+                .any(|inst| matches!(inst.opcode, MachineOpcode::Pseudo(PseudoOpcode::Copy)))
+        );
+        assert!(matches!(
+            entry.insts.last().map(|inst| inst.opcode),
+            Some(MachineOpcode::Rv(RvOpcode::Jal))
+        ));
+    }
+
+    #[test]
+    fn fused_compare_branch_preserves_operand_order_for_le_and_gt() {
+        let le = false_compare_branch(
+            MirBinaryOp::Le,
+            MachineReg::phys(super::super::target::A0),
+            MachineReg::phys(super::super::target::A1),
+        );
+        assert_eq!(le.0, RvOpcode::Blt);
+        assert_eq!(le.1, MachineReg::phys(super::super::target::A1));
+        assert_eq!(le.2, MachineReg::phys(super::super::target::A0));
+
+        let gt = false_compare_branch(
+            MirBinaryOp::Gt,
+            MachineReg::phys(super::super::target::A0),
+            MachineReg::phys(super::super::target::A1),
+        );
+        assert_eq!(gt.0, RvOpcode::Bge);
+        assert_eq!(gt.1, MachineReg::phys(super::super::target::A1));
+        assert_eq!(gt.2, MachineReg::phys(super::super::target::A0));
+    }
+}

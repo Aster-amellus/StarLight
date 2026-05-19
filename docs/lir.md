@@ -8,10 +8,13 @@ and late cleanup.
 ## Pipeline Position
 
 ```text
-HIR -> MIR -> optional MIR O1 passes -> LIR candidates -> LIR cleanup/regalloc -> RISC-V assembly
+HIR -> MIR -> optional MIR O1 passes -> LIR candidates -> LIR cleanup -> Machine IR -> GreedyRA -> RISC-V assembly
 ```
 
-The default `compile_to_asm` path emits assembly from LIR. The old MIR-to-RISC-V emitter has been removed, so MIR remains available as an IR dump rather than an assembly backend.
+The default `compile_to_asm` path lowers LIR into the RV64GC Machine backend.
+The old MIR-to-RISC-V emitter and the old LIR string emitter have been removed,
+so MIR and LIR remain available as dumps and optimization boundaries rather
+than direct assembly backends.
 
 Without `-O1`, `build_lir` lowers MIR directly through `src/lir/lower.rs`.
 With `-O1`, it builds two candidates:
@@ -84,28 +87,19 @@ after SSA-to-LIR lowering, before register allocation:
 - removal of vreg assignments that become unused and whose rvalue has no memory
   read or other side effect.
 
-The remaining backend peepholes still live at assembly cleanup time:
+Late target cleanup now happens in the Machine/compression path plus final
+assembly cleanup:
 
 - delete redundant `mv`/float moves;
 - combine small immediates into `addiw`;
 - strength-reduce simple constant multiplication;
-- emit MIR-internal integer `bitand`, `shl`, and arithmetic `shr` without going
-  back through memory temporaries;
 - fold address `base + offset` into load/store offsets;
 - remove jumps to the next block.
 
-LIR liveness and linear scan already operate over LIR vregs. A new RV64GC
-Machine IR skeleton now exists under `src/codegen/riscv/machine/`; it models
-machine blocks, virtual/physical registers, frame indexes, opcode operand
-constraints, target register sets, verifier, dumps, SlotIndex numbering and
-machine live intervals with holes. The same namespace also has the first
-allocation matrix and GreedyRA skeleton with eviction/cascade and split-plan
-bookkeeping for assignment experiments. A Machine spill rewrite pass can create
-frame slots and insert `pseudo.spill.load/store` around spilled vregs. It is not
-yet the default emitter input, but the GreedyRA driver now runs the
-allocate/rewrite/reallocate loop internally and has an `allocate_in_place` path
-for a later Machine emitter.
-
-The remaining backend work is to lower LIR into this Machine IR, build
-Machine lowering, then split frame layout finalization, RVC compression and late
-peepholes out of the assembly emitter.
+`src/codegen/riscv/machine/` is now the default backend. It models machine
+blocks, virtual/physical registers, frame indexes, opcode operand constraints,
+target register sets, verifier, dumps, SlotIndex numbering and machine live
+intervals with holes. GreedyRA uses the allocation matrix, RVC compact-register
+tie-breaker and spill rewrite loop before frame finalization and Machine
+emission. RVC compression is a late Machine pass, so register allocation can
+prefer compact registers without having to emit compressed instructions itself.

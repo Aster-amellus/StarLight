@@ -8,8 +8,8 @@ fn emits_minimal_main() {
         Err(err) => panic!("{err}"),
     };
     assert!(asm.contains(".globl main"));
-    assert!(asm.contains("li t0, 0"));
-    assert!(asm.contains("mv a0, t0"));
+    assert!(asm.contains("li a0, 0"));
+    assert!(asm.contains("\tret"));
 }
 
 #[test]
@@ -54,8 +54,8 @@ fn emits_shape_aware_array_initializers() {
         Err(err) => panic!("{err}"),
     };
     assert!(asm.contains("sw zero"));
-    assert!(asm.contains("li t0, 5"));
-    assert!(asm.contains("li t0, 7"));
+    assert!(asm.contains("li a1, 5"));
+    assert!(asm.contains("li a1, 7"));
 }
 
 #[test]
@@ -94,9 +94,12 @@ fn indexes_pointer_params_by_loaded_pointer() {
     let read = asm.split("\nmain:").next().unwrap_or("");
     // Indexing a pointer parameter must use the loaded pointer value, not the
     // address of the parameter's stack slot.
-    assert!(read.contains("\tlw t0, 4("));
-    assert!(!read.contains("\taddi t0, t0, 4\n\tlw t0, 0(t0)"));
-    assert!(!read.contains("\taddi t0, s0,"));
+    assert!(read.contains("\tlw ") || read.contains("\tc.lw "), "{read}");
+    assert!(
+        read.contains("4(") || read.contains("\tc.addi a0, 4\n\tc.lw a0, 0(a0)"),
+        "{read}"
+    );
+    assert!(!read.contains("\taddi a0, s0,"));
 }
 
 #[test]
@@ -111,7 +114,7 @@ fn emits_integer_not_without_redundant_truth_normalization() {
         Ok(asm) => asm,
         Err(err) => panic!("{err}"),
     };
-    assert!(asm.contains("\tseqz "));
+    assert!(asm.contains("\tseqz ") || asm.contains("\tsltiu "));
     assert!(!asm.contains("\tsnez t0, t0\n\tseqz t0, t0"));
     assert!(!asm.contains("\tsnez s1, s1\n\tseqz s1, s1"));
     assert!(!asm.contains("\tsnez s2, s2\n\tseqz s2, s2"));
@@ -133,9 +136,12 @@ fn writes_simple_i32_assignments_directly_to_allocated_registers() {
         Err(err) => panic!("{err}"),
     };
     assert!(!asm.contains("\taddiw t0, t0, 7"));
+    assert!(!asm.contains("\tc.addiw t0, 7"));
     assert!(
         (0..=7).any(|index| asm.contains(&format!("\taddiw a{index}, a{index}, 7")))
+            || (0..=7).any(|index| asm.contains(&format!("\tc.addiw a{index}, 7")))
             || (1..=11).any(|index| asm.contains(&format!("\taddiw s{index}, s{index}, 7")))
+            || (1..=11).any(|index| asm.contains(&format!("\tc.addiw s{index}, 7")))
     );
 }
 

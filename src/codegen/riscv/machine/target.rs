@@ -76,9 +76,9 @@ pub const ALL_FLOAT_REGS: [PhysReg; 32] = [
     FS3, FS4, FS5, FS6, FS7, FS8, FS9, FS10, FS11, FT8, FT9, FT10, FT11,
 ];
 
-pub const INT_ALLOCATABLE_GREEDY: [PhysReg; 26] = [
+pub const INT_ALLOCATABLE_GREEDY: [PhysReg; 25] = [
     T0, T1, T2, A0, A1, A2, A3, A4, A5, A6, A7, S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, T3,
-    T4, T5, T6,
+    T4, T5,
 ];
 
 pub const FLOAT_ALLOCATABLE_GREEDY: [PhysReg; 32] = ALL_FLOAT_REGS;
@@ -109,7 +109,8 @@ impl Rv64GcTarget {
     }
 
     pub fn is_reserved(self, reg: PhysReg) -> bool {
-        matches!(reg.name(), "zero" | "sp" | "gp" | "tp") || (self.use_frame_pointer && reg == S0)
+        matches!(reg.name(), "zero" | "sp" | "gp" | "tp" | "t6")
+            || (self.use_frame_pointer && reg == S0)
     }
 
     pub fn is_compressed_gpr(self, reg: PhysReg) -> bool {

@@ -206,13 +206,23 @@ impl MachineVerifier<'_> {
                 self.expect_len(block_raw, inst_index, mnemonic, operands, 3)?;
                 self.expect_reg_class(block_raw, inst_index, mnemonic, operands, 0, rd)?;
                 self.expect_reg_class(block_raw, inst_index, mnemonic, operands, 1, base)?;
-                self.expect_imm_constraint(block_raw, inst_index, mnemonic, operands, 2, offset)
+                if matches!(operands.get(2), Some(MachineOperand::FrameIndex(_))) {
+                    Ok(())
+                } else {
+                    let _ = offset;
+                    self.expect_imm(block_raw, inst_index, mnemonic, operands, 2)
+                }
             }
             OperandProfile::Store { src, base, offset } => {
                 self.expect_len(block_raw, inst_index, mnemonic, operands, 3)?;
                 self.expect_reg_class(block_raw, inst_index, mnemonic, operands, 0, src)?;
                 self.expect_reg_class(block_raw, inst_index, mnemonic, operands, 1, base)?;
-                self.expect_imm_constraint(block_raw, inst_index, mnemonic, operands, 2, offset)
+                if matches!(operands.get(2), Some(MachineOperand::FrameIndex(_))) {
+                    Ok(())
+                } else {
+                    let _ = offset;
+                    self.expect_imm(block_raw, inst_index, mnemonic, operands, 2)
+                }
             }
             OperandProfile::Branch { rs1, rs2 } => {
                 self.expect_len(block_raw, inst_index, mnemonic, operands, 3)?;

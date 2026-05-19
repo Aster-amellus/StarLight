@@ -13,13 +13,15 @@ source.sy
   -> mir::MirProgram
   -> optional MIR O1 passes
   -> lir::LirProgram
-  -> codegen::riscv::LirRiscvCodegen
+  -> codegen::riscv::machine
+  -> Machine GreedyRA
+  -> frame finalization / RVC compression / Machine emitter
   -> RV64GC assembly
 ```
 
 旧的 AST 直出汇编后端已经删除。`-S` 走 LIR 到 RISC-V 的路径，
-旧 MIR-to-RISC-V emitter 已删除。`-O1` 会同时构造直接
-MIR-to-LIR 与 SSA-to-LIR 候选，并按函数使用 LIR 成本模型选择。
+旧 MIR-to-RISC-V emitter 和旧 LIR string emitter 已删除。`-O1` 会同时构造
+直接 MIR-to-LIR 与 SSA-to-LIR 候选，并按函数使用 LIR 成本模型选择。
 
 ## Project Shape
 
@@ -96,7 +98,10 @@ compile_to_asm
   -> run_o1_passes, if -O1
   -> lower_mir_to_lir
   -> lower_ssa_to_lir and function-level candidate selection, if -O1
-  -> LirRiscvCodegen::emit_program
+  -> codegen::riscv::emit_program
+  -> LIR-to-Machine lowering
+  -> Machine GreedyRA / frame finalization / RVC compression
+  -> Machine assembly emission
 ```
 
 `build_lir` 在 `-O1` 下会同时清理直接 LIR 与 SSA-LIR 候选；当 SSA
@@ -456,43 +461,38 @@ call        -> Terminator::Call + destination temp
 
 - 发射 `.text` 和 `.data`；
 - 为每个函数建立 stack frame；
-- 保存/恢复 `ra`、`s0` 和 v1 分配到的 callee-saved 寄存器；
+- 保存/恢复 `ra`、`s0` 和 GreedyRA 分配到的 callee-saved 寄存器；
 - 根据 RISC-V hard-float ABI 存放参数；
 - 为仍需内存身份的 LIR frame object 分配栈槽；
-- 对 LIR vreg 做 v1 线性扫描寄存器分配；
-- 把 `Place` 转成地址；
-- 把 `Operand` 装入 `t0` 或 `ft0`；
+- 将 LIR 降成显式 Machine instruction、fixed register use/def 和 frame index；
+- 用 Machine GreedyRA 分配 integer/float virtual register，并在需要时插入
+  explicit spill reload/store；
+- 在 Machine 层做 RVC 压缩选择；
 - 发射整数/浮点算术、比较、转换；
 - 发射 call、return、branch、global data。
 
-当前策略是 hybrid：
+当前策略是 Machine-first：
 
 ```text
-scalar local/temp -> linear scan -> s*/fs* where possible
+scalar local/temp -> Machine vreg -> GreedyRA -> caller/callee saved register
 object/address-taken local -> stack slot
-expression scratch -> t0/t1 or ft0/ft1
+expression scratch -> Machine temp vreg or ABI fixed register
 call overflow args -> stack call area
 ```
 
-v1 寄存器分配不是完整 Machine IR 图染色：它先用 LIR vreg 的 live interval
-做保守线性扫描，把可证明没有内存身份的 scalar value 放入
-callee-saved register。数组、全局对象、被取地址的 local 仍然走内存。
-这能减少大量 temp reload/store，同时保持当前后端容易 debug。
+寄存器分配在 Machine IR 上运行，live interval 使用 instruction early/late
+slot、hole、fixed physreg use/def 和 call-crossing 信息。数组、全局对象和
+被取地址的 local 仍保留显式内存身份。
 
 `src/codegen/riscv/` 的边界：
 
 - `machine/`：RV64GC machine IR、opcode/operand constraint、target profile、
-  verifier 和 dump；这是后续 GreedyRA 与显式 spill rewrite 的基础层，
-  但默认 `-S` 仍未切到 machine emitter；
+  verifier、dump、GreedyRA、spill rewrite、frame layout、RVC compression 和
+  Machine assembly emitter；这是默认 `-S` 后端；
 - `machine.rs`：寄存器类、物理寄存器、虚拟寄存器、live interval、
   register assignment；
-- `regalloc.rs`：从 LIR vreg 收集 CFG live-in/live-out，构造 interval，
-  用 linear scan 分配 caller/callee saved integer 和 float register；spill
-  选择使用 loop-depth weighted use density，减少热点循环里的 IV、
-  accumulator 和 base pointer 落到 frame slot；
-- `emit/`：当前默认 `-S` 的栈帧、ABI、指令选择和最终汇编发射，已拆成
-  `program.rs`、`function.rs`、`abi.rs`、`statement.rs`、`branch.rs`、
-  `value.rs`、`place.rs` 和 `util.rs`；
+- `asm.rs`：保留 Machine emitter 共用的 immediate/load/store helper、
+  constant data emission 和最终 assembly cleanup。
 
 ### Backend Pipeline
 
@@ -500,63 +500,29 @@ callee-saved register。数组、全局对象、被取地址的 local 仍然走�
 
 ```text
 MIR optimized
-  -> Frame object discovery
-  -> Instruction selection to LIR
+  -> Frame object discovery and LIR candidate selection
   -> LIR cleanup
-  -> Liveness / live interval construction
-  -> Linear scan register allocation
-  -> Spill rewrite
+  -> LIR-to-Machine lowering
+  -> SlotIndex/live interval construction
+  -> Greedy register allocation
+  -> Spill rewrite and reallocation
   -> Frame layout finalization
+  -> RVC compression
   -> Prologue / epilogue insertion
-  -> Assembly emission
+  -> Machine assembly emission
 ```
 
-当前实现是这个形态的 v1 版：
+当前实现状态：
 
 - 已有：MIR O1 passes、可 dump 的 LIR、frame object discovery 的保守子集、
-  LIR vreg eligibility、CFG liveness、live interval、linear scan、
-  callee-saved 保存恢复、大栈调整安全发射、LIR 默认 assembly emitter；
-- 还没有：完整 Machine emitter、真正的 GreedyRA、独立的 LIR peephole pass、
-  真正的 spill rewrite、call-clobber aware caller-saved 分配、
-  frame layout finalization 的独立阶段。
+  Machine lowering、SlotIndex liveness、allocation matrix、GreedyRA、
+  spill rewrite、frame finalization、RVC compression 和 Machine emitter；
+- 还没有：真实 live-range splitting、profile-guided block layout、完整
+  machine combiner 和 RVV/SIMD。
 
-LIR 已经成为可产物化的后端边界和默认发射输入。它的 correctness 依赖
-CFG live-in/live-out，不能再退回只按文本顺序第一次/最后一次出现来建
-interval；否则 loop backedge 会把仍然活跃的
-loop-invariant 值误判为死亡，导致寄存器复用错误。
-
-Machine IR skeleton 已经单独存在，但默认路径还没切过去。下一步的正确
-顺序不是“直接在字符串 emitter 里堆更多规则”，而是：
-
-```text
-LIR -> Machine lowering -> SlotIndex/live intervals -> GreedyRA -> spill rewrite
-     -> frame finalization -> assembly emission / compression
-```
-
-其中 SlotIndex/live interval 基础设施已经落地到
-`src/codegen/riscv/machine/slot.rs` 和
-`src/codegen/riscv/machine/liveness.rs`。它按 machine instruction 的
-early/late slot 记录 uses/defs、固定物理寄存器 use/def、call-crossing
-状态和带 hole 的 live segments。下一步是在这些 interval 上建立 allocation
-matrix，而不是继续修改旧 LIR linear scan。
-
-Allocation matrix 和 GreedyRA skeleton 也已经落在
-`src/codegen/riscv/machine/matrix.rs` 与
-`src/codegen/riscv/machine/regalloc.rs`。当前能力包括：
-physreg/vreg/fixed-reg 干扰查询、assign/unassign、按 live interval priority
-分配、C/RVC compact GPR 作为 tie-breaker、eviction/cascade 入口，以及
-无法分配时的 split/spill plan 标记。它还没有做真实 live-range split 或
-完整 Machine emitter，因此不能替换默认后端。
-
-Spill rewrite 基础设施已经落到
-`src/codegen/riscv/machine/spill.rs`。它能为 spilled vreg 分配 frame object，
-在 use 前插入 `pseudo.spill.load`，在 def 后插入 `pseudo.spill.store`，
-并返回 rewrite 后需要再次分配的新 vreg。GreedyRA driver 已经接上
-`allocate -> rewrite -> re-run liveness/RA` 主循环；下一步仍是 Machine
-lowering、frame finalization 和 emitter/compression 接入。
-需要保留 rewrite 后 MachineFunction 给 emitter 时，用
-`allocate_in_place`；寄存器分配结果可通过
-`apply_machine_register_assignments` 写回物理寄存器 operand。
+LIR 仍然是可产物化的后端边界，但默认发射输入已经是 Machine IR。后续不应
+恢复旧 LIR string emitter；目标相关改进应落在 Machine lowering、GreedyRA、
+compression 或 Machine peephole 上。
 
 ### Backend Boundaries
 

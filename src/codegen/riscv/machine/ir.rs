@@ -148,6 +148,7 @@ pub struct MachineFunction {
     pub frame_objects: Arena<MachineFrameObject>,
     pub blocks: Arena<MachineBlock>,
     pub entry: MachineBlockId,
+    pub max_outgoing_arg_bytes: i64,
 }
 
 impl MachineFunction {
@@ -161,6 +162,7 @@ impl MachineFunction {
             frame_objects: Arena::new(),
             blocks,
             entry,
+            max_outgoing_arg_bytes: 0,
         }
     }
 

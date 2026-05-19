@@ -18,12 +18,13 @@ The implementation focuses on a correct, reviewable baseline:
 - no third-party crates;
 - Cargo-standard `src/lib.rs` plus `src/main.rs`;
 - no `mod.rs` files;
-- handwritten lexer/parser and an LIR-based RV64GC backend;
+- handwritten lexer/parser and an LIR-to-Machine RV64GC backend;
 - room for HIR/MIR passes without committing to heavy abstractions too early.
 
 Current backend coverage:
 
-- default `-S`: typed HIR to CFG MIR to LIR to RV64GC backend;
+- default `-S`: typed HIR to CFG MIR to LIR to Machine IR, then GreedyRA,
+  frame finalization, RVC compression and RV64GC emission;
 - `-S -O1`: MIR O1 plus per-function selection between direct LIR and
   SSA-to-LIR candidates before RV64GC emission;
 - `--emit-ssa`: scalar SSA dump after MIR construction and optional O1 passes;
@@ -32,8 +33,8 @@ Current backend coverage:
   functions, calls, control flow, short-circuit logic, `starttime`/`stoptime`
   lowering, SysY runtime I/O calls, and RV64GC assembly accepted by
   `riscv64-linux-gnu-gcc`;
-- not yet supported: SIMD/RVV, MemorySSA, global graph-coloring register
-  allocation, and advanced loop optimizations.
+- not yet supported: SIMD/RVV, MemorySSA, live-range splitting in GreedyRA, and
+  advanced loop optimizations.
 
 Docker validation is the primary path. It fixes the build and runtime
 environment to Rust 1.85, RV64GC GCC/sysroot, and `qemu-riscv64` inside the
@@ -163,6 +164,8 @@ Architecture reading path:
 Typed HIR is available for semantic checking and stable dumps. Library users
 can call `build_typed_hir(source)` or
 `compile_to_hir_dump(source)`. LIR is the default lowering input for assembly
-generation through `compile_to_asm(source, options)`. CFG MIR can still be
-inspected through `build_mir(source)` and `compile_to_mir_dump(source)`.
-The old direct AST assembly backend has been removed.
+generation through `compile_to_asm(source, options)`, and the default emitter is
+the Machine GreedyRA backend under `src/codegen/riscv/machine/`. CFG MIR can
+still be inspected through `build_mir(source)` and `compile_to_mir_dump(source)`.
+The old direct AST assembly backend, MIR-to-RISC-V emitter, and LIR string
+emitter have been removed.

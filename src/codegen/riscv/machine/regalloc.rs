@@ -82,7 +82,8 @@ impl PartialOrd for QueueItem {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AllocationPriority {
-    use_weight: u32,
+    spill_weight: u32,
+    access_count: u32,
     segment_count: u32,
     length: u32,
     crosses_call: bool,
@@ -90,11 +91,12 @@ struct AllocationPriority {
 
 impl Ord for AllocationPriority {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.use_weight
-            .cmp(&other.use_weight)
+        self.spill_weight
+            .cmp(&other.spill_weight)
+            .then_with(|| self.access_count.cmp(&other.access_count))
             .then_with(|| self.segment_count.cmp(&other.segment_count))
             .then_with(|| self.crosses_call.cmp(&other.crosses_call))
-            .then_with(|| self.length.cmp(&other.length))
+            .then_with(|| other.length.cmp(&self.length))
     }
 }
 
@@ -386,10 +388,13 @@ impl GreedyMachineAllocator {
 }
 
 fn interval_priority(interval: &MachineLiveInterval) -> AllocationPriority {
+    let length = interval_length(interval).max(1);
+    let access_count = interval.uses.len().saturating_add(interval.defs.len()) as u32;
     AllocationPriority {
-        use_weight: interval.uses.len() as u32,
+        spill_weight: access_count.saturating_mul(1024) / length,
+        access_count,
         segment_count: interval.segments.len() as u32,
-        length: interval_length(interval),
+        length,
         crosses_call: interval.crosses_call,
     }
 }

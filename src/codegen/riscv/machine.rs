@@ -1,9 +1,17 @@
+#[path = "machine/compress.rs"]
+pub mod compress;
 #[path = "machine/dump.rs"]
 pub mod dump;
+#[path = "machine/emit.rs"]
+pub mod emit;
+#[path = "machine/frame.rs"]
+pub mod frame;
 #[path = "machine/ir.rs"]
 pub mod ir;
 #[path = "machine/liveness.rs"]
 pub mod liveness;
+#[path = "machine/lower.rs"]
+pub mod lower;
 #[path = "machine/matrix.rs"]
 pub mod matrix;
 #[path = "machine/opcode.rs"]
@@ -19,7 +27,10 @@ pub mod target;
 #[path = "machine/verify.rs"]
 pub mod verify;
 
+pub use compress::compress_machine_inst;
 pub use dump::dump_machine_function;
+pub use emit::emit_machine_function;
+pub use frame::{MachineFrameLayout, layout_machine_frame};
 pub use ir::{
     MachineBlock, MachineBlockId, MachineFrameObject, MachineFrameObjectId, MachineFunction,
     MachineInst, MachineOperand, MachineReg, MachineVRegDecl, MachineVRegId,
@@ -28,6 +39,7 @@ pub use liveness::{
     MachineBlockLiveness, MachineLiveInterval, MachineLiveIntervals, MachineLiveSegment,
     MachineRegAccess, analyze_machine_liveness,
 };
+pub use lower::lower_lir_function_to_machine;
 pub use matrix::{MachineAllocationError, MachineAllocationInterference, MachineAllocationMatrix};
 pub use opcode::{MachineOpcode, OperandProfile, PseudoOpcode, RvExtension, RvOpcode};
 pub use regalloc::{

@@ -11,7 +11,6 @@ pub mod mir;
 #[path = "ssa/lib.rs"]
 pub mod ssa;
 
-use codegen::riscv::LirRiscvCodegen;
 use error::CompileError;
 use frontend::parser::Parser;
 
@@ -22,7 +21,7 @@ pub struct CompileOptions {
 
 pub fn compile_to_asm(source: &str, options: CompileOptions) -> Result<String, CompileError> {
     let program = build_lir(source, options)?;
-    LirRiscvCodegen::new(options).emit_program(&program)
+    codegen::riscv::emit_program(&program, options)
 }
 
 pub fn build_typed_hir(source: &str) -> Result<hir::HirProgram, CompileError> {

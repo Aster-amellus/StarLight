@@ -10,7 +10,7 @@ codegen candidate set. The current implementation has three pieces:
 - SSA-to-LIR lowering, used by `build_lir(..., -O1)` when the per-function
   profitability and LIR cost model select it.
 
-The default `-S` backend still has a direct MIR-to-LIR fallback. With `-O1`,
+The default `-S` backend still has a direct MIR-to-LIR candidate. With `-O1`,
 StarLight builds both direct LIR and SSA-LIR candidates, runs LIR cleanup on
 both, then selects the cheaper candidate per function.
 

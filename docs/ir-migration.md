@@ -9,6 +9,7 @@ source
   -> CFG MIR
   -> optional MIR O1 passes
   -> LIR candidate selection
+  -> Machine GreedyRA
   -> RV64GC assembly
 ```
 
@@ -26,7 +27,7 @@ source -> AST -> direct RV64GC assembly
 库入口在 `src/lib.rs`：
 
 - `compile_to_asm`：默认公开汇编入口，调用 `build_lir` 后交给
-  `LirRiscvCodegen`。
+  `codegen::riscv::emit_program`，也就是 Machine GreedyRA 后端。
 - `build_typed_hir` / `compile_to_hir_dump`：语义 HIR 构建和转储。
 - `build_mir` / `compile_to_mir_dump`：CFG MIR 构建和转储。
 - `build_ssa_with_options` / `compile_to_ssa_dump_with_options`：可选 MIR O1
@@ -57,10 +58,10 @@ compiler testcase.sy --emit-lir -o testcase.lir
    终结指令。结构化 HIR 控制流、短路逻辑、调用边界和局部数组初始化
    都在这里显式化。
 
-3. LIR 默认后端：
+3. LIR 后端边界：
    `src/lir/` 是默认后端 IR。直接 MIR-to-LIR 通过 `src/lir/lower.rs`
-   分离 vreg 和 frame object；最终 `-S` 由 `src/codegen/riscv/emit/`
-   发射。
+   分离 vreg 和 frame object；最终 `-S` 会继续降到
+   `src/codegen/riscv/machine/` 发射。
 
 4. MIR O1 pass 流水线：
    `src/mir/passes/lib.rs` 已提供 `MirPass` 和 `run_o1_passes`，当前包含
@@ -89,12 +90,12 @@ compiler testcase.sy --emit-lir -o testcase.lir
    会把 SysY `main` 返回值追加到 `actual.out`，因此非零返回值应由输出
    diff 判定。
 
-8. Machine 后端基础层：
-   `src/codegen/riscv/machine/` 已建立 RV64GC machine IR skeleton，包括
-   machine block/instruction/operand、virtual/physical register、frame index、
-   RV64GC opcode/operand constraint、target register set、verifier 和 dump。
-   该层是完整 GreedyRA 的前置条件；默认 `-S` 仍由 LIR emitter 生成汇编，
-   尚未切换到 Machine emitter。
+8. Machine GreedyRA 默认后端：
+   `src/codegen/riscv/machine/` 已建立 RV64GC machine IR，包括 machine
+   block/instruction/operand、virtual/physical register、frame index、
+   RV64GC opcode/operand constraint、target register set、verifier、dump、
+   GreedyRA、spill rewrite、frame finalization、RVC compression 和 Machine
+   emitter。默认 `-S` 已切换到该后端，旧 LIR string emitter 已删除。
 
 ## 当前验证关卡
 
@@ -349,7 +350,7 @@ case 返回 `acc + base(args)`，recursive case 用模 `2^32` 加法结合律把
 
 ## 2026-05-18 indexed load/store immediate lowering
 
-RV64GC 后端在 `src/codegen/riscv/emit/place.rs` 中识别
+RV64GC 后端在 LIR/Machine lowering 中识别
 `Index(Deref(simple_ptr), const, stride)`。当 `const * stride * 4` 落在
 imm12 范围内时，load/store 直接发成 `lw/sw/flw/fsw imm(base)`，而不是先
 `addi` 算出元素地址再访问 `0(addr)`。

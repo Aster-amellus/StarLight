@@ -147,10 +147,9 @@ BENCH_CASES="h-1-01 h-1-02 h-1-03 h-9-01 h-9-02 h-9-03" \
 - 已完成第一步：simple i32 operands 的通用 binary lowering 改为
   `lhs -> t0`、`rhs -> t1`、`op t0, t0, t1`，不再固定生成
   `mv t1, t0`。该规则不重排非交换运算，也不处理复杂 place。
-- 梳理 `src/codegen/riscv/emit/value.rs` 和 `src/codegen/riscv/emit/statement.rs`
-  中二元运算的目标寄存器选择，让
-  `dst = dst op rhs`、`dst = lhs op dst`、commutative op 三种情况直接复用
-  目标寄存器。
+- 在 Machine lowering / Machine peephole 中梳理二元运算的目标寄存器选择，
+  让 `dst = dst op rhs`、`dst = lhs op dst`、commutative op 三种情况尽量直接
+  复用目标寄存器。
 - 在 LIR cleanup 中保留 copy coalescing 的可观测统计：删除的 copy 数、
   无法删除的原因、涉及 call-clobber 的边界。
 - 数学依据：对交换律运算 `+/*/&/|/^`，`lhs op rhs == rhs op lhs`，可选择
@@ -165,29 +164,23 @@ BENCH_CASES="h-1-01 h-1-02 h-1-03 h-9-01 h-9-02 h-9-03" \
 
 目标：减少热点循环里由 allocator 决策造成的 spill load/store。
 
-- 已完成第一步：LIR regalloc 从 CFG backedge 推导 natural loop depth，并用
-  `1/8/32/128` 的 loop-depth weight 计算 use density。
-- 该启发式只影响线性扫描里的 spill candidate 排序，不改变 liveness、
-  ABI register class 或 copy coalescing 正确性条件。
-- 已完成 Machine 后端基础层第一步：`src/codegen/riscv/machine/` 现在有
+- 已完成 Machine 后端默认切换：`src/codegen/riscv/machine/` 现在有
   MachineFunction/MachineBlock/MachineInst、RV64GC opcode/operand constraint、
-  target register sets、verifier 和 dump。默认 `-S` 仍走 LIR 字符串 emitter，
-  新层只作为 GreedyRA 前置基础。
-- 已完成 Machine liveness 基础：SlotIndex 使用 instruction early/late
+  target register sets、verifier、dump、frame finalization、RVC compression 和
+  Machine emitter；旧 LIR string emitter 与旧 LIR linear-scan allocator 已删除。
+- 已完成 Machine liveness：SlotIndex 使用 instruction early/late
   slots，live intervals 保留 hole，记录 use/def slots、fixed physreg
-  use/def 和跨 call 状态。它还没有参与默认 `-S` 发射。
-- 已完成 Machine allocation matrix 与 GreedyRA skeleton：matrix 能检查
+  use/def 和跨 call 状态。
+- 已完成 Machine allocation matrix 与 GreedyRA：matrix 能检查
   vreg/physreg/fixed-reg 干扰并支持 assign/unassign；allocator 能按 priority
   分配、用 C/RVC compact GPR 做次级选择，具备 eviction/cascade 入口，并把
-  不可分配 interval 记录为 split/spill plan。它仍是实验层，尚未做真实
-  live-range split 或 rewrite。
-- 已完成 Machine spill rewrite 基础：spilled vreg 会拿到独立 frame object，
+  不可分配 interval 记录为 split/spill plan。真实 live-range split 仍未实现。
+- 已完成 Machine spill rewrite：spilled vreg 会拿到独立 frame object，
   use 前插入 `pseudo.spill.load`，def 后插入 `pseudo.spill.store`，并返回
   rewrite 后新建 vreg。GreedyRA driver 已经接成 `allocate -> rewrite ->
-  re-run` 主循环，rewrite 轮次、reload/store 数量进入 stats，并提供
-  `allocate_in_place` 给后续 Machine emitter 使用。
-- 后续不再继续强化旧 linear scan。完整 GreedyRA 的顺序是：
-  `LIR -> Machine lowering -> frame finalization -> Machine emission/compression`。
+  re-run` 主循环，rewrite 轮次、reload/store 数量进入 stats。
+- 后续不再恢复旧 linear scan。默认后端顺序是：
+  `LIR -> Machine lowering -> GreedyRA -> frame finalization -> Machine emission/compression`。
 - C/RVC 进入新 allocator 的方式是 target cost hook：compact GPR 只作为
   次级 tie-breaker，不能压过 spill cost。实际 `c.*` 发射或 assembler
   compression 统计放在 RA 后 compression/emit 阶段。

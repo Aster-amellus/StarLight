@@ -120,7 +120,10 @@ fn is_move_like(line: &str) -> bool {
 
 fn jumps_to_next_label(line: &str, following: &[String]) -> bool {
     let trimmed = line.trim();
-    let Some(target) = trimmed.strip_prefix("j ") else {
+    let Some(target) = trimmed
+        .strip_prefix("j ")
+        .or_else(|| trimmed.strip_prefix("c.j "))
+    else {
         return false;
     };
     let Some(next_label) = following
@@ -132,51 +135,6 @@ fn jumps_to_next_label(line: &str, following: &[String]) -> bool {
     };
     let target_label = format!("{target}:");
     next_label == target_label.as_str()
-}
-
-pub(crate) fn emit_and_imm_or_li_and(
-    out: &mut Vec<String>,
-    dst: &str,
-    src: &str,
-    imm: i64,
-    tmp: &str,
-) {
-    if is_imm12(imm) {
-        out.push(format!("\tandi {dst}, {src}, {imm}"));
-    } else {
-        out.push(format!("\tli {tmp}, {imm}"));
-        out.push(format!("\tand {dst}, {src}, {tmp}"));
-    }
-}
-
-pub(crate) fn emit_or_imm_or_li_or(
-    out: &mut Vec<String>,
-    dst: &str,
-    src: &str,
-    imm: i64,
-    tmp: &str,
-) {
-    if is_imm12(imm) {
-        out.push(format!("\tori {dst}, {src}, {imm}"));
-    } else {
-        out.push(format!("\tli {tmp}, {imm}"));
-        out.push(format!("\tor {dst}, {src}, {tmp}"));
-    }
-}
-
-pub(crate) fn emit_xor_imm_or_li_xor(
-    out: &mut Vec<String>,
-    dst: &str,
-    src: &str,
-    imm: i64,
-    tmp: &str,
-) {
-    if is_imm12(imm) {
-        out.push(format!("\txori {dst}, {src}, {imm}"));
-    } else {
-        out.push(format!("\tli {tmp}, {imm}"));
-        out.push(format!("\txor {dst}, {src}, {tmp}"));
-    }
 }
 
 pub(crate) fn emit_addi_or_li_add(
@@ -306,40 +264,6 @@ pub(crate) fn emit_load_double(
         out.push(format!("\tadd {tmp}, {base}, {tmp}"));
         out.push(format!("\tfld {dst}, 0({tmp})"));
     }
-}
-
-pub(crate) fn emit_move_float_reg(out: &mut Vec<String>, dst: &str, src: &str) {
-    if dst != src {
-        out.push(format!("\tfsgnj.s {dst}, {src}, {src}"));
-    }
-}
-
-pub(crate) fn emit_signed_div_pow2(out: &mut Vec<String>, divisor: i32) {
-    if divisor == 1 {
-        return;
-    }
-    let shift = divisor.trailing_zeros();
-    let mask = divisor - 1;
-    out.push("\tsraiw t1, t0, 31".to_string());
-    emit_and_imm_or_li_and(out, "t1", "t1", i64::from(mask), "t6");
-    out.push("\taddw t0, t0, t1".to_string());
-    out.push(format!("\tsraiw t0, t0, {shift}"));
-}
-
-pub(crate) fn emit_signed_rem_pow2(out: &mut Vec<String>, divisor: i32) {
-    if divisor == 1 {
-        out.push("\tli t0, 0".to_string());
-        return;
-    }
-    let shift = divisor.trailing_zeros();
-    let mask = divisor - 1;
-    out.push("\tmv t1, t0".to_string());
-    out.push("\tsraiw t3, t0, 31".to_string());
-    emit_and_imm_or_li_and(out, "t3", "t3", i64::from(mask), "t6");
-    out.push("\taddw t0, t0, t3".to_string());
-    out.push(format!("\tsraiw t0, t0, {shift}"));
-    out.push(format!("\tslliw t0, t0, {shift}"));
-    out.push("\tsubw t0, t1, t0".to_string());
 }
 
 pub(crate) fn emit_adjust_sp(out: &mut Vec<String>, amount: i64) {

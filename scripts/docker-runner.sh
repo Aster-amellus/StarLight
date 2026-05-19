@@ -301,6 +301,10 @@ run_case() {
 
   normalize_sysy_output "$stdout_file" "$status"
   cat "$stdout_file"
+  if [[ "$status" == "124" ]] || is_runtime_signal_status "$status" "$stderr_file"; then
+    return "$status"
+  fi
+  return 0
 }
 
 run_functional() {
