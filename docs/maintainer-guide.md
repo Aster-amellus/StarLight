@@ -61,7 +61,8 @@ compiler input.sy --emit-lir -o output.lir
    ```
 
 3. 在 `src/mir/passes/lib.rs` 注册 `pub mod <name>;`。
-4. 只在有明确收益和测试后插入 `run_o1_passes`。
+4. 只在有明确收益和测试后插入 `src/mir/passes/pipeline.rs` 的
+   `o1_pipeline()`。
 5. 在 `tests/mir_passes.rs` 或拆分后的对应测试文件补 positive 和 negative case。
 6. 在 `docs/optimization-principles.md` 或 `docs/next-design.md` 说明证明条件。
 
@@ -72,6 +73,21 @@ Pass 内必须维护：
 - local/place/type 一致。
 - 删除或重建 block/local 后 remap ID。
 - 不把可能 may-alias 的内存操作当 no-alias。
+
+MIR pass runner 位于 `src/mir/pass_manager.rs`。现阶段 `MirPass::run`
+仍是兼容入口；需要统计或 analysis invalidation 时，可以覆盖
+`run_with_context` 并返回 `PreservedAnalyses`。新增 pass 先返回
+`PreservedAnalyses::None` 是安全默认值，等 pass 的保留分析能被证明后再收窄。
+
+调试命令：
+
+```sh
+compiler testcase.sy -S -O1 -o /tmp/testcase.s --verify-each
+compiler testcase.sy -S -O1 -o /tmp/testcase.s --dump-before simplify-cfg --dump-after simplify-cfg
+compiler testcase.sy -S -O1 -o /tmp/testcase.s --print-pass-stats --time-passes
+```
+
+这些 flag 只影响 MIR O1 pipeline 的 stderr 诊断，不改变默认输出文件。
 
 ## 添加 LIR 或 Machine 优化
 
@@ -125,7 +141,15 @@ MIR pass：
 
 ```sh
 cargo test --test mir_passes <pass_name>
+cargo test --test mir pass_manager_records_stats_and_verifies_each_pass
 compiler testcase.sy --emit-mir -o /tmp/testcase.mir -O1
+```
+
+MIR verifier：
+
+```sh
+cargo test --test mir mir_verifier
+compiler testcase.sy -S -O1 -o /tmp/testcase.s --verify-each
 ```
 
 Backend：
@@ -169,4 +193,3 @@ Whenever code behavior changes:
 - Update `docs/next-design.md` when a roadmap item lands or becomes obsolete.
 
 Do not leave new project facts only in chat history.
-

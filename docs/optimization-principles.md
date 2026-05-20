@@ -248,6 +248,21 @@ if x < c then true_edge: x in [l, min(u, c-1)]
 - 对 signed div/rem 必须保留除零和 `INT_MIN / -1` 等边界。
 - 循环中的 range 需要 widening，否则可能不收敛。
 
+当前实现边界：
+
+- `src/mir/analysis/range.rs` 只实现 i32 signed interval facts。
+- `join` 为保证有限高度，在 incoming fact 扩张当前区间时直接升为 unknown；
+  当前阶段不做 widening threshold 或 disjoint set 表示。
+- `Add/Sub/Mul` 只有端点计算不溢出时保留 range，否则退回 unknown。
+- `Div/Rem` 遇到可能除零或 `INT_MIN / -1` 时退回 unknown。
+- `SwitchBool` 对同 block 内 `x <op> const` 的判别式做 edge refinement。
+- 第一批 consumer 是 `%/2^k` 与 `/2^k` 的非负性证明；不是数组越界证明，
+  也不是 MemorySSA。
+
+UseDef 是另一个基础分析：`src/mir/analysis/use_def.rs` 只记录 local 的
+definition/use/write location。它不证明内存别名，也不把 store through pointer
+当作 scalar local definition；memory 相关事实仍由 `AliasFacts` 负责。
+
 ## Register Allocation 与干涉图
 
 寄存器分配可建模为图着色：
@@ -326,4 +341,3 @@ StarLight 已有 assembly cleanup 处理一部分 fallthrough jump 和 branch-ov
 - 保守优化和激进优化分开。
 - 激进优化必须有 targeted benchmark 和 negative tests。
 - 一旦证明条件不满足，pass 应直接放弃，不做“看起来差不多”的改写。
-

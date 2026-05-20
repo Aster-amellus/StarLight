@@ -92,6 +92,18 @@ pub fn compile_to_lir_dump(source: &str, options: CompileOptions) -> Result<Stri
 pub fn compile_to_lir_dump_via_ssa(source: &str, options: CompileOptions) -> Result<String, CompileError>;
 ```
 
+调试入口是 additive 的，不改变默认 API 行为：
+
+```rust
+pub struct CompilerDebugOptions {
+    pub mir: mir::MirPassDebugOptions,
+}
+
+pub fn compile_to_asm_with_debug(source: &str, options: CompileOptions, debug: &CompilerDebugOptions) -> Result<String, CompileError>;
+pub fn build_lir_with_debug(source: &str, options: CompileOptions, debug: &CompilerDebugOptions) -> Result<lir::LirProgram, CompileError>;
+pub fn build_ssa_with_debug(source: &str, options: CompileOptions, debug: &CompilerDebugOptions) -> Result<ssa::SsaProgram, CompileError>;
+```
+
 核心调用链：
 
 ```text
@@ -127,6 +139,13 @@ compiler testcase.sy --emit-lir -o testcase.lir
 LIR cleanup 和后端 peephole。当前 O1 仍是保守流水线：只做可证明等价的
 MIR/SSA/LIR 局部优化和目标相关清理；不做 MemorySSA、图染色寄存器分配
 或复杂循环变换。
+
+MIR O1 由 `src/mir/pass_manager.rs` 中的 `run_mir_pipeline` 驱动，
+`src/mir/passes/pipeline.rs` 负责维护 pass 顺序。默认路径不额外运行
+MIR verifier，以兼容第一个 CFG cleanup 前仍保留的语义不可达块；
+`--verify-each` 会在每个 pass 后再次验证。
+`--dump-before <pass>`、`--dump-after <pass>`、`--print-pass-stats` 和
+`--time-passes` 只向 stderr 输出调试信息，不改变 `-o` 文件内容。
 
 `main` 会启动 64 MiB 栈的 worker thread。这个设计是为了应对深递归表达式、深嵌套语句和大测试样例，避免默认线程栈不足。
 

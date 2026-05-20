@@ -1,3 +1,8 @@
+use starlight_compiler::error::CompileError;
+use starlight_compiler::mir::{
+    BasicBlockId, MirPass, MirPassContext, MirPassDebugOptions, MirProgram, Terminator,
+    run_mir_pipeline, verify_mir_program,
+};
 use starlight_compiler::{build_mir, compile_to_mir_dump};
 
 fn mir_dump(source: &str) -> String {
@@ -113,4 +118,107 @@ fn builds_mir_for_all_functional_cases_inner() {
         checked += 1;
     }
     assert!(checked > 0);
+}
+
+#[test]
+fn mir_verifier_rejects_invalid_block_target() {
+    let mut program = checked_mir("int main(){ return 0; }");
+    let function = &mut program.functions[0];
+    let entry = function.entry;
+    let block = match function.blocks.get_mut(entry) {
+        Some(block) => block,
+        None => panic!("missing entry block"),
+    };
+    block.terminator = Terminator::Goto(BasicBlockId::from_raw(999));
+
+    let err = match verify_mir_program(&program) {
+        Ok(()) => panic!("expected verifier to reject invalid target"),
+        Err(err) => err.to_string(),
+    };
+    assert!(err.contains("target bb999 is invalid"));
+}
+
+#[test]
+fn mir_verifier_rejects_return_type_mismatch() {
+    let mut program = checked_mir("int main(){ return 0; }");
+    let function = &mut program.functions[0];
+    let entry = function.entry;
+    let block = match function.blocks.get_mut(entry) {
+        Some(block) => block,
+        None => panic!("missing entry block"),
+    };
+    block.terminator = Terminator::Return(None);
+
+    let err = match verify_mir_program(&program) {
+        Ok(()) => panic!("expected verifier to reject missing return value"),
+        Err(err) => err.to_string(),
+    };
+    assert!(err.contains("non-void function returns without a value"));
+}
+
+#[test]
+fn mir_verifier_rejects_call_argument_mismatch() {
+    let mut program = checked_mir(
+        r#"
+        int id(int x) { return x; }
+        int main() { return id(1); }
+        "#,
+    );
+    let mut changed = false;
+    for function in &mut program.functions {
+        for (_, block) in function.blocks.iter_mut() {
+            if let Terminator::Call { args, .. } = &mut block.terminator {
+                args.clear();
+                changed = true;
+                break;
+            }
+        }
+        if changed {
+            break;
+        }
+    }
+    assert!(changed);
+
+    let err = match verify_mir_program(&program) {
+        Ok(()) => panic!("expected verifier to reject bad call args"),
+        Err(err) => err.to_string(),
+    };
+    assert!(err.contains("call argument count mismatch"));
+}
+
+#[test]
+fn pass_manager_records_stats_and_verifies_each_pass() {
+    let mut program = checked_mir("int main(){ return 0; }");
+    let mut passes: Vec<Box<dyn MirPass>> = vec![Box::new(NoopPass)];
+    let mut ctx = MirPassContext::new(MirPassDebugOptions {
+        verify_each: true,
+        time_passes: true,
+        ..MirPassDebugOptions::default()
+    });
+
+    if let Err(err) = run_mir_pipeline(&mut program, &mut passes, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(ctx.stats.pass_count("noop"), 1);
+    assert_eq!(ctx.stats.runs().len(), 1);
+}
+
+struct NoopPass;
+
+impl MirPass for NoopPass {
+    fn name(&self) -> &'static str {
+        "noop"
+    }
+
+    fn run(&mut self, _program: &mut MirProgram) -> Result<(), CompileError> {
+        Ok(())
+    }
+}
+
+fn checked_mir(source: &str) -> MirProgram {
+    match build_mir(source) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    }
 }

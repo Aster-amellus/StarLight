@@ -6,8 +6,8 @@ use std::process::ExitCode;
 use std::thread;
 
 use starlight_compiler::{
-    CompileOptions, compile_to_asm, compile_to_hir_dump, compile_to_lir_dump, compile_to_mir_dump,
-    compile_to_ssa_dump_with_options,
+    CompileOptions, CompilerDebugOptions, compile_to_asm_with_debug, compile_to_hir_dump,
+    compile_to_lir_dump_with_debug, compile_to_mir_dump_with_debug, compile_to_ssa_dump_with_debug,
 };
 
 #[derive(Debug)]
@@ -16,6 +16,7 @@ struct Cli {
     output: String,
     optimize: bool,
     mode: OutputMode,
+    debug: CompilerDebugOptions,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,25 +56,34 @@ fn run() -> Result<(), String> {
     let source = fs::read_to_string(&cli.input)
         .map_err(|err| format!("failed to read '{}': {err}", cli.input))?;
     let output = match cli.mode {
-        OutputMode::Assembly => compile_to_asm(
+        OutputMode::Assembly => compile_to_asm_with_debug(
             &source,
             CompileOptions {
                 optimize: cli.optimize,
             },
+            &cli.debug,
         ),
         OutputMode::Hir => compile_to_hir_dump(&source),
-        OutputMode::Lir => compile_to_lir_dump(
+        OutputMode::Lir => compile_to_lir_dump_with_debug(
             &source,
             CompileOptions {
                 optimize: cli.optimize,
             },
+            &cli.debug,
         ),
-        OutputMode::Mir => compile_to_mir_dump(&source),
-        OutputMode::Ssa => compile_to_ssa_dump_with_options(
+        OutputMode::Mir => compile_to_mir_dump_with_debug(
             &source,
             CompileOptions {
                 optimize: cli.optimize,
             },
+            &cli.debug,
+        ),
+        OutputMode::Ssa => compile_to_ssa_dump_with_debug(
+            &source,
+            CompileOptions {
+                optimize: cli.optimize,
+            },
+            &cli.debug,
         ),
     }
     .map_err(|err| err.to_string())?;
@@ -85,6 +95,7 @@ fn parse_cli(args: Vec<String>) -> Result<Cli, String> {
     let mut output = None;
     let mut mode = None;
     let mut optimize = false;
+    let mut debug = CompilerDebugOptions::default();
     let mut i = 0;
 
     while i < args.len() {
@@ -111,6 +122,38 @@ fn parse_cli(args: Vec<String>) -> Result<Cli, String> {
             }
             "-O1" => {
                 optimize = true;
+                i += 1;
+            }
+            "--verify-each" => {
+                debug.mir.verify_each = true;
+                i += 1;
+            }
+            "--dump-before" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--dump-before requires a pass name".to_string())?;
+                if value.starts_with('-') {
+                    return Err("--dump-before requires a pass name".to_string());
+                }
+                debug.mir.dump_before.push(value.clone());
+                i += 2;
+            }
+            "--dump-after" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--dump-after requires a pass name".to_string())?;
+                if value.starts_with('-') {
+                    return Err("--dump-after requires a pass name".to_string());
+                }
+                debug.mir.dump_after.push(value.clone());
+                i += 2;
+            }
+            "--print-pass-stats" => {
+                debug.mir.print_pass_stats = true;
+                i += 1;
+            }
+            "--time-passes" => {
+                debug.mir.time_passes = true;
                 i += 1;
             }
             "-o" => {
@@ -140,6 +183,7 @@ fn parse_cli(args: Vec<String>) -> Result<Cli, String> {
             "missing output mode; pass -S, --emit-hir, --emit-mir, --emit-ssa, or --emit-lir"
                 .to_string()
         })?,
+        debug,
     })
 }
 
@@ -167,7 +211,17 @@ mod tests {
 
     #[test]
     fn parses_assembly_mode() {
-        let cli = match parse_cli(args(&["testcase.sy", "-S", "-o", "testcase.s", "-O1"])) {
+        let cli = match parse_cli(args(&[
+            "testcase.sy",
+            "-S",
+            "-o",
+            "testcase.s",
+            "-O1",
+            "--verify-each",
+            "--dump-before",
+            "simplify-cfg",
+            "--time-passes",
+        ])) {
             Ok(cli) => cli,
             Err(err) => panic!("{err}"),
         };
@@ -175,6 +229,9 @@ mod tests {
         assert_eq!(cli.output, "testcase.s");
         assert!(cli.optimize);
         assert_eq!(cli.mode, OutputMode::Assembly);
+        assert!(cli.debug.mir.verify_each);
+        assert_eq!(cli.debug.mir.dump_before, vec!["simplify-cfg"]);
+        assert!(cli.debug.mir.time_passes);
     }
 
     #[test]
@@ -238,5 +295,14 @@ mod tests {
             Err(err) => err,
         };
         assert!(err.contains("mutually exclusive"));
+    }
+
+    #[test]
+    fn rejects_missing_dump_pass_name() {
+        let err = match parse_cli(args(&["testcase.sy", "-S", "--dump-after", "-o", "out"])) {
+            Ok(_) => panic!("expected parse_cli to reject missing dump pass name"),
+            Err(err) => err,
+        };
+        assert!(err.contains("--dump-after requires a pass name"));
     }
 }

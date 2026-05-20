@@ -86,6 +86,16 @@ STARLIGHT_SKIP_BENCH=1 scripts/docker-test.sh
 STARLIGHT_SKIP_NEO=1 scripts/docker-test.sh
 ```
 
+MIR O1 debugging flags:
+
+```sh
+compiler testcase.sy -S -O1 -o testcase.s --verify-each
+compiler testcase.sy -S -O1 -o testcase.s --dump-before simplify-cfg --dump-after simplify-cfg
+compiler testcase.sy -S -O1 -o testcase.s --print-pass-stats --time-passes
+```
+
+These flags print diagnostics to stderr and do not change the output file.
+
 The functional runner writes real comparison artifacts under
 `temp_result/docker-functional-all/`: each case directory contains generated
 HIR (`*.hir`), generated MIR (`*.mir`), generated assembly (`*.s`), linked ELF,
