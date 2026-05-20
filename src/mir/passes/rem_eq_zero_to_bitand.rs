@@ -1,5 +1,8 @@
 use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType, SymbolId, SymbolKind};
+use crate::mir::analysis::range::RangeState;
+use crate::mir::analysis::use_def::UseDef;
+use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use std::collections::{HashMap, HashSet};
 
@@ -18,15 +21,40 @@ impl MirPass for RemEqZeroToBitAnd {
     fn run(&mut self, program: &mut MirProgram) -> Result<(), CompileError> {
         let facts = analyze_program_nonnegative(program)?;
         for function in &mut program.functions {
-            optimize_function(function, facts.function(function.symbol));
+            let use_def = UseDef::new(function);
+            optimize_function(function, facts.function(function.symbol), &use_def);
         }
         Ok(())
     }
+
+    fn run_with_context(
+        &mut self,
+        program: &mut MirProgram,
+        ctx: &mut MirPassContext,
+    ) -> Result<PreservedAnalyses, CompileError> {
+        let facts = analyze_program_nonnegative(program)?;
+        let use_defs = program
+            .functions
+            .iter()
+            .map(|function| (function.symbol, ctx.analyses.use_def(function).clone()))
+            .collect::<Vec<_>>();
+        for function in &mut program.functions {
+            let use_def = use_defs
+                .iter()
+                .find_map(|(symbol, use_def)| (*symbol == function.symbol).then_some(use_def))
+                .unwrap_or_else(|| unreachable!("use-def was built for every function"));
+            optimize_function(function, facts.function(function.symbol), use_def);
+        }
+        Ok(PreservedAnalyses::None)
+    }
 }
 
-fn optimize_function(function: &mut MirFunction, facts: Option<&FunctionNonNegativeFacts>) {
+fn optimize_function(
+    function: &mut MirFunction,
+    facts: Option<&FunctionNonNegativeFacts>,
+    use_def: &UseDef,
+) {
     let block_ids = function.blocks.ids().collect::<Vec<_>>();
-    let use_counts = local_use_counts(function);
 
     for block_id in block_ids {
         let in_state = facts
@@ -36,14 +64,14 @@ fn optimize_function(function: &mut MirFunction, facts: Option<&FunctionNonNegat
             continue;
         };
 
-        rewrite_zero_divisibility_guard(block, &use_counts);
+        rewrite_zero_divisibility_guard(block, use_def);
         if let Some(state) = in_state {
             rewrite_nonnegative_pow2_arithmetic(block, state);
         }
     }
 }
 
-fn rewrite_zero_divisibility_guard(block: &mut BasicBlock, use_counts: &HashMap<u32, usize>) {
+fn rewrite_zero_divisibility_guard(block: &mut BasicBlock, use_def: &UseDef) {
     let rewrite_idx = {
         let Terminator::SwitchBool { discr, .. } = &block.terminator else {
             return;
@@ -62,7 +90,7 @@ fn rewrite_zero_divisibility_guard(block: &mut BasicBlock, use_counts: &HashMap<
         //   _cond = _rem == 0
         //   switchBool(_cond)
         if let Some(rem_local) = match_eq_ne_zero(discr_def, discr_local) {
-            if use_counts.get(&rem_local.raw()).copied().unwrap_or(0) != 1 {
+            if use_def.local_use_count(rem_local) != 1 {
                 return;
             }
             find_rem_by_pow2_before(block, rem_local, discr_def_idx).map(|(idx, _)| idx)
@@ -73,7 +101,7 @@ fn rewrite_zero_divisibility_guard(block: &mut BasicBlock, use_counts: &HashMap<
         //
         // 只有你的 MIR 允许整数作为 SwitchBool 判别值时，这个分支才有意义。
         } else if match_rem_switch(discr_def, discr_local).is_some() {
-            if use_counts.get(&discr_local.raw()).copied().unwrap_or(0) != 1 {
+            if use_def.local_use_count(discr_local) != 1 {
                 return;
             }
             Some(discr_def_idx)
@@ -87,14 +115,15 @@ fn rewrite_zero_divisibility_guard(block: &mut BasicBlock, use_counts: &HashMap<
     }
 }
 
-fn rewrite_nonnegative_pow2_arithmetic(block: &mut BasicBlock, mut state: Vec<bool>) {
+fn rewrite_nonnegative_pow2_arithmetic(block: &mut BasicBlock, state: Vec<bool>) {
+    let mut state = RangeState::from_nonnegative_bools(&state);
     for statement in &mut block.statements {
         rewrite_nonnegative_pow2_statement(statement, &state);
-        transfer_statement_nonnegative(statement, &mut state);
+        state.transfer_statement(statement);
     }
 }
 
-fn rewrite_nonnegative_pow2_statement(statement: &mut Statement, state: &[bool]) {
+fn rewrite_nonnegative_pow2_statement(statement: &mut Statement, state: &RangeState) {
     let Statement::Assign {
         rvalue:
             Rvalue::Binary {
@@ -108,7 +137,7 @@ fn rewrite_nonnegative_pow2_statement(statement: &mut Statement, state: &[bool])
     else {
         return;
     };
-    if !operand_is_nonnegative(lhs, state) {
+    if !state.operand_is_nonnegative(lhs) {
         return;
     }
     let Operand::Const(ConstValue::I32(divisor)) = rhs else {
@@ -593,95 +622,6 @@ fn const_i32(operand: &Operand) -> Option<i32> {
     match operand {
         Operand::Const(ConstValue::I32(value)) => Some(*value),
         _ => None,
-    }
-}
-
-fn local_use_counts(function: &MirFunction) -> HashMap<u32, usize> {
-    let mut counts = HashMap::new();
-    for (_, block) in function.blocks.iter() {
-        for statement in &block.statements {
-            count_statement_uses(statement, &mut counts);
-        }
-        count_terminator_uses(&block.terminator, &mut counts);
-    }
-    counts
-}
-
-fn count_statement_uses(statement: &Statement, counts: &mut HashMap<u32, usize>) {
-    match statement {
-        Statement::Assign { place, rvalue } => {
-            count_place_address_uses(place, counts);
-            count_rvalue_uses(rvalue, counts);
-        }
-        Statement::Store { address, value, .. } => {
-            count_operand_uses(address, counts);
-            count_operand_uses(value, counts);
-        }
-        Statement::ZeroInit { place, .. } => count_place_address_uses(place, counts),
-    }
-}
-
-fn count_terminator_uses(terminator: &Terminator, counts: &mut HashMap<u32, usize>) {
-    match terminator {
-        Terminator::SwitchBool { discr, .. } => count_operand_uses(discr, counts),
-        Terminator::Call {
-            args, destination, ..
-        } => {
-            for arg in args {
-                count_operand_uses(arg, counts);
-            }
-            if let Some(destination) = destination {
-                count_place_address_uses(destination, counts);
-            }
-        }
-        Terminator::Return(Some(value)) => count_operand_uses(value, counts),
-        Terminator::Goto(_) | Terminator::Return(None) | Terminator::Unreachable => {}
-    }
-}
-
-fn count_rvalue_uses(rvalue: &Rvalue, counts: &mut HashMap<u32, usize>) {
-    match rvalue {
-        Rvalue::Use(operand) => count_operand_uses(operand, counts),
-        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
-            count_operand_uses(arg, counts);
-        }
-        Rvalue::Binary { lhs, rhs, .. } => {
-            count_operand_uses(lhs, counts);
-            count_operand_uses(rhs, counts);
-        }
-        Rvalue::AddressOf(place) | Rvalue::Load(place) => count_place_uses(place, counts),
-    }
-}
-
-fn count_operand_uses(operand: &Operand, counts: &mut HashMap<u32, usize>) {
-    if let Operand::Copy(place) | Operand::Move(place) = operand {
-        count_place_uses(place, counts);
-    }
-}
-
-fn count_place_uses(place: &Place, counts: &mut HashMap<u32, usize>) {
-    match place {
-        Place::Local(local) | Place::Deref(local) => {
-            *counts.entry(local.raw()).or_default() += 1;
-        }
-        Place::Index { base, index, .. } => {
-            count_place_uses(base, counts);
-            count_operand_uses(index, counts);
-        }
-        Place::Global(_) => {}
-    }
-}
-
-fn count_place_address_uses(place: &Place, counts: &mut HashMap<u32, usize>) {
-    match place {
-        Place::Local(_) | Place::Global(_) => {}
-        Place::Deref(local) => {
-            *counts.entry(local.raw()).or_default() += 1;
-        }
-        Place::Index { base, index, .. } => {
-            count_place_uses(base, counts);
-            count_operand_uses(index, counts);
-        }
     }
 }
 

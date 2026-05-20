@@ -2,6 +2,8 @@ use std::collections::HashSet;
 
 use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
+use crate::mir::analysis::range::{RangeFacts, RangeState};
+use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::{
     BasicBlock, LocalId, MirBinaryOp, MirFunction, MirProgram, MirUnaryOp, Operand, Place, Rvalue,
@@ -17,21 +19,49 @@ impl MirPass for BitPackSimplify {
 
     fn run(&mut self, program: &mut MirProgram) -> Result<(), CompileError> {
         for function in &mut program.functions {
-            simplify_function(function);
+            let range_facts = RangeFacts::new(function);
+            simplify_function(function, &range_facts);
         }
         Ok(())
     }
-}
 
-fn simplify_function(function: &mut MirFunction) {
-    for (_, block) in function.blocks.iter_mut() {
-        simplify_block(block);
+    fn run_with_context(
+        &mut self,
+        program: &mut MirProgram,
+        ctx: &mut MirPassContext,
+    ) -> Result<PreservedAnalyses, CompileError> {
+        let range_facts = program
+            .functions
+            .iter()
+            .map(|function| (function.symbol, ctx.analyses.range_facts(function).clone()))
+            .collect::<Vec<_>>();
+        for function in &mut program.functions {
+            let facts = range_facts
+                .iter()
+                .find_map(|(symbol, facts)| (*symbol == function.symbol).then_some(facts))
+                .unwrap_or_else(|| unreachable!("range facts were built for every function"));
+            simplify_function(function, facts);
+        }
+        Ok(PreservedAnalyses::None)
     }
 }
 
-fn simplify_block(block: &mut BasicBlock) {
+fn simplify_function(function: &mut MirFunction, range_facts: &RangeFacts) {
+    let block_ids = function.blocks.ids().collect::<Vec<_>>();
+    for block_id in block_ids {
+        let range_state = range_facts
+            .in_state(function, block_id)
+            .cloned()
+            .unwrap_or_else(|| RangeState::unknown(function.locals.len()));
+        let Some(block) = function.blocks.get_mut(block_id) else {
+            continue;
+        };
+        simplify_block(block, range_state);
+    }
+}
+
+fn simplify_block(block: &mut BasicBlock, mut range_state: RangeState) {
     let mut bool_locals = HashSet::new();
-    let mut nonnegative_locals = HashSet::new();
     let mut low_zero_locals = HashSet::new();
 
     for statement in &mut block.statements {
@@ -44,22 +74,19 @@ fn simplify_block(block: &mut BasicBlock) {
         };
 
         bool_locals.remove(local);
-        nonnegative_locals.remove(local);
         low_zero_locals.remove(local);
 
         rewrite_mul2_to_shl(rvalue);
-        rewrite_nonnegative_div2_to_shr(rvalue, &nonnegative_locals);
+        rewrite_nonnegative_div2_to_shr(rvalue, &range_state);
         rewrite_pack_add_to_or(rvalue, &bool_locals, &low_zero_locals);
 
         if rvalue_is_bool(rvalue, &bool_locals) {
             bool_locals.insert(*local);
         }
-        if rvalue_is_nonnegative(rvalue, &bool_locals, &nonnegative_locals) {
-            nonnegative_locals.insert(*local);
-        }
         if rvalue_low_bit_zero(rvalue, &low_zero_locals) {
             low_zero_locals.insert(*local);
         }
+        range_state.transfer_statement(statement);
     }
 }
 
@@ -80,14 +107,14 @@ fn rewrite_mul2_to_shl(rvalue: &mut Rvalue) {
     }
 }
 
-fn rewrite_nonnegative_div2_to_shr(rvalue: &mut Rvalue, nonnegative_locals: &HashSet<LocalId>) {
+fn rewrite_nonnegative_div2_to_shr(rvalue: &mut Rvalue, range_state: &RangeState) {
     let Rvalue::Binary { op, lhs, rhs, ty } = rvalue else {
         return;
     };
     if *op == MirBinaryOp::Div
         && *ty == ScalarType::I32
         && is_i32_const(rhs, 2)
-        && operand_is_nonnegative(lhs, &HashSet::new(), nonnegative_locals)
+        && range_state.operand_is_nonnegative(lhs)
     {
         *op = MirBinaryOp::Shr;
         *rhs = Operand::Const(ConstValue::I32(1));
@@ -140,44 +167,6 @@ fn rvalue_is_bool(rvalue: &Rvalue, bool_locals: &HashSet<LocalId>) -> bool {
     }
 }
 
-fn rvalue_is_nonnegative(
-    rvalue: &Rvalue,
-    bool_locals: &HashSet<LocalId>,
-    nonnegative_locals: &HashSet<LocalId>,
-) -> bool {
-    match rvalue {
-        Rvalue::Use(operand) => operand_is_nonnegative(operand, bool_locals, nonnegative_locals),
-        Rvalue::Unary { .. } | Rvalue::Cast { .. } | Rvalue::AddressOf(_) | Rvalue::Load(_) => {
-            false
-        }
-        Rvalue::Binary { op, lhs, rhs, .. } if rvalue_is_bool(rvalue, bool_locals) => {
-            let _ = (op, lhs, rhs);
-            true
-        }
-        Rvalue::Binary {
-            op: MirBinaryOp::BitAnd,
-            lhs,
-            rhs,
-            ..
-        } => const_nonnegative(lhs) || const_nonnegative(rhs),
-        Rvalue::Binary {
-            op: MirBinaryOp::Shr,
-            lhs,
-            ..
-        } => operand_is_nonnegative(lhs, bool_locals, nonnegative_locals),
-        Rvalue::Binary {
-            op: MirBinaryOp::BitOr | MirBinaryOp::BitXor,
-            lhs,
-            rhs,
-            ..
-        } => {
-            operand_is_nonnegative(lhs, bool_locals, nonnegative_locals)
-                && operand_is_nonnegative(rhs, bool_locals, nonnegative_locals)
-        }
-        Rvalue::Binary { .. } => false,
-    }
-}
-
 fn rvalue_low_bit_zero(rvalue: &Rvalue, low_zero_locals: &HashSet<LocalId>) -> bool {
     match rvalue {
         Rvalue::Use(operand) => operand_low_bit_zero(operand, low_zero_locals),
@@ -220,22 +209,6 @@ fn operand_is_bool(operand: &Operand, bool_locals: &HashSet<LocalId>) -> bool {
     }
 }
 
-fn operand_is_nonnegative(
-    operand: &Operand,
-    bool_locals: &HashSet<LocalId>,
-    nonnegative_locals: &HashSet<LocalId>,
-) -> bool {
-    match operand {
-        Operand::Const(value) => value.to_i32() >= 0,
-        Operand::Copy(place) | Operand::Move(place) => match place.as_ref() {
-            Place::Local(local) => {
-                bool_locals.contains(local) || nonnegative_locals.contains(local)
-            }
-            Place::Global(_) | Place::Deref(_) | Place::Index { .. } => false,
-        },
-    }
-}
-
 fn operand_low_bit_zero(operand: &Operand, low_zero_locals: &HashSet<LocalId>) -> bool {
     match operand {
         Operand::Const(value) => value.to_i32() & 1 == 0,
@@ -244,10 +217,6 @@ fn operand_low_bit_zero(operand: &Operand, low_zero_locals: &HashSet<LocalId>) -
             Place::Global(_) | Place::Deref(_) | Place::Index { .. } => false,
         },
     }
-}
-
-fn const_nonnegative(operand: &Operand) -> bool {
-    operand_const_i32(operand).is_some_and(|value| value >= 0)
 }
 
 fn const_low_bit_zero(operand: &Operand) -> bool {

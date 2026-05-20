@@ -103,6 +103,33 @@ QEMU timing 是迭代信号，不是最终硬件分数。提交优化前看 pass
 每个任务应独立提交。除纯文档提交外，代码改动至少跑 `cargo test` 和对应
 热点子集；影响后端或 IR 选择的提交必须重新跑 functional/h_functional。
 
+### P0 已完成：MIR Pass Infrastructure
+
+- MIR O1 已从手写局部变量调用改为 `o1_pipeline()` 加 `run_mir_pipeline`。
+- 新增 `MirPassContext`、`MirPassDebugOptions`、`PassStats`、
+  `PreservedAnalyses` 和 `MirAnalysisManager` 骨架。
+- 新增 MIR verifier；默认编译路径不额外验证，以兼容 CFG cleanup 前的语义
+  不可达块，`--verify-each` 可在每个 pass 后验证并把错误归因到具体 pass。
+- 新增 debug flags：`--dump-before`、`--dump-after`、`--print-pass-stats`、
+  `--time-passes`。
+- 这些改动不实现 SCEV、MemorySSA、多面体或 AI autotuning，只提供后续实现
+  所需的验证、统计和失效规则入口。
+
+### P0.5 已完成：UseDef And RangeFacts Substrate
+
+- `MirAnalysisManager` 已从 epoch 骨架升级为 function-level analysis cache，
+  目前缓存 `Cfg`、`DominatorTree`、`LoopInfo`、`AliasFacts`、`UseDef` 和
+  `RangeFacts`。
+- 新增 `UseDef`，记录 MIR local 的 def/use/write location。它只处理 scalar
+  local 层事实，不替代 alias/memory analysis。
+- 新增 `RangeFacts`，实现 i32 signed interval lattice、基础 arithmetic
+  transfer、保守 overflow fallback 和 `SwitchBool` comparison edge refinement。
+- `bit-pack-simplify` 和 `rem-eq-zero-to-bitand` 已迁移到新 nonnegative 查询
+  路径；`rem-eq-zero-to-bitand` 仍保留原有跨函数参数/返回非负推导，避免丢掉
+  已覆盖的 crypto/radix 类 case。
+- 这些改动仍不实现 SCEV-lite、MemorySSA 或数组 noalias range proof；下一步
+  才能把 branch folding、SCEV candidate gate 和 memory cleanup 接到统一事实上。
+
 ### P0 Correctness And Regression
 
 目标：任何性能 pass 都不能重新引入 `STARLIGHT_OUTPUT_FAIL`。
