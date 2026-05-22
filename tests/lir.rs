@@ -6,7 +6,8 @@ use starlight_compiler::hir::{
 };
 use starlight_compiler::lir::{
     LirBlock, LirFunction, LirOperand, LirPlace, LirProgram, LirRvalue, LirStatement,
-    LirTerminator, SsaLirProfitability, VRegDecl, estimate_ssa_lir_profitability, run_lir_cleanup,
+    LirTerminator, SsaLirProfitability, SsaLirSelectionKind, VRegDecl,
+    estimate_ssa_lir_profitability, run_lir_cleanup,
 };
 use starlight_compiler::mir::{BasicBlockId, LocalKind, MirBinaryOp, MirType};
 use starlight_compiler::{
@@ -456,6 +457,202 @@ fn lir_cleanup_hoists_repeated_index_row_bases() {
 }
 
 #[test]
+fn lir_cleanup_reuses_index_row_base_across_block_statements() {
+    let mut vregs = Arena::new();
+    let base = vregs.push(vreg_ty(
+        "base",
+        MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+    ));
+    let row_index = vregs.push(vreg("row"));
+    let col_a = vregs.push(vreg("col_a"));
+    let col_b = vregs.push(vreg("col_b"));
+    let col_c = vregs.push(vreg("col_c"));
+    let first = vregs.push(vreg("first"));
+    let second = vregs.push(vreg("second"));
+    let out = vregs.push(vreg("out"));
+    let row = LirPlace::Index {
+        base: Box::new(LirPlace::Deref(Box::new(copy_vreg(base)))),
+        index: copy_vreg(row_index),
+        stride: 500,
+        element: ScalarType::I32,
+    };
+    let mut blocks = Arena::new();
+    blocks.push(LirBlock {
+        source: BasicBlockId::from_raw(0),
+        statements: vec![
+            LirStatement::Assign {
+                place: LirPlace::VReg(first),
+                rvalue: LirRvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs: copy_place(LirPlace::Index {
+                        base: Box::new(row.clone()),
+                        index: copy_vreg(col_a),
+                        stride: 1,
+                        element: ScalarType::I32,
+                    }),
+                    rhs: LirOperand::Const(ConstValue::I32(1)),
+                    ty: ScalarType::I32,
+                },
+            },
+            LirStatement::Assign {
+                place: LirPlace::VReg(second),
+                rvalue: LirRvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs: copy_vreg(first),
+                    rhs: copy_place(LirPlace::Index {
+                        base: Box::new(row.clone()),
+                        index: copy_vreg(col_b),
+                        stride: 1,
+                        element: ScalarType::I32,
+                    }),
+                    ty: ScalarType::I32,
+                },
+            },
+            LirStatement::Assign {
+                place: LirPlace::VReg(out),
+                rvalue: LirRvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs: copy_vreg(second),
+                    rhs: copy_place(LirPlace::Index {
+                        base: Box::new(row.clone()),
+                        index: copy_vreg(col_c),
+                        stride: 1,
+                        element: ScalarType::I32,
+                    }),
+                    ty: ScalarType::I32,
+                },
+            },
+        ],
+        terminator: LirTerminator::Return(Some(copy_vreg(out))),
+    });
+    let mut program = one_block_program(vregs, blocks);
+
+    if let Err(err) = run_lir_cleanup(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = program.functions[0]
+        .blocks
+        .get(starlight_compiler::lir::LirBlockId::from_raw(0));
+    let Some(block) = block else {
+        panic!("missing block");
+    };
+    assert_eq!(block.statements.len(), 4);
+    let LirStatement::Assign {
+        place: LirPlace::VReg(row_addr),
+        rvalue: LirRvalue::AddressOf(hoisted_row),
+    } = &block.statements[0]
+    else {
+        panic!("expected hoisted row address");
+    };
+    assert_eq!(hoisted_row, &row);
+    for statement in &block.statements[1..] {
+        let LirStatement::Assign {
+            rvalue: LirRvalue::Binary { lhs, rhs, .. },
+            ..
+        } = statement
+        else {
+            panic!("expected rewritten binary");
+        };
+        if matches!(lhs, LirOperand::Copy(place) if matches!(place.as_ref(), LirPlace::Index { .. }))
+        {
+            assert_index_uses_row_addr(lhs, *row_addr);
+        }
+        if matches!(rhs, LirOperand::Copy(place) if matches!(place.as_ref(), LirPlace::Index { .. }))
+        {
+            assert_index_uses_row_addr(rhs, *row_addr);
+        }
+    }
+}
+
+#[test]
+fn lir_cleanup_does_not_reuse_row_base_across_index_redefinition() {
+    let mut vregs = Arena::new();
+    let base = vregs.push(vreg_ty(
+        "base",
+        MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+    ));
+    let row_index = vregs.push(vreg("row"));
+    let col_a = vregs.push(vreg("col_a"));
+    let col_b = vregs.push(vreg("col_b"));
+    let first = vregs.push(vreg("first"));
+    let out = vregs.push(vreg("out"));
+    let row = LirPlace::Index {
+        base: Box::new(LirPlace::Deref(Box::new(copy_vreg(base)))),
+        index: copy_vreg(row_index),
+        stride: 500,
+        element: ScalarType::I32,
+    };
+    let mut blocks = Arena::new();
+    blocks.push(LirBlock {
+        source: BasicBlockId::from_raw(0),
+        statements: vec![
+            LirStatement::Assign {
+                place: LirPlace::VReg(first),
+                rvalue: LirRvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs: copy_place(LirPlace::Index {
+                        base: Box::new(row.clone()),
+                        index: copy_vreg(col_a),
+                        stride: 1,
+                        element: ScalarType::I32,
+                    }),
+                    rhs: LirOperand::Const(ConstValue::I32(1)),
+                    ty: ScalarType::I32,
+                },
+            },
+            LirStatement::Assign {
+                place: LirPlace::VReg(row_index),
+                rvalue: LirRvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs: copy_vreg(row_index),
+                    rhs: LirOperand::Const(ConstValue::I32(1)),
+                    ty: ScalarType::I32,
+                },
+            },
+            LirStatement::Assign {
+                place: LirPlace::VReg(out),
+                rvalue: LirRvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs: copy_vreg(first),
+                    rhs: copy_place(LirPlace::Index {
+                        base: Box::new(row.clone()),
+                        index: copy_vreg(col_b),
+                        stride: 1,
+                        element: ScalarType::I32,
+                    }),
+                    ty: ScalarType::I32,
+                },
+            },
+        ],
+        terminator: LirTerminator::Return(Some(copy_vreg(out))),
+    });
+    let mut program = one_block_program(vregs, blocks);
+
+    if let Err(err) = run_lir_cleanup(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = program.functions[0]
+        .blocks
+        .get(starlight_compiler::lir::LirBlockId::from_raw(0));
+    let Some(block) = block else {
+        panic!("missing block");
+    };
+    assert!(!block.statements.iter().any(|statement| matches!(
+        statement,
+        LirStatement::Assign {
+            rvalue: LirRvalue::AddressOf(_),
+            ..
+        }
+    )));
+}
+
+#[test]
 fn lir_cleanup_schedules_independent_load_before_alu_use() {
     let mut vregs = Arena::new();
     let addr_a = vregs.push(vreg("addr_a"));
@@ -767,6 +964,33 @@ fn ssa_lir_profitability_rejects_expensive_ssa_path() {
     };
 
     assert!(!estimate.should_lower_via_ssa_with_lir_cost(&direct, &ssa));
+}
+
+#[test]
+fn ssa_lir_selection_reports_costs_and_decision() {
+    let direct = many_statement_lir(MirBinaryOp::Add, 8);
+    let ssa = empty_lir();
+    let estimate = SsaLirProfitability {
+        block_count: 2,
+        phi_count: 1,
+        phi_copy_count: 4,
+        loop_phi_copy_count: 2,
+        estimated_edge_copy_cost: 6,
+    };
+
+    let selection = estimate.select_with_lir_cost(&direct, &ssa);
+
+    assert_eq!(
+        selection.direct_cost,
+        starlight_compiler::lir::lower_ssa::estimate_lir_function_cost(&direct)
+    );
+    assert_eq!(
+        selection.ssa_cost,
+        starlight_compiler::lir::lower_ssa::estimate_lir_function_cost(&ssa)
+    );
+    assert_eq!(selection.pressure_penalty, 10);
+    assert_eq!(selection.selected, SsaLirSelectionKind::Ssa);
+    assert!(selection.uses_ssa());
 }
 
 #[test]

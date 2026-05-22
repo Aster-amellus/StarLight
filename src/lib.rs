@@ -147,20 +147,63 @@ pub fn build_lir_with_debug(
     mir::lower_large_zero_inits(&mut mir_program)?;
     let mut lir_program = lir::lower_mir_to_lir(&mir_program)?;
     if options.optimize {
+        if std::env::var_os("STARLIGHT_DISABLE_SSA_LIR").is_some() {
+            lir::run_lir_cleanup(&mut lir_program)?;
+            return Ok(lir_program);
+        }
+        let force_ssa_lir = std::env::var_os("STARLIGHT_FORCE_SSA_LIR").is_some();
         let mut ssa_program = ssa::build_ssa(&mir_program)?;
         ssa::optimize_ssa(&mut ssa_program);
         let mut ssa_lir_program = lir::lower_ssa_to_lir(&mir_program, &ssa_program)?;
         lir::run_lir_cleanup(&mut lir_program)?;
         lir::run_lir_cleanup(&mut ssa_lir_program)?;
-        for ((target, source), ssa_function) in lir_program
+        let print_ssa_lir_stats = std::env::var_os("STARLIGHT_SSA_LIR_STATS").is_some();
+        let function_names = if print_ssa_lir_stats {
+            lir_program
+                .functions
+                .iter()
+                .map(|function| {
+                    lir_program
+                        .symbols
+                        .get(function.symbol)
+                        .map(|symbol| symbol.name.clone())
+                        .unwrap_or_else(|| format!("#{}", function.symbol.raw()))
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        for (index, ((target, source), ssa_function)) in lir_program
             .functions
             .iter_mut()
             .zip(ssa_lir_program.functions)
             .zip(ssa_program.functions.iter())
+            .enumerate()
         {
-            if lir::estimate_ssa_lir_profitability(ssa_function)
-                .should_lower_via_ssa_with_lir_cost(target, &source)
-            {
+            let estimate = lir::estimate_ssa_lir_profitability(ssa_function);
+            let selection = estimate.select_with_lir_cost(target, &source);
+            let use_ssa = force_ssa_lir || selection.uses_ssa();
+            if print_ssa_lir_stats {
+                eprintln!(
+                    "ssa-lir-select\t{}\tmode={}\tselected={}\tauto_selected={}\tdirect_cost={}\tssa_cost={}\tpressure_penalty={}\tblocks={}\tphis={}\tphi_copies={}\tloop_phi_copies={}\tedge_copy_cost={}",
+                    function_names
+                        .get(index)
+                        .map(String::as_str)
+                        .unwrap_or("<unknown>"),
+                    if force_ssa_lir { "force-ssa" } else { "auto" },
+                    if use_ssa { "ssa" } else { "direct" },
+                    selection.selected.as_str(),
+                    selection.direct_cost,
+                    selection.ssa_cost,
+                    selection.pressure_penalty,
+                    estimate.block_count,
+                    estimate.phi_count,
+                    estimate.phi_copy_count,
+                    estimate.loop_phi_copy_count,
+                    estimate.estimated_edge_copy_cost,
+                );
+            }
+            if use_ssa {
                 *target = source;
             }
         }

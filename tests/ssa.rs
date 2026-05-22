@@ -1,6 +1,6 @@
 use starlight_compiler::collection::Arena;
 use starlight_compiler::hir::{
-    ConstValue, FunctionSig, GlobalInit, HirType, ScalarType, SymbolId, SymbolTable,
+    ConstValue, FunctionSig, GlobalInit, HirType, ParamSig, ScalarType, SymbolId, SymbolTable,
 };
 use starlight_compiler::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalKind, MirFunction, MirGlobal, MirProgram, MirType,
@@ -129,6 +129,49 @@ fn optimized_ssa_reuses_dominated_scalar_expression() {
     let add_count = dump.matches("add.i32").count();
 
     assert_eq!(add_count, 2);
+}
+
+#[test]
+fn optimized_ssa_folds_constant_branch_and_removes_unreachable_blocks() {
+    let dump = ssa_optimized_without_mir_o1_dump(
+        r#"
+        int main() {
+            int x = 0;
+            int c = 1 < 2;
+            if (c) {
+                x = 7;
+            } else {
+                x = getint();
+            }
+            return x;
+        }
+        "#,
+    );
+
+    assert!(!dump.contains("switch"));
+    assert!(!dump.contains("call getint"));
+    assert!(!dump.contains(" = phi "));
+    assert!(dump.contains("return i32:7"));
+}
+
+#[test]
+fn optimized_ssa_sccp_ignores_unexecuted_loop_backedge_phi() {
+    let dump = ssa_optimized_without_mir_o1_dump(
+        r#"
+        int main() {
+            int i = 0;
+            while (i) {
+                i = getint();
+            }
+            return i;
+        }
+        "#,
+    );
+
+    assert!(!dump.contains("switch"));
+    assert!(!dump.contains("call getint"));
+    assert!(!dump.contains(" = phi "));
+    assert!(dump.contains("return i32:0"));
 }
 
 #[test]
@@ -270,6 +313,29 @@ fn optimized_ssa_removes_dead_scalar_assignments() {
     assert!(!dump.contains("add.i32"));
 }
 
+#[test]
+fn optimized_ssa_adce_removes_dead_phi_tree() {
+    let dump = ssa_optimized_without_mir_o1_dump(
+        r#"
+        int main() {
+            int a = getint();
+            int x = 0;
+            if (a) {
+                x = a + 1;
+            } else {
+                x = a + 2;
+            }
+            int y = x + 3;
+            return a;
+        }
+        "#,
+    );
+
+    assert!(dump.contains("call getint"));
+    assert!(!dump.contains(" = phi "));
+    assert!(!dump.contains("add.i32"));
+}
+
 fn optimized_manual_load_dump(with_write: bool) -> String {
     let global = SymbolId::from_raw(1);
     let mut locals = Arena::new();
@@ -364,6 +430,12 @@ fn optimized_branching_alias_store_dump() -> String {
         object: None,
         kind: LocalKind::Temp,
     });
+    let cond = locals.push(LocalDecl {
+        name: Some("cond".to_string()),
+        ty: MirType::I32,
+        object: None,
+        kind: LocalKind::Param,
+    });
     let mut blocks = Arena::new();
     blocks.push(BasicBlock {
         statements: vec![Statement::Assign {
@@ -371,7 +443,7 @@ fn optimized_branching_alias_store_dump() -> String {
             rvalue: Rvalue::AddressOf(Place::Local(x)),
         }],
         terminator: Terminator::SwitchBool {
-            discr: Operand::Const(ConstValue::I32(1)),
+            discr: Operand::Copy(Box::new(Place::Local(cond))),
             true_target: BasicBlockId::from_raw(1),
             false_target: BasicBlockId::from_raw(2),
         },
@@ -402,7 +474,7 @@ fn optimized_branching_alias_store_dump() -> String {
         functions: vec![MirFunction {
             symbol: SymbolId::from_raw(0),
             sig: FunctionSig {
-                params: Vec::new(),
+                params: vec![ParamSig::scalar(HirType::I32)],
                 ret: HirType::I32,
             },
             locals,

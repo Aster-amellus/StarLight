@@ -1,10 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
+use crate::collection::Arena;
 use crate::hir::{ConstValue, ScalarType};
-use crate::mir::{MirBinaryOp, MirUnaryOp};
+use crate::mir::{MirBinaryOp, MirType, MirUnaryOp};
 use crate::ssa::{
-    SsaBlockId, SsaCallDestination, SsaFunction, SsaOperand, SsaPhi, SsaPlace, SsaProgram,
-    SsaRvalue, SsaStatement, SsaTerminator, SsaValueId,
+    SsaBlock, SsaBlockId, SsaCallDestination, SsaFunction, SsaIncoming, SsaOperand, SsaPhi,
+    SsaPlace, SsaProgram, SsaRvalue, SsaStatement, SsaTerminator, SsaValueId,
 };
 
 pub fn optimize_ssa(program: &mut SsaProgram) {
@@ -17,9 +18,11 @@ fn optimize_function(function: &mut SsaFunction) {
     loop {
         let mut changed = false;
         changed |= eliminate_trivial_phis(function);
+        changed |= sparse_conditional_constant_propagation(function);
         changed |= simplify_statements(function);
+        changed |= simplify_cfg(function);
         changed |= global_cse(function);
-        changed |= eliminate_dead_assignments(function);
+        changed |= eliminate_dead_code(function);
         if !changed {
             break;
         }
@@ -172,6 +175,354 @@ fn phi_incoming_values(function: &SsaFunction) -> std::collections::BTreeSet<u32
     values
 }
 
+fn sparse_conditional_constant_propagation(function: &mut SsaFunction) -> bool {
+    let mut solver = SsaSccpSolver::new(function);
+    solver.solve(function);
+    let mut replacements = solver.constant_replacements();
+    if replacements.is_empty() {
+        return false;
+    }
+
+    let has_rewrite = function_has_replacement_use(function, &replacements);
+    let changed = eliminate_replaced_phis(function, &mut replacements);
+    if !has_rewrite && !changed {
+        return false;
+    }
+    rewrite_function(function, &replacements);
+    true
+}
+
+#[derive(Debug, Clone)]
+struct SsaSccpSolver {
+    values: Vec<SccpValue>,
+    executable_blocks: Vec<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SccpValue {
+    Unknown,
+    Const(ConstValue),
+    Overdefined,
+}
+
+impl SsaSccpSolver {
+    fn new(function: &SsaFunction) -> Self {
+        let mut values = vec![SccpValue::Unknown; function.values.len()];
+        for (value, decl) in function.values.iter() {
+            let state = match decl.origin {
+                crate::ssa::SsaValueOrigin::Param(_) | crate::ssa::SsaValueOrigin::Call => {
+                    SccpValue::Overdefined
+                }
+                crate::ssa::SsaValueOrigin::InitialZero => initial_zero_sccp_value(&decl.ty),
+                crate::ssa::SsaValueOrigin::Phi { .. } | crate::ssa::SsaValueOrigin::Statement => {
+                    SccpValue::Unknown
+                }
+            };
+            values[value.raw() as usize] = state;
+        }
+        Self {
+            values,
+            executable_blocks: vec![false; function.blocks.len()],
+        }
+    }
+
+    fn solve(&mut self, function: &SsaFunction) {
+        let entry = function.entry.raw() as usize;
+        if entry >= self.executable_blocks.len() {
+            return;
+        }
+        self.executable_blocks[entry] = true;
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (block_id, block) in function.blocks.iter() {
+                if !self.block_executable(block_id) {
+                    continue;
+                }
+                for phi in &block.phis {
+                    let value = self.eval_phi(phi);
+                    changed |= self.merge_value(phi.dst, value);
+                }
+                for statement in &block.statements {
+                    changed |= self.transfer_statement(statement);
+                }
+                changed |= self.transfer_terminator(&block.terminator);
+            }
+        }
+    }
+
+    fn constant_replacements(&self) -> BTreeMap<u32, SsaOperand> {
+        self.values
+            .iter()
+            .enumerate()
+            .filter_map(|(index, value)| {
+                if let SccpValue::Const(value) = value {
+                    Some((index as u32, SsaOperand::Const(*value)))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn block_executable(&self, block: SsaBlockId) -> bool {
+        self.executable_blocks
+            .get(block.raw() as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn mark_executable(&mut self, block: SsaBlockId) -> bool {
+        let index = block.raw() as usize;
+        let Some(slot) = self.executable_blocks.get_mut(index) else {
+            return false;
+        };
+        let changed = !*slot;
+        *slot = true;
+        changed
+    }
+
+    fn value_state(&self, value: SsaValueId) -> SccpValue {
+        self.values
+            .get(value.raw() as usize)
+            .copied()
+            .unwrap_or(SccpValue::Overdefined)
+    }
+
+    fn merge_value(&mut self, value: SsaValueId, incoming: SccpValue) -> bool {
+        let Some(slot) = self.values.get_mut(value.raw() as usize) else {
+            return false;
+        };
+        let next = merge_sccp_value(*slot, incoming);
+        let changed = next != *slot;
+        *slot = next;
+        changed
+    }
+
+    fn eval_phi(&self, phi: &SsaPhi) -> SccpValue {
+        let mut value = SccpValue::Unknown;
+        for incoming in &phi.incomings {
+            if !self.block_executable(incoming.block) {
+                continue;
+            }
+            value = merge_sccp_value(value, self.value_state(incoming.value));
+        }
+        value
+    }
+
+    fn transfer_statement(&mut self, statement: &SsaStatement) -> bool {
+        let SsaStatement::Assign { dst, rvalue } = statement else {
+            return false;
+        };
+        let value = self.eval_rvalue(rvalue);
+        self.merge_value(*dst, value)
+    }
+
+    fn transfer_terminator(&mut self, terminator: &SsaTerminator) -> bool {
+        match terminator {
+            SsaTerminator::Goto(target) => self.mark_executable(*target),
+            SsaTerminator::SwitchBool {
+                discr,
+                false_target,
+                true_target,
+            } => match self.eval_operand(discr) {
+                SccpValue::Const(value) => self.mark_executable(if value.is_true() {
+                    *true_target
+                } else {
+                    *false_target
+                }),
+                SccpValue::Overdefined => {
+                    let mut changed = self.mark_executable(*false_target);
+                    changed |= self.mark_executable(*true_target);
+                    changed
+                }
+                SccpValue::Unknown => false,
+            },
+            SsaTerminator::Call {
+                destination,
+                target,
+                ..
+            } => {
+                let mut changed = false;
+                if let Some(SsaCallDestination::Value(value)) = destination {
+                    changed |= self.merge_value(*value, SccpValue::Overdefined);
+                }
+                changed |= self.mark_executable(*target);
+                changed
+            }
+            SsaTerminator::Return(_) | SsaTerminator::Unreachable => false,
+        }
+    }
+
+    fn eval_rvalue(&self, rvalue: &SsaRvalue) -> SccpValue {
+        match rvalue {
+            SsaRvalue::Use(operand) => self.eval_operand(operand),
+            SsaRvalue::Unary { op, arg, ty } => self.eval_unary(*op, self.eval_operand(arg), *ty),
+            SsaRvalue::Binary { op, lhs, rhs, ty } => {
+                self.eval_binary(*op, self.eval_operand(lhs), self.eval_operand(rhs), *ty)
+            }
+            SsaRvalue::Cast { arg, to, .. } => self.eval_cast(self.eval_operand(arg), *to),
+            SsaRvalue::AddressOf(_) | SsaRvalue::Load(_) => SccpValue::Overdefined,
+        }
+    }
+
+    fn eval_operand(&self, operand: &SsaOperand) -> SccpValue {
+        match operand {
+            SsaOperand::Const(value) => SccpValue::Const(*value),
+            SsaOperand::Value(value) => self.value_state(*value),
+            SsaOperand::CopyPlace(_) | SsaOperand::MovePlace(_) => SccpValue::Overdefined,
+        }
+    }
+
+    fn eval_unary(&self, op: MirUnaryOp, arg: SccpValue, ty: ScalarType) -> SccpValue {
+        match arg {
+            SccpValue::Const(value) => fold_unary(op, value, ty)
+                .map(SccpValue::Const)
+                .unwrap_or(SccpValue::Overdefined),
+            SccpValue::Overdefined => SccpValue::Overdefined,
+            SccpValue::Unknown => SccpValue::Unknown,
+        }
+    }
+
+    fn eval_binary(
+        &self,
+        op: MirBinaryOp,
+        lhs: SccpValue,
+        rhs: SccpValue,
+        ty: ScalarType,
+    ) -> SccpValue {
+        match (lhs, rhs) {
+            (SccpValue::Const(lhs), SccpValue::Const(rhs)) => fold_binary(op, lhs, rhs, ty)
+                .map(SccpValue::Const)
+                .unwrap_or(SccpValue::Overdefined),
+            (SccpValue::Overdefined, _) | (_, SccpValue::Overdefined) => SccpValue::Overdefined,
+            (SccpValue::Unknown, _) | (_, SccpValue::Unknown) => SccpValue::Unknown,
+        }
+    }
+
+    fn eval_cast(&self, arg: SccpValue, to: ScalarType) -> SccpValue {
+        match arg {
+            SccpValue::Const(value) => SccpValue::Const(value.cast_to(to)),
+            SccpValue::Overdefined => SccpValue::Overdefined,
+            SccpValue::Unknown => SccpValue::Unknown,
+        }
+    }
+}
+
+fn initial_zero_sccp_value(ty: &MirType) -> SccpValue {
+    match ty {
+        MirType::I32 => SccpValue::Const(ConstValue::I32(0)),
+        MirType::F32 => SccpValue::Const(ConstValue::F32(0.0f32.to_bits())),
+        MirType::Void | MirType::Pointer { .. } => SccpValue::Overdefined,
+    }
+}
+
+fn merge_sccp_value(current: SccpValue, incoming: SccpValue) -> SccpValue {
+    match (current, incoming) {
+        (SccpValue::Overdefined, _) | (_, SccpValue::Overdefined) => SccpValue::Overdefined,
+        (SccpValue::Unknown, value) | (value, SccpValue::Unknown) => value,
+        (SccpValue::Const(a), SccpValue::Const(b)) if a == b => SccpValue::Const(a),
+        (SccpValue::Const(_), SccpValue::Const(_)) => SccpValue::Overdefined,
+    }
+}
+
+fn function_has_replacement_use(
+    function: &SsaFunction,
+    replacements: &BTreeMap<u32, SsaOperand>,
+) -> bool {
+    function.blocks.iter().any(|(_, block)| {
+        block
+            .statements
+            .iter()
+            .any(|statement| statement_has_replacement_use(statement, replacements))
+            || terminator_has_replacement_use(&block.terminator, replacements)
+    })
+}
+
+fn statement_has_replacement_use(
+    statement: &SsaStatement,
+    replacements: &BTreeMap<u32, SsaOperand>,
+) -> bool {
+    match statement {
+        SsaStatement::Assign { rvalue, .. } => rvalue_has_replacement_use(rvalue, replacements),
+        SsaStatement::AssignPlace { place, rvalue } => {
+            place_has_replacement_use(place, replacements)
+                || rvalue_has_replacement_use(rvalue, replacements)
+        }
+        SsaStatement::Store { address, value, .. } => {
+            operand_has_replacement_use(address, replacements)
+                || operand_has_replacement_use(value, replacements)
+        }
+        SsaStatement::ZeroInit { place, .. } => place_has_replacement_use(place, replacements),
+    }
+}
+
+fn terminator_has_replacement_use(
+    terminator: &SsaTerminator,
+    replacements: &BTreeMap<u32, SsaOperand>,
+) -> bool {
+    match terminator {
+        SsaTerminator::SwitchBool { discr, .. } => operand_has_replacement_use(discr, replacements),
+        SsaTerminator::Call {
+            args, destination, ..
+        } => {
+            args.iter()
+                .any(|arg| operand_has_replacement_use(arg, replacements))
+                || matches!(
+                    destination,
+                    Some(SsaCallDestination::Place(place))
+                        if place_has_replacement_use(place, replacements)
+                )
+        }
+        SsaTerminator::Return(Some(value)) => operand_has_replacement_use(value, replacements),
+        SsaTerminator::Goto(_) | SsaTerminator::Return(None) | SsaTerminator::Unreachable => false,
+    }
+}
+
+fn rvalue_has_replacement_use(
+    rvalue: &SsaRvalue,
+    replacements: &BTreeMap<u32, SsaOperand>,
+) -> bool {
+    match rvalue {
+        SsaRvalue::Use(operand) => operand_has_replacement_use(operand, replacements),
+        SsaRvalue::Unary { arg, .. } | SsaRvalue::Cast { arg, .. } => {
+            operand_has_replacement_use(arg, replacements)
+        }
+        SsaRvalue::Binary { lhs, rhs, .. } => {
+            operand_has_replacement_use(lhs, replacements)
+                || operand_has_replacement_use(rhs, replacements)
+        }
+        SsaRvalue::AddressOf(place) | SsaRvalue::Load(place) => {
+            place_has_replacement_use(place, replacements)
+        }
+    }
+}
+
+fn operand_has_replacement_use(
+    operand: &SsaOperand,
+    replacements: &BTreeMap<u32, SsaOperand>,
+) -> bool {
+    match operand {
+        SsaOperand::Value(value) => replacements.contains_key(&value.raw()),
+        SsaOperand::CopyPlace(place) | SsaOperand::MovePlace(place) => {
+            place_has_replacement_use(place, replacements)
+        }
+        SsaOperand::Const(_) => false,
+    }
+}
+
+fn place_has_replacement_use(place: &SsaPlace, replacements: &BTreeMap<u32, SsaOperand>) -> bool {
+    match place {
+        SsaPlace::Deref(address) => operand_has_replacement_use(address, replacements),
+        SsaPlace::Index { base, index, .. } => {
+            place_has_replacement_use(base, replacements)
+                || operand_has_replacement_use(index, replacements)
+        }
+        SsaPlace::Local(_) | SsaPlace::Global(_) => false,
+    }
+}
+
 fn global_cse(function: &mut SsaFunction) -> bool {
     let doms = SsaDominatorTree::new(function);
     let dom_children = doms.children();
@@ -199,6 +550,125 @@ fn global_cse(function: &mut SsaFunction) -> bool {
         rewrite_function(function, &replacements);
     }
     changed
+}
+
+fn simplify_cfg(function: &mut SsaFunction) -> bool {
+    let mut changed = fold_constant_branches(function);
+    changed |= remove_unreachable_blocks(function);
+    changed
+}
+
+fn fold_constant_branches(function: &mut SsaFunction) -> bool {
+    let mut changed = false;
+    for (_, block) in function.blocks.iter_mut() {
+        let SsaTerminator::SwitchBool {
+            discr,
+            false_target,
+            true_target,
+        } = &block.terminator
+        else {
+            continue;
+        };
+
+        let target = if false_target == true_target {
+            Some(*false_target)
+        } else if let SsaOperand::Const(value) = discr {
+            Some(if value.is_true() {
+                *true_target
+            } else {
+                *false_target
+            })
+        } else {
+            None
+        };
+
+        if let Some(target) = target {
+            block.terminator = SsaTerminator::Goto(target);
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn remove_unreachable_blocks(function: &mut SsaFunction) -> bool {
+    let successors = ssa_successors(function);
+    let entry = function.entry.raw() as usize;
+    if entry >= successors.len() {
+        return false;
+    }
+
+    let reachable = ssa_reachable(entry, &successors);
+    if reachable.iter().all(|is_reachable| *is_reachable) {
+        return false;
+    }
+
+    let mut old_to_new = vec![None; function.blocks.len()];
+    let mut blocks = Arena::<SsaBlock>::new();
+    for old_id in function.blocks.ids() {
+        if !reachable[old_id.raw() as usize] {
+            continue;
+        }
+        let Some(block) = function.blocks.get(old_id).cloned() else {
+            continue;
+        };
+        let new_id = blocks.push(block);
+        old_to_new[old_id.raw() as usize] = Some(new_id);
+    }
+
+    let Some(entry) = remap_block(function.entry, &old_to_new) else {
+        return false;
+    };
+    for (_, block) in blocks.iter_mut() {
+        rewrite_block_targets(block, &old_to_new);
+    }
+    function.blocks = blocks;
+    function.entry = entry;
+    true
+}
+
+fn rewrite_block_targets(block: &mut SsaBlock, old_to_new: &[Option<SsaBlockId>]) {
+    for phi in &mut block.phis {
+        let mut incomings = Vec::with_capacity(phi.incomings.len());
+        for incoming in &phi.incomings {
+            if let Some(block) = remap_block(incoming.block, old_to_new) {
+                incomings.push(SsaIncoming {
+                    block,
+                    value: incoming.value,
+                });
+            }
+        }
+        phi.incomings = incomings;
+    }
+
+    match &mut block.terminator {
+        SsaTerminator::Goto(target) => {
+            if let Some(next) = remap_block(*target, old_to_new) {
+                *target = next;
+            }
+        }
+        SsaTerminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        } => {
+            if let Some(next) = remap_block(*false_target, old_to_new) {
+                *false_target = next;
+            }
+            if let Some(next) = remap_block(*true_target, old_to_new) {
+                *true_target = next;
+            }
+        }
+        SsaTerminator::Call { target, .. } => {
+            if let Some(next) = remap_block(*target, old_to_new) {
+                *target = next;
+            }
+        }
+        SsaTerminator::Return(_) | SsaTerminator::Unreachable => {}
+    }
+}
+
+fn remap_block(block: SsaBlockId, old_to_new: &[Option<SsaBlockId>]) -> Option<SsaBlockId> {
+    old_to_new.get(block.raw() as usize).copied().flatten()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -303,110 +773,213 @@ fn function_memory_readonly(function: &SsaFunction) -> bool {
     })
 }
 
-fn eliminate_dead_assignments(function: &mut SsaFunction) -> bool {
-    let uses = value_use_counts(function);
+fn eliminate_dead_code(function: &mut SsaFunction) -> bool {
+    let live = live_values(function);
     let mut changed = false;
+
     for (_, block) in function.blocks.iter_mut() {
-        let old_len = block.statements.len();
+        let old_phi_len = block.phis.len();
+        block.phis.retain(|phi| value_is_live(phi.dst, &live));
+        changed |= block.phis.len() != old_phi_len;
+
+        let old_statement_len = block.statements.len();
         block.statements.retain(|statement| {
             !matches!(
                 statement,
                 SsaStatement::Assign { dst, rvalue }
-                    if uses.get(&dst.raw()).copied().unwrap_or(0) == 0
+                    if !value_is_live(*dst, &live)
                         && removable_rvalue(rvalue)
             )
         });
-        changed |= block.statements.len() != old_len;
+        changed |= block.statements.len() != old_statement_len;
     }
+
     changed
 }
 
-fn value_use_counts(function: &SsaFunction) -> HashMap<u32, usize> {
-    let mut uses = HashMap::new();
+fn live_values(function: &SsaFunction) -> Vec<bool> {
+    let defs = ssa_value_defs(function);
+    let mut live = vec![false; function.values.len()];
+    let mut worklist = Vec::new();
+
     for (_, block) in function.blocks.iter() {
-        for phi in &block.phis {
-            for incoming in &phi.incomings {
-                count_value_use(incoming.value, &mut uses);
+        for statement in &block.statements {
+            mark_side_effect_statement_roots(statement, &mut live, &mut worklist);
+        }
+        mark_terminator_roots(&block.terminator, &mut live, &mut worklist);
+    }
+
+    while let Some(value) = worklist.pop() {
+        let Some(def) = defs.get(value.raw() as usize).and_then(Option::as_ref) else {
+            continue;
+        };
+        match *def {
+            SsaValueDef::Phi { block, index } => {
+                let Some(phi) = function
+                    .blocks
+                    .get(block)
+                    .and_then(|block| block.phis.get(index))
+                else {
+                    continue;
+                };
+                for incoming in &phi.incomings {
+                    mark_value_live(incoming.value, &mut live, &mut worklist);
+                }
+            }
+            SsaValueDef::Assign { block, index } => {
+                let Some(SsaStatement::Assign { rvalue, .. }) = function
+                    .blocks
+                    .get(block)
+                    .and_then(|block| block.statements.get(index))
+                else {
+                    continue;
+                };
+                mark_rvalue_live(rvalue, &mut live, &mut worklist);
             }
         }
-        for statement in &block.statements {
-            count_statement_uses(statement, &mut uses);
-        }
-        count_terminator_uses(&block.terminator, &mut uses);
     }
-    uses
+
+    live
 }
 
-fn count_statement_uses(statement: &SsaStatement, uses: &mut HashMap<u32, usize>) {
+#[derive(Debug, Clone, Copy)]
+enum SsaValueDef {
+    Phi { block: SsaBlockId, index: usize },
+    Assign { block: SsaBlockId, index: usize },
+}
+
+fn ssa_value_defs(function: &SsaFunction) -> Vec<Option<SsaValueDef>> {
+    let mut defs = vec![None; function.values.len()];
+    for (block_id, block) in function.blocks.iter() {
+        for (index, phi) in block.phis.iter().enumerate() {
+            set_value_def(
+                phi.dst,
+                SsaValueDef::Phi {
+                    block: block_id,
+                    index,
+                },
+                &mut defs,
+            );
+        }
+        for (index, statement) in block.statements.iter().enumerate() {
+            if let SsaStatement::Assign { dst, .. } = statement {
+                set_value_def(
+                    *dst,
+                    SsaValueDef::Assign {
+                        block: block_id,
+                        index,
+                    },
+                    &mut defs,
+                );
+            }
+        }
+    }
+    defs
+}
+
+fn set_value_def(value: SsaValueId, def: SsaValueDef, defs: &mut [Option<SsaValueDef>]) {
+    if let Some(slot) = defs.get_mut(value.raw() as usize) {
+        *slot = Some(def);
+    }
+}
+
+fn mark_side_effect_statement_roots(
+    statement: &SsaStatement,
+    live: &mut [bool],
+    worklist: &mut Vec<SsaValueId>,
+) {
     match statement {
-        SsaStatement::Assign { rvalue, .. } => count_rvalue_uses(rvalue, uses),
+        SsaStatement::Assign { rvalue, .. } if !removable_rvalue(rvalue) => {
+            mark_rvalue_live(rvalue, live, worklist);
+        }
+        SsaStatement::Assign { .. } => {}
         SsaStatement::AssignPlace { place, rvalue } => {
-            count_place_uses(place, uses);
-            count_rvalue_uses(rvalue, uses);
+            mark_place_live(place, live, worklist);
+            mark_rvalue_live(rvalue, live, worklist);
         }
         SsaStatement::Store { address, value, .. } => {
-            count_operand_uses(address, uses);
-            count_operand_uses(value, uses);
+            mark_operand_live(address, live, worklist);
+            mark_operand_live(value, live, worklist);
         }
-        SsaStatement::ZeroInit { place, .. } => count_place_uses(place, uses),
+        SsaStatement::ZeroInit { place, .. } => {
+            mark_place_live(place, live, worklist);
+        }
     }
 }
 
-fn count_terminator_uses(terminator: &SsaTerminator, uses: &mut HashMap<u32, usize>) {
+fn mark_terminator_roots(
+    terminator: &SsaTerminator,
+    live: &mut [bool],
+    worklist: &mut Vec<SsaValueId>,
+) {
     match terminator {
-        SsaTerminator::SwitchBool { discr, .. } => count_operand_uses(discr, uses),
+        SsaTerminator::SwitchBool { discr, .. } => mark_operand_live(discr, live, worklist),
         SsaTerminator::Call {
             args, destination, ..
         } => {
             for arg in args {
-                count_operand_uses(arg, uses);
+                mark_operand_live(arg, live, worklist);
             }
             if let Some(SsaCallDestination::Place(place)) = destination {
-                count_place_uses(place, uses);
+                mark_place_live(place, live, worklist);
             }
         }
-        SsaTerminator::Return(Some(value)) => count_operand_uses(value, uses),
+        SsaTerminator::Return(Some(value)) => mark_operand_live(value, live, worklist),
         SsaTerminator::Goto(_) | SsaTerminator::Return(None) | SsaTerminator::Unreachable => {}
     }
 }
 
-fn count_rvalue_uses(rvalue: &SsaRvalue, uses: &mut HashMap<u32, usize>) {
+fn mark_rvalue_live(rvalue: &SsaRvalue, live: &mut [bool], worklist: &mut Vec<SsaValueId>) {
     match rvalue {
-        SsaRvalue::Use(operand) => count_operand_uses(operand, uses),
+        SsaRvalue::Use(operand) => mark_operand_live(operand, live, worklist),
         SsaRvalue::Unary { arg, .. } | SsaRvalue::Cast { arg, .. } => {
-            count_operand_uses(arg, uses);
+            mark_operand_live(arg, live, worklist);
         }
         SsaRvalue::Binary { lhs, rhs, .. } => {
-            count_operand_uses(lhs, uses);
-            count_operand_uses(rhs, uses);
+            mark_operand_live(lhs, live, worklist);
+            mark_operand_live(rhs, live, worklist);
         }
-        SsaRvalue::AddressOf(place) | SsaRvalue::Load(place) => count_place_uses(place, uses),
+        SsaRvalue::AddressOf(place) | SsaRvalue::Load(place) => {
+            mark_place_live(place, live, worklist);
+        }
     }
 }
 
-fn count_operand_uses(operand: &SsaOperand, uses: &mut HashMap<u32, usize>) {
+fn mark_operand_live(operand: &SsaOperand, live: &mut [bool], worklist: &mut Vec<SsaValueId>) {
     match operand {
-        SsaOperand::Value(value) => count_value_use(*value, uses),
+        SsaOperand::Value(value) => mark_value_live(*value, live, worklist),
         SsaOperand::CopyPlace(place) | SsaOperand::MovePlace(place) => {
-            count_place_uses(place, uses);
+            mark_place_live(place, live, worklist);
         }
         SsaOperand::Const(_) => {}
     }
 }
 
-fn count_place_uses(place: &SsaPlace, uses: &mut HashMap<u32, usize>) {
+fn mark_place_live(place: &SsaPlace, live: &mut [bool], worklist: &mut Vec<SsaValueId>) {
     match place {
-        SsaPlace::Deref(address) => count_operand_uses(address, uses),
+        SsaPlace::Deref(address) => mark_operand_live(address, live, worklist),
         SsaPlace::Index { base, index, .. } => {
-            count_place_uses(base, uses);
-            count_operand_uses(index, uses);
+            mark_place_live(base, live, worklist);
+            mark_operand_live(index, live, worklist);
         }
         SsaPlace::Local(_) | SsaPlace::Global(_) => {}
     }
 }
 
-fn count_value_use(value: SsaValueId, uses: &mut HashMap<u32, usize>) {
-    *uses.entry(value.raw()).or_default() += 1;
+fn mark_value_live(value: SsaValueId, live: &mut [bool], worklist: &mut Vec<SsaValueId>) {
+    let index = value.raw() as usize;
+    let Some(slot) = live.get_mut(index) else {
+        return;
+    };
+    if *slot {
+        return;
+    }
+    *slot = true;
+    worklist.push(value);
+}
+
+fn value_is_live(value: SsaValueId, live: &[bool]) -> bool {
+    live.get(value.raw() as usize).copied().unwrap_or(false)
 }
 
 fn removable_rvalue(rvalue: &SsaRvalue) -> bool {

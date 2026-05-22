@@ -61,6 +61,35 @@ pub struct SsaLirProfitability {
     pub estimated_edge_copy_cost: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SsaLirSelection {
+    pub direct_cost: usize,
+    pub ssa_cost: usize,
+    pub pressure_penalty: usize,
+    pub selected: SsaLirSelectionKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SsaLirSelectionKind {
+    Direct,
+    Ssa,
+}
+
+impl SsaLirSelection {
+    pub fn uses_ssa(self) -> bool {
+        matches!(self.selected, SsaLirSelectionKind::Ssa)
+    }
+}
+
+impl SsaLirSelectionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SsaLirSelectionKind::Direct => "direct",
+            SsaLirSelectionKind::Ssa => "ssa",
+        }
+    }
+}
+
 impl SsaLirProfitability {
     pub fn should_lower_via_ssa(self) -> bool {
         self.estimated_edge_copy_cost <= 8 && self.loop_phi_copy_count <= 4
@@ -71,20 +100,33 @@ impl SsaLirProfitability {
         direct: &LirFunction,
         ssa: &LirFunction,
     ) -> bool {
+        self.select_with_lir_cost(direct, ssa).uses_ssa()
+    }
+
+    pub fn select_with_lir_cost(self, direct: &LirFunction, ssa: &LirFunction) -> SsaLirSelection {
         let direct_cost = estimate_lir_function_cost(direct);
         let ssa_cost = estimate_lir_function_cost(ssa);
         let pressure_penalty = self.boom_pressure_penalty();
-        if self.loop_phi_copy_count > 24 || self.estimated_edge_copy_cost > 96 {
-            return false;
-        }
-        if ssa_cost.saturating_add(pressure_penalty) < direct_cost {
-            return true;
-        }
-        if self.loop_phi_copy_count > 12 || self.estimated_edge_copy_cost > 48 {
-            return false;
-        }
-        self.should_lower_via_ssa()
+        let selected = if self.loop_phi_copy_count > 24 || self.estimated_edge_copy_cost > 96 {
+            SsaLirSelectionKind::Direct
+        } else if ssa_cost.saturating_add(pressure_penalty) < direct_cost {
+            SsaLirSelectionKind::Ssa
+        } else if self.loop_phi_copy_count > 12 || self.estimated_edge_copy_cost > 48 {
+            SsaLirSelectionKind::Direct
+        } else if self.should_lower_via_ssa()
             && ssa_cost.saturating_add(pressure_penalty) <= direct_cost.saturating_add(1)
+        {
+            SsaLirSelectionKind::Ssa
+        } else {
+            SsaLirSelectionKind::Direct
+        };
+
+        SsaLirSelection {
+            direct_cost,
+            ssa_cost,
+            pressure_penalty,
+            selected,
+        }
     }
 
     fn boom_pressure_penalty(self) -> usize {
