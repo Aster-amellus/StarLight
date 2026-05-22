@@ -37,18 +37,23 @@ fn simplify_function(function: &mut MirFunction) {
 fn simplify_block(block: &mut BasicBlock, local_kinds: &[crate::mir::LocalKind]) {
     let mut bool_locals = HashSet::new();
     let mut defs = HashMap::<LocalId, Rvalue>::new();
+    let mut linear_defs = HashMap::<LocalId, LinearExpr>::new();
     for statement in &mut block.statements {
         if let Statement::Assign { place, rvalue } = statement {
             if let Place::Local(local) = place {
                 defs.remove(local);
+                invalidate_linear_defs(*local, &mut linear_defs);
             } else {
                 defs.clear();
+                linear_defs.clear();
             }
-            simplify_rvalue(rvalue, &bool_locals, &defs);
+            simplify_rvalue(rvalue, &bool_locals, &defs, &linear_defs);
             update_bool_local(place, rvalue, &mut bool_locals);
             update_local_def(place, rvalue, local_kinds, &mut defs);
+            update_linear_def(place, rvalue, local_kinds, &mut linear_defs);
         } else {
             defs.clear();
+            linear_defs.clear();
         }
     }
     if let Terminator::Return(Some(operand)) = &mut block.terminator {
@@ -60,6 +65,7 @@ fn simplify_rvalue(
     rvalue: &mut Rvalue,
     bool_locals: &HashSet<LocalId>,
     defs: &HashMap<LocalId, Rvalue>,
+    linear_defs: &HashMap<LocalId, LinearExpr>,
 ) {
     match rvalue {
         Rvalue::Use(operand) => simplify_operand(operand),
@@ -88,6 +94,10 @@ fn simplify_rvalue(
                     *rvalue = replacement;
                 } else if let Some(replacement) = simplify_gate_binary(*op, lhs, rhs, defs) {
                     *rvalue = replacement;
+                } else if let Some(replacement) =
+                    simplify_linear_i32_binary(*op, lhs, rhs, linear_defs)
+                {
+                    *rvalue = replacement;
                 }
             }
         }
@@ -98,6 +108,162 @@ fn simplify_rvalue(
             }
         }
         Rvalue::AddressOf(_) | Rvalue::Load(_) => {}
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct LinearExpr {
+    terms: HashMap<LocalId, i32>,
+    constant: i32,
+}
+
+impl LinearExpr {
+    fn constant(value: i32) -> Self {
+        Self {
+            terms: HashMap::new(),
+            constant: value,
+        }
+    }
+
+    fn local(local: LocalId) -> Self {
+        let mut terms = HashMap::new();
+        terms.insert(local, 1);
+        Self { terms, constant: 0 }
+    }
+
+    fn add(mut self, rhs: &Self) -> Self {
+        self.constant = self.constant.wrapping_add(rhs.constant);
+        for (local, coeff) in &rhs.terms {
+            self.add_term(*local, *coeff);
+        }
+        self
+    }
+
+    fn sub(mut self, rhs: &Self) -> Self {
+        self.constant = self.constant.wrapping_sub(rhs.constant);
+        for (local, coeff) in &rhs.terms {
+            self.add_term(*local, coeff.wrapping_neg());
+        }
+        self
+    }
+
+    fn neg(mut self) -> Self {
+        self.constant = self.constant.wrapping_neg();
+        for coeff in self.terms.values_mut() {
+            *coeff = coeff.wrapping_neg();
+        }
+        self.terms.retain(|_, coeff| *coeff != 0);
+        self
+    }
+
+    fn add_term(&mut self, local: LocalId, coeff: i32) {
+        let next = self
+            .terms
+            .get(&local)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(coeff);
+        if next == 0 {
+            self.terms.remove(&local);
+        } else {
+            self.terms.insert(local, next);
+        }
+    }
+
+    fn as_i32_const(&self) -> Option<i32> {
+        self.terms.is_empty().then_some(self.constant)
+    }
+}
+
+fn simplify_linear_i32_binary(
+    op: MirBinaryOp,
+    lhs: &Operand,
+    rhs: &Operand,
+    linear_defs: &HashMap<LocalId, LinearExpr>,
+) -> Option<Rvalue> {
+    let expr = match op {
+        MirBinaryOp::Add => {
+            linear_operand(lhs, linear_defs)?.add(&linear_operand(rhs, linear_defs)?)
+        }
+        MirBinaryOp::Sub => {
+            linear_operand(lhs, linear_defs)?.sub(&linear_operand(rhs, linear_defs)?)
+        }
+        _ => return None,
+    };
+    expr.as_i32_const()
+        .map(|value| Rvalue::Use(Operand::Const(ConstValue::I32(value))))
+}
+
+fn update_linear_def(
+    place: &Place,
+    rvalue: &Rvalue,
+    local_kinds: &[crate::mir::LocalKind],
+    linear_defs: &mut HashMap<LocalId, LinearExpr>,
+) {
+    let Place::Local(local) = place else {
+        return;
+    };
+    if is_temp(local_kinds, *local) {
+        if let Some(expr) = linear_rvalue(rvalue, linear_defs) {
+            linear_defs.insert(*local, expr);
+        } else {
+            linear_defs.remove(local);
+        }
+    } else {
+        linear_defs.remove(local);
+    }
+}
+
+fn invalidate_linear_defs(local: LocalId, linear_defs: &mut HashMap<LocalId, LinearExpr>) {
+    linear_defs.remove(&local);
+    linear_defs.retain(|_, expr| !expr.terms.contains_key(&local));
+}
+
+fn linear_rvalue(
+    rvalue: &Rvalue,
+    linear_defs: &HashMap<LocalId, LinearExpr>,
+) -> Option<LinearExpr> {
+    match rvalue {
+        Rvalue::Use(operand) => linear_operand(operand, linear_defs),
+        Rvalue::Unary {
+            op: MirUnaryOp::Neg,
+            arg,
+            ty: ScalarType::I32,
+        } => Some(linear_operand(arg, linear_defs)?.neg()),
+        Rvalue::Binary {
+            op: MirBinaryOp::Add,
+            lhs,
+            rhs,
+            ty: ScalarType::I32,
+        } => Some(linear_operand(lhs, linear_defs)?.add(&linear_operand(rhs, linear_defs)?)),
+        Rvalue::Binary {
+            op: MirBinaryOp::Sub,
+            lhs,
+            rhs,
+            ty: ScalarType::I32,
+        } => Some(linear_operand(lhs, linear_defs)?.sub(&linear_operand(rhs, linear_defs)?)),
+        Rvalue::Unary { .. }
+        | Rvalue::Binary { .. }
+        | Rvalue::Cast { .. }
+        | Rvalue::AddressOf(_)
+        | Rvalue::Load(_) => None,
+    }
+}
+
+fn linear_operand(
+    operand: &Operand,
+    linear_defs: &HashMap<LocalId, LinearExpr>,
+) -> Option<LinearExpr> {
+    match operand {
+        Operand::Const(ConstValue::I32(value)) => Some(LinearExpr::constant(*value)),
+        Operand::Copy(place) => match place.as_ref() {
+            Place::Local(local) => linear_defs
+                .get(local)
+                .cloned()
+                .or_else(|| Some(LinearExpr::local(*local))),
+            Place::Global(_) | Place::Deref(_) | Place::Index { .. } => None,
+        },
+        Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => None,
     }
 }
 

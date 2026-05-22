@@ -2,12 +2,25 @@ use std::collections::BTreeMap;
 
 use crate::error::CompileError;
 use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
+use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::{
-    BasicBlock, MirFunction, MirProgram, Operand, Place, Rvalue, Statement, Terminator,
+    BasicBlock, BasicBlockId, MirFunction, MirProgram, Operand, Place, Rvalue, Statement,
+    Terminator,
 };
 
 pub struct DeadStoreElim;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StoreLocation {
+    block: BasicBlockId,
+    index: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DeadStoreStats {
+    stores_removed: usize,
+}
 
 impl MirPass for DeadStoreElim {
     fn name(&self) -> &'static str {
@@ -20,78 +33,171 @@ impl MirPass for DeadStoreElim {
         }
         Ok(())
     }
-}
 
-fn eliminate_function(function: &mut MirFunction) {
-    let alias = AliasFacts::new(function);
-    for (_, block) in function.blocks.iter_mut() {
-        eliminate_block(block, &alias);
+    fn run_with_context(
+        &mut self,
+        program: &mut MirProgram,
+        ctx: &mut MirPassContext,
+    ) -> Result<PreservedAnalyses, CompileError> {
+        let analyses = program
+            .functions
+            .iter()
+            .map(|function| (function.symbol, ctx.analyses.alias_facts(function).clone()))
+            .collect::<Vec<_>>();
+
+        let mut total = DeadStoreStats::default();
+        for function in &mut program.functions {
+            let Some((_, alias)) = analyses
+                .iter()
+                .find(|(symbol, _)| *symbol == function.symbol)
+            else {
+                unreachable!("dead-store analyses were built for every function");
+            };
+            let stats = eliminate_function_with_alias(function, alias);
+            total.stores_removed += stats.stores_removed;
+        }
+        if total.stores_removed > 0 {
+            ctx.stats
+                .inc(self.name(), "stores_removed", total.stores_removed);
+        }
+        Ok(PreservedAnalyses::None)
     }
 }
 
-fn eliminate_block(block: &mut BasicBlock, alias: &AliasFacts) {
-    let mut last_write = BTreeMap::<MemoryKey, usize>::new();
-    let mut remove = vec![false; block.statements.len()];
+fn eliminate_function(function: &mut MirFunction) -> DeadStoreStats {
+    let alias = AliasFacts::new(function);
+    eliminate_function_with_alias(function, &alias)
+}
 
-    for (index, statement) in block.statements.iter().enumerate() {
-        kill_reads(statement, &mut last_write, alias);
-        match statement {
-            Statement::Assign { place, .. } => {
-                record_write(index, place, &mut last_write, &mut remove, alias);
-            }
-            Statement::Store { address, .. } => {
-                record_store(index, address, &mut last_write, &mut remove, alias);
-            }
-            Statement::ZeroInit { place, .. } => {
-                record_write(index, place, &mut last_write, &mut remove, alias);
+fn eliminate_function_with_alias(function: &mut MirFunction, alias: &AliasFacts) -> DeadStoreStats {
+    let pred_count = predecessor_counts(function);
+    let mut incoming = vec![None; function.blocks.len()];
+    let mut remove = function
+        .blocks
+        .iter()
+        .map(|(_, block)| vec![false; block.statements.len()])
+        .collect::<Vec<_>>();
+    let mut stats = DeadStoreStats::default();
+    let block_ids = function.blocks.ids().collect::<Vec<_>>();
+
+    for block_id in block_ids {
+        let Some(block) = function.blocks.get(block_id) else {
+            continue;
+        };
+        let mut last_write = block_index(function, block_id)
+            .and_then(|index| incoming[index].take())
+            .unwrap_or_default();
+        eliminate_block(
+            block_id,
+            block,
+            &mut last_write,
+            &mut remove,
+            alias,
+            &mut stats,
+        );
+        for target in forward_successors(block_id, block, &pred_count) {
+            if let Some(index) = block_index(function, target) {
+                incoming[index] = Some(last_write.clone());
             }
         }
     }
-    kill_terminator_reads(&block.terminator, &mut last_write, alias);
 
-    let mut index = 0usize;
-    block.statements.retain(|_| {
-        let keep = !remove[index];
-        index += 1;
-        keep
-    });
+    for block_id in function.blocks.ids().collect::<Vec<_>>() {
+        let Some(index) = block_index(function, block_id) else {
+            continue;
+        };
+        let Some(block) = function.blocks.get_mut(block_id) else {
+            continue;
+        };
+        let mut statement_index = 0usize;
+        block.statements.retain(|_| {
+            let keep = !remove[index][statement_index];
+            statement_index += 1;
+            keep
+        });
+    }
+    stats
+}
+
+fn eliminate_block(
+    block_id: BasicBlockId,
+    block: &BasicBlock,
+    last_write: &mut BTreeMap<MemoryKey, StoreLocation>,
+    remove: &mut [Vec<bool>],
+    alias: &AliasFacts,
+    stats: &mut DeadStoreStats,
+) {
+    for (index, statement) in block.statements.iter().enumerate() {
+        kill_reads(statement, last_write, alias);
+        let location = StoreLocation {
+            block: block_id,
+            index,
+        };
+        match statement {
+            Statement::Assign { place, .. } => {
+                record_write(location, place, last_write, remove, alias, stats);
+            }
+            Statement::Store { address, .. } => {
+                record_store(location, address, last_write, remove, alias, stats);
+            }
+            Statement::ZeroInit { place, .. } => {
+                record_write(location, place, last_write, remove, alias, stats);
+            }
+        }
+    }
+    kill_terminator_reads(&block.terminator, last_write, alias);
 }
 
 fn record_write(
-    index: usize,
+    location: StoreLocation,
     place: &Place,
-    last_write: &mut BTreeMap<MemoryKey, usize>,
-    remove: &mut [bool],
+    last_write: &mut BTreeMap<MemoryKey, StoreLocation>,
+    remove: &mut [Vec<bool>],
     alias: &AliasFacts,
+    stats: &mut DeadStoreStats,
 ) {
     let Some(key) = alias.precise_place_key(place) else {
         kill_may_alias_place(place, last_write, alias);
         return;
     };
-    if let Some(old_index) = last_write.insert(key, index) {
-        remove[old_index] = true;
+    if let Some(old_location) = last_write.insert(key, location) {
+        mark_removed(old_location, remove, stats);
     }
 }
 
 fn record_store(
-    index: usize,
+    location: StoreLocation,
     address: &Operand,
-    last_write: &mut BTreeMap<MemoryKey, usize>,
-    remove: &mut [bool],
+    last_write: &mut BTreeMap<MemoryKey, StoreLocation>,
+    remove: &mut [Vec<bool>],
     alias: &AliasFacts,
+    stats: &mut DeadStoreStats,
 ) {
     let Some(key) = alias.precise_address_key(address) else {
         kill_may_alias_address(address, last_write, alias);
         return;
     };
-    if let Some(old_index) = last_write.insert(key, index) {
-        remove[old_index] = true;
+    if let Some(old_location) = last_write.insert(key, location) {
+        mark_removed(old_location, remove, stats);
+    }
+}
+
+fn mark_removed(location: StoreLocation, remove: &mut [Vec<bool>], stats: &mut DeadStoreStats) {
+    let Some(block_remove) = remove.get_mut(location.block.raw() as usize) else {
+        return;
+    };
+    let Some(slot) = block_remove.get_mut(location.index) else {
+        return;
+    };
+    if !*slot {
+        *slot = true;
+        stats.stores_removed += 1;
     }
 }
 
 fn kill_reads(
     statement: &Statement,
-    last_write: &mut BTreeMap<MemoryKey, usize>,
+    last_write: &mut BTreeMap<MemoryKey, StoreLocation>,
     alias: &AliasFacts,
 ) {
     match statement {
@@ -111,7 +217,7 @@ fn kill_reads(
 
 fn kill_terminator_reads(
     terminator: &Terminator,
-    last_write: &mut BTreeMap<MemoryKey, usize>,
+    last_write: &mut BTreeMap<MemoryKey, StoreLocation>,
     alias: &AliasFacts,
 ) {
     match terminator {
@@ -138,7 +244,7 @@ fn kill_terminator_reads(
 
 fn kill_rvalue_reads(
     rvalue: &Rvalue,
-    last_write: &mut BTreeMap<MemoryKey, usize>,
+    last_write: &mut BTreeMap<MemoryKey, StoreLocation>,
     alias: &AliasFacts,
 ) {
     match rvalue {
@@ -157,7 +263,7 @@ fn kill_rvalue_reads(
 
 fn kill_operand_reads(
     operand: &Operand,
-    last_write: &mut BTreeMap<MemoryKey, usize>,
+    last_write: &mut BTreeMap<MemoryKey, StoreLocation>,
     alias: &AliasFacts,
 ) {
     match operand {
@@ -170,7 +276,7 @@ fn kill_operand_reads(
 
 fn kill_place_value_reads(
     place: &Place,
-    last_write: &mut BTreeMap<MemoryKey, usize>,
+    last_write: &mut BTreeMap<MemoryKey, StoreLocation>,
     alias: &AliasFacts,
 ) {
     kill_may_alias_place(place, last_write, alias);
@@ -179,7 +285,7 @@ fn kill_place_value_reads(
 
 fn kill_place_address_reads(
     place: &Place,
-    last_write: &mut BTreeMap<MemoryKey, usize>,
+    last_write: &mut BTreeMap<MemoryKey, StoreLocation>,
     alias: &AliasFacts,
 ) {
     match place {
@@ -196,7 +302,7 @@ fn kill_place_address_reads(
 
 fn kill_may_alias_place(
     place: &Place,
-    last_write: &mut BTreeMap<MemoryKey, usize>,
+    last_write: &mut BTreeMap<MemoryKey, StoreLocation>,
     alias: &AliasFacts,
 ) {
     last_write.retain(|key, _| !alias.key_may_alias_place(key, place));
@@ -204,8 +310,58 @@ fn kill_may_alias_place(
 
 fn kill_may_alias_address(
     address: &Operand,
-    last_write: &mut BTreeMap<MemoryKey, usize>,
+    last_write: &mut BTreeMap<MemoryKey, StoreLocation>,
     alias: &AliasFacts,
 ) {
     last_write.retain(|key, _| !alias.key_may_alias_address(key, address));
+}
+
+fn predecessor_counts(function: &MirFunction) -> Vec<usize> {
+    let mut pred_count = vec![0; function.blocks.len()];
+    for (_, block) in function.blocks.iter() {
+        for target in successors(block) {
+            if let Some(count) = pred_count.get_mut(target.raw() as usize) {
+                *count += 1;
+            }
+        }
+    }
+    pred_count
+}
+
+fn successors(block: &BasicBlock) -> Vec<BasicBlockId> {
+    match &block.terminator {
+        Terminator::Goto(target) | Terminator::Call { target, .. } => vec![*target],
+        Terminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        } => vec![*false_target, *true_target],
+        Terminator::Return(_) | Terminator::Unreachable => Vec::new(),
+    }
+}
+
+fn forward_successors(
+    block_id: BasicBlockId,
+    block: &BasicBlock,
+    pred_count: &[usize],
+) -> Vec<BasicBlockId> {
+    let Terminator::Goto(target) = block.terminator else {
+        return Vec::new();
+    };
+    if target.raw() <= block_id.raw() {
+        return Vec::new();
+    }
+    if pred_count
+        .get(target.raw() as usize)
+        .is_some_and(|count| *count == 1)
+    {
+        vec![target]
+    } else {
+        Vec::new()
+    }
+}
+
+fn block_index(function: &MirFunction, block_id: BasicBlockId) -> Option<usize> {
+    let index = block_id.raw() as usize;
+    (index < function.blocks.len()).then_some(index)
 }

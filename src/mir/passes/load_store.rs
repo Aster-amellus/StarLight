@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 
 use crate::error::CompileError;
 use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
+use crate::mir::analysis::memory_ssa::{MemoryLocation, MemorySsaLite, ReachingMemoryDef};
+use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::{
     BasicBlock, BasicBlockId, LocalId, MirFunction, MirProgram, Operand, Place, Rvalue, Statement,
@@ -9,6 +11,12 @@ use crate::mir::{
 };
 
 pub struct LoadStoreForward;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct LoadVersionKey {
+    key: MemoryKey,
+    key_def: ReachingMemoryDef,
+}
 
 #[derive(Debug, Clone)]
 struct CachedValue {
@@ -27,27 +35,63 @@ impl MirPass for LoadStoreForward {
         }
         Ok(())
     }
+
+    fn run_with_context(
+        &mut self,
+        program: &mut MirProgram,
+        ctx: &mut MirPassContext,
+    ) -> Result<PreservedAnalyses, CompileError> {
+        let analyses = program
+            .functions
+            .iter()
+            .map(|function| {
+                let alias = ctx.analyses.alias_facts(function).clone();
+                let memory = ctx.analyses.memory_ssa(function).clone();
+                (function.symbol, alias, memory)
+            })
+            .collect::<Vec<_>>();
+
+        for function in &mut program.functions {
+            let Some((_, alias, memory)) = analyses
+                .iter()
+                .find(|(symbol, _, _)| *symbol == function.symbol)
+            else {
+                unreachable!("load-store analyses were built for every function");
+            };
+            forward_function_with_analyses(function, alias, memory)?;
+        }
+        Ok(PreservedAnalyses::None)
+    }
 }
 
 fn forward_function(function: &mut MirFunction) -> Result<(), CompileError> {
     let alias = AliasFacts::new(function);
+    let memory = MemorySsaLite::new(function, &alias);
+    forward_function_with_analyses(function, &alias, &memory)
+}
+
+fn forward_function_with_analyses(
+    function: &mut MirFunction,
+    alias: &AliasFacts,
+    memory: &MemorySsaLite,
+) -> Result<(), CompileError> {
     let pred_count = predecessor_counts(function)?;
     let mut incoming = vec![None; function.blocks.len()];
     let block_ids = function.blocks.ids().collect::<Vec<_>>();
     for block_id in block_ids {
         let index = block_index(function, block_id)?;
-        let mut memory = incoming[index].take().unwrap_or_default();
+        let mut cache = incoming[index].take().unwrap_or_default();
         let targets = {
             let Some(block) = function.blocks.get_mut(block_id) else {
                 return Err(CompileError::new("internal error: missing MIR block"));
             };
-            forward_block(block, &mut memory, &alias);
+            forward_block(block_id, block, &mut cache, alias, memory);
             forward_successors(block)
         };
         for target in targets {
             let target_index = block_index(function, target)?;
             if pred_count[target_index] == 1 && target.raw() > block_id.raw() {
-                incoming[target_index] = Some(memory.clone());
+                incoming[target_index] = Some(cache.clone());
             }
         }
     }
@@ -55,55 +99,71 @@ fn forward_function(function: &mut MirFunction) -> Result<(), CompileError> {
 }
 
 fn forward_block(
+    block_id: BasicBlockId,
     block: &mut BasicBlock,
-    memory: &mut BTreeMap<MemoryKey, CachedValue>,
+    cache: &mut BTreeMap<LoadVersionKey, CachedValue>,
     alias: &AliasFacts,
+    memory: &MemorySsaLite,
 ) {
-    for statement in &mut block.statements {
+    for (index, statement) in block.statements.iter_mut().enumerate() {
+        let location = MemoryLocation::Statement {
+            block: block_id.raw(),
+            index,
+        };
         match statement {
             Statement::Assign { place, rvalue } => {
-                rewrite_place_operands(place, memory, alias);
-                rewrite_rvalue_operands(rvalue, memory, alias);
+                rewrite_place_operands(place, location, cache, alias, memory);
+                rewrite_rvalue_operands(rvalue, location, cache, alias, memory);
                 match place {
                     Place::Local(local) => {
-                        kill_local(*local, memory);
-                        record_local_load(*local, rvalue, memory, alias);
+                        kill_local(*local, cache);
+                        record_local_load(*local, rvalue, location, cache, alias, memory);
                     }
                     Place::Global(_) | Place::Deref(_) | Place::Index { .. } => {
-                        kill_may_alias_place(place, memory, alias);
-                        record_memory_write(place, rvalue, memory, alias);
+                        kill_may_alias_place(place, cache, alias);
+                        record_memory_write(place, rvalue, location, cache, alias, memory);
                     }
                 }
             }
             Statement::Store { address, value, .. } => {
-                rewrite_operand(address, memory, alias);
-                rewrite_operand(value, memory, alias);
-                kill_may_alias_address(address, memory, alias);
+                rewrite_operand(address, location, cache, alias, memory);
+                rewrite_operand(value, location, cache, alias, memory);
+                kill_may_alias_address(address, cache, alias);
             }
             Statement::ZeroInit { place, .. } => {
-                rewrite_place_operands(place, memory, alias);
-                kill_may_alias_place(place, memory, alias);
+                rewrite_place_operands(place, location, cache, alias, memory);
+                kill_may_alias_place(place, cache, alias);
             }
         }
     }
-    rewrite_terminator(&mut block.terminator, memory, alias);
+    rewrite_terminator(
+        &mut block.terminator,
+        MemoryLocation::Terminator {
+            block: block_id.raw(),
+        },
+        cache,
+        alias,
+        memory,
+    );
 }
 
 fn record_local_load(
     local: LocalId,
     rvalue: &Rvalue,
-    memory: &mut BTreeMap<MemoryKey, CachedValue>,
+    location: MemoryLocation,
+    cache: &mut BTreeMap<LoadVersionKey, CachedValue>,
     alias: &AliasFacts,
+    memory: &MemorySsaLite,
 ) {
     match rvalue {
         Rvalue::Use(Operand::Copy(place)) => {
-            if let Some(key) = load_cache_key(place, alias) {
-                memory.insert(key, cached_copy_local(local));
+            if let Some(version) = load_version_key(place, location, alias, memory) {
+                cache.insert(version, cached_copy_local(local));
             }
         }
         Rvalue::Load(place) => {
-            if let Some(key) = load_cache_key(place, alias) {
-                memory.insert(key, cached_copy_local(local));
+            if let Some(version) = load_version_key(place, location, alias, memory) {
+                cache.insert(version, cached_copy_local(local));
             }
         }
         Rvalue::Use(_) | Rvalue::Unary { .. } | Rvalue::Binary { .. } | Rvalue::Cast { .. } => {}
@@ -114,18 +174,20 @@ fn record_local_load(
 fn record_memory_write(
     place: &Place,
     rvalue: &Rvalue,
-    memory: &mut BTreeMap<MemoryKey, CachedValue>,
+    location: MemoryLocation,
+    cache: &mut BTreeMap<LoadVersionKey, CachedValue>,
     alias: &AliasFacts,
+    memory: &MemorySsaLite,
 ) {
-    let Some(key) = load_cache_key(place, alias) else {
+    let Some(version) = store_version_key(place, location, alias, memory) else {
         return;
     };
     let Rvalue::Use(value) = rvalue else {
         return;
     };
     if is_cacheable_value(value) {
-        memory.insert(
-            key,
+        cache.insert(
+            version,
             CachedValue {
                 value: value.clone(),
                 uses: local_uses_in_place(place)
@@ -139,24 +201,28 @@ fn record_memory_write(
 
 fn rewrite_terminator(
     terminator: &mut Terminator,
-    memory: &mut BTreeMap<MemoryKey, CachedValue>,
+    location: MemoryLocation,
+    cache: &mut BTreeMap<LoadVersionKey, CachedValue>,
     alias: &AliasFacts,
+    memory: &MemorySsaLite,
 ) {
     match terminator {
         Terminator::Goto(_) | Terminator::Unreachable => {}
-        Terminator::SwitchBool { discr, .. } => rewrite_operand(discr, memory, alias),
+        Terminator::SwitchBool { discr, .. } => {
+            rewrite_operand(discr, location, cache, alias, memory)
+        }
         Terminator::Call {
             args, destination, ..
         } => {
             for arg in args {
-                rewrite_operand(arg, memory, alias);
+                rewrite_operand(arg, location, cache, alias, memory);
             }
             if let Some(destination) = destination {
-                rewrite_place_operands(destination, memory, alias);
+                rewrite_place_operands(destination, location, cache, alias, memory);
             }
-            memory.clear();
+            cache.clear();
         }
-        Terminator::Return(Some(value)) => rewrite_operand(value, memory, alias),
+        Terminator::Return(Some(value)) => rewrite_operand(value, location, cache, alias, memory),
         Terminator::Return(None) => {}
     }
 }
@@ -209,57 +275,65 @@ fn block_index(function: &MirFunction, block_id: BasicBlockId) -> Result<usize, 
 
 fn rewrite_rvalue_operands(
     rvalue: &mut Rvalue,
-    memory: &BTreeMap<MemoryKey, CachedValue>,
+    location: MemoryLocation,
+    cache: &BTreeMap<LoadVersionKey, CachedValue>,
     alias: &AliasFacts,
+    memory: &MemorySsaLite,
 ) {
     match rvalue {
-        Rvalue::Use(operand) => rewrite_operand(operand, memory, alias),
-        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => rewrite_operand(arg, memory, alias),
+        Rvalue::Use(operand) => rewrite_operand(operand, location, cache, alias, memory),
+        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
+            rewrite_operand(arg, location, cache, alias, memory)
+        }
         Rvalue::Binary { lhs, rhs, .. } => {
-            rewrite_operand(lhs, memory, alias);
-            rewrite_operand(rhs, memory, alias);
+            rewrite_operand(lhs, location, cache, alias, memory);
+            rewrite_operand(rhs, location, cache, alias, memory);
         }
         Rvalue::AddressOf(place) | Rvalue::Load(place) => {
-            rewrite_place_operands(place, memory, alias)
+            rewrite_place_operands(place, location, cache, alias, memory)
         }
     }
 }
 
 fn rewrite_operand(
     operand: &mut Operand,
-    memory: &BTreeMap<MemoryKey, CachedValue>,
+    location: MemoryLocation,
+    cache: &BTreeMap<LoadVersionKey, CachedValue>,
     alias: &AliasFacts,
+    memory: &MemorySsaLite,
 ) {
     match operand {
         Operand::Const(_) | Operand::Move(_) => {}
         Operand::Copy(place) => {
-            if let Some(key) = load_cache_key(place, alias) {
-                if let Some(cached) = memory.get(&key) {
+            if let Some(version) = load_version_key(place, location, alias, memory) {
+                if let Some(cached) = cache.get(&version) {
                     *operand = cached.value.clone();
                     return;
                 }
             }
-            rewrite_place_operands(place, memory, alias);
+            rewrite_place_operands(place, location, cache, alias, memory);
         }
     }
 }
 
 fn rewrite_place_operands(
     place: &mut Place,
-    memory: &BTreeMap<MemoryKey, CachedValue>,
+    location: MemoryLocation,
+    cache: &BTreeMap<LoadVersionKey, CachedValue>,
     alias: &AliasFacts,
+    memory: &MemorySsaLite,
 ) {
     match place {
         Place::Local(_) | Place::Global(_) | Place::Deref(_) => {}
         Place::Index { base, index, .. } => {
-            rewrite_place_operands(base, memory, alias);
-            rewrite_operand(index, memory, alias);
+            rewrite_place_operands(base, location, cache, alias, memory);
+            rewrite_operand(index, location, cache, alias, memory);
         }
     }
 }
 
-fn kill_local(local: LocalId, memory: &mut BTreeMap<MemoryKey, CachedValue>) {
-    memory.retain(|_, cached| {
+fn kill_local(local: LocalId, cache: &mut BTreeMap<LoadVersionKey, CachedValue>) {
+    cache.retain(|_, cached| {
         !cached.uses.contains(&local) && !operand_mentions_local(&cached.value, local)
     });
 }
@@ -277,20 +351,42 @@ fn load_cache_key(place: &Place, alias: &AliasFacts) -> Option<MemoryKey> {
         .or_else(|| alias.exact_place_key(place))
 }
 
+fn load_version_key(
+    place: &Place,
+    location: MemoryLocation,
+    alias: &AliasFacts,
+    memory: &MemorySsaLite,
+) -> Option<LoadVersionKey> {
+    let key = load_cache_key(place, alias)?;
+    let key_def = memory.key_use_def_at(location, &key)?;
+    Some(LoadVersionKey { key, key_def })
+}
+
+fn store_version_key(
+    place: &Place,
+    location: MemoryLocation,
+    alias: &AliasFacts,
+    memory: &MemorySsaLite,
+) -> Option<LoadVersionKey> {
+    let key = load_cache_key(place, alias)?;
+    let key_def = memory.key_def_at(location, &key)?;
+    Some(LoadVersionKey { key, key_def })
+}
+
 fn kill_may_alias_place(
     place: &Place,
-    memory: &mut BTreeMap<MemoryKey, CachedValue>,
+    cache: &mut BTreeMap<LoadVersionKey, CachedValue>,
     alias: &AliasFacts,
 ) {
-    memory.retain(|key, _| !alias.key_may_alias_place(key, place));
+    cache.retain(|version, _| !alias.key_may_alias_place(&version.key, place));
 }
 
 fn kill_may_alias_address(
     address: &Operand,
-    memory: &mut BTreeMap<MemoryKey, CachedValue>,
+    cache: &mut BTreeMap<LoadVersionKey, CachedValue>,
     alias: &AliasFacts,
 ) {
-    memory.retain(|key, _| !alias.key_may_alias_address(key, address));
+    cache.retain(|version, _| !alias.key_may_alias_address(&version.key, address));
 }
 
 fn is_cacheable_value(value: &Operand) -> bool {

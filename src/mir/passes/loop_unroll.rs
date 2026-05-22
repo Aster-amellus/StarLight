@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, NaturalLoop};
+use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram,
@@ -12,6 +13,72 @@ use crate::mir::{
 pub struct LoopUnroll;
 
 const MAX_BODY_STATEMENTS: usize = 12;
+
+#[derive(Default)]
+struct LoopUnrollStats {
+    candidates: usize,
+    unrolled: usize,
+    rejected_no_preheader: usize,
+    rejected_no_induction: usize,
+    rejected_shape: usize,
+    rejected_size: usize,
+    rejected_memory: usize,
+    rejected_call: usize,
+    rejected_rewrite: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopUnrollReject {
+    NoPreheader,
+    NoInduction,
+    UnsupportedShape,
+    Size,
+    Memory,
+    Call,
+    Rewrite,
+}
+
+impl LoopUnrollStats {
+    fn record_reject(&mut self, reason: LoopUnrollReject) {
+        match reason {
+            LoopUnrollReject::NoPreheader => self.rejected_no_preheader += 1,
+            LoopUnrollReject::NoInduction => self.rejected_no_induction += 1,
+            LoopUnrollReject::UnsupportedShape => self.rejected_shape += 1,
+            LoopUnrollReject::Size => self.rejected_size += 1,
+            LoopUnrollReject::Memory => self.rejected_memory += 1,
+            LoopUnrollReject::Call => self.rejected_call += 1,
+            LoopUnrollReject::Rewrite => self.rejected_rewrite += 1,
+        }
+    }
+
+    fn record_to_context(&self, pass_name: &str, ctx: &mut MirPassContext) {
+        record_counter(ctx, pass_name, "candidates", self.candidates);
+        record_counter(ctx, pass_name, "unrolled", self.unrolled);
+        record_counter(
+            ctx,
+            pass_name,
+            "rejected_no_preheader",
+            self.rejected_no_preheader,
+        );
+        record_counter(
+            ctx,
+            pass_name,
+            "rejected_no_induction",
+            self.rejected_no_induction,
+        );
+        record_counter(ctx, pass_name, "rejected_shape", self.rejected_shape);
+        record_counter(ctx, pass_name, "rejected_size", self.rejected_size);
+        record_counter(ctx, pass_name, "rejected_memory", self.rejected_memory);
+        record_counter(ctx, pass_name, "rejected_call", self.rejected_call);
+        record_counter(ctx, pass_name, "rejected_rewrite", self.rejected_rewrite);
+    }
+}
+
+fn record_counter(ctx: &mut MirPassContext, pass_name: &str, counter: &str, value: usize) {
+    if value > 0 {
+        ctx.stats.inc(pass_name, counter, value);
+    }
+}
 
 impl MirPass for LoopUnroll {
     fn name(&self) -> &'static str {
@@ -24,31 +91,62 @@ impl MirPass for LoopUnroll {
         }
         Ok(())
     }
+
+    fn run_with_context(
+        &mut self,
+        program: &mut MirProgram,
+        ctx: &mut MirPassContext,
+    ) -> Result<PreservedAnalyses, CompileError> {
+        let mut stats = LoopUnrollStats::default();
+        for function in &mut program.functions {
+            let function_stats = optimize_function(function)?;
+            stats.candidates += function_stats.candidates;
+            stats.unrolled += function_stats.unrolled;
+            stats.rejected_no_preheader += function_stats.rejected_no_preheader;
+            stats.rejected_no_induction += function_stats.rejected_no_induction;
+            stats.rejected_shape += function_stats.rejected_shape;
+            stats.rejected_size += function_stats.rejected_size;
+            stats.rejected_memory += function_stats.rejected_memory;
+            stats.rejected_call += function_stats.rejected_call;
+            stats.rejected_rewrite += function_stats.rejected_rewrite;
+        }
+        stats.record_to_context(self.name(), ctx);
+        Ok(PreservedAnalyses::None)
+    }
 }
 
-fn optimize_function(function: &mut MirFunction) -> Result<(), CompileError> {
+fn optimize_function(function: &mut MirFunction) -> Result<LoopUnrollStats, CompileError> {
     let cfg = Cfg::new(function);
     let doms = DominatorTree::new(function, &cfg);
     let loops = LoopInfo::new(function, &cfg, &doms);
+    let mut stats = LoopUnrollStats::default();
 
     for natural_loop in &loops.loops {
-        let _ = try_unroll_loop(function, &cfg, natural_loop);
+        stats.candidates += 1;
+        match try_unroll_loop(function, &cfg, natural_loop) {
+            Ok(()) => stats.unrolled += 1,
+            Err(reason) => stats.record_reject(reason),
+        }
     }
-    Ok(())
+    Ok(stats)
 }
 
 fn try_unroll_loop(
     function: &mut MirFunction,
     cfg: &Cfg,
     natural_loop: &NaturalLoop,
-) -> Result<(), CompileError> {
-    let Some(_preheader) = unique_goto_preheader(function, cfg, natural_loop)? else {
-        return Err(CompileError::new("no preheader"));
+) -> Result<(), LoopUnrollReject> {
+    let Some(_preheader) = unique_goto_preheader(function, cfg, natural_loop)
+        .map_err(|_| LoopUnrollReject::NoPreheader)?
+    else {
+        return Err(LoopUnrollReject::NoPreheader);
     };
 
     let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
-    let induction = find_step_one_induction(function, natural_loop, &loop_blocks)?;
-    let loop_shape = analyze_loop_shape(function, natural_loop, &loop_blocks, induction)?;
+    let induction = find_step_one_induction(function, natural_loop, &loop_blocks)
+        .map_err(|_| LoopUnrollReject::NoInduction)?;
+    let loop_shape = analyze_loop_shape(function, natural_loop, &loop_blocks, induction)
+        .map_err(|_| LoopUnrollReject::UnsupportedShape)?;
 
     let body_size: usize = natural_loop
         .blocks
@@ -57,11 +155,11 @@ fn try_unroll_loop(
         .map(|b| b.statements.len())
         .sum();
     if body_size > MAX_BODY_STATEMENTS || body_size == 0 {
-        return Err(CompileError::new("body too large or empty"));
+        return Err(LoopUnrollReject::Size);
     }
 
     if loop_touches_memory(function, &loop_blocks) {
-        return Err(CompileError::new("generic unroll skips memory loops"));
+        return Err(LoopUnrollReject::Memory);
     }
 
     for block_id in &natural_loop.blocks {
@@ -69,11 +167,11 @@ fn try_unroll_loop(
             continue;
         };
         if matches!(block.terminator, Terminator::Call { .. }) {
-            return Err(CompileError::new("loop has calls"));
+            return Err(LoopUnrollReject::Call);
         }
     }
 
-    unroll_by_two(function, natural_loop, loop_shape)
+    unroll_by_two(function, natural_loop, loop_shape).map_err(|_| LoopUnrollReject::Rewrite)
 }
 
 /// Unroll by 2 by duplicating one loop iteration in the CFG.

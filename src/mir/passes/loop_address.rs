@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 
 use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
+use crate::mir::analysis::scev::ScevAnalysis;
 use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, NaturalLoop};
+use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::{
     BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram, MirType,
@@ -10,6 +12,85 @@ use crate::mir::{
 };
 
 pub struct LoopAddressStrengthReduce;
+
+const MAX_LOOP_ADDRESS_BLOCKS: usize = 8;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LoopAddressStats {
+    loops_seen: usize,
+    rejected_non_innermost: usize,
+    rejected_no_preheader: usize,
+    rejected_large_loop: usize,
+    rejected_reentering_exit: usize,
+    rejected_latch: usize,
+    rejected_call: usize,
+    rejected_no_induction: usize,
+    rejected_no_candidates: usize,
+    rejected_preupdated_induction: usize,
+    candidates_applied: usize,
+}
+
+impl LoopAddressStats {
+    fn record_to_context(self, pass_name: &str, ctx: &mut MirPassContext) {
+        record_counter(ctx, pass_name, "loops_seen", self.loops_seen);
+        record_counter(
+            ctx,
+            pass_name,
+            "rejected_non_innermost",
+            self.rejected_non_innermost,
+        );
+        record_counter(
+            ctx,
+            pass_name,
+            "rejected_no_preheader",
+            self.rejected_no_preheader,
+        );
+        record_counter(
+            ctx,
+            pass_name,
+            "rejected_large_loop",
+            self.rejected_large_loop,
+        );
+        record_counter(
+            ctx,
+            pass_name,
+            "rejected_reentering_exit",
+            self.rejected_reentering_exit,
+        );
+        record_counter(ctx, pass_name, "rejected_latch", self.rejected_latch);
+        record_counter(ctx, pass_name, "rejected_call", self.rejected_call);
+        record_counter(
+            ctx,
+            pass_name,
+            "rejected_no_induction",
+            self.rejected_no_induction,
+        );
+        record_counter(
+            ctx,
+            pass_name,
+            "rejected_no_candidates",
+            self.rejected_no_candidates,
+        );
+        record_counter(
+            ctx,
+            pass_name,
+            "rejected_preupdated_induction",
+            self.rejected_preupdated_induction,
+        );
+        record_counter(
+            ctx,
+            pass_name,
+            "candidates_applied",
+            self.candidates_applied,
+        );
+    }
+}
+
+fn record_counter(ctx: &mut MirPassContext, pass_name: &str, counter: &str, value: usize) {
+    if value > 0 {
+        ctx.stats.inc(pass_name, counter, value);
+    }
+}
 
 impl MirPass for LoopAddressStrengthReduce {
     fn name(&self) -> &'static str {
@@ -22,50 +103,134 @@ impl MirPass for LoopAddressStrengthReduce {
         }
         Ok(())
     }
+
+    fn run_with_context(
+        &mut self,
+        program: &mut MirProgram,
+        ctx: &mut MirPassContext,
+    ) -> Result<PreservedAnalyses, CompileError> {
+        let analyses = program
+            .functions
+            .iter()
+            .map(|function| {
+                let cfg = ctx.analyses.cfg(function).clone();
+                let loops = ctx.analyses.loop_info(function).clone();
+                let scev = ctx.analyses.scev(function).clone();
+                (function.symbol, cfg, loops, scev)
+            })
+            .collect::<Vec<_>>();
+
+        for function in &mut program.functions {
+            let Some((_, cfg, loops, scev)) = analyses
+                .iter()
+                .find(|(symbol, _, _, _)| *symbol == function.symbol)
+            else {
+                unreachable!("loop-address analyses were built for every function");
+            };
+            let stats = optimize_function_with_analyses(function, cfg, loops, scev)?;
+            stats.record_to_context(self.name(), ctx);
+        }
+        Ok(PreservedAnalyses::None)
+    }
 }
 
 fn optimize_function(function: &mut MirFunction) -> Result<(), CompileError> {
     let cfg = Cfg::new(function);
     let doms = DominatorTree::new(function, &cfg);
     let loops = LoopInfo::new(function, &cfg, &doms);
+    let scev = ScevAnalysis::new(function);
 
-    for natural_loop in loops.loops {
-        optimize_loop(function, &cfg, &natural_loop)?;
-    }
+    optimize_function_with_analyses(function, &cfg, &loops, &scev)?;
     Ok(())
+}
+
+fn optimize_function_with_analyses(
+    function: &mut MirFunction,
+    cfg: &Cfg,
+    loops: &LoopInfo,
+    scev: &ScevAnalysis,
+) -> Result<LoopAddressStats, CompileError> {
+    let mut stats = LoopAddressStats::default();
+    for natural_loop in &loops.loops {
+        stats.loops_seen += 1;
+        if !is_innermost_loop(loops, natural_loop) {
+            stats.rejected_non_innermost += 1;
+            continue;
+        }
+        optimize_loop(function, cfg, scev, natural_loop, &mut stats)?;
+    }
+    Ok(stats)
+}
+
+fn is_innermost_loop(loops: &LoopInfo, natural_loop: &NaturalLoop) -> bool {
+    !loops.loops.iter().any(|other| {
+        other.header != natural_loop.header && natural_loop.blocks.contains(&other.header)
+    })
 }
 
 fn optimize_loop(
     function: &mut MirFunction,
     cfg: &Cfg,
+    scev: &ScevAnalysis,
     natural_loop: &NaturalLoop,
+    stats: &mut LoopAddressStats,
 ) -> Result<(), CompileError> {
     let Some(preheader) = unique_goto_preheader(function, cfg, natural_loop)? else {
+        stats.rejected_no_preheader += 1;
         return Ok(());
     };
-    if !is_supported_latch(function, natural_loop) {
+    let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
+    if natural_loop.blocks.len() > MAX_LOOP_ADDRESS_BLOCKS {
+        stats.rejected_large_loop += 1;
         return Ok(());
     }
-    let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
+    let reentry = loop_exit_reentry(cfg, &loop_blocks, preheader);
+    if reentry.reaches_loop_without_preheader {
+        stats.rejected_reentering_exit += 1;
+        return Ok(());
+    }
+    if !is_supported_latch(function, natural_loop) {
+        stats.rejected_latch += 1;
+        return Ok(());
+    }
+    if loop_contains_call(function, &loop_blocks) {
+        stats.rejected_call += 1;
+        return Ok(());
+    }
     let def_counts = loop_local_def_counts(function, &loop_blocks)?;
-    let inductions = loop_inductions(function, natural_loop, &def_counts)?;
+    let inductions = loop_inductions(scev, natural_loop);
     if inductions.is_empty() {
+        stats.rejected_no_induction += 1;
         return Ok(());
     }
 
+    let mut applied_any = false;
     for induction in inductions {
         let affine_defs =
             affine_defs_for_induction(function, &loop_blocks, &def_counts, induction.local)?;
-        let candidates = collect_candidates(
+        let invalid_keys = invalid_candidate_keys_after_induction_update(
             function,
             natural_loop,
             induction.local,
             &def_counts,
             &affine_defs,
         );
+        stats.rejected_preupdated_induction += invalid_keys.len();
+        let candidates = collect_candidates(
+            function,
+            natural_loop,
+            induction.local,
+            &def_counts,
+            &affine_defs,
+            &invalid_keys,
+            if reentry.reaches_preheader { 2 } else { 1 },
+        );
         if candidates.is_empty() {
+            stats.rejected_no_candidates += 1;
             continue;
         }
+        stats.candidates_applied += candidates.len();
+        applied_any = true;
         apply_candidates(
             function,
             natural_loop,
@@ -75,7 +240,74 @@ fn optimize_loop(
             candidates,
         )?;
     }
+    if !applied_any {
+        return Ok(());
+    }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LoopExitReentry {
+    reaches_loop_without_preheader: bool,
+    reaches_preheader: bool,
+}
+
+fn loop_exit_reentry(
+    cfg: &Cfg,
+    loop_blocks: &HashSet<BasicBlockId>,
+    preheader: BasicBlockId,
+) -> LoopExitReentry {
+    let mut reentry = LoopExitReentry::default();
+    for block in loop_blocks {
+        for successor in cfg.successors(*block) {
+            if loop_blocks.contains(successor) {
+                continue;
+            }
+            let reachability = outside_loop_reachability(cfg, *successor, loop_blocks, preheader);
+            reentry.reaches_preheader |= reachability.reaches_preheader;
+            if reachability.reaches_loop_without_preheader {
+                reentry.reaches_loop_without_preheader = true;
+                return reentry;
+            }
+        }
+    }
+    reentry
+}
+
+fn outside_loop_reachability(
+    cfg: &Cfg,
+    start: BasicBlockId,
+    loop_blocks: &HashSet<BasicBlockId>,
+    preheader: BasicBlockId,
+) -> LoopExitReentry {
+    let mut reentry = LoopExitReentry::default();
+    let mut stack = vec![start];
+    let mut visited = HashSet::new();
+    while let Some(block) = stack.pop() {
+        if !visited.insert(block) {
+            continue;
+        }
+        if block == preheader {
+            reentry.reaches_preheader = true;
+            continue;
+        }
+        if loop_blocks.contains(&block) {
+            reentry.reaches_loop_without_preheader = true;
+            return reentry;
+        }
+        stack.extend(cfg.successors(block).iter().copied());
+    }
+    reentry
+}
+
+fn loop_contains_call(function: &MirFunction, loop_blocks: &HashSet<BasicBlockId>) -> bool {
+    loop_blocks.iter().any(|block_id| {
+        function
+            .blocks
+            .get(*block_id)
+            .map(|block| matches!(block.terminator, Terminator::Call { .. }))
+            .unwrap_or(false)
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -97,6 +329,7 @@ struct Candidate {
 #[derive(Debug, Clone)]
 struct AffineIndex {
     base: LocalId,
+    scale: usize,
     offset: i32,
     prefix: Option<Operand>,
 }
@@ -177,106 +410,13 @@ fn count_place_definition(place: &Place, counts: &mut HashMap<LocalId, usize>) {
     }
 }
 
-fn loop_inductions(
-    function: &MirFunction,
-    natural_loop: &NaturalLoop,
-    def_counts: &HashMap<LocalId, usize>,
-) -> Result<Vec<Induction>, CompileError> {
-    let block = function
-        .blocks
-        .get(natural_loop.latch)
-        .ok_or_else(|| CompileError::new("internal error: invalid loop latch"))?;
-    let mut out = Vec::new();
-    for (index, statement) in block.statements.iter().enumerate() {
-        if let Some(induction) = direct_induction(statement, def_counts) {
-            out.push(induction);
-            continue;
-        }
-        if let Some(induction) = temp_induction(
-            block.statements.get(index),
-            block.statements.get(index + 1),
-            def_counts,
-        ) {
-            out.push(induction);
-        }
-    }
-    out.sort_by_key(|induction| induction.local.raw());
-    out.dedup_by_key(|induction| induction.local.raw());
-    Ok(out)
-}
-
-fn direct_induction(
-    statement: &Statement,
-    def_counts: &HashMap<LocalId, usize>,
-) -> Option<Induction> {
-    let Statement::Assign {
-        place: Place::Local(local),
-        rvalue,
-    } = statement
-    else {
-        return None;
-    };
-    let step = induction_step(*local, rvalue)?;
-    (def_counts.get(local).copied().unwrap_or(0) == 1).then_some(Induction {
-        local: *local,
-        step,
-    })
-}
-
-fn temp_induction(
-    first: Option<&Statement>,
-    second: Option<&Statement>,
-    def_counts: &HashMap<LocalId, usize>,
-) -> Option<Induction> {
-    let Statement::Assign {
-        place: Place::Local(temp),
-        rvalue,
-    } = first?
-    else {
-        return None;
-    };
-    let Statement::Assign {
-        place: Place::Local(local),
-        rvalue: Rvalue::Use(Operand::Copy(value)),
-    } = second?
-    else {
-        return None;
-    };
-    if value.as_ref() != &Place::Local(*temp) {
-        return None;
-    }
-    let step = induction_step(*local, rvalue)?;
-    (def_counts.get(local).copied().unwrap_or(0) == 1).then_some(Induction {
-        local: *local,
-        step,
-    })
-}
-
-fn induction_step(local: LocalId, rvalue: &Rvalue) -> Option<i32> {
-    let Rvalue::Binary {
-        op,
-        lhs,
-        rhs,
-        ty: ScalarType::I32,
-    } = rvalue
-    else {
-        return None;
-    };
-    match op {
-        MirBinaryOp::Add => {
-            if operand_local(lhs) == Some(local) {
-                const_i32(rhs)
-            } else if operand_local(rhs) == Some(local) {
-                const_i32(lhs)
-            } else {
-                None
-            }
-        }
-        MirBinaryOp::Sub if operand_local(lhs) == Some(local) => {
-            const_i32(rhs).map(i32::wrapping_neg)
-        }
-        _ => None,
-    }
+fn loop_inductions(scev: &ScevAnalysis, natural_loop: &NaturalLoop) -> Vec<Induction> {
+    scev.loop_add_recs(natural_loop.header, natural_loop.latch)
+        .map(|add_rec| Induction {
+            local: add_rec.local,
+            step: add_rec.step,
+        })
+        .collect()
 }
 
 fn affine_defs_for_induction(
@@ -286,33 +426,91 @@ fn affine_defs_for_induction(
     induction: LocalId,
 ) -> Result<HashMap<LocalId, AffineIndex>, CompileError> {
     let mut defs = HashMap::new();
-    for block_id in loop_blocks {
-        let block = function
-            .blocks
-            .get(*block_id)
-            .ok_or_else(|| CompileError::new("internal error: invalid loop block"))?;
-        for statement in &block.statements {
-            let Statement::Assign {
-                place: Place::Local(local),
-                rvalue,
-            } = statement
-            else {
-                continue;
-            };
-            let Some(local_decl) = function.locals.get(*local) else {
-                continue;
-            };
-            if local_decl.kind != LocalKind::Temp
-                || def_counts.get(local).copied().unwrap_or(0) != 1
-            {
-                continue;
-            }
-            if let Some(affine) = affine_rvalue(rvalue, induction, &defs, def_counts) {
-                defs.insert(*local, affine);
+    let mut block_ids = loop_blocks.iter().copied().collect::<Vec<_>>();
+    block_ids.sort_by_key(|block| block.raw());
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block_id in &block_ids {
+            let block = function
+                .blocks
+                .get(*block_id)
+                .ok_or_else(|| CompileError::new("internal error: invalid loop block"))?;
+            for statement in &block.statements {
+                let Statement::Assign {
+                    place: Place::Local(local),
+                    rvalue,
+                } = statement
+                else {
+                    continue;
+                };
+                if defs.contains_key(local) {
+                    continue;
+                }
+                let Some(local_decl) = function.locals.get(*local) else {
+                    continue;
+                };
+                if local_decl.kind != LocalKind::Temp
+                    || def_counts.get(local).copied().unwrap_or(0) != 1
+                {
+                    continue;
+                }
+                if let Some(affine) = affine_rvalue(rvalue, induction, &defs, def_counts) {
+                    defs.insert(*local, affine);
+                    changed = true;
+                }
             }
         }
     }
     Ok(defs)
+}
+
+fn invalid_candidate_keys_after_induction_update(
+    function: &MirFunction,
+    natural_loop: &NaturalLoop,
+    induction: LocalId,
+    def_counts: &HashMap<LocalId, usize>,
+    affine_defs: &HashMap<LocalId, AffineIndex>,
+) -> HashSet<String> {
+    let mut invalid = HashSet::new();
+    for block_id in &natural_loop.blocks {
+        let Some(block) = function.blocks.get(*block_id) else {
+            continue;
+        };
+        let mut induction_updated = false;
+        for statement in &block.statements {
+            let mut statement_candidates = HashMap::new();
+            collect_statement_candidates(
+                function,
+                statement,
+                induction,
+                def_counts,
+                affine_defs,
+                &mut statement_candidates,
+            );
+            if induction_updated {
+                invalid.extend(statement_candidates.into_keys());
+            }
+            if statement_defines_exact_local(statement, induction) {
+                induction_updated = true;
+            }
+        }
+    }
+    invalid
+}
+
+fn statement_defines_exact_local(statement: &Statement, local: LocalId) -> bool {
+    match statement {
+        Statement::Assign {
+            place: Place::Local(assigned),
+            ..
+        }
+        | Statement::ZeroInit {
+            place: Place::Local(assigned),
+            ..
+        } => *assigned == local,
+        Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => false,
+    }
 }
 
 fn affine_rvalue(
@@ -353,6 +551,19 @@ fn affine_rvalue(
             MirBinaryOp::Sub => affine_operand(lhs, induction, defs).and_then(|lhs| {
                 const_i32(rhs).map(|offset| lhs.with_offset(offset.wrapping_neg()))
             }),
+            MirBinaryOp::Mul => {
+                let lhs_affine = affine_operand(lhs, induction, defs);
+                let rhs_affine = affine_operand(rhs, induction, defs);
+                if lhs_affine.is_some() && rhs_affine.is_some() {
+                    None
+                } else if let Some(lhs) = lhs_affine {
+                    positive_i32_const(rhs).and_then(|scale| lhs.with_scale(scale))
+                } else if let Some(rhs) = rhs_affine {
+                    positive_i32_const(lhs).and_then(|scale| rhs.with_scale(scale))
+                } else {
+                    None
+                }
+            }
             _ => None,
         },
         Rvalue::Binary { .. }
@@ -369,6 +580,8 @@ fn collect_candidates(
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
     affine_defs: &HashMap<LocalId, AffineIndex>,
+    invalid_keys: &HashSet<String>,
+    min_use_count: usize,
 ) -> Vec<Candidate> {
     let mut by_key = HashMap::<String, Candidate>::new();
     for block_id in &natural_loop.blocks {
@@ -386,10 +599,18 @@ fn collect_candidates(
             );
         }
     }
-    let allow_single_use_candidates = by_key.len() <= 4;
+    let allow_single_use_candidates = min_use_count <= 1 && by_key.len() <= 4;
     let mut candidates = by_key
         .into_values()
-        .filter(|candidate| allow_single_use_candidates || candidate.use_count >= 2)
+        .filter(|candidate| {
+            let profitable_single_use =
+                min_use_count > 1 && profitable_single_use_nested_candidate(candidate);
+            !invalid_keys.contains(&candidate.key)
+                && (candidate.use_count >= min_use_count || profitable_single_use)
+                && (allow_single_use_candidates
+                    || candidate.use_count >= 2
+                    || profitable_single_use)
+        })
         .collect::<Vec<_>>();
     candidates.sort_by(|lhs, rhs| lhs.key.cmp(&rhs.key));
     for candidate in &mut candidates {
@@ -403,6 +624,18 @@ fn collect_candidates(
         });
     }
     candidates
+}
+
+fn profitable_single_use_nested_candidate(candidate: &Candidate) -> bool {
+    candidate.use_count == 1 && candidate.stride > 1 && !place_contains_deref(&candidate.target)
+}
+
+fn place_contains_deref(place: &Place) -> bool {
+    match place {
+        Place::Index { base, .. } => place_contains_deref(base),
+        Place::Deref(_) => true,
+        Place::Local(_) | Place::Global(_) => false,
+    }
 }
 
 fn collect_statement_candidates(
@@ -514,23 +747,38 @@ fn candidate_target(
     if !base_is_loop_invariant(function, base, induction, def_counts) {
         return None;
     }
+    let scaled_stride = stride.checked_mul(affine.scale)?;
     let target_base = prefixed_base_place(base, affine.prefix.clone(), *stride, *element);
     let target = Place::Index {
         base: Box::new(target_base),
         index: copy_local(affine.base),
-        stride: *stride,
+        stride: scaled_stride,
         element: *element,
     };
-    Some((target, *stride, *element, affine.offset))
+    Some((target, scaled_stride, *element, affine.offset))
 }
 
 impl AffineIndex {
     fn with_offset(self, offset: i32) -> Self {
         Self {
             base: self.base,
+            scale: self.scale,
             offset: self.offset.wrapping_add(offset),
             prefix: self.prefix,
         }
+    }
+
+    fn with_scale(self, scale: usize) -> Option<Self> {
+        if scale == 0 || self.prefix.is_some() {
+            return None;
+        }
+        let scale_i32 = i32::try_from(scale).ok()?;
+        Some(Self {
+            base: self.base,
+            scale: self.scale.checked_mul(scale)?,
+            offset: self.offset.checked_mul(scale_i32)?,
+            prefix: None,
+        })
     }
 
     fn with_prefix(
@@ -544,6 +792,7 @@ impl AffineIndex {
         }
         Some(Self {
             base: self.base,
+            scale: self.scale,
             offset: self.offset,
             prefix: Some(operand.clone()),
         })
@@ -688,6 +937,9 @@ fn rewrite_place(
             let Some(affine) = affine_operand(index, induction, affine_defs) else {
                 return;
             };
+            let Some(scaled_stride) = stride.checked_mul(affine.scale) else {
+                return;
+            };
             let normalized = Place::Index {
                 base: Box::new(prefixed_base_place(
                     base,
@@ -696,7 +948,7 @@ fn rewrite_place(
                     *element,
                 )),
                 index: copy_local(affine.base),
-                stride: *stride,
+                stride: scaled_stride,
                 element: *element,
             };
             let key = format!("{normalized:?}");
@@ -852,20 +1104,11 @@ fn affine_operand(
         Operand::Copy(place) | Operand::Move(place) => match place.as_ref() {
             Place::Local(local) if *local == induction => Some(AffineIndex {
                 base: induction,
+                scale: 1,
                 offset: 0,
                 prefix: None,
             }),
             Place::Local(local) => defs.get(local).cloned(),
-            Place::Global(_) | Place::Deref(_) | Place::Index { .. } => None,
-        },
-        Operand::Const(_) => None,
-    }
-}
-
-fn operand_local(operand: &Operand) -> Option<LocalId> {
-    match operand {
-        Operand::Copy(place) | Operand::Move(place) => match place.as_ref() {
-            Place::Local(local) => Some(*local),
             Place::Global(_) | Place::Deref(_) | Place::Index { .. } => None,
         },
         Operand::Const(_) => None,
@@ -877,6 +1120,15 @@ fn const_i32(operand: &Operand) -> Option<i32> {
         return None;
     };
     Some(value.to_i32())
+}
+
+fn positive_i32_const(operand: &Operand) -> Option<usize> {
+    let value = const_i32(operand)?;
+    if value > 0 {
+        usize::try_from(value).ok()
+    } else {
+        None
+    }
 }
 
 fn copy_local(local: LocalId) -> Operand {

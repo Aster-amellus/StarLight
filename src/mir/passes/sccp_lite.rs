@@ -1,5 +1,7 @@
 use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
+use crate::mir::analysis::range::{RangeFacts, RangeState};
+use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::{
     BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram, MirUnaryOp, Operand,
@@ -15,6 +17,11 @@ enum ValueState {
     Overdefined,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SccpStats {
+    range_branches_folded: usize,
+}
+
 impl MirPass for SccpLite {
     fn name(&self) -> &'static str {
         "sccp-lite"
@@ -22,15 +29,50 @@ impl MirPass for SccpLite {
 
     fn run(&mut self, program: &mut MirProgram) -> Result<(), CompileError> {
         for function in &mut program.functions {
-            propagate_function(function)?;
+            let range_facts = RangeFacts::new(function);
+            propagate_function(function, &range_facts)?;
         }
         Ok(())
     }
+
+    fn run_with_context(
+        &mut self,
+        program: &mut MirProgram,
+        ctx: &mut MirPassContext,
+    ) -> Result<PreservedAnalyses, CompileError> {
+        let range_facts = program
+            .functions
+            .iter()
+            .map(|function| (function.symbol, ctx.analyses.range_facts(function).clone()))
+            .collect::<Vec<_>>();
+        let mut total = SccpStats::default();
+        for function in &mut program.functions {
+            let Some((_, facts)) = range_facts
+                .iter()
+                .find(|(symbol, _)| *symbol == function.symbol)
+            else {
+                unreachable!("range facts were built for every function");
+            };
+            let stats = propagate_function(function, facts)?;
+            total.range_branches_folded += stats.range_branches_folded;
+        }
+        if total.range_branches_folded > 0 {
+            ctx.stats.inc(
+                self.name(),
+                "range_branches_folded",
+                total.range_branches_folded,
+            );
+        }
+        Ok(PreservedAnalyses::None)
+    }
 }
 
-fn propagate_function(function: &mut MirFunction) -> Result<(), CompileError> {
+fn propagate_function(
+    function: &mut MirFunction,
+    range_facts: &RangeFacts,
+) -> Result<SccpStats, CompileError> {
     let in_states = analyze_constants(function)?;
-    rewrite_function(function, &in_states)
+    rewrite_function(function, &in_states, range_facts)
 }
 
 fn analyze_constants(function: &MirFunction) -> Result<Vec<Option<Vec<ValueState>>>, CompileError> {
@@ -153,22 +195,33 @@ fn terminator_successors(
 fn rewrite_function(
     function: &mut MirFunction,
     in_states: &[Option<Vec<ValueState>>],
-) -> Result<(), CompileError> {
+    range_facts: &RangeFacts,
+) -> Result<SccpStats, CompileError> {
+    let mut stats = SccpStats::default();
     let block_ids = function.blocks.ids().collect::<Vec<_>>();
     for block_id in block_ids {
         let index = block_index(function, block_id)?;
         let Some(mut state) = in_states[index].clone() else {
             continue;
         };
+        let mut range_state = range_facts.in_state(function, block_id).cloned();
         let Some(block) = function.blocks.get_mut(block_id) else {
             return Err(CompileError::new("internal error: missing MIR block"));
         };
         for statement in &mut block.statements {
             rewrite_statement(statement, &mut state)?;
+            if let Some(range_state) = &mut range_state {
+                range_state.transfer_statement(statement);
+            }
         }
-        rewrite_terminator(&mut block.terminator, &mut state)?;
+        rewrite_terminator(
+            &mut block.terminator,
+            &mut state,
+            range_state.as_ref(),
+            &mut stats,
+        )?;
     }
-    Ok(())
+    Ok(stats)
 }
 
 fn rewrite_statement(
@@ -200,6 +253,8 @@ fn rewrite_statement(
 fn rewrite_terminator(
     terminator: &mut Terminator,
     state: &mut [ValueState],
+    range_state: Option<&RangeState>,
+    stats: &mut SccpStats,
 ) -> Result<(), CompileError> {
     match terminator {
         Terminator::Goto(_) | Terminator::Unreachable => Ok(()),
@@ -217,6 +272,9 @@ fn rewrite_terminator(
                     *false_target
                 };
                 *terminator = Terminator::Goto(target);
+            } else if let Some(target) = range_branch_target(terminator, range_state) {
+                *terminator = Terminator::Goto(target);
+                stats.range_branches_folded += 1;
             }
             Ok(())
         }
@@ -239,6 +297,25 @@ fn rewrite_terminator(
             Ok(())
         }
     }
+}
+
+fn range_branch_target(
+    terminator: &Terminator,
+    range_state: Option<&RangeState>,
+) -> Option<BasicBlockId> {
+    let range_state = range_state?;
+    let Terminator::SwitchBool {
+        discr,
+        false_target,
+        true_target,
+    } = terminator
+    else {
+        return None;
+    };
+    range_state
+        .operand_fact(discr)
+        .as_bool_const()
+        .map(|value| if value { *true_target } else { *false_target })
 }
 
 fn rewrite_rvalue_operands(rvalue: &mut Rvalue, state: &[ValueState]) {

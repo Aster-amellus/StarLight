@@ -4,6 +4,7 @@ use crate::error::CompileError;
 use crate::hir::types::ScalarType;
 use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
 use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, NaturalLoop};
+use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::{
     BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram, Operand, Place, Rvalue,
@@ -24,6 +25,11 @@ struct HoistContext<'a> {
     has_unknown_write: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LicmStats {
+    hoisted_statements: usize,
+}
+
 impl MirPass for LicmLite {
     fn name(&self) -> &'static str {
         "licm-lite"
@@ -35,17 +41,65 @@ impl MirPass for LicmLite {
         }
         Ok(())
     }
+
+    fn run_with_context(
+        &mut self,
+        program: &mut MirProgram,
+        ctx: &mut MirPassContext,
+    ) -> Result<PreservedAnalyses, CompileError> {
+        let analyses = program
+            .functions
+            .iter()
+            .map(|function| {
+                let cfg = ctx.analyses.cfg(function).clone();
+                let doms = ctx.analyses.dominator_tree(function).clone();
+                let loops = ctx.analyses.loop_info(function).clone();
+                let alias = ctx.analyses.alias_facts(function).clone();
+                (function.symbol, cfg, doms, loops, alias)
+            })
+            .collect::<Vec<_>>();
+
+        let mut total = LicmStats::default();
+        for function in &mut program.functions {
+            let Some((_, cfg, doms, loops, alias)) = analyses
+                .iter()
+                .find(|(symbol, _, _, _, _)| *symbol == function.symbol)
+            else {
+                unreachable!("licm analyses were built for every function");
+            };
+            let stats = optimize_function_with_analyses(function, cfg, doms, loops, alias)?;
+            total.hoisted_statements += stats.hoisted_statements;
+        }
+        if total.hoisted_statements > 0 {
+            ctx.stats
+                .inc(self.name(), "hoisted_statements", total.hoisted_statements);
+        }
+        Ok(PreservedAnalyses::None)
+    }
 }
 
 fn optimize_function(function: &mut MirFunction) -> Result<(), CompileError> {
     let cfg = Cfg::new(function);
     let doms = DominatorTree::new(function, &cfg);
     let loops = LoopInfo::new(function, &cfg, &doms);
+    let alias = AliasFacts::new(function);
 
-    for natural_loop in loops.loops {
-        hoist_loop(function, &cfg, &doms, &natural_loop)?;
-    }
+    optimize_function_with_analyses(function, &cfg, &doms, &loops, &alias)?;
     Ok(())
+}
+
+fn optimize_function_with_analyses(
+    function: &mut MirFunction,
+    cfg: &Cfg,
+    doms: &DominatorTree,
+    loops: &LoopInfo,
+    alias: &AliasFacts,
+) -> Result<LicmStats, CompileError> {
+    let mut stats = LicmStats::default();
+    for natural_loop in &loops.loops {
+        stats.hoisted_statements += hoist_loop(function, cfg, doms, natural_loop, alias)?;
+    }
+    Ok(stats)
 }
 
 fn hoist_loop(
@@ -53,17 +107,17 @@ fn hoist_loop(
     cfg: &Cfg,
     doms: &DominatorTree,
     natural_loop: &NaturalLoop,
-) -> Result<(), CompileError> {
+    alias: &AliasFacts,
+) -> Result<usize, CompileError> {
     let Some(preheader) = unique_goto_preheader(function, cfg, natural_loop)? else {
-        return Ok(());
+        return Ok(0);
     };
 
     let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
     let def_counts = loop_local_def_counts(function, &loop_blocks)?;
     let outside_uses = outside_local_uses(function, &loop_blocks);
     let can_hoist_loads = loop_is_read_only(function, &loop_blocks)?;
-    let alias = AliasFacts::new(function);
-    let (written_memory, has_unknown_write) = loop_written_memory(function, &loop_blocks, &alias)?;
+    let (written_memory, has_unknown_write) = loop_written_memory(function, &loop_blocks, alias)?;
     let exit_successors = loop_exit_successors(cfg, &loop_blocks);
     let hoist_context = HoistContext {
         def_counts: &def_counts,
@@ -72,7 +126,7 @@ fn hoist_loop(
         exit_successors: &exit_successors,
         latch: natural_loop.latch,
         can_hoist_loads,
-        alias: &alias,
+        alias,
         written_memory: &written_memory,
         has_unknown_write,
     };
@@ -92,9 +146,10 @@ fn hoist_loop(
     }
 
     if hoisted.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
 
+    let hoisted_count = hoisted.len();
     for block_id in natural_loop.blocks.iter().rev() {
         let Some(indices) = by_block.get_mut(&block_id.raw()) else {
             continue;
@@ -113,7 +168,7 @@ fn hoist_loop(
         .get_mut(preheader)
         .ok_or_else(|| CompileError::new("internal error: invalid LICM preheader"))?;
     preheader_block.statements.extend(hoisted);
-    Ok(())
+    Ok(hoisted_count)
 }
 
 fn unique_goto_preheader(
