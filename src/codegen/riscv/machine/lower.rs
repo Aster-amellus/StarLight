@@ -173,6 +173,7 @@ impl<'a> LowerContext<'a> {
                         let slot = self.stack_arg_frame(stack_index);
                         stack_index += 1;
                         if let Some(target) = target {
+                            self.machine.needs_frame_pointer = true;
                             let tmp = self.temp(RegClass::Float, Some(MirType::F32), "param_stack");
                             self.inst(
                                 MachineOpcode::Rv(RvOpcode::Flw),
@@ -196,6 +197,7 @@ impl<'a> LowerContext<'a> {
                         let slot = self.stack_arg_frame(stack_index);
                         stack_index += 1;
                         if let Some(target) = target {
+                            self.machine.needs_frame_pointer = true;
                             let tmp = self.temp(
                                 RegClass::Int,
                                 Some(MirType::Pointer {

@@ -17,6 +17,16 @@ fn optimized_lir_asm(source: &str) -> String {
     }
 }
 
+fn function_body(asm: &str, name: &str) -> String {
+    let start = asm
+        .find(&format!("{name}:"))
+        .unwrap_or_else(|| panic!("missing function {name} in asm:\n{asm}"));
+    let rest = &asm[start..];
+    let end_marker = format!("\t.size {name},");
+    let end = rest.find(&end_marker).unwrap_or(rest.len());
+    rest[..end].to_string()
+}
+
 fn has_addiw_imm(asm: &str, imm: i32) -> bool {
     asm.lines().any(|line| {
         let line = line.trim();
@@ -94,6 +104,34 @@ fn emits_minimal_main_from_lir() {
     assert!(asm.contains(".globl main"));
     assert!(asm.contains("li a0, 3"));
     assert!(asm.contains("\tret"));
+}
+
+#[test]
+fn leaf_function_with_stack_parameter_sets_frame_pointer() {
+    let asm = lir_asm(
+        r#"
+        int f(int a0[], int a1[], int a2[], int a3[], int a4[], int a5[], int a6[], int a7[], int a8[]) {
+            return a8[0];
+        }
+        int main() {
+            int x[1] = {7};
+            return f(x, x, x, x, x, x, x, x, x);
+        }
+        "#,
+    );
+    let body = function_body(&asm, "f");
+    let setup = body
+        .find("s0, sp")
+        .unwrap_or_else(|| panic!("missing frame-pointer setup:\n{body}"));
+    let stack_load = body
+        .lines()
+        .position(|line| line.trim_start().starts_with("ld ") && line.contains("0(s0)"))
+        .unwrap_or_else(|| panic!("missing incoming stack-parameter load:\n{body}"));
+    let setup_line = body[..setup].lines().count();
+    assert!(
+        setup_line <= stack_load,
+        "stack parameter must be loaded after s0 is initialized:\n{body}"
+    );
 }
 
 #[test]

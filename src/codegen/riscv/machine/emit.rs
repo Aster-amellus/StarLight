@@ -25,6 +25,7 @@ pub fn emit_machine_function(
     let needs_frame = has_calls
         || !function.frame_objects.is_empty()
         || !saved_regs.is_empty()
+        || function.needs_frame_pointer
         || function.max_outgoing_arg_bytes > 0;
     out.push(format!("\t.globl {}", function.name));
     out.push(format!("\t.type {}, @function", function.name));
