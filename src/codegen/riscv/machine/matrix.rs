@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use super::{
     MachineLiveInterval, MachineLiveIntervals, MachineLiveSegment, MachineVRegId, PhysReg,
-    RegClass, Rv64GcTarget, SlotIndex,
+    RegClass, Rv64GcTarget, SlotIndex, is_callee_saved,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +28,10 @@ pub enum MachineAllocationInterference {
         expected: RegClass,
         actual: RegClass,
     },
+    CallerSavedAcrossCall {
+        reg: PhysReg,
+        vreg: MachineVRegId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +43,8 @@ pub enum MachineAllocationError {
 #[derive(Debug, Clone)]
 struct AssignedInterval {
     vreg: MachineVRegId,
+    start: SlotIndex,
+    end: SlotIndex,
     segments: Vec<MachineLiveSegment>,
 }
 
@@ -64,6 +70,10 @@ impl<'a> MachineAllocationMatrix<'a> {
         self.assigned_by_vreg.get(&vreg.raw()).copied()
     }
 
+    pub fn assignment_count(&self) -> usize {
+        self.assigned_by_vreg.len()
+    }
+
     pub fn assign(
         &mut self,
         vreg: MachineVRegId,
@@ -79,11 +89,16 @@ impl<'a> MachineAllocationMatrix<'a> {
         }
         self.unassign(vreg);
         self.assigned_by_vreg.insert(vreg.raw(), reg);
+        let Some((start, end)) = interval_span(&interval.segments) else {
+            return Err(MachineAllocationError::MissingInterval(vreg));
+        };
         self.assigned_by_reg
             .entry(reg.name())
             .or_default()
             .push(AssignedInterval {
                 vreg,
+                start,
+                end,
                 segments: interval.segments.clone(),
             });
         Ok(())
@@ -129,6 +144,12 @@ impl<'a> MachineAllocationMatrix<'a> {
                 return Some(interference);
             }
         }
+        if interval.crosses_call && !is_callee_saved(reg) {
+            return Some(MachineAllocationInterference::CallerSavedAcrossCall {
+                reg,
+                vreg: interval.vreg,
+            });
+        }
         None
     }
 
@@ -161,6 +182,9 @@ impl<'a> MachineAllocationMatrix<'a> {
                 .flatten()
                 .filter(|assigned| assigned.vreg != interval.vreg)
             {
+                if assigned.end < segment.start || segment.end < assigned.start {
+                    continue;
+                }
                 for assigned_segment in &assigned.segments {
                     if segments_overlap(*segment, *assigned_segment) {
                         result.push(MachineAllocationInterference::AssignedVReg {
@@ -172,6 +196,12 @@ impl<'a> MachineAllocationMatrix<'a> {
                 }
             }
         }
+        if interval.crosses_call && !is_callee_saved(reg) {
+            result.push(MachineAllocationInterference::CallerSavedAcrossCall {
+                reg,
+                vreg: interval.vreg,
+            });
+        }
         result
     }
 
@@ -180,13 +210,13 @@ impl<'a> MachineAllocationMatrix<'a> {
         segment: MachineLiveSegment,
         reg: PhysReg,
     ) -> Option<MachineAllocationInterference> {
-        for (slot, regs) in &self.liveness.fixed_uses {
-            if segment_contains(segment, *slot) && regs.contains(&reg) {
+        for (slot, regs) in self.liveness.fixed_uses.range(segment.start..=segment.end) {
+            if regs.contains(&reg) {
                 return Some(MachineAllocationInterference::FixedUse { reg, slot: *slot });
             }
         }
-        for (slot, regs) in &self.liveness.fixed_defs {
-            if segment_contains(segment, *slot) && regs.contains(&reg) {
+        for (slot, regs) in self.liveness.fixed_defs.range(segment.start..=segment.end) {
+            if regs.contains(&reg) {
                 return Some(MachineAllocationInterference::FixedDef { reg, slot: *slot });
             }
         }
@@ -203,6 +233,9 @@ impl<'a> MachineAllocationMatrix<'a> {
             if assigned.vreg == vreg {
                 continue;
             }
+            if assigned.end < segment.start || segment.end < assigned.start {
+                continue;
+            }
             for assigned_segment in &assigned.segments {
                 if segments_overlap(segment, *assigned_segment) {
                     return Some(MachineAllocationInterference::AssignedVReg {
@@ -217,8 +250,10 @@ impl<'a> MachineAllocationMatrix<'a> {
     }
 }
 
-fn segment_contains(segment: MachineLiveSegment, slot: SlotIndex) -> bool {
-    segment.start <= slot && slot <= segment.end
+fn interval_span(segments: &[MachineLiveSegment]) -> Option<(SlotIndex, SlotIndex)> {
+    let first = segments.first()?;
+    let last = segments.last()?;
+    Some((first.start, last.end))
 }
 
 fn segments_overlap(lhs: MachineLiveSegment, rhs: MachineLiveSegment) -> bool {
@@ -229,7 +264,7 @@ fn segments_overlap(lhs: MachineLiveSegment, rhs: MachineLiveSegment) -> bool {
 mod tests {
     use crate::hir::symbol::SymbolId;
 
-    use super::super::target::{A0, A1, RA, S0, T0};
+    use super::super::target::{A0, A1, RA, S0, S1, T0};
     use super::super::{
         MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg, PseudoOpcode,
         RegClass, Rv64GcTarget, RvOpcode, analyze_machine_liveness,
@@ -331,6 +366,55 @@ mod tests {
             matrix.check_interval(interval, A0),
             Some(MachineAllocationInterference::FixedUse { reg, .. }) if reg == A0
         ));
+    }
+
+    #[test]
+    fn rejects_caller_saved_register_for_call_crossing_interval_without_fixed_defs() {
+        let mut function = MachineFunction::new(SymbolId::from_raw(0), "call_cross");
+        let entry = function.entry;
+        let value = function.add_vreg(RegClass::Int, None, Some("value".to_string()));
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(value)),
+                    MachineOperand::imm(1),
+                ],
+            ),
+        );
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::Call),
+                vec![MachineOperand::Symbol(SymbolId::from_raw(1))],
+            ),
+        );
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::Copy),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(A0)),
+                    MachineOperand::reg(MachineReg::virt(value)),
+                ],
+            ),
+        );
+
+        let liveness = analyze_machine_liveness(&function);
+        let matrix = MachineAllocationMatrix::new(Rv64GcTarget::default(), &liveness);
+        let interval = liveness
+            .intervals
+            .get(&value.raw())
+            .expect("value interval");
+
+        assert!(interval.crosses_call);
+        assert!(matches!(
+            matrix.check_interval(interval, A1),
+            Some(MachineAllocationInterference::CallerSavedAcrossCall { reg, vreg })
+                if reg == A1 && vreg == value
+        ));
+        assert!(matrix.can_assign(interval, S1));
     }
 
     #[test]

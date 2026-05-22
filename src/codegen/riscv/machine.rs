@@ -1,3 +1,7 @@
+#[path = "machine/coalesce.rs"]
+pub mod coalesce;
+#[path = "machine/combine.rs"]
+pub mod combine;
 #[path = "machine/compress.rs"]
 pub mod compress;
 #[path = "machine/dump.rs"]
@@ -18,6 +22,8 @@ pub mod matrix;
 pub mod opcode;
 #[path = "machine/regalloc.rs"]
 pub mod regalloc;
+#[path = "machine/schedule.rs"]
+pub mod schedule;
 #[path = "machine/slot.rs"]
 pub mod slot;
 #[path = "machine/spill.rs"]
@@ -27,6 +33,10 @@ pub mod target;
 #[path = "machine/verify.rs"]
 pub mod verify;
 
+pub use coalesce::{MachineCopyCoalesceStats, coalesce_machine_copies};
+pub use combine::{
+    MachineCombineStats, combine_machine_producer_copies, fuse_machine_compare_branches,
+};
 pub use compress::compress_machine_inst;
 pub use dump::dump_machine_function;
 pub use emit::emit_machine_function;
@@ -46,8 +56,12 @@ pub use regalloc::{
     GreedyMachineAllocation, GreedyMachineAllocationStats, GreedyMachineAllocator,
     GreedyMachineAllocatorConfig, MachineSplitPlan, MachineSplitReason,
 };
+pub use schedule::{MachineScheduleStats, schedule_machine_function};
 pub use slot::{SlotIndex, SlotPhase};
-pub use spill::{MachineSpillRewriteResult, rewrite_machine_spills};
+pub use spill::{
+    MachineLiveRangeSplitResult, MachineSpillRewriteResult, rewrite_machine_spills,
+    split_machine_live_ranges_around_calls,
+};
 pub use target::Rv64GcTarget;
 pub use verify::verify_machine_function;
 

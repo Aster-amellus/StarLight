@@ -17,6 +17,11 @@ pub(crate) fn cleanup_asm_lines(lines: Vec<String>) -> Vec<String> {
             index += 2;
             continue;
         }
+        if let Some((rewritten, consumed)) = fold_zero_li_into_float_move(&lines, index) {
+            out.push(rewritten);
+            index += consumed;
+            continue;
+        }
         if let Some(rewritten) = fold_def_into_following_move(&lines, index) {
             out.push(rewritten);
             index += 2;
@@ -90,9 +95,40 @@ fn fold_zero_li_into_adjacent_store(lines: &[String], index: usize) -> Option<St
     ))
 }
 
+fn fold_zero_li_into_float_move(lines: &[String], index: usize) -> Option<(String, usize)> {
+    let (reg, value) = parse_li(lines.get(index)?)?;
+    if value != 0 {
+        return None;
+    }
+    let (float_dst, int_src) = parse_fmv_w_x(lines.get(index + 1)?)?;
+    if int_src != reg {
+        return None;
+    }
+
+    if let Some((move_dst, move_src)) = lines.get(index + 2).and_then(|line| parse_float_move(line))
+    {
+        if move_src == float_dst {
+            if move_dst != move_src
+                && is_register_name(move_dst)
+                && register_dead_after(lines, index + 3, reg)
+                && register_dead_after(lines, index + 3, float_dst)
+            {
+                return Some((format!("\tfmv.w.x {move_dst}, zero"), 3));
+            }
+            return None;
+        }
+    }
+
+    if !register_dead_after(lines, index + 2, reg) {
+        return None;
+    }
+    Some((format!("\tfmv.w.x {float_dst}, zero"), 2))
+}
+
 fn fold_def_into_following_move(lines: &[String], index: usize) -> Option<String> {
     let inst = parse_rewritable_def_inst(lines.get(index)?)?;
-    let (move_dst, move_src) = parse_move(lines.get(index + 1)?)?;
+    let (move_dst, move_src) =
+        parse_move(lines.get(index + 1)?).or_else(|| parse_float_move(lines.get(index + 1)?))?;
     if move_src != inst.dst || move_dst == move_src {
         return None;
     }
@@ -111,6 +147,17 @@ fn parse_li(line: &str) -> Option<(&str, i64)> {
     let parts = split_operands(rest);
     if parts.len() == 2 {
         Some((parts[0], parts[1].parse().ok()?))
+    } else {
+        None
+    }
+}
+
+fn parse_fmv_w_x(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("fmv.w.x ")?;
+    let parts = split_operands(rest);
+    if parts.len() == 2 && is_register_name(parts[0]) && is_register_name(parts[1]) {
+        Some((parts[0], parts[1]))
     } else {
         None
     }
@@ -223,6 +270,9 @@ fn register_dead_after(lines: &[String], start: usize, reg: &str) -> bool {
         if trimmed.is_empty() || trimmed.starts_with('.') && !trimmed.ends_with(':') {
             continue;
         }
+        if trimmed.starts_with("call ") && call_clobbers_without_using(reg) {
+            return true;
+        }
         if is_label(trimmed) || trimmed == "ret" || trimmed.starts_with("call ") {
             return false;
         }
@@ -238,6 +288,30 @@ fn register_dead_after(lines: &[String], start: usize, reg: &str) -> bool {
 
 fn is_label(trimmed: &str) -> bool {
     trimmed.ends_with(':')
+}
+
+fn call_clobbers_without_using(reg: &str) -> bool {
+    matches!(
+        reg,
+        "t0" | "t1"
+            | "t2"
+            | "t3"
+            | "t4"
+            | "t5"
+            | "t6"
+            | "ft0"
+            | "ft1"
+            | "ft2"
+            | "ft3"
+            | "ft4"
+            | "ft5"
+            | "ft6"
+            | "ft7"
+            | "ft8"
+            | "ft9"
+            | "ft10"
+            | "ft11"
+    )
 }
 
 fn line_uses_register(trimmed: &str, reg: &str) -> bool {
@@ -466,6 +540,8 @@ impl ConditionalBranch<'_> {
             "bne" => "beq",
             "blt" => "bge",
             "bge" => "blt",
+            "bltu" => "bgeu",
+            "bgeu" => "bltu",
             "c.beqz" => "c.bnez",
             "c.bnez" => "c.beqz",
             _ => unreachable!("conditional branch parser returned invalid opcode"),
@@ -483,7 +559,7 @@ impl ConditionalBranch<'_> {
 
 fn parse_conditional_branch(line: &str) -> Option<ConditionalBranch<'_>> {
     let trimmed = line.trim();
-    for opcode in ["beq", "bne", "blt", "bge"] {
+    for opcode in ["beq", "bne", "blt", "bge", "bltu", "bgeu"] {
         let Some(rest) = trimmed
             .strip_prefix(opcode)
             .and_then(|rest| rest.strip_prefix(' '))

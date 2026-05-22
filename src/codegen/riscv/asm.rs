@@ -270,6 +270,128 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_rewrites_float_def_followed_by_dead_move() {
+        let lines = vec![
+            "\tfadd.s ft0, fa0, fa1".to_string(),
+            "\tfsgnj.s fa0, ft0, ft0".to_string(),
+            "\tflw ft0, 0(a0)".to_string(),
+        ];
+
+        assert_eq!(
+            cleanup_asm_lines(lines),
+            vec![
+                "\tfadd.s fa0, fa0, fa1".to_string(),
+                "\tflw ft0, 0(a0)".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn cleanup_treats_temp_float_reg_as_dead_at_call() {
+        let lines = vec![
+            "\tfmv.w.x ft0, a0".to_string(),
+            "\tfsgnj.s fs2, ft0, ft0".to_string(),
+            "\tcall _sysy_starttime".to_string(),
+        ];
+
+        assert_eq!(
+            cleanup_asm_lines(lines),
+            vec![
+                "\tfmv.w.x fs2, a0".to_string(),
+                "\tcall _sysy_starttime".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn cleanup_keeps_arg_float_reg_live_at_call() {
+        let lines = vec![
+            "\tfmv.w.x fa0, a0".to_string(),
+            "\tfsgnj.s fs2, fa0, fa0".to_string(),
+            "\tcall putfloat".to_string(),
+        ];
+
+        assert_eq!(
+            cleanup_asm_lines(lines),
+            vec![
+                "\tfmv.w.x fa0, a0".to_string(),
+                "\tfsgnj.s fs2, fa0, fa0".to_string(),
+                "\tcall putfloat".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn cleanup_folds_zero_li_into_float_move() {
+        let lines = vec![
+            "\tli a0, 0".to_string(),
+            "\tfmv.w.x fs2, a0".to_string(),
+            "\tli a0, 1".to_string(),
+        ];
+
+        assert_eq!(
+            cleanup_asm_lines(lines),
+            vec!["\tfmv.w.x fs2, zero".to_string(), "\tli a0, 1".to_string()]
+        );
+    }
+
+    #[test]
+    fn cleanup_folds_zero_li_through_dead_float_move() {
+        let lines = vec![
+            "\tli a0, 0".to_string(),
+            "\tfmv.w.x ft0, a0".to_string(),
+            "\tfsgnj.s fs2, ft0, ft0".to_string(),
+            "\tli a0, 1".to_string(),
+            "\tfadd.s ft0, fa0, fa1".to_string(),
+        ];
+
+        assert_eq!(
+            cleanup_asm_lines(lines),
+            vec![
+                "\tfmv.w.x fs2, zero".to_string(),
+                "\tli a0, 1".to_string(),
+                "\tfadd.s ft0, fa0, fa1".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn cleanup_keeps_zero_li_when_integer_source_stays_live() {
+        let lines = vec![
+            "\tli a0, 0".to_string(),
+            "\tfmv.w.x fs2, a0".to_string(),
+            "\tsw a0, 0(sp)".to_string(),
+        ];
+
+        assert_eq!(
+            cleanup_asm_lines(lines),
+            vec![
+                "\tli a0, 0".to_string(),
+                "\tfmv.w.x fs2, a0".to_string(),
+                "\tsw a0, 0(sp)".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn cleanup_keeps_nonzero_li_before_float_move() {
+        let lines = vec![
+            "\tli a0, 1065353216".to_string(),
+            "\tfmv.w.x fs2, a0".to_string(),
+            "\tli a0, 1".to_string(),
+        ];
+
+        assert_eq!(
+            cleanup_asm_lines(lines),
+            vec![
+                "\tli a0, 1065353216".to_string(),
+                "\tfmv.w.x fs2, a0".to_string(),
+                "\tli a0, 1".to_string()
+            ]
+        );
+    }
+
+    #[test]
     fn cleanup_rewrites_load_address_followed_by_dead_move() {
         let lines = vec![
             "\tla a0, buffer".to_string(),

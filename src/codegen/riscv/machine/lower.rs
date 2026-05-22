@@ -173,7 +173,6 @@ impl<'a> LowerContext<'a> {
                         let slot = self.stack_arg_frame(stack_index);
                         stack_index += 1;
                         if let Some(target) = target {
-                            self.machine.needs_frame_pointer = true;
                             let tmp = self.temp(RegClass::Float, Some(MirType::F32), "param_stack");
                             self.inst(
                                 MachineOpcode::Rv(RvOpcode::Flw),
@@ -197,7 +196,6 @@ impl<'a> LowerContext<'a> {
                         let slot = self.stack_arg_frame(stack_index);
                         stack_index += 1;
                         if let Some(target) = target {
-                            self.machine.needs_frame_pointer = true;
                             let tmp = self.temp(
                                 RegClass::Int,
                                 Some(MirType::Pointer {
@@ -757,10 +755,13 @@ impl<'a> LowerContext<'a> {
         lhs: &LirOperand,
         value: i32,
     ) -> Result<Option<MachineReg>, CompileError> {
+        if !i32_const_rhs_binary_is_lowerable(op, value) {
+            return Ok(None);
+        }
         let lhs = self.lower_operand(lhs, MirType::I32)?;
         let dst = self.temp(RegClass::Int, Some(MirType::I32), "bin_imm");
         match op {
-            MirBinaryOp::Add if is_imm12(i64::from(value)) => {
+            MirBinaryOp::Add => {
                 self.inst(
                     MachineOpcode::Rv(RvOpcode::Addiw),
                     vec![
@@ -770,7 +771,7 @@ impl<'a> LowerContext<'a> {
                     ],
                 );
             }
-            MirBinaryOp::Sub if is_imm12(-i64::from(value)) => {
+            MirBinaryOp::Sub => {
                 self.inst(
                     MachineOpcode::Rv(RvOpcode::Addiw),
                     vec![
@@ -781,34 +782,13 @@ impl<'a> LowerContext<'a> {
                 );
             }
             MirBinaryOp::BitAnd if is_imm12(i64::from(value)) => {
-                self.inst(
-                    MachineOpcode::Rv(RvOpcode::Andi),
-                    vec![
-                        reg(MachineReg::virt(dst)),
-                        reg(lhs),
-                        MachineOperand::imm(i64::from(value)),
-                    ],
-                );
+                self.rv_imm12(RvOpcode::Andi, dst, lhs, i64::from(value))
             }
             MirBinaryOp::BitOr if is_imm12(i64::from(value)) => {
-                self.inst(
-                    MachineOpcode::Rv(RvOpcode::Ori),
-                    vec![
-                        reg(MachineReg::virt(dst)),
-                        reg(lhs),
-                        MachineOperand::imm(i64::from(value)),
-                    ],
-                );
+                self.rv_imm12(RvOpcode::Ori, dst, lhs, i64::from(value));
             }
             MirBinaryOp::BitXor if is_imm12(i64::from(value)) => {
-                self.inst(
-                    MachineOpcode::Rv(RvOpcode::Xori),
-                    vec![
-                        reg(MachineReg::virt(dst)),
-                        reg(lhs),
-                        MachineOperand::imm(i64::from(value)),
-                    ],
-                );
+                self.rv_imm12(RvOpcode::Xori, dst, lhs, i64::from(value))
             }
             MirBinaryOp::BitAnd => {
                 self.rv_i32_const_reg_op(RvOpcode::And, dst, lhs, value);
@@ -819,7 +799,7 @@ impl<'a> LowerContext<'a> {
             MirBinaryOp::BitXor => {
                 self.rv_i32_const_reg_op(RvOpcode::Xor, dst, lhs, value);
             }
-            MirBinaryOp::Shl if (0..32).contains(&value) => {
+            MirBinaryOp::Shl => {
                 self.inst(
                     MachineOpcode::Rv(RvOpcode::Slliw),
                     vec![
@@ -829,7 +809,7 @@ impl<'a> LowerContext<'a> {
                     ],
                 );
             }
-            MirBinaryOp::Shr if (0..32).contains(&value) => {
+            MirBinaryOp::Shr => {
                 self.inst(
                     MachineOpcode::Rv(RvOpcode::Sraiw),
                     vec![
@@ -839,16 +819,30 @@ impl<'a> LowerContext<'a> {
                     ],
                 );
             }
-            MirBinaryOp::Mul if self.lower_i32_mul_const(lhs, dst, value) => {}
-            MirBinaryOp::Div if is_positive_power_of_two_i32(value) => {
+            MirBinaryOp::Mul => {
+                let lowered = self.lower_i32_mul_const(lhs, dst, value);
+                debug_assert!(lowered);
+            }
+            MirBinaryOp::Div => {
                 self.lower_i32_div_pow2(lhs, dst, value);
             }
-            MirBinaryOp::Rem if is_positive_power_of_two_i32(value) => {
+            MirBinaryOp::Rem => {
                 self.lower_i32_rem_pow2(lhs, dst, value);
             }
             _ => return Ok(None),
         }
         Ok(Some(MachineReg::virt(dst)))
+    }
+
+    fn rv_imm12(&mut self, opcode: RvOpcode, dst: MachineVRegId, lhs: MachineReg, imm: i64) {
+        self.inst(
+            MachineOpcode::Rv(opcode),
+            vec![
+                reg(MachineReg::virt(dst)),
+                reg(lhs),
+                MachineOperand::imm(imm),
+            ],
+        );
     }
 
     fn rv_i32_const_reg_op(
@@ -985,6 +979,10 @@ impl<'a> LowerContext<'a> {
             );
             return;
         }
+        if divisor == 2 {
+            self.lower_i32_rem_two(lhs, dst);
+            return;
+        }
         let shift = divisor.trailing_zeros();
         let adjusted = self.signed_div_pow2_adjusted(lhs, divisor);
         let quotient_scaled = self.temp(RegClass::Int, Some(MirType::I32), "rem_scaled");
@@ -1010,6 +1008,39 @@ impl<'a> LowerContext<'a> {
                 reg(MachineReg::virt(dst)),
                 reg(lhs),
                 reg(MachineReg::virt(quotient_scaled)),
+            ],
+        );
+    }
+
+    fn lower_i32_rem_two(&mut self, lhs: MachineReg, dst: MachineVRegId) {
+        let low = self.temp(RegClass::Int, Some(MirType::I32), "rem_lowbit");
+        let sign = self.temp(RegClass::Int, Some(MirType::I32), "rem_sign");
+        self.inst(
+            MachineOpcode::Rv(RvOpcode::Andi),
+            vec![reg(MachineReg::virt(low)), reg(lhs), MachineOperand::imm(1)],
+        );
+        self.inst(
+            MachineOpcode::Rv(RvOpcode::Sraiw),
+            vec![
+                reg(MachineReg::virt(sign)),
+                reg(lhs),
+                MachineOperand::imm(31),
+            ],
+        );
+        self.inst(
+            MachineOpcode::Rv(RvOpcode::Xor),
+            vec![
+                reg(MachineReg::virt(dst)),
+                reg(MachineReg::virt(low)),
+                reg(MachineReg::virt(sign)),
+            ],
+        );
+        self.inst(
+            MachineOpcode::Rv(RvOpcode::Subw),
+            vec![
+                reg(MachineReg::virt(dst)),
+                reg(MachineReg::virt(dst)),
+                reg(MachineReg::virt(sign)),
             ],
         );
     }
@@ -1899,6 +1930,38 @@ fn is_positive_power_of_two_i32(value: i32) -> bool {
     value > 0 && (value & (value - 1)) == 0
 }
 
+fn i32_const_rhs_binary_is_lowerable(op: MirBinaryOp, value: i32) -> bool {
+    match op {
+        MirBinaryOp::Add => is_imm12(i64::from(value)),
+        MirBinaryOp::Sub => is_imm12(-i64::from(value)),
+        MirBinaryOp::BitAnd | MirBinaryOp::BitOr | MirBinaryOp::BitXor => true,
+        MirBinaryOp::Shl | MirBinaryOp::Shr => (0..32).contains(&value),
+        MirBinaryOp::Mul => can_lower_i32_mul_const(value),
+        MirBinaryOp::Div | MirBinaryOp::Rem => is_positive_power_of_two_i32(value),
+        MirBinaryOp::Or
+        | MirBinaryOp::And
+        | MirBinaryOp::Eq
+        | MirBinaryOp::Ne
+        | MirBinaryOp::Lt
+        | MirBinaryOp::Le
+        | MirBinaryOp::Gt
+        | MirBinaryOp::Ge => false,
+    }
+}
+
+fn can_lower_i32_mul_const(value: i32) -> bool {
+    if matches!(value, -1..=1) {
+        return true;
+    }
+    if value <= 0 {
+        return false;
+    }
+    let value = value as u32;
+    value.is_power_of_two()
+        || shift_add_parts(value, 3).is_some()
+        || shift_sub_parts(value, 2).is_some()
+}
+
 fn shift_add_parts(value: u32, max_parts: u32) -> Option<Vec<u32>> {
     let parts = (0..32)
         .filter(|bit| (value & (1u32 << bit)) != 0)
@@ -1986,5 +2049,37 @@ int f(int n) {
         assert_eq!(gt.0, RvOpcode::Bge);
         assert_eq!(gt.1, MachineReg::phys(super::super::target::A1));
         assert_eq!(gt.2, MachineReg::phys(super::super::target::A0));
+    }
+
+    #[test]
+    fn unsupported_const_rhs_binary_lowers_lhs_once() {
+        let source = r#"
+int seed;
+int main() {
+    return seed * 19980130;
+}
+"#;
+        let program = build_lir(source, CompileOptions { optimize: true }).expect("lir");
+        let function = program
+            .functions
+            .iter()
+            .find(|function| {
+                program
+                    .symbols
+                    .get(function.symbol)
+                    .map(|symbol| symbol.name == "main")
+                    .unwrap_or(false)
+            })
+            .expect("main function");
+        let machine =
+            lower_lir_function_to_machine(&program.symbols, function).expect("machine lowering");
+        let load_count = machine
+            .blocks
+            .iter()
+            .flat_map(|(_, block)| &block.insts)
+            .filter(|inst| inst.opcode == MachineOpcode::Rv(RvOpcode::Lw))
+            .count();
+
+        assert_eq!(load_count, 1);
     }
 }

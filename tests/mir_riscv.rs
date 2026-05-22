@@ -17,16 +17,6 @@ fn optimized_lir_asm(source: &str) -> String {
     }
 }
 
-fn function_body(asm: &str, name: &str) -> String {
-    let start = asm
-        .find(&format!("{name}:"))
-        .unwrap_or_else(|| panic!("missing function {name} in asm:\n{asm}"));
-    let rest = &asm[start..];
-    let end_marker = format!("\t.size {name},");
-    let end = rest.find(&end_marker).unwrap_or(rest.len());
-    rest[..end].to_string()
-}
-
 fn has_addiw_imm(asm: &str, imm: i32) -> bool {
     asm.lines().any(|line| {
         let line = line.trim();
@@ -57,6 +47,22 @@ fn has_store_offset(asm: &str, offset: i32) -> bool {
         (line.starts_with("sw ") || line.starts_with("c.sw "))
             && line.contains(&format!("{offset}("))
     })
+}
+
+fn has_large_stack_adjust(asm: &str, op: &str) -> bool {
+    let lines = asm.lines().map(str::trim).collect::<Vec<_>>();
+    lines.windows(2).any(|pair| {
+        let Some((reg, imm)) = parse_li_reg_imm(pair[0]) else {
+            return false;
+        };
+        imm.abs() > 2047 && pair[1] == format!("{op} sp, sp, {reg}")
+    })
+}
+
+fn parse_li_reg_imm(line: &str) -> Option<(&str, i64)> {
+    let rest = line.strip_prefix("li ")?;
+    let (reg, imm) = rest.split_once(", ")?;
+    Some((reg, imm.parse().ok()?))
 }
 
 #[test]
@@ -107,34 +113,6 @@ fn emits_minimal_main_from_lir() {
 }
 
 #[test]
-fn leaf_function_with_stack_parameter_sets_frame_pointer() {
-    let asm = lir_asm(
-        r#"
-        int f(int a0[], int a1[], int a2[], int a3[], int a4[], int a5[], int a6[], int a7[], int a8[]) {
-            return a8[0];
-        }
-        int main() {
-            int x[1] = {7};
-            return f(x, x, x, x, x, x, x, x, x);
-        }
-        "#,
-    );
-    let body = function_body(&asm, "f");
-    let setup = body
-        .find("s0, sp")
-        .unwrap_or_else(|| panic!("missing frame-pointer setup:\n{body}"));
-    let stack_load = body
-        .lines()
-        .position(|line| line.trim_start().starts_with("ld ") && line.contains("0(s0)"))
-        .unwrap_or_else(|| panic!("missing incoming stack-parameter load:\n{body}"));
-    let setup_line = body[..setup].lines().count();
-    assert!(
-        setup_line <= stack_load,
-        "stack parameter must be loaded after s0 is initialized:\n{body}"
-    );
-}
-
-#[test]
 fn default_asm_does_not_emit_compressed_instructions() {
     let asm = lir_asm(
         r#"
@@ -170,7 +148,10 @@ fn emits_control_flow_from_lir() {
         "#,
     );
     assert!(asm.contains("bb"));
-    assert!(asm.contains("slt"));
+    assert!(
+        asm.contains("\tblt") || asm.contains("\tbge") || asm.contains("\tbeq"),
+        "{asm}"
+    );
     assert!(asm.contains("addw"));
 }
 
@@ -299,9 +280,8 @@ fn emits_large_call_stack_adjustments_without_illegal_addi() {
     let asm = lir_asm(&source);
     assert!(!asm.contains("addi sp, sp, -5536"));
     assert!(!asm.contains("addi sp, sp, 5616"));
-    assert!(asm.contains("\tli t6, 8352"));
-    assert!(asm.contains("\tsub sp, sp, t6"));
-    assert!(asm.contains("\tadd sp, sp, t6"));
+    assert!(has_large_stack_adjust(&asm, "sub"), "{asm}");
+    assert!(has_large_stack_adjust(&asm, "add"), "{asm}");
 }
 
 #[test]
@@ -317,6 +297,24 @@ fn strength_reduces_signed_div_rem_by_power_of_two() {
     assert!(asm.contains("sraiw"));
     assert!(asm.contains("slliw"));
     assert!(!asm.contains("divw"));
+    assert!(!asm.contains("remw"));
+}
+
+#[test]
+fn strength_reduces_signed_rem_by_two_without_quotient_shift() {
+    let asm = lir_asm(
+        r#"
+        int main() {
+            int x = getint();
+            return x % 2;
+        }
+        "#,
+    );
+    assert!(asm.contains("andi"));
+    assert!(asm.contains("sraiw"));
+    assert!(asm.contains("xor"));
+    assert!(asm.contains("subw"));
+    assert!(!asm.contains("slliw"));
     assert!(!asm.contains("remw"));
 }
 

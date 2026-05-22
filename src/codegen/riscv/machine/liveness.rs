@@ -160,7 +160,6 @@ impl<'a> LiveIntervalBuilder<'a> {
             );
         }
 
-        let mut call_slots = Vec::new();
         for (block_id, block) in self.function.blocks.iter() {
             let block_start = SlotIndex::block_start(block_id);
             let block_end = SlotIndex::block_end(block_id, block.insts.len());
@@ -175,9 +174,6 @@ impl<'a> LiveIntervalBuilder<'a> {
                 let inst = &block.insts[inst_index];
                 let early = SlotIndex::early(block_id, inst_index);
                 let late = SlotIndex::late(block_id, inst_index);
-                if inst.is_call() {
-                    call_slots.push(early);
-                }
                 let accesses = collect_inst_accesses(inst);
                 for access in &accesses {
                     match access {
@@ -218,6 +214,7 @@ impl<'a> LiveIntervalBuilder<'a> {
             }
         }
 
+        let call_crossing_values = self.call_crossing_values();
         for interval in self.intervals.values_mut() {
             interval.segments.sort_by_key(|segment| segment.start);
             interval.segments = merge_segments(&interval.segments);
@@ -225,12 +222,7 @@ impl<'a> LiveIntervalBuilder<'a> {
             interval.uses.dedup();
             interval.defs.sort();
             interval.defs.dedup();
-            interval.crosses_call = call_slots.iter().any(|slot| {
-                interval
-                    .segments
-                    .iter()
-                    .any(|segment| segment.start <= *slot && *slot <= segment.end)
-            });
+            interval.crosses_call = call_crossing_values.contains(&interval.vreg.raw());
         }
 
         MachineLiveIntervals {
@@ -260,6 +252,43 @@ impl<'a> LiveIntervalBuilder<'a> {
         if let Some(interval) = self.intervals.get_mut(&vreg.raw()) {
             interval.defs.push(slot);
         }
+    }
+
+    fn call_crossing_values(&self) -> BTreeSet<u32> {
+        let mut result = BTreeSet::new();
+        for (block_id, block) in self.function.blocks.iter() {
+            let mut live = self
+                .block_liveness
+                .get(&block_id.raw())
+                .map(|liveness| liveness.live_out.clone())
+                .unwrap_or_default();
+            for inst in block.insts.iter().rev() {
+                let accesses = collect_inst_accesses(inst);
+                if inst.is_call() {
+                    let call_defs = accesses
+                        .iter()
+                        .filter_map(|access| match access {
+                            MachineRegAccess::Def(vreg) => Some(vreg.raw()),
+                            MachineRegAccess::Use(_)
+                            | MachineRegAccess::FixedUse(_)
+                            | MachineRegAccess::FixedDef(_) => None,
+                        })
+                        .collect::<BTreeSet<_>>();
+                    result.extend(live.iter().copied().filter(|raw| !call_defs.contains(raw)));
+                }
+                for access in &accesses {
+                    if let MachineRegAccess::Def(vreg) = access {
+                        live.remove(&vreg.raw());
+                    }
+                }
+                for access in &accesses {
+                    if let MachineRegAccess::Use(vreg) = access {
+                        live.insert(vreg.raw());
+                    }
+                }
+            }
+        }
+        result
     }
 }
 
@@ -415,7 +444,7 @@ fn push_reg_use(reg: MachineReg, accesses: &mut Vec<MachineRegAccess>) {
 mod tests {
     use crate::hir::symbol::SymbolId;
 
-    use super::super::target::{A0, RA};
+    use super::super::target::{A0, RA, ZERO};
     use super::super::{
         MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg, PseudoOpcode,
         RegClass, RvOpcode,
@@ -513,5 +542,78 @@ mod tests {
         assert!(interval.crosses_call);
         assert!(liveness.fixed_uses.values().any(|regs| regs.contains(&A0)));
         assert!(liveness.fixed_defs.values().any(|regs| regs.contains(&RA)));
+    }
+
+    #[test]
+    fn marks_cfg_live_out_values_crossing_calls() {
+        let mut function = MachineFunction::new(SymbolId::from_raw(0), "cfg_call_cross");
+        let entry = function.entry;
+        let use_block = function.append_block(Some("use".to_string()));
+        let call_block = function.append_block(Some("call".to_string()));
+        let value = function.add_vreg(RegClass::Int, None, Some("value".to_string()));
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(value)),
+                    MachineOperand::imm(1),
+                ],
+            ),
+        );
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Jal),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(ZERO)),
+                    MachineOperand::block(call_block),
+                ],
+            ),
+        );
+        function.append_inst(
+            call_block,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::Call),
+                vec![MachineOperand::Symbol(SymbolId::from_raw(1))],
+            )
+            .with_implicits(vec![A0], vec![RA]),
+        );
+        function.append_inst(
+            call_block,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Jal),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(ZERO)),
+                    MachineOperand::block(use_block),
+                ],
+            ),
+        );
+        function.append_inst(
+            use_block,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::Copy),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(A0)),
+                    MachineOperand::reg(MachineReg::virt(value)),
+                ],
+            ),
+        );
+
+        let liveness = analyze_machine_liveness(&function);
+        let interval = liveness
+            .intervals
+            .get(&value.raw())
+            .expect("value interval");
+
+        assert!(
+            liveness
+                .block_liveness
+                .get(&call_block.raw())
+                .expect("call block liveness")
+                .live_out
+                .contains(&value.raw())
+        );
+        assert!(interval.crosses_call);
     }
 }

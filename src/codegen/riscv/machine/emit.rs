@@ -25,8 +25,8 @@ pub fn emit_machine_function(
     let needs_frame = has_calls
         || !function.frame_objects.is_empty()
         || !saved_regs.is_empty()
-        || function.needs_frame_pointer
-        || function.max_outgoing_arg_bytes > 0;
+        || function.max_outgoing_arg_bytes > 0
+        || function_uses_frame_pointer(function);
     out.push(format!("\t.globl {}", function.name));
     out.push(format!("\t.type {}, @function", function.name));
     out.push(format!("{}:", function.name));
@@ -116,6 +116,18 @@ fn first_unseen_block(function: &MachineFunction, seen: &[bool]) -> Option<Machi
         .blocks
         .ids()
         .find(|block| block_is_unseen(*block, seen))
+}
+
+fn function_uses_frame_pointer(function: &MachineFunction) -> bool {
+    function.blocks.iter().any(|(_, block)| {
+        block.insts.iter().any(|inst| {
+            inst.operands
+                .iter()
+                .any(|operand| matches!(operand, MachineOperand::Reg(MachineReg::Phys(reg)) if *reg == S0))
+                || inst.implicit_uses.contains(&S0)
+                || inst.implicit_defs.contains(&S0)
+        })
+    })
 }
 
 fn block_is_unseen(block: MachineBlockId, seen: &[bool]) -> bool {
@@ -361,7 +373,12 @@ fn emit_rv_inst(
             let offset = imm_value(&operands[2])?;
             out.push(format!("\t{} {src}, {offset}({base})", opcode.mnemonic()));
         }
-        RvOpcode::Beq | RvOpcode::Bne | RvOpcode::Blt | RvOpcode::Bge => {
+        RvOpcode::Beq
+        | RvOpcode::Bne
+        | RvOpcode::Blt
+        | RvOpcode::Bge
+        | RvOpcode::Bltu
+        | RvOpcode::Bgeu => {
             let lhs = reg_name(&operands[0])?;
             let rhs = reg_name(&operands[1])?;
             let target = block_operand(&operands[2])?;
@@ -625,7 +642,7 @@ pub fn hard_ra() -> MachineOperand {
 mod tests {
     use crate::hir::symbol::{SymbolId, SymbolTable};
 
-    use super::super::target::{A0, ZERO};
+    use super::super::target::{A0, S0, ZERO};
     use super::*;
 
     #[test]
@@ -671,6 +688,36 @@ mod tests {
         assert!(asm.contains("sd s0"), "{asm}");
         assert!(!asm.contains("sd ra"), "{asm}");
         assert!(!asm.contains("ld ra"), "{asm}");
+    }
+
+    #[test]
+    fn leaf_function_with_explicit_frame_pointer_use_creates_frame() {
+        let mut function = MachineFunction::new(SymbolId::from_raw(0), "incoming_stack_arg");
+        let entry = function.entry;
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Ld),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(A0)),
+                    MachineOperand::reg(MachineReg::phys(S0)),
+                    MachineOperand::imm(0),
+                ],
+            ),
+        );
+        function.append_inst(
+            entry,
+            MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), vec![]),
+        );
+
+        let asm = emit_machine_function(&function, &SymbolTable::new())
+            .expect("emit frame-pointer leaf")
+            .join("\n");
+
+        assert!(asm.contains("addi sp, sp"), "{asm}");
+        assert!(asm.contains("sd s0"), "{asm}");
+        assert!(!asm.contains("sd ra"), "{asm}");
+        assert!(asm.contains("\tld a0, 0(s0)"), "{asm}");
     }
 
     #[test]

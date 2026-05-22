@@ -2,6 +2,8 @@ pub mod machine;
 
 mod asm;
 
+use std::time::Instant;
+
 use crate::CompileOptions;
 use crate::error::CompileError;
 use crate::lir::LirProgram;
@@ -9,8 +11,9 @@ use crate::lir::LirProgram;
 use self::asm::cleanup_asm_lines;
 use self::machine::{
     GreedyMachineAllocator, GreedyMachineAllocatorConfig, Rv64GcTarget,
-    apply_machine_register_assignments, dump_machine_function, emit_machine_function,
-    lower_lir_function_to_machine, verify_machine_function,
+    apply_machine_register_assignments, combine_machine_producer_copies, dump_machine_function,
+    emit_machine_function, fuse_machine_compare_branches, lower_lir_function_to_machine,
+    schedule_machine_function, verify_machine_function,
 };
 
 pub fn emit_program(
@@ -20,14 +23,41 @@ pub fn emit_program(
     let mut out = Vec::new();
     out.push("\t.option norelax".to_string());
     out.push("\t.text".to_string());
+    let stage_stats = std::env::var_os("STARLIGHT_MACHINE_STAGE_STATS").is_some();
     for function in &program.functions {
+        let function_name = function_name(program, function.symbol)?;
+        let mut stage_start = Instant::now();
         let mut machine = lower_lir_function_to_machine(&program.symbols, function)?;
+        if stage_stats {
+            print_machine_stage_stats(&function_name, "lower", stage_start, &machine);
+        }
+        stage_start = Instant::now();
+        let combine_stats = combine_machine_producer_copies(&mut machine);
+        if stage_stats {
+            print_machine_stage_stats(&function_name, "combine", stage_start, &machine);
+        }
+        if std::env::var_os("STARLIGHT_MACHINE_COMBINE_STATS").is_some() {
+            eprintln!(
+                "machine-combine\t{}\tproducer_copies_folded={}\tcompare_branches_fused={}",
+                function_name,
+                combine_stats.producer_copies_folded,
+                combine_stats.compare_branches_fused,
+            );
+        }
+        stage_start = Instant::now();
         verify_machine_function(&machine)?;
+        if stage_stats {
+            print_machine_stage_stats(&function_name, "verify-before-ra", stage_start, &machine);
+        }
         let allocator = GreedyMachineAllocator::new(
             Rv64GcTarget::default(),
             GreedyMachineAllocatorConfig::default(),
         );
+        stage_start = Instant::now();
         let allocation = allocator.allocate_in_place(&mut machine);
+        if stage_stats {
+            print_machine_stage_stats(&function_name, "greedy-ra", stage_start, &machine);
+        }
         if std::env::var_os("STARLIGHT_MACHINE_GREEDY_DUMP").is_some() {
             eprintln!("{}", dump_machine_function(&machine));
             eprintln!("assignments:");
@@ -37,29 +67,97 @@ pub fn emit_program(
         }
         if std::env::var_os("STARLIGHT_MACHINE_GREEDY_STATS").is_some() {
             eprintln!(
-                "machine-greedy\t{}\tallocated={}\tspilled={}\trewrites={}\treloads={}\tstores={}\tcompact={}",
-                function_name(program, function.symbol)?,
+                "machine-greedy\t{}\tallocated={}\tspilled={}\trewrites={}\treloads={}\tstores={}\tremats={}\tsplits={}\tcall_split_candidates={}\tcall_split_plans={}\tcall_split_rollbacks={}\tcall_split_reject_not_crossing={}\tcall_split_reject_multi_def={}\tcall_split_reject_call_count={}\tcall_split_reject_def_order={}\tcall_split_reject_cfg={}\tcall_split_reject_use={}\tcall_split_reject_no_post_use={}\tcompact={}\tcoalesced={}",
+                function_name,
                 allocation.stats.allocated,
                 allocation.stats.spilled,
                 allocation.stats.rewrite_rounds,
                 allocation.stats.reloads_inserted,
                 allocation.stats.spill_stores_inserted,
+                allocation.stats.rematerialized_inserted,
+                allocation.stats.live_range_splits,
+                allocation.stats.call_split_candidates,
+                allocation.stats.call_split_plans,
+                allocation.stats.call_split_rollbacks,
+                allocation.stats.call_split_rejected_not_call_crossing,
+                allocation.stats.call_split_rejected_multi_def,
+                allocation.stats.call_split_rejected_call_count,
+                allocation.stats.call_split_rejected_def_not_before_call,
+                allocation.stats.call_split_rejected_cfg_shape,
+                allocation.stats.call_split_rejected_use_shape,
+                allocation.stats.call_split_rejected_no_post_call_use,
                 allocation.stats.compact_gpr_assignments,
+                allocation.stats.coalesced_copies,
             );
         }
         if !allocation.spilled.is_empty() {
             return Err(CompileError::new(format!(
                 "machine greedy register allocation for {} left {} spilled intervals",
-                function_name(program, function.symbol)?,
+                function_name,
                 allocation.spilled.len()
             )));
         }
+        stage_start = Instant::now();
+        let late_combine_stats = fuse_machine_compare_branches(&mut machine);
+        if stage_stats {
+            print_machine_stage_stats(&function_name, "combine-late", stage_start, &machine);
+        }
+        if std::env::var_os("STARLIGHT_MACHINE_COMBINE_STATS").is_some() {
+            eprintln!(
+                "machine-combine-late\t{}\tcompare_branches_fused={}",
+                function_name, late_combine_stats.compare_branches_fused,
+            );
+        }
+        stage_start = Instant::now();
         apply_machine_register_assignments(&mut machine, &allocation.assignments);
+        if stage_stats {
+            print_machine_stage_stats(&function_name, "apply-registers", stage_start, &machine);
+        }
+        stage_start = Instant::now();
+        let schedule_stats = schedule_machine_function(&mut machine);
+        if stage_stats {
+            print_machine_stage_stats(&function_name, "schedule", stage_start, &machine);
+        }
+        if std::env::var_os("STARLIGHT_MACHINE_SCHEDULE_STATS").is_some() {
+            eprintln!(
+                "machine-schedule\t{}\tloads_hoisted={}",
+                function_name, schedule_stats.loads_hoisted,
+            );
+        }
+        stage_start = Instant::now();
         verify_machine_function(&machine)?;
+        if stage_stats {
+            print_machine_stage_stats(&function_name, "verify-after-ra", stage_start, &machine);
+        }
+        stage_start = Instant::now();
         out.extend(emit_machine_function(&machine, &program.symbols)?);
+        if stage_stats {
+            print_machine_stage_stats(&function_name, "emit", stage_start, &machine);
+        }
     }
     emit_globals(program, &mut out)?;
     Ok(cleanup_asm_lines(out).join("\n") + "\n")
+}
+
+fn print_machine_stage_stats(
+    function: &str,
+    stage: &str,
+    start: Instant,
+    machine: &machine::MachineFunction,
+) {
+    let insts = machine
+        .blocks
+        .iter()
+        .map(|(_, block)| block.insts.len())
+        .sum::<usize>();
+    eprintln!(
+        "machine-stage\t{function}\t{stage}\t{}us\tblocks={}\tinsts={}\tvregs={}\tframes={}",
+        start.elapsed().as_micros(),
+        machine.blocks.len(),
+        insts,
+        machine.vregs.len(),
+        machine.frame_objects.len(),
+    );
 }
 
 fn emit_globals(program: &LirProgram, out: &mut Vec<String>) -> Result<(), CompileError> {
