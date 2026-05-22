@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use crate::hir::ConstValue;
 use crate::mir::{
     LocalId, LocalKind, MirFunction, MirType, Operand, Place, Rvalue, Statement, Terminator,
 };
@@ -9,8 +10,33 @@ pub enum MemoryKey {
     Local(u32),
     Global(u32),
     DerefLocal(u32),
-    ConstIndex { base: MemoryBase, repr: String },
-    ExactPlace { base: MemoryBase, repr: String },
+    ConstIndex { base: MemoryBase, place: PlaceKey },
+    ExactPlace { base: MemoryBase, place: PlaceKey },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PlaceKey {
+    Local(u32),
+    Global(u32),
+    DerefLocal(u32),
+    Index {
+        base: Box<PlaceKey>,
+        index: OperandKey,
+        stride: usize,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OperandKey {
+    Const(ConstKey),
+    Copy(Box<PlaceKey>),
+    Move(Box<PlaceKey>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ConstKey {
+    I32(i32),
+    F32(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -77,7 +103,7 @@ impl AliasFacts {
             Place::Index { .. } if place_has_const_index_path(place) => {
                 Some(MemoryKey::ConstIndex {
                     base: self.index_root_base(place),
-                    repr: format!("{place:?}"),
+                    place: place_key(place),
                 })
             }
             Place::Local(_) | Place::Deref(_) | Place::Index { .. } => None,
@@ -100,7 +126,7 @@ impl AliasFacts {
             Place::Global(_) | Place::Deref(_) | Place::Index { .. } => {
                 Some(MemoryKey::ExactPlace {
                     base: self.place_base(place),
-                    repr: format!("{place:?}"),
+                    place: place_key(place),
                 })
             }
         }
@@ -133,8 +159,8 @@ impl AliasFacts {
     }
 
     pub fn key_may_alias_place(&self, key: &MemoryKey, place: &Place) -> bool {
-        if self.precise_place_key(place).as_ref() == Some(key) {
-            return true;
+        if let Some(place_key) = self.precise_place_key(place) {
+            return self.keys_alias(key, &place_key) != AliasResult::NoAlias;
         }
         self.key_may_alias_base(key, self.place_base(place))
     }
@@ -149,6 +175,9 @@ impl AliasFacts {
     pub fn keys_alias(&self, lhs: &MemoryKey, rhs: &MemoryKey) -> AliasResult {
         if lhs == rhs {
             return AliasResult::MustAlias;
+        }
+        if let Some(result) = const_index_keys_alias(lhs, rhs) {
+            return result;
         }
         self.bases_alias(key_base(lhs), key_base(rhs))
     }
@@ -334,6 +363,91 @@ fn key_base(key: &MemoryKey) -> MemoryBase {
     }
 }
 
+fn const_index_keys_alias(lhs: &MemoryKey, rhs: &MemoryKey) -> Option<AliasResult> {
+    let (
+        MemoryKey::ConstIndex {
+            place: lhs_place, ..
+        },
+        MemoryKey::ConstIndex {
+            place: rhs_place, ..
+        },
+    ) = (lhs, rhs)
+    else {
+        return None;
+    };
+    let lhs_path = const_index_path(lhs_place)?;
+    let rhs_path = const_index_path(rhs_place)?;
+    if lhs_path.root == rhs_path.root && lhs_path.offset != rhs_path.offset {
+        Some(AliasResult::NoAlias)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ConstIndexPath<'a> {
+    root: &'a PlaceKey,
+    offset: i64,
+}
+
+fn const_index_path(place: &PlaceKey) -> Option<ConstIndexPath<'_>> {
+    match place {
+        PlaceKey::Local(_) | PlaceKey::Global(_) | PlaceKey::DerefLocal(_) => {
+            Some(ConstIndexPath {
+                root: place,
+                offset: 0,
+            })
+        }
+        PlaceKey::Index {
+            base,
+            index: OperandKey::Const(ConstKey::I32(index)),
+            stride,
+        } => {
+            let base_path = const_index_path(base)?;
+            let stride = i64::try_from(*stride).ok()?;
+            let delta = i64::from(*index).checked_mul(stride)?;
+            Some(ConstIndexPath {
+                root: base_path.root,
+                offset: base_path.offset.checked_add(delta)?,
+            })
+        }
+        PlaceKey::Index { .. } => None,
+    }
+}
+
+fn place_key(place: &Place) -> PlaceKey {
+    match place {
+        Place::Local(local) => PlaceKey::Local(local.raw()),
+        Place::Global(symbol) => PlaceKey::Global(symbol.raw()),
+        Place::Deref(local) => PlaceKey::DerefLocal(local.raw()),
+        Place::Index {
+            base,
+            index,
+            stride,
+            ..
+        } => PlaceKey::Index {
+            base: Box::new(place_key(base)),
+            index: operand_key(index),
+            stride: *stride,
+        },
+    }
+}
+
+fn operand_key(operand: &Operand) -> OperandKey {
+    match operand {
+        Operand::Const(value) => OperandKey::Const(const_key(*value)),
+        Operand::Copy(place) => OperandKey::Copy(Box::new(place_key(place))),
+        Operand::Move(place) => OperandKey::Move(Box::new(place_key(place))),
+    }
+}
+
+fn const_key(value: ConstValue) -> ConstKey {
+    match value {
+        ConstValue::I32(value) => ConstKey::I32(value),
+        ConstValue::F32(bits) => ConstKey::F32(bits),
+    }
+}
+
 fn place_has_const_index_path(place: &Place) -> bool {
     match place {
         Place::Global(_) => true,
@@ -436,6 +550,86 @@ mod tests {
 
         assert_eq!(key_base(&key), MemoryBase::Local(local.raw()));
         assert_eq!(alias.keys_alias(&key, &key), AliasResult::MustAlias);
+    }
+
+    #[test]
+    fn structural_index_keys_distinguish_stride_and_index_without_debug_repr() {
+        let mut function = empty_function();
+        let local = function.locals.push(pointer_local("arr"));
+        let alias = AliasFacts::new(&function);
+        let first = Place::Index {
+            base: Box::new(Place::Local(local)),
+            index: Operand::Const(ConstValue::I32(1)),
+            stride: 1,
+            element: ScalarType::I32,
+        };
+        let same = Place::Index {
+            base: Box::new(Place::Local(local)),
+            index: Operand::Const(ConstValue::I32(1)),
+            stride: 1,
+            element: ScalarType::I32,
+        };
+        let different_stride = Place::Index {
+            base: Box::new(Place::Local(local)),
+            index: Operand::Const(ConstValue::I32(1)),
+            stride: 4,
+            element: ScalarType::I32,
+        };
+        let different_index = Place::Index {
+            base: Box::new(Place::Local(local)),
+            index: Operand::Const(ConstValue::I32(2)),
+            stride: 1,
+            element: ScalarType::I32,
+        };
+
+        assert_eq!(
+            alias.precise_place_key(&first),
+            alias.precise_place_key(&same)
+        );
+        assert_ne!(
+            alias.precise_place_key(&first),
+            alias.precise_place_key(&different_stride)
+        );
+        assert_ne!(
+            alias.precise_place_key(&first),
+            alias.precise_place_key(&different_index)
+        );
+    }
+
+    #[test]
+    fn constant_indices_with_distinct_offsets_do_not_alias() {
+        let mut function = empty_function();
+        let local = function.locals.push(LocalDecl {
+            name: Some("arr".to_string()),
+            ty: MirType::I32,
+            object: Some(MirObjectType {
+                element: ScalarType::I32,
+                dims: vec![4],
+            }),
+            kind: LocalKind::Source,
+        });
+        let alias = AliasFacts::new(&function);
+        let first = Place::Index {
+            base: Box::new(Place::Local(local)),
+            index: Operand::Const(ConstValue::I32(0)),
+            stride: 1,
+            element: ScalarType::I32,
+        };
+        let second = Place::Index {
+            base: Box::new(Place::Local(local)),
+            index: Operand::Const(ConstValue::I32(1)),
+            stride: 1,
+            element: ScalarType::I32,
+        };
+        let first_key = alias.precise_place_key(&first).unwrap();
+        let second_key = alias.precise_place_key(&second).unwrap();
+
+        assert_eq!(
+            alias.keys_alias(&first_key, &second_key),
+            AliasResult::NoAlias
+        );
+        assert!(!alias.key_may_alias_place(&first_key, &second));
+        assert!(alias.key_may_alias_place(&first_key, &first));
     }
 
     #[test]

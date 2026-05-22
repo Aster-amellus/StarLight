@@ -33,6 +33,14 @@ impl IntRangeFact {
         }
     }
 
+    pub fn as_bool_const(self) -> Option<bool> {
+        match self {
+            Self::Range { min: 0, max: 0 } => Some(false),
+            Self::Range { min, max } if max < 0 || min > 0 => Some(true),
+            Self::Unknown | Self::Range { .. } => None,
+        }
+    }
+
     fn intersect(self, min: i32, max: i32) -> Self {
         if min > max {
             return Self::Unknown;
@@ -403,14 +411,13 @@ fn eval_unary(op: MirUnaryOp, value: IntRangeFact) -> IntRangeFact {
 
 fn eval_binary(op: MirBinaryOp, lhs: IntRangeFact, rhs: IntRangeFact) -> IntRangeFact {
     match op {
-        MirBinaryOp::Or
-        | MirBinaryOp::And
-        | MirBinaryOp::Eq
+        MirBinaryOp::Or | MirBinaryOp::And => IntRangeFact::bool(),
+        MirBinaryOp::Eq
         | MirBinaryOp::Ne
         | MirBinaryOp::Lt
         | MirBinaryOp::Le
         | MirBinaryOp::Gt
-        | MirBinaryOp::Ge => IntRangeFact::bool(),
+        | MirBinaryOp::Ge => eval_comparison(op, lhs, rhs),
         MirBinaryOp::Add => eval_arithmetic(lhs, rhs, |a, b| a + b),
         MirBinaryOp::Sub => eval_arithmetic(lhs, rhs, |a, b| a - b),
         MirBinaryOp::Mul => eval_arithmetic(lhs, rhs, |a, b| a * b),
@@ -429,6 +436,77 @@ fn eval_binary(op: MirBinaryOp, lhs: IntRangeFact, rhs: IntRangeFact) -> IntRang
         }
         MirBinaryOp::Shr => eval_shr(lhs, rhs),
         MirBinaryOp::Shl => IntRangeFact::Unknown,
+    }
+}
+
+fn eval_comparison(op: MirBinaryOp, lhs: IntRangeFact, rhs: IntRangeFact) -> IntRangeFact {
+    let Some((lhs_min, lhs_max)) = range_bounds(lhs) else {
+        return IntRangeFact::bool();
+    };
+    let Some((rhs_min, rhs_max)) = range_bounds(rhs) else {
+        return IntRangeFact::bool();
+    };
+    let result = match op {
+        MirBinaryOp::Eq => {
+            if lhs_min == lhs_max && rhs_min == rhs_max && lhs_min == rhs_min {
+                Some(true)
+            } else if lhs_max < rhs_min || rhs_max < lhs_min {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        MirBinaryOp::Ne => {
+            if lhs_max < rhs_min || rhs_max < lhs_min {
+                Some(true)
+            } else if lhs_min == lhs_max && rhs_min == rhs_max && lhs_min == rhs_min {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        MirBinaryOp::Lt => {
+            if lhs_max < rhs_min {
+                Some(true)
+            } else if lhs_min >= rhs_max {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        MirBinaryOp::Le => {
+            if lhs_max <= rhs_min {
+                Some(true)
+            } else if lhs_min > rhs_max {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        MirBinaryOp::Gt => {
+            if lhs_min > rhs_max {
+                Some(true)
+            } else if lhs_max <= rhs_min {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        MirBinaryOp::Ge => {
+            if lhs_min >= rhs_max {
+                Some(true)
+            } else if lhs_max < rhs_min {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    match result {
+        Some(true) => IntRangeFact::exact(1),
+        Some(false) => IntRangeFact::exact(0),
+        None => IntRangeFact::bool(),
     }
 }
 

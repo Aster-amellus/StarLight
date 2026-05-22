@@ -1,5 +1,7 @@
 pub mod alias;
+pub mod memory_ssa;
 pub mod range;
+pub mod scev;
 pub mod use_def;
 
 use std::collections::{HashMap, HashSet};

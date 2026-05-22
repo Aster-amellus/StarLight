@@ -1,3 +1,4 @@
+pub mod affine;
 #[path = "analysis/lib.rs"]
 pub mod analysis;
 pub mod builder;
@@ -5,6 +6,7 @@ pub mod dump;
 pub mod pass_manager;
 #[path = "passes/lib.rs"]
 pub mod passes;
+pub mod scop;
 pub mod tree;
 pub mod verify;
 

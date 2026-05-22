@@ -1,6 +1,11 @@
 use starlight_compiler::collection::Arena;
 use starlight_compiler::hir::{ConstValue, FunctionSig, HirType, ScalarType, SymbolId};
+use starlight_compiler::mir::analysis::alias::{AliasFacts, MemoryKey};
+use starlight_compiler::mir::analysis::memory_ssa::{
+    MemoryAccess, MemoryAccessKind, MemoryLocation, MemorySsaLite, ReachingMemoryDef,
+};
 use starlight_compiler::mir::analysis::range::{IntRangeFact, RangeFacts};
+use starlight_compiler::mir::analysis::scev::{ScevAnalysis, ScevValue};
 use starlight_compiler::mir::analysis::use_def::UseDef;
 use starlight_compiler::mir::analysis::{Cfg, DominatorTree, LoopInfo, SsaLitePlan};
 use starlight_compiler::mir::{
@@ -46,6 +51,108 @@ fn loop_info_finds_natural_backedge_loop() {
     };
 
     assert_eq!(natural_loop.blocks, vec![header, latch]);
+}
+
+#[test]
+fn scev_lite_finds_i32_counted_loop_addrec() {
+    let (function, induction) = counted_loop_function();
+    let scev = ScevAnalysis::new(&function);
+    let header = BasicBlockId::from_raw(1);
+    let latch = BasicBlockId::from_raw(2);
+    let Some(add_rec) = scev.add_rec(header, induction) else {
+        panic!("missing addrec for counted loop induction");
+    };
+
+    assert_eq!(add_rec.loop_header, header);
+    assert_eq!(add_rec.latch, latch);
+    assert_eq!(add_rec.local, induction);
+    assert_eq!(add_rec.start, ScevValue::ConstI32(0));
+    assert_eq!(add_rec.step, 1);
+    assert_eq!(scev.add_recs().count(), 1);
+}
+
+#[test]
+fn scev_lite_finds_delayed_copy_chain_induction_update() {
+    let mut locals = Arena::new();
+    let i = push_local(&mut locals, "i", MirType::I32, None);
+    let cond = push_local(&mut locals, "cond", MirType::I32, None);
+    let next = push_local(&mut locals, "next", MirType::I32, None);
+    let passthrough = push_local(&mut locals, "passthrough", MirType::I32, None);
+    let sink = push_local(&mut locals, "sink", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(i),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(0))),
+        }],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(cond),
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::Lt,
+                lhs: Operand::Copy(Box::new(Place::Local(i))),
+                rhs: Operand::Const(ConstValue::I32(4)),
+                ty: ScalarType::I32,
+            },
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(cond))),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(next),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs: Operand::Copy(Box::new(Place::Local(i))),
+                    rhs: Operand::Const(ConstValue::I32(1)),
+                    ty: ScalarType::I32,
+                },
+            },
+            Statement::Assign {
+                place: Place::Local(sink),
+                rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(next)))),
+            },
+            Statement::Assign {
+                place: Place::Local(passthrough),
+                rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(next)))),
+            },
+            Statement::Assign {
+                place: Place::Local(i),
+                rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(passthrough)))),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(sink))))),
+    });
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::I32,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+
+    let scev = ScevAnalysis::new(&function);
+    let Some(add_rec) = scev.add_rec(BasicBlockId::from_raw(1), i) else {
+        panic!("missing delayed addrec for induction");
+    };
+
+    assert_eq!(add_rec.latch, BasicBlockId::from_raw(2));
+    assert_eq!(add_rec.start, ScevValue::ConstI32(0));
+    assert_eq!(add_rec.step, 1);
 }
 
 #[test]
@@ -320,6 +427,268 @@ fn range_facts_refine_i32_branch_conditions() {
     );
 }
 
+#[test]
+fn range_facts_evaluate_comparison_after_branch_refinement() {
+    let mut locals = Arena::new();
+    let x = push_local(&mut locals, "x", MirType::I32, None);
+    let nonnegative = push_local(&mut locals, "nonnegative", MirType::I32, None);
+    let negative = push_local(&mut locals, "negative", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(nonnegative),
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::Ge,
+                lhs: Operand::Copy(Box::new(Place::Local(x))),
+                rhs: Operand::Const(ConstValue::I32(0)),
+                ty: ScalarType::I32,
+            },
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(nonnegative))),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(negative),
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::Lt,
+                lhs: Operand::Copy(Box::new(Place::Local(x))),
+                rhs: Operand::Const(ConstValue::I32(0)),
+                ty: ScalarType::I32,
+            },
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(negative))),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(4),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::Void,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+
+    let facts = RangeFacts::new(&function);
+    assert!(
+        facts
+            .in_state(&function, BasicBlockId::from_raw(2))
+            .is_some()
+    );
+    assert!(
+        facts
+            .in_state(&function, BasicBlockId::from_raw(3))
+            .is_some()
+    );
+    assert!(
+        facts
+            .in_state(&function, BasicBlockId::from_raw(4))
+            .is_none()
+    );
+}
+
+#[test]
+fn memory_ssa_tracks_precise_global_store_versions() {
+    let global = SymbolId::from_raw(7);
+    let mut locals = Arena::new();
+    let first = push_local(&mut locals, "first", MirType::I32, None);
+    let second = push_local(&mut locals, "second", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(first),
+                rvalue: Rvalue::Load(Place::Global(global)),
+            },
+            Statement::Assign {
+                place: Place::Global(global),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(5))),
+            },
+            Statement::Assign {
+                place: Place::Local(second),
+                rvalue: Rvalue::Load(Place::Global(global)),
+            },
+        ],
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(second))))),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::I32,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+
+    let memory = memory_ssa(&function);
+    let global_key = MemoryKey::Global(global.raw());
+    let first_load = find_memory_use(
+        &memory,
+        MemoryLocation::Statement { block: 0, index: 0 },
+        &global_key,
+    );
+    let MemoryAccessKind::Use { stamp, .. } = &first_load.kind else {
+        panic!("expected first global access to be a use");
+    };
+    assert_eq!(stamp.unknown, ReachingMemoryDef::Entry);
+    assert_eq!(stamp.key, Some(ReachingMemoryDef::Entry));
+
+    let store = find_memory_def(
+        &memory,
+        MemoryLocation::Statement { block: 0, index: 1 },
+        Some(&global_key),
+        false,
+    );
+    let second_load = find_memory_use(
+        &memory,
+        MemoryLocation::Statement { block: 0, index: 2 },
+        &global_key,
+    );
+    let MemoryAccessKind::Use { stamp, .. } = &second_load.kind else {
+        panic!("expected second global access to be a use");
+    };
+    assert_eq!(stamp.unknown, ReachingMemoryDef::Entry);
+    assert_eq!(stamp.key, Some(ReachingMemoryDef::Access(store.id)));
+}
+
+#[test]
+fn memory_ssa_marks_calls_as_unknown_clobbers() {
+    let global = SymbolId::from_raw(7);
+    let mut locals = Arena::new();
+    let first = push_local(&mut locals, "first", MirType::I32, None);
+    let second = push_local(&mut locals, "second", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(first),
+            rvalue: Rvalue::Load(Place::Global(global)),
+        }],
+        terminator: Terminator::Call {
+            callee: SymbolId::from_raw(99),
+            args: Vec::new(),
+            destination: None,
+            target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(second),
+            rvalue: Rvalue::Load(Place::Global(global)),
+        }],
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(second))))),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::I32,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+
+    let memory = memory_ssa(&function);
+    let call_def = find_memory_def(&memory, MemoryLocation::Terminator { block: 0 }, None, true);
+    let second_load = find_memory_use(
+        &memory,
+        MemoryLocation::Statement { block: 1, index: 0 },
+        &MemoryKey::Global(global.raw()),
+    );
+    let MemoryAccessKind::Use { stamp, .. } = &second_load.kind else {
+        panic!("expected post-call global access to be a use");
+    };
+    assert_eq!(stamp.unknown, ReachingMemoryDef::Access(call_def.id));
+    assert_eq!(stamp.key, Some(ReachingMemoryDef::Entry));
+}
+
+#[test]
+fn memory_ssa_joins_distinct_reaching_defs_to_unknown() {
+    let global = SymbolId::from_raw(7);
+    let mut locals = Arena::new();
+    let cond = push_local(&mut locals, "cond", MirType::I32, None);
+    let value = push_local(&mut locals, "value", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(cond))),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Global(global),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(1))),
+        }],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(value),
+            rvalue: Rvalue::Load(Place::Global(global)),
+        }],
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(value))))),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::I32,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+
+    let memory = memory_ssa(&function);
+    let joined_load = find_memory_use(
+        &memory,
+        MemoryLocation::Statement { block: 3, index: 0 },
+        &MemoryKey::Global(global.raw()),
+    );
+    let MemoryAccessKind::Use { stamp, .. } = &joined_load.kind else {
+        panic!("expected joined global access to be a use");
+    };
+    assert_eq!(stamp.unknown, ReachingMemoryDef::Entry);
+    assert_eq!(stamp.key, Some(ReachingMemoryDef::Unknown));
+}
+
 fn branch_join_function() -> MirFunction {
     let mut locals = Arena::new();
     let cond = push_local(&mut locals, "cond", MirType::I32, None);
@@ -396,6 +765,67 @@ fn loop_function() -> MirFunction {
     }
 }
 
+fn counted_loop_function() -> (MirFunction, LocalId) {
+    let mut locals = Arena::new();
+    let i = push_local(&mut locals, "i", MirType::I32, None);
+    let cond = push_local(&mut locals, "cond", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(i),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(0))),
+        }],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(cond),
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::Lt,
+                lhs: Operand::Copy(Box::new(Place::Local(i))),
+                rhs: Operand::Const(ConstValue::I32(4)),
+                ty: ScalarType::I32,
+            },
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(cond))),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(i),
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::Add,
+                lhs: Operand::Copy(Box::new(Place::Local(i))),
+                rhs: Operand::Const(ConstValue::I32(1)),
+                ty: ScalarType::I32,
+            },
+        }],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(i))))),
+    });
+
+    (
+        MirFunction {
+            symbol: SymbolId::from_raw(0),
+            sig: FunctionSig {
+                params: Vec::new(),
+                ret: HirType::I32,
+            },
+            locals,
+            blocks,
+            entry: BasicBlockId::from_raw(0),
+        },
+        i,
+    )
+}
+
 fn push_local(
     locals: &mut Arena<LocalDecl>,
     name: &str,
@@ -408,4 +838,49 @@ fn push_local(
         object,
         kind: LocalKind::Source,
     })
+}
+
+fn memory_ssa(function: &MirFunction) -> MemorySsaLite {
+    let alias = AliasFacts::new(function);
+    MemorySsaLite::new(function, &alias)
+}
+
+fn find_memory_use<'a>(
+    memory: &'a MemorySsaLite,
+    location: MemoryLocation,
+    expected_key: &MemoryKey,
+) -> &'a MemoryAccess {
+    for access in memory.accesses_at(location) {
+        if let MemoryAccessKind::Use { key: Some(key), .. } = &access.kind {
+            if key == expected_key {
+                return access;
+            }
+        }
+    }
+    panic!("missing memory use for key {expected_key:?} at {location:?}");
+}
+
+fn find_memory_def<'a>(
+    memory: &'a MemorySsaLite,
+    location: MemoryLocation,
+    expected_key: Option<&MemoryKey>,
+    expected_unknown_clobber: bool,
+) -> &'a MemoryAccess {
+    for access in memory.accesses_at(location) {
+        if let MemoryAccessKind::Def {
+            key,
+            clobbers_unknown,
+        } = &access.kind
+        {
+            let key_matches = match (key.as_ref(), expected_key) {
+                (Some(actual), Some(expected)) => actual == expected,
+                (None, None) => true,
+                (Some(_), None) | (None, Some(_)) => false,
+            };
+            if key_matches && *clobbers_unknown == expected_unknown_clobber {
+                return access;
+            }
+        }
+    }
+    panic!("missing memory def for key {expected_key:?} at {location:?}");
 }
