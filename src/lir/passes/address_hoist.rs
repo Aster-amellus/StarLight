@@ -1,22 +1,35 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::copy_propagation::copy_vreg;
-use super::local_cse::place_key;
+use super::local_cse::{collect_place_vregs, place_key};
 use super::*;
+
+#[derive(Debug, Clone)]
+struct IndexBaseCandidate {
+    place: LirPlace,
+    first_statement: usize,
+    last_statement: usize,
+    count: usize,
+    deps: Vec<VRegId>,
+}
 
 pub(super) fn hoist_repeated_index_bases(function: &mut LirFunction) -> bool {
     let mut changed = false;
     for (_, block) in function.blocks.iter_mut() {
-        let mut rewritten = Vec::with_capacity(block.statements.len());
-        for mut statement in block.statements.drain(..) {
-            let bases = repeated_index_bases(&statement);
-            if bases.is_empty() {
-                rewritten.push(statement);
-                continue;
-            }
+        let candidates = repeated_block_index_bases(&block.statements);
+        if candidates.is_empty() {
+            continue;
+        }
 
+        let mut rewritten = Vec::with_capacity(block.statements.len());
+        let mut hoisted = HashMap::<String, VRegId>::new();
+        for (index, mut statement) in block.statements.drain(..).enumerate() {
             let mut replacements = HashMap::<String, VRegId>::new();
-            for (key, place) in bases {
+            for (key, place) in candidates
+                .iter()
+                .filter(|(_, candidate)| candidate.first_statement == index)
+                .map(|(key, candidate)| (key.clone(), candidate.place.clone()))
+            {
                 let Some(element) = index_place_element(&place) else {
                     continue;
                 };
@@ -26,103 +39,178 @@ pub(super) fn hoist_repeated_index_bases(function: &mut LirFunction) -> bool {
                     kind: crate::mir::LocalKind::Temp,
                     source: None,
                 });
-                replacements.insert(key, addr);
+                replacements.insert(key.clone(), addr);
+                hoisted.insert(key, addr);
                 rewritten.push(LirStatement::Assign {
                     place: LirPlace::VReg(addr),
                     rvalue: LirRvalue::AddressOf(place),
                 });
             }
 
-            if replacements.is_empty() {
-                rewritten.push(statement);
-                continue;
+            if !replacements.is_empty() {
+                changed = true;
             }
-            rewrite_statement_index_bases(&mut statement, &replacements);
+            for (key, _) in candidates.iter().filter(|(_, candidate)| {
+                candidate.first_statement < index && index <= candidate.last_statement
+            }) {
+                if let Some(addr) = hoisted.get(key).copied() {
+                    replacements.entry(key.clone()).or_insert(addr);
+                }
+            }
+            if !replacements.is_empty() {
+                rewrite_statement_index_bases(&mut statement, &replacements);
+            }
             rewritten.push(statement);
-            changed = true;
         }
         block.statements = rewritten;
     }
     changed
 }
 
-pub(super) fn repeated_index_bases(statement: &LirStatement) -> Vec<(String, LirPlace)> {
-    let mut counts = HashMap::<String, (usize, LirPlace)>::new();
-    collect_statement_index_bases(statement, &mut counts);
-    let mut bases = counts
-        .into_iter()
-        .filter_map(|(key, (count, place))| (count > 1).then_some((key, place)))
-        .collect::<Vec<_>>();
-    bases.sort_by(|lhs, rhs| lhs.0.cmp(&rhs.0));
-    bases
+fn repeated_block_index_bases(statements: &[LirStatement]) -> BTreeMap<String, IndexBaseCandidate> {
+    let mut candidates = BTreeMap::<String, IndexBaseCandidate>::new();
+    for (index, statement) in statements.iter().enumerate() {
+        collect_statement_index_base_candidates(statement, index, &mut candidates);
+    }
+
+    candidates.retain(|_, candidate| {
+        candidate.count > 1
+            && !candidate_has_move_operand(candidate)
+            && !candidate_dependency_redefined(statements, candidate)
+    });
+    candidates
 }
 
-pub(super) fn collect_statement_index_bases(
+fn collect_statement_index_base_candidates(
     statement: &LirStatement,
-    counts: &mut HashMap<String, (usize, LirPlace)>,
+    statement_index: usize,
+    candidates: &mut BTreeMap<String, IndexBaseCandidate>,
 ) {
     match statement {
         LirStatement::Assign { place, rvalue } => {
-            collect_place_index_bases(place, counts);
-            collect_rvalue_index_bases(rvalue, counts);
+            collect_place_index_base_candidates(place, statement_index, candidates);
+            collect_rvalue_index_base_candidates(rvalue, statement_index, candidates);
         }
         LirStatement::Store { address, value, .. } => {
-            collect_operand_index_bases(address, counts);
-            collect_operand_index_bases(value, counts);
+            collect_operand_index_base_candidates(address, statement_index, candidates);
+            collect_operand_index_base_candidates(value, statement_index, candidates);
         }
-        LirStatement::ZeroInit { place, .. } => collect_place_index_bases(place, counts),
+        LirStatement::ZeroInit { place, .. } => {
+            collect_place_index_base_candidates(place, statement_index, candidates);
+        }
     }
 }
 
-pub(super) fn collect_rvalue_index_bases(
+fn collect_rvalue_index_base_candidates(
     rvalue: &LirRvalue,
-    counts: &mut HashMap<String, (usize, LirPlace)>,
+    statement_index: usize,
+    candidates: &mut BTreeMap<String, IndexBaseCandidate>,
 ) {
     match rvalue {
-        LirRvalue::Use(operand) => collect_operand_index_bases(operand, counts),
+        LirRvalue::Use(operand) => {
+            collect_operand_index_base_candidates(operand, statement_index, candidates);
+        }
         LirRvalue::Unary { arg, .. } | LirRvalue::Cast { arg, .. } => {
-            collect_operand_index_bases(arg, counts);
+            collect_operand_index_base_candidates(arg, statement_index, candidates);
         }
         LirRvalue::Binary { lhs, rhs, .. } => {
-            collect_operand_index_bases(lhs, counts);
-            collect_operand_index_bases(rhs, counts);
+            collect_operand_index_base_candidates(lhs, statement_index, candidates);
+            collect_operand_index_base_candidates(rhs, statement_index, candidates);
         }
         LirRvalue::AddressOf(place) | LirRvalue::Load(place) => {
-            collect_place_index_bases(place, counts);
+            collect_place_index_base_candidates(place, statement_index, candidates);
         }
     }
 }
 
-pub(super) fn collect_operand_index_bases(
+fn collect_operand_index_base_candidates(
     operand: &LirOperand,
-    counts: &mut HashMap<String, (usize, LirPlace)>,
+    statement_index: usize,
+    candidates: &mut BTreeMap<String, IndexBaseCandidate>,
 ) {
     match operand {
         LirOperand::Copy(place) | LirOperand::Move(place) => {
-            collect_place_index_bases(place, counts);
+            collect_place_index_base_candidates(place, statement_index, candidates);
         }
         LirOperand::Const(_) => {}
     }
 }
 
-pub(super) fn collect_place_index_bases(
+fn collect_place_index_base_candidates(
     place: &LirPlace,
-    counts: &mut HashMap<String, (usize, LirPlace)>,
+    statement_index: usize,
+    candidates: &mut BTreeMap<String, IndexBaseCandidate>,
 ) {
     match place {
         LirPlace::Index { base, index, .. } => {
             if matches!(base.as_ref(), LirPlace::Index { .. }) {
                 let key = place_key(base);
-                counts
+                let mut deps = Vec::new();
+                collect_place_vregs(base, &mut deps);
+                candidates
                     .entry(key)
-                    .and_modify(|(count, _)| *count += 1)
-                    .or_insert((1, base.as_ref().clone()));
+                    .and_modify(|candidate| {
+                        candidate.count += 1;
+                        candidate.last_statement = statement_index;
+                    })
+                    .or_insert(IndexBaseCandidate {
+                        place: base.as_ref().clone(),
+                        first_statement: statement_index,
+                        last_statement: statement_index,
+                        count: 1,
+                        deps,
+                    });
             }
-            collect_place_index_bases(base, counts);
-            collect_operand_index_bases(index, counts);
+            collect_place_index_base_candidates(base, statement_index, candidates);
+            collect_operand_index_base_candidates(index, statement_index, candidates);
         }
-        LirPlace::Deref(address) => collect_operand_index_bases(address, counts),
+        LirPlace::Deref(address) => {
+            collect_operand_index_base_candidates(address, statement_index, candidates);
+        }
         LirPlace::VReg(_) | LirPlace::FrameObject(_) | LirPlace::Global(_) => {}
+    }
+}
+
+fn candidate_has_move_operand(candidate: &IndexBaseCandidate) -> bool {
+    place_has_move_operand(&candidate.place)
+}
+
+fn place_has_move_operand(place: &LirPlace) -> bool {
+    match place {
+        LirPlace::Deref(address) => operand_has_move_place(address),
+        LirPlace::Index { base, index, .. } => {
+            place_has_move_operand(base) || operand_has_move_place(index)
+        }
+        LirPlace::VReg(_) | LirPlace::FrameObject(_) | LirPlace::Global(_) => false,
+    }
+}
+
+fn operand_has_move_place(operand: &LirOperand) -> bool {
+    match operand {
+        LirOperand::Move(_) => true,
+        LirOperand::Copy(place) => place_has_move_operand(place),
+        LirOperand::Const(_) => false,
+    }
+}
+
+fn candidate_dependency_redefined(
+    statements: &[LirStatement],
+    candidate: &IndexBaseCandidate,
+) -> bool {
+    statements[candidate.first_statement..=candidate.last_statement]
+        .iter()
+        .any(|statement| statement_defines_any(statement, &candidate.deps))
+}
+
+fn statement_defines_any(statement: &LirStatement, deps: &[VRegId]) -> bool {
+    match statement {
+        LirStatement::Assign {
+            place: LirPlace::VReg(vreg),
+            ..
+        } => deps.contains(vreg),
+        LirStatement::Assign { .. }
+        | LirStatement::Store { .. }
+        | LirStatement::ZeroInit { .. } => false,
     }
 }
 
