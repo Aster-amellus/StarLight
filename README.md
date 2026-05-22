@@ -35,6 +35,8 @@ Current backend coverage:
   `riscv64-linux-gnu-gcc`;
 - not yet supported: SIMD/RVV, MemorySSA, live-range splitting in GreedyRA, and
   advanced loop optimizations.
+- GreedyRA has a conservative first call-boundary split for single-block
+  call-crossing intervals when it avoids a whole-interval spill.
 
 Docker validation is the primary path. It fixes the build and runtime
 environment to Rust 1.85, RV64GC GCC/sysroot, and `qemu-riscv64` inside the
@@ -59,7 +61,7 @@ The default Docker run performs:
    `temp_result/docker-functional-all/`
 5. neo functional correctness, if `~/neo-compiler` is mounted by the wrapper,
    writing `temp_result/docker-neo-functional/`
-6. GCC `-O2` baseline comparison for every local benchmark suite:
+6. GCC `-O2` and `-O3` baseline comparisons for every local benchmark suite:
    `Test_Cases/h_functional`, `Test_Cases/RISCV-1`, and `Test_Cases/RISCV-2`,
    writing per-suite output under `temp_result/docker-bench-vs-gcc/`
 
@@ -81,7 +83,8 @@ scripts/docker-test.sh case Test_Cases/functional/00_main.sy temp_result/docker-
 RUNS=5 BENCH_ITERATIONS=5 TIMEOUT=60s scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-vs-gcc
 BENCH_CASES="crypto-1 crypto-2 crypto-3" scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-hotspots/crypto
 scripts/docker-hotspot-suite.sh loop-address temp_result/docker-hotspots-loop-address
-scripts/bench-hotspots.sh temp_result/docker-bench-vs-gcc/riscv-1/summary.tsv
+scripts/bench-hotspots.sh temp_result/docker-bench-vs-gcc/riscv-1/gcc-O2/summary.tsv
+scripts/bench-hotspots.sh temp_result/docker-bench-vs-gcc/riscv-1/gcc-O3/summary.tsv
 STARLIGHT_SKIP_BENCH=1 scripts/docker-test.sh
 STARLIGHT_SKIP_NEO=1 scripts/docker-test.sh
 ```
@@ -112,15 +115,17 @@ Inside Docker, the RISC-V toolchain is fixed to:
 GCC baseline comparison:
 
 - `scripts/docker-test.sh bench` compares StarLight runtime against GCC `-O2`
-  under QEMU and writes per-case GCC/StarLight assembly, output, diffs, and
-  timing into `temp_result/docker-bench-vs-gcc/`.
+  and `-O3` under QEMU and writes per-case GCC/StarLight assembly, output,
+  diffs, and timing into `temp_result/docker-bench-vs-gcc/`.
 - QEMU timing is only a local trend signal for optimization work. The contest
   RISC-V performance target is BOOM v3 on FPGA, so hardware timings from the
   platform are authoritative.
-- Default `all` writes separate benchmark summaries under
+- Default `all` writes per-suite benchmark roots under
   `temp_result/docker-bench-vs-gcc/h_functional/`,
   `temp_result/docker-bench-vs-gcc/riscv-1/`, and
-  `temp_result/docker-bench-vs-gcc/riscv-2/`.
+  `temp_result/docker-bench-vs-gcc/riscv-2/`; each root contains separate
+  `gcc-O2/summary.tsv` and `gcc-O3/summary.tsv` files. Set `GCC_OPT=-O2` or
+  `GCC_OPT=-O3` to force the older single-baseline layout.
 - The score is `gcc_seconds / starlight_seconds * 100`, so GCC is the 100-point
   baseline and higher is better. `summary.tsv` includes an `AVERAGE` row whose
   `score` column averages scored `PASS` cases.

@@ -91,8 +91,30 @@ The implemented SSA cleanup pass performs:
 
 - trivial phi elimination;
 - SSA copy propagation;
-- sparse constant propagation for integer/floating constants;
-- block-local GVN for pure unary/binary/cast expressions.
+- SCCP-lite over SSA values and executable blocks for integer/floating
+  constants;
+- constant `SwitchBool` folding plus unreachable block removal;
+- ADCE-lite for pure SSA assignments and dead phi trees;
+- block-local and dominator-scoped GVN for pure unary/binary/cast expressions;
+- conservative load GVN only for readonly SSA functions.
+
+The SCCP-lite pass uses the usual three-point value lattice:
+
+```text
+Unknown < Const(c) < Overdefined
+```
+
+It only propagates constants through SSA scalar values and only follows branch
+successors when the branch operand is known constant or overdefined. This lets
+it ignore an unexecuted loop backedge when solving phi nodes. It does not track
+memory values, pointer equality, ranges, loop unswitching, or MemorySSA.
+
+The ADCE-lite pass is a mark-and-sweep over SSA values. It starts from
+side-effect roots: `return`, `switch` discriminants, call arguments, stores,
+place assignments, zero-inits, and loads. It then walks defining phi/assign
+edges backwards and deletes only unmarked pure assignments and dead phi nodes.
+It deliberately keeps loads and all memory-writing statements unless a separate
+memory analysis proves they are dead.
 
 ## SSA To LIR
 
@@ -111,6 +133,16 @@ can reuse the wrong call result or loop-carried value.
 The selector is intentionally conservative. SSA-LIR is rejected when loop phi
 copy pressure or estimated edge-copy cost is high, unless the final LIR cost is
 clearly lower than the direct path.
+
+Set `STARLIGHT_SSA_LIR_STATS=1` to print one `ssa-lir-select` row per function.
+The row reports the selected path, direct/SSA LIR costs, BOOM pressure penalty,
+phi-copy estimates, and block/phi counts. This is a diagnostic only; it does not
+change candidate selection.
+
+Set `STARLIGHT_FORCE_SSA_LIR=1` to force the SSA-LIR candidate after both
+direct and SSA candidates have run LIR cleanup. Use it only for A/B diagnosis
+against the auto selector. `STARLIGHT_DISABLE_SSA_LIR=1` still takes precedence
+and skips SSA-LIR construction entirely.
 
 Do not add full MemorySSA, LICM, SCEV, or graph-coloring register allocation to
 the SSA dump path itself; those belong in the MIR/LIR production pipeline.

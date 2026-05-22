@@ -10,7 +10,7 @@
 | Goat | `~/compilers/goat_compiler_2025` | C++，MLIR 风格自研 IR | 结构化 IR + flat CFG 双阶段优化，pass 数多，含 SMT/Presburger/Range/SCEV |
 | SystemF | `~/compilers/T202510284206538-834` | Java，ANTLR runtime | query/provider 体系，MIR 到 RV64GC LIR，SSA LIR 图染色 RA |
 | GeeCeeCee | `~/compilers/T202510006206148-1184` | C++ | LLVM-like IR，多轮 opt engine，丰富 loop/range/SCEV/IPO，RV 后端后优化 |
-| GCC | 系统 `riscv64-linux-gnu-gcc -O2` | 工业编译器 | 本地 benchmark baseline，不是 SysY 专用编译器 |
+| GCC | 系统 `riscv64-linux-gnu-gcc -O2/-O3` | 工业编译器 | 本地 benchmark baseline，不是 SysY 专用编译器 |
 
 ## StarLight 当前结构
 
@@ -257,7 +257,7 @@ StarLight 不应直接照搬“五轮 opt engine”，因为当前 pass invalida
 
 GCC 在 StarLight 中主要是性能和输出 oracle：
 
-- `scripts/docker-test.sh bench` 用 GCC `-O2` 编译轻度规范化后的 SysY/C 输入。
+- `scripts/docker-test.sh bench` 默认分别用 GCC `-O2` 和 `-O3` 编译轻度规范化后的 SysY/C 输入。
 - 分数计算为 `gcc_seconds / starlight_seconds * 100`。
 - 小程序 QEMU 计时会被进程启动污染，硬件 FPGA BOOMv3 分数优先级更高。
 - GCC 不是 SysY frontend 的替代品；它只能作为 benchmark baseline 和差分输出参考。
@@ -318,4 +318,3 @@ P5：RA cost model。
 - copy/phi preference。
 - call boundary cost。
 - 逐步接近图染色收益，但保留当前 Machine IR。
-

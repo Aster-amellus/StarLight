@@ -373,6 +373,38 @@ single-use 指针递推；高 pressure loop 只保留重复访问、邻接 offse
 loop-invariant prefix 的多次访问。单个被过滤的 `base[i]` 保留原始 Index
 形态，交给后端 indexed immediate / shift-add 路径。
 
+## 2026-05-21 nested loop-address reentry guard
+
+`LoopAddressStrengthReduce` 现在区分两类从 loop exit 再回到同一 loop 的路径：
+如果回到 header 前必须经过唯一 preheader，preheader 会重新初始化 `idx.ptr`，
+因此允许这种外层循环重新进入内层循环的形状；如果存在绕过 preheader 回到
+loop block 的路径，仍然拒绝。
+
+这个放宽专门覆盖 `sort_search` 中 bubble-sort 内层 loop 的
+`A[j]` / `A[j + 1]` 条件 swap。验证汇编显示热路径从多组
+`slli + add + lw/sw` 变成 `lw/sw 0(ptr)` 和 `lw/sw 4(ptr)` 加 latch 指针自增。
+
+## 2026-05-21 strided nested single-use loop-address candidates
+
+嵌套 reentry 场景下，single-use address recurrence 现在只在两个条件同时成立
+时放行：规范化候选的递推步长大于 1，且 target place 不包含 `Deref`。前者
+确保替换掉的是每轮大步长地址计算，而不是普通 stride-1 行扫描；后者避免把
+函数形参数组或其他 pointer-derived base 拉成长 live pointer，防止 BOOMv3
+热点循环里寄存器压力和 callee-saved 保存成本反噬。
+
+这个规则来自 `matmul*` 和 `01_mm*` 的对比：`matmul*` 的全局二维数组
+`a[j][i]` / `b[k][j]` 可用 `ptr += row_stride` 替代内层 shift/add 地址链；
+而 `01_mm*` 内联后的形参数组循环虽然也能做 pointer recurrence，但会增加
+多个 live pointer 和栈帧压力。最终 gate 保留前者，拒绝后者。
+
+同时保留两个收益边界，避免在 BOOM v3 上因寄存器压力回退：
+
+- loop 内含 `Call` 时拒绝创建递推指针，避免指针 live range 跨 call 后被迫占用
+  callee-saved register；
+- 对“exit 经过 preheader 再 reenter”的嵌套 loop，要求 candidate 至少出现两次。
+  单次 prefixed load/store 仍交给普通地址计算，避免为一个访问额外引入 preheader
+  init、latch update 和 live pointer。
+
 ## 后续方向
 
 迁移阶段已经结束。后续不再新增“临时后端”或恢复 AST 发射路径，重点是：

@@ -130,6 +130,11 @@ MIR pass 必须维护：
 - call destination 的类型正确；
 - 如果重建 block/local，必须 remap ID。
 
+MIR 里的分析底座现在包括 CFG/dominator/loop、UseDef、RangeFacts、
+AliasFacts、MemorySSA-lite、SCEV-lite 和 SCoP-lite。前三类服务通用数据流；
+MemorySSA/SCEV/SCoP 目前主要是 legality substrate，不代表已经启用复杂
+load/store 重排、polyhedral tiling 或 aggressive loop transform。
+
 ### SSA
 
 SSA 只服务 scalar value，不是 MemorySSA。它适合做 copy cleanup、phi 合并、部分 value-level 优化，再降回 LIR。`-O1` 会比较 direct LIR 和 SSA-LIR 候选，不是无条件使用 SSA-LIR。
@@ -151,7 +156,8 @@ LIR 已经接近 RV64GC，但仍是虚拟寄存器和 frame object。Machine 层
 常用命令：
 
 ```sh
-scripts/bench-hotspots.sh temp_result/docker-bench-vs-gcc/riscv-1/summary.tsv
+scripts/bench-hotspots.sh temp_result/docker-bench-vs-gcc/riscv-1/gcc-O2/summary.tsv
+scripts/bench-hotspots.sh temp_result/docker-bench-vs-gcc/riscv-1/gcc-O3/summary.tsv
 rg -n "call|div|rem|mv|lw|sw|sd|ld" temp_result/docker-bench-hot
 ```
 
@@ -193,4 +199,3 @@ BENCH_CASES="crypto-1 if-combine3 matmul2 sort_search h-2-01" \
 ```
 
 如果是纯重构，应该证明行为不变：同一批样例的 HIR/MIR/SSA/LIR 或最终汇编没有实质差异。
-
