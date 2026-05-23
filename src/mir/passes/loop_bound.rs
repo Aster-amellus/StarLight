@@ -72,8 +72,12 @@ fn find_candidate(function: &MirFunction, cfg: &Cfg, use_def: &UseDef) -> Option
         else {
             continue;
         };
-        let bound_cmp = operand_local(discr)?;
-        let (induction, _bound) = loop_bound_compare(header_block, bound_cmp)?;
+        let Some(bound_cmp) = operand_local(discr) else {
+            continue;
+        };
+        let Some((induction, _bound)) = loop_bound_compare(header_block, bound_cmp) else {
+            continue;
+        };
 
         let guard_block = function.blocks.get(*guard)?;
         if !has_exact_predecessor(cfg, *guard, header) {
@@ -87,8 +91,12 @@ fn find_candidate(function: &MirFunction, cfg: &Cfg, use_def: &UseDef) -> Option
         else {
             continue;
         };
-        let guard_cmp = operand_local(discr)?;
-        let outer = triangular_guard_compare(guard_block, guard_cmp, induction)?;
+        let Some(guard_cmp) = operand_local(discr) else {
+            continue;
+        };
+        let Some(outer) = triangular_guard_compare(guard_block, guard_cmp, induction) else {
+            continue;
+        };
 
         if !has_exact_predecessor(cfg, *body, *guard)
             || !has_exact_predecessor(cfg, *skip, *guard)

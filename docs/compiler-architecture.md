@@ -859,7 +859,9 @@ RISC-V backend: target-specific peephole and ABI lowering
   都回到同一 header、`j` 不在 loop 外使用、`i` 不在 loop 内定义时，把
   guard 的 true target 从“空转 increment”改为 inner-loop exit。这样保留
   原有 compare-branch 形态，不引入额外 boolean materialization，同时消除
-  `transpose*` 中 `j > i` 后的空转迭代；
+  `transpose*` 中 `j > i` 后的空转迭代。candidate scanner 必须跳过不匹配的
+  header/guard 继续扫描后续 block，避免前面的普通 loop 挡住后面的 triangular
+  loop；
 - `ScopAnalysis`：这是多面体优化的只读承载层，不直接改写 MIR。它把
   positive unit-step counted loop 识别成 `IntegerSet` domain，并把本地数组
   下标访问记录成 affine access map，同时为同一 base 的 affine memory event

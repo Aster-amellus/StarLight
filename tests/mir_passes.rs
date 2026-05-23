@@ -2527,6 +2527,151 @@ fn loop_early_exit_bound_tightens_triangular_continue_loop() {
 }
 
 #[test]
+fn loop_early_exit_bound_continues_after_non_triangular_header() {
+    let mut locals = Arena::new();
+    let k = push_i32_local(&mut locals, "k");
+    let i = push_i32_local(&mut locals, "i");
+    let j = push_i32_local(&mut locals, "j");
+    let n = push_i32_local(&mut locals, "n");
+    let sum = push_i32_local(&mut locals, "sum");
+    let first_loop_cond = push_temp_i32_local(&mut locals, "first.loop.cond");
+    let first_guard_cond = push_temp_i32_local(&mut locals, "first.guard.cond");
+    let first_next = push_temp_i32_local(&mut locals, "first.next");
+    let loop_cond = push_temp_i32_local(&mut locals, "loop.cond");
+    let guard_cond = push_temp_i32_local(&mut locals, "guard.cond");
+    let body_sum = push_temp_i32_local(&mut locals, "body.sum");
+    let body_next = push_temp_i32_local(&mut locals, "body.next");
+    let skip_next = push_temp_i32_local(&mut locals, "skip.next");
+
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![
+            assign_i32(k, 0),
+            assign_i32(i, 4),
+            assign_i32(j, 0),
+            assign_i32(n, 8),
+            assign_i32(sum, 0),
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(first_loop_cond),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(k), copy_local(n)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(first_loop_cond),
+            false_target: BasicBlockId::from_raw(4),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(first_guard_cond),
+            rvalue: binary_i32(MirBinaryOp::Eq, copy_local(k), copy_local(n)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(first_guard_cond),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(3),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(first_next),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(k), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(k),
+                rvalue: Rvalue::Use(copy_local(first_next)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(5)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(loop_cond),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(j), copy_local(n)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(loop_cond),
+            false_target: BasicBlockId::from_raw(8),
+            true_target: BasicBlockId::from_raw(6),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(guard_cond),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(i), copy_local(j)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(guard_cond),
+            false_target: BasicBlockId::from_raw(7),
+            true_target: BasicBlockId::from_raw(9),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(body_sum),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(sum), copy_local(j)),
+            },
+            Statement::Assign {
+                place: Place::Local(sum),
+                rvalue: Rvalue::Use(copy_local(body_sum)),
+            },
+            Statement::Assign {
+                place: Place::Local(body_next),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(j), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(j),
+                rvalue: Rvalue::Use(copy_local(body_next)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(5)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(sum))),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(skip_next),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(j), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(j),
+                rvalue: Rvalue::Use(copy_local(skip_next)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(5)),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = LoopEarlyExitBound;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let guard = test_block(&program.functions[0], 6);
+    assert_eq!(
+        guard.terminator,
+        Terminator::SwitchBool {
+            discr: copy_local(guard_cond),
+            false_target: BasicBlockId::from_raw(7),
+            true_target: BasicBlockId::from_raw(8),
+        }
+    );
+}
+
+#[test]
 fn loop_early_exit_bound_keeps_loop_when_induction_escapes() {
     let mut locals = Arena::new();
     let i = push_i32_local(&mut locals, "i");

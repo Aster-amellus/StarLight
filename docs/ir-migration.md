@@ -218,6 +218,16 @@ work 的小循环仍可展开，例如 crypto 中的 rotate-like loop。
 放大的 live range。memory/loop-address pass 不在这个阶段二次运行，避免在
 变换后的 CFG 上重复外提 load 或改写内存地址。
 
+## 2026-05-23 triangular loop bound scanner fix
+
+`LoopEarlyExitBound` 的 candidate scanner 必须把“不匹配 triangular guard”的
+header 当成普通拒绝并继续扫描，而不是提前终止整个 pass。`transpose2` 的
+MIR 在真正的三角内层 loop 前还有其他 header-tested loop；早停会导致
+`while (j < bound) { if (i < j) continue; ... }` 没有被收紧。修复后 pass 会把
+`i < j` 的 true edge 改到 inner-loop exit，删掉 `j > i` 半区的空转迭代；
+它仍保留有效元素前的 guard branch，没有把 header bound 改写成
+`min(bound, i + 1)`。
+
 `MaterializeRepeatedLoads` 保留为 loop 变换后的 memory cleanup：它在 MIR
 层把同一 basic block 内重复且稳定的 scalar memory operand materialize 到
 一个 temp：
