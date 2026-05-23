@@ -140,6 +140,12 @@ StarLight 当前把 local/global/deref-local/const-index/unknown 归一成 `Memo
   latch，参数必须在 loop 内不变，destination 不能在 loop 外使用，并且要用
   preheader guard 保留 zero-trip loop 不执行 call 的语义。不能把一般用户函数
   当成可无条件 speculatable 的普通算术表达式。
+- Tiny leaf helper 内联只接受单 block、无内存、无 call 的局部标量函数。它的
+  等价性是有限项代换：若 `f(p1, ..., pn) = e` 且 `e` 只由参数、局部 temp 和
+  常量通过纯标量运算组成，则 `f(a1, ..., an)` 可替换为
+  `e[p1 := a1, ..., pn := an]`。拒绝 load/store/call/聚合 object 的原因是这些
+  节点会把等价性从项代换扩展到内存状态和求值顺序，必须交给 alias/effect
+  分析证明。
 
 离散数学视角：
 

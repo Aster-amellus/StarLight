@@ -361,8 +361,22 @@ case 返回 `acc + base(args)`，recursive case 用模 `2^32` 加法结合律把
 
 代表效果是 RISCV-1 `h-1-01/02/03`：`fun` 内 self call 已由
 `TailRecursionElim` 消除，第二轮内联后 `main` 中 `call fun` 从 1 变为 0，
-`fun:` 标签也被 DCE 删除。该改动不放宽 `InlineSmall` 的递归拒绝、block
-预算或 statement 预算，因此不会把仍递归的函数或大数组函数强行内联。
+`fun:` 标签也被 DCE 删除。普通小函数仍使用原来的递归拒绝、block 预算和
+statement 预算，因此不会把仍递归的函数或大数组函数强行内联。
+
+## 2026-05-23 tiny leaf helper 内联预算
+
+`InlineSmall` 现在对 tiny leaf helper 有一条单独的成本模型：callee 必须是
+单 basic block、无 call、无 load/store/zero-init、无本地聚合 object，所有
+statement 都只能给 local 赋局部标量表达式，return 也只能返回常量或 local。
+满足这些条件时，caller 的 block/statement 上限比普通小函数更高。
+
+这个改动来自 performance `crypto-1/2/3`：`_xor`、`_or` 等 helper 被逐步内联
+后，大 caller 中仍残留 `_and(a,b){ return a+b; }` 调用。原普通预算会因为
+caller 已经较大而拒绝最后几处 `_and`，导致热循环里仍有用户函数 call、额外
+保存恢复和 stack traffic。tiny leaf 规则等价于把
+`call f(x) where f(p)=expr(p)` 替换成同一参数绑定下的 `expr(x)`；由于它拒绝
+内存、call 和聚合 object，不引入新的 alias 或副作用顺序假设。
 
 ## 2026-05-18 indexed load/store immediate lowering
 

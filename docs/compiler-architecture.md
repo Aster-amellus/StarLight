@@ -805,7 +805,10 @@ RISC-V backend: target-specific peephole and ABI lowering
 - `InlineSmall`：在 `-O1` 中运行两次。第一轮在 `TailRecursionElim` 前，
   处理已经非递归的小 helper；第二轮在 `TailRecursionElim` 后，让刚被
   消成 loop 的小自递归函数进入 caller，再交给 `FunctionDce` 删除无调用
-  函数。该策略不放宽递归判定或内联预算；
+  函数。对单 block、无 call、无内存访问、无本地聚合 object、只含局部标量
+  表达式的 tiny leaf helper，pass 使用更高的 caller block/statement 预算；
+  这用于消掉 `crypto-*` 中已经被其他 helper 内联后残留的 `_and` 这类一行
+  wrapper。递归判定和普通小函数预算仍保持原来的保守边界；
 - `InlineConstReturn`：在 late scalar cleanup 后运行，收集已经被前序 pass
   简化成“单 block、无 statement、直接返回常量”的 helper，把对应 call
   terminator 改成常量赋值加 `Goto`。该 pass 不执行函数体，只接受已经

@@ -16,6 +16,9 @@ const MAX_CALLER_BLOCKS_AFTER_INLINE: usize = 128;
 const MAX_CALLER_STATEMENTS_AFTER_INLINE: usize = 1600;
 const LARGE_CALLER_STATEMENTS: usize = 512;
 const MAX_LOOP_CALLEE_STATEMENTS_IN_LARGE_CALLER: usize = 160;
+const MAX_TINY_LEAF_STATEMENTS: usize = 6;
+const MAX_TINY_LEAF_CALLER_BLOCKS_AFTER_INLINE: usize = 256;
+const MAX_TINY_LEAF_CALLER_STATEMENTS_AFTER_INLINE: usize = 4096;
 
 impl MirPass for InlineSmall {
     fn name(&self) -> &'static str {
@@ -93,6 +96,12 @@ fn inline_function(
 fn inline_call_is_profitable(caller: &MirFunction, callee: &MirFunction) -> bool {
     let caller_statements = function_statement_count(caller);
     let callee_statements = function_statement_count(callee);
+    if is_tiny_leaf_candidate(callee, callee_statements) {
+        return caller.blocks.len() + callee.blocks.len()
+            <= MAX_TINY_LEAF_CALLER_BLOCKS_AFTER_INLINE
+            && caller_statements + callee_statements
+                <= MAX_TINY_LEAF_CALLER_STATEMENTS_AFTER_INLINE;
+    }
     if caller.blocks.len() + callee.blocks.len() > MAX_CALLER_BLOCKS_AFTER_INLINE {
         return false;
     }
@@ -106,6 +115,66 @@ fn inline_call_is_profitable(caller: &MirFunction, callee: &MirFunction) -> bool
         return false;
     }
     true
+}
+
+fn is_tiny_leaf_candidate(function: &MirFunction, statement_count: usize) -> bool {
+    if function.blocks.len() != 1 || statement_count > MAX_TINY_LEAF_STATEMENTS {
+        return false;
+    }
+    if function
+        .locals
+        .iter()
+        .any(|(_, local)| local.object.is_some())
+    {
+        return false;
+    }
+    let Some(block) = function.blocks.get(function.entry) else {
+        return false;
+    };
+    if !terminator_is_tiny_leaf_return(&block.terminator) {
+        return false;
+    }
+    block.statements.iter().all(statement_is_tiny_leaf_scalar)
+}
+
+fn terminator_is_tiny_leaf_return(terminator: &Terminator) -> bool {
+    match terminator {
+        Terminator::Return(None) | Terminator::Return(Some(Operand::Const(_))) => true,
+        Terminator::Return(Some(Operand::Copy(place) | Operand::Move(place))) => {
+            matches!(place.as_ref(), Place::Local(_))
+        }
+        Terminator::Goto(_)
+        | Terminator::SwitchBool { .. }
+        | Terminator::Call { .. }
+        | Terminator::Unreachable => false,
+    }
+}
+
+fn statement_is_tiny_leaf_scalar(statement: &Statement) -> bool {
+    match statement {
+        Statement::Assign { place, rvalue } => {
+            matches!(place, Place::Local(_)) && rvalue_is_tiny_leaf_scalar(rvalue)
+        }
+        Statement::Store { .. } | Statement::ZeroInit { .. } => false,
+    }
+}
+
+fn rvalue_is_tiny_leaf_scalar(rvalue: &Rvalue) -> bool {
+    match rvalue {
+        Rvalue::Use(operand) => operand_is_tiny_leaf_scalar(operand),
+        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => operand_is_tiny_leaf_scalar(arg),
+        Rvalue::Binary { lhs, rhs, .. } => {
+            operand_is_tiny_leaf_scalar(lhs) && operand_is_tiny_leaf_scalar(rhs)
+        }
+        Rvalue::AddressOf(_) | Rvalue::Load(_) => false,
+    }
+}
+
+fn operand_is_tiny_leaf_scalar(operand: &Operand) -> bool {
+    match operand {
+        Operand::Const(_) => true,
+        Operand::Copy(place) | Operand::Move(place) => matches!(place.as_ref(), Place::Local(_)),
+    }
 }
 
 fn inline_call(

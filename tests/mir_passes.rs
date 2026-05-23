@@ -5054,6 +5054,110 @@ fn inline_small_inlines_non_recursive_nested_calls() {
 }
 
 #[test]
+fn inline_small_inlines_tiny_leaf_into_large_caller() {
+    let mut symbols = SymbolTable::new();
+    let main = symbols.alloc(function_symbol(
+        "main",
+        FunctionSig {
+            ret: HirType::I32,
+            params: Vec::new(),
+        },
+    ));
+    let leaf = symbols.alloc(function_symbol(
+        "leaf",
+        FunctionSig {
+            ret: HirType::I32,
+            params: Vec::new(),
+        },
+    ));
+
+    let mut main_locals = Arena::new();
+    let scratch = push_i32_local(&mut main_locals, "scratch");
+    let result = push_i32_local(&mut main_locals, "result");
+    let mut statements = Vec::new();
+    for _ in 0..1700 {
+        statements.push(Statement::Assign {
+            place: Place::Local(scratch),
+            rvalue: Rvalue::Use(const_i32(0)),
+        });
+    }
+    let mut main_blocks = Arena::new();
+    main_blocks.push(BasicBlock {
+        statements,
+        terminator: Terminator::Call {
+            callee: leaf,
+            args: Vec::new(),
+            destination: Some(Place::Local(result)),
+            target: BasicBlockId::from_raw(1),
+        },
+    });
+    main_blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(result))),
+    });
+
+    let leaf_locals = Arena::new();
+    let mut leaf_blocks = Arena::new();
+    leaf_blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(const_i32(7))),
+    });
+
+    let mut program = MirProgram {
+        symbols,
+        globals: Vec::new(),
+        functions: vec![
+            MirFunction {
+                symbol: main,
+                sig: FunctionSig {
+                    ret: HirType::I32,
+                    params: Vec::new(),
+                },
+                locals: main_locals,
+                blocks: main_blocks,
+                entry: BasicBlockId::from_raw(0),
+            },
+            MirFunction {
+                symbol: leaf,
+                sig: FunctionSig {
+                    ret: HirType::I32,
+                    params: Vec::new(),
+                },
+                locals: leaf_locals,
+                blocks: leaf_blocks,
+                entry: BasicBlockId::from_raw(0),
+            },
+        ],
+    };
+
+    let mut pass = InlineSmall;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let main_function = &program.functions[0];
+    assert!(
+        main_function
+            .blocks
+            .iter()
+            .all(|(_, block)| !matches!(block.terminator, Terminator::Call { .. }))
+    );
+    assert!(
+        main_function
+            .blocks
+            .iter()
+            .flat_map(|(_, block)| block.statements.iter())
+            .any(|statement| matches!(
+                statement,
+                Statement::Assign {
+                    rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(7))),
+                    ..
+                }
+            ))
+    );
+}
+
+#[test]
 fn inline_small_rejects_recursive_candidates() {
     let mut symbols = SymbolTable::new();
     let main = symbols.alloc(function_symbol(
