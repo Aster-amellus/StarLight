@@ -912,7 +912,9 @@ RISC-V backend: target-specific peephole and ABI lowering
   Machine lowering 仍能把 compare/copy/SwitchBool 融合成 `blt`/`bge` 这类
   直接比较分支，而不是退化成 `slt + bne`。这样不影响前面的 loop analysis，
   但能让后端把热自循环降成单条条件回跳，避免 BOOM v3 上每轮
-  `cond branch + unconditional jump` 的前端开销；
+  `cond branch + unconditional jump` 的前端开销。当前实现会跳过含本地聚合
+  object 的函数，并拒绝 loop body 中的 load/store/call；crypto 类样例说明
+  大栈帧和内存 loop 先交给后续更强的 CFG/RA 验证后再放开；
 - `run_o1_passes` 在 `ReductionExpand` / `LoopUnroll` 后重跑 scalar cleanup。
   loop 复制后的 MIR 必须先清掉局部 copy 和死 temp，再进入 SSA/LIR 和
   寄存器分配；memory/loop-address pass 不在这个阶段二次运行；

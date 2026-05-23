@@ -429,7 +429,10 @@ loop block 的路径，仍然拒绝。
 latch 的 `goto header` 改成复制 header 条件计算后的 `SwitchBool`。原 header
 保留首次 zero-trip 检查，latch 负责后续迭代的 bottom-test。复制时会给 latch
 条件链创建 fresh temp，避免同一个 compare vreg 同时被 header/latch 使用，从而
-保持后端 compare-branch fusion。
+保持后端 compare-branch fusion。当前 pass 只面向纯标量热循环：含本地聚合
+object 的函数直接跳过，loop body 中出现 load/store/call 也拒绝。crypto
+performance 子集曾暴露过在大栈帧局部数组函数中旋转内存 loop 会产生错误输出，
+因此这条限制是 correctness guard，不是性能启发式。
 
 这个 pass 来自 performance FPGA `optimization_scheduling1/2`：本地 QEMU
 几乎不回退，但 BOOMv3 FPGA 会放大每轮 `latch jump + header branch` 的前端

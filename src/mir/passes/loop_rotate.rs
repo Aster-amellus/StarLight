@@ -19,6 +19,7 @@ struct LoopRotateStats {
     rejected_shape: usize,
     rejected_entry: usize,
     rejected_header_effects: usize,
+    rejected_body_effects: usize,
 }
 
 impl LoopRotateStats {
@@ -32,6 +33,12 @@ impl LoopRotateStats {
             pass_name,
             "rejected_header_effects",
             self.rejected_header_effects,
+        );
+        record_counter(
+            ctx,
+            pass_name,
+            "rejected_body_effects",
+            self.rejected_body_effects,
         );
     }
 }
@@ -67,6 +74,7 @@ impl MirPass for LoopRotate {
             stats.rejected_shape += function_stats.rejected_shape;
             stats.rejected_entry += function_stats.rejected_entry;
             stats.rejected_header_effects += function_stats.rejected_header_effects;
+            stats.rejected_body_effects += function_stats.rejected_body_effects;
         }
         stats.record_to_context(self.name(), ctx);
         if stats.rotated > 0 {
@@ -79,6 +87,13 @@ impl MirPass for LoopRotate {
 
 fn optimize_function(function: &mut MirFunction) -> Result<LoopRotateStats, CompileError> {
     let mut stats = LoopRotateStats::default();
+    if function
+        .locals
+        .iter()
+        .any(|(_, local)| local.object.is_some())
+    {
+        return Ok(stats);
+    }
     loop {
         let cfg = Cfg::new(function);
         let doms = DominatorTree::new(function, &cfg);
@@ -108,6 +123,10 @@ fn optimize_function(function: &mut MirFunction) -> Result<LoopRotateStats, Comp
                         stats.candidates += 1;
                         stats.rejected_header_effects += 1;
                     }
+                    LoopRotateReject::BodyEffects => {
+                        stats.candidates += 1;
+                        stats.rejected_body_effects += 1;
+                    }
                 },
             }
         }
@@ -124,6 +143,7 @@ enum LoopRotateReject {
     Shape,
     Entry,
     HeaderEffects,
+    BodyEffects,
 }
 
 fn try_rotate_loop(
@@ -177,6 +197,9 @@ fn try_rotate_loop(
     if !matches!(latch.terminator, Terminator::Goto(target) if target == natural_loop.header) {
         return Err(LoopRotateReject::Shape);
     }
+    if !loop_body_is_scalar_only(function, natural_loop, &loop_blocks) {
+        return Err(LoopRotateReject::BodyEffects);
+    }
 
     let Some(latch_guard) = build_latch_guard(function, &discr, &header_statements) else {
         return Err(LoopRotateReject::HeaderEffects);
@@ -193,6 +216,61 @@ fn try_rotate_loop(
         true_target,
     };
     Ok(true)
+}
+
+fn loop_body_is_scalar_only(
+    function: &MirFunction,
+    natural_loop: &NaturalLoop,
+    loop_blocks: &HashSet<BasicBlockId>,
+) -> bool {
+    for block_id in loop_blocks {
+        let Some(block) = function.blocks.get(*block_id) else {
+            return false;
+        };
+        if *block_id != natural_loop.header
+            && !block.statements.iter().all(statement_is_scalar_only)
+        {
+            return false;
+        }
+        if matches!(
+            block.terminator,
+            Terminator::Call { .. } | Terminator::Return(_) | Terminator::Unreachable
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn statement_is_scalar_only(statement: &Statement) -> bool {
+    match statement {
+        Statement::Assign { place, rvalue } => {
+            matches!(place, Place::Local(_)) && rvalue_is_scalar_only(rvalue)
+        }
+        Statement::Store { .. } | Statement::ZeroInit { .. } => false,
+    }
+}
+
+fn rvalue_is_scalar_only(rvalue: &Rvalue) -> bool {
+    match rvalue {
+        Rvalue::Use(operand) => operand_is_scalar_only(operand),
+        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => operand_is_scalar_only(arg),
+        Rvalue::Binary { lhs, rhs, .. } => {
+            operand_is_scalar_only(lhs) && operand_is_scalar_only(rhs)
+        }
+        Rvalue::AddressOf(_) | Rvalue::Load(_) => false,
+    }
+}
+
+fn operand_is_scalar_only(operand: &Operand) -> bool {
+    match operand {
+        Operand::Copy(place) | Operand::Move(place) => place_is_scalar_only(place),
+        Operand::Const(_) => true,
+    }
+}
+
+fn place_is_scalar_only(place: &Place) -> bool {
+    matches!(place, Place::Local(_))
 }
 
 struct LatchGuard {

@@ -270,6 +270,12 @@ Machine lowering 的 compare-branch fusion 要求 compare/copy 链上的 vreg �
 单 use；如果 header 和 latch 共享同一个 bool temp，循环会从 `bge + jal`
 退化成 `slt + bne`，只能减少跳转，不能减少比较链长度。
 
+当前 LoopRotate 还要求函数没有本地聚合 object，且 loop body 是纯标量
+assign/branch。这个限制来自 crypto performance 子集的反例：大栈帧局部数组
+函数中，即使只旋转一个看似纯标量的内层循环，也会改变后端寄存器/栈帧压力并
+触发错误输出。放开这类 loop 之前，需要先把 Machine verifier 覆盖到 frame
+slot lifetime、spill/reload 和 CFG 变形后的 liveness。
+
 三角循环的 early-exit bound 是另一个纯 CFG 等价变换。原形态：
 
 ```text
