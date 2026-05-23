@@ -775,7 +775,11 @@ RISC-V backend: target-specific peephole and ABI lowering
   返回 0；该 pass 的正值 guard 正是保留这个语义边界。它还识别同样 32 轮
   结构的 xor 模拟循环，但只有一侧实参能由 `RangeFacts` 证明非负时才改写：
   对未知另一侧 `y`，`y >= 0` 时使用 `x ^ y`，`y < 0` 时使用
-  `x | (0 - y)`，再用 mask 合并两条值路径；
+  `x | (0 - y)`，再用 mask 合并两条值路径。除局部 range 外，该 pass 还会
+  为 `i32` 全局表做一个保守 nonnegative fact：初值必须全非负，所有可见写入
+  必须由 range 或布尔非负数据流证明为非负，并且不能出现该全局地址被取用。
+  因此 CRC 这类先用非负递推填表、再把 `table[index]` 作为 `_xor` 实参的
+  模式可以消掉第二个 32 轮 bit-loop；若表中存在负写入或地址逃逸，则保持原 call；
 - `LoadStoreForward`：在单个 basic block 内转发完全相同 place 的安全重复 load；
 - `DeadStoreElim`：做 exact-alias DSE，只删除非 address-taken scalar local、
   global 或常量下标对象上被覆盖且中间无读的写；除单 block 外，它还允许把

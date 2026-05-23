@@ -146,6 +146,15 @@ impl RangeState {
         self.rvalue_fact(rvalue).is_nonnegative()
     }
 
+    pub fn mark_local_nonnegative(&mut self, local: LocalId) {
+        if let Some(slot) = self.locals.get_mut(local.raw() as usize) {
+            *slot = IntRangeFact::Range {
+                min: 0,
+                max: i32::MAX,
+            };
+        }
+    }
+
     pub fn transfer_statement(&mut self, statement: &Statement) {
         match statement {
             Statement::Assign { place, rvalue } => {

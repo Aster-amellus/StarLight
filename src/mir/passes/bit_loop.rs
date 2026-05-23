@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::CompileError;
-use crate::hir::{ConstValue, HirType, ScalarType};
+use crate::hir::{ConstValue, GlobalInit, HirType, ScalarType};
+use crate::mir::analysis::Cfg;
 use crate::mir::analysis::range::{RangeFacts, RangeState};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::{
     BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram, MirType,
-    Operand, Place, Rvalue, Statement, Terminator,
+    MirUnaryOp, Operand, Place, Rvalue, Statement, Terminator,
 };
 
 pub struct BitLoopCallSimplify;
@@ -64,13 +65,281 @@ fn rewrite_program(
     range_facts: &BTreeMap<u32, RangeFacts>,
 ) -> Result<RewriteStats, CompileError> {
     let mut stats = RewriteStats::default();
+    let nonnegative_globals = collect_nonnegative_globals(program, range_facts);
     for function in &mut program.functions {
         let facts = range_facts
             .get(&function.symbol.raw())
             .unwrap_or_else(|| unreachable!("range facts were built for every function"));
-        stats += rewrite_function(function, candidates, facts)?;
+        stats += rewrite_function(function, candidates, facts, &nonnegative_globals)?;
     }
     Ok(stats)
+}
+
+fn collect_nonnegative_globals(
+    program: &MirProgram,
+    range_facts: &BTreeMap<u32, RangeFacts>,
+) -> BTreeSet<u32> {
+    let mut globals = program
+        .globals
+        .iter()
+        .filter(|global| global_is_i32_storage(global) && global_init_is_nonnegative(&global.init))
+        .map(|global| global.symbol.raw())
+        .collect::<BTreeSet<_>>();
+    if globals.is_empty() {
+        return globals;
+    }
+
+    for function in &program.functions {
+        let Some(facts) = range_facts.get(&function.symbol.raw()) else {
+            globals.clear();
+            return globals;
+        };
+        let nonnegative_in_states = collect_nonnegative_local_in_states(function);
+        let block_ids = function.blocks.ids().collect::<Vec<_>>();
+        for block_id in block_ids {
+            if globals.is_empty() {
+                return globals;
+            }
+            let mut state = facts
+                .in_state(function, block_id)
+                .cloned()
+                .unwrap_or_else(|| RangeState::unknown(function.locals.len()));
+            let mut nonnegative_state = nonnegative_in_states
+                .get(block_id.raw() as usize)
+                .and_then(Clone::clone)
+                .unwrap_or_else(|| vec![false; function.locals.len()]);
+            let Some(block) = function.blocks.get(block_id) else {
+                continue;
+            };
+            for statement in &block.statements {
+                update_nonnegative_globals_for_statement(
+                    &mut globals,
+                    statement,
+                    &state,
+                    &nonnegative_state,
+                );
+                state.transfer_statement(statement);
+                transfer_statement_nonnegative_bool(statement, &mut nonnegative_state);
+            }
+        }
+    }
+
+    globals
+}
+
+fn global_is_i32_storage(global: &crate::mir::MirGlobal) -> bool {
+    if global.ty == MirType::I32 {
+        return true;
+    }
+    global
+        .object
+        .as_ref()
+        .is_some_and(|object| object.element == ScalarType::I32)
+}
+
+fn global_init_is_nonnegative(init: &GlobalInit) -> bool {
+    match init {
+        GlobalInit::Zero => true,
+        GlobalInit::ConstWords(words) => words.iter().all(|word| (*word as i32) >= 0),
+    }
+}
+
+fn update_nonnegative_globals_for_statement(
+    globals: &mut BTreeSet<u32>,
+    statement: &Statement,
+    state: &RangeState,
+    nonnegative_state: &[bool],
+) {
+    match statement {
+        Statement::Assign { place, rvalue } => {
+            remove_addressed_globals(globals, rvalue);
+            if let Some(symbol) = place_root_global(place) {
+                let raw = symbol.raw();
+                if globals.contains(&raw)
+                    && !rvalue_is_nonnegative_for_global(rvalue, state, nonnegative_state)
+                {
+                    globals.remove(&raw);
+                }
+            }
+        }
+        Statement::Store { .. } => {}
+        Statement::ZeroInit { place, element, .. } => {
+            if *element != ScalarType::I32 {
+                if let Some(symbol) = place_root_global(place) {
+                    globals.remove(&symbol.raw());
+                }
+            }
+        }
+    }
+}
+
+fn rvalue_is_nonnegative_for_global(
+    rvalue: &Rvalue,
+    state: &RangeState,
+    nonnegative_state: &[bool],
+) -> bool {
+    state.rvalue_is_nonnegative(rvalue) || rvalue_is_nonnegative_bool(rvalue, nonnegative_state)
+}
+
+fn remove_addressed_globals(globals: &mut BTreeSet<u32>, rvalue: &Rvalue) {
+    let Rvalue::AddressOf(place) = rvalue else {
+        return;
+    };
+    if let Some(symbol) = place_root_global(place) {
+        globals.remove(&symbol.raw());
+    }
+}
+
+fn collect_nonnegative_local_in_states(function: &MirFunction) -> Vec<Option<Vec<bool>>> {
+    let mut in_states = vec![None; function.blocks.len()];
+    let entry_index = function.entry.raw() as usize;
+    if entry_index >= in_states.len() {
+        return in_states;
+    }
+
+    let cfg = Cfg::new(function);
+    in_states[entry_index] = Some(vec![false; function.locals.len()]);
+    let mut worklist = vec![function.entry];
+    while let Some(block_id) = worklist.pop() {
+        let Some(mut state) = in_states
+            .get(block_id.raw() as usize)
+            .and_then(Clone::clone)
+        else {
+            continue;
+        };
+        let Some(block) = function.blocks.get(block_id) else {
+            continue;
+        };
+        for statement in &block.statements {
+            transfer_statement_nonnegative_bool(statement, &mut state);
+        }
+        transfer_terminator_nonnegative_bool(&block.terminator, &mut state);
+        for successor in cfg.successors(block_id) {
+            let successor_index = successor.raw() as usize;
+            if successor_index >= in_states.len() {
+                continue;
+            }
+            if merge_nonnegative_bool(&mut in_states[successor_index], &state) {
+                worklist.push(*successor);
+            }
+        }
+    }
+
+    in_states
+}
+
+fn merge_nonnegative_bool(slot: &mut Option<Vec<bool>>, incoming: &[bool]) -> bool {
+    let Some(current) = slot else {
+        *slot = Some(incoming.to_vec());
+        return true;
+    };
+
+    let mut changed = false;
+    for (current, incoming) in current.iter_mut().zip(incoming.iter().copied()) {
+        let next = *current && incoming;
+        if next != *current {
+            *current = next;
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn transfer_statement_nonnegative_bool(statement: &Statement, state: &mut [bool]) {
+    match statement {
+        Statement::Assign { place, rvalue } => {
+            let value = rvalue_is_nonnegative_bool(rvalue, state);
+            update_place_nonnegative_bool(place, value, state);
+        }
+        Statement::Store { .. } => {}
+        Statement::ZeroInit { place, .. } => update_place_nonnegative_bool(place, true, state),
+    }
+}
+
+fn transfer_terminator_nonnegative_bool(terminator: &Terminator, state: &mut [bool]) {
+    if let Terminator::Call {
+        destination: Some(destination),
+        ..
+    } = terminator
+    {
+        update_place_nonnegative_bool(destination, false, state);
+    }
+}
+
+fn update_place_nonnegative_bool(place: &Place, value: bool, state: &mut [bool]) {
+    let Place::Local(local) = place else {
+        return;
+    };
+    if let Some(slot) = state.get_mut(local.raw() as usize) {
+        *slot = value;
+    }
+}
+
+fn rvalue_is_nonnegative_bool(rvalue: &Rvalue, state: &[bool]) -> bool {
+    match rvalue {
+        Rvalue::Use(operand) => operand_is_nonnegative_bool(operand, state),
+        Rvalue::Unary { op, arg, ty } => match op {
+            MirUnaryOp::Pos => *ty == ScalarType::I32 && operand_is_nonnegative_bool(arg, state),
+            MirUnaryOp::Not => true,
+            MirUnaryOp::Neg => false,
+        },
+        Rvalue::Binary { op, lhs, rhs, ty } => {
+            *ty == ScalarType::I32 && binary_is_nonnegative_bool(*op, lhs, rhs, state)
+        }
+        Rvalue::Cast { arg, from, to } => {
+            *from == ScalarType::I32
+                && *to == ScalarType::I32
+                && operand_is_nonnegative_bool(arg, state)
+        }
+        Rvalue::AddressOf(_) | Rvalue::Load(_) => false,
+    }
+}
+
+fn binary_is_nonnegative_bool(
+    op: MirBinaryOp,
+    lhs: &Operand,
+    rhs: &Operand,
+    state: &[bool],
+) -> bool {
+    match op {
+        MirBinaryOp::Or
+        | MirBinaryOp::And
+        | MirBinaryOp::Eq
+        | MirBinaryOp::Ne
+        | MirBinaryOp::Lt
+        | MirBinaryOp::Le
+        | MirBinaryOp::Gt
+        | MirBinaryOp::Ge => true,
+        MirBinaryOp::Add | MirBinaryOp::Mul => {
+            operand_is_nonnegative_bool(lhs, state) && operand_is_nonnegative_bool(rhs, state)
+        }
+        MirBinaryOp::Div | MirBinaryOp::Rem => {
+            operand_is_nonnegative_bool(lhs, state)
+                && operand_const_i32(rhs).is_some_and(|value| value > 0)
+        }
+        MirBinaryOp::BitAnd => {
+            operand_const_i32(lhs).is_some_and(|value| value >= 0)
+                || operand_const_i32(rhs).is_some_and(|value| value >= 0)
+                || (operand_is_nonnegative_bool(lhs, state)
+                    && operand_is_nonnegative_bool(rhs, state))
+        }
+        MirBinaryOp::BitOr | MirBinaryOp::BitXor => {
+            operand_is_nonnegative_bool(lhs, state) && operand_is_nonnegative_bool(rhs, state)
+        }
+        MirBinaryOp::Shr => operand_is_nonnegative_bool(lhs, state),
+        MirBinaryOp::Sub | MirBinaryOp::Shl => false,
+    }
+}
+
+fn operand_is_nonnegative_bool(operand: &Operand, state: &[bool]) -> bool {
+    match operand {
+        Operand::Const(ConstValue::I32(value)) => *value >= 0,
+        Operand::Const(ConstValue::F32(_)) => false,
+        Operand::Copy(place) | Operand::Move(place) => match place.as_ref() {
+            Place::Local(local) => state.get(local.raw() as usize).copied().unwrap_or(false),
+            Place::Global(_) | Place::Deref(_) | Place::Index { .. } => false,
+        },
+    }
 }
 
 fn collect_bit_loop_candidates(program: &MirProgram) -> BTreeMap<u32, BitLoopKind> {
@@ -632,11 +901,13 @@ fn rewrite_function(
     function: &mut MirFunction,
     candidates: &BTreeMap<u32, BitLoopKind>,
     range_facts: &RangeFacts,
+    nonnegative_globals: &BTreeSet<u32>,
 ) -> Result<RewriteStats, CompileError> {
     let mut stats = RewriteStats::default();
     let block_ids = function.blocks.ids().collect::<Vec<_>>();
     for block_id in block_ids {
-        let range_state = block_exit_range_state(function, range_facts, block_id);
+        let range_state =
+            block_exit_range_state(function, range_facts, block_id, nonnegative_globals);
         let terminator = function
             .blocks
             .get(block_id)
@@ -678,7 +949,8 @@ fn rewrite_function(
                 stats.low_mask_and_calls += 1;
             }
             BitLoopKind::Xor => {
-                let Some((nonnegative, other)) = nonnegative_xor_call_args(&args, &range_state)
+                let Some((nonnegative, other)) =
+                    nonnegative_xor_call_args(&args, &range_state, nonnegative_globals)
                 else {
                     continue;
                 };
@@ -694,6 +966,7 @@ fn block_exit_range_state(
     function: &MirFunction,
     range_facts: &RangeFacts,
     block_id: BasicBlockId,
+    nonnegative_globals: &BTreeSet<u32>,
 ) -> RangeState {
     let mut state = range_facts
         .in_state(function, block_id)
@@ -702,9 +975,28 @@ fn block_exit_range_state(
     if let Some(block) = function.blocks.get(block_id) {
         for statement in &block.statements {
             state.transfer_statement(statement);
+            apply_nonnegative_global_load(statement, &mut state, nonnegative_globals);
         }
     }
     state
+}
+
+fn apply_nonnegative_global_load(
+    statement: &Statement,
+    state: &mut RangeState,
+    nonnegative_globals: &BTreeSet<u32>,
+) {
+    let Statement::Assign {
+        place: Place::Local(dst),
+        rvalue,
+    } = statement
+    else {
+        return;
+    };
+    if rvalue_global_load(rvalue).is_some_and(|symbol| nonnegative_globals.contains(&symbol.raw()))
+    {
+        state.mark_local_nonnegative(*dst);
+    }
 }
 
 fn low_mask_call_args(args: &[Operand]) -> Option<(Operand, i32)> {
@@ -726,15 +1018,44 @@ fn is_positive_low_mask(value: i32) -> bool {
 fn nonnegative_xor_call_args(
     args: &[Operand],
     range_state: &RangeState,
+    nonnegative_globals: &BTreeSet<u32>,
 ) -> Option<(Operand, Operand)> {
     let lhs = args.first()?;
     let rhs = args.get(1)?;
-    if range_state.operand_is_nonnegative(lhs) {
+    if operand_is_nonnegative(lhs, range_state, nonnegative_globals) {
         Some((lhs.clone(), rhs.clone()))
-    } else if range_state.operand_is_nonnegative(rhs) {
+    } else if operand_is_nonnegative(rhs, range_state, nonnegative_globals) {
         Some((rhs.clone(), lhs.clone()))
     } else {
         None
+    }
+}
+
+fn operand_is_nonnegative(
+    operand: &Operand,
+    range_state: &RangeState,
+    nonnegative_globals: &BTreeSet<u32>,
+) -> bool {
+    range_state.operand_is_nonnegative(operand)
+        || operand_global_load(operand)
+            .is_some_and(|symbol| nonnegative_globals.contains(&symbol.raw()))
+}
+
+fn operand_global_load(operand: &Operand) -> Option<crate::hir::SymbolId> {
+    match operand {
+        Operand::Copy(place) | Operand::Move(place) => place_root_global(place),
+        Operand::Const(_) => None,
+    }
+}
+
+fn rvalue_global_load(rvalue: &Rvalue) -> Option<crate::hir::SymbolId> {
+    match rvalue {
+        Rvalue::Use(operand) => operand_global_load(operand),
+        Rvalue::Load(place) => place_root_global(place),
+        Rvalue::Unary { .. }
+        | Rvalue::Binary { .. }
+        | Rvalue::Cast { .. }
+        | Rvalue::AddressOf(_) => None,
     }
 }
 
@@ -913,6 +1234,14 @@ fn copy_local(local: LocalId) -> Operand {
 
 fn const_i32(value: i32) -> Operand {
     Operand::Const(ConstValue::I32(value))
+}
+
+fn place_root_global(place: &Place) -> Option<crate::hir::SymbolId> {
+    match place {
+        Place::Global(symbol) => Some(*symbol),
+        Place::Index { base, .. } => place_root_global(base),
+        Place::Local(_) | Place::Deref(_) => None,
+    }
 }
 
 fn operand_local(operand: &Operand) -> Option<LocalId> {

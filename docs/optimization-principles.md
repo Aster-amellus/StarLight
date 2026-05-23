@@ -146,6 +146,12 @@ StarLight 当前把 local/global/deref-local/const-index/unknown 归一成 `Memo
   `e[p1 := a1, ..., pn := an]`。拒绝 load/store/call/聚合 object 的原因是这些
   节点会把等价性从项代换扩展到内存状态和求值顺序，必须交给 alias/effect
   分析证明。
+- 全局表的 nonnegative fact 是 must-analysis：一个 `i32` global 只有在
+  `init >= 0`、每个 direct write 的 RHS 都可证明 `>= 0`、且没有
+  `addr_of global` 时才进入集合。RHS 证明同时使用区间 range 和一个有限高度
+  布尔非负数据流，布尔格是 `{false < true}`，join 是逻辑与；这能保留
+  `i = 0; while (...) { table[i] = C + i; i = i + 1; }` 中 `i` 的非负性，
+  但不会假设数组下标一定合法，也不会跨 pointer escape 猜别名。
 
 离散数学视角：
 
