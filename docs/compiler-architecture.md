@@ -963,10 +963,12 @@ RISC-V backend: target-specific peephole and ABI lowering
   stride 使用 shift；power-of-two signed div/rem 的大 mask 使用合法
   `li + and`，避免非法 `andi`；`x % 2` 使用
   `(x & 1, sign, xor/sub)` 的 branchless signed remainder lowering，避免先
-  materialize quotient 再 shift back；store-through-address 使用 scratch register
-  保存待写整数值，避免每次写内存都 push/pop 栈顶；simple i32 binary
-  operands 直接按 `lhs -> t0`、`rhs -> t1` 发 named-register 指令，避免
-  旧 two-address 路径中固定的 `mv t1, t0`；常量下标的
+  materialize quotient 再 shift back；`x / 3` 使用 64 位乘法高半部和符号
+  修正替代 `divw`，且中间乘积 vreg 按 64 位 scratch 处理，避免 spill 丢失
+  高位；store-through-address 使用 scratch register 保存待写整数值，避免每次
+  写内存都 push/pop 栈顶；simple i32 binary operands 直接按 `lhs -> t0`、
+  `rhs -> t1` 发 named-register 指令，避免旧 two-address 路径中固定的
+  `mv t1, t0`；常量下标的
   `Index(Deref(simple_ptr), const, stride)` load/store 在 offset 落入
   imm12 时直接使用 `imm(base)`，不再先生成元素地址再访问 `0(addr)`；常量
   RHS binary 的特化路径会先判断该 opcode/constant 是否能直接 lowering，再

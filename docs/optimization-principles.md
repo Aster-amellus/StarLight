@@ -603,6 +603,19 @@ rem  = (low ^ sign) - sign
 偶数结果是 `0`。这只替代除数为 2 的 signed remainder，不把一般
 `% 2^k` 或 rotate-like 源码当成无符号 rotate。
 
+后端对 `x / 3` 也有一个精确 lowering：
+
+```text
+high = (i64(x) * 0x55555556) >> 32
+sign = x >> 31
+q    = high - sign
+```
+
+`0x55555556 = ceil(2^32 / 3)`。`high` 给出有符号乘法缩放后的近似商，
+`sign` 修正负数路径，使结果保持 C/SysY signed division 的向 0 截断语义。
+乘积必须作为 64 位 Machine scratch 保存，不能按 i32 spill，否则会丢失
+右移 32 位所需的高半部分。
+
 `ReductionExpand` 的数学依据是 i32 加法在模 `2^32` 下结合：
 
 ```text

@@ -861,6 +861,9 @@ impl<'a> LowerContext<'a> {
                 let lowered = self.lower_i32_mul_const(lhs, dst, value);
                 debug_assert!(lowered);
             }
+            MirBinaryOp::Div if value == 3 => {
+                self.lower_i32_div_three(lhs, dst);
+            }
             MirBinaryOp::Div => {
                 self.lower_i32_div_pow2(lhs, dst, value);
             }
@@ -956,6 +959,41 @@ impl<'a> LowerContext<'a> {
             return true;
         }
         false
+    }
+
+    fn lower_i32_div_three(&mut self, lhs: MachineReg, dst: MachineVRegId) {
+        let magic = self.const_reg(ConstValue::I32(0x5555_5556), MirType::I32);
+        let product = self.temp(RegClass::Int, None, "div3_product");
+        let high = self.temp(RegClass::Int, Some(MirType::I32), "div3_high");
+        let sign = self.temp(RegClass::Int, Some(MirType::I32), "div3_sign");
+        self.inst(
+            MachineOpcode::Rv(RvOpcode::Mul),
+            vec![reg(MachineReg::virt(product)), reg(lhs), reg(magic)],
+        );
+        self.inst(
+            MachineOpcode::Rv(RvOpcode::Srai),
+            vec![
+                reg(MachineReg::virt(high)),
+                reg(MachineReg::virt(product)),
+                MachineOperand::imm(32),
+            ],
+        );
+        self.inst(
+            MachineOpcode::Rv(RvOpcode::Sraiw),
+            vec![
+                reg(MachineReg::virt(sign)),
+                reg(lhs),
+                MachineOperand::imm(31),
+            ],
+        );
+        self.inst(
+            MachineOpcode::Rv(RvOpcode::Subw),
+            vec![
+                reg(MachineReg::virt(dst)),
+                reg(MachineReg::virt(high)),
+                reg(MachineReg::virt(sign)),
+            ],
+        );
     }
 
     fn lower_shift_add(&mut self, value: MachineReg, shifts: &[u32]) -> MachineReg {
@@ -2006,7 +2044,8 @@ fn i32_const_rhs_binary_is_lowerable(op: MirBinaryOp, value: i32) -> bool {
         MirBinaryOp::BitAnd | MirBinaryOp::BitOr | MirBinaryOp::BitXor => true,
         MirBinaryOp::Shl | MirBinaryOp::Shr => (0..32).contains(&value),
         MirBinaryOp::Mul => can_lower_i32_mul_const(value),
-        MirBinaryOp::Div | MirBinaryOp::Rem => is_positive_power_of_two_i32(value),
+        MirBinaryOp::Div => value == 3 || is_positive_power_of_two_i32(value),
+        MirBinaryOp::Rem => is_positive_power_of_two_i32(value),
         MirBinaryOp::Or
         | MirBinaryOp::And
         | MirBinaryOp::Eq
@@ -2168,5 +2207,71 @@ int main() {
             .count();
 
         assert_eq!(load_count, 1);
+    }
+
+    #[test]
+    fn signed_div_three_magic_matches_truncating_i32_div() {
+        let samples = [
+            i32::MIN,
+            i32::MIN + 1,
+            -1_000_000_001,
+            -100_000,
+            -1_000,
+            -10,
+            -4,
+            -3,
+            -2,
+            -1,
+            0,
+            1,
+            2,
+            3,
+            4,
+            10,
+            1_000,
+            100_000,
+            1_000_000_001,
+            i32::MAX - 1,
+            i32::MAX,
+        ];
+        for value in samples {
+            let product = i64::from(value) * 0x5555_5556_i64;
+            let high = product >> 32;
+            let sign = i64::from(value >> 31);
+            assert_eq!((high - sign) as i32, value / 3, "value {value}");
+        }
+    }
+
+    #[test]
+    fn const_rhs_div_three_uses_magic_multiply() {
+        let source = r#"
+int f(int x) {
+    return x / 3;
+}
+"#;
+        let program = build_lir(source, CompileOptions { optimize: true }).expect("lir");
+        let function = program
+            .functions
+            .iter()
+            .find(|function| {
+                program
+                    .symbols
+                    .get(function.symbol)
+                    .map(|symbol| symbol.name == "f")
+                    .unwrap_or(false)
+            })
+            .expect("function f");
+        let machine =
+            lower_lir_function_to_machine(&program.symbols, function).expect("machine lowering");
+        let opcodes = machine
+            .blocks
+            .iter()
+            .flat_map(|(_, block)| block.insts.iter().map(|inst| inst.opcode))
+            .collect::<Vec<_>>();
+
+        assert!(!opcodes.contains(&MachineOpcode::Rv(RvOpcode::Divw)));
+        assert!(opcodes.contains(&MachineOpcode::Rv(RvOpcode::Mul)));
+        assert!(opcodes.contains(&MachineOpcode::Rv(RvOpcode::Srai)));
+        assert!(opcodes.contains(&MachineOpcode::Rv(RvOpcode::Subw)));
     }
 }
