@@ -23,6 +23,7 @@ struct LoopUnrollStats {
     rejected_shape: usize,
     rejected_size: usize,
     rejected_memory: usize,
+    rejected_scalar_recurrence: usize,
     rejected_call: usize,
     rejected_rewrite: usize,
 }
@@ -34,6 +35,7 @@ enum LoopUnrollReject {
     UnsupportedShape,
     Size,
     Memory,
+    ScalarRecurrence,
     Call,
     Rewrite,
 }
@@ -46,6 +48,7 @@ impl LoopUnrollStats {
             LoopUnrollReject::UnsupportedShape => self.rejected_shape += 1,
             LoopUnrollReject::Size => self.rejected_size += 1,
             LoopUnrollReject::Memory => self.rejected_memory += 1,
+            LoopUnrollReject::ScalarRecurrence => self.rejected_scalar_recurrence += 1,
             LoopUnrollReject::Call => self.rejected_call += 1,
             LoopUnrollReject::Rewrite => self.rejected_rewrite += 1,
         }
@@ -69,6 +72,12 @@ impl LoopUnrollStats {
         record_counter(ctx, pass_name, "rejected_shape", self.rejected_shape);
         record_counter(ctx, pass_name, "rejected_size", self.rejected_size);
         record_counter(ctx, pass_name, "rejected_memory", self.rejected_memory);
+        record_counter(
+            ctx,
+            pass_name,
+            "rejected_scalar_recurrence",
+            self.rejected_scalar_recurrence,
+        );
         record_counter(ctx, pass_name, "rejected_call", self.rejected_call);
         record_counter(ctx, pass_name, "rejected_rewrite", self.rejected_rewrite);
     }
@@ -107,6 +116,7 @@ impl MirPass for LoopUnroll {
             stats.rejected_shape += function_stats.rejected_shape;
             stats.rejected_size += function_stats.rejected_size;
             stats.rejected_memory += function_stats.rejected_memory;
+            stats.rejected_scalar_recurrence += function_stats.rejected_scalar_recurrence;
             stats.rejected_call += function_stats.rejected_call;
             stats.rejected_rewrite += function_stats.rejected_rewrite;
         }
@@ -160,6 +170,13 @@ fn try_unroll_loop(
 
     if loop_touches_memory(function, &loop_blocks) {
         return Err(LoopUnrollReject::Memory);
+    }
+    if matches!(
+        &loop_shape,
+        LoopShape::HeaderTest(info)
+            if is_simple_scalar_recurrence_body(function, info.body_target, induction.local)
+    ) {
+        return Err(LoopUnrollReject::ScalarRecurrence);
     }
 
     for block_id in &natural_loop.blocks {
@@ -718,6 +735,52 @@ fn loop_touches_memory(function: &MirFunction, loop_blocks: &HashSet<BasicBlockI
         }
     }
     false
+}
+
+fn is_simple_scalar_recurrence_body(
+    function: &MirFunction,
+    body: BasicBlockId,
+    induction: LocalId,
+) -> bool {
+    let Some(block) = function.blocks.get(body) else {
+        return false;
+    };
+    let mut state_defs = 0usize;
+    for statement in &block.statements {
+        match statement {
+            Statement::Assign {
+                place: Place::Local(dst),
+                rvalue,
+            } if simple_scalar_recurrence_rvalue(rvalue) => {
+                if *dst != induction {
+                    state_defs += 1;
+                }
+            }
+            _ => return false,
+        }
+    }
+
+    !block.statements.is_empty() && state_defs >= 2
+}
+
+fn simple_scalar_recurrence_rvalue(rvalue: &Rvalue) -> bool {
+    match rvalue {
+        Rvalue::Use(operand) => recurrence_operand(operand),
+        Rvalue::Binary {
+            op: MirBinaryOp::Add | MirBinaryOp::Sub,
+            lhs,
+            rhs,
+            ty: ScalarType::I32,
+        } => recurrence_operand(lhs) && recurrence_operand(rhs),
+        _ => false,
+    }
+}
+
+fn recurrence_operand(operand: &Operand) -> bool {
+    matches!(
+        operand,
+        Operand::Const(ConstValue::I32(_)) | Operand::Copy(_) | Operand::Move(_)
+    )
 }
 
 fn statement_touches_memory(statement: &Statement) -> bool {

@@ -895,10 +895,13 @@ RISC-V backend: target-specific peephole and ABI lowering
   混合加减和 accumulator 参与地址计算的循环都跳过；
 - `LoopUnroll`：只作为纯 scalar loop 的小型通用展开。它能识别
   bottom-tested 与 header-tested while，但只要 loop 读写 memory 就拒绝；
+  对只包含 `i32` add/sub/copy 的 header-tested 标量递推也会拒绝，因为这种
+  循环没有 memory latency 或长延迟 ALU 可隐藏，展开后增加的 pair/remainder
+  控制流在 BOOM v3 上容易盖过收益；
   memory loop 必须由 loop-address、LICM、load materialization 或后续
   memory-aware unroll 成本模型处理；`--print-pass-stats` 会输出候选数、
   成功展开数和主要拒绝原因，例如 `rejected_memory`、`rejected_size`、
-  `rejected_no_induction`；
+  `rejected_scalar_recurrence`、`rejected_no_induction`；
 - `run_o1_passes` 在 `ReductionExpand` / `LoopUnroll` 后重跑 scalar cleanup。
   loop 复制后的 MIR 必须先清掉局部 copy 和死 temp，再进入 SSA/LIR 和
   寄存器分配；memory/loop-address pass 不在这个阶段二次运行；

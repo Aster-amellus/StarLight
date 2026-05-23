@@ -2730,7 +2730,7 @@ fn loop_unroll_accepts_header_tested_while_loop() {
         statements: vec![
             Statement::Assign {
                 place: Place::Local(doubled),
-                rvalue: binary_i32(MirBinaryOp::Add, copy_local(i), copy_local(i)),
+                rvalue: binary_i32(MirBinaryOp::Shl, copy_local(i), const_i32(1)),
             },
             Statement::Assign {
                 place: Place::Local(next),
@@ -2757,6 +2757,11 @@ fn loop_unroll_accepts_header_tested_while_loop() {
     assert_eq!(ctx.stats.counter("loop-unroll", "candidates"), 1);
     assert_eq!(ctx.stats.counter("loop-unroll", "unrolled"), 1);
     assert_eq!(ctx.stats.counter("loop-unroll", "rejected_memory"), 0);
+    assert_eq!(
+        ctx.stats
+            .counter("loop-unroll", "rejected_scalar_recurrence"),
+        0
+    );
 
     let function = &program.functions[0];
     assert_eq!(
@@ -2817,6 +2822,84 @@ fn loop_unroll_accepts_header_tested_while_loop() {
         Terminator::Goto(BasicBlockId::from_raw(3))
     );
     assert_eq!(function.locals.len(), 9);
+}
+
+#[test]
+fn loop_unroll_rejects_simple_scalar_recurrence() {
+    let mut locals = Arena::new();
+    let i = push_i32_local(&mut locals, "i");
+    let a = push_i32_local(&mut locals, "a");
+    let b = push_i32_local(&mut locals, "b");
+    let cmp = push_temp_i32_local(&mut locals, "cmp");
+    let next_a = push_temp_i32_local(&mut locals, "next_a");
+    let next_b = push_temp_i32_local(&mut locals, "next_b");
+    let next_i = push_temp_i32_local(&mut locals, "next_i");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(i, 0), assign_i32(a, 1), assign_i32(b, 2)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(cmp),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(i), const_i32(8)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(cmp),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(next_a),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(a), copy_local(b)),
+            },
+            Statement::Assign {
+                place: Place::Local(a),
+                rvalue: Rvalue::Use(copy_local(next_a)),
+            },
+            Statement::Assign {
+                place: Place::Local(next_b),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(b), copy_local(a)),
+            },
+            Statement::Assign {
+                place: Place::Local(b),
+                rvalue: Rvalue::Use(copy_local(next_b)),
+            },
+            Statement::Assign {
+                place: Place::Local(next_i),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(i), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(i),
+                rvalue: Rvalue::Use(copy_local(next_i)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(a))),
+    });
+    let mut program = program_with_main(locals, blocks);
+
+    let mut pass = LoopUnroll;
+    let mut ctx = MirPassContext::new(MirPassDebugOptions::default());
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(ctx.stats.counter("loop-unroll", "candidates"), 1);
+    assert_eq!(ctx.stats.counter("loop-unroll", "unrolled"), 0);
+    assert_eq!(
+        ctx.stats
+            .counter("loop-unroll", "rejected_scalar_recurrence"),
+        1
+    );
+    assert_eq!(program.functions[0].blocks.len(), 4);
 }
 
 #[test]

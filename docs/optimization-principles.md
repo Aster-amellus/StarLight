@@ -783,7 +783,8 @@ StarLight 已有 assembly cleanup 处理一部分 fallthrough jump 和 branch-ov
 统计和 benchmark 纪律：
 
 - loop/unroll pass 必须暴露候选数、成功数和主要拒绝原因。`LoopUnroll` 当前记录
-  `candidates`、`unrolled`、`rejected_memory`、`rejected_size` 等 counter，用来
+  `candidates`、`unrolled`、`rejected_memory`、`rejected_size`、
+  `rejected_scalar_recurrence` 等 counter，用来
   区分 pass 没命中、被 memory cost 保守拒绝，还是 rewrite 本身失败。
 - counter 只是诊断信号，不是收益证明。只有汇编有实际变化且 functional gate
   全绿后，才能进入 RISC-V1/2 分数 A/B。

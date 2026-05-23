@@ -205,6 +205,12 @@ body statement 数判断收益。和 origin/main 热点汇编相比，展开 mem
 BOOM v3 的 LSU 单发会让这些额外访存覆盖掉控制流收益。因此当前
 `LoopUnroll` 对任何触碰 memory 的循环保守拒绝，只承担纯 scalar loop 的
 小型展开。memory loop 后续必须使用专门的 memory-aware unroll 成本模型。
+在 performance `optimization_scheduling*` 的 FPGA 结果中，纯 add/copy 标量
+递推展开会把简单 header test 变成 pair condition 加 remainder path；本地
+SysY 计时只有几十微秒、噪声较大，但汇编会多出 `slt`/`and`/额外分支。当前
+cost model 因此额外拒绝只含 `i32` add/sub/copy 的 header-tested 标量递推，
+用 `rejected_scalar_recurrence` counter 标识；含 shift/bit/mul 等非平凡标量
+work 的小循环仍可展开，例如 crypto 中的 rotate-like loop。
 
 `run_o1_passes` 也在 `ReductionExpand`/`LoopUnroll` 后重新执行 scalar cleanup：
 `SimplifyCfg`、`InstSimplify`、`CopyProp`、`CseLocal` 和 `DeadTempElim`。loop
