@@ -1,3 +1,4 @@
+pub mod bit_loop;
 pub mod bit_pack;
 pub mod bool_branch;
 pub mod bool_canonical;

@@ -105,7 +105,7 @@ compiler testcase.sy --emit-lir -o testcase.lir
 cargo test --locked --offline
 STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh functional Test_Cases/functional temp_result/docker-functional-impl
 STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh functional Test_Cases/h_functional temp_result/docker-hfunctional-impl
-STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-vs-gcc/riscv-1
+STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh bench Test_Cases/performance temp_result/docker-bench-vs-gcc/perf
 ```
 
 2026-05-16 本地记录的状态：
@@ -377,6 +377,25 @@ caller 已经较大而拒绝最后几处 `_and`，导致热循环里仍有用户
 保存恢复和 stack traffic。tiny leaf 规则等价于把
 `call f(x) where f(p)=expr(p)` 替换成同一参数绑定下的 `expr(x)`；由于它拒绝
 内存、call 和聚合 object，不引入新的 alias 或副作用顺序假设。
+
+## 2026-05-23 低位 mask bit-loop call 简化
+
+`BitLoopCallSimplify` 现在位于 `DigitExtract` 之后、第一轮 `InlineSmall`
+之前。它不是按 `_and` 函数名特化，而是识别一个具体的 MIR 结构：两个
+`i32` 参数、32 轮循环、每轮取两侧 `% 2`、用 `/ 2` 前进、当两个低位都等于
+1 时执行 `result = result + power`，并在 latch 中 `power *= 2`、
+`len -= 1`。
+
+重写只发生在 call 的一侧是正的低位连续 mask `2^k - 1` 时：
+
+```text
+loop_and(x, mask) = (x & mask) & -(x > 0)
+```
+
+证明边界是 SysY/C 风格有符号 `%` 和 `/`：如果 `x > 0`，循环逐位累加低
+`k` 位，等价于 `x & mask`；如果 `x <= 0`，`x % 2` 只会是 `0` 或 `-1`，
+永远不会等于 `1`，所以原循环结果是 `0`。因此重写必须保留 `x > 0`
+guard，不能把任意 bit-loop helper 直接替换成硬件 `and`。
 
 ## 2026-05-18 indexed load/store immediate lowering
 

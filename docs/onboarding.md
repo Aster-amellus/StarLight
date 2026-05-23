@@ -65,7 +65,7 @@ STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh functional Test_Cases/h_function
 
 ```sh
 BENCH_CASES="crypto-1 if-combine3 matmul2 sort_search" \
-  STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-hot
+  STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh bench Test_Cases/performance temp_result/docker-bench-hot
 ```
 
 ## 第 1 天下午：按层读代码
@@ -195,7 +195,7 @@ cargo test
 
 ```sh
 BENCH_CASES="crypto-1 if-combine3 matmul2 sort_search h-2-01" \
-  STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-regression
+  STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh bench Test_Cases/performance temp_result/docker-bench-regression
 ```
 
 如果是纯重构，应该证明行为不变：同一批样例的 HIR/MIR/SSA/LIR 或最终汇编没有实质差异。

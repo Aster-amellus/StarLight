@@ -802,6 +802,11 @@ BENCH_CASES="if-combine1 if-combine2 if-combine3" \
   符号和两处 `call _or` 消失。
 - 先内联小型纯 bit helper：`_and`、`_xor`、`_or`、`_not`、小 `rotl*`
   包装函数。必须保持预算，禁止递归和大数组函数误内联。
+- 已完成 `BitLoopCallSimplify`：当结构化 bit-and 模拟循环的一侧实参是
+  正的低位连续 mask `2^k - 1` 时，把 call 改为
+  `(x & mask) & -(x > 0)`。这专门覆盖 performance `crc*` 中
+  `_and(crc, 255)` 的 32 轮 helper call；保留 `x > 0` guard 是为了维护
+  SysY 有符号 `%`/`/` 对负数的原始结果，不能放宽成通用 `_and(a,b)`。
 - rotate idiom 只能在语义已证明时启用。`x * 2^k + x % 2^k` 不是无条件
   32-bit rotate-left，因为 SysY 整数是有符号语义，`%` 和溢出都需要证明。
 - 在 MIR/SSA 中补 non-negative 或 bit-width facts 后，再考虑把 rotate
@@ -812,7 +817,7 @@ BENCH_CASES="if-combine1 if-combine2 if-combine3" \
 ```sh
 scripts/docker-hotspot-suite.sh arith temp_result/docker-hotspots-arith
 BENCH_CASES="crypto-1 crypto-2 crypto-3" \
-  STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-crypto
+  STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh bench Test_Cases/performance temp_result/docker-bench-crypto
 ```
 
 验收：`call`、`div/rem`、`mv` 指令数下降；输出仍与 oracle 一致。

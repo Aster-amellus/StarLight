@@ -243,7 +243,7 @@ GeeCeeCee 的强项是“analysis 丰富 + pass 循环执行”。它能更容�
 
 - `if-combine3`：range/constraint reduction、SCCP、branch/block inline、block resort 可以把长条件梯子压扁。
 - `matmul/mm/transpose`：SCEV、trip count、LSR、loop GEP combine 能系统性消掉重复地址计算。
-- `crypto-*`：partial eval、constexpr function eval、function memoization、range folding 能更早看穿 helper 函数。
+- `crypto-*` / `crc*`：partial eval、constexpr function eval、function memoization、range folding 能更早看穿 helper 函数和低位 mask bit-loop。
 - `h-*`：tail recursion、inlining、loop canonicalization、trip count 共同减少 call/branch。
 
 StarLight 不应直接照搬“五轮 opt engine”，因为当前 pass invalidation 规则还没有系统化。更合理的路线是：
@@ -274,7 +274,7 @@ StarLight 应该从 GCC 学到的是方向，不是接口：
 | --- | --- | --- | --- |
 | 长分支梯子 | bool/cfg cleanup 偏局部 | range、post-condition、block resort | 做 range-aware branch fold 和 CFG branch shaping |
 | 地址计算 | loop_address 有初版 | SCEV、LSR、GEP combine | 建简单 affine IV 模型 |
-| Crypto helper | generic inline/peephole | partial eval、idiom recognition | 识别 `_and/_or/_xor/_not/rotl` 小函数 |
+| Crypto/CRC helper | generic inline/peephole、低位 mask bit-loop | partial eval、idiom recognition | 继续识别 `_xor/_not/rotl` 和非 mask 的安全 bit idiom |
 | Spill/copy | GreedyRA 可用但成本弱 | 图染色、频率、phi coalesce | loop-depth spill cost、copy preference |
 | Memory | AliasFacts 保守 | pointer graph、MemorySSA-like facts | escape/noalias、must/may kill 更细 |
 | Scheduling | 基本 cleanup | pre-RA scheduling、block reorder | load-use schedule 和 branch layout |

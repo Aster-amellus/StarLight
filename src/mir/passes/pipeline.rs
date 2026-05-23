@@ -1,5 +1,5 @@
 use crate::mir::passes::{
-    MirPass, bit_pack, bool_branch, bool_canonical, call_cse, cfg, const_fold, copy_prop,
+    MirPass, bit_loop, bit_pack, bool_branch, bool_canonical, call_cse, cfg, const_fold, copy_prop,
     cse_local, dead_store, dead_temp, defer_zero_init, digit_extract, function_dce,
     inline_const_return, inline_small, inst_simplify, licm, load_materialize, load_store,
     loop_address, loop_bound, loop_call_hoist, loop_const, loop_global, loop_rotate, loop_simplify,
@@ -15,6 +15,7 @@ pub fn o1_pipeline() -> Vec<Box<dyn MirPass>> {
         Box::new(zero_init_loop::LargeZeroInitLoop),
         Box::new(const_fold::ConstFold),
         Box::new(digit_extract::DigitExtract),
+        Box::new(bit_loop::BitLoopCallSimplify),
         Box::new(cfg::SimplifyCfg),
         Box::new(inline_small::InlineSmall),
         Box::new(tail_recursion::TailRecursionElim),

@@ -710,13 +710,13 @@ scripts/docker-test.sh functional Test_Cases/functional temp_result/docker-funct
 GCC baseline：
 
 ```sh
-RUNS=5 BENCH_ITERATIONS=5 TIMEOUT=60s scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-vs-gcc
+RUNS=5 BENCH_ITERATIONS=5 TIMEOUT=60s scripts/docker-test.sh bench Test_Cases/performance temp_result/docker-bench-vs-gcc
 ```
 
 默认 `scripts/docker-test.sh` 会继续执行所有 suite：Rust checks、
 `Test_Cases/functional`、可挂载时的 neo functional，以及
-`Test_Cases/h_functional`、`Test_Cases/RISCV-1`、`Test_Cases/RISCV-2`
-三组 GCC `-O2` / `-O3` baseline。总汇总写入
+`Test_Cases/h_functional` 和 `Test_Cases/performance` 的 GCC `-O2` /
+`-O3` baseline。总汇总写入
 `temp_result/docker-all/summary.tsv`。Functional 是 correctness oracle。
 Benchmark 只能在 correctness 全绿后作为速度信号使用。
 
@@ -767,6 +767,12 @@ RISC-V backend: target-specific peephole and ABI lowering
   `getNumPos(num, pos)`，把 call terminator 改写成 MIR 内部
   `mul/shr/bitand/shl/sub` 序列，并为 `pos >= 8` 和 `pos < 0` 保留
   原始边界语义，避免小函数内联后仍执行 `pos` 次 `/16` 循环；
+- `BitLoopCallSimplify`：结构化识别两个 `i32` 参数、32 轮
+  `% 2`/`/ 2`、`result += power` 的低位 bit-and 模拟循环。只有当 call
+  的一侧是正的低位连续 mask `2^k - 1` 时，才把
+  `helper(x, mask)` 改成 `(x & mask) & -(x > 0)`。这里不能直接把任意
+  `_and(a,b)` 当作硬件 `and`，因为 SysY 的有符号 `%`/`/` 对负数会让原循环
+  返回 0；该 pass 的正值 guard 正是保留这个语义边界；
 - `LoadStoreForward`：在单个 basic block 内转发完全相同 place 的安全重复 load；
 - `DeadStoreElim`：做 exact-alias DSE，只删除非 address-taken scalar local、
   global 或常量下标对象上被覆盖且中间无读的写；除单 block 外，它还允许把

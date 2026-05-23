@@ -7,6 +7,7 @@ use starlight_compiler::hir::{
     SymbolKind, SymbolTable,
 };
 use starlight_compiler::mir::pass_manager::{MirPassContext, MirPassDebugOptions};
+use starlight_compiler::mir::passes::bit_loop::BitLoopCallSimplify;
 use starlight_compiler::mir::passes::bit_pack::BitPackSimplify;
 use starlight_compiler::mir::passes::bool_branch::BoolBranchSimplify;
 use starlight_compiler::mir::passes::bool_canonical::BoolCfgCanonicalize;
@@ -4826,6 +4827,94 @@ fn digit_extract_rewrites_get_num_pos_call() {
 }
 
 #[test]
+fn bit_loop_call_simplify_rewrites_low_mask_and_call() {
+    let mut program = build_low_mask_and_program(255);
+    let mut pass = BitLoopCallSimplify;
+    let mut ctx = MirPassContext::new(MirPassDebugOptions::default());
+
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    let and_symbol = symbol_named(&program, "_and");
+    let main_function = function_named(&program, "main");
+    assert_eq!(
+        ctx.stats
+            .counter("bit-loop-call-simplify", "candidate_functions"),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("bit-loop-call-simplify", "calls_rewritten"),
+        1
+    );
+    assert!(main_function.blocks.iter().all(|(_, block)| {
+        !matches!(block.terminator, Terminator::Call { callee, .. } if callee == and_symbol)
+    }));
+    assert!(
+        main_function
+            .blocks
+            .iter()
+            .flat_map(|(_, block)| block.statements.iter())
+            .any(|statement| matches!(
+                statement,
+                Statement::Assign {
+                    rvalue: Rvalue::Binary {
+                        op: MirBinaryOp::Gt,
+                        rhs: Operand::Const(ConstValue::I32(0)),
+                        ..
+                    },
+                    ..
+                }
+            ))
+    );
+    assert!(
+        main_function
+            .blocks
+            .iter()
+            .flat_map(|(_, block)| block.statements.iter())
+            .any(|statement| matches!(
+                statement,
+                Statement::Assign {
+                    rvalue: Rvalue::Binary {
+                        op: MirBinaryOp::BitAnd,
+                        rhs: Operand::Const(ConstValue::I32(255)),
+                        ..
+                    },
+                    ..
+                }
+            ))
+    );
+}
+
+#[test]
+fn bit_loop_call_simplify_keeps_non_low_mask_and_call() {
+    let mut program = build_low_mask_and_program(250);
+    let mut pass = BitLoopCallSimplify;
+    let mut ctx = MirPassContext::new(MirPassDebugOptions::default());
+
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    let and_symbol = symbol_named(&program, "_and");
+    let main_function = function_named(&program, "main");
+    assert_eq!(
+        ctx.stats
+            .counter("bit-loop-call-simplify", "candidate_functions"),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("bit-loop-call-simplify", "calls_rewritten"),
+        0
+    );
+    assert!(main_function.blocks.iter().any(|(_, block)| {
+        matches!(block.terminator, Terminator::Call { callee, .. } if callee == and_symbol)
+    }));
+}
+
+#[test]
 fn inline_small_inlines_leaf_function_with_array_local() {
     let mut symbols = SymbolTable::new();
     let main = symbols.alloc(function_symbol(
@@ -8760,6 +8849,60 @@ fn indexed_global_stride_place(index: LocalId, stride: usize) -> Place {
     }
 }
 
+fn build_low_mask_and_program(mask: i32) -> MirProgram {
+    let source = format!(
+        r#"
+int _and(int a, int b) {{
+    int bit_a;
+    int bit_b;
+    int len;
+    int result;
+    int power;
+    len = 32;
+    result = 0;
+    power = 1;
+    while (len != 0) {{
+        bit_a = a % 2;
+        bit_b = b % 2;
+        a = a / 2;
+        b = b / 2;
+        if (bit_a == 1) {{
+            if (bit_b == 1) {{
+                result = result + power;
+            }}
+        }}
+        power = power * 2;
+        len = len - 1;
+    }}
+    return result;
+}}
+
+int main() {{
+    int x;
+    x = getint();
+    return _and(x, {mask});
+}}
+"#
+    );
+    let mut program = match build_mir(&source) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let mut cfg = SimplifyCfg;
+    if let Err(err) = cfg.run(&mut program) {
+        panic!("{err}");
+    }
+    let mut const_fold = ConstFold;
+    if let Err(err) = const_fold.run(&mut program) {
+        panic!("{err}");
+    }
+    let mut digit_extract = DigitExtract;
+    if let Err(err) = digit_extract.run(&mut program) {
+        panic!("{err}");
+    }
+    program
+}
+
 fn const_index_local_place(base: LocalId, index: i32) -> Place {
     Place::Index {
         base: Box::new(Place::Local(base)),
@@ -8775,6 +8918,23 @@ fn test_block(function: &MirFunction, raw: u32) -> &BasicBlock {
         panic!("missing test block bb{raw}");
     };
     block
+}
+
+fn symbol_named(program: &MirProgram, name: &str) -> SymbolId {
+    program
+        .symbols
+        .iter()
+        .find_map(|(symbol_id, symbol)| (symbol.name == name).then_some(symbol_id))
+        .unwrap_or_else(|| panic!("missing symbol {name}"))
+}
+
+fn function_named<'a>(program: &'a MirProgram, name: &str) -> &'a MirFunction {
+    let symbol = symbol_named(program, name);
+    program
+        .functions
+        .iter()
+        .find(|function| function.symbol == symbol)
+        .unwrap_or_else(|| panic!("missing function {name}"))
 }
 
 fn local_named(function: &MirFunction, name: &str) -> LocalId {
