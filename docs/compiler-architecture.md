@@ -772,7 +772,10 @@ RISC-V backend: target-specific peephole and ABI lowering
   的一侧是正的低位连续 mask `2^k - 1` 时，才把
   `helper(x, mask)` 改成 `(x & mask) & -(x > 0)`。这里不能直接把任意
   `_and(a,b)` 当作硬件 `and`，因为 SysY 的有符号 `%`/`/` 对负数会让原循环
-  返回 0；该 pass 的正值 guard 正是保留这个语义边界；
+  返回 0；该 pass 的正值 guard 正是保留这个语义边界。它还识别同样 32 轮
+  结构的 xor 模拟循环，但只有一侧实参能由 `RangeFacts` 证明非负时才改写：
+  对未知另一侧 `y`，`y >= 0` 时使用 `x ^ y`，`y < 0` 时使用
+  `x | (0 - y)`，再用 mask 合并两条值路径；
 - `LoadStoreForward`：在单个 basic block 内转发完全相同 place 的安全重复 load；
 - `DeadStoreElim`：做 exact-alias DSE，只删除非 address-taken scalar local、
   global 或常量下标对象上被覆盖且中间无读的写；除单 block 外，它还允许把

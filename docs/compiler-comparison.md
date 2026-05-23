@@ -274,7 +274,7 @@ StarLight 应该从 GCC 学到的是方向，不是接口：
 | --- | --- | --- | --- |
 | 长分支梯子 | bool/cfg cleanup 偏局部 | range、post-condition、block resort | 做 range-aware branch fold 和 CFG branch shaping |
 | 地址计算 | loop_address 有初版 | SCEV、LSR、GEP combine | 建简单 affine IV 模型 |
-| Crypto/CRC helper | generic inline/peephole、低位 mask bit-loop | partial eval、idiom recognition | 继续识别 `_xor/_not/rotl` 和非 mask 的安全 bit idiom |
+| Crypto/CRC helper | generic inline/peephole、低位 mask and、非负侧 xor bit-loop | partial eval、idiom recognition | 继续识别 `_not/rotl` 和更强的 range-safe bit idiom |
 | Spill/copy | GreedyRA 可用但成本弱 | 图染色、频率、phi coalesce | loop-depth spill cost、copy preference |
 | Memory | AliasFacts 保守 | pointer graph、MemorySSA-like facts | escape/noalias、must/may kill 更细 |
 | Scheduling | 基本 cleanup | pre-RA scheduling、block reorder | load-use schedule 和 branch layout |

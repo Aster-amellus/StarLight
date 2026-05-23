@@ -510,6 +510,83 @@ fn range_facts_evaluate_comparison_after_branch_refinement() {
 }
 
 #[test]
+fn range_facts_keep_nonnegative_bitand_with_signed_mask() {
+    let mut locals = Arena::new();
+    let x = push_local(&mut locals, "x", MirType::I32, None);
+    let flag = push_local(&mut locals, "flag", MirType::I32, None);
+    let mask = push_local(&mut locals, "mask", MirType::I32, None);
+    let bounded = push_local(&mut locals, "bounded", MirType::I32, None);
+    let masked = push_local(&mut locals, "masked", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(flag),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Lt,
+                    lhs: Operand::Copy(Box::new(Place::Local(x))),
+                    rhs: Operand::Const(ConstValue::I32(0)),
+                    ty: ScalarType::I32,
+                },
+            },
+            Statement::Assign {
+                place: Place::Local(mask),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Sub,
+                    lhs: Operand::Const(ConstValue::I32(0)),
+                    rhs: Operand::Copy(Box::new(Place::Local(flag))),
+                    ty: ScalarType::I32,
+                },
+            },
+            Statement::Assign {
+                place: Place::Local(bounded),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::BitAnd,
+                    lhs: Operand::Copy(Box::new(Place::Local(x))),
+                    rhs: Operand::Const(ConstValue::I32(255)),
+                    ty: ScalarType::I32,
+                },
+            },
+            Statement::Assign {
+                place: Place::Local(masked),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::BitAnd,
+                    lhs: Operand::Copy(Box::new(Place::Local(bounded))),
+                    rhs: Operand::Copy(Box::new(Place::Local(mask))),
+                    ty: ScalarType::I32,
+                },
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::Void,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+
+    let facts = RangeFacts::new(&function);
+    let Some(exit_state) = facts.in_state(&function, BasicBlockId::from_raw(1)) else {
+        panic!("missing exit state");
+    };
+    assert_eq!(
+        exit_state.local_fact(masked),
+        IntRangeFact::Range { min: 0, max: 255 }
+    );
+}
+
+#[test]
 fn memory_ssa_tracks_precise_global_store_versions() {
     let global = SymbolId::from_raw(7);
     let mut locals = Arena::new();

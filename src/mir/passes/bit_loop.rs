@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::CompileError;
 use crate::hir::{ConstValue, HirType, ScalarType};
+use crate::mir::analysis::range::{RangeFacts, RangeState};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::{
@@ -17,11 +18,12 @@ impl MirPass for BitLoopCallSimplify {
     }
 
     fn run(&mut self, program: &mut MirProgram) -> Result<(), CompileError> {
-        let candidates = collect_low_mask_and_candidates(program);
+        let candidates = collect_bit_loop_candidates(program);
         if candidates.is_empty() {
             return Ok(());
         }
-        rewrite_program(program, &candidates)?;
+        let range_facts = collect_range_facts(program);
+        rewrite_program(program, &candidates, &range_facts)?;
         Ok(())
     }
 
@@ -30,15 +32,25 @@ impl MirPass for BitLoopCallSimplify {
         program: &mut MirProgram,
         ctx: &mut MirPassContext,
     ) -> Result<PreservedAnalyses, CompileError> {
-        let candidates = collect_low_mask_and_candidates(program);
+        let candidates = collect_bit_loop_candidates(program);
         if candidates.is_empty() {
             return Ok(PreservedAnalyses::All);
         }
         ctx.stats
             .inc(self.name(), "candidate_functions", candidates.len());
-        let rewritten = rewrite_program(program, &candidates)?;
-        if rewritten > 0 {
-            ctx.stats.inc(self.name(), "calls_rewritten", rewritten);
+        let range_facts = program
+            .functions
+            .iter()
+            .map(|function| {
+                (
+                    function.symbol.raw(),
+                    ctx.analyses.range_facts(function).clone(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let stats = rewrite_program(program, &candidates, &range_facts)?;
+        stats.record(ctx, self.name());
+        if stats.total() > 0 {
             Ok(PreservedAnalyses::None)
         } else {
             Ok(PreservedAnalyses::All)
@@ -48,25 +60,86 @@ impl MirPass for BitLoopCallSimplify {
 
 fn rewrite_program(
     program: &mut MirProgram,
-    candidates: &BTreeSet<u32>,
-) -> Result<usize, CompileError> {
-    let mut rewritten = 0usize;
+    candidates: &BTreeMap<u32, BitLoopKind>,
+    range_facts: &BTreeMap<u32, RangeFacts>,
+) -> Result<RewriteStats, CompileError> {
+    let mut stats = RewriteStats::default();
     for function in &mut program.functions {
-        rewritten += rewrite_function(function, candidates)?;
+        let facts = range_facts
+            .get(&function.symbol.raw())
+            .unwrap_or_else(|| unreachable!("range facts were built for every function"));
+        stats += rewrite_function(function, candidates, facts)?;
     }
-    Ok(rewritten)
+    Ok(stats)
 }
 
-fn collect_low_mask_and_candidates(program: &MirProgram) -> BTreeSet<u32> {
+fn collect_bit_loop_candidates(program: &MirProgram) -> BTreeMap<u32, BitLoopKind> {
     program
         .functions
         .iter()
-        .filter(|function| is_low_mask_and_candidate(function))
-        .map(|function| function.symbol.raw())
+        .filter_map(|function| {
+            classify_bit_loop_candidate(function).map(|kind| (function.symbol.raw(), kind))
+        })
         .collect()
 }
 
-fn is_low_mask_and_candidate(function: &MirFunction) -> bool {
+fn collect_range_facts(program: &MirProgram) -> BTreeMap<u32, RangeFacts> {
+    program
+        .functions
+        .iter()
+        .map(|function| (function.symbol.raw(), RangeFacts::new(function)))
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BitLoopKind {
+    LowMaskAnd,
+    Xor,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct RewriteStats {
+    low_mask_and_calls: usize,
+    xor_calls: usize,
+}
+
+impl RewriteStats {
+    fn total(self) -> usize {
+        self.low_mask_and_calls + self.xor_calls
+    }
+
+    fn record(self, ctx: &mut MirPassContext, pass_name: &str) {
+        if self.total() > 0 {
+            ctx.stats.inc(pass_name, "calls_rewritten", self.total());
+        }
+        if self.low_mask_and_calls > 0 {
+            ctx.stats
+                .inc(pass_name, "low_mask_and_calls", self.low_mask_and_calls);
+        }
+        if self.xor_calls > 0 {
+            ctx.stats.inc(pass_name, "xor_calls", self.xor_calls);
+        }
+    }
+}
+
+impl std::ops::AddAssign for RewriteStats {
+    fn add_assign(&mut self, rhs: Self) {
+        self.low_mask_and_calls += rhs.low_mask_and_calls;
+        self.xor_calls += rhs.xor_calls;
+    }
+}
+
+fn classify_bit_loop_candidate(function: &MirFunction) -> Option<BitLoopKind> {
+    if is_low_mask_and_candidate(function) {
+        Some(BitLoopKind::LowMaskAnd)
+    } else if is_xor_candidate(function) {
+        Some(BitLoopKind::Xor)
+    } else {
+        None
+    }
+}
+
+fn is_bit_loop_signature(function: &MirFunction) -> bool {
     if function.sig.ret != HirType::I32
         || function.sig.params.len() != 2
         || function
@@ -79,6 +152,13 @@ fn is_low_mask_and_candidate(function: &MirFunction) -> bool {
             .iter()
             .any(|(_, local)| local.object.is_some())
     {
+        return false;
+    }
+    true
+}
+
+fn is_low_mask_and_candidate(function: &MirFunction) -> bool {
+    if !is_bit_loop_signature(function) {
         return false;
     }
 
@@ -128,6 +208,56 @@ fn is_low_mask_and_candidate(function: &MirFunction) -> bool {
     let Some(add_result) = match_low_mask_rhs_check(rhs_block, &rhs_origins, next) else {
         return false;
     };
+
+    let Some(add_block) = function.blocks.get(add_result) else {
+        return false;
+    };
+    match_low_mask_add(add_block, result, power, next)
+}
+
+fn is_xor_candidate(function: &MirFunction) -> bool {
+    if !is_bit_loop_signature(function) {
+        return false;
+    }
+
+    let params = param_locals(function);
+    let [lhs_param, rhs_param] = params.as_slice() else {
+        return false;
+    };
+
+    let Some(entry) = function.blocks.get(function.entry) else {
+        return false;
+    };
+    let Some((len, result, power, header)) = match_low_mask_entry(entry) else {
+        return false;
+    };
+    let Some((body, exit)) = match_low_mask_header(function, header, len) else {
+        return false;
+    };
+    if !matches!(
+        function.blocks.get(exit).map(|block| &block.terminator),
+        Some(Terminator::Return(Some(Operand::Copy(place) | Operand::Move(place))))
+            if matches!(place.as_ref(), Place::Local(local) if *local == result)
+    ) {
+        return false;
+    }
+
+    let Some(body_block) = function.blocks.get(body) else {
+        return false;
+    };
+    let body_origins = block_origins(body_block, *lhs_param, *rhs_param);
+    let Some((next, add_result)) =
+        match_xor_body(body_block, &body_origins, *lhs_param, *rhs_param)
+    else {
+        return false;
+    };
+
+    let Some(next_block) = function.blocks.get(next) else {
+        return false;
+    };
+    if !match_low_mask_next(next_block, power, len, header) {
+        return false;
+    }
 
     let Some(add_block) = function.blocks.get(add_result) else {
         return false;
@@ -213,6 +343,31 @@ fn match_low_mask_body(
     if !operand_origin(discr, origins)
         .is_some_and(|origin| matches!(origin, Origin::RemParamEqOne(0)))
     {
+        return None;
+    }
+    Some((*false_target, *true_target))
+}
+
+fn match_xor_body(
+    block: &crate::mir::BasicBlock,
+    origins: &BTreeMap<u32, Origin>,
+    lhs_param: LocalId,
+    rhs_param: LocalId,
+) -> Option<(BasicBlockId, BasicBlockId)> {
+    if !updates_param_with_div2(block, origins, lhs_param, Origin::DivParam(0))
+        || !updates_param_with_div2(block, origins, rhs_param, Origin::DivParam(1))
+    {
+        return None;
+    }
+    let Terminator::SwitchBool {
+        discr,
+        false_target,
+        true_target,
+    } = &block.terminator
+    else {
+        return None;
+    };
+    if !operand_origin(discr, origins).is_some_and(|origin| matches!(origin, Origin::RemParamsNe)) {
         return None;
     }
     Some((*false_target, *true_target))
@@ -350,6 +505,7 @@ enum Origin {
     RemParam(usize),
     DivParam(usize),
     RemParamEqOne(usize),
+    RemParamsNe,
     CompareLenNonZero(LocalId),
 }
 
@@ -423,8 +579,22 @@ fn transfer_origin(
             lhs,
             rhs,
             ty: ScalarType::I32,
+        } if matches!(
+            (operand_origin(lhs, origins), operand_origin(rhs, origins)),
+            (Some(Origin::RemParam(0)), Some(Origin::RemParam(1)))
+                | (Some(Origin::RemParam(1)), Some(Origin::RemParam(0)))
+        ) =>
+        {
+            Some(Origin::RemParamsNe)
+        }
+        Rvalue::Binary {
+            op: MirBinaryOp::Ne,
+            lhs,
+            rhs,
+            ty: ScalarType::I32,
         } if operand_const_i32(rhs) == Some(0) => match operand_origin(lhs, origins) {
             Some(Origin::RemParamEqOne(index)) => Some(Origin::RemParamEqOne(index)),
+            Some(Origin::RemParamsNe) => Some(Origin::RemParamsNe),
             Some(Origin::CompareLenNonZero(local)) => Some(Origin::CompareLenNonZero(local)),
             _ => operand_local(lhs).map(Origin::CompareLenNonZero),
         },
@@ -460,11 +630,13 @@ fn updates_param_with_div2(
 
 fn rewrite_function(
     function: &mut MirFunction,
-    candidates: &BTreeSet<u32>,
-) -> Result<usize, CompileError> {
-    let mut rewritten = 0usize;
+    candidates: &BTreeMap<u32, BitLoopKind>,
+    range_facts: &RangeFacts,
+) -> Result<RewriteStats, CompileError> {
+    let mut stats = RewriteStats::default();
     let block_ids = function.blocks.ids().collect::<Vec<_>>();
     for block_id in block_ids {
+        let range_state = block_exit_range_state(function, range_facts, block_id);
         let terminator = function
             .blocks
             .get(block_id)
@@ -478,10 +650,10 @@ fn rewrite_function(
         else {
             continue;
         };
-        if !candidates.contains(&callee.raw()) || args.len() != 2 {
+        let Some(kind) = candidates.get(&callee.raw()).copied() else {
             continue;
-        }
-        let Some((dynamic, mask)) = low_mask_call_args(&args) else {
+        };
+        if args.len() != 2 {
             continue;
         };
         let Some(destination) = destination else {
@@ -491,13 +663,48 @@ fn rewrite_function(
                 ));
             };
             block.terminator = Terminator::Goto(target);
-            rewritten += 1;
+            match kind {
+                BitLoopKind::LowMaskAnd => stats.low_mask_and_calls += 1,
+                BitLoopKind::Xor => stats.xor_calls += 1,
+            }
             continue;
         };
-        rewrite_low_mask_call(function, block_id, dynamic, mask, destination, target)?;
-        rewritten += 1;
+        match kind {
+            BitLoopKind::LowMaskAnd => {
+                let Some((dynamic, mask)) = low_mask_call_args(&args) else {
+                    continue;
+                };
+                rewrite_low_mask_call(function, block_id, dynamic, mask, destination, target)?;
+                stats.low_mask_and_calls += 1;
+            }
+            BitLoopKind::Xor => {
+                let Some((nonnegative, other)) = nonnegative_xor_call_args(&args, &range_state)
+                else {
+                    continue;
+                };
+                rewrite_xor_call(function, block_id, nonnegative, other, destination, target)?;
+                stats.xor_calls += 1;
+            }
+        }
     }
-    Ok(rewritten)
+    Ok(stats)
+}
+
+fn block_exit_range_state(
+    function: &MirFunction,
+    range_facts: &RangeFacts,
+    block_id: BasicBlockId,
+) -> RangeState {
+    let mut state = range_facts
+        .in_state(function, block_id)
+        .cloned()
+        .unwrap_or_else(|| RangeState::unknown(function.locals.len()));
+    if let Some(block) = function.blocks.get(block_id) {
+        for statement in &block.statements {
+            state.transfer_statement(statement);
+        }
+    }
+    state
 }
 
 fn low_mask_call_args(args: &[Operand]) -> Option<(Operand, i32)> {
@@ -514,6 +721,21 @@ fn low_mask_call_args(args: &[Operand]) -> Option<(Operand, i32)> {
 fn is_positive_low_mask(value: i32) -> bool {
     let value = i64::from(value);
     value > 0 && ((value + 1) & value) == 0
+}
+
+fn nonnegative_xor_call_args(
+    args: &[Operand],
+    range_state: &RangeState,
+) -> Option<(Operand, Operand)> {
+    let lhs = args.first()?;
+    let rhs = args.get(1)?;
+    if range_state.operand_is_nonnegative(lhs) {
+        Some((lhs.clone(), rhs.clone()))
+    } else if range_state.operand_is_nonnegative(rhs) {
+        Some((rhs.clone(), lhs.clone()))
+    } else {
+        None
+    }
 }
 
 fn rewrite_low_mask_call(
@@ -551,6 +773,94 @@ fn rewrite_low_mask_call(
         assign(
             value,
             binary(MirBinaryOp::BitAnd, copy_local(low), copy_local(keep)),
+        ),
+        Statement::Assign {
+            place: destination,
+            rvalue: Rvalue::Use(copy_local(value)),
+        },
+    ]);
+    block.terminator = Terminator::Goto(target);
+    Ok(())
+}
+
+fn rewrite_xor_call(
+    function: &mut MirFunction,
+    block_id: BasicBlockId,
+    nonnegative: Operand,
+    other: Operand,
+    destination: Place,
+    target: BasicBlockId,
+) -> Result<(), CompileError> {
+    let lhs = push_temp(function, "bitxor.nonnegative");
+    let rhs = push_temp(function, "bitxor.other");
+    let other_negative = push_temp(function, "bitxor.other_negative");
+    let positive_xor = push_temp(function, "bitxor.positive_xor");
+    let negative_other = push_temp(function, "bitxor.negative_other");
+    let negative_or = push_temp(function, "bitxor.negative_or");
+    let mask = push_temp(function, "bitxor.mask");
+    let inverse_mask = push_temp(function, "bitxor.inverse_mask");
+    let positive_part = push_temp(function, "bitxor.positive_part");
+    let negative_part = push_temp(function, "bitxor.negative_part");
+    let value = push_temp(function, "bitxor.value");
+    let Some(block) = function.blocks.get_mut(block_id) else {
+        return Err(CompileError::new(
+            "internal error: missing bit-loop xor rewrite block",
+        ));
+    };
+    block.statements.extend([
+        assign(lhs, Rvalue::Use(nonnegative)),
+        assign(rhs, Rvalue::Use(other)),
+        assign(
+            other_negative,
+            binary(MirBinaryOp::Lt, copy_local(rhs), const_i32(0)),
+        ),
+        assign(
+            positive_xor,
+            binary(MirBinaryOp::BitXor, copy_local(lhs), copy_local(rhs)),
+        ),
+        assign(
+            negative_other,
+            binary(MirBinaryOp::Sub, const_i32(0), copy_local(rhs)),
+        ),
+        assign(
+            negative_or,
+            binary(
+                MirBinaryOp::BitOr,
+                copy_local(lhs),
+                copy_local(negative_other),
+            ),
+        ),
+        assign(
+            mask,
+            binary(MirBinaryOp::Sub, const_i32(0), copy_local(other_negative)),
+        ),
+        assign(
+            inverse_mask,
+            binary(MirBinaryOp::BitXor, copy_local(mask), const_i32(-1)),
+        ),
+        assign(
+            positive_part,
+            binary(
+                MirBinaryOp::BitAnd,
+                copy_local(positive_xor),
+                copy_local(inverse_mask),
+            ),
+        ),
+        assign(
+            negative_part,
+            binary(
+                MirBinaryOp::BitAnd,
+                copy_local(negative_or),
+                copy_local(mask),
+            ),
+        ),
+        assign(
+            value,
+            binary(
+                MirBinaryOp::BitOr,
+                copy_local(positive_part),
+                copy_local(negative_part),
+            ),
         ),
         Statement::Assign {
             place: destination,

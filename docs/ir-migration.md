@@ -378,15 +378,15 @@ caller 已经较大而拒绝最后几处 `_and`，导致热循环里仍有用户
 `call f(x) where f(p)=expr(p)` 替换成同一参数绑定下的 `expr(x)`；由于它拒绝
 内存、call 和聚合 object，不引入新的 alias 或副作用顺序假设。
 
-## 2026-05-23 低位 mask bit-loop call 简化
+## 2026-05-23 bit-loop call 简化
 
 `BitLoopCallSimplify` 现在位于 `DigitExtract` 之后、第一轮 `InlineSmall`
-之前。它不是按 `_and` 函数名特化，而是识别一个具体的 MIR 结构：两个
-`i32` 参数、32 轮循环、每轮取两侧 `% 2`、用 `/ 2` 前进、当两个低位都等于
-1 时执行 `result = result + power`，并在 latch 中 `power *= 2`、
-`len -= 1`。
+之前，并在紧随其后的 `SimplifyCfg` 后再运行一轮。它不是按 `_and` / `_xor`
+函数名特化，而是识别具体 MIR 结构：两个 `i32` 参数、32 轮循环、每轮取两侧
+`% 2`、用 `/ 2` 前进、按 low-bit 条件执行 `result = result + power`，
+并在 latch 中 `power *= 2`、`len -= 1`。
 
-重写只发生在 call 的一侧是正的低位连续 mask `2^k - 1` 时：
+and 模拟循环的重写只发生在 call 的一侧是正的低位连续 mask `2^k - 1` 时：
 
 ```text
 loop_and(x, mask) = (x & mask) & -(x > 0)
@@ -396,6 +396,20 @@ loop_and(x, mask) = (x & mask) & -(x > 0)
 `k` 位，等价于 `x & mask`；如果 `x <= 0`，`x % 2` 只会是 `0` 或 `-1`，
 永远不会等于 `1`，所以原循环结果是 `0`。因此重写必须保留 `x > 0`
 guard，不能把任意 bit-loop helper 直接替换成硬件 `and`。
+
+xor 模拟循环只在一侧实参已证明非负时重写。设 `x >= 0`，另一侧为任意
+`i32 y`：
+
+```text
+loop_xor(x, y) =
+  y >= 0 ? (x ^ y) : (x | (0 - y))
+```
+
+如果 `y >= 0`，两个 `% 2` 序列都是普通二进制低位，结果就是 `x ^ y`。
+如果 `y < 0`，`y % 2` 的非零低位是 `-1`，与 `x` 的 `0/1` 低位比较时总是
+触发置位；零低位则保留 `x` 的对应 bit，因此结果是 `x | abs_bits(y)`。
+`0 - y` 使用当前 i32 wrapping 语义，覆盖 `i32::MIN`。实现中用
+`mask = 0 - (y < 0)` 合并正负两条表达式，避免在 MIR 中引入新的控制流。
 
 ## 2026-05-18 indexed load/store immediate lowering
 

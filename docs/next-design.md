@@ -807,6 +807,16 @@ BENCH_CASES="if-combine1 if-combine2 if-combine3" \
   `(x & mask) & -(x > 0)`。这专门覆盖 performance `crc*` 中
   `_and(crc, 255)` 的 32 轮 helper call；保留 `x > 0` guard 是为了维护
   SysY 有符号 `%`/`/` 对负数的原始结果，不能放宽成通用 `_and(a,b)`。
+- 已扩展同一个 pass 处理结构化 xor 模拟循环：只有一侧实参被
+  `RangeFacts` 证明非负时才改写。对于 `crc*`，第一轮先把
+  `_and(crc,255)` 变成非负 mask 值，`SimplifyCfg` 合并直线块后第二轮再把
+  `_xor(masked, p[i])` 变成纯标量 bitwise 表达式；另一侧未知符号值仍保留
+  signed `%`/`/` 语义的负数路径。
+- performance `crc1/2/3` 专项验证：相对只做 low-mask and 的上一轮，
+  GCC `-O3` baseline 下 StarLight 本地分数约 `49/49/50 -> 66/69/68`；
+  相对原始 performance baseline 约 `39/39/40 -> 66/69/68`。三组 CRC
+  汇编一致从 `128` 条静态指令降到 `111`，`jal 5 -> 4`、`sraiw 14 -> 8`、
+  `andi 10 -> 6`。同一专项里的 `crypto-1/2/3` 汇编未变化，时间差视为测量波动。
 - rotate idiom 只能在语义已证明时启用。`x * 2^k + x % 2^k` 不是无条件
   32-bit rotate-left，因为 SysY 整数是有符号语义，`%` 和溢出都需要证明。
 - 在 MIR/SSA 中补 non-negative 或 bit-width facts 后，再考虑把 rotate

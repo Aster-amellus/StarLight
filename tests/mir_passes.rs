@@ -4915,6 +4915,84 @@ fn bit_loop_call_simplify_keeps_non_low_mask_and_call() {
 }
 
 #[test]
+fn bit_loop_call_simplify_rewrites_xor_with_nonnegative_operand() {
+    let mut program = build_bit_loop_xor_program(true);
+    let mut pass = BitLoopCallSimplify;
+    let mut ctx = MirPassContext::new(MirPassDebugOptions::default());
+
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    let xor_symbol = symbol_named(&program, "_xor");
+    let main_function = function_named(&program, "main");
+    assert_eq!(
+        ctx.stats
+            .counter("bit-loop-call-simplify", "candidate_functions"),
+        1
+    );
+    assert_eq!(ctx.stats.counter("bit-loop-call-simplify", "xor_calls"), 1);
+    assert!(main_function.blocks.iter().all(|(_, block)| {
+        !matches!(block.terminator, Terminator::Call { callee, .. } if callee == xor_symbol)
+    }));
+    assert!(
+        main_function
+            .blocks
+            .iter()
+            .flat_map(|(_, block)| block.statements.iter())
+            .any(|statement| matches!(
+                statement,
+                Statement::Assign {
+                    rvalue: Rvalue::Binary {
+                        op: MirBinaryOp::BitXor,
+                        ..
+                    },
+                    ..
+                }
+            ))
+    );
+    assert!(
+        main_function
+            .blocks
+            .iter()
+            .flat_map(|(_, block)| block.statements.iter())
+            .any(|statement| matches!(
+                statement,
+                Statement::Assign {
+                    rvalue: Rvalue::Binary {
+                        op: MirBinaryOp::BitOr,
+                        ..
+                    },
+                    ..
+                }
+            ))
+    );
+}
+
+#[test]
+fn bit_loop_call_simplify_keeps_xor_without_nonnegative_operand() {
+    let mut program = build_bit_loop_xor_program(false);
+    let mut pass = BitLoopCallSimplify;
+    let mut ctx = MirPassContext::new(MirPassDebugOptions::default());
+
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    let xor_symbol = symbol_named(&program, "_xor");
+    let main_function = function_named(&program, "main");
+    assert_eq!(
+        ctx.stats
+            .counter("bit-loop-call-simplify", "candidate_functions"),
+        1
+    );
+    assert_eq!(ctx.stats.counter("bit-loop-call-simplify", "xor_calls"), 0);
+    assert!(main_function.blocks.iter().any(|(_, block)| {
+        matches!(block.terminator, Terminator::Call { callee, .. } if callee == xor_symbol)
+    }));
+}
+
+#[test]
 fn inline_small_inlines_leaf_function_with_array_local() {
     let mut symbols = SymbolTable::new();
     let main = symbols.alloc(function_symbol(
@@ -8898,6 +8976,61 @@ int main() {{
     }
     let mut digit_extract = DigitExtract;
     if let Err(err) = digit_extract.run(&mut program) {
+        panic!("{err}");
+    }
+    program
+}
+
+fn build_bit_loop_xor_program(nonnegative_lhs: bool) -> MirProgram {
+    let lhs_init = if nonnegative_lhs {
+        "x = 255;"
+    } else {
+        "x = getint();"
+    };
+    let source = format!(
+        r#"
+int _xor(int a, int b) {{
+    int bit_a;
+    int bit_b;
+    int len;
+    int result;
+    int power;
+    len = 32;
+    result = 0;
+    power = 1;
+    while (len != 0) {{
+        bit_a = a % 2;
+        bit_b = b % 2;
+        a = a / 2;
+        b = b / 2;
+        if (bit_a != bit_b) {{
+            result = result + power;
+        }}
+        power = power * 2;
+        len = len - 1;
+    }}
+    return result;
+}}
+
+int main() {{
+    int x;
+    int y;
+    {lhs_init}
+    y = getint();
+    return _xor(x, y);
+}}
+"#
+    );
+    let mut program = match build_mir(&source) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let mut cfg = SimplifyCfg;
+    if let Err(err) = cfg.run(&mut program) {
+        panic!("{err}");
+    }
+    let mut const_fold = ConstFold;
+    if let Err(err) = const_fold.run(&mut program) {
         panic!("{err}");
     }
     program

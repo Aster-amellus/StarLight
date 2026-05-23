@@ -17,6 +17,7 @@ pub fn o1_pipeline() -> Vec<Box<dyn MirPass>> {
         Box::new(digit_extract::DigitExtract),
         Box::new(bit_loop::BitLoopCallSimplify),
         Box::new(cfg::SimplifyCfg),
+        Box::new(bit_loop::BitLoopCallSimplify),
         Box::new(inline_small::InlineSmall),
         Box::new(tail_recursion::TailRecursionElim),
         Box::new(inline_small::InlineSmall),

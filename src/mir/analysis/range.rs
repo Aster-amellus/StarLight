@@ -581,6 +581,8 @@ fn eval_bitand(lhs: IntRangeFact, rhs: IntRangeFact) -> IntRangeFact {
         (IntRangeFact::Range { min, max }, _) if min == max && max >= 0 => {
             IntRangeFact::Range { min: 0, max }
         }
+        (IntRangeFact::Range { min, max }, _) if min >= 0 => IntRangeFact::Range { min: 0, max },
+        (_, IntRangeFact::Range { min, max }) if min >= 0 => IntRangeFact::Range { min: 0, max },
         _ if lhs.is_nonnegative() && rhs.is_nonnegative() => IntRangeFact::Range {
             min: 0,
             max: i32::MAX,
