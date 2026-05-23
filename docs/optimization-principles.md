@@ -231,6 +231,45 @@ power-of-two division/rem strength reduction 或更具体的 scalar recurrence
 把它放在 preheader 可避免热循环每轮重新 `li`，但把 `/ 2` 的常量提前则会
 挡住后端的 shift-based 除法优化。
 
+Loop rotation 是 CFG 等价变换，不改变迭代集合。top-tested loop 可写成：
+
+```text
+guard:
+  c_i = cond(state_i)
+  if !c_i exit else body
+
+body:
+  state_{i+1} = F(state_i)
+  goto guard
+```
+
+若 `guard` 是唯一 loop entry，回到 `guard` 的 loop 内 predecessor 只有一个
+latch，且 `guard` 中只有短的纯 compare/copy temp 链，那么可改写成：
+
+```text
+guard:
+  c_0 = cond(state_0)
+  if !c_0 exit else body
+
+body:
+  state_{i+1} = F(state_i)
+  c_{i+1} = cond(state_{i+1})
+  if c_{i+1} body else exit
+```
+
+离散地看，两个程序执行的 `body` 序列都是
+`state_0, state_1, ..., state_{n-1}`，其中 `n` 是最小满足
+`!cond(state_n)` 的自然数；`cond(state_k)` 的求值次数和相对 body 的顺序也
+保持一致。StarLight 把这个 pass 放在 loop 优化末尾，避免破坏
+loop-address/SCEV/unroll 对 header-tested loop 的识别。后端还会在
+`true_target == current_block` 时反向生成 branch，使 rotated latch 在布局后
+成为单条条件回跳，而不是 `branch + jump`。
+
+实现上 latch 不复用 header 的 compare temp，而是克隆一组 fresh temp。原因是
+Machine lowering 的 compare-branch fusion 要求 compare/copy 链上的 vreg 是
+单 use；如果 header 和 latch 共享同一个 bool temp，循环会从 `bge + jal`
+退化成 `slt + bne`，只能减少跳转，不能减少比较链长度。
+
 三角循环的 early-exit bound 是另一个纯 CFG 等价变换。原形态：
 
 ```text

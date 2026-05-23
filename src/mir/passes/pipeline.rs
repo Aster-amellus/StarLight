@@ -2,9 +2,9 @@ use crate::mir::passes::{
     MirPass, bit_pack, bool_branch, bool_canonical, call_cse, cfg, const_fold, copy_prop,
     cse_local, dead_store, dead_temp, defer_zero_init, digit_extract, function_dce,
     inline_const_return, inline_small, inst_simplify, licm, load_materialize, load_store,
-    loop_address, loop_bound, loop_call_hoist, loop_const, loop_global, loop_simplify, loop_unroll,
-    reduction_expand, rem_abs, rem_eq_zero_to_bitand, scalar_strength, sccp_lite, store_back,
-    swap_reuse, tail_recursion, update_store, zero_init_loop,
+    loop_address, loop_bound, loop_call_hoist, loop_const, loop_global, loop_rotate, loop_simplify,
+    loop_unroll, reduction_expand, rem_abs, rem_eq_zero_to_bitand, scalar_strength, sccp_lite,
+    store_back, swap_reuse, tail_recursion, update_store, zero_init_loop,
 };
 
 pub fn o1_pipeline() -> Vec<Box<dyn MirPass>> {
@@ -41,6 +41,7 @@ pub fn o1_pipeline() -> Vec<Box<dyn MirPass>> {
         Box::new(reduction_expand::ReductionExpand),
         Box::new(loop_unroll::LoopUnroll),
         Box::new(loop_call_hoist::LoopInvariantCallHoist),
+        Box::new(loop_rotate::LoopRotate),
     ];
     passes.extend(after_loop_transform_cleanup());
     passes.extend([

@@ -22,6 +22,7 @@ pub mod loop_bound;
 pub mod loop_call_hoist;
 pub mod loop_const;
 pub mod loop_global;
+pub mod loop_rotate;
 pub mod loop_simplify;
 pub mod loop_unroll;
 pub mod pipeline;

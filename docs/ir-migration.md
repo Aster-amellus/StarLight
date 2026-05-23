@@ -421,6 +421,22 @@ loop block 的路径，仍然拒绝。
   单次 prefixed load/store 仍交给普通地址计算，避免为一个访问额外引入 preheader
   init、latch update 和 live pointer。
 
+## 2026-05-23 loop rotation for BOOM frontend
+
+`LoopRotate` 在 loop-address、scalar-strength、reduction、unroll 和 call-hoist
+之后运行，只改变最终 CFG 形态。它识别唯一 goto preheader、单 backedge、
+单 loop entry、header 只含短 compare/copy temp 链的 top-tested loop，把
+latch 的 `goto header` 改成复制 header 条件计算后的 `SwitchBool`。原 header
+保留首次 zero-trip 检查，latch 负责后续迭代的 bottom-test。复制时会给 latch
+条件链创建 fresh temp，避免同一个 compare vreg 同时被 header/latch 使用，从而
+保持后端 compare-branch fusion。
+
+这个 pass 来自 performance FPGA `optimization_scheduling1/2`：本地 QEMU
+几乎不回退，但 BOOMv3 FPGA 会放大每轮 `latch jump + header branch` 的前端
+成本。后端 lowering 也配套处理 `true_target == current_block`，将这种自循环
+降成“条件为真跳回当前 block，退出走 fallthrough jump”的方向，使布局和 asm
+cleanup 能删除退出方向的无条件跳转，最终热循环只有一条条件回跳。
+
 ## 后续方向
 
 迁移阶段已经结束。后续不再新增“临时后端”或恢复 AST 发射路径，重点是：

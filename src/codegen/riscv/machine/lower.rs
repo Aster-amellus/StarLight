@@ -298,15 +298,27 @@ impl<'a> LowerContext<'a> {
                 true_target,
             } => {
                 let value = self.lower_operand(discr, MirType::I32)?;
-                self.inst(
-                    MachineOpcode::Rv(RvOpcode::Beq),
-                    vec![
-                        reg(value),
-                        reg(MachineReg::phys(ZERO)),
-                        MachineOperand::block(self.block(*false_target)?),
-                    ],
-                );
-                self.jump(*true_target)?;
+                if self.block(*true_target)? == self.current_block {
+                    self.inst(
+                        MachineOpcode::Rv(RvOpcode::Bne),
+                        vec![
+                            reg(value),
+                            reg(MachineReg::phys(ZERO)),
+                            MachineOperand::block(self.block(*true_target)?),
+                        ],
+                    );
+                    self.jump(*false_target)?;
+                } else {
+                    self.inst(
+                        MachineOpcode::Rv(RvOpcode::Beq),
+                        vec![
+                            reg(value),
+                            reg(MachineReg::phys(ZERO)),
+                            MachineOperand::block(self.block(*false_target)?),
+                        ],
+                    );
+                    self.jump(*true_target)?;
+                }
             }
             LirTerminator::Call {
                 callee,
@@ -362,6 +374,19 @@ impl<'a> LowerContext<'a> {
 
         let lhs = self.lower_operand(lhs, MirType::I32)?;
         let rhs = self.lower_operand(rhs, MirType::I32)?;
+        if self.block(true_target)? == self.current_block {
+            let (opcode, lhs, rhs) = true_compare_branch(op, lhs, rhs);
+            self.inst(
+                MachineOpcode::Rv(opcode),
+                vec![
+                    reg(lhs),
+                    reg(rhs),
+                    MachineOperand::block(self.block(true_target)?),
+                ],
+            );
+            self.jump(false_target)?;
+            return Ok(());
+        }
         let (opcode, lhs, rhs) = false_compare_branch(op, lhs, rhs);
         self.inst(
             MachineOpcode::Rv(opcode),
@@ -383,6 +408,19 @@ impl<'a> LowerContext<'a> {
         true_target: LirBlockId,
     ) -> Result<(), CompileError> {
         let (opcode, lhs, rhs) = false_zero_compare_branch(op, value);
+        if self.block(true_target)? == self.current_block {
+            let (opcode, lhs, rhs) = true_zero_compare_branch(op, value);
+            self.inst(
+                MachineOpcode::Rv(opcode),
+                vec![
+                    reg(lhs),
+                    reg(rhs),
+                    MachineOperand::block(self.block(true_target)?),
+                ],
+            );
+            self.jump(false_target)?;
+            return Ok(());
+        }
         self.inst(
             MachineOpcode::Rv(opcode),
             vec![
@@ -1853,6 +1891,22 @@ fn false_compare_branch(
     }
 }
 
+fn true_compare_branch(
+    op: MirBinaryOp,
+    lhs: MachineReg,
+    rhs: MachineReg,
+) -> (RvOpcode, MachineReg, MachineReg) {
+    match op {
+        MirBinaryOp::Eq => (RvOpcode::Beq, lhs, rhs),
+        MirBinaryOp::Ne => (RvOpcode::Bne, lhs, rhs),
+        MirBinaryOp::Lt => (RvOpcode::Blt, lhs, rhs),
+        MirBinaryOp::Le => (RvOpcode::Bge, rhs, lhs),
+        MirBinaryOp::Gt => (RvOpcode::Blt, rhs, lhs),
+        MirBinaryOp::Ge => (RvOpcode::Bge, lhs, rhs),
+        _ => unreachable!("is_comparison_op filtered non-compare op"),
+    }
+}
+
 fn false_zero_compare_branch(
     op: MirBinaryOp,
     value: MachineReg,
@@ -1864,6 +1918,21 @@ fn false_zero_compare_branch(
         MirBinaryOp::Le => (RvOpcode::Blt, MachineReg::phys(ZERO), value),
         MirBinaryOp::Gt => (RvOpcode::Bge, MachineReg::phys(ZERO), value),
         MirBinaryOp::Ge => (RvOpcode::Blt, value, MachineReg::phys(ZERO)),
+        _ => unreachable!("is_comparison_op filtered non-compare op"),
+    }
+}
+
+fn true_zero_compare_branch(
+    op: MirBinaryOp,
+    value: MachineReg,
+) -> (RvOpcode, MachineReg, MachineReg) {
+    match op {
+        MirBinaryOp::Eq => (RvOpcode::Beq, value, MachineReg::phys(ZERO)),
+        MirBinaryOp::Ne => (RvOpcode::Bne, value, MachineReg::phys(ZERO)),
+        MirBinaryOp::Lt => (RvOpcode::Blt, value, MachineReg::phys(ZERO)),
+        MirBinaryOp::Le => (RvOpcode::Bge, MachineReg::phys(ZERO), value),
+        MirBinaryOp::Gt => (RvOpcode::Blt, MachineReg::phys(ZERO), value),
+        MirBinaryOp::Ge => (RvOpcode::Bge, value, MachineReg::phys(ZERO)),
         _ => unreachable!("is_comparison_op filtered non-compare op"),
     }
 }
@@ -2049,6 +2118,24 @@ int f(int n) {
         assert_eq!(gt.0, RvOpcode::Bge);
         assert_eq!(gt.1, MachineReg::phys(super::super::target::A1));
         assert_eq!(gt.2, MachineReg::phys(super::super::target::A0));
+
+        let true_le = true_compare_branch(
+            MirBinaryOp::Le,
+            MachineReg::phys(super::super::target::A0),
+            MachineReg::phys(super::super::target::A1),
+        );
+        assert_eq!(true_le.0, RvOpcode::Bge);
+        assert_eq!(true_le.1, MachineReg::phys(super::super::target::A1));
+        assert_eq!(true_le.2, MachineReg::phys(super::super::target::A0));
+
+        let true_gt = true_compare_branch(
+            MirBinaryOp::Gt,
+            MachineReg::phys(super::super::target::A0),
+            MachineReg::phys(super::super::target::A1),
+        );
+        assert_eq!(true_gt.0, RvOpcode::Blt);
+        assert_eq!(true_gt.1, MachineReg::phys(super::super::target::A1));
+        assert_eq!(true_gt.2, MachineReg::phys(super::super::target::A0));
     }
 
     #[test]

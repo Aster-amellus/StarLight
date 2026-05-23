@@ -904,6 +904,15 @@ RISC-V backend: target-specific peephole and ABI lowering
   memory-aware unroll 成本模型处理；`--print-pass-stats` 会输出候选数、
   成功展开数和主要拒绝原因，例如 `rejected_memory`、`rejected_size`、
   `rejected_scalar_recurrence`、`rejected_no_induction`；
+- `LoopRotate`：在所有 loop-address/SCEV/unroll/call-hoist pass 之后运行，
+  只改最终 CFG 形态。它把有唯一 goto preheader、单 backedge、单 loop entry、
+  header 只含短 compare/copy temp 链的 top-tested loop 改成 first-iteration
+  guard 加 latch-tested loop：原 header 保留首次条件检查，latch 用 fresh
+  temp 复制 header 条件链并直接 branch 回 body 或退出。fresh temp 保证
+  Machine lowering 仍能把 compare/copy/SwitchBool 融合成 `blt`/`bge` 这类
+  直接比较分支，而不是退化成 `slt + bne`。这样不影响前面的 loop analysis，
+  但能让后端把热自循环降成单条条件回跳，避免 BOOM v3 上每轮
+  `cond branch + unconditional jump` 的前端开销；
 - `run_o1_passes` 在 `ReductionExpand` / `LoopUnroll` 后重跑 scalar cleanup。
   loop 复制后的 MIR 必须先清掉局部 copy 和死 temp，再进入 SSA/LIR 和
   寄存器分配；memory/loop-address pass 不在这个阶段二次运行；

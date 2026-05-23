@@ -31,6 +31,7 @@ use starlight_compiler::mir::passes::loop_bound::LoopEarlyExitBound;
 use starlight_compiler::mir::passes::loop_call_hoist::LoopInvariantCallHoist;
 use starlight_compiler::mir::passes::loop_const::LoopConstMaterialize;
 use starlight_compiler::mir::passes::loop_global::LoopGlobalValueHoist;
+use starlight_compiler::mir::passes::loop_rotate::LoopRotate;
 use starlight_compiler::mir::passes::loop_simplify::LoopSimplify;
 use starlight_compiler::mir::passes::loop_unroll::LoopUnroll;
 use starlight_compiler::mir::passes::reduction_expand::ReductionExpand;
@@ -259,6 +260,87 @@ fn loop_simplify_inserts_unique_preheader_for_conditional_loop_entry() {
     assert_eq!(
         test_block(function, 2).terminator,
         Terminator::Goto(BasicBlockId::from_raw(1))
+    );
+}
+
+#[test]
+fn loop_rotate_turns_top_test_loop_into_latch_test() {
+    let mut locals = Arena::new();
+    let i = push_i32_local(&mut locals, "i");
+    let cmp = push_temp_i32_local(&mut locals, "cmp");
+    let next = push_temp_i32_local(&mut locals, "next");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(i, 0)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(cmp),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(i), const_i32(100)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(cmp),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(next),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(i), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(i),
+                rvalue: Rvalue::Use(copy_local(next)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(i))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = LoopRotate;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    assert_eq!(
+        test_block(function, 1).terminator,
+        Terminator::SwitchBool {
+            discr: copy_local(cmp),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        }
+    );
+
+    let latch = test_block(function, 2);
+    assert_eq!(latch.statements.len(), 3);
+    let Statement::Assign {
+        place: Place::Local(latch_cmp),
+        rvalue,
+    } = &latch.statements[2]
+    else {
+        panic!("expected cloned latch compare");
+    };
+    assert_ne!(*latch_cmp, cmp);
+    assert_eq!(
+        rvalue,
+        &binary_i32(MirBinaryOp::Lt, copy_local(i), const_i32(100))
+    );
+    assert_eq!(
+        latch.terminator,
+        Terminator::SwitchBool {
+            discr: copy_local(*latch_cmp),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        }
     );
 }
 
