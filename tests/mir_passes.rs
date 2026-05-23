@@ -22,7 +22,7 @@ use starlight_compiler::mir::passes::defer_zero_init::DeferZeroInit;
 use starlight_compiler::mir::passes::digit_extract::DigitExtract;
 use starlight_compiler::mir::passes::function_dce::FunctionDce;
 use starlight_compiler::mir::passes::inline_const_return::InlineConstReturn;
-use starlight_compiler::mir::passes::inline_small::InlineSmall;
+use starlight_compiler::mir::passes::inline_small::{InlineSelfRecursiveOnce, InlineSmall};
 use starlight_compiler::mir::passes::inst_simplify::InstSimplify;
 use starlight_compiler::mir::passes::licm::LicmLite;
 use starlight_compiler::mir::passes::load_materialize::MaterializeRepeatedLoads;
@@ -5417,6 +5417,67 @@ fn inline_small_rejects_recursive_candidates() {
 }
 
 #[test]
+fn inline_self_recursive_once_expands_one_current_level() {
+    let mut symbols = SymbolTable::new();
+    let recursive = symbols.alloc(function_symbol(
+        "recursive",
+        FunctionSig {
+            ret: HirType::I32,
+            params: Vec::new(),
+        },
+    ));
+
+    let mut locals = Arena::new();
+    let call_result = push_temp_i32_local(&mut locals, "call_result");
+    let next_result = push_temp_i32_local(&mut locals, "next_result");
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Call {
+            callee: recursive,
+            args: Vec::new(),
+            destination: Some(Place::Local(call_result)),
+            target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(next_result),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_local(call_result), const_i32(1)),
+        }],
+        terminator: Terminator::Return(Some(copy_local(next_result))),
+    });
+
+    let mut program = MirProgram {
+        symbols,
+        globals: Vec::new(),
+        functions: vec![MirFunction {
+            symbol: recursive,
+            sig: FunctionSig {
+                ret: HirType::I32,
+                params: Vec::new(),
+            },
+            locals,
+            blocks,
+            entry: BasicBlockId::from_raw(0),
+        }],
+    };
+
+    let mut pass = InlineSelfRecursiveOnce;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    assert!(function.blocks.len() > 2);
+    assert!(matches!(
+        test_block(function, 0).terminator,
+        Terminator::Goto(_)
+    ));
+    assert_eq!(self_call_count(function, recursive), 1);
+}
+
+#[test]
 fn tail_recursion_elim_uses_loop_locals_not_entry_params() {
     let mut symbols = SymbolTable::new();
     let fun = symbols.alloc(function_symbol(
@@ -9077,6 +9138,19 @@ fn local_named(function: &MirFunction, name: &str) -> LocalId {
         }
     }
     panic!("missing local {name}");
+}
+
+fn self_call_count(function: &MirFunction, symbol: SymbolId) -> usize {
+    function
+        .blocks
+        .iter()
+        .filter(|(_, block)| {
+            matches!(
+                block.terminator,
+                Terminator::Call { callee, .. } if callee == symbol
+            )
+        })
+        .count()
 }
 
 fn symbol_table_with_main() -> (SymbolTable, SymbolId) {

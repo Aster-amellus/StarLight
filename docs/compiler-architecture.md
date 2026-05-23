@@ -818,6 +818,12 @@ RISC-V backend: target-specific peephole and ABI lowering
   表达式的 tiny leaf helper，pass 使用更高的 caller block/statement 预算；
   这用于消掉 `crypto-*` 中已经被其他 helper 内联后残留的 `_and` 这类一行
   wrapper。递归判定和普通小函数预算仍保持原来的保守边界；
+- `InlineSelfRecursiveOnce`：在 `TailRecursionElim` 后运行，只对小型、
+  无本地聚合 object、无内存写、且除自递归外没有其他 call 的函数做一层
+  partial recursive inline。它只展开 pass 开始时已经存在的自递归 call，
+  克隆体中新产生的递归 call 留给运行时继续执行，因此代码增长有硬上限。
+  这个 pass 针对 `knapsack_naive` 这类 naive recursion 的 call overhead 和
+  重复地址计算，避免把普通递归函数无限展开；
 - `InlineConstReturn`：在 late scalar cleanup 后运行，收集已经被前序 pass
   简化成“单 block、无 statement、直接返回常量”的 helper，把对应 call
   terminator 改成常量赋值加 `Goto`。该 pass 不执行函数体，只接受已经

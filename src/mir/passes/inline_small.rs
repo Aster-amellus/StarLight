@@ -8,6 +8,7 @@ use crate::mir::{
 };
 
 pub struct InlineSmall;
+pub struct InlineSelfRecursiveOnce;
 
 const MAX_INLINE_BLOCKS: usize = 64;
 const MAX_INLINE_STATEMENTS: usize = 640;
@@ -19,6 +20,19 @@ const MAX_LOOP_CALLEE_STATEMENTS_IN_LARGE_CALLER: usize = 160;
 const MAX_TINY_LEAF_STATEMENTS: usize = 6;
 const MAX_TINY_LEAF_CALLER_BLOCKS_AFTER_INLINE: usize = 256;
 const MAX_TINY_LEAF_CALLER_STATEMENTS_AFTER_INLINE: usize = 4096;
+const MAX_SELF_RECURSIVE_INLINE_BLOCKS: usize = 16;
+const MAX_SELF_RECURSIVE_INLINE_STATEMENTS: usize = 96;
+const MAX_SELF_RECURSIVE_INLINE_SITES: usize = 2;
+const MAX_SELF_RECURSIVE_BLOCKS_AFTER_INLINE: usize = 64;
+const MAX_SELF_RECURSIVE_STATEMENTS_AFTER_INLINE: usize = 512;
+
+#[derive(Clone)]
+struct InlineSite {
+    block: BasicBlockId,
+    args: Vec<Operand>,
+    destination: Option<Place>,
+    target: BasicBlockId,
+}
 
 impl MirPass for InlineSmall {
     fn name(&self) -> &'static str {
@@ -46,6 +60,19 @@ impl MirPass for InlineSmall {
             if !changed {
                 break;
             }
+        }
+        Ok(())
+    }
+}
+
+impl MirPass for InlineSelfRecursiveOnce {
+    fn name(&self) -> &'static str {
+        "inline-self-recursive-once"
+    }
+
+    fn run(&mut self, program: &mut MirProgram) -> Result<(), CompileError> {
+        for function in &mut program.functions {
+            inline_self_recursive_once(function)?;
         }
         Ok(())
     }
@@ -93,6 +120,78 @@ fn inline_function(
     Ok(changed)
 }
 
+fn inline_self_recursive_once(function: &mut MirFunction) -> Result<bool, CompileError> {
+    let sites = self_recursive_inline_sites(function);
+    if !self_recursive_inline_is_profitable(function, &sites) {
+        return Ok(false);
+    }
+
+    let callee = function.clone();
+    for site in sites {
+        inline_call(
+            function,
+            site.block,
+            &callee,
+            &site.args,
+            site.destination.as_ref(),
+            site.target,
+        )?;
+    }
+    Ok(true)
+}
+
+fn self_recursive_inline_sites(function: &MirFunction) -> Vec<InlineSite> {
+    function
+        .blocks
+        .iter()
+        .filter_map(|(block_id, block)| {
+            let Terminator::Call {
+                callee,
+                args,
+                destination,
+                target,
+            } = &block.terminator
+            else {
+                return None;
+            };
+            (*callee == function.symbol).then(|| InlineSite {
+                block: block_id,
+                args: args.clone(),
+                destination: destination.clone(),
+                target: *target,
+            })
+        })
+        .collect()
+}
+
+fn self_recursive_inline_is_profitable(function: &MirFunction, sites: &[InlineSite]) -> bool {
+    if sites.is_empty() || sites.len() > MAX_SELF_RECURSIVE_INLINE_SITES {
+        return false;
+    }
+    if function.blocks.len() > MAX_SELF_RECURSIVE_INLINE_BLOCKS {
+        return false;
+    }
+    if function
+        .locals
+        .iter()
+        .any(|(_, local)| local.object.is_some())
+    {
+        return false;
+    }
+    if function_has_memory_write(function) || function_calls_non_self(function) {
+        return false;
+    }
+
+    let statements = function_statement_count(function);
+    if statements > MAX_SELF_RECURSIVE_INLINE_STATEMENTS {
+        return false;
+    }
+    let added_blocks = function.blocks.len().saturating_mul(sites.len());
+    let added_statements = statements.saturating_mul(sites.len());
+    function.blocks.len() + added_blocks <= MAX_SELF_RECURSIVE_BLOCKS_AFTER_INLINE
+        && statements + added_statements <= MAX_SELF_RECURSIVE_STATEMENTS_AFTER_INLINE
+}
+
 fn inline_call_is_profitable(caller: &MirFunction, callee: &MirFunction) -> bool {
     let caller_statements = function_statement_count(caller);
     let callee_statements = function_statement_count(callee);
@@ -115,6 +214,24 @@ fn inline_call_is_profitable(caller: &MirFunction, callee: &MirFunction) -> bool
         return false;
     }
     true
+}
+
+fn function_has_memory_write(function: &MirFunction) -> bool {
+    function.blocks.iter().any(|(_, block)| {
+        block.statements.iter().any(|statement| match statement {
+            Statement::Assign { place, .. } => !matches!(place, Place::Local(_)),
+            Statement::Store { .. } | Statement::ZeroInit { .. } => true,
+        })
+    })
+}
+
+fn function_calls_non_self(function: &MirFunction) -> bool {
+    function.blocks.iter().any(|(_, block)| {
+        matches!(
+            block.terminator,
+            Terminator::Call { callee, .. } if callee != function.symbol
+        )
+    })
 }
 
 fn is_tiny_leaf_candidate(function: &MirFunction, statement_count: usize) -> bool {

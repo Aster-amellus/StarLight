@@ -20,6 +20,7 @@ pub fn o1_pipeline() -> Vec<Box<dyn MirPass>> {
         Box::new(bit_loop::BitLoopCallSimplify),
         Box::new(inline_small::InlineSmall),
         Box::new(tail_recursion::TailRecursionElim),
+        Box::new(inline_small::InlineSelfRecursiveOnce),
         Box::new(inline_small::InlineSmall),
         Box::new(function_dce::FunctionDce),
         Box::new(cfg::SimplifyCfg),
