@@ -26,9 +26,6 @@ environment:
   STARLIGHT_DOCKER_PROXY    proxy host:port or URL, e.g. 127.0.0.1:7890
   STARLIGHT_DOCKER_BUILD    set to 0 to skip docker build
   STARLIGHT_OPT             compiler optimization flag override; functional/case default none, bench default -O1
-  STARLIGHT_DISABLE_SSA_LIR set to 1 to skip SSA-LIR candidate selection
-  STARLIGHT_FORCE_SSA_LIR   set to 1 to force SSA-LIR candidates when -O1 builds them
-  STARLIGHT_SSA_LIR_STATS   set to 1 to print per-function SSA-LIR selector diagnostics
   STARLIGHT_MIR_MAX_PASSES  run only the first N MIR O1 passes, for bisection
   STARLIGHT_SKIP_BENCH      set to 1 to skip all GCC bench suites in all mode
   STARLIGHT_SKIP_NEO        set to 1 to skip neo functional in all mode
@@ -71,9 +68,6 @@ if [[ -n "${STARLIGHT_OPT+x}" ]]; then
 fi
 
 for var in \
-  STARLIGHT_DISABLE_SSA_LIR \
-  STARLIGHT_FORCE_SSA_LIR \
-  STARLIGHT_SSA_LIR_STATS \
   STARLIGHT_MIR_MAX_PASSES \
   STARLIGHT_SKIP_BENCH \
   STARLIGHT_SKIP_NEO \

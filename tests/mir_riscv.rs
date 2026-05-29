@@ -20,32 +20,28 @@ fn optimized_lir_asm(source: &str) -> String {
 fn has_addiw_imm(asm: &str, imm: i32) -> bool {
     asm.lines().any(|line| {
         let line = line.trim();
-        line.ends_with(&format!(", {imm}"))
-            && (line.starts_with("addiw ") || line.starts_with("c.addiw "))
+        line.ends_with(&format!(", {imm}")) && line.starts_with("addiw ")
     })
 }
 
 fn has_load_offset(asm: &str, offset: i32) -> bool {
     asm.lines().any(|line| {
         let line = line.trim();
-        (line.starts_with("lw ") || line.starts_with("c.lw "))
-            && line.contains(&format!("{offset}("))
+        line.starts_with("lw ") && line.contains(&format!("{offset}("))
     })
 }
 
 fn has_load_from_base(asm: &str, base: &str) -> bool {
     asm.lines().any(|line| {
         let line = line.trim();
-        (line.starts_with("lw ") || line.starts_with("c.lw "))
-            && line.ends_with(&format!("({base})"))
+        line.starts_with("lw ") && line.ends_with(&format!("({base})"))
     })
 }
 
 fn has_store_offset(asm: &str, offset: i32) -> bool {
     asm.lines().any(|line| {
         let line = line.trim();
-        (line.starts_with("sw ") || line.starts_with("c.sw "))
-            && line.contains(&format!("{offset}("))
+        line.starts_with("sw ") && line.contains(&format!("{offset}("))
     })
 }
 

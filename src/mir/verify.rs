@@ -1,5 +1,6 @@
 use crate::error::CompileError;
 use crate::hir::{ConstValue, HirType, ScalarType};
+use crate::mir::core::cfg::terminator_successors;
 use crate::mir::{
     BasicBlock, BasicBlockId, MirFunction, MirProgram, MirType, Operand, Place, Rvalue, Statement,
     Terminator,
@@ -279,25 +280,9 @@ fn reachable_blocks(function: &MirFunction) -> Vec<bool> {
         let Some(block) = function.blocks.get(block_id) else {
             continue;
         };
-        push_successors(&block.terminator, &mut stack);
+        stack.extend(terminator_successors(&block.terminator));
     }
     reachable
-}
-
-fn push_successors(terminator: &Terminator, out: &mut Vec<BasicBlockId>) {
-    match terminator {
-        Terminator::Goto(target) => out.push(*target),
-        Terminator::SwitchBool {
-            false_target,
-            true_target,
-            ..
-        } => {
-            out.push(*false_target);
-            out.push(*true_target);
-        }
-        Terminator::Call { target, .. } => out.push(*target),
-        Terminator::Return(_) | Terminator::Unreachable => {}
-    }
 }
 
 fn rvalue_type(

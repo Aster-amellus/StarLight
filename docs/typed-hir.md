@@ -8,12 +8,12 @@
 
 ```text
 parse -> AST -> typed HIR check/dump
-parse -> AST -> typed HIR -> CFG MIR -> LIR -> RISC-V backend
+parse -> AST -> typed HIR -> CFG MIR -> SSA -> LIR -> RISC-V backend
 ```
 
-旧的 AST 直出汇编后端已删除，因此 `compile_to_asm` 通过 HIR、MIR
-和 LIR 降级。`-O1` 会在 MIR 后运行优化，并按函数在直接 LIR 与
-SSA-to-LIR 之间选择更便宜的候选。
+旧的 AST 直出汇编后端已删除，因此 `compile_to_asm` 通过 HIR、MIR、
+SSA 和 LIR 降级。`-O1` 会在 MIR 后运行优化，并在 SSA/LIR 上继续做
+标量和后端前清理。
 
 ## 模块布局
 

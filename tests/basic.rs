@@ -1,4 +1,15 @@
-use starlight_compiler::{CompileOptions, compile_to_asm};
+use starlight_compiler::collection::Id;
+use starlight_compiler::{
+    CompileOptions, CompilerDebugOptions, compile_to_asm, compile_to_asm_with_debug,
+};
+
+#[test]
+fn ids_order_by_raw_value() {
+    let a = Id::<u8>::from_raw(1);
+    let b = Id::<u8>::from_raw(2);
+
+    assert!(a < b);
+}
 
 #[test]
 fn emits_minimal_main() {
@@ -10,6 +21,27 @@ fn emits_minimal_main() {
     assert!(asm.contains(".globl main"));
     assert!(asm.contains("li a0, 0"));
     assert!(asm.contains("\tret"));
+}
+
+#[test]
+fn verify_each_debug_builds_full_pipeline() {
+    let source = r#"
+        int inc(int x) { return x + 1; }
+        int main() {
+            int a[2] = {1, 2};
+            return inc(a[0]);
+        }
+    "#;
+    let mut debug = CompilerDebugOptions::default();
+    debug.mir.verify_each = true;
+    debug.verify_ssa = true;
+    debug.verify_lir = true;
+
+    let asm = match compile_to_asm_with_debug(source, CompileOptions { optimize: true }, &debug) {
+        Ok(asm) => asm,
+        Err(err) => panic!("{err}"),
+    };
+    assert!(asm.contains(".globl main"));
 }
 
 #[test]
@@ -94,11 +126,8 @@ fn indexes_pointer_params_by_loaded_pointer() {
     let read = asm.split("\nmain:").next().unwrap_or("");
     // Indexing a pointer parameter must use the loaded pointer value, not the
     // address of the parameter's stack slot.
-    assert!(read.contains("\tlw ") || read.contains("\tc.lw "), "{read}");
-    assert!(
-        read.contains("4(") || read.contains("\tc.addi a0, 4\n\tc.lw a0, 0(a0)"),
-        "{read}"
-    );
+    assert!(read.contains("\tlw "), "{read}");
+    assert!(read.contains("4("), "{read}");
     assert!(!read.contains("\taddi a0, s0,"));
 }
 
@@ -136,12 +165,9 @@ fn writes_simple_i32_assignments_directly_to_allocated_registers() {
         Err(err) => panic!("{err}"),
     };
     assert!(!asm.contains("\taddiw t0, t0, 7"));
-    assert!(!asm.contains("\tc.addiw t0, 7"));
     assert!(
         (0..=7).any(|index| asm.contains(&format!("\taddiw a{index}, a{index}, 7")))
-            || (0..=7).any(|index| asm.contains(&format!("\tc.addiw a{index}, 7")))
             || (1..=11).any(|index| asm.contains(&format!("\taddiw s{index}, s{index}, 7")))
-            || (1..=11).any(|index| asm.contains(&format!("\tc.addiw s{index}, 7")))
     );
 }
 

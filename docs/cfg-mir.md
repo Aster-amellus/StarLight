@@ -6,11 +6,12 @@ CFG MIR 是 StarLight 的第一个显式控制流图 IR。它可以被构建并�
 当前流水线是：
 
 ```text
-source -> AST -> typed HIR -> CFG MIR -> LIR -> RISC-V lowering
+source -> AST -> typed HIR -> CFG MIR -> MirSSA -> LIR -> RISC-V lowering
 ```
 
-`-O1` 会在 MIR 后运行目标无关优化；随后默认后端构造直接 LIR 与
-SSA-to-LIR 候选，并按函数选择更便宜的 LIR。MIR 不再直接发射汇编。
+`-O1` 会先运行 MIR 目标无关优化，再构造 SSA、执行 SSA cleanup、降到
+LIR 并运行 LIR cleanup。MIR 不再直接发射汇编，也不再保留 direct
+MIR-to-LIR 候选路径。
 
 ## 目标
 
@@ -310,7 +311,12 @@ MIR pass 基础设施已经存在于 `src/mir/passes/`：
 
 ```rust
 pub trait MirPass {
-    fn name(&self) -> &'static str;
+    fn info(&self) -> PassInfo;
+    fn run_with_context(
+        &mut self,
+        program: &mut MirProgram,
+        ctx: &mut MirPassContext,
+    ) -> Result<PreservedAnalyses, CompileError>;
     fn run(&mut self, program: &mut MirProgram) -> Result<(), CompileError>;
 }
 

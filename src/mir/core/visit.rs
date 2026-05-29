@@ -1,0 +1,279 @@
+use crate::mir::{LocalId, Operand, Place, Rvalue, Statement, Terminator};
+
+pub fn visit_place_operands_mut(place: &mut Place, f: &mut impl FnMut(&mut Operand)) {
+    match place {
+        Place::Index { base, index, .. } => {
+            visit_place_operands_mut(base, f);
+            f(index);
+        }
+        Place::Local(_) | Place::Global(_) | Place::Deref(_) => {}
+    }
+}
+
+pub fn visit_operand_uses_mut(operand: &mut Operand, f: &mut impl FnMut(&mut Operand)) {
+    f(operand);
+    match operand {
+        Operand::Copy(place) | Operand::Move(place) => visit_place_operands_mut(place, f),
+        Operand::Const(_) => {}
+    }
+}
+
+pub fn visit_rvalue_operands_mut(rvalue: &mut Rvalue, f: &mut impl FnMut(&mut Operand)) {
+    match rvalue {
+        Rvalue::Use(operand) => visit_operand_uses_mut(operand, f),
+        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => visit_operand_uses_mut(arg, f),
+        Rvalue::Binary { lhs, rhs, .. } => {
+            visit_operand_uses_mut(lhs, f);
+            visit_operand_uses_mut(rhs, f);
+        }
+        Rvalue::AddressOf(place) | Rvalue::Load(place) => visit_place_operands_mut(place, f),
+    }
+}
+
+pub fn visit_statement_operands_mut(statement: &mut Statement, f: &mut impl FnMut(&mut Operand)) {
+    match statement {
+        Statement::Assign { place, rvalue } => {
+            visit_place_operands_mut(place, f);
+            visit_rvalue_operands_mut(rvalue, f);
+        }
+        Statement::Store { address, value, .. } => {
+            visit_operand_uses_mut(address, f);
+            visit_operand_uses_mut(value, f);
+        }
+        Statement::ZeroInit { place, .. } => visit_place_operands_mut(place, f),
+    }
+}
+
+pub fn visit_terminator_operands_mut(
+    terminator: &mut Terminator,
+    f: &mut impl FnMut(&mut Operand),
+) {
+    match terminator {
+        Terminator::SwitchBool { discr, .. } => visit_operand_uses_mut(discr, f),
+        Terminator::Call {
+            args, destination, ..
+        } => {
+            for arg in args {
+                visit_operand_uses_mut(arg, f);
+            }
+            if let Some(destination) = destination {
+                visit_place_operands_mut(destination, f);
+            }
+        }
+        Terminator::Return(Some(value)) => visit_operand_uses_mut(value, f),
+        Terminator::Goto(_) | Terminator::Return(None) | Terminator::Unreachable => {}
+    }
+}
+
+pub fn visit_place_read_locals(place: &Place, f: &mut impl FnMut(LocalId)) {
+    match place {
+        Place::Local(local) | Place::Deref(local) => f(*local),
+        Place::Global(_) => {}
+        Place::Index { base, index, .. } => {
+            visit_place_read_locals(base, f);
+            visit_operand_locals(index, f);
+        }
+    }
+}
+
+pub fn visit_place_write_locals(place: &Place, f: &mut impl FnMut(LocalId)) {
+    match place {
+        Place::Local(_) | Place::Global(_) => {}
+        Place::Deref(local) => f(*local),
+        Place::Index { base, index, .. } => {
+            visit_place_read_locals(base, f);
+            visit_operand_locals(index, f);
+        }
+    }
+}
+
+pub fn visit_operand_locals(operand: &Operand, f: &mut impl FnMut(LocalId)) {
+    match operand {
+        Operand::Const(_) => {}
+        Operand::Copy(place) | Operand::Move(place) => visit_place_read_locals(place, f),
+    }
+}
+
+pub fn visit_rvalue_locals(rvalue: &Rvalue, f: &mut impl FnMut(LocalId)) {
+    match rvalue {
+        Rvalue::Use(operand) => visit_operand_locals(operand, f),
+        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => visit_operand_locals(arg, f),
+        Rvalue::Binary { lhs, rhs, .. } => {
+            visit_operand_locals(lhs, f);
+            visit_operand_locals(rhs, f);
+        }
+        Rvalue::AddressOf(place) | Rvalue::Load(place) => visit_place_read_locals(place, f),
+    }
+}
+
+pub fn visit_statement_use_locals(statement: &Statement, f: &mut impl FnMut(LocalId)) {
+    match statement {
+        Statement::Assign { place, rvalue } => {
+            visit_place_write_locals(place, f);
+            visit_rvalue_locals(rvalue, f);
+        }
+        Statement::Store { address, value, .. } => {
+            visit_operand_locals(address, f);
+            visit_operand_locals(value, f);
+        }
+        Statement::ZeroInit { place, .. } => visit_place_write_locals(place, f),
+    }
+}
+
+pub fn visit_terminator_use_locals(terminator: &Terminator, f: &mut impl FnMut(LocalId)) {
+    match terminator {
+        Terminator::Goto(_) | Terminator::Unreachable => {}
+        Terminator::SwitchBool { discr, .. } => visit_operand_locals(discr, f),
+        Terminator::Call {
+            args, destination, ..
+        } => {
+            for arg in args {
+                visit_operand_locals(arg, f);
+            }
+            if let Some(destination) = destination {
+                visit_place_write_locals(destination, f);
+            }
+        }
+        Terminator::Return(Some(value)) => visit_operand_locals(value, f),
+        Terminator::Return(None) => {}
+    }
+}
+
+pub fn statement_def_place(statement: &Statement) -> Option<&Place> {
+    match statement {
+        Statement::Assign { place, .. } | Statement::ZeroInit { place, .. } => Some(place),
+        Statement::Store { .. } => None,
+    }
+}
+
+pub fn statement_def_place_mut(statement: &mut Statement) -> Option<&mut Place> {
+    match statement {
+        Statement::Assign { place, .. } | Statement::ZeroInit { place, .. } => Some(place),
+        Statement::Store { .. } => None,
+    }
+}
+
+pub fn statement_defines_local(statement: &Statement, local: LocalId) -> bool {
+    matches!(statement_def_place(statement), Some(Place::Local(def)) if *def == local)
+}
+
+pub fn statement_reads_local(statement: &Statement, local: LocalId) -> bool {
+    match statement {
+        // The written place is not always a pure def: `a[i] = x` also reads the
+        // address expression `i`. Keeping that split explicit avoids alias and
+        // MemorySSA mistakes in loop transforms.
+        Statement::Assign { place, rvalue } => {
+            place_address_uses_local(place, local) || rvalue_uses_local(rvalue, local)
+        }
+        Statement::Store { address, value, .. } => {
+            operand_value_uses_local(address, local) || operand_value_uses_local(value, local)
+        }
+        Statement::ZeroInit { place, .. } => place_address_uses_local(place, local),
+    }
+}
+
+pub fn terminator_reads_local(terminator: &Terminator, local: LocalId) -> bool {
+    match terminator {
+        Terminator::SwitchBool { discr, .. } => operand_value_uses_local(discr, local),
+        Terminator::Call {
+            args, destination, ..
+        } => {
+            args.iter().any(|arg| operand_value_uses_local(arg, local))
+                || destination
+                    .as_ref()
+                    .is_some_and(|place| place_address_uses_local(place, local))
+        }
+        Terminator::Return(Some(value)) => operand_value_uses_local(value, local),
+        Terminator::Goto(_) | Terminator::Return(None) | Terminator::Unreachable => false,
+    }
+}
+
+pub fn statement_address_uses_local(statement: &Statement, local: LocalId) -> bool {
+    match statement {
+        Statement::Assign { place, rvalue } => {
+            place_address_uses_local(place, local) || rvalue_address_uses_local(rvalue, local)
+        }
+        Statement::Store { address, value, .. } => {
+            operand_address_uses_local(address, local) || operand_address_uses_local(value, local)
+        }
+        Statement::ZeroInit { place, .. } => place_address_uses_local(place, local),
+    }
+}
+
+pub fn terminator_address_uses_local(terminator: &Terminator, local: LocalId) -> bool {
+    match terminator {
+        Terminator::SwitchBool { discr, .. } => operand_address_uses_local(discr, local),
+        Terminator::Call {
+            args, destination, ..
+        } => {
+            args.iter()
+                .any(|arg| operand_address_uses_local(arg, local))
+                || destination
+                    .as_ref()
+                    .is_some_and(|place| place_address_uses_local(place, local))
+        }
+        Terminator::Return(Some(value)) => operand_address_uses_local(value, local),
+        Terminator::Goto(_) | Terminator::Return(None) | Terminator::Unreachable => false,
+    }
+}
+
+pub fn rvalue_address_uses_local(rvalue: &Rvalue, local: LocalId) -> bool {
+    match rvalue {
+        Rvalue::Use(operand) => operand_address_uses_local(operand, local),
+        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
+            operand_address_uses_local(arg, local)
+        }
+        Rvalue::Binary { lhs, rhs, .. } => {
+            operand_address_uses_local(lhs, local) || operand_address_uses_local(rhs, local)
+        }
+        Rvalue::AddressOf(place) | Rvalue::Load(place) => place_address_uses_local(place, local),
+    }
+}
+
+pub fn operand_address_uses_local(operand: &Operand, local: LocalId) -> bool {
+    match operand {
+        Operand::Const(_) => false,
+        Operand::Copy(place) | Operand::Move(place) => place_address_uses_local(place, local),
+    }
+}
+
+pub fn place_address_uses_local(place: &Place, local: LocalId) -> bool {
+    match place {
+        Place::Local(_) | Place::Global(_) => false,
+        Place::Deref(pointer) => *pointer == local,
+        Place::Index { base, index, .. } => {
+            place_value_uses_local(base, local) || operand_value_uses_local(index, local)
+        }
+    }
+}
+
+pub fn place_value_uses_local(place: &Place, local: LocalId) -> bool {
+    match place {
+        Place::Local(current) | Place::Deref(current) => *current == local,
+        Place::Global(_) => false,
+        Place::Index { base, index, .. } => {
+            place_value_uses_local(base, local) || operand_value_uses_local(index, local)
+        }
+    }
+}
+
+pub fn operand_value_uses_local(operand: &Operand, local: LocalId) -> bool {
+    match operand {
+        Operand::Const(_) => false,
+        Operand::Copy(place) | Operand::Move(place) => place_value_uses_local(place, local),
+    }
+}
+
+pub fn rvalue_uses_local(rvalue: &Rvalue, local: LocalId) -> bool {
+    match rvalue {
+        Rvalue::Use(operand) => operand_value_uses_local(operand, local),
+        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
+            operand_value_uses_local(arg, local)
+        }
+        Rvalue::Binary { lhs, rhs, .. } => {
+            operand_value_uses_local(lhs, local) || operand_value_uses_local(rhs, local)
+        }
+        Rvalue::AddressOf(place) => place_address_uses_local(place, local),
+        Rvalue::Load(place) => place_value_uses_local(place, local),
+    }
+}

@@ -78,7 +78,6 @@ OUT[b] = transfer_b(IN[b])
 
 StarLight 当前：
 
-- `SccpLite` 是轻量常量/可达性传播。
 - `LoadStoreForward`、`DeadStoreElim` 和 `LicmLite` 使用保守 alias facts。
 - `RangeFacts` 使用 i32 interval lattice；range-driven rewrite 只能消费
   区间上必然成立的事实，不能用字符串模式猜测。
@@ -111,9 +110,9 @@ SSA 好处：
 
 StarLight 的策略：
 
-- `-O1` 同时构造 direct LIR 和 SSA-LIR。
-- 对每个函数估计 SSA-LIR profitability。
-- 当 phi copy 压力和 LIR cost 可接受时才替换。
+- 默认后端统一经由 SSA-to-LIR。
+- phi copy 压力要在 SSA cleanup、SSA-to-LIR、LIR cleanup 或 Machine coalescing 中处理。
+- 不保留 direct MIR-to-LIR fallback 作为性能或正确性逃生路径。
 
 ## 别名分析与内存优化
 
@@ -218,7 +217,24 @@ header，且 loop 内没有 call，就可以在每个分支中使用同一条 po
 如果嵌套循环 exit 会经外层循环再回到同一个 inner preheader，single-use
 candidate 还必须满足更强的成本边界：递推步长大于 1，且 target place 不包含
 `Deref`。这保留 `a[j][i]` 这类大步长全局数组访问的收益，但不为 stride-1
-行扫描或形参数组派生地址增加额外 live pointer。
+行扫描或形参数组派生地址增加额外 live pointer。例外是同一个 innermost loop
+有 2 到 4 个 stride-1 co-walking direct array candidate：这些地址共享同一个
+induction，preheader 同时建立 row pointers，latch 同时 `+1` 元素推进。
+离散地看，这是把一组地址函数
+
+```text
+addr_m(k) = base_m + row_m * row_stride + k
+```
+
+同时改写成 recurrence
+
+```text
+ptr_m(0) = addr_m(0)
+ptr_m(k+1) = ptr_m(k) + 1
+```
+
+当候选数在小常数范围内时，新增 live pointer 数有上界，而每轮去掉的
+`row_stride * row + k` 地址计算也有同样数量级，适合矩阵行扫描类循环。
 
 同一个模型也适用于标量乘法：
 
@@ -235,94 +251,11 @@ x_{k+1} = x_k + c * step
 c * (i_k + step) = c * i_k + c * step  (mod 2^32)
 ```
 
-常量 materialization 也按 loop 成本模型保守处理。`LoopConstMaterialize`
-只提升同一 natural loop 中静态出现至少两次的非零比较常量；它不提升
-`add/sub/mul/div/rem` 常量，因为这些常量可能被 immediate lowering、
-power-of-two division/rem strength reduction 或更具体的 scalar recurrence
-消费。这个边界来自 `sort_search`：bubble-sort 外层和内层都比较 `9999`，
-把它放在 preheader 可避免热循环每轮重新 `li`，但把 `/ 2` 的常量提前则会
-挡住后端的 shift-based 除法优化。
-
-Loop rotation 是 CFG 等价变换，不改变迭代集合。top-tested loop 可写成：
-
-```text
-guard:
-  c_i = cond(state_i)
-  if !c_i exit else body
-
-body:
-  state_{i+1} = F(state_i)
-  goto guard
-```
-
-若 `guard` 是唯一 loop entry，回到 `guard` 的 loop 内 predecessor 只有一个
-latch，且 `guard` 中只有短的纯 compare/copy temp 链，那么可改写成：
-
-```text
-guard:
-  c_0 = cond(state_0)
-  if !c_0 exit else body
-
-body:
-  state_{i+1} = F(state_i)
-  c_{i+1} = cond(state_{i+1})
-  if c_{i+1} body else exit
-```
-
-离散地看，两个程序执行的 `body` 序列都是
-`state_0, state_1, ..., state_{n-1}`，其中 `n` 是最小满足
-`!cond(state_n)` 的自然数；`cond(state_k)` 的求值次数和相对 body 的顺序也
-保持一致。StarLight 把这个 pass 放在 loop 优化末尾，避免破坏
-loop-address/SCEV/unroll 对 header-tested loop 的识别。后端还会在
-`true_target == current_block` 时反向生成 branch，使 rotated latch 在布局后
-成为单条条件回跳，而不是 `branch + jump`。
-
-实现上 latch 不复用 header 的 compare temp，而是克隆一组 fresh temp。原因是
-Machine lowering 的 compare-branch fusion 要求 compare/copy 链上的 vreg 是
-单 use；如果 header 和 latch 共享同一个 bool temp，循环会从 `bge + jal`
-退化成 `slt + bne`，只能减少跳转，不能减少比较链长度。
-
-当前 LoopRotate 还要求函数没有本地聚合 object，且 loop body 是纯标量
-assign/branch。这个限制来自 crypto performance 子集的反例：大栈帧局部数组
-函数中，即使只旋转一个看似纯标量的内层循环，也会改变后端寄存器/栈帧压力并
-触发错误输出。放开这类 loop 之前，需要先把 Machine verifier 覆盖到 frame
-slot lifetime、spill/reload 和 CFG 变形后的 liveness。
-
-三角循环的 early-exit bound 是另一个纯 CFG 等价变换。原形态：
-
-```text
-while j < bound:
-  if i < j:
-    j = j + 1
-    continue
-  body(j)
-  j = j + 1
-```
-
-如果 `continue` 分支只有 `j++`，`j` 在 loop 外不再被读取，且 `i` 在该
-loop 内不被定义，那么对可观察内存/IO 来说，`j > i` 之后所有迭代都是空转。
-令迭代集合：
-
-```text
-D_old = { j | 0 <= j < bound }
-D_body = { j in D_old | j <= i }
-```
-
-原程序只在 `D_body` 上执行 `body`，在 `D_old \\ D_body` 上没有可观察副作用。
-因此可以把 `i < j` 的 true edge 从 skip block 改成 inner-loop exit：
-
-```text
-while j < bound:
-  if i < j:
-    break
-  body(j)
-  j = j + 1
-```
-
-这不会保持 `j` 的最终数值，所以 StarLight 只在 UseDef 证明 `j` 的所有 use
-都在 loop 内时启用。实现也保留两级 compare-branch，而不是把条件 materialize
-成 `j < bound && j <= i`，因为后者会在 BOOM/RV64GC 上增加 `slt/and` 指令并
-可能拖慢小样例。该 pass 当前主要覆盖 `transpose0/1/2` 的下三角复制循环。
+对 loop 的代码增长型变换已经从稳定流水线移除。当前默认优化只保留
+`LoopSimplify`、保守 LICM、地址 strength reduction 和标量 strength reduction；
+这些 pass 都要求唯一 preheader、清晰的 induction 状态和可解释的 alias 边界。
+如果未来恢复展开、旋转或提前退出类变换，必须先给出新的收益模型、统计 counter
+和 backend/liveness 验证，而不是复用已经退役的样例驱动规则。
 
 后续 SCEV-lite 应覆盖：
 
@@ -343,237 +276,6 @@ while j < bound:
   `i = i - 1; sum += a[i]` 的首轮访问是 `a[start - 1]`，不能用 preheader 中
   的 `&a[start]` 作为初始 pointer 后直接读 `*ptr`。
 - 不处理复杂多出口循环，除非能证明所有出口都维护同一 final state。
-
-## Affine SCoP And Polyhedral Legality
-
-多面体优化要求先把循环从任意 CFG 片段抽象成整数集合、访存映射和调度。
-StarLight 当前只建立保守的 SCoP-lite 分析，不做 loop interchange 或 tiling。
-
-单层 counted loop 可写成整数集合：
-
-```text
-D = { i in Z | start <= i < bound }
-```
-
-其中 `i` 是 loop induction 的 affine dimension，`start` 和 `bound` 可以是常量
-或 loop-invariant symbol。数组访问写成 affine map：
-
-```text
-A_access(i) = base[f(i, symbols)]
-```
-
-例如 `a[i] = i` 对应：
-
-```text
-D = { i | 0 <= i < 4 }
-W(a) = [i -> i]
-```
-
-两层 loop nest 使用两个 dimension：
-
-```text
-D = { (i, j) | 0 <= i < N and 0 <= j < M }
-W(a) = [(i, j) -> 4*i + j]
-```
-
-StarLight 当前能把一个内层 natural loop 完全包含于外层的 unit-step nest 记录成
-这样的二维 access map。第一版二维 dependence proof 只处理 row-major 形态：
-
-```text
-source(i, j) = C*i + j + c_s
-sink(p, q)   = C*p + q + c_t
-```
-
-并要求内层 domain 是常量 `[0, C)`。相等条件给出：
-
-```text
-C*(p - i) + (q - j) = c_s - c_t
-```
-
-当 `c_s - c_t >= 0` 且小于整个矩形 iteration space 的元素数时，可以把距离规范化为：
-
-```text
-d0 = (c_s - c_t) / C
-d1 = (c_s - c_t) % C
-```
-
-得到 vector distance `[d0, d1]`。这足够表达 `[0, 1]` 内层 carried dependence
-和 `[1, 0]` 外层 carried dependence；其他二维下标、symbolic stride 或非
-row-major 形态仍保守记成 `Unknown`。
-
-后续 schedule transform 必须保持依赖顺序。对任意依赖 `(x, y)`，新调度
-`theta` 必须满足：
-
-```text
-theta(src, x) <lex theta(dst, y)
-```
-
-当前 loop interchange 还只是 legality substrate：`Scop::interchange_legality`
-只接受相邻 loop depth。它把 dependence distance vector 的两个维度交换后，
-要求交换后的 vector 仍然 lexicographically non-negative：
-
-```text
-d >=lex 0  <=>  first_nonzero(d) > 0, or d == 0
-```
-
-如果 dependence 是 `Unknown`、vector 维度不够，或交换后出现
-`[-1, ...]` 这类 backward dependence，查询会拒绝。这个接口不做 profitability
-判断，也不会触发 MIR rewrite；后续真正实现 interchange pass 时必须把
-legality 和 BOOM 上的 locality/register-pressure 成本模型分开。
-
-第一版 locality 查询只看 affine access 对 inner loop 的 stride。对相邻 loop
-`(d0, d1)`，交换前 inner stride 是 `|coeff(d1)|`，交换后 inner stride 是
-`|coeff(d0)|`。当二者都非零且交换后更小时，记为 improved；交换后更大时，
-记为 worsened。这个模型足够区分：
-
-```text
-for i
-  for j
-    a[j*C + i]   // interchange may expose unit-stride inner loop
-
-for i
-  for j
-    a[i*C + j]   // current order is already unit-stride
-```
-
-它仍然不是完整 cost model：zero-stride reuse、register pressure、extra
-induction/address update、branch layout 和 code size 都必须由真正的 transform
-pass 另行评估。
-
-`ScopSchedule` 把调度表示为 loop permutation：
-
-```text
-order[scheduled_depth] = original_depth
-identity = [0, 1]
-interchange(0, 1) = [1, 0]
-```
-
-`ScopInterchangePlan` 只保存候选、交换前 identity schedule 和交换后 schedule。
-它仍不是 MIR rewrite，也不描述 tile size 或 skewing；它只是让 legality、
-locality 和未来 autotuning/schedule trace 共用同一个离散对象。
-
-`ScopScheduleTrace` 是这个离散对象的稳定记录形式。当前只支持 interchange op，
-key 形如：
-
-```text
-loops=2;ops=[interchange(0,1)];order=[1,0]
-```
-
-后续 autotuning database 应记录这个 key、target fingerprint、正确性、
-运行时间和回滚/拒绝原因；不能用 Rust `Debug` 输出当持久格式，因为字段顺序或
-枚举打印可能随重构变化。
-
-`ScopInterchangeFeatureVector` 是同一个 trace 的成本模型输入。它只记录
-detector 已经证明过的结构事实：
-
-```text
-loop_count
-statement_count
-read_count / write_count
-dependence_count
-flow / anti / output dependence count
-loop-independent / forward / vector / unknown distance count
-outer_depth / inner_depth
-improved / worsened / unchanged locality count
-```
-
-这些 feature 只描述 transform 候选，不证明 transform 合法，也不替代 benchmark。
-后续 learned/autotuned model 只能把它作为 profitability 输入；legality 仍由
-dependence check 和 verifier 决定。
-
-`ScopScheduleTuningRecord` 是目前最小的 database row 内核：
-
-```text
-target=<target_fingerprint>
-trace=<ScopScheduleTrace::stable_key()>
-outcome=Correct { median_ns, p95_ns, compile_ms }
-      | Incorrect
-      | Rejected { reason }
-```
-
-它的 durable 行格式固定为：
-
-```text
-scop-tuning-v1<TAB>target=<escaped><TAB>trace=<escaped><TAB>outcome=<stable-outcome>
-```
-
-`stable-outcome` 使用 `correct:<median_ns>:<p95_ns>:<compile_ms>`、
-`incorrect` 或 `rejected:<reason>`。`<escaped>` 只对 tab、换行、回车和
-percent 做 `%09` / `%0A` / `%0D` / `%25` 转义，因此 trace key 中的
-`;`、`,`、`[`、`]` 不需要额外处理。这个格式是给 runner/database
-长期读写用的，不能换成 Rust `Debug` 输出。
-
-它不负责运行 benchmark，也不决定是否接受 transform。真正的 runner 以后必须
-先证明 correctness，再比较 runtime，并把 `RuntimeRegression`、`Timeout`、
-`VerificationFailed` 这类拒绝原因记录下来。
-
-`ScopScheduleTuningDatabase` 只是这些 row 的集合。文本形式是一行一个
-`scop-tuning-v1` record，空行会被忽略。查询同一 `target + trace` 的最佳结果时，
-只考虑 `Correct` outcome，并按如下字典序最小化：
-
-```text
-(median_ns, p95_ns, compile_ms)
-```
-
-因此 rejected/incorrect 记录会留在数据库里作为诊断证据，但不会成为 transform
-接受依据。
-
-`ScopInterchangePlan::select_with_tuning` 把 feature、database 和 target
-fingerprint 组合成只读选择结果。当前优先级固定为：
-
-```text
-1. locality 不 profitable -> Reject(NotProfitable)
-2. 有同 target + trace 的 Correct record -> AcceptMeasured(best runtime tuple)
-3. 没有 Correct 但有 Incorrect / Rejected -> Reject(KnownIncorrect/KnownRejected)
-4. 没有任何记录 -> AcceptHeuristic
-```
-
-这条规则的目的不是自动启用 aggressive transform，而是给未来 transform pass
-一个不会误用失败测量结果的成本模型边界。真正改写 MIR 前仍要跑 verifier、
-functional/h_functional 和 RISC-V 性能回归分析。
-
-SCoP 级 selector 在这个基础上提供两个入口：
-
-```text
-select_interchange_plans_with_tuning -> all profitable plan selections
-best_interchange_plan_with_tuning   -> best accepted plan, or none
-```
-
-`best_interchange_plan_with_tuning` 会丢弃 reject 结果。Measured accept 优先于
-heuristic accept；多个 measured plan 按 `(median_ns, p95_ns, compile_ms)` 最小化；
-多个 heuristic plan 按 locality benefit 排序。这让真正的 transform pass 可以
-从一个明确接口拿到候选，同时仍能通过 all selections 查看拒绝原因。
-
-第一版 dependence proof 只处理一维 unit induction 的精确距离。若两个访问是
-同一 base、同一 element type，且下标都是：
-
-```text
-source(i) = i + c_s
-sink(j)   = j + c_t
-```
-
-则相等条件给出：
-
-```text
-j - i = c_s - c_t
-```
-
-`j - i = 0` 是 loop-independent dependence，要求 source event 在同一 iteration
-中先于 sink event；`j - i > 0` 是 forward loop-carried dependence。若 domain
-是常量半开区间 `[lo, hi)`，且 `j - i >= hi - lo`，则两个访问没有可行重叠。
-无法化成这个形式的同 base 冲突不猜测距离，统一记成 `Unknown`。
-
-当前 `ScopAnalysis` 的保守边界：
-
-- 只接受 positive unit step，因此不需要额外的模同余约束；
-- 只接受唯一 preheader 和 SCEV `{start,+,1}` induction；
-- 只接受 header comparison 能给出 `start <= i < bound` 或
-  `start <= i <= bound` 的 loop；
-- pointer-param array base 先拒绝，因为没有 noalias proof；
-- call、unknown store、bulk zero-init 都拒绝。
-
-这保证了 SCoP detector 产生的是后续 transform 可以信任的 legality 输入，而不是
-为了覆盖更多 benchmark 先把 alias 和 control-flow 风险藏起来。
 
 ## 整数模算术
 
@@ -622,15 +324,6 @@ q    = high - sign
 乘积必须作为 64 位 Machine scratch 保存，不能按 i32 spill，否则会丢失
 右移 32 位所需的高半部分。
 
-`ReductionExpand` 的数学依据是 i32 加法在模 `2^32` 下结合：
-
-```text
-sum_{k=0}^{n-1} a_k
-  == sum_even + sum_odd   (mod 2^32)
-```
-
-因此可用两个 accumulator 缩短 RAW 链。但这个证明不适用于 `f32`，因为浮点加法不满足结合律。
-
 ## Range 分析
 
 Range 分析把每个整数 value 近似为区间：
@@ -671,10 +364,6 @@ if x < c then true_edge: x in [l, min(u, c-1)]
 - i32 comparison 如果两侧区间能证明必真或必假，会产生 exact boolean fact。
 - 第一批 consumer 是 `%/2^k` 与 `/2^k` 的非负性证明，以及 SCCP 中的
   range-aware branch folding；不是数组越界证明，也不是 MemorySSA。
-
-UseDef 是另一个基础分析：`src/mir/analysis/use_def.rs` 只记录 local 的
-definition/use/write location。它不证明内存别名，也不把 store through pointer
-当作 scalar local definition；memory 相关事实仍由 `AliasFacts` 负责。
 
 `MemorySsaLite` 是当前 memory optimizer 的新底座：
 
@@ -755,7 +444,6 @@ StarLight 当前 GreedyRA 已有：
 - Machine liveness。
 - allocation matrix。
 - spill rewrite 主循环。
-- compact GPR tie-breaker。
 - loop-depth weighted use density：没有 profile 时用 Machine CFG 上的自然循环
   深度近似 block frequency，热点 loop 内的 use/def 在 spill priority 和 eviction
   比较里权重更高。
@@ -852,10 +540,8 @@ StarLight 已有 assembly cleanup 处理一部分 fallthrough jump 和 branch-ov
 
 统计和 benchmark 纪律：
 
-- loop/unroll pass 必须暴露候选数、成功数和主要拒绝原因。`LoopUnroll` 当前记录
-  `candidates`、`unrolled`、`rejected_memory`、`rejected_size`、
-  `rejected_scalar_recurrence` 等 counter，用来
-  区分 pass 没命中、被 memory cost 保守拒绝，还是 rewrite 本身失败。
+- loop 和 memory pass 必须暴露候选数、成功数和主要拒绝原因，用来区分 pass
+  没命中、被 legality/cost gate 拒绝，还是 rewrite 本身失败。
 - counter 只是诊断信号，不是收益证明。只有汇编有实际变化且 functional gate
   全绿后，才能进入 RISC-V1/2 分数 A/B。
 

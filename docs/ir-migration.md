@@ -8,7 +8,8 @@ source
   -> typed HIR
   -> CFG MIR
   -> optional MIR O1 passes
-  -> LIR candidate selection
+  -> SSA
+  -> LIR
   -> Machine GreedyRA
   -> RV64GC assembly
 ```
@@ -20,7 +21,8 @@ source -> AST -> direct RV64GC assembly
 ```
 
 `src/codegen/riscv.rs`、`--emit-ast-asm` 和 `STARLIGHT_BACKEND=ast`
-已不再属于本项目。旧 MIR-to-RISC-V 调试后端也已删除；MIR 只保留 IR dump 和优化输入职责。
+已不再属于本项目。旧 MIR-to-RISC-V 调试后端和 direct MIR-to-LIR
+路线也已删除；MIR 只保留 IR dump、SSA 输入和优化输入职责。
 
 ## 当前入口
 
@@ -32,9 +34,7 @@ source -> AST -> direct RV64GC assembly
 - `build_mir` / `compile_to_mir_dump`：CFG MIR 构建和转储。
 - `build_ssa_with_options` / `compile_to_ssa_dump_with_options`：可选 MIR O1
   后的 scalar SSA 构建、cleanup 和转储。
-- `build_lir` / `compile_to_lir_dump`：默认 LIR 构建和转储。
-- `build_lir_via_ssa` / `compile_to_lir_dump_via_ssa`：强制 SSA-to-LIR
-  路径，用于调试默认 selector。
+- `build_lir` / `compile_to_lir_dump`：经由 SSA-to-LIR 的默认 LIR 构建和转储。
 
 CLI 入口在 `src/main.rs`，当前输出模式为：
 
@@ -59,29 +59,28 @@ compiler testcase.sy --emit-lir -o testcase.lir
    都在这里显式化。
 
 3. LIR 后端边界：
-   `src/lir/` 是默认后端 IR。直接 MIR-to-LIR 通过 `src/lir/lower.rs`
-   分离 vreg 和 frame object；最终 `-S` 会继续降到
+   `src/lir/` 是默认后端 IR。SSA-to-LIR 通过 `src/lir/lower_ssa.rs`
+   分离 vreg、frame object 和 phi edge copy；最终 `-S` 会继续降到
    `src/codegen/riscv/machine/` 发射。
 
 4. MIR O1 pass 流水线：
-   `src/mir/passes/lib.rs` 已提供 `MirPass` 和 `run_o1_passes`，当前包含
-   CFG 简化、延迟零初始化、常量折叠、small inline、尾递归/加法型
-   sibling 自递归消除、function DCE、inst simplify、copy propagation、SCCP-lite、局部 CSE、
-   load/store forwarding、update-store 地址复用、单块 DSE、LICM-lite、
-   loop address strength reduction、integer reduction expansion、scalar-only loop unroll、
-   loop 变换后的 scalar cleanup、repeated-load materialization、rem/bit idiom、bool CFG canonicalize、
+   `src/mir/passes/lib.rs` 已提供 `MirPass` 和 `run_o1_passes`，当前稳定流水线
+   保留 CFG 简化、延迟零初始化、大块零初始化 lowering、small inline、
+   尾递归/加法型 sibling 自递归消除、function DCE、inst/scalar
+   canonicalization、copy propagation、局部 CSE、load/store forwarding、
+   update-store 地址复用、DSE、LICM-lite、loop simplify、loop address/scalar
+   strength reduction、repeated-load materialization、bool CFG canonicalize、
    bool branch simplify 和 dead temp cleanup。
 
-5. SSA-LIR 候选路径：
-   `src/ssa/` 构造 scalar SSA 并执行 trivial phi、copy、constant 和块内
+5. SSA-LIR 默认路径：
+   `src/mir/ssa/` 构造 scalar SSA 并执行 trivial phi、copy、constant 和块内
    GVN cleanup。`src/lir/lower_ssa.rs` 将 SSA 降回 LIR，phi copy 只在
    incoming value 与 dst 是同一个 SSA value 时视作已合并，避免按 MIR
    source local 误合并不同 reaching definition。
 
-6. 函数级 LIR 选择：
-   `build_lir(..., -O1)` 会构造直接 LIR 与 SSA-LIR 两条候选，分别运行
-   LIR cleanup，再用 phi copy 压力和最终 LIR 成本按函数选择。直接 LIR
-   是始终保留的回退路径。
+6. 删除 direct MIR-to-LIR：
+   `build_lir` 现在始终构造 SSA 并调用 `lower_mir_ssa_to_lir`。旧 direct
+   MIR-to-LIR fallback、selector 和相关调试开关已删除。
 
 7. Benchmark oracle：
    `BENCH_OUTPUT_ORACLE=auto` 的规则是：如果存在 `.out` 且 StarLight
@@ -94,8 +93,8 @@ compiler testcase.sy --emit-lir -o testcase.lir
    `src/codegen/riscv/machine/` 已建立 RV64GC machine IR，包括 machine
    block/instruction/operand、virtual/physical register、frame index、
    RV64GC opcode/operand constraint、target register set、verifier、dump、
-   GreedyRA、spill rewrite、frame finalization、RVC compression 和 Machine
-   emitter。默认 `-S` 已切换到该后端，旧 LIR string emitter 已删除。
+   GreedyRA、spill rewrite、frame finalization 和 Machine emitter。默认 `-S`
+   已切换到该后端，旧 LIR string emitter 已删除。
 
 ## 当前验证关卡
 
@@ -185,48 +184,12 @@ addr(base[(row + j + c) * stride])
 受支持 latch、IV step 可证明。动态 prefix、loop-defined prefix、pointer deref
 和无法证明的 base 仍保守跳过。
 
-## 2026-05-18 loop unroll hardening and repeated-load materialization
+## 2026-05-18 repeated-load materialization
 
-`LoopUnroll` 仍同时识别 bottom-tested 和 header-tested 小循环。SysY 的
-`while` 常降成：
-
-```text
-header(cond -> body | exit) -> body -> latch(goto header)
-```
-
-旧实现只接受 latch 上的条件分支，因此 `01_mm1` 的内层 `j` loop 虽然
-body 很小，仍不会展开。当前 header-tested 规则只接受单 body/latch、唯一
-preheader、无 call、step 为 `+1` 的 induction variable，以及可从 header
-条件中提取的 loop-invariant bound。
-
-对 `01_mm*`、`gameoflife` 这类 memory loop 的实测说明：通用 unroll 不能只用
-body statement 数判断收益。和 origin/main 热点汇编相比，展开 memory loop
-会减少一部分 `slli/add`，但同时显著增加静态 `lw/sw`、`mv`、栈帧和 spill；
-BOOM v3 的 LSU 单发会让这些额外访存覆盖掉控制流收益。因此当前
-`LoopUnroll` 对任何触碰 memory 的循环保守拒绝，只承担纯 scalar loop 的
-小型展开。memory loop 后续必须使用专门的 memory-aware unroll 成本模型。
-在 performance `optimization_scheduling*` 的 FPGA 结果中，纯 add/copy 标量
-递推展开会把简单 header test 变成 pair condition 加 remainder path；本地
-SysY 计时只有几十微秒、噪声较大，但汇编会多出 `slt`/`and`/额外分支。当前
-cost model 因此额外拒绝只含 `i32` add/sub/copy 的 header-tested 标量递推，
-用 `rejected_scalar_recurrence` counter 标识；含 shift/bit/mul 等非平凡标量
-work 的小循环仍可展开，例如 crypto 中的 rotate-like loop。
-
-`run_o1_passes` 也在 `ReductionExpand`/`LoopUnroll` 后重新执行 scalar cleanup：
-`SimplifyCfg`、`InstSimplify`、`CopyProp`、`CseLocal` 和 `DeadTempElim`。loop
-复制会制造新的 copy 和死 temp；如果直接进入 SSA/LIR，寄存器分配会看到
-放大的 live range。memory/loop-address pass 不在这个阶段二次运行，避免在
-变换后的 CFG 上重复外提 load 或改写内存地址。
-
-## 2026-05-23 triangular loop bound scanner fix
-
-`LoopEarlyExitBound` 的 candidate scanner 必须把“不匹配 triangular guard”的
-header 当成普通拒绝并继续扫描，而不是提前终止整个 pass。`transpose2` 的
-MIR 在真正的三角内层 loop 前还有其他 header-tested loop；早停会导致
-`while (j < bound) { if (i < j) continue; ... }` 没有被收紧。修复后 pass 会把
-`i < j` 的 true edge 改到 inner-loop exit，删掉 `j > i` 半区的空转迭代；
-它仍保留有效元素前的 guard branch，没有把 header bound 改写成
-`min(bound, i + 1)`。
+早期的通用 loop 复制和提前退出实验已经从稳定流水线移除。当前 MIR O1 不再
+默认扩大 loop CFG；保留的 loop 侧优化只做 preheader 规范化、保守 LICM、
+地址递推和标量递推。与 loop CFG 复制相关的历史收益需要用新的 legality、
+成本模型和 backend/liveness 证据重新证明后再进入默认 pipeline。
 
 `MaterializeRepeatedLoads` 保留为 loop 变换后的 memory cleanup：它在 MIR
 层把同一 basic block 内重复且稳定的 scalar memory operand materialize 到
@@ -263,25 +226,11 @@ RISC-V integer binary lowering 现在对 simple i32 operands 使用 named-regist
 交换律只由已有 const-lhs/const-rhs 规则处理，避免把 move operand 或复杂 place
 错误重排。
 
-## 2026-05-18 integer reduction expansion
+## 2026-05-18 retired loop code-growth experiment
 
-`ReductionExpand` 是一个保守 MIR pass，用于把单 accumulator 的 `i32` 加法
-reduction 拆成两个独立 accumulator。当前只接受唯一 preheader、header 条件
-退出、body 同时也是 latch 且回到 header、header 条件依赖 step=1 IV、无 call、
-无 memory write 的自然循环。header 条件不能依赖其他 loop-defined 状态，
-accumulator 除了 reduction update 之外不能在循环内被读取或重新定义。
-
-转换后的数学不变量是：
-
-```text
-sum_before_loop + sum(iterations)
-== acc0(partition 0) + acc1(partition 1)
-```
-
-其中两个 partition 分别处理相邻展开迭代，exit merge 再执行一次 `acc0 + acc1`。
-该等价性依赖 `i32` 加法的二进制补码模 `2^32` 结合律；因此 pass 不处理 `f32`、
-混合加减、`% mod` 链和 accumulator 参与地址计算的情况。浮点点积仍属于后续
-FP emit/fast-math 策略问题，不能在这里改变 IEEE 754 求和顺序。
+曾经尝试过把整数累计循环拆成多条独立链来缩短 RAW 依赖。该方向已从默认
+pipeline 删除，因为它会扩大 CFG 和 live range，收益需要结合 BOOM 目标机、
+寄存器压力和 cleanup 成本重新评估。
 
 ## 2026-05-18 LIR local load-use scheduling
 
@@ -295,42 +244,11 @@ LIR cleanup 新增一个局部 load-use scheduler，只在单 basic block 内把
 load-use latency；如果地址依赖或 memory side effect 无法证明独立，pass
 保守跳过。
 
-## 2026-05-18 header-tested while unroll
+## 2026-05-18 header-tested loop note
 
-`LoopUnroll` 现在同时支持两种自然循环形态：
-
-```text
-bottom-tested: header -> body -> latch(SwitchBool -> header | exit)
-header-tested: header(SwitchBool -> body | exit) -> body/latch(Goto header)
-```
-
-SysY 源码只有 `while`，内层循环通常是第二种形态。此前 `analyze_latch`
-只接受 latch 上的 `SwitchBool`，导致 header-tested 小循环因为 latch 是
-`Goto` 而完全无法展开。
-
-新实现保留唯一 preheader、body statement 数上限、无 call、step 为 `+/-1`
-的 IV 检查，以及上文的 memory-free guard。对 header-tested while，当前
-实现不复制完整 header，而是在原 header 中构造成对执行的 guard：
-
-```text
-pair = (i < bound) & (i + 1 < bound)
-if pair:
-    body
-    body'
-    goto header
-else:
-    if i < bound:
-        body_once
-    goto exit
-```
-
-这样奇数尾迭代由 remainder header/body 处理。MIR local 是可变局部变量，
-两份 body 复用原 local；额外 local 只用于 pair/remainder 条件。
-
-语义依据是循环展开的标准分块等价：若单次迭代转移函数为 `F`、条件为 `C`，
-则 `while C(s) { s = F(s) }` 可改写为每轮在 `C(s) && C(F(s))` 成立时执行
-`F(F(s))`，否则执行至多一次 `F(s)` 后退出。`bound` 必须 loop-invariant，
-否则无法在 header 中安全构造 `i + 1 < bound`。
+SysY 源码的 `while` 通常下降成 header-tested natural loop。当前稳定流水线只
+依赖这个形态做 preheader 规范化、SCEV-lite 识别和地址/标量 strength
+reduction；不再默认复制 body 或构造 remainder path。
 
 ## 2026-05-17 h-9 sibling 自递归优化
 
@@ -378,38 +296,12 @@ caller 已经较大而拒绝最后几处 `_and`，导致热循环里仍有用户
 `call f(x) where f(p)=expr(p)` 替换成同一参数绑定下的 `expr(x)`；由于它拒绝
 内存、call 和聚合 object，不引入新的 alias 或副作用顺序假设。
 
-## 2026-05-23 bit-loop call 简化
+## 2026-05-23 retired bit-helper specialization
 
-`BitLoopCallSimplify` 现在位于 `DigitExtract` 之后、第一轮 `InlineSmall`
-之前，并在紧随其后的 `SimplifyCfg` 后再运行一轮。它不是按 `_and` / `_xor`
-函数名特化，而是识别具体 MIR 结构：两个 `i32` 参数、32 轮循环、每轮取两侧
-`% 2`、用 `/ 2` 前进、按 low-bit 条件执行 `result = result + power`，
-并在 latch 中 `power *= 2`、`len -= 1`。
-
-and 模拟循环的重写只发生在 call 的一侧是正的低位连续 mask `2^k - 1` 时：
-
-```text
-loop_and(x, mask) = (x & mask) & -(x > 0)
-```
-
-证明边界是 SysY/C 风格有符号 `%` 和 `/`：如果 `x > 0`，循环逐位累加低
-`k` 位，等价于 `x & mask`；如果 `x <= 0`，`x % 2` 只会是 `0` 或 `-1`，
-永远不会等于 `1`，所以原循环结果是 `0`。因此重写必须保留 `x > 0`
-guard，不能把任意 bit-loop helper 直接替换成硬件 `and`。
-
-xor 模拟循环只在一侧实参已证明非负时重写。设 `x >= 0`，另一侧为任意
-`i32 y`：
-
-```text
-loop_xor(x, y) =
-  y >= 0 ? (x ^ y) : (x | (0 - y))
-```
-
-如果 `y >= 0`，两个 `% 2` 序列都是普通二进制低位，结果就是 `x ^ y`。
-如果 `y < 0`，`y % 2` 的非零低位是 `-1`，与 `x` 的 `0/1` 低位比较时总是
-触发置位；零低位则保留 `x` 的对应 bit，因此结果是 `x | abs_bits(y)`。
-`0 - y` 使用当前 i32 wrapping 语义，覆盖 `i32::MIN`。实现中用
-`mask = 0 - (y < 0)` 合并正负两条表达式，避免在 MIR 中引入新的控制流。
+结构化 bit-helper 特化已从默认 pipeline 删除。保留的经验是：任何 bit idiom
+都不能只按函数名或源码形态替换，必须证明 SysY signed `%`、`/`、overflow 和
+非负性边界。当前这类规则应落在通用 scalar canonicalization 或 backend
+strength reduction 中，而不是独立样例特化 pass。
 
 ## 2026-05-18 indexed load/store immediate lowering
 
@@ -468,24 +360,12 @@ loop block 的路径，仍然拒绝。
   单次 prefixed load/store 仍交给普通地址计算，避免为一个访问额外引入 preheader
   init、latch update 和 live pointer。
 
-## 2026-05-23 loop rotation for BOOM frontend
+## 2026-05-23 retired loop CFG reshaping
 
-`LoopRotate` 在 loop-address、scalar-strength、reduction、unroll 和 call-hoist
-之后运行，只改变最终 CFG 形态。它识别唯一 goto preheader、单 backedge、
-单 loop entry、header 只含短 compare/copy temp 链的 top-tested loop，把
-latch 的 `goto header` 改成复制 header 条件计算后的 `SwitchBool`。原 header
-保留首次 zero-trip 检查，latch 负责后续迭代的 bottom-test。复制时会给 latch
-条件链创建 fresh temp，避免同一个 compare vreg 同时被 header/latch 使用，从而
-保持后端 compare-branch fusion。当前 pass 只面向纯标量热循环：含本地聚合
-object 的函数直接跳过，loop body 中出现 load/store/call 也拒绝。crypto
-performance 子集曾暴露过在大栈帧局部数组函数中旋转内存 loop 会产生错误输出，
-因此这条限制是 correctness guard，不是性能启发式。
-
-这个 pass 来自 performance FPGA `optimization_scheduling1/2`：本地 QEMU
-几乎不回退，但 BOOMv3 FPGA 会放大每轮 `latch jump + header branch` 的前端
-成本。后端 lowering 也配套处理 `true_target == current_block`，将这种自循环
-降成“条件为真跳回当前 block，退出走 fallthrough jump”的方向，使布局和 asm
-cleanup 能删除退出方向的无条件跳转，最终热循环只有一条条件回跳。
+面向 BOOM 前端的 loop CFG 变形已从默认 pipeline 删除。保留的经验是：
+这类 pass 必须同时证明 zero-trip 语义、compare-branch fusion、frame/liveness
+影响和 memory-loop 安全性；在这些验证齐全之前，默认 O1 只依赖后端 block
+layout 和 asm cleanup 降低无条件跳转压力。
 
 ## 后续方向
 

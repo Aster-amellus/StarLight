@@ -7,11 +7,10 @@ use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::analysis::memory_ssa::MemorySsaLite;
 use crate::mir::analysis::range::RangeFacts;
 use crate::mir::analysis::scev::ScevAnalysis;
-use crate::mir::analysis::use_def::UseDef;
 use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo};
 use crate::mir::dump_mir;
 use crate::mir::passes::MirPass;
-use crate::mir::scop::ScopAnalysis;
+use crate::mir::passes::framework::{AnalysisSnapshot, AnalysisUsage, PassInfo};
 use crate::mir::verify_mir_program;
 use crate::mir::{MirFunction, MirProgram};
 
@@ -19,15 +18,25 @@ use crate::mir::{MirFunction, MirProgram};
 pub enum MirAnalysisKind {
     Cfg,
     DominatorTree,
-    DominanceFrontier,
     LoopInfo,
-    UseDef,
     AliasFacts,
-    ScalarFacts,
     RangeFacts,
     Scev,
     MemorySsa,
-    Scop,
+}
+
+impl MirAnalysisKind {
+    fn stat_name(self) -> &'static str {
+        match self {
+            Self::Cfg => "cfg",
+            Self::DominatorTree => "dom",
+            Self::LoopInfo => "loop-info",
+            Self::AliasFacts => "alias",
+            Self::RangeFacts => "range",
+            Self::Scev => "scev",
+            Self::MemorySsa => "memory-ssa",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -58,15 +67,63 @@ pub enum PreservedAnalyses {
 #[derive(Debug, Clone, Default)]
 pub struct MirAnalysisManager {
     invalidation_epochs: BTreeMap<MirAnalysisKind, usize>,
+    stats: AnalysisCacheStats,
     cfg: BTreeMap<u32, CachedAnalysis<Cfg>>,
     dominators: BTreeMap<u32, CachedAnalysis<DominatorTree>>,
     loops: BTreeMap<u32, CachedAnalysis<LoopInfo>>,
     alias_facts: BTreeMap<u32, CachedAnalysis<AliasFacts>>,
-    use_def: BTreeMap<u32, CachedAnalysis<UseDef>>,
     range_facts: BTreeMap<u32, CachedAnalysis<RangeFacts>>,
     scev: BTreeMap<u32, CachedAnalysis<ScevAnalysis>>,
     memory_ssa: BTreeMap<u32, CachedAnalysis<MemorySsaLite>>,
-    scop: BTreeMap<u32, CachedAnalysis<ScopAnalysis>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AnalysisCacheStats {
+    builds: BTreeMap<MirAnalysisKind, usize>,
+    hits: BTreeMap<MirAnalysisKind, usize>,
+    misses: BTreeMap<MirAnalysisKind, usize>,
+}
+
+impl AnalysisCacheStats {
+    fn record_build(&mut self, kind: MirAnalysisKind) {
+        *self.builds.entry(kind).or_insert(0) += 1;
+    }
+
+    fn record_hit(&mut self, kind: MirAnalysisKind) {
+        *self.hits.entry(kind).or_insert(0) += 1;
+    }
+
+    fn record_miss(&mut self, kind: MirAnalysisKind) {
+        *self.misses.entry(kind).or_insert(0) += 1;
+    }
+
+    pub fn build_count(&self, kind: MirAnalysisKind) -> usize {
+        self.builds.get(&kind).copied().unwrap_or(0)
+    }
+
+    pub fn hit_count(&self, kind: MirAnalysisKind) -> usize {
+        self.hits.get(&kind).copied().unwrap_or(0)
+    }
+
+    pub fn miss_count(&self, kind: MirAnalysisKind) -> usize {
+        self.misses.get(&kind).copied().unwrap_or(0)
+    }
+
+    fn print_to_stderr(&self) {
+        eprintln!("mir-analysis-stats:");
+        for kind in ALL_ANALYSES {
+            let builds = self.build_count(kind);
+            let hits = self.hit_count(kind);
+            let misses = self.miss_count(kind);
+            if builds == 0 && hits == 0 && misses == 0 {
+                continue;
+            }
+            let name = kind.stat_name();
+            eprintln!("  analysis-builds.{name}={builds}");
+            eprintln!("  analysis-cache-hits.{name}={hits}");
+            eprintln!("  analysis-cache-misses.{name}={misses}");
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -98,212 +155,97 @@ impl MirAnalysisManager {
         self.invalidation_epochs.get(&kind).copied().unwrap_or(0)
     }
 
+    pub fn stats(&self) -> &AnalysisCacheStats {
+        &self.stats
+    }
+
     pub fn cfg(&mut self, function: &MirFunction) -> &Cfg {
+        const KIND: MirAnalysisKind = MirAnalysisKind::Cfg;
         let key = function_key(function.symbol);
-        let epoch = self.epoch(MirAnalysisKind::Cfg);
-        if self
-            .cfg
-            .get(&key)
-            .is_none_or(|cached| cached.epoch != epoch)
-        {
-            self.cfg.insert(
-                key,
-                CachedAnalysis {
-                    epoch,
-                    value: Cfg::new(function),
-                },
-            );
-        }
-        let Some(cached) = self.cfg.get(&key) else {
-            unreachable!("cfg cache entry was just inserted");
-        };
-        &cached.value
+        let epoch = self.epoch(KIND);
+        cached_analysis(&mut self.cfg, &mut self.stats, key, KIND, epoch, || {
+            Cfg::new(function)
+        })
     }
 
     pub fn dominator_tree(&mut self, function: &MirFunction) -> &DominatorTree {
+        const KIND: MirAnalysisKind = MirAnalysisKind::DominatorTree;
         let key = function_key(function.symbol);
-        let epoch = self.epoch(MirAnalysisKind::DominatorTree);
-        if self
-            .dominators
-            .get(&key)
-            .is_none_or(|cached| cached.epoch != epoch)
-        {
-            let cfg = self.cfg(function).clone();
-            self.dominators.insert(
-                key,
-                CachedAnalysis {
-                    epoch,
-                    value: DominatorTree::new(function, &cfg),
-                },
-            );
-        }
-        let Some(cached) = self.dominators.get(&key) else {
-            unreachable!("dominator cache entry was just inserted");
-        };
-        &cached.value
+        let epoch = self.epoch(KIND);
+        let cfg = self.cfg(function).clone();
+        cached_analysis(
+            &mut self.dominators,
+            &mut self.stats,
+            key,
+            KIND,
+            epoch,
+            || DominatorTree::new(function, &cfg),
+        )
     }
 
     pub fn loop_info(&mut self, function: &MirFunction) -> &LoopInfo {
+        const KIND: MirAnalysisKind = MirAnalysisKind::LoopInfo;
         let key = function_key(function.symbol);
-        let epoch = self.epoch(MirAnalysisKind::LoopInfo);
-        if self
-            .loops
-            .get(&key)
-            .is_none_or(|cached| cached.epoch != epoch)
-        {
-            let cfg = self.cfg(function).clone();
-            let doms = self.dominator_tree(function).clone();
-            self.loops.insert(
-                key,
-                CachedAnalysis {
-                    epoch,
-                    value: LoopInfo::new(function, &cfg, &doms),
-                },
-            );
-        }
-        let Some(cached) = self.loops.get(&key) else {
-            unreachable!("loop info cache entry was just inserted");
-        };
-        &cached.value
+        let epoch = self.epoch(KIND);
+        let cfg = self.cfg(function).clone();
+        let doms = self.dominator_tree(function).clone();
+        cached_analysis(&mut self.loops, &mut self.stats, key, KIND, epoch, || {
+            LoopInfo::new(function, &cfg, &doms)
+        })
     }
 
     pub fn alias_facts(&mut self, function: &MirFunction) -> &AliasFacts {
+        const KIND: MirAnalysisKind = MirAnalysisKind::AliasFacts;
         let key = function_key(function.symbol);
-        let epoch = self.epoch(MirAnalysisKind::AliasFacts);
-        if self
-            .alias_facts
-            .get(&key)
-            .is_none_or(|cached| cached.epoch != epoch)
-        {
-            self.alias_facts.insert(
-                key,
-                CachedAnalysis {
-                    epoch,
-                    value: AliasFacts::new(function),
-                },
-            );
-        }
-        let Some(cached) = self.alias_facts.get(&key) else {
-            unreachable!("alias facts cache entry was just inserted");
-        };
-        &cached.value
-    }
-
-    pub fn use_def(&mut self, function: &MirFunction) -> &UseDef {
-        let key = function_key(function.symbol);
-        let epoch = self.epoch(MirAnalysisKind::UseDef);
-        if self
-            .use_def
-            .get(&key)
-            .is_none_or(|cached| cached.epoch != epoch)
-        {
-            self.use_def.insert(
-                key,
-                CachedAnalysis {
-                    epoch,
-                    value: UseDef::new(function),
-                },
-            );
-        }
-        let Some(cached) = self.use_def.get(&key) else {
-            unreachable!("use-def cache entry was just inserted");
-        };
-        &cached.value
+        let epoch = self.epoch(KIND);
+        cached_analysis(
+            &mut self.alias_facts,
+            &mut self.stats,
+            key,
+            KIND,
+            epoch,
+            || AliasFacts::new(function),
+        )
     }
 
     pub fn range_facts(&mut self, function: &MirFunction) -> &RangeFacts {
+        const KIND: MirAnalysisKind = MirAnalysisKind::RangeFacts;
         let key = function_key(function.symbol);
-        let epoch = self.epoch(MirAnalysisKind::RangeFacts);
-        if self
-            .range_facts
-            .get(&key)
-            .is_none_or(|cached| cached.epoch != epoch)
-        {
-            self.range_facts.insert(
-                key,
-                CachedAnalysis {
-                    epoch,
-                    value: RangeFacts::new(function),
-                },
-            );
-        }
-        let Some(cached) = self.range_facts.get(&key) else {
-            unreachable!("range facts cache entry was just inserted");
-        };
-        &cached.value
+        let epoch = self.epoch(KIND);
+        cached_analysis(
+            &mut self.range_facts,
+            &mut self.stats,
+            key,
+            KIND,
+            epoch,
+            || RangeFacts::new(function),
+        )
     }
 
     pub fn memory_ssa(&mut self, function: &MirFunction) -> &MemorySsaLite {
+        const KIND: MirAnalysisKind = MirAnalysisKind::MemorySsa;
         let key = function_key(function.symbol);
-        let epoch = self.epoch(MirAnalysisKind::MemorySsa);
-        if self
-            .memory_ssa
-            .get(&key)
-            .is_none_or(|cached| cached.epoch != epoch)
-        {
-            let alias = self.alias_facts(function).clone();
-            self.memory_ssa.insert(
-                key,
-                CachedAnalysis {
-                    epoch,
-                    value: MemorySsaLite::new(function, &alias),
-                },
-            );
-        }
-        let Some(cached) = self.memory_ssa.get(&key) else {
-            unreachable!("memory ssa cache entry was just inserted");
-        };
-        &cached.value
+        let epoch = self.epoch(KIND);
+        let alias = self.alias_facts(function).clone();
+        cached_analysis(
+            &mut self.memory_ssa,
+            &mut self.stats,
+            key,
+            KIND,
+            epoch,
+            || MemorySsaLite::new(function, &alias),
+        )
     }
 
     pub fn scev(&mut self, function: &MirFunction) -> &ScevAnalysis {
+        const KIND: MirAnalysisKind = MirAnalysisKind::Scev;
         let key = function_key(function.symbol);
-        let epoch = self.epoch(MirAnalysisKind::Scev);
-        if self
-            .scev
-            .get(&key)
-            .is_none_or(|cached| cached.epoch != epoch)
-        {
-            let cfg = self.cfg(function).clone();
-            let loops = self.loop_info(function).clone();
-            self.scev.insert(
-                key,
-                CachedAnalysis {
-                    epoch,
-                    value: ScevAnalysis::new_with_loop_info(function, &cfg, &loops),
-                },
-            );
-        }
-        let Some(cached) = self.scev.get(&key) else {
-            unreachable!("scev cache entry was just inserted");
-        };
-        &cached.value
-    }
-
-    pub fn scop(&mut self, function: &MirFunction) -> &ScopAnalysis {
-        let key = function_key(function.symbol);
-        let epoch = self.epoch(MirAnalysisKind::Scop);
-        if self
-            .scop
-            .get(&key)
-            .is_none_or(|cached| cached.epoch != epoch)
-        {
-            let cfg = self.cfg(function).clone();
-            let loops = self.loop_info(function).clone();
-            let scev = self.scev(function).clone();
-            let alias = self.alias_facts(function).clone();
-            self.scop.insert(
-                key,
-                CachedAnalysis {
-                    epoch,
-                    value: ScopAnalysis::new_with_analyses(function, &cfg, &loops, &scev, &alias),
-                },
-            );
-        }
-        let Some(cached) = self.scop.get(&key) else {
-            unreachable!("scop cache entry was just inserted");
-        };
-        &cached.value
+        let epoch = self.epoch(KIND);
+        let cfg = self.cfg(function).clone();
+        let loops = self.loop_info(function).clone();
+        cached_analysis(&mut self.scev, &mut self.stats, key, KIND, epoch, || {
+            ScevAnalysis::new_with_loop_info(function, &cfg, &loops)
+        })
     }
 
     fn bump(&mut self, kind: MirAnalysisKind) {
@@ -315,18 +257,41 @@ fn function_key(symbol: SymbolId) -> u32 {
     symbol.raw()
 }
 
-const ALL_ANALYSES: [MirAnalysisKind; 11] = [
+fn cached_analysis<'a, T>(
+    cache: &'a mut BTreeMap<u32, CachedAnalysis<T>>,
+    stats: &mut AnalysisCacheStats,
+    key: u32,
+    kind: MirAnalysisKind,
+    epoch: usize,
+    build: impl FnOnce() -> T,
+) -> &'a T {
+    if cache.get(&key).is_some_and(|cached| cached.epoch == epoch) {
+        stats.record_hit(kind);
+    } else {
+        stats.record_miss(kind);
+        cache.insert(
+            key,
+            CachedAnalysis {
+                epoch,
+                value: build(),
+            },
+        );
+        stats.record_build(kind);
+    }
+    &cache
+        .get(&key)
+        .expect("analysis cache entry was just inserted")
+        .value
+}
+
+const ALL_ANALYSES: [MirAnalysisKind; 7] = [
     MirAnalysisKind::Cfg,
     MirAnalysisKind::DominatorTree,
-    MirAnalysisKind::DominanceFrontier,
     MirAnalysisKind::LoopInfo,
-    MirAnalysisKind::UseDef,
     MirAnalysisKind::AliasFacts,
-    MirAnalysisKind::ScalarFacts,
     MirAnalysisKind::RangeFacts,
     MirAnalysisKind::Scev,
     MirAnalysisKind::MemorySsa,
-    MirAnalysisKind::Scop,
 ];
 
 fn analysis_preserved_with_dependencies(kind: MirAnalysisKind, set: &AnalysisSet) -> bool {
@@ -340,7 +305,6 @@ fn analysis_preserved_with_dependencies(kind: MirAnalysisKind, set: &AnalysisSet
 fn analysis_dependencies(kind: MirAnalysisKind) -> &'static [MirAnalysisKind] {
     match kind {
         MirAnalysisKind::DominatorTree => &[MirAnalysisKind::Cfg],
-        MirAnalysisKind::DominanceFrontier => &[MirAnalysisKind::DominatorTree],
         MirAnalysisKind::LoopInfo => &[MirAnalysisKind::Cfg, MirAnalysisKind::DominatorTree],
         MirAnalysisKind::RangeFacts => &[MirAnalysisKind::Cfg],
         MirAnalysisKind::Scev => &[
@@ -349,17 +313,7 @@ fn analysis_dependencies(kind: MirAnalysisKind) -> &'static [MirAnalysisKind] {
             MirAnalysisKind::LoopInfo,
         ],
         MirAnalysisKind::MemorySsa => &[MirAnalysisKind::Cfg, MirAnalysisKind::AliasFacts],
-        MirAnalysisKind::Scop => &[
-            MirAnalysisKind::Cfg,
-            MirAnalysisKind::DominatorTree,
-            MirAnalysisKind::LoopInfo,
-            MirAnalysisKind::AliasFacts,
-            MirAnalysisKind::Scev,
-        ],
-        MirAnalysisKind::Cfg
-        | MirAnalysisKind::UseDef
-        | MirAnalysisKind::AliasFacts
-        | MirAnalysisKind::ScalarFacts => &[],
+        MirAnalysisKind::Cfg | MirAnalysisKind::AliasFacts => &[],
     }
 }
 
@@ -373,12 +327,12 @@ pub struct MirPassDebugOptions {
 }
 
 impl MirPassDebugOptions {
-    pub fn should_dump_before(&self, pass_name: &str) -> bool {
-        pass_matches(&self.dump_before, pass_name)
+    pub fn should_dump_before(&self, pass_info: PassInfo) -> bool {
+        pass_matches(&self.dump_before, pass_info)
     }
 
-    pub fn should_dump_after(&self, pass_name: &str) -> bool {
-        pass_matches(&self.dump_after, pass_name)
+    pub fn should_dump_after(&self, pass_info: PassInfo) -> bool {
+        pass_matches(&self.dump_after, pass_info)
     }
 }
 
@@ -422,7 +376,11 @@ impl PassStats {
     }
 
     pub fn print_to_stderr(&self, include_time: bool) {
-        eprintln!("mir-pass-stats:");
+        self.print_named_to_stderr("mir-pass-stats", include_time);
+    }
+
+    pub(crate) fn print_named_to_stderr(&self, name: &str, include_time: bool) {
+        eprintln!("{name}:");
         for run in &self.runs {
             if include_time {
                 eprintln!("  {}\t{}us", run.name, run.elapsed.as_micros());
@@ -458,6 +416,32 @@ impl MirPassContext {
             ..Self::default()
         }
     }
+
+    pub fn snapshot_function(
+        &mut self,
+        function: &MirFunction,
+        usage: AnalysisUsage,
+    ) -> AnalysisSnapshot {
+        AnalysisSnapshot {
+            cfg: usage.cfg.then(|| self.analyses.cfg(function).clone()),
+            dom: usage
+                .dom
+                .then(|| self.analyses.dominator_tree(function).clone()),
+            loops: usage
+                .loops
+                .then(|| self.analyses.loop_info(function).clone()),
+            alias: usage
+                .alias
+                .then(|| self.analyses.alias_facts(function).clone()),
+            range: usage
+                .range
+                .then(|| self.analyses.range_facts(function).clone()),
+            scev: usage.scev.then(|| self.analyses.scev(function).clone()),
+            memory: usage
+                .memory
+                .then(|| self.analyses.memory_ssa(function).clone()),
+        }
+    }
 }
 
 pub fn run_mir_pipeline(
@@ -472,83 +456,66 @@ pub fn run_mir_pipeline(
         if max_passes.is_some_and(|max_passes| index >= max_passes) {
             break;
         }
-        let name = pass.name();
-        if ctx.debug.should_dump_before(name) {
-            eprintln!("-- MIR before {name} --");
-            eprintln!("{}", dump_mir(program));
-        }
-
-        let start = Instant::now();
-        let preserved = pass.run_with_context(program, ctx)?;
-        let elapsed = start.elapsed();
-        ctx.stats.record_run(name, elapsed);
-        ctx.analyses.invalidate(&preserved);
-
-        if ctx.debug.verify_each {
-            verify_mir_program(program)
-                .map_err(|err| CompileError::new(format!("{err} after pass {name}")))?;
-        }
-
-        if ctx.debug.should_dump_after(name) {
-            eprintln!("-- MIR after {name} --");
-            eprintln!("{}", dump_mir(program));
-        }
+        run_one_mir_pass(program, pass.as_mut(), ctx)?;
     }
 
     if ctx.debug.print_pass_stats || ctx.debug.time_passes {
         ctx.stats.print_to_stderr(ctx.debug.time_passes);
+        ctx.analyses.stats().print_to_stderr();
     }
 
     Ok(())
 }
 
-fn pass_matches(patterns: &[String], pass_name: &str) -> bool {
-    patterns
-        .iter()
-        .any(|pattern| pattern == "*" || pattern == pass_name)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MirPassRunOutcome {
+    pub ran: bool,
+    pub changed: bool,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn invalidates_preserved_analysis_when_dependency_is_not_preserved() {
-        let mut manager = MirAnalysisManager::default();
-
-        manager.invalidate(&PreservedAnalyses::Some(AnalysisSet::new([
-            MirAnalysisKind::Scop,
-        ])));
-
-        assert_eq!(manager.epoch(MirAnalysisKind::Scop), 1);
+pub(crate) fn run_one_mir_pass(
+    program: &mut MirProgram,
+    pass: &mut dyn MirPass,
+    ctx: &mut MirPassContext,
+) -> Result<MirPassRunOutcome, CompileError> {
+    let info = pass.info();
+    let name = info.name;
+    if let Some(env) = info.disable_env {
+        if std::env::var_os(env).is_some() {
+            ctx.stats.inc(name, "skipped_disabled", 1);
+            return Ok(MirPassRunOutcome {
+                ran: false,
+                changed: false,
+            });
+        }
+    }
+    if ctx.debug.should_dump_before(info) {
+        eprintln!("-- MIR before {name} --");
+        eprintln!("{}", dump_mir(program));
     }
 
-    #[test]
-    fn keeps_preserved_analysis_when_dependencies_are_preserved() {
-        let mut manager = MirAnalysisManager::default();
+    let start = Instant::now();
+    let preserved = pass.run_with_context(program, ctx)?;
+    let elapsed = start.elapsed();
+    let changed = preserved != PreservedAnalyses::All;
+    ctx.stats.record_run(name, elapsed);
+    ctx.analyses.invalidate(&preserved);
 
-        manager.invalidate(&PreservedAnalyses::Some(AnalysisSet::new([
-            MirAnalysisKind::Cfg,
-            MirAnalysisKind::DominatorTree,
-            MirAnalysisKind::LoopInfo,
-            MirAnalysisKind::AliasFacts,
-            MirAnalysisKind::Scev,
-            MirAnalysisKind::Scop,
-        ])));
-
-        assert_eq!(manager.epoch(MirAnalysisKind::Scop), 0);
+    if ctx.debug.verify_each {
+        verify_mir_program(program)
+            .map_err(|err| CompileError::new(format!("{err} after pass {name}")))?;
     }
 
-    #[test]
-    fn memory_ssa_depends_on_cfg_and_alias_facts() {
-        let mut manager = MirAnalysisManager::default();
-
-        manager.invalidate(&PreservedAnalyses::Some(AnalysisSet::new([
-            MirAnalysisKind::AliasFacts,
-            MirAnalysisKind::MemorySsa,
-        ])));
-
-        assert_eq!(manager.epoch(MirAnalysisKind::AliasFacts), 0);
-        assert_eq!(manager.epoch(MirAnalysisKind::MemorySsa), 1);
+    if ctx.debug.should_dump_after(info) {
+        eprintln!("-- MIR after {name} --");
+        eprintln!("{}", dump_mir(program));
     }
+
+    Ok(MirPassRunOutcome { ran: true, changed })
+}
+
+fn pass_matches(patterns: &[String], pass_info: PassInfo) -> bool {
+    patterns
+        .iter()
+        .any(|pattern| pattern == "*" || pattern == pass_info.name)
 }

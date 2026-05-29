@@ -6,7 +6,7 @@
 
 | 名称 | 路径 | 语言/技术 | 主要特点 |
 | --- | --- | --- | --- |
-| StarLight | `/home/aster/StarLight` | Rust 1.85，无第三方 crate | typed HIR、CFG MIR、SSA-LIR 候选、LIR、Machine RV64GC、GreedyRA |
+| StarLight | `/home/aster/StarLight` | Rust 1.85，无第三方 crate | typed HIR、CFG MIR、SSA、LIR、Machine RV64GC、GreedyRA |
 | Goat | `~/compilers/goat_compiler_2025` | C++，MLIR 风格自研 IR | 结构化 IR + flat CFG 双阶段优化，pass 数多，含 SMT/Presburger/Range/SCEV |
 | SystemF | `~/compilers/T202510284206538-834` | Java，ANTLR runtime | query/provider 体系，MIR 到 RV64GC LIR，SSA LIR 图染色 RA |
 | GeeCeeCee | `~/compilers/T202510006206148-1184` | C++ | LLVM-like IR，多轮 opt engine，丰富 loop/range/SCEV/IPO，RV 后端后优化 |
@@ -22,9 +22,8 @@ compile_to_asm
   -> build_mir
   -> build_typed_hir
   -> optional run_o1_passes
-  -> lower_mir_to_lir
-  -> optional build_ssa / optimize_ssa / lower_ssa_to_lir
-  -> per-function LIR candidate selection
+  -> build_ssa / optional optimize_ssa
+  -> lower_mir_ssa_to_lir
   -> codegen::riscv::emit_program
 ```
 
@@ -33,8 +32,8 @@ compile_to_asm
 - Rust 单 crate，边界清楚，适合快速审查。
 - HIR/MIR/SSA/LIR dump 都能从 CLI 直接拿到。
 - MIR pass 覆盖了常量折叠、copy prop、局部 CSE、load/store forward、DSE、LICM-lite、loop address、loop unroll、tail recursion、boolean branch 等关键基础。
-- 后端已经有 Machine IR、verifier、liveness、spill rewrite、GreedyRA、frame finalization、RVC compression。
-- `-O1` 不盲信 SSA-LIR，会按函数估计 profitability。
+- 后端已经有 Machine IR、verifier、liveness、spill rewrite、GreedyRA、frame finalization 和 Machine emission。
+- 默认后端统一经由 SSA-to-LIR，避免 direct MIR-to-LIR 和 SSA-LIR 两套路线上重复维护。
 
 主要短板：
 
@@ -81,7 +80,7 @@ Goat 的 `pre-opt` 关注结构化循环：
 - 基础 cleanup：`DCE`、`AggressiveDCE`、`DSE`、`DLE`、`SimplifyCFG`。
 - 数据流和分析：`Alias`、`CallGraph`、`Pureness`、`Range`、`SCEV`、`LoopInfo`。
 - 全局优化：`GVN`、`GCM`、`LICM`、`Inline`、`LateInline`、`Specialize`。
-- 循环优化：`CanonicalizeLoop`、`LoopRotate`、`LoopUnroll`、`RemoveEmptyLoop`。
+- 循环优化：loop canonicalization、rotation、unroll 和 empty-loop cleanup。
 - 代数优化：`RegularFold`、`RangeAwareFold`、`Reassociate`、`Select`。
 
 ### 后端和寄存器分配

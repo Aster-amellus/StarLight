@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::mir::analysis::alias::{AliasFacts, MemoryBase, MemoryKey};
+use crate::mir::core::cfg::unique_terminator_successors;
 use crate::mir::{
     BasicBlock, BasicBlockId, MirFunction, Operand, Place, Rvalue, Statement, Terminator,
 };
@@ -419,7 +420,7 @@ fn solve_memory_states(
         let Some(block) = function.blocks.get(block_id) else {
             continue;
         };
-        for successor in terminator_successors(&block.terminator) {
+        for successor in unique_terminator_successors(&block.terminator) {
             let successor_index = successor.raw() as usize;
             if successor_index >= in_states.len() {
                 continue;
@@ -486,24 +487,5 @@ fn key_needs_unknown_clobber(key: &MemoryKey) -> bool {
         MemoryKey::ConstIndex { base, .. } => {
             matches!(base, MemoryBase::DerefLocal(_) | MemoryBase::Unknown)
         }
-    }
-}
-
-fn terminator_successors(terminator: &Terminator) -> Vec<BasicBlockId> {
-    match terminator {
-        Terminator::Goto(target) => vec![*target],
-        Terminator::SwitchBool {
-            false_target,
-            true_target,
-            ..
-        } => {
-            let mut targets = vec![*false_target];
-            if true_target != false_target {
-                targets.push(*true_target);
-            }
-            targets
-        }
-        Terminator::Call { target, .. } => vec![*target],
-        Terminator::Return(_) | Terminator::Unreachable => Vec::new(),
     }
 }

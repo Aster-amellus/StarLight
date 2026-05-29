@@ -1,10 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::CompileError;
+use crate::mir::core::cfg::{block_index, forward_successors, predecessor_counts};
+use crate::mir::core::expr::copy_local;
+use crate::mir::core::visit::visit_rvalue_locals;
+use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
+use crate::mir::passes::framework::{ChangeSet, PassInfo};
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram, Operand,
-    Place, Rvalue, Statement, Terminator,
+    BasicBlock, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram, Operand, Place, Rvalue,
+    Statement, Terminator,
 };
 
 pub struct CseLocal;
@@ -23,19 +28,28 @@ enum MemoryDep {
 }
 
 impl MirPass for CseLocal {
-    fn name(&self) -> &'static str {
-        "cse-local"
+    fn info(&self) -> PassInfo {
+        PassInfo::new("local-cse")
     }
 
-    fn run(&mut self, program: &mut MirProgram) -> Result<(), CompileError> {
+    fn run_with_context(
+        &mut self,
+        program: &mut MirProgram,
+        ctx: &mut MirPassContext,
+    ) -> Result<PreservedAnalyses, CompileError> {
+        let mut changed_functions = 0usize;
         for function in &mut program.functions {
-            eliminate_function(function)?;
+            if !eliminate_function(function)?.is_empty() {
+                changed_functions += 1;
+            }
         }
-        Ok(())
+        ctx.stats
+            .inc(self.info().name, "changed_functions", changed_functions);
+        Ok(ChangeSet::address_values().preserved_if(changed_functions != 0))
     }
 }
 
-fn eliminate_function(function: &mut MirFunction) -> Result<(), CompileError> {
+fn eliminate_function(function: &mut MirFunction) -> Result<ChangeSet, CompileError> {
     let local_kinds = function
         .locals
         .iter()
@@ -45,6 +59,7 @@ fn eliminate_function(function: &mut MirFunction) -> Result<(), CompileError> {
     let pred_count = predecessor_counts(function)?;
     let mut incoming = vec![None; function.blocks.len()];
     let block_ids = function.blocks.ids().collect::<Vec<_>>();
+    let mut changed = false;
     for block_id in block_ids {
         let index = block_index(function, block_id)?;
         let mut exprs = incoming[index].take().unwrap_or_default();
@@ -52,7 +67,7 @@ fn eliminate_function(function: &mut MirFunction) -> Result<(), CompileError> {
             let Some(block) = function.blocks.get_mut(block_id) else {
                 return Err(CompileError::new("internal error: missing MIR block"));
             };
-            eliminate_block(block, &local_kinds, &address_taken, &mut exprs);
+            changed |= eliminate_block(block, &local_kinds, &address_taken, &mut exprs);
             forward_successors(block)
         };
         for target in targets {
@@ -62,23 +77,30 @@ fn eliminate_function(function: &mut MirFunction) -> Result<(), CompileError> {
             }
         }
     }
-    Ok(())
+    Ok(if changed {
+        ChangeSet::address_values()
+    } else {
+        ChangeSet::none()
+    })
 }
 
 fn eliminate_block(
     block: &mut BasicBlock,
     local_kinds: &[LocalKind],
     address_taken: &BTreeSet<u32>,
-    exprs: &mut BTreeMap<String, CachedExpr>,
-) {
+    exprs: &mut BTreeMap<Rvalue, CachedExpr>,
+) -> bool {
+    let mut changed = false;
     for statement in &mut block.statements {
+        let before = statement.clone();
         match statement {
             Statement::Assign {
                 place: Place::Local(local),
                 rvalue,
             } => {
+                let uses = rvalue_uses(rvalue);
                 kill_local(*local, exprs);
-                if !is_temp(local_kinds, *local) {
+                if !is_temp(local_kinds, *local) || uses.contains(local) {
                     continue;
                 }
                 if let Some((key, memory_deps)) = pure_rvalue_key(rvalue) {
@@ -89,7 +111,7 @@ fn eliminate_block(
                             key,
                             CachedExpr {
                                 local: *local,
-                                uses: rvalue_uses(rvalue),
+                                uses,
                                 memory_deps,
                             },
                         );
@@ -106,75 +128,34 @@ fn eliminate_block(
                 kill_place_write(place, address_taken, exprs);
             }
         }
+        changed |= *statement != before;
     }
     if matches!(&block.terminator, Terminator::Call { .. }) {
         exprs.clear();
     }
+    changed
 }
 
-fn predecessor_counts(function: &MirFunction) -> Result<Vec<usize>, CompileError> {
-    let mut pred_count = vec![0; function.blocks.len()];
-    for (_, block) in function.blocks.iter() {
-        for target in successors(block) {
-            pred_count[block_index(function, target)?] += 1;
-        }
-    }
-    Ok(pred_count)
-}
-
-fn successors(block: &BasicBlock) -> Vec<BasicBlockId> {
-    match &block.terminator {
-        Terminator::Goto(target) | Terminator::Call { target, .. } => vec![*target],
-        Terminator::SwitchBool {
-            false_target,
-            true_target,
-            ..
-        } => vec![*false_target, *true_target],
-        Terminator::Return(_) | Terminator::Unreachable => Vec::new(),
-    }
-}
-
-fn forward_successors(block: &BasicBlock) -> Vec<BasicBlockId> {
-    match &block.terminator {
-        Terminator::Goto(target) => vec![*target],
-        Terminator::SwitchBool {
-            false_target,
-            true_target,
-            ..
-        } => vec![*false_target, *true_target],
-        Terminator::Call { .. } | Terminator::Return(_) | Terminator::Unreachable => Vec::new(),
-    }
-}
-
-fn block_index(function: &MirFunction, block_id: BasicBlockId) -> Result<usize, CompileError> {
-    let index = block_id.raw() as usize;
-    if index < function.blocks.len() {
-        Ok(index)
-    } else {
-        Err(CompileError::new(format!(
-            "internal error: MIR block bb{} is out of range",
-            block_id.raw()
-        )))
-    }
-}
-
-fn pure_rvalue_key(rvalue: &Rvalue) -> Option<(String, Vec<MemoryDep>)> {
+fn pure_rvalue_key(rvalue: &Rvalue) -> Option<(Rvalue, Vec<MemoryDep>)> {
     let key = match rvalue {
-        Rvalue::Unary { op, arg, ty } => Some(format!("unary:{op:?}:{ty:?}:{}", operand_key(arg))),
+        Rvalue::Unary { .. } => Some(rvalue.clone()),
         Rvalue::Binary { op, lhs, rhs, ty } => {
-            let mut lhs = operand_key(lhs);
-            let mut rhs = operand_key(rhs);
+            let mut lhs = lhs.clone();
+            let mut rhs = rhs.clone();
             if is_commutative(*op) && rhs < lhs {
                 std::mem::swap(&mut lhs, &mut rhs);
             }
-            Some(format!("binary:{op:?}:{ty:?}:{lhs}:{rhs}"))
+            Some(Rvalue::Binary {
+                op: *op,
+                lhs,
+                rhs,
+                ty: *ty,
+            })
         }
-        Rvalue::Cast { arg, from, to } => {
-            Some(format!("cast:{from:?}:{to:?}:{}", operand_key(arg)))
-        }
-        Rvalue::Use(Operand::Const(_)) | Rvalue::AddressOf(_) => Some(format!("{rvalue:?}")),
+        Rvalue::Cast { .. } => Some(rvalue.clone()),
+        Rvalue::Use(Operand::Const(_)) | Rvalue::AddressOf(_) => Some(rvalue.clone()),
         Rvalue::Use(Operand::Copy(place)) if matches!(place.as_ref(), Place::Local(_)) => {
-            Some(format!("{rvalue:?}"))
+            Some(rvalue.clone())
         }
         Rvalue::Use(_) | Rvalue::Load(_) => None,
     }?;
@@ -196,14 +177,10 @@ fn is_commutative(op: MirBinaryOp) -> bool {
     )
 }
 
-fn operand_key(operand: &Operand) -> String {
-    format!("{operand:?}")
-}
-
 fn kill_place_write(
     place: &Place,
     address_taken: &BTreeSet<u32>,
-    exprs: &mut BTreeMap<String, CachedExpr>,
+    exprs: &mut BTreeMap<Rvalue, CachedExpr>,
 ) {
     match place {
         Place::Local(local) => kill_local(*local, exprs),
@@ -216,7 +193,7 @@ fn kill_place_write(
 
 fn kill_unknown_memory_write(
     address_taken: &BTreeSet<u32>,
-    exprs: &mut BTreeMap<String, CachedExpr>,
+    exprs: &mut BTreeMap<Rvalue, CachedExpr>,
 ) {
     exprs.retain(|_, cached| {
         !address_taken.contains(&cached.local.raw())
@@ -228,7 +205,7 @@ fn kill_unknown_memory_write(
     });
 }
 
-fn kill_exact_memory_write(dep: MemoryDep, exprs: &mut BTreeMap<String, CachedExpr>) {
+fn kill_exact_memory_write(dep: MemoryDep, exprs: &mut BTreeMap<Rvalue, CachedExpr>) {
     exprs.retain(|_, cached| {
         !cached.memory_deps.contains(&MemoryDep::Unknown) && !cached.memory_deps.contains(&dep)
     });
@@ -243,7 +220,7 @@ fn memory_write_dep(place: &Place) -> Option<MemoryDep> {
     }
 }
 
-fn kill_local(local: LocalId, exprs: &mut BTreeMap<String, CachedExpr>) {
+fn kill_local(local: LocalId, exprs: &mut BTreeMap<Rvalue, CachedExpr>) {
     exprs.retain(|_, cached| cached.local != local && !cached.uses.contains(&local));
 }
 
@@ -275,17 +252,7 @@ fn mark_addressed_place(place: &Place, out: &mut BTreeSet<u32>) {
 
 fn rvalue_uses(rvalue: &Rvalue) -> Vec<LocalId> {
     let mut out = Vec::new();
-    match rvalue {
-        Rvalue::Use(operand) => collect_operand_uses(operand, &mut out),
-        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
-            collect_operand_uses(arg, &mut out);
-        }
-        Rvalue::Binary { lhs, rhs, .. } => {
-            collect_operand_uses(lhs, &mut out);
-            collect_operand_uses(rhs, &mut out);
-        }
-        Rvalue::AddressOf(place) | Rvalue::Load(place) => collect_place_uses(place, &mut out),
-    }
+    visit_rvalue_locals(rvalue, &mut |local| out.push(local));
     out.sort_by_key(|local| local.raw());
     out.dedup();
     out
@@ -329,28 +296,6 @@ fn push_memory_dep(out: &mut Vec<MemoryDep>, dep: MemoryDep) {
     if !out.contains(&dep) {
         out.push(dep);
     }
-}
-
-fn collect_operand_uses(operand: &Operand, out: &mut Vec<LocalId>) {
-    match operand {
-        Operand::Const(_) => {}
-        Operand::Copy(place) | Operand::Move(place) => collect_place_uses(place, out),
-    }
-}
-
-fn collect_place_uses(place: &Place, out: &mut Vec<LocalId>) {
-    match place {
-        Place::Local(local) | Place::Deref(local) => out.push(*local),
-        Place::Global(_) => {}
-        Place::Index { base, index, .. } => {
-            collect_place_uses(base, out);
-            collect_operand_uses(index, out);
-        }
-    }
-}
-
-fn copy_local(local: LocalId) -> Operand {
-    Operand::Copy(Box::new(Place::Local(local)))
 }
 
 fn is_temp(local_kinds: &[LocalKind], local: LocalId) -> bool {

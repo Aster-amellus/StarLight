@@ -25,6 +25,7 @@ pub fn emit_program(
     out.push("\t.text".to_string());
     let stage_stats = std::env::var_os("STARLIGHT_MACHINE_STAGE_STATS").is_some();
     for function in &program.functions {
+        // LIR function -> MachineFunction
         let function_name = function_name(program, function.symbol)?;
         let mut stage_start = Instant::now();
         let mut machine = lower_lir_function_to_machine(&program.symbols, function)?;
@@ -67,7 +68,7 @@ pub fn emit_program(
         }
         if std::env::var_os("STARLIGHT_MACHINE_GREEDY_STATS").is_some() {
             eprintln!(
-                "machine-greedy\t{}\tallocated={}\tspilled={}\trewrites={}\treloads={}\tstores={}\tremats={}\tsplits={}\tcall_split_candidates={}\tcall_split_plans={}\tcall_split_rollbacks={}\tcall_split_reject_not_crossing={}\tcall_split_reject_multi_def={}\tcall_split_reject_call_count={}\tcall_split_reject_def_order={}\tcall_split_reject_cfg={}\tcall_split_reject_use={}\tcall_split_reject_no_post_use={}\tcompact={}\tcoalesced={}",
+                "machine-greedy\t{}\tallocated={}\tspilled={}\trewrites={}\treloads={}\tstores={}\tremats={}\tsplits={}\tcall_split_candidates={}\tcall_split_plans={}\tcall_split_rollbacks={}\tcall_split_reject_not_crossing={}\tcall_split_reject_multi_def={}\tcall_split_reject_call_count={}\tcall_split_reject_def_order={}\tcall_split_reject_cfg={}\tcall_split_reject_use={}\tcall_split_reject_no_post_use={}\tcoalesced={}",
                 function_name,
                 allocation.stats.allocated,
                 allocation.stats.spilled,
@@ -86,7 +87,6 @@ pub fn emit_program(
                 allocation.stats.call_split_rejected_cfg_shape,
                 allocation.stats.call_split_rejected_use_shape,
                 allocation.stats.call_split_rejected_no_post_call_use,
-                allocation.stats.compact_gpr_assignments,
                 allocation.stats.coalesced_copies,
             );
         }

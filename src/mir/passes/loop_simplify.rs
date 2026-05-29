@@ -2,25 +2,38 @@ use std::collections::HashSet;
 
 use crate::error::CompileError;
 use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, NaturalLoop};
+use crate::mir::core::cfg::replace_all_targets;
+use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
+use crate::mir::passes::framework::{ChangeSet, PassInfo};
 use crate::mir::{BasicBlock, BasicBlockId, MirFunction, MirProgram, Terminator};
 
 pub struct LoopSimplify;
 
 impl MirPass for LoopSimplify {
-    fn name(&self) -> &'static str {
-        "loop-simplify"
+    fn info(&self) -> PassInfo {
+        PassInfo::new("loop-simplify")
     }
 
-    fn run(&mut self, program: &mut MirProgram) -> Result<(), CompileError> {
+    fn run_with_context(
+        &mut self,
+        program: &mut MirProgram,
+        ctx: &mut MirPassContext,
+    ) -> Result<PreservedAnalyses, CompileError> {
+        let mut changed_functions = 0usize;
         for function in &mut program.functions {
-            simplify_function(function)?;
+            if simplify_function(function)? {
+                changed_functions += 1;
+            }
         }
-        Ok(())
+        ctx.stats
+            .inc(self.info().name, "changed_functions", changed_functions);
+        Ok(ChangeSet::cfg().preserved_if(changed_functions != 0))
     }
 }
 
-fn simplify_function(function: &mut MirFunction) -> Result<(), CompileError> {
+fn simplify_function(function: &mut MirFunction) -> Result<bool, CompileError> {
+    let mut any_changed = false;
     loop {
         let cfg = Cfg::new(function);
         let doms = DominatorTree::new(function, &cfg);
@@ -35,8 +48,9 @@ fn simplify_function(function: &mut MirFunction) -> Result<(), CompileError> {
         }
 
         if !changed {
-            return Ok(());
+            return Ok(any_changed);
         }
+        any_changed = true;
     }
 }
 
@@ -69,7 +83,7 @@ fn ensure_unique_preheader(
             .blocks
             .get_mut(pred)
             .ok_or_else(|| CompileError::new("internal error: invalid loop predecessor"))?;
-        redirect_target(&mut block.terminator, natural_loop.header, preheader);
+        replace_all_targets(&mut block.terminator, natural_loop.header, preheader);
     }
 
     Ok(true)
@@ -86,27 +100,4 @@ fn has_unique_goto_preheader(
     function.blocks.get(*preheader).is_some_and(
         |block| matches!(block.terminator, Terminator::Goto(target) if target == header),
     )
-}
-
-fn redirect_target(terminator: &mut Terminator, old: BasicBlockId, new: BasicBlockId) {
-    match terminator {
-        Terminator::Goto(target) | Terminator::Call { target, .. } => {
-            if *target == old {
-                *target = new;
-            }
-        }
-        Terminator::SwitchBool {
-            false_target,
-            true_target,
-            ..
-        } => {
-            if *false_target == old {
-                *false_target = new;
-            }
-            if *true_target == old {
-                *true_target = new;
-            }
-        }
-        Terminator::Return(_) | Terminator::Unreachable => {}
-    }
 }

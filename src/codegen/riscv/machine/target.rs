@@ -82,20 +82,16 @@ pub const INT_ALLOCATABLE_GREEDY: [PhysReg; 25] = [
 ];
 
 pub const FLOAT_ALLOCATABLE_GREEDY: [PhysReg; 32] = ALL_FLOAT_REGS;
-pub const COMPRESSED_GPR_SUBSET: [PhysReg; 8] = [S0, S1, A0, A1, A2, A3, A4, A5];
-pub const COMPRESSED_ALLOCATABLE_GPRS: [PhysReg; 7] = [S1, A0, A1, A2, A3, A4, A5];
 
 #[derive(Debug, Clone, Copy)]
 pub struct Rv64GcTarget {
     pub use_frame_pointer: bool,
-    pub enable_compressed: bool,
 }
 
 impl Default for Rv64GcTarget {
     fn default() -> Self {
         Self {
             use_frame_pointer: true,
-            enable_compressed: true,
         }
     }
 }
@@ -111,13 +107,5 @@ impl Rv64GcTarget {
     pub fn is_reserved(self, reg: PhysReg) -> bool {
         matches!(reg.name(), "zero" | "sp" | "gp" | "tp" | "t6")
             || (self.use_frame_pointer && reg == S0)
-    }
-
-    pub fn is_compressed_gpr(self, reg: PhysReg) -> bool {
-        self.enable_compressed && COMPRESSED_GPR_SUBSET.contains(&reg)
-    }
-
-    pub fn is_compressed_allocatable_gpr(self, reg: PhysReg) -> bool {
-        self.enable_compressed && COMPRESSED_ALLOCATABLE_GPRS.contains(&reg)
     }
 }

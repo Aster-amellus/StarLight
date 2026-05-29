@@ -1,0 +1,67 @@
+use crate::error::CompileError;
+use crate::mir::MirProgram;
+use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses, run_one_mir_pass};
+use crate::mir::passes::framework::PassInfo;
+use crate::mir::passes::{
+    MirPass, cfg, copy_prop, cse_local, dead_temp, licm, loop_address, loop_global, loop_simplify,
+    scalar_canonicalization, scalar_strength,
+};
+
+pub const MAX_LOOP_OPT_ROUNDS: usize = 2;
+
+pub struct LoopOptGroup;
+
+impl MirPass for LoopOptGroup {
+    fn info(&self) -> PassInfo {
+        PassInfo::new("loop-opt")
+    }
+
+    fn run_with_context(
+        &mut self,
+        program: &mut MirProgram,
+        ctx: &mut MirPassContext,
+    ) -> Result<PreservedAnalyses, CompileError> {
+        let group_name = self.info().name;
+        let mut rounds = 0usize;
+        for round in 0..MAX_LOOP_OPT_ROUNDS {
+            rounds += 1;
+            let mut changed = false;
+            for mut child in loop_opt_children() {
+                let child_name = child.info().name;
+                let outcome = run_one_mir_pass(program, child.as_mut(), ctx)?;
+                changed |= outcome.changed;
+                if outcome.ran {
+                    let counter = format!("child.{child_name}.changed");
+                    ctx.stats
+                        .inc(group_name, &counter, outcome.changed as usize);
+                }
+            }
+            ctx.stats.inc(
+                group_name,
+                &format!("round{round}.changed"),
+                changed as usize,
+            );
+            if !changed {
+                break;
+            }
+        }
+        ctx.stats.inc(group_name, "rounds", rounds);
+
+        Ok(PreservedAnalyses::All)
+    }
+}
+
+fn loop_opt_children() -> Vec<Box<dyn MirPass>> {
+    vec![
+        Box::new(loop_simplify::LoopSimplify),
+        Box::new(loop_global::LoopGlobalValueHoist),
+        Box::new(licm::LicmLite),
+        Box::new(loop_address::LoopAddressStrengthReduce),
+        Box::new(scalar_strength::LoopScalarStrengthReduce),
+        Box::new(cfg::SimplifyCfg),
+        Box::new(scalar_canonicalization::ScalarCanonicalization),
+        Box::new(copy_prop::CopyProp),
+        Box::new(cse_local::CseLocal),
+        Box::new(dead_temp::DeadTempElim),
+    ]
+}

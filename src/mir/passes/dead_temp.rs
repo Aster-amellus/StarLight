@@ -1,31 +1,42 @@
 use crate::error::CompileError;
+use crate::mir::core::visit::{visit_statement_use_locals, visit_terminator_use_locals};
+use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
-use crate::mir::{
-    LocalId, LocalKind, MirFunction, MirProgram, Operand, Place, Rvalue, Statement, Terminator,
-};
+use crate::mir::passes::counters::PassCounters;
+use crate::mir::passes::framework::{AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo};
+use crate::mir::{LocalId, LocalKind, MirFunction, MirProgram, Place, Rvalue, Statement};
 
 pub struct DeadTempElim;
 
 impl MirPass for DeadTempElim {
-    fn name(&self) -> &'static str {
-        "dead-temp-elim"
+    fn info(&self) -> PassInfo {
+        PassInfo::new("dead-temp-elimination")
     }
 
-    fn run(&mut self, program: &mut MirProgram) -> Result<(), CompileError> {
-        for function in &mut program.functions {
-            eliminate_function(function)?;
-        }
-        Ok(())
+    fn run_with_context(
+        &mut self,
+        program: &mut MirProgram,
+        ctx: &mut MirPassContext,
+    ) -> Result<PreservedAnalyses, CompileError> {
+        FunctionPassDriver::new(self.info(), AnalysisUsage::none()).run(
+            program,
+            ctx,
+            |function, _analyses, counters| eliminate_function(function, counters),
+        )
     }
 }
 
-fn eliminate_function(function: &mut MirFunction) -> Result<(), CompileError> {
+fn eliminate_function(
+    function: &mut MirFunction,
+    counters: &mut PassCounters,
+) -> Result<ChangeSet, CompileError> {
     let local_kinds = function
         .locals
         .iter()
         .map(|(_, local)| local.kind)
         .collect::<Vec<_>>();
 
+    let mut total_removed = 0usize;
     loop {
         let use_counts = count_uses(function)?;
         let mut changed = false;
@@ -34,107 +45,50 @@ fn eliminate_function(function: &mut MirFunction) -> Result<(), CompileError> {
             block
                 .statements
                 .retain(|statement| !is_dead_temp_assignment(statement, &local_kinds, &use_counts));
-            changed |= block.statements.len() != before;
+            let removed = before - block.statements.len();
+            if removed != 0 {
+                counters.add("removed_assignments", removed);
+                total_removed += removed;
+                changed = true;
+            }
         }
         if !changed {
             break;
         }
     }
 
-    Ok(())
+    if total_removed == 0 {
+        Ok(ChangeSet::none())
+    } else {
+        Ok(ChangeSet::scalar_values())
+    }
 }
 
 fn count_uses(function: &MirFunction) -> Result<Vec<usize>, CompileError> {
     let mut counts = vec![0; function.locals.len()];
     for (_, block) in function.blocks.iter() {
         for statement in &block.statements {
-            count_statement_uses(statement, &mut counts)?;
+            let mut err = None;
+            visit_statement_use_locals(statement, &mut |local| {
+                if err.is_none() {
+                    err = count_local_use(local, &mut counts).err();
+                }
+            });
+            if let Some(err) = err {
+                return Err(err);
+            }
         }
-        count_terminator_uses(&block.terminator, &mut counts)?;
+        let mut err = None;
+        visit_terminator_use_locals(&block.terminator, &mut |local| {
+            if err.is_none() {
+                err = count_local_use(local, &mut counts).err();
+            }
+        });
+        if let Some(err) = err {
+            return Err(err);
+        }
     }
     Ok(counts)
-}
-
-fn count_statement_uses(statement: &Statement, counts: &mut [usize]) -> Result<(), CompileError> {
-    match statement {
-        Statement::Assign { place, rvalue } => {
-            count_place_write_uses(place, counts)?;
-            count_rvalue_uses(rvalue, counts)
-        }
-        Statement::Store { address, value, .. } => {
-            count_operand_uses(address, counts)?;
-            count_operand_uses(value, counts)
-        }
-        Statement::ZeroInit { place, .. } => count_place_write_uses(place, counts),
-    }
-}
-
-fn count_terminator_uses(
-    terminator: &Terminator,
-    counts: &mut [usize],
-) -> Result<(), CompileError> {
-    match terminator {
-        Terminator::Goto(_) | Terminator::Unreachable => Ok(()),
-        Terminator::SwitchBool { discr, .. } => count_operand_uses(discr, counts),
-        Terminator::Call {
-            args, destination, ..
-        } => {
-            for arg in args {
-                count_operand_uses(arg, counts)?;
-            }
-            if let Some(destination) = destination {
-                count_place_write_uses(destination, counts)?;
-            }
-            Ok(())
-        }
-        Terminator::Return(value) => {
-            if let Some(value) = value {
-                count_operand_uses(value, counts)?;
-            }
-            Ok(())
-        }
-    }
-}
-
-fn count_rvalue_uses(rvalue: &Rvalue, counts: &mut [usize]) -> Result<(), CompileError> {
-    match rvalue {
-        Rvalue::Use(operand) => count_operand_uses(operand, counts),
-        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => count_operand_uses(arg, counts),
-        Rvalue::Binary { lhs, rhs, .. } => {
-            count_operand_uses(lhs, counts)?;
-            count_operand_uses(rhs, counts)
-        }
-        Rvalue::AddressOf(place) | Rvalue::Load(place) => count_place_read_uses(place, counts),
-    }
-}
-
-fn count_operand_uses(operand: &Operand, counts: &mut [usize]) -> Result<(), CompileError> {
-    match operand {
-        Operand::Const(_) => Ok(()),
-        Operand::Copy(place) | Operand::Move(place) => count_place_read_uses(place, counts),
-    }
-}
-
-fn count_place_read_uses(place: &Place, counts: &mut [usize]) -> Result<(), CompileError> {
-    match place {
-        Place::Local(local) | Place::Deref(local) => count_local_use(*local, counts),
-        Place::Global(_) => Ok(()),
-        Place::Index { base, index, .. } => {
-            count_place_read_uses(base, counts)?;
-            count_operand_uses(index, counts)
-        }
-    }
-}
-
-fn count_place_write_uses(place: &Place, counts: &mut [usize]) -> Result<(), CompileError> {
-    match place {
-        Place::Local(_) | Place::Global(_) => Ok(()),
-        Place::Deref(local) => count_local_use(*local, counts),
-        Place::Index { base, index, .. } => {
-            count_place_read_uses(base, counts)?;
-            count_operand_uses(index, counts)
-        }
-    }
 }
 
 fn count_local_use(local: LocalId, counts: &mut [usize]) -> Result<(), CompileError> {

@@ -16,11 +16,11 @@ source.sy
   -> hir::HirProgram
   -> mir::MirProgram
   -> optional MIR O1 passes
-  -> direct LIR and optional SSA-LIR candidates
-  -> per-function LIR selection
+  -> mir::ssa::MirSsaProgram
+  -> LIR cleanup
   -> codegen::riscv::machine
   -> Machine GreedyRA
-  -> frame finalization / RVC compression / Machine emitter
+  -> frame finalization / Machine emitter
   -> RV64GC assembly
 ```
 
@@ -77,7 +77,7 @@ BENCH_CASES="crypto-1 if-combine3 matmul2 sort_search" \
 3. `src/frontend/lexer.rs`、`src/frontend/parser.rs`、`src/frontend/ast.rs`：手写 lexer/parser 和纯语法 AST。
 4. `src/hir/`：名字解析、类型检查、常量求值、initializer flatten。
 5. `src/mir/`：CFG、局部变量、place/rvalue/terminator、优化 pass。
-6. `src/ssa/`：scalar SSA 构造、phi、SSA cleanup、SSA-to-LIR。
+6. `src/mir/ssa/`：scalar SSA 构造、phi、SSA cleanup、SSA-to-LIR。
 7. `src/lir/`：后端前的目标无关低层 IR。
 8. `src/codegen/riscv/machine/`：Machine IR、liveness、GreedyRA、frame、emit。
 
@@ -130,14 +130,20 @@ MIR pass 必须维护：
 - call destination 的类型正确；
 - 如果重建 block/local，必须 remap ID。
 
-MIR 里的分析底座现在包括 CFG/dominator/loop、UseDef、RangeFacts、
-AliasFacts、MemorySSA-lite、SCEV-lite 和 SCoP-lite。前三类服务通用数据流；
-MemorySSA/SCEV/SCoP 目前主要是 legality substrate，不代表已经启用复杂
-load/store 重排、polyhedral tiling 或 aggressive loop transform。
+MIR 里的分析底座现在包括 CFG/dominator/loop、RangeFacts、AliasFacts、
+MemorySSA-lite 和 SCEV-lite。前三类服务通用数据流；
+MemorySSA/SCEV 目前主要是 legality substrate，不代表已经启用复杂
+load/store 重排或 aggressive loop transform。
+
+MIR pass 共享工具在 `src/mir/core.rs`。常用边界是：CFG edge/successor 用
+`core::cfg`，局部表达式 helper 用 `core::expr`，operand/place 遍历用
+`core::visit`，clone/remap 用 `core::remap`，loop preheader 和 loop facts 用
+`core::loop_shape` / `core::loop_facts`。新增 pass 前先复用这些 helper，避免在
+pass 文件里重新写一份小型 CFG 或 remap 框架。
 
 ### SSA
 
-SSA 只服务 scalar value，不是 MemorySSA。它适合做 copy cleanup、phi 合并、部分 value-level 优化，再降回 LIR。`-O1` 会比较 direct LIR 和 SSA-LIR 候选，不是无条件使用 SSA-LIR。
+SSA 只服务 scalar value，不是 MemorySSA。它适合做 copy cleanup、phi 合并、部分 value-level 优化，再降回 LIR。默认 `-S` 路径现在始终经由 SSA；旧 direct MIR-to-LIR fallback 已删除。
 
 ### LIR 和 Machine
 

@@ -1,18 +1,16 @@
 # SSA-lite Design
 
 SSA-lite is the scalar optimization layer between MIR and LIR. It does not
-replace MIR as the source-of-truth IR, but it is now part of the optimized
-codegen candidate set. The current implementation has three pieces:
+replace MIR as the source-of-truth IR, but it is now the default codegen route.
+The current implementation has three pieces:
 
-- MIR analysis plus `SsaLitePlan`, used by LIR lowering for scalar promotion;
+- MIR CFG/dominator analysis plus SSA-local `SsaLitePlan`, used by SSA construction;
 - an explicit scalar SSA dump path, built from MIR with phi placement and
   dominator-tree rename;
-- SSA-to-LIR lowering, used by `build_lir(..., -O1)` when the per-function
-  profitability and LIR cost model select it.
+- SSA-to-LIR lowering, used by `build_lir(...)` and `compile_to_asm(...)`.
 
-The default `-S` backend still has a direct MIR-to-LIR candidate. With `-O1`,
-StarLight builds both direct LIR and SSA-LIR candidates, runs LIR cleanup on
-both, then selects the cheaper candidate per function.
+The old direct MIR-to-LIR candidate and selector have been removed. With `-O1`,
+StarLight runs MIR O1, SSA cleanup, SSA-to-LIR, and LIR cleanup.
 
 ## Scope
 
@@ -33,18 +31,18 @@ The implemented MIR analysis module is `src/mir/analysis/lib.rs`. It provides:
 - predecessor/successor lists;
 - dominators and immediate dominators;
 - dominance frontier;
-- natural loop discovery from backedges;
-- `SsaLitePlan`, which identifies promotable scalar locals.
+- natural loop discovery from backedges.
 
-These analyses should live under MIR, not RISC-V codegen, because they are useful
-for `SimplifyCfg`, future GVN, LICM-lite, and SSA construction.
+`SsaLitePlan` lives in `src/mir/ssa/promotion.rs`, because it is not a general
+MIR analysis; it is the mem2reg-lite boundary for SSA construction.
 
 ## Current Lowering Contract
 
-`src/lir/lower.rs` uses `SsaLitePlan` as the mem2reg-lite boundary:
+`src/mir/ssa` uses `promotion::SsaLitePlan` as the mem2reg-lite boundary:
 
 - promotable scalar local -> `LirPlace::VReg`;
-- array / aggregate / address-taken local -> `LirPlace::FrameObject`.
+- array / aggregate / address-taken local -> SSA memory object, then
+  `LirPlace::FrameObject` if it survives SSA cleanup.
 
 This is not full SSA yet: LIR vregs are mutable storage candidates after
 out-of-SSA, not single-assignment values with phi nodes. The benefit is still
@@ -53,14 +51,16 @@ stay explicit frame objects.
 
 ## Current SSA Construction
 
-`src/ssa/` defines a separate `SsaProgram` instead of mutating MIR in place:
+`src/mir/ssa/` defines `MirSsaProgram`, the SSA optimizer form inside the MIR
+module:
 
 ```text
-SsaValueId
-SsaBlockId
-SsaStatement
-SsaPhi { dst, source, incomings }
-SsaTerminator
+MirSsaValueId
+MirSsaBlockId
+MirSsaStatement
+MirSsaPhi { dst, source, incomings }
+MirSsaTerminator
+MemoryObjectDecl
 ```
 
 It is available through:
@@ -79,7 +79,7 @@ For each promotable local, the builder:
 6. fills phi incoming values for each successor edge.
 
 Uninitialized paths should use SysY's existing zero-initialization convention for
-locals. This matches the current goat `Mem2Reg` fallback behavior and keeps
+locals. This matches the goat `Mem2Reg` zero-value convention and keeps
 functional tests deterministic.
 
 Optimized SSA dumps are available with `--emit-ssa -O1`. This path first runs
@@ -130,19 +130,9 @@ Do not coalesce by MIR source local alone. A source local can have multiple SSA
 definitions in different control-flow regions, and treating them as identical
 can reuse the wrong call result or loop-carried value.
 
-The selector is intentionally conservative. SSA-LIR is rejected when loop phi
-copy pressure or estimated edge-copy cost is high, unless the final LIR cost is
-clearly lower than the direct path.
-
-Set `STARLIGHT_SSA_LIR_STATS=1` to print one `ssa-lir-select` row per function.
-The row reports the selected path, direct/SSA LIR costs, BOOM pressure penalty,
-phi-copy estimates, and block/phi counts. This is a diagnostic only; it does not
-change candidate selection.
-
-Set `STARLIGHT_FORCE_SSA_LIR=1` to force the SSA-LIR candidate after both
-direct and SSA candidates have run LIR cleanup. Use it only for A/B diagnosis
-against the auto selector. `STARLIGHT_DISABLE_SSA_LIR=1` still takes precedence
-and skips SSA-LIR construction entirely.
+There is no direct-LIR selector. Phi copy pressure must be controlled in SSA
+cleanup, SSA-to-LIR lowering, LIR cleanup, or Machine coalescing rather than by
+falling back to the deleted MIR-to-LIR route.
 
 Do not add full MemorySSA, LICM, SCEV, or graph-coloring register allocation to
 the SSA dump path itself; those belong in the MIR/LIR production pipeline.

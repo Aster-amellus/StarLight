@@ -1,24 +1,37 @@
 use crate::collection::Arena;
 use crate::error::CompileError;
+use crate::mir::core::cfg::{rewrite_targets, terminator_successors};
+use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
+use crate::mir::passes::framework::{ChangeSet, PassInfo};
 use crate::mir::{BasicBlock, BasicBlockId, MirFunction, MirProgram, Operand, Terminator};
 
 pub struct SimplifyCfg;
 
 impl MirPass for SimplifyCfg {
-    fn name(&self) -> &'static str {
-        "simplify-cfg"
+    fn info(&self) -> PassInfo {
+        PassInfo::new("simplify-cfg")
     }
 
-    fn run(&mut self, program: &mut MirProgram) -> Result<(), CompileError> {
+    fn run_with_context(
+        &mut self,
+        program: &mut MirProgram,
+        ctx: &mut MirPassContext,
+    ) -> Result<PreservedAnalyses, CompileError> {
+        let mut changed_functions = 0usize;
         for function in &mut program.functions {
-            simplify_function(function)?;
+            if simplify_function(function)? {
+                changed_functions += 1;
+            }
         }
-        Ok(())
+        ctx.stats
+            .inc(self.info().name, "changed_functions", changed_functions);
+        Ok(ChangeSet::cfg().preserved_if(changed_functions != 0))
     }
 }
 
-fn simplify_function(function: &mut MirFunction) -> Result<(), CompileError> {
+fn simplify_function(function: &mut MirFunction) -> Result<bool, CompileError> {
+    let mut any_changed = false;
     loop {
         let mut changed = false;
         changed |= fold_simple_branches(function)?;
@@ -29,9 +42,10 @@ fn simplify_function(function: &mut MirFunction) -> Result<(), CompileError> {
         if !changed {
             break;
         }
+        any_changed = true;
     }
 
-    Ok(())
+    Ok(any_changed)
 }
 
 fn fold_simple_branches(function: &mut MirFunction) -> Result<bool, CompileError> {
@@ -185,7 +199,9 @@ fn reachable_blocks(function: &MirFunction) -> Result<Vec<BasicBlockId>, Compile
         }
         seen[index] = true;
         reachable.push(block_id);
-        push_successors(&block(function, block_id)?.terminator, &mut worklist);
+        worklist.extend(terminator_successors(
+            &block(function, block_id)?.terminator,
+        ));
     }
 
     Ok(reachable)
@@ -194,33 +210,11 @@ fn reachable_blocks(function: &MirFunction) -> Result<Vec<BasicBlockId>, Compile
 fn compute_predecessor_counts(function: &MirFunction) -> Result<Vec<usize>, CompileError> {
     let mut pred_count = vec![0; function.blocks.len()];
     for (_, block) in function.blocks.iter() {
-        let mut successors = Vec::new();
-        push_successors(&block.terminator, &mut successors);
-        for target in successors {
+        for target in terminator_successors(&block.terminator) {
             pred_count[block_index(function, target)?] += 1;
         }
     }
     Ok(pred_count)
-}
-
-fn rewrite_targets(
-    terminator: &mut Terminator,
-    mut rewrite: impl FnMut(BasicBlockId) -> Result<BasicBlockId, CompileError>,
-) -> Result<(), CompileError> {
-    match terminator {
-        Terminator::Goto(target) => *target = rewrite(*target)?,
-        Terminator::SwitchBool {
-            false_target,
-            true_target,
-            ..
-        } => {
-            *false_target = rewrite(*false_target)?;
-            *true_target = rewrite(*true_target)?;
-        }
-        Terminator::Call { target, .. } => *target = rewrite(*target)?,
-        Terminator::Return(_) | Terminator::Unreachable => {}
-    }
-    Ok(())
 }
 
 fn rewrite_targets_with_map(
@@ -241,22 +235,6 @@ fn rewrite_targets_with_map(
         Terminator::Return(_) | Terminator::Unreachable => {}
     }
     Ok(())
-}
-
-fn push_successors(terminator: &Terminator, out: &mut Vec<BasicBlockId>) {
-    match terminator {
-        Terminator::Goto(target) => out.push(*target),
-        Terminator::SwitchBool {
-            false_target,
-            true_target,
-            ..
-        } => {
-            out.push(*false_target);
-            out.push(*true_target);
-        }
-        Terminator::Call { target, .. } => out.push(*target),
-        Terminator::Return(_) | Terminator::Unreachable => {}
-    }
 }
 
 fn resolve_empty_goto_target_cached(

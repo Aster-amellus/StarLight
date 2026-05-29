@@ -154,8 +154,7 @@ ssa fn main() -> i32 {
 - array、global、address-taken local 和 store/load 仍以 place 形式输出。
 
 `--emit-ssa -O1` 会先运行 MIR O1 pass，再构造 SSA 并执行 SSA cleanup。
-默认 `-S -O1` 还会把 SSA 候选降到 LIR，但只在函数级成本模型认为收益
-足够时采用该 SSA-LIR 候选。
+默认 `-S -O1` 也使用同一条 SSA 路线，然后降到 LIR 和 Machine IR。
 
 ## LIR 转储格式
 
@@ -178,7 +177,7 @@ lir fn main() -> i32 {
 ```
 
 `--emit-lir -O1` 使用与默认 assembly 相同的 `build_lir` 路径：
-先运行 MIR O1，再构造直接 LIR 与 SSA-LIR 候选，清理后按函数选择。
+先运行 MIR O1，再构造 SSA、执行 SSA cleanup、降到 LIR 并运行 LIR cleanup。
 
 ## 快照策略
 

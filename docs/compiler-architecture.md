@@ -17,16 +17,17 @@ source.sy
   -> hir::HirProgram
   -> mir::MirProgram
   -> optional MIR O1 passes
+  -> mir::ssa::MirSsaProgram
   -> lir::LirProgram
   -> codegen::riscv::machine
   -> Machine GreedyRA
-  -> frame finalization / RVC compression / Machine emitter
+  -> frame finalization / Machine emitter
   -> RV64GC assembly
 ```
 
-旧的 AST 直出汇编后端已经删除。`-S` 走 LIR 到 RISC-V 的路径，
-旧 MIR-to-RISC-V emitter 和旧 LIR string emitter 已删除。`-O1` 会同时构造
-直接 MIR-to-LIR 与 SSA-to-LIR 候选，并按函数使用 LIR 成本模型选择。
+旧的 AST 直出汇编后端和 direct MIR-to-LIR 路线已经删除。`-S` 先构造
+SSA，再把 SSA 降到 LIR 和 RISC-V Machine IR；LIR 仍是 Machine 后端的输入，
+不是独立的 direct MIR fallback。
 
 ## Project Shape
 
@@ -43,7 +44,7 @@ src/
   frontend/
   hir/
   mir/
-  ssa/
+  mir/ssa/
   lir/
   codegen.rs
   codegen/
@@ -82,14 +83,12 @@ pub fn build_typed_hir(source: &str) -> Result<hir::HirProgram, CompileError>;
 pub fn compile_to_hir_dump(source: &str) -> Result<String, CompileError>;
 pub fn build_mir(source: &str) -> Result<mir::MirProgram, CompileError>;
 pub fn compile_to_mir_dump(source: &str) -> Result<String, CompileError>;
-pub fn build_ssa(source: &str) -> Result<ssa::SsaProgram, CompileError>;
-pub fn build_ssa_with_options(source: &str, options: CompileOptions) -> Result<ssa::SsaProgram, CompileError>;
+pub fn build_ssa(source: &str) -> Result<mir::ssa::MirSsaProgram, CompileError>;
+pub fn build_ssa_with_options(source: &str, options: CompileOptions) -> Result<mir::ssa::MirSsaProgram, CompileError>;
 pub fn compile_to_ssa_dump(source: &str) -> Result<String, CompileError>;
 pub fn compile_to_ssa_dump_with_options(source: &str, options: CompileOptions) -> Result<String, CompileError>;
 pub fn build_lir(source: &str, options: CompileOptions) -> Result<lir::LirProgram, CompileError>;
-pub fn build_lir_via_ssa(source: &str, options: CompileOptions) -> Result<lir::LirProgram, CompileError>;
 pub fn compile_to_lir_dump(source: &str, options: CompileOptions) -> Result<String, CompileError>;
-pub fn compile_to_lir_dump_via_ssa(source: &str, options: CompileOptions) -> Result<String, CompileError>;
 ```
 
 调试入口是 additive 的，不改变默认 API 行为：
@@ -97,11 +96,13 @@ pub fn compile_to_lir_dump_via_ssa(source: &str, options: CompileOptions) -> Res
 ```rust
 pub struct CompilerDebugOptions {
     pub mir: mir::MirPassDebugOptions,
+    pub verify_ssa: bool,
+    pub verify_lir: bool,
 }
 
 pub fn compile_to_asm_with_debug(source: &str, options: CompileOptions, debug: &CompilerDebugOptions) -> Result<String, CompileError>;
 pub fn build_lir_with_debug(source: &str, options: CompileOptions, debug: &CompilerDebugOptions) -> Result<lir::LirProgram, CompileError>;
-pub fn build_ssa_with_debug(source: &str, options: CompileOptions, debug: &CompilerDebugOptions) -> Result<ssa::SsaProgram, CompileError>;
+pub fn build_ssa_with_debug(source: &str, options: CompileOptions, debug: &CompilerDebugOptions) -> Result<mir::ssa::MirSsaProgram, CompileError>;
 ```
 
 核心调用链：
@@ -113,16 +114,17 @@ compile_to_asm
   -> build_typed_hir
   -> Parser::parse_program
   -> run_o1_passes, if -O1
-  -> lower_mir_to_lir
-  -> lower_ssa_to_lir and function-level candidate selection, if -O1
+  -> mir::ssa::build_ssa
+  -> mir::ssa::optimize_ssa, if -O1
+  -> lower_mir_ssa_to_lir
   -> codegen::riscv::emit_program
   -> LIR-to-Machine lowering
-  -> Machine GreedyRA / frame finalization / RVC compression
+  -> Machine GreedyRA / frame finalization
   -> Machine assembly emission
 ```
 
-`build_lir` 在 `-O1` 下会同时清理直接 LIR 与 SSA-LIR 候选；当 SSA
-候选的 phi copy 压力和最终 LIR 成本都可接受时，才替换该函数的直接 LIR。
+`build_lir` 始终通过 SSA-to-LIR。`-O1` 会在 MIR O1 后运行 SSA cleanup，
+然后清理 SSA 产生的 LIR；不再构造 direct MIR-to-LIR 候选。
 
 CLI 在 `src/main.rs`，支持：
 
@@ -137,32 +139,49 @@ compiler testcase.sy --emit-lir -o testcase.lir
 
 `-O1` 会解析到 `CompileOptions.optimize`，并启用 MIR O1、SSA cleanup、
 LIR cleanup 和后端 peephole。当前 O1 仍是保守流水线：只做可证明等价的
-MIR/SSA/LIR 局部优化和目标相关清理；MemorySSA-lite、SCEV-lite 和
-SCoP-lite 目前只作为保守分析底座，不做图染色寄存器分配或复杂循环变换。
+MIR/SSA/LIR 局部优化和目标相关清理；MemorySSA-lite 和 SCEV-lite
+目前只作为保守分析底座，不做图染色寄存器分配或复杂循环变换。
 
-MIR O1 由 `src/mir/pass_manager.rs` 中的 `run_mir_pipeline` 驱动，
-`src/mir/passes/pipeline.rs` 负责维护 pass 顺序。默认路径不额外运行
-MIR verifier，以兼容第一个 CFG cleanup 前仍保留的语义不可达块；
-`--verify-each` 会在每个 pass 后再次验证。
+MIR O1 由 `src/mir/pass_manager.rs` 中的 `run_mir_pipeline` 驱动。
+`src/mir/passes/pipeline.rs` 只拼装阶段化 O1 顺序，具体 pass 组合放在
+`src/mir/passes/pipeline.rs`。阶段边界用于说明为什么 source-shape idiom、
+IPO、memory cleanup、loop normalize、loop transform 和 late cleanup 按这个
+顺序运行；默认 pass name 顺序仍保持稳定。默认路径不额外运行 verifier，
+以兼容第一个 CFG cleanup 前仍保留的语义不可达块。`--verify-each` 会启用
+MIR、SSA 和 LIR 验证：MIR 在每个 pass 后验证，SSA 在 construction 和 cleanup
+后验证，优化阶段则在每个 SSA child pass 后验证，LIR 在 lowering 和 cleanup
+后验证。只想打开单层验证时，可以使用
+`--verify-mir-each`、`--verify-ssa-each` 或 `--verify-lir`。
 `MirAnalysisManager` 以 function symbol 为 key 缓存 CFG、dominator、loop、
-UseDef、RangeFacts、AliasFacts、MemorySSA-lite、SCEV 和 SCoP。缓存失效会
-递归考虑 analysis 依赖：保留 SCoP 但不保留 CFG/LoopInfo/SCEV/AliasFacts
-时，SCoP 仍会失效；保留 MemorySSA-lite 但不保留 CFG 或 AliasFacts 时，
+RangeFacts、AliasFacts、MemorySSA-lite 和 SCEV。缓存失效会
+递归考虑 analysis 依赖：保留 MemorySSA-lite 但不保留 CFG 或 AliasFacts 时，
 MemorySSA-lite 也会失效。
 `--dump-before <pass>`、`--dump-after <pass>`、`--print-pass-stats` 和
-`--time-passes` 只向 stderr 输出调试信息，不改变 `-o` 文件内容。
-需要二分优化流水线时还有两个只影响调试的环境变量：
-`STARLIGHT_MIR_MAX_PASSES=N` 让 MIR O1 pipeline 只运行前 `N` 个 pass；
-`STARLIGHT_DISABLE_SSA_LIR=1` 让 `-O1` 在 MIR O1 后只走 direct LIR cleanup，
-跳过 SSA-LIR 候选选择；`STARLIGHT_FORCE_SSA_LIR=1` 强制每个函数使用
-SSA-LIR 候选，便于和 auto selector 做 A/B；`STARLIGHT_SSA_LIR_STATS=1`
-会按函数打印 direct/SSA LIR cost、BOOM pressure penalty、phi copy 估计、
-auto 选择和实际选择。如果同时设置 disable 和 force，disable 优先。它们默认
-关闭，不改变 contest CLI 语义。
+`--time-passes` 只向 stderr 输出 pass 调试信息，不改变 `-o` 文件内容。
+需要二分优化流水线时，`STARLIGHT_MIR_MAX_PASSES=N` 让 MIR O1 pipeline
+只运行前 `N` 个 pass。旧 SSA-LIR selector 的 disable/force/stats 开关已经随
+direct MIR-to-LIR 路线删除。
+
+SSA O1 由 `src/mir/ssa/pass_manager.rs` 驱动。当前 pipeline 是一个最多四轮的
+`ssa-fixed-point` group，child pass 包括 trivial phi elimination、SCCP、
+instruction simplification、SSA CFG cleanup、global CSE 和 DCE。`--verify-ssa-each`
+会在每个 child pass 后运行 SSA verifier；`--print-pass-stats` 会打印
+`ssa-pass-stats`。
+SSA CFG 和 dominator 分析位于 `src/mir/ssa/analysis.rs`；当前 `SsaCfg`
+同时被 SSA cleanup 和 verifier 使用，`SsaDominatorTree` 支撑 dominated global
+CSE。更高阶的 SSA range/SCEV/memory analyses 还没有引入。
 
 `main` 会启动 64 MiB 栈的 worker thread。这个设计是为了应对深递归表达式、深嵌套语句和大测试样例，避免默认线程栈不足。
 
 ## Shared Infrastructure
+
+### MIR Core
+
+`src/mir/core.rs` 是 MIR pass 的共享 helper façade。它只承载跨 pass 复用的
+基础设施：CFG edge/successor 工具、表达式小构造器、operand/place 遍历、
+block/local remap、loop preheader/loop facts 和 pass stats。pass 仍然负责
+自己的 candidate、legality、profitability 和 rewrite 逻辑；不要把具体优化规则
+塞进 `mir/core`。
 
 ### Error
 
@@ -504,7 +523,6 @@ call        -> Terminator::Call + destination temp
 - 将 LIR 降成显式 Machine instruction、fixed register use/def 和 frame index；
 - 用 Machine GreedyRA 分配 integer/float virtual register，并在需要时插入
   explicit spill reload/store；
-- 在 Machine 层做 RVC 压缩选择；
 - 发射整数/浮点算术、比较、转换；
 - 发射 call、return、branch、global data。
 
@@ -578,8 +596,8 @@ RISC-V1/2 上区分“没有 spill candidate”、“有 crossing call 但 CFG �
 `src/codegen/riscv/` 的边界：
 
 - `machine/`：RV64GC machine IR、opcode/operand constraint、target profile、
-  verifier、dump、GreedyRA、spill rewrite、frame layout、RVC compression 和
-  Machine assembly emitter；这是默认 `-S` 后端；
+  verifier、dump、GreedyRA、spill rewrite、frame layout 和 Machine assembly
+  emitter；这是默认 `-S` 后端；
 - `machine.rs`：寄存器类、物理寄存器、虚拟寄存器、live interval、
   register assignment；
 - `asm.rs`：保留 Machine emitter 共用的 immediate/load/store helper、
@@ -591,7 +609,8 @@ RISC-V1/2 上区分“没有 spill candidate”、“有 crossing call 但 CFG �
 
 ```text
 MIR optimized
-  -> Frame object discovery and LIR candidate selection
+  -> SSA construction and cleanup
+  -> SSA-to-LIR frame object discovery
   -> LIR cleanup
   -> LIR-to-Machine lowering
   -> SlotIndex/live interval construction
@@ -599,7 +618,6 @@ MIR optimized
   -> Spill rewrite and reallocation
   -> Machine local scheduling
   -> Frame layout finalization
-  -> RVC compression
   -> Prologue / epilogue insertion
   -> Machine assembly emission
 ```
@@ -608,14 +626,14 @@ MIR optimized
 
 - 已有：MIR O1 passes、可 dump 的 LIR、frame object discovery 的保守子集、
   Machine lowering、SlotIndex liveness、allocation matrix、GreedyRA、
-  spill rewrite、Machine local load scheduling、frame finalization、RVC compression
-  和 Machine emitter；
+  spill rewrite、Machine local load scheduling、frame finalization 和 Machine
+  emitter；
 - 还没有：真实 live-range splitting、profile-guided block layout、完整
   machine combiner 和 RVV/SIMD。
 
 LIR 仍然是可产物化的后端边界，但默认发射输入已经是 Machine IR。后续不应
 恢复旧 LIR string emitter；目标相关改进应落在 Machine lowering、GreedyRA、
-compression 或 Machine peephole 上。
+Machine peephole 或最终 assembly cleanup 上。
 
 Machine frame finalization 有一个重要 ABI 不变量：如果 Machine lowering 为
 callee 的栈上传参生成了显式 `s0` 访问，例如第 9 个整数/指针参数从 `0(s0)`
@@ -733,12 +751,12 @@ MIR: target-independent optimization
 RISC-V backend: target-specific peephole and ABI lowering
 ```
 
-第一批 low-hanging fruit：
+当前稳定优化入口：
 
 - `SimplifyCfg`：删不可达块，折叠空块和多余 goto；
 - `ConstFold`：折叠整数常量的一元、二元、比较和安全 cast；
-- `InstSimplify` / `CopyProp` / `CseLocal`：清理代数恒等式、冗余 bool
-  normalize、copy 链和重复纯表达式；`InstSimplify` 还会在单 basic block
+- `ScalarCanonicalization` / `CopyProp` / `CseLocal`：清理代数恒等式、冗余 bool
+  normalize、copy 链和重复纯表达式；`ScalarCanonicalization` 还会在单 basic block
   内跟踪 temp local 的 i32 线性表达式，只在表达式完全抵消成常量时改写，
   并在任一源 local 被重定义时丢弃依赖它的线性事实；`CseLocal` 会对交换律
   安全的纯二元表达式做 key 归一，以复用 `a ^ b` / `b ^ a` 这类同块计算；
@@ -751,35 +769,6 @@ RISC-V backend: target-specific peephole and ABI lowering
   cache；外部函数、runtime 函数、`Move` 参数和非标量 destination 都跳过。该 pass
   主要覆盖 RISC-V1 `fft1/fft2` 中同一 butterfly 里重复的
   `multiply(wn, y)`，不尝试跨 branch join、loop backedge 或 memory-dependent call；
-- `LoopInvariantCallHoist`：在 loop-address/unroll 之后处理 header-tested loop
-  中每次迭代都会执行的用户纯函数 call。它复用 `PureCallCse` 的纯函数集合，
-  要求 call block 支配 latch、destination 是 loop 内唯一 def 的 temp scalar 且
-  不被 loop 外使用、参数是 loop-invariant local/const 或 loop 内没有 may-alias
-  write 的 global。为了保持 zero-trip 语义，pass 不直接无条件移动 call，而是在
-  preheader 复制安全的 header guard；guard 为 true 时先进入一次性 call block，
-  再回到 header，原 loop body call 改成 `goto target`。该 pass 当前主要覆盖
-  `fft1/fft2` 最终归一化 loop 中的 `power(d, mod-2)`；
-- `SccpLite`：在 CFG 上传播局部常量，能把常量 `SwitchBool` 直接改写为
-  `Goto`，再交给 `SimplifyCfg` 删除不可达边；它还会消费 `RangeFacts` 的
-  exact boolean comparison fact，在常量格还只是 overdefined 时折叠区间上
-  已证明恒真/恒假的 branch；
-- `DigitExtract`：在 `-O1` 中识别比赛 radix sort 的纯标量
-  `getNumPos(num, pos)`，把 call terminator 改写成 MIR 内部
-  `mul/shr/bitand/shl/sub` 序列，并为 `pos >= 8` 和 `pos < 0` 保留
-  原始边界语义，避免小函数内联后仍执行 `pos` 次 `/16` 循环；
-- `BitLoopCallSimplify`：结构化识别两个 `i32` 参数、32 轮
-  `% 2`/`/ 2`、`result += power` 的低位 bit-and 模拟循环。只有当 call
-  的一侧是正的低位连续 mask `2^k - 1` 时，才把
-  `helper(x, mask)` 改成 `(x & mask) & -(x > 0)`。这里不能直接把任意
-  `_and(a,b)` 当作硬件 `and`，因为 SysY 的有符号 `%`/`/` 对负数会让原循环
-  返回 0；该 pass 的正值 guard 正是保留这个语义边界。它还识别同样 32 轮
-  结构的 xor 模拟循环，但只有一侧实参能由 `RangeFacts` 证明非负时才改写：
-  对未知另一侧 `y`，`y >= 0` 时使用 `x ^ y`，`y < 0` 时使用
-  `x | (0 - y)`，再用 mask 合并两条值路径。除局部 range 外，该 pass 还会
-  为 `i32` 全局表做一个保守 nonnegative fact：初值必须全非负，所有可见写入
-  必须由 range 或布尔非负数据流证明为非负，并且不能出现该全局地址被取用。
-  因此 CRC 这类先用非负递推填表、再把 `table[index]` 作为 `_xor` 实参的
-  模式可以消掉第二个 32 轮 bit-loop；若表中存在负写入或地址逃逸，则保持原 call；
 - `LoadStoreForward`：在单个 basic block 内转发完全相同 place 的安全重复 load；
 - `DeadStoreElim`：做 exact-alias DSE，只删除非 address-taken scalar local、
   global 或常量下标对象上被覆盖且中间无读的写；除单 block 外，它还允许把
@@ -791,12 +780,11 @@ RISC-V backend: target-specific peephole and ABI lowering
   local 被重定义、遇到不同值 may-alias 写、unknown store 或 call，就保守放弃。
   这覆盖 RISC-V1 `transpose*` 中 `curr = matrix[src]; matrix[dst] = curr;
   matrix[src] = curr;` 的冗余源地址 store；
-- `SwapCompareReuse`：在 loop transform 后的 scalar cleanup 中处理
-  compare-then-swap 形态。它要求分支条件已经是两个同类型 memory place 的
-  compare，目标 swap block 是唯一前驱、向前 CFG edge，并且只允许纯 scalar
-  copy 穿插在 compare 与 branch、swap load/store 之间。命中后，比较时已经
-  必须加载的两个值被 materialize 到 temp，swap store 复用这些 temp，避免
-  `sort_search` bubble sort 热路径在 branch taken 后重新 `lw` 同两个地址；
+- `LoopOptGroup`：把 loop simplify、global load hoist、LICM、address/scalar
+  strength reduction 和后续 cheap scalar cleanup 作为一个最多两轮的 fixed-point
+  group 运行。group 内复用同一个 `MirPassContext`，child pass 后立即沿用普通
+  pass 的 stats、MIR verifier 和 analysis invalidation；group 外层不再额外
+  invalidation；
 - `LoopSimplify`：为 natural loop 插入唯一 preheader，必要时拆开从 loop 外
   进入 header 的条件边；当前不重写 latch 或 dedicated exits；
 - `LoopGlobalValueHoist`：在 `LoopSimplify` 之后、`LicmLite` 之前运行，把
@@ -811,10 +799,8 @@ RISC-V backend: target-specific peephole and ABI lowering
   形态收敛为局部 bool 值赋值；
 - `BoolCfgCanonicalize`：把短路值表达式生成的固定 `&&` / `||` CFG 形态
   收敛为 `bitand` / `bitor` 标量 MIR，再交给后续 pass 清掉空块；
-- `BitPackSimplify`：保守识别低位打包片段，把 `x * 2 + bit` 收敛为
-  `(x << 1) | bit`，并只在操作数已证明非负时把 `/ 2` 改为算术右移；
 - `FunctionDce`：从 `main` 出发保留仍可达的用户函数，删除被内联或
-  `DigitExtract` 特化后不再被调用的小函数，降低汇编体积；
+  cleanup 后不再被调用的小函数，降低汇编体积；
 - `InlineSmall`：在 `-O1` 中运行两次。第一轮在 `TailRecursionElim` 前，
   处理已经非递归的小 helper；第二轮在 `TailRecursionElim` 后，让刚被
   消成 loop 的小自递归函数进入 caller，再交给 `FunctionDce` 删除无调用
@@ -832,7 +818,7 @@ RISC-V backend: target-specific peephole and ABI lowering
   简化成“单 block、无 statement、直接返回常量”的 helper，把对应 call
   terminator 改成常量赋值加 `Goto`。该 pass 不执行函数体，只接受已经
   结构化证明的常量返回函数；call args 在 MIR 中只是 operand，因此不存在
-  被跳过的实参副作用。`crypto-*` 中 `_or` 被 `InstSimplify` 证明恒为
+  被跳过的实参副作用。`crypto-*` 中 `_or` 被 `ScalarCanonicalization` 证明恒为
   `0` 后会走这个路径，再由 `FunctionDce` 删除无调用的 `_or` 符号；
 - `DeadTempElim`：删除无 use、无副作用的 temp 赋值；
 - `LargeZeroInitLoop`：在 LIR lowering 前把局部大块 `ZeroInit` 降成
@@ -852,10 +838,14 @@ RISC-V backend: target-specific peephole and ABI lowering
   pressure-aware，候选数少时保留 single-use 指针递推，候选数多时只保留
   至少两次使用的地址，避免为一批单次访问增加过多 live pointer；嵌套 loop
   的 exit 如果只能经唯一 preheader 再回到 loop，则允许，因为 preheader 会
-  重建递推指针；但这种 nested reentry 下的 single-use 候选只在递推步长
-  大于 1 且 target 不经过 `Deref` 时放行，避免给 stride-1 行扫描或 pointer
-  parameter array 引入额外 live pointer；绕过 preheader 的 reentry 和含 call
-  的 loop 仍拒绝，避免指针状态错误或跨 call live range 增加 callee-saved 压力；该 pass 现在
+  重建递推指针；这种 nested reentry 下的 single-use 候选默认只在递推步长
+  大于 1 且 target 不经过 `Deref` 时放行。另一个放宽是同一 inner loop
+  中有 2 到 4 个 stride-1 co-walking 直接数组候选时一起放行，例如
+  `C[row][j] = A[row][j] + B[row][j]`，用几条 row pointer recurrence 替代
+  每轮重复 row-base 和 column offset 计算；单个 stride-1 候选和 `Deref`
+  派生候选仍拒绝，避免给简单行扫描或 pointer parameter array 增加额外
+  live pointer；绕过 preheader 的 reentry 和含 call 的 loop 仍拒绝，避免
+  指针状态错误或跨 call live range 增加 callee-saved 压力；该 pass 现在
   允许小型 branchy innermost loop，不再要求 loop body 必须接近线性 CFG，
   但 block 数仍有上限，并继续依赖同一套 latch/reentry/call/candidate guard；
   如果同一迭代里 induction 已经先被更新，再出现同一个地址候选，则拒绝该
@@ -870,84 +860,12 @@ RISC-V backend: target-specific peephole and ABI lowering
   `mul.rec += step * c`。该等价性在 32-bit two's-complement 模环上成立；
   pass 跳过含 call、绕过 preheader reentry、零/一 scale 和 induction 已先
   更新的候选，避免为不确定 loop 状态增加 live range；
-- `LoopConstMaterialize`：在 `LoopScalarStrengthReduce` 之后运行，只把同一
-  natural loop 中静态出现至少两次的非零 i32 比较常量 materialize 到
-  preheader temp。它不处理 add/sub/mul/div/rem 常量，避免挡住 immediate
-  lowering、power-of-two strength reduction 或引入过宽 live range；当前主要
-  覆盖 `sort_search` bubble-sort 内外层都使用的 `9999` bound；
-- `LoopEarlyExitBound`：在 `LoopSimplify` 之后运行，专门处理
-  `while (j < bound) { if (i < j) { j++; continue; } body; j++; }` 这类
-  triangular loop。pass 只在 skip block 除了 `j++` 没有副作用、body 和 skip
-  都回到同一 header、`j` 不在 loop 外使用、`i` 不在 loop 内定义时，把
-  guard 的 true target 从“空转 increment”改为 inner-loop exit。这样保留
-  原有 compare-branch 形态，不引入额外 boolean materialization，同时消除
-  `transpose*` 中 `j > i` 后的空转迭代。candidate scanner 必须跳过不匹配的
-  header/guard 继续扫描后续 block，避免前面的普通 loop 挡住后面的 triangular
-  loop；
-- `ScopAnalysis`：这是多面体优化的只读承载层，不直接改写 MIR。它把
-  positive unit-step counted loop 识别成 `IntegerSet` domain，并把本地数组
-  下标访问记录成 affine access map，同时为同一 base 的 affine memory event
-  记录保守 dependence。当前已能承载单层 loop 和一个内层 natural loop 完全包含
-  于外层的两层 nested SCoP，二维 map 使用 `[Dim(0), Dim(1)]` inputs；dependence
-  能精确证明一维 `i + c` 访问的 loop-independent / positive forward distance，
-  也能证明 row-major 二维 `C*Dim(0)+Dim(1)+c` 访问的 `[d0, d1]` vector
-  distance，前提是内层常量 domain 是 `[0,C)`；`Scop::interchange_legality`
-  已能基于这些 dependence 判断相邻 loop interchange 是否保持
-  lexicographically non-negative distance；`Scop::interchange_locality` 会在
-  legality 通过后统计交换是否让 affine access 的 inner-loop stride 变小或
-  变大，`profitable_interchange_candidates()` 进一步给出只读候选列表，作为
-  后续成本模型输入。`ScopSchedule` / `ScopInterchangePlan` 会把候选记录成
-  loop permutation，例如 `[0,1] -> [1,0]`，并可导出稳定 trace key 和
-  `ScopInterchangeFeatureVector`。feature vector 记录 loop/statement/access/
-  dependence/locality 计数，供未来 autotuning 或 learned cost model 使用；
-  `ScopScheduleTuningRecord` 则承载 trace key、
-  target fingerprint、correct/incorrect/rejected outcome，并提供
-  `scop-tuning-v1` 文本行格式，作为后续 runner/database 的稳定落盘边界。
-  `ScopScheduleTuningDatabase` 可以读写多行 record，并按
-  `(median_ns, p95_ns, compile_ms)` 为同一 `target + trace` 选择最佳
-  successful record。`ScopInterchangePlan::select_with_tuning` 会把 feature、
-  database 和 target fingerprint 合并成只读 accept/reject 决策：successful
-  measurement 优先，已知失败会拒绝，没有记录时才回退 heuristic。但还没有 pass
-  消费它或改写 MIR；`Scop::select_interchange_plans_with_tuning` 保留所有
-  候选的选择结果，`best_interchange_plan_with_tuning` 只返回可接受的最佳计划；
-  其他同 base 冲突记录为 `Unknown`。detector 只接受唯一 goto preheader、SCEV addrec 和 header
-  comparison 可证明的 unit-step loop；pointer-param array、unknown store、
-  call 和非 unit step 都跳过，等 AliasFacts/RangeFacts 能给出更强 legality
-  proof 后再放宽；
-- `ReductionExpand`：只处理 `i32` 加法 reduction，把单 accumulator 拆成
-  两个独立 accumulator。正确性依赖模 `2^32` 加法结合律；浮点、
-  混合加减和 accumulator 参与地址计算的循环都跳过；
-- `LoopUnroll`：只作为纯 scalar loop 的小型通用展开。它能识别
-  bottom-tested 与 header-tested while，但只要 loop 读写 memory 就拒绝；
-  对只包含 `i32` add/sub/copy 的 header-tested 标量递推也会拒绝，因为这种
-  循环没有 memory latency 或长延迟 ALU 可隐藏，展开后增加的 pair/remainder
-  控制流在 BOOM v3 上容易盖过收益；
-  memory loop 必须由 loop-address、LICM、load materialization 或后续
-  memory-aware unroll 成本模型处理；`--print-pass-stats` 会输出候选数、
-  成功展开数和主要拒绝原因，例如 `rejected_memory`、`rejected_size`、
-  `rejected_scalar_recurrence`、`rejected_no_induction`；
-- `LoopRotate`：在所有 loop-address/SCEV/unroll/call-hoist pass 之后运行，
-  只改最终 CFG 形态。它把有唯一 goto preheader、单 backedge、单 loop entry、
-  header 只含短 compare/copy temp 链的 top-tested loop 改成 first-iteration
-  guard 加 latch-tested loop：原 header 保留首次条件检查，latch 用 fresh
-  temp 复制 header 条件链并直接 branch 回 body 或退出。fresh temp 保证
-  Machine lowering 仍能把 compare/copy/SwitchBool 融合成 `blt`/`bge` 这类
-  直接比较分支，而不是退化成 `slt + bne`。这样不影响前面的 loop analysis，
-  但能让后端把热自循环降成单条条件回跳，避免 BOOM v3 上每轮
-  `cond branch + unconditional jump` 的前端开销。当前实现会跳过含本地聚合
-  object 的函数，并拒绝 loop body 中的 load/store/call；crypto 类样例说明
-  大栈帧和内存 loop 先交给后续更强的 CFG/RA 验证后再放开；
-- `run_o1_passes` 在 `ReductionExpand` / `LoopUnroll` 后重跑 scalar cleanup。
-  loop 复制后的 MIR 必须先清掉局部 copy 和死 temp，再进入 SSA/LIR 和
-  寄存器分配；memory/loop-address pass 不在这个阶段二次运行；
 - `MaterializeRepeatedLoads`：把 alias 可证明稳定的重复 scalar load
   materialize 到 temp，降低 LSU 压力；除同一 basic block 外，它还允许沿
   唯一前驱/唯一后继的 `goto` straight-line chain 传播 cached load。它不跨
   call、branch join 或 may-alias write；
-- `RemEqZeroToBitAnd` / `AbsRem2ToBitAnd`：把已证明可用的 `% 2` 判定或
-  `abs(x) % 2` 类模式改成 bitand；当 non-negative facts 能证明左值非负时，
-  `% pow2` 也会改写成 bitand，`/ pow2` 改写成 shift。未知符号值仍保持
-  signed div/rem，避免破坏 SysY 的取整和取余语义；
+- `ScalarCanonicalization`：集中承载局部代数、常量和 range-driven 标量规则。
+  每条规则必须声明 scalar-only change，保证结构性分析缓存能在 pass 间复用；
 - `ReuseUpdateStoreAddress`：复用 update-store 形态中的地址计算，减少
   重复 `Index` 降级成本；
 - LIR cleanup / backend peephole：O1 LIR lowering 后会做块内 vreg copy
@@ -992,9 +910,9 @@ strength reduction、useless move/fallthrough jump cleanup。goat 的 `Mem2Reg`�
 当前已落地 SSA dump 上的标量 cleanup、MIR `MemorySSA-lite` / `SCEV-lite`
 底座，以及 MIR `AliasFacts` 支撑的单块 DSE、load/store forwarding 和保守
 LICM load 判定。
-`DigitExtract` 是一个有明确边界的比赛热点 idiom pass：只对名字和签名匹配、
-且函数体是小型纯标量 div/rem 逻辑的 `getNumPos` 生效，不作为通用 C
-语义的函数等价替换。
+早期比赛定制、代码增长型 loop transform 和重复的轻量常量传播已从稳定流水线
+移除。后续如果要恢复某类热点优化，应先接入通用分析、pass stats 和独立
+benchmark 证据，而不是把源码名字或样例形态写死进默认 pipeline。
 
 加法型 sibling 自递归的正确性依赖一个函数内循环不变量：循环状态
 `(args, acc)` 表示原函数语义中的 `acc + F(args)`。base case 返回
@@ -1016,12 +934,12 @@ pass 先保留左支普通 call 得到 `left = F(lhs_args)`，再令
   证明 `NoAlias`，相同 exact key 证明 `MustAlias`，pointer param、deref 和
   动态下标仍保守 `MayAlias`。
 - `src/mir/analysis/lib.rs` 已提供 CFG predecessor/successor、dominator、
-  dominance frontier、natural loop 和 `SsaLitePlan`。LIR lowering 现在用
-  `SsaLitePlan` 决定 scalar local 进入 vreg 还是 frame object。
-- `src/ssa/` 已提供显式 scalar SSA dump，包含 phi placement、
+  dominance frontier 和 natural loop。`src/mir/ssa/promotion.rs` 使用这些
+  MIR 事实决定 scalar promotion；LIR lowering 只消费 `MirSsaProgram` 中的
+  explicit value 和 memory object 元数据。
+- `src/mir/ssa/` 已提供显式 scalar SSA dump，包含 phi placement、
   dominator-tree rename，以及 `--emit-ssa -O1` 下的 trivial phi、copy、
-  constant 和块内 GVN cleanup；`-S -O1` 会把 SSA 降到 LIR 候选，但只在
-  函数级成本模型选择时采用。
+  constant 和块内 GVN cleanup；`-S -O1` 会把 SSA 机械降到 LIR。
 
 下一阶段不要直接跳到图染色寄存器分配、MemorySSA 或复杂 AA。当前 v1
 分配器和新 SSA 边界应先用 functional 和 GCC baseline benchmark 闭环稳定，

@@ -1,4 +1,11 @@
 use starlight_compiler::error::CompileError;
+use starlight_compiler::mir::pass_manager::{MirAnalysisKind, PreservedAnalyses};
+use starlight_compiler::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
+use starlight_compiler::mir::passes::framework::{
+    AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
+};
+use starlight_compiler::mir::passes::loop_group::{LoopOptGroup, MAX_LOOP_OPT_ROUNDS};
+use starlight_compiler::mir::passes::pipeline::o1_pipeline;
 use starlight_compiler::mir::{
     BasicBlockId, MirPass, MirPassContext, MirPassDebugOptions, MirProgram, Terminator,
     run_mir_pipeline, verify_mir_program,
@@ -204,16 +211,311 @@ fn pass_manager_records_stats_and_verifies_each_pass() {
     assert_eq!(ctx.stats.runs().len(), 1);
 }
 
+#[test]
+fn mir_pass_default_info_is_backward_compatible() {
+    let pass = NoopPass;
+    let info = pass.info();
+
+    assert_eq!(info.name, "noop");
+    assert_eq!(info.disable_env, None);
+}
+
+#[test]
+fn mir_debug_pass_matching_uses_canonical_names() {
+    let pass = AliasPass;
+    let debug = MirPassDebugOptions {
+        dump_before: vec!["canonical".to_string()],
+        dump_after: vec!["canonical".to_string()],
+        ..MirPassDebugOptions::default()
+    };
+
+    assert!(debug.should_dump_before(pass.info()));
+    assert!(debug.should_dump_after(pass.info()));
+}
+
+#[test]
+fn pass_manager_skips_disabled_passes() {
+    let mut program = checked_mir("int main(){ return 0; }");
+    let mut passes: Vec<Box<dyn MirPass>> = vec![Box::new(DisabledPass)];
+    let mut ctx = MirPassContext::default();
+
+    if let Err(err) = run_mir_pipeline(&mut program, &mut passes, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(ctx.stats.pass_count("disabled"), 0);
+    assert_eq!(ctx.stats.counter("disabled", "skipped_disabled"), 1);
+}
+
+#[test]
+fn pass_counters_record_named_rejects() {
+    let mut counters = PassCounters::default();
+    let mut other = PassCounters::default();
+    let mut ctx = MirPassContext::default();
+
+    counters.inc("candidates");
+    counters.add("applied", 2);
+    counters.reject(CounterReject::Shape);
+    counters.reject(CounterReject::Profitability);
+    other.add("applied", 3);
+    counters.merge(other);
+    counters.record("counter-test", &mut ctx);
+
+    assert_eq!(ctx.stats.counter("counter-test", "candidates"), 1);
+    assert_eq!(ctx.stats.counter("counter-test", "applied"), 5);
+    assert_eq!(ctx.stats.counter("counter-test", "rejected_shape"), 1);
+    assert_eq!(
+        ctx.stats.counter("counter-test", "rejected_profitability"),
+        1
+    );
+    assert_eq!(ctx.stats.counter("counter-test", "rejected_capability"), 1);
+    assert_eq!(
+        ctx.stats.counter("counter-test", "rejected_profitability"),
+        1
+    );
+}
+
+#[test]
+fn changeset_scalar_values_preserves_structural_analyses() {
+    let preserved = ChangeSet::scalar_values().preserved();
+
+    let PreservedAnalyses::Some(set) = preserved else {
+        panic!("expected scalar value changes to preserve structural analyses");
+    };
+    assert!(set.contains(MirAnalysisKind::Cfg));
+    assert!(set.contains(MirAnalysisKind::DominatorTree));
+    assert!(set.contains(MirAnalysisKind::LoopInfo));
+    assert!(set.contains(MirAnalysisKind::AliasFacts));
+    assert!(!set.contains(MirAnalysisKind::RangeFacts));
+}
+
+#[test]
+fn changeset_address_and_module_changes_invalidate_all() {
+    assert_eq!(
+        ChangeSet::address_values().preserved(),
+        PreservedAnalyses::None
+    );
+    assert_eq!(
+        ChangeSet::function_list().preserved(),
+        PreservedAnalyses::None
+    );
+    assert_eq!(ChangeSet::none().preserved(), PreservedAnalyses::All);
+}
+
+#[test]
+fn function_pass_driver_records_counters_and_preservation() {
+    let mut program = checked_mir(
+        r#"
+        int id(int x) { return x; }
+        int main() { return id(1); }
+        "#,
+    );
+    let mut passes: Vec<Box<dyn MirPass>> = vec![Box::new(DriverPass)];
+    let mut ctx = MirPassContext::default();
+
+    if let Err(err) = run_mir_pipeline(&mut program, &mut passes, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(ctx.stats.pass_count("driver"), 1);
+    assert_eq!(ctx.stats.counter("driver", "functions_seen"), 2);
+    assert_eq!(ctx.analyses.epoch(MirAnalysisKind::Cfg), 0);
+}
+
+#[test]
+fn analysis_manager_records_builds_and_cache_hits() {
+    let program = checked_mir("int main(){ return 0; }");
+    let function = &program.functions[0];
+    let mut ctx = MirPassContext::default();
+
+    ctx.analyses.cfg(function);
+    ctx.analyses.cfg(function);
+
+    let stats = ctx.analyses.stats();
+    assert_eq!(stats.build_count(MirAnalysisKind::Cfg), 1);
+    assert_eq!(stats.miss_count(MirAnalysisKind::Cfg), 1);
+    assert_eq!(stats.hit_count(MirAnalysisKind::Cfg), 1);
+}
+
+#[test]
+fn scalar_only_changes_reuse_structural_analysis_cache() {
+    let program = checked_mir(
+        r#"
+        int main() {
+            int x = 0;
+            if (x) {
+                return 1;
+            }
+            return 0;
+        }
+        "#,
+    );
+    let function = &program.functions[0];
+    let mut ctx = MirPassContext::default();
+
+    ctx.analyses.loop_info(function);
+    ctx.analyses
+        .invalidate(&ChangeSet::scalar_values().preserved());
+    ctx.analyses.loop_info(function);
+
+    let stats = ctx.analyses.stats();
+    assert_eq!(stats.build_count(MirAnalysisKind::Cfg), 1);
+    assert_eq!(stats.build_count(MirAnalysisKind::DominatorTree), 1);
+    assert_eq!(stats.build_count(MirAnalysisKind::LoopInfo), 1);
+    assert_eq!(stats.hit_count(MirAnalysisKind::LoopInfo), 1);
+}
+
+#[test]
+fn stable_pipeline_has_no_removed_research_passes() {
+    let stable = pass_names(o1_pipeline());
+
+    assert!(!stable.contains(&"scalar-eqsat"));
+    assert!(!stable.contains(&"kernel-eqsat"));
+    assert!(!stable.contains(&"schedule-search"));
+}
+
+#[test]
+fn stable_pipeline_uses_loop_group() {
+    let stable = pass_names(o1_pipeline());
+
+    assert_eq!(MAX_LOOP_OPT_ROUNDS, 2);
+    assert!(stable.contains(&"loop-opt"));
+    assert!(!stable.contains(&"loop-simplify"));
+    assert!(!stable.contains(&"global-load-hoisting"));
+    assert!(!stable.contains(&"loop-invariant-code-motion"));
+    assert!(!stable.contains(&"loop-address-strength-reduction"));
+    assert!(!stable.contains(&"loop-scalar-strength-reduction"));
+}
+
+#[test]
+fn loop_group_records_round_and_child_stats() {
+    let mut program = checked_mir(
+        r#"
+        int main() {
+            int i = 0;
+            int acc = 0;
+            int n = getint();
+            if (n) {
+                while (i < 4) {
+                    acc = acc + i;
+                    i = i + 1;
+                }
+            }
+            return acc;
+        }
+        "#,
+    );
+    let mut passes: Vec<Box<dyn MirPass>> = vec![Box::new(LoopOptGroup)];
+    let mut ctx = MirPassContext::new(MirPassDebugOptions {
+        verify_each: true,
+        ..MirPassDebugOptions::default()
+    });
+
+    if let Err(err) = run_mir_pipeline(&mut program, &mut passes, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(ctx.stats.pass_count("loop-opt"), 1);
+    assert_eq!(ctx.stats.counter("loop-opt", "rounds"), 2);
+    assert_eq!(ctx.stats.counter("loop-opt", "round0.changed"), 1);
+    assert!(ctx.stats.counter("loop-opt", "child.loop-simplify.changed") >= 1);
+}
+
+#[derive(Clone, Copy)]
+enum CounterReject {
+    Shape,
+    Profitability,
+}
+
+impl RejectReason for CounterReject {
+    fn class(self) -> RejectClass {
+        match self {
+            Self::Shape => RejectClass::Capability,
+            Self::Profitability => RejectClass::Profitability,
+        }
+    }
+
+    fn counter_name(self) -> &'static str {
+        match self {
+            Self::Shape => "rejected_shape",
+            Self::Profitability => "rejected_profitability",
+        }
+    }
+}
+
 struct NoopPass;
 
 impl MirPass for NoopPass {
-    fn name(&self) -> &'static str {
-        "noop"
+    fn info(&self) -> PassInfo {
+        PassInfo::new("noop")
     }
 
-    fn run(&mut self, _program: &mut MirProgram) -> Result<(), CompileError> {
-        Ok(())
+    fn run_with_context(
+        &mut self,
+        _program: &mut MirProgram,
+        _ctx: &mut MirPassContext,
+    ) -> Result<PreservedAnalyses, CompileError> {
+        Ok(PreservedAnalyses::All)
     }
+}
+
+struct DisabledPass;
+
+impl MirPass for DisabledPass {
+    fn info(&self) -> PassInfo {
+        PassInfo::disabled_by("disabled", "PATH")
+    }
+
+    fn run_with_context(
+        &mut self,
+        _program: &mut MirProgram,
+        _ctx: &mut MirPassContext,
+    ) -> Result<PreservedAnalyses, CompileError> {
+        panic!("disabled pass should not run");
+    }
+}
+
+struct AliasPass;
+
+impl MirPass for AliasPass {
+    fn info(&self) -> PassInfo {
+        PassInfo::new("canonical")
+    }
+
+    fn run_with_context(
+        &mut self,
+        _program: &mut MirProgram,
+        _ctx: &mut MirPassContext,
+    ) -> Result<PreservedAnalyses, CompileError> {
+        Ok(PreservedAnalyses::All)
+    }
+}
+
+struct DriverPass;
+
+impl MirPass for DriverPass {
+    fn info(&self) -> PassInfo {
+        PassInfo::new("driver")
+    }
+
+    fn run_with_context(
+        &mut self,
+        program: &mut MirProgram,
+        ctx: &mut MirPassContext,
+    ) -> Result<PreservedAnalyses, CompileError> {
+        FunctionPassDriver::new(self.info(), AnalysisUsage::none()).run(
+            program,
+            ctx,
+            |_function, _analyses, counters| {
+                counters.inc("functions_seen");
+                Ok(ChangeSet::none())
+            },
+        )
+    }
+}
+
+fn pass_names(passes: Vec<Box<dyn MirPass>>) -> Vec<&'static str> {
+    passes.into_iter().map(|pass| pass.info().name).collect()
 }
 
 fn checked_mir(source: &str) -> MirProgram {

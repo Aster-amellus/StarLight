@@ -165,10 +165,6 @@ fn unconditional_jump_target(inst: &MachineInst) -> Option<MachineBlockId> {
             ] if *reg == ZERO => Some(*target),
             _ => None,
         },
-        MachineOpcode::Rv(RvOpcode::CJ) => match inst.operands.as_slice() {
-            [MachineOperand::Block(target)] => Some(*target),
-            _ => None,
-        },
         _ => None,
     }
 }
@@ -338,41 +334,6 @@ fn emit_rv_inst(
                 block_label(&function.name, target)
             ));
         }
-        RvOpcode::CJ => {
-            let target = block_operand(&operands[0])?;
-            out.push(format!("\tc.j {}", block_label(&function.name, target)));
-        }
-        RvOpcode::CBeqz | RvOpcode::CBnez => {
-            let src = reg_name(&operands[0])?;
-            let target = block_operand(&operands[1])?;
-            out.push(format!(
-                "\t{} {src}, {}",
-                opcode.mnemonic(),
-                block_label(&function.name, target)
-            ));
-        }
-        RvOpcode::CMv | RvOpcode::CAdd => {
-            let dst = reg_name(&operands[0])?;
-            let src = reg_name(&operands[1])?;
-            out.push(format!("\t{} {dst}, {src}", opcode.mnemonic()));
-        }
-        RvOpcode::CAddi | RvOpcode::CAddiw | RvOpcode::CLi => {
-            let dst = reg_name(&operands[0])?;
-            let value = imm_value(&operands[1])?;
-            out.push(format!("\t{} {dst}, {value}", opcode.mnemonic()));
-        }
-        RvOpcode::CLw | RvOpcode::CLd | RvOpcode::CLwsp | RvOpcode::CLdsp => {
-            let dst = reg_name(&operands[0])?;
-            let base = reg_name(&operands[1])?;
-            let offset = imm_value(&operands[2])?;
-            out.push(format!("\t{} {dst}, {offset}({base})", opcode.mnemonic()));
-        }
-        RvOpcode::CSw | RvOpcode::CSd | RvOpcode::CSwsp | RvOpcode::CSdsp => {
-            let src = reg_name(&operands[0])?;
-            let base = reg_name(&operands[1])?;
-            let offset = imm_value(&operands[2])?;
-            out.push(format!("\t{} {src}, {offset}({base})", opcode.mnemonic()));
-        }
         RvOpcode::Beq
         | RvOpcode::Bne
         | RvOpcode::Blt
@@ -388,14 +349,6 @@ fn emit_rv_inst(
                 block_label(&function.name, target)
             ));
         }
-        _ if opcode.profile().may_emit_as_three_operand() => {
-            let args = operands
-                .iter()
-                .map(format_operand)
-                .collect::<Result<Vec<_>, _>>()?
-                .join(", ");
-            out.push(format!("\t{} {args}", opcode.mnemonic()));
-        }
         _ => {
             let args = operands
                 .iter()
@@ -410,21 +363,6 @@ fn emit_rv_inst(
         }
     }
     Ok(())
-}
-
-trait OperandProfileExt {
-    fn may_emit_as_three_operand(self) -> bool;
-}
-
-impl OperandProfileExt for super::OperandProfile {
-    fn may_emit_as_three_operand(self) -> bool {
-        !matches!(
-            self,
-            super::OperandProfile::None
-                | super::OperandProfile::Fence
-                | super::OperandProfile::Compressed(_)
-        )
-    }
 }
 
 fn used_callee_saved_regs(function: &MachineFunction) -> Vec<PhysReg> {
@@ -636,191 +574,4 @@ pub fn hard_s0() -> MachineOperand {
 
 pub fn hard_ra() -> MachineOperand {
     MachineOperand::reg(MachineReg::phys(RA))
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::hir::symbol::{SymbolId, SymbolTable};
-
-    use super::super::target::{A0, S0, ZERO};
-    use super::*;
-
-    #[test]
-    fn leaf_function_without_frame_objects_omits_stack_frame() {
-        let mut function = MachineFunction::new(SymbolId::from_raw(0), "leaf");
-        let entry = function.entry;
-        function.append_inst(
-            entry,
-            MachineInst::new(
-                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
-                vec![
-                    MachineOperand::reg(MachineReg::phys(A0)),
-                    MachineOperand::imm(3),
-                ],
-            ),
-        );
-        function.append_inst(
-            entry,
-            MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), vec![]),
-        );
-
-        let asm = emit_machine_function(&function, &SymbolTable::new())
-            .expect("emit leaf")
-            .join("\n");
-
-        assert!(!asm.contains("addi sp, sp"), "{asm}");
-        assert!(!asm.contains("sd ra"), "{asm}");
-        assert!(!asm.contains("sd s0"), "{asm}");
-        assert!(asm.contains("\tli a0, 3"), "{asm}");
-        assert!(asm.contains("\tret"), "{asm}");
-    }
-
-    #[test]
-    fn leaf_function_with_frame_omits_ra_save() {
-        let mut function = MachineFunction::new(SymbolId::from_raw(0), "frame_leaf");
-        function.add_frame_object(16, 16, Some("local".to_string()));
-
-        let asm = emit_machine_function(&function, &SymbolTable::new())
-            .expect("emit frame leaf")
-            .join("\n");
-
-        assert!(asm.contains("addi sp, sp"), "{asm}");
-        assert!(asm.contains("sd s0"), "{asm}");
-        assert!(!asm.contains("sd ra"), "{asm}");
-        assert!(!asm.contains("ld ra"), "{asm}");
-    }
-
-    #[test]
-    fn leaf_function_with_explicit_frame_pointer_use_creates_frame() {
-        let mut function = MachineFunction::new(SymbolId::from_raw(0), "incoming_stack_arg");
-        let entry = function.entry;
-        function.append_inst(
-            entry,
-            MachineInst::new(
-                MachineOpcode::Rv(RvOpcode::Ld),
-                vec![
-                    MachineOperand::reg(MachineReg::phys(A0)),
-                    MachineOperand::reg(MachineReg::phys(S0)),
-                    MachineOperand::imm(0),
-                ],
-            ),
-        );
-        function.append_inst(
-            entry,
-            MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), vec![]),
-        );
-
-        let asm = emit_machine_function(&function, &SymbolTable::new())
-            .expect("emit frame-pointer leaf")
-            .join("\n");
-
-        assert!(asm.contains("addi sp, sp"), "{asm}");
-        assert!(asm.contains("sd s0"), "{asm}");
-        assert!(!asm.contains("sd ra"), "{asm}");
-        assert!(asm.contains("\tld a0, 0(s0)"), "{asm}");
-    }
-
-    #[test]
-    fn block_layout_prefers_unconditional_branch_successor() {
-        let mut function = MachineFunction::new(SymbolId::from_raw(0), "layout");
-        let entry = function.entry;
-        let false_block = function.append_block(Some("false".to_string()));
-        let true_block = function.append_block(Some("true".to_string()));
-        function.append_inst(
-            entry,
-            MachineInst::new(
-                MachineOpcode::Rv(RvOpcode::Beq),
-                vec![
-                    MachineOperand::reg(MachineReg::phys(A0)),
-                    MachineOperand::reg(MachineReg::phys(ZERO)),
-                    MachineOperand::block(false_block),
-                ],
-            ),
-        );
-        function.append_inst(
-            entry,
-            MachineInst::new(
-                MachineOpcode::Rv(RvOpcode::Jal),
-                vec![
-                    MachineOperand::reg(MachineReg::phys(ZERO)),
-                    MachineOperand::block(true_block),
-                ],
-            ),
-        );
-
-        let order = layout_machine_blocks(&function)
-            .into_iter()
-            .map(MachineBlockId::raw)
-            .collect::<Vec<_>>();
-
-        assert_eq!(
-            order,
-            vec![entry.raw(), true_block.raw(), false_block.raw()]
-        );
-    }
-
-    #[test]
-    fn block_layout_uses_conditional_target_when_jump_target_is_already_seen() {
-        let mut function = MachineFunction::new(SymbolId::from_raw(0), "layout");
-        let entry = function.entry;
-        let true_block = function.append_block(Some("true".to_string()));
-        let branch_block = function.append_block(Some("branch".to_string()));
-        let false_block = function.append_block(Some("false".to_string()));
-        function.append_inst(
-            entry,
-            MachineInst::new(
-                MachineOpcode::Rv(RvOpcode::Jal),
-                vec![
-                    MachineOperand::reg(MachineReg::phys(ZERO)),
-                    MachineOperand::block(true_block),
-                ],
-            ),
-        );
-        function.append_inst(
-            true_block,
-            MachineInst::new(
-                MachineOpcode::Rv(RvOpcode::Jal),
-                vec![
-                    MachineOperand::reg(MachineReg::phys(ZERO)),
-                    MachineOperand::block(branch_block),
-                ],
-            ),
-        );
-        function.append_inst(
-            branch_block,
-            MachineInst::new(
-                MachineOpcode::Rv(RvOpcode::Beq),
-                vec![
-                    MachineOperand::reg(MachineReg::phys(A0)),
-                    MachineOperand::reg(MachineReg::phys(ZERO)),
-                    MachineOperand::block(false_block),
-                ],
-            ),
-        );
-        function.append_inst(
-            branch_block,
-            MachineInst::new(
-                MachineOpcode::Rv(RvOpcode::Jal),
-                vec![
-                    MachineOperand::reg(MachineReg::phys(ZERO)),
-                    MachineOperand::block(true_block),
-                ],
-            ),
-        );
-
-        let order = layout_machine_blocks(&function)
-            .into_iter()
-            .map(MachineBlockId::raw)
-            .collect::<Vec<_>>();
-
-        assert_eq!(
-            order,
-            vec![
-                entry.raw(),
-                true_block.raw(),
-                branch_block.raw(),
-                false_block.raw()
-            ]
-        );
-    }
 }

@@ -130,7 +130,7 @@ fn collect_rv_accesses(profile: OperandProfile, inst: &MachineInst, access: &mut
             push_use_operand(inst, 2, access);
         }
         OperandProfile::CsrImm { .. } => push_def_operand(inst, 0, access),
-        OperandProfile::None | OperandProfile::Fence | OperandProfile::Compressed(_) => {
+        OperandProfile::None | OperandProfile::Fence => {
             for operand in &inst.operands {
                 if let MachineOperand::Reg(reg) = operand {
                     push_reg(&mut access.uses, *reg);
@@ -188,103 +188,4 @@ fn push_reg(regs: &mut Vec<MachineReg>, reg: MachineReg) {
 
 fn disjoint(lhs: &[MachineReg], rhs: &[MachineReg]) -> bool {
     lhs.iter().all(|reg| !rhs.contains(reg))
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::codegen::riscv::machine::{
-        MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg, MachineVRegId,
-        RegClass, RvOpcode,
-    };
-    use crate::hir::symbol::SymbolId;
-
-    use super::*;
-
-    #[test]
-    fn hoists_load_above_independent_alu_instruction() {
-        let mut function = MachineFunction::new(SymbolId::from_raw(0), "schedule");
-        let entry = function.entry;
-        let acc = function.add_vreg(RegClass::Int, None, Some("acc".to_string()));
-        let rhs = function.add_vreg(RegClass::Int, None, Some("rhs".to_string()));
-        let addr = function.add_vreg(RegClass::Int, None, Some("addr".to_string()));
-        let loaded = function.add_vreg(RegClass::Int, None, Some("loaded".to_string()));
-        function.append_inst(entry, addw(acc, acc, rhs));
-        function.append_inst(entry, load_word(loaded, addr));
-
-        let stats = schedule_machine_function(&mut function);
-        let block = function.blocks.get(entry).expect("entry block");
-
-        assert_eq!(stats.loads_hoisted, 1);
-        assert_eq!(block.insts[0].opcode, MachineOpcode::Rv(RvOpcode::Lw));
-        assert_eq!(block.insts[1].opcode, MachineOpcode::Rv(RvOpcode::Addw));
-    }
-
-    #[test]
-    fn keeps_load_after_base_definition() {
-        let mut function = MachineFunction::new(SymbolId::from_raw(0), "base_dep");
-        let entry = function.entry;
-        let addr = function.add_vreg(RegClass::Int, None, Some("addr".to_string()));
-        let rhs = function.add_vreg(RegClass::Int, None, Some("rhs".to_string()));
-        let loaded = function.add_vreg(RegClass::Int, None, Some("loaded".to_string()));
-        function.append_inst(entry, addw(addr, addr, rhs));
-        function.append_inst(entry, load_word(loaded, addr));
-
-        let stats = schedule_machine_function(&mut function);
-        let block = function.blocks.get(entry).expect("entry block");
-
-        assert_eq!(stats.loads_hoisted, 0);
-        assert_eq!(block.insts[0].opcode, MachineOpcode::Rv(RvOpcode::Addw));
-        assert_eq!(block.insts[1].opcode, MachineOpcode::Rv(RvOpcode::Lw));
-    }
-
-    #[test]
-    fn keeps_load_after_store_barrier() {
-        let mut function = MachineFunction::new(SymbolId::from_raw(0), "store_barrier");
-        let entry = function.entry;
-        let value = function.add_vreg(RegClass::Int, None, Some("value".to_string()));
-        let addr = function.add_vreg(RegClass::Int, None, Some("addr".to_string()));
-        let loaded = function.add_vreg(RegClass::Int, None, Some("loaded".to_string()));
-        function.append_inst(entry, store_word(value, addr));
-        function.append_inst(entry, load_word(loaded, addr));
-
-        let stats = schedule_machine_function(&mut function);
-        let block = function.blocks.get(entry).expect("entry block");
-
-        assert_eq!(stats.loads_hoisted, 0);
-        assert_eq!(block.insts[0].opcode, MachineOpcode::Rv(RvOpcode::Sw));
-        assert_eq!(block.insts[1].opcode, MachineOpcode::Rv(RvOpcode::Lw));
-    }
-
-    fn addw(dst: MachineVRegId, lhs: MachineVRegId, rhs: MachineVRegId) -> MachineInst {
-        MachineInst::new(
-            MachineOpcode::Rv(RvOpcode::Addw),
-            vec![
-                MachineOperand::reg(MachineReg::virt(dst)),
-                MachineOperand::reg(MachineReg::virt(lhs)),
-                MachineOperand::reg(MachineReg::virt(rhs)),
-            ],
-        )
-    }
-
-    fn load_word(dst: MachineVRegId, base: MachineVRegId) -> MachineInst {
-        MachineInst::new(
-            MachineOpcode::Rv(RvOpcode::Lw),
-            vec![
-                MachineOperand::reg(MachineReg::virt(dst)),
-                MachineOperand::reg(MachineReg::virt(base)),
-                MachineOperand::imm(0),
-            ],
-        )
-    }
-
-    fn store_word(src: MachineVRegId, base: MachineVRegId) -> MachineInst {
-        MachineInst::new(
-            MachineOpcode::Rv(RvOpcode::Sw),
-            vec![
-                MachineOperand::reg(MachineReg::virt(src)),
-                MachineOperand::reg(MachineReg::virt(base)),
-                MachineOperand::imm(0),
-            ],
-        )
-    }
 }

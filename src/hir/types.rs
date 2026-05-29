@@ -1,7 +1,7 @@
 use crate::error::CompileError;
 use crate::frontend::ast;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ScalarType {
     I32,
     F32,
@@ -125,7 +125,7 @@ impl ArrayType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ConstValue {
     I32(i32),
     F32(u32),

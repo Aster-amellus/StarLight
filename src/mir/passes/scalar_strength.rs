@@ -3,9 +3,16 @@ use std::collections::{HashMap, HashSet};
 use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::scev::ScevAnalysis;
-use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, NaturalLoop};
+use crate::mir::analysis::{Cfg, NaturalLoop};
+use crate::mir::core::expr::operand_const_i32 as const_i32;
+use crate::mir::core::loop_facts::{loop_contains_call, loop_local_def_counts};
+use crate::mir::core::loop_shape::unique_goto_preheader;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
+use crate::mir::passes::counters::PassCounters;
+use crate::mir::passes::framework::{
+    AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
+};
 use crate::mir::{
     BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram, MirType,
     Operand, Place, Rvalue, Statement, Terminator,
@@ -13,65 +20,12 @@ use crate::mir::{
 
 pub struct LoopScalarStrengthReduce;
 
-#[derive(Debug, Clone, Copy, Default)]
-struct LoopScalarStrengthStats {
-    loops_seen: usize,
-    rejected_no_preheader: usize,
-    rejected_reentry: usize,
-    rejected_call: usize,
-    rejected_no_induction: usize,
-    rejected_no_candidate: usize,
-    candidates_applied: usize,
-}
-
-impl LoopScalarStrengthStats {
-    fn record_to_context(self, pass_name: &str, ctx: &mut MirPassContext) {
-        record_counter(ctx, pass_name, "loops_seen", self.loops_seen);
-        record_counter(
-            ctx,
-            pass_name,
-            "rejected_no_preheader",
-            self.rejected_no_preheader,
-        );
-        record_counter(ctx, pass_name, "rejected_reentry", self.rejected_reentry);
-        record_counter(ctx, pass_name, "rejected_call", self.rejected_call);
-        record_counter(
-            ctx,
-            pass_name,
-            "rejected_no_induction",
-            self.rejected_no_induction,
-        );
-        record_counter(
-            ctx,
-            pass_name,
-            "rejected_no_candidate",
-            self.rejected_no_candidate,
-        );
-        record_counter(
-            ctx,
-            pass_name,
-            "candidates_applied",
-            self.candidates_applied,
-        );
-    }
-}
-
-fn record_counter(ctx: &mut MirPassContext, pass_name: &str, counter: &str, value: usize) {
-    if value > 0 {
-        ctx.stats.inc(pass_name, counter, value);
-    }
-}
-
 impl MirPass for LoopScalarStrengthReduce {
-    fn name(&self) -> &'static str {
-        "loop-scalar-strength-reduce"
-    }
-
-    fn run(&mut self, program: &mut MirProgram) -> Result<(), CompileError> {
-        for function in &mut program.functions {
-            optimize_function(function)?;
-        }
-        Ok(())
+    fn info(&self) -> PassInfo {
+        PassInfo::disabled_by(
+            "scalar-strength-reduction",
+            "STARLIGHT_DISABLE_LOOP_SCALAR_STRENGTH_REDUCE",
+        )
     }
 
     fn run_with_context(
@@ -79,53 +33,33 @@ impl MirPass for LoopScalarStrengthReduce {
         program: &mut MirProgram,
         ctx: &mut MirPassContext,
     ) -> Result<PreservedAnalyses, CompileError> {
-        let analyses = program
-            .functions
-            .iter()
-            .map(|function| {
-                let cfg = ctx.analyses.cfg(function).clone();
-                let loops = ctx.analyses.loop_info(function).clone();
-                let scev = ctx.analyses.scev(function).clone();
-                (function.symbol, cfg, loops, scev)
-            })
-            .collect::<Vec<_>>();
-
-        for function in &mut program.functions {
-            let Some((_, cfg, loops, scev)) = analyses
-                .iter()
-                .find(|(symbol, _, _, _)| *symbol == function.symbol)
-            else {
-                unreachable!("loop-scalar analyses were built for every function");
-            };
-            let stats = optimize_function_with_analyses(function, cfg, loops, scev)?;
-            stats.record_to_context(self.name(), ctx);
-        }
-
-        Ok(PreservedAnalyses::None)
+        FunctionPassDriver::new(self.info(), AnalysisUsage::scev_loops()).run(
+            program,
+            ctx,
+            |function, analyses, counters| {
+                optimize_function_with_analyses(function, analyses, counters)
+            },
+        )
     }
-}
-
-fn optimize_function(function: &mut MirFunction) -> Result<(), CompileError> {
-    let cfg = Cfg::new(function);
-    let doms = DominatorTree::new(function, &cfg);
-    let loops = LoopInfo::new(function, &cfg, &doms);
-    let scev = ScevAnalysis::new_with_loop_info(function, &cfg, &loops);
-    optimize_function_with_analyses(function, &cfg, &loops, &scev)?;
-    Ok(())
 }
 
 fn optimize_function_with_analyses(
     function: &mut MirFunction,
-    cfg: &Cfg,
-    loops: &LoopInfo,
-    scev: &ScevAnalysis,
-) -> Result<LoopScalarStrengthStats, CompileError> {
-    let mut stats = LoopScalarStrengthStats::default();
-    for natural_loop in &loops.loops {
-        stats.loops_seen += 1;
-        optimize_loop(function, cfg, scev, natural_loop, &mut stats)?;
+    analyses: &AnalysisSnapshot,
+    counters: &mut PassCounters,
+) -> Result<ChangeSet, CompileError> {
+    let cfg = analyses.cfg();
+    let scev = analyses.scev();
+    let mut changed = false;
+    for natural_loop in &analyses.loops().loops {
+        counters.inc("loops_seen");
+        changed |= optimize_loop(function, cfg, scev, natural_loop, counters)?;
     }
-    Ok(stats)
+    Ok(if changed {
+        ChangeSet::address_values().union(ChangeSet::locals())
+    } else {
+        ChangeSet::none()
+    })
 }
 
 fn optimize_loop(
@@ -133,31 +67,31 @@ fn optimize_loop(
     cfg: &Cfg,
     scev: &ScevAnalysis,
     natural_loop: &NaturalLoop,
-    stats: &mut LoopScalarStrengthStats,
-) -> Result<(), CompileError> {
+    counters: &mut PassCounters,
+) -> Result<bool, CompileError> {
     let Some(preheader) = unique_goto_preheader(function, cfg, natural_loop) else {
-        stats.rejected_no_preheader += 1;
-        return Ok(());
+        counters.inc("rejected_no_preheader");
+        return Ok(false);
     };
 
     let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
     if loop_exit_reaches_loop_without_preheader(cfg, &loop_blocks, preheader) {
-        stats.rejected_reentry += 1;
-        return Ok(());
+        counters.inc("rejected_reentry");
+        return Ok(false);
     }
     if loop_contains_call(function, &loop_blocks) {
-        stats.rejected_call += 1;
-        return Ok(());
+        counters.inc("rejected_call");
+        return Ok(false);
     }
 
-    let def_counts = loop_local_def_counts(function, &loop_blocks);
+    let def_counts = loop_local_def_counts(function, &loop_blocks)?;
     let inductions = scev
         .loop_add_recs(natural_loop.header, natural_loop.latch)
         .map(|add_rec| (add_rec.local, add_rec.step))
         .collect::<Vec<_>>();
     if inductions.is_empty() {
-        stats.rejected_no_induction += 1;
-        return Ok(());
+        counters.inc("rejected_no_induction");
+        return Ok(false);
     }
 
     let mut candidates = Vec::new();
@@ -173,13 +107,13 @@ fn optimize_loop(
     }
 
     if candidates.is_empty() {
-        stats.rejected_no_candidate += 1;
-        return Ok(());
+        counters.inc("rejected_no_candidate");
+        return Ok(false);
     }
 
-    stats.candidates_applied += candidates.len();
+    counters.add("candidates_applied", candidates.len());
     apply_candidates(function, preheader, natural_loop.latch, candidates)?;
-    Ok(())
+    Ok(true)
 }
 
 #[derive(Debug, Clone)]
@@ -416,26 +350,6 @@ fn apply_candidates(
     Ok(())
 }
 
-fn unique_goto_preheader(
-    function: &MirFunction,
-    cfg: &Cfg,
-    natural_loop: &NaturalLoop,
-) -> Option<BasicBlockId> {
-    let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
-    let outside_preds = cfg
-        .predecessors(natural_loop.header)
-        .iter()
-        .copied()
-        .filter(|pred| !loop_blocks.contains(pred))
-        .collect::<Vec<_>>();
-    let [preheader] = outside_preds.as_slice() else {
-        return None;
-    };
-    let block = function.blocks.get(*preheader)?;
-    matches!(block.terminator, Terminator::Goto(target) if target == natural_loop.header)
-        .then_some(*preheader)
-}
-
 fn loop_exit_reaches_loop_without_preheader(
     cfg: &Cfg,
     loop_blocks: &HashSet<BasicBlockId>,
@@ -475,51 +389,6 @@ fn outside_reaches_loop_without_preheader(
         stack.extend(cfg.successors(block).iter().copied());
     }
     false
-}
-
-fn loop_contains_call(function: &MirFunction, loop_blocks: &HashSet<BasicBlockId>) -> bool {
-    loop_blocks.iter().any(|block_id| {
-        function
-            .blocks
-            .get(*block_id)
-            .map(|block| matches!(block.terminator, Terminator::Call { .. }))
-            .unwrap_or(false)
-    })
-}
-
-fn loop_local_def_counts(
-    function: &MirFunction,
-    loop_blocks: &HashSet<BasicBlockId>,
-) -> HashMap<LocalId, usize> {
-    let mut counts = HashMap::new();
-    for block_id in loop_blocks {
-        let Some(block) = function.blocks.get(*block_id) else {
-            continue;
-        };
-        for statement in &block.statements {
-            if let Statement::Assign { place, .. } | Statement::ZeroInit { place, .. } = statement {
-                count_place_definition(place, &mut counts);
-            }
-        }
-        if let Terminator::Call {
-            destination: Some(destination),
-            ..
-        } = &block.terminator
-        {
-            count_place_definition(destination, &mut counts);
-        }
-    }
-    counts
-}
-
-fn count_place_definition(place: &Place, counts: &mut HashMap<LocalId, usize>) {
-    match place {
-        Place::Local(local) => {
-            *counts.entry(*local).or_insert(0) += 1;
-        }
-        Place::Index { base, .. } => count_place_definition(base, counts),
-        Place::Global(_) | Place::Deref(_) => {}
-    }
 }
 
 fn statement_uses_local(statement: &Statement, local: LocalId) -> bool {
@@ -647,11 +516,4 @@ fn rewrite_place_uses(place: &mut Place, replacements: &HashMap<LocalId, LocalId
 
 fn operand_is_local(operand: &Operand, local: LocalId) -> bool {
     matches!(operand, Operand::Copy(place) if place.as_ref() == &Place::Local(local))
-}
-
-fn const_i32(operand: &Operand) -> Option<i32> {
-    match operand {
-        Operand::Const(ConstValue::I32(value)) => Some(*value),
-        Operand::Const(ConstValue::F32(_)) | Operand::Copy(_) | Operand::Move(_) => None,
-    }
 }

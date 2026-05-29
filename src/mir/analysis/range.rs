@@ -33,14 +33,6 @@ impl IntRangeFact {
         }
     }
 
-    pub fn as_bool_const(self) -> Option<bool> {
-        match self {
-            Self::Range { min: 0, max: 0 } => Some(false),
-            Self::Range { min, max } if max < 0 || min > 0 => Some(true),
-            Self::Unknown | Self::Range { .. } => None,
-        }
-    }
-
     fn intersect(self, min: i32, max: i32) -> Self {
         if min > max {
             return Self::Unknown;
@@ -72,25 +64,6 @@ impl RangeState {
     pub fn unknown(local_count: usize) -> Self {
         Self {
             locals: vec![IntRangeFact::Unknown; local_count],
-        }
-    }
-
-    pub fn from_nonnegative_bools(nonnegative: &[bool]) -> Self {
-        Self {
-            locals: nonnegative
-                .iter()
-                .copied()
-                .map(|is_nonnegative| {
-                    if is_nonnegative {
-                        IntRangeFact::Range {
-                            min: 0,
-                            max: i32::MAX,
-                        }
-                    } else {
-                        IntRangeFact::Unknown
-                    }
-                })
-                .collect(),
         }
     }
 
@@ -261,11 +234,8 @@ impl RangeFacts {
         Self { in_states }
     }
 
-    pub fn in_state(&self, function: &MirFunction, block: BasicBlockId) -> Option<&RangeState> {
+    pub fn in_state(&self, block: BasicBlockId) -> Option<&RangeState> {
         let index = block.raw() as usize;
-        if index >= function.blocks.len() {
-            return None;
-        }
         self.in_states.get(index).and_then(Option::as_ref)
     }
 }
@@ -536,10 +506,7 @@ fn eval_arithmetic(
         op(lhs_max as i64, rhs_min as i64),
         op(lhs_max as i64, rhs_max as i64),
     ];
-    range_from_i64(
-        *candidates.iter().min().unwrap_or(&i64::MIN),
-        *candidates.iter().max().unwrap_or(&i64::MAX),
-    )
+    range_from_candidates(&candidates)
 }
 
 fn eval_div(lhs: IntRangeFact, rhs: IntRangeFact) -> IntRangeFact {
@@ -552,19 +519,18 @@ fn eval_div(lhs: IntRangeFact, rhs: IntRangeFact) -> IntRangeFact {
     if rhs_min <= 0 && 0 <= rhs_max {
         return IntRangeFact::Unknown;
     }
-    let mut values = Vec::new();
+    let mut values = [0i64; 4];
+    let mut index = 0usize;
     for lhs in [lhs_min, lhs_max] {
         for rhs in [rhs_min, rhs_max] {
             if lhs == i32::MIN && rhs == -1 {
                 return IntRangeFact::Unknown;
             }
-            values.push((lhs as i64) / (rhs as i64));
+            values[index] = (lhs as i64) / (rhs as i64);
+            index += 1;
         }
     }
-    range_from_i64(
-        *values.iter().min().unwrap_or(&i64::MIN),
-        *values.iter().max().unwrap_or(&i64::MAX),
-    )
+    range_from_candidates(&values)
 }
 
 fn eval_rem(lhs: IntRangeFact, rhs: IntRangeFact) -> IntRangeFact {
@@ -639,6 +605,12 @@ fn range_from_i64(min: i64, max: i64) -> IntRangeFact {
             max: max as i32,
         }
     }
+}
+
+fn range_from_candidates(values: &[i64]) -> IntRangeFact {
+    let min = values.iter().copied().min().unwrap_or(i64::MIN);
+    let max = values.iter().copied().max().unwrap_or(i64::MAX);
+    range_from_i64(min, max)
 }
 
 fn operand_local(operand: &Operand) -> Option<LocalId> {

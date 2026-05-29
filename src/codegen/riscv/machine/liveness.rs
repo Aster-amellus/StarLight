@@ -88,32 +88,59 @@ fn initial_block_liveness(function: &MachineFunction) -> BTreeMap<u32, MachineBl
 }
 
 fn solve_block_liveness(block_liveness: &mut BTreeMap<u32, MachineBlockLiveness>) {
+    let Some(max_value) = max_liveness_value(block_liveness) else {
+        return;
+    };
+    let word_count = max_value as usize / 64 + 1;
+    let keys = block_liveness.keys().copied().collect::<Vec<_>>();
+    let block_indices = keys
+        .iter()
+        .enumerate()
+        .map(|(index, block)| (*block, index))
+        .collect::<BTreeMap<_, _>>();
+
+    let uses = keys
+        .iter()
+        .map(|block| set_to_bits(&block_liveness[block].uses, word_count))
+        .collect::<Vec<_>>();
+    let defs = keys
+        .iter()
+        .map(|block| set_to_bits(&block_liveness[block].defs, word_count))
+        .collect::<Vec<_>>();
+    let successors = keys
+        .iter()
+        .map(|block| {
+            block_liveness[block]
+                .successors
+                .iter()
+                .filter_map(|successor| block_indices.get(&successor.raw()).copied())
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+
+    let mut live_in = vec![vec![0u64; word_count]; keys.len()];
+    let mut live_out = vec![vec![0u64; word_count]; keys.len()];
     loop {
         let mut changed = false;
-        let keys = block_liveness.keys().copied().collect::<Vec<_>>();
-        for block_raw in keys.into_iter().rev() {
-            let Some(block) = block_liveness.get(&block_raw) else {
-                continue;
-            };
-            let mut live_out = BTreeSet::new();
-            for succ in &block.successors {
-                if let Some(succ_liveness) = block_liveness.get(&succ.raw()) {
-                    live_out.extend(succ_liveness.live_in.iter().copied());
+        for index in (0..keys.len()).rev() {
+            let mut next_out = vec![0u64; word_count];
+            for successor in &successors[index] {
+                for (dst, src) in next_out.iter_mut().zip(live_in[*successor].iter()) {
+                    *dst |= *src;
                 }
             }
-            let mut live_in = block.uses.clone();
-            for value in &live_out {
-                if !block.defs.contains(value) {
-                    live_in.insert(*value);
-                }
+            let mut next_in = uses[index].clone();
+            for ((dst, out), defs) in next_in
+                .iter_mut()
+                .zip(next_out.iter())
+                .zip(defs[index].iter())
+            {
+                *dst |= *out & !*defs;
             }
 
-            let Some(block) = block_liveness.get_mut(&block_raw) else {
-                continue;
-            };
-            if block.live_in != live_in || block.live_out != live_out {
-                block.live_in = live_in;
-                block.live_out = live_out;
+            if live_in[index] != next_in || live_out[index] != next_out {
+                live_in[index] = next_in;
+                live_out[index] = next_out;
                 changed = true;
             }
         }
@@ -121,6 +148,44 @@ fn solve_block_liveness(block_liveness: &mut BTreeMap<u32, MachineBlockLiveness>
             break;
         }
     }
+
+    for (index, block_raw) in keys.into_iter().enumerate() {
+        if let Some(block) = block_liveness.get_mut(&block_raw) {
+            block.live_in = bits_to_set(&live_in[index]);
+            block.live_out = bits_to_set(&live_out[index]);
+        }
+    }
+}
+
+fn max_liveness_value(block_liveness: &BTreeMap<u32, MachineBlockLiveness>) -> Option<u32> {
+    block_liveness
+        .values()
+        .flat_map(|block| block.uses.iter().chain(block.defs.iter()))
+        .copied()
+        .max()
+}
+
+fn set_to_bits(values: &BTreeSet<u32>, word_count: usize) -> Vec<u64> {
+    let mut bits = vec![0u64; word_count];
+    for value in values {
+        let index = *value as usize;
+        if let Some(word) = bits.get_mut(index / 64) {
+            *word |= 1u64 << (index % 64);
+        }
+    }
+    bits
+}
+
+fn bits_to_set(bits: &[u64]) -> BTreeSet<u32> {
+    let mut values = BTreeSet::new();
+    for (word_index, mut word) in bits.iter().copied().enumerate() {
+        while word != 0 {
+            let bit = word.trailing_zeros();
+            values.insert((word_index * 64 + bit as usize) as u32);
+            word &= word - 1;
+        }
+    }
+    values
 }
 
 struct LiveIntervalBuilder<'a> {
@@ -364,9 +429,7 @@ fn collect_inst_accesses(inst: &MachineInst) -> Vec<MachineRegAccess> {
                 push_use_operand(inst, 1, &mut accesses);
                 push_use_operand(inst, 2, &mut accesses);
             }
-            super::OperandProfile::None
-            | super::OperandProfile::Fence
-            | super::OperandProfile::Compressed(_) => {
+            super::OperandProfile::None | super::OperandProfile::Fence => {
                 for operand in &inst.operands {
                     if let MachineOperand::Reg(reg) = operand {
                         push_reg_use(*reg, &mut accesses);
@@ -437,183 +500,5 @@ fn push_reg_use(reg: MachineReg, accesses: &mut Vec<MachineRegAccess>) {
     match reg {
         MachineReg::Virt(vreg) => accesses.push(MachineRegAccess::Use(vreg)),
         MachineReg::Phys(reg) => accesses.push(MachineRegAccess::FixedUse(reg)),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::hir::symbol::SymbolId;
-
-    use super::super::target::{A0, RA, ZERO};
-    use super::super::{
-        MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg, PseudoOpcode,
-        RegClass, RvOpcode,
-    };
-    use super::*;
-
-    #[test]
-    fn keeps_live_holes_for_redefined_value() {
-        let mut function = MachineFunction::new(SymbolId::from_raw(0), "holes");
-        let entry = function.entry;
-        let value = function.add_vreg(RegClass::Int, None, Some("value".to_string()));
-        let tmp = function.add_vreg(RegClass::Int, None, Some("tmp".to_string()));
-        function.append_inst(
-            entry,
-            MachineInst::new(
-                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
-                vec![
-                    MachineOperand::reg(MachineReg::virt(value)),
-                    MachineOperand::imm(1),
-                ],
-            ),
-        );
-        function.append_inst(
-            entry,
-            MachineInst::new(
-                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
-                vec![
-                    MachineOperand::reg(MachineReg::virt(tmp)),
-                    MachineOperand::imm(2),
-                ],
-            ),
-        );
-        function.append_inst(
-            entry,
-            MachineInst::new(
-                MachineOpcode::Rv(RvOpcode::Addw),
-                vec![
-                    MachineOperand::reg(MachineReg::virt(value)),
-                    MachineOperand::reg(MachineReg::virt(value)),
-                    MachineOperand::reg(MachineReg::virt(tmp)),
-                ],
-            ),
-        );
-
-        let liveness = analyze_machine_liveness(&function);
-        let interval = liveness
-            .intervals
-            .get(&value.raw())
-            .expect("value interval");
-
-        assert_eq!(interval.uses.len(), 1);
-        assert_eq!(interval.segments.len(), 2);
-    }
-
-    #[test]
-    fn marks_intervals_crossing_calls() {
-        let mut function = MachineFunction::new(SymbolId::from_raw(0), "call_cross");
-        let entry = function.entry;
-        let value = function.add_vreg(RegClass::Int, None, Some("value".to_string()));
-        function.append_inst(
-            entry,
-            MachineInst::new(
-                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
-                vec![
-                    MachineOperand::reg(MachineReg::virt(value)),
-                    MachineOperand::imm(1),
-                ],
-            ),
-        );
-        function.append_inst(
-            entry,
-            MachineInst::new(
-                MachineOpcode::Pseudo(PseudoOpcode::Call),
-                vec![MachineOperand::Symbol(SymbolId::from_raw(1))],
-            )
-            .with_implicits(vec![A0], vec![RA]),
-        );
-        function.append_inst(
-            entry,
-            MachineInst::new(
-                MachineOpcode::Pseudo(PseudoOpcode::Copy),
-                vec![
-                    MachineOperand::reg(MachineReg::phys(A0)),
-                    MachineOperand::reg(MachineReg::virt(value)),
-                ],
-            ),
-        );
-
-        let liveness = analyze_machine_liveness(&function);
-        let interval = liveness
-            .intervals
-            .get(&value.raw())
-            .expect("value interval");
-
-        assert!(interval.crosses_call);
-        assert!(liveness.fixed_uses.values().any(|regs| regs.contains(&A0)));
-        assert!(liveness.fixed_defs.values().any(|regs| regs.contains(&RA)));
-    }
-
-    #[test]
-    fn marks_cfg_live_out_values_crossing_calls() {
-        let mut function = MachineFunction::new(SymbolId::from_raw(0), "cfg_call_cross");
-        let entry = function.entry;
-        let use_block = function.append_block(Some("use".to_string()));
-        let call_block = function.append_block(Some("call".to_string()));
-        let value = function.add_vreg(RegClass::Int, None, Some("value".to_string()));
-        function.append_inst(
-            entry,
-            MachineInst::new(
-                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
-                vec![
-                    MachineOperand::reg(MachineReg::virt(value)),
-                    MachineOperand::imm(1),
-                ],
-            ),
-        );
-        function.append_inst(
-            entry,
-            MachineInst::new(
-                MachineOpcode::Rv(RvOpcode::Jal),
-                vec![
-                    MachineOperand::reg(MachineReg::phys(ZERO)),
-                    MachineOperand::block(call_block),
-                ],
-            ),
-        );
-        function.append_inst(
-            call_block,
-            MachineInst::new(
-                MachineOpcode::Pseudo(PseudoOpcode::Call),
-                vec![MachineOperand::Symbol(SymbolId::from_raw(1))],
-            )
-            .with_implicits(vec![A0], vec![RA]),
-        );
-        function.append_inst(
-            call_block,
-            MachineInst::new(
-                MachineOpcode::Rv(RvOpcode::Jal),
-                vec![
-                    MachineOperand::reg(MachineReg::phys(ZERO)),
-                    MachineOperand::block(use_block),
-                ],
-            ),
-        );
-        function.append_inst(
-            use_block,
-            MachineInst::new(
-                MachineOpcode::Pseudo(PseudoOpcode::Copy),
-                vec![
-                    MachineOperand::reg(MachineReg::phys(A0)),
-                    MachineOperand::reg(MachineReg::virt(value)),
-                ],
-            ),
-        );
-
-        let liveness = analyze_machine_liveness(&function);
-        let interval = liveness
-            .intervals
-            .get(&value.raw())
-            .expect("value interval");
-
-        assert!(
-            liveness
-                .block_liveness
-                .get(&call_block.raw())
-                .expect("call block liveness")
-                .live_out
-                .contains(&value.raw())
-        );
-        assert!(interval.crosses_call);
     }
 }

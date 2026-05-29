@@ -3,9 +3,17 @@ use std::collections::{HashMap, HashSet};
 use crate::error::CompileError;
 use crate::hir::types::ScalarType;
 use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
-use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, NaturalLoop};
+use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
+use crate::mir::core::loop_facts::loop_local_def_counts;
+use crate::mir::core::loop_shape::unique_goto_preheader;
+use crate::mir::core::visit::{statement_reads_local, terminator_reads_local};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
+use crate::mir::passes::counters::PassCounters;
+use crate::mir::passes::framework::{
+    AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
+};
+use crate::mir::passes::invariant_motion::{loop_written_memory, outside_local_uses};
 use crate::mir::{
     BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram, Operand, Place, Rvalue,
     Statement, Terminator,
@@ -15,6 +23,7 @@ pub struct LicmLite;
 
 struct HoistContext<'a> {
     def_counts: &'a HashMap<LocalId, usize>,
+    loop_blocks: &'a HashSet<BasicBlockId>,
     outside_uses: &'a HashSet<LocalId>,
     doms: &'a DominatorTree,
     exit_successors: &'a [BasicBlockId],
@@ -25,21 +34,9 @@ struct HoistContext<'a> {
     has_unknown_write: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct LicmStats {
-    hoisted_statements: usize,
-}
-
 impl MirPass for LicmLite {
-    fn name(&self) -> &'static str {
-        "licm-lite"
-    }
-
-    fn run(&mut self, program: &mut MirProgram) -> Result<(), CompileError> {
-        for function in &mut program.functions {
-            optimize_function(function)?;
-        }
-        Ok(())
+    fn info(&self) -> PassInfo {
+        PassInfo::disabled_by("loop-invariant-code-motion", "STARLIGHT_DISABLE_LICM_LITE")
     }
 
     fn run_with_context(
@@ -47,59 +44,40 @@ impl MirPass for LicmLite {
         program: &mut MirProgram,
         ctx: &mut MirPassContext,
     ) -> Result<PreservedAnalyses, CompileError> {
-        let analyses = program
-            .functions
-            .iter()
-            .map(|function| {
-                let cfg = ctx.analyses.cfg(function).clone();
-                let doms = ctx.analyses.dominator_tree(function).clone();
-                let loops = ctx.analyses.loop_info(function).clone();
-                let alias = ctx.analyses.alias_facts(function).clone();
-                (function.symbol, cfg, doms, loops, alias)
-            })
-            .collect::<Vec<_>>();
-
-        let mut total = LicmStats::default();
-        for function in &mut program.functions {
-            let Some((_, cfg, doms, loops, alias)) = analyses
-                .iter()
-                .find(|(symbol, _, _, _, _)| *symbol == function.symbol)
-            else {
-                unreachable!("licm analyses were built for every function");
-            };
-            let stats = optimize_function_with_analyses(function, cfg, doms, loops, alias)?;
-            total.hoisted_statements += stats.hoisted_statements;
-        }
-        if total.hoisted_statements > 0 {
-            ctx.stats
-                .inc(self.name(), "hoisted_statements", total.hoisted_statements);
-        }
-        Ok(PreservedAnalyses::None)
+        FunctionPassDriver::new(
+            self.info(),
+            AnalysisUsage {
+                alias: true,
+                ..AnalysisUsage::loops()
+            },
+        )
+        .run(program, ctx, |function, analyses, counters| {
+            optimize_function(function, analyses, counters)
+        })
     }
 }
 
-fn optimize_function(function: &mut MirFunction) -> Result<(), CompileError> {
-    let cfg = Cfg::new(function);
-    let doms = DominatorTree::new(function, &cfg);
-    let loops = LoopInfo::new(function, &cfg, &doms);
-    let alias = AliasFacts::new(function);
-
-    optimize_function_with_analyses(function, &cfg, &doms, &loops, &alias)?;
-    Ok(())
-}
-
-fn optimize_function_with_analyses(
+fn optimize_function(
     function: &mut MirFunction,
-    cfg: &Cfg,
-    doms: &DominatorTree,
-    loops: &LoopInfo,
-    alias: &AliasFacts,
-) -> Result<LicmStats, CompileError> {
-    let mut stats = LicmStats::default();
-    for natural_loop in &loops.loops {
-        stats.hoisted_statements += hoist_loop(function, cfg, doms, natural_loop, alias)?;
+    analyses: &AnalysisSnapshot,
+    counters: &mut PassCounters,
+) -> Result<ChangeSet, CompileError> {
+    let mut hoisted = 0usize;
+    for natural_loop in &analyses.loops().loops {
+        hoisted += hoist_loop(
+            function,
+            analyses.cfg(),
+            analyses.dom(),
+            natural_loop,
+            analyses.alias(),
+        )?;
     }
-    Ok(stats)
+    counters.add("hoisted_statements", hoisted);
+    Ok(if hoisted > 0 {
+        ChangeSet::memory()
+    } else {
+        ChangeSet::none()
+    })
 }
 
 fn hoist_loop(
@@ -109,7 +87,7 @@ fn hoist_loop(
     natural_loop: &NaturalLoop,
     alias: &AliasFacts,
 ) -> Result<usize, CompileError> {
-    let Some(preheader) = unique_goto_preheader(function, cfg, natural_loop)? else {
+    let Some(preheader) = unique_goto_preheader(function, cfg, natural_loop) else {
         return Ok(0);
     };
 
@@ -117,10 +95,12 @@ fn hoist_loop(
     let def_counts = loop_local_def_counts(function, &loop_blocks)?;
     let outside_uses = outside_local_uses(function, &loop_blocks);
     let can_hoist_loads = loop_is_read_only(function, &loop_blocks)?;
-    let (written_memory, has_unknown_write) = loop_written_memory(function, &loop_blocks, alias)?;
+    let (written_memory, has_unknown_write) =
+        loop_written_memory(function, &loop_blocks, alias, "LICM")?;
     let exit_successors = loop_exit_successors(cfg, &loop_blocks);
     let hoist_context = HoistContext {
         def_counts: &def_counts,
+        loop_blocks: &loop_blocks,
         outside_uses: &outside_uses,
         doms,
         exit_successors: &exit_successors,
@@ -130,7 +110,7 @@ fn hoist_loop(
         written_memory: &written_memory,
         has_unknown_write,
     };
-    let mut by_block = HashMap::<u32, Vec<usize>>::new();
+    let mut by_block = HashMap::<BasicBlockId, Vec<usize>>::new();
     let mut hoisted = Vec::new();
 
     for block_id in &natural_loop.blocks {
@@ -138,8 +118,8 @@ fn hoist_loop(
             continue;
         };
         for (index, statement) in block.statements.iter().enumerate() {
-            if is_hoistable_statement(function, *block_id, statement, &hoist_context) {
-                by_block.entry(block_id.raw()).or_default().push(index);
+            if is_hoistable_statement(function, *block_id, index, statement, &hoist_context) {
+                by_block.entry(*block_id).or_default().push(index);
                 hoisted.push(statement.clone());
             }
         }
@@ -151,7 +131,7 @@ fn hoist_loop(
 
     let hoisted_count = hoisted.len();
     for block_id in natural_loop.blocks.iter().rev() {
-        let Some(indices) = by_block.get_mut(&block_id.raw()) else {
+        let Some(indices) = by_block.get_mut(block_id) else {
             continue;
         };
         indices.sort_unstable();
@@ -169,59 +149,6 @@ fn hoist_loop(
         .ok_or_else(|| CompileError::new("internal error: invalid LICM preheader"))?;
     preheader_block.statements.extend(hoisted);
     Ok(hoisted_count)
-}
-
-fn unique_goto_preheader(
-    function: &MirFunction,
-    cfg: &Cfg,
-    natural_loop: &NaturalLoop,
-) -> Result<Option<BasicBlockId>, CompileError> {
-    let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
-    let outside_preds = cfg
-        .predecessors(natural_loop.header)
-        .iter()
-        .copied()
-        .filter(|pred| !loop_blocks.contains(pred))
-        .collect::<Vec<_>>();
-    let [preheader] = outside_preds.as_slice() else {
-        return Ok(None);
-    };
-    let Some(block) = function.blocks.get(*preheader) else {
-        return Ok(None);
-    };
-    Ok(
-        matches!(block.terminator, Terminator::Goto(target) if target == natural_loop.header)
-            .then_some(*preheader),
-    )
-}
-
-fn loop_local_def_counts(
-    function: &MirFunction,
-    loop_blocks: &HashSet<BasicBlockId>,
-) -> Result<HashMap<LocalId, usize>, CompileError> {
-    let mut counts = HashMap::new();
-    for block_id in loop_blocks {
-        let block = function
-            .blocks
-            .get(*block_id)
-            .ok_or_else(|| CompileError::new("internal error: invalid LICM loop block"))?;
-        for statement in &block.statements {
-            match statement {
-                Statement::Assign { place, .. } | Statement::ZeroInit { place, .. } => {
-                    count_place_definition(place, &mut counts);
-                }
-                Statement::Store { .. } => {}
-            }
-        }
-        if let Terminator::Call {
-            destination: Some(destination),
-            ..
-        } = &block.terminator
-        {
-            count_place_definition(destination, &mut counts);
-        }
-    }
-    Ok(counts)
 }
 
 fn loop_is_read_only(
@@ -258,35 +185,6 @@ fn loop_is_read_only(
     Ok(true)
 }
 
-fn count_place_definition(place: &Place, counts: &mut HashMap<LocalId, usize>) {
-    match place {
-        Place::Local(local) => {
-            *counts.entry(*local).or_insert(0) += 1;
-        }
-        Place::Index { base, .. } => {
-            count_place_definition(base, counts);
-        }
-        Place::Global(_) | Place::Deref(_) => {}
-    }
-}
-
-fn outside_local_uses(
-    function: &MirFunction,
-    loop_blocks: &HashSet<BasicBlockId>,
-) -> HashSet<LocalId> {
-    let mut uses = HashSet::new();
-    for (block_id, block) in function.blocks.iter() {
-        if loop_blocks.contains(&block_id) {
-            continue;
-        }
-        for statement in &block.statements {
-            collect_statement_uses(statement, &mut uses);
-        }
-        collect_terminator_uses(&block.terminator, &mut uses);
-    }
-    uses
-}
-
 fn loop_exit_successors(cfg: &Cfg, loop_blocks: &HashSet<BasicBlockId>) -> Vec<BasicBlockId> {
     let mut exits = Vec::new();
     for block in loop_blocks {
@@ -302,6 +200,7 @@ fn loop_exit_successors(cfg: &Cfg, loop_blocks: &HashSet<BasicBlockId>) -> Vec<B
 fn is_hoistable_statement(
     function: &MirFunction,
     block_id: BasicBlockId,
+    statement_index: usize,
     statement: &Statement,
     context: &HoistContext<'_>,
 ) -> bool {
@@ -319,6 +218,9 @@ fn is_hoistable_statement(
         return false;
     }
     if context.def_counts.get(dst).copied().unwrap_or(0) != 1 {
+        return false;
+    }
+    if !definition_dominates_loop_uses(function, *dst, block_id, statement_index, context) {
         return false;
     }
     let block_dominates_exits = context
@@ -343,6 +245,60 @@ fn is_hoistable_statement(
         );
     }
     rvalue_is_loop_invariant(rvalue, context.def_counts, context.can_hoist_loads)
+}
+
+fn definition_dominates_loop_uses(
+    function: &MirFunction,
+    dst: LocalId,
+    block_id: BasicBlockId,
+    statement_index: usize,
+    context: &HoistContext<'_>,
+) -> bool {
+    context.loop_blocks.iter().all(|use_block_id| {
+        let Some(block) = function.blocks.get(*use_block_id) else {
+            return true;
+        };
+        let statements_are_dominated =
+            block
+                .statements
+                .iter()
+                .enumerate()
+                .all(|(use_statement_index, statement)| {
+                    !statement_reads_local(statement, dst)
+                        || definition_dominates_use(
+                            block_id,
+                            statement_index,
+                            *use_block_id,
+                            Some(use_statement_index),
+                            context.doms,
+                        )
+                });
+        statements_are_dominated
+            && (!terminator_reads_local(&block.terminator, dst)
+                || definition_dominates_use(
+                    block_id,
+                    statement_index,
+                    *use_block_id,
+                    None,
+                    context.doms,
+                ))
+    })
+}
+
+fn definition_dominates_use(
+    block_id: BasicBlockId,
+    statement_index: usize,
+    use_block_id: BasicBlockId,
+    use_statement_index: Option<usize>,
+    doms: &DominatorTree,
+) -> bool {
+    if use_block_id != block_id {
+        return doms.dominates(block_id, use_block_id);
+    }
+    match use_statement_index {
+        Some(use_index) => statement_index < use_index,
+        None => true,
+    }
 }
 
 fn rvalue_is_loop_invariant(
@@ -442,128 +398,5 @@ fn load_place_not_aliased(
             load_place_not_aliased(base, def_counts, alias, written_memory, has_unknown_write)
                 && operand_is_loop_invariant(index, def_counts)
         }
-    }
-}
-
-fn loop_written_memory(
-    function: &MirFunction,
-    loop_blocks: &HashSet<BasicBlockId>,
-    alias: &AliasFacts,
-) -> Result<(HashSet<MemoryKey>, bool), CompileError> {
-    let mut written = HashSet::new();
-    let mut has_unknown = false;
-    for block_id in loop_blocks {
-        let block = function
-            .blocks
-            .get(*block_id)
-            .ok_or_else(|| CompileError::new("internal error: invalid LICM loop block"))?;
-        for statement in &block.statements {
-            match statement {
-                Statement::Assign { place, .. } | Statement::ZeroInit { place, .. } => {
-                    if let Some(key) = alias.precise_place_key(place) {
-                        written.insert(key);
-                    } else if let Some(key) = alias.exact_place_key(place) {
-                        written.insert(key);
-                    } else if place_may_write_memory(function, place) {
-                        has_unknown = true;
-                    }
-                }
-                Statement::Store { address, .. } => {
-                    if let Some(key) = alias.precise_address_key(address) {
-                        written.insert(key);
-                    } else {
-                        has_unknown = true;
-                    }
-                }
-            }
-        }
-    }
-    Ok((written, has_unknown))
-}
-
-fn place_may_write_memory(function: &MirFunction, place: &Place) -> bool {
-    match place {
-        Place::Local(local) => function
-            .locals
-            .get(*local)
-            .is_none_or(|decl| decl.object.is_some()),
-        Place::Global(_) | Place::Deref(_) | Place::Index { .. } => true,
-    }
-}
-
-fn collect_statement_uses(statement: &Statement, out: &mut HashSet<LocalId>) {
-    match statement {
-        Statement::Assign { place, rvalue } => {
-            collect_rvalue_uses(rvalue, out);
-            collect_place_address_uses(place, out);
-        }
-        Statement::Store { address, value, .. } => {
-            collect_operand_uses(address, out);
-            collect_operand_uses(value, out);
-        }
-        Statement::ZeroInit { place, .. } => collect_place_address_uses(place, out),
-    }
-}
-
-fn collect_terminator_uses(terminator: &Terminator, out: &mut HashSet<LocalId>) {
-    match terminator {
-        Terminator::SwitchBool { discr, .. } => collect_operand_uses(discr, out),
-        Terminator::Call {
-            args, destination, ..
-        } => {
-            for arg in args {
-                collect_operand_uses(arg, out);
-            }
-            if let Some(destination) = destination {
-                collect_place_address_uses(destination, out);
-            }
-        }
-        Terminator::Return(Some(value)) => collect_operand_uses(value, out),
-        Terminator::Goto(_) | Terminator::Return(None) | Terminator::Unreachable => {}
-    }
-}
-
-fn collect_rvalue_uses(rvalue: &Rvalue, out: &mut HashSet<LocalId>) {
-    match rvalue {
-        Rvalue::Use(operand) => collect_operand_uses(operand, out),
-        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => collect_operand_uses(arg, out),
-        Rvalue::Binary { lhs, rhs, .. } => {
-            collect_operand_uses(lhs, out);
-            collect_operand_uses(rhs, out);
-        }
-        Rvalue::AddressOf(place) | Rvalue::Load(place) => collect_place_address_uses(place, out),
-    }
-}
-
-fn collect_operand_uses(operand: &Operand, out: &mut HashSet<LocalId>) {
-    match operand {
-        Operand::Copy(place) | Operand::Move(place) => collect_place_value_uses(place, out),
-        Operand::Const(_) => {}
-    }
-}
-
-fn collect_place_value_uses(place: &Place, out: &mut HashSet<LocalId>) {
-    match place {
-        Place::Local(local) | Place::Deref(local) => {
-            out.insert(*local);
-        }
-        Place::Index { base, index, .. } => {
-            collect_place_address_uses(base, out);
-            collect_operand_uses(index, out);
-        }
-        Place::Global(_) => {}
-    }
-}
-
-fn collect_place_address_uses(place: &Place, out: &mut HashSet<LocalId>) {
-    match place {
-        Place::Deref(local) => {
-            out.insert(*local);
-        }
-        Place::Index { base, index, .. } => {
-            collect_place_address_uses(base, out);
-            collect_operand_uses(index, out);
-        }
-        Place::Local(_) | Place::Global(_) => {}
     }
 }

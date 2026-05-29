@@ -5,15 +5,11 @@ use starlight_compiler::hir::{
     ConstValue, FunctionSig, HirType, ScalarType, SymbolId, SymbolTable,
 };
 use starlight_compiler::lir::{
-    LirBlock, LirFunction, LirOperand, LirPlace, LirProgram, LirRvalue, LirStatement,
-    LirTerminator, SsaLirProfitability, SsaLirSelectionKind, VRegDecl,
-    estimate_ssa_lir_profitability, run_lir_cleanup,
+    LirBlock, LirBlockId, LirFunction, LirOperand, LirPlace, LirProgram, LirRvalue, LirStatement,
+    LirTerminator, VRegDecl, run_lir_cleanup, verify_lir_program,
 };
 use starlight_compiler::mir::{BasicBlockId, LocalKind, MirBinaryOp, MirType};
-use starlight_compiler::{
-    CompileOptions, build_lir, build_lir_via_ssa, build_ssa_with_options, compile_to_lir_dump,
-    compile_to_lir_dump_via_ssa,
-};
+use starlight_compiler::{CompileOptions, build_lir, compile_to_lir_dump};
 
 fn lir_dump(source: &str) -> String {
     match compile_to_lir_dump(source, CompileOptions::default()) {
@@ -23,7 +19,7 @@ fn lir_dump(source: &str) -> String {
 }
 
 fn optimized_lir_dump(source: &str) -> String {
-    match compile_to_lir_dump_via_ssa(source, CompileOptions { optimize: true }) {
+    match compile_to_lir_dump(source, CompileOptions { optimize: true }) {
         Ok(dump) => dump,
         Err(err) => panic!("{err}"),
     }
@@ -36,6 +32,21 @@ fn dumps_minimal_lir() {
     assert!(dump.contains("lir fn main() -> i32"));
     assert!(dump.contains("vregs:"));
     assert!(dump.contains("return i32:0"));
+}
+
+#[test]
+fn lir_verifier_rejects_invalid_block_target() {
+    let mut program = match build_lir("int main(){ return 0; }", CompileOptions::default()) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let function = &mut program.functions[0];
+    let entry = function.entry;
+    let block = function.blocks.get_mut(entry).expect("entry block");
+    block.terminator = LirTerminator::Goto(LirBlockId::from_raw(99));
+
+    let err = verify_lir_program(&program).expect_err("invalid target must fail");
+    assert!(err.to_string().contains("target bb99 is invalid"));
 }
 
 #[test]
@@ -126,7 +137,7 @@ fn lir_cleanup_propagates_block_local_vreg_copies_and_removes_dead_copy() {
 }
 
 #[test]
-fn lir_cleanup_simplifies_i32_identity_chains() {
+fn lir_cleanup_leaves_scalar_identities_to_ssa() {
     let mut vregs = Arena::new();
     let a = vregs.push(vreg("a"));
     let b = vregs.push(vreg("b"));
@@ -168,8 +179,8 @@ fn lir_cleanup_simplifies_i32_identity_chains() {
     let Some(block) = block else {
         panic!("missing block");
     };
-    assert!(block.statements.is_empty());
-    assert_eq!(block.terminator, LirTerminator::Return(Some(copy_vreg(a))));
+    assert_eq!(block.statements.len(), 2);
+    assert_eq!(block.terminator, LirTerminator::Return(Some(copy_vreg(c))));
 }
 
 #[test]
@@ -199,175 +210,6 @@ fn lir_cleanup_removes_self_vreg_copy() {
     };
     assert!(block.statements.is_empty());
     assert_eq!(block.terminator, LirTerminator::Return(Some(copy_vreg(a))));
-}
-
-#[test]
-fn lir_cleanup_eliminates_repeated_commutative_binary() {
-    let mut vregs = Arena::new();
-    let a = vregs.push(vreg("a"));
-    let b = vregs.push(vreg("b"));
-    let c = vregs.push(vreg("c"));
-    let d = vregs.push(vreg("d"));
-    let mut blocks = Arena::new();
-    blocks.push(LirBlock {
-        source: BasicBlockId::from_raw(0),
-        statements: vec![
-            LirStatement::Assign {
-                place: LirPlace::VReg(c),
-                rvalue: LirRvalue::Binary {
-                    op: MirBinaryOp::Add,
-                    lhs: copy_vreg(a),
-                    rhs: copy_vreg(b),
-                    ty: ScalarType::I32,
-                },
-            },
-            LirStatement::Assign {
-                place: LirPlace::VReg(d),
-                rvalue: LirRvalue::Binary {
-                    op: MirBinaryOp::Add,
-                    lhs: copy_vreg(b),
-                    rhs: copy_vreg(a),
-                    ty: ScalarType::I32,
-                },
-            },
-        ],
-        terminator: LirTerminator::Return(Some(copy_vreg(d))),
-    });
-    let mut program = one_block_program(vregs, blocks);
-
-    if let Err(err) = run_lir_cleanup(&mut program) {
-        panic!("{err}");
-    }
-
-    let block = program.functions[0]
-        .blocks
-        .get(starlight_compiler::lir::LirBlockId::from_raw(0));
-    let Some(block) = block else {
-        panic!("missing block");
-    };
-    assert_eq!(block.statements.len(), 1);
-    assert_eq!(block.terminator, LirTerminator::Return(Some(copy_vreg(c))));
-}
-
-#[test]
-fn lir_cleanup_kills_global_dependent_cse_after_global_write() {
-    let mut vregs = Arena::new();
-    let first = vregs.push(vreg("first"));
-    let second = vregs.push(vreg("second"));
-    let global = SymbolId::from_raw(1);
-    let mut blocks = Arena::new();
-    blocks.push(LirBlock {
-        source: BasicBlockId::from_raw(0),
-        statements: vec![
-            LirStatement::Assign {
-                place: LirPlace::VReg(first),
-                rvalue: LirRvalue::Binary {
-                    op: MirBinaryOp::Add,
-                    lhs: copy_place(LirPlace::Global(global)),
-                    rhs: LirOperand::Const(ConstValue::I32(1)),
-                    ty: ScalarType::I32,
-                },
-            },
-            LirStatement::Assign {
-                place: LirPlace::Global(global),
-                rvalue: LirRvalue::Use(LirOperand::Const(ConstValue::I32(5))),
-            },
-            LirStatement::Assign {
-                place: LirPlace::VReg(second),
-                rvalue: LirRvalue::Binary {
-                    op: MirBinaryOp::Add,
-                    lhs: copy_place(LirPlace::Global(global)),
-                    rhs: LirOperand::Const(ConstValue::I32(1)),
-                    ty: ScalarType::I32,
-                },
-            },
-        ],
-        terminator: LirTerminator::Return(Some(copy_vreg(second))),
-    });
-    let mut program = one_block_program(vregs, blocks);
-
-    if let Err(err) = run_lir_cleanup(&mut program) {
-        panic!("{err}");
-    }
-
-    let block = program.functions[0]
-        .blocks
-        .get(starlight_compiler::lir::LirBlockId::from_raw(0));
-    let Some(block) = block else {
-        panic!("missing block");
-    };
-    assert_eq!(block.statements.len(), 2);
-    assert_eq!(
-        block.terminator,
-        LirTerminator::Return(Some(copy_vreg(second)))
-    );
-    assert!(matches!(
-        block.statements[1],
-        LirStatement::Assign {
-            place: LirPlace::VReg(vreg),
-            rvalue: LirRvalue::Binary { .. },
-        } if vreg == second
-    ));
-}
-
-#[test]
-fn lir_cleanup_keeps_vreg_cse_across_memory_store() {
-    let mut vregs = Arena::new();
-    let a = vregs.push(vreg("a"));
-    let b = vregs.push(vreg("b"));
-    let c = vregs.push(vreg("c"));
-    let d = vregs.push(vreg("d"));
-    let ptr = vregs.push(vreg_ty(
-        "ptr",
-        MirType::Pointer {
-            pointee: ScalarType::I32,
-        },
-    ));
-    let mut blocks = Arena::new();
-    blocks.push(LirBlock {
-        source: BasicBlockId::from_raw(0),
-        statements: vec![
-            LirStatement::Assign {
-                place: LirPlace::VReg(c),
-                rvalue: LirRvalue::Binary {
-                    op: MirBinaryOp::Add,
-                    lhs: copy_vreg(a),
-                    rhs: copy_vreg(b),
-                    ty: ScalarType::I32,
-                },
-            },
-            LirStatement::Store {
-                address: copy_vreg(ptr),
-                value: copy_vreg(a),
-                ty: ScalarType::I32,
-            },
-            LirStatement::Assign {
-                place: LirPlace::VReg(d),
-                rvalue: LirRvalue::Binary {
-                    op: MirBinaryOp::Add,
-                    lhs: copy_vreg(b),
-                    rhs: copy_vreg(a),
-                    ty: ScalarType::I32,
-                },
-            },
-        ],
-        terminator: LirTerminator::Return(Some(copy_vreg(d))),
-    });
-    let mut program = one_block_program(vregs, blocks);
-
-    if let Err(err) = run_lir_cleanup(&mut program) {
-        panic!("{err}");
-    }
-
-    let block = program.functions[0]
-        .blocks
-        .get(starlight_compiler::lir::LirBlockId::from_raw(0));
-    let Some(block) = block else {
-        panic!("missing block");
-    };
-    assert_eq!(block.statements.len(), 2);
-    assert!(matches!(block.statements[1], LirStatement::Store { .. }));
-    assert_eq!(block.terminator, LirTerminator::Return(Some(copy_vreg(c))));
 }
 
 #[test]
@@ -844,7 +686,7 @@ fn optimized_lir_lowers_ssa_phi_after_call_edges() {
 
 #[test]
 fn optimized_lir_lowers_loop_phi_swaps_as_parallel_copies() {
-    let program = match build_lir_via_ssa(
+    let program = match build_lir(
         r#"
         int main() {
             int a = 1;
@@ -887,113 +729,6 @@ fn optimized_lir_lowers_loop_phi_swaps_as_parallel_copies() {
 }
 
 #[test]
-fn ssa_lir_profitability_accepts_low_phi_functions() {
-    let program = match build_ssa_with_options(
-        "int main(){ int a = 1; int b = 2; return a + b; }",
-        CompileOptions { optimize: true },
-    ) {
-        Ok(program) => program,
-        Err(err) => panic!("{err}"),
-    };
-    let estimate = estimate_ssa_lir_profitability(&program.functions[0]);
-
-    assert_eq!(estimate.phi_copy_count, 0);
-    assert!(estimate.should_lower_via_ssa());
-}
-
-#[test]
-fn ssa_lir_profitability_rejects_loop_phi_copy_pressure() {
-    let program = match build_ssa_with_options(
-        r#"
-        int main() {
-            int n = getint();
-            int a = 1;
-            int b = 2;
-            int c = 3;
-            int d = 4;
-            int e = 5;
-            int i = 0;
-            while (i < n) {
-                int t = a;
-                a = b;
-                b = c;
-                c = d;
-                d = e;
-                e = t;
-                i = i + 1;
-            }
-            return a + b + c + d + e;
-        }
-        "#,
-        CompileOptions { optimize: true },
-    ) {
-        Ok(program) => program,
-        Err(err) => panic!("{err}"),
-    };
-    let estimate = estimate_ssa_lir_profitability(&program.functions[0]);
-
-    assert!(estimate.loop_phi_copy_count > 4);
-    assert!(!estimate.should_lower_via_ssa());
-}
-
-#[test]
-fn ssa_lir_profitability_accepts_clear_cost_win_after_phi_pressure() {
-    let direct = many_statement_lir(MirBinaryOp::Add, 64);
-    let ssa = empty_lir();
-    let estimate = SsaLirProfitability {
-        block_count: 3,
-        phi_count: 8,
-        phi_copy_count: 24,
-        loop_phi_copy_count: 12,
-        estimated_edge_copy_cost: 40,
-    };
-
-    assert!(estimate.should_lower_via_ssa_with_lir_cost(&direct, &ssa));
-}
-
-#[test]
-fn ssa_lir_profitability_rejects_expensive_ssa_path() {
-    let direct = empty_lir();
-    let ssa = one_statement_lir(MirBinaryOp::Add);
-    let estimate = SsaLirProfitability {
-        block_count: 3,
-        phi_count: 8,
-        phi_copy_count: 24,
-        loop_phi_copy_count: 12,
-        estimated_edge_copy_cost: 40,
-    };
-
-    assert!(!estimate.should_lower_via_ssa_with_lir_cost(&direct, &ssa));
-}
-
-#[test]
-fn ssa_lir_selection_reports_costs_and_decision() {
-    let direct = many_statement_lir(MirBinaryOp::Add, 8);
-    let ssa = empty_lir();
-    let estimate = SsaLirProfitability {
-        block_count: 2,
-        phi_count: 1,
-        phi_copy_count: 4,
-        loop_phi_copy_count: 2,
-        estimated_edge_copy_cost: 6,
-    };
-
-    let selection = estimate.select_with_lir_cost(&direct, &ssa);
-
-    assert_eq!(
-        selection.direct_cost,
-        starlight_compiler::lir::lower_ssa::estimate_lir_function_cost(&direct)
-    );
-    assert_eq!(
-        selection.ssa_cost,
-        starlight_compiler::lir::lower_ssa::estimate_lir_function_cost(&ssa)
-    );
-    assert_eq!(selection.pressure_penalty, 10);
-    assert_eq!(selection.selected, SsaLirSelectionKind::Ssa);
-    assert!(selection.uses_ssa());
-}
-
-#[test]
 fn optimized_lir_uses_ssa_for_profitable_dominated_cse() {
     let dump = match compile_to_lir_dump(
         r#"
@@ -1020,7 +755,7 @@ fn optimized_lir_uses_ssa_for_profitable_dominated_cse() {
 
 #[test]
 fn optimized_lir_keeps_distinct_ssa_versions_for_reused_source_local() {
-    let dump = match compile_to_lir_dump_via_ssa(
+    let dump = match compile_to_lir_dump(
         r#"
         int a[1024];
         int b[1024];
@@ -1172,54 +907,6 @@ fn one_block_program(vregs: Arena<VRegDecl>, blocks: Arena<LirBlock>) -> LirProg
             entry: starlight_compiler::lir::LirBlockId::from_raw(0),
         }],
     }
-}
-
-fn empty_lir() -> LirFunction {
-    let mut blocks = Arena::new();
-    blocks.push(LirBlock {
-        source: BasicBlockId::from_raw(0),
-        statements: Vec::new(),
-        terminator: LirTerminator::Return(Some(LirOperand::Const(ConstValue::I32(0)))),
-    });
-    LirFunction {
-        symbol: SymbolId::from_raw(0),
-        sig: FunctionSig {
-            ret: HirType::I32,
-            params: Vec::new(),
-        },
-        vregs: Arena::new(),
-        frame_objects: Arena::new(),
-        blocks,
-        entry: starlight_compiler::lir::LirBlockId::from_raw(0),
-    }
-}
-
-fn one_statement_lir(op: MirBinaryOp) -> LirFunction {
-    many_statement_lir(op, 1)
-}
-
-fn many_statement_lir(op: MirBinaryOp, count: usize) -> LirFunction {
-    let mut vregs = Arena::new();
-    let a = vregs.push(vreg("a"));
-    let b = vregs.push(vreg("b"));
-    let out = vregs.push(vreg("out"));
-    let mut blocks = Arena::new();
-    blocks.push(LirBlock {
-        source: BasicBlockId::from_raw(0),
-        statements: (0..count)
-            .map(|_| LirStatement::Assign {
-                place: LirPlace::VReg(out),
-                rvalue: LirRvalue::Binary {
-                    op,
-                    lhs: copy_vreg(a),
-                    rhs: copy_vreg(b),
-                    ty: ScalarType::I32,
-                },
-            })
-            .collect(),
-        terminator: LirTerminator::Return(Some(copy_vreg(out))),
-    });
-    one_block_program(vregs, blocks).functions.remove(0)
 }
 
 fn builds_lir_for_all_functional_cases_inner() {

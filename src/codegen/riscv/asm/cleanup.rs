@@ -291,27 +291,7 @@ fn is_label(trimmed: &str) -> bool {
 }
 
 fn call_clobbers_without_using(reg: &str) -> bool {
-    matches!(
-        reg,
-        "t0" | "t1"
-            | "t2"
-            | "t3"
-            | "t4"
-            | "t5"
-            | "t6"
-            | "ft0"
-            | "ft1"
-            | "ft2"
-            | "ft3"
-            | "ft4"
-            | "ft5"
-            | "ft6"
-            | "ft7"
-            | "ft8"
-            | "ft9"
-            | "ft10"
-            | "ft11"
-    )
+    numbered_reg(reg, "t", 6) || numbered_reg(reg, "ft", 11)
 }
 
 fn line_uses_register(trimmed: &str, reg: &str) -> bool {
@@ -341,19 +321,7 @@ fn line_defines_register(trimmed: &str, reg: &str) -> bool {
 fn opcode_defines_first_operand(opcode: &str) -> bool {
     !matches!(
         opcode,
-        "beq"
-            | "bne"
-            | "blt"
-            | "bge"
-            | "j"
-            | "jal"
-            | "c.beqz"
-            | "c.bnez"
-            | "c.j"
-            | "sw"
-            | "sd"
-            | "fsw"
-            | "fsd"
+        "beq" | "bne" | "blt" | "bge" | "j" | "jal" | "sw" | "sd" | "fsw" | "fsd"
     )
 }
 
@@ -364,74 +332,26 @@ fn operand_mentions_register(operand: &str, reg: &str) -> bool {
 }
 
 fn is_register_name(value: &str) -> bool {
-    matches!(
-        value,
-        "zero"
-            | "ra"
-            | "sp"
-            | "gp"
-            | "tp"
-            | "t0"
-            | "t1"
-            | "t2"
-            | "s0"
-            | "fp"
-            | "s1"
-            | "a0"
-            | "a1"
-            | "a2"
-            | "a3"
-            | "a4"
-            | "a5"
-            | "a6"
-            | "a7"
-            | "s2"
-            | "s3"
-            | "s4"
-            | "s5"
-            | "s6"
-            | "s7"
-            | "s8"
-            | "s9"
-            | "s10"
-            | "s11"
-            | "t3"
-            | "t4"
-            | "t5"
-            | "t6"
-            | "ft0"
-            | "ft1"
-            | "ft2"
-            | "ft3"
-            | "ft4"
-            | "ft5"
-            | "ft6"
-            | "ft7"
-            | "fs0"
-            | "fs1"
-            | "fa0"
-            | "fa1"
-            | "fa2"
-            | "fa3"
-            | "fa4"
-            | "fa5"
-            | "fa6"
-            | "fa7"
-            | "fs2"
-            | "fs3"
-            | "fs4"
-            | "fs5"
-            | "fs6"
-            | "fs7"
-            | "fs8"
-            | "fs9"
-            | "fs10"
-            | "fs11"
-            | "ft8"
-            | "ft9"
-            | "ft10"
-            | "ft11"
-    )
+    matches!(value, "zero" | "ra" | "sp" | "gp" | "tp" | "fp")
+        || numbered_reg(value, "t", 6)
+        || numbered_reg(value, "s", 11)
+        || numbered_reg(value, "a", 7)
+        || numbered_reg(value, "ft", 11)
+        || numbered_reg(value, "fs", 11)
+        || numbered_reg(value, "fa", 7)
+}
+
+fn numbered_reg(value: &str, prefix: &str, max: u8) -> bool {
+    let Some(number) = value.strip_prefix(prefix) else {
+        return false;
+    };
+    if number.is_empty() || number.len() > 2 || number.len() > 1 && number.starts_with('0') {
+        return false;
+    }
+    let Ok(number) = number.parse::<u8>() else {
+        return false;
+    };
+    number <= max
 }
 
 fn is_redundant_self_move(line: &str) -> bool {
@@ -542,18 +462,12 @@ impl ConditionalBranch<'_> {
             "bge" => "blt",
             "bltu" => "bgeu",
             "bgeu" => "bltu",
-            "c.beqz" => "c.bnez",
-            "c.bnez" => "c.beqz",
             _ => unreachable!("conditional branch parser returned invalid opcode"),
         };
-        if inverse.starts_with("c.") {
-            format!("\t{inverse} {}, {target}", self.operands[0])
-        } else {
-            format!(
-                "\t{inverse} {}, {}, {target}",
-                self.operands[0], self.operands[1]
-            )
-        }
+        format!(
+            "\t{inverse} {}, {}, {target}",
+            self.operands[0], self.operands[1]
+        )
     }
 }
 
@@ -575,31 +489,12 @@ fn parse_conditional_branch(line: &str) -> Option<ConditionalBranch<'_>> {
             });
         }
     }
-    for opcode in ["c.beqz", "c.bnez"] {
-        let Some(rest) = trimmed
-            .strip_prefix(opcode)
-            .and_then(|rest| rest.strip_prefix(' '))
-        else {
-            continue;
-        };
-        let parts = split_operands(rest);
-        if parts.len() == 2 {
-            return Some(ConditionalBranch {
-                opcode,
-                operands: [parts[0], ""],
-                target: parts[1],
-            });
-        }
-    }
     None
 }
 
 fn parse_unconditional_jump(line: &str) -> Option<&str> {
     let trimmed = line.trim();
-    if let Some(target) = trimmed
-        .strip_prefix("j ")
-        .or_else(|| trimmed.strip_prefix("c.j "))
-    {
+    if let Some(target) = trimmed.strip_prefix("j ") {
         return Some(target.trim());
     }
     let rest = trimmed.strip_prefix("jal ")?;

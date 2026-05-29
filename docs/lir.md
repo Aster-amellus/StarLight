@@ -8,24 +8,14 @@ and late cleanup.
 ## Pipeline Position
 
 ```text
-HIR -> MIR -> optional MIR O1 passes -> LIR candidates -> LIR cleanup -> Machine IR -> GreedyRA -> RISC-V assembly
+HIR -> MIR -> optional MIR O1 passes -> SSA -> LIR cleanup -> Machine IR -> GreedyRA -> RISC-V assembly
 ```
 
-The default `compile_to_asm` path lowers LIR into the RV64GC Machine backend.
-The old MIR-to-RISC-V emitter and the old LIR string emitter have been removed,
-so MIR and LIR remain available as dumps and optimization boundaries rather
-than direct assembly backends.
-
-Without `-O1`, `build_lir` lowers MIR directly through `src/lir/lower.rs`.
-With `-O1`, it builds two candidates:
-
-- direct MIR-to-LIR after MIR O1 passes;
-- SSA-to-LIR after the same MIR O1 passes plus scalar SSA cleanup.
-
-Both candidates run LIR cleanup. The final `LirProgram` is selected per
-function by `estimate_ssa_lir_profitability(...).should_lower_via_ssa_with_lir_cost(...)`,
-so direct LIR remains the fallback when phi copies or LIR cost make SSA-LIR
-unprofitable.
+The default `compile_to_asm` path builds scalar SSA, lowers SSA to LIR, then
+lowers LIR into the RV64GC Machine backend. The old MIR-to-RISC-V emitter, old
+LIR string emitter, and direct MIR-to-LIR lowering have been removed, so MIR,
+SSA, and LIR remain available as dumps and optimization boundaries rather than
+alternate assembly backends.
 
 ## Data Model
 
@@ -41,29 +31,15 @@ unprofitable.
 - `LirOperand`, `LirRvalue`, `LirStatement`, and `LirTerminator` mirror MIR
   control/value structure while using LIR places.
 
-Direct MIR-to-LIR `VReg`s are mutable machine-value storage candidates. SSA-LIR
-`VReg`s come from explicit SSA values and phi lowering, but LIR itself is still
-the machine-shaped IR consumed by register allocation, not the source-of-truth
-semantic IR.
+LIR `VReg`s come from explicit SSA values and phi lowering, but LIR itself is
+still the machine-shaped IR consumed by register allocation, not the
+source-of-truth semantic IR.
 
 ## Lowering Rules
 
-`src/lir/lower.rs` performs frame object discovery and local binding:
+`src/lir/lower_ssa.rs` lowers `mir::ssa::MirSsaProgram` back to LIR:
 
-- local with `object.is_some()` -> `FrameObject`;
-- address-taken local -> `FrameObject`;
-- all other scalar locals/temps -> `VReg`;
-- global objects remain `Global`;
-- pointer dereference becomes `Deref(copy place)`;
-- array indexing becomes `Index { base, index, stride, element }`.
-
-Address-taken analysis is conservative and only promotes locals when every use is
-still value-like. This matches the current RISC-V register allocator's safety
-boundary.
-
-`src/lir/lower_ssa.rs` lowers `SsaProgram` back to LIR:
-
-- non-promotable MIR locals still become frame objects;
+- SSA memory objects become frame objects when they are still referenced;
 - SSA values become vregs;
 - phi nodes become edge copies, with critical edges split as needed;
 - initial zero values are materialized at entry when SysY local initialization
@@ -77,8 +53,8 @@ source local can miscompile loops and call destinations.
 
 ## LIR Cleanup
 
-Optimized builds now run a small LIR cleanup pass after MIR-to-LIR lowering and
-after SSA-to-LIR lowering, before register allocation:
+Optimized builds now run a small LIR cleanup pass after SSA-to-LIR lowering,
+before register allocation:
 
 - block-local vreg copy propagation;
 - conservative local load-use scheduling that moves independent loads earlier
@@ -87,8 +63,7 @@ after SSA-to-LIR lowering, before register allocation:
 - removal of vreg assignments that become unused and whose rvalue has no memory
   read or other side effect.
 
-Late target cleanup now happens in the Machine/compression path plus final
-assembly cleanup:
+Late target cleanup now happens in the Machine path plus final assembly cleanup:
 
 - delete redundant `mv`/float moves;
 - combine small immediates into `addiw`;
@@ -99,7 +74,6 @@ assembly cleanup:
 `src/codegen/riscv/machine/` is now the default backend. It models machine
 blocks, virtual/physical registers, frame indexes, opcode operand constraints,
 target register sets, verifier, dumps, SlotIndex numbering and machine live
-intervals with holes. GreedyRA uses the allocation matrix, RVC compact-register
-tie-breaker and spill rewrite loop before frame finalization and Machine
-emission. RVC compression is a late Machine pass, so register allocation can
-prefer compact registers without having to emit compressed instructions itself.
+intervals with holes. GreedyRA uses the allocation matrix, copy-affinity,
+loop-depth priority and spill rewrite loop before frame finalization and
+Machine emission.

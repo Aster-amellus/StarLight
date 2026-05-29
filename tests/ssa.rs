@@ -2,11 +2,15 @@ use starlight_compiler::collection::Arena;
 use starlight_compiler::hir::{
     ConstValue, FunctionSig, GlobalInit, HirType, ParamSig, ScalarType, SymbolId, SymbolTable,
 };
+use starlight_compiler::mir::ssa::{
+    MAX_SSA_OPT_ROUNDS, MirSsaBlockId, MirSsaPassDebugOptions, MirSsaTerminator,
+    build_ssa as build_ssa_program, dump_ssa, optimize_ssa, optimize_ssa_with_debug,
+    verify_mir_ssa_program,
+};
 use starlight_compiler::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalKind, MirFunction, MirGlobal, MirProgram, MirType,
     Operand, Place, Rvalue, Statement, Terminator,
 };
-use starlight_compiler::ssa::{build_ssa as build_ssa_program, dump_ssa, optimize_ssa};
 use starlight_compiler::{CompileOptions, build_ssa, compile_to_ssa_dump_with_options};
 
 fn ssa_dump(source: &str) -> String {
@@ -38,6 +42,21 @@ fn dumps_minimal_main_ssa() {
     assert!(dump.contains("ssa module"));
     assert!(dump.contains("ssa fn main() -> i32"));
     assert!(dump.contains("return i32:0"));
+}
+
+#[test]
+fn ssa_verifier_rejects_invalid_block_target() {
+    let mut program = match build_ssa("int main(){ return 0; }") {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let function = &mut program.functions[0];
+    let entry = function.entry;
+    let block = function.blocks.get_mut(entry).expect("entry block");
+    block.terminator = MirSsaTerminator::Goto(MirSsaBlockId::from_raw(99));
+
+    let err = verify_mir_ssa_program(&program).expect_err("invalid target must fail");
+    assert!(err.to_string().contains("target bb99 is invalid"));
 }
 
 #[test]
@@ -91,6 +110,31 @@ fn optimized_ssa_eliminates_trivial_phi_and_folds_return() {
     );
     assert!(!dump.contains(" = phi "));
     assert!(dump.contains("return i32:7"));
+}
+
+#[test]
+fn ssa_pass_manager_records_stats_and_verifies_each_pass() {
+    let mut program = match build_ssa("int main(){ int x = 1; return x + 2; }") {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+
+    let stats = match optimize_ssa_with_debug(
+        &mut program,
+        MirSsaPassDebugOptions {
+            verify_each: true,
+            ..MirSsaPassDebugOptions::default()
+        },
+    ) {
+        Ok(stats) => stats,
+        Err(err) => panic!("{err}"),
+    };
+
+    assert_eq!(MAX_SSA_OPT_ROUNDS, 4);
+    assert_eq!(stats.pass_count("ssa-fixed-point"), 1);
+    assert!(stats.pass_count("ssa-sccp") >= 1);
+    assert!(stats.counter("ssa-fixed-point", "rounds") <= MAX_SSA_OPT_ROUNDS);
+    assert!(stats.counter("ssa-fixed-point", "child.ssa-inst-simplify.changed") >= 1);
 }
 
 #[test]

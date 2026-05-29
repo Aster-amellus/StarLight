@@ -9,12 +9,13 @@ source
   -> typed HIR
   -> CFG MIR
   -> optional MIR O1 passes
-  -> direct LIR and optional SSA-LIR candidates
-  -> per-function LIR selection
+  -> SSA
+  -> LIR
   -> RV64GC assembly
 ```
 
-旧的 AST 直出 RV64GC 汇编后端和 MIR-to-RISC-V 调试后端都已经删除。
+旧的 AST 直出 RV64GC 汇编后端、MIR-to-RISC-V 调试后端和 direct
+MIR-to-LIR fallback 都已经删除。
 
 ## 阅读入口
 
@@ -86,8 +87,8 @@ QEMU timing 是迭代信号，不是最终硬件分数。提交优化前看 pass
 
 - AST 后端和 `STARLIGHT_BACKEND=ast` 已删除，不要恢复。
 - 默认后端是 LIR；MIR 不再有独立汇编 emitter。
-- `-O1` 已接入 MIR O1、SSA cleanup、SSA-to-LIR 候选、LIR cleanup 和
-  后端 peephole。
+- `-O1` 已接入 MIR O1、SSA cleanup、SSA-to-LIR lowering、LIR cleanup
+  和后端 peephole；direct MIR-to-LIR selector 已删除。
 - `TailRecursionElim` 的 sibling 自递归规则只能按上述数学不变量扩展；
   不要把它泛化到非结合运算、浮点或共享 continuation block。
 - 第二轮 `InlineSmall` 只复用既有候选判定和预算；不要放宽递归拒绝规则
@@ -109,36 +110,33 @@ QEMU timing 是迭代信号，不是最终硬件分数。提交优化前看 pass
 - 新增 `MirPassContext`、`MirPassDebugOptions`、`PassStats`、
   `PreservedAnalyses` 和 `MirAnalysisManager` 骨架。
 - `MirAnalysisManager` 的 `PreservedAnalyses::Some` 现在会按 analysis
-  依赖闭包失效缓存：例如 `ScopAnalysis` 依赖 CFG、DominatorTree、
-  LoopInfo、AliasFacts 和 SCEV；如果 pass 只声明保留 SCoP 但没有保留这些
-  输入，SCoP cache 仍会被丢弃，避免后续 transform 读到旧 legality facts。
-- 新增 MIR verifier；默认编译路径不额外验证，以兼容 CFG cleanup 前的语义
-  不可达块，`--verify-each` 可在每个 pass 后验证并把错误归因到具体 pass。
+  依赖闭包失效缓存：例如 `MemorySsaLite` 依赖 CFG 和 AliasFacts；如果 pass
+  只声明保留 MemorySSA-lite 但没有保留这些输入，缓存仍会被丢弃，避免后续
+  transform 读到旧 legality facts。
+- 新增 MIR/SSA/LIR verifier；默认编译路径不额外验证，以兼容 CFG cleanup 前的
+  语义不可达块。`--verify-each` 覆盖整条 MIR -> SSA -> LIR 路径；SSA 优化阶段
+  会在每个 SSA child pass 后验证。单层调试可用 `--verify-mir-each`、
+  `--verify-ssa-each` 或 `--verify-lir`。
 - 新增 debug flags：`--dump-before`、`--dump-after`、`--print-pass-stats`、
-  `--time-passes`。
-- `MirAnalysisManager` 构建 `DominatorTree`、`LoopInfo`、`ScevAnalysis`、
-  `MemorySsaLite` 和 `ScopAnalysis` 时会优先复用已缓存的依赖分析，而不是在
-  每个高阶分析内部重新构造 CFG/AA/SCEV。这不改变优化结果，但能避免
+  `--time-passes`；其中 pass stats 会同时打印 MIR 与 SSA pass 统计。
+- `MirAnalysisManager` 构建 `DominatorTree`、`LoopInfo`、`ScevAnalysis` 和
+  `MemorySsaLite` 时会优先复用已缓存的依赖分析，而不是在每个高阶分析内部
+  重新构造 CFG/AA/SCEV。这不改变优化结果，但能避免
   consumer pass 逐步迁移到 context 后仍重复扫描函数。
-- 这些改动不实现 SCEV、MemorySSA、多面体或 AI autotuning，只提供后续实现
-  所需的验证、统计和失效规则入口。
+- SSA 层已抽出 `SsaCfg` 和 `SsaDominatorTree`，供 SSA cleanup、verifier 和
+  dominated CSE 共享；完整 SSA analysis manager 仍是后续项。
+- 这些改动不实现完整 SCEV 或 MemorySSA，只提供后续实现所需的验证、统计和
+  失效规则入口。
 
-### P0.5 已完成：UseDef And RangeFacts Substrate
+### P0.5 已完成：RangeFacts Substrate
 
 - `MirAnalysisManager` 已从 epoch 骨架升级为 function-level analysis cache，
-  目前缓存 `Cfg`、`DominatorTree`、`LoopInfo`、`AliasFacts`、`UseDef` 和
-  `RangeFacts`。
-- 新增 `UseDef`，记录 MIR local 的 def/use/write location。它只处理 scalar
-  local 层事实，不替代 alias/memory analysis。
+  目前缓存 `Cfg`、`DominatorTree`、`LoopInfo`、`AliasFacts` 和 `RangeFacts`。
 - 新增 `RangeFacts`，实现 i32 signed interval lattice、基础 arithmetic
   transfer、保守 overflow fallback 和 `SwitchBool` comparison edge refinement。
-- `RangeFacts` 现在能把区间上必真/必假的 i32 comparison 收敛成 exact
-  boolean fact；`SccpLite` 在常量传播不能证明分支时，会用这些 range fact
-  把确定的 `SwitchBool` 改成 `goto`，并通过 `range_branches_folded` stats
-  记录命中。
-- `bit-pack-simplify` 和 `rem-eq-zero-to-bitand` 已迁移到新 nonnegative 查询
-  路径；`rem-eq-zero-to-bitand` 仍保留原有跨函数参数/返回非负推导，避免丢掉
-  已覆盖的 crypto/radix 类 case。
+- `RangeFacts` 能把区间上必真/必假的 i32 comparison 收敛成 exact boolean
+  fact；当前由 scalar canonicalization 消费这些事实，避免在多个 pass 中重复
+  写分支折叠和非负性规则。
 - 这些改动仍不实现完整 SCEV、MemorySSA 或数组 noalias range proof；下一步
   才能把 SCEV candidate gate 和 memory cleanup 接到统一事实上。
 
@@ -252,15 +250,9 @@ reduction，但不破坏当前保守边界。
   `fft1` score `47.62 -> 60.25`，`fft2` score `65.61 -> 75.28`；
   GCC `-O3` 下 `fft1` score `42.14 -> 53.64`，`fft2` score
   `61.20 -> 66.31`。`fft0` 也保持 PASS 且未出现非误差范围回退。
-- 已新增 `LoopInvariantCallHoist`：这是 late loop pass，放在
-  loop-address/reduction/unroll 之后，避免破坏这些 pass 对 unique preheader
-  的假设。它只处理 header-tested loop 中支配 latch 的用户纯函数 call，并通过
-  复制安全 header guard 到 preheader 来保持 zero-trip 语义。当前目标形态是
-  `fft1/fft2` 最终归一化 loop 的 `power(d, mod-2)`：call 参数在 loop 内不变，
-  destination 只在 loop body 使用，原 body call 可被一次性 guarded precompute
-  取代。后续实测必须单独比较 `fft1/fft2` 的 O2/O3 分数和生成汇编中的
-  `call power` 位置，若其它样例回退则先看该 pass 是否错误 hoist 了非 must-run
-  call。
+- 早期 guarded call hoist 实验已从稳定流水线移除。若要重新做 loop 内纯函数
+  外提，必须先统一 must-execute 证明、alias 边界和 zero-trip 语义，不能只靠
+  样例形态恢复。
 - 为 h-9 sibling recursion 增加热点脚本统计：记录 `fib` 内 self call 数、
   `.tail.acc` 是否存在、递归体跳转数和最终汇编 `call fib` 数。
 - 若要进一步把 `f(a)+f(b)` 的左支也去 call，必须改成显式 worklist/stack
@@ -305,8 +297,8 @@ BENCH_CASES="h-1-01 h-1-02 h-1-03 h-9-01 h-9-02 h-9-03" \
 
 - 已完成 Machine 后端默认切换：`src/codegen/riscv/machine/` 现在有
   MachineFunction/MachineBlock/MachineInst、RV64GC opcode/operand constraint、
-  target register sets、verifier、dump、frame finalization、RVC compression 和
-  Machine emitter；旧 LIR string emitter 与旧 LIR linear-scan allocator 已删除。
+  target register sets、verifier、dump、frame finalization 和 Machine emitter；
+  旧 LIR string emitter 与旧 LIR linear-scan allocator 已删除。
 - 已完成 Machine liveness：SlotIndex 使用 instruction early/late
   slots，live intervals 保留 hole，记录 use/def slots、fixed physreg
   use/def 和跨 call 状态。`crosses_call` 现在由 CFG live-out 和 block 内反向
@@ -314,8 +306,8 @@ BENCH_CASES="h-1-01 h-1-02 h-1-03 h-9-01 h-9-02 h-9-03" \
   segment 顺序或 call implicit clobber metadata。
 - 已完成 Machine allocation matrix 与 GreedyRA：matrix 能检查
   vreg/physreg/fixed-reg 干扰并支持 assign/unassign；allocator 能按 priority
-  分配、用 C/RVC compact GPR 做次级选择，具备 eviction/cascade 入口，并把
-  不可分配 interval 记录为 split/spill plan。
+  分配，具备 eviction/cascade 入口，并把不可分配 interval 记录为
+  split/spill plan。
 - 已补强 call-crossing 不变量：即使某个 call 的 implicit clobber 列表未来
   漏填，allocation matrix 也会拒绝把 `crosses_call` 的 interval 分到
   caller-saved register；跨 call 的值只能进入 callee-saved register、被 split，
@@ -403,10 +395,7 @@ BENCH_CASES="h-1-01 h-1-02 h-1-03 h-9-01 h-9-02 h-9-03" \
   `splits>0`，所以这一版只作为 correctness-guarded 基础设施提交，不声明
   性能分数收益；后续扩大到 loop boundary 或跨 block split 后再做分数 A/B。
 - 后续不再恢复旧 linear scan。默认后端顺序是：
-  `LIR -> Machine lowering -> GreedyRA -> frame finalization -> Machine emission/compression`。
-- C/RVC 进入新 allocator 的方式是 target cost hook：compact GPR 只作为
-  次级 tie-breaker，不能压过 spill cost。实际 `c.*` 发射或 assembler
-  compression 统计放在 RA 后 compression/emit 阶段。
+  `LIR -> Machine lowering -> GreedyRA -> frame finalization -> Machine emission`。
 
 验收：`mm/matmul/transpose/gameoflife` 的 frame reference 不上升，热点 vreg
 更少落到 stack；functional/h_functional 仍为 0 fail。
@@ -480,22 +469,12 @@ BENCH_CASES="h-1-01 h-1-02 h-1-03 h-9-01 h-9-02 h-9-03" \
 验收：`h-2-01/02/03` 的 `mv`、frame reference 和 runtime helper call 下降；
 浮点 oracle 行为仍按 `BENCH_OUTPUT_ORACLE` 可解释。
 
-### P3.8 Integer Reduction Expansion
+### P3.8 Retired Code-Growth Loop Experiments
 
-目标：缩短整数 reduction 的 RAW 长链，让 BOOM 双发射能看到两个独立
-accumulator。
-
-- 已完成第一步：`ReductionExpand` 只处理 `i32` 加法 reduction，要求唯一
-  preheader、header 条件退出、body 同时是 latch、header 条件依赖 step=1 IV、
-  无 call、无 memory write，且 header 条件不依赖其他 loop-defined 状态。
-  accumulator 除 reduction update 外不在循环内读取或重新定义。
-- 数学依据：`i32` 加法按模 `2^32` 结合，因此把相邻迭代分给两个 accumulator
-  并在 exit merge 做 `acc0 + acc1` 等价于原始顺序的整数和。
-- 明确不处理 `f32` reduction、混合加减、`% mod` 链或 accumulator 参与地址
-  计算的循环。浮点点积需要单独的 FP emit 或 fast-math 策略。
-
-验收：`cargo test --test mir_passes reduction_expand` 通过；`--emit-lir -O1`
-在纯整数 reduction 或 `matmul*` 汇总循环里能看到 `.red` accumulator。
+早期尝试过把小型整数循环拆成多条独立链来缩短 RAW 依赖，但这类变换会放大
+CFG、live range 和后端调度压力。当前稳定流水线不再保留这类代码增长 pass；
+后续如果恢复，验收必须同时包含 MIR legality、汇编变化、functional gate 和
+BOOM 目标上的专项 A/B，而不是只看局部指令条数。
 
 ### P4 Loop And Address Strength Reduction
 
@@ -559,28 +538,10 @@ accumulator。
   `induction * const` temp 改成 `mul.rec` 递推。该 pass 主要删除
   `sort_search` 初始化循环中的 `i * 303`，但单独看该点收益很小，因为主耗时
   是 bubble sort 内层循环。
-- 已完成一个保守 loop constant materialization：`LoopConstMaterialize` 只把
-  同一 natural loop 中静态出现至少两次的非零 i32 比较常量放到 preheader，
-  不处理 `mul/div/rem` 常量，避免挡住 power-of-two 和 immediate 优化。当前
-  主要覆盖 `sort_search` 中 bubble sort 外层和内层共享的 `9999` bound；
-  对父提交同环境 benchmark，`sort_search` 的 Starlight 时间从约 `0.410s`
-  降到约 `0.295s`，`gameoflife-oscillator/p61` 和 `matmul2/3` 也有小幅收益。
-- 已完成第二步：`LoopUnroll` 同时识别 bottom-tested `do-while` 和
-  header-tested `while`，但通用展开现在只允许不触碰内存的纯 scalar loop。
-  `01_mm*` 的回退说明 memory loop 不能只按 body statement 数展开：
-  当前版本相对 origin/main 虽减少部分 `slli/add`，但静态 `lw/sw` 和
-  spill 明显增加，BOOM 的 LSU 单发会把这些额外访存直接变成瓶颈。
-  现在 `LoopUnroll` 已接入 pass stats：`candidates`、`unrolled`、
-  `rejected_no_preheader`、`rejected_no_induction`、`rejected_shape`、
-  `rejected_size`、`rejected_memory`、`rejected_call` 和 `rejected_rewrite`。
-  这些 counter 不改变优化行为，只用于 benchmark 时区分“没有合法 loop”、
-  “因为 memory cost 被拒绝”和“改写失败”。RISC-V1/2 全量汇编相对提交
-  `b84ae6a` 为 `changed_count=0`，因此本项不做分数 A/B。
-- 已完成第三步：`run_o1_passes` 在 `ReductionExpand`/`LoopUnroll` 后增加
-  一轮 scalar cleanup：`SimplifyCfg`、`InstSimplify`、`CopyProp`、
-  `CseLocal` 和 `DeadTempElim`。loop 复制后必须先清掉局部 copy 和死 temp，
-  再进入 SSA/LIR 和寄存器分配；memory/loop-address pass 不在这里二次运行，
-  避免基于变换后 CFG 重复外提或改写内存地址。
+- loop 常量提升、通用展开和复制后 cleanup 的实验已从默认 O1 pipeline 移除。
+  当前只保留不会显著扩大 CFG 的 loop simplification、address strength
+  reduction 和 scalar strength reduction。新的 loop 复制类 pass 必须先证明
+  register pressure、memory traffic 和 cleanup 成本，不再作为默认流水线的一部分。
 - 已完成第四步：`MaterializeRepeatedLoads` 仍在 loop 变换后 materialize
   重复且稳定的 scalar load。它先覆盖同一 basic block，现在也覆盖
   唯一前驱/唯一后继的 `goto` straight-line chain；跨块版本继续使用
@@ -641,8 +602,10 @@ frame reference 下降，且 score 不因额外 phi/copy 明显倒退。
   候选数少时保留 single-use 递推以覆盖矩阵内层指针滚动；候选数多时要求
   同一规范化地址至少出现两次。对于会经外层循环重新进入 inner preheader 的
   nested loop，single-use 候选进一步要求递推步长大于 1 且 target 不含
-  `Deref`，避免为 stride-1 行扫描或 pointer-param array 创建过多
-  `idx.ptr`。
+  `Deref`，避免为单个 stride-1 行扫描或 pointer-param array 创建过多
+  `idx.ptr`。已额外放开 2 到 4 个 stride-1 co-walking direct array
+  candidate 的情况，覆盖矩阵行内 `A[row][j]`、`B[row][j]`、`C[row][j]`
+  同步推进的地址模式。
   后续还要确保最终 RV64GC 尽量是 `addi ptr, ptr, imm12`。
 
 ### P4.5 LIR And Machine Local Load-Use Scheduling
@@ -664,87 +627,6 @@ latency。
 验收：`cargo test --test lir lir_cleanup_` 和
 `cargo test codegen::riscv::machine::schedule --lib` 通过；memory-heavy case
 汇编中独立 load 更靠前，functional/h_functional 保持 0 fail。
-
-### P4.6 已开始：Polyhedral SCoP Substrate
-
-目标：先让多面体优化有 MIR 级承载 IR 和保守 detector，再考虑 loop
-interchange、tiling 或 fusion。
-
-- 新增 `src/mir/affine.rs`：定义 `AffineVar`、`AffineExpr`、
-  `AffineConstraint`、`IntegerSet` 和 `AffineMap`。表达式会规范化同类项，
-  作为后续 dependence test / schedule transform 的共同表示。
-- 新增 `src/mir/scop.rs`：定义只读 `ScopAnalysis`、`Scop`、`ScopLoop`、
-  `ScopStmt` 和 `AffineAccess`。当前 detector 接受单层 positive unit-step
-  counted loop，也能识别一个内层 natural loop 完全包含于外层的两层 perfect-ish
-  nest；要求唯一 goto preheader、SCEV addrec、header comparison 可转成
-  integer-set domain，并且 loop body 没有 call、unknown store 或 pointer-param
-  array access。
-- `MirAnalysisManager` 现在缓存 `ScopAnalysis`，但 O1 pipeline 还没有任何
-  pass 消费它或改写 MIR。这样可以先验证 detector 边界，不把 legality 和
-  profitability 混在一个 aggressive transform 里。
-- SCoP 现在记录 affine memory event 之间的保守依赖。第一版 dependence proof
-  只精确处理同一 base 的一维 `i + c` 访问，分类 flow/anti/output，记录
-  loop-independent 或 positive forward distance，并在常量 trip count 短于
-  distance 时证明 no-overlap。非 unit、symbolic、多维或其他无法证明的冲突
-  都记录为 `Unknown`，让后续 transform 能显式拒绝。
-- 两层 nested SCoP 的 map inputs 会变成 `[Dim(0), Dim(1)]`，例如
-  `a[i*4+j]` 记录为 `4*Dim(0)+Dim(1)`。第一版二维 dependence proof 只支持
-  row-major 形态 `C*Dim(0)+Dim(1)+c`，且要求内层常量 domain 是 `[0,C)`；
-  它能记录 `[0,1]`、`[1,0]` 这类 vector distance。其他多维冲突仍是
-  `Unknown`。
-- SCoP 已有 loop-interchange legality 查询接口，但仍不改写 MIR。接口要求
-  交换的 loop depth 相邻；对每条 dependence 先交换 distance vector 的对应
-  维度，再检查结果是否 lexicographically non-negative。`Unknown`、
-  不足维度或交换后首个非零分量为负的 dependence 都会拒绝 transform。
-- SCoP 还提供只读 interchange locality 查询：在 legality 通过后统计每个
-  affine access 的内层 loop stride 是否因交换变小或变大。例如
-  `a[j*4+i]` 在 `for i` / `for j` 下当前内层 stride 是 `4`，交换后内层
-  变成原来的 `i`，stride 变成 `1`，会被记为 improved；`a[i*4+j]` 则会被
-  记为 worsened。这个查询只为后续 BOOM locality/register-pressure 成本模型
-  提供输入，不会单独触发 rewrite。`profitable_interchange_candidates()`
-  会把 legality 通过且 improved access 多于 worsened access 的相邻 loop pair
-  收敛成候选列表，供未来 transform pass 消费。
-- 新增 `ScopSchedule` / `ScopInterchangePlan` 只读计划对象。当前 schedule
-  只记录 loop permutation：`order[scheduled_depth] = original_depth`；一个
-  两层 interchange plan 会把 identity `[0,1]` 变成 `[1,0]`。这让后续 MIR
-  rewrite、tiling trace 或 autotuning database 可以引用同一个 schedule 表示。
-- `ScopInterchangePlan::trace()` 会生成稳定的 `ScopScheduleTrace`，例如
-  `loops=2;ops=[interchange(0,1)];order=[1,0]`。这不是 autotuner，只是把
-  schedule op 和最终 permutation 用可比较的字符串固定下来，后续才能把
-  benchmark 结果、回滚原因或 learned cost feature 关联到同一个 transform。
-- `ScopInterchangePlan::feature_vector(scop)` 会生成稳定的
-  `ScopInterchangeFeatureVector`，包含 loop/statement/access/dependence
-  计数、dependence kind/distance 分布，以及 interchange locality 的
-  improved/worsened/unchanged 计数。`Scop::profitable_interchange_feature_vectors()`
-  只对已通过 legality 和 locality gate 的候选生成 feature；它仍不决定是否
-  rewrite MIR。
-- 新增 `ScopScheduleTuningRecord`，把 trace key、target fingerprint 和
-  outcome 放到同一个只读记录里。Outcome 目前只区分 correct runtime 数据、
-  incorrect，以及 rejected reason；记录可以编码成稳定的
-  `scop-tuning-v1` tab-separated 文本行，字段内部只转义 tab/newline/percent。
-  `ScopScheduleTuningDatabase` 则把多条 record 组成可读写文本集合，并能为
-  同一 `target + trace` 按 `(median_ns, p95_ns, compile_ms)` 选择最佳
-  successful record。这只是后续 autotuning database 的 durable substrate，
-  不包含 runner 或自动搜索策略。
-- `ScopInterchangePlan::select_with_tuning(scop, database, target)` 是第一版
-  tuning-aware selector。它先要求候选仍满足 locality profitability；再优先
-  接受数据库中同一 `target + trace` 的最佳 successful measurement；如果没有
-  successful record 但有 incorrect/rejected 记录，则拒绝；完全没有记录时才
-  返回 heuristic accept。这个 selector 仍不触发 MIR rewrite。
-- `Scop::select_interchange_plans_with_tuning(...)` 会给每个 profitable
-  interchange plan 生成选择结果；`best_interchange_plan_with_tuning(...)`
-  进一步过滤 reject，并在 measured plan 之间按 runtime tuple 选择，在
-  heuristic plan 之间按 locality benefit 选择。它是给后续 transform pass
-  使用的只读入口。
-- 数学边界：当前 domain 形如 `{ i | start <= i < bound }` 或
-  `{ i | start <= i <= bound }`，array access map 形如 `A[f(i, symbols)]`。
-  因为还没有 congruence constraint，所以先拒绝非 unit step；因为还没有
-  pointer noalias 证明，所以先拒绝 `DerefLocal` base。
-
-验收：`cargo test --lib mir::scop`、`cargo test --lib mir::` 和 functional
-通过；后续新增 polyhedral transform 前必须先给 dependence legality 增加覆盖，
-再让 transform 消费 `ScopAnalysis`。RISC-V1/2 跑分留给真正改写 MIR/LIR/后端
-输出的 pass。
 
 ### P5 Branch And Compare Lowering
 
@@ -787,7 +669,7 @@ BENCH_CASES="if-combine1 if-combine2 if-combine3" \
 
 目标：提升 `crypto-1/2/3`，但不引入有符号溢出或 `%` 语义错误。
 
-- 已完成保守的第一步：`InstSimplify` 在单 block 内跟踪 i32 线性表达式，
+- 已完成保守的第一步：`ScalarCanonicalization` 在单 block 内跟踪 i32 线性表达式，
   只把完全抵消成常量的 `add/sub/neg` temp 链改写为常量；任一源 local
   被重定义时会丢弃依赖它的线性事实，避免把不同版本的变量错误相消。
 - 已完成 late `InlineConstReturn`：当前序 cleanup 把 helper 简化成
@@ -802,21 +684,10 @@ BENCH_CASES="if-combine1 if-combine2 if-combine3" \
   符号和两处 `call _or` 消失。
 - 先内联小型纯 bit helper：`_and`、`_xor`、`_or`、`_not`、小 `rotl*`
   包装函数。必须保持预算，禁止递归和大数组函数误内联。
-- 已完成 `BitLoopCallSimplify`：当结构化 bit-and 模拟循环的一侧实参是
-  正的低位连续 mask `2^k - 1` 时，把 call 改为
-  `(x & mask) & -(x > 0)`。这专门覆盖 performance `crc*` 中
-  `_and(crc, 255)` 的 32 轮 helper call；保留 `x > 0` guard 是为了维护
-  SysY 有符号 `%`/`/` 对负数的原始结果，不能放宽成通用 `_and(a,b)`。
-- 已扩展同一个 pass 处理结构化 xor 模拟循环：只有一侧实参被
-  `RangeFacts` 证明非负时才改写。对于 `crc*`，第一轮先把
-  `_and(crc,255)` 变成非负 mask 值，`SimplifyCfg` 合并直线块后第二轮再把
-  `_xor(masked, p[i])` 变成纯标量 bitwise 表达式；另一侧未知符号值仍保留
-  signed `%`/`/` 语义的负数路径。
-- performance `crc1/2/3` 专项验证：相对只做 low-mask and 的上一轮，
-  GCC `-O3` baseline 下 StarLight 本地分数约 `49/49/50 -> 66/69/68`；
-  相对原始 performance baseline 约 `39/39/40 -> 66/69/68`。三组 CRC
-  汇编一致从 `128` 条静态指令降到 `111`，`jal 5 -> 4`、`sraiw 14 -> 8`、
-  `andi 10 -> 6`。同一专项里的 `crypto-1/2/3` 汇编未变化，时间差视为测量波动。
+- 结构化 bit-helper 特化已从稳定流水线移除。当前只保留通用 scalar
+  canonicalization、inline 和 backend strength reduction；任何新的 bit idiom
+  都必须证明 SysY signed `%`、`/` 和 overflow 语义，不再按 helper 名或样例
+  形态进入默认 O1。
 - rotate idiom 只能在语义已证明时启用。`x * 2^k + x % 2^k` 不是无条件
   32-bit rotate-left，因为 SysY 整数是有符号语义，`%` 和溢出都需要证明。
 - 在 MIR/SSA 中补 non-negative 或 bit-width facts 后，再考虑把 rotate
@@ -832,60 +703,33 @@ BENCH_CASES="crypto-1 crypto-2 crypto-3" \
 
 验收：`call`、`div/rem`、`mv` 指令数下降；输出仍与 oracle 一致。
 
-### P7 Swap Pattern For Sort/Search
+### P7 Sort/Search Memory Cleanup
 
-目标：降低 `sort_search*` 中固定 swap 片段的冗余 load/store/move。
+目标：降低 `sort_search*` 中固定访问片段的冗余 load/store/move。
 
-- 已完成 `SwapCompareReuse`：该 pass 放在 loop transform 后的 scalar cleanup
-  中，先让 `LoopAddressStrengthReduce` / copy cleanup 把 bubble-sort 内层
-  规整成 `*ptr` 和 `*ptr[1]`，再识别
-  `cond = *ptr > *ptr[1]; if (cond) swap(*ptr, *ptr[1])`。它只接受唯一前驱
-  branch target、向前 CFG edge、同类型 memory place，以及 compare/swap 之间
-  的纯 scalar copy；不跨 join、backedge、call 或其他 memory operation。
-- 数学依据：原程序在 compare 时已经按顺序读取 `x = A[j]`、`y = A[j+1]`。
-  在唯一 taken edge 到 swap block 且中间无 memory side effect 时，swap block
-  重新读取的两个值仍分别等于 `x`、`y`。因此
-  `tmp=A[j]; A[j]=A[j+1]; A[j+1]=tmp` 可改成
-  `A[j]=y; A[j+1]=x`。即使两个 place 相同，该等价仍退化成 no-op；当前实现
-  仍拒绝完全相同的 place，避免为无收益形态创建 temp。
-- RISC-V1 全量编译扫描中只有 `sort_search` 触发，`rewritten_swaps=1`。
-  生成汇编的 bubble-sort inner loop 从
-  `lw,lw,branch,lw,lw,sw,sw` 变成 `lw,lw,branch,sw,sw`，StarLight
-  `sort_search` 汇编 `lw` 数 `6 -> 4`、行数 `159 -> 157`。
-  本地双 baseline 测评参数为
-  `RUNS=5 BENCH_ITERATIONS=3 BENCH_WARMUP_RUNS=1 BENCH_TIME_MODE=median`：
-  GCC `-O2` score `63.80 -> 64.87`，GCC `-O3` score `63.90 -> 64.78`。
-- 只识别同一数组、两个下标、临时变量完整支配的三赋值 swap：
-  `tmp = a[i]; a[i] = a[j]; a[j] = tmp`。
-- 数学依据：在 exact-alias 证明 `i`、`j` 对同一 base 的两个访问且中间无
-  其他写时，该序列等价于交换两个内存单元。若 `i == j`，序列等价于 no-op，
-  但只有在比较已证明时才能删除。
-- 优先在 MIR exact place 层做识别；不要在 RISC-V 文本层按 load/store 字符串猜。
+- 当前稳定路径依赖通用 alias facts、load/store forwarding、dead-store
+  elimination、repeated-load materialization 和 address strength reduction。
+- 不再保留专门的 compare-then-swap recognizer。若后续恢复，应在 MIR exact
+  place 层证明两个访问、taken edge 和中间 memory side effect，而不是在
+  RISC-V 文本层按 load/store 字符串猜。
 
 验收：`sort_search*` 指令数下降；动态下标 alias 证明不足时必须保守跳过。
 
-### P8 SSA/LIR Selector And Diagnostics
+### P8 SSA/LIR Route Cleanup
 
-目标：让 SSA-LIR 的收益和风险可观测。
+目标：删除 direct MIR-to-LIR fallback，避免 direct LIR 和 SSA-LIR 两套路线上
+重复维护 lowering、cleanup 和诊断。
 
-- 输出或记录每个函数的直接 LIR cost、SSA-LIR cost、phi copy count、
-  loop phi copy count 和最终选择。已完成第一步：
-  `STARLIGHT_SSA_LIR_STATS=1` 会输出 `ssa-lir-select` 行，包含
-  `mode`、`selected`、`auto_selected`、`direct_cost`、`ssa_cost`、
-  `pressure_penalty`、`blocks`、`phis`、`phi_copies`、`loop_phi_copies`
-  和 `edge_copy_cost`。
-- 已有临时二分开关：`STARLIGHT_DISABLE_SSA_LIR=1` 可跳过 SSA-LIR 候选，
-  `STARLIGHT_FORCE_SSA_LIR=1` 可强制使用 SSA-LIR 候选，
-  `STARLIGHT_MIR_MAX_PASSES=N` 可截断 MIR O1 pipeline。它们只用于定位
-  correctness/perf 回归，不应作为比赛默认策略；disable 和 force 同时设置时
-  disable 优先。
-- 已对 selector 增加小测试：高 phi pressure 的循环应回退 direct LIR；
-  简单 scalar-heavy 函数应选择 SSA-LIR；selection report 必须能复现 cost
-  和最终 decision。
+- `build_lir` 始终构造 SSA 并通过 `src/lir/lower_ssa.rs` 降到 LIR。
+- 旧 selector、direct/SSA LIR cost 对比、`ssa-lir-select` 输出以及
+  `STARLIGHT_DISABLE_SSA_LIR` / `STARLIGHT_FORCE_SSA_LIR` /
+  `STARLIGHT_SSA_LIR_STATS` 已删除。
+- `STARLIGHT_MIR_MAX_PASSES=N` 仍可截断 MIR O1 pipeline，用于 correctness
+  或性能二分。
 - 继续保持 source-local coalescing 禁止规则，除非有更强的 SSA 等价证明。
 
-验收：调试信息能解释每个低分 case 为什么走或不走 SSA-LIR；`fft*` 和
-loop-heavy case 不出现 correctness 回归。
+验收：默认 `-S`、`--emit-lir` 和 Docker functional 都只走 SSA-to-LIR；
+`fft*` 和 loop-heavy case 不出现 correctness 回归。
 
 ### P9 Floating-Point Oracle Notes
 

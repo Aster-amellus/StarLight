@@ -1,48 +1,68 @@
 use crate::error::CompileError;
+use crate::hir::ConstValue;
+use crate::mir::core::expr::{fold_binary_const, fold_unary_const, operand_const};
+use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
+use crate::mir::passes::framework::{ChangeSet, PassInfo};
 use crate::mir::{
-    BasicBlock, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram, MirUnaryOp, Operand,
-    Place, Rvalue, Statement, Terminator,
+    BasicBlock, LocalId, LocalKind, MirFunction, MirProgram, Operand, Place, Rvalue, Statement,
+    Terminator,
 };
 
 pub struct ConstFold;
 
 impl MirPass for ConstFold {
-    fn name(&self) -> &'static str {
-        "const-fold"
+    fn info(&self) -> PassInfo {
+        PassInfo::new("constant-folding")
     }
 
-    fn run(&mut self, program: &mut MirProgram) -> Result<(), CompileError> {
+    fn run_with_context(
+        &mut self,
+        program: &mut MirProgram,
+        ctx: &mut MirPassContext,
+    ) -> Result<PreservedAnalyses, CompileError> {
+        let mut changed_functions = 0usize;
         for function in &mut program.functions {
-            fold_function(function);
+            if fold_function(function) {
+                changed_functions += 1;
+            }
         }
-        Ok(())
+        ctx.stats
+            .inc(self.info().name, "changed_functions", changed_functions);
+        Ok(ChangeSet::memory().preserved_if(changed_functions != 0))
     }
 }
 
-fn fold_function(function: &mut MirFunction) {
+fn fold_function(function: &mut MirFunction) -> bool {
     let local_kinds = function
         .locals
         .iter()
         .map(|(_, local)| local.kind)
         .collect::<Vec<_>>();
+    let mut changed = false;
     for (_, block) in function.blocks.iter_mut() {
-        fold_block(block, &local_kinds);
+        changed |= fold_block(block, &local_kinds);
     }
+    changed
 }
 
-fn fold_block(block: &mut BasicBlock, local_kinds: &[LocalKind]) {
+fn fold_block(block: &mut BasicBlock, local_kinds: &[LocalKind]) -> bool {
     let mut consts = vec![None; local_kinds.len()];
+    let mut changed = false;
     for statement in &mut block.statements {
+        let before = statement.clone();
         fold_statement(statement, local_kinds, &mut consts);
+        changed |= *statement != before;
     }
+    let before = block.terminator.clone();
     fold_terminator(&mut block.terminator, local_kinds, &mut consts);
+    changed || block.terminator != before
 }
 
 fn fold_statement(
     statement: &mut Statement,
     local_kinds: &[LocalKind],
-    consts: &mut [Option<crate::hir::ConstValue>],
+    consts: &mut [Option<ConstValue>],
 ) {
     match statement {
         Statement::Assign { place, rvalue } => {
@@ -68,7 +88,7 @@ fn fold_statement(
 fn fold_terminator(
     terminator: &mut Terminator,
     _local_kinds: &[LocalKind],
-    consts: &mut [Option<crate::hir::ConstValue>],
+    consts: &mut [Option<ConstValue>],
 ) {
     match terminator {
         Terminator::Goto(_) | Terminator::Unreachable => {}
@@ -96,7 +116,7 @@ fn update_assigned_place(
     place: &Place,
     rvalue: &Rvalue,
     local_kinds: &[LocalKind],
-    consts: &mut [Option<crate::hir::ConstValue>],
+    consts: &mut [Option<ConstValue>],
 ) {
     match place {
         Place::Local(local) if is_temp(local_kinds, *local) => {
@@ -107,7 +127,7 @@ fn update_assigned_place(
     }
 }
 
-fn rewrite_rvalue_operands(rvalue: &mut Rvalue, consts: &[Option<crate::hir::ConstValue>]) {
+fn rewrite_rvalue_operands(rvalue: &mut Rvalue, consts: &[Option<ConstValue>]) {
     match rvalue {
         Rvalue::Use(operand) => rewrite_operand(operand, consts),
         Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => rewrite_operand(arg, consts),
@@ -119,7 +139,7 @@ fn rewrite_rvalue_operands(rvalue: &mut Rvalue, consts: &[Option<crate::hir::Con
     }
 }
 
-fn rewrite_operand(operand: &mut Operand, consts: &[Option<crate::hir::ConstValue>]) {
+fn rewrite_operand(operand: &mut Operand, consts: &[Option<ConstValue>]) {
     match operand {
         Operand::Const(_) => {}
         Operand::Copy(place) | Operand::Move(place) => {
@@ -134,7 +154,7 @@ fn rewrite_operand(operand: &mut Operand, consts: &[Option<crate::hir::ConstValu
     }
 }
 
-fn rewrite_place_operands(place: &mut Place, consts: &[Option<crate::hir::ConstValue>]) {
+fn rewrite_place_operands(place: &mut Place, consts: &[Option<ConstValue>]) {
     match place {
         Place::Local(_) | Place::Global(_) | Place::Deref(_) => {}
         Place::Index { base, index, .. } => {
@@ -144,19 +164,19 @@ fn rewrite_place_operands(place: &mut Place, consts: &[Option<crate::hir::ConstV
     }
 }
 
-fn fold_rvalue(rvalue: &Rvalue) -> Option<crate::hir::ConstValue> {
+fn fold_rvalue(rvalue: &Rvalue) -> Option<ConstValue> {
     match rvalue {
         Rvalue::Use(operand) => operand_const(operand),
-        Rvalue::Unary { op, arg, ty } => fold_unary(*op, operand_const(arg)?, *ty),
+        Rvalue::Unary { op, arg, ty } => fold_unary_const(*op, operand_const(arg)?, *ty),
         Rvalue::Binary { op, lhs, rhs, ty } => {
-            fold_binary(*op, operand_const(lhs)?, operand_const(rhs)?, *ty)
+            fold_binary_const(*op, operand_const(lhs)?, operand_const(rhs)?, *ty)
         }
         Rvalue::Cast { arg, to, .. } => Some(operand_const(arg)?.cast_to(*to)),
         Rvalue::AddressOf(_) | Rvalue::Load(_) => None,
     }
 }
 
-fn rvalue_const(rvalue: &Rvalue) -> Option<crate::hir::ConstValue> {
+fn rvalue_const(rvalue: &Rvalue) -> Option<ConstValue> {
     match rvalue {
         Rvalue::Use(operand) => operand_const(operand),
         Rvalue::Unary { .. }
@@ -167,134 +187,7 @@ fn rvalue_const(rvalue: &Rvalue) -> Option<crate::hir::ConstValue> {
     }
 }
 
-fn operand_const(operand: &Operand) -> Option<crate::hir::ConstValue> {
-    match operand {
-        Operand::Const(value) => Some(*value),
-        Operand::Copy(_) | Operand::Move(_) => None,
-    }
-}
-
-fn fold_unary(
-    op: MirUnaryOp,
-    value: crate::hir::ConstValue,
-    ty: crate::hir::ScalarType,
-) -> Option<crate::hir::ConstValue> {
-    match (op, ty) {
-        (MirUnaryOp::Pos, _) => Some(value),
-        (MirUnaryOp::Neg, crate::hir::ScalarType::I32) => {
-            Some(crate::hir::ConstValue::I32(value.to_i32().wrapping_neg()))
-        }
-        (MirUnaryOp::Neg, crate::hir::ScalarType::F32) => {
-            Some(crate::hir::ConstValue::F32((-value.to_f32()).to_bits()))
-        }
-        (MirUnaryOp::Not, _) => Some(crate::hir::ConstValue::I32(i32::from(!value.is_true()))),
-    }
-}
-
-fn fold_binary(
-    op: MirBinaryOp,
-    lhs: crate::hir::ConstValue,
-    rhs: crate::hir::ConstValue,
-    ty: crate::hir::ScalarType,
-) -> Option<crate::hir::ConstValue> {
-    let use_float = ty == crate::hir::ScalarType::F32;
-    match op {
-        MirBinaryOp::Or => Some(crate::hir::ConstValue::I32(i32::from(
-            lhs.is_true() || rhs.is_true(),
-        ))),
-        MirBinaryOp::And => Some(crate::hir::ConstValue::I32(i32::from(
-            lhs.is_true() && rhs.is_true(),
-        ))),
-        MirBinaryOp::Eq if use_float => Some(crate::hir::ConstValue::I32(i32::from(
-            lhs.to_f32() == rhs.to_f32(),
-        ))),
-        MirBinaryOp::Ne if use_float => Some(crate::hir::ConstValue::I32(i32::from(
-            lhs.to_f32() != rhs.to_f32(),
-        ))),
-        MirBinaryOp::Lt if use_float => Some(crate::hir::ConstValue::I32(i32::from(
-            lhs.to_f32() < rhs.to_f32(),
-        ))),
-        MirBinaryOp::Le if use_float => Some(crate::hir::ConstValue::I32(i32::from(
-            lhs.to_f32() <= rhs.to_f32(),
-        ))),
-        MirBinaryOp::Gt if use_float => Some(crate::hir::ConstValue::I32(i32::from(
-            lhs.to_f32() > rhs.to_f32(),
-        ))),
-        MirBinaryOp::Ge if use_float => Some(crate::hir::ConstValue::I32(i32::from(
-            lhs.to_f32() >= rhs.to_f32(),
-        ))),
-        MirBinaryOp::Add if use_float => Some(crate::hir::ConstValue::F32(
-            (lhs.to_f32() + rhs.to_f32()).to_bits(),
-        )),
-        MirBinaryOp::Sub if use_float => Some(crate::hir::ConstValue::F32(
-            (lhs.to_f32() - rhs.to_f32()).to_bits(),
-        )),
-        MirBinaryOp::Mul if use_float => Some(crate::hir::ConstValue::F32(
-            (lhs.to_f32() * rhs.to_f32()).to_bits(),
-        )),
-        MirBinaryOp::Div if use_float => Some(crate::hir::ConstValue::F32(
-            (lhs.to_f32() / rhs.to_f32()).to_bits(),
-        )),
-        MirBinaryOp::Eq => Some(crate::hir::ConstValue::I32(i32::from(
-            lhs.to_i32() == rhs.to_i32(),
-        ))),
-        MirBinaryOp::Ne => Some(crate::hir::ConstValue::I32(i32::from(
-            lhs.to_i32() != rhs.to_i32(),
-        ))),
-        MirBinaryOp::Lt => Some(crate::hir::ConstValue::I32(i32::from(
-            lhs.to_i32() < rhs.to_i32(),
-        ))),
-        MirBinaryOp::Le => Some(crate::hir::ConstValue::I32(i32::from(
-            lhs.to_i32() <= rhs.to_i32(),
-        ))),
-        MirBinaryOp::Gt => Some(crate::hir::ConstValue::I32(i32::from(
-            lhs.to_i32() > rhs.to_i32(),
-        ))),
-        MirBinaryOp::Ge => Some(crate::hir::ConstValue::I32(i32::from(
-            lhs.to_i32() >= rhs.to_i32(),
-        ))),
-        MirBinaryOp::Add => Some(crate::hir::ConstValue::I32(
-            lhs.to_i32().wrapping_add(rhs.to_i32()),
-        )),
-        MirBinaryOp::Sub => Some(crate::hir::ConstValue::I32(
-            lhs.to_i32().wrapping_sub(rhs.to_i32()),
-        )),
-        MirBinaryOp::Mul => Some(crate::hir::ConstValue::I32(
-            lhs.to_i32().wrapping_mul(rhs.to_i32()),
-        )),
-        MirBinaryOp::Div => lhs
-            .to_i32()
-            .checked_div(rhs.to_i32())
-            .map(crate::hir::ConstValue::I32),
-        MirBinaryOp::Rem => lhs
-            .to_i32()
-            .checked_rem(rhs.to_i32())
-            .map(crate::hir::ConstValue::I32),
-        MirBinaryOp::BitAnd => Some(crate::hir::ConstValue::I32(lhs.to_i32() & rhs.to_i32())),
-        MirBinaryOp::BitOr => Some(crate::hir::ConstValue::I32(lhs.to_i32() | rhs.to_i32())),
-        MirBinaryOp::BitXor => Some(crate::hir::ConstValue::I32(lhs.to_i32() ^ rhs.to_i32())),
-        MirBinaryOp::Shl => fold_i32_shift(lhs.to_i32(), rhs.to_i32(), i32::wrapping_shl),
-        MirBinaryOp::Shr => {
-            fold_i32_shift(lhs.to_i32(), rhs.to_i32(), |value, shift| value >> shift)
-        }
-    }
-}
-
-fn fold_i32_shift(
-    value: i32,
-    shift: i32,
-    op: impl FnOnce(i32, u32) -> i32,
-) -> Option<crate::hir::ConstValue> {
-    if !(0..32).contains(&shift) {
-        return None;
-    }
-    Some(crate::hir::ConstValue::I32(op(value, shift as u32)))
-}
-
-fn const_for_local(
-    consts: &[Option<crate::hir::ConstValue>],
-    local: LocalId,
-) -> Option<crate::hir::ConstValue> {
+fn const_for_local(consts: &[Option<ConstValue>], local: LocalId) -> Option<ConstValue> {
     consts.get(local.raw() as usize).copied().flatten()
 }
 

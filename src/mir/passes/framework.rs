@@ -1,0 +1,295 @@
+use std::collections::BTreeMap;
+
+use crate::error::CompileError;
+use crate::mir::analysis::alias::AliasFacts;
+use crate::mir::analysis::memory_ssa::MemorySsaLite;
+use crate::mir::analysis::range::RangeFacts;
+use crate::mir::analysis::scev::ScevAnalysis;
+use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo};
+use crate::mir::pass_manager::{AnalysisSet, MirAnalysisKind, MirPassContext, PreservedAnalyses};
+use crate::mir::passes::counters::PassCounters;
+use crate::mir::{MirFunction, MirProgram};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PassInfo {
+    pub name: &'static str,
+    pub disable_env: Option<&'static str>,
+}
+
+impl PassInfo {
+    pub const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            disable_env: None,
+        }
+    }
+
+    pub const fn disabled_by(name: &'static str, env: &'static str) -> Self {
+        Self {
+            name,
+            disable_env: Some(env),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChangeSet {
+    pub cfg: bool,
+    pub scalar_values: bool,
+    pub address_values: bool,
+    pub memory_effects: bool,
+    pub locals: bool,
+    pub function_list: bool,
+}
+
+impl ChangeSet {
+    pub const fn none() -> Self {
+        Self {
+            cfg: false,
+            scalar_values: false,
+            address_values: false,
+            memory_effects: false,
+            locals: false,
+            function_list: false,
+        }
+    }
+
+    pub const fn scalar_values() -> Self {
+        Self {
+            scalar_values: true,
+            ..Self::none()
+        }
+    }
+
+    pub const fn address_values() -> Self {
+        Self {
+            scalar_values: true,
+            address_values: true,
+            ..Self::none()
+        }
+    }
+
+    pub const fn memory() -> Self {
+        Self {
+            scalar_values: true,
+            address_values: true,
+            memory_effects: true,
+            ..Self::none()
+        }
+    }
+
+    pub const fn cfg() -> Self {
+        Self {
+            cfg: true,
+            scalar_values: true,
+            address_values: true,
+            memory_effects: true,
+            ..Self::none()
+        }
+    }
+
+    pub const fn locals() -> Self {
+        Self {
+            locals: true,
+            ..Self::none()
+        }
+    }
+
+    pub const fn function_list() -> Self {
+        Self {
+            function_list: true,
+            ..Self::none()
+        }
+    }
+
+    pub const fn is_empty(self) -> bool {
+        !self.cfg
+            && !self.scalar_values
+            && !self.address_values
+            && !self.memory_effects
+            && !self.locals
+            && !self.function_list
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self {
+            cfg: self.cfg || other.cfg,
+            scalar_values: self.scalar_values || other.scalar_values,
+            address_values: self.address_values || other.address_values,
+            memory_effects: self.memory_effects || other.memory_effects,
+            locals: self.locals || other.locals,
+            function_list: self.function_list || other.function_list,
+        }
+    }
+
+    pub fn preserved(self) -> PreservedAnalyses {
+        if self.is_empty() {
+            return PreservedAnalyses::All;
+        }
+
+        let only_scalar_values = self.scalar_values
+            && !(self.cfg
+                || self.address_values
+                || self.memory_effects
+                || self.locals
+                || self.function_list);
+        if only_scalar_values {
+            return PreservedAnalyses::Some(AnalysisSet::new([
+                MirAnalysisKind::Cfg,
+                MirAnalysisKind::DominatorTree,
+                MirAnalysisKind::LoopInfo,
+                MirAnalysisKind::AliasFacts,
+            ]));
+        }
+
+        PreservedAnalyses::None
+    }
+
+    pub fn preserved_if(self, changed: bool) -> PreservedAnalyses {
+        if changed {
+            self.preserved()
+        } else {
+            PreservedAnalyses::All
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AnalysisUsage {
+    pub cfg: bool,
+    pub dom: bool,
+    pub loops: bool,
+    pub alias: bool,
+    pub range: bool,
+    pub scev: bool,
+    pub memory: bool,
+}
+
+impl AnalysisUsage {
+    pub const fn none() -> Self {
+        Self {
+            cfg: false,
+            dom: false,
+            loops: false,
+            alias: false,
+            range: false,
+            scev: false,
+            memory: false,
+        }
+    }
+
+    pub const fn loops() -> Self {
+        Self {
+            cfg: true,
+            dom: true,
+            loops: true,
+            ..Self::none()
+        }
+    }
+
+    pub const fn memory() -> Self {
+        Self {
+            cfg: true,
+            alias: true,
+            memory: true,
+            ..Self::none()
+        }
+    }
+
+    pub const fn scev_loops() -> Self {
+        Self {
+            cfg: true,
+            dom: true,
+            loops: true,
+            scev: true,
+            ..Self::none()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AnalysisSnapshot {
+    pub cfg: Option<Cfg>,
+    pub dom: Option<DominatorTree>,
+    pub loops: Option<LoopInfo>,
+    pub alias: Option<AliasFacts>,
+    pub range: Option<RangeFacts>,
+    pub scev: Option<ScevAnalysis>,
+    pub memory: Option<MemorySsaLite>,
+}
+
+impl AnalysisSnapshot {
+    pub fn cfg(&self) -> &Cfg {
+        self.cfg.as_ref().expect("pass requested cfg analysis")
+    }
+
+    pub fn dom(&self) -> &DominatorTree {
+        self.dom
+            .as_ref()
+            .expect("pass requested dominator analysis")
+    }
+
+    pub fn loops(&self) -> &LoopInfo {
+        self.loops.as_ref().expect("pass requested loop analysis")
+    }
+
+    pub fn alias(&self) -> &AliasFacts {
+        self.alias.as_ref().expect("pass requested alias analysis")
+    }
+
+    pub fn scev(&self) -> &ScevAnalysis {
+        self.scev.as_ref().expect("pass requested scev analysis")
+    }
+
+    pub fn memory(&self) -> &MemorySsaLite {
+        self.memory
+            .as_ref()
+            .expect("pass requested memory ssa analysis")
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FunctionPassDriver {
+    pass_info: PassInfo,
+    usage: AnalysisUsage,
+}
+
+impl FunctionPassDriver {
+    pub const fn new(pass_info: PassInfo, usage: AnalysisUsage) -> Self {
+        Self { pass_info, usage }
+    }
+
+    pub fn run(
+        self,
+        program: &mut MirProgram,
+        ctx: &mut MirPassContext,
+        mut run_function: impl FnMut(
+            &mut MirFunction,
+            &AnalysisSnapshot,
+            &mut PassCounters,
+        ) -> Result<ChangeSet, CompileError>,
+    ) -> Result<PreservedAnalyses, CompileError> {
+        let snapshots = program
+            .functions
+            .iter()
+            .map(|function| (function.symbol, ctx.snapshot_function(function, self.usage)))
+            .collect::<BTreeMap<_, _>>();
+
+        let mut total_change = ChangeSet::none();
+        let mut counters = PassCounters::default();
+
+        for function in &mut program.functions {
+            let Some(snapshot) = snapshots.get(&function.symbol) else {
+                return Err(CompileError::new(format!(
+                    "internal error: missing analysis snapshot for function #{}",
+                    function.symbol.raw()
+                )));
+            };
+            let change = run_function(function, snapshot, &mut counters)?;
+            total_change = total_change.union(change);
+        }
+
+        counters.record(self.pass_info.name, ctx);
+        Ok(total_change.preserved())
+    }
+}

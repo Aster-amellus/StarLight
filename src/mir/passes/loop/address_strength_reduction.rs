@@ -1,0 +1,162 @@
+#[path = "address_strength_reduction/affine_index.rs"]
+mod affine_index;
+#[path = "address_strength_reduction/candidate.rs"]
+mod candidate;
+#[path = "address_strength_reduction/legality.rs"]
+mod legality;
+#[path = "address_strength_reduction/rewrite.rs"]
+mod rewrite;
+
+use std::collections::HashSet;
+
+use crate::error::CompileError;
+use crate::mir::analysis::scev::ScevAnalysis;
+use crate::mir::analysis::{Cfg, NaturalLoop};
+use crate::mir::core::loop_facts::{is_innermost_loop, loop_contains_call, loop_local_def_counts};
+use crate::mir::core::loop_shape::unique_goto_preheader;
+use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
+use crate::mir::passes::MirPass;
+use crate::mir::passes::counters::PassCounters;
+use crate::mir::passes::framework::{
+    AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
+};
+use crate::mir::{MirFunction, MirProgram};
+
+pub struct LoopAddressStrengthReduce;
+
+const MAX_LOOP_ADDRESS_BLOCKS: usize = 8;
+
+impl MirPass for LoopAddressStrengthReduce {
+    fn info(&self) -> PassInfo {
+        PassInfo::disabled_by(
+            "address-strength-reduction",
+            "STARLIGHT_DISABLE_LOOP_ADDRESS_STRENGTH_REDUCE",
+        )
+    }
+
+    fn run_with_context(
+        &mut self,
+        program: &mut MirProgram,
+        ctx: &mut MirPassContext,
+    ) -> Result<PreservedAnalyses, CompileError> {
+        FunctionPassDriver::new(self.info(), AnalysisUsage::scev_loops()).run(
+            program,
+            ctx,
+            |function, analyses, counters| {
+                optimize_function_with_analyses(function, analyses, counters)
+            },
+        )
+    }
+}
+
+fn optimize_function_with_analyses(
+    function: &mut MirFunction,
+    analyses: &AnalysisSnapshot,
+    counters: &mut PassCounters,
+) -> Result<ChangeSet, CompileError> {
+    let cfg = analyses.cfg();
+    let loops = analyses.loops();
+    let scev = analyses.scev();
+    let mut changed = false;
+    for natural_loop in &loops.loops {
+        counters.inc("loops_seen");
+        if !is_innermost_loop(loops, natural_loop) {
+            counters.inc("rejected_non_innermost");
+            continue;
+        }
+        changed |= optimize_loop(function, cfg, scev, natural_loop, counters)?;
+    }
+    Ok(if changed {
+        ChangeSet::cfg()
+    } else {
+        ChangeSet::none()
+    })
+}
+
+fn optimize_loop(
+    function: &mut MirFunction,
+    cfg: &Cfg,
+    scev: &ScevAnalysis,
+    natural_loop: &NaturalLoop,
+    counters: &mut PassCounters,
+) -> Result<bool, CompileError> {
+    let Some(preheader) = unique_goto_preheader(function, cfg, natural_loop) else {
+        counters.inc("rejected_no_preheader");
+        return Ok(false);
+    };
+    let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
+    if natural_loop.blocks.len() > MAX_LOOP_ADDRESS_BLOCKS {
+        counters.inc("rejected_large_loop");
+        return Ok(false);
+    }
+    let reentry = legality::loop_exit_reentry(cfg, &loop_blocks, preheader);
+    if reentry.reaches_loop_without_preheader {
+        counters.inc("rejected_reentering_exit");
+        return Ok(false);
+    }
+    if !legality::is_supported_latch(function, natural_loop) {
+        counters.inc("rejected_latch");
+        return Ok(false);
+    }
+    if loop_contains_call(function, &loop_blocks) {
+        counters.inc("rejected_call");
+        return Ok(false);
+    }
+    let def_counts = loop_local_def_counts(function, &loop_blocks)?;
+    let inductions = candidate::loop_inductions(scev, natural_loop);
+    if inductions.is_empty() {
+        counters.inc("rejected_no_induction");
+        return Ok(false);
+    }
+
+    let mut applied_any = false;
+    for induction in inductions {
+        let affine_defs = affine_index::affine_defs_for_induction(
+            function,
+            &loop_blocks,
+            &def_counts,
+            induction.local,
+        )?;
+        let invalid_keys = candidate::invalid_candidate_keys_after_induction_update(
+            function,
+            natural_loop,
+            induction.local,
+            &def_counts,
+            &affine_defs,
+        );
+        counters.add("rejected_preupdated_induction", invalid_keys.len());
+        let candidates = candidate::collect_candidates(
+            function,
+            natural_loop,
+            induction.local,
+            &def_counts,
+            &affine_defs,
+            &invalid_keys,
+            if reentry.reaches_preheader { 2 } else { 1 },
+        );
+        counters.add(
+            "single_use_cowalk_candidates",
+            candidates
+                .iter()
+                .filter(|candidate| candidate::candidate_is_single_use_cowalk(candidate))
+                .count(),
+        );
+        if candidates.is_empty() {
+            counters.inc("rejected_no_candidates");
+            continue;
+        }
+        counters.add("candidates_applied", candidates.len());
+        applied_any = true;
+        rewrite::apply(
+            function,
+            natural_loop,
+            rewrite::AddressStrengthReductionPlan {
+                preheader,
+                induction,
+                affine_defs,
+                candidates,
+            },
+        )?;
+    }
+    Ok(applied_any)
+}

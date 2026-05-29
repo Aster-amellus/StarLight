@@ -4,9 +4,14 @@ use crate::error::CompileError;
 use crate::hir::symbol::SymbolId;
 use crate::hir::types::ScalarType;
 use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
-use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, NaturalLoop};
+use crate::mir::analysis::{Cfg, NaturalLoop};
+use crate::mir::core::loop_shape::unique_goto_preheader;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
+use crate::mir::passes::counters::PassCounters;
+use crate::mir::passes::framework::{
+    AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
+};
 use crate::mir::{
     BasicBlockId, LocalDecl, LocalId, LocalKind, MirFunction, MirGlobal, MirProgram, MirType,
     Operand, Place, Rvalue, Statement, Terminator,
@@ -14,18 +19,12 @@ use crate::mir::{
 
 pub struct LoopGlobalValueHoist;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct LoopGlobalHoistStats {
-    hoisted_globals: usize,
-}
-
 impl MirPass for LoopGlobalValueHoist {
-    fn name(&self) -> &'static str {
-        "loop-global-value-hoist"
-    }
-
-    fn run(&mut self, program: &mut MirProgram) -> Result<(), CompileError> {
-        optimize_program(program).map(|_| ())
+    fn info(&self) -> PassInfo {
+        PassInfo::disabled_by(
+            "global-load-hoisting",
+            "STARLIGHT_DISABLE_LOOP_GLOBAL_VALUE_HOIST",
+        )
     }
 
     fn run_with_context(
@@ -34,58 +33,27 @@ impl MirPass for LoopGlobalValueHoist {
         ctx: &mut MirPassContext,
     ) -> Result<PreservedAnalyses, CompileError> {
         let globals = program.globals.clone();
-        let analyses = program
-            .functions
-            .iter()
-            .map(|function| {
-                let cfg = ctx.analyses.cfg(function).clone();
-                let loops = ctx.analyses.loop_info(function).clone();
-                let alias = ctx.analyses.alias_facts(function).clone();
-                (function.symbol, cfg, loops, alias)
-            })
-            .collect::<Vec<_>>();
-
-        let mut total = LoopGlobalHoistStats::default();
-        for function in &mut program.functions {
-            let Some((_, cfg, loops, alias)) = analyses
-                .iter()
-                .find(|(symbol, _, _, _)| *symbol == function.symbol)
-            else {
-                unreachable!("loop global analyses were built for every function");
-            };
-            let stats = optimize_function(function, &globals, cfg, loops, alias)?;
-            total.hoisted_globals += stats.hoisted_globals;
-        }
-        if total.hoisted_globals > 0 {
-            ctx.stats
-                .inc(self.name(), "hoisted_globals", total.hoisted_globals);
-        }
-        Ok(PreservedAnalyses::None)
+        FunctionPassDriver::new(
+            self.info(),
+            AnalysisUsage {
+                alias: true,
+                ..AnalysisUsage::loops()
+            },
+        )
+        .run(program, ctx, |function, analyses, counters| {
+            optimize_function(function, &globals, analyses, counters)
+        })
     }
-}
-
-fn optimize_program(program: &mut MirProgram) -> Result<usize, CompileError> {
-    let globals = program.globals.clone();
-    let mut hoisted = 0;
-    for function in &mut program.functions {
-        let cfg = Cfg::new(function);
-        let doms = DominatorTree::new(function, &cfg);
-        let loops = LoopInfo::new(function, &cfg, &doms);
-        let alias = AliasFacts::new(function);
-        hoisted += optimize_function(function, &globals, &cfg, &loops, &alias)?.hoisted_globals;
-    }
-    Ok(hoisted)
 }
 
 fn optimize_function(
     function: &mut MirFunction,
     globals: &[MirGlobal],
-    cfg: &Cfg,
-    loops: &LoopInfo,
-    alias: &AliasFacts,
-) -> Result<LoopGlobalHoistStats, CompileError> {
-    let mut stats = LoopGlobalHoistStats::default();
-    let mut loop_order = loops.loops.clone();
+    analyses: &AnalysisSnapshot,
+    counters: &mut PassCounters,
+) -> Result<ChangeSet, CompileError> {
+    let mut hoisted = 0usize;
+    let mut loop_order = analyses.loops().loops.clone();
     loop_order.sort_by(|lhs, rhs| {
         rhs.blocks
             .len()
@@ -94,9 +62,20 @@ fn optimize_function(
     });
 
     for natural_loop in &loop_order {
-        stats.hoisted_globals += hoist_loop_globals(function, globals, cfg, natural_loop, alias)?;
+        hoisted += hoist_loop_globals(
+            function,
+            globals,
+            analyses.cfg(),
+            natural_loop,
+            analyses.alias(),
+        )?;
     }
-    Ok(stats)
+    counters.add("hoisted_globals", hoisted);
+    Ok(if hoisted > 0 {
+        ChangeSet::memory()
+    } else {
+        ChangeSet::none()
+    })
 }
 
 fn hoist_loop_globals(
@@ -106,7 +85,7 @@ fn hoist_loop_globals(
     natural_loop: &NaturalLoop,
     alias: &AliasFacts,
 ) -> Result<usize, CompileError> {
-    let Some(preheader) = unique_goto_preheader(function, cfg, natural_loop)? else {
+    let Some(preheader) = unique_goto_preheader(function, cfg, natural_loop) else {
         return Ok(0);
     };
     let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
@@ -121,11 +100,11 @@ fn hoist_loop_globals(
         return Ok(0);
     }
 
-    let mut replacements = HashMap::<u32, LocalId>::new();
+    let mut replacements = HashMap::<SymbolId, LocalId>::new();
     let mut preheader_loads = Vec::new();
     for (symbol, scalar) in &candidates {
         let temp = push_temp(function, *symbol, *scalar);
-        replacements.insert(symbol.raw(), temp);
+        replacements.insert(*symbol, temp);
         preheader_loads.push(Statement::Assign {
             place: Place::Local(temp),
             rvalue: Rvalue::Use(copy_global(*symbol)),
@@ -149,30 +128,6 @@ fn hoist_loop_globals(
     }
 
     Ok(candidates.len())
-}
-
-fn unique_goto_preheader(
-    function: &MirFunction,
-    cfg: &Cfg,
-    natural_loop: &NaturalLoop,
-) -> Result<Option<BasicBlockId>, CompileError> {
-    let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
-    let outside_preds = cfg
-        .predecessors(natural_loop.header)
-        .iter()
-        .copied()
-        .filter(|pred| !loop_blocks.contains(pred))
-        .collect::<Vec<_>>();
-    let [preheader] = outside_preds.as_slice() else {
-        return Ok(None);
-    };
-    let Some(block) = function.blocks.get(*preheader) else {
-        return Ok(None);
-    };
-    Ok(
-        matches!(block.terminator, Terminator::Goto(target) if target == natural_loop.header)
-            .then_some(*preheader),
-    )
 }
 
 fn loop_scalar_global_reads(
@@ -336,7 +291,10 @@ fn hoistable_global(
     Some(scalar)
 }
 
-fn rewrite_statement_global_reads(statement: &mut Statement, replacements: &HashMap<u32, LocalId>) {
+fn rewrite_statement_global_reads(
+    statement: &mut Statement,
+    replacements: &HashMap<SymbolId, LocalId>,
+) {
     match statement {
         Statement::Assign { place, rvalue } => {
             rewrite_place_index_global_reads(place, replacements);
@@ -350,7 +308,7 @@ fn rewrite_statement_global_reads(statement: &mut Statement, replacements: &Hash
     }
 }
 
-fn rewrite_rvalue_global_reads(rvalue: &mut Rvalue, replacements: &HashMap<u32, LocalId>) {
+fn rewrite_rvalue_global_reads(rvalue: &mut Rvalue, replacements: &HashMap<SymbolId, LocalId>) {
     match rvalue {
         Rvalue::Use(operand) => rewrite_operand_global_reads(operand, replacements),
         Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
@@ -368,7 +326,7 @@ fn rewrite_rvalue_global_reads(rvalue: &mut Rvalue, replacements: &HashMap<u32, 
 
 fn rewrite_terminator_global_reads(
     terminator: &mut Terminator,
-    replacements: &HashMap<u32, LocalId>,
+    replacements: &HashMap<SymbolId, LocalId>,
 ) {
     match terminator {
         Terminator::Goto(_) | Terminator::Unreachable | Terminator::Return(None) => {}
@@ -388,12 +346,12 @@ fn rewrite_terminator_global_reads(
     }
 }
 
-fn rewrite_operand_global_reads(operand: &mut Operand, replacements: &HashMap<u32, LocalId>) {
+fn rewrite_operand_global_reads(operand: &mut Operand, replacements: &HashMap<SymbolId, LocalId>) {
     match operand {
         Operand::Const(_) => {}
         Operand::Copy(place) | Operand::Move(place) => match place.as_mut() {
             Place::Global(symbol) => {
-                if let Some(local) = replacements.get(&symbol.raw()).copied() {
+                if let Some(local) = replacements.get(symbol).copied() {
                     **place = Place::Local(local);
                 }
             }
@@ -402,7 +360,7 @@ fn rewrite_operand_global_reads(operand: &mut Operand, replacements: &HashMap<u3
     }
 }
 
-fn rewrite_place_index_global_reads(place: &mut Place, replacements: &HashMap<u32, LocalId>) {
+fn rewrite_place_index_global_reads(place: &mut Place, replacements: &HashMap<SymbolId, LocalId>) {
     match place {
         Place::Local(_) | Place::Global(_) | Place::Deref(_) => {}
         Place::Index { base, index, .. } => {

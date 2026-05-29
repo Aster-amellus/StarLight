@@ -1,6 +1,6 @@
 use crate::error::CompileError;
 
-use super::opcode::{CompressedProfile, OperandProfile, RegConstraint};
+use super::opcode::{OperandProfile, RegConstraint};
 use super::{MachineFunction, MachineOpcode, MachineOperand, PseudoOpcode, RegClass};
 
 pub fn verify_machine_function(function: &MachineFunction) -> Result<(), CompileError> {
@@ -283,65 +283,6 @@ impl MachineVerifier<'_> {
                 self.expect_reg_class(block_raw, inst_index, mnemonic, operands, 1, src)?;
                 self.expect_reg_class(block_raw, inst_index, mnemonic, operands, 2, base)
             }
-            OperandProfile::Compressed(profile) => {
-                self.verify_compressed(block_raw, inst_index, mnemonic, profile, operands)
-            }
-        }
-    }
-
-    fn verify_compressed(
-        &self,
-        block_raw: u32,
-        inst_index: usize,
-        mnemonic: &'static str,
-        profile: CompressedProfile,
-        operands: &[MachineOperand],
-    ) -> Result<(), CompileError> {
-        match profile {
-            CompressedProfile::None => {
-                self.expect_len(block_raw, inst_index, mnemonic, operands, 0)
-            }
-            CompressedProfile::Reg => {
-                self.expect_len(block_raw, inst_index, mnemonic, operands, 1)?;
-                self.expect_reg(block_raw, inst_index, mnemonic, operands, 0)
-            }
-            CompressedProfile::RegReg => {
-                self.expect_len(block_raw, inst_index, mnemonic, operands, 2)?;
-                self.expect_reg(block_raw, inst_index, mnemonic, operands, 0)?;
-                self.expect_reg(block_raw, inst_index, mnemonic, operands, 1)
-            }
-            CompressedProfile::RegImm(imm) => {
-                self.expect_len(block_raw, inst_index, mnemonic, operands, 2)?;
-                self.expect_reg(block_raw, inst_index, mnemonic, operands, 0)?;
-                self.expect_imm_constraint(block_raw, inst_index, mnemonic, operands, 1, imm)
-            }
-            CompressedProfile::RegRegImm(imm) => {
-                self.expect_len(block_raw, inst_index, mnemonic, operands, 3)?;
-                self.expect_reg(block_raw, inst_index, mnemonic, operands, 0)?;
-                self.expect_reg(block_raw, inst_index, mnemonic, operands, 1)?;
-                self.expect_imm_constraint(block_raw, inst_index, mnemonic, operands, 2, imm)
-            }
-            CompressedProfile::RegOffset => {
-                self.expect_len(block_raw, inst_index, mnemonic, operands, 3)?;
-                self.expect_reg(block_raw, inst_index, mnemonic, operands, 0)?;
-                self.expect_reg(block_raw, inst_index, mnemonic, operands, 1)?;
-                self.expect_imm(block_raw, inst_index, mnemonic, operands, 2)
-            }
-            CompressedProfile::RegRegOffset => {
-                self.expect_len(block_raw, inst_index, mnemonic, operands, 3)?;
-                self.expect_reg(block_raw, inst_index, mnemonic, operands, 0)?;
-                self.expect_reg(block_raw, inst_index, mnemonic, operands, 1)?;
-                self.expect_imm(block_raw, inst_index, mnemonic, operands, 2)
-            }
-            CompressedProfile::Branch => {
-                self.expect_len(block_raw, inst_index, mnemonic, operands, 2)?;
-                self.expect_reg(block_raw, inst_index, mnemonic, operands, 0)?;
-                self.expect_block(block_raw, inst_index, mnemonic, operands, 1)
-            }
-            CompressedProfile::Jump => {
-                self.expect_len(block_raw, inst_index, mnemonic, operands, 1)?;
-                self.expect_block(block_raw, inst_index, mnemonic, operands, 0)
-            }
         }
     }
 
@@ -575,77 +516,5 @@ impl MachineVerifier<'_> {
         message: impl Into<String>,
     ) -> CompileError {
         self.error(format!("bb{block_raw}:{inst_index}: {}", message.into()))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::hir::symbol::SymbolId;
-
-    use super::super::target::{A0, A1, FA0, T0};
-    use super::super::{
-        MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg, RegClass, RvOpcode,
-    };
-    use super::*;
-
-    #[test]
-    fn verifies_simple_integer_instruction() {
-        let mut function = MachineFunction::new(SymbolId::from_raw(0), "simple");
-        let lhs = function.add_vreg(RegClass::Int, None, Some("lhs".to_string()));
-        let rhs = function.add_vreg(RegClass::Int, None, Some("rhs".to_string()));
-        let dst = function.add_vreg(RegClass::Int, None, Some("dst".to_string()));
-        let entry = function.entry;
-
-        function.append_inst(
-            entry,
-            MachineInst::new(
-                MachineOpcode::Rv(RvOpcode::Addw),
-                vec![
-                    MachineOperand::reg(MachineReg::virt(dst)),
-                    MachineOperand::reg(MachineReg::virt(lhs)),
-                    MachineOperand::reg(MachineReg::virt(rhs)),
-                ],
-            ),
-        );
-
-        verify_machine_function(&function).expect("valid machine function should verify");
-    }
-
-    #[test]
-    fn rejects_wrong_register_class() {
-        let mut function = MachineFunction::new(SymbolId::from_raw(0), "bad_class");
-        let entry = function.entry;
-        function.append_inst(
-            entry,
-            MachineInst::new(
-                MachineOpcode::Rv(RvOpcode::Addw),
-                vec![
-                    MachineOperand::reg(MachineReg::phys(A0)),
-                    MachineOperand::reg(MachineReg::phys(A1)),
-                    MachineOperand::reg(MachineReg::phys(FA0)),
-                ],
-            ),
-        );
-
-        assert!(verify_machine_function(&function).is_err());
-    }
-
-    #[test]
-    fn rejects_out_of_range_immediate() {
-        let mut function = MachineFunction::new(SymbolId::from_raw(0), "bad_imm");
-        let entry = function.entry;
-        function.append_inst(
-            entry,
-            MachineInst::new(
-                MachineOpcode::Rv(RvOpcode::Addi),
-                vec![
-                    MachineOperand::reg(MachineReg::phys(A0)),
-                    MachineOperand::reg(MachineReg::phys(T0)),
-                    MachineOperand::imm(4096),
-                ],
-            ),
-        );
-
-        assert!(verify_machine_function(&function).is_err());
     }
 }

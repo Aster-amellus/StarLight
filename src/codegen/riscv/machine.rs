@@ -2,8 +2,6 @@
 pub mod coalesce;
 #[path = "machine/combine.rs"]
 pub mod combine;
-#[path = "machine/compress.rs"]
-pub mod compress;
 #[path = "machine/dump.rs"]
 pub mod dump;
 #[path = "machine/emit.rs"]
@@ -37,7 +35,6 @@ pub use coalesce::{MachineCopyCoalesceStats, coalesce_machine_copies};
 pub use combine::{
     MachineCombineStats, combine_machine_producer_copies, fuse_machine_compare_branches,
 };
-pub use compress::compress_machine_inst;
 pub use dump::dump_machine_function;
 pub use emit::emit_machine_function;
 pub use frame::{MachineFrameLayout, layout_machine_frame};

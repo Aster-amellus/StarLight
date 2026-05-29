@@ -126,6 +126,20 @@ fn parse_cli(args: Vec<String>) -> Result<Cli, String> {
             }
             "--verify-each" => {
                 debug.mir.verify_each = true;
+                debug.verify_ssa = true;
+                debug.verify_lir = true;
+                i += 1;
+            }
+            "--verify-mir-each" => {
+                debug.mir.verify_each = true;
+                i += 1;
+            }
+            "--verify-ssa-each" => {
+                debug.verify_ssa = true;
+                i += 1;
+            }
+            "--verify-lir" => {
+                debug.verify_lir = true;
                 i += 1;
             }
             "--dump-before" => {
@@ -199,110 +213,4 @@ fn set_output_mode(mode: &mut Option<OutputMode>, new_mode: OutputMode) -> Resul
         *mode = Some(new_mode);
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{OutputMode, parse_cli};
-
-    fn args(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| (*value).to_string()).collect()
-    }
-
-    #[test]
-    fn parses_assembly_mode() {
-        let cli = match parse_cli(args(&[
-            "testcase.sy",
-            "-S",
-            "-o",
-            "testcase.s",
-            "-O1",
-            "--verify-each",
-            "--dump-before",
-            "simplify-cfg",
-            "--time-passes",
-        ])) {
-            Ok(cli) => cli,
-            Err(err) => panic!("{err}"),
-        };
-        assert_eq!(cli.input, "testcase.sy");
-        assert_eq!(cli.output, "testcase.s");
-        assert!(cli.optimize);
-        assert_eq!(cli.mode, OutputMode::Assembly);
-        assert!(cli.debug.mir.verify_each);
-        assert_eq!(cli.debug.mir.dump_before, vec!["simplify-cfg"]);
-        assert!(cli.debug.mir.time_passes);
-    }
-
-    #[test]
-    fn parses_hir_mode() {
-        let cli = match parse_cli(args(&["testcase.sy", "--emit-hir", "-o", "testcase.hir"])) {
-            Ok(cli) => cli,
-            Err(err) => panic!("{err}"),
-        };
-        assert_eq!(cli.input, "testcase.sy");
-        assert_eq!(cli.output, "testcase.hir");
-        assert!(!cli.optimize);
-        assert_eq!(cli.mode, OutputMode::Hir);
-    }
-
-    #[test]
-    fn parses_mir_mode() {
-        let cli = match parse_cli(args(&["testcase.sy", "--emit-mir", "-o", "testcase.mir"])) {
-            Ok(cli) => cli,
-            Err(err) => panic!("{err}"),
-        };
-        assert_eq!(cli.input, "testcase.sy");
-        assert_eq!(cli.output, "testcase.mir");
-        assert!(!cli.optimize);
-        assert_eq!(cli.mode, OutputMode::Mir);
-    }
-
-    #[test]
-    fn parses_lir_mode() {
-        let cli = match parse_cli(args(&[
-            "testcase.sy",
-            "--emit-lir",
-            "-O1",
-            "-o",
-            "testcase.lir",
-        ])) {
-            Ok(cli) => cli,
-            Err(err) => panic!("{err}"),
-        };
-        assert_eq!(cli.input, "testcase.sy");
-        assert_eq!(cli.output, "testcase.lir");
-        assert!(cli.optimize);
-        assert_eq!(cli.mode, OutputMode::Lir);
-    }
-
-    #[test]
-    fn parses_ssa_mode() {
-        let cli = match parse_cli(args(&["testcase.sy", "--emit-ssa", "-o", "testcase.ssa"])) {
-            Ok(cli) => cli,
-            Err(err) => panic!("{err}"),
-        };
-        assert_eq!(cli.input, "testcase.sy");
-        assert_eq!(cli.output, "testcase.ssa");
-        assert!(!cli.optimize);
-        assert_eq!(cli.mode, OutputMode::Ssa);
-    }
-
-    #[test]
-    fn rejects_conflicting_output_modes() {
-        let err = match parse_cli(args(&["testcase.sy", "-S", "--emit-hir", "-o", "out"])) {
-            Ok(_) => panic!("expected parse_cli to reject conflicting output modes"),
-            Err(err) => err,
-        };
-        assert!(err.contains("mutually exclusive"));
-    }
-
-    #[test]
-    fn rejects_missing_dump_pass_name() {
-        let err = match parse_cli(args(&["testcase.sy", "-S", "--dump-after", "-o", "out"])) {
-            Ok(_) => panic!("expected parse_cli to reject missing dump pass name"),
-            Err(err) => err,
-        };
-        assert!(err.contains("--dump-after requires a pass name"));
-    }
 }

@@ -145,7 +145,7 @@ HIR 构建器必须拒绝或诊断：
 HIR 现在已是默认汇编路径的一部分：
 
 ```text
-parse -> AST -> typed HIR -> CFG MIR -> LIR -> RISC-V backend
+parse -> AST -> typed HIR -> CFG MIR -> SSA -> LIR -> RISC-V backend
 ```
 
 CLI 可生成 HIR、MIR、SSA 和 LIR 旁路产物：
@@ -275,7 +275,7 @@ LIR/RISC-V 后端拥有：
 ```text
 src/hir/lib.rs
 src/mir/lib.rs
-src/ssa/lib.rs
+src/mir/ssa/lib.rs
 src/lir/lib.rs
 src/codegen/riscv/lib.rs
 ```

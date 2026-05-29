@@ -43,6 +43,7 @@ pub struct VRegDecl {
     pub source: Option<LocalId>,
 }
 
+/// Object that will be allocated to stack frame
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrameObject {
     pub name: Option<String>,
@@ -54,6 +55,7 @@ pub struct FrameObject {
     pub align: i64,
 }
 
+/// BB satisfied to CFG constraint
 #[derive(Debug, Clone, PartialEq)]
 pub struct LirBlock {
     pub source: BasicBlockId,
@@ -61,7 +63,8 @@ pub struct LirBlock {
     pub terminator: LirTerminator,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// A storage place that can read/write
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LirPlace {
     VReg(VRegId),
     FrameObject(FrameObjectId),
@@ -75,7 +78,8 @@ pub enum LirPlace {
     },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// values that can be comsume
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LirOperand {
     Const(crate::hir::types::ConstValue),
     Copy(Box<LirPlace>),

@@ -1,7 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::CompileError;
+use crate::mir::core::visit::operand_value_uses_local;
+use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
+use crate::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
+use crate::mir::passes::framework::{AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo};
 use crate::mir::{
     BasicBlock, LocalId, MirFunction, MirProgram, Operand, Place, Rvalue, Statement, Terminator,
 };
@@ -9,42 +13,66 @@ use crate::mir::{
 pub struct CopyProp;
 
 impl MirPass for CopyProp {
-    fn name(&self) -> &'static str {
-        "copy-prop"
+    fn info(&self) -> PassInfo {
+        PassInfo::new("copy-propagation")
     }
 
-    fn run(&mut self, program: &mut MirProgram) -> Result<(), CompileError> {
-        for function in &mut program.functions {
-            propagate_function(function);
-        }
-        Ok(())
+    fn run_with_context(
+        &mut self,
+        program: &mut MirProgram,
+        ctx: &mut MirPassContext,
+    ) -> Result<PreservedAnalyses, CompileError> {
+        FunctionPassDriver::new(self.info(), AnalysisUsage::none()).run(
+            program,
+            ctx,
+            |function, _analyses, counters| Ok(propagate_function(function, counters)),
+        )
     }
 }
 
-fn propagate_function(function: &mut MirFunction) {
+fn propagate_function(function: &mut MirFunction, counters: &mut PassCounters) -> ChangeSet {
     let address_taken = address_taken_locals(function);
+    let mut changed = false;
     for (_, block) in function.blocks.iter_mut() {
-        propagate_block(block, &address_taken);
+        changed |= propagate_block(block, &address_taken, counters);
+    }
+    if changed {
+        ChangeSet::address_values()
+    } else {
+        ChangeSet::none()
     }
 }
 
-fn propagate_block(block: &mut BasicBlock, address_taken: &BTreeSet<u32>) {
-    let mut copies = BTreeMap::<u32, Operand>::new();
+fn propagate_block(
+    block: &mut BasicBlock,
+    address_taken: &BTreeSet<LocalId>,
+    counters: &mut PassCounters,
+) -> bool {
+    let mut changed = false;
+    let mut copies = BTreeMap::<LocalId, Operand>::new();
     for statement in &mut block.statements {
+        let before = statement.clone();
         match statement {
             Statement::Assign { place, rvalue } => {
                 rewrite_place_operands(place, &copies);
                 rewrite_rvalue_operands(rvalue, &copies);
                 if let Place::Local(local) = place {
                     kill_local(*local, &mut copies);
-                    if !address_taken.contains(&local.raw()) {
+                    if !address_taken.contains(local) {
                         if let Rvalue::Use(operand) = rvalue {
+                            counters.inc("candidates");
                             if let Some(operand) =
                                 simple_replacement(operand, *local, address_taken)
                             {
-                                copies.insert(local.raw(), operand);
+                                copies.insert(*local, operand);
+                            } else {
+                                counters.reject(CopyPropReject::UnsupportedValue);
                             }
+                        } else {
+                            counters.reject(CopyPropReject::UnsupportedValue);
                         }
+                    } else {
+                        counters.reject(CopyPropReject::AddressTaken);
                     }
                 } else {
                     retain_safe_across_memory_write(&mut copies, address_taken);
@@ -60,11 +88,21 @@ fn propagate_block(block: &mut BasicBlock, address_taken: &BTreeSet<u32>) {
                 retain_safe_across_memory_write(&mut copies, address_taken);
             }
         }
+        if *statement != before {
+            counters.inc("applied");
+            changed = true;
+        }
     }
+    let before = block.terminator.clone();
     rewrite_terminator(&mut block.terminator, &mut copies);
+    if block.terminator != before {
+        counters.inc("applied");
+        changed = true;
+    }
+    changed
 }
 
-fn rewrite_terminator(terminator: &mut Terminator, copies: &mut BTreeMap<u32, Operand>) {
+fn rewrite_terminator(terminator: &mut Terminator, copies: &mut BTreeMap<LocalId, Operand>) {
     match terminator {
         Terminator::Goto(_) | Terminator::Unreachable => {}
         Terminator::SwitchBool { discr, .. } => rewrite_operand(discr, copies),
@@ -84,7 +122,7 @@ fn rewrite_terminator(terminator: &mut Terminator, copies: &mut BTreeMap<u32, Op
     }
 }
 
-fn rewrite_rvalue_operands(rvalue: &mut Rvalue, copies: &BTreeMap<u32, Operand>) {
+fn rewrite_rvalue_operands(rvalue: &mut Rvalue, copies: &BTreeMap<LocalId, Operand>) {
     match rvalue {
         Rvalue::Use(operand) => rewrite_operand(operand, copies),
         Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => rewrite_operand(arg, copies),
@@ -96,7 +134,7 @@ fn rewrite_rvalue_operands(rvalue: &mut Rvalue, copies: &BTreeMap<u32, Operand>)
     }
 }
 
-fn rewrite_operand(operand: &mut Operand, copies: &BTreeMap<u32, Operand>) {
+fn rewrite_operand(operand: &mut Operand, copies: &BTreeMap<LocalId, Operand>) {
     let mut current = operand.clone();
     for _ in 0..16 {
         let (Operand::Copy(place) | Operand::Move(place)) = &current else {
@@ -105,7 +143,7 @@ fn rewrite_operand(operand: &mut Operand, copies: &BTreeMap<u32, Operand>) {
         let Place::Local(local) = place.as_ref() else {
             break;
         };
-        let Some(next) = copies.get(&local.raw()).cloned() else {
+        let Some(next) = copies.get(local).cloned() else {
             break;
         };
         if next == current {
@@ -119,7 +157,7 @@ fn rewrite_operand(operand: &mut Operand, copies: &BTreeMap<u32, Operand>) {
     }
 }
 
-fn rewrite_place_operands(place: &mut Place, copies: &BTreeMap<u32, Operand>) {
+fn rewrite_place_operands(place: &mut Place, copies: &BTreeMap<LocalId, Operand>) {
     match place {
         Place::Local(_) | Place::Global(_) | Place::Deref(_) => {}
         Place::Index { base, index, .. } => {
@@ -132,12 +170,12 @@ fn rewrite_place_operands(place: &mut Place, copies: &BTreeMap<u32, Operand>) {
 fn simple_replacement(
     operand: &Operand,
     assigned: LocalId,
-    address_taken: &BTreeSet<u32>,
+    address_taken: &BTreeSet<LocalId>,
 ) -> Option<Operand> {
     match operand {
         Operand::Const(_) => Some(operand.clone()),
         Operand::Copy(place) => match place.as_ref() {
-            Place::Local(local) if *local != assigned && !address_taken.contains(&local.raw()) => {
+            Place::Local(local) if *local != assigned && !address_taken.contains(local) => {
                 Some(operand.clone())
             }
             _ => None,
@@ -147,8 +185,8 @@ fn simple_replacement(
 }
 
 fn retain_safe_across_memory_write(
-    copies: &mut BTreeMap<u32, Operand>,
-    address_taken: &BTreeSet<u32>,
+    copies: &mut BTreeMap<LocalId, Operand>,
+    address_taken: &BTreeSet<LocalId>,
 ) {
     copies.retain(|assigned, operand| {
         !address_taken.contains(assigned)
@@ -156,18 +194,18 @@ fn retain_safe_across_memory_write(
     });
 }
 
-fn operand_safe_across_memory_write(operand: &Operand, address_taken: &BTreeSet<u32>) -> bool {
+fn operand_safe_across_memory_write(operand: &Operand, address_taken: &BTreeSet<LocalId>) -> bool {
     match operand {
         Operand::Const(_) => true,
         Operand::Copy(place) => matches!(
             place.as_ref(),
-            Place::Local(local) if !address_taken.contains(&local.raw())
+            Place::Local(local) if !address_taken.contains(local)
         ),
         Operand::Move(_) => false,
     }
 }
 
-fn address_taken_locals(function: &MirFunction) -> BTreeSet<u32> {
+fn address_taken_locals(function: &MirFunction) -> BTreeSet<LocalId> {
     let mut locals = BTreeSet::new();
     for (_, block) in function.blocks.iter() {
         for statement in &block.statements {
@@ -183,34 +221,38 @@ fn address_taken_locals(function: &MirFunction) -> BTreeSet<u32> {
     locals
 }
 
-fn mark_addressed_place(place: &Place, out: &mut BTreeSet<u32>) {
+fn mark_addressed_place(place: &Place, out: &mut BTreeSet<LocalId>) {
     match place {
         Place::Local(local) => {
-            out.insert(local.raw());
+            out.insert(*local);
         }
         Place::Global(_) | Place::Deref(_) => {}
         Place::Index { base, .. } => mark_addressed_place(base, out),
     }
 }
 
-fn kill_local(local: LocalId, copies: &mut BTreeMap<u32, Operand>) {
-    copies.remove(&local.raw());
-    copies.retain(|_, operand| !operand_mentions_local(operand, local));
+fn kill_local(local: LocalId, copies: &mut BTreeMap<LocalId, Operand>) {
+    copies.remove(&local);
+    copies.retain(|_, operand| !operand_value_uses_local(operand, local));
 }
 
-fn operand_mentions_local(operand: &Operand, local: LocalId) -> bool {
-    match operand {
-        Operand::Const(_) => false,
-        Operand::Copy(place) | Operand::Move(place) => place_mentions_local(place, local),
+#[derive(Clone, Copy)]
+enum CopyPropReject {
+    AddressTaken,
+    UnsupportedValue,
+}
+
+impl RejectReason for CopyPropReject {
+    fn class(self) -> RejectClass {
+        match self {
+            Self::AddressTaken | Self::UnsupportedValue => RejectClass::Capability,
+        }
     }
-}
 
-fn place_mentions_local(place: &Place, local: LocalId) -> bool {
-    match place {
-        Place::Local(candidate) | Place::Deref(candidate) => *candidate == local,
-        Place::Global(_) => false,
-        Place::Index { base, index, .. } => {
-            place_mentions_local(base, local) || operand_mentions_local(index, local)
+    fn counter_name(self) -> &'static str {
+        match self {
+            Self::AddressTaken => "rejected_address_taken",
+            Self::UnsupportedValue => "rejected_value",
         }
     }
 }

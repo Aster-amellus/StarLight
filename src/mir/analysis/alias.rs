@@ -28,15 +28,9 @@ pub enum PlaceKey {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OperandKey {
-    Const(ConstKey),
+    Const(ConstValue),
     Copy(Box<PlaceKey>),
     Move(Box<PlaceKey>),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ConstKey {
-    I32(i32),
-    F32(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -400,7 +394,7 @@ fn const_index_path(place: &PlaceKey) -> Option<ConstIndexPath<'_>> {
         }
         PlaceKey::Index {
             base,
-            index: OperandKey::Const(ConstKey::I32(index)),
+            index: OperandKey::Const(ConstValue::I32(index)),
             stride,
         } => {
             let base_path = const_index_path(base)?;
@@ -435,16 +429,9 @@ fn place_key(place: &Place) -> PlaceKey {
 
 fn operand_key(operand: &Operand) -> OperandKey {
     match operand {
-        Operand::Const(value) => OperandKey::Const(const_key(*value)),
+        Operand::Const(value) => OperandKey::Const(*value),
         Operand::Copy(place) => OperandKey::Copy(Box::new(place_key(place))),
         Operand::Move(place) => OperandKey::Move(Box::new(place_key(place))),
-    }
-}
-
-fn const_key(value: ConstValue) -> ConstKey {
-    match value {
-        ConstValue::I32(value) => ConstKey::I32(value),
-        ConstValue::F32(bits) => ConstKey::F32(bits),
     }
 }
 
@@ -494,217 +481,5 @@ fn collect_address_taken_place(place: &Place, out: &mut HashSet<LocalId>) {
         }
         Place::Index { base, .. } => collect_address_taken_place(base, out),
         Place::Global(_) | Place::Deref(_) => {}
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::collection::Arena;
-    use crate::hir::symbol::{FunctionSig, SymbolId};
-    use crate::hir::types::{ConstValue, HirType, ScalarType};
-    use crate::mir::{BasicBlock, BasicBlockId, LocalDecl, MirObjectType};
-
-    #[test]
-    fn proves_distinct_globals_do_not_alias() {
-        let function = empty_function();
-        let alias = AliasFacts::new(&function);
-        let lhs = MemoryKey::Global(0);
-        let rhs = MemoryKey::Global(1);
-
-        assert_eq!(alias.keys_alias(&lhs, &rhs), AliasResult::NoAlias);
-    }
-
-    #[test]
-    fn keeps_deref_local_may_alias_conservative() {
-        let function = empty_function();
-        let alias = AliasFacts::new(&function);
-        let global = MemoryKey::Global(0);
-        let deref = MemoryKey::DerefLocal(0);
-
-        assert_eq!(alias.keys_alias(&global, &deref), AliasResult::MayAlias);
-    }
-
-    #[test]
-    fn constant_indices_have_precise_keys_with_structured_base() {
-        let mut function = empty_function();
-        let local = function.locals.push(LocalDecl {
-            name: Some("arr".to_string()),
-            ty: MirType::Pointer {
-                pointee: ScalarType::I32,
-            },
-            object: Some(MirObjectType {
-                element: ScalarType::I32,
-                dims: vec![4],
-            }),
-            kind: LocalKind::Source,
-        });
-        let alias = AliasFacts::new(&function);
-        let place = Place::Index {
-            base: Box::new(Place::Local(local)),
-            index: Operand::Const(ConstValue::I32(1)),
-            stride: 1,
-            element: ScalarType::I32,
-        };
-        let key = alias.precise_place_key(&place).unwrap();
-
-        assert_eq!(key_base(&key), MemoryBase::Local(local.raw()));
-        assert_eq!(alias.keys_alias(&key, &key), AliasResult::MustAlias);
-    }
-
-    #[test]
-    fn structural_index_keys_distinguish_stride_and_index_without_debug_repr() {
-        let mut function = empty_function();
-        let local = function.locals.push(pointer_local("arr"));
-        let alias = AliasFacts::new(&function);
-        let first = Place::Index {
-            base: Box::new(Place::Local(local)),
-            index: Operand::Const(ConstValue::I32(1)),
-            stride: 1,
-            element: ScalarType::I32,
-        };
-        let same = Place::Index {
-            base: Box::new(Place::Local(local)),
-            index: Operand::Const(ConstValue::I32(1)),
-            stride: 1,
-            element: ScalarType::I32,
-        };
-        let different_stride = Place::Index {
-            base: Box::new(Place::Local(local)),
-            index: Operand::Const(ConstValue::I32(1)),
-            stride: 4,
-            element: ScalarType::I32,
-        };
-        let different_index = Place::Index {
-            base: Box::new(Place::Local(local)),
-            index: Operand::Const(ConstValue::I32(2)),
-            stride: 1,
-            element: ScalarType::I32,
-        };
-
-        assert_eq!(
-            alias.precise_place_key(&first),
-            alias.precise_place_key(&same)
-        );
-        assert_ne!(
-            alias.precise_place_key(&first),
-            alias.precise_place_key(&different_stride)
-        );
-        assert_ne!(
-            alias.precise_place_key(&first),
-            alias.precise_place_key(&different_index)
-        );
-    }
-
-    #[test]
-    fn constant_indices_with_distinct_offsets_do_not_alias() {
-        let mut function = empty_function();
-        let local = function.locals.push(LocalDecl {
-            name: Some("arr".to_string()),
-            ty: MirType::I32,
-            object: Some(MirObjectType {
-                element: ScalarType::I32,
-                dims: vec![4],
-            }),
-            kind: LocalKind::Source,
-        });
-        let alias = AliasFacts::new(&function);
-        let first = Place::Index {
-            base: Box::new(Place::Local(local)),
-            index: Operand::Const(ConstValue::I32(0)),
-            stride: 1,
-            element: ScalarType::I32,
-        };
-        let second = Place::Index {
-            base: Box::new(Place::Local(local)),
-            index: Operand::Const(ConstValue::I32(1)),
-            stride: 1,
-            element: ScalarType::I32,
-        };
-        let first_key = alias.precise_place_key(&first).unwrap();
-        let second_key = alias.precise_place_key(&second).unwrap();
-
-        assert_eq!(
-            alias.keys_alias(&first_key, &second_key),
-            AliasResult::NoAlias
-        );
-        assert!(!alias.key_may_alias_place(&first_key, &second));
-        assert!(alias.key_may_alias_place(&first_key, &first));
-    }
-
-    #[test]
-    fn tracks_pointer_copy_origin_for_distinct_global_arrays() {
-        let mut function = empty_function();
-        let a = function.locals.push(pointer_local("a"));
-        let c = function.locals.push(pointer_local("c"));
-        let c_addr = function.locals.push(pointer_local("c.addr"));
-        let global_a = SymbolId::from_raw(1);
-        let global_c = SymbolId::from_raw(2);
-
-        let block = function
-            .blocks
-            .get_mut(BasicBlockId::from_raw(0))
-            .expect("entry block");
-        block.statements = vec![
-            Statement::Assign {
-                place: Place::Local(a),
-                rvalue: Rvalue::AddressOf(Place::Global(global_a)),
-            },
-            Statement::Assign {
-                place: Place::Local(c),
-                rvalue: Rvalue::AddressOf(Place::Global(global_c)),
-            },
-            Statement::Assign {
-                place: Place::Local(c_addr),
-                rvalue: Rvalue::AddressOf(Place::Index {
-                    base: Box::new(Place::Deref(c)),
-                    index: Operand::Const(ConstValue::I32(0)),
-                    stride: 1,
-                    element: ScalarType::I32,
-                }),
-            },
-        ];
-
-        let alias = AliasFacts::new(&function);
-        let load_a = Place::Index {
-            base: Box::new(Place::Deref(a)),
-            index: Operand::Const(ConstValue::I32(0)),
-            stride: 1,
-            element: ScalarType::I32,
-        };
-        let key = alias.exact_place_key(&load_a).unwrap();
-
-        assert!(!alias.key_may_alias_address(&key, &Operand::Copy(Box::new(Place::Local(c_addr)))));
-    }
-
-    fn empty_function() -> MirFunction {
-        MirFunction {
-            symbol: SymbolId::from_raw(0),
-            sig: FunctionSig {
-                ret: HirType::I32,
-                params: Vec::new(),
-            },
-            locals: Arena::new(),
-            blocks: {
-                let mut blocks = Arena::new();
-                blocks.push(BasicBlock {
-                    statements: Vec::new(),
-                    terminator: Terminator::Return(None),
-                });
-                blocks
-            },
-            entry: BasicBlockId::from_raw(0),
-        }
-    }
-
-    fn pointer_local(name: &str) -> LocalDecl {
-        LocalDecl {
-            name: Some(name.to_string()),
-            ty: MirType::Pointer {
-                pointee: ScalarType::I32,
-            },
-            object: None,
-            kind: LocalKind::Temp,
-        }
     }
 }

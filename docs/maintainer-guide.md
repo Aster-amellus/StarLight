@@ -13,7 +13,7 @@ src/frontend.rs
 src/frontend/
 src/hir/lib.rs
 src/mir/lib.rs
-src/ssa/lib.rs
+src/mir/ssa/lib.rs
 src/lir/lib.rs
 src/codegen.rs
 src/codegen/
@@ -53,9 +53,16 @@ compiler input.sy --emit-lir -o output.lir
    pub struct MyPass;
 
    impl MirPass for MyPass {
-       fn name(&self) -> &'static str { "my-pass" }
-       fn run(&mut self, program: &mut MirProgram) -> Result<(), CompileError> {
-           Ok(())
+       fn info(&self) -> PassInfo {
+           PassInfo::new("my-pass")
+       }
+
+       fn run_with_context(
+           &mut self,
+           program: &mut MirProgram,
+           ctx: &mut MirPassContext,
+       ) -> Result<PreservedAnalyses, CompileError> {
+           Ok(PreservedAnalyses::All)
        }
    }
    ```
@@ -74,20 +81,23 @@ Pass 内必须维护：
 - 删除或重建 block/local 后 remap ID。
 - 不把可能 may-alias 的内存操作当 no-alias。
 
-MIR pass runner 位于 `src/mir/pass_manager.rs`。现阶段 `MirPass::run`
-仍是兼容入口；需要统计或 analysis invalidation 时，可以覆盖
-`run_with_context` 并返回 `PreservedAnalyses`。新增 pass 先返回
-`PreservedAnalyses::None` 是安全默认值，等 pass 的保留分析能被证明后再收窄。
+MIR pass runner 位于 `src/mir/pass_manager.rs`。`MirPass::run_with_context`
+是必需入口，`run()` 只是兼容 wrapper。新增 stable pass 必须声明
+`PassInfo`，并通过 `ChangeSet` 推导 analysis invalidation；没有改动时应保留
+全部分析，不要用默认全量失效掩盖 pass 的真实行为。
 
 调试命令：
 
 ```sh
 compiler testcase.sy -S -O1 -o /tmp/testcase.s --verify-each
+compiler testcase.sy -S -O1 -o /tmp/testcase.s --verify-mir-each
+compiler testcase.sy --emit-ssa -O1 -o /tmp/testcase.ssa --verify-ssa-each
+compiler testcase.sy --emit-lir -O1 -o /tmp/testcase.lir --verify-lir
 compiler testcase.sy -S -O1 -o /tmp/testcase.s --dump-before simplify-cfg --dump-after simplify-cfg
 compiler testcase.sy -S -O1 -o /tmp/testcase.s --print-pass-stats --time-passes
 ```
 
-这些 flag 只影响 MIR O1 pipeline 的 stderr 诊断，不改变默认输出文件。
+这些 flag 只影响验证和 stderr 诊断，不改变默认输出文件。
 
 ## 添加 LIR 或 Machine 优化
 
@@ -96,7 +106,7 @@ compiler testcase.sy -S -O1 -o /tmp/testcase.s --print-pass-stats --time-passes
 1. MIR 能证明的语义优化放 MIR。
 2. SSA value-level cleanup 放 SSA。
 3. 虚拟寄存器和 frame object 层面的 cleanup 放 LIR。
-4. 物理寄存器、真实指令、ABI、frame、compression 放 Machine/RISC-V。
+4. 物理寄存器、真实指令、ABI、frame、Machine emission 放 Machine/RISC-V。
 
 不要在 assembly string cleanup 中实现需要语义证明的优化。那里只适合：
 

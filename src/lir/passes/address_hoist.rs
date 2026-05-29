@@ -1,7 +1,6 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use super::copy_propagation::copy_vreg;
-use super::local_cse::{collect_place_vregs, place_key};
 use super::*;
 
 #[derive(Debug, Clone)]
@@ -22,9 +21,9 @@ pub(super) fn hoist_repeated_index_bases(function: &mut LirFunction) -> bool {
         }
 
         let mut rewritten = Vec::with_capacity(block.statements.len());
-        let mut hoisted = HashMap::<String, VRegId>::new();
+        let mut hoisted = BTreeMap::<LirPlace, VRegId>::new();
         for (index, mut statement) in block.statements.drain(..).enumerate() {
-            let mut replacements = HashMap::<String, VRegId>::new();
+            let mut replacements = BTreeMap::<LirPlace, VRegId>::new();
             for (key, place) in candidates
                 .iter()
                 .filter(|(_, candidate)| candidate.first_statement == index)
@@ -67,8 +66,10 @@ pub(super) fn hoist_repeated_index_bases(function: &mut LirFunction) -> bool {
     changed
 }
 
-fn repeated_block_index_bases(statements: &[LirStatement]) -> BTreeMap<String, IndexBaseCandidate> {
-    let mut candidates = BTreeMap::<String, IndexBaseCandidate>::new();
+fn repeated_block_index_bases(
+    statements: &[LirStatement],
+) -> BTreeMap<LirPlace, IndexBaseCandidate> {
+    let mut candidates = BTreeMap::<LirPlace, IndexBaseCandidate>::new();
     for (index, statement) in statements.iter().enumerate() {
         collect_statement_index_base_candidates(statement, index, &mut candidates);
     }
@@ -84,7 +85,7 @@ fn repeated_block_index_bases(statements: &[LirStatement]) -> BTreeMap<String, I
 fn collect_statement_index_base_candidates(
     statement: &LirStatement,
     statement_index: usize,
-    candidates: &mut BTreeMap<String, IndexBaseCandidate>,
+    candidates: &mut BTreeMap<LirPlace, IndexBaseCandidate>,
 ) {
     match statement {
         LirStatement::Assign { place, rvalue } => {
@@ -104,7 +105,7 @@ fn collect_statement_index_base_candidates(
 fn collect_rvalue_index_base_candidates(
     rvalue: &LirRvalue,
     statement_index: usize,
-    candidates: &mut BTreeMap<String, IndexBaseCandidate>,
+    candidates: &mut BTreeMap<LirPlace, IndexBaseCandidate>,
 ) {
     match rvalue {
         LirRvalue::Use(operand) => {
@@ -126,7 +127,7 @@ fn collect_rvalue_index_base_candidates(
 fn collect_operand_index_base_candidates(
     operand: &LirOperand,
     statement_index: usize,
-    candidates: &mut BTreeMap<String, IndexBaseCandidate>,
+    candidates: &mut BTreeMap<LirPlace, IndexBaseCandidate>,
 ) {
     match operand {
         LirOperand::Copy(place) | LirOperand::Move(place) => {
@@ -139,12 +140,12 @@ fn collect_operand_index_base_candidates(
 fn collect_place_index_base_candidates(
     place: &LirPlace,
     statement_index: usize,
-    candidates: &mut BTreeMap<String, IndexBaseCandidate>,
+    candidates: &mut BTreeMap<LirPlace, IndexBaseCandidate>,
 ) {
     match place {
         LirPlace::Index { base, index, .. } => {
             if matches!(base.as_ref(), LirPlace::Index { .. }) {
-                let key = place_key(base);
+                let key = base.as_ref().clone();
                 let mut deps = Vec::new();
                 collect_place_vregs(base, &mut deps);
                 candidates
@@ -216,7 +217,7 @@ fn statement_defines_any(statement: &LirStatement, deps: &[VRegId]) -> bool {
 
 pub(super) fn rewrite_statement_index_bases(
     statement: &mut LirStatement,
-    replacements: &HashMap<String, VRegId>,
+    replacements: &BTreeMap<LirPlace, VRegId>,
 ) {
     match statement {
         LirStatement::Assign { place, rvalue } => {
@@ -233,7 +234,7 @@ pub(super) fn rewrite_statement_index_bases(
 
 pub(super) fn rewrite_rvalue_index_bases(
     rvalue: &mut LirRvalue,
-    replacements: &HashMap<String, VRegId>,
+    replacements: &BTreeMap<LirPlace, VRegId>,
 ) {
     match rvalue {
         LirRvalue::Use(operand) => rewrite_operand_index_bases(operand, replacements),
@@ -252,7 +253,7 @@ pub(super) fn rewrite_rvalue_index_bases(
 
 pub(super) fn rewrite_operand_index_bases(
     operand: &mut LirOperand,
-    replacements: &HashMap<String, VRegId>,
+    replacements: &BTreeMap<LirPlace, VRegId>,
 ) {
     match operand {
         LirOperand::Copy(place) | LirOperand::Move(place) => {
@@ -264,12 +265,11 @@ pub(super) fn rewrite_operand_index_bases(
 
 pub(super) fn rewrite_place_index_bases(
     place: &mut LirPlace,
-    replacements: &HashMap<String, VRegId>,
+    replacements: &BTreeMap<LirPlace, VRegId>,
 ) {
     match place {
         LirPlace::Index { base, index, .. } => {
-            let key = place_key(base);
-            if let Some(addr) = replacements.get(&key).copied() {
+            if let Some(addr) = replacements.get(base.as_ref()).copied() {
                 **base = LirPlace::Deref(Box::new(copy_vreg(addr)));
             } else {
                 rewrite_place_index_bases(base, replacements);
@@ -278,6 +278,31 @@ pub(super) fn rewrite_place_index_bases(
         }
         LirPlace::Deref(address) => rewrite_operand_index_bases(address, replacements),
         LirPlace::VReg(_) | LirPlace::FrameObject(_) | LirPlace::Global(_) => {}
+    }
+}
+
+fn collect_place_vregs(place: &LirPlace, out: &mut Vec<VRegId>) {
+    match place {
+        LirPlace::VReg(vreg) => push_unique_vreg(out, *vreg),
+        LirPlace::Deref(address) => collect_operand_vregs(address, out),
+        LirPlace::Index { base, index, .. } => {
+            collect_place_vregs(base, out);
+            collect_operand_vregs(index, out);
+        }
+        LirPlace::FrameObject(_) | LirPlace::Global(_) => {}
+    }
+}
+
+fn collect_operand_vregs(operand: &LirOperand, out: &mut Vec<VRegId>) {
+    match operand {
+        LirOperand::Copy(place) | LirOperand::Move(place) => collect_place_vregs(place, out),
+        LirOperand::Const(_) => {}
+    }
+}
+
+fn push_unique_vreg(vregs: &mut Vec<VRegId>, vreg: VRegId) {
+    if !vregs.contains(&vreg) {
+        vregs.push(vreg);
     }
 }
 
