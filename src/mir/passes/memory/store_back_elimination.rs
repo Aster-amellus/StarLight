@@ -1,5 +1,5 @@
 use crate::error::CompileError;
-use crate::mir::analysis::alias::{AliasFacts, AliasResult, MemoryKey};
+use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
@@ -76,11 +76,11 @@ fn eliminate_function(
                 Statement::Assign { place, rvalue } => {
                     // If the store value is a tracked source load, use the local
                     // so same-value alias stores do not kill the load fact.
-                    if let Some(value_local) = loaded_value_for_source(rvalue, &loaded, alias) {
+                    if let Some(value_local) = loaded_value_for_source(rvalue, &loaded) {
                         *rvalue = Rvalue::Use(local_operand(value_local));
                         load_forwards += 1;
                     }
-                    if redundant_store_back(place, rvalue, &loaded, alias) {
+                    if redundant_store_back(place, rvalue, &loaded) {
                         remove[index] = true;
                         stores_removed += 1;
                     } else {
@@ -145,12 +145,7 @@ fn loaded_source_place(rvalue: &Rvalue) -> Option<&Place> {
     }
 }
 
-fn redundant_store_back(
-    place: &Place,
-    rvalue: &Rvalue,
-    loaded: &[TrackedLoad],
-    alias: &AliasFacts,
-) -> bool {
+fn redundant_store_back(place: &Place, rvalue: &Rvalue, loaded: &[TrackedLoad]) -> bool {
     let Some(value_local) = rvalue_value_local(rvalue) else {
         return false;
     };
@@ -161,35 +156,17 @@ fn redundant_store_back(
     else {
         return false;
     };
-    if place != &candidate.source {
-        let Some(key) = memory_key(place, alias) else {
-            return false;
-        };
-        return alias.keys_alias(&candidate.key, &key) == AliasResult::MustAlias;
-    }
-    true
+    place == &candidate.source
 }
 
-fn loaded_value_for_source(
-    rvalue: &Rvalue,
-    loaded: &[TrackedLoad],
-    alias: &AliasFacts,
-) -> Option<LocalId> {
+fn loaded_value_for_source(rvalue: &Rvalue, loaded: &[TrackedLoad]) -> Option<LocalId> {
     let source = loaded_source_place(rvalue)?;
+    // Alias keys may collapse neighboring pointer-walk elements to the same
+    // base; only reuse a tracked load when the source place is unchanged.
     loaded
         .iter()
-        .find(|candidate| source_matches_loaded_value(source, &candidate.value, alias))
+        .find(|candidate| source == &candidate.value.source)
         .map(|candidate| candidate.local)
-}
-
-fn source_matches_loaded_value(source: &Place, loaded: &LoadedValue, alias: &AliasFacts) -> bool {
-    if source == &loaded.source {
-        return true;
-    }
-    let Some(key) = memory_key(source, alias) else {
-        return false;
-    };
-    alias.keys_alias(&loaded.key, &key) == AliasResult::MustAlias
 }
 
 fn apply_memory_write(

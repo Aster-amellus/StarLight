@@ -5381,6 +5381,53 @@ fn redundant_store_back_elim_forwards_repeated_load_before_store_back() {
 }
 
 #[test]
+fn redundant_store_back_elim_keeps_pointer_walk_swap() {
+    let mut locals = Arena::new();
+    let ptr = push_temp_pointer_local(&mut locals, "ptr");
+    let value = push_temp_i32_local(&mut locals, "value");
+    let current = Place::Deref(ptr);
+    let next = Place::Index {
+        base: Box::new(current.clone()),
+        index: const_i32(1),
+        stride: 1,
+        element: ScalarType::I32,
+    };
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(value),
+                rvalue: Rvalue::Use(copy_place(next.clone())),
+            },
+            Statement::Assign {
+                place: next.clone(),
+                rvalue: Rvalue::Use(copy_place(current.clone())),
+            },
+            Statement::Assign {
+                place: current.clone(),
+                rvalue: Rvalue::Use(copy_local(value)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(value))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = RedundantStoreBackElim;
+    let mut ctx = MirPassContext::new(MirPassDebugOptions::default());
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        ctx.stats
+            .counter("store-back-elimination", "stores_removed"),
+        0
+    );
+    assert_eq!(test_block(&program.functions[0], 0).statements.len(), 3);
+}
+
+#[test]
 fn redundant_store_back_elim_keeps_store_back_after_different_alias_write() {
     let mut locals = Arena::new();
     let i = push_i32_local(&mut locals, "i");
