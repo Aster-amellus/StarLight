@@ -4372,7 +4372,7 @@ fn inline_small_rejects_recursive_candidates() {
 }
 
 #[test]
-fn inline_self_recursive_once_expands_one_current_level() {
+fn inline_self_recursive_once_expands_bounded_current_levels() {
     let mut symbols = SymbolTable::new();
     let recursive = symbols.alloc(function_symbol(
         "recursive",
@@ -4424,7 +4424,7 @@ fn inline_self_recursive_once_expands_one_current_level() {
     }
 
     let function = &program.functions[0];
-    assert!(function.blocks.len() > 2);
+    assert!(function.blocks.len() > 4);
     assert!(matches!(
         test_block(function, 0).terminator,
         Terminator::Goto(_)

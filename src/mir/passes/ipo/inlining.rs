@@ -25,9 +25,11 @@ const MAX_TINY_LEAF_CALLER_BLOCKS_AFTER_INLINE: usize = 256;
 const MAX_TINY_LEAF_CALLER_STATEMENTS_AFTER_INLINE: usize = 4096;
 const MAX_SELF_RECURSIVE_INLINE_BLOCKS: usize = 16;
 const MAX_SELF_RECURSIVE_INLINE_STATEMENTS: usize = 96;
-const MAX_SELF_RECURSIVE_INLINE_SITES: usize = 2;
-const MAX_SELF_RECURSIVE_BLOCKS_AFTER_INLINE: usize = 64;
-const MAX_SELF_RECURSIVE_STATEMENTS_AFTER_INLINE: usize = 512;
+const MAX_SELF_RECURSIVE_INLINE_SITES_IN_SEED: usize = 2;
+const MAX_SELF_RECURSIVE_INLINE_SITES_PER_ROUND: usize = 4;
+const MAX_SELF_RECURSIVE_INLINE_ROUNDS: usize = 2;
+const MAX_SELF_RECURSIVE_BLOCKS_AFTER_INLINE: usize = 96;
+const MAX_SELF_RECURSIVE_STATEMENTS_AFTER_INLINE: usize = 768;
 
 #[derive(Clone)]
 struct InlineSite {
@@ -67,16 +69,21 @@ impl MirPass for InlineSelfRecursiveOnce {
         ctx: &mut MirPassContext,
     ) -> Result<PreservedAnalyses, CompileError> {
         let mut changed_functions = 0usize;
+        let mut inlined_calls = 0usize;
         for function in &mut program.functions {
-            if inline_self_recursive_once(function)? {
+            let function_inlined = inline_self_recursive_bounded(function)?;
+            if function_inlined != 0 {
                 changed_functions += 1;
+                inlined_calls += function_inlined;
             }
         }
         ctx.stats
             .inc(self.info().name, "changed_functions", changed_functions);
+        ctx.stats
+            .inc(self.info().name, "inlined_calls", inlined_calls);
         Ok(ChangeSet::cfg()
             .union(ChangeSet::locals())
-            .preserved_if(changed_functions != 0))
+            .preserved_if(inlined_calls != 0))
     }
 }
 
@@ -149,24 +156,42 @@ fn inline_function(
     Ok(inlined)
 }
 
-fn inline_self_recursive_once(function: &mut MirFunction) -> Result<bool, CompileError> {
-    let sites = self_recursive_inline_sites(function);
-    if !self_recursive_inline_is_profitable(function, &sites) {
-        return Ok(false);
+fn inline_self_recursive_bounded(function: &mut MirFunction) -> Result<usize, CompileError> {
+    let seed_sites = self_recursive_inline_sites(function);
+    if !self_recursive_seed_is_profitable(function, &seed_sites) {
+        return Ok(0);
     }
 
-    let callee = function.clone();
-    for site in sites {
-        inline_call(
-            function,
-            site.block,
-            &callee,
-            &site.args,
-            site.destination.as_ref(),
-            site.target,
-        )?;
+    // Reuse the original frame as the seed. Inlining the already-expanded
+    // function would square the body size instead of deepening one level.
+    let seed = function.clone();
+    let seed_statements = function_statement_count(&seed);
+    let mut inlined = 0usize;
+    for _ in 0..MAX_SELF_RECURSIVE_INLINE_ROUNDS {
+        let sites = self_recursive_inline_sites(function);
+        if sites.is_empty() {
+            break;
+        }
+        let sites = sites
+            .into_iter()
+            .take(MAX_SELF_RECURSIVE_INLINE_SITES_PER_ROUND)
+            .collect::<Vec<_>>();
+        if !self_recursive_round_is_profitable(function, &seed, seed_statements, sites.len()) {
+            break;
+        }
+        for site in sites {
+            inline_call(
+                function,
+                site.block,
+                &seed,
+                &site.args,
+                site.destination.as_ref(),
+                site.target,
+            )?;
+            inlined += 1;
+        }
     }
-    Ok(true)
+    Ok(inlined)
 }
 
 fn self_recursive_inline_sites(function: &MirFunction) -> Vec<InlineSite> {
@@ -193,8 +218,8 @@ fn self_recursive_inline_sites(function: &MirFunction) -> Vec<InlineSite> {
         .collect()
 }
 
-fn self_recursive_inline_is_profitable(function: &MirFunction, sites: &[InlineSite]) -> bool {
-    if sites.is_empty() || sites.len() > MAX_SELF_RECURSIVE_INLINE_SITES {
+fn self_recursive_seed_is_profitable(function: &MirFunction, sites: &[InlineSite]) -> bool {
+    if sites.is_empty() || sites.len() > MAX_SELF_RECURSIVE_INLINE_SITES_IN_SEED {
         return false;
     }
     if function.blocks.len() > MAX_SELF_RECURSIVE_INLINE_BLOCKS {
@@ -215,10 +240,23 @@ fn self_recursive_inline_is_profitable(function: &MirFunction, sites: &[InlineSi
     if statements > MAX_SELF_RECURSIVE_INLINE_STATEMENTS {
         return false;
     }
-    let added_blocks = function.blocks.len().saturating_mul(sites.len());
-    let added_statements = statements.saturating_mul(sites.len());
+    self_recursive_round_is_profitable(function, function, statements, sites.len())
+}
+
+fn self_recursive_round_is_profitable(
+    function: &MirFunction,
+    seed: &MirFunction,
+    seed_statements: usize,
+    site_count: usize,
+) -> bool {
+    if site_count == 0 || site_count > MAX_SELF_RECURSIVE_INLINE_SITES_PER_ROUND {
+        return false;
+    }
+    let added_blocks = seed.blocks.len().saturating_mul(site_count);
+    let added_statements = seed_statements.saturating_mul(site_count);
     function.blocks.len() + added_blocks <= MAX_SELF_RECURSIVE_BLOCKS_AFTER_INLINE
-        && statements + added_statements <= MAX_SELF_RECURSIVE_STATEMENTS_AFTER_INLINE
+        && function_statement_count(function) + added_statements
+            <= MAX_SELF_RECURSIVE_STATEMENTS_AFTER_INLINE
 }
 
 fn inline_call_is_profitable(caller: &MirFunction, callee: &MirFunction) -> bool {
