@@ -57,13 +57,14 @@ fn eliminate_function(
 ) -> Result<ChangeSet, CompileError> {
     let alias = analyses.alias();
     let mut stores_removed = 0usize;
+    let mut load_forwards = 0usize;
     for block_id in function.blocks.ids().collect::<Vec<_>>() {
         let Some(block) = function.blocks.get_mut(block_id) else {
             continue;
         };
         let mut loaded = Vec::new();
         let mut remove = vec![false; block.statements.len()];
-        for (index, statement) in block.statements.iter().enumerate() {
+        for (index, statement) in block.statements.iter_mut().enumerate() {
             match statement {
                 Statement::Assign {
                     place: Place::Local(local),
@@ -73,6 +74,12 @@ fn eliminate_function(
                     record_loaded_value(*local, rvalue, &mut loaded, alias);
                 }
                 Statement::Assign { place, rvalue } => {
+                    // If the store value is a tracked source load, use the local
+                    // so same-value alias stores do not kill the load fact.
+                    if let Some(value_local) = loaded_value_for_source(rvalue, &loaded, alias) {
+                        *rvalue = Rvalue::Use(local_operand(value_local));
+                        load_forwards += 1;
+                    }
                     if redundant_store_back(place, rvalue, &loaded, alias) {
                         remove[index] = true;
                         stores_removed += 1;
@@ -96,7 +103,8 @@ fn eliminate_function(
         });
     }
     counters.add("stores_removed", stores_removed);
-    Ok(if stores_removed > 0 {
+    counters.add("load_forwards", load_forwards);
+    Ok(if stores_removed > 0 || load_forwards > 0 {
         ChangeSet::memory()
     } else {
         ChangeSet::none()
@@ -162,6 +170,28 @@ fn redundant_store_back(
     true
 }
 
+fn loaded_value_for_source(
+    rvalue: &Rvalue,
+    loaded: &[TrackedLoad],
+    alias: &AliasFacts,
+) -> Option<LocalId> {
+    let source = loaded_source_place(rvalue)?;
+    loaded
+        .iter()
+        .find(|candidate| source_matches_loaded_value(source, &candidate.value, alias))
+        .map(|candidate| candidate.local)
+}
+
+fn source_matches_loaded_value(source: &Place, loaded: &LoadedValue, alias: &AliasFacts) -> bool {
+    if source == &loaded.source {
+        return true;
+    }
+    let Some(key) = memory_key(source, alias) else {
+        return false;
+    };
+    alias.keys_alias(&loaded.key, &key) == AliasResult::MustAlias
+}
+
 fn apply_memory_write(
     place: &Place,
     value_local: Option<LocalId>,
@@ -213,6 +243,10 @@ fn operand_value_local(operand: &Operand) -> Option<LocalId> {
         },
         Operand::Const(_) | Operand::Move(_) => None,
     }
+}
+
+fn local_operand(local: LocalId) -> Operand {
+    Operand::Copy(Box::new(Place::Local(local)))
 }
 
 fn memory_key(place: &Place, alias: &AliasFacts) -> Option<MemoryKey> {

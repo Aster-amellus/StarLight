@@ -6,6 +6,8 @@ mod candidate;
 mod legality;
 #[path = "address_strength_reduction/rewrite.rs"]
 mod rewrite;
+#[path = "address_strength_reduction/runtime_stride.rs"]
+mod runtime_stride;
 
 use std::collections::HashSet;
 
@@ -143,20 +145,32 @@ fn optimize_loop(
         );
         if candidates.is_empty() {
             counters.inc("rejected_no_candidates");
-            continue;
+        } else {
+            counters.add("candidates_applied", candidates.len());
+            applied_any = true;
+            rewrite::apply(
+                function,
+                natural_loop,
+                rewrite::AddressStrengthReductionPlan {
+                    preheader,
+                    induction,
+                    affine_defs,
+                    candidates,
+                },
+            )?;
         }
-        counters.add("candidates_applied", candidates.len());
-        applied_any = true;
-        rewrite::apply(
+        let runtime_stride_applied = runtime_stride::apply(
             function,
             natural_loop,
-            rewrite::AddressStrengthReductionPlan {
-                preheader,
-                induction,
-                affine_defs,
-                candidates,
-            },
+            preheader,
+            induction.local,
+            induction.step,
+            &def_counts,
         )?;
+        if runtime_stride_applied > 0 {
+            counters.add("runtime_stride_candidates_applied", runtime_stride_applied);
+            applied_any = true;
+        }
     }
     Ok(applied_any)
 }

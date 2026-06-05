@@ -1157,6 +1157,141 @@ fn loop_address_strength_reduces_branchy_inner_loop() {
 }
 
 #[test]
+fn loop_address_strength_reduces_triangular_runtime_stride_store() {
+    let mut locals = Arena::new();
+    let i = push_i32_local(&mut locals, "i");
+    let j = push_i32_local(&mut locals, "j");
+    let colsize = push_i32_local(&mut locals, "colsize");
+    let cmp = push_temp_i32_local(&mut locals, "cmp");
+    let skip_cmp = push_temp_i32_local(&mut locals, "skip_cmp");
+    let product = push_temp_i32_local(&mut locals, "product");
+    let target = push_temp_i32_local(&mut locals, "target");
+    let next_store = push_temp_i32_local(&mut locals, "next_store");
+    let next_skip = push_temp_i32_local(&mut locals, "next_skip");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(i, 3), assign_i32(j, 0), assign_i32(colsize, 16)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(cmp),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(j), const_i32(8)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(cmp),
+            false_target: BasicBlockId::from_raw(6),
+            true_target: BasicBlockId::from_raw(3),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(skip_cmp),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(i), copy_local(j)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(skip_cmp),
+            false_target: BasicBlockId::from_raw(4),
+            true_target: BasicBlockId::from_raw(5),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(product),
+                rvalue: binary_i32(MirBinaryOp::Mul, copy_local(j), copy_local(colsize)),
+            },
+            Statement::Assign {
+                place: Place::Local(target),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(product), copy_local(i)),
+            },
+            Statement::Assign {
+                place: indexed_global_place(target),
+                rvalue: Rvalue::Use(copy_local(j)),
+            },
+            Statement::Assign {
+                place: Place::Local(next_store),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(j), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(j),
+                rvalue: Rvalue::Use(copy_local(next_store)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(next_skip),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(j), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(j),
+                rvalue: Rvalue::Use(copy_local(next_skip)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(j))),
+    });
+    let mut program = program_with_main(locals, blocks);
+
+    let mut pass = LoopAddressStrengthReduce;
+    let mut ctx = MirPassContext::new(MirPassDebugOptions::default());
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        ctx.stats.counter(
+            "address-strength-reduction",
+            "runtime_stride_candidates_applied"
+        ),
+        1
+    );
+    let function = &program.functions[0];
+    let ptr =
+        match function.locals.iter().find_map(|(id, local)| {
+            (local.name.as_deref() == Some("idx.runtime.ptr")).then_some(id)
+        }) {
+            Some(ptr) => ptr,
+            None => panic!("missing idx.runtime.ptr local"),
+        };
+    let store = test_block(function, 4);
+    assert!(store.statements.iter().any(|statement| {
+        matches!(
+            statement,
+            Statement::Assign {
+                place: Place::Deref(local),
+                ..
+            } if *local == ptr
+        )
+    }));
+    assert!(store.statements.iter().any(|statement| {
+        matches!(
+            statement,
+            Statement::Assign {
+                place: Place::Local(local),
+                rvalue: Rvalue::AddressOf(Place::Index {
+                    base,
+                    index,
+                    stride: 1,
+                    ..
+                }),
+            } if *local == ptr && base.as_ref() == &Place::Deref(ptr) && index == &copy_local(colsize)
+        )
+    }));
+}
+
+#[test]
 fn loop_address_strength_reduces_delayed_induction_copy_chain() {
     let mut locals = Arena::new();
     let i = push_i32_local(&mut locals, "i");
@@ -5041,6 +5176,66 @@ fn redundant_store_back_elim_removes_load_store_back_after_same_value_alias_stor
         panic!("{err}");
     }
 
+    assert_eq!(
+        ctx.stats
+            .counter("store-back-elimination", "stores_removed"),
+        1
+    );
+    let block = test_block(&program.functions[0], 0);
+    assert_eq!(
+        block.statements,
+        vec![
+            Statement::Assign {
+                place: Place::Local(value),
+                rvalue: Rvalue::Use(copy_place(source)),
+            },
+            Statement::Assign {
+                place: alias_target,
+                rvalue: Rvalue::Use(copy_local(value)),
+            },
+        ]
+    );
+}
+
+#[test]
+fn redundant_store_back_elim_forwards_repeated_load_before_store_back() {
+    let mut locals = Arena::new();
+    let i = push_i32_local(&mut locals, "i");
+    let j = push_i32_local(&mut locals, "j");
+    let value = push_temp_i32_local(&mut locals, "value");
+    let source = indexed_global_place(i);
+    let alias_target = indexed_global_place(j);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(value),
+                rvalue: Rvalue::Use(copy_place(source.clone())),
+            },
+            Statement::Assign {
+                place: alias_target.clone(),
+                rvalue: Rvalue::Use(copy_place(source.clone())),
+            },
+            Statement::Assign {
+                place: source.clone(),
+                rvalue: Rvalue::Use(copy_local(value)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(value))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = RedundantStoreBackElim;
+    let mut ctx = MirPassContext::new(MirPassDebugOptions::default());
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        ctx.stats.counter("store-back-elimination", "load_forwards"),
+        1
+    );
     assert_eq!(
         ctx.stats
             .counter("store-back-elimination", "stores_removed"),
