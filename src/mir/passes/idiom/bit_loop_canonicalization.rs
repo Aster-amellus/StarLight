@@ -5,6 +5,7 @@ use crate::hir::{ConstValue, GlobalInit, HirType, ScalarType, SymbolId};
 use crate::mir::analysis::range::{RangeFacts, RangeState};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
+use crate::mir::passes::call_cse::pure_function_symbols;
 use crate::mir::passes::framework::{AnalysisUsage, PassInfo};
 use crate::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirGlobal,
@@ -263,10 +264,14 @@ fn operand_is_nonnegative(
 }
 
 fn collect_bit_loop_candidates(program: &MirProgram) -> BTreeMap<SymbolId, BitLoopKind> {
+    let pure = pure_function_symbols(program);
     program
         .functions
         .iter()
         .filter_map(|function| {
+            if !pure.contains(&function.symbol.raw()) {
+                return None;
+            }
             classify_bit_loop_candidate(function).map(|kind| (function.symbol, kind))
         })
         .collect()

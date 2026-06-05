@@ -5341,6 +5341,23 @@ fn bit_loop_canonicalize_keeps_non_low_mask_and_call() {
 }
 
 #[test]
+fn bit_loop_canonicalize_keeps_impure_low_mask_and_candidate() {
+    let mut program = build_impure_low_mask_and_program();
+    let ctx = run_bit_loop_canonicalization_twice(&mut program);
+
+    let and_symbol = symbol_named(&program, "_and");
+    let main_function = function_named(&program, "main");
+    assert_eq!(
+        ctx.stats
+            .counter("bit-loop-canonicalization", "low_mask_and_calls"),
+        0
+    );
+    assert!(main_function.blocks.iter().any(|(_, block)| {
+        matches!(block.terminator, Terminator::Call { callee, .. } if callee == and_symbol)
+    }));
+}
+
+#[test]
 fn bit_loop_canonicalize_keeps_xor_without_nonnegative_operand() {
     let mut program = build_bit_loop_xor_program("x = getint();", "y = getint();");
     let ctx = run_bit_loop_canonicalization_twice(&mut program);
@@ -7079,6 +7096,46 @@ int main() {{
 "#
     );
     match build_mir(&source) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    }
+}
+
+fn build_impure_low_mask_and_program() -> MirProgram {
+    let source = r#"
+int side;
+
+int _and(int a, int b) {
+    int bit_a;
+    int bit_b;
+    int len;
+    int result;
+    int power;
+    len = 32;
+    result = 0;
+    power = 1;
+    while (len != 0) {
+        side = side + 1;
+        bit_a = a % 2;
+        bit_b = b % 2;
+        a = a / 2;
+        b = b / 2;
+        if (bit_a == 1 && bit_b == 1) {
+            result = result + power;
+        }
+        power = power * 2;
+        len = len - 1;
+    }
+    return result;
+}
+
+int main() {
+    int x;
+    x = getint();
+    return _and(x, 255);
+}
+"#;
+    match build_mir(source) {
         Ok(program) => program,
         Err(err) => panic!("{err}"),
     }
