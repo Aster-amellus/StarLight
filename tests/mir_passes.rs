@@ -5324,20 +5324,48 @@ fn bit_loop_canonicalize_rewrites_low_mask_and_dependent_xor() {
 }
 
 #[test]
-fn bit_loop_canonicalize_keeps_non_low_mask_and_call() {
+fn bit_loop_canonicalize_rewrites_non_low_mask_and_call() {
     let mut program = build_low_mask_and_xor_program(250, "y = getint();");
     let ctx = run_bit_loop_canonicalization_twice(&mut program);
 
     let and_symbol = symbol_named(&program, "_and");
     let main_function = function_named(&program, "main");
     assert_eq!(
-        ctx.stats
-            .counter("bit-loop-canonicalization", "low_mask_and_calls"),
-        0
+        ctx.stats.counter("bit-loop-canonicalization", "and_calls"),
+        1
     );
-    assert!(main_function.blocks.iter().any(|(_, block)| {
-        matches!(block.terminator, Terminator::Call { callee, .. } if callee == and_symbol)
+    assert!(main_function.blocks.iter().all(|(_, block)| {
+        !matches!(block.terminator, Terminator::Call { callee, .. } if callee == and_symbol)
     }));
+    assert!(function_has_binary(main_function, MirBinaryOp::BitAnd));
+}
+
+#[test]
+fn bit_loop_canonicalize_rewrites_dynamic_and_and_or() {
+    let mut program = build_dynamic_and_or_program();
+    let ctx = run_bit_loop_canonicalization_twice(&mut program);
+
+    let and_symbol = symbol_named(&program, "_and");
+    let or_symbol = symbol_named(&program, "_or");
+    let main_function = function_named(&program, "main");
+    assert_eq!(
+        ctx.stats
+            .counter("bit-loop-canonicalization", "calls_rewritten"),
+        2
+    );
+    assert_eq!(
+        ctx.stats.counter("bit-loop-canonicalization", "and_calls"),
+        1
+    );
+    assert_eq!(
+        ctx.stats.counter("bit-loop-canonicalization", "or_calls"),
+        1
+    );
+    assert!(main_function.blocks.iter().all(|(_, block)| {
+        !matches!(block.terminator, Terminator::Call { callee, .. } if callee == and_symbol || callee == or_symbol)
+    }));
+    assert!(function_has_binary(main_function, MirBinaryOp::BitAnd));
+    assert!(function_has_binary(main_function, MirBinaryOp::BitOr));
 }
 
 #[test]
@@ -7133,6 +7161,70 @@ int main() {
     int x;
     x = getint();
     return _and(x, 255);
+}
+"#;
+    match build_mir(source) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    }
+}
+
+fn build_dynamic_and_or_program() -> MirProgram {
+    let source = r#"
+int _and(int a, int b) {
+    int bit_a;
+    int bit_b;
+    int len;
+    int result;
+    int power;
+    len = 32;
+    result = 0;
+    power = 1;
+    while (len != 0) {
+        bit_a = a % 2;
+        bit_b = b % 2;
+        a = a / 2;
+        b = b / 2;
+        if (bit_a == 1 && bit_b == 1) {
+            result = result + power;
+        }
+        power = power * 2;
+        len = len - 1;
+    }
+    return result;
+}
+
+int _or(int a, int b) {
+    int bit_a;
+    int bit_b;
+    int len;
+    int result;
+    int power;
+    len = 32;
+    result = 0;
+    power = 1;
+    while (len != 0) {
+        bit_a = a % 2;
+        bit_b = b % 2;
+        a = a / 2;
+        b = b / 2;
+        if (bit_a == 1 || bit_b == 1) {
+            result = result + power;
+        }
+        power = power * 2;
+        len = len - 1;
+    }
+    return result;
+}
+
+int main() {
+    int x;
+    int y;
+    int z;
+    x = getint();
+    y = getint();
+    z = getint();
+    return _or(_and(x, y), z);
 }
 "#;
     match build_mir(source) {

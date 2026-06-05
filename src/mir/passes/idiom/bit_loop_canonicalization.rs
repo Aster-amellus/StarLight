@@ -16,7 +16,8 @@ pub struct BitLoopCanonicalize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BitLoopKind {
-    LowMaskAnd,
+    And,
+    Or,
     Xor,
 }
 
@@ -89,13 +90,15 @@ fn rewrite_program(
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct RewriteStats {
+    and_calls: usize,
     low_mask_and_calls: usize,
+    or_calls: usize,
     xor_calls: usize,
 }
 
 impl RewriteStats {
     fn total(self) -> usize {
-        self.low_mask_and_calls + self.xor_calls
+        self.and_calls + self.low_mask_and_calls + self.or_calls + self.xor_calls
     }
 
     fn record(self, ctx: &mut MirPassContext, pass_name: &str) {
@@ -106,6 +109,12 @@ impl RewriteStats {
             ctx.stats
                 .inc(pass_name, "low_mask_and_calls", self.low_mask_and_calls);
         }
+        if self.and_calls > 0 {
+            ctx.stats.inc(pass_name, "and_calls", self.and_calls);
+        }
+        if self.or_calls > 0 {
+            ctx.stats.inc(pass_name, "or_calls", self.or_calls);
+        }
         if self.xor_calls > 0 {
             ctx.stats.inc(pass_name, "xor_calls", self.xor_calls);
         }
@@ -114,7 +123,9 @@ impl RewriteStats {
 
 impl std::ops::AddAssign for RewriteStats {
     fn add_assign(&mut self, rhs: Self) {
+        self.and_calls += rhs.and_calls;
         self.low_mask_and_calls += rhs.low_mask_and_calls;
+        self.or_calls += rhs.or_calls;
         self.xor_calls += rhs.xor_calls;
     }
 }
@@ -157,18 +168,45 @@ fn rewrite_function(
             };
             block.terminator = Terminator::Goto(target);
             match kind {
-                BitLoopKind::LowMaskAnd => stats.low_mask_and_calls += 1,
+                BitLoopKind::And => stats.and_calls += 1,
+                BitLoopKind::Or => stats.or_calls += 1,
                 BitLoopKind::Xor => stats.xor_calls += 1,
             }
             continue;
         };
         match kind {
-            BitLoopKind::LowMaskAnd => {
-                let Some((dynamic, mask)) = low_mask_call_args(&args) else {
-                    continue;
-                };
-                rewrite_low_mask_call(function, block_id, dynamic, mask, destination, target)?;
-                stats.low_mask_and_calls += 1;
+            BitLoopKind::And => {
+                if let Some((dynamic, mask)) = low_mask_call_args(&args) {
+                    rewrite_low_mask_call(function, block_id, dynamic, mask, destination, target)?;
+                    stats.low_mask_and_calls += 1;
+                } else {
+                    rewrite_signed_filtered_binary_call(
+                        function,
+                        block_id,
+                        MirBinaryOp::BitAnd,
+                        args[0].clone(),
+                        args[1].clone(),
+                        destination,
+                        target,
+                        &range_state,
+                        nonnegative_globals,
+                    )?;
+                    stats.and_calls += 1;
+                }
+            }
+            BitLoopKind::Or => {
+                rewrite_signed_filtered_binary_call(
+                    function,
+                    block_id,
+                    MirBinaryOp::BitOr,
+                    args[0].clone(),
+                    args[1].clone(),
+                    destination,
+                    target,
+                    &range_state,
+                    nonnegative_globals,
+                )?;
+                stats.or_calls += 1;
             }
             BitLoopKind::Xor => {
                 let Some((nonnegative, other)) =
@@ -278,8 +316,10 @@ fn collect_bit_loop_candidates(program: &MirProgram) -> BTreeMap<SymbolId, BitLo
 }
 
 fn classify_bit_loop_candidate(function: &MirFunction) -> Option<BitLoopKind> {
-    if is_low_mask_and_candidate(function) {
-        Some(BitLoopKind::LowMaskAnd)
+    if is_and_candidate(function) {
+        Some(BitLoopKind::And)
+    } else if is_or_candidate(function) {
+        Some(BitLoopKind::Or)
     } else if is_xor_candidate(function) {
         Some(BitLoopKind::Xor)
     } else {
@@ -301,7 +341,7 @@ fn is_bit_loop_signature(function: &MirFunction) -> bool {
             .all(|(_, local)| local.object.is_none())
 }
 
-fn is_low_mask_and_candidate(function: &MirFunction) -> bool {
+fn is_and_candidate(function: &MirFunction) -> bool {
     let Some(shape) = match_bit_loop_shape(function) else {
         return false;
     };
@@ -329,6 +369,37 @@ fn is_low_mask_and_candidate(function: &MirFunction) -> bool {
         .blocks
         .get(add_result)
         .is_some_and(|block| match_result_add(block, shape.result, shape.power, next))
+}
+
+fn is_or_candidate(function: &MirFunction) -> bool {
+    let Some(shape) = match_bit_loop_shape(function) else {
+        return false;
+    };
+    let body_origins = block_origins(shape.body, shape.lhs_param, shape.rhs_param);
+    let Some((rhs_check, add_result)) =
+        match_or_body(shape.body, &body_origins, shape.lhs_param, shape.rhs_param)
+    else {
+        return false;
+    };
+    let Some(rhs_block) = function.blocks.get(rhs_check) else {
+        return false;
+    };
+    let rhs_origins =
+        block_origins_from(rhs_block, &body_origins, shape.lhs_param, shape.rhs_param);
+    let Some((next, rhs_add_result)) = match_or_rhs_check(rhs_block, &rhs_origins) else {
+        return false;
+    };
+    if rhs_add_result != add_result {
+        return false;
+    }
+    let Some(next_block) = function.blocks.get(next) else {
+        return false;
+    };
+    match_bit_loop_next(next_block, shape.power, shape.len, shape.header)
+        && function
+            .blocks
+            .get(add_result)
+            .is_some_and(|block| match_result_add(block, shape.result, shape.power, next))
 }
 
 fn is_xor_candidate(function: &MirFunction) -> bool {
@@ -500,6 +571,33 @@ fn match_xor_body(
     Some((*false_target, *true_target))
 }
 
+fn match_or_body(
+    block: &BasicBlock,
+    origins: &BTreeMap<u32, Origin>,
+    lhs_param: LocalId,
+    rhs_param: LocalId,
+) -> Option<(BasicBlockId, BasicBlockId)> {
+    if !updates_param_with_div2(block, origins, lhs_param, Origin::DivParam(0))
+        || !updates_param_with_div2(block, origins, rhs_param, Origin::DivParam(1))
+    {
+        return None;
+    }
+    let Terminator::SwitchBool {
+        discr,
+        false_target,
+        true_target,
+    } = &block.terminator
+    else {
+        return None;
+    };
+    if !operand_origin(discr, origins)
+        .is_some_and(|origin| matches!(origin, Origin::RemParamEqOne(0)))
+    {
+        return None;
+    }
+    Some((*false_target, *true_target))
+}
+
 fn match_bit_loop_next(
     block: &BasicBlock,
     power: LocalId,
@@ -531,6 +629,26 @@ fn match_low_mask_rhs_check(
         return None;
     }
     Some(*true_target)
+}
+
+fn match_or_rhs_check(
+    block: &BasicBlock,
+    origins: &BTreeMap<u32, Origin>,
+) -> Option<(BasicBlockId, BasicBlockId)> {
+    let Terminator::SwitchBool {
+        discr,
+        false_target,
+        true_target,
+    } = &block.terminator
+    else {
+        return None;
+    };
+    if !operand_origin(discr, origins)
+        .is_some_and(|origin| matches!(origin, Origin::RemParamEqOne(1)))
+    {
+        return None;
+    }
+    Some((*false_target, *true_target))
 }
 
 fn match_result_add(
@@ -1040,6 +1158,93 @@ fn place_root_global(place: &Place) -> Option<SymbolId> {
         Place::Index { base, .. } => place_root_global(base),
         Place::Local(_) | Place::Deref(_) => None,
     }
+}
+
+fn rewrite_signed_filtered_binary_call(
+    function: &mut MirFunction,
+    block_id: BasicBlockId,
+    op: MirBinaryOp,
+    lhs: Operand,
+    rhs: Operand,
+    destination: Place,
+    target: BasicBlockId,
+    range_state: &RangeState,
+    nonnegative_globals: &BTreeSet<u32>,
+) -> Result<(), CompileError> {
+    let lhs_nonnegative = operand_is_nonnegative(&lhs, range_state, nonnegative_globals);
+    let rhs_nonnegative = operand_is_nonnegative(&rhs, range_state, nonnegative_globals);
+    let lhs_value = push_temp(function, "bitloop.lhs");
+    let rhs_value = push_temp(function, "bitloop.rhs");
+    let mut statements = vec![
+        assign(lhs_value, Rvalue::Use(lhs)),
+        assign(rhs_value, Rvalue::Use(rhs)),
+    ];
+    let lhs_filtered = append_positive_filter(
+        function,
+        &mut statements,
+        lhs_value,
+        lhs_nonnegative,
+        "bitloop.lhs",
+    );
+    let rhs_filtered = append_positive_filter(
+        function,
+        &mut statements,
+        rhs_value,
+        rhs_nonnegative,
+        "bitloop.rhs",
+    );
+    let value = push_temp(function, "bitloop.value");
+    statements.extend([
+        assign(
+            value,
+            binary(op, copy_local(lhs_filtered), copy_local(rhs_filtered)),
+        ),
+        Statement::Assign {
+            place: destination,
+            rvalue: Rvalue::Use(copy_local(value)),
+        },
+    ]);
+
+    let Some(block) = function.blocks.get_mut(block_id) else {
+        return Err(CompileError::new(
+            "internal error: missing bit-loop binary rewrite block",
+        ));
+    };
+    block.statements.extend(statements);
+    block.terminator = Terminator::Goto(target);
+    Ok(())
+}
+
+fn append_positive_filter(
+    function: &mut MirFunction,
+    statements: &mut Vec<Statement>,
+    value: LocalId,
+    known_nonnegative: bool,
+    prefix: &str,
+) -> LocalId {
+    if known_nonnegative {
+        return value;
+    }
+    let positive = push_temp(function, &format!("{prefix}.positive"));
+    let keep = push_temp(function, &format!("{prefix}.keep"));
+    let filtered = push_temp(function, &format!("{prefix}.filtered"));
+    // The helper loops use signed `/ 2`: negative inputs reach zero without
+    // ever producing a `% 2 == 1` bit, so native bitwise ops must see 0 there.
+    statements.extend([
+        assign(
+            positive,
+            binary(MirBinaryOp::Gt, copy_local(value), const_i32(0)),
+        ),
+        assign(
+            keep,
+            binary(MirBinaryOp::Sub, const_i32(0), copy_local(positive)),
+        ),
+        assign(
+            filtered,
+            binary(MirBinaryOp::BitAnd, copy_local(value), copy_local(keep)),
+        ),
+    ]);
+    filtered
 }
 
 fn rewrite_low_mask_call(
