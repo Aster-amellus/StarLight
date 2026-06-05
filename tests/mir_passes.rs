@@ -2124,6 +2124,129 @@ fn loop_address_strength_skips_single_use_strided_deref_nested_reentry() {
 }
 
 #[test]
+fn loop_address_strength_reduces_single_use_deref_fill_store_nested_reentry() {
+    let mut locals = Arena::new();
+    let i = push_i32_local(&mut locals, "i");
+    let j = push_i32_local(&mut locals, "j");
+    let base = push_temp_pointer_local(&mut locals, "base");
+    let outer_cmp = push_temp_i32_local(&mut locals, "outer_cmp");
+    let inner_cmp = push_temp_i32_local(&mut locals, "inner_cmp");
+    let next_j = push_temp_i32_local(&mut locals, "next_j");
+    let next_i = push_temp_i32_local(&mut locals, "next_i");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            assign_i32(i, 0),
+            Statement::Assign {
+                place: Place::Local(base),
+                rvalue: Rvalue::AddressOf(Place::Global(SymbolId::from_raw(1))),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(outer_cmp),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(i), const_i32(4)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(outer_cmp),
+            false_target: BasicBlockId::from_raw(6),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(j, 0)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(inner_cmp),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(j), const_i32(9)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(inner_cmp),
+            false_target: BasicBlockId::from_raw(5),
+            true_target: BasicBlockId::from_raw(4),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Index {
+                    base: Box::new(Place::Deref(base)),
+                    index: copy_local(j),
+                    stride: 1,
+                    element: ScalarType::I32,
+                },
+                rvalue: Rvalue::Use(const_i32(0)),
+            },
+            Statement::Assign {
+                place: Place::Local(next_j),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(j), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(j),
+                rvalue: Rvalue::Use(copy_local(next_j)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(next_i),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(i), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(i),
+                rvalue: Rvalue::Use(copy_local(next_i)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(i))),
+    });
+    let mut program = program_with_main(locals, blocks);
+    program.globals = vec![i32_array_global(SymbolId::from_raw(1), 4096)];
+
+    let mut pass = LoopAddressStrengthReduce;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    let ptr = local_named(function, "idx.ptr");
+    let body = test_block(function, 4);
+    assert!(body.statements.iter().any(|statement| {
+        matches!(
+            statement,
+            Statement::Assign {
+                place: Place::Deref(local),
+                ..
+            } if *local == ptr
+        )
+    }));
+    assert!(body.statements.iter().any(|statement| {
+        matches!(
+            statement,
+            Statement::Assign {
+                place: Place::Local(local),
+                rvalue: Rvalue::AddressOf(Place::Index {
+                    base,
+                    index: Operand::Const(ConstValue::I32(1)),
+                    stride: 1,
+                    ..
+                }),
+            } if *local == ptr && base.as_ref() == &Place::Deref(ptr)
+        )
+    }));
+}
+
+#[test]
 fn loop_address_strength_rejects_call_crossing_pointer_recurrence() {
     let mut locals = Arena::new();
     let i = push_i32_local(&mut locals, "i");

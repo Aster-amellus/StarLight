@@ -24,6 +24,8 @@ pub(super) struct Candidate {
     pub stride: usize,
     pub element: ScalarType,
     pub use_count: usize,
+    write_count: usize,
+    fill_write_count: usize,
 }
 
 pub(super) fn loop_inductions(scev: &ScevAnalysis, natural_loop: &NaturalLoop) -> Vec<Induction> {
@@ -122,14 +124,18 @@ pub(super) fn collect_candidates(
                 min_use_count > 1 && profitable_single_use_nested_candidate(candidate);
             let profitable_cowalk_single_use =
                 allow_single_use_cowalk && candidate_is_single_use_cowalk(candidate);
+            let profitable_store_single_use =
+                min_use_count > 1 && profitable_single_use_store_candidate(candidate);
             !invalid_keys.contains(key)
                 && (candidate.use_count >= min_use_count
                     || profitable_single_use
-                    || profitable_cowalk_single_use)
+                    || profitable_cowalk_single_use
+                    || profitable_store_single_use)
                 && (allow_single_use_candidates
                     || candidate.use_count >= 2
                     || profitable_single_use
-                    || profitable_cowalk_single_use)
+                    || profitable_cowalk_single_use
+                    || profitable_store_single_use)
         })
         .map(|(_, candidate)| candidate)
         .collect::<Vec<_>>();
@@ -156,7 +162,17 @@ fn collect_statement_candidates(
 ) {
     match statement {
         Statement::Assign { place, rvalue } => {
-            collect_place_candidates(function, place, induction, def_counts, affine_defs, out);
+            let fill_write = rvalue_is_loop_invariant(rvalue, induction, def_counts);
+            collect_place_candidates(
+                function,
+                place,
+                induction,
+                def_counts,
+                affine_defs,
+                true,
+                fill_write,
+                out,
+            );
             collect_rvalue_candidates(function, rvalue, induction, def_counts, affine_defs, out);
         }
         Statement::Store { address, value, .. } => {
@@ -164,7 +180,16 @@ fn collect_statement_candidates(
             collect_operand_candidates(function, value, induction, def_counts, affine_defs, out);
         }
         Statement::ZeroInit { place, .. } => {
-            collect_place_candidates(function, place, induction, def_counts, affine_defs, out);
+            collect_place_candidates(
+                function,
+                place,
+                induction,
+                def_counts,
+                affine_defs,
+                true,
+                true,
+                out,
+            );
         }
     }
 }
@@ -189,7 +214,16 @@ fn collect_rvalue_candidates(
             collect_operand_candidates(function, rhs, induction, def_counts, affine_defs, out);
         }
         Rvalue::AddressOf(place) | Rvalue::Load(place) => {
-            collect_place_candidates(function, place, induction, def_counts, affine_defs, out);
+            collect_place_candidates(
+                function,
+                place,
+                induction,
+                def_counts,
+                affine_defs,
+                false,
+                false,
+                out,
+            );
         }
     }
 }
@@ -203,7 +237,16 @@ fn collect_operand_candidates(
     out: &mut BTreeMap<Place, Candidate>,
 ) {
     if let Operand::Copy(place) | Operand::Move(place) = operand {
-        collect_place_candidates(function, place, induction, def_counts, affine_defs, out);
+        collect_place_candidates(
+            function,
+            place,
+            induction,
+            def_counts,
+            affine_defs,
+            false,
+            false,
+            out,
+        );
     }
 }
 
@@ -213,6 +256,8 @@ fn collect_place_candidates(
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
     affine_defs: &HashMap<LocalId, AffineIndex>,
+    is_write: bool,
+    is_fill_write: bool,
     out: &mut BTreeMap<Place, Candidate>,
 ) {
     if let Some((target, stride, element, _)) =
@@ -224,11 +269,28 @@ fn collect_place_candidates(
             stride,
             element,
             use_count: 0,
+            write_count: 0,
+            fill_write_count: 0,
         });
         candidate.use_count += 1;
+        if is_write {
+            candidate.write_count += 1;
+        }
+        if is_fill_write {
+            candidate.fill_write_count += 1;
+        }
     }
     if let Place::Index { base, index, .. } = place {
-        collect_place_candidates(function, base, induction, def_counts, affine_defs, out);
+        collect_place_candidates(
+            function,
+            base,
+            induction,
+            def_counts,
+            affine_defs,
+            false,
+            false,
+            out,
+        );
         collect_operand_candidates(function, index, induction, def_counts, affine_defs, out);
     }
 }
@@ -274,4 +336,57 @@ pub(super) fn candidate_is_single_use_cowalk(candidate: &Candidate) -> bool {
     candidate.use_count == 1
         && candidate.stride == 1
         && !crate::mir::core::expr::place_contains_deref(&candidate.target)
+}
+
+fn profitable_single_use_store_candidate(candidate: &Candidate) -> bool {
+    // Single fill stores still pay off under nested reentry: the pointer is
+    // reset in the preheader and the invariant RHS avoids extra address reads.
+    candidate.use_count == 1
+        && candidate.write_count == 1
+        && candidate.fill_write_count == 1
+        && candidate.stride == 1
+}
+
+fn rvalue_is_loop_invariant(
+    rvalue: &Rvalue,
+    induction: LocalId,
+    def_counts: &HashMap<LocalId, usize>,
+) -> bool {
+    match rvalue {
+        Rvalue::Use(operand) => operand_is_loop_invariant(operand, induction, def_counts),
+        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
+            operand_is_loop_invariant(arg, induction, def_counts)
+        }
+        Rvalue::Binary { lhs, rhs, .. } => {
+            operand_is_loop_invariant(lhs, induction, def_counts)
+                && operand_is_loop_invariant(rhs, induction, def_counts)
+        }
+        Rvalue::AddressOf(place) => place_is_loop_invariant(place, induction, def_counts),
+        Rvalue::Load(_) => false,
+    }
+}
+
+fn operand_is_loop_invariant(
+    operand: &Operand,
+    induction: LocalId,
+    def_counts: &HashMap<LocalId, usize>,
+) -> bool {
+    match operand {
+        Operand::Const(_) => true,
+        Operand::Copy(place) | Operand::Move(place) => {
+            place_is_loop_invariant(place, induction, def_counts)
+        }
+    }
+}
+
+fn place_is_loop_invariant(
+    place: &Place,
+    induction: LocalId,
+    def_counts: &HashMap<LocalId, usize>,
+) -> bool {
+    match place {
+        Place::Local(local) => *local != induction && !def_counts.contains_key(local),
+        Place::Global(_) => true,
+        Place::Deref(_) | Place::Index { .. } => false,
+    }
 }
