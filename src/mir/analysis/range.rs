@@ -191,8 +191,20 @@ pub struct RangeFacts {
     in_states: Vec<Option<RangeState>>,
 }
 
+const MAX_RANGE_STATE_CELLS: usize = 1_000_000;
+
 impl RangeFacts {
     pub fn new(function: &MirFunction) -> Self {
+        let state_cells = function.blocks.len().checked_mul(function.locals.len());
+        // Range facts store one fact per local for each reachable block state.
+        // Very large generated functions are better handled conservatively than
+        // spending seconds building a mostly-unknown state matrix.
+        if state_cells.is_none_or(|cells| cells > MAX_RANGE_STATE_CELLS) {
+            return Self {
+                in_states: vec![None; function.blocks.len()],
+            };
+        }
+
         let mut in_states = vec![None; function.blocks.len()];
         let entry_index = function.entry.raw() as usize;
         if entry_index >= in_states.len() {

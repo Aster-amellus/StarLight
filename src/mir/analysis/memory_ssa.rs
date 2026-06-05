@@ -121,10 +121,17 @@ pub struct MemorySsaLite {
     in_states: Vec<Option<MemoryState>>,
 }
 
+const MAX_MEMORY_STATE_CELLS: usize = 1_000_000;
+
 impl MemorySsaLite {
     pub fn new(function: &MirFunction, alias: &AliasFacts) -> Self {
         let mut builder = MemoryEventBuilder::new(function, alias);
         builder.collect_function(function);
+        let state_cells = function.blocks.len().checked_mul(builder.accesses.len());
+        if state_cells.is_none_or(|cells| cells > MAX_MEMORY_STATE_CELLS) {
+            return Self::empty(function.blocks.len());
+        }
+
         let in_states = solve_memory_states(function, &builder.events_by_block, &builder.accesses);
         let mut this = Self {
             accesses: builder.accesses,
@@ -134,6 +141,15 @@ impl MemorySsaLite {
         };
         this.fill_use_stamps(function);
         this
+    }
+
+    fn empty(block_count: usize) -> Self {
+        Self {
+            accesses: Vec::new(),
+            by_location: BTreeMap::new(),
+            events_by_block: vec![Vec::new(); block_count],
+            in_states: vec![None; block_count],
+        }
     }
 
     pub fn accesses(&self) -> &[MemoryAccess] {
