@@ -1,5 +1,3 @@
-#[path = "idiom/bit_loop_canonicalization.rs"]
-pub mod bit_loop;
 #[path = "idiom/bool_branch_simplification.rs"]
 pub mod bool_branch;
 #[path = "idiom/bool_cfg_canonicalization.rs"]

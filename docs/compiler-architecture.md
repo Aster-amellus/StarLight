@@ -806,8 +806,7 @@ RISC-V backend: target-specific peephole and ABI lowering
   消成 loop 的小自递归函数进入 caller，再交给 `FunctionDce` 删除无调用
   函数。对单 block、无 call、无内存访问、无本地聚合 object、只含局部标量
   表达式的 tiny leaf helper，pass 使用更高的 caller block/statement 预算；
-  这用于消掉 `crypto-*` 中已经被其他 helper 内联后残留的 `_and` 这类一行
-  wrapper。递归判定和普通小函数预算仍保持原来的保守边界；
+  递归判定和普通小函数预算仍保持原来的保守边界；
 - `InlineSelfRecursiveOnce`：在 `TailRecursionElim` 后运行，只对小型、
   无本地聚合 object、无内存写、且除自递归外没有其他 call 的函数做一层
   partial recursive inline。它只展开 pass 开始时已经存在的自递归 call，
@@ -818,19 +817,16 @@ RISC-V backend: target-specific peephole and ABI lowering
   简化成“单 block、无 statement、直接返回常量”的 helper，把对应 call
   terminator 改成常量赋值加 `Goto`。该 pass 不执行函数体，只接受已经
   结构化证明的常量返回函数；call args 在 MIR 中只是 operand，因此不存在
-  被跳过的实参副作用。`crypto-*` 中 `_or` 被 `ScalarCanonicalization` 证明恒为
-  `0` 后会走这个路径，再由 `FunctionDce` 删除无调用的 `_or` 符号；
+  被跳过的实参副作用。常量 helper 被替换后，再由 `FunctionDce` 删除无调用的
+  函数符号；
 - `DeadTempElim`：删除无 use、无副作用的 temp 赋值；
 - `LargeZeroInitLoop`：在 LIR lowering 前把局部大块 `ZeroInit` 降成
   pointer/count 形式的顺序清零循环，避免后端把大数组初始化展开成海量
   store；小数组仍保留 `ZeroInit`，由后端直接展开；
-- `TailRecursionElim`：处理两类自递归。第一类是直接尾递归，把
+- `TailRecursionElim`：只处理直接尾递归，把
   `call current_fn(args); return result` 改写为参数/局部赋值后回到函数
-  入口循环头。第二类是受限的加法型 sibling 自递归：
-  `return current_fn(lhs_args) + current_fn(rhs_args)`，要求两个 call 和
-  最终 `add + return` 形成唯一前驱的线性 CFG 链，并且第二个 call 前只有
-  local assignment。该 pass 为函数内部新增 `.tail.acc`，保留左支普通 call，
-  把右支参数写入 loop locals 后跳回入口；
+  入口循环头。它不识别 sibling recursion、continuation 或特定 benchmark
+  的递归求值形态；
 - `LoopAddressStrengthReduce`：在可证明安全的循环中把重复数组地址计算
   降成递推地址，当前覆盖保守的自然循环、部分条件 latch、邻接 index 和
   `row + col` 这类 loop-invariant prefix flat index，也接受正整数常量 scale
@@ -913,16 +909,6 @@ LICM load 判定。
 早期比赛定制、代码增长型 loop transform 和重复的轻量常量传播已从稳定流水线
 移除。后续如果要恢复某类热点优化，应先接入通用分析、pass stats 和独立
 benchmark 证据，而不是把源码名字或样例形态写死进默认 pipeline。
-
-加法型 sibling 自递归的正确性依赖一个函数内循环不变量：循环状态
-`(args, acc)` 表示原函数语义中的 `acc + F(args)`。base case 返回
-`acc + base(args)`。递归 case 原式为 `acc + F(lhs_args) + F(rhs_args)`；
-pass 先保留左支普通 call 得到 `left = F(lhs_args)`，再令
-`acc := acc + left`，把参数切换为 `rhs_args` 并跳回入口。StarLight 当前
-整数 lowering 按 RV32 `addw` 的 32-bit 结果建模，因此加法在模 `2^32`
-环上满足结合律，`(acc + left) + F(rhs_args)` 与原式等价。这个规则不是
-通用 sibling-call 优化；它不改函数 ABI，也不处理乘法、减法、浮点或
-有共享 continuation block 的形态。
 
 可作为亮点但风险更高的优化：
 

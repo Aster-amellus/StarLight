@@ -68,20 +68,11 @@ QEMU timing 是迭代信号，不是最终硬件分数。提交优化前看 pass
 
 ## 2026-05-17 已落地优化
 
-- `TailRecursionElim` 已覆盖 `h-9-01/02/03` 的受限加法型 sibling 自递归：
-  `return f(lhs_args) + f(rhs_args)`。该规则保持左支普通 call，把右支变成
-  `.tail.acc` 累加后的 loop jump，因此 `fib` 递归体内的 self call 数从
-  2 降到 1。
-- 安全边界：只处理 `i32` 返回、两个 self call 和 `add + return` 形成
-  唯一前驱线性 CFG 链、第二个 call 前只有 local assignment 的形态。
-  它不改 ABI，不是通用 sibling-call 优化。
-- 数学不变量：循环状态 `(args, acc)` 表示 `acc + F(args)`。base case
-  返回 `acc + base(args)`；recursive case 用模 `2^32` 加法结合律把
-  `acc + F(lhs) + F(rhs)` 化为 `(acc + F(lhs)) + F(rhs)`。
+- `TailRecursionElim` 当前只保留直接尾递归消除，不再识别 sibling recursion
+  或 benchmark 特定递归求值形态。
 - O1 pass pipeline 已在 `TailRecursionElim` 后追加第二轮 `InlineSmall`。
-  对 `h-1-01/02/03`，`fun` 先被尾递归消成 loop，再被内联进 `main`；
-  `main` 中 `call fun` 从 1 降到 0，`fun:` 标签被 `FunctionDce` 删除。
-  本地 QEMU 子集均为 PASS，平均分从 `81.504996744` 到 `84.504092010`。
+  小型直接尾递归函数先被消成 loop，再按普通小函数预算进入 caller，
+  最后由 `FunctionDce` 删除不再可达的函数体。
 
 ## 已完成但要守住的边界
 
@@ -89,8 +80,8 @@ QEMU timing 是迭代信号，不是最终硬件分数。提交优化前看 pass
 - 默认后端是 LIR；MIR 不再有独立汇编 emitter。
 - `-O1` 已接入 MIR O1、SSA cleanup、SSA-to-LIR lowering、LIR cleanup
   和后端 peephole；direct MIR-to-LIR selector 已删除。
-- `TailRecursionElim` 的 sibling 自递归规则只能按上述数学不变量扩展；
-  不要把它泛化到非结合运算、浮点或共享 continuation block。
+- 不要在 `TailRecursionElim` 中恢复 sibling recursion、continuation 或
+  benchmark 特定递归形态识别；这类变换需要独立的通用 IR 设计和证明。
 - 第二轮 `InlineSmall` 只复用既有候选判定和预算；不要放宽递归拒绝规则
   来追求 call 数下降。
 - SSA-LIR phi copy 只能按 SSA value identity 合并，不能按 MIR source local
@@ -253,22 +244,18 @@ reduction，但不破坏当前保守边界。
 - 早期 guarded call hoist 实验已从稳定流水线移除。若要重新做 loop 内纯函数
   外提，必须先统一 must-execute 证明、alias 边界和 zero-trip 语义，不能只靠
   样例形态恢复。
-- 为 h-9 sibling recursion 增加热点脚本统计：记录 `fib` 内 self call 数、
-  `.tail.acc` 是否存在、递归体跳转数和最终汇编 `call fib` 数。
-- 若要进一步把 `f(a)+f(b)` 的左支也去 call，必须改成显式 worklist/stack
-  或 CPS-like continuation；这会改变局部状态模型，不能在当前 pass 里顺手做。
 - 如果继续扩展小函数内联，必须沿用函数体大小、递归性和数组对象约束，
   避免把大数组函数或仍递归的函数误内联。
 
 代表用例：
 
 ```sh
-BENCH_CASES="h-1-01 h-1-02 h-1-03 h-9-01 h-9-02 h-9-03" \
+BENCH_CASES="h-1-01 h-1-02 h-1-03" \
   STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-call-reduction
 ```
 
-验收：h-1 系列不再出现被消除后的小 loop 函数 call 热点；h-9 系列保持
-递归体内最多 1 个 self call，functional/h_functional 仍为 0 fail。
+验收：直接尾递归消除和后续小函数内联保持正确，functional/h_functional
+仍为 0 fail。
 
 ### P2 Two-Address Emit And Copy Pressure
 

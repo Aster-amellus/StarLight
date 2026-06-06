@@ -66,7 +66,7 @@ compiler testcase.sy --emit-lir -o testcase.lir
 4. MIR O1 pass 流水线：
    `src/mir/passes/lib.rs` 已提供 `MirPass` 和 `run_o1_passes`，当前稳定流水线
    保留 CFG 简化、延迟零初始化、大块零初始化 lowering、small inline、
-   尾递归/加法型 sibling 自递归消除、function DCE、inst/scalar
+   直接尾递归消除、function DCE、inst/scalar
    canonicalization、copy propagation、局部 CSE、load/store forwarding、
    update-store 地址复用、DSE、LICM-lite、loop simplify、loop address/scalar
    strength reduction、repeated-load materialization、bool CFG canonicalize、
@@ -249,26 +249,6 @@ load-use latency；如果地址依赖或 memory side effect 无法证明独立�
 SysY 源码的 `while` 通常下降成 header-tested natural loop。当前稳定流水线只
 依赖这个形态做 preheader 规范化、SCEV-lite 识别和地址/标量 strength
 reduction；不再默认复制 body 或构造 remainder path。
-
-## 2026-05-17 h-9 sibling 自递归优化
-
-`TailRecursionElim` 现在除了直接自尾递归，还覆盖 RISCV-1 `h-9-01/02/03`
-中的受限形态：
-
-```text
-return current_fn(lhs_args) + current_fn(rhs_args)
-```
-
-触发条件保持保守：两个 self call 和最终 `add + return` 必须是唯一前驱的
-线性 CFG 链；第二个 call 前只能有 local assignment；返回类型必须是
-`i32`。pass 在函数内部创建 `.tail.acc`，保持左支 call 不变，把右支改成
-参数赋值后跳回入口。数学不变量是 `(args, acc) == acc + F(args)`；base
-case 返回 `acc + base(args)`，recursive case 用模 `2^32` 加法结合律把
-`acc + F(lhs) + F(rhs)` 变成 `(acc + F(lhs)) + F(rhs)`。
-
-这不是通用 sibling-call 或 continuation pass。后续若要覆盖
-`f(a) - f(b)`、乘法组合、浮点组合或共享 continuation，需要单独证明
-代数性质和求值顺序。
 
 ## 2026-05-17 h-1 tail-loop 内联
 
