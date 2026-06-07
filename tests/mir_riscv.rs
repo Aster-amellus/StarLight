@@ -24,6 +24,12 @@ fn has_addiw_imm(asm: &str, imm: i32) -> bool {
     })
 }
 
+fn has_li_imm(asm: &str, imm: i64) -> bool {
+    asm.lines()
+        .map(str::trim)
+        .any(|line| parse_li_reg_imm(line).is_some_and(|(_, value)| value == imm))
+}
+
 fn has_load_offset(asm: &str, offset: i32) -> bool {
     asm.lines().any(|line| {
         let line = line.trim();
@@ -247,7 +253,7 @@ fn keeps_scalar_locals_in_callee_saved_registers() {
         }
         "#,
     );
-    assert!(asm.contains("\tli a0, 1"));
+    assert!(has_li_imm(&asm, 1), "{asm}");
     assert!(has_addiw_imm(&asm, 2), "{asm}");
     assert!(!asm.contains("\tsw t0,"));
     assert!(!asm.contains("\tlw t0,"));

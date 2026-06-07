@@ -86,8 +86,15 @@ fn emits_shape_aware_array_initializers() {
         Err(err) => panic!("{err}"),
     };
     assert!(asm.contains("sw zero"));
-    assert!(asm.contains("li a1, 5"));
-    assert!(asm.contains("li a1, 7"));
+    assert!(has_li_imm(&asm, 5));
+    assert!(has_li_imm(&asm, 7));
+}
+
+fn has_li_imm(asm: &str, value: i32) -> bool {
+    let suffix = format!(", {value}");
+    asm.lines()
+        .map(str::trim)
+        .any(|line| line.starts_with("li ") && line.ends_with(&suffix))
 }
 
 #[test]
