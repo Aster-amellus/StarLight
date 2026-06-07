@@ -33,6 +33,7 @@ pub mod load_store;
 pub mod loop_address;
 pub mod loop_global;
 pub mod loop_group;
+pub mod loop_overwrite;
 pub mod loop_simplify;
 #[path = "memory/common.rs"]
 pub(crate) mod memory_common;

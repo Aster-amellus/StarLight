@@ -29,6 +29,7 @@ use starlight_compiler::mir::passes::load_materialize::MaterializeRepeatedLoads;
 use starlight_compiler::mir::passes::load_store::LoadStoreForward;
 use starlight_compiler::mir::passes::loop_address::LoopAddressStrengthReduce;
 use starlight_compiler::mir::passes::loop_global::LoopGlobalValueHoist;
+use starlight_compiler::mir::passes::loop_overwrite::LoopOverwriteElim;
 use starlight_compiler::mir::passes::loop_simplify::LoopSimplify;
 use starlight_compiler::mir::passes::scalar_canonicalization::ScalarCanonicalization;
 use starlight_compiler::mir::passes::scalar_strength::LoopScalarStrengthReduce;
@@ -3853,6 +3854,180 @@ fn pure_call_cse_reuses_repeated_call_across_unique_successor() {
 }
 
 #[test]
+fn loop_overwrite_elim_keeps_only_final_readonly_call_iteration() {
+    let mut symbols = SymbolTable::new();
+    let getarray = symbols.alloc(runtime_function_symbol(
+        "getarray",
+        FunctionSig {
+            ret: HirType::I32,
+            params: vec![ParamSig::array(ScalarType::I32, Vec::new())],
+        },
+    ));
+    let array = symbols.alloc(Symbol {
+        id: SymbolId::from_raw(0),
+        name: "a".to_string(),
+        kind: SymbolKind::GlobalObject,
+        ty: HirType::I32,
+        array: None,
+        is_const: false,
+        const_value: None,
+        signature: None,
+    });
+    let main = symbols.alloc(function_symbol(
+        "main",
+        FunctionSig {
+            ret: HirType::I32,
+            params: Vec::new(),
+        },
+    ));
+    let helper = symbols.alloc(function_symbol(
+        "helper",
+        FunctionSig {
+            ret: HirType::I32,
+            params: vec![ParamSig::scalar(HirType::I32)],
+        },
+    ));
+
+    let mut main_locals = Arena::new();
+    let n = push_i32_local(&mut main_locals, "n");
+    let arr = push_temp_pointer_local(&mut main_locals, "arr");
+    let len = push_temp_i32_local(&mut main_locals, "len");
+    let cond = push_temp_i32_local(&mut main_locals, "cond");
+    let call_result = push_temp_i32_local(&mut main_locals, "call_result");
+    let rem = push_temp_i32_local(&mut main_locals, "rem");
+    let ans = push_i32_local(&mut main_locals, "ans");
+    let dec = push_temp_i32_local(&mut main_locals, "dec");
+
+    let mut main_blocks = Arena::new();
+    main_blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(arr),
+            rvalue: Rvalue::AddressOf(Place::Global(array)),
+        }],
+        terminator: Terminator::Call {
+            callee: getarray,
+            args: vec![copy_local(arr)],
+            destination: Some(Place::Local(len)),
+            target: BasicBlockId::from_raw(1),
+        },
+    });
+    main_blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(n),
+            rvalue: Rvalue::Use(copy_local(len)),
+        }],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
+    });
+    main_blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(cond),
+            rvalue: binary_i32(MirBinaryOp::Ne, copy_local(n), const_i32(0)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(cond),
+            false_target: BasicBlockId::from_raw(5),
+            true_target: BasicBlockId::from_raw(3),
+        },
+    });
+    main_blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Call {
+            callee: helper,
+            args: vec![copy_local(n)],
+            destination: Some(Place::Local(call_result)),
+            target: BasicBlockId::from_raw(4),
+        },
+    });
+    main_blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(rem),
+                rvalue: binary_i32(MirBinaryOp::Rem, copy_local(call_result), const_i32(7)),
+            },
+            Statement::Assign {
+                place: Place::Local(ans),
+                rvalue: Rvalue::Use(copy_local(rem)),
+            },
+            Statement::Assign {
+                place: Place::Local(dec),
+                rvalue: binary_i32(MirBinaryOp::Sub, copy_local(n), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(n),
+                rvalue: Rvalue::Use(copy_local(dec)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
+    });
+    main_blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(ans))),
+    });
+
+    let mut helper_locals = Arena::new();
+    let param = push_param_i32_local(&mut helper_locals, "x");
+    let plus_one = push_temp_i32_local(&mut helper_locals, "plus_one");
+    let mut helper_blocks = Arena::new();
+    helper_blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(plus_one),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_local(param), const_i32(1)),
+        }],
+        terminator: Terminator::Return(Some(copy_local(plus_one))),
+    });
+
+    let mut program = MirProgram {
+        symbols,
+        globals: vec![i32_array_global(array, 16)],
+        functions: vec![
+            MirFunction {
+                symbol: main,
+                sig: FunctionSig {
+                    ret: HirType::I32,
+                    params: Vec::new(),
+                },
+                locals: main_locals,
+                blocks: main_blocks,
+                entry: BasicBlockId::from_raw(0),
+            },
+            MirFunction {
+                symbol: helper,
+                sig: FunctionSig {
+                    ret: HirType::I32,
+                    params: vec![ParamSig::scalar(HirType::I32)],
+                },
+                locals: helper_locals,
+                blocks: helper_blocks,
+                entry: BasicBlockId::from_raw(0),
+            },
+        ],
+    };
+
+    let mut pass = LoopOverwriteElim;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let main_function = &program.functions[0];
+    let Terminator::Call { args, .. } = &test_block(main_function, 3).terminator else {
+        panic!("expected retained helper call");
+    };
+    assert_eq!(args, &vec![const_i32(1)]);
+    let latch = test_block(main_function, 4);
+    assert_eq!(
+        latch.statements[3],
+        Statement::Assign {
+            place: Place::Local(n),
+            rvalue: Rvalue::Use(const_i32(0)),
+        }
+    );
+    assert_eq!(
+        latch.terminator,
+        Terminator::Goto(BasicBlockId::from_raw(5))
+    );
+}
+
+#[test]
 fn pure_call_cse_keeps_call_after_argument_redefinition() {
     let mut symbols = SymbolTable::new();
     let main = symbols.alloc(function_symbol(
@@ -7371,6 +7546,19 @@ fn function_symbol(name: &str, signature: FunctionSig) -> Symbol {
         id: SymbolId::from_raw(0),
         name: name.to_string(),
         kind: SymbolKind::Function,
+        ty: signature.ret,
+        array: None,
+        is_const: false,
+        const_value: None,
+        signature: Some(signature),
+    }
+}
+
+fn runtime_function_symbol(name: &str, signature: FunctionSig) -> Symbol {
+    Symbol {
+        id: SymbolId::from_raw(0),
+        name: name.to_string(),
+        kind: SymbolKind::RuntimeFunction,
         ty: signature.ret,
         array: None,
         is_const: false,
