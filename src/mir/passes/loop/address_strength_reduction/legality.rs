@@ -61,13 +61,21 @@ pub(super) fn is_supported_latch(function: &MirFunction, natural_loop: &NaturalL
     function
         .blocks
         .get(natural_loop.latch)
-        .map(|block| match block.terminator {
-            Terminator::Goto(target) => target == natural_loop.header,
+        .map(|block| match &block.terminator {
+            Terminator::Goto(target) => *target == natural_loop.header,
             Terminator::SwitchBool {
                 false_target,
                 true_target,
                 ..
-            } => false_target == natural_loop.header || true_target == natural_loop.header,
+            } => *false_target == natural_loop.header || *true_target == natural_loop.header,
+            Terminator::SwitchInt {
+                cases,
+                default_target,
+                ..
+            } => {
+                *default_target == natural_loop.header
+                    || cases.iter().any(|case| case.target == natural_loop.header)
+            }
             Terminator::Call { .. } | Terminator::Return(_) | Terminator::Unreachable => false,
         })
         .unwrap_or(false)

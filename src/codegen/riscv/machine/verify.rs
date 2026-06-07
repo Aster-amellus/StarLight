@@ -163,6 +163,40 @@ impl MachineVerifier<'_> {
                 }
                 Ok(())
             }
+            PseudoOpcode::JumpTable => {
+                if operands.len() < 6 {
+                    return Err(self.error_at(
+                        block_raw,
+                        inst_index,
+                        "jump table pseudo expects discr, min, span, default, label, and slots",
+                    ));
+                }
+                self.expect_reg_class(
+                    block_raw,
+                    inst_index,
+                    opcode.mnemonic(),
+                    operands,
+                    0,
+                    RegConstraint::Int,
+                )?;
+                self.expect_imm(block_raw, inst_index, opcode.mnemonic(), operands, 1)?;
+                self.expect_imm(block_raw, inst_index, opcode.mnemonic(), operands, 2)?;
+                self.expect_block(block_raw, inst_index, opcode.mnemonic(), operands, 3)?;
+                match operands.get(4) {
+                    Some(MachineOperand::Label(_)) => {}
+                    _ => {
+                        return Err(self.error_at(
+                            block_raw,
+                            inst_index,
+                            "jump table pseudo expects a label operand",
+                        ));
+                    }
+                }
+                for index in 5..operands.len() {
+                    self.expect_block(block_raw, inst_index, opcode.mnemonic(), operands, index)?;
+                }
+                Ok(())
+            }
         }
     }
 

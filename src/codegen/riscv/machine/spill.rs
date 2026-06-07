@@ -859,6 +859,7 @@ fn pseudo_operand_roles(opcode: PseudoOpcode, operand_count: usize) -> Vec<Opera
         PseudoOpcode::SpillLoad => vec![OperandRole::Def],
         PseudoOpcode::SpillStore => vec![OperandRole::Use],
         PseudoOpcode::Call | PseudoOpcode::Return => Vec::new(),
+        PseudoOpcode::JumpTable => vec![OperandRole::Use],
         PseudoOpcode::ParallelCopy => (0..operand_count)
             .map(|index| {
                 if index % 2 == 0 {

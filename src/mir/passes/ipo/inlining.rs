@@ -329,6 +329,7 @@ fn terminator_is_tiny_leaf_return(terminator: &Terminator) -> bool {
         }
         Terminator::Goto(_)
         | Terminator::SwitchBool { .. }
+        | Terminator::SwitchInt { .. }
         | Terminator::Call { .. }
         | Terminator::Unreachable => false,
     }
@@ -560,6 +561,23 @@ fn map_inline_terminator(
             discr: map_operand(discr, local_map)?,
             false_target: mapped_block(block_map, *false_target)?,
             true_target: mapped_block(block_map, *true_target)?,
+        }),
+        Terminator::SwitchInt {
+            discr,
+            cases,
+            default_target,
+        } => Ok(Terminator::SwitchInt {
+            discr: map_operand(discr, local_map)?,
+            cases: cases
+                .iter()
+                .map(|case| {
+                    Ok(crate::mir::SwitchIntCase {
+                        value: case.value,
+                        target: mapped_block(block_map, case.target)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, CompileError>>()?,
+            default_target: mapped_block(block_map, *default_target)?,
         }),
         Terminator::Call {
             callee,

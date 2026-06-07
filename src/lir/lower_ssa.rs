@@ -13,7 +13,7 @@ use crate::mir::{LocalKind, MirType};
 
 use super::tree::{
     FrameObject, FrameObjectId, LirBlock, LirBlockId, LirFunction, LirGlobal, LirOperand, LirPlace,
-    LirProgram, LirRvalue, LirStatement, LirTerminator, VRegDecl, VRegId,
+    LirProgram, LirRvalue, LirStatement, LirSwitchIntCase, LirTerminator, VRegDecl, VRegId,
 };
 
 pub fn lower_mir_ssa_to_lir(program: &MirSsaProgram) -> Result<LirProgram, CompileError> {
@@ -186,6 +186,23 @@ impl<'a> FunctionLowerer<'a> {
                 discr: self.lower_operand(discr)?,
                 false_target: self.map_block(*false_target)?,
                 true_target: self.map_block(*true_target)?,
+            }),
+            MirSsaTerminator::SwitchInt {
+                discr,
+                cases,
+                default_target,
+            } => Ok(LirTerminator::SwitchInt {
+                discr: self.lower_operand(discr)?,
+                cases: cases
+                    .iter()
+                    .map(|case| {
+                        Ok(LirSwitchIntCase {
+                            value: case.value,
+                            target: self.map_block(case.target)?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, CompileError>>()?,
+                default_target: self.map_block(*default_target)?,
             }),
             MirSsaTerminator::Call {
                 callee,
@@ -472,6 +489,16 @@ fn unique_successors(terminator: &LirTerminator) -> Vec<LirBlockId> {
             push_unique_block(&mut successors, *false_target);
             push_unique_block(&mut successors, *true_target);
         }
+        LirTerminator::SwitchInt {
+            cases,
+            default_target,
+            ..
+        } => {
+            push_unique_block(&mut successors, *default_target);
+            for case in cases {
+                push_unique_block(&mut successors, case.target);
+            }
+        }
         LirTerminator::Return(_) | LirTerminator::Unreachable => {}
     }
     successors
@@ -494,6 +521,20 @@ fn redirect_terminator_target(terminator: &mut LirTerminator, from: LirBlockId, 
             }
             if *true_target == from {
                 *true_target = to;
+            }
+        }
+        LirTerminator::SwitchInt {
+            cases,
+            default_target,
+            ..
+        } => {
+            if *default_target == from {
+                *default_target = to;
+            }
+            for case in cases {
+                if case.target == from {
+                    case.target = to;
+                }
             }
         }
         LirTerminator::Return(_) | LirTerminator::Unreachable => {}

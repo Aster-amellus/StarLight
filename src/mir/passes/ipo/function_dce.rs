@@ -89,6 +89,7 @@ fn called_functions(function: &MirFunction) -> impl Iterator<Item = SymbolId> + 
             Terminator::Call { callee, .. } => Some(*callee),
             Terminator::Goto(_)
             | Terminator::SwitchBool { .. }
+            | Terminator::SwitchInt { .. }
             | Terminator::Return(_)
             | Terminator::Unreachable => None,
         })

@@ -101,7 +101,9 @@ impl MachineInst {
     pub fn is_branch(&self) -> bool {
         match self.opcode {
             MachineOpcode::Rv(opcode) => opcode.is_branch(),
-            MachineOpcode::Pseudo(super::PseudoOpcode::Return) => true,
+            MachineOpcode::Pseudo(super::PseudoOpcode::Return | super::PseudoOpcode::JumpTable) => {
+                true
+            }
             MachineOpcode::Pseudo(_) => false,
         }
     }
@@ -207,6 +209,16 @@ impl MachineFunction {
         for inst in block.insts.iter().rev() {
             match inst.opcode {
                 MachineOpcode::Rv(opcode) if opcode.is_branch() => {
+                    for operand in &inst.operands {
+                        let MachineOperand::Block(block) = operand else {
+                            continue;
+                        };
+                        if !successors.contains(block) {
+                            successors.push(*block);
+                        }
+                    }
+                }
+                MachineOpcode::Pseudo(super::PseudoOpcode::JumpTable) => {
                     for operand in &inst.operands {
                         let MachineOperand::Block(block) = operand else {
                             continue;

@@ -129,6 +129,7 @@ pub enum PseudoOpcode {
     Call,
     Return,
     ParallelCopy,
+    JumpTable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -158,6 +159,7 @@ impl PseudoOpcode {
             PseudoOpcode::Call => "pseudo.call",
             PseudoOpcode::Return => "pseudo.ret",
             PseudoOpcode::ParallelCopy => "pseudo.parallelcopy",
+            PseudoOpcode::JumpTable => "pseudo.jumptable",
         }
     }
 }

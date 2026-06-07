@@ -130,6 +130,25 @@ fn verify_terminator(
             verify_target(function, block_id, *false_target)?;
             verify_target(function, block_id, *true_target)
         }
+        Terminator::SwitchInt {
+            discr,
+            cases,
+            default_target,
+        } => {
+            let discr_ty = operand_type(program, function, discr)?;
+            if discr_ty != MirType::I32 {
+                return Err(block_error(
+                    function,
+                    block_id,
+                    format!("switch_int discr is {}, expected i32", discr_ty.name()),
+                ));
+            }
+            verify_target(function, block_id, *default_target)?;
+            for case in cases {
+                verify_target(function, block_id, case.target)?;
+            }
+            Ok(())
+        }
         Terminator::Call {
             callee,
             args,

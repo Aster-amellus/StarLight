@@ -17,6 +17,7 @@ pub mod defer_zero_init;
 pub mod framework;
 #[path = "ipo/function_dce.rs"]
 pub mod function_dce;
+pub mod if_to_switch;
 #[path = "ipo/constant_return_inlining.rs"]
 pub mod inline_const_return;
 #[path = "ipo/inlining.rs"]

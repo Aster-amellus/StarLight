@@ -219,7 +219,9 @@ fn collect_terminator_global_reads(
 ) {
     match terminator {
         Terminator::Goto(_) | Terminator::Unreachable | Terminator::Return(None) => {}
-        Terminator::SwitchBool { discr, .. } | Terminator::Return(Some(discr)) => {
+        Terminator::SwitchBool { discr, .. }
+        | Terminator::SwitchInt { discr, .. }
+        | Terminator::Return(Some(discr)) => {
             collect_operand_global_reads(discr, globals, alias, written_memory, out);
         }
         Terminator::Call {
@@ -330,7 +332,9 @@ fn rewrite_terminator_global_reads(
 ) {
     match terminator {
         Terminator::Goto(_) | Terminator::Unreachable | Terminator::Return(None) => {}
-        Terminator::SwitchBool { discr, .. } | Terminator::Return(Some(discr)) => {
+        Terminator::SwitchBool { discr, .. }
+        | Terminator::SwitchInt { discr, .. }
+        | Terminator::Return(Some(discr)) => {
             rewrite_operand_global_reads(discr, replacements);
         }
         Terminator::Call {

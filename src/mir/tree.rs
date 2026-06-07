@@ -217,6 +217,11 @@ pub enum Terminator {
         false_target: BasicBlockId,
         true_target: BasicBlockId,
     },
+    SwitchInt {
+        discr: Operand,
+        cases: Vec<SwitchIntCase>,
+        default_target: BasicBlockId,
+    },
     Call {
         callee: SymbolId,
         args: Vec<Operand>,
@@ -225,4 +230,10 @@ pub enum Terminator {
     },
     Return(Option<Operand>),
     Unreachable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwitchIntCase {
+    pub value: i32,
+    pub target: BasicBlockId,
 }

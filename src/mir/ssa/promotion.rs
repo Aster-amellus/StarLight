@@ -165,6 +165,7 @@ fn statement_allows_scalar_alias(statement: &Statement, pointer: LocalId, target
 fn terminator_allows_scalar_alias(terminator: &Terminator, pointer: LocalId) -> bool {
     match terminator {
         Terminator::SwitchBool { discr, .. } => operand_allows_scalar_alias_read(discr, pointer),
+        Terminator::SwitchInt { discr, .. } => operand_allows_scalar_alias_read(discr, pointer),
         Terminator::Call {
             args, destination, ..
         } => {

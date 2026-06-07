@@ -10,6 +10,6 @@ pub use lower_ssa::lower_mir_ssa_to_lir;
 pub use passes::run_lir_cleanup;
 pub use tree::{
     FrameObject, FrameObjectId, LirBlock, LirBlockId, LirFunction, LirGlobal, LirOperand, LirPlace,
-    LirProgram, LirRvalue, LirStatement, LirTerminator, VRegDecl, VRegId,
+    LirProgram, LirRvalue, LirStatement, LirSwitchIntCase, LirTerminator, VRegDecl, VRegId,
 };
 pub use verify::verify_lir_program;

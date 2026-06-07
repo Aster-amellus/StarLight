@@ -406,6 +406,7 @@ fn statement_uses_local(statement: &Statement, local: LocalId) -> bool {
 fn terminator_uses_local(terminator: &Terminator, local: LocalId) -> bool {
     match terminator {
         Terminator::SwitchBool { discr, .. } => operand_uses_local(discr, local),
+        Terminator::SwitchInt { discr, .. } => operand_uses_local(discr, local),
         Terminator::Call { args, .. } => args.iter().any(|arg| operand_uses_local(arg, local)),
         Terminator::Return(Some(value)) => operand_uses_local(value, local),
         Terminator::Goto(_) | Terminator::Return(None) | Terminator::Unreachable => false,
@@ -467,6 +468,7 @@ fn rewrite_statement_uses(statement: &mut Statement, replacements: &HashMap<Loca
 fn rewrite_terminator_uses(terminator: &mut Terminator, replacements: &HashMap<LocalId, LocalId>) {
     match terminator {
         Terminator::SwitchBool { discr, .. } => rewrite_operand_uses(discr, replacements),
+        Terminator::SwitchInt { discr, .. } => rewrite_operand_uses(discr, replacements),
         Terminator::Call { args, .. } => {
             for arg in args {
                 rewrite_operand_uses(arg, replacements);

@@ -66,6 +66,7 @@ pub(super) fn count_statement_uses(statement: &LirStatement, counts: &mut [usize
 pub(super) fn count_terminator_uses(terminator: &LirTerminator, counts: &mut [usize]) {
     match terminator {
         LirTerminator::SwitchBool { discr, .. } => count_operand_uses(discr, counts),
+        LirTerminator::SwitchInt { discr, .. } => count_operand_uses(discr, counts),
         LirTerminator::Call {
             args, destination, ..
         } => {

@@ -171,6 +171,16 @@ fn push_terminator_successors(terminator: &MirSsaTerminator, out: &mut Vec<MirSs
             push_successor(out, *false_target);
             push_successor(out, *true_target);
         }
+        MirSsaTerminator::SwitchInt {
+            cases,
+            default_target,
+            ..
+        } => {
+            push_successor(out, *default_target);
+            for case in cases {
+                push_successor(out, case.target);
+            }
+        }
         MirSsaTerminator::Return(_) | MirSsaTerminator::Unreachable => {}
     }
 }

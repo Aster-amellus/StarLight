@@ -60,6 +60,18 @@ fn verify_terminator(
             verify_target(function, block, *false_target)?;
             verify_target(function, block, *true_target)
         }
+        LirTerminator::SwitchInt {
+            discr,
+            cases,
+            default_target,
+        } => {
+            verify_operand(program, function, block, discr)?;
+            verify_target(function, block, *default_target)?;
+            for case in cases {
+                verify_target(function, block, case.target)?;
+            }
+            Ok(())
+        }
         LirTerminator::Call {
             callee,
             args,

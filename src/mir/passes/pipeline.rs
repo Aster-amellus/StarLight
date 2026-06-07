@@ -1,7 +1,8 @@
 use crate::mir::passes::{
     MirPass, bool_branch, bool_canonical, call_cse, cfg, const_fold, copy_prop, cse_local,
-    dead_store, dead_temp, defer_zero_init, function_dce, inline_const_return, inline_small,
-    load_materialize, load_store, loop_group, scalar_canonicalization, store_back, tail_recursion,
+    dead_store, dead_temp, defer_zero_init, function_dce, if_to_switch, inline_const_return,
+    inline_small, load_materialize, load_store, loop_group, scalar_canonicalization, store_back,
+    tail_recursion,
     update_store, zero_init_loop,
 };
 
@@ -42,6 +43,7 @@ pub fn o1_pipeline() -> Vec<Box<dyn MirPass>> {
         Box::new(copy_prop::CopyProp),
         Box::new(cse_local::CseLocal),
         Box::new(bool_branch::BoolBranchSimplify),
+        Box::new(if_to_switch::IfToSwitch),
         Box::new(scalar_canonicalization::ScalarCanonicalization),
         Box::new(copy_prop::CopyProp),
         Box::new(cfg::SimplifyCfg),

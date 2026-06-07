@@ -106,6 +106,7 @@ fn rewrite_terminator(terminator: &mut Terminator, copies: &mut BTreeMap<LocalId
     match terminator {
         Terminator::Goto(_) | Terminator::Unreachable => {}
         Terminator::SwitchBool { discr, .. } => rewrite_operand(discr, copies),
+        Terminator::SwitchInt { discr, .. } => rewrite_operand(discr, copies),
         Terminator::Call {
             args, destination, ..
         } => {

@@ -7,6 +7,8 @@ pub enum EdgeSlot {
     CallNormal,
     SwitchFalse,
     SwitchTrue,
+    SwitchIntDefault,
+    SwitchIntCase(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -27,6 +29,16 @@ pub fn terminator_successors(terminator: &Terminator) -> Vec<BasicBlockId> {
             true_target,
             ..
         } => vec![*false_target, *true_target],
+        Terminator::SwitchInt {
+            cases,
+            default_target,
+            ..
+        } => {
+            let mut out = Vec::with_capacity(cases.len() + 1);
+            out.push(*default_target);
+            out.extend(cases.iter().map(|case| case.target));
+            out
+        }
         Terminator::Return(_) | Terminator::Unreachable => Vec::new(),
     }
 }
@@ -57,6 +69,16 @@ pub fn forward_successors(block: &BasicBlock) -> Vec<BasicBlockId> {
             true_target,
             ..
         } => vec![*false_target, *true_target],
+        Terminator::SwitchInt {
+            cases,
+            default_target,
+            ..
+        } => {
+            let mut out = Vec::with_capacity(cases.len() + 1);
+            out.push(*default_target);
+            out.extend(cases.iter().map(|case| case.target));
+            out
+        }
         Terminator::Call { .. } | Terminator::Return(_) | Terminator::Unreachable => Vec::new(),
     }
 }
@@ -89,6 +111,24 @@ pub fn terminator_edges(from: BasicBlockId, terminator: &Terminator) -> Vec<Edge
                 slot: EdgeSlot::SwitchTrue,
             },
         ],
+        Terminator::SwitchInt {
+            cases,
+            default_target,
+            ..
+        } => {
+            let mut out = Vec::with_capacity(cases.len() + 1);
+            out.push(EdgeRef {
+                from,
+                to: *default_target,
+                slot: EdgeSlot::SwitchIntDefault,
+            });
+            out.extend(cases.iter().enumerate().map(|(index, case)| EdgeRef {
+                from,
+                to: case.target,
+                slot: EdgeSlot::SwitchIntCase(index),
+            }));
+            out
+        }
         Terminator::Return(_) | Terminator::Unreachable => Vec::new(),
     }
 }
@@ -125,6 +165,18 @@ pub fn replace_edge_slot(terminator: &mut Terminator, slot: EdgeSlot, new: Basic
             *true_target = new;
             true
         }
+        (Terminator::SwitchInt { default_target, .. }, EdgeSlot::SwitchIntDefault) => {
+            *default_target = new;
+            true
+        }
+        (Terminator::SwitchInt { cases, .. }, EdgeSlot::SwitchIntCase(index)) => {
+            if let Some(case) = cases.get_mut(index) {
+                case.target = new;
+                true
+            } else {
+                false
+            }
+        }
         _ => false,
     }
 }
@@ -142,6 +194,16 @@ pub fn rewrite_targets(
         } => {
             *false_target = rewrite(*false_target)?;
             *true_target = rewrite(*true_target)?;
+        }
+        Terminator::SwitchInt {
+            cases,
+            default_target,
+            ..
+        } => {
+            *default_target = rewrite(*default_target)?;
+            for case in cases {
+                case.target = rewrite(case.target)?;
+            }
         }
         Terminator::Return(_) | Terminator::Unreachable => {}
     }

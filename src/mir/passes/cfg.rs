@@ -1,5 +1,6 @@
 use crate::collection::Arena;
 use crate::error::CompileError;
+use crate::hir::ConstValue;
 use crate::mir::core::cfg::{rewrite_targets, terminator_successors};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -78,10 +79,28 @@ fn simplify_terminator(terminator: &Terminator) -> Option<Terminator> {
             true_target,
             ..
         } if false_target == true_target => Some(Terminator::Goto(*false_target)),
+        Terminator::SwitchInt {
+            discr: Operand::Const(ConstValue::I32(value)),
+            cases,
+            default_target,
+        } => {
+            let target = cases
+                .iter()
+                .find(|case| case.value == *value)
+                .map(|case| case.target)
+                .unwrap_or(*default_target);
+            Some(Terminator::Goto(target))
+        }
+        Terminator::SwitchInt {
+            cases,
+            default_target,
+            ..
+        } if cases.is_empty() => Some(Terminator::Goto(*default_target)),
         Terminator::Goto(_)
         | Terminator::Call { .. }
         | Terminator::Return(_)
         | Terminator::Unreachable
+        | Terminator::SwitchInt { .. }
         | Terminator::SwitchBool { .. } => None,
     }
 }
@@ -151,6 +170,7 @@ fn goto_target(
     Ok(match block(function, block_id)?.terminator {
         Terminator::Goto(target) => Some(target),
         Terminator::SwitchBool { .. }
+        | Terminator::SwitchInt { .. }
         | Terminator::Call { .. }
         | Terminator::Return(_)
         | Terminator::Unreachable => None,
@@ -231,6 +251,16 @@ fn rewrite_targets_with_map(
             *false_target = remap_target(*false_target, old_to_new)?;
             *true_target = remap_target(*true_target, old_to_new)?;
         }
+        Terminator::SwitchInt {
+            cases,
+            default_target,
+            ..
+        } => {
+            *default_target = remap_target(*default_target, old_to_new)?;
+            for case in cases {
+                case.target = remap_target(case.target, old_to_new)?;
+            }
+        }
         Terminator::Call { target, .. } => *target = remap_target(*target, old_to_new)?,
         Terminator::Return(_) | Terminator::Unreachable => {}
     }
@@ -270,6 +300,7 @@ fn resolve_empty_goto_target_cached(
             Terminator::Goto(next) if next != current => current = next,
             Terminator::Goto(_)
             | Terminator::SwitchBool { .. }
+            | Terminator::SwitchInt { .. }
             | Terminator::Call { .. }
             | Terminator::Return(_)
             | Terminator::Unreachable => {

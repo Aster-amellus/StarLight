@@ -207,6 +207,9 @@ fn rewrite_terminator(
         Terminator::SwitchBool { discr, .. } => {
             rewrite_operand(discr, location, cache, alias, memory)
         }
+        Terminator::SwitchInt { discr, .. } => {
+            rewrite_operand(discr, location, cache, alias, memory)
+        }
         Terminator::Call {
             args, destination, ..
         } => {

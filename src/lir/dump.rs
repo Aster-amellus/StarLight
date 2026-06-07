@@ -198,6 +198,29 @@ fn dump_terminator(program: &LirProgram, terminator: &LirTerminator, out: &mut S
             out.push_str(&block_name(*true_target));
             out.push(']');
         }
+        LirTerminator::SwitchInt {
+            discr,
+            cases,
+            default_target,
+        } => {
+            out.push_str("switch_int ");
+            out.push_str(&operand_text(program, discr));
+            out.push_str(" -> [");
+            for (index, case) in cases.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&case.value.to_string());
+                out.push_str(": ");
+                out.push_str(&block_name(case.target));
+            }
+            if !cases.is_empty() {
+                out.push_str(", ");
+            }
+            out.push_str("default: ");
+            out.push_str(&block_name(*default_target));
+            out.push(']');
+        }
         LirTerminator::Call {
             callee,
             args,

@@ -21,6 +21,7 @@ use starlight_compiler::mir::passes::dead_store::DeadStoreElim;
 use starlight_compiler::mir::passes::dead_temp::DeadTempElim;
 use starlight_compiler::mir::passes::defer_zero_init::DeferZeroInit;
 use starlight_compiler::mir::passes::function_dce::FunctionDce;
+use starlight_compiler::mir::passes::if_to_switch::IfToSwitch;
 use starlight_compiler::mir::passes::inline_const_return::InlineConstReturn;
 use starlight_compiler::mir::passes::inline_small::{InlineSelfRecursiveOnce, InlineSmall};
 use starlight_compiler::mir::passes::licm::LicmLite;
@@ -5615,6 +5616,94 @@ fn bool_branch_output_is_simplified_after_o1() {
     assert_eq!(
         test_block(function, 0).terminator,
         Terminator::Return(Some(copy_local(cond)))
+    );
+}
+
+#[test]
+fn if_to_switch_rewrites_dense_eq_chain_to_switch_int() {
+    let mut locals = Arena::new();
+    let x = push_i32_local(&mut locals, "x");
+    let n = push_i32_local(&mut locals, "n");
+    let c1 = push_temp_i32_local(&mut locals, "c1");
+    let c2 = push_temp_i32_local(&mut locals, "c2");
+    let c3 = push_temp_i32_local(&mut locals, "c3");
+    let c4 = push_temp_i32_local(&mut locals, "c4");
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(c1),
+            rvalue: binary_i32(MirBinaryOp::Eq, copy_local(n), const_i32(1)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(c1),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(5),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(c2),
+            rvalue: binary_i32(MirBinaryOp::Eq, copy_local(n), const_i32(2)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(c2),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(6),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(c3),
+            rvalue: binary_i32(MirBinaryOp::Eq, copy_local(n), const_i32(3)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(c3),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(7),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(c4),
+            rvalue: binary_i32(MirBinaryOp::Eq, copy_local(n), const_i32(4)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(c4),
+            false_target: BasicBlockId::from_raw(4),
+            true_target: BasicBlockId::from_raw(8),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(x))),
+    });
+    for value in 1..=4 {
+        blocks.push(BasicBlock {
+            statements: Vec::new(),
+            terminator: Terminator::Return(Some(const_i32(value))),
+        });
+    }
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = IfToSwitch;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let main = function_named(&program, "main");
+    let Terminator::SwitchInt {
+        cases,
+        default_target,
+        ..
+    } = &test_block(main, 0).terminator
+    else {
+        panic!("dense equality chain should lower to switch_int");
+    };
+    assert_eq!(cases.len(), 4);
+    assert_eq!(default_target.raw(), 4);
+    assert_eq!(
+        cases.iter().map(|case| case.value).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4]
     );
 }
 

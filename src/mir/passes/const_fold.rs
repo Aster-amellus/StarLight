@@ -93,6 +93,7 @@ fn fold_terminator(
     match terminator {
         Terminator::Goto(_) | Terminator::Unreachable => {}
         Terminator::SwitchBool { discr, .. } => rewrite_operand(discr, consts),
+        Terminator::SwitchInt { discr, .. } => rewrite_operand(discr, consts),
         Terminator::Call {
             args, destination, ..
         } => {

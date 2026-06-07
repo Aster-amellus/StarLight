@@ -46,6 +46,10 @@ const CALLER_CLOBBERED_FLOAT: [PhysReg; 20] = [
     super::target::FT10,
     super::target::FT11,
 ];
+const MIN_JUMP_TABLE_CASES: usize = 4;
+const MAX_JUMP_TABLE_SPAN: usize = 256;
+const JUMP_TABLE_MIN_DENSITY_NUM: usize = 2;
+const JUMP_TABLE_MIN_DENSITY_DEN: usize = 5;
 
 #[derive(Debug, Clone, Copy)]
 enum ParamTarget {
@@ -320,6 +324,13 @@ impl<'a> LowerContext<'a> {
                     self.jump(*true_target)?;
                 }
             }
+            LirTerminator::SwitchInt {
+                discr,
+                cases,
+                default_target,
+            } => {
+                self.lower_switch_int(discr, cases, *default_target)?;
+            }
             LirTerminator::Call {
                 callee,
                 args,
@@ -351,6 +362,50 @@ impl<'a> LowerContext<'a> {
             LirTerminator::Unreachable => {}
         }
         Ok(())
+    }
+
+    fn lower_switch_int(
+        &mut self,
+        discr: &LirOperand,
+        cases: &[crate::lir::LirSwitchIntCase],
+        default_target: LirBlockId,
+    ) -> Result<(), CompileError> {
+        let value = self.lower_operand(discr, MirType::I32)?;
+        if let Some((min, slots)) = jump_table_slots(cases, default_target) {
+            let label = format!(".L_{}_jt{}", self.machine.name, self.current_block.raw());
+            let mut operands = vec![
+                reg(value),
+                MachineOperand::imm(i64::from(min)),
+                MachineOperand::imm(slots.len() as i64),
+                MachineOperand::block(self.block(default_target)?),
+                MachineOperand::Label(label),
+            ];
+            for target in slots {
+                operands.push(MachineOperand::block(self.block(target)?));
+            }
+            self.inst_with_implicits(
+                MachineOpcode::Pseudo(PseudoOpcode::JumpTable),
+                operands,
+                Vec::new(),
+                vec![T4, T5],
+            );
+            return Ok(());
+        }
+
+        let mut sorted = cases.to_vec();
+        sorted.sort_by_key(|case| case.value);
+        for case in sorted {
+            let rhs = self.const_reg(ConstValue::I32(case.value), MirType::I32);
+            self.inst(
+                MachineOpcode::Rv(RvOpcode::Beq),
+                vec![
+                    reg(value),
+                    reg(rhs),
+                    MachineOperand::block(self.block(case.target)?),
+                ],
+            );
+        }
+        self.jump(default_target)
     }
 
     fn lower_compare_branch(
@@ -1818,6 +1873,42 @@ fn find_fused_compare_branch<'a>(
     None
 }
 
+fn jump_table_slots(
+    cases: &[crate::lir::LirSwitchIntCase],
+    default_target: LirBlockId,
+) -> Option<(i32, Vec<LirBlockId>)> {
+    if cases.len() < MIN_JUMP_TABLE_CASES {
+        return None;
+    }
+    let mut by_value = BTreeMap::new();
+    for case in cases {
+        by_value.insert(case.value, case.target);
+    }
+    if by_value.len() < MIN_JUMP_TABLE_CASES {
+        return None;
+    }
+    let min = *by_value.keys().next()?;
+    let max = *by_value.keys().next_back()?;
+    let span_i64 = i64::from(max) - i64::from(min) + 1;
+    if span_i64 <= 0 {
+        return None;
+    }
+    let span = usize::try_from(span_i64).ok()?;
+    if span > MAX_JUMP_TABLE_SPAN {
+        return None;
+    }
+    if by_value.len() * JUMP_TABLE_MIN_DENSITY_DEN < span * JUMP_TABLE_MIN_DENSITY_NUM {
+        return None;
+    }
+
+    let mut slots = Vec::with_capacity(span);
+    for offset in 0..span {
+        let value = min.wrapping_add(offset as i32);
+        slots.push(by_value.get(&value).copied().unwrap_or(default_target));
+    }
+    Some((min, slots))
+}
+
 fn lir_vreg_use_counts(function: &LirFunction) -> Vec<usize> {
     let mut counts = vec![0; function.vregs.len()];
     for (_, block) in function.blocks.iter() {
@@ -1846,6 +1937,7 @@ fn count_statement_vreg_uses(statement: &LirStatement, counts: &mut [usize]) {
 fn count_terminator_vreg_uses(terminator: &LirTerminator, counts: &mut [usize]) {
     match terminator {
         LirTerminator::SwitchBool { discr, .. } => count_operand_vreg_uses(discr, counts),
+        LirTerminator::SwitchInt { discr, .. } => count_operand_vreg_uses(discr, counts),
         LirTerminator::Call {
             args, destination, ..
         } => {

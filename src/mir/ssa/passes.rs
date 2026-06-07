@@ -435,6 +435,29 @@ impl SsaSccpSolver {
                 }
                 SccpValue::Unknown => false,
             },
+            MirSsaTerminator::SwitchInt {
+                discr,
+                cases,
+                default_target,
+            } => match self.eval_operand(discr) {
+                SccpValue::Const(ConstValue::I32(value)) => {
+                    let target = cases
+                        .iter()
+                        .find(|case| case.value == value)
+                        .map(|case| case.target)
+                        .unwrap_or(*default_target);
+                    self.mark_executable(target)
+                }
+                SccpValue::Const(ConstValue::F32(_)) => false,
+                SccpValue::Overdefined => {
+                    let mut changed = self.mark_executable(*default_target);
+                    for case in cases {
+                        changed |= self.mark_executable(case.target);
+                    }
+                    changed
+                }
+                SccpValue::Unknown => false,
+            },
             MirSsaTerminator::Call {
                 destination,
                 target,
@@ -561,25 +584,47 @@ fn simplify_cfg(function: &mut MirSsaFunction) -> bool {
 fn fold_constant_branches(function: &mut MirSsaFunction) -> bool {
     let mut changed = false;
     for (_, block) in function.blocks.iter_mut() {
-        let MirSsaTerminator::SwitchBool {
-            discr,
-            false_target,
-            true_target,
-        } = &block.terminator
-        else {
-            continue;
-        };
-
-        let target = if false_target == true_target {
-            Some(*false_target)
-        } else if let MirSsaOperand::Const(value) = discr {
-            Some(if value.is_true() {
-                *true_target
-            } else {
-                *false_target
-            })
-        } else {
-            None
+        let target = match &block.terminator {
+            MirSsaTerminator::SwitchBool {
+                discr,
+                false_target,
+                true_target,
+            } => {
+                if false_target == true_target {
+                    Some(*false_target)
+                } else if let MirSsaOperand::Const(value) = discr {
+                    Some(if value.is_true() {
+                        *true_target
+                    } else {
+                        *false_target
+                    })
+                } else {
+                    None
+                }
+            }
+            MirSsaTerminator::SwitchInt {
+                discr,
+                cases,
+                default_target,
+            } => {
+                if cases.is_empty() {
+                    Some(*default_target)
+                } else if let MirSsaOperand::Const(ConstValue::I32(value)) = discr {
+                    Some(
+                        cases
+                            .iter()
+                            .find(|case| case.value == *value)
+                            .map(|case| case.target)
+                            .unwrap_or(*default_target),
+                    )
+                } else {
+                    None
+                }
+            }
+            MirSsaTerminator::Goto(_)
+            | MirSsaTerminator::Call { .. }
+            | MirSsaTerminator::Return(_)
+            | MirSsaTerminator::Unreachable => None,
         };
 
         if let Some(target) = target {
@@ -651,6 +696,20 @@ fn rewrite_block_targets(block: &mut MirSsaBlock, old_to_new: &[Option<MirSsaBlo
             }
             if let Some(next) = remap_block(*true_target, old_to_new) {
                 *true_target = next;
+            }
+        }
+        MirSsaTerminator::SwitchInt {
+            cases,
+            default_target,
+            ..
+        } => {
+            if let Some(next) = remap_block(*default_target, old_to_new) {
+                *default_target = next;
+            }
+            for case in cases {
+                if let Some(next) = remap_block(case.target, old_to_new) {
+                    case.target = next;
+                }
             }
         }
         MirSsaTerminator::Call { target, .. } => {
@@ -904,6 +963,7 @@ fn mark_terminator_roots(
 ) {
     match terminator {
         MirSsaTerminator::SwitchBool { discr, .. } => mark_operand_live(discr, live, worklist),
+        MirSsaTerminator::SwitchInt { discr, .. } => mark_operand_live(discr, live, worklist),
         MirSsaTerminator::Call {
             args, destination, ..
         } => {
@@ -1071,6 +1131,7 @@ fn rewrite_terminator(
 ) -> bool {
     match terminator {
         MirSsaTerminator::SwitchBool { discr, .. } => rewrite_operand(discr, replacements),
+        MirSsaTerminator::SwitchInt { discr, .. } => rewrite_operand(discr, replacements),
         MirSsaTerminator::Call {
             args, destination, ..
         } => {

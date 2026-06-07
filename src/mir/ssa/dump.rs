@@ -198,6 +198,29 @@ fn dump_terminator(
             push_block_name(*true_target, out);
             out.push(']');
         }
+        MirSsaTerminator::SwitchInt {
+            discr,
+            cases,
+            default_target,
+        } => {
+            out.push_str("switch_int ");
+            dump_operand(program, function, discr, out);
+            out.push_str(" -> [");
+            for (index, case) in cases.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&case.value.to_string());
+                out.push_str(": ");
+                push_block_name(case.target, out);
+            }
+            if !cases.is_empty() {
+                out.push_str(", ");
+            }
+            out.push_str("default: ");
+            push_block_name(*default_target, out);
+            out.push(']');
+        }
         MirSsaTerminator::Call {
             callee,
             args,

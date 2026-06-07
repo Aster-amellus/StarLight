@@ -152,6 +152,7 @@ fn collect_pseudo_accesses(opcode: PseudoOpcode, inst: &MachineInst, access: &mu
         PseudoOpcode::SpillLoad => push_def_operand(inst, 0, access),
         PseudoOpcode::SpillStore => push_use_operand(inst, 0, access),
         PseudoOpcode::Call | PseudoOpcode::Return => {}
+        PseudoOpcode::JumpTable => push_use_operand(inst, 0, access),
         PseudoOpcode::ParallelCopy => {
             for pair in inst.operands.chunks(2) {
                 let [dst, src] = pair else {

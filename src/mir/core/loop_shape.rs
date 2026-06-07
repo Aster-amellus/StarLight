@@ -75,6 +75,7 @@ pub fn loop_backedge(function: &MirFunction, natural_loop: &NaturalLoop) -> Opti
         }
         Terminator::Goto(_)
         | Terminator::SwitchBool { .. }
+        | Terminator::SwitchInt { .. }
         | Terminator::Call { .. }
         | Terminator::Return(_)
         | Terminator::Unreachable => None,

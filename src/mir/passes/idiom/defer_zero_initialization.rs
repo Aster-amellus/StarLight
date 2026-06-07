@@ -121,6 +121,7 @@ fn first_post_guard_block(
                 }
             }
             Terminator::Goto(_)
+            | Terminator::SwitchInt { .. }
             | Terminator::Call { .. }
             | Terminator::Return(_)
             | Terminator::Unreachable => return Ok(Some(current)),

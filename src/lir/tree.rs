@@ -135,6 +135,11 @@ pub enum LirTerminator {
         false_target: LirBlockId,
         true_target: LirBlockId,
     },
+    SwitchInt {
+        discr: LirOperand,
+        cases: Vec<LirSwitchIntCase>,
+        default_target: LirBlockId,
+    },
     Call {
         callee: SymbolId,
         args: Vec<LirOperand>,
@@ -143,4 +148,10 @@ pub enum LirTerminator {
     },
     Return(Option<LirOperand>),
     Unreachable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LirSwitchIntCase {
+    pub value: i32,
+    pub target: LirBlockId,
 }

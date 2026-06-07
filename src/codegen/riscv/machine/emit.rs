@@ -287,8 +287,61 @@ fn emit_pseudo(
             out.push(format!("\tj .L_{}_epilogue", function.name));
             Ok(())
         }
+        PseudoOpcode::JumpTable => emit_jump_table(function, inst, out),
         PseudoOpcode::ParallelCopy => emit_parallel_copy(&inst.operands, out),
     }
+}
+
+fn emit_jump_table(
+    function: &MachineFunction,
+    inst: &MachineInst,
+    out: &mut Vec<String>,
+) -> Result<(), CompileError> {
+    let discr = reg_name(&inst.operands[0])?;
+    let min = imm_value(&inst.operands[1])?;
+    let span = imm_value(&inst.operands[2])?;
+    let default_target = block_operand(&inst.operands[3])?;
+    let label = label_operand(&inst.operands[4])?;
+    let slots = inst.operands[5..]
+        .iter()
+        .map(block_operand)
+        .collect::<Result<Vec<_>, _>>()?;
+    if span < 0 || span as usize != slots.len() {
+        return Err(CompileError::new(
+            "internal error: jump table span does not match slot count",
+        ));
+    }
+
+    let delta = -min;
+    if (-2048..=2047).contains(&delta) {
+        out.push(format!("\taddiw t4, {discr}, {delta}"));
+    } else {
+        let offset_reg = if discr == "t4" { "t5" } else { "t4" };
+        out.push(format!("\tli {offset_reg}, {delta}"));
+        out.push(format!("\taddw t4, {discr}, {offset_reg}"));
+    }
+    out.push(format!("\tli t5, {span}"));
+    out.push(format!(
+        "\tbgeu t4, t5, {}",
+        block_label(&function.name, default_target)
+    ));
+    out.push("\tslli t4, t4, 2".to_string());
+    out.push(format!("\tlla t5, {label}"));
+    out.push("\tadd t4, t4, t5".to_string());
+    out.push("\tlw t4, 0(t4)".to_string());
+    out.push("\tadd t4, t4, t5".to_string());
+    out.push("\tjalr zero, t4, 0".to_string());
+    out.push("\t.section .rodata".to_string());
+    out.push("\t.p2align 2".to_string());
+    out.push(format!("{label}:"));
+    for target in slots {
+        out.push(format!(
+            "\t.word {} - {label}",
+            block_label(&function.name, target)
+        ));
+    }
+    out.push("\t.text".to_string());
+    Ok(())
 }
 
 fn emit_rv_inst(
@@ -480,6 +533,13 @@ fn symbol_operand(operand: &MachineOperand) -> Result<crate::hir::symbol::Symbol
     match operand {
         MachineOperand::Symbol(symbol) => Ok(*symbol),
         _ => Err(CompileError::new("internal error: expected symbol operand")),
+    }
+}
+
+fn label_operand(operand: &MachineOperand) -> Result<&str, CompileError> {
+    match operand {
+        MachineOperand::Label(label) => Ok(label),
+        _ => Err(CompileError::new("internal error: expected label operand")),
     }
 }
 

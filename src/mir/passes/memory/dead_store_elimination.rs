@@ -205,6 +205,9 @@ fn kill_terminator_reads(
         Terminator::SwitchBool { discr, .. } => {
             kill_operand_reads(discr, last_write, alias);
         }
+        Terminator::SwitchInt { discr, .. } => {
+            kill_operand_reads(discr, last_write, alias);
+        }
         Terminator::Call {
             args, destination, ..
         } => {

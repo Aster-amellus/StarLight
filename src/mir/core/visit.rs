@@ -50,6 +50,7 @@ pub fn visit_terminator_operands_mut(
 ) {
     match terminator {
         Terminator::SwitchBool { discr, .. } => visit_operand_uses_mut(discr, f),
+        Terminator::SwitchInt { discr, .. } => visit_operand_uses_mut(discr, f),
         Terminator::Call {
             args, destination, ..
         } => {
@@ -124,6 +125,7 @@ pub fn visit_terminator_use_locals(terminator: &Terminator, f: &mut impl FnMut(L
     match terminator {
         Terminator::Goto(_) | Terminator::Unreachable => {}
         Terminator::SwitchBool { discr, .. } => visit_operand_locals(discr, f),
+        Terminator::SwitchInt { discr, .. } => visit_operand_locals(discr, f),
         Terminator::Call {
             args, destination, ..
         } => {
@@ -175,6 +177,7 @@ pub fn statement_reads_local(statement: &Statement, local: LocalId) -> bool {
 pub fn terminator_reads_local(terminator: &Terminator, local: LocalId) -> bool {
     match terminator {
         Terminator::SwitchBool { discr, .. } => operand_value_uses_local(discr, local),
+        Terminator::SwitchInt { discr, .. } => operand_value_uses_local(discr, local),
         Terminator::Call {
             args, destination, ..
         } => {
@@ -203,6 +206,7 @@ pub fn statement_address_uses_local(statement: &Statement, local: LocalId) -> bo
 pub fn terminator_address_uses_local(terminator: &Terminator, local: LocalId) -> bool {
     match terminator {
         Terminator::SwitchBool { discr, .. } => operand_address_uses_local(discr, local),
+        Terminator::SwitchInt { discr, .. } => operand_address_uses_local(discr, local),
         Terminator::Call {
             args, destination, ..
         } => {

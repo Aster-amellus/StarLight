@@ -221,6 +221,7 @@ fn terminator_is_pure(
     match terminator {
         Terminator::Goto(_) | Terminator::Unreachable => true,
         Terminator::SwitchBool { discr, .. } => operand_is_pure(discr),
+        Terminator::SwitchInt { discr, .. } => operand_is_pure(discr),
         Terminator::Return(value) => value.as_ref().is_none_or(operand_is_pure),
         Terminator::Call {
             callee,

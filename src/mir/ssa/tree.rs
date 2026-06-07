@@ -107,6 +107,11 @@ pub enum MirSsaTerminator {
         false_target: MirSsaBlockId,
         true_target: MirSsaBlockId,
     },
+    SwitchInt {
+        discr: MirSsaOperand,
+        cases: Vec<MirSsaSwitchIntCase>,
+        default_target: MirSsaBlockId,
+    },
     Call {
         callee: SymbolId,
         args: Vec<MirSsaOperand>,
@@ -115,6 +120,12 @@ pub enum MirSsaTerminator {
     },
     Return(Option<MirSsaOperand>),
     Unreachable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MirSsaSwitchIntCase {
+    pub value: i32,
+    pub target: MirSsaBlockId,
 }
 
 #[derive(Debug, Clone, PartialEq)]

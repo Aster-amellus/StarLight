@@ -274,6 +274,16 @@ fn successor_states(block: &BasicBlock, state: &RangeState) -> Vec<(BasicBlockId
             }
             vec![(*false_target, false_state), (*true_target, true_state)]
         }
+        Terminator::SwitchInt {
+            cases,
+            default_target,
+            ..
+        } => {
+            let mut out = Vec::with_capacity(cases.len() + 1);
+            out.push((*default_target, state.clone()));
+            out.extend(cases.iter().map(|case| (case.target, state.clone())));
+            out
+        }
         Terminator::Call {
             destination,
             target,

@@ -86,6 +86,7 @@ fn collect_statement_uses(statement: &Statement, out: &mut HashSet<LocalId>) {
 fn collect_terminator_uses(terminator: &Terminator, out: &mut HashSet<LocalId>) {
     match terminator {
         Terminator::SwitchBool { discr, .. } => collect_operand_uses(discr, out),
+        Terminator::SwitchInt { discr, .. } => collect_operand_uses(discr, out),
         Terminator::Call {
             args, destination, ..
         } => {

@@ -443,6 +443,9 @@ fn rewrite_terminator_loads(
         Terminator::SwitchBool { discr, .. } => {
             rewrite_operand_load(function, discr, ctx);
         }
+        Terminator::SwitchInt { discr, .. } => {
+            rewrite_operand_load(function, discr, ctx);
+        }
         Terminator::Call {
             args, destination, ..
         } => {

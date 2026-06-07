@@ -303,7 +303,8 @@ fn def_operands(inst: &MachineInst) -> Vec<&MachineOperand> {
         MachineOpcode::Rv(_) => def_operand(inst).into_iter().collect(),
         MachineOpcode::Pseudo(PseudoOpcode::SpillStore)
         | MachineOpcode::Pseudo(PseudoOpcode::Call)
-        | MachineOpcode::Pseudo(PseudoOpcode::Return) => Vec::new(),
+        | MachineOpcode::Pseudo(PseudoOpcode::Return)
+        | MachineOpcode::Pseudo(PseudoOpcode::JumpTable) => Vec::new(),
     }
 }
 
@@ -314,6 +315,7 @@ fn use_operands(inst: &MachineInst) -> &[MachineOperand] {
         MachineOpcode::Pseudo(PseudoOpcode::Call) | MachineOpcode::Pseudo(PseudoOpcode::Return) => {
             &[]
         }
+        MachineOpcode::Pseudo(PseudoOpcode::JumpTable) => inst.operands.get(0..1).unwrap_or(&[]),
         MachineOpcode::Pseudo(PseudoOpcode::LoadImm)
         | MachineOpcode::Pseudo(PseudoOpcode::LoadAddress)
         | MachineOpcode::Pseudo(PseudoOpcode::FrameAddress) => &[],

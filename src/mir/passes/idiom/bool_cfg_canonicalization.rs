@@ -296,6 +296,7 @@ fn switch_bool(
             true_target,
         } => Some((discr.clone(), *false_target, *true_target)),
         Terminator::Goto(_)
+        | Terminator::SwitchInt { .. }
         | Terminator::Call { .. }
         | Terminator::Return(_)
         | Terminator::Unreachable => None,

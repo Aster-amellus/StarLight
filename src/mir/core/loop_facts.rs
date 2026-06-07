@@ -116,6 +116,7 @@ fn statement_touches_memory(statement: &Statement) -> bool {
 fn terminator_touches_memory(terminator: &Terminator) -> bool {
     match terminator {
         Terminator::SwitchBool { discr, .. } => operand_touches_memory(discr),
+        Terminator::SwitchInt { discr, .. } => operand_touches_memory(discr),
         Terminator::Call {
             args, destination, ..
         } => {

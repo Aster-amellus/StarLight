@@ -452,6 +452,9 @@ fn collect_inst_accesses(inst: &MachineInst) -> Vec<MachineRegAccess> {
                 push_use_operand(inst, 0, &mut accesses);
             }
             super::PseudoOpcode::Call | super::PseudoOpcode::Return => {}
+            super::PseudoOpcode::JumpTable => {
+                push_use_operand(inst, 0, &mut accesses);
+            }
             super::PseudoOpcode::ParallelCopy => {
                 for operands in inst.operands.chunks(2) {
                     if let Some(dst) = operands.first() {

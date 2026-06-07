@@ -12,8 +12,8 @@ use crate::mir::{
 use super::tree::{
     MemoryObjectDecl, MemoryObjectId, MirSsaBlock, MirSsaBlockId, MirSsaCallDestination,
     MirSsaFunction, MirSsaIncoming, MirSsaOperand, MirSsaPhi, MirSsaPlace, MirSsaProgram,
-    MirSsaRvalue, MirSsaStatement, MirSsaTerminator, MirSsaValueDecl, MirSsaValueId,
-    MirSsaValueOrigin,
+    MirSsaRvalue, MirSsaStatement, MirSsaSwitchIntCase, MirSsaTerminator, MirSsaValueDecl,
+    MirSsaValueId, MirSsaValueOrigin,
 };
 
 pub fn build_ssa(program: &MirProgram) -> Result<MirSsaProgram, CompileError> {
@@ -287,6 +287,21 @@ impl<'a> FunctionBuilder<'a> {
                 discr: self.rename_operand(discr)?,
                 false_target: ssa_block(false_target),
                 true_target: ssa_block(true_target),
+            }),
+            Terminator::SwitchInt {
+                discr,
+                cases,
+                default_target,
+            } => Ok(MirSsaTerminator::SwitchInt {
+                discr: self.rename_operand(discr)?,
+                cases: cases
+                    .into_iter()
+                    .map(|case| MirSsaSwitchIntCase {
+                        value: case.value,
+                        target: ssa_block(case.target),
+                    })
+                    .collect(),
+                default_target: ssa_block(default_target),
             }),
             Terminator::Call {
                 callee,

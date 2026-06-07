@@ -12,6 +12,7 @@ pub(super) fn rewrite_terminator(
 ) {
     match terminator {
         LirTerminator::SwitchBool { discr, .. } => rewrite_operand(discr, copies),
+        LirTerminator::SwitchInt { discr, .. } => rewrite_operand(discr, copies),
         LirTerminator::Call {
             args, destination, ..
         } => {

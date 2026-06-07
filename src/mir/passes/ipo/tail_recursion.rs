@@ -241,6 +241,7 @@ fn rewrite_terminator(terminator: &mut Terminator, local_map: &HashMap<u32, Loca
     match terminator {
         Terminator::Goto(_) | Terminator::Unreachable => {}
         Terminator::SwitchBool { discr, .. } => rewrite_operand(discr, local_map),
+        Terminator::SwitchInt { discr, .. } => rewrite_operand(discr, local_map),
         Terminator::Call {
             args, destination, ..
         } => {

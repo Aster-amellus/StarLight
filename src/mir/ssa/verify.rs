@@ -119,6 +119,18 @@ fn verify_terminator(
             verify_target(function, block, *false_target)?;
             verify_target(function, block, *true_target)
         }
+        MirSsaTerminator::SwitchInt {
+            discr,
+            cases,
+            default_target,
+        } => {
+            verify_operand(program, function, block, discr, defs)?;
+            verify_target(function, block, *default_target)?;
+            for case in cases {
+                verify_target(function, block, case.target)?;
+            }
+            Ok(())
+        }
         MirSsaTerminator::Call {
             callee,
             args,

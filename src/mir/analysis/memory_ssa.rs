@@ -297,6 +297,7 @@ impl<'a> MemoryEventBuilder<'a> {
     fn collect_terminator(&mut self, terminator: &Terminator, location: MemoryLocation) {
         match terminator {
             Terminator::SwitchBool { discr, .. } => self.collect_operand_read(discr, location),
+            Terminator::SwitchInt { discr, .. } => self.collect_operand_read(discr, location),
             Terminator::Call {
                 args, destination, ..
             } => {

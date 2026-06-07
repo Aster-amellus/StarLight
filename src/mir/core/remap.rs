@@ -165,6 +165,21 @@ pub fn remap_terminator_except(
             false_target: blocks.get(*false_target),
             true_target: blocks.get(*true_target),
         },
+        Terminator::SwitchInt {
+            discr,
+            cases,
+            default_target,
+        } => Terminator::SwitchInt {
+            discr: remap_operand_except(discr, locals, keep),
+            cases: cases
+                .iter()
+                .map(|case| crate::mir::SwitchIntCase {
+                    value: case.value,
+                    target: blocks.get(case.target),
+                })
+                .collect(),
+            default_target: blocks.get(*default_target),
+        },
         Terminator::Call {
             callee,
             args,
@@ -216,6 +231,21 @@ pub fn remap_terminator_with_backedge(
             false_target: remap_target(*false_target),
             true_target: remap_target(*true_target),
         },
+        Terminator::SwitchInt {
+            discr,
+            cases,
+            default_target,
+        } => Terminator::SwitchInt {
+            discr: remap_operand(discr, locals),
+            cases: cases
+                .iter()
+                .map(|case| crate::mir::SwitchIntCase {
+                    value: case.value,
+                    target: remap_target(case.target),
+                })
+                .collect(),
+            default_target: remap_target(*default_target),
+        },
         Terminator::Call { .. } => remap_terminator(terminator, blocks, locals),
         Terminator::Return(_) | Terminator::Unreachable => {
             remap_terminator(terminator, blocks, locals)
@@ -249,6 +279,21 @@ pub fn remap_terminator_except_with_backedge(
             discr: remap_operand_except(discr, locals, keep),
             false_target: remap_target(*false_target),
             true_target: remap_target(*true_target),
+        },
+        Terminator::SwitchInt {
+            discr,
+            cases,
+            default_target,
+        } => Terminator::SwitchInt {
+            discr: remap_operand_except(discr, locals, keep),
+            cases: cases
+                .iter()
+                .map(|case| crate::mir::SwitchIntCase {
+                    value: case.value,
+                    target: remap_target(case.target),
+                })
+                .collect(),
+            default_target: remap_target(*default_target),
         },
         Terminator::Call {
             callee,
