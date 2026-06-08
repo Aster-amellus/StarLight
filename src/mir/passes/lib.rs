@@ -1,6 +1,4 @@
-#[path = "idiom/bool_branch_simplification.rs"]
 pub mod bool_branch;
-#[path = "idiom/bool_cfg_canonicalization.rs"]
 pub mod bool_canonical;
 #[path = "ipo/pure_call_cse.rs"]
 pub mod call_cse;
@@ -12,7 +10,7 @@ pub mod cse_local;
 #[path = "memory/dead_store_elimination.rs"]
 pub mod dead_store;
 pub mod dead_temp;
-#[path = "idiom/defer_zero_initialization.rs"]
+#[path = "memory/defer_zero_initialization.rs"]
 pub mod defer_zero_init;
 pub mod framework;
 #[path = "ipo/function_dce.rs"]
@@ -46,7 +44,7 @@ pub mod store_back;
 pub mod tail_recursion;
 #[path = "memory/store_address_reuse.rs"]
 pub mod update_store;
-#[path = "idiom/large_zero_init_lowering.rs"]
+#[path = "memory/large_zero_init_lowering.rs"]
 pub mod zero_init_loop;
 
 use crate::error::CompileError;
