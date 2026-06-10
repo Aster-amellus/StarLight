@@ -160,6 +160,13 @@ GCC baseline comparison:
   line/instruction ratios plus simple StarLight instruction-mix counts for
   load/store, frame access, stack adjustment, div/rem, call, branch, move, and
   immediate/address materialization hotspots.
+- `scripts/perf-dashboard.py` is the standard read-only performance report for
+  optimization work. It accepts either combined or per-baseline `summary.tsv`
+  files, normalizes `-O2`/`gcc-O2` and `-O3`/`gcc-O3`, and prints O2/O3
+  geomeans, family geomeans, worst cases, high-spread cases, and static
+  assembly mix totals. Use `--diff before.tsv after.tsv` for PR evidence; the
+  diff mode refuses mismatched case sets unless `--allow-case-mismatch` is
+  explicit.
 - Iteration should use targeted suites instead of full benchmark runs.
   `BENCH_CASES` and `FUNCTIONAL_CASES` select whitespace/comma separated case
   names or `.sy` paths. `scripts/docker-hotspot-suite.sh` wraps the common
