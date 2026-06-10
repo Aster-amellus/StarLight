@@ -321,6 +321,26 @@ fn strength_reduces_signed_rem_by_two_without_quotient_shift() {
 }
 
 #[test]
+fn fuses_signed_rem_pow2_zero_branch_to_mask_test() {
+    let asm = optimized_lir_asm(
+        r#"
+        int main() {
+            int x = getint();
+            if (x % 2 == 0) {
+                return 1;
+            }
+            return 0;
+        }
+        "#,
+    );
+    assert!(asm.contains("andi"), "{asm}");
+    assert!(!asm.contains("remw"), "{asm}");
+    assert!(!asm.contains("sraiw"), "{asm}");
+    assert!(!asm.contains("xor"), "{asm}");
+    assert!(!asm.contains("subw"), "{asm}");
+}
+
+#[test]
 fn emits_legal_large_masks_for_power_of_two_div_rem() {
     let asm = lir_asm(
         r#"

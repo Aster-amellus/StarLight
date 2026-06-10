@@ -6,7 +6,7 @@ use crate::hir::symbol::{FunctionSig, ParamSig, SymbolId, SymbolTable};
 use crate::hir::types::{ConstValue, ScalarType};
 use crate::lir::{
     FrameObjectId, LirBlockId, LirFunction, LirOperand, LirPlace, LirRvalue, LirStatement,
-    LirTerminator,
+    LirTerminator, VRegId,
 };
 use crate::mir::{LocalKind, MirBinaryOp, MirType, MirUnaryOp};
 
@@ -99,13 +99,20 @@ pub fn lower_lir_function_to_machine(
                     }
                     cx.lower_statement(statement)?;
                 }
-                cx.lower_compare_branch(
-                    fused.op,
-                    fused.lhs,
-                    fused.rhs,
-                    *false_target,
-                    *true_target,
-                )?;
+                match fused.kind {
+                    FusedBranchKind::Compare { op, lhs, rhs } => {
+                        cx.lower_compare_branch(op, lhs, rhs, *false_target, *true_target)?;
+                    }
+                    FusedBranchKind::RemPow2Zero { op, value, mask } => {
+                        cx.lower_rem_pow2_zero_branch(
+                            op,
+                            value,
+                            mask,
+                            *false_target,
+                            *true_target,
+                        )?;
+                    }
+                }
                 continue;
             }
         }
@@ -453,6 +460,35 @@ impl<'a> LowerContext<'a> {
         );
         self.jump(true_target)?;
         Ok(())
+    }
+
+    fn lower_rem_pow2_zero_branch(
+        &mut self,
+        op: MirBinaryOp,
+        value: &LirOperand,
+        mask: i32,
+        false_target: LirBlockId,
+        true_target: LirBlockId,
+    ) -> Result<(), CompileError> {
+        let value = self.lower_operand(value, MirType::I32)?;
+        let masked = self.temp(RegClass::Int, Some(MirType::I32), "rem_zero_mask");
+        if is_imm12(i64::from(mask)) {
+            self.inst(
+                MachineOpcode::Rv(RvOpcode::Andi),
+                vec![
+                    reg(MachineReg::virt(masked)),
+                    reg(value),
+                    MachineOperand::imm(i64::from(mask)),
+                ],
+            );
+        } else {
+            let mask = self.const_reg(ConstValue::I32(mask), MirType::I32);
+            self.inst(
+                MachineOpcode::Rv(RvOpcode::And),
+                vec![reg(MachineReg::virt(masked)), reg(value), reg(mask)],
+            );
+        }
+        self.emit_zero_compare_branch(op, MachineReg::virt(masked), false_target, true_target)
     }
 
     fn emit_zero_compare_branch(
@@ -1805,9 +1841,28 @@ fn is_comparison_op(op: MirBinaryOp) -> bool {
 #[derive(Debug)]
 struct FusedCompareBranch<'a> {
     skip_statement_indices: BTreeSet<usize>,
+    kind: FusedBranchKind<'a>,
+}
+
+#[derive(Debug)]
+enum FusedBranchKind<'a> {
+    Compare {
+        op: MirBinaryOp,
+        lhs: &'a LirOperand,
+        rhs: &'a LirOperand,
+    },
+    RemPow2Zero {
+        op: MirBinaryOp,
+        value: &'a LirOperand,
+        mask: i32,
+    },
+}
+
+struct RemPow2ZeroBranch<'a> {
+    rem_statement_index: usize,
     op: MirBinaryOp,
-    lhs: &'a LirOperand,
-    rhs: &'a LirOperand,
+    value: &'a LirOperand,
+    mask: i32,
 }
 
 fn find_fused_compare_branch<'a>(
@@ -1859,18 +1914,110 @@ fn find_fused_compare_branch<'a>(
                     },
                 ..
             } if is_comparison_op(*op) => {
+                if let Some(rem_branch) =
+                    fused_rem_pow2_zero_branch(*op, lhs, rhs, index, statements, vreg_uses)
+                {
+                    skip_statement_indices.insert(index);
+                    skip_statement_indices.insert(rem_branch.rem_statement_index);
+                    return Some(FusedCompareBranch {
+                        skip_statement_indices,
+                        kind: FusedBranchKind::RemPow2Zero {
+                            op: rem_branch.op,
+                            value: rem_branch.value,
+                            mask: rem_branch.mask,
+                        },
+                    });
+                }
                 skip_statement_indices.insert(index);
                 return Some(FusedCompareBranch {
                     skip_statement_indices,
-                    op: *op,
-                    lhs,
-                    rhs,
+                    kind: FusedBranchKind::Compare { op: *op, lhs, rhs },
                 });
             }
             _ => return None,
         }
     }
     None
+}
+
+fn fused_rem_pow2_zero_branch<'a>(
+    compare_op: MirBinaryOp,
+    lhs: &LirOperand,
+    rhs: &LirOperand,
+    compare_index: usize,
+    statements: &'a [LirStatement],
+    vreg_uses: &[usize],
+) -> Option<RemPow2ZeroBranch<'a>> {
+    let (op, rem_operand) = zero_compare_operand(compare_op, lhs, rhs)?;
+    let rem_vreg = operand_vreg(rem_operand)?;
+    if vreg_uses.get(rem_vreg.raw() as usize).copied() != Some(1) {
+        return None;
+    }
+    let (rem_statement_index, rem_statement) = statements[..compare_index]
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, statement)| {
+            matches!(
+                statement,
+                LirStatement::Assign {
+                    place: LirPlace::VReg(vreg),
+                    ..
+                } if *vreg == rem_vreg
+            )
+        })?;
+    let LirStatement::Assign {
+        rvalue:
+            LirRvalue::Binary {
+                op: MirBinaryOp::Rem,
+                lhs: value,
+                rhs: LirOperand::Const(ConstValue::I32(divisor)),
+                ty: ScalarType::I32,
+            },
+        ..
+    } = rem_statement
+    else {
+        return None;
+    };
+    if *divisor <= 1 || !is_positive_power_of_two_i32(*divisor) {
+        return None;
+    }
+    // For two's-complement i32, `x % 2^k == 0` is exactly "the low k bits
+    // are zero", even when x is negative. This shortcut is only for the
+    // zero-test branch, not for materializing the signed remainder value.
+    Some(RemPow2ZeroBranch {
+        rem_statement_index,
+        op,
+        value,
+        mask: divisor - 1,
+    })
+}
+
+fn zero_compare_operand<'a>(
+    op: MirBinaryOp,
+    lhs: &'a LirOperand,
+    rhs: &'a LirOperand,
+) -> Option<(MirBinaryOp, &'a LirOperand)> {
+    if !matches!(op, MirBinaryOp::Eq | MirBinaryOp::Ne) {
+        return None;
+    }
+    if const_i32(rhs) == Some(0) {
+        Some((op, lhs))
+    } else if const_i32(lhs) == Some(0) {
+        Some((reverse_compare(op), rhs))
+    } else {
+        None
+    }
+}
+
+fn operand_vreg(operand: &LirOperand) -> Option<VRegId> {
+    let LirOperand::Copy(place) = operand else {
+        return None;
+    };
+    let LirPlace::VReg(vreg) = place.as_ref() else {
+        return None;
+    };
+    Some(*vreg)
 }
 
 fn jump_table_slots(
