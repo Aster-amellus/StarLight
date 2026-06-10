@@ -4774,7 +4774,7 @@ fn licm_keeps_tail_recursion_backedge_param_update_in_loop() {
 #[test]
 fn o1_inlines_h103_loop_after_tail_recursion_elim() {
     let source = match std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Test_Cases/RISCV-1/h-1-03.sy"),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Test_Cases/performance/h-1-03.sy"),
     ) {
         Ok(source) => source,
         Err(err) => panic!("{err}"),
@@ -7022,6 +7022,212 @@ fn materialize_repeated_loads_reuses_across_unique_goto_chain() {
             place: Place::Local(local),
             rvalue: Rvalue::Binary { lhs, .. },
         } if *local == second && lhs == &copy_local(materialized[0])
+    ));
+}
+
+#[test]
+fn materialize_repeated_loads_reuses_guard_load_through_loop_preheader() {
+    let mut locals = Arena::new();
+    let a = push_temp_pointer_local(&mut locals, "a");
+    let j = push_i32_local(&mut locals, "j");
+    let guard = push_temp_i32_local(&mut locals, "guard");
+    let loop_cond = push_temp_i32_local(&mut locals, "loop_cond");
+    let second = push_temp_i32_local(&mut locals, "second");
+    let next = push_temp_i32_local(&mut locals, "next");
+    let global_a = SymbolId::from_raw(1);
+    let load_a = Place::Index {
+        base: Box::new(Place::Deref(a)),
+        index: const_i32(0),
+        stride: 1,
+        element: ScalarType::I32,
+    };
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(a),
+                rvalue: Rvalue::AddressOf(Place::Global(global_a)),
+            },
+            assign_i32(j, 0),
+            Statement::Assign {
+                place: Place::Local(guard),
+                rvalue: binary_i32(MirBinaryOp::Eq, copy_place(load_a.clone()), const_i32(1)),
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(guard),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(4),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(loop_cond),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(j), const_i32(4)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(loop_cond),
+            false_target: BasicBlockId::from_raw(4),
+            true_target: BasicBlockId::from_raw(3),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(second),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_place(load_a.clone()), const_i32(3)),
+            },
+            Statement::Assign {
+                place: Place::Local(next),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(j), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(j),
+                rvalue: Rvalue::Use(copy_local(next)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(const_i32(0))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = MaterializeRepeatedLoads;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let entry = test_block(&program.functions[0], 0);
+    let body = test_block(&program.functions[0], 3);
+    let materialized = entry
+        .statements
+        .iter()
+        .filter_map(|statement| match statement {
+            Statement::Assign {
+                place: Place::Local(local),
+                rvalue: Rvalue::Use(Operand::Copy(place)),
+            } if place.as_ref() == &load_a => Some(*local),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(materialized.len(), 1);
+    assert!(matches!(
+        entry.statements.last(),
+        Some(Statement::Assign {
+            place: Place::Local(local),
+            rvalue: Rvalue::Binary { lhs, .. },
+        }) if *local == guard && lhs == &copy_local(materialized[0])
+    ));
+    assert!(matches!(
+        &body.statements[0],
+        Statement::Assign {
+            place: Place::Local(local),
+            rvalue: Rvalue::Binary { lhs, .. },
+        } if *local == second && lhs == &copy_local(materialized[0])
+    ));
+}
+
+#[test]
+fn materialize_repeated_loads_does_not_carry_loop_variant_address_through_header() {
+    let mut locals = Arena::new();
+    let a = push_temp_pointer_local(&mut locals, "a");
+    let j = push_i32_local(&mut locals, "j");
+    let guard = push_temp_i32_local(&mut locals, "guard");
+    let loop_cond = push_temp_i32_local(&mut locals, "loop_cond");
+    let second = push_temp_i32_local(&mut locals, "second");
+    let next = push_temp_i32_local(&mut locals, "next");
+    let global_a = SymbolId::from_raw(1);
+    let load_a = Place::Index {
+        base: Box::new(Place::Deref(a)),
+        index: copy_local(j),
+        stride: 1,
+        element: ScalarType::I32,
+    };
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(a),
+                rvalue: Rvalue::AddressOf(Place::Global(global_a)),
+            },
+            assign_i32(j, 0),
+            Statement::Assign {
+                place: Place::Local(guard),
+                rvalue: binary_i32(MirBinaryOp::Eq, copy_place(load_a.clone()), const_i32(1)),
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(guard),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(4),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(loop_cond),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(j), const_i32(4)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(loop_cond),
+            false_target: BasicBlockId::from_raw(4),
+            true_target: BasicBlockId::from_raw(3),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(second),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_place(load_a.clone()), const_i32(3)),
+            },
+            Statement::Assign {
+                place: Place::Local(next),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(j), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(j),
+                rvalue: Rvalue::Use(copy_local(next)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(const_i32(0))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = MaterializeRepeatedLoads;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let entry = test_block(&program.functions[0], 0);
+    let body = test_block(&program.functions[0], 3);
+    assert!(matches!(
+        entry.statements.last(),
+        Some(Statement::Assign {
+            place: Place::Local(local),
+            rvalue: Rvalue::Binary { lhs, .. },
+        }) if *local == guard && lhs == &copy_place(load_a.clone())
+    ));
+    assert!(matches!(
+        &body.statements[0],
+        Statement::Assign {
+            place: Place::Local(local),
+            rvalue: Rvalue::Binary { lhs, .. },
+        } if *local == second && lhs == &copy_place(load_a)
     ));
 }
 

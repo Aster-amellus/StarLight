@@ -1,20 +1,21 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::error::CompileError;
 use crate::hir::types::ScalarType;
 use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
 use crate::mir::analysis::memory_ssa::{MemoryLocation, MemorySsaLite, ReachingMemoryDef};
-use crate::mir::core::cfg::{block_index, predecessor_counts};
+use crate::mir::analysis::{Cfg, LoopInfo};
+use crate::mir::core::cfg::{block_index, predecessor_counts, unique_block_successors};
 use crate::mir::core::expr::copy_local;
+use crate::mir::core::loop_facts::loop_local_def_counts;
+use crate::mir::core::loop_shape::unique_goto_preheader;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
 use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
-use crate::mir::passes::memory_common::{
-    forward_successors, local_uses_in_operand, local_uses_in_place, unique_forward_successor,
-};
+use crate::mir::passes::memory_common::{local_uses_in_operand, local_uses_in_place};
 use crate::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirFunction, MirProgram, MirType,
     Operand, Place, Rvalue, Statement, Terminator,
@@ -66,6 +67,10 @@ struct BlockRewriteState<'a> {
     stats: &'a mut MaterializeStats,
 }
 
+struct LoopEntryFacts {
+    local_defs: HashMap<LocalId, usize>,
+}
+
 impl MirPass for MaterializeRepeatedLoads {
     fn info(&self) -> PassInfo {
         PassInfo::disabled_by(
@@ -79,11 +84,17 @@ impl MirPass for MaterializeRepeatedLoads {
         program: &mut MirProgram,
         ctx: &mut MirPassContext,
     ) -> Result<PreservedAnalyses, CompileError> {
-        FunctionPassDriver::new(self.info(), AnalysisUsage::memory()).run(
-            program,
-            ctx,
-            |function, analyses, counters| materialize_function(function, analyses, counters),
+        FunctionPassDriver::new(
+            self.info(),
+            AnalysisUsage {
+                dom: true,
+                loops: true,
+                ..AnalysisUsage::memory()
+            },
         )
+        .run(program, ctx, |function, analyses, counters| {
+            materialize_function(function, analyses, counters)
+        })
     }
 }
 
@@ -94,6 +105,7 @@ fn materialize_function(
 ) -> Result<ChangeSet, CompileError> {
     let alias = analyses.alias();
     let memory = analyses.memory();
+    let loop_entries = loop_entry_facts(function, analyses.cfg(), analyses.loops())?;
     let pred_count = predecessor_counts(function)?;
     let mut incoming = vec![None; function.blocks.len()];
     let block_ids = function.blocks.ids().collect::<Vec<_>>();
@@ -109,8 +121,15 @@ fn materialize_function(
             ),
             None => continue,
         };
-        let eligible =
-            repeated_stable_loads(function, block_id, &block, &pred_count, alias, memory);
+        let eligible = repeated_stable_loads(
+            function,
+            block_id,
+            &block,
+            &pred_count,
+            &loop_entries,
+            alias,
+            memory,
+        );
         let mut cache = incoming[block_index(function, block_id)?]
             .take()
             .unwrap_or_default();
@@ -122,12 +141,16 @@ fn materialize_function(
             stats: &mut stats,
         };
         materialize_block(function, block_id, &mut block, &mut state);
-        let targets = forward_successors(block_id, &block, &pred_count);
+        let targets = materialize_forward_successors(block_id, &block, &pred_count, &loop_entries);
         if let Some(slot) = function.blocks.get_mut(block_id) {
             *slot = block;
         }
         for target in targets {
-            incoming[block_index(function, target)?] = Some(cache.clone());
+            let mut outgoing = cache.clone();
+            if let Some(facts) = loop_entries.get(&(block_id, target)) {
+                retain_loop_entry_cache(&mut outgoing, facts);
+            }
+            incoming[block_index(function, target)?] = Some(outgoing);
         }
     }
     counters.add("loads_materialized", stats.loads_materialized);
@@ -213,6 +236,7 @@ fn repeated_stable_loads(
     block_id: BasicBlockId,
     block: &BasicBlock,
     pred_count: &[usize],
+    loop_entries: &HashMap<(BasicBlockId, BasicBlockId), LoopEntryFacts>,
     alias: &AliasFacts,
     memory: &MemorySsaLite,
 ) -> BTreeSet<LoadVersionKey> {
@@ -220,24 +244,105 @@ fn repeated_stable_loads(
     let mut eligible = BTreeSet::new();
     observe_block_loads(block_id, block, alias, memory, &mut active, &mut eligible);
 
-    let mut current_id = block_id;
-    let mut next = unique_forward_successor(current_id, block, pred_count);
-    while let Some(target) = next {
-        let Some(target_block) = function.blocks.get(target) else {
-            break;
+    let mut stack = materialize_forward_successors(block_id, block, pred_count, loop_entries)
+        .into_iter()
+        .map(|target| (block_id, target, active.clone()))
+        .collect::<Vec<_>>();
+    let mut visited = BTreeSet::new();
+
+    while let Some((pred, current_id, mut current_active)) = stack.pop() {
+        if let Some(facts) = loop_entries.get(&(pred, current_id)) {
+            retain_seen_loop_entry_loads(&mut current_active, facts);
+        }
+        if !visited.insert((pred, current_id)) {
+            continue;
+        }
+        let Some(current_block) = function.blocks.get(current_id) else {
+            continue;
         };
         observe_block_loads(
-            target,
-            target_block,
+            current_id,
+            current_block,
             alias,
             memory,
-            &mut active,
+            &mut current_active,
             &mut eligible,
         );
-        current_id = target;
-        next = unique_forward_successor(current_id, target_block, pred_count);
+        for target in
+            materialize_forward_successors(current_id, current_block, pred_count, loop_entries)
+        {
+            stack.push((current_id, target, current_active.clone()));
+        }
     }
     eligible
+}
+
+fn loop_entry_facts(
+    function: &MirFunction,
+    cfg: &Cfg,
+    loops: &LoopInfo,
+) -> Result<HashMap<(BasicBlockId, BasicBlockId), LoopEntryFacts>, CompileError> {
+    let mut facts = HashMap::new();
+    for natural_loop in &loops.loops {
+        let Some(preheader) = unique_goto_preheader(function, cfg, natural_loop) else {
+            continue;
+        };
+        let loop_blocks = natural_loop.blocks.iter().copied().collect();
+        let local_defs = loop_local_def_counts(function, &loop_blocks)?;
+        facts.insert(
+            (preheader, natural_loop.header),
+            LoopEntryFacts { local_defs },
+        );
+    }
+    Ok(facts)
+}
+
+fn materialize_forward_successors(
+    block_id: BasicBlockId,
+    block: &BasicBlock,
+    pred_count: &[usize],
+    loop_entries: &HashMap<(BasicBlockId, BasicBlockId), LoopEntryFacts>,
+) -> Vec<BasicBlockId> {
+    unique_block_successors(block)
+        .into_iter()
+        .filter(|target| target.raw() > block_id.raw())
+        .filter(|target| {
+            loop_entries.contains_key(&(block_id, *target))
+                || pred_count
+                    .get(target.raw() as usize)
+                    .is_some_and(|count| *count == 1)
+        })
+        .collect()
+}
+
+fn retain_loop_entry_cache(
+    cache: &mut BTreeMap<LoadVersionKey, CachedLoad>,
+    facts: &LoopEntryFacts,
+) {
+    // A cached load can be carried through a loop header only when the loaded
+    // address and destination local stay invariant for every backedge visit.
+    cache.retain(|_, cached| {
+        !loop_defines_local(facts, cached.local)
+            && cached
+                .uses
+                .iter()
+                .all(|local| !loop_defines_local(facts, *local))
+    });
+}
+
+fn retain_seen_loop_entry_loads(
+    active: &mut BTreeMap<LoadVersionKey, SeenLoad>,
+    facts: &LoopEntryFacts,
+) {
+    active.retain(|_, seen| {
+        seen.uses
+            .iter()
+            .all(|local| !loop_defines_local(facts, *local))
+    });
+}
+
+fn loop_defines_local(facts: &LoopEntryFacts, local: LocalId) -> bool {
+    facts.local_defs.get(&local).copied().unwrap_or(0) > 0
 }
 
 fn observe_block_loads(
