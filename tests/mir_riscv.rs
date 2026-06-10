@@ -341,6 +341,27 @@ fn fuses_signed_rem_pow2_zero_branch_to_mask_test() {
 }
 
 #[test]
+fn fuses_mul_rem_two_zero_branch_to_parity_test() {
+    let asm = optimized_lir_asm(
+        r#"
+        int main() {
+            int x = getint();
+            int y = getint();
+            if (x * y % 2 == 0) {
+                return 1;
+            }
+            return 0;
+        }
+        "#,
+    );
+    assert!(asm.contains("\tand "), "{asm}");
+    assert!(asm.contains("andi"), "{asm}");
+    assert!(!asm.contains("mulw"), "{asm}");
+    assert!(!asm.contains("remw"), "{asm}");
+    assert!(!asm.contains("sraiw"), "{asm}");
+}
+
+#[test]
 fn emits_legal_large_masks_for_power_of_two_div_rem() {
     let asm = lir_asm(
         r#"

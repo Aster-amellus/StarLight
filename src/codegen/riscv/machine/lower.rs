@@ -112,6 +112,9 @@ pub fn lower_lir_function_to_machine(
                             *true_target,
                         )?;
                     }
+                    FusedBranchKind::MulParityZero { op, lhs, rhs } => {
+                        cx.lower_mul_parity_zero_branch(op, lhs, rhs, *false_target, *true_target)?;
+                    }
                 }
                 continue;
             }
@@ -489,6 +492,33 @@ impl<'a> LowerContext<'a> {
             );
         }
         self.emit_zero_compare_branch(op, MachineReg::virt(masked), false_target, true_target)
+    }
+
+    fn lower_mul_parity_zero_branch(
+        &mut self,
+        op: MirBinaryOp,
+        lhs: &LirOperand,
+        rhs: &LirOperand,
+        false_target: LirBlockId,
+        true_target: LirBlockId,
+    ) -> Result<(), CompileError> {
+        let lhs = self.lower_operand(lhs, MirType::I32)?;
+        let rhs = self.lower_operand(rhs, MirType::I32)?;
+        let both_odd = self.temp(RegClass::Int, Some(MirType::I32), "mul_parity_and");
+        let parity = self.temp(RegClass::Int, Some(MirType::I32), "mul_parity_bit");
+        self.inst(
+            MachineOpcode::Rv(RvOpcode::And),
+            vec![reg(MachineReg::virt(both_odd)), reg(lhs), reg(rhs)],
+        );
+        self.inst(
+            MachineOpcode::Rv(RvOpcode::Andi),
+            vec![
+                reg(MachineReg::virt(parity)),
+                reg(MachineReg::virt(both_odd)),
+                MachineOperand::imm(1),
+            ],
+        );
+        self.emit_zero_compare_branch(op, MachineReg::virt(parity), false_target, true_target)
     }
 
     fn emit_zero_compare_branch(
@@ -1856,13 +1886,29 @@ enum FusedBranchKind<'a> {
         value: &'a LirOperand,
         mask: i32,
     },
+    MulParityZero {
+        op: MirBinaryOp,
+        lhs: &'a LirOperand,
+        rhs: &'a LirOperand,
+    },
 }
 
 struct RemPow2ZeroBranch<'a> {
     rem_statement_index: usize,
     op: MirBinaryOp,
-    value: &'a LirOperand,
-    mask: i32,
+    kind: RemPow2ZeroBranchKind<'a>,
+}
+
+enum RemPow2ZeroBranchKind<'a> {
+    MaskedValue {
+        value: &'a LirOperand,
+        mask: i32,
+    },
+    MulParity {
+        product_statement_index: usize,
+        lhs: &'a LirOperand,
+        rhs: &'a LirOperand,
+    },
 }
 
 fn find_fused_compare_branch<'a>(
@@ -1919,13 +1965,32 @@ fn find_fused_compare_branch<'a>(
                 {
                     skip_statement_indices.insert(index);
                     skip_statement_indices.insert(rem_branch.rem_statement_index);
+                    if let RemPow2ZeroBranchKind::MulParity {
+                        product_statement_index,
+                        ..
+                    } = rem_branch.kind
+                    {
+                        skip_statement_indices.insert(product_statement_index);
+                    }
+                    let kind = match rem_branch.kind {
+                        RemPow2ZeroBranchKind::MaskedValue { value, mask } => {
+                            FusedBranchKind::RemPow2Zero {
+                                op: rem_branch.op,
+                                value,
+                                mask,
+                            }
+                        }
+                        RemPow2ZeroBranchKind::MulParity { lhs, rhs, .. } => {
+                            FusedBranchKind::MulParityZero {
+                                op: rem_branch.op,
+                                lhs,
+                                rhs,
+                            }
+                        }
+                    };
                     return Some(FusedCompareBranch {
                         skip_statement_indices,
-                        kind: FusedBranchKind::RemPow2Zero {
-                            op: rem_branch.op,
-                            value: rem_branch.value,
-                            mask: rem_branch.mask,
-                        },
+                        kind,
                     });
                 }
                 skip_statement_indices.insert(index);
@@ -1982,15 +2047,62 @@ fn fused_rem_pow2_zero_branch<'a>(
     if *divisor <= 1 || !is_positive_power_of_two_i32(*divisor) {
         return None;
     }
+    if *divisor == 2 {
+        if let Some((product_statement_index, lhs, rhs)) =
+            fused_mul_parity_operands(value, rem_statement_index, statements, vreg_uses)
+        {
+            // A product is odd iff both operands are odd. For a `% 2 == 0`
+            // branch, testing `(lhs & rhs) & 1` avoids the multiply without
+            // changing signed remainder materialization elsewhere.
+            return Some(RemPow2ZeroBranch {
+                rem_statement_index,
+                op,
+                kind: RemPow2ZeroBranchKind::MulParity {
+                    product_statement_index,
+                    lhs,
+                    rhs,
+                },
+            });
+        }
+    }
     // For two's-complement i32, `x % 2^k == 0` is exactly "the low k bits
     // are zero", even when x is negative. This shortcut is only for the
     // zero-test branch, not for materializing the signed remainder value.
     Some(RemPow2ZeroBranch {
         rem_statement_index,
         op,
-        value,
-        mask: divisor - 1,
+        kind: RemPow2ZeroBranchKind::MaskedValue {
+            value,
+            mask: divisor - 1,
+        },
     })
+}
+
+fn fused_mul_parity_operands<'a>(
+    value: &'a LirOperand,
+    rem_statement_index: usize,
+    statements: &'a [LirStatement],
+    vreg_uses: &[usize],
+) -> Option<(usize, &'a LirOperand, &'a LirOperand)> {
+    let product_vreg = operand_vreg(value)?;
+    if vreg_uses.get(product_vreg.raw() as usize).copied() != Some(1) {
+        return None;
+    }
+    let product_statement_index = rem_statement_index.checked_sub(1)?;
+    let LirStatement::Assign {
+        place: LirPlace::VReg(vreg),
+        rvalue:
+            LirRvalue::Binary {
+                op: MirBinaryOp::Mul,
+                lhs,
+                rhs,
+                ty: ScalarType::I32,
+            },
+    } = &statements[product_statement_index]
+    else {
+        return None;
+    };
+    (*vreg == product_vreg).then_some((product_statement_index, lhs, rhs))
 }
 
 fn zero_compare_operand<'a>(
