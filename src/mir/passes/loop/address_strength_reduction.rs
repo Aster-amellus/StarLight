@@ -155,6 +155,7 @@ fn optimize_loop(
                     preheader,
                     induction,
                     affine_defs,
+                    def_counts: def_counts.clone(),
                     candidates,
                 },
             )?;
