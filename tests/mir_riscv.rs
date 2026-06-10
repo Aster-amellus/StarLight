@@ -1,6 +1,10 @@
 use starlight_compiler::codegen::riscv::machine::{
-    MachineOpcode, RvOpcode, lower_lir_function_to_machine, verify_machine_function,
+    MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg, PseudoOpcode,
+    RvOpcode, fold_physical_producer_copies, lower_lir_function_to_machine,
+    target::{A0, A1, T0, T1},
+    verify_machine_function,
 };
+use starlight_compiler::hir::symbol::SymbolId;
 use starlight_compiler::{CompileOptions, build_lir, compile_to_asm};
 
 fn lir_asm(source: &str) -> String {
@@ -440,6 +444,114 @@ fn strength_reduces_i32_mul_by_simple_constants() {
     assert!(asm.matches("\tslliw ").count() >= 3, "{asm}");
     assert!(asm.contains("\taddw "));
     assert!(!asm.contains("\tmulw"));
+}
+
+#[test]
+fn folds_physical_counter_update_copy_chains() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addiw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(T0)),
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addi),
+            vec![
+                MachineOperand::reg(MachineReg::phys(T1)),
+                MachineOperand::reg(MachineReg::phys(A1)),
+                MachineOperand::imm(4),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::Copy),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::reg(MachineReg::phys(T0)),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::Copy),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A1)),
+                MachineOperand::reg(MachineReg::phys(T1)),
+            ],
+        ),
+    );
+
+    let stats = fold_physical_producer_copies(&mut function);
+    let block = function.blocks.get(entry).unwrap();
+    assert_eq!(stats.physical_producer_copies_folded, 2);
+    assert_eq!(block.insts.len(), 2);
+    assert_eq!(
+        block.insts[0].operands[0],
+        MachineOperand::reg(MachineReg::phys(A0))
+    );
+    assert_eq!(
+        block.insts[1].operands[0],
+        MachineOperand::reg(MachineReg::phys(A1))
+    );
+}
+
+#[test]
+fn physical_copy_fold_keeps_intervening_uses() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addiw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(T0)),
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addiw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(T1)),
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::Copy),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::reg(MachineReg::phys(T0)),
+            ],
+        ),
+    );
+
+    let stats = fold_physical_producer_copies(&mut function);
+    let block = function.blocks.get(entry).unwrap();
+    assert_eq!(stats.physical_producer_copies_folded, 0);
+    assert_eq!(block.insts.len(), 3);
+    assert_eq!(
+        block.insts[0].operands[0],
+        MachineOperand::reg(MachineReg::phys(T0))
+    );
 }
 
 #[test]

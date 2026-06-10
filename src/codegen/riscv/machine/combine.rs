@@ -1,11 +1,12 @@
 use super::{
-    MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg, PseudoOpcode,
+    MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg, PhysReg, PseudoOpcode,
     RegClass, RvOpcode,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MachineCombineStats {
     pub producer_copies_folded: usize,
+    pub physical_producer_copies_folded: usize,
     pub compare_branches_fused: usize,
 }
 
@@ -49,6 +50,29 @@ pub fn fuse_machine_compare_branches(function: &mut MachineFunction) -> MachineC
                 block.insts[index + 1] = branch;
                 block.insts.remove(index);
                 stats.compare_branches_fused += 1;
+                continue;
+            }
+            index += 1;
+        }
+    }
+
+    stats
+}
+
+pub fn fold_physical_producer_copies(function: &mut MachineFunction) -> MachineCombineStats {
+    let mut stats = MachineCombineStats::default();
+
+    for (_, block) in function.blocks.iter_mut() {
+        let mut index = 0usize;
+        while index + 1 < block.insts.len() {
+            if let Some(copy_index) = foldable_physical_producer_copy(&block.insts, index) {
+                let copy_dst = physical_copy_dst(&block.insts[copy_index])
+                    .expect("foldable physical producer copy has a destination");
+                if let Some(operand) = block.insts[index].operands.first_mut() {
+                    *operand = MachineOperand::reg(MachineReg::phys(copy_dst));
+                }
+                block.insts.remove(copy_index);
+                stats.physical_producer_copies_folded += 1;
                 continue;
             }
             index += 1;
@@ -177,6 +201,96 @@ fn foldable_producer_copy(
     }
 
     Some(*copy_dst)
+}
+
+const MAX_PHYSICAL_COPY_FOLD_DISTANCE: usize = 4;
+
+fn foldable_physical_producer_copy(insts: &[MachineInst], index: usize) -> Option<usize> {
+    let producer = insts.get(index)?;
+    let producer_dst = physical_copy_rewritable_producer_dst(producer)?;
+    let scan_end = insts.len().min(index + MAX_PHYSICAL_COPY_FOLD_DISTANCE + 1);
+
+    for copy_index in index + 1..scan_end {
+        let copy = insts.get(copy_index)?;
+        if let Some((copy_dst, copy_src)) = physical_copy_regs(copy) {
+            if copy_src == producer_dst
+                && copy_dst != producer_dst
+                && copy_dst.class() == producer_dst.class()
+                && copy_dst != super::target::ZERO
+                && !physical_copy_fold_clobbers_live_reg(
+                    &insts[index + 1..copy_index],
+                    producer_dst,
+                    copy_dst,
+                )
+            {
+                return Some(copy_index);
+            }
+        }
+        if inst_mentions_phys_reg(copy, producer_dst) || copy.is_branch() || copy.is_call() {
+            return None;
+        }
+    }
+    None
+}
+
+fn physical_copy_rewritable_producer_dst(inst: &MachineInst) -> Option<PhysReg> {
+    if !inst.implicit_uses.is_empty() || !inst.implicit_defs.is_empty() {
+        return None;
+    }
+    match inst.opcode {
+        MachineOpcode::Pseudo(PseudoOpcode::LoadImm)
+        | MachineOpcode::Rv(RvOpcode::Addi | RvOpcode::Addiw) => {
+            let MachineOperand::Reg(MachineReg::Phys(dst)) = inst.operands.first()? else {
+                return None;
+            };
+            Some(*dst)
+        }
+        _ => None,
+    }
+}
+
+fn physical_copy_dst(inst: &MachineInst) -> Option<PhysReg> {
+    physical_copy_regs(inst).map(|(dst, _)| dst)
+}
+
+fn physical_copy_regs(inst: &MachineInst) -> Option<(PhysReg, PhysReg)> {
+    if inst.opcode != MachineOpcode::Pseudo(PseudoOpcode::Copy)
+        || !inst.implicit_uses.is_empty()
+        || !inst.implicit_defs.is_empty()
+    {
+        return None;
+    }
+    let [
+        MachineOperand::Reg(MachineReg::Phys(dst)),
+        MachineOperand::Reg(MachineReg::Phys(src)),
+    ] = inst.operands.as_slice()
+    else {
+        return None;
+    };
+    Some((*dst, *src))
+}
+
+fn physical_copy_fold_clobbers_live_reg(
+    insts: &[MachineInst],
+    producer_dst: PhysReg,
+    copy_dst: PhysReg,
+) -> bool {
+    insts.iter().any(|inst| {
+        inst.is_branch()
+            || inst.is_call()
+            || !inst.implicit_uses.is_empty()
+            || !inst.implicit_defs.is_empty()
+            || inst_mentions_phys_reg(inst, producer_dst)
+            || inst_mentions_phys_reg(inst, copy_dst)
+    })
+}
+
+fn inst_mentions_phys_reg(inst: &MachineInst, reg: PhysReg) -> bool {
+    inst.implicit_uses.contains(&reg)
+        || inst.implicit_defs.contains(&reg)
+        || inst.operands.iter().any(|operand| {
+            matches!(operand, MachineOperand::Reg(MachineReg::Phys(phys)) if *phys == reg)
+        })
 }
 
 fn copy_destination_is_single_def_vreg_or_phys(reg: MachineReg, defs: &[usize]) -> bool {

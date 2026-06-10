@@ -33,7 +33,8 @@ pub mod verify;
 
 pub use coalesce::{MachineCopyCoalesceStats, coalesce_machine_copies};
 pub use combine::{
-    MachineCombineStats, combine_machine_producer_copies, fuse_machine_compare_branches,
+    MachineCombineStats, combine_machine_producer_copies, fold_physical_producer_copies,
+    fuse_machine_compare_branches,
 };
 pub use dump::dump_machine_function;
 pub use emit::emit_machine_function;

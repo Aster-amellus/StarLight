@@ -12,8 +12,8 @@ use self::asm::cleanup_asm_lines;
 use self::machine::{
     GreedyMachineAllocator, GreedyMachineAllocatorConfig, Rv64GcTarget,
     apply_machine_register_assignments, combine_machine_producer_copies, dump_machine_function,
-    emit_machine_function, fuse_machine_compare_branches, lower_lir_function_to_machine,
-    schedule_machine_function, verify_machine_function,
+    emit_machine_function, fold_physical_producer_copies, fuse_machine_compare_branches,
+    lower_lir_function_to_machine, schedule_machine_function, verify_machine_function,
 };
 
 pub fn emit_program(
@@ -112,6 +112,17 @@ pub fn emit_program(
         apply_machine_register_assignments(&mut machine, &allocation.assignments);
         if stage_stats {
             print_machine_stage_stats(&function_name, "apply-registers", stage_start, &machine);
+        }
+        stage_start = Instant::now();
+        let physical_combine_stats = fold_physical_producer_copies(&mut machine);
+        if stage_stats {
+            print_machine_stage_stats(&function_name, "combine-physical", stage_start, &machine);
+        }
+        if std::env::var_os("STARLIGHT_MACHINE_COMBINE_STATS").is_some() {
+            eprintln!(
+                "machine-combine-physical\t{}\tphysical_producer_copies_folded={}",
+                function_name, physical_combine_stats.physical_producer_copies_folded,
+            );
         }
         stage_start = Instant::now();
         let schedule_stats = schedule_machine_function(&mut machine);
