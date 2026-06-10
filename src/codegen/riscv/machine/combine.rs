@@ -203,7 +203,7 @@ fn foldable_producer_copy(
     Some(*copy_dst)
 }
 
-const MAX_PHYSICAL_COPY_FOLD_DISTANCE: usize = 4;
+const MAX_PHYSICAL_COPY_FOLD_DISTANCE: usize = 6;
 
 fn foldable_physical_producer_copy(insts: &[MachineInst], index: usize) -> Option<usize> {
     let producer = insts.get(index)?;
