@@ -284,11 +284,11 @@ run_case() {
     opt_args+=("$opt")
   done < <(compiler_opt_args)
 
-  "$COMPILER_BIN" "$case_path" "${opt_args[@]}" --emit-hir -o "$hir"
-  "$COMPILER_BIN" "$case_path" "${opt_args[@]}" --emit-mir -o "$mir"
-  "$COMPILER_BIN" "$case_path" "${opt_args[@]}" -S -o "$asm"
+  "$COMPILER_BIN" "$case_path" "${opt_args[@]}" --emit-hir -o "$hir" || return $?
+  "$COMPILER_BIN" "$case_path" "${opt_args[@]}" --emit-mir -o "$mir" || return $?
+  "$COMPILER_BIN" "$case_path" "${opt_args[@]}" -S -o "$asm" || return $?
 
-  "$ROOT/scripts/riscv-link.sh" "$asm" "$elf"
+  "$ROOT/scripts/riscv-link.sh" "$asm" "$elf" || return $?
 
   set +e
   if [[ -n "$input_file" && -f "$input_file" ]]; then

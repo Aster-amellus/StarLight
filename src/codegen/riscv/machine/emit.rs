@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::codegen::riscv::asm::{
     emit_addi_or_li_add, emit_adjust_sp, emit_load_double, emit_load_float, emit_load_reg,
@@ -8,11 +8,16 @@ use crate::error::CompileError;
 use crate::hir::symbol::SymbolTable;
 
 use super::frame::layout_machine_frame;
-use super::target::{RA, S0, SP, ZERO};
+use super::target::{RA, S0, SP, T6, ZERO};
 use super::{
     MachineBlockId, MachineFrameLayout, MachineFunction, MachineInst, MachineOpcode,
     MachineOperand, MachineReg, PhysReg, PseudoOpcode, RegClass, RvOpcode, is_callee_saved,
 };
+
+const CONDITIONAL_BRANCH_SAFE_BYTES: u64 = 3500;
+const JAL_SAFE_BYTES: u64 = 900_000;
+const LONG_BRANCH_BYTES: u64 = 16;
+const LONG_JUMP_BYTES: u64 = 16;
 
 pub fn emit_machine_function(
     function: &MachineFunction,
@@ -46,13 +51,25 @@ pub fn emit_machine_function(
     }
 
     let block_ids = layout_machine_blocks(function);
+    let branch_ranges = BranchRangePlan::new(function, &block_ids);
+    let mut long_branch_counter = 0usize;
     for block_id in block_ids {
         let Some(block) = function.blocks.get(block_id) else {
             return Err(CompileError::new("internal error: missing machine block"));
         };
         out.push(format!("{}:", block_label(&function.name, block_id)));
-        for inst in &block.insts {
-            emit_inst(function, symbols, &frame, inst, &mut out)?;
+        for (inst_index, inst) in block.insts.iter().enumerate() {
+            emit_inst(
+                function,
+                symbols,
+                &frame,
+                &branch_ranges,
+                block_id,
+                inst_index,
+                &mut long_branch_counter,
+                inst,
+                &mut out,
+            )?;
         }
     }
 
@@ -187,12 +204,36 @@ fn emit_inst(
     function: &MachineFunction,
     symbols: &SymbolTable,
     frame: &MachineFrameLayout,
+    branch_ranges: &BranchRangePlan,
+    block_id: MachineBlockId,
+    inst_index: usize,
+    long_branch_counter: &mut usize,
     inst: &MachineInst,
     out: &mut Vec<String>,
 ) -> Result<(), CompileError> {
     match inst.opcode {
-        MachineOpcode::Rv(opcode) => emit_rv_inst(function, frame, opcode, &inst.operands, out),
-        MachineOpcode::Pseudo(opcode) => emit_pseudo(function, symbols, frame, opcode, inst, out),
+        MachineOpcode::Rv(opcode) => emit_rv_inst(
+            function,
+            frame,
+            branch_ranges,
+            block_id,
+            inst_index,
+            long_branch_counter,
+            opcode,
+            &inst.operands,
+            out,
+        ),
+        MachineOpcode::Pseudo(opcode) => emit_pseudo(
+            function,
+            symbols,
+            frame,
+            branch_ranges,
+            block_id,
+            inst_index,
+            opcode,
+            inst,
+            out,
+        ),
     }
 }
 
@@ -200,6 +241,9 @@ fn emit_pseudo(
     function: &MachineFunction,
     symbols: &SymbolTable,
     frame: &MachineFrameLayout,
+    branch_ranges: &BranchRangePlan,
+    block_id: MachineBlockId,
+    inst_index: usize,
     opcode: PseudoOpcode,
     inst: &MachineInst,
     out: &mut Vec<String>,
@@ -284,7 +328,12 @@ fn emit_pseudo(
             Ok(())
         }
         PseudoOpcode::Return => {
-            out.push(format!("\tj .L_{}_epilogue", function.name));
+            let target = format!(".L_{}_epilogue", function.name);
+            if branch_ranges.needs_long_jump_to_epilogue(block_id, inst_index) {
+                emit_long_jump(out, &target);
+            } else {
+                out.push(format!("\tj {target}"));
+            }
             Ok(())
         }
         PseudoOpcode::JumpTable => emit_jump_table(function, inst, out),
@@ -347,6 +396,10 @@ fn emit_jump_table(
 fn emit_rv_inst(
     function: &MachineFunction,
     frame: &MachineFrameLayout,
+    branch_ranges: &BranchRangePlan,
+    block_id: MachineBlockId,
+    inst_index: usize,
+    long_branch_counter: &mut usize,
     opcode: RvOpcode,
     operands: &[MachineOperand],
     out: &mut Vec<String>,
@@ -382,10 +435,12 @@ fn emit_rv_inst(
         RvOpcode::Jal => {
             let rd = reg_name(&operands[0])?;
             let target = block_operand(&operands[1])?;
-            out.push(format!(
-                "\tjal {rd}, {}",
-                block_label(&function.name, target)
-            ));
+            let target_label = block_label(&function.name, target);
+            if rd == ZERO.name() && branch_ranges.needs_long_jump(block_id, inst_index, target) {
+                emit_long_jump(out, &target_label);
+            } else {
+                out.push(format!("\tjal {rd}, {target_label}"));
+            }
         }
         RvOpcode::Beq
         | RvOpcode::Bne
@@ -396,11 +451,23 @@ fn emit_rv_inst(
             let lhs = reg_name(&operands[0])?;
             let rhs = reg_name(&operands[1])?;
             let target = block_operand(&operands[2])?;
-            out.push(format!(
-                "\t{} {lhs}, {rhs}, {}",
-                opcode.mnemonic(),
-                block_label(&function.name, target)
-            ));
+            let target_label = block_label(&function.name, target);
+            if branch_ranges.needs_long_conditional_branch(block_id, inst_index, target) {
+                emit_long_conditional_branch(
+                    out,
+                    function,
+                    long_branch_counter,
+                    opcode,
+                    lhs,
+                    rhs,
+                    &target_label,
+                )?;
+            } else {
+                out.push(format!(
+                    "\t{} {lhs}, {rhs}, {target_label}",
+                    opcode.mnemonic()
+                ));
+            }
         }
         _ => {
             let args = operands
@@ -416,6 +483,153 @@ fn emit_rv_inst(
         }
     }
     Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct BranchRangePlan {
+    block_offsets: BTreeMap<u32, u64>,
+    inst_offsets: BTreeMap<(u32, usize), u64>,
+    epilogue_offset: u64,
+}
+
+impl BranchRangePlan {
+    fn new(function: &MachineFunction, block_ids: &[MachineBlockId]) -> Self {
+        let mut block_offsets = BTreeMap::new();
+        let mut inst_offsets = BTreeMap::new();
+        let mut offset = 0u64;
+        for block_id in block_ids {
+            block_offsets.insert(block_id.raw(), offset);
+            let Some(block) = function.blocks.get(*block_id) else {
+                continue;
+            };
+            for (inst_index, inst) in block.insts.iter().enumerate() {
+                inst_offsets.insert((block_id.raw(), inst_index), offset);
+                offset += estimated_inst_size_upper_bound(inst);
+            }
+        }
+        Self {
+            block_offsets,
+            inst_offsets,
+            epilogue_offset: offset,
+        }
+    }
+
+    fn needs_long_conditional_branch(
+        &self,
+        block: MachineBlockId,
+        inst_index: usize,
+        target: MachineBlockId,
+    ) -> bool {
+        self.needs_long_block_transfer(block, inst_index, target, CONDITIONAL_BRANCH_SAFE_BYTES)
+    }
+
+    fn needs_long_jump(
+        &self,
+        block: MachineBlockId,
+        inst_index: usize,
+        target: MachineBlockId,
+    ) -> bool {
+        self.needs_long_block_transfer(block, inst_index, target, JAL_SAFE_BYTES)
+    }
+
+    fn needs_long_jump_to_epilogue(&self, block: MachineBlockId, inst_index: usize) -> bool {
+        let Some(source) = self.inst_offsets.get(&(block.raw(), inst_index)).copied() else {
+            return true;
+        };
+        source.abs_diff(self.epilogue_offset) > JAL_SAFE_BYTES
+    }
+
+    fn needs_long_block_transfer(
+        &self,
+        block: MachineBlockId,
+        inst_index: usize,
+        target: MachineBlockId,
+        safe_bytes: u64,
+    ) -> bool {
+        let Some(source) = self.inst_offsets.get(&(block.raw(), inst_index)).copied() else {
+            return true;
+        };
+        let Some(target) = self.block_offsets.get(&target.raw()).copied() else {
+            return true;
+        };
+        source.abs_diff(target) > safe_bytes
+    }
+}
+
+fn estimated_inst_size_upper_bound(inst: &MachineInst) -> u64 {
+    match inst.opcode {
+        MachineOpcode::Rv(opcode) if opcode.is_branch() => LONG_BRANCH_BYTES,
+        MachineOpcode::Rv(RvOpcode::Jal) => LONG_JUMP_BYTES,
+        MachineOpcode::Rv(RvOpcode::Lw | RvOpcode::Ld | RvOpcode::Flw) => {
+            load_store_inst_size_upper_bound(inst)
+        }
+        MachineOpcode::Rv(RvOpcode::Sw | RvOpcode::Sd | RvOpcode::Fsw) => {
+            load_store_inst_size_upper_bound(inst)
+        }
+        MachineOpcode::Rv(_) => 4,
+        MachineOpcode::Pseudo(PseudoOpcode::Copy) => 4,
+        MachineOpcode::Pseudo(PseudoOpcode::LoadImm) => 32,
+        MachineOpcode::Pseudo(PseudoOpcode::LoadAddress | PseudoOpcode::FrameAddress) => 32,
+        MachineOpcode::Pseudo(PseudoOpcode::SpillLoad | PseudoOpcode::SpillStore) => 32,
+        MachineOpcode::Pseudo(PseudoOpcode::Call) => 8,
+        MachineOpcode::Pseudo(PseudoOpcode::Return) => LONG_JUMP_BYTES,
+        MachineOpcode::Pseudo(PseudoOpcode::JumpTable) => 64,
+        MachineOpcode::Pseudo(PseudoOpcode::ParallelCopy) => {
+            let pairs = inst.operands.len().div_ceil(2) as u64;
+            (pairs + 1) * 4
+        }
+    }
+}
+
+fn load_store_inst_size_upper_bound(inst: &MachineInst) -> u64 {
+    match inst.operands.get(2) {
+        Some(MachineOperand::Imm(value)) if (-2048..=2047).contains(value) => 4,
+        Some(MachineOperand::Imm(_)) | Some(MachineOperand::FrameIndex(_)) => 32,
+        _ => 4,
+    }
+}
+
+fn emit_long_conditional_branch(
+    out: &mut Vec<String>,
+    function: &MachineFunction,
+    long_branch_counter: &mut usize,
+    opcode: RvOpcode,
+    lhs: &str,
+    rhs: &str,
+    target_label: &str,
+) -> Result<(), CompileError> {
+    let skip_label = next_long_branch_label(function, long_branch_counter);
+    let inverse = invert_branch_opcode(opcode)?;
+    out.push(format!(
+        "\t{} {lhs}, {rhs}, {skip_label}",
+        inverse.mnemonic()
+    ));
+    emit_long_jump(out, target_label);
+    out.push(format!("{skip_label}:"));
+    Ok(())
+}
+
+fn emit_long_jump(out: &mut Vec<String>, target_label: &str) {
+    out.push(format!("\tlla {}, {target_label}", T6.name()));
+    out.push(format!("\tjalr {}, {}, 0", ZERO.name(), T6.name()));
+}
+
+fn next_long_branch_label(function: &MachineFunction, counter: &mut usize) -> String {
+    let label = format!(".L_{}_longbr{}", function.name, *counter);
+    *counter += 1;
+    label
+}
+
+fn invert_branch_opcode(opcode: RvOpcode) -> Result<RvOpcode, CompileError> {
+    match opcode {
+        RvOpcode::Beq => Ok(RvOpcode::Bne),
+        RvOpcode::Bne => Ok(RvOpcode::Beq),
+        RvOpcode::Blt => Ok(RvOpcode::Bge),
+        RvOpcode::Bge => Ok(RvOpcode::Blt),
+        RvOpcode::Bltu => Ok(RvOpcode::Bgeu),
+        RvOpcode::Bgeu => Ok(RvOpcode::Bltu),
+        _ => Err(CompileError::new("internal error: expected branch opcode")),
+    }
 }
 
 fn used_callee_saved_regs(function: &MachineFunction) -> Vec<PhysReg> {

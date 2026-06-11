@@ -1,10 +1,11 @@
 use starlight_compiler::codegen::riscv::machine::{
     MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg, PseudoOpcode,
-    RvOpcode, fold_physical_producer_copies, lower_lir_function_to_machine,
-    target::{A0, A1, T0, T1},
+    RvOpcode, emit_machine_function, fold_physical_producer_copies, lower_lir_function_to_machine,
+    target::{A0, A1, T0, T1, ZERO},
     verify_machine_function,
 };
 use starlight_compiler::hir::symbol::SymbolId;
+use starlight_compiler::hir::symbol::SymbolTable;
 use starlight_compiler::{CompileOptions, build_lir, compile_to_asm};
 
 fn lir_asm(source: &str) -> String {
@@ -601,6 +602,105 @@ fn physical_copy_fold_keeps_intervening_uses() {
         block.insts[0].operands[0],
         MachineOperand::reg(MachineReg::phys(T0))
     );
+}
+
+#[test]
+fn physical_copy_fold_keeps_source_live_out_to_successor() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    let successor = function.append_block(Some("successor".to_string()));
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addiw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(T0)),
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::Copy),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A1)),
+                MachineOperand::reg(MachineReg::phys(T0)),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Jal),
+            vec![
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(successor),
+            ],
+        ),
+    );
+    function.append_inst(
+        successor,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addiw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::reg(MachineReg::phys(T0)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+
+    let stats = fold_physical_producer_copies(&mut function);
+    let block = function.blocks.get(entry).unwrap();
+    assert_eq!(stats.physical_producer_copies_folded, 0);
+    assert_eq!(block.insts.len(), 3);
+    assert_eq!(
+        block.insts[0].operands[0],
+        MachineOperand::reg(MachineReg::phys(T0))
+    );
+}
+
+#[test]
+fn emits_reserved_scratch_long_branch_for_far_targets() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    let filler = function.append_block(Some("filler".to_string()));
+    let target = function.append_block(Some("target".to_string()));
+
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Beq),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(target),
+            ],
+        ),
+    );
+    for _ in 0..1000 {
+        function.append_inst(
+            filler,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Addi),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(T0)),
+                    MachineOperand::reg(MachineReg::phys(T0)),
+                    MachineOperand::imm(0),
+                ],
+            ),
+        );
+    }
+
+    let asm = emit_machine_function(&function, &SymbolTable::new())
+        .expect("machine emission should succeed")
+        .join("\n");
+    assert!(asm.contains("\tbne a0, zero, .L_main_longbr0"), "{asm}");
+    assert!(asm.contains("\tlla t6, .L_main_bb2"), "{asm}");
+    assert!(asm.contains("\tjalr zero, t6, 0"), "{asm}");
+    assert!(asm.contains(".L_main_longbr0:"), "{asm}");
 }
 
 #[test]
