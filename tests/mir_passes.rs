@@ -31,6 +31,7 @@ use starlight_compiler::mir::passes::loop_address::LoopAddressStrengthReduce;
 use starlight_compiler::mir::passes::loop_global::LoopGlobalValueHoist;
 use starlight_compiler::mir::passes::loop_overwrite::LoopOverwriteElim;
 use starlight_compiler::mir::passes::loop_simplify::LoopSimplify;
+use starlight_compiler::mir::passes::loop_tail_exit::LoopTailExit;
 use starlight_compiler::mir::passes::scalar_canonicalization::ScalarCanonicalization;
 use starlight_compiler::mir::passes::scalar_strength::LoopScalarStrengthReduce;
 use starlight_compiler::mir::passes::store_back::RedundantStoreBackElim;
@@ -254,6 +255,48 @@ fn loop_simplify_inserts_unique_preheader_for_conditional_loop_entry() {
         test_block(function, 2).terminator,
         Terminator::Goto(BasicBlockId::from_raw(1))
     );
+}
+
+#[test]
+fn loop_tail_exit_redirects_empty_monotone_continue_tail() {
+    let mut program = tail_exit_candidate_program(false);
+    let mut pass = LoopTailExit;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    let guard = test_block(function, 3);
+    assert!(matches!(
+        guard.terminator,
+        Terminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        } if false_target == BasicBlockId::from_raw(4)
+            && true_target == BasicBlockId::from_raw(6)
+    ));
+}
+
+#[test]
+fn loop_tail_exit_keeps_tail_when_induction_is_live_after_exit() {
+    let mut program = tail_exit_candidate_program(true);
+    let mut pass = LoopTailExit;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    let guard = test_block(function, 3);
+    assert!(matches!(
+        guard.terminator,
+        Terminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        } if false_target == BasicBlockId::from_raw(4)
+            && true_target == BasicBlockId::from_raw(5)
+    ));
 }
 
 #[test]
@@ -7584,6 +7627,100 @@ fn run_simplify_cfg(program: &mut MirProgram) {
 fn program_with_main(locals: Arena<LocalDecl>, blocks: Arena<BasicBlock>) -> MirProgram {
     let (symbols, function_symbol) = symbol_table_with_main();
     program_with_symbol_table(symbols, function_symbol, locals, blocks)
+}
+
+fn tail_exit_candidate_program(exit_reads_induction: bool) -> MirProgram {
+    let mut locals = Arena::new();
+    let i = push_i32_local(&mut locals, "i");
+    let j = push_i32_local(&mut locals, "j");
+    let n = push_i32_local(&mut locals, "n");
+    let sum = push_i32_local(&mut locals, "sum");
+    let loop_cmp = push_temp_i32_local(&mut locals, "loop_cmp");
+    let tail_cmp = push_temp_i32_local(&mut locals, "tail_cmp");
+    let useful_sum = push_temp_i32_local(&mut locals, "useful_sum");
+    let useful_next = push_temp_i32_local(&mut locals, "useful_next");
+    let skip_next = push_temp_i32_local(&mut locals, "skip_next");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            assign_i32(i, 0),
+            assign_i32(j, 0),
+            assign_i32(n, 100),
+            assign_i32(sum, 0),
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(loop_cmp),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(j), copy_local(n)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(loop_cmp),
+            false_target: BasicBlockId::from_raw(6),
+            true_target: BasicBlockId::from_raw(3),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(tail_cmp),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(i), copy_local(j)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(tail_cmp),
+            false_target: BasicBlockId::from_raw(4),
+            true_target: BasicBlockId::from_raw(5),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(useful_sum),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(sum), copy_local(j)),
+            },
+            Statement::Assign {
+                place: Place::Local(sum),
+                rvalue: Rvalue::Use(copy_local(useful_sum)),
+            },
+            Statement::Assign {
+                place: Place::Local(useful_next),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(j), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(j),
+                rvalue: Rvalue::Use(copy_local(useful_next)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(skip_next),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(j), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(j),
+                rvalue: Rvalue::Use(copy_local(skip_next)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(if exit_reads_induction {
+            copy_local(j)
+        } else {
+            copy_local(sum)
+        })),
+    });
+
+    program_with_main(locals, blocks)
 }
 
 fn program_with_symbol_table(

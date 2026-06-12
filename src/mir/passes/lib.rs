@@ -33,6 +33,7 @@ pub mod loop_global;
 pub mod loop_group;
 pub mod loop_overwrite;
 pub mod loop_simplify;
+pub mod loop_tail_exit;
 #[path = "memory/common.rs"]
 pub(crate) mod memory_common;
 pub mod pipeline;

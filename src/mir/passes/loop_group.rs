@@ -4,7 +4,7 @@ use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses, run_one_mir_pa
 use crate::mir::passes::framework::PassInfo;
 use crate::mir::passes::{
     MirPass, cfg, copy_prop, cse_local, dead_temp, licm, loop_address, loop_global, loop_simplify,
-    scalar_canonicalization, scalar_strength,
+    loop_tail_exit, scalar_canonicalization, scalar_strength,
 };
 
 pub const MAX_LOOP_OPT_ROUNDS: usize = 2;
@@ -56,6 +56,7 @@ fn loop_opt_children() -> Vec<Box<dyn MirPass>> {
         Box::new(loop_simplify::LoopSimplify),
         Box::new(loop_global::LoopGlobalValueHoist),
         Box::new(licm::LicmLite),
+        Box::new(loop_tail_exit::LoopTailExit),
         Box::new(loop_address::LoopAddressStrengthReduce),
         Box::new(scalar_strength::LoopScalarStrengthReduce),
         Box::new(cfg::SimplifyCfg),
