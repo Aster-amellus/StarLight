@@ -302,6 +302,12 @@ fn candidate_target(
     def_counts: &HashMap<LocalId, usize>,
     affine_defs: &HashMap<LocalId, AffineIndex>,
 ) -> Option<(Place, usize, ScalarType, i32)> {
+    if let Some(target) =
+        nested_prefixed_candidate_target(function, place, induction, def_counts, affine_defs)
+    {
+        return Some(target);
+    }
+
     let Place::Index {
         base,
         index,
@@ -324,6 +330,61 @@ fn candidate_target(
         element: *element,
     };
     Some((target, scaled_stride, *element, affine.offset))
+}
+
+fn nested_prefixed_candidate_target(
+    function: &MirFunction,
+    place: &Place,
+    induction: LocalId,
+    def_counts: &HashMap<LocalId, usize>,
+    affine_defs: &HashMap<LocalId, AffineIndex>,
+) -> Option<(Place, usize, ScalarType, i32)> {
+    let Place::Index {
+        base,
+        index: suffix,
+        stride: suffix_stride,
+        element,
+    } = place
+    else {
+        return None;
+    };
+    let Place::Index {
+        base: root_base,
+        index,
+        stride: row_stride,
+        element: row_element,
+    } = base.as_ref()
+    else {
+        return None;
+    };
+    if row_element != element
+        || !base_is_loop_invariant(function, root_base, induction, def_counts)
+        || !operand_is_loop_invariant(suffix, induction, def_counts)
+    {
+        return None;
+    }
+    let affine = affine_operand(index, induction, affine_defs)?;
+    if affine.offset != 0 {
+        return None;
+    }
+    let scaled_stride = row_stride.checked_mul(affine.scale)?;
+    // Turn A[i][j] with loop-varying i and invariant j into the equivalent
+    // cursor base A[j][i * row_stride]. This lets the latch advance one pointer
+    // by the row stride instead of rebuilding the nested address each trip.
+    let row_base = prefixed_base_place(root_base, affine.prefix.clone(), *row_stride, *element);
+    let target_base = Place::Index {
+        base: Box::new(row_base),
+        index: suffix.clone(),
+        stride: *suffix_stride,
+        element: *element,
+    };
+    let target = Place::Index {
+        base: Box::new(target_base),
+        index: copy_local(affine.base),
+        stride: scaled_stride,
+        element: *element,
+    };
+    Some((target, scaled_stride, *element, 0))
 }
 
 fn profitable_single_use_nested_candidate(candidate: &Candidate) -> bool {

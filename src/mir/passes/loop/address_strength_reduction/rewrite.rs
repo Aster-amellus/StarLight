@@ -136,6 +136,13 @@ fn rewrite_operand(operand: &mut Operand, ctx: &RewriteContext<'_>) {
 }
 
 fn rewrite_place(place: &mut Place, ctx: &RewriteContext<'_>) {
+    if let Some(normalized) = nested_prefixed_normalized_place(place, ctx) {
+        if let Some(candidate) = ctx.candidates.get(&normalized) {
+            *place = Place::Deref(candidate.ptr);
+            return;
+        }
+    }
+
     match place {
         Place::Index {
             base,
@@ -188,6 +195,49 @@ fn rewrite_place(place: &mut Place, ctx: &RewriteContext<'_>) {
         }
         Place::Local(_) | Place::Global(_) | Place::Deref(_) => {}
     }
+}
+
+fn nested_prefixed_normalized_place(place: &Place, ctx: &RewriteContext<'_>) -> Option<Place> {
+    let Place::Index {
+        base,
+        index: suffix,
+        stride: suffix_stride,
+        element,
+    } = place
+    else {
+        return None;
+    };
+    let Place::Index {
+        base: root_base,
+        index,
+        stride: row_stride,
+        element: row_element,
+    } = base.as_ref()
+    else {
+        return None;
+    };
+    if row_element != element {
+        return None;
+    }
+    let affine = affine_operand(index, ctx.induction, ctx.affine_defs)?;
+    if affine.offset != 0 {
+        return None;
+    }
+    let scaled_stride = row_stride.checked_mul(affine.scale)?;
+    // Must match candidate.rs normalization exactly: A[i][j] becomes
+    // A[j][i * row_stride] only when j is loop-invariant.
+    let row_base = prefixed_base_place(root_base, affine.prefix.clone(), *row_stride, *element);
+    Some(Place::Index {
+        base: Box::new(Place::Index {
+            base: Box::new(row_base),
+            index: suffix.clone(),
+            stride: *suffix_stride,
+            element: *element,
+        }),
+        index: copy_local(affine.base),
+        stride: scaled_stride,
+        element: *element,
+    })
 }
 
 // Adjacent rows often materialize their `j +/- c` index in the preheader while

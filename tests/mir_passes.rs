@@ -2659,6 +2659,63 @@ fn loop_address_strength_reduces_invariant_prefixed_index() {
 }
 
 #[test]
+fn loop_address_strength_reduces_nested_invariant_suffix_index() {
+    let mut program = match build_mir(
+        r#"
+        int A[1024][1024];
+        int C[1024][1024];
+
+        int main() {
+            int n = getint();
+            int i = 0;
+            while (i < n) {
+                int j = 0;
+                while (j < n) {
+                    int k = 0;
+                    int sum = 0;
+                    while (k < n) {
+                        sum = sum + C[i][k] * A[k][j];
+                        k = k + 1;
+                    }
+                    A[i][j] = sum;
+                    j = j + 1;
+                }
+                i = i + 1;
+            }
+            return A[0][0];
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    if let Err(err) = run_o1_passes(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = function_named(&program, "main");
+    let has_strided_direct_cursor = function.locals.iter().any(|(ptr, local)| {
+        local.name.as_deref() == Some("idx.ptr")
+            && function.blocks.iter().any(|(_, block)| {
+                block
+                    .statements
+                    .iter()
+                    .any(|statement| statement_multiplies_direct_deref(statement, ptr))
+            })
+            && function.blocks.iter().any(|(_, block)| {
+                block
+                    .statements
+                    .iter()
+                    .any(|statement| statement_advances_cursor_by_stride(statement, ptr, 1024))
+            })
+    });
+    assert!(
+        has_strided_direct_cursor,
+        "A[k][j] should become a direct cursor advanced by the row stride"
+    );
+}
+
+#[test]
 fn loop_address_strength_rejects_loop_defined_deref_base() {
     let mut locals = Arena::new();
     let i = push_i32_local(&mut locals, "i");
@@ -7927,6 +7984,43 @@ fn operand_is_deref(operand: &Operand, local: LocalId) -> bool {
     matches!(
         operand,
         Operand::Copy(place) | Operand::Move(place) if place.as_ref() == &Place::Deref(local)
+    )
+}
+
+fn statement_multiplies_direct_deref(statement: &Statement, local: LocalId) -> bool {
+    matches!(
+        statement,
+        Statement::Assign {
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::Mul,
+                lhs,
+                rhs,
+                ..
+            },
+            ..
+        } if operand_is_deref(lhs, local) || operand_is_deref(rhs, local)
+    )
+}
+
+fn statement_advances_cursor_by_stride(
+    statement: &Statement,
+    local: LocalId,
+    expected_stride: usize,
+) -> bool {
+    matches!(
+        statement,
+        Statement::Assign {
+            place: Place::Local(dst),
+            rvalue: Rvalue::AddressOf(Place::Index {
+                base,
+                index: Operand::Const(ConstValue::I32(step)),
+                stride,
+                ..
+            }),
+        } if *dst == local
+            && base.as_ref() == &Place::Deref(local)
+            && *step == 1
+            && *stride == expected_stride
     )
 }
 
