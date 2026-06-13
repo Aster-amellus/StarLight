@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use super::{
     MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg, PhysReg, PseudoOpcode,
-    RegClass, RvOpcode,
+    RegClass, RvOpcode, opcode::OperandProfile,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -250,15 +250,32 @@ fn physical_copy_rewritable_producer_dst(inst: &MachineInst) -> Option<PhysReg> 
     if !inst.implicit_uses.is_empty() || !inst.implicit_defs.is_empty() {
         return None;
     }
-    match inst.opcode {
-        MachineOpcode::Pseudo(PseudoOpcode::LoadImm)
-        | MachineOpcode::Rv(RvOpcode::Addi | RvOpcode::Addiw) => {
-            let MachineOperand::Reg(MachineReg::Phys(dst)) = inst.operands.first()? else {
-                return None;
-            };
-            Some(*dst)
+
+    if !physical_copy_rewritable_producer_opcode(inst.opcode) {
+        return None;
+    }
+
+    let MachineOperand::Reg(MachineReg::Phys(dst)) = inst.operands.first()? else {
+        return None;
+    };
+    Some(*dst)
+}
+
+fn physical_copy_rewritable_producer_opcode(opcode: MachineOpcode) -> bool {
+    match opcode {
+        MachineOpcode::Pseudo(PseudoOpcode::LoadImm) => true,
+        MachineOpcode::Rv(opcode) => {
+            // Post-RA retargeting is limited to single-result, side-effect-free
+            // producers; memory, control-flow, and CSR ops stay out of this peephole.
+            rv_def_class(opcode).is_some()
+                && matches!(
+                    opcode.profile(),
+                    OperandProfile::R { .. }
+                        | OperandProfile::I { .. }
+                        | OperandProfile::Unary { .. }
+                )
         }
-        _ => None,
+        MachineOpcode::Pseudo(_) => false,
     }
 }
 

@@ -509,6 +509,42 @@ fn folds_physical_counter_update_copy_chains() {
 }
 
 #[test]
+fn folds_physical_shift_producer_copy() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Slliw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(T0)),
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::imm(3),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::Copy),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::reg(MachineReg::phys(T0)),
+            ],
+        ),
+    );
+
+    let stats = fold_physical_producer_copies(&mut function);
+    let block = function.blocks.get(entry).unwrap();
+    assert_eq!(stats.physical_producer_copies_folded, 1);
+    assert_eq!(block.insts.len(), 1);
+    assert_eq!(
+        block.insts[0].operands[0],
+        MachineOperand::reg(MachineReg::phys(A0))
+    );
+}
+
+#[test]
 fn folds_physical_copy_after_independent_latch_updates() {
     let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
     let entry = function.entry;
