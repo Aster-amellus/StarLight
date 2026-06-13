@@ -783,6 +783,8 @@ impl<'a> LowerContext<'a> {
                     | MirBinaryOp::BitAnd
                     | MirBinaryOp::BitOr
                     | MirBinaryOp::BitXor
+                    | MirBinaryOp::Eq
+                    | MirBinaryOp::Ne
             ) {
                 if let Some(value) = const_i32(lhs) {
                     if let Some(result) = self.lower_i32_const_rhs_binary(op, rhs, value)? {
@@ -990,6 +992,24 @@ impl<'a> LowerContext<'a> {
             }
             MirBinaryOp::Rem => {
                 self.lower_i32_rem_pow2(lhs, dst, value);
+            }
+            MirBinaryOp::Eq if value == 0 => {
+                // Unsigned x < 1 is true only for zero, avoiding a subtract-by-zero temp.
+                self.inst(
+                    MachineOpcode::Rv(RvOpcode::Sltiu),
+                    vec![reg(MachineReg::virt(dst)), reg(lhs), MachineOperand::imm(1)],
+                );
+            }
+            MirBinaryOp::Ne if value == 0 => {
+                // Unsigned 0 < x is true for every nonzero bit pattern.
+                self.inst(
+                    MachineOpcode::Rv(RvOpcode::Sltu),
+                    vec![
+                        reg(MachineReg::virt(dst)),
+                        reg(MachineReg::phys(ZERO)),
+                        reg(lhs),
+                    ],
+                );
             }
             _ => return Ok(None),
         }
@@ -2397,10 +2417,9 @@ fn i32_const_rhs_binary_is_lowerable(op: MirBinaryOp, value: i32) -> bool {
         MirBinaryOp::Mul => can_lower_i32_mul_const(value),
         MirBinaryOp::Div => value == 3 || is_positive_power_of_two_i32(value),
         MirBinaryOp::Rem => is_positive_power_of_two_i32(value),
+        MirBinaryOp::Eq | MirBinaryOp::Ne => value == 0,
         MirBinaryOp::Or
         | MirBinaryOp::And
-        | MirBinaryOp::Eq
-        | MirBinaryOp::Ne
         | MirBinaryOp::Lt
         | MirBinaryOp::Le
         | MirBinaryOp::Gt

@@ -849,6 +849,31 @@ fn fuses_i32_zero_compare_without_loading_zero() {
 }
 
 #[test]
+fn materializes_i32_zero_compare_without_subtracting_zero() {
+    let eq_asm = optimized_lir_asm(
+        r#"
+        int main() {
+            int x = getint();
+            return x == 0;
+        }
+        "#,
+    );
+    assert!(eq_asm.contains("\tsltiu "), "{eq_asm}");
+    assert!(!eq_asm.contains("\tsub "), "{eq_asm}");
+
+    let ne_asm = optimized_lir_asm(
+        r#"
+        int main() {
+            int x = getint();
+            return 0 != x;
+        }
+        "#,
+    );
+    assert!(ne_asm.contains("\tsltu "), "{ne_asm}");
+    assert!(!ne_asm.contains("\tsub "), "{ne_asm}");
+}
+
+#[test]
 fn lowers_dense_if_chain_to_relative_jump_table() {
     let asm = optimized_lir_asm(
         r#"
