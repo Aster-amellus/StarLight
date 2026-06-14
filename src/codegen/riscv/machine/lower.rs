@@ -792,6 +792,15 @@ impl<'a> LowerContext<'a> {
                     }
                 }
             }
+            if is_comparison_op(op) {
+                if let Some(value) = const_i32(lhs) {
+                    if let Some(result) =
+                        self.lower_i32_const_rhs_binary(reverse_compare(op), rhs, value)?
+                    {
+                        return Ok(result);
+                    }
+                }
+            }
         }
         let lhs = self.lower_operand(lhs, mir_ty)?;
         let rhs = self.lower_operand(rhs, mir_ty)?;
@@ -1010,6 +1019,31 @@ impl<'a> LowerContext<'a> {
                         reg(lhs),
                     ],
                 );
+            }
+            MirBinaryOp::Lt | MirBinaryOp::Le | MirBinaryOp::Gt | MirBinaryOp::Ge if value == 0 => {
+                let zero = MachineReg::phys(ZERO);
+                let (slt_lhs, slt_rhs, invert) = match op {
+                    MirBinaryOp::Lt => (lhs, zero, false),
+                    MirBinaryOp::Le => (zero, lhs, true),
+                    MirBinaryOp::Gt => (zero, lhs, false),
+                    MirBinaryOp::Ge => (lhs, zero, true),
+                    _ => unreachable!(),
+                };
+                // Use x0 directly; loading integer zero only lengthens the compare live range.
+                self.inst(
+                    MachineOpcode::Rv(RvOpcode::Slt),
+                    vec![reg(MachineReg::virt(dst)), reg(slt_lhs), reg(slt_rhs)],
+                );
+                if invert {
+                    self.inst(
+                        MachineOpcode::Rv(RvOpcode::Xori),
+                        vec![
+                            reg(MachineReg::virt(dst)),
+                            reg(MachineReg::virt(dst)),
+                            MachineOperand::imm(1),
+                        ],
+                    );
+                }
             }
             _ => return Ok(None),
         }
@@ -2417,13 +2451,13 @@ fn i32_const_rhs_binary_is_lowerable(op: MirBinaryOp, value: i32) -> bool {
         MirBinaryOp::Mul => can_lower_i32_mul_const(value),
         MirBinaryOp::Div => value == 3 || is_positive_power_of_two_i32(value),
         MirBinaryOp::Rem => is_positive_power_of_two_i32(value),
-        MirBinaryOp::Eq | MirBinaryOp::Ne => value == 0,
-        MirBinaryOp::Or
-        | MirBinaryOp::And
+        MirBinaryOp::Eq
+        | MirBinaryOp::Ne
         | MirBinaryOp::Lt
         | MirBinaryOp::Le
         | MirBinaryOp::Gt
-        | MirBinaryOp::Ge => false,
+        | MirBinaryOp::Ge => value == 0,
+        MirBinaryOp::Or | MirBinaryOp::And => false,
     }
 }
 

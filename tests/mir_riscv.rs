@@ -448,6 +448,30 @@ fn strength_reduces_i32_mul_by_simple_constants() {
 }
 
 #[test]
+fn lowers_signed_zero_compare_through_zero_register() {
+    let asm = lir_asm(
+        r#"
+        int main() {
+            int x = getint();
+            return x < 0;
+        }
+        "#,
+    );
+    assert!(
+        asm.lines()
+            .map(str::trim)
+            .any(|line| { line.starts_with("slt ") && line.ends_with(", zero") }),
+        "{asm}"
+    );
+    assert!(
+        !asm.lines()
+            .map(str::trim)
+            .any(|line| parse_li_reg_imm(line).is_some_and(|(_, value)| value == 0)),
+        "{asm}"
+    );
+}
+
+#[test]
 fn folds_physical_counter_update_copy_chains() {
     let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
     let entry = function.entry;
