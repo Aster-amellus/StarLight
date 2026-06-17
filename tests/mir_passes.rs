@@ -6418,6 +6418,42 @@ fn dead_temp_elim_removes_transitively_unused_temp_assignments() {
 }
 
 #[test]
+fn dead_temp_elim_removes_self_recursive_unused_temp_assignment() {
+    let mut locals = Arena::new();
+    let arr = push_i32_array_local(&mut locals, "arr", 8);
+    let cursor = push_temp_pointer_local(&mut locals, "cursor");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(cursor),
+                rvalue: Rvalue::AddressOf(const_index_local_place(arr, 0)),
+            },
+            Statement::Assign {
+                place: Place::Local(cursor),
+                rvalue: Rvalue::AddressOf(Place::Index {
+                    base: Box::new(Place::Deref(cursor)),
+                    index: const_i32(1),
+                    stride: 1,
+                    element: ScalarType::I32,
+                }),
+            },
+        ],
+        terminator: Terminator::Return(Some(Operand::Const(ConstValue::I32(0)))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = DeadTempElim;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    assert!(test_block(function, 0).statements.is_empty());
+}
+
+#[test]
 fn dead_temp_elim_driver_records_removed_assignments() {
     let mut locals = Arena::new();
     let first = push_temp_i32_local(&mut locals, "first");

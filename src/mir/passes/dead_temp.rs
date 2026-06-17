@@ -1,5 +1,7 @@
 use crate::error::CompileError;
-use crate::mir::core::visit::{visit_statement_use_locals, visit_terminator_use_locals};
+use crate::mir::core::visit::{
+    visit_rvalue_locals, visit_statement_use_locals, visit_terminator_use_locals,
+};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
@@ -69,7 +71,7 @@ fn count_uses(function: &MirFunction) -> Result<Vec<usize>, CompileError> {
     for (_, block) in function.blocks.iter() {
         for statement in &block.statements {
             let mut err = None;
-            visit_statement_use_locals(statement, &mut |local| {
+            visit_statement_uses_for_dead_temp(statement, &mut |local| {
                 if err.is_none() {
                     err = count_local_use(local, &mut counts).err();
                 }
@@ -89,6 +91,23 @@ fn count_uses(function: &MirFunction) -> Result<Vec<usize>, CompileError> {
         }
     }
     Ok(counts)
+}
+
+fn visit_statement_uses_for_dead_temp(statement: &Statement, f: &mut impl FnMut(LocalId)) {
+    let Statement::Assign {
+        place: Place::Local(def),
+        rvalue,
+    } = statement
+    else {
+        visit_statement_use_locals(statement, f);
+        return;
+    };
+
+    visit_rvalue_locals(rvalue, &mut |local| {
+        if local != *def {
+            f(local);
+        }
+    });
 }
 
 fn count_local_use(local: LocalId, counts: &mut [usize]) -> Result<(), CompileError> {
