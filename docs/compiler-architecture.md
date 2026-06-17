@@ -3,9 +3,9 @@
 本文是 StarLight 的主架构文档。它面向第一次接手这个项目的人，目标是让读者知道每一层为什么存在、每个关键数据结构负责什么、当前代码为什么正确但慢，以及后续优化应该从哪里下手。
 
 如果你是第一次接手，请先读 `docs/onboarding.md`；如果你要设计优化，
-同时读 `docs/optimization-principles.md`；如果你要对照其他队伍的编译器，
-读 `docs/compiler-comparison.md`；如果你要动代码结构，读
-`docs/maintainer-guide.md`。
+同时读 `docs/optimization-principles.md` 和 `docs/roadmap.md`；如果你要
+对照其他队伍的编译器，读 `docs/compiler-comparison.md`；如果你要动代码结构，
+读 `docs/maintainer-guide.md`。
 
 当前默认编译路径是：
 
@@ -16,9 +16,11 @@ source.sy
   -> frontend::ast::Program
   -> hir::HirProgram
   -> mir::MirProgram
-  -> optional MIR O1 passes
+  -> required pre-SSA lowering, or optional MIR O1 passes with -O1
   -> mir::ssa::MirSsaProgram
+  -> optional SSA cleanup with -O1
   -> lir::LirProgram
+  -> optional LIR cleanup with -O1
   -> codegen::riscv::machine
   -> Machine GreedyRA
   -> frame finalization / Machine emitter
@@ -113,10 +115,11 @@ compile_to_asm
   -> build_mir
   -> build_typed_hir
   -> Parser::parse_program
-  -> run_o1_passes, if -O1
+  -> run_required_pre_ssa_lowering, or run_o1_passes if -O1
   -> mir::ssa::build_ssa
   -> mir::ssa::optimize_ssa, if -O1
   -> lower_mir_ssa_to_lir
+  -> lir::run_lir_cleanup, if -O1
   -> codegen::riscv::emit_program
   -> LIR-to-Machine lowering
   -> Machine GreedyRA / frame finalization
@@ -144,7 +147,7 @@ MIR/SSA/LIR 局部优化和目标相关清理；MemorySSA-lite 和 SCEV-lite
 
 MIR O1 由 `src/mir/pass_manager.rs` 中的 `run_mir_pipeline` 驱动。
 `src/mir/passes/pipeline.rs` 只拼装阶段化 O1 顺序，具体 pass 组合放在
-`src/mir/passes/pipeline.rs`。阶段边界用于说明为什么 source-shape idiom、
+`src/mir/passes/pipeline.rs`。阶段边界用于说明为什么 source-shape cleanup、
 IPO、memory cleanup、loop normalize、loop transform 和 late cleanup 按这个
 顺序运行；默认 pass name 顺序仍保持稳定。默认路径不额外运行 verifier，
 以兼容第一个 CFG cleanup 前仍保留的语义不可达块。`--verify-each` 会启用
@@ -899,37 +902,32 @@ RISC-V backend: target-specific peephole and ABI lowering
   materialize lhs，避免不支持的 `mul/rem` fallback 把同一个 global/array lhs
   load 两遍。
 
-这一阶段参考了 `~/goat_compiler_2025` 的 RV backend pipeline，但只迁移当前
-非 SSA emitter 能安全承载的规则：小立即数 `addiw` 合并、简单常量乘法
-strength reduction、useless move/fallthrough jump cleanup。goat 的 `Mem2Reg`、
-`GVN`、完整 `MemorySSA`、完整 `SCEV` 仍应等 LIR/SSA 和分析基础补齐后再做；
-当前已落地 SSA dump 上的标量 cleanup、MIR `MemorySSA-lite` / `SCEV-lite`
-底座，以及 MIR `AliasFacts` 支撑的单块 DSE、load/store forwarding 和保守
-LICM load 判定。
+当前稳定流水线已经包含：
+
+- scalar SSA construction：`src/mir/ssa/` 负责 phi placement、
+  dominator-tree rename 和 out-of-SSA 所需的 value/memory object 元数据；
+- SSA cleanup：`--emit-ssa -O1` 和 `-S -O1` 会运行 trivial phi elimination、
+  SCCP、instruction simplification、SSA CFG cleanup、global CSE 和 DCE；
+- conservative alias analysis：`src/mir/analysis/alias.rs` 把 memory object
+  归一为 local/global/deref-local/const-index/unknown；不同 local/global
+  证明 `NoAlias`，相同 exact key 证明 `MustAlias`，pointer param、deref 和
+  动态下标仍保守 `MayAlias`；
+- MemorySSA-lite / SCEV-lite：作为 legality substrate 支撑 DSE、
+  load/store forwarding、保守 LICM、loop address/scalar strength reduction
+  和 repeated-load materialization，但不等同于完整 MemorySSA、完整 SCEV 或
+  一般 loop transform 框架；
+- Machine backend：`src/codegen/riscv/machine/` 已承载 Machine IR、
+  verifier、liveness、allocation matrix、GreedyRA、spill rewrite、Machine
+  local scheduling、frame finalization 和 emission。
+
 早期比赛定制、代码增长型 loop transform 和重复的轻量常量传播已从稳定流水线
 移除。后续如果要恢复某类热点优化，应先接入通用分析、pass stats 和独立
 benchmark 证据，而不是把源码名字或样例形态写死进默认 pipeline。
 
-可作为亮点但风险更高的优化：
-
-- `mem2reg-lite`：已落地为后端 v1 线性扫描 scalar register allocation；
-- `LoopInvariantCodeMotion-lite`：只提升无 call/store 影响的简单循环不变量；
-- `StrengthReduction`：数组 stride 乘法、乘以 2 的幂改 shift；
-- conservative alias analysis：`src/mir/analysis/alias.rs` 把 memory object
-  归一为 local/global/deref-local/const-index/unknown；不同 local/global
-  证明 `NoAlias`，相同 exact key 证明 `MustAlias`，pointer param、deref 和
-  动态下标仍保守 `MayAlias`。
-- `src/mir/analysis/lib.rs` 已提供 CFG predecessor/successor、dominator、
-  dominance frontier 和 natural loop。`src/mir/ssa/promotion.rs` 使用这些
-  MIR 事实决定 scalar promotion；LIR lowering 只消费 `MirSsaProgram` 中的
-  explicit value 和 memory object 元数据。
-- `src/mir/ssa/` 已提供显式 scalar SSA dump，包含 phi placement、
-  dominator-tree rename，以及 `--emit-ssa -O1` 下的 trivial phi、copy、
-  constant 和块内 GVN cleanup；`-S -O1` 会把 SSA 机械降到 LIR。
-
-下一阶段不要直接跳到图染色寄存器分配、MemorySSA 或复杂 AA。当前 v1
-分配器和新 SSA 边界应先用 functional 和 GCC baseline benchmark 闭环稳定，
-再决定是否升级为完整 Machine IR + spill rewrite。
+后续升级应继续沿着当前边界推进：完整 MemorySSA、复杂 AA、loop-nest
+transform、live-range splitting 和更强 scheduler 都需要先补 legality、
+成本模型、pass stats 和独立回归测试。不要把源码名字或样例形态写死进默认
+pipeline。
 
 Benchmark 结果解释要区分三类情况：现有 expected 是否可信、StarLight
 是否和可信 oracle 一致、双方都正确但 StarLight 较慢。Runner 会把 SysY
@@ -942,5 +940,5 @@ timeout、compile/link fail 和输出不一致都会保留产物但不计分。
 ## Known Cleanup Notes
 
 - `docs/cfg-mir.md` 是正式 MIR 设计文档，应保留。
-- `docs/architecture-analysis.md` 曾是旧架构快照，现在只作为跳转说明，避免保存过期的 AST 后端信息。
-- 根目录 `07_const_var_defn3.sy` 的删除状态不属于架构文档范畴，整理文档时不处理。
+- 历史架构快照、迁移日志和聊天稿式规划已经从 `docs/` 删除；当前事实以
+  `docs/compiler-architecture.md` 为准，未来工作以 `docs/roadmap.md` 为准。

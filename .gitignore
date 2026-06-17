@@ -10,3 +10,4 @@ docs/fpga-analysis/
 scripts/fpga-analysis/
 scripts/
 arch_middle_and_backend/
+statics/

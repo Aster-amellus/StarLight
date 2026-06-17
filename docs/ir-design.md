@@ -3,7 +3,7 @@
 StarLight 现在使用显式的 IR 流水线进行默认汇编生成：
 
 ```text
-AST -> typed HIR -> CFG MIR -> LIR -> RISC-V lowering
+AST -> typed HIR -> CFG MIR -> scalar SSA -> LIR -> Machine RV64GC lowering
 ```
 
 这种划分的目的是首先保证正确性：名称解析、类型检查、
@@ -17,11 +17,11 @@ AST -> typed HIR -> CFG MIR -> LIR -> RISC-V lowering
 - 语言覆盖：SysY 整型和浮点型标量值、数组、常量、函数、
   调用、控制流、短路逻辑以及运行时 I/O 调用；
 - 初始化：形状感知的聚合初始化和隐式零填充；
-- 目标：RV64GC，hard-float ABI，由 GCC 13.3 针对竞赛 sysroot
-  链接，使用 `/usr/bin/qemu-riscv64 -L <sysroot>` 运行；
+- 目标：RV64GC，hard-float ABI，由 Docker 环境中的
+  `riscv64-linux-gnu-gcc` 针对竞赛 sysroot 链接，并通过
+  `/usr/bin/qemu-riscv64 -L <sysroot>` 运行；
 - 回归测试套件：`scripts/docker-test.sh functional Test_Cases/functional
-  temp_result/docker-functional-all` 当前所有功能测试用例通过，
-  `passed=100 failed=0 skipped=0`。
+  temp_result/docker-functional-all` 是功能正确性的本地 Docker gate。
 
 此基线是后续 MIR 遍和后端工作的 oracle。任何优化器或降级变更
 必须保持此结果为真，否则不予接受。

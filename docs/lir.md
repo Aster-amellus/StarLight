@@ -8,7 +8,7 @@ and late cleanup.
 ## Pipeline Position
 
 ```text
-HIR -> MIR -> optional MIR O1 passes -> SSA -> LIR cleanup -> Machine IR -> GreedyRA -> RISC-V assembly
+HIR -> MIR -> required pre-SSA lowering or MIR O1 -> SSA -> optional SSA cleanup -> LIR -> optional LIR cleanup -> Machine IR -> GreedyRA -> RISC-V assembly
 ```
 
 The default `compile_to_asm` path builds scalar SSA, lowers SSA to LIR, then

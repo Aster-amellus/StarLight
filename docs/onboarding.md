@@ -15,9 +15,11 @@ source.sy
   -> frontend::ast::Program
   -> hir::HirProgram
   -> mir::MirProgram
-  -> optional MIR O1 passes
+  -> required pre-SSA lowering, or optional MIR O1 passes with -O1
   -> mir::ssa::MirSsaProgram
-  -> LIR cleanup
+  -> optional SSA cleanup with -O1
+  -> lir::LirProgram
+  -> optional LIR cleanup with -O1
   -> codegen::riscv::machine
   -> Machine GreedyRA
   -> frame finalization / Machine emitter
@@ -87,6 +89,7 @@ BENCH_CASES="crypto-1 if-combine3 matmul2 sort_search" \
 - `docs/optimization-principles.md`：优化的数学和硬件依据。
 - `docs/compiler-comparison.md`：StarLight 与三个本地竞品编译器/GCC 的差距。
 - `docs/maintainer-guide.md`：怎么加 pass、怎么验证、怎么拆代码。
+- `docs/roadmap.md`：当前未来工作、非目标和验证门槛。
 - 其他分层文档：`docs/frontend-ast.md`、`docs/typed-hir.md`、`docs/cfg-mir.md`、`docs/ssa.md`、`docs/lir.md`。
 
 ## 第 2 天上午：理解 IR 不变量
@@ -177,7 +180,8 @@ rg -n "call|div|rem|mv|lw|sw|sd|ld" temp_result/docker-bench-hot
 低分点的常见根因：
 
 - `if-combine*`：长 boolean ladder 没有被足够早地规整成紧凑 CFG/branch。
-- `crypto-*`：源码 helper 函数模拟 bit op/rotate，局部 peephole 很难恢复高层 idiom。
+- `crypto-*`：源码 helper 函数模拟 bit op/rotate，需要靠通用 inline、range、
+  scalar cleanup 和后端 strength reduction 逐步收敛。
 - `matmul/mm/transpose/gameoflife`：地址计算和栈访存压过了 BOOM 的 LSU/issue 能力。
 - `h-*`：递归、函数调用、浮点转换或循环归纳变量形态没有被简化。
 - `fft*`：既要先排正确性，再看 call、normalization loop 和浮点/整数混合路径。

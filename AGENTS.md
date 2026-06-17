@@ -10,8 +10,8 @@ This repository is a single-package Rust SysY compiler targeting RV64GC.
 - Do not add third-party crates unless the user explicitly asks for one.
 - Preserve the contest CLI shape:
   `compiler <input> -S -o <output> [-O1]` and the HIR/MIR/SSA/LIR dump flags.
-- The default assembly path is `AST -> typed HIR -> CFG MIR -> LIR -> Machine
-  RV64GC -> GreedyRA -> assembly`. The old AST assembly backend is gone.
+- The default assembly path is `AST -> typed HIR -> CFG MIR -> SSA -> LIR ->
+  Machine RV64GC -> GreedyRA -> assembly`. The old AST assembly backend is gone.
 - Treat `docs/onboarding.md` as the human handoff entry point and
   `docs/compiler-architecture.md` as the current architecture source of truth.
 
@@ -49,4 +49,3 @@ STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh functional Test_Cases/h_function
   conservative.
 - BOOM v3 on FPGA is the contest performance target. QEMU timing is only an
   iteration signal.
-

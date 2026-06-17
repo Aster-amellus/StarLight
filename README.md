@@ -23,8 +23,8 @@ The implementation focuses on a correct, reviewable baseline:
 
 Current backend coverage:
 
-- default `-S`: typed HIR to CFG MIR to MirSSA to LIR to Machine IR, then
-  GreedyRA, frame finalization and RV64GC emission;
+- default `-S`: typed HIR to CFG MIR, required pre-SSA lowering, MirSSA,
+  SSA-to-LIR, Machine IR, GreedyRA, frame finalization and RV64GC emission;
 - `-S -O1`: MIR O1, SSA cleanup, SSA-to-LIR lowering, LIR cleanup, then
   RV64GC emission;
 - `--emit-ssa`: scalar SSA dump after MIR construction and optional O1 passes;
@@ -33,8 +33,8 @@ Current backend coverage:
   functions, calls, control flow, short-circuit logic, `starttime`/`stoptime`
   lowering, SysY runtime I/O calls, and RV64GC assembly accepted by
   `riscv64-linux-gnu-gcc`;
-- not yet supported: SIMD/RVV, MemorySSA, live-range splitting in GreedyRA, and
-  advanced loop optimizations.
+- not yet supported: SIMD/RVV, full MemorySSA, general live-range splitting in
+  GreedyRA, and advanced loop-nest transformations.
 - GreedyRA has a conservative first call-boundary split for single-block
   call-crossing intervals when it avoids a whole-interval spill.
 
@@ -184,15 +184,14 @@ Architecture reading path:
   models, and BOOM v3 hardware implications.
 - `docs/maintainer-guide.md`: code ownership boundaries, pass-writing rules,
   refactor rules, and validation matrix.
+- `docs/roadmap.md`: current future-work plan, non-goals, and validation gates.
 - `docs/frontend-ast.md`
 - `docs/typed-hir.md`
 - `docs/cfg-mir.md`
 - `docs/ssa.md`
 - `docs/lir.md`
 - `docs/ir-design.md`
-- `docs/ir-migration.md`
 - `docs/ir-text-format.md`
-- `docs/next-design.md`
 
 Typed HIR is available for semantic checking and stable dumps. Library users
 can call `build_typed_hir(source)` or

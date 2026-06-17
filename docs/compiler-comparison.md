@@ -31,16 +31,16 @@ compile_to_asm
 
 - Rust 单 crate，边界清楚，适合快速审查。
 - HIR/MIR/SSA/LIR dump 都能从 CLI 直接拿到。
-- MIR pass 覆盖了常量折叠、copy prop、局部 CSE、load/store forward、DSE、LICM-lite、loop address、loop unroll、tail recursion、boolean branch 等关键基础。
+- MIR pass 覆盖了常量折叠、copy prop、局部 CSE、load/store forward、DSE、LICM-lite、loop address/scalar strength reduction、tail recursion、boolean branch 等关键基础。
 - 后端已经有 Machine IR、verifier、liveness、spill rewrite、GreedyRA、frame finalization 和 Machine emission。
 - 默认后端统一经由 SSA-to-LIR，避免 direct MIR-to-LIR 和 SSA-LIR 两套路线上重复维护。
 
 主要短板：
 
-- MIR alias 仍偏保守，没有 MemorySSA 或跨函数精细 escape 证明。
+- MIR alias 仍偏保守，已有 MemorySSA-lite，但没有完整 MemorySSA 或跨函数精细 escape 证明。
 - Loop 分析还不是 SCEV 驱动，归纳变量、trip count、loop strength reduction 覆盖不足。
 - Range 分析很弱，难以消除长分支梯子和复杂取模/除法约束。
-- Crypto idiom 识别不足，源码 helper 函数一旦被降成普通 call/arith，后端很难恢复 rotate/bit-op。
+- helper 函数和 bit-manipulation 风格代码仍依赖通用 inline、range、scalar cleanup 和后端 strength reduction；不要按样例或函数名做 idiom 特判。
 - GreedyRA 已经可用，但 spill cost、live range split、loop-depth cost 仍弱于竞品的图染色/频率建模。
 - 后端调度较少，BOOM 的 dual-issue、LSU、branch predictor 约束还没有进入成本模型。
 
@@ -95,7 +95,7 @@ Goat 的 RV 后端包含 `Lower`、`InstCombine`、`StrengthReduct`、`RegPeepho
 对 StarLight 的启发：
 
 - StarLight 不一定要立刻改成完整图染色，但应把 phi/copy 偏好、loop frequency 和 spill cost 纳入 GreedyRA priority。
-- Goat 的 SCEV/Range/Unswitch 是 `if-combine`、loop address 和 crypto idiom 的重要参考。
+- Goat 的 SCEV/Range/Unswitch 是 `if-combine`、loop address 和通用 bit-manipulation cleanup 的重要参考。
 - Goat 的 structured pre-opt 说明：在 MIR 仍保留高层结构时做循环识别，通常比 LIR 后端补救更有效。
 
 不适合直接照搬：
@@ -305,10 +305,10 @@ P3：Loop affine/SCEV-lite。
 - 做 LSR 和 row/column pointer recurrence。
 - 只覆盖唯一 preheader/latch 的简单循环。
 
-P4：Idioms and specialization。
+P4：Specialization and scalar replacement。
 
 - 小函数 specialization。
-- Crypto bitwise helper inline 后识别 rotate/and/or/xor/not。
+- bitwise helper inline 后只做通用且可证明的代数/range cleanup。
 - 对除法/取模改写保持 signedness 和除零边界。
 
 P5：RA cost model。

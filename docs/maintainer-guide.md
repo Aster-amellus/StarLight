@@ -71,7 +71,7 @@ compiler input.sy --emit-lir -o output.lir
 4. 只在有明确收益和测试后插入 `src/mir/passes/pipeline.rs` 的
    `o1_pipeline()`。
 5. 在 `tests/mir_passes.rs` 或拆分后的对应测试文件补 positive 和 negative case。
-6. 在 `docs/optimization-principles.md` 或 `docs/next-design.md` 说明证明条件。
+6. 在 `docs/optimization-principles.md` 或 `docs/roadmap.md` 说明证明条件。
 
 Pass 内必须维护：
 
@@ -200,6 +200,6 @@ Whenever code behavior changes:
 - Update `docs/compiler-architecture.md` if pipeline or module responsibility changed.
 - Update `docs/optimization-principles.md` if a new optimization relies on a new proof.
 - Update `docs/compiler-comparison.md` if comparison scripts or external compiler interpretation changed.
-- Update `docs/next-design.md` when a roadmap item lands or becomes obsolete.
+- Update `docs/roadmap.md` when a roadmap item lands or becomes obsolete.
 
 Do not leave new project facts only in chat history.
