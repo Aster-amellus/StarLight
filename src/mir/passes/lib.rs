@@ -31,6 +31,8 @@ pub mod load_store;
 pub mod loop_address;
 pub mod loop_global;
 pub mod loop_group;
+#[path = "loop/invariant_load_materialization.rs"]
+pub mod loop_invariant_load;
 pub mod loop_overwrite;
 pub mod loop_simplify;
 pub mod loop_tail_exit;

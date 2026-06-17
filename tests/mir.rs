@@ -421,6 +421,51 @@ fn loop_group_records_round_and_child_stats() {
     assert!(ctx.stats.counter("loop-opt", "child.loop-simplify.changed") >= 1);
 }
 
+#[test]
+fn loop_group_materializes_invariant_array_load_operands() {
+    let mut program = checked_mir(
+        r#"
+        float A[16][16];
+        float B[16][16];
+
+        int main() {
+            int n = getint();
+            int i = 0;
+            while (i < n) {
+                int k = 0;
+                while (k < n) {
+                    B[i][k] = B[i][k] + A[i][i];
+                    k = k + 1;
+                }
+                i = i + 1;
+            }
+            return 0;
+        }
+        "#,
+    );
+    let mut passes: Vec<Box<dyn MirPass>> = vec![Box::new(LoopOptGroup)];
+    let mut ctx = MirPassContext::new(MirPassDebugOptions {
+        verify_each: true,
+        ..MirPassDebugOptions::default()
+    });
+
+    if let Err(err) = run_mir_pipeline(&mut program, &mut passes, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert!(
+        ctx.stats
+            .counter("loop-invariant-load-materialization", "loads_materialized")
+            >= 1
+    );
+    assert!(
+        ctx.stats.counter(
+            "loop-opt",
+            "child.loop-invariant-load-materialization.changed"
+        ) >= 1
+    );
+}
+
 #[derive(Clone, Copy)]
 enum CounterReject {
     Shape,
