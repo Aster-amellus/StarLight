@@ -1,0 +1,399 @@
+# Hotspot Optimization Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use `superpowers:subagent-driven-development` or `superpowers:executing-plans` to implement this plan task-by-task.
+
+## Goal
+
+Raise StarLight `-O1` performance on the current GCC-O3 hotspot families by reducing dynamic call, branch, memory, dependency, and register-pressure costs through general compiler optimizations.
+
+This plan must not introduce benchmark-name special cases, source-name alias assumptions, new crates, workspace splits, or CLI changes.
+
+## Current Evidence
+
+Baseline artifacts used for this plan:
+
+- `temp_result/docker-bench-vs-gcc/perf/gcc-O2/summary.tsv`
+- `temp_result/docker-bench-vs-gcc/perf/gcc-O3/summary.tsv`
+- `temp_result/docker-bench-vs-gcc/hfunc/gcc-O2/summary.tsv`
+- `temp_result/docker-bench-vs-gcc/hfunc/gcc-O3/summary.tsv`
+
+Current performance shape:
+
+- Performance geomean: `101.36` vs GCC-O2, `93.63` vs GCC-O3.
+- Worst GCC-O3 families: `03_sort` `75.47`, `huffman` `78.29`, `knapsack` `81.45`, `many_mat_cal` `85.35`, `crypto` `90.15`, `01_mm` `91.73`, `transpose` `94.20`.
+- `h_functional/29_long_line` is an extreme backend/value-simplification case: score about `54`, with StarLight emitting about `1894` static instructions, `210` frame references, and `199` branches.
+- StarLight already emits fewer total static instructions than GCC-O3 over the sampled performance set, but is slower. The next stage should optimize hot-path shape, dependencies, branches, calls, memory traffic, and register pressure instead of pursuing only instruction-count reduction.
+
+Representative source patterns:
+
+- `Test_Cases/performance/03_sort1.sy`: radix sort calls `getNumPos(num, bitround)` in nested loops, where helper arithmetic uses `/ base` and `% base` with `base = 16`.
+- `Test_Cases/performance/huffman-01.sy`: helper bit operations are implemented with loops and branch ladders, causing call, branch, and literal-load pressure.
+- `Test_Cases/performance/knapsack_naive-1.sy`: recursion and small helper calls stress call overhead, frame traffic, and register allocation.
+- `Test_Cases/h_functional/29_long_line.sy`: generated bit/boolean arithmetic stresses scalar canonicalization, SSA cleanup, and register allocation.
+
+## Reference Points
+
+Use these as guidance, not as a mandate to clone LLVM complexity:
+
+- LLVM groups passes to improve locality and optimization quality, and uses explicit analysis preservation and invalidation in the new pass manager: <https://llvm.org/docs/NewPassManager.html>.
+- LLVM's documented scalar pipeline includes simplify-CFG, reassociation, SROA, SCCP, LICM, GVN, DCE, and loop transforms with cleanup passes around them: <https://llvm.org/docs/Passes.html>.
+- Local LLVM pipeline references:
+  - `/home/aster/llvm-project/llvm/lib/Passes/PassBuilderPipelines.cpp`
+  - `/home/aster/llvm-project/llvm/lib/CodeGen/TargetPassConfig.cpp`
+  - `/home/aster/llvm-project/llvm/lib/CodeGen/RegAllocGreedy.cpp`
+  - `/home/aster/llvm-project/llvm/lib/CodeGen/MachineScheduler.cpp`
+- BOOM v3 is out-of-order but still sensitive to branch shape, LSU pressure, unpipelined division, and dependency chains. BOOM docs identify one LSU in the example issue port mix and unpipelined divider behavior: <https://docs.boom-core.org/en/latest/sections/execution-stages.html>.
+
+## Stage 0: Measurement Harness
+
+**Purpose:** Make every aggressive optimization accountable before and after it lands.
+
+- [ ] Add or document a reproducible hotspot baseline command that records:
+  - runtime score by case and family,
+  - static assembly mix,
+  - calls, branches, loads, stores, moves, frame references, multiply/divide/remainder,
+  - changed pass-level debug counters where available.
+- [ ] Keep representative snapshots for:
+  - `03_sort1`, `03_sort2`, `03_sort3`,
+  - `huffman-01`, `huffman-02`, `huffman-03`,
+  - `knapsack_naive-1`, `knapsack_naive-2`, `knapsack_naive-3`,
+  - `crypto-1`, `crypto-2`, `crypto-3`,
+  - `many_mat_cal-1`, `many_mat_cal-2`, `many_mat_cal-3`,
+  - `01_mm1`, `01_mm2`, `01_mm3`,
+  - `transpose-1`, `transpose-2`, `transpose-3`,
+  - `h_functional/29_long_line`.
+- [ ] Add a short `docs/` note or script help text that explains the hotspot suite and how to compare before/after summaries.
+
+Validation:
+
+```sh
+cargo fmt --check
+cargo test
+scripts/perf-dashboard.py temp_result/docker-bench-vs-gcc/perf/gcc-O3/summary.tsv
+scripts/bench-hotspots.sh --limit 30 temp_result/docker-bench-vs-gcc/perf/gcc-O3/summary.tsv
+```
+
+Stop condition:
+
+- A single command sequence can regenerate the hotspot table.
+- The plan has stable baseline numbers to compare each later stage against.
+
+## Stage 1: Scalar, Boolean, and Bit Canonicalization
+
+**Purpose:** Collapse generated arithmetic and boolean idioms before they inflate SSA, LIR, and register allocation.
+
+Likely files:
+
+- `src/mir/passes/scalar_canonicalization.rs`
+- `src/mir/passes/bool_canonical.rs`
+- `src/mir/passes/bool_branch.rs`
+- `src/mir/ssa/passes.rs`
+- `src/lir/passes/cleanup.rs`
+
+Tasks:
+
+- [ ] Audit existing simplification coverage for integer identity, boolean `0/1`, compare-to-zero, and branch-condition patterns.
+- [ ] Add regression tests for current representative idioms before implementation.
+- [ ] Add conservative rewrites for:
+  - repeated `x == 0` / `x != 0` normalization,
+  - boolean arithmetic where operands are proven `0/1`,
+  - redundant sign/zero extension through known boolean values,
+  - associative reassociation that exposes constants and common operands,
+  - power-of-two modulo and division only where SysY signed semantics are preserved.
+- [ ] Fold i32 rvalues to constants when `RangeFacts` prove an exact value at the use site.
+- [ ] Run SCCP, CFG cleanup, DCE, and copy propagation after these rewrites where the current pipeline does not already expose the cleanup.
+- [ ] Reject any rewrite that depends on source variable names or benchmark-specific helper names.
+
+Correctness invariants:
+
+- A boolean rewrite may only use operands proven to be exactly `0` or `1`.
+- Signed division and remainder rewrites must preserve C/SysY truncation behavior for negative values, or require a non-negative proof from range analysis.
+- Reassociation must not change observable overflow behavior if the IR semantics treat overflow as observable. If overflow is not modeled as undefined, keep rewrites to identities and proven-safe forms.
+- Exact range folding may only replace an i32 rvalue when the current `RangeState` is a singleton range.
+
+Validation:
+
+```sh
+cargo fmt --check
+cargo test
+compiler Test_Cases/h_functional/29_long_line.sy -S -o /tmp/29_long_line.s -O1
+compiler Test_Cases/performance/huffman-01.sy -S -o /tmp/huffman-01.s -O1
+```
+
+Stop condition:
+
+- `29_long_line` and `huffman-*` show reduced static branch/call/value-noise counters without correctness regressions.
+
+## Stage 2: Inlining and Constant-Argument Specialization
+
+**Purpose:** Remove hot helper-call overhead and expose constants in small functions without uncontrolled code growth.
+
+Likely files:
+
+- `src/mir/passes/ipo/inlining.rs`
+- `src/mir/passes/ipo/constant_return_inlining.rs`
+- `src/mir/passes/pure_call_cse.rs`
+- `src/mir/passes/pipeline.rs`
+
+Tasks:
+
+- [ ] Measure current inliner decisions and missed opportunities for `03_sort`, `huffman`, and `knapsack`.
+- [ ] Improve inline profitability using loop depth, call frequency proxy, callee size, recursion, and expected constant exposure.
+- [ ] Add limited constant-argument specialization for small internal functions when:
+  - the callee has a small body,
+  - at least one argument is constant at the call site,
+  - specialization exposes branches, division by constants, or array-index constants,
+  - total clones per function and total cloned IR size stay under fixed budgets.
+- [ ] Substitute constant call arguments during `InlineSmall` cloning for scalar parameters that are never reassigned and never used in address-sensitive places.
+- [ ] Run scalar canonicalization, SCCP, simplify-CFG, DCE, and pure-call CSE immediately after specialization.
+- [ ] Keep recursive cloning disabled except for an explicitly bounded existing recursion transform.
+
+Correctness invariants:
+
+- Specialization may only clone internal functions with no address-taken function value semantics.
+- Parameter substitution must preserve call-by-value behavior.
+- Inline-time constant substitution may only replace value uses of readonly scalar parameters; destination places, address-sensitive places, and reassigned parameters are barriers.
+- Clone budgets must cap pathological branch ladders and recursive helpers.
+
+Validation:
+
+```sh
+cargo fmt --check
+cargo test
+compiler Test_Cases/performance/03_sort1.sy -S -o /tmp/03_sort1.s -O1
+compiler Test_Cases/performance/huffman-01.sy -S -o /tmp/huffman-01.s -O1
+scripts/bench-hotspots.sh --limit 20 temp_result/docker-bench-vs-gcc/perf/gcc-O3/summary.tsv
+```
+
+Stop condition:
+
+- `03_sort` and `huffman` reduce hot helper calls and branch ladders with no broad code-size explosion.
+
+## Stage 3: SCEV and Address Strength Reduction
+
+**Purpose:** Turn repeated hot-loop address arithmetic into affine induction updates and expose loop-invariant work.
+
+Likely files:
+
+- `src/mir/analysis/scev.rs`
+- `src/mir/passes/loop_group.rs`
+- `src/mir/passes/loop_address_strength_reduce.rs`
+- `src/mir/passes/loop_scalar_strength_reduce.rs`
+- `src/mir/passes/licm_lite.rs`
+- `src/lir/passes/address_hoist.rs`
+
+Tasks:
+
+- [ ] Extend SCEV recognition beyond direct `i = i + c` patterns to simple affine temps already visible in loop bodies.
+- [ ] Represent multi-dimensional array address forms as `base + invariant + iv * stride` when every component is proven loop-stable or an induction.
+- [ ] Strength-reduce inner-loop address recomputation in matrix-like kernels.
+- [ ] Hoist invariant global and local address components once per loop, not once per use.
+- [ ] Preserve or update loop, dominator, alias, range, SCEV, and MemorySSA analyses precisely after each loop transform.
+
+Correctness invariants:
+
+- Do not transform loops unless loop header, latch, preheader, and exits are understood.
+- Preserve zero-trip and one-trip behavior.
+- Do not move loads across possible stores unless alias and MemorySSA facts prove safety.
+- Avoid widening live ranges so far that register spills erase the win; use static frame-reference and spill counters as a guard.
+
+Validation:
+
+```sh
+cargo fmt --check
+cargo test
+compiler Test_Cases/performance/many_mat_cal-1.sy -S -o /tmp/many_mat_cal-1.s -O1
+compiler Test_Cases/performance/01_mm1.sy -S -o /tmp/01_mm1.s -O1
+compiler Test_Cases/performance/transpose-1.sy -S -o /tmp/transpose-1.s -O1
+```
+
+Stop condition:
+
+- Matrix-like cases reduce multiply/add/address instructions and frame references in hot loops without increasing spills enough to lose runtime.
+
+## Stage 4: MemorySSA-Backed Redundancy Elimination
+
+**Purpose:** Use existing alias and MemorySSA-lite facts for more global load/store cleanup while staying conservative.
+
+Likely files:
+
+- `src/mir/analysis/memory_ssa.rs`
+- `src/mir/analysis/alias.rs`
+- `src/mir/passes/load_store_forward.rs`
+- `src/mir/passes/dead_store_elim.rs`
+- `src/mir/passes/pipeline.rs`
+
+Tasks:
+
+- [ ] Audit where MemorySSA-lite is built but not consumed.
+- [ ] Add dominator-scoped load CSE or load PRE only when the same memory key reaches both loads with no intervening may-alias def.
+- [ ] Extend dead-store elimination for local arrays and exact global keys where MemorySSA proves the store is overwritten before any read.
+- [ ] Add pass counters for eliminated loads, forwarded loads, removed stores, and skipped unknown-memory cases.
+- [ ] Keep unknown calls, pointer-like locals, and uncertain array accesses as barriers.
+
+Correctness invariants:
+
+- `Unknown`, `DerefLocal`, and may-alias array keys are barriers.
+- Calls with unknown effects define all memory.
+- Volatile or externally visible semantics, if added later, must disable these transforms.
+
+Validation:
+
+```sh
+cargo fmt --check
+cargo test
+compiler Test_Cases/performance/crypto-1.sy -S -o /tmp/crypto-1.s -O1
+compiler Test_Cases/performance/many_mat_cal-1.sy -S -o /tmp/many_mat_cal-1.s -O1
+```
+
+Stop condition:
+
+- Load/store counts improve on array-heavy and helper-heavy hotspots with no alias-related regressions.
+
+## Stage 5: Correlated Branch and Range Cleanup
+
+**Purpose:** Remove predictable control-flow overhead after inlining and scalar cleanup expose conditions.
+
+Likely files:
+
+- `src/mir/analysis/range.rs`
+- `src/mir/passes/bool_branch.rs`
+- `src/mir/passes/simplify_cfg.rs`
+- `src/mir/passes/switch_simplify.rs`
+- `src/mir/passes/pipeline.rs`
+
+Tasks:
+
+- [ ] Strengthen range facts for loop bounds, equality branches, and known small integers.
+- [x] Add correlated branch propagation for dominated blocks where a predecessor condition proves a later comparison or branch discriminator.
+- [ ] Add conservative jump threading for single-predecessor or low-fanout cases.
+- [ ] Consider a strict-budget loop unswitch only after LICM has hoisted invariant conditions and only for small loop bodies.
+- [ ] Follow every branch transform with simplify-CFG, phi cleanup, SCCP or constant folding, and DCE.
+
+Correctness invariants:
+
+- Threading may only duplicate blocks under a small instruction and predecessor budget.
+- Range facts must be invalidated after transforms that change definitions, guards, or loop structure.
+- Branch folding from range facts must invalidate CFG analyses.
+- Loop unswitch must preserve side effects and must not duplicate large call-heavy bodies.
+
+Validation:
+
+```sh
+cargo fmt --check
+cargo test
+compiler Test_Cases/RISCV-1/if-combine3.sy -S -o /tmp/if-combine3.s -O1
+compiler Test_Cases/performance/huffman-01.sy -S -o /tmp/huffman-01.s -O1
+```
+
+Stop condition:
+
+- Branch count and block count decrease in `if-combine*`, `huffman-*`, and post-specialization `03_sort*`.
+
+## Stage 6: Backend Pressure and Scheduling
+
+**Purpose:** Convert cleaner IR into BOOM-friendly machine code by reducing spills, copies, and avoidable dependency stalls.
+
+Likely files:
+
+- `src/codegen/riscv/machine/lower.rs`
+- `src/codegen/riscv/machine/combine.rs`
+- `src/codegen/riscv/machine/schedule.rs`
+- `src/codegen/riscv/machine/regalloc.rs`
+- `src/codegen/riscv/machine/spill.rs`
+
+Tasks:
+
+- [ ] Measure register-allocation trace data on `29_long_line`, `huffman`, `knapsack`, and matrix cases.
+- [ ] Improve rematerialization for constants, addresses, and cheap derived values instead of spilling them.
+- [ ] Strengthen copy coalescing and post-RA copy cleanup.
+- [ ] Add a small pre-RA machine CSE/peephole pass for repeated constants, address materialization, and compare producers.
+- [ ] Expand scheduling beyond load hoisting to separate independent ALU work from load-use chains while respecting calls, stores, branches, and implicit register effects.
+- [ ] Add post-RA dead machine instruction cleanup after spill rewrite and branch fusion.
+- [x] Shrink final asm long conditional-branch trampolines back to direct conditional branches when final label layout is within the safe branch range.
+
+Correctness invariants:
+
+- Machine passes must respect physical register clobbers, call ABI, memory side effects, and implicit operands.
+- Scheduling must not cross calls, stores, branches, labels, or unknown side-effect instructions.
+- Rematerialization must be cheaper than reload and must not duplicate side effects.
+
+Validation:
+
+```sh
+cargo fmt --check
+cargo test
+STARLIGHT_MACHINE_GREEDY_TRACE=1 compiler Test_Cases/h_functional/29_long_line.sy -S -o /tmp/29_long_line.s -O1
+compiler Test_Cases/performance/knapsack_naive-1.sy -S -o /tmp/knapsack_naive-1.s -O1
+```
+
+Stop condition:
+
+- Frame references, moves, reloads, spill stores, and call-adjacent saves decrease on backend-heavy cases.
+- Performance-folder static asm counts show fewer instructions or branches, with no offsetting increase in calls, loads, stores, frame references, or mul/div/rem.
+
+## 2026-06-22 Implementation Review
+
+- Reverted the trial RangeFacts exact-rvalue folding and InlineSmall constant-argument substitution because performance-folder assembly did not justify them: before backend cleanup they changed only `huffman-*`, adding `+6` static instructions and `+3` branches overall.
+- Kept the outdated-doc cleanup and landed an asm-level backend shrink instead. Isolated against clean `HEAD`, the shrink removes `39` static instructions and `6` branches across `Test_Cases/performance/*.sy`, with no increases in calls, loads, stores, frame references, moves, or mul/div/rem.
+- Current IR bottleneck evidence remains: `huffman-01` has many small helper inlines and branch ladders, but MIR-level scalar/range rewrites alone do not reduce final calls, loads, stores, or divide/remainder instructions. The next non-trivial IR work should target the report's SCEV2/LoopAccess/MemorySSA-backed row-base and memory cleanup path, not unmeasured local scalar folding.
+- Performance-only MIR rejection evidence:
+  - `huffman-01`: `IfToSwitch` converts 30 cases in 4 chains and `InlineSmall` inlines 24 calls, yet loop passes still see 28 loops with 12 call barriers for invariant-load/scalar-strength work and 8 non-innermost ASR rejects. This explains the remaining high branch count better than local scalar folding does.
+  - `03_sort1`: ASR applies only 2 candidates out of 28 loops, with 16 no-candidate rejects and 8 non-innermost rejects; scalar strength has 22 no-candidate and 4 no-induction rejects. The hot radix/helper shape needs SCEV-derived address/value recurrences.
+  - `conv2d-1`: LICM hoists 31 statements and global hoist finds 6 globals, but ASR still rejects 14 non-innermost loops and 3 no-induction loops. This points at LoopNest/LoopAccess gaps before tiling or boundary splitting.
+  - `many_mat_cal-1`: ASR applies 9 candidates, but 16 loops remain rejected as non-innermost and repeated-load materialization/store-back cleanup do not fire. Matrix-like kernels need affine access summaries and MemorySSA-backed redundancy, not another local peephole.
+
+## Global Validation Matrix
+
+Run these before claiming any stage complete:
+
+```sh
+cargo fmt --check
+cargo test
+```
+
+For behavior-sensitive backend or loop changes, also run:
+
+```sh
+compiler Test_Cases/RISCV-1/crypto-1.sy -S -o /tmp/crypto-1.s -O1
+compiler Test_Cases/RISCV-1/if-combine3.sy -S -o /tmp/if-combine3.s -O1
+```
+
+When Docker is available, use it as authoritative correctness:
+
+```sh
+STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh functional Test_Cases/functional temp_result/docker-functional-hotspot
+STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh functional Test_Cases/h_functional temp_result/docker-hfunctional-hotspot
+```
+
+For performance stages, compare against the current GCC-O3 hotspot baseline and record both runtime score and static mix:
+
+```sh
+STARLIGHT_DOCKER_BUILD=0 scripts/docker-test.sh bench Test_Cases/performance temp_result/docker-bench-hotspot/perf
+scripts/perf-dashboard.py temp_result/docker-bench-hotspot/perf/gcc-O3/summary.tsv
+scripts/bench-hotspots.sh --limit 30 temp_result/docker-bench-hotspot/perf/gcc-O3/summary.tsv
+```
+
+## Milestone Targets
+
+First milestone targets:
+
+- GCC-O3 performance geomean improves from `93.63` to at least `98.00`.
+- `03_sort` family improves from about `75.47` to at least `85`.
+- `huffman` family improves from about `78.29` to at least `88`.
+- `knapsack` family improves from about `81.45` to at least `88`.
+- `h_functional/29_long_line` improves from about `54` to at least `70`.
+
+Do not accept a stage only because one case improves. A stage is successful when correctness holds, family-level results improve or remain neutral, and any regressions are explained by concrete counters.
+
+## Execution Order
+
+- [ ] Stage 0: Measurement harness.
+- [ ] Stage 1: Scalar, boolean, and bit canonicalization.
+- [ ] Stage 2: Inlining and constant-argument specialization.
+- [ ] Stage 3: SCEV and address strength reduction.
+- [ ] Stage 4: MemorySSA-backed redundancy elimination.
+- [ ] Stage 5: Correlated branch and range cleanup.
+- [ ] Stage 6: Backend pressure and scheduling.
+
+This order is intentional: earlier stages expose simpler IR and reduce noise; later loop, memory, branch, and backend passes then operate on a smaller and more analyzable program.

@@ -86,10 +86,8 @@ BENCH_CASES="crypto-1 if-combine3 matmul2 sort_search" \
 读文档时按这个顺序：
 
 - `docs/compiler-architecture.md`：主架构。
-- `docs/optimization-principles.md`：优化的数学和硬件依据。
-- `docs/compiler-comparison.md`：StarLight 与三个本地竞品编译器/GCC 的差距。
+- `docs/superpowers/plans/2026-06-22-hotspot-optimization.md`：当前优化执行计划、热点证据、不变量和验证门槛。
 - `docs/maintainer-guide.md`：怎么加 pass、怎么验证、怎么拆代码。
-- `docs/roadmap.md`：当前未来工作、非目标和验证门槛。
 - 其他分层文档：`docs/frontend-ast.md`、`docs/typed-hir.md`、`docs/cfg-mir.md`、`docs/ssa.md`、`docs/lir.md`。
 
 ## 第 2 天上午：理解 IR 不变量

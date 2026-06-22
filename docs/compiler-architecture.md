@@ -2,9 +2,8 @@
 
 本文是 StarLight 的主架构文档。它面向第一次接手这个项目的人，目标是让读者知道每一层为什么存在、每个关键数据结构负责什么、当前代码为什么正确但慢，以及后续优化应该从哪里下手。
 
-如果你是第一次接手，请先读 `docs/onboarding.md`；如果你要设计优化，
-同时读 `docs/optimization-principles.md` 和 `docs/roadmap.md`；如果你要
-对照其他队伍的编译器，读 `docs/compiler-comparison.md`；如果你要动代码结构，
+如果你是第一次接手，请先读 `docs/onboarding.md`；如果你要执行优化，
+读 `docs/superpowers/plans/2026-06-22-hotspot-optimization.md`；如果你要动代码结构，
 读 `docs/maintainer-guide.md`。
 
 当前默认编译路径是：
@@ -874,6 +873,9 @@ RISC-V backend: target-specific peephole and ABI lowering
   带偏移访存；当 `li/add/addi/load/la` 等单定义指令后紧跟 `mv`，且原
   目标寄存器之后已死时，会把定义直接改到 `mv` 目标上；`li r, 0; sw r`
   在 `r` 已死时改成 `sw zero`，减少 BOOMv3 前端和 rename 阶段的无用 uop；
+  如果 long-branch 规划因为 machine-instruction upper bound 生成了
+  `branch-to-skip + lla + jalr` trampoline，但最终汇编布局证明目标仍在安全
+  条件分支范围内，cleanup 会把它缩回单条条件分支；
 - machine block layout：后端发射汇编前会按 successor 贪心重排 basic
   block，使无条件跳转目标优先成为下一条 label；如果 jump 目标已排过，
   则尝试让条件分支目标成为 fallthrough，交给最终 asm cleanup 做 branch
@@ -940,5 +942,6 @@ timeout、compile/link fail 和输出不一致都会保留产物但不计分。
 ## Known Cleanup Notes
 
 - `docs/cfg-mir.md` 是正式 MIR 设计文档，应保留。
-- 历史架构快照、迁移日志和聊天稿式规划已经从 `docs/` 删除；当前事实以
-  `docs/compiler-architecture.md` 为准，未来工作以 `docs/roadmap.md` 为准。
+- 历史架构快照、迁移日志、竞品比较和旧路线图已经从 `docs/` 删除；当前事实以
+  `docs/compiler-architecture.md` 为准，优化执行以
+  `docs/superpowers/plans/2026-06-22-hotspot-optimization.md` 为准。

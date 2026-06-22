@@ -71,7 +71,8 @@ compiler input.sy --emit-lir -o output.lir
 4. 只在有明确收益和测试后插入 `src/mir/passes/pipeline.rs` 的
    `o1_pipeline()`。
 5. 在 `tests/mir_passes.rs` 或拆分后的对应测试文件补 positive 和 negative case。
-6. 在 `docs/optimization-principles.md` 或 `docs/roadmap.md` 说明证明条件。
+6. 在 `docs/compiler-architecture.md` 或
+   `docs/superpowers/plans/2026-06-22-hotspot-optimization.md` 说明证明条件。
 
 Pass 内必须维护：
 
@@ -198,8 +199,7 @@ BENCH_CASES="crypto-1 crypto-2 crypto-3 if-combine3 matmul2 sort_search h-2-01" 
 Whenever code behavior changes:
 
 - Update `docs/compiler-architecture.md` if pipeline or module responsibility changed.
-- Update `docs/optimization-principles.md` if a new optimization relies on a new proof.
-- Update `docs/compiler-comparison.md` if comparison scripts or external compiler interpretation changed.
-- Update `docs/roadmap.md` when a roadmap item lands or becomes obsolete.
+- Update `docs/superpowers/plans/2026-06-22-hotspot-optimization.md` when an
+  optimization lands, changes proof obligations, or makes a planned item obsolete.
 
 Do not leave new project facts only in chat history.

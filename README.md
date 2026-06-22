@@ -178,13 +178,11 @@ Architecture reading path:
   hotspot workflow, and handoff checklist.
 - `docs/compiler-architecture.md`: current end-to-end architecture, data flow,
   key data structures, backend bottlenecks, and optimization entry points.
-- `docs/compiler-comparison.md`: detailed comparison with the three local
-  compilers under `~/compilers` and the GCC baseline.
-- `docs/optimization-principles.md`: optimization invariants, discrete-math
-  models, and BOOM v3 hardware implications.
+- `docs/superpowers/plans/2026-06-22-hotspot-optimization.md`: current
+  optimization execution plan, hotspot evidence, invariants, and validation
+  gates.
 - `docs/maintainer-guide.md`: code ownership boundaries, pass-writing rules,
   refactor rules, and validation matrix.
-- `docs/roadmap.md`: current future-work plan, non-goals, and validation gates.
 - `docs/frontend-ast.md`
 - `docs/typed-hir.md`
 - `docs/cfg-mir.md`

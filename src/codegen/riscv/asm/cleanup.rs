@@ -1,6 +1,16 @@
+use std::collections::BTreeMap;
+
 use super::is_imm12;
 
+const CONDITIONAL_BRANCH_SHRINK_SAFE_BYTES: u64 = 3500;
+
 pub(crate) fn cleanup_asm_lines(lines: Vec<String>) -> Vec<String> {
+    let lines = cleanup_asm_lines_once(lines);
+    let lines = shrink_nearby_long_conditional_branches(lines);
+    cleanup_asm_lines_once(lines)
+}
+
+fn cleanup_asm_lines_once(lines: Vec<String>) -> Vec<String> {
     let mut out = Vec::with_capacity(lines.len());
     let mut index = 0usize;
     while index < lines.len() {
@@ -59,6 +69,113 @@ pub(crate) fn cleanup_asm_lines(lines: Vec<String>) -> Vec<String> {
         index += 1;
     }
     out
+}
+
+fn shrink_nearby_long_conditional_branches(lines: Vec<String>) -> Vec<String> {
+    let layout = estimate_asm_layout(&lines);
+    let mut out = Vec::with_capacity(lines.len());
+    let mut index = 0usize;
+
+    while index < lines.len() {
+        if let Some(rewritten) = shrink_long_conditional_branch_at(&lines, index, &layout) {
+            out.push(rewritten);
+            index += 4;
+            continue;
+        }
+        out.push(lines[index].clone());
+        index += 1;
+    }
+
+    out
+}
+
+fn shrink_long_conditional_branch_at(
+    lines: &[String],
+    index: usize,
+    layout: &AsmLayout,
+) -> Option<String> {
+    let branch = parse_conditional_branch(lines.get(index)?)?;
+    let long_target = parse_lla_t6(lines.get(index + 1)?)?;
+    if !is_jalr_zero_t6(lines.get(index + 2)?) {
+        return None;
+    }
+    if lines.get(index + 3)?.trim() != format!("{}:", branch.target) {
+        return None;
+    }
+    if label_reference_count(lines, branch.target) != 1 {
+        return None;
+    }
+
+    // Long-branch planning runs on machine-instruction upper bounds before the
+    // final asm cleanup and pseudo expansion shape are known. Shrinking here
+    // keeps the correctness guard, but lets nearby final labels use the single
+    // hardware conditional branch that BOOM actually executes.
+    let source = *layout.line_offsets.get(index)?;
+    let target = *layout.label_offsets.get(long_target)?;
+    if source.abs_diff(target) > CONDITIONAL_BRANCH_SHRINK_SAFE_BYTES {
+        return None;
+    }
+
+    Some(branch.invert_to(long_target))
+}
+
+#[derive(Debug, Clone)]
+struct AsmLayout {
+    line_offsets: Vec<u64>,
+    label_offsets: BTreeMap<String, u64>,
+}
+
+fn estimate_asm_layout(lines: &[String]) -> AsmLayout {
+    let mut line_offsets = Vec::with_capacity(lines.len());
+    let mut label_offsets = BTreeMap::new();
+    let mut offset = 0u64;
+
+    for line in lines {
+        line_offsets.push(offset);
+        let trimmed = line.trim();
+        if let Some(label) = parse_label(trimmed) {
+            label_offsets.insert(label.to_string(), offset);
+        }
+        offset += estimated_asm_line_size(trimmed);
+    }
+
+    AsmLayout {
+        line_offsets,
+        label_offsets,
+    }
+}
+
+fn estimated_asm_line_size(trimmed: &str) -> u64 {
+    if trimmed.is_empty() || parse_label(trimmed).is_some() {
+        return 0;
+    }
+    if let Some(rest) = trimmed.strip_prefix(".word ") {
+        return 4 * rest.split(',').count() as u64;
+    }
+    if let Some(bytes) = trimmed
+        .strip_prefix(".zero ")
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        return bytes;
+    }
+    if trimmed.starts_with('.') {
+        return 0;
+    }
+
+    let opcode = trimmed
+        .split_once(char::is_whitespace)
+        .map(|(opcode, _)| opcode)
+        .unwrap_or(trimmed);
+    match opcode {
+        "call" | "la" | "lla" => 8,
+        "li" => 16,
+        _ => 4,
+    }
+}
+
+fn parse_label(trimmed: &str) -> Option<&str> {
+    let label = trimmed.strip_suffix(':')?;
+    (!label.is_empty()).then_some(label)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -502,6 +619,34 @@ fn parse_unconditional_jump(line: &str) -> Option<&str> {
     (parts.len() == 2 && parts[0] == "zero").then_some(parts[1])
 }
 
+fn parse_lla_t6(line: &str) -> Option<&str> {
+    let rest = line.trim().strip_prefix("lla ")?;
+    let parts = split_operands(rest);
+    (parts.len() == 2 && parts[0] == "t6").then_some(parts[1])
+}
+
+fn is_jalr_zero_t6(line: &str) -> bool {
+    let Some(rest) = line.trim().strip_prefix("jalr ") else {
+        return false;
+    };
+    let parts = split_operands(rest);
+    parts.len() == 3 && parts[0] == "zero" && parts[1] == "t6" && parts[2] == "0"
+}
+
+fn label_reference_count(lines: &[String], label: &str) -> usize {
+    lines
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| parse_label(line) != Some(label))
+        .filter(|line| asm_line_references_label(line, label))
+        .count()
+}
+
+fn asm_line_references_label(line: &str, label: &str) -> bool {
+    line.split(|ch: char| ch == ',' || ch == '(' || ch == ')' || ch == ' ' || ch == '\t')
+        .any(|token| token == label)
+}
+
 fn jumps_to_next_label(line: &str, following: &[String]) -> bool {
     let Some(target) = parse_unconditional_jump(line) else {
         return false;
@@ -515,4 +660,52 @@ fn jumps_to_next_label(line: &str, following: &[String]) -> bool {
     };
     let target_label = format!("{target}:");
     next_label == target_label.as_str()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cleanup_asm_lines;
+
+    #[test]
+    fn shrinks_nearby_long_conditional_branch_trampoline() {
+        let cleaned = cleanup_asm_lines(vec![
+            "\tbeq a0, zero, .L_main_longbr0".to_string(),
+            "\tlla t6, .L_main_bb2".to_string(),
+            "\tjalr zero, t6, 0".to_string(),
+            ".L_main_longbr0:".to_string(),
+            "\taddi a0, a0, 1".to_string(),
+            ".L_main_bb2:".to_string(),
+            "\tret".to_string(),
+        ]);
+
+        assert_eq!(
+            cleaned,
+            vec![
+                "\tbne a0, zero, .L_main_bb2".to_string(),
+                "\taddi a0, a0, 1".to_string(),
+                ".L_main_bb2:".to_string(),
+                "\tret".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn keeps_far_long_conditional_branch_trampoline() {
+        let mut lines = vec![
+            "\tbeq a0, zero, .L_main_longbr0".to_string(),
+            "\tlla t6, .L_main_bb2".to_string(),
+            "\tjalr zero, t6, 0".to_string(),
+            ".L_main_longbr0:".to_string(),
+        ];
+        lines.extend((0..1000).map(|_| "\taddi a0, a0, 1".to_string()));
+        lines.push(".L_main_bb2:".to_string());
+        lines.push("\tret".to_string());
+
+        let cleaned = cleanup_asm_lines(lines);
+
+        assert!(cleaned.contains(&"\tbeq a0, zero, .L_main_longbr0".to_string()));
+        assert!(cleaned.contains(&"\tlla t6, .L_main_bb2".to_string()));
+        assert!(cleaned.contains(&"\tjalr zero, t6, 0".to_string()));
+        assert!(cleaned.contains(&".L_main_longbr0:".to_string()));
+    }
 }
