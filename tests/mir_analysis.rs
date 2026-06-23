@@ -80,6 +80,32 @@ fn loop_nest_analysis_builds_parent_child_depth_for_nested_loops() {
 }
 
 #[test]
+fn affine_expr_normalizes_constants_and_terms() {
+    use starlight_compiler::mir::analysis::affine::AffineExpr;
+
+    let i = LocalId::from_raw(1);
+    let j = LocalId::from_raw(2);
+    let expr = AffineExpr::term(i, 4)
+        .add(AffineExpr::term(j, 1))
+        .add(AffineExpr::constant(3))
+        .add(AffineExpr::term(i, -1));
+
+    assert_eq!(expr.constant_value(), 3);
+    assert_eq!(expr.coeff(i), 3);
+    assert_eq!(expr.coeff(j), 1);
+    assert_eq!(expr.locals(), vec![i, j]);
+}
+
+#[test]
+fn affine_expr_marks_arithmetic_overflow() {
+    use starlight_compiler::mir::analysis::affine::AffineExpr;
+
+    let expr = AffineExpr::constant(i64::MAX).add(AffineExpr::constant(1));
+
+    assert!(expr.overflowed());
+}
+
+#[test]
 fn scev_lite_finds_i32_counted_loop_addrec() {
     let (function, induction) = counted_loop_function();
     let scev = ScevAnalysis::new(&function);
