@@ -1,10 +1,10 @@
-# SSA-lite Design
+# Scalar SSA Design
 
-SSA-lite is the scalar optimization layer between MIR and LIR. It does not
+Scalar SSA is the scalar optimization layer between MIR and LIR. It does not
 replace MIR as the source-of-truth IR, but it is now the default codegen route.
 The current implementation has three pieces:
 
-- MIR CFG/dominator analysis plus SSA-local `SsaLitePlan`, used by SSA construction;
+- MIR CFG/dominator analysis plus an SSA-local promotion plan, used by SSA construction;
 - an explicit scalar SSA dump path, built from MIR with phi placement and
   dominator-tree rename;
 - SSA-to-LIR lowering, used by `build_lir(...)` and `compile_to_asm(...)`.
@@ -33,12 +33,12 @@ The implemented MIR analysis module is `src/mir/analysis/lib.rs`. It provides:
 - dominance frontier;
 - natural loop discovery from backedges.
 
-`SsaLitePlan` lives in `src/mir/ssa/promotion.rs`, because it is not a general
-MIR analysis; it is the mem2reg-lite boundary for SSA construction.
+The promotion plan lives in `src/mir/ssa/promotion.rs`, because it is not a
+general MIR analysis; it is the scalar-promotion boundary for SSA construction.
 
 ## Current Lowering Contract
 
-`src/mir/ssa` uses `promotion::SsaLitePlan` as the mem2reg-lite boundary:
+`src/mir/ssa` uses the promotion plan as the scalar-promotion boundary:
 
 - promotable scalar local -> `LirPlace::VReg`;
 - array / aggregate / address-taken local -> SSA memory object, then
@@ -91,14 +91,14 @@ The implemented SSA cleanup pass performs:
 
 - trivial phi elimination;
 - SSA copy propagation;
-- SCCP-lite over SSA values and executable blocks for integer/floating
+- SCCP over SSA values and executable blocks for integer/floating
   constants;
 - constant `SwitchBool` folding plus unreachable block removal;
-- ADCE-lite for pure SSA assignments and dead phi trees;
+- SSA DCE for pure SSA assignments and dead phi trees;
 - block-local and dominator-scoped GVN for pure unary/binary/cast expressions;
 - conservative load GVN only for readonly SSA functions.
 
-The SCCP-lite pass uses the usual three-point value lattice:
+The SCCP pass uses the usual three-point value lattice:
 
 ```text
 Unknown < Const(c) < Overdefined
@@ -109,7 +109,7 @@ successors when the branch operand is known constant or overdefined. This lets
 it ignore an unexecuted loop backedge when solving phi nodes. It does not track
 memory values, pointer equality, ranges, loop unswitching, or MemorySSA.
 
-The ADCE-lite pass is a mark-and-sweep over SSA values. It starts from
+The SSA DCE pass is a mark-and-sweep over SSA values. It starts from
 side-effect roots: `return`, `switch` discriminants, call arguments, stores,
 place assignments, zero-inits, and loads. It then walks defining phi/assign
 edges backwards and deletes only unmarked pure assignments and dead phi nodes.

@@ -2,9 +2,9 @@
 
 本文是 StarLight 的主架构文档。它面向第一次接手这个项目的人，目标是让读者知道每一层为什么存在、每个关键数据结构负责什么、当前代码为什么正确但慢，以及后续优化应该从哪里下手。
 
-如果你是第一次接手，请先读 `docs/onboarding.md`；如果你要执行优化，
-读 `docs/superpowers/plans/2026-06-22-hotspot-optimization.md`；如果你要动代码结构，
-读 `docs/maintainer-guide.md`。
+如果你要执行优化，先读 `docs/optimization-pipeline.md`；该文档定义 canonical
+phase order、pass naming、contest-compliance gate、注释规范和 commit 粒度。
+具体实现计划保存在 `docs/superpowers/plans/`，但当前架构事实以本文为准。
 
 当前默认编译路径是：
 
@@ -141,7 +141,7 @@ compiler testcase.sy --emit-lir -o testcase.lir
 
 `-O1` 会解析到 `CompileOptions.optimize`，并启用 MIR O1、SSA cleanup、
 LIR cleanup 和后端 peephole。当前 O1 仍是保守流水线：只做可证明等价的
-MIR/SSA/LIR 局部优化和目标相关清理；MemorySSA-lite 和 SCEV-lite
+MIR/SSA/LIR 局部优化和目标相关清理；MemorySSA 和 ScalarEvolution
 目前只作为保守分析底座，不做图染色寄存器分配或复杂循环变换。
 
 MIR O1 由 `src/mir/pass_manager.rs` 中的 `run_mir_pipeline` 驱动。
@@ -155,9 +155,9 @@ MIR、SSA 和 LIR 验证：MIR 在每个 pass 后验证，SSA 在 construction �
 后验证。只想打开单层验证时，可以使用
 `--verify-mir-each`、`--verify-ssa-each` 或 `--verify-lir`。
 `MirAnalysisManager` 以 function symbol 为 key 缓存 CFG、dominator、loop、
-LoopNest、LoopAccess、RangeFacts、AliasFacts、MemorySSA-lite 和 SCEV。缓存失效会
-递归考虑 analysis 依赖：保留 MemorySSA-lite 但不保留 CFG 或 AliasFacts 时，
-MemorySSA-lite 也会失效。
+LoopNest、LoopAccess、RangeFacts、AliasFacts、MemorySSA 和 ScalarEvolution。
+缓存失效会递归考虑 analysis 依赖：保留 MemorySSA 但不保留 CFG 或 AliasFacts 时，
+MemorySSA 也会失效。
 
 Loop transforms that reorder iterations or statements must ask dependence
 analysis before changing order. A missing affine expression, unknown base
@@ -789,21 +789,21 @@ RISC-V backend: target-specific peephole and ABI lowering
   local 被重定义、遇到不同值 may-alias 写、unknown store 或 call，就保守放弃。
   这覆盖 RISC-V1 `transpose*` 中 `curr = matrix[src]; matrix[dst] = curr;
   matrix[src] = curr;` 的冗余源地址 store；
-- `LoopOptGroup`：把 loop simplify、global load hoist、LICM、address/scalar
-  strength reduction 和后续 cheap scalar cleanup 作为一个最多两轮的 fixed-point
-  group 运行。group 内复用同一个 `MirPassContext`，child pass 后立即沿用普通
-  pass 的 stats、MIR verifier 和 analysis invalidation；group 外层不再额外
-  invalidation；
+- `LoopOptimizerPipeline`：把 `loop-simplify`、global load hoist、`licm`、
+  `loop-reduce`、`indvars` 和后续 cheap scalar cleanup 作为一个最多两轮的
+  fixed-point group 运行。group 内复用同一个 `MirPassContext`，child pass
+  后立即沿用普通 pass 的 stats、MIR verifier 和 analysis invalidation；
+  group 外层不再额外 invalidation；
 - `LoopSimplify`：为 natural loop 插入唯一 preheader，必要时拆开从 loop 外
   进入 header 的条件边；当前不重写 latch 或 dedicated exits；
-- `LoopGlobalValueHoist`：在 `LoopSimplify` 之后、`LicmLite` 之前运行，把
+- `LoopGlobalValueHoist`：在 `loop-simplify` 之后、`licm` 之前运行，把
   natural loop 中反复读取的只读 scalar global 复制到 preheader temp。它只接受
   唯一 goto preheader、loop 内无 call/unknown store、且 `AliasFacts` 证明
   loop 内写入不会 may-alias 该 global 的情况；因此 `gameoflife` 中写
   `sheet1/sheet2` 时仍可 hoist `width/height`，但同一 global 被写或经未知指针
   store 时会保守跳过。这个 pass 只做当前 scalar MIR 优化；
-- `LicmLite`：对有唯一 preheader 的 natural loop，保守提升 loop-invariant
-  temp 表达式；
+- `LoopInvariantCodeMotion` / `licm`：对有唯一 preheader 的 natural loop，
+  保守提升 loop-invariant temp 表达式；
 - `BoolBranchSimplify`：把唯一前驱的 `if cond { x = 1 } else { x = 0 }`
   形态收敛为局部 bool 值赋值；
 - `BoolCfgCanonicalize`：把短路值表达式生成的固定 `&&` / `||` CFG 形态
@@ -836,7 +836,7 @@ RISC-V backend: target-specific peephole and ABI lowering
   `call current_fn(args); return result` 改写为参数/局部赋值后回到函数
   入口循环头。它不识别 sibling recursion、continuation 或特定 benchmark
   的递归求值形态；
-- `LoopAddressStrengthReduce`：在可证明安全的循环中把重复数组地址计算
+- `LoopStrengthReduce` / `loop-reduce`：在可证明安全的循环中把重复数组地址计算
   降成递推地址，当前覆盖保守的自然循环、部分条件 latch、邻接 index 和
   `row + col` 这类 loop-invariant prefix flat index，也接受正整数常量 scale
   的 `col * k + c` 并把递推步长规范成 `stride * k`；candidate gate 是
@@ -855,11 +855,14 @@ RISC-V backend: target-specific peephole and ABI lowering
   但 block 数仍有上限，并继续依赖同一套 latch/reentry/call/candidate guard；
   如果同一迭代里 induction 已经先被更新，再出现同一个地址候选，则拒绝该
   候选，避免把 `i = i - 1; a[i]` 错当成从 `&a[start]` 开始的递推；它的
-  induction 来源已接到 `ScevAnalysis` 的 `{start,+,step}` addrec。SCEV-lite
-  不只接受相邻的 `tmp = i + c; i = tmp`，也接受同一 latch block 中延迟的
-  copy-chain update，例如 `next = i + 1; ... use next ...; i = next_copy`，
-  只沿同 block 已见定义追溯少量 copy，不跨 block 或 unknown rvalue；
-- `LoopScalarStrengthReduce`：消费 `ScevAnalysis` 的 `{start,+,step}`，只在
+  induction 来源已接到 `ScevAnalysis` 的 `{start,+,step}` addrec。当前
+  ScalarEvolution 不只接受相邻的 `tmp = i + c; i = tmp`，也接受同一 latch
+  block 中延迟的 copy-chain update，例如
+  `next = i + 1; ... use next ...; i = next_copy`，
+  只沿同 block 已见定义追溯少量 copy，不跨 block 或 unknown rvalue。该 pass
+  还请求 `LoopAccessAnalysis` 并记录 `loop_accesses_seen`，用于判断真实
+  performance case 中有多少 indexed access 已进入 affine memory-access 事实链；
+- `IndVarSimplify` / `indvars`：消费 `ScevAnalysis` 的 `{start,+,step}`，只在
   单定义 temp 的所有 use 都位于同一 block 且在定义之后时，把
   `tmp = induction * c` 改成 preheader 初始化的 `mul.rec` 加 latch
   `mul.rec += step * c`。该等价性在 32-bit two's-complement 模环上成立；
@@ -921,10 +924,11 @@ RISC-V backend: target-specific peephole and ABI lowering
   归一为 local/global/deref-local/const-index/unknown；不同 local/global
   证明 `NoAlias`，相同 exact key 证明 `MustAlias`，pointer param、deref 和
   动态下标仍保守 `MayAlias`；
-- MemorySSA-lite / SCEV-lite：作为 legality substrate 支撑 DSE、
+- MemorySSA / ScalarEvolution：作为 legality substrate 支撑 DSE、
   load/store forwarding、保守 LICM、loop address/scalar strength reduction
-  和 repeated-load materialization，但不等同于完整 MemorySSA、完整 SCEV 或
-  一般 loop transform 框架；
+  和 repeated-load materialization。当前覆盖面仍然保守：缺少 affine fact、
+  unknown call、unknown base 或 symbolic write overlap 都必须作为 legality
+  rejection，而不是进入 speculative rewrite；
 - Machine backend：`src/codegen/riscv/machine/` 已承载 Machine IR、
   verifier、liveness、allocation matrix、GreedyRA、spill rewrite、Machine
   local scheduling、frame finalization 和 emission。
@@ -933,10 +937,10 @@ RISC-V backend: target-specific peephole and ABI lowering
 移除。后续如果要恢复某类热点优化，应先接入通用分析、pass stats 和独立
 benchmark 证据，而不是把源码名字或样例形态写死进默认 pipeline。
 
-后续升级应继续沿着当前边界推进：完整 MemorySSA、复杂 AA、loop-nest
-transform、live-range splitting 和更强 scheduler 都需要先补 legality、
-成本模型、pass stats 和独立回归测试。不要把源码名字或样例形态写死进默认
-pipeline。
+后续升级应继续沿着当前边界推进：MemorySSA clobber query、复杂 AA、
+loop-nest transform、Presburger-backed dependence、live-range splitting、
+RVV reserve path 和更强 scheduler 都需要先补 legality、成本模型、pass stats
+和独立回归测试。不要把源码名字或样例形态写死进默认 pipeline。
 
 Benchmark 结果解释要区分三类情况：现有 expected 是否可信、StarLight
 是否和可信 oracle 一致、双方都正确但 StarLight 较慢。Runner 会把 SysY
