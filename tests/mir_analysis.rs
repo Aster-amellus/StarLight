@@ -184,6 +184,116 @@ fn loop_access_analysis_records_indexed_places() {
 }
 
 #[test]
+fn dependence_analysis_rejects_unknown_write_overlap() {
+    use starlight_compiler::mir::analysis::affine::AffineExpr;
+    use starlight_compiler::mir::analysis::alias::MemoryBase;
+    use starlight_compiler::mir::analysis::dependence::{
+        DependenceAnalysis, DependenceDecision, DependenceReject,
+    };
+    use starlight_compiler::mir::analysis::loop_access::{AccessKind, LoopAccess};
+
+    let header = BasicBlockId::from_raw(1);
+    let base = Place::Local(LocalId::from_raw(10));
+    let left = LoopAccess {
+        kind: AccessKind::Write,
+        loop_header: header,
+        block: BasicBlockId::from_raw(2),
+        base: base.clone(),
+        memory_base: MemoryBase::Local(10),
+        offset: Some(AffineExpr::term(LocalId::from_raw(1), 4)),
+        element_size: 4,
+    };
+    let right = LoopAccess {
+        kind: AccessKind::Read,
+        loop_header: header,
+        block: BasicBlockId::from_raw(2),
+        base,
+        memory_base: MemoryBase::Local(10),
+        offset: None,
+        element_size: 4,
+    };
+
+    assert_eq!(
+        DependenceAnalysis::decision_for_pair(&left, &right),
+        DependenceDecision::Rejected(DependenceReject::UnknownOffset)
+    );
+    assert!(!DependenceAnalysis::can_reorder_pair(&left, &right));
+}
+
+#[test]
+fn dependence_analysis_allows_distinct_constant_offsets() {
+    use starlight_compiler::mir::analysis::affine::AffineExpr;
+    use starlight_compiler::mir::analysis::alias::MemoryBase;
+    use starlight_compiler::mir::analysis::dependence::{DependenceAnalysis, DependenceDecision};
+    use starlight_compiler::mir::analysis::loop_access::{AccessKind, LoopAccess};
+
+    let header = BasicBlockId::from_raw(1);
+    let base = Place::Local(LocalId::from_raw(10));
+    let left = LoopAccess {
+        kind: AccessKind::Write,
+        loop_header: header,
+        block: BasicBlockId::from_raw(2),
+        base: base.clone(),
+        memory_base: MemoryBase::Local(10),
+        offset: Some(AffineExpr::constant(0)),
+        element_size: 4,
+    };
+    let right = LoopAccess {
+        kind: AccessKind::Read,
+        loop_header: header,
+        block: BasicBlockId::from_raw(2),
+        base,
+        memory_base: MemoryBase::Local(10),
+        offset: Some(AffineExpr::constant(1)),
+        element_size: 4,
+    };
+
+    assert_eq!(
+        DependenceAnalysis::decision_for_pair(&left, &right),
+        DependenceDecision::Reorderable
+    );
+    assert!(DependenceAnalysis::can_reorder_pair(&left, &right));
+}
+
+#[test]
+fn dependence_analysis_rejects_symbolic_write_overlap() {
+    use starlight_compiler::mir::analysis::affine::AffineExpr;
+    use starlight_compiler::mir::analysis::alias::MemoryBase;
+    use starlight_compiler::mir::analysis::dependence::{
+        DependenceAnalysis, DependenceDecision, DependenceReject,
+    };
+    use starlight_compiler::mir::analysis::loop_access::{AccessKind, LoopAccess};
+
+    let header = BasicBlockId::from_raw(1);
+    let base = Place::Local(LocalId::from_raw(10));
+    let induction = LocalId::from_raw(1);
+    let left = LoopAccess {
+        kind: AccessKind::Write,
+        loop_header: header,
+        block: BasicBlockId::from_raw(2),
+        base: base.clone(),
+        memory_base: MemoryBase::Local(10),
+        offset: Some(AffineExpr::term(induction, 1)),
+        element_size: 4,
+    };
+    let right = LoopAccess {
+        kind: AccessKind::Read,
+        loop_header: header,
+        block: BasicBlockId::from_raw(2),
+        base,
+        memory_base: MemoryBase::Local(10),
+        offset: Some(AffineExpr::term(induction, 2)),
+        element_size: 4,
+    };
+
+    assert_eq!(
+        DependenceAnalysis::decision_for_pair(&left, &right),
+        DependenceDecision::Rejected(DependenceReject::SymbolicWriteOverlap)
+    );
+    assert!(!DependenceAnalysis::can_reorder_pair(&left, &right));
+}
+
+#[test]
 fn scev_lite_finds_delayed_copy_chain_induction_update() {
     let mut locals = Arena::new();
     let i = push_local(&mut locals, "i", MirType::I32, None);

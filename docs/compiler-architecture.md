@@ -155,9 +155,16 @@ MIR、SSA 和 LIR 验证：MIR 在每个 pass 后验证，SSA 在 construction �
 后验证。只想打开单层验证时，可以使用
 `--verify-mir-each`、`--verify-ssa-each` 或 `--verify-lir`。
 `MirAnalysisManager` 以 function symbol 为 key 缓存 CFG、dominator、loop、
-RangeFacts、AliasFacts、MemorySSA-lite 和 SCEV。缓存失效会
+LoopNest、LoopAccess、RangeFacts、AliasFacts、MemorySSA-lite 和 SCEV。缓存失效会
 递归考虑 analysis 依赖：保留 MemorySSA-lite 但不保留 CFG 或 AliasFacts 时，
 MemorySSA-lite 也会失效。
+
+Loop transforms that reorder iterations or statements must ask dependence
+analysis before changing order. A missing affine expression, unknown base
+object, unknown call side effect, or symbolic write overlap is a legality
+rejection, not a profitability decision. Rejection counters are preferred over
+optimistic rewrites because performance work must remain contest-compliant and
+independent of benchmark names.
 `--dump-before <pass>`、`--dump-after <pass>`、`--print-pass-stats` 和
 `--time-passes` 只向 stderr 输出 pass 调试信息，不改变 `-o` 文件内容。
 需要二分优化流水线时，`STARLIGHT_MIR_MAX_PASSES=N` 让 MIR O1 pipeline
