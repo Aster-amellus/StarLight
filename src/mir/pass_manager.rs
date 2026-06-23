@@ -517,5 +517,19 @@ pub(crate) fn run_one_mir_pass(
 fn pass_matches(patterns: &[String], pass_info: PassInfo) -> bool {
     patterns
         .iter()
-        .any(|pattern| pattern == "*" || pattern == pass_info.name)
+        .any(|pattern| pattern == "*" || pass_info.matches(pattern.as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::mir::passes::framework::PassInfo;
+
+    #[test]
+    fn pass_info_matches_canonical_and_legacy_names() {
+        let info = PassInfo::new("licm").with_legacy_names(&["loop-invariant-code-motion"]);
+
+        assert!(info.matches("licm"));
+        assert!(info.matches("loop-invariant-code-motion"));
+        assert!(!info.matches("loop-reduce"));
+    }
 }

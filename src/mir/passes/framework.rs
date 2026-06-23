@@ -14,6 +14,7 @@ use crate::mir::{MirFunction, MirProgram};
 pub struct PassInfo {
     pub name: &'static str,
     pub disable_env: Option<&'static str>,
+    pub legacy_names: &'static [&'static str],
 }
 
 impl PassInfo {
@@ -21,6 +22,7 @@ impl PassInfo {
         Self {
             name,
             disable_env: None,
+            legacy_names: &[],
         }
     }
 
@@ -28,7 +30,17 @@ impl PassInfo {
         Self {
             name,
             disable_env: Some(env),
+            legacy_names: &[],
         }
+    }
+
+    pub const fn with_legacy_names(mut self, legacy_names: &'static [&'static str]) -> Self {
+        self.legacy_names = legacy_names;
+        self
+    }
+
+    pub fn matches(self, pattern: &str) -> bool {
+        self.name == pattern || self.legacy_names.contains(&pattern)
     }
 }
 
