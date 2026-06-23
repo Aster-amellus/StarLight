@@ -391,6 +391,26 @@ fn stable_pipeline_uses_loop_group() {
 }
 
 #[test]
+fn o1_pipeline_keeps_loop_optimizer_between_memory_and_late_cleanup() {
+    let stable = pass_names(o1_pipeline());
+    let dead_store_pos = stable
+        .iter()
+        .position(|name| *name == "dead-store-elimination")
+        .expect("missing memory cleanup DSE");
+    let loop_optimizer_pos = stable
+        .iter()
+        .position(|name| *name == "loop-optimizer")
+        .expect("missing loop optimizer phase");
+    let const_return_pos = stable
+        .iter()
+        .position(|name| *name == "constant-return-inlining")
+        .expect("missing late cleanup const-return inlining");
+
+    assert!(dead_store_pos < loop_optimizer_pos);
+    assert!(loop_optimizer_pos < const_return_pos);
+}
+
+#[test]
 fn loop_group_records_round_and_child_stats() {
     let mut program = checked_mir(
         r#"

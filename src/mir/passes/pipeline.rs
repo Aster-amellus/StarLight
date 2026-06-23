@@ -6,6 +6,17 @@ use crate::mir::passes::{
 };
 
 pub fn o1_pipeline() -> Vec<Box<dyn MirPass>> {
+    let mut passes = Vec::new();
+    passes.extend(canonicalization_prelude());
+    passes.extend(ipo_cleanup());
+    passes.extend(scalar_cleanup());
+    passes.extend(memory_cleanup());
+    passes.extend(loop_pipeline());
+    passes.extend(late_cleanup());
+    passes
+}
+
+fn canonicalization_prelude() -> Vec<Box<dyn MirPass>> {
     vec![
         Box::new(cfg::SimplifyCfg),
         Box::new(defer_zero_init::DeferZeroInit),
@@ -13,11 +24,21 @@ pub fn o1_pipeline() -> Vec<Box<dyn MirPass>> {
         Box::new(zero_init_loop::LargeZeroInitLoop),
         Box::new(const_fold::ConstFold),
         Box::new(loop_overwrite::LoopOverwriteElim),
+    ]
+}
+
+fn ipo_cleanup() -> Vec<Box<dyn MirPass>> {
+    vec![
         Box::new(inline_small::InlineSmall),
         Box::new(tail_recursion::TailRecursionElim),
         Box::new(inline_small::InlineSelfRecursiveOnce),
         Box::new(inline_small::InlineSmall),
         Box::new(function_dce::FunctionDce),
+    ]
+}
+
+fn scalar_cleanup() -> Vec<Box<dyn MirPass>> {
+    vec![
         Box::new(cfg::SimplifyCfg),
         Box::new(scalar_canonicalization::ScalarCanonicalization),
         Box::new(copy_prop::CopyProp),
@@ -25,10 +46,26 @@ pub fn o1_pipeline() -> Vec<Box<dyn MirPass>> {
         Box::new(const_fold::ConstFold),
         Box::new(cse_local::CseLocal),
         Box::new(call_cse::PureCallCse),
+    ]
+}
+
+fn memory_cleanup() -> Vec<Box<dyn MirPass>> {
+    vec![
         Box::new(load_store::LoadStoreForward),
         Box::new(update_store::ReuseUpdateStoreAddress),
         Box::new(dead_store::DeadStoreElim),
-        Box::new(loop_group::LoopOptimizerPipeline),
+    ]
+}
+
+fn loop_pipeline() -> Vec<Box<dyn MirPass>> {
+    // The loop optimizer owns loop-simplify and loop-local cleanup internally.
+    // Keeping it as a single top-level pass preserves the current fixed-point
+    // behavior while giving the O1 pipeline a named LLVM-style phase boundary.
+    vec![Box::new(loop_group::LoopOptimizerPipeline)]
+}
+
+fn late_cleanup() -> Vec<Box<dyn MirPass>> {
+    vec![
         Box::new(cfg::SimplifyCfg),
         Box::new(inline_const_return::InlineConstReturn),
         Box::new(function_dce::FunctionDce),
