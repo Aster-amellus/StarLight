@@ -1,5 +1,6 @@
 pub mod affine;
 pub mod alias;
+pub mod loop_access;
 pub mod loop_nest;
 pub mod memory_ssa;
 pub mod range;

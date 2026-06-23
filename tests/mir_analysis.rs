@@ -155,6 +155,35 @@ fn scalar_evolution_rejects_unlowered_index_place_affine_query() {
 }
 
 #[test]
+fn loop_access_analysis_records_indexed_places() {
+    use starlight_compiler::mir::analysis::alias::MemoryBase;
+    use starlight_compiler::mir::analysis::loop_access::{AccessKind, LoopAccessAnalysis};
+
+    let (function, array, induction) = indexed_loop_function();
+    let cfg = Cfg::new(&function);
+    let doms = DominatorTree::new(&function, &cfg);
+    let loops = LoopInfo::new(&function, &cfg, &doms);
+    let scev = ScevAnalysis::new(&function);
+    let alias = AliasFacts::new(&function);
+    let header = BasicBlockId::from_raw(1);
+
+    let access = LoopAccessAnalysis::new(&function, &loops, &scev, &alias);
+    let accesses = access.accesses(header);
+
+    assert_eq!(accesses.len(), 1);
+    assert_eq!(accesses[0].kind, AccessKind::Write);
+    assert_eq!(accesses[0].element_size, 4);
+    assert_eq!(accesses[0].base, Place::Local(array));
+    assert_eq!(accesses[0].memory_base, MemoryBase::Local(array.raw()));
+    let offset = accesses[0]
+        .offset
+        .as_ref()
+        .expect("indexed store should carry an affine offset");
+    assert_eq!(offset.coeff(induction), 1);
+    assert_eq!(offset.constant_value(), 0);
+}
+
+#[test]
 fn scev_lite_finds_delayed_copy_chain_induction_update() {
     let mut locals = Arena::new();
     let i = push_local(&mut locals, "i", MirType::I32, None);
@@ -994,6 +1023,88 @@ fn nested_loop_function() -> MirFunction {
         blocks,
         entry: BasicBlockId::from_raw(0),
     }
+}
+
+fn indexed_loop_function() -> (MirFunction, LocalId, LocalId) {
+    let mut locals = Arena::new();
+    let array = push_local(
+        &mut locals,
+        "array",
+        MirType::I32,
+        Some(MirObjectType {
+            element: ScalarType::I32,
+            dims: vec![4],
+        }),
+    );
+    let i = push_local(&mut locals, "i", MirType::I32, None);
+    let cond = push_local(&mut locals, "cond", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(i),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(0))),
+        }],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(cond),
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::Lt,
+                lhs: Operand::Copy(Box::new(Place::Local(i))),
+                rhs: Operand::Const(ConstValue::I32(4)),
+                ty: ScalarType::I32,
+            },
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(cond))),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Index {
+                    base: Box::new(Place::Local(array)),
+                    index: Operand::Copy(Box::new(Place::Local(i))),
+                    stride: 1,
+                    element: ScalarType::I32,
+                },
+                rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(i)))),
+            },
+            Statement::Assign {
+                place: Place::Local(i),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs: Operand::Copy(Box::new(Place::Local(i))),
+                    rhs: Operand::Const(ConstValue::I32(1)),
+                    ty: ScalarType::I32,
+                },
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(i))))),
+    });
+
+    (
+        MirFunction {
+            symbol: SymbolId::from_raw(0),
+            sig: FunctionSig {
+                params: Vec::new(),
+                ret: HirType::I32,
+            },
+            locals,
+            blocks,
+            entry: BasicBlockId::from_raw(0),
+        },
+        array,
+        i,
+    )
 }
 
 fn only_loop_for_header(nest: &LoopNestAnalysis, header: BasicBlockId) -> usize {
