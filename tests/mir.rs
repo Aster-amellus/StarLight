@@ -366,6 +366,32 @@ fn scalar_only_changes_reuse_structural_analysis_cache() {
 }
 
 #[test]
+fn scalar_only_changes_reuse_loop_nest_cache() {
+    let program = checked_mir(
+        r#"
+        int main() {
+            int i = 0;
+            while (i < 4) {
+                i = i + 1;
+            }
+            return i;
+        }
+        "#,
+    );
+    let function = &program.functions[0];
+    let mut ctx = MirPassContext::default();
+
+    ctx.analyses.loop_nest(function);
+    ctx.analyses
+        .invalidate(&ChangeSet::scalar_values().preserved());
+    ctx.analyses.loop_nest(function);
+
+    let stats = ctx.analyses.stats();
+    assert_eq!(stats.build_count(MirAnalysisKind::LoopNest), 1);
+    assert_eq!(stats.hit_count(MirAnalysisKind::LoopNest), 1);
+}
+
+#[test]
 fn stable_pipeline_has_no_removed_research_passes() {
     let stable = pass_names(o1_pipeline());
 

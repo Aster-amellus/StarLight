@@ -1,4 +1,5 @@
 pub mod alias;
+pub mod loop_nest;
 pub mod memory_ssa;
 pub mod range;
 pub mod scev;
@@ -7,6 +8,8 @@ use std::collections::HashSet;
 
 use crate::mir::core::cfg::unique_terminator_successors;
 use crate::mir::{BasicBlockId, MirFunction};
+
+pub use loop_nest::{LoopId, LoopNestAnalysis, LoopNestNode};
 
 #[derive(Debug, Clone)]
 pub struct Cfg {

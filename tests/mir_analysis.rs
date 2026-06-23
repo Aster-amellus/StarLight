@@ -6,7 +6,7 @@ use starlight_compiler::mir::analysis::memory_ssa::{
 };
 use starlight_compiler::mir::analysis::range::{IntRangeFact, RangeFacts};
 use starlight_compiler::mir::analysis::scev::{ScevAnalysis, ScevValue};
-use starlight_compiler::mir::analysis::{Cfg, DominatorTree, LoopInfo};
+use starlight_compiler::mir::analysis::{Cfg, DominatorTree, LoopInfo, LoopNestAnalysis};
 use starlight_compiler::mir::ssa::SsaLitePlan;
 use starlight_compiler::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction,
@@ -51,6 +51,32 @@ fn loop_info_finds_natural_backedge_loop() {
     };
 
     assert_eq!(natural_loop.blocks, vec![header, latch]);
+}
+
+#[test]
+fn loop_nest_analysis_builds_parent_child_depth_for_nested_loops() {
+    let function = nested_loop_function();
+    let cfg = Cfg::new(&function);
+    let doms = DominatorTree::new(&function, &cfg);
+    let loops = LoopInfo::new(&function, &cfg, &doms);
+    let nest = LoopNestAnalysis::new(&loops);
+
+    let outer_header = BasicBlockId::from_raw(1);
+    let inner_header = BasicBlockId::from_raw(2);
+    let outer = only_loop_for_header(&nest, outer_header);
+    let inner = only_loop_for_header(&nest, inner_header);
+
+    assert_eq!(nest.parent(outer), None);
+    assert_eq!(nest.parent(inner), Some(outer));
+    assert_eq!(nest.children(outer), &[inner]);
+    assert_eq!(nest.depth(outer), Some(1));
+    assert_eq!(nest.depth(inner), Some(2));
+    assert!(!nest.is_innermost(outer));
+    assert!(nest.is_innermost(inner));
+    assert_eq!(
+        nest.innermost_loop_for_block(BasicBlockId::from_raw(3)),
+        Some(inner)
+    );
 }
 
 #[test]
@@ -817,6 +843,111 @@ fn counted_loop_function() -> (MirFunction, LocalId) {
         },
         i,
     )
+}
+
+fn nested_loop_function() -> MirFunction {
+    let mut locals = Arena::new();
+    let i = push_local(&mut locals, "i", MirType::I32, None);
+    let j = push_local(&mut locals, "j", MirType::I32, None);
+    let outer_cond = push_local(&mut locals, "outer_cond", MirType::I32, None);
+    let inner_cond = push_local(&mut locals, "inner_cond", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(i),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(0))),
+        }],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(j),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(0))),
+            },
+            Statement::Assign {
+                place: Place::Local(outer_cond),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Lt,
+                    lhs: Operand::Copy(Box::new(Place::Local(i))),
+                    rhs: Operand::Const(ConstValue::I32(4)),
+                    ty: ScalarType::I32,
+                },
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(outer_cond))),
+            false_target: BasicBlockId::from_raw(4),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(inner_cond),
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::Lt,
+                lhs: Operand::Copy(Box::new(Place::Local(j))),
+                rhs: Operand::Const(ConstValue::I32(3)),
+                ty: ScalarType::I32,
+            },
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(inner_cond))),
+            false_target: BasicBlockId::from_raw(5),
+            true_target: BasicBlockId::from_raw(3),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(j),
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::Add,
+                lhs: Operand::Copy(Box::new(Place::Local(j))),
+                rhs: Operand::Const(ConstValue::I32(1)),
+                ty: ScalarType::I32,
+            },
+        }],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(i))))),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(i),
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::Add,
+                lhs: Operand::Copy(Box::new(Place::Local(i))),
+                rhs: Operand::Const(ConstValue::I32(1)),
+                ty: ScalarType::I32,
+            },
+        }],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+
+    MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::I32,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    }
+}
+
+fn only_loop_for_header(nest: &LoopNestAnalysis, header: BasicBlockId) -> usize {
+    let loops = nest.loops_for_header(header);
+    assert_eq!(
+        loops.len(),
+        1,
+        "expected one loop for header bb{}",
+        header.raw()
+    );
+    loops[0]
 }
 
 fn push_local(

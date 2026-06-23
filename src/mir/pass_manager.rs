@@ -7,7 +7,7 @@ use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::analysis::memory_ssa::MemorySsaLite;
 use crate::mir::analysis::range::RangeFacts;
 use crate::mir::analysis::scev::ScevAnalysis;
-use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo};
+use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, LoopNestAnalysis};
 use crate::mir::dump_mir;
 use crate::mir::passes::MirPass;
 use crate::mir::passes::framework::{AnalysisSnapshot, AnalysisUsage, PassInfo};
@@ -19,6 +19,7 @@ pub enum MirAnalysisKind {
     Cfg,
     DominatorTree,
     LoopInfo,
+    LoopNest,
     AliasFacts,
     RangeFacts,
     Scev,
@@ -31,6 +32,7 @@ impl MirAnalysisKind {
             Self::Cfg => "cfg",
             Self::DominatorTree => "dom",
             Self::LoopInfo => "loop-info",
+            Self::LoopNest => "loop-nest",
             Self::AliasFacts => "alias",
             Self::RangeFacts => "range",
             Self::Scev => "scev",
@@ -71,6 +73,7 @@ pub struct MirAnalysisManager {
     cfg: BTreeMap<u32, CachedAnalysis<Cfg>>,
     dominators: BTreeMap<u32, CachedAnalysis<DominatorTree>>,
     loops: BTreeMap<u32, CachedAnalysis<LoopInfo>>,
+    loop_nests: BTreeMap<u32, CachedAnalysis<LoopNestAnalysis>>,
     alias_facts: BTreeMap<u32, CachedAnalysis<AliasFacts>>,
     range_facts: BTreeMap<u32, CachedAnalysis<RangeFacts>>,
     scev: BTreeMap<u32, CachedAnalysis<ScevAnalysis>>,
@@ -194,6 +197,21 @@ impl MirAnalysisManager {
         })
     }
 
+    pub fn loop_nest(&mut self, function: &MirFunction) -> &LoopNestAnalysis {
+        const KIND: MirAnalysisKind = MirAnalysisKind::LoopNest;
+        let key = function_key(function.symbol);
+        let epoch = self.epoch(KIND);
+        let loops = self.loop_info(function).clone();
+        cached_analysis(
+            &mut self.loop_nests,
+            &mut self.stats,
+            key,
+            KIND,
+            epoch,
+            || LoopNestAnalysis::new(&loops),
+        )
+    }
+
     pub fn alias_facts(&mut self, function: &MirFunction) -> &AliasFacts {
         const KIND: MirAnalysisKind = MirAnalysisKind::AliasFacts;
         let key = function_key(function.symbol);
@@ -284,10 +302,11 @@ fn cached_analysis<'a, T>(
         .value
 }
 
-const ALL_ANALYSES: [MirAnalysisKind; 7] = [
+const ALL_ANALYSES: [MirAnalysisKind; 8] = [
     MirAnalysisKind::Cfg,
     MirAnalysisKind::DominatorTree,
     MirAnalysisKind::LoopInfo,
+    MirAnalysisKind::LoopNest,
     MirAnalysisKind::AliasFacts,
     MirAnalysisKind::RangeFacts,
     MirAnalysisKind::Scev,
@@ -306,6 +325,7 @@ fn analysis_dependencies(kind: MirAnalysisKind) -> &'static [MirAnalysisKind] {
     match kind {
         MirAnalysisKind::DominatorTree => &[MirAnalysisKind::Cfg],
         MirAnalysisKind::LoopInfo => &[MirAnalysisKind::Cfg, MirAnalysisKind::DominatorTree],
+        MirAnalysisKind::LoopNest => &[MirAnalysisKind::LoopInfo],
         MirAnalysisKind::RangeFacts => &[MirAnalysisKind::Cfg],
         MirAnalysisKind::Scev => &[
             MirAnalysisKind::Cfg,
@@ -430,6 +450,9 @@ impl MirPassContext {
             loops: usage
                 .loops
                 .then(|| self.analyses.loop_info(function).clone()),
+            loop_nest: usage
+                .loop_nest
+                .then(|| self.analyses.loop_nest(function).clone()),
             alias: usage
                 .alias
                 .then(|| self.analyses.alias_facts(function).clone()),

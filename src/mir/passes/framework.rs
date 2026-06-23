@@ -5,7 +5,7 @@ use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::analysis::memory_ssa::MemorySsaLite;
 use crate::mir::analysis::range::RangeFacts;
 use crate::mir::analysis::scev::ScevAnalysis;
-use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo};
+use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, LoopNestAnalysis};
 use crate::mir::pass_manager::{AnalysisSet, MirAnalysisKind, MirPassContext, PreservedAnalyses};
 use crate::mir::passes::counters::PassCounters;
 use crate::mir::{MirFunction, MirProgram};
@@ -154,6 +154,7 @@ impl ChangeSet {
                 MirAnalysisKind::Cfg,
                 MirAnalysisKind::DominatorTree,
                 MirAnalysisKind::LoopInfo,
+                MirAnalysisKind::LoopNest,
                 MirAnalysisKind::AliasFacts,
             ]));
         }
@@ -175,6 +176,7 @@ pub struct AnalysisUsage {
     pub cfg: bool,
     pub dom: bool,
     pub loops: bool,
+    pub loop_nest: bool,
     pub alias: bool,
     pub range: bool,
     pub scev: bool,
@@ -187,6 +189,7 @@ impl AnalysisUsage {
             cfg: false,
             dom: false,
             loops: false,
+            loop_nest: false,
             alias: false,
             range: false,
             scev: false,
@@ -199,6 +202,16 @@ impl AnalysisUsage {
             cfg: true,
             dom: true,
             loops: true,
+            ..Self::none()
+        }
+    }
+
+    pub const fn loop_nest() -> Self {
+        Self {
+            cfg: true,
+            dom: true,
+            loops: true,
+            loop_nest: true,
             ..Self::none()
         }
     }
@@ -228,6 +241,7 @@ pub struct AnalysisSnapshot {
     pub cfg: Option<Cfg>,
     pub dom: Option<DominatorTree>,
     pub loops: Option<LoopInfo>,
+    pub loop_nest: Option<LoopNestAnalysis>,
     pub alias: Option<AliasFacts>,
     pub range: Option<RangeFacts>,
     pub scev: Option<ScevAnalysis>,
@@ -247,6 +261,12 @@ impl AnalysisSnapshot {
 
     pub fn loops(&self) -> &LoopInfo {
         self.loops.as_ref().expect("pass requested loop analysis")
+    }
+
+    pub fn loop_nest(&self) -> &LoopNestAnalysis {
+        self.loop_nest
+            .as_ref()
+            .expect("pass requested loop nest analysis")
     }
 
     pub fn alias(&self) -> &AliasFacts {
