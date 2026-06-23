@@ -28,7 +28,7 @@ pub fn o1_pipeline() -> Vec<Box<dyn MirPass>> {
         Box::new(load_store::LoadStoreForward),
         Box::new(update_store::ReuseUpdateStoreAddress),
         Box::new(dead_store::DeadStoreElim),
-        Box::new(loop_group::LoopOptGroup),
+        Box::new(loop_group::LoopOptimizerPipeline),
         Box::new(cfg::SimplifyCfg),
         Box::new(inline_const_return::InlineConstReturn),
         Box::new(function_dce::FunctionDce),

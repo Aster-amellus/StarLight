@@ -12,8 +12,12 @@ use crate::mir::{MirFunction, MirProgram};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PassInfo {
+    /// Canonical public pass ID used for stats, timing, and new dump filters.
+    /// Keep this as a compiler concept name, not an implementation-status name.
     pub name: &'static str,
     pub disable_env: Option<&'static str>,
+    /// Backward-compatible debug filter names. These allow old scripts to keep
+    /// working while new diagnostics converge on LLVM-style pass IDs.
     pub legacy_names: &'static [&'static str],
 }
 

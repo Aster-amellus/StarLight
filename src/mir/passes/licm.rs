@@ -19,7 +19,7 @@ use crate::mir::{
     Statement, Terminator,
 };
 
-pub struct LicmLite;
+pub struct LoopInvariantCodeMotion;
 
 struct HoistContext<'a> {
     def_counts: &'a HashMap<LocalId, usize>,
@@ -34,9 +34,10 @@ struct HoistContext<'a> {
     has_unknown_write: bool,
 }
 
-impl MirPass for LicmLite {
+impl MirPass for LoopInvariantCodeMotion {
     fn info(&self) -> PassInfo {
-        PassInfo::disabled_by("loop-invariant-code-motion", "STARLIGHT_DISABLE_LICM_LITE")
+        PassInfo::disabled_by("licm", "STARLIGHT_DISABLE_LICM")
+            .with_legacy_names(&["loop-invariant-code-motion"])
     }
 
     fn run_with_context(

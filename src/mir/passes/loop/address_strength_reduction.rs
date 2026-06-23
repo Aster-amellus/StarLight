@@ -24,16 +24,14 @@ use crate::mir::passes::framework::{
 };
 use crate::mir::{MirFunction, MirProgram};
 
-pub struct LoopAddressStrengthReduce;
+pub struct LoopStrengthReduce;
 
 const MAX_LOOP_ADDRESS_BLOCKS: usize = 8;
 
-impl MirPass for LoopAddressStrengthReduce {
+impl MirPass for LoopStrengthReduce {
     fn info(&self) -> PassInfo {
-        PassInfo::disabled_by(
-            "address-strength-reduction",
-            "STARLIGHT_DISABLE_LOOP_ADDRESS_STRENGTH_REDUCE",
-        )
+        PassInfo::disabled_by("loop-reduce", "STARLIGHT_DISABLE_LOOP_REDUCE")
+            .with_legacy_names(&["address-strength-reduction"])
     }
 
     fn run_with_context(

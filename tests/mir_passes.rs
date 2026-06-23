@@ -24,16 +24,16 @@ use starlight_compiler::mir::passes::function_dce::FunctionDce;
 use starlight_compiler::mir::passes::if_to_switch::IfToSwitch;
 use starlight_compiler::mir::passes::inline_const_return::InlineConstReturn;
 use starlight_compiler::mir::passes::inline_small::{InlineSelfRecursiveOnce, InlineSmall};
-use starlight_compiler::mir::passes::licm::LicmLite;
+use starlight_compiler::mir::passes::licm::LoopInvariantCodeMotion;
 use starlight_compiler::mir::passes::load_materialize::MaterializeRepeatedLoads;
 use starlight_compiler::mir::passes::load_store::LoadStoreForward;
-use starlight_compiler::mir::passes::loop_address::LoopAddressStrengthReduce;
+use starlight_compiler::mir::passes::loop_address::LoopStrengthReduce;
 use starlight_compiler::mir::passes::loop_global::LoopGlobalValueHoist;
 use starlight_compiler::mir::passes::loop_overwrite::LoopOverwriteElim;
 use starlight_compiler::mir::passes::loop_simplify::LoopSimplify;
 use starlight_compiler::mir::passes::loop_tail_exit::LoopTailExit;
 use starlight_compiler::mir::passes::scalar_canonicalization::ScalarCanonicalization;
-use starlight_compiler::mir::passes::scalar_strength::LoopScalarStrengthReduce;
+use starlight_compiler::mir::passes::scalar_strength::IndVarSimplify;
 use starlight_compiler::mir::passes::store_back::RedundantStoreBackElim;
 use starlight_compiler::mir::passes::tail_recursion::TailRecursionElim;
 use starlight_compiler::mir::passes::update_store::ReuseUpdateStoreAddress;
@@ -43,6 +43,30 @@ use starlight_compiler::mir::{
     MirObjectType, MirPass, MirProgram, MirType, Operand, Place, Rvalue, Statement, Terminator,
     run_o1_passes,
 };
+
+#[test]
+fn loop_optimizer_uses_llvm_style_pass_names() {
+    use starlight_compiler::mir::passes::licm::LoopInvariantCodeMotion;
+    use starlight_compiler::mir::passes::loop_address::LoopStrengthReduce;
+    use starlight_compiler::mir::passes::loop_group::LoopOptimizerPipeline;
+    use starlight_compiler::mir::passes::scalar_strength::IndVarSimplify;
+
+    assert_eq!(LoopOptimizerPipeline.info().name, "loop-optimizer");
+    assert_eq!(LoopInvariantCodeMotion.info().name, "licm");
+    assert!(
+        LoopInvariantCodeMotion
+            .info()
+            .matches("loop-invariant-code-motion")
+    );
+    assert_eq!(LoopStrengthReduce.info().name, "loop-reduce");
+    assert!(
+        LoopStrengthReduce
+            .info()
+            .matches("address-strength-reduction")
+    );
+    assert_eq!(IndVarSimplify.info().name, "indvars");
+    assert!(IndVarSimplify.info().matches("scalar-strength-reduction"));
+}
 
 #[test]
 fn simplify_cfg_folds_const_branch_and_removes_dead_blocks() {
@@ -573,7 +597,7 @@ fn loop_address_strength_reduces_repeated_zero_offset_index() {
     });
     let mut program = program_with_main(locals, blocks);
 
-    let mut pass = LoopAddressStrengthReduce;
+    let mut pass = LoopStrengthReduce;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -656,7 +680,7 @@ fn loop_address_strength_keeps_single_candidate_for_low_pressure_loop() {
     });
     let mut program = program_with_main(locals, blocks);
 
-    let mut pass = LoopAddressStrengthReduce;
+    let mut pass = LoopStrengthReduce;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -739,7 +763,7 @@ fn loop_address_strength_rejects_use_after_induction_update() {
     });
     let mut program = program_with_main(locals, blocks);
 
-    let mut pass = LoopAddressStrengthReduce;
+    let mut pass = LoopStrengthReduce;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -845,7 +869,7 @@ fn loop_address_strength_skips_single_use_candidates_under_pressure() {
     });
     let mut program = program_with_main(locals, blocks);
 
-    let mut pass = LoopAddressStrengthReduce;
+    let mut pass = LoopStrengthReduce;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -924,7 +948,7 @@ fn loop_address_strength_reduces_conditional_latch_backedge() {
     });
     let mut program = program_with_main(locals, blocks);
 
-    let mut pass = LoopAddressStrengthReduce;
+    let mut pass = LoopStrengthReduce;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -1026,7 +1050,7 @@ fn loop_address_strength_reduces_affine_neighbor_indices() {
     });
     let mut program = program_with_main(locals, blocks);
 
-    let mut pass = LoopAddressStrengthReduce;
+    let mut pass = LoopStrengthReduce;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -1201,7 +1225,7 @@ fn loop_address_strength_reuses_cursor_for_constant_prefix_neighbors() {
         i32_array_global(SymbolId::from_raw(3), 4096),
     ];
 
-    let mut pass = LoopAddressStrengthReduce;
+    let mut pass = LoopStrengthReduce;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -1329,7 +1353,7 @@ fn loop_address_strength_reduces_branchy_inner_loop() {
     });
     let mut program = program_with_main(locals, blocks);
 
-    let mut pass = LoopAddressStrengthReduce;
+    let mut pass = LoopStrengthReduce;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -1462,17 +1486,15 @@ fn loop_address_strength_reduces_triangular_runtime_stride_store() {
     });
     let mut program = program_with_main(locals, blocks);
 
-    let mut pass = LoopAddressStrengthReduce;
+    let mut pass = LoopStrengthReduce;
     let mut ctx = MirPassContext::new(MirPassDebugOptions::default());
     if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
         panic!("{err}");
     }
 
     assert_eq!(
-        ctx.stats.counter(
-            "address-strength-reduction",
-            "runtime_stride_candidates_applied"
-        ),
+        ctx.stats
+            .counter("loop-reduce", "runtime_stride_candidates_applied"),
         1
     );
     let function = &program.functions[0];
@@ -1575,7 +1597,7 @@ fn loop_address_strength_reduces_delayed_induction_copy_chain() {
     });
     let mut program = program_with_main(locals, blocks);
 
-    let mut pass = LoopAddressStrengthReduce;
+    let mut pass = LoopStrengthReduce;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -1674,7 +1696,7 @@ fn loop_address_strength_reduces_scaled_induction_indices() {
     });
     let mut program = program_with_main(locals, blocks);
 
-    let mut pass = LoopAddressStrengthReduce;
+    let mut pass = LoopStrengthReduce;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -1830,7 +1852,7 @@ fn loop_address_strength_allows_nested_loop_exit_through_preheader() {
     });
     let mut program = program_with_main(locals, blocks);
 
-    let mut pass = LoopAddressStrengthReduce;
+    let mut pass = LoopStrengthReduce;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -1976,7 +1998,7 @@ fn loop_address_strength_skips_single_use_nested_reentry() {
     });
     let mut program = program_with_main(locals, blocks);
 
-    let mut pass = LoopAddressStrengthReduce;
+    let mut pass = LoopStrengthReduce;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -2090,7 +2112,7 @@ fn loop_address_strength_reduces_cowalking_single_use_nested_reentry() {
         i32_array_global(SymbolId::from_raw(3), 4096),
     ];
 
-    let mut pass = LoopAddressStrengthReduce;
+    let mut pass = LoopStrengthReduce;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -2198,7 +2220,7 @@ fn loop_address_strength_reduces_single_use_strided_nested_reentry() {
     let mut program = program_with_main(locals, blocks);
     program.globals = vec![i32_array_global(SymbolId::from_raw(1), 4096)];
 
-    let mut pass = LoopAddressStrengthReduce;
+    let mut pass = LoopStrengthReduce;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -2328,7 +2350,7 @@ fn loop_address_strength_skips_single_use_strided_deref_nested_reentry() {
     let mut program = program_with_main(locals, blocks);
     program.globals = vec![i32_array_global(SymbolId::from_raw(1), 4096)];
 
-    let mut pass = LoopAddressStrengthReduce;
+    let mut pass = LoopStrengthReduce;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -2431,7 +2453,7 @@ fn loop_address_strength_reduces_single_use_deref_fill_store_nested_reentry() {
     let mut program = program_with_main(locals, blocks);
     program.globals = vec![i32_array_global(SymbolId::from_raw(1), 4096)];
 
-    let mut pass = LoopAddressStrengthReduce;
+    let mut pass = LoopStrengthReduce;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -2536,7 +2558,7 @@ fn loop_address_strength_rejects_call_crossing_pointer_recurrence() {
     });
     let mut program = program_with_main(locals, blocks);
 
-    let mut pass = LoopAddressStrengthReduce;
+    let mut pass = LoopStrengthReduce;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -2611,7 +2633,7 @@ fn loop_address_strength_reduces_invariant_prefixed_index() {
     });
     let mut program = program_with_main(locals, blocks);
 
-    let mut pass = LoopAddressStrengthReduce;
+    let mut pass = LoopStrengthReduce;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -2781,7 +2803,7 @@ fn loop_address_strength_rejects_loop_defined_deref_base() {
     });
     let mut program = program_with_main(locals, blocks);
 
-    let mut pass = LoopAddressStrengthReduce;
+    let mut pass = LoopStrengthReduce;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -2857,7 +2879,7 @@ fn loop_scalar_strength_reduces_induction_multiply() {
     });
     let mut program = program_with_main(locals, blocks);
 
-    let mut pass = LoopScalarStrengthReduce;
+    let mut pass = IndVarSimplify;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -5012,7 +5034,7 @@ fn licm_keeps_tail_recursion_backedge_param_update_in_loop() {
         panic!("{err}");
     }
 
-    let mut licm = LicmLite;
+    let mut licm = LoopInvariantCodeMotion;
     if let Err(err) = licm.run(&mut program) {
         panic!("{err}");
     }
@@ -6590,7 +6612,7 @@ fn large_zero_init_loop_lowers_large_zero_mem_to_counted_store_loop() {
 }
 
 #[test]
-fn licm_lite_hoists_loop_invariant_temp_to_preheader() {
+fn licm_hoists_loop_invariant_temp_to_preheader() {
     let mut locals = Arena::new();
     let n = push_i32_local(&mut locals, "n");
     let i = push_i32_local(&mut locals, "i");
@@ -6634,7 +6656,7 @@ fn licm_lite_hoists_loop_invariant_temp_to_preheader() {
     });
 
     let mut program = program_with_main(locals, blocks);
-    let mut pass = LicmLite;
+    let mut pass = LoopInvariantCodeMotion;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -6652,7 +6674,7 @@ fn licm_lite_hoists_loop_invariant_temp_to_preheader() {
 }
 
 #[test]
-fn licm_lite_hoists_live_out_invariant_from_loop_header() {
+fn licm_hoists_live_out_invariant_from_loop_header() {
     let mut locals = Arena::new();
     let n = push_i32_local(&mut locals, "n");
     let i = push_i32_local(&mut locals, "i");
@@ -6695,7 +6717,7 @@ fn licm_lite_hoists_live_out_invariant_from_loop_header() {
     });
 
     let mut program = program_with_main(locals, blocks);
-    let mut pass = LicmLite;
+    let mut pass = LoopInvariantCodeMotion;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -6712,7 +6734,7 @@ fn licm_lite_hoists_live_out_invariant_from_loop_header() {
 }
 
 #[test]
-fn licm_lite_keeps_live_out_invariant_when_body_may_not_execute() {
+fn licm_keeps_live_out_invariant_when_body_may_not_execute() {
     let mut locals = Arena::new();
     let n = push_i32_local(&mut locals, "n");
     let i = push_i32_local(&mut locals, "i");
@@ -6756,7 +6778,7 @@ fn licm_lite_keeps_live_out_invariant_when_body_may_not_execute() {
     });
 
     let mut program = program_with_main(locals, blocks);
-    let mut pass = LicmLite;
+    let mut pass = LoopInvariantCodeMotion;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -6773,7 +6795,7 @@ fn licm_lite_keeps_live_out_invariant_when_body_may_not_execute() {
 }
 
 #[test]
-fn licm_lite_hoists_invariant_load_from_read_only_header() {
+fn licm_hoists_invariant_load_from_read_only_header() {
     let mut locals = Arena::new();
     let i = push_i32_local(&mut locals, "i");
     let cond = push_i32_local(&mut locals, "cond");
@@ -6816,7 +6838,7 @@ fn licm_lite_hoists_invariant_load_from_read_only_header() {
     });
 
     let mut program = program_with_main(locals, blocks);
-    let mut pass = LicmLite;
+    let mut pass = LoopInvariantCodeMotion;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -6833,7 +6855,7 @@ fn licm_lite_hoists_invariant_load_from_read_only_header() {
 }
 
 #[test]
-fn licm_lite_keeps_load_inside_loop_with_memory_write() {
+fn licm_keeps_load_inside_loop_with_memory_write() {
     let mut locals = Arena::new();
     let i = push_i32_local(&mut locals, "i");
     let cond = push_i32_local(&mut locals, "cond");
@@ -6880,7 +6902,7 @@ fn licm_lite_keeps_load_inside_loop_with_memory_write() {
     });
 
     let mut program = program_with_main(locals, blocks);
-    let mut pass = LicmLite;
+    let mut pass = LoopInvariantCodeMotion;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -6897,7 +6919,7 @@ fn licm_lite_keeps_load_inside_loop_with_memory_write() {
 }
 
 #[test]
-fn licm_lite_hoists_loop_invariant_logical_and_or() {
+fn licm_hoists_loop_invariant_logical_and_or() {
     let mut locals = Arena::new();
     let n = push_i32_local(&mut locals, "n");
     let flag = push_i32_local(&mut locals, "flag");
@@ -6952,7 +6974,7 @@ fn licm_lite_hoists_loop_invariant_logical_and_or() {
     });
 
     let mut program = program_with_main(locals, blocks);
-    let mut pass = LicmLite;
+    let mut pass = LoopInvariantCodeMotion;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -6971,7 +6993,7 @@ fn licm_lite_hoists_loop_invariant_logical_and_or() {
 }
 
 #[test]
-fn licm_lite_does_not_hoist_global_reads() {
+fn licm_does_not_hoist_global_reads() {
     let mut locals = Arena::new();
     let cond = push_i32_local(&mut locals, "cond");
     let temp = push_temp_i32_local(&mut locals, "global_plus_one");
@@ -7009,7 +7031,7 @@ fn licm_lite_does_not_hoist_global_reads() {
     });
 
     let mut program = program_with_main(locals, blocks);
-    let mut pass = LicmLite;
+    let mut pass = LoopInvariantCodeMotion;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }

@@ -4,7 +4,7 @@ use starlight_compiler::mir::passes::counters::{PassCounters, RejectClass, Rejec
 use starlight_compiler::mir::passes::framework::{
     AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
-use starlight_compiler::mir::passes::loop_group::{LoopOptGroup, MAX_LOOP_OPT_ROUNDS};
+use starlight_compiler::mir::passes::loop_group::{LoopOptimizerPipeline, MAX_LOOP_OPT_ROUNDS};
 use starlight_compiler::mir::passes::pipeline::o1_pipeline;
 use starlight_compiler::mir::{
     BasicBlockId, MirPass, MirPassContext, MirPassDebugOptions, MirProgram, Terminator,
@@ -379,10 +379,13 @@ fn stable_pipeline_uses_loop_group() {
     let stable = pass_names(o1_pipeline());
 
     assert_eq!(MAX_LOOP_OPT_ROUNDS, 2);
-    assert!(stable.contains(&"loop-opt"));
+    assert!(stable.contains(&"loop-optimizer"));
     assert!(!stable.contains(&"loop-simplify"));
     assert!(!stable.contains(&"global-load-hoisting"));
     assert!(!stable.contains(&"loop-invariant-code-motion"));
+    assert!(!stable.contains(&"licm"));
+    assert!(!stable.contains(&"loop-reduce"));
+    assert!(!stable.contains(&"indvars"));
     assert!(!stable.contains(&"loop-address-strength-reduction"));
     assert!(!stable.contains(&"loop-scalar-strength-reduction"));
 }
@@ -405,7 +408,7 @@ fn loop_group_records_round_and_child_stats() {
         }
         "#,
     );
-    let mut passes: Vec<Box<dyn MirPass>> = vec![Box::new(LoopOptGroup)];
+    let mut passes: Vec<Box<dyn MirPass>> = vec![Box::new(LoopOptimizerPipeline)];
     let mut ctx = MirPassContext::new(MirPassDebugOptions {
         verify_each: true,
         ..MirPassDebugOptions::default()
@@ -415,10 +418,14 @@ fn loop_group_records_round_and_child_stats() {
         panic!("{err}");
     }
 
-    assert_eq!(ctx.stats.pass_count("loop-opt"), 1);
-    assert_eq!(ctx.stats.counter("loop-opt", "rounds"), 2);
-    assert_eq!(ctx.stats.counter("loop-opt", "round0.changed"), 1);
-    assert!(ctx.stats.counter("loop-opt", "child.loop-simplify.changed") >= 1);
+    assert_eq!(ctx.stats.pass_count("loop-optimizer"), 1);
+    assert_eq!(ctx.stats.counter("loop-optimizer", "rounds"), 2);
+    assert_eq!(ctx.stats.counter("loop-optimizer", "round0.changed"), 1);
+    assert!(
+        ctx.stats
+            .counter("loop-optimizer", "child.loop-simplify.changed")
+            >= 1
+    );
 }
 
 #[test]
@@ -443,7 +450,7 @@ fn loop_group_materializes_invariant_array_load_operands() {
         }
         "#,
     );
-    let mut passes: Vec<Box<dyn MirPass>> = vec![Box::new(LoopOptGroup)];
+    let mut passes: Vec<Box<dyn MirPass>> = vec![Box::new(LoopOptimizerPipeline)];
     let mut ctx = MirPassContext::new(MirPassDebugOptions {
         verify_each: true,
         ..MirPassDebugOptions::default()
@@ -460,7 +467,7 @@ fn loop_group_materializes_invariant_array_load_operands() {
     );
     assert!(
         ctx.stats.counter(
-            "loop-opt",
+            "loop-optimizer",
             "child.loop-invariant-load-materialization.changed"
         ) >= 1
     );

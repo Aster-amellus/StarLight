@@ -18,14 +18,12 @@ use crate::mir::{
     Operand, Place, Rvalue, Statement, Terminator,
 };
 
-pub struct LoopScalarStrengthReduce;
+pub struct IndVarSimplify;
 
-impl MirPass for LoopScalarStrengthReduce {
+impl MirPass for IndVarSimplify {
     fn info(&self) -> PassInfo {
-        PassInfo::disabled_by(
-            "scalar-strength-reduction",
-            "STARLIGHT_DISABLE_LOOP_SCALAR_STRENGTH_REDUCE",
-        )
+        PassInfo::disabled_by("indvars", "STARLIGHT_DISABLE_INDVARS")
+            .with_legacy_names(&["scalar-strength-reduction"])
     }
 
     fn run_with_context(

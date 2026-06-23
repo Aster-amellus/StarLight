@@ -9,11 +9,11 @@ use crate::mir::passes::{
 
 pub const MAX_LOOP_OPT_ROUNDS: usize = 2;
 
-pub struct LoopOptGroup;
+pub struct LoopOptimizerPipeline;
 
-impl MirPass for LoopOptGroup {
+impl MirPass for LoopOptimizerPipeline {
     fn info(&self) -> PassInfo {
-        PassInfo::new("loop-opt")
+        PassInfo::new("loop-optimizer").with_legacy_names(&["loop-opt"])
     }
 
     fn run_with_context(
@@ -56,10 +56,10 @@ fn loop_opt_children() -> Vec<Box<dyn MirPass>> {
         Box::new(loop_simplify::LoopSimplify),
         Box::new(loop_invariant_load::LoopInvariantLoadMaterialize),
         Box::new(loop_global::LoopGlobalValueHoist),
-        Box::new(licm::LicmLite),
+        Box::new(licm::LoopInvariantCodeMotion),
         Box::new(loop_tail_exit::LoopTailExit),
-        Box::new(loop_address::LoopAddressStrengthReduce),
-        Box::new(scalar_strength::LoopScalarStrengthReduce),
+        Box::new(loop_address::LoopStrengthReduce),
+        Box::new(scalar_strength::IndVarSimplify),
         Box::new(cfg::SimplifyCfg),
         Box::new(scalar_canonicalization::ScalarCanonicalization),
         Box::new(copy_prop::CopyProp),
