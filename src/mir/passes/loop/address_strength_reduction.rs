@@ -39,7 +39,7 @@ impl MirPass for LoopStrengthReduce {
         program: &mut MirProgram,
         ctx: &mut MirPassContext,
     ) -> Result<PreservedAnalyses, CompileError> {
-        FunctionPassDriver::new(self.info(), AnalysisUsage::scev_loops()).run(
+        FunctionPassDriver::new(self.info(), AnalysisUsage::loop_access()).run(
             program,
             ctx,
             |function, analyses, counters| {
@@ -57,9 +57,14 @@ fn optimize_function_with_analyses(
     let cfg = analyses.cfg();
     let loops = analyses.loops();
     let scev = analyses.scev();
+    let loop_access = analyses.loop_access();
     let mut changed = false;
     for natural_loop in &loops.loops {
         counters.inc("loops_seen");
+        counters.add(
+            "loop_accesses_seen",
+            loop_access.accesses(natural_loop.header).len(),
+        );
         if !is_innermost_loop(loops, natural_loop) {
             counters.inc("rejected_non_innermost");
             continue;
@@ -146,6 +151,11 @@ fn optimize_loop(
         } else {
             counters.add("candidates_applied", candidates.len());
             applied_any = true;
+            // PERF: Loop reduction replaces repeated affine address
+            // recomputation inside hot counted loops with a preheader pointer
+            // seed and latch increment. The transform is only profitable when
+            // an indexed place is used more than once, or when a runtime stride
+            // would otherwise be recomputed in the loop body.
             rewrite::apply(
                 function,
                 natural_loop,

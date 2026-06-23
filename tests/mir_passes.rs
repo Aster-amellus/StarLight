@@ -625,6 +625,47 @@ fn loop_address_strength_reduces_repeated_zero_offset_index() {
 }
 
 #[test]
+fn loop_reduce_preserves_existing_counted_index_rewrite() {
+    let mut program = match build_mir(
+        r#"
+        int a[16];
+
+        int main() {
+            int i = 0;
+            while (i < 16) {
+                a[i] = i;
+                i = i + 1;
+            }
+            return a[15];
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+
+    if let Err(err) = run_o1_passes(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = function_named(&program, "main");
+    let ptr_locals = function
+        .locals
+        .iter()
+        .filter(|(_, local)| {
+            local
+                .name
+                .as_deref()
+                .is_some_and(|name| name.contains("idx.ptr"))
+        })
+        .count();
+    assert!(
+        ptr_locals >= 1,
+        "loop-reduce should still materialize pointer recurrences in the full O1 pipeline"
+    );
+}
+
+#[test]
 fn loop_address_strength_keeps_single_candidate_for_low_pressure_loop() {
     let mut locals = Arena::new();
     let i = push_i32_local(&mut locals, "i");
