@@ -124,6 +124,37 @@ fn scev_lite_finds_i32_counted_loop_addrec() {
 }
 
 #[test]
+fn scalar_evolution_recognizes_affine_index_expression() {
+    let (function, induction) = counted_loop_function();
+    let scev = ScevAnalysis::new(&function);
+    let header = BasicBlockId::from_raw(1);
+
+    let expr = scev
+        .affine_for_operand(header, &Operand::Copy(Box::new(Place::Local(induction))))
+        .expect("expected affine expression for induction");
+
+    assert_eq!(expr.coeff(induction), 1);
+    assert_eq!(expr.constant_value(), 0);
+}
+
+#[test]
+fn scalar_evolution_rejects_unlowered_index_place_affine_query() {
+    let (function, induction) = counted_loop_function();
+    let scev = ScevAnalysis::new(&function);
+    let indexed = Place::Index {
+        base: Box::new(Place::Local(induction)),
+        index: Operand::Const(ConstValue::I32(0)),
+        stride: 1,
+        element: ScalarType::I32,
+    };
+
+    assert!(
+        scev.affine_for_place(BasicBlockId::from_raw(1), &indexed)
+            .is_none()
+    );
+}
+
+#[test]
 fn scev_lite_finds_delayed_copy_chain_induction_update() {
     let mut locals = Arena::new();
     let i = push_local(&mut locals, "i", MirType::I32, None);
