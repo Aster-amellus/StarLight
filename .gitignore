@@ -1,6 +1,7 @@
 compiler2025-main/
 Test_Cases/
 target/
+.worktrees/
 .codex
 .claude/
 .agent/
