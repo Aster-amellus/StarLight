@@ -115,6 +115,7 @@ impl MemoryState {
 
 #[derive(Debug, Clone)]
 pub struct MemorySsaLite {
+    complete: bool,
     accesses: Vec<MemoryAccess>,
     by_location: BTreeMap<MemoryLocation, Vec<MemoryAccessId>>,
     events_by_block: Vec<Vec<MemoryAccessId>>,
@@ -134,6 +135,7 @@ impl MemorySsaLite {
 
         let in_states = solve_memory_states(function, &builder.events_by_block, &builder.accesses);
         let mut this = Self {
+            complete: true,
             accesses: builder.accesses,
             by_location: builder.by_location,
             events_by_block: builder.events_by_block,
@@ -145,6 +147,7 @@ impl MemorySsaLite {
 
     fn empty(block_count: usize) -> Self {
         Self {
+            complete: false,
             accesses: Vec::new(),
             by_location: BTreeMap::new(),
             events_by_block: vec![Vec::new(); block_count],
@@ -154,6 +157,15 @@ impl MemorySsaLite {
 
     pub fn accesses(&self) -> &[MemoryAccess] {
         &self.accesses
+    }
+
+    /// Reports whether the analysis contains every memory event in the function.
+    ///
+    /// The bounded builder deliberately returns an incomplete empty result for
+    /// oversized functions. Transformations that use absence of clobbers as a
+    /// legality proof must reject that result instead of treating it as proof.
+    pub fn is_complete(&self) -> bool {
+        self.complete
     }
 
     pub fn access(&self, id: MemoryAccessId) -> Option<&MemoryAccess> {

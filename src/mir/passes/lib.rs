@@ -30,6 +30,8 @@ pub mod load_store;
 #[path = "loop/address_strength_reduction.rs"]
 pub mod loop_address;
 pub mod loop_global;
+#[path = "loop/global_scalar_promotion.rs"]
+pub mod loop_global_promotion;
 pub mod loop_group;
 #[path = "loop/invariant_load_materialization.rs"]
 pub mod loop_invariant_load;

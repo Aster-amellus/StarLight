@@ -794,6 +794,13 @@ RISC-V backend: target-specific peephole and ABI lowering
   fixed-point group 运行。group 内复用同一个 `MirPassContext`，child pass
   后立即沿用普通 pass 的 stats、MIR verifier 和 analysis invalidation；
   group 外层不再额外 invalidation；
+- `LoopScalarGlobalPromotion`：在 loop fixed point 之后每个函数最多选择一个
+  反复读写的 scalar global，把活动循环中的访问改为 loop-carried local。
+  对有短路退出的循环，它只克隆最多 6 个、16 条 statement 的纯 guard block，
+  在第一个支配所有目标访问的 read 处按需装载；只有证明退出前必经目标写的边
+  才进入原循环，clean/EOF 边保持直接退出，活动退出边按精确 edge slot 拆出
+  writeback。MemorySSA 不完整、未知 clobber、may-alias 访问、非 dedicated exit
+  或无法证明 write-before-exit 时均跳过；单 key 上限避免扩大寄存器压力；
 - `LoopSimplify`：为 natural loop 插入唯一 preheader，必要时拆开从 loop 外
   进入 header 的条件边；当前不重写 latch 或 dedicated exits；
 - `LoopGlobalValueHoist`：在 `loop-simplify` 之后、`licm` 之前运行，把
