@@ -32,6 +32,7 @@ use starlight_compiler::mir::passes::loop_global::LoopGlobalValueHoist;
 use starlight_compiler::mir::passes::loop_overwrite::LoopOverwriteElim;
 use starlight_compiler::mir::passes::loop_simplify::LoopSimplify;
 use starlight_compiler::mir::passes::loop_tail_exit::LoopTailExit;
+use starlight_compiler::mir::passes::pipeline::o1_pipeline;
 use starlight_compiler::mir::passes::scalar_canonicalization::ScalarCanonicalization;
 use starlight_compiler::mir::passes::scalar_strength::IndVarSimplify;
 use starlight_compiler::mir::passes::store_back::RedundantStoreBackElim;
@@ -66,6 +67,35 @@ fn loop_optimizer_uses_llvm_style_pass_names() {
     );
     assert_eq!(IndVarSimplify.info().name, "indvars");
     assert!(IndVarSimplify.info().matches("scalar-strength-reduction"));
+}
+
+#[test]
+fn o1_runs_pure_call_cse_before_first_small_function_inlining() {
+    let pass_names = o1_pipeline()
+        .iter()
+        .map(|pass| pass.info().name)
+        .collect::<Vec<_>>();
+    let first_call_cse = pass_names
+        .iter()
+        .position(|name| *name == "pure-call-cse")
+        .expect("O1 pipeline must contain pure-call-cse");
+    let first_inlining = pass_names
+        .iter()
+        .position(|name| *name == "small-function-inlining")
+        .expect("O1 pipeline must contain small-function-inlining");
+    let last_call_cse = pass_names
+        .iter()
+        .rposition(|name| *name == "pure-call-cse")
+        .expect("O1 pipeline must retain late pure-call-cse");
+
+    assert!(
+        first_call_cse < first_inlining,
+        "expected early pure-call-cse before inlining, got {pass_names:?}"
+    );
+    assert!(
+        last_call_cse > first_inlining,
+        "expected late pure-call-cse after inlining, got {pass_names:?}"
+    );
 }
 
 #[test]

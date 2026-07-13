@@ -29,6 +29,9 @@ fn canonicalization_prelude() -> Vec<Box<dyn MirPass>> {
 
 fn ipo_cleanup() -> Vec<Box<dyn MirPass>> {
     vec![
+        // PERF: Spend one linear MIR scan to remove identical pure calls before inlining clones
+        // their bodies. PureCallCse's purity and argument-kill checks prove reuse; late CSE stays.
+        Box::new(call_cse::PureCallCse),
         Box::new(inline_small::InlineSmall),
         Box::new(tail_recursion::TailRecursionElim),
         Box::new(inline_small::InlineSelfRecursiveOnce),
