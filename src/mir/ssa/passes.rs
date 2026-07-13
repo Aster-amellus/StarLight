@@ -1054,14 +1054,18 @@ fn eliminate_replaced_phis(
     replacements: &mut BTreeMap<u32, MirSsaOperand>,
 ) -> bool {
     let mut changed = false;
+    let phi_incomings = phi_incoming_values(function);
     for (_, block) in function.blocks.iter_mut() {
         let old_len = block.phis.len();
         block.phis.retain(|phi| {
             let Some(operand) = replaced_phi_operand(phi, replacements) else {
                 return true;
             };
+            // Phi incomings store only value IDs, so a constant replacement cannot rewrite an
+            // incoming. Keep its definition until the phi user can be eliminated.
+            let keep_definition = replacement_needs_phi_def(phi.dst, &operand, &phi_incomings);
             replacements.insert(phi.dst.raw(), operand);
-            false
+            keep_definition
         });
         changed |= block.phis.len() != old_len;
     }

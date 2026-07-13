@@ -219,6 +219,40 @@ fn optimized_ssa_sccp_ignores_unexecuted_loop_backedge_phi() {
 }
 
 #[test]
+fn optimized_ssa_sccp_preserves_phi_incoming_definition() {
+    let mut program = match build_ssa(
+        r#"
+        int main() {
+            int x;
+            if (getint()) {
+                if (getint()) {
+                    x = 0;
+                } else {
+                    x = 0;
+                }
+            } else {
+                x = getint();
+            }
+            return x;
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+
+    if let Err(err) = optimize_ssa_with_debug(
+        &mut program,
+        MirSsaPassDebugOptions {
+            verify_each: true,
+            ..MirSsaPassDebugOptions::default()
+        },
+    ) {
+        panic!("{err}");
+    }
+}
+
+#[test]
 fn optimized_ssa_keeps_block_local_place_cse() {
     let dump = ssa_optimized_without_mir_o1_dump(
         r#"
