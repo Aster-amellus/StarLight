@@ -2204,6 +2204,142 @@ fn loop_address_strength_reduces_cowalking_single_use_nested_reentry() {
 }
 
 #[test]
+fn loop_address_strength_reduces_mixed_use_cowalking_nested_reentry() {
+    // Model a matrix kernel with one read/write row stream and one read-only
+    // row stream. The first stream is independently profitable; the second is
+    // the single additional cursor admitted by the mixed co-walking rule.
+    let mut locals = Arena::new();
+    let i = push_i32_local(&mut locals, "i");
+    let j = push_i32_local(&mut locals, "j");
+    let dst_base = push_temp_pointer_local(&mut locals, "dst_base");
+    let src_base = push_temp_pointer_local(&mut locals, "src_base");
+    let outer_cmp = push_temp_i32_local(&mut locals, "outer_cmp");
+    let inner_cmp = push_temp_i32_local(&mut locals, "inner_cmp");
+    let dst_value = push_temp_i32_local(&mut locals, "dst_value");
+    let src_value = push_temp_i32_local(&mut locals, "src_value");
+    let product = push_temp_i32_local(&mut locals, "product");
+    let result = push_temp_i32_local(&mut locals, "result");
+    let next_j = push_temp_i32_local(&mut locals, "next_j");
+    let next_i = push_temp_i32_local(&mut locals, "next_i");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            assign_i32(i, 0),
+            Statement::Assign {
+                place: Place::Local(dst_base),
+                rvalue: Rvalue::AddressOf(Place::Global(SymbolId::from_raw(1))),
+            },
+            Statement::Assign {
+                place: Place::Local(src_base),
+                rvalue: Rvalue::AddressOf(Place::Global(SymbolId::from_raw(2))),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(outer_cmp),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(i), const_i32(4)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(outer_cmp),
+            false_target: BasicBlockId::from_raw(6),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(j, 0)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(inner_cmp),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(j), const_i32(9)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(inner_cmp),
+            false_target: BasicBlockId::from_raw(5),
+            true_target: BasicBlockId::from_raw(4),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(dst_value),
+                rvalue: Rvalue::Use(copy_place(indexed_pointer_row_place(dst_base, i, j))),
+            },
+            Statement::Assign {
+                place: Place::Local(src_value),
+                rvalue: Rvalue::Use(copy_place(indexed_pointer_row_place(src_base, i, j))),
+            },
+            Statement::Assign {
+                place: Place::Local(product),
+                rvalue: binary_i32(MirBinaryOp::Mul, copy_local(dst_value), const_i32(3)),
+            },
+            Statement::Assign {
+                place: Place::Local(result),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(product), copy_local(src_value)),
+            },
+            Statement::Assign {
+                place: indexed_pointer_row_place(dst_base, i, j),
+                rvalue: Rvalue::Use(copy_local(result)),
+            },
+            Statement::Assign {
+                place: Place::Local(next_j),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(j), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(j),
+                rvalue: Rvalue::Use(copy_local(next_j)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(next_i),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(i), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(i),
+                rvalue: Rvalue::Use(copy_local(next_i)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(const_i32(0))),
+    });
+    let mut program = program_with_main(locals, blocks);
+    program.globals = vec![
+        i32_array_global(SymbolId::from_raw(1), 4096),
+        i32_array_global(SymbolId::from_raw(2), 4096),
+    ];
+
+    let mut pass = LoopStrengthReduce;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    let ptrs = function
+        .locals
+        .iter()
+        .filter_map(|(id, local)| (local.name.as_deref() == Some("idx.ptr")).then_some(id))
+        .collect::<Vec<_>>();
+    assert_eq!(ptrs.len(), 2);
+    let body = test_block(function, 4);
+    assert!(ptrs.iter().all(|ptr| {
+        body.statements
+            .iter()
+            .any(|statement| statement_uses_deref(statement, *ptr))
+    }));
+}
+
+#[test]
 fn loop_address_strength_reduces_single_use_strided_nested_reentry() {
     let mut locals = Arena::new();
     let i = push_i32_local(&mut locals, "i");
@@ -8212,6 +8348,23 @@ fn indexed_global_stride_place(index: LocalId, stride: usize) -> Place {
 
 fn indexed_global_row_place(symbol: SymbolId, row: LocalId, col: LocalId) -> Place {
     indexed_global_row_stride_place(symbol, row, col, 16)
+}
+
+// Inlined array parameters lower through an invariant pointer dereference,
+// unlike direct global arrays. Keep this helper separate so loop-reduction
+// tests can cover the exact MIR shape produced by matrix helper inlining.
+fn indexed_pointer_row_place(base: LocalId, row: LocalId, col: LocalId) -> Place {
+    Place::Index {
+        base: Box::new(Place::Index {
+            base: Box::new(Place::Deref(base)),
+            index: copy_local(row),
+            stride: 16,
+            element: ScalarType::I32,
+        }),
+        index: copy_local(col),
+        stride: 1,
+        element: ScalarType::I32,
+    }
 }
 
 fn indexed_global_row_stride_place(

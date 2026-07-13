@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::combine::{analyze_physical_block_liveness, physical_reg_live_after};
 use super::{
     MachineBlockId, MachineFrameObjectId, MachineFunction, MachineInst, MachineLiveInterval,
     MachineLiveIntervals, MachineOpcode, MachineOperand, MachineReg, MachineVRegId, PseudoOpcode,
@@ -13,6 +14,144 @@ pub struct MachineSpillRewriteResult {
     pub loads_inserted: usize,
     pub stores_inserted: usize,
     pub rematerialized_inserted: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MachineSpillForwardStats {
+    pub reloads_forwarded: usize,
+    pub dead_stores_removed: usize,
+}
+
+/// Forwards a just-spilled physical value into its immediately reloaded use.
+///
+/// Forwarding is rejected unless physical-register liveness proves that the
+/// reload result dies after the following instruction. The instruction must
+/// also not mention the stored register, because extending that value could
+/// otherwise overlap a different allocated interval.
+pub fn forward_redundant_spill_reloads(function: &mut MachineFunction) -> MachineSpillForwardStats {
+    let mut stats = MachineSpillForwardStats::default();
+    let liveness = analyze_physical_block_liveness(function);
+    for (block_id, block) in function.blocks.iter_mut() {
+        let live_out = liveness.get(&block_id.raw()).map(|block| &block.live_out);
+        let mut index = 0usize;
+        while index + 2 < block.insts.len() {
+            let Some((stored, store_slot)) = parse_spill_store(&block.insts[index]) else {
+                index += 1;
+                continue;
+            };
+            let Some((reloaded, load_slot)) = parse_spill_load(&block.insts[index + 1]) else {
+                index += 1;
+                continue;
+            };
+            if store_slot != load_slot
+                || !block.insts[index + 2].implicit_uses.is_empty()
+                || !block.insts[index + 2].implicit_defs.is_empty()
+                || (stored != reloaded
+                    && inst_mentions_reg(&block.insts[index + 2], MachineReg::phys(stored)))
+                || physical_reg_live_after(&block.insts, index + 2, live_out, reloaded)
+            {
+                index += 1;
+                continue;
+            }
+            let rewritten_uses = rewrite_explicit_uses(
+                &mut block.insts[index + 2],
+                MachineReg::phys(reloaded),
+                MachineReg::phys(stored),
+            );
+            if rewritten_uses == 0 {
+                index += 1;
+                continue;
+            }
+
+            // PERF: This removes an immediately redundant frame reload. If no
+            // other instruction observes the slot, the dead spill store below
+            // is removed as well, turning a two-memory-operation roundtrip into
+            // a direct physical-register edge.
+            block.insts.remove(index + 1);
+            stats.reloads_forwarded += 1;
+            index += 1;
+        }
+    }
+
+    let observed_frame_objects = function
+        .blocks
+        .iter()
+        .flat_map(|(_, block)| &block.insts)
+        .filter(|inst| inst.opcode != MachineOpcode::Pseudo(PseudoOpcode::SpillStore))
+        .flat_map(|inst| &inst.operands)
+        .filter_map(|operand| {
+            let MachineOperand::FrameIndex(frame) = operand else {
+                return None;
+            };
+            Some(frame.raw())
+        })
+        .collect::<BTreeSet<_>>();
+    for (_, block) in function.blocks.iter_mut() {
+        block.insts.retain(|inst| {
+            let Some((_, frame)) = parse_spill_store(inst) else {
+                return true;
+            };
+            if observed_frame_objects.contains(&frame.raw()) {
+                true
+            } else {
+                stats.dead_stores_removed += 1;
+                false
+            }
+        });
+    }
+
+    stats
+}
+
+fn parse_spill_store(inst: &MachineInst) -> Option<(super::PhysReg, MachineFrameObjectId)> {
+    let [
+        MachineOperand::Reg(MachineReg::Phys(source)),
+        MachineOperand::FrameIndex(frame),
+    ] = inst.operands.as_slice()
+    else {
+        return None;
+    };
+    (inst.opcode == MachineOpcode::Pseudo(PseudoOpcode::SpillStore)).then_some((*source, *frame))
+}
+
+fn parse_spill_load(inst: &MachineInst) -> Option<(super::PhysReg, MachineFrameObjectId)> {
+    let [
+        MachineOperand::Reg(MachineReg::Phys(destination)),
+        MachineOperand::FrameIndex(frame),
+    ] = inst.operands.as_slice()
+    else {
+        return None;
+    };
+    (inst.opcode == MachineOpcode::Pseudo(PseudoOpcode::SpillLoad))
+        .then_some((*destination, *frame))
+}
+
+fn inst_mentions_reg(inst: &MachineInst, needle: MachineReg) -> bool {
+    inst.operands
+        .iter()
+        .any(|operand| matches!(operand, MachineOperand::Reg(reg) if *reg == needle))
+}
+
+fn rewrite_explicit_uses(
+    inst: &mut MachineInst,
+    source: MachineReg,
+    replacement: MachineReg,
+) -> usize {
+    let roles = operand_roles(inst);
+    let mut rewritten = 0usize;
+    for (index, role) in roles.into_iter().enumerate() {
+        if role != OperandRole::Use {
+            continue;
+        }
+        let Some(MachineOperand::Reg(reg)) = inst.operands.get_mut(index) else {
+            continue;
+        };
+        if *reg == source {
+            *reg = replacement;
+            rewritten += 1;
+        }
+    }
+    rewritten
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,7 +252,8 @@ pub fn rewrite_machine_spills(
         .iter()
         .map(|vreg| vreg.raw())
         .collect::<BTreeSet<_>>();
-    let rematerialized = collect_rematerialized_values(function, &spilled_set);
+    let summaries = collect_vreg_summaries(function);
+    let rematerialized = collect_rematerialized_values(function, &spilled_set, &summaries);
     let mut frame_slots = BTreeMap::new();
     for raw in &spilled_set {
         if rematerialized.contains_key(raw) {
@@ -166,8 +306,8 @@ pub fn rewrite_machine_spills(
 fn collect_rematerialized_values(
     function: &MachineFunction,
     spilled: &BTreeSet<u32>,
+    summaries: &BTreeMap<u32, VRegSummary>,
 ) -> BTreeMap<u32, RematerializedTemplate> {
-    let summaries = collect_vreg_summaries(function);
     spilled
         .iter()
         .filter_map(|raw| {
@@ -182,7 +322,7 @@ fn collect_rematerialized_values(
                             function,
                             summary.def_inst.as_ref()?,
                             source,
-                            &summaries,
+                            summaries,
                             spilled,
                         )
                     },

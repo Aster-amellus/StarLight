@@ -33,8 +33,8 @@ pub mod verify;
 
 pub use coalesce::{MachineCopyCoalesceStats, coalesce_machine_copies};
 pub use combine::{
-    MachineCombineStats, combine_machine_producer_copies, fold_physical_producer_copies,
-    fuse_machine_compare_branches,
+    MachineCombineStats, MachineLoopBranchStats, combine_machine_producer_copies,
+    fold_physical_producer_copies, fuse_machine_compare_branches, rotate_machine_loop_branches,
 };
 pub use dump::dump_machine_function;
 pub use emit::emit_machine_function;
@@ -57,7 +57,8 @@ pub use regalloc::{
 pub use schedule::{MachineScheduleStats, schedule_machine_function};
 pub use slot::{SlotIndex, SlotPhase};
 pub use spill::{
-    MachineLiveRangeSplitResult, MachineSpillRewriteResult, rewrite_machine_spills,
+    MachineLiveRangeSplitResult, MachineSpillForwardStats, MachineSpillRewriteResult,
+    forward_redundant_spill_reloads, rewrite_machine_spills,
     split_machine_live_ranges_around_calls,
 };
 pub use target::Rv64GcTarget;

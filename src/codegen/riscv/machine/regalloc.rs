@@ -347,7 +347,9 @@ impl<M: MachineSpillCostModel> GreedyMachineAllocator<M> {
                 });
                 continue;
             }
-            if let Some(reg) = self.choose_register(interval, &matrix, &copy_affinity) {
+            if let Some(reg) =
+                self.choose_register(interval, &matrix, &copy_affinity, &liveness.intervals)
+            {
                 if matrix.assign(item.vreg, reg).is_ok() {
                     continue;
                 }
@@ -507,6 +509,7 @@ impl<M: MachineSpillCostModel> GreedyMachineAllocator<M> {
         interval: &MachineLiveInterval,
         matrix: &MachineAllocationMatrix<'_>,
         copy_affinity: &MachineCopyAffinity,
+        intervals: &BTreeMap<u32, MachineLiveInterval>,
     ) -> Option<PhysReg> {
         let mut candidates = self
             .target
@@ -519,10 +522,19 @@ impl<M: MachineSpillCostModel> GreedyMachineAllocator<M> {
         candidates.sort_by(|(lhs_index, lhs), (rhs_index, rhs)| {
             let lhs_affinity = copy_affinity.assigned_weight(interval.vreg, *lhs, matrix);
             let rhs_affinity = copy_affinity.assigned_weight(interval.vreg, *rhs, matrix);
-            rhs_affinity.cmp(&lhs_affinity).then_with(|| {
-                self.register_rank(interval, *lhs, *lhs_index)
-                    .cmp(&self.register_rank(interval, *rhs, *rhs_index))
-            })
+            rhs_affinity
+                .cmp(&lhs_affinity)
+                .then_with(|| {
+                    let lhs_reserved = copy_affinity
+                        .reserved_for_overlapping_affinity(interval, *lhs, matrix, intervals);
+                    let rhs_reserved = copy_affinity
+                        .reserved_for_overlapping_affinity(interval, *rhs, matrix, intervals);
+                    lhs_reserved.cmp(&rhs_reserved)
+                })
+                .then_with(|| {
+                    self.register_rank(interval, *lhs, *lhs_index)
+                        .cmp(&self.register_rank(interval, *rhs, *rhs_index))
+                })
         });
         candidates.first().map(|(_, reg)| *reg)
     }
@@ -591,6 +603,7 @@ struct CopyAffinityEdge {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct MachineCopyAffinity {
     edges: BTreeMap<u32, Vec<CopyAffinityEdge>>,
+    physical_vregs: BTreeMap<&'static str, BTreeSet<u32>>,
 }
 
 impl MachineCopyAffinity {
@@ -615,7 +628,37 @@ impl MachineCopyAffinity {
                 }
             }
         }
+        affinity.propagate_physical_affinity();
         affinity
+    }
+
+    fn propagate_physical_affinity(&mut self) {
+        let physical_regs = self.physical_vregs.keys().copied().collect::<Vec<_>>();
+        for reg in physical_regs {
+            let mut component = self.physical_vregs.get(reg).cloned().unwrap_or_default();
+            let mut worklist = component.iter().copied().collect::<Vec<_>>();
+            while let Some(raw) = worklist.pop() {
+                let Some(edges) = self.edges.get(&raw) else {
+                    continue;
+                };
+                for edge in edges {
+                    let CopyAffinityTarget::VReg(other) = edge.target else {
+                        continue;
+                    };
+                    if component.insert(other.raw()) {
+                        worklist.push(other.raw());
+                    }
+                }
+            }
+
+            // PERF: Loop-carried values often sit one or more virtual copies
+            // away from their ABI live-in. Propagating the physical preference
+            // through that copy component keeps short temporaries from taking
+            // the ABI register first and avoids an entry move on each helper
+            // invocation. This only changes allocation tie-breaking; normal
+            // interference checks still decide whether sharing is legal.
+            self.physical_vregs.insert(reg, component);
+        }
     }
 
     fn assigned_weight(
@@ -661,6 +704,12 @@ impl MachineCopyAffinity {
     }
 
     fn add_edge(&mut self, vreg: MachineVRegId, target: CopyAffinityTarget) {
+        if let CopyAffinityTarget::Phys(reg) = target {
+            self.physical_vregs
+                .entry(reg.name())
+                .or_default()
+                .insert(vreg.raw());
+        }
         let edges = self.edges.entry(vreg.raw()).or_default();
         if let Some(edge) = edges.iter_mut().find(|edge| edge.target == target) {
             edge.weight = edge.weight.saturating_add(1);
@@ -668,6 +717,43 @@ impl MachineCopyAffinity {
             edges.push(CopyAffinityEdge { target, weight: 1 });
         }
     }
+
+    fn reserved_for_overlapping_affinity(
+        &self,
+        current: &MachineLiveInterval,
+        reg: PhysReg,
+        matrix: &MachineAllocationMatrix<'_>,
+        intervals: &BTreeMap<u32, MachineLiveInterval>,
+    ) -> bool {
+        let Some(affine_vregs) = self.physical_vregs.get(reg.name()) else {
+            return false;
+        };
+        if affine_vregs.contains(&current.vreg.raw()) {
+            return false;
+        }
+
+        // PERF: Do not let an unrelated interval take an ABI register just
+        // because it appears early in the RVC-friendly target order when an
+        // overlapping, not-yet-allocated value in the ABI-affine copy
+        // component must otherwise be moved away. This is a tie-break only;
+        // legality, explicit copy affinity, spill weight, and call clobbers
+        // retain higher priority.
+        affine_vregs.iter().any(|raw| {
+            let other = MachineVRegId::from_raw(*raw);
+            matrix.assigned_reg(other).is_none()
+                && intervals
+                    .get(raw)
+                    .is_some_and(|other| machine_intervals_overlap(current, other))
+        })
+    }
+}
+
+fn machine_intervals_overlap(lhs: &MachineLiveInterval, rhs: &MachineLiveInterval) -> bool {
+    lhs.segments.iter().any(|lhs_segment| {
+        rhs.segments.iter().any(|rhs_segment| {
+            lhs_segment.start <= rhs_segment.end && rhs_segment.start <= lhs_segment.end
+        })
+    })
 }
 
 fn operand_reg(operand: &MachineOperand) -> Option<MachineReg> {
@@ -741,7 +827,7 @@ impl<M: MachineSpillCostModel> GreedyMachineAllocator<M> {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct MachineBlockFrequency {
+pub(super) struct MachineBlockFrequency {
     weights: BTreeMap<u32, u32>,
 }
 
@@ -749,9 +835,15 @@ impl MachineBlockFrequency {
     fn weight(&self, slot: SlotIndex) -> u32 {
         self.weights.get(&slot.block.raw()).copied().unwrap_or(1)
     }
+
+    pub(super) fn block_weight(&self, block: MachineBlockId) -> u32 {
+        self.weights.get(&block.raw()).copied().unwrap_or(1)
+    }
 }
 
-fn estimate_machine_block_frequency(function: &MachineFunction) -> MachineBlockFrequency {
+pub(super) fn estimate_machine_block_frequency(
+    function: &MachineFunction,
+) -> MachineBlockFrequency {
     if function.blocks.len() > 2048 {
         return uniform_machine_block_frequency(function);
     }

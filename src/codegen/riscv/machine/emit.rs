@@ -8,6 +8,7 @@ use crate::error::CompileError;
 use crate::hir::symbol::SymbolTable;
 
 use super::frame::layout_machine_frame;
+use super::regalloc::{MachineBlockFrequency, estimate_machine_block_frequency};
 use super::target::{RA, S0, SP, T6, ZERO};
 use super::{
     MachineBlockId, MachineFrameLayout, MachineFunction, MachineInst, MachineOpcode,
@@ -96,6 +97,7 @@ fn layout_machine_blocks(function: &MachineFunction) -> Vec<MachineBlockId> {
     let mut out = Vec::with_capacity(function.blocks.len());
     let mut seen = vec![false; function.blocks.len()];
     let mut next = Some(function.entry);
+    let frequency = estimate_machine_block_frequency(function);
 
     while out.len() < function.blocks.len() {
         let Some(start) = next
@@ -117,7 +119,8 @@ fn layout_machine_blocks(function: &MachineFunction) -> Vec<MachineBlockId> {
             let Some(block) = function.blocks.get(current) else {
                 break;
             };
-            let Some(fallthrough) = preferred_fallthrough_successor(block, &seen) else {
+            let Some(fallthrough) = preferred_fallthrough_successor(block, &seen, &frequency)
+            else {
                 break;
             };
             current = fallthrough;
@@ -154,23 +157,36 @@ fn block_is_unseen(block: MachineBlockId, seen: &[bool]) -> bool {
 fn preferred_fallthrough_successor(
     block: &super::MachineBlock,
     seen: &[bool],
+    frequency: &MachineBlockFrequency,
 ) -> Option<MachineBlockId> {
     let jump = block
         .insts
         .last()
         .and_then(unconditional_jump_target)
         .filter(|target| block_is_unseen(*target, seen));
-    if jump.is_some() {
-        return jump;
-    }
-
-    block
+    let branch = block
         .insts
         .iter()
         .rev()
         .skip(1)
         .find_map(conditional_branch_target)
-        .filter(|target| block_is_unseen(*target, seen))
+        .filter(|target| block_is_unseen(*target, seen));
+
+    match (jump, branch) {
+        (Some(jump), Some(branch))
+            if frequency.block_weight(branch) > frequency.block_weight(jump) =>
+        {
+            // PERF: When both arms can be placed next, keep the successor in
+            // the deeper natural loop contiguous with its predecessor. The
+            // assembly cleanup inverts the condition and removes the explicit
+            // jump, so this improves the estimated hot fallthrough without
+            // adding a branch or changing CFG semantics. Equal weights retain
+            // the established false-edge order for deterministic output.
+            Some(branch)
+        }
+        (Some(jump), _) => Some(jump),
+        (None, branch) => branch,
+    }
 }
 
 fn unconditional_jump_target(inst: &MachineInst) -> Option<MachineBlockId> {
@@ -848,4 +864,58 @@ pub fn hard_s0() -> MachineOperand {
 
 pub fn hard_ra() -> MachineOperand {
     MachineOperand::reg(MachineReg::phys(RA))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::hir::symbol::SymbolId;
+
+    use super::*;
+    use crate::codegen::riscv::machine::target::A0;
+
+    #[test]
+    fn layout_prefers_the_deeper_loop_successor() {
+        let mut function = MachineFunction::new(SymbolId::from_raw(0), "layout");
+        let entry = function.entry;
+        let loop_header = function.append_block(Some("loop.header".to_string()));
+        let loop_body = function.append_block(Some("loop.body".to_string()));
+        let cold_exit = function.append_block(Some("cold.exit".to_string()));
+
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Bne),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(A0)),
+                    hard_zero(),
+                    MachineOperand::block(loop_header),
+                ],
+            ),
+        );
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Jal),
+                vec![hard_zero(), MachineOperand::block(cold_exit)],
+            ),
+        );
+        function.append_inst(
+            loop_header,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Jal),
+                vec![hard_zero(), MachineOperand::block(loop_body)],
+            ),
+        );
+        function.append_inst(
+            loop_body,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Jal),
+                vec![hard_zero(), MachineOperand::block(loop_header)],
+            ),
+        );
+
+        let layout = layout_machine_blocks(&function);
+        assert_eq!(layout.first(), Some(&entry));
+        assert_eq!(layout.get(1), Some(&loop_header));
+    }
 }

@@ -117,6 +117,28 @@ pub(super) fn collect_candidates(
         .count();
     let allow_single_use_cowalk =
         min_use_count > 1 && (2..=4).contains(&single_use_cowalk_count) && by_key.len() <= 4;
+    // The repeated-use cursor is the profitability anchor: it would be kept
+    // even without the mixed cohort, so this rule can add at most one new live
+    // pointer instead of admitting an otherwise unbounded set of recurrences.
+    let has_repeated_use_cowalk_anchor = by_key.iter().any(|(key, candidate)| {
+        // A post-update use invalidates the cursor before profitability is
+        // considered. Such a candidate cannot anchor another recurrence that
+        // would otherwise be admitted only as part of this mixed cohort.
+        !invalid_keys.contains(key) && candidate_is_repeated_use_cowalk(candidate, min_use_count)
+    });
+    let mixed_single_use_nested_cowalk_count = by_key
+        .values()
+        .filter(|candidate| candidate_is_single_use_nested_cowalk(candidate))
+        .count();
+    // PERF: A nested single-use stream such as B[k][j] currently costs four
+    // address ALU instructions per inner-loop iteration on RV64GC. When a
+    // repeated-use stride-one cursor already spans that induction, admitting
+    // exactly one nested co-walker replaces the rebuild with one pointer add
+    // while increasing loop-carried register pressure by only one value.
+    let allow_single_use_mixed_cowalk = min_use_count > 1
+        && has_repeated_use_cowalk_anchor
+        && mixed_single_use_nested_cowalk_count == 1
+        && by_key.len() <= 4;
     let mut candidates = by_key
         .into_iter()
         .filter(|(key, candidate)| {
@@ -124,17 +146,21 @@ pub(super) fn collect_candidates(
                 min_use_count > 1 && profitable_single_use_nested_candidate(candidate);
             let profitable_cowalk_single_use =
                 allow_single_use_cowalk && candidate_is_single_use_cowalk(candidate);
+            let profitable_mixed_cowalk_single_use =
+                allow_single_use_mixed_cowalk && candidate_is_single_use_nested_cowalk(candidate);
             let profitable_store_single_use =
                 min_use_count > 1 && profitable_single_use_store_candidate(candidate);
             !invalid_keys.contains(key)
                 && (candidate.use_count >= min_use_count
                     || profitable_single_use
                     || profitable_cowalk_single_use
+                    || profitable_mixed_cowalk_single_use
                     || profitable_store_single_use)
                 && (allow_single_use_candidates
                     || candidate.use_count >= 2
                     || profitable_single_use
                     || profitable_cowalk_single_use
+                    || profitable_mixed_cowalk_single_use
                     || profitable_store_single_use)
         })
         .map(|(_, candidate)| candidate)
@@ -394,9 +420,33 @@ fn profitable_single_use_nested_candidate(candidate: &Candidate) -> bool {
 }
 
 pub(super) fn candidate_is_single_use_cowalk(candidate: &Candidate) -> bool {
+    candidate.use_count == 1 && candidate_is_stride_one_nonderef(candidate)
+}
+
+fn candidate_is_repeated_use_cowalk(candidate: &Candidate, min_use_count: usize) -> bool {
+    // Candidate construction has already proved the indexed base invariant.
+    // Repeated-use candidates are retained independently, including inlined
+    // array parameters represented as Deref(pointer), so they may anchor the
+    // mixed cohort without weakening legality.
+    candidate.use_count >= min_use_count && candidate.stride == 1
+}
+
+fn candidate_is_single_use_nested_cowalk(candidate: &Candidate) -> bool {
+    // Keep the relaxation specific to nested row/column addressing. A flat
+    // A[i] access has less address work to remove and does not justify another
+    // loop-carried register under the mixed-use rule. Nested Deref bases are
+    // allowed here because candidate construction already proved them loop
+    // invariant; this is the MIR shape of inlined array parameters.
     candidate.use_count == 1
         && candidate.stride == 1
-        && !crate::mir::core::expr::place_contains_deref(&candidate.target)
+        && matches!(
+            &candidate.target,
+            Place::Index { base, .. } if matches!(base.as_ref(), Place::Index { .. })
+        )
+}
+
+fn candidate_is_stride_one_nonderef(candidate: &Candidate) -> bool {
+    candidate.stride == 1 && !crate::mir::core::expr::place_contains_deref(&candidate.target)
 }
 
 fn profitable_single_use_store_candidate(candidate: &Candidate) -> bool {

@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashSet};
 
 use super::{
-    MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg, PhysReg, PseudoOpcode,
-    RegClass, RvOpcode, opcode::OperandProfile,
+    MachineBlockId, MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg,
+    PhysReg, PseudoOpcode, RegClass, RvOpcode, opcode::OperandProfile, target::ZERO,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -10,6 +10,212 @@ pub struct MachineCombineStats {
     pub producer_copies_folded: usize,
     pub physical_producer_copies_folded: usize,
     pub compare_branches_fused: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MachineLoopBranchStats {
+    pub loops_rotated: usize,
+}
+
+/// Turns a strict two-block top-tested loop into a guarded bottom-tested loop.
+///
+/// The header is deliberately retained as the zero-trip guard. Only the steady
+/// state backedge moves to the body, so entries that execute zero iterations
+/// keep their original behavior. The narrow CFG shape is also what makes it
+/// safe to reuse the header branch operands after loop-carried copies in the
+/// body without reconstructing higher-level phi information.
+pub fn rotate_machine_loop_branches(function: &mut MachineFunction) -> MachineLoopBranchStats {
+    let predecessors = machine_block_predecessors(function);
+    let candidates = function
+        .blocks
+        .iter()
+        .filter_map(|(header, _)| loop_rotation_candidate(function, &predecessors, header))
+        .collect::<Vec<_>>();
+    let mut stats = MachineLoopBranchStats::default();
+
+    for candidate in candidates {
+        let Some(body) = function.blocks.get_mut(candidate.body) else {
+            continue;
+        };
+        if body.insts.last() != Some(&candidate.old_backedge) {
+            continue;
+        }
+
+        // PERF: The old steady state executed the header branch and a body
+        // `jal` every iteration. Testing the copied induction at the bottom
+        // leaves one conditional backedge on the BOOM hot path. The extra exit
+        // jump is cold and becomes fallthrough during final block layout.
+        body.insts.pop();
+        body.insts.push(candidate.bottom_branch);
+        body.insts.push(candidate.exit_jump);
+        stats.loops_rotated += 1;
+    }
+
+    stats
+}
+
+#[derive(Debug)]
+struct MachineLoopRotationCandidate {
+    body: MachineBlockId,
+    old_backedge: MachineInst,
+    bottom_branch: MachineInst,
+    exit_jump: MachineInst,
+}
+
+fn loop_rotation_candidate(
+    function: &MachineFunction,
+    predecessors: &[Vec<MachineBlockId>],
+    header: MachineBlockId,
+) -> Option<MachineLoopRotationCandidate> {
+    let header_block = function.blocks.get(header)?;
+    let [condition, header_jump] = header_block.insts.as_slice() else {
+        return None;
+    };
+    let (condition_opcode, lhs, rhs, condition_target) = parse_integer_branch(condition)?;
+    let jump_target = parse_zero_jump(header_jump)?;
+    if condition_target == jump_target {
+        return None;
+    }
+
+    let mut body_choice = None;
+    for (body, exit, condition_enters_body) in [
+        (jump_target, condition_target, false),
+        (condition_target, jump_target, true),
+    ] {
+        let Some(body_block) = function.blocks.get(body) else {
+            continue;
+        };
+        let Some(old_backedge) = body_block.insts.last() else {
+            continue;
+        };
+        if parse_zero_jump(old_backedge) != Some(header)
+            || block_predecessors(predecessors, body) != [header]
+        {
+            continue;
+        }
+        if body_choice.is_some() {
+            return None;
+        }
+        body_choice = Some((body, exit, condition_enters_body, old_backedge.clone()));
+    }
+    let (body, exit, condition_enters_body, old_backedge) = body_choice?;
+
+    let header_predecessors = block_predecessors(predecessors, header);
+    let outside_predecessors = header_predecessors
+        .iter()
+        .filter(|predecessor| **predecessor != body)
+        .count();
+    if !header_predecessors.contains(&body)
+        || (header == function.entry && outside_predecessors != 0)
+        || (header != function.entry && outside_predecessors != 1)
+    {
+        return None;
+    }
+
+    let bottom_opcode = if condition_enters_body {
+        condition_opcode
+    } else {
+        invert_integer_branch(condition_opcode)?
+    };
+    Some(MachineLoopRotationCandidate {
+        body,
+        old_backedge,
+        bottom_branch: MachineInst::new(
+            MachineOpcode::Rv(bottom_opcode),
+            vec![lhs, rhs, MachineOperand::block(body)],
+        ),
+        exit_jump: zero_jump(exit),
+    })
+}
+
+fn machine_block_predecessors(function: &MachineFunction) -> Vec<Vec<MachineBlockId>> {
+    let mut predecessors = vec![Vec::new(); function.blocks.len()];
+    for (block_id, block) in function.blocks.iter() {
+        for successor in function.block_successors(block) {
+            let Some(successor_predecessors) = predecessors.get_mut(successor.raw() as usize)
+            else {
+                continue;
+            };
+            if !successor_predecessors.contains(&block_id) {
+                successor_predecessors.push(block_id);
+            }
+        }
+    }
+    predecessors
+}
+
+fn block_predecessors(
+    predecessors: &[Vec<MachineBlockId>],
+    block: MachineBlockId,
+) -> &[MachineBlockId] {
+    predecessors
+        .get(block.raw() as usize)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+fn parse_integer_branch(
+    inst: &MachineInst,
+) -> Option<(RvOpcode, MachineOperand, MachineOperand, MachineBlockId)> {
+    if !inst.implicit_uses.is_empty() || !inst.implicit_defs.is_empty() {
+        return None;
+    }
+    let opcode = match inst.opcode {
+        MachineOpcode::Rv(
+            opcode @ (RvOpcode::Beq
+            | RvOpcode::Bne
+            | RvOpcode::Blt
+            | RvOpcode::Bge
+            | RvOpcode::Bltu
+            | RvOpcode::Bgeu),
+        ) => opcode,
+        _ => return None,
+    };
+    let [
+        lhs @ MachineOperand::Reg(_),
+        rhs @ MachineOperand::Reg(_),
+        MachineOperand::Block(target),
+    ] = inst.operands.as_slice()
+    else {
+        return None;
+    };
+    Some((opcode, lhs.clone(), rhs.clone(), *target))
+}
+
+fn invert_integer_branch(opcode: RvOpcode) -> Option<RvOpcode> {
+    Some(match opcode {
+        RvOpcode::Beq => RvOpcode::Bne,
+        RvOpcode::Bne => RvOpcode::Beq,
+        RvOpcode::Blt => RvOpcode::Bge,
+        RvOpcode::Bge => RvOpcode::Blt,
+        RvOpcode::Bltu => RvOpcode::Bgeu,
+        RvOpcode::Bgeu => RvOpcode::Bltu,
+        _ => return None,
+    })
+}
+
+fn parse_zero_jump(inst: &MachineInst) -> Option<MachineBlockId> {
+    if !inst.implicit_uses.is_empty() || !inst.implicit_defs.is_empty() {
+        return None;
+    }
+    let [
+        MachineOperand::Reg(MachineReg::Phys(reg)),
+        MachineOperand::Block(target),
+    ] = inst.operands.as_slice()
+    else {
+        return None;
+    };
+    (inst.opcode == MachineOpcode::Rv(RvOpcode::Jal) && *reg == ZERO).then_some(*target)
+}
+
+fn zero_jump(target: MachineBlockId) -> MachineInst {
+    MachineInst::new(
+        MachineOpcode::Rv(RvOpcode::Jal),
+        vec![
+            MachineOperand::reg(MachineReg::phys(ZERO)),
+            MachineOperand::block(target),
+        ],
+    )
 }
 
 pub fn combine_machine_producer_copies(function: &mut MachineFunction) -> MachineCombineStats {
@@ -323,7 +529,7 @@ fn inst_mentions_phys_reg(inst: &MachineInst, reg: PhysReg) -> bool {
     })
 }
 
-fn physical_reg_live_after(
+pub(super) fn physical_reg_live_after(
     insts: &[MachineInst],
     index: usize,
     live_out: Option<&HashSet<PhysReg>>,
@@ -342,15 +548,15 @@ fn physical_reg_live_after(
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct PhysicalBlockLiveness {
+pub(super) struct PhysicalBlockLiveness {
     uses: HashSet<PhysReg>,
     defs: HashSet<PhysReg>,
     live_in: HashSet<PhysReg>,
-    live_out: HashSet<PhysReg>,
+    pub(super) live_out: HashSet<PhysReg>,
     successors: Vec<super::MachineBlockId>,
 }
 
-fn analyze_physical_block_liveness(
+pub(super) fn analyze_physical_block_liveness(
     function: &MachineFunction,
 ) -> BTreeMap<u32, PhysicalBlockLiveness> {
     let mut liveness = BTreeMap::new();

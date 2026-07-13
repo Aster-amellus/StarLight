@@ -6,6 +6,7 @@ use super::{
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MachineScheduleStats {
     pub loads_hoisted: usize,
+    pub load_use_gaps_filled: usize,
 }
 
 pub fn schedule_machine_function(function: &mut MachineFunction) -> MachineScheduleStats {
@@ -27,8 +28,55 @@ pub fn schedule_machine_function(function: &mut MachineFunction) -> MachineSched
             }
             index += 1;
         }
+
+        let mut index = 0usize;
+        while index + 2 < block.insts.len() {
+            if can_fill_load_use_gap(
+                &block.insts[index],
+                &block.insts[index + 1],
+                &block.insts[index + 2],
+            ) {
+                // PERF: Pull one independent integer instruction into an
+                // immediate load-use gap. On BOOM this gives the load one more
+                // issue slot to complete without changing instruction count;
+                // the one-instruction bound limits live-range growth.
+                block.insts.swap(index + 1, index + 2);
+                stats.load_use_gaps_filled += 1;
+                index += 3;
+            } else {
+                index += 1;
+            }
+        }
     }
     stats
+}
+
+fn can_fill_load_use_gap(
+    load: &MachineInst,
+    use_inst: &MachineInst,
+    candidate: &MachineInst,
+) -> bool {
+    if !is_schedulable_load(load)
+        || !is_simple_reorderable_inst(use_inst)
+        || !is_simple_reorderable_inst(candidate)
+    {
+        return false;
+    }
+    let load_access = reg_access(load);
+    let use_access = reg_access(use_inst);
+    if disjoint(&load_access.defs, &use_access.uses) {
+        return false;
+    }
+
+    can_swap_independent(candidate, use_inst)
+}
+
+fn can_swap_independent(later: &MachineInst, earlier: &MachineInst) -> bool {
+    let later_access = reg_access(later);
+    let earlier_access = reg_access(earlier);
+    disjoint(&earlier_access.defs, &later_access.uses)
+        && disjoint(&later_access.defs, &earlier_access.uses)
+        && disjoint(&earlier_access.defs, &later_access.defs)
 }
 
 fn is_schedulable_load(inst: &MachineInst) -> bool {
@@ -47,19 +95,33 @@ fn can_swap_load_before(load: &MachineInst, previous: &MachineInst) -> bool {
 }
 
 fn is_simple_reorderable_inst(inst: &MachineInst) -> bool {
-    if inst.may_load()
-        || inst.may_store()
-        || inst.is_branch()
-        || inst.is_call()
-        || !inst.implicit_uses.is_empty()
-        || !inst.implicit_defs.is_empty()
-    {
+    if !inst.implicit_uses.is_empty() || !inst.implicit_defs.is_empty() {
         return false;
     }
-    !matches!(
+
+    // Keep this as a whitelist: CSR/system and floating-point status effects
+    // are not described by ordinary register dependencies, and AUIPC is
+    // position-dependent. A load may cross only integer operations whose
+    // complete effect is their explicit register definition.
+    matches!(
         inst.opcode,
-        MachineOpcode::Pseudo(PseudoOpcode::ParallelCopy | PseudoOpcode::Return)
-            | MachineOpcode::Rv(super::RvOpcode::Fence | super::RvOpcode::FenceI)
+        MachineOpcode::Rv(opcode)
+            if matches!(opcode.extension(), super::RvExtension::I | super::RvExtension::M)
+            && matches!(
+                opcode.profile(),
+                OperandProfile::R { .. }
+                    | OperandProfile::R4 { .. }
+                    | OperandProfile::I { .. }
+                    | OperandProfile::Unary { .. }
+            )
+    ) || matches!(
+        inst.opcode,
+        MachineOpcode::Pseudo(
+            PseudoOpcode::Copy
+                | PseudoOpcode::LoadImm
+                | PseudoOpcode::LoadAddress
+                | PseudoOpcode::FrameAddress
+        )
     )
 }
 

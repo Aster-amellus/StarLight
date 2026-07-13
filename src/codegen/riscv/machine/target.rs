@@ -77,7 +77,15 @@ pub const ALL_FLOAT_REGS: [PhysReg; 32] = [
 ];
 
 pub const INT_ALLOCATABLE_GREEDY: [PhysReg; 25] = [
-    T0, T1, T2, A0, A1, A2, A3, A4, A5, A6, A7, S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, T3,
+    // PERF: x10-x15 (`a0`-`a5`) are both caller-saved and in the RVC compact
+    // register bank. Prefer them over non-compact temporaries when copy
+    // affinity and interference are equal, allowing GNU `rv64gc` assembly to
+    // shrink eligible loads, stores, branches, and word ALU instructions.
+    // `choose_register` reserves an ABI register when an overlapping,
+    // unallocated interval belongs to its copy-affine component. That keeps
+    // argument/return and loop-carried values from gaining copies while
+    // unrelated short values still receive the encoding-friendly order.
+    A0, A1, A2, A3, A4, A5, T0, T1, T2, A6, A7, S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, T3,
     T4, T5,
 ];
 

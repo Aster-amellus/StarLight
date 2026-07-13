@@ -12,8 +12,9 @@ use self::asm::cleanup_asm_lines;
 use self::machine::{
     GreedyMachineAllocator, GreedyMachineAllocatorConfig, Rv64GcTarget,
     apply_machine_register_assignments, combine_machine_producer_copies, dump_machine_function,
-    emit_machine_function, fold_physical_producer_copies, fuse_machine_compare_branches,
-    lower_lir_function_to_machine, schedule_machine_function, verify_machine_function,
+    emit_machine_function, fold_physical_producer_copies, forward_redundant_spill_reloads,
+    fuse_machine_compare_branches, lower_lir_function_to_machine, rotate_machine_loop_branches,
+    schedule_machine_function, verify_machine_function,
 };
 
 pub fn emit_program(
@@ -43,6 +44,34 @@ pub fn emit_program(
                 function_name,
                 combine_stats.producer_copies_folded,
                 combine_stats.compare_branches_fused,
+            );
+        }
+        stage_start = Instant::now();
+        let loop_branch_stats = rotate_machine_loop_branches(&mut machine);
+        if stage_stats {
+            print_machine_stage_stats(&function_name, "loop-branch", stage_start, &machine);
+        }
+        if std::env::var_os("STARLIGHT_MACHINE_COMBINE_STATS").is_some() {
+            eprintln!(
+                "machine-loop-branch\t{}\tloops_rotated={}",
+                function_name, loop_branch_stats.loops_rotated,
+            );
+        }
+        stage_start = Instant::now();
+        // PERF: Hoist independent loads while their results are still distinct
+        // virtual registers. This lengthens the later load's interval slightly,
+        // but prevents GreedyRA from reusing the first load's physical register
+        // and making the existing post-RA scheduler miss the legal overlap.
+        let pre_ra_schedule_stats = schedule_machine_function(&mut machine);
+        if stage_stats {
+            print_machine_stage_stats(&function_name, "schedule-pre-ra", stage_start, &machine);
+        }
+        if std::env::var_os("STARLIGHT_MACHINE_SCHEDULE_STATS").is_some() {
+            eprintln!(
+                "machine-schedule-pre-ra\t{}\tloads_hoisted={}\tload_use_gaps_filled={}",
+                function_name,
+                pre_ra_schedule_stats.loads_hoisted,
+                pre_ra_schedule_stats.load_use_gaps_filled,
             );
         }
         stage_start = Instant::now();
@@ -114,6 +143,19 @@ pub fn emit_program(
             print_machine_stage_stats(&function_name, "apply-registers", stage_start, &machine);
         }
         stage_start = Instant::now();
+        let spill_forward_stats = forward_redundant_spill_reloads(&mut machine);
+        if stage_stats {
+            print_machine_stage_stats(&function_name, "spill-forward", stage_start, &machine);
+        }
+        if std::env::var_os("STARLIGHT_MACHINE_GREEDY_STATS").is_some() {
+            eprintln!(
+                "machine-spill-forward\t{}\treloads_forwarded={}\tdead_stores_removed={}",
+                function_name,
+                spill_forward_stats.reloads_forwarded,
+                spill_forward_stats.dead_stores_removed,
+            );
+        }
+        stage_start = Instant::now();
         let physical_combine_stats = fold_physical_producer_copies(&mut machine);
         if stage_stats {
             print_machine_stage_stats(&function_name, "combine-physical", stage_start, &machine);
@@ -131,8 +173,8 @@ pub fn emit_program(
         }
         if std::env::var_os("STARLIGHT_MACHINE_SCHEDULE_STATS").is_some() {
             eprintln!(
-                "machine-schedule\t{}\tloads_hoisted={}",
-                function_name, schedule_stats.loads_hoisted,
+                "machine-schedule\t{}\tloads_hoisted={}\tload_use_gaps_filled={}",
+                function_name, schedule_stats.loads_hoisted, schedule_stats.load_use_gaps_filled,
             );
         }
         stage_start = Instant::now();
