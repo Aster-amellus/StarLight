@@ -3,8 +3,8 @@ use crate::mir::MirProgram;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses, run_one_mir_pass};
 use crate::mir::passes::framework::PassInfo;
 use crate::mir::passes::{
-    MirPass, cfg, copy_prop, cse_local, dead_temp, licm, loop_address, loop_global,
-    loop_invariant_load, loop_simplify, loop_tail_exit, loop_unroll_and_jam,
+    MirPass, cfg, copy_prop, cse_local, dead_temp, licm, loop_address, loop_branch_reduction_jam,
+    loop_global, loop_invariant_load, loop_simplify, loop_tail_exit, loop_unroll_and_jam,
     scalar_canonicalization, scalar_strength,
 };
 
@@ -60,7 +60,8 @@ fn loop_opt_children() -> Vec<Box<dyn MirPass>> {
         Box::new(licm::LoopInvariantCodeMotion),
         Box::new(loop_tail_exit::LoopTailExit),
         // Preserve multidimensional Place structure until the adjacent-lane
-        // legality proof runs; loop-reduce intentionally lowers it next.
+        // legality proof runs; loop-reduce lowers it next.
+        Box::new(loop_branch_reduction_jam::LoopBranchReductionJam),
         Box::new(loop_unroll_and_jam::LoopUnrollAndJam),
         Box::new(loop_address::LoopStrengthReduce),
         Box::new(scalar_strength::IndVarSimplify),
