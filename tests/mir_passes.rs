@@ -6374,6 +6374,135 @@ fn pure_call_cse_reuses_repeated_call_across_unique_successor() {
 }
 
 #[test]
+fn pure_call_cse_reuses_stable_memory_value_argument() {
+    let mut program = match build_mir(
+        r#"
+        int data[4];
+
+        int helper(int x) {
+            return x + 1;
+        }
+
+        int main() {
+            int i = getint();
+            int first = helper(data[i]);
+            int second = helper(data[i]);
+            return first + second;
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+
+    let mut pass = PureCallCse;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(call_count(&program, "main", "helper"), 1);
+    assert_eq!(
+        ctx.stats
+            .counter("pure-call-cse", "memory_arg_calls_eliminated"),
+        1
+    );
+}
+
+#[test]
+fn pure_call_cse_keeps_memory_argument_after_intervening_store() {
+    let mut program = match build_mir(
+        r#"
+        int data[4];
+
+        int helper(int x) {
+            return x + 1;
+        }
+
+        int main() {
+            int i = getint();
+            int first = helper(data[i]);
+            data[0] = 7;
+            int second = helper(data[i]);
+            return first + second;
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+
+    let mut pass = PureCallCse;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(call_count(&program, "main", "helper"), 2);
+}
+
+#[test]
+fn pure_call_cse_keeps_memory_argument_after_unknown_call() {
+    let mut program = match build_mir(
+        r#"
+        int data[4];
+
+        int helper(int x) {
+            return x + 1;
+        }
+
+        int main() {
+            int i = getint();
+            int first = helper(data[i]);
+            putint(0);
+            int second = helper(data[i]);
+            return first + second;
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+
+    let mut pass = PureCallCse;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(call_count(&program, "main", "helper"), 2);
+}
+
+#[test]
+fn pure_call_cse_keeps_memory_argument_after_index_redefinition() {
+    let mut program = match build_mir(
+        r#"
+        int data[4];
+
+        int helper(int x) {
+            return x + 1;
+        }
+
+        int main() {
+            int i = getint();
+            int first = helper(data[i]);
+            i = i + 1;
+            int second = helper(data[i]);
+            return first + second;
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+
+    let mut pass = PureCallCse;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(call_count(&program, "main", "helper"), 2);
+}
+
+#[test]
 fn loop_overwrite_elim_keeps_only_final_readonly_call_iteration() {
     let mut symbols = SymbolTable::new();
     let getarray = symbols.alloc(runtime_function_symbol(
@@ -10725,6 +10854,17 @@ fn function_named<'a>(program: &'a MirProgram, name: &str) -> &'a MirFunction {
         .iter()
         .find(|function| function.symbol == symbol)
         .unwrap_or_else(|| panic!("missing function {name}"))
+}
+
+fn call_count(program: &MirProgram, function: &str, callee: &str) -> usize {
+    let callee = symbol_named(program, callee);
+    function_named(program, function)
+        .blocks
+        .iter()
+        .filter(|(_, block)| {
+            matches!(block.terminator, Terminator::Call { callee: actual, .. } if actual == callee)
+        })
+        .count()
 }
 
 fn local_named(function: &MirFunction, name: &str) -> LocalId {
