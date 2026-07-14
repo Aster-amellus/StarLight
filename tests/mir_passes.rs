@@ -102,6 +102,261 @@ fn o1_runs_pure_call_cse_before_first_small_function_inlining() {
 }
 
 #[test]
+fn o1_collapses_bounded_pure_modular_recurrence() {
+    let mut program = match build_mir(
+        r#"
+        int state;
+
+        int main() {
+            state = getint();
+            int n = state % 2048;
+            int i = 0;
+            while (i < n) {
+                state = (state + 128) % 65535;
+                i = i + 1;
+            }
+            return state;
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    if let Err(err) = run_o1_passes(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = function_named(&program, "main");
+    let cfg = Cfg::new(function);
+    let dom = DominatorTree::new(function, &cfg);
+    let loops = LoopInfo::new(function, &cfg, &dom);
+
+    // The zero-trip guard remains outside the recurrence. Once it selects the
+    // productive path, the first exact update and one bounded summary replace
+    // every loop backedge.
+    assert!(
+        loops.loops.is_empty(),
+        "bounded pure recurrence should not survive as a natural loop"
+    );
+}
+
+#[test]
+fn modular_recurrence_collapse_builds_four_statement_summary() {
+    let (mut program, locals) =
+        modular_recurrence_program(2047, 128, 65535, ModularRecurrenceExit::Recurrence);
+
+    let _ctx = run_named_o1_pass(&mut program, "loop-modular-recurrence-collapse");
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+
+    let function = function_named(&program, "main");
+    assert_eq!(function.blocks.len(), 4);
+    let header = test_block(function, 1);
+    assert!(matches!(
+        header.terminator,
+        Terminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        } if false_target.raw() == 2 && true_target.raw() == 3
+    ));
+
+    let summary = test_block(function, 3);
+    assert_eq!(summary.statements.len(), 4);
+    assert_binary_assign(
+        &summary.statements[0],
+        locals.add_temp,
+        MirBinaryOp::Sub,
+        copy_local(locals.limit),
+        copy_local(locals.next_induction),
+    );
+    assert_binary_assign(
+        &summary.statements[1],
+        locals.add_temp,
+        MirBinaryOp::Mul,
+        copy_local(locals.add_temp),
+        const_i32(128),
+    );
+    assert_binary_assign(
+        &summary.statements[2],
+        locals.add_temp,
+        MirBinaryOp::Add,
+        copy_local(locals.recurrence),
+        copy_local(locals.add_temp),
+    );
+    assert_binary_assign(
+        &summary.statements[3],
+        locals.recurrence,
+        MirBinaryOp::Rem,
+        copy_local(locals.add_temp),
+        const_i32(65535),
+    );
+    assert_eq!(
+        summary.terminator,
+        Terminator::Goto(BasicBlockId::from_raw(2))
+    );
+}
+
+#[test]
+fn modular_recurrence_collapse_repairs_exact_live_outs() {
+    let (mut program, locals) =
+        modular_recurrence_program(2047, 128, 65535, ModularRecurrenceExit::RepairableTemps);
+
+    let _ctx = run_named_o1_pass(&mut program, "loop-modular-recurrence-collapse");
+
+    let function = function_named(&program, "main");
+    let summary = test_block(function, 3);
+    assert_eq!(summary.statements.len(), 8);
+    assert_eq!(
+        summary.statements[4],
+        Statement::Assign {
+            place: Place::Local(locals.remainder_temp),
+            rvalue: Rvalue::Use(copy_local(locals.recurrence)),
+        }
+    );
+    assert_eq!(
+        summary.statements[5],
+        Statement::Assign {
+            place: Place::Local(locals.induction),
+            rvalue: Rvalue::Use(copy_local(locals.limit)),
+        }
+    );
+    assert_eq!(
+        summary.statements[6],
+        Statement::Assign {
+            place: Place::Local(locals.next_induction),
+            rvalue: Rvalue::Use(copy_local(locals.limit)),
+        }
+    );
+    assert_eq!(
+        summary.statements[7],
+        Statement::Assign {
+            place: Place::Local(locals.condition),
+            rvalue: Rvalue::Use(const_i32(0)),
+        }
+    );
+}
+
+#[test]
+fn modular_recurrence_collapse_rejects_live_pre_remainder_add() {
+    let (mut program, _) =
+        modular_recurrence_program(2047, 128, 65535, ModularRecurrenceExit::PreRemainderAdd);
+
+    let _ctx = run_named_o1_pass(&mut program, "loop-modular-recurrence-collapse");
+
+    let function = function_named(&program, "main");
+    assert_eq!(function.blocks.len(), 3);
+    assert!(matches!(
+        test_block(function, 1).terminator,
+        Terminator::SwitchBool { true_target, .. } if true_target.raw() == 1
+    ));
+}
+
+#[test]
+fn modular_recurrence_collapse_rejects_overflowing_summary() {
+    let (mut program, _) = modular_recurrence_program(
+        8,
+        1_000_000_000,
+        1_500_000_000,
+        ModularRecurrenceExit::Recurrence,
+    );
+
+    let _ctx = run_named_o1_pass(&mut program, "loop-modular-recurrence-collapse");
+
+    let function = function_named(&program, "main");
+    assert_eq!(function.blocks.len(), 3);
+    assert!(matches!(
+        test_block(function, 1).terminator,
+        Terminator::SwitchBool { true_target, .. } if true_target.raw() == 1
+    ));
+}
+
+#[test]
+fn modular_recurrence_collapse_accepts_reentry_through_reset() {
+    let (mut program, _) =
+        modular_recurrence_program(2047, 128, 65535, ModularRecurrenceExit::Recurrence);
+    let function = &mut program.functions[0];
+    let Some(exit) = function.blocks.get_mut(BasicBlockId::from_raw(2)) else {
+        panic!("missing recurrence exit");
+    };
+    // The enclosing cycle executes bb0's i=0 assignment before every entry.
+    exit.terminator = Terminator::Goto(BasicBlockId::from_raw(0));
+
+    let _ctx = run_named_o1_pass(&mut program, "loop-modular-recurrence-collapse");
+
+    let function = function_named(&program, "main");
+    assert_eq!(function.blocks.len(), 4);
+    assert!(matches!(
+        test_block(function, 1).terminator,
+        Terminator::SwitchBool { true_target, .. } if true_target.raw() == 3
+    ));
+}
+
+#[test]
+fn modular_recurrence_collapse_rejects_reentry_bypassing_reset() {
+    let (mut program, _) =
+        modular_recurrence_program(2047, 128, 65535, ModularRecurrenceExit::Recurrence);
+    let function = &mut program.functions[0];
+    let late_preheader = function.blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    let Some(entry) = function.blocks.get_mut(BasicBlockId::from_raw(0)) else {
+        panic!("missing recurrence entry");
+    };
+    entry.terminator = Terminator::Goto(late_preheader);
+    let Some(exit) = function.blocks.get_mut(BasicBlockId::from_raw(2)) else {
+        panic!("missing recurrence exit");
+    };
+    // The second entry reaches the header without re-executing bb0's i=0.
+    exit.terminator = Terminator::Goto(late_preheader);
+
+    let _ctx = run_named_o1_pass(&mut program, "loop-modular-recurrence-collapse");
+
+    let function = function_named(&program, "main");
+    assert_eq!(function.blocks.len(), 4);
+    assert!(matches!(
+        test_block(function, 1).terminator,
+        Terminator::SwitchBool { true_target, .. } if true_target.raw() == 1
+    ));
+}
+
+#[test]
+fn bounded_modular_recurrence_formula_matches_wrapping_reference() {
+    const SEEDS: [i32; 9] = [
+        i32::MIN,
+        i32::MIN + 127,
+        -65535,
+        -1,
+        0,
+        65534,
+        65535,
+        i32::MAX - 127,
+        i32::MAX,
+    ];
+    const TRIPS: [u32; 8] = [0, 1, 2, 3, 7, 31, 1023, 2047];
+
+    for seed in SEEDS {
+        for trips in TRIPS {
+            let mut reference = seed;
+            for _ in 0..trips {
+                reference = reference.wrapping_add(128) % 65535;
+            }
+
+            let collapsed = if trips == 0 {
+                seed
+            } else {
+                let first = seed.wrapping_add(128) % 65535;
+                let remaining_delta = i32::try_from(trips - 1).unwrap_or(0) * 128;
+                (first + remaining_delta) % 65535
+            };
+            assert_eq!(collapsed, reference, "seed={seed}, trips={trips}");
+        }
+    }
+}
+
+#[test]
 fn simplify_cfg_folds_const_branch_and_removes_dead_blocks() {
     let mut program = program_with_const_branch();
     let mut pass = SimplifyCfg;
@@ -9720,6 +9975,136 @@ fn run_named_o1_pass(program: &mut MirProgram, name: &str) -> MirPassContext {
         panic!("{err}");
     }
     ctx
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ModularRecurrenceExit {
+    Recurrence,
+    PreRemainderAdd,
+    RepairableTemps,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ModularRecurrenceLocals {
+    recurrence: LocalId,
+    induction: LocalId,
+    limit: LocalId,
+    add_temp: LocalId,
+    remainder_temp: LocalId,
+    next_induction: LocalId,
+    condition: LocalId,
+}
+
+fn modular_recurrence_program(
+    limit_value: i32,
+    increment: i32,
+    divisor: i32,
+    exit: ModularRecurrenceExit,
+) -> (MirProgram, ModularRecurrenceLocals) {
+    let mut locals = Arena::new();
+    let recurrence = push_i32_local(&mut locals, "x");
+    let induction = push_i32_local(&mut locals, "i");
+    let limit = push_i32_local(&mut locals, "limit");
+    let add_temp = push_temp_i32_local(&mut locals, "advanced");
+    let remainder_temp = push_temp_i32_local(&mut locals, "remainder");
+    let next_induction = push_temp_i32_local(&mut locals, "next_i");
+    let condition = push_temp_i32_local(&mut locals, "condition");
+    let ids = ModularRecurrenceLocals {
+        recurrence,
+        induction,
+        limit,
+        add_temp,
+        remainder_temp,
+        next_induction,
+        condition,
+    };
+
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![
+            assign_i32(recurrence, i32::MAX),
+            assign_i32(induction, 0),
+            assign_i32(limit, limit_value),
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(add_temp),
+                rvalue: binary_i32(
+                    MirBinaryOp::Add,
+                    copy_local(recurrence),
+                    const_i32(increment),
+                ),
+            },
+            Statement::Assign {
+                place: Place::Local(remainder_temp),
+                rvalue: binary_i32(MirBinaryOp::Rem, copy_local(add_temp), const_i32(divisor)),
+            },
+            Statement::Assign {
+                place: Place::Local(recurrence),
+                rvalue: Rvalue::Use(copy_local(remainder_temp)),
+            },
+            Statement::Assign {
+                place: Place::Local(next_induction),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(induction), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(induction),
+                rvalue: Rvalue::Use(copy_local(next_induction)),
+            },
+            Statement::Assign {
+                place: Place::Local(condition),
+                rvalue: binary_i32(MirBinaryOp::Lt, copy_local(induction), copy_local(limit)),
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(condition),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+
+    let (statements, result) = match exit {
+        ModularRecurrenceExit::Recurrence => (Vec::new(), recurrence),
+        ModularRecurrenceExit::PreRemainderAdd => (Vec::new(), add_temp),
+        ModularRecurrenceExit::RepairableTemps => (
+            vec![
+                Statement::Assign {
+                    place: Place::Local(recurrence),
+                    rvalue: binary_i32(
+                        MirBinaryOp::Add,
+                        copy_local(remainder_temp),
+                        copy_local(induction),
+                    ),
+                },
+                Statement::Assign {
+                    place: Place::Local(recurrence),
+                    rvalue: binary_i32(
+                        MirBinaryOp::Add,
+                        copy_local(recurrence),
+                        copy_local(next_induction),
+                    ),
+                },
+                Statement::Assign {
+                    place: Place::Local(recurrence),
+                    rvalue: binary_i32(
+                        MirBinaryOp::Add,
+                        copy_local(recurrence),
+                        copy_local(condition),
+                    ),
+                },
+            ],
+            recurrence,
+        ),
+    };
+    blocks.push(BasicBlock {
+        statements,
+        terminator: Terminator::Return(Some(copy_local(result))),
+    });
+
+    (program_with_main(locals, blocks), ids)
 }
 
 fn program_with_main(locals: Arena<LocalDecl>, blocks: Arena<BasicBlock>) -> MirProgram {

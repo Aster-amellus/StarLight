@@ -39,6 +39,8 @@ pub mod loop_global_promotion;
 pub mod loop_group;
 #[path = "loop/invariant_load_materialization.rs"]
 pub mod loop_invariant_load;
+#[path = "loop/modular_recurrence_collapse.rs"]
+pub mod loop_modular_recurrence;
 pub mod loop_overwrite;
 pub mod loop_simplify;
 #[path = "loop/stencil_interior_versioning.rs"]
