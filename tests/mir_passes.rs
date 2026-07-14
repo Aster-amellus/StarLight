@@ -43,7 +43,7 @@ use starlight_compiler::mir::passes::zero_init_loop::LargeZeroInitLoop;
 use starlight_compiler::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirGlobal,
     MirObjectType, MirPass, MirProgram, MirType, Operand, Place, Rvalue, Statement, SwitchIntCase,
-    Terminator, run_o1_passes,
+    Terminator, run_o1_passes, verify_mir_program,
 };
 
 #[test]
@@ -352,6 +352,378 @@ fn loop_tail_exit_keeps_tail_when_induction_is_live_after_exit() {
         } if false_target == BasicBlockId::from_raw(4)
             && true_target == BasicBlockId::from_raw(5)
     ));
+}
+
+#[test]
+fn loop_first_guard_peel_specializes_first_iteration() {
+    let mut program = first_guard_peel_candidate_program(1, false);
+    let before_block_count = program.functions[0].blocks.len();
+    let before_preheader_statements = test_block(&program.functions[0], 0).statements.clone();
+    let before_common = test_block(&program.functions[0], 4).clone();
+    let before_latch = test_block(&program.functions[0], 5).clone();
+    let ctx = run_named_o1_pass(&mut program, "loop-first-guard-peel");
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    let preheader = test_block(function, 0);
+    let header = test_block(function, 1);
+    let peeled_latch = test_block(function, 7);
+
+    assert!(matches!(
+        preheader.terminator,
+        Terminator::Call {
+            destination: None,
+            target,
+            ..
+        } if target == BasicBlockId::from_raw(7)
+    ));
+    assert_eq!(preheader.statements, before_preheader_statements);
+    assert!(matches!(
+        header.terminator,
+        Terminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        } if false_target == BasicBlockId::from_raw(6)
+            && true_target == BasicBlockId::from_raw(3)
+    ));
+    assert_eq!(peeled_latch.statements, test_block(function, 5).statements);
+    assert_eq!(
+        peeled_latch.terminator,
+        Terminator::Goto(BasicBlockId::from_raw(1))
+    );
+    assert_eq!(function.blocks.len(), before_block_count + 1);
+    assert_eq!(test_block(function, 4), &before_common);
+    assert_eq!(test_block(function, 5), &before_latch);
+    let (
+        Terminator::Call {
+            callee: original_callee,
+            args: original_args,
+            ..
+        },
+        Terminator::Call {
+            callee: peeled_callee,
+            args: peeled_args,
+            destination: None,
+            ..
+        },
+    ) = (&before_common.terminator, &preheader.terminator)
+    else {
+        panic!("expected the common and peeled terminators to be calls");
+    };
+    assert_eq!(peeled_callee, original_callee);
+    assert_eq!(peeled_args, original_args);
+    assert_eq!(ctx.stats.counter("loop-first-guard-peel", "rewrites"), 1);
+}
+
+#[test]
+fn loop_first_guard_peel_rejects_non_unit_step() {
+    let mut program = first_guard_peel_candidate_program(2, false);
+    let before = program.functions[0]
+        .blocks
+        .iter()
+        .map(|(_, block)| block.clone())
+        .collect::<Vec<_>>();
+    let ctx = run_named_o1_pass(&mut program, "loop-first-guard-peel");
+
+    let after = program.functions[0]
+        .blocks
+        .iter()
+        .map(|(_, block)| block.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(after, before);
+    assert_eq!(
+        ctx.stats
+            .counter("loop-first-guard-peel", "rejected_non_unit_step"),
+        1
+    );
+}
+
+#[test]
+fn loop_first_guard_peel_rejects_multiple_latches() {
+    let mut program = first_guard_peel_candidate_program(1, true);
+    let before = program.functions[0]
+        .blocks
+        .iter()
+        .map(|(_, block)| block.clone())
+        .collect::<Vec<_>>();
+    let ctx = run_named_o1_pass(&mut program, "loop-first-guard-peel");
+
+    let after = program.functions[0]
+        .blocks
+        .iter()
+        .map(|(_, block)| block.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(after, before);
+    assert_eq!(
+        ctx.stats
+            .counter("loop-first-guard-peel", "rejected_multiple_latches"),
+        1
+    );
+}
+
+#[test]
+fn loop_first_guard_peel_rejects_latch_growth() {
+    let mut program = first_guard_peel_candidate_program(1, false);
+    let sum = LocalId::from_raw(1);
+    let Some(latch) = program.functions[0]
+        .blocks
+        .get_mut(BasicBlockId::from_raw(5))
+    else {
+        panic!("missing latch block");
+    };
+    // The canonical latch already contains two assignments. Three more pure
+    // assignments exceed the four-statement clone budget without changing the
+    // loop's legality, so this isolates the local code-growth guard.
+    latch.statements.extend((0..3).map(|_| Statement::Assign {
+        place: Place::Local(sum),
+        rvalue: binary_i32(MirBinaryOp::Add, copy_local(sum), const_i32(0)),
+    }));
+    let before = program.functions[0]
+        .blocks
+        .iter()
+        .map(|(_, block)| block.clone())
+        .collect::<Vec<_>>();
+
+    let ctx = run_named_o1_pass(&mut program, "loop-first-guard-peel");
+
+    let after = program.functions[0]
+        .blocks
+        .iter()
+        .map(|(_, block)| block.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(after, before);
+    assert_eq!(
+        ctx.stats
+            .counter("loop-first-guard-peel", "rejected_growth_budget"),
+        1
+    );
+}
+
+#[test]
+fn loop_first_guard_peel_rejects_complex_call_argument_growth() {
+    let mut program = first_guard_peel_candidate_program(1, false);
+    let array = program.functions[0].locals.push(LocalDecl {
+        name: Some("peeled_arg_array".to_string()),
+        ty: MirType::I32,
+        object: Some(MirObjectType {
+            element: ScalarType::I32,
+            dims: vec![1; 16],
+        }),
+        kind: LocalKind::Source,
+    });
+    let mut nested_arg = Place::Local(array);
+    for _ in 0..16 {
+        nested_arg = Place::Index {
+            base: Box::new(nested_arg),
+            index: const_i32(0),
+            stride: 1,
+            element: ScalarType::I32,
+        };
+    }
+    let Some(common) = program.functions[0]
+        .blocks
+        .get_mut(BasicBlockId::from_raw(4))
+    else {
+        panic!("missing common call block");
+    };
+    let Terminator::Call { args, .. } = &mut common.terminator else {
+        panic!("expected common call");
+    };
+    *args = vec![Operand::Copy(Box::new(nested_arg))];
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("complex call argument fixture must remain valid MIR: {err}");
+    }
+    let before = program.functions[0]
+        .blocks
+        .iter()
+        .map(|(_, block)| block.clone())
+        .collect::<Vec<_>>();
+
+    let ctx = run_named_o1_pass(&mut program, "loop-first-guard-peel");
+
+    let after = program.functions[0]
+        .blocks
+        .iter()
+        .map(|(_, block)| block.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(after, before);
+    assert_eq!(
+        ctx.stats
+            .counter("loop-first-guard-peel", "rejected_growth_budget"),
+        1
+    );
+}
+
+#[test]
+fn loop_first_guard_peel_rejects_zero_or_single_iteration_range() {
+    let mut program = first_guard_peel_candidate_program(1, false);
+    let Some(header) = program.functions[0]
+        .blocks
+        .get_mut(BasicBlockId::from_raw(1))
+    else {
+        panic!("missing loop header");
+    };
+    let Some(Statement::Assign {
+        rvalue: Rvalue::Binary { rhs, .. },
+        ..
+    }) = header.statements.first_mut()
+    else {
+        panic!("expected loop upper-bound comparison");
+    };
+    // The initial i=0 iteration may execute, but there is no steady iteration
+    // after the peeled update. Cloning the call cannot amortize code growth.
+    *rhs = const_i32(1);
+    let before = program.functions[0]
+        .blocks
+        .iter()
+        .map(|(_, block)| block.clone())
+        .collect::<Vec<_>>();
+
+    let ctx = run_named_o1_pass(&mut program, "loop-first-guard-peel");
+
+    let after = program.functions[0]
+        .blocks
+        .iter()
+        .map(|(_, block)| block.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(after, before);
+    assert_eq!(
+        ctx.stats
+            .counter("loop-first-guard-peel", "rejected_insufficient_trips"),
+        1
+    );
+}
+
+#[test]
+fn loop_first_guard_peel_rejects_inverted_guard_arm() {
+    let mut program = first_guard_peel_candidate_program(1, false);
+    let Some(guard) = program.functions[0]
+        .blocks
+        .get_mut(BasicBlockId::from_raw(2))
+    else {
+        panic!("missing guard block");
+    };
+    let Terminator::SwitchBool {
+        false_target,
+        true_target,
+        ..
+    } = &mut guard.terminator
+    else {
+        panic!("expected guard switch");
+    };
+    std::mem::swap(false_target, true_target);
+    let before = program.functions[0]
+        .blocks
+        .iter()
+        .map(|(_, block)| block.clone())
+        .collect::<Vec<_>>();
+
+    let ctx = run_named_o1_pass(&mut program, "loop-first-guard-peel");
+
+    let after = program.functions[0]
+        .blocks
+        .iter()
+        .map(|(_, block)| block.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(after, before);
+    assert_eq!(
+        ctx.stats.counter("loop-first-guard-peel", "rejected_shape"),
+        1
+    );
+}
+
+#[test]
+fn loop_first_guard_peel_rejects_stale_scev_start() {
+    let mut program = first_guard_peel_candidate_program(1, false);
+    let induction = LocalId::from_raw(0);
+    let sum = LocalId::from_raw(1);
+    let Some(preheader) = program.functions[0]
+        .blocks
+        .get_mut(BasicBlockId::from_raw(0))
+    else {
+        panic!("missing preheader block");
+    };
+    // SCEV used to skip this unsupported, later definition and report the
+    // earlier `i = 0`. The real first iteration starts at one, so peeling under
+    // that stale fact would invert whether the guarded work executes.
+    preheader.statements.push(Statement::Assign {
+        place: Place::Local(induction),
+        rvalue: binary_i32(MirBinaryOp::Add, copy_local(sum), const_i32(1)),
+    });
+    let before = program.functions[0]
+        .blocks
+        .iter()
+        .map(|(_, block)| block.clone())
+        .collect::<Vec<_>>();
+
+    let ctx = run_named_o1_pass(&mut program, "loop-first-guard-peel");
+
+    let after = program.functions[0]
+        .blocks
+        .iter()
+        .map(|(_, block)| block.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(after, before);
+    assert_eq!(
+        ctx.stats
+            .counter("loop-first-guard-peel", "rejected_start_definition"),
+        1
+    );
+}
+
+#[test]
+fn loop_first_guard_peel_rejects_address_taken_guard_condition() {
+    let mut program = first_guard_peel_candidate_program(1, false);
+    let guard_cmp = LocalId::from_raw(3);
+    let pointer = push_temp_pointer_local(&mut program.functions[0].locals, "guard_cmp_ptr");
+    let Some(preheader) = program.functions[0]
+        .blocks
+        .get_mut(BasicBlockId::from_raw(0))
+    else {
+        panic!("missing preheader block");
+    };
+    preheader.statements.extend([
+        assign_i32(guard_cmp, 7),
+        Statement::Assign {
+            place: Place::Local(pointer),
+            rvalue: Rvalue::AddressOf(Place::Local(guard_cmp)),
+        },
+    ]);
+    let Some(common) = program.functions[0]
+        .blocks
+        .get_mut(BasicBlockId::from_raw(4))
+    else {
+        panic!("missing common call block");
+    };
+    let Terminator::Call { args, .. } = &mut common.terminator else {
+        panic!("expected common call");
+    };
+    *args = vec![Operand::Copy(Box::new(Place::Deref(pointer)))];
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+    let before = program.functions[0]
+        .blocks
+        .iter()
+        .map(|(_, block)| block.clone())
+        .collect::<Vec<_>>();
+
+    let ctx = run_named_o1_pass(&mut program, "loop-first-guard-peel");
+
+    let after = program.functions[0]
+        .blocks
+        .iter()
+        .map(|(_, block)| block.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(after, before);
+    assert_eq!(
+        ctx.stats
+            .counter("loop-first-guard-peel", "rejected_address_taken"),
+        1
+    );
 }
 
 #[test]
@@ -9062,9 +9434,169 @@ fn run_simplify_cfg(program: &mut MirProgram) {
     }
 }
 
+fn run_named_o1_pass(program: &mut MirProgram, name: &str) -> MirPassContext {
+    let Some(mut pass) = o1_pipeline()
+        .into_iter()
+        .find(|pass| pass.info().name == name)
+    else {
+        panic!("missing O1 pass {name}");
+    };
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(program, &mut ctx) {
+        panic!("{err}");
+    }
+    ctx
+}
+
 fn program_with_main(locals: Arena<LocalDecl>, blocks: Arena<BasicBlock>) -> MirProgram {
     let (symbols, function_symbol) = symbol_table_with_main();
     program_with_symbol_table(symbols, function_symbol, locals, blocks)
+}
+
+fn first_guard_peel_candidate_program(step: i32, multiple_latches: bool) -> MirProgram {
+    let mut symbols = SymbolTable::new();
+    let main = symbols.alloc(function_symbol(
+        "main",
+        FunctionSig {
+            ret: HirType::I32,
+            params: Vec::new(),
+        },
+    ));
+    let sink = symbols.alloc(runtime_function_symbol(
+        "sink",
+        FunctionSig {
+            ret: HirType::Void,
+            params: vec![ParamSig::scalar(HirType::I32)],
+        },
+    ));
+
+    let mut locals = Arena::new();
+    let induction = push_i32_local(&mut locals, "i");
+    let sum = push_i32_local(&mut locals, "sum");
+    let header_cmp = push_temp_i32_local(&mut locals, "header_cmp");
+    let guard_cmp = push_temp_i32_local(&mut locals, "guard_cmp");
+    let next = push_temp_i32_local(&mut locals, "next");
+    let alternate_next = push_temp_i32_local(&mut locals, "alternate_next");
+    let latch_choice = push_i32_local(&mut locals, "latch_choice");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            assign_i32(induction, 0),
+            assign_i32(sum, 0),
+            assign_i32(latch_choice, 0),
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(header_cmp),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(induction), const_i32(16)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(header_cmp),
+            false_target: BasicBlockId::from_raw(if multiple_latches { 8 } else { 6 }),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(guard_cmp),
+            rvalue: binary_i32(MirBinaryOp::Gt, copy_local(induction), const_i32(0)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(guard_cmp),
+            false_target: BasicBlockId::from_raw(4),
+            true_target: BasicBlockId::from_raw(3),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(sum),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_local(sum), copy_local(induction)),
+        }],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(4)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Call {
+            callee: sink,
+            args: vec![copy_local(induction)],
+            destination: None,
+            target: BasicBlockId::from_raw(5),
+        },
+    });
+
+    if multiple_latches {
+        blocks.push(BasicBlock {
+            statements: Vec::new(),
+            terminator: Terminator::SwitchBool {
+                discr: copy_local(latch_choice),
+                false_target: BasicBlockId::from_raw(6),
+                true_target: BasicBlockId::from_raw(7),
+            },
+        });
+        blocks.push(BasicBlock {
+            statements: vec![
+                Statement::Assign {
+                    place: Place::Local(next),
+                    rvalue: binary_i32(MirBinaryOp::Add, copy_local(induction), const_i32(step)),
+                },
+                Statement::Assign {
+                    place: Place::Local(induction),
+                    rvalue: Rvalue::Use(copy_local(next)),
+                },
+            ],
+            terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+        });
+        blocks.push(BasicBlock {
+            statements: vec![
+                Statement::Assign {
+                    place: Place::Local(alternate_next),
+                    rvalue: binary_i32(MirBinaryOp::Add, copy_local(induction), const_i32(step)),
+                },
+                Statement::Assign {
+                    place: Place::Local(induction),
+                    rvalue: Rvalue::Use(copy_local(alternate_next)),
+                },
+            ],
+            terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+        });
+    } else {
+        blocks.push(BasicBlock {
+            statements: vec![
+                Statement::Assign {
+                    place: Place::Local(next),
+                    rvalue: binary_i32(MirBinaryOp::Add, copy_local(induction), const_i32(step)),
+                },
+                Statement::Assign {
+                    place: Place::Local(induction),
+                    rvalue: Rvalue::Use(copy_local(next)),
+                },
+            ],
+            terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+        });
+    }
+
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(sum))),
+    });
+
+    MirProgram {
+        symbols,
+        globals: Vec::new(),
+        functions: vec![MirFunction {
+            symbol: main,
+            sig: FunctionSig {
+                ret: HirType::I32,
+                params: Vec::new(),
+            },
+            locals,
+            blocks,
+            entry: BasicBlockId::from_raw(0),
+        }],
+    }
 }
 
 fn tail_exit_candidate_program(exit_reads_induction: bool) -> MirProgram {

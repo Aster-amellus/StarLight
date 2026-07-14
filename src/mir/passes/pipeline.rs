@@ -1,8 +1,9 @@
 use crate::mir::passes::{
     MirPass, bool_branch, bool_canonical, call_cse, cfg, const_fold, copy_prop, cse_local,
     dead_store, dead_temp, defer_zero_init, function_dce, if_to_switch, inline_const_return,
-    inline_small, load_materialize, load_store, loop_global_promotion, loop_group, loop_overwrite,
-    scalar_canonicalization, store_back, tail_recursion, update_store, zero_init_loop,
+    inline_small, load_materialize, load_store, loop_first_guard, loop_global_promotion,
+    loop_group, loop_overwrite, scalar_canonicalization, store_back, tail_recursion, update_store,
+    zero_init_loop,
 };
 
 pub fn o1_pipeline() -> Vec<Box<dyn MirPass>> {
@@ -70,6 +71,9 @@ fn loop_pipeline() -> Vec<Box<dyn MirPass>> {
         // cap. Running it once outside the loop fixed point prevents round two
         // from extending a second global live range through the same loop.
         Box::new(loop_global_promotion::LoopScalarGlobalPromotion),
+        // Correlate a proven first-iteration guard only after the main loop
+        // fixed point. The following late SimplifyCfg removes the dead guard.
+        Box::new(loop_first_guard::LoopFirstGuardPeel),
     ]
 }
 

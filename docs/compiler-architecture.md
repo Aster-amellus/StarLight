@@ -801,6 +801,12 @@ RISC-V backend: target-specific peephole and ABI lowering
   才进入原循环，clean/EOF 边保持直接退出，活动退出边按精确 edge slot 拆出
   writeback。MemorySSA 不完整、未知 clobber、may-alias 访问、非 dedicated exit
   或无法证明 write-before-exit 时均跳过；单 key 上限避免扩大寄存器压力；
+- `LoopFirstGuardPeel`：在 loop fixed point 与 global promotion 之后处理严格的
+  首迭代相关 guard。它只接受 SCEV 证明为 `{S,+,1}`、至少执行两次且无有符号
+  溢出的 `i < U` 循环，以及 `i > S`、共同 call block、标量 latch 构成的精确
+  CFG；变换只克隆一次 call edge 和至多 4 条 latch statement，使 steady path
+  不再执行恒真的 compare/branch。call 参数同时受 8 个参数和 24 个 place/operand
+  node 的增长预算约束；每个函数命中一次后立即停止，避免继续消费旧 CFG/SCEV；
 - `LoopSimplify`：为 natural loop 插入唯一 preheader，必要时拆开从 loop 外
   进入 header 的条件边；当前不重写 latch 或 dedicated exits；
 - `LoopGlobalValueHoist`：在 `loop-simplify` 之后、`licm` 之前运行，把

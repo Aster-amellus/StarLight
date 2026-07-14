@@ -29,6 +29,8 @@ pub mod load_materialize;
 pub mod load_store;
 #[path = "loop/address_strength_reduction.rs"]
 pub mod loop_address;
+#[path = "loop/first_guard_peeling.rs"]
+pub mod loop_first_guard;
 pub mod loop_global;
 #[path = "loop/global_scalar_promotion.rs"]
 pub mod loop_global_promotion;
