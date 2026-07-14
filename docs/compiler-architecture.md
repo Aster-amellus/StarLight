@@ -913,7 +913,16 @@ RISC-V backend: target-specific peephole and ABI lowering
   `s0` 访问主要来自 callee 读取第 9 个及之后的栈上传参，这种函数必须保留
   frame pointer，即使它因为更好的寄存器选择已经不再使用 callee-saved
   register。这让 `_or` 等 crypto helper 和 `if-combine` 的 leaf frame code
-  少掉固定 prologue/epilogue 指令，同时不破坏多参数 SysY 函数的 ABI；
+  少掉固定 prologue/epilogue 指令，同时不破坏多参数 SysY 函数的 ABI。
+  对带纯标量 base guard 的小型递归/尾递归 CFG，O1 还会有界克隆共享 guard、
+  在唯一 frame gate 切分整数 live range，并在 RA 后重新证明 call、frame index、
+  `sp/s0` 和所有显式/隐式 callee-saved 使用都位于闭合的 framed region。证明成功
+  时 base return 直接 `ret`，prologue 下沉到一次性 gate，framed return 仍走公共
+  epilogue；出现 spill rewrite、callee-saved guard、framed/unframed reconvergence
+  或最终 frame plan 退回入口时，整个 pre-RA 候选事务回滚。guard clone 明确拒绝
+  load/store、call、frame/SP/S0 与 `auipc` 等位置相关指令；存在未建模的可达
+  `jalr` exit 时 frame planner 保守回退入口建帧。分支距离上界同时计入下沉的
+  prologue、大 offset memory 序列、多环 parallel copy 和 jump-table default edge；
 - backend lowering：数组 index 常见路径不再用 `sp` 临时保存 base，2 的幂
   stride 使用 shift；power-of-two signed div/rem 的大 mask 使用合法
   `li + and`，避免非法 `andi`；`x % 2` 使用

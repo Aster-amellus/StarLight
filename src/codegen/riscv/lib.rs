@@ -9,18 +9,17 @@ use crate::error::CompileError;
 use crate::lir::LirProgram;
 
 use self::asm::cleanup_asm_lines;
+use self::machine::frame::frame_plan_follows_guard_gate;
 use self::machine::{
-    GreedyMachineAllocator, GreedyMachineAllocatorConfig, Rv64GcTarget,
+    GreedyMachineAllocator, GreedyMachineAllocatorConfig, MachineFramePlan, Rv64GcTarget,
     apply_machine_register_assignments, combine_machine_producer_copies, dump_machine_function,
     emit_machine_function, fold_physical_producer_copies, forward_redundant_spill_reloads,
-    fuse_machine_compare_branches, lower_lir_function_to_machine, rotate_machine_loop_branches,
-    schedule_machine_function, verify_machine_function,
+    fuse_machine_compare_branches, lower_lir_function_to_machine, plan_machine_frame,
+    rotate_machine_loop_branches, schedule_machine_function, split_machine_frame_guard_live_ranges,
+    verify_machine_function,
 };
 
-pub fn emit_program(
-    program: &LirProgram,
-    _options: CompileOptions,
-) -> Result<String, CompileError> {
+pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<String, CompileError> {
     let mut out = Vec::new();
     out.push("\t.option norelax".to_string());
     out.push("\t.text".to_string());
@@ -74,6 +73,36 @@ pub fn emit_program(
                 pre_ra_schedule_stats.load_use_gaps_filled,
             );
         }
+        let mut frame_guard_baseline = None;
+        let mut frame_guard_applied = false;
+        let mut frame_guard_gate = None;
+        if options.optimize {
+            stage_start = Instant::now();
+            // PERF: Split only a bounded, proven scalar entry guard before RA.
+            // This prevents guard parameters from inheriting the callee-saved
+            // allocation required by their call-crossing steady-state uses.
+            let baseline = machine.clone();
+            let frame_guard_stats = split_machine_frame_guard_live_ranges(&mut machine);
+            frame_guard_gate = frame_guard_stats.frame_gate;
+            frame_guard_applied = frame_guard_gate.is_some();
+            if frame_guard_gate.is_some() {
+                frame_guard_baseline = Some(baseline);
+            }
+            if stage_stats {
+                print_machine_stage_stats(
+                    &function_name,
+                    "frame-guard-split",
+                    stage_start,
+                    &machine,
+                );
+                eprintln!(
+                    "machine-frame-guard\t{}\tblocks_cloned={}\tlive_ranges_split={}",
+                    function_name,
+                    frame_guard_stats.blocks_cloned,
+                    frame_guard_stats.live_ranges_split,
+                );
+            }
+        }
         stage_start = Instant::now();
         verify_machine_function(&machine)?;
         if stage_stats {
@@ -84,9 +113,48 @@ pub fn emit_program(
             GreedyMachineAllocatorConfig::default(),
         );
         stage_start = Instant::now();
-        let allocation = allocator.allocate_in_place(&mut machine);
+        let mut allocation = allocator.allocate_in_place(&mut machine);
+        let mut frame_guard_rolled_back = false;
+        if let (Some(baseline), Some(frame_gate)) = (frame_guard_baseline.take(), frame_guard_gate)
+        {
+            // PERF: Guard cloning is transactional across register allocation.
+            // A caller-saved short range is useful only when the final physical
+            // function admits the exact one-shot frame gate without spill
+            // rewriting. Otherwise retain the original CFG and allocation.
+            let mut assigned_candidate = machine.clone();
+            apply_machine_register_assignments(&mut assigned_candidate, &allocation.assignments);
+            let candidate_plan = plan_machine_frame(&assigned_candidate);
+            if stage_stats {
+                eprintln!(
+                    "machine-frame-guard-candidate\t{}\tspilled={}\trewrites={}\texpected_gate={}\tplanned_gate={}",
+                    function_name,
+                    allocation.spilled.len(),
+                    allocation.stats.rewrite_rounds,
+                    frame_gate.raw(),
+                    candidate_plan
+                        .prologue_block()
+                        .map_or_else(|| "entry".to_string(), |block| block.raw().to_string()),
+                );
+            }
+            let candidate_is_admissible = allocation.spilled.is_empty()
+                && allocation.stats.rewrite_rounds == 0
+                && matches!(candidate_plan, MachineFramePlan::ShrinkWrapped { .. })
+                && frame_plan_follows_guard_gate(&assigned_candidate, frame_gate, &candidate_plan);
+            if !candidate_is_admissible {
+                machine = baseline;
+                allocation = allocator.allocate_in_place(&mut machine);
+                frame_guard_rolled_back = true;
+            }
+        }
         if stage_stats {
             print_machine_stage_stats(&function_name, "greedy-ra", stage_start, &machine);
+            if frame_guard_applied {
+                eprintln!(
+                    "machine-frame-guard-result\t{}\trolled_back={}",
+                    function_name,
+                    usize::from(frame_guard_rolled_back),
+                );
+            }
         }
         if std::env::var_os("STARLIGHT_MACHINE_GREEDY_DUMP").is_some() {
             eprintln!("{}", dump_machine_function(&machine));

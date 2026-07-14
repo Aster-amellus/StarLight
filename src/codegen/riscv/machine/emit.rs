@@ -7,18 +7,23 @@ use crate::codegen::riscv::asm::{
 use crate::error::CompileError;
 use crate::hir::symbol::SymbolTable;
 
-use super::frame::layout_machine_frame;
+use super::frame::{layout_machine_frame, plan_machine_frame};
 use super::regalloc::{MachineBlockFrequency, estimate_machine_block_frequency};
 use super::target::{RA, S0, SP, T6, ZERO};
 use super::{
-    MachineBlockId, MachineFrameLayout, MachineFunction, MachineInst, MachineOpcode,
-    MachineOperand, MachineReg, PhysReg, PseudoOpcode, RegClass, RvOpcode, is_callee_saved,
+    MachineBlockId, MachineFrameLayout, MachineFramePlan, MachineFunction, MachineInst,
+    MachineOpcode, MachineOperand, MachineReg, PhysReg, PseudoOpcode, RegClass, RvOpcode,
+    is_callee_saved,
 };
 
 const CONDITIONAL_BRANCH_SAFE_BYTES: u64 = 3500;
 const JAL_SAFE_BYTES: u64 = 900_000;
 const LONG_BRANCH_BYTES: u64 = 16;
 const LONG_JUMP_BYTES: u64 = 16;
+// A large-offset save can require an eight-instruction `li`, one address add,
+// and the store itself. Use the true 40-byte per-operation upper bound when a
+// relocated prologue participates in branch-range planning.
+const FRAME_SEQUENCE_OP_BYTES: u64 = 40;
 
 pub fn emit_machine_function(
     function: &MachineFunction,
@@ -33,32 +38,34 @@ pub fn emit_machine_function(
         || !saved_regs.is_empty()
         || function.max_outgoing_arg_bytes > 0
         || function_uses_frame_pointer(function);
+    let frame_plan = if needs_frame {
+        plan_machine_frame(function)
+    } else {
+        MachineFramePlan::Entry
+    };
     out.push(format!("\t.globl {}", function.name));
     out.push(format!("\t.type {}, @function", function.name));
     out.push(format!("{}:", function.name));
-    if needs_frame {
-        emit_adjust_sp(&mut out, -frame.frame_size);
-        if has_calls {
-            emit_store_reg(&mut out, "ra", "sp", frame.frame_size - 8, "t6");
-        }
-        emit_store_reg(&mut out, "s0", "sp", frame.frame_size - 16, "t6");
-        emit_addi_or_li_add(&mut out, "s0", "sp", frame.frame_size, "t6");
-        for (reg, offset) in &frame.saved_int_offsets {
-            emit_store_reg(&mut out, reg.name(), "s0", *offset, "t6");
-        }
-        for (reg, offset) in &frame.saved_float_offsets {
-            emit_store_double(&mut out, reg.name(), "s0", *offset, "t6");
-        }
+    if needs_frame && matches!(frame_plan, MachineFramePlan::Entry) {
+        emit_frame_prologue(&mut out, &frame, has_calls);
     }
 
     let block_ids = layout_machine_blocks(function);
-    let branch_ranges = BranchRangePlan::new(function, &block_ids);
+    let branch_ranges = BranchRangePlan::new(
+        function,
+        &block_ids,
+        frame_plan.prologue_block(),
+        frame_prologue_size_upper_bound(&frame, has_calls),
+    );
     let mut long_branch_counter = 0usize;
     for block_id in block_ids {
         let Some(block) = function.blocks.get(block_id) else {
             return Err(CompileError::new("internal error: missing machine block"));
         };
         out.push(format!("{}:", block_label(&function.name, block_id)));
+        if frame_plan.prologue_block() == Some(block_id) {
+            emit_frame_prologue(&mut out, &frame, has_calls);
+        }
         for (inst_index, inst) in block.insts.iter().enumerate() {
             emit_inst(
                 function,
@@ -68,6 +75,7 @@ pub fn emit_machine_function(
                 block_id,
                 inst_index,
                 &mut long_branch_counter,
+                frame_plan.return_is_unframed(block_id),
                 inst,
                 &mut out,
             )?;
@@ -76,21 +84,48 @@ pub fn emit_machine_function(
 
     out.push(format!(".L_{}_epilogue:", function.name));
     if needs_frame {
-        for (reg, offset) in &frame.saved_float_offsets {
-            emit_load_double(&mut out, reg.name(), "s0", *offset, "t6");
-        }
-        for (reg, offset) in &frame.saved_int_offsets {
-            emit_load_reg(&mut out, reg.name(), "s0", *offset, "t6");
-        }
-        if has_calls {
-            emit_load_reg(&mut out, "ra", "s0", -8, "t6");
-        }
-        emit_load_reg(&mut out, "s0", "s0", -16, "t6");
-        emit_adjust_sp(&mut out, frame.frame_size);
+        emit_frame_epilogue(&mut out, &frame, has_calls);
     }
     out.push("\tret".to_string());
     out.push(format!("\t.size {}, .-{}", function.name, function.name));
     Ok(out)
+}
+
+fn emit_frame_prologue(out: &mut Vec<String>, frame: &MachineFrameLayout, has_calls: bool) {
+    emit_adjust_sp(out, -frame.frame_size);
+    if has_calls {
+        emit_store_reg(out, "ra", "sp", frame.frame_size - 8, "t6");
+    }
+    emit_store_reg(out, "s0", "sp", frame.frame_size - 16, "t6");
+    emit_addi_or_li_add(out, "s0", "sp", frame.frame_size, "t6");
+    for (reg, offset) in &frame.saved_int_offsets {
+        emit_store_reg(out, reg.name(), "s0", *offset, "t6");
+    }
+    for (reg, offset) in &frame.saved_float_offsets {
+        emit_store_double(out, reg.name(), "s0", *offset, "t6");
+    }
+}
+
+fn emit_frame_epilogue(out: &mut Vec<String>, frame: &MachineFrameLayout, has_calls: bool) {
+    for (reg, offset) in &frame.saved_float_offsets {
+        emit_load_double(out, reg.name(), "s0", *offset, "t6");
+    }
+    for (reg, offset) in &frame.saved_int_offsets {
+        emit_load_reg(out, reg.name(), "s0", *offset, "t6");
+    }
+    if has_calls {
+        emit_load_reg(out, "ra", "s0", -8, "t6");
+    }
+    emit_load_reg(out, "s0", "s0", -16, "t6");
+    emit_adjust_sp(out, frame.frame_size);
+}
+
+fn frame_prologue_size_upper_bound(frame: &MachineFrameLayout, has_calls: bool) -> u64 {
+    let operations = 3usize
+        + usize::from(has_calls)
+        + frame.saved_int_offsets.len()
+        + frame.saved_float_offsets.len();
+    operations as u64 * FRAME_SEQUENCE_OP_BYTES
 }
 
 fn layout_machine_blocks(function: &MachineFunction) -> Vec<MachineBlockId> {
@@ -224,6 +259,7 @@ fn emit_inst(
     block_id: MachineBlockId,
     inst_index: usize,
     long_branch_counter: &mut usize,
+    direct_return: bool,
     inst: &MachineInst,
     out: &mut Vec<String>,
 ) -> Result<(), CompileError> {
@@ -246,6 +282,8 @@ fn emit_inst(
             branch_ranges,
             block_id,
             inst_index,
+            long_branch_counter,
+            direct_return,
             opcode,
             inst,
             out,
@@ -260,6 +298,8 @@ fn emit_pseudo(
     branch_ranges: &BranchRangePlan,
     block_id: MachineBlockId,
     inst_index: usize,
+    long_branch_counter: &mut usize,
+    direct_return: bool,
     opcode: PseudoOpcode,
     inst: &MachineInst,
     out: &mut Vec<String>,
@@ -344,6 +384,10 @@ fn emit_pseudo(
             Ok(())
         }
         PseudoOpcode::Return => {
+            if direct_return {
+                out.push("\tret".to_string());
+                return Ok(());
+            }
             let target = format!(".L_{}_epilogue", function.name);
             if branch_ranges.needs_long_jump_to_epilogue(block_id, inst_index) {
                 emit_long_jump(out, &target);
@@ -352,13 +396,25 @@ fn emit_pseudo(
             }
             Ok(())
         }
-        PseudoOpcode::JumpTable => emit_jump_table(function, inst, out),
+        PseudoOpcode::JumpTable => emit_jump_table(
+            function,
+            branch_ranges,
+            block_id,
+            inst_index,
+            long_branch_counter,
+            inst,
+            out,
+        ),
         PseudoOpcode::ParallelCopy => emit_parallel_copy(&inst.operands, out),
     }
 }
 
 fn emit_jump_table(
     function: &MachineFunction,
+    branch_ranges: &BranchRangePlan,
+    block_id: MachineBlockId,
+    inst_index: usize,
+    long_branch_counter: &mut usize,
     inst: &MachineInst,
     out: &mut Vec<String>,
 ) -> Result<(), CompileError> {
@@ -386,10 +442,23 @@ fn emit_jump_table(
         out.push(format!("\taddw t4, {discr}, {offset_reg}"));
     }
     out.push(format!("\tli t5, {span}"));
-    out.push(format!(
-        "\tbgeu t4, t5, {}",
-        block_label(&function.name, default_target)
-    ));
+    let default_label = block_label(&function.name, default_target);
+    if branch_ranges.needs_long_conditional_branch(block_id, inst_index, default_target) {
+        // Jump-table bounds checks are ordinary B-type transfers. Keep them on
+        // the same conservative range path as explicit Machine branches so a
+        // large switch body cannot leave an out-of-range default relocation.
+        emit_long_conditional_branch(
+            out,
+            function,
+            long_branch_counter,
+            RvOpcode::Bgeu,
+            "t4",
+            "t5",
+            &default_label,
+        )?;
+    } else {
+        out.push(format!("\tbgeu t4, t5, {default_label}"));
+    }
     out.push("\tslli t4, t4, 2".to_string());
     out.push(format!("\tlla t5, {label}"));
     out.push("\tadd t4, t4, t5".to_string());
@@ -509,12 +578,23 @@ struct BranchRangePlan {
 }
 
 impl BranchRangePlan {
-    fn new(function: &MachineFunction, block_ids: &[MachineBlockId]) -> Self {
+    fn new(
+        function: &MachineFunction,
+        block_ids: &[MachineBlockId],
+        prologue_block: Option<MachineBlockId>,
+        prologue_size: u64,
+    ) -> Self {
         let mut block_offsets = BTreeMap::new();
         let mut inst_offsets = BTreeMap::new();
         let mut offset = 0u64;
         for block_id in block_ids {
             block_offsets.insert(block_id.raw(), offset);
+            // A branch to the gate label must execute the prologue, while the
+            // first Machine instruction starts after it. Account for that
+            // asymmetry when conservatively choosing long branch sequences.
+            if prologue_block == Some(*block_id) {
+                offset = offset.saturating_add(prologue_size);
+            }
             let Some(block) = function.blocks.get(*block_id) else {
                 continue;
             };
@@ -585,14 +665,19 @@ fn estimated_inst_size_upper_bound(inst: &MachineInst) -> u64 {
         MachineOpcode::Rv(_) => 4,
         MachineOpcode::Pseudo(PseudoOpcode::Copy) => 4,
         MachineOpcode::Pseudo(PseudoOpcode::LoadImm) => 32,
-        MachineOpcode::Pseudo(PseudoOpcode::LoadAddress | PseudoOpcode::FrameAddress) => 32,
-        MachineOpcode::Pseudo(PseudoOpcode::SpillLoad | PseudoOpcode::SpillStore) => 32,
+        MachineOpcode::Pseudo(PseudoOpcode::LoadAddress | PseudoOpcode::FrameAddress) => 40,
+        MachineOpcode::Pseudo(PseudoOpcode::SpillLoad | PseudoOpcode::SpillStore) => 40,
         MachineOpcode::Pseudo(PseudoOpcode::Call) => 8,
         MachineOpcode::Pseudo(PseudoOpcode::Return) => LONG_JUMP_BYTES,
-        MachineOpcode::Pseudo(PseudoOpcode::JumpTable) => 64,
+        // Two full-width `li` expansions plus the long default branch and
+        // dispatch sequence fit below this conservative text-only bound.
+        MachineOpcode::Pseudo(PseudoOpcode::JumpTable) => 128,
         MachineOpcode::Pseudo(PseudoOpcode::ParallelCopy) => {
             let pairs = inst.operands.len().div_ceil(2) as u64;
-            (pairs + 1) * 4
+            // Each copy emits at most one final move, and every independent
+            // cycle can require a scratch move. Two instructions per pair is
+            // conservative even when every pair belongs to a separate cycle.
+            pairs.saturating_mul(8)
         }
     }
 }
@@ -600,7 +685,8 @@ fn estimated_inst_size_upper_bound(inst: &MachineInst) -> u64 {
 fn load_store_inst_size_upper_bound(inst: &MachineInst) -> u64 {
     match inst.operands.get(2) {
         Some(MachineOperand::Imm(value)) if (-2048..=2047).contains(value) => 4,
-        Some(MachineOperand::Imm(_)) | Some(MachineOperand::FrameIndex(_)) => 32,
+        // Full-width `li` (32 bytes), address add, and the memory operation.
+        Some(MachineOperand::Imm(_)) | Some(MachineOperand::FrameIndex(_)) => 40,
         _ => 4,
     }
 }
@@ -657,6 +743,11 @@ fn used_callee_saved_regs(function: &MachineFunction) -> Vec<PhysReg> {
                 let MachineOperand::Reg(MachineReg::Phys(reg)) = operand else {
                     continue;
                 };
+                if is_callee_saved(*reg) && seen.insert(reg.name()) {
+                    regs.push(*reg);
+                }
+            }
+            for reg in inst.implicit_uses.iter().chain(&inst.implicit_defs) {
                 if is_callee_saved(*reg) && seen.insert(reg.name()) {
                     regs.push(*reg);
                 }
@@ -871,7 +962,34 @@ mod tests {
     use crate::hir::symbol::SymbolId;
 
     use super::*;
-    use crate::codegen::riscv::machine::target::A0;
+    use crate::codegen::riscv::machine::target::{A0, A1, A2, A3};
+
+    #[test]
+    fn parallel_copy_size_bound_covers_multiple_cycles() {
+        let inst = MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::ParallelCopy),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::reg(MachineReg::phys(A1)),
+                MachineOperand::reg(MachineReg::phys(A1)),
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::reg(MachineReg::phys(A2)),
+                MachineOperand::reg(MachineReg::phys(A3)),
+                MachineOperand::reg(MachineReg::phys(A3)),
+                MachineOperand::reg(MachineReg::phys(A2)),
+            ],
+        );
+        let mut emitted = Vec::new();
+        emit_parallel_copy(&inst.operands, &mut emitted)
+            .expect("physical parallel copy should emit");
+
+        // Each independent cycle needs its own scratch move. Branch-range
+        // planning must bound all cycles, not just one cycle for the pseudo.
+        assert!(
+            emitted.len() as u64 * 4 <= estimated_inst_size_upper_bound(&inst),
+            "emitted={emitted:?}"
+        );
+    }
 
     #[test]
     fn layout_prefers_the_deeper_loop_successor() {

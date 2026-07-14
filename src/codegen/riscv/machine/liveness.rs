@@ -375,7 +375,7 @@ fn merge_segments(segments: &[MachineLiveSegment]) -> Vec<MachineLiveSegment> {
     result
 }
 
-fn collect_inst_accesses(inst: &MachineInst) -> Vec<MachineRegAccess> {
+pub(super) fn collect_inst_accesses(inst: &MachineInst) -> Vec<MachineRegAccess> {
     let mut accesses = Vec::new();
     match inst.opcode {
         super::MachineOpcode::Rv(opcode) => match opcode.profile() {
