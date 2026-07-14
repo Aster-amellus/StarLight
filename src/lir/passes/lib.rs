@@ -19,6 +19,9 @@ pub fn run_lir_cleanup(program: &mut LirProgram) -> Result<(), CompileError> {
 }
 
 fn cleanup_function(function: &mut LirFunction) {
+    // Loop-wide address hoisting has a bounded register-pressure budget. Run
+    // it once so the cleanup fixed point cannot replenish that budget.
+    address_hoist::hoist_loop_invariant_index_bases(function);
     loop {
         let mut changed = false;
         changed |= address_hoist::hoist_repeated_index_bases(function);
