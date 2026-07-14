@@ -14,10 +14,10 @@ use self::machine::{
     GreedyMachineAllocator, GreedyMachineAllocatorConfig, MachineFramePlan, Rv64GcTarget,
     apply_machine_register_assignments, combine_machine_producer_copies, dump_machine_function,
     emit_machine_function, fold_physical_producer_copies, forward_redundant_spill_reloads,
-    fuse_machine_compare_branches, lower_lir_function_to_machine, plan_machine_frame,
-    rotate_machine_loop_branches, schedule_machine_function, schedule_machine_function_post_ra,
-    schedule_machine_function_pre_ra, split_machine_frame_guard_live_ranges,
-    verify_machine_function,
+    fuse_machine_compare_branches, hoist_machine_loop_constants, lower_lir_function_to_machine,
+    plan_machine_frame, rotate_machine_loop_branches, schedule_machine_function,
+    schedule_machine_function_post_ra, schedule_machine_function_pre_ra,
+    split_machine_frame_guard_live_ranges, verify_machine_function,
 };
 
 pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<String, CompileError> {
@@ -56,6 +56,29 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
                 "machine-loop-branch\t{}\tloops_rotated={}",
                 function_name, loop_branch_stats.loops_rotated,
             );
+        }
+        if options.optimize {
+            stage_start = Instant::now();
+            let loop_constant_stats = hoist_machine_loop_constants(&mut machine);
+            if stage_stats {
+                print_machine_stage_stats(&function_name, "loop-invariant", stage_start, &machine);
+            }
+            if std::env::var_os("STARLIGHT_MACHINE_LOOP_STATS").is_some() {
+                eprintln!(
+                    "machine-loop-invariant\t{}\treject_cfg={}\tloops_seen={}\tcandidates_seen={}\tconstants_hoisted={}\treject_preheader={}\treject_call={}\treject_non_unique_def={}\treject_external_use={}\treject_use_order={}\treject_pressure={}",
+                    function_name,
+                    loop_constant_stats.rejected_cfg,
+                    loop_constant_stats.loops_seen,
+                    loop_constant_stats.candidates_seen,
+                    loop_constant_stats.constants_hoisted,
+                    loop_constant_stats.rejected_preheader,
+                    loop_constant_stats.rejected_call,
+                    loop_constant_stats.rejected_non_unique_def,
+                    loop_constant_stats.rejected_external_use,
+                    loop_constant_stats.rejected_use_order,
+                    loop_constant_stats.rejected_pressure,
+                );
+            }
         }
         stage_start = Instant::now();
         // PERF: At -O1, schedule the dependency DAG while values are still virtual

@@ -2,9 +2,9 @@ use starlight_compiler::codegen::riscv::machine::{
     GreedyMachineAllocator, GreedyMachineAllocatorConfig, MachineFramePlan, MachineFunction,
     MachineInst, MachineOpcode, MachineOperand, MachineReg, PseudoOpcode, RegClass, Rv64GcTarget,
     RvOpcode, emit_machine_function, fold_physical_producer_copies,
-    forward_redundant_spill_reloads, lower_lir_function_to_machine, plan_machine_frame,
-    rewrite_machine_spills, rotate_machine_loop_branches, schedule_machine_function,
-    schedule_machine_function_post_ra, schedule_machine_function_pre_ra,
+    forward_redundant_spill_reloads, hoist_machine_loop_constants, lower_lir_function_to_machine,
+    plan_machine_frame, rewrite_machine_spills, rotate_machine_loop_branches,
+    schedule_machine_function, schedule_machine_function_post_ra, schedule_machine_function_pre_ra,
     split_machine_frame_guard_live_ranges,
     target::{A0, A1, A2, A3, A4, A5, S0, S1, T0, T1, ZERO},
     verify_machine_function,
@@ -1170,6 +1170,592 @@ fn machine_loop_rotation_rejects_body_entry_that_bypasses_guard() {
     assert_eq!(
         function.blocks.get(body).unwrap().insts,
         vec![jump_to(header)]
+    );
+}
+
+#[test]
+fn machine_loop_constant_hoist_moves_large_immediate_to_unique_preheader() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let preheader = function.entry;
+    let loop_block = function.append_block(Some("loop".to_string()));
+    let exit = function.append_block(Some("exit".to_string()));
+    let stride = function.add_vreg(RegClass::Int, None, Some("stride".to_string()));
+    let address = function.add_vreg(RegClass::Int, None, Some("address".to_string()));
+    let next_address = function.add_vreg(RegClass::Int, None, Some("next_address".to_string()));
+    let induction = function.add_vreg(RegClass::Int, None, Some("induction".to_string()));
+    let limit = function.add_vreg(RegClass::Int, None, Some("limit".to_string()));
+    let load_stride = MachineInst::new(
+        MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+        vec![
+            MachineOperand::reg(MachineReg::virt(stride)),
+            MachineOperand::imm(4096),
+        ],
+    );
+
+    function.append_inst(
+        preheader,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Bge),
+            vec![
+                MachineOperand::reg(MachineReg::virt(induction)),
+                MachineOperand::reg(MachineReg::virt(limit)),
+                MachineOperand::block(exit),
+            ],
+        ),
+    );
+    function.append_inst(preheader, jump_to(loop_block));
+    function.append_inst(loop_block, load_stride.clone());
+    function.append_inst(
+        loop_block,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Add),
+            vec![
+                MachineOperand::reg(MachineReg::virt(next_address)),
+                MachineOperand::reg(MachineReg::virt(address)),
+                MachineOperand::reg(MachineReg::virt(stride)),
+            ],
+        ),
+    );
+    function.append_inst(
+        loop_block,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Blt),
+            vec![
+                MachineOperand::reg(MachineReg::virt(induction)),
+                MachineOperand::reg(MachineReg::virt(limit)),
+                MachineOperand::block(loop_block),
+            ],
+        ),
+    );
+    function.append_inst(loop_block, jump_to(exit));
+
+    let stats = hoist_machine_loop_constants(&mut function);
+    assert_eq!(stats.constants_hoisted, 1);
+    assert_eq!(
+        function.blocks.get(preheader).unwrap().insts,
+        vec![
+            load_stride,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Bge),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(induction)),
+                    MachineOperand::reg(MachineReg::virt(limit)),
+                    MachineOperand::block(exit),
+                ],
+            ),
+            jump_to(loop_block),
+        ]
+    );
+    assert!(
+        function
+            .blocks
+            .get(loop_block)
+            .unwrap()
+            .insts
+            .iter()
+            .all(|inst| inst.opcode != MachineOpcode::Pseudo(PseudoOpcode::LoadImm))
+    );
+
+    // A second pass sees no loop-local definition and therefore makes no change.
+    assert_eq!(
+        hoist_machine_loop_constants(&mut function).constants_hoisted,
+        0
+    );
+}
+
+#[test]
+fn machine_loop_constant_hoist_rejects_value_used_after_loop() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let loop_block = function.append_block(Some("loop".to_string()));
+    let exit = function.append_block(Some("exit".to_string()));
+    let stride = function.add_vreg(RegClass::Int, None, Some("stride".to_string()));
+    let sink = function.add_vreg(RegClass::Int, None, Some("sink".to_string()));
+    let predicate = function.add_vreg(RegClass::Int, None, Some("predicate".to_string()));
+    let load_stride = MachineInst::new(
+        MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+        vec![
+            MachineOperand::reg(MachineReg::virt(stride)),
+            MachineOperand::imm(4096),
+        ],
+    );
+
+    function.append_inst(function.entry, jump_to(loop_block));
+    function.append_inst(loop_block, load_stride.clone());
+    function.append_inst(
+        loop_block,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Add),
+            vec![
+                MachineOperand::reg(MachineReg::virt(sink)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::reg(MachineReg::virt(stride)),
+            ],
+        ),
+    );
+    function.append_inst(
+        loop_block,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Beq),
+            vec![
+                MachineOperand::reg(MachineReg::virt(predicate)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(loop_block),
+            ],
+        ),
+    );
+    function.append_inst(loop_block, jump_to(exit));
+    function.append_inst(
+        exit,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Add),
+            vec![
+                MachineOperand::reg(MachineReg::virt(sink)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::reg(MachineReg::virt(stride)),
+            ],
+        ),
+    );
+
+    let stats = hoist_machine_loop_constants(&mut function);
+    assert_eq!(stats.constants_hoisted, 0);
+    assert_eq!(stats.rejected_external_use, 1);
+    assert_eq!(
+        function.blocks.get(loop_block).unwrap().insts[0],
+        load_stride
+    );
+}
+
+#[test]
+fn machine_loop_constant_hoist_rejects_use_before_definition() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let loop_block = function.append_block(Some("loop".to_string()));
+    let stride = function.add_vreg(RegClass::Int, None, Some("stride".to_string()));
+    let sink = function.add_vreg(RegClass::Int, None, Some("sink".to_string()));
+    let load_stride = MachineInst::new(
+        MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+        vec![
+            MachineOperand::reg(MachineReg::virt(stride)),
+            MachineOperand::imm(4096),
+        ],
+    );
+
+    function.append_inst(function.entry, jump_to(loop_block));
+    function.append_inst(
+        loop_block,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Add),
+            vec![
+                MachineOperand::reg(MachineReg::virt(sink)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::reg(MachineReg::virt(stride)),
+            ],
+        ),
+    );
+    function.append_inst(loop_block, load_stride.clone());
+    function.append_inst(loop_block, jump_to(loop_block));
+
+    // Reading the old loop-carried value before redefining it is not invariant
+    // materialization, even when the defining instruction itself is constant.
+    let stats = hoist_machine_loop_constants(&mut function);
+    assert_eq!(stats.constants_hoisted, 0);
+    assert_eq!(stats.rejected_use_order, 1);
+    assert_eq!(
+        function.blocks.get(loop_block).unwrap().insts[1],
+        load_stride
+    );
+}
+
+#[test]
+fn machine_loop_constant_hoist_rejects_multiple_definitions() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let loop_block = function.append_block(Some("loop".to_string()));
+    let stride = function.add_vreg(RegClass::Int, None, Some("stride".to_string()));
+    let sink = function.add_vreg(RegClass::Int, None, Some("sink".to_string()));
+    let load_stride = MachineInst::new(
+        MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+        vec![
+            MachineOperand::reg(MachineReg::virt(stride)),
+            MachineOperand::imm(4096),
+        ],
+    );
+
+    function.append_inst(function.entry, jump_to(loop_block));
+    function.append_inst(loop_block, load_stride.clone());
+    function.append_inst(loop_block, load_stride.clone());
+    function.append_inst(
+        loop_block,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Add),
+            vec![
+                MachineOperand::reg(MachineReg::virt(sink)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::reg(MachineReg::virt(stride)),
+            ],
+        ),
+    );
+    function.append_inst(loop_block, jump_to(loop_block));
+
+    let stats = hoist_machine_loop_constants(&mut function);
+    assert_eq!(stats.constants_hoisted, 0);
+    assert_eq!(stats.rejected_non_unique_def, 2);
+    assert_eq!(
+        function
+            .blocks
+            .get(loop_block)
+            .unwrap()
+            .insts
+            .iter()
+            .filter(|inst| **inst == load_stride)
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn machine_loop_constant_hoist_rejects_loop_with_call() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let loop_block = function.append_block(Some("loop".to_string()));
+    let stride = function.add_vreg(RegClass::Int, None, Some("stride".to_string()));
+    let sink = function.add_vreg(RegClass::Int, None, Some("sink".to_string()));
+    let load_stride = MachineInst::new(
+        MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+        vec![
+            MachineOperand::reg(MachineReg::virt(stride)),
+            MachineOperand::imm(4096),
+        ],
+    );
+
+    function.append_inst(function.entry, jump_to(loop_block));
+    function.append_inst(loop_block, load_stride.clone());
+    function.append_inst(
+        loop_block,
+        MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Call), Vec::new()),
+    );
+    function.append_inst(
+        loop_block,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Add),
+            vec![
+                MachineOperand::reg(MachineReg::virt(sink)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::reg(MachineReg::virt(stride)),
+            ],
+        ),
+    );
+    function.append_inst(loop_block, jump_to(loop_block));
+
+    let stats = hoist_machine_loop_constants(&mut function);
+    assert_eq!(stats.constants_hoisted, 0);
+    assert_eq!(stats.rejected_call, 1);
+    assert_eq!(
+        function.blocks.get(loop_block).unwrap().insts[0],
+        load_stride
+    );
+}
+
+#[test]
+fn machine_loop_constant_hoist_rejects_multiple_outside_predecessors() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let loop_block = function.append_block(Some("loop".to_string()));
+    let bypass = function.append_block(Some("bypass".to_string()));
+    let stride = function.add_vreg(RegClass::Int, None, Some("stride".to_string()));
+    let sink = function.add_vreg(RegClass::Int, None, Some("sink".to_string()));
+    let predicate = function.add_vreg(RegClass::Int, None, Some("predicate".to_string()));
+    let load_stride = MachineInst::new(
+        MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+        vec![
+            MachineOperand::reg(MachineReg::virt(stride)),
+            MachineOperand::imm(4096),
+        ],
+    );
+
+    function.append_inst(
+        function.entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Beq),
+            vec![
+                MachineOperand::reg(MachineReg::virt(predicate)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(loop_block),
+            ],
+        ),
+    );
+    function.append_inst(function.entry, jump_to(bypass));
+    function.append_inst(bypass, jump_to(loop_block));
+    function.append_inst(loop_block, load_stride.clone());
+    function.append_inst(
+        loop_block,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Add),
+            vec![
+                MachineOperand::reg(MachineReg::virt(sink)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::reg(MachineReg::virt(stride)),
+            ],
+        ),
+    );
+    function.append_inst(loop_block, jump_to(loop_block));
+
+    let stats = hoist_machine_loop_constants(&mut function);
+    assert_eq!(stats.constants_hoisted, 0);
+    assert_eq!(stats.rejected_preheader, 1);
+    assert_eq!(
+        function.blocks.get(loop_block).unwrap().insts[0],
+        load_stride
+    );
+}
+
+#[test]
+fn machine_loop_constant_hoist_rejects_incomplete_cfg_outside_candidate_blocks() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let loop_block = function.append_block(Some("loop".to_string()));
+    let alternate = function.append_block(Some("alternate".to_string()));
+    let sparse_target = function.append_block(Some("sparse_target".to_string()));
+    let exit = function.append_block(Some("exit".to_string()));
+    let stride = function.add_vreg(RegClass::Int, None, Some("stride".to_string()));
+    let sink = function.add_vreg(RegClass::Int, None, Some("sink".to_string()));
+    let predicate = function.add_vreg(RegClass::Int, None, Some("predicate".to_string()));
+    let case_value = function.add_vreg(RegClass::Int, None, Some("case_value".to_string()));
+    let forwarded = function.add_vreg(RegClass::Int, None, Some("forwarded".to_string()));
+    let load_stride = MachineInst::new(
+        MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+        vec![
+            MachineOperand::reg(MachineReg::virt(stride)),
+            MachineOperand::imm(4096),
+        ],
+    );
+
+    function.append_inst(
+        function.entry,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+            vec![
+                MachineOperand::reg(MachineReg::virt(forwarded)),
+                MachineOperand::imm(7),
+            ],
+        ),
+    );
+    function.append_inst(
+        function.entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Beq),
+            vec![
+                MachineOperand::reg(MachineReg::virt(predicate)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(alternate),
+            ],
+        ),
+    );
+    function.append_inst(function.entry, jump_to(loop_block));
+    function.append_inst(
+        alternate,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Beq),
+            vec![
+                MachineOperand::reg(MachineReg::virt(predicate)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(sparse_target),
+            ],
+        ),
+    );
+    function.append_inst(
+        alternate,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+            vec![
+                MachineOperand::reg(MachineReg::virt(case_value)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+    function.append_inst(alternate, jump_to(exit));
+    function.append_inst(
+        sparse_target,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Add),
+            vec![
+                MachineOperand::reg(MachineReg::virt(sink)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::reg(MachineReg::virt(forwarded)),
+            ],
+        ),
+    );
+    function.append_inst(sparse_target, jump_to(exit));
+    function.append_inst(loop_block, load_stride.clone());
+    function.append_inst(
+        loop_block,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Add),
+            vec![
+                MachineOperand::reg(MachineReg::virt(sink)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::reg(MachineReg::virt(stride)),
+            ],
+        ),
+    );
+    function.append_inst(loop_block, jump_to(loop_block));
+
+    // The candidate preheader and loop have complete successor sets, but the
+    // alternate block hides a path on which `forwarded` remains live. Extending
+    // `stride` in the preheader would let incomplete RA liveness assign both
+    // values the same register, so any function-level mismatch disables motion.
+    let stats = hoist_machine_loop_constants(&mut function);
+    assert_eq!(stats.constants_hoisted, 0);
+    assert_eq!(stats.rejected_cfg, 1);
+    assert_eq!(
+        function.blocks.get(loop_block).unwrap().insts[0],
+        load_stride
+    );
+}
+
+#[test]
+fn machine_loop_constant_hoist_rejects_sparse_self_edge_missing_from_liveness() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let loop_block = function.append_block(Some("loop".to_string()));
+    let exit = function.append_block(Some("exit".to_string()));
+    let stride = function.add_vreg(RegClass::Int, None, Some("stride".to_string()));
+    let sink = function.add_vreg(RegClass::Int, None, Some("sink".to_string()));
+    let predicate = function.add_vreg(RegClass::Int, None, Some("predicate".to_string()));
+    let case_value = function.add_vreg(RegClass::Int, None, Some("case_value".to_string()));
+    let load_stride = MachineInst::new(
+        MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+        vec![
+            MachineOperand::reg(MachineReg::virt(stride)),
+            MachineOperand::imm(4096),
+        ],
+    );
+
+    function.append_inst(function.entry, jump_to(loop_block));
+    function.append_inst(loop_block, load_stride.clone());
+    function.append_inst(
+        loop_block,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Add),
+            vec![
+                MachineOperand::reg(MachineReg::virt(sink)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::reg(MachineReg::virt(stride)),
+            ],
+        ),
+    );
+    function.append_inst(
+        loop_block,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Beq),
+            vec![
+                MachineOperand::reg(MachineReg::virt(predicate)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(exit),
+            ],
+        ),
+    );
+    function.append_inst(
+        loop_block,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+            vec![
+                MachineOperand::reg(MachineReg::virt(case_value)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+    function.append_inst(loop_block, jump_to(loop_block));
+
+    // Canonical liveness sees the tail self edge, but stops at the intervening
+    // LoadImm and misses the alternate exit. A contains-only gate would pass
+    // even though values live on that exit can interfere at the insertion.
+    let stats = hoist_machine_loop_constants(&mut function);
+    assert_eq!(stats.constants_hoisted, 0);
+    assert_eq!(stats.rejected_cfg, 1);
+    assert_eq!(
+        function.blocks.get(loop_block).unwrap().insts[0],
+        load_stride
+    );
+}
+
+#[test]
+fn machine_loop_constant_hoist_rolls_back_only_the_pressure_exceeding_candidate() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let loop_block = function.append_block(Some("loop".to_string()));
+    let first_stride = function.add_vreg(RegClass::Int, None, Some("first_stride".to_string()));
+    let second_stride = function.add_vreg(RegClass::Int, None, Some("second_stride".to_string()));
+    let sink = function.add_vreg(RegClass::Int, None, Some("sink".to_string()));
+    let mut copies = Vec::new();
+    let mut temporary_defs = Vec::new();
+    for index in 0..22 {
+        let destination =
+            function.add_vreg(RegClass::Int, None, Some(format!("destination_{index}")));
+        let source = function.add_vreg(RegClass::Int, None, Some(format!("source_{index}")));
+        temporary_defs.push(MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+            vec![
+                MachineOperand::reg(MachineReg::virt(source)),
+                MachineOperand::imm(index),
+            ],
+        ));
+        copies.push(MachineOperand::reg(MachineReg::virt(destination)));
+        copies.push(MachineOperand::reg(MachineReg::virt(source)));
+    }
+    let load_first_stride = MachineInst::new(
+        MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+        vec![
+            MachineOperand::reg(MachineReg::virt(first_stride)),
+            MachineOperand::imm(4096),
+        ],
+    );
+    let load_second_stride = MachineInst::new(
+        MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+        vec![
+            MachineOperand::reg(MachineReg::virt(second_stride)),
+            MachineOperand::imm(8192),
+        ],
+    );
+
+    function.append_inst(function.entry, jump_to(loop_block));
+    for inst in temporary_defs {
+        function.append_inst(loop_block, inst);
+    }
+    function.append_inst(
+        loop_block,
+        MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::ParallelCopy), copies),
+    );
+    function.append_inst(loop_block, load_first_stride.clone());
+    function.append_inst(
+        loop_block,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Add),
+            vec![
+                MachineOperand::reg(MachineReg::virt(sink)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::reg(MachineReg::virt(first_stride)),
+            ],
+        ),
+    );
+    function.append_inst(loop_block, load_second_stride.clone());
+    function.append_inst(
+        loop_block,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Add),
+            vec![
+                MachineOperand::reg(MachineReg::virt(sink)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::reg(MachineReg::virt(second_stride)),
+            ],
+        ),
+    );
+    function.append_inst(loop_block, jump_to(loop_block));
+
+    let stats = hoist_machine_loop_constants(&mut function);
+    assert_eq!(stats.constants_hoisted, 1);
+    assert_eq!(stats.rejected_pressure, 1);
+    let preheader_insts = &function.blocks.get(function.entry).unwrap().insts;
+    assert!(preheader_insts.contains(&load_first_stride));
+    assert!(!preheader_insts.contains(&load_second_stride));
+    let loop_insts = &function.blocks.get(loop_block).unwrap().insts;
+    assert!(!loop_insts.contains(&load_first_stride));
+    assert!(
+        loop_insts.contains(&load_second_stride),
+        "the rejected candidate must be restored at its original loop position"
     );
 }
 

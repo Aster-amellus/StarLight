@@ -12,6 +12,8 @@ pub mod frame;
 pub mod ir;
 #[path = "machine/liveness.rs"]
 pub mod liveness;
+#[path = "machine/loop_invariant.rs"]
+pub mod loop_invariant;
 #[path = "machine/lower.rs"]
 pub mod lower;
 #[path = "machine/matrix.rs"]
@@ -50,6 +52,7 @@ pub use liveness::{
     MachineBlockLiveness, MachineLiveInterval, MachineLiveIntervals, MachineLiveSegment,
     MachineRegAccess, analyze_machine_liveness,
 };
+pub use loop_invariant::{MachineLoopInvariantStats, hoist_machine_loop_constants};
 pub use lower::lower_lir_function_to_machine;
 pub use matrix::{MachineAllocationError, MachineAllocationInterference, MachineAllocationMatrix};
 pub use opcode::{MachineOpcode, OperandProfile, PseudoOpcode, RvExtension, RvOpcode};
