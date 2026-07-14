@@ -188,7 +188,9 @@ CSE。更高阶的 SSA range/SCEV/memory analyses 还没有引入。
 
 `src/mir/core.rs` 是 MIR pass 的共享 helper façade。它只承载跨 pass 复用的
 基础设施：CFG edge/successor 工具、表达式小构造器、operand/place 遍历、
-block/local remap、loop preheader/loop facts 和 pass stats。pass 仍然负责
+block/local remap、loop preheader/loop facts、供代码增长型 loop transform 使用的
+MIR integer/pointer peak-live 估计，以及 pass stats。peak-live 只是变换前的保守
+admission gate，最终仍必须检查 GreedyRA 的 spill/reload/store。pass 仍然负责
 自己的 candidate、legality、profitability 和 rewrite 逻辑；不要把具体优化规则
 塞进 `mir/core`。
 
@@ -801,6 +803,7 @@ RISC-V backend: target-specific peephole and ABI lowering
   这覆盖 RISC-V1 `transpose*` 中 `curr = matrix[src]; matrix[dst] = curr;
   matrix[src] = curr;` 的冗余源地址 store；
 - `LoopOptimizerPipeline`：把 `loop-simplify`、global load hoist、`licm`、
+  stencil interior versioning、branch-aware reduction jam、
   `loop-unroll-and-jam`、`loop-reduce`、`indvars` 和后续 cheap scalar cleanup
   作为一个最多两轮的
   fixed-point group 运行。group 内复用同一个 `MirPassContext`，child pass
@@ -819,6 +822,15 @@ RISC-V backend: target-specific peephole and ABI lowering
   CFG；变换只克隆一次 call edge 和至多 4 条 latch statement，使 steady path
   不再执行恒真的 compare/branch。call 参数同时受 8 个参数和 24 个 place/operand
   node 的增长预算约束；每个函数命中一次后立即停止，避免继续消费旧 CFG/SCEV；
+- `LoopModularRecurrenceCollapse`：在 late cleanup 的第二次 `SimplifyCfg` 后识别
+  单块纯递推 `x = (x + C) % D` 与 0-based unit induction。它原样保留第一次
+  wrapping add/remainder，再把有界的剩余迭代汇总为 `remaining*C`、一次 add 和
+  一次 remainder，从 CFG 中删除热 backedge。合法性要求正数 `0 < C < D`、支配
+  且重入必经的 induction 初始化、可沿唯一 copy/remainder 定义链证明的 trip
+  上界、所有汇总中间值均可表示为 i32、无 address-taken/内存/call/额外 statement，
+  并对 exit live-out 做精确修复；最后一次 pre-remainder add 若 live-out 则拒绝。
+  pass 不新增 local，每函数改写一次后停止使用旧 CFG/LoopInfo，且可用
+  `STARLIGHT_DISABLE_LOOP_MODULAR_RECURRENCE_COLLAPSE` 做 on/off 二分；
 - `LoopSimplify`：为 natural loop 插入唯一 preheader，必要时拆开从 loop 外
   进入 header 的条件边；当前不重写 latch 或 dedicated exits；
 - `LoopGlobalValueHoist`：在 `loop-simplify` 之后、`licm` 之前运行，把
@@ -873,6 +885,32 @@ RISC-V backend: target-specific peephole and ABI lowering
   就以 `rejected_pressure` 拒绝。每次改写后立即停止消费旧 CFG/LoopNest/SCEV
   snapshot；`STARLIGHT_DISABLE_LOOP_UNROLL_AND_JAM` 可用于二分，stats 会分别
   记录 control/body/latch/scalar/dependence/pressure 拒绝原因；
+- `LoopBranchReductionJam` / `loop-branch-reduction-jam`：处理带纯条件 diamond
+  的两层 crossed matrix reduction。它把相邻两个输出列放进同一个 inner loop，
+  共享与列无关的 predicate 输入、归约输入和 inner loop control；两条 lane 的
+  predicate 与 accumulator 仍保持独立。CFG 为 lane-one 保留 shared/unshared
+  两条路径，所以只有至少一个 predicate 为真时才读取归约公共值，both-false
+  路径不会投机 load。legality 要求两个循环均从 0 开始、步长 1、共享同一
+  loop-invariant bound，predicate 精确为纯 i32 `mul % 2 == 0`，true edge 精确为
+  一个 crossed matrix MAC，三个二维对象有 AliasFacts 可证明的互异 base，且没有
+  call、store、额外控制流或 lane-private live-out。原 outer header 先证明
+  `j < bound`，再计算 `j + 1`；失败边进入原 step-1 body，因而 odd tail 与 i32
+  边界均保留。变换同样经过 MIR peak-live gate，并在一次命中后停止使用旧分析；
+  `STARLIGHT_DISABLE_LOOP_BRANCH_REDUCTION_JAM` 可独立做 on/off 汇编比较；
+- `LoopStencilInteriorVersioning` / `loop-stencil-interior-versioning`：识别严格的
+  四层 `row/column/kernel-row/kernel-column` 奇数方形 stencil，把每个输出点版本化
+  为 check-free interior tap loop 与原 boundary-checked slow loop。它只接受四个
+  0-based unit induction、相同 row/column bound、相同常量奇数 kernel extent、
+  精确 `rr = row + kr - pad` / `cc = column + kc - pad`、完整的四个短路 bounds
+  guard，以及 `extent = 2 * pad + 1`。dispatch 必须先证明 `N >= extent`，之后才
+  计算 `N - pad`；`pad <= row,column < N-pad` 与 tap 域共同证明 fast path 中四个
+  坐标 branch 可全部删除。slow path 原样保留 small-N 和边界语义；clone statement
+  数、dispatch live pressure 和 guard local 的唯一 def/use 都有硬门槛；直接常量
+  `N < extent` 会在 clone 前作为空 fast domain 拒绝。坐标 affine 展开保留 statement
+  位置，同 block 依赖必须先定义后使用；片段外常量必须是函数内唯一 reaching def，
+  且在同 block 位于 use 前或从其他 block 严格支配 use。compiler-owned marker 绑定到
+  原 slow nest 的 unique-preheader/dispatch edge，防止两轮 loop fixed point 重复
+  版本化，同时不阻止同一函数中的另一个独立 stencil；
 - `LoopStrengthReduce` / `loop-reduce`：在可证明安全的循环中把重复数组地址计算
   降成递推地址，当前覆盖保守的自然循环、部分条件 latch、邻接 index 和
   `row + col` 这类 loop-invariant prefix flat index，也接受正整数常量 scale
@@ -887,8 +925,12 @@ RISC-V backend: target-specific peephole and ABI lowering
   每轮重复 row-base 和 column offset 计算；此外，如果同一 induction 已有一个
   原始地址形状确为 nested、stride 大于 1 且自身可盈利的 single-use row cursor，
   则最多额外接纳一个 nested stride-1 co-walker；flat affine prefix 在规范化后
-  形成的合成 nested target 不具备 anchor 资格，整个 cohort 仍受 4 个 key 上限
-  约束。没有上述 cohort/anchor 的单个 stride-1 候选仍拒绝，避免给简单行扫描
+  形成的合成 nested target 不具备 anchor 资格，整个 cohort 仍受 4 个实际
+  loop-carried cursor 上限约束。这个上限在 constant-prefix 合并后计算；rewrite
+  会先在克隆 statement 上执行与正式改写相同的 place 选择，删除已被完整 nested
+  cursor 遮蔽、正式改写后不会出现的 parent cursor（例如 `A[k]` 位于已改写的
+  `A[k][j]` 之下）。只有这样得到的真实 cursor 集合不超过上限时，才保留可选的
+  mixed co-walker。没有上述 cohort/anchor 的单个 stride-1 候选仍拒绝，避免给简单行扫描
   增加额外 live pointer；绕过 preheader 的 reentry 和含 call 的 loop 仍拒绝，避免
   指针状态错误或跨 call live range 增加 callee-saved 压力；该 pass 现在
   允许小型 branchy innermost loop，不再要求 loop body 必须接近线性 CFG，
@@ -906,7 +948,9 @@ RISC-V backend: target-specific peephole and ABI lowering
   RV64GC imm12 的 `[-2048, 2047]` 范围内时，只保留一个 loop-carried cursor，
   另一个访问固定复用删除候选时选中的同一 anchor。侧路定义、多定义、seed 前
   root 改写、不同 base/stride 和超出 immediate 范围的候选保持独立，
-  `constant_prefix_cursors_coalesced` 记录实际合并数。该 pass
+  `constant_prefix_cursors_coalesced` 记录实际合并数，
+  `shadowed_cursor_candidates_pruned` 与 `mixed_cowalk_candidates_retained/dropped`
+  记录寄存器压力门的最终决策。该 pass
   还请求 `LoopAccessAnalysis` 并记录 `loop_accesses_seen`，用于判断真实
   performance case 中有多少 indexed access 已进入 affine memory-access 事实链；
 - `IndVarSimplify` / `indvars`：消费 `ScevAnalysis` 的 `{start,+,step}`，只在
