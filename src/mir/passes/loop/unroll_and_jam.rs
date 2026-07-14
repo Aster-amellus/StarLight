@@ -6,12 +6,10 @@ use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::alias::{AliasFacts, MemoryBase};
 use crate::mir::analysis::scev::{ScevAnalysis, ScevValue};
 use crate::mir::core::expr::{const_i32, copy_local};
+use crate::mir::core::liveness::peak_integer_pressure;
 use crate::mir::core::loop_shape::unique_goto_preheader;
 use crate::mir::core::remap::{LocalMap, remap_operand, remap_statement};
-use crate::mir::core::visit::{
-    statement_reads_local, terminator_reads_local, visit_statement_use_locals,
-    visit_terminator_use_locals,
-};
+use crate::mir::core::visit::{statement_reads_local, terminator_reads_local};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
@@ -328,156 +326,6 @@ fn match_candidate(
         output: latch.output,
         outer_update_temp: latch.outer_update_temp,
     })
-}
-
-#[derive(Clone, Default, PartialEq, Eq)]
-struct BlockLocalLiveness {
-    uses: HashSet<LocalId>,
-    defs: HashSet<LocalId>,
-    live_in: HashSet<LocalId>,
-    live_out: HashSet<LocalId>,
-}
-
-fn peak_integer_pressure(
-    function: &MirFunction,
-    cfg: &crate::mir::analysis::Cfg,
-    measured_blocks: &HashSet<BasicBlockId>,
-) -> usize {
-    let mut liveness = function
-        .blocks
-        .iter()
-        .map(|(_, block)| {
-            let mut data = BlockLocalLiveness::default();
-            for statement in &block.statements {
-                let mut uses = Vec::new();
-                visit_statement_use_locals(statement, &mut |local| uses.push(local));
-                for local in uses {
-                    if !data.defs.contains(&local) {
-                        data.uses.insert(local);
-                    }
-                }
-                if let Some(local) = statement_defined_local(statement) {
-                    data.defs.insert(local);
-                }
-            }
-            let mut uses = Vec::new();
-            visit_terminator_use_locals(&block.terminator, &mut |local| uses.push(local));
-            for local in uses {
-                if !data.defs.contains(&local) {
-                    data.uses.insert(local);
-                }
-            }
-            if let Some(local) = terminator_defined_local(&block.terminator) {
-                data.defs.insert(local);
-            }
-            data
-        })
-        .collect::<Vec<_>>();
-    let block_ids = function
-        .blocks
-        .iter()
-        .map(|(block_id, _)| block_id)
-        .collect::<Vec<_>>();
-
-    loop {
-        let mut changed = false;
-        for block_id in block_ids.iter().rev().copied() {
-            let index = block_id.raw() as usize;
-            let mut live_out = HashSet::new();
-            for successor in cfg.successors(block_id) {
-                if let Some(successor_data) = liveness.get(successor.raw() as usize) {
-                    live_out.extend(successor_data.live_in.iter().copied());
-                }
-            }
-            let mut live_in = liveness[index].uses.clone();
-            live_in.extend(
-                live_out
-                    .iter()
-                    .filter(|local| !liveness[index].defs.contains(local))
-                    .copied(),
-            );
-            if live_in != liveness[index].live_in || live_out != liveness[index].live_out {
-                liveness[index].live_in = live_in;
-                liveness[index].live_out = live_out;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    let mut peak = 0;
-    for block_id in measured_blocks {
-        let Some(block) = function.blocks.get(*block_id) else {
-            continue;
-        };
-        let Some(data) = liveness.get(block_id.raw() as usize) else {
-            continue;
-        };
-        let mut live = data.live_out.clone();
-        apply_terminator_liveness(&block.terminator, &mut live);
-        peak = peak.max(integer_live_count(function, &live));
-        for statement in block.statements.iter().rev() {
-            if let Some(local) = statement_defined_local(statement) {
-                live.remove(&local);
-            }
-            visit_statement_use_locals(statement, &mut |local| {
-                live.insert(local);
-            });
-            peak = peak.max(integer_live_count(function, &live));
-        }
-    }
-    peak
-}
-
-fn apply_terminator_liveness(terminator: &Terminator, live: &mut HashSet<LocalId>) {
-    if let Some(local) = terminator_defined_local(terminator) {
-        live.remove(&local);
-    }
-    visit_terminator_use_locals(terminator, &mut |local| {
-        live.insert(local);
-    });
-}
-
-fn statement_defined_local(statement: &Statement) -> Option<LocalId> {
-    match statement {
-        Statement::Assign {
-            place: Place::Local(local),
-            ..
-        }
-        | Statement::ZeroInit {
-            place: Place::Local(local),
-            ..
-        } => Some(*local),
-        Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => None,
-    }
-}
-
-fn terminator_defined_local(terminator: &Terminator) -> Option<LocalId> {
-    match terminator {
-        Terminator::Call {
-            destination: Some(Place::Local(local)),
-            ..
-        } => Some(*local),
-        Terminator::Goto(_)
-        | Terminator::SwitchBool { .. }
-        | Terminator::SwitchInt { .. }
-        | Terminator::Call { .. }
-        | Terminator::Return(_)
-        | Terminator::Unreachable => None,
-    }
-}
-
-fn integer_live_count(function: &MirFunction, live: &HashSet<LocalId>) -> usize {
-    live.iter()
-        .filter(|local| {
-            function
-                .locals
-                .get(**local)
-                .is_some_and(|decl| matches!(decl.ty, MirType::I32 | MirType::Pointer { .. }))
-        })
-        .count()
 }
 
 #[derive(Clone)]

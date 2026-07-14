@@ -2,6 +2,8 @@
 pub mod cfg;
 #[path = "core/expr.rs"]
 pub mod expr;
+#[path = "core/liveness.rs"]
+pub(crate) mod liveness;
 #[path = "core/loop_facts.rs"]
 pub mod loop_facts;
 #[path = "core/loop_shape.rs"]
