@@ -102,6 +102,34 @@ fn o1_runs_pure_call_cse_before_first_small_function_inlining() {
 }
 
 #[test]
+fn o1_runs_bounded_sroa_after_scalar_cleanup_and_before_memory_cleanup() {
+    let pass_names = o1_pipeline()
+        .iter()
+        .map(|pass| pass.info().name)
+        .collect::<Vec<_>>();
+    let bounded_sroa = pass_names
+        .iter()
+        .position(|name| *name == "bounded-sroa")
+        .expect("O1 pipeline must contain bounded-sroa");
+    let last_inlining = pass_names
+        .iter()
+        .rposition(|name| *name == "small-function-inlining")
+        .expect("O1 pipeline must contain small-function-inlining");
+    let prior_copy_prop = pass_names[..bounded_sroa]
+        .iter()
+        .rposition(|name| *name == "copy-propagation")
+        .expect("bounded-sroa needs scalar cleanup first");
+    let load_store_forwarding = pass_names
+        .iter()
+        .position(|name| *name == "load-store-forwarding")
+        .expect("O1 pipeline must contain memory cleanup");
+
+    assert!(last_inlining < bounded_sroa, "{pass_names:?}");
+    assert!(prior_copy_prop < bounded_sroa, "{pass_names:?}");
+    assert!(bounded_sroa < load_store_forwarding, "{pass_names:?}");
+}
+
+#[test]
 fn o1_collapses_bounded_pure_modular_recurrence() {
     let mut program = match build_mir(
         r#"
@@ -8860,6 +8888,377 @@ fn dead_temp_elim_driver_records_removed_assignments() {
             .counter("dead-temp-elimination", "removed_assignments"),
         2
     );
+}
+
+#[test]
+fn bounded_sroa_promotes_constant_elements_through_shaped_pointer_aliases() {
+    let mut locals = Arena::new();
+    let array = push_i32_array_local(&mut locals, "array", 4);
+    let address = push_temp_pointer_local(&mut locals, "address");
+    // Inlining preserves an array parameter's shape on a pointer temp. It is
+    // an alias, not a second local object eligible for scalar replacement.
+    let shaped_alias = locals.push(LocalDecl {
+        name: Some("shaped_alias".to_string()),
+        ty: MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+        object: Some(MirObjectType {
+            element: ScalarType::I32,
+            dims: Vec::new(),
+        }),
+        kind: LocalKind::Temp,
+    });
+    let aliased_element = Place::Index {
+        base: Box::new(Place::Deref(shaped_alias)),
+        index: const_i32(1),
+        stride: 1,
+        element: ScalarType::I32,
+    };
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![
+            zero_init_i32(array, 4),
+            Statement::Assign {
+                place: Place::Local(address),
+                rvalue: Rvalue::AddressOf(Place::Local(array)),
+            },
+            Statement::Assign {
+                place: Place::Local(shaped_alias),
+                rvalue: Rvalue::Use(copy_local(address)),
+            },
+            Statement::Assign {
+                place: aliased_element,
+                rvalue: Rvalue::Use(const_i32(7)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_place(const_index_local_place(array, 1)))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let ctx = run_named_o1_pass(&mut program, "bounded-sroa");
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(ctx.stats.counter("bounded-sroa", "objects_seen"), 1);
+    assert_eq!(ctx.stats.counter("bounded-sroa", "objects_promoted"), 1);
+    assert_eq!(ctx.stats.counter("bounded-sroa", "elements_promoted"), 4);
+    assert_eq!(
+        ctx.stats.counter("bounded-sroa", "zero_inits_scalarized"),
+        1
+    );
+    assert!(matches!(
+        &test_block(&program.functions[0], 0).terminator,
+        Terminator::Return(Some(Operand::Copy(place)))
+            if matches!(place.as_ref(), Place::Local(local) if *local != array)
+    ));
+}
+
+#[test]
+fn bounded_sroa_rejects_dynamic_index_access() {
+    let mut locals = Arena::new();
+    let array = push_i32_array_local(&mut locals, "array", 4);
+    let index = push_param_i32_local(&mut locals, "index");
+    let dynamic_element = Place::Index {
+        base: Box::new(Place::Local(array)),
+        index: copy_local(index),
+        stride: 1,
+        element: ScalarType::I32,
+    };
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![zero_init_i32(array, 4)],
+        terminator: Terminator::Return(Some(copy_place(dynamic_element))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let ctx = run_named_o1_pass(&mut program, "bounded-sroa");
+
+    assert_eq!(ctx.stats.counter("bounded-sroa", "objects_promoted"), 0);
+    assert_eq!(
+        ctx.stats
+            .counter("bounded-sroa", "rejected_non_constant_access"),
+        1
+    );
+    assert!(matches!(
+        test_block(&program.functions[0], 0).statements.first(),
+        Some(Statement::ZeroInit {
+            place: Place::Local(local),
+            ..
+        }) if *local == array
+    ));
+}
+
+#[test]
+fn bounded_sroa_rejects_escaping_local_array() {
+    let mut program = match build_mir(
+        r#"
+        int read_first(int values[]) {
+            return values[0];
+        }
+
+        int main() {
+            int values[4] = {1, 2, 3, 4};
+            return read_first(values);
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+
+    let ctx = run_named_o1_pass(&mut program, "bounded-sroa");
+
+    assert_eq!(ctx.stats.counter("bounded-sroa", "objects_promoted"), 0);
+    assert_eq!(
+        ctx.stats.counter("bounded-sroa", "rejected_pointer_escape"),
+        1
+    );
+}
+
+#[test]
+fn bounded_sroa_rejects_pointer_with_mixed_object_roots() {
+    let mut locals = Arena::new();
+    let lhs = push_i32_array_local(&mut locals, "lhs", 4);
+    let rhs = push_i32_array_local(&mut locals, "rhs", 4);
+    let condition = push_param_i32_local(&mut locals, "condition");
+    let selected = push_temp_pointer_local(&mut locals, "selected");
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(condition),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    for object in [lhs, rhs] {
+        blocks.push(BasicBlock {
+            statements: vec![Statement::Assign {
+                place: Place::Local(selected),
+                rvalue: Rvalue::AddressOf(Place::Local(object)),
+            }],
+            terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+        });
+    }
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_place(Place::Deref(selected)))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let ctx = run_named_o1_pass(&mut program, "bounded-sroa");
+
+    assert_eq!(ctx.stats.counter("bounded-sroa", "objects_promoted"), 0);
+    assert_eq!(
+        ctx.stats.counter("bounded-sroa", "rejected_pointer_escape"),
+        2
+    );
+}
+
+#[test]
+fn bounded_sroa_rejects_negative_and_out_of_bounds_indices() {
+    for index in [-1, 4] {
+        let mut locals = Arena::new();
+        let array = push_i32_array_local(&mut locals, "array", 4);
+        let mut blocks = Arena::new();
+        blocks.push(BasicBlock {
+            statements: Vec::new(),
+            terminator: Terminator::Return(Some(copy_place(const_index_local_place(array, index)))),
+        });
+
+        let mut program = program_with_main(locals, blocks);
+        let ctx = run_named_o1_pass(&mut program, "bounded-sroa");
+
+        assert_eq!(ctx.stats.counter("bounded-sroa", "objects_promoted"), 0);
+        assert_eq!(
+            ctx.stats
+                .counter("bounded-sroa", "rejected_non_constant_access"),
+            1,
+            "index {index} must remain a memory access"
+        );
+    }
+}
+
+#[test]
+fn bounded_sroa_rejects_address_of_partial_multidimensional_object() {
+    let mut locals = Arena::new();
+    let array = locals.push(LocalDecl {
+        name: Some("matrix".to_string()),
+        ty: MirType::I32,
+        object: Some(MirObjectType {
+            element: ScalarType::I32,
+            dims: vec![2, 2],
+        }),
+        kind: LocalKind::Source,
+    });
+    let row = push_temp_pointer_local(&mut locals, "row");
+    let partial_row = Place::Index {
+        base: Box::new(Place::Local(array)),
+        index: const_i32(1),
+        stride: 2,
+        element: ScalarType::I32,
+    };
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(row),
+            rvalue: Rvalue::AddressOf(partial_row),
+        }],
+        terminator: Terminator::Return(Some(Operand::Const(ConstValue::I32(0)))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let ctx = run_named_o1_pass(&mut program, "bounded-sroa");
+
+    assert_eq!(ctx.stats.counter("bounded-sroa", "objects_promoted"), 0);
+    assert_eq!(
+        ctx.stats.counter("bounded-sroa", "rejected_pointer_escape"),
+        1
+    );
+}
+
+#[test]
+fn bounded_sroa_preserves_mid_block_zero_initialization_order() {
+    let mut locals = Arena::new();
+    let array = push_i32_array_local(&mut locals, "array", 2);
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: const_index_local_place(array, 0),
+                rvalue: Rvalue::Use(const_i32(9)),
+            },
+            zero_init_i32(array, 2),
+        ],
+        terminator: Terminator::Return(Some(copy_place(const_index_local_place(array, 0)))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let ctx = run_named_o1_pass(&mut program, "bounded-sroa");
+    let statements = &test_block(&program.functions[0], 0).statements;
+
+    assert_eq!(ctx.stats.counter("bounded-sroa", "objects_promoted"), 1);
+    assert!(matches!(
+        (&statements[0], &statements[1]),
+        (
+            Statement::Assign {
+                place: first,
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(9))),
+            },
+            Statement::Assign {
+                place: reset,
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(0))),
+            },
+        ) if first == reset
+    ));
+}
+
+#[test]
+fn bounded_sroa_rejects_non_root_zero_initialization() {
+    let mut locals = Arena::new();
+    let array = push_i32_array_local(&mut locals, "array", 4);
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![Statement::ZeroInit {
+            place: const_index_local_place(array, 1),
+            elements: 2,
+            element: ScalarType::I32,
+        }],
+        terminator: Terminator::Return(Some(Operand::Const(ConstValue::I32(0)))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let ctx = run_named_o1_pass(&mut program, "bounded-sroa");
+
+    assert_eq!(ctx.stats.counter("bounded-sroa", "objects_promoted"), 0);
+    assert_eq!(
+        ctx.stats
+            .counter("bounded-sroa", "rejected_invalid_zero_init"),
+        1
+    );
+}
+
+#[test]
+fn bounded_sroa_enforces_function_element_growth_budget() {
+    let mut locals = Arena::new();
+    let mut statements = Vec::new();
+    for index in 0..5 {
+        let array = push_i32_array_local(&mut locals, &format!("array{index}"), 16);
+        statements.push(Statement::Assign {
+            place: const_index_local_place(array, 0),
+            rvalue: Rvalue::Use(const_i32(index)),
+        });
+    }
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements,
+        terminator: Terminator::Return(Some(Operand::Const(ConstValue::I32(0)))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let ctx = run_named_o1_pass(&mut program, "bounded-sroa");
+
+    assert_eq!(ctx.stats.counter("bounded-sroa", "objects_promoted"), 4);
+    assert_eq!(ctx.stats.counter("bounded-sroa", "elements_promoted"), 64);
+    assert_eq!(
+        ctx.stats.counter("bounded-sroa", "rejected_growth_budget"),
+        1
+    );
+}
+
+#[test]
+fn bounded_sroa_enforces_function_read_pressure_budget() {
+    let mut locals = Arena::new();
+    let mut statements = Vec::new();
+    for object_index in 0..3 {
+        let array = push_i32_array_local(&mut locals, &format!("array{object_index}"), 4);
+        for element_index in 0..4 {
+            let loaded = push_temp_i32_local(
+                &mut locals,
+                &format!("loaded{object_index}_{element_index}"),
+            );
+            statements.push(Statement::Assign {
+                place: Place::Local(loaded),
+                rvalue: Rvalue::Use(copy_place(const_index_local_place(array, element_index))),
+            });
+        }
+    }
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements,
+        terminator: Terminator::Return(Some(Operand::Const(ConstValue::I32(0)))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let ctx = run_named_o1_pass(&mut program, "bounded-sroa");
+
+    assert_eq!(ctx.stats.counter("bounded-sroa", "objects_promoted"), 2);
+    assert_eq!(
+        ctx.stats.counter("bounded-sroa", "read_elements_promoted"),
+        8
+    );
+    assert_eq!(
+        ctx.stats.counter("bounded-sroa", "rejected_read_pressure"),
+        1
+    );
+}
+
+#[test]
+fn bounded_sroa_rejects_objects_above_growth_bound() {
+    let mut locals = Arena::new();
+    let array = push_i32_array_local(&mut locals, "array", 17);
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_place(const_index_local_place(array, 0)))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let ctx = run_named_o1_pass(&mut program, "bounded-sroa");
+
+    assert_eq!(ctx.stats.counter("bounded-sroa", "objects_promoted"), 0);
+    assert_eq!(ctx.stats.counter("bounded-sroa", "rejected_size"), 1);
 }
 
 #[test]

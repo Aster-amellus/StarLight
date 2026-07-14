@@ -2286,6 +2286,33 @@ fn emits_calls_and_arrays_from_lir() {
 }
 
 #[test]
+fn optimized_lir_scalarizes_inlined_small_array_results() {
+    let asm = optimized_lir_asm(
+        r#"
+        void choose_pair(int condition, float output[]) {
+            if (condition) {
+                output[0] = 1.0;
+                output[1] = 2.0;
+            } else {
+                output[0] = 3.0;
+                output[1] = 4.0;
+            }
+        }
+
+        int main() {
+            float result[2];
+            choose_pair(getint(), result);
+            return result[0] + result[1];
+        }
+        "#,
+    );
+
+    assert!(!asm.contains("call choose_pair"), "{asm}");
+    assert!(!asm.contains("\tfsw "), "{asm}");
+    assert!(!asm.contains("\tflw "), "{asm}");
+}
+
+#[test]
 fn passes_register_call_args_without_stack_bounce() {
     let asm = lir_asm(
         r#"
