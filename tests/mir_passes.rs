@@ -1133,6 +1133,229 @@ fn loop_scalar_global_promotion_peels_guard_without_charging_clean_exit() {
 }
 
 #[test]
+fn loop_scalar_global_promotion_seeds_one_read_one_write_body_edge() {
+    let mut locals = Arena::new();
+    let index = push_i32_local(&mut locals, "index");
+    let bound = push_i32_local(&mut locals, "bound");
+    let in_range = push_temp_i32_local(&mut locals, "in_range");
+    let advanced = push_temp_i32_local(&mut locals, "advanced");
+    let reduced = push_temp_i32_local(&mut locals, "reduced");
+    let next_index = push_temp_i32_local(&mut locals, "next_index");
+    let state = SymbolId::from_raw(1);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(in_range),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(index), copy_local(bound)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(in_range),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    // This is the exact scalar recurrence shape used by the inlined RNG:
+    // one must-execute global read and one must-execute global write in the
+    // productive body. The zero-trip header edge must remain completely clean.
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(advanced),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_global(state), const_i32(128)),
+            },
+            Statement::Assign {
+                place: Place::Local(reduced),
+                rvalue: binary_i32(MirBinaryOp::Rem, copy_local(advanced), const_i32(65_535)),
+            },
+            Statement::Assign {
+                place: Place::Global(state),
+                rvalue: Rvalue::Use(copy_local(reduced)),
+            },
+            Statement::Assign {
+                place: Place::Local(next_index),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(index), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(index),
+                rvalue: Rvalue::Use(copy_local(next_index)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_global(state))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    program.globals = vec![i32_global(state)];
+    let mut pass = LoopScalarGlobalPromotion;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    let promoted = local_named(function, ".loop.promoted.global.1");
+    let Terminator::Goto(cloned_header) = test_block(function, 0).terminator else {
+        panic!("preheader must enter the peeled zero-trip guard");
+    };
+    let Terminator::SwitchBool {
+        false_target: clean_exit,
+        true_target: seed,
+        ..
+    } = test_block(function, cloned_header.raw()).terminator
+    else {
+        panic!("peeled header must retain the zero-trip guard");
+    };
+    assert_eq!(clean_exit, BasicBlockId::from_raw(3));
+    assert_eq!(
+        test_block(function, seed.raw()).statements,
+        vec![Statement::Assign {
+            place: Place::Local(promoted),
+            rvalue: Rvalue::Use(copy_global(state)),
+        }]
+    );
+    assert_eq!(
+        test_block(function, seed.raw()).terminator,
+        Terminator::Goto(BasicBlockId::from_raw(2))
+    );
+
+    // The original body is reachable only after the seed and carries the
+    // recurrence entirely through the promoted local.
+    assert_eq!(
+        test_block(function, 2).statements[0],
+        Statement::Assign {
+            place: Place::Local(advanced),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_local(promoted), const_i32(128),),
+        }
+    );
+    assert!(test_block(function, 2).statements.iter().all(|statement| {
+        !matches!(statement, Statement::Assign { place: Place::Global(symbol), .. } if *symbol == state)
+            && !matches!(statement, Statement::Assign { rvalue: Rvalue::Use(Operand::Copy(place)), .. } if place.as_ref() == &Place::Global(state))
+    }));
+    assert!(test_block(function, 2).statements.iter().any(|statement| {
+        matches!(
+            statement,
+            Statement::Assign {
+                place: Place::Local(local),
+                rvalue: Rvalue::Use(Operand::Copy(value)),
+            } if *local == promoted && value.as_ref() == &Place::Local(reduced)
+        )
+    }));
+
+    let Terminator::SwitchBool {
+        false_target: writeback,
+        true_target: active_body,
+        ..
+    } = test_block(function, 1).terminator
+    else {
+        panic!("active header must retain the loop guard");
+    };
+    assert_eq!(active_body, BasicBlockId::from_raw(2));
+    assert_eq!(
+        test_block(function, writeback.raw()).statements,
+        vec![Statement::Assign {
+            place: Place::Global(state),
+            rvalue: Rvalue::Use(copy_local(promoted)),
+        }]
+    );
+    assert_eq!(
+        test_block(function, writeback.raw()).terminator,
+        Terminator::Goto(BasicBlockId::from_raw(3))
+    );
+    assert!(test_block(function, 3).statements.is_empty());
+}
+
+#[test]
+fn loop_scalar_global_promotion_rejects_one_read_one_write_may_alias() {
+    let mut locals = Arena::new();
+    let index = push_i32_local(&mut locals, "index");
+    let bound = push_i32_local(&mut locals, "bound");
+    let pointer = push_temp_pointer_local(&mut locals, "pointer");
+    let in_range = push_temp_i32_local(&mut locals, "in_range");
+    let advanced = push_temp_i32_local(&mut locals, "advanced");
+    let aliased = push_temp_i32_local(&mut locals, "aliased");
+    let next_index = push_temp_i32_local(&mut locals, "next_index");
+    let state = SymbolId::from_raw(1);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(in_range),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(index), copy_local(bound)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(in_range),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(advanced),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_global(state), const_i32(128)),
+            },
+            // A dereference can observe the deferred global write, so the
+            // exact 1R+1W shape must still be rejected by AliasFacts.
+            Statement::Assign {
+                place: Place::Local(aliased),
+                rvalue: Rvalue::Load(Place::Deref(pointer)),
+            },
+            Statement::Assign {
+                place: Place::Global(state),
+                rvalue: Rvalue::Use(copy_local(advanced)),
+            },
+            Statement::Assign {
+                place: Place::Local(next_index),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(index), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(index),
+                rvalue: Rvalue::Use(copy_local(next_index)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_global(state))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    program.globals = vec![i32_global(state)];
+    let mut pass = LoopScalarGlobalPromotion;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    assert_eq!(function.blocks.len(), 4);
+    assert!(
+        function
+            .locals
+            .iter()
+            .all(|(_, local)| local.name.as_deref() != Some(".loop.promoted.global.1"))
+    );
+    assert_eq!(
+        test_block(function, 2).statements[0],
+        Statement::Assign {
+            place: Place::Local(advanced),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_global(state), const_i32(128)),
+        }
+    );
+}
+
+#[test]
 fn loop_scalar_global_promotion_peels_late_clean_exit_before_commit() {
     let mut locals = Arena::new();
     let enter = push_i32_local(&mut locals, "enter");

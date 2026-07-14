@@ -90,7 +90,18 @@ enum BoundaryPlan {
 struct GuardedEntryPlan {
     activation: BasicBlockId,
     guard_blocks: Vec<BasicBlockId>,
+    seed: GuardSeed,
     active_exit_edges: Vec<EdgeRef>,
+}
+
+#[derive(Debug, Clone)]
+enum GuardSeed {
+    /// The first dominating read is itself a cloneable guard block. Seeding
+    /// its clone replaces that baseline read without charging earlier exits.
+    ActivationClone,
+    /// The activation is a productive 1R+1W body. Its incoming productive
+    /// guard slots share one seed block while clean slots retain direct exits.
+    ActivationEdges(Vec<EdgeRef>),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -110,6 +121,10 @@ impl Candidate {
 
     fn must_accesses(self) -> usize {
         self.must_reads + self.must_writes
+    }
+
+    fn is_single_recurrence(self) -> bool {
+        self.reads == 1 && self.writes == 1 && self.must_reads == 1 && self.must_writes == 1
     }
 }
 
@@ -171,6 +186,9 @@ fn optimize_function(
     if let BoundaryPlan::Guarded(guarded) = &plan.boundary {
         counters.inc("guarded_promotions");
         counters.add("peeled_guard_blocks", guarded.guard_blocks.len());
+        if let GuardSeed::ActivationEdges(edges) = &guarded.seed {
+            counters.add("activation_seed_edges", edges.len());
+        }
     }
     counters.inc("promoted_globals");
     let changed_cfg = apply_plan(function, &plan)?;
@@ -340,8 +358,22 @@ fn plan_boundary(
         .all(|edge| doms.dominates(activation, edge.from));
     let writes_before_every_exit =
         !reaches_exit_without_target_write(cfg, loop_blocks, &write_blocks, natural_loop.header);
-    if seed_on_every_exit && writes_before_every_exit {
+    let single_recurrence = candidate.is_single_recurrence();
+    if !single_recurrence && seed_on_every_exit && writes_before_every_exit {
         return Some(BoundaryPlan::Guaranteed);
+    }
+
+    // PERF: The 1R+1W form is admitted only when the first target read and
+    // direct write share a productive body. Seeding its incoming edge makes a
+    // one-trip loop memory-neutral and removes the global load/store pair from
+    // every later iteration, while the cloned zero-trip path remains free.
+    let seed_on_activation_edges = single_recurrence
+        && activation != natural_loop.header
+        && write_blocks.contains(&activation)
+        && single_recurrence_read_precedes_write(memory, &target, activation);
+    if single_recurrence && !seed_on_activation_edges {
+        counters.inc("rejected_single_recurrence_boundary");
+        return None;
     }
 
     let guarded = plan_guarded_entry(
@@ -351,8 +383,10 @@ fn plan_boundary(
         natural_loop.header,
         activation,
         loop_blocks,
+        &access_blocks,
         &write_blocks,
         active_exit_edges,
+        seed_on_activation_edges,
     );
     let Some(guarded) = guarded else {
         counters.inc("rejected_no_guarded_entry");
@@ -452,18 +486,26 @@ fn plan_guarded_entry(
     header: BasicBlockId,
     activation: BasicBlockId,
     loop_blocks: &HashSet<BasicBlockId>,
+    access_blocks: &HashSet<BasicBlockId>,
     write_blocks: &HashSet<BasicBlockId>,
     active_exit_edges: Vec<EdgeRef>,
+    seed_on_activation_edges: bool,
 ) -> Option<GuardedEntryPlan> {
     let mut pending = vec![header];
     let mut guard_blocks = HashSet::new();
     let mut statement_count = 0usize;
     let mut edge_count = 0usize;
     let mut committed_edges = 0usize;
+    let mut activation_edges = Vec::new();
 
     while let Some(block_id) = pending.pop() {
         if !guard_blocks.insert(block_id) {
             continue;
+        }
+        // Edge-seeded recurrences must not clone a target access: every clone
+        // executes before the promoted local is initialized.
+        if seed_on_activation_edges && access_blocks.contains(&block_id) {
+            return None;
         }
         if write_blocks.contains(&block_id) {
             return None;
@@ -486,6 +528,11 @@ fn plan_guarded_entry(
             if !loop_blocks.contains(&edge.to) {
                 continue;
             }
+            if seed_on_activation_edges && edge.to == activation {
+                committed_edges += 1;
+                activation_edges.push(edge);
+                continue;
+            }
             let seed_is_available = doms.dominates(activation, block_id);
             let commits_write = seed_is_available
                 && !reaches_exit_without_target_write(cfg, loop_blocks, write_blocks, edge.to);
@@ -497,16 +544,65 @@ fn plan_guarded_entry(
         }
     }
 
-    if committed_edges == 0 || !guard_blocks.contains(&activation) {
+    if committed_edges == 0 {
         return None;
     }
+    let seed = if seed_on_activation_edges {
+        if activation_edges.is_empty() || guard_blocks.contains(&activation) {
+            return None;
+        }
+        GuardSeed::ActivationEdges(activation_edges)
+    } else {
+        if !guard_blocks.contains(&activation) {
+            return None;
+        }
+        GuardSeed::ActivationClone
+    };
     let mut guard_blocks = guard_blocks.into_iter().collect::<Vec<_>>();
     guard_blocks.sort_by_key(|block| block.raw());
     Some(GuardedEntryPlan {
         activation,
         guard_blocks,
+        seed,
         active_exit_edges,
     })
+}
+
+fn single_recurrence_read_precedes_write(
+    memory: &MemorySsaLite,
+    target: &MemoryKey,
+    activation: BasicBlockId,
+) -> bool {
+    let mut read = None;
+    let mut write = None;
+    for access in memory.accesses() {
+        let matches_target = match &access.kind {
+            MemoryAccessKind::Use { key, .. } | MemoryAccessKind::Def { key, .. } => {
+                key.as_ref() == Some(target)
+            }
+        };
+        if !matches_target || memory_location_block(access.location) != activation {
+            continue;
+        }
+        match &access.kind {
+            MemoryAccessKind::Use { .. } => read = Some(access.location),
+            MemoryAccessKind::Def { .. } => write = Some(access.location),
+        }
+    }
+
+    match (read, write) {
+        (
+            Some(MemoryLocation::Statement {
+                block: read_block,
+                index: read_index,
+            }),
+            Some(MemoryLocation::Statement {
+                block: write_block,
+                index: write_index,
+            }),
+        ) => read_block == write_block && read_index <= write_index,
+        _ => false,
+    }
 }
 
 fn block_is_cloneable_guard(function: &MirFunction, block: &BasicBlock) -> bool {
@@ -684,10 +780,12 @@ fn analyze_candidate(
         return None;
     }
 
-    // PERF: The preheader load and exit store cost two boundary accesses. Two
-    // must-execute reads plus one must-execute write guarantee that every
-    // productive iteration has enough removable traffic to amortize them.
-    (candidate.must_reads >= 2 && candidate.must_writes >= 1).then_some(candidate)
+    // PERF: Keep the original 2R+1W profitability rule for general CFGs. The
+    // exact 1R+1W recurrence is only accepted later if an activation-edge seed
+    // makes zero trips free and one trip memory-neutral; no other low-reuse
+    // shape is admitted by this relaxed discovery gate.
+    let legacy_profitable = candidate.must_reads >= 2 && candidate.must_writes >= 1;
+    (legacy_profitable || candidate.is_single_recurrence()).then_some(candidate)
 }
 
 fn compare_candidates(lhs: &Candidate, rhs: &Candidate) -> Ordering {
@@ -805,23 +903,6 @@ fn apply_guarded_plan(
         clones.insert(*block_id, clone);
     }
 
-    let activation = clones.get(&guarded.activation).copied().ok_or_else(|| {
-        CompileError::new("internal error: missing guarded promotion activation clone")
-    })?;
-    let activation_block = function.blocks.get_mut(activation).ok_or_else(|| {
-        CompileError::new("internal error: invalid guarded promotion activation clone")
-    })?;
-    // PERF: The seed is placed at the first dominating target read. It
-    // replaces that baseline read, while earlier short-circuit exits execute
-    // neither a target load nor a compensating store.
-    activation_block.statements.insert(
-        0,
-        Statement::Assign {
-            place: Place::Local(local),
-            rvalue: Rvalue::Use(copy_global(plan.candidate.symbol)),
-        },
-    );
-
     for block_id in &guarded.guard_blocks {
         let clone = clones
             .get(block_id)
@@ -834,6 +915,54 @@ fn apply_guarded_plan(
         rewrite_targets(&mut block.terminator, |target| {
             Ok(clones.get(&target).copied().unwrap_or(target))
         })?;
+    }
+
+    match &guarded.seed {
+        GuardSeed::ActivationClone => {
+            let activation = clones.get(&guarded.activation).copied().ok_or_else(|| {
+                CompileError::new("internal error: missing guarded promotion activation clone")
+            })?;
+            let activation_block = function.blocks.get_mut(activation).ok_or_else(|| {
+                CompileError::new("internal error: invalid guarded promotion activation clone")
+            })?;
+            // PERF: The seed replaces the first dominating target read, while
+            // earlier short-circuit exits execute no compensating store.
+            activation_block.statements.insert(
+                0,
+                Statement::Assign {
+                    place: Place::Local(local),
+                    rvalue: Rvalue::Use(copy_global(plan.candidate.symbol)),
+                },
+            );
+        }
+        GuardSeed::ActivationEdges(edges) => {
+            // PERF: All productive guard slots share one boundary load before
+            // the 1R+1W body. Later iterations reuse the local; clean slots do
+            // not execute this block and therefore retain baseline traffic.
+            let seed = function.blocks.push(BasicBlock {
+                statements: vec![Statement::Assign {
+                    place: Place::Local(local),
+                    rvalue: Rvalue::Use(copy_global(plan.candidate.symbol)),
+                }],
+                terminator: Terminator::Goto(guarded.activation),
+            });
+            for edge in edges {
+                let source_id = clones.get(&edge.from).copied().ok_or_else(|| {
+                    CompileError::new("internal error: missing activation-edge guard clone")
+                })?;
+                let source = function.blocks.get_mut(source_id).ok_or_else(|| {
+                    CompileError::new("internal error: invalid activation-edge guard clone")
+                })?;
+                let edge_is_current = terminator_edges(source_id, &source.terminator)
+                    .into_iter()
+                    .any(|current| current.slot == edge.slot && current.to == guarded.activation);
+                if !edge_is_current || !replace_edge_slot(&mut source.terminator, edge.slot, seed) {
+                    return Err(CompileError::new(
+                        "internal error: activation seed edge changed after planning",
+                    ));
+                }
+            }
+        }
     }
 
     let cloned_header = clones.get(&plan.header).copied().ok_or_else(|| {
