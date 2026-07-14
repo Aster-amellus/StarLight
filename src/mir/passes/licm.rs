@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::error::CompileError;
-use crate::hir::types::ScalarType;
+use crate::hir::{ConstValue, types::ScalarType};
 use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
 use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
 use crate::mir::core::loop_facts::loop_local_def_counts;
@@ -313,7 +313,7 @@ fn rvalue_is_loop_invariant(
             operand_is_loop_invariant(arg, def_counts)
         }
         Rvalue::Binary { op, lhs, rhs, ty } => {
-            is_safe_hoist_binary(*op, *ty)
+            is_safe_hoist_binary(*op, *ty, rhs)
                 && operand_is_loop_invariant(lhs, def_counts)
                 && operand_is_loop_invariant(rhs, def_counts)
         }
@@ -322,8 +322,17 @@ fn rvalue_is_loop_invariant(
     }
 }
 
-fn is_safe_hoist_binary(op: MirBinaryOp, ty: ScalarType) -> bool {
-    !matches!((op, ty), (MirBinaryOp::Div | MirBinaryOp::Rem, _))
+fn is_safe_hoist_binary(op: MirBinaryOp, ty: ScalarType, rhs: &Operand) -> bool {
+    match (op, ty) {
+        // PERF: A positive constant i32 divisor cannot divide by zero or trigger
+        // the MIN / -1 overflow case, so speculative loop-preheader execution is
+        // safe. This removes the repeated n / 2 operation in the FFT split loop.
+        (MirBinaryOp::Div | MirBinaryOp::Rem, ScalarType::I32) => {
+            matches!(rhs, Operand::Const(ConstValue::I32(divisor)) if *divisor > 0)
+        }
+        (MirBinaryOp::Div | MirBinaryOp::Rem, ScalarType::F32) => false,
+        _ => true,
+    }
 }
 
 fn operand_is_loop_invariant(operand: &Operand, def_counts: &HashMap<LocalId, usize>) -> bool {
