@@ -99,6 +99,10 @@ fn is_simple_reorderable_inst(inst: &MachineInst) -> bool {
         return false;
     }
 
+    if has_pre_ra_fixed_register_boundary(inst) {
+        return false;
+    }
+
     // Keep this as a whitelist: CSR/system and floating-point status effects
     // are not described by ordinary register dependencies, and AUIPC is
     // position-dependent. A load may cross only integer operations whose
@@ -123,6 +127,32 @@ fn is_simple_reorderable_inst(inst: &MachineInst) -> bool {
                 | PseudoOpcode::FrameAddress
         )
     )
+}
+
+fn has_pre_ra_fixed_register_boundary(inst: &MachineInst) -> bool {
+    let mut has_virtual = false;
+    let mut has_nonzero_physical = false;
+    for operand in &inst.operands {
+        let MachineOperand::Reg(reg) = operand else {
+            continue;
+        };
+        match reg {
+            MachineReg::Virt(_) => has_virtual = true,
+            MachineReg::Phys(reg) if *reg != super::target::ZERO => {
+                has_nonzero_physical = true;
+            }
+            MachineReg::Phys(_) => {}
+        }
+    }
+
+    // A mixed virtual/physical instruction is a fixed-register boundary in
+    // pre-RA Machine IR. In particular, an ABI capture such as `%arg = a0`
+    // must execute before any movable virtual-register load: moving the load
+    // earlier lets GreedyRA assign its short live range to a0 and overwrite
+    // the incoming value before it is captured. Fully physical post-RA
+    // instructions remain schedulable, and zero needs no protection because
+    // it is immutable and never allocatable.
+    has_virtual && has_nonzero_physical
 }
 
 #[derive(Default)]

@@ -4,7 +4,7 @@ use starlight_compiler::codegen::riscv::machine::{
     emit_machine_function, fold_physical_producer_copies, forward_redundant_spill_reloads,
     lower_lir_function_to_machine, rewrite_machine_spills, rotate_machine_loop_branches,
     schedule_machine_function,
-    target::{A0, A1, A2, T0, T1, ZERO},
+    target::{A0, A1, A2, S0, T0, T1, ZERO},
     verify_machine_function,
 };
 use starlight_compiler::hir::symbol::SymbolId;
@@ -151,6 +151,48 @@ fn machine_scheduler_keeps_load_after_its_address_definition() {
     assert_eq!(stats.loads_hoisted, 0);
     assert_eq!(block.insts[0].opcode, MachineOpcode::Rv(RvOpcode::Addi));
     assert_eq!(block.insts[1].opcode, MachineOpcode::Rv(RvOpcode::Lw));
+}
+
+#[test]
+fn machine_scheduler_keeps_stack_arg_load_after_abi_param_capture() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "callee");
+    let entry = function.entry;
+    let register_param = function.add_vreg(RegClass::Int, None, Some("param".to_string()));
+    let stack_param = function.add_vreg(RegClass::Int, None, Some("stack.param".to_string()));
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::Copy),
+            vec![
+                MachineOperand::reg(MachineReg::virt(register_param)),
+                MachineOperand::reg(MachineReg::phys(A0)),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Ld),
+            vec![
+                MachineOperand::reg(MachineReg::virt(stack_param)),
+                MachineOperand::reg(MachineReg::phys(S0)),
+                MachineOperand::imm(0),
+            ],
+        ),
+    );
+
+    let stats = schedule_machine_function(&mut function);
+    let block = function.blocks.get(entry).unwrap();
+
+    // The incoming value in a0 exists only at function entry. If the stack
+    // load moves first, GreedyRA may allocate its short-lived result to a0
+    // and overwrite the parameter before this copy captures it.
+    assert_eq!(stats.loads_hoisted, 0);
+    assert_eq!(
+        block.insts[0].opcode,
+        MachineOpcode::Pseudo(PseudoOpcode::Copy)
+    );
+    assert_eq!(block.insts[1].opcode, MachineOpcode::Rv(RvOpcode::Ld));
 }
 
 #[test]
@@ -966,6 +1008,193 @@ fn passes_register_call_args_without_stack_bounce() {
     );
     assert!(asm.contains("\tli a0, 10\n\tcall putch"));
     assert!(!asm.contains("\tsd t0, 0(sp)\n\tld a0,"));
+}
+
+#[test]
+fn passes_overflow_float_args_through_remaining_integer_arg_regs() {
+    let source = r#"
+        float sum9(
+            int seed,
+            float f0, float f1, float f2, float f3, float f4,
+            float f5, float f6, float f7, float f8, int values[]
+        ) {
+            return seed + f8 + values[0];
+        }
+
+        int main() {
+            int values[1] = {7};
+            return sum9(3, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, values);
+        }
+    "#;
+    let program = match build_lir(source, CompileOptions::default()) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let lower_named = |name: &str| {
+        let function = program
+            .functions
+            .iter()
+            .find(|function| {
+                program
+                    .symbols
+                    .get(function.symbol)
+                    .is_some_and(|symbol| symbol.name == name)
+            })
+            .unwrap_or_else(|| panic!("missing {name}"));
+        lower_lir_function_to_machine(&program.symbols, function)
+            .unwrap_or_else(|err| panic!("{err}"))
+    };
+
+    let caller = lower_named("main");
+    let call = caller
+        .blocks
+        .iter()
+        .flat_map(|(_, block)| &block.insts)
+        .find(|inst| inst.is_call())
+        .unwrap_or_else(|| panic!("missing call to sum9"));
+    // Once fa0-fa7 are full, the psABI routes the ninth named float through
+    // the integer convention. The leading integer owns a0, so the float and
+    // following pointer consume a1 and a2 instead of restarting at a0.
+    assert_eq!(caller.max_outgoing_arg_bytes, 0);
+    assert!(call.implicit_uses.contains(&A0));
+    assert!(call.implicit_uses.contains(&A1));
+    assert!(call.implicit_uses.contains(&A2));
+    let float_bits = caller
+        .blocks
+        .iter()
+        .flat_map(|(_, block)| &block.insts)
+        .find_map(|inst| {
+            if inst.opcode != MachineOpcode::Rv(RvOpcode::FmvXW) {
+                return None;
+            }
+            match inst.operands.first() {
+                Some(MachineOperand::Reg(reg)) => Some(*reg),
+                _ => None,
+            }
+        })
+        .unwrap_or_else(|| panic!("missing float-to-integer bit move"));
+    assert!(
+        caller
+            .blocks
+            .iter()
+            .any(|(_, block)| block.insts.iter().any(|inst| {
+                inst.opcode == MachineOpcode::Pseudo(PseudoOpcode::ParallelCopy)
+                    && inst.operands.chunks_exact(2).any(|pair| {
+                        pair == [
+                            MachineOperand::reg(MachineReg::phys(A1)),
+                            MachineOperand::reg(float_bits),
+                        ]
+                    })
+            }))
+    );
+
+    let callee = lower_named("sum9");
+    assert!(
+        callee
+            .blocks
+            .iter()
+            .any(|(_, block)| block.insts.iter().any(|inst| {
+                inst.opcode == MachineOpcode::Rv(RvOpcode::FmvWX)
+                    && inst.operands.get(1) == Some(&MachineOperand::reg(MachineReg::phys(A1)))
+            }))
+    );
+}
+
+#[test]
+fn shares_stack_slots_after_both_abi_arg_register_banks_are_full() {
+    let source = r#"
+        float exhausted(
+            int i0, int i1, int i2, int i3, int i4, int i5, int i6, int i7,
+            float f0, float f1, float f2, float f3, float f4,
+            float f5, float f6, float f7, float f8, int tail
+        ) {
+            return f8 + tail;
+        }
+
+        int main() {
+            return exhausted(
+                0, 1, 2, 3, 4, 5, 6, 7,
+                0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9
+            );
+        }
+    "#;
+    let program = match build_lir(source, CompileOptions::default()) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let function = program
+        .functions
+        .iter()
+        .find(|function| {
+            program
+                .symbols
+                .get(function.symbol)
+                .is_some_and(|symbol| symbol.name == "main")
+        })
+        .unwrap_or_else(|| panic!("missing main"));
+    let caller = lower_lir_function_to_machine(&program.symbols, function)
+        .unwrap_or_else(|err| panic!("{err}"));
+
+    let stack_stores = caller
+        .blocks
+        .iter()
+        .flat_map(|(_, block)| &block.insts)
+        .filter(|inst| {
+            matches!(inst.opcode, MachineOpcode::Rv(RvOpcode::Fsw | RvOpcode::Sd))
+                && inst.operands.get(1)
+                    == Some(&MachineOperand::reg(MachineReg::phys(
+                        starlight_compiler::codegen::riscv::machine::target::SP,
+                    )))
+        })
+        .collect::<Vec<_>>();
+    // The ninth float and trailing integer share the psABI stack sequence at
+    // 0(sp) and 8(sp); two XLEN slots already satisfy the 16-byte call alignment.
+    assert_eq!(caller.max_outgoing_arg_bytes, 16);
+    assert_eq!(stack_stores.len(), 2);
+    assert_eq!(stack_stores[0].opcode, MachineOpcode::Rv(RvOpcode::Fsw));
+    assert_eq!(
+        stack_stores[0].operands.get(2),
+        Some(&MachineOperand::imm(0))
+    );
+    assert_eq!(stack_stores[1].opcode, MachineOpcode::Rv(RvOpcode::Sd));
+    assert_eq!(
+        stack_stores[1].operands.get(2),
+        Some(&MachineOperand::imm(8))
+    );
+
+    let callee_function = program
+        .functions
+        .iter()
+        .find(|function| {
+            program
+                .symbols
+                .get(function.symbol)
+                .is_some_and(|symbol| symbol.name == "exhausted")
+        })
+        .unwrap_or_else(|| panic!("missing exhausted"));
+    let callee = lower_lir_function_to_machine(&program.symbols, callee_function)
+        .unwrap_or_else(|err| panic!("{err}"));
+    let stack_loads = callee
+        .blocks
+        .iter()
+        .flat_map(|(_, block)| &block.insts)
+        .filter(|inst| {
+            matches!(inst.opcode, MachineOpcode::Rv(RvOpcode::Flw | RvOpcode::Ld))
+                && inst.operands.get(1) == Some(&MachineOperand::reg(MachineReg::phys(S0)))
+        })
+        .collect::<Vec<_>>();
+    // Callee classification must mirror the caller's shared stack cursor.
+    assert_eq!(stack_loads.len(), 2);
+    assert_eq!(stack_loads[0].opcode, MachineOpcode::Rv(RvOpcode::Flw));
+    assert_eq!(
+        stack_loads[0].operands.get(2),
+        Some(&MachineOperand::imm(0))
+    );
+    assert_eq!(stack_loads[1].opcode, MachineOpcode::Rv(RvOpcode::Ld));
+    assert_eq!(
+        stack_loads[1].operands.get(2),
+        Some(&MachineOperand::imm(8))
+    );
 }
 
 #[test]

@@ -51,6 +51,56 @@ const MAX_JUMP_TABLE_SPAN: usize = 256;
 const JUMP_TABLE_MIN_DENSITY_NUM: usize = 2;
 const JUMP_TABLE_MIN_DENSITY_DEN: usize = 5;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AbiArgLocation {
+    IntReg(PhysReg),
+    FloatReg(PhysReg),
+    Stack(usize),
+}
+
+#[derive(Debug, Default)]
+struct AbiArgState {
+    int_index: usize,
+    float_index: usize,
+    stack_index: usize,
+}
+
+impl AbiArgState {
+    /// Assigns one scalar argument according to the RV64 hard-float psABI.
+    ///
+    /// Named floats prefer `fa0`-`fa7`, but once those registers are full they
+    /// enter the integer calling convention and consume the next available
+    /// `a` register before spilling to the stack. Keeping that transition in
+    /// one state machine prevents caller, callee, and call liveness metadata
+    /// from disagreeing about later arguments.
+    fn assign(&mut self, ty: MirType) -> Option<AbiArgLocation> {
+        match ty {
+            MirType::F32 if self.float_index < FLOAT_ARG_REGS.len() => {
+                let location = AbiArgLocation::FloatReg(FLOAT_ARG_REGS[self.float_index]);
+                self.float_index += 1;
+                Some(location)
+            }
+            MirType::F32 => {
+                self.float_index += 1;
+                Some(self.assign_integer_or_stack())
+            }
+            MirType::I32 | MirType::Pointer { .. } => Some(self.assign_integer_or_stack()),
+            MirType::Void => None,
+        }
+    }
+
+    fn assign_integer_or_stack(&mut self) -> AbiArgLocation {
+        if self.int_index < INT_ARG_REGS.len() {
+            let location = AbiArgLocation::IntReg(INT_ARG_REGS[self.int_index]);
+            self.int_index += 1;
+            return location;
+        }
+        let location = AbiArgLocation::Stack(self.stack_index);
+        self.stack_index += 1;
+        location
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum ParamTarget {
     VReg(MachineVRegId),
@@ -169,68 +219,54 @@ impl<'a> LowerContext<'a> {
 
     fn lower_params(&mut self) -> Result<(), CompileError> {
         let params = self.param_targets();
-        let mut int_index = 0usize;
-        let mut float_index = 0usize;
-        let mut stack_index = 0usize;
+        let mut abi_args = AbiArgState::default();
         for (index, param) in self.lir.sig.params.iter().enumerate() {
             let target = params.get(index).copied().flatten();
-            match param_mir_type(param) {
-                MirType::F32 => {
-                    if float_index < FLOAT_ARG_REGS.len() {
-                        if let Some(target) = target {
-                            self.store_param(
-                                target,
-                                MachineReg::phys(FLOAT_ARG_REGS[float_index]),
-                            )?;
-                        }
-                    } else {
-                        let slot = self.stack_arg_frame(stack_index);
-                        stack_index += 1;
-                        if let Some(target) = target {
-                            let tmp = self.temp(RegClass::Float, Some(MirType::F32), "param_stack");
-                            self.inst(
-                                MachineOpcode::Rv(RvOpcode::Flw),
-                                vec![
-                                    reg(MachineReg::virt(tmp)),
-                                    reg(MachineReg::phys(super::target::S0)),
-                                    MachineOperand::imm(slot),
-                                ],
-                            );
-                            self.store_param(target, MachineReg::virt(tmp))?;
-                        }
-                    }
-                    float_index += 1;
+            let ty = param_mir_type(param);
+            let Some(location) = abi_args.assign(ty) else {
+                continue;
+            };
+            let Some(target) = target else {
+                continue;
+            };
+            match location {
+                AbiArgLocation::FloatReg(src) => {
+                    self.store_param(target, MachineReg::phys(src))?;
                 }
-                MirType::I32 | MirType::Pointer { .. } => {
-                    if int_index < INT_ARG_REGS.len() {
-                        if let Some(target) = target {
-                            self.store_param(target, MachineReg::phys(INT_ARG_REGS[int_index]))?;
-                        }
-                    } else {
-                        let slot = self.stack_arg_frame(stack_index);
-                        stack_index += 1;
-                        if let Some(target) = target {
-                            let tmp = self.temp(
-                                RegClass::Int,
-                                Some(MirType::Pointer {
-                                    pointee: ScalarType::I32,
-                                }),
-                                "param_stack",
-                            );
-                            self.inst(
-                                MachineOpcode::Rv(RvOpcode::Ld),
-                                vec![
-                                    reg(MachineReg::virt(tmp)),
-                                    reg(MachineReg::phys(super::target::S0)),
-                                    MachineOperand::imm(slot),
-                                ],
-                            );
-                            self.store_param(target, MachineReg::virt(tmp))?;
-                        }
-                    }
-                    int_index += 1;
+                AbiArgLocation::IntReg(src) if ty == MirType::F32 => {
+                    let tmp = self.temp(RegClass::Float, Some(MirType::F32), "param_int_bits");
+                    // The integer fallback carries the IEEE-754 payload, not a
+                    // numerically converted integer. `fmv.w.x` restores its low
+                    // 32 bits in the callee's floating-point register class.
+                    self.inst(
+                        MachineOpcode::Rv(RvOpcode::FmvWX),
+                        vec![reg(MachineReg::virt(tmp)), reg(MachineReg::phys(src))],
+                    );
+                    self.store_param(target, MachineReg::virt(tmp))?;
                 }
-                MirType::Void => {}
+                AbiArgLocation::IntReg(src) => {
+                    self.store_param(target, MachineReg::phys(src))?;
+                }
+                AbiArgLocation::Stack(stack_index) => {
+                    let slot = self.stack_arg_frame(stack_index);
+                    let (class, opcode, name) = match ty {
+                        MirType::F32 => (RegClass::Float, RvOpcode::Flw, "param_stack_float"),
+                        MirType::I32 | MirType::Pointer { .. } => {
+                            (RegClass::Int, RvOpcode::Ld, "param_stack_int")
+                        }
+                        MirType::Void => continue,
+                    };
+                    let tmp = self.temp(class, Some(ty), name);
+                    self.inst(
+                        MachineOpcode::Rv(opcode),
+                        vec![
+                            reg(MachineReg::virt(tmp)),
+                            reg(MachineReg::phys(super::target::S0)),
+                            MachineOperand::imm(slot),
+                        ],
+                    );
+                    self.store_param(target, MachineReg::virt(tmp))?;
+                }
             }
         }
         self.jump(self.lir.entry)?;
@@ -607,7 +643,17 @@ impl<'a> LowerContext<'a> {
                     .unwrap_or(MirType::I32)
             })
             .collect::<Vec<_>>();
-        let call_area = align_to((stack_call_arg_count(&arg_tys) * 8) as i64, 16);
+        let mut abi_args = AbiArgState::default();
+        let arg_locations = arg_tys
+            .iter()
+            .copied()
+            .map(|ty| abi_args.assign(ty))
+            .collect::<Vec<_>>();
+        let stack_arg_count = arg_locations
+            .iter()
+            .filter(|location| matches!(location, Some(AbiArgLocation::Stack(_))))
+            .count();
+        let call_area = align_to((stack_arg_count * 8) as i64, 16);
         if call_area > self.machine.max_outgoing_arg_bytes {
             self.machine.max_outgoing_arg_bytes = call_area;
         }
@@ -618,49 +664,36 @@ impl<'a> LowerContext<'a> {
             .map(|(arg, ty)| self.lower_operand(arg, ty).map(|value| (value, ty)))
             .collect::<Result<Vec<_>, _>>()?;
 
-        let mut int_index = 0usize;
-        let mut float_index = 0usize;
-        let mut stack_index = 0usize;
-        for (value, ty) in values.iter().copied() {
-            match ty {
-                MirType::F32 => {
-                    if float_index >= FLOAT_ARG_REGS.len() {
-                        self.store_outgoing_stack_arg(value, ty, stack_index);
-                        stack_index += 1;
-                    }
-                    float_index += 1;
-                }
-                MirType::I32 | MirType::Pointer { .. } => {
-                    if int_index >= INT_ARG_REGS.len() {
-                        self.store_outgoing_stack_arg(value, ty, stack_index);
-                        stack_index += 1;
-                    }
-                    int_index += 1;
-                }
-                MirType::Void => {}
+        for ((value, ty), location) in values.iter().copied().zip(arg_locations.iter().copied()) {
+            if let Some(AbiArgLocation::Stack(stack_index)) = location {
+                self.store_outgoing_stack_arg(value, ty, stack_index);
             }
         }
 
         let mut copies = Vec::new();
-        let mut int_index = 0usize;
-        let mut float_index = 0usize;
-        for (value, ty) in values {
-            match ty {
-                MirType::F32 => {
-                    if float_index < FLOAT_ARG_REGS.len() {
-                        copies.push(reg(MachineReg::phys(FLOAT_ARG_REGS[float_index])));
-                        copies.push(reg(value));
-                    }
-                    float_index += 1;
+        for ((value, ty), location) in values.into_iter().zip(arg_locations) {
+            match location {
+                Some(AbiArgLocation::FloatReg(dst)) => {
+                    copies.push(reg(MachineReg::phys(dst)));
+                    copies.push(reg(value));
                 }
-                MirType::I32 | MirType::Pointer { .. } => {
-                    if int_index < INT_ARG_REGS.len() {
-                        copies.push(reg(MachineReg::phys(INT_ARG_REGS[int_index])));
-                        copies.push(reg(value));
-                    }
-                    int_index += 1;
+                Some(AbiArgLocation::IntReg(dst)) => {
+                    let value = if ty == MirType::F32 {
+                        let bits = self.temp(RegClass::Int, Some(MirType::I32), "float_arg_bits");
+                        // Preserve the float bit pattern while changing only
+                        // register classes for the integer-convention fallback.
+                        self.inst(
+                            MachineOpcode::Rv(RvOpcode::FmvXW),
+                            vec![reg(MachineReg::virt(bits)), reg(value)],
+                        );
+                        MachineReg::virt(bits)
+                    } else {
+                        value
+                    };
+                    copies.push(reg(MachineReg::phys(dst)));
+                    copies.push(reg(value));
                 }
-                MirType::Void => {}
+                Some(AbiArgLocation::Stack(_)) | None => {}
             }
         }
         self.inst(MachineOpcode::Pseudo(PseudoOpcode::ParallelCopy), copies);
@@ -1844,28 +1877,16 @@ impl<'a> LowerContext<'a> {
 
 fn caller_clobbered_uses_for_call(args: &[LirOperand], sig: &FunctionSig) -> Vec<PhysReg> {
     let mut regs = Vec::new();
-    let mut int_index = 0usize;
-    let mut float_index = 0usize;
+    let mut abi_args = AbiArgState::default();
     for (index, _) in args.iter().enumerate() {
         let ty = sig
             .params
             .get(index)
             .map(param_mir_type)
             .unwrap_or(MirType::I32);
-        match ty {
-            MirType::F32 => {
-                if float_index < FLOAT_ARG_REGS.len() {
-                    regs.push(FLOAT_ARG_REGS[float_index]);
-                }
-                float_index += 1;
-            }
-            MirType::I32 | MirType::Pointer { .. } => {
-                if int_index < INT_ARG_REGS.len() {
-                    regs.push(INT_ARG_REGS[int_index]);
-                }
-                int_index += 1;
-            }
-            MirType::Void => {}
+        match abi_args.assign(ty) {
+            Some(AbiArgLocation::IntReg(reg) | AbiArgLocation::FloatReg(reg)) => regs.push(reg),
+            Some(AbiArgLocation::Stack(_)) | None => {}
         }
     }
     regs
@@ -2401,30 +2422,6 @@ fn scalar_mir_type(ty: ScalarType) -> MirType {
 
 fn param_mir_type(param: &ParamSig) -> MirType {
     MirType::from_hir(param.ty)
-}
-
-fn stack_call_arg_count(arg_tys: &[MirType]) -> usize {
-    let mut int_count = 0usize;
-    let mut float_count = 0usize;
-    let mut stack_count = 0usize;
-    for ty in arg_tys {
-        match ty {
-            MirType::F32 => {
-                if float_count >= FLOAT_ARG_REGS.len() {
-                    stack_count += 1;
-                }
-                float_count += 1;
-            }
-            MirType::I32 | MirType::Pointer { .. } => {
-                if int_count >= INT_ARG_REGS.len() {
-                    stack_count += 1;
-                }
-                int_count += 1;
-            }
-            MirType::Void => {}
-        }
-    }
-    stack_count
 }
 
 fn const_i32(operand: &LirOperand) -> Option<i32> {

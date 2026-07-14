@@ -919,7 +919,9 @@ RISC-V backend: target-specific peephole and ABI lowering
   imm12 时直接使用 `imm(base)`，不再先生成元素地址再访问 `0(addr)`；常量
   RHS binary 的特化路径会先判断该 opcode/constant 是否能直接 lowering，再
   materialize lhs，避免不支持的 `mul/rem` fallback 把同一个 global/array lhs
-  load 两遍。
+  load 两遍。RV64 hard-float 参数分类由 caller/callee 共用同一状态机：`fa0-fa7`
+  用尽后的 float 按 psABI 回落到剩余 `aN`，两组参数寄存器都用尽后才共享递增的
+  栈参数 cursor。
 
 当前稳定流水线已经包含：
 
