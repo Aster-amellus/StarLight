@@ -51,17 +51,58 @@ impl DependenceAnalysis {
             return DependenceDecision::Rejected(DependenceReject::OffsetOverflow);
         }
 
-        // Until the project has a GCD/Banerjee or Presburger-backed check,
-        // symbolic overlap with a write is a legality failure. Constant,
-        // unequal offsets are the only same-base disjoint proof accepted here.
-        if !left_offset.locals().is_empty() || !right_offset.locals().is_empty() {
-            return DependenceDecision::Rejected(DependenceReject::SymbolicWriteOverlap);
+        let Some(constant_difference) = left_offset
+            .constant_value()
+            .checked_sub(right_offset.constant_value())
+        else {
+            return DependenceDecision::Rejected(DependenceReject::OffsetOverflow);
+        };
+        // PERF: Each side may execute in a different dynamic loop iteration, so even
+        // an identical LocalId denotes two independent integer values here.
+        // Cancelling same-named terms would unsafely classify A[i] and A[i+1]
+        // as disjoint. For f(x) = g(y), a solution can exist only when the GCD
+        // of every coefficient on both sides divides the constant difference.
+        // Failure is an exact, one-sided no-intersection proof; divisibility is
+        // deliberately left as unknown because it says nothing about order or
+        // finite iteration domains.
+        let coefficient_gcd = independent_coefficient_gcd(left_offset, right_offset);
+        if coefficient_gcd == 0 {
+            return if constant_difference == 0 {
+                DependenceDecision::Rejected(DependenceReject::SameConstantOffset)
+            } else {
+                DependenceDecision::Reorderable
+            };
         }
-        if left_offset.constant_value() == right_offset.constant_value() {
-            return DependenceDecision::Rejected(DependenceReject::SameConstantOffset);
+        if constant_difference.unsigned_abs() % coefficient_gcd != 0 {
+            return DependenceDecision::Reorderable;
         }
-        DependenceDecision::Reorderable
+        DependenceDecision::Rejected(DependenceReject::SymbolicWriteOverlap)
     }
+}
+
+fn independent_coefficient_gcd(
+    left: &crate::mir::analysis::affine::AffineExpr,
+    right: &crate::mir::analysis::affine::AffineExpr,
+) -> u64 {
+    left.locals()
+        .into_iter()
+        .map(|local| left.coeff(local).unsigned_abs())
+        .chain(
+            right
+                .locals()
+                .into_iter()
+                .map(|local| right.coeff(local).unsigned_abs()),
+        )
+        .fold(0, gcd)
+}
+
+fn gcd(mut lhs: u64, mut rhs: u64) -> u64 {
+    while rhs != 0 {
+        let remainder = lhs % rhs;
+        lhs = rhs;
+        rhs = remainder;
+    }
+    lhs
 }
 
 fn memory_bases_do_not_alias(left: MemoryBase, right: MemoryBase) -> bool {

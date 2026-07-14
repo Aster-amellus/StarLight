@@ -294,6 +294,124 @@ fn dependence_analysis_rejects_symbolic_write_overlap() {
 }
 
 #[test]
+fn dependence_analysis_proves_affine_gcd_non_intersection() {
+    use starlight_compiler::mir::analysis::affine::AffineExpr;
+    use starlight_compiler::mir::analysis::alias::MemoryBase;
+    use starlight_compiler::mir::analysis::dependence::{DependenceAnalysis, DependenceDecision};
+    use starlight_compiler::mir::analysis::loop_access::{AccessKind, LoopAccess};
+
+    let header = BasicBlockId::from_raw(1);
+    let i = LocalId::from_raw(1);
+    let j = LocalId::from_raw(2);
+    let base = Place::Global(SymbolId::from_raw(0));
+    let left = LoopAccess {
+        kind: AccessKind::Write,
+        loop_header: header,
+        block: BasicBlockId::from_raw(2),
+        base: base.clone(),
+        memory_base: MemoryBase::Global(0),
+        offset: Some(AffineExpr::term(i, 4)),
+        element_size: 4,
+    };
+    let right = LoopAccess {
+        kind: AccessKind::Read,
+        loop_header: header,
+        block: BasicBlockId::from_raw(3),
+        base,
+        memory_base: MemoryBase::Global(0),
+        offset: Some(AffineExpr::term(j, 4).add(AffineExpr::constant(2))),
+        element_size: 4,
+    };
+
+    // 4*i = 4*j + 2 has no integer solution because gcd(4, -4) does
+    // not divide 2.
+    assert_eq!(
+        DependenceAnalysis::decision_for_pair(&left, &right),
+        DependenceDecision::Reorderable
+    );
+}
+
+#[test]
+fn dependence_analysis_keeps_divisible_affine_gcd_conservative() {
+    use starlight_compiler::mir::analysis::affine::AffineExpr;
+    use starlight_compiler::mir::analysis::alias::MemoryBase;
+    use starlight_compiler::mir::analysis::dependence::{
+        DependenceAnalysis, DependenceDecision, DependenceReject,
+    };
+    use starlight_compiler::mir::analysis::loop_access::{AccessKind, LoopAccess};
+
+    let header = BasicBlockId::from_raw(1);
+    let i = LocalId::from_raw(1);
+    let j = LocalId::from_raw(2);
+    let base = Place::Global(SymbolId::from_raw(0));
+    let left = LoopAccess {
+        kind: AccessKind::Write,
+        loop_header: header,
+        block: BasicBlockId::from_raw(2),
+        base: base.clone(),
+        memory_base: MemoryBase::Global(0),
+        offset: Some(AffineExpr::term(i, 4)),
+        element_size: 4,
+    };
+    let right = LoopAccess {
+        kind: AccessKind::Read,
+        loop_header: header,
+        block: BasicBlockId::from_raw(3),
+        base,
+        memory_base: MemoryBase::Global(0),
+        offset: Some(AffineExpr::term(j, 4).add(AffineExpr::constant(4))),
+        element_size: 4,
+    };
+
+    // Divisibility is only "may intersect": i = j + 1 is a real solution.
+    assert_eq!(
+        DependenceAnalysis::decision_for_pair(&left, &right),
+        DependenceDecision::Rejected(DependenceReject::SymbolicWriteOverlap)
+    );
+}
+
+#[test]
+fn dependence_analysis_does_not_cancel_same_local_across_iterations() {
+    use starlight_compiler::mir::analysis::affine::AffineExpr;
+    use starlight_compiler::mir::analysis::alias::MemoryBase;
+    use starlight_compiler::mir::analysis::dependence::{
+        DependenceAnalysis, DependenceDecision, DependenceReject,
+    };
+    use starlight_compiler::mir::analysis::loop_access::{AccessKind, LoopAccess};
+
+    let header = BasicBlockId::from_raw(1);
+    let induction = LocalId::from_raw(1);
+    let base = Place::Global(SymbolId::from_raw(0));
+    let left = LoopAccess {
+        kind: AccessKind::Write,
+        loop_header: header,
+        block: BasicBlockId::from_raw(2),
+        base: base.clone(),
+        memory_base: MemoryBase::Global(0),
+        offset: Some(AffineExpr::term(induction, 2)),
+        element_size: 4,
+    };
+    let right = LoopAccess {
+        kind: AccessKind::Read,
+        loop_header: header,
+        block: BasicBlockId::from_raw(3),
+        base,
+        memory_base: MemoryBase::Global(0),
+        offset: Some(AffineExpr::term(induction, 2).add(AffineExpr::constant(2))),
+        element_size: 4,
+    };
+
+    // The LocalId denotes the same induction variable in the IR, but the two
+    // accesses can come from different dynamic iterations: left(i=1) aliases
+    // right(i=0). A dependence test must alpha-rename those iteration values
+    // instead of cancelling the two symbolic terms.
+    assert_eq!(
+        DependenceAnalysis::decision_for_pair(&left, &right),
+        DependenceDecision::Rejected(DependenceReject::SymbolicWriteOverlap)
+    );
+}
+
+#[test]
 fn scev_lite_finds_delayed_copy_chain_induction_update() {
     let mut locals = Arena::new();
     let i = push_local(&mut locals, "i", MirType::I32, None);
