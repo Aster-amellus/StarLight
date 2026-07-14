@@ -57,7 +57,10 @@ pub use regalloc::{
     GreedyMachineAllocation, GreedyMachineAllocationStats, GreedyMachineAllocator,
     GreedyMachineAllocatorConfig, MachineSplitPlan, MachineSplitReason,
 };
-pub use schedule::{MachineScheduleStats, schedule_machine_function};
+pub use schedule::{
+    MachineScheduleStats, schedule_machine_function, schedule_machine_function_post_ra,
+    schedule_machine_function_pre_ra,
+};
 pub use slot::{SlotIndex, SlotPhase};
 pub use spill::{
     MachineLiveRangeSplitResult, MachineSpillForwardStats, MachineSpillRewriteResult,

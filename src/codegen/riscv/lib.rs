@@ -15,7 +15,8 @@ use self::machine::{
     apply_machine_register_assignments, combine_machine_producer_copies, dump_machine_function,
     emit_machine_function, fold_physical_producer_copies, forward_redundant_spill_reloads,
     fuse_machine_compare_branches, lower_lir_function_to_machine, plan_machine_frame,
-    rotate_machine_loop_branches, schedule_machine_function, split_machine_frame_guard_live_ranges,
+    rotate_machine_loop_branches, schedule_machine_function, schedule_machine_function_post_ra,
+    schedule_machine_function_pre_ra, split_machine_frame_guard_live_ranges,
     verify_machine_function,
 };
 
@@ -57,20 +58,33 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
             );
         }
         stage_start = Instant::now();
-        // PERF: Hoist independent loads while their results are still distinct
-        // virtual registers. This lengthens the later load's interval slightly,
-        // but prevents GreedyRA from reusing the first load's physical register
-        // and making the existing post-RA scheduler miss the legal overlap.
-        let pre_ra_schedule_stats = schedule_machine_function(&mut machine);
+        // PERF: At -O1, schedule the dependency DAG while values are still virtual
+        // registers. The scheduler accepts a reorder only when it covers more
+        // producer latency without raising the measured integer or float pressure.
+        // Keep the smaller legacy load hoist on the unoptimized pipeline.
+        let pre_ra_schedule_stats = if options.optimize {
+            schedule_machine_function_pre_ra(&mut machine)
+        } else {
+            schedule_machine_function(&mut machine)
+        };
         if stage_stats {
             print_machine_stage_stats(&function_name, "schedule-pre-ra", stage_start, &machine);
         }
         if std::env::var_os("STARLIGHT_MACHINE_SCHEDULE_STATS").is_some() {
             eprintln!(
-                "machine-schedule-pre-ra\t{}\tloads_hoisted={}\tload_use_gaps_filled={}",
+                "machine-schedule-pre-ra\t{}\tloads_hoisted={}\tload_use_gaps_filled={}\tdag_regions_seen={}\tdag_regions_reordered={}\tdag_blocks_reordered={}\tdag_instructions_moved={}\tlatency_slots_gained={}\tpressure_rejected_int={}\tpressure_rejected_float={}\tliveness_rejected={}\tlarge_regions_rejected={}",
                 function_name,
                 pre_ra_schedule_stats.loads_hoisted,
                 pre_ra_schedule_stats.load_use_gaps_filled,
+                pre_ra_schedule_stats.dag_regions_seen,
+                pre_ra_schedule_stats.dag_regions_reordered,
+                pre_ra_schedule_stats.dag_blocks_reordered,
+                pre_ra_schedule_stats.dag_instructions_moved,
+                pre_ra_schedule_stats.latency_slots_gained,
+                pre_ra_schedule_stats.pressure_rejected_int,
+                pre_ra_schedule_stats.pressure_rejected_float,
+                pre_ra_schedule_stats.liveness_rejected,
+                pre_ra_schedule_stats.large_regions_rejected,
             );
         }
         let mut frame_guard_baseline = None;
@@ -235,14 +249,29 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
             );
         }
         stage_start = Instant::now();
-        let schedule_stats = schedule_machine_function(&mut machine);
+        // PERF: Physical assignment turns coalesced loop recurrences into
+        // in-place updates. The post-RA DAG can use those updates as free
+        // latency fillers while respecting every physical RAW/WAR/WAW edge.
+        let schedule_stats = if options.optimize {
+            schedule_machine_function_post_ra(&mut machine)
+        } else {
+            schedule_machine_function(&mut machine)
+        };
         if stage_stats {
             print_machine_stage_stats(&function_name, "schedule", stage_start, &machine);
         }
         if std::env::var_os("STARLIGHT_MACHINE_SCHEDULE_STATS").is_some() {
             eprintln!(
-                "machine-schedule\t{}\tloads_hoisted={}\tload_use_gaps_filled={}",
-                function_name, schedule_stats.loads_hoisted, schedule_stats.load_use_gaps_filled,
+                "machine-schedule\t{}\tloads_hoisted={}\tload_use_gaps_filled={}\tdag_regions_seen={}\tdag_regions_reordered={}\tdag_blocks_reordered={}\tdag_instructions_moved={}\tlatency_slots_gained={}\tlarge_regions_rejected={}",
+                function_name,
+                schedule_stats.loads_hoisted,
+                schedule_stats.load_use_gaps_filled,
+                schedule_stats.dag_regions_seen,
+                schedule_stats.dag_regions_reordered,
+                schedule_stats.dag_blocks_reordered,
+                schedule_stats.dag_instructions_moved,
+                schedule_stats.latency_slots_gained,
+                schedule_stats.large_regions_rejected,
             );
         }
         stage_start = Instant::now();

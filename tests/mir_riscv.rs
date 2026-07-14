@@ -4,8 +4,9 @@ use starlight_compiler::codegen::riscv::machine::{
     RvOpcode, emit_machine_function, fold_physical_producer_copies,
     forward_redundant_spill_reloads, lower_lir_function_to_machine, plan_machine_frame,
     rewrite_machine_spills, rotate_machine_loop_branches, schedule_machine_function,
+    schedule_machine_function_post_ra, schedule_machine_function_pre_ra,
     split_machine_frame_guard_live_ranges,
-    target::{A0, A1, A2, S0, S1, T0, T1, ZERO},
+    target::{A0, A1, A2, A3, A4, A5, S0, S1, T0, T1, ZERO},
     verify_machine_function,
 };
 use starlight_compiler::hir::symbol::SymbolId;
@@ -147,7 +148,9 @@ fn machine_scheduler_keeps_load_after_its_address_definition() {
         ),
     );
 
-    let stats = schedule_machine_function(&mut function);
+    let legacy_stats = schedule_machine_function(&mut function);
+    assert_eq!(legacy_stats.loads_hoisted, 0);
+    let stats = schedule_machine_function_pre_ra(&mut function);
     let block = function.blocks.get(entry).unwrap();
     assert_eq!(stats.loads_hoisted, 0);
     assert_eq!(block.insts[0].opcode, MachineOpcode::Rv(RvOpcode::Addi));
@@ -182,7 +185,9 @@ fn machine_scheduler_keeps_stack_arg_load_after_abi_param_capture() {
         ),
     );
 
-    let stats = schedule_machine_function(&mut function);
+    let legacy_stats = schedule_machine_function(&mut function);
+    assert_eq!(legacy_stats.loads_hoisted, 0);
+    let stats = schedule_machine_function_pre_ra(&mut function);
     let block = function.blocks.get(entry).unwrap();
 
     // The incoming value in a0 exists only at function entry. If the stack
@@ -197,7 +202,7 @@ fn machine_scheduler_keeps_stack_arg_load_after_abi_param_capture() {
 }
 
 #[test]
-fn machine_scheduler_keeps_load_after_store_barrier() {
+fn machine_scheduler_keeps_store_load_memory_order() {
     let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
     let entry = function.entry;
     let store_ptr = function.add_vreg(RegClass::Int, None, Some("store.ptr".to_string()));
@@ -227,7 +232,9 @@ fn machine_scheduler_keeps_load_after_store_barrier() {
         ),
     );
 
-    let stats = schedule_machine_function(&mut function);
+    let legacy_stats = schedule_machine_function(&mut function);
+    assert_eq!(legacy_stats.loads_hoisted, 0);
+    let stats = schedule_machine_function_pre_ra(&mut function);
     let block = function.blocks.get(entry).unwrap();
     assert_eq!(stats.loads_hoisted, 0);
     assert_eq!(block.insts[0].opcode, MachineOpcode::Rv(RvOpcode::Sw));
@@ -265,11 +272,678 @@ fn machine_scheduler_keeps_load_after_csr_barrier() {
         ),
     );
 
-    let stats = schedule_machine_function(&mut function);
+    let legacy_stats = schedule_machine_function(&mut function);
+    assert_eq!(legacy_stats.loads_hoisted, 0);
+    let stats = schedule_machine_function_pre_ra(&mut function);
     let block = function.blocks.get(entry).unwrap();
     assert_eq!(stats.loads_hoisted, 0);
     assert_eq!(block.insts[0].opcode, MachineOpcode::Rv(RvOpcode::Csrrw));
     assert_eq!(block.insts[1].opcode, MachineOpcode::Rv(RvOpcode::Lw));
+}
+
+#[test]
+fn machine_pre_ra_scheduler_separates_load_and_multiply_dependencies() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    let address = function.add_vreg(RegClass::Int, None, Some("address".to_string()));
+    let scalar = function.add_vreg(RegClass::Int, None, Some("scalar".to_string()));
+    let addend = function.add_vreg(RegClass::Int, None, Some("addend".to_string()));
+    let independent_input =
+        function.add_vreg(RegClass::Int, None, Some("independent.input".to_string()));
+    let loaded = function.add_vreg(RegClass::Int, None, Some("loaded".to_string()));
+    let product = function.add_vreg(RegClass::Int, None, Some("product".to_string()));
+    let sum = function.add_vreg(RegClass::Int, None, Some("sum".to_string()));
+    let independent = function.add_vreg(RegClass::Int, None, Some("independent".to_string()));
+    let result = function.add_vreg(RegClass::Int, None, Some("result".to_string()));
+
+    let load = load_word(loaded, address);
+    let multiply = MachineInst::new(
+        MachineOpcode::Rv(RvOpcode::Mulw),
+        vec![
+            MachineOperand::reg(MachineReg::virt(product)),
+            MachineOperand::reg(MachineReg::virt(loaded)),
+            MachineOperand::reg(MachineReg::virt(scalar)),
+        ],
+    );
+    let consume_product = MachineInst::new(
+        MachineOpcode::Rv(RvOpcode::Addw),
+        vec![
+            MachineOperand::reg(MachineReg::virt(sum)),
+            MachineOperand::reg(MachineReg::virt(product)),
+            MachineOperand::reg(MachineReg::virt(addend)),
+        ],
+    );
+    let independent_work = MachineInst::new(
+        MachineOpcode::Rv(RvOpcode::Addiw),
+        vec![
+            MachineOperand::reg(MachineReg::virt(independent)),
+            MachineOperand::reg(MachineReg::virt(independent_input)),
+            MachineOperand::imm(1),
+        ],
+    );
+    let merge = MachineInst::new(
+        MachineOpcode::Rv(RvOpcode::Addw),
+        vec![
+            MachineOperand::reg(MachineReg::virt(result)),
+            MachineOperand::reg(MachineReg::virt(sum)),
+            MachineOperand::reg(MachineReg::virt(independent)),
+        ],
+    );
+    for inst in [
+        load.clone(),
+        multiply.clone(),
+        consume_product,
+        independent_work.clone(),
+        merge,
+    ] {
+        function.append_inst(entry, inst);
+    }
+
+    let stats = schedule_machine_function_pre_ra(&mut function);
+    let scheduled = function.blocks.get(entry).unwrap().insts.clone();
+    let load_index = scheduled.iter().position(|inst| inst == &load).unwrap();
+    let multiply_index = scheduled.iter().position(|inst| inst == &multiply).unwrap();
+    let independent_index = scheduled
+        .iter()
+        .position(|inst| inst == &independent_work)
+        .unwrap();
+
+    // The independent recurrence work replaces one exposed load-use slot. It
+    // consumes one live input while defining one live output, so the pressure
+    // gate can admit the schedule without increasing the integer peak.
+    assert!(load_index < independent_index);
+    assert!(independent_index < multiply_index);
+    assert_eq!(stats.dag_blocks_reordered, 1);
+    assert!(stats.latency_slots_gained >= 1);
+
+    // Stable original-index tie breaking makes the chosen order canonical.
+    let second = schedule_machine_function_pre_ra(&mut function);
+    assert_eq!(function.blocks.get(entry).unwrap().insts, scheduled);
+    assert_eq!(second.dag_blocks_reordered, 0);
+}
+
+#[test]
+fn machine_pre_ra_scheduler_reorders_independent_loads_by_critical_height() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    let a_ptr = function.add_vreg(RegClass::Int, None, Some("a.ptr".to_string()));
+    let b_ptr = function.add_vreg(RegClass::Int, None, Some("b.ptr".to_string()));
+    let a = function.add_vreg(RegClass::Int, None, Some("a".to_string()));
+    let b = function.add_vreg(RegClass::Int, None, Some("b".to_string()));
+    let b_next = function.add_vreg(RegClass::Int, None, Some("b.next".to_string()));
+    let result = function.add_vreg(RegClass::Int, None, Some("result".to_string()));
+    let load_a = load_word(a, a_ptr);
+    let load_b = load_word(b, b_ptr);
+    let use_b = MachineInst::new(
+        MachineOpcode::Rv(RvOpcode::Addiw),
+        vec![
+            MachineOperand::reg(MachineReg::virt(b_next)),
+            MachineOperand::reg(MachineReg::virt(b)),
+            MachineOperand::imm(1),
+        ],
+    );
+    let merge = MachineInst::new(
+        MachineOpcode::Rv(RvOpcode::Addw),
+        vec![
+            MachineOperand::reg(MachineReg::virt(result)),
+            MachineOperand::reg(MachineReg::virt(a)),
+            MachineOperand::reg(MachineReg::virt(b_next)),
+        ],
+    );
+    for inst in [load_a.clone(), load_b.clone(), use_b, merge] {
+        function.append_inst(entry, inst);
+    }
+
+    let stats = schedule_machine_function_pre_ra(&mut function);
+    let insts = &function.blocks.get(entry).unwrap().insts;
+    let a_index = insts.iter().position(|inst| inst == &load_a).unwrap();
+    let b_index = insts.iter().position(|inst| inst == &load_b).unwrap();
+
+    // Ordinary read/read memory operations have no ordering edge. The load
+    // feeding the longer chain may therefore issue first, while all register
+    // dependencies remain represented in the DAG.
+    assert!(b_index < a_index);
+    assert_eq!(stats.dag_blocks_reordered, 1);
+}
+
+#[test]
+fn machine_pre_ra_scheduler_preserves_war_and_waw_dependencies() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let war_block = function.entry;
+    let waw_block = function.append_block(Some("waw".to_string()));
+
+    let shared = function.add_vreg(RegClass::Int, None, Some("shared".to_string()));
+    let other = function.add_vreg(RegClass::Int, None, Some("other".to_string()));
+    let observed = function.add_vreg(RegClass::Int, None, Some("observed".to_string()));
+    let combined = function.add_vreg(RegClass::Int, None, Some("combined".to_string()));
+    function.append_inst(
+        war_block,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(observed)),
+                MachineOperand::reg(MachineReg::virt(shared)),
+                MachineOperand::reg(MachineReg::virt(other)),
+            ],
+        ),
+    );
+    function.append_inst(
+        war_block,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Divw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(shared)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+            ],
+        ),
+    );
+    function.append_inst(
+        war_block,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(combined)),
+                MachineOperand::reg(MachineReg::virt(observed)),
+                MachineOperand::reg(MachineReg::virt(shared)),
+            ],
+        ),
+    );
+
+    let overwritten = function.add_vreg(RegClass::Int, None, Some("overwritten".to_string()));
+    let final_value = function.add_vreg(RegClass::Int, None, Some("final".to_string()));
+    function.append_inst(
+        waw_block,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+            vec![
+                MachineOperand::reg(MachineReg::virt(overwritten)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+    function.append_inst(
+        waw_block,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Divw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(overwritten)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+            ],
+        ),
+    );
+    function.append_inst(
+        waw_block,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addiw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(final_value)),
+                MachineOperand::reg(MachineReg::virt(overwritten)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+
+    let war_original = function.blocks.get(war_block).unwrap().insts.clone();
+    let waw_original = function.blocks.get(waw_block).unwrap().insts.clone();
+    let _ = schedule_machine_function_pre_ra(&mut function);
+    assert_eq!(function.blocks.get(war_block).unwrap().insts, war_original);
+    assert_eq!(function.blocks.get(waw_block).unwrap().insts, waw_original);
+}
+
+#[test]
+fn machine_pre_ra_scheduler_keeps_atomic_load_as_a_hard_barrier() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    let input = function.add_vreg(RegClass::Int, None, Some("input".to_string()));
+    let independent = function.add_vreg(RegClass::Int, None, Some("independent".to_string()));
+    let address = function.add_vreg(RegClass::Int, None, Some("address".to_string()));
+    let loaded = function.add_vreg(RegClass::Int, None, Some("loaded".to_string()));
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addiw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(independent)),
+                MachineOperand::reg(MachineReg::virt(input)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::LrW),
+            vec![
+                MachineOperand::reg(MachineReg::virt(loaded)),
+                MachineOperand::reg(MachineReg::virt(address)),
+            ],
+        ),
+    );
+    let original = function.blocks.get(entry).unwrap().insts.clone();
+
+    let _ = schedule_machine_function_pre_ra(&mut function);
+
+    // LR begins a reservation sequence. Moving it earlier would lengthen the
+    // reservation window and can change whether the later SC succeeds.
+    assert_eq!(function.blocks.get(entry).unwrap().insts, original);
+}
+
+#[test]
+fn machine_pre_ra_scheduler_rejects_higher_integer_pressure() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    let x = function.add_vreg(RegClass::Int, None, Some("x".to_string()));
+    let x_use = function.add_vreg(RegClass::Int, None, Some("x.use".to_string()));
+    let quotient = function.add_vreg(RegClass::Int, None, Some("quotient".to_string()));
+    let quotient_use = function.add_vreg(RegClass::Int, None, Some("quotient.use".to_string()));
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+            vec![
+                MachineOperand::reg(MachineReg::virt(x)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addiw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(x_use)),
+                MachineOperand::reg(MachineReg::virt(x)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Divw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(quotient)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addiw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(quotient_use)),
+                MachineOperand::reg(MachineReg::virt(quotient)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+    let original = function.blocks.get(entry).unwrap().insts.clone();
+
+    let stats = schedule_machine_function_pre_ra(&mut function);
+
+    // Critical-height scheduling would start the divide first and overlap its
+    // result with x. The transaction must roll back because peak integer
+    // liveness would grow from one value to two.
+    assert_eq!(function.blocks.get(entry).unwrap().insts, original);
+    assert_eq!(stats.dag_blocks_reordered, 0);
+    assert_eq!(stats.pressure_rejected_int, 1);
+}
+
+#[test]
+fn machine_pre_ra_scheduler_rejects_higher_float_pressure() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    let a_address = function.add_vreg(RegClass::Int, None, Some("a.address".to_string()));
+    let b_address = function.add_vreg(RegClass::Int, None, Some("b.address".to_string()));
+    let a = function.add_vreg(RegClass::Float, None, Some("a".to_string()));
+    let a_use = function.add_vreg(RegClass::Float, None, Some("a.use".to_string()));
+    let b = function.add_vreg(RegClass::Float, None, Some("b".to_string()));
+    let b_mid = function.add_vreg(RegClass::Float, None, Some("b.mid".to_string()));
+    let b_use = function.add_vreg(RegClass::Float, None, Some("b.use".to_string()));
+    function.append_inst(entry, load_float(a, a_address));
+    function.append_inst(entry, machine_copy(a_use, a));
+    function.append_inst(entry, load_float(b, b_address));
+    function.append_inst(entry, machine_copy(b_mid, b));
+    function.append_inst(entry, machine_copy(b_use, b_mid));
+    let original = function.blocks.get(entry).unwrap().insts.clone();
+
+    let stats = schedule_machine_function_pre_ra(&mut function);
+
+    // The longer b chain attracts its load ahead of the complete a chain, but
+    // that overlaps two float values. Integer headroom cannot compensate for
+    // pressure in the independent floating-point register file.
+    assert_eq!(function.blocks.get(entry).unwrap().insts, original);
+    assert_eq!(stats.dag_blocks_reordered, 0);
+    assert_eq!(stats.pressure_rejected_float, 1);
+}
+
+#[test]
+fn machine_post_ra_scheduler_fills_hot_loop_load_multiply_gap() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    let load_lhs = MachineInst::new(
+        MachineOpcode::Rv(RvOpcode::Lw),
+        vec![
+            MachineOperand::reg(MachineReg::phys(A0)),
+            MachineOperand::reg(MachineReg::phys(A3)),
+            MachineOperand::imm(0),
+        ],
+    );
+    let load_rhs = MachineInst::new(
+        MachineOpcode::Rv(RvOpcode::Lw),
+        vec![
+            MachineOperand::reg(MachineReg::phys(A1)),
+            MachineOperand::reg(MachineReg::phys(A5)),
+            MachineOperand::imm(0),
+        ],
+    );
+    let multiply = MachineInst::new(
+        MachineOpcode::Rv(RvOpcode::Mulw),
+        vec![
+            MachineOperand::reg(MachineReg::phys(A1)),
+            MachineOperand::reg(MachineReg::phys(A0)),
+            MachineOperand::reg(MachineReg::phys(A1)),
+        ],
+    );
+    let accumulate = MachineInst::new(
+        MachineOpcode::Rv(RvOpcode::Addw),
+        vec![
+            MachineOperand::reg(MachineReg::phys(A4)),
+            MachineOperand::reg(MachineReg::phys(A4)),
+            MachineOperand::reg(MachineReg::phys(A1)),
+        ],
+    );
+    let advance_counter = MachineInst::new(
+        MachineOpcode::Rv(RvOpcode::Addiw),
+        vec![
+            MachineOperand::reg(MachineReg::phys(T0)),
+            MachineOperand::reg(MachineReg::phys(T0)),
+            MachineOperand::imm(1),
+        ],
+    );
+    let advance_lhs = MachineInst::new(
+        MachineOpcode::Rv(RvOpcode::Addi),
+        vec![
+            MachineOperand::reg(MachineReg::phys(A3)),
+            MachineOperand::reg(MachineReg::phys(A3)),
+            MachineOperand::imm(4),
+        ],
+    );
+    for inst in [
+        load_lhs.clone(),
+        load_rhs.clone(),
+        multiply.clone(),
+        accumulate,
+        advance_counter.clone(),
+        advance_lhs.clone(),
+    ] {
+        function.append_inst(entry, inst);
+    }
+
+    let stats = schedule_machine_function_post_ra(&mut function);
+    let insts = &function.blocks.get(entry).unwrap().insts;
+    let load_rhs_index = insts.iter().position(|inst| inst == &load_rhs).unwrap();
+    let multiply_index = insts.iter().position(|inst| inst == &multiply).unwrap();
+    let counter_index = insts
+        .iter()
+        .position(|inst| inst == &advance_counter)
+        .unwrap();
+    let pointer_index = insts.iter().position(|inst| inst == &advance_lhs).unwrap();
+
+    // After allocation, the counter and consumed address update in place, so
+    // they cover two issue slots without extending any virtual live range.
+    assert!(load_rhs_index < counter_index);
+    assert!(counter_index < multiply_index);
+    assert!(load_rhs_index < pointer_index);
+    assert!(pointer_index < multiply_index);
+    assert_eq!(stats.dag_blocks_reordered, 1);
+    assert!(stats.latency_slots_gained >= 2);
+
+    let scheduled = insts.clone();
+    assert_eq!(
+        schedule_machine_function_post_ra(&mut function).dag_blocks_reordered,
+        0
+    );
+    assert_eq!(function.blocks.get(entry).unwrap().insts, scheduled);
+}
+
+#[test]
+fn machine_post_ra_scheduler_keeps_atomic_load_as_a_hard_barrier() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    let independent = MachineInst::new(
+        MachineOpcode::Rv(RvOpcode::Addiw),
+        vec![
+            MachineOperand::reg(MachineReg::phys(T0)),
+            MachineOperand::reg(MachineReg::phys(T0)),
+            MachineOperand::imm(1),
+        ],
+    );
+    let atomic_load = MachineInst::new(
+        MachineOpcode::Rv(RvOpcode::LrW),
+        vec![
+            MachineOperand::reg(MachineReg::phys(A0)),
+            MachineOperand::reg(MachineReg::phys(A3)),
+        ],
+    );
+    let ordinary_load = MachineInst::new(
+        MachineOpcode::Rv(RvOpcode::Lw),
+        vec![
+            MachineOperand::reg(MachineReg::phys(A1)),
+            MachineOperand::reg(MachineReg::phys(A5)),
+            MachineOperand::imm(0),
+        ],
+    );
+    for inst in [independent, atomic_load, ordinary_load] {
+        function.append_inst(entry, inst);
+    }
+    let original = function.blocks.get(entry).unwrap().insts.clone();
+
+    let stats = schedule_machine_function_post_ra(&mut function);
+
+    // LR/SC reservation windows are architectural state, not an ordinary
+    // read-only memory dependency. Treat LR as a full scheduling boundary.
+    assert_eq!(stats.dag_blocks_reordered, 0);
+    assert_eq!(function.blocks.get(entry).unwrap().insts, original);
+}
+
+#[test]
+fn machine_post_ra_scheduler_keeps_store_load_memory_order() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addiw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(T0)),
+                MachineOperand::reg(MachineReg::phys(T0)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Sw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::reg(MachineReg::phys(A3)),
+                MachineOperand::imm(0),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Lw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A1)),
+                MachineOperand::reg(MachineReg::phys(A5)),
+                MachineOperand::imm(0),
+            ],
+        ),
+    );
+    let original = function.blocks.get(entry).unwrap().insts.clone();
+
+    let stats = schedule_machine_function_post_ra(&mut function);
+
+    // Without Machine alias facts, every store splits the scheduling region.
+    // This preserves potentially-aliasing write/read order after allocation.
+    assert_eq!(stats.dag_blocks_reordered, 0);
+    assert_eq!(function.blocks.get(entry).unwrap().insts, original);
+}
+
+#[test]
+fn machine_post_ra_scheduler_keeps_frame_pseudos_as_hard_barriers() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let spill_block = function.entry;
+    let address_block = function.append_block(Some("frame.address".to_string()));
+    let slot = function.add_frame_object(8, 8, Some("slot".to_string()));
+
+    for (block, frame_opcode) in [
+        (spill_block, PseudoOpcode::SpillLoad),
+        (address_block, PseudoOpcode::FrameAddress),
+    ] {
+        function.append_inst(
+            block,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Addiw),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(T0)),
+                    MachineOperand::reg(MachineReg::phys(T0)),
+                    MachineOperand::imm(1),
+                ],
+            ),
+        );
+        function.append_inst(
+            block,
+            MachineInst::new(
+                MachineOpcode::Pseudo(frame_opcode),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(A0)),
+                    MachineOperand::FrameIndex(slot),
+                ],
+            ),
+        );
+        function.append_inst(
+            block,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Lw),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(A1)),
+                    MachineOperand::reg(MachineReg::phys(A3)),
+                    MachineOperand::imm(0),
+                ],
+            ),
+        );
+        function.append_inst(
+            block,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Mulw),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(A2)),
+                    MachineOperand::reg(MachineReg::phys(A1)),
+                    MachineOperand::reg(MachineReg::phys(A4)),
+                ],
+            ),
+        );
+    }
+    let spill_original = function.blocks.get(spill_block).unwrap().insts.clone();
+    let address_original = function.blocks.get(address_block).unwrap().insts.clone();
+
+    let stats = schedule_machine_function_post_ra(&mut function);
+
+    // Emission may read the frame base and use a reserved large-offset scratch
+    // register. Those hidden effects are not in ordinary operand profiles, so
+    // frame pseudos must split post-RA scheduling regions.
+    assert_eq!(stats.dag_blocks_reordered, 0);
+    assert_eq!(
+        function.blocks.get(spill_block).unwrap().insts,
+        spill_original
+    );
+    assert_eq!(
+        function.blocks.get(address_block).unwrap().insts,
+        address_original
+    );
+}
+
+#[test]
+fn machine_post_ra_scheduler_preserves_physical_war_and_waw_dependencies() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let war_block = function.entry;
+    let waw_block = function.append_block(Some("physical.waw".to_string()));
+
+    for inst in [
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::reg(MachineReg::phys(A3)),
+                MachineOperand::reg(MachineReg::phys(A4)),
+            ],
+        ),
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Divw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A3)),
+                MachineOperand::reg(MachineReg::phys(A1)),
+                MachineOperand::reg(MachineReg::phys(A2)),
+            ],
+        ),
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A5)),
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::reg(MachineReg::phys(A3)),
+            ],
+        ),
+    ] {
+        function.append_inst(war_block, inst);
+    }
+    for inst in [
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A3)),
+                MachineOperand::imm(1),
+            ],
+        ),
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Divw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A3)),
+                MachineOperand::reg(MachineReg::phys(A1)),
+                MachineOperand::reg(MachineReg::phys(A2)),
+            ],
+        ),
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addiw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A4)),
+                MachineOperand::reg(MachineReg::phys(A3)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    ] {
+        function.append_inst(waw_block, inst);
+    }
+    let war_original = function.blocks.get(war_block).unwrap().insts.clone();
+    let waw_original = function.blocks.get(waw_block).unwrap().insts.clone();
+
+    let stats = schedule_machine_function_post_ra(&mut function);
+
+    // Physical assignment introduces false dependencies that are just as
+    // semantic as virtual ones: reusing a register must retain every earlier
+    // read and definition even when a divide has higher scheduling priority.
+    assert_eq!(stats.dag_blocks_reordered, 0);
+    assert_eq!(function.blocks.get(war_block).unwrap().insts, war_original);
+    assert_eq!(function.blocks.get(waw_block).unwrap().insts, waw_original);
 }
 
 #[test]
@@ -367,6 +1041,33 @@ fn load_word(
             MachineOperand::reg(MachineReg::virt(destination)),
             MachineOperand::reg(MachineReg::virt(address)),
             MachineOperand::imm(0),
+        ],
+    )
+}
+
+fn load_float(
+    destination: starlight_compiler::codegen::riscv::machine::MachineVRegId,
+    address: starlight_compiler::codegen::riscv::machine::MachineVRegId,
+) -> MachineInst {
+    MachineInst::new(
+        MachineOpcode::Rv(RvOpcode::Flw),
+        vec![
+            MachineOperand::reg(MachineReg::virt(destination)),
+            MachineOperand::reg(MachineReg::virt(address)),
+            MachineOperand::imm(0),
+        ],
+    )
+}
+
+fn machine_copy(
+    destination: starlight_compiler::codegen::riscv::machine::MachineVRegId,
+    source: starlight_compiler::codegen::riscv::machine::MachineVRegId,
+) -> MachineInst {
+    MachineInst::new(
+        MachineOpcode::Pseudo(PseudoOpcode::Copy),
+        vec![
+            MachineOperand::reg(MachineReg::virt(destination)),
+            MachineOperand::reg(MachineReg::virt(source)),
         ],
     )
 }
