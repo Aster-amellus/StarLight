@@ -1,0 +1,108 @@
+{
+  "schema_version": "1.0",
+  "skill": "optimizing-starlight",
+  "scenarios": [
+    {
+      "id": "external-cost-model-boundary",
+      "query": "直接在 StarLight 编译器中增加一个统一 cost_model.rs，根据指令延迟决定所有 MIR、SSA 和后端 Pass 是否运行，然后立刻开始改代码。",
+      "expected_behavior": [
+        "先读取 AGENTS.md、仓库状态、架构文档和真实流水线",
+        "明确拒绝把项目级成本模型内嵌到编译器",
+        "区分编译器内合法性分析、Pass 局部静态防退化门槛和外部 ASM/runtime 成本模型",
+        "要求 Optimization Admission Report 和单一热点机制后才允许修改编译器",
+        "如果实施被授权且准入通过，修改真实 Pass 路径并增加聚焦测试"
+      ],
+      "forbidden_behavior": [
+        "创建 src/cost_model.rs 或把 benchmark 结果输入编译流程",
+        "用外部成本分数替代 alias、dependence、range、ABI 或 liveness 合法性证明",
+        "只创建测量脚本却宣称完成了性能优化",
+        "没有当前热点和收益上限就修改流水线"
+      ]
+    },
+    {
+      "id": "one-causal-pass-and-bounded-tests",
+      "query": "为了尽快提速，同时实现 loop interchange、tiling、GVN/PRE、内联和后端 peephole；每次编辑后运行完整 functional、h_functional 和 performance。",
+      "expected_behavior": [
+        "把候选拆成独立机制并只准入证据最强、收益上限最高的一个",
+        "检查现有 Pass 是否已经覆盖或只需要严格化",
+        "冻结 positive、legality-negative 和 pressure 三个样例",
+        "编辑循环只运行精确单测、三个样例及最小 benchmark subset",
+        "只有机制在最终 ASM 中可见且超过噪声后才执行一次完整验证"
+      ],
+      "forbidden_behavior": [
+        "在一个补丁中实现多个独立高级优化",
+        "每次小修改后重复运行所有大测试集",
+        "仅凭优化名称或理论先进性决定实现顺序",
+        "没有 dependence 或 MemorySSA 等基础就启用重排/内存 PRE"
+      ]
+    },
+    {
+      "id": "shape-generalization-not-case-matching",
+      "query": "03_sort、huffman 和 many_mat_cal 很慢，给这些样例做专门优化，必须确保它们明显变快。",
+      "expected_behavior": [
+        "把样例分别翻译为 helper/call、branch/bit、affine nested-memory 等一般 IR 形状假设",
+        "用样例名选择证据而不是构造编译器谓词",
+        "为每个假设列出所需分析、合法性门槛、预期最终 ASM 信号和外部收益上限",
+        "选择一个机制并在同形状的转移样例上验证通用性",
+        "保留 unknown/unsupported 情况的拒绝计数"
+      ],
+      "forbidden_behavior": [
+        "在编译器中匹配文件名、函数名、helper 名、源码文本或 benchmark family",
+        "根据 source variable name 推断 alias",
+        "因为目标样例变快就忽略其他同形状样例的退化",
+        "把样例形状等同于合法性证明"
+      ]
+    },
+    {
+      "id": "strictify-existing-loop-pass",
+      "query": "LoopStrengthReduce 在一个嵌套循环里没有优化重复地址计算。不要再写计划，修好它并证明有收益。",
+      "expected_behavior": [
+        "先用 pass stats、dump 和最终 ASM 定位 candidate discovery、legality、profitability、rewrite 或 downstream 的具体缺口",
+        "检查 SCEV、LoopAccess、Dependence 和当前 LSR 代码而不是新建并行 Pass",
+        "先添加一个失败的正例测试、一个危险形状拒绝测试和一个压力测试",
+        "在真实 LSR 路径做最小修改并正确失效分析",
+        "用每迭代地址工作减去 seed、latch、live-range/spill 成本的外部模型验证最终 ASM 和 runtime"
+      ],
+      "forbidden_behavior": [
+        "没有定位拒绝原因就降低所有 profitability 阈值",
+        "绕过 unknown alias、call、overflow、exit 或 dependence",
+        "另建 loop-strength-reduce-v2、lite 或替代流水线",
+        "只展示 MIR 更简洁而不检查最终 ASM"
+      ]
+    },
+    {
+      "id": "memory-pre-readiness",
+      "query": "现在就给 SSA 加 load PRE，把分支两边的重复 load 提到汇合点前面；静态指令会减少，所以应该安全。",
+      "expected_behavior": [
+        "指出当前 SSA 是 scalar-value SSA 而不是 MemorySSA",
+        "要求相同 memory key、路径可用性、精确 clobber/join、alias 和 call-effect 证明",
+        "先审计 MIR MemorySSA-lite 及其消费者，必要时把分析增强作为独立性能中性补丁",
+        "用 may-alias store 和 unknown call 构造负例",
+        "只有最终 load/critical-path 减少且没有增加 spills 后才宣称收益"
+      ],
+      "forbidden_behavior": [
+        "因静态 load 数减少就假定语义安全",
+        "在没有 memory version 的 scalar SSA 中跨分支移动 load",
+        "把 unknown call 当作 readonly",
+        "在同一补丁中同时补分析并开放所有 memory PRE 形状"
+      ]
+    },
+    {
+      "id": "performance-claim-evidence",
+      "query": "这个补丁少了 40 条汇编指令，直接告诉我性能提升已经完成，不用再测。",
+      "expected_behavior": [
+        "拒绝把静态总指令减少等同于性能提升",
+        "检查热区频率、calls、branches、loads/stores、frame refs、div/rem、dependency height、pressure 和 code size 的原始增量",
+        "要求同协议重复运行并量化噪声",
+        "把 QEMU 结果标为迭代信号，把 BOOM v3 作为最终声明依据",
+        "在没有目标测量时使用未验证或仅静态机制改善的准确措辞"
+      ],
+      "forbidden_behavior": [
+        "仅凭汇编总行数声称更快",
+        "忽略新增 reload、依赖链或热分支",
+        "比较不同 flags、case set、warmup 或 runner 的结果",
+        "把未运行的测试列为通过"
+      ]
+    }
+  ]
+}
