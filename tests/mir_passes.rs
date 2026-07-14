@@ -3828,11 +3828,13 @@ fn loop_address_strength_reduces_mixed_use_cowalking_nested_reentry() {
 }
 
 #[test]
-fn loop_address_strength_reduces_single_use_strided_nested_reentry() {
+fn loop_address_strength_does_not_use_flat_strided_anchor_for_nested_cowalk() {
     let mut locals = Arena::new();
     let i = push_i32_local(&mut locals, "i");
     let j = push_i32_local(&mut locals, "j");
     let sum = push_i32_local(&mut locals, "sum");
+    let flat_idx = push_temp_i32_local(&mut locals, "flat_idx");
+    let nested_probe = push_temp_i32_local(&mut locals, "nested_probe");
     let outer_cmp = push_temp_i32_local(&mut locals, "outer_cmp");
     let inner_cmp = push_temp_i32_local(&mut locals, "inner_cmp");
     let value = push_temp_i32_local(&mut locals, "value");
@@ -3873,11 +3875,23 @@ fn loop_address_strength_reduces_single_use_strided_nested_reentry() {
     blocks.push(BasicBlock {
         statements: vec![
             Statement::Assign {
+                place: Place::Local(flat_idx),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(i), copy_local(j)),
+            },
+            Statement::Assign {
+                place: Place::Local(nested_probe),
+                rvalue: Rvalue::Use(copy_place(indexed_global_row_place(
+                    SymbolId::from_raw(2),
+                    i,
+                    j,
+                ))),
+            },
+            Statement::Assign {
                 place: Place::Local(value),
                 rvalue: binary_i32(
                     MirBinaryOp::Add,
                     copy_local(sum),
-                    copy_place(indexed_global_stride_place(j, 250)),
+                    copy_place(indexed_global_stride_place(flat_idx, 250)),
                 ),
             },
             Statement::Assign {
@@ -3913,7 +3927,10 @@ fn loop_address_strength_reduces_single_use_strided_nested_reentry() {
         terminator: Terminator::Return(Some(copy_local(sum))),
     });
     let mut program = program_with_main(locals, blocks);
-    program.globals = vec![i32_array_global(SymbolId::from_raw(1), 4096)];
+    program.globals = vec![
+        i32_array_global(SymbolId::from_raw(1), 4096),
+        i32_array_global(SymbolId::from_raw(2), 4096),
+    ];
 
     let mut pass = LoopStrengthReduce;
     if let Err(err) = pass.run(&mut program) {
@@ -3922,6 +3939,16 @@ fn loop_address_strength_reduces_single_use_strided_nested_reentry() {
 
     let function = &program.functions[0];
     let ptr = local_named(function, "idx.ptr");
+    // A profitable flat strided stream does not establish the bounded nested
+    // row cohort needed to admit an additional stride-one live cursor.
+    assert_eq!(
+        function
+            .locals
+            .iter()
+            .filter(|(_, local)| local.name.as_deref() == Some("idx.ptr"))
+            .count(),
+        1
+    );
     let body = test_block(function, 4);
     assert!(body.statements.iter().any(|statement| {
         matches!(
@@ -4429,6 +4456,28 @@ fn loop_address_strength_reduces_nested_invariant_suffix_index() {
     assert!(
         has_strided_direct_cursor,
         "A[k][j] should become a direct cursor advanced by the row stride"
+    );
+    let has_stride_one_nested_cowalker = function.locals.iter().any(|(ptr, local)| {
+        local.name.as_deref() == Some("idx.ptr")
+            && function.blocks.iter().any(|(_, block)| {
+                block
+                    .statements
+                    .iter()
+                    .any(|statement| statement_multiplies_direct_deref(statement, ptr))
+            })
+            && function.blocks.iter().any(|(_, block)| {
+                block
+                    .statements
+                    .iter()
+                    .any(|statement| statement_advances_cursor_by_stride(statement, ptr, 1))
+            })
+    });
+    // The independently profitable A[k][j] row cursor bounds the extra live
+    // range, so C[i][k] should co-walk by one element instead of rebuilding
+    // its nested address on every k iteration.
+    assert!(
+        has_stride_one_nested_cowalker,
+        "C[i][k] should become the unique stride-one nested co-walker"
     );
 }
 

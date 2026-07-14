@@ -151,11 +151,12 @@ fn optimize_loop(
         } else {
             counters.add("candidates_applied", candidates.len());
             applied_any = true;
-            // PERF: Loop reduction replaces repeated affine address
-            // recomputation inside hot counted loops with a preheader pointer
-            // seed and latch increment. The transform is only profitable when
-            // an indexed place is used more than once, or when a runtime stride
-            // would otherwise be recomputed in the loop body.
+            // PERF: Loop reduction replaces affine address rebuilds with a
+            // preheader pointer seed and latch increment. Candidate admission
+            // requires repeated use, an independently profitable nested
+            // strided stream, or a tightly bounded co-walking/fill cohort;
+            // runtime-stride recurrences are handled by the separate pass
+            // immediately below.
             rewrite::apply(
                 function,
                 natural_loop,

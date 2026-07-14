@@ -24,6 +24,10 @@ pub(super) struct Candidate {
     pub stride: usize,
     pub element: ScalarType,
     pub use_count: usize,
+    // PERF: Affine-prefix canonicalization can synthesize a nested target for
+    // a flat source access. Preserve source shape so that synthetic nesting
+    // cannot qualify as the stronger mixed co-walk profitability anchor.
+    source_has_nested_base: bool,
     write_count: usize,
     fill_write_count: usize,
 }
@@ -126,17 +130,25 @@ pub(super) fn collect_candidates(
         // would otherwise be admitted only as part of this mixed cohort.
         !invalid_keys.contains(key) && candidate_is_repeated_use_cowalk(candidate, min_use_count)
     });
+    let has_strided_nested_anchor = by_key.iter().any(|(key, candidate)| {
+        // A single-use nested stream with a non-unit stride already saves a
+        // multi-instruction row-address rebuild, so it is profitable without
+        // relying on the additional stride-one co-walker.
+        !invalid_keys.contains(key)
+            && profitable_single_use_nested_candidate(candidate)
+            && candidate_has_nested_source_base(candidate)
+    });
     let mixed_single_use_nested_cowalk_count = by_key
         .values()
         .filter(|candidate| candidate_is_single_use_nested_cowalk(candidate))
         .count();
-    // PERF: A nested single-use stream such as B[k][j] currently costs four
-    // address ALU instructions per inner-loop iteration on RV64GC. When a
-    // repeated-use stride-one cursor already spans that induction, admitting
-    // exactly one nested co-walker replaces the rebuild with one pointer add
-    // while increasing loop-carried register pressure by only one value.
+    // PERF: A nested single-use stream currently costs four address ALU
+    // instructions per inner-loop iteration on RV64GC. When either a repeated
+    // cursor or an independently profitable strided row cursor already spans
+    // that induction, admitting exactly one stride-one co-walker replaces the
+    // rebuild with one pointer add while adding only one live pointer.
     let allow_single_use_mixed_cowalk = min_use_count > 1
-        && has_repeated_use_cowalk_anchor
+        && (has_repeated_use_cowalk_anchor || has_strided_nested_anchor)
         && mixed_single_use_nested_cowalk_count == 1
         && by_key.len() <= 4;
     let mut candidates = by_key
@@ -289,15 +301,18 @@ fn collect_place_candidates(
     if let Some((target, stride, element, _)) =
         candidate_target(function, place, induction, def_counts, affine_defs)
     {
+        let source_has_nested_base = place_has_nested_index_base(place);
         let candidate = out.entry(target.clone()).or_insert(Candidate {
             target,
             ptr: LocalId::from_raw(0),
             stride,
             element,
             use_count: 0,
+            source_has_nested_base,
             write_count: 0,
             fill_write_count: 0,
         });
+        candidate.source_has_nested_base |= source_has_nested_base;
         candidate.use_count += 1;
         if is_write {
             candidate.write_count += 1;
@@ -437,12 +452,18 @@ fn candidate_is_single_use_nested_cowalk(candidate: &Candidate) -> bool {
     // loop-carried register under the mixed-use rule. Nested Deref bases are
     // allowed here because candidate construction already proved them loop
     // invariant; this is the MIR shape of inlined array parameters.
-    candidate.use_count == 1
-        && candidate.stride == 1
-        && matches!(
-            &candidate.target,
-            Place::Index { base, .. } if matches!(base.as_ref(), Place::Index { .. })
-        )
+    candidate.use_count == 1 && candidate.stride == 1 && candidate_has_nested_source_base(candidate)
+}
+
+fn candidate_has_nested_source_base(candidate: &Candidate) -> bool {
+    candidate.source_has_nested_base
+}
+
+fn place_has_nested_index_base(place: &Place) -> bool {
+    matches!(
+        place,
+        Place::Index { base, .. } if matches!(base.as_ref(), Place::Index { .. })
+    )
 }
 
 fn candidate_is_stride_one_nonderef(candidate: &Candidate) -> bool {

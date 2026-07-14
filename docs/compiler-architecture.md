@@ -860,9 +860,12 @@ RISC-V backend: target-specific peephole and ABI lowering
   大于 1 且 target 不经过 `Deref` 时放行。另一个放宽是同一 inner loop
   中有 2 到 4 个 stride-1 co-walking 直接数组候选时一起放行，例如
   `C[row][j] = A[row][j] + B[row][j]`，用几条 row pointer recurrence 替代
-  每轮重复 row-base 和 column offset 计算；单个 stride-1 候选和 `Deref`
-  派生候选仍拒绝，避免给简单行扫描或 pointer parameter array 增加额外
-  live pointer；绕过 preheader 的 reentry 和含 call 的 loop 仍拒绝，避免
+  每轮重复 row-base 和 column offset 计算；此外，如果同一 induction 已有一个
+  原始地址形状确为 nested、stride 大于 1 且自身可盈利的 single-use row cursor，
+  则最多额外接纳一个 nested stride-1 co-walker；flat affine prefix 在规范化后
+  形成的合成 nested target 不具备 anchor 资格，整个 cohort 仍受 4 个 key 上限
+  约束。没有上述 cohort/anchor 的单个 stride-1 候选仍拒绝，避免给简单行扫描
+  增加额外 live pointer；绕过 preheader 的 reentry 和含 call 的 loop 仍拒绝，避免
   指针状态错误或跨 call live range 增加 callee-saved 压力；该 pass 现在
   允许小型 branchy innermost loop，不再要求 loop body 必须接近线性 CFG，
   但 block 数仍有上限，并继续依赖同一套 latch/reentry/call/candidate guard；
@@ -923,6 +926,8 @@ RISC-V backend: target-specific peephole and ABI lowering
   `mv t1, t0`；常量下标的
   `Index(Deref(simple_ptr), const, stride)` load/store 在 offset 落入
   imm12 时直接使用 `imm(base)`，不再先生成元素地址再访问 `0(addr)`；常量
+  cursor step 的最终 byte displacement 超出 imm12 但可表示为 i32 时直接
+  `li byte_offset; add`，不再先物化元素下标再做 shift/multiply；常量
   RHS binary 的特化路径会先判断该 opcode/constant 是否能直接 lowering，再
   materialize lhs，避免不支持的 `mul/rem` fallback 把同一个 global/array lhs
   load 两遍。RV64 hard-float 参数分类由 caller/callee 共用同一状态机：`fa0-fa7`

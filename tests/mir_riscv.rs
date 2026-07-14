@@ -1839,6 +1839,71 @@ fn strength_reduces_large_lir_index_strides() {
 }
 
 #[test]
+fn materializes_large_constant_cursor_steps_as_byte_offsets() {
+    let asm = optimized_lir_asm(
+        r#"
+        int a[8][1024];
+        int main() {
+            int limit = getint() % 8;
+            int sum = 0;
+            int i = 0;
+            while (i < limit) {
+                sum = sum + a[i][0];
+                i = i + 1;
+            }
+            return sum;
+        }
+        "#,
+    );
+    let lines = asm.lines().map(str::trim).collect::<Vec<_>>();
+    let rescales_unit_index = lines.windows(2).any(|window| {
+        window[0].starts_with("li ")
+            && window[0].ends_with(", 1")
+            && window[1].starts_with("slli ")
+            && window[1].ends_with(", 12")
+    });
+
+    // The strength-reduced cursor advances by one 1024-element row. Lowering
+    // the already-constant step as bytes avoids rebuilding 4096 from 1 in the
+    // loop on every iteration.
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("li ") && line.ends_with(", 4096")),
+        "expected direct 4096-byte cursor step:\n{asm}"
+    );
+    assert!(
+        !rescales_unit_index,
+        "constant cursor step should not be rescaled at runtime:\n{asm}"
+    );
+}
+
+#[test]
+fn preserves_scaled_fallback_for_cursor_steps_larger_than_i32() {
+    let asm = optimized_lir_asm(
+        r#"
+        int a[2][536870912];
+        int main() {
+            int limit = getint() % 2;
+            int sum = 0;
+            int i = 0;
+            while (i < limit) {
+                sum = sum + a[i][0];
+                i = i + 1;
+            }
+            return sum;
+        }
+        "#,
+    );
+
+    // 536870912 * sizeof(i32) is 2^31 and cannot be represented by the i32
+    // constant materializer. Keep the existing 64-bit scale path instead of
+    // truncating the byte displacement to a negative constant.
+    assert!(asm.contains(", 31"), "{asm}");
+    assert!(!asm.contains(", -2147483648"), "{asm}");
+}
+
+#[test]
 fn fuses_i32_compare_into_lir_branch() {
     let asm = optimized_lir_asm(
         r#"

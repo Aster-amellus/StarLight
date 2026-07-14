@@ -1618,6 +1618,26 @@ impl<'a> LowerContext<'a> {
                         );
                         return Ok(MachineReg::virt(dst));
                     }
+                    if let Ok(offset) = i32::try_from(offset) {
+                        let base = self.place_address(base)?;
+                        let byte_offset = self.const_reg(ConstValue::I32(offset), MirType::I32);
+                        let dst = self.temp(
+                            RegClass::Int,
+                            Some(MirType::Pointer {
+                                pointee: ScalarType::I32,
+                            }),
+                            "idxaddr",
+                        );
+                        // PERF: Loop strength reduction represents a constant cursor step as
+                        // Index(base, 1, stride). Materializing the final byte displacement
+                        // turns a 4096-byte step from `li 1; slli 12; add` into `li 4096; add`;
+                        // many_mat_cal-2 executes this path once per innermost iteration.
+                        self.inst(
+                            MachineOpcode::Rv(RvOpcode::Add),
+                            vec![reg(MachineReg::virt(dst)), reg(base), reg(byte_offset)],
+                        );
+                        return Ok(MachineReg::virt(dst));
+                    }
                 }
                 let base = self.place_address(base)?;
                 let index = self.lower_operand(index, MirType::I32)?;
