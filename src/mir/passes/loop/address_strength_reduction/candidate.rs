@@ -22,6 +22,9 @@ pub(super) struct Candidate {
     pub stride: usize,
     pub element: ScalarType,
     pub use_count: usize,
+    /// True only when this stream needs the mixed co-walk profitability rule.
+    /// The rewrite stage uses it to enforce the cursor cap after coalescing.
+    pub admitted_as_mixed_cowalk: bool,
     // PERF: Affine-prefix canonicalization can synthesize a nested target for
     // a flat source access. Preserve source shape so that synthetic nesting
     // cannot qualify as the stronger mixed co-walk profitability anchor.
@@ -147,20 +150,29 @@ pub(super) fn collect_candidates(
     // rebuild with one pointer add while adding only one live pointer.
     let allow_single_use_mixed_cowalk = min_use_count > 1
         && (has_repeated_use_cowalk_anchor || has_strided_nested_anchor)
-        && mixed_single_use_nested_cowalk_count == 1
-        && by_key.len() <= 4;
+        && mixed_single_use_nested_cowalk_count == 1;
     by_key
         .into_iter()
-        .filter(|(key, candidate)| {
+        .filter_map(|(key, mut candidate)| {
             let profitable_single_use =
-                min_use_count > 1 && profitable_single_use_nested_candidate(candidate);
+                min_use_count > 1 && profitable_single_use_nested_candidate(&candidate);
             let profitable_cowalk_single_use =
-                allow_single_use_cowalk && candidate_is_single_use_cowalk(candidate);
+                allow_single_use_cowalk && candidate_is_single_use_cowalk(&candidate);
             let profitable_mixed_cowalk_single_use =
-                allow_single_use_mixed_cowalk && candidate_is_single_use_nested_cowalk(candidate);
+                allow_single_use_mixed_cowalk && candidate_is_single_use_nested_cowalk(&candidate);
             let profitable_store_single_use =
-                min_use_count > 1 && profitable_single_use_store_candidate(candidate);
-            !invalid_keys.contains(key)
+                min_use_count > 1 && profitable_single_use_store_candidate(&candidate);
+            let accepted_without_mixed = !invalid_keys.contains(&key)
+                && (candidate.use_count >= min_use_count
+                    || profitable_single_use
+                    || profitable_cowalk_single_use
+                    || profitable_store_single_use)
+                && (allow_single_use_candidates
+                    || candidate.use_count >= 2
+                    || profitable_single_use
+                    || profitable_cowalk_single_use
+                    || profitable_store_single_use);
+            let accepted = !invalid_keys.contains(&key)
                 && (candidate.use_count >= min_use_count
                     || profitable_single_use
                     || profitable_cowalk_single_use
@@ -171,9 +183,13 @@ pub(super) fn collect_candidates(
                     || profitable_single_use
                     || profitable_cowalk_single_use
                     || profitable_mixed_cowalk_single_use
-                    || profitable_store_single_use)
+                    || profitable_store_single_use);
+            if !accepted {
+                return None;
+            }
+            candidate.admitted_as_mixed_cowalk = !accepted_without_mixed;
+            Some(candidate)
         })
-        .map(|(_, candidate)| candidate)
         .collect()
 }
 
@@ -295,6 +311,7 @@ fn collect_place_candidates(
             stride,
             element,
             use_count: 0,
+            admitted_as_mixed_cowalk: false,
             source_has_nested_base,
             write_count: 0,
             fill_write_count: 0,

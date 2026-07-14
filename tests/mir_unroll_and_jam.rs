@@ -521,9 +521,16 @@ fn loop_reduce_coalesces_paired_lane_cursors_after_unroll_and_jam() {
             .counter("loop-reduce", "constant_prefix_cursors_coalesced"),
         1
     );
-    // LoopGroup runs dead-temp cleanup after loop-reduce. It removes the
-    // recursively discovered A[k][0] base cursor once both full nested loads
-    // have been rewritten through the retained adjacent-column cursor.
+    // The full nested adjacent-column cursor shadows the recursively
+    // discovered A[k][0] base cursor. Loop reduction must prune that parent
+    // before applying its register-pressure cap, rather than relying on a
+    // later dead-temp cleanup to recover the register.
+    assert!(
+        reduce_ctx
+            .stats
+            .counter("loop-reduce", "shadowed_cursor_candidates_pruned")
+            >= 1
+    );
     let mut dead_temp = DeadTempElim;
     if let Err(err) = dead_temp.run(&mut program) {
         panic!("dead-temp-elimination failed: {err}");

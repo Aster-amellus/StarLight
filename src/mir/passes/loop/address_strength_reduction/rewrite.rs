@@ -1,10 +1,11 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
 use crate::mir::core::expr::copy_local;
 use crate::mir::core::loop_facts::loop_local_def_counts;
+use crate::mir::core::visit::visit_statement_use_locals;
 use crate::mir::{
     BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirType, Operand, Place,
     Rvalue, Statement, Terminator,
@@ -29,6 +30,21 @@ struct PrefixOffset {
 
 const RV64_MEMORY_IMMEDIATE_MIN: i64 = -2048;
 const RV64_MEMORY_IMMEDIATE_MAX: i64 = 2047;
+const MAX_RETAINED_ADDRESS_CURSORS: usize = 4;
+
+pub(super) struct RewriteStats {
+    pub candidates_applied: usize,
+    pub coalesced: usize,
+    pub mixed_candidates_dropped: usize,
+    pub mixed_candidates_retained: usize,
+    pub shadowed_cursor_candidates_pruned: usize,
+}
+
+struct PreparedCandidates {
+    retained: Vec<Candidate>,
+    coalesced_targets: BTreeMap<Place, Place>,
+    shadowed_cursor_candidates_pruned: usize,
+}
 
 struct RewriteContext<'a> {
     candidates: &'a BTreeMap<Place, Candidate>,
@@ -46,7 +62,7 @@ pub(super) fn apply(
     cfg: &Cfg,
     dom: &DominatorTree,
     plan: AddressStrengthReductionPlan,
-) -> Result<usize, CompileError> {
+) -> Result<RewriteStats, CompileError> {
     let seed_prefix_offsets = collect_seed_prefix_offsets(
         function,
         plan.preheader,
@@ -62,12 +78,55 @@ pub(super) fn apply(
         plan.induction.local,
         &plan.def_counts,
     );
-    let (mut candidates, coalesced_targets) = coalesce_constant_prefix_candidates(
-        plan.candidates,
+    let admitted_candidates = plan.candidates;
+    let mut prepared = prepare_candidates(
+        function,
+        natural_loop,
         plan.induction.local,
+        &plan.affine_defs,
         &plan.def_counts,
+        &prefix_offsets,
         &seed_prefix_offsets,
-    );
+        admitted_candidates.clone(),
+    )?;
+    let mut mixed_candidates_dropped = 0;
+    if prepared.retained.len() > MAX_RETAINED_ADDRESS_CURSORS
+        && prepared
+            .retained
+            .iter()
+            .any(|candidate| candidate.admitted_as_mixed_cowalk)
+    {
+        // PERF: Profitability is decided on raw Place keys, but adjacent lanes
+        // can later share one cursor through an imm12 prefix offset. Gate the
+        // optional mixed co-walker on the number of cursors that actually remain
+        // after that coalescing. If it would exceed the established four-cursor
+        // reserve, discard only the optional stream and preserve every candidate
+        // that was independently profitable.
+        mixed_candidates_dropped = admitted_candidates
+            .iter()
+            .filter(|candidate| candidate.admitted_as_mixed_cowalk)
+            .count();
+        prepared = prepare_candidates(
+            function,
+            natural_loop,
+            plan.induction.local,
+            &plan.affine_defs,
+            &plan.def_counts,
+            &prefix_offsets,
+            &seed_prefix_offsets,
+            admitted_candidates
+                .iter()
+                .filter(|candidate| !candidate.admitted_as_mixed_cowalk)
+                .cloned()
+                .collect(),
+        )?;
+    }
+    let mut candidates = prepared.retained;
+    let coalesced_targets = prepared.coalesced_targets;
+    let mixed_candidates_retained = candidates
+        .iter()
+        .filter(|candidate| candidate.admitted_as_mixed_cowalk)
+        .count();
     for candidate in &mut candidates {
         candidate.ptr = function.locals.push(LocalDecl {
             name: Some("idx.ptr".to_string()),
@@ -82,16 +141,9 @@ pub(super) fn apply(
         .iter()
         .map(|candidate| (candidate.target.clone(), candidate.clone()))
         .collect::<BTreeMap<_, _>>();
-    let mut coalesced_by_key = BTreeMap::new();
-    for (removed, anchor) in coalesced_targets {
-        let Some(anchor) = by_key.get(&anchor).cloned() else {
-            return Err(CompileError::new(
-                "internal error: coalesced address cursor lost its retained anchor",
-            ));
-        };
-        coalesced_by_key.insert(removed, anchor);
-    }
+    let coalesced_by_key = map_coalesced_candidates(&by_key, &coalesced_targets)?;
     let coalesced = coalesced_by_key.len();
+    let candidates_applied = candidates.len() + coalesced;
     let preheader_block = function
         .blocks
         .get_mut(plan.preheader)
@@ -138,7 +190,106 @@ pub(super) fn apply(
             }),
         });
     }
-    Ok(coalesced)
+    Ok(RewriteStats {
+        candidates_applied,
+        coalesced,
+        mixed_candidates_dropped,
+        mixed_candidates_retained,
+        shadowed_cursor_candidates_pruned: prepared.shadowed_cursor_candidates_pruned,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_candidates(
+    function: &MirFunction,
+    natural_loop: &NaturalLoop,
+    induction: LocalId,
+    affine_defs: &HashMap<LocalId, AffineIndex>,
+    def_counts: &HashMap<LocalId, usize>,
+    prefix_offsets: &HashMap<LocalId, PrefixOffset>,
+    seed_prefix_offsets: &HashMap<LocalId, PrefixOffset>,
+    admitted: Vec<Candidate>,
+) -> Result<PreparedCandidates, CompileError> {
+    let (mut retained, mut coalesced_targets) =
+        coalesce_constant_prefix_candidates(admitted, induction, def_counts, seed_prefix_offsets);
+    let retained_before_pruning = retained.len();
+
+    // PERF: Candidate collection visits both a nested place and its indexed
+    // base. If the full place becomes a cursor, rewriting stops there and the
+    // parent cursor is dead (for example, A[k] underneath A[k][j]). Predict the
+    // exact rewrite on cloned statements so those shadowed parents neither
+    // consume registers nor incorrectly reject one useful mixed co-walker.
+    let first_synthetic = function.locals.next_id().raw();
+    for (offset, candidate) in retained.iter_mut().enumerate() {
+        let offset = u32::try_from(offset).map_err(|_| {
+            CompileError::new("internal error: too many address-strength candidates")
+        })?;
+        let raw = first_synthetic
+            .checked_add(offset)
+            .ok_or_else(|| CompileError::new("internal error: address cursor local id overflow"))?;
+        candidate.ptr = LocalId::from_raw(raw);
+    }
+    let by_key = retained
+        .iter()
+        .map(|candidate| (candidate.target.clone(), candidate.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let coalesced_by_key = map_coalesced_candidates(&by_key, &coalesced_targets)?;
+    let rewrite_ctx = RewriteContext {
+        candidates: &by_key,
+        coalesced_candidates: &coalesced_by_key,
+        induction,
+        affine_defs,
+        def_counts,
+        prefix_offsets,
+        seed_prefix_offsets,
+    };
+    let candidate_ptrs = retained
+        .iter()
+        .map(|candidate| candidate.ptr)
+        .collect::<HashSet<_>>();
+    let mut used_ptrs = HashSet::new();
+    for block_id in &natural_loop.blocks {
+        let Some(block) = function.blocks.get(*block_id) else {
+            continue;
+        };
+        for statement in &block.statements {
+            let mut rewritten = statement.clone();
+            rewrite_statement_places(&mut rewritten, &rewrite_ctx);
+            visit_statement_use_locals(&rewritten, &mut |local| {
+                if candidate_ptrs.contains(&local) {
+                    used_ptrs.insert(local);
+                }
+            });
+        }
+    }
+    retained.retain(|candidate| used_ptrs.contains(&candidate.ptr));
+    let retained_targets = retained
+        .iter()
+        .map(|candidate| candidate.target.clone())
+        .collect::<BTreeSet<_>>();
+    coalesced_targets.retain(|_, anchor| retained_targets.contains(anchor));
+
+    Ok(PreparedCandidates {
+        shadowed_cursor_candidates_pruned: retained_before_pruning.saturating_sub(retained.len()),
+        retained,
+        coalesced_targets,
+    })
+}
+
+fn map_coalesced_candidates(
+    by_key: &BTreeMap<Place, Candidate>,
+    coalesced_targets: &BTreeMap<Place, Place>,
+) -> Result<BTreeMap<Place, Candidate>, CompileError> {
+    let mut coalesced_by_key = BTreeMap::new();
+    for (removed, anchor) in coalesced_targets {
+        let Some(anchor) = by_key.get(anchor).cloned() else {
+            return Err(CompileError::new(
+                "internal error: coalesced address cursor lost its retained anchor",
+            ));
+        };
+        coalesced_by_key.insert(removed.clone(), anchor);
+    }
+    Ok(coalesced_by_key)
 }
 
 fn coalesce_constant_prefix_candidates(

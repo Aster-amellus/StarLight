@@ -151,7 +151,6 @@ fn optimize_loop(
         if candidates.is_empty() {
             counters.inc("rejected_no_candidates");
         } else {
-            counters.add("candidates_applied", candidates.len());
             applied_any = true;
             // PERF: Loop reduction replaces affine address rebuilds with a
             // preheader pointer seed and latch increment. Candidate admission
@@ -159,7 +158,7 @@ fn optimize_loop(
             // strided stream, or a tightly bounded co-walking/fill cohort;
             // runtime-stride recurrences are handled by the separate pass
             // immediately below.
-            let coalesced = rewrite::apply(
+            let rewrite_stats = rewrite::apply(
                 function,
                 natural_loop,
                 cfg,
@@ -172,7 +171,20 @@ fn optimize_loop(
                     candidates,
                 },
             )?;
-            counters.add("constant_prefix_cursors_coalesced", coalesced);
+            counters.add("candidates_applied", rewrite_stats.candidates_applied);
+            counters.add("constant_prefix_cursors_coalesced", rewrite_stats.coalesced);
+            counters.add(
+                "mixed_cowalk_candidates_dropped",
+                rewrite_stats.mixed_candidates_dropped,
+            );
+            counters.add(
+                "mixed_cowalk_candidates_retained",
+                rewrite_stats.mixed_candidates_retained,
+            );
+            counters.add(
+                "shadowed_cursor_candidates_pruned",
+                rewrite_stats.shadowed_cursor_candidates_pruned,
+            );
         }
         let runtime_stride_applied = runtime_stride::apply(
             function,
