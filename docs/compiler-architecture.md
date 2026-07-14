@@ -140,9 +140,9 @@ compiler testcase.sy --emit-lir -o testcase.lir
 ```
 
 `-O1` 会解析到 `CompileOptions.optimize`，并启用 MIR O1、SSA cleanup、
-LIR cleanup 和后端 peephole。当前 O1 仍是保守流水线：只做可证明等价的
-MIR/SSA/LIR 局部优化和目标相关清理；MemorySSA 和 ScalarEvolution
-目前只作为保守分析底座，不做图染色寄存器分配或复杂循环变换。
+LIR cleanup 和后端 peephole。当前 O1 以保守变换为主，并包含少量有严格
+形状、依赖和增长上限的循环变换；MemorySSA 和 ScalarEvolution 目前仍主要
+作为合法性分析底座，不据此做无界循环变换。
 
 MIR O1 由 `src/mir/pass_manager.rs` 中的 `run_mir_pipeline` 驱动。
 `src/mir/passes/pipeline.rs` 只拼装阶段化 O1 顺序，具体 pass 组合放在
@@ -572,6 +572,14 @@ fixed-register、call-clobber 或 interval overlap 检查。`STARLIGHT_MACHINE_S
 临时 vreg 和 copy 压力；如果 copy destination 是 vreg，还必须只有这一处 def，
 避免把循环变量或跨 call live range 改写成同一 Machine vreg 的多定义
 self-update。它不处理非相邻 copy、跨 block use、class 不一致或 `zero` 目标。
+loop-branch rotation 之后还会运行一个严格形状的 Machine loop-invariant pass。
+它只处理带 self-edge、唯一外部 preheader、无 call 的单块 steady loop，把循环内
+单定义、仅在定义后使用且所有 use 都留在该 loop block 的大整数 `pseudo.loadimm`
+移动到 preheader branch 之前。全函数显式 successor 必须与 Machine CFG 元数据
+一致；变换前后用 Machine liveness 估算整数/浮点 peak pressure，并为 GreedyRA
+保留两个整数寄存器余量。该 pass 只移动无副作用 materialization，不克隆指令；
+`STARLIGHT_MACHINE_LOOP_STATS` 会输出候选、hoist 和 CFG/preheader/call/use-order/
+pressure 拒绝计数，最终 spill/reload/remat 仍是收益接受门。
 
 spill rewrite 会先识别可 rematerialize 的 spilled value。当前接受单一定义的
 `pseudo.loadimm`，以及单 use 的 `pseudo.loadaddr` / `pseudo.frameaddr`：rewrite
@@ -622,6 +630,9 @@ MIR optimized
   -> SSA-to-LIR frame object discovery
   -> LIR cleanup
   -> LIR-to-Machine lowering
+  -> Machine producer/copy and compare/branch combines
+  -> Machine loop branch rotation and invariant materialization hoist
+  -> Machine pre-RA scheduling
   -> SlotIndex/live interval construction
   -> Greedy register allocation
   -> Spill rewrite and reallocation
@@ -790,7 +801,8 @@ RISC-V backend: target-specific peephole and ABI lowering
   这覆盖 RISC-V1 `transpose*` 中 `curr = matrix[src]; matrix[dst] = curr;
   matrix[src] = curr;` 的冗余源地址 store；
 - `LoopOptimizerPipeline`：把 `loop-simplify`、global load hoist、`licm`、
-  `loop-reduce`、`indvars` 和后续 cheap scalar cleanup 作为一个最多两轮的
+  `loop-unroll-and-jam`、`loop-reduce`、`indvars` 和后续 cheap scalar cleanup
+  作为一个最多两轮的
   fixed-point group 运行。group 内复用同一个 `MirPassContext`，child pass
   后立即沿用普通 pass 的 stats、MIR verifier 和 analysis invalidation；
   group 外层不再额外 invalidation；
@@ -849,6 +861,18 @@ RISC-V backend: target-specific peephole and ABI lowering
   `call current_fn(args); return result` 改写为参数/局部赋值后回到函数
   入口循环头。它不识别 sibling recursion、continuation 或特定 benchmark
   的递归求值形态；
+- `LoopUnrollAndJam` / `loop-unroll-and-jam`：对严格的两层矩形 i32
+  multiply-accumulate nest，把相邻两个外层输出 lane 合并到同一个 inner loop。
+  两条 lane 共享一个只读输入 load 和一个 inner branch，各自保留独立累加链，
+  原 step-1 loop 保留为奇数 trip cleanup。该 pass 只接受从 0 开始、单位步长、
+  同一 loop-invariant bound、精确二维 base、`C[row][k] * A[k][j] -> A[row][j]`
+  的固定 MIR 形状；call、raw store、额外内存操作、非矩形域、stride-1 行布局、
+  可能的跨 lane 冲突和 lane-private scalar live-out 都会拒绝。变换前还会对原
+  outer nest 做 MIR integer peak-live 分析：按该固定改写最多增加 5 个活跃整数值，
+  并为后续地址降低和 ABI 临时量保留 5 个 GreedyRA 寄存器；预测峰值超过 20
+  就以 `rejected_pressure` 拒绝。每次改写后立即停止消费旧 CFG/LoopNest/SCEV
+  snapshot；`STARLIGHT_DISABLE_LOOP_UNROLL_AND_JAM` 可用于二分，stats 会分别
+  记录 control/body/latch/scalar/dependence/pressure 拒绝原因；
 - `LoopStrengthReduce` / `loop-reduce`：在可证明安全的循环中把重复数组地址计算
   降成递推地址，当前覆盖保守的自然循环、部分条件 latch、邻接 index 和
   `row + col` 这类 loop-invariant prefix flat index，也接受正整数常量 scale
@@ -876,6 +900,13 @@ RISC-V backend: target-specific peephole and ABI lowering
   block 中延迟的 copy-chain update，例如
   `next = i + 1; ... use next ...; i = next_copy`，
   只沿同 block 已见定义追溯少量 copy，不跨 block 或 unknown rvalue。该 pass
+  还会从 inner preheader 及其唯一直接前驱按执行顺序收集单定义 i32 temp 的常量
+  prefix 关系；root 或派生值在 cursor seed 前被重定义时立即作废。当两个候选
+  具有相同 base、element、inner induction 和 stride，且精确的有符号字节偏移在
+  RV64GC imm12 的 `[-2048, 2047]` 范围内时，只保留一个 loop-carried cursor，
+  另一个访问固定复用删除候选时选中的同一 anchor。侧路定义、多定义、seed 前
+  root 改写、不同 base/stride 和超出 immediate 范围的候选保持独立，
+  `constant_prefix_cursors_coalesced` 记录实际合并数。该 pass
   还请求 `LoopAccessAnalysis` 并记录 `loop_accesses_seen`，用于判断真实
   performance case 中有多少 indexed access 已进入 affine memory-access 事实链；
 - `IndVarSimplify` / `indvars`：消费 `ScevAnalysis` 的 `{start,+,step}`，只在
