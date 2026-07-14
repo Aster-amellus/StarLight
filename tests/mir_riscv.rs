@@ -1,10 +1,11 @@
 use starlight_compiler::codegen::riscv::machine::{
-    GreedyMachineAllocator, GreedyMachineAllocatorConfig, MachineFramePlan, MachineFunction,
-    MachineInst, MachineOpcode, MachineOperand, MachineReg, PseudoOpcode, RegClass, Rv64GcTarget,
-    RvOpcode, emit_machine_function, fold_physical_producer_copies,
-    forward_redundant_spill_reloads, hoist_machine_loop_constants, lower_lir_function_to_machine,
-    plan_machine_frame, rewrite_machine_spills, rotate_machine_loop_branches,
-    schedule_machine_function, schedule_machine_function_post_ra, schedule_machine_function_pre_ra,
+    GreedyMachineAllocator, GreedyMachineAllocatorConfig, MachineBlockId, MachineFramePlan,
+    MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg, MachineVRegId,
+    PseudoOpcode, RegClass, Rv64GcTarget, RvOpcode, apply_machine_register_assignments,
+    emit_machine_function, fold_physical_producer_copies, forward_redundant_spill_reloads,
+    hoist_machine_loop_constants, lower_lir_function_to_machine, plan_machine_frame,
+    rewrite_machine_spills, rotate_machine_loop_branches, schedule_machine_function,
+    schedule_machine_function_post_ra, schedule_machine_function_pre_ra,
     split_machine_frame_guard_live_ranges,
     target::{A0, A1, A2, A3, A4, A5, S0, S1, T0, T1, ZERO},
     verify_machine_function,
@@ -2628,6 +2629,380 @@ fn shrink_wraps_before_a_non_cloneable_guarded_body_load() {
 }
 
 #[test]
+fn shrink_wraps_body_only_parameters_after_base_guard() {
+    let asm = optimized_lir_asm(
+        r#"
+        int guarded_body_rec(int values[], int offset, int n, int weight) {
+            if (n == 1) {
+                return 1;
+            }
+            values[offset] = weight;
+            int left = guarded_body_rec(values, offset, n - 1, weight + 1);
+            int right = guarded_body_rec(values, offset + 1, n - 1, weight + 2);
+            return values[offset] + left + right;
+        }
+        int data[16];
+        int main() {
+            return guarded_body_rec(data, 0, getint(), getint());
+        }
+        "#,
+    );
+    let function = asm.split("\nmain:").next().unwrap_or(&asm);
+    let frame_setup = function
+        .find("\taddi sp, sp, -")
+        .expect("recursive function should require a frame");
+    let base_guard = function
+        .find("\tbeq ")
+        .or_else(|| function.find("\tbne "))
+        .unwrap_or_else(|| panic!("recursive function should retain its base guard:\n{function}"));
+
+    // `values`, `offset`, and `weight` are unused by the early return but live
+    // through calls in the body. Their ABI captures must start new ranges at
+    // the frame gate instead of forcing callee-save stores ahead of the guard.
+    assert!(base_guard < frame_setup, "{function}");
+    assert!(function.contains("\tli a0, 1\n\tret"), "{function}");
+}
+
+fn machine_guard_with_call_crossing_captures(
+    count: usize,
+    self_call_count: usize,
+) -> (MachineFunction, MachineBlockId, Vec<MachineVRegId>) {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    let early = function.append_block(Some("early".to_string()));
+    let framed = function.append_block(Some("framed".to_string()));
+    let captures = (0..count)
+        .map(|index| function.add_vreg(RegClass::Int, None, Some(format!("capture.{index}"))))
+        .collect::<Vec<_>>();
+    let sinks = (0..captures.len())
+        .map(|index| function.add_vreg(RegClass::Int, None, Some(format!("sink.{index}"))))
+        .collect::<Vec<_>>();
+
+    for captured in &captures {
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::Copy),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(*captured)),
+                    MachineOperand::reg(MachineReg::phys(A1)),
+                ],
+            ),
+        );
+    }
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Beq),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(early),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Jal),
+            vec![
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(framed),
+            ],
+        ),
+    );
+    function.append_inst(
+        early,
+        MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), vec![]),
+    );
+    for _ in 0..self_call_count {
+        function.append_inst(
+            framed,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::Call),
+                vec![MachineOperand::Symbol(function.symbol)],
+            ),
+        );
+    }
+    for (sink, captured) in sinks.iter().zip(&captures) {
+        function.append_inst(
+            framed,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Addi),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(*sink)),
+                    MachineOperand::reg(MachineReg::virt(*captured)),
+                    MachineOperand::imm(1),
+                ],
+            ),
+        );
+    }
+    function.append_inst(
+        framed,
+        MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), vec![]),
+    );
+    (function, framed, captures)
+}
+
+#[test]
+fn machine_frame_guard_split_accepts_bounded_gate_live_ins_without_spilling() {
+    let (mut function, _, _) = machine_guard_with_call_crossing_captures(4, 2);
+    let stats = split_machine_frame_guard_live_ranges(&mut function);
+
+    assert_eq!(stats.live_ranges_split, 4);
+    verify_machine_function(&function).unwrap_or_else(|err| panic!("{err}"));
+    let allocation = GreedyMachineAllocator::new(
+        Rv64GcTarget::default(),
+        GreedyMachineAllocatorConfig::default(),
+    )
+    .allocate_in_place(&mut function);
+    assert!(allocation.spilled.is_empty());
+    assert_eq!(allocation.stats.rewrite_rounds, 0);
+    apply_machine_register_assignments(&mut function, &allocation.assignments);
+    assert!(matches!(
+        plan_machine_frame(&function),
+        MachineFramePlan::ShrinkWrapped { .. }
+    ));
+}
+
+#[test]
+fn machine_frame_guard_split_renames_definitions_inside_frame_region() {
+    let (mut function, framed, captures) = machine_guard_with_call_crossing_captures(1, 2);
+    let captured = captures[0];
+    let post_definition =
+        function.add_vreg(RegClass::Int, None, Some("post.definition".to_string()));
+    let framed_block = function.blocks.get_mut(framed).unwrap();
+    let return_index = framed_block.insts.len() - 1;
+    framed_block.insts.splice(
+        return_index..return_index,
+        [
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::Copy),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(captured)),
+                    MachineOperand::reg(MachineReg::phys(A2)),
+                ],
+            ),
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Addi),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(post_definition)),
+                    MachineOperand::reg(MachineReg::virt(captured)),
+                    MachineOperand::imm(2),
+                ],
+            ),
+        ],
+    );
+
+    let stats = split_machine_frame_guard_live_ranges(&mut function);
+    assert_eq!(stats.live_ranges_split, 1);
+    let old_occurs_in_frame = function
+        .blocks
+        .get(framed)
+        .unwrap()
+        .insts
+        .iter()
+        .any(|inst| {
+            inst.operands.iter().any(|operand| {
+            matches!(operand, MachineOperand::Reg(MachineReg::Virt(vreg)) if *vreg == captured)
+        })
+        });
+
+    // Region splitting is alpha-renaming, not use-only substitution. Every
+    // internal definition and use must move to the framed vreg so a later
+    // redefinition cannot accidentally update the unframed live range.
+    assert!(!old_occurs_in_frame);
+    verify_machine_function(&function).unwrap_or_else(|err| panic!("{err}"));
+}
+
+#[test]
+fn machine_frame_guard_split_rejects_excess_gate_live_ins() {
+    let (mut function, _, _) = machine_guard_with_call_crossing_captures(5, 2);
+
+    let block_count = function.blocks.len();
+    let vreg_count = function.vregs.len();
+    let stats = split_machine_frame_guard_live_ranges(&mut function);
+
+    // Five boundary moves exceed the explicit pressure/code-growth budget.
+    // The transform is transactional and must leave the original function
+    // untouched when that cap is exceeded.
+    assert_eq!(stats.live_ranges_split, 0);
+    assert_eq!(function.blocks.len(), block_count);
+    assert_eq!(function.vregs.len(), vreg_count);
+}
+
+#[test]
+fn machine_frame_guard_split_does_not_widen_unary_recursion_for_body_only_state() {
+    let (mut function, _, _) = machine_guard_with_call_crossing_captures(1, 1);
+    let block_count = function.blocks.len();
+    let vreg_count = function.vregs.len();
+    let stats = split_machine_frame_guard_live_ranges(&mut function);
+
+    // One recursive chain has only one base entry, but every non-base entry
+    // would pay the new gate edge. A body-only capture alone is therefore not
+    // enough evidence to widen the previous shrink-wrap profitability domain.
+    assert_eq!(stats.live_ranges_split, 0);
+    assert_eq!(function.blocks.len(), block_count);
+    assert_eq!(function.vregs.len(), vreg_count);
+}
+
+#[test]
+fn machine_frame_guard_split_rejects_mutually_exclusive_self_calls() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    let early = function.append_block(Some("early".to_string()));
+    let dispatch = function.append_block(Some("dispatch".to_string()));
+    let left = function.append_block(Some("left".to_string()));
+    let right = function.append_block(Some("right".to_string()));
+    let join = function.append_block(Some("join".to_string()));
+    let captured = function.add_vreg(RegClass::Int, None, Some("capture".to_string()));
+    let sink = function.add_vreg(RegClass::Int, None, Some("sink".to_string()));
+
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::Copy),
+            vec![
+                MachineOperand::reg(MachineReg::virt(captured)),
+                MachineOperand::reg(MachineReg::phys(A1)),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Beq),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(early),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Jal),
+            vec![
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(dispatch),
+            ],
+        ),
+    );
+    function.append_inst(
+        early,
+        MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), vec![]),
+    );
+    function.append_inst(
+        dispatch,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Beq),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A2)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(left),
+            ],
+        ),
+    );
+    function.append_inst(
+        dispatch,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Jal),
+            vec![
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(right),
+            ],
+        ),
+    );
+    for recursive in [left, right] {
+        function.append_inst(
+            recursive,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::Call),
+                vec![MachineOperand::Symbol(function.symbol)],
+            ),
+        );
+        function.append_inst(
+            recursive,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Jal),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(ZERO)),
+                    MachineOperand::block(join),
+                ],
+            ),
+        );
+    }
+    function.append_inst(
+        join,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addi),
+            vec![
+                MachineOperand::reg(MachineReg::virt(sink)),
+                MachineOperand::reg(MachineReg::virt(captured)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+    function.append_inst(
+        join,
+        MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), vec![]),
+    );
+
+    let block_count = function.blocks.len();
+    let vreg_count = function.vregs.len();
+    let stats = split_machine_frame_guard_live_ranges(&mut function);
+
+    // The two static call sites are mutually exclusive, so every invocation
+    // remains dynamically unary. Do not pay a new gate edge merely because
+    // both alternatives happen to occur in the same function.
+    assert_eq!(stats.live_ranges_split, 0);
+    assert_eq!(function.blocks.len(), block_count);
+    assert_eq!(function.vregs.len(), vreg_count);
+}
+
+#[test]
+fn machine_frame_guard_split_rejects_self_calls_after_an_early_branch() {
+    let (mut function, framed, _) = machine_guard_with_call_crossing_captures(1, 2);
+    let framed_return = function.append_block(Some("framed_return".to_string()));
+    function.append_inst(
+        framed_return,
+        MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), vec![]),
+    );
+    let framed_block = function.blocks.get_mut(framed).unwrap();
+    framed_block.insts.insert(
+        0,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Beq),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A2)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(framed_return),
+            ],
+        ),
+    );
+    *framed_block.insts.last_mut().unwrap() = MachineInst::new(
+        MachineOpcode::Rv(RvOpcode::Jal),
+        vec![
+            MachineOperand::reg(MachineReg::phys(ZERO)),
+            MachineOperand::block(framed_return),
+        ],
+    );
+
+    let block_count = function.blocks.len();
+    let vreg_count = function.vregs.len();
+    let stats = split_machine_frame_guard_live_ranges(&mut function);
+
+    // Both self calls sit after a branch to the same successor as the trailing
+    // jump. Successor sets and block dominance therefore cannot prove that a
+    // dynamic invocation executes either call; only the unconditional prefix
+    // is admissible as branching-recursion evidence.
+    assert_eq!(stats.live_ranges_split, 0);
+    assert_eq!(function.blocks.len(), block_count);
+    assert_eq!(function.vregs.len(), vreg_count);
+}
+
+#[test]
 fn machine_frame_plan_rejects_framed_unframed_reconvergence() {
     let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
     let entry = function.entry;
@@ -2685,6 +3060,98 @@ fn machine_frame_plan_rejects_framed_unframed_reconvergence() {
     // The shared return can be reached both with and without a frame. A single
     // epilogue classification is therefore impossible, so entry framing is
     // the only legal plan.
+    assert_eq!(plan_machine_frame(&function), MachineFramePlan::Entry);
+}
+
+#[test]
+fn machine_frame_plan_rejects_sparse_switch_edge_bypassing_gate() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    let early = function.append_block(Some("early".to_string()));
+    let gate = function.append_block(Some("gate".to_string()));
+    let framed_return = function.append_block(Some("framed_return".to_string()));
+
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+            vec![
+                MachineOperand::reg(MachineReg::phys(T0)),
+                MachineOperand::imm(0),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Beq),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::reg(MachineReg::phys(T0)),
+                MachineOperand::block(framed_return),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+            vec![
+                MachineOperand::reg(MachineReg::phys(T1)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Beq),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::reg(MachineReg::phys(T1)),
+                MachineOperand::block(early),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Jal),
+            vec![
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(gate),
+            ],
+        ),
+    );
+    function.append_inst(
+        early,
+        MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), vec![]),
+    );
+    function.append_inst(
+        gate,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::Call),
+            vec![MachineOperand::Symbol(SymbolId::from_raw(1))],
+        ),
+    );
+    function.append_inst(
+        gate,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Jal),
+            vec![
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(framed_return),
+            ],
+        ),
+    );
+    function.append_inst(
+        framed_return,
+        MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), vec![]),
+    );
+
+    // The first switch edge jumps directly to the return that the trailing-edge
+    // CFG would classify as framed, bypassing `gate` and its prologue. Reject
+    // shrink wrapping until liveness, RA, and frame planning share all edges.
     assert_eq!(plan_machine_frame(&function), MachineFramePlan::Entry);
 }
 

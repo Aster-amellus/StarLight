@@ -98,8 +98,9 @@ pub fn layout_machine_frame(
 ///
 /// Tail-recursion cleanup can make the steady path jump back through the same
 /// guard blocks used at entry. Those shared blocks are cloned for the unframed
-/// entry path before a one-shot boundary block is inserted. ABI captures used
-/// on both sides are then split so the guard value does not cross a call.
+/// entry path before a one-shot boundary block is inserted. ABI captures live
+/// across that boundary are then split so their unframed ranges do not inherit
+/// the call-crossing allocation required by the framed body.
 pub fn split_machine_frame_guard_live_ranges(
     function: &mut MachineFunction,
 ) -> MachineFrameGuardSplitStats {
@@ -276,6 +277,8 @@ fn try_split_machine_frame_guard_at(
 
     let liveness = analyze_machine_liveness(function);
     let boundary_live_in = liveness.block_liveness.get(&boundary.raw())?;
+    let has_sequential_self_calls =
+        has_sequential_direct_self_calls(function, &cfg, &framed_blocks);
     let mut captures = Vec::new();
     for (captured, decl) in function.vregs.iter() {
         let Some(interval) = liveness.intervals.get(&captured.raw()) else {
@@ -287,17 +290,32 @@ fn try_split_machine_frame_guard_at(
         let defined_before_frame = definition_blocks
             .iter()
             .any(|block| !framed_blocks.contains(block));
-        let used_in_guard = use_blocks
+        let used_outside_frame = use_blocks
             .iter()
             .any(|block| !framed_blocks.contains(block));
-        // PERF: Split only true gate live-ins. A value that is redefined before
-        // every framed use needs no boundary move and would only add pressure
-        // to the non-base path.
+        // PERF: Body-only ABI captures are the important case here: without a
+        // split, RA may put the capture in sN before the guard because its uses
+        // cross calls, forcing the base case to create a frame merely to save
+        // that register. `boundary_live_in` excludes values redefined before
+        // every framed use, while the closed frame region makes one boundary
+        // definition sufficient for every rewritten occurrence. Restricting
+        // this to call-crossing intervals avoids moves for short body values
+        // that already remain eligible for caller-saved allocation.
+        //
+        // Two provably sequential direct self calls are bounded structural
+        // evidence for branching recursion: one block either contains both
+        // calls or dominates the other call block, so a path reaching the
+        // second call must execute the first. This admits FFT while rejecting
+        // mutually exclusive recursive branches, whose dynamic shape remains
+        // unary. Unary recursion pays the new gate edge on every non-base level
+        // for one unframed leaf, so keep the previous profitability domain
+        // there unless separate evidence admits it.
         if decl.class == RegClass::Int
             && boundary_live_in.live_in.contains(&captured.raw())
             && defined_before_frame
             && used_in_frame
-            && used_in_guard
+            && interval.crosses_call
+            && (used_outside_frame || has_sequential_self_calls)
         {
             captures.push((captured, interval.crosses_call));
         }
@@ -575,6 +593,47 @@ fn vreg_use_blocks(function: &MachineFunction, vreg: MachineVRegId) -> BTreeSet<
         .collect()
 }
 
+fn has_sequential_direct_self_calls(
+    function: &MachineFunction,
+    cfg: &MachineCfgFacts,
+    framed_blocks: &BTreeSet<MachineBlockId>,
+) -> bool {
+    let mut calls_by_block = BTreeMap::<MachineBlockId, usize>::new();
+    for block in framed_blocks.iter().copied() {
+        let Some(block_data) = function.blocks.get(block) else {
+            continue;
+        };
+        let count = block_data
+            .insts
+            .iter()
+            // Instructions after the first control transfer execute only on
+            // its fallthrough edge. Count the unconditional block prefix so
+            // domination also proves that the call itself was executed.
+            .take_while(|inst| !inst.is_branch())
+            .filter(|inst| {
+                inst.opcode == MachineOpcode::Pseudo(PseudoOpcode::Call)
+                    && inst.operands.iter().any(
+                        |operand| matches!(operand, MachineOperand::Symbol(symbol) if *symbol == function.symbol),
+                    )
+            })
+            .count();
+        if count >= 2 {
+            return true;
+        }
+        if count == 1 {
+            calls_by_block.insert(block, count);
+        }
+    }
+
+    let call_blocks = calls_by_block.keys().copied().collect::<Vec<_>>();
+    call_blocks.iter().copied().any(|first| {
+        call_blocks
+            .iter()
+            .copied()
+            .any(|second| first != second && cfg.dominates(first, second))
+    })
+}
+
 fn vreg_occurs_in_blocks(
     function: &MachineFunction,
     vreg: MachineVRegId,
@@ -739,6 +798,20 @@ struct MachineCfgFacts {
 impl MachineCfgFacts {
     fn new(function: &MachineFunction) -> Option<Self> {
         function.blocks.get(function.entry)?;
+        // `block_successors` intentionally models only a contiguous trailing
+        // terminator bundle, while sparse SwitchInt lowering can interleave
+        // earlier branches with constant materialization. Liveness and RA use
+        // that same bounded CFG, so consuming the extra edges only here would
+        // make their live-range proofs disagree. Conservatively reject such a
+        // function until all Machine CFG consumers share the complete model.
+        if function.blocks.iter().any(|(_, block)| {
+            !same_block_successors(
+                explicit_block_successors(block),
+                function.block_successors(block),
+            )
+        }) {
+            return None;
+        }
         let mut reachable = BTreeSet::new();
         let mut successors = BTreeMap::new();
         let mut worklist = VecDeque::from([function.entry]);
@@ -906,4 +979,33 @@ impl MachineCfgFacts {
             .filter(|block| self.dominates(dominator, *block))
             .collect()
     }
+}
+
+fn explicit_block_successors(block: &MachineBlock) -> Vec<MachineBlockId> {
+    let mut successors = Vec::new();
+    for inst in &block.insts {
+        let has_block_targets = match inst.opcode {
+            MachineOpcode::Rv(opcode) => opcode.is_branch(),
+            MachineOpcode::Pseudo(PseudoOpcode::JumpTable) => true,
+            MachineOpcode::Pseudo(_) => false,
+        };
+        if !has_block_targets {
+            continue;
+        }
+        for operand in &inst.operands {
+            let MachineOperand::Block(target) = operand else {
+                continue;
+            };
+            if !successors.contains(target) {
+                successors.push(*target);
+            }
+        }
+    }
+    successors
+}
+
+fn same_block_successors(mut lhs: Vec<MachineBlockId>, mut rhs: Vec<MachineBlockId>) -> bool {
+    lhs.sort_unstable();
+    rhs.sort_unstable();
+    lhs == rhs
 }
