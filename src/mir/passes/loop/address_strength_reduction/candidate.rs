@@ -4,9 +4,7 @@ use crate::hir::ScalarType;
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::scev::ScevAnalysis;
 use crate::mir::core::expr::copy_local;
-use crate::mir::{
-    LocalDecl, LocalId, LocalKind, MirFunction, MirType, Operand, Place, Rvalue, Statement,
-};
+use crate::mir::{LocalId, MirFunction, Operand, Place, Rvalue, Statement};
 
 use super::affine_index::{
     AffineIndex, affine_operand, base_is_loop_invariant, prefixed_base_place,
@@ -90,7 +88,7 @@ fn statement_defines_exact_local(statement: &Statement, local: LocalId) -> bool 
 }
 
 pub(super) fn collect_candidates(
-    function: &mut MirFunction,
+    function: &MirFunction,
     natural_loop: &NaturalLoop,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
@@ -151,7 +149,7 @@ pub(super) fn collect_candidates(
         && (has_repeated_use_cowalk_anchor || has_strided_nested_anchor)
         && mixed_single_use_nested_cowalk_count == 1
         && by_key.len() <= 4;
-    let mut candidates = by_key
+    by_key
         .into_iter()
         .filter(|(key, candidate)| {
             let profitable_single_use =
@@ -176,18 +174,7 @@ pub(super) fn collect_candidates(
                     || profitable_store_single_use)
         })
         .map(|(_, candidate)| candidate)
-        .collect::<Vec<_>>();
-    for candidate in &mut candidates {
-        candidate.ptr = function.locals.push(LocalDecl {
-            name: Some("idx.ptr".to_string()),
-            ty: MirType::Pointer {
-                pointee: candidate.element,
-            },
-            object: None,
-            kind: LocalKind::Temp,
-        });
-    }
-    candidates
+        .collect()
 }
 
 fn collect_statement_candidates(

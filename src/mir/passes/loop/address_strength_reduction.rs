@@ -13,7 +13,7 @@ use std::collections::HashSet;
 
 use crate::error::CompileError;
 use crate::mir::analysis::scev::ScevAnalysis;
-use crate::mir::analysis::{Cfg, NaturalLoop};
+use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
 use crate::mir::core::loop_facts::{is_innermost_loop, loop_contains_call, loop_local_def_counts};
 use crate::mir::core::loop_shape::unique_goto_preheader;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
@@ -55,6 +55,7 @@ fn optimize_function_with_analyses(
     counters: &mut PassCounters,
 ) -> Result<ChangeSet, CompileError> {
     let cfg = analyses.cfg();
+    let dom = analyses.dom();
     let loops = analyses.loops();
     let scev = analyses.scev();
     let loop_access = analyses.loop_access();
@@ -69,7 +70,7 @@ fn optimize_function_with_analyses(
             counters.inc("rejected_non_innermost");
             continue;
         }
-        changed |= optimize_loop(function, cfg, scev, natural_loop, counters)?;
+        changed |= optimize_loop(function, cfg, dom, scev, natural_loop, counters)?;
     }
     Ok(if changed {
         ChangeSet::cfg()
@@ -81,6 +82,7 @@ fn optimize_function_with_analyses(
 fn optimize_loop(
     function: &mut MirFunction,
     cfg: &Cfg,
+    dom: &DominatorTree,
     scev: &ScevAnalysis,
     natural_loop: &NaturalLoop,
     counters: &mut PassCounters,
@@ -157,9 +159,11 @@ fn optimize_loop(
             // strided stream, or a tightly bounded co-walking/fill cohort;
             // runtime-stride recurrences are handled by the separate pass
             // immediately below.
-            rewrite::apply(
+            let coalesced = rewrite::apply(
                 function,
                 natural_loop,
+                cfg,
+                dom,
                 rewrite::AddressStrengthReductionPlan {
                     preheader,
                     induction,
@@ -168,6 +172,7 @@ fn optimize_loop(
                     candidates,
                 },
             )?;
+            counters.add("constant_prefix_cursors_coalesced", coalesced);
         }
         let runtime_stride_applied = runtime_stride::apply(
             function,

@@ -51,6 +51,7 @@ fn loop_optimizer_uses_llvm_style_pass_names() {
     use starlight_compiler::mir::passes::licm::LoopInvariantCodeMotion;
     use starlight_compiler::mir::passes::loop_address::LoopStrengthReduce;
     use starlight_compiler::mir::passes::loop_group::LoopOptimizerPipeline;
+    use starlight_compiler::mir::passes::loop_unroll_and_jam::LoopUnrollAndJam;
     use starlight_compiler::mir::passes::scalar_strength::IndVarSimplify;
 
     assert_eq!(LoopOptimizerPipeline.info().name, "loop-optimizer");
@@ -66,6 +67,7 @@ fn loop_optimizer_uses_llvm_style_pass_names() {
             .info()
             .matches("address-strength-reduction")
     );
+    assert_eq!(LoopUnrollAndJam.info().name, "loop-unroll-and-jam");
     assert_eq!(IndVarSimplify.info().name, "indvars");
     assert!(IndVarSimplify.info().matches("scalar-strength-reduction"));
 }

@@ -40,6 +40,8 @@ pub mod loop_invariant_load;
 pub mod loop_overwrite;
 pub mod loop_simplify;
 pub mod loop_tail_exit;
+#[path = "loop/unroll_and_jam.rs"]
+pub mod loop_unroll_and_jam;
 #[path = "memory/common.rs"]
 pub(crate) mod memory_common;
 pub mod pipeline;

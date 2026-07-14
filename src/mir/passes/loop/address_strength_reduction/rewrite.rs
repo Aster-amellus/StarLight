@@ -2,10 +2,12 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
-use crate::mir::analysis::NaturalLoop;
+use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
 use crate::mir::core::expr::copy_local;
+use crate::mir::core::loop_facts::loop_local_def_counts;
 use crate::mir::{
-    BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Statement,
+    BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirType, Operand, Place,
+    Rvalue, Statement, Terminator,
 };
 
 use super::affine_index::{AffineIndex, affine_operand, prefixed_base_place};
@@ -25,26 +27,34 @@ struct PrefixOffset {
     offset: i32,
 }
 
-const MAX_IMM12_INDEX_OFFSET_ELEMENTS: usize = 511;
+const RV64_MEMORY_IMMEDIATE_MIN: i64 = -2048;
+const RV64_MEMORY_IMMEDIATE_MAX: i64 = 2047;
 
 struct RewriteContext<'a> {
     candidates: &'a BTreeMap<Place, Candidate>,
+    coalesced_candidates: &'a BTreeMap<Place, Candidate>,
     induction: LocalId,
     affine_defs: &'a HashMap<LocalId, AffineIndex>,
     def_counts: &'a HashMap<LocalId, usize>,
     prefix_offsets: &'a HashMap<LocalId, PrefixOffset>,
+    seed_prefix_offsets: &'a HashMap<LocalId, PrefixOffset>,
 }
 
 pub(super) fn apply(
     function: &mut MirFunction,
     natural_loop: &NaturalLoop,
+    cfg: &Cfg,
+    dom: &DominatorTree,
     plan: AddressStrengthReductionPlan,
-) -> Result<(), CompileError> {
-    let by_key = plan
-        .candidates
-        .iter()
-        .map(|candidate| (candidate.target.clone(), candidate.clone()))
-        .collect::<BTreeMap<_, _>>();
+) -> Result<usize, CompileError> {
+    let seed_prefix_offsets = collect_seed_prefix_offsets(
+        function,
+        plan.preheader,
+        plan.induction.local,
+        &plan.def_counts,
+        cfg,
+        dom,
+    )?;
     let prefix_offsets = collect_prefix_offsets(
         function,
         natural_loop,
@@ -52,11 +62,41 @@ pub(super) fn apply(
         plan.induction.local,
         &plan.def_counts,
     );
+    let (mut candidates, coalesced_targets) = coalesce_constant_prefix_candidates(
+        plan.candidates,
+        plan.induction.local,
+        &plan.def_counts,
+        &seed_prefix_offsets,
+    );
+    for candidate in &mut candidates {
+        candidate.ptr = function.locals.push(LocalDecl {
+            name: Some("idx.ptr".to_string()),
+            ty: MirType::Pointer {
+                pointee: candidate.element,
+            },
+            object: None,
+            kind: LocalKind::Temp,
+        });
+    }
+    let by_key = candidates
+        .iter()
+        .map(|candidate| (candidate.target.clone(), candidate.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let mut coalesced_by_key = BTreeMap::new();
+    for (removed, anchor) in coalesced_targets {
+        let Some(anchor) = by_key.get(&anchor).cloned() else {
+            return Err(CompileError::new(
+                "internal error: coalesced address cursor lost its retained anchor",
+            ));
+        };
+        coalesced_by_key.insert(removed, anchor);
+    }
+    let coalesced = coalesced_by_key.len();
     let preheader_block = function
         .blocks
         .get_mut(plan.preheader)
         .ok_or_else(|| CompileError::new("internal error: invalid loop preheader"))?;
-    for candidate in &plan.candidates {
+    for candidate in &candidates {
         preheader_block.statements.push(Statement::Assign {
             place: Place::Local(candidate.ptr),
             rvalue: Rvalue::AddressOf(candidate.target.clone()),
@@ -66,10 +106,12 @@ pub(super) fn apply(
     {
         let rewrite_ctx = RewriteContext {
             candidates: &by_key,
+            coalesced_candidates: &coalesced_by_key,
             induction: plan.induction.local,
             affine_defs: &plan.affine_defs,
             def_counts: &plan.def_counts,
             prefix_offsets: &prefix_offsets,
+            seed_prefix_offsets: &seed_prefix_offsets,
         };
         for block_id in &natural_loop.blocks {
             let Some(block) = function.blocks.get_mut(*block_id) else {
@@ -85,7 +127,7 @@ pub(super) fn apply(
         .blocks
         .get_mut(natural_loop.latch)
         .ok_or_else(|| CompileError::new("internal error: invalid loop latch"))?;
-    for candidate in &plan.candidates {
+    for candidate in &candidates {
         latch.statements.push(Statement::Assign {
             place: Place::Local(candidate.ptr),
             rvalue: Rvalue::AddressOf(Place::Index {
@@ -96,7 +138,45 @@ pub(super) fn apply(
             }),
         });
     }
-    Ok(())
+    Ok(coalesced)
+}
+
+fn coalesce_constant_prefix_candidates(
+    candidates: Vec<Candidate>,
+    induction: LocalId,
+    def_counts: &HashMap<LocalId, usize>,
+    prefix_offsets: &HashMap<LocalId, PrefixOffset>,
+) -> (Vec<Candidate>, BTreeMap<Place, Place>) {
+    let mut retained = Vec::<Candidate>::new();
+    let mut coalesced = BTreeMap::new();
+
+    for candidate in candidates {
+        let reusable_anchor = retained.iter().find(|anchor| {
+            rewrite_with_candidate_prefix_offset(
+                &candidate.target,
+                anchor,
+                0,
+                candidate.stride,
+                candidate.element,
+                induction,
+                def_counts,
+                prefix_offsets,
+            )
+            .is_some()
+        });
+        if let Some(anchor) = reusable_anchor {
+            // PERF: An adjacent row/column stream with the same dynamic
+            // induction can use the retained cursor plus an imm12 offset. This
+            // removes one loop-carried pointer, one preheader seed, and one
+            // latch update without changing memory order or load count. Record
+            // the exact anchor so rewriting cannot later select a weaker fact.
+            coalesced.insert(candidate.target, anchor.target.clone());
+        } else {
+            retained.push(candidate);
+        }
+    }
+
+    (retained, coalesced)
 }
 
 fn rewrite_statement_places(statement: &mut Statement, ctx: &RewriteContext<'_>) {
@@ -141,6 +221,35 @@ fn rewrite_place(place: &mut Place, ctx: &RewriteContext<'_>) {
             *place = Place::Deref(candidate.ptr);
             return;
         }
+        let (inner_stride, inner_element) = match place {
+            Place::Index {
+                stride, element, ..
+            } => (*stride, *element),
+            Place::Local(_) | Place::Global(_) | Place::Deref(_) => return,
+        };
+        if let Some(rewritten) =
+            rewrite_coalesced_candidate(&normalized, 0, inner_stride, inner_element, ctx)
+        {
+            *place = rewritten;
+            return;
+        }
+        if let Some(rewritten) = rewrite_via_constant_prefix_offset(
+            &normalized,
+            ctx.candidates,
+            0,
+            inner_stride,
+            inner_element,
+            ctx.induction,
+            ctx.def_counts,
+            ctx.seed_prefix_offsets,
+        ) {
+            // Try the full nested address before recursively reducing its base.
+            // Once A[k][j + 1] becomes a cursor for A[k][0] plus dynamic j,
+            // the constant relationship to the A[k][j] cursor is no longer
+            // visible and the backend must rebuild the suffix every trip.
+            *place = rewritten;
+            return;
+        }
     }
 
     match place {
@@ -180,6 +289,10 @@ fn rewrite_place(place: &mut Place, ctx: &RewriteContext<'_>) {
                         element: *element,
                     };
                 }
+            } else if let Some(rewritten) =
+                rewrite_coalesced_candidate(&normalized, affine.offset, *stride, *element, ctx)
+            {
+                *place = rewritten;
             } else if let Some(rewritten) = rewrite_via_constant_prefix_offset(
                 &normalized,
                 ctx.candidates,
@@ -195,6 +308,27 @@ fn rewrite_place(place: &mut Place, ctx: &RewriteContext<'_>) {
         }
         Place::Local(_) | Place::Global(_) | Place::Deref(_) => {}
     }
+}
+
+fn rewrite_coalesced_candidate(
+    normalized: &Place,
+    inner_offset: i32,
+    inner_stride: usize,
+    inner_element: ScalarType,
+    ctx: &RewriteContext<'_>,
+) -> Option<Place> {
+    let anchor = ctx.coalesced_candidates.get(normalized)?;
+    rewrite_with_candidate_prefix_offset(
+        normalized,
+        anchor,
+        inner_offset,
+        inner_stride,
+        inner_element,
+        ctx.induction,
+        ctx.def_counts,
+        ctx.seed_prefix_offsets,
+    )
+    .map(|(_, place)| place)
 }
 
 fn nested_prefixed_normalized_place(place: &Place, ctx: &RewriteContext<'_>) -> Option<Place> {
@@ -238,6 +372,87 @@ fn nested_prefixed_normalized_place(place: &Place, ctx: &RewriteContext<'_>) -> 
         stride: scaled_stride,
         element: *element,
     })
+}
+
+// Cursor deletion needs a relation that is true at the preheader seed point,
+// not merely a definition in some dominating block. Scan only the preheader and
+// its unique direct predecessor in execution order, killing a relation whenever
+// either its destination or root value changes before the seed is appended.
+fn collect_seed_prefix_offsets(
+    function: &MirFunction,
+    preheader: BasicBlockId,
+    induction: LocalId,
+    def_counts: &HashMap<LocalId, usize>,
+    cfg: &Cfg,
+    dom: &DominatorTree,
+) -> Result<HashMap<LocalId, PrefixOffset>, CompileError> {
+    let all_blocks = function.blocks.iter().map(|(block, _)| block).collect();
+    let function_def_counts = loop_local_def_counts(function, &all_blocks)?;
+    let mut block_ids = Vec::with_capacity(2);
+    if let [predecessor] = cfg.predecessors(preheader) {
+        if *predecessor != preheader && dom.dominates(*predecessor, preheader) {
+            block_ids.push(*predecessor);
+        }
+    }
+    block_ids.push(preheader);
+
+    let mut offsets = HashMap::new();
+    for block_id in block_ids {
+        let Some(block) = function.blocks.get(block_id) else {
+            continue;
+        };
+        for statement in &block.statements {
+            let defined = match statement {
+                Statement::Assign {
+                    place: Place::Local(local),
+                    ..
+                }
+                | Statement::ZeroInit {
+                    place: Place::Local(local),
+                    ..
+                } => Some(*local),
+                Statement::Assign { .. } | Statement::ZeroInit { .. } | Statement::Store { .. } => {
+                    None
+                }
+            };
+            let Some(local) = defined else {
+                continue;
+            };
+            invalidate_prefix_offset(local, &mut offsets);
+            let Statement::Assign { rvalue, .. } = statement else {
+                continue;
+            };
+            if function_def_counts.get(&local).copied() != Some(1)
+                || function
+                    .locals
+                    .get(local)
+                    .is_none_or(|decl| decl.kind != LocalKind::Temp)
+            {
+                continue;
+            }
+            let Some(offset) = prefix_offset_rvalue(rvalue, induction, def_counts, &offsets) else {
+                continue;
+            };
+            if offset.base != local {
+                offsets.insert(local, offset);
+            }
+        }
+        if block_id != preheader {
+            if let Terminator::Call {
+                destination: Some(Place::Local(local)),
+                ..
+            } = &block.terminator
+            {
+                invalidate_prefix_offset(*local, &mut offsets);
+            }
+        }
+    }
+    Ok(offsets)
+}
+
+fn invalidate_prefix_offset(local: LocalId, offsets: &mut HashMap<LocalId, PrefixOffset>) {
+    offsets.remove(&local);
+    offsets.retain(|_, offset| offset.base != local);
 }
 
 // Adjacent rows often materialize their `j +/- c` index in the preheader while
@@ -484,8 +699,11 @@ fn rewrite_with_candidate_prefix_offset(
     if delta == 0 {
         return None;
     }
-    let abs_delta = delta.unsigned_abs() as usize;
-    if prefix_stride.checked_mul(abs_delta)? > MAX_IMM12_INDEX_OFFSET_ELEMENTS {
+    let byte_stride = i64::try_from(prefix_stride).ok()?;
+    let byte_offset = i64::from(delta)
+        .checked_mul(byte_stride)?
+        .checked_mul(scalar_size_bytes(prefix_element))?;
+    if !(RV64_MEMORY_IMMEDIATE_MIN..=RV64_MEMORY_IMMEDIATE_MAX).contains(&byte_offset) {
         return None;
     }
     // Reusing a row-adjacent cursor is profitable only when the relative prefix
@@ -505,6 +723,12 @@ fn rewrite_with_candidate_prefix_offset(
         };
     }
     Some((delta, rewritten))
+}
+
+fn scalar_size_bytes(element: ScalarType) -> i64 {
+    match element {
+        ScalarType::I32 | ScalarType::F32 => 4,
+    }
 }
 
 fn prefix_delta(
