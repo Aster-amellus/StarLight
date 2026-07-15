@@ -583,6 +583,26 @@ loop-branch rotation 之后还会运行一个严格形状的 Machine loop-invari
 `STARLIGHT_MACHINE_LOOP_STATS` 会输出候选、hoist 和 CFG/preheader/call/use-order/
 pressure 拒绝计数，最终 spill/reload/remat 仍是收益接受门。
 
+pre-RA scheduling 之后还会做一次 compiler-owned global address 优化。
+`GlobalAddressLayout` 和 global emitter 共享完全相同的 `.data`/`.bss` 顺序、
+对齐和 padding，因此后端可以给本编译单元定义的 global 生成同地址局部别名，
+并用 `lla` 而非 PIE 下会经 GOT load 的 `la`。该合同只适用于竞赛程序自有全局对象；
+未出现在 LIR global layout 的外部 symbol 仍保持原始取址语义。
+
+对同一 section 中至少两个被引用、且相对位移都可由 signed imm12 表示的
+global，`global_anchor` 最多为每个函数选择一个有界 cohort。唯一的
+load/store use 直接改成 `offset(anchor)`，其他地址 use 只改成 copy 或 `addi`；
+它不移动内存操作，不跨 section，也不为 matmul 中相距数百 KiB 的大数组强建锚点。
+变换保留已局部化的 Machine baseline，并对候选与 baseline 分别运行 GreedyRA；
+候选一旦增加 spill/reload/store、frame size，或为无 call 函数新增
+callee-saved register，就整体回滚。带 call 函数最多允许一个额外 callee-save，
+且静态地址指令节省必须严格覆盖 save/restore 对。为了不组合两个未联合建模的
+长活跃区变换，frame-guard split 被接受的函数只做压力中性的 `lla` 局部化。
+`STARLIGHT_MACHINE_GLOBAL_ANCHOR_STATS` 会输出局部化、直接折叠、rebasing、
+估算节省、RA 回滚和各类拒绝计数。取址 use 摘要只线性扫描
+Machine operand 一次；地址定义和被引用 global 数还有显式复杂度上限，
+超限时保守拒绝锚点搜索而不影响 `lla` 局部化。
+
 spill rewrite 会先识别可 rematerialize 的 spilled value。当前接受单一定义的
 `pseudo.loadimm`，以及单 use 的 `pseudo.loadaddr` / `pseudo.frameaddr`：rewrite
 会删除原 def，在 use 前重新生成一个短生命周期 remat vreg，而不是为它分配栈槽
@@ -643,6 +663,7 @@ MIR optimized
   -> Machine producer/copy and compare/branch combines
   -> Machine loop branch rotation and invariant materialization hoist
   -> Machine pre-RA scheduling
+  -> owned-global localization and bounded global anchor formation
   -> SlotIndex/live interval construction
   -> Greedy register allocation
   -> Spill rewrite and reallocation

@@ -330,6 +330,13 @@ fn emit_pseudo(
                     out.push(format!("\tla {dst}, {name}"));
                     Ok(())
                 }
+                MachineOperand::Label(label) if matches!(opcode, PseudoOpcode::LoadAddress) => {
+                    // PERF: Compiler-owned global aliases are local and
+                    // non-preemptible. `lla` therefore uses PC-relative
+                    // arithmetic instead of the PIE `la` GOT load.
+                    out.push(format!("\tlla {dst}, {label}"));
+                    Ok(())
+                }
                 MachineOperand::FrameIndex(frame_index) => {
                     let offset = frame.frame_offset(*frame_index).ok_or_else(|| {
                         CompileError::new("internal error: missing frame object offset")
@@ -734,7 +741,7 @@ fn invert_branch_opcode(opcode: RvOpcode) -> Result<RvOpcode, CompileError> {
     }
 }
 
-fn used_callee_saved_regs(function: &MachineFunction) -> Vec<PhysReg> {
+pub(crate) fn used_callee_saved_regs(function: &MachineFunction) -> Vec<PhysReg> {
     let mut regs = Vec::new();
     let mut seen = BTreeSet::new();
     for (_, block) in function.blocks.iter() {

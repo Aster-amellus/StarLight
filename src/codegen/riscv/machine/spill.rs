@@ -427,18 +427,26 @@ fn rematerialized_template(
             }),
             _ => None,
         },
-        MachineOpcode::Pseudo(PseudoOpcode::LoadAddress | PseudoOpcode::FrameAddress) => {
-            match inst.operands.as_slice() {
-                [
-                    MachineOperand::Reg(MachineReg::Virt(dst)),
-                    MachineOperand::Symbol(_) | MachineOperand::FrameIndex(_),
-                ] if *dst == source => Some(RematerializedTemplate {
-                    insts: vec![inst.clone()],
-                    removed_defs: vec![inst.clone()],
-                }),
-                _ => None,
-            }
-        }
+        MachineOpcode::Pseudo(PseudoOpcode::LoadAddress) => match inst.operands.as_slice() {
+            [
+                MachineOperand::Reg(MachineReg::Virt(dst)),
+                MachineOperand::Symbol(_) | MachineOperand::Label(_),
+            ] if *dst == source => Some(RematerializedTemplate {
+                insts: vec![inst.clone()],
+                removed_defs: vec![inst.clone()],
+            }),
+            _ => None,
+        },
+        MachineOpcode::Pseudo(PseudoOpcode::FrameAddress) => match inst.operands.as_slice() {
+            [
+                MachineOperand::Reg(MachineReg::Virt(dst)),
+                MachineOperand::FrameIndex(_),
+            ] if *dst == source => Some(RematerializedTemplate {
+                insts: vec![inst.clone()],
+                removed_defs: vec![inst.clone()],
+            }),
+            _ => None,
+        },
         MachineOpcode::Pseudo(_) | MachineOpcode::Rv(_) => None,
     }
 }

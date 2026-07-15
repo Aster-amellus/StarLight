@@ -8,6 +8,8 @@ pub mod dump;
 pub mod emit;
 #[path = "machine/frame.rs"]
 pub mod frame;
+#[path = "machine/global_anchor.rs"]
+pub mod global_anchor;
 #[path = "machine/ir.rs"]
 pub mod ir;
 #[path = "machine/liveness.rs"]
@@ -43,6 +45,10 @@ pub use emit::emit_machine_function;
 pub use frame::{
     MachineFrameGuardSplitStats, MachineFrameLayout, MachineFramePlan, layout_machine_frame,
     plan_machine_frame, split_machine_frame_guard_live_ranges,
+};
+pub use global_anchor::{
+    GlobalAddress, GlobalAddressLayout, GlobalAnchorStats, GlobalSection, global_align,
+    global_bytes, localize_owned_global_addresses, share_bounded_global_anchor,
 };
 pub use ir::{
     MachineBlock, MachineBlockId, MachineFrameObject, MachineFrameObjectId, MachineFunction,

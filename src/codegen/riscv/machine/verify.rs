@@ -80,7 +80,7 @@ impl MachineVerifier<'_> {
                 self.expect_imm(block_raw, inst_index, opcode.mnemonic(), operands, 1)?;
                 Ok(())
             }
-            PseudoOpcode::LoadAddress | PseudoOpcode::FrameAddress => {
+            PseudoOpcode::LoadAddress => {
                 self.expect_len(block_raw, inst_index, opcode.mnemonic(), operands, 2)?;
                 self.expect_reg_class(
                     block_raw,
@@ -91,11 +91,30 @@ impl MachineVerifier<'_> {
                     RegConstraint::Int,
                 )?;
                 match operands.get(1) {
-                    Some(MachineOperand::Symbol(_) | MachineOperand::FrameIndex(_)) => Ok(()),
+                    Some(MachineOperand::Symbol(_) | MachineOperand::Label(_)) => Ok(()),
                     _ => Err(self.error_at(
                         block_raw,
                         inst_index,
-                        "address pseudo expects symbol or frame index operand",
+                        "load-address pseudo expects symbol or local label operand",
+                    )),
+                }
+            }
+            PseudoOpcode::FrameAddress => {
+                self.expect_len(block_raw, inst_index, opcode.mnemonic(), operands, 2)?;
+                self.expect_reg_class(
+                    block_raw,
+                    inst_index,
+                    opcode.mnemonic(),
+                    operands,
+                    0,
+                    RegConstraint::Int,
+                )?;
+                match operands.get(1) {
+                    Some(MachineOperand::FrameIndex(_)) => Ok(()),
+                    _ => Err(self.error_at(
+                        block_raw,
+                        inst_index,
+                        "frame-address pseudo expects frame index operand",
                     )),
                 }
             }

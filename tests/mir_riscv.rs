@@ -4453,3 +4453,128 @@ fn lir_codegen_emits_zero_globals_in_bss() {
     assert!(asm.contains("\t.bss\n"));
     assert!(asm.contains("zero_arr:\n\t.zero 4096"));
 }
+
+#[test]
+fn optimized_codegen_shares_one_pc_relative_base_for_nearby_globals() {
+    let asm = optimized_lir_asm(
+        r#"
+        int first;
+        int second;
+        int third;
+
+        int main() {
+            return first + second + third;
+        }
+        "#,
+    );
+
+    // The three scalars are consecutive in .bss and fit one signed-imm12
+    // window. One local PC-relative base must feed all three loads; retaining
+    // three independent address materializations would preserve the PIE GOT
+    // bottleneck this optimization is meant to remove.
+    assert_eq!(asm.matches("\tlla ").count(), 1, "{asm}");
+    assert!(!asm.contains("\tla "), "{asm}");
+    assert!(asm.contains(".L_starlight_global_"), "{asm}");
+
+    let anchor_register = asm
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("\tlla ")
+                .and_then(|rest| rest.split_once(',').map(|(register, _)| register))
+        })
+        .unwrap_or("");
+    for offset in [0, 4, 8] {
+        let suffix = format!("{offset}({anchor_register})");
+        assert!(
+            asm.lines().any(|line| {
+                let line = line.trim_start();
+                line.starts_with("lw ") && line.ends_with(&suffix)
+            }),
+            "expected a distinct anchor-relative load at {offset}:\n{asm}"
+        );
+    }
+}
+
+#[test]
+fn optimized_codegen_does_not_share_an_anchor_across_data_and_bss() {
+    let asm = optimized_lir_asm(
+        r#"
+        int initialized = 7;
+        int zero_first;
+        int zero_second;
+
+        int main() {
+            return initialized + zero_first + zero_second;
+        }
+        "#,
+    );
+
+    // All three objects have layout offset zero or four within their own
+    // section, but PC-relative deltas are meaningful only inside one section.
+    // With one use per object neither the singleton .data cohort nor the two
+    // .bss objects reaches the four-instruction profitability floor.
+    assert_eq!(asm.matches("\tlla ").count(), 3, "{asm}");
+    assert!(!asm.contains("\tla "), "{asm}");
+}
+
+#[test]
+fn optimized_codegen_does_not_share_an_anchor_across_far_arrays() {
+    let asm = optimized_lir_asm(
+        r#"
+        int first[1024];
+        int second[1024];
+        int third[1024];
+
+        int main() {
+            return first[0] + second[0] + third[0];
+        }
+        "#,
+    );
+
+    // Each array starts 4096 bytes after the previous one, outside a RISC-V
+    // signed 12-bit load/store displacement. They may use local `lla`
+    // aliases, but must not be forced behind one shared base as matmul-like
+    // arrays would then need extra large-offset arithmetic.
+    assert_eq!(asm.matches("\tlla ").count(), 3, "{asm}");
+    assert!(!asm.contains("\tla "), "{asm}");
+}
+
+#[test]
+fn optimized_codegen_rolls_back_call_crossing_anchor_pressure() {
+    let asm = optimized_lir_asm(
+        r#"
+        int near_a;
+        int near_b;
+        int near_c;
+
+        int main() {
+            int v0 = getint();
+            int v1 = getint();
+            int v2 = getint();
+            int v3 = getint();
+            int v4 = getint();
+            int v5 = getint();
+            int v6 = getint();
+            int v7 = getint();
+            int v8 = getint();
+            int v9 = getint();
+            int v10 = getint();
+            near_a = v0;
+            near_b = v1;
+            near_c = v2;
+            int pick = getint();
+            return pick + v0 + v1 + v2 + v3 + v4 + v5
+                + v6 + v7 + v8 + v9 + v10
+                + near_a + near_b + near_c;
+        }
+        "#,
+    );
+
+    // The eleven source values already occupy every callee-saved integer
+    // register across the final call. A whole-function anchor would require a
+    // spill or a larger frame, so the RA transaction must retain six short
+    // local-address materializations instead.
+    assert_eq!(asm.matches("\tlla ").count(), 6, "{asm}");
+    assert!(asm.contains("\taddi sp, sp, -112"), "{asm}");
+    assert!(!asm.contains("\tla "), "{asm}");
+}

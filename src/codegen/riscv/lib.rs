@@ -11,13 +11,15 @@ use crate::lir::LirProgram;
 use self::asm::cleanup_asm_lines;
 use self::machine::frame::frame_plan_follows_guard_gate;
 use self::machine::{
-    GreedyMachineAllocator, GreedyMachineAllocatorConfig, MachineFramePlan, Rv64GcTarget,
+    GlobalAddressLayout, GlobalAnchorStats, GreedyMachineAllocation, GreedyMachineAllocator,
+    GreedyMachineAllocatorConfig, MachineFramePlan, MachineFunction, Rv64GcTarget,
     apply_machine_register_assignments, combine_machine_producer_copies, dump_machine_function,
     emit_machine_function, fold_physical_producer_copies, forward_redundant_spill_reloads,
-    fuse_machine_compare_branches, hoist_machine_loop_constants, lower_lir_function_to_machine,
+    fuse_machine_compare_branches, global_align, global_bytes, hoist_machine_loop_constants,
+    layout_machine_frame, localize_owned_global_addresses, lower_lir_function_to_machine,
     plan_machine_frame, rotate_machine_loop_branches, schedule_machine_function,
     schedule_machine_function_post_ra, schedule_machine_function_pre_ra,
-    split_machine_frame_guard_live_ranges, verify_machine_function,
+    share_bounded_global_anchor, split_machine_frame_guard_live_ranges, verify_machine_function,
 };
 
 pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<String, CompileError> {
@@ -25,6 +27,7 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
     out.push("\t.option norelax".to_string());
     out.push("\t.text".to_string());
     let stage_stats = std::env::var_os("STARLIGHT_MACHINE_STAGE_STATS").is_some();
+    let global_layout = GlobalAddressLayout::new(&program.globals);
     for function in &program.functions {
         // LIR function -> MachineFunction
         let function_name = function_name(program, function.symbol)?;
@@ -140,6 +143,33 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
                 );
             }
         }
+        let mut global_anchor_stats = GlobalAnchorStats::default();
+        let mut global_anchor_baseline = None;
+        if options.optimize {
+            stage_start = Instant::now();
+            if frame_guard_applied {
+                // Keep the two speculative live-range transforms separate.
+                // Local aliases are pressure-neutral, but composing an entry
+                // anchor with a cloned frame gate needs a joint rollback model.
+                let localized = localize_owned_global_addresses(&mut machine, &global_layout);
+                global_anchor_stats.add(&localized);
+                if let Some(baseline) = frame_guard_baseline.as_mut() {
+                    localize_owned_global_addresses(baseline, &global_layout);
+                }
+            } else {
+                let (shared, baseline) = share_bounded_global_anchor(&mut machine, &global_layout);
+                global_anchor_stats.add(&shared);
+                let localized = localize_owned_global_addresses(&mut machine, &global_layout);
+                global_anchor_stats.add(&localized);
+                if let Some(mut baseline) = baseline {
+                    localize_owned_global_addresses(&mut baseline, &global_layout);
+                    global_anchor_baseline = Some(baseline);
+                }
+            }
+            if stage_stats {
+                print_machine_stage_stats(&function_name, "global-anchor", stage_start, &machine);
+            }
+        }
         stage_start = Instant::now();
         verify_machine_function(&machine)?;
         if stage_stats {
@@ -183,6 +213,28 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
                 frame_guard_rolled_back = true;
             }
         }
+        let mut global_anchor_rolled_back = false;
+        if let Some(mut baseline) = global_anchor_baseline.take() {
+            // PERF: A whole-function anchor is profitable only if final RA
+            // preserves its address savings. Compare against the already
+            // localized baseline and roll back on any new spill, split, or
+            // rematerialization work, even when it happens inside the same
+            // rewrite round; a call-containing function may consume one saved
+            // register only when its static savings pay the save/restore pair.
+            let baseline_allocation = allocator.allocate_in_place(&mut baseline);
+            let candidate_is_admissible = global_anchor_allocation_is_admissible(
+                &machine,
+                &allocation,
+                &baseline,
+                &baseline_allocation,
+                global_anchor_stats.estimated_address_instructions_saved,
+            );
+            if !candidate_is_admissible {
+                machine = baseline;
+                allocation = baseline_allocation;
+                global_anchor_rolled_back = true;
+            }
+        }
         if stage_stats {
             print_machine_stage_stats(&function_name, "greedy-ra", stage_start, &machine);
             if frame_guard_applied {
@@ -192,6 +244,25 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
                     usize::from(frame_guard_rolled_back),
                 );
             }
+        }
+        if std::env::var_os("STARLIGHT_MACHINE_GLOBAL_ANCHOR_STATS").is_some() {
+            eprintln!(
+                "machine-global-anchor\t{}\tlocalized={}\tanchors={}\tdirect_folded={}\trebased={}\testimated_address_insts_saved={}\trolled_back={}\treject_unowned={}\treject_single_symbol={}\treject_range={}\treject_unprofitable={}\treject_direct_offset={}\treject_alternative_bases={}\treject_complexity={}",
+                function_name,
+                global_anchor_stats.localized_addresses,
+                global_anchor_stats.anchors_created,
+                global_anchor_stats.direct_accesses_folded,
+                global_anchor_stats.rebased_addresses,
+                global_anchor_stats.estimated_address_instructions_saved,
+                usize::from(global_anchor_rolled_back),
+                global_anchor_stats.rejected_unowned_addresses,
+                global_anchor_stats.rejected_single_symbol,
+                global_anchor_stats.rejected_out_of_range,
+                global_anchor_stats.rejected_unprofitable,
+                global_anchor_stats.rejected_direct_offset,
+                global_anchor_stats.rejected_alternative_bases,
+                global_anchor_stats.rejected_complexity,
+            );
         }
         if std::env::var_os("STARLIGHT_MACHINE_GREEDY_DUMP").is_some() {
             eprintln!("{}", dump_machine_function(&machine));
@@ -311,8 +382,53 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
             print_machine_stage_stats(&function_name, "emit", stage_start, &machine);
         }
     }
-    emit_globals(program, &mut out)?;
+    emit_globals(program, &global_layout, options.optimize, &mut out)?;
     Ok(cleanup_asm_lines(out).join("\n") + "\n")
+}
+
+fn global_anchor_allocation_is_admissible(
+    candidate: &MachineFunction,
+    candidate_allocation: &GreedyMachineAllocation,
+    baseline: &MachineFunction,
+    baseline_allocation: &GreedyMachineAllocation,
+    estimated_savings: usize,
+) -> bool {
+    if !candidate_allocation.spilled.is_empty()
+        || candidate_allocation.stats.rewrite_rounds > baseline_allocation.stats.rewrite_rounds
+        || candidate_allocation.stats.reloads_inserted > baseline_allocation.stats.reloads_inserted
+        || candidate_allocation.stats.spill_stores_inserted
+            > baseline_allocation.stats.spill_stores_inserted
+        || candidate_allocation.stats.rematerialized_inserted
+            > baseline_allocation.stats.rematerialized_inserted
+        || candidate_allocation.stats.live_range_splits
+            > baseline_allocation.stats.live_range_splits
+        || candidate_allocation.split_plans.len() > baseline_allocation.split_plans.len()
+    {
+        return false;
+    }
+
+    let mut assigned_candidate = candidate.clone();
+    apply_machine_register_assignments(&mut assigned_candidate, &candidate_allocation.assignments);
+    let mut assigned_baseline = baseline.clone();
+    apply_machine_register_assignments(&mut assigned_baseline, &baseline_allocation.assignments);
+    let candidate_saved = machine::emit::used_callee_saved_regs(&assigned_candidate);
+    let baseline_saved = machine::emit::used_callee_saved_regs(&assigned_baseline);
+    let candidate_frame = layout_machine_frame(&assigned_candidate, &candidate_saved);
+    let baseline_frame = layout_machine_frame(&assigned_baseline, &baseline_saved);
+    if candidate_frame.frame_size > baseline_frame.frame_size {
+        return false;
+    }
+
+    let saved_growth = candidate_saved.len().saturating_sub(baseline_saved.len());
+    let has_calls = assigned_candidate
+        .blocks
+        .iter()
+        .any(|(_, block)| block.insts.iter().any(|inst| inst.is_call()));
+    if !has_calls {
+        saved_growth == 0
+    } else {
+        saved_growth <= 1 && estimated_savings > saved_growth * 2
+    }
 }
 
 fn print_machine_stage_stats(
@@ -336,7 +452,12 @@ fn print_machine_stage_stats(
     );
 }
 
-fn emit_globals(program: &LirProgram, out: &mut Vec<String>) -> Result<(), CompileError> {
+fn emit_globals(
+    program: &LirProgram,
+    layout: &GlobalAddressLayout,
+    emit_local_aliases: bool,
+    out: &mut Vec<String>,
+) -> Result<(), CompileError> {
     use crate::hir::tree::GlobalInit;
 
     if program
@@ -350,13 +471,18 @@ fn emit_globals(program: &LirProgram, out: &mut Vec<String>) -> Result<(), Compi
                 continue;
             };
             let name = symbol_name(program, global.symbol)?;
-            let bytes = global
-                .object
-                .as_ref()
-                .map(|object| object.element_count() as i64 * 4)
-                .unwrap_or(4);
+            let bytes = global_bytes(global);
             out.push(format!("\t.globl {name}"));
-            out.push(format!("\t.p2align {}", if bytes >= 8 { 3 } else { 2 }));
+            out.push(format!(
+                "\t.p2align {}",
+                if global_align(bytes) == 8 { 3 } else { 2 }
+            ));
+            if emit_local_aliases {
+                let address = layout.get(global.symbol).ok_or_else(|| {
+                    CompileError::new("internal error: missing global address layout")
+                })?;
+                out.push(format!("{}:", address.local_label));
+            }
             out.push(format!("{name}:"));
             asm::emit_const_words(out, words);
         }
@@ -373,13 +499,18 @@ fn emit_globals(program: &LirProgram, out: &mut Vec<String>) -> Result<(), Compi
                 continue;
             }
             let name = symbol_name(program, global.symbol)?;
-            let bytes = global
-                .object
-                .as_ref()
-                .map(|object| object.element_count() as i64 * 4)
-                .unwrap_or(4);
+            let bytes = global_bytes(global);
             out.push(format!("\t.globl {name}"));
-            out.push(format!("\t.p2align {}", if bytes >= 8 { 3 } else { 2 }));
+            out.push(format!(
+                "\t.p2align {}",
+                if global_align(bytes) == 8 { 3 } else { 2 }
+            ));
+            if emit_local_aliases {
+                let address = layout.get(global.symbol).ok_or_else(|| {
+                    CompileError::new("internal error: missing global address layout")
+                })?;
+                out.push(format!("{}:", address.local_label));
+            }
             out.push(format!("{name}:"));
             out.push(format!("\t.zero {bytes}"));
         }
@@ -403,4 +534,62 @@ fn function_name(
         .get(id)
         .map(|symbol| symbol.name.clone())
         .ok_or_else(|| CompileError::new("internal error: invalid symbol id"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use crate::codegen::riscv::machine::GreedyMachineAllocationStats;
+    use crate::hir::symbol::SymbolId;
+
+    use super::*;
+
+    fn allocation(stats: GreedyMachineAllocationStats) -> GreedyMachineAllocation {
+        GreedyMachineAllocation {
+            assignments: BTreeMap::new(),
+            spilled: Vec::new(),
+            split_plans: Vec::new(),
+            stats,
+        }
+    }
+
+    #[test]
+    fn global_anchor_ra_gate_rejects_hidden_rematerialization_and_splitting() {
+        let baseline = MachineFunction::new(SymbolId::from_raw(0), "baseline");
+        let candidate = baseline.clone();
+        let baseline_allocation = allocation(GreedyMachineAllocationStats::default());
+
+        assert!(global_anchor_allocation_is_admissible(
+            &candidate,
+            &allocation(GreedyMachineAllocationStats::default()),
+            &baseline,
+            &baseline_allocation,
+            8,
+        ));
+
+        let rematerialized = GreedyMachineAllocationStats {
+            rematerialized_inserted: 1,
+            ..GreedyMachineAllocationStats::default()
+        };
+        assert!(!global_anchor_allocation_is_admissible(
+            &candidate,
+            &allocation(rematerialized),
+            &baseline,
+            &baseline_allocation,
+            8,
+        ));
+
+        let split = GreedyMachineAllocationStats {
+            live_range_splits: 1,
+            ..GreedyMachineAllocationStats::default()
+        };
+        assert!(!global_anchor_allocation_is_admissible(
+            &candidate,
+            &allocation(split),
+            &baseline,
+            &baseline_allocation,
+            8,
+        ));
+    }
 }
