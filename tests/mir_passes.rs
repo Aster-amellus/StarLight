@@ -6,6 +6,8 @@ use starlight_compiler::hir::{
     ConstValue, FunctionSig, GlobalInit, HirType, ParamSig, ScalarType, Symbol, SymbolId,
     SymbolKind, SymbolTable,
 };
+use starlight_compiler::mir::analysis::alias::{AliasFacts, MemoryKey};
+use starlight_compiler::mir::analysis::memory_ssa::{MemoryAccessKind, MemorySsaLite};
 use starlight_compiler::mir::analysis::{Cfg, DominatorTree, LoopInfo};
 use starlight_compiler::mir::pass_manager::{
     MirPassContext, MirPassDebugOptions, PreservedAnalyses,
@@ -1909,6 +1911,206 @@ fn loop_scalar_global_promotion_seeds_one_read_one_write_body_edge() {
         Terminator::Goto(BasicBlockId::from_raw(3))
     );
     assert!(test_block(function, 3).statements.is_empty());
+}
+
+#[test]
+fn loop_scalar_global_promotion_coalesces_memory_phi_region_across_zero_and_many_trips() {
+    let state = SymbolId::from_raw(1);
+    let mut program = regional_global_promotion_program(RegionalBoundaryEffect::SafeExitSuffix);
+    assert_eq!(
+        exact_global_access_counts(&program.functions[0], state),
+        (3, 2)
+    );
+
+    let ctx = run_named_o1_pass(&mut program, "loop-global-promotion");
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        ctx.stats
+            .counter("loop-global-promotion", "memory_phi_regions"),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-global-promotion", "coalesced_boundary_loads"),
+        2
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-global-promotion", "coalesced_boundary_stores"),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-global-promotion", "guarded_promotions"),
+        0
+    );
+
+    let function = &program.functions[0];
+    let promoted = local_named(function, ".loop.promoted.global.1");
+    // The preheader already had to read the state to derive the trip bound.
+    // Reusing that value keeps both the zero-trip and productive paths at one
+    // physical load, while the dedicated exit performs the sole final commit.
+    assert_eq!(exact_global_access_counts(function, state), (1, 1));
+    assert_eq!(
+        test_block(function, 0).statements[1],
+        Statement::Assign {
+            place: Place::Local(promoted),
+            rvalue: Rvalue::Use(copy_global(state)),
+        }
+    );
+    assert!(matches!(
+        test_block(function, 0).statements.get(2),
+        Some(Statement::Assign {
+            rvalue: Rvalue::Binary {
+                lhs: Operand::Copy(lhs),
+                ..
+            },
+            ..
+        }) if lhs.as_ref() == &Place::Local(promoted)
+    ));
+    assert!(matches!(
+        test_block(function, 0).terminator,
+        Terminator::Goto(target) if target.raw() == 4
+    ));
+    assert!(matches!(
+        test_block(function, 4).terminator,
+        Terminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        } if false_target.raw() == 3 && true_target.raw() == 2
+    ));
+    assert!(test_block(function, 2).statements.iter().all(|statement| {
+        !matches!(statement, Statement::Assign { place: Place::Global(symbol), .. } if *symbol == state)
+    }));
+    assert_eq!(
+        test_block(function, 3).statements.get(2),
+        Some(&Statement::Assign {
+            place: Place::Global(state),
+            rvalue: Rvalue::Use(copy_local(promoted)),
+        })
+    );
+    assert!(matches!(
+        test_block(function, 3).statements.get(3),
+        Some(Statement::Assign {
+            rvalue: Rvalue::Load(Place::Deref(_)),
+            ..
+        })
+    ));
+}
+
+#[test]
+fn loop_scalar_global_promotion_keeps_exit_visibility_before_may_alias() {
+    let state = SymbolId::from_raw(1);
+    let mut program = regional_global_promotion_program(RegionalBoundaryEffect::MayAliasExitPrefix);
+    assert_eq!(
+        exact_global_access_counts(&program.functions[0], state),
+        (3, 2)
+    );
+
+    let ctx = run_named_o1_pass(&mut program, "loop-global-promotion");
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+
+    // The indirect exit load may observe `state` after the loop writeback.
+    // Region coalescing must reject that delayed-observation window and retain
+    // the older guarded 1R+1W lowering, whose writeback precedes this block.
+    assert_eq!(
+        ctx.stats
+            .counter("loop-global-promotion", "memory_phi_regions"),
+        0
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-global-promotion", "rejected_memory_phi_region"),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-global-promotion", "region_rejected_exit_commit"),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-global-promotion", "guarded_promotions"),
+        1
+    );
+
+    let function = &program.functions[0];
+    assert_eq!(exact_global_access_counts(function, state), (3, 2));
+    assert!(matches!(
+        test_block(function, 3).statements.first(),
+        Some(Statement::Assign {
+            rvalue: Rvalue::Binary {
+                lhs: Operand::Copy(lhs),
+                ..
+            },
+            ..
+        }) if lhs.as_ref() == &Place::Global(state)
+    ));
+    assert!(matches!(
+        test_block(function, 3).statements.get(1),
+        Some(Statement::Assign {
+            rvalue: Rvalue::Load(Place::Deref(_)),
+            ..
+        })
+    ));
+}
+
+#[test]
+fn loop_scalar_global_promotion_rejects_stale_preheader_seed() {
+    let state = SymbolId::from_raw(1);
+    let mut program =
+        regional_global_promotion_program(RegionalBoundaryEffect::MayAliasPreheaderStore);
+    assert_eq!(
+        exact_global_access_counts(&program.functions[0], state),
+        (3, 2)
+    );
+
+    let ctx = run_named_o1_pass(&mut program, "loop-global-promotion");
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+
+    // The indirect store follows the reusable preheader read and may replace
+    // the target value before loop entry. The region seed is therefore stale;
+    // retain the guarded fallback, which reloads on the productive edge.
+    assert_eq!(
+        ctx.stats
+            .counter("loop-global-promotion", "memory_phi_regions"),
+        0
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-global-promotion", "rejected_memory_phi_region"),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-global-promotion", "guarded_promotions"),
+        1
+    );
+
+    let function = &program.functions[0];
+    assert_eq!(exact_global_access_counts(function, state), (3, 2));
+    assert!(matches!(
+        test_block(function, 0).statements.get(1),
+        Some(Statement::Assign {
+            rvalue: Rvalue::Binary {
+                lhs: Operand::Copy(lhs),
+                ..
+            },
+            ..
+        }) if lhs.as_ref() == &Place::Global(state)
+    ));
+    assert!(matches!(
+        test_block(function, 0).statements.get(2),
+        Some(Statement::Store { .. })
+    ));
 }
 
 #[test]
@@ -11512,6 +11714,137 @@ fn run_named_o1_pass(program: &mut MirProgram, name: &str) -> MirPassContext {
         panic!("{err}");
     }
     ctx
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RegionalBoundaryEffect {
+    SafeExitSuffix,
+    MayAliasExitPrefix,
+    MayAliasPreheaderStore,
+}
+
+fn regional_global_promotion_program(effect: RegionalBoundaryEffect) -> MirProgram {
+    let mut locals = Arena::new();
+    let index = push_i32_local(&mut locals, "index");
+    let initial = push_temp_i32_local(&mut locals, "initial");
+    let in_range = push_temp_i32_local(&mut locals, "in_range");
+    let advanced = push_temp_i32_local(&mut locals, "advanced");
+    let reduced = push_temp_i32_local(&mut locals, "reduced");
+    let next_index = push_temp_i32_local(&mut locals, "next_index");
+    let final_value = push_temp_i32_local(&mut locals, "final_value");
+    let pointer = push_temp_pointer_local(&mut locals, "pointer");
+    let aliased = push_temp_i32_local(&mut locals, "aliased");
+    let state = SymbolId::from_raw(1);
+    let mut blocks = Arena::new();
+
+    // This preheader read exists independently of promotion: it derives the
+    // dynamic trip bound, including the legal zero-trip case.
+    let mut preheader_statements = vec![
+        Statement::Assign {
+            place: Place::Local(index),
+            rvalue: Rvalue::Use(const_i32(0)),
+        },
+        Statement::Assign {
+            place: Place::Local(initial),
+            rvalue: binary_i32(MirBinaryOp::Rem, copy_global(state), const_i32(2_048)),
+        },
+    ];
+    if matches!(effect, RegionalBoundaryEffect::MayAliasPreheaderStore) {
+        preheader_statements.push(Statement::Store {
+            address: copy_local(pointer),
+            value: const_i32(7),
+            ty: ScalarType::I32,
+        });
+    }
+    blocks.push(BasicBlock {
+        statements: preheader_statements,
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(in_range),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(index), copy_local(initial)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(in_range),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(advanced),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_global(state), const_i32(128)),
+            },
+            Statement::Assign {
+                place: Place::Local(reduced),
+                rvalue: binary_i32(MirBinaryOp::Rem, copy_local(advanced), const_i32(65_535)),
+            },
+            Statement::Assign {
+                place: Place::Global(state),
+                rvalue: Rvalue::Use(copy_local(reduced)),
+            },
+            Statement::Assign {
+                place: Place::Local(next_index),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(index), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(index),
+                rvalue: Rvalue::Use(copy_local(next_index)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+
+    let alias_read = || Statement::Assign {
+        place: Place::Local(aliased),
+        rvalue: Rvalue::Load(Place::Deref(pointer)),
+    };
+    let mut exit_statements = vec![Statement::Assign {
+        place: Place::Local(final_value),
+        rvalue: binary_i32(MirBinaryOp::Rem, copy_global(state), const_i32(65_535)),
+    }];
+    if matches!(effect, RegionalBoundaryEffect::MayAliasExitPrefix) {
+        // This observation occurs before the baseline target commit and may
+        // therefore not be crossed by regional writeback deferral.
+        exit_statements.push(alias_read());
+    }
+    exit_statements.push(Statement::Assign {
+        place: Place::Global(state),
+        rvalue: Rvalue::Use(copy_local(final_value)),
+    });
+    if matches!(effect, RegionalBoundaryEffect::SafeExitSuffix) {
+        // The transformed commit remains before this suffix, matching the
+        // baseline visibility point even for a may-alias observation.
+        exit_statements.push(alias_read());
+    }
+    blocks.push(BasicBlock {
+        statements: exit_statements,
+        terminator: Terminator::Return(Some(copy_local(final_value))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    program.globals = vec![i32_global(state)];
+    program
+}
+
+fn exact_global_access_counts(function: &MirFunction, symbol: SymbolId) -> (usize, usize) {
+    let alias = AliasFacts::new(function);
+    let memory = MemorySsaLite::new(function, &alias);
+    assert!(
+        memory.is_complete(),
+        "test fixture exceeded MemorySSA bounds"
+    );
+    let target = MemoryKey::Global(symbol.raw());
+    memory
+        .accesses()
+        .iter()
+        .fold((0, 0), |(uses, defs), access| match &access.kind {
+            MemoryAccessKind::Use { key: Some(key), .. } if *key == target => (uses + 1, defs),
+            MemoryAccessKind::Def { key: Some(key), .. } if *key == target => (uses, defs + 1),
+            MemoryAccessKind::Use { .. } | MemoryAccessKind::Def { .. } => (uses, defs),
+        })
 }
 
 #[derive(Debug, Clone, Copy)]

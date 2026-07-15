@@ -5,7 +5,9 @@ use crate::error::CompileError;
 use crate::hir::symbol::SymbolId;
 use crate::hir::types::ScalarType;
 use crate::mir::analysis::alias::{AliasFacts, AliasResult, MemoryKey};
-use crate::mir::analysis::memory_ssa::{MemoryAccessKind, MemoryLocation, MemorySsaLite};
+use crate::mir::analysis::memory_ssa::{
+    MemoryAccessKind, MemoryLocation, MemoryPhiIncoming, MemorySsaLite, ReachingMemoryDef,
+};
 use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
 use crate::mir::core::cfg::{EdgeRef, replace_edge_slot, rewrite_targets, terminator_edges};
 use crate::mir::core::loop_shape::unique_goto_preheader;
@@ -84,6 +86,18 @@ enum BoundaryPlan {
     /// The first-iteration guard is specialized into a clean copy. Only an
     /// edge which is proven to reach a target write may enter the active loop.
     Guarded(GuardedEntryPlan),
+    /// A direct-global MemoryPhi is carried in one local from an existing
+    /// preheader read through a dedicated exit's final normalization.
+    MemoryPhiRegion(MemoryPhiRegionPlan),
+}
+
+#[derive(Debug, Clone)]
+struct MemoryPhiRegionPlan {
+    preheader: BasicBlockId,
+    seed_before_statement: usize,
+    exit: BasicBlockId,
+    commit_statement: usize,
+    guarded: GuardedEntryPlan,
 }
 
 #[derive(Debug, Clone)]
@@ -190,6 +204,16 @@ fn optimize_function(
             counters.add("activation_seed_edges", edges.len());
         }
     }
+    if let BoundaryPlan::MemoryPhiRegion(region) = &plan.boundary {
+        // PERF: Relative to the guarded 1R+1W lowering, the regional form
+        // reuses one already-paid preheader read and keeps the loop value live
+        // through the exit normalization. That removes two boundary loads and
+        // one intermediate writeback in the generated RV64GC path.
+        counters.inc("memory_phi_regions");
+        counters.add("coalesced_boundary_loads", 2);
+        counters.inc("coalesced_boundary_stores");
+        counters.add("peeled_guard_blocks", region.guarded.guard_blocks.len());
+    }
     counters.inc("promoted_globals");
     let changed_cfg = apply_plan(function, &plan)?;
 
@@ -277,10 +301,12 @@ fn plan_loop(
             function,
             cfg,
             doms,
+            alias,
             memory,
             natural_loop,
             &loop_blocks,
             &exits,
+            preheader,
             candidate,
             counters,
         )?;
@@ -302,10 +328,12 @@ fn plan_boundary(
     function: &MirFunction,
     cfg: &Cfg,
     doms: &DominatorTree,
+    alias: &AliasFacts,
     memory: &MemorySsaLite,
     natural_loop: &NaturalLoop,
     loop_blocks: &HashSet<BasicBlockId>,
     exits: &[BasicBlockId],
+    preheader: PreheaderPlan,
     candidate: Candidate,
     counters: &mut PassCounters,
 ) -> Option<BoundaryPlan> {
@@ -329,6 +357,13 @@ fn plan_boundary(
         }
     }
 
+    let Some(write_blocks) =
+        direct_target_write_blocks(function, loop_blocks, candidate.symbol, candidate.writes)
+    else {
+        counters.inc("rejected_non_direct_target_write");
+        return None;
+    };
+
     // A single seed block keeps the promoted local initialized on every path
     // that can subsequently access the target. Unknown or multi-frontier
     // shapes are rejected instead of introducing a runtime initialized flag.
@@ -345,12 +380,6 @@ fn plan_boundary(
         return None;
     };
 
-    let Some(write_blocks) =
-        direct_target_write_blocks(function, loop_blocks, candidate.symbol, candidate.writes)
-    else {
-        counters.inc("rejected_non_direct_target_write");
-        return None;
-    };
     let active_exit_edges = loop_exit_edges(function, loop_blocks)?;
 
     let seed_on_every_exit = active_exit_edges
@@ -400,7 +429,362 @@ fn plan_boundary(
         counters.inc("rejected_no_exit");
         return None;
     }
+
+    // PERF: Preserve the same cloned first-iteration guard that exposes the
+    // post-first modular recurrence to the late closed-form pass. The regional
+    // variant changes only where the scalar value is seeded and committed; it
+    // must not turn that O(1) summary back into a dynamic recurrence loop.
+    if single_recurrence {
+        if let Some(region) = plan_memory_phi_region(
+            function,
+            cfg,
+            alias,
+            memory,
+            natural_loop,
+            loop_blocks,
+            exits,
+            preheader,
+            candidate.symbol,
+            &target,
+            guarded.clone(),
+            counters,
+        ) {
+            return Some(BoundaryPlan::MemoryPhiRegion(region));
+        }
+        counters.inc("rejected_memory_phi_region");
+    }
     Some(BoundaryPlan::Guarded(guarded))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_memory_phi_region(
+    function: &MirFunction,
+    cfg: &Cfg,
+    alias: &AliasFacts,
+    memory: &MemorySsaLite,
+    natural_loop: &NaturalLoop,
+    loop_blocks: &HashSet<BasicBlockId>,
+    exits: &[BasicBlockId],
+    preheader: PreheaderPlan,
+    symbol: SymbolId,
+    target: &MemoryKey,
+    guarded: GuardedEntryPlan,
+    counters: &mut PassCounters,
+) -> Option<MemoryPhiRegionPlan> {
+    // The regional form seeds before the cloned guard and therefore consumes
+    // the edge-seeded recurrence plan instead of materializing its seed block.
+    // Keep this invariant explicit so a future guarded-plan extension cannot
+    // accidentally route an uninitialized promoted local into the loop.
+    if !matches!(&guarded.seed, GuardSeed::ActivationEdges(_)) {
+        counters.inc("region_rejected_non_edge_seed");
+        return None;
+    }
+    let PreheaderPlan::Existing(preheader) = preheader else {
+        counters.inc("region_rejected_synthetic_preheader");
+        return None;
+    };
+    let [exit] = exits else {
+        counters.inc("region_rejected_exit_count");
+        return None;
+    };
+    let exit_predecessors = cfg.predecessors(*exit);
+    if exit_predecessors.len() != 1 || exit_predecessors[0] != natural_loop.header {
+        counters.inc("region_rejected_exit_predecessor");
+        return None;
+    }
+
+    let Some(header_state) = memory.in_state(natural_loop.header) else {
+        counters.inc("region_rejected_missing_header_state");
+        return None;
+    };
+    let ReachingMemoryDef::Phi(phi_id) = header_state.key(target) else {
+        counters.inc("region_rejected_header_non_phi");
+        return None;
+    };
+    let Some(phi) = memory.phi(phi_id) else {
+        counters.inc("region_rejected_missing_phi");
+        return None;
+    };
+    if phi.block != natural_loop.header || phi.key.as_ref() != Some(target) {
+        counters.inc("region_rejected_phi_identity");
+        return None;
+    }
+
+    let mut preheader_definition = None;
+    let mut has_loop_incoming = false;
+    for (source, definition) in &phi.incomings {
+        if *definition == ReachingMemoryDef::Unknown {
+            counters.inc("region_rejected_unknown_phi_incoming");
+            return None;
+        }
+        match source {
+            MemoryPhiIncoming::Block(block) if *block == preheader => {
+                if preheader_definition.replace(*definition).is_some() {
+                    counters.inc("region_rejected_duplicate_preheader_incoming");
+                    return None;
+                }
+            }
+            MemoryPhiIncoming::Block(block) if loop_blocks.contains(block) => {
+                has_loop_incoming = true;
+            }
+            MemoryPhiIncoming::Entry | MemoryPhiIncoming::Block(_) => {
+                counters.inc("region_rejected_foreign_phi_incoming");
+                return None;
+            }
+        }
+    }
+    let Some(preheader_definition) = preheader_definition else {
+        counters.inc("region_rejected_missing_preheader_incoming");
+        return None;
+    };
+    if !has_loop_incoming || header_state.unknown() == ReachingMemoryDef::Unknown {
+        counters.inc("region_rejected_incomplete_phi");
+        return None;
+    }
+
+    let Some((seed_before_statement, seed_unknown)) = plan_memory_phi_preheader_seed(
+        function,
+        alias,
+        memory,
+        preheader,
+        symbol,
+        target,
+        preheader_definition,
+        counters,
+    ) else {
+        counters.inc("region_rejected_preheader_seed");
+        return None;
+    };
+    if !unknown_channel_is_transparent_loop_phi(
+        memory,
+        header_state.unknown(),
+        seed_unknown,
+        natural_loop.header,
+        preheader,
+        loop_blocks,
+    ) {
+        counters.inc("region_rejected_unknown_channel");
+        return None;
+    }
+    let Some(commit_statement) = plan_memory_phi_exit_commit(
+        function,
+        alias,
+        memory,
+        *exit,
+        symbol,
+        target,
+        ReachingMemoryDef::Phi(phi_id),
+        header_state.unknown(),
+    ) else {
+        counters.inc("region_rejected_exit_commit");
+        return None;
+    };
+
+    Some(MemoryPhiRegionPlan {
+        preheader,
+        seed_before_statement,
+        exit: *exit,
+        commit_statement,
+        guarded,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_memory_phi_preheader_seed(
+    function: &MirFunction,
+    alias: &AliasFacts,
+    memory: &MemorySsaLite,
+    preheader: BasicBlockId,
+    symbol: SymbolId,
+    target: &MemoryKey,
+    expected_definition: ReachingMemoryDef,
+    counters: &mut PassCounters,
+) -> Option<(usize, ReachingMemoryDef)> {
+    let Some(block) = function.blocks.get(preheader) else {
+        counters.inc("region_seed_missing_block");
+        return None;
+    };
+    let mut seed_statement = None;
+    let mut seed_unknown = None;
+    let mut target_uses = 0usize;
+
+    for access in memory.accesses() {
+        if memory_location_block(access.location) != preheader {
+            continue;
+        }
+        match &access.kind {
+            MemoryAccessKind::Use {
+                key: Some(key),
+                stamp,
+            } if key == target => {
+                let MemoryLocation::Statement { index, .. } = access.location else {
+                    counters.inc("region_seed_non_statement_use");
+                    return None;
+                };
+                if stamp.key != Some(expected_definition) {
+                    counters.inc("region_seed_exact_stamp_mismatch");
+                    return None;
+                }
+                target_uses += 1;
+                if seed_statement.replace(index).is_some() {
+                    counters.inc("region_seed_multiple_target_uses");
+                    return None;
+                }
+                seed_unknown = Some(stamp.unknown);
+            }
+            MemoryAccessKind::Use { key: Some(key), .. }
+            | MemoryAccessKind::Def { key: Some(key), .. }
+                if alias.keys_alias(target, key) == AliasResult::NoAlias => {}
+            MemoryAccessKind::Use { .. } | MemoryAccessKind::Def { .. } => {
+                counters.inc("region_seed_may_alias_access");
+                return None;
+            }
+        }
+    }
+
+    let Some(seed_statement) = seed_statement else {
+        counters.inc("region_seed_missing_target_use");
+        return None;
+    };
+    let Some(statement) = block.statements.get(seed_statement) else {
+        counters.inc("region_seed_invalid_statement");
+        return None;
+    };
+    if target_uses != 1 || direct_global_reads_in_statement(statement, symbol) != 1 {
+        counters.inc("region_seed_non_direct_target_use");
+        return None;
+    }
+    Some((seed_statement, seed_unknown?))
+}
+
+fn unknown_channel_is_transparent_loop_phi(
+    memory: &MemorySsaLite,
+    header_definition: ReachingMemoryDef,
+    preheader_definition: ReachingMemoryDef,
+    header: BasicBlockId,
+    preheader: BasicBlockId,
+    loop_blocks: &HashSet<BasicBlockId>,
+) -> bool {
+    if header_definition == preheader_definition {
+        return true;
+    }
+    let ReachingMemoryDef::Phi(phi_id) = header_definition else {
+        return false;
+    };
+    let Some(phi) = memory.phi(phi_id) else {
+        return false;
+    };
+    if phi.block != header || phi.key.is_some() {
+        return false;
+    }
+
+    let mut has_preheader = false;
+    let mut has_backedge = false;
+    for (source, definition) in &phi.incomings {
+        match source {
+            MemoryPhiIncoming::Block(block) if *block == preheader => {
+                has_preheader = true;
+                if *definition != preheader_definition {
+                    return false;
+                }
+            }
+            MemoryPhiIncoming::Block(block) if loop_blocks.contains(block) => {
+                has_backedge = true;
+                // No admitted loop statement clobbers the unknown channel, so
+                // a transparent backedge must carry the header Phi unchanged.
+                if *definition != header_definition {
+                    return false;
+                }
+            }
+            MemoryPhiIncoming::Entry | MemoryPhiIncoming::Block(_) => return false,
+        }
+    }
+    has_preheader && has_backedge
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_memory_phi_exit_commit(
+    function: &MirFunction,
+    alias: &AliasFacts,
+    memory: &MemorySsaLite,
+    exit: BasicBlockId,
+    symbol: SymbolId,
+    target: &MemoryKey,
+    expected_definition: ReachingMemoryDef,
+    expected_unknown: ReachingMemoryDef,
+) -> Option<usize> {
+    let block = function.blocks.get(exit)?;
+    let mut target_use_statement = None;
+    let mut target_write_statement = None;
+
+    for access in memory.accesses() {
+        if memory_location_block(access.location) != exit {
+            continue;
+        }
+        match &access.kind {
+            MemoryAccessKind::Use {
+                key: Some(key),
+                stamp,
+            } if key == target => {
+                let MemoryLocation::Statement { index, .. } = access.location else {
+                    return None;
+                };
+                if target_use_statement.replace(index).is_some()
+                    || stamp.key != Some(expected_definition)
+                    || stamp.unknown != expected_unknown
+                {
+                    return None;
+                }
+            }
+            MemoryAccessKind::Def { key: Some(key), .. } if key == target => {
+                let MemoryLocation::Statement { index, .. } = access.location else {
+                    return None;
+                };
+                if target_write_statement.replace(index).is_some() {
+                    return None;
+                }
+            }
+            MemoryAccessKind::Use { .. } | MemoryAccessKind::Def { .. } => {}
+        }
+    }
+
+    let target_use_statement = target_use_statement?;
+    let target_write_statement = target_write_statement?;
+    if target_use_statement > target_write_statement
+        || direct_global_reads_in_statement(block.statements.get(target_use_statement)?, symbol)
+            != 1
+        || !matches!(
+            block.statements.get(target_write_statement)?,
+            Statement::Assign {
+                place: Place::Global(current),
+                ..
+            } if *current == symbol
+        )
+    {
+        return None;
+    }
+
+    // Only the prefix whose target write is delayed needs an alias proof.
+    // The real global commit is reinserted immediately after that statement,
+    // so later calls or indirect accesses observe the baseline value.
+    for access in memory.accesses() {
+        let MemoryLocation::Statement { block, index } = access.location else {
+            continue;
+        };
+        if block != exit.raw() || index > target_write_statement {
+            continue;
+        }
+        let key = match &access.kind {
+            MemoryAccessKind::Use { key, .. } | MemoryAccessKind::Def { key, .. } => key,
+        };
+        match key {
+            Some(key) if key == target => {}
+            Some(key) if alias.keys_alias(target, key) == AliasResult::NoAlias => {}
+            Some(_) | None => return None,
+        }
+    }
+
+    Some(target_write_statement)
 }
 
 fn direct_target_write_blocks(
@@ -822,7 +1206,141 @@ fn apply_plan(function: &mut MirFunction, plan: &PromotionPlan) -> Result<bool, 
     match &plan.boundary {
         BoundaryPlan::Guaranteed => apply_guaranteed_plan(function, plan, local),
         BoundaryPlan::Guarded(guarded) => apply_guarded_plan(function, plan, guarded, local),
+        BoundaryPlan::MemoryPhiRegion(region) => {
+            apply_memory_phi_region(function, plan, region, local)
+        }
     }
+}
+
+fn apply_memory_phi_region(
+    function: &mut MirFunction,
+    plan: &PromotionPlan,
+    region: &MemoryPhiRegionPlan,
+    local: LocalId,
+) -> Result<bool, CompileError> {
+    let preheader = function.blocks.get_mut(region.preheader).ok_or_else(|| {
+        CompileError::new("internal error: invalid MemoryPhi promotion preheader")
+    })?;
+    if region.seed_before_statement >= preheader.statements.len() {
+        return Err(CompileError::new(
+            "internal error: MemoryPhi promotion seed moved after planning",
+        ));
+    }
+    preheader.statements.insert(
+        region.seed_before_statement,
+        Statement::Assign {
+            place: Place::Local(local),
+            rvalue: Rvalue::Use(copy_global(plan.candidate.symbol)),
+        },
+    );
+    for statement in preheader
+        .statements
+        .iter_mut()
+        .skip(region.seed_before_statement + 1)
+    {
+        rewrite_statement(statement, plan.candidate.symbol, local);
+    }
+
+    let clones = clone_guard_blocks(function, plan, &region.guarded, local)?;
+    redirect_guarded_preheader(function, plan, &clones)?;
+
+    for block_id in &plan.loop_blocks {
+        let block = function.blocks.get_mut(*block_id).ok_or_else(|| {
+            CompileError::new("internal error: invalid MemoryPhi promotion loop block")
+        })?;
+        for statement in &mut block.statements {
+            rewrite_statement(statement, plan.candidate.symbol, local);
+        }
+        rewrite_terminator(&mut block.terminator, plan.candidate.symbol, local);
+    }
+
+    let exit = function.blocks.get_mut(region.exit).ok_or_else(|| {
+        CompileError::new("internal error: invalid MemoryPhi promotion exit block")
+    })?;
+    if region.commit_statement >= exit.statements.len() {
+        return Err(CompileError::new(
+            "internal error: MemoryPhi promotion commit moved after planning",
+        ));
+    }
+    for statement in exit.statements.iter_mut().take(region.commit_statement + 1) {
+        rewrite_statement(statement, plan.candidate.symbol, local);
+    }
+    // The final direct target assignment now updates the promoted local. Put
+    // the observable commit at the same program point, before any unanalysed
+    // continuation suffix, instead of lengthening the deferral window.
+    exit.statements.insert(
+        region.commit_statement + 1,
+        Statement::Assign {
+            place: Place::Global(plan.candidate.symbol),
+            rvalue: Rvalue::Use(copy_local(local)),
+        },
+    );
+
+    // Only the guard copy changes the CFG. It retains the exact first update
+    // outside the steady loop so late modular-recurrence collapse can still
+    // replace every remaining backedge with its bounded closed form.
+    Ok(true)
+}
+
+fn clone_guard_blocks(
+    function: &mut MirFunction,
+    plan: &PromotionPlan,
+    guarded: &GuardedEntryPlan,
+    local: LocalId,
+) -> Result<HashMap<BasicBlockId, BasicBlockId>, CompileError> {
+    let mut clones = HashMap::new();
+    for block_id in &guarded.guard_blocks {
+        let mut block =
+            function.blocks.get(*block_id).cloned().ok_or_else(|| {
+                CompileError::new("internal error: invalid guarded promotion block")
+            })?;
+        for statement in &mut block.statements {
+            rewrite_statement(statement, plan.candidate.symbol, local);
+        }
+        rewrite_terminator(&mut block.terminator, plan.candidate.symbol, local);
+        let clone = function.blocks.push(block);
+        clones.insert(*block_id, clone);
+    }
+
+    for block_id in &guarded.guard_blocks {
+        let clone = clones
+            .get(block_id)
+            .copied()
+            .ok_or_else(|| CompileError::new("internal error: missing guarded promotion clone"))?;
+        let block = function
+            .blocks
+            .get_mut(clone)
+            .ok_or_else(|| CompileError::new("internal error: invalid guarded promotion clone"))?;
+        rewrite_targets(&mut block.terminator, |target| {
+            Ok(clones.get(&target).copied().unwrap_or(target))
+        })?;
+    }
+    Ok(clones)
+}
+
+fn redirect_guarded_preheader(
+    function: &mut MirFunction,
+    plan: &PromotionPlan,
+    clones: &HashMap<BasicBlockId, BasicBlockId>,
+) -> Result<(), CompileError> {
+    let cloned_header = clones.get(&plan.header).copied().ok_or_else(|| {
+        CompileError::new("internal error: missing guarded promotion header clone")
+    })?;
+    match plan.preheader {
+        PreheaderPlan::Existing(preheader) => {
+            let block = function.blocks.get_mut(preheader).ok_or_else(|| {
+                CompileError::new("internal error: invalid guarded promotion preheader")
+            })?;
+            if !matches!(block.terminator, Terminator::Goto(target) if target == plan.header) {
+                return Err(CompileError::new(
+                    "internal error: guarded promotion preheader changed after planning",
+                ));
+            }
+            block.terminator = Terminator::Goto(cloned_header);
+        }
+        PreheaderPlan::CreateForEntry => function.entry = cloned_header,
+    }
+    Ok(())
 }
 
 fn apply_guaranteed_plan(
@@ -889,33 +1407,7 @@ fn apply_guarded_plan(
     guarded: &GuardedEntryPlan,
     local: LocalId,
 ) -> Result<bool, CompileError> {
-    let mut clones = HashMap::new();
-    for block_id in &guarded.guard_blocks {
-        let mut block =
-            function.blocks.get(*block_id).cloned().ok_or_else(|| {
-                CompileError::new("internal error: invalid guarded promotion block")
-            })?;
-        for statement in &mut block.statements {
-            rewrite_statement(statement, plan.candidate.symbol, local);
-        }
-        rewrite_terminator(&mut block.terminator, plan.candidate.symbol, local);
-        let clone = function.blocks.push(block);
-        clones.insert(*block_id, clone);
-    }
-
-    for block_id in &guarded.guard_blocks {
-        let clone = clones
-            .get(block_id)
-            .copied()
-            .ok_or_else(|| CompileError::new("internal error: missing guarded promotion clone"))?;
-        let block = function
-            .blocks
-            .get_mut(clone)
-            .ok_or_else(|| CompileError::new("internal error: invalid guarded promotion clone"))?;
-        rewrite_targets(&mut block.terminator, |target| {
-            Ok(clones.get(&target).copied().unwrap_or(target))
-        })?;
-    }
+    let clones = clone_guard_blocks(function, plan, guarded, local)?;
 
     match &guarded.seed {
         GuardSeed::ActivationClone => {
@@ -965,25 +1457,7 @@ fn apply_guarded_plan(
         }
     }
 
-    let cloned_header = clones.get(&plan.header).copied().ok_or_else(|| {
-        CompileError::new("internal error: missing guarded promotion header clone")
-    })?;
-    match plan.preheader {
-        PreheaderPlan::Existing(preheader) => {
-            let block = function.blocks.get_mut(preheader).ok_or_else(|| {
-                CompileError::new("internal error: invalid guarded promotion preheader")
-            })?;
-            if !matches!(block.terminator, Terminator::Goto(target) if target == plan.header) {
-                return Err(CompileError::new(
-                    "internal error: guarded promotion preheader changed after planning",
-                ));
-            }
-            block.terminator = Terminator::Goto(cloned_header);
-        }
-        PreheaderPlan::CreateForEntry => {
-            function.entry = cloned_header;
-        }
-    }
+    redirect_guarded_preheader(function, plan, &clones)?;
 
     for block_id in &plan.loop_blocks {
         let block = function.blocks.get_mut(*block_id).ok_or_else(|| {
@@ -1038,6 +1512,65 @@ fn push_promoted_local(function: &mut MirFunction, candidate: Candidate) -> Loca
         object: None,
         kind: LocalKind::Temp,
     })
+}
+
+fn direct_global_reads_in_statement(statement: &Statement, symbol: SymbolId) -> usize {
+    match statement {
+        Statement::Assign { place, rvalue } => {
+            direct_global_reads_in_place_address(place, symbol)
+                + direct_global_reads_in_rvalue(rvalue, symbol)
+        }
+        Statement::Store { address, value, .. } => {
+            direct_global_reads_in_operand(address, symbol)
+                + direct_global_reads_in_operand(value, symbol)
+        }
+        Statement::ZeroInit { place, .. } => direct_global_reads_in_place_address(place, symbol),
+    }
+}
+
+fn direct_global_reads_in_rvalue(rvalue: &Rvalue, symbol: SymbolId) -> usize {
+    match rvalue {
+        Rvalue::Use(operand) => direct_global_reads_in_operand(operand, symbol),
+        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
+            direct_global_reads_in_operand(arg, symbol)
+        }
+        Rvalue::Binary { lhs, rhs, .. } => {
+            direct_global_reads_in_operand(lhs, symbol)
+                + direct_global_reads_in_operand(rhs, symbol)
+        }
+        Rvalue::AddressOf(place) => direct_global_reads_in_place_address(place, symbol),
+        Rvalue::Load(place) => direct_global_reads_in_place_value(place, symbol),
+    }
+}
+
+fn direct_global_reads_in_operand(operand: &Operand, symbol: SymbolId) -> usize {
+    match operand {
+        Operand::Const(_) => 0,
+        Operand::Copy(place) | Operand::Move(place) => {
+            direct_global_reads_in_place_value(place, symbol)
+        }
+    }
+}
+
+fn direct_global_reads_in_place_value(place: &Place, symbol: SymbolId) -> usize {
+    match place {
+        Place::Global(current) => usize::from(*current == symbol),
+        Place::Index { base, index, .. } => {
+            direct_global_reads_in_place_address(base, symbol)
+                + direct_global_reads_in_operand(index, symbol)
+        }
+        Place::Local(_) | Place::Deref(_) => 0,
+    }
+}
+
+fn direct_global_reads_in_place_address(place: &Place, symbol: SymbolId) -> usize {
+    match place {
+        Place::Index { base, index, .. } => {
+            direct_global_reads_in_place_address(base, symbol)
+                + direct_global_reads_in_operand(index, symbol)
+        }
+        Place::Local(_) | Place::Global(_) | Place::Deref(_) => 0,
+    }
 }
 
 fn rewrite_statement(statement: &mut Statement, symbol: SymbolId, local: LocalId) {
