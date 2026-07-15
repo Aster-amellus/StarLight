@@ -202,7 +202,7 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
         }
         if std::env::var_os("STARLIGHT_MACHINE_GREEDY_STATS").is_some() {
             eprintln!(
-                "machine-greedy\t{}\tallocated={}\tspilled={}\trewrites={}\treloads={}\tstores={}\tremats={}\tsplits={}\tcall_split_candidates={}\tcall_split_plans={}\tcall_split_rollbacks={}\tcall_split_reject_not_crossing={}\tcall_split_reject_multi_def={}\tcall_split_reject_call_count={}\tcall_split_reject_def_order={}\tcall_split_reject_cfg={}\tcall_split_reject_use={}\tcall_split_reject_no_post_use={}\tcoalesced={}",
+                "machine-greedy\t{}\tallocated={}\tspilled={}\trewrites={}\treloads={}\tstores={}\tremats={}\tsplits={}\tcall_split_candidates={}\tcall_split_plans={}\tcall_split_rollbacks={}\tcall_split_reject_not_crossing={}\tcall_split_reject_multi_def={}\tcall_split_reject_call_count={}\tcall_split_reject_def_order={}\tcall_split_reject_cfg={}\tcall_split_reject_use={}\tcall_split_reject_no_post_use={}\tcoalesced={}\tcallee_saved_removed={}\tcallee_saved_recolored={}\tcallee_saved_search_nodes={}",
                 function_name,
                 allocation.stats.allocated,
                 allocation.stats.spilled,
@@ -222,6 +222,9 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
                 allocation.stats.call_split_rejected_use_shape,
                 allocation.stats.call_split_rejected_no_post_call_use,
                 allocation.stats.coalesced_copies,
+                allocation.stats.callee_saved_regs_removed,
+                allocation.stats.callee_saved_vregs_recolored,
+                allocation.stats.callee_saved_color_search_nodes,
             );
         }
         if !allocation.spilled.is_empty() {

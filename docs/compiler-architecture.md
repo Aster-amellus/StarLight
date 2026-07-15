@@ -610,6 +610,14 @@ caller-saved 压力缓解，不是通用 live-range splitting。`STARLIGHT_MACHI
 会同时打印 call-split candidate、plan、rollback 和拒绝原因计数，用于后续在
 RISC-V1/2 上区分“没有 spill candidate”、“有 crossing call 但 CFG 形态不安全”
 和“split 后仍然有压力”的情况；这些 counter 不参与分配合法性或成本决策。
+在没有 spill 的小型 allocation 上，GreedyRA 还会做一次有界的 callee-save
+着色压缩。它只使用当前已经打开的 `s`/`fs` 寄存器集合，逐个尝试删除一个颜色，
+并用最多 8192 个搜索节点的 DSATUR 回溯协调重着色；候选必须严格减少 save-set、
+保持每一条原本已满足的 copy-affinity，并通过全量 allocation matrix 复验才会提交。
+存在固定 callee-saved use/def、超过 64 个候选 vreg、超过 1024 个 live-range segment
+或任一 spill 时均跳过。该步骤针对 first-fit 碎片化：少一个颜色可直接删除一对
+prologue/epilogue store/load，并可能让对齐后的 frame 缩小 16 字节；其删除颜色数、
+重着色 vreg 数和搜索节点数一并输出到 `STARLIGHT_MACHINE_GREEDY_STATS`。
 数组、全局对象和被取地址的 local 仍保留显式内存身份。
 
 `src/codegen/riscv/` 的边界：

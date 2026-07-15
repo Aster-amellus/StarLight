@@ -1,13 +1,13 @@
 use starlight_compiler::codegen::riscv::machine::{
-    GreedyMachineAllocator, GreedyMachineAllocatorConfig, MachineBlockId, MachineFramePlan,
-    MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg, MachineVRegId,
-    PseudoOpcode, RegClass, Rv64GcTarget, RvOpcode, apply_machine_register_assignments,
-    emit_machine_function, fold_physical_producer_copies, forward_redundant_spill_reloads,
-    hoist_machine_loop_constants, lower_lir_function_to_machine, plan_machine_frame,
-    rewrite_machine_spills, rotate_machine_loop_branches, schedule_machine_function,
-    schedule_machine_function_post_ra, schedule_machine_function_pre_ra,
-    split_machine_frame_guard_live_ranges,
-    target::{A0, A1, A2, A3, A4, A5, S0, S1, T0, T1, ZERO},
+    GreedyMachineAllocator, GreedyMachineAllocatorConfig, MachineAllocationMatrix, MachineBlockId,
+    MachineFramePlan, MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg,
+    MachineVRegId, PseudoOpcode, RegClass, Rv64GcTarget, RvOpcode, analyze_machine_liveness,
+    apply_machine_register_assignments, emit_machine_function, fold_physical_producer_copies,
+    forward_redundant_spill_reloads, hoist_machine_loop_constants, is_callee_saved,
+    lower_lir_function_to_machine, plan_machine_frame, rewrite_machine_spills,
+    rotate_machine_loop_branches, schedule_machine_function, schedule_machine_function_post_ra,
+    schedule_machine_function_pre_ra, split_machine_frame_guard_live_ranges,
+    target::{A0, A1, A2, A3, A4, A5, S0, S1, S2, S3, S4, T0, T1, ZERO},
     verify_machine_function,
 };
 use starlight_compiler::hir::symbol::SymbolId;
@@ -1967,6 +1967,150 @@ fn greedy_allocator_prefers_compact_caller_saved_registers() {
     .allocate_in_place(&mut function);
     assert_eq!(allocation.assignments.get(&value.raw()), Some(&A0));
     assert_eq!(allocation.stats.spilled, 0);
+}
+
+fn callee_saved_compaction_graph(pin_s1: bool) -> (MachineFunction, Vec<MachineVRegId>) {
+    // This graph has a K4 clique, so four colors are necessary. The normal
+    // greedy order nevertheless opens s5; reaching four colors requires a
+    // coordinated recoloring rather than moving a single interval.
+    const EDGES: [(usize, usize); 14] = [
+        (0, 1),
+        (0, 2),
+        (0, 3),
+        (0, 4),
+        (0, 5),
+        (1, 2),
+        (1, 3),
+        (1, 4),
+        (1, 5),
+        (2, 5),
+        (2, 6),
+        (3, 4),
+        (3, 6),
+        (4, 5),
+    ];
+
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    let vertices = (0..7)
+        .map(|index| function.add_vreg(RegClass::Int, None, Some(format!("v{index}"))))
+        .collect::<Vec<_>>();
+    for (lhs, rhs) in EDGES {
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::ParallelCopy),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(vertices[lhs])),
+                    MachineOperand::reg(MachineReg::phys(A0)),
+                    MachineOperand::reg(MachineReg::virt(vertices[rhs])),
+                    MachineOperand::reg(MachineReg::phys(A1)),
+                ],
+            ),
+        );
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::Call),
+                vec![MachineOperand::Symbol(SymbolId::from_raw(1))],
+            ),
+        );
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Addw),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(A0)),
+                    MachineOperand::reg(MachineReg::virt(vertices[lhs])),
+                    MachineOperand::reg(MachineReg::virt(vertices[rhs])),
+                ],
+            ),
+        );
+    }
+    if pin_s1 {
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(S1)),
+                    MachineOperand::imm(0),
+                ],
+            ),
+        );
+    }
+    function.append_inst(
+        entry,
+        MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), Vec::new()),
+    );
+    (function, vertices)
+}
+
+#[test]
+fn greedy_allocator_compacts_callee_saved_interference_graph() {
+    let (mut function, vertices) = callee_saved_compaction_graph(false);
+    let liveness = analyze_machine_liveness(&function);
+    let explicit_four_coloring = [S1, S2, S3, S4, S3, S4, S1];
+    let mut matrix = MachineAllocationMatrix::new(Rv64GcTarget::default(), &liveness);
+    for (vreg, reg) in vertices.iter().zip(explicit_four_coloring) {
+        if let Err(err) = matrix.assign(*vreg, reg) {
+            panic!("explicit four-color upper bound is illegal: {err:?}");
+        }
+    }
+
+    let allocation = GreedyMachineAllocator::new(
+        Rv64GcTarget::default(),
+        GreedyMachineAllocatorConfig::default(),
+    )
+    .allocate_in_place(&mut function);
+    let mut used = vertices
+        .iter()
+        .filter_map(|vreg| allocation.assignments.get(&vreg.raw()).copied())
+        .filter(|reg| is_callee_saved(*reg))
+        .map(|reg| reg.name())
+        .collect::<Vec<_>>();
+    used.sort_unstable();
+    used.dedup();
+
+    assert_eq!(allocation.stats.spilled, 0);
+    assert_eq!(used.len(), 4, "unexpected save-set: {used:?}");
+    assert_eq!(allocation.stats.callee_saved_regs_removed, 1);
+    assert!(allocation.stats.callee_saved_vregs_recolored >= 2);
+    assert!(allocation.stats.callee_saved_color_search_nodes > 0);
+    assert!(allocation.stats.callee_saved_color_search_nodes <= 8_192);
+
+    // Rebuild the matrix from scratch so the test does not trust the coloring
+    // search's own adjacency graph as its legality oracle.
+    let final_liveness = analyze_machine_liveness(&function);
+    let mut final_matrix = MachineAllocationMatrix::new(Rv64GcTarget::default(), &final_liveness);
+    for (raw, reg) in &allocation.assignments {
+        if let Err(err) = final_matrix.assign(MachineVRegId::from_raw(*raw), *reg) {
+            panic!("compacted assignment failed independent validation: {err:?}");
+        }
+    }
+}
+
+#[test]
+fn greedy_allocator_skips_compaction_with_fixed_callee_saved_register() {
+    let (mut function, vertices) = callee_saved_compaction_graph(true);
+    let allocation = GreedyMachineAllocator::new(
+        Rv64GcTarget::default(),
+        GreedyMachineAllocatorConfig::default(),
+    )
+    .allocate_in_place(&mut function);
+    let mut used = vertices
+        .iter()
+        .filter_map(|vreg| allocation.assignments.get(&vreg.raw()).copied())
+        .filter(|reg| is_callee_saved(*reg))
+        .map(|reg| reg.name())
+        .collect::<Vec<_>>();
+    used.sort_unstable();
+    used.dedup();
+
+    assert_eq!(allocation.stats.spilled, 0);
+    assert_eq!(used.len(), 5, "fixed-register gate unexpectedly recolored");
+    assert_eq!(allocation.stats.callee_saved_regs_removed, 0);
+    assert_eq!(allocation.stats.callee_saved_vregs_recolored, 0);
 }
 
 #[test]

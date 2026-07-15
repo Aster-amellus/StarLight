@@ -18,6 +18,9 @@ pub struct GreedyMachineAllocatorConfig {
 
 const MAX_CALL_SPLIT_VREGS: usize = 4096;
 const MAX_DIRECT_ALLOC_SEGMENTS: usize = 512;
+const MAX_CALLEE_SAVED_COMPACTION_VREGS: usize = 64;
+const MAX_CALLEE_SAVED_COMPACTION_SEGMENTS: usize = 1024;
+const MAX_CALLEE_SAVED_COLOR_SEARCH_NODES: usize = 8_192;
 
 impl Default for GreedyMachineAllocatorConfig {
     fn default() -> Self {
@@ -58,6 +61,9 @@ pub struct GreedyMachineAllocationStats {
     pub call_split_rejected_no_post_call_use: usize,
     pub live_range_splits: usize,
     pub coalesced_copies: usize,
+    pub callee_saved_regs_removed: usize,
+    pub callee_saved_vregs_recolored: usize,
+    pub callee_saved_color_search_nodes: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -399,7 +405,7 @@ impl<M: MachineSpillCostModel> GreedyMachineAllocator<M> {
             trace_greedy_stage(function, "allocate-loop-finish", stage_start);
         }
 
-        let assignments = liveness
+        let mut assignments = liveness
             .intervals
             .keys()
             .filter_map(|raw| {
@@ -414,6 +420,17 @@ impl<M: MachineSpillCostModel> GreedyMachineAllocator<M> {
 
         stats.allocated = assignments.len();
         stats.spilled = spilled.len();
+        if spilled.is_empty() {
+            let compaction = compact_callee_saved_assignments(
+                self.target,
+                &liveness,
+                &copy_affinity,
+                &mut assignments,
+            );
+            stats.callee_saved_regs_removed = compaction.regs_removed;
+            stats.callee_saved_vregs_recolored = compaction.vregs_recolored;
+            stats.callee_saved_color_search_nodes = compaction.search_nodes;
+        }
 
         GreedyMachineAllocation {
             assignments,
@@ -746,6 +763,33 @@ impl MachineCopyAffinity {
                     .is_some_and(|other| machine_intervals_overlap(current, other))
         })
     }
+
+    fn preserves_satisfied_edges(
+        &self,
+        original: &BTreeMap<u32, PhysReg>,
+        candidate: &BTreeMap<u32, PhysReg>,
+    ) -> bool {
+        self.edges.iter().all(|(raw, edges)| {
+            edges.iter().all(|edge| {
+                !copy_edge_is_satisfied(*raw, edge, original)
+                    || copy_edge_is_satisfied(*raw, edge, candidate)
+            })
+        })
+    }
+}
+
+fn copy_edge_is_satisfied(
+    raw: u32,
+    edge: &CopyAffinityEdge,
+    assignments: &BTreeMap<u32, PhysReg>,
+) -> bool {
+    let Some(reg) = assignments.get(&raw).copied() else {
+        return false;
+    };
+    match edge.target {
+        CopyAffinityTarget::VReg(other) => assignments.get(&other.raw()).copied() == Some(reg),
+        CopyAffinityTarget::Phys(phys) => phys == reg,
+    }
 }
 
 fn machine_intervals_overlap(lhs: &MachineLiveInterval, rhs: &MachineLiveInterval) -> bool {
@@ -754,6 +798,368 @@ fn machine_intervals_overlap(lhs: &MachineLiveInterval, rhs: &MachineLiveInterva
             lhs_segment.start <= rhs_segment.end && rhs_segment.start <= lhs_segment.end
         })
     })
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CalleeSavedCompactionStats {
+    regs_removed: usize,
+    vregs_recolored: usize,
+    search_nodes: usize,
+}
+
+/// Recolors a successful allocation to shrink the function's callee-save set.
+///
+/// PERF: Greedy first-fit can open a fifth `s` register even when four colors
+/// suffice (P10 fft0). A bounded DSATUR search pays compile time only for small,
+/// spill-free save sets; removing one color deletes a prologue store, an
+/// epilogue load, and can drop the aligned frame size by 16 bytes.
+fn compact_callee_saved_assignments(
+    target: Rv64GcTarget,
+    liveness: &super::MachineLiveIntervals,
+    copy_affinity: &MachineCopyAffinity,
+    assignments: &mut BTreeMap<u32, PhysReg>,
+) -> CalleeSavedCompactionStats {
+    let mut stats = CalleeSavedCompactionStats::default();
+    for class in [RegClass::Int, RegClass::Float] {
+        if has_fixed_callee_saved_register(liveness, class) {
+            continue;
+        }
+        let vertices = assignments
+            .iter()
+            .filter_map(|(raw, reg)| {
+                (reg.class() == class && super::is_callee_saved(*reg))
+                    .then_some(MachineVRegId::from_raw(*raw))
+            })
+            .collect::<Vec<_>>();
+        if vertices.len() < 2 || vertices.len() > MAX_CALLEE_SAVED_COMPACTION_VREGS {
+            continue;
+        }
+        let segment_count = vertices.iter().fold(0usize, |total, vreg| {
+            total.saturating_add(
+                liveness
+                    .intervals
+                    .get(&vreg.raw())
+                    .map_or(0, |interval| interval.segments.len()),
+            )
+        });
+        if segment_count > MAX_CALLEE_SAVED_COMPACTION_SEGMENTS {
+            continue;
+        }
+        let original_regs = vertices
+            .iter()
+            .filter_map(|vreg| {
+                assignments
+                    .get(&vreg.raw())
+                    .copied()
+                    .map(|reg| (vreg.raw(), reg))
+            })
+            .collect::<BTreeMap<_, _>>();
+
+        let mut search_nodes = 0usize;
+        loop {
+            let current_palette =
+                assigned_callee_saved_palette(target, class, assignments, &vertices);
+            let old_reg_count = current_palette.len();
+            if old_reg_count < 2 || search_nodes >= MAX_CALLEE_SAVED_COLOR_SEARCH_NODES {
+                break;
+            }
+
+            let mut accepted = None;
+            // Prefer deleting the highest-numbered save register, but try
+            // every member of the current save-set. No new callee-saved color
+            // is introduced merely to make the recoloring easier.
+            for removed in (0..current_palette.len()).rev() {
+                let palette = current_palette
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, reg)| (index != removed).then_some(*reg))
+                    .collect::<Vec<_>>();
+                let Some(problem) = CalleeSavedColoringProblem::new(
+                    target,
+                    liveness,
+                    assignments,
+                    vertices.clone(),
+                    palette,
+                ) else {
+                    continue;
+                };
+                let Some(colors) =
+                    problem.find_coloring(&mut search_nodes, MAX_CALLEE_SAVED_COLOR_SEARCH_NODES)
+                else {
+                    if search_nodes >= MAX_CALLEE_SAVED_COLOR_SEARCH_NODES {
+                        break;
+                    }
+                    continue;
+                };
+
+                let mut candidate = assignments.clone();
+                for (vertex, color) in problem.vertices.iter().zip(colors) {
+                    candidate.insert(vertex.raw(), problem.palette[color]);
+                }
+                if distinct_assigned_reg_count(&candidate, &problem.vertices) >= old_reg_count
+                    || !copy_affinity.preserves_satisfied_edges(assignments, &candidate)
+                    || !assignments_are_legal(target, liveness, &candidate)
+                {
+                    continue;
+                }
+                accepted = Some(candidate);
+                break;
+            }
+
+            let Some(candidate) = accepted else {
+                break;
+            };
+            let new_reg_count = distinct_assigned_reg_count(&candidate, &vertices);
+            stats.regs_removed = stats
+                .regs_removed
+                .saturating_add(old_reg_count - new_reg_count);
+            *assignments = candidate;
+        }
+        stats.search_nodes = stats.search_nodes.saturating_add(search_nodes);
+        stats.vregs_recolored = stats.vregs_recolored.saturating_add(
+            original_regs
+                .iter()
+                .filter(|(raw, reg)| assignments.get(raw).copied() != Some(**reg))
+                .count(),
+        );
+    }
+    stats
+}
+
+fn assigned_callee_saved_palette(
+    target: Rv64GcTarget,
+    class: RegClass,
+    assignments: &BTreeMap<u32, PhysReg>,
+    vertices: &[MachineVRegId],
+) -> Vec<PhysReg> {
+    target
+        .allocatable_regs(class)
+        .iter()
+        .copied()
+        .filter(|reg| {
+            super::is_callee_saved(*reg)
+                && vertices
+                    .iter()
+                    .any(|vreg| assignments.get(&vreg.raw()) == Some(reg))
+        })
+        .collect()
+}
+
+fn has_fixed_callee_saved_register(
+    liveness: &super::MachineLiveIntervals,
+    class: RegClass,
+) -> bool {
+    liveness
+        .fixed_uses
+        .values()
+        .chain(liveness.fixed_defs.values())
+        .flatten()
+        .any(|reg| reg.class() == class && super::is_callee_saved(*reg))
+}
+
+fn distinct_assigned_reg_count(
+    assignments: &BTreeMap<u32, PhysReg>,
+    vertices: &[MachineVRegId],
+) -> usize {
+    vertices
+        .iter()
+        .filter_map(|vreg| assignments.get(&vreg.raw()).map(|reg| reg.name()))
+        .collect::<BTreeSet<_>>()
+        .len()
+}
+
+fn assignments_are_legal(
+    target: Rv64GcTarget,
+    liveness: &super::MachineLiveIntervals,
+    assignments: &BTreeMap<u32, PhysReg>,
+) -> bool {
+    let mut matrix = MachineAllocationMatrix::new(target, liveness);
+    assignments
+        .iter()
+        .all(|(raw, reg)| matrix.assign(MachineVRegId::from_raw(*raw), *reg).is_ok())
+}
+
+struct CalleeSavedColoringProblem {
+    vertices: Vec<MachineVRegId>,
+    palette: Vec<PhysReg>,
+    adjacency: Vec<Vec<usize>>,
+    allowed: Vec<Vec<bool>>,
+    preferred: Vec<Option<usize>>,
+}
+
+impl CalleeSavedColoringProblem {
+    fn new(
+        target: Rv64GcTarget,
+        liveness: &super::MachineLiveIntervals,
+        assignments: &BTreeMap<u32, PhysReg>,
+        vertices: Vec<MachineVRegId>,
+        palette: Vec<PhysReg>,
+    ) -> Option<Self> {
+        let intervals = vertices
+            .iter()
+            .map(|vreg| liveness.intervals.get(&vreg.raw()))
+            .collect::<Option<Vec<_>>>()?;
+        let mut adjacency = vec![Vec::new(); vertices.len()];
+        for lhs in 0..vertices.len() {
+            for rhs in (lhs + 1)..vertices.len() {
+                if machine_intervals_overlap(intervals[lhs], intervals[rhs]) {
+                    adjacency[lhs].push(rhs);
+                    adjacency[rhs].push(lhs);
+                }
+            }
+        }
+
+        let empty_matrix = MachineAllocationMatrix::new(target, liveness);
+        let allowed = intervals
+            .iter()
+            .map(|interval| {
+                palette
+                    .iter()
+                    .map(|reg| empty_matrix.can_assign(interval, *reg))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let preferred = vertices
+            .iter()
+            .map(|vreg| {
+                assignments
+                    .get(&vreg.raw())
+                    .and_then(|reg| palette.iter().position(|candidate| candidate == reg))
+            })
+            .collect();
+        Some(Self {
+            vertices,
+            palette,
+            adjacency,
+            allowed,
+            preferred,
+        })
+    }
+
+    fn find_coloring(&self, search_nodes: &mut usize, node_budget: usize) -> Option<Vec<usize>> {
+        let color_count = self.palette.len();
+        if color_count < greedy_clique_lower_bound(&self.adjacency) {
+            return None;
+        }
+        let mut colors = vec![None; self.vertices.len()];
+        match search_dsat_coloring(
+            &self.adjacency,
+            &self.allowed,
+            &self.preferred,
+            color_count,
+            &mut colors,
+            search_nodes,
+            node_budget,
+        ) {
+            ColoringSearch::Found => colors.into_iter().collect::<Option<Vec<_>>>(),
+            ColoringSearch::NoSolution | ColoringSearch::BudgetExceeded => None,
+        }
+    }
+}
+
+fn greedy_clique_lower_bound(adjacency: &[Vec<usize>]) -> usize {
+    let mut order = (0..adjacency.len()).collect::<Vec<_>>();
+    order.sort_by_key(|vertex| std::cmp::Reverse(adjacency[*vertex].len()));
+    let mut clique = Vec::new();
+    for vertex in order {
+        if clique
+            .iter()
+            .all(|member| adjacency[vertex].contains(member))
+        {
+            clique.push(vertex);
+        }
+    }
+    clique.len().max(1)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColoringSearch {
+    Found,
+    NoSolution,
+    BudgetExceeded,
+}
+
+fn search_dsat_coloring(
+    adjacency: &[Vec<usize>],
+    allowed: &[Vec<bool>],
+    preferred: &[Option<usize>],
+    color_count: usize,
+    colors: &mut [Option<usize>],
+    search_nodes: &mut usize,
+    node_budget: usize,
+) -> ColoringSearch {
+    if colors.iter().all(Option::is_some) {
+        return ColoringSearch::Found;
+    }
+    if *search_nodes >= node_budget {
+        return ColoringSearch::BudgetExceeded;
+    }
+    *search_nodes += 1;
+
+    let Some(vertex) = select_dsat_vertex(adjacency, colors, color_count) else {
+        return ColoringSearch::NoSolution;
+    };
+    let mut candidates = Vec::with_capacity(color_count);
+    if let Some(preferred) = preferred[vertex].filter(|color| *color < color_count) {
+        candidates.push(preferred);
+    }
+    for color in 0..color_count {
+        if !candidates.contains(&color) {
+            candidates.push(color);
+        }
+    }
+
+    for color in candidates {
+        if !allowed[vertex].get(color).copied().unwrap_or(false)
+            || adjacency[vertex]
+                .iter()
+                .any(|neighbor| colors[*neighbor] == Some(color))
+        {
+            continue;
+        }
+        colors[vertex] = Some(color);
+        match search_dsat_coloring(
+            adjacency,
+            allowed,
+            preferred,
+            color_count,
+            colors,
+            search_nodes,
+            node_budget,
+        ) {
+            ColoringSearch::Found => return ColoringSearch::Found,
+            ColoringSearch::NoSolution => colors[vertex] = None,
+            ColoringSearch::BudgetExceeded => {
+                colors[vertex] = None;
+                return ColoringSearch::BudgetExceeded;
+            }
+        }
+    }
+    ColoringSearch::NoSolution
+}
+
+fn select_dsat_vertex(
+    adjacency: &[Vec<usize>],
+    colors: &[Option<usize>],
+    color_count: usize,
+) -> Option<usize> {
+    (0..colors.len())
+        .filter(|vertex| colors[*vertex].is_none())
+        .max_by_key(|vertex| {
+            let mut neighbor_colors = vec![false; color_count];
+            for neighbor in &adjacency[*vertex] {
+                if let Some(color) = colors[*neighbor] {
+                    if let Some(seen) = neighbor_colors.get_mut(color) {
+                        *seen = true;
+                    }
+                }
+            }
+            (
+                neighbor_colors.into_iter().filter(|seen| *seen).count(),
+                adjacency[*vertex].len(),
+                std::cmp::Reverse(*vertex),
+            )
+        })
 }
 
 fn operand_reg(operand: &MachineOperand) -> Option<MachineReg> {
@@ -1061,4 +1467,29 @@ fn interval_length(interval: &MachineLiveInterval) -> u32 {
             .saturating_add(1);
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codegen::riscv::machine::target::{S1, S2};
+
+    #[test]
+    fn callee_saved_compaction_preserves_each_satisfied_copy_edge() {
+        let lhs = MachineVRegId::from_raw(0);
+        let rhs = MachineVRegId::from_raw(1);
+        let mut affinity = MachineCopyAffinity::default();
+        affinity.add_edge(lhs, CopyAffinityTarget::VReg(rhs));
+        affinity.add_edge(rhs, CopyAffinityTarget::VReg(lhs));
+        affinity.add_edge(lhs, CopyAffinityTarget::Phys(S1));
+
+        let original = BTreeMap::from([(lhs.raw(), S1), (rhs.raw(), S1)]);
+        assert!(affinity.preserves_satisfied_edges(&original, &original));
+
+        let broken_virtual_edge = BTreeMap::from([(lhs.raw(), S1), (rhs.raw(), S2)]);
+        assert!(!affinity.preserves_satisfied_edges(&original, &broken_virtual_edge));
+
+        let broken_physical_edge = BTreeMap::from([(lhs.raw(), S2), (rhs.raw(), S2)]);
+        assert!(!affinity.preserves_satisfied_edges(&original, &broken_physical_edge));
+    }
 }
