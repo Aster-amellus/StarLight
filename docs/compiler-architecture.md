@@ -851,6 +851,17 @@ RISC-V backend: target-specific peephole and ABI lowering
   local 被重定义、遇到不同值 may-alias 写、unknown store 或 call，就保守放弃。
   这覆盖 RISC-V1 `transpose*` 中 `curr = matrix[src]; matrix[dst] = curr;
   matrix[src] = curr;` 的冗余源地址 store；
+- `LoopRepeatOverwriteElim`：在内联和 scalar cleanup 之后、SROA 与地址降低之前，
+  识别常量次数的 repeat loop。如果每轮入口都是零起点、unit-step、row-major 的
+  完整二维矩形覆盖，后续 target 访问受 reset 完成点支配且限制在同一矩形，其他
+  对象只读并与 target 精确 noalias，标量状态每轮 must-def 且无 live-out，外层 IV
+  也只参与 compare/update，则把 seed 改为最后一次迭代。动态维度在 preheader 与
+  对象 extent 比较；任一维越界时 guard 保留原 seed 和完整慢路径。pass 不克隆
+  CFG，每函数只改写一个候选，最多接受两个独立 runtime bound，并拒绝 call、额外
+  对象写入、reset 前 target 读取、target 的非精确二维覆盖和可观察外层 IV；
+  `STARLIGHT_DISABLE_LOOP_REPEAT_OVERWRITE` 用于 on/off 二分，
+  `exact_repeat_candidates`、`rect_resets_found`、`runtime_bounds_guarded`、
+  `rejected_*` 与 `loops_rewritten` 记录命中和拒绝原因；
 - `LoopOptimizerPipeline`：把 `loop-simplify`、global load hoist、`licm`、
   stencil interior versioning、branch-aware reduction jam、
   `loop-unroll-and-jam`、branchless reduction、`loop-reduce`、`indvars` 和后续

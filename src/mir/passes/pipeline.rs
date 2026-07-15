@@ -3,7 +3,8 @@ use crate::mir::passes::{
     cse_local, dead_store, dead_temp, defer_zero_init, function_dce, if_to_switch,
     inline_const_return, inline_small, load_materialize, load_store, loop_first_guard,
     loop_global_promotion, loop_group, loop_modular_recurrence, loop_overwrite,
-    scalar_canonicalization, store_back, tail_recursion, update_store, zero_init_loop,
+    loop_repeat_overwrite, scalar_canonicalization, store_back, tail_recursion, update_store,
+    zero_init_loop,
 };
 
 pub fn o1_pipeline() -> Vec<Box<dyn MirPass>> {
@@ -11,6 +12,12 @@ pub fn o1_pipeline() -> Vec<Box<dyn MirPass>> {
     passes.extend(canonicalization_prelude());
     passes.extend(ipo_cleanup());
     passes.extend(scalar_cleanup());
+    // Inlining exposes a repeated region's complete overwrite and scalar
+    // cleanup canonicalizes its loop domains.  Keep this before SROA/address
+    // lowering so the proof still sees exact row-major objects and indices.
+    // PERF: A constant-size preheader guard can remove all but the final
+    // execution of a multi-trip, must-overwrite region without cloning it.
+    passes.push(Box::new(loop_repeat_overwrite::LoopRepeatOverwriteElim));
     // Inlining exposes local aggregates, while scalar cleanup proves copied
     // indices constant. SROA needs both facts before it can stay constant-index
     // only and hand promotable elements to the following memory/SSA cleanup.

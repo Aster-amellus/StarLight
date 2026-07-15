@@ -23,9 +23,10 @@ The MIR `-O1` route is intentionally phase-structured:
 1. Canonicalization prelude.
 2. IPO cleanup.
 3. Scalar cleanup.
-4. Memory cleanup.
-5. Loop optimizer.
-6. Late cleanup.
+4. Aggregate and repeated-region cleanup (`LoopRepeatOverwriteElim`, bounded SROA).
+5. Memory cleanup.
+6. Loop optimizer.
+7. Late cleanup.
 
 The aggressive multi-loop route extends this foundation in this order:
 

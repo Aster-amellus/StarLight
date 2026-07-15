@@ -48,6 +48,8 @@ pub mod loop_modular_recurrence;
 pub mod loop_overwrite;
 #[path = "loop/pure_call_cse.rs"]
 pub mod loop_pure_call_cse;
+#[path = "loop/repeat_overwrite.rs"]
+pub mod loop_repeat_overwrite;
 pub mod loop_simplify;
 #[path = "loop/stencil_interior_versioning.rs"]
 pub mod loop_stencil_interior_versioning;
