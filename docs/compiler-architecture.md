@@ -853,7 +853,8 @@ RISC-V backend: target-specific peephole and ABI lowering
   matrix[src] = curr;` 的冗余源地址 store；
 - `LoopOptimizerPipeline`：把 `loop-simplify`、global load hoist、`licm`、
   stencil interior versioning、branch-aware reduction jam、
-  `loop-unroll-and-jam`、`loop-reduce`、`indvars` 和后续 cheap scalar cleanup
+  `loop-unroll-and-jam`、branchless reduction、`loop-reduce`、`indvars` 和后续
+  cheap scalar cleanup
   作为一个最多两轮的
   fixed-point group 运行。group 内复用同一个 `MirPassContext`，child pass
   后立即沿用普通 pass 的 stats、MIR verifier 和 analysis invalidation；
@@ -973,6 +974,23 @@ RISC-V backend: target-specific peephole and ABI lowering
   `j < bound`，再计算 `j + 1`；失败边进入原 step-1 body，因而 odd tail 与 i32
   边界均保留。变换同样经过 MIR peak-live gate，并在一次命中后停止使用旧分析；
   `STARLIGHT_DISABLE_LOOP_BRANCH_REDUCTION_JAM` 可独立做 on/off 汇编比较；
+- `LoopBranchlessReduction` / `loop-branchless-reduction`：把 innermost、唯一 latch
+  自然循环中的严格两级短路条件归约
+  `if (p && q) acc += value` / `if (p || q) acc += value` 改成
+  `predicate = p & q`（AND）或 `predicate = p | q`（OR），再执行
+  `mask = -predicate; acc += value & mask`，从稳态路径
+  删除两条数据相关分支。两个 predicate 必须分别是单定义单使用、结果规范为
+  0/1 的纯 i32 比较，第二个 predicate block 只能包含该比较；load、call、浮点、
+  cast、division/remainder、`Move` 和其他可能有副作用或 trap 的 RHS 均不投机。
+  update 必须精确为直接或单 temp-copy 的 wrapping i32 `acc += value`，accumulator
+  不得 address-taken，second/update 还必须具有精确 predecessor 集。为保证变换处于
+  热稳态，join 必须就是唯一 latch、head 必须支配 latch，冷侧 diamond、nested
+  owner 和 multi-latch 均拒绝。整数压力的全函数 liveness 每函数只求解一次，再对
+  候选 loop 查询 peak；现有 peak 超过 21 时为三个 mask temp 和后端地址临时量保留
+  空间并拒绝。huffman-01/02/03 的 5x5 QEMU SysY-time on/off 中位数从平均
+  91.355ms 降到 82.218ms（耗时 -10.00%，吞吐 +11.11%），最终汇编无新增
+  spill/reload/store，frame 仍为 64B；代价是 `.text` +106B。可用
+  `STARLIGHT_DISABLE_LOOP_BRANCHLESS_REDUCTION` 独立二分；
 - `LoopStencilInteriorVersioning` / `loop-stencil-interior-versioning`：识别严格的
   四层 `row/column/kernel-row/kernel-column` 奇数方形 stencil，把每个输出点版本化
   为 check-free interior tap loop 与原 boundary-checked slow loop。它只接受四个

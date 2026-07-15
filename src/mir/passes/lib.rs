@@ -33,6 +33,8 @@ pub mod load_store;
 pub mod loop_address;
 #[path = "loop/branch_reduction_jam.rs"]
 pub mod loop_branch_reduction_jam;
+#[path = "loop/branchless_reduction.rs"]
+pub mod loop_branchless_reduction;
 #[path = "loop/first_guard_peeling.rs"]
 pub mod loop_first_guard;
 pub mod loop_global;
