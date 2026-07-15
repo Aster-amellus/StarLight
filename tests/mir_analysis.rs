@@ -1,6 +1,6 @@
 use starlight_compiler::collection::Arena;
 use starlight_compiler::hir::{ConstValue, FunctionSig, HirType, ScalarType, SymbolId};
-use starlight_compiler::mir::analysis::alias::{AliasFacts, MemoryKey};
+use starlight_compiler::mir::analysis::alias::{AliasFacts, MemoryBase, MemoryKey};
 use starlight_compiler::mir::analysis::memory_ssa::{
     MemoryAccess, MemoryAccessKind, MemoryLocation, MemorySsaLite, ReachingMemoryDef,
 };
@@ -138,6 +138,62 @@ fn alias_facts_keep_scalar_call_destination_address_distinct() {
     assert_eq!(
         AliasFacts::new(&function).precise_place_key(&Place::Local(result)),
         Some(MemoryKey::Local(result.raw()))
+    );
+}
+
+#[test]
+fn alias_facts_distinguish_loaded_pointer_value_from_address_of_storage() {
+    let mut locals = Arena::new();
+    let loaded_pointer = push_local(
+        &mut locals,
+        "loaded_pointer",
+        MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+        None,
+    );
+    let object_address = push_local(
+        &mut locals,
+        "object_address",
+        MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+        None,
+    );
+    let global = SymbolId::from_raw(1);
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(loaded_pointer),
+                rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Global(global)))),
+            },
+            Statement::Assign {
+                place: Place::Local(object_address),
+                rvalue: Rvalue::AddressOf(Place::Global(global)),
+            },
+        ],
+        terminator: Terminator::Return(None),
+    });
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            ret: HirType::Void,
+            params: Vec::new(),
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+
+    let aliases = AliasFacts::new(&function);
+    assert_eq!(
+        aliases.address_base(&Operand::Copy(Box::new(Place::Local(loaded_pointer)))),
+        MemoryBase::DerefLocal(loaded_pointer.raw())
+    );
+    assert_eq!(
+        aliases.address_base(&Operand::Copy(Box::new(Place::Local(object_address)))),
+        MemoryBase::Global(global.raw())
     );
 }
 

@@ -327,12 +327,10 @@ fn place_pointer_base(place: &Place, facts: &[PointerBaseFact]) -> PointerBaseFa
             .get(local.raw() as usize)
             .copied()
             .unwrap_or(PointerBaseFact::Unknown),
-        Place::Global(symbol) => PointerBaseFact::Known(MemoryBase::Global(symbol.raw())),
-        Place::Deref(local) => facts
-            .get(local.raw() as usize)
-            .copied()
-            .unwrap_or(PointerBaseFact::Unknown),
-        Place::Index { base, .. } => place_pointer_base(base, facts),
+        // A non-local place used as a value loads pointer bits from memory.
+        // The storage object's base does not describe the loaded pointer's
+        // pointee, so only AddressOf (handled separately) may establish it.
+        Place::Global(_) | Place::Deref(_) | Place::Index { .. } => PointerBaseFact::Unknown,
     }
 }
 
