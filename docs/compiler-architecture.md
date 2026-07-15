@@ -817,6 +817,14 @@ RISC-V backend: target-specific peephole and ABI lowering
   fixed-point group 运行。group 内复用同一个 `MirPassContext`，child pass
   后立即沿用普通 pass 的 stats、MIR verifier 和 analysis invalidation；
   group 外层不再额外 invalidation；
+- `LoopPureCallCse`：在 loop fixed-point 每轮的 scalar cleanup 后处理受 guard
+  控制的循环不变量纯调用。它克隆最多 4 条简单标量 statement 的 entry guard，
+  保留第一次进入循环时的原调用，只让 backedge 经过绕过调用的 steady header，
+  因而不会把零次循环变成一次调用，也不改变 helper 第一次 trap/不返回的时点。
+  合法性要求 innermost 单 latch、唯一 goto preheader、调用支配 latch、参数在循环中
+  不变、结果是全函数单定义且未逃逸的标量 temp，并拒绝 unknown memory clobber、
+  非纯 loop call 和循环外结果 use。命中后立即运行 `SimplifyCfg` 恢复 natural-loop
+  形状；`STARLIGHT_DISABLE_LOOP_PURE_CALL_CSE` 可用于 on/off 二分；
 - `LoopScalarGlobalPromotion`：在 loop fixed point 之后每个函数最多选择一个
   反复读写的 scalar global，把活动循环中的访问改为 loop-carried local。
   对有短路退出的循环，它只克隆最多 6 个、16 条 statement 的纯 guard block，

@@ -31,6 +31,7 @@ use starlight_compiler::mir::passes::loop_address::LoopStrengthReduce;
 use starlight_compiler::mir::passes::loop_global::LoopGlobalValueHoist;
 use starlight_compiler::mir::passes::loop_global_promotion::LoopScalarGlobalPromotion;
 use starlight_compiler::mir::passes::loop_overwrite::LoopOverwriteElim;
+use starlight_compiler::mir::passes::loop_pure_call_cse::LoopPureCallCse;
 use starlight_compiler::mir::passes::loop_simplify::LoopSimplify;
 use starlight_compiler::mir::passes::loop_tail_exit::LoopTailExit;
 use starlight_compiler::mir::passes::pipeline::o1_pipeline;
@@ -6402,6 +6403,313 @@ fn pure_call_cse_reuses_repeated_call_across_unique_successor() {
 }
 
 #[test]
+fn loop_pure_call_cse_keeps_first_call_outside_the_steady_loop() {
+    let mut program = pure_call_loop_program();
+    let mut loop_simplify = LoopSimplify;
+    if let Err(err) = loop_simplify.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let mut pass = LoopPureCallCse;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+    assert_eq!(
+        ctx.stats.counter("loop-pure-call-cse", "calls_reused"),
+        1,
+        "rejects: header_shape={} header_growth={} call_block={} impure={} result_shape={} result_alias={} result_definition={} result_use={} backedge={} modified_arg={}",
+        ctx.stats
+            .counter("loop-pure-call-cse", "rejected_header_shape"),
+        ctx.stats
+            .counter("loop-pure-call-cse", "rejected_header_growth"),
+        ctx.stats
+            .counter("loop-pure-call-cse", "rejected_call_block_shape"),
+        ctx.stats
+            .counter("loop-pure-call-cse", "rejected_impure_call"),
+        ctx.stats
+            .counter("loop-pure-call-cse", "rejected_result_shape"),
+        ctx.stats
+            .counter("loop-pure-call-cse", "rejected_result_alias"),
+        ctx.stats
+            .counter("loop-pure-call-cse", "rejected_result_definition"),
+        ctx.stats
+            .counter("loop-pure-call-cse", "rejected_result_use"),
+        ctx.stats
+            .counter("loop-pure-call-cse", "rejected_backedge_shape"),
+        ctx.stats
+            .counter("loop-pure-call-cse", "rejected_modified_argument"),
+    );
+    let mut simplify_cfg = SimplifyCfg;
+    if let Err(err) = simplify_cfg.run(&mut program) {
+        panic!("{err}");
+    }
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+
+    let helper = symbol_named(&program, "helper");
+    let function = function_named(&program, "main");
+    let (call_block, call_target) = helper_call_site(function, helper);
+    let cfg = Cfg::new(function);
+    let doms = DominatorTree::new(function, &cfg);
+    let loops = LoopInfo::new(function, &cfg, &doms);
+    let steady_loop = loops
+        .loops
+        .iter()
+        .find(|natural_loop| natural_loop.blocks.contains(&call_target))
+        .unwrap_or_else(|| {
+            panic!(
+                "missing steady loop containing bb{}; loops={:?}",
+                call_target.raw(),
+                loops.loops
+            )
+        });
+
+    // The call remains on the first taken edge, but no backedge can reach it.
+    // This is the structural fact that preserves zero-trip/trapping behavior
+    // while changing N dynamic calls into one for every non-empty execution.
+    assert!(
+        !steady_loop.blocks.contains(&call_block),
+        "call bb{} remained in {:?}; blocks={:?}",
+        call_block.raw(),
+        steady_loop,
+        function.blocks
+    );
+    assert_eq!(cfg.predecessors(call_block).len(), 1);
+    let entry_guard = cfg.predecessors(call_block)[0];
+    let zero_trip_target = match function
+        .blocks
+        .get(entry_guard)
+        .map(|block| &block.terminator)
+    {
+        Some(Terminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        }) if *false_target == call_block => *true_target,
+        Some(Terminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        }) if *true_target == call_block => *false_target,
+        other => panic!("call predecessor is not the cloned entry guard: {other:?}"),
+    };
+    assert!(!steady_loop.blocks.contains(&entry_guard));
+    assert!(!steady_loop.blocks.contains(&zero_trip_target));
+}
+
+#[test]
+fn loop_pure_call_cse_rejects_loop_variant_argument() {
+    let mut program = match build_mir(
+        r#"
+        int helper(int x) {
+            return x * x + 1;
+        }
+
+        int main() {
+            int n = getint();
+            int i = 0;
+            int acc = 0;
+            while (i < n) {
+                acc = acc + helper(i);
+                i = i + 1;
+            }
+            return acc;
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let mut loop_simplify = LoopSimplify;
+    if let Err(err) = loop_simplify.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let mut pass = LoopPureCallCse;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    let helper = symbol_named(&program, "helper");
+    let function = function_named(&program, "main");
+    let (call_block, _) = helper_call_site(function, helper);
+    assert!(block_is_in_natural_loop(function, call_block));
+    assert_eq!(ctx.stats.counter("loop-pure-call-cse", "calls_reused"), 0);
+}
+
+#[test]
+fn loop_pure_call_cse_rejects_address_taken_result() {
+    let mut program = pure_call_loop_program();
+    let mut loop_simplify = LoopSimplify;
+    if let Err(err) = loop_simplify.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let helper = symbol_named(&program, "helper");
+    let main_symbol = symbol_named(&program, "main");
+    let function = program
+        .functions
+        .iter_mut()
+        .find(|function| function.symbol == main_symbol)
+        .unwrap_or_else(|| panic!("missing main"));
+    let (call_result, call_target) = function
+        .blocks
+        .iter()
+        .find_map(|(_, block)| match &block.terminator {
+            Terminator::Call {
+                callee,
+                destination: Some(Place::Local(result)),
+                target,
+                ..
+            } if *callee == helper => Some((*result, *target)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing helper call"));
+    let result_address = push_temp_pointer_local(&mut function.locals, "result_address");
+    let body = function
+        .blocks
+        .get_mut(call_target)
+        .unwrap_or_else(|| panic!("missing helper continuation"));
+    // Model the otherwise invisible aliasing counterexample directly in MIR:
+    // after the first use, an indirect store corrupts the call destination.
+    // The original next iteration restores it by calling helper again.
+    body.statements.push(Statement::Assign {
+        place: Place::Local(result_address),
+        rvalue: Rvalue::AddressOf(Place::Local(call_result)),
+    });
+    body.statements.push(Statement::Store {
+        address: copy_local(result_address),
+        value: const_i32(7),
+        ty: ScalarType::I32,
+    });
+
+    let mut pass = LoopPureCallCse;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+
+    let function = function_named(&program, "main");
+    let (call_block, _) = helper_call_site(function, helper);
+    assert!(block_is_in_natural_loop(function, call_block));
+    assert_eq!(ctx.stats.counter("loop-pure-call-cse", "calls_reused"), 0);
+}
+
+#[test]
+fn loop_pure_call_cse_rejects_second_function_wide_definition() {
+    let mut program = pure_call_loop_program();
+    let mut loop_simplify = LoopSimplify;
+    if let Err(err) = loop_simplify.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let helper = symbol_named(&program, "helper");
+    let main_symbol = symbol_named(&program, "main");
+    let function = program
+        .functions
+        .iter_mut()
+        .find(|function| function.symbol == main_symbol)
+        .unwrap_or_else(|| panic!("missing main"));
+    let call_result = function
+        .blocks
+        .iter()
+        .find_map(|(_, block)| match &block.terminator {
+            Terminator::Call {
+                callee,
+                destination: Some(Place::Local(result)),
+                ..
+            } if *callee == helper => Some(*result),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing helper call"));
+    let exit = function
+        .blocks
+        .iter_mut()
+        .find_map(|(_, block)| matches!(block.terminator, Terminator::Return(_)).then_some(block))
+        .unwrap_or_else(|| panic!("missing loop exit"));
+    exit.statements.push(Statement::Assign {
+        place: Place::Local(call_result),
+        rvalue: Rvalue::Use(const_i32(99)),
+    });
+
+    let mut pass = LoopPureCallCse;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    let function = function_named(&program, "main");
+    let (call_block, _) = helper_call_site(function, helper);
+    assert!(block_is_in_natural_loop(function, call_block));
+    assert_eq!(ctx.stats.counter("loop-pure-call-cse", "calls_reused"), 0);
+}
+
+#[test]
+fn loop_pure_call_cse_rejects_indexed_entry_discriminator_growth() {
+    let mut program = pure_call_loop_program();
+    let mut loop_simplify = LoopSimplify;
+    if let Err(err) = loop_simplify.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let helper = symbol_named(&program, "helper");
+    let guard = symbol_named(&program, "guard");
+    let main_symbol = symbol_named(&program, "main");
+    let header = {
+        let function = function_named(&program, "main");
+        let (call_block, _) = helper_call_site(function, helper);
+        let cfg = Cfg::new(function);
+        assert_eq!(cfg.predecessors(call_block).len(), 1);
+        cfg.predecessors(call_block)[0]
+    };
+    let function = program
+        .functions
+        .iter_mut()
+        .find(|function| function.symbol == main_symbol)
+        .unwrap_or_else(|| panic!("missing main"));
+    let block = function
+        .blocks
+        .get_mut(header)
+        .unwrap_or_else(|| panic!("missing loop header"));
+    let Terminator::SwitchBool { discr, .. } = &mut block.terminator else {
+        panic!("loop header is not a boolean guard");
+    };
+    // Model a valid but expensive discriminator directly: cloning this place
+    // would hide address arithmetic outside the statement-count budget.
+    *discr = Operand::Copy(Box::new(Place::Index {
+        base: Box::new(Place::Global(guard)),
+        index: const_i32(0),
+        stride: 4,
+        element: ScalarType::I32,
+    }));
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+
+    let mut pass = LoopPureCallCse;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    let function = function_named(&program, "main");
+    let (call_block, _) = helper_call_site(function, helper);
+    assert!(block_is_in_natural_loop(function, call_block));
+    assert_eq!(ctx.stats.counter("loop-pure-call-cse", "calls_reused"), 0);
+    assert_eq!(
+        ctx.stats
+            .counter("loop-pure-call-cse", "rejected_header_growth"),
+        1
+    );
+}
+
+#[test]
 fn pure_call_cse_reuses_stable_memory_value_argument() {
     let mut program = match build_mir(
         r#"
@@ -11409,6 +11717,52 @@ fn test_block(function: &MirFunction, raw: u32) -> &BasicBlock {
         panic!("missing test block bb{raw}");
     };
     block
+}
+
+fn pure_call_loop_program() -> MirProgram {
+    match build_mir(
+        r#"
+        int guard[1];
+
+        int helper(int x) {
+            return x * x + 1;
+        }
+
+        int main() {
+            int n = getint();
+            int i = 0;
+            int acc = 0;
+            while (i < n) {
+                acc = acc + helper(n);
+                i = i + 1;
+            }
+            return acc;
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    }
+}
+
+fn helper_call_site(function: &MirFunction, helper: SymbolId) -> (BasicBlockId, BasicBlockId) {
+    function
+        .blocks
+        .iter()
+        .find_map(|(block_id, block)| match block.terminator {
+            Terminator::Call { callee, target, .. } if callee == helper => Some((block_id, target)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing helper call"))
+}
+
+fn block_is_in_natural_loop(function: &MirFunction, block: BasicBlockId) -> bool {
+    let cfg = Cfg::new(function);
+    let doms = DominatorTree::new(function, &cfg);
+    LoopInfo::new(function, &cfg, &doms)
+        .loops
+        .iter()
+        .any(|natural_loop| natural_loop.blocks.contains(&block))
 }
 
 fn symbol_named(program: &MirProgram, name: &str) -> SymbolId {

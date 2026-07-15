@@ -44,6 +44,8 @@ pub mod loop_invariant_load;
 #[path = "loop/modular_recurrence_collapse.rs"]
 pub mod loop_modular_recurrence;
 pub mod loop_overwrite;
+#[path = "loop/pure_call_cse.rs"]
+pub mod loop_pure_call_cse;
 pub mod loop_simplify;
 #[path = "loop/stencil_interior_versioning.rs"]
 pub mod loop_stencil_interior_versioning;

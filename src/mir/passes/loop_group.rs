@@ -4,8 +4,9 @@ use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses, run_one_mir_pa
 use crate::mir::passes::framework::PassInfo;
 use crate::mir::passes::{
     MirPass, cfg, copy_prop, cse_local, dead_temp, licm, loop_address, loop_branch_reduction_jam,
-    loop_global, loop_invariant_load, loop_simplify, loop_stencil_interior_versioning,
-    loop_tail_exit, loop_unroll_and_jam, scalar_canonicalization, scalar_strength,
+    loop_global, loop_invariant_load, loop_pure_call_cse, loop_simplify,
+    loop_stencil_interior_versioning, loop_tail_exit, loop_unroll_and_jam, scalar_canonicalization,
+    scalar_strength,
 };
 
 pub const MAX_LOOP_OPT_ROUNDS: usize = 2;
@@ -71,5 +72,10 @@ fn loop_opt_children() -> Vec<Box<dyn MirPass>> {
         Box::new(copy_prop::CopyProp),
         Box::new(cse_local::CseLocal),
         Box::new(dead_temp::DeadTempElim),
+        // PERF: Guarded call reuse temporarily rotates the natural-loop
+        // header. Run it after the round's scalar cleanup, then canonicalize
+        // the CFG immediately so the next round sees the steady-state loop.
+        Box::new(loop_pure_call_cse::LoopPureCallCse),
+        Box::new(cfg::SimplifyCfg),
     ]
 }
