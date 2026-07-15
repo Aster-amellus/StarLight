@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::error::CompileError;
 use crate::hir::symbol::SymbolId;
 use crate::hir::types::ScalarType;
-use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
+use crate::mir::analysis::alias::{AliasFacts, MemoryBase, MemoryKey};
 use crate::mir::analysis::{Cfg, NaturalLoop};
 use crate::mir::core::loop_shape::unique_goto_preheader;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
@@ -414,7 +414,16 @@ fn loop_written_memory(
                     }
                 }
                 Statement::Store { address, .. } => {
-                    if let Some(key) = alias.precise_address_key(address) {
+                    // PERF: Address-strength reduction expresses a proven
+                    // global/local write through a pointer. Retaining that
+                    // object's base lets unrelated scalar globals stay
+                    // hoistable. On performance/conv2d-1 this replaces
+                    // 2*N^2+3*N dynamic N_eff loads with one preheader load;
+                    // final main memory ops fall 32->29 and mulw 12->11.
+                    // Unknown pointer bases still take the conservative path.
+                    if let Some(key) = stable_memory_base_key(alias.address_base(address)) {
+                        written.insert(key);
+                    } else if let Some(key) = alias.precise_address_key(address) {
                         written.insert(key);
                     } else {
                         has_unknown = true;
@@ -427,6 +436,14 @@ fn loop_written_memory(
         }
     }
     Ok((written, has_unknown))
+}
+
+fn stable_memory_base_key(base: MemoryBase) -> Option<MemoryKey> {
+    match base {
+        MemoryBase::Local(local) => Some(MemoryKey::Local(local)),
+        MemoryBase::Global(symbol) => Some(MemoryKey::Global(symbol)),
+        MemoryBase::DerefLocal(_) | MemoryBase::Unknown => None,
+    }
 }
 
 fn place_may_write_memory(function: &MirFunction, place: &Place) -> bool {

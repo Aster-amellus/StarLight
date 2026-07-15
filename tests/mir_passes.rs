@@ -1153,6 +1153,258 @@ fn loop_global_value_hoist_keeps_global_read_when_loop_writes_same_global() {
 }
 
 #[test]
+fn loop_global_value_hoist_tracks_known_nonalias_indirect_store_base() {
+    let width = SymbolId::from_raw(1);
+    let output = SymbolId::from_raw(2);
+    let mut program = loop_global_indirect_store_program(output);
+
+    let mut pass = LoopGlobalValueHoist;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    let hoisted = local_named(function, ".loop.global.1");
+    assert_eq!(
+        test_block(function, 0).statements.last(),
+        Some(&Statement::Assign {
+            place: Place::Local(hoisted),
+            rvalue: Rvalue::Use(copy_global(width)),
+        })
+    );
+    assert!(
+        matches!(
+            &test_block(function, 1).statements[0],
+            Statement::Assign {
+                rvalue: Rvalue::Binary { rhs, .. },
+                ..
+            } if *rhs == copy_local(hoisted)
+        ),
+        "the loop bound should reuse the preheader value"
+    );
+}
+
+#[test]
+fn loop_global_value_hoist_rejects_known_same_global_indirect_store_base() {
+    let width = SymbolId::from_raw(1);
+    let mut program = loop_global_indirect_store_program(width);
+
+    let mut pass = LoopGlobalValueHoist;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    assert!(
+        function
+            .locals
+            .iter()
+            .all(|(_, local)| local.name.as_deref() != Some(".loop.global.1"))
+    );
+    assert!(
+        matches!(
+            &test_block(function, 1).statements[0],
+            Statement::Assign {
+                rvalue: Rvalue::Binary { rhs, .. },
+                ..
+            } if *rhs == copy_global(width)
+        ),
+        "an indirect write to the bound must keep the global load in the loop"
+    );
+}
+
+#[test]
+fn loop_global_value_hoist_tracks_known_local_indirect_store_base() {
+    let output = SymbolId::from_raw(2);
+    let mut program = loop_global_indirect_store_program(output);
+    let function = &mut program.functions[0];
+    let local_array = function.locals.push(LocalDecl {
+        name: Some("local_array".to_string()),
+        ty: MirType::I32,
+        object: Some(MirObjectType {
+            element: ScalarType::I32,
+            dims: vec![8],
+        }),
+        kind: LocalKind::Source,
+    });
+    let Statement::Assign { rvalue, .. } = &mut test_block_mut(function, 0).statements[1] else {
+        panic!("expected store-address definition");
+    };
+    *rvalue = Rvalue::AddressOf(Place::Local(local_array));
+
+    let mut pass = LoopGlobalValueHoist;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert!(
+        program.functions[0]
+            .locals
+            .iter()
+            .any(|(_, local)| local.name.as_deref() == Some(".loop.global.1"))
+    );
+}
+
+#[test]
+fn loop_global_value_hoist_rejects_unknown_indirect_store_base() {
+    let output = SymbolId::from_raw(2);
+    let mut program = loop_global_indirect_store_program(output);
+    let store_address = local_named(&program.functions[0], "store_address");
+    let function = &mut program.functions[0];
+    let Some(address_decl) = function.locals.get_mut(store_address) else {
+        panic!("missing store-address local");
+    };
+    address_decl.kind = LocalKind::Param;
+    function.sig.params = vec![ParamSig::array(ScalarType::I32, Vec::new())];
+    let preheader = &mut test_block_mut(function, 0).statements;
+    preheader.remove(2);
+    preheader.remove(1);
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("invalid pointer-param fixture: {err}");
+    }
+
+    let mut pass = LoopGlobalValueHoist;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert!(
+        program.functions[0]
+            .locals
+            .iter()
+            .all(|(_, local)| local.name.as_deref() != Some(".loop.global.1"))
+    );
+}
+
+#[test]
+fn loop_global_value_hoist_rejects_conflicting_pointer_bases() {
+    let width = SymbolId::from_raw(1);
+    let output = SymbolId::from_raw(2);
+    let mut program = loop_global_indirect_store_program(output);
+    let store_address = local_named(&program.functions[0], "store_address");
+    test_block_mut(&mut program.functions[0], 0)
+        .statements
+        .push(Statement::Assign {
+            place: Place::Local(store_address),
+            rvalue: Rvalue::AddressOf(Place::Global(width)),
+        });
+
+    let mut pass = LoopGlobalValueHoist;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert!(
+        program.functions[0]
+            .locals
+            .iter()
+            .all(|(_, local)| local.name.as_deref() != Some(".loop.global.1"))
+    );
+}
+
+#[test]
+fn loop_global_value_hoist_rejects_pointer_loaded_from_global_memory() {
+    let output = SymbolId::from_raw(2);
+    let pointer_global = SymbolId::from_raw(3);
+    let mut program = loop_global_indirect_store_program(output);
+    let Statement::Assign { rvalue, .. } =
+        &mut test_block_mut(&mut program.functions[0], 0).statements[1]
+    else {
+        panic!("expected store-address definition");
+    };
+    // Loading a pointer value from memory says nothing about the object that
+    // the loaded value points to, even when the pointer itself is global.
+    *rvalue = Rvalue::Use(copy_global(pointer_global));
+    program.globals.push(MirGlobal {
+        symbol: pointer_global,
+        ty: MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+        object: None,
+        init: GlobalInit::Zero,
+    });
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("invalid pointer-load fixture: {err}");
+    }
+
+    let mut pass = LoopGlobalValueHoist;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert!(
+        program.functions[0]
+            .locals
+            .iter()
+            .all(|(_, local)| local.name.as_deref() != Some(".loop.global.1"))
+    );
+}
+
+fn loop_global_indirect_store_program(store_symbol: SymbolId) -> MirProgram {
+    let mut locals = Arena::new();
+    let store_address = push_temp_pointer_local(&mut locals, "store_address");
+    let store_origin = push_temp_pointer_local(&mut locals, "store_origin");
+    let i = push_i32_local(&mut locals, "i");
+    let cmp = push_temp_i32_local(&mut locals, "cmp");
+    let next = push_temp_i32_local(&mut locals, "next");
+    let width = SymbolId::from_raw(1);
+    let output = SymbolId::from_raw(2);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            assign_i32(i, 0),
+            Statement::Assign {
+                place: Place::Local(store_origin),
+                rvalue: Rvalue::AddressOf(Place::Global(store_symbol)),
+            },
+            Statement::Assign {
+                place: Place::Local(store_address),
+                rvalue: Rvalue::Use(copy_local(store_origin)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(cmp),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(i), copy_global(width)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(cmp),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Store {
+                address: copy_local(store_address),
+                value: copy_local(i),
+                ty: ScalarType::I32,
+            },
+            Statement::Assign {
+                place: Place::Local(next),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(i), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(i),
+                rvalue: Rvalue::Use(copy_local(next)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(i))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    program.globals = vec![i32_global(width), i32_array_global(output, 8)];
+    program
+}
+
+#[test]
 fn loop_scalar_global_promotion_replaces_exact_reads_and_writes() {
     let mut locals = Arena::new();
     let first = push_temp_i32_local(&mut locals, "first");
@@ -11759,6 +12011,14 @@ fn const_index_local_place(base: LocalId, index: i32) -> Place {
 fn test_block(function: &MirFunction, raw: u32) -> &BasicBlock {
     let block_id = BasicBlockId::from_raw(raw);
     let Some(block) = function.blocks.get(block_id) else {
+        panic!("missing test block bb{raw}");
+    };
+    block
+}
+
+fn test_block_mut(function: &mut MirFunction, raw: u32) -> &mut BasicBlock {
+    let block_id = BasicBlockId::from_raw(raw);
+    let Some(block) = function.blocks.get_mut(block_id) else {
         panic!("missing test block bb{raw}");
     };
     block

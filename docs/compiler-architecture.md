@@ -875,7 +875,10 @@ RISC-V backend: target-specific peephole and ABI lowering
   唯一 goto preheader、loop 内无 call/unknown store、且 `AliasFacts` 证明
   loop 内写入不会 may-alias 该 global 的情况；因此 `gameoflife` 中写
   `sheet1/sheet2` 时仍可 hoist `width/height`，但同一 global 被写或经未知指针
-  store 时会保守跳过。这个 pass 只做当前 scalar MIR 优化；
+  store 时会保守跳过。对 address-strength reduction 产生的间接 `Store`，
+  pass 会保留 `AddressOf`/pointer-copy 链证明的整个 global/local object base，
+  因而写入另一对象不再阻止 scalar global hoist；冲突 provenance、参数指针和
+  从内存读取的 pointer value 仍为 unknown。这个 pass 只做当前 scalar MIR 优化；
 - `LoopInvariantCodeMotion` / `licm`：对有唯一 preheader 的 natural loop，
   保守提升 loop-invariant temp 表达式；
 - `BoolBranchSimplify`：把唯一前驱的 `if cond { x = 1 } else { x = 0 }`
