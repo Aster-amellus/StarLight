@@ -470,7 +470,13 @@ fn collect_terminator_address_taken(terminator: &Terminator, out: &mut HashSet<L
         ..
     } = terminator
     {
-        collect_address_taken_place(destination, out);
+        match destination {
+            // A scalar call result is defined from the ABI return register;
+            // its address is never exposed to the callee. Indexed destinations
+            // still evaluate an aggregate base address after the call.
+            Place::Index { base, .. } => collect_address_taken_place(base, out),
+            Place::Local(_) | Place::Global(_) | Place::Deref(_) => {}
+        }
     }
 }
 

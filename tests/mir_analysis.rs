@@ -54,6 +54,94 @@ fn loop_info_finds_natural_backedge_loop() {
 }
 
 #[test]
+fn loop_info_keeps_self_loop_preheader_outside() {
+    let mut locals = Arena::new();
+    let condition = push_local(&mut locals, "condition", MirType::I32, None);
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(condition))),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            ret: HirType::Void,
+            params: Vec::new(),
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+    let cfg = Cfg::new(&function);
+    let doms = DominatorTree::new(&function, &cfg);
+    let loops = LoopInfo::new(&function, &cfg, &doms);
+
+    assert_eq!(
+        loops.loops,
+        vec![starlight_compiler::mir::analysis::NaturalLoop {
+            header: BasicBlockId::from_raw(1),
+            latch: BasicBlockId::from_raw(1),
+            blocks: vec![BasicBlockId::from_raw(1)],
+        }]
+    );
+}
+
+#[test]
+fn alias_facts_keep_scalar_call_destination_address_distinct() {
+    let mut locals = Arena::new();
+    let result = locals.push(LocalDecl {
+        name: Some("result".to_string()),
+        ty: MirType::I32,
+        object: None,
+        kind: LocalKind::Temp,
+    });
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Call {
+            callee: SymbolId::from_raw(1),
+            args: Vec::new(),
+            destination: Some(Place::Local(result)),
+            target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(result))))),
+    });
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            ret: HirType::I32,
+            params: Vec::new(),
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+
+    // A local return destination is a normal scalar definition, not an
+    // address escape. Treating it as escaped blocks otherwise legal alias
+    // proofs for every user-function call result.
+    assert_eq!(
+        AliasFacts::new(&function).precise_place_key(&Place::Local(result)),
+        Some(MemoryKey::Local(result.raw()))
+    );
+}
+
+#[test]
 fn loop_nest_analysis_builds_parent_child_depth_for_nested_loops() {
     let function = nested_loop_function();
     let cfg = Cfg::new(&function);

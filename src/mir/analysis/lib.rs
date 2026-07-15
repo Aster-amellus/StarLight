@@ -236,8 +236,14 @@ fn reachable_blocks(entry: BasicBlockId, cfg: &Cfg, len: usize) -> Vec<bool> {
 }
 
 fn collect_natural_loop(header: BasicBlockId, latch: BasicBlockId, cfg: &Cfg) -> NaturalLoop {
-    let mut set = HashSet::from([header, latch]);
-    let mut stack = vec![latch];
+    let mut set = HashSet::from([header]);
+    let mut stack = Vec::new();
+    // A self-edge is already a complete natural loop. Pushing its header
+    // would walk through the external preheader and incorrectly absorb every
+    // predecessor into the loop body.
+    if set.insert(latch) {
+        stack.push(latch);
+    }
     while let Some(block) = stack.pop() {
         for pred in cfg.predecessors(block) {
             if !set.insert(*pred) {
