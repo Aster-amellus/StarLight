@@ -36,7 +36,14 @@ impl MirPass for DeadStoreElim {
         program: &mut MirProgram,
         ctx: &mut MirPassContext,
     ) -> Result<PreservedAnalyses, CompileError> {
-        FunctionPassDriver::new(self.info(), AnalysisUsage::memory()).run(
+        // PERF: DSE maintains its own forward last-write map and only asks AA
+        // whether intervening reads may alias it. Requesting MemorySSA here
+        // rebuilt an otherwise-unused O(B*A) analysis for every function.
+        let usage = AnalysisUsage {
+            alias: true,
+            ..AnalysisUsage::none()
+        };
+        FunctionPassDriver::new(self.info(), usage).run(
             program,
             ctx,
             |function, analyses, counters| eliminate_function(function, analyses, counters),
