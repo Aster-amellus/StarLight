@@ -7982,6 +7982,51 @@ fn load_store_forward_reuses_repeated_index_load() {
 }
 
 #[test]
+fn load_store_forward_does_not_reuse_index_load_after_index_redefinition() {
+    let mut locals = Arena::new();
+    let index = push_i32_local(&mut locals, "index");
+    let first = push_temp_i32_local(&mut locals, "first");
+    let second = push_temp_i32_local(&mut locals, "second");
+    let indexed = indexed_global_place(index);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(first),
+                rvalue: Rvalue::Use(Operand::Copy(Box::new(indexed.clone()))),
+            },
+            Statement::Assign {
+                place: Place::Local(index),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(index), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(second),
+                rvalue: Rvalue::Use(Operand::Copy(Box::new(indexed.clone()))),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(second))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = LoadStoreForward;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    // Reassigning the address operand changes the loaded element even though
+    // the MIR place still names the same LocalId as its dynamic index.
+    let block = test_block(&program.functions[0], 0);
+    assert_eq!(
+        block.statements[2],
+        Statement::Assign {
+            place: Place::Local(second),
+            rvalue: Rvalue::Use(Operand::Copy(Box::new(indexed))),
+        }
+    );
+}
+
+#[test]
 fn load_store_forward_reuses_index_load_in_unique_branch_successor() {
     let mut locals = Arena::new();
     let flag = push_i32_local(&mut locals, "flag");

@@ -154,12 +154,12 @@ fn record_local_load(
     match rvalue {
         Rvalue::Use(Operand::Copy(place)) => {
             if let Some(version) = load_version_key(place, location, alias, memory) {
-                cache.insert(version, cached_copy_local(local));
+                cache.insert(version, cached_copy_local_load(local, place));
             }
         }
         Rvalue::Load(place) => {
             if let Some(version) = load_version_key(place, location, alias, memory) {
-                cache.insert(version, cached_copy_local(local));
+                cache.insert(version, cached_copy_local_load(local, place));
             }
         }
         Rvalue::Use(_) | Rvalue::Unary { .. } | Rvalue::Binary { .. } | Rvalue::Cast { .. } => {}
@@ -291,10 +291,17 @@ fn kill_local(local: LocalId, cache: &mut BTreeMap<LoadVersionKey, CachedValue>)
     });
 }
 
-fn cached_copy_local(local: LocalId) -> CachedValue {
+fn cached_copy_local_load(local: LocalId, loaded_place: &Place) -> CachedValue {
+    let mut uses = local_uses_in_place(loaded_place);
+    if !uses.contains(&local) {
+        uses.push(local);
+    }
     CachedValue {
         value: copy_local(local),
-        uses: vec![local],
+        // A dynamic address is identified by both its MemoryKey and the
+        // current values of its local address operands. Invalidating on those
+        // local definitions prevents reusing `a[i]` after `i` changes.
+        uses,
     }
 }
 
