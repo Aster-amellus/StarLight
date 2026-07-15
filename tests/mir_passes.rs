@@ -11036,6 +11036,133 @@ fn materialize_repeated_loads_reuses_guard_load_through_loop_preheader() {
 }
 
 #[test]
+fn materialize_repeated_loads_does_not_carry_load_across_backedge_call() {
+    let mut program = match build_mir(
+        r#"
+        int data[1];
+
+        int clobber() {
+            data[0] = data[0] + 1;
+            return 0;
+        }
+
+        int main() {
+            int first = data[0];
+            int i = 0;
+            int sum = first;
+            while (i < 4) {
+                sum = sum + data[0];
+                clobber();
+                i = i + 1;
+            }
+            return sum;
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+
+    let mut pass = MaterializeRepeatedLoads;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    // The call executes after the load and before the backedge. Reusing the
+    // entry value in the loop would therefore observe stale memory beginning
+    // with the second iteration.
+    assert_eq!(
+        ctx.stats
+            .counter("repeated-load-materialization", "load_reuses"),
+        0
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("invalid MIR after repeated-load materialization: {err}");
+    }
+}
+
+#[test]
+fn materialize_repeated_loads_does_not_carry_load_across_backedge_may_alias_store() {
+    let mut program = match build_mir(
+        r#"
+        int data[1];
+
+        int worker(int output[]) {
+            int first = data[0];
+            int i = 0;
+            int sum = first;
+            while (i < 4) {
+                sum = sum + data[0];
+                output[0] = i;
+                i = i + 1;
+            }
+            return sum;
+        }
+
+        int main() {
+            int output[1];
+            return worker(output);
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+
+    let mut pass = MaterializeRepeatedLoads;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        ctx.stats
+            .counter("repeated-load-materialization", "load_reuses"),
+        0
+    );
+}
+
+#[test]
+fn materialize_repeated_loads_carries_load_across_backedge_noalias_store() {
+    let mut program = match build_mir(
+        r#"
+        int source[1];
+        int output[1];
+
+        int main() {
+            int first = source[0];
+            int i = 0;
+            int sum = first;
+            while (i < 4) {
+                sum = sum + source[0];
+                output[0] = i;
+                i = i + 1;
+            }
+            return sum;
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+
+    let mut pass = MaterializeRepeatedLoads;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    // A write to a distinct global object does not invalidate source[0], so
+    // the loop-entry reuse remains legal and profitable.
+    assert_eq!(
+        ctx.stats
+            .counter("repeated-load-materialization", "load_reuses"),
+        1
+    );
+}
+
+#[test]
 fn materialize_repeated_loads_does_not_carry_loop_variant_address_through_header() {
     let mut locals = Arena::new();
     let a = push_temp_pointer_local(&mut locals, "a");
