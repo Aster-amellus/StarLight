@@ -1,5 +1,5 @@
 use starlight_compiler::collection::Arena;
-use starlight_compiler::hir::{ConstValue, FunctionSig, HirType, ScalarType, SymbolId};
+use starlight_compiler::hir::{ConstValue, FunctionSig, HirType, ParamSig, ScalarType, SymbolId};
 use starlight_compiler::mir::analysis::alias::{AliasFacts, MemoryBase, MemoryKey};
 use starlight_compiler::mir::analysis::memory_ssa::{
     MemoryAccess, MemoryAccessKind, MemoryLocation, MemorySsaLite, ReachingMemoryDef,
@@ -194,6 +194,52 @@ fn alias_facts_distinguish_loaded_pointer_value_from_address_of_storage() {
     assert_eq!(
         aliases.address_base(&Operand::Copy(Box::new(Place::Local(object_address)))),
         MemoryBase::Global(global.raw())
+    );
+}
+
+#[test]
+fn alias_facts_keep_pointer_parameter_entry_provenance_unknown() {
+    let mut locals = Arena::new();
+    let pointer = locals.push(LocalDecl {
+        name: Some("pointer".to_string()),
+        ty: MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+        object: None,
+        kind: LocalKind::Param,
+    });
+    let global = SymbolId::from_raw(1);
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![
+            // The store observes the incoming parameter value. A later
+            // reassignment cannot retroactively refine that entry provenance.
+            Statement::Store {
+                address: Operand::Copy(Box::new(Place::Local(pointer))),
+                value: Operand::Const(ConstValue::I32(0)),
+                ty: ScalarType::I32,
+            },
+            Statement::Assign {
+                place: Place::Local(pointer),
+                rvalue: Rvalue::AddressOf(Place::Global(global)),
+            },
+        ],
+        terminator: Terminator::Return(None),
+    });
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            ret: HirType::Void,
+            params: vec![ParamSig::array(ScalarType::I32, Vec::new())],
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+
+    assert_eq!(
+        AliasFacts::new(&function).address_base(&Operand::Copy(Box::new(Place::Local(pointer)))),
+        MemoryBase::DerefLocal(pointer.raw())
     );
 }
 

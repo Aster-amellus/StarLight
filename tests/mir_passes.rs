@@ -1277,6 +1277,45 @@ fn loop_global_value_hoist_rejects_unknown_indirect_store_base() {
 }
 
 #[test]
+fn loop_global_value_hoist_does_not_backpropagate_pointer_param_reassignment() {
+    let output = SymbolId::from_raw(2);
+    let mut program = loop_global_indirect_store_program(output);
+    let store_address = local_named(&program.functions[0], "store_address");
+    let function = &mut program.functions[0];
+    let Some(address_decl) = function.locals.get_mut(store_address) else {
+        panic!("missing store-address local");
+    };
+    address_decl.kind = LocalKind::Param;
+    function.sig.params = vec![ParamSig::array(ScalarType::I32, Vec::new())];
+    let preheader = &mut test_block_mut(function, 0).statements;
+    preheader.remove(2);
+    preheader.remove(1);
+    // This definition executes only after the loop. Flow-insensitive pointer
+    // facts must not use it to reinterpret the incoming parameter store.
+    test_block_mut(function, 3)
+        .statements
+        .push(Statement::Assign {
+            place: Place::Local(store_address),
+            rvalue: Rvalue::AddressOf(Place::Global(output)),
+        });
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("invalid pointer-reassignment fixture: {err}");
+    }
+
+    let mut pass = LoopGlobalValueHoist;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert!(
+        program.functions[0]
+            .locals
+            .iter()
+            .all(|(_, local)| local.name.as_deref() != Some(".loop.global.1"))
+    );
+}
+
+#[test]
 fn loop_global_value_hoist_rejects_conflicting_pointer_bases() {
     let width = SymbolId::from_raw(1);
     let output = SymbolId::from_raw(2);

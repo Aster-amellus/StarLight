@@ -246,7 +246,19 @@ impl AliasFacts {
 }
 
 fn pointer_base_facts(function: &MirFunction, locals: &[LocalInfo]) -> Vec<PointerBaseFact> {
-    let mut facts = vec![PointerBaseFact::Unseen; locals.len()];
+    let mut facts = locals
+        .iter()
+        .map(|info| {
+            if info.kind == LocalKind::Param && matches!(info.ty, MirType::Pointer { .. }) {
+                // A pointer parameter has an arbitrary caller-provided value
+                // at function entry. Later assignments may add definitions,
+                // but cannot retroactively refine that incoming provenance.
+                PointerBaseFact::Unknown
+            } else {
+                PointerBaseFact::Unseen
+            }
+        })
+        .collect::<Vec<_>>();
     let mut changed = true;
     while changed {
         changed = false;
