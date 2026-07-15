@@ -4897,6 +4897,143 @@ fn loop_address_strength_reduces_mixed_use_cowalking_nested_reentry() {
 }
 
 #[test]
+fn loop_address_strength_reduces_exact_pair_of_single_use_deref_cowalkers() {
+    let mut program = pointer_nested_cowalk_program(2);
+    let mut pass = LoopStrengthReduce;
+    let mut ctx = MirPassContext::default();
+
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    let ptrs = function
+        .locals
+        .iter()
+        .filter_map(|(id, local)| (local.name.as_deref() == Some("idx.ptr")).then_some(id))
+        .collect::<Vec<_>>();
+    assert_eq!(ptrs.len(), 2);
+    let body = test_block(function, 4);
+    assert!(ptrs.iter().all(|ptr| {
+        body.statements
+            .iter()
+            .any(|statement| statement_uses_deref(statement, *ptr))
+    }));
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "paired_nested_cowalk_candidates_retained"),
+        2
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "mixed_cowalk_candidates_retained"),
+        0
+    );
+    assert!(verify_mir_program(&program).is_ok());
+}
+
+#[test]
+fn loop_address_strength_keeps_one_single_use_deref_stream_unreduced() {
+    let mut program = pointer_nested_cowalk_program(1);
+    let mut pass = LoopStrengthReduce;
+    let mut ctx = MirPassContext::default();
+
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert!(
+        program.functions[0]
+            .locals
+            .iter()
+            .all(|(_, local)| local.name.as_deref() != Some("idx.ptr"))
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "paired_nested_cowalk_candidates_retained"),
+        0
+    );
+    assert!(verify_mir_program(&program).is_ok());
+}
+
+#[test]
+fn loop_address_strength_keeps_three_single_use_deref_streams_unreduced() {
+    let mut program = pointer_nested_cowalk_program(3);
+    let mut pass = LoopStrengthReduce;
+    let mut ctx = MirPassContext::default();
+
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert!(
+        program.functions[0]
+            .locals
+            .iter()
+            .all(|(_, local)| local.name.as_deref() != Some("idx.ptr"))
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "paired_nested_cowalk_candidates_retained"),
+        0
+    );
+    assert!(verify_mir_program(&program).is_ok());
+}
+
+#[test]
+fn loop_address_strength_does_not_form_pair_with_post_update_stream() {
+    let mut program = pointer_nested_cowalk_program(2);
+    let body = test_block_mut(&mut program.functions[0], 4);
+    let post_update_stream = body.statements.remove(1);
+    body.statements.push(post_update_stream);
+    let mut pass = LoopStrengthReduce;
+    let mut ctx = MirPassContext::default();
+
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert!(
+        program.functions[0]
+            .locals
+            .iter()
+            .all(|(_, local)| local.name.as_deref() != Some("idx.ptr"))
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "rejected_preupdated_induction"),
+        1
+    );
+    assert!(verify_mir_program(&program).is_ok());
+}
+
+#[test]
+fn loop_address_strength_rejects_paired_cowalk_under_integer_pressure() {
+    let mut program = pointer_nested_cowalk_program_with_pressure(2, 18);
+    let mut pass = LoopStrengthReduce;
+    let mut ctx = MirPassContext::default();
+
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert!(
+        program.functions[0]
+            .locals
+            .iter()
+            .all(|(_, local)| local.name.as_deref() != Some("idx.ptr"))
+    );
+    assert_eq!(
+        ctx.stats.counter(
+            "loop-reduce",
+            "paired_nested_cowalk_candidates_rejected_pressure"
+        ),
+        2
+    );
+    assert!(verify_mir_program(&program).is_ok());
+}
+
+#[test]
 fn loop_address_strength_does_not_use_flat_strided_anchor_for_nested_cowalk() {
     let mut locals = Arena::new();
     let i = push_i32_local(&mut locals, "i");
@@ -12785,6 +12922,133 @@ fn program_with_symbol_table(
             entry: BasicBlockId::from_raw(0),
         }],
     }
+}
+
+fn pointer_nested_cowalk_program(stream_count: usize) -> MirProgram {
+    pointer_nested_cowalk_program_with_pressure(stream_count, 0)
+}
+
+fn pointer_nested_cowalk_program_with_pressure(
+    stream_count: usize,
+    pressure_local_count: usize,
+) -> MirProgram {
+    // Build a re-entered inner loop where each pointer-backed matrix stream is
+    // read exactly once per column. Varying only the stream count isolates the
+    // paired-cursor profitability gate; optional exit-live locals exercise its
+    // register-pressure boundary without changing the address shape.
+    let mut locals = Arena::new();
+    let i = push_i32_local(&mut locals, "i");
+    let j = push_i32_local(&mut locals, "j");
+    let sum = push_i32_local(&mut locals, "sum");
+    let outer_cmp = push_temp_i32_local(&mut locals, "outer_cmp");
+    let inner_cmp = push_temp_i32_local(&mut locals, "inner_cmp");
+    let next_j = push_temp_i32_local(&mut locals, "next_j");
+    let next_i = push_temp_i32_local(&mut locals, "next_i");
+    let bases = (0..stream_count)
+        .map(|index| push_temp_pointer_local(&mut locals, &format!("base{index}")))
+        .collect::<Vec<_>>();
+    let pressure_locals = (0..pressure_local_count)
+        .map(|index| push_temp_i32_local(&mut locals, &format!("pressure{index}")))
+        .collect::<Vec<_>>();
+    let mut blocks = Arena::new();
+
+    let mut entry = vec![assign_i32(i, 0), assign_i32(sum, 0)];
+    for (index, base) in bases.iter().copied().enumerate() {
+        entry.push(Statement::Assign {
+            place: Place::Local(base),
+            rvalue: Rvalue::AddressOf(Place::Global(SymbolId::from_raw((index + 1) as u32))),
+        });
+    }
+    for (value, local) in pressure_locals.iter().copied().enumerate() {
+        entry.push(assign_i32(local, value as i32));
+    }
+    blocks.push(BasicBlock {
+        statements: entry,
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(outer_cmp),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(i), const_i32(4)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(outer_cmp),
+            false_target: BasicBlockId::from_raw(6),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(j, 0)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(inner_cmp),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(j), const_i32(9)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(inner_cmp),
+            false_target: BasicBlockId::from_raw(5),
+            true_target: BasicBlockId::from_raw(4),
+        },
+    });
+    let mut body = bases
+        .iter()
+        .copied()
+        .map(|base| Statement::Assign {
+            place: Place::Local(sum),
+            rvalue: binary_i32(
+                MirBinaryOp::Add,
+                copy_local(sum),
+                copy_place(indexed_pointer_row_place(base, i, j)),
+            ),
+        })
+        .collect::<Vec<_>>();
+    body.extend([
+        Statement::Assign {
+            place: Place::Local(next_j),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_local(j), const_i32(1)),
+        },
+        Statement::Assign {
+            place: Place::Local(j),
+            rvalue: Rvalue::Use(copy_local(next_j)),
+        },
+    ]);
+    blocks.push(BasicBlock {
+        statements: body,
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(next_i),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(i), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(i),
+                rvalue: Rvalue::Use(copy_local(next_i)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    let pressure_uses = pressure_locals
+        .iter()
+        .copied()
+        .map(|local| Statement::Assign {
+            place: Place::Local(sum),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_local(sum), copy_local(local)),
+        })
+        .collect();
+    blocks.push(BasicBlock {
+        statements: pressure_uses,
+        terminator: Terminator::Return(Some(copy_local(sum))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    program.globals = (0..stream_count)
+        .map(|index| i32_array_global(SymbolId::from_raw((index + 1) as u32), 4096))
+        .collect();
+    program
 }
 
 fn i32_global(symbol: SymbolId) -> MirGlobal {

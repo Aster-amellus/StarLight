@@ -25,6 +25,9 @@ pub(super) struct Candidate {
     /// True only when this stream needs the mixed co-walk profitability rule.
     /// The rewrite stage uses it to enforce the cursor cap after coalescing.
     pub admitted_as_mixed_cowalk: bool,
+    /// True only when two single-use nested streams are profitable together.
+    /// Keeping this separate preserves useful rejection/pressure diagnostics.
+    pub admitted_as_paired_cowalk: bool,
     // PERF: Affine-prefix canonicalization can synthesize a nested target for
     // a flat source access. Preserve source shape so that synthetic nesting
     // cannot qualify as the stronger mixed co-walk profitability anchor.
@@ -139,9 +142,11 @@ pub(super) fn collect_candidates(
             && profitable_single_use_nested_candidate(candidate)
             && candidate_has_nested_source_base(candidate)
     });
-    let mixed_single_use_nested_cowalk_count = by_key
-        .values()
-        .filter(|candidate| candidate_is_single_use_nested_cowalk(candidate))
+    let single_use_nested_cowalk_count = by_key
+        .iter()
+        .filter(|(key, candidate)| {
+            !invalid_keys.contains(*key) && candidate_is_single_use_nested_cowalk(candidate)
+        })
         .count();
     // PERF: A nested single-use stream currently costs four address ALU
     // instructions per inner-loop iteration on RV64GC. When either a repeated
@@ -150,7 +155,16 @@ pub(super) fn collect_candidates(
     // rebuild with one pointer add while adding only one live pointer.
     let allow_single_use_mixed_cowalk = min_use_count > 1
         && (has_repeated_use_cowalk_anchor || has_strided_nested_anchor)
-        && mixed_single_use_nested_cowalk_count == 1;
+        && single_use_nested_cowalk_count == 1;
+    // PERF: After invariant row bases are available, two nested stride-one
+    // streams each cost an RV64GC scale-plus-add per iteration. Advancing two
+    // cursors costs two addi instructions, so the exact pair saves two dynamic
+    // address instructions while keeping live-pointer growth bounded. The
+    // rewrite preserves access order and therefore needs no alias assumption.
+    // Count only legality-surviving keys so an invalid second stream cannot
+    // accidentally admit the remaining stream as a singleton.
+    let allow_single_use_paired_cowalk =
+        min_use_count > 1 && single_use_nested_cowalk_count == 2 && by_key.len() <= 4;
     by_key
         .into_iter()
         .filter_map(|(key, mut candidate)| {
@@ -160,9 +174,11 @@ pub(super) fn collect_candidates(
                 allow_single_use_cowalk && candidate_is_single_use_cowalk(&candidate);
             let profitable_mixed_cowalk_single_use =
                 allow_single_use_mixed_cowalk && candidate_is_single_use_nested_cowalk(&candidate);
+            let profitable_paired_cowalk_single_use =
+                allow_single_use_paired_cowalk && candidate_is_single_use_nested_cowalk(&candidate);
             let profitable_store_single_use =
                 min_use_count > 1 && profitable_single_use_store_candidate(&candidate);
-            let accepted_without_mixed = !invalid_keys.contains(&key)
+            let accepted_without_optional_cowalk = !invalid_keys.contains(&key)
                 && (candidate.use_count >= min_use_count
                     || profitable_single_use
                     || profitable_cowalk_single_use
@@ -177,17 +193,22 @@ pub(super) fn collect_candidates(
                     || profitable_single_use
                     || profitable_cowalk_single_use
                     || profitable_mixed_cowalk_single_use
+                    || profitable_paired_cowalk_single_use
                     || profitable_store_single_use)
                 && (allow_single_use_candidates
                     || candidate.use_count >= 2
                     || profitable_single_use
                     || profitable_cowalk_single_use
                     || profitable_mixed_cowalk_single_use
+                    || profitable_paired_cowalk_single_use
                     || profitable_store_single_use);
             if !accepted {
                 return None;
             }
-            candidate.admitted_as_mixed_cowalk = !accepted_without_mixed;
+            candidate.admitted_as_mixed_cowalk =
+                !accepted_without_optional_cowalk && profitable_mixed_cowalk_single_use;
+            candidate.admitted_as_paired_cowalk =
+                !accepted_without_optional_cowalk && profitable_paired_cowalk_single_use;
             Some(candidate)
         })
         .collect()
@@ -312,6 +333,7 @@ fn collect_place_candidates(
             element,
             use_count: 0,
             admitted_as_mixed_cowalk: false,
+            admitted_as_paired_cowalk: false,
             source_has_nested_base,
             write_count: 0,
             fill_write_count: 0,

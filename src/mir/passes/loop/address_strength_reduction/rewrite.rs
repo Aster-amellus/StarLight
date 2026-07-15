@@ -37,6 +37,7 @@ pub(super) struct RewriteStats {
     pub coalesced: usize,
     pub mixed_candidates_dropped: usize,
     pub mixed_candidates_retained: usize,
+    pub paired_candidates_retained: usize,
     pub shadowed_cursor_candidates_pruned: usize,
 }
 
@@ -98,10 +99,10 @@ pub(super) fn apply(
     {
         // PERF: Profitability is decided on raw Place keys, but adjacent lanes
         // can later share one cursor through an imm12 prefix offset. Gate the
-        // optional mixed co-walker on the number of cursors that actually remain
-        // after that coalescing. If it would exceed the established four-cursor
-        // reserve, discard only the optional stream and preserve every candidate
-        // that was independently profitable.
+        // optional mixed co-walker on the number of cursors that actually
+        // remain after that coalescing. The paired cohort is admitted only when
+        // the raw candidate count is already at most four, so it cannot reach
+        // this post-coalescing overflow path.
         mixed_candidates_dropped = admitted_candidates
             .iter()
             .filter(|candidate| candidate.admitted_as_mixed_cowalk)
@@ -126,6 +127,10 @@ pub(super) fn apply(
     let mixed_candidates_retained = candidates
         .iter()
         .filter(|candidate| candidate.admitted_as_mixed_cowalk)
+        .count();
+    let paired_candidates_retained = candidates
+        .iter()
+        .filter(|candidate| candidate.admitted_as_paired_cowalk)
         .count();
     for candidate in &mut candidates {
         candidate.ptr = function.locals.push(LocalDecl {
@@ -195,6 +200,7 @@ pub(super) fn apply(
         coalesced,
         mixed_candidates_dropped,
         mixed_candidates_retained,
+        paired_candidates_retained,
         shadowed_cursor_candidates_pruned: prepared.shadowed_cursor_candidates_pruned,
     })
 }

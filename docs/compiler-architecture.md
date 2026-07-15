@@ -1030,7 +1030,13 @@ RISC-V backend: target-specific peephole and ABI lowering
   每轮重复 row-base 和 column offset 计算；此外，如果同一 induction 已有一个
   原始地址形状确为 nested、stride 大于 1 且自身可盈利的 single-use row cursor，
   则最多额外接纳一个 nested stride-1 co-walker；flat affine prefix 在规范化后
-  形成的合成 nested target 不具备 anchor 资格，整个 cohort 仍受 4 个实际
+  形成的合成 nested target 不具备 anchor 资格。对于 inlined pointer 参数常见的
+  两条 nested stride-1 单次访问流，pass 还会在候选总数不超过 4 时只接纳“恰好
+  两条”的成对 cohort：两个递推 `addi` 取代两组每轮 `slli + add`，而单条或三条
+  这种可选流仍拒绝；计数会先排除 induction 更新后才出现的非法 key，避免合法流
+  与非法流凑成伪 pair。成对 cohort 还要求现有 MIR integer/pointer peak-live 加上
+  新增可选游标后不超过 20，为 GreedyRA 的 25 个整数寄存器保留 5 个后端临时量。
+  整个 cohort 仍受 4 个实际
   loop-carried cursor 上限约束。这个上限在 constant-prefix 合并后计算；rewrite
   会先在克隆 statement 上执行与正式改写相同的 place 选择，删除已被完整 nested
   cursor 遮蔽、正式改写后不会出现的 parent cursor（例如 `A[k]` 位于已改写的
@@ -1054,8 +1060,16 @@ RISC-V backend: target-specific peephole and ABI lowering
   另一个访问固定复用删除候选时选中的同一 anchor。侧路定义、多定义、seed 前
   root 改写、不同 base/stride 和超出 immediate 范围的候选保持独立，
   `constant_prefix_cursors_coalesced` 记录实际合并数，
-  `shadowed_cursor_candidates_pruned` 与 `mixed_cowalk_candidates_retained/dropped`
-  记录寄存器压力门的最终决策。该 pass
+  `shadowed_cursor_candidates_pruned`、`mixed_cowalk_candidates_retained/dropped` 与
+  `paired_nested_cowalk_candidates_retained` 记录游标筛选的最终决策；
+  `paired_nested_cowalk_candidates_rejected_pressure` 记录压力拒绝数。
+  后续 copy propagation 把 `AddressOf(Deref(pointer))` 归一为同一个 pointer copy，
+  并把该副本传播进解引用；这条恒等式不访问内存，用于避免 cursor 改写后重新留下
+  后端 `mv`。在 h-10-01/02/03 的 TRSM 热循环中，稳态汇编从每 inner iteration
+  11 条降到 9 条，无新增 spill，frame 保持 48B；7 批、每批 10 次的 QEMU SysY
+  timer 中位数变化为 -0.13%/-0.10%/-0.09%，处于本地噪声内，因此该变换的接受
+  依据是已证明的动态地址指令删除和 BOOM v3 前端/整数发射减压，而不是 QEMU
+  wall-time 声称。该 pass
   还请求 `LoopAccessAnalysis` 并记录 `loop_accesses_seen`，用于判断真实
   performance case 中有多少 indexed access 已进入 affine memory-access 事实链；
 - `IndVarSimplify` / `indvars`：消费 `ScevAnalysis` 的 `{start,+,step}`，只在

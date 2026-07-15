@@ -14,6 +14,7 @@ use std::collections::HashSet;
 use crate::error::CompileError;
 use crate::mir::analysis::scev::ScevAnalysis;
 use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
+use crate::mir::core::liveness::peak_integer_pressure;
 use crate::mir::core::loop_facts::{is_innermost_loop, loop_contains_call, loop_local_def_counts};
 use crate::mir::core::loop_shape::unique_goto_preheader;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
@@ -27,6 +28,10 @@ use crate::mir::{MirFunction, MirProgram};
 pub struct LoopStrengthReduce;
 
 const MAX_LOOP_ADDRESS_BLOCKS: usize = 8;
+// PERF: GreedyRA exposes 25 allocatable integer registers. A paired cohort can
+// add two loop-carried pointers; cap the projected MIR peak at 20 so address
+// lowering and Machine combines retain five registers before final RA audit.
+const MAX_PAIRED_COWALK_MIR_INTEGER_PRESSURE: usize = 20;
 
 impl MirPass for LoopStrengthReduce {
     fn info(&self) -> PassInfo {
@@ -132,7 +137,7 @@ fn optimize_loop(
             &affine_defs,
         );
         counters.add("rejected_preupdated_induction", invalid_keys.len());
-        let candidates = candidate::collect_candidates(
+        let mut candidates = candidate::collect_candidates(
             function,
             natural_loop,
             induction.local,
@@ -141,6 +146,27 @@ fn optimize_loop(
             &invalid_keys,
             if reentry.reaches_preheader { 2 } else { 1 },
         );
+        let paired_candidates = candidates
+            .iter()
+            .filter(|candidate| candidate.admitted_as_paired_cowalk)
+            .count();
+        if paired_candidates > 0 {
+            counters.inc("paired_nested_cowalk_pressure_checks");
+            let existing_pressure = peak_integer_pressure(function, cfg, &loop_blocks);
+            counters.add(
+                "paired_nested_cowalk_existing_integer_pressure",
+                existing_pressure,
+            );
+            if existing_pressure.saturating_add(paired_candidates)
+                > MAX_PAIRED_COWALK_MIR_INTEGER_PRESSURE
+            {
+                candidates.retain(|candidate| !candidate.admitted_as_paired_cowalk);
+                counters.add(
+                    "paired_nested_cowalk_candidates_rejected_pressure",
+                    paired_candidates,
+                );
+            }
+        }
         counters.add(
             "single_use_cowalk_candidates",
             candidates
@@ -180,6 +206,10 @@ fn optimize_loop(
             counters.add(
                 "mixed_cowalk_candidates_retained",
                 rewrite_stats.mixed_candidates_retained,
+            );
+            counters.add(
+                "paired_nested_cowalk_candidates_retained",
+                rewrite_stats.paired_candidates_retained,
             );
             counters.add(
                 "shadowed_cursor_candidates_pruned",
