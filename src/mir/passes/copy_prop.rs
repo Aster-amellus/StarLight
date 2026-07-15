@@ -56,6 +56,7 @@ fn propagate_block(
             Statement::Assign { place, rvalue } => {
                 rewrite_place_operands(place, &copies);
                 rewrite_rvalue_operands(rvalue, &copies);
+                canonicalize_address_of_deref(rvalue, counters);
                 if let Place::Local(local) = place {
                     kill_local(*local, &mut copies);
                     if !address_taken.contains(local) {
@@ -160,12 +161,35 @@ fn rewrite_operand(operand: &mut Operand, copies: &BTreeMap<LocalId, Operand>) {
 
 fn rewrite_place_operands(place: &mut Place, copies: &BTreeMap<LocalId, Operand>) {
     match place {
-        Place::Local(_) | Place::Global(_) | Place::Deref(_) => {}
+        Place::Local(_) | Place::Global(_) => {}
+        Place::Deref(pointer) => {
+            let mut operand = Operand::Copy(Box::new(Place::Local(*pointer)));
+            rewrite_operand(&mut operand, copies);
+            let Operand::Copy(replacement) = operand else {
+                return;
+            };
+            let Place::Local(replacement) = replacement.as_ref() else {
+                return;
+            };
+            *pointer = *replacement;
+        }
         Place::Index { base, index, .. } => {
             rewrite_place_operands(base, copies);
             rewrite_operand(index, copies);
         }
     }
+}
+
+fn canonicalize_address_of_deref(rvalue: &mut Rvalue, counters: &mut PassCounters) {
+    let Rvalue::AddressOf(Place::Deref(pointer)) = rvalue else {
+        return;
+    };
+    let pointer = *pointer;
+    // PERF: `&*pointer` only reproduces the pointer value; it does not access
+    // memory. Exposing the identity as a copy lets this pass forward loop
+    // cursors into loads/stores instead of leaving a dynamic backend `mv`.
+    *rvalue = Rvalue::Use(Operand::Copy(Box::new(Place::Local(pointer))));
+    counters.inc("folded_address_of_deref");
 }
 
 fn simple_replacement(

@@ -6459,6 +6459,64 @@ fn copy_prop_driver_records_counters_and_invalidates_addresses() {
 }
 
 #[test]
+fn copy_prop_folds_address_of_deref_and_forwards_pointer_into_load() {
+    let mut locals = Arena::new();
+    let pointer = push_temp_pointer_local(&mut locals, "pointer");
+    let redundant_address = push_temp_pointer_local(&mut locals, "redundant_address");
+    let loaded = push_temp_i32_local(&mut locals, "loaded");
+    let global = SymbolId::from_raw(1);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(pointer),
+                rvalue: Rvalue::AddressOf(Place::Global(global)),
+            },
+            Statement::Assign {
+                place: Place::Local(redundant_address),
+                rvalue: Rvalue::AddressOf(Place::Deref(pointer)),
+            },
+            Statement::Assign {
+                place: Place::Local(loaded),
+                rvalue: Rvalue::Load(Place::Deref(redundant_address)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(loaded))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    program.globals.push(i32_array_global(global, 1));
+    let mut pass = CopyProp;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    let block = test_block(&program.functions[0], 0);
+    assert_eq!(
+        block.statements[1],
+        Statement::Assign {
+            place: Place::Local(redundant_address),
+            rvalue: Rvalue::Use(copy_local(pointer)),
+        }
+    );
+    assert_eq!(
+        block.statements[2],
+        Statement::Assign {
+            place: Place::Local(loaded),
+            rvalue: Rvalue::Load(Place::Deref(pointer)),
+        }
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("copy-propagation", "folded_address_of_deref"),
+        1
+    );
+    assert!(verify_mir_program(&program).is_ok());
+}
+
+#[test]
 fn copy_prop_does_not_forward_address_taken_local_across_store() {
     let mut locals = Arena::new();
     let x = push_i32_local(&mut locals, "x");
