@@ -159,6 +159,26 @@ LoopNest、LoopAccess、RangeFacts、AliasFacts、MemorySSA 和 ScalarEvolution�
 缓存失效会递归考虑 analysis 依赖：保留 MemorySSA 但不保留 CFG 或 AliasFacts 时，
 MemorySSA 也会失效。
 
+当前 MemorySSA-lite 求解时为 unknown-memory channel 与每个被跟踪的
+`MemoryKey` channel 分别维护 block-entry/block-exit state。可达 unique
+predecessor 的 reaching definition 首次出现分歧时，unknown-memory channel 与
+direct `MemoryKey::Global` channel 会在 block entry 建立由
+`(block, Option<MemoryKey>)` 标识的 `MemoryPhi`；该 ID 只在本次 analysis 的
+fixed-point 求解内保持稳定。其余非 Global exact-key channel 暂时保留原有的
+保守 `Unknown` join，避免在尚无合法消费者时建立大量无用 Phi。function entry
+使用有类型的 synthetic `Entry` incoming，因此 entry 同时是 loop header 时，
+可将初始内存状态与可达 backedge 一同合并；不可达前驱不参与 merge。求解完成后
+只保留 block-entry state、use stamp 与 Phi，edge/block-exit state 不进入 analysis
+snapshot。state cell、phi operand、merge-work visit 和 solver step 都有硬预算；
+任一预算超限或计数溢出都会产生 `is_complete() == false` 的空分析结果，依赖
+“无 clobber”结论的变换必须拒绝。
+
+这仍不是带 clobber walker 和 object/base epoch 的完整 MemorySSA。exact-key 与
+unknown-memory 两个 channel 的 stamp 可支撑现有保守查询，但稳定 Phi 身份当前
+只承诺给 direct-global key；具体变换仍须独立证明对象是标量。indexed/range PRE
+仍须独立的 overlap proof 或 object/base epoch，不能仅因存在 `MemoryPhi` 就获得
+合法性。
+
 Loop transforms that reorder iterations or statements must ask dependence
 analysis before changing order. A missing affine expression, unknown base
 object, unknown call side effect, or symbolic write overlap is a legality
@@ -1081,7 +1101,7 @@ RISC-V backend: target-specific peephole and ABI lowering
 移除。后续如果要恢复某类热点优化，应先接入通用分析、pass stats 和独立
 benchmark 证据，而不是把源码名字或样例形态写死进默认 pipeline。
 
-后续升级应继续沿着当前边界推进：MemorySSA clobber query、复杂 AA、
+后续升级应继续沿着当前边界推进：MemorySSA clobber walker / object-base epoch、复杂 AA、
 loop-nest transform、Presburger-backed dependence、live-range splitting、
 RVV reserve path 和更强 scheduler 都需要先补 legality、成本模型、pass stats
 和独立回归测试。不要把源码名字或样例形态写死进默认 pipeline。

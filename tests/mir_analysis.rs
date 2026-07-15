@@ -2,7 +2,8 @@ use starlight_compiler::collection::Arena;
 use starlight_compiler::hir::{ConstValue, FunctionSig, HirType, ParamSig, ScalarType, SymbolId};
 use starlight_compiler::mir::analysis::alias::{AliasFacts, MemoryBase, MemoryKey};
 use starlight_compiler::mir::analysis::memory_ssa::{
-    MemoryAccess, MemoryAccessKind, MemoryLocation, MemorySsaLite, ReachingMemoryDef,
+    MemoryAccess, MemoryAccessKind, MemoryLocation, MemoryPhiId, MemoryPhiIncoming, MemorySsaLite,
+    ReachingMemoryDef,
 };
 use starlight_compiler::mir::analysis::range::{IntRangeFact, RangeFacts};
 use starlight_compiler::mir::analysis::scev::{ScevAnalysis, ScevValue};
@@ -1154,7 +1155,403 @@ fn memory_ssa_marks_calls_as_unknown_clobbers() {
 }
 
 #[test]
-fn memory_ssa_joins_distinct_reaching_defs_to_unknown() {
+fn memory_ssa_builds_exact_key_phi_for_diamond() {
+    let global = SymbolId::from_raw(7);
+    let mut locals = Arena::new();
+    let cond = push_local(&mut locals, "cond", MirType::I32, None);
+    let value = push_local(&mut locals, "value", MirType::I32, None);
+    let branch_local = push_local(&mut locals, "branch_local", MirType::I32, None);
+    let joined_local = push_local(&mut locals, "joined_local", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(cond))),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Global(global),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(1))),
+            },
+            Statement::Assign {
+                place: Place::Local(branch_local),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(2))),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(value),
+                rvalue: Rvalue::Load(Place::Global(global)),
+            },
+            Statement::Assign {
+                place: Place::Local(joined_local),
+                rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(branch_local)))),
+            },
+        ],
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(value))))),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::I32,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+
+    let memory = memory_ssa(&function);
+    let global_key = MemoryKey::Global(global.raw());
+    let store = find_memory_def(
+        &memory,
+        MemoryLocation::Statement { block: 2, index: 0 },
+        Some(&global_key),
+        false,
+    );
+    let joined_load = find_memory_use(
+        &memory,
+        MemoryLocation::Statement { block: 3, index: 0 },
+        &global_key,
+    );
+    let MemoryAccessKind::Use { stamp, .. } = &joined_load.kind else {
+        panic!("expected joined global access to be a use");
+    };
+    assert_eq!(stamp.unknown, ReachingMemoryDef::Entry);
+    let Some(key_def) = stamp.key else {
+        panic!("expected an exact-key reaching definition");
+    };
+    let phi_id = expect_memory_phi(key_def);
+    let Some(phi) = memory.phi(phi_id) else {
+        panic!("missing exact-key memory phi {phi_id:?}");
+    };
+    assert_eq!(phi.id, phi_id);
+    assert_eq!(phi.block, BasicBlockId::from_raw(3));
+    assert_eq!(phi.key, Some(global_key.clone()));
+    assert_eq!(
+        phi.incomings.as_slice(),
+        &[
+            (
+                MemoryPhiIncoming::Block(BasicBlockId::from_raw(1)),
+                ReachingMemoryDef::Entry,
+            ),
+            (
+                MemoryPhiIncoming::Block(BasicBlockId::from_raw(2)),
+                ReachingMemoryDef::Access(store.id),
+            ),
+        ]
+    );
+    assert_eq!(memory.phis().len(), 1);
+
+    // Direct-global Phi identity is the admitted analysis boundary; consumers
+    // still prove scalar type separately. Locals keep the conservative join
+    // until a pass needs their identity, preventing loop-local Phi explosion.
+    let local_key = MemoryKey::Local(branch_local.raw());
+    let local_use = find_memory_use(
+        &memory,
+        MemoryLocation::Statement { block: 3, index: 1 },
+        &local_key,
+    );
+    let MemoryAccessKind::Use {
+        stamp: local_stamp, ..
+    } = &local_use.kind
+    else {
+        panic!("expected joined local access to be a use");
+    };
+    assert_eq!(local_stamp.key, Some(ReachingMemoryDef::Unknown));
+    assert!(
+        memory
+            .phis()
+            .iter()
+            .all(|candidate| candidate.key.as_ref() != Some(&local_key))
+    );
+}
+
+#[test]
+fn memory_ssa_keeps_common_def_isolated_from_other_key_phi() {
+    let common_global = SymbolId::from_raw(7);
+    let other_global = SymbolId::from_raw(8);
+    let mut locals = Arena::new();
+    let cond = push_local(&mut locals, "cond", MirType::I32, None);
+    let common_value = push_local(&mut locals, "common_value", MirType::I32, None);
+    let other_value = push_local(&mut locals, "other_value", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Global(common_global),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(11))),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(cond))),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Global(other_global),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(13))),
+        }],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(common_value),
+                rvalue: Rvalue::Load(Place::Global(common_global)),
+            },
+            Statement::Assign {
+                place: Place::Local(other_value),
+                rvalue: Rvalue::Load(Place::Global(other_global)),
+            },
+        ],
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(common_value))))),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::I32,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+
+    let memory = memory_ssa(&function);
+    let common_key = MemoryKey::Global(common_global.raw());
+    let other_key = MemoryKey::Global(other_global.raw());
+    let common_store = find_memory_def(
+        &memory,
+        MemoryLocation::Statement { block: 0, index: 0 },
+        Some(&common_key),
+        false,
+    );
+    let other_store = find_memory_def(
+        &memory,
+        MemoryLocation::Statement { block: 2, index: 0 },
+        Some(&other_key),
+        false,
+    );
+    let common_load = find_memory_use(
+        &memory,
+        MemoryLocation::Statement { block: 3, index: 0 },
+        &common_key,
+    );
+    let MemoryAccessKind::Use {
+        stamp: common_stamp,
+        ..
+    } = &common_load.kind
+    else {
+        panic!("expected common-global access to be a use");
+    };
+
+    // A definition shared by both edges stays exact even when another memory
+    // object needs a phi at the same join.
+    assert_eq!(common_stamp.unknown, ReachingMemoryDef::Entry);
+    assert_eq!(
+        common_stamp.key,
+        Some(ReachingMemoryDef::Access(common_store.id))
+    );
+
+    let other_load = find_memory_use(
+        &memory,
+        MemoryLocation::Statement { block: 3, index: 1 },
+        &other_key,
+    );
+    let MemoryAccessKind::Use {
+        stamp: other_stamp, ..
+    } = &other_load.kind
+    else {
+        panic!("expected other-global access to be a use");
+    };
+    assert_eq!(other_stamp.unknown, ReachingMemoryDef::Entry);
+    let Some(other_key_def) = other_stamp.key else {
+        panic!("expected other-global exact-key reaching definition");
+    };
+    let phi_id = expect_memory_phi(other_key_def);
+    let Some(phi) = memory.phi(phi_id) else {
+        panic!("missing other-key memory phi {phi_id:?}");
+    };
+    assert_eq!(phi.key, Some(other_key));
+    assert_eq!(
+        phi.incomings.as_slice(),
+        &[
+            (
+                MemoryPhiIncoming::Block(BasicBlockId::from_raw(1)),
+                ReachingMemoryDef::Entry,
+            ),
+            (
+                MemoryPhiIncoming::Block(BasicBlockId::from_raw(2)),
+                ReachingMemoryDef::Access(other_store.id),
+            ),
+        ]
+    );
+    assert_eq!(memory.phis().len(), 1);
+}
+
+#[test]
+fn memory_ssa_keeps_loop_phi_stable_across_backedge() {
+    let global = SymbolId::from_raw(7);
+    let untouched_global = SymbolId::from_raw(8);
+    let mut locals = Arena::new();
+    let cond = push_local(&mut locals, "cond", MirType::I32, None);
+    let value = push_local(&mut locals, "value", MirType::I32, None);
+    let exit_value = push_local(&mut locals, "exit_value", MirType::I32, None);
+    let untouched_value = push_local(&mut locals, "untouched_value", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(value),
+            rvalue: Rvalue::Load(Place::Global(global)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(cond))),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Global(global),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(17))),
+        }],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(exit_value),
+                rvalue: Rvalue::Load(Place::Global(global)),
+            },
+            Statement::Assign {
+                place: Place::Local(untouched_value),
+                rvalue: Rvalue::Load(Place::Global(untouched_global)),
+            },
+        ],
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(exit_value))))),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::I32,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+
+    let memory = memory_ssa(&function);
+    let global_key = MemoryKey::Global(global.raw());
+    let untouched_key = MemoryKey::Global(untouched_global.raw());
+    let backedge_store = find_memory_def(
+        &memory,
+        MemoryLocation::Statement { block: 2, index: 0 },
+        Some(&global_key),
+        false,
+    );
+    let header_load = find_memory_use(
+        &memory,
+        MemoryLocation::Statement { block: 1, index: 0 },
+        &global_key,
+    );
+    let MemoryAccessKind::Use { stamp, .. } = &header_load.kind else {
+        panic!("expected loop-header global access to be a use");
+    };
+    assert_eq!(stamp.unknown, ReachingMemoryDef::Entry);
+    let Some(key_def) = stamp.key else {
+        panic!("expected loop-header exact-key reaching definition");
+    };
+    let phi_id = expect_memory_phi(key_def);
+    let Some(phi) = memory.phi(phi_id) else {
+        panic!("missing loop-header memory phi {phi_id:?}");
+    };
+    assert_eq!(phi.block, BasicBlockId::from_raw(1));
+    assert_eq!(phi.key, Some(global_key.clone()));
+    assert_eq!(
+        phi.incomings.as_slice(),
+        &[
+            (
+                MemoryPhiIncoming::Block(BasicBlockId::from_raw(0)),
+                ReachingMemoryDef::Entry,
+            ),
+            (
+                MemoryPhiIncoming::Block(BasicBlockId::from_raw(2)),
+                ReachingMemoryDef::Access(backedge_store.id),
+            ),
+        ]
+    );
+    assert_eq!(
+        memory
+            .phis()
+            .iter()
+            .filter(|candidate| {
+                candidate.block == BasicBlockId::from_raw(1)
+                    && candidate.key.as_ref() == Some(&global_key)
+            })
+            .count(),
+        1
+    );
+
+    // Both the header use and its dominated exit use must refer to the same
+    // stable Phi ID after the backedge reaches the fixed point.
+    let exit_load = find_memory_use(
+        &memory,
+        MemoryLocation::Statement { block: 3, index: 0 },
+        &global_key,
+    );
+    let MemoryAccessKind::Use {
+        stamp: exit_stamp, ..
+    } = &exit_load.kind
+    else {
+        panic!("expected loop-exit global access to be a use");
+    };
+    assert_eq!(exit_stamp.key, Some(ReachingMemoryDef::Phi(phi_id)));
+
+    let untouched_load = find_memory_use(
+        &memory,
+        MemoryLocation::Statement { block: 3, index: 1 },
+        &untouched_key,
+    );
+    let MemoryAccessKind::Use {
+        stamp: untouched_stamp,
+        ..
+    } = &untouched_load.kind
+    else {
+        panic!("expected untouched-global access to be a use");
+    };
+    assert_eq!(untouched_stamp.unknown, ReachingMemoryDef::Entry);
+    assert_eq!(untouched_stamp.key, Some(ReachingMemoryDef::Entry));
+}
+
+#[test]
+fn memory_ssa_builds_unknown_channel_phi_for_call_edge() {
     let global = SymbolId::from_raw(7);
     let mut locals = Arena::new();
     let cond = push_local(&mut locals, "cond", MirType::I32, None);
@@ -1174,11 +1571,13 @@ fn memory_ssa_joins_distinct_reaching_defs_to_unknown() {
         terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
     });
     blocks.push(BasicBlock {
-        statements: vec![Statement::Assign {
-            place: Place::Global(global),
-            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(1))),
-        }],
-        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+        statements: Vec::new(),
+        terminator: Terminator::Call {
+            callee: SymbolId::from_raw(99),
+            args: Vec::new(),
+            destination: None,
+            target: BasicBlockId::from_raw(3),
+        },
     });
     blocks.push(BasicBlock {
         statements: vec![Statement::Assign {
@@ -1200,16 +1599,304 @@ fn memory_ssa_joins_distinct_reaching_defs_to_unknown() {
     };
 
     let memory = memory_ssa(&function);
+    let global_key = MemoryKey::Global(global.raw());
+    let call_def = find_memory_def(&memory, MemoryLocation::Terminator { block: 2 }, None, true);
     let joined_load = find_memory_use(
         &memory,
         MemoryLocation::Statement { block: 3, index: 0 },
-        &MemoryKey::Global(global.raw()),
+        &global_key,
     );
     let MemoryAccessKind::Use { stamp, .. } = &joined_load.kind else {
-        panic!("expected joined global access to be a use");
+        panic!("expected post-join global access to be a use");
+    };
+
+    // Calls advance only the may-alias channel here; the exact global channel
+    // remains at Entry and must not acquire a redundant phi.
+    assert_eq!(stamp.key, Some(ReachingMemoryDef::Entry));
+    let phi_id = expect_memory_phi(stamp.unknown);
+    let Some(phi) = memory.phi(phi_id) else {
+        panic!("missing unknown-channel memory phi {phi_id:?}");
+    };
+    assert_eq!(phi.block, BasicBlockId::from_raw(3));
+    assert_eq!(phi.key, None);
+    assert_eq!(
+        phi.incomings.as_slice(),
+        &[
+            (
+                MemoryPhiIncoming::Block(BasicBlockId::from_raw(1)),
+                ReachingMemoryDef::Entry,
+            ),
+            (
+                MemoryPhiIncoming::Block(BasicBlockId::from_raw(2)),
+                ReachingMemoryDef::Access(call_def.id),
+            ),
+        ]
+    );
+    assert_eq!(memory.phis().len(), 1);
+}
+
+#[test]
+fn memory_ssa_ignores_unreachable_clobber_predecessor() {
+    let global = SymbolId::from_raw(7);
+    let mut locals = Arena::new();
+    let value = push_local(&mut locals, "value", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(value),
+            rvalue: Rvalue::Load(Place::Global(global)),
+        }],
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(value))))),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Global(global),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(19))),
+        }],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::I32,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+
+    let memory = memory_ssa(&function);
+    let global_key = MemoryKey::Global(global.raw());
+    let joined_load = find_memory_use(
+        &memory,
+        MemoryLocation::Statement { block: 1, index: 0 },
+        &global_key,
+    );
+    let MemoryAccessKind::Use { stamp, .. } = &joined_load.kind else {
+        panic!("expected reachable global access to be a use");
+    };
+
+    // A structurally listed predecessor without an entry-reachable output
+    // state cannot contribute a runtime clobber or force a memory phi.
+    assert_eq!(stamp.unknown, ReachingMemoryDef::Entry);
+    assert_eq!(stamp.key, Some(ReachingMemoryDef::Entry));
+    assert!(memory.in_state(BasicBlockId::from_raw(2)).is_none());
+    assert!(memory.phis().is_empty());
+}
+
+#[test]
+fn memory_ssa_entry_loop_phi_keeps_synthetic_entry_incoming() {
+    let global = SymbolId::from_raw(7);
+    let mut locals = Arena::new();
+    let cond = push_local(&mut locals, "cond", MirType::I32, None);
+    let value = push_local(&mut locals, "value", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(value),
+            rvalue: Rvalue::Load(Place::Global(global)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(cond))),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Global(global),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(23))),
+        }],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(0)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(value))))),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::I32,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+
+    let memory = memory_ssa(&function);
+    assert!(memory.is_complete());
+    let global_key = MemoryKey::Global(global.raw());
+    let backedge_store = find_memory_def(
+        &memory,
+        MemoryLocation::Statement { block: 1, index: 0 },
+        Some(&global_key),
+        false,
+    );
+    let header_load = find_memory_use(
+        &memory,
+        MemoryLocation::Statement { block: 0, index: 0 },
+        &global_key,
+    );
+    let MemoryAccessKind::Use { stamp, .. } = &header_load.kind else {
+        panic!("expected entry-header global access to be a use");
     };
     assert_eq!(stamp.unknown, ReachingMemoryDef::Entry);
-    assert_eq!(stamp.key, Some(ReachingMemoryDef::Unknown));
+    let Some(key_def) = stamp.key else {
+        panic!("expected entry-header exact-key reaching definition");
+    };
+    let phi_id = expect_memory_phi(key_def);
+    let Some(phi) = memory.phi(phi_id) else {
+        panic!("missing entry-header memory phi {phi_id:?}");
+    };
+
+    // The function-entry fact is a real dataflow input, not a fabricated CFG
+    // predecessor block, so it remains distinguishable from the backedge.
+    assert_eq!(phi.block, BasicBlockId::from_raw(0));
+    assert_eq!(phi.key, Some(global_key.clone()));
+    assert_eq!(
+        phi.incomings.as_slice(),
+        &[
+            (MemoryPhiIncoming::Entry, ReachingMemoryDef::Entry),
+            (
+                MemoryPhiIncoming::Block(BasicBlockId::from_raw(1)),
+                ReachingMemoryDef::Access(backedge_store.id),
+            ),
+        ]
+    );
+    assert_eq!(
+        memory
+            .phis()
+            .iter()
+            .filter(|candidate| {
+                candidate.block == BasicBlockId::from_raw(0)
+                    && candidate.key.as_ref() == Some(&global_key)
+            })
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn memory_ssa_ignores_unreachable_predecessor_to_entry() {
+    let global = SymbolId::from_raw(7);
+    let mut locals = Arena::new();
+    let value = push_local(&mut locals, "value", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(value),
+            rvalue: Rvalue::Load(Place::Global(global)),
+        }],
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(value))))),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Global(global),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(29))),
+        }],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(0)),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::I32,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+
+    let memory = memory_ssa(&function);
+    assert!(memory.is_complete());
+    let global_key = MemoryKey::Global(global.raw());
+    let entry_load = find_memory_use(
+        &memory,
+        MemoryLocation::Statement { block: 0, index: 0 },
+        &global_key,
+    );
+    let MemoryAccessKind::Use { stamp, .. } = &entry_load.kind else {
+        panic!("expected entry global access to be a use");
+    };
+    assert_eq!(stamp.unknown, ReachingMemoryDef::Entry);
+    assert_eq!(stamp.key, Some(ReachingMemoryDef::Entry));
+    assert!(memory.in_state(BasicBlockId::from_raw(1)).is_none());
+    assert!(memory.phis().iter().all(|phi| {
+        phi.block != BasicBlockId::from_raw(0) || phi.key.as_ref() != Some(&global_key)
+    }));
+}
+
+#[test]
+fn memory_ssa_no_write_loop_avoids_target_key_phi() {
+    let global = SymbolId::from_raw(7);
+    let mut locals = Arena::new();
+    let cond = push_local(&mut locals, "cond", MirType::I32, None);
+    let value = push_local(&mut locals, "value", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(value),
+            rvalue: Rvalue::Load(Place::Global(global)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(cond))),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(value))))),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::I32,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+
+    let memory = memory_ssa(&function);
+    assert!(memory.is_complete());
+    let global_key = MemoryKey::Global(global.raw());
+    let header_load = find_memory_use(
+        &memory,
+        MemoryLocation::Statement { block: 1, index: 0 },
+        &global_key,
+    );
+    let MemoryAccessKind::Use { stamp, .. } = &header_load.kind else {
+        panic!("expected loop-header global access to be a use");
+    };
+    assert_eq!(stamp.unknown, ReachingMemoryDef::Entry);
+    assert_eq!(stamp.key, Some(ReachingMemoryDef::Entry));
+    assert!(memory.phis().iter().all(|phi| {
+        phi.block != BasicBlockId::from_raw(1) || phi.key.as_ref() != Some(&global_key)
+    }));
 }
 
 fn branch_join_function() -> MirFunction {
@@ -1553,6 +2240,13 @@ fn push_local(
 fn memory_ssa(function: &MirFunction) -> MemorySsaLite {
     let alias = AliasFacts::new(function);
     MemorySsaLite::new(function, &alias)
+}
+
+fn expect_memory_phi(def: ReachingMemoryDef) -> MemoryPhiId {
+    let ReachingMemoryDef::Phi(id) = def else {
+        panic!("expected memory phi, got {def:?}");
+    };
+    id
 }
 
 fn find_memory_use<'a>(
