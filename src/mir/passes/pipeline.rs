@@ -78,6 +78,10 @@ fn loop_pipeline() -> Vec<Box<dyn MirPass>> {
         // Correlate a proven first-iteration guard only after the main loop
         // fixed point. The following late SimplifyCfg removes the dead guard.
         Box::new(loop_first_guard::LoopFirstGuardPeel),
+        // PERF: Run after first-iteration peeling so wrapping a recursive call
+        // cannot hide the direct-call loop shape from that transform. Only a
+        // proven multi-trip, must-execute loop call receives entry guards.
+        Box::new(inline_small::InlineRecursiveGuards),
     ]
 }
 

@@ -879,6 +879,22 @@ RISC-V backend: target-specific peephole and ABI lowering
   CFG；变换只克隆一次 call edge 和至多 4 条 latch statement，使 steady path
   不再执行恒真的 compare/branch。call 参数同时受 8 个参数和 24 个 place/operand
   node 的增长预算约束；每个函数命中一次后立即停止，避免继续消费旧 CFG/SCEV；
+- `InlineRecursiveGuards` / `recursive-guard-partial-inlining`：紧接
+  `LoopFirstGuardPeel` 运行，只在大递归函数的入口存在至多 2 层、8 条 statement
+  的直接 base-return guard 时，把 guard 克隆到已证明重复执行的自递归 call 前。
+  guard 只能读取参数和前序 guard temp，只接受便宜的小立即数 i32 比较、加减、
+  位运算和移位；load/store、address、move、浮点、cast、乘除余均拒绝。候选 call
+  必须位于唯一 latch 的 canonical `{S,+,1}`、`i < U` natural loop 中并支配 latch，
+  loop 只能从 header 退出；从最后一个 entry guard 的 non-base continuation 出发，
+  任一可返回路径还必须先到达该 loop header，归纳变量取地址时同样拒绝。令稳态
+  call 次数为 `R = U-S`，只有保守递归树下界
+  `(R-1)*2 > params + guard_branches + 4*guard_statements` 成立才改写；右侧的 4 倍
+  权重覆盖 RV64GC 小立即数物化和 bool normalize，未计入的 ABI move 删除只作为
+  额外收益。每函数至多改写 2 个 site，新增上限为 10 blocks、32 locals 和
+  32 statements，并继续受 96 blocks、768 statements、256 locals 的函数总上限
+  约束。base 边直接接原 continuation，non-base 边保留 residual call，因此不会
+  复制大数组 body 或栈帧；`STARLIGHT_DISABLE_RECURSIVE_GUARD_INLINE` 可用于 on/off
+  汇编和 QEMU 二分；
 - `LoopModularRecurrenceCollapse`：在 late cleanup 的第二次 `SimplifyCfg` 后识别
   单块纯递推 `x = (x + C) % D` 与 0-based unit induction。它原样保留第一次
   wrapping add/remainder，再把有界的剩余迭代汇总为 `remaining*C`、一次 add 和

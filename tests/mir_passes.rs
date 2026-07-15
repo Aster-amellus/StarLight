@@ -25,7 +25,9 @@ use starlight_compiler::mir::passes::defer_zero_init::DeferZeroInit;
 use starlight_compiler::mir::passes::function_dce::FunctionDce;
 use starlight_compiler::mir::passes::if_to_switch::IfToSwitch;
 use starlight_compiler::mir::passes::inline_const_return::InlineConstReturn;
-use starlight_compiler::mir::passes::inline_small::{InlineSelfRecursiveOnce, InlineSmall};
+use starlight_compiler::mir::passes::inline_small::{
+    InlineRecursiveGuards, InlineSelfRecursiveOnce, InlineSmall,
+};
 use starlight_compiler::mir::passes::licm::LoopInvariantCodeMotion;
 use starlight_compiler::mir::passes::load_materialize::MaterializeRepeatedLoads;
 use starlight_compiler::mir::passes::load_store::LoadStoreForward;
@@ -8087,6 +8089,489 @@ fn inline_small_rejects_recursive_candidates() {
             Terminator::Call { callee, .. } if callee == recursive
         )
     }));
+}
+
+#[test]
+fn inline_recursive_guards_bypasses_direct_base_returns() {
+    let (mut program, recursive, _, _) = recursive_guard_test_program(0, 16, false);
+    let original_blocks = program.functions[0].blocks.len();
+
+    let mut pass = InlineRecursiveGuards;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    assert!(function.blocks.len() > original_blocks);
+    assert!(matches!(
+        test_block(function, 5).terminator,
+        Terminator::Goto(_)
+    ));
+    // The non-base edge retains one residual call; only the proven direct
+    // base-return edges bypass it.
+    assert_eq!(self_call_count(function, recursive), 1);
+}
+
+#[test]
+fn inline_recursive_guards_rejects_side_effecting_prefix() {
+    let (mut program, recursive, array, _) = recursive_guard_test_program(0, 16, false);
+    let Some(entry) = program.functions[0]
+        .blocks
+        .get_mut(BasicBlockId::from_raw(0))
+    else {
+        panic!("missing recursive test entry");
+    };
+    entry.statements.insert(0, zero_init_i32(array, 4));
+    let original_blocks = program.functions[0].blocks.len();
+
+    let mut pass = InlineRecursiveGuards;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    assert_eq!(function.blocks.len(), original_blocks);
+    assert!(matches!(
+        test_block(function, 5).terminator,
+        Terminator::Call { .. }
+    ));
+    assert_eq!(self_call_count(function, recursive), 1);
+}
+
+#[test]
+fn inline_recursive_guards_rejects_expensive_entry_guard() {
+    let (mut program, recursive, _, _) = recursive_guard_test_program(0, 16, false);
+    let bit = local_named(&program.functions[0], "bit");
+    let Statement::Assign { rvalue, .. } =
+        &mut test_block_mut(&mut program.functions[0], 0).statements[0]
+    else {
+        panic!("missing recursive entry comparison");
+    };
+    *rvalue = binary_i32(MirBinaryOp::Div, copy_local(bit), const_i32(1));
+    let original_blocks = program.functions[0].blocks.len();
+
+    let mut pass = InlineRecursiveGuards;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(program.functions[0].blocks.len(), original_blocks);
+    assert_eq!(self_call_count(&program.functions[0], recursive), 1);
+}
+
+#[test]
+fn inline_recursive_guards_rejects_materialized_guard_constant() {
+    let (mut program, recursive, _, _) = recursive_guard_test_program(0, 16, false);
+    let bit = local_named(&program.functions[0], "bit");
+    let Statement::Assign { rvalue, .. } =
+        &mut test_block_mut(&mut program.functions[0], 0).statements[0]
+    else {
+        panic!("missing recursive entry comparison");
+    };
+    *rvalue = binary_i32(MirBinaryOp::Eq, copy_local(bit), const_i32(50_000));
+    let original_blocks = program.functions[0].blocks.len();
+
+    let mut pass = InlineRecursiveGuards;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(program.functions[0].blocks.len(), original_blocks);
+    assert_eq!(self_call_count(&program.functions[0], recursive), 1);
+}
+
+#[test]
+fn inline_recursive_guards_requires_two_proven_loop_iterations() {
+    let (mut program, recursive, _, _) = recursive_guard_test_program(0, 1, false);
+    let original_blocks = program.functions[0].blocks.len();
+
+    let mut pass = InlineRecursiveGuards;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    assert_eq!(function.blocks.len(), original_blocks);
+    assert!(matches!(
+        test_block(function, 5).terminator,
+        Terminator::Call { .. }
+    ));
+    assert_eq!(self_call_count(function, recursive), 1);
+}
+
+#[test]
+fn inline_recursive_guards_rejects_unprofitable_binary_recursion() {
+    let (mut program, recursive, _, _) = recursive_guard_test_program(0, 2, false);
+    let original_blocks = program.functions[0].blocks.len();
+
+    let mut pass = InlineRecursiveGuards;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(program.functions[0].blocks.len(), original_blocks);
+    assert_eq!(self_call_count(&program.functions[0], recursive), 1);
+}
+
+#[test]
+fn inline_recursive_guards_charges_parameter_materialization() {
+    let (mut program, recursive, _, _) = recursive_guard_test_program(0, 9, false);
+    let original_blocks = program.functions[0].blocks.len();
+
+    let mut pass = InlineRecursiveGuards;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(program.functions[0].blocks.len(), original_blocks);
+    assert_eq!(self_call_count(&program.functions[0], recursive), 1);
+}
+
+#[test]
+fn inline_recursive_guards_charges_multi_instruction_rvalues() {
+    let (mut program, recursive, _, _) = recursive_guard_test_program(0, 11, false);
+    let bit = local_named(&program.functions[0], "bit");
+    let first = push_temp_i32_local(&mut program.functions[0].locals, "extra_guard_0");
+    let second = push_temp_i32_local(&mut program.functions[0].locals, "extra_guard_1");
+    let entry = test_block_mut(&mut program.functions[0], 0);
+    entry.statements.insert(
+        0,
+        Statement::Assign {
+            place: Place::Local(first),
+            rvalue: binary_i32(MirBinaryOp::Ge, copy_local(bit), const_i32(1)),
+        },
+    );
+    entry.statements.insert(
+        1,
+        Statement::Assign {
+            place: Place::Local(second),
+            rvalue: binary_i32(MirBinaryOp::Ge, copy_local(first), const_i32(1)),
+        },
+    );
+    let original_blocks = program.functions[0].blocks.len();
+
+    let mut pass = InlineRecursiveGuards;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(program.functions[0].blocks.len(), original_blocks);
+    assert_eq!(self_call_count(&program.functions[0], recursive), 1);
+}
+
+#[test]
+fn inline_recursive_guards_requires_loop_on_every_nonbase_path() {
+    let (mut program, recursive, _, _) = recursive_guard_test_program(0, 16, false);
+    let bit = local_named(&program.functions[0], "bit");
+    let left = local_named(&program.functions[0], "left");
+    let right = local_named(&program.functions[0], "right");
+    let bypass_call = program.functions[0].blocks.next_id();
+    let bypass_return = BasicBlockId::from_raw(bypass_call.raw() + 1);
+    program.functions[0].blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Call {
+            callee: recursive,
+            args: vec![copy_local(bit), copy_local(left), copy_local(right)],
+            destination: None,
+            target: bypass_return,
+        },
+    });
+    program.functions[0].blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+    test_block_mut(&mut program.functions[0], 3).terminator = Terminator::SwitchBool {
+        discr: copy_local(bit),
+        false_target: BasicBlockId::from_raw(4),
+        true_target: bypass_call,
+    };
+    let original_blocks = program.functions[0].blocks.len();
+
+    let mut pass = InlineRecursiveGuards;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(program.functions[0].blocks.len(), original_blocks);
+    assert_eq!(self_call_count(&program.functions[0], recursive), 2);
+}
+
+#[test]
+fn inline_recursive_guards_rejects_addressed_induction_start() {
+    let (mut program, recursive, _, _) = recursive_guard_test_program(0, 16, false);
+    let induction = local_named(&program.functions[0], "i");
+    let address = push_temp_pointer_local(&mut program.functions[0].locals, "i_address");
+    let preheader = test_block_mut(&mut program.functions[0], 3);
+    preheader.statements.push(Statement::Assign {
+        place: Place::Local(address),
+        rvalue: Rvalue::AddressOf(Place::Local(induction)),
+    });
+    preheader.statements.push(Statement::Store {
+        address: copy_local(address),
+        value: const_i32(16),
+        ty: ScalarType::I32,
+    });
+    let original_blocks = program.functions[0].blocks.len();
+
+    let mut pass = InlineRecursiveGuards;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(program.functions[0].blocks.len(), original_blocks);
+    assert_eq!(self_call_count(&program.functions[0], recursive), 1);
+}
+
+#[test]
+fn inline_recursive_guards_respects_parameter_growth_budget() {
+    let (mut program, recursive, _, _) = recursive_guard_test_program(6, 16, false);
+    let original_blocks = program.functions[0].blocks.len();
+
+    let mut pass = InlineRecursiveGuards;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    assert_eq!(function.blocks.len(), original_blocks);
+    assert!(matches!(
+        test_block(function, 5).terminator,
+        Terminator::Call { .. }
+    ));
+    assert_eq!(self_call_count(function, recursive), 1);
+}
+
+#[test]
+fn inline_recursive_guards_is_idempotent() {
+    let (mut program, _, _, _) = recursive_guard_test_program(0, 16, false);
+    let mut pass = InlineRecursiveGuards;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+    let blocks_after_first = program.functions[0].blocks.len();
+    let locals_after_first = program.functions[0].locals.len();
+
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(program.functions[0].blocks.len(), blocks_after_first);
+    assert_eq!(program.functions[0].locals.len(), locals_after_first);
+}
+
+#[test]
+fn inline_recursive_guards_materializes_move_arguments_once() {
+    let (mut program, recursive, _, _) = recursive_guard_test_program(0, 16, false);
+    let bit = local_named(&program.functions[0], "bit");
+    let Terminator::Call { args, .. } =
+        &mut test_block_mut(&mut program.functions[0], 5).terminator
+    else {
+        panic!("missing recursive call");
+    };
+    args[0] = Operand::Move(Box::new(Place::Local(bit)));
+
+    let mut pass = InlineRecursiveGuards;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    let moved_assignments = function
+        .blocks
+        .iter()
+        .flat_map(|(_, block)| block.statements.iter())
+        .filter(|statement| {
+            matches!(
+                statement,
+                Statement::Assign {
+                    rvalue: Rvalue::Use(Operand::Move(place)),
+                    ..
+                } if place.as_ref() == &Place::Local(bit)
+            )
+        })
+        .count();
+    assert_eq!(moved_assignments, 1);
+    assert!(function.blocks.iter().all(|(_, block)| {
+        !matches!(
+            &block.terminator,
+            Terminator::Call { callee, args, .. }
+                if *callee == recursive && args.iter().any(|arg| matches!(arg, Operand::Move(_)))
+        )
+    }));
+}
+
+#[test]
+fn inline_recursive_guards_writes_nonvoid_base_result() {
+    let (mut program, _, _, result) = recursive_guard_test_program(0, 16, true);
+    let Some(result) = result else {
+        panic!("missing recursive result local");
+    };
+
+    let mut pass = InlineRecursiveGuards;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+
+    let base_assignments = program.functions[0]
+        .blocks
+        .iter()
+        .flat_map(|(_, block)| block.statements.iter())
+        .filter(|statement| {
+            matches!(
+                statement,
+                Statement::Assign {
+                    place: Place::Local(destination),
+                    rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(7))),
+                } if *destination == result
+            )
+        })
+        .count();
+    assert_eq!(base_assignments, 2);
+}
+
+fn recursive_guard_test_program(
+    extra_params: usize,
+    upper_bound: i32,
+    nonvoid: bool,
+) -> (MirProgram, SymbolId, LocalId, Option<LocalId>) {
+    let mut symbols = SymbolTable::new();
+    let signature = FunctionSig {
+        ret: if nonvoid { HirType::I32 } else { HirType::Void },
+        params: vec![ParamSig::scalar(HirType::I32); 3 + extra_params],
+    };
+    let recursive = symbols.alloc(function_symbol("recursive", signature.clone()));
+
+    let mut locals = Arena::new();
+    let bit = push_param_i32_local(&mut locals, "bit");
+    let left = push_param_i32_local(&mut locals, "left");
+    let right = push_param_i32_local(&mut locals, "right");
+    let mut call_args = vec![copy_local(bit), copy_local(left), copy_local(right)];
+    for index in 0..extra_params {
+        let param = push_param_i32_local(&mut locals, &format!("extra_{index}"));
+        call_args.push(copy_local(param));
+    }
+    let array = push_i32_array_local(&mut locals, "scratch", 4);
+    let bit_is_base = push_temp_i32_local(&mut locals, "bit_is_base");
+    let next_left = push_temp_i32_local(&mut locals, "next_left");
+    let range_is_base = push_temp_i32_local(&mut locals, "range_is_base");
+    let induction = push_i32_local(&mut locals, "i");
+    let loop_condition = push_temp_i32_local(&mut locals, "loop_condition");
+    let next_induction = push_temp_i32_local(&mut locals, "next_induction");
+    let result = nonvoid.then(|| push_temp_i32_local(&mut locals, "result"));
+
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(bit_is_base),
+            rvalue: binary_i32(MirBinaryOp::Eq, copy_local(bit), const_i32(-1)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(bit_is_base),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(next_left),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(left), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(range_is_base),
+                rvalue: binary_i32(MirBinaryOp::Ge, copy_local(next_left), copy_local(right)),
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(range_is_base),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(nonvoid.then(|| const_i32(7))),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![zero_init_i32(array, 4), assign_i32(induction, 0)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(4)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(loop_condition),
+            rvalue: binary_i32(
+                MirBinaryOp::Lt,
+                copy_local(induction),
+                const_i32(upper_bound),
+            ),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(loop_condition),
+            false_target: BasicBlockId::from_raw(7),
+            true_target: BasicBlockId::from_raw(5),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Call {
+            callee: recursive,
+            args: call_args,
+            destination: result.map(Place::Local),
+            target: BasicBlockId::from_raw(6),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(next_induction),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(induction), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(induction),
+                rvalue: Rvalue::Use(copy_local(next_induction)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(4)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(nonvoid.then(|| const_i32(0))),
+    });
+
+    (
+        MirProgram {
+            symbols,
+            globals: Vec::new(),
+            functions: vec![MirFunction {
+                symbol: recursive,
+                sig: signature,
+                locals,
+                blocks,
+                entry: BasicBlockId::from_raw(0),
+            }],
+        },
+        recursive,
+        array,
+        result,
+    )
 }
 
 #[test]
