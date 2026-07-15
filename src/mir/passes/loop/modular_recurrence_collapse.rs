@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::{Cfg, NaturalLoop};
+use crate::mir::core::cfg::terminator_edges;
 use crate::mir::core::expr::place_root_local;
 use crate::mir::core::visit::{
     statement_defines_local, statement_reads_local, terminator_reads_local,
@@ -277,8 +278,12 @@ fn prove_rewrite(
     // For a self-edge the executable loop body is exactly the header. Derive
     // its outside predecessor directly instead of relying on the natural-loop
     // predecessor closure, which is intentionally geared toward split latches.
-    let preheader = unique_self_loop_preheader(function, analyses.cfg(), shape.header)
-        .ok_or(CollapseReject::MissingPreheader)?;
+    let entry_predecessor =
+        unique_self_loop_entry_predecessor(function, analyses.cfg(), shape.header)
+            .ok_or(CollapseReject::MissingPreheader)?;
+    if !analyses.dom().dominates(entry_predecessor, shape.header) {
+        return Err(CollapseReject::MissingPreheader);
+    }
     let locals = [
         shape.add_temp,
         shape.remainder_temp,
@@ -329,7 +334,12 @@ fn prove_rewrite(
     // additionally prove every path from this recurrence back to its preheader
     // crosses the same initialization block; otherwise a later dynamic entry
     // could inherit an unbounded induction value.
-    if block_reachable_avoiding(analyses.cfg(), shape.header, preheader, start_definition) {
+    if block_reachable_avoiding(
+        analyses.cfg(),
+        shape.header,
+        entry_predecessor,
+        start_definition,
+    ) {
         return Err(CollapseReject::Reentry);
     }
     let first_next = start.checked_add(1).ok_or(CollapseReject::OverflowRisk)?;
@@ -624,7 +634,7 @@ fn block_reachable_avoiding(
     false
 }
 
-fn unique_self_loop_preheader(
+fn unique_self_loop_entry_predecessor(
     function: &MirFunction,
     cfg: &Cfg,
     header: BasicBlockId,
@@ -639,7 +649,20 @@ fn unique_self_loop_preheader(
         return None;
     };
     let block = function.blocks.get(*preheader)?;
-    matches!(block.terminator, Terminator::Goto(target) if target == header).then_some(*preheader)
+    // PERF: Guard peeling can leave the exact zero-trip test on the unique
+    // incoming edge. The closed form only replaces a true backedge after the
+    // first body update, so requiring an unconditional goto here loses the
+    // same proven recurrence without adding a legality fact. Calls remain
+    // excluded, and exactly one edge may enter the self-loop.
+    let supported_entry_terminator = matches!(
+        block.terminator,
+        Terminator::Goto(_) | Terminator::SwitchBool { .. } | Terminator::SwitchInt { .. }
+    );
+    let entry_edges = terminator_edges(*preheader, &block.terminator)
+        .into_iter()
+        .filter(|edge| edge.to == header)
+        .count();
+    (supported_entry_terminator && entry_edges == 1).then_some(*preheader)
 }
 
 fn push_successors(terminator: &Terminator, stack: &mut Vec<BasicBlockId>) {

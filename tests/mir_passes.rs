@@ -228,6 +228,71 @@ fn modular_recurrence_collapse_builds_four_statement_summary() {
 }
 
 #[test]
+fn modular_recurrence_collapse_accepts_unique_guarded_entry_edge() {
+    let (mut program, _) =
+        modular_recurrence_program(2047, 128, 65535, ModularRecurrenceExit::Recurrence);
+    test_block_mut(&mut program.functions[0], 0).terminator = Terminator::SwitchBool {
+        discr: const_i32(1),
+        false_target: BasicBlockId::from_raw(2),
+        true_target: BasicBlockId::from_raw(1),
+    };
+
+    let ctx = run_named_o1_pass(&mut program, "loop-modular-recurrence-collapse");
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+
+    // The false edge is the zero-trip path. The true edge remains the unique
+    // dynamic entry, so only the post-first backedge is replaced by summary.
+    assert_eq!(
+        ctx.stats
+            .counter("loop-modular-recurrence-collapse", "collapsed_loops"),
+        1
+    );
+    let function = &program.functions[0];
+    assert_eq!(function.blocks.len(), 4);
+    assert!(matches!(
+        test_block(function, 1).terminator,
+        Terminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        } if false_target.raw() == 2 && true_target.raw() == 3
+    ));
+}
+
+#[test]
+fn modular_recurrence_collapse_rejects_duplicate_guarded_entry_edges() {
+    let (mut program, _) =
+        modular_recurrence_program(2047, 128, 65535, ModularRecurrenceExit::Recurrence);
+    test_block_mut(&mut program.functions[0], 0).terminator = Terminator::SwitchBool {
+        discr: const_i32(1),
+        false_target: BasicBlockId::from_raw(1),
+        true_target: BasicBlockId::from_raw(1),
+    };
+
+    let ctx = run_named_o1_pass(&mut program, "loop-modular-recurrence-collapse");
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+
+    // Both terminator slots enter the header. Even though CFG predecessor
+    // deduplication reports one block, this is not the single guarded edge
+    // required by the post-first-iteration closed-form proof.
+    assert_eq!(
+        ctx.stats
+            .counter("loop-modular-recurrence-collapse", "collapsed_loops"),
+        0
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-modular-recurrence-collapse", "rejected_preheader"),
+        1
+    );
+    assert_eq!(program.functions[0].blocks.len(), 3);
+}
+
+#[test]
 fn modular_recurrence_collapse_repairs_exact_live_outs() {
     let (mut program, locals) =
         modular_recurrence_program(2047, 128, 65535, ModularRecurrenceExit::RepairableTemps);
