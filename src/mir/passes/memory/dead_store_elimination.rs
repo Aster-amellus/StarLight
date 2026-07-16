@@ -123,20 +123,20 @@ fn eliminate_block(
         };
         match statement {
             Statement::Assign { place, .. } => {
-                record_write(location, place, last_write, remove, alias, stores_removed);
+                record_assignment(location, place, last_write, remove, alias, stores_removed);
             }
             Statement::Store { address, .. } => {
                 record_store(location, address, last_write, remove, alias, stores_removed);
             }
             Statement::ZeroInit { place, .. } => {
-                record_write(location, place, last_write, remove, alias, stores_removed);
+                record_zero_init(location, place, last_write, remove, alias, stores_removed);
             }
         }
     }
     kill_terminator_reads(&block.terminator, last_write, alias);
 }
 
-fn record_write(
+fn record_assignment(
     location: StoreLocation,
     place: &Place,
     last_write: &mut BTreeMap<MemoryKey, StoreLocation>,
@@ -144,6 +144,48 @@ fn record_write(
     alias: &AliasFacts,
     stores_removed: &mut usize,
 ) {
+    if let Place::Local(local) = place {
+        // An exact dynamic address key names the values used to compute that
+        // address. Redefining one of those values ends the key's lifetime even
+        // when the pointed-to memory itself is untouched.
+        invalidate_address_keys(*local, last_write, alias);
+    }
+    let Some(key) = alias.precise_place_key(place).or_else(|| {
+        // PERF: fused producer/consumer bodies keep equal dynamic Place trees
+        // in one acyclic block. Tracking that exact expression lets DSE remove
+        // the forwarded producer store; the alias API admits only operands for
+        // which direct local redefinition is a complete invalidator.
+        alias.locally_stable_exact_place_key(place)
+    }) else {
+        kill_may_alias_place(place, last_write, alias);
+        return;
+    };
+    if let Some(old_location) = last_write.insert(key, location) {
+        mark_removed(old_location, remove, stores_removed);
+    }
+}
+
+fn invalidate_address_keys(
+    local: crate::mir::LocalId,
+    writes: &mut BTreeMap<MemoryKey, StoreLocation>,
+    alias: &AliasFacts,
+) {
+    writes.retain(|key, _| !alias.key_address_depends_on_local(key, local));
+}
+
+fn record_zero_init(
+    location: StoreLocation,
+    place: &Place,
+    last_write: &mut BTreeMap<MemoryKey, StoreLocation>,
+    remove: &mut [Vec<bool>],
+    alias: &AliasFacts,
+    stores_removed: &mut usize,
+) {
+    if let Place::Local(local) = place {
+        invalidate_address_keys(*local, last_write, alias);
+    }
+    // A MemoryKey does not encode ZeroInit's element count. Dynamic exact
+    // keys therefore cannot prove that two bulk ranges cover one another.
     let Some(key) = alias.precise_place_key(place) else {
         kill_may_alias_place(place, last_write, alias);
         return;

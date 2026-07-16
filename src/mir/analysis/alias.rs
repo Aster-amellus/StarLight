@@ -126,6 +126,23 @@ impl AliasFacts {
         }
     }
 
+    /// Builds an exact dynamic-place key whose address changes only when one
+    /// of its explicit scalar locals is redefined.
+    ///
+    /// This is intentionally narrower than `exact_place_key`: memory-valued
+    /// indices, moved indices, and address-taken scalar operands could change
+    /// without a visible direct local definition and are therefore rejected.
+    pub fn locally_stable_exact_place_key(&self, place: &Place) -> Option<MemoryKey> {
+        stable_address_expression(place, self).then(|| self.exact_place_key(place))?
+    }
+
+    /// Returns whether redefining `local` invalidates the runtime address
+    /// represented by `key`. A top-level scalar key names the value itself,
+    /// not an address dependency, and is deliberately excluded.
+    pub fn key_address_depends_on_local(&self, key: &MemoryKey, local: LocalId) -> bool {
+        memory_key_address_uses_local(key, local.raw())
+    }
+
     pub fn place_base(&self, place: &Place) -> MemoryBase {
         match place {
             Place::Local(local) if self.local_is_address_distinct(*local) => {
@@ -242,6 +259,53 @@ impl AliasFacts {
             Place::Index { base, .. } => self.index_root_base(base),
             _ => self.place_base(place),
         }
+    }
+}
+
+fn stable_address_expression(place: &Place, alias: &AliasFacts) -> bool {
+    match place {
+        Place::Local(_) | Place::Global(_) => true,
+        Place::Deref(local) => alias.precise_place_key(&Place::Local(*local)).is_some(),
+        Place::Index { base, index, .. } => {
+            stable_address_expression(base, alias) && stable_index_operand(index, alias)
+        }
+    }
+}
+
+fn stable_index_operand(operand: &Operand, alias: &AliasFacts) -> bool {
+    match operand {
+        Operand::Const(_) => true,
+        Operand::Copy(place) => {
+            matches!(place.as_ref(), Place::Local(_)) && alias.precise_place_key(place).is_some()
+        }
+        Operand::Move(_) => false,
+    }
+}
+
+fn memory_key_address_uses_local(key: &MemoryKey, local: u32) -> bool {
+    match key {
+        MemoryKey::Local(_) | MemoryKey::Global(_) => false,
+        MemoryKey::DerefLocal(actual) => *actual == local,
+        MemoryKey::ConstIndex { place, .. } | MemoryKey::ExactPlace { place, .. } => {
+            place_key_uses_local(place, local)
+        }
+    }
+}
+
+fn place_key_uses_local(place: &PlaceKey, local: u32) -> bool {
+    match place {
+        PlaceKey::Local(actual) | PlaceKey::DerefLocal(actual) => *actual == local,
+        PlaceKey::Global(_) => false,
+        PlaceKey::Index { base, index, .. } => {
+            place_key_uses_local(base, local) || operand_key_uses_local(index, local)
+        }
+    }
+}
+
+fn operand_key_uses_local(operand: &OperandKey, local: u32) -> bool {
+    match operand {
+        OperandKey::Const(_) => false,
+        OperandKey::Copy(place) | OperandKey::Move(place) => place_key_uses_local(place, local),
     }
 }
 

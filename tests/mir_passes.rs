@@ -9431,6 +9431,152 @@ fn dead_store_elim_removes_overwritten_scalar_and_const_index_writes() {
 }
 
 #[test]
+fn dead_store_elim_removes_overwritten_equal_dynamic_index_write() {
+    let mut locals = Arena::new();
+    let index = push_i32_local(&mut locals, "index");
+    let place = indexed_global_place(index);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            assign_i32(index, 0),
+            Statement::Assign {
+                place: place.clone(),
+                rvalue: Rvalue::Use(const_i32(1)),
+            },
+            Statement::Assign {
+                place: place.clone(),
+                rvalue: Rvalue::Use(const_i32(2)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(index))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = DeadStoreElim;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        test_block(&program.functions[0], 0).statements,
+        vec![
+            assign_i32(index, 0),
+            Statement::Assign {
+                place,
+                rvalue: Rvalue::Use(const_i32(2)),
+            },
+        ]
+    );
+}
+
+#[test]
+fn dead_store_elim_invalidates_dynamic_key_when_index_changes() {
+    let mut locals = Arena::new();
+    let index = push_i32_local(&mut locals, "index");
+    let place = indexed_global_place(index);
+    let statements = vec![
+        assign_i32(index, 0),
+        Statement::Assign {
+            place: place.clone(),
+            rvalue: Rvalue::Use(const_i32(1)),
+        },
+        assign_i32(index, 1),
+        Statement::Assign {
+            place,
+            rvalue: Rvalue::Use(const_i32(2)),
+        },
+    ];
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: statements.clone(),
+        terminator: Terminator::Return(Some(copy_local(index))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = DeadStoreElim;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(test_block(&program.functions[0], 0).statements, statements);
+}
+
+#[test]
+fn dead_store_elim_invalidates_deref_key_when_pointer_changes() {
+    let mut locals = Arena::new();
+    let pointer = push_temp_pointer_local(&mut locals, "pointer");
+    let first_global = SymbolId::from_raw(1);
+    let second_global = SymbolId::from_raw(2);
+    let statements = vec![
+        Statement::Assign {
+            place: Place::Local(pointer),
+            rvalue: Rvalue::AddressOf(Place::Global(first_global)),
+        },
+        Statement::Store {
+            address: copy_local(pointer),
+            value: const_i32(1),
+            ty: ScalarType::I32,
+        },
+        Statement::Assign {
+            place: Place::Local(pointer),
+            rvalue: Rvalue::AddressOf(Place::Global(second_global)),
+        },
+        Statement::Store {
+            address: copy_local(pointer),
+            value: const_i32(2),
+            ty: ScalarType::I32,
+        },
+    ];
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: statements.clone(),
+        terminator: Terminator::Return(None),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = DeadStoreElim;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(test_block(&program.functions[0], 0).statements, statements);
+}
+
+#[test]
+fn dead_store_elim_does_not_merge_dynamic_zero_init_ranges() {
+    let mut locals = Arena::new();
+    let index = push_i32_local(&mut locals, "index");
+    let place = indexed_global_place(index);
+    let statements = vec![
+        assign_i32(index, 0),
+        Statement::ZeroInit {
+            place: place.clone(),
+            elements: 2,
+            element: ScalarType::I32,
+        },
+        Statement::ZeroInit {
+            place,
+            elements: 1,
+            element: ScalarType::I32,
+        },
+    ];
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: statements.clone(),
+        terminator: Terminator::Return(Some(copy_local(index))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = DeadStoreElim;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(test_block(&program.functions[0], 0).statements, statements);
+}
+
+#[test]
 fn dead_store_elim_keeps_write_read_before_overwrite() {
     let mut locals = Arena::new();
     let x = push_i32_local(&mut locals, "x");
