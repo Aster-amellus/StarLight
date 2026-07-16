@@ -841,10 +841,15 @@ RISC-V backend: target-specific peephole and ABI lowering
   主要覆盖 RISC-V1 `fft1/fft2` 中同一 butterfly 里重复的
   `multiply(wn, y)`，不尝试跨 branch join、loop backedge 或 memory-dependent call；
 - `LoadStoreForward`：在单个 basic block 内转发完全相同 place 的安全重复 load；
-- `DeadStoreElim`：做 exact-alias DSE，只删除非 address-taken scalar local、
-  global 或常量下标对象上被覆盖且中间无读的写；除单 block 外，它还允许把
-  pending write 沿 `goto` 直线边传播到唯一后继/唯一前驱 successor，不跨
-  branch join、call 或 may-alias read/write；
+- `DeadStoreElim`：做 exact-alias DSE，删除被覆盖且中间无读的写。它原本就能
+  跟踪 non-address-taken scalar local、global 和常量下标对象；现在还能为完全相同的
+  dynamic `Place` 建立 exact key：只接受常量或 plain scalar `Copy` 作为 index，
+  且任一参与地址计算的 local 被重定义时立即使 key 失效；`Move`、
+  memory-valued index 和 address-taken scalar 会保守拒绝。除单 block 外，
+  pending write 仍可沿 `goto` 直线边传播到唯一后继/唯一前驱 successor，
+  但不跨 branch join、call 或 may-alias read/write。这个 dynamic-place 能力由
+  polyhedral fusion 后紧接的 `LoadStoreForward` / DSE 消费，用来删掉已转发
+  producer 值对应的中间数组 store；
 - `RedundantStoreBackElim`：在 late `MaterializeRepeatedLoads` 后删除同块
   load-store-back。形态是 `tmp = copy/load P`，中间所有 may-alias 写如果可能
   覆盖 `P` 都必须写同一个 `tmp`，最后 `P = tmp` 才能删除；如果 source index
@@ -863,7 +868,8 @@ RISC-V backend: target-specific peephole and ABI lowering
   `exact_repeat_candidates`、`rect_resets_found`、`runtime_bounds_guarded`、
   `rejected_*` 与 `loops_rewritten` 记录命中和拒绝原因；
 - `LoopOptimizerPipeline`：把 `loop-simplify`、global load hoist、`licm`、
-  stencil interior versioning、branch-aware reduction jam、
+  stencil interior versioning、polyhedral fusion 及其紧邻 memory cleanup、
+  polyhedral interchange、branch-aware reduction jam、factor-4
   `loop-unroll-and-jam`、branchless reduction、`loop-reduce`、`indvars` 和后续
   cheap scalar cleanup
   作为一个最多两轮的
@@ -918,6 +924,42 @@ RISC-V backend: target-specific peephole and ABI lowering
   `STARLIGHT_DISABLE_LOOP_MODULAR_RECURRENCE_COLLAPSE` 做 on/off 二分；
 - `LoopSimplify`：为 natural loop 插入唯一 preheader，必要时拆开从 loop 外
   进入 header 的条件边；当前不重写 latch 或 dedicated exits；
+- exact polyhedral legality substrate：`src/mir/analysis/polyhedral.rs` 及其子模块提供
+  exact integer/rational arithmetic，并把 strict static-control region 中的 counted
+  loop、symbol、statement domain 和数组
+  byte-offset access 建模为 Presburger set/map。它使用
+  有界 Cooper 空集判定、i32 no-wrap obligation、schedule tree 与完整
+  access-pair 枚举；每个 region 的 RAW/WAR/WAW 关系都必须证明，调度
+  合法性才能成为 rewrite 的前提。非 affine control/access、unknown base、
+  call、raw pointer store、无法证明 no-wrap、表示上限或 solver/work budget 耗尽
+  都 fail closed；`Unknown` 不得当作无依赖。`PolyhedralDetect` 可以独立
+  统计 SCoP、identity schedule 和拒绝原因，但默认 O1 不额外运行它；
+- `PolyhedralFusion` / `polyhedral-fusion`：在地址还保持多维 `Place`
+  时，处理相邻、equal-control 的两个二维 perfect sibling SCoP。两侧必须
+  各自只有一段直线 body，不得存在可观测 iterator live-out、scalar
+  冲突或带额外副作用的 connector，并且至少存在一对同地址的
+  producer-write / consumer-read。当 complete A×A dependence proof 成功时，
+  pass 直接把 consumer body 插入 producer body，再由紧后的 CFG、
+  load/store forwarding 和 dynamic-place DSE 清掉整个第二 loop phase 及
+  中间 memory round trip。只有 exact dependence 或 schedule legality 返回
+  `Unknown` 时，才允许使用独立的 runtime-versioned fallback；`IllegalSchedule`
+  与分析 contract 错误仍然硬拒绝。所有可冲突 access 必须具有相同
+  `base + inner_stride * (radix * i + j)` row-major map，左右对应循环控制
+  必须相同，两维都必须是 zero-based unit-step。矩形域 `[0, rows) ×
+  [0, cols)` 的一次性 guard `cols <= min(radix)` 必须证明 map injective，
+  outer row count 不需要等于 inner column count。fast path 克隆并融合原
+  producer nest，slow path 保留原始两个 nest；克隆上限为 8 blocks /
+  64 statements，guard 可覆盖的 max extent 小于 4 时也拒绝。
+  `STARLIGHT_DISABLE_POLYHEDRAL_FUSION` 保留 on/off 二分，stats 区分 direct、
+  versioned、guarded conflicting pairs 和各类合法性/增长拒绝；
+- `PolyhedralInterchange` / `polyhedral-interchange`：处理严格矩形、inner bound
+  不依赖 outer iterator 的两层 SCoP。pass 对完整 RAW/WAR/WAW 关系证明
+  `[inner, outer]` schedule 的 lexicographic legality，同时要求每一条真实
+  memory stream 的新 inner-loop byte stride 不更差，且至少一条 stream 从
+  `>= 64` bytes 改善到 `<= 4` bytes。rewrite 只交换已验证的 start、
+  guard 和 update bundle，不新增 block/local；triangular domain、iterator live-out、
+  任一依赖/solver `Unknown` 或局部性倒退都拒绝。
+  `STARLIGHT_DISABLE_POLYHEDRAL_INTERCHANGE` 可用于汇编二分；
 - `LoopGlobalValueHoist`：在 `loop-simplify` 之后、`licm` 之前运行，把
   natural loop 中反复读取的只读 scalar global 复制到 preheader temp。它只接受
   唯一 goto preheader、loop 内无 call/unknown store、且 `AliasFacts` 证明
@@ -962,14 +1004,20 @@ RISC-V backend: target-specific peephole and ABI lowering
   入口循环头。它不识别 sibling recursion、continuation 或特定 benchmark
   的递归求值形态；
 - `LoopUnrollAndJam` / `loop-unroll-and-jam`：对严格的两层矩形 i32
-  multiply-accumulate nest，把相邻两个外层输出 lane 合并到同一个 inner loop。
-  两条 lane 共享一个只读输入 load 和一个 inner branch，各自保留独立累加链，
-  原 step-1 loop 保留为奇数 trip cleanup。该 pass 只接受从 0 开始、单位步长、
+  multiply-accumulate nest，主路径把相邻四个外层输出 lane 合并到同一个
+  inner loop。四条 lane 共享一个只读输入 load 和一个 inner branch，各自保留
+  独立 accumulator，product/add temp 则在 lane 间复用。factor-4 guard 失败后先
+  进入一次 factor-2 cleanup，最后由原 step-1 loop 处理 0..1 个剩余输出；因为
+  factor-2 路径入口已知 `j + 3 >= bound`，它执行一对后不会再进入。
+  该 pass 只接受从 0 开始、单位步长、
   同一 loop-invariant bound、精确二维 base、`C[row][k] * A[k][j] -> A[row][j]`
-  的固定 MIR 形状；call、raw store、额外内存操作、非矩形域、stride-1 行布局、
+  的固定 MIR 形状；call、raw store、额外内存操作、非矩形域、
+  row stride `<= 3`、
   可能的跨 lane 冲突和 lane-private scalar live-out 都会拒绝。变换前还会对原
-  outer nest 做 MIR integer peak-live 分析：按该固定改写最多增加 5 个活跃整数值，
-  并为后续地址降低和 ABI 临时量保留 5 个 GreedyRA 寄存器；预测峰值超过 20
+  outer nest 做 MIR integer peak-live 分析：固定 factor-4 改写最多增加 7 个
+  活跃整数值（三个邻接 index、三个 accumulator 和一个 shared load），
+  并为后续地址降低和 ABI 临时量保留 5 个 GreedyRA 寄存器；原峰值加 7
+  超过 20 时
   就以 `rejected_pressure` 拒绝。每次改写后立即停止消费旧 CFG/LoopNest/SCEV
   snapshot；`STARLIGHT_DISABLE_LOOP_UNROLL_AND_JAM` 可用于二分，stats 会分别
   记录 control/body/latch/scalar/dependence/pressure 拒绝原因；
@@ -1160,13 +1208,22 @@ RISC-V backend: target-specific peephole and ABI lowering
   SCCP、instruction simplification、SSA CFG cleanup、global CSE 和 DCE；
 - conservative alias analysis：`src/mir/analysis/alias.rs` 把 memory object
   归一为 local/global/deref-local/const-index/unknown；不同 local/global
-  证明 `NoAlias`，相同 exact key 证明 `MustAlias`，pointer param、deref 和
-  动态下标仍保守 `MayAlias`；
+  证明 `NoAlias`，相同 exact key 证明 `MustAlias`。对 DSE 在单个 acyclic
+  region 内看到的、完全相同且地址依赖只来自 stable scalar `Copy` 的
+  dynamic `Place`，AA 还能
+  生成可按 local 重定义失效的 exact key；不同动态下标之间、pointer param、
+  未知 provenance 的 deref 和复杂 index 仍保守 `MayAlias`；
 - MemorySSA / ScalarEvolution：作为 legality substrate 支撑 DSE、
   load/store forwarding、保守 LICM、loop address/scalar strength reduction
-  和 repeated-load materialization。当前覆盖面仍然保守：缺少 affine fact、
+  和 repeated-load materialization。这两个通用分析的覆盖面仍然保守：
   unknown call、unknown base 或 symbolic write overlap 都必须作为 legality
   rejection，而不是进入 speculative rewrite；
+- exact SCoP / Presburger analysis：在 CFG、dominance、LoopNest、SCEV、AA 和
+  range fact 上构建的严格 affine region adapter，已包含 exact arithmetic、
+  带合同的 Presburger set/map、
+  有界 Cooper solver、no-wrap proof、完整 RAW/WAR/WAW dependence 以及 identity /
+  permutation/fusion schedule legality。它目前只由已接入的 fusion/interchange
+  consumer 在 strict SCoP 上使用；它的存在不代表任意 loop nest 都可重排；
 - Machine backend：`src/codegen/riscv/machine/` 已承载 Machine IR、
   verifier、liveness、allocation matrix、GreedyRA、spill rewrite、Machine
   local scheduling、frame finalization 和 emission。
@@ -1175,10 +1232,14 @@ RISC-V backend: target-specific peephole and ABI lowering
 移除。后续如果要恢复某类热点优化，应先接入通用分析、pass stats 和独立
 benchmark 证据，而不是把源码名字或样例形态写死进默认 pipeline。
 
-后续升级应继续沿着当前边界推进：MemorySSA clobber walker / object-base epoch、复杂 AA、
-loop-nest transform、Presburger-backed dependence、live-range splitting、
-RVV reserve path 和更强 scheduler 都需要先补 legality、成本模型、pass stats
-和独立回归测试。不要把源码名字或样例形态写死进默认 pipeline。
+当前尚未实现的升级包括 MemorySSA clobber walker / object-base epoch、复杂 AA、
+通用多层 tiling/strip-mining、skew/wavefront scheduling、runtime pointer-alias
+versioning、live-range splitting、RVV reserve path 和更强 scheduler；它们都需要先补齐各自
+legality、局部增长/压力门槛、pass stats 和独立回归测试。当前的
+runtime-versioned fusion 只证明 dynamic extent 下 row-major map 的 injectivity，它不是
+pointer-alias versioning；factor-4 unroll-and-jam 也是一个有严格 matrix-access 合同的
+consumer，不是通用 polyhedral tiler。不要把源码名字或样例形态写死进默认
+pipeline。
 
 Benchmark 结果解释要区分三类情况：现有 expected 是否可信、StarLight
 是否和可信 oracle 一致、双方都正确但 StarLight 较慢。Runner 会把 SysY
