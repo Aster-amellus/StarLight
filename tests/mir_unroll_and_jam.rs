@@ -270,7 +270,7 @@ fn switch_targets_on(block: &BasicBlock, discr: LocalId) -> Option<(BasicBlockId
 
 fn pair_dispatch(function: &MirFunction) -> Option<PairDispatch> {
     function.blocks.iter().find_map(|(header, block)| {
-        for add in add_defs(block).into_iter().filter(|add| add.amount == 1) {
+        for add in add_defs(block).into_iter().filter(|add| add.amount == 3) {
             for comparison in less_than_defs(block)
                 .into_iter()
                 .filter(|comparison| comparison.lhs == add.destination)
@@ -375,16 +375,16 @@ fn operand_is_adjacent_from_deref(operand: &Operand, ptr: LocalId) -> bool {
     )
 }
 
-fn assert_pair_dispatch_and_scalar_cleanup(
+fn assert_grouped_dispatch_and_cleanup(
     function: &MirFunction,
     induction: LocalId,
     scalar_header: BasicBlockId,
 ) {
-    let mut pair_guard = None;
+    let mut group_guard = None;
     for (block_id, block) in function.blocks.iter() {
         for add in add_defs(block)
             .into_iter()
-            .filter(|add| add.base == induction && add.amount == 1)
+            .filter(|add| add.base == induction && add.amount == 3)
         {
             for comparison in less_than_defs(block)
                 .into_iter()
@@ -393,36 +393,70 @@ fn assert_pair_dispatch_and_scalar_cleanup(
                 if let Some((false_target, true_target)) =
                     switch_targets_on(block, comparison.destination)
                 {
-                    pair_guard = Some((block_id, false_target, true_target, comparison.rhs));
+                    group_guard = Some((block_id, false_target, true_target, comparison.rhs));
                 }
             }
         }
     }
 
-    let Some((_pair_header, false_target, _pair_preheader, bound)) = pair_guard else {
-        panic!("missing pair guard in the form j + 1 < bound");
+    let Some((_group_header, cleanup_header, _group_preheader, bound)) = group_guard else {
+        panic!("missing grouped guard in the form j + 3 < bound");
+    };
+
+    let Some(cleanup_block) = function.blocks.get(cleanup_header) else {
+        panic!("missing factor-two cleanup header");
+    };
+    let cleanup_dispatch = add_defs(cleanup_block)
+        .into_iter()
+        .filter(|add| add.base == induction && add.amount == 1)
+        .find_map(|add| {
+            less_than_defs(cleanup_block)
+                .into_iter()
+                .find(|comparison| comparison.lhs == add.destination)
+                .and_then(|comparison| {
+                    switch_targets_on(cleanup_block, comparison.destination)
+                        .map(|targets| (targets, comparison.rhs))
+                })
+        });
+    let Some(((cleanup_false_target, _cleanup_preheader), cleanup_bound)) = cleanup_dispatch else {
+        panic!("missing factor-two cleanup guard in the form j + 1 < bound");
     };
     assert_eq!(
-        false_target, scalar_header,
-        "a failed pair guard must enter the preserved scalar cleanup loop"
+        cleanup_false_target, scalar_header,
+        "a failed factor-two guard must enter the preserved scalar loop"
     );
+    assert_eq!(cleanup_bound, bound);
 
-    let Some(cleanup_header) = function.blocks.get(scalar_header) else {
+    let Some(scalar_header_block) = function.blocks.get(scalar_header) else {
         panic!("missing scalar cleanup header");
     };
     assert!(
-        less_than_defs(cleanup_header)
+        less_than_defs(scalar_header_block)
             .into_iter()
             .any(|comparison| comparison.lhs == induction && comparison.rhs == bound),
         "scalar cleanup must retain the original j < bound condition"
     );
 
-    // The two structural guards above define the tail schedule. Enumerating only
-    // the boundary trip counts proves that the pair loop neither skips nor
-    // duplicates iterations before the scalar cleanup takes over.
-    let expected = [(0, 0), (0, 1), (1, 0), (1, 1)];
-    for (trip_count, expected_partition) in (0..=3).zip(expected) {
+    // The three structural guards define a factor-4 main loop, factor-2
+    // cleanup, and scalar cleanup. Enumerating the boundary trip counts proves
+    // that they neither skip nor duplicate iterations.
+    let expected = [
+        (0, 0, 0),
+        (0, 0, 1),
+        (0, 1, 0),
+        (0, 1, 1),
+        (1, 0, 0),
+        (1, 0, 1),
+        (1, 1, 0),
+        (1, 1, 1),
+    ];
+    for (trip_count, expected_partition) in (0..=7).zip(expected) {
         let mut j = 0;
+        let mut groups = 0;
+        while j + 3 < trip_count {
+            j += 4;
+            groups += 1;
+        }
         let mut pairs = 0;
         while j + 1 < trip_count {
             j += 2;
@@ -433,13 +467,13 @@ fn assert_pair_dispatch_and_scalar_cleanup(
             j += 1;
             scalar_tail += 1;
         }
-        assert_eq!((pairs, scalar_tail), expected_partition);
-        assert_eq!(pairs * 2 + scalar_tail, trip_count);
+        assert_eq!((groups, pairs, scalar_tail), expected_partition);
+        assert_eq!(groups * 4 + pairs * 2 + scalar_tail, trip_count);
     }
 }
 
 #[test]
-fn unroll_and_jam_pairs_exact_affine_nest_and_keeps_scalar_tail() {
+fn unroll_and_jam_groups_four_exact_affine_lanes_and_keeps_scalar_tail() {
     let mut program = prepare_program(EXACT_NEST);
     let ctx = run_unroll_and_jam(&mut program);
     assert_eq!(ctx.stats.counter("loop-unroll-and-jam", "rewrites"), 1);
@@ -452,28 +486,28 @@ fn unroll_and_jam_pairs_exact_affine_nest_and_keeps_scalar_tail() {
         function
             .blocks
             .iter()
-            .any(|(_, block)| i32_mul_count(block) == 2),
-        "paired inner body must carry two independent i32 multiply-accumulate lanes"
+            .any(|(_, block)| i32_mul_count(block) == 4),
+        "grouped inner body must carry four independent i32 multiply-accumulate lanes"
     );
 
-    let Some((paired_latch_id, paired_latch, induction)) =
+    let Some((grouped_latch_id, grouped_latch, induction)) =
         function.blocks.iter().find_map(|(block_id, block)| {
-            if indexed_write_count(block) != 2 {
+            if indexed_write_count(block) != 4 {
                 return None;
             }
             let induction = add_defs(block)
                 .into_iter()
-                .find(|add| add.amount == 2)?
+                .find(|add| add.amount == 4)?
                 .base;
             Some((block_id, block, induction))
         })
     else {
-        panic!("missing paired latch with two indexed writes and a step-two induction update");
+        panic!("missing grouped latch with four indexed writes and a step-four update");
     };
 
     let Some((scalar_latch_id, scalar_header)) =
         function.blocks.iter().find_map(|(block_id, block)| {
-            if block_id == paired_latch_id || indexed_write_count(block) != 1 {
+            if block_id == grouped_latch_id || indexed_write_count(block) != 1 {
                 return None;
             }
             let has_scalar_step = add_defs(block)
@@ -488,9 +522,9 @@ fn unroll_and_jam_pairs_exact_affine_nest_and_keeps_scalar_tail() {
         panic!("missing preserved step-one scalar cleanup latch");
     };
 
-    assert_ne!(paired_latch_id, scalar_latch_id);
-    assert_eq!(indexed_write_count(paired_latch), 2);
-    assert_pair_dispatch_and_scalar_cleanup(function, induction, scalar_header);
+    assert_ne!(grouped_latch_id, scalar_latch_id);
+    assert_eq!(indexed_write_count(grouped_latch), 4);
+    assert_grouped_dispatch_and_cleanup(function, induction, scalar_header);
 }
 
 #[test]
@@ -509,7 +543,7 @@ fn unroll_and_jam_rejects_exhausted_integer_pressure_reserve() {
 }
 
 #[test]
-fn loop_reduce_coalesces_paired_lane_cursors_after_unroll_and_jam() {
+fn loop_reduce_coalesces_grouped_lane_cursors_after_unroll_and_jam() {
     let mut program = prepare_program(EXACT_NEST);
     let jam_ctx = run_unroll_and_jam(&mut program);
     assert_eq!(jam_ctx.stats.counter("loop-unroll-and-jam", "rewrites"), 1);
@@ -519,7 +553,8 @@ fn loop_reduce_coalesces_paired_lane_cursors_after_unroll_and_jam() {
         reduce_ctx
             .stats
             .counter("loop-reduce", "constant_prefix_cursors_coalesced"),
-        1
+        4,
+        "three grouped lanes and the factor-two cleanup must share row cursors"
     );
     // The full nested adjacent-column cursor shadows the recursively
     // discovered A[k][0] base cursor. Loop reduction must prune that parent
@@ -540,14 +575,14 @@ fn loop_reduce_coalesces_paired_lane_cursors_after_unroll_and_jam() {
     }
 
     let function = function_named(&program, "kernel");
-    let Some(paired_body) = function
+    let Some(grouped_body) = function
         .blocks
         .iter()
-        .find_map(|(_, block)| (i32_mul_count(block) == 2).then_some(block))
+        .find_map(|(_, block)| (i32_mul_count(block) == 4).then_some(block))
     else {
-        panic!("missing paired multiply-accumulate body");
+        panic!("missing grouped multiply-accumulate body");
     };
-    let paired_operands = paired_body
+    let grouped_operands = grouped_body
         .statements
         .iter()
         .filter_map(|statement| match statement {
@@ -567,10 +602,10 @@ fn loop_reduce_coalesces_paired_lane_cursors_after_unroll_and_jam() {
         .collect::<Vec<_>>();
     let shared_lane_cursor = function.locals.iter().find_map(|(ptr, local)| {
         (local.name.as_deref() == Some("idx.ptr")
-            && paired_operands
+            && grouped_operands
                 .iter()
                 .any(|operand| operand_is_direct_deref(operand, ptr))
-            && paired_operands
+            && grouped_operands
                 .iter()
                 .any(|operand| operand_is_adjacent_from_deref(operand, ptr)))
         .then_some(ptr)
@@ -579,7 +614,7 @@ fn loop_reduce_coalesces_paired_lane_cursors_after_unroll_and_jam() {
         shared_lane_cursor.is_some(),
         "A[k][j] and A[k][j + 1] must share one stride-eight cursor with a +1 element load"
     );
-    let stride_eight_updates = paired_body
+    let row_stride_updates = grouped_body
         .statements
         .iter()
         .filter(|statement| {
@@ -598,8 +633,8 @@ fn loop_reduce_coalesces_paired_lane_cursors_after_unroll_and_jam() {
         })
         .count();
     assert_eq!(
-        stride_eight_updates, 1,
-        "the paired body must carry only one A-row cursor update"
+        row_stride_updates, 1,
+        "the grouped body must carry only one A-row cursor update"
     );
 }
 
@@ -676,14 +711,16 @@ fn loop_reduce_does_not_coalesce_when_prefix_base_changes_before_seed() {
     assert_eq!(
         ctx.stats
             .counter("loop-reduce", "constant_prefix_cursors_coalesced"),
-        0,
-        "changing the root after next = root + 1 invalidates the seed-time delta"
+        1,
+        "the group must be invalidated while the independent factor-two cleanup remains"
     );
 }
 
 #[test]
 fn loop_reduce_uses_exact_rv64_memory_immediate_bounds() {
-    for (offset, expected_coalesced) in [(-512, 1), (511, 1), (512, 0)] {
+    // Group lane one/two and the factor-two cleanup remain representable in
+    // every case. Only the mutated last group lane crosses the byte edge.
+    for (offset, expected_coalesced) in [(-512, 4), (511, 4), (512, 3)] {
         let mut program = prepare_program(EXACT_NEST);
         let jam_ctx = run_unroll_and_jam(&mut program);
         assert_eq!(jam_ctx.stats.counter("loop-unroll-and-jam", "rewrites"), 1);
@@ -764,8 +801,8 @@ fn unroll_and_jam_rejects_transposed_lane_input() {
 }
 
 #[test]
-fn unroll_and_jam_rejects_unit_row_stride() {
-    let source = EXACT_NEST.replace("[8][8]", "[8][1]");
+fn unroll_and_jam_rejects_row_stride_shorter_than_the_lane_group() {
+    let source = EXACT_NEST.replace("[8][8]", "[8][3]");
     let mut program = prepare_program(&source);
     let before = program_shape(&program);
     let ctx = run_unroll_and_jam(&mut program);
@@ -775,7 +812,7 @@ fn unroll_and_jam_rejects_unit_row_stride() {
         ctx.stats
             .counter("loop-unroll-and-jam", "rejected_dependence")
             >= 1,
-        "stride one permits A[k][j + 1] to alias A[k + 1][j]"
+        "stride three permits A[k][j + 3] to alias A[k + 1][j]"
     );
     assert_eq!(program_shape(&program), before);
 }

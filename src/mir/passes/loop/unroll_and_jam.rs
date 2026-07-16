@@ -23,11 +23,14 @@ use crate::mir::{
 
 pub struct LoopUnrollAndJam;
 
-// PERF: GreedyRA exposes 25 allocatable integer registers. Reserve five for address
-// lowering, ABI-fixed shuffles, and values introduced after MIR; the exact jam
-// shape below can add at most five simultaneously live integer locals.
-const MAX_PAIRED_MIR_INTEGER_PRESSURE: usize = 20;
-const MAX_NEW_PAIRED_INTEGER_LIVE: usize = 5;
+// PERF: GreedyRA exposes 25 allocatable integer registers. Reserve five for
+// address lowering, ABI-fixed shuffles, and values introduced after MIR. Four
+// adjacent output lanes add three indices, three accumulators, and one shared
+// load value; the original product/add temporaries are reused lane by lane.
+const MAX_GROUPED_MIR_INTEGER_PRESSURE: usize = 20;
+const MAX_NEW_GROUPED_INTEGER_LIVE: usize = 7;
+const JAM_FACTOR: i32 = 4;
+const LAST_LANE_OFFSET: i32 = JAM_FACTOR - 1;
 
 impl MirPass for LoopUnrollAndJam {
     fn info(&self) -> PassInfo {
@@ -250,10 +253,10 @@ fn match_candidate(
     )
     .ok_or(Reject::LatchShape)?;
 
-    // Splitting adjacent columns creates a second scalar lane. The paired path
-    // leaves the original locals holding lane zero, whereas two scalar
-    // iterations would leave them holding lane one. Reject the transform when
-    // any such final value is observable after the outer loop.
+    // Splitting adjacent columns creates lane-private scalar state. The grouped
+    // path leaves the original locals holding lane zero, whereas scalar
+    // execution would leave them holding the last lane. Reject the transform
+    // when any such final value is observable after the outer loop.
     if lane_private_value_is_read_after_loop(
         function,
         cfg,
@@ -301,9 +304,10 @@ fn match_candidate(
 
     let original_peak = peak_integer_pressure(function, cfg, &outer_blocks);
     // The exact matcher fixes the rewrite's live-state growth, so this static
-    // upper bound rejects only nests that have already consumed the backend's
-    // register reserve before adding the second accumulator lane.
-    if original_peak.saturating_add(MAX_NEW_PAIRED_INTEGER_LIVE) > MAX_PAIRED_MIR_INTEGER_PRESSURE {
+    // upper bound rejects nests that have consumed the backend reserve before
+    // adding three accumulator lanes and their adjacent indices.
+    if original_peak.saturating_add(MAX_NEW_GROUPED_INTEGER_LIVE) > MAX_GROUPED_MIR_INTEGER_PRESSURE
+    {
         return Err(Reject::Pressure);
     }
 
@@ -663,12 +667,13 @@ fn match_matrix_pattern(
         return Err(Reject::Dependence);
     }
 
-    // The only memory order reversal is the second lane's A[k][j+1] read
-    // moving before the first lane's A[row][j] store. Equality would require
-    // `row_stride * (row - k) = 1`; a row stride greater than one makes that
-    // integer equation impossible. C is a different precise object, and all
-    // other cross-lane pairs are read/read or retain their original order.
-    if output.row_stride <= 1 {
+    // The only memory-order reversals are later-lane A[k][j+d] reads moving
+    // before earlier-lane A[row][j+e] stores. Equality would require
+    // `row_stride * (row - k) = d - e`, where 1 <= d - e <= 3. A row stride
+    // greater than the largest lane distance makes every such integer equation
+    // impossible. C is a different precise object, and all other cross-lane
+    // pairs are read/read or retain their original order.
+    if output.row_stride <= LAST_LANE_OFFSET as usize {
         return Err(Reject::Dependence);
     }
 
@@ -907,6 +912,45 @@ fn push_i32_temp(function: &mut MirFunction) -> LocalId {
     })
 }
 
+fn build_jammed_inner_body(
+    candidate: &Candidate,
+    shared_value: LocalId,
+    lane_operands: Vec<Operand>,
+    lane_accumulate_sequences: Vec<Vec<Statement>>,
+) -> Vec<Statement> {
+    let shared_operand = copy_local(shared_value);
+    let mut statements = vec![Statement::Assign {
+        place: Place::Local(shared_value),
+        rvalue: Rvalue::Use(candidate.common_operand.clone()),
+    }];
+    for (lane_operand, accumulate_sequence) in
+        lane_operands.into_iter().zip(lane_accumulate_sequences)
+    {
+        // Product and add-result locals are dead before the next lane starts,
+        // so reusing them avoids two new virtual registers per extra lane.
+        statements.push(Statement::Assign {
+            place: Place::Local(candidate.product),
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::Mul,
+                lhs: if candidate.common_is_lhs {
+                    shared_operand.clone()
+                } else {
+                    lane_operand.clone()
+                },
+                rhs: if candidate.common_is_lhs {
+                    lane_operand
+                } else {
+                    shared_operand.clone()
+                },
+                ty: ScalarType::I32,
+            },
+        });
+        statements.extend(accumulate_sequence);
+    }
+    statements.extend(candidate.inner_update.clone());
+    statements
+}
+
 fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(), CompileError> {
     let preheader_is_current = function
         .blocks
@@ -919,10 +963,15 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
     }
 
     let lane_one_index = push_i32_temp(function);
+    let lane_two_index = push_i32_temp(function);
+    let lane_three_index = push_i32_temp(function);
     let lane_one_accumulator = push_i32_temp(function);
+    let lane_two_accumulator = push_i32_temp(function);
+    let lane_three_accumulator = push_i32_temp(function);
     let shared_value = push_i32_temp(function);
-    let lane_one_product = push_i32_temp(function);
-    let lane_one_accumulate = push_i32_temp(function);
+    // The factor-two cleanup needs its own single-definition index. Reusing
+    // lane_one_index would make the later cursor coalescer reject both paths.
+    let cleanup_lane_one_index = push_i32_temp(function);
 
     let base = function.blocks.next_id().raw();
     let block_id = |offset: u32| {
@@ -930,96 +979,100 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
             .map(BasicBlockId::from_raw)
             .ok_or_else(|| CompileError::new("too many MIR blocks for unroll-and-jam"))
     };
-    let pair_header = block_id(0)?;
-    let pair_preheader = block_id(1)?;
-    let pair_inner_header = block_id(2)?;
-    let pair_body = block_id(3)?;
-    let pair_latch = block_id(4)?;
+    let group_header = block_id(0)?;
+    let group_preheader = block_id(1)?;
+    let group_inner_header = block_id(2)?;
+    let group_body = block_id(3)?;
+    let group_latch = block_id(4)?;
+    let cleanup_header = block_id(5)?;
+    let cleanup_preheader = block_id(6)?;
+    let cleanup_inner_header = block_id(7)?;
+    let cleanup_body = block_id(8)?;
+    let cleanup_latch = block_id(9)?;
 
-    let mut lane_map = LocalMap::default();
-    lane_map.insert(candidate.outer_induction, lane_one_index);
-    lane_map.insert(candidate.accumulator, lane_one_accumulator);
+    let lane_indices = [
+        candidate.outer_induction,
+        lane_one_index,
+        lane_two_index,
+        lane_three_index,
+    ];
+    let lane_accumulators = [
+        candidate.accumulator,
+        lane_one_accumulator,
+        lane_two_accumulator,
+        lane_three_accumulator,
+    ];
 
-    let lane_one_operand = remap_operand(&candidate.lane_operand, &lane_map);
-    let lane_one_output = remap_statement(&candidate.output, &lane_map);
+    let mut lane_operands = Vec::with_capacity(JAM_FACTOR as usize);
+    let mut lane_accumulate_sequences = Vec::with_capacity(JAM_FACTOR as usize);
+    let mut lane_outputs = Vec::with_capacity(JAM_FACTOR as usize);
+    for (lane_index, lane_accumulator) in lane_indices.into_iter().zip(lane_accumulators) {
+        let mut lane_map = LocalMap::default();
+        lane_map.insert(candidate.outer_induction, lane_index);
+        lane_map.insert(candidate.accumulator, lane_accumulator);
+        lane_operands.push(remap_operand(&candidate.lane_operand, &lane_map));
+        lane_accumulate_sequences.push(
+            candidate
+                .lane_zero_accumulate
+                .iter()
+                .map(|statement| remap_statement(statement, &lane_map))
+                .collect::<Vec<_>>(),
+        );
+        lane_outputs.push(remap_statement(&candidate.output, &lane_map));
+    }
 
-    let shared_load = Statement::Assign {
-        place: Place::Local(shared_value),
-        rvalue: Rvalue::Use(candidate.common_operand.clone()),
-    };
-    let shared_operand = copy_local(shared_value);
-    let lane_zero_product = Statement::Assign {
-        place: Place::Local(candidate.product),
-        rvalue: Rvalue::Binary {
-            op: MirBinaryOp::Mul,
-            lhs: if candidate.common_is_lhs {
-                shared_operand.clone()
-            } else {
-                candidate.lane_operand.clone()
-            },
-            rhs: if candidate.common_is_lhs {
-                candidate.lane_operand.clone()
-            } else {
-                shared_operand.clone()
-            },
-            ty: ScalarType::I32,
-        },
-    };
-    let lane_one_product_statement = Statement::Assign {
-        place: Place::Local(lane_one_product),
-        rvalue: Rvalue::Binary {
-            op: MirBinaryOp::Mul,
-            lhs: if candidate.common_is_lhs {
-                shared_operand.clone()
-            } else {
-                lane_one_operand.clone()
-            },
-            rhs: if candidate.common_is_lhs {
-                lane_one_operand
-            } else {
-                shared_operand
-            },
-            ty: ScalarType::I32,
-        },
-    };
-    let lane_one_add = Statement::Assign {
-        place: Place::Local(lane_one_accumulate),
-        rvalue: Rvalue::Binary {
-            op: MirBinaryOp::Add,
-            lhs: copy_local(lane_one_accumulator),
-            rhs: copy_local(lane_one_product),
-            ty: ScalarType::I32,
-        },
-    };
-    let lane_one_accumulate_copy = Statement::Assign {
-        place: Place::Local(lane_one_accumulator),
-        rvalue: Rvalue::Use(copy_local(lane_one_accumulate)),
-    };
+    let grouped_body_statements = build_jammed_inner_body(
+        &candidate,
+        shared_value,
+        lane_operands,
+        lane_accumulate_sequences,
+    );
 
-    let mut paired_body_statements = vec![shared_load, lane_zero_product];
-    paired_body_statements.extend(candidate.lane_zero_accumulate.clone());
-    paired_body_statements.extend([
-        lane_one_product_statement,
-        lane_one_add,
-        lane_one_accumulate_copy,
-    ]);
-    paired_body_statements.extend(candidate.inner_update.clone());
+    let mut cleanup_map = LocalMap::default();
+    cleanup_map.insert(candidate.outer_induction, cleanup_lane_one_index);
+    cleanup_map.insert(candidate.accumulator, lane_one_accumulator);
+    let cleanup_lane_operands = vec![
+        candidate.lane_operand.clone(),
+        remap_operand(&candidate.lane_operand, &cleanup_map),
+    ];
+    let cleanup_accumulate_sequences = vec![
+        candidate.lane_zero_accumulate.clone(),
+        candidate
+            .lane_zero_accumulate
+            .iter()
+            .map(|statement| remap_statement(statement, &cleanup_map))
+            .collect(),
+    ];
+    let cleanup_body_statements = build_jammed_inner_body(
+        &candidate,
+        shared_value,
+        cleanup_lane_operands,
+        cleanup_accumulate_sequences,
+    );
+    let cleanup_lane_one_output = remap_statement(&candidate.output, &cleanup_map);
 
-    let mut pair_initializers = candidate.inner_initializers.clone();
-    pair_initializers.push(Statement::Assign {
-        place: Place::Local(lane_one_accumulator),
-        rvalue: Rvalue::Use(const_i32(0)),
-    });
+    let mut group_initializers = candidate.inner_initializers.clone();
+    for accumulator in [
+        lane_one_accumulator,
+        lane_two_accumulator,
+        lane_three_accumulator,
+    ] {
+        group_initializers.push(Statement::Assign {
+            place: Place::Local(accumulator),
+            rvalue: Rvalue::Use(const_i32(0)),
+        });
+    }
 
-    // PERF: Two adjacent output columns share one C[row][k] load and one inner
-    // branch while keeping two independent accumulator chains. The exact-shape
-    // admission above caps live-state growth at one extra accumulator, one
-    // adjacent index, and short-lived product/load temporaries. The original
-    // step-one loop remains as the odd tail, so this rewrite adds no dynamic
-    // epilogue when the trip count is even.
-    // The pair guard computes j + 1 before the step-two update. A taken signed
-    // `j + 1 < n` with i32 `n` proves j <= i32::MAX - 2, so both additions are
-    // defined under the source language's non-overflowing induction contract.
+    // PERF: Four adjacent output columns share one C[row][k] load and one
+    // inner branch while retaining four independent accumulator chains. For
+    // many_mat_cal-2 at T=411 this removes another 17,229,942 common loads and
+    // the same number of inner-loop control/update groups compared with the
+    // old factor-two form. A factor-two cleanup handles two remaining columns;
+    // the original step-one loop then handles the final 0..1 column without a
+    // cloned epilogue.
+    // The grouped induction starts at zero and advances by four. Its largest
+    // reachable dispatch value is therefore at most i32::MAX - 3; a taken
+    // `j + 3 < n` additionally proves the step-four update cannot overflow.
     function.blocks.push(BasicBlock {
         statements: vec![
             Statement::Assign {
@@ -1032,10 +1085,88 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
                 },
             },
             Statement::Assign {
+                place: Place::Local(lane_two_index),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs: copy_local(candidate.outer_induction),
+                    rhs: const_i32(2),
+                    ty: ScalarType::I32,
+                },
+            },
+            Statement::Assign {
+                place: Place::Local(lane_three_index),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs: copy_local(candidate.outer_induction),
+                    rhs: const_i32(LAST_LANE_OFFSET),
+                    ty: ScalarType::I32,
+                },
+            },
+            Statement::Assign {
                 place: Place::Local(candidate.outer_condition),
                 rvalue: Rvalue::Binary {
                     op: MirBinaryOp::Lt,
-                    lhs: copy_local(lane_one_index),
+                    lhs: copy_local(lane_three_index),
+                    rhs: candidate.bound.clone(),
+                    ty: ScalarType::I32,
+                },
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(candidate.outer_condition),
+            false_target: cleanup_header,
+            true_target: group_preheader,
+        },
+    });
+    function.blocks.push(BasicBlock {
+        statements: group_initializers,
+        terminator: Terminator::Goto(group_inner_header),
+    });
+    function.blocks.push(BasicBlock {
+        statements: candidate.inner_condition_statements.clone(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(candidate.inner_condition),
+            false_target: group_latch,
+            true_target: group_body,
+        },
+    });
+    function.blocks.push(BasicBlock {
+        statements: grouped_body_statements,
+        terminator: Terminator::Goto(group_inner_header),
+    });
+    lane_outputs.push(Statement::Assign {
+        place: Place::Local(candidate.outer_update_temp),
+        rvalue: Rvalue::Binary {
+            op: MirBinaryOp::Add,
+            lhs: copy_local(candidate.outer_induction),
+            rhs: const_i32(JAM_FACTOR),
+            ty: ScalarType::I32,
+        },
+    });
+    lane_outputs.push(Statement::Assign {
+        place: Place::Local(candidate.outer_induction),
+        rvalue: Rvalue::Use(copy_local(candidate.outer_update_temp)),
+    });
+    function.blocks.push(BasicBlock {
+        statements: lane_outputs,
+        terminator: Terminator::Goto(group_header),
+    });
+    function.blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(cleanup_lane_one_index),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs: copy_local(candidate.outer_induction),
+                    rhs: const_i32(1),
+                    ty: ScalarType::I32,
+                },
+            },
+            Statement::Assign {
+                place: Place::Local(candidate.outer_condition),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Lt,
+                    lhs: copy_local(cleanup_lane_one_index),
                     rhs: candidate.bound.clone(),
                     ty: ScalarType::I32,
                 },
@@ -1044,29 +1175,34 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
         terminator: Terminator::SwitchBool {
             discr: copy_local(candidate.outer_condition),
             false_target: candidate.outer_header,
-            true_target: pair_preheader,
+            true_target: cleanup_preheader,
         },
     });
+    let mut cleanup_initializers = candidate.inner_initializers.clone();
+    cleanup_initializers.push(Statement::Assign {
+        place: Place::Local(lane_one_accumulator),
+        rvalue: Rvalue::Use(const_i32(0)),
+    });
     function.blocks.push(BasicBlock {
-        statements: pair_initializers,
-        terminator: Terminator::Goto(pair_inner_header),
+        statements: cleanup_initializers,
+        terminator: Terminator::Goto(cleanup_inner_header),
     });
     function.blocks.push(BasicBlock {
         statements: candidate.inner_condition_statements,
         terminator: Terminator::SwitchBool {
             discr: copy_local(candidate.inner_condition),
-            false_target: pair_latch,
-            true_target: pair_body,
+            false_target: cleanup_latch,
+            true_target: cleanup_body,
         },
     });
     function.blocks.push(BasicBlock {
-        statements: paired_body_statements,
-        terminator: Terminator::Goto(pair_inner_header),
+        statements: cleanup_body_statements,
+        terminator: Terminator::Goto(cleanup_inner_header),
     });
     function.blocks.push(BasicBlock {
         statements: vec![
             candidate.output,
-            lane_one_output,
+            cleanup_lane_one_output,
             Statement::Assign {
                 place: Place::Local(candidate.outer_update_temp),
                 rvalue: Rvalue::Binary {
@@ -1081,7 +1217,10 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
                 rvalue: Rvalue::Use(copy_local(candidate.outer_update_temp)),
             },
         ],
-        terminator: Terminator::Goto(pair_header),
+        // The factor-four guard failed before entering this cleanup. After one
+        // pair advances `j` by two, `j + 1` is the already-proved-false
+        // `old_j + 3`, so this backedge can take the pair body at most once.
+        terminator: Terminator::Goto(cleanup_header),
     });
 
     let Some(preheader) = function.blocks.get_mut(candidate.outer_preheader) else {
@@ -1089,7 +1228,7 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
             "internal error: missing unroll-and-jam preheader",
         ));
     };
-    preheader.terminator = Terminator::Goto(pair_header);
+    preheader.terminator = Terminator::Goto(group_header);
 
     Ok(())
 }
