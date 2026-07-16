@@ -48,6 +48,12 @@ pub mod loop_invariant_load;
 #[path = "loop/modular_recurrence_collapse.rs"]
 pub mod loop_modular_recurrence;
 pub mod loop_overwrite;
+#[path = "loop/polyhedral_detect.rs"]
+pub mod loop_polyhedral_detect;
+#[path = "loop/polyhedral_fusion.rs"]
+pub mod loop_polyhedral_fusion;
+#[path = "loop/polyhedral_interchange.rs"]
+pub mod loop_polyhedral_interchange;
 #[path = "loop/pure_call_cse.rs"]
 pub mod loop_pure_call_cse;
 #[path = "loop/repeat_overwrite.rs"]

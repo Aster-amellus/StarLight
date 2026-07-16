@@ -3,8 +3,9 @@ use crate::mir::MirProgram;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses, run_one_mir_pass};
 use crate::mir::passes::framework::PassInfo;
 use crate::mir::passes::{
-    MirPass, cfg, copy_prop, cse_local, dead_temp, licm, loop_address, loop_branch_reduction_jam,
-    loop_branchless_reduction, loop_global, loop_invariant_load, loop_pure_call_cse, loop_simplify,
+    MirPass, cfg, copy_prop, cse_local, dead_store, dead_temp, licm, load_store, loop_address,
+    loop_branch_reduction_jam, loop_branchless_reduction, loop_global, loop_invariant_load,
+    loop_polyhedral_fusion, loop_polyhedral_interchange, loop_pure_call_cse, loop_simplify,
     loop_stencil_interior_versioning, loop_tail_exit, loop_unroll_and_jam, scalar_canonicalization,
     scalar_strength,
 };
@@ -60,9 +61,22 @@ fn loop_opt_children() -> Vec<Box<dyn MirPass>> {
         Box::new(loop_global::LoopGlobalValueHoist),
         Box::new(licm::LoopInvariantCodeMotion),
         Box::new(loop_tail_exit::LoopTailExit),
-        // Preserve multidimensional Place structure until the stencil and
-        // adjacent-lane legality proofs run; loop-reduce lowers it next.
+        // Preserve multidimensional Place structure through stencil legality
+        // and strict SCoP discovery; the later loop-reduce child lowers it.
         Box::new(loop_stencil_interior_versioning::LoopStencilInteriorVersioning),
+        // Fuse equal-domain producer/consumer SCoPs while array subscripts are
+        // still explicit. CFG cleanup removes the bypassed sibling immediately.
+        Box::new(loop_polyhedral_fusion::PolyhedralFusion),
+        Box::new(cfg::SimplifyCfg),
+        // PERF: fusion makes a producer store and consumer load adjacent. Run
+        // the generic memory passes here, before loop-reduce turns equal array
+        // places into separately named pointer recurrences.
+        Box::new(load_store::LoadStoreForward),
+        Box::new(dead_store::DeadStoreElim),
+        // Exact SCoP discovery, complete dependence proof, and the first
+        // rectangular schedule code generator run as one pass. Keeping the
+        // detector out of the default path avoids repeating exact analysis.
+        Box::new(loop_polyhedral_interchange::PolyhedralInterchange),
         Box::new(loop_branch_reduction_jam::LoopBranchReductionJam),
         Box::new(loop_unroll_and_jam::LoopUnrollAndJam),
         // Specialized lane transforms keep their original CFG first. The
