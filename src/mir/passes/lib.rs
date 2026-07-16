@@ -31,6 +31,8 @@ pub mod load_materialize;
 pub mod load_store;
 #[path = "loop/address_strength_reduction.rs"]
 pub mod loop_address;
+#[path = "loop/bitwise_digit_reduction.rs"]
+pub mod loop_bitwise_digit_reduction;
 #[path = "loop/branch_reduction_jam.rs"]
 pub mod loop_branch_reduction_jam;
 #[path = "loop/branchless_reduction.rs"]

@@ -1,8 +1,8 @@
 use crate::mir::passes::{
     MirPass, bool_branch, bool_canonical, bounded_sroa, call_cse, cfg, const_fold, copy_prop,
     cse_local, dead_store, dead_temp, defer_zero_init, function_dce, if_to_switch,
-    inline_const_return, inline_small, load_materialize, load_store, loop_first_guard,
-    loop_global_promotion, loop_group, loop_modular_recurrence, loop_overwrite,
+    inline_const_return, inline_small, load_materialize, load_store, loop_bitwise_digit_reduction,
+    loop_first_guard, loop_global_promotion, loop_group, loop_modular_recurrence, loop_overwrite,
     loop_repeat_overwrite, scalar_canonicalization, store_back, tail_recursion, update_store,
     zero_init_loop,
 };
@@ -78,6 +78,10 @@ fn loop_pipeline() -> Vec<Box<dyn MirPass>> {
     // behavior while giving the O1 pipeline a named LLVM-style phase boundary.
     vec![
         Box::new(loop_group::LoopOptimizerPipeline),
+        // PERF: The loop fixed point first exposes the exact branchless
+        // two-block digit recurrence. Collapse it before later global
+        // promotion loses the entry values that define the closed form.
+        Box::new(loop_bitwise_digit_reduction::LoopBitwiseDigitReduction),
         // PERF: Global promotion has a deliberate one-key-per-function pressure
         // cap. Running it once outside the loop fixed point prevents round two
         // from extending a second global live range through the same loop.

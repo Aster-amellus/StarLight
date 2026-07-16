@@ -1002,6 +1002,21 @@ RISC-V backend: target-specific peephole and ABI lowering
   91.355ms 降到 82.218ms（耗时 -10.00%，吞吐 +11.11%），最终汇编无新增
   spill/reload/store，frame 仍为 64B；代价是 `.text` +106B。可用
   `STARLIGHT_DISABLE_LOOP_BRANCHLESS_REDUCTION` 独立二分；
+- `LoopBitwiseDigitReduction` / `loop-bitwise-digit-reduction`：在 loop optimizer
+  已完成 branchless reduction 和标量 cleanup 后，识别精确的 32 轮 signed i32
+  二进制 digit AND/OR 归约。原循环必须从 `counter=32`、`result=0`、`power=1`
+  开始，每轮按同一旧值执行 `% 2` 和 `/ 2`，以 `remainder == 1` 得到规范 0/1
+  predicate，经 `bitand`/`bitor`、负掩码和 `power << 1` 累加；CFG 还必须是唯一
+  goto preheader、单 header/body/backedge 且 body 无侧入口。SysY signed remainder
+  使负数每一位只可能为 0 或 -1，因此闭式不是直接对原输入做位运算，而是先计算
+  `nonnegative_mask(x) & x`，再做 AND/OR；这也覆盖 `INT_MIN`。除 result 外，所有
+  loop-defined scalar 都必须在 exit 后先定义后读且不得 address-taken，否则拒绝；
+  非 32 轮、XOR、额外 statement/call/memory effect 和多 latch 同样拒绝。rewrite
+  复用六个已证明死亡的循环临时量，不增加 local，并清除不可达 header/body；寄存器
+  压力由开关 A/B 的 GreedyRA 统计单独验证。huffman-01 的 on/off 5×3 QEMU
+  wall-time 从 106.678ms 降到 42.881ms（耗时 -59.8%，约 2.49×），最终版同编译器
+  开关 A/B 的静态汇编从 686 条降到 569 条，所有函数保持 0 spill/reload/store；可用
+  `STARLIGHT_DISABLE_LOOP_BITWISE_DIGIT_REDUCTION` 独立二分；
 - `LoopStencilInteriorVersioning` / `loop-stencil-interior-versioning`：识别严格的
   四层 `row/column/kernel-row/kernel-column` 奇数方形 stencil，把每个输出点版本化
   为 check-free interior tap loop 与原 boundary-checked slow loop。它只接受四个
