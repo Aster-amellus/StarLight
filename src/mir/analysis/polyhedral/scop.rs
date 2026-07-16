@@ -8,6 +8,8 @@ use crate::mir::analysis::alias::{AliasFacts, MemoryBase};
 use crate::mir::analysis::range::RangeFacts;
 use crate::mir::analysis::scev::{ScevAddRec, ScevAnalysis, ScevValue};
 use crate::mir::analysis::{Cfg, DominatorTree, LoopId, LoopInfo, LoopNestAnalysis, NaturalLoop};
+use crate::mir::core::cfg::{EdgeSlot, terminator_edges};
+use crate::mir::core::liveness::IntegerPressureAnalysis;
 use crate::mir::core::loop_shape::unique_goto_preheader;
 use crate::mir::core::visit::{
     visit_operand_locals, visit_statement_use_locals, visit_terminator_use_locals,
@@ -35,6 +37,39 @@ impl ScopStatementId {
     }
 }
 
+/// Stable preorder identity of one loop node in a SCoP control tree.
+///
+/// This is deliberately distinct from `LoopId`: the latter belongs to one
+/// `LoopInfo` snapshot, while this identity remains local to the extracted
+/// region and can later name a permutable sub-band without exposing a raw
+/// vector index across analysis/code-generation boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct ScopLoopNodeId(u32);
+
+impl ScopLoopNodeId {
+    pub(crate) const fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+/// Exact structural execution order of statements and counted loops.
+///
+/// The first representation slice intentionally contains only nodes already
+/// accepted by strict perfect-nest discovery. Future affine filters and opaque
+/// guards must extend this tree together with statement domains and dependence
+/// materialization; they must not be flattened into a fake sequence.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ScopControlTree {
+    Sequence {
+        children: Vec<ScopControlTree>,
+    },
+    Loop {
+        node: ScopLoopNodeId,
+        body: Box<ScopControlTree>,
+    },
+    Statement(ScopStatementId),
+}
+
 /// A maximal strict nested-loop region accepted by SCoP discovery.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ScopRegion {
@@ -44,7 +79,44 @@ pub(crate) struct ScopRegion {
     blocks: Vec<BasicBlockId>,
     symbols: Vec<ScopSymbol>,
     statements: Vec<ScopStatement>,
+    control_tree: ScopControlTree,
+    exits: Vec<ScopExit>,
     live_outs: Vec<LocalId>,
+}
+
+/// Observable scalar locals on one concrete CFG edge leaving a SCoP.
+///
+/// This is only an observability contract: `live_outs` is the intersection of
+/// region-defined locals with the target block's `live_in` set. It does not
+/// name the reaching dynamic definition, invent a synthetic `ScopValueId`, or
+/// repair the zero-trip path. Rewrites requiring real live-out value repair
+/// remain rejected by code generation.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ScopExit {
+    source: BasicBlockId,
+    target: BasicBlockId,
+    slot: EdgeSlot,
+    live_outs: Vec<LocalId>,
+}
+
+impl ScopExit {
+    pub(crate) const fn source(&self) -> BasicBlockId {
+        self.source
+    }
+
+    pub(crate) const fn target(&self) -> BasicBlockId {
+        self.target
+    }
+
+    /// Exact terminator arm for this exit. Source/target alone cannot
+    /// distinguish two switch arms that intentionally share one destination.
+    pub(crate) const fn slot(&self) -> EdgeSlot {
+        self.slot
+    }
+
+    pub(crate) fn live_outs(&self) -> &[LocalId] {
+        &self.live_outs
+    }
 }
 
 impl ScopRegion {
@@ -72,6 +144,51 @@ impl ScopRegion {
         &self.statements
     }
 
+    pub(crate) const fn control_tree(&self) -> &ScopControlTree {
+        &self.control_tree
+    }
+
+    /// Returns the legacy flat loop slice only when the control tree is one
+    /// complete perfect band followed by the region's statements in order.
+    ///
+    /// Existing bundle-swap and fusion code generators use this explicit gate
+    /// so future hierarchical regions cannot accidentally enter a rewrite that
+    /// assumes there are no Sequence/Filter/Guard nodes between loop levels.
+    pub(crate) fn whole_perfect_band(&self) -> Option<&[ScopLoop]> {
+        let mut tree = &self.control_tree;
+        for expected in 0..self.loops.len() {
+            let ScopControlTree::Loop { node, body } = tree else {
+                return None;
+            };
+            if usize::try_from(node.raw()).ok() != Some(expected) {
+                return None;
+            }
+            tree = body;
+        }
+        let ScopControlTree::Sequence { children } = tree else {
+            return None;
+        };
+        if children.len() != self.statements.len()
+            || children
+                .iter()
+                .zip(&self.statements)
+                .any(|(child, statement)| {
+                    !matches!(child, ScopControlTree::Statement(id) if *id == statement.id())
+                })
+        {
+            return None;
+        }
+        Some(&self.loops)
+    }
+
+    pub(crate) fn exits(&self) -> &[ScopExit] {
+        &self.exits
+    }
+
+    /// Sorted, deduplicated union of every edge-specific live-out set.
+    ///
+    /// Existing consumers can use this conservative view. Consumers that
+    /// need path-sensitive legality must inspect [`ScopRegion::exits`].
     pub(crate) fn live_outs(&self) -> &[LocalId] {
         &self.live_outs
     }
@@ -96,6 +213,20 @@ pub(crate) struct ScopLoop {
     guard_statement_range: Range<usize>,
     update_statement_range: Range<usize>,
     continue_when_true: bool,
+    permutation_control_safety: PermutationControlSafety,
+}
+
+/// Whether the loop's update arithmetic remains defined when the control
+/// bundle is evaluated without its original outer-loop reach predicates.
+///
+/// A loop permutation can execute a moved control loop when an original outer
+/// loop was zero-trip. The original no-wrap proof is insufficient in that case
+/// because it may have been vacuous over the unreachable nested domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PermutationControlSafety {
+    Proven,
+    PossibleWrap,
+    Incomplete,
 }
 
 impl ScopLoop {
@@ -167,6 +298,10 @@ impl ScopLoop {
     /// Whether the header's true successor is the loop continuation edge.
     pub(crate) const fn continue_when_true(&self) -> bool {
         self.continue_when_true
+    }
+
+    pub(crate) const fn permutation_control_safety(&self) -> PermutationControlSafety {
+        self.permutation_control_safety
     }
 
     /// Checks whether two counted loops describe the same affine control in
@@ -591,6 +726,10 @@ impl ScopAnalysis {
             return Self::rejected_function(ScopReject::RepresentationLimit);
         }
         let local_definitions = build_local_definition_index(function);
+        // PERF: discovery can inspect several maximal loop regions. Solve
+        // whole-function liveness once, then query only the region exit edges
+        // instead of rescanning all outside blocks for every candidate.
+        let liveness = IntegerPressureAnalysis::new(function, cfg);
         let context = ExtractionContext {
             function,
             cfg,
@@ -601,6 +740,7 @@ impl ScopAnalysis {
             alias,
             ranges,
             local_definitions: &local_definitions,
+            liveness: &liveness,
         };
         let mut analysis = Self {
             regions: Vec::new(),
@@ -675,6 +815,7 @@ struct ExtractionContext<'a> {
     alias: &'a AliasFacts,
     ranges: &'a RangeFacts,
     local_definitions: &'a [Vec<(BasicBlockId, usize)>],
+    liveness: &'a IntegerPressureAnalysis,
 }
 
 struct LoopSeed<'a> {
@@ -721,22 +862,32 @@ const MAX_SCOP_BYTE_STRIDE: usize = 1 << 24;
 const MAX_SCOP_NOWRAP_CANDIDATES_PER_FUNCTION: usize = 128;
 
 struct ScopDiscoveryBudget {
-    remaining_no_wrap_candidates: usize,
+    remaining_required_no_wrap_candidates: usize,
+    remaining_permutation_safety_candidates: usize,
 }
 
 impl ScopDiscoveryBudget {
     const fn bounded_default() -> Self {
         Self {
-            remaining_no_wrap_candidates: MAX_SCOP_NOWRAP_CANDIDATES_PER_FUNCTION,
+            remaining_required_no_wrap_candidates: MAX_SCOP_NOWRAP_CANDIDATES_PER_FUNCTION,
+            remaining_permutation_safety_candidates: MAX_SCOP_NOWRAP_CANDIDATES_PER_FUNCTION,
         }
     }
 
-    fn charge_no_wrap_candidate(&mut self) -> Result<(), ScopReject> {
-        let Some(remaining) = self.remaining_no_wrap_candidates.checked_sub(1) else {
+    fn charge_required_no_wrap_candidate(&mut self) -> Result<(), ScopReject> {
+        let Some(remaining) = self.remaining_required_no_wrap_candidates.checked_sub(1) else {
             return Err(ScopReject::RepresentationLimit);
         };
-        self.remaining_no_wrap_candidates = remaining;
+        self.remaining_required_no_wrap_candidates = remaining;
         Ok(())
+    }
+
+    fn charge_permutation_safety_candidate(&mut self) -> bool {
+        let Some(remaining) = self.remaining_permutation_safety_candidates.checked_sub(1) else {
+            return false;
+        };
+        self.remaining_permutation_safety_candidates = remaining;
+        true
     }
 }
 
@@ -981,7 +1132,8 @@ fn extract_region(
     let (structural, update_ranges) = structural_statements(context.function, &builds)?;
     let body_order = innermost_body_order(context, &builds)?;
     let slice_specs = discover_statement_slices(context, &builds, &structural, &body_order)?;
-    let live_outs = discover_live_outs(context.function, &root_blocks);
+    let exits = discover_scop_exits(context.function, context.liveness, &root_blocks)?;
+    let live_outs = union_exit_live_outs(&exits);
     validate_structural_scalar_uses(
         context.function,
         &structural,
@@ -1001,9 +1153,26 @@ fn extract_region(
         discovery_budget,
         &mut exact_budget,
     )?;
+    let permutation_control_safety = builds
+        .iter()
+        .enumerate()
+        .map(|(depth, build)| {
+            prove_permutation_control_safety(
+                &builds,
+                space,
+                depth,
+                build,
+                discovery_budget,
+                &mut exact_budget,
+            )
+        })
+        .collect::<Vec<_>>();
     let mut loops = Vec::with_capacity(builds.len());
-    for (depth, (build, update_statement_range)) in
-        builds.into_iter().zip(update_ranges).enumerate()
+    for (depth, ((build, update_statement_range), permutation_control_safety)) in builds
+        .into_iter()
+        .zip(update_ranges)
+        .zip(permutation_control_safety)
+        .enumerate()
     {
         let (start, _) = build.start.into_parts();
         let (bound, _) = build.bound.into_parts();
@@ -1024,8 +1193,10 @@ fn extract_region(
             guard_statement_range: build.seed.guard_statement_range,
             update_statement_range,
             continue_when_true: build.seed.continue_when_true,
+            permutation_control_safety,
         });
     }
+    let control_tree = build_strict_control_tree(loops.len(), &statements)?;
     let blocks = root_blocks.into_iter().collect::<Vec<_>>();
     Ok(ScopRegion {
         space,
@@ -1034,8 +1205,32 @@ fn extract_region(
         blocks,
         symbols,
         statements,
+        control_tree,
+        exits,
         live_outs,
     })
+}
+
+fn build_strict_control_tree(
+    loop_count: usize,
+    statements: &[ScopStatement],
+) -> Result<ScopControlTree, ScopReject> {
+    let mut tree = ScopControlTree::Sequence {
+        children: statements
+            .iter()
+            .map(|statement| ScopControlTree::Statement(statement.id()))
+            .collect(),
+    };
+    for depth in (0..loop_count).rev() {
+        let node = u32::try_from(depth)
+            .map(ScopLoopNodeId)
+            .map_err(|_| ScopReject::RepresentationLimit)?;
+        tree = ScopControlTree::Loop {
+            node,
+            body: Box::new(tree),
+        };
+    }
+    Ok(tree)
 }
 
 fn validate_region_resource_shape(
@@ -1787,7 +1982,7 @@ fn prove_candidate_in_region(
         // PERF: NoWrap uses a bounded exact solver per affine candidate. This
         // function-wide quota bounds the aggregate solver work when rejected
         // outer regions are retried as child SCoPs.
-        discovery_budget.charge_no_wrap_candidate()?;
+        discovery_budget.charge_required_no_wrap_candidate()?;
     }
     let mut reach_domains = ReachDomainMap::new();
     for obligation in candidate.no_wrap_obligations() {
@@ -1806,6 +2001,86 @@ fn prove_candidate_in_region(
         NoWrapProofLimits::bounded_default(),
     )
     .map_err(map_no_wrap_reject)
+}
+
+fn prove_permutation_control_safety(
+    builds: &[LoopBuild<'_>],
+    space: PresburgerSpace,
+    depth: usize,
+    build: &LoopBuild<'_>,
+    discovery_budget: &mut ScopDiscoveryBudget,
+    budget: &mut ExactBudget,
+) -> PermutationControlSafety {
+    if build.update.no_wrap_obligations().is_empty() {
+        return PermutationControlSafety::Proven;
+    }
+    if !discovery_budget.charge_permutation_safety_candidate() {
+        return PermutationControlSafety::Incomplete;
+    }
+
+    let mut reach_domains = ReachDomainMap::new();
+    for obligation in build.update.no_wrap_obligations() {
+        if obligation.result().terms().any(|(variable, _)| {
+            !matches!(variable, Variable::Symbol(_)) && variable != Variable::Domain(depth)
+        }) {
+            return PermutationControlSafety::Incomplete;
+        }
+        if reach_domains.contains_key(&obligation.point()) {
+            continue;
+        }
+        let Ok(domain) = build_standalone_loop_domain(builds, space, depth, budget) else {
+            return PermutationControlSafety::Incomplete;
+        };
+        reach_domains.insert(obligation.point(), domain);
+    }
+
+    match prove_candidate_no_wrap(
+        &build.update,
+        &reach_domains,
+        NoWrapProofLimits::bounded_default(),
+    ) {
+        Ok(()) => PermutationControlSafety::Proven,
+        Err(NoWrapReject::PossibleWrap { .. }) => PermutationControlSafety::PossibleWrap,
+        Err(
+            NoWrapReject::MissingReachDomain { .. }
+            | NoWrapReject::SpaceMismatch { .. }
+            | NoWrapReject::UnsupportedDimension { .. }
+            | NoWrapReject::SolverUnknown { .. },
+        ) => PermutationControlSafety::Incomplete,
+    }
+}
+
+/// Builds the exact reach-domain of one loop as an independent rectangular
+/// control bundle. Other loop dimensions remain bounded i32 variables but do
+/// not contribute reach predicates. This is deliberately stronger than the
+/// original nested reach-domain used during SCoP extraction.
+fn build_standalone_loop_domain(
+    builds: &[LoopBuild<'_>],
+    space: PresburgerSpace,
+    depth: usize,
+    budget: &mut ExactBudget,
+) -> Result<IntegerSet, ScopReject> {
+    let build = builds
+        .get(depth)
+        .ok_or(ScopReject::MissingExactReachDomain)?;
+    let mut constraints = Vec::new();
+    for symbol_index in 0..space.symbol_dimensions() {
+        push_i32_bounds(
+            space,
+            Variable::Symbol(symbol_index),
+            &mut constraints,
+            budget,
+        )?;
+    }
+    for domain_index in 0..space.domain_dimensions() {
+        let variable = Variable::Domain(domain_index);
+        push_i32_bounds(space, variable, &mut constraints, budget)?;
+        if domain_index == depth {
+            push_loop_body_constraints(space, variable, build, &mut constraints, budget)?;
+        }
+    }
+    let conjunct = Conjunct::new(space, constraints, budget).map_err(map_presburger_reject)?;
+    IntegerSet::new(space, vec![conjunct], budget).map_err(map_presburger_reject)
 }
 
 fn point_active_depth(point: ProgramPoint, builds: &[LoopBuild<'_>]) -> Result<usize, ScopReject> {
@@ -2260,15 +2535,17 @@ fn discover_statement_slices(
     Ok(slices)
 }
 
-fn discover_live_outs(
+fn discover_scop_exits(
     function: &MirFunction,
+    liveness: &IntegerPressureAnalysis,
     region_blocks: &BTreeSet<BasicBlockId>,
-) -> Vec<LocalId> {
+) -> Result<Vec<ScopExit>, ScopReject> {
     let mut definitions = BTreeSet::new();
     for block_id in region_blocks {
-        let Some(block) = function.blocks.get(*block_id) else {
-            continue;
-        };
+        let block = function
+            .blocks
+            .get(*block_id)
+            .ok_or(ScopReject::ResidualCycle)?;
         for statement in &block.statements {
             if let Statement::Assign {
                 place: Place::Local(local),
@@ -2279,29 +2556,63 @@ fn discover_live_outs(
                 ..
             } = statement
             {
+                if function.locals.get(*local).is_none() {
+                    return Err(ScopReject::ResidualCycle);
+                }
                 definitions.insert(*local);
             }
         }
-    }
-    let mut live_outs = BTreeSet::new();
-    for (block_id, block) in function.blocks.iter() {
-        if region_blocks.contains(&block_id) {
-            continue;
+        if let Terminator::Call {
+            destination: Some(Place::Local(local)),
+            ..
+        } = &block.terminator
+        {
+            if function.locals.get(*local).is_none() {
+                return Err(ScopReject::ResidualCycle);
+            }
+            definitions.insert(*local);
         }
-        for statement in &block.statements {
-            visit_statement_use_locals(statement, &mut |local| {
-                if definitions.contains(&local) {
-                    live_outs.insert(local);
-                }
+    }
+
+    let mut exits = Vec::new();
+    for block_id in region_blocks {
+        let block = function
+            .blocks
+            .get(*block_id)
+            .ok_or(ScopReject::ResidualCycle)?;
+        for edge in terminator_edges(*block_id, &block.terminator) {
+            if region_blocks.contains(&edge.to) {
+                continue;
+            }
+            if function.blocks.get(edge.to).is_none() {
+                return Err(ScopReject::ResidualCycle);
+            }
+            // This records each real terminator edge, including two switch
+            // arms with the same target. The liveness query distinguishes a
+            // direct observable use from one hidden behind a killing write.
+            let live_outs = definitions
+                .iter()
+                .copied()
+                .filter(|local| liveness.is_live_in(edge.to, *local))
+                .collect();
+            exits.push(ScopExit {
+                source: edge.from,
+                target: edge.to,
+                slot: edge.slot,
+                live_outs,
             });
         }
-        visit_terminator_use_locals(&block.terminator, &mut |local| {
-            if definitions.contains(&local) {
-                live_outs.insert(local);
-            }
-        });
     }
-    live_outs.into_iter().collect()
+    Ok(exits)
+}
+
+fn union_exit_live_outs(exits: &[ScopExit]) -> Vec<LocalId> {
+    exits
+        .iter()
+        .flat_map(|exit| exit.live_outs.iter().copied())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 fn validate_structural_scalar_uses(
@@ -2939,6 +3250,170 @@ mod tests {
     }
 
     #[test]
+    fn scop_live_out_keeps_direct_exit_use() {
+        let fixture = single_loop(0, 8, 1, MirBinaryOp::Lt);
+
+        let analysis = ScopAnalysis::new(&fixture.function);
+
+        assert_eq!(analysis.regions().len(), 1);
+        let region = &analysis.regions()[0];
+        assert_eq!(region.exits().len(), 1);
+        assert_eq!(region.exits()[0].source(), BasicBlockId::from_raw(1));
+        assert_eq!(region.exits()[0].target(), BasicBlockId::from_raw(3));
+        assert_eq!(region.exits()[0].slot(), EdgeSlot::SwitchFalse);
+        assert!(region.exits()[0].live_outs().contains(&fixture.iterator));
+        assert!(region.live_outs().contains(&fixture.iterator));
+    }
+
+    #[test]
+    fn scop_live_out_ignores_use_after_exit_redefinition() {
+        let mut fixture = single_loop(0, 8, 1, MirBinaryOp::Lt);
+        let exit = fixture.function.blocks.get_mut(BasicBlockId::from_raw(3));
+        assert!(exit.is_some());
+        if let Some(exit) = exit {
+            exit.statements.push(assign(
+                fixture.iterator,
+                Rvalue::Use(Operand::Const(ConstValue::I32(41))),
+            ));
+        }
+
+        let analysis = ScopAnalysis::new(&fixture.function);
+
+        assert_eq!(analysis.regions().len(), 1);
+        let region = &analysis.regions()[0];
+        assert_eq!(region.exits().len(), 1);
+        assert_eq!(region.exits()[0].source(), BasicBlockId::from_raw(1));
+        assert_eq!(region.exits()[0].target(), BasicBlockId::from_raw(3));
+        assert_eq!(region.exits()[0].slot(), EdgeSlot::SwitchFalse);
+        assert!(!region.exits()[0].live_outs().contains(&fixture.iterator));
+        assert!(!region.live_outs().contains(&fixture.iterator));
+    }
+
+    #[test]
+    fn scop_live_out_preserves_distinct_outgoing_edges() {
+        let mut locals = Arena::new();
+        let condition = push_local(
+            &mut locals,
+            "condition",
+            MirType::I32,
+            None,
+            LocalKind::Temp,
+        );
+        let value = push_local(&mut locals, "value", MirType::I32, None, LocalKind::Source);
+        let mut blocks = Arena::new();
+        let region_block = blocks.push(BasicBlock {
+            statements: vec![
+                assign(condition, Rvalue::Use(Operand::Const(ConstValue::I32(0)))),
+                assign(value, Rvalue::Use(Operand::Const(ConstValue::I32(7)))),
+            ],
+            terminator: Terminator::SwitchBool {
+                discr: copy(condition),
+                false_target: BasicBlockId::from_raw(1),
+                true_target: BasicBlockId::from_raw(2),
+            },
+        });
+        let killing_target = blocks.push(BasicBlock {
+            statements: vec![assign(
+                value,
+                Rvalue::Use(Operand::Const(ConstValue::I32(41))),
+            )],
+            terminator: Terminator::Return(Some(copy(value))),
+        });
+        let observing_target = blocks.push(BasicBlock {
+            statements: Vec::new(),
+            terminator: Terminator::Return(Some(copy(value))),
+        });
+        let function = MirFunction {
+            symbol: SymbolId::from_raw(1),
+            sig: FunctionSig {
+                params: Vec::new(),
+                ret: HirType::I32,
+            },
+            locals,
+            blocks,
+            entry: region_block,
+        };
+        let cfg = Cfg::new(&function);
+        let liveness = IntegerPressureAnalysis::new(&function, &cfg);
+        let region_blocks = BTreeSet::from([region_block]);
+
+        let exits = discover_scop_exits(&function, &liveness, &region_blocks);
+
+        assert!(exits.is_ok());
+        let Ok(exits) = exits else {
+            return;
+        };
+        assert_eq!(exits.len(), 2);
+        assert_eq!(exits[0].source(), region_block);
+        assert_eq!(exits[0].target(), killing_target);
+        assert_eq!(exits[0].slot(), EdgeSlot::SwitchFalse);
+        assert!(exits[0].live_outs().is_empty());
+        assert_eq!(exits[1].source(), region_block);
+        assert_eq!(exits[1].target(), observing_target);
+        assert_eq!(exits[1].slot(), EdgeSlot::SwitchTrue);
+        assert_eq!(exits[1].live_outs(), &[value]);
+        assert_eq!(union_exit_live_outs(&exits), vec![value]);
+    }
+
+    #[test]
+    fn scop_exit_slot_distinguishes_switch_arms_with_same_target() {
+        let mut locals = Arena::new();
+        let condition = push_local(
+            &mut locals,
+            "condition",
+            MirType::I32,
+            None,
+            LocalKind::Temp,
+        );
+        let value = push_local(&mut locals, "value", MirType::I32, None, LocalKind::Source);
+        let mut blocks = Arena::new();
+        let region_block = blocks.push(BasicBlock {
+            statements: vec![
+                assign(condition, Rvalue::Use(Operand::Const(ConstValue::I32(0)))),
+                assign(value, Rvalue::Use(Operand::Const(ConstValue::I32(7)))),
+            ],
+            terminator: Terminator::SwitchBool {
+                discr: copy(condition),
+                false_target: BasicBlockId::from_raw(1),
+                true_target: BasicBlockId::from_raw(1),
+            },
+        });
+        let shared_target = blocks.push(BasicBlock {
+            statements: Vec::new(),
+            terminator: Terminator::Return(Some(copy(value))),
+        });
+        let function = MirFunction {
+            symbol: SymbolId::from_raw(1),
+            sig: FunctionSig {
+                params: Vec::new(),
+                ret: HirType::I32,
+            },
+            locals,
+            blocks,
+            entry: region_block,
+        };
+        let cfg = Cfg::new(&function);
+        let liveness = IntegerPressureAnalysis::new(&function, &cfg);
+        let region_blocks = BTreeSet::from([region_block]);
+
+        let exits = discover_scop_exits(&function, &liveness, &region_blocks);
+
+        assert!(exits.is_ok());
+        let Ok(exits) = exits else {
+            return;
+        };
+        assert_eq!(exits.len(), 2);
+        assert_eq!(exits[0].source(), region_block);
+        assert_eq!(exits[0].target(), shared_target);
+        assert_eq!(exits[0].slot(), EdgeSlot::SwitchFalse);
+        assert_eq!(exits[0].live_outs(), &[value]);
+        assert_eq!(exits[1].source(), region_block);
+        assert_eq!(exits[1].target(), shared_target);
+        assert_eq!(exits[1].slot(), EdgeSlot::SwitchTrue);
+        assert_eq!(exits[1].live_outs(), &[value]);
+    }
+
+    #[test]
     fn accepts_two_level_perfect_triangular_nest() {
         let function = triangular_nest();
 
@@ -2956,6 +3431,28 @@ mod tests {
         );
         assert_eq!(region.statements().len(), 1);
         assert_eq!(region.statements()[0].active_loop_depth(), 2);
+        assert_eq!(region.whole_perfect_band(), Some(region.loops()));
+        let ScopControlTree::Loop {
+            node: outer,
+            body: inner,
+        } = region.control_tree()
+        else {
+            panic!("strict two-level SCoP has no outer loop node");
+        };
+        let ScopControlTree::Loop {
+            node: inner_node,
+            body,
+        } = inner.as_ref()
+        else {
+            panic!("strict two-level SCoP has no inner loop node");
+        };
+        assert_eq!(outer.raw(), 0);
+        assert_eq!(inner_node.raw(), 1);
+        assert!(matches!(
+            body.as_ref(),
+            ScopControlTree::Sequence { children }
+                if matches!(children.as_slice(), [ScopControlTree::Statement(id)] if *id == region.statements()[0].id())
+        ));
         assert_eq!(
             region.statements()[0].original_schedule().coordinates(),
             &[
@@ -3457,6 +3954,22 @@ int main() {
                 .statistics()
                 .rejected(ScopReject::NonAffineControl),
             1
+        );
+    }
+
+    #[test]
+    fn optional_permutation_proofs_cannot_exhaust_required_nowrap_budget() {
+        let mut budget = ScopDiscoveryBudget {
+            remaining_required_no_wrap_candidates: 1,
+            remaining_permutation_safety_candidates: 1,
+        };
+
+        assert!(budget.charge_permutation_safety_candidate());
+        assert!(!budget.charge_permutation_safety_candidate());
+        assert_eq!(budget.charge_required_no_wrap_candidate(), Ok(()));
+        assert_eq!(
+            budget.charge_required_no_wrap_candidate(),
+            Err(ScopReject::RepresentationLimit)
         );
     }
 

@@ -5,6 +5,8 @@
 //! transformation passes and are validated against the external benchmark
 //! harness.
 
+use std::collections::BTreeSet;
+
 mod affine_value;
 mod cooper;
 mod dependence;
@@ -46,6 +48,42 @@ impl RegionProofSummary {
 
     pub(crate) const fn schedule_work(self) -> usize {
         self.schedule_work
+    }
+}
+
+/// Complete set of exactly legal non-identity loop permutations considered by
+/// the bounded exhaustive search.
+///
+/// The set is ordered lexicographically by `candidate_orders`. It is returned
+/// only when every enumerated candidate was either proved legal or proved
+/// illegal; solver `Unknown` and resource exhaustion reject the whole query.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PermutationCandidateSet {
+    permutations: Vec<SchedulePermutation>,
+    considered: usize,
+    rejected_illegal: usize,
+    proof: RegionProofSummary,
+}
+
+impl PermutationCandidateSet {
+    pub(crate) fn candidate_orders(
+        &self,
+    ) -> impl ExactSizeIterator<Item = &[usize]> + DoubleEndedIterator {
+        self.permutations
+            .iter()
+            .map(|permutation| permutation.order())
+    }
+
+    pub(crate) const fn considered(&self) -> usize {
+        self.considered
+    }
+
+    pub(crate) const fn rejected_illegal(&self) -> usize {
+        self.rejected_illegal
+    }
+
+    pub(crate) const fn proof(&self) -> RegionProofSummary {
+        self.proof
     }
 }
 
@@ -216,27 +254,36 @@ fn row_major_radix(access: &ScopAccess, outer: &ScopLoop, inner: &ScopLoop) -> O
     }
 }
 
-/// Assembly-oriented locality evidence for swapping a strict two-loop band.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct InterchangeLocalitySummary {
+/// Assembly-oriented locality evidence for one strict-band permutation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PermutationLocalitySummary {
     accesses: usize,
     materially_improved_accesses: usize,
+    /// Aggregate byte strides from the proposed innermost level outwards.
+    /// Lexicographic comparison first optimizes the dynamically hottest level.
+    stride_signature: Vec<i128>,
 }
 
-impl InterchangeLocalitySummary {
-    pub(crate) const fn accesses(self) -> usize {
+impl PermutationLocalitySummary {
+    pub(crate) const fn accesses(&self) -> usize {
         self.accesses
     }
 
-    pub(crate) const fn materially_improved_accesses(self) -> usize {
+    pub(crate) const fn materially_improved_accesses(&self) -> usize {
         self.materially_improved_accesses
+    }
+
+    /// Target-independent reuse-distance ordering, not a cycle cost model.
+    /// Final admission still comes from external ASM/BOOM validation.
+    pub(crate) fn stride_signature(&self) -> &[i128] {
+        &self.stride_signature
     }
 }
 
-/// Fail-closed profitability classes for the first schedule transformation.
+/// Fail-closed profitability classes for a strict-band permutation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum InterchangeLocalityReject {
-    NotTwoDimensional,
+pub(crate) enum PermutationLocalityReject {
+    InvalidPermutation,
     ScalarEffect,
     CoefficientOutOfRange,
     AccessWorsens,
@@ -276,26 +323,34 @@ pub(crate) fn prove_identity_region(
     }
 }
 
-/// Proves the exact `[inner, outer]` schedule for a two-loop SCoP.
+/// Enumerates and exactly proves every bounded non-identity loop permutation.
 ///
-/// This function deliberately owns the complete A x A dependence adapter so
-/// callers cannot certify a candidate using a partial or hand-picked pair set.
-pub(crate) fn prove_interchange_region(
+/// Dependences are analyzed once through the complete region A x A adapter,
+/// which includes RAW, WAR, and WAW pairs. This API intentionally performs no
+/// profitability ranking and does not materialize MIR: it is a legality-only
+/// capability for later consumers.
+pub(crate) fn enumerate_legal_permutations(
     region: &ScopRegion,
-) -> Result<RegionProofSummary, RegionProofReject> {
-    if region.loops().len() != 2 {
-        return Err(RegionProofReject::ScheduleContract);
+) -> Result<PermutationCandidateSet, RegionProofReject> {
+    let mut schedule_budget = ScheduleBudget::bounded_default();
+    let permutations =
+        SchedulePermutation::exhaustive_non_identity(region.loops().len(), &mut schedule_budget)
+            .map_err(classify_schedule_error)?;
+    if permutations.is_empty() {
+        return Ok(PermutationCandidateSet {
+            permutations,
+            considered: 0,
+            rejected_illegal: 0,
+            proof: RegionProofSummary {
+                access_pairs: 0,
+                dependence_relations: 0,
+                schedule_work: schedule_budget.spent(),
+            },
+        });
     }
 
-    let mut schedule_budget = ScheduleBudget::bounded_default();
     let identity = Schedule::identity_for_scop(region, &mut schedule_budget)
         .map_err(classify_schedule_error)?;
-    let permutation = SchedulePermutation::new(vec![1, 0], &mut schedule_budget)
-        .map_err(classify_schedule_error)?;
-    let candidate = identity
-        .permuted(&permutation, &mut schedule_budget)
-        .map_err(classify_schedule_error)?;
-
     let mut dependence_budget =
         dependence::DependenceBudget::new(DependenceLimits::bounded_default());
     let dependences = match analyze_scop_region(region, &mut dependence_budget) {
@@ -304,19 +359,28 @@ pub(crate) fn prove_interchange_region(
             return Err(classify_incomplete_dependence(reason));
         }
     };
-    let summary = RegionProofSummary {
-        access_pairs: dependences.pair_count(),
-        dependence_relations: dependences.records().len(),
-        schedule_work: schedule_budget.spent(),
-    };
-    match candidate.prove_scop_legality(&dependences, &mut schedule_budget, &mut dependence_budget)
-    {
-        ScheduleLegality::Legal => Ok(RegionProofSummary {
+    let access_pairs = dependences.pair_count();
+    let dependence_relations = dependences.records().len();
+    let proven = identity
+        .prove_permutation_candidates(
+            permutations,
+            &dependences,
+            &mut schedule_budget,
+            DependenceLimits::bounded_default(),
+        )
+        .map_err(classify_legality_reject)?;
+    let (permutations, considered, rejected_illegal) = proven.into_parts();
+
+    Ok(PermutationCandidateSet {
+        permutations,
+        considered,
+        rejected_illegal,
+        proof: RegionProofSummary {
+            access_pairs,
+            dependence_relations,
             schedule_work: schedule_budget.spent(),
-            ..summary
-        }),
-        ScheduleLegality::Rejected(reason) => Err(classify_legality_reject(reason)),
-    }
+        },
+    })
 }
 
 /// Proves fusion of two equal-control sibling SCoPs.
@@ -367,52 +431,81 @@ pub(crate) fn prove_fusion_regions(
     })
 }
 
-/// Requires a schedule swap to improve byte-stride locality for every real
-/// memory effect, with at least one cache-line-to-element-size improvement.
+/// Requires a schedule permutation to improve byte-stride locality for every
+/// real memory effect, with at least one cache-line-to-element-size gain.
 ///
 /// The byte offset already includes element size. Multiplying its coefficient
 /// by the corresponding loop step therefore gives the exact byte delta between
 /// consecutive dynamic iterations of that loop.
-pub(crate) fn assess_interchange_locality(
+pub(crate) fn assess_permutation_locality(
     region: &ScopRegion,
-) -> Result<InterchangeLocalitySummary, InterchangeLocalityReject> {
-    let [outer, inner] = region.loops() else {
-        return Err(InterchangeLocalityReject::NotTwoDimensional);
+    order: &[usize],
+) -> Result<PermutationLocalitySummary, PermutationLocalityReject> {
+    let loops = region.loops();
+    if loops.len() < 2 || order.len() != loops.len() {
+        return Err(PermutationLocalityReject::InvalidPermutation);
+    }
+    let mut seen = BTreeSet::new();
+    if order
+        .iter()
+        .any(|old_position| *old_position >= loops.len() || !seen.insert(*old_position))
+    {
+        return Err(PermutationLocalityReject::InvalidPermutation);
+    }
+    let Some(old_inner) = loops.last() else {
+        return Err(PermutationLocalityReject::InvalidPermutation);
+    };
+    let Some(new_inner) = order.last().and_then(|position| loops.get(*position)) else {
+        return Err(PermutationLocalityReject::InvalidPermutation);
     };
     let mut accesses = 0_usize;
     let mut materially_improved_accesses = 0_usize;
+    let mut stride_signature = vec![0_i128; loops.len()];
 
     for statement in region.statements() {
         for access in statement.accesses() {
             if matches!(access.object(), ScopAccessObject::Scalar(_)) {
-                return Err(InterchangeLocalityReject::ScalarEffect);
+                return Err(PermutationLocalityReject::ScalarEffect);
             }
             let Some(offset) = access.offset() else {
-                return Err(InterchangeLocalityReject::ScalarEffect);
+                return Err(PermutationLocalityReject::ScalarEffect);
             };
-            let old_inner_stride = byte_stride(offset, inner.dimension(), inner.step())?;
-            let new_inner_stride = byte_stride(offset, outer.dimension(), outer.step())?;
+            let old_inner_stride = byte_stride(offset, old_inner.dimension(), old_inner.step())?;
+            let new_inner_stride = byte_stride(offset, new_inner.dimension(), new_inner.step())?;
 
             // PERF: the first transform is admitted only when every memory
             // stream is no worse and one stream changes from at least one
-            // 64-byte cache line per iteration to a 4-byte scalar step. This
-            // avoids trading one favorable stream for hidden extra traffic.
+            // 64-byte cache line per iteration to one element. This avoids
+            // trading one favorable stream for hidden extra traffic while the
+            // external ASM model remains responsible for target acceptance.
             if new_inner_stride > old_inner_stride {
-                return Err(InterchangeLocalityReject::AccessWorsens);
+                return Err(PermutationLocalityReject::AccessWorsens);
             }
-            if old_inner_stride >= 64 && new_inner_stride <= 4 {
+            let element_size = i128::try_from(access.element_size_bytes())
+                .map_err(|_| PermutationLocalityReject::CoefficientOutOfRange)?;
+            if old_inner_stride >= 64 && new_inner_stride <= element_size {
                 materially_improved_accesses += 1;
+            }
+            for (signature_level, old_position) in order.iter().rev().copied().enumerate() {
+                let Some(counted_loop) = loops.get(old_position) else {
+                    return Err(PermutationLocalityReject::InvalidPermutation);
+                };
+                let stride = byte_stride(offset, counted_loop.dimension(), counted_loop.step())?;
+                stride_signature[signature_level] = stride_signature[signature_level]
+                    .checked_add(stride)
+                    .ok_or(PermutationLocalityReject::CoefficientOutOfRange)?;
             }
             accesses += 1;
         }
     }
 
     if materially_improved_accesses == 0 {
-        return Err(InterchangeLocalityReject::NoMaterialImprovement);
+        return Err(PermutationLocalityReject::NoMaterialImprovement);
     }
-    Ok(InterchangeLocalitySummary {
+    Ok(PermutationLocalitySummary {
         accesses,
         materially_improved_accesses,
+        stride_signature,
     })
 }
 
@@ -420,17 +513,17 @@ fn byte_stride(
     offset: &presburger::LinearExpr,
     dimension: presburger::Variable,
     step: i32,
-) -> Result<i128, InterchangeLocalityReject> {
+) -> Result<i128, PermutationLocalityReject> {
     let coefficient = match offset.coefficient(dimension) {
         Some(coefficient) => coefficient
             .to_i128()
-            .ok_or(InterchangeLocalityReject::CoefficientOutOfRange)?,
+            .ok_or(PermutationLocalityReject::CoefficientOutOfRange)?,
         None => 0,
     };
     coefficient
         .checked_mul(i128::from(step))
         .and_then(i128::checked_abs)
-        .ok_or(InterchangeLocalityReject::CoefficientOutOfRange)
+        .ok_or(PermutationLocalityReject::CoefficientOutOfRange)
 }
 
 fn classify_schedule_error(error: ScheduleError) -> RegionProofReject {
@@ -482,5 +575,165 @@ fn classify_legality_reject(reason: ScheduleLegalityReject) -> RegionProofReject
         ScheduleLegalityReject::Dependence(_)
         | ScheduleLegalityReject::DependenceSpaceMismatch
         | ScheduleLegalityReject::MissingStatementMapping => RegionProofReject::LegalityContract,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::build_mir;
+    use crate::mir::MirProgram;
+    use crate::mir::passes::MirPass;
+    use crate::mir::passes::cfg::SimplifyCfg;
+    use crate::mir::passes::copy_prop::CopyProp;
+    use crate::mir::passes::dead_temp::DeadTempElim;
+    use crate::mir::passes::loop_simplify::LoopSimplify;
+    use crate::mir::passes::scalar_canonicalization::ScalarCanonicalization;
+
+    use super::scop::ScopAnalysis;
+    use super::*;
+
+    #[test]
+    fn independent_three_dimensional_scop_accepts_every_permutation() {
+        let program = prepared_program(
+            r#"
+            int A[4][4][4];
+            int main() {
+                int i = 0;
+                while (i < 4) {
+                    int j = 0;
+                    while (j < 4) {
+                        int k = 0;
+                        while (k < 4) {
+                            A[i][j][k] = i + j + k;
+                            k = k + 1;
+                        }
+                        j = j + 1;
+                    }
+                    i = i + 1;
+                }
+                return A[3][3][3];
+            }
+            "#,
+        );
+        let analysis = scop_analysis(&program);
+        let region = only_region(&analysis);
+
+        let candidates = match enumerate_legal_permutations(region) {
+            Ok(candidates) => candidates,
+            Err(reason) => panic!("independent 3D candidate search failed: {reason:?}"),
+        };
+
+        assert_eq!(candidates.considered(), 5);
+        assert_eq!(candidates.rejected_illegal(), 0);
+        assert_eq!(
+            candidates.candidate_orders().collect::<Vec<_>>(),
+            vec![&[0, 2, 1], &[1, 0, 2], &[1, 2, 0], &[2, 0, 1], &[2, 1, 0],]
+        );
+        assert!(candidates.proof().access_pairs() > 0);
+    }
+
+    #[test]
+    fn exact_three_dimensional_dependences_reject_every_reordering() {
+        let program = prepared_program(
+            r#"
+            int A[4][4][4];
+            int B[4][4][4];
+            int main() {
+                int i = 1;
+                while (i < 3) {
+                    int j = 1;
+                    while (j < 3) {
+                        int k = 0;
+                        while (k < 3) {
+                            A[i][j][k] = A[i - 1][j + 1][k] + 1;
+                            B[i][j][k] = B[i][j - 1][k + 1] + 1;
+                            k = k + 1;
+                        }
+                        j = j + 1;
+                    }
+                    i = i + 1;
+                }
+                return A[2][2][2] + B[2][2][2];
+            }
+            "#,
+        );
+        let analysis = scop_analysis(&program);
+        let region = only_region(&analysis);
+
+        let candidates = match enumerate_legal_permutations(region) {
+            Ok(candidates) => candidates,
+            Err(reason) => panic!("dependent 3D candidate search failed: {reason:?}"),
+        };
+
+        assert_eq!(candidates.considered(), 5);
+        assert_eq!(candidates.rejected_illegal(), 5);
+        assert_eq!(candidates.candidate_orders().len(), 0);
+        assert!(candidates.proof().dependence_relations() >= 2);
+    }
+
+    #[test]
+    fn one_dimensional_scop_has_no_non_identity_candidate() {
+        let program = prepared_program(
+            r#"
+            int A[4];
+            int main() {
+                int i = 0;
+                while (i < 4) {
+                    A[i] = i;
+                    i = i + 1;
+                }
+                return A[3];
+            }
+            "#,
+        );
+        let analysis = scop_analysis(&program);
+        let region = only_region(&analysis);
+
+        let candidates = match enumerate_legal_permutations(region) {
+            Ok(candidates) => candidates,
+            Err(reason) => panic!("1D candidate boundary failed: {reason:?}"),
+        };
+
+        assert_eq!(candidates.considered(), 0);
+        assert_eq!(candidates.rejected_illegal(), 0);
+        assert_eq!(candidates.candidate_orders().len(), 0);
+        assert_eq!(candidates.proof().access_pairs(), 0);
+    }
+
+    fn prepared_program(source: &str) -> MirProgram {
+        let mut program = match build_mir(source) {
+            Ok(program) => program,
+            Err(error) => panic!("failed to build permutation fixture: {error}"),
+        };
+        run_pass(&mut program, &mut SimplifyCfg);
+        run_pass(&mut program, &mut ScalarCanonicalization);
+        run_pass(&mut program, &mut CopyProp);
+        run_pass(&mut program, &mut DeadTempElim);
+        run_pass(&mut program, &mut LoopSimplify);
+        program
+    }
+
+    fn run_pass(program: &mut MirProgram, pass: &mut dyn MirPass) {
+        if let Err(error) = pass.run(program) {
+            panic!("failed to prepare permutation fixture: {error}");
+        }
+    }
+
+    fn scop_analysis(program: &MirProgram) -> ScopAnalysis {
+        let Some(function) = program.functions.first() else {
+            panic!("permutation fixture did not contain a function");
+        };
+        ScopAnalysis::new(function)
+    }
+
+    fn only_region(analysis: &ScopAnalysis) -> &ScopRegion {
+        let [region] = analysis.regions() else {
+            panic!(
+                "expected one accepted SCoP, got {}: {analysis:#?}",
+                analysis.regions().len()
+            );
+        };
+        assert_eq!(region.loops().len(), region.space().domain_dimensions());
+        region
     }
 }

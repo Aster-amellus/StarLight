@@ -2,25 +2,27 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 
 use crate::error::CompileError;
-use crate::mir::analysis::polyhedral::scop::{ScopAnalysis, ScopLoop, ScopRegion, ScopReject};
-use crate::mir::analysis::polyhedral::{
-    InterchangeLocalityReject, RegionProofReject, RegionProofSummary, assess_interchange_locality,
-    prove_interchange_region,
+use crate::mir::analysis::polyhedral::scop::{
+    PermutationControlSafety, ScopAnalysis, ScopLoop, ScopRegion, ScopReject,
 };
-use crate::mir::core::visit::visit_rvalue_locals;
+use crate::mir::analysis::polyhedral::{
+    PermutationLocalityReject, PermutationLocalitySummary, RegionProofReject, RegionProofSummary,
+    assess_permutation_locality, enumerate_legal_permutations,
+};
+use crate::mir::core::visit::{visit_rvalue_locals, visit_statement_use_locals};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
 use crate::mir::passes::framework::{AnalysisSnapshot, AnalysisUsage, ChangeSet, PassInfo};
 use crate::mir::{
-    BasicBlockId, LocalId, LocalKind, MirFunction, MirProgram, Place, Rvalue, Statement,
+    BasicBlockId, LocalId, LocalKind, MirFunction, MirProgram, Place, Rvalue, Statement, Terminator,
 };
 
-/// Interchanges one exact, rectangular two-loop SCoP when byte locality improves.
+/// Permutes one exact, rectangular loop band when byte locality improves.
 ///
-/// The first production code generator intentionally swaps only already-proven
-/// control bundles. It does not synthesize bounds for triangular domains and it
-/// treats any incomplete exact dependence result as a rejection.
+/// This code generator intentionally reuses only already-proven control
+/// bundles. It does not synthesize bounds for triangular domains, and it treats
+/// any incomplete exact dependence result as a rejection.
 pub struct PolyhedralInterchange;
 
 impl MirPass for PolyhedralInterchange {
@@ -108,7 +110,7 @@ const POLYHEDRAL_ANALYSES: AnalysisUsage = AnalysisUsage {
 };
 
 struct PlannedInterchange {
-    rewrite: InterchangeRewrite,
+    rewrite: BandPermutationRewrite,
     proof: RegionProofSummary,
     locality_accesses: usize,
     materially_improved_accesses: usize,
@@ -155,7 +157,7 @@ fn plan_function(
     let mut claimed_blocks = BTreeSet::new();
     for region in analysis.regions() {
         counters.inc("candidates_considered");
-        match plan_region(function, region) {
+        match plan_region(function, region, counters) {
             Ok(candidate) => {
                 let touched_blocks = candidate.rewrite.touched_blocks();
                 if touched_blocks
@@ -174,27 +176,94 @@ fn plan_function(
     Ok(candidates)
 }
 
-fn plan_region(function: &MirFunction, region: &ScopRegion) -> Result<PlannedInterchange, Reject> {
-    let [outer, inner] = region.loops() else {
+fn plan_region(
+    function: &MirFunction,
+    region: &ScopRegion,
+    counters: &mut PassCounters,
+) -> Result<PlannedInterchange, Reject> {
+    let loops = region
+        .whole_perfect_band()
+        .ok_or(Reject::NonWholePerfectBand)?;
+    if !(2..=3).contains(&loops.len()) {
         return Err(Reject::NotTwoLoops);
-    };
-    if region
-        .live_outs()
-        .iter()
-        .any(|local| *local == outer.iterator() || *local == inner.iterator())
-    {
+    }
+    if region.live_outs().iter().any(|local| {
+        loops
+            .iter()
+            .any(|counted_loop| *local == counted_loop.iterator())
+    }) {
         return Err(Reject::IteratorLiveOut);
     }
-    if inner.control_depends_on(outer) {
+    if loops.iter().enumerate().any(|(left_index, left)| {
+        loops
+            .iter()
+            .enumerate()
+            .any(|(right_index, right)| left_index != right_index && left.control_depends_on(right))
+    }) {
         return Err(Reject::NonRectangular);
     }
-    if outer.continue_when_true() != inner.continue_when_true() {
+    let Some(first) = loops.first() else {
+        return Err(Reject::NotTwoLoops);
+    };
+    if loops
+        .iter()
+        .any(|counted_loop| counted_loop.continue_when_true() != first.continue_when_true())
+    {
         return Err(Reject::ControlPolarity);
     }
+    for counted_loop in loops {
+        match counted_loop.permutation_control_safety() {
+            PermutationControlSafety::Proven => {}
+            PermutationControlSafety::PossibleWrap => return Err(Reject::ControlMayWrap),
+            PermutationControlSafety::Incomplete => return Err(Reject::ControlSafetyUnknown),
+        }
+    }
 
-    let rewrite = InterchangeRewrite::new(function, outer, inner)?;
-    let locality = assess_interchange_locality(region).map_err(Reject::from_locality)?;
-    let proof = prove_interchange_region(region).map_err(Reject::from_proof)?;
+    // Capture the complete bundle shape before spending exact solver work. The
+    // shape is independent of the selected permutation, so one validation is
+    // sufficient for all legal candidates.
+    let rewrite = BandPermutationRewrite::capture(function, region)?;
+    let candidates = enumerate_legal_permutations(region).map_err(Reject::from_proof)?;
+    counters.add("schedule_permutations_considered", candidates.considered());
+    counters.add(
+        "schedule_permutations_illegal",
+        candidates.rejected_illegal(),
+    );
+    let legal_candidates = candidates.candidate_orders().len();
+    counters.add("schedule_permutations_legal", legal_candidates);
+    if legal_candidates == 0 {
+        return Err(Reject::ProofIllegalSchedule);
+    }
+
+    let mut best: Option<(Vec<usize>, PermutationLocalitySummary)> = None;
+    let mut first_locality_reject = None;
+    for order in candidates.candidate_orders() {
+        match assess_permutation_locality(region, order) {
+            Ok(locality) => {
+                counters.inc("schedule_permutations_profitable");
+                let replace = best.as_ref().is_none_or(|(_, current)| {
+                    locality.materially_improved_accesses() > current.materially_improved_accesses()
+                        || (locality.materially_improved_accesses()
+                            == current.materially_improved_accesses()
+                            && locality.stride_signature() < current.stride_signature())
+                });
+                if replace {
+                    best = Some((order.to_vec(), locality));
+                }
+            }
+            Err(reason) => {
+                counters.inc("schedule_permutations_rejected_profitability");
+                first_locality_reject.get_or_insert(reason);
+            }
+        }
+    }
+    let Some((order, locality)) = best else {
+        return Err(Reject::from_locality(
+            first_locality_reject.unwrap_or(PermutationLocalityReject::NoMaterialImprovement),
+        ));
+    };
+    let proof = candidates.proof();
+    let rewrite = rewrite.with_order(&order)?;
     Ok(PlannedInterchange {
         rewrite,
         proof,
@@ -217,46 +286,90 @@ struct StatementSlice {
     original: Vec<Statement>,
 }
 
-struct InterchangeRewrite {
-    outer_start: StatementSlot,
-    inner_start: StatementSlot,
-    outer_guard: StatementSlot,
-    inner_guard: StatementSlot,
-    outer_update: StatementSlice,
-    inner_update: StatementSlice,
+struct ControlBundle {
+    start: StatementSlot,
+    guard: StatementSlot,
+    update: StatementSlice,
 }
 
-impl InterchangeRewrite {
-    fn new(function: &MirFunction, outer: &ScopLoop, inner: &ScopLoop) -> Result<Self, Reject> {
-        let touched_blocks = [
-            outer.preheader(),
-            inner.preheader(),
-            outer.header(),
-            inner.header(),
-            outer.latch(),
-            inner.latch(),
-        ]
-        .into_iter()
-        .collect::<BTreeSet<_>>();
-        if touched_blocks.len() != 6 {
+struct BandPermutationRewrite {
+    levels: Vec<ControlBundle>,
+    /// At target nesting level `d`, install the original control bundle from
+    /// `order[d]`. This matches SchedulePermutation's new-to-old convention.
+    order: Vec<usize>,
+}
+
+impl BandPermutationRewrite {
+    fn capture(function: &MirFunction, region: &ScopRegion) -> Result<Self, Reject> {
+        let loops = region
+            .whole_perfect_band()
+            .ok_or(Reject::NonWholePerfectBand)?;
+        if loops.len() < 2 {
+            return Err(Reject::NotTwoLoops);
+        }
+
+        let touched_blocks = loops
+            .iter()
+            .flat_map(|counted_loop| {
+                [
+                    counted_loop.preheader(),
+                    counted_loop.header(),
+                    counted_loop.latch(),
+                ]
+            })
+            .collect::<BTreeSet<_>>();
+        if touched_blocks.len() != loops.len().saturating_mul(3) {
             return Err(Reject::ControlBlocks);
         }
 
-        let outer_start = start_slot(function, outer)?;
-        let inner_start = start_slot(function, inner)?;
-        let outer_guard = guard_slot(function, outer)?;
-        let inner_guard = guard_slot(function, inner)?;
-        let outer_update = update_slice(function, outer)?;
-        let inner_update = update_slice(function, inner)?;
-
-        let inner_preheader = function
+        let iterators = loops
+            .iter()
+            .map(ScopLoop::iterator)
+            .collect::<BTreeSet<_>>();
+        let root = loops.first().ok_or(Reject::NotTwoLoops)?;
+        let root_preheader = function
             .blocks
-            .get(inner.preheader())
+            .get(root.preheader())
             .ok_or(Reject::ControlBlocks)?;
-        if inner.start_statement_index() != 0 || inner_preheader.statements.len() != 1 {
-            return Err(Reject::StartShape);
+        for (index, statement) in root_preheader.statements.iter().enumerate() {
+            if index == root.start_statement_index() {
+                continue;
+            }
+            let mut touches_iterator =
+                statement_defined_local(statement).is_some_and(|local| iterators.contains(&local));
+            visit_statement_use_locals(statement, &mut |local| {
+                touches_iterator |= iterators.contains(&local);
+            });
+            if touches_iterator {
+                return Err(Reject::RootPreheaderIteratorEffect);
+            }
         }
-        for counted_loop in [outer, inner] {
+
+        let symbols = region
+            .symbols()
+            .iter()
+            .map(|symbol| symbol.local())
+            .collect::<BTreeSet<_>>();
+        let explicitly_defined = explicitly_defined_locals(function);
+        let mut levels = Vec::with_capacity(loops.len());
+        for (depth, counted_loop) in loops.iter().enumerate() {
+            let start = start_slot(function, counted_loop)?;
+            let guard = guard_slot(function, counted_loop)?;
+            let update = update_slice(function, counted_loop)?;
+
+            // Every nested preheader is a pure loop-entry block. The root
+            // preheader may also contain invariant setup and is modified only
+            // at its exact iterator-start slot.
+            if depth != 0 {
+                let preheader = function
+                    .blocks
+                    .get(counted_loop.preheader())
+                    .ok_or(Reject::ControlBlocks)?;
+                if counted_loop.start_statement_index() != 0 || preheader.statements.len() != 1 {
+                    return Err(Reject::StartShape);
+                }
+            }
+
             let header = function
                 .blocks
                 .get(counted_loop.header())
@@ -268,102 +381,105 @@ impl InterchangeRewrite {
             {
                 return Err(Reject::GuardShape);
             }
-        }
-        let outer_latch = function
-            .blocks
-            .get(outer.latch())
-            .ok_or(Reject::ControlBlocks)?;
-        if outer_update.range.start != 0 || outer_update.range.end != outer_latch.statements.len() {
-            return Err(Reject::OuterLatchShape);
-        }
-        let inner_latch = function
-            .blocks
-            .get(inner.latch())
-            .ok_or(Reject::ControlBlocks)?;
-        if inner_update.range.end != inner_latch.statements.len() {
-            return Err(Reject::InnerLatchShape);
-        }
 
-        if !start_inputs_available(function, &outer_start)
-            || !start_inputs_available(function, &inner_start)
-            || !guard_inputs_available(function, &outer_guard, outer.iterator())
-            || !guard_inputs_available(function, &inner_guard, inner.iterator())
-        {
-            return Err(Reject::ControlUnavailable);
+            let latch = function
+                .blocks
+                .get(counted_loop.latch())
+                .ok_or(Reject::ControlBlocks)?;
+            if update.range.end != latch.statements.len() {
+                return Err(Reject::InnerLatchShape);
+            }
+            if depth + 1 != loops.len() && update.range.start != 0 {
+                return Err(Reject::OuterLatchShape);
+            }
+
+            if !start_inputs_available(function, &start, &explicitly_defined)
+                || !guard_inputs_available(&guard, counted_loop.iterator(), &symbols)
+            {
+                return Err(Reject::ControlUnavailable);
+            }
+            levels.push(ControlBundle {
+                start,
+                guard,
+                update,
+            });
         }
 
         Ok(Self {
-            outer_start,
-            inner_start,
-            outer_guard,
-            inner_guard,
-            outer_update,
-            inner_update,
+            levels,
+            order: Vec::new(),
         })
+    }
+
+    fn with_order(mut self, order: &[usize]) -> Result<Self, Reject> {
+        if order.len() != self.levels.len() {
+            return Err(Reject::ControlBlocks);
+        }
+        let mut seen = BTreeSet::new();
+        if order
+            .iter()
+            .any(|source_level| *source_level >= self.levels.len() || !seen.insert(*source_level))
+        {
+            return Err(Reject::ControlBlocks);
+        }
+        self.order.extend_from_slice(order);
+        Ok(self)
     }
 
     fn apply(self, function: &mut MirFunction) -> Result<(), CompileError> {
         self.validate(function)?;
 
-        // Extract every fallible source view before mutating MIR. The actual
-        // bundle swap is allocation-neutral in IR shape: it adds no blocks or
-        // locals, while changing the hot byte stride selected by the proof.
-        // PERF: retaining the existing CFG avoids code-size and register-
-        // pressure growth while enabling later address recurrence lowering.
-        let outer_guard_rvalue = assignment_rvalue(&self.outer_guard.original)?.clone();
-        let inner_guard_rvalue = assignment_rvalue(&self.inner_guard.original)?.clone();
+        // Clone every source view before the first write. This makes an
+        // arbitrary cycle in the permutation transactional rather than
+        // accidentally reading a bundle already installed at another level.
+        let mut starts = Vec::with_capacity(self.levels.len());
+        let mut guards = Vec::with_capacity(self.levels.len());
+        let mut updates = Vec::with_capacity(self.levels.len());
+        for source_level in &self.order {
+            let source = self
+                .levels
+                .get(*source_level)
+                .ok_or_else(|| invalidated_plan("permutation source disappeared"))?;
+            starts.push(source.start.original.clone());
+            guards.push(assignment_rvalue(&source.guard.original)?.clone());
+            updates.push(source.update.original.clone());
+        }
 
-        replace_statement(
-            function,
-            &self.outer_start,
-            self.inner_start.original.clone(),
-        )?;
-        replace_statement(
-            function,
-            &self.inner_start,
-            self.outer_start.original.clone(),
-        )?;
-
-        replace_assignment_rvalue(function, &self.outer_guard, inner_guard_rvalue)?;
-        replace_assignment_rvalue(function, &self.inner_guard, outer_guard_rvalue)?;
-
-        replace_statement_slice(
-            function,
-            &self.outer_update,
-            self.inner_update.original.clone(),
-        )?;
-        replace_statement_slice(function, &self.inner_update, self.outer_update.original)?;
+        // PERF: strict rectangular bands need no new CFG, locals, guards, or
+        // remainder path. Reusing the canonical nest keeps code size and
+        // register pressure flat while selecting the proven inner byte stride.
+        for (target, replacement) in self.levels.iter().zip(starts) {
+            replace_statement(function, &target.start, replacement)?;
+        }
+        for (target, replacement) in self.levels.iter().zip(guards) {
+            replace_assignment_rvalue(function, &target.guard, replacement)?;
+        }
+        for (target, replacement) in self.levels.iter().zip(updates) {
+            replace_statement_slice(function, &target.update, replacement)?;
+        }
         Ok(())
     }
 
-    fn touched_blocks(&self) -> [BasicBlockId; 6] {
-        [
-            self.outer_start.block,
-            self.inner_start.block,
-            self.outer_guard.block,
-            self.inner_guard.block,
-            self.outer_update.block,
-            self.inner_update.block,
-        ]
+    fn touched_blocks(&self) -> Vec<BasicBlockId> {
+        self.levels
+            .iter()
+            .flat_map(|level| [level.start.block, level.guard.block, level.update.block])
+            .collect()
     }
 
     fn validate(&self, function: &MirFunction) -> Result<(), CompileError> {
-        for slot in [
-            &self.outer_start,
-            &self.inner_start,
-            &self.outer_guard,
-            &self.inner_guard,
-        ] {
-            let current = function
-                .blocks
-                .get(slot.block)
-                .and_then(|block| block.statements.get(slot.index))
-                .ok_or_else(|| invalidated_plan("statement slot disappeared"))?;
-            if current != &slot.original {
-                return Err(invalidated_plan("statement slot changed"));
+        for level in &self.levels {
+            for slot in [&level.start, &level.guard] {
+                let current = function
+                    .blocks
+                    .get(slot.block)
+                    .and_then(|block| block.statements.get(slot.index))
+                    .ok_or_else(|| invalidated_plan("statement slot disappeared"))?;
+                if current != &slot.original {
+                    return Err(invalidated_plan("statement slot changed"));
+                }
             }
-        }
-        for slice in [&self.outer_update, &self.inner_update] {
+            let slice = &level.update;
             let current = function
                 .blocks
                 .get(slice.block)
@@ -446,36 +562,81 @@ fn statement_slot(
     })
 }
 
-fn start_inputs_available(function: &MirFunction, slot: &StatementSlot) -> bool {
-    let Statement::Assign { rvalue, .. } = &slot.original else {
-        return false;
-    };
-    rvalue_inputs_available(function, rvalue, None)
+fn statement_defined_local(statement: &Statement) -> Option<LocalId> {
+    match statement {
+        Statement::Assign {
+            place: Place::Local(local),
+            ..
+        }
+        | Statement::ZeroInit {
+            place: Place::Local(local),
+            ..
+        } => Some(*local),
+        Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => None,
+    }
 }
 
-fn guard_inputs_available(function: &MirFunction, slot: &StatementSlot, iterator: LocalId) -> bool {
-    let Statement::Assign { rvalue, .. } = &slot.original else {
-        return false;
-    };
-    rvalue_inputs_available(function, rvalue, Some(iterator))
-}
-
-fn rvalue_inputs_available(
+fn start_inputs_available(
     function: &MirFunction,
-    rvalue: &Rvalue,
-    iterator: Option<LocalId>,
+    slot: &StatementSlot,
+    explicitly_defined: &BTreeSet<LocalId>,
 ) -> bool {
+    let Statement::Assign { rvalue, .. } = &slot.original else {
+        return false;
+    };
     let mut available = true;
     visit_rvalue_locals(rvalue, &mut |local| {
-        if Some(local) == iterator {
-            return;
-        }
-        available &= function
-            .locals
-            .get(local)
-            .is_some_and(|declaration| declaration.kind == LocalKind::Param);
+        // A start can move as early as the root start slot. Only an untouched
+        // incoming parameter has the same reaching value at every possible
+        // target preheader. In particular, LocalKind::Param does not imply
+        // immutability: SysY parameters are ordinary assignable MIR locals.
+        available &= !explicitly_defined.contains(&local)
+            && function
+                .locals
+                .get(local)
+                .is_some_and(|declaration| declaration.kind == LocalKind::Param);
     });
     available
+}
+
+fn guard_inputs_available(
+    slot: &StatementSlot,
+    iterator: LocalId,
+    stable_inputs: &BTreeSet<LocalId>,
+) -> bool {
+    let Statement::Assign { rvalue, .. } = &slot.original else {
+        return false;
+    };
+    let mut available = true;
+    visit_rvalue_locals(rvalue, &mut |local| {
+        if local == iterator {
+            return;
+        }
+        // SCoP discovery has checked that each symbol reaches and remains
+        // stable throughout the region. A raw Param classification is not a
+        // substitute because parameters can be assigned in MIR.
+        available &= stable_inputs.contains(&local);
+    });
+    available
+}
+
+fn explicitly_defined_locals(function: &MirFunction) -> BTreeSet<LocalId> {
+    let mut definitions = BTreeSet::new();
+    for (_, block) in function.blocks.iter() {
+        for statement in &block.statements {
+            if let Some(local) = statement_defined_local(statement) {
+                definitions.insert(local);
+            }
+        }
+        if let Terminator::Call {
+            destination: Some(Place::Local(local)),
+            ..
+        } = &block.terminator
+        {
+            definitions.insert(*local);
+        }
+    }
+    definitions
 }
 
 fn assignment_rvalue(statement: &Statement) -> Result<&Rvalue, CompileError> {
@@ -534,11 +695,15 @@ fn replace_statement_slice(
 
 #[derive(Debug, Clone, Copy)]
 enum Reject {
+    NonWholePerfectBand,
     NotTwoLoops,
     IteratorLiveOut,
     NonRectangular,
     ControlPolarity,
+    ControlMayWrap,
+    ControlSafetyUnknown,
     ControlBlocks,
+    RootPreheaderIteratorEffect,
     StartShape,
     GuardShape,
     OuterLatchShape,
@@ -560,13 +725,13 @@ enum Reject {
 }
 
 impl Reject {
-    const fn from_locality(reason: InterchangeLocalityReject) -> Self {
+    const fn from_locality(reason: PermutationLocalityReject) -> Self {
         match reason {
-            InterchangeLocalityReject::NotTwoDimensional => Self::NotTwoLoops,
-            InterchangeLocalityReject::ScalarEffect => Self::LocalityScalarEffect,
-            InterchangeLocalityReject::CoefficientOutOfRange => Self::LocalityCoefficient,
-            InterchangeLocalityReject::AccessWorsens => Self::LocalityWorsens,
-            InterchangeLocalityReject::NoMaterialImprovement => Self::LocalityNoMaterialImprovement,
+            PermutationLocalityReject::InvalidPermutation => Self::ProofScheduleContract,
+            PermutationLocalityReject::ScalarEffect => Self::LocalityScalarEffect,
+            PermutationLocalityReject::CoefficientOutOfRange => Self::LocalityCoefficient,
+            PermutationLocalityReject::AccessWorsens => Self::LocalityWorsens,
+            PermutationLocalityReject::NoMaterialImprovement => Self::LocalityNoMaterialImprovement,
         }
     }
 
@@ -596,11 +761,15 @@ impl RejectReason for Reject {
 
     fn counter_name(self) -> &'static str {
         match self {
+            Self::NonWholePerfectBand => "rejected_non_whole_perfect_band",
             Self::NotTwoLoops => "rejected_not_two_loops",
             Self::IteratorLiveOut => "rejected_iterator_live_out",
             Self::NonRectangular => "rejected_non_rectangular",
             Self::ControlPolarity => "rejected_control_polarity",
+            Self::ControlMayWrap => "rejected_permuted_control_may_wrap",
+            Self::ControlSafetyUnknown => "rejected_permuted_control_safety_unknown",
             Self::ControlBlocks => "rejected_control_blocks",
+            Self::RootPreheaderIteratorEffect => "rejected_root_preheader_iterator_effect",
             Self::StartShape => "rejected_start_shape",
             Self::GuardShape => "rejected_guard_shape",
             Self::OuterLatchShape => "rejected_outer_latch_shape",
@@ -779,6 +948,67 @@ mod tests {
     }
 
     #[test]
+    fn permutes_three_dimensional_band_to_unit_stride_inner_loop() {
+        let mut program = prepared_program(
+            r#"
+            int A[8][8][8];
+            int B[8][8][8];
+            int main() {
+                int i = 0;
+                while (i < 8) {
+                    int j = 0;
+                    while (j < 8) {
+                        int k = 0;
+                        while (k < 8) {
+                            B[k][j][i] = A[k][j][i] + 1;
+                            k = k + 1;
+                        }
+                        j = j + 1;
+                    }
+                    i = i + 1;
+                }
+                return B[7][7][7];
+            }
+            "#,
+        );
+        let before = dump_mir(&program);
+        let before_blocks = program.functions[0].blocks.len();
+        let before_locals = program.functions[0].locals.len();
+        assert_eq!(iterator_names(&program), vec!["i", "j", "k"]);
+
+        let (ctx, preserved) = run_interchange(&mut program);
+
+        assert!(matches!(preserved, PreservedAnalyses::Some(_)));
+        assert_eq!(ctx.stats.counter("polyhedral-interchange", "rewrites"), 1);
+        assert_eq!(
+            ctx.stats
+                .counter("polyhedral-interchange", "schedule_permutations_considered"),
+            5
+        );
+        assert_eq!(
+            ctx.stats
+                .counter("polyhedral-interchange", "schedule_permutations_legal"),
+            5
+        );
+        assert_eq!(iterator_names(&program), vec!["k", "j", "i"]);
+        assert_ne!(dump_mir(&program), before);
+        assert_eq!(program.functions[0].blocks.len(), before_blocks);
+        assert_eq!(program.functions[0].locals.len(), before_locals);
+        assert_verified(&program);
+
+        let once = dump_mir(&program);
+        let (second_ctx, second_preserved) = run_interchange(&mut program);
+        assert_eq!(second_preserved, PreservedAnalyses::All);
+        assert_eq!(
+            second_ctx
+                .stats
+                .counter("polyhedral-interchange", "rewrites"),
+            0
+        );
+        assert_eq!(dump_mir(&program), once);
+    }
+
+    #[test]
     fn exact_dependence_rejects_direction_reversing_interchange() {
         let mut program = prepared_program(
             r#"
@@ -806,6 +1036,157 @@ mod tests {
         assert_eq!(
             ctx.stats
                 .counter("polyhedral-interchange", "rejected_illegal_schedule"),
+            1
+        );
+        assert_eq!(dump_mir(&program), before);
+        assert_verified(&program);
+    }
+
+    #[test]
+    fn zero_trip_outer_does_not_expose_vacuous_inner_no_wrap_proof() {
+        let mut program = prepared_program(
+            r#"
+            int A[128][128];
+            int B[128][128];
+            int main(int m) {
+                int i = m;
+                while (i < 100) {
+                    int j = 0;
+                    while (j <= m) {
+                        B[j][i] = A[j][i] + 1;
+                        j = j + 1;
+                    }
+                    i = i + 1;
+                }
+                return 0;
+            }
+            "#,
+        );
+        let before = dump_mir(&program);
+
+        let (ctx, preserved) = run_interchange(&mut program);
+
+        assert_eq!(preserved, PreservedAnalyses::All);
+        assert_eq!(ctx.stats.counter("polyhedral-interchange", "rewrites"), 0);
+        assert_eq!(
+            ctx.stats.counter(
+                "polyhedral-interchange",
+                "rejected_permuted_control_may_wrap"
+            ),
+            1
+        );
+        assert_eq!(
+            ctx.stats
+                .counter("polyhedral-interchange", "schedule_permutations_considered"),
+            0
+        );
+        assert_eq!(dump_mir(&program), before);
+        assert_verified(&program);
+    }
+
+    #[test]
+    fn root_preheader_iterator_use_blocks_control_bundle_motion() {
+        let mut program = prepared_program(
+            r#"
+            int A[32][32];
+            int B[32][32];
+            int main() {
+                int i = 0;
+                while (i < 32) {
+                    int j = 0;
+                    while (j < 32) {
+                        B[j][i] = A[j][i] + 1;
+                        j = j + 1;
+                    }
+                    i = i + 1;
+                }
+                return B[31][31];
+            }
+            "#,
+        );
+        let (preheader, start_index, iterator, scratch) = {
+            let function = &program.functions[0];
+            let analysis = ScopAnalysis::new(function);
+            let Some(region) = analysis.regions().first() else {
+                panic!("preheader fixture has no accepted SCoP");
+            };
+            let Some(root) = region.loops().first() else {
+                panic!("preheader fixture has no root loop");
+            };
+            let Some(Statement::Assign {
+                place: Place::Local(scratch),
+                ..
+            }) = function
+                .blocks
+                .get(root.header())
+                .and_then(|block| block.statements.get(root.guard_statement_index()))
+            else {
+                panic!("preheader fixture has no scalar guard destination");
+            };
+            (
+                root.preheader(),
+                root.start_statement_index(),
+                root.iterator(),
+                *scratch,
+            )
+        };
+        let Some(preheader_block) = program.functions[0].blocks.get_mut(preheader) else {
+            panic!("preheader fixture lost its root preheader");
+        };
+        preheader_block.statements.insert(
+            start_index + 1,
+            Statement::Assign {
+                place: Place::Local(scratch),
+                rvalue: Rvalue::Use(crate::mir::Operand::Copy(Box::new(Place::Local(iterator)))),
+            },
+        );
+        let before = dump_mir(&program);
+
+        let (ctx, preserved) = run_interchange(&mut program);
+
+        assert_eq!(preserved, PreservedAnalyses::All);
+        assert_eq!(ctx.stats.counter("polyhedral-interchange", "rewrites"), 0);
+        assert_eq!(
+            ctx.stats.counter(
+                "polyhedral-interchange",
+                "rejected_root_preheader_iterator_effect"
+            ),
+            1
+        );
+        assert_eq!(dump_mir(&program), before);
+        assert_verified(&program);
+    }
+
+    #[test]
+    fn reassigned_parameter_cannot_cross_a_loop_start_slot() {
+        let mut program = prepared_program(
+            r#"
+            int A[16][16];
+            int B[16][16];
+            int main(int p) {
+                int i = p;
+                p = 0;
+                while (i < 16) {
+                    int j = p;
+                    while (j < 16) {
+                        B[j][i] = A[j][i] + 1;
+                        j = j + 1;
+                    }
+                    i = i + 1;
+                }
+                return B[15][15];
+            }
+            "#,
+        );
+        let before = dump_mir(&program);
+
+        let (ctx, preserved) = run_interchange(&mut program);
+
+        assert_eq!(preserved, PreservedAnalyses::All);
+        assert_eq!(ctx.stats.counter("polyhedral-interchange", "rewrites"), 0);
+        assert_eq!(
+            ctx.stats
+                .counter("polyhedral-interchange", "rejected_control_unavailable"),
             1
         );
         assert_eq!(dump_mir(&program), before);

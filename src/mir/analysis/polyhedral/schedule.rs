@@ -4,8 +4,8 @@ use std::fmt;
 
 use super::cooper::UnknownReason;
 use super::dependence::{
-    DependenceBudget, DependenceError, DependenceRelation, EffectOrder, LexicographicLegality,
-    RegionDependences, SchedulePair, prove_lexicographically_forward,
+    DependenceBudget, DependenceError, DependenceLimits, DependenceRelation, EffectOrder,
+    LexicographicLegality, RegionDependences, SchedulePair, prove_lexicographically_forward,
 };
 use super::exact_int::{ExactBudget, ExactInt};
 use super::presburger::{IntegerSet, LinearExpr, PresburgerSpace, Variable};
@@ -21,6 +21,10 @@ use super::scop::{
 const MAX_SCHEDULE_STATEMENTS: usize = 1_024;
 const MAX_COORDINATES_PER_STATEMENT: usize = 128;
 const MAX_SCHEDULE_NODES: usize = 8_192;
+/// Exhaustive permutation search grows factorially. Three dimensions contain
+/// exactly five non-identity candidates, which is enough for the first
+/// production consumer without making exact legality work input-exponential.
+const MAX_EXHAUSTIVE_PERMUTATION_DEPTH: usize = 3;
 const MATERIALIZATION_EXACT_WORK_LIMIT: u64 = 16_384;
 
 /// Mutable work accounting shared by schedule construction and validation.
@@ -336,6 +340,67 @@ impl Schedule<ScopStatementId> {
         let scheduled = dependences.scheduled_dependences();
         self.prove_complete_dependences(&scheduled, schedule_budget, dependence_budget)
     }
+
+    /// Filters a complete, deterministic permutation set through exact region
+    /// legality. The caller must have obtained `dependences` from
+    /// `analyze_scop_region`; an exact illegal candidate is omitted, while an
+    /// incomplete proof aborts the entire search instead of returning a
+    /// misleading partial set.
+    pub(super) fn prove_permutation_candidates(
+        &self,
+        permutations: Vec<SchedulePermutation>,
+        dependences: &RegionDependences<'_>,
+        schedule_budget: &mut ScheduleBudget,
+        candidate_dependence_limits: DependenceLimits,
+    ) -> Result<ProvenPermutationCandidates, ScheduleLegalityReject> {
+        let schedule_space = self
+            .domain_space()
+            .map_err(ScheduleLegalityReject::Schedule)?;
+        if schedule_space != dependences.region_space() {
+            return Err(ScheduleLegalityReject::DependenceSpaceMismatch);
+        }
+
+        // PERF: construct the bounded borrowed adapter once for the whole
+        // search. Rebuilding it per candidate would add O(P * D) allocation
+        // work before the exact P * D legality queries themselves.
+        let scheduled = dependences.scheduled_dependences();
+        let considered = permutations.len();
+        schedule_budget
+            .charge(considered)
+            .map_err(ScheduleLegalityReject::Schedule)?;
+        let mut legal = Vec::with_capacity(considered);
+        let mut rejected_illegal = 0_usize;
+
+        for permutation in permutations {
+            let candidate = self
+                .permuted(&permutation, schedule_budget)
+                .map_err(ScheduleLegalityReject::Schedule)?;
+            // Each candidate receives the same exact-query allowance. Sharing
+            // one decrementing solver budget would make later candidates fail
+            // based on enumeration order. The depth cap still bounds total
+            // work to five times this per-candidate limit.
+            let mut dependence_budget = DependenceBudget::new(candidate_dependence_limits);
+            match candidate.prove_complete_dependences(
+                &scheduled,
+                schedule_budget,
+                &mut dependence_budget,
+            ) {
+                ScheduleLegality::Legal => legal.push(permutation),
+                ScheduleLegality::Rejected(ScheduleLegalityReject::IllegalDependence) => {
+                    // `rejected_illegal <= considered <= 5` follows from the
+                    // exhaustive depth cap, so this increment cannot overflow.
+                    rejected_illegal += 1;
+                }
+                ScheduleLegality::Rejected(reason) => return Err(reason),
+            }
+        }
+
+        Ok(ProvenPermutationCandidates {
+            legal,
+            considered,
+            rejected_illegal,
+        })
+    }
 }
 
 impl<Id> Schedule<Id>
@@ -597,6 +662,54 @@ impl SchedulePermutation {
 
     pub(crate) fn order(&self) -> &[usize] {
         &self.order
+    }
+
+    /// Enumerates all non-identity permutations in lexicographic order.
+    ///
+    /// The hard depth limit is part of the compile-time contract. Exhausting
+    /// either it or `budget` is an incomplete search and therefore an error,
+    /// never an empty candidate set.
+    pub(super) fn exhaustive_non_identity(
+        dimensions: usize,
+        budget: &mut ScheduleBudget,
+    ) -> Result<Vec<Self>, ScheduleError> {
+        enforce_limit(
+            "exhaustive permutation depth",
+            dimensions,
+            MAX_EXHAUSTIVE_PERMUTATION_DEPTH,
+        )?;
+        if dimensions < 2 {
+            return Ok(Vec::new());
+        }
+
+        // `dimensions >= 2` here, so the factorial includes the identity and
+        // subtraction is exact. The depth cap also makes multiplication safe.
+        let candidate_count = permutation_count(dimensions) - 1;
+        budget.charge(dimensions)?;
+        let mut order = (0..dimensions).collect::<Vec<_>>();
+        budget.charge(candidate_count)?;
+        let mut permutations = Vec::with_capacity(candidate_count);
+
+        // PERF: lexicographic successor generation is allocation-free. Each
+        // retained order is copied once and charged before allocation; with
+        // the depth cap this loop executes at most five times.
+        while next_lexicographic_permutation(&mut order) {
+            budget.charge(dimensions)?;
+            permutations.push(Self::new(order.clone(), budget)?);
+        }
+        Ok(permutations)
+    }
+}
+
+pub(super) struct ProvenPermutationCandidates {
+    legal: Vec<SchedulePermutation>,
+    considered: usize,
+    rejected_illegal: usize,
+}
+
+impl ProvenPermutationCandidates {
+    pub(super) fn into_parts(self) -> (Vec<SchedulePermutation>, usize, usize) {
+        (self.legal, self.considered, self.rejected_illegal)
     }
 }
 
@@ -1018,6 +1131,33 @@ fn apply_permutation(
     Ok(())
 }
 
+fn permutation_count(dimensions: usize) -> usize {
+    // The caller has already enforced `dimensions <= 3`; the largest result
+    // is therefore `3!`, well below `usize::MAX` on every supported target.
+    (2..=dimensions).product()
+}
+
+/// Advances a permutation to its lexicographic successor in place.
+///
+/// Starting enumeration from `[0, 1, ..., N-1]` and advancing before
+/// retention excludes identity without a separate comparison or hash set.
+fn next_lexicographic_permutation(order: &mut [usize]) -> bool {
+    let Some(pivot) = order.windows(2).rposition(|pair| pair[0] < pair[1]) else {
+        return false;
+    };
+    // `pivot + 1` is larger by construction. Retaining the last larger value
+    // chooses the smallest successor because the suffix is non-increasing.
+    let mut successor = pivot + 1;
+    for index in (pivot + 2)..order.len() {
+        if order[pivot] < order[index] {
+            successor = index;
+        }
+    }
+    order.swap(pivot, successor);
+    order[(pivot + 1)..].reverse();
+    true
+}
+
 fn charge_node(budget: &mut ScheduleBudget, node_count: &mut usize) -> Result<(), ScheduleError> {
     budget.charge(1)?;
     let requested = node_count.saturating_add(1);
@@ -1259,6 +1399,42 @@ mod tests {
             return Err(Box::new(ScheduleError::MalformedTree));
         };
         assert_eq!(*mark, ScheduleMark::Permuted);
+        Ok(())
+    }
+
+    #[test]
+    fn exhaustive_three_dimensional_permutations_are_lexicographic() -> TestResult {
+        let permutations =
+            SchedulePermutation::exhaustive_non_identity(3, &mut ample_schedule_budget())?;
+        let orders = permutations
+            .iter()
+            .map(|permutation| permutation.order())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            orders,
+            vec![&[0, 2, 1], &[1, 0, 2], &[1, 2, 0], &[2, 0, 1], &[2, 1, 0],]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn exhaustive_permutation_boundaries_fail_closed() -> TestResult {
+        assert!(
+            SchedulePermutation::exhaustive_non_identity(1, &mut ample_schedule_budget())?
+                .is_empty()
+        );
+        assert!(matches!(
+            SchedulePermutation::exhaustive_non_identity(4, &mut ample_schedule_budget()),
+            Err(ScheduleError::RepresentationLimitExceeded {
+                kind: "exhaustive permutation depth",
+                requested: 4,
+                limit: MAX_EXHAUSTIVE_PERMUTATION_DEPTH,
+            })
+        ));
+        assert!(matches!(
+            SchedulePermutation::exhaustive_non_identity(2, &mut ScheduleBudget::new(0)),
+            Err(ScheduleError::BudgetExhausted { .. })
+        ));
         Ok(())
     }
 

@@ -170,7 +170,7 @@ fn plan_function(
     // sibling lookup O(R log R) instead of testing every region pair.
     let mut by_preheader = BTreeMap::new();
     for (index, region) in analysis.regions().iter().enumerate() {
-        let Some(root) = region.loops().first() else {
+        let Some(root) = region.whole_perfect_band().and_then(|loops| loops.first()) else {
             continue;
         };
         if by_preheader.insert(root.preheader(), index).is_some() {
@@ -181,7 +181,7 @@ fn plan_function(
     let mut candidates = Vec::new();
     let mut claimed_blocks = BTreeSet::new();
     for left in analysis.regions() {
-        let Some(left_root) = left.loops().first() else {
+        let Some(left_root) = left.whole_perfect_band().and_then(|loops| loops.first()) else {
             continue;
         };
         let Some(&right_index) = by_preheader.get(&left_root.exit()) else {
@@ -216,10 +216,16 @@ fn plan_pair(
     left: &ScopRegion,
     right: &ScopRegion,
 ) -> Result<PlannedFusion, Reject> {
-    let [left_outer, left_inner] = left.loops() else {
+    let Some(left_loops) = left.whole_perfect_band() else {
         return Err(Reject::NotTwoDimensional);
     };
-    let [right_outer, right_inner] = right.loops() else {
+    let Some(right_loops) = right.whole_perfect_band() else {
+        return Err(Reject::NotTwoDimensional);
+    };
+    let [left_outer, left_inner] = left_loops else {
+        return Err(Reject::NotTwoDimensional);
+    };
+    let [right_outer, right_inner] = right_loops else {
         return Err(Reject::NotTwoDimensional);
     };
     if !same_symbol_schema(left, right)
@@ -238,7 +244,7 @@ fn plan_pair(
     // Eliminating the right control bundle is valid only when a distinct IV
     // is not observed after the right SCoP. Equal IVs already receive the same
     // terminal value from the retained left control bundle.
-    for (left_loop, right_loop) in left.loops().iter().zip(right.loops()) {
+    for (left_loop, right_loop) in left_loops.iter().zip(right_loops) {
         if left_loop.iterator() != right_loop.iterator()
             && right.live_outs().contains(&right_loop.iterator())
         {
@@ -384,10 +390,16 @@ struct VersionedFusionRewrite {
 
 impl FusionRewrite {
     fn new(function: &MirFunction, left: &ScopRegion, right: &ScopRegion) -> Result<Self, Reject> {
-        let [left_outer, left_inner] = left.loops() else {
+        let Some(left_loops) = left.whole_perfect_band() else {
             return Err(Reject::NotTwoDimensional);
         };
-        let [right_outer, right_inner] = right.loops() else {
+        let Some(right_loops) = right.whole_perfect_band() else {
+            return Err(Reject::NotTwoDimensional);
+        };
+        let [left_outer, left_inner] = left_loops else {
+            return Err(Reject::NotTwoDimensional);
+        };
+        let [right_outer, right_inner] = right_loops else {
             return Err(Reject::NotTwoDimensional);
         };
         if left_outer.exit() != right_outer.preheader() {
@@ -405,7 +417,7 @@ impl FusionRewrite {
         let right_body = body_slice(function, right, right_inner)?;
 
         let mut iterator_map = LocalMap::default();
-        for (left_loop, right_loop) in left.loops().iter().zip(right.loops()) {
+        for (left_loop, right_loop) in left_loops.iter().zip(right_loops) {
             iterator_map.insert(right_loop.iterator(), left_loop.iterator());
         }
         let mapped_right_body = right_body

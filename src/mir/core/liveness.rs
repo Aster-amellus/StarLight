@@ -133,6 +133,19 @@ impl IntegerPressureAnalysis {
         }
         peak
     }
+
+    /// Returns whether the value entering `block` for `local` can reach a use
+    /// before every path overwrites it.
+    ///
+    /// The pressure analysis already solves whole-function local liveness for
+    /// every MIR type. Polyhedral region discovery reuses that exact dataflow
+    /// fact to distinguish a real loop live-out from a source local that is
+    /// merely reused after an intervening assignment.
+    pub(crate) fn is_live_in(&self, block: BasicBlockId, local: LocalId) -> bool {
+        self.liveness
+            .get(block.raw() as usize)
+            .is_some_and(|data| data.live_in.contains(&local))
+    }
 }
 
 fn apply_terminator_liveness(terminator: &Terminator, live: &mut HashSet<LocalId>) {
