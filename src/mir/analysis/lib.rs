@@ -4,6 +4,7 @@ pub mod dependence;
 pub mod loop_access;
 pub mod loop_nest;
 pub mod memory_ssa;
+pub(crate) mod polyhedral;
 pub mod range;
 pub mod scev;
 
