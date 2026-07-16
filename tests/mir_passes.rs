@@ -668,24 +668,385 @@ fn loop_simplify_inserts_unique_preheader_for_conditional_loop_entry() {
 }
 
 #[test]
-fn loop_tail_exit_redirects_empty_monotone_continue_tail() {
+fn loop_tail_exit_projects_empty_monotone_tail_into_tight_bound() {
     let mut program = tail_exit_candidate_program(false);
+    let preheader_marker = push_temp_i32_local(&mut program.functions[0].locals, "preheader");
+    test_block_mut(&mut program.functions[0], 1)
+        .statements
+        .push(assign_i32(preheader_marker, 7));
     let mut pass = LoopTailExit;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
 
     let function = &program.functions[0];
-    let guard = test_block(function, 3);
+    assert_eq!(function.blocks.len(), 10);
+
+    let preheader = test_block(function, 1);
+    let (tight_path, original_path) = match preheader.terminator {
+        Terminator::SwitchBool {
+            true_target,
+            false_target,
+            ..
+        } => (true_target, false_target),
+        _ => panic!("expected a one-time tight-bound selection"),
+    };
+    let selected_bound = match &test_block(function, tight_path.raw()).statements[..] {
+        [
+            Statement::Assign {
+                place: Place::Local(bound),
+                rvalue:
+                    Rvalue::Binary {
+                        op: MirBinaryOp::Add,
+                        rhs: Operand::Const(ConstValue::I32(1)),
+                        ty: ScalarType::I32,
+                        ..
+                    },
+            },
+        ] => *bound,
+        _ => panic!("expected the guarded affine upper bound"),
+    };
     assert!(matches!(
+        &test_block(function, original_path.raw()).statements[..],
+        [Statement::Assign {
+            place: Place::Local(bound),
+            rvalue: Rvalue::Use(Operand::Copy(_)),
+        }] if *bound == selected_bound
+    ));
+
+    let join = match (
+        &test_block(function, tight_path.raw()).terminator,
+        &test_block(function, original_path.raw()).terminator,
+    ) {
+        (Terminator::Goto(tight_join), Terminator::Goto(original_join))
+            if tight_join == original_join =>
+        {
+            *tight_join
+        }
+        _ => panic!("expected both bound choices to share one loop preheader"),
+    };
+    let loop_bound = match &test_block(function, join.raw()).statements[..] {
+        [
+            Statement::Assign {
+                place: Place::Local(marker),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(7))),
+            },
+            Statement::Assign {
+                place: Place::Local(bound),
+                rvalue: Rvalue::Use(Operand::Copy(selected)),
+            },
+        ] if *marker == preheader_marker
+            && matches!(selected.as_ref(), Place::Local(local) if *local == selected_bound) =>
+        {
+            *bound
+        }
+        _ => panic!("expected a material loop preheader bound definition"),
+    };
+
+    let header = test_block(function, 2);
+    assert!(matches!(
+        &header.statements[..],
+        [Statement::Assign {
+            rvalue:
+                Rvalue::Binary {
+                    op: MirBinaryOp::Lt,
+                    rhs: Operand::Copy(bound),
+                    ty: ScalarType::I32,
+                    ..
+                },
+            ..
+        }] if matches!(bound.as_ref(), Place::Local(local) if *local == loop_bound)
+    ));
+
+    let guard = test_block(function, 3);
+    assert!(guard.statements.is_empty());
+    assert_eq!(
         guard.terminator,
+        Terminator::Goto(BasicBlockId::from_raw(4))
+    );
+}
+
+#[test]
+fn loop_tail_exit_rejects_wrapping_multi_step_tail() {
+    let mut program = tail_exit_candidate_program(false);
+    let skip = test_block_mut(&mut program.functions[0], 5);
+    let Statement::Assign {
+        rvalue: Rvalue::Binary { rhs, .. },
+        ..
+    } = &mut skip.statements[0]
+    else {
+        panic!("expected the skip-path induction increment");
+    };
+    *rhs = const_i32(2);
+
+    let mut pass = LoopTailExit;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(program.functions[0].blocks.len(), 7);
+    assert!(matches!(
+        test_block(&program.functions[0], 3).terminator,
         Terminator::SwitchBool {
             false_target,
             true_target,
             ..
         } if false_target == BasicBlockId::from_raw(4)
-            && true_target == BasicBlockId::from_raw(6)
+            && true_target == BasicBlockId::from_raw(5)
     ));
+}
+
+#[test]
+fn loop_tail_exit_rejects_comparison_that_overwrites_induction() {
+    let mut program = tail_exit_candidate_program(false);
+    let induction = LocalId::from_raw(1);
+    let guard = test_block_mut(&mut program.functions[0], 3);
+    let Statement::Assign { place, .. } = &mut guard.statements[0] else {
+        panic!("expected the tail comparison");
+    };
+    *place = Place::Local(induction);
+    let Terminator::SwitchBool { discr, .. } = &mut guard.terminator else {
+        panic!("expected the tail guard");
+    };
+    *discr = copy_local(induction);
+
+    let mut pass = LoopTailExit;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(program.functions[0].blocks.len(), 7);
+    assert!(matches!(
+        test_block(&program.functions[0], 3).terminator,
+        Terminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        } if false_target == BasicBlockId::from_raw(4)
+            && true_target == BasicBlockId::from_raw(5)
+    ));
+}
+
+#[test]
+fn loop_tail_exit_keeps_address_taken_induction_tail() {
+    let mut program = tail_exit_candidate_program(false);
+    let induction = LocalId::from_raw(1);
+    let pointer = push_temp_pointer_local(&mut program.functions[0].locals, "j.addr");
+    test_block_mut(&mut program.functions[0], 0)
+        .statements
+        .push(Statement::Assign {
+            place: Place::Local(pointer),
+            rvalue: Rvalue::AddressOf(Place::Local(induction)),
+        });
+    test_block_mut(&mut program.functions[0], 6).terminator =
+        Terminator::Return(Some(copy_place(Place::Deref(pointer))));
+
+    let mut pass = LoopTailExit;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(program.functions[0].blocks.len(), 7);
+    assert!(matches!(
+        test_block(&program.functions[0], 3).terminator,
+        Terminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        } if false_target == BasicBlockId::from_raw(4)
+            && true_target == BasicBlockId::from_raw(5)
+    ));
+}
+
+#[test]
+fn loop_tail_exit_does_not_remove_address_taken_guard_value() {
+    let mut program = tail_exit_candidate_program(false);
+    let guard_value = LocalId::from_raw(5);
+    let pointer = push_temp_pointer_local(&mut program.functions[0].locals, "guard.addr");
+    test_block_mut(&mut program.functions[0], 0)
+        .statements
+        .push(Statement::Assign {
+            place: Place::Local(pointer),
+            rvalue: Rvalue::AddressOf(Place::Local(guard_value)),
+        });
+    test_block_mut(&mut program.functions[0], 6).terminator =
+        Terminator::Return(Some(copy_place(Place::Deref(pointer))));
+
+    let mut pass = LoopTailExit;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    // Redirect keeps the last true guard value, while tight-bound projection
+    // would remove its defining comparison and is therefore forbidden.
+    assert_eq!(program.functions[0].blocks.len(), 7);
+    assert_eq!(ctx.stats.counter("loop-tail-exit", "tightened_bounds"), 0);
+    assert_eq!(ctx.stats.counter("loop-tail-exit", "rewrites"), 1);
+}
+
+#[test]
+fn loop_tail_exit_does_not_project_directly_live_guard_value() {
+    let mut program = tail_exit_candidate_program(false);
+    let guard_value = LocalId::from_raw(5);
+    test_block_mut(&mut program.functions[0], 6).terminator =
+        Terminator::Return(Some(copy_local(guard_value)));
+
+    let mut pass = LoopTailExit;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    // Redirect preserves the original tail's final `true` comparison value.
+    // Projection would instead leave the last useful iteration's `false`
+    // value live at the exit, so only the control-flow redirect is legal.
+    assert_eq!(program.functions[0].blocks.len(), 7);
+    assert_eq!(ctx.stats.counter("loop-tail-exit", "tightened_bounds"), 0);
+    assert_eq!(ctx.stats.counter("loop-tail-exit", "rewrites"), 1);
+}
+
+#[test]
+fn loop_tail_exit_rejects_tail_that_changes_loop_bound() {
+    let mut program = tail_exit_candidate_program(false);
+    let bound = LocalId::from_raw(2);
+    test_block_mut(&mut program.functions[0], 5)
+        .statements
+        .insert(
+            0,
+            Statement::Assign {
+                place: Place::Local(bound),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(bound), const_i32(1)),
+            },
+        );
+
+    let mut pass = LoopTailExit;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(program.functions[0].blocks.len(), 7);
+    assert!(matches!(
+        test_block(&program.functions[0], 3).terminator,
+        Terminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        } if false_target == BasicBlockId::from_raw(4)
+            && true_target == BasicBlockId::from_raw(5)
+    ));
+}
+
+#[test]
+fn loop_tail_exit_rejects_effectful_bridge_before_guard() {
+    let mut program = tail_exit_candidate_program(false);
+    let marker = push_temp_i32_local(&mut program.functions[0].locals, "bridge.effect");
+    let bridge = program.functions[0].blocks.push(BasicBlock {
+        statements: vec![assign_i32(marker, 1)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    let Terminator::SwitchBool { true_target, .. } =
+        &mut test_block_mut(&mut program.functions[0], 2).terminator
+    else {
+        panic!("expected the inner-loop header");
+    };
+    *true_target = bridge;
+
+    let mut pass = LoopTailExit;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(program.functions[0].blocks.len(), 8);
+    assert!(matches!(
+        test_block(&program.functions[0], 3).terminator,
+        Terminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        } if false_target == BasicBlockId::from_raw(4)
+            && true_target == BasicBlockId::from_raw(5)
+    ));
+}
+
+#[test]
+fn loop_tail_exit_rejects_guard_reentry_that_bypasses_header() {
+    let mut program = tail_exit_candidate_program(false);
+    let sum = LocalId::from_raw(3);
+    let branch = push_temp_i32_local(&mut program.functions[0].locals, "body.reenter");
+    let body = test_block_mut(&mut program.functions[0], 4);
+    body.statements.push(Statement::Assign {
+        place: Place::Local(branch),
+        rvalue: binary_i32(MirBinaryOp::Eq, copy_local(sum), const_i32(0)),
+    });
+    body.terminator = Terminator::SwitchBool {
+        discr: copy_local(branch),
+        false_target: BasicBlockId::from_raw(2),
+        true_target: BasicBlockId::from_raw(3),
+    };
+
+    let mut pass = LoopTailExit;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    // The body-to-guard edge bypasses `j < n`. Neither redirecting the true
+    // edge nor deleting the guard is legal because `j + 1` may then wrap and
+    // the rewritten body cycle may never re-check the loop bound.
+    assert_eq!(program.functions[0].blocks.len(), 7);
+    assert_eq!(ctx.stats.counter("loop-tail-exit", "rewrites"), 0);
+    assert!(matches!(
+        test_block(&program.functions[0], 3).terminator,
+        Terminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        } if false_target == BasicBlockId::from_raw(4)
+            && true_target == BasicBlockId::from_raw(5)
+    ));
+}
+
+#[test]
+fn loop_tail_exit_does_not_cache_bound_across_uncovered_reentry() {
+    let mut program = tail_exit_candidate_program(false);
+    let invariant = LocalId::from_raw(0);
+    let sum = LocalId::from_raw(3);
+    let branch = push_temp_i32_local(&mut program.functions[0].locals, "body.branch");
+    let body_statements =
+        std::mem::take(&mut test_block_mut(&mut program.functions[0], 4).statements);
+    let body_latch = program.functions[0].blocks.push(BasicBlock {
+        statements: body_statements,
+        terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
+    });
+    let uncovered = program.functions[0].blocks.push(BasicBlock {
+        statements: vec![assign_i32(invariant, 100)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(5)),
+    });
+    let body = test_block_mut(&mut program.functions[0], 4);
+    body.statements = vec![Statement::Assign {
+        place: Place::Local(branch),
+        rvalue: binary_i32(MirBinaryOp::Eq, copy_local(sum), const_i32(0)),
+    }];
+    body.terminator = Terminator::SwitchBool {
+        discr: copy_local(branch),
+        false_target: uncovered,
+        true_target: body_latch,
+    };
+    test_block_mut(&mut program.functions[0], 5).terminator =
+        Terminator::Goto(BasicBlockId::from_raw(2));
+
+    let mut pass = LoopTailExit;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    // Redirecting the proven-empty tail remains legal, but caching the bound
+    // before the uncovered invariant update would be stale on re-entry.
+    assert_eq!(program.functions[0].blocks.len(), 9);
+    assert_eq!(ctx.stats.counter("loop-tail-exit", "tightened_bounds"), 0);
+    assert_eq!(ctx.stats.counter("loop-tail-exit", "rewrites"), 1);
 }
 
 #[test]
