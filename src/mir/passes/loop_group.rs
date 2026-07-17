@@ -5,9 +5,9 @@ use crate::mir::passes::framework::PassInfo;
 use crate::mir::passes::{
     MirPass, cfg, copy_prop, cse_local, dead_store, dead_temp, licm, load_store, loop_address,
     loop_branch_reduction_jam, loop_branchless_reduction, loop_global, loop_invariant_load,
-    loop_polyhedral_fusion, loop_polyhedral_interchange, loop_pure_call_cse, loop_simplify,
-    loop_stencil_interior_versioning, loop_tail_exit, loop_unroll_and_jam, scalar_canonicalization,
-    scalar_strength,
+    loop_polyhedral_fusion, loop_polyhedral_interchange, loop_pure_call_cse, loop_simple_unroll,
+    loop_simplify, loop_stencil_interior_versioning, loop_tail_exit, loop_unroll_and_jam,
+    scalar_canonicalization, scalar_strength,
 };
 
 pub const MAX_LOOP_OPT_ROUNDS: usize = 2;
@@ -79,6 +79,10 @@ fn loop_opt_children() -> Vec<Box<dyn MirPass>> {
         Box::new(loop_polyhedral_interchange::PolyhedralInterchange),
         Box::new(loop_branch_reduction_jam::LoopBranchReductionJam),
         Box::new(loop_unroll_and_jam::LoopUnrollAndJam),
+        // PERF: The specialized lane transform gets first refusal. Generic
+        // factor-two unrolling then exposes adjacent independent load/FPU work
+        // while retaining an exact scalar tail for runtime bounds.
+        Box::new(loop_simple_unroll::SimpleLoopUnroll),
         // Specialized lane transforms keep their original CFG first. The
         // branchless reduction then handles the remaining exact two-predicate
         // scalar shape before address lowering obscures source-level locals.

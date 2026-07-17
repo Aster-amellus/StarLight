@@ -1,6 +1,7 @@
 use super::{
-    MachineFunction, MachineInst, MachineLiveSegment, MachineOpcode, MachineOperand, MachineReg,
-    MachineVRegId, PseudoOpcode, analyze_machine_liveness,
+    MachineBlockId, MachineFunction, MachineInst, MachineLiveSegment, MachineOpcode,
+    MachineOperand, MachineReg, MachineVRegId, PseudoOpcode, RvOpcode, analyze_machine_liveness,
+    target::ZERO,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -31,13 +32,17 @@ pub fn coalesce_machine_copies(function: &mut MachineFunction) -> MachineCopyCoa
 
     let mut union_find = UnionFind::new(function.vregs.len());
     let mut merged_pairs = 0usize;
-    for (dst, src) in copy_pairs {
-        let dst_root = union_find.find(dst.raw() as usize);
-        let src_root = union_find.find(src.raw() as usize);
+    for copy in copy_pairs {
+        let dst_root = union_find.find(copy.dst.raw() as usize);
+        let src_root = union_find.find(copy.src.raw() as usize);
+        let ordinary_single_def_pair = all_members_single_def(&union_find, &liveness, dst_root)
+            && all_members_single_def(&union_find, &liveness, src_root);
+        let exact_loop_carrier = dst_root == copy.dst.raw() as usize
+            && src_root == copy.src.raw() as usize
+            && split_backedge_phi_copy_is_safe(function, &liveness, copy);
         if dst_root == src_root
             || classes.get(dst_root).copied().flatten() != classes.get(src_root).copied().flatten()
-            || !all_members_single_def(&union_find, &liveness, dst_root)
-            || !all_members_single_def(&union_find, &liveness, src_root)
+            || (!ordinary_single_def_pair && !exact_loop_carrier)
             || segment_sets_overlap(&segments[dst_root], &segments[src_root])
         {
             continue;
@@ -52,10 +57,78 @@ pub fn coalesce_machine_copies(function: &mut MachineFunction) -> MachineCopyCoa
     }
 
     let removed_copies = rewrite_coalesced_vregs(function, &mut union_find);
+    // Coalescing a split backedge can leave a jump-only edge block. Threading
+    // its users lets final layout turn `branch exit; jump loop` into one direct
+    // conditional backedge without changing or deleting Machine block IDs.
+    thread_trivial_jump_targets(function);
     MachineCopyCoalesceStats {
         merged_pairs,
         removed_copies,
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CopyPair {
+    block: MachineBlockId,
+    dst: MachineVRegId,
+    src: MachineVRegId,
+}
+
+fn split_backedge_phi_copy_is_safe(
+    function: &MachineFunction,
+    liveness: &super::MachineLiveIntervals,
+    copy: CopyPair,
+) -> bool {
+    let Some(split_block) = function.blocks.get(copy.block) else {
+        return false;
+    };
+    let Some((jump, prefix)) = split_block.insts.split_last() else {
+        return false;
+    };
+    let Some(loop_body) = zero_jump_target(jump) else {
+        return false;
+    };
+    if prefix.is_empty()
+        || !prefix.iter().all(|inst| {
+            inst.opcode == MachineOpcode::Pseudo(PseudoOpcode::Copy)
+                && inst.implicit_uses.is_empty()
+                && inst.implicit_defs.is_empty()
+        })
+    {
+        return false;
+    }
+    let Some(loop_body_block) = function.blocks.get(loop_body) else {
+        return false;
+    };
+    if !function
+        .block_successors(loop_body_block)
+        .contains(&copy.block)
+    {
+        return false;
+    }
+
+    let Some(dst) = liveness.intervals.get(&copy.dst.raw()) else {
+        return false;
+    };
+    let Some(src) = liveness.intervals.get(&copy.src.raw()) else {
+        return false;
+    };
+    if dst.defs.len() < 2
+        || src.defs.len() != 1
+        || src.defs[0].block != loop_body
+        || !dst.uses.iter().any(|use_slot| use_slot.block == loop_body)
+        || dst.defs.iter().any(|def_slot| def_slot.block == loop_body)
+    {
+        return false;
+    }
+
+    // PERF: This is the non-SSA equivalent of coalescing one loop phi input.
+    // The source is the body's single next-value definition, the destination
+    // is used but not redefined in that body, and the surrounding interval
+    // test proves they never need distinct registers. Removing the edge copy
+    // avoids one hot move per unrolled pair without admitting arbitrary
+    // multi-definition coalescing.
+    true
 }
 
 fn all_members_single_def(
@@ -76,14 +149,14 @@ fn all_members_single_def(
         })
 }
 
-fn collect_copy_pairs(function: &MachineFunction) -> Vec<(MachineVRegId, MachineVRegId)> {
+fn collect_copy_pairs(function: &MachineFunction) -> Vec<CopyPair> {
     let mut pairs = Vec::new();
-    for (_, block) in function.blocks.iter() {
+    for (block_id, block) in function.blocks.iter() {
         for inst in &block.insts {
             match inst.opcode {
                 MachineOpcode::Pseudo(PseudoOpcode::Copy) => {
                     if let [dst, src] = inst.operands.as_slice() {
-                        collect_copy_pair(dst, src, &mut pairs);
+                        collect_copy_pair(block_id, dst, src, &mut pairs);
                     }
                 }
                 MachineOpcode::Rv(_) | MachineOpcode::Pseudo(_) => {}
@@ -94,16 +167,76 @@ fn collect_copy_pairs(function: &MachineFunction) -> Vec<(MachineVRegId, Machine
 }
 
 fn collect_copy_pair(
+    block: MachineBlockId,
     dst: &MachineOperand,
     src: &MachineOperand,
-    pairs: &mut Vec<(MachineVRegId, MachineVRegId)>,
+    pairs: &mut Vec<CopyPair>,
 ) {
     let (Some(dst), Some(src)) = (operand_vreg(dst), operand_vreg(src)) else {
         return;
     };
     if dst != src {
-        pairs.push((dst, src));
+        pairs.push(CopyPair { block, dst, src });
     }
+}
+
+fn zero_jump_target(inst: &MachineInst) -> Option<MachineBlockId> {
+    let [
+        MachineOperand::Reg(MachineReg::Phys(reg)),
+        MachineOperand::Block(target),
+    ] = inst.operands.as_slice()
+    else {
+        return None;
+    };
+    (inst.opcode == MachineOpcode::Rv(RvOpcode::Jal)
+        && *reg == ZERO
+        && inst.implicit_uses.is_empty()
+        && inst.implicit_defs.is_empty())
+    .then_some(*target)
+}
+
+fn thread_trivial_jump_targets(function: &mut MachineFunction) {
+    let mut trivial_targets = vec![None; function.blocks.len()];
+    for (block_id, block) in function.blocks.iter() {
+        if let [jump] = block.insts.as_slice() {
+            trivial_targets[block_id.raw() as usize] = zero_jump_target(jump);
+        }
+    }
+
+    for (_, block) in function.blocks.iter_mut() {
+        for inst in &mut block.insts {
+            for operand in &mut inst.operands {
+                let MachineOperand::Block(target) = operand else {
+                    continue;
+                };
+                *target = resolve_trivial_jump_target(*target, &trivial_targets);
+            }
+        }
+    }
+}
+
+fn resolve_trivial_jump_target(
+    start: MachineBlockId,
+    trivial_targets: &[Option<MachineBlockId>],
+) -> MachineBlockId {
+    let mut current = start;
+    // A valid acyclic chain visits at most one target per block. Bounding the
+    // walk by the block count detects cycles without allocating a visited set
+    // for every branch operand in the function.
+    for _ in 0..trivial_targets.len() {
+        let raw = current.raw() as usize;
+        let Some(target) = trivial_targets.get(raw) else {
+            return start;
+        };
+        let Some(next) = *target else {
+            return current;
+        };
+        if next == current {
+            return start;
+        }
+        current = next;
+    }
+    start
 }
 
 fn operand_vreg(operand: &MachineOperand) -> Option<MachineVRegId> {

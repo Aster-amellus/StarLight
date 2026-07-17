@@ -60,6 +60,8 @@ pub mod loop_polyhedral_interchange;
 pub mod loop_pure_call_cse;
 #[path = "loop/repeat_overwrite.rs"]
 pub mod loop_repeat_overwrite;
+#[path = "loop/simple_unroll.rs"]
+pub mod loop_simple_unroll;
 pub mod loop_simplify;
 #[path = "loop/stencil_interior_versioning.rs"]
 pub mod loop_stencil_interior_versioning;

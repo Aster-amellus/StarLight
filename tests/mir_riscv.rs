@@ -2,9 +2,9 @@ use starlight_compiler::codegen::riscv::machine::{
     GreedyMachineAllocator, GreedyMachineAllocatorConfig, MachineAllocationMatrix, MachineBlockId,
     MachineFramePlan, MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg,
     MachineVRegId, PseudoOpcode, RegClass, Rv64GcTarget, RvOpcode, analyze_machine_liveness,
-    apply_machine_register_assignments, emit_machine_function, fold_physical_producer_copies,
-    forward_redundant_spill_reloads, hoist_machine_loop_constants, is_callee_saved,
-    lower_lir_function_to_machine, plan_machine_frame, rewrite_machine_spills,
+    apply_machine_register_assignments, coalesce_machine_copies, emit_machine_function,
+    fold_physical_producer_copies, forward_redundant_spill_reloads, hoist_machine_loop_constants,
+    is_callee_saved, lower_lir_function_to_machine, plan_machine_frame, rewrite_machine_spills,
     rotate_machine_loop_branches, schedule_machine_function, schedule_machine_function_post_ra,
     schedule_machine_function_pre_ra, split_machine_frame_guard_live_ranges,
     target::{A0, A1, A2, A3, A4, A5, S0, S1, S2, S3, S4, T0, T1, ZERO},
@@ -2258,6 +2258,101 @@ fn greedy_allocator_propagates_abi_affinity_through_loop_carriers() {
     assert_eq!(allocation.assignments.get(&parameter.raw()), Some(&A0));
     assert_eq!(allocation.assignments.get(&carrier.raw()), Some(&A0));
     assert_ne!(allocation.assignments.get(&temporary.raw()), Some(&A0));
+}
+
+#[test]
+fn machine_coalescer_merges_exact_split_backedge_phi_copy() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "backedge_phi");
+    let entry = function.entry;
+    let body = function.append_block(Some("body".to_string()));
+    let split = function.append_block(Some("split".to_string()));
+    let exit = function.append_block(Some("exit".to_string()));
+    let seed = function.add_vreg(RegClass::Int, None, Some("seed".to_string()));
+    let limit = function.add_vreg(RegClass::Int, None, Some("limit".to_string()));
+    let carrier = function.add_vreg(RegClass::Int, None, Some("carrier".to_string()));
+    let next = function.add_vreg(RegClass::Int, None, Some("next".to_string()));
+
+    for (vreg, value) in [(seed, 0), (limit, 8)] {
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(vreg)),
+                    MachineOperand::imm(value),
+                ],
+            ),
+        );
+    }
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::Copy),
+            vec![
+                MachineOperand::reg(MachineReg::virt(carrier)),
+                MachineOperand::reg(MachineReg::virt(seed)),
+            ],
+        ),
+    );
+    function.append_inst(entry, jump_to(body));
+
+    function.append_inst(
+        body,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addiw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(next)),
+                MachineOperand::reg(MachineReg::virt(carrier)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+    function.append_inst(
+        body,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Bge),
+            vec![
+                MachineOperand::reg(MachineReg::virt(next)),
+                MachineOperand::reg(MachineReg::virt(limit)),
+                MachineOperand::block(exit),
+            ],
+        ),
+    );
+    function.append_inst(body, jump_to(split));
+
+    function.append_inst(
+        split,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::Copy),
+            vec![
+                MachineOperand::reg(MachineReg::virt(carrier)),
+                MachineOperand::reg(MachineReg::virt(next)),
+            ],
+        ),
+    );
+    function.append_inst(split, jump_to(body));
+    function.append_inst(
+        exit,
+        MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), Vec::new()),
+    );
+
+    let stats = coalesce_machine_copies(&mut function);
+
+    assert_eq!(stats.merged_pairs, 1);
+    assert_eq!(stats.removed_copies, 1);
+    let body_block = function
+        .blocks
+        .get(body)
+        .unwrap_or_else(|| panic!("missing loop body"));
+    assert_eq!(function.block_successors(body_block), vec![body, exit]);
+    assert!(matches!(
+        body_block.insts.first().map(|inst| inst.operands.as_slice()),
+        Some([
+            MachineOperand::Reg(MachineReg::Virt(dst)),
+            MachineOperand::Reg(MachineReg::Virt(src)),
+            MachineOperand::Imm(1),
+        ]) if dst == src
+    ));
 }
 
 fn jump_to(target: starlight_compiler::codegen::riscv::machine::MachineBlockId) -> MachineInst {

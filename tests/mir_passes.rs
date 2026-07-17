@@ -6282,6 +6282,103 @@ fn loop_scalar_strength_reduces_induction_multiply() {
 }
 
 #[test]
+fn simple_loop_unroll_builds_exact_runtime_tail() {
+    let mut program = match build_mir(
+        r#"
+        int values[16];
+        int main() {
+            int n = getint();
+            int i = 0;
+            int sum = 0;
+            while (i < n) {
+                sum = sum + values[i];
+                i = i + 1;
+            }
+            return sum;
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(error) => panic!("failed to build unroll fixture: {error}"),
+    };
+    if let Err(error) = run_o1_passes(&mut program) {
+        panic!("O1 failed for simple-unroll fixture: {error}");
+    }
+
+    let function = &program.functions[0];
+    let pair_limit = function
+        .locals
+        .iter()
+        .find_map(|(local, declaration)| {
+            (declaration.name.as_deref() == Some(".unroll.pair_limit")).then_some(local)
+        })
+        .unwrap_or_else(|| panic!("O1 did not build the factor-two loop guard"));
+    assert!(function.blocks.iter().any(|(_, block)| {
+        block.statements.iter().any(|statement| {
+            matches!(
+                statement,
+                Statement::Assign {
+                    place: Place::Local(local),
+                    rvalue: Rvalue::Binary {
+                        op: MirBinaryOp::Sub,
+                        ..
+                    },
+                } if *local == pair_limit
+            )
+        }) && block.statements.iter().any(|statement| {
+            matches!(
+                statement,
+                Statement::Assign {
+                    rvalue: Rvalue::Binary {
+                        op: MirBinaryOp::Lt,
+                        rhs,
+                        ..
+                    },
+                    ..
+                } if operand_is_local(rhs, pair_limit)
+            )
+        })
+    }));
+    if let Err(error) = verify_mir_program(&program) {
+        panic!("invalid MIR after simple loop unroll: {error}");
+    }
+}
+
+#[test]
+fn simple_loop_unroll_rejects_loop_with_call() {
+    let mut program = match build_mir(
+        r#"
+        int main() {
+            int n = getint();
+            int i = 0;
+            int sum = 0;
+            while (i < n) {
+                sum = sum + getint();
+                i = i + 1;
+            }
+            return sum;
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(error) => panic!("failed to build call-loop fixture: {error}"),
+    };
+    if let Err(error) = run_o1_passes(&mut program) {
+        panic!("O1 failed for call-loop fixture: {error}");
+    }
+
+    assert!(
+        !program.functions[0]
+            .locals
+            .iter()
+            .any(|(_, local)| { local.name.as_deref() == Some(".unroll.pair_limit") })
+    );
+    if let Err(error) = verify_mir_program(&program) {
+        panic!("invalid MIR after rejecting call loop: {error}");
+    }
+}
+
+#[test]
 fn scalar_canonicalization_rewrites_basic_i32_identities() {
     let mut locals = Arena::new();
     let x = push_i32_local(&mut locals, "x");
