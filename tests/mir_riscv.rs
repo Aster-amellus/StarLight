@@ -3572,6 +3572,36 @@ fn strength_reduces_signed_div_rem_by_power_of_two() {
 }
 
 #[test]
+fn strength_reduces_signed_div_rem_by_positive_constants() {
+    let asm = lir_asm(
+        r#"
+        int main() {
+            int x = getint();
+            return x / 5 + x % 7 + x % 50 + x % 100;
+        }
+        "#,
+    );
+    assert!(asm.contains("\tmul ") || asm.contains("\tmulw "), "{asm}");
+    assert!(!asm.contains("\tdivw "), "{asm}");
+    assert!(!asm.contains("\tremw "), "{asm}");
+}
+
+#[test]
+fn keeps_uncovered_signed_divisors_on_the_hardware_path() {
+    let asm = lir_asm(
+        r#"
+        int main() {
+            int x = getint();
+            int divisor = getint();
+            return x / divisor + x / -1 + x % -5;
+        }
+        "#,
+    );
+    assert!(asm.contains("\tdivw "), "{asm}");
+    assert!(asm.contains("\tremw "), "{asm}");
+}
+
+#[test]
 fn strength_reduces_signed_rem_by_two_without_quotient_shift() {
     let asm = lir_asm(
         r#"
@@ -4265,7 +4295,8 @@ fn strength_reduces_large_lir_index_strides() {
     assert!(asm.contains("\tslli "));
     assert!(asm.contains(", 11"));
     assert!(asm.contains("\tsub"));
-    assert!(!asm.contains("\tmulw"));
+    let address_tail = asm.split("\tla ").last().unwrap_or(&asm);
+    assert!(!address_tail.contains("\tmulw"), "{asm}");
 }
 
 #[test]

@@ -1029,11 +1029,21 @@ impl<'a> LowerContext<'a> {
             MirBinaryOp::Div if value == 3 => {
                 self.lower_i32_div_three(lhs, dst);
             }
-            MirBinaryOp::Div => {
+            MirBinaryOp::Div if is_positive_power_of_two_i32(value) => {
                 self.lower_i32_div_pow2(lhs, dst, value);
             }
-            MirBinaryOp::Rem => {
+            MirBinaryOp::Div => {
+                if !self.lower_i32_div_magic(lhs, dst, value) {
+                    return Ok(None);
+                }
+            }
+            MirBinaryOp::Rem if is_positive_power_of_two_i32(value) => {
                 self.lower_i32_rem_pow2(lhs, dst, value);
+            }
+            MirBinaryOp::Rem => {
+                if !self.lower_i32_rem_magic(lhs, dst, value) {
+                    return Ok(None);
+                }
             }
             MirBinaryOp::Eq if value == 0 => {
                 // Unsigned x < 1 is true only for zero, avoiding a subtract-by-zero temp.
@@ -1200,6 +1210,112 @@ impl<'a> LowerContext<'a> {
                 reg(MachineReg::virt(dst)),
                 reg(MachineReg::virt(high)),
                 reg(MachineReg::virt(sign)),
+            ],
+        );
+    }
+
+    fn lower_i32_div_magic(&mut self, lhs: MachineReg, dst: MachineVRegId, divisor: i32) -> bool {
+        let Some(magic) = signed_div_magic_positive(divisor) else {
+            return false;
+        };
+        self.lower_i32_magic_quotient(lhs, dst, magic);
+        true
+    }
+
+    fn lower_i32_rem_magic(&mut self, lhs: MachineReg, dst: MachineVRegId, divisor: i32) -> bool {
+        let Some(magic) = signed_div_magic_positive(divisor) else {
+            return false;
+        };
+        let quotient = self.temp(RegClass::Int, Some(MirType::I32), "rem_magic_quotient");
+        self.lower_i32_magic_quotient(lhs, quotient, magic);
+
+        let scaled = self.temp(RegClass::Int, Some(MirType::I32), "rem_magic_scaled");
+        // PERF: Two-bit constants need at most two dependent ALU operations
+        // (one shift and one add when bit zero is present). Wider constants
+        // use MULW to cap code size, live ranges, and critical-path depth.
+        let cheaply_scaled = (divisor as u32).count_ones() <= 2
+            && self.lower_i32_mul_const(MachineReg::virt(quotient), scaled, divisor);
+        if !cheaply_scaled {
+            let divisor = self.const_reg(ConstValue::I32(divisor), MirType::I32);
+            self.inst(
+                MachineOpcode::Rv(RvOpcode::Mulw),
+                vec![
+                    reg(MachineReg::virt(scaled)),
+                    reg(MachineReg::virt(quotient)),
+                    reg(divisor),
+                ],
+            );
+        }
+        self.inst(
+            MachineOpcode::Rv(RvOpcode::Subw),
+            vec![
+                reg(MachineReg::virt(dst)),
+                reg(lhs),
+                reg(MachineReg::virt(scaled)),
+            ],
+        );
+        true
+    }
+
+    fn lower_i32_magic_quotient(
+        &mut self,
+        lhs: MachineReg,
+        dst: MachineVRegId,
+        magic: SignedDivMagic,
+    ) {
+        let multiplier = self.const_reg(ConstValue::I32(magic.multiplier), MirType::I32);
+        let product = self.temp(RegClass::Int, None, "div_magic_product");
+        let high = self.temp(RegClass::Int, Some(MirType::I32), "div_magic_high");
+        self.inst(
+            MachineOpcode::Rv(RvOpcode::Mul),
+            vec![reg(MachineReg::virt(product)), reg(lhs), reg(multiplier)],
+        );
+        self.inst(
+            MachineOpcode::Rv(RvOpcode::Srai),
+            vec![
+                reg(MachineReg::virt(high)),
+                reg(MachineReg::virt(product)),
+                MachineOperand::imm(32),
+            ],
+        );
+
+        let mut quotient = MachineReg::virt(high);
+        if magic.multiplier < 0 {
+            let adjusted = self.temp(RegClass::Int, Some(MirType::I32), "div_magic_adjusted");
+            self.inst(
+                MachineOpcode::Rv(RvOpcode::Addw),
+                vec![reg(MachineReg::virt(adjusted)), reg(quotient), reg(lhs)],
+            );
+            quotient = MachineReg::virt(adjusted);
+        }
+        if magic.shift != 0 {
+            let shifted = self.temp(RegClass::Int, Some(MirType::I32), "div_magic_shifted");
+            self.inst(
+                MachineOpcode::Rv(RvOpcode::Sraiw),
+                vec![
+                    reg(MachineReg::virt(shifted)),
+                    reg(quotient),
+                    MachineOperand::imm(i64::from(magic.shift)),
+                ],
+            );
+            quotient = MachineReg::virt(shifted);
+        }
+
+        let negative = self.temp(RegClass::Int, Some(MirType::I32), "div_magic_negative");
+        self.inst(
+            MachineOpcode::Rv(RvOpcode::Srliw),
+            vec![
+                reg(MachineReg::virt(negative)),
+                reg(quotient),
+                MachineOperand::imm(31),
+            ],
+        );
+        self.inst(
+            MachineOpcode::Rv(RvOpcode::Addw),
+            vec![
+                reg(MachineReg::virt(dst)),
+                reg(quotient),
+                reg(MachineReg::virt(negative)),
             ],
         );
     }
@@ -2459,6 +2575,60 @@ fn is_positive_power_of_two_i32(value: i32) -> bool {
     value > 0 && (value & (value - 1)) == 0
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SignedDivMagic {
+    multiplier: i32,
+    shift: u32,
+}
+
+/// Computes the exact multiplier for truncating signed i32 division by a
+/// positive, non-power-of-two constant.
+///
+/// The construction is the classic dual-remainder proof: it advances powers
+/// of two until the multiplier's rounding error is too small to change any
+/// i32 quotient. The lowering still applies the signed high-product and
+/// toward-zero corrections; this helper does not assume a non-negative input.
+fn signed_div_magic_positive(divisor: i32) -> Option<SignedDivMagic> {
+    if divisor <= 1 || is_positive_power_of_two_i32(divisor) {
+        return None;
+    }
+
+    let divisor = divisor as u64;
+    let two_to_31 = 1_u64 << 31;
+    let adjusted_nc = two_to_31 - 1 - (two_to_31 % divisor);
+    let mut exponent = 31_u32;
+    let mut quotient_nc = two_to_31 / adjusted_nc;
+    let mut remainder_nc = two_to_31 % adjusted_nc;
+    let mut quotient_d = two_to_31 / divisor;
+    let mut remainder_d = two_to_31 % divisor;
+
+    loop {
+        exponent += 1;
+        quotient_nc *= 2;
+        remainder_nc *= 2;
+        if remainder_nc >= adjusted_nc {
+            quotient_nc += 1;
+            remainder_nc -= adjusted_nc;
+        }
+        quotient_d *= 2;
+        remainder_d *= 2;
+        if remainder_d >= divisor {
+            quotient_d += 1;
+            remainder_d -= divisor;
+        }
+
+        let delta = divisor - remainder_d;
+        if quotient_nc > delta || (quotient_nc == delta && remainder_nc != 0) {
+            break;
+        }
+    }
+
+    Some(SignedDivMagic {
+        multiplier: (quotient_d + 1) as u32 as i32,
+        shift: exponent - 32,
+    })
+}
+
 fn i32_const_rhs_binary_is_lowerable(op: MirBinaryOp, value: i32) -> bool {
     match op {
         MirBinaryOp::Add => is_imm12(i64::from(value)),
@@ -2466,8 +2636,10 @@ fn i32_const_rhs_binary_is_lowerable(op: MirBinaryOp, value: i32) -> bool {
         MirBinaryOp::BitAnd | MirBinaryOp::BitOr | MirBinaryOp::BitXor => true,
         MirBinaryOp::Shl | MirBinaryOp::Shr => (0..32).contains(&value),
         MirBinaryOp::Mul => can_lower_i32_mul_const(value),
-        MirBinaryOp::Div => value == 3 || is_positive_power_of_two_i32(value),
-        MirBinaryOp::Rem => is_positive_power_of_two_i32(value),
+        // PERF: Positive constants have an exact bounded signed-magic
+        // sequence. Zero and negative divisors retain DIVW/REMW so this local
+        // lowering never changes their exceptional or overflow behavior.
+        MirBinaryOp::Div | MirBinaryOp::Rem => value > 0,
         MirBinaryOp::Eq
         | MirBinaryOp::Ne
         | MirBinaryOp::Lt
@@ -2511,4 +2683,89 @@ fn shift_sub_parts(value: u32, max_sub_parts: u32) -> Option<(u32, Vec<u32>)> {
     let diff = base.checked_sub(value)?;
     let parts = shift_add_parts(diff, max_sub_parts)?;
     Some((base_shift, parts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SignedDivMagic, signed_div_magic_positive};
+
+    fn apply_signed_magic(dividend: i32, magic: SignedDivMagic) -> i32 {
+        let product = i64::from(dividend) * i64::from(magic.multiplier);
+        let mut quotient = (product >> 32) as i32;
+        if magic.multiplier < 0 {
+            quotient = quotient.wrapping_add(dividend);
+        }
+        quotient >>= magic.shift;
+        quotient.wrapping_add(((quotient as u32) >> 31) as i32)
+    }
+
+    #[test]
+    fn signed_magic_matches_truncating_division_and_remainder() {
+        let divisors = [
+            3,
+            5,
+            7,
+            10,
+            31,
+            50,
+            100,
+            255,
+            1_000,
+            65_535,
+            65_537,
+            1_073_741_823,
+            i32::MAX,
+        ];
+        let edges = [
+            i32::MIN,
+            i32::MIN + 1,
+            -1_000_000_007,
+            -101,
+            -100,
+            -99,
+            -2,
+            -1,
+            0,
+            1,
+            2,
+            99,
+            100,
+            101,
+            1_000_000_007,
+            i32::MAX - 1,
+            i32::MAX,
+        ];
+
+        for divisor in divisors {
+            let Some(magic) = signed_div_magic_positive(divisor) else {
+                assert!(false, "missing signed magic for divisor {divisor}");
+                continue;
+            };
+            for dividend in edges {
+                assert_magic_result(dividend, divisor, magic);
+            }
+
+            // Deterministic full-width samples exercise multiplier sign and
+            // rounding boundaries without making the backend test expensive.
+            let mut state = 0x9e37_79b9_u32 ^ divisor as u32;
+            for _ in 0..4_096 {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                assert_magic_result(state as i32, divisor, magic);
+            }
+        }
+    }
+
+    fn assert_magic_result(dividend: i32, divisor: i32, magic: SignedDivMagic) {
+        let quotient = apply_signed_magic(dividend, magic);
+        assert_eq!(
+            quotient,
+            dividend / divisor,
+            "quotient mismatch for {dividend} / {divisor}: {magic:?}"
+        );
+        assert_eq!(
+            dividend.wrapping_sub(quotient.wrapping_mul(divisor)),
+            dividend % divisor,
+            "remainder mismatch for {dividend} % {divisor}: {magic:?}"
+        );
+    }
 }
