@@ -100,6 +100,11 @@ fn late_cleanup() -> Vec<Box<dyn MirPass>> {
     vec![
         Box::new(cfg::SimplifyCfg),
         Box::new(inline_const_return::InlineConstReturn),
+        // PERF: Loop and scalar cleanup can shrink a previously oversized
+        // callee or caller below InlineSmall's existing growth limits. Revisit
+        // the same legality checks here to remove newly profitable hot calls;
+        // in particular, fixed digit-reduction helpers become single blocks.
+        Box::new(inline_small::InlineSmall),
         Box::new(function_dce::FunctionDce),
         Box::new(cfg::SimplifyCfg),
         // Global scalar promotion temporarily leaves the old header bypassed.

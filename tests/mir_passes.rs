@@ -107,6 +107,27 @@ fn o1_runs_pure_call_cse_before_first_small_function_inlining() {
 }
 
 #[test]
+fn o1_revisits_small_function_inlining_after_loop_simplification() {
+    let pass_names = o1_pipeline()
+        .iter()
+        .map(|pass| pass.info().name)
+        .collect::<Vec<_>>();
+    let bitwise_reduction = pass_names
+        .iter()
+        .position(|name| *name == "loop-bitwise-digit-reduction")
+        .expect("O1 pipeline must contain loop-bitwise-digit-reduction");
+    let last_inlining = pass_names
+        .iter()
+        .rposition(|name| *name == "small-function-inlining")
+        .expect("O1 pipeline must contain late small-function-inlining");
+
+    assert!(
+        bitwise_reduction < last_inlining,
+        "late loop simplification can make a previously oversized callee inlineable: {pass_names:?}"
+    );
+}
+
+#[test]
 fn o1_runs_bounded_sroa_after_scalar_cleanup_and_before_memory_cleanup() {
     let pass_names = o1_pipeline()
         .iter()
@@ -116,10 +137,10 @@ fn o1_runs_bounded_sroa_after_scalar_cleanup_and_before_memory_cleanup() {
         .iter()
         .position(|name| *name == "bounded-sroa")
         .expect("O1 pipeline must contain bounded-sroa");
-    let last_inlining = pass_names
+    let first_inlining = pass_names
         .iter()
-        .rposition(|name| *name == "small-function-inlining")
-        .expect("O1 pipeline must contain small-function-inlining");
+        .position(|name| *name == "small-function-inlining")
+        .expect("O1 pipeline must contain early small-function-inlining");
     let prior_copy_prop = pass_names[..bounded_sroa]
         .iter()
         .rposition(|name| *name == "copy-propagation")
@@ -129,7 +150,7 @@ fn o1_runs_bounded_sroa_after_scalar_cleanup_and_before_memory_cleanup() {
         .position(|name| *name == "load-store-forwarding")
         .expect("O1 pipeline must contain memory cleanup");
 
-    assert!(last_inlining < bounded_sroa, "{pass_names:?}");
+    assert!(first_inlining < bounded_sroa, "{pass_names:?}");
     assert!(prior_copy_prop < bounded_sroa, "{pass_names:?}");
     assert!(bounded_sroa < load_store_forwarding, "{pass_names:?}");
 }
