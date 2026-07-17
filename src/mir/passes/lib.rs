@@ -14,6 +14,8 @@ pub mod dead_store;
 pub mod dead_temp;
 #[path = "memory/defer_zero_initialization.rs"]
 pub mod defer_zero_init;
+#[path = "memory/dominated_load_cse.rs"]
+pub mod dominated_load_cse;
 pub mod framework;
 #[path = "ipo/function_dce.rs"]
 pub mod function_dce;

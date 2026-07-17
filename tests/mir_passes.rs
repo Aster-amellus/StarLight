@@ -12879,6 +12879,98 @@ fn materialize_repeated_loads_does_not_reuse_into_multi_pred_successor() {
     ));
 }
 
+#[test]
+fn o1_reuses_dominating_scalar_global_load_across_cfg_join() {
+    let mut program = match build_mir(
+        r#"
+        int value;
+        int condition;
+
+        int main() {
+            int cached = value;
+            if (condition) {
+                cached = cached + 1;
+            } else {
+                cached = cached + 2;
+            }
+            return cached + value;
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(error) => panic!("failed to build dominated-load fixture: {error}"),
+    };
+    if let Err(error) = run_o1_passes(&mut program) {
+        panic!("O1 failed for dominated-load fixture: {error}");
+    }
+
+    let value = program
+        .symbols
+        .iter()
+        .find_map(|(symbol, declaration)| (declaration.name == "value").then_some(symbol))
+        .unwrap_or_else(|| panic!("missing value global"));
+    let main = program
+        .functions
+        .iter()
+        .find(|function| {
+            program
+                .symbols
+                .get(function.symbol)
+                .is_some_and(|symbol| symbol.name == "main")
+        })
+        .unwrap_or_else(|| panic!("missing main function"));
+
+    assert_eq!(exact_global_access_counts(main, value), (1, 0));
+    if let Err(error) = verify_mir_program(&program) {
+        panic!("invalid MIR after dominated scalar-global load CSE: {error}");
+    }
+}
+
+#[test]
+fn o1_keeps_scalar_global_reload_after_join_clobber() {
+    let mut program = match build_mir(
+        r#"
+        int value;
+        int condition;
+
+        int main() {
+            int cached = value;
+            if (condition) {
+                value = cached + 1;
+            }
+            return cached + value;
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(error) => panic!("failed to build clobbered-load fixture: {error}"),
+    };
+    if let Err(error) = run_o1_passes(&mut program) {
+        panic!("O1 failed for clobbered-load fixture: {error}");
+    }
+
+    let value = program
+        .symbols
+        .iter()
+        .find_map(|(symbol, declaration)| (declaration.name == "value").then_some(symbol))
+        .unwrap_or_else(|| panic!("missing value global"));
+    let main = program
+        .functions
+        .iter()
+        .find(|function| {
+            program
+                .symbols
+                .get(function.symbol)
+                .is_some_and(|symbol| symbol.name == "main")
+        })
+        .unwrap_or_else(|| panic!("missing main function"));
+
+    assert_eq!(exact_global_access_counts(main, value), (2, 1));
+    if let Err(error) = verify_mir_program(&program) {
+        panic!("invalid MIR after clobbered scalar-global load: {error}");
+    }
+}
+
 fn program_with_const_branch() -> MirProgram {
     let (symbols, function_symbol) = symbol_table_with_main();
     let mut blocks = Arena::new();
