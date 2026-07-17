@@ -1,5 +1,6 @@
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::MirUnaryOp;
+use crate::mir::analysis::range::IntRangeFact;
 use crate::mir::core::expr::{
     binary_i32, const_i32, is_const_i32, operand_const_i32, rvalue_i32_const, rvalue_use,
 };
@@ -10,6 +11,7 @@ const RULES: &[ScalarRule] = &[
     ScalarRule::new("not_const", not_const),
     ScalarRule::new("eq_self", eq_self),
     ScalarRule::new("ne_self", ne_self),
+    ScalarRule::new("range_proven_comparison", range_proven_comparison),
     ScalarRule::new("logical_and_const", logical_and_const),
     ScalarRule::new("logical_or_const", logical_or_const),
     ScalarRule::new("bitand_bool_one", bitand_bool_one),
@@ -57,6 +59,31 @@ fn ne_self(_context: &ScalarRuleContext, rvalue: &Rvalue) -> Option<Rvalue> {
         return None;
     };
     (lhs == rhs).then(|| rvalue_i32_const(0))
+}
+
+fn range_proven_comparison(context: &ScalarRuleContext, rvalue: &Rvalue) -> Option<Rvalue> {
+    let Rvalue::Binary {
+        op:
+            MirBinaryOp::Eq
+            | MirBinaryOp::Ne
+            | MirBinaryOp::Lt
+            | MirBinaryOp::Le
+            | MirBinaryOp::Gt
+            | MirBinaryOp::Ge,
+        ty: ScalarType::I32,
+        ..
+    } = rvalue
+    else {
+        return None;
+    };
+
+    // PERF: RangeFacts is already required by this pass. Consuming its exact
+    // comparison result is O(1) per candidate and removes branch chains whose
+    // constants were established in a dominating predecessor (huffman-01).
+    let IntRangeFact::Range { min, max } = context.range_state?.rvalue_fact(rvalue) else {
+        return None;
+    };
+    (min == max && matches!(min, 0 | 1)).then(|| rvalue_i32_const(min))
 }
 
 fn logical_and_const(context: &ScalarRuleContext, rvalue: &Rvalue) -> Option<Rvalue> {

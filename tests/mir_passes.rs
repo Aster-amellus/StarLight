@@ -6581,6 +6581,97 @@ fn scalar_canonicalization_uses_range_for_divisibility_rules() {
 }
 
 #[test]
+fn scalar_canonicalization_folds_comparison_proven_by_predecessor_range() {
+    let mut locals = Arena::new();
+    let x = push_i32_local(&mut locals, "x");
+    let is_two = push_temp_i32_local(&mut locals, "is_two");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(x, 1)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(is_two),
+            rvalue: binary_i32(MirBinaryOp::Eq, copy_local(x), const_i32(2)),
+        }],
+        terminator: Terminator::Return(Some(copy_local(is_two))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = ScalarCanonicalization;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        test_block(&program.functions[0], 1).statements[0],
+        assign_i32(is_two, 0)
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("scalar-canonicalization", "range_proven_comparison"),
+        1
+    );
+}
+
+#[test]
+fn scalar_canonicalization_does_not_fold_comparison_after_possible_wrap() {
+    let mut locals = Arena::new();
+    let x = push_i32_local(&mut locals, "x");
+    let is_nonnegative = push_temp_i32_local(&mut locals, "is_nonnegative");
+    let wrapped = push_temp_i32_local(&mut locals, "wrapped");
+    let is_negative = push_temp_i32_local(&mut locals, "is_negative");
+    let comparison = binary_i32(MirBinaryOp::Lt, copy_local(wrapped), const_i32(0));
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(is_nonnegative),
+            rvalue: binary_i32(MirBinaryOp::Ge, copy_local(x), const_i32(0)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(is_nonnegative),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(wrapped),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(x), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(is_negative),
+                rvalue: comparison.clone(),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(is_negative))),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(const_i32(0))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = ScalarCanonicalization;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        test_block(&program.functions[0], 1).statements[1],
+        Statement::Assign {
+            place: Place::Local(is_negative),
+            rvalue: comparison,
+        }
+    );
+}
+
+#[test]
 fn scalar_canonicalization_rewrites_local_boolean_expression_rules() {
     let mut locals = Arena::new();
     let x = push_i32_local(&mut locals, "x");
