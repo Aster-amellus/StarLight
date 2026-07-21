@@ -4,10 +4,10 @@ use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses, run_one_mir_pa
 use crate::mir::passes::framework::PassInfo;
 use crate::mir::passes::{
     MirPass, cfg, copy_prop, cse_local, dead_store, dead_temp, licm, load_store, loop_address,
-    loop_branch_reduction_jam, loop_branchless_reduction, loop_global, loop_invariant_load,
-    loop_polyhedral_fusion, loop_polyhedral_interchange, loop_pure_call_cse, loop_simple_unroll,
-    loop_simplify, loop_stencil_interior_versioning, loop_tail_exit, loop_unroll_and_jam,
-    scalar_canonicalization, scalar_strength,
+    loop_branch_reduction_jam, loop_branchless_reduction, loop_carried_store_forwarding,
+    loop_global, loop_invariant_load, loop_polyhedral_fusion, loop_polyhedral_interchange,
+    loop_pure_call_cse, loop_simple_unroll, loop_simplify, loop_stencil_interior_versioning,
+    loop_tail_exit, loop_unroll_and_jam, scalar_canonicalization, scalar_strength,
 };
 
 pub const MAX_LOOP_OPT_ROUNDS: usize = 2;
@@ -88,6 +88,9 @@ fn loop_opt_children() -> Vec<Box<dyn MirPass>> {
         // scalar shape before address lowering obscures source-level locals.
         Box::new(loop_branchless_reduction::LoopBranchlessReduction),
         Box::new(loop_address::LoopStrengthReduce),
+        // PERF: loop-reduce exposes exact unit-stride pointer recurrences. Use
+        // them before scalar cleanup rewrites the distance-one memory shape.
+        Box::new(loop_carried_store_forwarding::LoopCarriedStoreForwarding),
         Box::new(scalar_strength::IndVarSimplify),
         Box::new(cfg::SimplifyCfg),
         Box::new(scalar_canonicalization::ScalarCanonicalization),

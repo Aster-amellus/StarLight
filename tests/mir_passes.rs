@@ -32,6 +32,7 @@ use starlight_compiler::mir::passes::licm::LoopInvariantCodeMotion;
 use starlight_compiler::mir::passes::load_materialize::MaterializeRepeatedLoads;
 use starlight_compiler::mir::passes::load_store::LoadStoreForward;
 use starlight_compiler::mir::passes::loop_address::LoopStrengthReduce;
+use starlight_compiler::mir::passes::loop_carried_store_forwarding::LoopCarriedStoreForwarding;
 use starlight_compiler::mir::passes::loop_global::LoopGlobalValueHoist;
 use starlight_compiler::mir::passes::loop_global_promotion::LoopScalarGlobalPromotion;
 use starlight_compiler::mir::passes::loop_overwrite::LoopOverwriteElim;
@@ -6280,6 +6281,118 @@ fn loop_scalar_strength_reduces_induction_multiply() {
             } if *dst == rec && operand_is_local(lhs, rec) && rhs == &const_i32(303)
         )
     }));
+}
+
+#[test]
+fn loop_carried_store_forwarding_carries_previous_store_value() {
+    let (mut program, ids) = loop_carried_store_forwarding_program(false, 0);
+    let mut pass = LoopCarriedStoreForwarding;
+    let mut ctx = MirPassContext::default();
+
+    if let Err(error) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{error}");
+    }
+
+    let function = &program.functions[0];
+    let carry = local_named(function, "loop.carry");
+    let preheader = test_block(function, 0);
+    let body = test_block(function, 2);
+    let seed = test_block(function, 4);
+
+    assert!(matches!(
+        preheader.terminator,
+        Terminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        } if false_target == BasicBlockId::from_raw(3)
+            && true_target == BasicBlockId::from_raw(4)
+    ));
+    assert!(
+        matches!(seed.terminator, Terminator::Goto(target) if target == BasicBlockId::from_raw(2))
+    );
+    assert!(matches!(
+        seed.statements.as_slice(),
+        [Statement::Assign {
+            place: Place::Local(local),
+            rvalue: Rvalue::Use(operand),
+        }] if *local == carry && operand_is_index_from_deref(operand, ids.pointer, -1)
+    ));
+    assert!(
+        !body
+            .statements
+            .iter()
+            .any(|statement| { statement_uses_exact_deref_offset(statement, ids.pointer, -1) })
+    );
+    assert!(body.statements.iter().any(|statement| {
+        matches!(
+            statement,
+            Statement::Assign {
+                place: Place::Local(local),
+                rvalue: Rvalue::Use(value),
+            } if *local == carry && operand_is_local(value, ids.stored_value)
+        )
+    }));
+    assert_eq!(
+        ctx.stats
+            .counter("loop-carried-store-forwarding", "rewrites"),
+        1
+    );
+    assert!(verify_mir_program(&program).is_ok());
+}
+
+#[test]
+fn loop_carried_store_forwarding_rejects_may_alias_write() {
+    let (mut program, _) = loop_carried_store_forwarding_program(true, 0);
+    let before = format!("{:#?}", program.functions[0].blocks);
+    let mut pass = LoopCarriedStoreForwarding;
+    let mut ctx = MirPassContext::default();
+
+    if let Err(error) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{error}");
+    }
+
+    assert_eq!(format!("{:#?}", program.functions[0].blocks), before);
+    assert_eq!(
+        ctx.stats
+            .counter("loop-carried-store-forwarding", "rejected_alias"),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-carried-store-forwarding", "rewrites"),
+        0
+    );
+    assert!(verify_mir_program(&program).is_ok());
+}
+
+#[test]
+fn loop_carried_store_forwarding_rejects_integer_pressure() {
+    let (mut program, _) = loop_carried_store_forwarding_program(false, 20);
+    let mut pass = LoopCarriedStoreForwarding;
+    let mut ctx = MirPassContext::default();
+
+    if let Err(error) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{error}");
+    }
+
+    assert!(
+        program.functions[0]
+            .locals
+            .iter()
+            .all(|(_, local)| local.name.as_deref() != Some("loop.carry"))
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-carried-store-forwarding", "rejected_pressure"),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-carried-store-forwarding", "rewrites"),
+        0
+    );
+    assert!(verify_mir_program(&program).is_ok());
 }
 
 fn exact_trip_unroll_candidate_program(
@@ -13699,6 +13812,153 @@ fn modular_recurrence_program(
     (program_with_main(locals, blocks), ids)
 }
 
+#[derive(Clone, Copy)]
+struct LoopCarriedForwardingIds {
+    pointer: LocalId,
+    stored_value: LocalId,
+}
+
+fn loop_carried_store_forwarding_program(
+    add_may_alias_write: bool,
+    pressure_local_count: usize,
+) -> (MirProgram, LoopCarriedForwardingIds) {
+    let mut locals = Arena::new();
+    let index = push_i32_local(&mut locals, "index");
+    let bound = push_i32_local(&mut locals, "bound");
+    let pointer = push_temp_pointer_local(&mut locals, "cursor");
+    let condition = push_temp_i32_local(&mut locals, "condition");
+    let previous = push_temp_i32_local(&mut locals, "previous");
+    let stored_value = push_temp_i32_local(&mut locals, "stored_value");
+    let next_index = push_temp_i32_local(&mut locals, "next_index");
+    let pressure_accumulator = push_temp_i32_local(&mut locals, "pressure_accumulator");
+    let pressure_locals = (0..pressure_local_count)
+        .map(|number| push_temp_i32_local(&mut locals, &format!("pressure{number}")))
+        .collect::<Vec<_>>();
+    let global = SymbolId::from_raw(1);
+    let predecessor = Place::Index {
+        base: Box::new(Place::Deref(pointer)),
+        index: const_i32(-1),
+        stride: 1,
+        element: ScalarType::I32,
+    };
+    let mut blocks = Arena::new();
+
+    let mut preheader = vec![
+        assign_i32(index, 0),
+        assign_i32(bound, 4),
+        Statement::Assign {
+            place: Place::Local(pointer),
+            rvalue: Rvalue::AddressOf(Place::Index {
+                base: Box::new(Place::Global(global)),
+                index: const_i32(1),
+                stride: 1,
+                element: ScalarType::I32,
+            }),
+        },
+    ];
+    preheader.extend(
+        pressure_locals
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(value, local)| assign_i32(local, value as i32)),
+    );
+    blocks.push(BasicBlock {
+        statements: preheader,
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(condition),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(index), copy_local(bound)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(condition),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    let mut body = vec![
+        Statement::Assign {
+            place: Place::Local(previous),
+            rvalue: Rvalue::Use(copy_place(predecessor)),
+        },
+        Statement::Assign {
+            place: Place::Local(stored_value),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_local(previous), const_i32(1)),
+        },
+        Statement::Assign {
+            place: Place::Deref(pointer),
+            rvalue: Rvalue::Use(copy_local(stored_value)),
+        },
+    ];
+    if add_may_alias_write {
+        body.push(Statement::Assign {
+            place: Place::Index {
+                base: Box::new(Place::Deref(pointer)),
+                index: const_i32(2),
+                stride: 1,
+                element: ScalarType::I32,
+            },
+            rvalue: Rvalue::Use(const_i32(0)),
+        });
+    }
+    body.extend([
+        Statement::Assign {
+            place: Place::Local(next_index),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_local(index), const_i32(1)),
+        },
+        Statement::Assign {
+            place: Place::Local(index),
+            rvalue: Rvalue::Use(copy_local(next_index)),
+        },
+        Statement::Assign {
+            place: Place::Local(pointer),
+            rvalue: Rvalue::AddressOf(Place::Index {
+                base: Box::new(Place::Deref(pointer)),
+                index: const_i32(1),
+                stride: 1,
+                element: ScalarType::I32,
+            }),
+        },
+    ]);
+    blocks.push(BasicBlock {
+        statements: body,
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    let mut exit = vec![Statement::Assign {
+        place: Place::Local(pressure_accumulator),
+        rvalue: Rvalue::Use(copy_local(index)),
+    }];
+    exit.extend(
+        pressure_locals
+            .iter()
+            .copied()
+            .map(|local| Statement::Assign {
+                place: Place::Local(pressure_accumulator),
+                rvalue: binary_i32(
+                    MirBinaryOp::Add,
+                    copy_local(pressure_accumulator),
+                    copy_local(local),
+                ),
+            }),
+    );
+    blocks.push(BasicBlock {
+        statements: exit,
+        terminator: Terminator::Return(Some(copy_local(pressure_accumulator))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    program.globals = vec![i32_array_global(global, 16)];
+    (
+        program,
+        LoopCarriedForwardingIds {
+            pointer,
+            stored_value,
+        },
+    )
+}
+
 fn program_with_main(locals: Arena<LocalDecl>, blocks: Arena<BasicBlock>) -> MirProgram {
     let (symbols, function_symbol) = symbol_table_with_main();
     program_with_symbol_table(symbols, function_symbol, locals, blocks)
@@ -14324,6 +14584,31 @@ fn statement_uses_deref(statement: &Statement, local: LocalId) -> bool {
             operand_uses_deref(address, local) || operand_uses_deref(value, local)
         }
         Statement::ZeroInit { place, .. } => place_uses_deref(place, local),
+    }
+}
+
+fn statement_uses_exact_deref_offset(statement: &Statement, pointer: LocalId, offset: i32) -> bool {
+    match statement {
+        Statement::Assign { rvalue, .. } => match rvalue {
+            Rvalue::Use(operand)
+            | Rvalue::Unary { arg: operand, .. }
+            | Rvalue::Cast { arg: operand, .. } => {
+                operand_is_index_from_deref(operand, pointer, offset)
+            }
+            Rvalue::Binary { lhs, rhs, .. } => {
+                operand_is_index_from_deref(lhs, pointer, offset)
+                    || operand_is_index_from_deref(rhs, pointer, offset)
+            }
+            Rvalue::Load(place) => {
+                operand_is_index_from_deref(&copy_place(place.clone()), pointer, offset)
+            }
+            Rvalue::AddressOf(_) => false,
+        },
+        Statement::Store { address, value, .. } => {
+            operand_is_index_from_deref(address, pointer, offset)
+                || operand_is_index_from_deref(value, pointer, offset)
+        }
+        Statement::ZeroInit { .. } => false,
     }
 }
 

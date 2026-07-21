@@ -528,11 +528,21 @@ fn loop_group_records_round_and_child_stats() {
         .iter()
         .position(|name| *name == "loop-reduce")
         .expect("missing address lowering child pass");
+    let carried_forwarding = child_names
+        .iter()
+        .position(|name| *name == "loop-carried-store-forwarding")
+        .expect("missing distance-one store forwarding child pass");
+    let indvars = child_names
+        .iter()
+        .position(|name| *name == "indvars")
+        .expect("missing induction simplification child pass");
     assert!(stencil < polyhedral);
     assert!(stencil < fusion);
     assert!(fusion < polyhedral);
     assert!(polyhedral < branch_jam);
     assert!(polyhedral < loop_reduce);
+    assert!(loop_reduce < carried_forwarding);
+    assert!(carried_forwarding < indvars);
     assert!(
         ctx.stats
             .counter("loop-optimizer", "child.loop-simplify.changed")

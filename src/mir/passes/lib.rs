@@ -39,6 +39,8 @@ pub mod loop_bitwise_digit_reduction;
 pub mod loop_branch_reduction_jam;
 #[path = "loop/branchless_reduction.rs"]
 pub mod loop_branchless_reduction;
+#[path = "loop/carried_store_forwarding.rs"]
+pub mod loop_carried_store_forwarding;
 #[path = "loop/first_guard_peeling.rs"]
 pub mod loop_first_guard;
 pub mod loop_global;
