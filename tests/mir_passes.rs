@@ -8099,6 +8099,68 @@ fn pure_call_cse_reuses_repeated_call_across_unique_successor() {
 }
 
 #[test]
+fn pure_call_cse_reuses_old_value_snapshot_after_source_redefinition() {
+    let mut program = match build_mir(
+        r#"
+        int helper(int x) {
+            return x * x + 1;
+        }
+
+        int main() {
+            int value = getint();
+            int first = helper(value);
+            int snapshot = value;
+            value = value + 1;
+            int second = helper(snapshot);
+            return first + second + value;
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+
+    let mut pass = PureCallCse;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(call_count(&program, "main", "helper"), 1);
+}
+
+#[test]
+fn pure_call_cse_does_not_propagate_value_numbers_through_join() {
+    let mut program = match build_mir(
+        r#"
+        int helper(int x) {
+            return x * x + 1;
+        }
+
+        int main() {
+            int value = getint();
+            int flag = getint();
+            int first = 0;
+            if (flag) {
+                first = helper(value);
+            }
+            int second = helper(value);
+            return first + second;
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+
+    let mut pass = PureCallCse;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(call_count(&program, "main", "helper"), 2);
+}
+
+#[test]
 fn loop_pure_call_cse_keeps_first_call_outside_the_steady_loop() {
     let mut program = pure_call_loop_program();
     let mut loop_simplify = LoopSimplify;

@@ -18,14 +18,66 @@ pub struct PureCallCse;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct CallKey {
     callee: u32,
-    args: Vec<Operand>,
+    args: Vec<CallArgKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum CallArgKey {
+    /// The value reaching an exact scalar-local argument on this forward path.
+    Scalar(ScalarValue),
+    /// Constants and memory-valued operands retain their structural identity.
+    Structural(Operand),
 }
 
 #[derive(Debug, Clone)]
 struct CachedCall {
     result: LocalId,
-    uses: Vec<LocalId>,
+    location_uses: Vec<LocalId>,
     reads_memory: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ScalarValue(u64);
+
+#[derive(Debug, Clone, Default)]
+struct ReachingScalarValues {
+    values: BTreeMap<LocalId, ScalarValue>,
+    next_value: u64,
+}
+
+impl ReachingScalarValues {
+    fn value_for(&mut self, local: LocalId) -> Result<ScalarValue, CompileError> {
+        if let Some(value) = self.values.get(&local) {
+            return Ok(*value);
+        }
+        let value = self.fresh_value()?;
+        self.values.insert(local, value);
+        Ok(value)
+    }
+
+    fn assign_fresh(&mut self, local: LocalId) -> Result<(), CompileError> {
+        let value = self.fresh_value()?;
+        self.values.insert(local, value);
+        Ok(())
+    }
+
+    fn assign_value(&mut self, local: LocalId, value: ScalarValue) {
+        self.values.insert(local, value);
+    }
+
+    fn fresh_value(&mut self) -> Result<ScalarValue, CompileError> {
+        let value = ScalarValue(self.next_value);
+        self.next_value = self.next_value.checked_add(1).ok_or_else(|| {
+            CompileError::new("internal error: pure-call CSE scalar value space exhausted")
+        })?;
+        Ok(value)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct PathState {
+    calls: BTreeMap<CallKey, CachedCall>,
+    scalar_values: ReachingScalarValues,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -89,20 +141,20 @@ fn eliminate_function(
 
     for block_id in block_ids {
         let index = block_index(function, block_id)?;
-        let mut calls = incoming[index].take().unwrap_or_default();
+        let mut state = incoming[index].take().unwrap_or_default();
         let mut insertions = Vec::<(BasicBlockId, Statement)>::new();
 
         let targets = {
             let Some(block) = function.blocks.get_mut(block_id) else {
                 return Err(CompileError::new("internal error: missing MIR block"));
             };
-            process_statements(block, &mut calls);
+            process_statements(block, &mut state)?;
             eliminated.add(process_terminator(
                 block_id,
                 block,
                 &pred_count,
                 pure,
-                &mut calls,
+                &mut state,
                 &mut insertions,
             )?);
             block_successors(block)
@@ -120,7 +172,7 @@ fn eliminate_function(
         for target in targets {
             let target_index = block_index(function, target)?;
             if pred_count[target_index] == 1 && target.raw() > block_id.raw() {
-                incoming[target_index] = Some(calls.clone());
+                incoming[target_index] = Some(state.clone());
             }
         }
     }
@@ -128,20 +180,30 @@ fn eliminate_function(
     Ok(eliminated)
 }
 
-fn process_statements(block: &BasicBlock, calls: &mut BTreeMap<CallKey, CachedCall>) {
+fn process_statements(block: &BasicBlock, state: &mut PathState) -> Result<(), CompileError> {
     for statement in &block.statements {
         match statement {
             Statement::Assign {
                 place: Place::Local(local),
-                ..
+                rvalue,
             } => {
-                kill_local(*local, calls);
+                // Snapshot the source value before killing the destination. A
+                // copy keeps the old definition alive even if its source local
+                // is redefined later on this unique-predecessor path.
+                let copied_value = copied_scalar_value(rvalue, &mut state.scalar_values)?;
+                kill_local(*local, &mut state.calls);
+                if let Some(value) = copied_value {
+                    state.scalar_values.assign_value(*local, value);
+                } else {
+                    state.scalar_values.assign_fresh(*local)?;
+                }
             }
             Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => {
-                kill_memory(calls);
+                kill_memory(&mut state.calls);
             }
         }
     }
+    Ok(())
 }
 
 fn process_terminator(
@@ -149,7 +211,7 @@ fn process_terminator(
     block: &mut BasicBlock,
     pred_count: &[usize],
     pure: &BTreeSet<u32>,
-    calls: &mut BTreeMap<CallKey, CachedCall>,
+    state: &mut PathState,
     insertions: &mut Vec<(BasicBlockId, Statement)>,
 ) -> Result<EliminationStats, CompileError> {
     let Terminator::Call {
@@ -163,32 +225,38 @@ fn process_terminator(
     };
 
     if let Some(destination) = destination {
-        kill_written_place(destination, calls);
+        kill_written_place(destination, &mut state.calls);
     }
 
     let Some(dst) = destination.as_ref().and_then(local_place) else {
         if !pure.contains(&callee.raw()) {
-            kill_memory(calls);
+            kill_memory(&mut state.calls);
         }
         return Ok(EliminationStats::default());
     };
     if !pure.contains(&callee.raw()) {
-        kill_memory(calls);
+        state.scalar_values.assign_fresh(dst)?;
+        kill_memory(&mut state.calls);
         return Ok(EliminationStats::default());
     }
-    let Some(key) = call_key(*callee, args) else {
+    let Some(key) = call_key(*callee, args, &mut state.scalar_values)? else {
+        state.scalar_values.assign_fresh(dst)?;
         return Ok(EliminationStats::default());
     };
     let reads_memory = args.iter().any(operand_reads_memory);
 
-    // PERF: A scalar loaded from a stable place is already the value passed to
-    // the pure callee. Reusing the first result avoids cloning an expensive
-    // inlined helper (03_sort's digit extraction), while the local-use and
-    // memory invalidation rules below prove that every argument is unchanged.
-    if let Some(cached) = calls.get(&key) {
+    // PERF: Key exact scalar arguments by the reaching definition, not their
+    // temporary LocalId. This recognizes old-value snapshots such as `t = v;
+    // v = next; helper(t)` and removes the duplicate digit-extraction loop in
+    // 03_sort2 before inlining. Forward unique-predecessor propagation avoids
+    // requiring phi/value merging; memory operands retain the stricter
+    // structural-key plus clobber invalidation below.
+    if let Some(cached) = state.calls.get(&key).cloned() {
         let target_index = target.raw() as usize;
         if target.raw() > block_id.raw() && pred_count.get(target_index) == Some(&1) {
             let memory_arg_calls = usize::from(cached.reads_memory);
+            let cached_value = state.scalar_values.value_for(cached.result)?;
+            state.scalar_values.assign_value(dst, cached_value);
             insertions.push((
                 *target,
                 Statement::Assign {
@@ -203,11 +271,12 @@ fn process_terminator(
             });
         }
     } else {
-        calls.insert(
+        state.scalar_values.assign_fresh(dst)?;
+        state.calls.insert(
             key,
             CachedCall {
                 result: dst,
-                uses: call_arg_uses(args),
+                location_uses: call_arg_location_uses(args),
                 reads_memory,
             },
         );
@@ -304,11 +373,30 @@ fn local_is_scalar(function: &MirFunction, local: LocalId) -> bool {
         .is_some_and(|decl| decl.object.is_none())
 }
 
-fn call_key(callee: SymbolId, args: &[Operand]) -> Option<CallKey> {
-    args.iter().all(operand_is_keyable).then(|| CallKey {
+fn call_key(
+    callee: SymbolId,
+    args: &[Operand],
+    scalar_values: &mut ReachingScalarValues,
+) -> Result<Option<CallKey>, CompileError> {
+    let mut keyed_args = Vec::with_capacity(args.len());
+    for arg in args {
+        let key = match arg {
+            Operand::Copy(place) => match place.as_ref() {
+                Place::Local(local) => CallArgKey::Scalar(scalar_values.value_for(*local)?),
+                _ if place_is_keyable(place) => CallArgKey::Structural(arg.clone()),
+                _ => return Ok(None),
+            },
+            Operand::Const(_) => CallArgKey::Structural(arg.clone()),
+            // Move has consumption semantics. Pure-call CSE deliberately does
+            // not attempt to model it as a reusable reaching value.
+            Operand::Move(_) => return Ok(None),
+        };
+        keyed_args.push(key);
+    }
+    Ok(Some(CallKey {
         callee: callee.raw(),
-        args: args.to_vec(),
-    })
+        args: keyed_args,
+    }))
 }
 
 fn operand_is_keyable(operand: &Operand) -> bool {
@@ -326,12 +414,28 @@ fn place_is_keyable(place: &Place) -> bool {
     }
 }
 
-fn call_arg_uses(args: &[Operand]) -> Vec<LocalId> {
+fn call_arg_location_uses(args: &[Operand]) -> Vec<LocalId> {
     let mut uses = Vec::new();
     for arg in args {
+        if matches!(arg, Operand::Copy(place) if matches!(place.as_ref(), Place::Local(_))) {
+            continue;
+        }
         visit_operand_locals(arg, &mut |local| push_unique(&mut uses, local));
     }
     uses
+}
+
+fn copied_scalar_value(
+    rvalue: &Rvalue,
+    scalar_values: &mut ReachingScalarValues,
+) -> Result<Option<ScalarValue>, CompileError> {
+    let Rvalue::Use(Operand::Copy(place)) = rvalue else {
+        return Ok(None);
+    };
+    let Place::Local(source) = place.as_ref() else {
+        return Ok(None);
+    };
+    scalar_values.value_for(*source).map(Some)
 }
 
 fn operand_reads_memory(operand: &Operand) -> bool {
@@ -350,7 +454,7 @@ fn kill_written_place(place: &Place, calls: &mut BTreeMap<CallKey, CachedCall>) 
 }
 
 fn kill_local(local: LocalId, calls: &mut BTreeMap<CallKey, CachedCall>) {
-    calls.retain(|_, cached| cached.result != local && !cached.uses.contains(&local));
+    calls.retain(|_, cached| cached.result != local && !cached.location_uses.contains(&local));
 }
 
 fn kill_memory(calls: &mut BTreeMap<CallKey, CachedCall>) {
