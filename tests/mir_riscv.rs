@@ -1184,6 +1184,9 @@ struct MachineCursorLoopFixture {
     exit: MachineBlockId,
     iv: MachineVRegId,
     cursor0: MachineVRegId,
+    cursor1: MachineVRegId,
+    cursor0_next: MachineVRegId,
+    cursor1_next: MachineVRegId,
 }
 
 fn machine_cursor_loop_fixture() -> MachineCursorLoopFixture {
@@ -1315,7 +1318,66 @@ fn machine_cursor_loop_fixture() -> MachineCursorLoopFixture {
         exit,
         iv,
         cursor0,
+        cursor1,
+        cursor0_next,
+        cursor1_next,
     }
+}
+
+fn make_second_machine_cursor_dynamic(fixture: &mut MachineCursorLoopFixture) -> MachineVRegId {
+    let stride = fixture.function.add_vreg(
+        RegClass::Int,
+        Some(MirType::I32),
+        Some("dynamic.stride".to_string()),
+    );
+    let preheader = fixture.function.blocks.get_mut(fixture.preheader).unwrap();
+    let guard_index = preheader
+        .insts
+        .iter()
+        .position(MachineInst::is_branch)
+        .unwrap();
+    preheader.insts.insert(
+        guard_index,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+            vec![
+                MachineOperand::reg(MachineReg::virt(stride)),
+                MachineOperand::imm(4),
+            ],
+        ),
+    );
+
+    let loop_data = fixture.function.blocks.get_mut(fixture.loop_block).unwrap();
+    let update = loop_data
+        .insts
+        .iter_mut()
+        .find(|inst| {
+            inst.operands.first()
+                == Some(&MachineOperand::reg(MachineReg::virt(fixture.cursor1_next)))
+        })
+        .unwrap();
+    *update = MachineInst::new(
+        MachineOpcode::Rv(RvOpcode::Add),
+        vec![
+            MachineOperand::reg(MachineReg::virt(fixture.cursor1_next)),
+            MachineOperand::reg(MachineReg::virt(fixture.cursor1)),
+            MachineOperand::reg(MachineReg::virt(stride)),
+        ],
+    );
+    stride
+}
+
+fn set_first_machine_cursor_step(fixture: &mut MachineCursorLoopFixture, step: i64) {
+    let loop_data = fixture.function.blocks.get_mut(fixture.loop_block).unwrap();
+    let update = loop_data
+        .insts
+        .iter_mut()
+        .find(|inst| {
+            inst.operands.first()
+                == Some(&MachineOperand::reg(MachineReg::virt(fixture.cursor0_next)))
+        })
+        .unwrap();
+    *update.operands.last_mut().unwrap() = MachineOperand::imm(step);
 }
 
 #[test]
@@ -1405,6 +1467,233 @@ fn machine_loop_cursor_replaces_dead_control_iv_with_end_pointer() {
         .and_then(|slot| fixture.function.frame_objects.get(*slot))
         .expect("forced byte-offset spill must allocate a frame slot");
     assert_eq!(spill_slot.bytes, 8);
+}
+
+#[test]
+fn machine_loop_cursor_uses_single_constant_cursor_beside_dynamic_cowalker() {
+    let mut fixture = machine_cursor_loop_fixture();
+    let dynamic_stride = make_second_machine_cursor_dynamic(&mut fixture);
+
+    let stats = eliminate_machine_loop_control_iv(&mut fixture.function);
+
+    assert_eq!(stats.control_ivs_eliminated, 1);
+    let loop_insts = &fixture
+        .function
+        .blocks
+        .get(fixture.loop_block)
+        .unwrap()
+        .insts;
+    assert!(
+        loop_insts
+            .iter()
+            .all(|inst| inst.opcode != MachineOpcode::Rv(RvOpcode::Addiw))
+    );
+    let backedge = &loop_insts[loop_insts.len() - 2];
+    assert_eq!(backedge.opcode, MachineOpcode::Rv(RvOpcode::Bne));
+    assert_eq!(
+        backedge.operands.first(),
+        Some(&MachineOperand::reg(MachineReg::virt(fixture.cursor0)))
+    );
+    assert!(loop_insts.iter().any(|inst| {
+        inst.opcode == MachineOpcode::Rv(RvOpcode::Add)
+            && inst.operands.last() == Some(&MachineOperand::reg(MachineReg::virt(dynamic_stride)))
+    }));
+}
+
+#[test]
+fn machine_loop_cursor_prefers_existing_pair_over_lower_id_singleton() {
+    let mut fixture = machine_cursor_loop_fixture();
+    set_first_machine_cursor_step(&mut fixture, 8);
+    assert!(
+        fixture.cursor0.raw() < fixture.cursor1.raw(),
+        "the fixture must place the singleton before the established pair"
+    );
+    let pointer = MirType::Pointer {
+        pointee: ScalarType::I32,
+    };
+    let start2 =
+        fixture
+            .function
+            .add_vreg(RegClass::Int, Some(pointer), Some("start2".to_string()));
+    let cursor2 =
+        fixture
+            .function
+            .add_vreg(RegClass::Int, Some(pointer), Some("cursor2".to_string()));
+    let cursor2_next = fixture.function.add_vreg(
+        RegClass::Int,
+        Some(pointer),
+        Some("cursor2.next".to_string()),
+    );
+    let value2 = fixture.function.add_vreg(
+        RegClass::Int,
+        Some(MirType::I32),
+        Some("value2".to_string()),
+    );
+
+    let preheader = fixture.function.blocks.get_mut(fixture.preheader).unwrap();
+    let guard_index = preheader
+        .insts
+        .iter()
+        .position(MachineInst::is_branch)
+        .unwrap();
+    preheader
+        .insts
+        .insert(guard_index, machine_copy(cursor2, start2));
+
+    let loop_data = fixture.function.blocks.get_mut(fixture.loop_block).unwrap();
+    loop_data.insts.insert(0, load_word(value2, cursor2));
+    let iv_latch_index = loop_data
+        .insts
+        .iter()
+        .position(|inst| {
+            inst.opcode == MachineOpcode::Pseudo(PseudoOpcode::Copy)
+                && inst.operands.first() == Some(&MachineOperand::reg(MachineReg::virt(fixture.iv)))
+        })
+        .unwrap();
+    loop_data.insts.insert(
+        iv_latch_index,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addi),
+            vec![
+                MachineOperand::reg(MachineReg::virt(cursor2_next)),
+                MachineOperand::reg(MachineReg::virt(cursor2)),
+                MachineOperand::imm(4),
+            ],
+        ),
+    );
+    let backedge_index = loop_data
+        .insts
+        .iter()
+        .position(|inst| inst.opcode == MachineOpcode::Rv(RvOpcode::Blt))
+        .unwrap();
+    loop_data
+        .insts
+        .insert(backedge_index, machine_copy(cursor2, cursor2_next));
+
+    let stats = eliminate_machine_loop_control_iv(&mut fixture.function);
+
+    assert_eq!(stats.control_ivs_eliminated, 1);
+    let loop_insts = &fixture
+        .function
+        .blocks
+        .get(fixture.loop_block)
+        .unwrap()
+        .insts;
+    let backedge = &loop_insts[loop_insts.len() - 2];
+    assert_eq!(backedge.opcode, MachineOpcode::Rv(RvOpcode::Bne));
+    assert_eq!(
+        backedge.operands.first(),
+        Some(&MachineOperand::reg(MachineReg::virt(fixture.cursor1))),
+        "the established same-step pair must outrank the lower-id singleton"
+    );
+}
+
+#[test]
+fn machine_loop_cursor_rejects_non_positive_and_non_power_of_two_steps() {
+    for step in [-4, 0, 3] {
+        let mut fixture = machine_cursor_loop_fixture();
+        make_second_machine_cursor_dynamic(&mut fixture);
+        set_first_machine_cursor_step(&mut fixture, step);
+        let before =
+            starlight_compiler::codegen::riscv::machine::dump_machine_function(&fixture.function);
+
+        let stats = eliminate_machine_loop_control_iv(&mut fixture.function);
+
+        assert_eq!(stats.control_ivs_eliminated, 0, "step {step}");
+        assert_eq!(stats.rejected_cursor, 1, "step {step}");
+        assert_eq!(
+            starlight_compiler::codegen::riscv::machine::dump_machine_function(&fixture.function),
+            before,
+            "step {step}"
+        );
+    }
+}
+
+#[test]
+fn machine_loop_cursor_rejects_non_pointer_next_value() {
+    let mut fixture = machine_cursor_loop_fixture();
+    make_second_machine_cursor_dynamic(&mut fixture);
+    fixture
+        .function
+        .vregs
+        .get_mut(fixture.cursor0_next)
+        .unwrap()
+        .ty = Some(MirType::I32);
+    let before =
+        starlight_compiler::codegen::riscv::machine::dump_machine_function(&fixture.function);
+
+    let stats = eliminate_machine_loop_control_iv(&mut fixture.function);
+
+    assert_eq!(stats.control_ivs_eliminated, 0);
+    assert_eq!(stats.rejected_cursor, 1);
+    assert_eq!(
+        starlight_compiler::codegen::riscv::machine::dump_machine_function(&fixture.function),
+        before
+    );
+}
+
+#[test]
+fn machine_loop_cursor_preserves_selected_cursor_live_out() {
+    let mut fixture = machine_cursor_loop_fixture();
+    make_second_machine_cursor_dynamic(&mut fixture);
+    let live_out = fixture.function.add_vreg(
+        RegClass::Int,
+        Some(MirType::I32),
+        Some("cursor.live_out".to_string()),
+    );
+    fixture
+        .function
+        .blocks
+        .get_mut(fixture.exit)
+        .unwrap()
+        .insts
+        .insert(0, load_word(live_out, fixture.cursor0));
+
+    let stats = eliminate_machine_loop_control_iv(&mut fixture.function);
+
+    assert_eq!(stats.control_ivs_eliminated, 1);
+    assert_eq!(
+        fixture.function.blocks.get(fixture.exit).unwrap().insts[0],
+        load_word(live_out, fixture.cursor0)
+    );
+}
+
+#[test]
+fn machine_loop_cursor_rejects_control_iv_with_exit_use() {
+    let mut fixture = machine_cursor_loop_fixture();
+    let sink = fixture.function.add_vreg(
+        RegClass::Int,
+        Some(MirType::I32),
+        Some("iv.exit".to_string()),
+    );
+    fixture
+        .function
+        .blocks
+        .get_mut(fixture.exit)
+        .unwrap()
+        .insts
+        .insert(
+            0,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Addw),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(sink)),
+                    MachineOperand::reg(MachineReg::virt(fixture.iv)),
+                    MachineOperand::reg(MachineReg::phys(ZERO)),
+                ],
+            ),
+        );
+    let before =
+        starlight_compiler::codegen::riscv::machine::dump_machine_function(&fixture.function);
+
+    let stats = eliminate_machine_loop_control_iv(&mut fixture.function);
+
+    assert_eq!(stats.control_ivs_eliminated, 0);
+    assert_eq!(stats.rejected_control, 1);
+    assert_eq!(
+        starlight_compiler::codegen::riscv::machine::dump_machine_function(&fixture.function),
+        before
+    );
 }
 
 #[test]

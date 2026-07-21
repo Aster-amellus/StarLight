@@ -84,8 +84,10 @@ struct RegisterPressure {
 /// `rotate_machine_loop_branches`: one guarded, single-block self-loop with a
 /// unique non-self predecessor. The scalar IV must start at zero, advance by
 /// one with `addiw`, and have no uses except the guard, update, and signed
-/// backedge compare. At least two pointer cursors must advance by the same
-/// positive power-of-two byte stride on every iteration.
+/// backedge compare. Synchronized pointer cursors with the same byte stride are
+/// preferred to preserve the established witness choice; when no such group
+/// exists, one strictly proven pointer cursor is sufficient. Every selected
+/// cursor advances by a positive power-of-two I12 byte stride on each iteration.
 pub fn eliminate_machine_loop_control_iv(function: &mut MachineFunction) -> MachineLoopCursorStats {
     let mut stats = MachineLoopCursorStats::default();
     if function.blocks.iter().any(|(_, block)| {
@@ -240,8 +242,8 @@ fn find_candidate(
     )?;
 
     let mut cursors_by_step = BTreeMap::<i64, Vec<CursorRecurrence>>::new();
-    for (cursor, declaration) in function.vregs.iter() {
-        if !matches!(declaration.ty, Some(MirType::Pointer { .. })) {
+    for (cursor, _) in function.vregs.iter() {
+        if pointer_int_type(function, cursor).is_none() {
             continue;
         }
         let Some(recurrence) = find_cursor_recurrence(
@@ -260,18 +262,19 @@ fn find_candidate(
             .or_default()
             .push(recurrence);
     }
-    let cursor = cursors_by_step
-        .into_iter()
-        .filter(|(_, cursors)| cursors.len() >= 2)
-        .flat_map(|(_, cursors)| cursors)
-        .min_by_key(|cursor| cursor.cursor.raw())
-        .ok_or(Reject::Cursor)?;
+    let cursor = select_cursor_recurrence(&cursors_by_step).ok_or(Reject::Cursor)?;
 
-    // An i32 positive trip count is at most 2^31-1. Restricting the cursor
-    // stride to a positive I12 power of two bounds the full displacement below
-    // 2^42, so no two distinct iterations can compare equal modulo 2^64. The
-    // computed end is therefore exactly the one-past value reached by the
-    // original repeated RV64 `addi` sequence.
+    // The machine lowering contract keeps MirType::I32 values canonically
+    // sign-extended in RV64 registers. The signed zero-trip guard therefore
+    // admits only bounds in 1..=i32::MAX; zero and negative bounds still leave
+    // before either the old or rewritten backedge executes.
+    //
+    // With the largest accepted I12 power-of-two step (1024), N * step is less
+    // than 2^41, hence also less than the 2^64 pointer modulus. For every
+    // earlier iteration k < N, (N - k) * step is non-zero and below 2^64, so
+    // modular pointer arithmetic cannot make cursor(k) equal end prematurely.
+    // The equality backedge is consequently equivalent to the original signed
+    // scalar-IV test for every entered iteration.
     let max_displacement = (i32::MAX as u64)
         .checked_mul(cursor.step as u64)
         .ok_or(Reject::AddressSafety)?;
@@ -291,6 +294,34 @@ fn find_candidate(
         cursor,
         bound,
     })
+}
+
+fn select_cursor_recurrence(
+    cursors_by_step: &BTreeMap<i64, Vec<CursorRecurrence>>,
+) -> Option<CursorRecurrence> {
+    // Preserve the original pass's observable witness choice: any qualifying
+    // synchronized group wins over every singleton, even when a singleton has
+    // a lower vreg id. This keeps existing optimized assembly stable.
+    let grouped = cursors_by_step
+        .values()
+        .filter(|cursors| cursors.len() >= 2)
+        .flatten()
+        .min_by_key(|cursor| cursor.cursor.raw())
+        .copied();
+    if grouped.is_some() {
+        return grouped;
+    }
+
+    // PERF: Transpose-like inner loops often have one constant +4 data cursor
+    // and one dynamically-strided co-walker. Accepting the independently
+    // proven cursor removes one scalar `addiw` from every inner iteration;
+    // setup remains at most two loop-invariant instructions per guarded entry
+    // (only the final address add is needed when the byte step is one).
+    cursors_by_step
+        .values()
+        .flatten()
+        .min_by_key(|cursor| cursor.cursor.raw())
+        .copied()
 }
 
 fn find_control_iv(
@@ -374,6 +405,7 @@ fn find_cursor_recurrence(
     bottom_branch_index: usize,
     cursor: MachineVRegId,
 ) -> Option<CursorRecurrence> {
+    let cursor_ty = pointer_int_type(function, cursor)?;
     let summary = summaries.get(&cursor.raw())?;
     let loop_defs = summary
         .defs
@@ -387,6 +419,12 @@ fn find_cursor_recurrence(
     let next = parse_copy_destination_source(inst_at(function, *latch)?)
         .filter(|(destination, _)| *destination == cursor)
         .map(|(_, source)| source)?;
+    // The end address and loop-carried next value may spill after this pass.
+    // Requiring the same pointer type and integer register class prevents a
+    // future four-byte i32 spill/reload from truncating the RV64 cursor.
+    if pointer_int_type(function, next) != Some(cursor_ty) {
+        return None;
+    }
     let next_summary = summaries.get(&next.raw())?;
     let [update] = next_summary.defs.as_slice() else {
         return None;
@@ -892,6 +930,12 @@ fn vreg_type(function: &MachineFunction, vreg: MachineVRegId) -> Option<MirType>
         .vregs
         .get(vreg)
         .and_then(|declaration| declaration.ty)
+}
+
+fn pointer_int_type(function: &MachineFunction, vreg: MachineVRegId) -> Option<MirType> {
+    let declaration = function.vregs.get(vreg)?;
+    let ty = declaration.ty?;
+    (declaration.class == RegClass::Int && matches!(ty, MirType::Pointer { .. })).then_some(ty)
 }
 
 fn peak_register_pressure(
