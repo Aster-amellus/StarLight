@@ -4258,6 +4258,33 @@ fn fuses_signed_rem_pow2_zero_branch_to_mask_test() {
 }
 
 #[test]
+fn h1_exact_even_edge_emits_one_shift_without_word_spills() {
+    let asm = optimized_lir_asm(include_str!("../Test_Cases/performance/h-1-01.sy"));
+    let lines = asm.lines().map(str::trim).collect::<Vec<_>>();
+    let exact_div_shifts = lines
+        .iter()
+        .filter(|line| line.starts_with("sraiw ") && line.ends_with(", 1"))
+        .count();
+
+    // The even edge proves n % 2 == 0. Its signed n/2 therefore needs only
+    // the final arithmetic shift, not sign extraction, bias, add, and shift.
+    assert_eq!(exact_div_shifts, 1, "{asm}");
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.starts_with("sraiw ") && line.ends_with(", 31")),
+        "legacy signed-division bias sequence remains:\n{asm}"
+    );
+    assert!(
+        !lines.iter().any(|line| {
+            (line.starts_with("lw ") || line.starts_with("sw "))
+                && (line.contains("(sp)") || line.contains("(s0)"))
+        }),
+        "the shorter recurrence must not introduce an i32 frame spill:\n{asm}"
+    );
+}
+
+#[test]
 fn fuses_mul_rem_two_zero_branch_to_parity_test() {
     let asm = optimized_lir_asm(
         r#"

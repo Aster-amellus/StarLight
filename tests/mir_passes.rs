@@ -7049,6 +7049,472 @@ fn scalar_canonicalization_uses_range_for_divisibility_rules() {
 }
 
 #[test]
+fn scalar_canonicalization_uses_exact_divisibility_on_inverted_wrapper_edge() {
+    let mut locals = Arena::new();
+    let x = push_i32_local(&mut locals, "x");
+    let remainder = push_temp_i32_local(&mut locals, "remainder");
+    let not_divisible = push_temp_i32_local(&mut locals, "not_divisible");
+    let inverted = push_temp_i32_local(&mut locals, "inverted");
+    let quotient = push_temp_i32_local(&mut locals, "quotient");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(remainder),
+                rvalue: binary_i32(MirBinaryOp::Rem, copy_local(x), const_i32(8)),
+            },
+            Statement::Assign {
+                place: Place::Local(not_divisible),
+                rvalue: binary_i32(MirBinaryOp::Ne, copy_local(remainder), const_i32(0)),
+            },
+            Statement::Assign {
+                place: Place::Local(inverted),
+                rvalue: binary_i32(MirBinaryOp::Eq, copy_local(not_divisible), const_i32(0)),
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(inverted),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(quotient),
+            rvalue: binary_i32(MirBinaryOp::Div, copy_local(x), const_i32(4)),
+        }],
+        terminator: Terminator::Return(Some(copy_local(quotient))),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(const_i32(0))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = ScalarCanonicalization;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        ctx.stats
+            .counter("scalar-canonicalization", "exact_div_pow2_to_shr"),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("scalar-canonicalization", "nonnegative_div_pow2_to_shr"),
+        0,
+        "the new exact-path rule must keep its own diagnostic counter"
+    );
+    assert_eq!(
+        test_block(&program.functions[0], 1).statements[0],
+        Statement::Assign {
+            place: Place::Local(quotient),
+            rvalue: binary_i32(MirBinaryOp::Shr, copy_local(x), const_i32(2)),
+        }
+    );
+
+    for value in [i32::MIN, -16, -8, 0, 8, 16] {
+        assert_eq!(value / 4, value >> 2, "exact multiple {value}");
+    }
+}
+
+#[test]
+fn scalar_canonicalization_requires_enough_divisibility_bits() {
+    let mut program = mir_from_source(
+        r#"
+        int main() {
+            int x = getint();
+            if (x % 2 == 0) {
+                return x / 4;
+            }
+            return 0;
+        }
+        "#,
+    );
+    let mut pass = ScalarCanonicalization;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        ctx.stats
+            .counter("scalar-canonicalization", "exact_div_pow2_to_shr"),
+        0
+    );
+    assert!(program_binary_op_count(&program, MirBinaryOp::Div) >= 1);
+}
+
+#[test]
+fn scalar_canonicalization_keeps_division_on_nonexact_remainder_edge() {
+    let mut program = mir_from_source(
+        r#"
+        int main() {
+            int x = getint();
+            if (x % 8 != 0) {
+                return x / 4;
+            }
+            return 0;
+        }
+        "#,
+    );
+    let mut pass = ScalarCanonicalization;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        ctx.stats
+            .counter("scalar-canonicalization", "exact_div_pow2_to_shr"),
+        0
+    );
+    assert!(program_binary_op_count(&program, MirBinaryOp::Div) >= 1);
+}
+
+#[test]
+fn scalar_canonicalization_drops_divisibility_at_cfg_join() {
+    let mut program = mir_from_source(
+        r#"
+        int main() {
+            int x = getint();
+            int marker;
+            if (x % 8 == 0) {
+                marker = 1;
+            } else {
+                marker = 2;
+            }
+            return x / 4 + marker;
+        }
+        "#,
+    );
+    let mut pass = ScalarCanonicalization;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        ctx.stats
+            .counter("scalar-canonicalization", "exact_div_pow2_to_shr"),
+        0
+    );
+    assert!(program_binary_op_count(&program, MirBinaryOp::Div) >= 1);
+}
+
+#[test]
+fn scalar_canonicalization_kills_divisibility_after_redefinition() {
+    let mut program = mir_from_source(
+        r#"
+        int main() {
+            int x = getint();
+            if (x % 8 == 0) {
+                x = x + 1;
+                return x / 4;
+            }
+            return 0;
+        }
+        "#,
+    );
+    let mut pass = ScalarCanonicalization;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        ctx.stats
+            .counter("scalar-canonicalization", "exact_div_pow2_to_shr"),
+        0
+    );
+    assert!(program_binary_op_count(&program, MirBinaryOp::Div) >= 1);
+}
+
+#[test]
+fn scalar_canonicalization_rejects_stale_range_after_same_block_store() {
+    let mut locals = Arena::new();
+    let x = push_i32_local(&mut locals, "x");
+    let pointer = push_temp_pointer_local(&mut locals, "pointer");
+    let comparison = push_temp_i32_local(&mut locals, "comparison");
+    let normalized = push_temp_i32_local(&mut locals, "normalized");
+    let quotient = push_temp_i32_local(&mut locals, "quotient");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(pointer),
+                rvalue: Rvalue::AddressOf(Place::Local(x)),
+            },
+            Statement::Assign {
+                place: Place::Local(comparison),
+                rvalue: binary_i32(MirBinaryOp::Ge, copy_local(x), const_i32(0)),
+            },
+            Statement::Assign {
+                place: Place::Local(normalized),
+                rvalue: binary_i32(MirBinaryOp::Ne, copy_local(comparison), const_i32(0)),
+            },
+            // The branch observes the old nonnegative x, but the selected
+            // block divides the stored -7. Truncating division is zero while
+            // an arithmetic shift would incorrectly produce -1.
+            Statement::Store {
+                address: copy_local(pointer),
+                value: const_i32(-7),
+                ty: ScalarType::I32,
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(normalized),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(quotient),
+            rvalue: binary_i32(MirBinaryOp::Div, copy_local(x), const_i32(8)),
+        }],
+        terminator: Terminator::Return(Some(copy_local(quotient))),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(const_i32(0))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = ScalarCanonicalization;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        test_block(&program.functions[0], 1).statements[0],
+        Statement::Assign {
+            place: Place::Local(quotient),
+            rvalue: binary_i32(MirBinaryOp::Div, copy_local(x), const_i32(8)),
+        }
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("scalar-canonicalization", "nonnegative_div_pow2_to_shr"),
+        0
+    );
+}
+
+#[test]
+fn scalar_canonicalization_rejects_stale_range_after_successor_store() {
+    let mut locals = Arena::new();
+    let x = push_i32_local(&mut locals, "x");
+    let pointer = push_temp_pointer_local(&mut locals, "pointer");
+    let comparison = push_temp_i32_local(&mut locals, "comparison");
+    let quotient = push_temp_i32_local(&mut locals, "quotient");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(pointer),
+                rvalue: Rvalue::AddressOf(Place::Local(x)),
+            },
+            Statement::Assign {
+                place: Place::Local(comparison),
+                rvalue: binary_i32(MirBinaryOp::Ge, copy_local(x), const_i32(0)),
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(comparison),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Store {
+                address: copy_local(pointer),
+                value: const_i32(-7),
+                ty: ScalarType::I32,
+            },
+            Statement::Assign {
+                place: Place::Local(quotient),
+                rvalue: binary_i32(MirBinaryOp::Div, copy_local(x), const_i32(8)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(quotient))),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(const_i32(0))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = ScalarCanonicalization;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        test_block(&program.functions[0], 1).statements[1],
+        Statement::Assign {
+            place: Place::Local(quotient),
+            rvalue: binary_i32(MirBinaryOp::Div, copy_local(x), const_i32(8)),
+        }
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("scalar-canonicalization", "nonnegative_div_pow2_to_shr"),
+        0
+    );
+}
+
+#[test]
+fn scalar_canonicalization_rejects_address_taken_remainder_proof() {
+    let mut locals = Arena::new();
+    let x = push_i32_local(&mut locals, "x");
+    let remainder = push_temp_i32_local(&mut locals, "remainder");
+    let pointer = push_temp_pointer_local(&mut locals, "pointer");
+    let comparison = push_temp_i32_local(&mut locals, "comparison");
+    let quotient = push_temp_i32_local(&mut locals, "quotient");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(remainder),
+                rvalue: binary_i32(MirBinaryOp::Rem, copy_local(x), const_i32(8)),
+            },
+            Statement::Assign {
+                place: Place::Local(pointer),
+                rvalue: Rvalue::AddressOf(Place::Local(remainder)),
+            },
+            Statement::Store {
+                address: copy_local(pointer),
+                value: const_i32(0),
+                ty: ScalarType::I32,
+            },
+            Statement::Assign {
+                place: Place::Local(comparison),
+                rvalue: binary_i32(MirBinaryOp::Eq, copy_local(remainder), const_i32(0)),
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(comparison),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(quotient),
+            rvalue: binary_i32(MirBinaryOp::Div, copy_local(x), const_i32(4)),
+        }],
+        terminator: Terminator::Return(Some(copy_local(quotient))),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(const_i32(0))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = ScalarCanonicalization;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        ctx.stats
+            .counter("scalar-canonicalization", "exact_div_pow2_to_shr"),
+        0
+    );
+    assert_eq!(
+        test_block(&program.functions[0], 1).statements[0],
+        Statement::Assign {
+            place: Place::Local(quotient),
+            rvalue: binary_i32(MirBinaryOp::Div, copy_local(x), const_i32(4)),
+        }
+    );
+}
+
+#[test]
+fn scalar_canonicalization_rejects_fact_across_projected_local_write() {
+    let mut locals = Arena::new();
+    let x = push_i32_local(&mut locals, "x");
+    let remainder = push_temp_i32_local(&mut locals, "remainder");
+    let comparison = push_temp_i32_local(&mut locals, "comparison");
+    let quotient = push_temp_i32_local(&mut locals, "quotient");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(remainder),
+                rvalue: binary_i32(MirBinaryOp::Rem, copy_local(x), const_i32(8)),
+            },
+            Statement::Assign {
+                place: Place::Local(comparison),
+                rvalue: binary_i32(MirBinaryOp::Eq, copy_local(remainder), const_i32(0)),
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(comparison),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Index {
+                    base: Box::new(Place::Local(x)),
+                    index: const_i32(0),
+                    stride: 1,
+                    element: ScalarType::I32,
+                },
+                rvalue: Rvalue::Use(const_i32(-7)),
+            },
+            Statement::Assign {
+                place: Place::Local(quotient),
+                rvalue: binary_i32(MirBinaryOp::Div, copy_local(x), const_i32(4)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(quotient))),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(const_i32(0))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("projected local write must remain verifier-legal: {err}");
+    }
+    let mut pass = ScalarCanonicalization;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        ctx.stats
+            .counter("scalar-canonicalization", "exact_div_pow2_to_shr"),
+        0
+    );
+    assert_eq!(
+        test_block(&program.functions[0], 1).statements[1],
+        Statement::Assign {
+            place: Place::Local(quotient),
+            rvalue: binary_i32(MirBinaryOp::Div, copy_local(x), const_i32(4)),
+        }
+    );
+}
+
+#[test]
 fn scalar_canonicalization_folds_comparison_proven_by_predecessor_range() {
     let mut locals = Arena::new();
     let x = push_i32_local(&mut locals, "x");
@@ -14211,6 +14677,31 @@ fn loop_carried_store_forwarding_program(
 fn program_with_main(locals: Arena<LocalDecl>, blocks: Arena<BasicBlock>) -> MirProgram {
     let (symbols, function_symbol) = symbol_table_with_main();
     program_with_symbol_table(symbols, function_symbol, locals, blocks)
+}
+
+fn mir_from_source(source: &str) -> MirProgram {
+    match build_mir(source) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    }
+}
+
+fn program_binary_op_count(program: &MirProgram, expected: MirBinaryOp) -> usize {
+    program
+        .functions
+        .iter()
+        .flat_map(|function| function.blocks.iter().map(|(_, block)| block))
+        .flat_map(|block| &block.statements)
+        .filter(|statement| {
+            matches!(
+                statement,
+                Statement::Assign {
+                    rvalue: Rvalue::Binary { op, .. },
+                    ..
+                } if *op == expected
+            )
+        })
+        .count()
 }
 
 fn first_guard_peel_candidate_program(step: i32, multiple_latches: bool) -> MirProgram {
