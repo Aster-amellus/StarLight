@@ -159,6 +159,26 @@ LoopNest、LoopAccess、RangeFacts、AliasFacts、MemorySSA 和 ScalarEvolution�
 缓存失效会递归考虑 analysis 依赖：保留 MemorySSA 但不保留 CFG 或 AliasFacts 时，
 MemorySSA 也会失效。
 
+`RangeFacts` 会沿 `SwitchBool` 的 true/false edge 传播 i32 比较边界，并可向后
+解析同一 block 中最多 8 层 `copy`、`bool != 0` 和 `bool == 0` 包装。解析使用
+terminator 前的 reaching definition；comparison 输入若在定义后被改写、使用
+`Move` 或 self-overwrite，则保守拒绝。循环 join 只在两个区间存在包含关系时选择
+较宽区间，不计算一般凸包：这能让“精确 entry 值 + branch-bounded backedge”一次
+稳定到有界事实，同时避免按 trip count 逐步扩宽。`crypto-1` 中原先隐藏在 bool
+normalize 后的循环上界因此可证明 `(7*i) >= 0`，后续 `% 16 -> & 15` 多命中一次。
+
+`RangeFacts` 还维护独立的“保证低零位数”格。只有稳定的
+`x % 2^k == 0` 分支才会在精确边上把事实提高到 `k`；普通定义会 kill，CFG join
+取 `min`。若 local 被取地址，或作为 `Assign`、`ZeroInit`、call destination 的
+投影写根，则区间和低零位事实都会退役；trackability 在 join 取 AND，避免间接写
+让旧事实泄漏到后继。`ScalarCanonicalization` 因而可把已证明精确整除的有符号
+`x / 2^j`（`j <= k`）直接改成算术右移，对负数和 `INT_MIN` 仍保持向零截断语义。
+在 `h-1-01/02/03` 中，偶数递推边从
+`sraiw sign; andi; addw; sraiw 1` 缩成一条 `sraiw`：最终 objdump 由 76 降至
+73 条，RA allocated 由 41 降至 38，frame/spill/reload 均保持为零；冻结的
+1 warmup + 5 runs QEMU 中位数分别提升 1.32%、3.32% 和 1.16%，几何平均
+1.93%。QEMU 仅作为迭代信号，最终收益仍以 BOOM v3 为准。
+
 当前 MemorySSA-lite 求解时为 unknown-memory channel 与每个被跟踪的
 `MemoryKey` channel 分别维护 block-entry/block-exit state。可达 unique
 predecessor 的 reaching definition 首次出现分歧时，unknown-memory channel 与
@@ -597,11 +617,35 @@ self-update。它不处理非相邻 copy、跨 block use、class 不一致或 `z
 loop-branch rotation 之后还会运行一个严格形状的 Machine loop-invariant pass。
 它只处理带 self-edge、唯一外部 preheader、无 call 的单块 steady loop，把循环内
 单定义、仅在定义后使用且所有 use 都留在该 loop block 的大整数 `pseudo.loadimm`
-移动到 preheader branch 之前。全函数显式 successor 必须与 Machine CFG 元数据
-一致；变换前后用 Machine liveness 估算整数/浮点 peak pressure，并为 GreedyRA
-保留两个整数寄存器余量。该 pass 只移动无副作用 materialization，不克隆指令；
+或 source 不被循环定义的整数 `slli` 移动到 preheader branch 之前。`slli` 的 source
+必须在插入点前已有定义，destination/source 都必须是 Int vreg，且指令不得带 implicit
+operand。全函数显式 successor 必须与 Machine CFG 元数据一致；变换前后用 Machine
+liveness 估算整数/浮点 peak pressure，并为 GreedyRA 保留两个整数寄存器余量。该
+pass 只移动无副作用 materialization，不克隆指令；`transpose0` 热循环由 7 条降为
+6 条，`.text` 减少 2B，最终 RA 仍为零 spill/reload；
 `STARLIGHT_MACHINE_LOOP_STATS` 会输出候选、hoist 和 CFG/preheader/call/use-order/
 pressure 拒绝计数，最终 spill/reload/remat 仍是收益接受门。
+
+随后运行 strict Machine cursor/end-pointer control elimination。它只接受 branch
+rotation 形成的单块 self-loop：唯一外部 preheader 保留 `0 >= bound` 的 zero-trip
+guard；i32 控制 IV 必须由可追溯的常量零初始化、仅有 `addiw +1` recurrence，且全部
+use 恰好是 guard、update 与 signed backedge compare。循环还必须有至少两个同正
+power-of-two byte step 的 pointer cursor，每个 cursor 都必须在 entry guard 前有唯一
+reaching definition，并由唯一 latch copy 更新；更新覆盖每条 backedge，循环内不得有
+call 或提前分支。变换在 preheader 计算
+`end = cursor.start + bound * byte_step`，把 hot backedge 改为 updated cursor 与 end 的
+`bne`，不移动或增删任何内存访问。byte offset 保留 RV64 pointer spill 宽度，避免大于
+32 位的合法位移在 reload 时被截断。正 i32 trip count 与 I12 step 将总位移限制
+在 2^42 以下，因此 end 与原 RV64 repeated-add one-past 值一致且不会提前模 2^64
+相等。改写先以 Machine liveness 保留两个整数寄存器余量；候选和未改写 baseline
+经过相同 pre-RA schedule 后再分别运行 GreedyRA，任何新增 spill/reload/store/remat/
+split、frame growth 或 callee-save growth 都整函数回滚。`01_mm1/2/3` 的两个主要
+pointwise inner loop 因此从 9 条降为 8 条 steady-state 指令，最终 RA 仍为零 spill；
+严格配对的 5 次 QEMU 中位吞吐分别提高 12.68%、14.22% 和 13.87%，即使采用最佳
+baseline 对最差 candidate 的保守比较仍提高 6.37%、9.83% 和 11.44%；object 与链接后
+`.text` 均不增长。QEMU 只作为迭代信号，最终收益仍以 BOOM v3 为准。
+`STARLIGHT_MACHINE_LOOP_STATS` 会输出 shape/初始化/cursor/address-safety/pressure
+拒绝原因与最终 rollback 状态。
 
 pre-RA scheduling 之后还会做一次 compiler-owned global address 优化。
 `GlobalAddressLayout` 和 global emitter 共享完全相同的 `.data`/`.bss` 顺序、
@@ -833,13 +877,33 @@ RISC-V backend: target-specific peephole and ABI lowering
   安全的纯二元表达式做 key 归一，以复用 `a ^ b` / `b ^ a` 这类同块计算；
 - `PureCallCse`：在 `CseLocal` 后处理用户定义纯函数的重复 call。它先用
   fixpoint 找到只读写标量 local、只调用同样纯函数、没有 load/store/zero-init/
-  address-of 的函数集合；随后只对 const 或 scalar local copy 参数建立 call key，
+  address-of 的函数集合；随后对 const 或 scalar local copy 参数建立 call key，
+  scalar local 使用沿唯一前驱链传播的 reaching value number，而不是直接使用
+  `LocalId`，因此 `t=v; v=new; helper(t)` 仍能与旧值对应的调用匹配；
   并且只沿唯一前驱/唯一后继、block id 前进的直线 CFG 传播 cache。命中时，
   pass 在 call target 开头插入 `dst = copy cached_result`，把重复 call terminator
   改成 `goto target`。任何参数 local 或 cached result 被重定义都会 kill 对应
   cache；外部函数、runtime 函数、`Move` 参数和非标量 destination 都跳过。该 pass
-  主要覆盖 RISC-V1 `fft1/fft2` 中同一 butterfly 里重复的
-  `multiply(wn, y)`，不尝试跨 branch join、loop backedge 或 memory-dependent call；
+  主要覆盖 RISC-V1 `fft1/fft2` 中同一 butterfly 里重复的 `multiply(wn, y)`，并把
+  `03_sort2` 的 `getNumPos` 调用从 3 个降为 2 个；后者最终 `.text` 减少 48B、真实
+  RV64GC 指令减少 15 条且 RA 仍为零 spill/reload。它不尝试跨 branch join、loop
+  backedge 或 memory-dependent call；
+- `BoundedPowerLadderReduction`：在第一次 `InlineSmall` 前识别完整、无副作用的
+  i32 返回梯形。它只接受两个独立标量参数、连续的 `1..=K` case、
+  `K in {4, 8, 16}`、每个 arm 都是同一 `x * 2^n` 或有符号
+  `x / 2^n`，且 default 原样返回 `x`；完整 CFG 必须恰好由比较块、返回 arm 和
+  default 组成。比较及 bool normalization 的结果还必须写入 temp，避免原程序在
+  false path 覆盖 `x/n` 后被错误折叠。rewrite 用
+  `(n wrapping_sub 1) >> log2(K) == 0` 精确证明 `1 <= n <= K`，乘法改成动态左移；
+  signed division 则在算术右移前增加
+  `(x >> 31) & ((1 << n) - 1)`，保持负数向零截断语义。该 pass 不识别函数名或
+  调用点常量；收益来自先把通用 helper 缩小，再由既有 inlining/constant folding
+  消费。huffman-01/02/03 中两个 8-arm helper 共删除 16 个 case，随后 `read_bits`
+  完整内联：对象指令 494 降到 412（-16.6%），对象 `.text` 1686B 降到 1388B
+  （-17.7%），两张 jump table、14 个 table entry 和两个间接 dispatch 全部消失，
+  `main` frame 64B 降到 48B，RA 保持零 spill/reload。冻结的 1 warmup + 5 runs
+  QEMU SysY-time 中位数分别从 20.449/20.315/20.191ms 降到
+  3.818/3.820/3.794ms，约 5.32x；这只是本地迭代信号，最终收益仍以 BOOM v3 为准；
 - `LoadStoreForward`：在单个 basic block 内转发完全相同 place 的安全重复 load；
 - `DeadStoreElim`：做 exact-alias DSE，删除被覆盖且中间无读的写。它原本就能
   跟踪 non-address-taken scalar local、global 和常量下标对象；现在还能为完全相同的
@@ -850,6 +914,13 @@ RISC-V backend: target-specific peephole and ABI lowering
   但不跨 branch join、call 或 may-alias read/write。这个 dynamic-place 能力由
   polyhedral fusion 后紧接的 `LoadStoreForward` / DSE 消费，用来删掉已转发
   producer 值对应的中间数组 store；
+- `GlobalInitializerStoreElim`：在第一次 function DCE 后、地址降低前扫描完整的
+  可达 SysY 程序，只处理静态 `GlobalInit::Zero` 对象。如果某个 global 的所有直接
+  `Assign`/`ZeroInit` 都写入类型匹配的精确零，且它从未被读取、取址、用作 call
+  destination，也不存在未分类调用或无法归属的 pointer write，则删除这些动态同值
+  写但保留 global 声明。固定 `RuntimeFunction` 只能通过显式参数访问用户内存；候选
+  地址一旦形成即拒绝，因此普通计时/I/O 调用本身不是屏障。该 pass 不做 pointer
+  provenance 推断，任何 `Store` 或 dereference-rooted write 都保守拒绝全部候选；
 - `RedundantStoreBackElim`：在 late `MaterializeRepeatedLoads` 后删除同块
   load-store-back。形态是 `tmp = copy/load P`，中间所有 may-alias 写如果可能
   覆盖 `P` 都必须写同一个 `tmp`，最后 `P = tmp` 才能删除；如果 source index
@@ -870,7 +941,8 @@ RISC-V backend: target-specific peephole and ABI lowering
 - `LoopOptimizerPipeline`：把 `loop-simplify`、global load hoist、`licm`、
   stencil interior versioning、polyhedral fusion 及其紧邻 memory cleanup、
   polyhedral interchange、branch-aware reduction jam、factor-4
-  `loop-unroll-and-jam`、branchless reduction、`loop-reduce`、`indvars` 和后续
+  `loop-unroll-and-jam`、bounded `simple-loop-unroll`、branchless reduction、
+  `loop-reduce`、distance-one store forwarding、`indvars` 和后续
   cheap scalar cleanup
   作为一个最多两轮的
   fixed-point group 运行。group 内复用同一个 `MirPassContext`，child pass
@@ -1020,7 +1092,23 @@ RISC-V backend: target-specific peephole and ABI lowering
   超过 20 时
   就以 `rejected_pressure` 拒绝。每次改写后立即停止消费旧 CFG/LoopNest/SCEV
   snapshot；`STARLIGHT_DISABLE_LOOP_UNROLL_AND_JAM` 可用于二分，stats 会分别
-  记录 control/body/latch/scalar/dependence/pressure 拒绝原因；
+  记录 control/body/latch/scalar/dependence/pressure 拒绝原因。该 pass 还接受严格
+  三角域 `j=i+1`、共享 `k` 上界的 pointwise row update：四个相邻 `j` lane 共享
+  `B[i][k]` load 和 inner-loop control，各自保留 `A[j][i]` factor、destination
+  cursor 与 store；factor-4 后同样有 factor-2 cleanup 和原 scalar tail。精确
+  AliasFacts 必须证明 factor 对象与 source/destination 对象分离，并证明同一对象的
+  source row `i` 与 destination rows `j>i` 不重叠。`h-10-01` 热 body 从 36 条降为
+  25 条，load 从 8 次降为 5 次，定向 QEMU 五次样本的中位吞吐提高约 7.97%，但
+  编译器发射的静态指令条目由 242 增至 385，因此代码增长仍是后续
+  BOOMv3/I-cache 接受门；
+- `SimpleLoopUnroll` / `simple-loop-unroll`：除原有带精确 scalar tail 的
+  factor-2 路径外，还会完全展开 SCEV 已证明为 `{0,+,1}`、直接常量 trip count
+  不超过 5 的单块 memory-fed scalar recurrence。完全展开后的 statement 总数不得
+  超过 50；induction/condition 一旦取址、condition 在 body 中可见或被重定义就退回
+  factor-2。变换按原迭代顺序复制 statement，保留 induction 的最终值，并显式把
+  condition 写成原 exit compare 的 false 值。`conv2d` 的 interior `kc=5` 路径因此
+  删除全部 pair/tail backedge；最终 RA 保持 0 spill/reload，`.text` 增长 24B，
+  `conv2d-1/3` 的定向 QEMU 吞吐分别提高 7.91%/2.15%；
 - `LoopBranchReductionJam` / `loop-branch-reduction-jam`：处理带纯条件 diamond
   的两层 crossed matrix reduction。它把相邻两个输出列放进同一个 inner loop，
   共享与列无关的 predicate 输入、归约输入和 inner loop control；两条 lane 的
@@ -1135,6 +1223,16 @@ RISC-V backend: target-specific peephole and ABI lowering
   wall-time 声称。该 pass
   还请求 `LoopAccessAnalysis` 并记录 `loop_accesses_seen`，用于判断真实
   performance case 中有多少 indexed access 已进入 affine memory-access 事实链；
+- `LoopCarriedStoreForwarding` / `loop-carried-store-forwarding`：紧接
+  `loop-reduce`，把严格双块循环中的 distance-one `load P[-1]` 替换为上一轮
+  must-store `P[0] = V` 的寄存器值。它只接受唯一 preheader/header/latch/exit、
+  纯 i32 guard、唯一 `P = &P[1]` 更新，以及顺序固定的单 load、单 store、指针更新；
+  首次 guard 在 preheader 原样计算，false 直接退出，true 才执行一次 seed load，
+  因此 zero-trip 不会投机访存。目标对象必须有精确 alias key；除目标 store 外，
+  任一 may-alias write、unknown store、zero-init、call 或 projected integer pressure
+  超过 20 都拒绝。`sl1/sl2` 的稳态循环因此从 21 条/7 load 降为 20 条/6 load，
+  frame/callee-save 不变且无 spill；与无用全局初始化写删除组合后，相对原基线的
+  QEMU 耗时分别下降约 20.84%/20.57%；
 - `IndVarSimplify` / `indvars`：消费 `ScevAnalysis` 的 `{start,+,step}`，只在
   单定义 temp 的所有 use 都位于同一 block 且在定义之后时，把
   `tmp = induction * c` 改成 preheader 初始化的 `mul.rec` 加 latch
