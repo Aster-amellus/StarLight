@@ -23,6 +23,11 @@ use crate::mir::{
 pub struct SimpleLoopUnroll;
 
 const MAX_BODY_STATEMENTS: usize = 14;
+const MAX_FULL_UNROLL_TRIP_COUNT: usize = 5;
+// PERF: The admitted conv interior is 10 statements x 5 iterations. Capping
+// the cloned body at 50 admits that measured hot loop while bounding I-cache
+// growth for every other exact-trip candidate.
+const MAX_FULL_UNROLL_CLONED_STATEMENTS: usize = 50;
 
 impl MirPass for SimpleLoopUnroll {
     fn info(&self) -> PassInfo {
@@ -76,13 +81,59 @@ fn optimize_function(
             counters.inc("rejected_legality_or_shape");
             continue;
         };
-        apply_candidate(function, candidate)?;
+        if let Some(trip_count) = exact_constant_trip_count(&candidate) {
+            if trip_count > MAX_FULL_UNROLL_TRIP_COUNT {
+                counters.inc("rejected_full_unroll_trip_count");
+            } else if candidate
+                .body
+                .len()
+                .checked_mul(trip_count)
+                .is_none_or(|statements| statements > MAX_FULL_UNROLL_CLONED_STATEMENTS)
+            {
+                counters.inc("rejected_full_unroll_statement_budget");
+            } else if !full_unroll_live_outs_are_safe(function, &candidate) {
+                counters.inc("rejected_full_unroll_observable_state");
+            } else {
+                apply_full_unroll_candidate(function, candidate, trip_count)?;
+                counters.inc("full_unrolls");
+                counters.inc("loops_unrolled");
+                // The analysis snapshot describes the old CFG. One rewrite per
+                // function lets the enclosing loop fixed point rebuild exact facts.
+                return Ok(ChangeSet::cfg());
+            }
+        }
+
+        apply_factor_two_candidate(function, candidate)?;
+        counters.inc("factor_two_unrolls");
         counters.inc("loops_unrolled");
         // The analysis snapshot describes the old CFG. One rewrite per
         // function lets the enclosing loop fixed point rebuild exact facts.
         return Ok(ChangeSet::cfg().union(ChangeSet::locals()));
     }
     Ok(ChangeSet::none())
+}
+
+fn exact_constant_trip_count(candidate: &Candidate) -> Option<usize> {
+    let Operand::Const(ConstValue::I32(bound)) = &candidate.bound else {
+        return None;
+    };
+    // `match_candidate` already proved the SCEV recurrence `{0,+,1}` and the
+    // canonical `i < bound` header. A non-negative constant bound is therefore
+    // the exact trip count, not an estimate.
+    usize::try_from(*bound).ok()
+}
+
+fn full_unroll_live_outs_are_safe(function: &MirFunction, candidate: &Candidate) -> bool {
+    // An indirect write through either address would invalidate SCEV's exact
+    // induction proof or make the removed per-iteration guard assignments
+    // observable. Direct condition users are also rejected because the guard
+    // would have supplied `true` before every original body execution.
+    !local_address_is_taken(function, candidate.induction)
+        && !local_address_is_taken(function, candidate.condition)
+        && candidate.body.iter().all(|statement| {
+            !statement_defines_local(statement, candidate.condition)
+                && !statement_uses_local(statement, candidate.condition)
+        })
 }
 
 fn match_candidate(
@@ -264,7 +315,55 @@ fn operand_reads_memory(operand: &Operand) -> bool {
     )
 }
 
-fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(), CompileError> {
+fn apply_full_unroll_candidate(
+    function: &mut MirFunction,
+    candidate: Candidate,
+    trip_count: usize,
+) -> Result<(), CompileError> {
+    let cloned_statements = candidate
+        .body
+        .len()
+        .checked_mul(trip_count)
+        .ok_or_else(|| CompileError::new("full-unroll statement count overflow"))?;
+    let mut expanded = Vec::with_capacity(cloned_statements.saturating_add(1));
+    for _ in 0..trip_count {
+        // PERF: The measured conv kc=5 loop retained two pair-loop guards and
+        // one scalar-tail guard. Reusing the same locals keeps sequential lanes
+        // from becoming simultaneously live while deleting that hot control.
+        // Statement order is unchanged within and between iterations, so all
+        // loads and stores retain their original program order.
+        expanded.extend(candidate.body.iter().cloned());
+    }
+    // The original loop reaches its exit only after the final header compare
+    // writes false. Preserve that value for any direct live-out use.
+    expanded.push(Statement::Assign {
+        place: Place::Local(candidate.condition),
+        rvalue: Rvalue::Use(const_i32(0)),
+    });
+
+    let header = function
+        .blocks
+        .get_mut(candidate.header)
+        .ok_or_else(|| CompileError::new("internal error: missing full-unroll header"))?;
+    header.statements = expanded;
+    header.terminator = Terminator::Goto(candidate.exit);
+
+    let latch = function
+        .blocks
+        .get_mut(candidate.latch)
+        .ok_or_else(|| CompileError::new("internal error: missing full-unroll body"))?;
+    // No predecessor reaches the old latch after the header becomes straight
+    // line. Removing its backedge immediately keeps subsequent loop analyses
+    // from mistaking unreachable scaffolding for a residual counted loop.
+    latch.statements.clear();
+    latch.terminator = Terminator::Goto(candidate.exit);
+    Ok(())
+}
+
+fn apply_factor_two_candidate(
+    function: &mut MirFunction,
+    candidate: Candidate,
+) -> Result<(), CompileError> {
     let pair_limit = push_i32_temp(function, ".unroll.pair_limit");
 
     let tail_body = function.blocks.push(BasicBlock {
@@ -355,6 +454,36 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
     // `i < pair_limit` proves two complete iterations remain without forming
     // `i + 1`, which could overflow at INT_MAX after the final pair.
     Ok(())
+}
+
+fn statement_uses_local(statement: &Statement, local: LocalId) -> bool {
+    let mut used = false;
+    visit_statement_use_locals(statement, &mut |used_local| {
+        used |= used_local == local;
+    });
+    used
+}
+
+fn local_address_is_taken(function: &MirFunction, local: LocalId) -> bool {
+    function.blocks.iter().any(|(_, block)| {
+        block.statements.iter().any(|statement| {
+            matches!(
+                statement,
+                Statement::Assign {
+                    rvalue: Rvalue::AddressOf(place),
+                    ..
+                } if place_contains_local_root(place, local)
+            )
+        })
+    })
+}
+
+fn place_contains_local_root(place: &Place, local: LocalId) -> bool {
+    match place {
+        Place::Local(current) | Place::Deref(current) => *current == local,
+        Place::Index { base, .. } => place_contains_local_root(base, local),
+        Place::Global(_) => false,
+    }
 }
 
 fn copied_local(operand: &Operand) -> Option<LocalId> {

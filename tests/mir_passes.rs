@@ -36,6 +36,7 @@ use starlight_compiler::mir::passes::loop_global::LoopGlobalValueHoist;
 use starlight_compiler::mir::passes::loop_global_promotion::LoopScalarGlobalPromotion;
 use starlight_compiler::mir::passes::loop_overwrite::LoopOverwriteElim;
 use starlight_compiler::mir::passes::loop_pure_call_cse::LoopPureCallCse;
+use starlight_compiler::mir::passes::loop_simple_unroll::SimpleLoopUnroll;
 use starlight_compiler::mir::passes::loop_simplify::LoopSimplify;
 use starlight_compiler::mir::passes::loop_tail_exit::LoopTailExit;
 use starlight_compiler::mir::passes::pipeline::o1_pipeline;
@@ -6281,6 +6282,98 @@ fn loop_scalar_strength_reduces_induction_multiply() {
     }));
 }
 
+fn exact_trip_unroll_candidate_program(
+    trip_count: i32,
+    extra_statements: usize,
+) -> (MirProgram, LocalId, LocalId, usize) {
+    let mut locals = Arena::new();
+    let induction = push_i32_local(&mut locals, "i");
+    let sum = push_i32_local(&mut locals, "sum");
+    let condition = push_temp_i32_local(&mut locals, "condition");
+    let pointer = push_temp_pointer_local(&mut locals, "pointer");
+    let loaded = push_temp_i32_local(&mut locals, "loaded");
+    let next_sum = push_temp_i32_local(&mut locals, "next_sum");
+    let next_induction = push_temp_i32_local(&mut locals, "next_induction");
+    let noise = (0..extra_statements)
+        .map(|index| push_temp_i32_local(&mut locals, &format!("noise_{index}")))
+        .collect::<Vec<_>>();
+
+    let mut body = vec![
+        Statement::Assign {
+            place: Place::Local(loaded),
+            rvalue: Rvalue::Load(Place::Deref(pointer)),
+        },
+        Statement::Assign {
+            place: Place::Local(next_sum),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_local(sum), copy_local(loaded)),
+        },
+        Statement::Assign {
+            place: Place::Local(sum),
+            rvalue: Rvalue::Use(copy_local(next_sum)),
+        },
+    ];
+    body.extend(
+        noise
+            .into_iter()
+            .enumerate()
+            .map(|(index, local)| Statement::Assign {
+                place: Place::Local(local),
+                rvalue: binary_i32(
+                    MirBinaryOp::Add,
+                    copy_local(induction),
+                    const_i32(index as i32),
+                ),
+            }),
+    );
+    body.extend([
+        Statement::Assign {
+            place: Place::Local(next_induction),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_local(induction), const_i32(1)),
+        },
+        Statement::Assign {
+            place: Place::Local(induction),
+            rvalue: Rvalue::Use(copy_local(next_induction)),
+        },
+    ]);
+    let body_statements = body.len();
+
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(induction, 0), assign_i32(sum, 0)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(condition),
+            rvalue: binary_i32(
+                MirBinaryOp::Lt,
+                copy_local(induction),
+                const_i32(trip_count),
+            ),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(condition),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: body,
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(induction))),
+    });
+
+    (
+        program_with_main(locals, blocks),
+        induction,
+        condition,
+        body_statements,
+    )
+}
+
 #[test]
 fn simple_loop_unroll_builds_exact_runtime_tail() {
     let mut program = match build_mir(
@@ -6342,6 +6435,147 @@ fn simple_loop_unroll_builds_exact_runtime_tail() {
     if let Err(error) = verify_mir_program(&program) {
         panic!("invalid MIR after simple loop unroll: {error}");
     }
+}
+
+#[test]
+fn simple_loop_unroll_fully_unrolls_exact_five_trip_loop_and_restores_live_outs() {
+    let (mut program, induction, condition, body_statements) =
+        exact_trip_unroll_candidate_program(5, 0);
+    let mut pass = SimpleLoopUnroll;
+    let mut ctx = MirPassContext::default();
+    if let Err(error) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("exact-trip full unroll failed: {error}");
+    }
+
+    assert_eq!(ctx.stats.counter("simple-loop-unroll", "full_unrolls"), 1);
+    assert_eq!(
+        ctx.stats
+            .counter("simple-loop-unroll", "factor_two_unrolls"),
+        0
+    );
+    let header = test_block(&program.functions[0], 1);
+    assert_eq!(
+        header.statements.len(),
+        body_statements * 5 + 1,
+        "five bodies plus the original false guard value must remain"
+    );
+    assert_eq!(
+        header
+            .statements
+            .iter()
+            .filter(|statement| {
+                matches!(
+                    statement,
+                    Statement::Assign {
+                        place: Place::Local(local),
+                        ..
+                    } if *local == induction
+                )
+            })
+            .count(),
+        5,
+        "the final cloned increment must leave the induction at five"
+    );
+    assert_eq!(
+        header.statements.last(),
+        Some(&Statement::Assign {
+            place: Place::Local(condition),
+            rvalue: Rvalue::Use(const_i32(0)),
+        })
+    );
+    assert!(matches!(
+        header.terminator,
+        Terminator::Goto(target) if target == BasicBlockId::from_raw(3)
+    ));
+    assert!(test_block(&program.functions[0], 2).statements.is_empty());
+    if let Err(error) = verify_mir_program(&program) {
+        panic!("invalid MIR after exact-trip full unroll: {error}");
+    }
+}
+
+#[test]
+fn simple_loop_unroll_rejects_over_limit_or_observable_guard_full_unroll() {
+    let (mut program, _, _, _) = exact_trip_unroll_candidate_program(6, 0);
+    let mut pass = SimpleLoopUnroll;
+    let mut ctx = MirPassContext::default();
+    if let Err(error) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("factor-two trip-limit fallback failed: {error}");
+    }
+
+    assert_eq!(ctx.stats.counter("simple-loop-unroll", "full_unrolls"), 0);
+    assert_eq!(
+        ctx.stats
+            .counter("simple-loop-unroll", "rejected_full_unroll_trip_count"),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("simple-loop-unroll", "factor_two_unrolls"),
+        1
+    );
+    assert!(
+        program.functions[0]
+            .locals
+            .iter()
+            .any(|(_, local)| { local.name.as_deref() == Some(".unroll.pair_limit") })
+    );
+
+    let (mut observable, _, condition, _) = exact_trip_unroll_candidate_program(5, 0);
+    let pointer = observable.functions[0]
+        .locals
+        .iter()
+        .find_map(|(local, declaration)| {
+            (declaration.name.as_deref() == Some("pointer")).then_some(local)
+        })
+        .unwrap_or_else(|| panic!("missing pointer fixture local"));
+    test_block_mut(&mut observable.functions[0], 0)
+        .statements
+        .push(Statement::Assign {
+            place: Place::Local(pointer),
+            rvalue: Rvalue::AddressOf(Place::Local(condition)),
+        });
+    let mut ctx = MirPassContext::default();
+    if let Err(error) = pass.run_with_context(&mut observable, &mut ctx) {
+        panic!("observable-guard fallback failed: {error}");
+    }
+    assert_eq!(ctx.stats.counter("simple-loop-unroll", "full_unrolls"), 0);
+    assert_eq!(
+        ctx.stats.counter(
+            "simple-loop-unroll",
+            "rejected_full_unroll_observable_state"
+        ),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("simple-loop-unroll", "factor_two_unrolls"),
+        1
+    );
+}
+
+#[test]
+fn simple_loop_unroll_keeps_factor_two_fallback_above_full_statement_budget() {
+    let (mut program, _, _, body_statements) = exact_trip_unroll_candidate_program(5, 6);
+    assert_eq!(body_statements, 11);
+    let mut pass = SimpleLoopUnroll;
+    let mut ctx = MirPassContext::default();
+    if let Err(error) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("factor-two pressure fallback failed: {error}");
+    }
+
+    assert_eq!(ctx.stats.counter("simple-loop-unroll", "full_unrolls"), 0);
+    assert_eq!(
+        ctx.stats.counter(
+            "simple-loop-unroll",
+            "rejected_full_unroll_statement_budget"
+        ),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("simple-loop-unroll", "factor_two_unrolls"),
+        1
+    );
 }
 
 #[test]
