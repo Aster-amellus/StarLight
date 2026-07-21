@@ -68,15 +68,17 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
             }
             if std::env::var_os("STARLIGHT_MACHINE_LOOP_STATS").is_some() {
                 eprintln!(
-                    "machine-loop-invariant\t{}\treject_cfg={}\tloops_seen={}\tcandidates_seen={}\tconstants_hoisted={}\treject_preheader={}\treject_call={}\treject_non_unique_def={}\treject_external_use={}\treject_use_order={}\treject_pressure={}",
+                    "machine-loop-invariant\t{}\treject_cfg={}\tloops_seen={}\tcandidates_seen={}\tconstants_hoisted={}\tinvariant_scales_hoisted={}\treject_preheader={}\treject_call={}\treject_non_unique_def={}\treject_variant_input={}\treject_external_use={}\treject_use_order={}\treject_pressure={}",
                     function_name,
                     loop_constant_stats.rejected_cfg,
                     loop_constant_stats.loops_seen,
                     loop_constant_stats.candidates_seen,
                     loop_constant_stats.constants_hoisted,
+                    loop_constant_stats.invariant_scales_hoisted,
                     loop_constant_stats.rejected_preheader,
                     loop_constant_stats.rejected_call,
                     loop_constant_stats.rejected_non_unique_def,
+                    loop_constant_stats.rejected_variant_input,
                     loop_constant_stats.rejected_external_use,
                     loop_constant_stats.rejected_use_order,
                     loop_constant_stats.rejected_pressure,

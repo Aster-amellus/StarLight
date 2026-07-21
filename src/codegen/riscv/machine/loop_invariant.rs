@@ -4,7 +4,7 @@ use super::liveness::{analyze_machine_liveness, collect_inst_accesses};
 use super::target::INT_ALLOCATABLE_GREEDY;
 use super::{
     MachineBlockId, MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg,
-    MachineRegAccess, MachineVRegId, PseudoOpcode, RegClass,
+    MachineRegAccess, MachineVRegId, PseudoOpcode, RegClass, RvOpcode,
 };
 
 /// Keep two integer registers outside the locally estimated peak. This is a
@@ -19,9 +19,11 @@ pub struct MachineLoopInvariantStats {
     pub loops_seen: usize,
     pub candidates_seen: usize,
     pub constants_hoisted: usize,
+    pub invariant_scales_hoisted: usize,
     pub rejected_preheader: usize,
     pub rejected_call: usize,
     pub rejected_non_unique_def: usize,
+    pub rejected_variant_input: usize,
     pub rejected_external_use: usize,
     pub rejected_use_order: usize,
     pub rejected_pressure: usize,
@@ -31,6 +33,19 @@ pub struct MachineLoopInvariantStats {
 struct InstLocation {
     block: MachineBlockId,
     index: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopInvariantKind {
+    LargeInteger,
+    AddressScale { input: MachineVRegId },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LoopInvariantCandidate {
+    destination: MachineVRegId,
+    original_index: usize,
+    kind: LoopInvariantKind,
 }
 
 #[derive(Debug, Default)]
@@ -45,15 +60,14 @@ struct RegisterPressure {
     float: usize,
 }
 
-/// Hoist loop-invariant large integer materializations from canonical Machine
-/// loops into their unique guard/preheader block.
+/// Hoist selected loop-invariant integer producers from canonical Machine loops
+/// into their unique guard/preheader block.
 ///
 /// Loop branch rotation makes important steady-state loops a single block with
 /// a self edge. Restricting this pass to that shape gives a complete CFG proof:
 /// the only non-self predecessor is the preheader, and every accepted use is in
-/// the loop block after the unique definition. Executing `pseudo.li` on a
-/// zero-trip path is safe because integer materialization has no side effects
-/// and cannot trap.
+/// the loop block after the unique definition. Accepted producers have no side
+/// effects and cannot trap, so executing one on a zero-trip path is safe.
 pub fn hoist_machine_loop_constants(function: &mut MachineFunction) -> MachineLoopInvariantStats {
     let mut stats = MachineLoopInvariantStats::default();
     // Register allocation relies on `block_successors` transitively through
@@ -98,9 +112,7 @@ pub fn hoist_machine_loop_constants(function: &mut MachineFunction) -> MachineLo
                     .insts
                     .iter()
                     .enumerate()
-                    .filter_map(|(index, inst)| {
-                        large_integer_materialization(function, inst).map(|vreg| (vreg, index))
-                    })
+                    .filter_map(|(index, inst)| loop_invariant_candidate(function, inst, index))
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
@@ -170,7 +182,15 @@ pub fn hoist_machine_loop_constants(function: &mut MachineFunction) -> MachineLo
         );
         let mut changed = false;
 
-        for (vreg, original_index) in candidates {
+        let original_insert_index = preheader_data
+            .insts
+            .iter()
+            .position(MachineInst::is_branch)
+            .unwrap_or(preheader_data.insts.len());
+
+        for candidate in candidates {
+            let vreg = candidate.destination;
+            let original_index = candidate.original_index;
             let Some(summary) = summaries.get(&vreg.raw()) else {
                 stats.rejected_non_unique_def += 1;
                 continue;
@@ -201,10 +221,22 @@ pub fn hoist_machine_loop_constants(function: &mut MachineFunction) -> MachineLo
                 stats.rejected_use_order += 1;
                 continue;
             }
+            if let LoopInvariantKind::AddressScale { input } = candidate.kind
+                && !input_is_invariant_at_preheader(
+                    &summaries,
+                    input,
+                    loop_block,
+                    *preheader,
+                    original_insert_index,
+                )
+            {
+                stats.rejected_variant_input += 1;
+                continue;
+            }
 
             let Some(loop_index) = loop_insts
                 .iter()
-                .position(|inst| materializes_vreg(inst, vreg))
+                .position(|inst| defines_candidate(inst, candidate))
             else {
                 stats.rejected_non_unique_def += 1;
                 continue;
@@ -240,12 +272,17 @@ pub fn hoist_machine_loop_constants(function: &mut MachineFunction) -> MachineLo
                 continue;
             }
 
-            // PERF: One preheader materialization replaces one materialization
-            // per loop iteration. Moving, rather than cloning, keeps static code
-            // size unchanged; the pressure gate above retains two integer
-            // registers of local headroom whenever this extends the peak.
+            // PERF: One preheader producer replaces one producer per loop
+            // iteration. In dynamic-stride address recurrences this removes the
+            // repeated byte-scale SLLI (transpose0: one instruction per copied
+            // element). Moving, rather than cloning, keeps static code size
+            // unchanged; the pressure gate above retains two integer registers
+            // of local headroom whenever this extends the peak.
             original_peak = candidate_peak;
-            stats.constants_hoisted += 1;
+            match candidate.kind {
+                LoopInvariantKind::LargeInteger => stats.constants_hoisted += 1,
+                LoopInvariantKind::AddressScale { .. } => stats.invariant_scales_hoisted += 1,
+            }
             changed = true;
         }
 
@@ -265,6 +302,25 @@ pub fn hoist_machine_loop_constants(function: &mut MachineFunction) -> MachineLo
     }
 
     stats
+}
+
+fn loop_invariant_candidate(
+    function: &MachineFunction,
+    inst: &MachineInst,
+    original_index: usize,
+) -> Option<LoopInvariantCandidate> {
+    if let Some(destination) = large_integer_materialization(function, inst) {
+        return Some(LoopInvariantCandidate {
+            destination,
+            original_index,
+            kind: LoopInvariantKind::LargeInteger,
+        });
+    }
+    invariant_address_scale(function, inst).map(|(destination, input)| LoopInvariantCandidate {
+        destination,
+        original_index,
+        kind: LoopInvariantKind::AddressScale { input },
+    })
 }
 
 fn large_integer_materialization(
@@ -292,12 +348,68 @@ fn large_integer_materialization(
     Some(*vreg)
 }
 
-fn materializes_vreg(inst: &MachineInst, expected: MachineVRegId) -> bool {
-    matches!(
-        inst.operands.as_slice(),
-        [MachineOperand::Reg(MachineReg::Virt(vreg)), MachineOperand::Imm(_)]
-            if inst.opcode == MachineOpcode::Pseudo(PseudoOpcode::LoadImm) && *vreg == expected
-    )
+fn invariant_address_scale(
+    function: &MachineFunction,
+    inst: &MachineInst,
+) -> Option<(MachineVRegId, MachineVRegId)> {
+    if inst.opcode != MachineOpcode::Rv(RvOpcode::Slli)
+        || !inst.implicit_uses.is_empty()
+        || !inst.implicit_defs.is_empty()
+    {
+        return None;
+    }
+    let [
+        MachineOperand::Reg(MachineReg::Virt(destination)),
+        MachineOperand::Reg(MachineReg::Virt(input)),
+        MachineOperand::Imm(shift),
+    ] = inst.operands.as_slice()
+    else {
+        return None;
+    };
+    if !(0..64).contains(shift)
+        || function.vregs.get(*destination).map(|decl| decl.class) != Some(RegClass::Int)
+        || function.vregs.get(*input).map(|decl| decl.class) != Some(RegClass::Int)
+    {
+        return None;
+    }
+    Some((*destination, *input))
+}
+
+fn input_is_invariant_at_preheader(
+    summaries: &BTreeMap<u32, VRegSummary>,
+    input: MachineVRegId,
+    loop_block: MachineBlockId,
+    preheader: MachineBlockId,
+    insert_index: usize,
+) -> bool {
+    let Some(summary) = summaries.get(&input.raw()) else {
+        return true;
+    };
+    summary.defs.iter().all(|location| {
+        location.block != loop_block
+            && (location.block != preheader || location.index < insert_index)
+    })
+}
+
+fn defines_candidate(inst: &MachineInst, candidate: LoopInvariantCandidate) -> bool {
+    let Some(MachineOperand::Reg(MachineReg::Virt(destination))) = inst.operands.first() else {
+        return false;
+    };
+    if *destination != candidate.destination {
+        return false;
+    }
+    match candidate.kind {
+        LoopInvariantKind::LargeInteger => {
+            inst.opcode == MachineOpcode::Pseudo(PseudoOpcode::LoadImm)
+        }
+        LoopInvariantKind::AddressScale { input } => {
+            inst.opcode == MachineOpcode::Rv(RvOpcode::Slli)
+                && matches!(
+                    inst.operands.get(1),
+                    Some(MachineOperand::Reg(MachineReg::Virt(actual))) if *actual == input
+                )
+        }
+    }
 }
 
 fn summarize_vregs(function: &MachineFunction) -> BTreeMap<u32, VRegSummary> {
