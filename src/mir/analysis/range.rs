@@ -58,12 +58,30 @@ impl IntRangeFact {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RangeState {
     locals: Vec<IntRangeFact>,
+    // `k` means every value reaching this program point is divisible by
+    // `2^k`. Zero is the conservative unknown fact; 32 is reserved for the
+    // exact i32 zero. Keeping this lattice separate from interval ranges lets
+    // branch facts prove exact signed division without pretending the value is
+    // nonnegative.
+    guaranteed_low_zero_bits: Vec<u8>,
+    // A local whose address is materialized may be changed by an indirect
+    // store or call without a direct MIR definition. Such locals are never
+    // assigned scalar facts, which keeps both lattices sound without killing
+    // every unrelated local at each memory write.
+    trackable_locals: Vec<bool>,
 }
 
 impl RangeState {
     pub fn unknown(local_count: usize) -> Self {
+        Self::with_trackable_locals(vec![true; local_count])
+    }
+
+    fn with_trackable_locals(trackable_locals: Vec<bool>) -> Self {
+        let local_count = trackable_locals.len();
         Self {
             locals: vec![IntRangeFact::Unknown; local_count],
+            guaranteed_low_zero_bits: vec![0; local_count],
+            trackable_locals,
         }
     }
 
@@ -79,14 +97,31 @@ impl RangeState {
             Operand::Const(ConstValue::I32(value)) => IntRangeFact::exact(*value),
             Operand::Const(ConstValue::F32(_)) => IntRangeFact::Unknown,
             Operand::Copy(place) | Operand::Move(place) => match place.as_ref() {
-                Place::Local(local) => self.local_fact(*local),
+                Place::Local(local) if self.local_is_trackable(*local) => self.local_fact(*local),
                 Place::Global(_) | Place::Deref(_) | Place::Index { .. } => IntRangeFact::Unknown,
+                Place::Local(_) => IntRangeFact::Unknown,
             },
         }
     }
 
     pub fn operand_is_nonnegative(&self, operand: &Operand) -> bool {
         self.operand_fact(operand).is_nonnegative()
+    }
+
+    /// Returns whether every value represented by `operand` has at least
+    /// `required_bits` trailing zero bits.
+    ///
+    /// `Move` is deliberately rejected: scalar canonicalization must not use a
+    /// consumed value as a reusable path fact. Definitions kill the fact and
+    /// CFG joins retain only bits guaranteed by every incoming edge.
+    pub fn operand_has_guaranteed_low_zero_bits(
+        &self,
+        operand: &Operand,
+        required_bits: u32,
+    ) -> bool {
+        !matches!(operand, Operand::Move(_))
+            && required_bits <= 32
+            && u32::from(self.operand_guaranteed_low_zero_bits(operand)) >= required_bits
     }
 
     pub fn rvalue_fact(&self, rvalue: &Rvalue) -> IntRangeFact {
@@ -120,6 +155,9 @@ impl RangeState {
     }
 
     pub fn mark_local_nonnegative(&mut self, local: LocalId) {
+        if !self.local_is_trackable(local) {
+            return;
+        }
         if let Some(slot) = self.locals.get_mut(local.raw() as usize) {
             *slot = IntRangeFact::Range {
                 min: 0,
@@ -131,16 +169,31 @@ impl RangeState {
     pub fn transfer_statement(&mut self, statement: &Statement) {
         match statement {
             Statement::Assign { place, rvalue } => {
+                self.retire_projected_write_base(place);
+                if let Rvalue::AddressOf(addressed) = rvalue {
+                    self.retire_address_taken_place(addressed);
+                }
+                let low_zero_bits = self.rvalue_guaranteed_low_zero_bits(rvalue);
                 self.update_place(place, self.rvalue_fact(rvalue));
+                self.update_low_zero_bits(place, low_zero_bits);
             }
             Statement::Store { .. } => {}
-            Statement::ZeroInit { place, .. } => self.update_place(place, IntRangeFact::exact(0)),
+            Statement::ZeroInit { place, .. } => {
+                self.retire_projected_write_base(place);
+                self.update_place(place, IntRangeFact::exact(0));
+                self.update_low_zero_bits(place, 32);
+            }
         }
     }
 
     pub fn apply_call_destination(&mut self, destination: Option<&Place>) {
+        // Any local that an unknown callee can reach through a pointer is
+        // already untrackable for this function. The direct ABI destination
+        // is the only scalar definition that remains to apply here.
         if let Some(destination) = destination {
+            self.retire_projected_write_base(destination);
             self.update_place(destination, IntRangeFact::Unknown);
+            self.update_low_zero_bits(destination, 0);
         }
     }
 
@@ -153,26 +206,153 @@ impl RangeState {
                 changed = true;
             }
         }
+        for (current, incoming) in self
+            .guaranteed_low_zero_bits
+            .iter_mut()
+            .zip(incoming.guaranteed_low_zero_bits.iter().copied())
+        {
+            // A bit is guaranteed at a join only when every incoming path
+            // guarantees it. Trailing-zero counts form a min meet lattice.
+            let next = (*current).min(incoming);
+            if next != *current {
+                *current = next;
+                changed = true;
+            }
+        }
+        for index in 0..self.trackable_locals.len() {
+            let incoming_trackable = incoming
+                .trackable_locals
+                .get(index)
+                .copied()
+                .unwrap_or(false);
+            let next = self.trackable_locals[index] && incoming_trackable;
+            if next != self.trackable_locals[index] {
+                self.trackable_locals[index] = next;
+                if let Some(fact) = self.locals.get_mut(index) {
+                    *fact = IntRangeFact::Unknown;
+                }
+                if let Some(low_zero_bits) = self.guaranteed_low_zero_bits.get_mut(index) {
+                    *low_zero_bits = 0;
+                }
+                changed = true;
+            }
+        }
         changed
+    }
+
+    fn operand_guaranteed_low_zero_bits(&self, operand: &Operand) -> u8 {
+        match operand {
+            Operand::Const(ConstValue::I32(value)) => value.trailing_zeros() as u8,
+            Operand::Copy(place) => match place.as_ref() {
+                Place::Local(local) => self
+                    .guaranteed_low_zero_bits
+                    .get(local.raw() as usize)
+                    .copied()
+                    .unwrap_or(0),
+                Place::Global(_) | Place::Deref(_) | Place::Index { .. } => 0,
+            },
+            Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => 0,
+        }
+    }
+
+    fn rvalue_guaranteed_low_zero_bits(&self, rvalue: &Rvalue) -> u8 {
+        // Keep transfer intentionally minimal: constants and scalar copies are
+        // exact, while every other definition kills the fact. Additional
+        // arithmetic transfer needs its own proof and focused tests.
+        match rvalue {
+            Rvalue::Use(operand @ (Operand::Const(ConstValue::I32(_)) | Operand::Copy(_))) => {
+                self.operand_guaranteed_low_zero_bits(operand)
+            }
+            Rvalue::Use(Operand::Const(ConstValue::F32(_)) | Operand::Move(_))
+            | Rvalue::Unary { .. }
+            | Rvalue::Binary { .. }
+            | Rvalue::Cast { .. }
+            | Rvalue::AddressOf(_)
+            | Rvalue::Load(_) => 0,
+        }
     }
 
     fn update_place(&mut self, place: &Place, fact: IntRangeFact) {
         let Place::Local(local) = place else {
             return;
         };
+        if !self.local_is_trackable(*local) {
+            return;
+        }
         if let Some(slot) = self.locals.get_mut(local.raw() as usize) {
             *slot = fact;
         }
     }
 
+    fn update_low_zero_bits(&mut self, place: &Place, low_zero_bits: u8) {
+        let Place::Local(local) = place else {
+            return;
+        };
+        if !self.local_is_trackable(*local) {
+            return;
+        }
+        if let Some(slot) = self.guaranteed_low_zero_bits.get_mut(local.raw() as usize) {
+            *slot = low_zero_bits.min(32);
+        }
+    }
+
+    fn mark_local_low_zero_bits(&mut self, local: LocalId, low_zero_bits: u8) {
+        if !self.local_is_trackable(local) {
+            return;
+        }
+        if let Some(slot) = self.guaranteed_low_zero_bits.get_mut(local.raw() as usize) {
+            *slot = (*slot).max(low_zero_bits.min(32));
+        }
+    }
+
     fn intersect_local(&mut self, local: LocalId, min: i32, max: i32) {
+        if !self.local_is_trackable(local) {
+            return;
+        }
         if let Some(slot) = self.locals.get_mut(local.raw() as usize) {
             *slot = slot.intersect(min, max);
+        }
+    }
+
+    fn local_is_trackable(&self, local: LocalId) -> bool {
+        self.trackable_locals
+            .get(local.raw() as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn retire_address_taken_place(&mut self, place: &Place) {
+        match place {
+            Place::Local(local) => self.retire_local(*local),
+            Place::Index { base, .. } => self.retire_address_taken_place(base),
+            Place::Global(_) | Place::Deref(_) => {}
+        }
+    }
+
+    fn retire_projected_write_base(&mut self, place: &Place) {
+        if let Place::Index { base, .. } = place {
+            self.retire_address_taken_place(base);
+        }
+    }
+
+    fn retire_local(&mut self, local: LocalId) {
+        let index = local.raw() as usize;
+        if let Some(trackable) = self.trackable_locals.get_mut(index) {
+            *trackable = false;
+        }
+        if let Some(fact) = self.locals.get_mut(index) {
+            *fact = IntRangeFact::Unknown;
+        }
+        if let Some(low_zero_bits) = self.guaranteed_low_zero_bits.get_mut(index) {
+            *low_zero_bits = 0;
         }
     }
 }
 
 fn join_local_fact(current: IntRangeFact, incoming: IntRangeFact) -> IntRangeFact {
+    // PERF: Keep the wider fact when one range contains the other. This lets a loop
+    // header widen from an exact entry value to a branch-bounded recurrence in one
+    // step, without the iteration-proportional convergence cost of a general hull.
     match (current, incoming) {
         (IntRangeFact::Unknown, _) | (_, IntRangeFact::Unknown) => IntRangeFact::Unknown,
         (
@@ -182,6 +362,13 @@ fn join_local_fact(current: IntRangeFact, incoming: IntRangeFact) -> IntRangeFac
                 max: incoming_max,
             },
         ) if min <= incoming_min && incoming_max <= max => current,
+        (
+            IntRangeFact::Range { min, max },
+            incoming @ IntRangeFact::Range {
+                min: incoming_min,
+                max: incoming_max,
+            },
+        ) if incoming_min <= min && max <= incoming_max => incoming,
         (IntRangeFact::Range { .. }, IntRangeFact::Range { .. }) => IntRangeFact::Unknown,
     }
 }
@@ -196,9 +383,12 @@ const MAX_RANGE_STATE_CELLS: usize = 1_000_000;
 impl RangeFacts {
     pub fn new(function: &MirFunction) -> Self {
         let state_cells = function.blocks.len().checked_mul(function.locals.len());
-        // Range facts store one fact per local for each reachable block state.
-        // Very large generated functions are better handled conservatively than
-        // spending seconds building a mostly-unknown state matrix.
+        // Range facts store one composite cell per local and reachable block:
+        // an interval, one low-zero byte, and a packed trackability bit. Keep
+        // the existing cell cap because the interval vector still dominates
+        // memory; the added lattices remain bounded by the same product.
+        // Very large generated functions are better handled conservatively
+        // than spending seconds building a mostly-unknown state matrix.
         if state_cells.is_none_or(|cells| cells > MAX_RANGE_STATE_CELLS) {
             return Self {
                 in_states: vec![None; function.blocks.len()],
@@ -210,7 +400,9 @@ impl RangeFacts {
         if entry_index >= in_states.len() {
             return Self { in_states };
         }
-        in_states[entry_index] = Some(RangeState::unknown(function.locals.len()));
+        in_states[entry_index] = Some(RangeState::with_trackable_locals(
+            function_trackable_locals(function),
+        ));
         let mut worklist = vec![function.entry];
 
         while let Some(block_id) = worklist.pop() {
@@ -252,6 +444,52 @@ impl RangeFacts {
     }
 }
 
+fn function_trackable_locals(function: &MirFunction) -> Vec<bool> {
+    let mut trackable = vec![true; function.locals.len()];
+    for (_, block) in function.blocks.iter() {
+        for statement in &block.statements {
+            match statement {
+                Statement::Assign { place, rvalue } => {
+                    mark_projected_write_base(place, &mut trackable);
+                    if let Rvalue::AddressOf(addressed) = rvalue {
+                        mark_address_taken_place(addressed, &mut trackable);
+                    }
+                }
+                Statement::ZeroInit { place, .. } => {
+                    mark_projected_write_base(place, &mut trackable);
+                }
+                Statement::Store { .. } => {}
+            }
+        }
+        if let Terminator::Call {
+            destination: Some(destination),
+            ..
+        } = &block.terminator
+        {
+            mark_projected_write_base(destination, &mut trackable);
+        }
+    }
+    trackable
+}
+
+fn mark_address_taken_place(place: &Place, trackable: &mut [bool]) {
+    match place {
+        Place::Local(local) => {
+            if let Some(slot) = trackable.get_mut(local.raw() as usize) {
+                *slot = false;
+            }
+        }
+        Place::Index { base, .. } => mark_address_taken_place(base, trackable),
+        Place::Global(_) | Place::Deref(_) => {}
+    }
+}
+
+fn mark_projected_write_base(place: &Place, trackable: &mut [bool]) {
+    if let Place::Index { base, .. } = place {
+        mark_address_taken_place(base, trackable);
+    }
+}
+
 fn successor_states(block: &BasicBlock, state: &RangeState) -> Vec<(BasicBlockId, RangeState)> {
     match &block.terminator {
         Terminator::Goto(target) => vec![(*target, state.clone())],
@@ -269,8 +507,24 @@ fn successor_states(block: &BasicBlock, state: &RangeState) -> Vec<(BasicBlockId
             }
             let mut false_state = state.clone();
             let mut true_state = state.clone();
-            if let Some(rvalue) = switch_discr_def(block, discr) {
-                refine_comparison(rvalue, &mut false_state, &mut true_state);
+            if let Some(condition) = resolve_switch_condition(block, discr, state) {
+                let (comparison_false_state, comparison_true_state) = if condition.inverted {
+                    (&mut true_state, &mut false_state)
+                } else {
+                    (&mut false_state, &mut true_state)
+                };
+                refine_comparison(
+                    condition.comparison,
+                    &mut *comparison_false_state,
+                    &mut *comparison_true_state,
+                );
+                refine_power_of_two_divisibility(
+                    block,
+                    condition.comparison_index,
+                    condition.comparison,
+                    &mut *comparison_false_state,
+                    &mut *comparison_true_state,
+                );
             }
             vec![(*false_target, false_state), (*true_target, true_state)]
         }
@@ -297,23 +551,277 @@ fn successor_states(block: &BasicBlock, state: &RangeState) -> Vec<(BasicBlockId
     }
 }
 
-fn switch_discr_def<'a>(block: &'a BasicBlock, discr: &Operand) -> Option<&'a Rvalue> {
-    let (Operand::Copy(place) | Operand::Move(place)) = discr else {
+const MAX_SWITCH_CONDITION_CHAIN: usize = 8;
+
+#[derive(Debug, Clone, Copy)]
+struct ResolvedSwitchCondition<'a> {
+    comparison: &'a Rvalue,
+    comparison_index: usize,
+    inverted: bool,
+}
+
+/// Resolves the block-local boolean wrappers feeding a `SwitchBool`.
+///
+/// The statement index is part of the value identity: following a copy from
+/// its use point must find the last definition *before that use*, not a later
+/// reassignment of the same local.  The final comparison's inputs must also
+/// remain unchanged until the terminator because `RangeState` describes their
+/// values at the end of the block.
+fn resolve_switch_condition<'a>(
+    block: &'a BasicBlock,
+    discr: &Operand,
+    state: &RangeState,
+) -> Option<ResolvedSwitchCondition<'a>> {
+    let Operand::Copy(place) = discr else {
         return None;
     };
     let Place::Local(discr_local) = place.as_ref() else {
         return None;
     };
-    block.statements.iter().rev().find_map(|statement| {
-        let Statement::Assign {
-            place: Place::Local(dst),
-            rvalue,
-        } = statement
-        else {
+    resolve_condition_local(
+        block,
+        *discr_local,
+        block.statements.len(),
+        MAX_SWITCH_CONDITION_CHAIN,
+        state,
+    )
+}
+
+fn resolve_condition_local<'a>(
+    block: &'a BasicBlock,
+    local: LocalId,
+    before: usize,
+    remaining: usize,
+    state: &RangeState,
+) -> Option<ResolvedSwitchCondition<'a>> {
+    if remaining == 0 || !state.local_is_trackable(local) {
+        return None;
+    }
+    let (definition_index, rvalue) = reaching_local_rvalue(block, local, before)?;
+    resolve_condition_rvalue(block, definition_index, local, rvalue, remaining - 1, state)
+}
+
+fn resolve_condition_rvalue<'a>(
+    block: &'a BasicBlock,
+    definition_index: usize,
+    definition_local: LocalId,
+    rvalue: &'a Rvalue,
+    remaining: usize,
+    state: &RangeState,
+) -> Option<ResolvedSwitchCondition<'a>> {
+    if let Rvalue::Use(Operand::Copy(place)) = rvalue {
+        let Place::Local(source) = place.as_ref() else {
             return None;
         };
-        (*dst == *discr_local).then_some(rvalue)
-    })
+        return resolve_condition_local(block, *source, definition_index, remaining, state);
+    }
+
+    if let Some((source, wrapper_inverts)) = boolean_zero_wrapper(rvalue) {
+        // PERF: HIR boolean normalization commonly produces
+        // `cmp; normalized = ne cmp, 0; switch normalized`.  Peeling that
+        // bounded, straight-line chain lets the existing RangeFacts consumer
+        // prove non-negativity and replace hot signed power-of-two remainder
+        // sequences with one `andi`, without adding a new scalar rewrite.
+        if let Some(mut condition) =
+            resolve_condition_local(block, source, definition_index, remaining, state)
+        {
+            condition.inverted ^= wrapper_inverts;
+            return Some(condition);
+        }
+    }
+
+    is_refinable_comparison(rvalue)
+        .then(|| ResolvedSwitchCondition {
+            comparison: rvalue,
+            comparison_index: definition_index,
+            inverted: false,
+        })
+        .filter(|_| {
+            comparison_inputs_stable(block, definition_index, definition_local, rvalue, state)
+        })
+}
+
+fn reaching_local_rvalue(
+    block: &BasicBlock,
+    local: LocalId,
+    before: usize,
+) -> Option<(usize, &Rvalue)> {
+    for (index, statement) in block.statements[..before].iter().enumerate().rev() {
+        match statement {
+            Statement::Assign {
+                place: Place::Local(destination),
+                rvalue,
+            } if *destination == local => return Some((index, rvalue)),
+            Statement::ZeroInit {
+                place: Place::Local(destination),
+                ..
+            } if *destination == local => return None,
+            Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => {}
+        }
+    }
+    None
+}
+
+fn boolean_zero_wrapper(rvalue: &Rvalue) -> Option<(LocalId, bool)> {
+    let Rvalue::Binary {
+        op,
+        lhs,
+        rhs,
+        ty: ScalarType::I32,
+    } = rvalue
+    else {
+        return None;
+    };
+    if !matches!(op, MirBinaryOp::Eq | MirBinaryOp::Ne) {
+        return None;
+    }
+    let source = match (copy_local_operand(lhs), operand_const_i32(rhs)) {
+        (Some(local), Some(0)) => Some(local),
+        _ => match (operand_const_i32(lhs), copy_local_operand(rhs)) {
+            (Some(0), Some(local)) => Some(local),
+            _ => None,
+        },
+    }?;
+    Some((source, *op == MirBinaryOp::Eq))
+}
+
+fn is_refinable_comparison(rvalue: &Rvalue) -> bool {
+    let Rvalue::Binary {
+        op,
+        lhs,
+        rhs,
+        ty: ScalarType::I32,
+    } = rvalue
+    else {
+        return false;
+    };
+    matches!(
+        op,
+        MirBinaryOp::Eq
+            | MirBinaryOp::Ne
+            | MirBinaryOp::Lt
+            | MirBinaryOp::Le
+            | MirBinaryOp::Gt
+            | MirBinaryOp::Ge
+    ) && !matches!(lhs, Operand::Move(_))
+        && !matches!(rhs, Operand::Move(_))
+}
+
+fn comparison_inputs_stable(
+    block: &BasicBlock,
+    definition_index: usize,
+    definition_local: LocalId,
+    rvalue: &Rvalue,
+    state: &RangeState,
+) -> bool {
+    let Rvalue::Binary { lhs, rhs, .. } = rvalue else {
+        return false;
+    };
+    [lhs, rhs]
+        .into_iter()
+        .filter_map(|operand| copy_local_operand(operand))
+        .all(|local| {
+            state.local_is_trackable(local)
+                && local != definition_local
+                && !block.statements[definition_index + 1..]
+                    .iter()
+                    .any(|statement| statement_directly_defines_local(statement, local))
+        })
+}
+
+fn statement_directly_defines_local(statement: &Statement, local: LocalId) -> bool {
+    matches!(
+        statement,
+        Statement::Assign {
+            place: Place::Local(destination),
+            ..
+        } | Statement::ZeroInit {
+            place: Place::Local(destination),
+            ..
+        } if *destination == local
+    )
+}
+
+fn copy_local_operand(operand: &Operand) -> Option<LocalId> {
+    let Operand::Copy(place) = operand else {
+        return None;
+    };
+    let Place::Local(local) = place.as_ref() else {
+        return None;
+    };
+    Some(*local)
+}
+
+/// Adds an exact divisibility fact only to the edge where a stable signed
+/// remainder is known to be zero.
+///
+/// For two's-complement i32, `x % 2^k == 0` proves the low `k` bits of `x`
+/// are zero even when `x` is negative. The dividend must retain the value used
+/// by the remainder through the terminator; otherwise the branch describes an
+/// old value and cannot justify a later division of the redefined local.
+fn refine_power_of_two_divisibility(
+    block: &BasicBlock,
+    comparison_index: usize,
+    comparison: &Rvalue,
+    false_state: &mut RangeState,
+    true_state: &mut RangeState,
+) {
+    let Rvalue::Binary {
+        op,
+        lhs,
+        rhs,
+        ty: ScalarType::I32,
+    } = comparison
+    else {
+        return;
+    };
+    if !matches!(op, MirBinaryOp::Eq | MirBinaryOp::Ne) {
+        return;
+    }
+    let remainder = match (copy_local_operand(lhs), operand_const_i32(rhs)) {
+        (Some(remainder), Some(0)) => remainder,
+        _ => match (operand_const_i32(lhs), copy_local_operand(rhs)) {
+            (Some(0), Some(remainder)) => remainder,
+            _ => return,
+        },
+    };
+    let Some((remainder_index, remainder_rvalue)) =
+        reaching_local_rvalue(block, remainder, comparison_index)
+    else {
+        return;
+    };
+    let Rvalue::Binary {
+        op: MirBinaryOp::Rem,
+        lhs: Operand::Copy(dividend_place),
+        rhs: Operand::Const(ConstValue::I32(divisor)),
+        ty: ScalarType::I32,
+    } = remainder_rvalue
+    else {
+        return;
+    };
+    let Place::Local(dividend) = dividend_place.as_ref() else {
+        return;
+    };
+    if *divisor <= 1 || (*divisor & (*divisor - 1)) != 0 {
+        return;
+    }
+    if block.statements[remainder_index + 1..]
+        .iter()
+        .any(|statement| statement_directly_defines_local(statement, *dividend))
+    {
+        return;
+    }
+
+    let exact_state = if *op == MirBinaryOp::Eq {
+        true_state
+    } else {
+        false_state
+    };
+    // PERF: This edge fact lets the scalar divisor rule replace the hot
+    // four-instruction signed power-of-two bias sequence with one arithmetic
+    // shift. Join=min and definition kills prevent the proof from leaking to
+    // paths or values not controlled by this zero-remainder edge.
+    exact_state.mark_local_low_zero_bits(*dividend, divisor.trailing_zeros() as u8);
 }
 
 fn refine_comparison(rvalue: &Rvalue, false_state: &mut RangeState, true_state: &mut RangeState) {
@@ -649,5 +1157,39 @@ fn operand_const_i32(operand: &Operand) -> Option<i32> {
     match operand {
         Operand::Const(ConstValue::I32(value)) => Some(*value),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_state_join_preserves_pathwise_address_exposure() {
+        let x = LocalId::from_raw(0);
+        let pointer = LocalId::from_raw(1);
+        let mut tracked = RangeState::unknown(2);
+        tracked.transfer_statement(&Statement::Assign {
+            place: Place::Local(x),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(8))),
+        });
+        let mut exposed = RangeState::unknown(2);
+        exposed.transfer_statement(&Statement::Assign {
+            place: Place::Local(pointer),
+            rvalue: Rvalue::AddressOf(Place::Local(x)),
+        });
+
+        assert!(tracked.join_into(&exposed));
+        // Once either predecessor exposes x, later direct definitions must not
+        // make it trackable again: a joined pointer may still store through it.
+        tracked.transfer_statement(&Statement::Assign {
+            place: Place::Local(x),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(8))),
+        });
+        assert_eq!(tracked.local_fact(x), IntRangeFact::Unknown);
+        assert!(!tracked.operand_has_guaranteed_low_zero_bits(
+            &Operand::Copy(Box::new(Place::Local(x))),
+            1,
+        ));
     }
 }

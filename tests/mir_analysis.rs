@@ -5,7 +5,7 @@ use starlight_compiler::mir::analysis::memory_ssa::{
     MemoryAccess, MemoryAccessKind, MemoryLocation, MemoryPhiId, MemoryPhiIncoming, MemorySsaLite,
     ReachingMemoryDef,
 };
-use starlight_compiler::mir::analysis::range::{IntRangeFact, RangeFacts};
+use starlight_compiler::mir::analysis::range::{IntRangeFact, RangeFacts, RangeState};
 use starlight_compiler::mir::analysis::scev::{ScevAnalysis, ScevValue};
 use starlight_compiler::mir::analysis::{Cfg, DominatorTree, LoopInfo, LoopNestAnalysis};
 use starlight_compiler::mir::ssa::SsaLitePlan;
@@ -883,6 +883,691 @@ fn range_facts_refine_i32_branch_conditions() {
             min: i32::MIN,
             max: 9
         }
+    );
+}
+
+#[test]
+fn range_state_rejects_consumed_operands_for_divisibility() {
+    let local = LocalId::from_raw(0);
+    let mut state = RangeState::unknown(1);
+    state.transfer_statement(&Statement::Assign {
+        place: Place::Local(local),
+        rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(8))),
+    });
+
+    assert!(state.operand_has_guaranteed_low_zero_bits(
+        &Operand::Copy(Box::new(Place::Local(local))),
+        3,
+    ));
+    assert!(
+        !state.operand_has_guaranteed_low_zero_bits(
+            &Operand::Move(Box::new(Place::Local(local))),
+            0,
+        ),
+        "Move must be rejected even when the requested bit count is zero"
+    );
+}
+
+#[test]
+fn range_state_dynamically_retires_exposed_locals() {
+    let addressed = LocalId::from_raw(0);
+    let projected = LocalId::from_raw(1);
+    let call_projected = LocalId::from_raw(2);
+    let pointer = LocalId::from_raw(3);
+    let mut state = RangeState::unknown(4);
+    for local in [addressed, projected, call_projected] {
+        state.transfer_statement(&Statement::Assign {
+            place: Place::Local(local),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(8))),
+        });
+    }
+
+    state.transfer_statement(&Statement::Assign {
+        place: Place::Local(pointer),
+        rvalue: Rvalue::AddressOf(Place::Local(addressed)),
+    });
+    state.transfer_statement(&Statement::Store {
+        address: Operand::Copy(Box::new(Place::Local(pointer))),
+        value: Operand::Const(ConstValue::I32(-7)),
+        ty: ScalarType::I32,
+    });
+    state.transfer_statement(&Statement::ZeroInit {
+        place: Place::Index {
+            base: Box::new(Place::Local(projected)),
+            index: Operand::Const(ConstValue::I32(0)),
+            stride: 1,
+            element: ScalarType::I32,
+        },
+        elements: 1,
+        element: ScalarType::I32,
+    });
+    state.apply_call_destination(Some(&Place::Index {
+        base: Box::new(Place::Local(call_projected)),
+        index: Operand::Const(ConstValue::I32(0)),
+        stride: 1,
+        element: ScalarType::I32,
+    }));
+
+    for local in [addressed, projected, call_projected] {
+        assert_eq!(state.local_fact(local), IntRangeFact::Unknown);
+        assert!(!state.operand_has_guaranteed_low_zero_bits(
+            &Operand::Copy(Box::new(Place::Local(local))),
+            1,
+        ));
+    }
+}
+
+#[test]
+fn range_facts_do_not_track_projected_zero_or_call_destination_roots() {
+    let mut locals = Arena::new();
+    let zero_root = push_local(&mut locals, "zero_root", MirType::I32, None);
+    let call_root = push_local(&mut locals, "call_root", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(zero_root),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(8))),
+            },
+            Statement::Assign {
+                place: Place::Local(call_root),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(8))),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+    // Keep both projected writes unreachable from entry. Only the function-wide
+    // scanner can retire their roots at the observed bb1 state; dynamic transfer
+    // never visits this sibling fixture.
+    blocks.push(BasicBlock {
+        statements: vec![Statement::ZeroInit {
+            place: Place::Index {
+                base: Box::new(Place::Local(zero_root)),
+                index: Operand::Const(ConstValue::I32(0)),
+                stride: 1,
+                element: ScalarType::I32,
+            },
+            elements: 1,
+            element: ScalarType::I32,
+        }],
+        terminator: Terminator::Call {
+            callee: SymbolId::from_raw(1),
+            args: Vec::new(),
+            destination: Some(Place::Index {
+                base: Box::new(Place::Local(call_root)),
+                index: Operand::Const(ConstValue::I32(0)),
+                stride: 1,
+                element: ScalarType::I32,
+            }),
+            target: BasicBlockId::from_raw(3),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::Void,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+    let facts = RangeFacts::new(&function);
+    let Some(state) = facts.in_state(BasicBlockId::from_raw(1)) else {
+        panic!("missing observed state");
+    };
+
+    for local in [zero_root, call_root] {
+        assert_eq!(state.local_fact(local), IntRangeFact::Unknown);
+        assert!(!state.operand_has_guaranteed_low_zero_bits(
+            &Operand::Copy(Box::new(Place::Local(local))),
+            1,
+        ));
+    }
+}
+
+#[test]
+fn range_facts_do_not_resolve_an_address_taken_condition() {
+    let mut locals = Arena::new();
+    let x = push_local(&mut locals, "x", MirType::I32, None);
+    let condition = push_local(&mut locals, "condition", MirType::I32, None);
+    let pointer = push_local(
+        &mut locals,
+        "pointer",
+        MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+        None,
+    );
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(condition),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Ge,
+                    lhs: Operand::Copy(Box::new(Place::Local(x))),
+                    rhs: Operand::Const(ConstValue::I32(0)),
+                    ty: ScalarType::I32,
+                },
+            },
+            Statement::Assign {
+                place: Place::Local(pointer),
+                rvalue: Rvalue::AddressOf(Place::Local(condition)),
+            },
+            Statement::Store {
+                address: Operand::Copy(Box::new(Place::Local(pointer))),
+                value: Operand::Const(ConstValue::I32(1)),
+                ty: ScalarType::I32,
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(condition))),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    for _ in 0..2 {
+        blocks.push(BasicBlock {
+            statements: Vec::new(),
+            terminator: Terminator::Return(None),
+        });
+    }
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::Void,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+    let facts = RangeFacts::new(&function);
+
+    for block in [BasicBlockId::from_raw(1), BasicBlockId::from_raw(2)] {
+        assert_eq!(
+            facts.in_state(block).map(|state| state.local_fact(x)),
+            Some(IntRangeFact::Unknown),
+            "a stored condition cannot refine the value used by its old definition"
+        );
+    }
+}
+
+#[test]
+fn range_facts_refine_through_copy_and_ne_zero_boolean_wrappers() {
+    let mut locals = Arena::new();
+    let x = push_local(&mut locals, "x", MirType::I32, None);
+    let comparison = push_local(&mut locals, "comparison", MirType::I32, None);
+    let copied = push_local(&mut locals, "copied", MirType::I32, None);
+    let normalized = push_local(&mut locals, "normalized", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(comparison),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Lt,
+                    lhs: Operand::Copy(Box::new(Place::Local(x))),
+                    rhs: Operand::Const(ConstValue::I32(48)),
+                    ty: ScalarType::I32,
+                },
+            },
+            Statement::Assign {
+                place: Place::Local(copied),
+                rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(comparison)))),
+            },
+            Statement::Assign {
+                place: Place::Local(normalized),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Ne,
+                    lhs: Operand::Copy(Box::new(Place::Local(copied))),
+                    rhs: Operand::Const(ConstValue::I32(0)),
+                    ty: ScalarType::I32,
+                },
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(normalized))),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::Void,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+
+    let facts = RangeFacts::new(&function);
+    assert_eq!(
+        facts
+            .in_state(BasicBlockId::from_raw(1))
+            .map(|state| state.local_fact(x)),
+        Some(IntRangeFact::Range {
+            min: 48,
+            max: i32::MAX,
+        })
+    );
+    assert_eq!(
+        facts
+            .in_state(BasicBlockId::from_raw(2))
+            .map(|state| state.local_fact(x)),
+        Some(IntRangeFact::Range {
+            min: i32::MIN,
+            max: 47,
+        })
+    );
+}
+
+#[test]
+fn range_facts_keep_a_branch_bound_after_a_loop_header_widens() {
+    let mut locals = Arena::new();
+    let x = push_local(&mut locals, "x", MirType::I32, None);
+    let comparison = push_local(&mut locals, "comparison", MirType::I32, None);
+    let normalized = push_local(&mut locals, "normalized", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(x),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(0))),
+        }],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(comparison),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Lt,
+                    lhs: Operand::Copy(Box::new(Place::Local(x))),
+                    rhs: Operand::Const(ConstValue::I32(64)),
+                    ty: ScalarType::I32,
+                },
+            },
+            Statement::Assign {
+                place: Place::Local(normalized),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Ne,
+                    lhs: Operand::Copy(Box::new(Place::Local(comparison))),
+                    rhs: Operand::Const(ConstValue::I32(0)),
+                    ty: ScalarType::I32,
+                },
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(normalized))),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(x),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(1))),
+        }],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::Void,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+
+    let facts = RangeFacts::new(&function);
+    assert_eq!(
+        facts
+            .in_state(BasicBlockId::from_raw(2))
+            .map(|state| state.local_fact(x)),
+        Some(IntRangeFact::Range {
+            min: i32::MIN,
+            max: 63,
+        }),
+        "the broader true-edge range must subsume the first exact iteration"
+    );
+}
+
+#[test]
+fn range_facts_invert_eq_zero_boolean_wrapper_edges() {
+    let mut locals = Arena::new();
+    let x = push_local(&mut locals, "x", MirType::I32, None);
+    let comparison = push_local(&mut locals, "comparison", MirType::I32, None);
+    let inverted = push_local(&mut locals, "inverted", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(comparison),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Lt,
+                    lhs: Operand::Copy(Box::new(Place::Local(x))),
+                    rhs: Operand::Const(ConstValue::I32(48)),
+                    ty: ScalarType::I32,
+                },
+            },
+            Statement::Assign {
+                place: Place::Local(inverted),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Eq,
+                    lhs: Operand::Copy(Box::new(Place::Local(comparison))),
+                    rhs: Operand::Const(ConstValue::I32(0)),
+                    ty: ScalarType::I32,
+                },
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(inverted))),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::Void,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+
+    let facts = RangeFacts::new(&function);
+    assert_eq!(
+        facts
+            .in_state(BasicBlockId::from_raw(1))
+            .map(|state| state.local_fact(x)),
+        Some(IntRangeFact::Range {
+            min: i32::MIN,
+            max: 47,
+        })
+    );
+    assert_eq!(
+        facts
+            .in_state(BasicBlockId::from_raw(2))
+            .map(|state| state.local_fact(x)),
+        Some(IntRangeFact::Range {
+            min: 48,
+            max: i32::MAX,
+        })
+    );
+}
+
+#[test]
+fn range_facts_do_not_refine_a_redefined_comparison_input() {
+    let mut locals = Arena::new();
+    let x = push_local(&mut locals, "x", MirType::I32, None);
+    let comparison = push_local(&mut locals, "comparison", MirType::I32, None);
+    let normalized = push_local(&mut locals, "normalized", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(comparison),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Lt,
+                    lhs: Operand::Copy(Box::new(Place::Local(x))),
+                    rhs: Operand::Const(ConstValue::I32(48)),
+                    ty: ScalarType::I32,
+                },
+            },
+            Statement::Assign {
+                place: Place::Local(normalized),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Ne,
+                    lhs: Operand::Copy(Box::new(Place::Local(comparison))),
+                    rhs: Operand::Const(ConstValue::I32(0)),
+                    ty: ScalarType::I32,
+                },
+            },
+            Statement::Assign {
+                place: Place::Local(x),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(0))),
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(normalized))),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::Void,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+
+    let facts = RangeFacts::new(&function);
+    for block in [BasicBlockId::from_raw(1), BasicBlockId::from_raw(2)] {
+        assert_eq!(
+            facts.in_state(block).map(|state| state.local_fact(x)),
+            Some(IntRangeFact::exact(0)),
+            "the switch observes the old x, but successor state contains the reassigned x"
+        );
+    }
+}
+
+#[test]
+fn range_facts_do_not_refine_a_self_overwriting_comparison() {
+    let mut locals = Arena::new();
+    let x = push_local(&mut locals, "x", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(x),
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::Lt,
+                lhs: Operand::Copy(Box::new(Place::Local(x))),
+                rhs: Operand::Const(ConstValue::I32(48)),
+                ty: ScalarType::I32,
+            },
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(x))),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::Void,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+
+    let facts = RangeFacts::new(&function);
+    for block in [BasicBlockId::from_raw(1), BasicBlockId::from_raw(2)] {
+        assert_eq!(
+            facts.in_state(block).map(|state| state.local_fact(x)),
+            Some(IntRangeFact::bool()),
+            "the comparison overwrites x, so its historical input cannot refine current x"
+        );
+    }
+}
+
+#[test]
+fn range_facts_compose_nested_wrapped_bounds_for_arithmetic() {
+    let mut locals = Arena::new();
+    let x = push_local(&mut locals, "x", MirType::I32, None);
+    let less_64 = push_local(&mut locals, "less_64", MirType::I32, None);
+    let norm_64 = push_local(&mut locals, "norm_64", MirType::I32, None);
+    let less_16 = push_local(&mut locals, "less_16", MirType::I32, None);
+    let norm_16 = push_local(&mut locals, "norm_16", MirType::I32, None);
+    let less_32 = push_local(&mut locals, "less_32", MirType::I32, None);
+    let norm_32 = push_local(&mut locals, "norm_32", MirType::I32, None);
+    let less_48 = push_local(&mut locals, "less_48", MirType::I32, None);
+    let norm_48 = push_local(&mut locals, "norm_48", MirType::I32, None);
+    let product = push_local(&mut locals, "product", MirType::I32, None);
+    let remainder = push_local(&mut locals, "remainder", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    for (less, normalized, bound, false_target, true_target) in [
+        (less_64, norm_64, 64, 5, 1),
+        (less_16, norm_16, 16, 2, 5),
+        (less_32, norm_32, 32, 3, 5),
+        (less_48, norm_48, 48, 4, 5),
+    ] {
+        blocks.push(BasicBlock {
+            statements: vec![
+                Statement::Assign {
+                    place: Place::Local(less),
+                    rvalue: Rvalue::Binary {
+                        op: MirBinaryOp::Lt,
+                        lhs: Operand::Copy(Box::new(Place::Local(x))),
+                        rhs: Operand::Const(ConstValue::I32(bound)),
+                        ty: ScalarType::I32,
+                    },
+                },
+                Statement::Assign {
+                    place: Place::Local(normalized),
+                    rvalue: Rvalue::Binary {
+                        op: MirBinaryOp::Ne,
+                        lhs: Operand::Copy(Box::new(Place::Local(less))),
+                        rhs: Operand::Const(ConstValue::I32(0)),
+                        ty: ScalarType::I32,
+                    },
+                },
+            ],
+            terminator: Terminator::SwitchBool {
+                discr: Operand::Copy(Box::new(Place::Local(normalized))),
+                false_target: BasicBlockId::from_raw(false_target),
+                true_target: BasicBlockId::from_raw(true_target),
+            },
+        });
+    }
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(product),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Mul,
+                    lhs: Operand::Const(ConstValue::I32(7)),
+                    rhs: Operand::Copy(Box::new(Place::Local(x))),
+                    ty: ScalarType::I32,
+                },
+            },
+            Statement::Assign {
+                place: Place::Local(remainder),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Rem,
+                    lhs: Operand::Copy(Box::new(Place::Local(product))),
+                    rhs: Operand::Const(ConstValue::I32(16)),
+                    ty: ScalarType::I32,
+                },
+            },
+        ],
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(remainder))))),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::I32,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+    let facts = RangeFacts::new(&function);
+    let Some(mut state) = facts.in_state(BasicBlockId::from_raw(4)).cloned() else {
+        panic!("missing x in [48, 64) path");
+    };
+    assert_eq!(
+        state.local_fact(x),
+        IntRangeFact::Range { min: 48, max: 63 }
+    );
+    state.transfer_statement(
+        &function
+            .blocks
+            .get(BasicBlockId::from_raw(4))
+            .unwrap()
+            .statements[0],
+    );
+    assert_eq!(
+        state.local_fact(product),
+        IntRangeFact::Range { min: 336, max: 441 }
     );
 }
 
