@@ -1,5 +1,7 @@
 pub mod bool_branch;
 pub mod bool_canonical;
+#[path = "ipo/bounded_power_ladder.rs"]
+pub mod bounded_power_ladder;
 #[path = "memory/bounded_sroa.rs"]
 pub mod bounded_sroa;
 #[path = "ipo/pure_call_cse.rs"]

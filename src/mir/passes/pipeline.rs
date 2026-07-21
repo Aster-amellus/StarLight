@@ -1,5 +1,5 @@
 use crate::mir::passes::{
-    MirPass, bool_branch, bool_canonical, bounded_sroa, call_cse, cfg,
+    MirPass, bool_branch, bool_canonical, bounded_power_ladder, bounded_sroa, call_cse, cfg,
     const_fold, copy_prop, cse_local, dead_store, dead_temp, defer_zero_init, dominated_load_cse,
     function_dce, global_initializer_store_elim, if_to_switch, inline_const_return, inline_small,
     load_materialize, load_store, loop_bitwise_digit_reduction, loop_first_guard,
@@ -51,6 +51,10 @@ fn ipo_cleanup() -> Vec<Box<dyn MirPass>> {
         // PERF: Spend one linear MIR scan to remove identical pure calls before inlining clones
         // their bodies. PureCallCse's purity and argument-kill checks prove reuse; late CSE stays.
         Box::new(call_cse::PureCallCse),
+        // PERF: Collapse complete power-of-two return ladders while they are
+        // still visible as whole functions. Folding before InlineSmall avoids
+        // cloning a dependent branch/jump-table CFG into every call site.
+        Box::new(bounded_power_ladder::BoundedPowerLadderReduction),
         Box::new(inline_small::InlineSmall),
         Box::new(tail_recursion::TailRecursionElim),
         Box::new(inline_small::InlineSelfRecursiveOnce),
