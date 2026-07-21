@@ -9,7 +9,10 @@ use crate::mir::core::expr::{const_i32, copy_local};
 use crate::mir::core::liveness::peak_integer_pressure;
 use crate::mir::core::loop_shape::unique_goto_preheader;
 use crate::mir::core::remap::{LocalMap, remap_operand, remap_statement};
-use crate::mir::core::visit::{statement_reads_local, terminator_reads_local};
+use crate::mir::core::visit::{
+    statement_reads_local, terminator_reads_local, visit_statement_use_locals,
+    visit_terminator_use_locals,
+};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
@@ -29,6 +32,17 @@ pub struct LoopUnrollAndJam;
 // load value; the original product/add temporaries are reused lane by lane.
 const MAX_GROUPED_MIR_INTEGER_PRESSURE: usize = 20;
 const MAX_NEW_GROUPED_INTEGER_LIVE: usize = 7;
+// PERF: The staged guards and the jammed loop's three extra address cursors
+// each add at most three integer values at their respective pressure peak;
+// row indices die after the cursor seeds are formed. Reserve the same five
+// integer registers as the reduction path.
+const MAX_NEW_POINTWISE_INTEGER_LIVE: usize = 3;
+// PERF: LICM may turn the four lane-private factors plus the shared row value
+// into five loop-carried FPR values. Keep eight of RV64's 32 FPRs available for
+// lowering and short-lived arithmetic results; final assembly remains the
+// authoritative spill gate.
+const MAX_GROUPED_MIR_FLOAT_LOCALS: usize = 24;
+const MAX_NEW_POINTWISE_FLOAT_LIVE: usize = 5;
 const JAM_FACTOR: i32 = 4;
 const LAST_LANE_OFFSET: i32 = JAM_FACTOR - 1;
 
@@ -105,7 +119,19 @@ impl Reject {
 }
 
 #[derive(Clone)]
-struct Candidate {
+enum Candidate {
+    Reduction(ReductionCandidate),
+    Pointwise(PointwiseCandidate),
+}
+
+impl Candidate {
+    const fn is_pointwise(&self) -> bool {
+        matches!(self, Self::Pointwise(_))
+    }
+}
+
+#[derive(Clone)]
+struct ReductionCandidate {
     outer_preheader: BasicBlockId,
     outer_header: BasicBlockId,
     outer_condition: LocalId,
@@ -122,6 +148,28 @@ struct Candidate {
     lane_zero_accumulate: Vec<Statement>,
     inner_update: Vec<Statement>,
     output: Statement,
+    outer_update_temp: LocalId,
+}
+
+#[derive(Clone)]
+struct PointwiseCandidate {
+    outer_preheader: BasicBlockId,
+    outer_header: BasicBlockId,
+    outer_condition: LocalId,
+    inner_condition_statements: Vec<Statement>,
+    inner_condition: LocalId,
+    outer_induction: LocalId,
+    bound: Operand,
+    inner_initializers: Vec<Statement>,
+    product: LocalId,
+    common_seed: Place,
+    output_seed: Place,
+    lane_operand: Operand,
+    common_is_lhs: bool,
+    address: LocalId,
+    result_statement: Statement,
+    store_statement: Statement,
+    inner_update: Vec<Statement>,
     outer_update_temp: LocalId,
 }
 
@@ -147,10 +195,16 @@ fn optimize_function(
         };
 
         counters.inc("nests_seen");
-        match match_candidate(function, analyses, outer_loop, inner_loop) {
+        match match_candidate(
+            function, analyses, outer_id, *inner_id, outer_loop, inner_loop,
+        ) {
             Ok(candidate) => {
+                let pointwise = candidate.is_pointwise();
                 apply_candidate(function, candidate)?;
                 counters.inc("rewrites");
+                if pointwise {
+                    counters.inc("pointwise_rewrites");
+                }
                 // The snapshot describes the pre-rewrite CFG. Stop after one
                 // nest in this function so no later candidate consumes stale
                 // loop, dominance, or SCEV facts.
@@ -171,9 +225,26 @@ fn optimize_function(
 fn match_candidate(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
+    outer_id: usize,
+    inner_id: usize,
     outer_loop: &NaturalLoop,
     inner_loop: &NaturalLoop,
 ) -> Result<Candidate, Reject> {
+    if looks_like_pointwise_kernel(function, analyses, outer_loop, inner_loop) {
+        return match_pointwise_candidate(
+            function, analyses, outer_id, inner_id, outer_loop, inner_loop,
+        )
+        .map(Candidate::Pointwise);
+    }
+    match_reduction_candidate(function, analyses, outer_loop, inner_loop).map(Candidate::Reduction)
+}
+
+fn match_reduction_candidate(
+    function: &MirFunction,
+    analyses: &AnalysisSnapshot,
+    outer_loop: &NaturalLoop,
+    inner_loop: &NaturalLoop,
+) -> Result<ReductionCandidate, Reject> {
     let cfg = analyses.cfg();
     let outer_preheader =
         unique_goto_preheader(function, cfg, outer_loop).ok_or(Reject::ControlShape)?;
@@ -311,7 +382,7 @@ fn match_candidate(
         return Err(Reject::Pressure);
     }
 
-    Ok(Candidate {
+    Ok(ReductionCandidate {
         outer_preheader,
         outer_header: outer_loop.header,
         outer_condition: outer_guard.condition,
@@ -330,6 +401,366 @@ fn match_candidate(
         output: latch.output,
         outer_update_temp: latch.outer_update_temp,
     })
+}
+
+fn looks_like_pointwise_kernel(
+    function: &MirFunction,
+    analyses: &AnalysisSnapshot,
+    outer_loop: &NaturalLoop,
+    inner_loop: &NaturalLoop,
+) -> bool {
+    let cfg = analyses.cfg();
+    let Some(inner_preheader) = unique_goto_preheader(function, cfg, inner_loop) else {
+        return false;
+    };
+    let Some(inner_guard) = match_loop_guard(function, inner_loop.header) else {
+        return false;
+    };
+    let initializer_matches = function.blocks.get(inner_preheader).is_some_and(|block| {
+        matches!(block.statements.as_slice(), [statement]
+                if assigned_i32_const(statement) == Some((inner_guard.induction, 0)))
+    });
+    if !initializer_matches || !outer_loop.blocks.contains(&inner_preheader) {
+        return false;
+    }
+    function.blocks.get(inner_loop.latch).is_some_and(|block| {
+        block.statements.iter().any(|statement| {
+            matches!(
+                statement,
+                Statement::Assign {
+                    rvalue: Rvalue::Binary {
+                        op: MirBinaryOp::Mul,
+                        ty: ScalarType::F32,
+                        ..
+                    },
+                    ..
+                }
+            )
+        }) && block.statements.iter().any(|statement| {
+            matches!(
+                statement,
+                Statement::Store {
+                    ty: ScalarType::F32,
+                    ..
+                }
+            )
+        })
+    })
+}
+
+#[derive(Clone)]
+struct PointwiseBody {
+    product: LocalId,
+    product_lhs: Operand,
+    product_rhs: Operand,
+    address: LocalId,
+    address_statement: Statement,
+    result: LocalId,
+    result_statement: Statement,
+    store_statement: Statement,
+    inner_update_temp: LocalId,
+    inner_update: Vec<Statement>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_pointwise_candidate(
+    function: &MirFunction,
+    analyses: &AnalysisSnapshot,
+    outer_id: usize,
+    inner_id: usize,
+    outer_loop: &NaturalLoop,
+    inner_loop: &NaturalLoop,
+) -> Result<PointwiseCandidate, Reject> {
+    let cfg = analyses.cfg();
+    let nest = analyses.loop_nest();
+    if nest.parent(inner_id) != Some(outer_id) {
+        return Err(Reject::NestShape);
+    }
+    let parent_id = nest.parent(outer_id).ok_or(Reject::Domain)?;
+    let parent_loop = analyses
+        .loops()
+        .loops
+        .get(parent_id)
+        .ok_or(Reject::NestShape)?;
+
+    let outer_preheader =
+        unique_goto_preheader(function, cfg, outer_loop).ok_or(Reject::ControlShape)?;
+    let inner_preheader =
+        unique_goto_preheader(function, cfg, inner_loop).ok_or(Reject::ControlShape)?;
+    let parent_preheader =
+        unique_goto_preheader(function, cfg, parent_loop).ok_or(Reject::ControlShape)?;
+    let outer_guard = match_loop_guard(function, outer_loop.header).ok_or(Reject::ControlShape)?;
+    let inner_guard = match_loop_guard(function, inner_loop.header).ok_or(Reject::ControlShape)?;
+    let parent_guard =
+        match_loop_guard(function, parent_loop.header).ok_or(Reject::ControlShape)?;
+
+    if outer_guard.body != inner_preheader
+        || inner_guard.exit != outer_loop.latch
+        || inner_loop.latch != inner_guard.body
+        || !matches!(
+            function.blocks.get(inner_loop.latch).map(|block| &block.terminator),
+            Some(Terminator::Goto(target)) if *target == inner_loop.header
+        )
+        || !matches!(
+            function.blocks.get(outer_loop.latch).map(|block| &block.terminator),
+            Some(Terminator::Goto(target)) if *target == outer_loop.header
+        )
+    {
+        return Err(Reject::ControlShape);
+    }
+
+    let outer_blocks = outer_loop.blocks.iter().copied().collect::<HashSet<_>>();
+    let inner_blocks = inner_loop.blocks.iter().copied().collect::<HashSet<_>>();
+    let expected_outer = HashSet::from([
+        outer_loop.header,
+        inner_preheader,
+        inner_loop.header,
+        inner_loop.latch,
+        outer_loop.latch,
+    ]);
+    let expected_inner = HashSet::from([inner_loop.header, inner_loop.latch]);
+    if outer_blocks != expected_outer || inner_blocks != expected_inner {
+        return Err(Reject::NestShape);
+    }
+
+    if outer_guard.bound != inner_guard.bound || outer_guard.bound != parent_guard.bound {
+        return Err(Reject::Domain);
+    }
+    let defined = defined_locals(function, &outer_blocks);
+    if !operand_is_loop_invariant(&outer_guard.bound, &defined) {
+        return Err(Reject::Domain);
+    }
+
+    let source_row = successor_start_source(function, outer_preheader, outer_guard.induction)
+        .ok_or(Reject::InitializerShape)?;
+    if parent_guard.induction != source_row || defined.contains(&source_row) {
+        return Err(Reject::Domain);
+    }
+    require_unit_induction(
+        analyses.scev(),
+        parent_loop,
+        source_row,
+        parent_preheader,
+        function,
+    )?;
+    require_unit_step_induction(analyses.scev(), outer_loop, outer_guard.induction)?;
+    require_unit_induction(
+        analyses.scev(),
+        inner_loop,
+        inner_guard.induction,
+        inner_preheader,
+        function,
+    )?;
+
+    let inner_initializers =
+        match_pointwise_inner_initializers(function, inner_preheader, inner_guard.induction)
+            .ok_or(Reject::InitializerShape)?;
+    let body = match_pointwise_body(function, inner_loop.latch, inner_guard.induction)
+        .ok_or(Reject::BodyShape)?;
+    let outer_update_temp =
+        match_pointwise_outer_latch(function, outer_loop.latch, outer_guard.induction)
+            .ok_or(Reject::LatchShape)?;
+
+    if lane_private_value_is_read_after_loop(
+        function,
+        cfg,
+        outer_guard.exit,
+        &outer_blocks,
+        &[body.product, body.result, body.address],
+    ) {
+        return Err(Reject::ScalarShape);
+    }
+
+    let pointwise = match_pointwise_matrix_pattern(
+        analyses.alias(),
+        source_row,
+        outer_guard.induction,
+        inner_guard.induction,
+        &body.product_lhs,
+        &body.product_rhs,
+        &body.address_statement,
+    )?;
+
+    let distinct = HashSet::from([
+        source_row,
+        outer_guard.induction,
+        inner_guard.induction,
+        outer_guard.condition,
+        inner_guard.condition,
+        body.inner_update_temp,
+        outer_update_temp,
+    ]);
+    if distinct.len() != 7
+        || !distinct
+            .iter()
+            .all(|local| local_is_plain_i32(function, *local))
+        || !local_is_plain_f32(function, body.product)
+        || !local_is_plain_f32(function, body.result)
+        || !local_is_pointer(function, body.address)
+        || body.product == body.result
+    {
+        return Err(Reject::ScalarShape);
+    }
+
+    let original_integer_peak = peak_integer_pressure(function, cfg, &outer_blocks);
+    let original_float_locals = float_locals_in_blocks(function, &outer_blocks);
+    if original_integer_peak.saturating_add(MAX_NEW_POINTWISE_INTEGER_LIVE)
+        > MAX_GROUPED_MIR_INTEGER_PRESSURE
+        || original_float_locals.saturating_add(MAX_NEW_POINTWISE_FLOAT_LIVE)
+            > MAX_GROUPED_MIR_FLOAT_LOCALS
+    {
+        return Err(Reject::Pressure);
+    }
+
+    let inner_condition_statements = function
+        .blocks
+        .get(inner_loop.header)
+        .map(|block| block.statements.clone())
+        .ok_or(Reject::ControlShape)?;
+
+    Ok(PointwiseCandidate {
+        outer_preheader,
+        outer_header: outer_loop.header,
+        outer_condition: outer_guard.condition,
+        inner_condition_statements,
+        inner_condition: inner_guard.condition,
+        outer_induction: outer_guard.induction,
+        bound: outer_guard.bound,
+        inner_initializers,
+        product: body.product,
+        common_seed: pointwise.common_seed,
+        output_seed: pointwise.output_seed,
+        lane_operand: pointwise.lane,
+        common_is_lhs: pointwise.common_is_lhs,
+        address: body.address,
+        result_statement: body.result_statement,
+        store_statement: body.store_statement,
+        inner_update: body.inner_update,
+        outer_update_temp,
+    })
+}
+
+fn match_pointwise_inner_initializers(
+    function: &MirFunction,
+    preheader: BasicBlockId,
+    induction: LocalId,
+) -> Option<Vec<Statement>> {
+    let block = function.blocks.get(preheader)?;
+    let [induction_init] = block.statements.as_slice() else {
+        return None;
+    };
+    if assigned_i32_const(induction_init) != Some((induction, 0))
+        || !matches!(block.terminator, Terminator::Goto(_))
+    {
+        return None;
+    }
+    Some(vec![induction_init.clone()])
+}
+
+fn match_pointwise_body(
+    function: &MirFunction,
+    body: BasicBlockId,
+    induction: LocalId,
+) -> Option<PointwiseBody> {
+    let block = function.blocks.get(body)?;
+    let [
+        product_statement,
+        address_statement,
+        result_statement,
+        store_statement,
+        update_statement,
+        copy_statement,
+    ] = block.statements.as_slice()
+    else {
+        return None;
+    };
+
+    let Statement::Assign {
+        place: Place::Local(product),
+        rvalue:
+            Rvalue::Binary {
+                op: MirBinaryOp::Mul,
+                lhs: product_lhs,
+                rhs: product_rhs,
+                ty: ScalarType::F32,
+            },
+    } = product_statement
+    else {
+        return None;
+    };
+    let Statement::Assign {
+        place: Place::Local(address),
+        rvalue: Rvalue::AddressOf(_),
+    } = address_statement
+    else {
+        return None;
+    };
+    let Statement::Assign {
+        place: Place::Local(result),
+        rvalue:
+            Rvalue::Binary {
+                op: MirBinaryOp::Sub,
+                lhs,
+                rhs,
+                ty: ScalarType::F32,
+            },
+    } = result_statement
+    else {
+        return None;
+    };
+    if !matches!(lhs, Operand::Copy(place) if place.as_ref() == &Place::Deref(*address))
+        || copied_local(rhs) != Some(*product)
+    {
+        return None;
+    }
+    let Statement::Store {
+        address: store_address,
+        value,
+        ty: ScalarType::F32,
+    } = store_statement
+    else {
+        return None;
+    };
+    if copied_local(store_address) != Some(*address) || copied_local(value) != Some(*result) {
+        return None;
+    }
+    let (inner_update_temp, update_base, update_amount) = assigned_add_const(update_statement)?;
+    if update_base != induction
+        || update_amount != 1
+        || assigned_copy(copy_statement) != Some((induction, inner_update_temp))
+        || !matches!(block.terminator, Terminator::Goto(_))
+    {
+        return None;
+    }
+
+    Some(PointwiseBody {
+        product: *product,
+        product_lhs: product_lhs.clone(),
+        product_rhs: product_rhs.clone(),
+        address: *address,
+        address_statement: address_statement.clone(),
+        result: *result,
+        result_statement: result_statement.clone(),
+        store_statement: store_statement.clone(),
+        inner_update_temp,
+        inner_update: vec![update_statement.clone(), copy_statement.clone()],
+    })
+}
+
+fn match_pointwise_outer_latch(
+    function: &MirFunction,
+    latch: BasicBlockId,
+    induction: LocalId,
+) -> Option<LocalId> {
+    let block = function.blocks.get(latch)?;
+    let [update, copy] = block.statements.as_slice() else {
+        return None;
+    };
+    let (outer_update_temp, update_base, update_amount) = assigned_add_const(update)?;
+    (update_base == induction
+        && update_amount == 1
+        && assigned_copy(copy) == Some((induction, outer_update_temp)))
+    .then_some(outer_update_temp)
 }
 
 #[derive(Clone)]
@@ -427,6 +858,101 @@ fn require_unit_induction(
         return Err(Reject::Induction);
     }
     Ok(())
+}
+
+fn require_unit_step_induction(
+    scev: &ScevAnalysis,
+    natural_loop: &NaturalLoop,
+    induction: LocalId,
+) -> Result<(), Reject> {
+    let Some(add_rec) = scev.add_rec(natural_loop.header, induction) else {
+        return Err(Reject::Induction);
+    };
+    if add_rec.latch != natural_loop.latch || add_rec.step != 1 {
+        return Err(Reject::Induction);
+    }
+    Ok(())
+}
+
+fn successor_start_source(
+    function: &MirFunction,
+    preheader: BasicBlockId,
+    induction: LocalId,
+) -> Option<LocalId> {
+    let statements = &function.blocks.get(preheader)?.statements;
+    let (source, defining_index) =
+        resolve_successor_start(statements, induction, statements.len(), 0)?;
+    if source == induction
+        || statements[defining_index + 1..]
+            .iter()
+            .any(|statement| statement_assigns_local(statement, source))
+    {
+        return None;
+    }
+    Some(source)
+}
+
+fn resolve_successor_start(
+    statements: &[Statement],
+    local: LocalId,
+    before: usize,
+    depth: usize,
+) -> Option<(LocalId, usize)> {
+    if depth > 4 {
+        return None;
+    }
+    let (index, rvalue) =
+        statements[..before]
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, statement)| {
+                let Statement::Assign {
+                    place: Place::Local(destination),
+                    rvalue,
+                } = statement
+                else {
+                    return None;
+                };
+                (*destination == local).then_some((index, rvalue))
+            })?;
+    match rvalue {
+        Rvalue::Binary {
+            op: MirBinaryOp::Add,
+            lhs,
+            rhs,
+            ty: ScalarType::I32,
+        } => {
+            if i32_constant(rhs) == Some(1) {
+                return copied_local(lhs).map(|source| (source, index));
+            }
+            if i32_constant(lhs) == Some(1) {
+                return copied_local(rhs).map(|source| (source, index));
+            }
+            None
+        }
+        Rvalue::Use(source) => {
+            resolve_successor_start(statements, copied_local(source)?, index, depth + 1)
+        }
+        Rvalue::Unary { .. }
+        | Rvalue::Binary { .. }
+        | Rvalue::Cast { .. }
+        | Rvalue::AddressOf(_)
+        | Rvalue::Load(_) => None,
+    }
+}
+
+fn statement_assigns_local(statement: &Statement, local: LocalId) -> bool {
+    matches!(
+        statement,
+        Statement::Assign {
+            place: Place::Local(destination),
+            ..
+        } | Statement::ZeroInit {
+            place: Place::Local(destination),
+            ..
+        } if *destination == local
+    )
 }
 
 fn latest_local_definition_is_zero(
@@ -615,6 +1141,127 @@ struct MatrixPattern {
     common_is_lhs: bool,
 }
 
+#[derive(Clone)]
+struct PointwisePattern {
+    common_seed: Place,
+    output_seed: Place,
+    lane: Operand,
+    common_is_lhs: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_pointwise_matrix_pattern(
+    alias: &AliasFacts,
+    source_row: LocalId,
+    outer_induction: LocalId,
+    inner_induction: LocalId,
+    product_lhs: &Operand,
+    product_rhs: &Operand,
+    address_statement: &Statement,
+) -> Result<PointwisePattern, Reject> {
+    let Statement::Assign {
+        rvalue: Rvalue::AddressOf(output),
+        ..
+    } = address_statement
+    else {
+        return Err(Reject::BodyShape);
+    };
+    let output = f32_matrix_access_from_place(output).ok_or(Reject::BodyShape)?;
+    let lhs = f32_matrix_access_from_operand(product_lhs).ok_or(Reject::BodyShape)?;
+    let rhs = f32_matrix_access_from_operand(product_rhs).ok_or(Reject::BodyShape)?;
+
+    let (common, lane, common_is_lhs) = if pointwise_roles_match(
+        &output,
+        &lhs,
+        &rhs,
+        source_row,
+        outer_induction,
+        inner_induction,
+    ) {
+        (lhs, rhs, true)
+    } else if pointwise_roles_match(
+        &output,
+        &rhs,
+        &lhs,
+        source_row,
+        outer_induction,
+        inner_induction,
+    ) {
+        (rhs, lhs, false)
+    } else {
+        return Err(Reject::Dependence);
+    };
+
+    let output_base = alias.place_base(&output.root);
+    let common_base = alias.place_base(&common.root);
+    let lane_base = alias.place_base(&lane.root);
+    if !precise_base(output_base)
+        || !precise_base(common_base)
+        || !precise_base(lane_base)
+        || output_base != common_base
+        || output.root != common.root
+        || lane_base == output_base
+    {
+        return Err(Reject::Dependence);
+    }
+
+    // `j` enters at exactly `i + 1` and advances monotonically, so every
+    // grouped destination row `j + d` is strictly greater than the shared
+    // source row `i`; the four destination rows are also pairwise distinct.
+    // The factor comes from a different precise object. Consequently the
+    // interleaving changes only read/read order and operations on disjoint
+    // elements. Unknown provenance or a same-object factor fails closed.
+    Ok(PointwisePattern {
+        common_seed: Place::Index {
+            base: Box::new(Place::Index {
+                base: Box::new(common.root),
+                index: common.row,
+                stride: common.row_stride,
+                element: ScalarType::F32,
+            }),
+            index: const_i32(0),
+            stride: 1,
+            element: ScalarType::F32,
+        },
+        output_seed: Place::Index {
+            base: Box::new(Place::Index {
+                base: Box::new(output.root),
+                index: output.row,
+                stride: output.row_stride,
+                element: ScalarType::F32,
+            }),
+            index: const_i32(0),
+            stride: 1,
+            element: ScalarType::F32,
+        },
+        lane: if common_is_lhs {
+            product_rhs.clone()
+        } else {
+            product_lhs.clone()
+        },
+        common_is_lhs,
+    })
+}
+
+fn pointwise_roles_match(
+    output: &MatrixAccess,
+    common: &MatrixAccess,
+    lane: &MatrixAccess,
+    source_row: LocalId,
+    outer_induction: LocalId,
+    inner_induction: LocalId,
+) -> bool {
+    output.root == common.root
+        && output.row_stride == common.row_stride
+        && output.row_stride == lane.row_stride
+        && copied_local(&output.row) == Some(outer_induction)
+        && copied_local(&output.column) == Some(inner_induction)
+        && copied_local(&common.row) == Some(source_row)
+        && copied_local(&common.column) == Some(inner_induction)
+        && copied_local(&lane.row) == Some(outer_induction)
+        && copied_local(&lane.column) == Some(source_row)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn match_matrix_pattern(
     alias: &AliasFacts,
@@ -718,6 +1365,50 @@ fn matrix_access_from_operand(operand: &Operand) -> Option<MatrixAccess> {
     matrix_access_from_place(place)
 }
 
+fn f32_matrix_access_from_operand(operand: &Operand) -> Option<MatrixAccess> {
+    let Operand::Copy(place) = operand else {
+        return None;
+    };
+    f32_matrix_access_from_place(place)
+}
+
+fn f32_matrix_access_from_place(place: &Place) -> Option<MatrixAccess> {
+    let Place::Index {
+        base,
+        index: column,
+        stride: 1,
+        element: ScalarType::F32,
+    } = place
+    else {
+        return None;
+    };
+    let Place::Index {
+        base: root,
+        index: row,
+        stride: row_stride,
+        element: ScalarType::F32,
+    } = base.as_ref()
+    else {
+        return None;
+    };
+    if *row_stride == 0
+        || !matches!(
+            root.as_ref(),
+            Place::Local(_) | Place::Global(_) | Place::Deref(_)
+        )
+        || !simple_i32_index(row)
+        || !simple_i32_index(column)
+    {
+        return None;
+    }
+    Some(MatrixAccess {
+        root: root.as_ref().clone(),
+        row: row.clone(),
+        column: column.clone(),
+        row_stride: *row_stride,
+    })
+}
+
 fn matrix_access_from_place(place: &Place) -> Option<MatrixAccess> {
     let Place::Index {
         base,
@@ -800,6 +1491,48 @@ fn local_is_plain_i32(function: &MirFunction, local: LocalId) -> bool {
         .locals
         .get(local)
         .is_some_and(|decl| decl.ty == MirType::I32 && decl.object.is_none())
+}
+
+fn local_is_plain_f32(function: &MirFunction, local: LocalId) -> bool {
+    function
+        .locals
+        .get(local)
+        .is_some_and(|decl| decl.ty == MirType::F32 && decl.object.is_none())
+}
+
+fn local_is_pointer(function: &MirFunction, local: LocalId) -> bool {
+    function
+        .locals
+        .get(local)
+        .is_some_and(|decl| matches!(decl.ty, MirType::Pointer { .. }) && decl.object.is_none())
+}
+
+fn float_locals_in_blocks(function: &MirFunction, blocks: &HashSet<BasicBlockId>) -> usize {
+    let mut locals = HashSet::new();
+    for block_id in blocks {
+        let Some(block) = function.blocks.get(*block_id) else {
+            continue;
+        };
+        for statement in &block.statements {
+            if let Statement::Assign {
+                place: Place::Local(local),
+                ..
+            } = statement
+            {
+                locals.insert(*local);
+            }
+            visit_statement_use_locals(statement, &mut |local| {
+                locals.insert(local);
+            });
+        }
+        visit_terminator_use_locals(&block.terminator, &mut |local| {
+            locals.insert(local);
+        });
+    }
+    locals
+        .into_iter()
+        .filter(|local| local_is_plain_f32(function, *local))
+        .count()
 }
 
 fn lane_private_value_is_read_after_loop(
@@ -912,8 +1645,130 @@ fn push_i32_temp(function: &mut MirFunction) -> LocalId {
     })
 }
 
+fn push_f32_temp(function: &mut MirFunction) -> LocalId {
+    function.locals.push(LocalDecl {
+        name: None,
+        ty: MirType::F32,
+        object: None,
+        kind: LocalKind::Temp,
+    })
+}
+
+fn push_f32_pointer_temp(function: &mut MirFunction) -> LocalId {
+    function.locals.push(LocalDecl {
+        name: None,
+        ty: MirType::Pointer {
+            pointee: ScalarType::F32,
+        },
+        object: None,
+        kind: LocalKind::Temp,
+    })
+}
+
+fn build_pointwise_jammed_inner_body<const LANES: usize>(
+    candidate: &PointwiseCandidate,
+    shared_value: LocalId,
+    common_cursor: LocalId,
+    lane_indices: &[LocalId; LANES],
+    lane_factors: &[LocalId; LANES],
+    lane_addresses: &[LocalId; LANES],
+) -> Vec<Statement> {
+    let shared_operand = copy_local(shared_value);
+    let mut statements = vec![Statement::Assign {
+        place: Place::Local(shared_value),
+        rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Deref(common_cursor)))),
+    }];
+    for ((lane_index, lane_factor), lane_address) in
+        lane_indices.iter().zip(lane_factors).zip(lane_addresses)
+    {
+        let mut lane_map = LocalMap::default();
+        lane_map.insert(candidate.outer_induction, *lane_index);
+        lane_map.insert(candidate.address, *lane_address);
+        let lane_operand = copy_local(*lane_factor);
+        statements.push(Statement::Assign {
+            place: Place::Local(candidate.product),
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::Mul,
+                lhs: if candidate.common_is_lhs {
+                    shared_operand.clone()
+                } else {
+                    lane_operand.clone()
+                },
+                rhs: if candidate.common_is_lhs {
+                    lane_operand
+                } else {
+                    shared_operand.clone()
+                },
+                ty: ScalarType::F32,
+            },
+        });
+        statements.push(remap_statement(&candidate.result_statement, &lane_map));
+        statements.push(remap_statement(&candidate.store_statement, &lane_map));
+        statements.push(Statement::Assign {
+            place: Place::Local(*lane_address),
+            rvalue: Rvalue::AddressOf(Place::Index {
+                base: Box::new(Place::Deref(*lane_address)),
+                index: const_i32(1),
+                stride: 1,
+                element: ScalarType::F32,
+            }),
+        });
+    }
+    statements.push(Statement::Assign {
+        place: Place::Local(common_cursor),
+        rvalue: Rvalue::AddressOf(Place::Index {
+            base: Box::new(Place::Deref(common_cursor)),
+            index: const_i32(1),
+            stride: 1,
+            element: ScalarType::F32,
+        }),
+    });
+    statements.extend(candidate.inner_update.clone());
+    statements
+}
+
+fn build_pointwise_factor_materializations<const LANES: usize>(
+    candidate: &PointwiseCandidate,
+    lane_indices: &[LocalId; LANES],
+    lane_factors: &[LocalId; LANES],
+) -> Vec<Statement> {
+    lane_indices
+        .iter()
+        .zip(lane_factors)
+        .map(|(lane_index, lane_factor)| {
+            let mut lane_map = LocalMap::default();
+            lane_map.insert(candidate.outer_induction, *lane_index);
+            Statement::Assign {
+                place: Place::Local(*lane_factor),
+                rvalue: Rvalue::Use(remap_operand(&candidate.lane_operand, &lane_map)),
+            }
+        })
+        .collect()
+}
+
+fn build_pointwise_address_initializers<const LANES: usize>(
+    candidate: &PointwiseCandidate,
+    lane_indices: &[LocalId; LANES],
+    lane_addresses: &[LocalId; LANES],
+) -> Vec<Statement> {
+    let seed = Statement::Assign {
+        place: Place::Local(candidate.address),
+        rvalue: Rvalue::AddressOf(candidate.output_seed.clone()),
+    };
+    lane_indices
+        .iter()
+        .zip(lane_addresses)
+        .map(|(lane_index, lane_address)| {
+            let mut lane_map = LocalMap::default();
+            lane_map.insert(candidate.outer_induction, *lane_index);
+            lane_map.insert(candidate.address, *lane_address);
+            remap_statement(&seed, &lane_map)
+        })
+        .collect()
+}
+
 fn build_jammed_inner_body(
-    candidate: &Candidate,
+    candidate: &ReductionCandidate,
     shared_value: LocalId,
     lane_operands: Vec<Operand>,
     lane_accumulate_sequences: Vec<Vec<Statement>>,
@@ -952,6 +1807,16 @@ fn build_jammed_inner_body(
 }
 
 fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(), CompileError> {
+    match candidate {
+        Candidate::Reduction(candidate) => apply_reduction_candidate(function, candidate),
+        Candidate::Pointwise(candidate) => apply_pointwise_candidate(function, candidate),
+    }
+}
+
+fn apply_reduction_candidate(
+    function: &mut MirFunction,
+    candidate: ReductionCandidate,
+) -> Result<(), CompileError> {
     let preheader_is_current = function
         .blocks
         .get(candidate.outer_preheader)
@@ -1226,6 +2091,363 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
     let Some(preheader) = function.blocks.get_mut(candidate.outer_preheader) else {
         return Err(CompileError::new(
             "internal error: missing unroll-and-jam preheader",
+        ));
+    };
+    preheader.terminator = Terminator::Goto(group_header);
+
+    Ok(())
+}
+
+fn apply_pointwise_candidate(
+    function: &mut MirFunction,
+    candidate: PointwiseCandidate,
+) -> Result<(), CompileError> {
+    let preheader_is_current = function
+        .blocks
+        .get(candidate.outer_preheader)
+        .is_some_and(|block| block.terminator == Terminator::Goto(candidate.outer_header));
+    if !preheader_is_current {
+        return Err(CompileError::new(
+            "internal error: pointwise unroll-and-jam preheader changed before rewrite",
+        ));
+    }
+
+    let lane_one_index = push_i32_temp(function);
+    let lane_two_index = push_i32_temp(function);
+    let lane_three_index = push_i32_temp(function);
+    let cleanup_lane_one_index = push_i32_temp(function);
+    let shared_value = push_f32_temp(function);
+    // PERF: A[j + lane][i] is invariant in k. Materializing the four factors
+    // in the grouped preheader turns the hot factor-four body from nine loads
+    // into the intended five (four destination loads plus one shared B[i][k]
+    // load). The same four FPR temporaries are reused by the disjoint pair-tail
+    // path, keeping the pressure bound checked by the matcher exact.
+    let lane_zero_factor = push_f32_temp(function);
+    let lane_one_factor = push_f32_temp(function);
+    let lane_two_factor = push_f32_temp(function);
+    let lane_three_factor = push_f32_temp(function);
+    // PERF: The exact matrix proof permits four independent destination
+    // cursors. Seed them outside k and advance each by four bytes after its
+    // store, instead of rebuilding `base + row_offset + k * 4` in every lane
+    // and iteration. Together with the shared-source cursor this costs five
+    // pointer adds per four rows, versus eight in four scalar k loops.
+    let lane_one_address = push_f32_pointer_temp(function);
+    let lane_two_address = push_f32_pointer_temp(function);
+    let lane_three_address = push_f32_pointer_temp(function);
+    let common_cursor = push_f32_pointer_temp(function);
+
+    let base = function.blocks.next_id().raw();
+    let block_id = |offset: u32| {
+        base.checked_add(offset)
+            .map(BasicBlockId::from_raw)
+            .ok_or_else(|| CompileError::new("too many MIR blocks for pointwise unroll-and-jam"))
+    };
+    let group_header = block_id(0)?;
+    let group_lane_one_guard = block_id(1)?;
+    let group_lane_two_guard = block_id(2)?;
+    let group_lane_three_guard = block_id(3)?;
+    let group_preheader = block_id(4)?;
+    let group_inner_header = block_id(5)?;
+    let group_body = block_id(6)?;
+    let group_latch = block_id(7)?;
+    let cleanup_header = block_id(8)?;
+    let cleanup_lane_one_guard = block_id(9)?;
+    let cleanup_preheader = block_id(10)?;
+    let cleanup_inner_header = block_id(11)?;
+    let cleanup_body = block_id(12)?;
+    let cleanup_latch = block_id(13)?;
+
+    let grouped_lane_indices = [
+        candidate.outer_induction,
+        lane_one_index,
+        lane_two_index,
+        lane_three_index,
+    ];
+    let grouped_lane_factors = [
+        lane_zero_factor,
+        lane_one_factor,
+        lane_two_factor,
+        lane_three_factor,
+    ];
+    let cleanup_lane_indices = [candidate.outer_induction, cleanup_lane_one_index];
+    let cleanup_lane_factors = [lane_zero_factor, lane_one_factor];
+    let grouped_lane_addresses = [
+        candidate.address,
+        lane_one_address,
+        lane_two_address,
+        lane_three_address,
+    ];
+    let cleanup_lane_addresses = [candidate.address, lane_one_address];
+    let grouped_body_statements = build_pointwise_jammed_inner_body(
+        &candidate,
+        shared_value,
+        common_cursor,
+        &grouped_lane_indices,
+        &grouped_lane_factors,
+        &grouped_lane_addresses,
+    );
+    let cleanup_body_statements = build_pointwise_jammed_inner_body(
+        &candidate,
+        shared_value,
+        common_cursor,
+        &cleanup_lane_indices,
+        &cleanup_lane_factors,
+        &cleanup_lane_addresses,
+    );
+    let mut grouped_initializers = vec![Statement::Assign {
+        place: Place::Local(common_cursor),
+        rvalue: Rvalue::AddressOf(candidate.common_seed.clone()),
+    }];
+    grouped_initializers.extend(build_pointwise_factor_materializations(
+        &candidate,
+        &grouped_lane_indices,
+        &grouped_lane_factors,
+    ));
+    grouped_initializers.extend(build_pointwise_address_initializers(
+        &candidate,
+        &grouped_lane_indices,
+        &grouped_lane_addresses,
+    ));
+    grouped_initializers.extend(candidate.inner_initializers.clone());
+    let mut cleanup_initializers = vec![Statement::Assign {
+        place: Place::Local(common_cursor),
+        rvalue: Rvalue::AddressOf(candidate.common_seed.clone()),
+    }];
+    cleanup_initializers.extend(build_pointwise_factor_materializations(
+        &candidate,
+        &cleanup_lane_indices,
+        &cleanup_lane_factors,
+    ));
+    cleanup_initializers.extend(build_pointwise_address_initializers(
+        &candidate,
+        &cleanup_lane_indices,
+        &cleanup_lane_addresses,
+    ));
+    cleanup_initializers.extend(candidate.inner_initializers.clone());
+
+    // PERF: Four adjacent destination rows share one B[i][k] load and one hot
+    // inner-loop branch. The extra staged row guards execute once per group,
+    // outside the O(n) k loop, while avoiding three duplicate shared loads and
+    // three inner control/update groups. Exact parent-IV and AA proofs above
+    // establish that all four destination streams are disjoint from B[i][k].
+    //
+    // Each `lane + 1` is formed only on a path where `lane < bound`; because
+    // `bound` is i32, that comparison proves `lane <= i32::MAX - 1`. The final
+    // step-four/two updates are likewise dominated by successful checks for
+    // lane three/one. This staged form is required for a non-zero `i + 1`
+    // start: eagerly evaluating `j + 3` could overflow near i32::MAX.
+    function.blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(candidate.outer_condition),
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::Lt,
+                lhs: copy_local(candidate.outer_induction),
+                rhs: candidate.bound.clone(),
+                ty: ScalarType::I32,
+            },
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(candidate.outer_condition),
+            false_target: candidate.outer_header,
+            true_target: group_lane_one_guard,
+        },
+    });
+    function.blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(lane_one_index),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs: copy_local(candidate.outer_induction),
+                    rhs: const_i32(1),
+                    ty: ScalarType::I32,
+                },
+            },
+            Statement::Assign {
+                place: Place::Local(candidate.outer_condition),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Lt,
+                    lhs: copy_local(lane_one_index),
+                    rhs: candidate.bound.clone(),
+                    ty: ScalarType::I32,
+                },
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(candidate.outer_condition),
+            false_target: candidate.outer_header,
+            true_target: group_lane_two_guard,
+        },
+    });
+    function.blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(lane_two_index),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs: copy_local(lane_one_index),
+                    rhs: const_i32(1),
+                    ty: ScalarType::I32,
+                },
+            },
+            Statement::Assign {
+                place: Place::Local(candidate.outer_condition),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Lt,
+                    lhs: copy_local(lane_two_index),
+                    rhs: candidate.bound.clone(),
+                    ty: ScalarType::I32,
+                },
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(candidate.outer_condition),
+            false_target: cleanup_header,
+            true_target: group_lane_three_guard,
+        },
+    });
+    function.blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(lane_three_index),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs: copy_local(lane_two_index),
+                    rhs: const_i32(1),
+                    ty: ScalarType::I32,
+                },
+            },
+            Statement::Assign {
+                place: Place::Local(candidate.outer_condition),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Lt,
+                    lhs: copy_local(lane_three_index),
+                    rhs: candidate.bound.clone(),
+                    ty: ScalarType::I32,
+                },
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(candidate.outer_condition),
+            false_target: cleanup_header,
+            true_target: group_preheader,
+        },
+    });
+    function.blocks.push(BasicBlock {
+        statements: grouped_initializers,
+        terminator: Terminator::Goto(group_inner_header),
+    });
+    function.blocks.push(BasicBlock {
+        statements: candidate.inner_condition_statements.clone(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(candidate.inner_condition),
+            false_target: group_latch,
+            true_target: group_body,
+        },
+    });
+    function.blocks.push(BasicBlock {
+        statements: grouped_body_statements,
+        terminator: Terminator::Goto(group_inner_header),
+    });
+    function.blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(candidate.outer_update_temp),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs: copy_local(candidate.outer_induction),
+                    rhs: const_i32(JAM_FACTOR),
+                    ty: ScalarType::I32,
+                },
+            },
+            Statement::Assign {
+                place: Place::Local(candidate.outer_induction),
+                rvalue: Rvalue::Use(copy_local(candidate.outer_update_temp)),
+            },
+        ],
+        terminator: Terminator::Goto(group_header),
+    });
+    function.blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(candidate.outer_condition),
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::Lt,
+                lhs: copy_local(candidate.outer_induction),
+                rhs: candidate.bound.clone(),
+                ty: ScalarType::I32,
+            },
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(candidate.outer_condition),
+            false_target: candidate.outer_header,
+            true_target: cleanup_lane_one_guard,
+        },
+    });
+    function.blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(cleanup_lane_one_index),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs: copy_local(candidate.outer_induction),
+                    rhs: const_i32(1),
+                    ty: ScalarType::I32,
+                },
+            },
+            Statement::Assign {
+                place: Place::Local(candidate.outer_condition),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Lt,
+                    lhs: copy_local(cleanup_lane_one_index),
+                    rhs: candidate.bound.clone(),
+                    ty: ScalarType::I32,
+                },
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(candidate.outer_condition),
+            false_target: candidate.outer_header,
+            true_target: cleanup_preheader,
+        },
+    });
+    function.blocks.push(BasicBlock {
+        statements: cleanup_initializers,
+        terminator: Terminator::Goto(cleanup_inner_header),
+    });
+    function.blocks.push(BasicBlock {
+        statements: candidate.inner_condition_statements,
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(candidate.inner_condition),
+            false_target: cleanup_latch,
+            true_target: cleanup_body,
+        },
+    });
+    function.blocks.push(BasicBlock {
+        statements: cleanup_body_statements,
+        terminator: Terminator::Goto(cleanup_inner_header),
+    });
+    function.blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(candidate.outer_update_temp),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs: copy_local(candidate.outer_induction),
+                    rhs: const_i32(2),
+                    ty: ScalarType::I32,
+                },
+            },
+            Statement::Assign {
+                place: Place::Local(candidate.outer_induction),
+                rvalue: Rvalue::Use(copy_local(candidate.outer_update_temp)),
+            },
+        ],
+        terminator: Terminator::Goto(cleanup_header),
+    });
+
+    let Some(preheader) = function.blocks.get_mut(candidate.outer_preheader) else {
+        return Err(CompileError::new(
+            "internal error: missing pointwise unroll-and-jam preheader",
         ));
     };
     preheader.terminator = Terminator::Goto(group_header);

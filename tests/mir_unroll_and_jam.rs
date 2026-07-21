@@ -7,9 +7,10 @@ use starlight_compiler::mir::passes::dead_temp::DeadTempElim;
 use starlight_compiler::mir::passes::loop_address::LoopStrengthReduce;
 use starlight_compiler::mir::passes::loop_simplify::LoopSimplify;
 use starlight_compiler::mir::passes::loop_unroll_and_jam::LoopUnrollAndJam;
+use starlight_compiler::mir::passes::update_store::ReuseUpdateStoreAddress;
 use starlight_compiler::mir::{
-    BasicBlock, BasicBlockId, LocalDecl, LocalId, MirBinaryOp, MirFunction, MirPass, MirProgram,
-    Operand, Place, Rvalue, Statement, Terminator, verify_mir_program,
+    BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirPass,
+    MirProgram, MirType, Operand, Place, Rvalue, Statement, Terminator, verify_mir_program,
 };
 
 const EXACT_NEST: &str = r#"
@@ -69,6 +70,32 @@ int main() {
 }
 "#;
 
+const TRIANGULAR_POINTWISE_NEST: &str = r#"
+float A[8][8];
+float B[8][8];
+
+int kernel(int n) {
+    int i = 0;
+    while (i < n) {
+        int j = i + 1;
+        while (j < n) {
+            int k = 0;
+            while (k < n) {
+                B[j][k] = B[j][k] - A[j][i] * B[i][k];
+                k = k + 1;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+int main() {
+    return kernel(7);
+}
+"#;
+
 #[derive(Debug, PartialEq)]
 struct ProgramShape {
     blocks: Vec<Vec<BasicBlock>>,
@@ -106,6 +133,15 @@ fn prepare_program(source: &str) -> MirProgram {
     let mut simplify = LoopSimplify;
     if let Err(err) = simplify.run(&mut program) {
         panic!("loop-simplify failed: {err}");
+    }
+    program
+}
+
+fn prepare_update_store_program(source: &str) -> MirProgram {
+    let mut program = prepare_program(source);
+    let mut reuse = ReuseUpdateStoreAddress;
+    if let Err(err) = reuse.run(&mut program) {
+        panic!("store-address-reuse failed: {err}");
     }
     program
 }
@@ -351,6 +387,132 @@ fn i32_mul_count(block: &BasicBlock) -> usize {
         .count()
 }
 
+fn f32_binary_count(block: &BasicBlock, expected: MirBinaryOp) -> usize {
+    block
+        .statements
+        .iter()
+        .filter(|statement| {
+            matches!(
+                statement,
+                Statement::Assign {
+                    rvalue: Rvalue::Binary {
+                        op,
+                        ty: ScalarType::F32,
+                        ..
+                    },
+                    ..
+                } if *op == expected
+            )
+        })
+        .count()
+}
+
+fn f32_store_count(block: &BasicBlock) -> usize {
+    block
+        .statements
+        .iter()
+        .filter(|statement| {
+            matches!(
+                statement,
+                Statement::Store {
+                    ty: ScalarType::F32,
+                    ..
+                }
+            )
+        })
+        .count()
+}
+
+fn distinct_f32_store_addresses(block: &BasicBlock) -> usize {
+    block
+        .statements
+        .iter()
+        .filter_map(|statement| {
+            let Statement::Store {
+                address,
+                ty: ScalarType::F32,
+                ..
+            } = statement
+            else {
+                return None;
+            };
+            operand_local(address)
+        })
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+}
+
+fn shared_f32_mul_load(block: &BasicBlock, lane_count: usize) -> Option<LocalId> {
+    let mut multiply_uses = std::collections::HashMap::<LocalId, usize>::new();
+    for statement in &block.statements {
+        let Statement::Assign {
+            rvalue:
+                Rvalue::Binary {
+                    op: MirBinaryOp::Mul,
+                    lhs,
+                    rhs,
+                    ty: ScalarType::F32,
+                },
+            ..
+        } = statement
+        else {
+            continue;
+        };
+        for operand in [lhs, rhs] {
+            if let Some(local) = operand_local(operand) {
+                *multiply_uses.entry(local).or_insert(0) += 1;
+            }
+        }
+    }
+
+    multiply_uses.into_iter().find_map(|(local, uses)| {
+        if uses != lane_count {
+            return None;
+        }
+        block
+            .statements
+            .iter()
+            .any(|statement| {
+                matches!(
+                    statement,
+                    Statement::Assign {
+                        place: Place::Local(destination),
+                        rvalue: Rvalue::Use(Operand::Copy(source)),
+                    } if *destination == local
+                        && matches!(source.as_ref(), Place::Index { .. } | Place::Deref(_))
+                )
+            })
+            .then_some(local)
+    })
+}
+
+fn f32_mul_local_use_counts(block: &BasicBlock) -> Vec<usize> {
+    let mut uses = std::collections::HashMap::<LocalId, usize>::new();
+    for statement in &block.statements {
+        let Statement::Assign {
+            rvalue:
+                Rvalue::Binary {
+                    op: MirBinaryOp::Mul,
+                    lhs,
+                    rhs,
+                    ty: ScalarType::F32,
+                },
+            ..
+        } = statement
+        else {
+            continue;
+        };
+        for operand in [lhs, rhs] {
+            if let Some(local) = operand_local(operand) {
+                *uses.entry(local).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut counts = uses.into_values().collect::<Vec<_>>();
+    counts.sort_unstable();
+    counts
+}
+
 fn operand_is_direct_deref(operand: &Operand, ptr: LocalId) -> bool {
     matches!(
         operand,
@@ -470,6 +632,216 @@ fn assert_grouped_dispatch_and_cleanup(
         assert_eq!((groups, pairs, scalar_tail), expected_partition);
         assert_eq!(groups * 4 + pairs * 2 + scalar_tail, trip_count);
     }
+}
+
+fn assert_pointwise_factor_four_pair_scalar_cfg(function: &MirFunction) {
+    let Some((group_latch, induction, group_header)) =
+        function.blocks.iter().find_map(|(block_id, block)| {
+            let Terminator::Goto(group_header) = block.terminator else {
+                return None;
+            };
+            let induction = add_defs(block)
+                .into_iter()
+                .find(|add| add.amount == 4)?
+                .base;
+            Some((block_id, induction, group_header))
+        })
+    else {
+        panic!("missing factor-four pointwise latch");
+    };
+
+    let guarded_targets = |block_id: BasicBlockId, lhs: LocalId| {
+        let block = function.blocks.get(block_id)?;
+        less_than_defs(block)
+            .into_iter()
+            .find(|comparison| comparison.lhs == lhs)
+            .and_then(|comparison| match block.terminator {
+                Terminator::SwitchBool {
+                    false_target,
+                    true_target,
+                    ..
+                } => Some((comparison.rhs, false_target, true_target)),
+                _ => None,
+            })
+    };
+    let successor_guard = |block_id: BasicBlockId, base: LocalId| {
+        let block = function.blocks.get(block_id)?;
+        add_defs(block)
+            .into_iter()
+            .find(|add| add.base == base && add.amount == 1)
+            .and_then(|add| {
+                guarded_targets(block_id, add.destination)
+                    .map(|targets| (add.destination, targets.0, targets.1, targets.2))
+            })
+    };
+
+    let Some((bound, scalar_header, group_lane_one_guard)) =
+        guarded_targets(group_header, induction)
+    else {
+        panic!("factor-four header must guard j < bound");
+    };
+    let Some((lane_one, lane_one_bound, lane_one_false, group_lane_two_guard)) =
+        successor_guard(group_lane_one_guard, induction)
+    else {
+        panic!("factor-four dispatch must guard j + 1 < bound");
+    };
+    assert_eq!(lane_one_bound, bound);
+    assert_eq!(
+        lane_one_false, scalar_header,
+        "zero-or-one remaining row must enter the preserved scalar loop"
+    );
+
+    let Some((lane_two, lane_two_bound, cleanup_header, group_lane_three_guard)) =
+        successor_guard(group_lane_two_guard, lane_one)
+    else {
+        panic!("factor-four dispatch must guard j + 2 < bound");
+    };
+    assert_eq!(lane_two_bound, bound);
+    let Some((_lane_three, lane_three_bound, lane_three_false, group_preheader)) =
+        successor_guard(group_lane_three_guard, lane_two)
+    else {
+        panic!("factor-four dispatch must guard j + 3 < bound");
+    };
+    assert_eq!(lane_three_bound, bound);
+    assert_eq!(
+        lane_three_false, cleanup_header,
+        "two-or-three remaining rows must enter the factor-two cleanup"
+    );
+
+    let Some(group_inner_header) = function.blocks.get(group_preheader).and_then(|block| {
+        let Terminator::Goto(target) = block.terminator else {
+            return None;
+        };
+        Some(target)
+    }) else {
+        panic!("factor-four preheader must enter its inner loop");
+    };
+    let Some((group_exit, group_body)) =
+        function
+            .blocks
+            .get(group_inner_header)
+            .and_then(|block| match block.terminator {
+                Terminator::SwitchBool {
+                    false_target,
+                    true_target,
+                    ..
+                } => Some((false_target, true_target)),
+                _ => None,
+            })
+    else {
+        panic!("factor-four inner header must branch to its body and latch");
+    };
+    assert_eq!(group_exit, group_latch);
+    assert_eq!(
+        function.blocks.get(group_body).map(f32_store_count),
+        Some(4)
+    );
+    assert!(matches!(
+        function.blocks.get(group_body).map(|block| &block.terminator),
+        Some(Terminator::Goto(target)) if *target == group_inner_header
+    ));
+
+    let Some((cleanup_bound, cleanup_false, cleanup_lane_one_guard)) =
+        guarded_targets(cleanup_header, induction)
+    else {
+        panic!("factor-two cleanup must guard j < bound");
+    };
+    assert_eq!(cleanup_bound, bound);
+    assert_eq!(cleanup_false, scalar_header);
+    let Some((_cleanup_lane_one, cleanup_lane_bound, cleanup_lane_false, cleanup_preheader)) =
+        successor_guard(cleanup_lane_one_guard, induction)
+    else {
+        panic!("factor-two cleanup must guard j + 1 < bound");
+    };
+    assert_eq!(cleanup_lane_bound, bound);
+    assert_eq!(
+        cleanup_lane_false, scalar_header,
+        "the final single row must enter the preserved scalar loop"
+    );
+
+    let Some(cleanup_inner_header) = function.blocks.get(cleanup_preheader).and_then(|block| {
+        let Terminator::Goto(target) = block.terminator else {
+            return None;
+        };
+        Some(target)
+    }) else {
+        panic!("factor-two preheader must enter its inner loop");
+    };
+    let Some((cleanup_latch, cleanup_body)) =
+        function
+            .blocks
+            .get(cleanup_inner_header)
+            .and_then(|block| match block.terminator {
+                Terminator::SwitchBool {
+                    false_target,
+                    true_target,
+                    ..
+                } => Some((false_target, true_target)),
+                _ => None,
+            })
+    else {
+        panic!("factor-two inner header must branch to its body and latch");
+    };
+    assert_eq!(
+        function.blocks.get(cleanup_body).map(f32_store_count),
+        Some(2)
+    );
+    assert!(matches!(
+        function.blocks.get(cleanup_body).map(|block| &block.terminator),
+        Some(Terminator::Goto(target)) if *target == cleanup_inner_header
+    ));
+    assert!(
+        function.blocks.get(cleanup_latch).is_some_and(|block| {
+            add_defs(block)
+                .into_iter()
+                .any(|add| add.base == induction && add.amount == 2)
+                && block.terminator == Terminator::Goto(cleanup_header)
+        }),
+        "the factor-two latch must return to cleanup before scalar fallback"
+    );
+
+    let Some((scalar_bound, _scalar_exit, scalar_preheader)) =
+        guarded_targets(scalar_header, induction)
+    else {
+        panic!("preserved scalar header must guard j < bound");
+    };
+    assert_eq!(scalar_bound, bound);
+    let Some(scalar_inner_header) = function.blocks.get(scalar_preheader).and_then(|block| {
+        let Terminator::Goto(target) = block.terminator else {
+            return None;
+        };
+        Some(target)
+    }) else {
+        panic!("preserved scalar preheader must enter its inner loop");
+    };
+    let Some((scalar_latch, scalar_body)) =
+        function
+            .blocks
+            .get(scalar_inner_header)
+            .and_then(|block| match block.terminator {
+                Terminator::SwitchBool {
+                    false_target,
+                    true_target,
+                    ..
+                } => Some((false_target, true_target)),
+                _ => None,
+            })
+    else {
+        panic!("preserved scalar inner header must branch to its body and latch");
+    };
+    assert_eq!(
+        function.blocks.get(scalar_body).map(f32_store_count),
+        Some(1)
+    );
+    assert!(
+        function.blocks.get(scalar_latch).is_some_and(|block| {
+            add_defs(block)
+                .into_iter()
+                .any(|add| add.base == induction && add.amount == 1)
+                && block.terminator == Terminator::Goto(scalar_header)
+        }),
+        "the scalar latch must finish the final row and return to its header"
+    );
 }
 
 #[test]
@@ -878,4 +1250,179 @@ fn unroll_and_jam_rejects_triangular_inner_bound() {
 
     assert_eq!(ctx.stats.counter("loop-unroll-and-jam", "rewrites"), 0);
     assert_eq!(program_shape(&program), before);
+}
+
+#[test]
+fn unroll_and_jam_groups_triangular_pointwise_rows_with_one_shared_load() {
+    let mut program = prepare_update_store_program(TRIANGULAR_POINTWISE_NEST);
+    let ctx = run_unroll_and_jam(&mut program);
+
+    assert_eq!(ctx.stats.counter("loop-unroll-and-jam", "rewrites"), 1);
+    assert_eq!(
+        ctx.stats
+            .counter("loop-unroll-and-jam", "pointwise_rewrites"),
+        1
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("rewritten triangular MIR failed verification: {err}");
+    }
+
+    let function = function_named(&program, "kernel");
+    let grouped_body = function.blocks.iter().find_map(|(_, block)| {
+        (f32_store_count(block) == 4
+            && f32_binary_count(block, MirBinaryOp::Mul) == 4
+            && f32_binary_count(block, MirBinaryOp::Sub) == 4)
+            .then_some(block)
+    });
+    let Some(grouped_body) = grouped_body else {
+        panic!("missing factor-four triangular pointwise body");
+    };
+    assert!(
+        shared_f32_mul_load(grouped_body, 4).is_some(),
+        "four lanes must consume one explicitly materialized B[i][k] load"
+    );
+    assert_eq!(
+        f32_mul_local_use_counts(grouped_body),
+        vec![1, 1, 1, 1, 4],
+        "the hot body must use four preheader-materialized row factors and one shared value; direct factor loads would add memory traffic per k iteration"
+    );
+    assert_eq!(
+        distinct_f32_store_addresses(grouped_body),
+        4,
+        "each destination stream needs a lane-private address local so loop-reduce can form four unit-stride cursors"
+    );
+}
+
+#[test]
+fn unroll_and_jam_rejects_triangular_pointwise_factor_alias() {
+    let source = TRIANGULAR_POINTWISE_NEST
+        .replace("float A[8][8];\n", "")
+        .replace("A[j][i]", "B[j][i]");
+    let mut program = prepare_update_store_program(&source);
+    let before = program_shape(&program);
+    let ctx = run_unroll_and_jam(&mut program);
+
+    assert_eq!(ctx.stats.counter("loop-unroll-and-jam", "rewrites"), 0);
+    assert!(
+        ctx.stats
+            .counter("loop-unroll-and-jam", "rejected_dependence")
+            >= 1,
+        "a factor load from the written object must remain a conservative dependence rejection"
+    );
+    assert_eq!(program_shape(&program), before);
+}
+
+#[test]
+fn unroll_and_jam_rejects_triangular_pointwise_lane_private_live_out() {
+    let mut program = prepare_update_store_program(TRIANGULAR_POINTWISE_NEST);
+    let function = function_named_mut(&mut program, "kernel");
+    let product = function.blocks.iter().find_map(|(_, block)| {
+        block
+            .statements
+            .iter()
+            .find_map(|statement| match statement {
+                Statement::Assign {
+                    place: Place::Local(destination),
+                    rvalue:
+                        Rvalue::Binary {
+                            op: MirBinaryOp::Mul,
+                            ty: ScalarType::F32,
+                            ..
+                        },
+                } if f32_store_count(block) == 1 => Some(*destination),
+                _ => None,
+            })
+    });
+    let Some(product) = product else {
+        panic!("missing lane-private pointwise product");
+    };
+    let observed_product = function.locals.push(LocalDecl {
+        name: Some("observed.product".to_string()),
+        ty: MirType::F32,
+        object: None,
+        kind: LocalKind::Temp,
+    });
+    let Some(entry) = function.blocks.get_mut(function.entry) else {
+        panic!("missing kernel entry block");
+    };
+    entry.statements.insert(
+        0,
+        Statement::Assign {
+            place: Place::Local(product),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::F32(0.0f32.to_bits()))),
+        },
+    );
+    let return_block = function.blocks.ids().find(|block_id| {
+        function
+            .blocks
+            .get(*block_id)
+            .is_some_and(|block| matches!(block.terminator, Terminator::Return(_)))
+    });
+    let Some(return_block) = return_block.and_then(|block_id| function.blocks.get_mut(block_id))
+    else {
+        panic!("missing kernel return block");
+    };
+    return_block.statements.push(Statement::Assign {
+        place: Place::Local(observed_product),
+        rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(product)))),
+    });
+    let before = program_shape(&program);
+    let ctx = run_unroll_and_jam(&mut program);
+
+    assert_eq!(ctx.stats.counter("loop-unroll-and-jam", "rewrites"), 0);
+    assert!(
+        ctx.stats
+            .counter("loop-unroll-and-jam", "rejected_scalar_shape")
+            >= 1,
+        "the final lane's product remains observable after the outer row loop: {:#?}",
+        ctx.stats
+    );
+    assert_eq!(program_shape(&program), before);
+}
+
+#[test]
+fn unroll_and_jam_keeps_pair_and_scalar_tails_for_triangular_pointwise_rows() {
+    let mut program = prepare_update_store_program(TRIANGULAR_POINTWISE_NEST);
+    let ctx = run_unroll_and_jam(&mut program);
+    assert_eq!(ctx.stats.counter("loop-unroll-and-jam", "rewrites"), 1);
+
+    let function = function_named(&program, "kernel");
+    assert_pointwise_factor_four_pair_scalar_cfg(function);
+    let grouped_lane_counts = function
+        .blocks
+        .iter()
+        .filter_map(|(_, block)| {
+            let stores = f32_store_count(block);
+            (stores != 0).then_some(stores)
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        grouped_lane_counts.contains(&4),
+        "the main path must cover four adjacent rows"
+    );
+    assert!(
+        grouped_lane_counts.contains(&2),
+        "an exact factor-two cleanup must cover two remaining rows"
+    );
+    assert!(
+        grouped_lane_counts.contains(&1),
+        "the original scalar loop must cover the final zero-or-one row tail"
+    );
+    assert!(
+        function
+            .blocks
+            .iter()
+            .any(|(_, block)| { add_defs(block).into_iter().any(|add| add.amount == 4) }),
+        "the grouped outer latch must advance by four"
+    );
+    assert!(
+        function
+            .blocks
+            .iter()
+            .any(|(_, block)| { add_defs(block).into_iter().any(|add| add.amount == 2) }),
+        "the cleanup outer latch must advance by two"
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("triangular tail MIR failed verification: {err}");
+    }
 }
