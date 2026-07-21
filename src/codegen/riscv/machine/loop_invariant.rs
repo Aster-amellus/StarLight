@@ -221,17 +221,17 @@ pub fn hoist_machine_loop_constants(function: &mut MachineFunction) -> MachineLo
                 stats.rejected_use_order += 1;
                 continue;
             }
-            if let LoopInvariantKind::AddressScale { input } = candidate.kind
-                && !input_is_invariant_at_preheader(
+            if let LoopInvariantKind::AddressScale { input } = candidate.kind {
+                if !input_is_invariant_at_preheader(
                     &summaries,
                     input,
                     loop_block,
                     *preheader,
                     original_insert_index,
-                )
-            {
-                stats.rejected_variant_input += 1;
-                continue;
+                ) {
+                    stats.rejected_variant_input += 1;
+                    continue;
+                }
             }
 
             let Some(loop_index) = loop_insts
