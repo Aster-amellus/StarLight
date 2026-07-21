@@ -23,6 +23,7 @@ use starlight_compiler::mir::passes::dead_store::DeadStoreElim;
 use starlight_compiler::mir::passes::dead_temp::DeadTempElim;
 use starlight_compiler::mir::passes::defer_zero_init::DeferZeroInit;
 use starlight_compiler::mir::passes::function_dce::FunctionDce;
+use starlight_compiler::mir::passes::global_initializer_store_elim::GlobalInitializerStoreElim;
 use starlight_compiler::mir::passes::if_to_switch::IfToSwitch;
 use starlight_compiler::mir::passes::inline_const_return::InlineConstReturn;
 use starlight_compiler::mir::passes::inline_small::{
@@ -155,6 +156,29 @@ fn o1_runs_bounded_sroa_after_scalar_cleanup_and_before_memory_cleanup() {
     assert!(first_inlining < bounded_sroa, "{pass_names:?}");
     assert!(prior_copy_prop < bounded_sroa, "{pass_names:?}");
     assert!(bounded_sroa < load_store_forwarding, "{pass_names:?}");
+}
+
+#[test]
+fn o1_eliminates_initializer_stores_after_function_dce_and_before_address_lowering() {
+    let pass_names = o1_pipeline()
+        .iter()
+        .map(|pass| pass.info().name)
+        .collect::<Vec<_>>();
+    let function_dce = pass_names
+        .iter()
+        .position(|name| *name == "function-dead-code-elimination")
+        .expect("O1 pipeline must contain function DCE");
+    let initializer_store_elim = pass_names
+        .iter()
+        .position(|name| *name == "global-initializer-store-elimination")
+        .expect("O1 pipeline must contain global initializer-store elimination");
+    let loop_optimizer = pass_names
+        .iter()
+        .position(|name| *name == "loop-optimizer")
+        .expect("O1 pipeline must contain loop address lowering");
+
+    assert!(function_dce < initializer_store_elim, "{pass_names:?}");
+    assert!(initializer_store_elim < loop_optimizer, "{pass_names:?}");
 }
 
 #[test]
@@ -10299,6 +10323,169 @@ fn load_store_forward_preserves_analyses_when_no_rewrite_happens() {
 }
 
 #[test]
+fn global_initializer_store_elim_removes_unescaped_zero_array_write() {
+    let mut program = match build_mir(
+        r#"
+        int live[8];
+        int dead[8];
+
+        int main() {
+            int i = 0;
+            starttime();
+            while (i < 8) {
+                live[i] = 1;
+                dead[i] = 0;
+                i = i + 1;
+            }
+            stoptime();
+            return live[0];
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let live = symbol_named(&program, "live");
+    let dead = symbol_named(&program, "dead");
+    let mut pass = GlobalInitializerStoreElim;
+    let mut ctx = MirPassContext::new(MirPassDebugOptions::default());
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(direct_global_write_count(&program, dead), 0);
+    assert_eq!(direct_global_write_count(&program, live), 1);
+    assert!(program.globals.iter().any(|global| global.symbol == dead));
+    assert_eq!(
+        ctx.stats
+            .counter("global-initializer-store-elimination", "globals_optimized"),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("global-initializer-store-elimination", "stores_removed"),
+        1
+    );
+}
+
+#[test]
+fn global_initializer_store_elim_keeps_zero_write_when_global_is_read() {
+    let mut program = match build_mir(
+        r#"
+        int data[4];
+
+        int main() {
+            data[0] = 0;
+            return data[0];
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let data = symbol_named(&program, "data");
+    let mut pass = GlobalInitializerStoreElim;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(direct_global_write_count(&program, data), 1);
+}
+
+#[test]
+fn global_initializer_store_elim_keeps_zero_write_when_address_escapes() {
+    let mut program = match build_mir(
+        r#"
+        int data[4];
+
+        int main() {
+            data[0] = 0;
+            putarray(1, data);
+            return 0;
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let data = symbol_named(&program, "data");
+    let mut pass = GlobalInitializerStoreElim;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(direct_global_write_count(&program, data), 1);
+}
+
+#[test]
+fn global_initializer_store_elim_rejects_only_global_with_nonzero_write() {
+    let mut program = match build_mir(
+        r#"
+        int removable[4];
+        int changed[4];
+
+        int main() {
+            removable[0] = 0;
+            changed[0] = 0;
+            changed[1] = 7;
+            return 0;
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let removable = symbol_named(&program, "removable");
+    let changed = symbol_named(&program, "changed");
+    let mut pass = GlobalInitializerStoreElim;
+    let mut ctx = MirPassContext::new(MirPassDebugOptions::default());
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(direct_global_write_count(&program, removable), 0);
+    assert_eq!(direct_global_write_count(&program, changed), 2);
+    assert_eq!(program.globals.len(), 2);
+    assert_eq!(
+        ctx.stats.counter(
+            "global-initializer-store-elimination",
+            "rejected_nonzero_write"
+        ),
+        1
+    );
+}
+
+#[test]
+fn global_initializer_store_elim_rejects_unknown_pointer_write() {
+    let mut program = match build_mir(
+        r#"
+        int candidate[4];
+        int output[4];
+
+        void overwrite(int data[]) {
+            data[0] = 1;
+        }
+
+        int main() {
+            candidate[0] = 0;
+            overwrite(output);
+            return 0;
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let candidate = symbol_named(&program, "candidate");
+    let mut pass = GlobalInitializerStoreElim;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(direct_global_write_count(&program, candidate), 1);
+}
+
+#[test]
 fn dead_store_elim_removes_overwritten_scalar_and_const_index_writes() {
     let mut locals = Arena::new();
     let x = push_i32_local(&mut locals, "x");
@@ -14642,6 +14829,29 @@ fn place_uses_deref(place: &Place, local: LocalId) -> bool {
 
 fn copy_global(symbol: SymbolId) -> Operand {
     Operand::Copy(Box::new(Place::Global(symbol)))
+}
+
+fn direct_global_write_count(program: &MirProgram, symbol: SymbolId) -> usize {
+    program
+        .functions
+        .iter()
+        .flat_map(|function| function.blocks.iter().map(|(_, block)| block))
+        .flat_map(|block| &block.statements)
+        .filter(|statement| match statement {
+            Statement::Assign { place, .. } | Statement::ZeroInit { place, .. } => {
+                place_is_rooted_at_global(place, symbol)
+            }
+            Statement::Store { .. } => false,
+        })
+        .count()
+}
+
+fn place_is_rooted_at_global(place: &Place, symbol: SymbolId) -> bool {
+    match place {
+        Place::Global(current) => *current == symbol,
+        Place::Index { base, .. } => place_is_rooted_at_global(base, symbol),
+        Place::Local(_) | Place::Deref(_) => false,
+    }
 }
 
 fn indexed_global_place(index: LocalId) -> Place {

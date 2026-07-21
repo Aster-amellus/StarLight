@@ -19,6 +19,8 @@ pub mod dominated_load_cse;
 pub mod framework;
 #[path = "ipo/function_dce.rs"]
 pub mod function_dce;
+#[path = "memory/global_initializer_store_elimination.rs"]
+pub mod global_initializer_store_elim;
 pub mod if_to_switch;
 #[path = "ipo/constant_return_inlining.rs"]
 pub mod inline_const_return;

@@ -1,16 +1,23 @@
 use crate::mir::passes::{
-    MirPass, bool_branch, bool_canonical, bounded_sroa, call_cse, cfg, const_fold, copy_prop,
-    cse_local, dead_store, dead_temp, defer_zero_init, dominated_load_cse, function_dce,
-    if_to_switch, inline_const_return, inline_small, load_materialize, load_store,
-    loop_bitwise_digit_reduction, loop_first_guard, loop_global_promotion, loop_group,
-    loop_modular_recurrence, loop_overwrite, loop_repeat_overwrite, scalar_canonicalization,
-    store_back, tail_recursion, update_store, zero_init_loop,
+    MirPass, bool_branch, bool_canonical, bounded_sroa, call_cse, cfg,
+    const_fold, copy_prop, cse_local, dead_store, dead_temp, defer_zero_init, dominated_load_cse,
+    function_dce, global_initializer_store_elim, if_to_switch, inline_const_return, inline_small,
+    load_materialize, load_store, loop_bitwise_digit_reduction, loop_first_guard,
+    loop_global_promotion, loop_group, loop_modular_recurrence, loop_overwrite,
+    loop_repeat_overwrite, scalar_canonicalization, store_back, tail_recursion, update_store,
+    zero_init_loop,
 };
 
 pub fn o1_pipeline() -> Vec<Box<dyn MirPass>> {
     let mut passes = Vec::new();
     passes.extend(canonicalization_prelude());
     passes.extend(ipo_cleanup());
+    // FunctionDce establishes the closed set of source functions first.  Keep
+    // this before address strength reduction so direct global writes have not
+    // yet become pointer stores that the bounded proof intentionally rejects.
+    passes.push(Box::new(
+        global_initializer_store_elim::GlobalInitializerStoreElim,
+    ));
     passes.extend(scalar_cleanup());
     // Inlining exposes a repeated region's complete overwrite and scalar
     // cleanup canonicalizes its loop domains.  Keep this before SROA/address
