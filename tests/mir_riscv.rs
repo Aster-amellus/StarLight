@@ -2,16 +2,19 @@ use starlight_compiler::codegen::riscv::machine::{
     GreedyMachineAllocator, GreedyMachineAllocatorConfig, MachineAllocationMatrix, MachineBlockId,
     MachineFramePlan, MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg,
     MachineVRegId, PseudoOpcode, RegClass, Rv64GcTarget, RvOpcode, analyze_machine_liveness,
-    apply_machine_register_assignments, coalesce_machine_copies, emit_machine_function,
-    fold_physical_producer_copies, forward_redundant_spill_reloads, hoist_machine_loop_constants,
-    is_callee_saved, lower_lir_function_to_machine, plan_machine_frame, rewrite_machine_spills,
-    rotate_machine_loop_branches, schedule_machine_function, schedule_machine_function_post_ra,
-    schedule_machine_function_pre_ra, split_machine_frame_guard_live_ranges,
+    apply_machine_register_assignments, coalesce_machine_copies, eliminate_machine_loop_control_iv,
+    emit_machine_function, fold_physical_producer_copies, forward_redundant_spill_reloads,
+    hoist_machine_loop_constants, is_callee_saved, lower_lir_function_to_machine,
+    plan_machine_frame, rewrite_machine_spills, rotate_machine_loop_branches,
+    schedule_machine_function, schedule_machine_function_post_ra, schedule_machine_function_pre_ra,
+    split_machine_frame_guard_live_ranges,
     target::{A0, A1, A2, A3, A4, A5, S0, S1, S2, S3, S4, T0, T1, ZERO},
     verify_machine_function,
 };
 use starlight_compiler::hir::symbol::SymbolId;
 use starlight_compiler::hir::symbol::SymbolTable;
+use starlight_compiler::hir::types::ScalarType;
+use starlight_compiler::mir::MirType;
 use starlight_compiler::{CompileOptions, build_lir, compile_to_asm};
 
 fn lir_asm(source: &str) -> String {
@@ -1172,6 +1175,364 @@ fn machine_loop_rotation_rejects_body_entry_that_bypasses_guard() {
         function.blocks.get(body).unwrap().insts,
         vec![jump_to(header)]
     );
+}
+
+struct MachineCursorLoopFixture {
+    function: MachineFunction,
+    preheader: MachineBlockId,
+    loop_block: MachineBlockId,
+    exit: MachineBlockId,
+    iv: MachineVRegId,
+    cursor0: MachineVRegId,
+}
+
+fn machine_cursor_loop_fixture() -> MachineCursorLoopFixture {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let preheader = function.entry;
+    let loop_block = function.append_block(Some("loop".to_string()));
+    let exit = function.append_block(Some("exit".to_string()));
+    let pointer = MirType::Pointer {
+        pointee: ScalarType::I32,
+    };
+    let bound = function.add_vreg(RegClass::Int, Some(MirType::I32), Some("bound".to_string()));
+    let zero = function.add_vreg(RegClass::Int, Some(MirType::I32), Some("zero".to_string()));
+    let iv = function.add_vreg(RegClass::Int, Some(MirType::I32), Some("iv".to_string()));
+    let iv_next = function.add_vreg(
+        RegClass::Int,
+        Some(MirType::I32),
+        Some("iv.next".to_string()),
+    );
+    let start0 = function.add_vreg(RegClass::Int, Some(pointer), Some("start0".to_string()));
+    let start1 = function.add_vreg(RegClass::Int, Some(pointer), Some("start1".to_string()));
+    let cursor0 = function.add_vreg(RegClass::Int, Some(pointer), Some("cursor0".to_string()));
+    let cursor1 = function.add_vreg(RegClass::Int, Some(pointer), Some("cursor1".to_string()));
+    let cursor0_next = function.add_vreg(
+        RegClass::Int,
+        Some(pointer),
+        Some("cursor0.next".to_string()),
+    );
+    let cursor1_next = function.add_vreg(
+        RegClass::Int,
+        Some(pointer),
+        Some("cursor1.next".to_string()),
+    );
+    let value0 = function.add_vreg(
+        RegClass::Int,
+        Some(MirType::I32),
+        Some("value0".to_string()),
+    );
+    let value1 = function.add_vreg(
+        RegClass::Int,
+        Some(MirType::I32),
+        Some("value1".to_string()),
+    );
+
+    function.append_inst(
+        preheader,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+            vec![
+                MachineOperand::reg(MachineReg::virt(zero)),
+                MachineOperand::imm(0),
+            ],
+        ),
+    );
+    function.append_inst(preheader, machine_copy(iv, zero));
+    function.append_inst(preheader, machine_copy(cursor0, start0));
+    function.append_inst(preheader, machine_copy(cursor1, start1));
+    function.append_inst(
+        preheader,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Bge),
+            vec![
+                MachineOperand::reg(MachineReg::virt(iv)),
+                MachineOperand::reg(MachineReg::virt(bound)),
+                MachineOperand::block(exit),
+            ],
+        ),
+    );
+    function.append_inst(preheader, jump_to(loop_block));
+
+    function.append_inst(loop_block, load_word(value0, cursor0));
+    function.append_inst(loop_block, load_word(value1, cursor1));
+    function.append_inst(
+        loop_block,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addiw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(iv_next)),
+                MachineOperand::reg(MachineReg::virt(iv)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+    function.append_inst(
+        loop_block,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addi),
+            vec![
+                MachineOperand::reg(MachineReg::virt(cursor0_next)),
+                MachineOperand::reg(MachineReg::virt(cursor0)),
+                MachineOperand::imm(4),
+            ],
+        ),
+    );
+    function.append_inst(
+        loop_block,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addi),
+            vec![
+                MachineOperand::reg(MachineReg::virt(cursor1_next)),
+                MachineOperand::reg(MachineReg::virt(cursor1)),
+                MachineOperand::imm(4),
+            ],
+        ),
+    );
+    function.append_inst(loop_block, machine_copy(iv, iv_next));
+    function.append_inst(loop_block, machine_copy(cursor0, cursor0_next));
+    function.append_inst(loop_block, machine_copy(cursor1, cursor1_next));
+    function.append_inst(
+        loop_block,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Blt),
+            vec![
+                MachineOperand::reg(MachineReg::virt(iv)),
+                MachineOperand::reg(MachineReg::virt(bound)),
+                MachineOperand::block(loop_block),
+            ],
+        ),
+    );
+    function.append_inst(loop_block, jump_to(exit));
+    function.append_inst(
+        exit,
+        MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), Vec::new()),
+    );
+
+    MachineCursorLoopFixture {
+        function,
+        preheader,
+        loop_block,
+        exit,
+        iv,
+        cursor0,
+    }
+}
+
+#[test]
+fn machine_loop_cursor_replaces_dead_control_iv_with_end_pointer() {
+    let mut fixture = machine_cursor_loop_fixture();
+    let stats = eliminate_machine_loop_control_iv(&mut fixture.function);
+
+    assert_eq!(stats.control_ivs_eliminated, 1);
+    let preheader = &fixture
+        .function
+        .blocks
+        .get(fixture.preheader)
+        .unwrap()
+        .insts;
+    let guard = &preheader[preheader.len() - 2];
+    assert_eq!(guard.opcode, MachineOpcode::Rv(RvOpcode::Bge));
+    assert_eq!(
+        guard.operands.first(),
+        Some(&MachineOperand::reg(MachineReg::phys(ZERO)))
+    );
+    assert!(
+        preheader
+            .iter()
+            .any(|inst| inst.opcode == MachineOpcode::Rv(RvOpcode::Slli))
+    );
+    assert!(
+        preheader
+            .iter()
+            .any(|inst| inst.opcode == MachineOpcode::Rv(RvOpcode::Add))
+    );
+    let byte_offset = fixture
+        .function
+        .vregs
+        .iter()
+        .find_map(|(vreg, declaration)| {
+            (declaration.name.as_deref() == Some("loop.end.byte_offset")).then_some(vreg)
+        })
+        .expect("scaled cursor loop must materialize a byte offset");
+    assert!(
+        matches!(
+            fixture
+                .function
+                .vregs
+                .get(byte_offset)
+                .and_then(|decl| decl.ty),
+            Some(MirType::Pointer { .. })
+        ),
+        "the RV64 byte offset must retain an eight-byte spill width"
+    );
+
+    let loop_insts = &fixture
+        .function
+        .blocks
+        .get(fixture.loop_block)
+        .unwrap()
+        .insts;
+    assert!(
+        loop_insts
+            .iter()
+            .all(|inst| inst.opcode != MachineOpcode::Rv(RvOpcode::Addiw))
+    );
+    let backedge = &loop_insts[loop_insts.len() - 2];
+    assert_eq!(backedge.opcode, MachineOpcode::Rv(RvOpcode::Bne));
+    assert_eq!(
+        backedge.operands.first(),
+        Some(&MachineOperand::reg(MachineReg::virt(fixture.cursor0)))
+    );
+    assert_eq!(
+        backedge.operands.last(),
+        Some(&MachineOperand::block(fixture.loop_block))
+    );
+    assert!(
+        fixture
+            .function
+            .blocks
+            .iter()
+            .flat_map(|(_, block)| &block.insts)
+            .all(|inst| {
+                inst.operands.first() != Some(&MachineOperand::reg(MachineReg::virt(fixture.iv)))
+            })
+    );
+
+    let rewrite = rewrite_machine_spills(&mut fixture.function, &[byte_offset]);
+    let spill_slot = rewrite
+        .frame_slots
+        .get(&byte_offset.raw())
+        .and_then(|slot| fixture.function.frame_objects.get(*slot))
+        .expect("forced byte-offset spill must allocate a frame slot");
+    assert_eq!(spill_slot.bytes, 8);
+}
+
+#[test]
+fn machine_loop_cursor_rejects_control_iv_with_body_use() {
+    let mut fixture = machine_cursor_loop_fixture();
+    let sink = fixture.function.add_vreg(
+        RegClass::Int,
+        Some(MirType::I32),
+        Some("iv.visible".to_string()),
+    );
+    let loop_data = fixture.function.blocks.get_mut(fixture.loop_block).unwrap();
+    let update_index = loop_data
+        .insts
+        .iter()
+        .position(|inst| inst.opcode == MachineOpcode::Rv(RvOpcode::Addiw))
+        .unwrap();
+    loop_data.insts.insert(
+        update_index,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(sink)),
+                MachineOperand::reg(MachineReg::virt(fixture.iv)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+            ],
+        ),
+    );
+    let before =
+        starlight_compiler::codegen::riscv::machine::dump_machine_function(&fixture.function);
+
+    let stats = eliminate_machine_loop_control_iv(&mut fixture.function);
+    assert_eq!(stats.control_ivs_eliminated, 0);
+    assert_eq!(stats.rejected_control, 1);
+    assert_eq!(
+        starlight_compiler::codegen::riscv::machine::dump_machine_function(&fixture.function),
+        before
+    );
+}
+
+#[test]
+fn machine_loop_cursor_rejects_call_and_bypass_cfg() {
+    let mut call_fixture = machine_cursor_loop_fixture();
+    let call_loop = call_fixture
+        .function
+        .blocks
+        .get_mut(call_fixture.loop_block)
+        .unwrap();
+    call_loop.insts.insert(
+        0,
+        MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Call), Vec::new()),
+    );
+    let call_stats = eliminate_machine_loop_control_iv(&mut call_fixture.function);
+    assert_eq!(call_stats.control_ivs_eliminated, 0);
+    assert_eq!(call_stats.rejected_call, 1);
+
+    let mut cfg_fixture = machine_cursor_loop_fixture();
+    let bypass = cfg_fixture
+        .function
+        .append_block(Some("bypass".to_string()));
+    cfg_fixture
+        .function
+        .append_inst(bypass, jump_to(cfg_fixture.loop_block));
+    let cfg_stats = eliminate_machine_loop_control_iv(&mut cfg_fixture.function);
+    assert_eq!(cfg_stats.control_ivs_eliminated, 0);
+    assert_eq!(cfg_stats.rejected_cfg, 1);
+}
+
+#[test]
+fn machine_loop_cursor_rejects_high_integer_pressure() {
+    let mut fixture = machine_cursor_loop_fixture();
+    let mut copies = Vec::new();
+    for index in 0..24 {
+        let live = fixture.function.add_vreg(
+            RegClass::Int,
+            Some(MirType::I32),
+            Some(format!("pressure.live.{index}")),
+        );
+        let sink = fixture.function.add_vreg(
+            RegClass::Int,
+            Some(MirType::I32),
+            Some(format!("pressure.sink.{index}")),
+        );
+        let preheader = fixture.function.blocks.get_mut(fixture.preheader).unwrap();
+        let guard_index = preheader.insts.len() - 2;
+        preheader.insts.insert(
+            guard_index,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(live)),
+                    MachineOperand::imm(index),
+                ],
+            ),
+        );
+        copies.push(MachineOperand::reg(MachineReg::virt(sink)));
+        copies.push(MachineOperand::reg(MachineReg::virt(live)));
+    }
+    fixture
+        .function
+        .blocks
+        .get_mut(fixture.exit)
+        .unwrap()
+        .insts
+        .insert(
+            0,
+            MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::ParallelCopy), copies),
+        );
+    let before =
+        starlight_compiler::codegen::riscv::machine::dump_machine_function(&fixture.function);
+
+    let stats = eliminate_machine_loop_control_iv(&mut fixture.function);
+    assert_eq!(stats.control_ivs_eliminated, 0);
+    assert_eq!(stats.rejected_pressure, 1);
+    assert_eq!(
+        starlight_compiler::codegen::riscv::machine::dump_machine_function(&fixture.function),
+        before
+    );
+}
+
+#[test]
+fn machine_loop_cursor_rejects_loop_without_zero_trip_guard() {
+    let mut fixture = machine_cursor_loop_fixture();
+    let preheader = fixture.function.blocks.get_mut(fixture.preheader).unwrap();
+    preheader.insts.remove(preheader.insts.len() - 2);
+
+    let stats = eliminate_machine_loop_control_iv(&mut fixture.function);
+    assert_eq!(stats.control_ivs_eliminated, 0);
+    assert_eq!(stats.rejected_control, 1);
 }
 
 #[test]

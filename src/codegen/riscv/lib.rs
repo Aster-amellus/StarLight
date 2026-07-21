@@ -12,14 +12,15 @@ use self::asm::cleanup_asm_lines;
 use self::machine::frame::frame_plan_follows_guard_gate;
 use self::machine::{
     GlobalAddressLayout, GlobalAnchorStats, GreedyMachineAllocation, GreedyMachineAllocator,
-    GreedyMachineAllocatorConfig, MachineFramePlan, MachineFunction, Rv64GcTarget,
-    apply_machine_register_assignments, combine_machine_producer_copies, dump_machine_function,
-    emit_machine_function, fold_physical_producer_copies, forward_redundant_spill_reloads,
-    fuse_machine_compare_branches, global_align, global_bytes, hoist_machine_loop_constants,
-    layout_machine_frame, localize_owned_global_addresses, lower_lir_function_to_machine,
-    plan_machine_frame, rotate_machine_loop_branches, schedule_machine_function,
-    schedule_machine_function_post_ra, schedule_machine_function_pre_ra,
-    share_bounded_global_anchor, split_machine_frame_guard_live_ranges, verify_machine_function,
+    GreedyMachineAllocatorConfig, MachineFramePlan, MachineFunction, MachineLoopCursorStats,
+    Rv64GcTarget, apply_machine_register_assignments, combine_machine_producer_copies,
+    dump_machine_function, eliminate_machine_loop_control_iv, emit_machine_function,
+    fold_physical_producer_copies, forward_redundant_spill_reloads, fuse_machine_compare_branches,
+    global_align, global_bytes, hoist_machine_loop_constants, layout_machine_frame,
+    localize_owned_global_addresses, lower_lir_function_to_machine, plan_machine_frame,
+    rotate_machine_loop_branches, schedule_machine_function, schedule_machine_function_post_ra,
+    schedule_machine_function_pre_ra, share_bounded_global_anchor,
+    split_machine_frame_guard_live_ranges, verify_machine_function,
 };
 
 pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<String, CompileError> {
@@ -85,6 +86,19 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
                 );
             }
         }
+        let mut loop_cursor_stats = MachineLoopCursorStats::default();
+        let mut loop_cursor_baseline = None;
+        if options.optimize {
+            stage_start = Instant::now();
+            let baseline = machine.clone();
+            loop_cursor_stats = eliminate_machine_loop_control_iv(&mut machine);
+            if loop_cursor_stats.control_ivs_eliminated != 0 {
+                loop_cursor_baseline = Some(baseline);
+            }
+            if stage_stats {
+                print_machine_stage_stats(&function_name, "loop-cursor", stage_start, &machine);
+            }
+        }
         stage_start = Instant::now();
         // PERF: At -O1, schedule the dependency DAG while values are still virtual
         // registers. The scheduler accepts a reorder only when it covers more
@@ -95,6 +109,11 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
         } else {
             schedule_machine_function(&mut machine)
         };
+        if let Some(baseline) = loop_cursor_baseline.as_mut() {
+            // PERF: Keep the control-IV transaction comparable through the exact
+            // instruction-ordering stage that feeds GreedyRA.
+            schedule_machine_function_pre_ra(baseline);
+        }
         if stage_stats {
             print_machine_stage_stats(&function_name, "schedule-pre-ra", stage_start, &machine);
         }
@@ -113,6 +132,41 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
                 pre_ra_schedule_stats.pressure_rejected_float,
                 pre_ra_schedule_stats.liveness_rejected,
                 pre_ra_schedule_stats.large_regions_rejected,
+            );
+        }
+        let mut loop_cursor_rolled_back = false;
+        if let Some(baseline) = loop_cursor_baseline.take() {
+            stage_start = Instant::now();
+            verify_machine_function(&machine)?;
+            verify_machine_function(&baseline)?;
+            if !machine_loop_cursor_allocation_is_admissible(&machine, &baseline) {
+                machine = baseline;
+                loop_cursor_rolled_back = true;
+            }
+            if stage_stats {
+                print_machine_stage_stats(
+                    &function_name,
+                    "loop-cursor-ra-gate",
+                    stage_start,
+                    &machine,
+                );
+            }
+        }
+        if std::env::var_os("STARLIGHT_MACHINE_LOOP_STATS").is_some() {
+            eprintln!(
+                "machine-loop-cursor\t{}\tloops_seen={}\tcandidates_seen={}\tcontrol_ivs_eliminated={}\trolled_back={}\treject_cfg={}\treject_call={}\treject_control={}\treject_init={}\treject_cursor={}\treject_address_safety={}\treject_pressure={}",
+                function_name,
+                loop_cursor_stats.loops_seen,
+                loop_cursor_stats.candidates_seen,
+                loop_cursor_stats.control_ivs_eliminated,
+                usize::from(loop_cursor_rolled_back),
+                loop_cursor_stats.rejected_cfg,
+                loop_cursor_stats.rejected_call,
+                loop_cursor_stats.rejected_control,
+                loop_cursor_stats.rejected_init,
+                loop_cursor_stats.rejected_cursor,
+                loop_cursor_stats.rejected_address_safety,
+                loop_cursor_stats.rejected_pressure,
             );
         }
         let mut frame_guard_baseline = None;
@@ -433,6 +487,51 @@ fn global_anchor_allocation_is_admissible(
     }
 }
 
+fn machine_loop_cursor_allocation_is_admissible(
+    candidate: &MachineFunction,
+    baseline: &MachineFunction,
+) -> bool {
+    let allocator = GreedyMachineAllocator::new(
+        Rv64GcTarget::default(),
+        GreedyMachineAllocatorConfig::default(),
+    );
+    let mut allocated_candidate = candidate.clone();
+    let candidate_allocation = allocator.allocate_in_place(&mut allocated_candidate);
+    let mut allocated_baseline = baseline.clone();
+    let baseline_allocation = allocator.allocate_in_place(&mut allocated_baseline);
+
+    // PERF: The cursor/end rewrite removes one hot instruction but adds a
+    // loop-live end pointer. Accept it only when the real GreedyRA result is no
+    // worse than the scheduled baseline in every spill/split category.
+    if candidate_allocation.spilled.len() > baseline_allocation.spilled.len()
+        || candidate_allocation.stats.spilled > baseline_allocation.stats.spilled
+        || candidate_allocation.stats.rewrite_rounds > baseline_allocation.stats.rewrite_rounds
+        || candidate_allocation.stats.reloads_inserted > baseline_allocation.stats.reloads_inserted
+        || candidate_allocation.stats.spill_stores_inserted
+            > baseline_allocation.stats.spill_stores_inserted
+        || candidate_allocation.stats.rematerialized_inserted
+            > baseline_allocation.stats.rematerialized_inserted
+        || candidate_allocation.stats.live_range_splits
+            > baseline_allocation.stats.live_range_splits
+        || candidate_allocation.split_plans.len() > baseline_allocation.split_plans.len()
+    {
+        return false;
+    }
+
+    apply_machine_register_assignments(&mut allocated_candidate, &candidate_allocation.assignments);
+    apply_machine_register_assignments(&mut allocated_baseline, &baseline_allocation.assignments);
+    let candidate_saved = machine::emit::used_callee_saved_regs(&allocated_candidate);
+    let baseline_saved = machine::emit::used_callee_saved_regs(&allocated_baseline);
+    let candidate_frame = layout_machine_frame(&allocated_candidate, &candidate_saved);
+    let baseline_frame = layout_machine_frame(&allocated_baseline, &baseline_saved);
+
+    // The transform creates no frame objects and does not cross a call. A new
+    // save/restore pair or a larger frame would consume the intended hot-loop
+    // saving, so either outcome rolls the whole transaction back.
+    candidate_saved.len() <= baseline_saved.len()
+        && candidate_frame.frame_size <= baseline_frame.frame_size
+}
+
 fn print_machine_stage_stats(
     function: &str,
     stage: &str,
@@ -542,7 +641,11 @@ fn function_name(
 mod tests {
     use std::collections::BTreeMap;
 
-    use crate::codegen::riscv::machine::GreedyMachineAllocationStats;
+    use crate::codegen::riscv::machine::target::{A0, A1, A2, INT_ALLOCATABLE_GREEDY, T6, ZERO};
+    use crate::codegen::riscv::machine::{
+        GreedyMachineAllocationStats, MachineInst, MachineOpcode, MachineOperand, MachineReg,
+        PseudoOpcode, RegClass, RvOpcode,
+    };
     use crate::hir::symbol::SymbolId;
 
     use super::*;
@@ -554,6 +657,64 @@ mod tests {
             split_plans: Vec::new(),
             stats,
         }
+    }
+
+    fn fixed_register_pressure_function(live_values: usize) -> MachineFunction {
+        let mut function = MachineFunction::new(SymbolId::from_raw(0), "pressure");
+        let entry = function.entry;
+        let values = (0..live_values)
+            .map(|index| function.add_vreg(RegClass::Int, None, Some(format!("live.{index}"))))
+            .collect::<Vec<_>>();
+
+        for value in &values {
+            function.append_inst(
+                entry,
+                MachineInst::new(
+                    MachineOpcode::Rv(RvOpcode::Addw),
+                    vec![
+                        MachineOperand::reg(MachineReg::virt(*value)),
+                        MachineOperand::reg(MachineReg::phys(ZERO)),
+                        MachineOperand::reg(MachineReg::phys(ZERO)),
+                    ],
+                ),
+            );
+        }
+
+        // Keep every virtual value live across three fixed allocatable registers.
+        // The candidate still meets the cursor pass's two-register reserve, but
+        // GreedyRA has one fewer legal color and must create a real memory spill.
+        for fixed in [A0, A1, A2] {
+            function.append_inst(
+                entry,
+                MachineInst::new(
+                    MachineOpcode::Rv(RvOpcode::Addw),
+                    vec![
+                        MachineOperand::reg(MachineReg::phys(T6)),
+                        MachineOperand::reg(MachineReg::phys(fixed)),
+                        MachineOperand::reg(MachineReg::phys(ZERO)),
+                    ],
+                ),
+            );
+        }
+
+        for value in values {
+            function.append_inst(
+                entry,
+                MachineInst::new(
+                    MachineOpcode::Rv(RvOpcode::Addw),
+                    vec![
+                        MachineOperand::reg(MachineReg::phys(T6)),
+                        MachineOperand::reg(MachineReg::virt(value)),
+                        MachineOperand::reg(MachineReg::phys(ZERO)),
+                    ],
+                ),
+            );
+        }
+        function.append_inst(
+            entry,
+            MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), Vec::new()),
+        );
+        function
     }
 
     #[test]
@@ -592,6 +753,36 @@ mod tests {
             &baseline,
             &baseline_allocation,
             8,
+        ));
+    }
+
+    #[test]
+    fn machine_loop_cursor_ra_gate_rejects_fixed_register_pressure() {
+        let baseline = fixed_register_pressure_function(INT_ALLOCATABLE_GREEDY.len() - 3);
+        let candidate = fixed_register_pressure_function(INT_ALLOCATABLE_GREEDY.len() - 2);
+        let allocator = GreedyMachineAllocator::new(
+            Rv64GcTarget::default(),
+            GreedyMachineAllocatorConfig::default(),
+        );
+        let mut allocated_baseline = baseline.clone();
+        let baseline_allocation = allocator.allocate_in_place(&mut allocated_baseline);
+        let mut allocated_candidate = candidate.clone();
+        let candidate_allocation = allocator.allocate_in_place(&mut allocated_candidate);
+
+        assert_eq!(baseline_allocation.stats.reloads_inserted, 0);
+        assert_eq!(baseline_allocation.stats.spill_stores_inserted, 0);
+        assert_eq!(candidate_allocation.stats.rematerialized_inserted, 0);
+        assert!(
+            candidate_allocation.stats.reloads_inserted
+                > baseline_allocation.stats.reloads_inserted
+        );
+        assert!(
+            candidate_allocation.stats.spill_stores_inserted
+                > baseline_allocation.stats.spill_stores_inserted
+        );
+        assert!(allocated_candidate.frame_objects.len() > allocated_baseline.frame_objects.len());
+        assert!(!machine_loop_cursor_allocation_is_admissible(
+            &candidate, &baseline,
         ));
     }
 }
