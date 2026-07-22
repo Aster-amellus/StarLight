@@ -787,7 +787,7 @@ fn frame_region_is_closed(
 }
 
 #[derive(Debug, Clone)]
-struct MachineCfgFacts {
+pub(super) struct MachineCfgFacts {
     entry: MachineBlockId,
     reachable: BTreeSet<MachineBlockId>,
     successors: BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
@@ -796,20 +796,14 @@ struct MachineCfgFacts {
 }
 
 impl MachineCfgFacts {
-    fn new(function: &MachineFunction) -> Option<Self> {
-        function.blocks.get(function.entry)?;
+    pub(super) fn new(function: &MachineFunction) -> Option<Self> {
         // `block_successors` intentionally models only a contiguous trailing
         // terminator bundle, while sparse SwitchInt lowering can interleave
         // earlier branches with constant materialization. Liveness and RA use
         // that same bounded CFG, so consuming the extra edges only here would
         // make their live-range proofs disagree. Conservatively reject such a
         // function until all Machine CFG consumers share the complete model.
-        if function.blocks.iter().any(|(_, block)| {
-            !same_block_successors(
-                explicit_block_successors(block),
-                function.block_successors(block),
-            )
-        }) {
+        if !machine_cfg_matches_explicit_successors(function) {
             return None;
         }
         let mut reachable = BTreeSet::new();
@@ -899,18 +893,26 @@ impl MachineCfgFacts {
         })
     }
 
-    fn successors(&self, block: MachineBlockId) -> &[MachineBlockId] {
+    pub(super) fn successors(&self, block: MachineBlockId) -> &[MachineBlockId] {
         self.successors.get(&block).map_or(&[], Vec::as_slice)
     }
 
-    fn predecessors(&self, block: MachineBlockId) -> &[MachineBlockId] {
+    pub(super) fn predecessors(&self, block: MachineBlockId) -> &[MachineBlockId] {
         self.predecessors.get(&block).map_or(&[], Vec::as_slice)
     }
 
-    fn dominates(&self, dominator: MachineBlockId, block: MachineBlockId) -> bool {
+    pub(super) fn dominates(&self, dominator: MachineBlockId, block: MachineBlockId) -> bool {
         self.dominators
             .get(&block)
             .is_some_and(|dominators| dominators.contains(&dominator))
+    }
+
+    /// Reachable blocks in deterministic identifier order.
+    ///
+    /// Machine transforms share this set with the successor and dominator
+    /// facts above so they cannot accidentally reason about unreachable CFG.
+    pub(super) fn reachable_blocks(&self) -> impl Iterator<Item = MachineBlockId> + '_ {
+        self.reachable.iter().copied()
     }
 
     fn deepest_common_dominator(&self, blocks: &[MachineBlockId]) -> Option<MachineBlockId> {
@@ -979,6 +981,19 @@ impl MachineCfgFacts {
             .filter(|block| self.dominates(dominator, *block))
             .collect()
     }
+}
+
+/// Whether every explicit Machine branch edge is represented by the bounded
+/// successor model used by liveness and register allocation.
+pub(super) fn machine_cfg_matches_explicit_successors(function: &MachineFunction) -> bool {
+    function.blocks.get(function.entry).is_some()
+        && function.blocks.iter().all(|(_, block)| {
+            let explicit = explicit_block_successors(block);
+            explicit
+                .iter()
+                .all(|target| function.blocks.get(*target).is_some())
+                && same_block_successors(explicit, function.block_successors(block))
+        })
 }
 
 fn explicit_block_successors(block: &MachineBlock) -> Vec<MachineBlockId> {

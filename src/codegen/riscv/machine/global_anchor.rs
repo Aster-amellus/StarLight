@@ -5,6 +5,7 @@ use crate::hir::symbol::SymbolId;
 use crate::hir::tree::GlobalInit;
 use crate::lir::LirGlobal;
 
+use super::frame::{MachineCfgFacts, machine_cfg_matches_explicit_successors};
 use super::{
     MachineBlockId, MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg,
     MachineVRegId, OperandProfile, PseudoOpcode, RegClass, RvOpcode,
@@ -19,6 +20,10 @@ const MIN_ANCHOR_SAVINGS: usize = 4;
 // target peephole into an unbounded compile-time search.
 const MAX_GLOBAL_ADDRESS_DEFS: usize = 4096;
 const MAX_REFERENCED_GLOBALS: usize = 256;
+// PERF: Regional placement computes exact Machine dominators with set
+// intersections. Keep that compile-time work bounded; larger functions retain
+// the already-safe entry placement and its post-RA transaction.
+const MAX_LOOP_SCOPE_BLOCKS: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum GlobalSection {
@@ -105,6 +110,7 @@ fn global_section(global: &LirGlobal) -> GlobalSection {
 pub struct GlobalAnchorStats {
     pub localized_addresses: usize,
     pub anchors_created: usize,
+    pub loop_scoped_anchors: usize,
     pub direct_accesses_folded: usize,
     pub rebased_addresses: usize,
     pub estimated_address_instructions_saved: usize,
@@ -115,12 +121,17 @@ pub struct GlobalAnchorStats {
     pub rejected_direct_offset: usize,
     pub rejected_alternative_bases: usize,
     pub rejected_complexity: usize,
+    pub rejected_incomplete_cfg: usize,
+    pub rejected_loop_scope_cfg: usize,
+    pub rejected_loop_scope_call: usize,
+    pub rejected_loop_scope_complexity: usize,
 }
 
 impl GlobalAnchorStats {
     pub fn add(&mut self, other: &Self) {
         self.localized_addresses += other.localized_addresses;
         self.anchors_created += other.anchors_created;
+        self.loop_scoped_anchors += other.loop_scoped_anchors;
         self.direct_accesses_folded += other.direct_accesses_folded;
         self.rebased_addresses += other.rebased_addresses;
         self.estimated_address_instructions_saved += other.estimated_address_instructions_saved;
@@ -131,6 +142,10 @@ impl GlobalAnchorStats {
         self.rejected_direct_offset += other.rejected_direct_offset;
         self.rejected_alternative_bases += other.rejected_alternative_bases;
         self.rejected_complexity += other.rejected_complexity;
+        self.rejected_incomplete_cfg += other.rejected_incomplete_cfg;
+        self.rejected_loop_scope_cfg += other.rejected_loop_scope_cfg;
+        self.rejected_loop_scope_call += other.rejected_loop_scope_call;
+        self.rejected_loop_scope_complexity += other.rejected_loop_scope_complexity;
     }
 }
 
@@ -194,6 +209,25 @@ struct AnchorCandidate {
     foldable: usize,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum AnchorInsertion {
+    Entry,
+    LoopPreheader(MachineBlockId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopScopeRejection {
+    Cfg,
+    Call,
+    Complexity,
+}
+
+#[derive(Debug, Clone)]
+struct NaturalLoopRegion {
+    preheader: MachineBlockId,
+    blocks: BTreeSet<MachineBlockId>,
+}
+
 /// Shares one bounded base among nearby globals in a function.
 ///
 /// The pass never moves a load or store. It only replaces its address-forming
@@ -216,9 +250,32 @@ pub fn share_bounded_global_anchor(
     let Some(base_address) = layout.get(candidate.base) else {
         return (stats, None);
     };
-    if function.blocks.get(function.entry).is_none() {
+    // An entry anchor can be live through every block in the function. Refuse
+    // the rewrite when liveness/RA cannot see all explicit branch edges;
+    // otherwise a sparse switch could assign the anchor over a hidden use.
+    if !machine_cfg_matches_explicit_successors(function) {
+        stats.rejected_incomplete_cfg += 1;
         return (stats, None);
     }
+    let insertion = match find_loop_preheader_insertion(
+        function,
+        &address_defs,
+        &candidate,
+        layout,
+        base_address,
+    ) {
+        Ok(insertion) => insertion,
+        Err(rejection) => {
+            match rejection {
+                LoopScopeRejection::Cfg => stats.rejected_loop_scope_cfg += 1,
+                LoopScopeRejection::Call => stats.rejected_loop_scope_call += 1,
+                LoopScopeRejection::Complexity => {
+                    stats.rejected_loop_scope_complexity += 1;
+                }
+            }
+            AnchorInsertion::Entry
+        }
+    };
 
     // Clone only after discovery proves a profitable cohort exists. The
     // caller needs this exact pre-transform baseline for the post-RA gate.
@@ -313,14 +370,219 @@ pub fn share_bounded_global_anchor(
             MachineOperand::Label(base_address.local_label.clone()),
         ],
     );
-    let Some(entry) = function.blocks.get_mut(function.entry) else {
+    let inserted = match insertion {
+        AnchorInsertion::Entry => function
+            .blocks
+            .get_mut(function.entry)
+            .is_some_and(|entry| {
+                entry.insts.insert(0, anchor_inst);
+                true
+            }),
+        AnchorInsertion::LoopPreheader(block) => {
+            function.blocks.get_mut(block).is_some_and(|preheader| {
+                // Direct folding may have deleted an address definition from
+                // this preheader. Recompute the boundary after those deletes
+                // so the seed can never drift past its terminal jump.
+                let Some(inst_index) = terminal_insertion_index(preheader) else {
+                    return false;
+                };
+                // PERF: Seed the shared base once on the unique loop-entry
+                // edge. Inserting immediately before the terminal jump keeps
+                // preheader copies/definitions in order while avoiding every
+                // repeated `lla` in the call-free loop.
+                preheader.insts.insert(inst_index, anchor_inst);
+                true
+            })
+        }
+    };
+    if !inserted {
         *function = baseline;
         return (stats, None);
-    };
-    entry.insts.insert(0, anchor_inst);
+    }
     stats.anchors_created = 1;
+    stats.loop_scoped_anchors = usize::from(matches!(insertion, AnchorInsertion::LoopPreheader(_)));
     stats.estimated_address_instructions_saved = candidate.savings;
     (stats, Some(baseline))
+}
+
+fn find_loop_preheader_insertion(
+    function: &MachineFunction,
+    defs: &[AddressDef],
+    candidate: &AnchorCandidate,
+    layout: &GlobalAddressLayout,
+    base_address: &GlobalAddress,
+) -> Result<AnchorInsertion, LoopScopeRejection> {
+    if function.blocks.len() > MAX_LOOP_SCOPE_BLOCKS {
+        return Err(LoopScopeRejection::Complexity);
+    }
+    let use_blocks =
+        anchor_use_blocks(defs, candidate, layout, base_address).ok_or(LoopScopeRejection::Cfg)?;
+    if use_blocks.is_empty() {
+        return Err(LoopScopeRejection::Cfg);
+    }
+
+    // Reuse the same bounded CFG model as frame placement. Its constructor
+    // rejects sparse branch bundles that `MachineFunction::block_successors`
+    // cannot represent, preventing a falsely optimistic dominance proof.
+    let cfg = MachineCfgFacts::new(function).ok_or(LoopScopeRejection::Cfg)?;
+    if use_blocks
+        .iter()
+        .any(|block| !cfg.reachable_blocks().any(|reachable| reachable == *block))
+    {
+        return Err(LoopScopeRejection::Cfg);
+    }
+    let mut backedges = BTreeMap::<MachineBlockId, Vec<MachineBlockId>>::new();
+    for latch in cfg.reachable_blocks() {
+        for header in cfg.successors(latch) {
+            if cfg.dominates(*header, latch) {
+                let header_backedges = backedges.entry(*header).or_default();
+                if !header_backedges.contains(&latch) {
+                    header_backedges.push(latch);
+                }
+            }
+        }
+    }
+
+    let mut common_regions = Vec::<NaturalLoopRegion>::new();
+    let mut common_loop_had_call = false;
+    for (header, latches) in backedges {
+        let [latch] = latches.as_slice() else {
+            continue;
+        };
+        let Some(region) = strict_natural_loop_region(function, &cfg, header, *latch) else {
+            continue;
+        };
+        if !use_blocks.iter().all(|block| region.blocks.contains(block)) {
+            continue;
+        }
+        if region.blocks.iter().any(|block| {
+            function
+                .blocks
+                .get(*block)
+                .is_some_and(|block| block.insts.iter().any(MachineInst::is_call))
+        }) {
+            common_loop_had_call = true;
+            continue;
+        }
+
+        common_regions.push(region);
+    }
+
+    if common_regions.is_empty() {
+        return Err(if common_loop_had_call {
+            LoopScopeRejection::Call
+        } else {
+            LoopScopeRejection::Cfg
+        });
+    }
+
+    // Reducible nested loops have a unique region containing every narrower
+    // candidate. Refuse incomparable common loops instead of guessing which
+    // preheader executes less often.
+    let mut outermost = common_regions.iter().filter(|candidate| {
+        common_regions
+            .iter()
+            .all(|other| other.blocks.is_subset(&candidate.blocks))
+    });
+    let Some(region) = outermost.next() else {
+        return Err(LoopScopeRejection::Cfg);
+    };
+    if outermost.next().is_some() {
+        return Err(LoopScopeRejection::Cfg);
+    }
+    let preheader = function
+        .blocks
+        .get(region.preheader)
+        .ok_or(LoopScopeRejection::Cfg)?;
+    terminal_insertion_index(preheader).ok_or(LoopScopeRejection::Cfg)?;
+    Ok(AnchorInsertion::LoopPreheader(region.preheader))
+}
+
+fn anchor_use_blocks(
+    defs: &[AddressDef],
+    candidate: &AnchorCandidate,
+    layout: &GlobalAddressLayout,
+    base_address: &GlobalAddress,
+) -> Option<BTreeSet<MachineBlockId>> {
+    let mut blocks = BTreeSet::new();
+    for address_def in defs
+        .iter()
+        .filter(|address| candidate.members.contains(&address.symbol.raw()))
+    {
+        let address = layout.get(address_def.symbol)?;
+        let delta = address.offset - base_address.offset;
+        let block = address_def
+            .direct_use
+            .filter(|direct| is_imm12(direct.offset + delta))
+            .map_or(address_def.block, |direct| direct.block);
+        blocks.insert(block);
+    }
+    Some(blocks)
+}
+
+fn strict_natural_loop_region(
+    function: &MachineFunction,
+    cfg: &MachineCfgFacts,
+    header: MachineBlockId,
+    latch: MachineBlockId,
+) -> Option<NaturalLoopRegion> {
+    let mut blocks = BTreeSet::from([header, latch]);
+    let mut worklist = vec![latch];
+    while let Some(block) = worklist.pop() {
+        for predecessor in cfg.predecessors(block) {
+            if *predecessor == header || blocks.contains(predecessor) {
+                continue;
+            }
+            if !cfg.dominates(header, *predecessor) {
+                return None;
+            }
+            blocks.insert(*predecessor);
+            worklist.push(*predecessor);
+        }
+    }
+
+    if blocks.iter().any(|block| !cfg.dominates(header, *block)) {
+        return None;
+    }
+    let header_predecessors = cfg.predecessors(header);
+    let inside = header_predecessors
+        .iter()
+        .filter(|predecessor| blocks.contains(predecessor))
+        .copied()
+        .collect::<Vec<_>>();
+    let outside = header_predecessors
+        .iter()
+        .filter(|predecessor| !blocks.contains(predecessor))
+        .copied()
+        .collect::<Vec<_>>();
+    if inside.as_slice() != [latch] {
+        return None;
+    }
+    let [preheader] = outside.as_slice() else {
+        return None;
+    };
+    if cfg.successors(*preheader) != [header] {
+        return None;
+    }
+
+    // Header dominance plus the reverse predecessor closure above proves that
+    // no non-header block has a side entry. Requiring a unique outside edge
+    // gives one point that executes before every accepted anchor use.
+    if function.blocks.get(*preheader).is_none() {
+        return None;
+    }
+    Some(NaturalLoopRegion {
+        preheader: *preheader,
+        blocks,
+    })
+}
+
+fn terminal_insertion_index(block: &super::MachineBlock) -> Option<usize> {
+    let mut index = block.insts.len();
+    while index != 0 && block.insts[index - 1].is_branch() {
+        index -= 1;
+    }
+    (index != block.insts.len()).then_some(index)
 }
 
 fn collect_address_defs(
@@ -564,6 +826,7 @@ fn is_imm12(value: i64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use crate::codegen::riscv::machine::target::{A0, A1, ZERO};
     use crate::hir::types::ScalarType;
     use crate::lir::LirGlobal;
     use crate::mir::{MirObjectType, MirType};
@@ -580,6 +843,129 @@ mod tests {
             }),
             init: GlobalInit::Zero,
         }
+    }
+
+    fn jump(target: MachineBlockId) -> MachineInst {
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Jal),
+            vec![
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(target),
+            ],
+        )
+    }
+
+    fn append_global_load(
+        function: &mut MachineFunction,
+        def_block: MachineBlockId,
+        use_block: MachineBlockId,
+        symbol: u32,
+    ) {
+        let address = function.add_vreg(RegClass::Int, None, None);
+        let value = function.add_vreg(RegClass::Int, Some(MirType::I32), None);
+        function.append_inst(
+            def_block,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::LoadAddress),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(address)),
+                    MachineOperand::Symbol(SymbolId::from_raw(symbol)),
+                ],
+            ),
+        );
+        function.append_inst(
+            use_block,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Lw),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(value)),
+                    MachineOperand::reg(MachineReg::virt(address)),
+                    MachineOperand::imm(0),
+                ],
+            ),
+        );
+    }
+
+    fn loop_anchor_fixture(
+        side_entry: bool,
+        loop_call: bool,
+        cross_block_defs: bool,
+    ) -> (MachineFunction, MachineBlockId) {
+        let mut function = MachineFunction::new(SymbolId::from_raw(0), "anchor_loop");
+        let entry = function.entry;
+        let preheader = function.append_block(Some("preheader".to_string()));
+        let header = function.append_block(Some("header".to_string()));
+        let body = function.append_block(Some("body".to_string()));
+        let exit = function.append_block(Some("exit".to_string()));
+
+        if side_entry {
+            let bypass = function.append_block(Some("bypass".to_string()));
+            function.append_inst(
+                entry,
+                MachineInst::new(
+                    MachineOpcode::Rv(RvOpcode::Bne),
+                    vec![
+                        MachineOperand::reg(MachineReg::phys(A0)),
+                        MachineOperand::reg(MachineReg::phys(A1)),
+                        MachineOperand::block(preheader),
+                    ],
+                ),
+            );
+            function.append_inst(entry, jump(bypass));
+            function.append_inst(bypass, jump(body));
+        } else {
+            function.append_inst(entry, jump(preheader));
+        }
+
+        let marker = function.add_vreg(RegClass::Int, Some(MirType::I32), None);
+        function.append_inst(
+            preheader,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(marker)),
+                    MachineOperand::imm(7),
+                ],
+            ),
+        );
+        if cross_block_defs {
+            for symbol in 1..=3 {
+                append_global_load(&mut function, preheader, body, symbol);
+            }
+        }
+        function.append_inst(preheader, jump(header));
+        function.append_inst(
+            header,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Bne),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(A0)),
+                    MachineOperand::reg(MachineReg::phys(A1)),
+                    MachineOperand::block(body),
+                ],
+            ),
+        );
+        function.append_inst(header, jump(exit));
+        if !cross_block_defs {
+            for symbol in 1..=3 {
+                append_global_load(&mut function, body, body, symbol);
+            }
+        }
+        if loop_call {
+            function.append_inst(
+                body,
+                MachineInst::new(
+                    MachineOpcode::Pseudo(PseudoOpcode::Call),
+                    vec![MachineOperand::Symbol(SymbolId::from_raw(99))],
+                ),
+            );
+        }
+        function.append_inst(body, jump(header));
+        function.append_inst(
+            exit,
+            MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), Vec::new()),
+        );
+        (function, preheader)
     }
 
     #[test]
@@ -618,5 +1004,178 @@ mod tests {
                 .map(|address| address.offset),
             Some(20)
         );
+    }
+
+    #[test]
+    fn shared_anchor_is_seeded_after_preheader_definitions() {
+        let globals = (1..=3)
+            .map(|symbol| zero_global(symbol, None))
+            .collect::<Vec<_>>();
+        let layout = GlobalAddressLayout::new(&globals);
+        let (mut function, preheader) = loop_anchor_fixture(false, false, false);
+
+        let (stats, baseline) = share_bounded_global_anchor(&mut function, &layout);
+
+        assert!(baseline.is_some());
+        assert_eq!(stats.loop_scoped_anchors, 1);
+        assert_eq!(stats.direct_accesses_folded, 3);
+        let opcodes = function
+            .blocks
+            .get(preheader)
+            .map(|block| {
+                block
+                    .insts
+                    .iter()
+                    .map(|inst| inst.opcode)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            opcodes,
+            vec![
+                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                MachineOpcode::Pseudo(PseudoOpcode::LoadAddress),
+                MachineOpcode::Rv(RvOpcode::Jal),
+            ]
+        );
+    }
+
+    #[test]
+    fn shared_anchor_recomputes_preheader_boundary_after_folding_defs() {
+        let globals = (1..=3)
+            .map(|symbol| zero_global(symbol, None))
+            .collect::<Vec<_>>();
+        let layout = GlobalAddressLayout::new(&globals);
+        let (mut function, preheader) = loop_anchor_fixture(false, false, true);
+
+        let (stats, baseline) = share_bounded_global_anchor(&mut function, &layout);
+
+        assert!(baseline.is_some());
+        assert_eq!(stats.loop_scoped_anchors, 1);
+        assert_eq!(stats.direct_accesses_folded, 3);
+        let opcodes = function
+            .blocks
+            .get(preheader)
+            .map(|block| {
+                block
+                    .insts
+                    .iter()
+                    .map(|inst| inst.opcode)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        // All three original definitions were removed from this block. The
+        // replacement anchor must still precede, rather than follow, its jump.
+        assert_eq!(
+            opcodes,
+            vec![
+                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                MachineOpcode::Pseudo(PseudoOpcode::LoadAddress),
+                MachineOpcode::Rv(RvOpcode::Jal),
+            ]
+        );
+    }
+
+    #[test]
+    fn shared_anchor_rejects_a_loop_side_entry() {
+        let globals = (1..=3)
+            .map(|symbol| zero_global(symbol, None))
+            .collect::<Vec<_>>();
+        let layout = GlobalAddressLayout::new(&globals);
+        let (mut function, _) = loop_anchor_fixture(true, false, false);
+
+        let (stats, baseline) = share_bounded_global_anchor(&mut function, &layout);
+
+        assert!(baseline.is_some());
+        assert_eq!(stats.loop_scoped_anchors, 0);
+        assert_eq!(stats.rejected_loop_scope_cfg, 1);
+        assert!(
+            function
+                .blocks
+                .get(function.entry)
+                .and_then(|block| block.insts.first())
+                .is_some_and(|inst| {
+                    inst.opcode == MachineOpcode::Pseudo(PseudoOpcode::LoadAddress)
+                })
+        );
+    }
+
+    #[test]
+    fn shared_anchor_rejects_a_call_crossing_loop_scope() {
+        let globals = (1..=3)
+            .map(|symbol| zero_global(symbol, None))
+            .collect::<Vec<_>>();
+        let layout = GlobalAddressLayout::new(&globals);
+        let (mut function, _) = loop_anchor_fixture(false, true, false);
+
+        let (stats, baseline) = share_bounded_global_anchor(&mut function, &layout);
+
+        assert!(baseline.is_some());
+        assert_eq!(stats.loop_scoped_anchors, 0);
+        assert_eq!(stats.rejected_loop_scope_call, 1);
+    }
+
+    #[test]
+    fn shared_anchor_rejects_edges_hidden_from_machine_liveness() {
+        let globals = (1..=3)
+            .map(|symbol| zero_global(symbol, None))
+            .collect::<Vec<_>>();
+        let layout = GlobalAddressLayout::new(&globals);
+        let mut function = MachineFunction::new(SymbolId::from_raw(0), "sparse_cfg");
+        let entry = function.entry;
+        let hidden = function.append_block(Some("hidden".to_string()));
+        let exit = function.append_block(Some("exit".to_string()));
+        for symbol in 1..=3 {
+            append_global_load(&mut function, entry, entry, symbol);
+        }
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Bne),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(A0)),
+                    MachineOperand::reg(MachineReg::phys(A1)),
+                    MachineOperand::block(hidden),
+                ],
+            ),
+        );
+        let separator = function.add_vreg(RegClass::Int, Some(MirType::I32), None);
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(separator)),
+                    MachineOperand::imm(1),
+                ],
+            ),
+        );
+        function.append_inst(entry, jump(exit));
+        function.append_inst(
+            hidden,
+            MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), Vec::new()),
+        );
+        function.append_inst(
+            exit,
+            MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), Vec::new()),
+        );
+
+        let (stats, baseline) = share_bounded_global_anchor(&mut function, &layout);
+
+        assert!(baseline.is_none());
+        assert_eq!(stats.anchors_created, 0);
+        assert_eq!(stats.rejected_incomplete_cfg, 1);
+        let retained_addresses = function
+            .blocks
+            .get(entry)
+            .map(|block| {
+                block
+                    .insts
+                    .iter()
+                    .filter(|inst| inst.opcode == MachineOpcode::Pseudo(PseudoOpcode::LoadAddress))
+                    .count()
+            })
+            .unwrap_or_default();
+        assert_eq!(retained_addresses, 3);
     }
 }

@@ -6649,3 +6649,46 @@ fn optimized_codegen_rolls_back_call_crossing_anchor_pressure() {
     assert!(asm.contains("\taddi sp, sp, -112"), "{asm}");
     assert!(!asm.contains("\tla "), "{asm}");
 }
+
+#[test]
+fn global_anchor_uses_the_call_free_decode_loop_preheader() {
+    let asm = optimized_lir_asm(include_str!("../Test_Cases/performance/huffman-01.sy"));
+
+    let decode_globals = [16, 17, 18]
+        .into_iter()
+        .map(|symbol| {
+            let label = format!(".L_starlight_global_{symbol}");
+            asm.lines()
+                .filter(|line| line.contains(&label))
+                .filter(|line| line.starts_with("\tlla "))
+                .count()
+        })
+        .sum::<usize>();
+
+    // PERF: `pos`, `buf`, and `bits` are used only by the call-free decode
+    // loop. One preheader anchor must replace the 44 per-access `lla` values;
+    // keeping the anchor at function entry would cross runtime calls and make
+    // the existing post-RA frame gate roll the transform back.
+    assert_eq!(decode_globals, 1, "{asm}");
+    let start = asm
+        .lines()
+        .position(|line| line.contains("call _sysy_starttime"));
+    let anchor = asm.lines().position(|line| {
+        line.starts_with("\tlla ")
+            && [16, 17, 18]
+                .into_iter()
+                .any(|symbol| line.contains(&format!(".L_starlight_global_{symbol}")))
+    });
+    let stop = asm
+        .lines()
+        .position(|line| line.contains("call _sysy_stoptime"));
+    assert!(
+        start
+            .zip(anchor)
+            .zip(stop)
+            .is_some_and(|((start, anchor), stop)| start < anchor && anchor < stop),
+        "decode anchor must stay inside the timed loop region:\n{asm}"
+    );
+    assert!(asm.contains("\taddi sp, sp, -48"), "{asm}");
+    assert!(!asm.contains("\tsd s5,"), "{asm}");
+}
