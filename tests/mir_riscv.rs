@@ -4484,6 +4484,373 @@ fn machine_coalescer_rejects_multi_defined_next_value() {
     assert_eq!(stats, Default::default());
 }
 
+#[derive(Clone, Copy)]
+enum PathCompleteCarrierShape {
+    Valid,
+    MissingPathDefinition,
+    SecondDefinition,
+    CarrierUseAfterDefinition,
+    DelayedExitUse,
+}
+
+struct PathCompleteCarrierFixture {
+    function: MachineFunction,
+    left: MachineBlockId,
+    latch: MachineBlockId,
+    exit: MachineBlockId,
+    carrier: MachineVRegId,
+    next: MachineVRegId,
+}
+
+fn path_complete_carrier_fixture(shape: PathCompleteCarrierShape) -> PathCompleteCarrierFixture {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "path_complete_carrier");
+    let entry = function.entry;
+    let header = function.append_block(Some("header".to_string()));
+    let left = function.append_block(Some("left".to_string()));
+    let right = function.append_block(Some("right".to_string()));
+    let right_define = function.append_block(Some("right.define".to_string()));
+    let join = function.append_block(Some("join".to_string()));
+    let latch = function.append_block(Some("latch".to_string()));
+    let exit = function.append_block(Some("exit".to_string()));
+    let post_exit = function.append_block(Some("post.exit".to_string()));
+    let seed = function.add_vreg(RegClass::Int, Some(MirType::I32), Some("seed".to_string()));
+    let predicate = function.add_vreg(
+        RegClass::Int,
+        Some(MirType::I32),
+        Some("predicate".to_string()),
+    );
+    let limit = function.add_vreg(RegClass::Int, Some(MirType::I32), Some("limit".to_string()));
+    let carrier = function.add_vreg(
+        RegClass::Int,
+        Some(MirType::I32),
+        Some("carrier".to_string()),
+    );
+    let next = function.add_vreg(RegClass::Int, Some(MirType::I32), Some("next".to_string()));
+    let sink = function.add_vreg(RegClass::Int, Some(MirType::I32), Some("sink".to_string()));
+
+    for (vreg, value) in [(seed, 0), (predicate, 1), (limit, 8)] {
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(vreg)),
+                    MachineOperand::imm(value),
+                ],
+            ),
+        );
+    }
+    function.append_inst(entry, machine_copy(carrier, seed));
+    function.append_inst(entry, jump_to(header));
+
+    function.append_inst(
+        header,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(sink)),
+                MachineOperand::reg(MachineReg::virt(carrier)),
+                MachineOperand::reg(MachineReg::virt(predicate)),
+            ],
+        ),
+    );
+    function.append_inst(
+        header,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Beq),
+            vec![
+                MachineOperand::reg(MachineReg::virt(predicate)),
+                MachineOperand::reg(MachineReg::virt(seed)),
+                MachineOperand::block(left),
+            ],
+        ),
+    );
+    function.append_inst(header, jump_to(right));
+
+    function.append_inst(
+        left,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addiw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(next)),
+                MachineOperand::reg(MachineReg::virt(carrier)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+    if matches!(shape, PathCompleteCarrierShape::SecondDefinition) {
+        function.append_inst(
+            left,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Addiw),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(next)),
+                    MachineOperand::reg(MachineReg::virt(next)),
+                    MachineOperand::imm(1),
+                ],
+            ),
+        );
+    }
+    if matches!(shape, PathCompleteCarrierShape::CarrierUseAfterDefinition) {
+        function.append_inst(
+            left,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Addw),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(sink)),
+                    MachineOperand::reg(MachineReg::virt(carrier)),
+                    MachineOperand::reg(MachineReg::virt(predicate)),
+                ],
+            ),
+        );
+    }
+    function.append_inst(left, jump_to(join));
+
+    if matches!(shape, PathCompleteCarrierShape::MissingPathDefinition) {
+        function.append_inst(
+            right,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Beq),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(predicate)),
+                    MachineOperand::reg(MachineReg::virt(seed)),
+                    MachineOperand::block(right_define),
+                ],
+            ),
+        );
+        function.append_inst(right, jump_to(join));
+        function.append_inst(right_define, machine_copy(next, carrier));
+        function.append_inst(right_define, jump_to(join));
+    } else {
+        function.append_inst(right, machine_copy(next, carrier));
+        function.append_inst(right, jump_to(join));
+        function.append_inst(
+            right_define,
+            MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), Vec::new()),
+        );
+    }
+
+    function.append_inst(
+        join,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Bge),
+            vec![
+                MachineOperand::reg(MachineReg::virt(predicate)),
+                MachineOperand::reg(MachineReg::virt(limit)),
+                MachineOperand::block(exit),
+            ],
+        ),
+    );
+    function.append_inst(join, jump_to(latch));
+    function.append_inst(latch, machine_copy(carrier, next));
+    function.append_inst(latch, jump_to(header));
+
+    if matches!(shape, PathCompleteCarrierShape::DelayedExitUse) {
+        function.append_inst(exit, jump_to(post_exit));
+        function.append_inst(
+            post_exit,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Addw),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(sink)),
+                    MachineOperand::reg(MachineReg::virt(next)),
+                    MachineOperand::reg(MachineReg::virt(predicate)),
+                ],
+            ),
+        );
+        function.append_inst(
+            post_exit,
+            MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), Vec::new()),
+        );
+    } else {
+        function.append_inst(
+            exit,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Addw),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(sink)),
+                    MachineOperand::reg(MachineReg::virt(next)),
+                    MachineOperand::reg(MachineReg::virt(predicate)),
+                ],
+            ),
+        );
+        function.append_inst(
+            exit,
+            MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), Vec::new()),
+        );
+        function.append_inst(
+            post_exit,
+            MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), Vec::new()),
+        );
+    }
+
+    PathCompleteCarrierFixture {
+        function,
+        left,
+        latch,
+        exit,
+        carrier,
+        next,
+    }
+}
+
+#[test]
+fn machine_coalescer_merges_path_complete_multi_definition_carrier() {
+    let mut fixture = path_complete_carrier_fixture(PathCompleteCarrierShape::Valid);
+
+    let stats = coalesce_machine_copies(&mut fixture.function);
+
+    assert_eq!(stats.merged_pairs, 1);
+    assert_eq!(stats.removed_copies, 2);
+    let left = fixture
+        .function
+        .blocks
+        .get(fixture.left)
+        .unwrap_or_else(|| panic!("missing left update block"));
+    assert!(matches!(
+        left.insts.first().map(|inst| inst.operands.as_slice()),
+        Some([
+            MachineOperand::Reg(MachineReg::Virt(dst)),
+            MachineOperand::Reg(MachineReg::Virt(src)),
+            MachineOperand::Imm(1),
+        ]) if dst == src && *dst == fixture.carrier
+    ));
+    let latch = fixture
+        .function
+        .blocks
+        .get(fixture.latch)
+        .unwrap_or_else(|| panic!("missing copy latch"));
+    assert!(
+        latch
+            .insts
+            .iter()
+            .all(|inst| inst.opcode != MachineOpcode::Pseudo(PseudoOpcode::Copy))
+    );
+    let exit = fixture
+        .function
+        .blocks
+        .get(fixture.exit)
+        .unwrap_or_else(|| panic!("missing exit block"));
+    assert!(exit.insts.iter().any(|inst| {
+        inst.operands
+            .iter()
+            .any(|operand| *operand == MachineOperand::reg(MachineReg::virt(fixture.carrier)))
+    }));
+    assert!(exit.insts.iter().all(|inst| {
+        inst.operands
+            .iter()
+            .all(|operand| *operand != MachineOperand::reg(MachineReg::virt(fixture.next)))
+    }));
+    verify_machine_function(&fixture.function).unwrap_or_else(|err| panic!("{err}"));
+}
+
+#[test]
+fn machine_coalescer_rejects_multi_definition_web_with_missing_path_definition() {
+    let mut fixture =
+        path_complete_carrier_fixture(PathCompleteCarrierShape::MissingPathDefinition);
+
+    let stats = coalesce_machine_copies(&mut fixture.function);
+
+    assert_eq!(stats, Default::default());
+}
+
+#[test]
+fn machine_coalescer_rejects_second_source_definition_on_one_path() {
+    let mut fixture = path_complete_carrier_fixture(PathCompleteCarrierShape::SecondDefinition);
+
+    let stats = coalesce_machine_copies(&mut fixture.function);
+
+    assert_eq!(stats, Default::default());
+}
+
+#[test]
+fn machine_coalescer_rejects_carrier_use_after_path_source_definition() {
+    let mut fixture =
+        path_complete_carrier_fixture(PathCompleteCarrierShape::CarrierUseAfterDefinition);
+
+    let stats = coalesce_machine_copies(&mut fixture.function);
+
+    assert_eq!(stats, Default::default());
+}
+
+#[test]
+fn machine_coalescer_rejects_source_use_beyond_immediate_loop_exit() {
+    let mut fixture = path_complete_carrier_fixture(PathCompleteCarrierShape::DelayedExitUse);
+
+    let stats = coalesce_machine_copies(&mut fixture.function);
+
+    assert_eq!(stats, Default::default());
+}
+
+#[test]
+fn machine_coalescer_rejects_path_complete_carrier_across_call() {
+    let mut fixture = path_complete_carrier_fixture(PathCompleteCarrierShape::Valid);
+    let left = fixture
+        .function
+        .blocks
+        .get_mut(fixture.left)
+        .unwrap_or_else(|| panic!("missing left update block"));
+    left.insts.insert(
+        0,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::Call),
+            vec![MachineOperand::Symbol(SymbolId::from_raw(1))],
+        ),
+    );
+
+    verify_machine_function(&fixture.function).unwrap_or_else(|err| panic!("{err}"));
+    let stats = coalesce_machine_copies(&mut fixture.function);
+
+    assert_eq!(stats, Default::default());
+}
+
+#[test]
+fn machine_coalescer_rejects_path_complete_carrier_with_shared_exit() {
+    let mut fixture = path_complete_carrier_fixture(PathCompleteCarrierShape::Valid);
+    let entry = fixture.function.entry;
+    let (seed_copy, header_jump) = {
+        let entry_block = fixture
+            .function
+            .blocks
+            .get_mut(entry)
+            .unwrap_or_else(|| panic!("missing entry block"));
+        let header_jump = entry_block
+            .insts
+            .pop()
+            .unwrap_or_else(|| panic!("missing header jump"));
+        let seed_copy = entry_block
+            .insts
+            .pop()
+            .unwrap_or_else(|| panic!("missing carrier seed copy"));
+        (seed_copy, header_jump)
+    };
+    let preheader = fixture
+        .function
+        .append_block(Some("dedicated.preheader".to_string()));
+    // The loop still has a dedicated preheader, but its immediate exit is
+    // also reachable directly from entry. Coalescing would otherwise expose
+    // the loop-carried register value to an unrelated predecessor.
+    fixture.function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Beq),
+            vec![
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(fixture.exit),
+            ],
+        ),
+    );
+    fixture.function.append_inst(entry, jump_to(preheader));
+    fixture.function.append_inst(preheader, seed_copy);
+    fixture.function.append_inst(preheader, header_jump);
+
+    verify_machine_function(&fixture.function).unwrap_or_else(|err| panic!("{err}"));
+    let stats = coalesce_machine_copies(&mut fixture.function);
+
+    assert_eq!(stats, Default::default());
+}
+
 #[test]
 fn machine_coalescer_preserves_copy_with_implicit_register_effects() {
     let mut function = MachineFunction::new(SymbolId::from_raw(0), "implicit_copy");

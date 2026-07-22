@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::frame::MachineCfgFacts;
+use super::liveness::collect_inst_accesses;
 use super::{
     MachineBlockId, MachineFunction, MachineInst, MachineLiveSegment, MachineOpcode,
-    MachineOperand, MachineReg, MachineVRegId, PseudoOpcode, RvOpcode, SlotIndex,
+    MachineOperand, MachineReg, MachineRegAccess, MachineVRegId, PseudoOpcode, RvOpcode, SlotIndex,
     analyze_machine_liveness, target::ZERO,
 };
 
@@ -102,6 +103,7 @@ struct SplitBackedgeLoop {
     header: MachineBlockId,
     preheader: MachineBlockId,
     blocks: BTreeSet<MachineBlockId>,
+    topological_blocks: Vec<MachineBlockId>,
 }
 
 #[derive(Debug, Clone)]
@@ -178,10 +180,10 @@ fn split_backedge_loop(
                     .get(*block)
                     .is_none_or(|data| data.insts.iter().any(MachineInst::is_call))
         })
-        || !loop_is_acyclic_without_backedge(cfg, &blocks, latch, header)
     {
         return None;
     }
+    let topological_blocks = loop_topological_order_without_backedge(cfg, &blocks, latch, header)?;
 
     let inside_predecessors = cfg
         .predecessors(header)
@@ -211,15 +213,16 @@ fn split_backedge_loop(
         header,
         preheader: *preheader,
         blocks,
+        topological_blocks,
     })
 }
 
-fn loop_is_acyclic_without_backedge(
+fn loop_topological_order_without_backedge(
     cfg: &MachineCfgFacts,
     blocks: &BTreeSet<MachineBlockId>,
     latch: MachineBlockId,
     header: MachineBlockId,
-) -> bool {
+) -> Option<Vec<MachineBlockId>> {
     let mut indegree = blocks
         .iter()
         .map(|block| (*block, 0usize))
@@ -238,9 +241,9 @@ fn loop_is_acyclic_without_backedge(
         .iter()
         .filter_map(|(block, count)| (*count == 0).then_some(*block))
         .collect::<Vec<_>>();
-    let mut visited = 0usize;
+    let mut order = Vec::with_capacity(blocks.len());
     while let Some(block) = worklist.pop() {
-        visited += 1;
+        order.push(block);
         for successor in cfg.successors(block) {
             if block == latch && *successor == header {
                 continue;
@@ -254,7 +257,7 @@ fn loop_is_acyclic_without_backedge(
             }
         }
     }
-    visited == blocks.len()
+    (order.len() == blocks.len()).then_some(order)
 }
 
 fn split_backedge_phi_copy_is_safe(
@@ -321,11 +324,18 @@ fn split_backedge_phi_copy_is_safe(
     let [seed_def] = dst_seed_defs.as_slice() else {
         return false;
     };
+    let single_definition_source = src.defs.len() == 1
+        && loop_region.blocks.contains(&src.defs[0].block)
+        && src.defs[0].block != copy.block
+        && src
+            .uses
+            .iter()
+            .all(|use_slot| loop_region.blocks.contains(&use_slot.block))
+        && source_definition_dominates_uses(cfg, src);
+    let path_complete_source = src.defs.len() > 1
+        && path_complete_source_web_is_safe(function, liveness, copy, loop_region, cfg, src);
     if dst_loop_defs != [candidate_def]
         || seed_def.block != loop_region.preheader
-        || src.defs.len() != 1
-        || !loop_region.blocks.contains(&src.defs[0].block)
-        || src.defs[0].block == copy.block
         || liveness
             .block_liveness
             .get(&loop_region.header.raw())
@@ -334,26 +344,145 @@ fn split_backedge_phi_copy_is_safe(
             .uses
             .iter()
             .all(|use_slot| destination_use_is_local(loop_region, *seed_def, *use_slot))
-        || !src
-            .uses
-            .iter()
-            .all(|use_slot| loop_region.blocks.contains(&use_slot.block))
         || !dst
             .uses
             .iter()
             .any(|use_slot| loop_region.blocks.contains(&use_slot.block))
-        || !source_definition_dominates_uses(cfg, src)
+        || (!single_definition_source && !path_complete_source)
     {
         return false;
     }
 
     // PERF: This is the non-SSA equivalent of coalescing one natural-loop phi
-    // input. The unique next-value definition dominates the copy-only latch,
-    // the carrier has one preheader seed and no other loop definition, and the
-    // surrounding interval gate proves the two values never need distinct
-    // registers. This removes one move per hot backedge while rejecting
-    // side-entry, nested-loop, multi-definition, and live-out shapes.
+    // input. A single definition must dominate its uses; a multi-definition
+    // web must instead define exactly once on every acyclic path before the
+    // latch or sealed exit. The surrounding interval gate still proves that
+    // the two values never need distinct registers. This removes one move per
+    // hot backedge without treating arbitrary multi-definition values as SSA.
     true
+}
+
+const PATH_WITHOUT_SOURCE_DEF: u8 = 1;
+const PATH_WITH_SOURCE_DEF: u8 = 2;
+
+fn path_complete_source_web_is_safe(
+    function: &MachineFunction,
+    liveness: &super::MachineLiveIntervals,
+    copy: CopyPair,
+    loop_region: &SplitBackedgeLoop,
+    cfg: &MachineCfgFacts,
+    source: &super::MachineLiveInterval,
+) -> bool {
+    if source.defs.iter().any(|definition| {
+        definition.block == copy.block || !loop_region.blocks.contains(&definition.block)
+    }) {
+        return false;
+    }
+
+    let mut entry_states = BTreeMap::from([(loop_region.header, PATH_WITHOUT_SOURCE_DEF)]);
+    let mut exit_states = BTreeMap::<MachineBlockId, u8>::new();
+    for block in &loop_region.topological_blocks {
+        let Some(mut state) = entry_states.get(block).copied() else {
+            return false;
+        };
+        let Some(block_data) = function.blocks.get(*block) else {
+            return false;
+        };
+        for (inst_index, inst) in block_data.insts.iter().enumerate() {
+            let accesses = collect_inst_accesses(inst);
+            // Machine uses happen at the early slot. A carrier read is safe
+            // only before this path has produced the next value; a source read
+            // is safe only afterwards. This admits `next = f(carrier)` because
+            // its late definition has not happened at the early-use slot.
+            for access in &accesses {
+                match access {
+                    MachineRegAccess::Use(vreg)
+                        if *vreg == copy.dst && state & PATH_WITH_SOURCE_DEF != 0 =>
+                    {
+                        return false;
+                    }
+                    MachineRegAccess::Use(vreg)
+                        if *vreg == copy.src && state & PATH_WITHOUT_SOURCE_DEF != 0 =>
+                    {
+                        return false;
+                    }
+                    MachineRegAccess::Use(_)
+                    | MachineRegAccess::Def(_)
+                    | MachineRegAccess::FixedUse(_)
+                    | MachineRegAccess::FixedDef(_) => {}
+                }
+            }
+            // Definitions happen at the late slot. Every accepted path
+            // produces the source exactly once, while the carrier may only be
+            // redefined by the candidate copy in the dedicated latch.
+            for access in accesses {
+                match access {
+                    MachineRegAccess::Def(vreg) if vreg == copy.src => {
+                        if state & PATH_WITH_SOURCE_DEF != 0 {
+                            return false;
+                        }
+                        state = PATH_WITH_SOURCE_DEF;
+                    }
+                    MachineRegAccess::Def(vreg)
+                        if vreg == copy.dst
+                            && (*block != copy.block || inst_index != copy.inst_index) =>
+                    {
+                        return false;
+                    }
+                    MachineRegAccess::Use(_)
+                    | MachineRegAccess::Def(_)
+                    | MachineRegAccess::FixedUse(_)
+                    | MachineRegAccess::FixedDef(_) => {}
+                }
+            }
+        }
+
+        for successor in cfg.successors(*block) {
+            if *block == copy.block && *successor == loop_region.header {
+                if state != PATH_WITH_SOURCE_DEF {
+                    return false;
+                }
+                continue;
+            }
+            let states = if loop_region.blocks.contains(successor) {
+                &mut entry_states
+            } else {
+                &mut exit_states
+            };
+            *states.entry(*successor).or_default() |= state;
+        }
+    }
+
+    if exit_states
+        .values()
+        .any(|state| *state != PATH_WITH_SOURCE_DEF)
+        || source.uses.iter().any(|use_slot| {
+            !loop_region.blocks.contains(&use_slot.block)
+                && !exit_states.contains_key(&use_slot.block)
+        })
+    {
+        return false;
+    }
+
+    // Keep the non-SSA proof local: an observable next value may be consumed
+    // only by a sealed immediate exit block and must die there. A shared exit
+    // or a later use would require extending the per-path state beyond this
+    // bounded natural-loop region.
+    exit_states.keys().all(|exit| {
+        !cfg.predecessors(*exit).is_empty()
+            && cfg
+                .predecessors(*exit)
+                .iter()
+                .all(|predecessor| loop_region.blocks.contains(predecessor))
+            && liveness
+                .block_liveness
+                .get(&exit.raw())
+                .is_some_and(|facts| {
+                    !facts.live_in.contains(&copy.dst.raw())
+                        && !facts.live_out.contains(&copy.dst.raw())
+                        && !facts.live_out.contains(&copy.src.raw())
+                })
+    })
 }
 
 fn destination_use_is_local(
