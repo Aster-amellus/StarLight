@@ -4184,6 +4184,52 @@ fn machine_coalescer_merges_exact_split_backedge_phi_copy() {
     ));
 }
 
+#[test]
+fn machine_coalescer_preserves_copy_with_implicit_register_effects() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "implicit_copy");
+    let entry = function.entry;
+    let source = function.add_vreg(RegClass::Int, None, Some("source".to_string()));
+    let destination = function.add_vreg(RegClass::Int, None, Some("destination".to_string()));
+
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+            vec![
+                MachineOperand::reg(MachineReg::virt(source)),
+                MachineOperand::imm(7),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::Copy),
+            vec![
+                MachineOperand::reg(MachineReg::virt(destination)),
+                MachineOperand::reg(MachineReg::virt(source)),
+            ],
+        )
+        .with_implicits(vec![A0], Vec::new()),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::Return),
+            vec![MachineOperand::reg(MachineReg::virt(destination))],
+        ),
+    );
+
+    let stats = coalesce_machine_copies(&mut function);
+
+    assert_eq!(stats, Default::default());
+    assert!(function.blocks.get(entry).is_some_and(|block| {
+        block.insts.iter().any(|inst| {
+            inst.opcode == MachineOpcode::Pseudo(PseudoOpcode::Copy) && inst.implicit_uses == [A0]
+        })
+    }));
+}
+
 fn jump_to(target: starlight_compiler::codegen::riscv::machine::MachineBlockId) -> MachineInst {
     MachineInst::new(
         MachineOpcode::Rv(RvOpcode::Jal),

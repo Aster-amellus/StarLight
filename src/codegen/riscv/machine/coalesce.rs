@@ -155,7 +155,10 @@ fn collect_copy_pairs(function: &MachineFunction) -> Vec<CopyPair> {
         for inst in &block.insts {
             match inst.opcode {
                 MachineOpcode::Pseudo(PseudoOpcode::Copy) => {
-                    if let [dst, src] = inst.operands.as_slice() {
+                    if inst.implicit_uses.is_empty()
+                        && inst.implicit_defs.is_empty()
+                        && let [dst, src] = inst.operands.as_slice()
+                    {
                         collect_copy_pair(block_id, dst, src, &mut pairs);
                     }
                 }
@@ -288,7 +291,9 @@ fn rewrite_coalesced_vregs(function: &mut MachineFunction, union_find: &mut Unio
                 MachineOpcode::Pseudo(PseudoOpcode::Copy) if copy_is_trivial(&inst) => {
                     removed_copies += 1;
                 }
-                MachineOpcode::Pseudo(PseudoOpcode::ParallelCopy) => {
+                MachineOpcode::Pseudo(PseudoOpcode::ParallelCopy)
+                    if inst.implicit_uses.is_empty() && inst.implicit_defs.is_empty() =>
+                {
                     removed_copies += remove_trivial_parallel_copies(&mut inst);
                     if !inst.operands.is_empty() {
                         insts.push(inst);
@@ -316,7 +321,7 @@ fn copy_is_trivial(inst: &MachineInst) -> bool {
     let [dst, src] = inst.operands.as_slice() else {
         return false;
     };
-    dst == src
+    inst.implicit_uses.is_empty() && inst.implicit_defs.is_empty() && dst == src
 }
 
 fn remove_trivial_parallel_copies(inst: &mut MachineInst) -> usize {
