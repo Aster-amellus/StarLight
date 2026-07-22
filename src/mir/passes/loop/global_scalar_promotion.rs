@@ -113,8 +113,9 @@ enum GuardSeed {
     /// The first dominating read is itself a cloneable guard block. Seeding
     /// its clone replaces that baseline read without charging earlier exits.
     ActivationClone,
-    /// The activation is a productive 1R+1W body. Its incoming productive
-    /// guard slots share one seed block while clean slots retain direct exits.
+    /// The activation is a productive body whose first target read precedes a
+    /// direct write. Incoming productive guard slots share one seed block,
+    /// while clean slots retain direct exits.
     ActivationEdges(Vec<EdgeRef>),
 }
 
@@ -392,14 +393,15 @@ fn plan_boundary(
         return Some(BoundaryPlan::Guaranteed);
     }
 
-    // PERF: The 1R+1W form is admitted only when the first target read and
-    // direct write share a productive body. Seeding its incoming edge makes a
-    // one-trip loop memory-neutral and removes the global load/store pair from
-    // every later iteration, while the cloned zero-trip path remains free.
-    let seed_on_activation_edges = single_recurrence
-        && activation != natural_loop.header
+    // PERF: When the first target read and a direct write share a productive
+    // activation block, seeding its incoming edge replaces the first load and
+    // removes every steady-state load/store pair. This edge form is mandatory
+    // for 1R+1W recurrences and also avoids cloning a higher-reuse productive
+    // block such as crypto's 2R+1W state update. Zero-trip guard slots remain
+    // clean because they never reach the seed.
+    let seed_on_activation_edges = activation != natural_loop.header
         && write_blocks.contains(&activation)
-        && single_recurrence_read_precedes_write(memory, &target, activation);
+        && activation_target_read_precedes_write(memory, &target, activation);
     if single_recurrence && !seed_on_activation_edges {
         counters.inc("rejected_single_recurrence_boundary");
         return None;
@@ -952,13 +954,13 @@ fn plan_guarded_entry(
     })
 }
 
-fn single_recurrence_read_precedes_write(
+fn activation_target_read_precedes_write(
     memory: &MemorySsaLite,
     target: &MemoryKey,
     activation: BasicBlockId,
 ) -> bool {
-    let mut read = None;
-    let mut write = None;
+    let mut first_read = None;
+    let mut first_write = None;
     for access in memory.accesses() {
         let matches_target = match &access.kind {
             MemoryAccessKind::Use { key, .. } | MemoryAccessKind::Def { key, .. } => {
@@ -968,25 +970,20 @@ fn single_recurrence_read_precedes_write(
         if !matches_target || memory_location_block(access.location) != activation {
             continue;
         }
+        let MemoryLocation::Statement { index, .. } = access.location else {
+            return false;
+        };
         match &access.kind {
-            MemoryAccessKind::Use { .. } => read = Some(access.location),
-            MemoryAccessKind::Def { .. } => write = Some(access.location),
+            MemoryAccessKind::Use { .. } => {
+                first_read = Some(first_read.map_or(index, |current: usize| current.min(index)));
+            }
+            MemoryAccessKind::Def { .. } => {
+                first_write = Some(first_write.map_or(index, |current: usize| current.min(index)));
+            }
         }
     }
 
-    match (read, write) {
-        (
-            Some(MemoryLocation::Statement {
-                block: read_block,
-                index: read_index,
-            }),
-            Some(MemoryLocation::Statement {
-                block: write_block,
-                index: write_index,
-            }),
-        ) => read_block == write_block && read_index <= write_index,
-        _ => false,
-    }
+    matches!((first_read, first_write), (Some(read), Some(write)) if read <= write)
 }
 
 fn block_is_cloneable_guard(function: &MirFunction, block: &BasicBlock) -> bool {
@@ -1142,19 +1139,21 @@ fn analyze_candidate(
                     return None;
                 }
             }
-            MemoryAccessKind::Def {
-                key,
-                clobbers_unknown,
-            } => {
-                if *clobbers_unknown {
-                    return None;
-                }
+            MemoryAccessKind::Def { key, .. } => {
                 let key = key.as_ref()?;
                 if key == &target {
                     candidate.writes += 1;
                     candidate.must_writes += usize::from(must_execute);
-                } else if alias.keys_alias(&target, key) != AliasResult::NoAlias {
-                    return None;
+                } else {
+                    // PERF: An exact-place write advances MemorySSA's
+                    // catch-all channel because its dynamic address is not one
+                    // precise element. A key on a different, proven no-alias
+                    // base still cannot observe or overwrite this promoted
+                    // global, so target-specific legality may ignore that
+                    // conservative channel update.
+                    if alias.keys_alias(&target, key) != AliasResult::NoAlias {
+                        return None;
+                    }
                 }
             }
         }
@@ -1429,8 +1428,9 @@ fn apply_guarded_plan(
         }
         GuardSeed::ActivationEdges(edges) => {
             // PERF: All productive guard slots share one boundary load before
-            // the 1R+1W body. Later iterations reuse the local; clean slots do
-            // not execute this block and therefore retain baseline traffic.
+            // the target-updating body. Later iterations reuse the local;
+            // clean slots do not execute this block and retain baseline
+            // traffic.
             let seed = function.blocks.push(BasicBlock {
                 statements: vec![Statement::Assign {
                     place: Place::Local(local),

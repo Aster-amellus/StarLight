@@ -6,8 +6,10 @@ use starlight_compiler::hir::{
     ConstValue, FunctionSig, GlobalInit, HirType, ParamSig, ScalarType, Symbol, SymbolId,
     SymbolKind, SymbolTable,
 };
-use starlight_compiler::mir::analysis::alias::{AliasFacts, MemoryKey};
-use starlight_compiler::mir::analysis::memory_ssa::{MemoryAccessKind, MemorySsaLite};
+use starlight_compiler::mir::analysis::alias::{AliasFacts, AliasResult, MemoryKey};
+use starlight_compiler::mir::analysis::memory_ssa::{
+    MemoryAccessKind, MemoryLocation, MemorySsaLite,
+};
 use starlight_compiler::mir::analysis::{Cfg, DominatorTree, LoopInfo};
 use starlight_compiler::mir::pass_manager::{
     MirPassContext, MirPassDebugOptions, PreservedAnalyses,
@@ -2321,6 +2323,115 @@ fn loop_scalar_global_promotion_seeds_one_read_one_write_body_edge() {
         Terminator::Goto(BasicBlockId::from_raw(3))
     );
     assert!(test_block(function, 3).statements.is_empty());
+}
+
+#[test]
+fn loop_scalar_global_promotion_allows_unknown_channel_def_on_noalias_global() {
+    let state = SymbolId::from_raw(1);
+    let buffer = SymbolId::from_raw(2);
+    let mut program =
+        global_promotion_unknown_channel_program(UnknownChannelWrite::IndexedDisjointGlobal);
+    let alias = AliasFacts::new(&program.functions[0]);
+    let memory = MemorySsaLite::new(&program.functions[0], &alias);
+    let target = MemoryKey::Global(state.raw());
+
+    assert!(memory.is_complete());
+    assert!(memory.accesses().iter().any(|access| {
+        access.location == MemoryLocation::Statement { block: 2, index: 1 }
+            && matches!(
+                &access.kind,
+                MemoryAccessKind::Def {
+                    key: Some(key),
+                    clobbers_unknown: true,
+                } if alias.keys_alias(&target, key) == AliasResult::NoAlias
+            )
+    }));
+
+    let ctx = run_named_o1_pass(&mut program, "loop-global-promotion");
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        ctx.stats
+            .counter("loop-global-promotion", "promoted_globals"),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-global-promotion", "activation_seed_edges"),
+        1
+    );
+    let function = &program.functions[0];
+    let promoted = local_named(function, ".loop.promoted.global.1");
+    let body = test_block(function, 2);
+    assert_eq!(
+        body.statements[0],
+        Statement::Assign {
+            place: Place::Local(local_named(function, "advanced")),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_local(promoted), copy_local(promoted),),
+        }
+    );
+    assert!(body.statements.iter().any(|statement| {
+        matches!(
+            statement,
+            Statement::Assign { place, .. } if place_is_rooted_at_global(place, buffer)
+        )
+    }));
+    assert!(body.statements.iter().all(|statement| {
+        !matches!(statement, Statement::Assign { place: Place::Global(symbol), .. } if *symbol == state)
+            && !matches!(statement, Statement::Assign { rvalue: Rvalue::Use(Operand::Copy(place)), .. } if place.as_ref() == &Place::Global(state))
+    }));
+}
+
+#[test]
+fn loop_scalar_global_promotion_rejects_unknown_channel_def_on_same_global() {
+    let state = SymbolId::from_raw(1);
+    let mut program =
+        global_promotion_unknown_channel_program(UnknownChannelWrite::IndirectSameGlobal);
+    let alias = AliasFacts::new(&program.functions[0]);
+    let memory = MemorySsaLite::new(&program.functions[0], &alias);
+    let target = MemoryKey::Global(state.raw());
+
+    assert!(memory.is_complete());
+    assert!(memory.accesses().iter().any(|access| {
+        access.location == MemoryLocation::Statement { block: 2, index: 1 }
+            && matches!(
+                &access.kind,
+                MemoryAccessKind::Def {
+                    key: Some(key),
+                    clobbers_unknown: true,
+                } if alias.keys_alias(&target, key) != AliasResult::NoAlias
+            )
+    }));
+
+    let ctx = run_named_o1_pass(&mut program, "loop-global-promotion");
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        ctx.stats
+            .counter("loop-global-promotion", "promoted_globals"),
+        0
+    );
+    let function = &program.functions[0];
+    assert!(
+        function
+            .locals
+            .iter()
+            .all(|(_, local)| local.name.as_deref() != Some(".loop.promoted.global.1"))
+    );
+    assert!(matches!(
+        test_block(function, 2).statements[0],
+        Statement::Assign {
+            rvalue: Rvalue::Binary {
+                lhs: Operand::Copy(ref place),
+                ..
+            },
+            ..
+        } if place.as_ref() == &Place::Global(state)
+    ));
 }
 
 #[test]
@@ -14264,6 +14375,96 @@ fn run_named_o1_pass(program: &mut MirProgram, name: &str) -> MirPassContext {
         panic!("{err}");
     }
     ctx
+}
+
+#[derive(Debug, Clone, Copy)]
+enum UnknownChannelWrite {
+    IndexedDisjointGlobal,
+    IndirectSameGlobal,
+}
+
+fn global_promotion_unknown_channel_program(write: UnknownChannelWrite) -> MirProgram {
+    let mut locals = Arena::new();
+    let index = push_i32_local(&mut locals, "index");
+    let bound = push_i32_local(&mut locals, "bound");
+    let pointer = push_temp_pointer_local(&mut locals, "pointer");
+    let in_range = push_temp_i32_local(&mut locals, "in_range");
+    let advanced = push_temp_i32_local(&mut locals, "advanced");
+    let next_index = push_temp_i32_local(&mut locals, "next_index");
+    let state = SymbolId::from_raw(1);
+    let buffer = SymbolId::from_raw(2);
+    let mut blocks = Arena::new();
+
+    let mut entry = vec![assign_i32(index, 0), assign_i32(bound, 4)];
+    if matches!(write, UnknownChannelWrite::IndirectSameGlobal) {
+        entry.push(Statement::Assign {
+            place: Place::Local(pointer),
+            rvalue: Rvalue::AddressOf(Place::Global(state)),
+        });
+    }
+    blocks.push(BasicBlock {
+        statements: entry,
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(in_range),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(index), copy_local(bound)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(in_range),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+
+    let unknown_channel_write = match write {
+        UnknownChannelWrite::IndexedDisjointGlobal => Statement::Assign {
+            place: Place::Index {
+                base: Box::new(Place::Global(buffer)),
+                index: copy_local(index),
+                stride: 1,
+                element: ScalarType::I32,
+            },
+            rvalue: Rvalue::Use(copy_local(advanced)),
+        },
+        UnknownChannelWrite::IndirectSameGlobal => Statement::Assign {
+            place: Place::Deref(pointer),
+            rvalue: Rvalue::Use(copy_local(advanced)),
+        },
+    };
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(advanced),
+                // Two direct reads force the higher-reuse 2R+1W path used by
+                // crypto's inlined RNG rather than the 1R+1W special case.
+                rvalue: binary_i32(MirBinaryOp::Add, copy_global(state), copy_global(state)),
+            },
+            unknown_channel_write,
+            Statement::Assign {
+                place: Place::Global(state),
+                rvalue: Rvalue::Use(copy_local(advanced)),
+            },
+            Statement::Assign {
+                place: Place::Local(next_index),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(index), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(index),
+                rvalue: Rvalue::Use(copy_local(next_index)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_global(state))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    program.globals = vec![i32_global(state), i32_array_global(buffer, 8)];
+    program
 }
 
 #[derive(Debug, Clone, Copy)]
