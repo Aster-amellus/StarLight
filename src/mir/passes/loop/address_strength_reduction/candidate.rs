@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::hir::ScalarType;
-use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::scev::ScevAnalysis;
+use crate::mir::analysis::{DominatorTree, NaturalLoop};
 use crate::mir::core::expr::copy_local;
 use crate::mir::{LocalId, MirFunction, Operand, Place, Rvalue, Statement};
 
@@ -28,6 +28,9 @@ pub(super) struct Candidate {
     /// True only when two single-use nested streams are profitable together.
     /// Keeping this separate preserves useful rejection/pressure diagnostics.
     pub admitted_as_paired_cowalk: bool,
+    /// True only for one dynamic unit-stride store admitted under loop reentry.
+    /// The caller pressure-gates this optional cursor independently.
+    pub admitted_as_streaming_store: bool,
     // PERF: Affine-prefix canonicalization can synthesize a nested target for
     // a flat source access. Preserve source shape so that synthetic nesting
     // cannot qualify as the stronger mixed co-walk profitability anchor.
@@ -101,6 +104,7 @@ pub(super) fn collect_candidates(
     affine_defs: &HashMap<LocalId, AffineIndex>,
     invalid_keys: &BTreeSet<Place>,
     min_use_count: usize,
+    allow_reentered_streaming_store: bool,
 ) -> Vec<Candidate> {
     let mut by_key = BTreeMap::<Place, Candidate>::new();
     for block_id in &natural_loop.blocks {
@@ -165,6 +169,17 @@ pub(super) fn collect_candidates(
     // accidentally admit the remaining stream as a singleton.
     let allow_single_use_paired_cowalk =
         min_use_count > 1 && single_use_nested_cowalk_count == 2 && by_key.len() <= 4;
+    // PERF: A lone flat `base[i] = dynamic_value` store still rebuilds a
+    // scale-plus-add address every iteration. Under safe preheader reentry, a
+    // single cursor replaces that rebuild with one pointer add. Requiring the
+    // only raw affine candidate to be this store caps live-range growth at one
+    // register and prevents the exception from admitting read cohorts.
+    let allow_single_use_streaming_store = allow_reentered_streaming_store
+        && min_use_count > 1
+        && by_key.len() == 1
+        && by_key.iter().all(|(key, candidate)| {
+            !invalid_keys.contains(key) && profitable_single_use_streaming_store(candidate)
+        });
     by_key
         .into_iter()
         .filter_map(|(key, mut candidate)| {
@@ -178,6 +193,8 @@ pub(super) fn collect_candidates(
                 allow_single_use_paired_cowalk && candidate_is_single_use_nested_cowalk(&candidate);
             let profitable_store_single_use =
                 min_use_count > 1 && profitable_single_use_store_candidate(&candidate);
+            let profitable_streaming_store_single_use = allow_single_use_streaming_store
+                && profitable_single_use_streaming_store(&candidate);
             let accepted_without_optional_cowalk = !invalid_keys.contains(&key)
                 && (candidate.use_count >= min_use_count
                     || profitable_single_use
@@ -194,6 +211,7 @@ pub(super) fn collect_candidates(
                     || profitable_cowalk_single_use
                     || profitable_mixed_cowalk_single_use
                     || profitable_paired_cowalk_single_use
+                    || profitable_streaming_store_single_use
                     || profitable_store_single_use)
                 && (allow_single_use_candidates
                     || candidate.use_count >= 2
@@ -201,6 +219,7 @@ pub(super) fn collect_candidates(
                     || profitable_cowalk_single_use
                     || profitable_mixed_cowalk_single_use
                     || profitable_paired_cowalk_single_use
+                    || profitable_streaming_store_single_use
                     || profitable_store_single_use);
             if !accepted {
                 return None;
@@ -209,9 +228,50 @@ pub(super) fn collect_candidates(
                 !accepted_without_optional_cowalk && profitable_mixed_cowalk_single_use;
             candidate.admitted_as_paired_cowalk =
                 !accepted_without_optional_cowalk && profitable_paired_cowalk_single_use;
+            candidate.admitted_as_streaming_store =
+                !accepted_without_optional_cowalk && profitable_streaming_store_single_use;
             Some(candidate)
         })
         .collect()
+}
+
+/// Proves that the optional single-store cursor advances only on iterations
+/// that execute its store. A conditional store can save an address on one path
+/// while still paying the cursor increment on every latch path, so dominance
+/// of the latch is part of this profitability contract.
+pub(super) fn candidate_must_execute(
+    function: &MirFunction,
+    natural_loop: &NaturalLoop,
+    dom: &DominatorTree,
+    induction: LocalId,
+    def_counts: &HashMap<LocalId, usize>,
+    affine_defs: &HashMap<LocalId, AffineIndex>,
+    candidate: &Candidate,
+) -> bool {
+    let mut found = false;
+    for block_id in &natural_loop.blocks {
+        let Some(block) = function.blocks.get(*block_id) else {
+            return false;
+        };
+        let mut block_candidates = BTreeMap::new();
+        for statement in &block.statements {
+            collect_statement_candidates(
+                function,
+                statement,
+                induction,
+                def_counts,
+                affine_defs,
+                &mut block_candidates,
+            );
+        }
+        if block_candidates.contains_key(&candidate.target) {
+            found = true;
+            if !dom.dominates(*block_id, natural_loop.latch) {
+                return false;
+            }
+        }
+    }
+    found
 }
 
 fn collect_statement_candidates(
@@ -334,6 +394,7 @@ fn collect_place_candidates(
             use_count: 0,
             admitted_as_mixed_cowalk: false,
             admitted_as_paired_cowalk: false,
+            admitted_as_streaming_store: false,
             source_has_nested_base,
             write_count: 0,
             fill_write_count: 0,
@@ -502,6 +563,13 @@ fn profitable_single_use_store_candidate(candidate: &Candidate) -> bool {
     candidate.use_count == 1
         && candidate.write_count == 1
         && candidate.fill_write_count == 1
+        && candidate.stride == 1
+}
+
+fn profitable_single_use_streaming_store(candidate: &Candidate) -> bool {
+    candidate.use_count == 1
+        && candidate.write_count == 1
+        && candidate.fill_write_count == 0
         && candidate.stride == 1
 }
 

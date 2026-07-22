@@ -12,6 +12,7 @@ mod runtime_stride;
 use std::collections::HashSet;
 
 use crate::error::CompileError;
+use crate::mir::analysis::range::RangeFacts;
 use crate::mir::analysis::scev::ScevAnalysis;
 use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
 use crate::mir::core::liveness::peak_integer_pressure;
@@ -28,10 +29,11 @@ use crate::mir::{MirFunction, MirProgram};
 pub struct LoopStrengthReduce;
 
 const MAX_LOOP_ADDRESS_BLOCKS: usize = 8;
-// PERF: GreedyRA exposes 25 allocatable integer registers. A paired cohort can
-// add two loop-carried pointers; cap the projected MIR peak at 20 so address
-// lowering and Machine combines retain five registers before final RA audit.
-const MAX_PAIRED_COWALK_MIR_INTEGER_PRESSURE: usize = 20;
+// PERF: GreedyRA exposes 25 allocatable integer registers. Optional cursor
+// cohorts add one or two loop-carried pointers; cap the projected MIR peak at
+// 20 so address lowering and Machine combines retain five registers before the
+// final RA audit.
+const MAX_OPTIONAL_CURSOR_MIR_INTEGER_PRESSURE: usize = 20;
 
 impl MirPass for LoopStrengthReduce {
     fn info(&self) -> PassInfo {
@@ -44,7 +46,9 @@ impl MirPass for LoopStrengthReduce {
         program: &mut MirProgram,
         ctx: &mut MirPassContext,
     ) -> Result<PreservedAnalyses, CompileError> {
-        FunctionPassDriver::new(self.info(), AnalysisUsage::loop_access()).run(
+        let mut usage = AnalysisUsage::loop_access();
+        usage.range = true;
+        FunctionPassDriver::new(self.info(), usage).run(
             program,
             ctx,
             |function, analyses, counters| {
@@ -64,6 +68,9 @@ fn optimize_function_with_analyses(
     let loops = analyses.loops();
     let scev = analyses.scev();
     let loop_access = analyses.loop_access();
+    let range = analyses.range.as_ref().ok_or_else(|| {
+        CompileError::new("internal error: loop reduction requires range analysis")
+    })?;
     let mut changed = false;
     for natural_loop in &loops.loops {
         counters.inc("loops_seen");
@@ -75,7 +82,22 @@ fn optimize_function_with_analyses(
             counters.inc("rejected_non_innermost");
             continue;
         }
-        changed |= optimize_loop(function, cfg, dom, scev, natural_loop, counters)?;
+        let has_unique_loop_header = loops
+            .loops
+            .iter()
+            .filter(|candidate| candidate.header == natural_loop.header)
+            .count()
+            == 1;
+        changed |= optimize_loop(
+            function,
+            cfg,
+            dom,
+            range,
+            scev,
+            natural_loop,
+            has_unique_loop_header,
+            counters,
+        )?;
     }
     Ok(if changed {
         ChangeSet::cfg()
@@ -88,8 +110,10 @@ fn optimize_loop(
     function: &mut MirFunction,
     cfg: &Cfg,
     dom: &DominatorTree,
+    range: &RangeFacts,
     scev: &ScevAnalysis,
     natural_loop: &NaturalLoop,
+    has_unique_loop_header: bool,
     counters: &mut PassCounters,
 ) -> Result<bool, CompileError> {
     let Some(preheader) = unique_goto_preheader(function, cfg, natural_loop) else {
@@ -114,15 +138,19 @@ fn optimize_loop(
         counters.inc("rejected_call");
         return Ok(false);
     }
-    let def_counts = loop_local_def_counts(function, &loop_blocks)?;
     let inductions = candidate::loop_inductions(scev, natural_loop);
     if inductions.is_empty() {
         counters.inc("rejected_no_induction");
         return Ok(false);
     }
+    let has_unique_induction = inductions.len() == 1;
 
     let mut applied_any = false;
     for induction in inductions {
+        // Candidate rewrites add loop-carried pointer definitions. Recompute
+        // this scalar fact for every induction so a later dimension cannot
+        // treat a cursor created earlier in this invocation as invariant.
+        let def_counts = loop_local_def_counts(function, &loop_blocks)?;
         let affine_defs = affine_index::affine_defs_for_induction(
             function,
             &loop_blocks,
@@ -145,6 +173,20 @@ fn optimize_loop(
             &affine_defs,
             &invalid_keys,
             if reentry.reaches_preheader { 2 } else { 1 },
+            has_unique_loop_header
+                && has_unique_induction
+                && reentry.reaches_preheader
+                && induction.step == 1
+                && legality::proves_minimum_unit_trip_count(
+                    function,
+                    cfg,
+                    range,
+                    scev,
+                    natural_loop,
+                    preheader,
+                    induction.local,
+                    3,
+                ),
         );
         let paired_candidates = candidates
             .iter()
@@ -158,12 +200,60 @@ fn optimize_loop(
                 existing_pressure,
             );
             if existing_pressure.saturating_add(paired_candidates)
-                > MAX_PAIRED_COWALK_MIR_INTEGER_PRESSURE
+                > MAX_OPTIONAL_CURSOR_MIR_INTEGER_PRESSURE
             {
                 candidates.retain(|candidate| !candidate.admitted_as_paired_cowalk);
                 counters.add(
                     "paired_nested_cowalk_candidates_rejected_pressure",
                     paired_candidates,
+                );
+            }
+        }
+        let streaming_store_candidates_considered = candidates
+            .iter()
+            .filter(|candidate| candidate.admitted_as_streaming_store)
+            .count();
+        if streaming_store_candidates_considered > 0 {
+            counters.add(
+                "streaming_store_candidates_considered",
+                streaming_store_candidates_considered,
+            );
+            let before = candidates.len();
+            candidates.retain(|candidate| {
+                !candidate.admitted_as_streaming_store
+                    || candidate::candidate_must_execute(
+                        function,
+                        natural_loop,
+                        dom,
+                        induction.local,
+                        &def_counts,
+                        &affine_defs,
+                        candidate,
+                    )
+            });
+            counters.add(
+                "streaming_store_candidates_rejected_control",
+                before.saturating_sub(candidates.len()),
+            );
+        }
+        let streaming_store_candidates = candidates
+            .iter()
+            .filter(|candidate| candidate.admitted_as_streaming_store)
+            .count();
+        if streaming_store_candidates > 0 {
+            counters.inc("streaming_store_pressure_checks");
+            let existing_pressure = peak_integer_pressure(function, cfg, &loop_blocks);
+            counters.add(
+                "streaming_store_existing_integer_pressure",
+                existing_pressure,
+            );
+            if existing_pressure.saturating_add(streaming_store_candidates)
+                > MAX_OPTIONAL_CURSOR_MIR_INTEGER_PRESSURE
+            {
+                candidates.retain(|candidate| !candidate.admitted_as_streaming_store);
+                counters.add(
+                    "streaming_store_candidates_rejected_pressure",
+                    streaming_store_candidates,
                 );
             }
         }
@@ -212,17 +302,25 @@ fn optimize_loop(
                 rewrite_stats.paired_candidates_retained,
             );
             counters.add(
+                "streaming_store_candidates_retained",
+                rewrite_stats.streaming_store_candidates_retained,
+            );
+            counters.add(
                 "shadowed_cursor_candidates_pruned",
                 rewrite_stats.shadowed_cursor_candidates_pruned,
             );
         }
+        // `rewrite::apply` may have inserted a loop-carried cursor above. The
+        // runtime-stride recognizer must consume facts from the current MIR,
+        // not the snapshot that preceded that rewrite.
+        let runtime_stride_def_counts = loop_local_def_counts(function, &loop_blocks)?;
         let runtime_stride_applied = runtime_stride::apply(
             function,
             natural_loop,
             preheader,
             induction.local,
             induction.step,
-            &def_counts,
+            &runtime_stride_def_counts,
         )?;
         if runtime_stride_applied > 0 {
             counters.add("runtime_stride_candidates_applied", runtime_stride_applied);

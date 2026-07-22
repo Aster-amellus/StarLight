@@ -5934,6 +5934,666 @@ fn loop_address_strength_reduces_single_use_deref_fill_store_nested_reentry() {
 }
 
 #[test]
+fn loop_address_strength_reduces_one_dynamic_streaming_store_under_reentry() {
+    let mut program =
+        dynamic_streaming_store_program(64, 0, StreamingLoopGuard::HeaderTested, false);
+    let mut pass = LoopStrengthReduce;
+    let mut ctx = MirPassContext::default();
+
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    let value = local_named(function, "value");
+    let induction = local_named(function, "inner");
+    let ptrs = function
+        .locals
+        .iter()
+        .filter_map(|(id, local)| (local.name.as_deref() == Some("idx.ptr")).then_some(id))
+        .collect::<Vec<_>>();
+    assert_eq!(ptrs.len(), 1);
+    let ptr = ptrs[0];
+    assert!(test_block(function, 2).statements.iter().any(|statement| {
+        matches!(
+            statement,
+            Statement::Assign {
+                place: Place::Local(destination),
+                rvalue: Rvalue::AddressOf(Place::Index {
+                    base,
+                    index: Operand::Copy(index),
+                    stride: 1,
+                    element: ScalarType::I32,
+                }),
+            } if *destination == ptr
+                && base.as_ref() == &Place::Global(SymbolId::from_raw(1))
+                && index.as_ref() == &Place::Local(induction)
+        )
+    }));
+    let body = test_block(function, 4);
+    assert_eq!(
+        body.statements
+            .iter()
+            .filter(|statement| {
+                matches!(
+                    statement,
+                    Statement::Assign {
+                        place: Place::Deref(destination),
+                        rvalue: Rvalue::Use(Operand::Copy(rhs)),
+                    } if *destination == ptr && rhs.as_ref() == &Place::Local(value)
+                )
+            })
+            .count(),
+        1
+    );
+    assert_eq!(
+        function
+            .blocks
+            .iter()
+            .flat_map(|(_, block)| &block.statements)
+            .filter(|statement| {
+                matches!(
+                    statement,
+                    Statement::Assign {
+                        place: Place::Local(destination),
+                        ..
+                    } if *destination == ptr
+                )
+            })
+            .count(),
+        2,
+        "the cursor must have exactly one reentry seed and one latch update"
+    );
+    assert!(body.statements.iter().all(|statement| {
+        !matches!(
+            statement,
+            Statement::Assign {
+                place: Place::Index { base, .. },
+                ..
+            } if base.as_ref() == &Place::Global(SymbolId::from_raw(1))
+        )
+    }));
+    assert!(matches!(
+        body.statements.last(),
+        Some(Statement::Assign {
+            place: Place::Local(destination),
+            rvalue: Rvalue::AddressOf(Place::Index {
+                base,
+                index: Operand::Const(ConstValue::I32(1)),
+                stride: 1,
+                element: ScalarType::I32,
+            }),
+        }) if *destination == ptr && base.as_ref() == &Place::Deref(ptr)
+    ));
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "streaming_store_candidates_considered"),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "streaming_store_pressure_checks"),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "streaming_store_candidates_retained"),
+        1
+    );
+    assert_eq!(
+        ctx.stats.counter(
+            "loop-reduce",
+            "streaming_store_candidates_rejected_pressure"
+        ),
+        0
+    );
+    assert_eq!(ctx.stats.counter("loop-reduce", "candidates_applied"), 1);
+    assert!(verify_mir_program(&program).is_ok());
+}
+
+#[test]
+fn loop_address_strength_rejects_dynamic_store_after_induction_update() {
+    let mut program =
+        dynamic_streaming_store_program(64, 0, StreamingLoopGuard::HeaderTested, true);
+    let mut pass = LoopStrengthReduce;
+    let mut ctx = MirPassContext::default();
+
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert!(
+        program.functions[0]
+            .locals
+            .iter()
+            .all(|(_, local)| local.name.as_deref() != Some("idx.ptr"))
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "rejected_preupdated_induction"),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "streaming_store_candidates_retained"),
+        0
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "streaming_store_pressure_checks"),
+        0
+    );
+    assert!(verify_mir_program(&program).is_ok());
+}
+
+#[test]
+fn loop_address_strength_accepts_dynamic_streaming_store_at_pressure_limit() {
+    let mut program =
+        dynamic_streaming_store_program(64, 15, StreamingLoopGuard::HeaderTested, false);
+    let mut pass = LoopStrengthReduce;
+    let mut ctx = MirPassContext::default();
+
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        program.functions[0]
+            .locals
+            .iter()
+            .filter(|(_, local)| local.name.as_deref() == Some("idx.ptr"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "streaming_store_existing_integer_pressure"),
+        19
+    );
+    assert_eq!(
+        ctx.stats.counter(
+            "loop-reduce",
+            "streaming_store_candidates_rejected_pressure"
+        ),
+        0
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "streaming_store_candidates_retained"),
+        1
+    );
+    assert!(verify_mir_program(&program).is_ok());
+}
+
+#[test]
+fn loop_address_strength_rejects_dynamic_streaming_store_over_pressure_limit() {
+    let mut program =
+        dynamic_streaming_store_program(64, 16, StreamingLoopGuard::HeaderTested, false);
+    let mut pass = LoopStrengthReduce;
+    let mut ctx = MirPassContext::default();
+
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert!(
+        program.functions[0]
+            .locals
+            .iter()
+            .all(|(_, local)| local.name.as_deref() != Some("idx.ptr"))
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "streaming_store_existing_integer_pressure"),
+        20
+    );
+    assert_eq!(
+        ctx.stats.counter(
+            "loop-reduce",
+            "streaming_store_candidates_rejected_pressure"
+        ),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "streaming_store_candidates_retained"),
+        0
+    );
+    assert!(verify_mir_program(&program).is_ok());
+}
+
+#[test]
+fn loop_address_strength_rejects_short_dynamic_streaming_store() {
+    let mut program =
+        dynamic_streaming_store_program(2, 0, StreamingLoopGuard::HeaderTested, false);
+    let mut pass = LoopStrengthReduce;
+    let mut ctx = MirPassContext::default();
+
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert!(
+        program.functions[0]
+            .locals
+            .iter()
+            .all(|(_, local)| local.name.as_deref() != Some("idx.ptr"))
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "streaming_store_candidates_considered"),
+        0
+    );
+    assert!(verify_mir_program(&program).is_ok());
+}
+
+#[test]
+fn loop_address_strength_proves_exact_rotated_streaming_trip_boundary() {
+    for (trip_count, expected_cursors) in [(2, 0), (3, 1)] {
+        let mut program =
+            dynamic_streaming_store_program(trip_count, 0, StreamingLoopGuard::Rotated, false);
+        let mut pass = LoopStrengthReduce;
+        let mut ctx = MirPassContext::default();
+
+        if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+            panic!("trip count {trip_count}: {err}");
+        }
+
+        let function = &program.functions[0];
+        let cursors = function
+            .locals
+            .iter()
+            .filter_map(|(id, local)| (local.name.as_deref() == Some("idx.ptr")).then_some(id))
+            .collect::<Vec<_>>();
+        assert_eq!(cursors.len(), expected_cursors, "trip count {trip_count}");
+        assert_eq!(
+            ctx.stats
+                .counter("loop-reduce", "streaming_store_candidates_considered"),
+            expected_cursors,
+            "trip count {trip_count}"
+        );
+        if let Some(ptr) = cursors.first().copied() {
+            assert!(test_block(function, 2).statements.iter().any(|statement| {
+                matches!(
+                    statement,
+                    Statement::Assign {
+                        place: Place::Local(destination),
+                        rvalue: Rvalue::AddressOf(Place::Index {
+                            base,
+                            index: Operand::Copy(index),
+                            stride: 1,
+                            element: ScalarType::I32,
+                        }),
+                    } if *destination == ptr
+                        && base.as_ref() == &Place::Global(SymbolId::from_raw(1))
+                        && index.as_ref() == &Place::Local(local_named(function, "inner"))
+                )
+            }));
+            assert!(matches!(
+                test_block(function, 3).statements.last(),
+                Some(Statement::Assign {
+                    place: Place::Local(destination),
+                    rvalue: Rvalue::AddressOf(Place::Index {
+                        base,
+                        index: Operand::Const(ConstValue::I32(1)),
+                        stride: 1,
+                        element: ScalarType::I32,
+                    }),
+                }) if *destination == ptr && base.as_ref() == &Place::Deref(ptr)
+            ));
+        }
+        assert!(verify_mir_program(&program).is_ok());
+    }
+}
+
+#[test]
+fn loop_address_strength_proves_stable_local_streaming_bound() {
+    for (trip_count, expected_cursors) in [(2, 0), (3, 1)] {
+        let mut program =
+            dynamic_streaming_store_program(trip_count, 0, StreamingLoopGuard::HeaderTested, false);
+        let function = &mut program.functions[0];
+        let bound = push_temp_i32_local(&mut function.locals, "stable_bound");
+        test_block_mut(function, 0)
+            .statements
+            .push(assign_i32(bound, trip_count));
+        let comparison = test_block_mut(function, 3)
+            .statements
+            .first_mut()
+            .unwrap_or_else(|| panic!("missing header comparison"));
+        let Statement::Assign {
+            rvalue: Rvalue::Binary { rhs, .. },
+            ..
+        } = comparison
+        else {
+            panic!("expected header comparison assignment");
+        };
+        *rhs = copy_local(bound);
+        assert!(verify_mir_program(&program).is_ok());
+
+        let mut pass = LoopStrengthReduce;
+        let mut ctx = MirPassContext::default();
+        if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+            panic!("trip count {trip_count}: {err}");
+        }
+
+        assert_eq!(
+            program.functions[0]
+                .locals
+                .iter()
+                .filter(|(_, local)| local.name.as_deref() == Some("idx.ptr"))
+                .count(),
+            expected_cursors,
+            "trip count {trip_count}"
+        );
+        assert_eq!(
+            ctx.stats
+                .counter("loop-reduce", "streaming_store_candidates_considered"),
+            expected_cursors,
+            "trip count {trip_count}"
+        );
+        assert!(verify_mir_program(&program).is_ok());
+    }
+}
+
+#[test]
+fn loop_address_strength_rejects_rotated_guard_defined_after_comparison() {
+    let mut program = dynamic_streaming_store_program(3, 0, StreamingLoopGuard::Rotated, false);
+    let function = &mut program.functions[0];
+    let induction = local_named(function, "inner");
+    let comparison = local_named(function, "inner_cmp");
+    let late_next = push_temp_i32_local(&mut function.locals, "late_next");
+    test_block_mut(function, 2)
+        .statements
+        .push(assign_i32(late_next, 0));
+    let latch = test_block_mut(function, 3);
+    let comparison_index = latch
+        .statements
+        .iter()
+        .position(|statement| {
+            matches!(
+                statement,
+                Statement::Assign {
+                    place: Place::Local(destination),
+                    ..
+                } if *destination == comparison
+            )
+        })
+        .unwrap_or_else(|| panic!("missing rotated comparison"));
+    let Statement::Assign {
+        rvalue: Rvalue::Binary { lhs, .. },
+        ..
+    } = &mut latch.statements[comparison_index]
+    else {
+        panic!("expected rotated comparison assignment");
+    };
+    *lhs = copy_local(late_next);
+    // The assignment describes the next iteration, not the value already
+    // consumed above. A loop-wide affine map must not use it to prove trips.
+    latch.statements.insert(
+        comparison_index + 1,
+        Statement::Assign {
+            place: Place::Local(late_next),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_local(induction), const_i32(1)),
+        },
+    );
+    assert!(verify_mir_program(&program).is_ok());
+
+    let mut pass = LoopStrengthReduce;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert!(
+        program.functions[0]
+            .locals
+            .iter()
+            .all(|(_, local)| local.name.as_deref() != Some("idx.ptr"))
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "streaming_store_candidates_considered"),
+        0
+    );
+    assert!(verify_mir_program(&program).is_ok());
+}
+
+#[test]
+fn loop_address_strength_rejects_address_taken_rotated_guard() {
+    let mut program = dynamic_streaming_store_program(3, 0, StreamingLoopGuard::Rotated, false);
+    let function = &mut program.functions[0];
+    let comparison = local_named(function, "inner_cmp");
+    let comparison_address = push_temp_pointer_local(&mut function.locals, "inner_cmp.addr");
+    test_block_mut(function, 2)
+        .statements
+        .push(Statement::Assign {
+            place: Place::Local(comparison_address),
+            rvalue: Rvalue::AddressOf(Place::Local(comparison)),
+        });
+    // An indirect store between the comparison and switch can replace the
+    // branch value even though no direct local definition is visible.
+    test_block_mut(function, 3)
+        .statements
+        .push(Statement::Store {
+            address: copy_local(comparison_address),
+            value: const_i32(0),
+            ty: ScalarType::I32,
+        });
+    assert!(verify_mir_program(&program).is_ok());
+
+    let mut pass = LoopStrengthReduce;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert!(
+        program.functions[0]
+            .locals
+            .iter()
+            .all(|(_, local)| local.name.as_deref() != Some("idx.ptr"))
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "streaming_store_candidates_considered"),
+        0
+    );
+    assert!(verify_mir_program(&program).is_ok());
+}
+
+#[test]
+fn loop_address_strength_rejects_address_taken_streaming_bound() {
+    let mut program =
+        dynamic_streaming_store_program(3, 0, StreamingLoopGuard::HeaderTested, false);
+    let function = &mut program.functions[0];
+    let bound = push_temp_i32_local(&mut function.locals, "dynamic_bound");
+    let bound_address = push_temp_pointer_local(&mut function.locals, "dynamic_bound.addr");
+    test_block_mut(function, 0).statements.extend([
+        assign_i32(bound, 3),
+        Statement::Assign {
+            place: Place::Local(bound_address),
+            rvalue: Rvalue::AddressOf(Place::Local(bound)),
+        },
+    ]);
+    let header = test_block_mut(function, 3);
+    let comparison = header
+        .statements
+        .first_mut()
+        .unwrap_or_else(|| panic!("missing header comparison"));
+    let Statement::Assign {
+        rvalue: Rvalue::Binary { rhs, .. },
+        ..
+    } = comparison
+    else {
+        panic!("expected header comparison assignment");
+    };
+    *rhs = copy_local(bound);
+    test_block_mut(function, 4)
+        .statements
+        .push(Statement::Store {
+            address: copy_local(bound_address),
+            value: const_i32(0),
+            ty: ScalarType::I32,
+        });
+    assert!(verify_mir_program(&program).is_ok());
+
+    let mut pass = LoopStrengthReduce;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert!(
+        program.functions[0]
+            .locals
+            .iter()
+            .all(|(_, local)| local.name.as_deref() != Some("idx.ptr"))
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "streaming_store_candidates_considered"),
+        0
+    );
+    assert!(verify_mir_program(&program).is_ok());
+}
+
+#[test]
+fn loop_address_strength_rejects_stale_scev_streaming_start() {
+    let mut program =
+        dynamic_streaming_store_program(3, 0, StreamingLoopGuard::HeaderTested, false);
+    let function = &mut program.functions[0];
+    let induction = local_named(function, "inner");
+    let value = local_named(function, "value");
+    // SCEV-lite can skip this unsupported final definition and report the
+    // earlier `inner = 0`. At runtime `value` starts at one, so the first inner
+    // loop has only two trips and cannot repay a cursor seed under this gate.
+    test_block_mut(function, 2)
+        .statements
+        .push(Statement::Assign {
+            place: Place::Local(induction),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_local(value), const_i32(0)),
+        });
+    assert!(verify_mir_program(&program).is_ok());
+
+    let mut pass = LoopStrengthReduce;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert!(
+        program.functions[0]
+            .locals
+            .iter()
+            .all(|(_, local)| local.name.as_deref() != Some("idx.ptr"))
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "streaming_store_candidates_considered"),
+        0
+    );
+    assert!(verify_mir_program(&program).is_ok());
+}
+
+#[test]
+fn loop_address_strength_rejects_conditional_dynamic_streaming_store() {
+    let mut program = mir_from_source(
+        r#"
+        int stream[128];
+
+        int main() {
+            int outer = 0;
+            int value = 1;
+            while (outer < 4) {
+                int i = 0;
+                while (i < 64) {
+                    value = value + i;
+                    if (i % 2 == 0) {
+                        stream[i] = value;
+                    }
+                    i = i + 1;
+                }
+                outer = outer + 1;
+            }
+            return value;
+        }
+        "#,
+    );
+    let mut pass = LoopStrengthReduce;
+    let mut ctx = MirPassContext::default();
+
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert!(
+        function_named(&program, "main")
+            .locals
+            .iter()
+            .all(|(_, local)| local.name.as_deref() != Some("idx.ptr"))
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "streaming_store_candidates_considered"),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "streaming_store_candidates_rejected_control"),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "streaming_store_pressure_checks"),
+        0
+    );
+    assert!(verify_mir_program(&program).is_ok());
+}
+
+#[test]
+fn loop_address_strength_refreshes_facts_between_two_inductions() {
+    let mut program = mir_from_source(
+        r#"
+        int matrix[8][8];
+
+        int main() {
+            int outer = 0;
+            int value = 0;
+            while (outer < 4) {
+                int i = 0;
+                int j = 0;
+                while (i < 8) {
+                    value = value + matrix[i][j] + matrix[i][j];
+                    i = i + 1;
+                    j = j + 1;
+                }
+                outer = outer + 1;
+            }
+            return value;
+        }
+        "#,
+    );
+
+    for _ in 0..2 {
+        let mut pass = LoopStrengthReduce;
+        let mut ctx = MirPassContext::default();
+        if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+            panic!("{err}");
+        }
+        assert_eq!(
+            function_named(&program, "main")
+                .locals
+                .iter()
+                .filter(|(_, local)| local.name.as_deref() == Some("idx.ptr"))
+                .count(),
+            1,
+            "a second induction must not consume facts predating the first cursor"
+        );
+        assert!(verify_mir_program(&program).is_ok());
+    }
+}
+
+#[test]
 fn loop_address_strength_rejects_call_crossing_pointer_recurrence() {
     let mut locals = Arena::new();
     let i = push_i32_local(&mut locals, "i");
@@ -15165,6 +15825,168 @@ fn program_with_symbol_table(
             entry: BasicBlockId::from_raw(0),
         }],
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamingLoopGuard {
+    HeaderTested,
+    Rotated,
+}
+
+fn dynamic_streaming_store_program(
+    trip_count: i32,
+    pressure_local_count: usize,
+    guard: StreamingLoopGuard,
+    store_after_induction_update: bool,
+) -> MirProgram {
+    // This two-level loop isolates the crypto buffer-fill shape. Every
+    // pressure local is consumed only after the outer loop, so it remains live
+    // through the inner loop without adding operations to the measured body.
+    let mut locals = Arena::new();
+    let outer = push_i32_local(&mut locals, "outer");
+    let inner = push_i32_local(&mut locals, "inner");
+    let value = push_i32_local(&mut locals, "value");
+    let outer_cmp = push_temp_i32_local(&mut locals, "outer_cmp");
+    let inner_cmp = push_temp_i32_local(&mut locals, "inner_cmp");
+    let next_inner = push_temp_i32_local(&mut locals, "next_inner");
+    let next_outer = push_temp_i32_local(&mut locals, "next_outer");
+    let pressure_locals = (0..pressure_local_count)
+        .map(|index| push_temp_i32_local(&mut locals, &format!("pressure{index}")))
+        .collect::<Vec<_>>();
+    let mut blocks = Arena::new();
+
+    let mut entry = vec![assign_i32(outer, 0), assign_i32(value, 1)];
+    entry.extend(
+        pressure_locals
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(value, local)| assign_i32(local, value as i32)),
+    );
+    blocks.push(BasicBlock {
+        statements: entry,
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(outer_cmp),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(outer), const_i32(4)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(outer_cmp),
+            false_target: BasicBlockId::from_raw(6),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(inner, 0)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+
+    let dynamic_store = Statement::Assign {
+        place: Place::Index {
+            base: Box::new(Place::Global(SymbolId::from_raw(1))),
+            index: copy_local(inner),
+            stride: 1,
+            element: ScalarType::I32,
+        },
+        rvalue: Rvalue::Use(copy_local(value)),
+    };
+    let mut body = vec![Statement::Assign {
+        place: Place::Local(value),
+        rvalue: binary_i32(MirBinaryOp::Add, copy_local(value), copy_local(inner)),
+    }];
+    if !store_after_induction_update {
+        body.push(dynamic_store.clone());
+    }
+    body.extend([
+        Statement::Assign {
+            place: Place::Local(next_inner),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_local(inner), const_i32(1)),
+        },
+        Statement::Assign {
+            place: Place::Local(inner),
+            rvalue: Rvalue::Use(copy_local(next_inner)),
+        },
+    ]);
+    if store_after_induction_update {
+        body.push(dynamic_store);
+    }
+    match guard {
+        StreamingLoopGuard::HeaderTested => {
+            blocks.push(BasicBlock {
+                statements: vec![Statement::Assign {
+                    place: Place::Local(inner_cmp),
+                    rvalue: binary_i32(MirBinaryOp::Lt, copy_local(inner), const_i32(trip_count)),
+                }],
+                terminator: Terminator::SwitchBool {
+                    discr: copy_local(inner_cmp),
+                    false_target: BasicBlockId::from_raw(5),
+                    true_target: BasicBlockId::from_raw(4),
+                },
+            });
+            blocks.push(BasicBlock {
+                statements: body,
+                terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+            });
+        }
+        StreamingLoopGuard::Rotated => {
+            // Match the post-cleanup crypto loop: the first body iteration is
+            // unconditional and the latch compares the already computed i+1.
+            body.push(Statement::Assign {
+                place: Place::Local(inner_cmp),
+                rvalue: binary_i32(
+                    MirBinaryOp::Lt,
+                    copy_local(next_inner),
+                    const_i32(trip_count),
+                ),
+            });
+            blocks.push(BasicBlock {
+                statements: body,
+                terminator: Terminator::SwitchBool {
+                    discr: copy_local(inner_cmp),
+                    false_target: BasicBlockId::from_raw(5),
+                    true_target: BasicBlockId::from_raw(3),
+                },
+            });
+            // Keep the common block numbering used by the header-tested
+            // pressure fixtures; this unreachable slot is never a loop node.
+            blocks.push(BasicBlock {
+                statements: Vec::new(),
+                terminator: Terminator::Unreachable,
+            });
+        }
+    }
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(next_outer),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(outer), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(outer),
+                rvalue: Rvalue::Use(copy_local(next_outer)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: pressure_locals
+            .iter()
+            .copied()
+            .map(|pressure| Statement::Assign {
+                place: Place::Local(value),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(value), copy_local(pressure)),
+            })
+            .collect(),
+        terminator: Terminator::Return(Some(copy_local(value))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    // The post-update rejection fixture writes index 64 on its last trip; keep
+    // that source program defined independently of whether the pass fires.
+    program.globals = vec![i32_array_global(SymbolId::from_raw(1), 128)];
+    program
 }
 
 fn pointer_nested_cowalk_program(stream_count: usize) -> MirProgram {

@@ -38,6 +38,7 @@ pub(super) struct RewriteStats {
     pub mixed_candidates_dropped: usize,
     pub mixed_candidates_retained: usize,
     pub paired_candidates_retained: usize,
+    pub streaming_store_candidates_retained: usize,
     pub shadowed_cursor_candidates_pruned: usize,
 }
 
@@ -132,6 +133,10 @@ pub(super) fn apply(
         .iter()
         .filter(|candidate| candidate.admitted_as_paired_cowalk)
         .count();
+    let streaming_store_candidates_retained = candidates
+        .iter()
+        .filter(|candidate| candidate.admitted_as_streaming_store)
+        .count();
     for candidate in &mut candidates {
         candidate.ptr = function.locals.push(LocalDecl {
             name: Some("idx.ptr".to_string()),
@@ -201,6 +206,7 @@ pub(super) fn apply(
         mixed_candidates_dropped,
         mixed_candidates_retained,
         paired_candidates_retained,
+        streaming_store_candidates_retained,
         shadowed_cursor_candidates_pruned: prepared.shadowed_cursor_candidates_pruned,
     })
 }
