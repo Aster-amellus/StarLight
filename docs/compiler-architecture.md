@@ -614,6 +614,30 @@ fixed-register、call-clobber 或 interval overlap 检查。`STARLIGHT_MACHINE_S
 临时 vreg 和 copy 压力；如果 copy destination 是 vreg，还必须只有这一处 def，
 避免把循环变量或跨 call live range 改写成同一 Machine vreg 的多定义
 self-update。它不处理非相邻 copy、跨 block use、class 不一致或 `zero` 目标。
+Machine loop-branch rotation 保留 top-tested header 作为 zero-trip guard，只把唯一
+latch 的 steady-state 回边改成指向 loop body 的 bottom conditional branch。基础形状
+仍接受不增加 loop-carried value 的严格两块循环；扩展形状允许 header branch 前至多
+两个、且直接供比较使用的整数 `pseudo.loadimm`，并允许 body 内部是单入口、单 latch、
+去掉回边后无环的多块区域。常量 vreg 不得在循环内重定义，扩展区域不得含 call、第二
+入口、第二回边或嵌套 recurrence。全函数显式 branch target 必须与 Machine CFG
+successor 完全一致；稀疏 switch 中若存在被 materialization 分隔而 CFG 元数据未表示的
+边，pass 整函数拒绝，避免漏掉 bypass。改写前后用 liveness 检查局部 peak pressure，
+为 GreedyRA 保留两个整数寄存器；为控制跨函数活跃区的累积干涉，每个函数只选择一个
+扩展候选，按正 header immediate 与 loop-depth block weight 的饱和乘积排序。原严格
+候选不受这个 cap 影响。`STARLIGHT_MACHINE_COMBINE_STATS` 会输出基础/常量头部/
+多块命中及 CFG/pressure 拒绝计数。
+
+在 `matmul2` 上，候选选择步长为 2 的 300 次 paired reduction 内层循环，把每次
+steady iteration 的 header `li + bge` 与 latch `jal` 变成一个 bottom `blt`，估算
+净删约 2700 万条动态指令。最终 GreedyRA 的 225 个 vreg 仍为 0 spill/reload/store/
+remat/split；代价是 frame 32B 增至 48B、增加一对冷路径 `s2` save/restore，链接后
+`.text` 增加 8B。冻结编译器 A/B、1 次预热加 5 次 QEMU SysY 内部计时中，median 从
+0.124054s 降到 0.119752s（时间 -3.47%，吞吐 +3.59%），两组 spread 分别为 0.48%
+与 0.70%。`crypto-1` 的 RNG 循环也删除每轮 constant materialization/backedge，且
+frame/callee-save/spill 不变；其 5 次 QEMU median 为 0.071714s 对 0.071846s，差异
+落在噪声内，因此只记汇编级收益，不宣称运行时提升。两例输出均通过 expected oracle；
+QEMU 仍只用于迭代，最终接受目标是 BOOM v3。
+
 loop-branch rotation 之后还会运行一个严格形状的 Machine loop-invariant pass。
 它只处理带 self-edge、唯一外部 preheader、无 call 的单块 steady loop，把循环内
 单定义、仅在定义后使用且所有 use 都留在该 loop block 的大整数 `pseudo.loadimm`
