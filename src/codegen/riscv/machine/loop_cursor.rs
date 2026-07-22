@@ -14,6 +14,10 @@ use super::{
 /// than this block-local liveness bound.
 const INT_PRESSURE_RESERVE: usize = 2;
 const ZERO_COPY_DEPTH: usize = 4;
+// PERF: A split-latch loop without a zero-trip guard pays its end-pointer setup
+// on every entry. Require enough proven iterations for the removed hot `addiw`
+// to cover that bounded setup even before target-specific scheduling.
+const MIN_CONSTANT_SPLIT_TRIP_COUNT: i64 = 3;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MachineLoopCursorStats {
@@ -62,6 +66,28 @@ struct LoopCursorCandidate {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SplitCursorRecurrence {
+    cursor: MachineVRegId,
+    next: MachineVRegId,
+    step: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SplitLoopCursorCandidate {
+    body: MachineBlockId,
+    latch: MachineBlockId,
+    preheader: MachineBlockId,
+    bottom_branch: InstLocation,
+    iv_init: InstLocation,
+    iv_update: InstLocation,
+    iv_latch: InstLocation,
+    bound_definition: InstLocation,
+    cursor: SplitCursorRecurrence,
+    exit: MachineBlockId,
+    trip_count: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reject {
     Cfg,
     Call,
@@ -80,14 +106,17 @@ struct RegisterPressure {
 /// Replace a dead scalar loop-control IV with an already existing pointer
 /// cursor and a precomputed one-past end pointer.
 ///
-/// This pass intentionally accepts only the post-rotation shape produced by
+/// The established path accepts the post-rotation shape produced by
 /// `rotate_machine_loop_branches`: one guarded, single-block self-loop with a
-/// unique non-self predecessor. The scalar IV must start at zero, advance by
-/// one with `addiw`, and have no uses except the guard, update, and signed
-/// backedge compare. Synchronized pointer cursors with the same byte stride are
-/// preferred to preserve the established witness choice; when no such group
-/// exists, one strictly proven pointer cursor is sufficient. Every selected
-/// cursor advances by a positive power-of-two I12 byte stride on each iteration.
+/// unique non-self predecessor. A second, isolated path accepts the exact
+/// `body -> copy-only latch -> body` shape left by SSA destruction when a
+/// unique positive constant trip count proves that the unguarded body executes.
+/// In both forms the scalar IV starts at zero, advances by one with `addiw`, and
+/// has no observable use outside loop control. Synchronized pointer cursors
+/// with the same byte stride are preferred to preserve the established witness
+/// choice; when no such group exists, one strictly proven pointer cursor is
+/// sufficient. Every selected cursor advances by a positive power-of-two I12
+/// byte stride on each iteration.
 pub fn eliminate_machine_loop_control_iv(function: &mut MachineFunction) -> MachineLoopCursorStats {
     let mut stats = MachineLoopCursorStats::default();
     if function.blocks.iter().any(|(_, block)| {
@@ -148,6 +177,62 @@ pub fn eliminate_machine_loop_control_iv(function: &mut MachineFunction) -> Mach
         // blt iv, bound` with `bne cursor, end`. For the matrix pointwise loop
         // this removes one of nine dynamically executed body instructions
         // (11.1%) while the two end-address producers execute once per entry.
+        stats.control_ivs_eliminated += 1;
+    }
+
+    // Keep the original guarded self-loop path above unchanged. Split-copy
+    // latches need a different exit proof and compare the next cursor before
+    // the latch, so admitting them through a separate matcher avoids silently
+    // weakening any established self-loop precondition.
+    let predecessors = machine_block_predecessors(function);
+    let split_loops = function
+        .blocks
+        .iter()
+        .filter_map(|(body, _)| {
+            unique_split_copy_latch(function, &predecessors, body).map(|latch| (body, latch))
+        })
+        .collect::<Vec<_>>();
+    for (body, latch) in split_loops {
+        stats.loops_seen += 1;
+        let predecessors = machine_block_predecessors(function);
+        let summaries = summarize_vregs(function);
+        let candidate = match find_split_candidate(function, &predecessors, &summaries, body, latch)
+        {
+            Ok(candidate) => candidate,
+            Err(reject) => {
+                record_reject(&mut stats, reject);
+                continue;
+            }
+        };
+        stats.candidates_seen += 1;
+
+        let baseline = function.clone();
+        if !rewrite_split_candidate(function, candidate) {
+            *function = baseline;
+            stats.rejected_cfg += 1;
+            continue;
+        }
+
+        let pressure_blocks = [candidate.preheader, candidate.body, candidate.latch];
+        let baseline_pressure = peak_register_pressure(&baseline, &pressure_blocks);
+        let candidate_pressure = peak_register_pressure(function, &pressure_blocks);
+        let pressure_limit = INT_ALLOCATABLE_GREEDY
+            .len()
+            .saturating_sub(INT_PRESSURE_RESERVE);
+        if candidate_pressure.int > pressure_limit
+            || candidate_pressure.float > baseline_pressure.float
+        {
+            *function = baseline;
+            stats.rejected_pressure += 1;
+            continue;
+        }
+
+        // PERF: The copy latch already carries a pointer advanced once per
+        // iteration. Comparing that next pointer with a precomputed end removes
+        // one hot `addiw` while adding only bounded preheader setup. On
+        // crypto-1 this is one instruction from each of 3.2 million RNG-loop
+        // iterations; the existing post-schedule GreedyRA transaction remains
+        // responsible for rejecting any spill, frame, or callee-save growth.
         stats.control_ivs_eliminated += 1;
     }
 
@@ -294,6 +379,390 @@ fn find_candidate(
         cursor,
         bound,
     })
+}
+
+fn unique_split_copy_latch(
+    function: &MachineFunction,
+    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
+    body: MachineBlockId,
+) -> Option<MachineBlockId> {
+    let body_data = function.blocks.get(body)?;
+    let successors = explicit_block_successors(body_data);
+    if successors.contains(&body) {
+        return None;
+    }
+
+    let mut choice = None;
+    for latch in successors {
+        if !is_split_copy_latch(function, predecessors, body, latch) {
+            continue;
+        }
+        if choice.replace(latch).is_some() {
+            return None;
+        }
+    }
+    choice
+}
+
+fn is_split_copy_latch(
+    function: &MachineFunction,
+    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
+    body: MachineBlockId,
+    latch: MachineBlockId,
+) -> bool {
+    let Some(latch_data) = function.blocks.get(latch) else {
+        return false;
+    };
+    if latch == body
+        || predecessors.get(&latch).map(Vec::as_slice) != Some(&[body])
+        || explicit_block_successors(latch_data) != [body]
+    {
+        return false;
+    }
+    let Some((jump, copies)) = latch_data.insts.split_last() else {
+        return false;
+    };
+    !copies.is_empty()
+        && copies.iter().all(|inst| {
+            inst.opcode == MachineOpcode::Pseudo(PseudoOpcode::Copy)
+                && inst.implicit_uses.is_empty()
+                && inst.implicit_defs.is_empty()
+        })
+        && parse_zero_jump(jump) == Some(body)
+}
+
+fn find_split_candidate(
+    function: &MachineFunction,
+    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
+    summaries: &BTreeMap<u32, VRegSummary>,
+    body: MachineBlockId,
+    latch: MachineBlockId,
+) -> Result<SplitLoopCursorCandidate, Reject> {
+    if !is_split_copy_latch(function, predecessors, body, latch) {
+        return Err(Reject::Cfg);
+    }
+    let body_data = function.blocks.get(body).ok_or(Reject::Cfg)?;
+    let latch_data = function.blocks.get(latch).ok_or(Reject::Cfg)?;
+    if body_data.insts.iter().any(MachineInst::is_call)
+        || latch_data.insts.iter().any(MachineInst::is_call)
+    {
+        return Err(Reject::Call);
+    }
+
+    let [bottom_branch_index, latch_jump_index] = tail_indices(body_data).ok_or(Reject::Cfg)?;
+    let bottom_branch = InstLocation {
+        block: body,
+        index: bottom_branch_index,
+    };
+    let (iv_next, bound, exit) =
+        parse_signed_greater_equal_branch(&body_data.insts[bottom_branch_index])
+            .ok_or(Reject::Control)?;
+    if parse_zero_jump(&body_data.insts[latch_jump_index]) != Some(latch)
+        || body_data
+            .insts
+            .iter()
+            .filter(|inst| inst.is_branch())
+            .count()
+            != 2
+        || !same_successors(explicit_block_successors(body_data), vec![exit, latch])
+    {
+        return Err(Reject::Cfg);
+    }
+
+    let outside_predecessors = predecessors
+        .get(&body)
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter(|predecessor| *predecessor != latch)
+        .collect::<Vec<_>>();
+    let [preheader] = outside_predecessors.as_slice() else {
+        return Err(Reject::Cfg);
+    };
+    let preheader_data = function.blocks.get(*preheader).ok_or(Reject::Cfg)?;
+    if preheader_data.insts.iter().any(MachineInst::is_call) {
+        return Err(Reject::Call);
+    }
+    let preheader_jump_index = preheader_data
+        .insts
+        .len()
+        .checked_sub(1)
+        .ok_or(Reject::Cfg)?;
+    if parse_zero_jump(&preheader_data.insts[preheader_jump_index]) != Some(body)
+        || preheader_data
+            .insts
+            .iter()
+            .filter(|inst| inst.is_branch())
+            .count()
+            != 1
+        || explicit_block_successors(preheader_data) != [body]
+    {
+        return Err(Reject::Cfg);
+    }
+    let preheader_anchor = InstLocation {
+        block: *preheader,
+        index: preheader_jump_index,
+    };
+
+    if vreg_type(function, iv_next) != Some(MirType::I32)
+        || vreg_type(function, bound) != Some(MirType::I32)
+    {
+        return Err(Reject::Control);
+    }
+    let (bound_definition, trip_count) =
+        find_split_constant_bound(function, predecessors, summaries, bound, bottom_branch)?;
+    let (iv_init, iv_update, iv_latch) = find_split_control_iv(
+        function,
+        predecessors,
+        summaries,
+        body,
+        latch,
+        preheader_anchor,
+        bottom_branch,
+        iv_next,
+    )?;
+
+    let mut cursors_by_step = BTreeMap::<i64, Vec<SplitCursorRecurrence>>::new();
+    for (cursor, _) in function.vregs.iter() {
+        if pointer_int_type(function, cursor).is_none() {
+            continue;
+        }
+        let Some(recurrence) = find_split_cursor_recurrence(
+            function,
+            predecessors,
+            summaries,
+            body,
+            latch,
+            preheader_anchor,
+            bottom_branch_index,
+            cursor,
+        ) else {
+            continue;
+        };
+        cursors_by_step
+            .entry(recurrence.step)
+            .or_default()
+            .push(recurrence);
+    }
+    let cursor = select_split_cursor_recurrence(&cursors_by_step).ok_or(Reject::Cursor)?;
+
+    // The zero-based i32 IV reaches a positive constant trip count before it
+    // can overflow. The pointer advances by at most 1024 bytes for at most
+    // i32::MAX iterations, so the one-past displacement is below 2^41. It is
+    // therefore non-zero modulo 2^64 at every earlier iteration and equality
+    // with the end pointer cannot terminate the loop prematurely.
+    let max_displacement = (trip_count as u64)
+        .checked_mul(cursor.step as u64)
+        .ok_or(Reject::AddressSafety)?;
+    if max_displacement >= u64::MAX {
+        return Err(Reject::AddressSafety);
+    }
+
+    Ok(SplitLoopCursorCandidate {
+        body,
+        latch,
+        preheader: *preheader,
+        bottom_branch,
+        iv_init,
+        iv_update,
+        iv_latch,
+        bound_definition,
+        cursor,
+        exit,
+        trip_count,
+    })
+}
+
+fn find_split_constant_bound(
+    function: &MachineFunction,
+    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
+    summaries: &BTreeMap<u32, VRegSummary>,
+    bound: MachineVRegId,
+    bottom_branch: InstLocation,
+) -> Result<(InstLocation, i64), Reject> {
+    let summary = summaries.get(&bound.raw()).ok_or(Reject::Init)?;
+    let [definition] = summary.defs.as_slice() else {
+        return Err(Reject::Init);
+    };
+    if summary.uses.as_slice() != [bottom_branch]
+        || reaching_defs_before(function, predecessors, bound, bottom_branch)
+            != BTreeSet::from([*definition])
+    {
+        return Err(Reject::Init);
+    }
+    let inst = inst_at(function, *definition).ok_or(Reject::Cfg)?;
+    let [
+        MachineOperand::Reg(MachineReg::Virt(destination)),
+        MachineOperand::Imm(value),
+    ] = inst.operands.as_slice()
+    else {
+        return Err(Reject::Init);
+    };
+    if inst.opcode != MachineOpcode::Pseudo(PseudoOpcode::LoadImm)
+        || !inst.implicit_uses.is_empty()
+        || !inst.implicit_defs.is_empty()
+        || *destination != bound
+        || !(MIN_CONSTANT_SPLIT_TRIP_COUNT..=i64::from(i32::MAX)).contains(value)
+    {
+        return Err(Reject::Init);
+    }
+    Ok((*definition, *value))
+}
+
+fn find_split_control_iv(
+    function: &MachineFunction,
+    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
+    summaries: &BTreeMap<u32, VRegSummary>,
+    body: MachineBlockId,
+    latch: MachineBlockId,
+    preheader_anchor: InstLocation,
+    bottom_branch: InstLocation,
+    iv_next: MachineVRegId,
+) -> Result<(InstLocation, InstLocation, InstLocation), Reject> {
+    let next_summary = summaries.get(&iv_next.raw()).ok_or(Reject::Control)?;
+    let [iv_update] = next_summary.defs.as_slice() else {
+        return Err(Reject::Control);
+    };
+    if iv_update.block != body || iv_update.index >= bottom_branch.index {
+        return Err(Reject::Control);
+    }
+    let iv =
+        parse_unit_i32_update_source(inst_at(function, *iv_update).ok_or(Reject::Cfg)?, iv_next)
+            .ok_or(Reject::Control)?;
+    if vreg_type(function, iv) != Some(MirType::I32) {
+        return Err(Reject::Control);
+    }
+
+    let latch_uses = next_summary
+        .uses
+        .iter()
+        .copied()
+        .filter(|location| location.block == latch)
+        .collect::<Vec<_>>();
+    let [iv_latch] = latch_uses.as_slice() else {
+        return Err(Reject::Control);
+    };
+    if parse_copy_destination_source(inst_at(function, *iv_latch).ok_or(Reject::Cfg)?)
+        != Some((iv, iv_next))
+        || next_summary.uses.iter().copied().collect::<BTreeSet<_>>()
+            != BTreeSet::from([bottom_branch, *iv_latch])
+    {
+        return Err(Reject::Control);
+    }
+
+    let iv_summary = summaries.get(&iv.raw()).ok_or(Reject::Init)?;
+    let latch_defs = iv_summary
+        .defs
+        .iter()
+        .copied()
+        .filter(|location| location.block == latch)
+        .collect::<Vec<_>>();
+    if latch_defs.as_slice() != [*iv_latch]
+        || iv_summary.uses.iter().copied().collect::<BTreeSet<_>>() != BTreeSet::from([*iv_update])
+    {
+        return Err(Reject::Control);
+    }
+    let init_defs = iv_summary
+        .defs
+        .iter()
+        .copied()
+        .filter(|location| *location != *iv_latch)
+        .collect::<Vec<_>>();
+    let [iv_init] = init_defs.as_slice() else {
+        return Err(Reject::Init);
+    };
+    if reaching_defs_before(function, predecessors, iv, preheader_anchor)
+        != BTreeSet::from([*iv_init])
+        || !definition_is_zero(
+            function,
+            predecessors,
+            *iv_init,
+            iv,
+            ZERO_COPY_DEPTH,
+            &mut BTreeSet::new(),
+        )
+    {
+        return Err(Reject::Init);
+    }
+    Ok((*iv_init, *iv_update, *iv_latch))
+}
+
+fn find_split_cursor_recurrence(
+    function: &MachineFunction,
+    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
+    summaries: &BTreeMap<u32, VRegSummary>,
+    body: MachineBlockId,
+    latch: MachineBlockId,
+    preheader_anchor: InstLocation,
+    bottom_branch_index: usize,
+    cursor: MachineVRegId,
+) -> Option<SplitCursorRecurrence> {
+    let cursor_ty = pointer_int_type(function, cursor)?;
+    let summary = summaries.get(&cursor.raw())?;
+    let latch_defs = summary
+        .defs
+        .iter()
+        .copied()
+        .filter(|location| location.block == latch)
+        .collect::<Vec<_>>();
+    let [latch_copy] = latch_defs.as_slice() else {
+        return None;
+    };
+    let next = parse_copy_destination_source(inst_at(function, *latch_copy)?)
+        .filter(|(destination, _)| *destination == cursor)
+        .map(|(_, source)| source)?;
+    if pointer_int_type(function, next) != Some(cursor_ty) {
+        return None;
+    }
+    let next_summary = summaries.get(&next.raw())?;
+    let [update] = next_summary.defs.as_slice() else {
+        return None;
+    };
+    let step = parse_positive_cursor_update(inst_at(function, *update)?, next, cursor)?;
+    if update.block != body
+        || update.index >= bottom_branch_index
+        || next_summary.uses.as_slice() != [*latch_copy]
+        || summary
+            .uses
+            .iter()
+            .any(|location| location.block == body && location.index > update.index)
+    {
+        return None;
+    }
+    let init_defs = summary
+        .defs
+        .iter()
+        .copied()
+        .filter(|location| *location != *latch_copy)
+        .collect::<Vec<_>>();
+    let [init] = init_defs.as_slice() else {
+        return None;
+    };
+    if reaching_defs_before(function, predecessors, cursor, preheader_anchor)
+        != BTreeSet::from([*init])
+    {
+        return None;
+    }
+    Some(SplitCursorRecurrence { cursor, next, step })
+}
+
+fn select_split_cursor_recurrence(
+    cursors_by_step: &BTreeMap<i64, Vec<SplitCursorRecurrence>>,
+) -> Option<SplitCursorRecurrence> {
+    let grouped = cursors_by_step
+        .values()
+        .filter(|cursors| cursors.len() >= 2)
+        .flatten()
+        .min_by_key(|cursor| cursor.cursor.raw())
+        .copied();
+    if grouped.is_some() {
+        return grouped;
+    }
+    cursors_by_step
+        .values()
+        .flatten()
+        .min_by_key(|cursor| cursor.cursor.raw())
+        .copied()
 }
 
 fn select_cursor_recurrence(
@@ -568,6 +1037,149 @@ fn rewrite_candidate(function: &mut MachineFunction, candidate: LoopCursorCandid
     true
 }
 
+fn rewrite_split_candidate(
+    function: &mut MachineFunction,
+    candidate: SplitLoopCursorCandidate,
+) -> bool {
+    let dead_zero_source = inst_at(function, candidate.iv_init)
+        .and_then(parse_copy_destination_source)
+        .map(|(_, source)| source);
+    let Some(cursor_ty) = function
+        .vregs
+        .get(candidate.cursor.cursor)
+        .and_then(|decl| decl.ty)
+    else {
+        return false;
+    };
+    let Some(displacement) = candidate.trip_count.checked_mul(candidate.cursor.step) else {
+        return false;
+    };
+    let byte_offset = (displacement > 2047).then(|| {
+        // The displacement participates in RV64 pointer arithmetic. Preserve
+        // an eight-byte spill width instead of declaring it as an i32 value,
+        // which would truncate legal offsets above i32::MAX after a spill.
+        function.add_vreg(
+            RegClass::Int,
+            Some(cursor_ty),
+            Some("loop.split.end.byte_offset".to_string()),
+        )
+    });
+    let end = function.add_vreg(
+        RegClass::Int,
+        Some(cursor_ty),
+        Some("loop.split.end.cursor".to_string()),
+    );
+
+    let Some(body) = function.blocks.get_mut(candidate.body) else {
+        return false;
+    };
+    let Some(branch) = body.insts.get_mut(candidate.bottom_branch.index) else {
+        return false;
+    };
+    // The IV proof establishes that its first signed `>= bound` result is
+    // exactly equality. The cursor proof establishes the same iteration count,
+    // so comparing the already-computed next cursor preserves both exits and
+    // leaves the current cursor's exit value unchanged when the latch is
+    // bypassed.
+    *branch = MachineInst::new(
+        MachineOpcode::Rv(RvOpcode::Beq),
+        vec![
+            MachineOperand::reg(MachineReg::virt(candidate.cursor.next)),
+            MachineOperand::reg(MachineReg::virt(end)),
+            MachineOperand::block(candidate.exit),
+        ],
+    );
+
+    if !remove_instruction_locations(
+        function,
+        &[
+            candidate.iv_update,
+            candidate.iv_latch,
+            candidate.iv_init,
+            candidate.bound_definition,
+        ],
+    ) {
+        return false;
+    }
+    if let Some(source) = dead_zero_source {
+        remove_dead_zero_chain(function, source);
+    }
+
+    let Some(preheader) = function.blocks.get_mut(candidate.preheader) else {
+        return false;
+    };
+    let Some(insert_index) = preheader.insts.iter().position(MachineInst::is_branch) else {
+        return false;
+    };
+    let mut end_setup = Vec::with_capacity(2);
+    if let Some(byte_offset) = byte_offset {
+        end_setup.push(MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+            vec![
+                MachineOperand::reg(MachineReg::virt(byte_offset)),
+                MachineOperand::imm(displacement),
+            ],
+        ));
+        end_setup.push(MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Add),
+            vec![
+                MachineOperand::reg(MachineReg::virt(end)),
+                MachineOperand::reg(MachineReg::virt(candidate.cursor.cursor)),
+                MachineOperand::reg(MachineReg::virt(byte_offset)),
+            ],
+        ));
+    } else {
+        end_setup.push(MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addi),
+            vec![
+                MachineOperand::reg(MachineReg::virt(end)),
+                MachineOperand::reg(MachineReg::virt(candidate.cursor.cursor)),
+                MachineOperand::imm(displacement),
+            ],
+        ));
+    }
+    // PERF: Constant end construction executes once per proven multi-trip
+    // entry and replaces the scalar IV update in every body execution. Keeping
+    // the pointer copy on the split latch lets the existing safe loop-phi
+    // coalescer remove that copy and thread the edge before final emission.
+    preheader
+        .insts
+        .splice(insert_index..insert_index, end_setup);
+    true
+}
+
+fn remove_instruction_locations(
+    function: &mut MachineFunction,
+    locations: &[InstLocation],
+) -> bool {
+    let mut by_block = BTreeMap::<MachineBlockId, Vec<usize>>::new();
+    for location in locations {
+        let indices = by_block.entry(location.block).or_default();
+        if indices.contains(&location.index) {
+            return false;
+        }
+        indices.push(location.index);
+    }
+    if by_block.iter().any(|(block, indices)| {
+        function
+            .blocks
+            .get(*block)
+            .is_none_or(|data| indices.iter().any(|index| *index >= data.insts.len()))
+    }) {
+        return false;
+    }
+    for (block, mut indices) in by_block {
+        indices.sort_unstable_by(|lhs, rhs| rhs.cmp(lhs));
+        let Some(data) = function.blocks.get_mut(block) else {
+            return false;
+        };
+        for index in indices {
+            data.insts.remove(index);
+        }
+    }
+    true
+}
+
 fn remove_dead_zero_chain(function: &mut MachineFunction, mut value: MachineVRegId) {
     for _ in 0..ZERO_COPY_DEPTH {
         let summaries = summarize_vregs(function);
@@ -698,6 +1310,27 @@ fn is_unit_i32_update(inst: &MachineInst, destination: MachineVRegId, iv: Machin
                 MachineOperand::reg(MachineReg::virt(iv)),
                 MachineOperand::imm(1),
             ]
+}
+
+fn parse_unit_i32_update_source(
+    inst: &MachineInst,
+    destination: MachineVRegId,
+) -> Option<MachineVRegId> {
+    if inst.opcode != MachineOpcode::Rv(RvOpcode::Addiw)
+        || !inst.implicit_uses.is_empty()
+        || !inst.implicit_defs.is_empty()
+    {
+        return None;
+    }
+    let [
+        MachineOperand::Reg(MachineReg::Virt(actual_destination)),
+        MachineOperand::Reg(MachineReg::Virt(source)),
+        MachineOperand::Imm(1),
+    ] = inst.operands.as_slice()
+    else {
+        return None;
+    };
+    (*actual_destination == destination).then_some(*source)
 }
 
 fn parse_positive_cursor_update(
