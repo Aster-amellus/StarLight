@@ -93,6 +93,13 @@ fn loop_pipeline() -> Vec<Box<dyn MirPass>> {
         // two-block digit recurrence. Collapse it before later global
         // promotion loses the entry values that define the closed form.
         Box::new(loop_bitwise_digit_reduction::LoopBitwiseDigitReduction),
+        // PERF: Closed-form loop replacement can shrink a previously
+        // oversized helper below InlineSmall's existing bounded growth gates.
+        // Remove its dead recurrence blocks before cloning, then expose the
+        // complete caller memory region while global promotion can still keep
+        // one scalar-global key live through the surrounding loop.
+        Box::new(cfg::SimplifyCfg),
+        Box::new(inline_small::InlineSmall),
         // PERF: Global promotion has a deliberate one-key-per-function pressure
         // cap. Running it once outside the loop fixed point prevents round two
         // from extending a second global live range through the same loop.

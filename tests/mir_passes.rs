@@ -121,14 +121,20 @@ fn o1_revisits_small_function_inlining_after_loop_simplification() {
         .iter()
         .position(|name| *name == "loop-bitwise-digit-reduction")
         .expect("O1 pipeline must contain loop-bitwise-digit-reduction");
-    let last_inlining = pass_names
+    let global_promotion = pass_names
         .iter()
-        .rposition(|name| *name == "small-function-inlining")
-        .expect("O1 pipeline must contain late small-function-inlining");
+        .position(|name| *name == "loop-global-promotion")
+        .expect("O1 pipeline must contain loop-global-promotion");
 
-    assert!(
-        bitwise_reduction < last_inlining,
-        "late loop simplification can make a previously oversized callee inlineable: {pass_names:?}"
+    assert_eq!(
+        &pass_names[bitwise_reduction..=global_promotion],
+        &[
+            "loop-bitwise-digit-reduction",
+            "simplify-cfg",
+            "small-function-inlining",
+            "loop-global-promotion",
+        ],
+        "closed-form cleanup must expose late inlining before global promotion: {pass_names:?}"
     );
 }
 
@@ -2323,6 +2329,314 @@ fn loop_scalar_global_promotion_seeds_one_read_one_write_body_edge() {
         Terminator::Goto(BasicBlockId::from_raw(3))
     );
     assert!(test_block(function, 3).statements.is_empty());
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DefinitionSeedValue {
+    Constant,
+    BodyLocal,
+}
+
+fn definition_seed_program(seed: DefinitionSeedValue) -> MirProgram {
+    let mut locals = Arena::new();
+    let index = push_i32_local(&mut locals, "index");
+    let bound = push_i32_local(&mut locals, "bound");
+    let input = push_i32_local(&mut locals, "input");
+    let guard_bound = push_temp_i32_local(&mut locals, "guard_bound");
+    let in_range = push_temp_i32_local(&mut locals, "in_range");
+    let seed_value = push_temp_i32_local(&mut locals, "seed_value");
+    let observed = push_temp_i32_local(&mut locals, "observed");
+    let next_index = push_temp_i32_local(&mut locals, "next_index");
+    let state = SymbolId::from_raw(1);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            assign_i32(index, 0),
+            assign_i32(bound, 4),
+            assign_i32(input, 7),
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            // This legal dependency chain exercises the replay proof's
+            // dominance/order path rather than only external guard operands.
+            Statement::Assign {
+                place: Place::Local(guard_bound),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(bound), const_i32(0)),
+            },
+            Statement::Assign {
+                place: Place::Local(in_range),
+                rvalue: binary_i32(MirBinaryOp::Lt, copy_local(index), copy_local(guard_bound)),
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(in_range),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    let mut body = Vec::new();
+    let seed_operand = match seed {
+        DefinitionSeedValue::Constant => const_i32(0),
+        DefinitionSeedValue::BodyLocal => {
+            body.push(Statement::Assign {
+                place: Place::Local(seed_value),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(input), const_i32(1)),
+            });
+            copy_local(seed_value)
+        }
+    };
+    body.extend([
+        Statement::Assign {
+            place: Place::Global(state),
+            rvalue: Rvalue::Use(seed_operand),
+        },
+        Statement::Assign {
+            place: Place::Local(observed),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_global(state), const_i32(1)),
+        },
+        Statement::Assign {
+            place: Place::Local(next_index),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_local(index), const_i32(1)),
+        },
+        Statement::Assign {
+            place: Place::Local(index),
+            rvalue: Rvalue::Use(copy_local(next_index)),
+        },
+    ]);
+    blocks.push(BasicBlock {
+        statements: body,
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_global(state))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    program.globals = vec![i32_global(state)];
+    program
+}
+
+fn definition_seed_replay_unstable_guard_program() -> MirProgram {
+    let mut locals = Arena::new();
+    let guard_state = push_temp_i32_local(&mut locals, "guard_state");
+    let bound = push_i32_local(&mut locals, "bound");
+    let in_range = push_temp_i32_local(&mut locals, "in_range");
+    let observed = push_temp_i32_local(&mut locals, "observed");
+    let state = SymbolId::from_raw(1);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(guard_state, 0), assign_i32(bound, 4)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(guard_state),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(guard_state), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(in_range),
+                rvalue: binary_i32(MirBinaryOp::Lt, copy_local(guard_state), copy_local(bound)),
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(in_range),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Global(state),
+                rvalue: Rvalue::Use(const_i32(0)),
+            },
+            Statement::Assign {
+                place: Place::Local(observed),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_global(state), const_i32(1)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_global(state))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    program.globals = vec![i32_global(state)];
+    program
+}
+
+#[test]
+fn loop_scalar_global_promotion_seeds_from_a_dominating_constant_definition() {
+    let state = SymbolId::from_raw(1);
+    let mut program = definition_seed_program(DefinitionSeedValue::Constant);
+
+    let ctx = run_named_o1_pass(&mut program, "loop-global-promotion");
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        ctx.stats
+            .counter("loop-global-promotion", "definition_seeded_promotions"),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-global-promotion", "definition_seed_edges"),
+        1
+    );
+    let function = &program.functions[0];
+    let promoted = local_named(function, ".loop.promoted.global.1");
+    assert_eq!(exact_global_access_counts(function, state), (1, 1));
+    assert!(block_is_in_natural_loop(
+        function,
+        BasicBlockId::from_raw(1)
+    ));
+    let bridges = function
+        .blocks
+        .iter()
+        .filter_map(|(block_id, block)| {
+            block
+                .statements
+                .eq(&[Statement::Assign {
+                    place: Place::Local(promoted),
+                    rvalue: Rvalue::Use(const_i32(0)),
+                }])
+                .then_some(block_id)
+                .filter(|_| block.terminator == Terminator::Goto(BasicBlockId::from_raw(1)))
+        })
+        .collect::<Vec<_>>();
+    let [bridge] = bridges.as_slice() else {
+        panic!("expected one constant-seed bridge, found {bridges:?}");
+    };
+
+    let cloned_header = match &test_block(function, 0).terminator {
+        Terminator::Goto(target) => *target,
+        other => panic!("preheader must enter the cloned guard, got {other:?}"),
+    };
+    assert_ne!(cloned_header, BasicBlockId::from_raw(1));
+    let cloned_header_block = function
+        .blocks
+        .get(cloned_header)
+        .expect("cloned guard block must exist");
+    match &cloned_header_block.terminator {
+        Terminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        } => {
+            // Zero trips stay on the clean edge. Only the productive clone
+            // edge initializes the local and re-enters the original header.
+            assert_eq!(*false_target, BasicBlockId::from_raw(3));
+            assert_eq!(*true_target, *bridge);
+        }
+        other => panic!("cloned entry guard changed shape: {other:?}"),
+    }
+
+    let writeback = match &test_block(function, 1).terminator {
+        Terminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        } => {
+            assert_eq!(*true_target, BasicBlockId::from_raw(2));
+            *false_target
+        }
+        other => panic!("active loop header changed shape: {other:?}"),
+    };
+    let writeback_block = function
+        .blocks
+        .get(writeback)
+        .expect("active exit writeback block must exist");
+    assert_eq!(
+        writeback_block.statements,
+        vec![Statement::Assign {
+            place: Place::Global(state),
+            rvalue: Rvalue::Use(copy_local(promoted)),
+        }]
+    );
+    assert_eq!(
+        writeback_block.terminator,
+        Terminator::Goto(BasicBlockId::from_raw(3))
+    );
+}
+
+#[test]
+fn loop_scalar_global_promotion_rejects_a_nonconstant_definition_seed() {
+    let state = SymbolId::from_raw(1);
+    let mut program = definition_seed_program(DefinitionSeedValue::BodyLocal);
+
+    let ctx = run_named_o1_pass(&mut program, "loop-global-promotion");
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        ctx.stats.counter(
+            "loop-global-promotion",
+            "rejected_definition_seed_nonconstant"
+        ),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-global-promotion", "definition_seeded_promotions"),
+        0
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-global-promotion", "promoted_globals"),
+        0
+    );
+    assert_eq!(
+        exact_global_access_counts(&program.functions[0], state),
+        (2, 1)
+    );
+    assert!(
+        program.functions[0]
+            .locals
+            .iter()
+            .all(|(_, local)| local.name.as_deref() != Some(".loop.promoted.global.1"))
+    );
+}
+
+#[test]
+fn loop_scalar_global_promotion_rejects_a_non_idempotent_replayed_guard() {
+    let state = SymbolId::from_raw(1);
+    let mut program = definition_seed_replay_unstable_guard_program();
+
+    let ctx = run_named_o1_pass(&mut program, "loop-global-promotion");
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+
+    // Replaying this header would increment `guard_state` twice before the
+    // first body execution and change the trip count. The legality gate must
+    // reject it instead of treating a merely side-effect-free guard as stable.
+    assert_eq!(
+        ctx.stats.counter(
+            "loop-global-promotion",
+            "rejected_definition_seed_replay_unstable"
+        ),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-global-promotion", "promoted_globals"),
+        0
+    );
+    assert_eq!(
+        exact_global_access_counts(&program.functions[0], state),
+        (2, 1)
+    );
 }
 
 #[test]

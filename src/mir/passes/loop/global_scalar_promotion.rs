@@ -11,6 +11,7 @@ use crate::mir::analysis::memory_ssa::{
 use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
 use crate::mir::core::cfg::{EdgeRef, replace_edge_slot, rewrite_targets, terminator_edges};
 use crate::mir::core::loop_shape::unique_goto_preheader;
+use crate::mir::core::visit::{visit_statement_use_locals, visit_terminator_use_locals};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
@@ -117,6 +118,35 @@ enum GuardSeed {
     /// direct write. Incoming productive guard slots share one seed block,
     /// while clean slots retain direct exits.
     ActivationEdges(Vec<EdgeRef>),
+    /// The productive edge reaches a full direct target definition. Rewriting
+    /// that definition initializes the promoted local without a boundary
+    /// load; the cloned guard keeps the zero-trip edge completely clean.
+    DefinitionEdges {
+        statement: usize,
+        edges: Vec<EdgeRef>,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum GuardSeedRequest {
+    ReadActivationClone,
+    ReadActivationEdges,
+    Definition { statement: usize },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DefinitionSeedRejection {
+    ReadBeforeDefinition,
+    NotDominating,
+    Nonconstant,
+    ReplayUnstable,
+    Guard,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DefinitionSeed {
+    block: BasicBlockId,
+    statement: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -201,8 +231,15 @@ fn optimize_function(
     if let BoundaryPlan::Guarded(guarded) = &plan.boundary {
         counters.inc("guarded_promotions");
         counters.add("peeled_guard_blocks", guarded.guard_blocks.len());
-        if let GuardSeed::ActivationEdges(edges) = &guarded.seed {
-            counters.add("activation_seed_edges", edges.len());
+        match &guarded.seed {
+            GuardSeed::ActivationEdges(edges) => {
+                counters.add("activation_seed_edges", edges.len());
+            }
+            GuardSeed::DefinitionEdges { edges, .. } => {
+                counters.inc("definition_seeded_promotions");
+                counters.add("definition_seed_edges", edges.len());
+            }
+            GuardSeed::ActivationClone => {}
         }
     }
     if let BoundaryPlan::MemoryPhiRegion(region) = &plan.boundary {
@@ -365,6 +402,44 @@ fn plan_boundary(
         return None;
     };
 
+    let active_exit_edges = loop_exit_edges(function, loop_blocks)?;
+
+    // PERF: A productive path whose first target access is a full definition
+    // already has the value needed to seed the scalar recurrence. Reusing that
+    // definition avoids both the boundary load and every steady-state global
+    // access; the cloned header still leaves the zero-trip path untouched.
+    match plan_definition_seeded_entry(
+        function,
+        cfg,
+        doms,
+        memory,
+        natural_loop,
+        loop_blocks,
+        &access_blocks,
+        &write_blocks,
+        preheader,
+        candidate.symbol,
+        &target,
+        active_exit_edges.clone(),
+    ) {
+        Ok(guarded) => return Some(BoundaryPlan::Guarded(guarded)),
+        Err(DefinitionSeedRejection::ReadBeforeDefinition) => {
+            counters.inc("rejected_definition_seed_read_before_def");
+        }
+        Err(DefinitionSeedRejection::NotDominating) => {
+            counters.inc("rejected_definition_seed_not_dominating");
+        }
+        Err(DefinitionSeedRejection::Nonconstant) => {
+            counters.inc("rejected_definition_seed_nonconstant");
+        }
+        Err(DefinitionSeedRejection::ReplayUnstable) => {
+            counters.inc("rejected_definition_seed_replay_unstable");
+        }
+        Err(DefinitionSeedRejection::Guard) => {
+            counters.inc("rejected_definition_seed_guard");
+        }
+    }
+
     // A single seed block keeps the promoted local initialized on every path
     // that can subsequently access the target. Unknown or multi-frontier
     // shapes are rejected instead of introducing a runtime initialized flag.
@@ -380,8 +455,6 @@ fn plan_boundary(
         counters.inc("rejected_no_seed_dominator");
         return None;
     };
-
-    let active_exit_edges = loop_exit_edges(function, loop_blocks)?;
 
     let seed_on_every_exit = active_exit_edges
         .iter()
@@ -417,7 +490,11 @@ fn plan_boundary(
         &access_blocks,
         &write_blocks,
         active_exit_edges,
-        seed_on_activation_edges,
+        if seed_on_activation_edges {
+            GuardSeedRequest::ReadActivationEdges
+        } else {
+            GuardSeedRequest::ReadActivationClone
+        },
     );
     let Some(guarded) = guarded else {
         counters.inc("rejected_no_guarded_entry");
@@ -865,6 +942,208 @@ fn reaches_exit_without_target_write(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn plan_definition_seeded_entry(
+    function: &MirFunction,
+    cfg: &Cfg,
+    doms: &DominatorTree,
+    memory: &MemorySsaLite,
+    natural_loop: &NaturalLoop,
+    loop_blocks: &HashSet<BasicBlockId>,
+    access_blocks: &HashSet<BasicBlockId>,
+    write_blocks: &HashSet<BasicBlockId>,
+    preheader: PreheaderPlan,
+    symbol: SymbolId,
+    target: &MemoryKey,
+    active_exit_edges: Vec<EdgeRef>,
+) -> Result<GuardedEntryPlan, DefinitionSeedRejection> {
+    if !loop_has_single_external_entry(cfg, loop_blocks, natural_loop.header, preheader) {
+        return Err(DefinitionSeedRejection::Guard);
+    }
+
+    let mut seeds = Vec::new();
+    for block_id in loop_blocks {
+        let Some(block) = function.blocks.get(*block_id) else {
+            return Err(DefinitionSeedRejection::Guard);
+        };
+        for (statement, value) in block.statements.iter().enumerate() {
+            if matches!(value, Statement::Assign { place: Place::Global(current), .. } if *current == symbol)
+            {
+                seeds.push(DefinitionSeed {
+                    block: *block_id,
+                    statement,
+                });
+            }
+        }
+    }
+    seeds.sort_by_key(|seed| (seed.block.raw(), seed.statement));
+
+    let mut saw_read_before_definition = false;
+    let mut saw_non_dominating_definition = false;
+    let mut saw_nonconstant_seed = false;
+    let mut saw_replay_unstable_guard = false;
+    for seed in seeds {
+        let Some(block) = function.blocks.get(seed.block) else {
+            return Err(DefinitionSeedRejection::Guard);
+        };
+        let Some(statement) = block.statements.get(seed.statement) else {
+            return Err(DefinitionSeedRejection::Guard);
+        };
+        if direct_global_reads_in_statement(statement, symbol) != 0 {
+            saw_read_before_definition = true;
+            continue;
+        }
+        let Statement::Assign { rvalue, .. } = statement else {
+            return Err(DefinitionSeedRejection::Guard);
+        };
+        // The bridge executes before the original activation block. A local
+        // computed earlier in that block is therefore not available there,
+        // and cloning a load/div could also introduce observable work on a
+        // path where the original definition never executed. Constants are
+        // self-contained and cover the reset-style definitions admitted here.
+        if !matches!(rvalue, Rvalue::Use(Operand::Const(_))) {
+            saw_nonconstant_seed = true;
+            continue;
+        }
+        match definition_seed_dominates_target_accesses(
+            memory,
+            doms,
+            natural_loop,
+            loop_blocks,
+            target,
+            seed,
+        ) {
+            Ok(()) => {}
+            Err(DefinitionSeedRejection::ReadBeforeDefinition) => {
+                saw_read_before_definition = true;
+                continue;
+            }
+            Err(DefinitionSeedRejection::NotDominating) => {
+                saw_non_dominating_definition = true;
+                continue;
+            }
+            Err(DefinitionSeedRejection::Nonconstant) => {
+                saw_nonconstant_seed = true;
+                continue;
+            }
+            Err(DefinitionSeedRejection::ReplayUnstable) => {
+                saw_replay_unstable_guard = true;
+                continue;
+            }
+            Err(DefinitionSeedRejection::Guard) => {
+                return Err(DefinitionSeedRejection::Guard);
+            }
+        }
+
+        let Some(guarded) = plan_guarded_entry(
+            function,
+            cfg,
+            doms,
+            natural_loop.header,
+            seed.block,
+            loop_blocks,
+            access_blocks,
+            write_blocks,
+            active_exit_edges.clone(),
+            GuardSeedRequest::Definition {
+                statement: seed.statement,
+            },
+        ) else {
+            continue;
+        };
+        if !definition_guard_is_replay_stable(function, doms, &guarded.guard_blocks) {
+            saw_replay_unstable_guard = true;
+            continue;
+        }
+        return Ok(guarded);
+    }
+
+    Err(if saw_read_before_definition {
+        DefinitionSeedRejection::ReadBeforeDefinition
+    } else if saw_non_dominating_definition {
+        DefinitionSeedRejection::NotDominating
+    } else if saw_nonconstant_seed {
+        DefinitionSeedRejection::Nonconstant
+    } else if saw_replay_unstable_guard {
+        DefinitionSeedRejection::ReplayUnstable
+    } else {
+        DefinitionSeedRejection::Guard
+    })
+}
+
+fn definition_seed_dominates_target_accesses(
+    memory: &MemorySsaLite,
+    doms: &DominatorTree,
+    natural_loop: &NaturalLoop,
+    loop_blocks: &HashSet<BasicBlockId>,
+    target: &MemoryKey,
+    seed: DefinitionSeed,
+) -> Result<(), DefinitionSeedRejection> {
+    if seed.block == natural_loop.header || !doms.dominates(seed.block, natural_loop.latch) {
+        return Err(DefinitionSeedRejection::NotDominating);
+    }
+
+    let mut seed_defs = 0usize;
+    for access in memory.accesses() {
+        let key = match &access.kind {
+            MemoryAccessKind::Use { key, .. } | MemoryAccessKind::Def { key, .. } => key,
+        };
+        if key.as_ref() != Some(target) {
+            continue;
+        }
+        let block = memory_location_block(access.location);
+        if !loop_blocks.contains(&block) {
+            continue;
+        }
+        if block != seed.block {
+            if !doms.dominates(seed.block, block) {
+                return Err(DefinitionSeedRejection::NotDominating);
+            }
+            continue;
+        }
+
+        match access.location {
+            MemoryLocation::Statement { index, .. } if index < seed.statement => {
+                return Err(DefinitionSeedRejection::ReadBeforeDefinition);
+            }
+            MemoryLocation::Statement { index, .. } if index == seed.statement => {
+                match &access.kind {
+                    MemoryAccessKind::Use { .. } => {
+                        return Err(DefinitionSeedRejection::ReadBeforeDefinition);
+                    }
+                    MemoryAccessKind::Def { .. } => seed_defs += 1,
+                }
+            }
+            MemoryLocation::Statement { .. } | MemoryLocation::Terminator { .. } => {}
+        }
+    }
+
+    (seed_defs == 1)
+        .then_some(())
+        .ok_or(DefinitionSeedRejection::Guard)
+}
+
+fn loop_has_single_external_entry(
+    cfg: &Cfg,
+    loop_blocks: &HashSet<BasicBlockId>,
+    header: BasicBlockId,
+    preheader: PreheaderPlan,
+) -> bool {
+    let mut external_edges = Vec::new();
+    for block in loop_blocks {
+        external_edges.extend(
+            cfg.predecessors(*block)
+                .iter()
+                .filter(|predecessor| !loop_blocks.contains(predecessor))
+                .map(|predecessor| (*predecessor, *block)),
+        );
+    }
+    match preheader {
+        PreheaderPlan::Existing(expected) => external_edges.as_slice() == [(expected, header)],
+        PreheaderPlan::CreateForEntry => external_edges.is_empty(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn plan_guarded_entry(
     function: &MirFunction,
     cfg: &Cfg,
@@ -875,8 +1154,9 @@ fn plan_guarded_entry(
     access_blocks: &HashSet<BasicBlockId>,
     write_blocks: &HashSet<BasicBlockId>,
     active_exit_edges: Vec<EdgeRef>,
-    seed_on_activation_edges: bool,
+    seed_request: GuardSeedRequest,
 ) -> Option<GuardedEntryPlan> {
+    let seed_on_activation_edges = !matches!(seed_request, GuardSeedRequest::ReadActivationClone);
     let mut pending = vec![header];
     let mut guard_blocks = HashSet::new();
     let mut statement_count = 0usize;
@@ -933,16 +1213,28 @@ fn plan_guarded_entry(
     if committed_edges == 0 {
         return None;
     }
-    let seed = if seed_on_activation_edges {
-        if activation_edges.is_empty() || guard_blocks.contains(&activation) {
-            return None;
+    let seed = match seed_request {
+        GuardSeedRequest::ReadActivationClone => {
+            if !guard_blocks.contains(&activation) {
+                return None;
+            }
+            GuardSeed::ActivationClone
         }
-        GuardSeed::ActivationEdges(activation_edges)
-    } else {
-        if !guard_blocks.contains(&activation) {
-            return None;
+        GuardSeedRequest::ReadActivationEdges => {
+            if activation_edges.is_empty() || guard_blocks.contains(&activation) {
+                return None;
+            }
+            GuardSeed::ActivationEdges(activation_edges)
         }
-        GuardSeed::ActivationClone
+        GuardSeedRequest::Definition { statement } => {
+            if activation_edges.is_empty() || guard_blocks.contains(&activation) {
+                return None;
+            }
+            GuardSeed::DefinitionEdges {
+                statement,
+                edges: activation_edges,
+            }
+        }
     };
     let mut guard_blocks = guard_blocks.into_iter().collect::<Vec<_>>();
     guard_blocks.sort_by_key(|block| block.raw());
@@ -995,6 +1287,96 @@ fn block_is_cloneable_guard(function: &MirFunction, block: &BasicBlock) -> bool 
             block.terminator,
             Terminator::Goto(_) | Terminator::SwitchBool { .. } | Terminator::SwitchInt { .. }
         )
+}
+
+fn definition_guard_is_replay_stable(
+    function: &MirFunction,
+    doms: &DominatorTree,
+    guard_blocks: &[BasicBlockId],
+) -> bool {
+    let mut function_definitions = HashMap::<LocalId, usize>::new();
+    for (_, block) in function.blocks.iter() {
+        for statement in &block.statements {
+            if let Statement::Assign {
+                place: Place::Local(local),
+                ..
+            }
+            | Statement::ZeroInit {
+                place: Place::Local(local),
+                ..
+            } = statement
+            {
+                *function_definitions.entry(*local).or_default() += 1;
+            }
+        }
+        if let Terminator::Call {
+            destination: Some(Place::Local(local)),
+            ..
+        } = &block.terminator
+        {
+            *function_definitions.entry(*local).or_default() += 1;
+        }
+    }
+
+    let mut guard_definitions = HashMap::<LocalId, (BasicBlockId, usize)>::new();
+    for block_id in guard_blocks {
+        let Some(block) = function.blocks.get(*block_id) else {
+            return false;
+        };
+        for (statement_index, statement) in block.statements.iter().enumerate() {
+            let Statement::Assign {
+                place: Place::Local(local),
+                ..
+            } = statement
+            else {
+                return false;
+            };
+            if guard_definitions
+                .insert(*local, (*block_id, statement_index))
+                .is_some()
+                || function_definitions.get(local).copied() != Some(1)
+            {
+                return false;
+            }
+        }
+    }
+
+    // Definition seeding executes the cloned guard and then the original
+    // guard without any intervening user-visible state change. Unique temp
+    // definitions plus a dominating, earlier definition for every guard-local
+    // use prove that the second execution recomputes the same values instead
+    // of consuming state left by the first (for example `t = t + 1`).
+    for block_id in guard_blocks {
+        let Some(block) = function.blocks.get(*block_id) else {
+            return false;
+        };
+        for (statement_index, statement) in block.statements.iter().enumerate() {
+            let mut stable = true;
+            visit_statement_use_locals(statement, &mut |local| {
+                let Some((definition_block, definition_index)) =
+                    guard_definitions.get(&local).copied()
+                else {
+                    return;
+                };
+                stable &= doms.dominates(definition_block, *block_id)
+                    && (definition_block != *block_id || definition_index < statement_index);
+            });
+            if !stable {
+                return false;
+            }
+        }
+        let mut stable = true;
+        visit_terminator_use_locals(&block.terminator, &mut |local| {
+            let Some((definition_block, _)) = guard_definitions.get(&local).copied() else {
+                return;
+            };
+            stable &= doms.dominates(definition_block, *block_id);
+        });
+        if !stable {
+            return false;
+        }
+    }
+    true
 }
 
 fn statement_is_cloneable_guard(function: &MirFunction, statement: &Statement) -> bool {
@@ -1406,6 +1788,37 @@ fn apply_guarded_plan(
     guarded: &GuardedEntryPlan,
     local: LocalId,
 ) -> Result<bool, CompileError> {
+    let definition_seed_rvalue = if let GuardSeed::DefinitionEdges { statement, .. } = &guarded.seed
+    {
+        let seed = function
+            .blocks
+            .get(guarded.activation)
+            .and_then(|block| block.statements.get(*statement))
+            .ok_or_else(|| {
+                CompileError::new("internal error: definition seed moved after planning")
+            })?;
+        let Statement::Assign {
+            place: Place::Global(symbol),
+            rvalue,
+        } = seed
+        else {
+            return Err(CompileError::new(
+                "internal error: invalid direct-global definition seed",
+            ));
+        };
+        if *symbol != plan.candidate.symbol
+            || direct_global_reads_in_statement(seed, plan.candidate.symbol) != 0
+            || !matches!(rvalue, Rvalue::Use(Operand::Const(_)))
+        {
+            return Err(CompileError::new(
+                "internal error: invalid direct-global definition seed",
+            ));
+        }
+        Some(rvalue.clone())
+    } else {
+        None
+    };
+
     let clones = clone_guard_blocks(function, plan, guarded, local)?;
 
     match &guarded.seed {
@@ -1451,6 +1864,44 @@ fn apply_guarded_plan(
                 if !edge_is_current || !replace_edge_slot(&mut source.terminator, edge.slot, seed) {
                     return Err(CompileError::new(
                         "internal error: activation seed edge changed after planning",
+                    ));
+                }
+            }
+        }
+        GuardSeed::DefinitionEdges { edges, .. } => {
+            let seed_rvalue = definition_seed_rvalue.ok_or_else(|| {
+                CompileError::new("internal error: missing definition seed value")
+            })?;
+            // PERF: Replay the pure, target-free entry guard through the
+            // original header so it remains a reducible loop with one
+            // preheader. Initializing the local in this shared bridge makes
+            // even the correlated-but-unreachable replay exit well-defined;
+            // unlike read-seeded promotion it still adds no memory load.
+            let bridge = function.blocks.push(BasicBlock {
+                statements: vec![Statement::Assign {
+                    place: Place::Local(local),
+                    rvalue: seed_rvalue,
+                }],
+                terminator: Terminator::Goto(plan.header),
+            });
+            for edge in edges {
+                let source_id = clones.get(&edge.from).copied().ok_or_else(|| {
+                    CompileError::new("internal error: missing definition-seed guard clone")
+                })?;
+                let source = function.blocks.get_mut(source_id).ok_or_else(|| {
+                    CompileError::new("internal error: invalid definition-seed guard clone")
+                })?;
+                let edge_is_current = terminator_edges(source_id, &source.terminator)
+                    .into_iter()
+                    .any(|current| current.slot == edge.slot && current.to == guarded.activation);
+                if !edge_is_current {
+                    return Err(CompileError::new(
+                        "internal error: definition seed edge changed after planning",
+                    ));
+                }
+                if !replace_edge_slot(&mut source.terminator, edge.slot, bridge) {
+                    return Err(CompileError::new(
+                        "internal error: failed to route definition seed through loop header",
                     ));
                 }
             }

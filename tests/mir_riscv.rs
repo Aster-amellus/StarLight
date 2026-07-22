@@ -6654,7 +6654,7 @@ fn optimized_codegen_rolls_back_call_crossing_anchor_pressure() {
 fn global_anchor_uses_the_call_free_decode_loop_preheader() {
     let asm = optimized_lir_asm(include_str!("../Test_Cases/performance/huffman-01.sy"));
 
-    let decode_globals = [16, 17, 18]
+    let loop_globals = [16, 17]
         .into_iter()
         .map(|symbol| {
             let label = format!(".L_starlight_global_{symbol}");
@@ -6664,18 +6664,24 @@ fn global_anchor_uses_the_call_free_decode_loop_preheader() {
                 .count()
         })
         .sum::<usize>();
+    let committed_global = asm
+        .lines()
+        .filter(|line| line.starts_with("\tlla "))
+        .filter(|line| line.contains(".L_starlight_global_18"))
+        .count();
 
-    // PERF: `pos`, `buf`, and `bits` are used only by the call-free decode
-    // loop. One preheader anchor must replace the 44 per-access `lla` values;
-    // keeping the anchor at function entry would cross runtime calls and make
-    // the existing post-RA frame gate roll the transform back.
-    assert_eq!(decode_globals, 1, "{asm}");
+    // PERF: `pos` and `buf` retain 25 hot address uses in the call-free decode
+    // loop, so one preheader anchor replaces them. Scalar promotion leaves
+    // `bits` with one exit writeback; keeping that cold member in the cohort
+    // would poison the common loop scope and make the entry anchor roll back.
+    assert_eq!(loop_globals, 1, "{asm}");
+    assert_eq!(committed_global, 1, "{asm}");
     let start = asm
         .lines()
         .position(|line| line.contains("call _sysy_starttime"));
     let anchor = asm.lines().position(|line| {
         line.starts_with("\tlla ")
-            && [16, 17, 18]
+            && [16, 17]
                 .into_iter()
                 .any(|symbol| line.contains(&format!(".L_starlight_global_{symbol}")))
     });
