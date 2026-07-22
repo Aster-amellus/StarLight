@@ -59,17 +59,31 @@ fn initial_block_liveness(function: &MachineFunction) -> BTreeMap<u32, MachineBl
         let mut uses = BTreeSet::new();
         let mut defs = BTreeSet::new();
         for inst in &block.insts {
-            for access in collect_inst_accesses(inst) {
+            let accesses = collect_inst_accesses(inst);
+            // Machine uses occur at the early slot and definitions at the
+            // late slot. Record every upward-exposed use before adding this
+            // instruction's definitions so two-address updates such as
+            // `addiw r, r, 1` keep the incoming value live across the CFG.
+            for access in &accesses {
                 match access {
                     MachineRegAccess::Use(vreg) => {
                         if !defs.contains(&vreg.raw()) {
                             uses.insert(vreg.raw());
                         }
                     }
+                    MachineRegAccess::Def(_)
+                    | MachineRegAccess::FixedUse(_)
+                    | MachineRegAccess::FixedDef(_) => {}
+                }
+            }
+            for access in accesses {
+                match access {
                     MachineRegAccess::Def(vreg) => {
                         defs.insert(vreg.raw());
                     }
-                    MachineRegAccess::FixedUse(_) | MachineRegAccess::FixedDef(_) => {}
+                    MachineRegAccess::Use(_)
+                    | MachineRegAccess::FixedUse(_)
+                    | MachineRegAccess::FixedDef(_) => {}
                 }
             }
         }
