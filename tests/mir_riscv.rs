@@ -2152,6 +2152,117 @@ fn machine_loop_cursor_rejects_loop_without_zero_trip_guard() {
     assert_eq!(stats.rejected_control, 1);
 }
 
+struct MachineSplitCopyLatchFixture {
+    function: MachineFunction,
+    preheader: MachineBlockId,
+    body: MachineBlockId,
+    latch: MachineBlockId,
+    carrier: MachineVRegId,
+}
+
+fn machine_split_copy_latch_fixture() -> MachineSplitCopyLatchFixture {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let preheader = function.entry;
+    let body = function.append_block(Some("loop.body".to_string()));
+    let latch = function.append_block(Some("loop.latch".to_string()));
+    let exit = function.append_block(Some("loop.exit".to_string()));
+    let seed = function.add_vreg(RegClass::Int, None, Some("seed".to_string()));
+    let carrier = function.add_vreg(RegClass::Int, None, Some("carrier".to_string()));
+    let next = function.add_vreg(RegClass::Int, None, Some("next".to_string()));
+    let limit = function.add_vreg(RegClass::Int, None, Some("limit".to_string()));
+
+    function.append_inst(
+        preheader,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+            vec![
+                MachineOperand::reg(MachineReg::virt(seed)),
+                MachineOperand::imm(0),
+            ],
+        ),
+    );
+    function.append_inst(
+        preheader,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+            vec![
+                MachineOperand::reg(MachineReg::virt(limit)),
+                MachineOperand::imm(4),
+            ],
+        ),
+    );
+    function.append_inst(
+        preheader,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::Copy),
+            vec![
+                MachineOperand::reg(MachineReg::virt(carrier)),
+                MachineOperand::reg(MachineReg::virt(seed)),
+            ],
+        ),
+    );
+    function.append_inst(
+        preheader,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Bge),
+            vec![
+                MachineOperand::reg(MachineReg::virt(carrier)),
+                MachineOperand::reg(MachineReg::virt(limit)),
+                MachineOperand::block(exit),
+            ],
+        ),
+    );
+    function.append_inst(preheader, jump_to(body));
+
+    function.append_inst(
+        body,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addiw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(next)),
+                MachineOperand::reg(MachineReg::virt(carrier)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+    function.append_inst(
+        body,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Bge),
+            vec![
+                MachineOperand::reg(MachineReg::virt(next)),
+                MachineOperand::reg(MachineReg::virt(limit)),
+                MachineOperand::block(exit),
+            ],
+        ),
+    );
+    function.append_inst(body, jump_to(latch));
+
+    function.append_inst(
+        latch,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::Copy),
+            vec![
+                MachineOperand::reg(MachineReg::virt(carrier)),
+                MachineOperand::reg(MachineReg::virt(next)),
+            ],
+        ),
+    );
+    function.append_inst(latch, jump_to(body));
+    function.append_inst(
+        exit,
+        MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), Vec::new()),
+    );
+
+    MachineSplitCopyLatchFixture {
+        function,
+        preheader,
+        body,
+        latch,
+        carrier,
+    }
+}
+
 #[test]
 fn machine_loop_constant_hoist_moves_large_immediate_to_unique_preheader() {
     let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
@@ -2239,6 +2350,200 @@ fn machine_loop_constant_hoist_moves_large_immediate_to_unique_preheader() {
     assert_eq!(
         hoist_machine_loop_constants(&mut function).constants_hoisted,
         0
+    );
+}
+
+#[test]
+fn machine_loop_constant_hoist_crosses_split_copy_latch() {
+    let mut fixture = machine_split_copy_latch_fixture();
+    let stride = fixture
+        .function
+        .add_vreg(RegClass::Int, None, Some("stride".to_string()));
+    let offset = fixture
+        .function
+        .add_vreg(RegClass::Int, None, Some("offset".to_string()));
+    let address = fixture
+        .function
+        .add_vreg(RegClass::Int, None, Some("address".to_string()));
+    let advanced = fixture
+        .function
+        .add_vreg(RegClass::Int, None, Some("advanced".to_string()));
+    let displaced = fixture
+        .function
+        .add_vreg(RegClass::Int, None, Some("displaced".to_string()));
+    let load_stride = MachineInst::new(
+        MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+        vec![
+            MachineOperand::reg(MachineReg::virt(stride)),
+            MachineOperand::imm(4096),
+        ],
+    );
+    let load_offset = MachineInst::new(
+        MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+        vec![
+            MachineOperand::reg(MachineReg::virt(offset)),
+            MachineOperand::imm(32000),
+        ],
+    );
+    let body = fixture.function.blocks.get_mut(fixture.body).unwrap();
+    body.insts.splice(
+        0..0,
+        [
+            load_stride.clone(),
+            load_offset.clone(),
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Add),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(advanced)),
+                    MachineOperand::reg(MachineReg::virt(address)),
+                    MachineOperand::reg(MachineReg::virt(stride)),
+                ],
+            ),
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Add),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(displaced)),
+                    MachineOperand::reg(MachineReg::virt(advanced)),
+                    MachineOperand::reg(MachineReg::virt(offset)),
+                ],
+            ),
+        ],
+    );
+    let latch_before = fixture
+        .function
+        .blocks
+        .get(fixture.latch)
+        .unwrap()
+        .insts
+        .clone();
+
+    let stats = hoist_machine_loop_constants(&mut fixture.function);
+
+    assert_eq!(stats.loops_seen, 1);
+    assert_eq!(stats.constants_hoisted, 2);
+    let preheader = &fixture
+        .function
+        .blocks
+        .get(fixture.preheader)
+        .unwrap()
+        .insts;
+    let guard_index = preheader.iter().position(MachineInst::is_branch).unwrap();
+    assert_eq!(
+        &preheader[guard_index - 2..guard_index],
+        &[load_stride, load_offset]
+    );
+    assert!(
+        fixture
+            .function
+            .blocks
+            .get(fixture.body)
+            .unwrap()
+            .insts
+            .iter()
+            .all(|inst| inst.opcode != MachineOpcode::Pseudo(PseudoOpcode::LoadImm))
+    );
+    assert_eq!(
+        fixture.function.blocks.get(fixture.latch).unwrap().insts,
+        latch_before
+    );
+}
+
+#[test]
+fn machine_loop_constant_hoist_rejects_split_latch_with_second_entry() {
+    let mut fixture = machine_split_copy_latch_fixture();
+    let constant = fixture
+        .function
+        .add_vreg(RegClass::Int, None, Some("constant".to_string()));
+    let sink = fixture
+        .function
+        .add_vreg(RegClass::Int, None, Some("sink".to_string()));
+    let load_constant = MachineInst::new(
+        MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+        vec![
+            MachineOperand::reg(MachineReg::virt(constant)),
+            MachineOperand::imm(4096),
+        ],
+    );
+    let body = fixture.function.blocks.get_mut(fixture.body).unwrap();
+    body.insts.insert(0, load_constant.clone());
+    body.insts.insert(
+        1,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Add),
+            vec![
+                MachineOperand::reg(MachineReg::virt(sink)),
+                MachineOperand::reg(MachineReg::virt(fixture.carrier)),
+                MachineOperand::reg(MachineReg::virt(constant)),
+            ],
+        ),
+    );
+    let bypass = fixture
+        .function
+        .append_block(Some("latch.bypass".to_string()));
+    fixture.function.append_inst(bypass, jump_to(fixture.latch));
+
+    let stats = hoist_machine_loop_constants(&mut fixture.function);
+
+    assert_eq!(stats.constants_hoisted, 0);
+    assert!(
+        fixture
+            .function
+            .blocks
+            .get(fixture.body)
+            .unwrap()
+            .insts
+            .contains(&load_constant)
+    );
+}
+
+#[test]
+fn machine_loop_invariant_rejects_split_latch_variant_scale_input() {
+    let mut fixture = machine_split_copy_latch_fixture();
+    let byte_stride =
+        fixture
+            .function
+            .add_vreg(RegClass::Int, None, Some("byte_stride".to_string()));
+    let address = fixture
+        .function
+        .add_vreg(RegClass::Int, None, Some("address".to_string()));
+    let next_address =
+        fixture
+            .function
+            .add_vreg(RegClass::Int, None, Some("next_address".to_string()));
+    let scale = MachineInst::new(
+        MachineOpcode::Rv(RvOpcode::Slli),
+        vec![
+            MachineOperand::reg(MachineReg::virt(byte_stride)),
+            MachineOperand::reg(MachineReg::virt(fixture.carrier)),
+            MachineOperand::imm(2),
+        ],
+    );
+    let body = fixture.function.blocks.get_mut(fixture.body).unwrap();
+    body.insts.insert(0, scale.clone());
+    body.insts.insert(
+        1,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Add),
+            vec![
+                MachineOperand::reg(MachineReg::virt(next_address)),
+                MachineOperand::reg(MachineReg::virt(address)),
+                MachineOperand::reg(MachineReg::virt(byte_stride)),
+            ],
+        ),
+    );
+
+    let stats = hoist_machine_loop_constants(&mut fixture.function);
+
+    assert_eq!(stats.invariant_scales_hoisted, 0);
+    assert_eq!(stats.rejected_variant_input, 1);
+    assert!(
+        fixture
+            .function
+            .blocks
+            .get(fixture.body)
+            .unwrap()
+            .insts
+            .contains(&scale)
     );
 }
 

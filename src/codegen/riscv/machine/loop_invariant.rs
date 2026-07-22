@@ -48,6 +48,22 @@ struct LoopInvariantCandidate {
     kind: LoopInvariantKind,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MachineLoopRegion {
+    body: MachineBlockId,
+    split_latch: Option<MachineBlockId>,
+}
+
+impl MachineLoopRegion {
+    fn blocks(self) -> Vec<MachineBlockId> {
+        let mut blocks = vec![self.body];
+        if let Some(latch) = self.split_latch {
+            blocks.push(latch);
+        }
+        blocks
+    }
+}
+
 #[derive(Debug, Default)]
 struct VRegSummary {
     defs: Vec<InstLocation>,
@@ -64,10 +80,12 @@ struct RegisterPressure {
 /// into their unique guard/preheader block.
 ///
 /// Loop branch rotation makes important steady-state loops a single block with
-/// a self edge. Restricting this pass to that shape gives a complete CFG proof:
-/// the only non-self predecessor is the preheader, and every accepted use is in
-/// the loop block after the unique definition. Accepted producers have no side
-/// effects and cannot trap, so executing one on a zero-trip path is safe.
+/// a self edge. SSA destruction can instead leave one split-copy latch between
+/// the body and its backedge; that exact two-block form is also admitted when
+/// the latch has no other predecessor or successor. In either form, the only
+/// predecessor outside the loop region is the preheader, and every accepted
+/// use is in the body after the unique definition. Accepted producers have no
+/// side effects and cannot trap, so executing one on a zero-trip path is safe.
 pub fn hoist_machine_loop_constants(function: &mut MachineFunction) -> MachineLoopInvariantStats {
     let mut stats = MachineLoopInvariantStats::default();
     // Register allocation relies on `block_successors` transitively through
@@ -94,15 +112,13 @@ pub fn hoist_machine_loop_constants(function: &mut MachineFunction) -> MachineLo
     let candidate_loops = function
         .blocks
         .iter()
-        .filter_map(|(block_id, block)| {
-            explicit_block_successors(block)
-                .contains(&block_id)
-                .then_some(block_id)
-        })
+        .filter_map(|(block_id, _)| machine_loop_region(function, &predecessors, block_id))
         .collect::<Vec<_>>();
     let mut liveness = analyze_machine_liveness(function);
 
-    for loop_block in candidate_loops {
+    'loops: for loop_region in candidate_loops {
+        let loop_block = loop_region.body;
+        let loop_blocks = loop_region.blocks();
         stats.loops_seen += 1;
         let candidates = function
             .blocks
@@ -126,7 +142,7 @@ pub fn hoist_machine_loop_constants(function: &mut MachineFunction) -> MachineLo
             .into_iter()
             .flatten()
             .copied()
-            .filter(|predecessor| *predecessor != loop_block)
+            .filter(|predecessor| !loop_blocks.contains(predecessor))
             .collect::<Vec<_>>();
         let [preheader] = outside_predecessors.as_slice() else {
             stats.rejected_preheader += candidates.len();
@@ -137,16 +153,16 @@ pub fn hoist_machine_loop_constants(function: &mut MachineFunction) -> MachineLo
             continue;
         }
 
-        let Some(loop_data) = function.blocks.get(loop_block) else {
-            stats.rejected_preheader += candidates.len();
-            continue;
-        };
         let Some(preheader_data) = function.blocks.get(*preheader) else {
             stats.rejected_preheader += candidates.len();
             continue;
         };
-        if loop_data.insts.iter().any(MachineInst::is_call)
-            || preheader_data.insts.iter().any(MachineInst::is_call)
+        if loop_blocks.iter().any(|block| {
+            function
+                .blocks
+                .get(*block)
+                .is_some_and(|data| data.insts.iter().any(MachineInst::is_call))
+        }) || preheader_data.insts.iter().any(MachineInst::is_call)
         {
             stats.rejected_call += candidates.len();
             continue;
@@ -161,23 +177,39 @@ pub fn hoist_machine_loop_constants(function: &mut MachineFunction) -> MachineLo
             continue;
         }
 
-        let Some(loop_liveness) = liveness.block_liveness.get(&loop_block.raw()) else {
-            stats.rejected_pressure += candidates.len();
-            continue;
-        };
         let Some(preheader_liveness) = liveness.block_liveness.get(&preheader.raw()) else {
             stats.rejected_pressure += candidates.len();
             continue;
         };
-        let mut loop_insts = loop_data.insts.clone();
+        let mut loop_pressure_blocks = Vec::with_capacity(loop_blocks.len());
+        for block in &loop_blocks {
+            let Some(block_data) = function.blocks.get(*block) else {
+                stats.rejected_pressure += candidates.len();
+                continue 'loops;
+            };
+            let Some(block_liveness) = liveness.block_liveness.get(&block.raw()) else {
+                stats.rejected_pressure += candidates.len();
+                continue 'loops;
+            };
+            loop_pressure_blocks.push((
+                *block,
+                block_data.insts.clone(),
+                block_liveness.live_out.clone(),
+            ));
+        }
+        let Some(loop_pressure_index) = loop_pressure_blocks
+            .iter()
+            .position(|(block, _, _)| *block == loop_block)
+        else {
+            stats.rejected_pressure += candidates.len();
+            continue;
+        };
         let mut preheader_insts = preheader_data.insts.clone();
-        let mut loop_live_out = loop_liveness.live_out.clone();
         let mut preheader_live_out = preheader_liveness.live_out.clone();
         let mut original_peak = combined_pressure(
             &preheader_insts,
             &preheader_live_out,
-            &loop_insts,
-            &loop_live_out,
+            &loop_pressure_blocks,
             &vreg_classes,
         );
         let mut changed = false;
@@ -225,7 +257,7 @@ pub fn hoist_machine_loop_constants(function: &mut MachineFunction) -> MachineLo
                 if !input_is_invariant_at_preheader(
                     &summaries,
                     input,
-                    loop_block,
+                    &loop_blocks,
                     *preheader,
                     original_insert_index,
                 ) {
@@ -234,28 +266,34 @@ pub fn hoist_machine_loop_constants(function: &mut MachineFunction) -> MachineLo
                 }
             }
 
-            let Some(loop_index) = loop_insts
+            let Some(loop_index) = loop_pressure_blocks[loop_pressure_index]
+                .1
                 .iter()
                 .position(|inst| defines_candidate(inst, candidate))
             else {
                 stats.rejected_non_unique_def += 1;
                 continue;
             };
-            let inst = loop_insts.remove(loop_index);
+            let inst = loop_pressure_blocks[loop_pressure_index]
+                .1
+                .remove(loop_index);
             let Some(insert_index) = preheader_insts.iter().position(MachineInst::is_branch) else {
-                loop_insts.insert(loop_index, inst);
+                loop_pressure_blocks[loop_pressure_index]
+                    .1
+                    .insert(loop_index, inst);
                 stats.rejected_preheader += 1;
                 continue;
             };
             preheader_insts.insert(insert_index, inst);
-            loop_live_out.insert(vreg.raw());
             preheader_live_out.insert(vreg.raw());
+            for (_, _, live_out) in &mut loop_pressure_blocks {
+                live_out.insert(vreg.raw());
+            }
 
             let candidate_peak = combined_pressure(
                 &preheader_insts,
                 &preheader_live_out,
-                &loop_insts,
-                &loop_live_out,
+                &loop_pressure_blocks,
                 &vreg_classes,
             );
             let pressure_limit = INT_ALLOCATABLE_GREEDY
@@ -265,9 +303,13 @@ pub fn hoist_machine_loop_constants(function: &mut MachineFunction) -> MachineLo
                 candidate_peak.int > original_peak.int && candidate_peak.int > pressure_limit;
             if raises_pressure_without_reserve || candidate_peak.float > original_peak.float {
                 let inst = preheader_insts.remove(insert_index);
-                loop_insts.insert(loop_index, inst);
-                loop_live_out.remove(&vreg.raw());
+                loop_pressure_blocks[loop_pressure_index]
+                    .1
+                    .insert(loop_index, inst);
                 preheader_live_out.remove(&vreg.raw());
+                for (_, _, live_out) in &mut loop_pressure_blocks {
+                    live_out.remove(&vreg.raw());
+                }
                 stats.rejected_pressure += 1;
                 continue;
             }
@@ -293,7 +335,7 @@ pub fn hoist_machine_loop_constants(function: &mut MachineFunction) -> MachineLo
             block.insts = preheader_insts;
         }
         if let Some(block) = function.blocks.get_mut(loop_block) {
-            block.insts = loop_insts;
+            block.insts = std::mem::take(&mut loop_pressure_blocks[loop_pressure_index].1);
         }
         // A preheader can itself be part of an outer loop. Recompute after a
         // successful inner-loop motion so the next pressure decision includes
@@ -378,7 +420,7 @@ fn invariant_address_scale(
 fn input_is_invariant_at_preheader(
     summaries: &BTreeMap<u32, VRegSummary>,
     input: MachineVRegId,
-    loop_block: MachineBlockId,
+    loop_blocks: &[MachineBlockId],
     preheader: MachineBlockId,
     insert_index: usize,
 ) -> bool {
@@ -386,7 +428,7 @@ fn input_is_invariant_at_preheader(
         return true;
     };
     summary.defs.iter().all(|location| {
-        location.block != loop_block
+        !loop_blocks.contains(&location.block)
             && (location.block != preheader || location.index < insert_index)
     })
 }
@@ -452,6 +494,82 @@ fn machine_block_predecessors(
     predecessors
 }
 
+fn machine_loop_region(
+    function: &MachineFunction,
+    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
+    body: MachineBlockId,
+) -> Option<MachineLoopRegion> {
+    let body_data = function.blocks.get(body)?;
+    let successors = explicit_block_successors(body_data);
+    if successors.contains(&body) {
+        return Some(MachineLoopRegion {
+            body,
+            split_latch: None,
+        });
+    }
+
+    // PERF: SSA destruction places loop-carried copies on a split edge. RA
+    // eventually coalesces that edge into a self-loop, but waiting until RA
+    // hides invariant producers from this pass. Admit only the exact
+    // body->copy-latch->body shape so the CFG and pressure proof remains as
+    // bounded as the established single-block case.
+    let mut split_latch = None;
+    for successor in successors {
+        if !is_split_copy_latch(function, predecessors, body, successor) {
+            continue;
+        }
+        if split_latch.replace(successor).is_some() {
+            return None;
+        }
+    }
+    split_latch.map(|split_latch| MachineLoopRegion {
+        body,
+        split_latch: Some(split_latch),
+    })
+}
+
+fn is_split_copy_latch(
+    function: &MachineFunction,
+    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
+    body: MachineBlockId,
+    latch: MachineBlockId,
+) -> bool {
+    let Some(latch_data) = function.blocks.get(latch) else {
+        return false;
+    };
+    if latch == body
+        || predecessors.get(&latch).map(Vec::as_slice) != Some(&[body])
+        || explicit_block_successors(latch_data) != [body]
+    {
+        return false;
+    }
+    let Some((jump, copies)) = latch_data.insts.split_last() else {
+        return false;
+    };
+    !copies.is_empty()
+        && copies.iter().all(|inst| {
+            inst.opcode == MachineOpcode::Pseudo(PseudoOpcode::Copy)
+                && inst.implicit_uses.is_empty()
+                && inst.implicit_defs.is_empty()
+        })
+        && zero_jump_target(jump) == Some(body)
+}
+
+fn zero_jump_target(inst: &MachineInst) -> Option<MachineBlockId> {
+    if !inst.implicit_uses.is_empty() || !inst.implicit_defs.is_empty() {
+        return None;
+    }
+    let [
+        MachineOperand::Reg(MachineReg::Phys(reg)),
+        MachineOperand::Block(target),
+    ] = inst.operands.as_slice()
+    else {
+        return None;
+    };
+    (inst.opcode == MachineOpcode::Rv(RvOpcode::Jal) && *reg == super::target::ZERO)
+        .then_some(*target)
+}
+
 /// Collect every explicit CFG edge, including sparse-switch branches that are
 /// separated by immediate materializations. `MachineFunction::block_successors`
 /// intentionally recognizes only a contiguous terminator bundle, which is not
@@ -489,16 +607,16 @@ fn same_successors(mut lhs: Vec<MachineBlockId>, mut rhs: Vec<MachineBlockId>) -
 fn combined_pressure(
     preheader_insts: &[MachineInst],
     preheader_live_out: &BTreeSet<u32>,
-    loop_insts: &[MachineInst],
-    loop_live_out: &BTreeSet<u32>,
+    loop_blocks: &[(MachineBlockId, Vec<MachineInst>, BTreeSet<u32>)],
     vreg_classes: &BTreeMap<u32, RegClass>,
 ) -> RegisterPressure {
-    let preheader = block_register_pressure(preheader_insts, preheader_live_out, vreg_classes);
-    let loop_body = block_register_pressure(loop_insts, loop_live_out, vreg_classes);
-    RegisterPressure {
-        int: preheader.int.max(loop_body.int),
-        float: preheader.float.max(loop_body.float),
+    let mut peak = block_register_pressure(preheader_insts, preheader_live_out, vreg_classes);
+    for (_, insts, live_out) in loop_blocks {
+        let block = block_register_pressure(insts, live_out, vreg_classes);
+        peak.int = peak.int.max(block.int);
+        peak.float = peak.float.max(block.float);
     }
+    peak
 }
 
 fn block_register_pressure(
