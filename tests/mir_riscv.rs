@@ -4184,6 +4184,306 @@ fn machine_coalescer_merges_exact_split_backedge_phi_copy() {
     ));
 }
 
+#[derive(Clone, Copy)]
+enum MultiBlockCarrierShape {
+    Valid,
+    SideEntry,
+    BypassNextDefinition,
+    NestedRecurrence,
+    CarrierUsedAfterNext,
+    CarrierLiveOut,
+}
+
+struct MultiBlockCarrierFixture {
+    function: MachineFunction,
+    header: MachineBlockId,
+    left: MachineBlockId,
+    update: MachineBlockId,
+    exit: MachineBlockId,
+    carrier: MachineVRegId,
+    next: MachineVRegId,
+}
+
+fn multi_block_carrier_fixture(shape: MultiBlockCarrierShape) -> MultiBlockCarrierFixture {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "multi_block_carrier");
+    let entry = function.entry;
+    let header = function.append_block(Some("header".to_string()));
+    let left = function.append_block(Some("left".to_string()));
+    let right = function.append_block(Some("right".to_string()));
+    let update = function.append_block(Some("update".to_string()));
+    let split = function.append_block(Some("split".to_string()));
+    let exit = function.append_block(Some("exit".to_string()));
+    let seed = function.add_vreg(RegClass::Int, None, Some("seed".to_string()));
+    let limit = function.add_vreg(RegClass::Int, None, Some("limit".to_string()));
+    let predicate = function.add_vreg(RegClass::Int, None, Some("predicate".to_string()));
+    let carrier = function.add_vreg(RegClass::Int, None, Some("carrier".to_string()));
+    let next = function.add_vreg(RegClass::Int, None, Some("next".to_string()));
+    let sink = function.add_vreg(RegClass::Int, None, Some("sink".to_string()));
+
+    for (vreg, value) in [(seed, 0), (limit, 8), (predicate, 1)] {
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(vreg)),
+                    MachineOperand::imm(value),
+                ],
+            ),
+        );
+    }
+    function.append_inst(entry, machine_copy(carrier, seed));
+    if matches!(shape, MultiBlockCarrierShape::SideEntry) {
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Beq),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(predicate)),
+                    MachineOperand::reg(MachineReg::virt(seed)),
+                    MachineOperand::block(left),
+                ],
+            ),
+        );
+    }
+    function.append_inst(entry, jump_to(header));
+
+    function.append_inst(
+        header,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(sink)),
+                MachineOperand::reg(MachineReg::virt(carrier)),
+                MachineOperand::reg(MachineReg::virt(predicate)),
+            ],
+        ),
+    );
+    function.append_inst(
+        header,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Beq),
+            vec![
+                MachineOperand::reg(MachineReg::virt(predicate)),
+                MachineOperand::reg(MachineReg::virt(seed)),
+                MachineOperand::block(left),
+            ],
+        ),
+    );
+    function.append_inst(header, jump_to(right));
+    function.append_inst(left, jump_to(update));
+    if matches!(shape, MultiBlockCarrierShape::NestedRecurrence) {
+        function.append_inst(
+            right,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Bne),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(predicate)),
+                    MachineOperand::reg(MachineReg::virt(seed)),
+                    MachineOperand::block(right),
+                ],
+            ),
+        );
+    }
+    function.append_inst(
+        right,
+        jump_to(
+            if matches!(shape, MultiBlockCarrierShape::BypassNextDefinition) {
+                split
+            } else {
+                update
+            },
+        ),
+    );
+
+    function.append_inst(
+        update,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addiw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(next)),
+                MachineOperand::reg(MachineReg::virt(carrier)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+    if matches!(shape, MultiBlockCarrierShape::CarrierUsedAfterNext) {
+        function.append_inst(
+            update,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Addw),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(sink)),
+                    MachineOperand::reg(MachineReg::virt(carrier)),
+                    MachineOperand::reg(MachineReg::virt(predicate)),
+                ],
+            ),
+        );
+    }
+    function.append_inst(
+        update,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Bge),
+            vec![
+                MachineOperand::reg(MachineReg::virt(next)),
+                MachineOperand::reg(MachineReg::virt(limit)),
+                MachineOperand::block(exit),
+            ],
+        ),
+    );
+    function.append_inst(update, jump_to(split));
+    function.append_inst(split, machine_copy(carrier, next));
+    function.append_inst(split, jump_to(header));
+    if matches!(shape, MultiBlockCarrierShape::CarrierLiveOut) {
+        function.append_inst(
+            exit,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Addw),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(sink)),
+                    MachineOperand::reg(MachineReg::virt(carrier)),
+                    MachineOperand::reg(MachineReg::virt(predicate)),
+                ],
+            ),
+        );
+    }
+    function.append_inst(
+        exit,
+        MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), Vec::new()),
+    );
+
+    MultiBlockCarrierFixture {
+        function,
+        header,
+        left,
+        update,
+        exit,
+        carrier,
+        next,
+    }
+}
+
+#[test]
+fn machine_coalescer_merges_dominated_multi_block_backedge_carrier() {
+    let mut fixture = multi_block_carrier_fixture(MultiBlockCarrierShape::Valid);
+
+    let stats = coalesce_machine_copies(&mut fixture.function);
+
+    assert_eq!(stats.merged_pairs, 1);
+    assert_eq!(stats.removed_copies, 1);
+    let update = fixture
+        .function
+        .blocks
+        .get(fixture.update)
+        .unwrap_or_else(|| panic!("missing update block"));
+    assert_eq!(
+        fixture.function.block_successors(update),
+        vec![fixture.header, fixture.exit]
+    );
+    assert!(matches!(
+        update.insts.first().map(|inst| inst.operands.as_slice()),
+        Some([
+            MachineOperand::Reg(MachineReg::Virt(dst)),
+            MachineOperand::Reg(MachineReg::Virt(src)),
+            MachineOperand::Imm(1),
+        ]) if dst == src && *dst == fixture.carrier
+    ));
+    verify_machine_function(&fixture.function).unwrap_or_else(|err| panic!("{err}"));
+}
+
+#[test]
+fn machine_coalescer_rejects_multi_block_carrier_with_side_entry() {
+    let mut fixture = multi_block_carrier_fixture(MultiBlockCarrierShape::SideEntry);
+
+    let stats = coalesce_machine_copies(&mut fixture.function);
+
+    assert_eq!(stats, Default::default());
+}
+
+#[test]
+fn machine_coalescer_rejects_multi_block_carrier_without_dominating_next_definition() {
+    let mut fixture = multi_block_carrier_fixture(MultiBlockCarrierShape::BypassNextDefinition);
+
+    let stats = coalesce_machine_copies(&mut fixture.function);
+
+    assert_eq!(stats, Default::default());
+}
+
+#[test]
+fn machine_coalescer_rejects_nested_recurrence() {
+    let mut fixture = multi_block_carrier_fixture(MultiBlockCarrierShape::NestedRecurrence);
+
+    let stats = coalesce_machine_copies(&mut fixture.function);
+
+    assert_eq!(stats, Default::default());
+}
+
+#[test]
+fn machine_coalescer_rejects_loop_carrier_used_after_exit() {
+    let mut fixture = multi_block_carrier_fixture(MultiBlockCarrierShape::CarrierLiveOut);
+
+    let stats = coalesce_machine_copies(&mut fixture.function);
+
+    assert_eq!(stats, Default::default());
+}
+
+#[test]
+fn machine_coalescer_rejects_old_carrier_use_after_next_definition() {
+    let mut fixture = multi_block_carrier_fixture(MultiBlockCarrierShape::CarrierUsedAfterNext);
+
+    let stats = coalesce_machine_copies(&mut fixture.function);
+
+    assert_eq!(stats, Default::default());
+}
+
+#[test]
+fn machine_coalescer_rejects_mixed_width_loop_carriers() {
+    let mut fixture = multi_block_carrier_fixture(MultiBlockCarrierShape::Valid);
+    let next = fixture
+        .function
+        .vregs
+        .get_mut(fixture.next)
+        .unwrap_or_else(|| panic!("missing next-value declaration"));
+    next.ty = Some(MirType::Pointer {
+        pointee: ScalarType::I32,
+    });
+    let carrier = fixture
+        .function
+        .vregs
+        .get_mut(fixture.carrier)
+        .unwrap_or_else(|| panic!("missing carrier declaration"));
+    carrier.ty = Some(MirType::I32);
+
+    let stats = coalesce_machine_copies(&mut fixture.function);
+
+    assert_eq!(stats, Default::default());
+}
+
+#[test]
+fn machine_coalescer_rejects_multi_defined_next_value() {
+    let mut fixture = multi_block_carrier_fixture(MultiBlockCarrierShape::Valid);
+    let left = fixture
+        .function
+        .blocks
+        .get_mut(fixture.left)
+        .unwrap_or_else(|| panic!("missing left block"));
+    left.insts.insert(
+        0,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addiw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(fixture.next)),
+                MachineOperand::reg(MachineReg::virt(fixture.carrier)),
+                MachineOperand::imm(2),
+            ],
+        ),
+    );
+
+    let stats = coalesce_machine_copies(&mut fixture.function);
+
+    assert_eq!(stats, Default::default());
+}
+
 #[test]
 fn machine_coalescer_preserves_copy_with_implicit_register_effects() {
     let mut function = MachineFunction::new(SymbolId::from_raw(0), "implicit_copy");

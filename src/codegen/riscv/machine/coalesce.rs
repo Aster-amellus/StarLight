@@ -1,8 +1,16 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::frame::MachineCfgFacts;
 use super::{
     MachineBlockId, MachineFunction, MachineInst, MachineLiveSegment, MachineOpcode,
-    MachineOperand, MachineReg, MachineVRegId, PseudoOpcode, RvOpcode, analyze_machine_liveness,
-    target::ZERO,
+    MachineOperand, MachineReg, MachineVRegId, PseudoOpcode, RvOpcode, SlotIndex,
+    analyze_machine_liveness, target::ZERO,
 };
+
+// PERF: Natural-loop reconstruction is linear in the accepted region for each
+// copy-only backedge. The useful kernels are small; bounding the region avoids
+// turning coalescing into unbounded CFG work on generated functions.
+const MAX_BACKEDGE_COALESCE_BLOCKS: usize = 32;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MachineCopyCoalesceStats {
@@ -20,6 +28,7 @@ pub fn coalesce_machine_copies(function: &mut MachineFunction) -> MachineCopyCoa
     if copy_pairs.is_empty() {
         return MachineCopyCoalesceStats::default();
     }
+    let backedge_loops = collect_split_backedge_loops(function, &copy_pairs);
 
     let mut classes = vec![None; function.vregs.len()];
     let mut segments = vec![Vec::new(); function.vregs.len()];
@@ -39,7 +48,20 @@ pub fn coalesce_machine_copies(function: &mut MachineFunction) -> MachineCopyCoa
             && all_members_single_def(&union_find, &liveness, src_root);
         let exact_loop_carrier = dst_root == copy.dst.raw() as usize
             && src_root == copy.src.raw() as usize
-            && split_backedge_phi_copy_is_safe(function, &liveness, copy);
+            && backedge_loops.as_ref().is_some_and(|loop_facts| {
+                loop_facts
+                    .by_latch
+                    .get(&copy.block)
+                    .is_some_and(|loop_region| {
+                        split_backedge_phi_copy_is_safe(
+                            function,
+                            &liveness,
+                            copy,
+                            loop_region,
+                            &loop_facts.cfg,
+                        )
+                    })
+            });
         if dst_root == src_root
             || classes.get(dst_root).copied().flatten() != classes.get(src_root).copied().flatten()
             || (!ordinary_single_def_pair && !exact_loop_carrier)
@@ -70,39 +92,209 @@ pub fn coalesce_machine_copies(function: &mut MachineFunction) -> MachineCopyCoa
 #[derive(Debug, Clone, Copy)]
 struct CopyPair {
     block: MachineBlockId,
+    inst_index: usize,
     dst: MachineVRegId,
     src: MachineVRegId,
 }
 
-fn split_backedge_phi_copy_is_safe(
+#[derive(Debug, Clone)]
+struct SplitBackedgeLoop {
+    header: MachineBlockId,
+    preheader: MachineBlockId,
+    blocks: BTreeSet<MachineBlockId>,
+}
+
+#[derive(Debug, Clone)]
+struct SplitBackedgeLoopFacts {
+    cfg: MachineCfgFacts,
+    by_latch: BTreeMap<MachineBlockId, SplitBackedgeLoop>,
+}
+
+fn collect_split_backedge_loops(
     function: &MachineFunction,
-    liveness: &super::MachineLiveIntervals,
-    copy: CopyPair,
-) -> bool {
-    let Some(split_block) = function.blocks.get(copy.block) else {
-        return false;
+    copy_pairs: &[CopyPair],
+) -> Option<SplitBackedgeLoopFacts> {
+    let Some(cfg) = MachineCfgFacts::new(function) else {
+        return None;
     };
-    let Some((jump, prefix)) = split_block.insts.split_last() else {
-        return false;
-    };
-    let Some(loop_body) = zero_jump_target(jump) else {
-        return false;
-    };
+    let candidate_blocks = copy_pairs
+        .iter()
+        .map(|copy| copy.block)
+        .collect::<BTreeSet<_>>();
+    let by_latch = candidate_blocks
+        .into_iter()
+        .filter_map(|latch| {
+            split_backedge_loop(function, &cfg, latch).map(|loop_region| (latch, loop_region))
+        })
+        .collect();
+    Some(SplitBackedgeLoopFacts { cfg, by_latch })
+}
+
+fn split_backedge_loop(
+    function: &MachineFunction,
+    cfg: &MachineCfgFacts,
+    latch: MachineBlockId,
+) -> Option<SplitBackedgeLoop> {
+    let latch_block = function.blocks.get(latch)?;
+    let (jump, prefix) = latch_block.insts.split_last()?;
+    let header = zero_jump_target(jump)?;
     if prefix.is_empty()
         || !prefix.iter().all(|inst| {
             inst.opcode == MachineOpcode::Pseudo(PseudoOpcode::Copy)
                 && inst.implicit_uses.is_empty()
                 && inst.implicit_defs.is_empty()
         })
+        || cfg.successors(latch) != [header]
+        || !cfg.dominates(header, latch)
     {
-        return false;
+        return None;
     }
-    let Some(loop_body_block) = function.blocks.get(loop_body) else {
+
+    // Walk predecessors from the dedicated copy latch, but stop at the
+    // header. Header dominance then turns this reverse closure into a
+    // single-entry natural-loop region and rejects hidden side entries.
+    let mut blocks = BTreeSet::from([header, latch]);
+    let mut worklist = vec![latch];
+    while let Some(block) = worklist.pop() {
+        for predecessor in cfg.predecessors(block) {
+            if *predecessor == header || blocks.contains(predecessor) {
+                continue;
+            }
+            if blocks.len() == MAX_BACKEDGE_COALESCE_BLOCKS || !cfg.dominates(header, *predecessor)
+            {
+                return None;
+            }
+            blocks.insert(*predecessor);
+            worklist.push(*predecessor);
+        }
+    }
+    // A second recurrence would require nested loop-phi reasoning. Removing
+    // the one proven latch edge must therefore leave an acyclic region.
+    if blocks.len() > MAX_BACKEDGE_COALESCE_BLOCKS
+        || blocks.iter().any(|block| {
+            !cfg.dominates(header, *block)
+                || function
+                    .blocks
+                    .get(*block)
+                    .is_none_or(|data| data.insts.iter().any(MachineInst::is_call))
+        })
+        || !loop_is_acyclic_without_backedge(cfg, &blocks, latch, header)
+    {
+        return None;
+    }
+
+    let inside_predecessors = cfg
+        .predecessors(header)
+        .iter()
+        .filter(|predecessor| blocks.contains(predecessor))
+        .copied()
+        .collect::<Vec<_>>();
+    let outside_predecessors = cfg
+        .predecessors(header)
+        .iter()
+        .filter(|predecessor| !blocks.contains(predecessor))
+        .copied()
+        .collect::<Vec<_>>();
+    let ([inside_latch], [preheader]) = (
+        inside_predecessors.as_slice(),
+        outside_predecessors.as_slice(),
+    ) else {
+        return None;
+    };
+    // A unique dedicated preheader provides the sole seed definition; the
+    // copy latch is the sole in-loop predecessor of the header.
+    if *inside_latch != latch || cfg.successors(*preheader) != [header] {
+        return None;
+    }
+
+    Some(SplitBackedgeLoop {
+        header,
+        preheader: *preheader,
+        blocks,
+    })
+}
+
+fn loop_is_acyclic_without_backedge(
+    cfg: &MachineCfgFacts,
+    blocks: &BTreeSet<MachineBlockId>,
+    latch: MachineBlockId,
+    header: MachineBlockId,
+) -> bool {
+    let mut indegree = blocks
+        .iter()
+        .map(|block| (*block, 0usize))
+        .collect::<BTreeMap<_, _>>();
+    for block in blocks {
+        for successor in cfg.successors(*block) {
+            if *block == latch && *successor == header {
+                continue;
+            }
+            if let Some(count) = indegree.get_mut(successor) {
+                *count += 1;
+            }
+        }
+    }
+    let mut worklist = indegree
+        .iter()
+        .filter_map(|(block, count)| (*count == 0).then_some(*block))
+        .collect::<Vec<_>>();
+    let mut visited = 0usize;
+    while let Some(block) = worklist.pop() {
+        visited += 1;
+        for successor in cfg.successors(block) {
+            if block == latch && *successor == header {
+                continue;
+            }
+            let Some(count) = indegree.get_mut(successor) else {
+                continue;
+            };
+            *count -= 1;
+            if *count == 0 {
+                worklist.push(*successor);
+            }
+        }
+    }
+    visited == blocks.len()
+}
+
+fn split_backedge_phi_copy_is_safe(
+    function: &MachineFunction,
+    liveness: &super::MachineLiveIntervals,
+    copy: CopyPair,
+    loop_region: &SplitBackedgeLoop,
+    cfg: &MachineCfgFacts,
+) -> bool {
+    let (Some(dst_decl), Some(src_decl)) =
+        (function.vregs.get(copy.dst), function.vregs.get(copy.src))
+    else {
         return false;
     };
-    if !function
-        .block_successors(loop_body_block)
-        .contains(&copy.block)
+    // The union keeps one vreg declaration, and spill rewriting derives the
+    // stack-slot width from that declaration. Equal types prevent an i32 root
+    // from later truncating a coalesced 64-bit pointer if pressure causes a
+    // spill; register-class equality alone is not sufficient for Int vregs.
+    if dst_decl.ty != src_decl.ty {
+        return false;
+    }
+    let Some(split_block) = function.blocks.get(copy.block) else {
+        return false;
+    };
+    let Some((jump, prefix)) = split_block.insts.split_last() else {
+        return false;
+    };
+    let Some(header) = zero_jump_target(jump) else {
+        return false;
+    };
+    if header != loop_region.header
+        || copy.inst_index >= prefix.len()
+        || prefix.iter().enumerate().any(|(inst_index, inst)| {
+            inst_index != copy.inst_index
+                && inst
+                    .operands
+                    .iter()
+                    .filter_map(operand_vreg)
+                    .any(|vreg| vreg == copy.dst || vreg == copy.src)
+        })
     {
         return false;
     }
@@ -113,22 +305,84 @@ fn split_backedge_phi_copy_is_safe(
     let Some(src) = liveness.intervals.get(&copy.src.raw()) else {
         return false;
     };
-    if dst.defs.len() < 2
+    let candidate_def = SlotIndex::late(copy.block, copy.inst_index);
+    let dst_loop_defs = dst
+        .defs
+        .iter()
+        .filter(|slot| loop_region.blocks.contains(&slot.block))
+        .copied()
+        .collect::<Vec<_>>();
+    let dst_seed_defs = dst
+        .defs
+        .iter()
+        .filter(|slot| !loop_region.blocks.contains(&slot.block))
+        .copied()
+        .collect::<Vec<_>>();
+    let [seed_def] = dst_seed_defs.as_slice() else {
+        return false;
+    };
+    if dst_loop_defs != [candidate_def]
+        || seed_def.block != loop_region.preheader
         || src.defs.len() != 1
-        || src.defs[0].block != loop_body
-        || !dst.uses.iter().any(|use_slot| use_slot.block == loop_body)
-        || dst.defs.iter().any(|def_slot| def_slot.block == loop_body)
+        || !loop_region.blocks.contains(&src.defs[0].block)
+        || src.defs[0].block == copy.block
+        || liveness
+            .block_liveness
+            .get(&loop_region.header.raw())
+            .is_some_and(|facts| facts.live_in.contains(&copy.src.raw()))
+        || !dst
+            .uses
+            .iter()
+            .all(|use_slot| destination_use_is_local(loop_region, *seed_def, *use_slot))
+        || !src
+            .uses
+            .iter()
+            .all(|use_slot| loop_region.blocks.contains(&use_slot.block))
+        || !dst
+            .uses
+            .iter()
+            .any(|use_slot| loop_region.blocks.contains(&use_slot.block))
+        || !source_definition_dominates_uses(cfg, src)
     {
         return false;
     }
 
-    // PERF: This is the non-SSA equivalent of coalescing one loop phi input.
-    // The source is the body's single next-value definition, the destination
-    // is used but not redefined in that body, and the surrounding interval
-    // test proves they never need distinct registers. Removing the edge copy
-    // avoids one hot move per unrolled pair without admitting arbitrary
-    // multi-definition coalescing.
+    // PERF: This is the non-SSA equivalent of coalescing one natural-loop phi
+    // input. The unique next-value definition dominates the copy-only latch,
+    // the carrier has one preheader seed and no other loop definition, and the
+    // surrounding interval gate proves the two values never need distinct
+    // registers. This removes one move per hot backedge while rejecting
+    // side-entry, nested-loop, multi-definition, and live-out shapes.
     true
+}
+
+fn destination_use_is_local(
+    loop_region: &SplitBackedgeLoop,
+    seed_def: SlotIndex,
+    use_slot: SlotIndex,
+) -> bool {
+    // Computing an end pointer from the seeded carrier in the preheader is
+    // still before every next-value definition and remains observable after
+    // coalescing. Uses on loop exits would observe a different iteration and
+    // are deliberately rejected.
+    loop_region.blocks.contains(&use_slot.block)
+        || (use_slot.block == loop_region.preheader && seed_def < use_slot)
+}
+
+fn source_definition_dominates_uses(
+    cfg: &MachineCfgFacts,
+    source: &super::MachineLiveInterval,
+) -> bool {
+    let [definition] = source.defs.as_slice() else {
+        return false;
+    };
+    source.uses.iter().all(|use_slot| {
+        if definition.block == use_slot.block {
+            definition.inst < use_slot.inst
+        } else {
+            cfg.dominates(definition.block, use_slot.block)
+        }
+    })
 }
 
 fn all_members_single_def(
@@ -152,14 +406,14 @@ fn all_members_single_def(
 fn collect_copy_pairs(function: &MachineFunction) -> Vec<CopyPair> {
     let mut pairs = Vec::new();
     for (block_id, block) in function.blocks.iter() {
-        for inst in &block.insts {
+        for (inst_index, inst) in block.insts.iter().enumerate() {
             match inst.opcode {
                 MachineOpcode::Pseudo(PseudoOpcode::Copy) => {
                     if inst.implicit_uses.is_empty()
                         && inst.implicit_defs.is_empty()
                         && let [dst, src] = inst.operands.as_slice()
                     {
-                        collect_copy_pair(block_id, dst, src, &mut pairs);
+                        collect_copy_pair(block_id, inst_index, dst, src, &mut pairs);
                     }
                 }
                 MachineOpcode::Rv(_) | MachineOpcode::Pseudo(_) => {}
@@ -171,6 +425,7 @@ fn collect_copy_pairs(function: &MachineFunction) -> Vec<CopyPair> {
 
 fn collect_copy_pair(
     block: MachineBlockId,
+    inst_index: usize,
     dst: &MachineOperand,
     src: &MachineOperand,
     pairs: &mut Vec<CopyPair>,
@@ -179,7 +434,12 @@ fn collect_copy_pair(
         return;
     };
     if dst != src {
-        pairs.push(CopyPair { block, dst, src });
+        pairs.push(CopyPair {
+            block,
+            inst_index,
+            dst,
+            src,
+        });
     }
 }
 
