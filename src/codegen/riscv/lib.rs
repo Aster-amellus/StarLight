@@ -57,8 +57,13 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
         }
         if std::env::var_os("STARLIGHT_MACHINE_COMBINE_STATS").is_some() {
             eprintln!(
-                "machine-loop-branch\t{}\tloops_rotated={}",
-                function_name, loop_branch_stats.loops_rotated,
+                "machine-loop-branch\t{}\tloops_rotated={}\tinvariant_headers_rotated={}\tmulti_block_loops_rotated={}\treject_cfg={}\treject_pressure={}",
+                function_name,
+                loop_branch_stats.loops_rotated,
+                loop_branch_stats.invariant_headers_rotated,
+                loop_branch_stats.multi_block_loops_rotated,
+                loop_branch_stats.rejected_cfg,
+                loop_branch_stats.rejected_pressure,
             );
         }
         if options.optimize {

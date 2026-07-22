@@ -1,8 +1,13 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use super::liveness::{analyze_machine_liveness, collect_inst_accesses};
+use super::regalloc::estimate_machine_block_frequency;
+use super::target::INT_ALLOCATABLE_GREEDY;
 
 use super::{
     MachineBlockId, MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg,
-    PhysReg, PseudoOpcode, RegClass, RvOpcode, opcode::OperandProfile, target::ZERO,
+    MachineRegAccess, MachineVRegId, PhysReg, PseudoOpcode, RegClass, RvOpcode,
+    opcode::OperandProfile, target::ZERO,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -15,51 +20,179 @@ pub struct MachineCombineStats {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MachineLoopBranchStats {
     pub loops_rotated: usize,
+    pub invariant_headers_rotated: usize,
+    pub multi_block_loops_rotated: usize,
+    pub rejected_cfg: usize,
+    pub rejected_pressure: usize,
 }
 
-/// Turns a strict two-block top-tested loop into a guarded bottom-tested loop.
+// PERF: Extended rotation can keep up to two header constants live through a
+// loop. Leave two of GreedyRA's integer registers outside the local peak; the
+// final spill/reload audit remains the benchmark acceptance gate.
+const LOOP_ROTATION_INT_PRESSURE_RESERVE: usize = 2;
+// PERF: Every invariant-header candidate extends a constant through its loop.
+// Rank by static trip bound times loop-depth weight and admit only the hottest
+// candidate per function; this bounds cumulative whole-function interference
+// while still selecting nested high-trip kernels such as RNG and matrix loops.
+const MAX_EXTENDED_LOOP_ROTATIONS_PER_FUNCTION: usize = 1;
+
+/// Turns a strict top-tested loop into a guarded bottom-tested loop.
 ///
 /// The header is deliberately retained as the zero-trip guard. Only the steady
-/// state backedge moves to the body, so entries that execute zero iterations
-/// keep their original behavior. The narrow CFG shape is also what makes it
-/// safe to reuse the header branch operands after loop-carried copies in the
-/// body without reconstructing higher-level phi information.
+/// state backedge moves to the body entry, so entries that execute zero
+/// iterations keep their original behavior. Besides the original two-block
+/// shape, the matcher accepts a single-entry natural loop with one latch and
+/// pure integer constants immediately before the header branch. Reusing those
+/// constants is legal only when the loop never redefines their vregs.
 pub fn rotate_machine_loop_branches(function: &mut MachineFunction) -> MachineLoopBranchStats {
-    let predecessors = machine_block_predecessors(function);
-    let candidates = function
+    let mut stats = MachineLoopBranchStats::default();
+    // Sparse switch lowering can interleave an immediate materialization with
+    // conditional branches. `block_successors` intentionally stops at the
+    // first non-terminator while walking backward, so it may omit an earlier
+    // edge. Rotation legality and liveness must agree on the complete CFG;
+    // reject the whole function when they do not instead of overlooking a
+    // bypass entry or a second backedge.
+    if function.blocks.iter().any(|(_, block)| {
+        !same_successors(
+            explicit_block_successors(block),
+            function.block_successors(block),
+        )
+    }) {
+        stats.rejected_cfg = 1;
+        return stats;
+    }
+
+    let headers = function
         .blocks
         .iter()
-        .filter_map(|(header, _)| loop_rotation_candidate(function, &predecessors, header))
+        .map(|(header, _)| header)
         .collect::<Vec<_>>();
-    let mut stats = MachineLoopBranchStats::default();
 
-    for candidate in candidates {
-        let Some(body) = function.blocks.get_mut(candidate.body) else {
+    // Preserve all previously accepted exact two-block rotations first. They
+    // add no loop-carried constants and therefore need no new profitability
+    // cap or pressure transaction.
+    for header in headers.iter().copied() {
+        // An earlier inner-loop rewrite can change the predecessor relation of
+        // an enclosing candidate. Recompute it instead of consuming a stale
+        // whole-function CFG snapshot.
+        let predecessors = machine_block_predecessors(function);
+        let Some(candidate) = loop_rotation_candidate(function, &predecessors, header) else {
             continue;
         };
-        if body.insts.last() != Some(&candidate.old_backedge) {
+        if candidate.is_extended() {
             continue;
         }
+        apply_rotation_candidate(function, candidate, &mut stats);
+    }
 
-        // PERF: The old steady state executed the header branch and a body
-        // `jal` every iteration. Testing the copied induction at the bottom
-        // leaves one conditional backedge on the BOOM hot path. The extra exit
-        // jump is cold and becomes fallthrough during final block layout.
-        body.insts.pop();
-        body.insts.push(candidate.bottom_branch);
-        body.insts.push(candidate.exit_jump);
-        stats.loops_rotated += 1;
+    let frequency = estimate_machine_block_frequency(function);
+    let mut extended_candidates = headers
+        .into_iter()
+        .filter_map(|header| {
+            let predecessors = machine_block_predecessors(function);
+            let candidate = loop_rotation_candidate(function, &predecessors, header)?;
+            candidate.is_extended().then_some(candidate)
+        })
+        .collect::<Vec<_>>();
+    extended_candidates.sort_by(|lhs, rhs| {
+        let lhs_score = lhs.profitability_score(frequency.block_weight(lhs.header));
+        let rhs_score = rhs.profitability_score(frequency.block_weight(rhs.header));
+        rhs_score
+            .cmp(&lhs_score)
+            .then_with(|| rhs.loop_blocks.len().cmp(&lhs.loop_blocks.len()))
+            .then_with(|| lhs.header.raw().cmp(&rhs.header.raw()))
+    });
+    for candidate in extended_candidates
+        .into_iter()
+        .take(MAX_EXTENDED_LOOP_ROTATIONS_PER_FUNCTION)
+    {
+        apply_rotation_candidate(function, candidate, &mut stats);
     }
 
     stats
 }
 
+fn apply_rotation_candidate(
+    function: &mut MachineFunction,
+    candidate: MachineLoopRotationCandidate,
+    stats: &mut MachineLoopBranchStats,
+) {
+    let extended = candidate.is_extended();
+    let baseline_pressure =
+        extended.then(|| peak_rotation_pressure(function, &candidate.loop_blocks));
+    let Some(latch) = function.blocks.get_mut(candidate.latch) else {
+        return;
+    };
+    if latch.insts.last() != Some(&candidate.old_backedge) {
+        return;
+    }
+
+    // PERF: The old steady state executed the header branch and a body `jal`
+    // every iteration. Testing the copied induction at the unique latch leaves
+    // one conditional backedge on the BOOM hot path. A pure header `li` is then
+    // executed only by the zero-trip guard. The extra exit jump is cold and
+    // becomes fallthrough during final block layout.
+    latch.insts.pop();
+    latch.insts.push(candidate.bottom_branch.clone());
+    latch.insts.push(candidate.exit_jump.clone());
+
+    if let Some(baseline_pressure) = baseline_pressure {
+        let candidate_pressure = peak_rotation_pressure(function, &candidate.loop_blocks);
+        let pressure_limit = INT_ALLOCATABLE_GREEDY
+            .len()
+            .saturating_sub(LOOP_ROTATION_INT_PRESSURE_RESERVE);
+        let raises_unreserved_integer_pressure = candidate_pressure.int > baseline_pressure.int
+            && candidate_pressure.int > pressure_limit;
+        if raises_unreserved_integer_pressure || candidate_pressure.float > baseline_pressure.float
+        {
+            let Some(latch) = function.blocks.get_mut(candidate.latch) else {
+                return;
+            };
+            latch.insts.pop();
+            latch.insts.pop();
+            latch.insts.push(candidate.old_backedge);
+            stats.rejected_pressure += 1;
+            return;
+        }
+    }
+
+    stats.loops_rotated += 1;
+    stats.invariant_headers_rotated += usize::from(candidate.header_constants != 0);
+    stats.multi_block_loops_rotated += usize::from(candidate.loop_blocks.len() != 1);
+}
+
 #[derive(Debug)]
 struct MachineLoopRotationCandidate {
-    body: MachineBlockId,
+    header: MachineBlockId,
+    latch: MachineBlockId,
+    loop_blocks: Vec<MachineBlockId>,
+    header_constants: usize,
+    estimated_trip_count: u64,
     old_backedge: MachineInst,
     bottom_branch: MachineInst,
     exit_jump: MachineInst,
+}
+
+impl MachineLoopRotationCandidate {
+    fn is_extended(&self) -> bool {
+        self.header_constants != 0 || self.loop_blocks.len() != 1
+    }
+
+    fn profitability_score(&self, block_weight: u32) -> u64 {
+        self.estimated_trip_count
+            .max(1)
+            .saturating_mul(u64::from(block_weight))
+    }
+}
+
+#[derive(Debug)]
+struct ParsedLoopHeader {
+    constants: Vec<(MachineVRegId, i64)>,
+    condition_opcode: RvOpcode,
+    lhs: MachineOperand,
+    rhs: MachineOperand,
+    condition_target: MachineBlockId,
+    jump_target: MachineBlockId,
 }
 
 fn loop_rotation_candidate(
@@ -68,64 +201,383 @@ fn loop_rotation_candidate(
     header: MachineBlockId,
 ) -> Option<MachineLoopRotationCandidate> {
     let header_block = function.blocks.get(header)?;
-    let [condition, header_jump] = header_block.insts.as_slice() else {
-        return None;
-    };
-    let (condition_opcode, lhs, rhs, condition_target) = parse_integer_branch(condition)?;
-    let jump_target = parse_zero_jump(header_jump)?;
-    if condition_target == jump_target {
+    let parsed = parse_loop_header(header_block)?;
+    if parsed.condition_target == parsed.jump_target {
         return None;
     }
 
     let mut body_choice = None;
     for (body, exit, condition_enters_body) in [
-        (jump_target, condition_target, false),
-        (condition_target, jump_target, true),
+        (parsed.jump_target, parsed.condition_target, false),
+        (parsed.condition_target, parsed.jump_target, true),
     ] {
-        let Some(body_block) = function.blocks.get(body) else {
+        let Some((latch, loop_blocks)) = match_loop_region(function, predecessors, header, body)
+        else {
             continue;
         };
-        let Some(old_backedge) = body_block.insts.last() else {
+        if loop_blocks.contains(&exit) {
             continue;
-        };
-        if parse_zero_jump(old_backedge) != Some(header)
-            || block_predecessors(predecessors, body) != [header]
+        }
+        let old_backedge = function.blocks.get(latch)?.insts.last()?.clone();
+
+        // A header constant was re-materialized on every old backedge. Skipping
+        // the header is equivalent only when no loop instruction overwrites
+        // that vreg. Calls are rejected for extended candidates because a
+        // constant spanning a call would consume a callee-saved register or a
+        // spill slot even when the loop's local pressure stays low.
+        let extended = !parsed.constants.is_empty() || loop_blocks.len() != 1;
+        if parsed.constants.iter().any(|(constant, _)| {
+            loop_blocks.iter().any(|block| {
+                function.blocks.get(*block).is_some_and(|data| {
+                    data.insts.iter().any(|inst| {
+                        collect_inst_accesses(inst).contains(&MachineRegAccess::Def(*constant))
+                    })
+                })
+            })
+        }) || (extended
+            && loop_blocks.iter().any(|block| {
+                function
+                    .blocks
+                    .get(*block)
+                    .is_some_and(|data| data.insts.iter().any(MachineInst::is_call))
+            }))
         {
             continue;
         }
         if body_choice.is_some() {
             return None;
         }
-        body_choice = Some((body, exit, condition_enters_body, old_backedge.clone()));
+        body_choice = Some((
+            body,
+            exit,
+            condition_enters_body,
+            latch,
+            loop_blocks,
+            old_backedge,
+        ));
     }
-    let (body, exit, condition_enters_body, old_backedge) = body_choice?;
+    let (body, exit, condition_enters_body, latch, loop_blocks, old_backedge) = body_choice?;
+
+    let bottom_opcode = if condition_enters_body {
+        parsed.condition_opcode
+    } else {
+        invert_integer_branch(parsed.condition_opcode)?
+    };
+    let estimated_trip_count = parsed
+        .constants
+        .iter()
+        .filter_map(|(_, value)| u64::try_from(*value).ok())
+        .max()
+        .unwrap_or(1);
+    Some(MachineLoopRotationCandidate {
+        header,
+        latch,
+        loop_blocks,
+        header_constants: parsed.constants.len(),
+        estimated_trip_count,
+        old_backedge,
+        bottom_branch: MachineInst::new(
+            MachineOpcode::Rv(bottom_opcode),
+            vec![parsed.lhs, parsed.rhs, MachineOperand::block(body)],
+        ),
+        exit_jump: zero_jump(exit),
+    })
+}
+
+fn parse_loop_header(block: &super::MachineBlock) -> Option<ParsedLoopHeader> {
+    let condition_index = block.insts.len().checked_sub(2)?;
+    let condition = block.insts.get(condition_index)?;
+    let header_jump = block.insts.get(condition_index + 1)?;
+    let (condition_opcode, lhs, rhs, condition_target) = parse_integer_branch(condition)?;
+    let jump_target = parse_zero_jump(header_jump)?;
+
+    let condition_vregs = [&lhs, &rhs]
+        .into_iter()
+        .filter_map(operand_vreg)
+        .collect::<HashSet<_>>();
+    let mut constants = Vec::new();
+    for inst in &block.insts[..condition_index] {
+        let (destination, value) = header_integer_constant(inst)?;
+        if !condition_vregs.contains(&destination)
+            || constants
+                .iter()
+                .any(|(existing, _)| *existing == destination)
+        {
+            return None;
+        }
+        constants.push((destination, value));
+    }
+
+    Some(ParsedLoopHeader {
+        constants,
+        condition_opcode,
+        lhs,
+        rhs,
+        condition_target,
+        jump_target,
+    })
+}
+
+fn header_integer_constant(inst: &MachineInst) -> Option<(MachineVRegId, i64)> {
+    if inst.opcode != MachineOpcode::Pseudo(PseudoOpcode::LoadImm)
+        || !inst.implicit_uses.is_empty()
+        || !inst.implicit_defs.is_empty()
+    {
+        return None;
+    }
+    let [
+        MachineOperand::Reg(MachineReg::Virt(destination)),
+        MachineOperand::Imm(value),
+    ] = inst.operands.as_slice()
+    else {
+        return None;
+    };
+    Some((*destination, *value))
+}
+
+fn operand_vreg(operand: &MachineOperand) -> Option<MachineVRegId> {
+    let MachineOperand::Reg(MachineReg::Virt(vreg)) = operand else {
+        return None;
+    };
+    Some(*vreg)
+}
+
+fn match_loop_region(
+    function: &MachineFunction,
+    predecessors: &[Vec<MachineBlockId>],
+    header: MachineBlockId,
+    body: MachineBlockId,
+) -> Option<(MachineBlockId, Vec<MachineBlockId>)> {
+    if block_predecessors(predecessors, body) != [header] {
+        return None;
+    }
+
+    let mut choice = None;
+    for latch in block_predecessors(predecessors, header).iter().copied() {
+        let Some(latch_block) = function.blocks.get(latch) else {
+            continue;
+        };
+        if latch_block.insts.last().and_then(parse_zero_jump) != Some(header) {
+            continue;
+        }
+        let Some(loop_blocks) = natural_loop_region(function, predecessors, header, body, latch)
+        else {
+            continue;
+        };
+        if choice.is_some() {
+            return None;
+        }
+        choice = Some((latch, loop_blocks));
+    }
+    choice
+}
+
+fn natural_loop_region(
+    function: &MachineFunction,
+    predecessors: &[Vec<MachineBlockId>],
+    header: MachineBlockId,
+    body: MachineBlockId,
+    latch: MachineBlockId,
+) -> Option<Vec<MachineBlockId>> {
+    let mut region = HashSet::from([latch]);
+    let mut worklist = vec![latch];
+    while let Some(block) = worklist.pop() {
+        for predecessor in block_predecessors(predecessors, block).iter().copied() {
+            if predecessor != header && region.insert(predecessor) {
+                worklist.push(predecessor);
+            }
+        }
+    }
+    if !region.contains(&body) || region.contains(&header) || region.contains(&function.entry) {
+        return None;
+    }
+
+    // The reverse closure above includes any bypass predecessor. Requiring all
+    // accepted blocks to be reachable from the sole body entry proves that the
+    // loop has no second entry hidden behind an internal diamond.
+    let mut reachable = HashSet::from([body]);
+    let mut worklist = vec![body];
+    while let Some(block) = worklist.pop() {
+        let data = function.blocks.get(block)?;
+        for successor in function.block_successors(data) {
+            if region.contains(&successor) && reachable.insert(successor) {
+                worklist.push(successor);
+            }
+        }
+    }
+    if reachable != region {
+        return None;
+    }
+
+    // PERF: Rotating an outer loop keeps its bound live across every nested
+    // loop and can turn a caller-saved temporary into a callee-saved register.
+    // The region with the header edge removed must therefore be acyclic. A
+    // conditional diamond remains eligible, while any nested recurrence makes
+    // this an outer loop and is left unchanged.
+    if !loop_region_is_acyclic(function, &region) {
+        return None;
+    }
+
+    for block in &region {
+        let block_predecessors = block_predecessors(predecessors, *block);
+        if (*block == body && block_predecessors != [header])
+            || (*block != body
+                && block_predecessors
+                    .iter()
+                    .any(|predecessor| !region.contains(predecessor)))
+        {
+            return None;
+        }
+    }
 
     let header_predecessors = block_predecessors(predecessors, header);
-    let outside_predecessors = header_predecessors
+    let inside_predecessors = header_predecessors
         .iter()
-        .filter(|predecessor| **predecessor != body)
-        .count();
-    if !header_predecessors.contains(&body)
+        .filter(|predecessor| region.contains(predecessor))
+        .copied()
+        .collect::<Vec<_>>();
+    let outside_predecessors = header_predecessors.len() - inside_predecessors.len();
+    if inside_predecessors != [latch]
         || (header == function.entry && outside_predecessors != 0)
         || (header != function.entry && outside_predecessors != 1)
     {
         return None;
     }
 
-    let bottom_opcode = if condition_enters_body {
-        condition_opcode
-    } else {
-        invert_integer_branch(condition_opcode)?
-    };
-    Some(MachineLoopRotationCandidate {
-        body,
-        old_backedge,
-        bottom_branch: MachineInst::new(
-            MachineOpcode::Rv(bottom_opcode),
-            vec![lhs, rhs, MachineOperand::block(body)],
-        ),
-        exit_jump: zero_jump(exit),
-    })
+    let mut blocks = region.into_iter().collect::<Vec<_>>();
+    blocks.sort_by_key(|block| block.raw());
+    Some(blocks)
+}
+
+fn loop_region_is_acyclic(function: &MachineFunction, region: &HashSet<MachineBlockId>) -> bool {
+    let mut indegree = region
+        .iter()
+        .map(|block| (*block, 0usize))
+        .collect::<BTreeMap<_, _>>();
+    for block in region {
+        let Some(data) = function.blocks.get(*block) else {
+            return false;
+        };
+        for successor in function.block_successors(data) {
+            if let Some(count) = indegree.get_mut(&successor) {
+                *count += 1;
+            }
+        }
+    }
+    let mut worklist = indegree
+        .iter()
+        .filter_map(|(block, count)| (*count == 0).then_some(*block))
+        .collect::<Vec<_>>();
+    let mut visited = 0usize;
+    while let Some(block) = worklist.pop() {
+        visited += 1;
+        let Some(data) = function.blocks.get(block) else {
+            return false;
+        };
+        for successor in function.block_successors(data) {
+            let Some(count) = indegree.get_mut(&successor) else {
+                continue;
+            };
+            *count -= 1;
+            if *count == 0 {
+                worklist.push(successor);
+            }
+        }
+    }
+    visited == region.len()
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct RotationPressure {
+    int: usize,
+    float: usize,
+}
+
+fn peak_rotation_pressure(
+    function: &MachineFunction,
+    selected_blocks: &[MachineBlockId],
+) -> RotationPressure {
+    let liveness = analyze_machine_liveness(function);
+    let classes = function
+        .vregs
+        .iter()
+        .map(|(vreg, declaration)| (vreg.raw(), declaration.class))
+        .collect::<BTreeMap<_, _>>();
+    let mut peak = RotationPressure::default();
+    for (block, data) in function.blocks.iter() {
+        if !selected_blocks.contains(&block) {
+            continue;
+        }
+        let mut live = liveness
+            .block_liveness
+            .get(&block.raw())
+            .map(|facts| facts.live_out.clone())
+            .unwrap_or_default();
+        raise_rotation_pressure(&mut peak, &live, &classes);
+        for inst in data.insts.iter().rev() {
+            let accesses = collect_inst_accesses(inst);
+            for access in &accesses {
+                if let MachineRegAccess::Def(vreg) = access {
+                    live.remove(&vreg.raw());
+                }
+            }
+            for access in &accesses {
+                if let MachineRegAccess::Use(vreg) = access {
+                    live.insert(vreg.raw());
+                }
+            }
+            raise_rotation_pressure(&mut peak, &live, &classes);
+        }
+    }
+    peak
+}
+
+fn raise_rotation_pressure(
+    peak: &mut RotationPressure,
+    live: &BTreeSet<u32>,
+    classes: &BTreeMap<u32, RegClass>,
+) {
+    let mut current = RotationPressure::default();
+    for vreg in live {
+        match classes.get(vreg) {
+            Some(RegClass::Int) => current.int += 1,
+            Some(RegClass::Float) => current.float += 1,
+            None => {}
+        }
+    }
+    peak.int = peak.int.max(current.int);
+    peak.float = peak.float.max(current.float);
+}
+
+/// Collect every explicit branch target, including sparse-switch edges that
+/// are separated by non-terminator immediate materializations.
+fn explicit_block_successors(block: &super::MachineBlock) -> Vec<MachineBlockId> {
+    let mut successors = Vec::new();
+    for inst in &block.insts {
+        let has_block_targets = match inst.opcode {
+            MachineOpcode::Rv(opcode) => opcode.is_branch(),
+            MachineOpcode::Pseudo(PseudoOpcode::JumpTable) => true,
+            MachineOpcode::Pseudo(_) => false,
+        };
+        if !has_block_targets {
+            continue;
+        }
+        for operand in &inst.operands {
+            let MachineOperand::Block(target) = operand else {
+                continue;
+            };
+            if !successors.contains(target) {
+                successors.push(*target);
+            }
+        }
+    }
+    successors
+}
+
+fn same_successors(mut lhs: Vec<MachineBlockId>, mut rhs: Vec<MachineBlockId>) -> bool {
+    lhs.sort_unstable();
+    rhs.sort_unstable();
+    lhs == rhs
 }
 
 fn machine_block_predecessors(function: &MachineFunction) -> Vec<Vec<MachineBlockId>> {

@@ -1076,6 +1076,16 @@ fn machine_copy(
     )
 }
 
+fn load_imm(destination: MachineVRegId, value: i64) -> MachineInst {
+    MachineInst::new(
+        MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+        vec![
+            MachineOperand::reg(MachineReg::virt(destination)),
+            MachineOperand::imm(value),
+        ],
+    )
+}
+
 #[test]
 fn machine_loop_rotation_keeps_guard_and_builds_bottom_backedge() {
     let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
@@ -1174,6 +1184,324 @@ fn machine_loop_rotation_rejects_body_entry_that_bypasses_guard() {
     assert_eq!(
         function.blocks.get(body).unwrap().insts,
         vec![jump_to(header)]
+    );
+}
+
+#[test]
+fn machine_loop_rotation_rejects_sparse_switch_edge_missing_from_cfg() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let header = function.append_block(Some("header".to_string()));
+    let body = function.append_block(Some("body".to_string()));
+    let exit = function.append_block(Some("exit".to_string()));
+    let induction = function.add_vreg(RegClass::Int, None, Some("i".to_string()));
+    let bound = function.add_vreg(RegClass::Int, None, Some("bound".to_string()));
+    let selector = function.add_vreg(RegClass::Int, None, Some("selector".to_string()));
+    let next_selector = function.add_vreg(RegClass::Int, None, Some("next.selector".to_string()));
+
+    // This is the sparse-switch shape that the compact successor API cannot
+    // represent: the early branch enters the body without executing the guard,
+    // while a materialization separates it from the final jump bundle.
+    function.append_inst(
+        function.entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Bne),
+            vec![
+                MachineOperand::reg(MachineReg::virt(selector)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(body),
+            ],
+        ),
+    );
+    function.append_inst(function.entry, load_imm(next_selector, 1));
+    function.append_inst(function.entry, jump_to(header));
+    function.append_inst(header, load_imm(bound, 64));
+    function.append_inst(
+        header,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Bge),
+            vec![
+                MachineOperand::reg(MachineReg::virt(induction)),
+                MachineOperand::reg(MachineReg::virt(bound)),
+                MachineOperand::block(exit),
+            ],
+        ),
+    );
+    function.append_inst(header, jump_to(body));
+    function.append_inst(body, jump_to(header));
+
+    let stats = rotate_machine_loop_branches(&mut function);
+    assert_eq!(stats.rejected_cfg, 1);
+    assert_eq!(stats.loops_rotated, 0);
+    assert_eq!(
+        function.blocks.get(body).unwrap().insts,
+        vec![jump_to(header)]
+    );
+}
+
+#[test]
+fn machine_loop_rotation_reuses_invariant_header_bound() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let header = function.append_block(Some("header".to_string()));
+    let body = function.append_block(Some("body".to_string()));
+    let exit = function.append_block(Some("exit".to_string()));
+    let induction = function.add_vreg(RegClass::Int, None, Some("i".to_string()));
+    let bound = function.add_vreg(RegClass::Int, None, Some("bound".to_string()));
+    let next = function.add_vreg(RegClass::Int, None, Some("next".to_string()));
+    function.append_inst(function.entry, jump_to(header));
+    function.append_inst(header, load_imm(bound, 300));
+    function.append_inst(
+        header,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Bge),
+            vec![
+                MachineOperand::reg(MachineReg::virt(induction)),
+                MachineOperand::reg(MachineReg::virt(bound)),
+                MachineOperand::block(exit),
+            ],
+        ),
+    );
+    function.append_inst(header, jump_to(body));
+    function.append_inst(
+        body,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addiw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(next)),
+                MachineOperand::reg(MachineReg::virt(induction)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+    function.append_inst(body, machine_copy(induction, next));
+    function.append_inst(body, jump_to(header));
+
+    let stats = rotate_machine_loop_branches(&mut function);
+    let body_insts = &function.blocks.get(body).unwrap().insts;
+    assert_eq!(stats.loops_rotated, 1);
+    assert_eq!(stats.invariant_headers_rotated, 1);
+    assert_eq!(stats.multi_block_loops_rotated, 0);
+    // The bound remains in the guarded header but is no longer re-materialized
+    // on the steady-state backedge.
+    assert_eq!(
+        function.blocks.get(header).unwrap().insts[0],
+        load_imm(bound, 300)
+    );
+    assert_eq!(
+        body_insts[body_insts.len() - 2],
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Blt),
+            vec![
+                MachineOperand::reg(MachineReg::virt(induction)),
+                MachineOperand::reg(MachineReg::virt(bound)),
+                MachineOperand::block(body),
+            ],
+        )
+    );
+    assert_eq!(body_insts[body_insts.len() - 1], jump_to(exit));
+}
+
+#[test]
+fn machine_loop_rotation_accepts_single_entry_diamond() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let header = function.append_block(Some("header".to_string()));
+    let body = function.append_block(Some("body".to_string()));
+    let then_block = function.append_block(Some("then".to_string()));
+    let else_block = function.append_block(Some("else".to_string()));
+    let latch = function.append_block(Some("latch".to_string()));
+    let exit = function.append_block(Some("exit".to_string()));
+    let induction = function.add_vreg(RegClass::Int, None, Some("i".to_string()));
+    let bound = function.add_vreg(RegClass::Int, None, Some("bound".to_string()));
+    let predicate = function.add_vreg(RegClass::Int, None, Some("predicate".to_string()));
+    let next = function.add_vreg(RegClass::Int, None, Some("next".to_string()));
+    function.append_inst(function.entry, jump_to(header));
+    function.append_inst(header, load_imm(bound, 64));
+    function.append_inst(
+        header,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Bge),
+            vec![
+                MachineOperand::reg(MachineReg::virt(induction)),
+                MachineOperand::reg(MachineReg::virt(bound)),
+                MachineOperand::block(exit),
+            ],
+        ),
+    );
+    function.append_inst(header, jump_to(body));
+    function.append_inst(
+        body,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Bne),
+            vec![
+                MachineOperand::reg(MachineReg::virt(predicate)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(then_block),
+            ],
+        ),
+    );
+    function.append_inst(body, jump_to(else_block));
+    function.append_inst(then_block, jump_to(latch));
+    function.append_inst(else_block, jump_to(latch));
+    function.append_inst(
+        latch,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addiw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(next)),
+                MachineOperand::reg(MachineReg::virt(induction)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+    function.append_inst(latch, machine_copy(induction, next));
+    function.append_inst(latch, jump_to(header));
+
+    let stats = rotate_machine_loop_branches(&mut function);
+    let latch_insts = &function.blocks.get(latch).unwrap().insts;
+    assert_eq!(stats.loops_rotated, 1);
+    assert_eq!(stats.invariant_headers_rotated, 1);
+    assert_eq!(stats.multi_block_loops_rotated, 1);
+    assert_eq!(
+        latch_insts[latch_insts.len() - 2].operands.last(),
+        Some(&MachineOperand::block(body))
+    );
+    assert_eq!(latch_insts[latch_insts.len() - 1], jump_to(exit));
+}
+
+#[test]
+fn machine_loop_rotation_rejects_invariant_bound_redefined_in_body() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let header = function.append_block(Some("header".to_string()));
+    let body = function.append_block(Some("body".to_string()));
+    let exit = function.append_block(Some("exit".to_string()));
+    let induction = function.add_vreg(RegClass::Int, None, Some("i".to_string()));
+    let bound = function.add_vreg(RegClass::Int, None, Some("bound".to_string()));
+    function.append_inst(function.entry, jump_to(header));
+    function.append_inst(header, load_imm(bound, 64));
+    function.append_inst(
+        header,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Bge),
+            vec![
+                MachineOperand::reg(MachineReg::virt(induction)),
+                MachineOperand::reg(MachineReg::virt(bound)),
+                MachineOperand::block(exit),
+            ],
+        ),
+    );
+    function.append_inst(header, jump_to(body));
+    function.append_inst(body, load_imm(bound, 32));
+    function.append_inst(body, jump_to(header));
+
+    assert_eq!(rotate_machine_loop_branches(&mut function).loops_rotated, 0);
+    assert_eq!(
+        function.blocks.get(body).unwrap().insts.last(),
+        Some(&jump_to(header))
+    );
+}
+
+#[test]
+fn machine_loop_rotation_rejects_multiple_backedges() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let header = function.append_block(Some("header".to_string()));
+    let body = function.append_block(Some("body".to_string()));
+    let left_latch = function.append_block(Some("left.latch".to_string()));
+    let right_latch = function.append_block(Some("right.latch".to_string()));
+    let exit = function.append_block(Some("exit".to_string()));
+    let induction = function.add_vreg(RegClass::Int, None, Some("i".to_string()));
+    let bound = function.add_vreg(RegClass::Int, None, Some("bound".to_string()));
+    let predicate = function.add_vreg(RegClass::Int, None, Some("predicate".to_string()));
+    function.append_inst(function.entry, jump_to(header));
+    function.append_inst(header, load_imm(bound, 64));
+    function.append_inst(
+        header,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Bge),
+            vec![
+                MachineOperand::reg(MachineReg::virt(induction)),
+                MachineOperand::reg(MachineReg::virt(bound)),
+                MachineOperand::block(exit),
+            ],
+        ),
+    );
+    function.append_inst(header, jump_to(body));
+    function.append_inst(
+        body,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Bne),
+            vec![
+                MachineOperand::reg(MachineReg::virt(predicate)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(left_latch),
+            ],
+        ),
+    );
+    function.append_inst(body, jump_to(right_latch));
+    function.append_inst(left_latch, jump_to(header));
+    function.append_inst(right_latch, jump_to(header));
+
+    assert_eq!(rotate_machine_loop_branches(&mut function).loops_rotated, 0);
+    assert_eq!(
+        function.blocks.get(left_latch).unwrap().insts,
+        vec![jump_to(header)]
+    );
+    assert_eq!(
+        function.blocks.get(right_latch).unwrap().insts,
+        vec![jump_to(header)]
+    );
+}
+
+#[test]
+fn machine_loop_rotation_ranks_and_caps_extended_candidates() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let small_header = function.append_block(Some("small.header".to_string()));
+    let small_body = function.append_block(Some("small.body".to_string()));
+    let large_header = function.append_block(Some("large.header".to_string()));
+    let large_body = function.append_block(Some("large.body".to_string()));
+    let exit = function.append_block(Some("exit".to_string()));
+    let small_i = function.add_vreg(RegClass::Int, None, Some("small.i".to_string()));
+    let small_bound = function.add_vreg(RegClass::Int, None, Some("small.bound".to_string()));
+    let large_i = function.add_vreg(RegClass::Int, None, Some("large.i".to_string()));
+    let large_bound = function.add_vreg(RegClass::Int, None, Some("large.bound".to_string()));
+    function.append_inst(function.entry, jump_to(small_header));
+    function.append_inst(small_header, load_imm(small_bound, 10));
+    function.append_inst(
+        small_header,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Bge),
+            vec![
+                MachineOperand::reg(MachineReg::virt(small_i)),
+                MachineOperand::reg(MachineReg::virt(small_bound)),
+                MachineOperand::block(large_header),
+            ],
+        ),
+    );
+    function.append_inst(small_header, jump_to(small_body));
+    function.append_inst(small_body, jump_to(small_header));
+    function.append_inst(large_header, load_imm(large_bound, 1000));
+    function.append_inst(
+        large_header,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Bge),
+            vec![
+                MachineOperand::reg(MachineReg::virt(large_i)),
+                MachineOperand::reg(MachineReg::virt(large_bound)),
+                MachineOperand::block(exit),
+            ],
+        ),
+    );
+    function.append_inst(large_header, jump_to(large_body));
+    function.append_inst(large_body, jump_to(large_header));
+
+    let stats = rotate_machine_loop_branches(&mut function);
+    assert_eq!(stats.loops_rotated, 1);
+    assert_eq!(stats.invariant_headers_rotated, 1);
+    assert_eq!(
+        function.blocks.get(small_body).unwrap().insts,
+        vec![jump_to(small_header)]
+    );
+    assert_eq!(
+        function.blocks.get(large_body).unwrap().insts.last(),
+        Some(&jump_to(exit))
     );
 }
 
