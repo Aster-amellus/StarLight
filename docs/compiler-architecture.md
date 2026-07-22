@@ -663,6 +663,16 @@ pressure 拒绝计数，最终 spill/reload/remat 仍是收益接受门。
 （时间 -9.00%，吞吐 +9.89%），两组 spread 分别为 0.384% 与 1.775%；输出通过
 expected oracle。该数字只作为 BOOM v3 前的定向迭代证据，不外推到其他 workload。
 
+在上述冻结联合 baseline 之上单独隔离 signed power-of-two lowering：
+`crypto-1` 的 `/131072` 不再物化跨环的 `131071`，`%256`、`%4`、
+`%64` 各删除一条商回乘指令。最热 RNG 环从 21 条/72B 降到
+20 条/70B，最终 ELF `.text` 从 3632B 降到 3620B；frame 仍为 688B，
+callee-save 集不变，GreedyRA 两边均为零 spill/reload/store/remat/split。首轮
+5-run 配对受 QEMU 噪声影响而方向不一；按预先限定的唯一次 1 warmup + 7 runs
+反序复测，SysY 中位数从 0.065085s 降到 0.063667s（时间 -2.18%，
+吞吐 +2.23%），spread 分别为 1.19% 与 1.02%，输出通过 expected oracle。
+这仍是本机 QEMU 迭代信号；BOOM v3 上的最终收益需独立重测。
+
 随后运行 strict Machine cursor/end-pointer control elimination。它只接受 branch
 rotation 形成的单块 self-loop：唯一外部 preheader 保留 `0 >= bound` 的 zero-trip
 guard；i32 控制 IV 必须由可追溯的常量零初始化、仅有 `addiw +1` recurrence，且全部
@@ -1332,8 +1342,12 @@ RISC-V backend: target-specific peephole and ABI lowering
   `jalr` exit 时 frame planner 保守回退入口建帧。分支距离上界同时计入下沉的
   prologue、大 offset memory 序列、多环 parallel copy 和 jump-table default edge；
 - backend lowering：数组 index 常见路径不再用 `sp` 临时保存 base，2 的幂
-  stride 使用 shift；power-of-two signed div/rem 的大 mask 使用合法
-  `li + and`，避免非法 `andi`；`x % 2` 使用
+  stride 使用 shift；正二次幂 signed div/rem 通过
+  `sign = x >> 31; bias = sign >>> (32-k)` 在一条 `srliw` 中生成向零
+  截断所需的 `0` 或 `2^k-1`，不再物化大 mask。对 mask 可用 `andi`
+  表示的余数，直接使用 `((x+bias) & (2^k-1)) - bias`，删除商
+  回乘的一条 `slliw`；超过 immediate 范围时保留原有商回乘路径。
+  负除数仍使用 `divw/remw`；`x % 2` 使用
   `(x & 1, sign, xor/sub)` 的 branchless signed remainder lowering，避免先
   materialize quotient 再 shift back；`x / 3` 使用 64 位乘法高半部和符号
   修正替代 `divw`，且中间乘积 vreg 按 64 位 scratch 处理，避免 spill 丢失
