@@ -753,18 +753,25 @@ load/store use 直接改成 `offset(anchor)`，其他地址 use 只改成 copy �
 它不移动内存操作，不跨 section，也不为 matmul 中相距数百 KiB 的大数组强建锚点。
 如果 cohort 的全部实际 use 都位于同一个可归约、single-latch、unique-preheader
 且无 call 的自然循环内，anchor 会放在该 preheader 的终结跳转之前；这把 live range
-限制在热循环区域，避免入口 anchor 跨过 call 后被 RA 压力门禁回滚。side entry、多个
-latch、不可比较的公共 loop、不完整 Machine CFG 和 loop 内 call 都不能取得区域放置；
-其中不完整 CFG 会在任何 rewrite 前 fail closed，其他形状仍可使用原有入口放置及
-post-RA 事务回滚。直接折叠删除 preheader 内的旧地址定义后，插入边界会重新计算，
-保证 anchor 不会落到终结跳转之后。
+限制在热循环区域，避免入口 anchor 跨过 call 后被 RA 压力门禁回滚。若完整 cohort
+没有这样的公共循环，pass 会在同一已选 cohort 内做一次按严格自然循环作用域的
+whole-symbol 精化：只有某个 symbol 的全部有效 anchor use 都落在该 call-free region
+内时才保留它，不能只改写一个 symbol 的部分 use；被排除的 symbol 保持独立 `lla`。
+精化后的集合重新计算精确静态收益，并继续要求至少两个成员和原有最低收益门槛。
+anchor base 只是布局坐标，不要求自己仍是保留成员；即使 base symbol 被排除，剩余
+成员到该 compiler-owned 局部 label 的合法性仍由 same-section 和每个 signed imm12
+位移独立证明。side entry、多个 latch、不可比较的公共 loop、不完整 Machine CFG 和
+loop 内 call 都不能取得区域放置；其中不完整 CFG 会在任何 rewrite 前 fail closed，
+其他无法形成合格 regional subset 的形状仍可使用原有入口放置及 post-RA 事务回滚。
+直接折叠删除 preheader 内的旧地址定义后，插入边界会重新计算，保证 anchor 不会落到
+终结跳转之后。
 变换保留已局部化的 Machine baseline，并对候选与 baseline 分别运行 GreedyRA；
 候选一旦增加 spill/reload/store、frame size，或为无 call 函数新增
 callee-saved register，就整体回滚。带 call 函数最多允许一个额外 callee-save，
 且静态地址指令节省必须严格覆盖 save/restore 对。为了不组合两个未联合建模的
 长活跃区变换，frame-guard split 被接受的函数只做压力中性的 `lla` 局部化。
 `STARLIGHT_MACHINE_GLOBAL_ANCHOR_STATS` 会输出局部化、直接折叠、rebasing、
-估算节省、RA 回滚和各类拒绝计数。取址 use 摘要只线性扫描
+估算节省、`loop_scope_members_pruned`、RA 回滚和各类拒绝计数。取址 use 摘要只线性扫描
 Machine operand 一次；地址定义和被引用 global 数还有显式复杂度上限，
 超限时保守拒绝锚点搜索而不影响 `lla` 局部化。
 
@@ -778,6 +785,17 @@ Machine operand 一次；地址定义和被引用 global 数还有显式复杂�
 与另两个同源样例一致。baseline/candidate 编译器 SHA-256 分别为
 `3b092b8c...`/`ab40db2d...`，汇编 SHA-256 分别为
 `8f4f0a75...`/`f5cfdedf...`。这些 QEMU 数字只作为迭代信号，BOOM v3 仍需独立验证。
+
+在 `303aa57` baseline 上联合验证 regional whole-symbol 精化和下述
+constant-definition seed 后，`huffman-01` 的 object `.text` 从 1032B 降到
+1006B，反汇编指令从 324 条降到 297 条，GreedyRA allocated vreg 从 210 降到
+201；两边仍均为零 spill/reload/store/remat/split。最终 `pos`/`buf` 的热循环访问
+共享一个 preheader anchor，而只在退出路径提交的 `bits` 保持独立 `lla`，没有为凑
+cohort 把 anchor live range 扩到循环外。固定 `-O1`、QEMU 8.2.2、RV64GC/lp64d、
+SysY 内部计时、1 次 warmup、5 个测量批次且每批 3 次执行的中位耗时中，
+`huffman-01/02/03` 分别下降约 13.78%、14.13% 和 13.85%；第三个 baseline 含一个
+明显离群点。这些结果只证明当前实现值得继续做 BOOM v3 验证，是本地迭代信号，
+不能外推为 BOOM v3 收益。
 
 spill rewrite 会先识别可 rematerialize 的 spilled value。当前接受单一定义的
 `pseudo.loadimm`，以及单 use 的 `pseudo.loadaddr` / `pseudo.frameaddr`：rewrite
@@ -1079,7 +1097,19 @@ RISC-V backend: target-specific peephole and ABI lowering
   MemorySSA unknown channel，只要带精确 key 且 `AliasFacts` 证明其 base 与目标
   global `NoAlias`，就不会阻止 promotion；MemorySSA 不完整、unknown-key clobber、
   may-alias 访问、非 dedicated exit 或无法证明 write-before-exit 时仍跳过。
-  单 key 上限避免扩大寄存器压力；
+  对 reset-style 循环，pass 还可以用循环内完整 direct scalar-global 定义作为 seed，
+  但 rvalue 必须是自包含常量。完整 MemorySSA 必须证明该定义前没有目标 read，定义
+  支配 latch 和所有目标访问；循环必须只有一个外部入口，productive path 的活动退出
+  仍按精确 edge slot 写回，而 zero-trip/clean edge 保持直接退出。由于 productive clone
+  经共享 bridge 初始化 local 后会回到原 header 并重放 guard，额外要求 guard 只含已有
+  有界纯表达式，且每个 guard-defined temp 在全函数唯一静态定义；guard 内 use 必须由该定义
+  支配，并在同块中严格晚于定义。这个 replay-stability 证明排除 `t = t + 1` 一类纯但
+  非幂等的 guard；非常量 seed、read-before-definition、非支配定义和不稳定 replay
+  全部保守拒绝。原定义改写为 local 初始化，只有 active exit 执行最终 global
+  writeback，因此不会把零次循环变成一次内存访问。为暴露 helper 内存区域，
+  `LoopBitwiseDigitReduction` 后固定按 `SimplifyCfg -> InlineSmall ->
+  LoopScalarGlobalPromotion` 排序：先删闭式折叠留下的死 CFG，再在既有增长门槛内内联，
+  最后执行仍受单 key 压力上限约束的 promotion；
 - `LoopFirstGuardPeel`：在 loop fixed point 与 global promotion 之后处理严格的
   首迭代相关 guard。它只接受 SCEV 证明为 `{S,+,1}`、至少执行两次且无有符号
   溢出的 `i < U` 循环，以及 `i > S`、共同 call block、标量 latch 构成的精确
