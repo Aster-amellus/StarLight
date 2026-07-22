@@ -684,35 +684,60 @@ callee-save 集合不变。冻结的 1 warmup + 5 runs QEMU SysY 内部计时中
 0.7055%，输出通过 expected oracle。该时间变化位于本机噪声内，因此这里只接受
 汇编级收益，不声明运行时提升；BOOM v3 收益仍需独立验证。
 
-随后运行 strict Machine cursor/end-pointer control elimination。它只接受 branch
+随后运行 strict Machine cursor/end-pointer control elimination。第一条路径接受 branch
 rotation 形成的单块 self-loop：唯一外部 preheader 保留 `0 >= bound` 的 zero-trip
 guard；i32 控制 IV 必须由可追溯的常量零初始化、仅有 `addiw +1` recurrence，且全部
-use 恰好是 guard、update 与 signed backedge compare。pass 优先选择至少两个同正
-power-of-two byte step 的同步 pointer cursor；若不存在这种 group，则允许一个独立
-证明的 singleton cursor。原 group 的全局最小 vreg witness 始终优先于任何 singleton，
-避免扩展改变既有汇编。每个候选 cursor 都必须在 entry guard 前有唯一 reaching
-definition，并由唯一 latch copy 更新；cursor 与 next 还必须是同类型 Pointer、Int
-register class，更新覆盖每条 backedge，循环内不得有 call 或提前分支。变换在 preheader 计算
-`end = cursor.start + bound * byte_step`，把 hot backedge 改为 updated cursor 与 end 的
-`bne`，不移动或增删任何内存访问。byte offset 保留 RV64 pointer spill 宽度，避免大于
-32 位的合法位移在 reload 时被截断。正 i32 trip count 与 I12 step 将总位移限制
-在 2^41 以下，因此 end 与原 RV64 repeated-add one-past 值一致且不会提前模 2^64
-相等。改写先以 Machine liveness 保留两个整数寄存器余量；候选和未改写 baseline
-经过相同 pre-RA schedule 后再分别运行 GreedyRA，任何新增 spill/reload/store/remat/
-split、frame growth 或 callee-save growth 都整函数回滚。`01_mm1/2/3` 的两个主要
-pointwise inner loop 因此从 9 条降为 8 条 steady-state 指令，最终 RA 仍为零 spill；
-严格配对的 5 次 QEMU 中位吞吐分别提高 12.68%、14.22% 和 13.87%，即使采用最佳
-baseline 对最差 candidate 的保守比较仍提高 6.37%、9.83% 和 11.44%；object 与链接后
-`.text` 均不增长。QEMU 只作为迭代信号，最终收益仍以 BOOM v3 为准。
-singleton 扩展让 `transpose0/1/2` 的 constant source cursor 取代 scalar IV；动态
-destination stride 仍原样保留，热循环从 6 条降为 5 条且没有残留 `mv`。最终 RA
-allocated 从 71 降至 70，spill/reload/frame/callee-save 不变；object/linked `.text`
-各增加 4B，交换得到每个 inner iteration 少一条 `addiw`。冻结的 1 warmup + 5 runs
-QEMU wall-time 中位吞吐分别提高 1.29%、2.26% 和 1.45%，几何平均 1.67%。同一扩展
-还让 `many_mat_cal-2` 的 6 个高 trip-count singleton 命中，定向 QEMU 吞吐提高
-5.17%；`conv2d-1` 与 `01_mm2` 的小幅负 signal 位于批次 spread 附近，而汇编分别
-净删约 67.9 万与 22.4 万条动态 IV 更新且后端门禁全部改善或持平，因此没有据此收紧
-合法的通用形状。所有 QEMU 数字都只是迭代信号，BOOM v3 仍是最终接受目标。
+use 恰好是 guard、update 与 signed backedge compare。第二条隔离路径接受 SSA destruction
+留下的 `body -> copy-only latch -> body`：body 只能有唯一 preheader 和该 latch 两个
+predecessor，latch 只能由 body 进入并直接跳回 body，三块均不得有 call；body 必须以
+`bge iv.next, constant_bound, exit; jump latch` 结束。该路径没有 zero-trip guard，因此
+bound 必须是唯一 `LoadImm` definition、只供 backedge 使用且位于 `3..=i32::MAX`；IV
+仍须从零开始、严格 `addiw +1`，且 `iv`/`iv.next` 在控制链外没有 use。
+
+两条路径都要求 cursor 和 next 是同类型 Pointer、Int register class；cursor 在 entry
+处有唯一 reaching definition，由唯一 latch copy 更新，next 只能供 latch 使用，cursor
+在 update 后不得再被 body 读取。split-latch 路径把退出条件改为
+`cursor.next == cursor.start + constant_bound * byte_step`，退出边绕过 latch，因此保留
+current cursor 原有的 live-out 值。pass 优先选择至少两个同正 power-of-two byte step
+的同步 pointer cursor；若不存在这种 group，则允许一个独立证明的 singleton cursor。
+原 group 的全局最小 vreg witness 始终优先于任何 singleton，避免扩展改变既有汇编。
+
+self-loop 路径在 preheader 计算 `end = cursor.start + bound * byte_step`，把 hot
+backedge 改为 updated cursor 与 end 的 `bne`；两条路径都不移动或增删任何内存访问。
+byte offset 保留 RV64 pointer spill 宽度，避免大于 32 位的合法位移在 reload 时被
+截断。正 i32 trip count 与 I12 step 将总位移限制在 2^41 以下，因此 end 与原 RV64
+repeated-add one-past 值一致且不会提前模 2^64 相等。改写先以 Machine liveness 保留
+两个整数寄存器余量；候选和未改写 baseline 经过相同 pre-RA schedule 后再分别运行
+GreedyRA，任何新增 spill/reload/store/remat/split、frame growth 或 callee-save growth
+都整函数回滚。
+
+`01_mm1/2/3` 的两个主要 pointwise inner loop 因此从 9 条降为 8 条 steady-state
+指令，最终 RA 仍为零 spill；严格配对的 5 次 QEMU 中位吞吐分别提高 12.68%、14.22%
+和 13.87%，即使采用最佳 baseline 对最差 candidate 的保守比较仍提高 6.37%、9.83%
+和 11.44%；object 与链接后 `.text` 均不增长。QEMU 只作为迭代信号，最终收益仍以
+BOOM v3 为准。singleton 扩展让 `transpose0/1/2` 的 constant source cursor 取代
+scalar IV；动态 destination stride 仍原样保留，热循环从 6 条降为 5 条且没有残留
+`mv`。最终 RA allocated 从 71 降至 70，spill/reload/frame/callee-save 不变；
+object/linked `.text` 各增加 4B，交换得到每个 inner iteration 少一条 `addiw`。冻结的
+1 warmup + 5 runs QEMU wall-time 中位吞吐分别提高 1.29%、2.26% 和 1.45%，几何平均
+1.67%。同一扩展还让 `many_mat_cal-2` 的 6 个高 trip-count singleton 命中，定向
+QEMU 吞吐提高 5.17%；`conv2d-1` 与 `01_mm2` 的小幅负 signal 位于批次 spread 附近，
+而汇编分别净删约 67.9 万与 22.4 万条动态 IV 更新且后端门禁全部改善或持平，因此没有
+据此收紧合法的通用形状。
+
+split-latch 路径进一步命中 `crypto-1` 的固定 32000-trip RNG/store loop。最终汇编把
+`addiw iv, iv, 1; addi cursor, cursor, 4; blt iv, 32000` 改为
+`addi cursor, cursor, 4; bne cursor, end`，steady loop 从 18 条/60B 降到
+17 条/58B；外层执行 100 次，因此净删除约 320 万条动态标量 IV 更新。GreedyRA 的
+allocated vreg 从 248 降到 247，两边均为零 spill/reload/store/remat/split；frame
+保持 688B、callee-save 集合不变。object/main `.text` 均保持 1136B，链接后 `.text`
+保持 3614B，没有用静态尺寸交换热路径收益。冻结编译器 SHA 为 baseline
+`312930ba...`、candidate `3b092b8c...`，汇编 SHA 为 `ed79497e...`、`c8bb7ab4...`。
+单样例 1 warmup + 5 runs、每次 3 次 SysY 内部计时的 QEMU 中位数从 0.063804667s
+降到 0.063548667s（约 -0.40%），但两组 spread 为 0.4665% 和 1.5825%；输出通过
+expected oracle。该变化小于候选 spread，因此只记录确定的汇编收益，QEMU 判为中性，
+BOOM v3 收益仍需独立验证。所有 QEMU 数字都只是迭代信号。
+
 `STARLIGHT_MACHINE_LOOP_STATS` 会输出 shape/初始化/cursor/address-safety/pressure
 拒绝原因与最终 rollback 状态。
 
