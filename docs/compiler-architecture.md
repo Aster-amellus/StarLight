@@ -673,6 +673,17 @@ callee-save 集不变，GreedyRA 两边均为零 spill/reload/store/remat/split�
 吞吐 +2.23%），spread 分别为 1.19% 与 1.02%，输出通过 expected oracle。
 这仍是本机 QEMU 迭代信号；BOOM v3 上的最终收益需独立重测。
 
+在同一冻结 baseline 上，MIR `LoopStrengthReduce` 还把 `crypto-1` 中唯一的
+`buffer[i] = dynamic_value` stream 改成 running pointer。原热循环每轮通过
+`addi base, 8; slli i, 2; add` 重建地址，改写后只保留一次 `addi pointer, 4`；
+steady loop 从 20 条/70B 降到 18 条/60B。该循环执行 `100 * 32000 = 320 万`
+次，因此静态改写对应约 640 万条动态地址 ALU 指令删除。object `.text` 从
+1142B 降到 1136B，链接后 `.text` 从 3620B 降到 3614B；frame 保持 688B，
+callee-save 集合不变。冻结的 1 warmup + 5 runs QEMU SysY 内部计时中位数从
+0.063742s 降到 0.063645s（时间约 -0.15%），两组 spread 分别为 1.9046% 和
+0.7055%，输出通过 expected oracle。该时间变化位于本机噪声内，因此这里只接受
+汇编级收益，不声明运行时提升；BOOM v3 收益仍需独立验证。
+
 随后运行 strict Machine cursor/end-pointer control elimination。它只接受 branch
 rotation 形成的单块 self-loop：唯一外部 preheader 保留 `0 >= bound` 的 zero-trip
 guard；i32 控制 IV 必须由可追溯的常量零初始化、仅有 `addiw +1` recurrence，且全部
@@ -1277,6 +1288,22 @@ RISC-V backend: target-specific peephole and ABI lowering
   `shadowed_cursor_candidates_pruned`、`mixed_cowalk_candidates_retained/dropped` 与
   `paired_nested_cowalk_candidates_retained` 记录游标筛选的最终决策；
   `paired_nested_cowalk_candidates_rejected_pressure` 记录压力拒绝数。
+  对必须经 unique preheader 重入的 inner loop，pass 还允许一个严格受限的
+  dynamic streaming-store cursor。循环必须只有一个 natural-loop header 和一个
+  induction；SCEV 必须给出常量起点、`+1` 更新和精确 latch，且 preheader 中真正
+  reaching 的最后一次 induction 定义必须就是同一个常量。RangeFacts 必须从唯一
+  出口的 header `i < bound` 或 rotated latch `i + 1 < bound` 证明至少三次迭代。
+  比较及 bool wrapper 只沿使用点之前、同一 block 的 reaching definition 回溯；
+  induction、guard chain 或 bound 一旦 address-taken，或 bound 在 guard block
+  内被定义，立即拒绝。整个 loop 只能有一个 raw affine candidate，且必须是
+  unit-stride、single-use、single-write、非 invariant-fill 的动态 store；store
+  所在 block 还必须支配 latch，使每次 cursor update 都对应一次实际 store。
+  新增 cursor 后 MIR integer/pointer peak-live 不得超过 20；其他孤立 stride-1
+  candidate 仍保持拒绝。`streaming_store_candidates_considered`、
+  `streaming_store_candidates_rejected_control`、`streaming_store_pressure_checks`、
+  `streaming_store_existing_integer_pressure`、
+  `streaming_store_candidates_rejected_pressure` 与
+  `streaming_store_candidates_retained` 记录这条例外的完整准入过程。
   后续 copy propagation 把 `AddressOf(Deref(pointer))` 归一为同一个 pointer copy，
   并把该副本传播进解引用；这条恒等式不访问内存，用于避免 cursor 改写后重新留下
   后端 `mv`。在 h-10-01/02/03 的 TRSM 热循环中，稳态汇编从每 inner iteration
