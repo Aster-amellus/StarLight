@@ -2536,6 +2536,371 @@ fn machine_loop_cursor_rejects_split_latch_control_iv_live_out() {
     );
 }
 
+struct MachineRegionalCursorLoopFixture {
+    function: MachineFunction,
+    preheader: MachineBlockId,
+    header: MachineBlockId,
+    left: MachineBlockId,
+    right: MachineBlockId,
+    control: MachineBlockId,
+    latch: MachineBlockId,
+    exit: MachineBlockId,
+    predicate: MachineVRegId,
+    iv: MachineVRegId,
+    bound: MachineVRegId,
+    cursor: MachineVRegId,
+    cursor_next: MachineVRegId,
+}
+
+fn machine_regional_cursor_loop_fixture(trip_count: i64) -> MachineRegionalCursorLoopFixture {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let preheader = function.entry;
+    let header = function.append_block(Some("loop.header".to_string()));
+    let left = function.append_block(Some("loop.left".to_string()));
+    let right = function.append_block(Some("loop.right".to_string()));
+    let control = function.append_block(Some("loop.control".to_string()));
+    let latch = function.append_block(Some("loop.copy_latch".to_string()));
+    let exit = function.append_block(Some("loop.exit".to_string()));
+    let pointer = MirType::Pointer {
+        pointee: ScalarType::I32,
+    };
+    let zero = function.add_vreg(RegClass::Int, Some(MirType::I32), Some("zero".to_string()));
+    let predicate = function.add_vreg(
+        RegClass::Int,
+        Some(MirType::I32),
+        Some("predicate".to_string()),
+    );
+    let iv = function.add_vreg(RegClass::Int, Some(MirType::I32), Some("iv".to_string()));
+    let iv_next = function.add_vreg(
+        RegClass::Int,
+        Some(MirType::I32),
+        Some("iv.next".to_string()),
+    );
+    let bound = function.add_vreg(RegClass::Int, Some(MirType::I32), Some("bound".to_string()));
+    let start = function.add_vreg(RegClass::Int, Some(pointer), Some("start".to_string()));
+    let cursor = function.add_vreg(RegClass::Int, Some(pointer), Some("cursor".to_string()));
+    let cursor_next = function.add_vreg(
+        RegClass::Int,
+        Some(pointer),
+        Some("cursor.next".to_string()),
+    );
+    let value = function.add_vreg(RegClass::Int, Some(MirType::I32), Some("value".to_string()));
+    let left_value = function.add_vreg(
+        RegClass::Int,
+        Some(MirType::I32),
+        Some("left.value".to_string()),
+    );
+    let right_value = function.add_vreg(
+        RegClass::Int,
+        Some(MirType::I32),
+        Some("right.value".to_string()),
+    );
+
+    function.append_inst(preheader, load_imm(zero, 0));
+    function.append_inst(preheader, machine_copy(iv, zero));
+    function.append_inst(preheader, machine_copy(cursor, start));
+    function.append_inst(preheader, load_imm(predicate, 0));
+    function.append_inst(preheader, jump_to(header));
+
+    function.append_inst(header, load_word(value, cursor));
+    function.append_inst(
+        header,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Beq),
+            vec![
+                MachineOperand::reg(MachineReg::virt(predicate)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(left),
+            ],
+        ),
+    );
+    function.append_inst(header, jump_to(right));
+
+    for (block, result, addend) in [(left, left_value, 1), (right, right_value, 2)] {
+        function.append_inst(
+            block,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Addiw),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(result)),
+                    MachineOperand::reg(MachineReg::virt(value)),
+                    MachineOperand::imm(addend),
+                ],
+            ),
+        );
+        function.append_inst(block, jump_to(control));
+    }
+
+    // Keep the update and exit test after the diamond. This is the regional
+    // shape produced by branch-heavy unrolled kernels: all iteration paths
+    // execute the same recurrence exactly once before reaching the copy latch.
+    function.append_inst(
+        control,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addiw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(iv_next)),
+                MachineOperand::reg(MachineReg::virt(iv)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+    function.append_inst(
+        control,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addi),
+            vec![
+                MachineOperand::reg(MachineReg::virt(cursor_next)),
+                MachineOperand::reg(MachineReg::virt(cursor)),
+                MachineOperand::imm(4),
+            ],
+        ),
+    );
+    // Materializing the constant here models the missed hot-path instruction
+    // in the matrix kernels; cursor conversion must remove this unique use.
+    function.append_inst(control, load_imm(bound, trip_count));
+    function.append_inst(
+        control,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Bge),
+            vec![
+                MachineOperand::reg(MachineReg::virt(iv_next)),
+                MachineOperand::reg(MachineReg::virt(bound)),
+                MachineOperand::block(exit),
+            ],
+        ),
+    );
+    function.append_inst(control, jump_to(latch));
+
+    function.append_inst(latch, machine_copy(iv, iv_next));
+    function.append_inst(latch, machine_copy(cursor, cursor_next));
+    function.append_inst(latch, jump_to(header));
+    function.append_inst(
+        exit,
+        MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), Vec::new()),
+    );
+
+    MachineRegionalCursorLoopFixture {
+        function,
+        preheader,
+        header,
+        left,
+        right,
+        control,
+        latch,
+        exit,
+        predicate,
+        iv,
+        bound,
+        cursor,
+        cursor_next,
+    }
+}
+
+fn assert_regional_cursor_rejected(mut fixture: MachineRegionalCursorLoopFixture, case: &str) {
+    let before =
+        starlight_compiler::codegen::riscv::machine::dump_machine_function(&fixture.function);
+
+    let stats = eliminate_machine_loop_control_iv(&mut fixture.function);
+
+    assert_eq!(stats.control_ivs_eliminated, 0, "case={case}");
+    assert_eq!(
+        starlight_compiler::codegen::riscv::machine::dump_machine_function(&fixture.function),
+        before,
+        "case={case}"
+    );
+}
+
+#[test]
+fn machine_loop_cursor_eliminates_regional_branch_dag_control_iv() {
+    let mut fixture = machine_regional_cursor_loop_fixture(8);
+    verify_machine_function(&fixture.function).unwrap_or_else(|err| panic!("{err}"));
+
+    let stats = eliminate_machine_loop_control_iv(&mut fixture.function);
+
+    assert_eq!(stats.loops_seen, 1);
+    assert_eq!(stats.candidates_seen, 1);
+    assert_eq!(stats.control_ivs_eliminated, 1);
+    verify_machine_function(&fixture.function).unwrap_or_else(|err| panic!("{err}"));
+    let end = fixture
+        .function
+        .vregs
+        .iter()
+        .find_map(|(vreg, declaration)| {
+            (declaration.name.as_deref() == Some("loop.split.end.cursor")).then_some(vreg)
+        })
+        .expect("regional loop must create an end cursor");
+    assert!(
+        fixture
+            .function
+            .blocks
+            .get(fixture.preheader)
+            .unwrap()
+            .insts
+            .contains(&MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Addi),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(end)),
+                    MachineOperand::reg(MachineReg::virt(fixture.cursor)),
+                    MachineOperand::imm(32),
+                ],
+            ))
+    );
+
+    let control = &fixture.function.blocks.get(fixture.control).unwrap().insts;
+    assert!(control.iter().all(|inst| {
+        inst.opcode != MachineOpcode::Rv(RvOpcode::Addiw)
+            && !(inst.opcode == MachineOpcode::Pseudo(PseudoOpcode::LoadImm)
+                && inst.operands.first()
+                    == Some(&MachineOperand::reg(MachineReg::virt(fixture.bound))))
+    }));
+    assert!(control.iter().any(|inst| {
+        inst.opcode == MachineOpcode::Rv(RvOpcode::Beq)
+            && inst.operands
+                == [
+                    MachineOperand::reg(MachineReg::virt(fixture.cursor_next)),
+                    MachineOperand::reg(MachineReg::virt(end)),
+                    MachineOperand::block(fixture.exit),
+                ]
+    }));
+    let latch = &fixture.function.blocks.get(fixture.latch).unwrap().insts;
+    assert!(!latch.iter().any(|inst| {
+        inst.operands.first() == Some(&MachineOperand::reg(MachineReg::virt(fixture.iv)))
+    }));
+    assert!(latch.contains(&machine_copy(fixture.cursor, fixture.cursor_next)));
+
+    let coalesce = coalesce_machine_copies(&mut fixture.function);
+    assert_eq!(coalesce.merged_pairs, 1);
+    assert_eq!(
+        fixture.function.blocks.get(fixture.latch).unwrap().insts,
+        vec![jump_to(fixture.header)]
+    );
+    verify_machine_function(&fixture.function).unwrap_or_else(|err| panic!("{err}"));
+}
+
+#[test]
+fn machine_loop_cursor_rejects_regional_early_exit() {
+    let mut fixture = machine_regional_cursor_loop_fixture(8);
+    *fixture
+        .function
+        .blocks
+        .get_mut(fixture.left)
+        .unwrap()
+        .insts
+        .last_mut()
+        .unwrap() = jump_to(fixture.exit);
+
+    // One arm can now bypass the common update, so pointer equality would no
+    // longer execute on every entered iteration.
+    assert_regional_cursor_rejected(fixture, "early-exit");
+}
+
+#[test]
+fn machine_loop_cursor_rejects_regional_interior_side_entry() {
+    let mut fixture = machine_regional_cursor_loop_fixture(8);
+    let side = fixture
+        .function
+        .append_block(Some("loop.side_entry".to_string()));
+    fixture.function.append_inst(side, jump_to(fixture.left));
+
+    // The side block is deliberately unreachable from entry. The complete
+    // predecessor map must still reject it rather than relying on dominance
+    // facts that only cover reachable blocks.
+    assert_regional_cursor_rejected(fixture, "interior-side-entry");
+}
+
+#[test]
+fn machine_loop_cursor_rejects_regional_nested_cycle() {
+    let mut fixture = machine_regional_cursor_loop_fixture(8);
+    let right = fixture.function.blocks.get_mut(fixture.right).unwrap();
+    right.insts.insert(
+        right.insts.len() - 1,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Beq),
+            vec![
+                MachineOperand::reg(MachineReg::virt(fixture.predicate)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(fixture.right),
+            ],
+        ),
+    );
+
+    // Removing the outer latch edge no longer makes the region acyclic, so
+    // the bounded path-completeness proof must fail.
+    assert_regional_cursor_rejected(fixture, "nested-cycle");
+}
+
+#[test]
+fn machine_loop_cursor_rejects_regional_call() {
+    let mut fixture = machine_regional_cursor_loop_fixture(8);
+    fixture
+        .function
+        .blocks
+        .get_mut(fixture.left)
+        .unwrap()
+        .insts
+        .insert(
+            0,
+            MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Call), Vec::new()),
+        );
+    let before =
+        starlight_compiler::codegen::riscv::machine::dump_machine_function(&fixture.function);
+
+    let stats = eliminate_machine_loop_control_iv(&mut fixture.function);
+
+    assert_eq!(stats.control_ivs_eliminated, 0);
+    assert_eq!(stats.rejected_call, 1);
+    assert_eq!(
+        starlight_compiler::codegen::riscv::machine::dump_machine_function(&fixture.function),
+        before
+    );
+}
+
+#[test]
+fn machine_loop_cursor_checks_pressure_across_regional_branch_dag() {
+    let mut fixture = machine_regional_cursor_loop_fixture(8);
+    let mut definitions = Vec::new();
+    let mut copies = Vec::new();
+    for index in 0..24 {
+        let live = fixture.function.add_vreg(
+            RegClass::Int,
+            Some(MirType::I32),
+            Some(format!("regional.pressure.live.{index}")),
+        );
+        let sink = fixture.function.add_vreg(
+            RegClass::Int,
+            Some(MirType::I32),
+            Some(format!("regional.pressure.sink.{index}")),
+        );
+        definitions.push(load_imm(live, index));
+        copies.push(MachineOperand::reg(MachineReg::virt(sink)));
+        copies.push(MachineOperand::reg(MachineReg::virt(live)));
+    }
+    let left = fixture.function.blocks.get_mut(fixture.left).unwrap();
+    let jump = left.insts.pop().unwrap();
+    left.insts.extend(definitions);
+    left.insts.push(MachineInst::new(
+        MachineOpcode::Pseudo(PseudoOpcode::ParallelCopy),
+        copies,
+    ));
+    left.insts.push(jump);
+    let before =
+        starlight_compiler::codegen::riscv::machine::dump_machine_function(&fixture.function);
+
+    let stats = eliminate_machine_loop_control_iv(&mut fixture.function);
+
+    // The pressure peak exists only in one diamond arm. Checking just the
+    // preheader, common control, and latch would miss it and extend the end
+    // pointer through an already saturated region.
+    assert_eq!(stats.candidates_seen, 1);
+    assert_eq!(stats.control_ivs_eliminated, 0);
+    assert_eq!(stats.rejected_pressure, 1);
+    assert_eq!(
+        starlight_compiler::codegen::riscv::machine::dump_machine_function(&fixture.function),
+        before
+    );
+}
+
 struct MachineSplitCopyLatchFixture {
     function: MachineFunction,
     preheader: MachineBlockId,

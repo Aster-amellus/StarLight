@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::mir::MirType;
 
+use super::frame::MachineCfgFacts;
 use super::liveness::{analyze_machine_liveness, collect_inst_accesses};
 use super::target::{INT_ALLOCATABLE_GREEDY, ZERO};
 use super::{
@@ -18,6 +19,10 @@ const ZERO_COPY_DEPTH: usize = 4;
 // on every entry. Require enough proven iterations for the removed hot `addiw`
 // to cover that bounded setup even before target-specific scheduling.
 const MIN_CONSTANT_SPLIT_TRIP_COUNT: i64 = 3;
+// PERF: Regional cursor conversion is linear in the reconstructed loop for
+// every copy-only latch. Bounding the region keeps compile time predictable
+// while covering the branch DAGs emitted by the unrolled matrix kernels.
+const MAX_REGIONAL_CURSOR_BLOCKS: usize = 32;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MachineLoopCursorStats {
@@ -87,6 +92,30 @@ struct SplitLoopCursorCandidate {
     trip_count: i64,
 }
 
+#[derive(Debug, Clone)]
+struct RegionalSplitLoop {
+    header: MachineBlockId,
+    control: MachineBlockId,
+    latch: MachineBlockId,
+    preheader: MachineBlockId,
+    blocks: BTreeSet<MachineBlockId>,
+}
+
+/// Control locations shared by the direct split-latch and regional matchers.
+/// Each matcher proves its own CFG shape before constructing these facts; the
+/// common candidate builder only proves scalar-IV and cursor recurrences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SplitControlShape {
+    control: MachineBlockId,
+    latch: MachineBlockId,
+    preheader: MachineBlockId,
+    preheader_anchor: InstLocation,
+    bottom_branch: InstLocation,
+    iv_next: MachineVRegId,
+    bound: MachineVRegId,
+    exit: MachineBlockId,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reject {
     Cfg,
@@ -111,7 +140,10 @@ struct RegisterPressure {
 /// unique non-self predecessor. A second, isolated path accepts the exact
 /// `body -> copy-only latch -> body` shape left by SSA destruction when a
 /// unique positive constant trip count proves that the unguarded body executes.
-/// In both forms the scalar IV starts at zero, advances by one with `addiw`, and
+/// A third path accepts a bounded single-entry branch DAG with a distinct
+/// control block and copy-only latch; removing its one latch-to-header edge
+/// must make the entire natural-loop region acyclic.
+/// In all forms the scalar IV starts at zero, advances by one with `addiw`, and
 /// has no observable use outside loop control. Synchronized pointer cursors
 /// with the same byte stride are preferred to preserve the established witness
 /// choice; when no such group exists, one strictly proven pointer cursor is
@@ -233,6 +265,59 @@ pub fn eliminate_machine_loop_control_iv(function: &mut MachineFunction) -> Mach
         // crypto-1 this is one instruction from each of 3.2 million RNG-loop
         // iterations; the existing post-schedule GreedyRA transaction remains
         // responsible for rejecting any spill, frame, or callee-save growth.
+        stats.control_ivs_eliminated += 1;
+    }
+
+    // Branch-heavy unrolled loops place their recurrence update and exit test
+    // in a common control block after an acyclic region, while the copy latch
+    // jumps back to a distinct header. Keep this shape separate from the two
+    // established matchers so their narrower CFG contracts remain unchanged.
+    let regional_loops = collect_regional_split_loops(function);
+    for loop_region in regional_loops {
+        stats.loops_seen += 1;
+        let predecessors = machine_block_predecessors(function);
+        let summaries = summarize_vregs(function);
+        let candidate = match find_regional_split_candidate(
+            function,
+            &predecessors,
+            &summaries,
+            &loop_region,
+        ) {
+            Ok(candidate) => candidate,
+            Err(reject) => {
+                record_reject(&mut stats, reject);
+                continue;
+            }
+        };
+        stats.candidates_seen += 1;
+
+        let baseline = function.clone();
+        if !rewrite_split_candidate(function, candidate) {
+            *function = baseline;
+            stats.rejected_cfg += 1;
+            continue;
+        }
+
+        let mut pressure_blocks = Vec::with_capacity(loop_region.blocks.len() + 1);
+        pressure_blocks.push(loop_region.preheader);
+        pressure_blocks.extend(loop_region.blocks.iter().copied());
+        let baseline_pressure = peak_register_pressure(&baseline, &pressure_blocks);
+        let candidate_pressure = peak_register_pressure(function, &pressure_blocks);
+        let pressure_limit = INT_ALLOCATABLE_GREEDY
+            .len()
+            .saturating_sub(INT_PRESSURE_RESERVE);
+        if candidate_pressure.int > pressure_limit
+            || candidate_pressure.float > baseline_pressure.float
+        {
+            *function = baseline;
+            stats.rejected_pressure += 1;
+            continue;
+        }
+
+        // PERF: The regional form removes one hot scalar `addiw` and the
+        // per-iteration constant-bound materialization. A single preheader end
+        // address replaces both; the whole-region pressure check above and the
+        // post-schedule GreedyRA transaction reject any register-cost growth.
         stats.control_ivs_eliminated += 1;
     }
 
@@ -410,25 +495,275 @@ fn is_split_copy_latch(
     body: MachineBlockId,
     latch: MachineBlockId,
 ) -> bool {
-    let Some(latch_data) = function.blocks.get(latch) else {
-        return false;
-    };
-    if latch == body
-        || predecessors.get(&latch).map(Vec::as_slice) != Some(&[body])
-        || explicit_block_successors(latch_data) != [body]
-    {
+    if latch == body || predecessors.get(&latch).map(Vec::as_slice) != Some(&[body]) {
         return false;
     }
+    copy_only_latch_target(function, latch) == Some(body)
+}
+
+fn copy_only_latch_target(
+    function: &MachineFunction,
+    latch: MachineBlockId,
+) -> Option<MachineBlockId> {
+    let latch_data = function.blocks.get(latch)?;
     let Some((jump, copies)) = latch_data.insts.split_last() else {
-        return false;
+        return None;
     };
-    !copies.is_empty()
-        && copies.iter().all(|inst| {
+    if copies.is_empty()
+        || !copies.iter().all(|inst| {
             inst.opcode == MachineOpcode::Pseudo(PseudoOpcode::Copy)
                 && inst.implicit_uses.is_empty()
                 && inst.implicit_defs.is_empty()
         })
-        && parse_zero_jump(jump) == Some(body)
+        || explicit_block_successors(latch_data).len() != 1
+    {
+        return None;
+    }
+    parse_zero_jump(jump)
+}
+
+fn collect_regional_split_loops(function: &MachineFunction) -> Vec<RegionalSplitLoop> {
+    let Some(cfg) = MachineCfgFacts::new(function) else {
+        return Vec::new();
+    };
+    let predecessors = machine_block_predecessors(function);
+    cfg.reachable_blocks()
+        .filter_map(|latch| regional_split_loop(function, &cfg, &predecessors, latch))
+        .collect()
+}
+
+fn regional_split_loop(
+    function: &MachineFunction,
+    cfg: &MachineCfgFacts,
+    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
+    latch: MachineBlockId,
+) -> Option<RegionalSplitLoop> {
+    let header = copy_only_latch_target(function, latch)?;
+    let [control] = predecessors.get(&latch)?.as_slice() else {
+        return None;
+    };
+    if header == latch
+        || *control == header
+        || *control == latch
+        || cfg.successors(latch) != [header]
+        || !cfg.dominates(header, latch)
+        || !cfg.dominates(*control, latch)
+    {
+        return None;
+    }
+
+    // Reconstruct the single-entry natural loop by walking backwards from the
+    // dedicated latch. Header dominance rejects interior side entries; the
+    // complete predecessor map below also accounts for unreachable blocks.
+    let mut blocks = BTreeSet::from([header, latch]);
+    let mut worklist = vec![latch];
+    while let Some(block) = worklist.pop() {
+        for predecessor in cfg.predecessors(block) {
+            if *predecessor == header || blocks.contains(predecessor) {
+                continue;
+            }
+            if blocks.len() == MAX_REGIONAL_CURSOR_BLOCKS || !cfg.dominates(header, *predecessor) {
+                return None;
+            }
+            blocks.insert(*predecessor);
+            worklist.push(*predecessor);
+        }
+    }
+    if !blocks.contains(control)
+        || blocks.len() > MAX_REGIONAL_CURSOR_BLOCKS
+        || blocks.iter().any(|block| !cfg.dominates(header, *block))
+        || !regional_loop_is_acyclic_without_backedge(cfg, &blocks, latch, header)
+    {
+        return None;
+    }
+
+    let inside_header_predecessors = predecessors
+        .get(&header)?
+        .iter()
+        .filter(|predecessor| blocks.contains(predecessor))
+        .copied()
+        .collect::<Vec<_>>();
+    let outside_header_predecessors = predecessors
+        .get(&header)?
+        .iter()
+        .filter(|predecessor| !blocks.contains(predecessor))
+        .copied()
+        .collect::<Vec<_>>();
+    let ([inside_latch], [preheader]) = (
+        inside_header_predecessors.as_slice(),
+        outside_header_predecessors.as_slice(),
+    ) else {
+        return None;
+    };
+    if *inside_latch != latch
+        || cfg.successors(*preheader) != [header]
+        || blocks.iter().copied().any(|block| {
+            block != header
+                && predecessors
+                    .get(&block)
+                    .is_none_or(|entries| entries.iter().any(|entry| !blocks.contains(entry)))
+        })
+    {
+        return None;
+    }
+
+    // The first regional form deliberately admits one exit edge only. Every
+    // entered iteration therefore reaches the common update/control block or
+    // stays within the region; path-local updates and early exits remain out
+    // of scope until they have an explicit path-completeness proof.
+    let exit_edges = blocks
+        .iter()
+        .flat_map(|block| {
+            cfg.successors(*block)
+                .iter()
+                .filter(|successor| !blocks.contains(successor))
+                .map(|successor| (*block, *successor))
+        })
+        .collect::<Vec<_>>();
+    let [(exit_source, _)] = exit_edges.as_slice() else {
+        return None;
+    };
+    if *exit_source != *control {
+        return None;
+    }
+
+    Some(RegionalSplitLoop {
+        header,
+        control: *control,
+        latch,
+        preheader: *preheader,
+        blocks,
+    })
+}
+
+fn regional_loop_is_acyclic_without_backedge(
+    cfg: &MachineCfgFacts,
+    blocks: &BTreeSet<MachineBlockId>,
+    latch: MachineBlockId,
+    header: MachineBlockId,
+) -> bool {
+    let mut indegree = blocks
+        .iter()
+        .map(|block| (*block, 0usize))
+        .collect::<BTreeMap<_, _>>();
+    for block in blocks {
+        for successor in cfg.successors(*block) {
+            if *block == latch && *successor == header {
+                continue;
+            }
+            if let Some(count) = indegree.get_mut(successor) {
+                *count += 1;
+            }
+        }
+    }
+    let mut worklist = indegree
+        .iter()
+        .filter_map(|(block, count)| (*count == 0).then_some(*block))
+        .collect::<Vec<_>>();
+    let mut visited = 0usize;
+    while let Some(block) = worklist.pop() {
+        visited += 1;
+        for successor in cfg.successors(block) {
+            if block == latch && *successor == header {
+                continue;
+            }
+            let Some(count) = indegree.get_mut(successor) else {
+                continue;
+            };
+            *count -= 1;
+            if *count == 0 {
+                worklist.push(*successor);
+            }
+        }
+    }
+    visited == blocks.len()
+}
+
+fn find_regional_split_candidate(
+    function: &MachineFunction,
+    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
+    summaries: &BTreeMap<u32, VRegSummary>,
+    loop_region: &RegionalSplitLoop,
+) -> Result<SplitLoopCursorCandidate, Reject> {
+    if loop_region.blocks.iter().any(|block| {
+        function
+            .blocks
+            .get(*block)
+            .is_none_or(|data| data.insts.iter().any(MachineInst::is_call))
+    }) {
+        return Err(Reject::Call);
+    }
+    let control_data = function
+        .blocks
+        .get(loop_region.control)
+        .ok_or(Reject::Cfg)?;
+    let [bottom_branch_index, latch_jump_index] = tail_indices(control_data).ok_or(Reject::Cfg)?;
+    let bottom_branch = InstLocation {
+        block: loop_region.control,
+        index: bottom_branch_index,
+    };
+    let (iv_next, bound, exit) =
+        parse_signed_greater_equal_branch(&control_data.insts[bottom_branch_index])
+            .ok_or(Reject::Control)?;
+    if parse_zero_jump(&control_data.insts[latch_jump_index]) != Some(loop_region.latch)
+        || control_data
+            .insts
+            .iter()
+            .filter(|inst| inst.is_branch())
+            .count()
+            != 2
+        || !same_successors(
+            explicit_block_successors(control_data),
+            vec![exit, loop_region.latch],
+        )
+        || loop_region.blocks.contains(&exit)
+    {
+        return Err(Reject::Cfg);
+    }
+
+    let preheader_data = function
+        .blocks
+        .get(loop_region.preheader)
+        .ok_or(Reject::Cfg)?;
+    if preheader_data.insts.iter().any(MachineInst::is_call) {
+        return Err(Reject::Call);
+    }
+    let preheader_jump_index = preheader_data
+        .insts
+        .len()
+        .checked_sub(1)
+        .ok_or(Reject::Cfg)?;
+    if parse_zero_jump(&preheader_data.insts[preheader_jump_index]) != Some(loop_region.header)
+        || preheader_data
+            .insts
+            .iter()
+            .filter(|inst| inst.is_branch())
+            .count()
+            != 1
+        || explicit_block_successors(preheader_data) != [loop_region.header]
+    {
+        return Err(Reject::Cfg);
+    }
+    let preheader_anchor = InstLocation {
+        block: loop_region.preheader,
+        index: preheader_jump_index,
+    };
+
+    finish_split_candidate(
+        function,
+        predecessors,
+        summaries,
+        SplitControlShape {
+            control: loop_region.control,
+            latch: loop_region.latch,
+            preheader: loop_region.preheader,
+            preheader_anchor,
+            bottom_branch,
+            iv_next,
+            bound,
+            exit,
+        },
+    )
 }
 
 fn find_split_candidate(
@@ -504,22 +839,50 @@ fn find_split_candidate(
         index: preheader_jump_index,
     };
 
-    if vreg_type(function, iv_next) != Some(MirType::I32)
-        || vreg_type(function, bound) != Some(MirType::I32)
+    finish_split_candidate(
+        function,
+        predecessors,
+        summaries,
+        SplitControlShape {
+            control: body,
+            latch,
+            preheader: *preheader,
+            preheader_anchor,
+            bottom_branch,
+            iv_next,
+            bound,
+            exit,
+        },
+    )
+}
+
+fn finish_split_candidate(
+    function: &MachineFunction,
+    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
+    summaries: &BTreeMap<u32, VRegSummary>,
+    shape: SplitControlShape,
+) -> Result<SplitLoopCursorCandidate, Reject> {
+    if vreg_type(function, shape.iv_next) != Some(MirType::I32)
+        || vreg_type(function, shape.bound) != Some(MirType::I32)
     {
         return Err(Reject::Control);
     }
-    let (bound_definition, trip_count) =
-        find_split_constant_bound(function, predecessors, summaries, bound, bottom_branch)?;
+    let (bound_definition, trip_count) = find_split_constant_bound(
+        function,
+        predecessors,
+        summaries,
+        shape.bound,
+        shape.bottom_branch,
+    )?;
     let (iv_init, iv_update, iv_latch) = find_split_control_iv(
         function,
         predecessors,
         summaries,
-        body,
-        latch,
-        preheader_anchor,
-        bottom_branch,
-        iv_next,
+        shape.control,
+        shape.latch,
+        shape.preheader_anchor,
+        shape.bottom_branch,
+        shape.iv_next,
     )?;
 
     let mut cursors_by_step = BTreeMap::<i64, Vec<SplitCursorRecurrence>>::new();
@@ -531,10 +894,10 @@ fn find_split_candidate(
             function,
             predecessors,
             summaries,
-            body,
-            latch,
-            preheader_anchor,
-            bottom_branch_index,
+            shape.control,
+            shape.latch,
+            shape.preheader_anchor,
+            shape.bottom_branch.index,
             cursor,
         ) else {
             continue;
@@ -559,16 +922,16 @@ fn find_split_candidate(
     }
 
     Ok(SplitLoopCursorCandidate {
-        body,
-        latch,
-        preheader: *preheader,
-        bottom_branch,
+        body: shape.control,
+        latch: shape.latch,
+        preheader: shape.preheader,
+        bottom_branch: shape.bottom_branch,
         iv_init,
         iv_update,
         iv_latch,
         bound_definition,
         cursor,
-        exit,
+        exit: shape.exit,
         trip_count,
     })
 }
