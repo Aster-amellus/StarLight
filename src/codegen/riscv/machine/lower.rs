@@ -1360,7 +1360,7 @@ impl<'a> LowerContext<'a> {
             return;
         }
         let shift = divisor.trailing_zeros();
-        let adjusted = self.signed_div_pow2_adjusted(lhs, divisor);
+        let (adjusted, _) = self.signed_div_pow2_adjusted(lhs, shift);
         self.inst(
             MachineOpcode::Rv(RvOpcode::Sraiw),
             vec![
@@ -1384,7 +1384,32 @@ impl<'a> LowerContext<'a> {
             return;
         }
         let shift = divisor.trailing_zeros();
-        let adjusted = self.signed_div_pow2_adjusted(lhs, divisor);
+        let mask = divisor - 1;
+        let (adjusted, bias) = self.signed_div_pow2_adjusted(lhs, shift);
+        if is_imm12(i64::from(mask)) {
+            // PERF: `adjusted` has a non-negative low-bit remainder. Masking
+            // it and subtracting the same truncation bias saves the quotient
+            // SRAIW/SLLIW pair's SLLIW (crypto-1 `% 256`: one instruction per
+            // hot iteration) without materializing another constant.
+            let magnitude = self.temp(RegClass::Int, Some(MirType::I32), "rem_magnitude");
+            self.inst(
+                MachineOpcode::Rv(RvOpcode::Andi),
+                vec![
+                    reg(MachineReg::virt(magnitude)),
+                    reg(adjusted),
+                    MachineOperand::imm(i64::from(mask)),
+                ],
+            );
+            self.inst(
+                MachineOpcode::Rv(RvOpcode::Subw),
+                vec![
+                    reg(MachineReg::virt(dst)),
+                    reg(MachineReg::virt(magnitude)),
+                    reg(bias),
+                ],
+            );
+            return;
+        }
         let quotient_scaled = self.temp(RegClass::Int, Some(MirType::I32), "rem_scaled");
         self.inst(
             MachineOpcode::Rv(RvOpcode::Sraiw),
@@ -1445,8 +1470,12 @@ impl<'a> LowerContext<'a> {
         );
     }
 
-    fn signed_div_pow2_adjusted(&mut self, lhs: MachineReg, divisor: i32) -> MachineReg {
-        let mask = divisor - 1;
+    fn signed_div_pow2_adjusted(
+        &mut self,
+        lhs: MachineReg,
+        shift: u32,
+    ) -> (MachineReg, MachineReg) {
+        debug_assert!((1..32).contains(&shift));
         let sign = self.temp(RegClass::Int, Some(MirType::I32), "div_sign");
         let bias = self.temp(RegClass::Int, Some(MirType::I32), "div_bias");
         let adjusted = self.temp(RegClass::Int, Some(MirType::I32), "div_adjusted");
@@ -1458,26 +1487,18 @@ impl<'a> LowerContext<'a> {
                 MachineOperand::imm(31),
             ],
         );
-        if is_imm12(i64::from(mask)) {
-            self.inst(
-                MachineOpcode::Rv(RvOpcode::Andi),
-                vec![
-                    reg(MachineReg::virt(bias)),
-                    reg(MachineReg::virt(sign)),
-                    MachineOperand::imm(i64::from(mask)),
-                ],
-            );
-        } else {
-            let mask_reg = self.const_reg(ConstValue::I32(mask), MirType::I32);
-            self.inst(
-                MachineOpcode::Rv(RvOpcode::And),
-                vec![
-                    reg(MachineReg::virt(bias)),
-                    reg(MachineReg::virt(sign)),
-                    reg(mask_reg),
-                ],
-            );
-        }
+        // PERF: `sign` is exactly 0 or -1. A logical word shift therefore
+        // materializes the truncation bias 0 or `2^shift - 1` in one
+        // instruction, avoiding both a large mask register and its extended
+        // loop live range (crypto-1 divides by 131072 in the hot RNG loop).
+        self.inst(
+            MachineOpcode::Rv(RvOpcode::Srliw),
+            vec![
+                reg(MachineReg::virt(bias)),
+                reg(MachineReg::virt(sign)),
+                MachineOperand::imm(i64::from(32 - shift)),
+            ],
+        );
         self.inst(
             MachineOpcode::Rv(RvOpcode::Addw),
             vec![
@@ -1486,7 +1507,7 @@ impl<'a> LowerContext<'a> {
                 reg(MachineReg::virt(bias)),
             ],
         );
-        MachineReg::virt(adjusted)
+        (MachineReg::virt(adjusted), MachineReg::virt(bias))
     }
 
     fn lower_cast(
@@ -2689,6 +2710,16 @@ fn shift_sub_parts(value: u32, max_sub_parts: u32) -> Option<(u32, Vec<u32>)> {
 mod tests {
     use super::{SignedDivMagic, signed_div_magic_positive};
 
+    fn apply_signed_pow2(dividend: i32, divisor: i32) -> (i32, i32) {
+        let shift = divisor.trailing_zeros();
+        let sign = dividend >> 31;
+        let bias = ((sign as u32) >> (32 - shift)) as i32;
+        let adjusted = dividend.wrapping_add(bias);
+        let quotient = adjusted >> shift;
+        let magnitude = ((adjusted as u32) & (divisor - 1) as u32) as i32;
+        (quotient, magnitude.wrapping_sub(bias))
+    }
+
     fn apply_signed_magic(dividend: i32, magic: SignedDivMagic) -> i32 {
         let product = i64::from(dividend) * i64::from(magic.multiplier);
         let mut quotient = (product >> 32) as i32;
@@ -2753,6 +2784,54 @@ mod tests {
                 assert_magic_result(state as i32, divisor, magic);
             }
         }
+    }
+
+    #[test]
+    fn signed_pow2_bias_matches_truncating_division_and_remainder() {
+        let divisors = [2, 4, 8, 16, 256, 2_048, 4_096, 131_072, 1 << 30];
+
+        for divisor in divisors {
+            let edges = [
+                i32::MIN,
+                i32::MIN + 1,
+                -divisor - 1,
+                -divisor,
+                -divisor + 1,
+                -1,
+                0,
+                1,
+                divisor - 1,
+                divisor,
+                divisor + 1,
+                i32::MAX - 1,
+                i32::MAX,
+            ];
+            for dividend in edges {
+                assert_signed_pow2_result(dividend, divisor);
+            }
+
+            // Deterministic full-width samples cover all sign patterns while
+            // keeping the backend legality test independent of QEMU timing.
+            let mut state = 0x517c_c1b7_u32 ^ divisor as u32;
+            for _ in 0..4_096 {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                assert_signed_pow2_result(state as i32, divisor);
+            }
+        }
+    }
+
+    fn assert_signed_pow2_result(dividend: i32, divisor: i32) {
+        let (quotient, remainder) = apply_signed_pow2(dividend, divisor);
+        assert_eq!(
+            quotient,
+            dividend / divisor,
+            "quotient mismatch for {dividend} / {divisor}"
+        );
+        assert_eq!(
+            remainder,
+            dividend % divisor,
+            "remainder mismatch for {dividend} % {divisor}"
+        );
     }
 
     fn assert_magic_result(dividend: i32, divisor: i32, magic: SignedDivMagic) {

@@ -5106,7 +5106,10 @@ fn strength_reduces_signed_div_rem_by_power_of_two() {
         "#,
     );
     assert!(asm.contains("sraiw"));
-    assert!(asm.contains("slliw"));
+    assert!(asm.contains("srliw"));
+    assert!(asm.contains("andi"));
+    assert!(asm.contains("subw"));
+    assert!(!asm.contains("slliw"));
     assert!(!asm.contains("divw"));
     assert!(!asm.contains("remw"));
 }
@@ -5139,6 +5142,21 @@ fn keeps_uncovered_signed_divisors_on_the_hardware_path() {
     );
     assert!(asm.contains("\tdivw "), "{asm}");
     assert!(asm.contains("\tremw "), "{asm}");
+}
+
+#[test]
+fn keeps_negative_power_of_two_divisors_on_the_hardware_path() {
+    let asm = lir_asm(
+        r#"
+        int main() {
+            int x = getint();
+            return x / -8 + x % -8;
+        }
+        "#,
+    );
+    assert_eq!(asm.matches("\tdivw ").count(), 1, "{asm}");
+    assert_eq!(asm.matches("\tremw ").count(), 1, "{asm}");
+    assert!(!asm.contains("srliw"), "{asm}");
 }
 
 #[test]
@@ -5228,7 +5246,7 @@ fn fuses_mul_rem_two_zero_branch_to_parity_test() {
 }
 
 #[test]
-fn emits_legal_large_masks_for_power_of_two_div_rem() {
+fn uses_shift_bias_without_large_power_of_two_masks() {
     let asm = lir_asm(
         r#"
         int main() {
@@ -5237,12 +5255,79 @@ fn emits_legal_large_masks_for_power_of_two_div_rem() {
         }
         "#,
     );
-    assert!(!asm.contains("andi t1, t1, 131071"));
-    assert!(!asm.contains("andi t3, t3, 1073741823"));
-    assert!(asm.contains("\tli "));
-    assert!(asm.contains("131071"));
-    assert!(asm.contains("1073741823"));
-    assert!(asm.contains("\tand "));
+    let lines = asm.lines().map(str::trim).collect::<Vec<_>>();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("srliw ") && line.ends_with(", 15")),
+        "{asm}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("srliw ") && line.ends_with(", 2")),
+        "{asm}"
+    );
+    assert!(!asm.contains("131071"), "{asm}");
+    assert!(!asm.contains("1073741823"), "{asm}");
+    assert!(!asm.contains("\tand "), "{asm}");
+}
+
+#[test]
+fn strength_reduces_small_signed_remainder_mask_without_quotient_shift() {
+    let asm = lir_asm(
+        r#"
+        int main() {
+            int x = getint();
+            return x % 256;
+        }
+        "#,
+    );
+    let lines = asm.lines().map(str::trim).collect::<Vec<_>>();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("srliw ") && line.ends_with(", 24")),
+        "{asm}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("andi ") && line.ends_with(", 255")),
+        "{asm}"
+    );
+    assert!(asm.contains("\tsubw "), "{asm}");
+    assert!(!asm.contains("slliw"), "{asm}");
+    assert!(!asm.contains("remw"), "{asm}");
+}
+
+#[test]
+fn signed_remainder_power_of_two_respects_andi_mask_boundary() {
+    let asm = lir_asm(
+        r#"
+        int main() {
+            int x = getint();
+            return x % 2048 + x % 4096;
+        }
+        "#,
+    );
+    let lines = asm.lines().map(str::trim).collect::<Vec<_>>();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("andi ") && line.ends_with(", 2047")),
+        "{asm}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("slliw ") && line.ends_with(", 12"))
+            .count(),
+        1,
+        "{asm}"
+    );
+    assert!(!asm.contains("4095"), "{asm}");
+    assert!(!asm.contains("remw"), "{asm}");
 }
 
 #[test]
@@ -6035,7 +6120,11 @@ fn inlines_small_loop_function_at_o1() {
     );
     assert!(!asm.contains("call getNumPos"));
     assert!(asm.contains("sraiw"));
-    assert!(asm.contains("slliw"));
+    assert!(asm.contains("srliw"));
+    assert!(asm.contains("andi"));
+    assert!(asm.contains("subw"));
+    assert!(!asm.contains("divw"));
+    assert!(!asm.contains("remw"));
 }
 
 #[test]
