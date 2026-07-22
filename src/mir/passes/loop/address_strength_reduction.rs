@@ -28,7 +28,11 @@ use crate::mir::{MirFunction, MirProgram};
 
 pub struct LoopStrengthReduce;
 
-const MAX_LOOP_ADDRESS_BLOCKS: usize = 8;
+// PERF: Predicated unroll-and-jam schedules can have several tiny decision
+// blocks while still carrying only a bounded set of affine streams. The
+// candidate and rewrite stages already cap retained cursors at four, so admit
+// the supported four-lane schedule without making analysis cost unbounded.
+const MAX_LOOP_ADDRESS_BLOCKS: usize = 16;
 // PERF: GreedyRA exposes 25 allocatable integer registers. Optional cursor
 // cohorts add one or two loop-carried pointers; cap the projected MIR peak at
 // 20 so address lowering and Machine combines retain five registers before the

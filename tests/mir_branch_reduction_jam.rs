@@ -367,6 +367,211 @@ fn indexed_write_count(block: &BasicBlock) -> usize {
         .count()
 }
 
+fn constant_bound_branch_reduction(bound: i32) -> String {
+    EXACT_BRANCH_REDUCTION
+        .replace("[8][8]", &format!("[{bound}][{bound}]"))
+        .replace("while (j < n)", &format!("while (j < {bound})"))
+        .replace("while (k < n)", &format!("while (k < {bound})"))
+}
+
+fn block_has_lt_bound(block: &BasicBlock, lhs: LocalId, bound: i32) -> bool {
+    block.statements.iter().any(|statement| {
+        matches!(
+            statement,
+            Statement::Assign {
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Lt,
+                    lhs: operand,
+                    rhs,
+                    ty: ScalarType::I32,
+                },
+                ..
+            } if operand_local(operand) == Some(lhs) && operand_i32(rhs) == Some(bound)
+        )
+    })
+}
+
+fn assert_quad_guards_and_tail_partition(function: &MirFunction, before_blocks: usize, bound: i32) {
+    let added = function
+        .blocks
+        .iter()
+        .skip(before_blocks)
+        .map(|(id, block)| (id, block))
+        .collect::<Vec<_>>();
+    assert_eq!(added.len(), 18, "factor four must add its compact CFG");
+    let quad_guard = added[0];
+    let quad_preheader = added[1];
+    let quad_outer_latch = added[17];
+    let outer_step = add_defs(quad_outer_latch.1)
+        .into_iter()
+        .find(|add| add.amount == 4)
+        .unwrap_or_else(|| panic!("missing factor-four outer update"));
+    assert_eq!(indexed_write_count(quad_outer_latch.1), 4);
+    assert!(block_has_lt_bound(quad_guard.1, outer_step.base, bound - 3));
+
+    let Terminator::SwitchBool {
+        false_target: scalar_header,
+        true_target,
+        ..
+    } = quad_guard.1.terminator
+    else {
+        panic!("factor-four guard must branch to the quad and scalar schedules");
+    };
+    assert_eq!(true_target, quad_preheader.0);
+    assert!(block_has_lt_bound(
+        function
+            .blocks
+            .get(scalar_header)
+            .unwrap_or_else(|| panic!("missing original scalar header")),
+        outer_step.base,
+        bound
+    ));
+
+    for amount in 1..=3 {
+        assert!(
+            add_defs(quad_preheader.1)
+                .into_iter()
+                .any(|add| add.base == outer_step.base && add.amount == amount),
+            "quad preheader lost j + {amount}"
+        );
+    }
+
+    // Legality invariant: the main schedule consumes four adjacent lanes only
+    // when all four are in range. The untouched scalar loop then handles zero
+    // to three tail lanes, so the two schedules neither overlap nor leave gaps.
+    for trip_count in 0..=19 {
+        let mut lane = 0;
+        let mut visited = Vec::new();
+        let mut counts = (0, 0);
+        while lane < trip_count {
+            if lane + 3 < trip_count {
+                visited.extend(lane..lane + 4);
+                lane += 4;
+                counts.0 += 1;
+            } else {
+                visited.push(lane);
+                lane += 1;
+                counts.1 += 1;
+            }
+        }
+        assert_eq!(counts, (trip_count / 4, trip_count % 4));
+        assert_eq!(visited, (0..trip_count).collect::<Vec<_>>());
+    }
+}
+
+fn assert_quad_loaded_state_paths(function: &MirFunction, before_blocks: usize) {
+    let added = function
+        .blocks
+        .iter()
+        .skip(before_blocks)
+        .map(|(id, block)| (id, block))
+        .collect::<Vec<_>>();
+    let predicate_blocks = [
+        (added[2].0, 0),
+        (added[3].0, 1),
+        (added[4].0, 1),
+        (added[5].0, 2),
+        (added[6].0, 2),
+        (added[7].0, 3),
+        (added[8].0, 3),
+    ];
+    let reduction_blocks = [
+        (added[9].0, 0),
+        (added[11].0, 1),
+        (added[13].0, 2),
+        (added[15].0, 3),
+    ];
+    let load_blocks = [added[9].0, added[10].0, added[12].0, added[14].0];
+    let load_only_blocks = [added[10].0, added[12].0, added[14].0];
+    let inner_latch = added[16].0;
+
+    let common_load = added[9]
+        .1
+        .statements
+        .first()
+        .unwrap_or_else(|| panic!("lane-zero reduction lost its common load"));
+    for block_index in [10, 12, 14] {
+        assert_eq!(
+            added[block_index].1.statements.first(),
+            Some(common_load),
+            "unloaded reduction state must perform the same common load"
+        );
+    }
+    for block_index in [11, 13, 15] {
+        assert!(
+            !added[block_index].1.statements.contains(common_load),
+            "loaded reduction state must reuse the dominating common value"
+        );
+    }
+
+    // PERF invariant: control flow itself carries whether the reduction-common
+    // operand is loaded. Enumerating all predicate masks proves that 0000 does
+    // not speculate the load, every other mask loads exactly once, and each
+    // true lane reaches exactly one reduction block.
+    for mask in 0_u8..16 {
+        let mut block_id = added[2].0;
+        let mut reductions = [0_usize; 4];
+        let mut common_loads = 0;
+        let mut steps = 0;
+        while block_id != inner_latch {
+            steps += 1;
+            assert!(steps <= 12, "quad predicate path did not converge");
+            let block = function
+                .blocks
+                .get(block_id)
+                .unwrap_or_else(|| panic!("missing quad block {block_id:?}"));
+            if let Some((_, lane)) = predicate_blocks
+                .iter()
+                .find(|(candidate, _)| *candidate == block_id)
+            {
+                let Terminator::SwitchBool {
+                    false_target,
+                    true_target,
+                    ..
+                } = block.terminator
+                else {
+                    panic!("quad predicate block lost its conditional branch");
+                };
+                block_id = if mask & (1 << *lane) == 0 {
+                    false_target
+                } else {
+                    true_target
+                };
+                continue;
+            }
+            if load_only_blocks.contains(&block_id) {
+                common_loads += 1;
+                let Terminator::Goto(target) = block.terminator else {
+                    panic!("quad load block lost its reduction successor");
+                };
+                block_id = target;
+                continue;
+            }
+            if let Some((_, lane)) = reduction_blocks
+                .iter()
+                .find(|(candidate, _)| *candidate == block_id)
+            {
+                reductions[*lane] += 1;
+                common_loads += usize::from(load_blocks.contains(&block_id));
+                let Terminator::Goto(target) = block.terminator else {
+                    panic!("quad reduction block lost its straight-line successor");
+                };
+                block_id = target;
+                continue;
+            }
+            panic!("unexpected block {block_id:?} in quad predicate path");
+        }
+        assert_eq!(common_loads, usize::from(mask != 0), "mask {mask:04b}");
+        for (lane, count) in reductions.into_iter().enumerate() {
+            assert_eq!(
+                count,
+                usize::from(mask & (1 << lane) != 0),
+                "mask {mask:04b}, lane {lane}"
+            );
+        }
+    }
+}
+
 fn assert_scalar_tail_is_reachable(function: &MirFunction) {
     let Some((paired_latch_id, paired_latch, induction)) =
         function.blocks.iter().find_map(|(id, block)| {
@@ -538,6 +743,101 @@ fn branch_jam_pairs_exact_crossed_reduction_and_preserves_conditional_loads() {
 }
 
 #[test]
+fn branch_jam_quads_large_constant_crossed_reduction_with_scalar_tail() {
+    let source = constant_bound_branch_reduction(32);
+    let mut program = prepare_program(&source);
+    let before_blocks = function_named(&program, "kernel").blocks.len();
+    let ctx = run_branch_jam(&mut program);
+
+    assert_eq!(
+        ctx.stats.counter("loop-branch-reduction-jam", "rewrites"),
+        1,
+        "{:#?}",
+        ctx.stats
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-branch-reduction-jam", "factor_four_rewrites"),
+        1,
+        "{:#?}",
+        ctx.stats
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-branch-reduction-jam", "factor_two_rewrites"),
+        0,
+        "{:#?}",
+        ctx.stats
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("factor-four MIR failed verification: {err}");
+    }
+    let function = function_named(&program, "kernel");
+    assert_eq!(
+        function.blocks.len(),
+        before_blocks + 18,
+        "factor four must add only its compact main schedule"
+    );
+    assert_quad_guards_and_tail_partition(function, before_blocks, 32);
+}
+
+#[test]
+fn branch_jam_quad_loaded_state_executes_each_selected_lane_once() {
+    let source = constant_bound_branch_reduction(32);
+    let mut program = prepare_program(&source);
+    let before_blocks = function_named(&program, "kernel").blocks.len();
+    let ctx = run_branch_jam(&mut program);
+
+    assert_eq!(
+        ctx.stats
+            .counter("loop-branch-reduction-jam", "factor_four_rewrites"),
+        1,
+        "{:#?}",
+        ctx.stats
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("factor-four MIR failed verification: {err}");
+    }
+    assert_quad_loaded_state_paths(function_named(&program, "kernel"), before_blocks);
+}
+
+#[test]
+fn branch_jam_keeps_factor_two_for_small_constant_trip_count() {
+    let source = constant_bound_branch_reduction(15);
+    let mut program = prepare_program(&source);
+    let before_blocks = function_named(&program, "kernel").blocks.len();
+    let ctx = run_branch_jam(&mut program);
+
+    assert_eq!(
+        ctx.stats.counter("loop-branch-reduction-jam", "rewrites"),
+        1,
+        "{:#?}",
+        ctx.stats
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-branch-reduction-jam", "factor_two_rewrites"),
+        1,
+        "{:#?}",
+        ctx.stats
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-branch-reduction-jam", "factor_four_rewrites"),
+        0,
+        "{:#?}",
+        ctx.stats
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("factor-two constant-bound MIR failed verification: {err}");
+    }
+    assert_eq!(
+        function_named(&program, "kernel").blocks.len(),
+        before_blocks + 11
+    );
+}
+
+#[test]
 fn branch_jam_retains_shared_row_cursor_after_pruning_shadowed_parents() {
     let mut program = prepare_program(EXACT_BRANCH_REDUCTION);
     let before_blocks = function_named(&program, "kernel").blocks.len();
@@ -611,6 +911,71 @@ fn branch_jam_retains_shared_row_cursor_after_pruning_shadowed_parents() {
         paired_cursor_uses.len(),
         4,
         "paired k-loop should carry two row-stride and two stride-one cursors"
+    );
+}
+
+#[test]
+fn branch_jam_quad_keeps_affine_cursors_in_its_compact_predicated_loop() {
+    let source = constant_bound_branch_reduction(32);
+    let mut program = prepare_program(&source);
+    let before_blocks = function_named(&program, "kernel").blocks.len();
+    let jam_ctx = run_branch_jam(&mut program);
+    assert_eq!(
+        jam_ctx
+            .stats
+            .counter("loop-branch-reduction-jam", "factor_four_rewrites"),
+        1,
+        "{:#?}",
+        jam_ctx.stats
+    );
+    let quad_blocks = function_named(&program, "kernel")
+        .blocks
+        .iter()
+        .skip(before_blocks)
+        .map(|(block_id, _)| block_id)
+        .collect::<Vec<_>>();
+
+    let reduce_ctx = run_loop_reduce(&mut program);
+    assert!(
+        reduce_ctx
+            .stats
+            .counter("loop-reduce", "candidates_applied")
+            >= 4,
+        "{:#?}",
+        reduce_ctx.stats
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("cursor-reduced factor-four MIR failed verification: {err}");
+    }
+
+    // PERF: The first-true decision graph has fifteen blocks in its natural
+    // loop, but still carries only four affine streams. Keeping those streams
+    // as cursors removes repeated row-stride address arithmetic from every k
+    // iteration without widening the pass's four-cursor pressure bound.
+    let function = function_named(&program, "kernel");
+    let cursor_locals = function
+        .locals
+        .iter()
+        .filter_map(|(local, decl)| (decl.name.as_deref() == Some("idx.ptr")).then_some(local))
+        .collect::<BTreeSet<_>>();
+    let mut quad_cursor_uses = BTreeSet::new();
+    for block_id in quad_blocks {
+        let block = function
+            .blocks
+            .get(block_id)
+            .unwrap_or_else(|| panic!("missing factor-four block {block_id:?}"));
+        for statement in &block.statements {
+            visit_statement_use_locals(statement, &mut |local| {
+                if cursor_locals.contains(&local) {
+                    quad_cursor_uses.insert(local);
+                }
+            });
+        }
+    }
+    assert_eq!(
+        quad_cursor_uses.len(),
+        4,
+        "factor-four k-loop should carry its four bounded affine cursors"
     );
 }
 
