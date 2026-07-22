@@ -639,16 +639,29 @@ frame/callee-save/spill 不变；其 5 次 QEMU median 为 0.071714s 对 0.07184
 QEMU 仍只用于迭代，最终接受目标是 BOOM v3。
 
 loop-branch rotation 之后还会运行一个严格形状的 Machine loop-invariant pass。
-它只处理带 self-edge、唯一外部 preheader、无 call 的单块 steady loop，把循环内
-单定义、仅在定义后使用且所有 use 都留在该 loop block 的大整数 `pseudo.loadimm`
-或 source 不被循环定义的整数 `slli` 移动到 preheader branch 之前。`slli` 的 source
+它处理带 self-edge 的单块 steady loop，也处理 SSA destruction 留下的精确
+`body -> split-copy latch -> body` 两块形状；split latch 必须只有 body 这一个前驱、
+只有 body 这一个后继，包含至少一条无 implicit operand 的 `PseudoCopy`，并以
+`jal zero, body` 结束。循环区域还必须有唯一外部 preheader 且无 call。pass 把 body
+内单定义、仅在定义后使用且所有 use 都留在 body 的大整数 `pseudo.loadimm`，或 source
+不被 body/latch 定义的整数 `slli`，移动到 preheader branch 之前。`slli` 的 source
 必须在插入点前已有定义，destination/source 都必须是 Int vreg，且指令不得带 implicit
 operand。全函数显式 successor 必须与 Machine CFG 元数据一致；变换前后用 Machine
-liveness 估算整数/浮点 peak pressure，并为 GreedyRA 保留两个整数寄存器余量。该
-pass 只移动无副作用 materialization，不克隆指令；`transpose0` 热循环由 7 条降为
-6 条，`.text` 减少 2B，最终 RA 仍为零 spill/reload；
+liveness 估算 preheader、body 和 split latch 的整数/浮点 peak pressure，并为 GreedyRA
+保留两个整数寄存器余量。该 pass 只移动无副作用 materialization，不克隆指令，也不
+修改 split latch、CFG 或 vreg 身份；`transpose0` 热循环由 7 条降为 6 条，`.text`
+减少 2B，最终 RA 仍为零 spill/reload；
 `STARLIGHT_MACHINE_LOOP_STATS` 会输出候选、hoist 和 CFG/preheader/call/use-order/
 pressure 拒绝计数，最终 spill/reload/remat 仍是收益接受门。
+
+`crypto-1` 的冻结联合 A/B 说明两个边界必须配套：global promotion 把 RNG state 的
+每轮 `lw+sw` 变成入环前 seed 和退出后 writeback，而 split-latch Machine LICM 把因此
+暴露在 copy latch 形状中的 `131071` 与 `32000` materialization 移回 preheader，避免
+抵消 memory 收益。最终热循环从 23 条/76B 降为 21 条/72B；buffer store 保留，frame
+仍为 688B，callee-save 集不变，GreedyRA 两边均为零 spill/reload/store/remat/split。
+在 1 次预热加 5 次 QEMU SysY 内部计时中，中位数从 0.071874s 降到 0.065407s
+（时间 -9.00%，吞吐 +9.89%），两组 spread 分别为 0.384% 与 1.775%；输出通过
+expected oracle。该数字只作为 BOOM v3 前的定向迭代证据，不外推到其他 workload。
 
 随后运行 strict Machine cursor/end-pointer control elimination。它只接受 branch
 rotation 形成的单块 self-loop：唯一外部 preheader 保留 `0 >= bound` 的 zero-trip
@@ -996,8 +1009,13 @@ RISC-V backend: target-specific peephole and ABI lowering
   对有短路退出的循环，它只克隆最多 6 个、16 条 statement 的纯 guard block，
   在第一个支配所有目标访问的 read 处按需装载；只有证明退出前必经目标写的边
   才进入原循环，clean/EOF 边保持直接退出，活动退出边按精确 edge slot 拆出
-  writeback。MemorySSA 不完整、未知 clobber、may-alias 访问、非 dedicated exit
-  或无法证明 write-before-exit 时均跳过；单 key 上限避免扩大寄存器压力；
+  writeback。若 productive activation 内第一个目标 read 不晚于直接目标 write，
+  seed 可以放在所有进入该 activation 的 productive edge 上；这同时覆盖 1R+1W
+  recurrence 和不适合克隆 body 的 2R+1W 高复用形状。动态下标写即使保守推进
+  MemorySSA unknown channel，只要带精确 key 且 `AliasFacts` 证明其 base 与目标
+  global `NoAlias`，就不会阻止 promotion；MemorySSA 不完整、unknown-key clobber、
+  may-alias 访问、非 dedicated exit 或无法证明 write-before-exit 时仍跳过。
+  单 key 上限避免扩大寄存器压力；
 - `LoopFirstGuardPeel`：在 loop fixed point 与 global promotion 之后处理严格的
   首迭代相关 guard。它只接受 SCEV 证明为 `{S,+,1}`、至少执行两次且无有符号
   溢出的 `i < U` 循环，以及 `i > S`、共同 call block、标量 latch 构成的精确
