@@ -308,11 +308,12 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
         }
         if std::env::var_os("STARLIGHT_MACHINE_GLOBAL_ANCHOR_STATS").is_some() {
             eprintln!(
-                "machine-global-anchor\t{}\tlocalized={}\tanchors={}\tloop_scoped={}\tdirect_folded={}\trebased={}\testimated_address_insts_saved={}\trolled_back={}\treject_unowned={}\treject_single_symbol={}\treject_range={}\treject_unprofitable={}\treject_direct_offset={}\treject_alternative_bases={}\treject_complexity={}\treject_incomplete_cfg={}\treject_loop_scope_cfg={}\treject_loop_scope_call={}\treject_loop_scope_complexity={}",
+                "machine-global-anchor\t{}\tlocalized={}\tanchors={}\tloop_scoped={}\tloop_scope_members_pruned={}\tdirect_folded={}\trebased={}\testimated_address_insts_saved={}\trolled_back={}\treject_unowned={}\treject_single_symbol={}\treject_range={}\treject_unprofitable={}\treject_direct_offset={}\treject_alternative_bases={}\treject_complexity={}\treject_incomplete_cfg={}\treject_loop_scope_cfg={}\treject_loop_scope_call={}\treject_loop_scope_complexity={}",
                 function_name,
                 global_anchor_stats.localized_addresses,
                 global_anchor_stats.anchors_created,
                 global_anchor_stats.loop_scoped_anchors,
+                global_anchor_stats.loop_scope_members_pruned,
                 global_anchor_stats.direct_accesses_folded,
                 global_anchor_stats.rebased_addresses,
                 global_anchor_stats.estimated_address_instructions_saved,
