@@ -751,6 +751,13 @@ pre-RA scheduling 之后还会做一次 compiler-owned global address 优化。
 global，`global_anchor` 最多为每个函数选择一个有界 cohort。唯一的
 load/store use 直接改成 `offset(anchor)`，其他地址 use 只改成 copy 或 `addi`；
 它不移动内存操作，不跨 section，也不为 matmul 中相距数百 KiB 的大数组强建锚点。
+如果 cohort 的全部实际 use 都位于同一个可归约、single-latch、unique-preheader
+且无 call 的自然循环内，anchor 会放在该 preheader 的终结跳转之前；这把 live range
+限制在热循环区域，避免入口 anchor 跨过 call 后被 RA 压力门禁回滚。side entry、多个
+latch、不可比较的公共 loop、不完整 Machine CFG 和 loop 内 call 都不能取得区域放置；
+其中不完整 CFG 会在任何 rewrite 前 fail closed，其他形状仍可使用原有入口放置及
+post-RA 事务回滚。直接折叠删除 preheader 内的旧地址定义后，插入边界会重新计算，
+保证 anchor 不会落到终结跳转之后。
 变换保留已局部化的 Machine baseline，并对候选与 baseline 分别运行 GreedyRA；
 候选一旦增加 spill/reload/store、frame size，或为无 call 函数新增
 callee-saved register，就整体回滚。带 call 函数最多允许一个额外 callee-save，
@@ -760,6 +767,17 @@ callee-saved register，就整体回滚。带 call 函数最多允许一个额�
 估算节省、RA 回滚和各类拒绝计数。取址 use 摘要只线性扫描
 Machine operand 一次；地址定义和被引用 global 数还有显式复杂度上限，
 超限时保守拒绝锚点搜索而不影响 `lla` 局部化。
+
+区域 anchor 在冻结的 `8868904` baseline 与 `752d7fe` candidate 上用
+`huffman-01/02/03` 做了同形状验证。三个源文件内容相同，目标 global 的 `lla`
+从 44 条降到 1 条；`huffman-01` 的 object `.text` 从 1388B 降到 1032B，反汇编
+指令从 412 条降到 324 条，GreedyRA allocated vreg 从 253 降到 210，frame 仍为
+48B，spill/reload/store/remat/split 均为 0。1 次 warmup 加 5 个测量批次、每批
+3 次执行的 QEMU SysY-time 中位数耗时分别下降 13.86%、13.71% 和 13.87%，对应
+吞吐提高 16.09%、15.89% 和 16.11%；`huffman-03` 有一个孤立计时离群点，但中位数
+与另两个同源样例一致。baseline/candidate 编译器 SHA-256 分别为
+`3b092b8c...`/`ab40db2d...`，汇编 SHA-256 分别为
+`8f4f0a75...`/`f5cfdedf...`。这些 QEMU 数字只作为迭代信号，BOOM v3 仍需独立验证。
 
 spill rewrite 会先识别可 rematerialize 的 spilled value。当前接受单一定义的
 `pseudo.loadimm`，以及单 use 的 `pseudo.loadaddr` / `pseudo.frameaddr`：rewrite
