@@ -538,11 +538,10 @@ fn collect_copy_pairs(function: &MachineFunction) -> Vec<CopyPair> {
         for (inst_index, inst) in block.insts.iter().enumerate() {
             match inst.opcode {
                 MachineOpcode::Pseudo(PseudoOpcode::Copy) => {
-                    if inst.implicit_uses.is_empty()
-                        && inst.implicit_defs.is_empty()
-                        && let [dst, src] = inst.operands.as_slice()
-                    {
-                        collect_copy_pair(block_id, inst_index, dst, src, &mut pairs);
+                    if inst.implicit_uses.is_empty() && inst.implicit_defs.is_empty() {
+                        if let [dst, src] = inst.operands.as_slice() {
+                            collect_copy_pair(block_id, inst_index, dst, src, &mut pairs);
+                        }
                     }
                 }
                 MachineOpcode::Rv(_) | MachineOpcode::Pseudo(_) => {}
