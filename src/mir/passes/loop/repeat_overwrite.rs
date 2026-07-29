@@ -9,12 +9,9 @@ use crate::mir::analysis::{LoopId, NaturalLoop};
 use crate::mir::core::expr::{
     binary_i32, const_i32, copy_local, local_address_is_taken, operand_const_i32, operand_local,
 };
-use crate::mir::core::loop_facts::{LoopExitFacts, LoopRegion};
+use crate::mir::core::loop_facts::{LoopExitFacts, LoopRegion, loop_defined_locals};
 use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm};
-use crate::mir::core::visit::{
-    statement_def_place, statement_reads_local, terminator_reads_local, visit_statement_use_locals,
-    visit_terminator_use_locals,
-};
+use crate::mir::core::visit::{statement_def_place, statement_reads_local, terminator_reads_local};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
@@ -261,11 +258,19 @@ fn plan_rewrite(
     let region = find_rect_reset(function, global_objects, analyses, &counted, &domains)
         .ok_or(Reject::Reset)?;
     counters.inc("rect_resets_found");
-    if !iteration_scalars_are_fresh(function, analyses, &counted) {
-        return Err(Reject::Scalar);
-    }
+    let assigned = loop_defined_locals(function, &counted.blocks).map_err(|_| Reject::Scalar)?;
     let exit_facts = LoopExitFacts::get_or_compute(exit_facts, function, analyses.cfg());
-    if assigned_locals_are_dead_on_exit(function, &counted, &outer_region, exit_facts).is_none() {
+    if assigned
+        .iter()
+        .any(|local| *local != counted.induction && exit_facts.is_live_at(counted.body, *local))
+        || !exit_facts.all_unobservable_out(
+            &outer_region,
+            assigned
+                .iter()
+                .copied()
+                .filter(|local| *local != counted.induction),
+        )
+    {
         return Err(Reject::Scalar);
     }
 
@@ -1139,178 +1144,6 @@ fn bound_is_available_at_preheader(
             .dom()
             .dominates(*definition_block, counted.preheader)
     }
-}
-
-fn iteration_scalars_are_fresh(
-    function: &MirFunction,
-    analyses: &AnalysisSnapshot,
-    counted: &RepeatLoop,
-) -> bool {
-    // Treat the outer header as a data-flow cut and require every local written
-    // in the repeated region to be must-defined again before its first use on
-    // every body path. This rules out loop-carried scalar state without
-    // needing scalar SSA, including values carried by nested-loop backedges.
-    let mut assigned = BTreeSet::new();
-    for block_id in &counted.blocks {
-        let Some(block) = function.blocks.get(*block_id) else {
-            return false;
-        };
-        for statement in &block.statements {
-            if let Some(Place::Local(local)) = statement_def_place(statement) {
-                if *local != counted.induction {
-                    assigned.insert(*local);
-                }
-            }
-        }
-        if let Terminator::Call {
-            destination: Some(Place::Local(local)),
-            ..
-        } = block.terminator
-        {
-            assigned.insert(local);
-        }
-    }
-    if assigned
-        .iter()
-        .any(|local| local_address_is_taken(function, *local))
-    {
-        return false;
-    }
-
-    let body_blocks = counted
-        .blocks
-        .iter()
-        .copied()
-        .filter(|block| *block != counted.header)
-        .collect::<Vec<_>>();
-    let universe = assigned.clone();
-    let mut in_sets = body_blocks
-        .iter()
-        .copied()
-        .map(|block| (block, universe.clone()))
-        .collect::<BTreeMap<_, _>>();
-    in_sets.insert(counted.body, BTreeSet::new());
-
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for block_id in &body_blocks {
-            let next = if *block_id == counted.body {
-                BTreeSet::new()
-            } else {
-                let predecessors = analyses
-                    .cfg()
-                    .predecessors(*block_id)
-                    .iter()
-                    .copied()
-                    .filter(|pred| counted.blocks.contains(pred) && *pred != counted.header)
-                    .collect::<Vec<_>>();
-                let Some((first, rest)) = predecessors.split_first() else {
-                    return false;
-                };
-                let mut intersection = transfer_defs(
-                    function,
-                    *first,
-                    in_sets.get(first).cloned().unwrap_or_default(),
-                    &assigned,
-                );
-                for predecessor in rest {
-                    let outgoing = transfer_defs(
-                        function,
-                        *predecessor,
-                        in_sets.get(predecessor).cloned().unwrap_or_default(),
-                        &assigned,
-                    );
-                    intersection.retain(|local| outgoing.contains(local));
-                }
-                intersection
-            };
-            if in_sets.get(block_id) != Some(&next) {
-                in_sets.insert(*block_id, next);
-                changed = true;
-            }
-        }
-    }
-
-    body_blocks.into_iter().all(|block_id| {
-        let Some(block) = function.blocks.get(block_id) else {
-            return false;
-        };
-        let mut available = in_sets.get(&block_id).cloned().unwrap_or_default();
-        for statement in &block.statements {
-            let mut valid = true;
-            visit_statement_use_locals(statement, &mut |local| {
-                if assigned.contains(&local) && !available.contains(&local) {
-                    valid = false;
-                }
-            });
-            if !valid {
-                return false;
-            }
-            if let Some(Place::Local(local)) = statement_def_place(statement) {
-                if assigned.contains(local) {
-                    available.insert(*local);
-                }
-            }
-        }
-        let mut valid = true;
-        visit_terminator_use_locals(&block.terminator, &mut |local| {
-            if assigned.contains(&local) && !available.contains(&local) {
-                valid = false;
-            }
-        });
-        valid
-    })
-}
-
-fn transfer_defs(
-    function: &MirFunction,
-    block_id: BasicBlockId,
-    mut available: BTreeSet<LocalId>,
-    assigned: &BTreeSet<LocalId>,
-) -> BTreeSet<LocalId> {
-    let Some(block) = function.blocks.get(block_id) else {
-        return BTreeSet::new();
-    };
-    for statement in &block.statements {
-        if let Some(Place::Local(local)) = statement_def_place(statement) {
-            if assigned.contains(local) {
-                available.insert(*local);
-            }
-        }
-    }
-    if let Terminator::Call {
-        destination: Some(Place::Local(local)),
-        ..
-    } = block.terminator
-    {
-        if assigned.contains(&local) {
-            available.insert(local);
-        }
-    }
-    available
-}
-
-fn assigned_locals_are_dead_on_exit(
-    function: &MirFunction,
-    counted: &RepeatLoop,
-    region: &LoopRegion,
-    exit_facts: &LoopExitFacts,
-) -> Option<()> {
-    let mut assigned = BTreeSet::new();
-    for block_id in &counted.blocks {
-        let block = function.blocks.get(*block_id)?;
-        for statement in &block.statements {
-            if let Some(Place::Local(local)) = statement_def_place(statement) {
-                if *local != counted.induction {
-                    assigned.insert(*local);
-                }
-            }
-        }
-    }
-    exit_facts
-        .all_unobservable_out(region, assigned.iter().copied())
-        .then_some(())
 }
 
 fn apply_rewrite(function: &mut MirFunction, rewrite: &Rewrite) -> Result<(), CompileError> {
