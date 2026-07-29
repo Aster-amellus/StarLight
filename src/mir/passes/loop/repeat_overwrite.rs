@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::error::CompileError;
 use crate::hir::ScalarType;
-use crate::mir::analysis::affine::AffineMemoryAccess;
+use crate::mir::analysis::affine::{AffineMemoryAccess, AffineResolver};
 use crate::mir::analysis::alias::MemoryBase;
 use crate::mir::analysis::scev::ScevValue;
 use crate::mir::analysis::{LoopId, NaturalLoop};
@@ -482,7 +482,7 @@ fn parse_loop_domain(
     if control.step != 1 {
         return None;
     }
-    let lower = loop_lower_bound(function, control.preheader, control.induction)?;
+    let lower = loop_lower_bound(function, analyses, control.preheader, control.induction)?;
     if !induction_update_is_closed(function, &control, local_counts) {
         return None;
     }
@@ -504,73 +504,30 @@ fn parse_loop_domain(
 
 fn loop_lower_bound(
     function: &MirFunction,
+    analyses: &AnalysisSnapshot,
     preheader: BasicBlockId,
     induction: LocalId,
 ) -> Option<LowerBound> {
-    let block = function.blocks.get(preheader)?;
-    let definitions = block
-        .statements
-        .iter()
-        .enumerate()
-        .filter_map(|(index, statement)| match statement {
-            Statement::Assign {
-                place: Place::Local(local),
-                rvalue,
-            } if *local == induction => Some((index, rvalue)),
-            _ => None,
-        })
+    let variables = analyses
+        .scev()
+        .add_recs()
+        .map(|add_rec| add_rec.local)
+        .filter(|local| *local != induction)
         .collect::<Vec<_>>();
-    let [(index, rvalue)] = definitions.as_slice() else {
-        return None;
-    };
-    resolve_lower_bound(&block.statements[..*index], rvalue, 0)
-}
-
-fn resolve_lower_bound(
-    previous: &[Statement],
-    rvalue: &Rvalue,
-    depth: usize,
-) -> Option<LowerBound> {
-    if depth > 4 {
-        return None;
-    }
-    if matches!(rvalue, Rvalue::Use(value) if operand_const_i32(value) == Some(0)) {
+    let expression = AffineResolver::at_block_end(function, analyses.dom(), preheader)?
+        .resolve(induction, &variables)?;
+    if expression.is_constant() && expression.constant_value() == 0 {
         return Some(LowerBound::Zero);
     }
-    if let Rvalue::Binary {
-        op: MirBinaryOp::Add,
-        lhs,
-        rhs,
-        ty: ScalarType::I32,
-    } = rvalue
-    {
-        if let (Some(parent), Some(offset)) = (operand_local(lhs), operand_const_i32(rhs)) {
-            return (offset >= 0).then_some(LowerBound::ParentPlus { parent, offset });
-        }
-        if let (Some(offset), Some(parent)) = (operand_const_i32(lhs), operand_local(rhs)) {
-            return (offset >= 0).then_some(LowerBound::ParentPlus { parent, offset });
-        }
-    }
-    let Rvalue::Use(value) = rvalue else {
+    let locals = expression.locals();
+    let [parent] = locals.as_slice() else {
         return None;
     };
-    let local = operand_local(value)?;
-    previous
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(|(definition_index, statement)| {
-            let Statement::Assign {
-                place: Place::Local(destination),
-                rvalue,
-            } = statement
-            else {
-                return None;
-            };
-            (*destination == local)
-                .then(|| resolve_lower_bound(&previous[..definition_index], rvalue, depth + 1))
-                .flatten()
-        })
+    let offset = i32::try_from(expression.constant_value()).ok()?;
+    (expression.coeff(*parent) == 1 && offset >= 0).then_some(LowerBound::ParentPlus {
+        parent: *parent,
+        offset,
+    })
 }
 
 fn stable_bound(
