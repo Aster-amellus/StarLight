@@ -232,37 +232,27 @@ impl MachineCfgFacts {
         if !machine_cfg_matches_explicit_successors(function) {
             return None;
         }
-        let mut reachable = BTreeSet::new();
-        let mut successors = BTreeMap::new();
-        let mut worklist = VecDeque::from([function.entry]);
-        while let Some(block) = worklist.pop_front() {
-            if !reachable.insert(block) {
-                continue;
-            }
-            let block_data = function.blocks.get(block)?;
-            let block_successors = function.block_successors(block_data);
-            for successor in &block_successors {
-                if function.blocks.get(*successor).is_none() {
-                    return None;
-                }
-                if !reachable.contains(successor) {
-                    worklist.push_back(*successor);
-                }
-            }
-            successors.insert(block, block_successors);
-        }
+        Self::from_bounded_cfg(function)
+    }
 
-        let mut predecessors = reachable
+    /// Builds the exact bounded CFG consumed by liveness and register
+    /// allocation, even when earlier explicit branches are not representable.
+    pub(super) fn from_bounded_cfg(function: &MachineFunction) -> Option<Self> {
+        let successors = function
+            .blocks
             .iter()
-            .copied()
-            .map(|block| (block, Vec::new()))
+            .map(|(block, data)| (block, function.block_successors(data)))
+            .collect::<BTreeMap<_, _>>();
+        let mut predecessors = function
+            .blocks
+            .iter()
+            .map(|(block, _)| (block, Vec::new()))
             .collect::<BTreeMap<_, _>>();
         for (block, block_successors) in &successors {
             for successor in block_successors {
-                if let Some(entries) = predecessors.get_mut(successor) {
-                    if !entries.contains(block) {
-                        entries.push(*block);
-                    }
+                let entries = predecessors.get_mut(successor)?;
+                if !entries.contains(block) {
+                    entries.push(*block);
                 }
             }
         }
@@ -270,12 +260,25 @@ impl MachineCfgFacts {
             entries.sort_by_key(|block| block.raw());
         }
 
-        let mut dominators = reachable
-            .iter()
-            .copied()
+        let mut reachable = BTreeSet::new();
+        let mut worklist = VecDeque::from([function.entry]);
+        while let Some(block) = worklist.pop_front() {
+            if !reachable.insert(block) {
+                continue;
+            }
+            for successor in successors.get(&block)? {
+                if !reachable.contains(successor) {
+                    worklist.push_back(*successor);
+                }
+            }
+        }
+
+        let mut dominators = function
+            .blocks
+            .ids()
             .map(|block| {
-                let initial = if block == function.entry {
-                    BTreeSet::from([function.entry])
+                let initial = if block == function.entry || !reachable.contains(&block) {
+                    BTreeSet::from([block])
                 } else {
                     reachable.clone()
                 };
@@ -289,13 +292,16 @@ impl MachineCfgFacts {
                 .copied()
                 .filter(|block| *block != function.entry)
             {
-                let block_predecessors = predecessors.get(&block)?;
-                let mut next = if let Some(first) = block_predecessors.first() {
+                let mut block_predecessors = predecessors
+                    .get(&block)?
+                    .iter()
+                    .filter(|predecessor| reachable.contains(predecessor));
+                let mut next = if let Some(first) = block_predecessors.next() {
                     dominators.get(first)?.clone()
                 } else {
                     BTreeSet::new()
                 };
-                for predecessor in block_predecessors.iter().skip(1) {
+                for predecessor in block_predecessors {
                     let predecessor_dominators = dominators.get(predecessor)?;
                     next.retain(|candidate| predecessor_dominators.contains(candidate));
                 }
@@ -319,17 +325,42 @@ impl MachineCfgFacts {
     }
 
     pub(super) fn successors(&self, block: MachineBlockId) -> &[MachineBlockId] {
+        if !self.reachable.contains(&block) {
+            return &[];
+        }
         self.successors.get(&block).map_or(&[], Vec::as_slice)
     }
 
     pub(super) fn predecessors(&self, block: MachineBlockId) -> &[MachineBlockId] {
+        if !self.reachable.contains(&block) {
+            return &[];
+        }
         self.predecessors.get(&block).map_or(&[], Vec::as_slice)
     }
 
     pub(super) fn dominates(&self, dominator: MachineBlockId, block: MachineBlockId) -> bool {
-        self.dominators
-            .get(&block)
-            .is_some_and(|dominators| dominators.contains(&dominator))
+        self.reachable.contains(&block)
+            && self.dominates_including_unreachable_self(dominator, block)
+    }
+
+    pub(super) fn loop_nesting_depths(&self) -> BTreeMap<MachineBlockId, u32> {
+        let mut depths = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        for (latch, successors) in &self.successors {
+            for header in successors {
+                if !self.dominates_including_unreachable_self(*header, *latch) {
+                    continue;
+                }
+                let blocks = self.natural_loop_blocks(*header, *latch);
+                if !seen.insert(blocks.clone()) {
+                    continue;
+                }
+                for block in blocks {
+                    *depths.entry(block).or_insert(0) += 1;
+                }
+            }
+        }
+        depths
     }
 
     /// Reachable blocks in deterministic identifier order.
@@ -378,6 +409,34 @@ impl MachineCfgFacts {
             .copied()
             .filter(|block| self.dominates(dominator, *block))
             .collect()
+    }
+
+    fn dominates_including_unreachable_self(
+        &self,
+        dominator: MachineBlockId,
+        block: MachineBlockId,
+    ) -> bool {
+        self.dominators
+            .get(&block)
+            .is_some_and(|dominators| dominators.contains(&dominator))
+    }
+
+    fn natural_loop_blocks(
+        &self,
+        header: MachineBlockId,
+        latch: MachineBlockId,
+    ) -> BTreeSet<MachineBlockId> {
+        let mut blocks = BTreeSet::from([header]);
+        let mut worklist = vec![latch];
+        while let Some(block) = worklist.pop() {
+            if !blocks.insert(block) {
+                continue;
+            }
+            if let Some(predecessors) = self.predecessors.get(&block) {
+                worklist.extend(predecessors.iter().copied());
+            }
+        }
+        blocks
     }
 }
 

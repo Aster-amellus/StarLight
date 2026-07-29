@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::time::Instant;
 
+use super::frame::MachineCfgFacts;
 use super::{
     MachineAllocationInterference, MachineAllocationMatrix, MachineBlockId, MachineFunction,
     MachineLiveInterval, MachineOpcode, MachineOperand, MachineReg, MachineVRegId, PhysReg,
@@ -1254,29 +1255,10 @@ pub(super) fn estimate_machine_block_frequency(
         return uniform_machine_block_frequency(function);
     }
 
-    let successors = machine_successors(function);
-    let predecessors = machine_predecessors(function, &successors);
-    let reachable = reachable_machine_blocks(function, &successors);
-    let dominators = machine_dominators(function, &predecessors, &reachable);
-    let mut loop_depths = BTreeMap::<u32, u32>::new();
-    let mut seen_loops = BTreeSet::<Vec<u32>>::new();
-
-    for (latch_raw, targets) in &successors {
-        let latch = MachineBlockId::from_raw(*latch_raw);
-        for header in targets {
-            if !dominates(&dominators, *header, latch) {
-                continue;
-            }
-            let loop_blocks = natural_machine_loop_blocks(*header, latch, &predecessors);
-            let signature = loop_blocks.iter().copied().collect::<Vec<_>>();
-            if !seen_loops.insert(signature) {
-                continue;
-            }
-            for block in loop_blocks {
-                *loop_depths.entry(block).or_insert(0) += 1;
-            }
-        }
-    }
+    let Some(cfg) = MachineCfgFacts::from_bounded_cfg(function) else {
+        return uniform_machine_block_frequency(function);
+    };
+    let loop_depths = cfg.loop_nesting_depths();
 
     let weights = function
         .blocks
@@ -1284,7 +1266,7 @@ pub(super) fn estimate_machine_block_frequency(
         .map(|(block, _)| {
             (
                 block.raw(),
-                loop_depth_weight(loop_depths.get(&block.raw()).copied().unwrap_or(0)),
+                loop_depth_weight(loop_depths.get(&block).copied().unwrap_or(0)),
             )
         })
         .collect();
@@ -1300,136 +1282,6 @@ fn uniform_machine_block_frequency(function: &MachineFunction) -> MachineBlockFr
             .map(|(block, _)| (block.raw(), 1))
             .collect(),
     }
-}
-
-fn machine_successors(function: &MachineFunction) -> BTreeMap<u32, Vec<MachineBlockId>> {
-    function
-        .blocks
-        .iter()
-        .map(|(block_id, block)| (block_id.raw(), function.block_successors(block)))
-        .collect()
-}
-
-fn machine_predecessors(
-    function: &MachineFunction,
-    successors: &BTreeMap<u32, Vec<MachineBlockId>>,
-) -> BTreeMap<u32, Vec<MachineBlockId>> {
-    let mut predecessors = function
-        .blocks
-        .iter()
-        .map(|(block_id, _)| (block_id.raw(), Vec::new()))
-        .collect::<BTreeMap<_, _>>();
-    for (block_raw, targets) in successors {
-        let block = MachineBlockId::from_raw(*block_raw);
-        for target in targets {
-            predecessors.entry(target.raw()).or_default().push(block);
-        }
-    }
-    predecessors
-}
-
-fn reachable_machine_blocks(
-    function: &MachineFunction,
-    successors: &BTreeMap<u32, Vec<MachineBlockId>>,
-) -> BTreeSet<u32> {
-    let mut reachable = BTreeSet::new();
-    let mut stack = vec![function.entry];
-    while let Some(block) = stack.pop() {
-        if !reachable.insert(block.raw()) {
-            continue;
-        }
-        if let Some(targets) = successors.get(&block.raw()) {
-            stack.extend(targets.iter().copied());
-        }
-    }
-    reachable
-}
-
-fn machine_dominators(
-    function: &MachineFunction,
-    predecessors: &BTreeMap<u32, Vec<MachineBlockId>>,
-    reachable: &BTreeSet<u32>,
-) -> BTreeMap<u32, BTreeSet<u32>> {
-    let mut dominators = BTreeMap::new();
-    for (block_id, _) in function.blocks.iter() {
-        let block_raw = block_id.raw();
-        if block_id == function.entry {
-            dominators.insert(block_raw, BTreeSet::from([block_raw]));
-        } else if reachable.contains(&block_raw) {
-            dominators.insert(block_raw, reachable.clone());
-        } else {
-            dominators.insert(block_raw, BTreeSet::from([block_raw]));
-        }
-    }
-
-    loop {
-        let mut changed = false;
-        for block_raw in reachable.iter().copied() {
-            if block_raw == function.entry.raw() {
-                continue;
-            }
-            let reachable_preds = predecessors
-                .get(&block_raw)
-                .into_iter()
-                .flatten()
-                .filter(|pred| reachable.contains(&pred.raw()))
-                .collect::<Vec<_>>();
-
-            let mut next = if reachable_preds.is_empty() {
-                BTreeSet::new()
-            } else {
-                reachable.clone()
-            };
-            for pred in reachable_preds {
-                let Some(pred_dominators) = dominators.get(&pred.raw()) else {
-                    continue;
-                };
-                next = next
-                    .intersection(pred_dominators)
-                    .copied()
-                    .collect::<BTreeSet<_>>();
-            }
-            next.insert(block_raw);
-
-            if dominators.get(&block_raw) != Some(&next) {
-                dominators.insert(block_raw, next);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    dominators
-}
-
-fn dominates(
-    dominators: &BTreeMap<u32, BTreeSet<u32>>,
-    dominator: MachineBlockId,
-    block: MachineBlockId,
-) -> bool {
-    dominators
-        .get(&block.raw())
-        .is_some_and(|blocks| blocks.contains(&dominator.raw()))
-}
-
-fn natural_machine_loop_blocks(
-    header: MachineBlockId,
-    latch: MachineBlockId,
-    predecessors: &BTreeMap<u32, Vec<MachineBlockId>>,
-) -> BTreeSet<u32> {
-    let mut loop_blocks = BTreeSet::from([header.raw()]);
-    let mut stack = vec![latch];
-    while let Some(block) = stack.pop() {
-        if !loop_blocks.insert(block.raw()) {
-            continue;
-        }
-        if let Some(preds) = predecessors.get(&block.raw()) {
-            stack.extend(preds.iter().copied());
-        }
-    }
-    loop_blocks
 }
 
 fn loop_depth_weight(depth: u32) -> u32 {
@@ -1473,6 +1325,8 @@ fn interval_length(interval: &MachineLiveInterval) -> u32 {
 mod tests {
     use super::*;
     use crate::codegen::riscv::machine::target::{S1, S2};
+    use crate::codegen::riscv::machine::{MachineInst, RvOpcode};
+    use crate::hir::SymbolId;
 
     #[test]
     fn callee_saved_compaction_preserves_each_satisfied_copy_edge() {
@@ -1491,5 +1345,44 @@ mod tests {
 
         let broken_physical_edge = BTreeMap::from([(lhs.raw(), S2), (rhs.raw(), S2)]);
         assert!(!affinity.preserves_satisfied_edges(&original, &broken_physical_edge));
+    }
+
+    #[test]
+    fn block_frequency_uses_the_same_bounded_cfg_as_liveness() {
+        let mut function = MachineFunction::new(SymbolId::from_raw(0), "sparse");
+        let header = function.append_block(Some("header".to_string()));
+        let sparse_target = function.append_block(Some("sparse".to_string()));
+
+        function.append_inst(function.entry, jump(sparse_target));
+        function.append_inst(
+            function.entry,
+            MachineInst::new(MachineOpcode::Rv(RvOpcode::Addi), Vec::new()),
+        );
+        function.append_inst(function.entry, jump(header));
+        function.append_inst(header, jump(header));
+
+        assert!(MachineCfgFacts::new(&function).is_none());
+        let frequency = estimate_machine_block_frequency(&function);
+        assert_eq!(frequency.block_weight(function.entry), 1);
+        assert_eq!(frequency.block_weight(header), 10);
+        assert_eq!(frequency.block_weight(sparse_target), 1);
+    }
+
+    #[test]
+    fn block_frequency_preserves_unreachable_self_loop_weight() {
+        let mut function = MachineFunction::new(SymbolId::from_raw(0), "unreachable");
+        let dead_loop = function.append_block(Some("dead".to_string()));
+        function.append_inst(dead_loop, jump(dead_loop));
+
+        let frequency = estimate_machine_block_frequency(&function);
+        assert_eq!(frequency.block_weight(function.entry), 1);
+        assert_eq!(frequency.block_weight(dead_loop), 10);
+    }
+
+    fn jump(target: MachineBlockId) -> MachineInst {
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Jal),
+            vec![MachineOperand::block(target)],
+        )
     }
 }

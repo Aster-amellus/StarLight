@@ -432,3 +432,14 @@ silently stop processing unreachable regions. All 134 backend tests pass, and
 all 60 verifier-enabled performance assemblies and pass counters match
 `6db507f`. Production Rust is 53,160 code lines by `cloc`, 37 below the direct
 baseline.
+
+The Machine bounded-CFG tranche made spill weighting consume the same CFG
+facts as legality transforms without conflating their contracts. Strict
+consumers still reject an explicit branch edge that liveness cannot represent;
+register allocation requests the bounded terminator CFG directly. Both modes
+now share predecessor, reachability, dominator, and natural-loop construction.
+Reachable-block dominance filters unreachable predecessors, while the
+historical unreachable-self-loop weight remains intact. Focused tests pin both
+that behavior and sparse-switch weighting. All 134 backend tests pass, and all
+60 verifier-enabled performance assemblies and pass counters match `05c9041`.
+Production Rust is 53,111 code lines by `cloc`, 49 below the direct baseline.
