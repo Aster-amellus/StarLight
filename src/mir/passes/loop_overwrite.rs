@@ -156,7 +156,16 @@ fn find_candidate(
     if !block_statements_are_local_and_side_effect_free(function, latch_block) {
         return None;
     }
-    let update_index = induction_decrement_index(latch_block, counted.induction)?;
+    let update_index = *counted.induction_update_statements.last()?;
+    if !matches!(
+        latch_block.statements.get(update_index),
+        Some(Statement::Assign {
+            place: Place::Local(local),
+            ..
+        }) if *local == counted.induction
+    ) {
+        return None;
+    }
     let region = LoopRegion::from_natural_loop(function, analyses.cfg(), natural_loop)?;
     let loop_defs = loop_defined_locals(function, region.blocks()).ok()?;
     let exit_facts = LoopExitFacts::new(function, analyses.cfg());
@@ -233,62 +242,6 @@ fn local_is_plain_value(function: &MirFunction, local: LocalId) -> bool {
         .locals
         .get(local)
         .is_some_and(|decl| decl.object.is_none() && decl.ty != MirType::Void)
-}
-
-fn induction_decrement_index(block: &BasicBlock, induction: LocalId) -> Option<usize> {
-    let (index, statement) = block.statements.iter().enumerate().next_back()?;
-    let Statement::Assign {
-        place: Place::Local(dst),
-        rvalue,
-    } = statement
-    else {
-        return None;
-    };
-    if *dst != induction {
-        return None;
-    }
-    if assignment_is_induction_minus_one(rvalue, induction, &block.statements[..index]) {
-        Some(index)
-    } else {
-        None
-    }
-}
-
-fn assignment_is_induction_minus_one(
-    rvalue: &Rvalue,
-    induction: LocalId,
-    previous: &[Statement],
-) -> bool {
-    if rvalue_is_induction_minus_one(rvalue, induction) {
-        return true;
-    }
-    let Rvalue::Use(operand) = rvalue else {
-        return false;
-    };
-    let Some(local) = operand_local(operand) else {
-        return false;
-    };
-    previous.iter().rev().any(|statement| {
-        matches!(
-            statement,
-            Statement::Assign {
-                place: Place::Local(dst),
-                rvalue,
-            } if *dst == local && rvalue_is_induction_minus_one(rvalue, induction)
-        )
-    })
-}
-
-fn rvalue_is_induction_minus_one(rvalue: &Rvalue, induction: LocalId) -> bool {
-    matches!(
-        rvalue,
-        Rvalue::Binary {
-            op: MirBinaryOp::Sub,
-            lhs,
-            rhs,
-            ty: crate::hir::ScalarType::I32,
-        } if operand_local(lhs) == Some(induction) && operand_const_i32(rhs) == Some(1)
-    )
 }
 
 fn induction_has_nonnegative_entry_def(

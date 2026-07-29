@@ -10100,6 +10100,9 @@ fn loop_overwrite_elim_keeps_only_final_readonly_call_iteration() {
     let rem = push_temp_i32_local(&mut main_locals, "rem");
     let ans = push_i32_local(&mut main_locals, "ans");
     let dec = push_temp_i32_local(&mut main_locals, "dec");
+    let dec_copies = (0..6)
+        .map(|index| push_temp_i32_local(&mut main_locals, &format!("dec_copy{index}")))
+        .collect::<Vec<_>>();
 
     let mut main_blocks = Arena::new();
     main_blocks.push(BasicBlock {
@@ -10141,25 +10144,34 @@ fn loop_overwrite_elim_keeps_only_final_readonly_call_iteration() {
             target: BasicBlockId::from_raw(4),
         },
     });
+    let mut latch_statements = vec![
+        Statement::Assign {
+            place: Place::Local(rem),
+            rvalue: binary_i32(MirBinaryOp::Rem, copy_local(call_result), const_i32(7)),
+        },
+        Statement::Assign {
+            place: Place::Local(ans),
+            rvalue: Rvalue::Use(copy_local(rem)),
+        },
+        Statement::Assign {
+            place: Place::Local(dec),
+            rvalue: binary_i32(MirBinaryOp::Sub, copy_local(n), const_i32(1)),
+        },
+    ];
+    let mut copied_dec = dec;
+    for dec_copy in dec_copies {
+        latch_statements.push(Statement::Assign {
+            place: Place::Local(dec_copy),
+            rvalue: Rvalue::Use(copy_local(copied_dec)),
+        });
+        copied_dec = dec_copy;
+    }
+    latch_statements.push(Statement::Assign {
+        place: Place::Local(n),
+        rvalue: Rvalue::Use(copy_local(copied_dec)),
+    });
     main_blocks.push(BasicBlock {
-        statements: vec![
-            Statement::Assign {
-                place: Place::Local(rem),
-                rvalue: binary_i32(MirBinaryOp::Rem, copy_local(call_result), const_i32(7)),
-            },
-            Statement::Assign {
-                place: Place::Local(ans),
-                rvalue: Rvalue::Use(copy_local(rem)),
-            },
-            Statement::Assign {
-                place: Place::Local(dec),
-                rvalue: binary_i32(MirBinaryOp::Sub, copy_local(n), const_i32(1)),
-            },
-            Statement::Assign {
-                place: Place::Local(n),
-                rvalue: Rvalue::Use(copy_local(dec)),
-            },
-        ],
+        statements: latch_statements,
         terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
     });
     main_blocks.push(BasicBlock {
@@ -10218,7 +10230,7 @@ fn loop_overwrite_elim_keeps_only_final_readonly_call_iteration() {
     assert_eq!(args, &vec![const_i32(1)]);
     let latch = test_block(main_function, 4);
     assert_eq!(
-        latch.statements[3],
+        latch.statements[9],
         Statement::Assign {
             place: Place::Local(n),
             rvalue: Rvalue::Use(const_i32(0)),
