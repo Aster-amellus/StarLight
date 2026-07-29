@@ -1301,20 +1301,25 @@ RISC-V backend: target-specific peephole and ABI lowering
   wall-time 从 106.678ms 降到 42.881ms（耗时 -59.8%，约 2.49×），最终版同编译器
   开关 A/B 的静态汇编从 686 条降到 569 条，所有函数保持 0 spill/reload/store；可用
   `STARLIGHT_DISABLE_LOOP_BITWISE_DIGIT_REDUCTION` 独立二分；
-- `LoopStencilInteriorVersioning` / `loop-stencil-interior-versioning`：识别严格的
-  四层 `row/column/kernel-row/kernel-column` 奇数方形 stencil，把每个输出点版本化
-  为 check-free interior tap loop 与原 boundary-checked slow loop。它只接受四个
-  0-based unit induction、相同 row/column bound、相同常量奇数 kernel extent、
-  精确 `rr = row + kr - pad` / `cc = column + kc - pad`、完整的四个短路 bounds
-  guard，以及 `extent = 2 * pad + 1`。dispatch 必须先证明 `N >= extent`，之后才
-  计算 `N - pad`；`pad <= row,column < N-pad` 与 tap 域共同证明 fast path 中四个
-  坐标 branch 可全部删除。slow path 原样保留 small-N 和边界语义；clone statement
-  数、dispatch live pressure 和 guard local 的唯一 def/use 都有硬门槛；直接常量
+- `LoopStencilInteriorVersioning` / `loop-stencil-interior-versioning`：对严格的
+  四层 `row/column/window-row/window-column` counted loop，把每个输出坐标版本化为
+  check-free interior window 与原 boundary-checked slow path。它只依赖四个
+  0-based unit induction、相同 row/column bound、相同常量 window extent、完整的
+  四个短路 bounds guard，以及 use-point affine 恢复得到的
+  `coord = outer + inner + offset`；不再匹配 MAC、零 accumulator initializer、
+  固定 output store 或 statement 名称。令
+  `lower = -offset`、`upper = extent - 1 + offset`，仅要求两个 margin 非负；
+  因而偶数和非对称 window 同样合法。dispatch 先证明 `N >= extent`，之后才计算
+  `N - upper`；`lower <= row,column < N-upper` 与 inner 域共同证明 fast path
+  中四个坐标 branch 恒真。action body、inner initializer 和 outer latch 沿互斥路径
+  原样复用或克隆，正确性来自 `PerfectCountedLoopNest` 的控制/loop-closed contract，
+  而不是计算 idiom 外观。slow path 保留 small-N 和边界语义；clone statement 数、
+  dispatch live pressure 和 guard local 的唯一 def/use 都有硬门槛；直接常量
   `N < extent` 会在 clone 前作为空 fast domain 拒绝。坐标 affine 展开保留 statement
   位置，同 block 依赖必须先定义后使用；片段外常量必须是函数内唯一 reaching def，
   且在同 block 位于 use 前或从其他 block 严格支配 use。compiler-owned marker 绑定到
   原 slow nest 的 unique-preheader/dispatch edge，保证 pass 重入时不会重复
-  版本化，同时不阻止同一函数中的另一个独立 stencil；
+  版本化，同时不阻止同一函数中的另一个独立 window；
 - `LoopStrengthReduce` / `loop-reduce`：在可证明安全的循环中把重复数组地址计算
   降成递推地址，当前覆盖保守的自然循环、部分条件 latch、邻接 index 和
   `row + col` 这类 loop-invariant prefix flat index，也接受正整数常量 scale

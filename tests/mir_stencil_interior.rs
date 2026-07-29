@@ -19,7 +19,7 @@ const MARKER_PREFIX: &str = ".stencil.interior.condition";
 const UPPER_NAME: &str = ".stencil.interior.upper";
 
 #[test]
-fn versions_generic_odd_stencils_and_builds_a_bounds_free_fast_loop() {
+fn versions_symmetric_affine_windows_and_builds_a_bounds_free_fast_loop() {
     for (extent, pad) in [(3, 1), (5, 2)] {
         let mut program = prepare_program(&stencil_source(extent, pad, FULL_GUARD, ""));
         let before_blocks = function_named(&program, "stencil").blocks.len();
@@ -58,15 +58,53 @@ fn versions_generic_odd_stencils_and_builds_a_bounds_free_fast_loop() {
 }
 
 #[test]
-fn rejects_even_extent_and_mismatched_symmetric_padding() {
+fn versions_affine_guarded_body_without_mac_or_zero_accumulator_idioms() {
+    let source = stencil_source(5, 2, FULL_GUARD, "")
+        .replace("int sum = 0;", "int sum = 7;")
+        .replace(
+            "Input[rr * n + cc] * Kernel[kr * 5 + kc]",
+            "Input[rr * n + cc] + Kernel[kr * 5 + kc]",
+        );
+    assert!(
+        source.contains("int sum = 7;")
+            && source.contains("Input[rr * n + cc] + Kernel[kr * 5 + kc]")
+    );
+    let mut program = prepare_program(&source);
+
+    let context = run_stencil_versioning(&mut program);
+
+    assert_eq!(
+        context.stats.counter(PASS_NAME, "rewrites"),
+        1,
+        "generic guarded body rejection counters: {}",
+        rejection_summary(&context)
+    );
+    if let Err(error) = verify_mir_program(&program) {
+        panic!("generic guarded body failed verification: {error}");
+    }
+}
+
+#[test]
+fn versions_even_and_asymmetric_affine_windows() {
     let cases = [(4, 1), (5, 1)];
     for (extent, pad) in cases {
         let mut program = prepare_program(&stencil_source(extent, pad, FULL_GUARD, ""));
-        let before = function_named(&program, "stencil").blocks.len();
         let context = run_stencil_versioning(&mut program);
-        assert_eq!(context.stats.counter(PASS_NAME, "rewrites"), 0);
-        assert_eq!(function_named(&program, "stencil").blocks.len(), before);
+        assert_eq!(
+            context.stats.counter(PASS_NAME, "rewrites"),
+            1,
+            "{extent}x{extent} offset {pad} rejection counters: {}",
+            rejection_summary(&context)
+        );
     }
+
+    let mut outside = prepare_program(&stencil_source(5, 5, FULL_GUARD, ""));
+    let outside_context = run_stencil_versioning(&mut outside);
+    assert_eq!(outside_context.stats.counter(PASS_NAME, "rewrites"), 0);
+    assert_eq!(
+        outside_context.stats.counter(PASS_NAME, "rejected_affine"),
+        1
+    );
 }
 
 #[test]

@@ -7,9 +7,7 @@ use crate::mir::analysis::affine::{AffineExpr, AffineResolver};
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::analysis::memory_effects::RegionMemoryEffects;
 use crate::mir::core::expr::{
-    assign_i32_binary, assigned_copy, assigned_i32_add_const as assigned_add_const,
-    assigned_i32_const as assigned_const, const_i32, copied_local, copy_local,
-    operand_const_i32 as const_i32_operand,
+    assign_i32_binary, const_i32, copied_local, copy_local, operand_const_i32 as const_i32_operand,
 };
 use crate::mir::core::liveness::peak_integer_pressure;
 use crate::mir::core::loop_facts::local_defined_in_blocks;
@@ -28,7 +26,7 @@ use crate::mir::{
     Place, Rvalue, Statement, Terminator,
 };
 
-/// Versions a canonical odd-square stencil into boundary-checked and interior paths.
+/// Versions affine window guards into boundary-checked and interior loop paths.
 pub struct LoopStencilInteriorVersioning;
 
 // PERF: GreedyRA has 25 allocatable integer registers. Keep the same five-register
@@ -78,7 +76,6 @@ enum Reject {
     Affine,
     SideEffect,
     ObservableGuard,
-    BodyShape,
     Growth,
     Pressure,
 }
@@ -94,7 +91,6 @@ impl Reject {
             Self::Affine => "rejected_affine",
             Self::SideEffect => "rejected_side_effect",
             Self::ObservableGuard => "rejected_observable_guard",
-            Self::BodyShape => "rejected_body_shape",
             Self::Growth => "rejected_growth",
             Self::Pressure => "rejected_pressure",
         }
@@ -116,7 +112,8 @@ struct Candidate {
     column: LocalId,
     bound: Operand,
     extent: i32,
-    pad: i32,
+    lower_margin: i32,
+    upper_margin: i32,
     skipped_guard_locals: Vec<LocalId>,
 }
 
@@ -238,7 +235,7 @@ fn match_candidate(
         return Err(Reject::ControlShape);
     }
     let extent = const_i32_operand(&kr_guard.bound).ok_or(Reject::Domain)?;
-    if extent < 3 || extent % 2 == 0 {
+    if extent < 3 {
         return Err(Reject::Domain);
     }
     // PERF: When the shared row/column bound is a direct constant smaller
@@ -323,26 +320,6 @@ fn match_candidate(
         return Err(Reject::NestShape);
     }
 
-    let accumulator = match_output_latch(
-        function,
-        column_latch,
-        column_loop.header,
-        column_guard.induction,
-    )
-    .ok_or(Reject::BodyShape)?;
-    if !match_mac_body(function, mac, accumulator, kc_latch) {
-        return Err(Reject::BodyShape);
-    }
-    if !match_exact_initializers(
-        function,
-        column_preheader,
-        column_guard.induction,
-        kr_preheader,
-        kr_guard.induction,
-        accumulator,
-    ) {
-        return Err(Reject::BodyShape);
-    }
     if !block_has_only_scalar_calculations(function, kc_preheader)
         || !row_lower.prefix.iter().all(statement_is_scalar_calculation)
     {
@@ -358,7 +335,7 @@ fn match_candidate(
         AffineResolver::after_prefix(function, analyses.dom(), kc_guard.body, &row_lower.prefix)
             .resolve(column_value, &[column_guard.induction, kc_guard.induction])
             .ok_or(Reject::Affine)?;
-    let pad = exact_symmetric_pad(
+    let (lower_margin, upper_margin) = interior_margins(
         &row_affine,
         row_guard.induction,
         kr_guard.induction,
@@ -436,12 +413,13 @@ fn match_candidate(
         mac,
         kc_latch,
         kr_latch,
-        output_latch: column_latch,
+        output_latch: kr_guard.exit,
         row: row_guard.induction,
         column: column_guard.induction,
         bound: row_guard.bound.clone(),
         extent,
-        pad,
+        lower_margin,
+        upper_margin,
         skipped_guard_locals: guard_locals,
     })
 }
@@ -656,145 +634,8 @@ fn assigned_ne_zero(statement: &Statement) -> Option<(LocalId, LocalId)> {
     Some((*destination, source))
 }
 
-fn match_exact_initializers(
-    function: &MirFunction,
-    column_preheader: BasicBlockId,
-    column: LocalId,
-    kr_preheader: BasicBlockId,
-    kr: LocalId,
-    accumulator: LocalId,
-) -> bool {
-    let Some(column_block) = function.blocks.get(column_preheader) else {
-        return false;
-    };
-    let Some(column_init) = column_block.statements.first() else {
-        return false;
-    };
-    if assigned_const(column_init) != Some((column, 0))
-        || !column_block.statements[1..]
-            .iter()
-            .all(statement_is_scalar_calculation)
-    {
-        return false;
-    }
-    let Some(kr_block) = function.blocks.get(kr_preheader) else {
-        return false;
-    };
-    let [accumulator_init, kr_init] = kr_block.statements.as_slice() else {
-        return false;
-    };
-    assigned_const(accumulator_init) == Some((accumulator, 0))
-        && assigned_const(kr_init) == Some((kr, 0))
-}
-
-fn match_output_latch(
-    function: &MirFunction,
-    latch: BasicBlockId,
-    header: BasicBlockId,
-    column: LocalId,
-) -> Option<LocalId> {
-    let block = function.blocks.get(latch)?;
-    let split = block.statements.len().checked_sub(3)?;
-    let prefix = &block.statements[..split];
-    let [output, update, copy] = &block.statements[split..] else {
-        return None;
-    };
-    if !prefix.iter().all(statement_is_scalar_calculation) {
-        return None;
-    }
-    let Statement::Assign {
-        place: Place::Index { .. },
-        rvalue: Rvalue::Use(value),
-    } = output
-    else {
-        return None;
-    };
-    let accumulator = copied_local(value)?;
-    let (next, base, amount) = assigned_add_const(update)?;
-    if base != column
-        || amount != 1
-        || assigned_copy(copy) != Some((column, next))
-        || !matches!(block.terminator, Terminator::Goto(target) if target == header)
-    {
-        return None;
-    }
-    Some(accumulator)
-}
-
-fn match_mac_body(
-    function: &MirFunction,
-    block_id: BasicBlockId,
-    accumulator: LocalId,
-    latch: BasicBlockId,
-) -> bool {
-    let Some(block) = function.blocks.get(block_id) else {
-        return false;
-    };
-    if !matches!(block.terminator, Terminator::Goto(target) if target == latch)
-        || !block.statements.iter().all(|statement| {
-            matches!(
-                statement,
-                Statement::Assign {
-                    place: Place::Local(_),
-                    ..
-                }
-            )
-        })
-    {
-        return false;
-    }
-    let Some([add, accumulate]) = block
-        .statements
-        .get(block.statements.len().saturating_sub(2)..)
-    else {
-        return false;
-    };
-    let Statement::Assign {
-        place: Place::Local(sum_temp),
-        rvalue:
-            Rvalue::Binary {
-                op: MirBinaryOp::Add,
-                lhs,
-                rhs,
-                ty: ScalarType::I32,
-            },
-    } = add
-    else {
-        return false;
-    };
-    let product = if copied_local(lhs) == Some(accumulator) {
-        copied_local(rhs)
-    } else if copied_local(rhs) == Some(accumulator) {
-        copied_local(lhs)
-    } else {
-        None
-    };
-    let Some(product) = product else {
-        return false;
-    };
-    if assigned_copy(accumulate) != Some((accumulator, *sum_temp)) {
-        return false;
-    }
-    block.statements.iter().any(|statement| {
-        matches!(
-            statement,
-            Statement::Assign {
-                place: Place::Local(destination),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Mul,
-                    lhs: Operand::Copy(lhs),
-                    rhs: Operand::Copy(rhs),
-                    ty: ScalarType::I32,
-                },
-            } if *destination == product
-                && matches!(lhs.as_ref(), Place::Index { .. })
-                && matches!(rhs.as_ref(), Place::Index { .. })
-        )
-    })
-}
-
 #[allow(clippy::too_many_arguments)]
-fn exact_symmetric_pad(
+fn interior_margins(
     row: &AffineExpr,
     row_induction: LocalId,
     kr: LocalId,
@@ -802,7 +643,7 @@ fn exact_symmetric_pad(
     column_induction: LocalId,
     kc: LocalId,
     extent: i32,
-) -> Option<i32> {
+) -> Option<(i32, i32)> {
     if row.overflowed()
         || column.overflowed()
         || row.coeff(row_induction) != 1
@@ -815,12 +656,10 @@ fn exact_symmetric_pad(
     {
         return None;
     }
-    let pad = row.constant_value().checked_neg()?;
-    let pad = i32::try_from(pad).ok()?;
-    if pad <= 0 || pad.checked_mul(2)?.checked_add(1)? != extent {
-        return None;
-    }
-    Some(pad)
+    let offset = i32::try_from(row.constant_value()).ok()?;
+    let lower = offset.checked_neg()?;
+    let upper = extent.checked_sub(1)?.checked_add(offset)?;
+    (lower >= 0 && upper >= 0).then_some((lower, upper))
 }
 
 fn bound_is_stable_in_loop(
@@ -956,12 +795,14 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
     // branches for each K*K tap. This one dispatch removes those branches from
     // the hot copy while retaining the original checked loop for the boundary.
     //
-    // The extent check must dominate `N - pad`: for K = 2*pad + 1, N >= K
-    // proves the subtraction cannot underflow. Together with
-    //   pad <= r,c < N-pad and 0 <= kr,kc < K
-    // it implies 0 <= r+kr-pad,c+kc-pad < N. MIR i32 add/sub is wrapping, but
-    // these final mathematical values are representable, so the modulo result
-    // equals the proved in-range value even if an intermediate addition wraps.
+    // The extent check dominates `N - upper_margin`. For
+    // lower_margin + upper_margin + 1 = extent, N >= extent proves that
+    // subtraction cannot underflow. Together with
+    //   lower_margin <= r,c < N-upper_margin and 0 <= kr,kc < extent
+    // it implies 0 <= r+kr-lower_margin,c+kc-lower_margin < N. MIR i32
+    // add/sub is wrapping, but these final mathematical values are
+    // representable, so the modulo result equals the proved in-range value
+    // even if an intermediate addition wraps.
     preheader.statements.push(assign_i32_binary(
         condition,
         MirBinaryOp::Ge,
@@ -987,13 +828,13 @@ fn interior_guard_statements(
             upper,
             MirBinaryOp::Sub,
             candidate.bound.clone(),
-            const_i32(candidate.pad),
+            const_i32(candidate.upper_margin),
         ),
         assign_i32_binary(
             condition,
             MirBinaryOp::Ge,
             copy_local(candidate.row),
-            const_i32(candidate.pad),
+            const_i32(candidate.lower_margin),
         ),
         assign_i32_binary(
             scratch,
@@ -1011,7 +852,7 @@ fn interior_guard_statements(
             scratch,
             MirBinaryOp::Ge,
             copy_local(candidate.column),
-            const_i32(candidate.pad),
+            const_i32(candidate.lower_margin),
         ),
         assign_i32_binary(
             condition,

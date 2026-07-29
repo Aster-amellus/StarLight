@@ -560,6 +560,46 @@ Admission and validation:
   candidate (median `1.54` versus `1.53 s`);
 - production Rust falls from `59847` to `59788` lines.
 
+## 2026-07-30 Affine Window Versioning Generalization
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct attribution
+baseline for this stage is `290319e refactor(machine): unify split loop cursor
+driver`.
+
+Stencil versioning is retained because its isolated removal regresses the
+`conv2d` family by 5.65% to 38.3%. Its legality check, however, still required
+the guarded action to look like an integer multiply-add reduction, required a
+zero accumulator initializer, required one exact output-store latch, and
+required an odd symmetric window. None of those facts proves that the four
+coordinate guards are redundant.
+
+The transform now relies on the existing `PerfectCountedLoopNest` control and
+loop-closed value contract plus use-point affine coordinate recovery. For
+`coordinate = outer + inner + offset` and `inner in [0, extent)`, it derives
+`lower = -offset` and `upper = extent - 1 + offset`; nonnegative margins and
+`N >= extent` prove the cloned interior domain. This accepts even and
+asymmetric affine windows. The guarded action, its initializers, and the outer
+latch are cloned or reused unchanged on mutually exclusive fast/slow paths,
+so no operation, reduction, store, or local-name idiom participates in
+legality.
+
+Admission and validation:
+
+- target metric: preserve the admitted branch-removal schedule while deleting
+  sample-shaped body recognition and reducing production code;
+- abort condition: any lost `conv2d` rewrite, changed performance assembly,
+  verifier or functional failure, or more than 5% pass-time regression;
+- ten focused tests pass, including 3x3/5x5 symmetric windows, an even
+  asymmetric window, a non-MAC action with a nonzero accumulator seed, invalid
+  affine offsets, incomplete guards, bound clobbers, stale affine definitions,
+  code-growth pressure, and pass re-entry;
+- all 60 performance inputs pass MIR/SSA/LIR verification and emit assembly
+  byte-identical to `290319e`; only `conv2d-1/2/3` rewrite, once each;
+- one complete 60-case timing snapshot decreases aggregate stencil-pass time
+  from `7774 us` to `7492 us` (-3.6%);
+- Docker functional and h_functional suites pass `100/100` and `40/40`;
+- production Rust falls from `59788` to `59629` lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:
