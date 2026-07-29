@@ -1113,10 +1113,6 @@ RISC-V backend: target-specific peephole and ABI lowering
   从内存读取的 pointer value 仍为 unknown。这个 pass 只做当前 scalar MIR 优化；
 - `LoopInvariantCodeMotion` / `licm`：对有唯一 preheader 的 natural loop，
   保守提升 loop-invariant temp 表达式；
-- `BoolBranchSimplify`：把唯一前驱的 `if cond { x = 1 } else { x = 0 }`
-  形态收敛为局部 bool 值赋值；
-- `BoolCfgCanonicalize`：把短路值表达式生成的固定 `&&` / `||` CFG 形态
-  收敛为 `bitand` / `bitor` 标量 MIR，再交给后续 pass 清掉空块；
 - `FunctionDce`：从 `main` 出发保留仍可达的用户函数，删除被内联或
   cleanup 后不再被调用的小函数，降低汇编体积；
 - `InlineSmall`：在 `-O1` 中运行两次。第一轮在 `TailRecursionElim` 前，
@@ -1131,12 +1127,6 @@ RISC-V backend: target-specific peephole and ABI lowering
   克隆体中新产生的递归 call 留给运行时继续执行，因此代码增长有硬上限。
   这个 pass 针对 `knapsack_naive` 这类 naive recursion 的 call overhead 和
   重复地址计算，避免把普通递归函数无限展开；
-- `InlineConstReturn`：在 late scalar cleanup 后运行，收集已经被前序 pass
-  简化成“单 block、无 statement、直接返回常量”的 helper，把对应 call
-  terminator 改成常量赋值加 `Goto`。该 pass 不执行函数体，只接受已经
-  结构化证明的常量返回函数；call args 在 MIR 中只是 operand，因此不存在
-  被跳过的实参副作用。常量 helper 被替换后，再由 `FunctionDce` 删除无调用的
-  函数符号；
 - `DeadTempElim`：删除无 use、无副作用的 temp 赋值；
 - `LargeZeroInitLoop`：在 LIR lowering 前把局部大块 `ZeroInit` 降成
   pointer/count 形式的顺序清零循环，避免后端把大数组初始化展开成海量

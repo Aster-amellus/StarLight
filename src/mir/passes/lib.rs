@@ -1,5 +1,3 @@
-pub mod bool_branch;
-pub mod bool_canonical;
 #[path = "ipo/bounded_power_ladder.rs"]
 pub mod bounded_power_ladder;
 #[path = "ipo/pure_call_cse.rs"]
@@ -21,9 +19,6 @@ pub mod framework;
 pub mod function_dce;
 #[path = "memory/global_initializer_store_elimination.rs"]
 pub mod global_initializer_store_elim;
-pub mod if_to_switch;
-#[path = "ipo/constant_return_inlining.rs"]
-pub mod inline_const_return;
 #[path = "ipo/inlining.rs"]
 pub mod inline_small;
 #[path = "loop/invariant_motion.rs"]

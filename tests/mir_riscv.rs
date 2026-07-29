@@ -6298,29 +6298,6 @@ fn materializes_i32_zero_compare_without_subtracting_zero() {
 }
 
 #[test]
-fn lowers_dense_if_chain_to_relative_jump_table() {
-    let asm = optimized_lir_asm(
-        r#"
-        int main() {
-            int n = getint();
-            if (n == 1) return 11;
-            if (n == 2) return 12;
-            if (n == 3) return 13;
-            if (n == 4) return 14;
-            if (n == 5) return 15;
-            if (n == 6) return 16;
-            if (n == 7) return 17;
-            if (n == 8) return 18;
-            return 10;
-        }
-        "#,
-    );
-    assert!(asm.contains("\tjalr zero, t4, 0"));
-    assert!(asm.contains("\t.word .L_main_bb"));
-    assert!(asm.contains(" - .L_main_jt"));
-}
-
-#[test]
 fn inlines_small_loop_function_at_o1() {
     let asm = optimized_lir_asm(
         r#"

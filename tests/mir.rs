@@ -494,13 +494,13 @@ fn o1_pipeline_keeps_loop_optimizer_between_memory_and_late_cleanup() {
         .iter()
         .position(|name| *name == "loop-optimizer")
         .expect("missing loop optimizer phase");
-    let const_return_pos = stable
+    let late_inline_pos = stable
         .iter()
-        .position(|name| *name == "constant-return-inlining")
-        .expect("missing late cleanup const-return inlining");
+        .rposition(|name| *name == "small-function-inlining")
+        .expect("missing late cleanup inlining");
 
     assert!(dead_store_pos < loop_optimizer_pos);
-    assert!(loop_optimizer_pos < const_return_pos);
+    assert!(loop_optimizer_pos < late_inline_pos);
 }
 
 #[test]

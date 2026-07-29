@@ -41,6 +41,7 @@ cost-model evidence; they do not affect control flow.
 | Redundant store-back elimination | Redundant with generic memory cleanup | `transpose` -0.05%, -2.16%, -5.34% after removal |
 | Original shared global-anchor search | About 1.3k lines with duplicated regional placement machinery | Its removal exposed a stable `huffman` regression; it was replaced by the smaller generic Machine transform described below |
 | Machine frame-guard clone/split | About 600 lines of speculative CFG cloning and post-RA admission | Six changed cases ranged from -1.51% to +0.37% |
+| Late boolean CFG/branch canonicalization, dense-if conversion, constant-return call rewrite | None of the four passes changed any function in the 60-case production pipeline after the earlier scalar, ladder, and inlining phases | 60/60 final assemblies unchanged after removing all four passes and the now-empty intervening CFG cleanup |
 
 Polyhedral work is preserved at branch `experiment/polyhedral-8aa3a3e`. The
 production backend still retains local compiler-owned global address aliases,
