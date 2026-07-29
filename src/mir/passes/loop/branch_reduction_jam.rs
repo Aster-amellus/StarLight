@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use crate::error::CompileError;
-use crate::hir::ScalarType;
+use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::affine::{AffineExpr, AffineMemoryAccess};
 use crate::mir::analysis::alias::{AliasFacts, explicitly_addressed_locals};
@@ -19,6 +19,7 @@ use crate::mir::core::loop_shape::{
     match_zero_initialized_accumulator, unique_goto_preheader,
 };
 use crate::mir::core::remap::{LocalMap, remap_operand, remap_statement};
+use crate::mir::core::visit::visit_statement_operands_mut;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
@@ -44,6 +45,9 @@ const MAX_NEW_BRANCH_JAM_QUAD_INTEGER_LIVE: usize = 10;
 // tail. Require a direct, sufficiently large common trip count so its fixed
 // decision-graph cost is amortized without guessing a runtime parameter range.
 const MIN_BRANCH_JAM_QUAD_TRIP_COUNT: i32 = 16;
+// PERF: The compact state graph clones each predicate into seven blocks.
+// Bound code growth independently of the predicate's algebraic spelling.
+const MAX_BRANCH_JAM_PREDICATE_STATEMENTS: usize = 4;
 
 impl MirPass for LoopBranchReductionJam {
     fn info(&self) -> PassInfo {
@@ -137,9 +141,9 @@ struct QuadLane {
 
 #[derive(Clone)]
 struct Predicate {
-    product: LocalId,
-    remainder: LocalId,
-    comparison: LocalId,
+    statements: Vec<Statement>,
+    locals: Vec<LocalId>,
+    inputs: (Operand, Operand),
     condition: LocalId,
 }
 
@@ -153,7 +157,6 @@ struct Reduction {
 struct CrossedAccesses {
     predicate_common: Operand,
     predicate_lane: Operand,
-    predicate_common_is_lhs: bool,
     reduction_common: Operand,
     reduction_lane: Operand,
     reduction_common_is_lhs: bool,
@@ -274,9 +277,6 @@ fn match_candidate(
         match_accumulator_output_latch(function, outer_latch, outer_guard.induction, accumulator)
             .ok_or(Reject::LatchShape)?;
 
-    let predicate_operands =
-        predicate_operands(function, diamond.predicate_block, predicate.product)
-            .ok_or(Reject::PredicateShape)?;
     let reduction_operands = reduction_operands(function, diamond.true_block, reduction.product)
         .ok_or(Reject::BodyShape)?;
     let accesses = match_crossed_matrix_accesses(
@@ -286,7 +286,7 @@ fn match_candidate(
         outer_guard.induction,
         inner_guard.induction,
         CrossedMatrixPattern {
-            predicate_operands,
+            predicate_operands: (&predicate.inputs.0, &predicate.inputs.1),
             reduction_operands,
             output_statement: &latch.output,
         },
@@ -296,16 +296,13 @@ fn match_candidate(
         .first()
         .and_then(assigned_destination)
         .ok_or(Reject::BodyShape)?;
-    let lane_private = [
-        accumulator,
-        predicate.product,
-        predicate.remainder,
-        predicate.comparison,
-        predicate.condition,
+    let mut lane_private = vec![accumulator];
+    lane_private.extend(predicate.locals.iter().copied());
+    lane_private.extend([
         reduction.product,
         reduction.accumulate_temp,
         inner_update_temp,
-    ];
+    ]);
     // Lane one is moved to fresh locals. An address captured before the loop
     // would still point at lane zero's original local and could observe a
     // different final value indirectly even when no direct live-out exists.
@@ -326,13 +323,10 @@ fn match_candidate(
         return Err(Reject::ScalarShape);
     }
 
-    let mandatory_distinct = [
+    let mut mandatory_distinct = vec![
         outer_guard.induction,
         inner_guard.induction,
         accumulator,
-        predicate.product,
-        predicate.remainder,
-        predicate.comparison,
         reduction.product,
         reduction.accumulate_temp,
         inner_update_temp,
@@ -340,6 +334,7 @@ fn match_candidate(
         outer_guard.comparison,
         inner_guard.comparison,
     ];
+    mandatory_distinct.extend(predicate.locals.iter().copied());
     let mut distinct = HashSet::new();
     if mandatory_distinct
         .iter()
@@ -353,7 +348,6 @@ fn match_candidate(
     for (condition, comparison) in [
         (outer_guard.condition, outer_guard.comparison),
         (inner_guard.condition, inner_guard.comparison),
-        (predicate.condition, predicate.comparison),
     ] {
         if condition != comparison && !distinct.insert(condition) {
             return Err(Reject::ScalarShape);
@@ -452,44 +446,139 @@ fn match_predicate(
     terminator_condition: LocalId,
 ) -> Result<Predicate, Reject> {
     let block = function.blocks.get(block).ok_or(Reject::PredicateShape)?;
-    let [
-        product_statement,
-        remainder_statement,
-        comparison_statement,
-        tail @ ..,
-    ] = block.statements.as_slice()
+    if block.statements.is_empty() || block.statements.len() > MAX_BRANCH_JAM_PREDICATE_STATEMENTS {
+        return Err(Reject::PredicateShape);
+    }
+
+    let (core, condition) = match block.statements.split_last() {
+        Some((tail, prefix))
+            if assigned_copy(tail)
+                .is_some_and(|(destination, _)| destination == terminator_condition) =>
+        {
+            (prefix, terminator_condition)
+        }
+        Some(_) => (block.statements.as_slice(), terminator_condition),
+        None => return Err(Reject::PredicateShape),
+    };
+    let Some(comparison_statement) = core.last() else {
+        return Err(Reject::PredicateShape);
+    };
+    let Statement::Assign {
+        place: Place::Local(comparison),
+        rvalue: Rvalue::Binary { op, .. },
+    } = comparison_statement
     else {
         return Err(Reject::PredicateShape);
     };
-    let (product, _, _) =
-        assigned_i32_binary(product_statement, MirBinaryOp::Mul).ok_or(Reject::PredicateShape)?;
-    let (remainder, remainder_lhs, remainder_rhs) =
-        assigned_i32_binary(remainder_statement, MirBinaryOp::Rem).ok_or(Reject::PredicateShape)?;
-    if copied_local(remainder_lhs) != Some(product) || i32_constant(remainder_rhs) != Some(2) {
-        return Err(Reject::PredicateShape);
-    }
-    let (comparison, comparison_lhs, comparison_rhs) =
-        assigned_i32_binary(comparison_statement, MirBinaryOp::Eq).ok_or(Reject::PredicateShape)?;
-    if !((copied_local(comparison_lhs) == Some(remainder)
-        && i32_constant(comparison_rhs) == Some(0))
-        || (copied_local(comparison_rhs) == Some(remainder)
-            && i32_constant(comparison_lhs) == Some(0)))
-    {
-        return Err(Reject::PredicateShape);
-    }
-    let condition = match tail {
-        [] if terminator_condition == comparison => comparison,
-        [copy] if assigned_copy(copy) == Some((terminator_condition, comparison)) => {
-            terminator_condition
-        }
-        _ => return Err(Reject::PredicateShape),
+    let condition_matches_comparison = if condition == *comparison {
+        terminator_condition == *comparison
+    } else {
+        block
+            .statements
+            .last()
+            .is_some_and(|last| assigned_copy(last) == Some((terminator_condition, *comparison)))
     };
+    if !is_comparison(*op) || !condition_matches_comparison {
+        return Err(Reject::PredicateShape);
+    }
+
+    let mut locals = Vec::with_capacity(block.statements.len());
+    let mut defined = HashSet::new();
+    let mut inputs = Vec::new();
+    for statement in core {
+        let Statement::Assign {
+            place: Place::Local(destination),
+            rvalue: Rvalue::Binary { op, lhs, rhs, ty },
+        } = statement
+        else {
+            return Err(Reject::PredicateShape);
+        };
+        if *ty != ScalarType::I32
+            || !predicate_binary_is_safe(*op, rhs)
+            || defined.contains(destination)
+            || !local_is_plain_i32(function, *destination)
+            || !predicate_operand_is_available(lhs, &defined, &mut inputs)
+            || !predicate_operand_is_available(rhs, &defined, &mut inputs)
+        {
+            return Err(Reject::PredicateShape);
+        }
+        defined.insert(*destination);
+        locals.push(*destination);
+    }
+    if condition != *comparison {
+        if !defined.insert(condition) || !local_is_plain_i32(function, condition) {
+            return Err(Reject::PredicateShape);
+        }
+        locals.push(condition);
+    }
+    let [first, second] = inputs.as_slice() else {
+        return Err(Reject::PredicateShape);
+    };
+
     Ok(Predicate {
-        product,
-        remainder,
-        comparison,
+        statements: block.statements.clone(),
+        locals,
+        inputs: (first.clone(), second.clone()),
         condition,
     })
+}
+
+fn predicate_binary_is_safe(op: MirBinaryOp, rhs: &Operand) -> bool {
+    match op {
+        MirBinaryOp::Div | MirBinaryOp::Rem => {
+            i32_constant(rhs).is_some_and(|divisor| divisor != 0 && divisor != -1)
+        }
+        MirBinaryOp::Shl | MirBinaryOp::Shr => {
+            i32_constant(rhs).is_some_and(|amount| (0..32).contains(&amount))
+        }
+        MirBinaryOp::And
+        | MirBinaryOp::Or
+        | MirBinaryOp::Eq
+        | MirBinaryOp::Ne
+        | MirBinaryOp::Lt
+        | MirBinaryOp::Le
+        | MirBinaryOp::Gt
+        | MirBinaryOp::Ge
+        | MirBinaryOp::Add
+        | MirBinaryOp::Sub
+        | MirBinaryOp::Mul
+        | MirBinaryOp::BitAnd
+        | MirBinaryOp::BitOr
+        | MirBinaryOp::BitXor => true,
+    }
+}
+
+fn predicate_operand_is_available(
+    operand: &Operand,
+    defined: &HashSet<LocalId>,
+    inputs: &mut Vec<Operand>,
+) -> bool {
+    match operand {
+        Operand::Const(ConstValue::I32(_)) => true,
+        Operand::Copy(place) => match place.as_ref() {
+            Place::Local(local) => defined.contains(local),
+            Place::Index { .. } => {
+                if !inputs.contains(operand) {
+                    inputs.push(operand.clone());
+                }
+                inputs.len() <= 2
+            }
+            Place::Global(_) | Place::Deref(_) => false,
+        },
+        Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => false,
+    }
+}
+
+const fn is_comparison(op: MirBinaryOp) -> bool {
+    matches!(
+        op,
+        MirBinaryOp::Eq
+            | MirBinaryOp::Ne
+            | MirBinaryOp::Lt
+            | MirBinaryOp::Le
+            | MirBinaryOp::Gt
+            | MirBinaryOp::Ge
+    )
 }
 
 fn match_reduction(
@@ -517,7 +606,7 @@ fn match_reduction(
     })
 }
 
-fn predicate_operands(
+fn reduction_operands(
     function: &MirFunction,
     block: BasicBlockId,
     product: LocalId,
@@ -526,14 +615,6 @@ fn predicate_operands(
     let statement = block.statements.first()?;
     let (destination, lhs, rhs) = assigned_i32_binary(statement, MirBinaryOp::Mul)?;
     (destination == product).then_some((lhs, rhs))
-}
-
-fn reduction_operands(
-    function: &MirFunction,
-    block: BasicBlockId,
-    product: LocalId,
-) -> Option<(&Operand, &Operand)> {
-    predicate_operands(function, block, product)
 }
 
 fn match_inner_update(
@@ -638,7 +719,6 @@ fn match_crossed_matrix_accesses(
                 } else {
                     pattern.predicate_operands.0.clone()
                 },
-                predicate_common_is_lhs,
                 reduction_common: if reduction_common_is_lhs {
                     pattern.reduction_operands.0.clone()
                 } else {
@@ -819,17 +899,8 @@ fn apply_quad_candidate(
     // the three later booleans out of the hot loop's simultaneous live set.
     // The reduction product is a legal comparison scratch because no reduction
     // executes until the current read-only predicate has branched.
-    let quad_predicate = |lane: Operand| {
-        predicate_statements(
-            candidate,
-            candidate.predicate.product,
-            candidate.predicate.remainder,
-            candidate.reduction.product,
-            Some(candidate.predicate.condition),
-            copy_local(shared_predicate_value),
-            lane,
-        )
-    };
+    let quad_predicate =
+        |lane: Operand| predicate_statements(candidate, copy_local(shared_predicate_value), lane);
     let mut lane_zero_predicate_statements = vec![Statement::Assign {
         place: Place::Local(shared_predicate_value),
         rvalue: Rvalue::Use(candidate.accesses.predicate_common.clone()),
@@ -917,7 +988,7 @@ fn apply_quad_candidate(
     // PERF: The common bound is a direct constant >= 16 and k starts at zero,
     // so the inner loop has at least one iteration. Rotating its guard into the
     // latch removes one hot control transfer per four-lane outer group.
-    // The unloaded/loaded control states duplicate only each short parity test,
+    // The unloaded/loaded control states duplicate only each bounded predicate,
     // not its reduction body. Thus predicates are evaluated just before their
     // branches instead of keeping four booleans live together. The first true
     // edge performs the only reduction-common load; 0000 performs no load and
@@ -1076,58 +1147,15 @@ fn push_quad_lane(function: &mut MirFunction) -> QuadLane {
     }
 }
 
-fn predicate_statements(
-    candidate: &Candidate,
-    product: LocalId,
-    remainder: LocalId,
-    comparison: LocalId,
-    copied_condition: Option<LocalId>,
-    common: Operand,
-    lane: Operand,
-) -> Vec<Statement> {
-    let (lhs, rhs) = if candidate.accesses.predicate_common_is_lhs {
-        (common, lane)
-    } else {
-        (lane, common)
-    };
-    // PERF: For wrapping i32 multiplication, the low product bit is exactly
-    // the AND of the operands' low bits. Therefore `(lhs * rhs) % 2 == 0`
-    // is equivalent to `((lhs & rhs) & 1) == 0` even for negative operands.
-    // Emit the canonical parity form directly because cloned lanes may give
-    // the scalar fixed-point pass multiple definitions of the old temporaries.
-    let mut statements = vec![
-        Statement::Assign {
-            place: Place::Local(product),
-            rvalue: Rvalue::Binary {
-                op: MirBinaryOp::BitAnd,
-                lhs,
-                rhs,
-                ty: ScalarType::I32,
-            },
-        },
-        Statement::Assign {
-            place: Place::Local(remainder),
-            rvalue: Rvalue::Binary {
-                op: MirBinaryOp::BitAnd,
-                lhs: copy_local(product),
-                rhs: const_i32(1),
-                ty: ScalarType::I32,
-            },
-        },
-        Statement::Assign {
-            place: Place::Local(comparison),
-            rvalue: Rvalue::Binary {
-                op: MirBinaryOp::Eq,
-                lhs: copy_local(remainder),
-                rhs: const_i32(0),
-                ty: ScalarType::I32,
-            },
-        },
-    ];
-    if let Some(condition) = copied_condition.filter(|condition| *condition != comparison) {
-        statements.push(Statement::Assign {
-            place: Place::Local(condition),
-            rvalue: Rvalue::Use(copy_local(comparison)),
+fn predicate_statements(candidate: &Candidate, common: Operand, lane: Operand) -> Vec<Statement> {
+    let mut statements = candidate.predicate.statements.clone();
+    for statement in &mut statements {
+        visit_statement_operands_mut(statement, &mut |operand| {
+            if *operand == candidate.accesses.predicate_common {
+                *operand = common.clone();
+            } else if *operand == candidate.accesses.predicate_lane {
+                *operand = lane.clone();
+            }
         });
     }
     statements

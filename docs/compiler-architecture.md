@@ -1185,10 +1185,13 @@ RISC-V backend: target-specific peephole and ABI lowering
   无关的 predicate 输入、归约输入和 inner loop control，各 lane 的 predicate 与
   accumulator 仍保持独立。紧凑 first-true 状态图按顺序计算四个 predicate；仅当
   至少一个 predicate 为真时读取一次归约公共值，`0000` 路径不会投机 load。
-  legality 还要求两个循环均从 0 开始、步长 1、predicate 精确为纯 i32
-  `mul % 2 == 0`，true edge 精确为一个 crossed matrix MAC，三个二维对象有
-  AliasFacts 可证明的互异 base，且没有 call、store、额外控制流或
-  lane-private live-out。quad guard 证明 `j < bound - 3` 后才构造 `j+1..j+3`；
+  legality 还要求两个循环均从 0 开始、步长 1；predicate 是最多四条语句的纯
+  i32 expression DAG，恰有两个 affine indexed input，以 comparison（可带一条
+  bool copy）结束，且中间值只能引用 DAG 内先前定义。`div/rem` 仅接受不会除零或
+  触发 `INT_MIN / -1` 的常量除数。true edge 精确为一个 crossed matrix MAC，
+  三个访问对象有 AliasFacts 可证明的互异 base，且没有 call、store、额外控制流
+  或 lane-private live-out。rewrite 直接实例化已验证的 predicate 模板，不再
+  重建某个固定算术 idiom。quad guard 证明 `j < bound - 3` 后才构造 `j+1..j+3`；
   原 step-1 循环处理至多三个 tail lane，因此边界行为保持不变。现有整数
   peak-live 加 10 必须不超过 20；一次命中后停止使用旧分析；
   `STARLIGHT_DISABLE_LOOP_BRANCH_REDUCTION_JAM` 可独立做 on/off 汇编比较；

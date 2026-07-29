@@ -46,6 +46,33 @@ int main() {
 }
 "#;
 
+const COMPARISON_BRANCH_REDUCTION: &str = r#"
+int X[8][8];
+int Y[8][8];
+int Z[8][8];
+
+int kernel(int n, int row) {
+    int j = 0;
+    while (j < n) {
+        int k = 0;
+        int sum = 0;
+        while (k < n) {
+            if (X[row][k] < Y[k][j]) {
+                sum = sum + Y[row][k] * X[k][j];
+            }
+            k = k + 1;
+        }
+        Z[row][j] = sum;
+        j = j + 1;
+    }
+    return 0;
+}
+
+int main() {
+    return kernel(3, 1);
+}
+"#;
+
 const LOCAL_ARRAY_BRANCH_REDUCTION: &str = r#"
 int kernel(int n, int row) {
     int X[8][8];
@@ -625,6 +652,24 @@ fn branch_jam_quad_loaded_state_executes_each_selected_lane_once() {
 }
 
 #[test]
+fn branch_jam_accepts_pure_comparison_predicate_template() {
+    let source = constant_bound_source(COMPARISON_BRANCH_REDUCTION, 32);
+    let mut program = prepare_program(&source);
+    let ctx = run_branch_jam(&mut program);
+
+    assert_eq!(
+        ctx.stats
+            .counter("loop-branch-reduction-jam", "factor_four_rewrites"),
+        1,
+        "{:#?}",
+        ctx.stats
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("comparison-predicate MIR failed verification: {err}");
+    }
+}
+
+#[test]
 fn branch_jam_rejects_trip_count_below_quad_amortization_floor() {
     let source = constant_bound_branch_reduction(15);
     let mut program = prepare_program(&source);
@@ -853,8 +898,8 @@ fn branch_jam_rejects_output_that_can_alias_an_input() {
 }
 
 #[test]
-fn branch_jam_rejects_non_exact_predicate() {
-    let source = constant_bound_branch_reduction(32).replace("% 2 == 0", "% 3 == 0");
+fn branch_jam_rejects_potentially_trapping_predicate() {
+    let source = constant_bound_branch_reduction(32).replace("% 2 == 0", "% row == 0");
     let mut program = prepare_program(&source);
     let before = program_shape(&program);
     let ctx = run_branch_jam(&mut program);
