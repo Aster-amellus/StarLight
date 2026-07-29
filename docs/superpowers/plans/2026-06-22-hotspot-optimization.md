@@ -626,6 +626,43 @@ Validation:
 - Docker functional and h_functional suites pass `100/100` and `40/40`;
 - production Rust falls from `59629` to `59616` lines.
 
+## 2026-07-30 Bounded Power Ladder Dataflow Recognition
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct attribution
+baseline for this stage is `d6ea99d refactor(mir): share static object facts`.
+
+Bounded power ladder reduction is retained because it removes sixteen dependent
+case branches from each of six hot `huffman` helpers. Its old legality check,
+however, required every test block to contain exactly an equality plus one
+boolean normalization and every return arm to contain exactly one arithmetic
+assignment. Those statement-count and temporary-layout requirements described
+the current frontend output, not the optimization invariant.
+
+The pass now uses `ScalarBlockTransfer` to match the equations
+`n == case`, `x * 2^case`, and `x / 2^case` at block outputs. Copies alias their
+source expression and dead total scalar expressions are allowed; memory access,
+moves, casts, potentially trapping division/remainder, parameter clobbers,
+missing cases, mixed operations, and unaccounted CFG blocks remain rejected.
+The complete consecutive `1..=K` coverage and power-of-two `K` restriction
+still prove the range-guard rewrite.
+
+Admission and validation:
+
+- target metric: preserve all six admitted `huffman` rewrites and their
+  assembly while removing MIR statement-shape specialization;
+- expected upper bound: no runtime gain on the current samples, but fewer
+  frontend/canonicalizer ordering dependencies and less production code;
+- abort condition: any lost ladder, changed performance assembly, verifier or
+  functional failure;
+- ten focused tests pass, including a fixture whose test condition, selected
+  value, and default value pass through copies and whose test block contains a
+  dead total scalar expression;
+- all 60 performance inputs pass MIR/SSA/LIR verification, retain two rewrites
+  in each of `huffman-01/02/03`, and emit assembly byte-identical to `d6ea99d`;
+- the complete Rust test suite passes;
+- Docker functional and h_functional suites pass `100/100` and `40/40`;
+- production Rust falls from `59616` to `59598` lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:

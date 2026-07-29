@@ -2,21 +2,23 @@ use std::collections::BTreeSet;
 
 use crate::collection::Arena;
 use crate::error::CompileError;
-use crate::hir::{ConstValue, HirType, ScalarType};
+use crate::hir::HirType;
 use crate::mir::core::expr::{assign_local, binary_i32, const_i32, copy_local, operand_local};
+use crate::mir::core::scalar_transfer::{ScalarBlockTransfer, ScalarValue, ScalarValueId};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
 use crate::mir::passes::framework::{ChangeSet, PassInfo};
 use crate::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram,
-    MirType, Operand, Place, Rvalue, Statement, Terminator,
+    MirType, Terminator,
 };
 
 /// Reduces a complete small return ladder selecting multiplication or signed
 /// division by consecutive powers of two to a range guard plus one operation.
 ///
-/// The deliberately exact matcher is the legality proof: every block in the
+/// Scalar block transfers provide the legality proof independently of
+/// temporary names, copy depth, or dead total expressions: every block in the
 /// function must belong to the ladder, every case from `1..=K` must be present,
 /// and the only observable operation is the selected return expression.
 pub struct BoundedPowerLadderReduction;
@@ -76,16 +78,6 @@ impl MirPass for BoundedPowerLadderReduction {
 enum LadderOperation {
     Multiply,
     SignedDivide,
-}
-
-impl LadderOperation {
-    fn from_mir(op: MirBinaryOp) -> Option<Self> {
-        match op {
-            MirBinaryOp::Mul => Some(Self::Multiply),
-            MirBinaryOp::Div => Some(Self::SignedDivide),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -174,8 +166,17 @@ fn has_structural_candidate(function: &MirFunction) -> bool {
         return false;
     }
 
+    let parameters = function
+        .locals
+        .iter()
+        .filter_map(|(local, decl)| (decl.kind == LocalKind::Param).then_some(local))
+        .collect::<Vec<_>>();
+    let [first, second] = parameters.as_slice() else {
+        return false;
+    };
     function.blocks.get(function.entry).is_some_and(|block| {
-        parse_test_block(function, block).is_some_and(|test| test.case_value == 1)
+        parse_test_block(function, block, [*first, *second])
+            .is_some_and(|test| test.case_value == 1)
     })
 }
 
@@ -202,7 +203,8 @@ fn discover_ladder(function: &MirFunction) -> Result<LadderPlan, Reject> {
             return Err(Reject::IncompleteCfg);
         }
         let block = function.blocks.get(current).ok_or(Reject::ControlShape)?;
-        let test = parse_test_block(function, block).ok_or(Reject::ControlShape)?;
+        let test = parse_test_block(function, block, [first_param, second_param])
+            .ok_or(Reject::ControlShape)?;
         if test.case_value != expected_case {
             return Err(Reject::CaseSequence);
         }
@@ -242,7 +244,7 @@ fn discover_ladder(function: &MirFunction) -> Result<LadderPlan, Reject> {
 
         let x = x.ok_or(Reject::ReturnArm)?;
         let next = function.blocks.get(current).ok_or(Reject::ControlShape)?;
-        if is_default_return(next, x) {
+        if is_default_return(function, next, x) {
             if !seen.insert(current) {
                 return Err(Reject::IncompleteCfg);
             }
@@ -281,7 +283,11 @@ fn discover_ladder(function: &MirFunction) -> Result<LadderPlan, Reject> {
     })
 }
 
-fn parse_test_block(function: &MirFunction, block: &BasicBlock) -> Option<TestBlock> {
+fn parse_test_block(
+    function: &MirFunction,
+    block: &BasicBlock,
+    parameters: [LocalId; 2],
+) -> Option<TestBlock> {
     let Terminator::SwitchBool {
         discr,
         false_target,
@@ -290,41 +296,18 @@ fn parse_test_block(function: &MirFunction, block: &BasicBlock) -> Option<TestBl
     else {
         return None;
     };
-
-    let (eq_result, n, case_value) = match block.statements.as_slice() {
-        [statement] => parse_equality(function, statement)?,
-        [equality, normalization] => {
-            let (eq_result, n, case_value) = parse_equality(function, equality)?;
-            let Statement::Assign {
-                place: Place::Local(normalized),
-                rvalue:
-                    Rvalue::Binary {
-                        op: MirBinaryOp::Ne,
-                        lhs,
-                        rhs: Operand::Const(ConstValue::I32(0)),
-                        ty: ScalarType::I32,
-                    },
-            } = normalization
-            else {
-                return None;
-            };
-            if operand_local(lhs) != Some(eq_result)
-                || !is_temp_i32_local(function, *normalized)
-                || operand_local(discr) != Some(*normalized)
-            {
-                return None;
-            }
-            return Some(TestBlock {
-                n,
-                case_value,
-                false_target: *false_target,
-                true_target: *true_target,
-            });
-        }
-        _ => return None,
-    };
-
-    (operand_local(discr) == Some(eq_result)).then_some(TestBlock {
+    let transfer = ScalarBlockTransfer::analyze(function, block)?;
+    if parameters
+        .into_iter()
+        .any(|parameter| !preserves_input(&transfer, parameter))
+    {
+        return None;
+    }
+    let condition = transfer.output(operand_local(discr)?)?;
+    let equality = strip_ne_zero(&transfer, condition).unwrap_or(condition);
+    let (lhs, rhs) = binary(&transfer, equality, MirBinaryOp::Eq)?;
+    let (n, case_value) = input_and_constant(&transfer, lhs, rhs)?;
+    Some(TestBlock {
         n,
         case_value,
         false_target: *false_target,
@@ -332,110 +315,109 @@ fn parse_test_block(function: &MirFunction, block: &BasicBlock) -> Option<TestBl
     })
 }
 
-fn parse_equality(
-    function: &MirFunction,
-    statement: &Statement,
-) -> Option<(LocalId, LocalId, i32)> {
-    let Statement::Assign {
-        place: Place::Local(result),
-        rvalue:
-            Rvalue::Binary {
-                op: MirBinaryOp::Eq,
-                lhs,
-                rhs,
-                ty: ScalarType::I32,
-            },
-    } = statement
-    else {
-        return None;
-    };
-    // Equality is commutative. Accept both frontend/canonicalizer operand
-    // orders while still requiring exactly one local and one i32 constant.
-    let (n, case_value) = local_and_i32_constant(lhs, rhs)?;
-    // The comparison executes on the false path, so writing it into x/n would
-    // change the values observed by every later case. Exact Temp destinations
-    // make the ladder's parameter values invariant until a returning arm.
-    (is_temp_i32_local(function, *result) && is_scalar_i32_local(function, n))
-        .then_some((*result, n, case_value))
-}
-
 fn parse_return_arm(
     function: &MirFunction,
     block: &BasicBlock,
     case_value: i32,
 ) -> Option<ReturnArm> {
-    let [
-        Statement::Assign {
-            place: Place::Local(result),
-            rvalue:
-                Rvalue::Binary {
-                    op,
-                    lhs,
-                    rhs,
-                    ty: ScalarType::I32,
-                },
-        },
-    ] = block.statements.as_slice()
-    else {
-        return None;
-    };
     let Terminator::Return(Some(returned)) = &block.terminator else {
         return None;
     };
+    let transfer = ScalarBlockTransfer::analyze(function, block)?;
+    let result = transfer.output(operand_local(returned)?)?;
     let expected_power = 1i32.checked_shl(case_value as u32)?;
-    let operation = LadderOperation::from_mir(*op)?;
-    let x = match operation {
-        LadderOperation::Multiply => {
-            let (x, power) = local_and_i32_constant(lhs, rhs)?;
-            (power == expected_power).then_some(x)?
+    let (operation, x, power) = match transfer.value(result) {
+        ScalarValue::Binary {
+            op: MirBinaryOp::Mul,
+            lhs,
+            rhs,
+        } => {
+            let (x, power) = input_and_constant(&transfer, lhs, rhs)?;
+            (LadderOperation::Multiply, x, power)
         }
-        LadderOperation::SignedDivide => {
-            let Operand::Const(ConstValue::I32(power)) = rhs else {
-                return None;
-            };
-            (*power == expected_power).then_some(operand_local(lhs)?)?
-        }
+        ScalarValue::Binary {
+            op: MirBinaryOp::Div,
+            lhs,
+            rhs,
+        } => (
+            LadderOperation::SignedDivide,
+            input(&transfer, lhs)?,
+            constant(&transfer, rhs)?,
+        ),
+        _ => return None,
     };
-    if operand_local(returned) != Some(*result)
-        || !is_scalar_i32_local(function, *result)
-        || !is_scalar_i32_local(function, x)
-    {
-        return None;
-    }
+    (power == expected_power).then_some(())?;
     Some(ReturnArm { operation, x })
 }
 
-fn local_and_i32_constant(lhs: &Operand, rhs: &Operand) -> Option<(LocalId, i32)> {
-    match (lhs, rhs) {
-        (local, Operand::Const(ConstValue::I32(value))) => {
-            operand_local(local).map(|local| (local, *value))
-        }
-        (Operand::Const(ConstValue::I32(value)), local) => {
-            operand_local(local).map(|local| (local, *value))
-        }
+fn is_default_return(function: &MirFunction, block: &BasicBlock, x: LocalId) -> bool {
+    let Terminator::Return(Some(value)) = &block.terminator else {
+        return false;
+    };
+    let Some(returned) = operand_local(value) else {
+        return false;
+    };
+    ScalarBlockTransfer::analyze(function, block).is_some_and(|transfer| {
+        preserves_input(&transfer, x)
+            && (returned == x
+                || transfer
+                    .output(returned)
+                    .is_some_and(|value| input(&transfer, value) == Some(x)))
+    })
+}
+
+fn strip_ne_zero(transfer: &ScalarBlockTransfer, value: ScalarValueId) -> Option<ScalarValueId> {
+    let (lhs, rhs) = binary(transfer, value, MirBinaryOp::Ne)?;
+    match (constant(transfer, lhs), constant(transfer, rhs)) {
+        (Some(0), None) => Some(rhs),
+        (None, Some(0)) => Some(lhs),
         _ => None,
     }
 }
 
-fn is_default_return(block: &BasicBlock, x: LocalId) -> bool {
-    block.statements.is_empty()
-        && matches!(
-            &block.terminator,
-            Terminator::Return(Some(value)) if operand_local(value) == Some(x)
-        )
+fn preserves_input(transfer: &ScalarBlockTransfer, local: LocalId) -> bool {
+    transfer
+        .output(local)
+        .is_none_or(|value| input(transfer, value) == Some(local))
 }
 
-fn is_scalar_i32_local(function: &MirFunction, local: LocalId) -> bool {
-    function
-        .locals
-        .get(local)
-        .is_some_and(|decl| decl.ty == MirType::I32 && decl.object.is_none())
+fn input_and_constant(
+    transfer: &ScalarBlockTransfer,
+    lhs: ScalarValueId,
+    rhs: ScalarValueId,
+) -> Option<(LocalId, i32)> {
+    match (input(transfer, lhs), constant(transfer, rhs)) {
+        (Some(local), Some(value)) => Some((local, value)),
+        _ => match (constant(transfer, lhs), input(transfer, rhs)) {
+            (Some(value), Some(local)) => Some((local, value)),
+            _ => None,
+        },
+    }
 }
 
-fn is_temp_i32_local(function: &MirFunction, local: LocalId) -> bool {
-    function.locals.get(local).is_some_and(|decl| {
-        decl.kind == LocalKind::Temp && decl.ty == MirType::I32 && decl.object.is_none()
-    })
+fn binary(
+    transfer: &ScalarBlockTransfer,
+    value: ScalarValueId,
+    expected: MirBinaryOp,
+) -> Option<(ScalarValueId, ScalarValueId)> {
+    match transfer.value(value) {
+        ScalarValue::Binary { op, lhs, rhs } if op == expected => Some((lhs, rhs)),
+        _ => None,
+    }
+}
+
+fn input(transfer: &ScalarBlockTransfer, value: ScalarValueId) -> Option<LocalId> {
+    match transfer.value(value) {
+        ScalarValue::Input(local) => Some(local),
+        _ => None,
+    }
+}
+
+fn constant(transfer: &ScalarBlockTransfer, value: ScalarValueId) -> Option<i32> {
+    match transfer.value(value) {
+        ScalarValue::Const(value) => Some(value),
+        _ => None,
+    }
 }
 
 fn rewrite_ladder(function: &mut MirFunction, plan: LadderPlan) -> Result<(), CompileError> {

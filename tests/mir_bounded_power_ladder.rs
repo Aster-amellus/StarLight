@@ -1,13 +1,13 @@
 #![allow(clippy::expect_used, clippy::panic)]
 
 use starlight_compiler::build_mir;
-use starlight_compiler::hir::ConstValue;
+use starlight_compiler::hir::{ConstValue, ScalarType};
 use starlight_compiler::mir::pass_manager::MirPassContext;
 use starlight_compiler::mir::passes::bounded_power_ladder::BoundedPowerLadderReduction;
 use starlight_compiler::mir::passes::pipeline::o1_pipeline;
 use starlight_compiler::mir::{
-    LocalId, LocalKind, MirBinaryOp, MirFunction, MirPass, MirProgram, Operand, Place, Rvalue,
-    Statement, Terminator, verify_mir_program,
+    LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirPass, MirProgram, MirType, Operand,
+    Place, Rvalue, Statement, Terminator, verify_mir_program,
 };
 
 const PASS_NAME: &str = "bounded-power-ladder-reduction";
@@ -102,6 +102,36 @@ fn commutative_equality_and_multiply_operand_orders_are_accepted() {
     let context = run_reduction(&mut program);
     verify(&program, "commutative ladder reduction");
     let function = function_named(&program, "reversed_pow2");
+    assert_eq!(function.blocks.len(), 3);
+    assert_eq!(binary_op_count(function, MirBinaryOp::Mul), 0);
+    assert_eq!(context.stats.counter(PASS_NAME, "ladders_reduced"), 1);
+}
+
+#[test]
+fn scalar_transfer_accepts_copy_depth_and_dead_total_expressions() {
+    let mut program = checked_mir(
+        r#"
+        int copied_pow2(int x, int n) {
+            if (n == 1) return x * 2;
+            if (n == 2) return x * 4;
+            if (n == 3) return x * 8;
+            if (n == 4) return x * 16;
+            return x;
+        }
+
+        int main() {
+            return copied_pow2(7, 3);
+        }
+        "#,
+    );
+    prepare_to_reduction_entry(&mut program);
+    inject_scalar_copy_depth(function_named_mut(&mut program, "copied_pow2"));
+    verify(&program, "copy-depth ladder construction");
+
+    let context = run_reduction(&mut program);
+    verify(&program, "copy-depth ladder reduction");
+
+    let function = function_named(&program, "copied_pow2");
     assert_eq!(function.blocks.len(), 3);
     assert_eq!(binary_op_count(function, MirBinaryOp::Mul), 0);
     assert_eq!(context.stats.counter(PASS_NAME, "ladders_reduced"), 1);
@@ -543,6 +573,94 @@ fn inject_parameter_alias(function: &mut MirFunction, mutation: ParameterAliasMu
             };
             *discr = copy_operand(destination);
         }
+    }
+}
+
+fn inject_scalar_copy_depth(function: &mut MirFunction) {
+    let x = local_named(function, "x");
+    let entry = function.entry;
+    let (condition, mut default) = match function.blocks.get(entry) {
+        Some(block) => match &block.terminator {
+            Terminator::SwitchBool {
+                discr,
+                false_target,
+                ..
+            } => (discr.clone(), *false_target),
+            _ => panic!("ladder entry is not a boolean switch"),
+        },
+        None => panic!("missing ladder entry block"),
+    };
+    let dead = function.locals.push(temp_i32());
+    let copied_condition = function.locals.push(temp_i32());
+    let Some(block) = function.blocks.get_mut(entry) else {
+        panic!("missing mutable ladder entry block");
+    };
+    block.statements.push(Statement::Assign {
+        place: Place::Local(dead),
+        rvalue: Rvalue::Binary {
+            op: MirBinaryOp::Add,
+            lhs: copy_operand(x),
+            rhs: Operand::Const(ConstValue::I32(0)),
+            ty: ScalarType::I32,
+        },
+    });
+    block.statements.push(Statement::Assign {
+        place: Place::Local(copied_condition),
+        rvalue: Rvalue::Use(condition),
+    });
+    let Terminator::SwitchBool { discr, .. } = &mut block.terminator else {
+        panic!("ladder entry is not a mutable boolean switch");
+    };
+    *discr = copy_operand(copied_condition);
+
+    let true_target = match &block.terminator {
+        Terminator::SwitchBool { true_target, .. } => *true_target,
+        _ => unreachable!(),
+    };
+    let returned = match function.blocks.get(true_target) {
+        Some(block) => match &block.terminator {
+            Terminator::Return(Some(value)) => value.clone(),
+            _ => panic!("ladder arm is not a return"),
+        },
+        None => panic!("missing ladder return arm"),
+    };
+    let copied_result = function.locals.push(temp_i32());
+    let Some(block) = function.blocks.get_mut(true_target) else {
+        panic!("missing mutable ladder return arm");
+    };
+    block.statements.push(Statement::Assign {
+        place: Place::Local(copied_result),
+        rvalue: Rvalue::Use(returned),
+    });
+    block.terminator = Terminator::Return(Some(copy_operand(copied_result)));
+
+    loop {
+        let Some(block) = function.blocks.get(default) else {
+            panic!("missing ladder default chain");
+        };
+        match &block.terminator {
+            Terminator::SwitchBool { false_target, .. } => default = *false_target,
+            Terminator::Return(Some(_)) => break,
+            _ => panic!("ladder default chain has an unexpected terminator"),
+        }
+    }
+    let copied_default = function.locals.push(temp_i32());
+    let Some(block) = function.blocks.get_mut(default) else {
+        panic!("missing mutable ladder default block");
+    };
+    block.statements.push(Statement::Assign {
+        place: Place::Local(copied_default),
+        rvalue: Rvalue::Use(copy_operand(x)),
+    });
+    block.terminator = Terminator::Return(Some(copy_operand(copied_default)));
+}
+
+fn temp_i32() -> LocalDecl {
+    LocalDecl {
+        name: None,
+        ty: MirType::I32,
+        object: None,
+        kind: LocalKind::Temp,
     }
 }
 
