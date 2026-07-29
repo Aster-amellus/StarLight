@@ -463,3 +463,12 @@ destinations while still visiting value-producing index operands. The 29
 focused hoist/promotion tests pass, and all 60 verifier-enabled performance
 assemblies and pass counters match `b959376`. Production Rust is 52,992 code
 lines by `cloc`, 100 below the direct baseline.
+
+The mutable-place-root tranche separated statement evaluation order from
+address-rewrite policy. Static affine ASR still owns its required
+full-address-first and post-order normalization, while runtime-stride ASR
+retains exact pre-order target matching; both now use one core dispatcher for
+assignment targets, rvalues, store operands, and zero-init targets. A focused
+test pins root order and write/value context, all 42 address-strength tests
+pass, and all 60 verifier-enabled performance assemblies and pass counters
+match `b7d1133`. Production Rust is 52,980 code lines by `cloc`.

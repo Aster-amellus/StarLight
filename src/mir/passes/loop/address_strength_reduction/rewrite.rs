@@ -5,7 +5,7 @@ use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
 use crate::mir::core::expr::copy_local;
 use crate::mir::core::loop_facts::loop_local_def_counts;
-use crate::mir::core::visit::visit_statement_use_locals;
+use crate::mir::core::visit::{visit_statement_place_roots_mut, visit_statement_use_locals};
 use crate::mir::{
     BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, MirType, Operand, Place, Rvalue,
     Statement, Terminator,
@@ -344,33 +344,7 @@ fn coalesce_constant_prefix_candidates(
 }
 
 fn rewrite_statement_places(statement: &mut Statement, ctx: &RewriteContext<'_>) {
-    match statement {
-        Statement::Assign { place, rvalue } => {
-            rewrite_place(place, ctx);
-            rewrite_rvalue(rvalue, ctx);
-        }
-        Statement::Store { address, value, .. } => {
-            rewrite_operand(address, ctx);
-            rewrite_operand(value, ctx);
-        }
-        Statement::ZeroInit { place, .. } => rewrite_place(place, ctx),
-    }
-}
-
-fn rewrite_rvalue(rvalue: &mut Rvalue, ctx: &RewriteContext<'_>) {
-    match rvalue {
-        Rvalue::Use(operand) => rewrite_operand(operand, ctx),
-        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
-            rewrite_operand(arg, ctx);
-        }
-        Rvalue::Binary { lhs, rhs, .. } => {
-            rewrite_operand(lhs, ctx);
-            rewrite_operand(rhs, ctx);
-        }
-        Rvalue::AddressOf(place) | Rvalue::Load(place) => {
-            rewrite_place(place, ctx);
-        }
-    }
+    visit_statement_place_roots_mut(statement, &mut |place, _| rewrite_place(place, ctx));
 }
 
 fn rewrite_operand(operand: &mut Operand, ctx: &RewriteContext<'_>) {

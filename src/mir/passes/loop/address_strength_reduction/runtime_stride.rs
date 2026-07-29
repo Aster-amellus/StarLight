@@ -4,7 +4,7 @@ use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::core::expr::copy_local;
-use crate::mir::core::visit::visit_statement_places;
+use crate::mir::core::visit::{visit_statement_place_roots_mut, visit_statement_places};
 use crate::mir::{
     BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirType, Operand, Place, Rvalue, Statement,
 };
@@ -339,36 +339,10 @@ fn rewrite_loop_places(
             continue;
         };
         for statement in &mut block.statements {
-            rewrite_statement_places(statement, &by_target);
+            visit_statement_place_roots_mut(statement, &mut |place, _| {
+                rewrite_place(place, &by_target);
+            });
         }
-    }
-}
-
-fn rewrite_statement_places(statement: &mut Statement, candidates: &BTreeMap<Place, LocalId>) {
-    match statement {
-        Statement::Assign { place, rvalue } => {
-            rewrite_place(place, candidates);
-            rewrite_rvalue(rvalue, candidates);
-        }
-        Statement::Store { address, value, .. } => {
-            rewrite_operand(address, candidates);
-            rewrite_operand(value, candidates);
-        }
-        Statement::ZeroInit { place, .. } => rewrite_place(place, candidates),
-    }
-}
-
-fn rewrite_rvalue(rvalue: &mut Rvalue, candidates: &BTreeMap<Place, LocalId>) {
-    match rvalue {
-        Rvalue::Use(operand) => rewrite_operand(operand, candidates),
-        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
-            rewrite_operand(arg, candidates);
-        }
-        Rvalue::Binary { lhs, rhs, .. } => {
-            rewrite_operand(lhs, candidates);
-            rewrite_operand(rhs, candidates);
-        }
-        Rvalue::AddressOf(place) | Rvalue::Load(place) => rewrite_place(place, candidates),
     }
 }
 

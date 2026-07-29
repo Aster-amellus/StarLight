@@ -13,11 +13,56 @@ use starlight_compiler::mir::core::loop_facts::{LoopRegion, LoopValueContract};
 use starlight_compiler::mir::core::loop_shape::{
     CountedLoop, LoopSimplifyForm, analyze_counted_loop,
 };
+use starlight_compiler::mir::core::visit::{PlaceContext, visit_statement_place_roots_mut};
 use starlight_compiler::mir::ssa::SsaLitePlan;
 use starlight_compiler::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction,
     MirObjectType, MirType, Operand, Place, Rvalue, Statement, Terminator,
 };
+
+#[test]
+fn mutable_place_root_visitor_preserves_context_and_source_order() {
+    let write_root = Place::Index {
+        base: Box::new(Place::Global(SymbolId::from_raw(0))),
+        index: Operand::Copy(Box::new(Place::Local(LocalId::from_raw(0)))),
+        stride: 4,
+        element: ScalarType::I32,
+    };
+    let read_root = Place::Index {
+        base: Box::new(Place::Global(SymbolId::from_raw(1))),
+        index: Operand::Copy(Box::new(Place::Local(LocalId::from_raw(1)))),
+        stride: 4,
+        element: ScalarType::I32,
+    };
+    let mut statement = Statement::Assign {
+        place: write_root.clone(),
+        rvalue: Rvalue::Use(Operand::Copy(Box::new(read_root.clone()))),
+    };
+    let mut visited = Vec::new();
+
+    visit_statement_place_roots_mut(&mut statement, &mut |place, context| {
+        visited.push((place.clone(), context));
+        *place = match context {
+            PlaceContext::WriteTarget => Place::Local(LocalId::from_raw(2)),
+            PlaceContext::Value => Place::Local(LocalId::from_raw(3)),
+        };
+    });
+
+    assert_eq!(
+        visited,
+        vec![
+            (write_root, PlaceContext::WriteTarget),
+            (read_root, PlaceContext::Value),
+        ]
+    );
+    assert_eq!(
+        statement,
+        Statement::Assign {
+            place: Place::Local(LocalId::from_raw(2)),
+            rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(LocalId::from_raw(3))))),
+        }
+    );
+}
 
 #[test]
 fn dominators_and_frontier_handle_join_blocks() {

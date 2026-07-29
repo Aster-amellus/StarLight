@@ -296,6 +296,51 @@ pub fn visit_statement_places(statement: &Statement, f: &mut impl FnMut(&Place, 
     }
 }
 
+/// Visits each top-level place in a statement in source evaluation order.
+///
+/// Unlike [`visit_statement_places`], this does not descend through indexed
+/// bases or indices. The callback owns the complete place tree and can choose
+/// its own pre-order or post-order rewrite strategy.
+pub fn visit_statement_place_roots_mut(
+    statement: &mut Statement,
+    f: &mut impl FnMut(&mut Place, PlaceContext),
+) {
+    match statement {
+        Statement::Assign { place, rvalue } => {
+            f(place, PlaceContext::WriteTarget);
+            visit_rvalue_place_roots_mut(rvalue, f);
+        }
+        Statement::Store { address, value, .. } => {
+            visit_operand_place_root_mut(address, f);
+            visit_operand_place_root_mut(value, f);
+        }
+        Statement::ZeroInit { place, .. } => f(place, PlaceContext::WriteTarget),
+    }
+}
+
+fn visit_rvalue_place_roots_mut(rvalue: &mut Rvalue, f: &mut impl FnMut(&mut Place, PlaceContext)) {
+    match rvalue {
+        Rvalue::Use(operand) => visit_operand_place_root_mut(operand, f),
+        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
+            visit_operand_place_root_mut(arg, f);
+        }
+        Rvalue::Binary { lhs, rhs, .. } => {
+            visit_operand_place_root_mut(lhs, f);
+            visit_operand_place_root_mut(rhs, f);
+        }
+        Rvalue::AddressOf(place) | Rvalue::Load(place) => f(place, PlaceContext::Value),
+    }
+}
+
+fn visit_operand_place_root_mut(
+    operand: &mut Operand,
+    f: &mut impl FnMut(&mut Place, PlaceContext),
+) {
+    if let Operand::Copy(place) | Operand::Move(place) = operand {
+        f(place, PlaceContext::Value);
+    }
+}
+
 fn visit_rvalue_places(rvalue: &Rvalue, f: &mut impl FnMut(&Place, PlaceContext)) {
     match rvalue {
         Rvalue::Use(operand) => visit_operand_places(operand, f),

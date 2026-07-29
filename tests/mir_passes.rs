@@ -1725,8 +1725,12 @@ fn loop_info_exposes_readonly_global_hoist_across_multiple_backedges() {
     let mut program = program_with_main(locals, blocks);
     program.globals = vec![i32_global(width)];
 
-    let mut hoist = LoopGlobalValueHoist;
     let mut ctx = MirPassContext::default();
+    let mut simplify = LoopSimplify;
+    if let Err(err) = simplify.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+    let mut hoist = LoopGlobalValueHoist;
     if let Err(err) = hoist.run_with_context(&mut program, &mut ctx) {
         panic!("{err}");
     }
