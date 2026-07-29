@@ -4,7 +4,10 @@ use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::{Cfg, NaturalLoop};
 use crate::mir::core::cfg::terminator_edges;
-use crate::mir::core::expr::place_root_local;
+use crate::mir::core::expr::{
+    const_i32, copied_local as operand_local, copy_local, local_address_is_taken,
+    operand_const_i32 as operand_i32,
+};
 use crate::mir::core::liveness::LocalLiveness;
 use crate::mir::core::visit::statement_defines_local;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
@@ -545,20 +548,6 @@ fn local_defined_in_blocks(
     })
 }
 
-fn local_address_is_taken(function: &MirFunction, local: LocalId) -> bool {
-    function.blocks.iter().any(|(_, block)| {
-        block.statements.iter().any(|statement| {
-            matches!(
-                statement,
-                Statement::Assign {
-                    rvalue: Rvalue::AddressOf(place),
-                    ..
-                } if place_root_local(place) == Some(local)
-            )
-        })
-    })
-}
-
 fn block_reachable_avoiding(
     cfg: &Cfg,
     start: BasicBlockId,
@@ -716,31 +705,6 @@ fn assign_copy(destination: LocalId, source: LocalId) -> Statement {
     Statement::Assign {
         place: Place::Local(destination),
         rvalue: Rvalue::Use(copy_local(source)),
-    }
-}
-
-fn copy_local(local: LocalId) -> Operand {
-    Operand::Copy(Box::new(Place::Local(local)))
-}
-
-fn const_i32(value: i32) -> Operand {
-    Operand::Const(ConstValue::I32(value))
-}
-
-fn operand_local(operand: &Operand) -> Option<LocalId> {
-    let Operand::Copy(place) = operand else {
-        return None;
-    };
-    let Place::Local(local) = place.as_ref() else {
-        return None;
-    };
-    Some(*local)
-}
-
-fn operand_i32(operand: &Operand) -> Option<i32> {
-    match operand {
-        Operand::Const(ConstValue::I32(value)) => Some(*value),
-        Operand::Const(ConstValue::F32(_)) | Operand::Copy(_) | Operand::Move(_) => None,
     }
 }
 

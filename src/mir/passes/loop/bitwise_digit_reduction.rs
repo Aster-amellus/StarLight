@@ -3,7 +3,9 @@ use std::collections::HashSet;
 use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::NaturalLoop;
-use crate::mir::core::expr::place_root_local;
+use crate::mir::core::expr::{
+    const_i32, copied_local as operand_local, copy_local, local_address_is_taken,
+};
 use crate::mir::core::liveness::LocalLiveness;
 use crate::mir::core::loop_shape::unique_goto_preheader;
 use crate::mir::core::visit::statement_defines_local;
@@ -733,20 +735,6 @@ fn last_direct_i32_assignment(block: &crate::mir::BasicBlock, local: LocalId) ->
     None
 }
 
-fn local_address_is_taken(function: &MirFunction, local: LocalId) -> bool {
-    function.blocks.iter().any(|(_, block)| {
-        block.statements.iter().any(|statement| {
-            matches!(
-                statement,
-                Statement::Assign {
-                    rvalue: Rvalue::AddressOf(place),
-                    ..
-                } if place_root_local(place) == Some(local)
-            )
-        })
-    })
-}
-
 fn assign_binary(destination: LocalId, op: MirBinaryOp, lhs: Operand, rhs: Operand) -> Statement {
     Statement::Assign {
         place: Place::Local(destination),
@@ -757,22 +745,4 @@ fn assign_binary(destination: LocalId, op: MirBinaryOp, lhs: Operand, rhs: Opera
             ty: ScalarType::I32,
         },
     }
-}
-
-fn copy_local(local: LocalId) -> Operand {
-    Operand::Copy(Box::new(Place::Local(local)))
-}
-
-fn const_i32(value: i32) -> Operand {
-    Operand::Const(ConstValue::I32(value))
-}
-
-fn operand_local(operand: &Operand) -> Option<LocalId> {
-    let Operand::Copy(place) = operand else {
-        return None;
-    };
-    let Place::Local(local) = place.as_ref() else {
-        return None;
-    };
-    Some(*local)
 }

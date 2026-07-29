@@ -4,6 +4,9 @@ use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::analysis::{Cfg, LoopInfo, NaturalLoop};
+use crate::mir::core::expr::{
+    copied_local as operand_local, copy_local, operand_const_i32 as operand_i32,
+};
 use crate::mir::core::liveness::LocalLiveness;
 use crate::mir::core::loop_facts::LoopRegion;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
@@ -721,23 +724,6 @@ fn condition_for_discriminant(block: &BasicBlock, discr: &Operand) -> Option<Con
     None
 }
 
-fn operand_local(operand: &Operand) -> Option<LocalId> {
-    let Operand::Copy(place) = operand else {
-        return None;
-    };
-    let Place::Local(local) = place.as_ref() else {
-        return None;
-    };
-    Some(*local)
-}
-
-fn operand_i32(operand: &Operand) -> Option<i32> {
-    match operand {
-        Operand::Const(ConstValue::I32(value)) => Some(*value),
-        Operand::Const(ConstValue::F32(_)) | Operand::Copy(_) | Operand::Move(_) => None,
-    }
-}
-
 fn statement_defines_local(statement: &Statement, local: LocalId) -> bool {
     matches!(
         statement,
@@ -969,8 +955,4 @@ fn validate_tight_bound_capture(
         ));
     }
     Ok(())
-}
-
-fn copy_local(local: LocalId) -> Operand {
-    Operand::Copy(Box::new(Place::Local(local)))
 }

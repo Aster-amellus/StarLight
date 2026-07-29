@@ -1,5 +1,7 @@
 use crate::hir::{ConstValue, ScalarType};
-use crate::mir::{LocalId, MirBinaryOp, MirUnaryOp, Operand, Place, Rvalue, Statement};
+use crate::mir::{
+    LocalId, MirBinaryOp, MirFunction, MirUnaryOp, Operand, Place, Rvalue, Statement,
+};
 
 pub fn local_place(local: LocalId) -> Place {
     Place::Local(local)
@@ -37,6 +39,30 @@ pub fn operand_local(operand: &Operand) -> Option<LocalId> {
         },
         Operand::Const(_) => None,
     }
+}
+
+pub fn copied_local(operand: &Operand) -> Option<LocalId> {
+    let Operand::Copy(place) = operand else {
+        return None;
+    };
+    let Place::Local(local) = place.as_ref() else {
+        return None;
+    };
+    Some(*local)
+}
+
+pub fn local_address_is_taken(function: &MirFunction, local: LocalId) -> bool {
+    function.blocks.iter().any(|(_, block)| {
+        block.statements.iter().any(|statement| {
+            matches!(
+                statement,
+                Statement::Assign {
+                    rvalue: Rvalue::AddressOf(place),
+                    ..
+                } if place_root_local(place) == Some(local)
+            )
+        })
+    })
 }
 
 pub fn operand_const_i32(operand: &Operand) -> Option<i32> {

@@ -5,7 +5,9 @@ use crate::hir::ScalarType;
 use crate::mir::analysis::alias::{AliasFacts, MemoryBase};
 use crate::mir::analysis::scev::ScevValue;
 use crate::mir::analysis::{LoopId, NaturalLoop};
-use crate::mir::core::expr::{binary_i32, const_i32, copy_local, operand_const_i32, operand_local};
+use crate::mir::core::expr::{
+    binary_i32, const_i32, copy_local, local_address_is_taken, operand_const_i32, operand_local,
+};
 use crate::mir::core::liveness::LocalLiveness;
 use crate::mir::core::loop_facts::LoopRegion;
 use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm};
@@ -1351,28 +1353,6 @@ fn assigned_locals_are_dead_on_exit(
         .iter()
         .all(|local| !region.is_local_live_out(liveness, *local))
         .then_some(())
-}
-
-fn local_address_is_taken(function: &MirFunction, local: LocalId) -> bool {
-    function.blocks.iter().any(|(_, block)| {
-        block.statements.iter().any(|statement| match statement {
-            Statement::Assign {
-                rvalue: Rvalue::AddressOf(place),
-                ..
-            } => place_contains_local_root(place, local),
-            Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => {
-                false
-            }
-        })
-    })
-}
-
-fn place_contains_local_root(place: &Place, local: LocalId) -> bool {
-    match place {
-        Place::Local(current) | Place::Deref(current) => *current == local,
-        Place::Index { base, .. } => place_contains_local_root(base, local),
-        Place::Global(_) => false,
-    }
 }
 
 fn apply_rewrite(function: &mut MirFunction, rewrite: &Rewrite) -> Result<(), CompileError> {

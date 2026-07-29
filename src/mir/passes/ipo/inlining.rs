@@ -5,7 +5,7 @@ use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::scev::ScevAnalysis;
 use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, NaturalLoop};
 use crate::mir::core::cfg::terminator_successors;
-use crate::mir::core::expr::place_root_local;
+use crate::mir::core::expr::local_address_is_taken;
 use crate::mir::core::loop_facts::LoopRegion;
 use crate::mir::core::loop_shape::unique_goto_preheader;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
@@ -669,20 +669,6 @@ fn constant_i32_operand_before_statement(
         }
         Operand::Const(ConstValue::F32(_)) => None,
     }
-}
-
-fn local_address_is_taken(function: &MirFunction, local: LocalId) -> bool {
-    function.blocks.iter().any(|(_, block)| {
-        block.statements.iter().any(|statement| {
-            matches!(
-                statement,
-                Statement::Assign {
-                    rvalue: Rvalue::AddressOf(place),
-                    ..
-                } if place_root_local(place) == Some(local)
-            )
-        })
-    })
 }
 
 fn recursive_call_has_guard_wrapper(function: &MirFunction, site: &InlineSite) -> bool {

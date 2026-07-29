@@ -10,6 +10,7 @@ use crate::mir::analysis::memory_ssa::{
 };
 use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
 use crate::mir::core::cfg::{EdgeRef, replace_edge_slot, rewrite_targets, terminator_edges};
+use crate::mir::core::expr::copy_local;
 use crate::mir::core::loop_facts::LoopRegion;
 use crate::mir::core::loop_shape::unique_goto_preheader;
 use crate::mir::core::visit::{visit_statement_use_locals, visit_terminator_use_locals};
@@ -1996,8 +1997,4 @@ fn rewrite_place_indices(place: &mut Place, symbol: SymbolId, local: LocalId) {
 
 fn copy_global(symbol: SymbolId) -> Operand {
     Operand::Copy(Box::new(Place::Global(symbol)))
-}
-
-fn copy_local(local: LocalId) -> Operand {
-    Operand::Copy(Box::new(Place::Local(local)))
 }

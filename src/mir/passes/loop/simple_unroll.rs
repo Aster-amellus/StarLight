@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::NaturalLoop;
-use crate::mir::core::expr::{const_i32, copy_local, operand_local};
+use crate::mir::core::expr::{const_i32, copy_local, local_address_is_taken, operand_local};
 use crate::mir::core::loop_shape::LoopConditionForm;
 use crate::mir::core::visit::{statement_defines_local, visit_statement_use_locals};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
@@ -427,28 +427,6 @@ fn statement_uses_local(statement: &Statement, local: LocalId) -> bool {
         used |= used_local == local;
     });
     used
-}
-
-fn local_address_is_taken(function: &MirFunction, local: LocalId) -> bool {
-    function.blocks.iter().any(|(_, block)| {
-        block.statements.iter().any(|statement| {
-            matches!(
-                statement,
-                Statement::Assign {
-                    rvalue: Rvalue::AddressOf(place),
-                    ..
-                } if place_contains_local_root(place, local)
-            )
-        })
-    })
-}
-
-fn place_contains_local_root(place: &Place, local: LocalId) -> bool {
-    match place {
-        Place::Local(current) | Place::Deref(current) => *current == local,
-        Place::Index { base, .. } => place_contains_local_root(base, local),
-        Place::Global(_) => false,
-    }
 }
 
 fn push_i32_temp(function: &mut MirFunction, name: &str) -> LocalId {
