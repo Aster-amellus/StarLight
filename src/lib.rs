@@ -127,7 +127,7 @@ pub fn build_ssa_with_debug(
             },
         )?;
         if debug.verify_ssa {
-            mir::ssa::verify_mir_ssa_program(&program)?;
+            mir::ssa::verify_mir_ssa_lcssa(&program)?;
         }
     }
     Ok(program)
@@ -164,7 +164,11 @@ pub fn build_lir_with_debug(
     options: CompileOptions,
     debug: &CompilerDebugOptions,
 ) -> Result<lir::LirProgram, CompileError> {
-    let ssa_program = build_ssa_with_debug(source, options, debug)?;
+    let mut ssa_program = build_ssa_with_debug(source, options, debug)?;
+    mir::ssa::deconstruct_lcssa(&mut ssa_program);
+    if debug.verify_ssa {
+        mir::ssa::verify_mir_ssa_program(&ssa_program)?;
+    }
     let mut program = lir::lower_mir_ssa_to_lir(&ssa_program)?;
     if debug.verify_lir {
         lir::verify_lir_program(&program)?;

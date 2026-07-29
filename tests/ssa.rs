@@ -195,6 +195,32 @@ fn ssa_verifier_rejects_loop_value_bypassing_exit_phi() {
 }
 
 #[test]
+fn optimized_ssa_preserves_loop_closed_exit_values() {
+    let mut program = match build_ssa(
+        r#"
+        int main() {
+            int n = getint();
+            int i = 0;
+            int result = 0;
+            while (i < n) {
+                result = i + 1;
+                i = i + 1;
+            }
+            return result;
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+
+    optimize_ssa(&mut program);
+    if let Err(error) = verify_mir_ssa_lcssa(&program) {
+        panic!("{error}");
+    }
+}
+
+#[test]
 fn keeps_arrays_as_places_and_promotes_scalar_index() {
     let dump = ssa_dump(
         r#"

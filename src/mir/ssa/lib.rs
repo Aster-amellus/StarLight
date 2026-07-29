@@ -10,6 +10,7 @@ pub mod verify;
 pub use builder::build_ssa;
 pub use dump::dump_ssa;
 pub use pass_manager::{MirSsaPassDebugOptions, SsaPassStats};
+pub(crate) use passes::deconstruct_lcssa;
 pub use passes::{MAX_SSA_OPT_ROUNDS, optimize_ssa, optimize_ssa_with_debug};
 pub use promotion::SsaLitePlan;
 pub use tree::{

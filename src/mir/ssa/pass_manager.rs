@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use crate::error::CompileError;
 use crate::mir::pass_manager::PassStats;
-use crate::mir::ssa::{MirSsaProgram, verify_mir_ssa_program};
+use crate::mir::ssa::{MirSsaProgram, verify_mir_ssa_lcssa};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SsaPassInfo {
@@ -88,7 +88,7 @@ pub(crate) fn run_one_ssa_pass(
     ctx.stats.record_run(info.name, start.elapsed());
 
     if ctx.debug.verify_each {
-        verify_mir_ssa_program(program)
+        verify_mir_ssa_lcssa(program)
             .map_err(|err| CompileError::new(format!("{err} after SSA pass {}", info.name)))?;
     }
 

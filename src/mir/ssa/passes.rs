@@ -11,8 +11,8 @@ use crate::mir::ssa::pass_manager::{
 };
 use crate::mir::ssa::{
     MirSsaBlock, MirSsaBlockId, MirSsaCallDestination, MirSsaFunction, MirSsaIncoming,
-    MirSsaOperand, MirSsaPhi, MirSsaPlace, MirSsaProgram, MirSsaRvalue, MirSsaStatement,
-    MirSsaTerminator, MirSsaValueId,
+    MirSsaOperand, MirSsaPhi, MirSsaPhiKind, MirSsaPlace, MirSsaProgram, MirSsaRvalue,
+    MirSsaStatement, MirSsaTerminator, MirSsaValueId,
 };
 use crate::mir::{MirBinaryOp, MirType, MirUnaryOp};
 
@@ -31,6 +31,18 @@ pub fn optimize_ssa_with_debug(
     let mut ctx = MirSsaPassContext::new(debug);
     run_ssa_pipeline(program, &mut passes, &mut ctx)?;
     Ok(ctx.stats)
+}
+
+/// Leaves loop-closed SSA immediately before lowering to LIR.
+///
+/// No SSA optimization may run after this boundary. Removing only trivial
+/// loop-exit phis lets CFG cleanup fold dedicated exit bridges without exposing
+/// loop-defined values to the SSA optimizer.
+pub(crate) fn deconstruct_lcssa(program: &mut MirSsaProgram) {
+    for function in &mut program.functions {
+        eliminate_trivial_phis_matching(function, |phi| phi.kind == MirSsaPhiKind::LoopExit);
+        simplify_cfg(function);
+    }
 }
 
 fn ssa_o1_pipeline() -> Vec<Box<dyn MirSsaPass>> {
@@ -132,19 +144,25 @@ fn run_function_pass(
 }
 
 fn eliminate_trivial_phis(function: &mut MirSsaFunction) -> bool {
+    eliminate_trivial_phis_matching(function, |phi| phi.kind != MirSsaPhiKind::LoopExit)
+}
+
+fn eliminate_trivial_phis_matching(
+    function: &mut MirSsaFunction,
+    removable: impl Fn(&MirSsaPhi) -> bool,
+) -> bool {
     let mut replacements = BTreeMap::<u32, MirSsaOperand>::new();
     for (_, block) in function.blocks.iter_mut() {
-        let old_len = block.phis.len();
         block.phis.retain(|phi| {
+            if !removable(phi) {
+                return true;
+            }
             let Some(value) = trivial_phi_value(phi) else {
                 return true;
             };
             replacements.insert(phi.dst.raw(), MirSsaOperand::Value(value));
             false
         });
-        if block.phis.len() != old_len {
-            continue;
-        }
     }
     if replacements.is_empty() {
         return false;
@@ -1061,6 +1079,9 @@ fn eliminate_replaced_phis(
             let Some(operand) = replaced_phi_operand(phi, replacements) else {
                 return true;
             };
+            if phi.kind == MirSsaPhiKind::LoopExit && matches!(operand, MirSsaOperand::Value(_)) {
+                return true;
+            }
             // Phi incomings store only value IDs, so a constant replacement cannot rewrite an
             // incoming. Keep its definition until the phi user can be eliminated.
             let keep_definition = replacement_needs_phi_def(phi.dst, &operand, &phi_incomings);
