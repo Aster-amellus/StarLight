@@ -4,7 +4,6 @@ use std::time::{Duration, Instant};
 use crate::error::CompileError;
 use crate::hir::SymbolId;
 use crate::mir::analysis::alias::AliasFacts;
-use crate::mir::analysis::loop_access::LoopAccessAnalysis;
 use crate::mir::analysis::memory_ssa::MemorySsaLite;
 use crate::mir::analysis::range::RangeFacts;
 use crate::mir::analysis::scev::ScevAnalysis;
@@ -21,7 +20,6 @@ pub enum MirAnalysisKind {
     DominatorTree,
     LoopInfo,
     LoopNest,
-    LoopAccess,
     AliasFacts,
     RangeFacts,
     Scev,
@@ -35,7 +33,6 @@ impl MirAnalysisKind {
             Self::DominatorTree => "dom",
             Self::LoopInfo => "loop-info",
             Self::LoopNest => "loop-nest",
-            Self::LoopAccess => "loop-access",
             Self::AliasFacts => "alias",
             Self::RangeFacts => "range",
             Self::Scev => "scev",
@@ -131,7 +128,6 @@ pub struct MirAnalysisManager {
     dominators: BTreeMap<u32, CachedAnalysis<DominatorTree>>,
     loops: BTreeMap<u32, CachedAnalysis<LoopInfo>>,
     loop_nests: BTreeMap<u32, CachedAnalysis<LoopNestAnalysis>>,
-    loop_accesses: BTreeMap<u32, CachedAnalysis<LoopAccessAnalysis>>,
     alias_facts: BTreeMap<u32, CachedAnalysis<AliasFacts>>,
     range_facts: BTreeMap<u32, CachedAnalysis<RangeFacts>>,
     scev: BTreeMap<u32, CachedAnalysis<ScevAnalysis>>,
@@ -330,23 +326,6 @@ impl MirAnalysisManager {
         })
     }
 
-    pub fn loop_access(&mut self, function: &MirFunction) -> &LoopAccessAnalysis {
-        const KIND: MirAnalysisKind = MirAnalysisKind::LoopAccess;
-        let key = function_key(function.symbol);
-        let epoch = self.analysis_epoch(function.symbol, KIND);
-        let loops = self.loop_info(function).clone();
-        let scev = self.scev(function).clone();
-        let alias = self.alias_facts(function).clone();
-        cached_analysis(
-            &mut self.loop_accesses,
-            &mut self.stats,
-            key,
-            KIND,
-            epoch,
-            || LoopAccessAnalysis::new(function, &loops, &scev, &alias),
-        )
-    }
-
     fn analysis_epoch(&self, symbol: SymbolId, kind: MirAnalysisKind) -> AnalysisEpoch {
         AnalysisEpoch {
             program: self.epoch(kind),
@@ -407,12 +386,11 @@ fn cached_analysis<'a, T>(
         .value
 }
 
-const ALL_ANALYSES: [MirAnalysisKind; 9] = [
+const ALL_ANALYSES: [MirAnalysisKind; 8] = [
     MirAnalysisKind::Cfg,
     MirAnalysisKind::DominatorTree,
     MirAnalysisKind::LoopInfo,
     MirAnalysisKind::LoopNest,
-    MirAnalysisKind::LoopAccess,
     MirAnalysisKind::AliasFacts,
     MirAnalysisKind::RangeFacts,
     MirAnalysisKind::Scev,
@@ -460,11 +438,6 @@ fn analysis_dependencies(kind: MirAnalysisKind) -> &'static [MirAnalysisKind] {
         MirAnalysisKind::DominatorTree => &[MirAnalysisKind::Cfg],
         MirAnalysisKind::LoopInfo => &[MirAnalysisKind::Cfg, MirAnalysisKind::DominatorTree],
         MirAnalysisKind::LoopNest => &[MirAnalysisKind::LoopInfo],
-        MirAnalysisKind::LoopAccess => &[
-            MirAnalysisKind::LoopInfo,
-            MirAnalysisKind::Scev,
-            MirAnalysisKind::AliasFacts,
-        ],
         MirAnalysisKind::RangeFacts => &[MirAnalysisKind::Cfg],
         MirAnalysisKind::Scev => &[
             MirAnalysisKind::Cfg,
@@ -603,9 +576,6 @@ impl MirPassContext {
             loop_nest: usage
                 .loop_nest
                 .then(|| self.analyses.loop_nest(function).clone()),
-            loop_access: usage
-                .loop_access
-                .then(|| self.analyses.loop_access(function).clone()),
             alias: usage
                 .alias
                 .then(|| self.analyses.alias_facts(function).clone()),

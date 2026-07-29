@@ -40,7 +40,7 @@ cycling it with copy propagation would repeatedly create and remove the same
 reuse copy.
 
 The production loop-analysis path uses `LoopNestAnalysis`, `ScalarEvolution`,
-`LoopAccessAnalysis`, alias/range facts, and bounded pressure models. Machine
+exact use-point `AffineResolver` results, alias/range facts, and bounded pressure models. Machine
 optimization then applies target combines, greedy register allocation, the
 local load-use scheduler, block placement, branch folding, and peepholes.
 

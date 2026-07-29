@@ -61,7 +61,7 @@ impl MirPass for LoopStrengthReduce {
         program: &mut MirProgram,
         ctx: &mut MirPassContext,
     ) -> Result<PreservedAnalyses, CompileError> {
-        let mut usage = AnalysisUsage::loop_access();
+        let mut usage = AnalysisUsage::scev_loops();
         usage.range = true;
         FunctionPassDriver::new(self.info(), usage).run(
             program,
@@ -82,17 +82,12 @@ fn optimize_function_with_analyses(
     let dom = analyses.dom();
     let loops = analyses.loops();
     let scev = analyses.scev();
-    let loop_access = analyses.loop_access();
     let range = analyses.range.as_ref().ok_or_else(|| {
         CompileError::new("internal error: loop reduction requires range analysis")
     })?;
     let mut changed = false;
     for natural_loop in &loops.loops {
         counters.inc("loops_seen");
-        counters.add(
-            "loop_accesses_seen",
-            loop_access.accesses(natural_loop.header).len(),
-        );
         if !is_innermost_loop(loops, natural_loop) {
             counters.inc("rejected_non_innermost");
         } else {

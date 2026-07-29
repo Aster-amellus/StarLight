@@ -155,7 +155,9 @@ MIR、SSA 和 LIR 验证：MIR 在每个 pass 后验证，SSA 在 construction �
 后验证。只想打开单层验证时，可以使用
 `--verify-mir-each`、`--verify-ssa-each` 或 `--verify-lir`。
 `MirAnalysisManager` 以 function symbol 为 key 缓存 CFG、dominator、loop、
-LoopNest、LoopAccess、RangeFacts、AliasFacts、MemorySSA 和 ScalarEvolution。
+LoopNest、RangeFacts、AliasFacts、MemorySSA 和 ScalarEvolution。标量 affine
+表达式由 `AffineResolver` 在精确 statement boundary 按需恢复，不作为独立缓存：
+同块定义必须早于 use，跨块只接受唯一支配常量。
 缓存失效会递归考虑 analysis 依赖：保留 MemorySSA 但不保留 CFG 或 AliasFacts 时，
 MemorySSA 也会失效。
 
@@ -1306,9 +1308,9 @@ RISC-V backend: target-specific peephole and ABI lowering
   11 条降到 9 条，无新增 spill，frame 保持 48B；7 批、每批 10 次的 QEMU SysY
   timer 中位数变化为 -0.13%/-0.10%/-0.09%，处于本地噪声内，因此该变换的接受
   依据是已证明的动态地址指令删除和 BOOM v3 前端/整数发射减压，而不是 QEMU
-  wall-time 声称。该 pass
-  还请求 `LoopAccessAnalysis` 并记录 `loop_accesses_seen`，用于判断真实
-  performance case 中有多少 indexed access 已进入 affine memory-access 事实链；
+  wall-time 声称。该 pass 使用自己的 `AffineIndex` 建模地址收益；它保持原访问
+  顺序，且 legality 层独立拒绝地址暴露、调用和不支持的循环控制，因此不依赖一个
+  与候选或重写无关的全函数 memory-access 缓存；
 - `LoopCarriedStoreForwarding` / `loop-carried-store-forwarding`：紧接
   `loop-reduce`，把严格双块循环中的 distance-one `load P[-1]` 替换为上一轮
   must-store `P[0] = V` 的寄存器值。它只接受唯一 preheader/header/latch/exit、

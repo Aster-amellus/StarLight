@@ -66,7 +66,7 @@ from semantic IR shapes rather than benchmark identity:
 | Repeat-overwrite elimination | `h-10` | +21% to +51% | Keep; generalize as region overwrite/dead-iteration analysis |
 | Global-initializer store elimination | `sl` | +11.8% to +15.1% | Keep; retain whole-program observability proof |
 | Recursive guard inlining | `sort` | +5.72% to +6.30% | Keep; make it a budgeted partial-inlining policy |
-| Stencil interior versioning | `conv2d` | +5.65% to +38.3% | Keep; migrate guard proof to loop-access/dependence analyses |
+| Stencil interior versioning | `conv2d` | +5.65% to +38.3% | Keep; use exact use-point affine recovery now, and require explicit dependence legality before broadening its transform space |
 | Unroll-and-jam | `h-10`, `many_mat` | `many_mat` +105% to +116% | Keep; replace matrix contracts with general nest/dependence facts |
 | Machine loop-cursor elimination | Nine families, 27/60 cases, 72 IVs | `many_mat_cal-2` +95.8%, `many_mat_cal-3` +31.8% | Keep; consolidate its three CFG matchers behind one loop-shape adapter |
 
@@ -161,6 +161,23 @@ to 63,770 physical lines across this phase. All 60 verified compilations,
 normalized pass counters, and final assemblies matched the preceding phase;
 modular and bitwise collapses remained three and 21, and analysis builds
 remained 2,838.
+
+The use-point affine phase moved stencil coordinate recovery into the shared
+`AffineResolver`. Its contract accepts only i32 constants, caller-approved
+variables, `Copy(Local)`, and i32 add/sub chains; same-block definitions must
+precede the use, while cross-block values must be unique dominating constants.
+It is explicitly not a memory-dependence, no-wrap, or reordering proof. The
+unused `LoopAccessAnalysis` cache and its GCD-only dependence facade were then
+removed: their only production consumer was an LSR diagnostic counter, while
+LSR's actual candidate, legality, and cost model already use its own
+`AffineIndex`. Production Rust fell from 63,770 to 63,292 physical lines.
+Across all 60 verified performance compilations, MIR leaf executions remained
+5,820, measured leaf time changed from 580,668 us to 577,369 us, and analysis
+builds fell from 2,838 to 2,751. All non-analysis normalized pass counters
+matched; modular and bitwise collapses remained three and 21. Final assemblies
+also matched the preceding phase, so its already measured QEMU result applies
+byte-for-byte; assembly identity was evidence for this migration, not a
+constraint on future behavior-changing optimization phases.
 
 ## Shared counted-loop migration
 

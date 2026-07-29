@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 
 use crate::error::CompileError;
 use crate::mir::analysis::alias::AliasFacts;
-use crate::mir::analysis::loop_access::LoopAccessAnalysis;
 use crate::mir::analysis::memory_ssa::MemorySsaLite;
 use crate::mir::analysis::range::RangeFacts;
 use crate::mir::analysis::scev::ScevAnalysis;
@@ -174,7 +173,6 @@ pub struct AnalysisUsage {
     pub dom: bool,
     pub loops: bool,
     pub loop_nest: bool,
-    pub loop_access: bool,
     pub alias: bool,
     pub range: bool,
     pub scev: bool,
@@ -188,7 +186,6 @@ impl AnalysisUsage {
             dom: false,
             loops: false,
             loop_nest: false,
-            loop_access: false,
             alias: false,
             range: false,
             scev: false,
@@ -211,18 +208,6 @@ impl AnalysisUsage {
             dom: true,
             loops: true,
             loop_nest: true,
-            ..Self::none()
-        }
-    }
-
-    pub const fn loop_access() -> Self {
-        Self {
-            cfg: true,
-            dom: true,
-            loops: true,
-            alias: true,
-            scev: true,
-            loop_access: true,
             ..Self::none()
         }
     }
@@ -253,7 +238,6 @@ pub struct AnalysisSnapshot {
     pub dom: Option<DominatorTree>,
     pub loops: Option<LoopInfo>,
     pub loop_nest: Option<LoopNestAnalysis>,
-    pub loop_access: Option<LoopAccessAnalysis>,
     pub alias: Option<AliasFacts>,
     pub range: Option<RangeFacts>,
     pub scev: Option<ScevAnalysis>,
@@ -279,12 +263,6 @@ impl AnalysisSnapshot {
         self.loop_nest
             .as_ref()
             .expect("pass requested loop nest analysis")
-    }
-
-    pub fn loop_access(&self) -> &LoopAccessAnalysis {
-        self.loop_access
-            .as_ref()
-            .expect("pass requested loop access analysis")
     }
 
     pub fn alias(&self) -> &AliasFacts {

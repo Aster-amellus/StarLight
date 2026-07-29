@@ -2,10 +2,10 @@ use std::collections::HashSet;
 
 use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
-use crate::mir::analysis::affine::AffineExpr;
+use crate::mir::analysis::NaturalLoop;
+use crate::mir::analysis::affine::{AffineExpr, AffineResolver};
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::analysis::memory_effects::RegionMemoryEffects;
-use crate::mir::analysis::{DominatorTree, NaturalLoop};
 use crate::mir::core::expr::{
     assigned_copy, assigned_i32_add_const as assigned_add_const,
     assigned_i32_const as assigned_const, binary_i32, const_i32, copied_local, copy_local,
@@ -375,23 +375,15 @@ fn match_candidate(
         return Err(Reject::SideEffect);
     }
 
-    let row_affine = affine_for_local_in_block(
-        function,
-        analyses.dom(),
-        kc_preheader,
-        row_value,
-        &[row_guard.induction, kr_guard.induction],
-    )
-    .ok_or(Reject::Affine)?;
-    let column_affine = affine_for_local_in_statements(
-        function,
-        analyses.dom(),
-        kc_guard.body,
-        &row_lower.prefix,
-        column_value,
-        &[column_guard.induction, kc_guard.induction],
-    )
-    .ok_or(Reject::Affine)?;
+    let row_affine = AffineResolver::at_block_end(function, analyses.dom(), kc_preheader)
+        .and_then(|resolver| {
+            resolver.resolve(row_value, &[row_guard.induction, kr_guard.induction])
+        })
+        .ok_or(Reject::Affine)?;
+    let column_affine =
+        AffineResolver::after_prefix(function, analyses.dom(), kc_guard.body, &row_lower.prefix)
+            .resolve(column_value, &[column_guard.induction, kc_guard.induction])
+            .ok_or(Reject::Affine)?;
     let pad = exact_symmetric_pad(
         &row_affine,
         row_guard.induction,
@@ -851,240 +843,6 @@ fn match_mac_body(
                 && matches!(rhs.as_ref(), Place::Index { .. })
         )
     })
-}
-
-fn affine_for_local_in_block(
-    function: &MirFunction,
-    doms: &DominatorTree,
-    block: BasicBlockId,
-    target: LocalId,
-    variables: &[LocalId],
-) -> Option<AffineExpr> {
-    let statements = &function.blocks.get(block)?.statements;
-    affine_for_local_in_statements(function, doms, block, statements, target, variables)
-}
-
-fn affine_for_local_in_statements(
-    function: &MirFunction,
-    doms: &DominatorTree,
-    block: BasicBlockId,
-    statements: &[Statement],
-    target: LocalId,
-    variables: &[LocalId],
-) -> Option<AffineExpr> {
-    // The target is used after this prefix. Resolve its operands at the target
-    // definition point instead of collecting orderless definitions from the
-    // whole block; a later assignment must never satisfy an earlier use.
-    let definition = unique_local_definition(statements, target).ok()??;
-    let mut visiting = HashSet::from([target]);
-    affine_rvalue(
-        function,
-        doms,
-        block,
-        definition.rvalue,
-        variables,
-        statements,
-        definition.statement_index,
-        &mut visiting,
-        0,
-    )
-}
-
-#[derive(Clone, Copy)]
-struct LocalDefinition<'a> {
-    statement_index: usize,
-    rvalue: &'a Rvalue,
-}
-
-/// Finds one scalar assignment while preserving its position in the block.
-///
-/// A zero-initialization or a second assignment is ambiguous for this bounded
-/// affine matcher, so it is rejected instead of guessing a reaching value.
-fn unique_local_definition<'a>(
-    statements: &'a [Statement],
-    local: LocalId,
-) -> Result<Option<LocalDefinition<'a>>, ()> {
-    let mut definition = None;
-    for (statement_index, statement) in statements.iter().enumerate() {
-        match statement {
-            Statement::Assign {
-                place: Place::Local(destination),
-                rvalue,
-            } if *destination == local => {
-                if definition.is_some() {
-                    return Err(());
-                }
-                definition = Some(LocalDefinition {
-                    statement_index,
-                    rvalue,
-                });
-            }
-            Statement::ZeroInit {
-                place: Place::Local(destination),
-                ..
-            } if *destination == local => return Err(()),
-            Statement::Assign { .. } | Statement::ZeroInit { .. } | Statement::Store { .. } => {}
-        }
-    }
-    Ok(definition)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn affine_local(
-    function: &MirFunction,
-    doms: &DominatorTree,
-    block: BasicBlockId,
-    local: LocalId,
-    variables: &[LocalId],
-    statements: &[Statement],
-    use_index: usize,
-    visiting: &mut HashSet<LocalId>,
-    depth: usize,
-) -> Option<AffineExpr> {
-    if variables.contains(&local) {
-        return Some(AffineExpr::term(local, 1));
-    }
-    if depth > 16 || !visiting.insert(local) {
-        return None;
-    }
-    let result = match unique_local_definition(statements, local) {
-        Ok(Some(definition)) if definition.statement_index < use_index => affine_rvalue(
-            function,
-            doms,
-            block,
-            definition.rvalue,
-            variables,
-            statements,
-            definition.statement_index,
-            visiting,
-            depth + 1,
-        ),
-        Ok(Some(_)) | Err(()) => None,
-        Ok(None) => dominating_const_local(function, doms, block, use_index, local)
-            .map(|value| AffineExpr::constant(i64::from(value))),
-    };
-    visiting.remove(&local);
-    result
-}
-
-#[allow(clippy::too_many_arguments)]
-fn affine_rvalue(
-    function: &MirFunction,
-    doms: &DominatorTree,
-    block: BasicBlockId,
-    rvalue: &Rvalue,
-    variables: &[LocalId],
-    statements: &[Statement],
-    use_index: usize,
-    visiting: &mut HashSet<LocalId>,
-    depth: usize,
-) -> Option<AffineExpr> {
-    match rvalue {
-        Rvalue::Use(operand) => affine_operand(
-            function, doms, block, operand, variables, statements, use_index, visiting, depth,
-        ),
-        Rvalue::Binary {
-            op: MirBinaryOp::Add,
-            lhs,
-            rhs,
-            ty: ScalarType::I32,
-        } => Some(
-            affine_operand(
-                function, doms, block, lhs, variables, statements, use_index, visiting, depth,
-            )?
-            .add(affine_operand(
-                function, doms, block, rhs, variables, statements, use_index, visiting, depth,
-            )?),
-        ),
-        Rvalue::Binary {
-            op: MirBinaryOp::Sub,
-            lhs,
-            rhs,
-            ty: ScalarType::I32,
-        } => Some(
-            affine_operand(
-                function, doms, block, lhs, variables, statements, use_index, visiting, depth,
-            )?
-            .sub(affine_operand(
-                function, doms, block, rhs, variables, statements, use_index, visiting, depth,
-            )?),
-        ),
-        _ => None,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn affine_operand(
-    function: &MirFunction,
-    doms: &DominatorTree,
-    block: BasicBlockId,
-    operand: &Operand,
-    variables: &[LocalId],
-    statements: &[Statement],
-    use_index: usize,
-    visiting: &mut HashSet<LocalId>,
-    depth: usize,
-) -> Option<AffineExpr> {
-    match operand {
-        Operand::Const(ConstValue::I32(value)) => Some(AffineExpr::constant(i64::from(*value))),
-        Operand::Copy(place) => match place.as_ref() {
-            Place::Local(local) => affine_local(
-                function, doms, block, *local, variables, statements, use_index, visiting, depth,
-            ),
-            Place::Global(_) | Place::Deref(_) | Place::Index { .. } => None,
-        },
-        Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => None,
-    }
-}
-
-fn dominating_const_local(
-    function: &MirFunction,
-    doms: &DominatorTree,
-    use_block: BasicBlockId,
-    use_index: usize,
-    local: LocalId,
-) -> Option<i32> {
-    let mut definition = None;
-    for (block_id, block) in function.blocks.iter() {
-        for (statement_index, statement) in block.statements.iter().enumerate() {
-            match statement {
-                Statement::Assign {
-                    place: Place::Local(destination),
-                    rvalue,
-                } if *destination == local => {
-                    let Rvalue::Use(Operand::Const(ConstValue::I32(value))) = rvalue else {
-                        return None;
-                    };
-                    if definition
-                        .replace((block_id, statement_index, *value))
-                        .is_some()
-                    {
-                        return None;
-                    }
-                }
-                Statement::ZeroInit {
-                    place: Place::Local(destination),
-                    ..
-                } if *destination == local => return None,
-                Statement::Assign { .. } | Statement::ZeroInit { .. } | Statement::Store { .. } => {
-                }
-            }
-        }
-        if matches!(
-            block.terminator,
-            Terminator::Call {
-                destination: Some(Place::Local(destination)),
-                ..
-            } if destination == local
-        ) {
-            return None;
-        }
-    }
-    let (definition_block, definition_index, value) = definition?;
-    if definition_block == use_block {
-        return (definition_index < use_index).then_some(value);
-    }
-    doms.dominates(definition_block, use_block).then_some(value)
 }
 
 #[allow(clippy::too_many_arguments)]

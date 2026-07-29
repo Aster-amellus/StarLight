@@ -1,5 +1,6 @@
 use starlight_compiler::collection::Arena;
 use starlight_compiler::hir::{ConstValue, FunctionSig, HirType, ParamSig, ScalarType, SymbolId};
+use starlight_compiler::mir::analysis::affine::AffineResolver;
 use starlight_compiler::mir::analysis::alias::{AliasFacts, MemoryBase, MemoryClobber, MemoryKey};
 use starlight_compiler::mir::analysis::memory_effects::RegionMemoryEffects;
 use starlight_compiler::mir::analysis::memory_ssa::{
@@ -832,291 +833,132 @@ fn scev_finds_direct_counted_loop_before_harmless_header_suffix() {
 }
 
 #[test]
-fn scalar_evolution_recognizes_affine_index_expression() {
-    let (function, induction) = counted_loop_function();
-    let scev = ScevAnalysis::new(&function);
-    let header = BasicBlockId::from_raw(1);
-
-    let expr = scev
-        .affine_for_operand(header, &Operand::Copy(Box::new(Place::Local(induction))))
-        .expect("expected affine expression for induction");
-
-    assert_eq!(expr.coeff(induction), 1);
-    assert_eq!(expr.constant_value(), 0);
-}
-
-#[test]
-fn scalar_evolution_rejects_unlowered_index_place_affine_query() {
-    let (function, induction) = counted_loop_function();
-    let scev = ScevAnalysis::new(&function);
-    let indexed = Place::Index {
-        base: Box::new(Place::Local(induction)),
-        index: Operand::Const(ConstValue::I32(0)),
-        stride: 1,
-        element: ScalarType::I32,
+fn affine_resolver_recovers_use_point_add_sub_chain() {
+    let mut locals = Arena::new();
+    let variable = push_local(&mut locals, "variable", MirType::I32, None);
+    let constant = push_local(&mut locals, "constant", MirType::I32, None);
+    let sum = push_local(&mut locals, "sum", MirType::I32, None);
+    let target = push_local(&mut locals, "target", MirType::I32, None);
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(constant),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(3))),
+        }],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(sum),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs: Operand::Copy(Box::new(Place::Local(variable))),
+                    rhs: Operand::Copy(Box::new(Place::Local(constant))),
+                    ty: ScalarType::I32,
+                },
+            },
+            Statement::Assign {
+                place: Place::Local(target),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Sub,
+                    lhs: Operand::Copy(Box::new(Place::Local(sum))),
+                    rhs: Operand::Const(ConstValue::I32(2)),
+                    ty: ScalarType::I32,
+                },
+            },
+        ],
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(target))))),
+    });
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::I32,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
     };
-
-    assert!(
-        scev.affine_for_place(BasicBlockId::from_raw(1), &indexed)
-            .is_none()
-    );
-}
-
-#[test]
-fn loop_access_analysis_records_indexed_places() {
-    use starlight_compiler::mir::analysis::alias::MemoryBase;
-    use starlight_compiler::mir::analysis::loop_access::{AccessKind, LoopAccessAnalysis};
-
-    let (function, array, induction) = indexed_loop_function();
     let cfg = Cfg::new(&function);
     let doms = DominatorTree::new(&function, &cfg);
-    let loops = LoopInfo::new(&function, &cfg, &doms);
-    let scev = ScevAnalysis::new(&function);
-    let alias = AliasFacts::new(&function);
-    let header = BasicBlockId::from_raw(1);
+    let resolver = AffineResolver::at_block_end(&function, &doms, BasicBlockId::from_raw(1))
+        .expect("missing affine use block");
+    let expression = resolver
+        .resolve(target, &[variable])
+        .expect("expected exact affine expression");
 
-    let access = LoopAccessAnalysis::new(&function, &loops, &scev, &alias);
-    let accesses = access.accesses(header);
-
-    assert_eq!(accesses.len(), 1);
-    assert_eq!(accesses[0].kind, AccessKind::Write);
-    assert_eq!(accesses[0].element_size, 4);
-    assert_eq!(accesses[0].base, Place::Local(array));
-    assert_eq!(accesses[0].memory_base, MemoryBase::Local(array.raw()));
-    let offset = accesses[0]
-        .offset
-        .as_ref()
-        .expect("indexed store should carry an affine offset");
-    assert_eq!(offset.coeff(induction), 1);
-    assert_eq!(offset.constant_value(), 0);
+    assert_eq!(expression.coeff(variable), 1);
+    assert_eq!(expression.constant_value(), 1);
+    assert_eq!(expression.locals(), vec![variable]);
 }
 
 #[test]
-fn dependence_analysis_rejects_unknown_write_overlap() {
-    use starlight_compiler::mir::analysis::affine::AffineExpr;
-    use starlight_compiler::mir::analysis::alias::MemoryBase;
-    use starlight_compiler::mir::analysis::dependence::{
-        DependenceAnalysis, DependenceDecision, DependenceReject,
+fn affine_resolver_rejects_definition_after_use() {
+    let mut locals = Arena::new();
+    let late = push_local(&mut locals, "late", MirType::I32, None);
+    let target = push_local(&mut locals, "target", MirType::I32, None);
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(target),
+                rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(late)))),
+            },
+            Statement::Assign {
+                place: Place::Local(late),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(7))),
+            },
+        ],
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(target))))),
+    });
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::I32,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
     };
-    use starlight_compiler::mir::analysis::loop_access::{AccessKind, LoopAccess};
+    let cfg = Cfg::new(&function);
+    let doms = DominatorTree::new(&function, &cfg);
+    let resolver = AffineResolver::at_block_end(&function, &doms, BasicBlockId::from_raw(0))
+        .expect("missing affine use block");
 
-    let header = BasicBlockId::from_raw(1);
-    let base = Place::Local(LocalId::from_raw(10));
-    let left = LoopAccess {
-        kind: AccessKind::Write,
-        loop_header: header,
-        block: BasicBlockId::from_raw(2),
-        base: base.clone(),
-        memory_base: MemoryBase::Local(10),
-        offset: Some(AffineExpr::term(LocalId::from_raw(1), 4)),
-        element_size: 4,
-    };
-    let right = LoopAccess {
-        kind: AccessKind::Read,
-        loop_header: header,
-        block: BasicBlockId::from_raw(2),
-        base,
-        memory_base: MemoryBase::Local(10),
-        offset: None,
-        element_size: 4,
-    };
-
-    assert_eq!(
-        DependenceAnalysis::decision_for_pair(&left, &right),
-        DependenceDecision::Rejected(DependenceReject::UnknownOffset)
-    );
-    assert!(!DependenceAnalysis::can_reorder_pair(&left, &right));
+    assert!(resolver.resolve(target, &[]).is_none());
 }
 
 #[test]
-fn dependence_analysis_allows_distinct_constant_offsets() {
-    use starlight_compiler::mir::analysis::affine::AffineExpr;
-    use starlight_compiler::mir::analysis::alias::MemoryBase;
-    use starlight_compiler::mir::analysis::dependence::{DependenceAnalysis, DependenceDecision};
-    use starlight_compiler::mir::analysis::loop_access::{AccessKind, LoopAccess};
-
-    let header = BasicBlockId::from_raw(1);
-    let base = Place::Local(LocalId::from_raw(10));
-    let left = LoopAccess {
-        kind: AccessKind::Write,
-        loop_header: header,
-        block: BasicBlockId::from_raw(2),
-        base: base.clone(),
-        memory_base: MemoryBase::Local(10),
-        offset: Some(AffineExpr::constant(0)),
-        element_size: 4,
+fn affine_resolver_rejects_move_operand() {
+    let mut locals = Arena::new();
+    let variable = push_local(&mut locals, "variable", MirType::I32, None);
+    let target = push_local(&mut locals, "target", MirType::I32, None);
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(target),
+            rvalue: Rvalue::Use(Operand::Move(Box::new(Place::Local(variable)))),
+        }],
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(target))))),
+    });
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::I32,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
     };
-    let right = LoopAccess {
-        kind: AccessKind::Read,
-        loop_header: header,
-        block: BasicBlockId::from_raw(2),
-        base,
-        memory_base: MemoryBase::Local(10),
-        offset: Some(AffineExpr::constant(1)),
-        element_size: 4,
-    };
+    let cfg = Cfg::new(&function);
+    let doms = DominatorTree::new(&function, &cfg);
+    let resolver = AffineResolver::at_block_end(&function, &doms, BasicBlockId::from_raw(0))
+        .expect("missing affine use block");
 
-    assert_eq!(
-        DependenceAnalysis::decision_for_pair(&left, &right),
-        DependenceDecision::Reorderable
-    );
-    assert!(DependenceAnalysis::can_reorder_pair(&left, &right));
-}
-
-#[test]
-fn dependence_analysis_rejects_symbolic_write_overlap() {
-    use starlight_compiler::mir::analysis::affine::AffineExpr;
-    use starlight_compiler::mir::analysis::alias::MemoryBase;
-    use starlight_compiler::mir::analysis::dependence::{
-        DependenceAnalysis, DependenceDecision, DependenceReject,
-    };
-    use starlight_compiler::mir::analysis::loop_access::{AccessKind, LoopAccess};
-
-    let header = BasicBlockId::from_raw(1);
-    let base = Place::Local(LocalId::from_raw(10));
-    let induction = LocalId::from_raw(1);
-    let left = LoopAccess {
-        kind: AccessKind::Write,
-        loop_header: header,
-        block: BasicBlockId::from_raw(2),
-        base: base.clone(),
-        memory_base: MemoryBase::Local(10),
-        offset: Some(AffineExpr::term(induction, 1)),
-        element_size: 4,
-    };
-    let right = LoopAccess {
-        kind: AccessKind::Read,
-        loop_header: header,
-        block: BasicBlockId::from_raw(2),
-        base,
-        memory_base: MemoryBase::Local(10),
-        offset: Some(AffineExpr::term(induction, 2)),
-        element_size: 4,
-    };
-
-    assert_eq!(
-        DependenceAnalysis::decision_for_pair(&left, &right),
-        DependenceDecision::Rejected(DependenceReject::SymbolicWriteOverlap)
-    );
-    assert!(!DependenceAnalysis::can_reorder_pair(&left, &right));
-}
-
-#[test]
-fn dependence_analysis_proves_affine_gcd_non_intersection() {
-    use starlight_compiler::mir::analysis::affine::AffineExpr;
-    use starlight_compiler::mir::analysis::alias::MemoryBase;
-    use starlight_compiler::mir::analysis::dependence::{DependenceAnalysis, DependenceDecision};
-    use starlight_compiler::mir::analysis::loop_access::{AccessKind, LoopAccess};
-
-    let header = BasicBlockId::from_raw(1);
-    let i = LocalId::from_raw(1);
-    let j = LocalId::from_raw(2);
-    let base = Place::Global(SymbolId::from_raw(0));
-    let left = LoopAccess {
-        kind: AccessKind::Write,
-        loop_header: header,
-        block: BasicBlockId::from_raw(2),
-        base: base.clone(),
-        memory_base: MemoryBase::Global(0),
-        offset: Some(AffineExpr::term(i, 4)),
-        element_size: 4,
-    };
-    let right = LoopAccess {
-        kind: AccessKind::Read,
-        loop_header: header,
-        block: BasicBlockId::from_raw(3),
-        base,
-        memory_base: MemoryBase::Global(0),
-        offset: Some(AffineExpr::term(j, 4).add(AffineExpr::constant(2))),
-        element_size: 4,
-    };
-
-    // 4*i = 4*j + 2 has no integer solution because gcd(4, -4) does
-    // not divide 2.
-    assert_eq!(
-        DependenceAnalysis::decision_for_pair(&left, &right),
-        DependenceDecision::Reorderable
-    );
-}
-
-#[test]
-fn dependence_analysis_keeps_divisible_affine_gcd_conservative() {
-    use starlight_compiler::mir::analysis::affine::AffineExpr;
-    use starlight_compiler::mir::analysis::alias::MemoryBase;
-    use starlight_compiler::mir::analysis::dependence::{
-        DependenceAnalysis, DependenceDecision, DependenceReject,
-    };
-    use starlight_compiler::mir::analysis::loop_access::{AccessKind, LoopAccess};
-
-    let header = BasicBlockId::from_raw(1);
-    let i = LocalId::from_raw(1);
-    let j = LocalId::from_raw(2);
-    let base = Place::Global(SymbolId::from_raw(0));
-    let left = LoopAccess {
-        kind: AccessKind::Write,
-        loop_header: header,
-        block: BasicBlockId::from_raw(2),
-        base: base.clone(),
-        memory_base: MemoryBase::Global(0),
-        offset: Some(AffineExpr::term(i, 4)),
-        element_size: 4,
-    };
-    let right = LoopAccess {
-        kind: AccessKind::Read,
-        loop_header: header,
-        block: BasicBlockId::from_raw(3),
-        base,
-        memory_base: MemoryBase::Global(0),
-        offset: Some(AffineExpr::term(j, 4).add(AffineExpr::constant(4))),
-        element_size: 4,
-    };
-
-    // Divisibility is only "may intersect": i = j + 1 is a real solution.
-    assert_eq!(
-        DependenceAnalysis::decision_for_pair(&left, &right),
-        DependenceDecision::Rejected(DependenceReject::SymbolicWriteOverlap)
-    );
-}
-
-#[test]
-fn dependence_analysis_does_not_cancel_same_local_across_iterations() {
-    use starlight_compiler::mir::analysis::affine::AffineExpr;
-    use starlight_compiler::mir::analysis::alias::MemoryBase;
-    use starlight_compiler::mir::analysis::dependence::{
-        DependenceAnalysis, DependenceDecision, DependenceReject,
-    };
-    use starlight_compiler::mir::analysis::loop_access::{AccessKind, LoopAccess};
-
-    let header = BasicBlockId::from_raw(1);
-    let induction = LocalId::from_raw(1);
-    let base = Place::Global(SymbolId::from_raw(0));
-    let left = LoopAccess {
-        kind: AccessKind::Write,
-        loop_header: header,
-        block: BasicBlockId::from_raw(2),
-        base: base.clone(),
-        memory_base: MemoryBase::Global(0),
-        offset: Some(AffineExpr::term(induction, 2)),
-        element_size: 4,
-    };
-    let right = LoopAccess {
-        kind: AccessKind::Read,
-        loop_header: header,
-        block: BasicBlockId::from_raw(3),
-        base,
-        memory_base: MemoryBase::Global(0),
-        offset: Some(AffineExpr::term(induction, 2).add(AffineExpr::constant(2))),
-        element_size: 4,
-    };
-
-    // The LocalId denotes the same induction variable in the IR, but the two
-    // accesses can come from different dynamic iterations: left(i=1) aliases
-    // right(i=0). A dependence test must alpha-rename those iteration values
-    // instead of cancelling the two symbolic terms.
-    assert_eq!(
-        DependenceAnalysis::decision_for_pair(&left, &right),
-        DependenceDecision::Rejected(DependenceReject::SymbolicWriteOverlap)
-    );
+    assert!(resolver.resolve(target, &[variable]).is_none());
 }
 
 #[test]
@@ -3342,88 +3184,6 @@ fn nested_loop_function() -> MirFunction {
         blocks,
         entry: BasicBlockId::from_raw(0),
     }
-}
-
-fn indexed_loop_function() -> (MirFunction, LocalId, LocalId) {
-    let mut locals = Arena::new();
-    let array = push_local(
-        &mut locals,
-        "array",
-        MirType::I32,
-        Some(MirObjectType {
-            element: ScalarType::I32,
-            dims: vec![4],
-        }),
-    );
-    let i = push_local(&mut locals, "i", MirType::I32, None);
-    let cond = push_local(&mut locals, "cond", MirType::I32, None);
-    let mut blocks = Arena::new();
-
-    blocks.push(BasicBlock {
-        statements: vec![Statement::Assign {
-            place: Place::Local(i),
-            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(0))),
-        }],
-        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
-    });
-    blocks.push(BasicBlock {
-        statements: vec![Statement::Assign {
-            place: Place::Local(cond),
-            rvalue: Rvalue::Binary {
-                op: MirBinaryOp::Lt,
-                lhs: Operand::Copy(Box::new(Place::Local(i))),
-                rhs: Operand::Const(ConstValue::I32(4)),
-                ty: ScalarType::I32,
-            },
-        }],
-        terminator: Terminator::SwitchBool {
-            discr: Operand::Copy(Box::new(Place::Local(cond))),
-            false_target: BasicBlockId::from_raw(3),
-            true_target: BasicBlockId::from_raw(2),
-        },
-    });
-    blocks.push(BasicBlock {
-        statements: vec![
-            Statement::Assign {
-                place: Place::Index {
-                    base: Box::new(Place::Local(array)),
-                    index: Operand::Copy(Box::new(Place::Local(i))),
-                    stride: 1,
-                    element: ScalarType::I32,
-                },
-                rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(i)))),
-            },
-            Statement::Assign {
-                place: Place::Local(i),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Add,
-                    lhs: Operand::Copy(Box::new(Place::Local(i))),
-                    rhs: Operand::Const(ConstValue::I32(1)),
-                    ty: ScalarType::I32,
-                },
-            },
-        ],
-        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
-    });
-    blocks.push(BasicBlock {
-        statements: Vec::new(),
-        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(i))))),
-    });
-
-    (
-        MirFunction {
-            symbol: SymbolId::from_raw(0),
-            sig: FunctionSig {
-                params: Vec::new(),
-                ret: HirType::I32,
-            },
-            locals,
-            blocks,
-            entry: BasicBlockId::from_raw(0),
-        },
-        array,
-        i,
-    )
 }
 
 fn only_loop_for_header(loops: &LoopInfo, header: BasicBlockId) -> usize {

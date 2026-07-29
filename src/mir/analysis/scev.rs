@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::hir::{ConstValue, ScalarType};
-use crate::mir::analysis::affine::AffineExpr;
 use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, NaturalLoop};
 use crate::mir::core::loop_facts::loop_local_def_counts;
 use crate::mir::core::loop_shape::unique_external_predecessor;
@@ -90,34 +89,6 @@ impl ScevAnalysis {
 
     pub fn add_recs(&self) -> impl Iterator<Item = &ScevAddRec> {
         self.add_recs.values()
-    }
-
-    pub fn affine_for_operand(
-        &self,
-        loop_header: BasicBlockId,
-        operand: &Operand,
-    ) -> Option<AffineExpr> {
-        match operand {
-            Operand::Const(ConstValue::I32(value)) => Some(AffineExpr::constant(i64::from(*value))),
-            Operand::Copy(place) | Operand::Move(place) => {
-                self.affine_for_place(loop_header, place)
-            }
-            Operand::Const(ConstValue::F32(_)) => None,
-        }
-    }
-
-    pub fn affine_for_place(&self, loop_header: BasicBlockId, place: &Place) -> Option<AffineExpr> {
-        let Place::Local(local) = place else {
-            return None;
-        };
-
-        // This query deliberately exposes only locals and recognized induction
-        // variables. It gives LoopAccess/Dependence a common expression object
-        // without pretending that arbitrary MIR rvalues have been proven affine.
-        if self.add_rec(loop_header, *local).is_some() {
-            return Some(AffineExpr::term(*local, 1));
-        }
-        Some(AffineExpr::term(*local, 1))
     }
 }
 
