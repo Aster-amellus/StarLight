@@ -2158,6 +2158,42 @@ fn memory_ssa_tracks_precise_global_store_versions() {
 }
 
 #[test]
+fn memory_ssa_block_accesses_reject_incomplete_analysis() {
+    let mut locals = Arena::new();
+    let value = push_local(&mut locals, "value", MirType::I32, None);
+    let global = SymbolId::from_raw(7);
+    let mut blocks = Arena::new();
+    for _ in 0..2048 {
+        blocks.push(BasicBlock {
+            statements: vec![Statement::Assign {
+                place: Place::Local(value),
+                rvalue: Rvalue::Load(Place::Global(global)),
+            }],
+            terminator: Terminator::Return(None),
+        });
+    }
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::Void,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+
+    let memory = memory_ssa(&function);
+
+    assert!(!memory.is_complete());
+    assert!(
+        memory
+            .accesses_in_block(BasicBlockId::from_raw(0))
+            .is_none()
+    );
+}
+
+#[test]
 fn memory_ssa_marks_calls_as_unknown_clobbers() {
     let global = SymbolId::from_raw(7);
     let mut locals = Arena::new();

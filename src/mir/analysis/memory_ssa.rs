@@ -820,20 +820,3 @@ fn entry_stamp(key: Option<&MemoryKey>) -> MemoryStamp {
 fn memory_phi_supported_channel(key: Option<&MemoryKey>) -> bool {
     key.is_none_or(|key| matches!(key, MemoryKey::Global(_)))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::MemorySsaLite;
-    use crate::mir::BasicBlockId;
-
-    #[test]
-    fn block_accesses_reject_incomplete_memory_ssa() {
-        let memory = MemorySsaLite::empty(1);
-
-        assert!(
-            memory
-                .accesses_in_block(BasicBlockId::from_raw(0))
-                .is_none()
-        );
-    }
-}
