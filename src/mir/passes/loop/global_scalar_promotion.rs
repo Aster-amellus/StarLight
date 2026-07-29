@@ -10,6 +10,7 @@ use crate::mir::analysis::memory_ssa::{
 };
 use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
 use crate::mir::core::cfg::{EdgeRef, replace_edge_slot, rewrite_targets, terminator_edges};
+use crate::mir::core::loop_facts::LoopRegion;
 use crate::mir::core::loop_shape::unique_goto_preheader;
 use crate::mir::core::visit::{visit_statement_use_locals, visit_terminator_use_locals};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
@@ -279,8 +280,9 @@ fn plan_loop(
     natural_loop: &NaturalLoop,
     counters: &mut PassCounters,
 ) -> Option<PromotionPlan> {
-    let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
-    let preheader = preheader_plan(function, cfg, natural_loop, &loop_blocks)?;
+    let loop_region = LoopRegion::from_natural_loop(function, cfg, natural_loop)?;
+    let loop_blocks = loop_region.blocks();
+    let preheader = preheader_plan(function, cfg, natural_loop, &loop_region)?;
 
     // A return inside the loop has no CFG successor on which to place the
     // required writeback. This first slice rejects it rather than duplicating
@@ -294,14 +296,15 @@ fn plan_loop(
         return None;
     }
 
-    let exits = dedicated_exits(cfg, &loop_blocks)?;
+    let exits = loop_region.dedicated_exits(cfg)?;
     let existing_preheader = match preheader {
         PreheaderPlan::Existing(block) => Some(block),
         PreheaderPlan::CreateForEntry => None,
     };
-    if exits.iter().any(|exit| {
-        outside_reaches_loop_without_preheader(cfg, *exit, &loop_blocks, existing_preheader)
-    }) {
+    if exits
+        .iter()
+        .any(|exit| loop_region.reaches_from_avoiding(cfg, *exit, existing_preheader))
+    {
         return None;
     }
 
@@ -332,7 +335,7 @@ fn plan_loop(
             alias,
             memory,
             natural_loop,
-            &loop_blocks,
+            &loop_region,
             &exits,
             preheader,
             candidate,
@@ -359,12 +362,13 @@ fn plan_boundary(
     alias: &AliasFacts,
     memory: &MemorySsaLite,
     natural_loop: &NaturalLoop,
-    loop_blocks: &HashSet<BasicBlockId>,
+    loop_region: &LoopRegion,
     exits: &[BasicBlockId],
     preheader: PreheaderPlan,
     candidate: Candidate,
     counters: &mut PassCounters,
 ) -> Option<BoundaryPlan> {
+    let loop_blocks = loop_region.blocks();
     let target = MemoryKey::Global(candidate.symbol.raw());
     let mut access_blocks = HashSet::new();
     let mut read_blocks = HashSet::new();
@@ -392,7 +396,10 @@ fn plan_boundary(
         return None;
     };
 
-    let active_exit_edges = loop_exit_edges(function, loop_blocks)?;
+    let active_exit_edges = loop_region.exit_edges().to_vec();
+    if active_exit_edges.is_empty() {
+        return None;
+    }
 
     // PERF: A productive path whose first target access is a full definition
     // already has the value needed to seed the scalar recurrence. Reusing that
@@ -407,7 +414,13 @@ fn plan_boundary(
         loop_blocks,
         &access_blocks,
         &write_blocks,
-        preheader,
+        loop_region.has_single_external_entry(
+            natural_loop.header,
+            match preheader {
+                PreheaderPlan::Existing(block) => Some(block),
+                PreheaderPlan::CreateForEntry => None,
+            },
+        ),
         candidate.symbol,
         &target,
         active_exit_edges.clone(),
@@ -881,36 +894,6 @@ fn direct_target_write_blocks(
     (direct_writes == expected_writes && !write_blocks.is_empty()).then_some(write_blocks)
 }
 
-fn loop_exit_edges(
-    function: &MirFunction,
-    loop_blocks: &HashSet<BasicBlockId>,
-) -> Option<Vec<EdgeRef>> {
-    let mut edges = Vec::new();
-    for block_id in loop_blocks {
-        let block = function.blocks.get(*block_id)?;
-        edges.extend(
-            terminator_edges(*block_id, &block.terminator)
-                .into_iter()
-                .filter(|edge| !loop_blocks.contains(&edge.to)),
-        );
-    }
-    edges.sort_by_key(|edge| (edge.from.raw(), edge.to.raw(), edge_slot_order(edge.slot)));
-    (!edges.is_empty()).then_some(edges)
-}
-
-fn edge_slot_order(slot: crate::mir::core::cfg::EdgeSlot) -> usize {
-    use crate::mir::core::cfg::EdgeSlot;
-
-    match slot {
-        EdgeSlot::Goto => 0,
-        EdgeSlot::CallNormal => 1,
-        EdgeSlot::SwitchFalse => 2,
-        EdgeSlot::SwitchTrue => 3,
-        EdgeSlot::SwitchIntDefault => 4,
-        EdgeSlot::SwitchIntCase(index) => 5 + index,
-    }
-}
-
 fn reaches_exit_without_target_write(
     cfg: &Cfg,
     loop_blocks: &HashSet<BasicBlockId>,
@@ -941,12 +924,12 @@ fn plan_definition_seeded_entry(
     loop_blocks: &HashSet<BasicBlockId>,
     access_blocks: &HashSet<BasicBlockId>,
     write_blocks: &HashSet<BasicBlockId>,
-    preheader: PreheaderPlan,
+    has_single_external_entry: bool,
     symbol: SymbolId,
     target: &MemoryKey,
     active_exit_edges: Vec<EdgeRef>,
 ) -> Result<GuardedEntryPlan, DefinitionSeedRejection> {
-    if !loop_has_single_external_entry(cfg, loop_blocks, natural_loop.header, preheader) {
+    if !has_single_external_entry {
         return Err(DefinitionSeedRejection::Guard);
     }
 
@@ -1113,27 +1096,6 @@ fn definition_seed_dominates_target_accesses(
     (seed_defs == 1)
         .then_some(())
         .ok_or(DefinitionSeedRejection::Guard)
-}
-
-fn loop_has_single_external_entry(
-    cfg: &Cfg,
-    loop_blocks: &HashSet<BasicBlockId>,
-    header: BasicBlockId,
-    preheader: PreheaderPlan,
-) -> bool {
-    let mut external_edges = Vec::new();
-    for block in loop_blocks {
-        external_edges.extend(
-            cfg.predecessors(*block)
-                .iter()
-                .filter(|predecessor| !loop_blocks.contains(predecessor))
-                .map(|predecessor| (*predecessor, *block)),
-        );
-    }
-    match preheader {
-        PreheaderPlan::Existing(expected) => external_edges.as_slice() == [(expected, header)],
-        PreheaderPlan::CreateForEntry => external_edges.is_empty(),
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1411,69 +1373,15 @@ fn preheader_plan(
     function: &MirFunction,
     cfg: &Cfg,
     natural_loop: &NaturalLoop,
-    loop_blocks: &HashSet<BasicBlockId>,
+    loop_region: &LoopRegion,
 ) -> Option<PreheaderPlan> {
     if let Some(preheader) = unique_goto_preheader(function, cfg, natural_loop) {
         return Some(PreheaderPlan::Existing(preheader));
     }
 
-    let outside_predecessors = cfg
-        .predecessors(natural_loop.header)
-        .iter()
-        .filter(|predecessor| !loop_blocks.contains(predecessor))
-        .count();
-    (natural_loop.header == function.entry && outside_predecessors == 0)
-        .then_some(PreheaderPlan::CreateForEntry)
-}
-
-fn dedicated_exits(cfg: &Cfg, loop_blocks: &HashSet<BasicBlockId>) -> Option<Vec<BasicBlockId>> {
-    let mut exits = HashSet::new();
-    for block in loop_blocks {
-        for successor in cfg.successors(*block) {
-            if !loop_blocks.contains(successor) {
-                exits.insert(*successor);
-            }
-        }
-    }
-    if exits.is_empty() {
-        return None;
-    }
-
-    if exits.iter().any(|exit| {
-        cfg.predecessors(*exit)
-            .iter()
-            .any(|predecessor| !loop_blocks.contains(predecessor))
-    }) {
-        return None;
-    }
-
-    let mut exits = exits.into_iter().collect::<Vec<_>>();
-    exits.sort_by_key(|block| block.raw());
-    Some(exits)
-}
-
-fn outside_reaches_loop_without_preheader(
-    cfg: &Cfg,
-    start: BasicBlockId,
-    loop_blocks: &HashSet<BasicBlockId>,
-    preheader: Option<BasicBlockId>,
-) -> bool {
-    let mut stack = vec![start];
-    let mut visited = HashSet::new();
-    while let Some(block) = stack.pop() {
-        if !visited.insert(block) {
-            continue;
-        }
-        if preheader == Some(block) {
-            // Re-entry through the preheader reloads the current global value.
-            continue;
-        }
-        if loop_blocks.contains(&block) {
-            return true;
-        }
-        stack.extend(cfg.successors(block).iter().copied());
-    }
-    false
+    (natural_loop.header == function.entry
+        && loop_region.has_single_external_entry(natural_loop.header, None))
+    .then_some(PreheaderPlan::CreateForEntry)
 }
 
 #[allow(clippy::too_many_arguments)]

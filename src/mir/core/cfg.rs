@@ -1,7 +1,7 @@
 use crate::error::CompileError;
 use crate::mir::{BasicBlock, BasicBlockId, MirFunction, Terminator};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EdgeSlot {
     Goto,
     CallNormal,
@@ -11,7 +11,7 @@ pub enum EdgeSlot {
     SwitchIntCase(usize),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EdgeRef {
     pub from: BasicBlockId,
     pub to: BasicBlockId,

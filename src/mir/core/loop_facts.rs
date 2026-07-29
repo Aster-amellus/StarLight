@@ -1,10 +1,180 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::error::CompileError;
-use crate::mir::analysis::{LoopInfo, NaturalLoop};
+use crate::mir::analysis::{Cfg, LoopInfo, NaturalLoop};
+use crate::mir::core::cfg::{EdgeRef, terminator_edges};
 use crate::mir::{
     BasicBlockId, LocalId, MirFunction, Operand, Place, Rvalue, Statement, Terminator,
 };
+
+/// CFG boundary facts for one closed loop region.
+///
+/// The region owns a membership set so transforms can share one definition of
+/// external entries, explicit exit edges, dedicated exits, and re-entry. A
+/// `Return` or `Unreachable` inside the region is recorded separately because
+/// it has no CFG edge on which a transform can repair loop-carried state.
+#[derive(Debug, Clone)]
+pub struct LoopRegion {
+    blocks: HashSet<BasicBlockId>,
+    entry_edges: Vec<(BasicBlockId, BasicBlockId)>,
+    exit_edges: Vec<EdgeRef>,
+    has_implicit_exit: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LoopExitReentry {
+    pub reaches_loop_without_preheader: bool,
+    pub reaches_preheader: bool,
+}
+
+impl LoopRegion {
+    pub fn analyze(
+        function: &MirFunction,
+        cfg: &Cfg,
+        blocks: impl IntoIterator<Item = BasicBlockId>,
+    ) -> Option<Self> {
+        let blocks = blocks.into_iter().collect::<HashSet<_>>();
+        let mut entry_edges = Vec::new();
+        let mut exit_edges = Vec::new();
+        let mut has_implicit_exit = false;
+
+        for block_id in &blocks {
+            let block = function.blocks.get(*block_id)?;
+            entry_edges.extend(
+                cfg.predecessors(*block_id)
+                    .iter()
+                    .filter(|predecessor| !blocks.contains(predecessor))
+                    .map(|predecessor| (*predecessor, *block_id)),
+            );
+            exit_edges.extend(
+                terminator_edges(*block_id, &block.terminator)
+                    .into_iter()
+                    .filter(|edge| !blocks.contains(&edge.to)),
+            );
+            has_implicit_exit |= matches!(
+                block.terminator,
+                Terminator::Return(_) | Terminator::Unreachable
+            );
+        }
+
+        entry_edges.sort_by_key(|(from, to)| (from.raw(), to.raw()));
+        entry_edges.dedup();
+        exit_edges.sort();
+        Some(Self {
+            blocks,
+            entry_edges,
+            exit_edges,
+            has_implicit_exit,
+        })
+    }
+
+    pub fn from_natural_loop(
+        function: &MirFunction,
+        cfg: &Cfg,
+        natural_loop: &NaturalLoop,
+    ) -> Option<Self> {
+        Self::analyze(function, cfg, natural_loop.blocks.iter().copied())
+    }
+
+    pub fn blocks(&self) -> &HashSet<BasicBlockId> {
+        &self.blocks
+    }
+
+    pub fn exit_edges(&self) -> &[EdgeRef] {
+        &self.exit_edges
+    }
+
+    pub fn exit_successors(&self) -> Vec<BasicBlockId> {
+        let mut exits = self
+            .exit_edges
+            .iter()
+            .map(|edge| edge.to)
+            .collect::<Vec<_>>();
+        exits.sort_by_key(|block| block.raw());
+        exits.dedup();
+        exits
+    }
+
+    pub fn dedicated_exits(&self, cfg: &Cfg) -> Option<Vec<BasicBlockId>> {
+        let exits = self.exit_successors();
+        if exits.is_empty()
+            || exits.iter().any(|exit| {
+                cfg.predecessors(*exit)
+                    .iter()
+                    .any(|predecessor| !self.blocks.contains(predecessor))
+            })
+        {
+            return None;
+        }
+        Some(exits)
+    }
+
+    pub fn has_single_external_entry(
+        &self,
+        header: BasicBlockId,
+        preheader: Option<BasicBlockId>,
+    ) -> bool {
+        match preheader {
+            Some(preheader) => self.entry_edges.as_slice() == [(preheader, header)],
+            None => self.entry_edges.is_empty(),
+        }
+    }
+
+    pub fn reaches_from_avoiding(
+        &self,
+        cfg: &Cfg,
+        start: BasicBlockId,
+        avoid: Option<BasicBlockId>,
+    ) -> bool {
+        let mut stack = vec![start];
+        let mut visited = HashSet::new();
+        while let Some(block) = stack.pop() {
+            if avoid == Some(block) || !visited.insert(block) {
+                continue;
+            }
+            if self.blocks.contains(&block) {
+                return true;
+            }
+            stack.extend(cfg.successors(block).iter().copied());
+        }
+        false
+    }
+
+    pub fn exit_reentry(&self, cfg: &Cfg, preheader: BasicBlockId) -> LoopExitReentry {
+        let mut reentry = LoopExitReentry::default();
+        for exit in self.exit_successors() {
+            let mut stack = vec![exit];
+            let mut visited = HashSet::new();
+            while let Some(block) = stack.pop() {
+                if !visited.insert(block) {
+                    continue;
+                }
+                if block == preheader {
+                    reentry.reaches_preheader = true;
+                    continue;
+                }
+                if self.blocks.contains(&block) {
+                    reentry.reaches_loop_without_preheader = true;
+                    return reentry;
+                }
+                stack.extend(cfg.successors(block).iter().copied());
+            }
+        }
+        reentry
+    }
+
+    pub fn has_only_header_exit(
+        &self,
+        header: BasicBlockId,
+        expected_exit: Option<BasicBlockId>,
+    ) -> bool {
+        !self.has_implicit_exit
+            && self
+                .exit_edges
+                .iter()
+                .all(|edge| edge.from == header && expected_exit.is_none_or(|exit| edge.to == exit))
+    }
+}
 
 pub fn loop_defined_locals(
     function: &MirFunction,

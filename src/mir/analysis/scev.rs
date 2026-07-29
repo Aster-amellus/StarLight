@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::affine::AffineExpr;
 use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, NaturalLoop};
+use crate::mir::core::loop_shape::unique_external_predecessor;
 use crate::mir::{
     BasicBlockId, LocalId, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Statement, Terminator,
 };
@@ -317,17 +318,8 @@ fn loop_initial_value(
     natural_loop: &NaturalLoop,
     local: LocalId,
 ) -> Option<ScevValue> {
-    let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
-    let outside_preds = cfg
-        .predecessors(natural_loop.header)
-        .iter()
-        .copied()
-        .filter(|pred| !loop_blocks.contains(pred))
-        .collect::<Vec<_>>();
-    let [preheader] = outside_preds.as_slice() else {
-        return None;
-    };
-    let block = function.blocks.get(*preheader)?;
+    let preheader = unique_external_predecessor(cfg, natural_loop)?;
+    let block = function.blocks.get(preheader)?;
     block.statements.iter().rev().find_map(|statement| {
         let Statement::Assign {
             place: Place::Local(dst),

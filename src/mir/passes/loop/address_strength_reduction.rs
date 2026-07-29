@@ -18,7 +18,9 @@ use crate::mir::analysis::scev::{ScevAddRec, ScevAnalysis};
 use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
 use crate::mir::core::expr::operand_const_i32;
 use crate::mir::core::liveness::peak_integer_pressure;
-use crate::mir::core::loop_facts::{is_innermost_loop, loop_contains_call, loop_local_def_counts};
+use crate::mir::core::loop_facts::{
+    LoopRegion, is_innermost_loop, loop_contains_call, loop_local_def_counts,
+};
 use crate::mir::core::loop_shape::unique_goto_preheader;
 use crate::mir::core::visit::{statement_reads_local, terminator_reads_local};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
@@ -130,12 +132,14 @@ fn optimize_loop(
         counters.inc("rejected_no_preheader");
         return Ok(false);
     };
-    let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
+    let loop_region = LoopRegion::from_natural_loop(function, cfg, natural_loop)
+        .ok_or_else(|| CompileError::new("internal error: invalid strength-reduction loop"))?;
+    let loop_blocks = loop_region.blocks();
     if natural_loop.blocks.len() > MAX_LOOP_ADDRESS_BLOCKS {
         counters.inc("rejected_large_loop");
         return Ok(false);
     }
-    let reentry = legality::loop_exit_reentry(cfg, &loop_blocks, preheader);
+    let reentry = loop_region.exit_reentry(cfg, preheader);
     if reentry.reaches_loop_without_preheader {
         counters.inc("rejected_reentering_exit");
         return Ok(false);
@@ -144,7 +148,7 @@ fn optimize_loop(
         counters.inc("rejected_latch");
         return Ok(false);
     }
-    if loop_contains_call(function, &loop_blocks) {
+    if loop_contains_call(function, loop_blocks) {
         counters.inc("rejected_call");
         return Ok(false);
     }
@@ -160,10 +164,10 @@ fn optimize_loop(
         // Candidate rewrites add loop-carried pointer definitions. Recompute
         // this scalar fact for every induction so a later dimension cannot
         // treat a cursor created earlier in this invocation as invariant.
-        let def_counts = loop_local_def_counts(function, &loop_blocks)?;
+        let def_counts = loop_local_def_counts(function, loop_blocks)?;
         let affine_defs = affine_index::affine_defs_for_induction(
             function,
-            &loop_blocks,
+            loop_blocks,
             &def_counts,
             induction.local,
         )?;
@@ -382,17 +386,22 @@ fn reduce_scalar_multiplications(
         counters.inc("scalar_rejected_no_preheader");
         return Ok(false);
     };
-    let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
-    if legality::loop_exit_reentry(cfg, &loop_blocks, preheader).reaches_loop_without_preheader {
+    let loop_region = LoopRegion::from_natural_loop(function, cfg, natural_loop)
+        .ok_or_else(|| CompileError::new("internal error: invalid scalar-strength loop"))?;
+    let loop_blocks = loop_region.blocks();
+    if loop_region
+        .exit_reentry(cfg, preheader)
+        .reaches_loop_without_preheader
+    {
         counters.inc("scalar_rejected_reentry");
         return Ok(false);
     }
-    if loop_contains_call(function, &loop_blocks) {
+    if loop_contains_call(function, loop_blocks) {
         counters.inc("scalar_rejected_call");
         return Ok(false);
     }
 
-    let def_counts = loop_local_def_counts(function, &loop_blocks)?;
+    let def_counts = loop_local_def_counts(function, loop_blocks)?;
     let add_recs = scev
         .loop_add_recs(natural_loop.header, latch)
         .cloned()
@@ -402,7 +411,7 @@ fn reduce_scalar_multiplications(
         collect_scalar_recurrences(
             function,
             natural_loop,
-            &loop_blocks,
+            loop_blocks,
             &def_counts,
             add_rec,
             &mut candidates,

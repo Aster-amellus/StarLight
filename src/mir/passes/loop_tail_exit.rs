@@ -4,6 +4,7 @@ use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::analysis::{Cfg, LoopInfo, NaturalLoop};
+use crate::mir::core::loop_facts::LoopRegion;
 use crate::mir::core::visit::{statement_reads_local, terminator_reads_local};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -436,6 +437,7 @@ fn find_tight_bound_rewrite(
 
     let mut stable_region = inner_blocks;
     stable_region.extend(skip_path.blocks.iter().copied());
+    let stable_region_facts = LoopRegion::analyze(function, cfg, stable_region.iter().copied())?;
     // Every path that remains within the current inner-loop invocation must
     // stay in the proved region. Exiting through the designated exit is safe
     // only when re-entry cannot bypass the new bound-selecting preheader.
@@ -445,7 +447,7 @@ fn find_tight_bound_rewrite(
                 && successor != loop_exit.exit
                 && successor != preheader
         })
-    }) || reaches_region_without_preheader(cfg, loop_exit.exit, preheader, &stable_region)
+    }) || stable_region_facts.reaches_from_avoiding(cfg, loop_exit.exit, Some(preheader))
     {
         return None;
     }
@@ -475,26 +477,6 @@ fn find_tight_bound_rewrite(
         header_condition: strict_shape.header_condition,
         guard_condition: strict_shape.guard_condition,
     })
-}
-
-fn reaches_region_without_preheader(
-    cfg: &Cfg,
-    start: BasicBlockId,
-    preheader: BasicBlockId,
-    region: &HashSet<BasicBlockId>,
-) -> bool {
-    let mut worklist = vec![start];
-    let mut seen = HashSet::new();
-    while let Some(block) = worklist.pop() {
-        if block == preheader || !seen.insert(block) {
-            continue;
-        }
-        if region.contains(&block) {
-            return true;
-        }
-        worklist.extend(cfg.successors(block).iter().copied());
-    }
-    false
 }
 
 fn strict_local_comparison(

@@ -4,7 +4,7 @@ use crate::error::CompileError;
 use crate::hir::{ConstValue, types::ScalarType};
 use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
 use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
-use crate::mir::core::loop_facts::loop_local_def_counts;
+use crate::mir::core::loop_facts::{LoopRegion, loop_local_def_counts};
 use crate::mir::core::loop_shape::unique_goto_preheader;
 use crate::mir::core::visit::{statement_reads_local, terminator_reads_local};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
@@ -95,16 +95,18 @@ fn hoist_loop(
         return Ok(0);
     };
 
-    let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
-    let def_counts = loop_local_def_counts(function, &loop_blocks)?;
-    let outside_uses = outside_local_uses(function, &loop_blocks);
-    let can_hoist_loads = loop_is_read_only(function, &loop_blocks)?;
+    let loop_region = LoopRegion::from_natural_loop(function, cfg, natural_loop)
+        .ok_or_else(|| CompileError::new("internal error: invalid LICM loop region"))?;
+    let loop_blocks = loop_region.blocks();
+    let def_counts = loop_local_def_counts(function, loop_blocks)?;
+    let outside_uses = outside_local_uses(function, loop_blocks);
+    let can_hoist_loads = loop_is_read_only(function, loop_blocks)?;
     let (written_memory, has_unknown_write) =
-        loop_written_memory(function, &loop_blocks, alias, "LICM")?;
-    let exit_successors = loop_exit_successors(cfg, &loop_blocks);
+        loop_written_memory(function, loop_blocks, alias, "LICM")?;
+    let exit_successors = loop_region.exit_successors();
     let hoist_context = HoistContext {
         def_counts: &def_counts,
-        loop_blocks: &loop_blocks,
+        loop_blocks,
         outside_uses: &outside_uses,
         doms,
         exit_successors: &exit_successors,
@@ -187,18 +189,6 @@ fn loop_is_read_only(
         }
     }
     Ok(true)
-}
-
-fn loop_exit_successors(cfg: &Cfg, loop_blocks: &HashSet<BasicBlockId>) -> Vec<BasicBlockId> {
-    let mut exits = Vec::new();
-    for block in loop_blocks {
-        for successor in cfg.successors(*block) {
-            if !loop_blocks.contains(successor) && !exits.contains(successor) {
-                exits.push(*successor);
-            }
-        }
-    }
-    exits
 }
 
 fn is_hoistable_statement(

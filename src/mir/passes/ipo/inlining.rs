@@ -6,6 +6,7 @@ use crate::mir::analysis::scev::ScevAnalysis;
 use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, NaturalLoop};
 use crate::mir::core::cfg::terminator_successors;
 use crate::mir::core::expr::place_root_local;
+use crate::mir::core::loop_facts::LoopRegion;
 use crate::mir::core::loop_shape::unique_goto_preheader;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -360,13 +361,16 @@ fn recursive_call_is_proven_profitable(
         let Some(latch) = natural_loop.unique_latch() else {
             return false;
         };
+        let Some(loop_region) = LoopRegion::from_natural_loop(function, cfg, natural_loop) else {
+            return false;
+        };
         // Legality/profit invariant: membership plus dominance of the unique
         // latch makes the site execute on every completed iteration. Allowing
         // only the canonical header exit rules out break/return paths that
         // would invalidate the constant trip proof below.
         if !natural_loop.blocks.contains(&site.block)
             || !doms.dominates(site.block, latch)
-            || !loop_has_only_header_exit(function, natural_loop)
+            || !loop_region.has_only_header_exit(natural_loop.header, None)
             || !body_entry_must_reach_loop(function, plan.body_entry, natural_loop.header)
         {
             return false;
@@ -418,25 +422,6 @@ fn body_entry_must_reach_loop(
         pending.extend(terminator_successors(&block.terminator));
     }
     true
-}
-
-fn loop_has_only_header_exit(function: &MirFunction, natural_loop: &NaturalLoop) -> bool {
-    natural_loop.blocks.iter().all(|block_id| {
-        let Some(block) = function.blocks.get(*block_id) else {
-            return false;
-        };
-        if matches!(
-            block.terminator,
-            Terminator::Return(_) | Terminator::Unreachable
-        ) {
-            return false;
-        }
-        terminator_successors(&block.terminator)
-            .into_iter()
-            .all(|successor| {
-                natural_loop.blocks.contains(&successor) || *block_id == natural_loop.header
-            })
-    })
 }
 
 fn counted_loop_repeated_calls(

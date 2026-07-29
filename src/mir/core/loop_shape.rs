@@ -209,19 +209,20 @@ pub fn unique_goto_preheader(
 ) -> Option<BasicBlockId> {
     // Loop transforms rely on a single non-loop predecessor that falls through
     // with a plain goto; other outside entries make rewriting ambiguous.
-    let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
-    let outside_preds = cfg
+    let preheader = unique_external_predecessor(cfg, natural_loop)?;
+    let block = function.blocks.get(preheader)?;
+    matches!(block.terminator, Terminator::Goto(target) if target == natural_loop.header)
+        .then_some(preheader)
+}
+
+pub fn unique_external_predecessor(cfg: &Cfg, natural_loop: &NaturalLoop) -> Option<BasicBlockId> {
+    let mut predecessors = cfg
         .predecessors(natural_loop.header)
         .iter()
         .copied()
-        .filter(|pred| !loop_blocks.contains(pred))
-        .collect::<Vec<_>>();
-    let [preheader] = outside_preds.as_slice() else {
-        return None;
-    };
-    let block = function.blocks.get(*preheader)?;
-    matches!(block.terminator, Terminator::Goto(target) if target == natural_loop.header)
-        .then_some(*preheader)
+        .filter(|block| !natural_loop.blocks.contains(block));
+    let predecessor = predecessors.next()?;
+    predecessors.next().is_none().then_some(predecessor)
 }
 
 pub fn loop_block_set(natural_loop: &NaturalLoop) -> HashSet<BasicBlockId> {

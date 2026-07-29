@@ -6,6 +6,7 @@ use crate::mir::analysis::alias::{AliasFacts, MemoryBase};
 use crate::mir::analysis::scev::ScevValue;
 use crate::mir::analysis::{LoopId, NaturalLoop};
 use crate::mir::core::expr::{binary_i32, const_i32, copy_local, operand_const_i32, operand_local};
+use crate::mir::core::loop_facts::LoopRegion;
 use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm};
 use crate::mir::core::visit::{
     statement_def_place, statement_reads_local, terminator_reads_local, visit_statement_use_locals,
@@ -245,7 +246,10 @@ fn plan_rewrite(
     }
     counters.inc("exact_repeat_candidates");
 
-    if !outer_has_only_header_exit(function, analyses, &counted) {
+    let outer_region =
+        LoopRegion::analyze(function, analyses.cfg(), counted.blocks.iter().copied())
+            .ok_or(Reject::Control)?;
+    if !outer_region.has_only_header_exit(counted.header, Some(counted.exit)) {
         return Err(Reject::Control);
     }
     if outer_induction_is_observed(function, &counted)
@@ -468,32 +472,6 @@ fn rvalue_is_add_one(rvalue: &Rvalue, induction: LocalId) -> bool {
         } if (operand_local(lhs) == Some(induction) && operand_const_i32(rhs) == Some(1))
             || (operand_local(rhs) == Some(induction) && operand_const_i32(lhs) == Some(1))
     )
-}
-
-fn outer_has_only_header_exit(
-    function: &MirFunction,
-    analyses: &AnalysisSnapshot,
-    counted: &RepeatLoop,
-) -> bool {
-    counted.blocks.iter().all(|block_id| {
-        let Some(block) = function.blocks.get(*block_id) else {
-            return false;
-        };
-        if matches!(
-            block.terminator,
-            Terminator::Return(_) | Terminator::Unreachable
-        ) {
-            return false;
-        }
-        analyses
-            .cfg()
-            .successors(*block_id)
-            .iter()
-            .all(|successor| {
-                counted.blocks.contains(successor)
-                    || (*block_id == counted.header && *successor == counted.exit)
-            })
-    })
 }
 
 fn outer_induction_is_observed(function: &MirFunction, counted: &RepeatLoop) -> bool {

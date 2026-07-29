@@ -8,6 +8,7 @@ use starlight_compiler::mir::analysis::memory_ssa::{
 use starlight_compiler::mir::analysis::range::{IntRangeFact, RangeFacts, RangeState};
 use starlight_compiler::mir::analysis::scev::{ScevAnalysis, ScevValue};
 use starlight_compiler::mir::analysis::{Cfg, DominatorTree, LoopInfo, LoopNestAnalysis};
+use starlight_compiler::mir::core::loop_facts::LoopRegion;
 use starlight_compiler::mir::core::loop_shape::{CountedLoop, analyze_counted_loop};
 use starlight_compiler::mir::ssa::SsaLitePlan;
 use starlight_compiler::mir::{
@@ -51,6 +52,24 @@ fn loop_info_finds_natural_backedge_loop() {
     };
 
     assert_eq!(natural_loop.blocks, vec![header, latch]);
+}
+
+#[test]
+fn loop_region_exposes_canonical_entry_and_exit_boundary() {
+    let function = loop_function();
+    let cfg = Cfg::new(&function);
+    let doms = DominatorTree::new(&function, &cfg);
+    let loops = LoopInfo::new(&function, &cfg, &doms);
+    let natural_loop = &loops.loops[0];
+    let region = LoopRegion::from_natural_loop(&function, &cfg, natural_loop)
+        .unwrap_or_else(|| panic!("expected valid loop region"));
+    let preheader = BasicBlockId::from_raw(0);
+    let exit = BasicBlockId::from_raw(3);
+
+    assert!(region.has_single_external_entry(natural_loop.header, Some(preheader)));
+    assert_eq!(region.dedicated_exits(&cfg), Some(vec![exit]));
+    assert!(region.has_only_header_exit(natural_loop.header, Some(exit)));
+    assert!(!region.reaches_from_avoiding(&cfg, exit, Some(preheader)));
 }
 
 #[test]
