@@ -3,9 +3,9 @@ use starlight_compiler::hir::{
     ConstValue, FunctionSig, GlobalInit, HirType, ParamSig, ScalarType, SymbolId, SymbolTable,
 };
 use starlight_compiler::mir::ssa::{
-    MAX_SSA_OPT_ROUNDS, MirSsaBlockId, MirSsaPassDebugOptions, MirSsaPhiKind, MirSsaTerminator,
-    build_ssa as build_ssa_program, dump_ssa, optimize_ssa, optimize_ssa_with_debug,
-    verify_mir_ssa_lcssa, verify_mir_ssa_program,
+    MAX_SSA_OPT_ROUNDS, MirSsaBlockId, MirSsaOperand, MirSsaPassDebugOptions, MirSsaPhiKind,
+    MirSsaStatement, MirSsaTerminator, build_ssa as build_ssa_program, dump_ssa, optimize_ssa,
+    optimize_ssa_with_debug, verify_mir_ssa_lcssa, verify_mir_ssa_program,
 };
 use starlight_compiler::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalKind, MirFunction, MirGlobal, MirProgram, MirType,
@@ -60,6 +60,168 @@ fn ssa_verifier_rejects_invalid_block_target() {
 
     let err = verify_mir_ssa_program(&program).expect_err("invalid target must fail");
     assert!(err.to_string().contains("target bb99 is invalid"));
+}
+
+#[test]
+fn ssa_verifier_rejects_non_dominating_branch_definition() {
+    let mut program = match build_ssa(
+        r#"
+        int main() {
+            int x;
+            if (getint()) {
+                x = 1;
+            } else {
+                x = 2;
+            }
+            return x;
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let branch_value = {
+        let function = &program.functions[0];
+        function
+            .blocks
+            .iter()
+            .flat_map(|(_, block)| &block.statements)
+            .find_map(|statement| match statement {
+                MirSsaStatement::Assign { dst, .. }
+                    if function
+                        .values
+                        .get(*dst)
+                        .and_then(|value| value.name.as_deref())
+                        == Some("x") =>
+                {
+                    Some(*dst)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing branch definition of x"))
+    };
+    let return_block = program.functions[0]
+        .blocks
+        .iter_mut()
+        .find_map(|(_, block)| {
+            matches!(block.terminator, MirSsaTerminator::Return(_)).then_some(block)
+        })
+        .unwrap_or_else(|| panic!("missing return block"));
+    return_block.terminator = MirSsaTerminator::Return(Some(MirSsaOperand::Value(branch_value)));
+
+    let error =
+        verify_mir_ssa_program(&program).expect_err("branch-local definition must not reach merge");
+    assert!(error.to_string().contains("does not dominate its use"));
+}
+
+#[test]
+fn ssa_verifier_rejects_same_block_use_before_definition() {
+    let mut program = match build_ssa(
+        r#"
+        int main() {
+            int x = 1;
+            int y = x + 1;
+            return y;
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let function = &mut program.functions[0];
+    let entry = function
+        .blocks
+        .get_mut(function.entry)
+        .unwrap_or_else(|| panic!("missing entry block"));
+    let [x_index, y_index] = ["x", "y"].map(|name| {
+        entry
+            .statements
+            .iter()
+            .position(|statement| match statement {
+                MirSsaStatement::Assign { dst, .. } => {
+                    function
+                        .values
+                        .get(*dst)
+                        .and_then(|value| value.name.as_deref())
+                        == Some(name)
+                }
+                _ => false,
+            })
+            .unwrap_or_else(|| panic!("missing definition of {name}"))
+    });
+    entry.statements.swap(x_index, y_index);
+
+    let error =
+        verify_mir_ssa_program(&program).expect_err("same-block use must follow its definition");
+    assert!(error.to_string().contains("does not dominate its use"));
+}
+
+#[test]
+fn ssa_verifier_rejects_phi_value_from_the_wrong_incoming_edge() {
+    let mut program = match build_ssa(
+        r#"
+        int main() {
+            int x;
+            if (getint()) {
+                x = 1;
+            } else {
+                x = 2;
+            }
+            return x;
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let (merge, first_predecessor, other_value) = {
+        let function = &program.functions[0];
+        let (merge, phi) = function
+            .blocks
+            .iter()
+            .find_map(|(block_id, block)| block.phis.first().map(|phi| (block_id, phi)))
+            .unwrap_or_else(|| panic!("missing merge phi"));
+        let [first, second] = phi.incomings.as_slice() else {
+            panic!("merge phi must have two incomings");
+        };
+        let other_value = function
+            .blocks
+            .get(second.block)
+            .and_then(|block| {
+                block
+                    .statements
+                    .iter()
+                    .find_map(|statement| match statement {
+                        MirSsaStatement::Assign { dst, .. }
+                            if function
+                                .values
+                                .get(*dst)
+                                .and_then(|value| value.name.as_deref())
+                                == Some("x") =>
+                        {
+                            Some(*dst)
+                        }
+                        _ => None,
+                    })
+            })
+            .unwrap_or_else(|| panic!("missing other-branch definition"));
+        (merge, first.block, other_value)
+    };
+    let phi = program.functions[0]
+        .blocks
+        .get_mut(merge)
+        .and_then(|block| block.phis.first_mut())
+        .unwrap_or_else(|| panic!("missing mutable merge phi"));
+    let incoming = phi
+        .incomings
+        .iter_mut()
+        .find(|incoming| incoming.block == first_predecessor)
+        .unwrap_or_else(|| panic!("missing first phi incoming"));
+    incoming.value = other_value;
+
+    let error =
+        verify_mir_ssa_program(&program).expect_err("phi value must dominate its incoming edge");
+    assert!(error.to_string().contains("does not dominate its use"));
 }
 
 #[test]

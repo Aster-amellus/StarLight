@@ -663,6 +663,41 @@ Admission and validation:
 - Docker functional and h_functional suites pass `100/100` and `40/40`;
 - production Rust falls from `59616` to `59598` lines.
 
+## 2026-07-30 SSA Dominance Before Loop-Closed Verification
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct attribution
+baseline for this stage is `84996ef refactor(mir): recognize power ladders by
+dataflow`.
+
+LoopSimplify already gives SSA construction unique preheaders, structural
+latches, and dedicated exits, and the builder marks live loop outputs with
+`LoopExit` phis. The verifier previously checked single-definition identity and
+the loop boundary, but not the more fundamental SSA rule that a definition must
+dominate every use. A branch-local value could therefore be wired directly into
+a merge use, a statement could use a value defined later in the same block, or
+a phi incoming could take a value from the wrong predecessor path without the
+verifier rejecting it.
+
+The verifier now records each value's exact definition class and position:
+entry value, block-entry phi, statement index, or call terminator. Ordinary
+uses are checked at their statement/terminator position and phi inputs are
+checked on their predecessor edge. Call results are consequently available on
+the outgoing call edge but not to the call's own arguments. LCSSA reuses this
+same table to determine whether a value is loop-defined, replacing its separate
+definition-block scan.
+
+Validation:
+
+- three adversarial SSA tests prove rejection of non-dominating branch uses,
+  same-block use-before-def, and a phi value taken from the wrong incoming edge;
+- all 31 focused SSA tests and the complete Rust test suite pass;
+- all 60 performance inputs pass MIR/SSA/LIR verification and emit assembly
+  byte-identical to `84996ef`;
+- Docker functional and h_functional suites pass `100/100` and `40/40`;
+- this correctness substrate costs 126 production Rust lines, increasing the
+  total from `59598` to `59724`; subsequent refactoring must recover this cost
+  without weakening the verifier.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:

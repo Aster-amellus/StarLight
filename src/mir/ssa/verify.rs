@@ -8,6 +8,21 @@ use crate::mir::ssa::{
     MirSsaValueOrigin,
 };
 
+#[derive(Debug, Clone, Copy)]
+enum ValueDefinition {
+    Entry,
+    Phi(MirSsaBlockId),
+    Statement(MirSsaBlockId, usize),
+    Terminator(MirSsaBlockId),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ValueUse {
+    Statement(MirSsaBlockId, usize),
+    Terminator(MirSsaBlockId),
+    Edge(MirSsaBlockId),
+}
+
 pub fn verify_mir_ssa_program(program: &MirSsaProgram) -> Result<(), CompileError> {
     for function in &program.functions {
         verify_function(program, function)?;
@@ -16,15 +31,18 @@ pub fn verify_mir_ssa_program(program: &MirSsaProgram) -> Result<(), CompileErro
 }
 
 pub fn verify_mir_ssa_lcssa(program: &MirSsaProgram) -> Result<(), CompileError> {
-    verify_mir_ssa_program(program)?;
     for function in &program.functions {
+        let defs = verify_function(program, function)?;
         let cfg = SsaCfg::new(function);
-        verify_loop_closed_values(function, &cfg)?;
+        verify_loop_closed_values(function, &cfg, &defs)?;
     }
     Ok(())
 }
 
-fn verify_function(program: &MirSsaProgram, function: &MirSsaFunction) -> Result<(), CompileError> {
+fn verify_function(
+    program: &MirSsaProgram,
+    function: &MirSsaFunction,
+) -> Result<Vec<Option<ValueDefinition>>, CompileError> {
     if function.blocks.get(function.entry).is_none() {
         return Err(function_error(function, "entry block id is invalid"));
     }
@@ -37,7 +55,8 @@ fn verify_function(program: &MirSsaProgram, function: &MirSsaFunction) -> Result
         }
         verify_terminator(program, function, block_id, &block.terminator, &defs)?;
     }
-    Ok(())
+    verify_value_dominance(function, &defs)?;
+    Ok(defs)
 }
 
 fn verify_phis(
@@ -45,7 +64,7 @@ fn verify_phis(
     block: MirSsaBlockId,
     phis: &[MirSsaPhi],
     predecessors: &[Vec<MirSsaBlockId>],
-    defs: &[usize],
+    defs: &[Option<ValueDefinition>],
 ) -> Result<(), CompileError> {
     let expected = &predecessors[block.raw() as usize];
     for phi in phis {
@@ -96,14 +115,16 @@ fn verify_phis(
     Ok(())
 }
 
-fn verify_loop_closed_values(function: &MirSsaFunction, cfg: &SsaCfg) -> Result<(), CompileError> {
+fn verify_loop_closed_values(
+    function: &MirSsaFunction,
+    cfg: &SsaCfg,
+    defs: &[Option<ValueDefinition>],
+) -> Result<(), CompileError> {
     let doms = SsaDominatorTree::new(function);
     let loops = natural_loops(cfg, &doms);
     if loops.is_empty() {
         return Ok(());
     }
-    let def_blocks = value_def_blocks(function);
-
     for natural_loop in loops {
         let loop_blocks = &natural_loop;
         for (block_id, block) in function.blocks.iter() {
@@ -112,7 +133,7 @@ fn verify_loop_closed_values(function: &MirSsaFunction, cfg: &SsaCfg) -> Result<
             }
             for phi in &block.phis {
                 for incoming in &phi.incomings {
-                    if value_defined_in(&def_blocks, incoming.value, &loop_blocks)
+                    if value_defined_in(defs, incoming.value, loop_blocks)
                         && !(phi.kind == MirSsaPhiKind::LoopExit
                             && loop_blocks.contains(&incoming.block)
                             && is_dedicated_exit(cfg, block_id, &loop_blocks))
@@ -137,7 +158,7 @@ fn verify_loop_closed_values(function: &MirSsaFunction, cfg: &SsaCfg) -> Result<
             collect_terminator_values(&block.terminator, &mut uses);
             if let Some(value) = uses
                 .into_iter()
-                .find(|value| value_defined_in(&def_blocks, *value, &loop_blocks))
+                .find(|value| value_defined_in(defs, *value, loop_blocks))
             {
                 return Err(block_error(
                     function,
@@ -165,35 +186,18 @@ fn is_dedicated_exit(
             .all(|predecessor| loop_blocks.contains(predecessor))
 }
 
-fn value_def_blocks(function: &MirSsaFunction) -> Vec<Option<MirSsaBlockId>> {
-    let mut defs = vec![None; function.values.len()];
-    for (block_id, block) in function.blocks.iter() {
-        for phi in &block.phis {
-            defs[phi.dst.raw() as usize] = Some(block_id);
-        }
-        for statement in &block.statements {
-            if let MirSsaStatement::Assign { dst, .. } = statement {
-                defs[dst.raw() as usize] = Some(block_id);
-            }
-        }
-        if let MirSsaTerminator::Call {
-            destination: Some(MirSsaCallDestination::Value(dst)),
-            ..
-        } = block.terminator
-        {
-            defs[dst.raw() as usize] = Some(block_id);
-        }
-    }
-    defs
-}
-
 fn value_defined_in(
-    defs: &[Option<MirSsaBlockId>],
+    defs: &[Option<ValueDefinition>],
     value: MirSsaValueId,
     blocks: &HashSet<MirSsaBlockId>,
 ) -> bool {
     defs.get(value.raw() as usize)
-        .and_then(|block| *block)
+        .and_then(|definition| match definition {
+            Some(ValueDefinition::Phi(block))
+            | Some(ValueDefinition::Statement(block, _))
+            | Some(ValueDefinition::Terminator(block)) => Some(*block),
+            Some(ValueDefinition::Entry) | None => None,
+        })
         .is_some_and(|block| blocks.contains(&block))
 }
 
@@ -270,12 +274,112 @@ fn collect_place_values(place: &MirSsaPlace, out: &mut Vec<MirSsaValueId>) {
     }
 }
 
+fn verify_value_dominance(
+    function: &MirSsaFunction,
+    defs: &[Option<ValueDefinition>],
+) -> Result<(), CompileError> {
+    let doms = SsaDominatorTree::new(function);
+    for (block_id, block) in function.blocks.iter() {
+        for phi in &block.phis {
+            for incoming in &phi.incomings {
+                verify_dominating_use(
+                    function,
+                    block_id,
+                    incoming.value,
+                    ValueUse::Edge(incoming.block),
+                    defs,
+                    &doms,
+                )?;
+            }
+        }
+        for (index, statement) in block.statements.iter().enumerate() {
+            let mut uses = Vec::new();
+            collect_statement_values(statement, &mut uses);
+            for value in uses {
+                verify_dominating_use(
+                    function,
+                    block_id,
+                    value,
+                    ValueUse::Statement(block_id, index),
+                    defs,
+                    &doms,
+                )?;
+            }
+        }
+        let mut uses = Vec::new();
+        collect_terminator_values(&block.terminator, &mut uses);
+        for value in uses {
+            verify_dominating_use(
+                function,
+                block_id,
+                value,
+                ValueUse::Terminator(block_id),
+                defs,
+                &doms,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn verify_dominating_use(
+    function: &MirSsaFunction,
+    report_block: MirSsaBlockId,
+    value: MirSsaValueId,
+    usage: ValueUse,
+    defs: &[Option<ValueDefinition>],
+    doms: &SsaDominatorTree,
+) -> Result<(), CompileError> {
+    let Some(definition) = defs.get(value.raw() as usize).and_then(|site| *site) else {
+        return Err(block_error(
+            function,
+            report_block,
+            format!("value ${} has no def", value.raw()),
+        ));
+    };
+    if definition_dominates(definition, usage, doms) {
+        return Ok(());
+    }
+    Err(block_error(
+        function,
+        report_block,
+        format!(
+            "value ${} definition does not dominate its use",
+            value.raw()
+        ),
+    ))
+}
+
+fn definition_dominates(
+    definition: ValueDefinition,
+    usage: ValueUse,
+    doms: &SsaDominatorTree,
+) -> bool {
+    let (use_block, use_index) = match usage {
+        ValueUse::Statement(block, index) => (block, Some(index)),
+        ValueUse::Terminator(block) | ValueUse::Edge(block) => (block, None),
+    };
+    match definition {
+        ValueDefinition::Entry => true,
+        ValueDefinition::Phi(block) => doms.dominates(block, use_block),
+        ValueDefinition::Statement(block, definition_index) if block == use_block => {
+            use_index.is_none_or(|index| definition_index < index)
+        }
+        ValueDefinition::Terminator(block) if block == use_block => {
+            matches!(usage, ValueUse::Edge(_))
+        }
+        ValueDefinition::Statement(block, _) | ValueDefinition::Terminator(block) => {
+            doms.dominates(block, use_block)
+        }
+    }
+}
+
 fn verify_statement(
     program: &MirSsaProgram,
     function: &MirSsaFunction,
     block: MirSsaBlockId,
     statement: &MirSsaStatement,
-    defs: &[usize],
+    defs: &[Option<ValueDefinition>],
 ) -> Result<(), CompileError> {
     match statement {
         MirSsaStatement::Assign { dst, rvalue } => {
@@ -301,7 +405,7 @@ fn verify_terminator(
     function: &MirSsaFunction,
     block: MirSsaBlockId,
     terminator: &MirSsaTerminator,
-    defs: &[usize],
+    defs: &[Option<ValueDefinition>],
 ) -> Result<(), CompileError> {
     match terminator {
         MirSsaTerminator::Goto(target) => verify_target(function, block, *target),
@@ -377,7 +481,7 @@ fn verify_rvalue(
     function: &MirSsaFunction,
     block: MirSsaBlockId,
     rvalue: &MirSsaRvalue,
-    defs: &[usize],
+    defs: &[Option<ValueDefinition>],
 ) -> Result<(), CompileError> {
     match rvalue {
         MirSsaRvalue::Use(operand)
@@ -400,7 +504,7 @@ fn verify_operand(
     function: &MirSsaFunction,
     block: MirSsaBlockId,
     operand: &MirSsaOperand,
-    defs: &[usize],
+    defs: &[Option<ValueDefinition>],
 ) -> Result<(), CompileError> {
     match operand {
         MirSsaOperand::Value(value) => verify_value(function, block, *value, defs),
@@ -416,7 +520,7 @@ fn verify_place(
     function: &MirSsaFunction,
     block: MirSsaBlockId,
     place: &MirSsaPlace,
-    defs: &[usize],
+    defs: &[Option<ValueDefinition>],
 ) -> Result<(), CompileError> {
     match place {
         MirSsaPlace::Memory(object) => {
@@ -452,23 +556,35 @@ fn verify_place(
     }
 }
 
-fn value_defs(function: &MirSsaFunction) -> Result<Vec<usize>, CompileError> {
-    let mut defs = vec![0usize; function.values.len()];
+fn value_defs(function: &MirSsaFunction) -> Result<Vec<Option<ValueDefinition>>, CompileError> {
+    let mut defs = vec![None; function.values.len()];
     for (value, decl) in function.values.iter() {
         if matches!(
             decl.origin,
             MirSsaValueOrigin::Param(_) | MirSsaValueOrigin::InitialZero
         ) {
-            defs[value.raw() as usize] = 1;
+            defs[value.raw() as usize] = Some(ValueDefinition::Entry);
         }
     }
     for (block, body) in function.blocks.iter() {
         for phi in &body.phis {
-            add_def(function, block, phi.dst, &mut defs)?;
+            add_def(
+                function,
+                block,
+                phi.dst,
+                ValueDefinition::Phi(block),
+                &mut defs,
+            )?;
         }
-        for statement in &body.statements {
+        for (index, statement) in body.statements.iter().enumerate() {
             if let MirSsaStatement::Assign { dst, .. } = statement {
-                add_def(function, block, *dst, &mut defs)?;
+                add_def(
+                    function,
+                    block,
+                    *dst,
+                    ValueDefinition::Statement(block, index),
+                    &mut defs,
+                )?;
             }
         }
         if let MirSsaTerminator::Call {
@@ -476,7 +592,13 @@ fn value_defs(function: &MirSsaFunction) -> Result<Vec<usize>, CompileError> {
             ..
         } = body.terminator
         {
-            add_def(function, block, dst, &mut defs)?;
+            add_def(
+                function,
+                block,
+                dst,
+                ValueDefinition::Terminator(block),
+                &mut defs,
+            )?;
         }
     }
     Ok(defs)
@@ -486,17 +608,17 @@ fn add_def(
     function: &MirSsaFunction,
     block: MirSsaBlockId,
     value: MirSsaValueId,
-    defs: &mut [usize],
+    definition: ValueDefinition,
+    defs: &mut [Option<ValueDefinition>],
 ) -> Result<(), CompileError> {
-    let Some(count) = defs.get_mut(value.raw() as usize) else {
+    let Some(slot) = defs.get_mut(value.raw() as usize) else {
         return Err(block_error(
             function,
             block,
             format!("value ${} is invalid", value.raw()),
         ));
     };
-    *count += 1;
-    if *count > 1 {
+    if slot.replace(definition).is_some() {
         return Err(block_error(
             function,
             block,
@@ -525,7 +647,7 @@ fn verify_value(
     function: &MirSsaFunction,
     block: MirSsaBlockId,
     value: MirSsaValueId,
-    defs: &[usize],
+    defs: &[Option<ValueDefinition>],
 ) -> Result<(), CompileError> {
     if function.values.get(value).is_none() {
         return Err(block_error(
@@ -534,7 +656,11 @@ fn verify_value(
             format!("value ${} is invalid", value.raw()),
         ));
     }
-    if defs.get(value.raw() as usize).copied().unwrap_or(0) == 0 {
+    if defs
+        .get(value.raw() as usize)
+        .and_then(|definition| *definition)
+        .is_none()
+    {
         return Err(block_error(
             function,
             block,
