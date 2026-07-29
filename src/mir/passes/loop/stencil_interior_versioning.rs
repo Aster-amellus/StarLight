@@ -37,7 +37,7 @@ pub struct LoopStencilInteriorVersioning;
 const MAX_MIR_INTEGER_PRESSURE: usize = 20;
 const NEW_GUARD_INTEGER_LIVE_UPPER_BOUND: usize = 3;
 const MAX_FAST_STATEMENTS: usize = 32;
-const VERSION_MARKER_PREFIX: &str = ".stencil.interior.condition";
+const CONDITION_NAME: &str = ".stencil.interior.condition";
 
 impl MirPass for LoopStencilInteriorVersioning {
     fn info(&self) -> PassInfo {
@@ -117,7 +117,6 @@ struct Candidate {
     bound: Operand,
     extent: i32,
     pad: i32,
-    marker_name: String,
     skipped_guard_locals: Vec<LocalId>,
 }
 
@@ -139,14 +138,11 @@ fn optimize_function(
     let loops = analyses.loops();
     let nest = analyses.loop_nest();
     let local_counts = LocalAccessCounts::analyze(function);
-    if function.locals.iter().any(|(_, local)| {
-        local
-            .name
-            .as_deref()
-            .is_some_and(|name| name.starts_with(VERSION_MARKER_PREFIX))
-    }) {
-        // This is diagnostic only: per-nest checks below suppress a repeated
-        // rewrite without preventing an independent stencil in the function.
+    if function
+        .blocks
+        .iter()
+        .any(|(block, _)| has_versioned_slow_entry(function, analyses.cfg(), block))
+    {
         counters.inc("rejected_already_versioned");
     }
 
@@ -304,7 +300,6 @@ fn match_candidate(
         return Err(Reject::ControlShape);
     }
 
-    let marker_name = next_version_marker_name(function);
     let expected_kc = HashSet::from([
         kc_loop.header,
         kc_guard.body,
@@ -447,23 +442,8 @@ fn match_candidate(
         bound: row_guard.bound.clone(),
         extent,
         pad,
-        marker_name,
         skipped_guard_locals: guard_locals,
     })
-}
-
-fn next_version_marker_name(function: &MirFunction) -> String {
-    let serial = function
-        .locals
-        .iter()
-        .filter(|(_, local)| {
-            local
-                .name
-                .as_deref()
-                .is_some_and(|name| name.starts_with(VERSION_MARKER_PREFIX))
-        })
-        .count();
-    format!("{VERSION_MARKER_PREFIX}.{serial}")
 }
 
 fn has_versioned_slow_entry(
@@ -471,33 +451,32 @@ fn has_versioned_slow_entry(
     cfg: &crate::mir::analysis::Cfg,
     slow_preheader: BasicBlockId,
 ) -> bool {
-    cfg.predecessors(slow_preheader)
-        .iter()
-        .copied()
-        .any(|predecessor| {
-            let Some(block) = function.blocks.get(predecessor) else {
-                return false;
-            };
-            let is_dispatch_edge = matches!(
-                block.terminator,
-                Terminator::SwitchBool {
-                    false_target,
-                    true_target,
-                    ..
-                } if (false_target == slow_preheader) != (true_target == slow_preheader)
-            );
-            is_dispatch_edge
-                && block.statements.iter().any(|statement| {
-                    statement_defined_local(statement).is_some_and(|local| {
-                        function.locals.get(local).is_some_and(|declaration| {
-                            declaration
-                                .name
-                                .as_deref()
-                                .is_some_and(|name| name.starts_with(VERSION_MARKER_PREFIX))
-                        })
-                    })
-                })
-        })
+    let Some(slow_entry) = function.blocks.get(slow_preheader) else {
+        return false;
+    };
+    if !slow_entry.statements.is_empty() || !matches!(slow_entry.terminator, Terminator::Goto(_)) {
+        return false;
+    }
+    let predecessors = cfg.predecessors(slow_preheader);
+    predecessors.iter().copied().any(|predecessor| {
+        let Some(block) = function.blocks.get(predecessor) else {
+            return false;
+        };
+        let other = match &block.terminator {
+            Terminator::SwitchBool {
+                false_target,
+                true_target,
+                ..
+            } if *false_target == slow_preheader && *true_target != slow_preheader => *true_target,
+            Terminator::SwitchBool {
+                false_target,
+                true_target,
+                ..
+            } if *true_target == slow_preheader && *false_target != slow_preheader => *false_target,
+            _ => return false,
+        };
+        predecessors.contains(&other)
+    })
 }
 
 fn match_condition_block(
@@ -901,7 +880,7 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
     let kc_latch = clone_block(function, candidate.kc_latch)?;
     let kr_latch = clone_block(function, candidate.kr_latch)?;
 
-    let condition = function.push_named_temp(candidate.marker_name.as_str(), MirType::I32);
+    let condition = function.push_named_temp(CONDITION_NAME, MirType::I32);
     let upper = function.push_named_temp(".stencil.interior.upper", MirType::I32);
     let scratch = function.push_named_temp(".stencil.interior.scratch", MirType::I32);
 

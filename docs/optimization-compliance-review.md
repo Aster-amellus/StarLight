@@ -278,3 +278,10 @@ exit discovery; its function-entry preheader synthesis and the performance
 suite's zero-hit guaranteed-boundary lowering were removed. All 60 performance
 cases passed every MIR/SSA/LIR verifier, and their assemblies remained
 byte-identical to `2e92759`.
+
+Stencil versioning no longer encodes idempotence in a compiler-generated local
+name. It recognizes the structural slow-path signature created by the
+transform—an empty loop-entry bridge reached by the two-stage version
+dispatch—while local names remain diagnostics only. The two-independent-nest
+test still versions one original nest per invocation and rejects a third
+invocation; all three verified `conv2d` assemblies match `ebd6545`.
