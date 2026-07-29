@@ -1095,6 +1095,57 @@ fn loop_tail_exit_projects_empty_monotone_tail_into_tight_bound() {
 }
 
 #[test]
+fn loop_tail_exit_ignores_unobservable_scalar_work_around_comparisons() {
+    let mut program = tail_exit_candidate_program(false);
+    let header_dead = push_temp_i32_local(&mut program.functions[0].locals, "header_dead");
+    let guard_dead = push_temp_i32_local(&mut program.functions[0].locals, "guard_dead");
+    test_block_mut(&mut program.functions[0], 2)
+        .statements
+        .insert(0, assign_i32(header_dead, 11));
+    test_block_mut(&mut program.functions[0], 3)
+        .statements
+        .push(assign_i32(guard_dead, 13));
+
+    let mut pass = LoopTailExit;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(ctx.stats.counter("loop-tail-exit", "tightened_bounds"), 1);
+    assert!(matches!(
+        test_block(&program.functions[0], 2).statements.first(),
+        Some(Statement::Assign {
+            place: Place::Local(local),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(11))),
+        }) if *local == header_dead
+    ));
+    assert_eq!(
+        test_block(&program.functions[0], 3).statements,
+        vec![assign_i32(guard_dead, 13)]
+    );
+}
+
+#[test]
+fn loop_tail_exit_keeps_observable_guard_work() {
+    let mut program = tail_exit_candidate_program(false);
+    let observed = push_temp_i32_local(&mut program.functions[0].locals, "observed");
+    test_block_mut(&mut program.functions[0], 3)
+        .statements
+        .push(assign_i32(observed, 13));
+    test_block_mut(&mut program.functions[0], 6).terminator =
+        Terminator::Return(Some(copy_local(observed)));
+
+    let mut pass = LoopTailExit;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(ctx.stats.counter("loop-tail-exit", "rewrites"), 0);
+}
+
+#[test]
 fn loop_tail_exit_rejects_wrapping_multi_step_tail() {
     let mut program = tail_exit_candidate_program(false);
     let skip = test_block_mut(&mut program.functions[0], 5);
