@@ -1373,8 +1373,9 @@ RISC-V backend: target-specific peephole and ABI lowering
   纯 i32 guard、唯一 `P = &P[1]` 更新，以及顺序固定的单 load、单 store、指针更新；
   首次 guard 在 preheader 原样计算，false 直接退出，true 才执行一次 seed load，
   因此 zero-trip 不会投机访存。目标对象必须有精确 alias key；除目标 store 外，
-  任一 may-alias write、unknown store、zero-init、call 或 projected integer pressure
-  超过 20 都拒绝。`sl1/sl2` 的稳态循环因此从 21 条/7 load 降为 20 条/6 load，
+  其余循环 clobber 由完整 MemorySSA block index 汇总，任一 may-alias write、
+  unknown store、zero-init、call 或 projected integer pressure 超过 20 都拒绝。
+  `sl1/sl2` 的稳态循环因此从 21 条/7 load 降为 20 条/6 load，
   frame/callee-save 不变且无 spill；与无用全局初始化写删除组合后，相对原基线的
   QEMU 耗时分别下降约 20.84%/20.57%；
 - `MaterializeRepeatedLoads`：把 alias 可证明稳定的重复 scalar load

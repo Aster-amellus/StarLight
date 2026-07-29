@@ -298,7 +298,7 @@ fn loop_entry_facts(
         // PERF: Build one alias-aware loop summary from MemorySSA's block
         // index; every carried load then performs only a summary lookup.
         let memory_effects =
-            RegionMemoryEffects::from_memory_ssa(memory, natural_loop.blocks.iter().copied())
+            RegionMemoryEffects::from_memory_ssa(memory, natural_loop.blocks.iter().copied(), None)
                 .ok_or_else(|| {
                     CompileError::new("internal error: invalid repeated-load loop block")
                 })?;

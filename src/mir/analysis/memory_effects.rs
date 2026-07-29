@@ -1,5 +1,5 @@
 use crate::mir::analysis::alias::{AliasFacts, MemoryClobber, MemoryKey};
-use crate::mir::analysis::memory_ssa::{MemoryAccessKind, MemorySsaLite};
+use crate::mir::analysis::memory_ssa::{MemoryAccessKind, MemoryLocation, MemorySsaLite};
 use crate::mir::{BasicBlockId, MirFunction, Place, Statement, Terminator};
 
 /// Conservative write summary for a selected MIR block region.
@@ -17,16 +17,21 @@ impl RegionMemoryEffects {
     ///
     /// This is the preferred path for passes that already require MemorySSA:
     /// it preserves source order without rescanning MIR statements and fails
-    /// closed when the bounded analysis is incomplete.
+    /// closed when the bounded analysis is incomplete. `excluded_def` is only
+    /// for a transform that separately validates one complete candidate write
+    /// and needs to query all competing clobbers.
     pub fn from_memory_ssa(
         memory: &MemorySsaLite,
         blocks: impl IntoIterator<Item = BasicBlockId>,
+        excluded_def: Option<MemoryLocation>,
     ) -> Option<Self> {
         let mut effects = Self::default();
         for block in blocks {
             for access in memory.accesses_in_block(block)? {
-                if let MemoryAccessKind::Def { clobber } = &access.kind {
-                    effects.record(clobber.clone());
+                if excluded_def != Some(access.location) {
+                    if let MemoryAccessKind::Def { clobber } = &access.kind {
+                        effects.record(clobber.clone());
+                    }
                 }
             }
         }

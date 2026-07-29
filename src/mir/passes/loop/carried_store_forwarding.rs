@@ -3,7 +3,8 @@ use std::collections::HashSet;
 use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::NaturalLoop;
-use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
+use crate::mir::analysis::memory_effects::RegionMemoryEffects;
+use crate::mir::analysis::memory_ssa::MemoryLocation;
 use crate::mir::core::liveness::peak_integer_pressure;
 use crate::mir::core::loop_facts::loop_local_def_counts;
 use crate::mir::core::loop_shape::{LoopConditionForm, LoopSimplifyForm};
@@ -55,6 +56,7 @@ impl MirPass for LoopCarriedStoreForwarding {
                 function,
                 AnalysisUsage {
                     alias: true,
+                    memory: true,
                     ..AnalysisUsage::scev_loops()
                 },
             );
@@ -143,7 +145,7 @@ fn optimize_function(
         };
         counters.inc("candidates_seen");
 
-        if loop_has_may_alias_write(function, natural_loop, &candidate, analyses.alias()) {
+        if loop_has_may_alias_write(natural_loop, &candidate, analyses) {
             counters.reject(Reject::Alias);
             continue;
         }
@@ -474,45 +476,24 @@ fn replace_exact_copy_load(statement: &mut Statement, target: &Place, carry: Loc
 }
 
 fn loop_has_may_alias_write(
-    function: &MirFunction,
     natural_loop: &NaturalLoop,
     candidate: &Candidate,
-    alias: &AliasFacts,
+    analyses: &AnalysisSnapshot,
 ) -> bool {
+    let alias = analyses.alias();
     let Some(target_key) = alias.exact_place_key(&Place::Deref(candidate.pointer)) else {
         return true;
     };
-
-    for block_id in &natural_loop.blocks {
-        let Some(block) = function.blocks.get(*block_id) else {
-            return true;
-        };
-        for (statement_index, statement) in block.statements.iter().enumerate() {
-            if *block_id == candidate.control.body && statement_index == candidate.store_index {
-                continue;
-            }
-            if statement_may_write_key(statement, &target_key, alias) {
-                return true;
-            }
-        }
-        if matches!(block.terminator, Terminator::Call { .. }) {
-            return true;
-        }
-    }
-    false
-}
-
-fn statement_may_write_key(
-    statement: &Statement,
-    target_key: &MemoryKey,
-    alias: &AliasFacts,
-) -> bool {
-    match statement {
-        Statement::Assign { place, .. } | Statement::ZeroInit { place, .. } => {
-            alias.key_may_alias_place(target_key, place)
-        }
-        Statement::Store { address, .. } => alias.key_may_alias_address(target_key, address),
-    }
+    let excluded = MemoryLocation::Statement {
+        block: candidate.control.body.raw(),
+        index: candidate.store_index,
+    };
+    RegionMemoryEffects::from_memory_ssa(
+        analyses.memory(),
+        natural_loop.blocks.iter().copied(),
+        Some(excluded),
+    )
+    .is_none_or(|effects| effects.may_clobber(alias, &target_key))
 }
 
 fn is_plain_i32_local(function: &MirFunction, local: LocalId) -> bool {

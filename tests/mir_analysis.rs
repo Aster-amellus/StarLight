@@ -505,8 +505,15 @@ fn region_memory_effects_scan_writes_once_and_preserve_alias_precision() {
     let effects = RegionMemoryEffects::analyze(&function, &aliases, [BasicBlockId::from_raw(0)])
         .unwrap_or_else(|| panic!("valid block region must be analyzable"));
     let memory = MemorySsaLite::new(&function, &aliases);
-    let memory_effects = RegionMemoryEffects::from_memory_ssa(&memory, [BasicBlockId::from_raw(0)])
-        .unwrap_or_else(|| panic!("complete MemorySSA region must be analyzable"));
+    let memory_effects =
+        RegionMemoryEffects::from_memory_ssa(&memory, [BasicBlockId::from_raw(0)], None)
+            .unwrap_or_else(|| panic!("complete MemorySSA region must be analyzable"));
+    let effects_without_write = RegionMemoryEffects::from_memory_ssa(
+        &memory,
+        [BasicBlockId::from_raw(0)],
+        Some(MemoryLocation::Statement { block: 0, index: 1 }),
+    )
+    .unwrap_or_else(|| panic!("complete MemorySSA region must support an excluded definition"));
     let empty = RegionMemoryEffects::analyze(&function, &aliases, [BasicBlockId::from_raw(1)])
         .unwrap_or_else(|| panic!("valid block region must be analyzable"));
 
@@ -514,6 +521,7 @@ fn region_memory_effects_scan_writes_once_and_preserve_alias_precision() {
     assert!(effects.may_clobber(&aliases, &MemoryKey::Global(written.raw())));
     assert!(!effects.may_clobber(&aliases, &MemoryKey::Global(untouched.raw())));
     assert_eq!(memory_effects.clobbers(), effects.clobbers());
+    assert!(!effects_without_write.may_clobber(&aliases, &MemoryKey::Global(written.raw())));
     assert!(empty.is_read_only());
 }
 
@@ -2552,10 +2560,12 @@ fn memory_ssa_marks_calls_as_unknown_clobbers() {
 
     let memory = memory_ssa(&function);
     let aliases = AliasFacts::new(&function);
-    let call_effects = RegionMemoryEffects::from_memory_ssa(&memory, [BasicBlockId::from_raw(0)])
-        .unwrap_or_else(|| panic!("complete MemorySSA region must be analyzable"));
-    let return_effects = RegionMemoryEffects::from_memory_ssa(&memory, [BasicBlockId::from_raw(1)])
-        .unwrap_or_else(|| panic!("complete MemorySSA region must be analyzable"));
+    let call_effects =
+        RegionMemoryEffects::from_memory_ssa(&memory, [BasicBlockId::from_raw(0)], None)
+            .unwrap_or_else(|| panic!("complete MemorySSA region must be analyzable"));
+    let return_effects =
+        RegionMemoryEffects::from_memory_ssa(&memory, [BasicBlockId::from_raw(1)], None)
+            .unwrap_or_else(|| panic!("complete MemorySSA region must be analyzable"));
     let call_def = find_memory_def(&memory, MemoryLocation::Terminator { block: 0 }, None, true);
     let second_load = find_memory_use(
         &memory,

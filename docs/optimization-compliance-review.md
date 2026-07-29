@@ -356,3 +356,16 @@ contract; it no longer discovers an inner loop or synthesizes a one-time
 projected bound. Twelve focused legality tests cover live and address-exposed
 state, re-entry, wrapping, effectful bridges, and bound mutation. This removes
 310 production lines and leaves 59,926 physical Rust lines under `src/`.
+
+The carried-store legality tranche removed that transform's private
+statement-by-statement alias walker. `RegionMemoryEffects` can now summarize
+complete MemorySSA events while excluding one operation whose full semantics
+the caller has separately validated. Carried-store forwarding uses that query
+for all competing loop clobbers while retaining its exact must-store proof;
+incomplete MemorySSA, unknown calls/stores, zero-init, and may-alias writes
+still fail closed. Its three focused rewrite/alias/pressure tests and the
+shared summary tests pass. All 60 verifier-enabled performance assemblies and
+all non-analysis counters match `03537a7`; MemorySSA builds rise from 315 to
+351 and total analysis builds from 3,834 to 3,870 (+0.94%), below the 5%
+infrastructure gate. This removes 14 production lines and leaves 59,912
+physical Rust lines under `src/`.
