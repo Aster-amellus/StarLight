@@ -173,10 +173,8 @@ fn discover_shape(
         .enumerate()
         .filter(|(index, _)| !covered.contains(index))
         .all(|(_, statement)| {
-            assigned_copy(statement).is_some_and(|(destination, _)| {
-                local_counts.definition_count(destination) == 1
-                    && local_counts.use_count(destination) == 0
-            })
+            assigned_copy(statement)
+                .is_some_and(|(destination, _)| local_counts.is_single_def_unused(destination))
         })
     {
         return None;

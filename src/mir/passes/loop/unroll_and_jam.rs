@@ -11,16 +11,17 @@ use crate::mir::core::expr::{
     assign_copy, assign_i32_add_const, assign_i32_binary, assign_i32_const, assign_local,
     assigned_copy, assigned_i32_add_const as assigned_add_const, assigned_i32_const, const_i32,
     copied_local, copy_local, local_is_plain_i32,
-    operands_are_copied_locals as operands_are_locals,
 };
 use crate::mir::core::liveness::peak_integer_pressure;
 use crate::mir::core::loop_shape::{
     CountedLoop, analyze_perfect_counted_loop_nest, analyze_square_counted_loop_nest,
-    match_accumulator_output_latch, match_zero_initialized_accumulator, unique_goto_preheader,
+    match_accumulator_output_latch, match_multiply_add_reduction,
+    match_zero_initialized_accumulator, unique_goto_preheader,
 };
 use crate::mir::core::remap::{LocalMap, remap_operand, remap_statement};
 use crate::mir::core::visit::{
-    visit_place_operands_mut, visit_statement_use_locals, visit_terminator_use_locals,
+    statement_def_place, visit_place_operands_mut, visit_statement_use_locals,
+    visit_terminator_use_locals,
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -301,8 +302,7 @@ fn match_reduction_candidate(
         match_zero_initialized_accumulator(function, inner_preheader, inner_guard.induction)
             .ok_or(Reject::InitializerShape)?;
     let accumulator = inner_init.accumulator;
-    let body = match_inner_body(function, inner_latch, inner_guard.induction, accumulator)
-        .ok_or(Reject::BodyShape)?;
+    let body = match_inner_body(function, &inner_guard, accumulator).ok_or(Reject::BodyShape)?;
     let latch =
         match_accumulator_output_latch(function, outer_latch, outer_guard.induction, accumulator)
             .ok_or(Reject::LatchShape)?;
@@ -741,77 +741,43 @@ struct InnerBody {
 
 fn match_inner_body(
     function: &MirFunction,
-    body: BasicBlockId,
-    induction: LocalId,
+    counted: &CountedLoop,
     accumulator: LocalId,
 ) -> Option<InnerBody> {
-    let block = function.blocks.get(body)?;
-    let [
-        product_statement,
-        add_statement,
-        accumulate_statement,
-        update_statement,
-        copy_statement,
-    ] = block.statements.as_slice()
-    else {
-        return None;
-    };
-
-    let Statement::Assign {
-        place: Place::Local(product),
-        rvalue:
-            Rvalue::Binary {
-                op: MirBinaryOp::Mul,
-                lhs: product_lhs,
-                rhs: product_rhs,
-                ty: ScalarType::I32,
-            },
-    } = product_statement
-    else {
-        return None;
-    };
-    if !matches!(product_lhs, Operand::Copy(place) if matches!(place.as_ref(), Place::Index { .. }))
-        || !matches!(product_rhs, Operand::Copy(place) if matches!(place.as_ref(), Place::Index { .. }))
-    {
-        return None;
-    }
-
-    let Statement::Assign {
-        place: Place::Local(accumulate_temp),
-        rvalue:
-            Rvalue::Binary {
-                op: MirBinaryOp::Add,
-                lhs,
-                rhs,
-                ty: ScalarType::I32,
-            },
-    } = add_statement
-    else {
-        return None;
-    };
-    if !operands_are_locals(lhs, rhs, accumulator, *product) {
-        return None;
-    }
-    if assigned_copy(accumulate_statement) != Some((accumulator, *accumulate_temp)) {
-        return None;
-    }
-    let (inner_update_temp, update_base, update_amount) = assigned_add_const(update_statement)?;
-    if update_base != induction
-        || update_amount != 1
-        || assigned_copy(copy_statement) != Some((induction, inner_update_temp))
+    let block = function.blocks.get(counted.latch)?;
+    let reduction = match_multiply_add_reduction(block, accumulator)?;
+    if counted.step != 1
+        || counted.induction_update_statements.is_empty()
+        || block.statements.iter().enumerate().any(|(index, _)| {
+            !reduction.statement_indices.contains(&index)
+                && !counted.induction_update_statements.contains(&index)
+        })
         || !matches!(block.terminator, Terminator::Goto(_))
     {
         return None;
     }
+    if !matches!(&reduction.product_lhs, Operand::Copy(place) if matches!(place.as_ref(), Place::Index { .. }))
+        || !matches!(&reduction.product_rhs, Operand::Copy(place) if matches!(place.as_ref(), Place::Index { .. }))
+    {
+        return None;
+    }
+    let [_, add_index, writeback_index] = reduction.statement_indices;
+    let inner_update = counted.clone_induction_update(function)?;
+    let Place::Local(inner_update_temp) = statement_def_place(inner_update.first()?)? else {
+        return None;
+    };
 
     Some(InnerBody {
-        product: *product,
-        product_lhs: product_lhs.clone(),
-        product_rhs: product_rhs.clone(),
-        accumulate_temp: *accumulate_temp,
-        inner_update_temp,
-        lane_zero_accumulate: vec![add_statement.clone(), accumulate_statement.clone()],
-        inner_update: vec![update_statement.clone(), copy_statement.clone()],
+        product: reduction.product,
+        product_lhs: reduction.product_lhs,
+        product_rhs: reduction.product_rhs,
+        accumulate_temp: reduction.accumulate_temp,
+        inner_update_temp: *inner_update_temp,
+        lane_zero_accumulate: vec![
+            block.statements.get(add_index)?.clone(),
+            block.statements.get(writeback_index)?.clone(),
+        ],
+        inner_update,
     })
 }
 

@@ -565,8 +565,7 @@ fn unobservable_pure_local_assignment(
     let Some((destination, _)) = pure_local_assignment(statement) else {
         return false;
     };
-    local_counts.definition_count(destination) == 1
-        && local_counts.use_count(destination) == 0
+    local_counts.is_single_def_unused(destination)
         && alias
             .precise_place_key(&Place::Local(destination))
             .is_some()

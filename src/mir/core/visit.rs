@@ -90,6 +90,10 @@ impl LocalAccessCounts {
         self.definition_count(local) == 1 && self.use_count(local) == 1
     }
 
+    pub fn is_single_def_unused(&self, local: LocalId) -> bool {
+        self.definition_count(local) == 1 && self.use_count(local) == 0
+    }
+
     fn push_definition(&mut self, local: LocalId, site: LocalDefinitionSite) {
         if let Some(sites) = self.definitions.get_mut(local.raw() as usize) {
             sites.push(site);

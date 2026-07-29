@@ -9,9 +9,10 @@ use crate::mir::core::expr::{
     operand_const_i32 as operand_i32,
 };
 use crate::mir::core::loop_facts::{LoopRegion, LoopValueContract, loop_assigned_local_counts};
-use crate::mir::core::visit::statement_defines_local;
+use crate::mir::core::visit::{reaching_local_rvalue, statement_defines_local};
 use crate::mir::{
-    BasicBlockId, LocalId, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Statement, Terminator,
+    BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Statement,
+    Terminator,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,6 +184,62 @@ pub struct AccumulatorOutputLatch {
     pub update_temp: LocalId,
 }
 
+#[derive(Debug, Clone)]
+pub struct MultiplyAddReduction {
+    pub product: LocalId,
+    pub product_lhs: Operand,
+    pub product_rhs: Operand,
+    pub accumulate_temp: LocalId,
+    pub statement_indices: [usize; 3],
+}
+
+/// Resolves `accumulator += lhs * rhs` through block-local temporaries.
+///
+/// Each use is tied to the nearest preceding definition, so independent
+/// statements may be reordered without accepting a stale or cyclic value.
+pub fn match_multiply_add_reduction(
+    block: &BasicBlock,
+    accumulator: LocalId,
+) -> Option<MultiplyAddReduction> {
+    let mut writebacks = block
+        .statements
+        .iter()
+        .enumerate()
+        .filter_map(|(index, statement)| {
+            assigned_copy(statement)
+                .filter(|(destination, _)| *destination == accumulator)
+                .map(|(_, source)| (index, source))
+        });
+    let (writeback_index, accumulate_temp) = writebacks.next()?;
+    writebacks.next().is_none().then_some(())?;
+    let (add_index, add) = reaching_local_rvalue(block, accumulate_temp, writeback_index)?;
+    let (lhs, rhs) = i32_binary_operands(add, MirBinaryOp::Add)?;
+    let product = match (copied_local(lhs), copied_local(rhs)) {
+        (Some(local), Some(product)) if local == accumulator && product != accumulator => product,
+        (Some(product), Some(local)) if local == accumulator && product != accumulator => product,
+        _ => return None,
+    };
+    let (product_index, product_rvalue) = reaching_local_rvalue(block, product, add_index)?;
+    let (product_lhs, product_rhs) = i32_binary_operands(product_rvalue, MirBinaryOp::Mul)?;
+    Some(MultiplyAddReduction {
+        product,
+        product_lhs: product_lhs.clone(),
+        product_rhs: product_rhs.clone(),
+        accumulate_temp,
+        statement_indices: [product_index, add_index, writeback_index],
+    })
+}
+
+fn i32_binary_operands(rvalue: &Rvalue, expected: MirBinaryOp) -> Option<(&Operand, &Operand)> {
+    let Rvalue::Binary {
+        op, lhs, rhs, ty, ..
+    } = rvalue
+    else {
+        return None;
+    };
+    (*op == expected && *ty == ScalarType::I32).then_some((lhs, rhs))
+}
+
 /// Matches `indexed_place = accumulator; next = iv + 1; iv = next`.
 pub fn match_accumulator_output_latch(
     function: &MirFunction,
@@ -229,6 +286,16 @@ impl CountedLoop {
 
     pub fn has_zero_start_unit_step_from(&self, preheader: BasicBlockId) -> bool {
         self.preheader == preheader && self.has_zero_start_unit_step()
+    }
+
+    /// Clones the complete SCEV-proven recurrence update, including any
+    /// block-local copy chain between the arithmetic result and the IV.
+    pub fn clone_induction_update(&self, function: &MirFunction) -> Option<Vec<Statement>> {
+        let block = function.blocks.get(self.latch)?;
+        self.induction_update_statements
+            .iter()
+            .map(|index| block.statements.get(*index).cloned())
+            .collect()
     }
 }
 

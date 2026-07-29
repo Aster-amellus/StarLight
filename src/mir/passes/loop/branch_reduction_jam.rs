@@ -7,17 +7,19 @@ use crate::mir::analysis::affine::{AffineExpr, AffineMemoryAccess};
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::core::expr::{
     assign_copy, assign_i32_add_const, assign_i32_binary, assign_i32_const, assign_local,
-    assigned_copy, assigned_i32_add_const as assigned_add_const, assigned_i32_binary, const_i32,
-    copied_local, copy_local, local_is_plain_i32, operand_const_i32 as i32_constant,
-    operands_are_copied_locals as operands_are_locals,
+    assigned_copy, const_i32, copied_local, copy_local, local_is_plain_i32,
+    operand_const_i32 as i32_constant,
 };
 use crate::mir::core::liveness::peak_integer_pressure;
 use crate::mir::core::loop_shape::{
-    LoopConditionForm, analyze_square_counted_loop_nest, match_accumulator_output_latch,
+    CountedLoop, LoopConditionForm, MultiplyAddReduction, analyze_square_counted_loop_nest,
+    match_accumulator_output_latch, match_multiply_add_reduction,
     match_zero_initialized_accumulator,
 };
 use crate::mir::core::remap::{LocalMap, remap_operand, remap_statement};
-use crate::mir::core::visit::visit_statement_operands_mut;
+use crate::mir::core::visit::{
+    LocalAccessCounts, statement_def_place, visit_statement_operands_mut,
+};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
@@ -122,7 +124,7 @@ struct Candidate {
     inner_initializers: Vec<Statement>,
     accumulator: LocalId,
     predicate: Predicate,
-    reduction: Reduction,
+    reduction: MultiplyAddReduction,
     inner_update: Vec<Statement>,
     output: Statement,
     outer_update_temp: LocalId,
@@ -144,12 +146,6 @@ struct Predicate {
 }
 
 #[derive(Clone)]
-struct Reduction {
-    product: LocalId,
-    accumulate_temp: LocalId,
-}
-
-#[derive(Clone)]
 struct CrossedAccesses {
     predicate_common: Operand,
     predicate_lane: Operand,
@@ -166,6 +162,7 @@ fn optimize_function(
 ) -> Result<ChangeSet, CompileError> {
     let loops = analyses.loops();
     let nest = analyses.loop_nest();
+    let local_counts = LocalAccessCounts::analyze(function);
 
     for outer_id in 0..nest.len() {
         let [inner_id] = nest.children(outer_id) else {
@@ -181,7 +178,7 @@ fn optimize_function(
         };
 
         counters.inc("nests_seen");
-        match match_candidate(function, analyses, outer_loop, inner_loop) {
+        match match_candidate(function, analyses, &local_counts, outer_loop, inner_loop) {
             Ok(candidate) => {
                 apply_candidate(function, candidate)?;
                 counters.inc("rewrites");
@@ -200,6 +197,7 @@ fn optimize_function(
 fn match_candidate(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
+    local_counts: &LocalAccessCounts,
     outer_loop: &NaturalLoop,
     inner_loop: &NaturalLoop,
 ) -> Result<Candidate, Reject> {
@@ -249,15 +247,19 @@ fn match_candidate(
             .ok_or(Reject::InitializerShape)?;
     let accumulator = inner_init.accumulator;
     let predicate = match_predicate(function, diamond.predicate_block, diamond.condition)?;
-    let reduction = match_reduction(function, diamond.true_block, accumulator)?;
-    let inner_update = match_inner_update(function, inner_latch, inner_guard.induction)
+    let reduction = match_reduction(
+        function,
+        analyses.alias(),
+        local_counts,
+        diamond.true_block,
+        accumulator,
+    )?;
+    let inner_update = match_inner_update(function, analyses.alias(), local_counts, &inner_guard)
         .ok_or(Reject::BodyShape)?;
     let latch =
         match_accumulator_output_latch(function, outer_latch, outer_guard.induction, accumulator)
             .ok_or(Reject::LatchShape)?;
 
-    let reduction_operands = reduction_operands(function, diamond.true_block, reduction.product)
-        .ok_or(Reject::BodyShape)?;
     let accesses = match_crossed_matrix_accesses(
         function,
         analyses.alias(),
@@ -266,21 +268,23 @@ fn match_candidate(
         inner_guard.induction,
         CrossedMatrixPattern {
             predicate_operands: (&predicate.inputs.0, &predicate.inputs.1),
-            reduction_operands,
+            reduction_operands: (&reduction.product_lhs, &reduction.product_rhs),
             output_statement: &latch.output,
         },
     )?;
 
-    let inner_update_temp = inner_update
-        .first()
-        .and_then(assigned_destination)
-        .ok_or(Reject::BodyShape)?;
+    let Place::Local(inner_update_temp) =
+        statement_def_place(inner_update.first().ok_or(Reject::BodyShape)?)
+            .ok_or(Reject::BodyShape)?
+    else {
+        return Err(Reject::BodyShape);
+    };
     let mut lane_private = vec![accumulator];
     lane_private.extend(predicate.locals.iter().copied());
     lane_private.extend([
         reduction.product,
         reduction.accumulate_temp,
-        inner_update_temp,
+        *inner_update_temp,
     ]);
     if lane_private
         .iter()
@@ -301,7 +305,7 @@ fn match_candidate(
         accumulator,
         reduction.product,
         reduction.accumulate_temp,
-        inner_update_temp,
+        *inner_update_temp,
         latch.update_temp,
         outer_guard.comparison,
         inner_guard.comparison,
@@ -555,58 +559,63 @@ const fn is_comparison(op: MirBinaryOp) -> bool {
 
 fn match_reduction(
     function: &MirFunction,
+    alias: &AliasFacts,
+    local_counts: &LocalAccessCounts,
     block: BasicBlockId,
     accumulator: LocalId,
-) -> Result<Reduction, Reject> {
+) -> Result<MultiplyAddReduction, Reject> {
     let block = function.blocks.get(block).ok_or(Reject::BodyShape)?;
-    let [product_statement, add_statement, accumulate_statement] = block.statements.as_slice()
-    else {
-        return Err(Reject::BodyShape);
-    };
-    let (product, _, _) =
-        assigned_i32_binary(product_statement, MirBinaryOp::Mul).ok_or(Reject::BodyShape)?;
-    let (accumulate_temp, lhs, rhs) =
-        assigned_i32_binary(add_statement, MirBinaryOp::Add).ok_or(Reject::BodyShape)?;
-    if !operands_are_locals(lhs, rhs, accumulator, product)
-        || assigned_copy(accumulate_statement) != Some((accumulator, accumulate_temp))
+    let reduction = match_multiply_add_reduction(block, accumulator).ok_or(Reject::BodyShape)?;
+    if block
+        .statements
+        .iter()
+        .enumerate()
+        .any(|(index, statement)| {
+            !reduction.statement_indices.contains(&index)
+                && !unobservable_copy(statement, alias, local_counts)
+        })
     {
         return Err(Reject::BodyShape);
     }
-    Ok(Reduction {
-        product,
-        accumulate_temp,
-    })
-}
-
-fn reduction_operands(
-    function: &MirFunction,
-    block: BasicBlockId,
-    product: LocalId,
-) -> Option<(&Operand, &Operand)> {
-    let block = function.blocks.get(block)?;
-    let statement = block.statements.first()?;
-    let (destination, lhs, rhs) = assigned_i32_binary(statement, MirBinaryOp::Mul)?;
-    (destination == product).then_some((lhs, rhs))
+    Ok(reduction)
 }
 
 fn match_inner_update(
     function: &MirFunction,
-    latch: BasicBlockId,
-    induction: LocalId,
+    alias: &AliasFacts,
+    local_counts: &LocalAccessCounts,
+    counted: &CountedLoop,
 ) -> Option<Vec<Statement>> {
-    let block = function.blocks.get(latch)?;
-    let [update, copy] = block.statements.as_slice() else {
-        return None;
-    };
-    let (temp, base, amount) = assigned_add_const(update)?;
-    if base != induction
-        || amount != 1
-        || assigned_copy(copy) != Some((induction, temp))
+    let block = function.blocks.get(counted.latch)?;
+    let update = counted.clone_induction_update(function)?;
+    if counted.step != 1
+        || update.is_empty()
         || !matches!(block.terminator, Terminator::Goto(_))
+        || block
+            .statements
+            .iter()
+            .enumerate()
+            .any(|(index, statement)| {
+                !counted.induction_update_statements.contains(&index)
+                    && !unobservable_copy(statement, alias, local_counts)
+            })
     {
         return None;
     }
-    Some(vec![update.clone(), copy.clone()])
+    Some(update)
+}
+
+fn unobservable_copy(
+    statement: &Statement,
+    alias: &AliasFacts,
+    local_counts: &LocalAccessCounts,
+) -> bool {
+    assigned_copy(statement).is_some_and(|(destination, _)| {
+        local_counts.is_single_def_unused(destination)
+            && alias
+                .precise_place_key(&Place::Local(destination))
+                .is_some()
+    })
 }
 
 struct CrossedMatrixPattern<'a> {
@@ -1116,15 +1125,4 @@ fn reduction_statements(
         ),
         assign_copy(accumulator, accumulate_temp),
     ]
-}
-
-fn assigned_destination(statement: &Statement) -> Option<LocalId> {
-    let Statement::Assign {
-        place: Place::Local(local),
-        ..
-    } = statement
-    else {
-        return None;
-    };
-    Some(*local)
 }

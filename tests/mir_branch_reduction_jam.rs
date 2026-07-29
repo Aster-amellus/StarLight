@@ -252,6 +252,15 @@ fn program_shape(program: &MirProgram) -> ProgramShape {
     }
 }
 
+fn push_temp_i32(function: &mut MirFunction, name: &str) -> LocalId {
+    function.locals.push(LocalDecl {
+        name: Some(name.to_string()),
+        ty: MirType::I32,
+        object: None,
+        kind: starlight_compiler::mir::LocalKind::Temp,
+    })
+}
+
 fn operand_local(operand: &Operand) -> Option<LocalId> {
     let Operand::Copy(place) = operand else {
         return None;
@@ -667,6 +676,121 @@ fn branch_jam_accepts_pure_comparison_predicate_template() {
     if let Err(err) = verify_mir_program(&program) {
         panic!("comparison-predicate MIR failed verification: {err}");
     }
+}
+
+#[test]
+fn branch_jam_resolves_reduction_and_deep_update_copies_by_dataflow() {
+    let source = constant_bound_branch_reduction(32);
+    let mut program = prepare_program(&source);
+    let shape = branch_reduction_shape(function_named(&program, "kernel"))
+        .unwrap_or_else(|| panic!("missing branch-reduction diamond"));
+    let function = function_named_mut(&mut program, "kernel");
+    let dead_reduction = push_temp_i32(function, "dead_reduction_copy");
+    let update_copies = (0..8)
+        .map(|index| push_temp_i32(function, &format!("update_copy{index}")))
+        .collect::<Vec<_>>();
+    let true_block = match function
+        .blocks
+        .get(shape.predicate_block)
+        .map(|block| &block.terminator)
+    {
+        Some(Terminator::SwitchBool { true_target, .. }) => *true_target,
+        _ => panic!("predicate block lost its true edge"),
+    };
+    function
+        .blocks
+        .get_mut(true_block)
+        .unwrap_or_else(|| panic!("missing reduction block"))
+        .statements
+        .insert(
+            1,
+            Statement::Assign {
+                place: Place::Local(dead_reduction),
+                rvalue: Rvalue::Use(copy_local(shape.accumulator)),
+            },
+        );
+
+    let latch = function
+        .blocks
+        .get_mut(shape.inner_latch)
+        .unwrap_or_else(|| panic!("missing inner latch"));
+    let Some(mut induction_writeback) = latch.statements.pop() else {
+        panic!("inner latch lost its induction writeback");
+    };
+    let Some((_, mut source)) = copy_definition(&induction_writeback) else {
+        panic!("inner latch writeback is not a copy");
+    };
+    for destination in update_copies {
+        latch.statements.push(Statement::Assign {
+            place: Place::Local(destination),
+            rvalue: Rvalue::Use(copy_local(source)),
+        });
+        source = destination;
+    }
+    let Statement::Assign { rvalue, .. } = &mut induction_writeback else {
+        panic!("inner induction writeback is not an assignment");
+    };
+    *rvalue = Rvalue::Use(copy_local(source));
+    latch.statements.push(induction_writeback);
+
+    let ctx = run_branch_jam(&mut program);
+    assert_eq!(
+        ctx.stats
+            .counter("loop-branch-reduction-jam", "factor_four_rewrites"),
+        1,
+        "{:#?}",
+        ctx.stats
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("dataflow-matched branch jam failed verification: {err}");
+    }
+}
+
+#[test]
+fn branch_jam_rejects_observable_extra_reduction_copy() {
+    let source = constant_bound_branch_reduction(32);
+    let mut program = prepare_program(&source);
+    let shape = branch_reduction_shape(function_named(&program, "kernel"))
+        .unwrap_or_else(|| panic!("missing branch-reduction diamond"));
+    let function = function_named_mut(&mut program, "kernel");
+    let observed = push_temp_i32(function, "observed_reduction_copy");
+    let true_block = match function
+        .blocks
+        .get(shape.predicate_block)
+        .map(|block| &block.terminator)
+    {
+        Some(Terminator::SwitchBool { true_target, .. }) => *true_target,
+        _ => panic!("predicate block lost its true edge"),
+    };
+    function
+        .blocks
+        .get_mut(true_block)
+        .unwrap_or_else(|| panic!("missing reduction block"))
+        .statements
+        .push(Statement::Assign {
+            place: Place::Local(observed),
+            rvalue: Rvalue::Use(copy_local(shape.accumulator)),
+        });
+    let Some((return_block, _)) = function
+        .blocks
+        .iter()
+        .find(|(_, block)| matches!(block.terminator, Terminator::Return(Some(_))))
+    else {
+        panic!("missing kernel return block");
+    };
+    function
+        .blocks
+        .get_mut(return_block)
+        .unwrap_or_else(|| panic!("missing kernel return block"))
+        .terminator = Terminator::Return(Some(copy_local(observed)));
+
+    let before = program_shape(&program);
+    let ctx = run_branch_jam(&mut program);
+    assert_eq!(
+        ctx.stats.counter("loop-branch-reduction-jam", "rewrites"),
+        0
+    );
+    assert_eq!(program_shape(&program), before);
 }
 
 #[test]
