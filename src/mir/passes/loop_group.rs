@@ -50,12 +50,13 @@ impl MirPass for LoopOptimizerPipeline {
         }
 
         let mut structured_changed = stencil_changed;
-        structured_changed |= run_child(
+        let branch_jam_changed = run_child(
             program,
             ctx,
             group_name,
             &mut loop_branch_reduction_jam::LoopBranchReductionJam,
         )?;
+        structured_changed |= branch_jam_changed;
         structured_changed |= run_child(
             program,
             ctx,
@@ -68,19 +69,23 @@ impl MirPass for LoopOptimizerPipeline {
             group_name,
             &mut loop_branchless_reduction::LoopBranchlessReduction,
         )?;
+        // PERF: Branch-jam lanes retain constant affine offsets only until
+        // scalar cleanup rewrites them as derived induction temporaries.
+        let branch_lane_addresses_lowered = if branch_jam_changed {
+            run_child(
+                program,
+                ctx,
+                group_name,
+                &mut loop_address::LoopStrengthReduce,
+            )?
+        } else {
+            false
+        };
         if structured_changed {
             run_scalar_cleanup(program, ctx, group_name)?;
-            // PERF: Branch elimination and unrolling can create a dedicated
-            // preheader or make an invariant must-execute. The old second
-            // whole-group round found this through LoopSimplify + LICM; run
-            // those two producers explicitly without repeating every loop
-            // transform and memory analysis.
             run_child(program, ctx, group_name, &mut loop_simplify::LoopSimplify)?;
             run_child(program, ctx, group_name, &mut licm::LoopInvariantCodeMotion)?;
         }
-        // PERF: Consume the canonical single-step induction before factor
-        // unrolling duplicates its update. The unroller can then duplicate
-        // the cheaper pointer recurrence without obscuring it from SCEV.
         let lowered = run_child(
             program,
             ctx,
@@ -105,10 +110,7 @@ impl MirPass for LoopOptimizerPipeline {
             group_name,
             &mut loop_pure_call_cse::LoopPureCallCse,
         )?;
-        if lowered || carried || reused_call {
-            // PERF: These rewrites deliberately leave copy/address scaffolding;
-            // a bounded scalar fixed point replaces the old second 22-pass
-            // loop-optimizer round.
+        if branch_lane_addresses_lowered || lowered || carried || reused_call {
             run_scalar_cleanup(program, ctx, group_name)?;
         }
         Ok(PreservedAnalyses::All)

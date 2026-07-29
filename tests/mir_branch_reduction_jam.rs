@@ -11,6 +11,7 @@ use starlight_compiler::mir::passes::copy_prop::CopyProp;
 use starlight_compiler::mir::passes::dead_temp::DeadTempElim;
 use starlight_compiler::mir::passes::loop_address::LoopStrengthReduce;
 use starlight_compiler::mir::passes::loop_branch_reduction_jam::LoopBranchReductionJam;
+use starlight_compiler::mir::passes::loop_group::LoopOptimizerPipeline;
 use starlight_compiler::mir::passes::loop_simplify::LoopSimplify;
 use starlight_compiler::mir::passes::scalar_canonicalization::ScalarCanonicalization;
 use starlight_compiler::mir::{
@@ -977,6 +978,47 @@ fn branch_jam_quad_keeps_affine_cursors_in_its_compact_predicated_loop() {
         quad_cursor_uses.len(),
         4,
         "factor-four k-loop should carry its four bounded affine cursors"
+    );
+}
+
+#[test]
+fn loop_optimizer_preserves_affine_lane_shape_until_address_reduction() {
+    let source = constant_bound_branch_reduction(32);
+    let mut program = prepare_program(&source);
+    let mut optimizer = LoopOptimizerPipeline;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = optimizer.run_with_context(&mut program, &mut ctx) {
+        panic!("loop optimizer failed: {err}");
+    }
+
+    assert_eq!(
+        ctx.stats
+            .counter("loop-branch-reduction-jam", "factor_four_rewrites"),
+        1,
+        "{:#?}",
+        ctx.stats
+    );
+    let child_names = ctx
+        .stats
+        .runs()
+        .iter()
+        .map(|run| run.name.as_str())
+        .collect::<Vec<_>>();
+    let branch_jam = child_names
+        .iter()
+        .position(|name| *name == "loop-branch-reduction-jam")
+        .unwrap_or_else(|| panic!("missing branch reduction child: {:#?}", ctx.stats));
+    let loop_reduce = child_names
+        .iter()
+        .enumerate()
+        .skip(branch_jam + 1)
+        .find_map(|(index, name)| (*name == "loop-reduce").then_some(index))
+        .unwrap_or_else(|| panic!("missing address reduction child: {:#?}", ctx.stats));
+    assert!(
+        !child_names[branch_jam + 1..loop_reduce]
+            .iter()
+            .any(|name| *name == "scalar-canonicalization"),
+        "scalar cleanup must not obscure unrolled affine lane offsets"
     );
 }
 
