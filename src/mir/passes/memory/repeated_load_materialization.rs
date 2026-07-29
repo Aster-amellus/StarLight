@@ -1,8 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::error::CompileError;
 use crate::hir::types::ScalarType;
 use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
+use crate::mir::analysis::memory_effects::RegionMemoryEffects;
 use crate::mir::analysis::memory_ssa::{MemoryLocation, MemorySsaLite, ReachingMemoryDef};
 use crate::mir::analysis::{Cfg, LoopInfo};
 use crate::mir::core::cfg::{block_index, predecessor_counts, unique_block_successors};
@@ -69,13 +70,7 @@ struct BlockRewriteState<'a> {
 
 struct LoopEntryFacts {
     local_defs: HashMap<LocalId, usize>,
-    writes: Vec<LoopMemoryWrite>,
-    has_unknown_clobber: bool,
-}
-
-enum LoopMemoryWrite {
-    Place(Place),
-    Address(Operand),
+    memory_effects: RegionMemoryEffects,
 }
 
 impl MirPass for MaterializeRepeatedLoads {
@@ -112,7 +107,10 @@ fn materialize_function(
 ) -> Result<ChangeSet, CompileError> {
     let alias = analyses.alias();
     let memory = analyses.memory();
-    let loop_entries = loop_entry_facts(function, analyses.cfg(), analyses.loops())?;
+    if !memory.is_complete() {
+        return Ok(ChangeSet::none());
+    }
+    let loop_entries = loop_entry_facts(function, analyses.cfg(), analyses.loops(), memory)?;
     let pred_count = predecessor_counts(function)?;
     let mut incoming = vec![None; function.blocks.len()];
     let block_ids = function.blocks.ids().collect::<Vec<_>>();
@@ -288,6 +286,7 @@ fn loop_entry_facts(
     function: &MirFunction,
     cfg: &Cfg,
     loops: &LoopInfo,
+    memory: &MemorySsaLite,
 ) -> Result<HashMap<(BasicBlockId, BasicBlockId), LoopEntryFacts>, CompileError> {
     let mut facts = HashMap::new();
     for natural_loop in &loops.loops {
@@ -296,13 +295,18 @@ fn loop_entry_facts(
         };
         let loop_blocks = natural_loop.blocks.iter().copied().collect();
         let local_defs = loop_local_def_counts(function, &loop_blocks)?;
-        let (writes, has_unknown_clobber) = loop_memory_effects(function, &loop_blocks)?;
+        // PERF: Build one alias-aware loop summary from MemorySSA's block
+        // index; every carried load then performs only a summary lookup.
+        let memory_effects =
+            RegionMemoryEffects::from_memory_ssa(memory, natural_loop.blocks.iter().copied())
+                .ok_or_else(|| {
+                    CompileError::new("internal error: invalid repeated-load loop block")
+                })?;
         facts.insert(
             (preheader, natural_loop.header),
             LoopEntryFacts {
                 local_defs,
-                writes,
-                has_unknown_clobber,
+                memory_effects,
             },
         );
     }
@@ -340,7 +344,7 @@ fn retain_loop_entry_cache(
                 .uses
                 .iter()
                 .all(|local| !loop_defines_local(facts, *local))
-            && !loop_may_clobber_key(facts, &cached.version.key, alias)
+            && !facts.memory_effects.may_clobber(alias, &cached.version.key)
     });
 }
 
@@ -353,60 +357,8 @@ fn retain_seen_loop_entry_loads(
         seen.uses
             .iter()
             .all(|local| !loop_defines_local(facts, *local))
-            && !loop_may_clobber_key(facts, &seen.version.key, alias)
+            && !facts.memory_effects.may_clobber(alias, &seen.version.key)
     });
-}
-
-fn loop_memory_effects(
-    function: &MirFunction,
-    loop_blocks: &HashSet<BasicBlockId>,
-) -> Result<(Vec<LoopMemoryWrite>, bool), CompileError> {
-    let mut writes = Vec::new();
-    let mut has_unknown_clobber = false;
-    for block_id in loop_blocks {
-        let Some(block) = function.blocks.get(*block_id) else {
-            return Err(CompileError::new(
-                "internal error: missing repeated-load loop block",
-            ));
-        };
-        for statement in &block.statements {
-            match statement {
-                Statement::Assign { place, .. } if place_may_write_memory(function, place) => {
-                    writes.push(LoopMemoryWrite::Place(place.clone()));
-                }
-                Statement::Store { address, .. } => {
-                    writes.push(LoopMemoryWrite::Address(address.clone()));
-                }
-                Statement::ZeroInit { place, .. } => {
-                    writes.push(LoopMemoryWrite::Place(place.clone()));
-                }
-                Statement::Assign { .. } => {}
-            }
-        }
-        has_unknown_clobber |= matches!(block.terminator, Terminator::Call { .. });
-    }
-    Ok((writes, has_unknown_clobber))
-}
-
-fn place_may_write_memory(function: &MirFunction, place: &Place) -> bool {
-    match place {
-        Place::Local(local) => function
-            .locals
-            .get(*local)
-            .is_none_or(|decl| decl.object.is_some()),
-        Place::Global(_) | Place::Deref(_) | Place::Index { .. } => true,
-    }
-}
-
-fn loop_may_clobber_key(facts: &LoopEntryFacts, key: &MemoryKey, alias: &AliasFacts) -> bool {
-    // PERF: A blanket "loop writes memory" gate would lose legal preheader
-    // reuse in array kernels. Retain it only when every recorded write is
-    // proven disjoint from the cached load; calls remain full barriers.
-    facts.has_unknown_clobber
-        || facts.writes.iter().any(|write| match write {
-            LoopMemoryWrite::Place(place) => alias.key_may_alias_place(key, place),
-            LoopMemoryWrite::Address(address) => alias.key_may_alias_address(key, address),
-        })
 }
 
 fn loop_defines_local(facts: &LoopEntryFacts, local: LocalId) -> bool {
