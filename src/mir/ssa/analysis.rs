@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, HashSet};
+
 use crate::mir::ssa::{MirSsaBlockId, MirSsaFunction, MirSsaTerminator};
 
 #[derive(Debug, Clone)]
@@ -36,6 +38,34 @@ impl SsaCfg {
 pub struct SsaDominatorTree {
     doms: Vec<Vec<bool>>,
     entry: MirSsaBlockId,
+}
+
+pub type SsaNaturalLoop = HashSet<MirSsaBlockId>;
+
+pub fn natural_loops(cfg: &SsaCfg, doms: &SsaDominatorTree) -> Vec<SsaNaturalLoop> {
+    let mut loops = BTreeMap::<MirSsaBlockId, SsaNaturalLoop>::new();
+    for (from_index, successors) in cfg.successors().iter().enumerate() {
+        let from = MirSsaBlockId::from_raw(from_index as u32);
+        for header in successors {
+            if !doms.dominates(*header, from) {
+                continue;
+            }
+            let mut blocks = HashSet::from([*header, from]);
+            let mut pending = vec![from];
+            while let Some(block) = pending.pop() {
+                for predecessor in &cfg.predecessors()[block.raw() as usize] {
+                    if doms.dominates(*header, *predecessor)
+                        && blocks.insert(*predecessor)
+                        && *predecessor != *header
+                    {
+                        pending.push(*predecessor);
+                    }
+                }
+            }
+            loops.entry(*header).or_default().extend(blocks);
+        }
+    }
+    loops.into_values().collect()
 }
 
 impl SsaDominatorTree {

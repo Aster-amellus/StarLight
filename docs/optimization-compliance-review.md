@@ -256,3 +256,15 @@ masks are covered by a CFG test, including exactly-once execution of each
 selected lane and scalar-tail partitioning. Against `77f0ae9`, reverse-order
 QEMU medians for matmul1/2/3 changed from 72.133/166.816/111.712 ms to
 69.114/156.471/107.976 ms, respectively.
+
+The SSA loop-closure tranche fixed a hidden LCSSA violation in global CSE.
+Previously, a loop-invariant expression first materialized inside a loop could
+dominate the exit, causing CSE to replace an equivalent outside computation
+with the loop-defined SSA value directly. The builder's LoopExit phis therefore
+did not provide a stable boundary across cleanup. Natural-loop discovery now
+lives in the shared SSA analysis module and is consumed by both the verifier
+and CSE. An available expression may be reused only when the use remains in
+every loop containing its definition. A source-independent regression failed
+before the fix, and `fft0` with global promotion disabled now passes every SSA
+verifier hook. With the normal pipeline, all 60 verified performance assemblies
+remain byte-identical to `78069fa`.

@@ -227,7 +227,11 @@ instruction simplification、SSA CFG cleanup、global CSE 和 DCE。`--verify-ss
 `ssa-pass-stats`。
 SSA CFG 和 dominator 分析位于 `src/mir/ssa/analysis.rs`；当前 `SsaCfg`
 同时被 SSA cleanup 和 verifier 使用，`SsaDominatorTree` 支撑 dominated global
-CSE。更高阶的 SSA range/SCEV/memory analyses 还没有引入。
+CSE。natural-loop 集合也由该模块统一构造，LCSSA verifier 与 global CSE
+共享同一成员关系。CSE 的 available expression 同时记录定义块：只有 use 仍位于
+definition 所属的每一层循环中时才允许复用，因此 loop/inner-loop 中定义的值不能
+被直接传播到 exit/outer-loop；跨边界值必须保留 builder 生成的 LoopExit phi。
+更高阶的 SSA range/SCEV/memory analyses 还没有引入。
 
 `main` 会启动 64 MiB 栈的 worker thread。这个设计是为了应对深递归表达式、深嵌套语句和大测试样例，避免默认线程栈不足。
 

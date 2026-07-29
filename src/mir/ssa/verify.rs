@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use crate::error::CompileError;
-use crate::mir::ssa::analysis::{SsaCfg, SsaDominatorTree};
+use crate::mir::ssa::analysis::{SsaCfg, SsaDominatorTree, natural_loops};
 use crate::mir::ssa::{
     MirSsaBlockId, MirSsaCallDestination, MirSsaFunction, MirSsaOperand, MirSsaPhi, MirSsaPhiKind,
     MirSsaPlace, MirSsaProgram, MirSsaRvalue, MirSsaStatement, MirSsaTerminator, MirSsaValueId,
@@ -98,13 +98,14 @@ fn verify_phis(
 
 fn verify_loop_closed_values(function: &MirSsaFunction, cfg: &SsaCfg) -> Result<(), CompileError> {
     let doms = SsaDominatorTree::new(function);
-    let loops = natural_loop_blocks(cfg, &doms);
+    let loops = natural_loops(cfg, &doms);
     if loops.is_empty() {
         return Ok(());
     }
     let def_blocks = value_def_blocks(function);
 
-    for loop_blocks in loops {
+    for natural_loop in loops {
+        let loop_blocks = &natural_loop;
         for (block_id, block) in function.blocks.iter() {
             if loop_blocks.contains(&block_id) {
                 continue;
@@ -150,41 +151,6 @@ fn verify_loop_closed_values(function: &MirSsaFunction, cfg: &SsaCfg) -> Result<
         }
     }
     Ok(())
-}
-
-fn natural_loop_blocks(cfg: &SsaCfg, doms: &SsaDominatorTree) -> Vec<HashSet<MirSsaBlockId>> {
-    let mut loops = Vec::<(MirSsaBlockId, HashSet<MirSsaBlockId>)>::new();
-    for (from_index, successors) in cfg.successors().iter().enumerate() {
-        let from = MirSsaBlockId::from_raw(from_index as u32);
-        for header in successors {
-            if !doms.dominates(*header, from) {
-                continue;
-            }
-            let mut blocks = HashSet::from([*header, from]);
-            let mut pending = vec![from];
-            while let Some(block) = pending.pop() {
-                for predecessor in &cfg.predecessors()[block.raw() as usize] {
-                    // The predecessor closure reaches the preheader unless
-                    // membership is restricted by the header's dominance.
-                    if doms.dominates(*header, *predecessor)
-                        && blocks.insert(*predecessor)
-                        && *predecessor != *header
-                    {
-                        pending.push(*predecessor);
-                    }
-                }
-            }
-            if let Some((_, existing)) = loops
-                .iter_mut()
-                .find(|(loop_header, _)| loop_header == header)
-            {
-                existing.extend(blocks);
-            } else {
-                loops.push((*header, blocks));
-            }
-        }
-    }
-    loops.into_iter().map(|(_, blocks)| blocks).collect()
 }
 
 fn is_dedicated_exit(

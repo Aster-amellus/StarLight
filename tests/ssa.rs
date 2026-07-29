@@ -221,6 +221,31 @@ fn optimized_ssa_preserves_loop_closed_exit_values() {
 }
 
 #[test]
+fn ssa_global_cse_does_not_export_loop_expression_without_exit_phi() {
+    let mut program = match build_ssa(
+        r#"
+        int main() {
+            int i = 0;
+            int n = getint();
+            int x = getint();
+            while (x + 1 > 0 && i < n) {
+                i = i + 1;
+            }
+            return x + 1;
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+
+    optimize_ssa(&mut program);
+    if let Err(error) = verify_mir_ssa_lcssa(&program) {
+        panic!("{error}");
+    }
+}
+
+#[test]
 fn keeps_arrays_as_places_and_promotes_scalar_index() {
     let dump = ssa_dump(
         r#"

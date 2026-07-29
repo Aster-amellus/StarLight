@@ -4,7 +4,7 @@ use crate::collection::Arena;
 use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::core::expr::{fold_binary_const, fold_unary_const};
-use crate::mir::ssa::analysis::{SsaCfg, SsaDominatorTree};
+use crate::mir::ssa::analysis::{SsaCfg, SsaDominatorTree, SsaNaturalLoop, natural_loops};
 use crate::mir::ssa::pass_manager::{
     MirSsaPass, MirSsaPassContext, MirSsaPassDebugOptions, SsaPassInfo, SsaPassResult,
     SsaPassStats, run_one_ssa_pass, run_ssa_pipeline,
@@ -567,11 +567,13 @@ fn merge_sccp_value(current: SccpValue, incoming: SccpValue) -> SccpValue {
 }
 
 fn global_cse(function: &mut MirSsaFunction) -> bool {
+    let cfg = SsaCfg::new(function);
     let doms = SsaDominatorTree::new(function);
     let dom_children = doms.children();
+    let loops = natural_loops(&cfg, &doms);
     let memory_readonly = function_memory_readonly(function);
     let mut replacements = BTreeMap::<u32, MirSsaOperand>::new();
-    let mut exprs = BTreeMap::<SsaExprKey, MirSsaValueId>::new();
+    let mut exprs = BTreeMap::<SsaExprKey, (MirSsaValueId, MirSsaBlockId)>::new();
     let mut memory = SsaMemoryState::default();
     let mut changed = false;
 
@@ -579,6 +581,7 @@ fn global_cse(function: &mut MirSsaFunction) -> bool {
         function,
         function.entry,
         &dom_children,
+        &loops,
         memory_readonly,
         &mut exprs,
         &mut memory,
@@ -751,8 +754,9 @@ fn global_cse_block(
     function: &mut MirSsaFunction,
     block_id: MirSsaBlockId,
     dom_children: &[Vec<MirSsaBlockId>],
+    loops: &[SsaNaturalLoop],
     memory_readonly: bool,
-    exprs: &mut BTreeMap<SsaExprKey, MirSsaValueId>,
+    exprs: &mut BTreeMap<SsaExprKey, (MirSsaValueId, MirSsaBlockId)>,
     memory: &mut SsaMemoryState,
     replacements: &mut BTreeMap<u32, MirSsaOperand>,
     changed: &mut bool,
@@ -772,13 +776,15 @@ fn global_cse_block(
                     rewritten.push(MirSsaStatement::Assign { dst, rvalue });
                     continue;
                 };
-                if let Some(existing) = exprs.get(&key).copied() {
-                    let replacement = MirSsaOperand::Value(existing);
-                    replacements.insert(dst.raw(), replacement);
-                    *changed = true;
-                    continue;
+                if let Some((existing, definition)) = exprs.get(&key).copied() {
+                    if cse_reuse_preserves_lcssa(loops, definition, block_id) {
+                        let replacement = MirSsaOperand::Value(existing);
+                        replacements.insert(dst.raw(), replacement);
+                        *changed = true;
+                        continue;
+                    }
                 }
-                exprs.insert(key, dst);
+                exprs.insert(key, (dst, block_id));
                 rewritten.push(MirSsaStatement::Assign { dst, rvalue });
             }
             MirSsaStatement::AssignPlace { place, rvalue } => {
@@ -821,6 +827,7 @@ fn global_cse_block(
             function,
             child,
             dom_children,
+            loops,
             memory_readonly,
             &mut child_exprs,
             &mut child_memory,
@@ -828,6 +835,16 @@ fn global_cse_block(
             changed,
         );
     }
+}
+
+fn cse_reuse_preserves_lcssa(
+    loops: &[SsaNaturalLoop],
+    definition: MirSsaBlockId,
+    use_block: MirSsaBlockId,
+) -> bool {
+    loops.iter().all(|natural_loop| {
+        !natural_loop.contains(&definition) || natural_loop.contains(&use_block)
+    })
 }
 
 fn function_memory_readonly(function: &MirSsaFunction) -> bool {
