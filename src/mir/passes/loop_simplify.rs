@@ -1,6 +1,7 @@
 use crate::error::CompileError;
 use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, NaturalLoop};
 use crate::mir::core::cfg::{EdgeRef, replace_edge_slot, terminator_edges};
+use crate::mir::core::loop_shape::CanonicalLoop;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::framework::{ChangeSet, PassInfo};
@@ -20,6 +21,7 @@ struct LoopSimplifyChanges {
     preheaders: usize,
     latches: usize,
     dedicated_exits: usize,
+    canonical_loops_verified: usize,
 }
 
 impl LoopSimplifyChanges {
@@ -50,6 +52,7 @@ impl MirPass for LoopSimplify {
         let mut preheaders = 0usize;
         let mut latches = 0usize;
         let mut dedicated_exits = 0usize;
+        let mut canonical_loops_verified = 0usize;
         for function in &mut program.functions {
             let changes = simplify_function(function)?;
             if changes.changed() {
@@ -58,6 +61,7 @@ impl MirPass for LoopSimplify {
             preheaders += changes.preheaders;
             latches += changes.latches;
             dedicated_exits += changes.dedicated_exits;
+            canonical_loops_verified += changes.canonical_loops_verified;
         }
         ctx.stats
             .inc(self.info().name, "changed_functions", changed_functions);
@@ -68,6 +72,11 @@ impl MirPass for LoopSimplify {
             self.info().name,
             "dedicated_exits_inserted",
             dedicated_exits,
+        );
+        ctx.stats.inc(
+            self.info().name,
+            "canonical_loops_verified",
+            canonical_loops_verified,
         );
         Ok(ChangeSet::cfg().preserved_if(changed_functions != 0))
     }
@@ -83,7 +92,7 @@ fn simplify_function(function: &mut MirFunction) -> Result<LoopSimplifyChanges, 
         regions.sort_by_key(|region| (region.blocks.len(), region.header.raw()));
         let mut change = None;
 
-        for region in regions {
+        for region in &regions {
             if ensure_unique_preheader(function, region)? {
                 change = Some(LoopSimplifyChange::Preheader);
                 break;
@@ -99,6 +108,18 @@ fn simplify_function(function: &mut MirFunction) -> Result<LoopSimplifyChanges, 
         }
 
         let Some(change) = change else {
+            for region in regions {
+                if !doms.dominates(function.entry, region.header) {
+                    continue;
+                }
+                if CanonicalLoop::analyze(function, &cfg, region).is_none() {
+                    return Err(CompileError::new(format!(
+                        "internal error: loop-simplify did not canonicalize loop header bb{}",
+                        region.header.raw()
+                    )));
+                }
+                changes.canonical_loops_verified += 1;
+            }
             return Ok(changes);
         };
         changes.record(change);

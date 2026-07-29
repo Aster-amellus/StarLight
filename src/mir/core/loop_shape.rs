@@ -4,7 +4,7 @@ use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::scev::{ScevAnalysis, ScevValue};
 use crate::mir::analysis::{Cfg, NaturalLoop};
-use crate::mir::core::loop_facts::loop_assigned_local_counts;
+use crate::mir::core::loop_facts::{LoopRegion, loop_assigned_local_counts};
 use crate::mir::{
     BasicBlockId, LocalId, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Statement, Terminator,
 };
@@ -15,12 +15,69 @@ pub struct BasicInduction {
     pub step: i32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CanonicalLoopShape {
-    pub preheader: BasicBlockId,
-    pub header: BasicBlockId,
-    pub latch: BasicBlockId,
-    pub backedge: BasicBlockId,
+/// Loop control and boundary facts guaranteed by `loop-simplify`.
+///
+/// Construction succeeds only for a single-entry loop with a unique goto
+/// preheader, a unique goto latch, and dedicated explicit exits. `Return` and
+/// `Unreachable` remain represented by [`LoopRegion`] because they have no CFG
+/// edge to split.
+#[derive(Debug, Clone)]
+pub struct CanonicalLoop {
+    region: LoopRegion,
+    preheader: BasicBlockId,
+    header: BasicBlockId,
+    latch: BasicBlockId,
+    dedicated_exits: Vec<BasicBlockId>,
+}
+
+impl CanonicalLoop {
+    pub fn analyze(function: &MirFunction, cfg: &Cfg, natural_loop: &NaturalLoop) -> Option<Self> {
+        let preheader = unique_goto_preheader(function, cfg, natural_loop)?;
+        let latch = natural_loop.unique_latch()?;
+        let latch_block = function.blocks.get(latch)?;
+        if !matches!(
+            latch_block.terminator,
+            Terminator::Goto(target) if target == natural_loop.header
+        ) {
+            return None;
+        }
+
+        let region = LoopRegion::from_natural_loop(function, cfg, natural_loop)?;
+        if !region.has_single_external_entry(natural_loop.header, Some(preheader))
+            || !region.explicit_exits_are_dedicated(cfg)
+        {
+            return None;
+        }
+        let dedicated_exits = region.exit_successors();
+
+        Some(Self {
+            region,
+            preheader,
+            header: natural_loop.header,
+            latch,
+            dedicated_exits,
+        })
+    }
+
+    pub fn region(&self) -> &LoopRegion {
+        &self.region
+    }
+
+    pub fn preheader(&self) -> BasicBlockId {
+        self.preheader
+    }
+
+    pub fn header(&self) -> BasicBlockId {
+        self.header
+    }
+
+    pub fn latch(&self) -> BasicBlockId {
+        self.latch
+    }
+
+    pub fn dedicated_exits(&self) -> &[BasicBlockId] {
+        &self.dedicated_exits
+    }
 }
 
 /// Normalized scalar control for one natural loop.
@@ -227,22 +284,6 @@ pub fn unique_external_predecessor(cfg: &Cfg, natural_loop: &NaturalLoop) -> Opt
 
 pub fn loop_block_set(natural_loop: &NaturalLoop) -> HashSet<BasicBlockId> {
     natural_loop.blocks.iter().copied().collect()
-}
-
-pub fn canonical_loop_shape(
-    function: &MirFunction,
-    cfg: &Cfg,
-    natural_loop: &NaturalLoop,
-) -> Option<CanonicalLoopShape> {
-    let latch = natural_loop.unique_latch()?;
-    let preheader = unique_goto_preheader(function, cfg, natural_loop)?;
-    let backedge = loop_backedge(function, natural_loop)?;
-    Some(CanonicalLoopShape {
-        preheader,
-        header: natural_loop.header,
-        latch,
-        backedge,
-    })
 }
 
 pub fn loop_backedge(function: &MirFunction, natural_loop: &NaturalLoop) -> Option<BasicBlockId> {

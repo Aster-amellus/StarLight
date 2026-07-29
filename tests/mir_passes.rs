@@ -11,6 +11,7 @@ use starlight_compiler::mir::analysis::memory_ssa::{
     MemoryAccessKind, MemoryLocation, MemorySsaLite,
 };
 use starlight_compiler::mir::analysis::{Cfg, DominatorTree, LoopInfo};
+use starlight_compiler::mir::core::loop_shape::CanonicalLoop;
 use starlight_compiler::mir::pass_manager::{MirPassContext, MirPassDebugOptions, PassOutcome};
 use starlight_compiler::mir::passes::bool_branch::BoolBranchSimplify;
 use starlight_compiler::mir::passes::bool_canonical::BoolCfgCanonicalize;
@@ -867,6 +868,21 @@ fn loop_simplify_creates_dedicated_exit_and_is_idempotent() {
     }
     assert_eq!(program.functions[0].blocks.len(), block_count);
     assert_eq!(ctx.stats.counter("loop-simplify", "changed_functions"), 0);
+    assert_eq!(
+        ctx.stats
+            .counter("loop-simplify", "canonical_loops_verified"),
+        1
+    );
+    let function = &program.functions[0];
+    let cfg = Cfg::new(function);
+    let doms = DominatorTree::new(function, &cfg);
+    let loops = LoopInfo::new(function, &cfg, &doms);
+    assert!(
+        loops
+            .loops
+            .iter()
+            .all(|natural_loop| CanonicalLoop::analyze(function, &cfg, natural_loop).is_some())
+    );
     if let Err(err) = verify_mir_program(&program) {
         panic!("{err}");
     }

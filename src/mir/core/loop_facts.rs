@@ -97,16 +97,18 @@ impl LoopRegion {
 
     pub fn dedicated_exits(&self, cfg: &Cfg) -> Option<Vec<BasicBlockId>> {
         let exits = self.exit_successors();
-        if exits.is_empty()
-            || exits.iter().any(|exit| {
-                cfg.predecessors(*exit)
-                    .iter()
-                    .any(|predecessor| !self.blocks.contains(predecessor))
-            })
-        {
+        if exits.is_empty() || !self.explicit_exits_are_dedicated(cfg) {
             return None;
         }
         Some(exits)
+    }
+
+    pub fn explicit_exits_are_dedicated(&self, cfg: &Cfg) -> bool {
+        self.exit_successors().iter().all(|exit| {
+            cfg.predecessors(*exit)
+                .iter()
+                .all(|predecessor| self.blocks.contains(predecessor))
+        })
     }
 
     pub fn has_single_external_entry(

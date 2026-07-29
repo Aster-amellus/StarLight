@@ -9,7 +9,7 @@ use starlight_compiler::mir::analysis::range::{IntRangeFact, RangeFacts, RangeSt
 use starlight_compiler::mir::analysis::scev::{ScevAnalysis, ScevValue};
 use starlight_compiler::mir::analysis::{Cfg, DominatorTree, LoopInfo, LoopNestAnalysis};
 use starlight_compiler::mir::core::loop_facts::LoopRegion;
-use starlight_compiler::mir::core::loop_shape::{CountedLoop, analyze_counted_loop};
+use starlight_compiler::mir::core::loop_shape::{CanonicalLoop, CountedLoop, analyze_counted_loop};
 use starlight_compiler::mir::ssa::SsaLitePlan;
 use starlight_compiler::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction,
@@ -64,12 +64,55 @@ fn loop_region_exposes_canonical_entry_and_exit_boundary() {
     let region = LoopRegion::from_natural_loop(&function, &cfg, natural_loop)
         .unwrap_or_else(|| panic!("expected valid loop region"));
     let preheader = BasicBlockId::from_raw(0);
+    let latch = BasicBlockId::from_raw(2);
     let exit = BasicBlockId::from_raw(3);
 
     assert!(region.has_single_external_entry(natural_loop.header, Some(preheader)));
     assert_eq!(region.dedicated_exits(&cfg), Some(vec![exit]));
     assert!(region.has_only_header_exit(natural_loop.header, Some(exit)));
     assert!(!region.reaches_from_avoiding(&cfg, exit, Some(preheader)));
+
+    let canonical = CanonicalLoop::analyze(&function, &cfg, natural_loop)
+        .unwrap_or_else(|| panic!("expected canonical loop"));
+    assert_eq!(canonical.preheader(), preheader);
+    assert_eq!(canonical.header(), natural_loop.header);
+    assert_eq!(canonical.latch(), latch);
+    assert_eq!(canonical.dedicated_exits(), &[exit]);
+    assert_eq!(canonical.region().blocks(), region.blocks());
+}
+
+#[test]
+fn canonical_loop_accepts_no_explicit_exit() {
+    let locals = Arena::new();
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            ret: HirType::Void,
+            params: Vec::new(),
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+    let cfg = Cfg::new(&function);
+    let doms = DominatorTree::new(&function, &cfg);
+    let loops = LoopInfo::new(&function, &cfg, &doms);
+    let [natural_loop] = loops.loops.as_slice() else {
+        panic!("expected one loop, got {:?}", loops.loops);
+    };
+
+    let canonical = CanonicalLoop::analyze(&function, &cfg, natural_loop)
+        .unwrap_or_else(|| panic!("expected canonical loop"));
+    assert!(canonical.dedicated_exits().is_empty());
 }
 
 #[test]
