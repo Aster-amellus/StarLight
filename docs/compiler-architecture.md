@@ -1325,13 +1325,6 @@ RISC-V backend: target-specific peephole and ABI lowering
   超过 20 都拒绝。`sl1/sl2` 的稳态循环因此从 21 条/7 load 降为 20 条/6 load，
   frame/callee-save 不变且无 spill；与无用全局初始化写删除组合后，相对原基线的
   QEMU 耗时分别下降约 20.84%/20.57%；
-- `loop-reduce` 内的 scalar recurrence 路径（兼容 debug alias `indvars`）：
-  消费 `ScevAnalysis` 的 `{start,+,step}`，只在
-  单定义 temp 的所有 use 都位于同一 block 且在定义之后时，把
-  `tmp = induction * c` 改成 preheader 初始化的 `mul.rec` 加 latch
-  `mul.rec += step * c`。该等价性在 32-bit two's-complement 模环上成立；
-  路径跳过含 call、绕过 preheader reentry、零/一 scale 和 induction 已先
-  更新的候选，避免为不确定 loop 状态增加 live range；
 - `MaterializeRepeatedLoads`：把 alias 可证明稳定的重复 scalar load
   materialize 到 temp，降低 LSU 压力；除同一 basic block 外，它还允许沿
   唯一前驱/唯一后继的 `goto` straight-line chain 传播 cached load。它不跨
