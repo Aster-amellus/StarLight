@@ -1014,12 +1014,12 @@ RISC-V backend: target-specific peephole and ABI lowering
   provenance 推断，任何 `Store` 或 dereference-rooted write 都保守拒绝全部候选；
 - `LoopRepeatOverwriteElim`：在内联和 scalar cleanup 之后、SROA 与地址降低之前，
   识别常量次数的 repeat loop。如果每轮入口都是零起点、unit-step、row-major 的
-  完整二维矩形覆盖，后续 target 访问受 reset 完成点支配且限制在同一矩形，其他
+  完整 1–6 维矩形覆盖，后续 target 访问受 reset 完成点支配且限制在同一区域，其他
   对象只读并与 target 精确 noalias，标量状态每轮 must-def 且无 live-out，外层 IV
   也只参与 compare/update，则把 seed 改为最后一次迭代。动态维度在 preheader 与
   对象 extent 比较；任一维越界时 guard 保留原 seed 和完整慢路径。pass 不克隆
   CFG，每函数只改写一个候选，最多接受两个独立 runtime bound，并拒绝 call、额外
-  对象写入、reset 前 target 读取、target 的非精确二维覆盖和可观察外层 IV；
+  对象写入、reset 前 target 读取、target 的非精确覆盖和可观察外层 IV；
   `STARLIGHT_DISABLE_LOOP_REPEAT_OVERWRITE` 用于 on/off 二分，
   `exact_repeat_candidates`、`rect_resets_found`、`runtime_bounds_guarded`、
   `rejected_*` 与 `loops_rewritten` 记录命中和拒绝原因；
@@ -1197,9 +1197,10 @@ RISC-V backend: target-specific peephole and ABI lowering
   原 step-1 循环处理至多三个 tail lane，因此边界行为保持不变。现有整数
   peak-live 加 10 必须不超过 20；一次命中后停止使用旧分析；
   `STARLIGHT_DISABLE_LOOP_BRANCH_REDUCTION_JAM` 可独立做 on/off 汇编比较；
-- `AffineMemoryAccess` 把任意层数的 MIR `Place::Index` 统一折叠为
-  `base + Σ(coeff * local)` 的元素偏移；循环变换据此比较访问关系，而不再各自
-  匹配固定二维数组语法。`LoopUnrollAndJam` 对每个被重排的 store/load lane 对
+- `AffineMemoryAccess` 把任意层数的 MIR `Place::Index` 统一表示为
+  `base + Σ(coeff * local)` 的元素偏移及有序的 affine index/stride 维度；
+  循环变换据此比较访问关系和对象 shape，而不再各自匹配固定二维数组语法。
+  `LoopUnrollAndJam` 对每个被重排的 store/load lane 对
   构造整数地址等式，并用系数 GCD 不整除常数项证明该等式无整数解；不能证明时
   保守拒绝。该检查只提供充分的 no-alias 证明，不把 affine 表示本身当作重排许可；
 - `LoopBranchlessReduction` / `loop-branchless-reduction`：把 innermost、唯一 latch

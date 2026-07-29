@@ -76,6 +76,24 @@ fn is_idempotent_after_collapsing_the_repeat_loop() {
 }
 
 #[test]
+fn collapses_complete_static_3d_reset_before_update() {
+    let mut program = prepare_program(COMPLETE_STATIC_3D_SOURCE);
+
+    let context = run_repeat_overwrite(&mut program);
+
+    assert_eq!(context.stats.counter(PASS_NAME, "rect_resets_found"), 1);
+    assert_eq!(context.stats.counter(PASS_NAME, "loops_rewritten"), 1);
+    assert_repeat_control_shape(function_named(&program, "repeat_update"));
+    verify(&program, "complete static 3D rewrite");
+}
+
+#[test]
+fn rejects_partial_3d_reset_without_mutating_mir() {
+    let context = assert_rejected(PARTIAL_STATIC_3D_SOURCE, "partial 3D reset", None);
+    assert_effect_rejection_after_rect_reset(&context);
+}
+
+#[test]
 fn rejects_partial_2d_reset_without_mutating_mir() {
     // The update reads the last column even though the preceding reset stops
     // one column early. That cell therefore carries state between repeats.
@@ -205,6 +223,96 @@ int repeat_update(int rows, int cols) {
 
 int main() {
     return repeat_update(7, 9);
+}
+"#;
+
+const COMPLETE_STATIC_3D_SOURCE: &str = r#"
+int seed[3][4][5];
+int state[3][4][5];
+
+int repeat_update() {
+    int repeat = 0;
+    while (repeat < 4) {
+        int plane = 0;
+        while (plane < 3) {
+            int row = 0;
+            while (row < 4) {
+                int col = 0;
+                while (col < 5) {
+                    state[plane][row][col] = seed[plane][row][col];
+                    col = col + 1;
+                }
+                row = row + 1;
+            }
+            plane = plane + 1;
+        }
+
+        plane = 0;
+        while (plane < 3) {
+            int row = 0;
+            while (row < 4) {
+                int col = 0;
+                while (col < 5) {
+                    state[plane][row][col] =
+                        state[plane][row][col] + seed[plane][row][col];
+                    col = col + 1;
+                }
+                row = row + 1;
+            }
+            plane = plane + 1;
+        }
+        repeat = repeat + 1;
+    }
+    return state[2][3][4];
+}
+
+int main() {
+    return repeat_update();
+}
+"#;
+
+const PARTIAL_STATIC_3D_SOURCE: &str = r#"
+int seed[3][4][5];
+int state[3][4][5];
+
+int repeat_update() {
+    int repeat = 0;
+    while (repeat < 4) {
+        int plane = 0;
+        while (plane < 3) {
+            int row = 0;
+            while (row < 4) {
+                int col = 0;
+                while (col < 4) {
+                    state[plane][row][col] = seed[plane][row][col];
+                    col = col + 1;
+                }
+                row = row + 1;
+            }
+            plane = plane + 1;
+        }
+
+        plane = 0;
+        while (plane < 3) {
+            int row = 0;
+            while (row < 4) {
+                int col = 0;
+                while (col < 5) {
+                    state[plane][row][col] =
+                        state[plane][row][col] + seed[plane][row][col];
+                    col = col + 1;
+                }
+                row = row + 1;
+            }
+            plane = plane + 1;
+        }
+        repeat = repeat + 1;
+    }
+    return state[2][3][4];
+}
+
+int main() {
+    return repeat_update();
 }
 "#;
 

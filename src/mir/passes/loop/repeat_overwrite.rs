@@ -31,13 +31,13 @@ type GlobalObjects = BTreeMap<u32, MirObjectType>;
 /// Collapses a repeated region whose first action completely rebuilds every
 /// memory location consumed by the rest of the iteration.
 ///
-/// The initial implementation deliberately recognizes only an exact two-level
-/// rectangular reset.  This is not a source-pattern shortcut: the legality
-/// proof is expressed entirely in terms of canonical MIR loops, exact object
-/// provenance, row-major index domains, dominance, and scalar freshness.
+/// The legality proof is expressed entirely in terms of canonical MIR loops,
+/// exact object provenance, row-major index domains, dominance, and scalar
+/// freshness.
 pub struct LoopRepeatOverwriteElim;
 
 const MAX_RUNTIME_BOUNDS: usize = 2;
+const MAX_RESET_RANK: usize = 6;
 const MIN_REPEAT_TRIPS: i32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,12 +123,12 @@ struct RepeatLoop {
 
 #[derive(Debug, Clone)]
 struct RectRegion {
-    // The reset nest writes this exact object over [0, bound0) x
-    // [0, bound1). `complete` is the first block after that nest; every later
-    // target access must be dominated by it and stay inside these domains.
+    // The reset nest writes this exact object over the Cartesian product of
+    // these bounds. Later target accesses must be dominated by `complete` and
+    // stay inside the same domains.
     base: MemoryBase,
     element: ScalarType,
-    bounds: [StableBound; 2],
+    bounds: Vec<StableBound>,
     reset_block: BasicBlockId,
     reset_statement: usize,
     complete: BasicBlockId,
@@ -694,55 +694,67 @@ fn find_rect_reset(
     counted: &RepeatLoop,
     domains: &[LoopDomain],
 ) -> Option<RectRegion> {
-    // A perfect two-level reset is a constructive coverage proof: the only
-    // memory write in the nest is target[row][col], both IVs start at zero,
-    // and the exact row-major strides cover every point of RectRegion once.
-    // Later effect validation separately proves that all target observations
-    // occur after `outer.exit` and use a subset of the same rectangle.
-    for outer_id in analyses.loop_nest().children(counted.loop_id) {
-        let [inner_id] = analyses.loop_nest().children(*outer_id) else {
-            continue;
-        };
-        if !analyses.loop_nest().children(*inner_id).is_empty() {
+    // A perfect reset nest is a constructive coverage proof: its sole memory
+    // write visits the complete row-major Cartesian product exactly once.
+    for root_id in analyses.loop_nest().children(counted.loop_id) {
+        let mut nest_ids = vec![*root_id];
+        loop {
+            match analyses.loop_nest().children(*nest_ids.last()?) {
+                [] => break,
+                [child] => nest_ids.push(*child),
+                _ => {
+                    nest_ids.clear();
+                    break;
+                }
+            }
+        }
+        if nest_ids.is_empty() || nest_ids.len() > MAX_RESET_RANK {
             continue;
         }
-        let Some(outer) = domains.iter().find(|domain| domain.loop_id == *outer_id) else {
-            continue;
-        };
-        let Some(inner) = domains.iter().find(|domain| domain.loop_id == *inner_id) else {
-            continue;
-        };
-        if outer.lower != LowerBound::Zero
-            || inner.lower != LowerBound::Zero
-            || outer.body != inner.preheader
-            || inner.body != inner.latch
-            || inner.exit != outer.latch
-            || outer.preheader != counted.body
-        {
-            continue;
-        }
-        if !matches!(
-            function.blocks.get(outer.latch)?.terminator,
-            Terminator::Goto(target) if target == outer.header
-        ) || !matches!(
-            function.blocks.get(inner.latch)?.terminator,
-            Terminator::Goto(target) if target == inner.header
-        ) {
-            continue;
-        }
-        let expected_outer = inner
-            .blocks
+        let Some(nest) = nest_ids
             .iter()
-            .copied()
-            .chain([outer.header, outer.latch, inner.preheader])
-            .collect::<HashSet<_>>();
-        if outer.blocks != expected_outer {
+            .map(|loop_id| domains.iter().find(|domain| domain.loop_id == *loop_id))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let Some(root) = nest.first().copied() else {
+            continue;
+        };
+        let Some(inner) = nest.last().copied() else {
+            continue;
+        };
+        if root.preheader != counted.body
+            || inner.body != inner.latch
+            || inner.blocks != HashSet::from([inner.header, inner.latch])
+            || nest.iter().any(|domain| {
+                domain.lower != LowerBound::Zero
+                    || !matches!(
+                        function.blocks.get(domain.latch).map(|block| &block.terminator),
+                        Some(Terminator::Goto(target)) if *target == domain.header
+                    )
+            })
+            || nest.windows(2).any(|pair| {
+                let [parent, child] = pair else {
+                    return true;
+                };
+                parent.body != child.preheader
+                    || child.exit != parent.latch
+                    || parent.blocks
+                        != child
+                            .blocks
+                            .iter()
+                            .copied()
+                            .chain([parent.header, parent.latch, child.preheader])
+                            .collect()
+            })
+        {
             continue;
         }
 
         let mut memory_writes = Vec::new();
         let mut unsupported = false;
-        for block_id in &outer.blocks {
+        for block_id in &root.blocks {
             let Some(block) = function.blocks.get(*block_id) else {
                 unsupported = true;
                 break;
@@ -770,11 +782,14 @@ fn find_rect_reset(
         let access = AffineMemoryAccess::from_place(place)?;
         let base = analyses.alias().place_base(access.root());
         let object = object_for_base(function, global_objects, base)?;
-        if object.dims.len() != 2
-            || access.indices().len() != 2
+        if object.dims.len() != nest.len()
+            || access.indices().len() != nest.len()
             || access.element() != object.element
-            || access.indices()[0].expr().unit_local() != Some(outer.induction)
-            || access.indices()[1].expr().unit_local() != Some(inner.induction)
+            || access
+                .indices()
+                .iter()
+                .zip(&nest)
+                .any(|(index, domain)| index.expr().unit_local() != Some(domain.induction))
             || !access.has_row_major_shape(&object.dims)
         {
             continue;
@@ -782,10 +797,10 @@ fn find_rect_reset(
         return Some(RectRegion {
             base,
             element: access.element(),
-            bounds: [outer.upper, inner.upper],
+            bounds: nest.iter().map(|domain| domain.upper).collect(),
             reset_block: *reset_block,
             reset_statement: *reset_statement,
-            complete: outer.exit,
+            complete: root.exit,
         });
     }
     None
