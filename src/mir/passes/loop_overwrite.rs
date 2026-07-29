@@ -5,7 +5,8 @@ use crate::hir::ConstValue;
 use crate::hir::symbol::{SymbolId, SymbolTable};
 use crate::mir::analysis::{FunctionEffectAnalysis, NaturalLoop};
 use crate::mir::core::expr::{assign_i32_const, const_i32, operand_const_i32, operand_local};
-use crate::mir::core::loop_facts::{LoopExitFacts, LoopRegion, loop_defined_locals};
+use crate::mir::core::loop_facts::{LoopExitFacts, loop_defined_locals};
+use crate::mir::core::loop_shape::LoopSimplifyForm;
 use crate::mir::core::visit::{
     LocalAccessCounts, LocalDefinitionSite, visit_statement_operands_mut,
     visit_terminator_operands_mut,
@@ -104,6 +105,7 @@ fn find_candidate(
     natural_loop: &NaturalLoop,
     local_counts: &LocalAccessCounts,
 ) -> Option<Candidate> {
+    let form = LoopSimplifyForm::analyze(function, analyses.cfg(), natural_loop)?;
     let counted = analyses.counted_loop(function, natural_loop)?;
     let proof = match (
         counted.predicate,
@@ -166,8 +168,7 @@ fn find_candidate(
     ) {
         return None;
     }
-    let region = LoopRegion::from_natural_loop(function, analyses.cfg(), natural_loop)?;
-    let loop_defs = loop_defined_locals(function, region.blocks()).ok()?;
+    let loop_defs = loop_defined_locals(function, form.region().blocks()).ok()?;
     let exit_facts = LoopExitFacts::new(function, analyses.cfg());
     if loop_defs
         .iter()

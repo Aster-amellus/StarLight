@@ -299,3 +299,18 @@ transform region; 39 transform tests pass. All 60 performance inputs passed
 every MIR/SSA/LIR verifier and produced assemblies byte-identical to the
 preceding stage. Production Rust remains 60,887 physical lines: the shared
 analysis exactly offsets the deleted private matchers.
+
+The loop-boundary tranche made both overwrite transforms consume the same
+canonical loop boundary used by SSA construction. `repeat_overwrite` now
+requires `LoopSimplifyForm` and asks `LoopValueContract` whether each
+loop-defined scalar is address-exposed or live on the dedicated exit; its
+separate region-level `all_unobservable_out` API was deleted. The early
+readonly-call overwrite consumer exposed a real scheduling dependency: placing
+the same form requirement before its producer removed all three `crc`
+rewrites. The pipeline now runs `LoopSimplify` immediately before that
+consumer, restoring the rewrites without reinstating a private boundary scan.
+All 60 verifier-enabled performance compilations match `6b90031`. Across the
+same suite, timed pass entries increased from 6,630 to 6,690, measured pass
+time from 926,797 us to 930,421 us (+0.39%), and analysis builds from 3,819 to
+3,828 (+0.24%), all inside the 5% infrastructure gate. Production Rust is
+60,873 physical lines.

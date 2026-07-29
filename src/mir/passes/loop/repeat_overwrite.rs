@@ -10,8 +10,8 @@ use crate::mir::core::expr::{
     assign_copy, assign_i32_binary, assign_i32_const, const_i32, copy_local,
     local_address_is_taken, operand_const_i32,
 };
-use crate::mir::core::loop_facts::{LoopExitFacts, LoopRegion, loop_defined_locals};
-use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm};
+use crate::mir::core::loop_facts::{LoopExitFacts, loop_defined_locals};
+use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm, LoopSimplifyForm};
 use crate::mir::core::visit::{
     LocalAccessCounts, LocalDefinitionSite, statement_def_place, statement_reads_local,
     terminator_reads_local,
@@ -242,6 +242,8 @@ fn plan_rewrite(
     local_counts: &LocalAccessCounts,
     exit_facts: &mut Option<LoopExitFacts>,
 ) -> Result<Rewrite, Reject> {
+    let form =
+        LoopSimplifyForm::analyze(function, analyses.cfg(), natural_loop).ok_or(Reject::Control)?;
     let counted = counted_loop(function, analyses, loop_id, natural_loop, local_counts)
         .ok_or(Reject::Trip)?;
     let trips = counted.end.checked_sub(counted.start).ok_or(Reject::Trip)?;
@@ -250,10 +252,10 @@ fn plan_rewrite(
     }
     counters.inc("exact_repeat_candidates");
 
-    let outer_region =
-        LoopRegion::analyze(function, analyses.cfg(), counted.blocks.iter().copied())
-            .ok_or(Reject::Control)?;
-    if !outer_region.has_only_header_exit(counted.header, Some(counted.exit)) {
+    if !form
+        .region()
+        .has_only_header_exit(counted.header, Some(counted.exit))
+    {
         return Err(Reject::Control);
     }
     if outer_induction_is_observed(function, &counted)
@@ -268,16 +270,15 @@ fn plan_rewrite(
     counters.inc("rect_resets_found");
     let assigned = loop_defined_locals(function, &counted.blocks).map_err(|_| Reject::Scalar)?;
     let exit_facts = LoopExitFacts::get_or_compute(exit_facts, function, analyses.cfg());
+    let values = exit_facts
+        .contract(function, form.region(), form.header())
+        .map_err(|_| Reject::Scalar)?;
     if assigned
         .iter()
         .any(|local| *local != counted.induction && exit_facts.is_live_at(counted.body, *local))
-        || !exit_facts.all_unobservable_out(
-            &outer_region,
-            assigned
-                .iter()
-                .copied()
-                .filter(|local| *local != counted.induction),
-        )
+        || assigned.iter().any(|local| {
+            *local != counted.induction && values.is_observable_at(*local, counted.exit)
+        })
     {
         return Err(Reject::Scalar);
     }

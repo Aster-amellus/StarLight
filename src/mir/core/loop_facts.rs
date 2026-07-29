@@ -137,25 +137,8 @@ impl LoopExitFacts {
         self.liveness.is_live_in(block, local)
     }
 
-    pub(crate) fn is_live_out(&self, region: &LoopRegion, local: LocalId) -> bool {
-        region
-            .exit_edges
-            .iter()
-            .any(|edge| self.is_live_at(edge.to, local))
-    }
-
     pub(crate) fn is_address_taken(&self, local: LocalId) -> bool {
         self.address_taken.contains(&local)
-    }
-
-    pub(crate) fn all_unobservable_out(
-        &self,
-        region: &LoopRegion,
-        locals: impl IntoIterator<Item = LocalId>,
-    ) -> bool {
-        locals
-            .into_iter()
-            .all(|local| !self.is_address_taken(local) && !self.is_live_out(region, local))
     }
 
     pub(crate) fn contract(

@@ -108,6 +108,26 @@ fn o1_runs_pure_call_cse_before_first_small_function_inlining() {
 }
 
 #[test]
+fn o1_establishes_loop_form_before_early_overwrite_elimination() {
+    let pass_names = o1_pipeline()
+        .iter()
+        .map(|pass| pass.info().name)
+        .collect::<Vec<_>>();
+    let overwrite = pass_names
+        .iter()
+        .position(|name| *name == "loop-overwrite-elimination")
+        .expect("O1 pipeline must contain loop-overwrite-elimination");
+
+    assert_eq!(
+        overwrite
+            .checked_sub(1)
+            .and_then(|index| pass_names.get(index)),
+        Some(&"loop-simplify"),
+        "loop-overwrite must consume canonical loop form: {pass_names:?}"
+    );
+}
+
+#[test]
 fn o1_revisits_small_function_inlining_after_loop_simplification() {
     let pass_names = o1_pipeline()
         .iter()

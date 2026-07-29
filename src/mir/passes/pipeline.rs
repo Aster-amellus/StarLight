@@ -36,6 +36,7 @@ fn canonicalization_prelude() -> Vec<Box<dyn MirPass>> {
         Box::new(cfg::SimplifyCfg),
         Box::new(zero_init_loop::LargeZeroInitLoop),
         Box::new(const_fold::ConstFold),
+        Box::new(loop_simplify::LoopSimplify),
         Box::new(loop_overwrite::LoopOverwriteElim),
     ]
 }
