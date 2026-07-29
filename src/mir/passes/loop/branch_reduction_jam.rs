@@ -1,6 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::error::CompileError;
+use crate::hir::symbol::SymbolId;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::affine::{AffineExpr, AffineMemoryAccess};
@@ -26,17 +27,17 @@ use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, MirType, Operand,
-    Place, Rvalue, Statement, Terminator,
+    BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirObjectType, MirProgram,
+    MirType, Operand, Place, Rvalue, Statement, Terminator,
 };
 
 /// Groups four adjacent lanes of a strict branch-controlled integer reduction.
 pub struct LoopBranchReductionJam;
 
 // PERF: GreedyRA exposes 25 allocatable integer registers. Keep five registers
-// for address lowering and other backend temporaries. The compact first-true
-// graph reuses one predicate scratch tuple, while four adjacent address streams
-// keep three more lane indices and accumulators live.
+// for address lowering and other backend temporaries. The predicated schedule
+// reuses one predicate scratch tuple, while four adjacent address streams keep
+// three more lane indices and accumulators live.
 const MAX_BRANCH_JAM_INTEGER_PRESSURE: usize = 20;
 const MAX_NEW_BRANCH_JAM_QUAD_INTEGER_LIVE: usize = 10;
 
@@ -44,7 +45,7 @@ const MAX_NEW_BRANCH_JAM_QUAD_INTEGER_LIVE: usize = 10;
 // tail. Require a direct, sufficiently large common trip count so its fixed
 // decision-graph cost is amortized without guessing a runtime parameter range.
 const MIN_BRANCH_JAM_QUAD_TRIP_COUNT: i32 = 16;
-// PERF: The compact state graph clones each predicate into seven blocks.
+// PERF: The predicated schedule clones the predicate into four lane blocks.
 // Bound code growth independently of the predicate's algebraic spelling.
 const MAX_BRANCH_JAM_PREDICATE_STATEMENTS: usize = 4;
 
@@ -73,7 +74,21 @@ impl MirPass for LoopBranchReductionJam {
                 ..AnalysisUsage::none()
             },
         )
-        .run(program, ctx, optimize_function)
+        .run(program, ctx, {
+            let global_dimensions = program
+                .globals
+                .iter()
+                .filter_map(|global| {
+                    global
+                        .object
+                        .as_ref()
+                        .map(|object| (global.symbol, object.clone()))
+                })
+                .collect::<HashMap<_, _>>();
+            move |function, analyses, counters| {
+                optimize_function(function, analyses, counters, &global_dimensions)
+            }
+        })
     }
 }
 
@@ -158,6 +173,7 @@ fn optimize_function(
     function: &mut MirFunction,
     analyses: &AnalysisSnapshot,
     counters: &mut PassCounters,
+    global_dimensions: &HashMap<SymbolId, MirObjectType>,
 ) -> Result<ChangeSet, CompileError> {
     let loops = analyses.loops();
     let nest = analyses.loop_nest();
@@ -177,7 +193,14 @@ fn optimize_function(
         };
 
         counters.inc("nests_seen");
-        match match_candidate(function, analyses, &local_counts, outer_loop, inner_loop) {
+        match match_candidate(
+            function,
+            analyses,
+            &local_counts,
+            global_dimensions,
+            outer_loop,
+            inner_loop,
+        ) {
             Ok(candidate) => {
                 apply_candidate(function, candidate)?;
                 counters.inc("rewrites");
@@ -197,6 +220,7 @@ fn match_candidate(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
     local_counts: &LocalAccessCounts,
+    global_dimensions: &HashMap<SymbolId, MirObjectType>,
     outer_loop: &NaturalLoop,
     inner_loop: &NaturalLoop,
 ) -> Result<Candidate, Reject> {
@@ -259,6 +283,7 @@ fn match_candidate(
     let accesses = match_crossed_matrix_accesses(
         function,
         analyses.alias(),
+        global_dimensions,
         &defined,
         outer_guard.induction,
         inner_guard.induction,
@@ -622,6 +647,7 @@ struct CrossedMatrixPattern<'a> {
 fn match_crossed_matrix_accesses(
     function: &MirFunction,
     alias: &AliasFacts,
+    global_dimensions: &HashMap<SymbolId, MirObjectType>,
     defined: &HashSet<LocalId>,
     outer_induction: LocalId,
     inner_induction: LocalId,
@@ -647,7 +673,7 @@ fn match_crossed_matrix_accesses(
         &reduction_rhs,
     ]
     .into_iter()
-    .any(|access| !has_static_object_root(function, access))
+    .any(|access| static_object_dimensions(function, global_dimensions, access).is_none())
     {
         return Err(Reject::Dependence);
     }
@@ -675,12 +701,17 @@ fn match_crossed_matrix_accesses(
             let output_base = alias.place_base(output.root());
             let first_base = alias.place_base(predicate_common.root());
             let second_base = alias.place_base(predicate_lane.root());
+            let common_dimensions =
+                static_object_dimensions(function, global_dimensions, predicate_common);
+            let reduction_dimensions =
+                static_object_dimensions(function, global_dimensions, reduction_common);
             if !output_base.is_precise()
                 || !first_base.is_precise()
                 || !second_base.is_precise()
                 || output_base == first_base
                 || output_base == second_base
                 || first_base == second_base
+                || common_dimensions != reduction_dimensions
             {
                 continue;
             }
@@ -762,15 +793,21 @@ fn crossed_roles_match(
         .flatten()
 }
 
-fn has_static_object_root(function: &MirFunction, access: &AffineMemoryAccess) -> bool {
+fn static_object_dimensions<'a>(
+    function: &'a MirFunction,
+    globals: &'a HashMap<SymbolId, MirObjectType>,
+    access: &AffineMemoryAccess,
+) -> Option<&'a [usize]> {
     match access.root() {
-        Place::Global(_) => true,
-        Place::Local(local) => function.locals.get(*local).is_some_and(|decl| {
-            decl.object
-                .as_ref()
-                .is_some_and(|object| object.element == access.element())
-        }),
-        Place::Deref(_) | Place::Index { .. } => false,
+        Place::Global(symbol) => {
+            let object = globals.get(symbol)?;
+            (object.element == access.element()).then_some(object.dims.as_slice())
+        }
+        Place::Local(local) => {
+            let object = function.locals.get(*local)?.object.as_ref()?;
+            (object.element == access.element()).then_some(object.dims.as_slice())
+        }
+        Place::Deref(_) | Place::Index { .. } => None,
     }
 }
 
@@ -820,32 +857,22 @@ fn apply_quad_candidate(
     let lane_two_output_index = function.push_temp(MirType::I32);
     let lane_three_output_index = function.push_temp(MirType::I32);
 
-    let base = function.blocks.next_id().raw();
-    let block_id = |offset: u32| {
-        base.checked_add(offset)
-            .map(BasicBlockId::from_raw)
-            .ok_or_else(|| {
-                CompileError::new("too many MIR blocks for factor-four branch-reduction jam")
-            })
-    };
-    let quad_guard = block_id(0)?;
-    let quad_preheader = block_id(1)?;
-    let lane_zero_predicate = block_id(2)?;
-    let lane_one_predicate_unloaded = block_id(3)?;
-    let lane_one_predicate_loaded = block_id(4)?;
-    let lane_two_predicate_unloaded = block_id(5)?;
-    let lane_two_predicate_loaded = block_id(6)?;
-    let lane_three_predicate_unloaded = block_id(7)?;
-    let lane_three_predicate_loaded = block_id(8)?;
-    let lane_zero_reduce_load = block_id(9)?;
-    let lane_one_reduce_load = block_id(10)?;
-    let lane_one_reduce = block_id(11)?;
-    let lane_two_reduce_load = block_id(12)?;
-    let lane_two_reduce = block_id(13)?;
-    let lane_three_reduce_load = block_id(14)?;
-    let lane_three_reduce = block_id(15)?;
-    let quad_inner_latch = block_id(16)?;
-    let quad_outer_latch = block_id(17)?;
+    let [
+        quad_guard,
+        quad_preheader,
+        lane_zero_predicate,
+        lane_one_predicate,
+        lane_two_predicate,
+        lane_three_predicate,
+        lane_zero_reduce,
+        lane_one_reduce,
+        lane_two_reduce,
+        lane_three_reduce,
+        quad_inner_latch,
+        quad_outer_latch,
+    ] = function.next_block_ids().ok_or_else(|| {
+        CompileError::new("too many MIR blocks for factor-four branch-reduction jam")
+    })?;
 
     let remap_lane_operands = |lane: QuadLane| {
         let mut map = LocalMap::default();
@@ -877,10 +904,16 @@ fn apply_quad_candidate(
     // executes until the current read-only predicate has branched.
     let quad_predicate =
         |lane: Operand| predicate_statements(candidate, copy_local(shared_predicate_value), lane);
-    let mut lane_zero_predicate_statements = vec![assign_local(
-        shared_predicate_value,
-        Rvalue::Use(candidate.accesses.predicate_common.clone()),
-    )];
+    let mut lane_zero_predicate_statements = vec![
+        assign_local(
+            shared_predicate_value,
+            Rvalue::Use(candidate.accesses.predicate_common.clone()),
+        ),
+        assign_local(
+            shared_reduction_value,
+            Rvalue::Use(candidate.accesses.reduction_common.clone()),
+        ),
+    ];
     lane_zero_predicate_statements
         .extend(quad_predicate(candidate.accesses.predicate_lane.clone()));
     let lane_one_predicate_statements = quad_predicate(lane_one_predicate_operand);
@@ -904,10 +937,6 @@ fn apply_quad_candidate(
     let lane_one_reduction = quad_reduction(lane_one.accumulator, lane_one_reduction_operand);
     let lane_two_reduction = quad_reduction(lane_two.accumulator, lane_two_reduction_operand);
     let lane_three_reduction = quad_reduction(lane_three.accumulator, lane_three_reduction_operand);
-    let shared_reduction_load = assign_local(
-        shared_reduction_value,
-        Rvalue::Use(candidate.accesses.reduction_common.clone()),
-    );
 
     // `j < bound - 3` proves all four lanes and the `j + 4` update are in
     // signed-i32 range. The false edge enters the untouched scalar loop, which
@@ -951,77 +980,48 @@ fn apply_quad_candidate(
     // PERF: The common bound is a direct constant >= 16 and k starts at zero,
     // so the inner loop has at least one iteration. Rotating its guard into the
     // latch removes one hot control transfer per four-lane outer group.
-    // The unloaded/loaded control states duplicate only each bounded predicate,
-    // not its reduction body. Thus predicates are evaluated just before their
-    // branches instead of keeping four booleans live together. The first true
-    // edge performs the only reduction-common load; 0000 performs no load and
-    // every other predicate mask performs exactly one.
-    function.blocks.push(BasicBlock::switch_bool(
-        lane_zero_predicate_statements,
-        copy_local(candidate.predicate.condition),
-        lane_one_predicate_unloaded,
-        lane_zero_reduce_load,
-    ));
-    for (statements, unloaded_false, loaded_false, load, reduce) in [
+    // The predicate-common access executes on every original inner iteration.
+    // Its affine address is equal to the reduction-common address, and both
+    // static objects have the same element type and full shape. Loading both in
+    // the first predicate block therefore preserves address validity while
+    // removing the loaded/unloaded state split. Each condition is consumed
+    // before the shared predicate scratch is overwritten.
+    for (statements, false_target, true_target) in [
+        (
+            lane_zero_predicate_statements,
+            lane_one_predicate,
+            lane_zero_reduce,
+        ),
         (
             lane_one_predicate_statements,
-            lane_two_predicate_unloaded,
-            lane_two_predicate_loaded,
-            lane_one_reduce_load,
+            lane_two_predicate,
             lane_one_reduce,
         ),
         (
             lane_two_predicate_statements,
-            lane_three_predicate_unloaded,
-            lane_three_predicate_loaded,
-            lane_two_reduce_load,
+            lane_three_predicate,
             lane_two_reduce,
         ),
         (
             lane_three_predicate_statements,
             quad_inner_latch,
-            quad_inner_latch,
-            lane_three_reduce_load,
             lane_three_reduce,
         ),
     ] {
         function.blocks.push(BasicBlock::switch_bool(
-            statements.clone(),
-            copy_local(candidate.predicate.condition),
-            unloaded_false,
-            load,
-        ));
-        function.blocks.push(BasicBlock::switch_bool(
             statements,
             copy_local(candidate.predicate.condition),
-            loaded_false,
-            reduce,
+            false_target,
+            true_target,
         ));
     }
 
-    let mut lane_zero_load_and_reduce = vec![shared_reduction_load.clone()];
-    lane_zero_load_and_reduce.extend(lane_zero_reduction);
-    function.blocks.push(BasicBlock::goto(
-        lane_zero_load_and_reduce,
-        lane_one_predicate_loaded,
-    ));
-    for (reduction_block, reduction, next) in [
-        (
-            lane_one_reduce,
-            lane_one_reduction,
-            lane_two_predicate_loaded,
-        ),
-        (
-            lane_two_reduce,
-            lane_two_reduction,
-            lane_three_predicate_loaded,
-        ),
-        (lane_three_reduce, lane_three_reduction, quad_inner_latch),
+    for (reduction, next) in [
+        (lane_zero_reduction, lane_one_predicate),
+        (lane_one_reduction, lane_two_predicate),
+        (lane_two_reduction, lane_three_predicate),
+        (lane_three_reduction, quad_inner_latch),
     ] {
-        function.blocks.push(BasicBlock::goto(
-            vec![shared_reduction_load.clone()],
-            reduction_block,
-        ));
         function.blocks.push(BasicBlock::goto(reduction, next));
     }
 

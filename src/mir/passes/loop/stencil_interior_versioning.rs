@@ -912,21 +912,19 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
             .is_some_and(|local| candidate.skipped_guard_locals.contains(&local))
     });
 
-    let base = function.blocks.next_id().raw();
-    let id = |offset: u32| {
-        base.checked_add(offset)
-            .map(BasicBlockId::from_raw)
-            .ok_or_else(|| CompileError::new("too many MIR blocks for stencil versioning"))
-    };
-    let fast_kr_header = id(0)?;
-    let fast_kc_preheader = id(1)?;
-    let fast_kc_header = id(2)?;
-    let fast_coordinate = id(3)?;
-    let fast_mac = id(4)?;
-    let fast_kc_latch = id(5)?;
-    let fast_kr_latch = id(6)?;
-    let interior_guard = id(7)?;
-    let slow_entry = id(8)?;
+    let ids @ [
+        fast_kr_header,
+        fast_kc_preheader,
+        fast_kc_header,
+        fast_coordinate,
+        fast_mac,
+        fast_kc_latch,
+        fast_kr_latch,
+        interior_guard,
+        slow_entry,
+    ] = function
+        .next_block_ids()
+        .ok_or_else(|| CompileError::new("too many MIR blocks for stencil versioning"))?;
 
     let interior_statements = interior_guard_statements(&candidate, condition, upper, scratch);
     let blocks = [
@@ -955,9 +953,9 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
         ),
         BasicBlock::goto(Vec::new(), candidate.kr_header),
     ];
-    for (offset, block) in blocks.into_iter().enumerate() {
+    for (expected, block) in ids.into_iter().zip(blocks) {
         let pushed = function.blocks.push(block);
-        if pushed != id(offset as u32)? {
+        if pushed != expected {
             return Err(CompileError::new(
                 "internal error: stencil versioning block allocation changed",
             ));

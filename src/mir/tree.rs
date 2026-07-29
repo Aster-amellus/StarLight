@@ -38,6 +38,16 @@ impl MirFunction {
     pub(crate) fn push_named_temp(&mut self, name: impl Into<String>, ty: MirType) -> LocalId {
         self.locals.push(LocalDecl::named_temp(name, ty))
     }
+
+    /// Returns the IDs that the next `N` block insertions must allocate.
+    pub(crate) fn next_block_ids<const N: usize>(&self) -> Option<[BasicBlockId; N]> {
+        let base = self.blocks.next_id().raw();
+        let count = u32::try_from(N).ok()?;
+        base.checked_add(count)?;
+        Some(std::array::from_fn(|offset| {
+            BasicBlockId::from_raw(base + offset as u32)
+        }))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

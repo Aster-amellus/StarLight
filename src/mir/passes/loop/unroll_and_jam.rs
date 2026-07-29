@@ -1253,22 +1253,20 @@ fn apply_reduction_candidate(
     // lane_one_index would make the later cursor coalescer reject both paths.
     let cleanup_lane_one_index = function.push_temp(MirType::I32);
 
-    let base = function.blocks.next_id().raw();
-    let block_id = |offset: u32| {
-        base.checked_add(offset)
-            .map(BasicBlockId::from_raw)
-            .ok_or_else(|| CompileError::new("too many MIR blocks for unroll-and-jam"))
-    };
-    let group_header = block_id(0)?;
-    let group_preheader = block_id(1)?;
-    let group_inner_header = block_id(2)?;
-    let group_body = block_id(3)?;
-    let group_latch = block_id(4)?;
-    let cleanup_header = block_id(5)?;
-    let cleanup_preheader = block_id(6)?;
-    let cleanup_inner_header = block_id(7)?;
-    let cleanup_body = block_id(8)?;
-    let cleanup_latch = block_id(9)?;
+    let [
+        group_header,
+        group_preheader,
+        group_inner_header,
+        group_body,
+        group_latch,
+        cleanup_header,
+        cleanup_preheader,
+        cleanup_inner_header,
+        cleanup_body,
+        cleanup_latch,
+    ] = function
+        .next_block_ids()
+        .ok_or_else(|| CompileError::new("too many MIR blocks for unroll-and-jam"))?;
 
     let lane_indices = [
         candidate.outer_induction,
@@ -1493,26 +1491,24 @@ fn apply_pointwise_candidate(
         pointee: ScalarType::F32,
     });
 
-    let base = function.blocks.next_id().raw();
-    let block_id = |offset: u32| {
-        base.checked_add(offset)
-            .map(BasicBlockId::from_raw)
-            .ok_or_else(|| CompileError::new("too many MIR blocks for pointwise unroll-and-jam"))
-    };
-    let group_header = block_id(0)?;
-    let group_lane_one_guard = block_id(1)?;
-    let group_lane_two_guard = block_id(2)?;
-    let group_lane_three_guard = block_id(3)?;
-    let group_preheader = block_id(4)?;
-    let group_inner_header = block_id(5)?;
-    let group_body = block_id(6)?;
-    let group_latch = block_id(7)?;
-    let cleanup_header = block_id(8)?;
-    let cleanup_lane_one_guard = block_id(9)?;
-    let cleanup_preheader = block_id(10)?;
-    let cleanup_inner_header = block_id(11)?;
-    let cleanup_body = block_id(12)?;
-    let cleanup_latch = block_id(13)?;
+    let [
+        group_header,
+        group_lane_one_guard,
+        group_lane_two_guard,
+        group_lane_three_guard,
+        group_preheader,
+        group_inner_header,
+        group_body,
+        group_latch,
+        cleanup_header,
+        cleanup_lane_one_guard,
+        cleanup_preheader,
+        cleanup_inner_header,
+        cleanup_body,
+        cleanup_latch,
+    ] = function
+        .next_block_ids()
+        .ok_or_else(|| CompileError::new("too many MIR blocks for pointwise unroll-and-jam"))?;
 
     let grouped_lane_indices = [
         candidate.outer_induction,

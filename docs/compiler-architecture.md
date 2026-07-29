@@ -1193,8 +1193,11 @@ RISC-V backend: target-specific peephole and ABI lowering
   的两层 crossed matrix reduction。它只处理直接静态公共上界至少为 16、连续维
   stride 至少为 4 的区域，并把四个相邻输出列放进同一个 inner loop；共享与列
   无关的 predicate 输入、归约输入和 inner loop control，各 lane 的 predicate 与
-  accumulator 仍保持独立。紧凑 first-true 状态图按顺序计算四个 predicate；仅当
-  至少一个 predicate 为真时读取一次归约公共值，`0000` 路径不会投机 load。
+  accumulator 仍保持独立。四块 predicated schedule 按顺序计算四个 predicate，
+  再直接进入对应 reduction block；公共归约值在第一块读取一次。该提前读取只在
+  predicate-common 与 reduction-common 访问具有相同 affine offset、元素类型和
+  完整静态对象 shape 时成立：前者是原循环每次迭代的必经访问，因此这些条件也
+  证明后者在同一点地址有效。无法取得对象 shape 或 shape 不等时保守拒绝。
   legality 还要求两个循环均从 0 开始、步长 1；predicate 是最多四条语句的纯
   i32 expression DAG，恰有两个 affine indexed input，以 comparison（可带一条
   bool copy）结束，且中间值只能引用 DAG 内先前定义。`div/rem` 仅接受不会除零或
@@ -1204,7 +1207,10 @@ RISC-V backend: target-specific peephole and ABI lowering
   重建某个固定算术 idiom。quad guard 证明 `j < bound - 3` 后才构造 `j+1..j+3`；
   原 step-1 循环处理至多三个 tail lane，因此边界行为保持不变。现有整数
   peak-live 加 10 必须不超过 20；一次命中后停止使用旧分析；
-  `STARLIGHT_DISABLE_LOOP_BRANCH_REDUCTION_JAM` 可独立做 on/off 汇编比较；
+  `STARLIGHT_DISABLE_LOOP_BRANCH_REDUCTION_JAM` 可独立做 on/off 汇编比较。
+  相对 `77f0ae9`，该 CFG 从 18 个新增块降为 12 个；反序复测基线与候选的
+  matmul1/2/3 QEMU 中位时间分别为 72.133→69.114ms、166.816→156.471ms 和
+  111.712→107.976ms（约 -4.18%、-6.20%、-3.34%）；
 - `AffineMemoryAccess` 把任意层数的 MIR `Place::Index` 统一表示为
   `base + Σ(coeff * local)` 的元素偏移及有序的 affine index/stride 维度；
   循环变换据此比较访问关系和对象 shape，而不再各自匹配固定二维数组语法。

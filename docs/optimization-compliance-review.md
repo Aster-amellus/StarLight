@@ -244,3 +244,15 @@ connected counted nest and a square-domain query layered above it. Triangular
 pointwise jam now consumes the shared preheader, latch, stable-bound, block-set,
 definition-set, and loop-closed value contracts; it no longer rebuilds those
 facts or a private exit-liveness result.
+
+The branch-reduction schedule tranche replaced its 18-block first-true state
+machine with a 12-block predicated schedule. This is not input-pattern
+speculation: the matcher proves the predicate-common and reduction-common
+accesses have the same affine offset, element type, and complete static object
+shape. Because the predicate-common load is must-execute in every original
+inner iteration, that proof makes the single shared reduction load valid at the
+same program point; unknown or unequal shapes are rejected. All 16 predicate
+masks are covered by a CFG test, including exactly-once execution of each
+selected lane and scalar-tail partitioning. Against `77f0ae9`, reverse-order
+QEMU medians for matmul1/2/3 changed from 72.133/166.816/111.712 ms to
+69.114/156.471/107.976 ms, respectively.

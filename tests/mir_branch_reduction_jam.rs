@@ -454,10 +454,10 @@ fn assert_quad_guards_and_tail_partition(function: &MirFunction, before_blocks: 
         .skip(before_blocks)
         .map(|(id, block)| (id, block))
         .collect::<Vec<_>>();
-    assert_eq!(added.len(), 18, "factor four must add its compact CFG");
+    assert_eq!(added.len(), 12, "factor four must add its compact CFG");
     let quad_guard = added[0];
     let quad_preheader = added[1];
-    let quad_outer_latch = added[17];
+    let quad_outer_latch = added[11];
     let outer_step = add_defs(quad_outer_latch.1)
         .into_iter()
         .find(|add| add.amount == 4)
@@ -515,7 +515,7 @@ fn assert_quad_guards_and_tail_partition(function: &MirFunction, before_blocks: 
     }
 }
 
-fn assert_quad_loaded_state_paths(function: &MirFunction, before_blocks: usize) {
+fn assert_quad_predicated_paths(function: &MirFunction, before_blocks: usize) {
     let added = function
         .blocks
         .iter()
@@ -525,53 +525,32 @@ fn assert_quad_loaded_state_paths(function: &MirFunction, before_blocks: usize) 
     let predicate_blocks = [
         (added[2].0, 0),
         (added[3].0, 1),
-        (added[4].0, 1),
-        (added[5].0, 2),
-        (added[6].0, 2),
-        (added[7].0, 3),
-        (added[8].0, 3),
+        (added[4].0, 2),
+        (added[5].0, 3),
     ];
     let reduction_blocks = [
-        (added[9].0, 0),
-        (added[11].0, 1),
-        (added[13].0, 2),
-        (added[15].0, 3),
+        (added[6].0, 0),
+        (added[7].0, 1),
+        (added[8].0, 2),
+        (added[9].0, 3),
     ];
-    let load_blocks = [added[9].0, added[10].0, added[12].0, added[14].0];
-    let load_only_blocks = [added[10].0, added[12].0, added[14].0];
-    let inner_latch = added[16].0;
+    let inner_latch = added[10].0;
+    assert_eq!(
+        added[2].1.statements.len(),
+        added[3].1.statements.len() + 2,
+        "the first predicate must load both loop-invariant lane operands once"
+    );
 
-    let common_load = added[9]
-        .1
-        .statements
-        .first()
-        .unwrap_or_else(|| panic!("lane-zero reduction lost its common load"));
-    for block_index in [10, 12, 14] {
-        assert_eq!(
-            added[block_index].1.statements.first(),
-            Some(common_load),
-            "unloaded reduction state must perform the same common load"
-        );
-    }
-    for block_index in [11, 13, 15] {
-        assert!(
-            !added[block_index].1.statements.contains(common_load),
-            "loaded reduction state must reuse the dominating common value"
-        );
-    }
-
-    // PERF invariant: control flow itself carries whether the reduction-common
-    // operand is loaded. Enumerating all predicate masks proves that 0000 does
-    // not speculate the load, every other mask loads exactly once, and each
-    // true lane reaches exactly one reduction block.
+    // PERF invariant: one four-block predicate chain selects four independent
+    // straight-line reductions. Enumerating every mask proves that each true
+    // lane executes exactly once and every false lane is skipped.
     for mask in 0_u8..16 {
         let mut block_id = added[2].0;
         let mut reductions = [0_usize; 4];
-        let mut common_loads = 0;
         let mut steps = 0;
         while block_id != inner_latch {
             steps += 1;
-            assert!(steps <= 12, "quad predicate path did not converge");
+            assert!(steps <= 8, "quad predicate path did not converge");
             let block = function
                 .blocks
                 .get(block_id)
@@ -595,20 +574,11 @@ fn assert_quad_loaded_state_paths(function: &MirFunction, before_blocks: usize) 
                 };
                 continue;
             }
-            if load_only_blocks.contains(&block_id) {
-                common_loads += 1;
-                let Terminator::Goto(target) = block.terminator else {
-                    panic!("quad load block lost its reduction successor");
-                };
-                block_id = target;
-                continue;
-            }
             if let Some((_, lane)) = reduction_blocks
                 .iter()
                 .find(|(candidate, _)| *candidate == block_id)
             {
                 reductions[*lane] += 1;
-                common_loads += usize::from(load_blocks.contains(&block_id));
                 let Terminator::Goto(target) = block.terminator else {
                     panic!("quad reduction block lost its straight-line successor");
                 };
@@ -617,7 +587,6 @@ fn assert_quad_loaded_state_paths(function: &MirFunction, before_blocks: usize) 
             }
             panic!("unexpected block {block_id:?} in quad predicate path");
         }
-        assert_eq!(common_loads, usize::from(mask != 0), "mask {mask:04b}");
         for (lane, count) in reductions.into_iter().enumerate() {
             assert_eq!(
                 count,
@@ -654,14 +623,14 @@ fn branch_jam_quads_large_constant_crossed_reduction_with_scalar_tail() {
     let function = function_named(&program, "kernel");
     assert_eq!(
         function.blocks.len(),
-        before_blocks + 18,
+        before_blocks + 12,
         "factor four must add only its compact main schedule"
     );
     assert_quad_guards_and_tail_partition(function, before_blocks, 32);
 }
 
 #[test]
-fn branch_jam_quad_loaded_state_executes_each_selected_lane_once() {
+fn branch_jam_quad_predicated_schedule_executes_each_selected_lane_once() {
     let source = constant_bound_branch_reduction(32);
     let mut program = prepare_program(&source);
     let before_blocks = function_named(&program, "kernel").blocks.len();
@@ -677,7 +646,7 @@ fn branch_jam_quad_loaded_state_executes_each_selected_lane_once() {
     if let Err(err) = verify_mir_program(&program) {
         panic!("factor-four MIR failed verification: {err}");
     }
-    assert_quad_loaded_state_paths(function_named(&program, "kernel"), before_blocks);
+    assert_quad_predicated_paths(function_named(&program, "kernel"), before_blocks);
 }
 
 #[test]
@@ -936,9 +905,9 @@ fn branch_jam_retains_shared_row_cursor_after_pruning_shadowed_parents() {
     let reduce_ctx = run_loop_reduce(&mut program);
     // Four adjacent A[k][j] / B[k][j] lanes share cursor anchors. Their
     // recursively discovered A[k] / B[k] parents are never referenced once
-    // the full nested places rewrite. The bounded cohort admits the three raw
-    // mixed candidates, then offset coalescing and shadow pruning must leave
-    // the four cursors used by the transformed loop.
+    // the full nested places rewrite. The bounded cohort admits four raw mixed
+    // candidates, then offset coalescing and shadow pruning must leave the four
+    // cursors used by the transformed loop.
     assert!(
         reduce_ctx
             .stats
@@ -951,7 +920,7 @@ fn branch_jam_retains_shared_row_cursor_after_pruning_shadowed_parents() {
         reduce_ctx
             .stats
             .counter("loop-reduce", "mixed_cowalk_candidates_retained"),
-        3,
+        4,
         "{:#?}",
         reduce_ctx.stats
     );
@@ -1027,10 +996,10 @@ fn branch_jam_quad_keeps_affine_cursors_in_its_compact_predicated_loop() {
         panic!("cursor-reduced factor-four MIR failed verification: {err}");
     }
 
-    // PERF: The first-true decision graph has fifteen blocks in its natural
-    // loop, but still carries only four affine streams. Keeping those streams
-    // as cursors removes repeated row-stride address arithmetic from every k
-    // iteration without widening the pass's four-cursor pressure bound.
+    // PERF: The four-lane predicated loop still carries only four affine
+    // streams. Keeping those streams as cursors removes repeated row-stride
+    // address arithmetic from every k iteration without widening the pass's
+    // four-cursor pressure bound.
     let function = function_named(&program, "kernel");
     let cursor_locals = function
         .locals
@@ -1103,6 +1072,25 @@ fn loop_optimizer_preserves_affine_lane_shape_until_address_reduction() {
 fn branch_jam_rejects_output_that_can_alias_an_input() {
     let source =
         constant_bound_branch_reduction(32).replace("Z[row][j] = sum;", "X[row][j] = sum;");
+    let mut program = prepare_program(&source);
+    let before = program_shape(&program);
+    let ctx = run_branch_jam(&mut program);
+
+    assert_eq!(
+        ctx.stats.counter("loop-branch-reduction-jam", "rewrites"),
+        0
+    );
+    assert!(
+        ctx.stats
+            .counter("loop-branch-reduction-jam", "rejected_dependence")
+            >= 1
+    );
+    assert_eq!(program_shape(&program), before);
+}
+
+#[test]
+fn branch_jam_rejects_speculative_common_load_without_equal_object_shape() {
+    let source = constant_bound_branch_reduction(32).replace("int Y[32][32];", "int Y[33][32];");
     let mut program = prepare_program(&source);
     let before = program_shape(&program);
     let ctx = run_branch_jam(&mut program);
