@@ -1100,6 +1100,13 @@ RISC-V backend: target-specific peephole and ABI lowering
   repeat-overwrite、bitwise reduction 和 modular recurrence 共用这个合同；
   jam/unroll 的 loop re-entry 语义仍由各自的 region proof 处理，不混入普通
   live-out；
+- `LoopValueContract` / `SquareCountedLoopNest`：前者把 loop-simplify region 的
+  scalar boundary 显式分成 input、carried value 和逐 dedicated-exit output，
+  SSA construction 用同一个闭合边界生成 exit phi；后者组合两层
+  `CountedLoop`、plain latch、唯一 preheader、相同稳定 affine bound 与内外层
+  value contract。unroll-and-jam、branch-reduction-jam 和 stencil versioning
+  共享该迭代域，不再各自重建 preheader/latch/domain，lane-private live-out
+  也通过 loop-closed output 查询而不是私有 liveness matcher；
 - `LoopGlobalValueHoist`：在 `loop-simplify` 之后、`licm` 之前运行，把
   natural loop 中反复读取的只读 scalar global 复制到 preheader temp。它只接受
   唯一 goto preheader、loop 内无 call/unknown store、且 `AliasFacts` 证明

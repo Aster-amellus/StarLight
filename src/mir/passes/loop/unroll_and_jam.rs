@@ -17,8 +17,8 @@ use crate::mir::core::loop_facts::{
     LoopExitFacts, assigned_locals_in_blocks, i32_operand_is_loop_invariant,
 };
 use crate::mir::core::loop_shape::{
-    CountedLoop, match_accumulator_output_latch, match_zero_initialized_accumulator,
-    unique_goto_preheader,
+    CountedLoop, analyze_square_counted_loop_nest, match_accumulator_output_latch,
+    match_zero_initialized_accumulator, unique_goto_preheader,
 };
 use crate::mir::core::remap::{LocalMap, remap_operand, remap_statement};
 use crate::mir::core::visit::{
@@ -256,38 +256,23 @@ fn match_reduction_candidate(
     outer_loop: &NaturalLoop,
     inner_loop: &NaturalLoop,
 ) -> Result<ReductionCandidate, Reject> {
-    let outer_latch = outer_loop.unique_latch().ok_or(Reject::ControlShape)?;
-    let inner_latch = inner_loop.unique_latch().ok_or(Reject::ControlShape)?;
     let cfg = analyses.cfg();
-    let outer_preheader =
-        unique_goto_preheader(function, cfg, outer_loop).ok_or(Reject::ControlShape)?;
-    let inner_preheader =
-        unique_goto_preheader(function, cfg, inner_loop).ok_or(Reject::ControlShape)?;
-
-    let outer_guard = analyses
-        .exact_forward_lt_loop(function, outer_loop)
-        .ok_or(Reject::ControlShape)?;
-    let inner_guard = analyses
-        .exact_forward_lt_loop(function, inner_loop)
-        .ok_or(Reject::ControlShape)?;
-
-    if outer_guard.body != inner_preheader
-        || inner_guard.exit != outer_latch
-        || inner_latch != inner_guard.body
-        || !matches!(
-            function.blocks.get(inner_latch).map(|block| &block.terminator),
-            Some(Terminator::Goto(target)) if *target == inner_loop.header
-        )
-        || !matches!(
-            function.blocks.get(outer_latch).map(|block| &block.terminator),
-            Some(Terminator::Goto(target)) if *target == outer_loop.header
-        )
-    {
+    let nest =
+        analyze_square_counted_loop_nest(function, cfg, analyses.scev(), outer_loop, inner_loop)
+            .ok_or(Reject::ControlShape)?;
+    let outer_guard = nest.outer;
+    let inner_guard = nest.inner;
+    let outer_preheader = outer_guard.preheader;
+    let inner_preheader = inner_guard.preheader;
+    let outer_latch = outer_guard.latch;
+    let inner_latch = inner_guard.latch;
+    let outer_values = nest.outer_values;
+    if inner_latch != inner_guard.body {
         return Err(Reject::ControlShape);
     }
 
-    let outer_blocks = outer_loop.blocks.iter().copied().collect::<HashSet<_>>();
-    let inner_blocks = inner_loop.blocks.iter().copied().collect::<HashSet<_>>();
+    let outer_blocks = nest.outer_blocks;
+    let inner_blocks = nest.inner_blocks;
     let expected_outer = HashSet::from([
         outer_loop.header,
         inner_preheader,
@@ -300,16 +285,8 @@ fn match_reduction_candidate(
         return Err(Reject::NestShape);
     }
 
-    if outer_guard.bound != inner_guard.bound {
-        return Err(Reject::Domain);
-    }
-    let defined = assigned_locals_in_blocks(function, &outer_blocks).ok_or(Reject::ControlShape)?;
-    if !i32_operand_is_loop_invariant(&outer_guard.bound, &defined) {
-        return Err(Reject::Domain);
-    }
-
-    require_zero_start_unit_induction(&outer_guard, outer_preheader)?;
-    require_zero_start_unit_induction(&inner_guard, inner_preheader)?;
+    let defined = crate::mir::core::loop_facts::assigned_locals_in_blocks(function, &outer_blocks)
+        .ok_or(Reject::ControlShape)?;
 
     let inner_init =
         match_zero_initialized_accumulator(function, inner_preheader, inner_guard.induction)
@@ -325,10 +302,9 @@ fn match_reduction_candidate(
     // path leaves the original locals holding lane zero, whereas scalar
     // execution would leave them holding the last lane. Reject the transform
     // when any such final value is observable after the outer loop.
-    let exit_facts = LoopExitFacts::new(function, cfg);
     if [accumulator, body.product, body.accumulate_temp]
         .into_iter()
-        .any(|local| exit_facts.is_observable_at(outer_guard.exit, local))
+        .any(|local| outer_values.is_observable_at(local, outer_guard.exit))
     {
         return Err(Reject::ScalarShape);
     }

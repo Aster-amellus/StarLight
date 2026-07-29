@@ -12,8 +12,7 @@ use crate::mir::core::expr::{
     operand_const_i32 as const_i32_operand,
 };
 use crate::mir::core::liveness::peak_integer_pressure;
-use crate::mir::core::loop_shape::CountedLoop;
-use crate::mir::core::loop_shape::unique_goto_preheader;
+use crate::mir::core::loop_shape::{analyze_square_counted_loop_nest, unique_goto_preheader};
 use crate::mir::core::visit::{visit_statement_use_locals, visit_terminator_use_locals};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -70,7 +69,6 @@ impl MirPass for LoopStencilInteriorVersioning {
 enum Reject {
     ControlShape,
     NestShape,
-    Induction,
     Domain,
     EmptyFastDomain,
     GuardShape,
@@ -87,7 +85,6 @@ impl Reject {
         match self {
             Self::ControlShape => "rejected_control_shape",
             Self::NestShape => "rejected_nest_shape",
-            Self::Induction => "rejected_induction",
             Self::Domain => "rejected_domain",
             Self::EmptyFastDomain => "rejected_empty_fast_domain",
             Self::GuardShape => "rejected_guard_shape",
@@ -216,49 +213,30 @@ fn match_candidate(
     kc_loop: &NaturalLoop,
     counters: &mut PassCounters,
 ) -> Result<Candidate, Reject> {
-    let row_latch = row_loop.unique_latch().ok_or(Reject::ControlShape)?;
-    let column_latch = column_loop.unique_latch().ok_or(Reject::ControlShape)?;
-    let kr_latch = kr_loop.unique_latch().ok_or(Reject::ControlShape)?;
-    let kc_latch = kc_loop.unique_latch().ok_or(Reject::ControlShape)?;
     let cfg = analyses.cfg();
-    let row_preheader =
-        unique_goto_preheader(function, cfg, row_loop).ok_or(Reject::ControlShape)?;
-    let column_preheader =
-        unique_goto_preheader(function, cfg, column_loop).ok_or(Reject::ControlShape)?;
-    let kr_preheader = unique_goto_preheader(function, cfg, kr_loop).ok_or(Reject::ControlShape)?;
-    let kc_preheader = unique_goto_preheader(function, cfg, kc_loop).ok_or(Reject::ControlShape)?;
+    let output_nest =
+        analyze_square_counted_loop_nest(function, cfg, analyses.scev(), row_loop, column_loop)
+            .ok_or(Reject::ControlShape)?;
+    let kernel_nest =
+        analyze_square_counted_loop_nest(function, cfg, analyses.scev(), kr_loop, kc_loop)
+            .ok_or(Reject::ControlShape)?;
+    let row_guard = output_nest.outer;
+    let column_guard = output_nest.inner;
+    let kr_guard = kernel_nest.outer;
+    let kc_guard = kernel_nest.inner;
+    let row_latch = row_guard.latch;
+    let column_latch = column_guard.latch;
+    let kr_latch = kr_guard.latch;
+    let kc_latch = kc_guard.latch;
+    let column_preheader = column_guard.preheader;
+    let kr_preheader = kr_guard.preheader;
+    let kc_preheader = kc_guard.preheader;
 
-    let row_guard = analyses
-        .exact_forward_lt_loop(function, row_loop)
-        .ok_or(Reject::ControlShape)?;
-    let column_guard = analyses
-        .exact_forward_lt_loop(function, column_loop)
-        .ok_or(Reject::ControlShape)?;
-    let kr_guard = analyses
-        .exact_forward_lt_loop(function, kr_loop)
-        .ok_or(Reject::ControlShape)?;
-    let kc_guard = analyses
-        .exact_forward_lt_loop(function, kc_loop)
-        .ok_or(Reject::ControlShape)?;
-
-    if row_guard.body != column_preheader
-        || column_guard.body != kr_preheader
-        || column_guard.exit != row_latch
-        || kr_guard.body != kc_preheader
-        || kr_guard.exit != column_latch
-        || kc_guard.exit != kr_latch
-        || !plain_backedge(function, row_loop)
-        || !plain_backedge(function, column_loop)
-        || !plain_backedge(function, kr_loop)
-        || !plain_backedge(function, kc_loop)
-    {
+    if column_guard.body != kr_preheader || kr_guard.exit != column_latch {
         return Err(Reject::ControlShape);
     }
-    if row_guard.bound != column_guard.bound {
-        return Err(Reject::Domain);
-    }
     let extent = const_i32_operand(&kr_guard.bound).ok_or(Reject::Domain)?;
-    if extent < 3 || extent % 2 == 0 || kc_guard.bound != kr_guard.bound {
+    if extent < 3 || extent % 2 == 0 {
         return Err(Reject::Domain);
     }
     // PERF: When the shared row/column bound is a direct constant smaller
@@ -267,11 +245,6 @@ fn match_candidate(
     if const_i32_operand(&row_guard.bound).is_some_and(|bound| bound < extent) {
         return Err(Reject::EmptyFastDomain);
     }
-
-    require_zero_based_unit_induction(&row_guard, row_preheader)?;
-    require_zero_based_unit_induction(&column_guard, column_preheader)?;
-    require_zero_based_unit_induction(&kr_guard, kr_preheader)?;
-    require_zero_based_unit_induction(&kc_guard, kc_preheader)?;
 
     let row_lower = match_condition_block(function, kc_guard.body, MirBinaryOp::Ge)
         .or_else(|| {
@@ -698,16 +671,6 @@ fn assigned_ne_zero(statement: &Statement) -> Option<(LocalId, LocalId)> {
     Some((*destination, source))
 }
 
-fn require_zero_based_unit_induction(
-    counted: &CountedLoop,
-    preheader: BasicBlockId,
-) -> Result<(), Reject> {
-    if !counted.has_zero_start_unit_step_from(preheader) {
-        return Err(Reject::Induction);
-    }
-    Ok(())
-}
-
 fn match_exact_initializers(
     function: &MirFunction,
     column_preheader: BasicBlockId,
@@ -1006,16 +969,6 @@ fn local_use_count(function: &MirFunction, local: LocalId) -> usize {
 
 fn loop_blocks(natural_loop: &NaturalLoop) -> HashSet<BasicBlockId> {
     natural_loop.blocks.iter().copied().collect()
-}
-
-fn plain_backedge(function: &MirFunction, natural_loop: &NaturalLoop) -> bool {
-    let Some(latch) = natural_loop.unique_latch() else {
-        return false;
-    };
-    matches!(
-        function.blocks.get(latch).map(|block| &block.terminator),
-        Some(Terminator::Goto(target)) if *target == natural_loop.header
-    )
 }
 
 fn push_i32_temp(function: &mut MirFunction, name: &str) -> LocalId {

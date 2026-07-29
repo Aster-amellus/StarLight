@@ -221,3 +221,13 @@ before deleting their local scans. Machine loop-cursor consolidation is a
 separate backend tranche because its CFG shapes and register-pressure gates are
 not scalar SCEV facts. The remaining distance to 40,000 lines is 24,227 lines;
 it cannot be closed by deleting retained passes without new ablation evidence.
+
+The square-nest tranche connected the existing counted-loop and loop-closed
+value infrastructure to three retained transforms. `SquareCountedLoopNest`
+now proves two exact forward loops have unique plain latches, zero-based unit
+inductions, the same stable bound, perfect control connectivity, and explicit
+input/carried/output contracts. Reduction unroll-and-jam, branch-reduction jam,
+and both square pairs in stencil versioning consume that fact; their private
+preheader/latch/domain checks and branch-jam's separate exit-liveness scan were
+removed. All 99 targeted MIR analysis/transform tests passed and all 60
+performance assemblies matched the direct baseline.

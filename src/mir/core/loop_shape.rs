@@ -8,7 +8,7 @@ use crate::mir::core::expr::{
     assigned_copy, assigned_i32_add_const, assigned_i32_const, copied_local,
     operand_const_i32 as operand_i32,
 };
-use crate::mir::core::loop_facts::{LoopRegion, loop_assigned_local_counts};
+use crate::mir::core::loop_facts::{LoopRegion, LoopValueContract, loop_assigned_local_counts};
 use crate::mir::core::visit::statement_defines_local;
 use crate::mir::{
     BasicBlockId, LocalId, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Statement, Terminator,
@@ -121,6 +121,22 @@ pub struct CountedLoop {
     pub original_predicate: MirBinaryOp,
     pub induction_on_lhs: bool,
     pub body_on_true: bool,
+}
+
+/// Two perfectly connected zero-based counted loops over the same stable
+/// iteration bound.
+///
+/// This is the common affine domain required by square-nest transforms. It
+/// proves control connectivity and scalar domain closure only; clients still
+/// own the exact body shape and memory-dependence proof for their rewrite.
+#[derive(Debug, Clone)]
+pub struct SquareCountedLoopNest {
+    pub outer: CountedLoop,
+    pub inner: CountedLoop,
+    pub outer_blocks: HashSet<BasicBlockId>,
+    pub inner_blocks: HashSet<BasicBlockId>,
+    pub outer_values: LoopValueContract,
+    pub inner_values: LoopValueContract,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -342,6 +358,49 @@ pub fn analyze_counted_loop(
     })
 }
 
+pub fn analyze_square_counted_loop_nest(
+    function: &MirFunction,
+    cfg: &Cfg,
+    scev: &ScevAnalysis,
+    outer_loop: &NaturalLoop,
+    inner_loop: &NaturalLoop,
+) -> Option<SquareCountedLoopNest> {
+    let outer = analyze_counted_loop(function, cfg, outer_loop, scev)?;
+    let inner = analyze_counted_loop(function, cfg, inner_loop, scev)?;
+    if !outer.has_exact_forward_lt_guard()
+        || !inner.has_exact_forward_lt_guard()
+        || outer.body != inner.preheader
+        || inner.exit != outer.latch
+        || outer.bound != inner.bound
+        || !outer.has_zero_start_unit_step_from(outer.preheader)
+        || !inner.has_zero_start_unit_step_from(inner.preheader)
+        || !is_plain_backedge(function, outer.latch, outer.header)
+        || !is_plain_backedge(function, inner.latch, inner.header)
+    {
+        return None;
+    }
+
+    let outer_blocks = loop_block_set(outer_loop);
+    let inner_blocks = loop_block_set(inner_loop);
+    let defined = crate::mir::core::loop_facts::assigned_locals_in_blocks(function, &outer_blocks)?;
+    if !crate::mir::core::loop_facts::i32_operand_is_loop_invariant(&outer.bound, &defined) {
+        return None;
+    }
+    let outer_form = LoopSimplifyForm::analyze(function, cfg, outer_loop)?;
+    let inner_form = LoopSimplifyForm::analyze(function, cfg, inner_loop)?;
+    let outer_values = LoopValueContract::analyze(function, cfg, &outer_form).ok()?;
+    let inner_values = LoopValueContract::analyze(function, cfg, &inner_form).ok()?;
+
+    Some(SquareCountedLoopNest {
+        outer,
+        inner,
+        outer_blocks,
+        inner_blocks,
+        outer_values,
+        inner_values,
+    })
+}
+
 pub fn unique_goto_preheader(
     function: &MirFunction,
     cfg: &Cfg,
@@ -386,6 +445,13 @@ pub fn loop_backedge(function: &MirFunction, natural_loop: &NaturalLoop) -> Opti
         | Terminator::Return(_)
         | Terminator::Unreachable => None,
     }
+}
+
+fn is_plain_backedge(function: &MirFunction, latch: BasicBlockId, header: BasicBlockId) -> bool {
+    function
+        .blocks
+        .get(latch)
+        .is_some_and(|block| block.terminator == Terminator::Goto(header))
 }
 
 pub fn find_latch_induction(

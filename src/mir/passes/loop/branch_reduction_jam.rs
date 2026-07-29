@@ -11,12 +11,9 @@ use crate::mir::core::expr::{
     operands_are_copied_locals as operands_are_locals,
 };
 use crate::mir::core::liveness::peak_integer_pressure;
-use crate::mir::core::loop_facts::{
-    LoopExitFacts, assigned_locals_in_blocks, i32_operand_is_loop_invariant,
-};
 use crate::mir::core::loop_shape::{
-    CountedLoop, LoopConditionForm, match_accumulator_output_latch,
-    match_zero_initialized_accumulator, unique_goto_preheader,
+    LoopConditionForm, analyze_square_counted_loop_nest, match_accumulator_output_latch,
+    match_zero_initialized_accumulator,
 };
 use crate::mir::core::remap::{LocalMap, remap_operand, remap_statement};
 use crate::mir::core::visit::visit_statement_operands_mut;
@@ -88,7 +85,6 @@ enum Reject {
     LatchShape,
     ScalarShape,
     Domain,
-    Induction,
     Dependence,
     AddressTaken,
     Pressure,
@@ -105,7 +101,6 @@ impl Reject {
             Self::LatchShape => "rejected_latch_shape",
             Self::ScalarShape => "rejected_scalar_shape",
             Self::Domain => "rejected_domain",
-            Self::Induction => "rejected_induction",
             Self::Dependence => "rejected_dependence",
             Self::AddressTaken => "rejected_address_taken",
             Self::Pressure => "rejected_pressure",
@@ -207,35 +202,27 @@ fn match_candidate(
     outer_loop: &NaturalLoop,
     inner_loop: &NaturalLoop,
 ) -> Result<Candidate, Reject> {
-    let outer_latch = outer_loop.unique_latch().ok_or(Reject::ControlShape)?;
-    let inner_latch = inner_loop.unique_latch().ok_or(Reject::ControlShape)?;
     let cfg = analyses.cfg();
-    let outer_preheader =
-        unique_goto_preheader(function, cfg, outer_loop).ok_or(Reject::ControlShape)?;
-    let inner_preheader =
-        unique_goto_preheader(function, cfg, inner_loop).ok_or(Reject::ControlShape)?;
-    let outer_guard =
-        match_branch_counted_loop(function, analyses, outer_loop).ok_or(Reject::ControlShape)?;
-    let inner_guard =
-        match_branch_counted_loop(function, analyses, inner_loop).ok_or(Reject::ControlShape)?;
-
-    let diamond = match_diamond(function, inner_guard.body, inner_latch)?;
-    if outer_guard.body != inner_preheader
-        || inner_guard.exit != outer_latch
-        || !matches!(
-            function.blocks.get(inner_latch).map(|block| &block.terminator),
-            Some(Terminator::Goto(target)) if *target == inner_loop.header
-        )
-        || !matches!(
-            function.blocks.get(outer_latch).map(|block| &block.terminator),
-            Some(Terminator::Goto(target)) if *target == outer_loop.header
-        )
+    let nest =
+        analyze_square_counted_loop_nest(function, cfg, analyses.scev(), outer_loop, inner_loop)
+            .ok_or(Reject::ControlShape)?;
+    let outer_guard = nest.outer;
+    let inner_guard = nest.inner;
+    if outer_guard.condition_form == LoopConditionForm::NeZero
+        || inner_guard.condition_form == LoopConditionForm::NeZero
     {
         return Err(Reject::ControlShape);
     }
+    let outer_preheader = outer_guard.preheader;
+    let inner_preheader = inner_guard.preheader;
+    let outer_latch = outer_guard.latch;
+    let inner_latch = inner_guard.latch;
+    let outer_values = nest.outer_values;
 
-    let outer_blocks = outer_loop.blocks.iter().copied().collect::<HashSet<_>>();
-    let inner_blocks = inner_loop.blocks.iter().copied().collect::<HashSet<_>>();
+    let diamond = match_diamond(function, inner_guard.body, inner_latch)?;
+
+    let outer_blocks = nest.outer_blocks;
+    let inner_blocks = nest.inner_blocks;
     let expected_outer = HashSet::from([
         outer_loop.header,
         inner_preheader,
@@ -255,15 +242,8 @@ fn match_candidate(
         return Err(Reject::NestShape);
     }
 
-    if outer_guard.bound != inner_guard.bound {
-        return Err(Reject::Domain);
-    }
-    let defined = assigned_locals_in_blocks(function, &outer_blocks).ok_or(Reject::ControlShape)?;
-    if !i32_operand_is_loop_invariant(&outer_guard.bound, &defined) {
-        return Err(Reject::Domain);
-    }
-    require_zero_start_unit_induction(&outer_guard, outer_preheader)?;
-    require_zero_start_unit_induction(&inner_guard, inner_preheader)?;
+    let defined = crate::mir::core::loop_facts::assigned_locals_in_blocks(function, &outer_blocks)
+        .ok_or(Reject::ControlShape)?;
 
     let inner_init =
         match_zero_initialized_accumulator(function, inner_preheader, inner_guard.induction)
@@ -303,16 +283,15 @@ fn match_candidate(
         reduction.accumulate_temp,
         inner_update_temp,
     ]);
-    let exit_facts = LoopExitFacts::new(function, cfg);
     if lane_private
         .iter()
-        .any(|local| exit_facts.is_address_taken(*local))
+        .any(|local| outer_values.is_address_exposed(*local))
     {
         return Err(Reject::AddressTaken);
     }
     if lane_private
         .iter()
-        .any(|local| exit_facts.is_live_at(outer_guard.exit, *local))
+        .any(|local| outer_values.is_output_at(*local, outer_guard.exit))
     {
         return Err(Reject::ScalarShape);
     }
@@ -1192,28 +1171,6 @@ fn reduction_statements(
             rvalue: Rvalue::Use(copy_local(accumulate_temp)),
         },
     ]
-}
-
-fn match_branch_counted_loop(
-    function: &MirFunction,
-    analyses: &AnalysisSnapshot,
-    natural_loop: &NaturalLoop,
-) -> Option<CountedLoop> {
-    let counted = analyses.exact_forward_lt_loop(function, natural_loop)?;
-    (counted.condition_form != LoopConditionForm::NeZero
-        && (counted.condition_form == LoopConditionForm::Direct
-            || counted.condition != counted.comparison))
-        .then_some(counted)
-}
-
-fn require_zero_start_unit_induction(
-    counted: &CountedLoop,
-    preheader: BasicBlockId,
-) -> Result<(), Reject> {
-    if !counted.has_zero_start_unit_step_from(preheader) {
-        return Err(Reject::Induction);
-    }
-    Ok(())
 }
 
 fn assigned_destination(statement: &Statement) -> Option<LocalId> {
