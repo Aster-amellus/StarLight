@@ -4,6 +4,7 @@ use crate::hir::ScalarType;
 use crate::mir::analysis::scev::ScevAnalysis;
 use crate::mir::analysis::{DominatorTree, NaturalLoop};
 use crate::mir::core::expr::copy_local;
+use crate::mir::core::visit::{PlaceContext, visit_statement_places};
 use crate::mir::{LocalId, MirFunction, Operand, Place, Rvalue, Statement};
 
 use super::affine_index::{
@@ -290,109 +291,17 @@ fn collect_statement_candidates(
     affine_defs: &HashMap<LocalId, AffineIndex>,
     out: &mut BTreeMap<Place, Candidate>,
 ) {
-    match statement {
-        Statement::Assign { place, rvalue } => {
-            let fill_write = rvalue_is_loop_invariant(rvalue, induction, def_counts);
-            collect_place_candidates(
-                function,
-                place,
-                induction,
-                def_counts,
-                affine_defs,
-                true,
-                fill_write,
-                out,
-            );
-            collect_rvalue_candidates(function, rvalue, induction, def_counts, affine_defs, out);
-        }
-        Statement::Store { address, value, .. } => {
-            collect_operand_candidates(function, address, induction, def_counts, affine_defs, out);
-            collect_operand_candidates(function, value, induction, def_counts, affine_defs, out);
-        }
-        Statement::ZeroInit { place, .. } => {
-            collect_place_candidates(
-                function,
-                place,
-                induction,
-                def_counts,
-                affine_defs,
-                true,
-                true,
-                out,
-            );
-        }
-    }
-}
-
-fn collect_rvalue_candidates(
-    function: &MirFunction,
-    rvalue: &Rvalue,
-    induction: LocalId,
-    def_counts: &HashMap<LocalId, usize>,
-    affine_defs: &HashMap<LocalId, AffineIndex>,
-    out: &mut BTreeMap<Place, Candidate>,
-) {
-    match rvalue {
-        Rvalue::Use(operand) => {
-            collect_operand_candidates(function, operand, induction, def_counts, affine_defs, out);
-        }
-        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
-            collect_operand_candidates(function, arg, induction, def_counts, affine_defs, out);
-        }
-        Rvalue::Binary { lhs, rhs, .. } => {
-            collect_operand_candidates(function, lhs, induction, def_counts, affine_defs, out);
-            collect_operand_candidates(function, rhs, induction, def_counts, affine_defs, out);
-        }
-        Rvalue::AddressOf(place) | Rvalue::Load(place) => {
-            collect_place_candidates(
-                function,
-                place,
-                induction,
-                def_counts,
-                affine_defs,
-                false,
-                false,
-                out,
-            );
-        }
-    }
-}
-
-fn collect_operand_candidates(
-    function: &MirFunction,
-    operand: &Operand,
-    induction: LocalId,
-    def_counts: &HashMap<LocalId, usize>,
-    affine_defs: &HashMap<LocalId, AffineIndex>,
-    out: &mut BTreeMap<Place, Candidate>,
-) {
-    if let Operand::Copy(place) | Operand::Move(place) = operand {
-        collect_place_candidates(
-            function,
-            place,
-            induction,
-            def_counts,
-            affine_defs,
-            false,
-            false,
-            out,
-        );
-    }
-}
-
-fn collect_place_candidates(
-    function: &MirFunction,
-    place: &Place,
-    induction: LocalId,
-    def_counts: &HashMap<LocalId, usize>,
-    affine_defs: &HashMap<LocalId, AffineIndex>,
-    is_write: bool,
-    is_fill_write: bool,
-    out: &mut BTreeMap<Place, Candidate>,
-) {
-    if let Some((target, stride, element, _)) =
-        candidate_target(function, place, induction, def_counts, affine_defs)
-    {
+    let fill_write = match statement {
+        Statement::Assign { rvalue, .. } => rvalue_is_loop_invariant(rvalue, induction, def_counts),
+        Statement::ZeroInit { .. } => true,
+        Statement::Store { .. } => false,
+    };
+    visit_statement_places(statement, &mut |place, context| {
+        let Some((target, stride, element, _)) =
+            candidate_target(function, place, induction, def_counts, affine_defs)
+        else {
+            return;
+        };
         let source_has_nested_base = place_has_nested_index_base(place);
         let candidate = out.entry(target.clone()).or_insert(Candidate {
             target,
@@ -409,26 +318,13 @@ fn collect_place_candidates(
         });
         candidate.source_has_nested_base |= source_has_nested_base;
         candidate.use_count += 1;
-        if is_write {
+        if context == PlaceContext::WriteTarget {
             candidate.write_count += 1;
+            if fill_write {
+                candidate.fill_write_count += 1;
+            }
         }
-        if is_fill_write {
-            candidate.fill_write_count += 1;
-        }
-    }
-    if let Place::Index { base, index, .. } = place {
-        collect_place_candidates(
-            function,
-            base,
-            induction,
-            def_counts,
-            affine_defs,
-            false,
-            false,
-            out,
-        );
-        collect_operand_candidates(function, index, induction, def_counts, affine_defs, out);
-    }
+    });
 }
 
 fn candidate_target(

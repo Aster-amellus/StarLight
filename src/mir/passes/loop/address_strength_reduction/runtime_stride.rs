@@ -4,6 +4,7 @@ use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::core::expr::copy_local;
+use crate::mir::core::visit::visit_statement_places;
 use crate::mir::{
     BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirType, Operand, Place,
     Rvalue, Statement,
@@ -130,76 +131,13 @@ fn collect_statement_candidates(
     defs: &HashMap<LocalId, Rvalue>,
     out: &mut BTreeMap<Place, RuntimeStrideCandidate>,
 ) {
-    match statement {
-        Statement::Assign { place, rvalue } => {
-            collect_place_candidates(function, place, induction, def_counts, defs, out);
-            collect_rvalue_candidates(function, rvalue, induction, def_counts, defs, out);
+    visit_statement_places(statement, &mut |place, _| {
+        if let Some(candidate) = candidate_for_place(function, place, induction, def_counts, defs) {
+            out.entry(candidate.target.clone())
+                .and_modify(|existing| existing.use_count += 1)
+                .or_insert(candidate);
         }
-        Statement::Store { address, value, .. } => {
-            collect_operand_candidates(function, address, induction, def_counts, defs, out);
-            collect_operand_candidates(function, value, induction, def_counts, defs, out);
-        }
-        Statement::ZeroInit { place, .. } => {
-            collect_place_candidates(function, place, induction, def_counts, defs, out);
-        }
-    }
-}
-
-fn collect_rvalue_candidates(
-    function: &MirFunction,
-    rvalue: &Rvalue,
-    induction: LocalId,
-    def_counts: &HashMap<LocalId, usize>,
-    defs: &HashMap<LocalId, Rvalue>,
-    out: &mut BTreeMap<Place, RuntimeStrideCandidate>,
-) {
-    match rvalue {
-        Rvalue::Use(operand) => {
-            collect_operand_candidates(function, operand, induction, def_counts, defs, out);
-        }
-        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
-            collect_operand_candidates(function, arg, induction, def_counts, defs, out);
-        }
-        Rvalue::Binary { lhs, rhs, .. } => {
-            collect_operand_candidates(function, lhs, induction, def_counts, defs, out);
-            collect_operand_candidates(function, rhs, induction, def_counts, defs, out);
-        }
-        Rvalue::AddressOf(place) | Rvalue::Load(place) => {
-            collect_place_candidates(function, place, induction, def_counts, defs, out);
-        }
-    }
-}
-
-fn collect_operand_candidates(
-    function: &MirFunction,
-    operand: &Operand,
-    induction: LocalId,
-    def_counts: &HashMap<LocalId, usize>,
-    defs: &HashMap<LocalId, Rvalue>,
-    out: &mut BTreeMap<Place, RuntimeStrideCandidate>,
-) {
-    if let Operand::Copy(place) | Operand::Move(place) = operand {
-        collect_place_candidates(function, place, induction, def_counts, defs, out);
-    }
-}
-
-fn collect_place_candidates(
-    function: &MirFunction,
-    place: &Place,
-    induction: LocalId,
-    def_counts: &HashMap<LocalId, usize>,
-    defs: &HashMap<LocalId, Rvalue>,
-    out: &mut BTreeMap<Place, RuntimeStrideCandidate>,
-) {
-    if let Some(candidate) = candidate_for_place(function, place, induction, def_counts, defs) {
-        out.entry(candidate.target.clone())
-            .and_modify(|existing| existing.use_count += 1)
-            .or_insert(candidate);
-    }
-    if let Place::Index { base, index, .. } = place {
-        collect_place_candidates(function, base, induction, def_counts, defs, out);
-        collect_operand_candidates(function, index, induction, def_counts, defs, out);
-    }
+    });
 }
 
 fn candidate_for_place(

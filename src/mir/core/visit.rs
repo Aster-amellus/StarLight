@@ -44,6 +44,68 @@ pub fn visit_statement_operands_mut(statement: &mut Statement, f: &mut impl FnMu
     }
 }
 
+/// Describes how the current statement uses the visited place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaceContext {
+    /// The place contributes a value or forms part of an address expression.
+    Value,
+    /// The outermost place is the destination of an assignment or zero-init.
+    WriteTarget,
+}
+
+/// Visits every place in a statement in source evaluation order.
+///
+/// A compound place is visited before its base and index. Only the outermost
+/// assignment destination is a [`PlaceContext::WriteTarget`]; its address
+/// components are value inputs.
+pub fn visit_statement_places(statement: &Statement, f: &mut impl FnMut(&Place, PlaceContext)) {
+    match statement {
+        Statement::Assign { place, rvalue } => {
+            visit_place_tree(place, PlaceContext::WriteTarget, f);
+            visit_rvalue_places(rvalue, f);
+        }
+        Statement::Store { address, value, .. } => {
+            visit_operand_places(address, f);
+            visit_operand_places(value, f);
+        }
+        Statement::ZeroInit { place, .. } => {
+            visit_place_tree(place, PlaceContext::WriteTarget, f);
+        }
+    }
+}
+
+fn visit_rvalue_places(rvalue: &Rvalue, f: &mut impl FnMut(&Place, PlaceContext)) {
+    match rvalue {
+        Rvalue::Use(operand) => visit_operand_places(operand, f),
+        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => visit_operand_places(arg, f),
+        Rvalue::Binary { lhs, rhs, .. } => {
+            visit_operand_places(lhs, f);
+            visit_operand_places(rhs, f);
+        }
+        Rvalue::AddressOf(place) | Rvalue::Load(place) => {
+            visit_place_tree(place, PlaceContext::Value, f);
+        }
+    }
+}
+
+fn visit_operand_places(operand: &Operand, f: &mut impl FnMut(&Place, PlaceContext)) {
+    if let Operand::Copy(place) | Operand::Move(place) = operand {
+        visit_place_tree(place, PlaceContext::Value, f);
+    }
+}
+
+fn visit_place_tree(
+    place: &Place,
+    context: PlaceContext,
+    f: &mut impl FnMut(&Place, PlaceContext),
+) {
+    f(place, context);
+    if let Place::Index { base, index, .. } = place {
+        visit_place_tree(base, PlaceContext::Value, f);
+        visit_operand_places(index, f);
+    }
+}
+
 pub fn visit_terminator_operands_mut(
     terminator: &mut Terminator,
     f: &mut impl FnMut(&mut Operand),
