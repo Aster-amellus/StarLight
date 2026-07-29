@@ -203,6 +203,22 @@ impl MemorySsaLite {
         &self.accesses
     }
 
+    /// Returns the memory events for `block` in MIR execution order.
+    ///
+    /// Absence is deliberately ambiguous between an invalid block and an
+    /// incomplete bounded analysis: either case is insufficient to prove that
+    /// a region contains no clobbers.
+    pub fn accesses_in_block(
+        &self,
+        block: BasicBlockId,
+    ) -> Option<impl Iterator<Item = &MemoryAccess>> {
+        if !self.complete {
+            return None;
+        }
+        let ids = self.events_by_block.get(block.raw() as usize)?;
+        Some(ids.iter().filter_map(|id| self.access(*id)))
+    }
+
     /// Reports whether the analysis contains every memory event in the function.
     ///
     /// The bounded builder deliberately returns an incomplete empty result for
@@ -800,4 +816,21 @@ fn entry_stamp(key: Option<&MemoryKey>) -> MemoryStamp {
 
 fn memory_phi_supported_channel(key: Option<&MemoryKey>) -> bool {
     key.is_none_or(|key| matches!(key, MemoryKey::Global(_)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MemorySsaLite;
+    use crate::mir::BasicBlockId;
+
+    #[test]
+    fn block_accesses_reject_incomplete_memory_ssa() {
+        let memory = MemorySsaLite::empty(1);
+
+        assert!(
+            memory
+                .accesses_in_block(BasicBlockId::from_raw(0))
+                .is_none()
+        );
+    }
 }

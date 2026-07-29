@@ -1,4 +1,5 @@
 use crate::mir::analysis::alias::{AliasFacts, MemoryClobber, MemoryKey};
+use crate::mir::analysis::memory_ssa::{MemoryAccessKind, MemorySsaLite};
 use crate::mir::{BasicBlockId, MirFunction, Place, Statement, Terminator};
 
 /// Conservative write summary for a selected MIR block region.
@@ -12,6 +13,26 @@ pub struct RegionMemoryEffects {
 }
 
 impl RegionMemoryEffects {
+    /// Builds a write summary from complete MemorySSA events.
+    ///
+    /// This is the preferred path for passes that already require MemorySSA:
+    /// it preserves source order without rescanning MIR statements and fails
+    /// closed when the bounded analysis is incomplete.
+    pub fn from_memory_ssa(
+        memory: &MemorySsaLite,
+        blocks: impl IntoIterator<Item = BasicBlockId>,
+    ) -> Option<Self> {
+        let mut effects = Self::default();
+        for block in blocks {
+            for access in memory.accesses_in_block(block)? {
+                if let MemoryAccessKind::Def { clobber } = &access.kind {
+                    effects.record(clobber.clone());
+                }
+            }
+        }
+        Some(effects)
+    }
+
     pub fn analyze(
         function: &MirFunction,
         alias: &AliasFacts,
