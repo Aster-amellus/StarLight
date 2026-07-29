@@ -23,21 +23,25 @@ pub(super) struct Candidate {
     pub stride: usize,
     pub element: ScalarType,
     pub use_count: usize,
-    /// True only when this stream needs the mixed co-walk profitability rule.
-    /// The rewrite stage uses it to enforce the cursor cap after coalescing.
-    pub admitted_as_mixed_cowalk: bool,
-    /// True only when two single-use nested streams are profitable together.
-    /// Keeping this separate preserves useful rejection/pressure diagnostics.
-    pub admitted_as_paired_cowalk: bool,
-    /// True only for one dynamic unit-stride store admitted under loop reentry.
-    /// The caller pressure-gates this optional cursor independently.
-    pub admitted_as_streaming_store: bool,
+    pub admission: CursorAdmission,
     // PERF: Affine-prefix canonicalization can synthesize a nested target for
     // a flat source access. Preserve source shape so that synthetic nesting
     // cannot qualify as the stronger mixed co-walk profitability anchor.
     source_has_nested_base: bool,
     write_count: usize,
     fill_write_count: usize,
+}
+
+/// The unique profitability proof that admits an address cursor.
+///
+/// Legality is common to every variant. Optional variants additionally need
+/// their cohort-specific pressure or control-flow gate before rewriting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CursorAdmission {
+    Independent,
+    MixedCowalk,
+    PairedCowalk,
+    StreamingStore,
 }
 
 pub(super) fn loop_inductions(scev: &ScevAnalysis, natural_loop: &NaturalLoop) -> Vec<Induction> {
@@ -189,6 +193,9 @@ pub(super) fn collect_candidates(
     by_key
         .into_iter()
         .filter_map(|(key, mut candidate)| {
+            if invalid_keys.contains(&key) {
+                return None;
+            }
             let profitable_single_use =
                 min_use_count > 1 && profitable_single_use_nested_candidate(&candidate);
             let profitable_cowalk_single_use =
@@ -201,41 +208,22 @@ pub(super) fn collect_candidates(
                 min_use_count > 1 && profitable_single_use_store_candidate(&candidate);
             let profitable_streaming_store_single_use = allow_single_use_streaming_store
                 && profitable_single_use_streaming_store(&candidate);
-            let accepted_without_optional_cowalk = !invalid_keys.contains(&key)
-                && (candidate.use_count >= min_use_count
-                    || profitable_single_use
-                    || profitable_cowalk_single_use
-                    || profitable_store_single_use)
-                && (allow_single_use_candidates
-                    || candidate.use_count >= 2
-                    || profitable_single_use
-                    || profitable_cowalk_single_use
-                    || profitable_store_single_use);
-            let accepted = !invalid_keys.contains(&key)
-                && (candidate.use_count >= min_use_count
-                    || profitable_single_use
-                    || profitable_cowalk_single_use
-                    || profitable_mixed_cowalk_single_use
-                    || profitable_paired_cowalk_single_use
-                    || profitable_streaming_store_single_use
-                    || profitable_store_single_use)
-                && (allow_single_use_candidates
-                    || candidate.use_count >= 2
-                    || profitable_single_use
-                    || profitable_cowalk_single_use
-                    || profitable_mixed_cowalk_single_use
-                    || profitable_paired_cowalk_single_use
-                    || profitable_streaming_store_single_use
-                    || profitable_store_single_use);
-            if !accepted {
+            let independently_profitable = (candidate.use_count >= min_use_count
+                && (allow_single_use_candidates || candidate.use_count >= 2))
+                || profitable_single_use
+                || profitable_cowalk_single_use
+                || profitable_store_single_use;
+            candidate.admission = if independently_profitable {
+                CursorAdmission::Independent
+            } else if profitable_mixed_cowalk_single_use {
+                CursorAdmission::MixedCowalk
+            } else if profitable_paired_cowalk_single_use {
+                CursorAdmission::PairedCowalk
+            } else if profitable_streaming_store_single_use {
+                CursorAdmission::StreamingStore
+            } else {
                 return None;
-            }
-            candidate.admitted_as_mixed_cowalk =
-                !accepted_without_optional_cowalk && profitable_mixed_cowalk_single_use;
-            candidate.admitted_as_paired_cowalk =
-                !accepted_without_optional_cowalk && profitable_paired_cowalk_single_use;
-            candidate.admitted_as_streaming_store =
-                !accepted_without_optional_cowalk && profitable_streaming_store_single_use;
+            };
             Some(candidate)
         })
         .collect()
@@ -309,9 +297,7 @@ fn collect_statement_candidates(
             stride,
             element,
             use_count: 0,
-            admitted_as_mixed_cowalk: false,
-            admitted_as_paired_cowalk: false,
-            admitted_as_streaming_store: false,
+            admission: CursorAdmission::Independent,
             source_has_nested_base,
             write_count: 0,
             fill_write_count: 0,

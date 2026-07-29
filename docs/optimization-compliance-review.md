@@ -472,3 +472,12 @@ assignment targets, rvalues, store operands, and zero-init targets. A focused
 test pins root order and write/value context, all 42 address-strength tests
 pass, and all 60 verifier-enabled performance assemblies and pass counters
 match `b7d1133`. Production Rust is 52,980 code lines by `cloc`.
+
+The cursor-admission tranche replaced three overlapping ASR booleans with one
+profitability proof per candidate. Independently profitable streams win first;
+otherwise a cursor is admitted by exactly one mixed cohort, exact pair, or
+must-execute streaming-store rule. A new anchored-pair regression prevents the
+same two live ranges from being pressure-gated and counted as both mixed and
+paired. All 43 address-strength tests pass, and all 60 verifier-enabled
+performance assemblies and pass counters match `606b5ea`. Production Rust is
+52,969 code lines by `cloc`.

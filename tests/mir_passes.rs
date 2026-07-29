@@ -5916,6 +5916,38 @@ fn loop_address_strength_reduces_three_cowalkers_with_repeated_anchor() {
 }
 
 #[test]
+fn loop_address_strength_uses_one_admission_for_anchored_pair() {
+    let mut program = pointer_nested_cowalk_program(3);
+    add_repeated_nested_cowalk_anchor(&mut program);
+    let mut pass = LoopStrengthReduce;
+    let mut ctx = MirPassContext::default();
+
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        program.functions[0]
+            .locals
+            .iter()
+            .filter(|(_, local)| local.name.as_deref() == Some("idx.ptr"))
+            .count(),
+        3
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "mixed_cowalk_candidates_retained"),
+        2
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "paired_nested_cowalk_candidates_retained"),
+        0
+    );
+    assert!(verify_mir_program(&program).is_ok());
+}
+
+#[test]
 fn loop_address_strength_rejects_three_cowalkers_under_integer_pressure() {
     let mut program = pointer_nested_cowalk_program_with_pressure(4, 18);
     add_repeated_nested_cowalk_anchor(&mut program);

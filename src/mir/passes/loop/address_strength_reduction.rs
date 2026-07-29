@@ -24,6 +24,8 @@ use crate::mir::passes::framework::{
 };
 use crate::mir::{MirFunction, MirProgram};
 
+use self::candidate::CursorAdmission;
+
 pub struct LoopStrengthReduce;
 
 // PERF: Predicated unroll-and-jam schedules can have several tiny decision
@@ -175,7 +177,7 @@ fn optimize_loop(
         );
         let mixed_candidates = candidates
             .iter()
-            .filter(|candidate| candidate.admitted_as_mixed_cowalk)
+            .filter(|candidate| candidate.admission == CursorAdmission::MixedCowalk)
             .count();
         if mixed_candidates > 1 {
             counters.inc("mixed_cowalk_pressure_checks");
@@ -184,7 +186,7 @@ fn optimize_loop(
             if existing_pressure.saturating_add(mixed_candidates)
                 > MAX_OPTIONAL_CURSOR_MIR_INTEGER_PRESSURE
             {
-                candidates.retain(|candidate| !candidate.admitted_as_mixed_cowalk);
+                candidates.retain(|candidate| candidate.admission != CursorAdmission::MixedCowalk);
                 counters.add(
                     "mixed_cowalk_candidates_rejected_pressure",
                     mixed_candidates,
@@ -193,7 +195,7 @@ fn optimize_loop(
         }
         let paired_candidates = candidates
             .iter()
-            .filter(|candidate| candidate.admitted_as_paired_cowalk)
+            .filter(|candidate| candidate.admission == CursorAdmission::PairedCowalk)
             .count();
         if paired_candidates > 0 {
             counters.inc("paired_nested_cowalk_pressure_checks");
@@ -205,7 +207,7 @@ fn optimize_loop(
             if existing_pressure.saturating_add(paired_candidates)
                 > MAX_OPTIONAL_CURSOR_MIR_INTEGER_PRESSURE
             {
-                candidates.retain(|candidate| !candidate.admitted_as_paired_cowalk);
+                candidates.retain(|candidate| candidate.admission != CursorAdmission::PairedCowalk);
                 counters.add(
                     "paired_nested_cowalk_candidates_rejected_pressure",
                     paired_candidates,
@@ -214,7 +216,7 @@ fn optimize_loop(
         }
         let streaming_store_candidates_considered = candidates
             .iter()
-            .filter(|candidate| candidate.admitted_as_streaming_store)
+            .filter(|candidate| candidate.admission == CursorAdmission::StreamingStore)
             .count();
         if streaming_store_candidates_considered > 0 {
             counters.add(
@@ -223,7 +225,7 @@ fn optimize_loop(
             );
             let before = candidates.len();
             candidates.retain(|candidate| {
-                !candidate.admitted_as_streaming_store
+                candidate.admission != CursorAdmission::StreamingStore
                     || candidate::candidate_must_execute(
                         function,
                         natural_loop,
@@ -241,7 +243,7 @@ fn optimize_loop(
         }
         let streaming_store_candidates = candidates
             .iter()
-            .filter(|candidate| candidate.admitted_as_streaming_store)
+            .filter(|candidate| candidate.admission == CursorAdmission::StreamingStore)
             .count();
         if streaming_store_candidates > 0 {
             counters.inc("streaming_store_pressure_checks");
@@ -253,7 +255,8 @@ fn optimize_loop(
             if existing_pressure.saturating_add(streaming_store_candidates)
                 > MAX_OPTIONAL_CURSOR_MIR_INTEGER_PRESSURE
             {
-                candidates.retain(|candidate| !candidate.admitted_as_streaming_store);
+                candidates
+                    .retain(|candidate| candidate.admission != CursorAdmission::StreamingStore);
                 counters.add(
                     "streaming_store_candidates_rejected_pressure",
                     streaming_store_candidates,

@@ -12,7 +12,7 @@ use crate::mir::{
 };
 
 use super::affine_index::{AffineIndex, affine_operand, prefixed_base_place};
-use super::candidate::{Candidate, Induction};
+use super::candidate::{Candidate, CursorAdmission, Induction};
 
 pub(super) struct AddressStrengthReductionPlan {
     pub preheader: BasicBlockId,
@@ -96,7 +96,7 @@ pub(super) fn apply(
         && prepared
             .retained
             .iter()
-            .any(|candidate| candidate.admitted_as_mixed_cowalk)
+            .any(|candidate| candidate.admission == CursorAdmission::MixedCowalk)
     {
         // PERF: Profitability is decided on raw Place keys, but adjacent lanes
         // can later share one cursor through an imm12 prefix offset. Gate the
@@ -106,7 +106,7 @@ pub(super) fn apply(
         // this post-coalescing overflow path.
         mixed_candidates_dropped = admitted_candidates
             .iter()
-            .filter(|candidate| candidate.admitted_as_mixed_cowalk)
+            .filter(|candidate| candidate.admission == CursorAdmission::MixedCowalk)
             .count();
         prepared = prepare_candidates(
             function,
@@ -118,7 +118,7 @@ pub(super) fn apply(
             &seed_prefix_offsets,
             admitted_candidates
                 .iter()
-                .filter(|candidate| !candidate.admitted_as_mixed_cowalk)
+                .filter(|candidate| candidate.admission != CursorAdmission::MixedCowalk)
                 .cloned()
                 .collect(),
         )?;
@@ -127,15 +127,15 @@ pub(super) fn apply(
     let coalesced_targets = prepared.coalesced_targets;
     let mixed_candidates_retained = candidates
         .iter()
-        .filter(|candidate| candidate.admitted_as_mixed_cowalk)
+        .filter(|candidate| candidate.admission == CursorAdmission::MixedCowalk)
         .count();
     let paired_candidates_retained = candidates
         .iter()
-        .filter(|candidate| candidate.admitted_as_paired_cowalk)
+        .filter(|candidate| candidate.admission == CursorAdmission::PairedCowalk)
         .count();
     let streaming_store_candidates_retained = candidates
         .iter()
-        .filter(|candidate| candidate.admitted_as_streaming_store)
+        .filter(|candidate| candidate.admission == CursorAdmission::StreamingStore)
         .count();
     for candidate in &mut candidates {
         candidate.ptr = function.push_named_temp(
