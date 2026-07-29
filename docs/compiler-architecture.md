@@ -1206,7 +1206,9 @@ RISC-V backend: target-specific peephole and ABI lowering
   循环变换据此比较访问关系和对象 shape，而不再各自匹配固定二维数组语法。
   `LoopUnrollAndJam` 对每个被重排的 store/load lane 对
   构造整数地址等式，并用系数 GCD 不整除常数项证明该等式无整数解；不能证明时
-  保守拒绝。该检查只提供充分的 no-alias 证明，不把 affine 表示本身当作重排许可；
+  保守拒绝。该检查只提供充分的 no-alias 证明，不把 affine 表示本身当作重排许可。
+  rewrite 使用共享的 scalar assignment 与 `BasicBlock::{goto,switch_bool}` 构造器，
+  让 factor-four、pair tail 的 CFG 编排直接表达控制目标，不再重复展开 MIR 字段；
 - `LocalAccessCounts` 在 `mir::core::visit` 中统一统计 direct local 的函数级
   definition/use 次数，明确把 indexed write 视为内存定义而不是地址 local 的定义。
   branchless reduction、carried-store forwarding 和 stencil versioning 共享该事实；

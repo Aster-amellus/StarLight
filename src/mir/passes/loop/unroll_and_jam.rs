@@ -8,6 +8,7 @@ use crate::mir::analysis::affine::{
 };
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::core::expr::{
+    assign_copy, assign_i32_add_const, assign_i32_binary, assign_i32_const, assign_local,
     assigned_copy, assigned_i32_add_const as assigned_add_const, assigned_i32_const, const_i32,
     copied_local, copy_local, local_is_plain_i32, operand_const_i32 as i32_constant,
     operands_are_copied_locals as operands_are_locals,
@@ -1181,10 +1182,10 @@ fn build_pointwise_jammed_inner_body<const LANES: usize>(
     lane_addresses: &[LocalId; LANES],
 ) -> Vec<Statement> {
     let shared_operand = copy_local(shared_value);
-    let mut statements = vec![Statement::Assign {
-        place: Place::Local(shared_value),
-        rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Deref(common_cursor)))),
-    }];
+    let mut statements = vec![assign_local(
+        shared_value,
+        Rvalue::Use(Operand::Copy(Box::new(Place::Deref(common_cursor)))),
+    )];
     for ((lane_index, lane_factor), lane_address) in
         lane_indices.iter().zip(lane_factors).zip(lane_addresses)
     {
@@ -1192,9 +1193,9 @@ fn build_pointwise_jammed_inner_body<const LANES: usize>(
         lane_map.insert(candidate.outer_induction, *lane_index);
         lane_map.insert(candidate.address, *lane_address);
         let lane_operand = copy_local(*lane_factor);
-        statements.push(Statement::Assign {
-            place: Place::Local(candidate.product),
-            rvalue: Rvalue::Binary {
+        statements.push(assign_local(
+            candidate.product,
+            Rvalue::Binary {
                 op: MirBinaryOp::Mul,
                 lhs: if candidate.common_is_lhs {
                     shared_operand.clone()
@@ -1208,28 +1209,28 @@ fn build_pointwise_jammed_inner_body<const LANES: usize>(
                 },
                 ty: ScalarType::F32,
             },
-        });
+        ));
         statements.push(remap_statement(&candidate.result_statement, &lane_map));
         statements.push(remap_statement(&candidate.store_statement, &lane_map));
-        statements.push(Statement::Assign {
-            place: Place::Local(*lane_address),
-            rvalue: Rvalue::AddressOf(Place::Index {
+        statements.push(assign_local(
+            *lane_address,
+            Rvalue::AddressOf(Place::Index {
                 base: Box::new(Place::Deref(*lane_address)),
                 index: const_i32(1),
                 stride: 1,
                 element: ScalarType::F32,
             }),
-        });
+        ));
     }
-    statements.push(Statement::Assign {
-        place: Place::Local(common_cursor),
-        rvalue: Rvalue::AddressOf(Place::Index {
+    statements.push(assign_local(
+        common_cursor,
+        Rvalue::AddressOf(Place::Index {
             base: Box::new(Place::Deref(common_cursor)),
             index: const_i32(1),
             stride: 1,
             element: ScalarType::F32,
         }),
-    });
+    ));
     statements.extend(candidate.inner_update.clone());
     statements
 }
@@ -1245,10 +1246,10 @@ fn build_pointwise_factor_materializations<const LANES: usize>(
         .map(|(lane_index, lane_factor)| {
             let mut lane_map = LocalMap::default();
             lane_map.insert(candidate.outer_induction, *lane_index);
-            Statement::Assign {
-                place: Place::Local(*lane_factor),
-                rvalue: Rvalue::Use(remap_operand(&candidate.lane_operand, &lane_map)),
-            }
+            assign_local(
+                *lane_factor,
+                Rvalue::Use(remap_operand(&candidate.lane_operand, &lane_map)),
+            )
         })
         .collect()
 }
@@ -1258,10 +1259,10 @@ fn build_pointwise_address_initializers<const LANES: usize>(
     lane_indices: &[LocalId; LANES],
     lane_addresses: &[LocalId; LANES],
 ) -> Vec<Statement> {
-    let seed = Statement::Assign {
-        place: Place::Local(candidate.address),
-        rvalue: Rvalue::AddressOf(candidate.output_seed.clone()),
-    };
+    let seed = assign_local(
+        candidate.address,
+        Rvalue::AddressOf(candidate.output_seed.clone()),
+    );
     lane_indices
         .iter()
         .zip(lane_addresses)
@@ -1281,32 +1282,29 @@ fn build_jammed_inner_body(
     lane_accumulate_sequences: Vec<Vec<Statement>>,
 ) -> Vec<Statement> {
     let shared_operand = copy_local(shared_value);
-    let mut statements = vec![Statement::Assign {
-        place: Place::Local(shared_value),
-        rvalue: Rvalue::Use(candidate.common_operand.clone()),
-    }];
+    let mut statements = vec![assign_local(
+        shared_value,
+        Rvalue::Use(candidate.common_operand.clone()),
+    )];
     for (lane_operand, accumulate_sequence) in
         lane_operands.into_iter().zip(lane_accumulate_sequences)
     {
         // Product and add-result locals are dead before the next lane starts,
         // so reusing them avoids two new virtual registers per extra lane.
-        statements.push(Statement::Assign {
-            place: Place::Local(candidate.product),
-            rvalue: Rvalue::Binary {
-                op: MirBinaryOp::Mul,
-                lhs: if candidate.common_is_lhs {
-                    shared_operand.clone()
-                } else {
-                    lane_operand.clone()
-                },
-                rhs: if candidate.common_is_lhs {
-                    lane_operand
-                } else {
-                    shared_operand.clone()
-                },
-                ty: ScalarType::I32,
+        statements.push(assign_i32_binary(
+            candidate.product,
+            MirBinaryOp::Mul,
+            if candidate.common_is_lhs {
+                shared_operand.clone()
+            } else {
+                lane_operand.clone()
             },
-        });
+            if candidate.common_is_lhs {
+                lane_operand
+            } else {
+                shared_operand.clone()
+            },
+        ));
         statements.extend(accumulate_sequence);
     }
     statements.extend(candidate.inner_update.clone());
@@ -1429,10 +1427,7 @@ fn apply_reduction_candidate(
         lane_two_accumulator,
         lane_three_accumulator,
     ] {
-        group_initializers.push(Statement::Assign {
-            place: Place::Local(accumulator),
-            rvalue: Rvalue::Use(const_i32(0)),
-        });
+        group_initializers.push(assign_i32_const(accumulator, 0));
     }
 
     // PERF: Four adjacent output columns share one C[row][k] load and one
@@ -1445,155 +1440,92 @@ fn apply_reduction_candidate(
     // The grouped induction starts at zero and advances by four. Its largest
     // reachable dispatch value is therefore at most i32::MAX - 3; a taken
     // `j + 3 < n` additionally proves the step-four update cannot overflow.
-    function.blocks.push(BasicBlock {
-        statements: vec![
-            Statement::Assign {
-                place: Place::Local(lane_one_index),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Add,
-                    lhs: copy_local(candidate.outer_induction),
-                    rhs: const_i32(1),
-                    ty: ScalarType::I32,
-                },
-            },
-            Statement::Assign {
-                place: Place::Local(lane_two_index),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Add,
-                    lhs: copy_local(candidate.outer_induction),
-                    rhs: const_i32(2),
-                    ty: ScalarType::I32,
-                },
-            },
-            Statement::Assign {
-                place: Place::Local(lane_three_index),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Add,
-                    lhs: copy_local(candidate.outer_induction),
-                    rhs: const_i32(LAST_LANE_OFFSET),
-                    ty: ScalarType::I32,
-                },
-            },
-            Statement::Assign {
-                place: Place::Local(candidate.outer_condition),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Lt,
-                    lhs: copy_local(lane_three_index),
-                    rhs: candidate.bound.clone(),
-                    ty: ScalarType::I32,
-                },
-            },
+    function.blocks.push(BasicBlock::switch_bool(
+        vec![
+            assign_i32_add_const(lane_one_index, candidate.outer_induction, 1),
+            assign_i32_add_const(lane_two_index, candidate.outer_induction, 2),
+            assign_i32_add_const(
+                lane_three_index,
+                candidate.outer_induction,
+                LAST_LANE_OFFSET,
+            ),
+            assign_i32_binary(
+                candidate.outer_condition,
+                MirBinaryOp::Lt,
+                copy_local(lane_three_index),
+                candidate.bound.clone(),
+            ),
         ],
-        terminator: Terminator::SwitchBool {
-            discr: copy_local(candidate.outer_condition),
-            false_target: cleanup_header,
-            true_target: group_preheader,
-        },
-    });
-    function.blocks.push(BasicBlock {
-        statements: group_initializers,
-        terminator: Terminator::Goto(group_inner_header),
-    });
-    function.blocks.push(BasicBlock {
-        statements: candidate.inner_condition_statements.clone(),
-        terminator: Terminator::SwitchBool {
-            discr: copy_local(candidate.inner_condition),
-            false_target: group_latch,
-            true_target: group_body,
-        },
-    });
-    function.blocks.push(BasicBlock {
-        statements: grouped_body_statements,
-        terminator: Terminator::Goto(group_inner_header),
-    });
-    lane_outputs.push(Statement::Assign {
-        place: Place::Local(candidate.outer_update_temp),
-        rvalue: Rvalue::Binary {
-            op: MirBinaryOp::Add,
-            lhs: copy_local(candidate.outer_induction),
-            rhs: const_i32(JAM_FACTOR),
-            ty: ScalarType::I32,
-        },
-    });
-    lane_outputs.push(Statement::Assign {
-        place: Place::Local(candidate.outer_induction),
-        rvalue: Rvalue::Use(copy_local(candidate.outer_update_temp)),
-    });
-    function.blocks.push(BasicBlock {
-        statements: lane_outputs,
-        terminator: Terminator::Goto(group_header),
-    });
-    function.blocks.push(BasicBlock {
-        statements: vec![
-            Statement::Assign {
-                place: Place::Local(cleanup_lane_one_index),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Add,
-                    lhs: copy_local(candidate.outer_induction),
-                    rhs: const_i32(1),
-                    ty: ScalarType::I32,
-                },
-            },
-            Statement::Assign {
-                place: Place::Local(candidate.outer_condition),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Lt,
-                    lhs: copy_local(cleanup_lane_one_index),
-                    rhs: candidate.bound.clone(),
-                    ty: ScalarType::I32,
-                },
-            },
+        copy_local(candidate.outer_condition),
+        cleanup_header,
+        group_preheader,
+    ));
+    function
+        .blocks
+        .push(BasicBlock::goto(group_initializers, group_inner_header));
+    function.blocks.push(BasicBlock::switch_bool(
+        candidate.inner_condition_statements.clone(),
+        copy_local(candidate.inner_condition),
+        group_latch,
+        group_body,
+    ));
+    function.blocks.push(BasicBlock::goto(
+        grouped_body_statements,
+        group_inner_header,
+    ));
+    lane_outputs.push(assign_i32_add_const(
+        candidate.outer_update_temp,
+        candidate.outer_induction,
+        JAM_FACTOR,
+    ));
+    lane_outputs.push(assign_copy(
+        candidate.outer_induction,
+        candidate.outer_update_temp,
+    ));
+    function
+        .blocks
+        .push(BasicBlock::goto(lane_outputs, group_header));
+    function.blocks.push(BasicBlock::switch_bool(
+        vec![
+            assign_i32_add_const(cleanup_lane_one_index, candidate.outer_induction, 1),
+            assign_i32_binary(
+                candidate.outer_condition,
+                MirBinaryOp::Lt,
+                copy_local(cleanup_lane_one_index),
+                candidate.bound.clone(),
+            ),
         ],
-        terminator: Terminator::SwitchBool {
-            discr: copy_local(candidate.outer_condition),
-            false_target: candidate.outer_header,
-            true_target: cleanup_preheader,
-        },
-    });
+        copy_local(candidate.outer_condition),
+        candidate.outer_header,
+        cleanup_preheader,
+    ));
     let mut cleanup_initializers = candidate.inner_initializers.clone();
-    cleanup_initializers.push(Statement::Assign {
-        place: Place::Local(lane_one_accumulator),
-        rvalue: Rvalue::Use(const_i32(0)),
-    });
-    function.blocks.push(BasicBlock {
-        statements: cleanup_initializers,
-        terminator: Terminator::Goto(cleanup_inner_header),
-    });
-    function.blocks.push(BasicBlock {
-        statements: candidate.inner_condition_statements,
-        terminator: Terminator::SwitchBool {
-            discr: copy_local(candidate.inner_condition),
-            false_target: cleanup_latch,
-            true_target: cleanup_body,
-        },
-    });
-    function.blocks.push(BasicBlock {
-        statements: cleanup_body_statements,
-        terminator: Terminator::Goto(cleanup_inner_header),
-    });
-    function.blocks.push(BasicBlock {
-        statements: vec![
+    cleanup_initializers.push(assign_i32_const(lane_one_accumulator, 0));
+    function
+        .blocks
+        .push(BasicBlock::goto(cleanup_initializers, cleanup_inner_header));
+    function.blocks.push(BasicBlock::switch_bool(
+        candidate.inner_condition_statements,
+        copy_local(candidate.inner_condition),
+        cleanup_latch,
+        cleanup_body,
+    ));
+    function.blocks.push(BasicBlock::goto(
+        cleanup_body_statements,
+        cleanup_inner_header,
+    ));
+    function.blocks.push(BasicBlock::goto(
+        vec![
             candidate.output,
             cleanup_lane_one_output,
-            Statement::Assign {
-                place: Place::Local(candidate.outer_update_temp),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Add,
-                    lhs: copy_local(candidate.outer_induction),
-                    rhs: const_i32(2),
-                    ty: ScalarType::I32,
-                },
-            },
-            Statement::Assign {
-                place: Place::Local(candidate.outer_induction),
-                rvalue: Rvalue::Use(copy_local(candidate.outer_update_temp)),
-            },
+            assign_i32_add_const(candidate.outer_update_temp, candidate.outer_induction, 2),
+            assign_copy(candidate.outer_induction, candidate.outer_update_temp),
         ],
         // The factor-four guard failed before entering this cleanup. After one
         // pair advances `j` by two, `j + 1` is the already-proved-false
         // `old_j + 3`, so this backedge can take the pair body at most once.
-        terminator: Terminator::Goto(cleanup_header),
-    });
+        cleanup_header,
+    ));
 
     let Some(preheader) = function.blocks.get_mut(candidate.outer_preheader) else {
         return Err(CompileError::new(
@@ -1709,10 +1641,10 @@ fn apply_pointwise_candidate(
         &cleanup_lane_factors,
         &cleanup_lane_addresses,
     );
-    let mut grouped_initializers = vec![Statement::Assign {
-        place: Place::Local(common_cursor),
-        rvalue: Rvalue::AddressOf(candidate.common_seed.clone()),
-    }];
+    let mut grouped_initializers = vec![assign_local(
+        common_cursor,
+        Rvalue::AddressOf(candidate.common_seed.clone()),
+    )];
     grouped_initializers.extend(build_pointwise_factor_materializations(
         &candidate,
         &grouped_lane_indices,
@@ -1724,10 +1656,10 @@ fn apply_pointwise_candidate(
         &grouped_lane_addresses,
     ));
     grouped_initializers.extend(candidate.inner_initializers.clone());
-    let mut cleanup_initializers = vec![Statement::Assign {
-        place: Place::Local(common_cursor),
-        rvalue: Rvalue::AddressOf(candidate.common_seed.clone()),
-    }];
+    let mut cleanup_initializers = vec![assign_local(
+        common_cursor,
+        Rvalue::AddressOf(candidate.common_seed.clone()),
+    )];
     cleanup_initializers.extend(build_pointwise_factor_materializations(
         &candidate,
         &cleanup_lane_indices,
@@ -1751,214 +1683,128 @@ fn apply_pointwise_candidate(
     // step-four/two updates are likewise dominated by successful checks for
     // lane three/one. This staged form is required for a non-zero `i + 1`
     // start: eagerly evaluating `j + 3` could overflow near i32::MAX.
-    function.blocks.push(BasicBlock {
-        statements: vec![Statement::Assign {
-            place: Place::Local(candidate.outer_condition),
-            rvalue: Rvalue::Binary {
-                op: MirBinaryOp::Lt,
-                lhs: copy_local(candidate.outer_induction),
-                rhs: candidate.bound.clone(),
-                ty: ScalarType::I32,
-            },
-        }],
-        terminator: Terminator::SwitchBool {
-            discr: copy_local(candidate.outer_condition),
-            false_target: candidate.outer_header,
-            true_target: group_lane_one_guard,
-        },
-    });
-    function.blocks.push(BasicBlock {
-        statements: vec![
-            Statement::Assign {
-                place: Place::Local(lane_one_index),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Add,
-                    lhs: copy_local(candidate.outer_induction),
-                    rhs: const_i32(1),
-                    ty: ScalarType::I32,
-                },
-            },
-            Statement::Assign {
-                place: Place::Local(candidate.outer_condition),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Lt,
-                    lhs: copy_local(lane_one_index),
-                    rhs: candidate.bound.clone(),
-                    ty: ScalarType::I32,
-                },
-            },
+    function.blocks.push(BasicBlock::switch_bool(
+        vec![assign_i32_binary(
+            candidate.outer_condition,
+            MirBinaryOp::Lt,
+            copy_local(candidate.outer_induction),
+            candidate.bound.clone(),
+        )],
+        copy_local(candidate.outer_condition),
+        candidate.outer_header,
+        group_lane_one_guard,
+    ));
+    function.blocks.push(BasicBlock::switch_bool(
+        vec![
+            assign_i32_add_const(lane_one_index, candidate.outer_induction, 1),
+            assign_i32_binary(
+                candidate.outer_condition,
+                MirBinaryOp::Lt,
+                copy_local(lane_one_index),
+                candidate.bound.clone(),
+            ),
         ],
-        terminator: Terminator::SwitchBool {
-            discr: copy_local(candidate.outer_condition),
-            false_target: candidate.outer_header,
-            true_target: group_lane_two_guard,
-        },
-    });
-    function.blocks.push(BasicBlock {
-        statements: vec![
-            Statement::Assign {
-                place: Place::Local(lane_two_index),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Add,
-                    lhs: copy_local(lane_one_index),
-                    rhs: const_i32(1),
-                    ty: ScalarType::I32,
-                },
-            },
-            Statement::Assign {
-                place: Place::Local(candidate.outer_condition),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Lt,
-                    lhs: copy_local(lane_two_index),
-                    rhs: candidate.bound.clone(),
-                    ty: ScalarType::I32,
-                },
-            },
+        copy_local(candidate.outer_condition),
+        candidate.outer_header,
+        group_lane_two_guard,
+    ));
+    function.blocks.push(BasicBlock::switch_bool(
+        vec![
+            assign_i32_add_const(lane_two_index, lane_one_index, 1),
+            assign_i32_binary(
+                candidate.outer_condition,
+                MirBinaryOp::Lt,
+                copy_local(lane_two_index),
+                candidate.bound.clone(),
+            ),
         ],
-        terminator: Terminator::SwitchBool {
-            discr: copy_local(candidate.outer_condition),
-            false_target: cleanup_header,
-            true_target: group_lane_three_guard,
-        },
-    });
-    function.blocks.push(BasicBlock {
-        statements: vec![
-            Statement::Assign {
-                place: Place::Local(lane_three_index),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Add,
-                    lhs: copy_local(lane_two_index),
-                    rhs: const_i32(1),
-                    ty: ScalarType::I32,
-                },
-            },
-            Statement::Assign {
-                place: Place::Local(candidate.outer_condition),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Lt,
-                    lhs: copy_local(lane_three_index),
-                    rhs: candidate.bound.clone(),
-                    ty: ScalarType::I32,
-                },
-            },
+        copy_local(candidate.outer_condition),
+        cleanup_header,
+        group_lane_three_guard,
+    ));
+    function.blocks.push(BasicBlock::switch_bool(
+        vec![
+            assign_i32_add_const(lane_three_index, lane_two_index, 1),
+            assign_i32_binary(
+                candidate.outer_condition,
+                MirBinaryOp::Lt,
+                copy_local(lane_three_index),
+                candidate.bound.clone(),
+            ),
         ],
-        terminator: Terminator::SwitchBool {
-            discr: copy_local(candidate.outer_condition),
-            false_target: cleanup_header,
-            true_target: group_preheader,
-        },
-    });
-    function.blocks.push(BasicBlock {
-        statements: grouped_initializers,
-        terminator: Terminator::Goto(group_inner_header),
-    });
-    function.blocks.push(BasicBlock {
-        statements: candidate.inner_condition_statements.clone(),
-        terminator: Terminator::SwitchBool {
-            discr: copy_local(candidate.inner_condition),
-            false_target: group_latch,
-            true_target: group_body,
-        },
-    });
-    function.blocks.push(BasicBlock {
-        statements: grouped_body_statements,
-        terminator: Terminator::Goto(group_inner_header),
-    });
-    function.blocks.push(BasicBlock {
-        statements: vec![
-            Statement::Assign {
-                place: Place::Local(candidate.outer_update_temp),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Add,
-                    lhs: copy_local(candidate.outer_induction),
-                    rhs: const_i32(JAM_FACTOR),
-                    ty: ScalarType::I32,
-                },
-            },
-            Statement::Assign {
-                place: Place::Local(candidate.outer_induction),
-                rvalue: Rvalue::Use(copy_local(candidate.outer_update_temp)),
-            },
+        copy_local(candidate.outer_condition),
+        cleanup_header,
+        group_preheader,
+    ));
+    function
+        .blocks
+        .push(BasicBlock::goto(grouped_initializers, group_inner_header));
+    function.blocks.push(BasicBlock::switch_bool(
+        candidate.inner_condition_statements.clone(),
+        copy_local(candidate.inner_condition),
+        group_latch,
+        group_body,
+    ));
+    function.blocks.push(BasicBlock::goto(
+        grouped_body_statements,
+        group_inner_header,
+    ));
+    function.blocks.push(BasicBlock::goto(
+        vec![
+            assign_i32_add_const(
+                candidate.outer_update_temp,
+                candidate.outer_induction,
+                JAM_FACTOR,
+            ),
+            assign_copy(candidate.outer_induction, candidate.outer_update_temp),
         ],
-        terminator: Terminator::Goto(group_header),
-    });
-    function.blocks.push(BasicBlock {
-        statements: vec![Statement::Assign {
-            place: Place::Local(candidate.outer_condition),
-            rvalue: Rvalue::Binary {
-                op: MirBinaryOp::Lt,
-                lhs: copy_local(candidate.outer_induction),
-                rhs: candidate.bound.clone(),
-                ty: ScalarType::I32,
-            },
-        }],
-        terminator: Terminator::SwitchBool {
-            discr: copy_local(candidate.outer_condition),
-            false_target: candidate.outer_header,
-            true_target: cleanup_lane_one_guard,
-        },
-    });
-    function.blocks.push(BasicBlock {
-        statements: vec![
-            Statement::Assign {
-                place: Place::Local(cleanup_lane_one_index),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Add,
-                    lhs: copy_local(candidate.outer_induction),
-                    rhs: const_i32(1),
-                    ty: ScalarType::I32,
-                },
-            },
-            Statement::Assign {
-                place: Place::Local(candidate.outer_condition),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Lt,
-                    lhs: copy_local(cleanup_lane_one_index),
-                    rhs: candidate.bound.clone(),
-                    ty: ScalarType::I32,
-                },
-            },
+        group_header,
+    ));
+    function.blocks.push(BasicBlock::switch_bool(
+        vec![assign_i32_binary(
+            candidate.outer_condition,
+            MirBinaryOp::Lt,
+            copy_local(candidate.outer_induction),
+            candidate.bound.clone(),
+        )],
+        copy_local(candidate.outer_condition),
+        candidate.outer_header,
+        cleanup_lane_one_guard,
+    ));
+    function.blocks.push(BasicBlock::switch_bool(
+        vec![
+            assign_i32_add_const(cleanup_lane_one_index, candidate.outer_induction, 1),
+            assign_i32_binary(
+                candidate.outer_condition,
+                MirBinaryOp::Lt,
+                copy_local(cleanup_lane_one_index),
+                candidate.bound.clone(),
+            ),
         ],
-        terminator: Terminator::SwitchBool {
-            discr: copy_local(candidate.outer_condition),
-            false_target: candidate.outer_header,
-            true_target: cleanup_preheader,
-        },
-    });
-    function.blocks.push(BasicBlock {
-        statements: cleanup_initializers,
-        terminator: Terminator::Goto(cleanup_inner_header),
-    });
-    function.blocks.push(BasicBlock {
-        statements: candidate.inner_condition_statements,
-        terminator: Terminator::SwitchBool {
-            discr: copy_local(candidate.inner_condition),
-            false_target: cleanup_latch,
-            true_target: cleanup_body,
-        },
-    });
-    function.blocks.push(BasicBlock {
-        statements: cleanup_body_statements,
-        terminator: Terminator::Goto(cleanup_inner_header),
-    });
-    function.blocks.push(BasicBlock {
-        statements: vec![
-            Statement::Assign {
-                place: Place::Local(candidate.outer_update_temp),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Add,
-                    lhs: copy_local(candidate.outer_induction),
-                    rhs: const_i32(2),
-                    ty: ScalarType::I32,
-                },
-            },
-            Statement::Assign {
-                place: Place::Local(candidate.outer_induction),
-                rvalue: Rvalue::Use(copy_local(candidate.outer_update_temp)),
-            },
+        copy_local(candidate.outer_condition),
+        candidate.outer_header,
+        cleanup_preheader,
+    ));
+    function
+        .blocks
+        .push(BasicBlock::goto(cleanup_initializers, cleanup_inner_header));
+    function.blocks.push(BasicBlock::switch_bool(
+        candidate.inner_condition_statements,
+        copy_local(candidate.inner_condition),
+        cleanup_latch,
+        cleanup_body,
+    ));
+    function.blocks.push(BasicBlock::goto(
+        cleanup_body_statements,
+        cleanup_inner_header,
+    ));
+    function.blocks.push(BasicBlock::goto(
+        vec![
+            assign_i32_add_const(candidate.outer_update_temp, candidate.outer_induction, 2),
+            assign_copy(candidate.outer_induction, candidate.outer_update_temp),
         ],
-        terminator: Terminator::Goto(cleanup_header),
-    });
+        cleanup_header,
+    ));
 
     let Some(preheader) = function.blocks.get_mut(candidate.outer_preheader) else {
         return Err(CompileError::new(

@@ -178,6 +178,32 @@ pub fn assign_local(local: LocalId, rvalue: Rvalue) -> Statement {
     }
 }
 
+pub fn assign_copy(destination: LocalId, source: LocalId) -> Statement {
+    assign_local(destination, rvalue_use(copy_local(source)))
+}
+
+pub fn assign_i32_const(destination: LocalId, value: i32) -> Statement {
+    assign_local(destination, rvalue_i32_const(value))
+}
+
+pub fn assign_i32_binary(
+    destination: LocalId,
+    op: MirBinaryOp,
+    lhs: Operand,
+    rhs: Operand,
+) -> Statement {
+    assign_local(destination, binary_i32(op, lhs, rhs))
+}
+
+pub fn assign_i32_add_const(destination: LocalId, source: LocalId, amount: i32) -> Statement {
+    assign_i32_binary(
+        destination,
+        MirBinaryOp::Add,
+        copy_local(source),
+        const_i32(amount),
+    )
+}
+
 pub fn binary_i32(op: MirBinaryOp, lhs: Operand, rhs: Operand) -> Rvalue {
     Rvalue::Binary {
         op,

@@ -154,6 +154,31 @@ pub struct BasicBlock {
     pub terminator: Terminator,
 }
 
+impl BasicBlock {
+    pub fn goto(statements: Vec<Statement>, target: BasicBlockId) -> Self {
+        Self {
+            statements,
+            terminator: Terminator::Goto(target),
+        }
+    }
+
+    pub fn switch_bool(
+        statements: Vec<Statement>,
+        discr: Operand,
+        false_target: BasicBlockId,
+        true_target: BasicBlockId,
+    ) -> Self {
+        Self {
+            statements,
+            terminator: Terminator::SwitchBool {
+                discr,
+                false_target,
+                true_target,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Place {
     Local(LocalId),
