@@ -10,6 +10,8 @@ pub mod loop_facts;
 pub mod loop_shape;
 #[path = "core/remap.rs"]
 pub mod remap;
+#[path = "core/scalar_transfer.rs"]
+pub(crate) mod scalar_transfer;
 #[path = "core/text.rs"]
 pub mod text;
 #[path = "core/visit.rs"]

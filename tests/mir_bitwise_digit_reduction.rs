@@ -1,14 +1,14 @@
 #![allow(clippy::panic)]
 
 use starlight_compiler::build_mir;
-use starlight_compiler::hir::ScalarType;
+use starlight_compiler::hir::{ConstValue, ScalarType};
 use starlight_compiler::mir::analysis::{Cfg, DominatorTree, LoopInfo};
 use starlight_compiler::mir::pass_manager::MirPassContext;
 use starlight_compiler::mir::passes::loop_bitwise_digit_reduction::LoopBitwiseDigitReduction;
 use starlight_compiler::mir::passes::loop_group::{LoopOptimizerPipeline, ScalarCleanupPipeline};
 use starlight_compiler::mir::{
-    BasicBlock, MirBinaryOp, MirFunction, MirPass, MirProgram, Rvalue, Statement, Terminator,
-    verify_mir_program,
+    BasicBlock, LocalDecl, LocalKind, MirBinaryOp, MirFunction, MirPass, MirProgram, MirType,
+    Operand, Place, Rvalue, Statement, Terminator, verify_mir_program,
 };
 
 const PASS_NAME: &str = "loop-bitwise-digit-reduction";
@@ -133,6 +133,38 @@ fn collapses_equivalent_reordered_digit_dataflow() {
         assert_eq!(natural_loop_count(function_named(&program, name)), 0);
     }
     verify(&program, "reordered digit dataflow rewrite");
+}
+
+#[test]
+fn collapses_digit_reduction_with_dead_scalar_noise() {
+    let mut program = prepare_program(&digit_source(32, false));
+    for name in ["digit_and", "digit_or"] {
+        insert_dead_binary(&mut program, name, MirBinaryOp::Add, 25);
+    }
+    verify(&program, "digit reduction with dead scalar noise fixture");
+
+    let context = run_digit_reduction(&mut program);
+
+    assert_eq!(context.stats.counter(PASS_NAME, "collapsed_loops"), 2);
+    for name in ["digit_and", "digit_or"] {
+        assert_eq!(natural_loop_count(function_named(&program, name)), 0);
+    }
+    verify(&program, "digit reduction with dead scalar noise rewrite");
+}
+
+#[test]
+fn rejects_digit_reduction_with_potentially_trapping_noise() {
+    let mut program = prepare_program(&digit_source(32, false));
+    for name in ["digit_and", "digit_or"] {
+        insert_dead_binary(&mut program, name, MirBinaryOp::Div, 0);
+    }
+    let before = format!("{program:#?}");
+
+    let context = run_digit_reduction(&mut program);
+
+    assert_eq!(context.stats.counter(PASS_NAME, "collapsed_loops"), 0);
+    assert_eq!(format!("{program:#?}"), before);
+    verify(&program, "potentially trapping scalar noise rejection");
 }
 
 #[test]
@@ -452,6 +484,36 @@ fn binary_op_count(function: &MirFunction, expected: MirBinaryOp) -> usize {
             )
         })
         .count()
+}
+
+fn insert_dead_binary(program: &mut MirProgram, name: &str, op: MirBinaryOp, rhs: i32) {
+    let latch = natural_loop_info(function_named(program, name)).loops[0]
+        .unique_latch()
+        .unwrap_or_else(|| panic!("expected canonical digit loop"));
+    let function = function_named_mut(program, name);
+    let noise = function.locals.push(LocalDecl {
+        name: Some(".digit.noise".to_string()),
+        ty: MirType::I32,
+        object: None,
+        kind: LocalKind::Temp,
+    });
+    function
+        .blocks
+        .get_mut(latch)
+        .unwrap_or_else(|| panic!("missing digit loop body"))
+        .statements
+        .insert(
+            0,
+            Statement::Assign {
+                place: Place::Local(noise),
+                rvalue: Rvalue::Binary {
+                    op,
+                    lhs: Operand::Const(ConstValue::I32(17)),
+                    rhs: Operand::Const(ConstValue::I32(rhs)),
+                    ty: ScalarType::I32,
+                },
+            },
+        );
 }
 
 fn verify(program: &MirProgram, stage: &str) {

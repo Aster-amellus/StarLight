@@ -1271,17 +1271,24 @@ RISC-V backend: target-specific peephole and ABI lowering
   `STARLIGHT_DISABLE_LOOP_BRANCHLESS_REDUCTION` 独立二分；
 - `LoopBitwiseDigitReduction` / `loop-bitwise-digit-reduction`：在 loop optimizer
   已完成 branchless reduction 和标量 cleanup 后，识别正的常量轮数 signed i32
-  二进制 digit AND/OR 归约。原循环必须从 `counter=N>0`、`result=0`、`power=1`
-  开始，每轮按同一旧值执行 `% 2` 和 `/ 2`，以 `remainder == 1` 得到规范 0/1
-  predicate，经 `bitand`/`bitor`、负掩码和 `power << 1` 累加；CFG 还必须是唯一
-  goto preheader、单 header/body/backedge 且 body 无侧入口。SysY signed remainder
+  二进制 digit AND/OR 归约。共享 `ScalarBlockTransfer` 按程序顺序把 straight-line
+  block 符号执行为“block-entry local → block-exit value”的纯 i32 expression DAG；
+  copy chain 直接合并为同一 value，因而 matcher 消费 recurrence 方程而不是语句
+  数量、临时变量名或固定 statement index。该 transfer 拒绝 load/store、Move、
+  cast 和可能 trap 的 div/rem，但允许不影响方程的 dead total scalar expression。
+  原循环必须从 `counter=N>0`、`result=0`、`power=1` 开始，并满足
+  `x' = x / 2`、`power' = power << 1` 与
+  `result' = result + (power & -combine(x % 2 == 1, y % 2 == 1))`；
+  CFG 还必须是唯一 goto preheader、单 header/body/backedge 且 body 无侧入口。
+  SysY signed remainder
   使负数每一位只可能为 0 或 -1，因此闭式不是直接对原输入做位运算，而是先计算
   `nonnegative_mask(x) & x`，再做 AND/OR；`N<32` 时再与
   `(1<<N)-1` 的低位 mask 相与，`N>=32` 时使用完整 i32 结果，这也覆盖 `INT_MIN`。
   除 result 外，所有
   loop-defined scalar 都必须在 exit 后先定义后读且不得 address-taken，否则拒绝；
-  非正常量轮数、XOR、额外 statement/call/memory effect 和多 latch 同样拒绝。rewrite
-  复用六个已证明死亡的循环临时量，不增加 local，并清除不可达 header/body；寄存器
+  非正常量轮数、XOR、call/memory effect 和多 latch 同样拒绝。rewrite
+  复用已证明 exit-dead 的两个输入与 power，不增加 local，并清除不可达
+  header/body；寄存器
   压力由开关 A/B 的 GreedyRA 统计单独验证。huffman-01 的 on/off 5×3 QEMU
   wall-time 从 106.678ms 降到 42.881ms（耗时 -59.8%，约 2.49×），最终版同编译器
   开关 A/B 的静态汇编从 686 条降到 569 条，所有函数保持 0 spill/reload/store；可用

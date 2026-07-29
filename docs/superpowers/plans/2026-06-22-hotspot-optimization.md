@@ -422,6 +422,42 @@ Admission and validation:
   both deltas are below 2%;
 - targeted LoopValueContract, loop-overwrite, and repeat-overwrite tests pass.
 
+## 2026-07-29 Scalar Transfer Digit-Fold Refactor
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct attribution
+baseline for this stage is `5d7d2cd refactor(mir): share loop-defined value
+contract`.
+
+The 735-line bitwise digit pass encoded two quotient lanes as fourteen named
+statement roles, enforced their pairwise order, and required six exact scratch
+locals. Disabling it was not admissible: only `crc*` and `huffman-*` changed,
+but `huffman-01` QEMU wall time regressed from `27.050 ms` to `88.347 ms`
+(`3.27x` slower), with `+183` static instructions, `+12` branches, `+3` calls,
+and `+3` loads.
+
+The retained replacement adds a general `ScalarBlockTransfer` that symbolically
+executes one straight-line block into an i32 expression DAG. Copies alias their
+producer, while non-scalar memory effects, moves, casts, and potentially
+trapping division/remainder reject. The digit fold now recognizes recurrence
+equations over block-entry and block-exit values; dead total scalar expressions
+and independent statement order no longer affect discovery. `LoopValueContract`
+proves the two quotient inputs and power recurrence dead at exit, so the summary
+uses them as storage instead of requiring six syntactic scratch temporaries.
+
+Admission and validation:
+
+- target metric: retain the measured huffman runtime mechanism while replacing
+  statement-template recognition with reusable scalar-transfer infrastructure;
+- positive/negative/pressure set: `crc1`, a zero-divisor dead-expression
+  rejection, and `huffman-01`;
+- all 60 performance inputs pass MIR/SSA/LIR verification, retain the same
+  `21` collapsed loops and `672` eliminated iterations, and emit assembly
+  byte-identical to `5d7d2cd`;
+- three 60-case pass-stat runs total `1433/1440/1463 us` (median `1440 us`)
+  versus `1393 us`, a `3.4%` pass-local increase below the 5% abort threshold;
+- production Rust falls from `59902` to `59853` lines. The pass itself falls
+  from `735` to `544` lines while the reusable transfer adds `140` lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:
