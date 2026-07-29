@@ -5,7 +5,7 @@ use starlight_compiler::hir::ScalarType;
 use starlight_compiler::mir::analysis::{Cfg, DominatorTree, LoopInfo};
 use starlight_compiler::mir::pass_manager::MirPassContext;
 use starlight_compiler::mir::passes::loop_bitwise_digit_reduction::LoopBitwiseDigitReduction;
-use starlight_compiler::mir::passes::loop_group::LoopOptimizerPipeline;
+use starlight_compiler::mir::passes::loop_group::{LoopOptimizerPipeline, ScalarCleanupPipeline};
 use starlight_compiler::mir::{
     BasicBlock, MirBinaryOp, MirFunction, MirPass, MirProgram, Rvalue, Statement, Terminator,
     verify_mir_program,
@@ -301,6 +301,11 @@ fn prepare_program(source: &str) -> MirProgram {
         Ok(program) => program,
         Err(error) => panic!("failed to build MIR fixture: {error}"),
     };
+    run_pass(
+        &mut ScalarCleanupPipeline,
+        &mut program,
+        "scalar cleanup preparation",
+    );
     run_pass(
         &mut LoopOptimizerPipeline,
         &mut program,

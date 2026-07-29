@@ -6,8 +6,9 @@ use crate::mir::analysis::loop_access::LoopAccessAnalysis;
 use crate::mir::analysis::memory_ssa::MemorySsaLite;
 use crate::mir::analysis::range::RangeFacts;
 use crate::mir::analysis::scev::ScevAnalysis;
-use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, LoopNestAnalysis};
-use crate::mir::pass_manager::{AnalysisSet, MirAnalysisKind, MirPassContext, PreservedAnalyses};
+use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, LoopNestAnalysis, NaturalLoop};
+use crate::mir::core::loop_shape::{CountedLoop, analyze_counted_loop};
+use crate::mir::pass_manager::{MirPassContext, PassOutcome};
 use crate::mir::passes::counters::PassCounters;
 use crate::mir::{MirFunction, MirProgram};
 
@@ -80,7 +81,6 @@ impl ChangeSet {
 
     pub const fn address_values() -> Self {
         Self {
-            scalar_values: true,
             address_values: true,
             ..Self::none()
         }
@@ -88,8 +88,6 @@ impl ChangeSet {
 
     pub const fn memory() -> Self {
         Self {
-            scalar_values: true,
-            address_values: true,
             memory_effects: true,
             ..Self::none()
         }
@@ -98,9 +96,6 @@ impl ChangeSet {
     pub const fn cfg() -> Self {
         Self {
             cfg: true,
-            scalar_values: true,
-            address_values: true,
-            memory_effects: true,
             ..Self::none()
         }
     }
@@ -116,6 +111,17 @@ impl ChangeSet {
         Self {
             function_list: true,
             ..Self::none()
+        }
+    }
+
+    pub const fn all() -> Self {
+        Self {
+            cfg: true,
+            scalar_values: true,
+            address_values: true,
+            memory_effects: true,
+            locals: true,
+            function_list: true,
         }
     }
 
@@ -139,35 +145,15 @@ impl ChangeSet {
         }
     }
 
-    pub fn preserved(self) -> PreservedAnalyses {
-        if self.is_empty() {
-            return PreservedAnalyses::All;
-        }
-
-        let only_scalar_values = self.scalar_values
-            && !(self.cfg
-                || self.address_values
-                || self.memory_effects
-                || self.locals
-                || self.function_list);
-        if only_scalar_values {
-            return PreservedAnalyses::Some(AnalysisSet::new([
-                MirAnalysisKind::Cfg,
-                MirAnalysisKind::DominatorTree,
-                MirAnalysisKind::LoopInfo,
-                MirAnalysisKind::LoopNest,
-                MirAnalysisKind::AliasFacts,
-            ]));
-        }
-
-        PreservedAnalyses::None
+    pub const fn preserved(self) -> PassOutcome {
+        PassOutcome::program(self)
     }
 
-    pub fn preserved_if(self, changed: bool) -> PreservedAnalyses {
+    pub const fn preserved_if(self, changed: bool) -> PassOutcome {
         if changed {
             self.preserved()
         } else {
-            PreservedAnalyses::All
+            PassOutcome::All
         }
     }
 }
@@ -299,6 +285,32 @@ impl AnalysisSnapshot {
         self.scev.as_ref().expect("pass requested scev analysis")
     }
 
+    pub fn counted_loop(
+        &self,
+        function: &MirFunction,
+        natural_loop: &NaturalLoop,
+    ) -> Option<CountedLoop> {
+        analyze_counted_loop(function, self.cfg(), natural_loop, self.scev())
+    }
+
+    pub fn forward_lt_loop(
+        &self,
+        function: &MirFunction,
+        natural_loop: &NaturalLoop,
+    ) -> Option<CountedLoop> {
+        let counted = self.counted_loop(function, natural_loop)?;
+        counted.has_forward_lt_guard().then_some(counted)
+    }
+
+    pub fn exact_forward_lt_loop(
+        &self,
+        function: &MirFunction,
+        natural_loop: &NaturalLoop,
+    ) -> Option<CountedLoop> {
+        let counted = self.forward_lt_loop(function, natural_loop)?;
+        counted.has_exact_forward_lt_guard().then_some(counted)
+    }
+
     pub fn memory(&self) -> &MemorySsaLite {
         self.memory
             .as_ref()
@@ -326,28 +338,19 @@ impl FunctionPassDriver {
             &AnalysisSnapshot,
             &mut PassCounters,
         ) -> Result<ChangeSet, CompileError>,
-    ) -> Result<PreservedAnalyses, CompileError> {
-        let snapshots = program
-            .functions
-            .iter()
-            .map(|function| (function.symbol, ctx.snapshot_function(function, self.usage)))
-            .collect::<BTreeMap<_, _>>();
-
-        let mut total_change = ChangeSet::none();
+    ) -> Result<PassOutcome, CompileError> {
+        let mut changes = BTreeMap::new();
         let mut counters = PassCounters::default();
 
         for function in &mut program.functions {
-            let Some(snapshot) = snapshots.get(&function.symbol) else {
-                return Err(CompileError::new(format!(
-                    "internal error: missing analysis snapshot for function #{}",
-                    function.symbol.raw()
-                )));
-            };
-            let change = run_function(function, snapshot, &mut counters)?;
-            total_change = total_change.union(change);
+            let snapshot = ctx.snapshot_function(function, self.usage);
+            let change = run_function(function, &snapshot, &mut counters)?;
+            if !change.is_empty() {
+                changes.insert(function.symbol, change);
+            }
         }
 
         counters.record(self.pass_info.name, ctx);
-        Ok(total_change.preserved())
+        Ok(PassOutcome::functions(changes))
     }
 }

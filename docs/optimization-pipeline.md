@@ -7,7 +7,7 @@ not implementation maturity.
 ## Naming
 
 Public pass IDs, stats keys, documentation headings, and new debug filters use
-canonical names such as `licm`, `loop-reduce`, `indvars`, `scalar-evolution`,
+canonical names such as `licm`, `loop-reduce`, `scalar-evolution`,
 `loop-accesses`, `memoryssa`, `dse`, `machine-scheduler`, and
 `machine-block-placement`.
 
@@ -20,31 +20,35 @@ for compatibility with existing scripts.
 
 The MIR `-O1` route is intentionally phase-structured:
 
-1. Canonicalization prelude.
-2. IPO cleanup.
-3. Scalar cleanup.
-4. Aggregate and repeated-region cleanup (`LoopRepeatOverwriteElim`, bounded SROA).
-5. Memory cleanup.
-6. Loop optimizer.
-7. Late cleanup.
+1. Canonicalization prelude and IPO cleanup.
+2. A bounded scalar-cleanup fixed point.
+3. Repeated-region recognition and one memory-cleanup group.
+4. Loop simplification, global-value hoisting, LICM, and tail-exit cleanup.
+5. Stencil versioning and the branch/jam transforms. Expensive memory cleanup
+   is repeated only when stencil versioning changed MIR.
+6. `LoopStrengthReduce`, then `SimpleLoopUnroll`, carried-store forwarding, and
+   loop pure-call CSE. Strength reduction runs before factor unrolling so SCEV
+   consumes the canonical single-step induction instead of a duplicated update
+   chain.
+7. Post-loop scalar/global transforms and one late load-CSE/materialization
+   group.
 
-The aggressive multi-loop route extends this foundation in this order:
+There is no whole-loop-pipeline fixed point. Structural transforms request
+focused scalar cleanup and loop simplification only when their outcome reports
+a relevant change. Local CSE runs once after the scalar fixed point because
+cycling it with copy propagation would repeatedly create and remove the same
+reuse copy.
 
-1. `LoopNestAnalysis`.
-2. `ScalarEvolution`.
-3. `LoopAccessAnalysis`.
-4. `DependenceAnalysis`.
-5. `LoopStrengthReduce` driven by affine access facts and hot-loop counters.
-6. Dependence-gated `LoopInterchange`, `LoopTiling`, and `LoopUnrollAndJam`.
-7. Machine optimization: `MachineCombiner`, `GreedyRegisterAllocator`,
-   `MachineScheduler`, `MachineBlockPlacement`, `BranchFolder`, and
-   `PeepholeOptimizer`.
+The production loop-analysis path uses `LoopNestAnalysis`, `ScalarEvolution`,
+`LoopAccessAnalysis`, alias/range facts, and bounded pressure models. Machine
+optimization then applies target combines, greedy register allocation, the
+local load-use scheduler, block placement, branch folding, and peepholes.
 
-Presburger-backed dependence checks and a polyhedral scheduler are optional
-extensions behind the same `LoopAccessAnalysis` and `DependenceAnalysis`
-interfaces. They must reject when the affine model is incomplete. RVV support is
-reserved behind VPlan-like loop metadata and must keep RVV emission disabled
-until the contest rules for the active stage allow it.
+The former Presburger-backed dependence checks and polyhedral scheduler are
+preserved on `experiment/polyhedral-8aa3a3e`; they are not part of the production
+pipeline because their benchmark return did not justify their code and compile
+time cost. RVV support is reserved behind VPlan-like loop metadata and must keep
+RVV emission disabled until the contest rules for the active stage allow it.
 
 ## Contest Compliance
 

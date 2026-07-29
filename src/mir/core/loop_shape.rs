@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::error::CompileError;
-use crate::hir::ConstValue;
+use crate::hir::{ConstValue, ScalarType};
+use crate::mir::analysis::scev::{ScevAnalysis, ScevValue};
 use crate::mir::analysis::{Cfg, NaturalLoop};
 use crate::mir::core::loop_facts::loop_assigned_local_counts;
 use crate::mir::{
@@ -20,6 +21,184 @@ pub struct CanonicalLoopShape {
     pub header: BasicBlockId,
     pub latch: BasicBlockId,
     pub backedge: BasicBlockId,
+}
+
+/// Normalized scalar control for one natural loop.
+///
+/// `predicate` compares `induction` against `bound` on the edge entering
+/// `body`. Original operand order and branch polarity are retained so a
+/// transform can deliberately require a narrower source shape.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CountedLoop {
+    pub preheader: BasicBlockId,
+    pub header: BasicBlockId,
+    pub latch: BasicBlockId,
+    pub body: BasicBlockId,
+    pub exit: BasicBlockId,
+    pub induction: LocalId,
+    pub comparison: LocalId,
+    pub comparison_statement: usize,
+    pub condition: LocalId,
+    pub condition_form: LoopConditionForm,
+    pub guard_suffix_is_exact: bool,
+    pub start: ScevValue,
+    pub step: i32,
+    pub predicate: MirBinaryOp,
+    pub bound: Operand,
+    pub original_predicate: MirBinaryOp,
+    pub induction_on_lhs: bool,
+    pub body_on_true: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopConditionForm {
+    Direct,
+    Copy,
+    NeZero,
+}
+
+impl CountedLoop {
+    pub fn has_forward_lt_guard(&self) -> bool {
+        self.original_predicate == MirBinaryOp::Lt && self.induction_on_lhs && self.body_on_true
+    }
+
+    pub fn has_exact_forward_lt_guard(&self) -> bool {
+        self.comparison_statement == 0 && self.guard_suffix_is_exact && self.has_forward_lt_guard()
+    }
+
+    pub fn has_zero_start_unit_step(&self) -> bool {
+        self.step == 1 && self.start == ScevValue::ConstI32(0)
+    }
+
+    pub fn has_zero_start_unit_step_from(&self, preheader: BasicBlockId) -> bool {
+        self.preheader == preheader && self.has_zero_start_unit_step()
+    }
+}
+
+/// Recognizes normalized counted control for exactly one requested loop.
+///
+/// SCEV owns recurrence facts; this query combines them with CFG shape only
+/// when a transform actually needs counted-loop legality.
+pub fn analyze_counted_loop(
+    function: &MirFunction,
+    cfg: &Cfg,
+    natural_loop: &NaturalLoop,
+    scev: &ScevAnalysis,
+) -> Option<CountedLoop> {
+    let loop_blocks = loop_block_set(natural_loop);
+    let preheader = unique_goto_preheader(function, cfg, natural_loop)?;
+    let block = function.blocks.get(natural_loop.header)?;
+    let Terminator::SwitchBool {
+        discr,
+        false_target,
+        true_target,
+    } = &block.terminator
+    else {
+        return None;
+    };
+    let branch_condition = copied_local(discr)?;
+
+    let (body, exit, body_on_true) = match (
+        loop_blocks.contains(true_target),
+        loop_blocks.contains(false_target),
+    ) {
+        (true, false) => (*true_target, *false_target, true),
+        (false, true) => (*false_target, *true_target, false),
+        _ => return None,
+    };
+
+    let (
+        comparison_statement,
+        comparison_result,
+        condition,
+        condition_form,
+        guard_suffix_is_exact,
+        original_predicate,
+        induction,
+        bound,
+        induction_on_lhs,
+    ) = block
+        .statements
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, statement)| {
+            let Statement::Assign {
+                place: Place::Local(comparison_result),
+                rvalue:
+                    Rvalue::Binary {
+                        op,
+                        lhs,
+                        rhs,
+                        ty: ScalarType::I32,
+                    },
+            } = statement
+            else {
+                return None;
+            };
+            if !is_comparison(*op) {
+                return None;
+            }
+            let (condition_form, guard_suffix_is_exact) = normalized_condition(
+                &block.statements[index + 1..],
+                *comparison_result,
+                branch_condition,
+            )?;
+            let lhs_induction = copied_local(lhs)
+                .filter(|local| scev.add_rec(natural_loop.header, *local).is_some());
+            let rhs_induction = copied_local(rhs)
+                .filter(|local| scev.add_rec(natural_loop.header, *local).is_some());
+            let (induction, bound, induction_on_lhs) = match (lhs_induction, rhs_induction) {
+                (Some(induction), None) => (induction, rhs.clone(), true),
+                (None, Some(induction)) => (induction, lhs.clone(), false),
+                _ => return None,
+            };
+            matches!(bound, Operand::Const(ConstValue::I32(_)) | Operand::Copy(_)).then_some((
+                index,
+                *comparison_result,
+                branch_condition,
+                condition_form,
+                guard_suffix_is_exact,
+                *op,
+                induction,
+                bound,
+                induction_on_lhs,
+            ))
+        })?;
+
+    let add_rec = scev.add_rec(natural_loop.header, induction)?;
+    if add_rec.latch != natural_loop.latch || add_rec.step == 0 {
+        return None;
+    }
+    let mut predicate = if induction_on_lhs {
+        original_predicate
+    } else {
+        swap_comparison(original_predicate)?
+    };
+    if !body_on_true {
+        predicate = invert_comparison(predicate)?;
+    }
+
+    Some(CountedLoop {
+        preheader,
+        header: natural_loop.header,
+        latch: natural_loop.latch,
+        body,
+        exit,
+        induction,
+        comparison: comparison_result,
+        comparison_statement,
+        condition,
+        condition_form,
+        guard_suffix_is_exact,
+        start: add_rec.start.clone(),
+        step: add_rec.step,
+        predicate,
+        bound,
+        original_predicate,
+        induction_on_lhs,
+        body_on_true,
+    })
 }
 
 pub fn unique_goto_preheader(
@@ -232,5 +411,105 @@ fn operand_i32(operand: &Operand) -> Option<i32> {
     match operand {
         Operand::Const(ConstValue::I32(value)) => Some(*value),
         Operand::Const(ConstValue::F32(_)) | Operand::Copy(_) | Operand::Move(_) => None,
+    }
+}
+
+fn normalized_condition(
+    tail: &[Statement],
+    comparison: LocalId,
+    branch_condition: LocalId,
+) -> Option<(LoopConditionForm, bool)> {
+    if branch_condition == comparison {
+        return (!tail
+            .iter()
+            .any(|statement| statement_defines_local(statement, comparison)))
+        .then_some((LoopConditionForm::Direct, tail.is_empty()));
+    }
+    match tail {
+        [
+            Statement::Assign {
+                place: Place::Local(condition),
+                rvalue: Rvalue::Use(source),
+            },
+        ] if *condition == branch_condition && copied_local(source) == Some(comparison) => {
+            Some((LoopConditionForm::Copy, true))
+        }
+        [
+            Statement::Assign {
+                place: Place::Local(condition),
+                rvalue:
+                    Rvalue::Binary {
+                        op: MirBinaryOp::Ne,
+                        lhs,
+                        rhs,
+                        ty: ScalarType::I32,
+                    },
+            },
+        ] if *condition == branch_condition
+            && ((copied_local(lhs) == Some(comparison) && operand_i32(rhs) == Some(0))
+                || (copied_local(rhs) == Some(comparison) && operand_i32(lhs) == Some(0))) =>
+        {
+            Some((LoopConditionForm::NeZero, true))
+        }
+        _ => None,
+    }
+}
+
+fn statement_defines_local(statement: &Statement, local: LocalId) -> bool {
+    matches!(
+        statement,
+        Statement::Assign {
+            place: Place::Local(destination),
+            ..
+        } | Statement::ZeroInit {
+            place: Place::Local(destination),
+            ..
+        } if *destination == local
+    )
+}
+
+fn copied_local(operand: &Operand) -> Option<LocalId> {
+    let Operand::Copy(place) = operand else {
+        return None;
+    };
+    let Place::Local(local) = place.as_ref() else {
+        return None;
+    };
+    Some(*local)
+}
+
+const fn is_comparison(op: MirBinaryOp) -> bool {
+    matches!(
+        op,
+        MirBinaryOp::Eq
+            | MirBinaryOp::Ne
+            | MirBinaryOp::Lt
+            | MirBinaryOp::Le
+            | MirBinaryOp::Gt
+            | MirBinaryOp::Ge
+    )
+}
+
+const fn swap_comparison(op: MirBinaryOp) -> Option<MirBinaryOp> {
+    match op {
+        MirBinaryOp::Eq => Some(MirBinaryOp::Eq),
+        MirBinaryOp::Ne => Some(MirBinaryOp::Ne),
+        MirBinaryOp::Lt => Some(MirBinaryOp::Gt),
+        MirBinaryOp::Le => Some(MirBinaryOp::Ge),
+        MirBinaryOp::Gt => Some(MirBinaryOp::Lt),
+        MirBinaryOp::Ge => Some(MirBinaryOp::Le),
+        _ => None,
+    }
+}
+
+const fn invert_comparison(op: MirBinaryOp) -> Option<MirBinaryOp> {
+    match op {
+        MirBinaryOp::Eq => Some(MirBinaryOp::Ne),
+        MirBinaryOp::Ne => Some(MirBinaryOp::Eq),
+        MirBinaryOp::Lt => Some(MirBinaryOp::Ge),
+        MirBinaryOp::Le => Some(MirBinaryOp::Gt),
+        MirBinaryOp::Gt => Some(MirBinaryOp::Le),
+        MirBinaryOp::Ge => Some(MirBinaryOp::Lt),
+        _ => None,
     }
 }

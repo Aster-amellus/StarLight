@@ -136,7 +136,7 @@ def read_summary(path: Path) -> list[Row]:
         rows: list[Row] = []
         for raw in reader:
             case = (raw.get("case") or "").strip()
-            if not case or case in {"AVERAGE", "SUMMARY"}:
+            if not case or case in {"AVERAGE", "TOTAL", "SUMMARY"}:
                 continue
             baseline = normalize_baseline(raw.get("baseline", ""), path) if has_baseline else normalize_baseline("", path)
             rows.append(

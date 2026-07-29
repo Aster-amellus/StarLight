@@ -1,0 +1,144 @@
+# Optimization Compliance and Reduction Review
+
+This review uses the compiler state at `8aa3a3e` plus the user's pre-existing
+workspace changes as the baseline. It does not compare against `origin/main`.
+Performance means the 60 cases in `Test_Cases/performance`; QEMU is an iteration
+signal, while BOOM v3 remains the final target.
+
+## Decision rule
+
+An optimization is forbidden when it selects a rewrite from a benchmark name,
+source string, input value, fixed expected result, or an unproved behavior of a
+particular environment. A transform is not sample-specialized merely because
+only one current benchmark family exercises it. It is admissible when:
+
+1. the candidate is described only by IR, CFG, type, alias, range, dependence,
+   target, or profile facts;
+2. those facts prove equivalence for every accepted program;
+3. profitability uses a target cost model rather than a benchmark identity;
+4. missing facts reject the transform;
+5. independent shape tests cover both acceptance and rejection.
+
+The source audit found no benchmark-name or input-value dispatch in production
+optimization code. `main` lookup is language entry-point handling, and runtime
+names such as `getint`/`putint` are ABI installation, not optimization
+selection. Benchmark names that remain in `// PERF:` comments identify measured
+cost-model evidence; they do not affect control flow.
+
+## Removed from the production compiler
+
+| Mechanism | Reason | Performance evidence |
+| --- | --- | --- |
+| Presburger/polyhedral analysis, fusion, interchange | About 20.7k production lines and substantial compile-time cost for three current cases; too large for the default pipeline | `many_mat` +0.27%, `transpose` -0.33%, `conv2d` -0.20% in paired 5×3 QEMU runs |
+| Bounded MIR SROA | Duplicate narrow aggregate path with no current generated-code effect | 0/60 assemblies changed |
+| LIR address hoisting | Duplicated MIR strength reduction and Machine address handling | 21 cases changed; global -0.003%, worst family +0.53%, worst single +1.45% |
+| Static Machine DAG scheduling | Large target scheduler without a demonstrated target return | Global -0.175%, worst family +1.45%, worst noisy single +4.15% after removal |
+| MIR invariant-load materialization | Narrow clone/materialize path; pass counters understated its effect | Six cases changed, paired range -0.63% to +0.46% |
+| First-guard peeling | Specialized CFG clone with negligible measured value | `sort` +0.68%, -0.10%, +1.22% after removal |
+| Redundant store-back elimination | Redundant with generic memory cleanup | `transpose` -0.05%, -2.16%, -5.34% after removal |
+| Original shared global-anchor search | About 1.3k lines with duplicated regional placement machinery | Its removal exposed a stable `huffman` regression; it was replaced by the smaller generic Machine transform described below |
+| Machine frame-guard clone/split | About 600 lines of speculative CFG cloning and post-RA admission | Six changed cases ranged from -1.51% to +0.37% |
+
+Polyhedral work is preserved at branch `experiment/polyhedral-8aa3a3e`. The
+production backend still retains local compiler-owned global address aliases,
+the generic load-use scheduler, and conservative frame planning.
+
+## Retained after ablation
+
+The following mechanisms look narrow from benchmark coverage but cannot be
+removed under the performance gate. Their production implementations select
+from semantic IR shapes rather than benchmark identity:
+
+| Mechanism | Current trigger | Removal regression | Required treatment |
+| --- | --- | --- | --- |
+| Tail-exit rewrite | `transpose` | up to +109.9% | Keep; migrate legality to shared loop/SCEV facts |
+| Loop overwrite | `crc` | about +123% to +125% | Keep; share region-overwrite analysis with DSE |
+| Branchless and bitwise reductions | `huffman` | about +220% to +282% | Keep; express idioms through known-bits/range facts |
+| Modular recurrence collapse | `conv2d` | about +192% to +1296% | Keep; move recurrence recognition into SCEV |
+| Branch-reduction jam | `matmul` | +5.24% to +9.31% | Keep; converge on a general loop-distribution/jam cost model |
+| Carried-store forwarding | `sl` | +3.20% to +14.55% | Keep; consume common MemorySSA clobber queries |
+| Loop pure-call CSE | `fft` | +15.7% to +60.5% | Keep; unify with interprocedural purity/value numbering |
+| Dead-store elimination | `conv2d` | +286% to +2018% | Keep as general memory infrastructure |
+| Repeated-load materialization | `01_mm`, `h-8` | up to +11.6% | Keep; replace local scans with MemorySSA use/clobber facts |
+| Repeat-overwrite elimination | `h-10` | +21% to +51% | Keep; generalize as region overwrite/dead-iteration analysis |
+| Global-initializer store elimination | `sl` | +11.8% to +15.1% | Keep; retain whole-program observability proof |
+| Recursive guard inlining | `sort` | +5.72% to +6.30% | Keep; make it a budgeted partial-inlining policy |
+| Stencil interior versioning | `conv2d` | +5.65% to +38.3% | Keep; migrate guard proof to loop-access/dependence analyses |
+| Unroll-and-jam | `h-10`, `many_mat` | `many_mat` +105% to +116% | Keep; replace matrix contracts with general nest/dependence facts |
+| Machine loop-cursor elimination | Nine families, 27/60 cases, 72 IVs | `many_mat_cal-2` +95.8%, `many_mat_cal-3` +31.8% | Keep; consolidate its three CFG matchers behind one loop-shape adapter |
+
+The bounded power ladder was also retained: disabling it made the affected
+`huffman` run exceed the bounded experiment time before a full 5×3 sample could
+complete.
+
+The backend also retains a compact generic global-address anchor transform.
+It groups nearby same-section global references, chooses a common dominator
+from the Machine CFG, requires RV64GC immediate reach and a static instruction
+saving, and rolls back candidates that fail the post-RA pressure audit. It does
+not inspect source, symbol, function, or benchmark names. This restored the
+stable `huffman` regression caused by deleting the original 1.3k-line search
+without restoring that implementation's duplicated infrastructure.
+
+## Reduction result and next boundary
+
+Production Rust source fell from 90,426 physical lines to 63,718 lines (58,114
+`tokei` code lines) without crossing the agreed performance gates. Reaching
+40,000 physical lines by deleting the retained mechanisms would violate those
+gates. The remaining reduction must therefore be behavior-preserving:
+
+1. make dominance, natural-loop shape, SCEV recurrence, MemorySSA clobber, and
+   growth/pressure budgets shared services;
+2. migrate one retained transform at a time to those services with identical
+   MIR/Machine dumps;
+3. merge transforms only after their legality contracts are represented by the
+   same types;
+4. delete the old matcher immediately after equivalence tests pass;
+5. run the affected perf families after each migration and all 60 cases at the
+   final boundary.
+
+The next high-return refactor is the loop transformation cluster, not frontend,
+SSA, register allocation, or emission. In particular, `unroll_and_jam`,
+`branch_reduction_jam`, `stencil_interior_versioning`, `repeat_overwrite`, and
+`global_scalar_promotion` account for roughly 9.5k physical lines and repeat
+CFG/loop legality machinery. They must not be replaced by an unproved generic
+pass in one rewrite.
+
+## Shared counted-loop migration
+
+The first behavior-preserving loop-infrastructure tranche is complete:
+
+- `ScevAnalysis` retains scalar `{start,+,step}` recurrences only.
+- `mir::core::loop_shape::analyze_counted_loop` builds a normalized
+  `CountedLoop` on demand for one natural loop. The fact contains control
+  blocks, induction start/step, normalized predicate and bound, comparison
+  orientation, branch polarity, and boolean-wrapper form.
+- `unroll_and_jam`, `branch_reduction_jam`,
+  `stencil_interior_versioning`, `repeat_overwrite`, and `simple_unroll`
+  consume that fact instead of independently rediscovering the same header,
+  preheader, latch, comparison, and AddRec relationships.
+- Exact-shape queries remain separate from normalized facts. This lets a pass
+  preserve its old candidate set while other clients use reversed comparisons
+  or harmless scalar header prefixes/suffixes.
+- Analysis tests cover direct, copied, and `!= 0` guards, reversed operand
+  order, scalar header prefixes, harmless suffixes, and condition
+  redefinition.
+
+Relative to the frozen 63,718-line worktree baseline, production Rust source is
+63,668 physical lines after this tranche. All 60 performance assemblies,
+representative optimized MIR dumps, and normalized pass counters are identical
+to the frozen baseline. Functional validation is 100/100 and h_functional is
+40/40.
+
+The pass-infrastructure and explicit-schedule tranche leaves production Rust at
+64,227 physical lines. The increase from the earlier 63,668-line checkpoint is
+the net cost of precise function-local outcomes, on-demand loop-shape plumbing,
+and the performance-required generic Machine global anchor after deleting the
+separate scalar-strength pass and the whole-loop fixed point. Against
+`880a394`, the current tree is still 26,200 production lines smaller.
+
+The next safe tranche is `global_scalar_promotion` and the tail-exit/overwrite
+cluster. Admission requires a shared exit-region and MemorySSA clobber query
+before deleting their local scans. Machine loop-cursor consolidation is a
+separate backend tranche because its CFG shapes and register-pressure gates are
+not scalar SCEV facts. The remaining distance to 40,000 lines is 24,227 lines;
+it cannot be closed by deleting retained passes without new ablation evidence.

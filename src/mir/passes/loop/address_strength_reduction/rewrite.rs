@@ -100,8 +100,8 @@ pub(super) fn apply(
     {
         // PERF: Profitability is decided on raw Place keys, but adjacent lanes
         // can later share one cursor through an imm12 prefix offset. Gate the
-        // optional mixed co-walker on the number of cursors that actually
-        // remain after that coalescing. The paired cohort is admitted only when
+        // optional mixed cohort on the number of cursors that actually remain
+        // after that coalescing. The paired cohort is admitted only when
         // the raw candidate count is already at most four, so it cannot reach
         // this post-coalescing overflow path.
         mixed_candidates_dropped = admitted_candidates

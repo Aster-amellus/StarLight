@@ -9,18 +9,15 @@ use crate::error::CompileError;
 use crate::lir::LirProgram;
 
 use self::asm::cleanup_asm_lines;
-use self::machine::frame::frame_plan_follows_guard_gate;
 use self::machine::{
     GlobalAddressLayout, GlobalAnchorStats, GreedyMachineAllocation, GreedyMachineAllocator,
-    GreedyMachineAllocatorConfig, MachineFramePlan, MachineFunction, MachineLoopCursorStats,
-    Rv64GcTarget, apply_machine_register_assignments, combine_machine_producer_copies,
-    dump_machine_function, eliminate_machine_loop_control_iv, emit_machine_function,
-    fold_physical_producer_copies, forward_redundant_spill_reloads, fuse_machine_compare_branches,
-    global_align, global_bytes, hoist_machine_loop_constants, layout_machine_frame,
-    localize_owned_global_addresses, lower_lir_function_to_machine, plan_machine_frame,
-    rotate_machine_loop_branches, schedule_machine_function, schedule_machine_function_post_ra,
-    schedule_machine_function_pre_ra, share_bounded_global_anchor,
-    split_machine_frame_guard_live_ranges, verify_machine_function,
+    GreedyMachineAllocatorConfig, MachineFunction, MachineLoopCursorStats, Rv64GcTarget,
+    apply_machine_register_assignments, combine_machine_producer_copies, dump_machine_function,
+    eliminate_machine_loop_control_iv, emit_machine_function, fold_physical_producer_copies,
+    forward_redundant_spill_reloads, fuse_machine_compare_branches, global_align, global_bytes,
+    hoist_machine_loop_constants, layout_machine_frame, localize_owned_global_addresses,
+    lower_lir_function_to_machine, rotate_machine_loop_branches, schedule_machine_function,
+    share_dominating_global_anchor, verify_machine_function,
 };
 
 pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<String, CompileError> {
@@ -105,38 +102,21 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
             }
         }
         stage_start = Instant::now();
-        // PERF: At -O1, schedule the dependency DAG while values are still virtual
-        // registers. The scheduler accepts a reorder only when it covers more
-        // producer latency without raising the measured integer or float pressure.
-        // Keep the smaller legacy load hoist on the unoptimized pipeline.
-        let pre_ra_schedule_stats = if options.optimize {
-            schedule_machine_function_pre_ra(&mut machine)
-        } else {
-            schedule_machine_function(&mut machine)
-        };
+        let pre_ra_schedule_stats = schedule_machine_function(&mut machine);
         if let Some(baseline) = loop_cursor_baseline.as_mut() {
             // PERF: Keep the control-IV transaction comparable through the exact
             // instruction-ordering stage that feeds GreedyRA.
-            schedule_machine_function_pre_ra(baseline);
+            schedule_machine_function(baseline);
         }
         if stage_stats {
             print_machine_stage_stats(&function_name, "schedule-pre-ra", stage_start, &machine);
         }
         if std::env::var_os("STARLIGHT_MACHINE_SCHEDULE_STATS").is_some() {
             eprintln!(
-                "machine-schedule-pre-ra\t{}\tloads_hoisted={}\tload_use_gaps_filled={}\tdag_regions_seen={}\tdag_regions_reordered={}\tdag_blocks_reordered={}\tdag_instructions_moved={}\tlatency_slots_gained={}\tpressure_rejected_int={}\tpressure_rejected_float={}\tliveness_rejected={}\tlarge_regions_rejected={}",
+                "machine-schedule-pre-ra\t{}\tloads_hoisted={}\tload_use_gaps_filled={}",
                 function_name,
                 pre_ra_schedule_stats.loads_hoisted,
                 pre_ra_schedule_stats.load_use_gaps_filled,
-                pre_ra_schedule_stats.dag_regions_seen,
-                pre_ra_schedule_stats.dag_regions_reordered,
-                pre_ra_schedule_stats.dag_blocks_reordered,
-                pre_ra_schedule_stats.dag_instructions_moved,
-                pre_ra_schedule_stats.latency_slots_gained,
-                pre_ra_schedule_stats.pressure_rejected_int,
-                pre_ra_schedule_stats.pressure_rejected_float,
-                pre_ra_schedule_stats.liveness_rejected,
-                pre_ra_schedule_stats.large_regions_rejected,
             );
         }
         let mut loop_cursor_rolled_back = false;
@@ -174,58 +154,17 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
                 loop_cursor_stats.rejected_pressure,
             );
         }
-        let mut frame_guard_baseline = None;
-        let mut frame_guard_applied = false;
-        let mut frame_guard_gate = None;
-        if options.optimize {
-            stage_start = Instant::now();
-            // PERF: Split only a bounded, proven scalar entry guard before RA.
-            // This prevents guard parameters from inheriting the callee-saved
-            // allocation required by their call-crossing steady-state uses.
-            let baseline = machine.clone();
-            let frame_guard_stats = split_machine_frame_guard_live_ranges(&mut machine);
-            frame_guard_gate = frame_guard_stats.frame_gate;
-            frame_guard_applied = frame_guard_gate.is_some();
-            if frame_guard_gate.is_some() {
-                frame_guard_baseline = Some(baseline);
-            }
-            if stage_stats {
-                print_machine_stage_stats(
-                    &function_name,
-                    "frame-guard-split",
-                    stage_start,
-                    &machine,
-                );
-                eprintln!(
-                    "machine-frame-guard\t{}\tblocks_cloned={}\tlive_ranges_split={}",
-                    function_name,
-                    frame_guard_stats.blocks_cloned,
-                    frame_guard_stats.live_ranges_split,
-                );
-            }
-        }
         let mut global_anchor_stats = GlobalAnchorStats::default();
         let mut global_anchor_baseline = None;
         if options.optimize {
             stage_start = Instant::now();
-            if frame_guard_applied {
-                // Keep the two speculative live-range transforms separate.
-                // Local aliases are pressure-neutral, but composing an entry
-                // anchor with a cloned frame gate needs a joint rollback model.
-                let localized = localize_owned_global_addresses(&mut machine, &global_layout);
-                global_anchor_stats.add(&localized);
-                if let Some(baseline) = frame_guard_baseline.as_mut() {
-                    localize_owned_global_addresses(baseline, &global_layout);
-                }
-            } else {
-                let (shared, baseline) = share_bounded_global_anchor(&mut machine, &global_layout);
-                global_anchor_stats.add(&shared);
-                let localized = localize_owned_global_addresses(&mut machine, &global_layout);
-                global_anchor_stats.add(&localized);
-                if let Some(mut baseline) = baseline {
-                    localize_owned_global_addresses(&mut baseline, &global_layout);
-                    global_anchor_baseline = Some(baseline);
-                }
+            let (shared, baseline) = share_dominating_global_anchor(&mut machine, &global_layout);
+            global_anchor_stats.add(&shared);
+            let localized = localize_owned_global_addresses(&mut machine, &global_layout);
+            global_anchor_stats.add(&localized);
+            if let Some(mut baseline) = baseline {
+                localize_owned_global_addresses(&mut baseline, &global_layout);
+                global_anchor_baseline = Some(baseline);
             }
             if stage_stats {
                 print_machine_stage_stats(&function_name, "global-anchor", stage_start, &machine);
@@ -242,55 +181,15 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
         );
         stage_start = Instant::now();
         let mut allocation = allocator.allocate_in_place(&mut machine);
-        let mut frame_guard_rolled_back = false;
-        if let (Some(baseline), Some(frame_gate)) = (frame_guard_baseline.take(), frame_guard_gate)
-        {
-            // PERF: Guard cloning is transactional across register allocation.
-            // A caller-saved short range is useful only when the final physical
-            // function admits the exact one-shot frame gate without spill
-            // rewriting. Otherwise retain the original CFG and allocation.
-            let mut assigned_candidate = machine.clone();
-            apply_machine_register_assignments(&mut assigned_candidate, &allocation.assignments);
-            let candidate_plan = plan_machine_frame(&assigned_candidate);
-            if stage_stats {
-                eprintln!(
-                    "machine-frame-guard-candidate\t{}\tspilled={}\trewrites={}\texpected_gate={}\tplanned_gate={}",
-                    function_name,
-                    allocation.spilled.len(),
-                    allocation.stats.rewrite_rounds,
-                    frame_gate.raw(),
-                    candidate_plan
-                        .prologue_block()
-                        .map_or_else(|| "entry".to_string(), |block| block.raw().to_string()),
-                );
-            }
-            let candidate_is_admissible = allocation.spilled.is_empty()
-                && allocation.stats.rewrite_rounds == 0
-                && matches!(candidate_plan, MachineFramePlan::ShrinkWrapped { .. })
-                && frame_plan_follows_guard_gate(&assigned_candidate, frame_gate, &candidate_plan);
-            if !candidate_is_admissible {
-                machine = baseline;
-                allocation = allocator.allocate_in_place(&mut machine);
-                frame_guard_rolled_back = true;
-            }
-        }
         let mut global_anchor_rolled_back = false;
         if let Some(mut baseline) = global_anchor_baseline.take() {
-            // PERF: A whole-function anchor is profitable only if final RA
-            // preserves its address savings. Compare against the already
-            // localized baseline and roll back on any new spill, split, or
-            // rematerialization work, even when it happens inside the same
-            // rewrite round; a call-containing function may consume one saved
-            // register only when its static savings pay the save/restore pair.
             let baseline_allocation = allocator.allocate_in_place(&mut baseline);
-            let candidate_is_admissible = global_anchor_allocation_is_admissible(
+            if !global_anchor_allocation_is_admissible(
                 &machine,
                 &allocation,
                 &baseline,
                 &baseline_allocation,
-                global_anchor_stats.estimated_address_instructions_saved,
-            );
-            if !candidate_is_admissible {
+            ) {
                 machine = baseline;
                 allocation = baseline_allocation;
                 global_anchor_rolled_back = true;
@@ -298,37 +197,21 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
         }
         if stage_stats {
             print_machine_stage_stats(&function_name, "greedy-ra", stage_start, &machine);
-            if frame_guard_applied {
-                eprintln!(
-                    "machine-frame-guard-result\t{}\trolled_back={}",
-                    function_name,
-                    usize::from(frame_guard_rolled_back),
-                );
-            }
         }
         if std::env::var_os("STARLIGHT_MACHINE_GLOBAL_ANCHOR_STATS").is_some() {
             eprintln!(
-                "machine-global-anchor\t{}\tlocalized={}\tanchors={}\tloop_scoped={}\tloop_scope_members_pruned={}\tdirect_folded={}\trebased={}\testimated_address_insts_saved={}\trolled_back={}\treject_unowned={}\treject_single_symbol={}\treject_range={}\treject_unprofitable={}\treject_direct_offset={}\treject_alternative_bases={}\treject_complexity={}\treject_incomplete_cfg={}\treject_loop_scope_cfg={}\treject_loop_scope_call={}\treject_loop_scope_complexity={}",
+                "machine-global-address\t{}\tlocalized={}\tanchors={}\tdirect_folded={}\trebased={}\testimated_address_insts_saved={}\trolled_back={}\treject_unowned={}\treject_complexity={}\treject_unprofitable={}\treject_cfg={}",
                 function_name,
                 global_anchor_stats.localized_addresses,
                 global_anchor_stats.anchors_created,
-                global_anchor_stats.loop_scoped_anchors,
-                global_anchor_stats.loop_scope_members_pruned,
                 global_anchor_stats.direct_accesses_folded,
                 global_anchor_stats.rebased_addresses,
                 global_anchor_stats.estimated_address_instructions_saved,
                 usize::from(global_anchor_rolled_back),
                 global_anchor_stats.rejected_unowned_addresses,
-                global_anchor_stats.rejected_single_symbol,
-                global_anchor_stats.rejected_out_of_range,
-                global_anchor_stats.rejected_unprofitable,
-                global_anchor_stats.rejected_direct_offset,
-                global_anchor_stats.rejected_alternative_bases,
                 global_anchor_stats.rejected_complexity,
-                global_anchor_stats.rejected_incomplete_cfg,
-                global_anchor_stats.rejected_loop_scope_cfg,
-                global_anchor_stats.rejected_loop_scope_call,
-                global_anchor_stats.rejected_loop_scope_complexity,
+                global_anchor_stats.rejected_unprofitable,
+                global_anchor_stats.rejected_cfg,
             );
         }
         if std::env::var_os("STARLIGHT_MACHINE_GREEDY_DUMP").is_some() {
@@ -413,29 +296,14 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
             );
         }
         stage_start = Instant::now();
-        // PERF: Physical assignment turns coalesced loop recurrences into
-        // in-place updates. The post-RA DAG can use those updates as free
-        // latency fillers while respecting every physical RAW/WAR/WAW edge.
-        let schedule_stats = if options.optimize {
-            schedule_machine_function_post_ra(&mut machine)
-        } else {
-            schedule_machine_function(&mut machine)
-        };
+        let schedule_stats = schedule_machine_function(&mut machine);
         if stage_stats {
             print_machine_stage_stats(&function_name, "schedule", stage_start, &machine);
         }
         if std::env::var_os("STARLIGHT_MACHINE_SCHEDULE_STATS").is_some() {
             eprintln!(
-                "machine-schedule\t{}\tloads_hoisted={}\tload_use_gaps_filled={}\tdag_regions_seen={}\tdag_regions_reordered={}\tdag_blocks_reordered={}\tdag_instructions_moved={}\tlatency_slots_gained={}\tlarge_regions_rejected={}",
-                function_name,
-                schedule_stats.loads_hoisted,
-                schedule_stats.load_use_gaps_filled,
-                schedule_stats.dag_regions_seen,
-                schedule_stats.dag_regions_reordered,
-                schedule_stats.dag_blocks_reordered,
-                schedule_stats.dag_instructions_moved,
-                schedule_stats.latency_slots_gained,
-                schedule_stats.large_regions_rejected,
+                "machine-schedule\t{}\tloads_hoisted={}\tload_use_gaps_filled={}",
+                function_name, schedule_stats.loads_hoisted, schedule_stats.load_use_gaps_filled,
             );
         }
         stage_start = Instant::now();
@@ -458,22 +326,10 @@ fn global_anchor_allocation_is_admissible(
     candidate_allocation: &GreedyMachineAllocation,
     baseline: &MachineFunction,
     baseline_allocation: &GreedyMachineAllocation,
-    estimated_savings: usize,
 ) -> bool {
-    if !candidate_allocation.spilled.is_empty()
-        || candidate_allocation.stats.rewrite_rounds > baseline_allocation.stats.rewrite_rounds
-        || candidate_allocation.stats.reloads_inserted > baseline_allocation.stats.reloads_inserted
-        || candidate_allocation.stats.spill_stores_inserted
-            > baseline_allocation.stats.spill_stores_inserted
-        || candidate_allocation.stats.rematerialized_inserted
-            > baseline_allocation.stats.rematerialized_inserted
-        || candidate_allocation.stats.live_range_splits
-            > baseline_allocation.stats.live_range_splits
-        || candidate_allocation.split_plans.len() > baseline_allocation.split_plans.len()
-    {
+    if allocation_cost_is_higher(candidate_allocation, baseline_allocation) {
         return false;
     }
-
     let mut assigned_candidate = candidate.clone();
     apply_machine_register_assignments(&mut assigned_candidate, &candidate_allocation.assignments);
     let mut assigned_baseline = baseline.clone();
@@ -482,20 +338,25 @@ fn global_anchor_allocation_is_admissible(
     let baseline_saved = machine::emit::used_callee_saved_regs(&assigned_baseline);
     let candidate_frame = layout_machine_frame(&assigned_candidate, &candidate_saved);
     let baseline_frame = layout_machine_frame(&assigned_baseline, &baseline_saved);
-    if candidate_frame.frame_size > baseline_frame.frame_size {
-        return false;
-    }
 
-    let saved_growth = candidate_saved.len().saturating_sub(baseline_saved.len());
-    let has_calls = assigned_candidate
-        .blocks
-        .iter()
-        .any(|(_, block)| block.insts.iter().any(|inst| inst.is_call()));
-    if !has_calls {
-        saved_growth == 0
-    } else {
-        saved_growth <= 1 && estimated_savings > saved_growth * 2
-    }
+    // PERF: A shared address base is profitable only when its longer live range
+    // does not add a save/restore pair, spill, split, or larger frame.
+    candidate_saved.len() <= baseline_saved.len()
+        && candidate_frame.frame_size <= baseline_frame.frame_size
+}
+
+fn allocation_cost_is_higher(
+    candidate: &GreedyMachineAllocation,
+    baseline: &GreedyMachineAllocation,
+) -> bool {
+    candidate.spilled.len() > baseline.spilled.len()
+        || candidate.stats.spilled > baseline.stats.spilled
+        || candidate.stats.rewrite_rounds > baseline.stats.rewrite_rounds
+        || candidate.stats.reloads_inserted > baseline.stats.reloads_inserted
+        || candidate.stats.spill_stores_inserted > baseline.stats.spill_stores_inserted
+        || candidate.stats.rematerialized_inserted > baseline.stats.rematerialized_inserted
+        || candidate.stats.live_range_splits > baseline.stats.live_range_splits
+        || candidate.split_plans.len() > baseline.split_plans.len()
 }
 
 fn machine_loop_cursor_allocation_is_admissible(
@@ -514,18 +375,7 @@ fn machine_loop_cursor_allocation_is_admissible(
     // PERF: The cursor/end rewrite removes one hot instruction but adds a
     // loop-live end pointer. Accept it only when the real GreedyRA result is no
     // worse than the scheduled baseline in every spill/split category.
-    if candidate_allocation.spilled.len() > baseline_allocation.spilled.len()
-        || candidate_allocation.stats.spilled > baseline_allocation.stats.spilled
-        || candidate_allocation.stats.rewrite_rounds > baseline_allocation.stats.rewrite_rounds
-        || candidate_allocation.stats.reloads_inserted > baseline_allocation.stats.reloads_inserted
-        || candidate_allocation.stats.spill_stores_inserted
-            > baseline_allocation.stats.spill_stores_inserted
-        || candidate_allocation.stats.rematerialized_inserted
-            > baseline_allocation.stats.rematerialized_inserted
-        || candidate_allocation.stats.live_range_splits
-            > baseline_allocation.stats.live_range_splits
-        || candidate_allocation.split_plans.len() > baseline_allocation.split_plans.len()
-    {
+    if allocation_cost_is_higher(&candidate_allocation, &baseline_allocation) {
         return false;
     }
 
@@ -650,25 +500,13 @@ fn function_name(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use crate::codegen::riscv::machine::target::{A0, A1, A2, INT_ALLOCATABLE_GREEDY, T6, ZERO};
     use crate::codegen::riscv::machine::{
-        GreedyMachineAllocationStats, MachineInst, MachineOpcode, MachineOperand, MachineReg,
-        PseudoOpcode, RegClass, RvOpcode,
+        MachineInst, MachineOpcode, MachineOperand, MachineReg, PseudoOpcode, RegClass, RvOpcode,
     };
     use crate::hir::symbol::SymbolId;
 
     use super::*;
-
-    fn allocation(stats: GreedyMachineAllocationStats) -> GreedyMachineAllocation {
-        GreedyMachineAllocation {
-            assignments: BTreeMap::new(),
-            spilled: Vec::new(),
-            split_plans: Vec::new(),
-            stats,
-        }
-    }
 
     fn fixed_register_pressure_function(live_values: usize) -> MachineFunction {
         let mut function = MachineFunction::new(SymbolId::from_raw(0), "pressure");
@@ -726,45 +564,6 @@ mod tests {
             MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), Vec::new()),
         );
         function
-    }
-
-    #[test]
-    fn global_anchor_ra_gate_rejects_hidden_rematerialization_and_splitting() {
-        let baseline = MachineFunction::new(SymbolId::from_raw(0), "baseline");
-        let candidate = baseline.clone();
-        let baseline_allocation = allocation(GreedyMachineAllocationStats::default());
-
-        assert!(global_anchor_allocation_is_admissible(
-            &candidate,
-            &allocation(GreedyMachineAllocationStats::default()),
-            &baseline,
-            &baseline_allocation,
-            8,
-        ));
-
-        let rematerialized = GreedyMachineAllocationStats {
-            rematerialized_inserted: 1,
-            ..GreedyMachineAllocationStats::default()
-        };
-        assert!(!global_anchor_allocation_is_admissible(
-            &candidate,
-            &allocation(rematerialized),
-            &baseline,
-            &baseline_allocation,
-            8,
-        ));
-
-        let split = GreedyMachineAllocationStats {
-            live_range_splits: 1,
-            ..GreedyMachineAllocationStats::default()
-        };
-        assert!(!global_anchor_allocation_is_admissible(
-            &candidate,
-            &allocation(split),
-            &baseline,
-            &baseline_allocation,
-            8,
-        ));
     }
 
     #[test]

@@ -213,203 +213,6 @@ fn lir_cleanup_removes_self_vreg_copy() {
 }
 
 #[test]
-fn lir_cleanup_hoists_repeated_index_row_bases() {
-    let mut vregs = Arena::new();
-    let base = vregs.push(vreg_ty(
-        "base",
-        MirType::Pointer {
-            pointee: ScalarType::I32,
-        },
-    ));
-    let row_index = vregs.push(vreg("row"));
-    let col_a = vregs.push(vreg("col_a"));
-    let col_b = vregs.push(vreg("col_b"));
-    let dst = vregs.push(vreg("dst"));
-    let row = LirPlace::Index {
-        base: Box::new(LirPlace::Deref(Box::new(copy_vreg(base)))),
-        index: copy_vreg(row_index),
-        stride: 500,
-        element: ScalarType::I32,
-    };
-    let lhs = LirPlace::Index {
-        base: Box::new(row.clone()),
-        index: copy_vreg(col_a),
-        stride: 1,
-        element: ScalarType::I32,
-    };
-    let rhs = LirPlace::Index {
-        base: Box::new(row.clone()),
-        index: copy_vreg(col_b),
-        stride: 1,
-        element: ScalarType::I32,
-    };
-    let mut blocks = Arena::new();
-    blocks.push(LirBlock {
-        source: BasicBlockId::from_raw(0),
-        statements: vec![LirStatement::Assign {
-            place: LirPlace::VReg(dst),
-            rvalue: LirRvalue::Binary {
-                op: MirBinaryOp::Add,
-                lhs: copy_place(lhs),
-                rhs: copy_place(rhs),
-                ty: ScalarType::I32,
-            },
-        }],
-        terminator: LirTerminator::Return(Some(copy_vreg(dst))),
-    });
-    let mut program = one_block_program(vregs, blocks);
-
-    if let Err(err) = run_lir_cleanup(&mut program) {
-        panic!("{err}");
-    }
-
-    let block = program.functions[0]
-        .blocks
-        .get(starlight_compiler::lir::LirBlockId::from_raw(0));
-    let Some(block) = block else {
-        panic!("missing block");
-    };
-    assert_eq!(block.statements.len(), 2);
-    let LirStatement::Assign {
-        place: LirPlace::VReg(row_addr),
-        rvalue: LirRvalue::AddressOf(hoisted_row),
-    } = &block.statements[0]
-    else {
-        panic!("expected hoisted row address");
-    };
-    assert_eq!(hoisted_row, &row);
-    assert_eq!(
-        program.functions[0]
-            .vregs
-            .get(*row_addr)
-            .map(|vreg| vreg.ty),
-        Some(MirType::Pointer {
-            pointee: ScalarType::I32,
-        })
-    );
-    let LirStatement::Assign {
-        rvalue: LirRvalue::Binary { lhs, rhs, .. },
-        ..
-    } = &block.statements[1]
-    else {
-        panic!("expected rewritten binary");
-    };
-    assert_index_uses_row_addr(lhs, *row_addr);
-    assert_index_uses_row_addr(rhs, *row_addr);
-}
-
-#[test]
-fn lir_cleanup_reuses_index_row_base_across_block_statements() {
-    let mut vregs = Arena::new();
-    let base = vregs.push(vreg_ty(
-        "base",
-        MirType::Pointer {
-            pointee: ScalarType::I32,
-        },
-    ));
-    let row_index = vregs.push(vreg("row"));
-    let col_a = vregs.push(vreg("col_a"));
-    let col_b = vregs.push(vreg("col_b"));
-    let col_c = vregs.push(vreg("col_c"));
-    let first = vregs.push(vreg("first"));
-    let second = vregs.push(vreg("second"));
-    let out = vregs.push(vreg("out"));
-    let row = LirPlace::Index {
-        base: Box::new(LirPlace::Deref(Box::new(copy_vreg(base)))),
-        index: copy_vreg(row_index),
-        stride: 500,
-        element: ScalarType::I32,
-    };
-    let mut blocks = Arena::new();
-    blocks.push(LirBlock {
-        source: BasicBlockId::from_raw(0),
-        statements: vec![
-            LirStatement::Assign {
-                place: LirPlace::VReg(first),
-                rvalue: LirRvalue::Binary {
-                    op: MirBinaryOp::Add,
-                    lhs: copy_place(LirPlace::Index {
-                        base: Box::new(row.clone()),
-                        index: copy_vreg(col_a),
-                        stride: 1,
-                        element: ScalarType::I32,
-                    }),
-                    rhs: LirOperand::Const(ConstValue::I32(1)),
-                    ty: ScalarType::I32,
-                },
-            },
-            LirStatement::Assign {
-                place: LirPlace::VReg(second),
-                rvalue: LirRvalue::Binary {
-                    op: MirBinaryOp::Add,
-                    lhs: copy_vreg(first),
-                    rhs: copy_place(LirPlace::Index {
-                        base: Box::new(row.clone()),
-                        index: copy_vreg(col_b),
-                        stride: 1,
-                        element: ScalarType::I32,
-                    }),
-                    ty: ScalarType::I32,
-                },
-            },
-            LirStatement::Assign {
-                place: LirPlace::VReg(out),
-                rvalue: LirRvalue::Binary {
-                    op: MirBinaryOp::Add,
-                    lhs: copy_vreg(second),
-                    rhs: copy_place(LirPlace::Index {
-                        base: Box::new(row.clone()),
-                        index: copy_vreg(col_c),
-                        stride: 1,
-                        element: ScalarType::I32,
-                    }),
-                    ty: ScalarType::I32,
-                },
-            },
-        ],
-        terminator: LirTerminator::Return(Some(copy_vreg(out))),
-    });
-    let mut program = one_block_program(vregs, blocks);
-
-    if let Err(err) = run_lir_cleanup(&mut program) {
-        panic!("{err}");
-    }
-
-    let block = program.functions[0]
-        .blocks
-        .get(starlight_compiler::lir::LirBlockId::from_raw(0));
-    let Some(block) = block else {
-        panic!("missing block");
-    };
-    assert_eq!(block.statements.len(), 4);
-    let LirStatement::Assign {
-        place: LirPlace::VReg(row_addr),
-        rvalue: LirRvalue::AddressOf(hoisted_row),
-    } = &block.statements[0]
-    else {
-        panic!("expected hoisted row address");
-    };
-    assert_eq!(hoisted_row, &row);
-    for statement in &block.statements[1..] {
-        let LirStatement::Assign {
-            rvalue: LirRvalue::Binary { lhs, rhs, .. },
-            ..
-        } = statement
-        else {
-            panic!("expected rewritten binary");
-        };
-        if matches!(lhs, LirOperand::Copy(place) if matches!(place.as_ref(), LirPlace::Index { .. }))
-        {
-            assert_index_uses_row_addr(lhs, *row_addr);
-        }
-        if matches!(rhs, LirOperand::Copy(place) if matches!(place.as_ref(), LirPlace::Index { .. }))
-        {
-            assert_index_uses_row_addr(rhs, *row_addr);
-        }
-    }
-}
-
-#[test]
 fn lir_cleanup_does_not_reuse_row_base_across_index_redefinition() {
     let mut vregs = Arena::new();
     let base = vregs.push(vreg_ty(
@@ -492,122 +295,6 @@ fn lir_cleanup_does_not_reuse_row_base_across_index_redefinition() {
             ..
         }
     )));
-}
-
-#[test]
-fn lir_cleanup_hoists_loop_invariant_row_base_to_preheader() {
-    let mut vregs = Arena::new();
-    let base = vregs.push(vreg_ty(
-        "base",
-        MirType::Pointer {
-            pointee: ScalarType::I32,
-        },
-    ));
-    let row_index = vregs.push(vreg("row"));
-    let column = vregs.push(vreg("column"));
-    let condition = vregs.push(vreg("condition"));
-    let first = vregs.push(vreg("first"));
-    let out = vregs.push(vreg("out"));
-    let row = LirPlace::Index {
-        base: Box::new(LirPlace::Deref(Box::new(copy_vreg(base)))),
-        index: copy_vreg(row_index),
-        stride: 500,
-        element: ScalarType::I32,
-    };
-    let element = || LirPlace::Index {
-        base: Box::new(row.clone()),
-        index: copy_vreg(column),
-        stride: 1,
-        element: ScalarType::I32,
-    };
-    let mut blocks = Arena::new();
-    blocks.push(LirBlock {
-        source: BasicBlockId::from_raw(0),
-        statements: Vec::new(),
-        terminator: LirTerminator::Goto(LirBlockId::from_raw(1)),
-    });
-    blocks.push(LirBlock {
-        source: BasicBlockId::from_raw(1),
-        statements: Vec::new(),
-        terminator: LirTerminator::SwitchBool {
-            discr: copy_vreg(condition),
-            false_target: LirBlockId::from_raw(4),
-            true_target: LirBlockId::from_raw(2),
-        },
-    });
-    blocks.push(LirBlock {
-        source: BasicBlockId::from_raw(2),
-        statements: vec![LirStatement::Assign {
-            place: LirPlace::VReg(first),
-            rvalue: LirRvalue::Use(copy_place(element())),
-        }],
-        terminator: LirTerminator::Goto(LirBlockId::from_raw(3)),
-    });
-    blocks.push(LirBlock {
-        source: BasicBlockId::from_raw(3),
-        statements: vec![LirStatement::Assign {
-            place: LirPlace::VReg(out),
-            rvalue: LirRvalue::Binary {
-                op: MirBinaryOp::Add,
-                lhs: copy_vreg(first),
-                rhs: copy_place(element()),
-                ty: ScalarType::I32,
-            },
-        }],
-        terminator: LirTerminator::Goto(LirBlockId::from_raw(1)),
-    });
-    blocks.push(LirBlock {
-        source: BasicBlockId::from_raw(4),
-        statements: Vec::new(),
-        terminator: LirTerminator::Return(Some(copy_vreg(out))),
-    });
-    let mut program = one_block_program(vregs, blocks);
-
-    if let Err(err) = run_lir_cleanup(&mut program) {
-        panic!("{err}");
-    }
-    if let Err(err) = verify_lir_program(&program) {
-        panic!("{err}");
-    }
-
-    let function = &program.functions[0];
-    let preheader = function.blocks.get(LirBlockId::from_raw(0));
-    let Some(preheader) = preheader else {
-        panic!("missing preheader");
-    };
-    let [
-        LirStatement::Assign {
-            place: LirPlace::VReg(row_addr),
-            rvalue: LirRvalue::AddressOf(hoisted),
-        },
-    ] = preheader.statements.as_slice()
-    else {
-        panic!("expected one preheader row address");
-    };
-    assert_eq!(hoisted, &row);
-
-    let first_block = function
-        .blocks
-        .get(LirBlockId::from_raw(2))
-        .expect("first use block");
-    let LirStatement::Assign {
-        rvalue: LirRvalue::Use(first_operand),
-        ..
-    } = &first_block.statements[0]
-    else {
-        panic!("expected first indexed use");
-    };
-    assert_index_uses_row_addr(first_operand, *row_addr);
-
-    let latch = function.blocks.get(LirBlockId::from_raw(3)).expect("latch");
-    let LirStatement::Assign {
-        rvalue: LirRvalue::Binary { rhs, .. },
-        ..
-    } = &latch.statements[0]
-    else {
-        panic!("expected second indexed use");
-    };
-    assert_index_uses_row_addr(rhs, *row_addr);
 }
 
 #[test]
@@ -879,7 +566,7 @@ fn lir_cleanup_does_not_hoist_mutually_exclusive_row_uses() {
 }
 
 #[test]
-fn lir_cleanup_caps_simultaneous_loop_row_bases() {
+fn lir_cleanup_does_not_synthesize_loop_row_bases() {
     let mut vregs = Arena::new();
     let base = vregs.push(vreg_ty(
         "base",
@@ -978,13 +665,13 @@ fn lir_cleanup_caps_simultaneous_loop_row_bases() {
     let first_vreg_count = program.functions[0].vregs.len();
     assert_eq!(
         count_named_vreg_definitions(&program.functions[0], "loop.index.base"),
-        2
+        0
     );
     let preheader = program.functions[0]
         .blocks
         .get(LirBlockId::from_raw(0))
         .expect("preheader");
-    assert!(preheader.statements.iter().any(|statement| {
+    assert!(!preheader.statements.iter().any(|statement| {
         let LirStatement::Assign {
             place: LirPlace::VReg(vreg),
             rvalue: LirRvalue::Use(_),
@@ -1006,12 +693,12 @@ fn lir_cleanup_caps_simultaneous_loop_row_bases() {
     assert_eq!(program.functions[0].vregs.len(), first_vreg_count);
     assert_eq!(
         count_named_vreg_definitions(&program.functions[0], "loop.index.base"),
-        2
+        0
     );
 }
 
 #[test]
-fn lir_cleanup_reserves_existing_nested_loop_base_pressure() {
+fn lir_cleanup_keeps_nested_loop_addresses_explicit() {
     let mut vregs = Arena::new();
     let base = vregs.push(vreg_ty(
         "base",
@@ -1133,8 +820,8 @@ fn lir_cleanup_reserves_existing_nested_loop_base_pressure() {
     }
     assert_eq!(
         count_named_vreg_definitions(&program.functions[0], "loop.index.base"),
-        1,
-        "the first cleanup should only hoist the already-visible inner base"
+        0,
+        "cleanup must not synthesize hidden loop address temporaries"
     );
 
     if let Err(err) = run_lir_cleanup(&mut program) {
@@ -1142,8 +829,8 @@ fn lir_cleanup_reserves_existing_nested_loop_base_pressure() {
     }
     assert_eq!(
         count_named_vreg_definitions(&program.functions[0], "loop.index.base"),
-        2,
-        "the outer loop must reserve pressure for the existing nested base"
+        0,
+        "repeated cleanup must keep loop addresses explicit"
     );
 }
 
@@ -1578,19 +1265,6 @@ fn copy_vreg(vreg: starlight_compiler::lir::VRegId) -> LirOperand {
 
 fn copy_place(place: LirPlace) -> LirOperand {
     LirOperand::Copy(Box::new(place))
-}
-
-fn assert_index_uses_row_addr(operand: &LirOperand, row_addr: starlight_compiler::lir::VRegId) {
-    let LirOperand::Copy(place) = operand else {
-        panic!("expected copy operand");
-    };
-    let LirPlace::Index { base, .. } = place.as_ref() else {
-        panic!("expected index place");
-    };
-    let LirPlace::Deref(address) = base.as_ref() else {
-        panic!("expected cached row address deref");
-    };
-    assert_eq!(address.as_ref(), &copy_vreg(row_addr));
 }
 
 fn count_named_vreg_definitions(function: &LirFunction, name: &str) -> usize {

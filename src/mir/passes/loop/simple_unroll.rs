@@ -3,9 +3,8 @@ use std::collections::HashSet;
 use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::NaturalLoop;
-use crate::mir::analysis::scev::ScevValue;
-use crate::mir::core::expr::{const_i32, copy_local};
-use crate::mir::core::loop_shape::unique_goto_preheader;
+use crate::mir::core::expr::{const_i32, copy_local, operand_local};
+use crate::mir::core::loop_shape::LoopConditionForm;
 use crate::mir::core::visit::{statement_defines_local, visit_statement_use_locals};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -141,7 +140,6 @@ fn match_candidate(
     analyses: &AnalysisSnapshot,
     natural_loop: &NaturalLoop,
 ) -> Option<Candidate> {
-    let _preheader = unique_goto_preheader(function, analyses.cfg(), natural_loop)?;
     if natural_loop.header == natural_loop.latch {
         return None;
     }
@@ -150,49 +148,15 @@ fn match_candidate(
         return None;
     }
 
-    let header = function.blocks.get(natural_loop.header)?;
-    let [
-        Statement::Assign {
-            place: Place::Local(condition),
-            rvalue:
-                Rvalue::Binary {
-                    op: MirBinaryOp::Lt,
-                    lhs,
-                    rhs: bound,
-                    ty: ScalarType::I32,
-                },
-        },
-    ] = header.statements.as_slice()
-    else {
-        return None;
-    };
-    let induction = copied_local(lhs)?;
-    if !matches!(bound, Operand::Const(ConstValue::I32(_)) | Operand::Copy(_)) {
-        return None;
-    }
-    let Terminator::SwitchBool {
-        discr,
-        false_target: exit,
-        true_target: body,
-    } = &header.terminator
-    else {
-        return None;
-    };
-    if copied_local(discr) != Some(*condition)
-        || *body != natural_loop.latch
-        || blocks.contains(exit)
+    let control = analyses.exact_forward_lt_loop(function, natural_loop)?;
+    if control.condition_form != LoopConditionForm::Direct
+        || control.body != natural_loop.latch
+        || blocks.contains(&control.exit)
+        || !control.has_zero_start_unit_step()
     {
         return None;
     }
-
-    let add_rec = analyses.scev().add_rec(natural_loop.header, induction)?;
-    if add_rec.latch != natural_loop.latch
-        || add_rec.step != 1
-        || add_rec.start != ScevValue::ConstI32(0)
-    {
-        return None;
-    }
-    if operand_local(bound).is_some_and(|local| {
+    if operand_local(&control.bound).is_some_and(|local| {
         natural_loop.blocks.iter().any(|block_id| {
             function.blocks.get(*block_id).is_some_and(|block| {
                 block
@@ -211,7 +175,7 @@ fn match_candidate(
         || latch
             .statements
             .iter()
-            .filter(|statement| statement_defines_local(statement, induction))
+            .filter(|statement| statement_defines_local(statement, control.induction))
             .count()
             != 1
     {
@@ -222,17 +186,17 @@ fn match_candidate(
     // profitable shape: a memory read feeds a scalar value carried between
     // iterations (for example an integer or floating-point reduction). Pure
     // store/copy loops retain the established no-unroll policy.
-    if !body_has_memory_fed_scalar_recurrence(function, &latch.statements, induction) {
+    if !body_has_memory_fed_scalar_recurrence(function, &latch.statements, control.induction) {
         return None;
     }
 
     Some(Candidate {
         header: natural_loop.header,
         latch: natural_loop.latch,
-        exit: *exit,
-        induction,
-        condition: *condition,
-        bound: bound.clone(),
+        exit: control.exit,
+        induction: control.induction,
+        condition: control.condition,
+        bound: control.bound.clone(),
         body: latch.statements.clone(),
     })
 }
@@ -483,26 +447,6 @@ fn place_contains_local_root(place: &Place, local: LocalId) -> bool {
         Place::Local(current) | Place::Deref(current) => *current == local,
         Place::Index { base, .. } => place_contains_local_root(base, local),
         Place::Global(_) => false,
-    }
-}
-
-fn copied_local(operand: &Operand) -> Option<LocalId> {
-    let Operand::Copy(place) = operand else {
-        return None;
-    };
-    let Place::Local(local) = place.as_ref() else {
-        return None;
-    };
-    Some(*local)
-}
-
-fn operand_local(operand: &Operand) -> Option<LocalId> {
-    match operand {
-        Operand::Copy(place) | Operand::Move(place) => match place.as_ref() {
-            Place::Local(local) => Some(*local),
-            Place::Global(_) | Place::Deref(_) | Place::Index { .. } => None,
-        },
-        Operand::Const(_) => None,
     }
 }
 

@@ -8,6 +8,7 @@ use starlight_compiler::mir::analysis::memory_ssa::{
 use starlight_compiler::mir::analysis::range::{IntRangeFact, RangeFacts, RangeState};
 use starlight_compiler::mir::analysis::scev::{ScevAnalysis, ScevValue};
 use starlight_compiler::mir::analysis::{Cfg, DominatorTree, LoopInfo, LoopNestAnalysis};
+use starlight_compiler::mir::core::loop_shape::{CountedLoop, analyze_counted_loop};
 use starlight_compiler::mir::ssa::SsaLitePlan;
 use starlight_compiler::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction,
@@ -312,6 +313,278 @@ fn scev_lite_finds_i32_counted_loop_addrec() {
     assert_eq!(add_rec.start, ScevValue::ConstI32(0));
     assert_eq!(add_rec.step, 1);
     assert_eq!(scev.add_recs().count(), 1);
+}
+
+#[test]
+fn scev_finds_normalized_counted_loop_control() {
+    let (function, induction) = counted_loop_function();
+    let header = BasicBlockId::from_raw(1);
+    let Some(counted) = test_counted_loop(&function) else {
+        panic!("missing counted-loop control");
+    };
+
+    assert_eq!(counted.preheader, BasicBlockId::from_raw(0));
+    assert_eq!(counted.header, header);
+    assert_eq!(counted.latch, BasicBlockId::from_raw(2));
+    assert_eq!(counted.body, BasicBlockId::from_raw(2));
+    assert_eq!(counted.exit, BasicBlockId::from_raw(3));
+    assert_eq!(counted.induction, induction);
+    assert_eq!(counted.start, ScevValue::ConstI32(0));
+    assert_eq!(counted.step, 1);
+    assert_eq!(counted.predicate, MirBinaryOp::Lt);
+    assert_eq!(counted.bound, Operand::Const(ConstValue::I32(4)));
+    assert!(counted.has_forward_lt_guard());
+    assert!(counted.has_exact_forward_lt_guard());
+    assert!(counted.has_zero_start_unit_step());
+}
+
+#[test]
+fn counted_loop_normalizes_decreasing_and_non_unit_recurrences() {
+    let (mut decreasing, _induction) = counted_loop_function();
+    let Some(preheader) = decreasing.blocks.get_mut(BasicBlockId::from_raw(0)) else {
+        panic!("missing counted-loop preheader");
+    };
+    let Statement::Assign { rvalue, .. } = &mut preheader.statements[0] else {
+        panic!("missing induction seed");
+    };
+    *rvalue = Rvalue::Use(Operand::Const(ConstValue::I32(4)));
+    let Some(header) = decreasing.blocks.get_mut(BasicBlockId::from_raw(1)) else {
+        panic!("missing counted-loop header");
+    };
+    let Statement::Assign {
+        rvalue: Rvalue::Binary { op, rhs, .. },
+        ..
+    } = &mut header.statements[0]
+    else {
+        panic!("missing counted-loop comparison");
+    };
+    *op = MirBinaryOp::Gt;
+    *rhs = Operand::Const(ConstValue::I32(0));
+    let Some(latch) = decreasing.blocks.get_mut(BasicBlockId::from_raw(2)) else {
+        panic!("missing counted-loop latch");
+    };
+    let Statement::Assign {
+        rvalue: Rvalue::Binary { op, .. },
+        ..
+    } = &mut latch.statements[0]
+    else {
+        panic!("missing induction update");
+    };
+    *op = MirBinaryOp::Sub;
+
+    let decreasing = test_counted_loop(&decreasing).expect("missing decreasing counted loop");
+    assert_eq!(decreasing.start, ScevValue::ConstI32(4));
+    assert_eq!(decreasing.step, -1);
+    assert_eq!(decreasing.predicate, MirBinaryOp::Gt);
+
+    let (mut non_unit, _induction) = counted_loop_function();
+    let Some(latch) = non_unit.blocks.get_mut(BasicBlockId::from_raw(2)) else {
+        panic!("missing counted-loop latch");
+    };
+    let Statement::Assign {
+        rvalue: Rvalue::Binary { rhs, .. },
+        ..
+    } = &mut latch.statements[0]
+    else {
+        panic!("missing induction update");
+    };
+    *rhs = Operand::Const(ConstValue::I32(2));
+
+    assert_eq!(
+        test_counted_loop(&non_unit)
+            .expect("missing non-unit counted loop")
+            .step,
+        2
+    );
+}
+
+#[test]
+fn counted_loop_control_does_not_claim_exit_or_bound_legality() {
+    let (mut function, _induction) = counted_loop_function();
+    let bound = push_local(&mut function.locals, "variant_bound", MirType::I32, None);
+    let Some(header) = function.blocks.get_mut(BasicBlockId::from_raw(1)) else {
+        panic!("missing counted-loop header");
+    };
+    let Statement::Assign {
+        rvalue: Rvalue::Binary { rhs, .. },
+        ..
+    } = &mut header.statements[0]
+    else {
+        panic!("missing counted-loop comparison");
+    };
+    *rhs = Operand::Copy(Box::new(Place::Local(bound)));
+    let Some(latch) = function.blocks.get_mut(BasicBlockId::from_raw(2)) else {
+        panic!("missing counted-loop latch");
+    };
+    latch.statements.insert(
+        0,
+        Statement::Assign {
+            place: Place::Local(bound),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(4))),
+        },
+    );
+    latch.terminator = Terminator::SwitchBool {
+        discr: Operand::Const(ConstValue::I32(1)),
+        false_target: BasicBlockId::from_raw(3),
+        true_target: BasicBlockId::from_raw(1),
+    };
+
+    let counted =
+        test_counted_loop(&function).expect("primary header control should remain discoverable");
+    assert_eq!(counted.bound, Operand::Copy(Box::new(Place::Local(bound))));
+    assert_eq!(counted.exit, BasicBlockId::from_raw(3));
+}
+
+#[test]
+fn counted_loop_rejects_ambiguous_induction_comparison() {
+    let (mut function, induction) = counted_loop_function();
+    let other = push_local(&mut function.locals, "other_induction", MirType::I32, None);
+    let Some(preheader) = function.blocks.get_mut(BasicBlockId::from_raw(0)) else {
+        panic!("missing counted-loop preheader");
+    };
+    preheader.statements.push(Statement::Assign {
+        place: Place::Local(other),
+        rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(8))),
+    });
+    let Some(header) = function.blocks.get_mut(BasicBlockId::from_raw(1)) else {
+        panic!("missing counted-loop header");
+    };
+    let Statement::Assign {
+        rvalue: Rvalue::Binary { lhs, rhs, .. },
+        ..
+    } = &mut header.statements[0]
+    else {
+        panic!("missing counted-loop comparison");
+    };
+    *lhs = Operand::Copy(Box::new(Place::Local(induction)));
+    *rhs = Operand::Copy(Box::new(Place::Local(other)));
+    let Some(latch) = function.blocks.get_mut(BasicBlockId::from_raw(2)) else {
+        panic!("missing counted-loop latch");
+    };
+    latch.statements.push(Statement::Assign {
+        place: Place::Local(other),
+        rvalue: Rvalue::Binary {
+            op: MirBinaryOp::Sub,
+            lhs: Operand::Copy(Box::new(Place::Local(other))),
+            rhs: Operand::Const(ConstValue::I32(1)),
+            ty: ScalarType::I32,
+        },
+    });
+
+    assert!(test_counted_loop(&function).is_none());
+}
+
+#[test]
+fn scev_normalizes_reversed_counted_loop_guard_with_boolean_wrapper() {
+    let (mut function, induction) = counted_loop_function();
+    let wrapped = push_local(&mut function.locals, "wrapped", MirType::I32, None);
+    let Some(header) = function.blocks.get_mut(BasicBlockId::from_raw(1)) else {
+        panic!("missing counted-loop header");
+    };
+    let Statement::Assign {
+        rvalue: Rvalue::Binary { op, lhs, rhs, .. },
+        ..
+    } = &mut header.statements[0]
+    else {
+        panic!("missing counted-loop comparison");
+    };
+    *op = MirBinaryOp::Gt;
+    *lhs = Operand::Const(ConstValue::I32(4));
+    *rhs = Operand::Copy(Box::new(Place::Local(induction)));
+    let comparison = match &header.statements[0] {
+        Statement::Assign {
+            place: Place::Local(local),
+            ..
+        } => *local,
+        _ => panic!("missing comparison destination"),
+    };
+    header.statements.push(Statement::Assign {
+        place: Place::Local(wrapped),
+        rvalue: Rvalue::Binary {
+            op: MirBinaryOp::Ne,
+            lhs: Operand::Copy(Box::new(Place::Local(comparison))),
+            rhs: Operand::Const(ConstValue::I32(0)),
+            ty: ScalarType::I32,
+        },
+    });
+    let Terminator::SwitchBool { discr, .. } = &mut header.terminator else {
+        panic!("missing counted-loop branch");
+    };
+    *discr = Operand::Copy(Box::new(Place::Local(wrapped)));
+
+    let Some(counted) = test_counted_loop(&function) else {
+        panic!("missing normalized counted-loop control");
+    };
+
+    assert_eq!(counted.condition, wrapped);
+    assert_eq!(counted.predicate, MirBinaryOp::Lt);
+    assert_eq!(counted.bound, Operand::Const(ConstValue::I32(4)));
+}
+
+#[test]
+fn scev_rejects_counted_loop_when_condition_is_redefined() {
+    let (mut function, _induction) = counted_loop_function();
+    let Some(header) = function.blocks.get_mut(BasicBlockId::from_raw(1)) else {
+        panic!("missing counted-loop header");
+    };
+    let condition = match &header.statements[0] {
+        Statement::Assign {
+            place: Place::Local(local),
+            ..
+        } => *local,
+        _ => panic!("missing comparison destination"),
+    };
+    header.statements.push(Statement::Assign {
+        place: Place::Local(condition),
+        rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(1))),
+    });
+
+    assert!(test_counted_loop(&function).is_none());
+}
+
+#[test]
+fn scev_finds_counted_loop_after_scalar_header_prefix() {
+    let (mut function, _induction) = counted_loop_function();
+    let prefix = push_local(&mut function.locals, "prefix", MirType::I32, None);
+    let Some(header) = function.blocks.get_mut(BasicBlockId::from_raw(1)) else {
+        panic!("missing counted-loop header");
+    };
+    header.statements.insert(
+        0,
+        Statement::Assign {
+            place: Place::Local(prefix),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(7))),
+        },
+    );
+
+    let Some(counted) = test_counted_loop(&function) else {
+        panic!("missing counted-loop control after header prefix");
+    };
+
+    assert_eq!(counted.comparison_statement, 1);
+    assert_eq!(counted.predicate, MirBinaryOp::Lt);
+}
+
+#[test]
+fn scev_finds_direct_counted_loop_before_harmless_header_suffix() {
+    let (mut function, _induction) = counted_loop_function();
+    let suffix = push_local(&mut function.locals, "suffix", MirType::I32, None);
+    let Some(header) = function.blocks.get_mut(BasicBlockId::from_raw(1)) else {
+        panic!("missing counted-loop header");
+    };
+    header.statements.push(Statement::Assign {
+        place: Place::Local(suffix),
+        rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(7))),
+    });
+
+    let Some(counted) = test_counted_loop(&function) else {
+        panic!("missing counted-loop control before harmless header suffix");
+    };
+
+    assert_eq!(counted.comparison_statement, 0);
+    assert!(!counted.guard_suffix_is_exact);
+    assert!(!counted.has_exact_forward_lt_guard());
+    assert_eq!(counted.predicate, MirBinaryOp::Lt);
 }
 
 #[test]
@@ -2658,6 +2931,18 @@ fn loop_function() -> MirFunction {
         blocks,
         entry: BasicBlockId::from_raw(0),
     }
+}
+
+fn test_counted_loop(function: &MirFunction) -> Option<CountedLoop> {
+    let cfg = Cfg::new(function);
+    let doms = DominatorTree::new(function, &cfg);
+    let loops = LoopInfo::new(function, &cfg, &doms);
+    let natural_loop = loops
+        .loops
+        .iter()
+        .find(|natural_loop| natural_loop.header == BasicBlockId::from_raw(1))?;
+    let scev = ScevAnalysis::new_with_loop_info(function, &cfg, &loops);
+    analyze_counted_loop(function, &cfg, natural_loop, &scev)
 }
 
 fn counted_loop_function() -> (MirFunction, LocalId) {

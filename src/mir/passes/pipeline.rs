@@ -1,11 +1,9 @@
 use crate::mir::passes::{
-    MirPass, bool_branch, bool_canonical, bounded_power_ladder, bounded_sroa, call_cse, cfg,
-    const_fold, copy_prop, cse_local, dead_store, dead_temp, defer_zero_init, dominated_load_cse,
-    function_dce, global_initializer_store_elim, if_to_switch, inline_const_return, inline_small,
-    load_materialize, load_store, loop_bitwise_digit_reduction, loop_first_guard,
-    loop_global_promotion, loop_group, loop_modular_recurrence, loop_overwrite,
-    loop_repeat_overwrite, scalar_canonicalization, store_back, tail_recursion, update_store,
-    zero_init_loop,
+    MirPass, bool_branch, bool_canonical, bounded_power_ladder, call_cse, cfg, const_fold,
+    dead_store, defer_zero_init, dominated_load_cse, function_dce, global_initializer_store_elim,
+    if_to_switch, inline_const_return, inline_small, load_materialize, load_store,
+    loop_bitwise_digit_reduction, loop_global_promotion, loop_group, loop_modular_recurrence,
+    loop_overwrite, loop_repeat_overwrite, tail_recursion, update_store, zero_init_loop,
 };
 
 pub fn o1_pipeline() -> Vec<Box<dyn MirPass>> {
@@ -18,17 +16,13 @@ pub fn o1_pipeline() -> Vec<Box<dyn MirPass>> {
     passes.push(Box::new(
         global_initializer_store_elim::GlobalInitializerStoreElim,
     ));
-    passes.extend(scalar_cleanup());
+    passes.push(Box::new(loop_group::ScalarCleanupPipeline));
     // Inlining exposes a repeated region's complete overwrite and scalar
     // cleanup canonicalizes its loop domains.  Keep this before SROA/address
     // lowering so the proof still sees exact row-major objects and indices.
     // PERF: A constant-size preheader guard can remove all but the final
     // execution of a multi-trip, must-overwrite region without cloning it.
     passes.push(Box::new(loop_repeat_overwrite::LoopRepeatOverwriteElim));
-    // Inlining exposes local aggregates, while scalar cleanup proves copied
-    // indices constant. SROA needs both facts before it can stay constant-index
-    // only and hand promotable elements to the following memory/SSA cleanup.
-    passes.push(Box::new(bounded_sroa::BoundedSroa));
     passes.extend(memory_cleanup());
     passes.extend(loop_pipeline());
     passes.extend(late_cleanup());
@@ -59,19 +53,8 @@ fn ipo_cleanup() -> Vec<Box<dyn MirPass>> {
         Box::new(tail_recursion::TailRecursionElim),
         Box::new(inline_small::InlineSelfRecursiveOnce),
         Box::new(inline_small::InlineSmall),
-        Box::new(function_dce::FunctionDce),
-    ]
-}
-
-fn scalar_cleanup() -> Vec<Box<dyn MirPass>> {
-    vec![
-        Box::new(cfg::SimplifyCfg),
-        Box::new(scalar_canonicalization::ScalarCanonicalization),
-        Box::new(copy_prop::CopyProp),
-        Box::new(cfg::SimplifyCfg),
-        Box::new(const_fold::ConstFold),
-        Box::new(cse_local::CseLocal),
         Box::new(call_cse::PureCallCse),
+        Box::new(function_dce::FunctionDce),
     ]
 }
 
@@ -104,12 +87,7 @@ fn loop_pipeline() -> Vec<Box<dyn MirPass>> {
         // cap. Running it once outside the loop fixed point prevents round two
         // from extending a second global live range through the same loop.
         Box::new(loop_global_promotion::LoopScalarGlobalPromotion),
-        // Correlate a proven first-iteration guard only after the main loop
-        // fixed point. The following late SimplifyCfg removes the dead guard.
-        Box::new(loop_first_guard::LoopFirstGuardPeel),
-        // PERF: Run after first-iteration peeling so wrapping a recursive call
-        // cannot hide the direct-call loop shape from that transform. Only a
-        // proven multi-trip, must-execute loop call receives entry guards.
+        // Only a proven multi-trip, must-execute loop call receives entry guards.
         Box::new(inline_small::InlineRecursiveGuards),
     ]
 }
@@ -129,31 +107,16 @@ fn late_cleanup() -> Vec<Box<dyn MirPass>> {
         // This late CFG fold exposes the stable one-block recurrence consumed
         // here; running earlier would miss it in LoopInfo.
         Box::new(loop_modular_recurrence::LoopModularRecurrenceCollapse),
-        // PERF: At this point loop/global cleanup has exposed repeated scalar
-        // global reads across joins. Full MemorySSA stamps allow reuse through
-        // non-clobbering branches without the unique-predecessor restriction.
-        Box::new(dominated_load_cse::DominatedLoadCse),
-        Box::new(load_materialize::MaterializeRepeatedLoads),
-        Box::new(store_back::RedundantStoreBackElim),
-        Box::new(copy_prop::CopyProp),
-        Box::new(scalar_canonicalization::ScalarCanonicalization),
         Box::new(bool_canonical::BoolCfgCanonicalize),
         Box::new(cfg::SimplifyCfg),
-        Box::new(scalar_canonicalization::ScalarCanonicalization),
-        Box::new(copy_prop::CopyProp),
-        Box::new(cse_local::CseLocal),
         Box::new(bool_branch::BoolBranchSimplify),
         Box::new(if_to_switch::IfToSwitch),
-        Box::new(scalar_canonicalization::ScalarCanonicalization),
-        Box::new(copy_prop::CopyProp),
-        Box::new(cfg::SimplifyCfg),
-        // CFG rewrites can create a new dominance relation; the pass remains
-        // self-gating and materializes only a version with a dominated reuse.
+        Box::new(loop_group::ScalarCleanupPipeline),
+        // PERF: Boolean/CFG cleanup establishes the final dominance relation.
+        // Build MemorySSA once here instead of paying for an earlier occurrence
+        // that changed none of the 60 measured performance cases.
         Box::new(dominated_load_cse::DominatedLoadCse),
         Box::new(load_materialize::MaterializeRepeatedLoads),
-        Box::new(store_back::RedundantStoreBackElim),
-        Box::new(copy_prop::CopyProp),
-        Box::new(dead_temp::DeadTempElim),
-        Box::new(cfg::SimplifyCfg),
+        Box::new(loop_group::ScalarCleanupPipeline),
     ]
 }

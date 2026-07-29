@@ -7,7 +7,7 @@ use crate::mir::{
     BasicBlockId, LocalId, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Statement, Terminator,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ScevAnalysis {
     add_recs: BTreeMap<(u32, u32), ScevAddRec>,
 }

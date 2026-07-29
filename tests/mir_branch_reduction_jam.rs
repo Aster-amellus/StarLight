@@ -858,8 +858,9 @@ fn branch_jam_retains_shared_row_cursor_after_pruning_shadowed_parents() {
     let reduce_ctx = run_loop_reduce(&mut program);
     // Two adjacent A[k][j] / B[k][j] lanes share cursor anchors. Their
     // recursively discovered A[k] / B[k] parents are never referenced once
-    // the full nested places rewrite, so they must not consume the four-cursor
-    // reserve needed by the independent A[row][k] stream.
+    // the full nested places rewrite. The bounded cohort admits the three raw
+    // mixed candidates, then offset coalescing and shadow pruning must leave
+    // the four cursors used by the transformed loop.
     assert!(
         reduce_ctx
             .stats
@@ -872,7 +873,7 @@ fn branch_jam_retains_shared_row_cursor_after_pruning_shadowed_parents() {
         reduce_ctx
             .stats
             .counter("loop-reduce", "mixed_cowalk_candidates_retained"),
-        1,
+        3,
         "{:#?}",
         reduce_ctx.stats
     );

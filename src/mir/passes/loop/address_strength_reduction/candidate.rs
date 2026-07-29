@@ -130,8 +130,8 @@ pub(super) fn collect_candidates(
     let allow_single_use_cowalk =
         min_use_count > 1 && (2..=4).contains(&single_use_cowalk_count) && by_key.len() <= 4;
     // The repeated-use cursor is the profitability anchor: it would be kept
-    // even without the mixed cohort, so this rule can add at most one new live
-    // pointer instead of admitting an otherwise unbounded set of recurrences.
+    // even without the mixed cohort. The rewrite cursor cap and the caller's
+    // pressure gate bound the optional live ranges.
     let has_repeated_use_cowalk_anchor = by_key.iter().any(|(key, candidate)| {
         // A post-update use invalidates the cursor before profitability is
         // considered. Such a candidate cannot anchor another recurrence that
@@ -155,11 +155,13 @@ pub(super) fn collect_candidates(
     // PERF: A nested single-use stream currently costs four address ALU
     // instructions per inner-loop iteration on RV64GC. When either a repeated
     // cursor or an independently profitable strided row cursor already spans
-    // that induction, admitting exactly one stride-one co-walker replaces the
-    // rebuild with one pointer add while adding only one live pointer.
+    // that induction, a bounded cohort replaces each rebuild with one pointer
+    // add. Raw keys can later coalesce through immediate offsets, so the
+    // rewrite and pressure gates cap the retained cohort at four live cursors
+    // instead of rejecting it before coalescing.
     let allow_single_use_mixed_cowalk = min_use_count > 1
         && (has_repeated_use_cowalk_anchor || has_strided_nested_anchor)
-        && single_use_nested_cowalk_count == 1;
+        && single_use_nested_cowalk_count > 0;
     // PERF: After invariant row bases are available, two nested stride-one
     // streams each cost an RV64GC scale-plus-add per iteration. Advancing two
     // cursors costs two addi instructions, so the exact pair saves two dynamic

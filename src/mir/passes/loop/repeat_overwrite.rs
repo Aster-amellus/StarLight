@@ -6,7 +6,7 @@ use crate::mir::analysis::alias::{AliasFacts, MemoryBase};
 use crate::mir::analysis::scev::ScevValue;
 use crate::mir::analysis::{LoopId, NaturalLoop};
 use crate::mir::core::expr::{binary_i32, const_i32, copy_local, operand_const_i32, operand_local};
-use crate::mir::core::loop_shape::unique_goto_preheader;
+use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm};
 use crate::mir::core::visit::{
     statement_def_place, statement_reads_local, terminator_reads_local, visit_statement_use_locals,
     visit_terminator_use_locals,
@@ -101,7 +101,7 @@ struct LoopDomain {
 }
 
 #[derive(Debug, Clone)]
-struct CountedLoop {
+struct RepeatLoop {
     loop_id: LoopId,
     header: BasicBlockId,
     latch: BasicBlockId,
@@ -300,92 +300,54 @@ fn counted_loop(
     analyses: &AnalysisSnapshot,
     loop_id: LoopId,
     natural_loop: &NaturalLoop,
-) -> Option<CountedLoop> {
+) -> Option<RepeatLoop> {
     if analyses.loop_nest().loops_for_header(natural_loop.header) != [loop_id] {
         return None;
     }
-    let preheader = unique_goto_preheader(function, analyses.cfg(), natural_loop)?;
-    let header = function.blocks.get(natural_loop.header)?;
-    let (comparison_statement, induction, end, body, exit) =
-        canonical_lt_header(header, &natural_loop.blocks)?;
-    let add_rec = analyses.scev().add_rec(natural_loop.header, induction)?;
-    let ScevValue::ConstI32(start) = add_rec.start else {
+    let control = match_repeat_counted_loop(function, analyses, natural_loop)?;
+    let ScevValue::ConstI32(start) = control.start else {
         return None;
     };
-    if add_rec.latch != natural_loop.latch || add_rec.step != 1 || start >= end {
+    let end = operand_const_i32(&control.bound)?;
+    if control.step != 1 || start >= end {
         return None;
     }
-    let seed_statement = exact_constant_seed(function, preheader, induction, start)?;
-    let update_statements = exact_increment(function, natural_loop.latch, induction)?;
-    if !induction_has_only_latch_update(function, natural_loop, induction, &update_statements) {
+    let seed_statement =
+        exact_constant_seed(function, control.preheader, control.induction, start)?;
+    let update_statements = exact_increment(function, natural_loop.latch, control.induction)?;
+    if !induction_has_only_latch_update(
+        function,
+        natural_loop,
+        control.induction,
+        &update_statements,
+    ) {
         return None;
     }
 
-    Some(CountedLoop {
+    Some(RepeatLoop {
         loop_id,
         header: natural_loop.header,
         latch: natural_loop.latch,
-        preheader,
-        exit,
-        body,
-        induction,
+        preheader: control.preheader,
+        exit: control.exit,
+        body: control.body,
+        induction: control.induction,
         start,
         end,
         seed_statement,
-        comparison_statement,
+        comparison_statement: control.comparison_statement,
         update_statements,
         blocks: natural_loop.blocks.iter().copied().collect(),
     })
 }
 
-fn canonical_lt_header(
-    block: &crate::mir::BasicBlock,
-    loop_blocks: &[BasicBlockId],
-) -> Option<(usize, LocalId, i32, BasicBlockId, BasicBlockId)> {
-    let Terminator::SwitchBool {
-        discr,
-        false_target,
-        true_target,
-    } = &block.terminator
-    else {
-        return None;
-    };
-    if loop_blocks.contains(false_target) || !loop_blocks.contains(true_target) {
-        return None;
-    }
-    let discr = operand_local(discr)?;
-    let (index, induction, end) =
-        block
-            .statements
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, statement)| {
-                let Statement::Assign {
-                    place: Place::Local(destination),
-                    rvalue:
-                        Rvalue::Binary {
-                            op: MirBinaryOp::Lt,
-                            lhs,
-                            rhs,
-                            ty: ScalarType::I32,
-                        },
-                } = statement
-                else {
-                    return None;
-                };
-                if *destination != discr {
-                    return None;
-                }
-                Some((index, operand_local(lhs)?, operand_const_i32(rhs)?))
-            })?;
-    if block.statements[index + 1..]
-        .iter()
-        .any(|statement| matches!(statement_def_place(statement), Some(Place::Local(local)) if *local == discr))
-    {
-        return None;
-    }
-    Some((index, induction, end, *true_target, *false_target))
+fn match_repeat_counted_loop(
+    function: &MirFunction,
+    analyses: &AnalysisSnapshot,
+    natural_loop: &NaturalLoop,
+) -> Option<CountedLoop> {
+    let counted = analyses.forward_lt_loop(function, natural_loop)?;
+    (counted.condition_form == LoopConditionForm::Direct).then_some(counted)
 }
 
 fn exact_constant_seed(
@@ -511,7 +473,7 @@ fn rvalue_is_add_one(rvalue: &Rvalue, induction: LocalId) -> bool {
 fn outer_has_only_header_exit(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
-    counted: &CountedLoop,
+    counted: &RepeatLoop,
 ) -> bool {
     counted.blocks.iter().all(|block_id| {
         let Some(block) = function.blocks.get(*block_id) else {
@@ -534,7 +496,7 @@ fn outer_has_only_header_exit(
     })
 }
 
-fn outer_induction_is_observed(function: &MirFunction, counted: &CountedLoop) -> bool {
+fn outer_induction_is_observed(function: &MirFunction, counted: &RepeatLoop) -> bool {
     counted.blocks.iter().any(|block_id| {
         let Some(block) = function.blocks.get(*block_id) else {
             return true;
@@ -553,7 +515,7 @@ fn outer_induction_is_observed(function: &MirFunction, counted: &CountedLoop) ->
 fn collect_nested_domains(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
-    counted: &CountedLoop,
+    counted: &RepeatLoop,
 ) -> Vec<LoopDomain> {
     analyses
         .loops()
@@ -576,87 +538,38 @@ fn collect_nested_domains(
 fn parse_loop_domain(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
-    counted: &CountedLoop,
+    counted: &RepeatLoop,
     loop_id: LoopId,
     natural_loop: &NaturalLoop,
 ) -> Option<LoopDomain> {
-    let preheader = unique_goto_preheader(function, analyses.cfg(), natural_loop)?;
-    let header = function.blocks.get(natural_loop.header)?;
-    let (_, induction, upper_operand, body, exit) =
-        canonical_lt_header_operand(header, &natural_loop.blocks)?;
-    let add_rec = analyses.scev().add_rec(natural_loop.header, induction)?;
-    if add_rec.latch != natural_loop.latch || add_rec.step != 1 {
+    let control = match_repeat_counted_loop(function, analyses, natural_loop)?;
+    if control.step != 1 {
         return None;
     }
-    let lower = loop_lower_bound(function, preheader, induction)?;
-    let update_statements = exact_increment(function, natural_loop.latch, induction)?;
-    if !induction_has_only_latch_update(function, natural_loop, induction, &update_statements) {
+    let lower = loop_lower_bound(function, control.preheader, control.induction)?;
+    let update_statements = exact_increment(function, natural_loop.latch, control.induction)?;
+    if !induction_has_only_latch_update(
+        function,
+        natural_loop,
+        control.induction,
+        &update_statements,
+    ) {
         return None;
     }
-    let upper = stable_bound(function, counted, &upper_operand)?;
+    let upper = stable_bound(function, counted, &control.bound)?;
     Some(LoopDomain {
         loop_id,
         header: natural_loop.header,
         latch: natural_loop.latch,
-        preheader,
-        body,
-        exit,
-        induction,
+        preheader: control.preheader,
+        body: control.body,
+        exit: control.exit,
+        induction: control.induction,
         lower,
         upper,
         depth: analyses.loop_nest().depth(loop_id)?,
         blocks: natural_loop.blocks.iter().copied().collect(),
     })
-}
-
-fn canonical_lt_header_operand(
-    block: &crate::mir::BasicBlock,
-    loop_blocks: &[BasicBlockId],
-) -> Option<(usize, LocalId, Operand, BasicBlockId, BasicBlockId)> {
-    let Terminator::SwitchBool {
-        discr,
-        false_target,
-        true_target,
-    } = &block.terminator
-    else {
-        return None;
-    };
-    if loop_blocks.contains(false_target) || !loop_blocks.contains(true_target) {
-        return None;
-    }
-    let discr = operand_local(discr)?;
-    let (index, induction, upper) =
-        block
-            .statements
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, statement)| {
-                let Statement::Assign {
-                    place: Place::Local(destination),
-                    rvalue:
-                        Rvalue::Binary {
-                            op: MirBinaryOp::Lt,
-                            lhs,
-                            rhs,
-                            ty: ScalarType::I32,
-                        },
-                } = statement
-                else {
-                    return None;
-                };
-                if *destination != discr {
-                    return None;
-                }
-                Some((index, operand_local(lhs)?, rhs.clone()))
-            })?;
-    if block.statements[index + 1..]
-        .iter()
-        .any(|statement| matches!(statement_def_place(statement), Some(Place::Local(local)) if *local == discr))
-    {
-        return None;
-    }
-    Some((index, induction, upper, *true_target, *false_target))
 }
 
 fn loop_lower_bound(
@@ -732,7 +645,7 @@ fn resolve_lower_bound(
 
 fn stable_bound(
     function: &MirFunction,
-    counted: &CountedLoop,
+    counted: &RepeatLoop,
     operand: &Operand,
 ) -> Option<StableBound> {
     if let Some(value) = operand_const_i32(operand) {
@@ -799,7 +712,7 @@ fn find_rect_reset(
     function: &MirFunction,
     global_objects: &GlobalObjects,
     analyses: &AnalysisSnapshot,
-    counted: &CountedLoop,
+    counted: &RepeatLoop,
     domains: &[LoopDomain],
 ) -> Option<RectRegion> {
     // A perfect two-level reset is a constructive coverage proof: the only
@@ -902,7 +815,7 @@ fn iteration_effects_are_closed(
     function: &MirFunction,
     global_objects: &GlobalObjects,
     analyses: &AnalysisSnapshot,
-    counted: &CountedLoop,
+    counted: &RepeatLoop,
     domains: &[LoopDomain],
     region: &RectRegion,
     runtime_bounds: &mut BTreeMap<LocalId, i32>,
@@ -1240,7 +1153,7 @@ fn bases_are_noalias(lhs: MemoryBase, rhs: MemoryBase) -> bool {
 fn bound_is_available_at_preheader(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
-    counted: &CountedLoop,
+    counted: &RepeatLoop,
     local: LocalId,
 ) -> bool {
     if local_address_is_taken(function, local)
@@ -1286,7 +1199,7 @@ fn bound_is_available_at_preheader(
 fn iteration_scalars_are_fresh(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
-    counted: &CountedLoop,
+    counted: &RepeatLoop,
 ) -> bool {
     // Treat the outer header as a data-flow cut and require every local written
     // in the repeated region to be must-defined again before its first use on
@@ -1436,7 +1349,7 @@ fn transfer_defs(
 fn assigned_locals_are_dead_on_exit(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
-    counted: &CountedLoop,
+    counted: &RepeatLoop,
 ) -> Option<()> {
     let mut assigned = BTreeSet::new();
     for block_id in &counted.blocks {

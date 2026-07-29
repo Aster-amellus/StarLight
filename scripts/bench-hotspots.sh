@@ -235,7 +235,7 @@ for summary in "${summaries[@]}"; do
       diff_file="$col10"
     fi
 
-    if [[ "$case_name" == "case" || "$case_name" == "AVERAGE" || "$case_name" == "SUMMARY" || -z "$case_name" ]]; then
+    if [[ "$case_name" == "case" || "$case_name" == "AVERAGE" || "$case_name" == "TOTAL" || "$case_name" == "SUMMARY" || -z "$case_name" ]]; then
       continue
     fi
 

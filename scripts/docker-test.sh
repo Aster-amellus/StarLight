@@ -21,6 +21,12 @@ common examples:
   BENCH_CASES="crypto-1 crypto-2 crypto-3" scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-hotspots/crypto
   scripts/docker-test.sh case Test_Cases/functional/00_main.sy temp_result/docker-case/00_main
 
+bench scoring:
+  score preserves the legacy (gcc_time / starlight_time) * 100 rule and AVERAGE
+  contest_score splits 100 points across n non-skipped cases and reports TOTAL:
+    min(gcc_time, starlight_time) / starlight_time * (100 / n)
+  failed cases contribute zero to contest_score. Set GCC_OPT=-O3 for only GCC O3.
+
 environment:
   STARLIGHT_DOCKER_IMAGE    Docker image tag, default starlight-rv64gc-test
   STARLIGHT_DOCKER_PROXY    proxy host:port or URL, e.g. 127.0.0.1:7890
@@ -37,7 +43,7 @@ environment:
   BENCH_TIME_SOURCE         wall, auto, or sysy; default wall matches the local runner process time
   BENCH_OUTPUT_ORACLE       auto, gcc, or expected; default auto accepts matching expected .out, else compares with GCC
   STARLIGHT_BENCH_PROFILE   local or full, default local; local uses quick timing and skips known-bad cases
-  SCORE_PRECISION           score decimal places, default 9
+  SCORE_PRECISION           score and contest_score decimal places, default 9
   FUNCTIONAL_CASES          whitespace/comma separated functional case names or .sy paths
   BENCH_CASES               whitespace/comma separated benchmark case names or .sy paths
   BENCH_SKIP_CASES          whitespace/comma separated benchmark case names or .sy paths to skip

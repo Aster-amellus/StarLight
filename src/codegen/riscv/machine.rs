@@ -44,13 +44,10 @@ pub use combine::{
 };
 pub use dump::dump_machine_function;
 pub use emit::emit_machine_function;
-pub use frame::{
-    MachineFrameGuardSplitStats, MachineFrameLayout, MachineFramePlan, layout_machine_frame,
-    plan_machine_frame, split_machine_frame_guard_live_ranges,
-};
+pub use frame::{MachineFrameLayout, MachineFramePlan, layout_machine_frame, plan_machine_frame};
 pub use global_anchor::{
     GlobalAddress, GlobalAddressLayout, GlobalAnchorStats, GlobalSection, global_align,
-    global_bytes, localize_owned_global_addresses, share_bounded_global_anchor,
+    global_bytes, localize_owned_global_addresses, share_dominating_global_anchor,
 };
 pub use ir::{
     MachineBlock, MachineBlockId, MachineFrameObject, MachineFrameObjectId, MachineFunction,
@@ -69,10 +66,7 @@ pub use regalloc::{
     GreedyMachineAllocation, GreedyMachineAllocationStats, GreedyMachineAllocator,
     GreedyMachineAllocatorConfig, MachineSplitPlan, MachineSplitReason,
 };
-pub use schedule::{
-    MachineScheduleStats, schedule_machine_function, schedule_machine_function_post_ra,
-    schedule_machine_function_pre_ra,
-};
+pub use schedule::{MachineScheduleStats, schedule_machine_function};
 pub use slot::{SlotIndex, SlotPhase};
 pub use spill::{
     MachineLiveRangeSplitResult, MachineSpillForwardStats, MachineSpillRewriteResult,

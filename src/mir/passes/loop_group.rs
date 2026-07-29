@@ -3,16 +3,17 @@ use crate::mir::MirProgram;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses, run_one_mir_pass};
 use crate::mir::passes::framework::PassInfo;
 use crate::mir::passes::{
-    MirPass, cfg, copy_prop, cse_local, dead_store, dead_temp, licm, load_store, loop_address,
-    loop_branch_reduction_jam, loop_branchless_reduction, loop_carried_store_forwarding,
-    loop_global, loop_invariant_load, loop_polyhedral_fusion, loop_polyhedral_interchange,
-    loop_pure_call_cse, loop_simple_unroll, loop_simplify, loop_stencil_interior_versioning,
-    loop_tail_exit, loop_unroll_and_jam, scalar_canonicalization, scalar_strength,
+    MirPass, cfg, const_fold, copy_prop, cse_local, dead_store, dead_temp, licm, load_store,
+    loop_address, loop_branch_reduction_jam, loop_branchless_reduction,
+    loop_carried_store_forwarding, loop_global, loop_pure_call_cse, loop_simple_unroll,
+    loop_simplify, loop_stencil_interior_versioning, loop_tail_exit, loop_unroll_and_jam,
+    scalar_canonicalization,
 };
 
-pub const MAX_LOOP_OPT_ROUNDS: usize = 2;
+pub const MAX_SCALAR_CLEANUP_ROUNDS: usize = 8;
 
 pub struct LoopOptimizerPipeline;
+pub struct ScalarCleanupPipeline;
 
 impl MirPass for LoopOptimizerPipeline {
     fn info(&self) -> PassInfo {
@@ -25,82 +26,163 @@ impl MirPass for LoopOptimizerPipeline {
         ctx: &mut MirPassContext,
     ) -> Result<PreservedAnalyses, CompileError> {
         let group_name = self.info().name;
-        let mut rounds = 0usize;
-        for round in 0..MAX_LOOP_OPT_ROUNDS {
-            rounds += 1;
-            let mut changed = false;
-            for mut child in loop_opt_children() {
-                let child_name = child.info().name;
-                let outcome = run_one_mir_pass(program, child.as_mut(), ctx)?;
-                changed |= outcome.changed;
-                if outcome.ran {
-                    let counter = format!("child.{child_name}.changed");
-                    ctx.stats
-                        .inc(group_name, &counter, outcome.changed as usize);
-                }
-            }
-            ctx.stats.inc(
-                group_name,
-                &format!("round{round}.changed"),
-                changed as usize,
-            );
-            if !changed {
-                break;
-            }
-        }
-        ctx.stats.inc(group_name, "rounds", rounds);
+        run_child(program, ctx, group_name, &mut loop_simplify::LoopSimplify)?;
+        run_child(
+            program,
+            ctx,
+            group_name,
+            &mut loop_global::LoopGlobalValueHoist,
+        )?;
+        run_child(program, ctx, group_name, &mut licm::LoopInvariantCodeMotion)?;
+        run_child(program, ctx, group_name, &mut loop_tail_exit::LoopTailExit)?;
 
+        let stencil_changed = run_child(
+            program,
+            ctx,
+            group_name,
+            &mut loop_stencil_interior_versioning::LoopStencilInteriorVersioning,
+        )?;
+        if stencil_changed {
+            // PERF: Versioning exposes straight-line stores and loads. Pay for
+            // alias/MemorySSA cleanup only when that transform changed MIR.
+            run_child(program, ctx, group_name, &mut load_store::LoadStoreForward)?;
+            run_child(program, ctx, group_name, &mut dead_store::DeadStoreElim)?;
+        }
+
+        let mut structured_changed = stencil_changed;
+        structured_changed |= run_child(
+            program,
+            ctx,
+            group_name,
+            &mut loop_branch_reduction_jam::LoopBranchReductionJam,
+        )?;
+        structured_changed |= run_child(
+            program,
+            ctx,
+            group_name,
+            &mut loop_unroll_and_jam::LoopUnrollAndJam,
+        )?;
+        structured_changed |= run_child(
+            program,
+            ctx,
+            group_name,
+            &mut loop_branchless_reduction::LoopBranchlessReduction,
+        )?;
+        if structured_changed {
+            run_scalar_cleanup(program, ctx, group_name)?;
+            // PERF: Branch elimination and unrolling can create a dedicated
+            // preheader or make an invariant must-execute. The old second
+            // whole-group round found this through LoopSimplify + LICM; run
+            // those two producers explicitly without repeating every loop
+            // transform and memory analysis.
+            run_child(program, ctx, group_name, &mut loop_simplify::LoopSimplify)?;
+            run_child(program, ctx, group_name, &mut licm::LoopInvariantCodeMotion)?;
+        }
+        // PERF: Consume the canonical single-step induction before factor
+        // unrolling duplicates its update. The unroller can then duplicate
+        // the cheaper pointer recurrence without obscuring it from SCEV.
+        let lowered = run_child(
+            program,
+            ctx,
+            group_name,
+            &mut loop_address::LoopStrengthReduce,
+        )?;
+        run_child(
+            program,
+            ctx,
+            group_name,
+            &mut loop_simple_unroll::SimpleLoopUnroll,
+        )?;
+        let carried = run_child(
+            program,
+            ctx,
+            group_name,
+            &mut loop_carried_store_forwarding::LoopCarriedStoreForwarding,
+        )?;
+        let reused_call = run_child(
+            program,
+            ctx,
+            group_name,
+            &mut loop_pure_call_cse::LoopPureCallCse,
+        )?;
+        if lowered || carried || reused_call {
+            // PERF: These rewrites deliberately leave copy/address scaffolding;
+            // a bounded scalar fixed point replaces the old second 22-pass
+            // loop-optimizer round.
+            run_scalar_cleanup(program, ctx, group_name)?;
+        }
         Ok(PreservedAnalyses::All)
     }
 }
 
-fn loop_opt_children() -> Vec<Box<dyn MirPass>> {
-    vec![
-        Box::new(loop_simplify::LoopSimplify),
-        Box::new(loop_invariant_load::LoopInvariantLoadMaterialize),
-        Box::new(loop_global::LoopGlobalValueHoist),
-        Box::new(licm::LoopInvariantCodeMotion),
-        Box::new(loop_tail_exit::LoopTailExit),
-        // Preserve multidimensional Place structure through stencil legality
-        // and strict SCoP discovery; the later loop-reduce child lowers it.
-        Box::new(loop_stencil_interior_versioning::LoopStencilInteriorVersioning),
-        // Fuse equal-domain producer/consumer SCoPs while array subscripts are
-        // still explicit. CFG cleanup removes the bypassed sibling immediately.
-        Box::new(loop_polyhedral_fusion::PolyhedralFusion),
-        Box::new(cfg::SimplifyCfg),
-        // PERF: fusion makes a producer store and consumer load adjacent. Run
-        // the generic memory passes here, before loop-reduce turns equal array
-        // places into separately named pointer recurrences.
-        Box::new(load_store::LoadStoreForward),
-        Box::new(dead_store::DeadStoreElim),
-        // Exact SCoP discovery, complete dependence proof, and the first
-        // rectangular schedule code generator run as one pass. Keeping the
-        // detector out of the default path avoids repeating exact analysis.
-        Box::new(loop_polyhedral_interchange::PolyhedralInterchange),
-        Box::new(loop_branch_reduction_jam::LoopBranchReductionJam),
-        Box::new(loop_unroll_and_jam::LoopUnrollAndJam),
-        // PERF: The specialized lane transform gets first refusal. Generic
-        // factor-two unrolling then exposes adjacent independent load/FPU work
-        // while retaining an exact scalar tail for runtime bounds.
-        Box::new(loop_simple_unroll::SimpleLoopUnroll),
-        // Specialized lane transforms keep their original CFG first. The
-        // branchless reduction then handles the remaining exact two-predicate
-        // scalar shape before address lowering obscures source-level locals.
-        Box::new(loop_branchless_reduction::LoopBranchlessReduction),
-        Box::new(loop_address::LoopStrengthReduce),
-        // PERF: loop-reduce exposes exact unit-stride pointer recurrences. Use
-        // them before scalar cleanup rewrites the distance-one memory shape.
-        Box::new(loop_carried_store_forwarding::LoopCarriedStoreForwarding),
-        Box::new(scalar_strength::IndVarSimplify),
-        Box::new(cfg::SimplifyCfg),
-        Box::new(scalar_canonicalization::ScalarCanonicalization),
-        Box::new(copy_prop::CopyProp),
-        Box::new(cse_local::CseLocal),
-        Box::new(dead_temp::DeadTempElim),
-        // PERF: Guarded call reuse temporarily rotates the natural-loop
-        // header. Run it after the round's scalar cleanup, then canonicalize
-        // the CFG immediately so the next round sees the steady-state loop.
-        Box::new(loop_pure_call_cse::LoopPureCallCse),
-        Box::new(cfg::SimplifyCfg),
-    ]
+impl MirPass for ScalarCleanupPipeline {
+    fn info(&self) -> PassInfo {
+        PassInfo::new("scalar-cleanup")
+    }
+
+    fn run_with_context(
+        &mut self,
+        program: &mut MirProgram,
+        ctx: &mut MirPassContext,
+    ) -> Result<PreservedAnalyses, CompileError> {
+        run_scalar_cleanup(program, ctx, self.info().name)?;
+        Ok(PreservedAnalyses::All)
+    }
+}
+
+fn run_scalar_cleanup(
+    program: &mut MirProgram,
+    ctx: &mut MirPassContext,
+    group_name: &str,
+) -> Result<bool, CompileError> {
+    let mut any_changed = false;
+    for round in 0..MAX_SCALAR_CLEANUP_ROUNDS {
+        let mut changed = false;
+        changed |= run_child(program, ctx, group_name, &mut cfg::SimplifyCfg)?;
+        changed |= run_child(program, ctx, group_name, &mut const_fold::ConstFold)?;
+        changed |= run_child(
+            program,
+            ctx,
+            group_name,
+            &mut scalar_canonicalization::ScalarCanonicalization,
+        )?;
+        changed |= run_child(program, ctx, group_name, &mut copy_prop::CopyProp)?;
+        changed |= run_child(program, ctx, group_name, &mut dead_temp::DeadTempElim)?;
+        ctx.stats.inc(
+            group_name,
+            &format!("scalar-round{round}.changed"),
+            changed as usize,
+        );
+        any_changed |= changed;
+        if !changed {
+            break;
+        }
+    }
+    // Local CSE is a complete forward scan. Keep it outside the fixed point:
+    // CSE can introduce a reuse copy that CopyProp immediately removes, so
+    // treating either transient rewrite as convergence would oscillate.
+    let cse_changed = run_child(program, ctx, group_name, &mut cse_local::CseLocal)?;
+    if cse_changed {
+        run_child(program, ctx, group_name, &mut copy_prop::CopyProp)?;
+        run_child(program, ctx, group_name, &mut dead_temp::DeadTempElim)?;
+    }
+    Ok(any_changed || cse_changed)
+}
+
+fn run_child(
+    program: &mut MirProgram,
+    ctx: &mut MirPassContext,
+    group_name: &str,
+    pass: &mut dyn MirPass,
+) -> Result<bool, CompileError> {
+    let child_name = pass.info().name;
+    let outcome = run_one_mir_pass(program, pass, ctx)?;
+    if outcome.ran {
+        ctx.stats.inc(
+            group_name,
+            &format!("child.{child_name}.changed"),
+            outcome.changed as usize,
+        );
+    }
+    Ok(outcome.changed)
 }

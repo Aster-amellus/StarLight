@@ -523,10 +523,9 @@ fn constant_local_at_block_end(
     block: BasicBlockId,
     local: LocalId,
 ) -> Option<i32> {
-    // LoopFirstGuardPeel puts a cloned increment in a new preheader reached
-    // through the peeled call. SCEV intentionally leaves that start symbolic,
-    // so trace only scalar definitions through unique predecessors. Any merge,
-    // unknown definition, overflow, or potentially aliasing call rejects.
+    // SCEV intentionally leaves some loop starts symbolic, so trace only
+    // scalar definitions through unique predecessors. Any merge, unknown
+    // definition, overflow, or potentially aliasing call rejects.
     let statement_count = function.blocks.get(block)?.statements.len();
     let mut visiting = BTreeSet::new();
     constant_local_before_statement(

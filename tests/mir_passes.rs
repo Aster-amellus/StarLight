@@ -11,9 +11,7 @@ use starlight_compiler::mir::analysis::memory_ssa::{
     MemoryAccessKind, MemoryLocation, MemorySsaLite,
 };
 use starlight_compiler::mir::analysis::{Cfg, DominatorTree, LoopInfo};
-use starlight_compiler::mir::pass_manager::{
-    MirPassContext, MirPassDebugOptions, PreservedAnalyses,
-};
+use starlight_compiler::mir::pass_manager::{MirPassContext, MirPassDebugOptions, PassOutcome};
 use starlight_compiler::mir::passes::bool_branch::BoolBranchSimplify;
 use starlight_compiler::mir::passes::bool_canonical::BoolCfgCanonicalize;
 use starlight_compiler::mir::passes::call_cse::PureCallCse;
@@ -45,8 +43,6 @@ use starlight_compiler::mir::passes::loop_simplify::LoopSimplify;
 use starlight_compiler::mir::passes::loop_tail_exit::LoopTailExit;
 use starlight_compiler::mir::passes::pipeline::o1_pipeline;
 use starlight_compiler::mir::passes::scalar_canonicalization::ScalarCanonicalization;
-use starlight_compiler::mir::passes::scalar_strength::IndVarSimplify;
-use starlight_compiler::mir::passes::store_back::RedundantStoreBackElim;
 use starlight_compiler::mir::passes::tail_recursion::TailRecursionElim;
 use starlight_compiler::mir::passes::update_store::ReuseUpdateStoreAddress;
 use starlight_compiler::mir::passes::zero_init_loop::LargeZeroInitLoop;
@@ -62,7 +58,6 @@ fn loop_optimizer_uses_llvm_style_pass_names() {
     use starlight_compiler::mir::passes::loop_address::LoopStrengthReduce;
     use starlight_compiler::mir::passes::loop_group::LoopOptimizerPipeline;
     use starlight_compiler::mir::passes::loop_unroll_and_jam::LoopUnrollAndJam;
-    use starlight_compiler::mir::passes::scalar_strength::IndVarSimplify;
 
     assert_eq!(LoopOptimizerPipeline.info().name, "loop-optimizer");
     assert_eq!(LoopInvariantCodeMotion.info().name, "licm");
@@ -78,8 +73,12 @@ fn loop_optimizer_uses_llvm_style_pass_names() {
             .matches("address-strength-reduction")
     );
     assert_eq!(LoopUnrollAndJam.info().name, "loop-unroll-and-jam");
-    assert_eq!(IndVarSimplify.info().name, "indvars");
-    assert!(IndVarSimplify.info().matches("scalar-strength-reduction"));
+    assert!(LoopStrengthReduce.info().matches("indvars"));
+    assert!(
+        LoopStrengthReduce
+            .info()
+            .matches("scalar-strength-reduction")
+    );
 }
 
 #[test]
@@ -136,34 +135,6 @@ fn o1_revisits_small_function_inlining_after_loop_simplification() {
         ],
         "closed-form cleanup must expose late inlining before global promotion: {pass_names:?}"
     );
-}
-
-#[test]
-fn o1_runs_bounded_sroa_after_scalar_cleanup_and_before_memory_cleanup() {
-    let pass_names = o1_pipeline()
-        .iter()
-        .map(|pass| pass.info().name)
-        .collect::<Vec<_>>();
-    let bounded_sroa = pass_names
-        .iter()
-        .position(|name| *name == "bounded-sroa")
-        .expect("O1 pipeline must contain bounded-sroa");
-    let first_inlining = pass_names
-        .iter()
-        .position(|name| *name == "small-function-inlining")
-        .expect("O1 pipeline must contain early small-function-inlining");
-    let prior_copy_prop = pass_names[..bounded_sroa]
-        .iter()
-        .rposition(|name| *name == "copy-propagation")
-        .expect("bounded-sroa needs scalar cleanup first");
-    let load_store_forwarding = pass_names
-        .iter()
-        .position(|name| *name == "load-store-forwarding")
-        .expect("O1 pipeline must contain memory cleanup");
-
-    assert!(first_inlining < bounded_sroa, "{pass_names:?}");
-    assert!(prior_copy_prop < bounded_sroa, "{pass_names:?}");
-    assert!(bounded_sroa < load_store_forwarding, "{pass_names:?}");
 }
 
 #[test]
@@ -693,7 +664,7 @@ fn loop_simplify_inserts_unique_preheader_for_conditional_loop_entry() {
     });
     blocks.push(BasicBlock {
         statements: Vec::new(),
-        terminator: Terminator::Return(None),
+        terminator: Terminator::Return(Some(const_i32(0))),
     });
 
     let mut program = program_with_main(locals, blocks);
@@ -720,6 +691,187 @@ fn loop_simplify_inserts_unique_preheader_for_conditional_loop_entry() {
         test_block(function, 2).terminator,
         Terminator::Goto(BasicBlockId::from_raw(1))
     );
+}
+
+#[test]
+fn loop_simplify_inserts_preheader_for_entry_header_loop() {
+    let mut locals = Arena::new();
+    let cond = push_i32_local(&mut locals, "cond");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(cond),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(0),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(const_i32(0))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = LoopSimplify;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    assert_ne!(function.entry, BasicBlockId::from_raw(0));
+    assert_eq!(
+        function
+            .blocks
+            .get(function.entry)
+            .map(|block| &block.terminator),
+        Some(&Terminator::Goto(BasicBlockId::from_raw(0)))
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+}
+
+#[test]
+fn loop_simplify_merges_multiple_backedges_into_one_latch() {
+    let mut locals = Arena::new();
+    let header_cond = push_i32_local(&mut locals, "header_cond");
+    let body_cond = push_i32_local(&mut locals, "body_cond");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(header_cond),
+            false_target: BasicBlockId::from_raw(4),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(body_cond),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(const_i32(0))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = LoopSimplify;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    let cfg = Cfg::new(function);
+    let doms = DominatorTree::new(function, &cfg);
+    let loops = LoopInfo::new(function, &cfg, &doms);
+    let loops_for_header = loops
+        .loops
+        .iter()
+        .filter(|natural_loop| natural_loop.header == BasicBlockId::from_raw(1))
+        .collect::<Vec<_>>();
+
+    assert_eq!(loops_for_header.len(), 1, "{loops_for_header:?}");
+    let latch = loops_for_header[0].latch;
+    assert_eq!(
+        function.blocks.get(latch).map(|block| &block.terminator),
+        Some(&Terminator::Goto(BasicBlockId::from_raw(1)))
+    );
+    assert_eq!(
+        cfg.predecessors(BasicBlockId::from_raw(1)),
+        &[BasicBlockId::from_raw(0), latch]
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+}
+
+#[test]
+fn loop_simplify_creates_dedicated_exit_and_is_idempotent() {
+    let mut locals = Arena::new();
+    let enter_loop = push_i32_local(&mut locals, "enter_loop");
+    let stay_in_loop = push_i32_local(&mut locals, "stay_in_loop");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(enter_loop),
+            false_target: BasicBlockId::from_raw(4),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(stay_in_loop),
+            false_target: BasicBlockId::from_raw(4),
+            true_target: BasicBlockId::from_raw(3),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(const_i32(0))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = LoopSimplify;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    let cfg = Cfg::new(function);
+    let loop_exit = match &test_block(function, 2).terminator {
+        Terminator::SwitchBool { false_target, .. } => *false_target,
+        other => panic!("expected loop guard, got {other:?}"),
+    };
+    assert_ne!(loop_exit, BasicBlockId::from_raw(4));
+    assert_eq!(
+        function
+            .blocks
+            .get(loop_exit)
+            .map(|block| &block.terminator),
+        Some(&Terminator::Goto(BasicBlockId::from_raw(4)))
+    );
+    assert_eq!(cfg.predecessors(loop_exit), &[BasicBlockId::from_raw(2)]);
+    assert_eq!(
+        cfg.predecessors(BasicBlockId::from_raw(4)),
+        &[BasicBlockId::from_raw(0), loop_exit]
+    );
+
+    let block_count = function.blocks.len();
+    let mut second_pass = LoopSimplify;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = second_pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+    assert_eq!(program.functions[0].blocks.len(), block_count);
+    assert_eq!(ctx.stats.counter("loop-simplify", "changed_functions"), 0);
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
 }
 
 #[test]
@@ -1126,378 +1278,6 @@ fn loop_tail_exit_keeps_tail_when_induction_is_live_after_exit() {
 }
 
 #[test]
-fn loop_first_guard_peel_specializes_first_iteration() {
-    let mut program = first_guard_peel_candidate_program(1, false);
-    let before_block_count = program.functions[0].blocks.len();
-    let before_preheader_statements = test_block(&program.functions[0], 0).statements.clone();
-    let before_common = test_block(&program.functions[0], 4).clone();
-    let before_latch = test_block(&program.functions[0], 5).clone();
-    let ctx = run_named_o1_pass(&mut program, "loop-first-guard-peel");
-    if let Err(err) = verify_mir_program(&program) {
-        panic!("{err}");
-    }
-
-    let function = &program.functions[0];
-    let preheader = test_block(function, 0);
-    let header = test_block(function, 1);
-    let peeled_latch = test_block(function, 7);
-
-    assert!(matches!(
-        preheader.terminator,
-        Terminator::Call {
-            destination: None,
-            target,
-            ..
-        } if target == BasicBlockId::from_raw(7)
-    ));
-    assert_eq!(preheader.statements, before_preheader_statements);
-    assert!(matches!(
-        header.terminator,
-        Terminator::SwitchBool {
-            false_target,
-            true_target,
-            ..
-        } if false_target == BasicBlockId::from_raw(6)
-            && true_target == BasicBlockId::from_raw(3)
-    ));
-    assert_eq!(peeled_latch.statements, test_block(function, 5).statements);
-    assert_eq!(
-        peeled_latch.terminator,
-        Terminator::Goto(BasicBlockId::from_raw(1))
-    );
-    assert_eq!(function.blocks.len(), before_block_count + 1);
-    assert_eq!(test_block(function, 4), &before_common);
-    assert_eq!(test_block(function, 5), &before_latch);
-    let (
-        Terminator::Call {
-            callee: original_callee,
-            args: original_args,
-            ..
-        },
-        Terminator::Call {
-            callee: peeled_callee,
-            args: peeled_args,
-            destination: None,
-            ..
-        },
-    ) = (&before_common.terminator, &preheader.terminator)
-    else {
-        panic!("expected the common and peeled terminators to be calls");
-    };
-    assert_eq!(peeled_callee, original_callee);
-    assert_eq!(peeled_args, original_args);
-    assert_eq!(ctx.stats.counter("loop-first-guard-peel", "rewrites"), 1);
-}
-
-#[test]
-fn loop_first_guard_peel_rejects_non_unit_step() {
-    let mut program = first_guard_peel_candidate_program(2, false);
-    let before = program.functions[0]
-        .blocks
-        .iter()
-        .map(|(_, block)| block.clone())
-        .collect::<Vec<_>>();
-    let ctx = run_named_o1_pass(&mut program, "loop-first-guard-peel");
-
-    let after = program.functions[0]
-        .blocks
-        .iter()
-        .map(|(_, block)| block.clone())
-        .collect::<Vec<_>>();
-    assert_eq!(after, before);
-    assert_eq!(
-        ctx.stats
-            .counter("loop-first-guard-peel", "rejected_non_unit_step"),
-        1
-    );
-}
-
-#[test]
-fn loop_first_guard_peel_rejects_multiple_latches() {
-    let mut program = first_guard_peel_candidate_program(1, true);
-    let before = program.functions[0]
-        .blocks
-        .iter()
-        .map(|(_, block)| block.clone())
-        .collect::<Vec<_>>();
-    let ctx = run_named_o1_pass(&mut program, "loop-first-guard-peel");
-
-    let after = program.functions[0]
-        .blocks
-        .iter()
-        .map(|(_, block)| block.clone())
-        .collect::<Vec<_>>();
-    assert_eq!(after, before);
-    assert_eq!(
-        ctx.stats
-            .counter("loop-first-guard-peel", "rejected_multiple_latches"),
-        1
-    );
-}
-
-#[test]
-fn loop_first_guard_peel_rejects_latch_growth() {
-    let mut program = first_guard_peel_candidate_program(1, false);
-    let sum = LocalId::from_raw(1);
-    let Some(latch) = program.functions[0]
-        .blocks
-        .get_mut(BasicBlockId::from_raw(5))
-    else {
-        panic!("missing latch block");
-    };
-    // The canonical latch already contains two assignments. Three more pure
-    // assignments exceed the four-statement clone budget without changing the
-    // loop's legality, so this isolates the local code-growth guard.
-    latch.statements.extend((0..3).map(|_| Statement::Assign {
-        place: Place::Local(sum),
-        rvalue: binary_i32(MirBinaryOp::Add, copy_local(sum), const_i32(0)),
-    }));
-    let before = program.functions[0]
-        .blocks
-        .iter()
-        .map(|(_, block)| block.clone())
-        .collect::<Vec<_>>();
-
-    let ctx = run_named_o1_pass(&mut program, "loop-first-guard-peel");
-
-    let after = program.functions[0]
-        .blocks
-        .iter()
-        .map(|(_, block)| block.clone())
-        .collect::<Vec<_>>();
-    assert_eq!(after, before);
-    assert_eq!(
-        ctx.stats
-            .counter("loop-first-guard-peel", "rejected_growth_budget"),
-        1
-    );
-}
-
-#[test]
-fn loop_first_guard_peel_rejects_complex_call_argument_growth() {
-    let mut program = first_guard_peel_candidate_program(1, false);
-    let array = program.functions[0].locals.push(LocalDecl {
-        name: Some("peeled_arg_array".to_string()),
-        ty: MirType::I32,
-        object: Some(MirObjectType {
-            element: ScalarType::I32,
-            dims: vec![1; 16],
-        }),
-        kind: LocalKind::Source,
-    });
-    let mut nested_arg = Place::Local(array);
-    for _ in 0..16 {
-        nested_arg = Place::Index {
-            base: Box::new(nested_arg),
-            index: const_i32(0),
-            stride: 1,
-            element: ScalarType::I32,
-        };
-    }
-    let Some(common) = program.functions[0]
-        .blocks
-        .get_mut(BasicBlockId::from_raw(4))
-    else {
-        panic!("missing common call block");
-    };
-    let Terminator::Call { args, .. } = &mut common.terminator else {
-        panic!("expected common call");
-    };
-    *args = vec![Operand::Copy(Box::new(nested_arg))];
-    if let Err(err) = verify_mir_program(&program) {
-        panic!("complex call argument fixture must remain valid MIR: {err}");
-    }
-    let before = program.functions[0]
-        .blocks
-        .iter()
-        .map(|(_, block)| block.clone())
-        .collect::<Vec<_>>();
-
-    let ctx = run_named_o1_pass(&mut program, "loop-first-guard-peel");
-
-    let after = program.functions[0]
-        .blocks
-        .iter()
-        .map(|(_, block)| block.clone())
-        .collect::<Vec<_>>();
-    assert_eq!(after, before);
-    assert_eq!(
-        ctx.stats
-            .counter("loop-first-guard-peel", "rejected_growth_budget"),
-        1
-    );
-}
-
-#[test]
-fn loop_first_guard_peel_rejects_zero_or_single_iteration_range() {
-    let mut program = first_guard_peel_candidate_program(1, false);
-    let Some(header) = program.functions[0]
-        .blocks
-        .get_mut(BasicBlockId::from_raw(1))
-    else {
-        panic!("missing loop header");
-    };
-    let Some(Statement::Assign {
-        rvalue: Rvalue::Binary { rhs, .. },
-        ..
-    }) = header.statements.first_mut()
-    else {
-        panic!("expected loop upper-bound comparison");
-    };
-    // The initial i=0 iteration may execute, but there is no steady iteration
-    // after the peeled update. Cloning the call cannot amortize code growth.
-    *rhs = const_i32(1);
-    let before = program.functions[0]
-        .blocks
-        .iter()
-        .map(|(_, block)| block.clone())
-        .collect::<Vec<_>>();
-
-    let ctx = run_named_o1_pass(&mut program, "loop-first-guard-peel");
-
-    let after = program.functions[0]
-        .blocks
-        .iter()
-        .map(|(_, block)| block.clone())
-        .collect::<Vec<_>>();
-    assert_eq!(after, before);
-    assert_eq!(
-        ctx.stats
-            .counter("loop-first-guard-peel", "rejected_insufficient_trips"),
-        1
-    );
-}
-
-#[test]
-fn loop_first_guard_peel_rejects_inverted_guard_arm() {
-    let mut program = first_guard_peel_candidate_program(1, false);
-    let Some(guard) = program.functions[0]
-        .blocks
-        .get_mut(BasicBlockId::from_raw(2))
-    else {
-        panic!("missing guard block");
-    };
-    let Terminator::SwitchBool {
-        false_target,
-        true_target,
-        ..
-    } = &mut guard.terminator
-    else {
-        panic!("expected guard switch");
-    };
-    std::mem::swap(false_target, true_target);
-    let before = program.functions[0]
-        .blocks
-        .iter()
-        .map(|(_, block)| block.clone())
-        .collect::<Vec<_>>();
-
-    let ctx = run_named_o1_pass(&mut program, "loop-first-guard-peel");
-
-    let after = program.functions[0]
-        .blocks
-        .iter()
-        .map(|(_, block)| block.clone())
-        .collect::<Vec<_>>();
-    assert_eq!(after, before);
-    assert_eq!(
-        ctx.stats.counter("loop-first-guard-peel", "rejected_shape"),
-        1
-    );
-}
-
-#[test]
-fn loop_first_guard_peel_rejects_stale_scev_start() {
-    let mut program = first_guard_peel_candidate_program(1, false);
-    let induction = LocalId::from_raw(0);
-    let sum = LocalId::from_raw(1);
-    let Some(preheader) = program.functions[0]
-        .blocks
-        .get_mut(BasicBlockId::from_raw(0))
-    else {
-        panic!("missing preheader block");
-    };
-    // SCEV used to skip this unsupported, later definition and report the
-    // earlier `i = 0`. The real first iteration starts at one, so peeling under
-    // that stale fact would invert whether the guarded work executes.
-    preheader.statements.push(Statement::Assign {
-        place: Place::Local(induction),
-        rvalue: binary_i32(MirBinaryOp::Add, copy_local(sum), const_i32(1)),
-    });
-    let before = program.functions[0]
-        .blocks
-        .iter()
-        .map(|(_, block)| block.clone())
-        .collect::<Vec<_>>();
-
-    let ctx = run_named_o1_pass(&mut program, "loop-first-guard-peel");
-
-    let after = program.functions[0]
-        .blocks
-        .iter()
-        .map(|(_, block)| block.clone())
-        .collect::<Vec<_>>();
-    assert_eq!(after, before);
-    assert_eq!(
-        ctx.stats
-            .counter("loop-first-guard-peel", "rejected_start_definition"),
-        1
-    );
-}
-
-#[test]
-fn loop_first_guard_peel_rejects_address_taken_guard_condition() {
-    let mut program = first_guard_peel_candidate_program(1, false);
-    let guard_cmp = LocalId::from_raw(3);
-    let pointer = push_temp_pointer_local(&mut program.functions[0].locals, "guard_cmp_ptr");
-    let Some(preheader) = program.functions[0]
-        .blocks
-        .get_mut(BasicBlockId::from_raw(0))
-    else {
-        panic!("missing preheader block");
-    };
-    preheader.statements.extend([
-        assign_i32(guard_cmp, 7),
-        Statement::Assign {
-            place: Place::Local(pointer),
-            rvalue: Rvalue::AddressOf(Place::Local(guard_cmp)),
-        },
-    ]);
-    let Some(common) = program.functions[0]
-        .blocks
-        .get_mut(BasicBlockId::from_raw(4))
-    else {
-        panic!("missing common call block");
-    };
-    let Terminator::Call { args, .. } = &mut common.terminator else {
-        panic!("expected common call");
-    };
-    *args = vec![Operand::Copy(Box::new(Place::Deref(pointer)))];
-    if let Err(err) = verify_mir_program(&program) {
-        panic!("{err}");
-    }
-    let before = program.functions[0]
-        .blocks
-        .iter()
-        .map(|(_, block)| block.clone())
-        .collect::<Vec<_>>();
-
-    let ctx = run_named_o1_pass(&mut program, "loop-first-guard-peel");
-
-    let after = program.functions[0]
-        .blocks
-        .iter()
-        .map(|(_, block)| block.clone())
-        .collect::<Vec<_>>();
-    assert_eq!(after, before);
-    assert_eq!(
-        ctx.stats
-            .counter("loop-first-guard-peel", "rejected_address_taken"),
-        1
-    );
-}
-
-#[test]
 fn loop_global_value_hoist_reuses_readonly_scalar_global_in_loop() {
     let mut locals = Arena::new();
     let i = push_i32_local(&mut locals, "i");
@@ -1572,6 +1352,104 @@ fn loop_global_value_hoist_reuses_readonly_scalar_global_in_loop() {
             rvalue: binary_i32(MirBinaryOp::Lt, copy_local(i), copy_local(hoisted)),
         }
     );
+}
+
+#[test]
+fn loop_simplify_exposes_readonly_global_hoist_across_multiple_backedges() {
+    let mut locals = Arena::new();
+    let choose_body = push_i32_local(&mut locals, "choose_body");
+    let first_backedge = push_i32_local(&mut locals, "first_backedge");
+    let second_backedge = push_i32_local(&mut locals, "second_backedge");
+    let snapshot = push_temp_i32_local(&mut locals, "snapshot");
+    let width = SymbolId::from_raw(1);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(snapshot),
+            rvalue: Rvalue::Use(copy_global(width)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(choose_body),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(3),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(first_backedge),
+            false_target: BasicBlockId::from_raw(4),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(second_backedge),
+            false_target: BasicBlockId::from_raw(4),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(snapshot))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    program.globals = vec![i32_global(width)];
+
+    let mut blocked_hoist = LoopGlobalValueHoist;
+    let mut blocked_ctx = MirPassContext::default();
+    if let Err(err) = blocked_hoist.run_with_context(&mut program, &mut blocked_ctx) {
+        panic!("{err}");
+    }
+    assert_eq!(
+        blocked_ctx
+            .stats
+            .counter("global-load-hoisting", "hoisted_globals"),
+        0
+    );
+
+    let mut simplify = LoopSimplify;
+    if let Err(err) = simplify.run(&mut program) {
+        panic!("{err}");
+    }
+    let mut exposed_hoist = LoopGlobalValueHoist;
+    let mut exposed_ctx = MirPassContext::default();
+    if let Err(err) = exposed_hoist.run_with_context(&mut program, &mut exposed_ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        exposed_ctx
+            .stats
+            .counter("global-load-hoisting", "hoisted_globals"),
+        1
+    );
+    let function = &program.functions[0];
+    let hoisted = local_named(function, ".loop.global.1");
+    assert_eq!(
+        test_block(function, 0).statements,
+        vec![Statement::Assign {
+            place: Place::Local(hoisted),
+            rvalue: Rvalue::Use(copy_global(width)),
+        }]
+    );
+    assert_eq!(
+        test_block(function, 1).statements,
+        vec![Statement::Assign {
+            place: Place::Local(snapshot),
+            rvalue: Rvalue::Use(copy_local(hoisted)),
+        }]
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
 }
 
 #[test]
@@ -5814,6 +5692,60 @@ fn loop_address_strength_keeps_three_single_use_deref_streams_unreduced() {
 }
 
 #[test]
+fn loop_address_strength_reduces_three_cowalkers_with_repeated_anchor() {
+    let mut program = pointer_nested_cowalk_program(4);
+    add_repeated_nested_cowalk_anchor(&mut program);
+    let mut pass = LoopStrengthReduce;
+    let mut ctx = MirPassContext::default();
+
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        program.functions[0]
+            .locals
+            .iter()
+            .filter(|(_, local)| local.name.as_deref() == Some("idx.ptr"))
+            .count(),
+        4
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "mixed_cowalk_candidates_retained"),
+        3
+    );
+    assert!(verify_mir_program(&program).is_ok());
+}
+
+#[test]
+fn loop_address_strength_rejects_three_cowalkers_under_integer_pressure() {
+    let mut program = pointer_nested_cowalk_program_with_pressure(4, 18);
+    add_repeated_nested_cowalk_anchor(&mut program);
+    let mut pass = LoopStrengthReduce;
+    let mut ctx = MirPassContext::default();
+
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        program.functions[0]
+            .locals
+            .iter()
+            .filter(|(_, local)| local.name.as_deref() == Some("idx.ptr"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "mixed_cowalk_candidates_rejected_pressure"),
+        3
+    );
+    assert!(verify_mir_program(&program).is_ok());
+}
+
+#[test]
 fn loop_address_strength_does_not_form_pair_with_post_update_stream() {
     let mut program = pointer_nested_cowalk_program(2);
     let body = test_block_mut(&mut program.functions[0], 4);
@@ -7162,7 +7094,7 @@ fn loop_address_strength_reduces_nested_invariant_suffix_index() {
                 block
                     .statements
                     .iter()
-                    .any(|statement| statement_multiplies_direct_deref(statement, ptr))
+                    .any(|statement| statement_uses_deref(statement, ptr))
             })
             && function.blocks.iter().any(|(_, block)| {
                 block
@@ -7173,7 +7105,9 @@ fn loop_address_strength_reduces_nested_invariant_suffix_index() {
     });
     // The independently profitable A[k][j] row cursor bounds the extra live
     // range, so C[i][k] should co-walk by one element instead of rebuilding
-    // its nested address on every k iteration.
+    // its nested address on every k iteration. Scalar cleanup may materialize
+    // the dereference before the multiply, so the invariant is cursor use and
+    // advancement rather than a particular consumer statement shape.
     assert!(
         has_stride_one_nested_cowalker,
         "C[i][k] should become the unique stride-one nested co-walker"
@@ -7322,7 +7256,7 @@ fn loop_scalar_strength_reduces_induction_multiply() {
     });
     let mut program = program_with_main(locals, blocks);
 
-    let mut pass = IndVarSimplify;
+    let mut pass = LoopStrengthReduce;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -7924,7 +7858,8 @@ fn scalar_canonicalization_rewrites_identity_rules() {
         Err(err) => panic!("{err}"),
     };
 
-    assert!(matches!(preserved, PreservedAnalyses::Some(_)));
+    assert!(matches!(preserved, PassOutcome::Functions(_)));
+    assert!(preserved.changed());
     assert_eq!(ctx.stats.counter("scalar-canonicalization", "applied"), 5);
     assert_eq!(ctx.stats.counter("scalar-canonicalization", "add_zero"), 1);
     assert_eq!(ctx.stats.counter("scalar-canonicalization", "mul_one"), 1);
@@ -8103,7 +8038,8 @@ fn scalar_canonicalization_uses_range_for_divisibility_rules() {
         Err(err) => panic!("{err}"),
     };
 
-    assert!(matches!(preserved, PreservedAnalyses::Some(_)));
+    assert!(matches!(preserved, PassOutcome::Functions(_)));
+    assert!(preserved.changed());
     assert_eq!(ctx.stats.counter("scalar-canonicalization", "applied"), 2);
     assert_eq!(
         ctx.stats
@@ -9082,7 +9018,8 @@ fn copy_prop_driver_records_counters_and_invalidates_addresses() {
         Err(err) => panic!("{err}"),
     };
 
-    assert_eq!(preserved, PreservedAnalyses::None);
+    assert!(matches!(preserved, PassOutcome::Functions(_)));
+    assert!(preserved.changed());
     assert!(ctx.stats.counter("copy-propagation", "candidates") >= 2);
     assert!(ctx.stats.counter("copy-propagation", "applied") >= 2);
 }
@@ -11656,7 +11593,7 @@ fn function_dce_removes_functions_unreachable_from_main() {
         .map(|function| function.symbol)
         .collect::<Vec<_>>();
     assert_eq!(remaining, vec![main, used]);
-    assert_eq!(preserved, PreservedAnalyses::None);
+    assert!(preserved.changed());
     assert_eq!(
         ctx.stats
             .counter("function-dead-code-elimination", "functions_removed"),
@@ -11932,7 +11869,7 @@ fn load_store_forward_preserves_analyses_when_no_rewrite_happens() {
         Err(err) => panic!("{err}"),
     };
 
-    assert_eq!(preserved, PreservedAnalyses::All);
+    assert!(!preserved.changed());
 }
 
 #[test]
@@ -12531,241 +12468,6 @@ fn dead_store_elim_keeps_write_before_multi_pred_successor_overwrite() {
 }
 
 #[test]
-fn redundant_store_back_elim_removes_load_store_back_after_same_value_alias_store() {
-    let mut locals = Arena::new();
-    let i = push_i32_local(&mut locals, "i");
-    let j = push_i32_local(&mut locals, "j");
-    let value = push_temp_i32_local(&mut locals, "value");
-    let source = indexed_global_place(i);
-    let alias_target = indexed_global_place(j);
-    let mut blocks = Arena::new();
-
-    blocks.push(BasicBlock {
-        statements: vec![
-            Statement::Assign {
-                place: Place::Local(value),
-                rvalue: Rvalue::Use(copy_place(source.clone())),
-            },
-            Statement::Assign {
-                place: alias_target.clone(),
-                rvalue: Rvalue::Use(copy_local(value)),
-            },
-            Statement::Assign {
-                place: source.clone(),
-                rvalue: Rvalue::Use(copy_local(value)),
-            },
-        ],
-        terminator: Terminator::Return(Some(copy_local(value))),
-    });
-
-    let mut program = program_with_main(locals, blocks);
-    let mut pass = RedundantStoreBackElim;
-    let mut ctx = MirPassContext::new(MirPassDebugOptions::default());
-    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
-        panic!("{err}");
-    }
-
-    assert_eq!(
-        ctx.stats
-            .counter("store-back-elimination", "stores_removed"),
-        1
-    );
-    let block = test_block(&program.functions[0], 0);
-    assert_eq!(
-        block.statements,
-        vec![
-            Statement::Assign {
-                place: Place::Local(value),
-                rvalue: Rvalue::Use(copy_place(source)),
-            },
-            Statement::Assign {
-                place: alias_target,
-                rvalue: Rvalue::Use(copy_local(value)),
-            },
-        ]
-    );
-}
-
-#[test]
-fn redundant_store_back_elim_forwards_repeated_load_before_store_back() {
-    let mut locals = Arena::new();
-    let i = push_i32_local(&mut locals, "i");
-    let j = push_i32_local(&mut locals, "j");
-    let value = push_temp_i32_local(&mut locals, "value");
-    let source = indexed_global_place(i);
-    let alias_target = indexed_global_place(j);
-    let mut blocks = Arena::new();
-
-    blocks.push(BasicBlock {
-        statements: vec![
-            Statement::Assign {
-                place: Place::Local(value),
-                rvalue: Rvalue::Use(copy_place(source.clone())),
-            },
-            Statement::Assign {
-                place: alias_target.clone(),
-                rvalue: Rvalue::Use(copy_place(source.clone())),
-            },
-            Statement::Assign {
-                place: source.clone(),
-                rvalue: Rvalue::Use(copy_local(value)),
-            },
-        ],
-        terminator: Terminator::Return(Some(copy_local(value))),
-    });
-
-    let mut program = program_with_main(locals, blocks);
-    let mut pass = RedundantStoreBackElim;
-    let mut ctx = MirPassContext::new(MirPassDebugOptions::default());
-    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
-        panic!("{err}");
-    }
-
-    assert_eq!(
-        ctx.stats.counter("store-back-elimination", "load_forwards"),
-        1
-    );
-    assert_eq!(
-        ctx.stats
-            .counter("store-back-elimination", "stores_removed"),
-        1
-    );
-    let block = test_block(&program.functions[0], 0);
-    assert_eq!(
-        block.statements,
-        vec![
-            Statement::Assign {
-                place: Place::Local(value),
-                rvalue: Rvalue::Use(copy_place(source)),
-            },
-            Statement::Assign {
-                place: alias_target,
-                rvalue: Rvalue::Use(copy_local(value)),
-            },
-        ]
-    );
-}
-
-#[test]
-fn redundant_store_back_elim_keeps_pointer_walk_swap() {
-    let mut locals = Arena::new();
-    let ptr = push_temp_pointer_local(&mut locals, "ptr");
-    let value = push_temp_i32_local(&mut locals, "value");
-    let current = Place::Deref(ptr);
-    let next = Place::Index {
-        base: Box::new(current.clone()),
-        index: const_i32(1),
-        stride: 1,
-        element: ScalarType::I32,
-    };
-    let mut blocks = Arena::new();
-
-    blocks.push(BasicBlock {
-        statements: vec![
-            Statement::Assign {
-                place: Place::Local(value),
-                rvalue: Rvalue::Use(copy_place(next.clone())),
-            },
-            Statement::Assign {
-                place: next.clone(),
-                rvalue: Rvalue::Use(copy_place(current.clone())),
-            },
-            Statement::Assign {
-                place: current.clone(),
-                rvalue: Rvalue::Use(copy_local(value)),
-            },
-        ],
-        terminator: Terminator::Return(Some(copy_local(value))),
-    });
-
-    let mut program = program_with_main(locals, blocks);
-    let mut pass = RedundantStoreBackElim;
-    let mut ctx = MirPassContext::new(MirPassDebugOptions::default());
-    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
-        panic!("{err}");
-    }
-
-    assert_eq!(
-        ctx.stats
-            .counter("store-back-elimination", "stores_removed"),
-        0
-    );
-    assert_eq!(test_block(&program.functions[0], 0).statements.len(), 3);
-}
-
-#[test]
-fn redundant_store_back_elim_keeps_store_back_after_different_alias_write() {
-    let mut locals = Arena::new();
-    let i = push_i32_local(&mut locals, "i");
-    let j = push_i32_local(&mut locals, "j");
-    let value = push_temp_i32_local(&mut locals, "value");
-    let other = push_i32_local(&mut locals, "other");
-    let source = indexed_global_place(i);
-    let alias_target = indexed_global_place(j);
-    let mut blocks = Arena::new();
-
-    blocks.push(BasicBlock {
-        statements: vec![
-            Statement::Assign {
-                place: Place::Local(value),
-                rvalue: Rvalue::Use(copy_place(source.clone())),
-            },
-            Statement::Assign {
-                place: alias_target,
-                rvalue: Rvalue::Use(copy_local(other)),
-            },
-            Statement::Assign {
-                place: source,
-                rvalue: Rvalue::Use(copy_local(value)),
-            },
-        ],
-        terminator: Terminator::Return(Some(copy_local(value))),
-    });
-
-    let mut program = program_with_main(locals, blocks);
-    let mut pass = RedundantStoreBackElim;
-    if let Err(err) = pass.run(&mut program) {
-        panic!("{err}");
-    }
-
-    let block = test_block(&program.functions[0], 0);
-    assert_eq!(block.statements.len(), 3);
-}
-
-#[test]
-fn redundant_store_back_elim_keeps_store_back_after_source_index_changes() {
-    let mut locals = Arena::new();
-    let i = push_i32_local(&mut locals, "i");
-    let value = push_temp_i32_local(&mut locals, "value");
-    let source = indexed_global_place(i);
-    let mut blocks = Arena::new();
-
-    blocks.push(BasicBlock {
-        statements: vec![
-            Statement::Assign {
-                place: Place::Local(value),
-                rvalue: Rvalue::Use(copy_place(source.clone())),
-            },
-            assign_i32(i, 1),
-            Statement::Assign {
-                place: source,
-                rvalue: Rvalue::Use(copy_local(value)),
-            },
-        ],
-        terminator: Terminator::Return(Some(copy_local(value))),
-    });
-
-    let mut program = program_with_main(locals, blocks);
-    let mut pass = RedundantStoreBackElim;
-    if let Err(err) = pass.run(&mut program) {
-        panic!("{err}");
-    }
-
-    let block = test_block(&program.functions[0], 0);
-    assert_eq!(block.statements.len(), 3);
-}
-
-#[test]
 fn reuse_update_store_address_introduces_address_temp() {
     let mut locals = Arena::new();
     let index = push_i32_local(&mut locals, "i");
@@ -13336,383 +13038,13 @@ fn dead_temp_elim_driver_records_removed_assignments() {
         Err(err) => panic!("{err}"),
     };
 
-    assert!(matches!(preserved, PreservedAnalyses::Some(_)));
+    assert!(matches!(preserved, PassOutcome::Functions(_)));
+    assert!(preserved.changed());
     assert_eq!(
         ctx.stats
             .counter("dead-temp-elimination", "removed_assignments"),
         2
     );
-}
-
-#[test]
-fn bounded_sroa_promotes_constant_elements_through_shaped_pointer_aliases() {
-    let mut locals = Arena::new();
-    let array = push_i32_array_local(&mut locals, "array", 4);
-    let address = push_temp_pointer_local(&mut locals, "address");
-    // Inlining preserves an array parameter's shape on a pointer temp. It is
-    // an alias, not a second local object eligible for scalar replacement.
-    let shaped_alias = locals.push(LocalDecl {
-        name: Some("shaped_alias".to_string()),
-        ty: MirType::Pointer {
-            pointee: ScalarType::I32,
-        },
-        object: Some(MirObjectType {
-            element: ScalarType::I32,
-            dims: Vec::new(),
-        }),
-        kind: LocalKind::Temp,
-    });
-    let aliased_element = Place::Index {
-        base: Box::new(Place::Deref(shaped_alias)),
-        index: const_i32(1),
-        stride: 1,
-        element: ScalarType::I32,
-    };
-    let mut blocks = Arena::new();
-    blocks.push(BasicBlock {
-        statements: vec![
-            zero_init_i32(array, 4),
-            Statement::Assign {
-                place: Place::Local(address),
-                rvalue: Rvalue::AddressOf(Place::Local(array)),
-            },
-            Statement::Assign {
-                place: Place::Local(shaped_alias),
-                rvalue: Rvalue::Use(copy_local(address)),
-            },
-            Statement::Assign {
-                place: aliased_element,
-                rvalue: Rvalue::Use(const_i32(7)),
-            },
-        ],
-        terminator: Terminator::Return(Some(copy_place(const_index_local_place(array, 1)))),
-    });
-
-    let mut program = program_with_main(locals, blocks);
-    let ctx = run_named_o1_pass(&mut program, "bounded-sroa");
-    if let Err(err) = verify_mir_program(&program) {
-        panic!("{err}");
-    }
-
-    assert_eq!(ctx.stats.counter("bounded-sroa", "objects_seen"), 1);
-    assert_eq!(ctx.stats.counter("bounded-sroa", "objects_promoted"), 1);
-    assert_eq!(ctx.stats.counter("bounded-sroa", "elements_promoted"), 4);
-    assert_eq!(
-        ctx.stats.counter("bounded-sroa", "zero_inits_scalarized"),
-        1
-    );
-    assert!(matches!(
-        &test_block(&program.functions[0], 0).terminator,
-        Terminator::Return(Some(Operand::Copy(place)))
-            if matches!(place.as_ref(), Place::Local(local) if *local != array)
-    ));
-}
-
-#[test]
-fn bounded_sroa_rejects_dynamic_index_access() {
-    let mut locals = Arena::new();
-    let array = push_i32_array_local(&mut locals, "array", 4);
-    let index = push_param_i32_local(&mut locals, "index");
-    let dynamic_element = Place::Index {
-        base: Box::new(Place::Local(array)),
-        index: copy_local(index),
-        stride: 1,
-        element: ScalarType::I32,
-    };
-    let mut blocks = Arena::new();
-    blocks.push(BasicBlock {
-        statements: vec![zero_init_i32(array, 4)],
-        terminator: Terminator::Return(Some(copy_place(dynamic_element))),
-    });
-
-    let mut program = program_with_main(locals, blocks);
-    let ctx = run_named_o1_pass(&mut program, "bounded-sroa");
-
-    assert_eq!(ctx.stats.counter("bounded-sroa", "objects_promoted"), 0);
-    assert_eq!(
-        ctx.stats
-            .counter("bounded-sroa", "rejected_non_constant_access"),
-        1
-    );
-    assert!(matches!(
-        test_block(&program.functions[0], 0).statements.first(),
-        Some(Statement::ZeroInit {
-            place: Place::Local(local),
-            ..
-        }) if *local == array
-    ));
-}
-
-#[test]
-fn bounded_sroa_rejects_escaping_local_array() {
-    let mut program = match build_mir(
-        r#"
-        int read_first(int values[]) {
-            return values[0];
-        }
-
-        int main() {
-            int values[4] = {1, 2, 3, 4};
-            return read_first(values);
-        }
-        "#,
-    ) {
-        Ok(program) => program,
-        Err(err) => panic!("{err}"),
-    };
-
-    let ctx = run_named_o1_pass(&mut program, "bounded-sroa");
-
-    assert_eq!(ctx.stats.counter("bounded-sroa", "objects_promoted"), 0);
-    assert_eq!(
-        ctx.stats.counter("bounded-sroa", "rejected_pointer_escape"),
-        1
-    );
-}
-
-#[test]
-fn bounded_sroa_rejects_pointer_with_mixed_object_roots() {
-    let mut locals = Arena::new();
-    let lhs = push_i32_array_local(&mut locals, "lhs", 4);
-    let rhs = push_i32_array_local(&mut locals, "rhs", 4);
-    let condition = push_param_i32_local(&mut locals, "condition");
-    let selected = push_temp_pointer_local(&mut locals, "selected");
-    let mut blocks = Arena::new();
-    blocks.push(BasicBlock {
-        statements: Vec::new(),
-        terminator: Terminator::SwitchBool {
-            discr: copy_local(condition),
-            false_target: BasicBlockId::from_raw(1),
-            true_target: BasicBlockId::from_raw(2),
-        },
-    });
-    for object in [lhs, rhs] {
-        blocks.push(BasicBlock {
-            statements: vec![Statement::Assign {
-                place: Place::Local(selected),
-                rvalue: Rvalue::AddressOf(Place::Local(object)),
-            }],
-            terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
-        });
-    }
-    blocks.push(BasicBlock {
-        statements: Vec::new(),
-        terminator: Terminator::Return(Some(copy_place(Place::Deref(selected)))),
-    });
-
-    let mut program = program_with_main(locals, blocks);
-    let ctx = run_named_o1_pass(&mut program, "bounded-sroa");
-
-    assert_eq!(ctx.stats.counter("bounded-sroa", "objects_promoted"), 0);
-    assert_eq!(
-        ctx.stats.counter("bounded-sroa", "rejected_pointer_escape"),
-        2
-    );
-}
-
-#[test]
-fn bounded_sroa_rejects_negative_and_out_of_bounds_indices() {
-    for index in [-1, 4] {
-        let mut locals = Arena::new();
-        let array = push_i32_array_local(&mut locals, "array", 4);
-        let mut blocks = Arena::new();
-        blocks.push(BasicBlock {
-            statements: Vec::new(),
-            terminator: Terminator::Return(Some(copy_place(const_index_local_place(array, index)))),
-        });
-
-        let mut program = program_with_main(locals, blocks);
-        let ctx = run_named_o1_pass(&mut program, "bounded-sroa");
-
-        assert_eq!(ctx.stats.counter("bounded-sroa", "objects_promoted"), 0);
-        assert_eq!(
-            ctx.stats
-                .counter("bounded-sroa", "rejected_non_constant_access"),
-            1,
-            "index {index} must remain a memory access"
-        );
-    }
-}
-
-#[test]
-fn bounded_sroa_rejects_address_of_partial_multidimensional_object() {
-    let mut locals = Arena::new();
-    let array = locals.push(LocalDecl {
-        name: Some("matrix".to_string()),
-        ty: MirType::I32,
-        object: Some(MirObjectType {
-            element: ScalarType::I32,
-            dims: vec![2, 2],
-        }),
-        kind: LocalKind::Source,
-    });
-    let row = push_temp_pointer_local(&mut locals, "row");
-    let partial_row = Place::Index {
-        base: Box::new(Place::Local(array)),
-        index: const_i32(1),
-        stride: 2,
-        element: ScalarType::I32,
-    };
-    let mut blocks = Arena::new();
-    blocks.push(BasicBlock {
-        statements: vec![Statement::Assign {
-            place: Place::Local(row),
-            rvalue: Rvalue::AddressOf(partial_row),
-        }],
-        terminator: Terminator::Return(Some(Operand::Const(ConstValue::I32(0)))),
-    });
-
-    let mut program = program_with_main(locals, blocks);
-    let ctx = run_named_o1_pass(&mut program, "bounded-sroa");
-
-    assert_eq!(ctx.stats.counter("bounded-sroa", "objects_promoted"), 0);
-    assert_eq!(
-        ctx.stats.counter("bounded-sroa", "rejected_pointer_escape"),
-        1
-    );
-}
-
-#[test]
-fn bounded_sroa_preserves_mid_block_zero_initialization_order() {
-    let mut locals = Arena::new();
-    let array = push_i32_array_local(&mut locals, "array", 2);
-    let mut blocks = Arena::new();
-    blocks.push(BasicBlock {
-        statements: vec![
-            Statement::Assign {
-                place: const_index_local_place(array, 0),
-                rvalue: Rvalue::Use(const_i32(9)),
-            },
-            zero_init_i32(array, 2),
-        ],
-        terminator: Terminator::Return(Some(copy_place(const_index_local_place(array, 0)))),
-    });
-
-    let mut program = program_with_main(locals, blocks);
-    let ctx = run_named_o1_pass(&mut program, "bounded-sroa");
-    let statements = &test_block(&program.functions[0], 0).statements;
-
-    assert_eq!(ctx.stats.counter("bounded-sroa", "objects_promoted"), 1);
-    assert!(matches!(
-        (&statements[0], &statements[1]),
-        (
-            Statement::Assign {
-                place: first,
-                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(9))),
-            },
-            Statement::Assign {
-                place: reset,
-                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(0))),
-            },
-        ) if first == reset
-    ));
-}
-
-#[test]
-fn bounded_sroa_rejects_non_root_zero_initialization() {
-    let mut locals = Arena::new();
-    let array = push_i32_array_local(&mut locals, "array", 4);
-    let mut blocks = Arena::new();
-    blocks.push(BasicBlock {
-        statements: vec![Statement::ZeroInit {
-            place: const_index_local_place(array, 1),
-            elements: 2,
-            element: ScalarType::I32,
-        }],
-        terminator: Terminator::Return(Some(Operand::Const(ConstValue::I32(0)))),
-    });
-
-    let mut program = program_with_main(locals, blocks);
-    let ctx = run_named_o1_pass(&mut program, "bounded-sroa");
-
-    assert_eq!(ctx.stats.counter("bounded-sroa", "objects_promoted"), 0);
-    assert_eq!(
-        ctx.stats
-            .counter("bounded-sroa", "rejected_invalid_zero_init"),
-        1
-    );
-}
-
-#[test]
-fn bounded_sroa_enforces_function_element_growth_budget() {
-    let mut locals = Arena::new();
-    let mut statements = Vec::new();
-    for index in 0..5 {
-        let array = push_i32_array_local(&mut locals, &format!("array{index}"), 16);
-        statements.push(Statement::Assign {
-            place: const_index_local_place(array, 0),
-            rvalue: Rvalue::Use(const_i32(index)),
-        });
-    }
-    let mut blocks = Arena::new();
-    blocks.push(BasicBlock {
-        statements,
-        terminator: Terminator::Return(Some(Operand::Const(ConstValue::I32(0)))),
-    });
-
-    let mut program = program_with_main(locals, blocks);
-    let ctx = run_named_o1_pass(&mut program, "bounded-sroa");
-
-    assert_eq!(ctx.stats.counter("bounded-sroa", "objects_promoted"), 4);
-    assert_eq!(ctx.stats.counter("bounded-sroa", "elements_promoted"), 64);
-    assert_eq!(
-        ctx.stats.counter("bounded-sroa", "rejected_growth_budget"),
-        1
-    );
-}
-
-#[test]
-fn bounded_sroa_enforces_function_read_pressure_budget() {
-    let mut locals = Arena::new();
-    let mut statements = Vec::new();
-    for object_index in 0..3 {
-        let array = push_i32_array_local(&mut locals, &format!("array{object_index}"), 4);
-        for element_index in 0..4 {
-            let loaded = push_temp_i32_local(
-                &mut locals,
-                &format!("loaded{object_index}_{element_index}"),
-            );
-            statements.push(Statement::Assign {
-                place: Place::Local(loaded),
-                rvalue: Rvalue::Use(copy_place(const_index_local_place(array, element_index))),
-            });
-        }
-    }
-    let mut blocks = Arena::new();
-    blocks.push(BasicBlock {
-        statements,
-        terminator: Terminator::Return(Some(Operand::Const(ConstValue::I32(0)))),
-    });
-
-    let mut program = program_with_main(locals, blocks);
-    let ctx = run_named_o1_pass(&mut program, "bounded-sroa");
-
-    assert_eq!(ctx.stats.counter("bounded-sroa", "objects_promoted"), 2);
-    assert_eq!(
-        ctx.stats.counter("bounded-sroa", "read_elements_promoted"),
-        8
-    );
-    assert_eq!(
-        ctx.stats.counter("bounded-sroa", "rejected_read_pressure"),
-        1
-    );
-}
-
-#[test]
-fn bounded_sroa_rejects_objects_above_growth_bound() {
-    let mut locals = Arena::new();
-    let array = push_i32_array_local(&mut locals, "array", 17);
-    let mut blocks = Arena::new();
-    blocks.push(BasicBlock {
-        statements: Vec::new(),
-        terminator: Terminator::Return(Some(copy_place(const_index_local_place(array, 0)))),
-    });
-
-    let mut program = program_with_main(locals, blocks);
-    let ctx = run_named_o1_pass(&mut program, "bounded-sroa");
-
-    assert_eq!(ctx.stats.counter("bounded-sroa", "objects_promoted"), 0);
-    assert_eq!(ctx.stats.counter("bounded-sroa", "rejected_size"), 1);
 }
 
 #[test]
@@ -15879,152 +15211,6 @@ fn program_binary_op_count(program: &MirProgram, expected: MirBinaryOp) -> usize
         .count()
 }
 
-fn first_guard_peel_candidate_program(step: i32, multiple_latches: bool) -> MirProgram {
-    let mut symbols = SymbolTable::new();
-    let main = symbols.alloc(function_symbol(
-        "main",
-        FunctionSig {
-            ret: HirType::I32,
-            params: Vec::new(),
-        },
-    ));
-    let sink = symbols.alloc(runtime_function_symbol(
-        "sink",
-        FunctionSig {
-            ret: HirType::Void,
-            params: vec![ParamSig::scalar(HirType::I32)],
-        },
-    ));
-
-    let mut locals = Arena::new();
-    let induction = push_i32_local(&mut locals, "i");
-    let sum = push_i32_local(&mut locals, "sum");
-    let header_cmp = push_temp_i32_local(&mut locals, "header_cmp");
-    let guard_cmp = push_temp_i32_local(&mut locals, "guard_cmp");
-    let next = push_temp_i32_local(&mut locals, "next");
-    let alternate_next = push_temp_i32_local(&mut locals, "alternate_next");
-    let latch_choice = push_i32_local(&mut locals, "latch_choice");
-    let mut blocks = Arena::new();
-
-    blocks.push(BasicBlock {
-        statements: vec![
-            assign_i32(induction, 0),
-            assign_i32(sum, 0),
-            assign_i32(latch_choice, 0),
-        ],
-        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
-    });
-    blocks.push(BasicBlock {
-        statements: vec![Statement::Assign {
-            place: Place::Local(header_cmp),
-            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(induction), const_i32(16)),
-        }],
-        terminator: Terminator::SwitchBool {
-            discr: copy_local(header_cmp),
-            false_target: BasicBlockId::from_raw(if multiple_latches { 8 } else { 6 }),
-            true_target: BasicBlockId::from_raw(2),
-        },
-    });
-    blocks.push(BasicBlock {
-        statements: vec![Statement::Assign {
-            place: Place::Local(guard_cmp),
-            rvalue: binary_i32(MirBinaryOp::Gt, copy_local(induction), const_i32(0)),
-        }],
-        terminator: Terminator::SwitchBool {
-            discr: copy_local(guard_cmp),
-            false_target: BasicBlockId::from_raw(4),
-            true_target: BasicBlockId::from_raw(3),
-        },
-    });
-    blocks.push(BasicBlock {
-        statements: vec![Statement::Assign {
-            place: Place::Local(sum),
-            rvalue: binary_i32(MirBinaryOp::Add, copy_local(sum), copy_local(induction)),
-        }],
-        terminator: Terminator::Goto(BasicBlockId::from_raw(4)),
-    });
-    blocks.push(BasicBlock {
-        statements: Vec::new(),
-        terminator: Terminator::Call {
-            callee: sink,
-            args: vec![copy_local(induction)],
-            destination: None,
-            target: BasicBlockId::from_raw(5),
-        },
-    });
-
-    if multiple_latches {
-        blocks.push(BasicBlock {
-            statements: Vec::new(),
-            terminator: Terminator::SwitchBool {
-                discr: copy_local(latch_choice),
-                false_target: BasicBlockId::from_raw(6),
-                true_target: BasicBlockId::from_raw(7),
-            },
-        });
-        blocks.push(BasicBlock {
-            statements: vec![
-                Statement::Assign {
-                    place: Place::Local(next),
-                    rvalue: binary_i32(MirBinaryOp::Add, copy_local(induction), const_i32(step)),
-                },
-                Statement::Assign {
-                    place: Place::Local(induction),
-                    rvalue: Rvalue::Use(copy_local(next)),
-                },
-            ],
-            terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
-        });
-        blocks.push(BasicBlock {
-            statements: vec![
-                Statement::Assign {
-                    place: Place::Local(alternate_next),
-                    rvalue: binary_i32(MirBinaryOp::Add, copy_local(induction), const_i32(step)),
-                },
-                Statement::Assign {
-                    place: Place::Local(induction),
-                    rvalue: Rvalue::Use(copy_local(alternate_next)),
-                },
-            ],
-            terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
-        });
-    } else {
-        blocks.push(BasicBlock {
-            statements: vec![
-                Statement::Assign {
-                    place: Place::Local(next),
-                    rvalue: binary_i32(MirBinaryOp::Add, copy_local(induction), const_i32(step)),
-                },
-                Statement::Assign {
-                    place: Place::Local(induction),
-                    rvalue: Rvalue::Use(copy_local(next)),
-                },
-            ],
-            terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
-        });
-    }
-
-    blocks.push(BasicBlock {
-        statements: Vec::new(),
-        terminator: Terminator::Return(Some(copy_local(sum))),
-    });
-
-    MirProgram {
-        symbols,
-        globals: Vec::new(),
-        functions: vec![MirFunction {
-            symbol: main,
-            sig: FunctionSig {
-                ret: HirType::I32,
-                params: Vec::new(),
-            },
-            locals,
-            blocks,
-            entry: BasicBlockId::from_raw(0),
-        }],
-    }
-}
-
 fn tail_exit_candidate_program(exit_reads_induction: bool) -> MirProgram {
     let mut locals = Arena::new();
     let i = push_i32_local(&mut locals, "i");
@@ -16428,6 +15614,25 @@ fn pointer_nested_cowalk_program_with_pressure(
         .map(|index| i32_array_global(SymbolId::from_raw((index + 1) as u32), 4096))
         .collect();
     program
+}
+
+fn add_repeated_nested_cowalk_anchor(program: &mut MirProgram) {
+    let function = &mut program.functions[0];
+    let i = local_named(function, "i");
+    let j = local_named(function, "j");
+    let sum = local_named(function, "sum");
+    let base = local_named(function, "base0");
+    test_block_mut(function, 4).statements.insert(
+        1,
+        Statement::Assign {
+            place: Place::Local(sum),
+            rvalue: binary_i32(
+                MirBinaryOp::Add,
+                copy_local(sum),
+                copy_place(indexed_pointer_row_place(base, i, j)),
+            ),
+        },
+    );
 }
 
 fn i32_global(symbol: SymbolId) -> MirGlobal {

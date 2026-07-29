@@ -4,10 +4,10 @@ use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::alias::{AliasFacts, MemoryBase};
-use crate::mir::analysis::scev::{ScevAnalysis, ScevValue};
 use crate::mir::core::expr::{const_i32, copy_local};
 use crate::mir::core::liveness::peak_integer_pressure;
 use crate::mir::core::loop_shape::unique_goto_preheader;
+use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm};
 use crate::mir::core::remap::{LocalMap, remap_operand, remap_statement};
 use crate::mir::core::visit::{statement_reads_local, terminator_reads_local};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
@@ -214,8 +214,10 @@ fn match_candidate(
         unique_goto_preheader(function, cfg, outer_loop).ok_or(Reject::ControlShape)?;
     let inner_preheader =
         unique_goto_preheader(function, cfg, inner_loop).ok_or(Reject::ControlShape)?;
-    let outer_guard = match_loop_guard(function, outer_loop.header).ok_or(Reject::ControlShape)?;
-    let inner_guard = match_loop_guard(function, inner_loop.header).ok_or(Reject::ControlShape)?;
+    let outer_guard =
+        match_branch_counted_loop(function, analyses, outer_loop).ok_or(Reject::ControlShape)?;
+    let inner_guard =
+        match_branch_counted_loop(function, analyses, inner_loop).ok_or(Reject::ControlShape)?;
 
     let diamond = match_diamond(function, inner_guard.body, inner_loop.latch)?;
     if outer_guard.body != inner_preheader
@@ -260,20 +262,8 @@ fn match_candidate(
     if !operand_is_loop_invariant(&outer_guard.bound, &defined) {
         return Err(Reject::Domain);
     }
-    require_unit_induction(
-        analyses.scev(),
-        outer_loop,
-        outer_guard.induction,
-        outer_preheader,
-        function,
-    )?;
-    require_unit_induction(
-        analyses.scev(),
-        inner_loop,
-        inner_guard.induction,
-        inner_preheader,
-        function,
-    )?;
+    require_zero_start_unit_induction(&outer_guard, outer_preheader)?;
+    require_zero_start_unit_induction(&inner_guard, inner_preheader)?;
 
     let (inner_initializers, accumulator) =
         match_inner_initializers(function, inner_preheader, inner_guard.induction)
@@ -409,7 +399,7 @@ fn match_candidate(
         scalar_body: outer_guard.body,
         outer_condition: outer_guard.condition,
         outer_induction: outer_guard.induction,
-        bound: outer_guard.bound,
+        bound: outer_guard.bound.clone(),
         inner_condition_statements,
         inner_condition: inner_guard.condition,
         inner_initializers,
@@ -1489,77 +1479,23 @@ fn reduction_statements(
     ]
 }
 
-#[derive(Clone)]
-struct LoopGuard {
-    induction: LocalId,
-    comparison: LocalId,
-    condition: LocalId,
-    bound: Operand,
-    body: BasicBlockId,
-    exit: BasicBlockId,
-}
-
-fn match_loop_guard(function: &MirFunction, header: BasicBlockId) -> Option<LoopGuard> {
-    let block = function.blocks.get(header)?;
-    let [comparison, tail @ ..] = block.statements.as_slice() else {
-        return None;
-    };
-    let (comparison_result, lhs, rhs) = assigned_i32_binary(comparison, MirBinaryOp::Lt)?;
-    let induction = copied_local(lhs)?;
-    if !matches!(rhs, Operand::Const(ConstValue::I32(_)) | Operand::Copy(_)) {
-        return None;
-    }
-    let condition = match tail {
-        [] => comparison_result,
-        [copy]
-            if assigned_copy(copy).is_some_and(|(destination, source)| {
-                source == comparison_result && destination != comparison_result
-            }) =>
-        {
-            assigned_destination(copy)?
-        }
-        _ => return None,
-    };
-    let Terminator::SwitchBool {
-        discr,
-        false_target,
-        true_target,
-    } = &block.terminator
-    else {
-        return None;
-    };
-    (copied_local(discr) == Some(condition)).then_some(LoopGuard {
-        induction,
-        comparison: comparison_result,
-        condition,
-        bound: rhs.clone(),
-        body: *true_target,
-        exit: *false_target,
-    })
-}
-
-fn require_unit_induction(
-    scev: &ScevAnalysis,
-    natural_loop: &NaturalLoop,
-    induction: LocalId,
-    preheader: BasicBlockId,
+fn match_branch_counted_loop(
     function: &MirFunction,
+    analyses: &AnalysisSnapshot,
+    natural_loop: &NaturalLoop,
+) -> Option<CountedLoop> {
+    let counted = analyses.exact_forward_lt_loop(function, natural_loop)?;
+    (counted.condition_form != LoopConditionForm::NeZero
+        && (counted.condition_form == LoopConditionForm::Direct
+            || counted.condition != counted.comparison))
+        .then_some(counted)
+}
+
+fn require_zero_start_unit_induction(
+    counted: &CountedLoop,
+    preheader: BasicBlockId,
 ) -> Result<(), Reject> {
-    let add_rec = scev
-        .add_rec(natural_loop.header, induction)
-        .ok_or(Reject::Induction)?;
-    if add_rec.latch != natural_loop.latch
-        || add_rec.step != 1
-        || add_rec.start != ScevValue::ConstI32(0)
-    {
-        return Err(Reject::Induction);
-    }
-    let block = function.blocks.get(preheader).ok_or(Reject::Induction)?;
-    if !block
-        .statements
-        .iter()
-        .any(|statement| assigned_i32_const(statement) == Some((induction, 0)))
-    {
+    if !counted.has_zero_start_unit_step_from(preheader) {
         return Err(Reject::Induction);
     }
     Ok(())

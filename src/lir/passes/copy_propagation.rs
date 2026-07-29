@@ -2,10 +2,6 @@ use std::collections::HashMap;
 
 use super::*;
 
-pub(super) fn copy_vreg(vreg: VRegId) -> LirOperand {
-    LirOperand::Copy(Box::new(LirPlace::VReg(vreg)))
-}
-
 pub(super) fn rewrite_terminator(
     terminator: &mut LirTerminator,
     copies: &mut HashMap<u32, VRegId>,

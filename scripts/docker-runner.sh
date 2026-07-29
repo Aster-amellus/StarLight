@@ -710,7 +710,7 @@ run_bench() {
   fi
 
   mkdir -p "$out_root"
-  printf 'baseline\tcase\tstatus\tgcc_sec\tstarlight_sec\tgcc_spread_pct\tstarlight_spread_pct\tscore\tgcc_asm\tstarlight_asm\tdiff\n' >"$out_root/summary.tsv"
+  printf 'baseline\tcase\tstatus\tgcc_sec\tstarlight_sec\tgcc_spread_pct\tstarlight_spread_pct\tscore\tgcc_asm\tstarlight_asm\tdiff\tcontest_score\n' >"$out_root/summary.tsv"
 
   local failed=0
   for gcc_opt in "${gcc_opts[@]}"; do
@@ -736,6 +736,7 @@ run_bench_once() {
   local gcc_opt="${3:-${GCC_OPT:--O2}}"
   local summary="$out_root/summary.tsv"
   local total_score=0
+  local contest_total_score=0
   local scored_count=0
   local pass_count=0
   local fail_count=0
@@ -745,6 +746,8 @@ run_bench_once() {
   local case_paths=()
   local skipped_case_paths=()
   local selected_cases="${BENCH_CASES:-${CASES:-}}"
+  local case_count=0
+  local case_max_score="NA"
 
   ensure_compiler
   ensure_riscv_env
@@ -769,7 +772,7 @@ run_bench_once() {
     opt_args+=("$opt")
   done < <(compiler_opt_args "-O1")
 
-  printf 'case\tstatus\tgcc_sec\tstarlight_sec\tgcc_spread_pct\tstarlight_spread_pct\tscore\tgcc_asm\tstarlight_asm\tdiff\n' >"$summary"
+  printf 'case\tstatus\tgcc_sec\tstarlight_sec\tgcc_spread_pct\tstarlight_spread_pct\tscore\tgcc_asm\tstarlight_asm\tdiff\tcontest_score\n' >"$summary"
 
   select_case_paths "$cases_dir" "$selected_cases" case_paths
   if [[ "${#case_paths[@]}" -eq 0 ]]; then
@@ -777,11 +780,22 @@ run_bench_once() {
     exit 2
   fi
   filter_bench_skips "$cases_dir" "$selected_cases" case_paths skipped_case_paths
+  case_count="${#case_paths[@]}"
+  if [[ "$case_count" -gt 0 ]]; then
+    case_max_score="$(awk -v n="$case_count" -v p="$precision" 'BEGIN { printf "%.*f", p, 100 / n }')"
+  fi
+  {
+    printf 'legacy_score_formula=(gcc_sec/starlight_sec)*100\n'
+    printf 'contest_score_case_count=%s\n' "$case_count"
+    printf 'contest_score_case_max=%s\n' "$case_max_score"
+    printf 'contest_score_formula=min(gcc_sec,starlight_sec)/starlight_sec*(100/contest_score_case_count)\n'
+  } >>"$out_root/toolchain.txt"
+
   for case_path in "${skipped_case_paths[@]}"; do
     local base
     base="$(basename "$case_path" .sy)"
     skip_count=$((skip_count + 1))
-    printf '%s\tSKIP\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tlocal-bench-skip\n' "$base" | tee -a "$summary"
+    printf '%s\tSKIP\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tlocal-bench-skip\tNA\n' "$base" | tee -a "$summary"
   done
 
   for case_path in "${case_paths[@]}"; do
@@ -800,6 +814,8 @@ run_bench_once() {
     local output_oracle="${BENCH_OUTPUT_ORACLE:-auto}"
     local status="PASS"
     local score="NA"
+    local contest_score="NA"
+    local contest_score_raw="NA"
     local gcc_sec="NA"
     local starlight_sec="NA"
     local gcc_spread_pct="NA"
@@ -898,6 +914,17 @@ run_bench_once() {
       if [[ "$status" == "PASS" ]]; then
         score="$(awk -v g="$gcc_sec" -v s="$starlight_sec" -v p="$precision" 'BEGIN { if (s > 0) printf "%.*f", p, (g / s) * 100; else print "NA" }')"
         total_score="$(awk -v t="$total_score" -v x="$score" 'BEGIN { printf "%.9f", t + x }')"
+
+        # The faster compiler defines the per-case maximum. Using best/current
+        # keeps a slower result below that maximum; current/best would invert it.
+        read -r contest_score contest_score_raw <<<"$(awk -v g="$gcc_sec" -v s="$starlight_sec" -v n="$case_count" -v p="$precision" '
+          BEGIN {
+            best = g < s ? g : s
+            points = (best / s) * (100 / n)
+            printf "%.*f %.17g", p, points, points
+          }
+        ')"
+        contest_total_score="$(awk -v t="$contest_total_score" -v x="$contest_score_raw" 'BEGIN { printf "%.17g", t + x }')"
         scored_count=$((scored_count + 1))
         pass_count=$((pass_count + 1))
       fi
@@ -906,15 +933,21 @@ run_bench_once() {
     if [[ "$status" != "PASS" ]]; then
       fail_count=$((fail_count + 1))
     fi
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$base" "$status" "$gcc_sec" "$starlight_sec" "$gcc_spread_pct" "$starlight_spread_pct" "$score" "$gcc_asm" "$starlight_asm" "$diff_file" | tee -a "$summary"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$base" "$status" "$gcc_sec" "$starlight_sec" "$gcc_spread_pct" "$starlight_spread_pct" "$score" "$gcc_asm" "$starlight_asm" "$diff_file" "$contest_score" | tee -a "$summary"
   done
 
   local avg_score="NA"
   if [[ "$scored_count" -gt 0 ]]; then
     avg_score="$(awk -v t="$total_score" -v n="$scored_count" -v p="$precision" 'BEGIN { printf "%.*f", p, t / n }')"
   fi
-  printf 'AVERAGE\tSCORED_ONLY\tNA\tNA\tNA\tNA\t%s\tNA\tNA\tNA\n' "$avg_score" | tee -a "$summary"
-  printf 'SUMMARY\tpass=%s\tfail=%s\tskip=%s\tscored=%s\tavg_score=%s\twork=%s\n' "$pass_count" "$fail_count" "$skip_count" "$scored_count" "$avg_score" "$out_root" | tee -a "$summary"
+  local contest_final_score="NA"
+  if [[ "$case_count" -gt 0 ]]; then
+    contest_final_score="$(awk -v t="$contest_total_score" -v p="$precision" 'BEGIN { printf "%.*f", p, t }')"
+  fi
+  printf 'AVERAGE\tSCORED_ONLY\tNA\tNA\tNA\tNA\t%s\tNA\tNA\tNA\tNA\n' "$avg_score" | tee -a "$summary"
+  printf 'TOTAL\tALL_CASES\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\t%s\n' "$contest_final_score" | tee -a "$summary"
+  printf 'SUMMARY\tpass=%s\tfail=%s\tskip=%s\tscored=%s\tavg_score=%s\tcontest_cases=%s\tcontest_case_max_score=%s\tcontest_total_score=%s\tcontest_max_score=100\twork=%s\n' \
+    "$pass_count" "$fail_count" "$skip_count" "$scored_count" "$avg_score" "$case_count" "$case_max_score" "$contest_final_score" "$out_root" | tee -a "$summary"
   if [[ "$fail_count" -gt 0 ]]; then
     return 1
   fi

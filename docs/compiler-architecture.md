@@ -741,61 +741,13 @@ BOOM v3 收益仍需独立验证。所有 QEMU 数字都只是迭代信号。
 `STARLIGHT_MACHINE_LOOP_STATS` 会输出 shape/初始化/cursor/address-safety/pressure
 拒绝原因与最终 rollback 状态。
 
-pre-RA scheduling 之后还会做一次 compiler-owned global address 优化。
+pre-RA scheduling 之后会局部化 compiler-owned global 地址。
 `GlobalAddressLayout` 和 global emitter 共享完全相同的 `.data`/`.bss` 顺序、
 对齐和 padding，因此后端可以给本编译单元定义的 global 生成同地址局部别名，
-并用 `lla` 而非 PIE 下会经 GOT load 的 `la`。该合同只适用于竞赛程序自有全局对象；
-未出现在 LIR global layout 的外部 symbol 仍保持原始取址语义。
-
-对同一 section 中至少两个被引用、且相对位移都可由 signed imm12 表示的
-global，`global_anchor` 最多为每个函数选择一个有界 cohort。唯一的
-load/store use 直接改成 `offset(anchor)`，其他地址 use 只改成 copy 或 `addi`；
-它不移动内存操作，不跨 section，也不为 matmul 中相距数百 KiB 的大数组强建锚点。
-如果 cohort 的全部实际 use 都位于同一个可归约、single-latch、unique-preheader
-且无 call 的自然循环内，anchor 会放在该 preheader 的终结跳转之前；这把 live range
-限制在热循环区域，避免入口 anchor 跨过 call 后被 RA 压力门禁回滚。若完整 cohort
-没有这样的公共循环，pass 会在同一已选 cohort 内做一次按严格自然循环作用域的
-whole-symbol 精化：只有某个 symbol 的全部有效 anchor use 都落在该 call-free region
-内时才保留它，不能只改写一个 symbol 的部分 use；被排除的 symbol 保持独立 `lla`。
-精化后的集合重新计算精确静态收益，并继续要求至少两个成员和原有最低收益门槛。
-anchor base 只是布局坐标，不要求自己仍是保留成员；即使 base symbol 被排除，剩余
-成员到该 compiler-owned 局部 label 的合法性仍由 same-section 和每个 signed imm12
-位移独立证明。side entry、多个 latch、不可比较的公共 loop、不完整 Machine CFG 和
-loop 内 call 都不能取得区域放置；其中不完整 CFG 会在任何 rewrite 前 fail closed，
-其他无法形成合格 regional subset 的形状仍可使用原有入口放置及 post-RA 事务回滚。
-直接折叠删除 preheader 内的旧地址定义后，插入边界会重新计算，保证 anchor 不会落到
-终结跳转之后。
-变换保留已局部化的 Machine baseline，并对候选与 baseline 分别运行 GreedyRA；
-候选一旦增加 spill/reload/store、frame size，或为无 call 函数新增
-callee-saved register，就整体回滚。带 call 函数最多允许一个额外 callee-save，
-且静态地址指令节省必须严格覆盖 save/restore 对。为了不组合两个未联合建模的
-长活跃区变换，frame-guard split 被接受的函数只做压力中性的 `lla` 局部化。
-`STARLIGHT_MACHINE_GLOBAL_ANCHOR_STATS` 会输出局部化、直接折叠、rebasing、
-估算节省、`loop_scope_members_pruned`、RA 回滚和各类拒绝计数。取址 use 摘要只线性扫描
-Machine operand 一次；地址定义和被引用 global 数还有显式复杂度上限，
-超限时保守拒绝锚点搜索而不影响 `lla` 局部化。
-
-区域 anchor 在冻结的 `8868904` baseline 与 `752d7fe` candidate 上用
-`huffman-01/02/03` 做了同形状验证。三个源文件内容相同，目标 global 的 `lla`
-从 44 条降到 1 条；`huffman-01` 的 object `.text` 从 1388B 降到 1032B，反汇编
-指令从 412 条降到 324 条，GreedyRA allocated vreg 从 253 降到 210，frame 仍为
-48B，spill/reload/store/remat/split 均为 0。1 次 warmup 加 5 个测量批次、每批
-3 次执行的 QEMU SysY-time 中位数耗时分别下降 13.86%、13.71% 和 13.87%，对应
-吞吐提高 16.09%、15.89% 和 16.11%；`huffman-03` 有一个孤立计时离群点，但中位数
-与另两个同源样例一致。baseline/candidate 编译器 SHA-256 分别为
-`3b092b8c...`/`ab40db2d...`，汇编 SHA-256 分别为
-`8f4f0a75...`/`f5cfdedf...`。这些 QEMU 数字只作为迭代信号，BOOM v3 仍需独立验证。
-
-在 `303aa57` baseline 上联合验证 regional whole-symbol 精化和下述
-constant-definition seed 后，`huffman-01` 的 object `.text` 从 1032B 降到
-1006B，反汇编指令从 324 条降到 297 条，GreedyRA allocated vreg 从 210 降到
-201；两边仍均为零 spill/reload/store/remat/split。最终 `pos`/`buf` 的热循环访问
-共享一个 preheader anchor，而只在退出路径提交的 `bits` 保持独立 `lla`，没有为凑
-cohort 把 anchor live range 扩到循环外。固定 `-O1`、QEMU 8.2.2、RV64GC/lp64d、
-SysY 内部计时、1 次 warmup、5 个测量批次且每批 3 次执行的中位耗时中，
-`huffman-01/02/03` 分别下降约 13.78%、14.13% 和 13.85%；第三个 baseline 含一个
-明显离群点。这些结果只证明当前实现值得继续做 BOOM v3 验证，是本地迭代信号，
-不能外推为 BOOM v3 收益。
+并用 `lla` 代替 PIE 下会经过 GOT load 的 `la`。外部 symbol 保持原始取址语义。
+复杂的跨 global 共享 anchor 已移出默认 pipeline：perf 消融中 crypto 与 huffman
+变化在约 ±1.2% 内，knapsack 删除后持平或改善，而实现需要约 1300 行候选搜索、
+区域放置和 RA 回滚逻辑。
 
 spill rewrite 会先识别可 rematerialize 的 spilled value。当前接受单一定义的
 `pseudo.loadimm`，以及单 use 的 `pseudo.loadaddr` / `pseudo.frameaddr`：rewrite
@@ -1042,8 +994,8 @@ RISC-V backend: target-specific peephole and ABI lowering
   memory-valued index 和 address-taken scalar 会保守拒绝。除单 block 外，
   pending write 仍可沿 `goto` 直线边传播到唯一后继/唯一前驱 successor，
   但不跨 branch join、call 或 may-alias read/write。这个 dynamic-place 能力由
-  polyhedral fusion 后紧接的 `LoadStoreForward` / DSE 消费，用来删掉已转发
-  producer 值对应的中间数组 store；
+  stencil versioning 后的 `LoadStoreForward` / DSE 以及其他保持多维 `Place`
+  的通用变换消费；
 - `GlobalInitializerStoreElim`：在第一次 function DCE 后、地址降低前扫描完整的
   可达 SysY 程序，只处理静态 `GlobalInit::Zero` 对象。如果某个 global 的所有直接
   `Assign`/`ZeroInit` 都写入类型匹配的精确零，且它从未被读取、取址、用作 call
@@ -1051,12 +1003,6 @@ RISC-V backend: target-specific peephole and ABI lowering
   写但保留 global 声明。固定 `RuntimeFunction` 只能通过显式参数访问用户内存；候选
   地址一旦形成即拒绝，因此普通计时/I/O 调用本身不是屏障。该 pass 不做 pointer
   provenance 推断，任何 `Store` 或 dereference-rooted write 都保守拒绝全部候选；
-- `RedundantStoreBackElim`：在 late `MaterializeRepeatedLoads` 后删除同块
-  load-store-back。形态是 `tmp = copy/load P`，中间所有 may-alias 写如果可能
-  覆盖 `P` 都必须写同一个 `tmp`，最后 `P = tmp` 才能删除；如果 source index
-  local 被重定义、遇到不同值 may-alias 写、unknown store 或 call，就保守放弃。
-  这覆盖 RISC-V1 `transpose*` 中 `curr = matrix[src]; matrix[dst] = curr;
-  matrix[src] = curr;` 的冗余源地址 store；
 - `LoopRepeatOverwriteElim`：在内联和 scalar cleanup 之后、SROA 与地址降低之前，
   识别常量次数的 repeat loop。如果每轮入口都是零起点、unit-step、row-major 的
   完整二维矩形覆盖，后续 target 访问受 reset 完成点支配且限制在同一矩形，其他
@@ -1068,17 +1014,16 @@ RISC-V backend: target-specific peephole and ABI lowering
   `STARLIGHT_DISABLE_LOOP_REPEAT_OVERWRITE` 用于 on/off 二分，
   `exact_repeat_candidates`、`rect_resets_found`、`runtime_bounds_guarded`、
   `rejected_*` 与 `loops_rewritten` 记录命中和拒绝原因；
-- `LoopOptimizerPipeline`：把 `loop-simplify`、global load hoist、`licm`、
-  stencil interior versioning、polyhedral fusion 及其紧邻 memory cleanup、
-  polyhedral interchange、branch-aware reduction jam、factor-4
-  `loop-unroll-and-jam`、bounded `simple-loop-unroll`、branchless reduction、
-  `loop-reduce`、distance-one store forwarding、`indvars` 和后续
-  cheap scalar cleanup
-  作为一个最多两轮的
-  fixed-point group 运行。group 内复用同一个 `MirPassContext`，child pass
-  后立即沿用普通 pass 的 stats、MIR verifier 和 analysis invalidation；
-  group 外层不再额外 invalidation；
-- `LoopPureCallCse`：在 loop fixed-point 每轮的 scalar cleanup 后处理受 guard
+- `LoopOptimizerPipeline`：不再把全部 child pass 运行两轮，而是显式编排
+  `loop-simplify`、global load hoist、`licm`、tail-exit、structured loop
+  transforms、`loop-reduce`、bounded `simple-loop-unroll`、distance-one store
+  forwarding 和 loop pure-call CSE。stencil versioning 只有实际改写时才触发
+  紧邻的 memory cleanup；branch/jam 变换只有实际改写时才触发 bounded scalar
+  cleanup 与 `loop-simplify`/`licm` 修复。`loop-reduce` 位于 factor unroll 前，
+  先消费 SCEV 可识别的单步 induction，再由 unroller 复制较便宜的 pointer
+  recurrence。group 内复用同一个 `MirPassContext`，child pass 后立即沿用普通
+  pass 的 stats、MIR verifier 和 function-local analysis invalidation；
+- `LoopPureCallCse`：在 loop scalar lowering 尾部处理受 guard
   控制的循环不变量纯调用。它克隆最多 4 条简单标量 statement 的 entry guard，
   保留第一次进入循环时的原调用，只让 backedge 经过绕过调用的 steady header，
   因而不会把零次循环变成一次调用，也不改变 helper 第一次 trap/不返回的时点。
@@ -1110,14 +1055,8 @@ RISC-V backend: target-specific peephole and ABI lowering
   `LoopBitwiseDigitReduction` 后固定按 `SimplifyCfg -> InlineSmall ->
   LoopScalarGlobalPromotion` 排序：先删闭式折叠留下的死 CFG，再在既有增长门槛内内联，
   最后执行仍受单 key 压力上限约束的 promotion；
-- `LoopFirstGuardPeel`：在 loop fixed point 与 global promotion 之后处理严格的
-  首迭代相关 guard。它只接受 SCEV 证明为 `{S,+,1}`、至少执行两次且无有符号
-  溢出的 `i < U` 循环，以及 `i > S`、共同 call block、标量 latch 构成的精确
-  CFG；变换只克隆一次 call edge 和至多 4 条 latch statement，使 steady path
-  不再执行恒真的 compare/branch。call 参数同时受 8 个参数和 24 个 place/operand
-  node 的增长预算约束；每个函数命中一次后立即停止，避免继续消费旧 CFG/SCEV；
-- `InlineRecursiveGuards` / `recursive-guard-partial-inlining`：紧接
-  `LoopFirstGuardPeel` 运行，只在大递归函数的入口存在至多 2 层、8 条 statement
+- `InlineRecursiveGuards` / `recursive-guard-partial-inlining`：只在大递归函数的
+  入口存在至多 2 层、8 条 statement
   的直接 base-return guard 时，把 guard 克隆到已证明重复执行的自递归 call 前。
   guard 只能读取参数和前序 guard temp，只接受便宜的小立即数 i32 比较、加减、
   位运算和移位；load/store、address、move、浮点、cast、乘除余均拒绝。候选 call
@@ -1141,44 +1080,9 @@ RISC-V backend: target-specific peephole and ABI lowering
   并对 exit live-out 做精确修复；最后一次 pre-remainder add 若 live-out 则拒绝。
   pass 不新增 local，每函数改写一次后停止使用旧 CFG/LoopInfo，且可用
   `STARLIGHT_DISABLE_LOOP_MODULAR_RECURRENCE_COLLAPSE` 做 on/off 二分；
-- `LoopSimplify`：为 natural loop 插入唯一 preheader，必要时拆开从 loop 外
-  进入 header 的条件边；当前不重写 latch 或 dedicated exits；
-- exact polyhedral legality substrate：`src/mir/analysis/polyhedral.rs` 及其子模块提供
-  exact integer/rational arithmetic，并把 strict static-control region 中的 counted
-  loop、symbol、statement domain 和数组
-  byte-offset access 建模为 Presburger set/map。它使用
-  有界 Cooper 空集判定、i32 no-wrap obligation、schedule tree 与完整
-  access-pair 枚举；每个 region 的 RAW/WAR/WAW 关系都必须证明，调度
-  合法性才能成为 rewrite 的前提。非 affine control/access、unknown base、
-  call、raw pointer store、无法证明 no-wrap、表示上限或 solver/work budget 耗尽
-  都 fail closed；`Unknown` 不得当作无依赖。`PolyhedralDetect` 可以独立
-  统计 SCoP、identity schedule 和拒绝原因，但默认 O1 不额外运行它；
-- `PolyhedralFusion` / `polyhedral-fusion`：在地址还保持多维 `Place`
-  时，处理相邻、equal-control 的两个二维 perfect sibling SCoP。两侧必须
-  各自只有一段直线 body，不得存在可观测 iterator live-out、scalar
-  冲突或带额外副作用的 connector，并且至少存在一对同地址的
-  producer-write / consumer-read。当 complete A×A dependence proof 成功时，
-  pass 直接把 consumer body 插入 producer body，再由紧后的 CFG、
-  load/store forwarding 和 dynamic-place DSE 清掉整个第二 loop phase 及
-  中间 memory round trip。只有 exact dependence 或 schedule legality 返回
-  `Unknown` 时，才允许使用独立的 runtime-versioned fallback；`IllegalSchedule`
-  与分析 contract 错误仍然硬拒绝。所有可冲突 access 必须具有相同
-  `base + inner_stride * (radix * i + j)` row-major map，左右对应循环控制
-  必须相同，两维都必须是 zero-based unit-step。矩形域 `[0, rows) ×
-  [0, cols)` 的一次性 guard `cols <= min(radix)` 必须证明 map injective，
-  outer row count 不需要等于 inner column count。fast path 克隆并融合原
-  producer nest，slow path 保留原始两个 nest；克隆上限为 8 blocks /
-  64 statements，guard 可覆盖的 max extent 小于 4 时也拒绝。
-  `STARLIGHT_DISABLE_POLYHEDRAL_FUSION` 保留 on/off 二分，stats 区分 direct、
-  versioned、guarded conflicting pairs 和各类合法性/增长拒绝；
-- `PolyhedralInterchange` / `polyhedral-interchange`：处理严格矩形、inner bound
-  不依赖 outer iterator 的两层 SCoP。pass 对完整 RAW/WAR/WAW 关系证明
-  `[inner, outer]` schedule 的 lexicographic legality，同时要求每一条真实
-  memory stream 的新 inner-loop byte stride 不更差，且至少一条 stream 从
-  `>= 64` bytes 改善到 `<= 4` bytes。rewrite 只交换已验证的 start、
-  guard 和 update bundle，不新增 block/local；triangular domain、iterator live-out、
-  任一依赖/solver `Unknown` 或局部性倒退都拒绝。
-  `STARLIGHT_DISABLE_POLYHEDRAL_INTERCHANGE` 可用于汇编二分；
+- `LoopSimplify`：按共同 header 合并多条 natural backedge 的循环区域，并形成唯一
+  goto preheader、唯一 goto latch 和 dedicated exits。入口即 header 时新建函数入口；
+  所有重定向都按精确 terminator edge slot 完成，避免误改共享的 switch target；
 - `LoopGlobalValueHoist`：在 `loop-simplify` 之后、`licm` 之前运行，把
   natural loop 中反复读取的只读 scalar global 复制到 preheader temp。它只接受
   唯一 goto preheader、loop 内无 call/unknown store、且 `AliasFacts` 证明
@@ -1312,7 +1216,7 @@ RISC-V backend: target-specific peephole and ABI lowering
   `N < extent` 会在 clone 前作为空 fast domain 拒绝。坐标 affine 展开保留 statement
   位置，同 block 依赖必须先定义后使用；片段外常量必须是函数内唯一 reaching def，
   且在同 block 位于 use 前或从其他 block 严格支配 use。compiler-owned marker 绑定到
-  原 slow nest 的 unique-preheader/dispatch edge，防止两轮 loop fixed point 重复
+  原 slow nest 的 unique-preheader/dispatch edge，保证 pass 重入时不会重复
   版本化，同时不阻止同一函数中的另一个独立 stencil；
 - `LoopStrengthReduce` / `loop-reduce`：在可证明安全的循环中把重复数组地址计算
   降成递推地址，当前覆盖保守的自然循环、部分条件 latch、邻接 index 和
@@ -1327,8 +1231,11 @@ RISC-V backend: target-specific peephole and ABI lowering
   `C[row][j] = A[row][j] + B[row][j]`，用几条 row pointer recurrence 替代
   每轮重复 row-base 和 column offset 计算；此外，如果同一 induction 已有一个
   原始地址形状确为 nested、stride 大于 1 且自身可盈利的 single-use row cursor，
-  则最多额外接纳一个 nested stride-1 co-walker；flat affine prefix 在规范化后
-  形成的合成 nested target 不具备 anchor 资格。对于 inlined pointer 参数常见的
+  则可接纳一个受限的 nested stride-1 co-walker cohort；raw key 可以在后续
+  constant-prefix folding 中合并，最终 rewrite 仍把实际 live cursor 限制为 4。
+  多于一个可选 mixed cursor 时还要求现有 MIR integer/pointer peak-live 加新增
+  cursor 不超过 20。flat affine prefix 在规范化后形成的合成 nested target
+  不具备 anchor 资格。对于 inlined pointer 参数常见的
   两条 nested stride-1 单次访问流，pass 还会在候选总数不超过 4 时只接纳“恰好
   两条”的成对 cohort：两个递推 `addi` 取代两组每轮 `slli + add`，而单条或三条
   这种可选流仍拒绝；计数会先排除 induction 更新后才出现的非法 key，避免合法流
@@ -1358,7 +1265,8 @@ RISC-V backend: target-specific peephole and ABI lowering
   另一个访问固定复用删除候选时选中的同一 anchor。侧路定义、多定义、seed 前
   root 改写、不同 base/stride 和超出 immediate 范围的候选保持独立，
   `constant_prefix_cursors_coalesced` 记录实际合并数，
-  `shadowed_cursor_candidates_pruned`、`mixed_cowalk_candidates_retained/dropped` 与
+  `shadowed_cursor_candidates_pruned`、`mixed_cowalk_candidates_retained/dropped`、
+  `mixed_cowalk_candidates_rejected_pressure` 与
   `paired_nested_cowalk_candidates_retained` 记录游标筛选的最终决策；
   `paired_nested_cowalk_candidates_rejected_pressure` 记录压力拒绝数。
   对必须经 unique preheader 重入的 inner loop，pass 还允许一个严格受限的
@@ -1396,11 +1304,12 @@ RISC-V backend: target-specific peephole and ABI lowering
   超过 20 都拒绝。`sl1/sl2` 的稳态循环因此从 21 条/7 load 降为 20 条/6 load，
   frame/callee-save 不变且无 spill；与无用全局初始化写删除组合后，相对原基线的
   QEMU 耗时分别下降约 20.84%/20.57%；
-- `IndVarSimplify` / `indvars`：消费 `ScevAnalysis` 的 `{start,+,step}`，只在
+- `loop-reduce` 内的 scalar recurrence 路径（兼容 debug alias `indvars`）：
+  消费 `ScevAnalysis` 的 `{start,+,step}`，只在
   单定义 temp 的所有 use 都位于同一 block 且在定义之后时，把
   `tmp = induction * c` 改成 preheader 初始化的 `mul.rec` 加 latch
   `mul.rec += step * c`。该等价性在 32-bit two's-complement 模环上成立；
-  pass 跳过含 call、绕过 preheader reentry、零/一 scale 和 induction 已先
+  路径跳过含 call、绕过 preheader reentry、零/一 scale 和 induction 已先
   更新的候选，避免为不确定 loop 状态增加 live range；
 - `MaterializeRepeatedLoads`：把 alias 可证明稳定的重复 scalar load
   materialize 到 temp，降低 LSU 压力；除同一 basic block 外，它还允许沿
@@ -1431,16 +1340,14 @@ RISC-V backend: target-specific peephole and ABI lowering
   `s0` 访问主要来自 callee 读取第 9 个及之后的栈上传参，这种函数必须保留
   frame pointer，即使它因为更好的寄存器选择已经不再使用 callee-saved
   register。这让 `_or` 等 crypto helper 和 `if-combine` 的 leaf frame code
-  少掉固定 prologue/epilogue 指令，同时不破坏多参数 SysY 函数的 ABI。
-  对带纯标量 base guard 的小型递归/尾递归 CFG，O1 还会有界克隆共享 guard、
-  在唯一 frame gate 切分整数 live range，并在 RA 后重新证明 call、frame index、
-  `sp/s0` 和所有显式/隐式 callee-saved 使用都位于闭合的 framed region。证明成功
-  时 base return 直接 `ret`，prologue 下沉到一次性 gate，framed return 仍走公共
-  epilogue；出现 spill rewrite、callee-saved guard、framed/unframed reconvergence
-  或最终 frame plan 退回入口时，整个 pre-RA 候选事务回滚。guard clone 明确拒绝
-  load/store、call、frame/SP/S0 与 `auipc` 等位置相关指令；存在未建模的可达
-  `jalr` exit 时 frame planner 保守回退入口建帧。分支距离上界同时计入下沉的
-  prologue、大 offset memory 序列、多环 parallel copy 和 jump-table default edge；
+  少掉固定 prologue/epilogue 指令，同时不破坏多参数 SysY 函数的 ABI。frame
+  planner 只在既有 Machine CFG 上寻找支配所有 frame use 的最深 block，并要求
+  framed region 对 CFG 后继闭合；不存在显式 CFG edge 的可达 `jalr`、side entry、
+  framed/unframed reconvergence 或 guard 上的 callee-saved use 都会保守退回入口
+  建帧。此前的 guard clone、live-range split 和 post-RA 事务门已删除：6 个受影响
+  perf 样例的 5×3 消融结果介于 -1.51% 与 +0.37%，不足以支撑其约 600 行复杂度。
+  分支距离上界仍计入 prologue、大 offset memory 序列、多环 parallel copy 和
+  jump-table default edge；
 - backend lowering：数组 index 常见路径不再用 `sp` 临时保存 base，2 的幂
   stride 使用 shift；正二次幂 signed div/rem 通过
   `sign = x >> 31; bias = sign >>> (32-k)` 在一条 `srliw` 中生成向零
@@ -1483,12 +1390,6 @@ RISC-V backend: target-specific peephole and ABI lowering
   和 repeated-load materialization。这两个通用分析的覆盖面仍然保守：
   unknown call、unknown base 或 symbolic write overlap 都必须作为 legality
   rejection，而不是进入 speculative rewrite；
-- exact SCoP / Presburger analysis：在 CFG、dominance、LoopNest、SCEV、AA 和
-  range fact 上构建的严格 affine region adapter，已包含 exact arithmetic、
-  带合同的 Presburger set/map、
-  有界 Cooper solver、no-wrap proof、完整 RAW/WAR/WAW dependence 以及 identity /
-  permutation/fusion schedule legality。它目前只由已接入的 fusion/interchange
-  consumer 在 strict SCoP 上使用；它的存在不代表任意 loop nest 都可重排；
 - Machine backend：`src/codegen/riscv/machine/` 已承载 Machine IR、
   verifier、liveness、allocation matrix、GreedyRA、spill rewrite、Machine
   local scheduling、frame finalization 和 emission。
@@ -1500,11 +1401,11 @@ benchmark 证据，而不是把源码名字或样例形态写死进默认 pipeli
 当前尚未实现的升级包括 MemorySSA clobber walker / object-base epoch、复杂 AA、
 通用多层 tiling/strip-mining、skew/wavefront scheduling、runtime pointer-alias
 versioning、live-range splitting、RVV reserve path 和更强 scheduler；它们都需要先补齐各自
-legality、局部增长/压力门槛、pass stats 和独立回归测试。当前的
-runtime-versioned fusion 只证明 dynamic extent 下 row-major map 的 injectivity，它不是
-pointer-alias versioning；factor-4 unroll-and-jam 也是一个有严格 matrix-access 合同的
-consumer，不是通用 polyhedral tiler。不要把源码名字或样例形态写死进默认
-pipeline。
+legality、局部增长/压力门槛、pass stats 和独立回归测试。多面体分析、fusion
+与 interchange 因默认流水线收益不足而保留在
+`experiment/polyhedral-8aa3a3e` 分支，不计入当前生产编译器。factor-4
+unroll-and-jam 仍是一个有严格 matrix-access 合同的 consumer，不是通用
+polyhedral tiler。不要把源码名字或样例形态写死进默认 pipeline。
 
 Benchmark 结果解释要区分三类情况：现有 expected 是否可信、StarLight
 是否和可信 oracle 一致、双方都正确但 StarLight 较慢。Runner 会把 SysY

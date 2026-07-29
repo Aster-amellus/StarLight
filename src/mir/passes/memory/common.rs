@@ -48,14 +48,6 @@ pub(crate) fn operand_mentions_local(operand: &Operand, expected: LocalId) -> bo
     found
 }
 
-pub(crate) fn place_mentions_local(place: &Place, expected: LocalId) -> bool {
-    let mut found = false;
-    visit_place_read_locals(place, &mut |local| {
-        found |= local == expected;
-    });
-    found
-}
-
 fn push_unique(out: &mut Vec<LocalId>, local: LocalId) {
     if !out.contains(&local) {
         out.push(local);

@@ -1,13 +1,20 @@
+use std::collections::BTreeMap;
+use std::time::Duration;
+
 use starlight_compiler::error::CompileError;
-use starlight_compiler::mir::pass_manager::{MirAnalysisKind, PreservedAnalyses};
+use starlight_compiler::mir::pass_manager::{
+    MirAnalysisKind, PassOutcome, PassStats, PreservedAnalyses, PreservedAnalysisSet,
+};
 use starlight_compiler::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
 use starlight_compiler::mir::passes::framework::{
     AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
-use starlight_compiler::mir::passes::loop_group::{LoopOptimizerPipeline, MAX_LOOP_OPT_ROUNDS};
+use starlight_compiler::mir::passes::loop_group::{
+    LoopOptimizerPipeline, MAX_SCALAR_CLEANUP_ROUNDS,
+};
 use starlight_compiler::mir::passes::pipeline::o1_pipeline;
 use starlight_compiler::mir::{
-    BasicBlockId, MirPass, MirPassContext, MirPassDebugOptions, MirProgram, Terminator, dump_mir,
+    BasicBlockId, MirPass, MirPassContext, MirPassDebugOptions, MirProgram, Terminator,
     run_mir_pipeline, verify_mir_program,
 };
 use starlight_compiler::{build_mir, compile_to_mir_dump};
@@ -277,9 +284,10 @@ fn pass_counters_record_named_rejects() {
 
 #[test]
 fn changeset_scalar_values_preserves_structural_analyses() {
-    let preserved = ChangeSet::scalar_values().preserved();
+    let outcome = ChangeSet::scalar_values().preserved();
+    let preserved = outcome.preserved_analyses();
 
-    let PreservedAnalyses::Some(set) = preserved else {
+    let PreservedAnalysisSet::Some(set) = preserved else {
         panic!("expected scalar value changes to preserve structural analyses");
     };
     assert!(set.contains(MirAnalysisKind::Cfg));
@@ -290,16 +298,19 @@ fn changeset_scalar_values_preserves_structural_analyses() {
 }
 
 #[test]
-fn changeset_address_and_module_changes_invalidate_all() {
+fn changeset_address_preserves_structure_but_module_changes_invalidate_all() {
+    assert!(matches!(
+        ChangeSet::address_values().preserved().preserved_analyses(),
+        PreservedAnalysisSet::Some(_)
+    ));
     assert_eq!(
-        ChangeSet::address_values().preserved(),
-        PreservedAnalyses::None
+        ChangeSet::function_list().preserved().preserved_analyses(),
+        PreservedAnalysisSet::None
     );
     assert_eq!(
-        ChangeSet::function_list().preserved(),
-        PreservedAnalyses::None
+        ChangeSet::none().preserved().preserved_analyses(),
+        PreservedAnalysisSet::All
     );
-    assert_eq!(ChangeSet::none().preserved(), PreservedAnalyses::All);
 }
 
 #[test]
@@ -335,6 +346,57 @@ fn analysis_manager_records_builds_and_cache_hits() {
     assert_eq!(stats.build_count(MirAnalysisKind::Cfg), 1);
     assert_eq!(stats.miss_count(MirAnalysisKind::Cfg), 1);
     assert_eq!(stats.hit_count(MirAnalysisKind::Cfg), 1);
+}
+
+#[test]
+fn function_change_invalidates_only_that_functions_analysis_cache() {
+    let program = checked_mir(
+        r#"
+        int helper(int x) { return x + 1; }
+        int main() { return helper(2); }
+        "#,
+    );
+    let first = &program.functions[0];
+    let second = &program.functions[1];
+    let mut ctx = MirPassContext::default();
+
+    ctx.analyses.range_facts(first);
+    ctx.analyses.range_facts(second);
+    ctx.analyses
+        .invalidate(&PassOutcome::functions(BTreeMap::from([(
+            first.symbol,
+            ChangeSet::scalar_values(),
+        )])));
+    ctx.analyses.range_facts(first);
+    ctx.analyses.range_facts(second);
+
+    let stats = ctx.analyses.stats();
+    assert_eq!(stats.build_count(MirAnalysisKind::RangeFacts), 3);
+    assert_eq!(stats.hit_count(MirAnalysisKind::RangeFacts), 1);
+    assert_eq!(
+        ctx.analyses
+            .function_epoch(first.symbol, MirAnalysisKind::RangeFacts),
+        1
+    );
+    assert_eq!(
+        ctx.analyses
+            .function_epoch(second.symbol, MirAnalysisKind::RangeFacts),
+        0
+    );
+}
+
+#[test]
+fn pass_stats_attach_only_counter_deltas_to_each_invocation() {
+    let mut stats = PassStats::default();
+
+    stats.inc("pass", "rewrites", 2);
+    stats.record_run("pass", Duration::from_micros(3));
+    stats.inc("pass", "rewrites", 5);
+    stats.record_run("pass", Duration::from_micros(4));
+
+    assert_eq!(stats.counter("pass", "rewrites"), 7);
+    assert_eq!(stats.runs()[0].counters.get("rewrites"), Some(&2));
+    assert_eq!(stats.runs()[1].counters.get("rewrites"), Some(&5));
 }
 
 #[test]
@@ -432,8 +494,9 @@ fn stable_pipeline_has_no_removed_research_passes() {
 fn stable_pipeline_uses_loop_group() {
     let stable = pass_names(o1_pipeline());
 
-    assert_eq!(MAX_LOOP_OPT_ROUNDS, 2);
+    assert_eq!(MAX_SCALAR_CLEANUP_ROUNDS, 8);
     assert!(stable.contains(&"loop-optimizer"));
+    assert!(stable.contains(&"scalar-cleanup"));
     assert!(!stable.contains(&"loop-simplify"));
     assert!(!stable.contains(&"global-load-hoisting"));
     assert!(!stable.contains(&"loop-invariant-code-motion"));
@@ -465,7 +528,7 @@ fn o1_pipeline_keeps_loop_optimizer_between_memory_and_late_cleanup() {
 }
 
 #[test]
-fn loop_group_records_round_and_child_stats() {
+fn loop_group_records_phase_and_child_stats() {
     let mut program = checked_mir(
         r#"
         int main() {
@@ -493,15 +556,6 @@ fn loop_group_records_round_and_child_stats() {
     }
 
     assert_eq!(ctx.stats.pass_count("loop-optimizer"), 1);
-    assert_eq!(ctx.stats.counter("loop-optimizer", "rounds"), 2);
-    assert_eq!(ctx.stats.counter("loop-optimizer", "round0.changed"), 1);
-    assert_eq!(ctx.stats.pass_count("polyhedral-interchange"), 2);
-    assert_eq!(ctx.stats.pass_count("polyhedral-fusion"), 2);
-    assert_eq!(
-        ctx.stats
-            .counter("loop-optimizer", "child.polyhedral-interchange.changed"),
-        0
-    );
     let child_names = ctx
         .stats
         .runs()
@@ -512,14 +566,6 @@ fn loop_group_records_round_and_child_stats() {
         .iter()
         .position(|name| *name == "loop-stencil-interior-versioning")
         .expect("missing stencil child pass");
-    let polyhedral = child_names
-        .iter()
-        .position(|name| *name == "polyhedral-interchange")
-        .expect("missing polyhedral interchange child pass");
-    let fusion = child_names
-        .iter()
-        .position(|name| *name == "polyhedral-fusion")
-        .expect("missing polyhedral fusion child pass");
     let branch_jam = child_names
         .iter()
         .position(|name| *name == "loop-branch-reduction-jam")
@@ -532,407 +578,10 @@ fn loop_group_records_round_and_child_stats() {
         .iter()
         .position(|name| *name == "loop-carried-store-forwarding")
         .expect("missing distance-one store forwarding child pass");
-    let indvars = child_names
-        .iter()
-        .position(|name| *name == "indvars")
-        .expect("missing induction simplification child pass");
-    assert!(stencil < polyhedral);
-    assert!(stencil < fusion);
-    assert!(fusion < polyhedral);
-    assert!(polyhedral < branch_jam);
-    assert!(polyhedral < loop_reduce);
+    assert!(stencil < branch_jam);
+    assert!(stencil < loop_reduce);
     assert!(loop_reduce < carried_forwarding);
-    assert!(carried_forwarding < indvars);
-    assert!(
-        ctx.stats
-            .counter("loop-optimizer", "child.loop-simplify.changed")
-            >= 1
-    );
-}
-
-#[test]
-fn o1_polyhedral_interchange_rewrites_all_disjoint_scops_in_one_snapshot() {
-    let mut program = checked_mir(
-        r#"
-        int A0[32][32];
-        int B0[32][32];
-        int A1[32][32];
-        int B1[32][32];
-        int A2[32][32];
-        int B2[32][32];
-
-        int main() {
-            int i0 = 0;
-            while (i0 < 32) {
-                int j0 = 0;
-                while (j0 < 32) {
-                    B0[j0][i0] = A0[j0][i0] + 1;
-                    j0 = j0 + 1;
-                }
-                i0 = i0 + 1;
-            }
-
-            int i1 = 0;
-            while (i1 < 32) {
-                int j1 = 0;
-                while (j1 < 32) {
-                    B1[j1][i1] = A1[j1][i1] + 2;
-                    j1 = j1 + 1;
-                }
-                i1 = i1 + 1;
-            }
-
-            int i2 = 0;
-            while (i2 < 32) {
-                int j2 = 0;
-                while (j2 < 32) {
-                    B2[j2][i2] = A2[j2][i2] + 3;
-                    j2 = j2 + 1;
-                }
-                i2 = i2 + 1;
-            }
-            return B0[31][31] + B1[31][31] + B2[31][31];
-        }
-        "#,
-    );
-    let mut passes = o1_pipeline();
-    let mut ctx = MirPassContext::new(MirPassDebugOptions {
-        verify_each: true,
-        ..MirPassDebugOptions::default()
-    });
-
-    if let Err(error) = run_mir_pipeline(&mut program, &mut passes, &mut ctx) {
-        panic!("full O1 pipeline rejected multi-SCoP fixture: {error}");
-    }
-
-    assert_eq!(ctx.stats.counter("polyhedral-interchange", "rewrites"), 3);
-    assert_eq!(ctx.stats.pass_count("polyhedral-interchange"), 2);
-    let dump = dump_mir(&program);
-    let pointer_steps = dump
-        .lines()
-        .filter(|line| line.contains("= addr_of *%"))
-        .collect::<Vec<_>>();
-    assert_eq!(pointer_steps.len(), 6, "unexpected final MIR:\n{dump}");
-    assert!(
-        pointer_steps
-            .iter()
-            .all(|line| line.contains("[i32:1 * 1].i32")),
-        "a profitable SCoP retained a strided inner recurrence:\n{dump}"
-    );
-    if let Err(error) = verify_mir_program(&program) {
-        panic!("multi-SCoP O1 result failed MIR verification: {error}");
-    }
-}
-
-#[test]
-fn o1_polyhedral_fusion_removes_equal_domain_memory_round_trip() {
-    let (program, ctx) = run_o1_fixture(
-        r#"
-        int A[32][32];
-
-        int main() {
-            int seed = getint();
-            int i = 0;
-            while (i < 32) {
-                int j = 0;
-                while (j < 32) {
-                    A[i][j] = i + j + seed;
-                    j = j + 1;
-                }
-                i = i + 1;
-            }
-
-            i = 0;
-            while (i < 32) {
-                int j = 0;
-                while (j < 32) {
-                    A[i][j] = A[i][j] * A[i][j] + seed;
-                    j = j + 1;
-                }
-                i = i + 1;
-            }
-            return A[31][31];
-        }
-        "#,
-    );
-
-    assert_eq!(ctx.stats.counter("polyhedral-fusion", "rewrites"), 1);
-    assert!(
-        ctx.stats
-            .counter("polyhedral-fusion", "forwardable_raw_pairs")
-            >= 1
-    );
-    assert!(
-        ctx.stats
-            .counter("dead-store-elimination", "stores_removed")
-            >= 1
-    );
-    let dump = dump_mir(&program);
-    assert_eq!(
-        dump.matches("@A[copy %2 * 32]").count(),
-        1,
-        "fused kernel retained a producer load/store round trip:\n{dump}"
-    );
-}
-
-#[test]
-fn o1_polyhedral_fusion_rejects_future_iteration_raw() {
-    let (_program, ctx) = run_o1_fixture(
-        r#"
-        int A[32][32];
-
-        int main() {
-            int seed = getint();
-            int i = 0;
-            while (i < 32) {
-                int j = 0;
-                while (j < 30) {
-                    A[i][j] = i + j + seed;
-                    j = j + 1;
-                }
-                i = i + 1;
-            }
-
-            i = 0;
-            while (i < 32) {
-                int j = 0;
-                while (j < 30) {
-                    A[i][j] = A[i][j] * A[i][j] + A[i][j + 2] + seed;
-                    j = j + 1;
-                }
-                i = i + 1;
-            }
-            return A[0][0];
-        }
-        "#,
-    );
-
-    assert_eq!(ctx.stats.counter("polyhedral-fusion", "rewrites"), 0);
-    assert!(
-        ctx.stats
-            .counter("polyhedral-fusion", "rejected_illegal_schedule")
-            >= 1
-    );
-}
-
-#[test]
-fn o1_polyhedral_fusion_rejects_mismatched_domains() {
-    let (_program, ctx) = run_o1_fixture(
-        r#"
-        int A[32][32];
-
-        int main() {
-            int seed = getint();
-            int i = 0;
-            while (i < 32) {
-                int j = 0;
-                while (j < 32) {
-                    A[i][j] = i + j + seed;
-                    j = j + 1;
-                }
-                i = i + 1;
-            }
-
-            i = 1;
-            while (i < 32) {
-                int j = 0;
-                while (j < 32) {
-                    A[i][j] = A[i][j] * A[i][j] + seed;
-                    j = j + 1;
-                }
-                i = i + 1;
-            }
-            return A[31][31];
-        }
-        "#,
-    );
-
-    assert_eq!(ctx.stats.counter("polyhedral-fusion", "rewrites"), 0);
-    assert!(
-        ctx.stats
-            .counter("polyhedral-fusion", "rejected_domain_mismatch")
-            >= 1
-    );
-}
-
-#[test]
-fn o1_polyhedral_fusion_versions_dynamic_row_major_extent() {
-    let (program, ctx) = run_o1_fixture(
-        r#"
-        int A[1024][1024];
-
-        int main() {
-            int rows = getint();
-            int cols = getint();
-            int seed = getint();
-            int i = 0;
-            while (i < rows) {
-                int j = 0;
-                while (j < cols) {
-                    A[i][j] = i + j + seed;
-                    j = j + 1;
-                }
-                i = i + 1;
-            }
-
-            i = 0;
-            while (i < rows) {
-                int j = 0;
-                while (j < cols) {
-                    A[i][j] = A[i][j] * A[i][j] + seed;
-                    j = j + 1;
-                }
-                i = i + 1;
-            }
-            return A[0][0];
-        }
-        "#,
-    );
-
-    assert!(ctx.stats.counter("polyhedral-fusion", "versioned_rewrites") >= 1);
-    assert!(
-        ctx.stats
-            .counter("polyhedral-fusion", "guarded_conflicting_pairs")
-            >= 1
-    );
-    let dump = dump_mir(&program);
-    assert_eq!(
-        dump.matches("temp .polyhedral.fusion.guard").count(),
-        1,
-        "runtime fusion emitted more than one dispatch local:\n{dump}"
-    );
-    assert!(
-        dump.lines()
-            .any(|line| line.contains("le.i32") && line.contains("i32:1024")),
-        "runtime fusion did not materialize the proven row radix:\n{dump}"
-    );
-}
-
-#[test]
-fn o1_polyhedral_fusion_rejects_guarded_shifted_access() {
-    let (_program, ctx) = run_o1_fixture(
-        r#"
-        int A[1024][1024];
-
-        int main() {
-            int n = getint();
-            int seed = getint();
-            int i = 0;
-            while (i < n) {
-                int j = 0;
-                while (j < n) {
-                    A[i][j] = i + j + seed;
-                    j = j + 1;
-                }
-                i = i + 1;
-            }
-
-            i = 0;
-            while (i < n) {
-                int j = 0;
-                while (j < n) {
-                    A[i][j] = A[i][j + 1] + seed;
-                    j = j + 1;
-                }
-                i = i + 1;
-            }
-            return A[0][0];
-        }
-        "#,
-    );
-
-    assert_eq!(ctx.stats.counter("polyhedral-fusion", "rewrites"), 0);
-    assert_eq!(
-        ctx.stats.counter("polyhedral-fusion", "versioned_rewrites"),
-        0
-    );
-}
-
-#[test]
-fn o1_polyhedral_fusion_preserves_effectful_connector() {
-    let (_program, ctx) = run_o1_fixture(
-        r#"
-        int A[32][32];
-
-        int main() {
-            int seed = getint();
-            int marker = seed;
-            int i = 0;
-            while (i < 32) {
-                int j = 0;
-                while (j < 32) {
-                    A[i][j] = i + j + seed;
-                    j = j + 1;
-                }
-                i = i + 1;
-            }
-
-            marker = marker + seed;
-            i = 0;
-            while (i < 32) {
-                int j = 0;
-                while (j < 32) {
-                    A[i][j] = A[i][j] * A[i][j] + seed;
-                    j = j + 1;
-                }
-                i = i + 1;
-            }
-            return A[31][31] + marker;
-        }
-        "#,
-    );
-
-    assert_eq!(ctx.stats.counter("polyhedral-fusion", "rewrites"), 0);
-    assert!(
-        ctx.stats
-            .counter("polyhedral-fusion", "rejected_connector_effects")
-            >= 1
-    );
-}
-
-#[test]
-fn loop_group_materializes_invariant_array_load_operands() {
-    let mut program = checked_mir(
-        r#"
-        float A[16][16];
-        float B[16][16];
-
-        int main() {
-            int n = getint();
-            int i = 0;
-            while (i < n) {
-                int k = 0;
-                while (k < n) {
-                    B[i][k] = B[i][k] + A[i][i];
-                    k = k + 1;
-                }
-                i = i + 1;
-            }
-            return 0;
-        }
-        "#,
-    );
-    let mut passes: Vec<Box<dyn MirPass>> = vec![Box::new(LoopOptimizerPipeline)];
-    let mut ctx = MirPassContext::new(MirPassDebugOptions {
-        verify_each: true,
-        ..MirPassDebugOptions::default()
-    });
-
-    if let Err(err) = run_mir_pipeline(&mut program, &mut passes, &mut ctx) {
-        panic!("{err}");
-    }
-
-    assert!(
-        ctx.stats
-            .counter("loop-invariant-load-materialization", "loads_materialized")
-            >= 1
-    );
-    assert!(
-        ctx.stats.counter(
-            "loop-optimizer",
-            "child.loop-invariant-load-materialization.changed"
-        ) >= 1
-    );
+    assert_eq!(ctx.stats.pass_count("loop-simplify"), 1);
 }
 
 #[derive(Clone, Copy)]
@@ -1030,22 +679,6 @@ impl MirPass for DriverPass {
 
 fn pass_names(passes: Vec<Box<dyn MirPass>>) -> Vec<&'static str> {
     passes.into_iter().map(|pass| pass.info().name).collect()
-}
-
-fn run_o1_fixture(source: &str) -> (MirProgram, MirPassContext) {
-    let mut program = checked_mir(source);
-    let mut passes = o1_pipeline();
-    let mut ctx = MirPassContext::new(MirPassDebugOptions {
-        verify_each: true,
-        ..MirPassDebugOptions::default()
-    });
-    if let Err(error) = run_mir_pipeline(&mut program, &mut passes, &mut ctx) {
-        panic!("full O1 fixture failed: {error}");
-    }
-    if let Err(error) = verify_mir_program(&program) {
-        panic!("full O1 fixture failed final verification: {error}");
-    }
-    (program, ctx)
 }
 
 fn checked_mir(source: &str) -> MirProgram {
