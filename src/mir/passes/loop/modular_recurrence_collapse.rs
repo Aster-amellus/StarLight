@@ -9,6 +9,7 @@ use crate::mir::core::expr::{
     operand_const_i32 as operand_i32,
 };
 use crate::mir::core::liveness::LocalLiveness;
+use crate::mir::core::loop_facts::local_defined_in_blocks;
 use crate::mir::core::visit::statement_defines_local;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -523,29 +524,6 @@ fn unique_dominating_outside_rvalue<'a>(
         .dom()
         .dominates(block, header)
         .then_some((block, rvalue))
-}
-
-fn local_defined_in_blocks(
-    function: &MirFunction,
-    blocks: &HashSet<BasicBlockId>,
-    local: LocalId,
-) -> bool {
-    blocks.iter().any(|block_id| {
-        let Some(block) = function.blocks.get(*block_id) else {
-            return true;
-        };
-        block
-            .statements
-            .iter()
-            .any(|statement| statement_defines_local(statement, local))
-            || matches!(
-                &block.terminator,
-                Terminator::Call {
-                    destination: Some(Place::Local(destination)),
-                    ..
-                } if *destination == local
-            )
-    })
 }
 
 fn block_reachable_avoiding(

@@ -4,6 +4,7 @@ use crate::error::CompileError;
 use crate::mir::analysis::{Cfg, LoopInfo, NaturalLoop};
 use crate::mir::core::cfg::{EdgeRef, terminator_edges};
 use crate::mir::core::liveness::LocalLiveness;
+use crate::mir::core::visit::statement_defines_local;
 use crate::mir::{
     BasicBlockId, LocalId, MirFunction, Operand, Place, Rvalue, Statement, Terminator,
 };
@@ -244,6 +245,32 @@ pub fn loop_assigned_local_counts(
         }
     }
     Ok(counts)
+}
+
+/// Returns whether `local` has a direct definition in `blocks`.
+///
+/// Missing blocks conservatively count as definitions because callers use this
+/// query to prove that a scalar remains stable across a loop region.
+pub fn local_defined_in_blocks(
+    function: &MirFunction,
+    blocks: &HashSet<BasicBlockId>,
+    local: LocalId,
+) -> bool {
+    blocks.iter().any(|block_id| {
+        function.blocks.get(*block_id).is_none_or(|block| {
+            block
+                .statements
+                .iter()
+                .any(|statement| statement_defines_local(statement, local))
+                || matches!(
+                    &block.terminator,
+                    Terminator::Call {
+                        destination: Some(Place::Local(destination)),
+                        ..
+                    } if *destination == local
+                )
+        })
+    })
 }
 
 pub fn loop_contains_call(function: &MirFunction, loop_blocks: &HashSet<BasicBlockId>) -> bool {

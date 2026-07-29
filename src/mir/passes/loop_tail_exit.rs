@@ -8,7 +8,8 @@ use crate::mir::core::expr::{
     copied_local as operand_local, copy_local, operand_const_i32 as operand_i32,
 };
 use crate::mir::core::liveness::LocalLiveness;
-use crate::mir::core::loop_facts::LoopRegion;
+use crate::mir::core::loop_facts::{LoopRegion, local_defined_in_blocks};
+use crate::mir::core::visit::statement_defines_local;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
@@ -520,28 +521,6 @@ fn strict_local_comparison(
     .then_some(*condition)
 }
 
-fn local_defined_in_blocks(
-    function: &MirFunction,
-    blocks: &HashSet<BasicBlockId>,
-    local: LocalId,
-) -> bool {
-    blocks.iter().any(|block_id| {
-        function.blocks.get(*block_id).is_none_or(|block| {
-            block
-                .statements
-                .iter()
-                .any(|statement| statement_defines_local(statement, local))
-                || matches!(
-                    &block.terminator,
-                    Terminator::Call {
-                        destination: Some(Place::Local(destination)),
-                        ..
-                    } if *destination == local
-                )
-        })
-    })
-}
-
 fn analyze_skip_path(
     function: &MirFunction,
     loop_blocks: &HashSet<BasicBlockId>,
@@ -722,19 +701,6 @@ fn condition_for_discriminant(block: &BasicBlock, discr: &Operand) -> Option<Con
         });
     }
     None
-}
-
-fn statement_defines_local(statement: &Statement, local: LocalId) -> bool {
-    matches!(
-        statement,
-        Statement::Assign {
-            place: Place::Local(assigned),
-            ..
-        } | Statement::ZeroInit {
-            place: Place::Local(assigned),
-            ..
-        } if *assigned == local
-    )
 }
 
 fn apply_rewrite(function: &mut MirFunction, rewrite: TailExitRewrite) -> Result<(), CompileError> {
