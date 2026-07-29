@@ -14,10 +14,10 @@ use self::machine::{
     GreedyMachineAllocatorConfig, MachineFunction, MachineLoopCursorStats, Rv64GcTarget,
     apply_machine_register_assignments, combine_machine_producer_copies, dump_machine_function,
     eliminate_machine_loop_control_iv, emit_machine_function, fold_physical_producer_copies,
-    forward_redundant_spill_reloads, fuse_machine_compare_branches, global_align, global_bytes,
-    hoist_machine_loop_constants, layout_machine_frame, localize_owned_global_addresses,
-    lower_lir_function_to_machine, rotate_machine_loop_branches, schedule_machine_function,
-    share_dominating_global_anchor, verify_machine_function,
+    forward_redundant_spill_reloads, global_align, global_bytes, hoist_machine_loop_constants,
+    layout_machine_frame, localize_owned_global_addresses, lower_lir_function_to_machine,
+    rotate_machine_loop_branches, schedule_machine_function, share_dominating_global_anchor,
+    verify_machine_function,
 };
 
 pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<String, CompileError> {
@@ -41,10 +41,8 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
         }
         if std::env::var_os("STARLIGHT_MACHINE_COMBINE_STATS").is_some() {
             eprintln!(
-                "machine-combine\t{}\tproducer_copies_folded={}\tcompare_branches_fused={}",
-                function_name,
-                combine_stats.producer_copies_folded,
-                combine_stats.compare_branches_fused,
+                "machine-combine\t{}\tproducer_copies_folded={}",
+                function_name, combine_stats.producer_copies_folded,
             );
         }
         stage_start = Instant::now();
@@ -254,17 +252,6 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
                 function_name,
                 allocation.spilled.len()
             )));
-        }
-        stage_start = Instant::now();
-        let late_combine_stats = fuse_machine_compare_branches(&mut machine);
-        if stage_stats {
-            print_machine_stage_stats(&function_name, "combine-late", stage_start, &machine);
-        }
-        if std::env::var_os("STARLIGHT_MACHINE_COMBINE_STATS").is_some() {
-            eprintln!(
-                "machine-combine-late\t{}\tcompare_branches_fused={}",
-                function_name, late_combine_stats.compare_branches_fused,
-            );
         }
         stage_start = Instant::now();
         apply_machine_register_assignments(&mut machine, &allocation.assignments);

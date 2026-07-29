@@ -14,7 +14,6 @@ use super::{
 pub struct MachineCombineStats {
     pub producer_copies_folded: usize,
     pub physical_producer_copies_folded: usize,
-    pub compare_branches_fused: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -698,27 +697,6 @@ pub fn combine_machine_producer_copies(function: &mut MachineFunction) -> Machin
     stats
 }
 
-pub fn fuse_machine_compare_branches(function: &mut MachineFunction) -> MachineCombineStats {
-    let uses = count_vreg_uses(function);
-    let defs = count_vreg_defs(function);
-    let mut stats = MachineCombineStats::default();
-
-    for (_, block) in function.blocks.iter_mut() {
-        let mut index = 0usize;
-        while index + 1 < block.insts.len() {
-            if let Some(branch) = fused_compare_branch(&block.insts, index, &uses, &defs) {
-                block.insts[index + 1] = branch;
-                block.insts.remove(index);
-                stats.compare_branches_fused += 1;
-                continue;
-            }
-            index += 1;
-        }
-    }
-
-    stats
-}
-
 pub fn fold_physical_producer_copies(function: &mut MachineFunction) -> MachineCombineStats {
     let mut stats = MachineCombineStats::default();
     let liveness = analyze_physical_block_liveness(function);
@@ -743,88 +721,6 @@ pub fn fold_physical_producer_copies(function: &mut MachineFunction) -> MachineC
     }
 
     stats
-}
-
-fn fused_compare_branch(
-    insts: &[MachineInst],
-    index: usize,
-    uses: &[usize],
-    defs: &[usize],
-) -> Option<MachineInst> {
-    let compare = insts.get(index)?;
-    let branch = insts.get(index + 1)?;
-    let (unsigned, predicate, lhs, rhs) = parse_slt_compare(compare)?;
-    let MachineReg::Virt(predicate_vreg) = predicate else {
-        return None;
-    };
-    if defs
-        .get(predicate_vreg.raw() as usize)
-        .copied()
-        .unwrap_or(0)
-        != 1
-        || uses
-            .get(predicate_vreg.raw() as usize)
-            .copied()
-            .unwrap_or(0)
-            != 1
-    {
-        return None;
-    }
-    let (branch_opcode, target) = parse_zero_predicate_branch(branch, predicate)?;
-    let fused_opcode = match (branch_opcode, unsigned) {
-        (RvOpcode::Bne, false) => RvOpcode::Blt,
-        (RvOpcode::Beq, false) => RvOpcode::Bge,
-        (RvOpcode::Bne, true) => RvOpcode::Bltu,
-        (RvOpcode::Beq, true) => RvOpcode::Bgeu,
-        _ => return None,
-    };
-    Some(MachineInst::new(
-        MachineOpcode::Rv(fused_opcode),
-        vec![MachineOperand::reg(lhs), MachineOperand::reg(rhs), target],
-    ))
-}
-
-fn parse_slt_compare(inst: &MachineInst) -> Option<(bool, MachineReg, MachineReg, MachineReg)> {
-    let unsigned = match inst.opcode {
-        MachineOpcode::Rv(RvOpcode::Slt) => false,
-        MachineOpcode::Rv(RvOpcode::Sltu) => true,
-        _ => return None,
-    };
-    let [
-        MachineOperand::Reg(dst),
-        MachineOperand::Reg(lhs),
-        MachineOperand::Reg(rhs),
-    ] = inst.operands.as_slice()
-    else {
-        return None;
-    };
-    Some((unsigned, *dst, *lhs, *rhs))
-}
-
-fn parse_zero_predicate_branch(
-    inst: &MachineInst,
-    predicate: MachineReg,
-) -> Option<(RvOpcode, MachineOperand)> {
-    let opcode = match inst.opcode {
-        MachineOpcode::Rv(RvOpcode::Beq) => RvOpcode::Beq,
-        MachineOpcode::Rv(RvOpcode::Bne) => RvOpcode::Bne,
-        _ => return None,
-    };
-    let [
-        MachineOperand::Reg(lhs),
-        MachineOperand::Reg(rhs),
-        target @ MachineOperand::Block(_),
-    ] = inst.operands.as_slice()
-    else {
-        return None;
-    };
-    if (*lhs == predicate && *rhs == MachineReg::Phys(super::target::ZERO))
-        || (*rhs == predicate && *lhs == MachineReg::Phys(super::target::ZERO))
-    {
-        Some((opcode, target.clone()))
-    } else {
-        None
-    }
 }
 
 fn foldable_producer_copy(

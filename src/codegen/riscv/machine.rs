@@ -40,7 +40,7 @@ pub mod verify;
 pub use coalesce::{MachineCopyCoalesceStats, coalesce_machine_copies};
 pub use combine::{
     MachineCombineStats, MachineLoopBranchStats, combine_machine_producer_copies,
-    fold_physical_producer_copies, fuse_machine_compare_branches, rotate_machine_loop_branches,
+    fold_physical_producer_copies, rotate_machine_loop_branches,
 };
 pub use dump::dump_machine_function;
 pub use emit::emit_machine_function;

@@ -43,6 +43,7 @@ cost-model evidence; they do not affect control flow.
 | Machine frame-guard clone/split | About 600 lines of speculative CFG cloning and post-RA admission | Six changed cases ranged from -1.51% to +0.37% |
 | Late boolean CFG/branch canonicalization, dense-if conversion, constant-return call rewrite | None of the four passes changed any function in the 60-case production pipeline after the earlier scalar, ladder, and inlining phases | 60/60 final assemblies unchanged after removing all four passes and the now-empty intervening CFG cleanup |
 | Scalar induction-multiply recurrence subpass | The `loop-reduce` child produced no candidate in the 60-case pipeline and duplicated address-strength recurrence rewriting with a separate use-replacement engine | Disabling `STARLIGHT_DISABLE_INDVARS` changed 0/60 final assemblies |
+| Late Machine compare/branch fusion | Machine lowering already emits fused integer branches; the post-RA matcher duplicated that lowering rule and never fired | Zero matches across 60 performance and 140 functional/h_functional cases; 60/60 final performance assemblies unchanged after removal |
 
 Polyhedral work is preserved at branch `experiment/polyhedral-8aa3a3e`. The
 production backend still retains local compiler-owned global address aliases,

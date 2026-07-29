@@ -768,12 +768,10 @@ spill rewrite 会先识别可 rematerialize 的 spilled value。当前接受单�
 来自 RISC-V1 `if-combine2/3` 的实测：泛化 expression remat 虽减少栈流量，但
 会造成 correctness/compile 或 timing 风险。
 
-寄存器分配完成后、物理寄存器替换前还有一轮 late Machine combine。它只融合
-单 def 单 use 的 `slt/sltu` predicate 紧邻 `beq/bne zero` 的形态，把它改成
-直接 `blt/bge/bltu/bgeu`，再删除 predicate def。合法性要求 predicate vreg
-全函数只有这一个 branch use；融合不会引入新 vreg，也不会改动 allocation matrix
-的分配结果。这个 late combine 是 predicate remat 的必要配套，否则 `li+slt+beq`
-虽然去掉 stack reload/store，却仍保留临时 bool 数据依赖。
+Machine lowering 已直接把可证明的整数比较分支降成
+`blt/bge/bltu/bgeu`。原先寄存器分配后的第二套 `slt/sltu` +
+`beq/bne zero` 匹配器在全部 performance、functional 和 h_functional
+样例中均无命中，因此已删除；后端不再重复维护两个比较分支融合入口。
 
 当前 live-range split 实现了第一版 call-boundary 特例：当一个 spilled interval
 单次定义、跨过唯一 call、并且 call 后还有 use，allocator 会先尝试在 call 前
@@ -815,7 +813,7 @@ MIR optimized
   -> SSA-to-LIR frame object discovery
   -> LIR cleanup
   -> LIR-to-Machine lowering
-  -> Machine producer/copy and compare/branch combines
+  -> Machine producer/copy combine
   -> Machine loop branch rotation and invariant materialization hoist
   -> Machine pre-RA scheduling
   -> owned-global localization and bounded global anchor formation
