@@ -443,3 +443,13 @@ historical unreachable-self-loop weight remains intact. Focused tests pin both
 that behavior and sparse-switch weighting. All 134 backend tests pass, and all
 60 verifier-enabled performance assemblies and pass counters match `05c9041`.
 Production Rust is 53,111 code lines by `cloc`, 49 below the direct baseline.
+
+The classic-loop boundary tranche made global-load hoisting, LICM, and address
+strength reduction consume `LoopSimplifyForm` directly. Their preheader,
+structural latch, region membership, and dedicated exits now come from the
+same contract that gates loop-exit phi construction; none rebuilds a partial
+loop boundary from `NaturalLoop`. The loop optimizer already runs
+`LoopSimplify` immediately before these consumers. All 62 focused global-hoist,
+LICM, and address-strength tests pass, and all 60 verifier-enabled performance
+assemblies and pass counters match `55f2b16`. Production Rust is 53,092 code
+lines by `cloc`, 19 below the direct baseline.

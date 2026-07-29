@@ -6,7 +6,7 @@ use crate::hir::types::ScalarType;
 use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
 use crate::mir::analysis::memory_effects::RegionMemoryEffects;
 use crate::mir::analysis::{Cfg, NaturalLoop};
-use crate::mir::core::loop_shape::unique_goto_preheader;
+use crate::mir::core::loop_shape::LoopSimplifyForm;
 use crate::mir::core::visit::{
     rewrite_direct_global_operand_reads_in_statement,
     rewrite_direct_global_operand_reads_in_terminator,
@@ -90,10 +90,10 @@ fn hoist_loop_globals(
     natural_loop: &NaturalLoop,
     alias: &AliasFacts,
 ) -> Result<usize, CompileError> {
-    let Some(preheader) = unique_goto_preheader(function, cfg, natural_loop) else {
+    let Some(form) = LoopSimplifyForm::analyze(function, cfg, natural_loop) else {
         return Ok(0);
     };
-    let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
+    let loop_blocks = form.region().blocks();
     // PERF: Keep pointer provenance in the shared summary so an indirect write
     // to one proven object does not block unrelated scalar-global hoists. This
     // preserves the conv2d-1 N_eff preheader load reduction (32->29 memory ops,
@@ -122,11 +122,11 @@ fn hoist_loop_globals(
 
     let preheader_block = function
         .blocks
-        .get_mut(preheader)
+        .get_mut(form.preheader())
         .ok_or_else(|| CompileError::new("internal error: invalid loop global preheader"))?;
     preheader_block.statements.extend(preheader_loads);
 
-    for block_id in &natural_loop.blocks {
+    for block_id in loop_blocks {
         let Some(block) = function.blocks.get_mut(*block_id) else {
             continue;
         };

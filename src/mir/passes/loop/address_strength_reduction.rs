@@ -14,10 +14,8 @@ use crate::mir::analysis::range::RangeFacts;
 use crate::mir::analysis::scev::ScevAnalysis;
 use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
 use crate::mir::core::liveness::peak_integer_pressure;
-use crate::mir::core::loop_facts::{
-    LoopRegion, is_innermost_loop, loop_contains_call, loop_local_def_counts,
-};
-use crate::mir::core::loop_shape::unique_goto_preheader;
+use crate::mir::core::loop_facts::{is_innermost_loop, loop_contains_call, loop_local_def_counts};
+use crate::mir::core::loop_shape::LoopSimplifyForm;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
@@ -83,16 +81,7 @@ fn optimize_function_with_analyses(
         if !is_innermost_loop(loops, natural_loop) {
             counters.inc("rejected_non_innermost");
         } else {
-            changed |= optimize_loop(
-                function,
-                cfg,
-                dom,
-                range,
-                scev,
-                natural_loop,
-                natural_loop.unique_latch().is_some(),
-                counters,
-            )?;
+            changed |= optimize_loop(function, cfg, dom, range, scev, natural_loop, counters)?;
         }
     }
     Ok(if changed {
@@ -109,15 +98,14 @@ fn optimize_loop(
     range: &RangeFacts,
     scev: &ScevAnalysis,
     natural_loop: &NaturalLoop,
-    has_unique_loop_header: bool,
     counters: &mut PassCounters,
 ) -> Result<bool, CompileError> {
-    let Some(preheader) = unique_goto_preheader(function, cfg, natural_loop) else {
+    let Some(form) = LoopSimplifyForm::analyze(function, cfg, natural_loop) else {
         counters.inc("rejected_no_preheader");
         return Ok(false);
     };
-    let loop_region = LoopRegion::from_natural_loop(function, cfg, natural_loop)
-        .ok_or_else(|| CompileError::new("internal error: invalid strength-reduction loop"))?;
+    let preheader = form.preheader();
+    let loop_region = form.region();
     let loop_blocks = loop_region.blocks();
     if natural_loop.blocks.len() > MAX_LOOP_ADDRESS_BLOCKS {
         counters.inc("rejected_large_loop");
@@ -171,8 +159,7 @@ fn optimize_loop(
             &affine_defs,
             &invalid_keys,
             if reentry.reaches_preheader { 2 } else { 1 },
-            has_unique_loop_header
-                && has_unique_induction
+            has_unique_induction
                 && reentry.reaches_preheader
                 && induction.step == 1
                 && legality::proves_minimum_unit_trip_count(

@@ -5,8 +5,8 @@ use crate::hir::{ConstValue, types::ScalarType};
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::analysis::memory_effects::RegionMemoryEffects;
 use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
-use crate::mir::core::loop_facts::{LoopRegion, loop_local_def_counts};
-use crate::mir::core::loop_shape::unique_goto_preheader;
+use crate::mir::core::loop_facts::loop_local_def_counts;
+use crate::mir::core::loop_shape::LoopSimplifyForm;
 use crate::mir::core::visit::{statement_reads_local, terminator_reads_local};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -87,28 +87,22 @@ fn hoist_loop(
     natural_loop: &NaturalLoop,
     alias: &AliasFacts,
 ) -> Result<usize, CompileError> {
-    let Some(preheader) = unique_goto_preheader(function, cfg, natural_loop) else {
-        return Ok(0);
-    };
-    let Some(latch) = natural_loop.unique_latch() else {
+    let Some(form) = LoopSimplifyForm::analyze(function, cfg, natural_loop) else {
         return Ok(0);
     };
 
-    let loop_region = LoopRegion::from_natural_loop(function, cfg, natural_loop)
-        .ok_or_else(|| CompileError::new("internal error: invalid LICM loop region"))?;
-    let loop_blocks = loop_region.blocks();
+    let loop_blocks = form.region().blocks();
     let def_counts = loop_local_def_counts(function, loop_blocks)?;
     let outside_uses = outside_local_uses(function, loop_blocks);
     let memory_effects = RegionMemoryEffects::analyze(function, alias, loop_blocks.iter().copied())
         .ok_or_else(|| CompileError::new("internal error: invalid LICM loop block"))?;
-    let exit_successors = loop_region.exit_successors();
     let hoist_context = HoistContext {
         def_counts: &def_counts,
         loop_blocks,
         outside_uses: &outside_uses,
         doms,
-        exit_successors: &exit_successors,
-        latch,
+        exit_successors: form.dedicated_exits(),
+        latch: form.latch(),
         alias,
         memory_effects: &memory_effects,
     };
@@ -147,7 +141,7 @@ fn hoist_loop(
 
     let preheader_block = function
         .blocks
-        .get_mut(preheader)
+        .get_mut(form.preheader())
         .ok_or_else(|| CompileError::new("internal error: invalid LICM preheader"))?;
     preheader_block.statements.extend(hoisted);
     Ok(hoisted_count)
