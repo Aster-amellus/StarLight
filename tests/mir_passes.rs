@@ -10325,6 +10325,45 @@ fn loop_overwrite_elim_keeps_only_final_readonly_call_iteration() {
 }
 
 #[test]
+fn loop_overwrite_elim_rejects_loop_carried_scalar_state() {
+    let mut program = match build_mir(
+        r#"
+        int helper(int value) {
+            return value + 1;
+        }
+
+        int main() {
+            int count = 5;
+            int sum = 0;
+            int result = 0;
+            while (count) {
+                sum = sum + count;
+                result = helper(count);
+                count = count - 1;
+            }
+            return result + sum;
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(error) => panic!("{error}"),
+    };
+    let mut context = MirPassContext::default();
+
+    if let Err(error) = LoopOverwriteElim.run_with_context(&mut program, &mut context) {
+        panic!("{error}");
+    }
+
+    assert_eq!(
+        context
+            .stats
+            .counter("loop-overwrite-elimination", "loops_rewritten"),
+        0
+    );
+    assert_eq!(call_count(&program, "main", "helper"), 1);
+}
+
+#[test]
 fn pure_call_cse_keeps_call_after_argument_redefinition() {
     let mut symbols = SymbolTable::new();
     let main = symbols.alloc(function_symbol(

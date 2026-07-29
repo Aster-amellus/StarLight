@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::CompileError;
 use crate::hir::ConstValue;
 use crate::hir::symbol::{SymbolId, SymbolKind, SymbolTable};
-use crate::mir::core::cfg::{block_index, predecessor_counts};
+use crate::mir::analysis::NaturalLoop;
 use crate::mir::core::expr::{const_i32, operand_const_i32, operand_local};
 use crate::mir::core::visit::{
     statement_def_place, statement_reads_local, terminator_reads_local,
@@ -11,7 +11,9 @@ use crate::mir::core::visit::{
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
-use crate::mir::passes::framework::{ChangeSet, PassInfo};
+use crate::mir::passes::framework::{
+    AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
+};
 use crate::mir::{
     BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, MirType, Operand,
     Place, Rvalue, Statement, Terminator,
@@ -26,7 +28,6 @@ struct FunctionEffects {
 
 #[derive(Debug, Clone, Copy)]
 struct Candidate {
-    header: BasicBlockId,
     body: BasicBlockId,
     latch: BasicBlockId,
     exit: BasicBlockId,
@@ -38,14 +39,6 @@ struct Candidate {
 enum NonZeroProof {
     PositiveOnTakenEdge,
     NeedsNonNegativeInduction,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct HeaderShape {
-    induction: LocalId,
-    body: BasicBlockId,
-    exit: BasicBlockId,
-    proof: NonZeroProof,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,15 +67,19 @@ impl MirPass for LoopOverwriteElim {
     ) -> Result<PreservedAnalyses, CompileError> {
         let symbols = program.symbols.clone();
         let effects = function_effects(program, &symbols);
-        let mut eliminated = 0usize;
-        for function in &mut program.functions {
-            eliminated += eliminate_function(function, &symbols, &effects)?;
-        }
-        if eliminated != 0 {
-            ctx.stats
-                .inc(self.info().name, "loops_rewritten", eliminated);
-        }
-        Ok(ChangeSet::cfg().preserved_if(eliminated != 0))
+        FunctionPassDriver::new(self.info(), AnalysisUsage::scev_loops()).run(
+            program,
+            ctx,
+            |function, analyses, counters| {
+                let eliminated = eliminate_function(function, &symbols, &effects, analyses)?;
+                counters.add("loops_rewritten", eliminated);
+                Ok(if eliminated != 0 {
+                    ChangeSet::cfg()
+                } else {
+                    ChangeSet::none()
+                })
+            },
+        )
     }
 }
 
@@ -90,45 +87,55 @@ fn eliminate_function(
     function: &mut MirFunction,
     symbols: &SymbolTable,
     effects: &BTreeMap<u32, FunctionEffects>,
+    analyses: &AnalysisSnapshot,
 ) -> Result<usize, CompileError> {
-    let pred_count = predecessor_counts(function)?;
-    let block_ids = function.blocks.ids().collect::<Vec<_>>();
-    let mut changed = 0usize;
-
-    for header in block_ids {
-        let Some(candidate) = find_candidate(function, symbols, effects, &pred_count, header)
-        else {
-            continue;
-        };
+    let candidates = analyses
+        .loops()
+        .loops
+        .iter()
+        .filter_map(|natural_loop| {
+            find_candidate(function, symbols, effects, analyses, natural_loop)
+        })
+        .collect::<Vec<_>>();
+    for candidate in &candidates {
         apply_candidate(function, candidate)?;
-        changed += 1;
     }
-
-    Ok(changed)
+    Ok(candidates.len())
 }
 
 fn find_candidate(
     function: &MirFunction,
     symbols: &SymbolTable,
     effects: &BTreeMap<u32, FunctionEffects>,
-    pred_count: &[usize],
-    header: BasicBlockId,
+    analyses: &AnalysisSnapshot,
+    natural_loop: &NaturalLoop,
 ) -> Option<Candidate> {
-    let header_block = function.blocks.get(header)?;
-    let shape = header_shape(header_block)?;
-    if shape.body == shape.exit || shape.body == header || shape.exit == header {
+    let counted = analyses.counted_loop(function, natural_loop)?;
+    let proof = match (
+        counted.predicate,
+        operand_const_i32(&counted.bound)?,
+        counted.step,
+    ) {
+        (MirBinaryOp::Ne, 0, -1) => NonZeroProof::NeedsNonNegativeInduction,
+        (MirBinaryOp::Gt, 0, -1) | (MirBinaryOp::Ge, 1, -1) => NonZeroProof::PositiveOnTakenEdge,
+        _ => return None,
+    };
+    if !counted.guard_suffix_is_exact
+        || natural_loop.blocks.len() != 3
+        || ![counted.header, counted.body, counted.latch]
+            .iter()
+            .all(|block| natural_loop.blocks.contains(block))
+        || analyses.cfg().predecessors(counted.body) != [counted.header]
+        || analyses.cfg().predecessors(counted.latch) != [counted.body]
+    {
         return None;
     }
-    if pred_count.get(block_index(function, shape.body).ok()?) != Some(&1) {
-        return None;
-    }
-
-    let body_block = function.blocks.get(shape.body)?;
+    let body_block = function.blocks.get(counted.body)?;
     let Terminator::Call {
         callee,
         args: _,
         destination,
-        target: latch,
+        target,
     } = &body_block.terminator
     else {
         return None;
@@ -145,29 +152,26 @@ fn find_candidate(
         return None;
     }
 
-    if *latch == header || *latch == shape.body || *latch == shape.exit {
+    if *target != counted.latch {
         return None;
     }
-    if pred_count.get(block_index(function, *latch).ok()?) != Some(&1) {
-        return None;
-    }
-    let latch_block = function.blocks.get(*latch)?;
-    if !matches!(&latch_block.terminator, Terminator::Goto(target) if *target == header) {
+    let latch_block = function.blocks.get(counted.latch)?;
+    if !matches!(&latch_block.terminator, Terminator::Goto(target) if *target == counted.header) {
         return None;
     }
     if !block_statements_are_local_and_side_effect_free(function, latch_block) {
         return None;
     }
-    let update_index = induction_decrement_index(latch_block, shape.induction)?;
-    if !loop_has_no_carried_local_state(body_block, latch_block, shape.induction, update_index) {
+    let update_index = induction_decrement_index(latch_block, counted.induction)?;
+    if !loop_has_no_carried_local_state(body_block, latch_block, counted.induction, update_index) {
         return None;
     }
-    if shape.proof == NonZeroProof::NeedsNonNegativeInduction
+    if proof == NonZeroProof::NeedsNonNegativeInduction
         && !induction_has_nonnegative_entry_def(
             function,
             symbols,
-            shape.induction,
-            *latch,
+            counted.induction,
+            counted.latch,
             update_index,
         )
     {
@@ -175,16 +179,15 @@ fn find_candidate(
     }
 
     Some(Candidate {
-        header,
-        body: shape.body,
-        latch: *latch,
-        exit: shape.exit,
-        induction: shape.induction,
+        body: counted.body,
+        latch: counted.latch,
+        exit: counted.exit,
+        induction: counted.induction,
         induction_update_index: update_index,
     })
 }
 
-fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(), CompileError> {
+fn apply_candidate(function: &mut MirFunction, candidate: &Candidate) -> Result<(), CompileError> {
     let Some(body) = function.blocks.get_mut(candidate.body) else {
         return Err(CompileError::new("internal error: invalid loop body"));
     };
@@ -200,94 +203,7 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
     };
     latch.terminator = Terminator::Goto(candidate.exit);
 
-    let _ = candidate.header;
     Ok(())
-}
-
-fn header_shape(block: &BasicBlock) -> Option<HeaderShape> {
-    let Terminator::SwitchBool {
-        discr,
-        false_target,
-        true_target,
-    } = &block.terminator
-    else {
-        return None;
-    };
-    let rvalue = local_def_in_block(block, operand_local(discr)?)?;
-    let Rvalue::Binary {
-        op,
-        lhs,
-        rhs,
-        ty: crate::hir::ScalarType::I32,
-    } = rvalue
-    else {
-        return None;
-    };
-    let (local, constant, op) = comparison_local_const(*op, lhs, rhs)?;
-    match (op, constant) {
-        (MirBinaryOp::Ne, 0) => Some(HeaderShape {
-            induction: local,
-            body: *true_target,
-            exit: *false_target,
-            proof: NonZeroProof::NeedsNonNegativeInduction,
-        }),
-        (MirBinaryOp::Eq, 0) => Some(HeaderShape {
-            induction: local,
-            body: *false_target,
-            exit: *true_target,
-            proof: NonZeroProof::NeedsNonNegativeInduction,
-        }),
-        (MirBinaryOp::Gt, 0) | (MirBinaryOp::Ge, 1) => Some(HeaderShape {
-            induction: local,
-            body: *true_target,
-            exit: *false_target,
-            proof: NonZeroProof::PositiveOnTakenEdge,
-        }),
-        (MirBinaryOp::Le, 0) | (MirBinaryOp::Lt, 1) => Some(HeaderShape {
-            induction: local,
-            body: *false_target,
-            exit: *true_target,
-            proof: NonZeroProof::PositiveOnTakenEdge,
-        }),
-        _ => None,
-    }
-}
-
-fn comparison_local_const(
-    op: MirBinaryOp,
-    lhs: &Operand,
-    rhs: &Operand,
-) -> Option<(LocalId, i32, MirBinaryOp)> {
-    if let (Some(local), Some(constant)) = (operand_local(lhs), operand_const_i32(rhs)) {
-        return Some((local, constant, op));
-    }
-    if let (Some(constant), Some(local)) = (operand_const_i32(lhs), operand_local(rhs)) {
-        return Some((local, constant, invert_comparison(op)));
-    }
-    None
-}
-
-fn invert_comparison(op: MirBinaryOp) -> MirBinaryOp {
-    match op {
-        MirBinaryOp::Lt => MirBinaryOp::Gt,
-        MirBinaryOp::Le => MirBinaryOp::Ge,
-        MirBinaryOp::Gt => MirBinaryOp::Lt,
-        MirBinaryOp::Ge => MirBinaryOp::Le,
-        other => other,
-    }
-}
-
-fn local_def_in_block(block: &BasicBlock, local: LocalId) -> Option<&Rvalue> {
-    block.statements.iter().rev().find_map(|statement| {
-        let Statement::Assign {
-            place: Place::Local(dst),
-            rvalue,
-        } = statement
-        else {
-            return None;
-        };
-        (*dst == local).then_some(rvalue)
-    })
 }
 
 fn call_is_readonly(callee: SymbolId, effects: &BTreeMap<u32, FunctionEffects>) -> bool {

@@ -667,6 +667,26 @@ fn scev_finds_normalized_counted_loop_control() {
 }
 
 #[test]
+fn counted_loop_accepts_call_edge_as_unique_external_entry() {
+    let (mut function, _induction) = counted_loop_function();
+    let call_result = push_local(&mut function.locals, "call_result", MirType::I32, None);
+    let Some(preheader) = function.blocks.get_mut(BasicBlockId::from_raw(0)) else {
+        panic!("missing counted-loop external predecessor");
+    };
+    preheader.terminator = Terminator::Call {
+        callee: SymbolId::from_raw(1),
+        args: Vec::new(),
+        destination: Some(Place::Local(call_result)),
+        target: BasicBlockId::from_raw(1),
+    };
+
+    let Some(counted) = test_counted_loop(&function) else {
+        panic!("call target should remain a valid unique loop entry");
+    };
+    assert_eq!(counted.preheader, BasicBlockId::from_raw(0));
+}
+
+#[test]
 fn counted_loop_normalizes_decreasing_and_non_unit_recurrences() {
     let (mut decreasing, _induction) = counted_loop_function();
     let Some(preheader) = decreasing.blocks.get_mut(BasicBlockId::from_raw(0)) else {

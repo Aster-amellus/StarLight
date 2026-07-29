@@ -97,8 +97,10 @@ impl LoopSimplifyForm {
 /// Normalized scalar control for one natural loop.
 ///
 /// `predicate` compares `induction` against `bound` on the edge entering
-/// `body`. Original operand order and branch polarity are retained so a
-/// transform can deliberately require a narrower source shape.
+/// `body`. `preheader` is the unique external predecessor; unlike
+/// [`LoopSimplifyForm`], this analysis does not require that predecessor to end
+/// in a plain `goto`. Original operand order and branch polarity are retained
+/// so a transform can deliberately require a narrower source shape.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CountedLoop {
     pub preheader: BasicBlockId,
@@ -225,7 +227,7 @@ pub fn analyze_counted_loop(
 ) -> Option<CountedLoop> {
     let latch = natural_loop.unique_latch()?;
     let loop_blocks = loop_block_set(natural_loop);
-    let preheader = unique_goto_preheader(function, cfg, natural_loop)?;
+    let preheader = unique_external_predecessor(cfg, natural_loop)?;
     let block = function.blocks.get(natural_loop.header)?;
     let Terminator::SwitchBool {
         discr,
