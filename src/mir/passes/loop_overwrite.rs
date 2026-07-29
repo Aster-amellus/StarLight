@@ -4,10 +4,11 @@ use crate::error::CompileError;
 use crate::hir::ConstValue;
 use crate::hir::symbol::{SymbolId, SymbolTable};
 use crate::mir::analysis::{FunctionEffectAnalysis, NaturalLoop};
-use crate::mir::core::expr::{const_i32, operand_const_i32, operand_local};
+use crate::mir::core::expr::{assign_i32_const, const_i32, operand_const_i32, operand_local};
 use crate::mir::core::loop_facts::{LoopExitFacts, LoopRegion, loop_defined_locals};
 use crate::mir::core::visit::{
-    statement_def_place, visit_statement_operands_mut, visit_terminator_operands_mut,
+    LocalAccessCounts, LocalDefinitionSite, visit_statement_operands_mut,
+    visit_terminator_operands_mut,
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -34,17 +35,6 @@ struct Candidate {
 enum NonZeroProof {
     PositiveOnTakenEdge,
     NeedsNonNegativeInduction,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DefSite {
-    Statement {
-        block: BasicBlockId,
-        statement: usize,
-    },
-    CallDestination {
-        block: BasicBlockId,
-    },
 }
 
 impl MirPass for LoopOverwriteElim {
@@ -84,12 +74,20 @@ fn eliminate_function(
     effects: &FunctionEffectAnalysis,
     analyses: &AnalysisSnapshot,
 ) -> Result<usize, CompileError> {
+    let local_counts = LocalAccessCounts::analyze(function);
     let candidates = analyses
         .loops()
         .loops
         .iter()
         .filter_map(|natural_loop| {
-            find_candidate(function, symbols, effects, analyses, natural_loop)
+            find_candidate(
+                function,
+                symbols,
+                effects,
+                analyses,
+                natural_loop,
+                &local_counts,
+            )
         })
         .collect::<Vec<_>>();
     for candidate in &candidates {
@@ -104,6 +102,7 @@ fn find_candidate(
     effects: &FunctionEffectAnalysis,
     analyses: &AnalysisSnapshot,
     natural_loop: &NaturalLoop,
+    local_counts: &LocalAccessCounts,
 ) -> Option<Candidate> {
     let counted = analyses.counted_loop(function, natural_loop)?;
     let proof = match (
@@ -174,6 +173,7 @@ fn find_candidate(
             counted.induction,
             counted.latch,
             update_index,
+            local_counts,
         )
     {
         return None;
@@ -198,10 +198,7 @@ fn apply_candidate(function: &mut MirFunction, candidate: &Candidate) -> Result<
         return Err(CompileError::new("internal error: invalid loop latch"));
     };
     replace_local_uses_with_const_one(latch, candidate.induction);
-    latch.statements[candidate.induction_update_index] = Statement::Assign {
-        place: Place::Local(candidate.induction),
-        rvalue: Rvalue::Use(const_i32(0)),
-    };
+    latch.statements[candidate.induction_update_index] = assign_i32_const(candidate.induction, 0);
     latch.terminator = Terminator::Goto(candidate.exit);
 
     Ok(())
@@ -300,32 +297,28 @@ fn induction_has_nonnegative_entry_def(
     induction: LocalId,
     latch: BasicBlockId,
     induction_update_index: usize,
+    local_counts: &LocalAccessCounts,
 ) -> bool {
     let nonnegative_call_dests = nonnegative_runtime_call_dests(function, symbols);
-    let defs = local_defs(function, induction);
-    let entry_defs = defs
-        .into_iter()
-        .filter(|def| {
-            *def != DefSite::Statement {
-                block: latch,
-                statement: induction_update_index,
-            }
-        })
-        .collect::<Vec<_>>();
-    if entry_defs.len() != 1 {
+    let Some(entry_def) = local_counts.unique_definition_where(induction, |def| {
+        def != LocalDefinitionSite::Statement {
+            block: latch,
+            index: induction_update_index,
+        }
+    }) else {
         return false;
-    }
-    match entry_defs[0] {
-        DefSite::Statement { block, statement } => {
+    };
+    match entry_def {
+        LocalDefinitionSite::Statement { block, index } => {
             let Some(block) = function.blocks.get(block) else {
                 return false;
             };
-            let Some(Statement::Assign { rvalue, .. }) = block.statements.get(statement) else {
+            let Some(Statement::Assign { rvalue, .. }) = block.statements.get(index) else {
                 return false;
             };
             rvalue_is_nonnegative_entry(rvalue, &nonnegative_call_dests)
         }
-        DefSite::CallDestination { block } => {
+        LocalDefinitionSite::Call { block } => {
             let Some(block) = function.blocks.get(block) else {
                 return false;
             };
@@ -373,30 +366,6 @@ fn nonnegative_runtime_call_dests(
 
 fn runtime_call_returns_nonnegative(symbols: &SymbolTable, callee: SymbolId) -> bool {
     symbols.function_contract(callee).returns_nonnegative
-}
-
-fn local_defs(function: &MirFunction, local: LocalId) -> Vec<DefSite> {
-    let mut defs = Vec::new();
-    for (block_id, block) in function.blocks.iter() {
-        for (statement_index, statement) in block.statements.iter().enumerate() {
-            if matches!(statement_def_place(statement), Some(Place::Local(dst)) if *dst == local) {
-                defs.push(DefSite::Statement {
-                    block: block_id,
-                    statement: statement_index,
-                });
-            }
-        }
-        if matches!(
-            &block.terminator,
-            Terminator::Call {
-                destination: Some(Place::Local(dst)),
-                ..
-            } if *dst == local
-        ) {
-            defs.push(DefSite::CallDestination { block: block_id });
-        }
-    }
-    defs
 }
 
 fn replace_local_uses_with_const_one(block: &mut BasicBlock, local: LocalId) {

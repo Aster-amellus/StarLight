@@ -10,7 +10,7 @@ use crate::mir::core::expr::{
     copy_local, local_address_is_taken,
 };
 use crate::mir::core::loop_facts::{LoopExitFacts, LoopRegion, local_defined_in_blocks};
-use crate::mir::core::visit::statement_defines_local;
+use crate::mir::core::visit::{LocalAccessCounts, LocalDefinitionSite};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
@@ -62,6 +62,7 @@ fn optimize_function(
     counters: &mut PassCounters,
 ) -> Result<ChangeSet, CompileError> {
     let mut exit_facts = None;
+    let local_counts = LocalAccessCounts::analyze(function);
     for natural_loop in &analyses.loops().loops {
         counters.inc("loops_seen");
 
@@ -75,7 +76,7 @@ fn optimize_function(
             continue;
         }
 
-        match prove_rewrite(function, analyses, shape, &mut exit_facts) {
+        match prove_rewrite(function, analyses, shape, &local_counts, &mut exit_facts) {
             Ok(rewrite) => {
                 let repair_count = usize::from(rewrite.live_remainder)
                     + usize::from(rewrite.live_induction)
@@ -200,6 +201,7 @@ fn prove_rewrite(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
     shape: RecurrenceShape,
+    local_counts: &LocalAccessCounts,
     exit_facts: &mut Option<LoopExitFacts>,
 ) -> Result<CollapseRewrite, CollapseReject> {
     // For a self-edge the executable loop body is exactly the header. Derive
@@ -253,6 +255,7 @@ fn prove_rewrite(
         analyses,
         loop_blocks: &loop_blocks,
         header: shape.header,
+        local_counts,
     };
     let (start_definition, _) = entry_trace
         .definition(shape.induction)
@@ -334,6 +337,7 @@ struct EntryDefinitionTrace<'a> {
     analyses: &'a AnalysisSnapshot,
     loop_blocks: &'a HashSet<BasicBlockId>,
     header: BasicBlockId,
+    local_counts: &'a LocalAccessCounts,
 }
 
 impl EntryDefinitionTrace<'_> {
@@ -344,6 +348,7 @@ impl EntryDefinitionTrace<'_> {
             self.loop_blocks,
             self.header,
             local,
+            self.local_counts,
         )
     }
 
@@ -423,41 +428,23 @@ fn unique_dominating_outside_rvalue<'a>(
     loop_blocks: &HashSet<BasicBlockId>,
     header: BasicBlockId,
     local: LocalId,
+    local_counts: &LocalAccessCounts,
 ) -> Option<(BasicBlockId, &'a Rvalue)> {
-    let mut definition = None;
-
-    for (block_id, block) in function.blocks.iter() {
-        if loop_blocks.contains(&block_id) {
-            continue;
-        }
-        for statement in &block.statements {
-            if !statement_defines_local(statement, local) {
-                continue;
-            }
-            let Statement::Assign {
-                place: Place::Local(actual),
-                rvalue,
-            } = statement
-            else {
-                return None;
-            };
-            if *actual != local || definition.is_some() {
-                return None;
-            }
-            definition = Some((block_id, rvalue));
-        }
-        if matches!(
-            &block.terminator,
-            Terminator::Call {
-                destination: Some(Place::Local(destination)),
-                ..
-            } if *destination == local
-        ) {
-            return None;
-        }
+    let LocalDefinitionSite::Statement { block, index } =
+        local_counts.unique_definition_where(local, |site| !loop_blocks.contains(&site.block()))?
+    else {
+        return None;
+    };
+    let Statement::Assign {
+        place: Place::Local(actual),
+        rvalue,
+    } = function.blocks.get(block)?.statements.get(index)?
+    else {
+        return None;
+    };
+    if *actual != local {
+        return None;
     }
-
-    let (block, rvalue) = definition?;
     analyses
         .dom()
         .dominates(block, header)

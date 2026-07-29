@@ -7,12 +7,14 @@ use crate::mir::analysis::alias::MemoryBase;
 use crate::mir::analysis::scev::ScevValue;
 use crate::mir::analysis::{LoopId, NaturalLoop};
 use crate::mir::core::expr::{
-    binary_i32, const_i32, copy_local, local_address_is_taken, operand_const_i32, operand_local,
+    assign_copy, assign_i32_binary, assign_i32_const, const_i32, copy_local,
+    local_address_is_taken, operand_const_i32, operand_local,
 };
 use crate::mir::core::loop_facts::{LoopExitFacts, LoopRegion, loop_defined_locals};
 use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm};
 use crate::mir::core::visit::{
-    LocalAccessCounts, statement_def_place, statement_reads_local, terminator_reads_local,
+    LocalAccessCounts, LocalDefinitionSite, statement_def_place, statement_reads_local,
+    terminator_reads_local,
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -288,6 +290,7 @@ fn plan_rewrite(
         &counted,
         &domains,
         &region,
+        local_counts,
         &mut runtime_bounds,
     ) {
         return Err(Reject::Effects);
@@ -483,7 +486,7 @@ fn parse_loop_domain(
     if !induction_update_is_closed(function, &control, local_counts) {
         return None;
     }
-    let upper = stable_bound(function, counted, &control.bound)?;
+    let upper = stable_bound(function, counted, local_counts, &control.bound)?;
     Some(LoopDomain {
         loop_id,
         header: natural_loop.header,
@@ -573,6 +576,7 @@ fn resolve_lower_bound(
 fn stable_bound(
     function: &MirFunction,
     counted: &RepeatLoop,
+    local_counts: &LocalAccessCounts,
     operand: &Operand,
 ) -> Option<StableBound> {
     if let Some(value) = operand_const_i32(operand) {
@@ -580,13 +584,18 @@ fn stable_bound(
     }
     let mut local = operand_local(operand)?;
     for _ in 0..5 {
-        let definitions = definitions_in_blocks(function, local, &counted.blocks);
+        let definitions = local_counts
+            .definition_sites(local)
+            .iter()
+            .copied()
+            .filter(|site| counted.blocks.contains(&site.block()))
+            .collect::<Vec<_>>();
         match definitions.as_slice() {
             [] => {
                 return (!local_address_is_taken(function, local))
                     .then_some(StableBound::Local(local));
             }
-            [(block, index)] => {
+            [LocalDefinitionSite::Statement { block, index }] => {
                 let statement = function.blocks.get(*block)?.statements.get(*index)?;
                 let Statement::Assign {
                     rvalue: Rvalue::Use(value),
@@ -604,35 +613,6 @@ fn stable_bound(
         }
     }
     None
-}
-
-fn definitions_in_blocks(
-    function: &MirFunction,
-    local: LocalId,
-    blocks: &HashSet<BasicBlockId>,
-) -> Vec<(BasicBlockId, usize)> {
-    let mut definitions = Vec::new();
-    for block_id in blocks {
-        let Some(block) = function.blocks.get(*block_id) else {
-            continue;
-        };
-        for (index, statement) in block.statements.iter().enumerate() {
-            if matches!(statement_def_place(statement), Some(Place::Local(dst)) if *dst == local) {
-                definitions.push((*block_id, index));
-            }
-        }
-        if matches!(
-            block.terminator,
-            Terminator::Call {
-                destination: Some(Place::Local(dst)),
-                ..
-            } if dst == local
-        ) {
-            definitions.push((*block_id, block.statements.len()));
-        }
-    }
-    definitions.sort_by_key(|(block, index)| (block.raw(), *index));
-    definitions
 }
 
 fn find_rect_reset(
@@ -761,6 +741,7 @@ fn iteration_effects_are_closed(
     counted: &RepeatLoop,
     domains: &[LoopDomain],
     region: &RectRegion,
+    local_counts: &LocalAccessCounts,
     runtime_bounds: &mut BTreeMap<LocalId, i32>,
 ) -> bool {
     for block_id in &counted.blocks {
@@ -827,9 +808,9 @@ fn iteration_effects_are_closed(
             }
         }
     }
-    runtime_bounds
-        .iter()
-        .all(|(local, _)| bound_is_available_at_preheader(function, analyses, counted, *local))
+    runtime_bounds.iter().all(|(local, _)| {
+        bound_is_available_at_preheader(function, analyses, counted, local_counts, *local)
+    })
 }
 
 fn operand_has_direct_memory(operand: &Operand) -> bool {
@@ -1047,10 +1028,14 @@ fn bound_is_available_at_preheader(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
     counted: &RepeatLoop,
+    local_counts: &LocalAccessCounts,
     local: LocalId,
 ) -> bool {
     if local_address_is_taken(function, local)
-        || !definitions_in_blocks(function, local, &counted.blocks).is_empty()
+        || local_counts
+            .definition_sites(local)
+            .iter()
+            .any(|site| counted.blocks.contains(&site.block()))
     {
         return false;
     }
@@ -1060,32 +1045,18 @@ fn bound_is_available_at_preheader(
     if decl.kind == LocalKind::Param {
         return true;
     }
-    let mut definitions = Vec::new();
-    for (block_id, block) in function.blocks.iter() {
-        for (statement_index, statement) in block.statements.iter().enumerate() {
-            if matches!(statement_def_place(statement), Some(Place::Local(dst)) if *dst == local) {
-                definitions.push((block_id, statement_index));
-            }
-        }
-        if matches!(
-            block.terminator,
-            Terminator::Call {
-                destination: Some(Place::Local(dst)),
-                ..
-            } if dst == local
-        ) {
-            definitions.push((block_id, block.statements.len()));
-        }
-    }
-    let [(definition_block, definition_statement)] = definitions.as_slice() else {
+    let [definition] = local_counts.definition_sites(local) else {
         return false;
     };
-    if *definition_block == counted.preheader {
-        *definition_statement < counted.seed_statement
+    if definition.block() == counted.preheader {
+        matches!(
+            definition,
+            LocalDefinitionSite::Statement { index, .. } if *index < counted.seed_statement
+        )
     } else {
         analyses
             .dom()
-            .dominates(*definition_block, counted.preheader)
+            .dominates(definition.block(), counted.preheader)
     }
 }
 
@@ -1109,45 +1080,43 @@ fn apply_rewrite(function: &mut MirFunction, rewrite: &Rewrite) -> Result<(), Co
     // its declared object. If any upper bound exceeds an extent, guard=0
     // preserves the original seed and therefore the entire original loop.
     for (bound_local, runtime_bound) in &bound_checks {
-        statements.push(Statement::Assign {
-            place: Place::Local(*bound_local),
-            rvalue: binary_i32(
-                MirBinaryOp::Le,
-                copy_local(runtime_bound.local),
-                const_i32(runtime_bound.extent),
-            ),
-        });
+        statements.push(assign_i32_binary(
+            *bound_local,
+            MirBinaryOp::Le,
+            copy_local(runtime_bound.local),
+            const_i32(runtime_bound.extent),
+        ));
     }
     if let Some((first, rest)) = bound_checks.split_first() {
-        statements.push(Statement::Assign {
-            place: Place::Local(guard),
-            rvalue: Rvalue::Use(copy_local(first.0)),
-        });
+        statements.push(assign_copy(guard, first.0));
         for (bound, _) in rest {
-            statements.push(Statement::Assign {
-                place: Place::Local(guard),
-                rvalue: binary_i32(MirBinaryOp::BitAnd, copy_local(guard), copy_local(*bound)),
-            });
+            statements.push(assign_i32_binary(
+                guard,
+                MirBinaryOp::BitAnd,
+                copy_local(guard),
+                copy_local(*bound),
+            ));
         }
     } else {
-        statements.push(Statement::Assign {
-            place: Place::Local(guard),
-            rvalue: Rvalue::Use(const_i32(1)),
-        });
+        statements.push(assign_i32_const(guard, 1));
     }
-    statements.push(Statement::Assign {
-        place: Place::Local(seed),
-        rvalue: binary_i32(MirBinaryOp::Mul, copy_local(guard), const_i32(delta)),
-    });
+    statements.push(assign_i32_binary(
+        seed,
+        MirBinaryOp::Mul,
+        copy_local(guard),
+        const_i32(delta),
+    ));
     let induction_seed = if rewrite.start == 0 {
-        Rvalue::Use(copy_local(seed))
+        assign_copy(rewrite.induction, seed)
     } else {
-        binary_i32(MirBinaryOp::Add, const_i32(rewrite.start), copy_local(seed))
+        assign_i32_binary(
+            rewrite.induction,
+            MirBinaryOp::Add,
+            const_i32(rewrite.start),
+            copy_local(seed),
+        )
     };
-    statements.push(Statement::Assign {
-        place: Place::Local(rewrite.induction),
-        rvalue: induction_seed,
-    });
+    statements.push(induction_seed);
 
     let preheader = function
         .blocks

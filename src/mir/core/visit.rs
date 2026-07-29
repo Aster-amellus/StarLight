@@ -1,5 +1,7 @@
 use crate::hir::symbol::SymbolId;
-use crate::mir::{LocalId, MirFunction, Operand, Place, Rvalue, Statement, Terminator};
+use crate::mir::{
+    BasicBlockId, LocalId, MirFunction, Operand, Place, Rvalue, Statement, Terminator,
+};
 
 /// Function-wide direct local definition and value-use counts.
 ///
@@ -7,20 +9,32 @@ use crate::mir::{LocalId, MirFunction, Operand, Place, Rvalue, Statement, Termin
 /// destinations. Indexed writes define memory, not the local used to form
 /// their address. Uses follow the same address/value contexts as MIR liveness.
 pub struct LocalAccessCounts {
-    definitions: Vec<usize>,
+    definitions: Vec<Vec<LocalDefinitionSite>>,
     uses: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalDefinitionSite {
+    Statement { block: BasicBlockId, index: usize },
+    Call { block: BasicBlockId },
 }
 
 impl LocalAccessCounts {
     pub fn analyze(function: &MirFunction) -> Self {
         let mut counts = Self {
-            definitions: vec![0; function.locals.len()],
+            definitions: vec![Vec::new(); function.locals.len()],
             uses: vec![0; function.locals.len()],
         };
-        for (_, block) in function.blocks.iter() {
-            for statement in &block.statements {
+        for (block_id, block) in function.blocks.iter() {
+            for (index, statement) in block.statements.iter().enumerate() {
                 if let Some(Place::Local(local)) = statement_def_place(statement) {
-                    increment_local_count(&mut counts.definitions, *local);
+                    counts.push_definition(
+                        *local,
+                        LocalDefinitionSite::Statement {
+                            block: block_id,
+                            index,
+                        },
+                    );
                 }
                 visit_statement_use_locals(statement, &mut |local| {
                     increment_local_count(&mut counts.uses, local);
@@ -31,7 +45,7 @@ impl LocalAccessCounts {
                 ..
             } = &block.terminator
             {
-                increment_local_count(&mut counts.definitions, *local);
+                counts.push_definition(*local, LocalDefinitionSite::Call { block: block_id });
             }
             visit_terminator_use_locals(&block.terminator, &mut |local| {
                 increment_local_count(&mut counts.uses, local);
@@ -43,8 +57,29 @@ impl LocalAccessCounts {
     pub fn definition_count(&self, local: LocalId) -> usize {
         self.definitions
             .get(local.raw() as usize)
-            .copied()
+            .map(Vec::len)
             .unwrap_or(0)
+    }
+
+    pub(crate) fn definition_sites(&self, local: LocalId) -> &[LocalDefinitionSite] {
+        self.definitions
+            .get(local.raw() as usize)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub(crate) fn unique_definition_where(
+        &self,
+        local: LocalId,
+        mut predicate: impl FnMut(LocalDefinitionSite) -> bool,
+    ) -> Option<LocalDefinitionSite> {
+        let mut matches = self
+            .definition_sites(local)
+            .iter()
+            .copied()
+            .filter(|site| predicate(*site));
+        let definition = matches.next()?;
+        matches.next().is_none().then_some(definition)
     }
 
     pub fn use_count(&self, local: LocalId) -> usize {
@@ -53,6 +88,20 @@ impl LocalAccessCounts {
 
     pub fn is_single_def_single_use(&self, local: LocalId) -> bool {
         self.definition_count(local) == 1 && self.use_count(local) == 1
+    }
+
+    fn push_definition(&mut self, local: LocalId, site: LocalDefinitionSite) {
+        if let Some(sites) = self.definitions.get_mut(local.raw() as usize) {
+            sites.push(site);
+        }
+    }
+}
+
+impl LocalDefinitionSite {
+    pub(crate) const fn block(self) -> BasicBlockId {
+        match self {
+            Self::Statement { block, .. } | Self::Call { block } => block,
+        }
     }
 }
 
