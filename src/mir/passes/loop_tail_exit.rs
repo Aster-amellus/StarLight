@@ -16,8 +16,8 @@ use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram,
-    MirType, Operand, Place, Rvalue, Statement, Terminator,
+    BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, MirType, Operand,
+    Place, Rvalue, Statement, Terminator,
 };
 
 pub struct LoopTailExit;
@@ -747,24 +747,9 @@ fn apply_tight_bound(
 ) -> Result<(), CompileError> {
     validate_tight_bound_capture(function, rewrite)?;
 
-    let selected_bound = function.locals.push(LocalDecl {
-        name: Some("tail_exit_selected_bound".to_string()),
-        ty: MirType::I32,
-        object: None,
-        kind: LocalKind::Temp,
-    });
-    let loop_bound = function.locals.push(LocalDecl {
-        name: Some("tail_exit_bound".to_string()),
-        ty: MirType::I32,
-        object: None,
-        kind: LocalKind::Temp,
-    });
-    let choose_tight = function.locals.push(LocalDecl {
-        name: Some("tail_exit_bound_cmp".to_string()),
-        ty: MirType::I32,
-        object: None,
-        kind: LocalKind::Temp,
-    });
+    let selected_bound = function.push_named_temp("tail_exit_selected_bound", MirType::I32);
+    let loop_bound = function.push_named_temp("tail_exit_bound", MirType::I32);
+    let choose_tight = function.push_named_temp("tail_exit_bound_cmp", MirType::I32);
 
     let preheader_statements = {
         let preheader = function

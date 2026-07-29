@@ -30,6 +30,16 @@ pub struct MirFunction {
     pub entry: BasicBlockId,
 }
 
+impl MirFunction {
+    pub(crate) fn push_temp(&mut self, ty: MirType) -> LocalId {
+        self.locals.push(LocalDecl::temp(ty))
+    }
+
+    pub(crate) fn push_named_temp(&mut self, name: impl Into<String>, ty: MirType) -> LocalId {
+        self.locals.push(LocalDecl::named_temp(name, ty))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MirType {
     Void,
@@ -54,6 +64,13 @@ impl MirType {
             ValueType::Scalar(ScalarType::I32) => Self::I32,
             ValueType::Scalar(ScalarType::F32) => Self::F32,
             ValueType::Pointer { pointee } => Self::Pointer { pointee },
+        }
+    }
+
+    pub(crate) fn from_scalar(ty: ScalarType) -> Self {
+        match ty {
+            ScalarType::I32 => Self::I32,
+            ScalarType::F32 => Self::F32,
         }
     }
 
@@ -111,6 +128,24 @@ pub struct LocalDecl {
     pub ty: MirType,
     pub object: Option<MirObjectType>,
     pub kind: LocalKind,
+}
+
+impl LocalDecl {
+    pub(crate) fn temp(ty: MirType) -> Self {
+        Self {
+            name: None,
+            ty,
+            object: None,
+            kind: LocalKind::Temp,
+        }
+    }
+
+    pub(crate) fn named_temp(name: impl Into<String>, ty: MirType) -> Self {
+        Self {
+            name: Some(name.into()),
+            ..Self::temp(ty)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

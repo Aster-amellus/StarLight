@@ -31,8 +31,8 @@ use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram,
-    MirType, Operand, Place, Rvalue, Statement, Terminator,
+    BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, MirType, Operand,
+    Place, Rvalue, Statement, Terminator,
 };
 
 pub struct LoopUnrollAndJam;
@@ -1230,35 +1230,6 @@ fn float_locals_in_blocks(function: &MirFunction, blocks: &HashSet<BasicBlockId>
         .count()
 }
 
-fn push_i32_temp(function: &mut MirFunction) -> LocalId {
-    function.locals.push(LocalDecl {
-        name: None,
-        ty: MirType::I32,
-        object: None,
-        kind: LocalKind::Temp,
-    })
-}
-
-fn push_f32_temp(function: &mut MirFunction) -> LocalId {
-    function.locals.push(LocalDecl {
-        name: None,
-        ty: MirType::F32,
-        object: None,
-        kind: LocalKind::Temp,
-    })
-}
-
-fn push_f32_pointer_temp(function: &mut MirFunction) -> LocalId {
-    function.locals.push(LocalDecl {
-        name: None,
-        ty: MirType::Pointer {
-            pointee: ScalarType::F32,
-        },
-        object: None,
-        kind: LocalKind::Temp,
-    })
-}
-
 fn build_pointwise_jammed_inner_body<const LANES: usize>(
     candidate: &PointwiseCandidate,
     shared_value: LocalId,
@@ -1421,16 +1392,16 @@ fn apply_reduction_candidate(
         ));
     }
 
-    let lane_one_index = push_i32_temp(function);
-    let lane_two_index = push_i32_temp(function);
-    let lane_three_index = push_i32_temp(function);
-    let lane_one_accumulator = push_i32_temp(function);
-    let lane_two_accumulator = push_i32_temp(function);
-    let lane_three_accumulator = push_i32_temp(function);
-    let shared_value = push_i32_temp(function);
+    let lane_one_index = function.push_temp(MirType::I32);
+    let lane_two_index = function.push_temp(MirType::I32);
+    let lane_three_index = function.push_temp(MirType::I32);
+    let lane_one_accumulator = function.push_temp(MirType::I32);
+    let lane_two_accumulator = function.push_temp(MirType::I32);
+    let lane_three_accumulator = function.push_temp(MirType::I32);
+    let shared_value = function.push_temp(MirType::I32);
     // The factor-two cleanup needs its own single-definition index. Reusing
     // lane_one_index would make the later cursor coalescer reject both paths.
-    let cleanup_lane_one_index = push_i32_temp(function);
+    let cleanup_lane_one_index = function.push_temp(MirType::I32);
 
     let base = function.blocks.next_id().raw();
     let block_id = |offset: u32| {
@@ -1706,29 +1677,37 @@ fn apply_pointwise_candidate(
         ));
     }
 
-    let lane_one_index = push_i32_temp(function);
-    let lane_two_index = push_i32_temp(function);
-    let lane_three_index = push_i32_temp(function);
-    let cleanup_lane_one_index = push_i32_temp(function);
-    let shared_value = push_f32_temp(function);
+    let lane_one_index = function.push_temp(MirType::I32);
+    let lane_two_index = function.push_temp(MirType::I32);
+    let lane_three_index = function.push_temp(MirType::I32);
+    let cleanup_lane_one_index = function.push_temp(MirType::I32);
+    let shared_value = function.push_temp(MirType::F32);
     // PERF: A[j + lane][i] is invariant in k. Materializing the four factors
     // in the grouped preheader turns the hot factor-four body from nine loads
     // into the intended five (four destination loads plus one shared B[i][k]
     // load). The same four FPR temporaries are reused by the disjoint pair-tail
     // path, keeping the pressure bound checked by the matcher exact.
-    let lane_zero_factor = push_f32_temp(function);
-    let lane_one_factor = push_f32_temp(function);
-    let lane_two_factor = push_f32_temp(function);
-    let lane_three_factor = push_f32_temp(function);
+    let lane_zero_factor = function.push_temp(MirType::F32);
+    let lane_one_factor = function.push_temp(MirType::F32);
+    let lane_two_factor = function.push_temp(MirType::F32);
+    let lane_three_factor = function.push_temp(MirType::F32);
     // PERF: The exact matrix proof permits four independent destination
     // cursors. Seed them outside k and advance each by four bytes after its
     // store, instead of rebuilding `base + row_offset + k * 4` in every lane
     // and iteration. Together with the shared-source cursor this costs five
     // pointer adds per four rows, versus eight in four scalar k loops.
-    let lane_one_address = push_f32_pointer_temp(function);
-    let lane_two_address = push_f32_pointer_temp(function);
-    let lane_three_address = push_f32_pointer_temp(function);
-    let common_cursor = push_f32_pointer_temp(function);
+    let lane_one_address = function.push_temp(MirType::Pointer {
+        pointee: ScalarType::F32,
+    });
+    let lane_two_address = function.push_temp(MirType::Pointer {
+        pointee: ScalarType::F32,
+    });
+    let lane_three_address = function.push_temp(MirType::Pointer {
+        pointee: ScalarType::F32,
+    });
+    let common_cursor = function.push_temp(MirType::Pointer {
+        pointee: ScalarType::F32,
+    });
 
     let base = function.blocks.next_id().raw();
     let block_id = |offset: u32| {

@@ -21,8 +21,8 @@ use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram,
-    MirType, Operand, Place, Rvalue, Statement, Terminator,
+    BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, MirType, Operand,
+    Place, Rvalue, Statement, Terminator,
 };
 
 /// Versions a canonical odd-square stencil into boundary-checked and interior paths.
@@ -971,15 +971,6 @@ fn loop_blocks(natural_loop: &NaturalLoop) -> HashSet<BasicBlockId> {
     natural_loop.blocks.iter().copied().collect()
 }
 
-fn push_i32_temp(function: &mut MirFunction, name: &str) -> LocalId {
-    function.locals.push(LocalDecl {
-        name: Some(name.to_string()),
-        ty: MirType::I32,
-        object: None,
-        kind: LocalKind::Temp,
-    })
-}
-
 fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(), CompileError> {
     let kr_header = clone_block(function, candidate.kr_header)?;
     let mut kc_preheader = clone_block(function, candidate.kc_preheader)?;
@@ -988,9 +979,9 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
     let kc_latch = clone_block(function, candidate.kc_latch)?;
     let kr_latch = clone_block(function, candidate.kr_latch)?;
 
-    let condition = push_i32_temp(function, &candidate.marker_name);
-    let upper = push_i32_temp(function, ".stencil.interior.upper");
-    let scratch = push_i32_temp(function, ".stencil.interior.scratch");
+    let condition = function.push_named_temp(candidate.marker_name.as_str(), MirType::I32);
+    let upper = function.push_named_temp(".stencil.interior.upper", MirType::I32);
+    let scratch = function.push_named_temp(".stencil.interior.scratch", MirType::I32);
 
     // LICM may have moved row-only guard comparisons into the kc preheader.
     // Their unique-use proof above makes them dead on the branch-free copy.

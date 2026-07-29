@@ -15,8 +15,8 @@ use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
 use crate::mir::passes::framework::{AnalysisSnapshot, AnalysisUsage, ChangeSet, PassInfo};
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram,
-    MirType, Operand, Place, Rvalue, Statement, Terminator,
+    BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, MirType, Operand,
+    Place, Rvalue, Statement, Terminator,
 };
 
 const MAX_PROJECTED_MIR_INTEGER_PRESSURE: usize = 20;
@@ -320,12 +320,7 @@ fn rewrite_candidate(
     function: &mut MirFunction,
     candidate: &Candidate,
 ) -> Result<(), CompileError> {
-    let carry = function.locals.push(LocalDecl {
-        name: Some("loop.carry".to_string()),
-        ty: MirType::I32,
-        object: None,
-        kind: LocalKind::Temp,
-    });
+    let carry = function.push_named_temp("loop.carry", MirType::I32);
     let seed_id = function.blocks.next_id();
 
     let body = function

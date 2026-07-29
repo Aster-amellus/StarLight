@@ -196,8 +196,7 @@ mod tests {
     use crate::collection::Arena;
     use crate::hir::{FunctionSig, HirType, SymbolId};
     use crate::mir::{
-        BasicBlock, BasicBlockId, LocalDecl, LocalKind, MirFunction, MirType, Operand, Place,
-        Terminator,
+        BasicBlock, BasicBlockId, LocalDecl, MirFunction, MirType, Operand, Place, Terminator,
     };
 
     use crate::mir::analysis::Cfg;
@@ -207,12 +206,7 @@ mod tests {
     #[test]
     fn call_destination_kills_the_incoming_value_after_argument_reads() {
         let mut locals = Arena::new();
-        let value = locals.push(LocalDecl {
-            name: Some("value".to_string()),
-            ty: MirType::I32,
-            object: None,
-            kind: LocalKind::Temp,
-        });
+        let value = locals.push(LocalDecl::named_temp("value", MirType::I32));
         let mut blocks = Arena::new();
         blocks.push(BasicBlock {
             statements: Vec::new(),

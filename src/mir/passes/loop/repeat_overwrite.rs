@@ -19,8 +19,8 @@ use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
 use crate::mir::{
-    BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirObjectType,
-    MirProgram, MirType, Operand, Place, Rvalue, Statement, Terminator,
+    BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, MirObjectType, MirProgram, MirType,
+    Operand, Place, Rvalue, Statement, Terminator,
 };
 
 type GlobalObjects = BTreeMap<u32, MirObjectType>;
@@ -1155,26 +1155,11 @@ fn apply_rewrite(function: &mut MirFunction, rewrite: &Rewrite) -> Result<(), Co
 
     let mut bound_checks = Vec::new();
     for runtime_bound in &rewrite.runtime_bounds {
-        let local = function.locals.push(LocalDecl {
-            name: Some(".repeat.overwrite.bound".to_string()),
-            ty: MirType::I32,
-            object: None,
-            kind: LocalKind::Temp,
-        });
+        let local = function.push_named_temp(".repeat.overwrite.bound", MirType::I32);
         bound_checks.push((local, *runtime_bound));
     }
-    let guard = function.locals.push(LocalDecl {
-        name: Some(".repeat.overwrite.guard".to_string()),
-        ty: MirType::I32,
-        object: None,
-        kind: LocalKind::Temp,
-    });
-    let seed = function.locals.push(LocalDecl {
-        name: Some(".repeat.overwrite.seed".to_string()),
-        ty: MirType::I32,
-        object: None,
-        kind: LocalKind::Temp,
-    });
+    let guard = function.push_named_temp(".repeat.overwrite.guard", MirType::I32);
+    let seed = function.push_named_temp(".repeat.overwrite.seed", MirType::I32);
 
     let mut statements = Vec::new();
     // The conjunction is true only when every proven rectangular access fits

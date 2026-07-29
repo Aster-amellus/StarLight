@@ -5,8 +5,7 @@ use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::framework::{ChangeSet, PassInfo};
 use crate::mir::{
-    BasicBlock, LocalDecl, LocalId, LocalKind, MirProgram, MirType, Operand, Place, Rvalue,
-    Statement,
+    BasicBlock, LocalDecl, LocalId, MirProgram, MirType, Operand, Place, Rvalue, Statement,
 };
 
 pub struct ReuseUpdateStoreAddress;
@@ -47,14 +46,12 @@ fn rewrite_block(
         if let Some(update) =
             update_store_pattern(block.statements.get(index), block.statements.get(index + 1))
         {
-            let addr = locals.push(LocalDecl {
-                name: Some("update.addr".to_string()),
-                ty: MirType::Pointer {
+            let addr = locals.push(LocalDecl::named_temp(
+                "update.addr",
+                MirType::Pointer {
                     pointee: update.element,
                 },
-                object: None,
-                kind: LocalKind::Temp,
-            });
+            ));
             rewritten.push(Statement::Assign {
                 place: Place::Local(addr),
                 rvalue: Rvalue::AddressOf(update.place.clone()),

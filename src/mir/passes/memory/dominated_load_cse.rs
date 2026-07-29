@@ -12,8 +12,8 @@ use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirFunction, MirProgram, MirType,
-    Operand, Place, Rvalue, Statement, Terminator,
+    BasicBlock, BasicBlockId, LocalId, MirFunction, MirProgram, MirType, Operand, Place, Rvalue,
+    Statement, Terminator,
 };
 
 /// Reuses a scalar-global load when an equal MemorySSA version already has a
@@ -498,15 +498,7 @@ fn materialize_or_reuse(
         return Some(local);
     }
 
-    let local = function.locals.push(LocalDecl {
-        name: Some("dom.load.cse".to_string()),
-        ty: match scalar {
-            ScalarType::I32 => MirType::I32,
-            ScalarType::F32 => MirType::F32,
-        },
-        object: None,
-        kind: LocalKind::Temp,
-    });
+    let local = function.push_named_temp("dom.load.cse", MirType::from_scalar(scalar));
     // PERF: The first load keeps its original MemorySSA version but receives
     // a named scalar value. Dominated equal-stamp uses become copies, removing
     // address materialization and LSU traffic without extending through a

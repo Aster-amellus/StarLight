@@ -593,12 +593,7 @@ impl<'a> FunctionBuilder<'a> {
     }
 
     fn new_temp(&mut self, ty: MirType) -> LocalId {
-        self.locals.push(LocalDecl {
-            name: None,
-            ty,
-            object: None,
-            kind: LocalKind::Temp,
-        })
+        self.locals.push(LocalDecl::temp(ty))
     }
 
     fn copy_local(&self, local: LocalId, ty: ValueType) -> TypedOperand {

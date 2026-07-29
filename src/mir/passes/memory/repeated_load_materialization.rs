@@ -18,8 +18,8 @@ use crate::mir::passes::framework::{
 };
 use crate::mir::passes::memory_common::{local_uses_in_operand, local_uses_in_place};
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirFunction, MirProgram, MirType,
-    Operand, Place, Rvalue, Statement, Terminator,
+    BasicBlock, BasicBlockId, LocalId, MirFunction, MirProgram, MirType, Operand, Place, Rvalue,
+    Statement, Terminator,
 };
 
 pub struct MaterializeRepeatedLoads;
@@ -607,7 +607,7 @@ fn rewrite_operand_load(
             rewrite_place_address_loads(function, place, ctx);
             return;
         }
-        let local = push_temp(function, "load.cse", scalar);
+        let local = function.push_named_temp("load.cse", MirType::from_scalar(scalar));
         ctx.out.push(Statement::Assign {
             place: Place::Local(local),
             rvalue: Rvalue::Use(Operand::Copy(place.clone())),
@@ -694,16 +694,4 @@ fn kill_address_write(
         let killed_by_alias = alias.key_may_alias_address(&cached.version.key, address);
         !killed_by_local && !killed_by_alias
     });
-}
-
-fn push_temp(function: &mut MirFunction, name: &str, scalar: ScalarType) -> LocalId {
-    function.locals.push(LocalDecl {
-        name: Some(name.to_string()),
-        ty: match scalar {
-            ScalarType::I32 => MirType::I32,
-            ScalarType::F32 => MirType::F32,
-        },
-        object: None,
-        kind: LocalKind::Temp,
-    })
 }

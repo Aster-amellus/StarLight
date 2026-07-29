@@ -5,8 +5,8 @@ use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::framework::{ChangeSet, PassInfo};
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram,
-    MirType, Operand, Place, Rvalue, Statement, Terminator,
+    BasicBlock, BasicBlockId, MirBinaryOp, MirFunction, MirProgram, MirType, Operand, Place,
+    Rvalue, Statement, Terminator,
 };
 
 pub struct LargeZeroInitLoop;
@@ -65,9 +65,9 @@ fn lower_first_large_zero_init(
         return Ok(false);
     };
 
-    let ptr = new_temp(function, "zero.ptr", MirType::Pointer { pointee: element });
-    let remaining = new_temp(function, "zero.remaining", MirType::I32);
-    let cond = new_temp(function, "zero.cond", MirType::I32);
+    let ptr = function.push_named_temp("zero.ptr", MirType::Pointer { pointee: element });
+    let remaining = function.push_named_temp("zero.remaining", MirType::I32);
+    let cond = function.push_named_temp("zero.cond", MirType::I32);
 
     let (tail, old_terminator) = split_zero_init_statement(function, block_id, statement_index)?;
 
@@ -178,13 +178,4 @@ fn split_zero_init_statement(
     }
     let old_terminator = std::mem::replace(&mut block.terminator, Terminator::Unreachable);
     Ok((tail, old_terminator))
-}
-
-fn new_temp(function: &mut MirFunction, name: &str, ty: MirType) -> LocalId {
-    function.locals.push(LocalDecl {
-        name: Some(name.to_string()),
-        ty,
-        object: None,
-        kind: LocalKind::Temp,
-    })
 }

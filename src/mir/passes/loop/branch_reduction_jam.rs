@@ -24,8 +24,8 @@ use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram,
-    MirType, Operand, Place, Rvalue, Statement, Terminator,
+    BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, MirType, Operand,
+    Place, Rvalue, Statement, Terminator,
 };
 
 /// Groups four adjacent lanes of a strict branch-controlled integer reduction.
@@ -808,14 +808,14 @@ fn apply_quad_candidate(
     let lane_one = push_quad_lane(function);
     let lane_two = push_quad_lane(function);
     let lane_three = push_quad_lane(function);
-    let shared_predicate_value = push_i32_temp(function);
-    let shared_reduction_value = push_i32_temp(function);
+    let shared_predicate_value = function.push_temp(MirType::I32);
+    let shared_reduction_value = function.push_temp(MirType::I32);
     // Output-only indices are deliberately separate from the preheader lane
     // indices. Once loop-reduce has seeded adjacent cursors, this keeps j+1..3
     // from remaining live across the entire hot inner loop.
-    let lane_one_output_index = push_i32_temp(function);
-    let lane_two_output_index = push_i32_temp(function);
-    let lane_three_output_index = push_i32_temp(function);
+    let lane_one_output_index = function.push_temp(MirType::I32);
+    let lane_two_output_index = function.push_temp(MirType::I32);
+    let lane_three_output_index = function.push_temp(MirType::I32);
 
     let base = function.blocks.next_id().raw();
     let block_id = |offset: u32| {
@@ -1115,8 +1115,8 @@ fn apply_quad_candidate(
 
 fn push_quad_lane(function: &mut MirFunction) -> QuadLane {
     QuadLane {
-        index: push_i32_temp(function),
-        accumulator: push_i32_temp(function),
+        index: function.push_temp(MirType::I32),
+        accumulator: function.push_temp(MirType::I32),
     }
 }
 
@@ -1182,13 +1182,4 @@ fn assigned_destination(statement: &Statement) -> Option<LocalId> {
         return None;
     };
     Some(*local)
-}
-
-fn push_i32_temp(function: &mut MirFunction) -> LocalId {
-    function.locals.push(LocalDecl {
-        name: None,
-        ty: MirType::I32,
-        object: None,
-        kind: LocalKind::Temp,
-    })
 }

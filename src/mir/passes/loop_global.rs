@@ -14,8 +14,8 @@ use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
 use crate::mir::{
-    BasicBlockId, LocalDecl, LocalId, LocalKind, MirFunction, MirGlobal, MirProgram, MirType,
-    Operand, Place, Rvalue, Statement, Terminator,
+    BasicBlockId, LocalId, MirFunction, MirGlobal, MirProgram, MirType, Operand, Place, Rvalue,
+    Statement, Terminator,
 };
 
 pub struct LoopGlobalValueHoist;
@@ -105,7 +105,10 @@ fn hoist_loop_globals(
     let mut replacements = HashMap::<SymbolId, LocalId>::new();
     let mut preheader_loads = Vec::new();
     for (symbol, scalar) in &candidates {
-        let temp = push_temp(function, *symbol, *scalar);
+        let temp = function.push_named_temp(
+            format!(".loop.global.{}", symbol.raw()),
+            MirType::from_scalar(*scalar),
+        );
         replacements.insert(*symbol, temp);
         preheader_loads.push(Statement::Assign {
             place: Place::Local(temp),
@@ -362,18 +365,6 @@ fn rewrite_place_index_global_reads(place: &mut Place, replacements: &HashMap<Sy
             rewrite_operand_global_reads(index, replacements);
         }
     }
-}
-
-fn push_temp(function: &mut MirFunction, symbol: SymbolId, scalar: ScalarType) -> LocalId {
-    function.locals.push(LocalDecl {
-        name: Some(format!(".loop.global.{}", symbol.raw())),
-        ty: match scalar {
-            ScalarType::I32 => MirType::I32,
-            ScalarType::F32 => MirType::F32,
-        },
-        object: None,
-        kind: LocalKind::Temp,
-    })
 }
 
 fn copy_global(symbol: SymbolId) -> Operand {

@@ -579,10 +579,5 @@ fn remap_parameter(
 }
 
 fn push_temp(locals: &mut Arena<LocalDecl>) -> LocalId {
-    locals.push(LocalDecl {
-        name: None,
-        ty: MirType::I32,
-        object: None,
-        kind: LocalKind::Temp,
-    })
+    locals.push(LocalDecl::temp(MirType::I32))
 }

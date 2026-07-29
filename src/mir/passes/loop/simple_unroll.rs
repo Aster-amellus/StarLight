@@ -14,8 +14,8 @@ use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram,
-    MirType, Operand, Place, Rvalue, Statement, Terminator,
+    BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, MirType, Operand,
+    Place, Rvalue, Statement, Terminator,
 };
 
 /// Unrolls a canonical single-block counted loop by two and keeps an exact
@@ -361,7 +361,7 @@ fn apply_factor_two_candidate(
     function: &mut MirFunction,
     candidate: Candidate,
 ) -> Result<(), CompileError> {
-    let pair_limit = push_i32_temp(function, ".unroll.pair_limit");
+    let pair_limit = function.push_named_temp(".unroll.pair_limit", MirType::I32);
 
     let tail_body = function.blocks.push(BasicBlock {
         statements: candidate.body.clone(),
@@ -459,13 +459,4 @@ fn statement_uses_local(statement: &Statement, local: LocalId) -> bool {
         used |= used_local == local;
     });
     used
-}
-
-fn push_i32_temp(function: &mut MirFunction, name: &str) -> LocalId {
-    function.locals.push(LocalDecl {
-        name: Some(name.to_owned()),
-        ty: MirType::I32,
-        object: None,
-        kind: LocalKind::Temp,
-    })
 }

@@ -22,8 +22,8 @@ use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirGlobal,
-    MirProgram, MirType, Operand, Place, Rvalue, Statement, Terminator,
+    BasicBlock, BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, MirGlobal, MirProgram,
+    MirType, Operand, Place, Rvalue, Statement, Terminator,
 };
 
 const MAX_PEELED_GUARD_BLOCKS: usize = 6;
@@ -1843,15 +1843,10 @@ fn apply_guarded_plan(
 }
 
 fn push_promoted_local(function: &mut MirFunction, candidate: Candidate) -> LocalId {
-    function.locals.push(LocalDecl {
-        name: Some(format!(".loop.promoted.global.{}", candidate.symbol.raw())),
-        ty: match candidate.scalar {
-            ScalarType::I32 => MirType::I32,
-            ScalarType::F32 => MirType::F32,
-        },
-        object: None,
-        kind: LocalKind::Temp,
-    })
+    function.push_named_temp(
+        format!(".loop.promoted.global.{}", candidate.symbol.raw()),
+        MirType::from_scalar(candidate.scalar),
+    )
 }
 
 fn direct_global_reads_in_statement(statement: &Statement, symbol: SymbolId) -> usize {

@@ -6,8 +6,7 @@ use crate::mir::analysis::NaturalLoop;
 use crate::mir::core::expr::copy_local;
 use crate::mir::core::visit::visit_statement_places;
 use crate::mir::{
-    BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirType, Operand, Place,
-    Rvalue, Statement,
+    BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirType, Operand, Place, Rvalue, Statement,
 };
 
 use super::affine_index::base_is_loop_invariant;
@@ -54,8 +53,7 @@ pub(super) fn apply(
         candidates.truncate(2);
     }
     for candidate in &mut candidates {
-        candidate.ptr = push_temp(
-            function,
+        candidate.ptr = function.push_named_temp(
             "idx.runtime.ptr",
             MirType::Pointer {
                 pointee: candidate.element,
@@ -287,7 +285,7 @@ fn insert_initializers(
 ) -> Result<(), CompileError> {
     let mut initializers = Vec::new();
     for candidate in candidates {
-        let scaled = push_temp(function, "idx.runtime.scale", MirType::I32);
+        let scaled = function.push_named_temp("idx.runtime.scale", MirType::I32);
         initializers.push(Statement::Assign {
             place: Place::Local(scaled),
             rvalue: binary_i32(
@@ -297,7 +295,7 @@ fn insert_initializers(
             ),
         });
         let index = if let Some(prefix) = &candidate.prefix {
-            let index = push_temp(function, "idx.runtime.index", MirType::I32);
+            let index = function.push_named_temp("idx.runtime.index", MirType::I32);
             initializers.push(Statement::Assign {
                 place: Place::Local(index),
                 rvalue: binary_i32(MirBinaryOp::Add, copy_local(scaled), prefix.clone()),
@@ -411,15 +409,6 @@ fn append_latch_updates(
         });
     }
     Ok(())
-}
-
-fn push_temp(function: &mut MirFunction, name: &str, ty: MirType) -> LocalId {
-    function.locals.push(LocalDecl {
-        name: Some(name.to_string()),
-        ty,
-        object: None,
-        kind: LocalKind::Temp,
-    })
 }
 
 fn binary_i32(op: MirBinaryOp, lhs: Operand, rhs: Operand) -> Rvalue {

@@ -12,8 +12,8 @@ use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
 use crate::mir::passes::framework::{AnalysisSnapshot, AnalysisUsage, ChangeSet, PassInfo};
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram,
-    MirType, MirUnaryOp, Operand, Place, Rvalue, Statement, Terminator,
+    BasicBlock, BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram, MirType,
+    MirUnaryOp, Operand, Place, Rvalue, Statement, Terminator,
 };
 
 /// If-converts a strict two-condition integer reduction inside a natural loop.
@@ -629,9 +629,9 @@ fn statement_local_def(statement: &Statement) -> Option<LocalId> {
 }
 
 fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(), CompileError> {
-    let combined = push_i32_temp(function, ".branchless.predicate");
-    let mask = push_i32_temp(function, ".branchless.mask");
-    let selected = push_i32_temp(function, ".branchless.value");
+    let combined = function.push_named_temp(".branchless.predicate", MirType::I32);
+    let mask = function.push_named_temp(".branchless.mask", MirType::I32);
+    let selected = function.push_named_temp(".branchless.value", MirType::I32);
     let Some(first) = function.blocks.get_mut(candidate.first) else {
         return Err(CompileError::new(
             "internal error: missing branchless-reduction head block",
@@ -690,13 +690,4 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
         block.terminator = Terminator::Unreachable;
     }
     Ok(())
-}
-
-fn push_i32_temp(function: &mut MirFunction, name: &str) -> LocalId {
-    function.locals.push(LocalDecl {
-        name: Some(name.to_string()),
-        ty: MirType::I32,
-        object: None,
-        kind: LocalKind::Temp,
-    })
 }

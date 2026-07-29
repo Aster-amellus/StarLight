@@ -141,12 +141,7 @@ fn rewrite_tail_call(
             .locals
             .get(*param)
             .ok_or_else(|| CompileError::new("internal error: missing tail recursion param"))?;
-        let temp = function.locals.push(LocalDecl {
-            name: None,
-            ty: param_decl.ty,
-            object: None,
-            kind: LocalKind::Temp,
-        });
+        let temp = function.push_temp(param_decl.ty);
         staged_args.push(temp);
     }
 

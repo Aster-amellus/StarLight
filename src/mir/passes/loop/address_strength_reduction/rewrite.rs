@@ -7,8 +7,8 @@ use crate::mir::core::expr::copy_local;
 use crate::mir::core::loop_facts::loop_local_def_counts;
 use crate::mir::core::visit::visit_statement_use_locals;
 use crate::mir::{
-    BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirType, Operand, Place,
-    Rvalue, Statement, Terminator,
+    BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, MirType, Operand, Place, Rvalue,
+    Statement, Terminator,
 };
 
 use super::affine_index::{AffineIndex, affine_operand, prefixed_base_place};
@@ -138,14 +138,12 @@ pub(super) fn apply(
         .filter(|candidate| candidate.admitted_as_streaming_store)
         .count();
     for candidate in &mut candidates {
-        candidate.ptr = function.locals.push(LocalDecl {
-            name: Some("idx.ptr".to_string()),
-            ty: MirType::Pointer {
+        candidate.ptr = function.push_named_temp(
+            "idx.ptr",
+            MirType::Pointer {
                 pointee: candidate.element,
             },
-            object: None,
-            kind: LocalKind::Temp,
-        });
+        );
     }
     let by_key = candidates
         .iter()
