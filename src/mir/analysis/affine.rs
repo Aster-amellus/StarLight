@@ -342,7 +342,7 @@ impl<'a> AffineResolver<'a> {
         };
         let expression = self
             .before_statement(self.block, definition.statement_index)?
-            .rvalue(definition.rvalue, &mut state, 0)?;
+            .rvalue(definition.rvalue, &mut state)?;
         (!expression.overflowed()).then_some(expression)
     }
 
@@ -352,26 +352,21 @@ impl<'a> AffineResolver<'a> {
             variables,
             visiting: HashSet::new(),
         };
-        let expression = self.operand(operand, &mut state, 0)?;
+        let expression = self.operand(operand, &mut state)?;
         (!expression.overflowed()).then_some(expression)
     }
 
-    fn local(
-        &self,
-        local: LocalId,
-        state: &mut ResolveState<'_>,
-        depth: usize,
-    ) -> Option<AffineExpr> {
+    fn local(&self, local: LocalId, state: &mut ResolveState<'_>) -> Option<AffineExpr> {
         if state.variables.contains(&local) {
             return Some(AffineExpr::term(local, 1));
         }
-        if depth > 16 || !state.visiting.insert(local) {
+        if !state.visiting.insert(local) {
             return None;
         }
         let result = match unique_local_definition(self.statements, local) {
             Ok(Some(definition)) => self
                 .before_statement(self.block, definition.statement_index)?
-                .rvalue(definition.rvalue, state, depth + 1),
+                .rvalue(definition.rvalue, state),
             Err(()) => None,
             Ok(None) => {
                 let definition = unique_function_definition(self.function, local).ok()??;
@@ -381,7 +376,7 @@ impl<'a> AffineResolver<'a> {
                     None
                 } else {
                     self.before_statement(definition.block, definition.statement_index)?
-                        .rvalue(definition.rvalue, state, depth + 1)
+                        .rvalue(definition.rvalue, state)
                 }
             }
         };
@@ -403,46 +398,30 @@ impl<'a> AffineResolver<'a> {
         })
     }
 
-    fn rvalue(
-        &self,
-        rvalue: &Rvalue,
-        state: &mut ResolveState<'_>,
-        depth: usize,
-    ) -> Option<AffineExpr> {
+    fn rvalue(&self, rvalue: &Rvalue, state: &mut ResolveState<'_>) -> Option<AffineExpr> {
         match rvalue {
-            Rvalue::Use(operand) => self.operand(operand, state, depth),
+            Rvalue::Use(operand) => self.operand(operand, state),
             Rvalue::Binary {
                 op: MirBinaryOp::Add,
                 lhs,
                 rhs,
                 ty: ScalarType::I32,
-            } => Some(
-                self.operand(lhs, state, depth)?
-                    .add(self.operand(rhs, state, depth)?),
-            ),
+            } => Some(self.operand(lhs, state)?.add(self.operand(rhs, state)?)),
             Rvalue::Binary {
                 op: MirBinaryOp::Sub,
                 lhs,
                 rhs,
                 ty: ScalarType::I32,
-            } => Some(
-                self.operand(lhs, state, depth)?
-                    .sub(self.operand(rhs, state, depth)?),
-            ),
+            } => Some(self.operand(lhs, state)?.sub(self.operand(rhs, state)?)),
             _ => None,
         }
     }
 
-    fn operand(
-        &self,
-        operand: &Operand,
-        state: &mut ResolveState<'_>,
-        depth: usize,
-    ) -> Option<AffineExpr> {
+    fn operand(&self, operand: &Operand, state: &mut ResolveState<'_>) -> Option<AffineExpr> {
         match operand {
             Operand::Const(ConstValue::I32(value)) => Some(AffineExpr::constant(i64::from(*value))),
             Operand::Copy(place) => match place.as_ref() {
-                Place::Local(local) => self.local(*local, state, depth),
+                Place::Local(local) => self.local(*local, state),
                 Place::Global(_) | Place::Deref(_) | Place::Index { .. } => None,
             },
             Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => None,

@@ -1,4 +1,5 @@
 use crate::hir::{ConstValue, ScalarType};
+use crate::mir::core::visit::reaching_local_rvalue;
 use crate::mir::{
     BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirUnaryOp, Operand, Place,
     Rvalue, Statement, Terminator,
@@ -551,8 +552,6 @@ fn successor_states(block: &BasicBlock, state: &RangeState) -> Vec<(BasicBlockId
     }
 }
 
-const MAX_SWITCH_CONDITION_CHAIN: usize = 8;
-
 #[derive(Debug, Clone, Copy)]
 struct ResolvedSwitchCondition<'a> {
     comparison: &'a Rvalue,
@@ -578,27 +577,20 @@ fn resolve_switch_condition<'a>(
     let Place::Local(discr_local) = place.as_ref() else {
         return None;
     };
-    resolve_condition_local(
-        block,
-        *discr_local,
-        block.statements.len(),
-        MAX_SWITCH_CONDITION_CHAIN,
-        state,
-    )
+    resolve_condition_local(block, *discr_local, block.statements.len(), state)
 }
 
 fn resolve_condition_local<'a>(
     block: &'a BasicBlock,
     local: LocalId,
     before: usize,
-    remaining: usize,
     state: &RangeState,
 ) -> Option<ResolvedSwitchCondition<'a>> {
-    if remaining == 0 || !state.local_is_trackable(local) {
+    if !state.local_is_trackable(local) {
         return None;
     }
     let (definition_index, rvalue) = reaching_local_rvalue(block, local, before)?;
-    resolve_condition_rvalue(block, definition_index, local, rvalue, remaining - 1, state)
+    resolve_condition_rvalue(block, definition_index, local, rvalue, state)
 }
 
 fn resolve_condition_rvalue<'a>(
@@ -606,14 +598,13 @@ fn resolve_condition_rvalue<'a>(
     definition_index: usize,
     definition_local: LocalId,
     rvalue: &'a Rvalue,
-    remaining: usize,
     state: &RangeState,
 ) -> Option<ResolvedSwitchCondition<'a>> {
     if let Rvalue::Use(Operand::Copy(place)) = rvalue {
         let Place::Local(source) = place.as_ref() else {
             return None;
         };
-        return resolve_condition_local(block, *source, definition_index, remaining, state);
+        return resolve_condition_local(block, *source, definition_index, state);
     }
 
     if let Some((source, wrapper_inverts)) = boolean_zero_wrapper(rvalue) {
@@ -622,8 +613,7 @@ fn resolve_condition_rvalue<'a>(
         // bounded, straight-line chain lets the existing RangeFacts consumer
         // prove non-negativity and replace hot signed power-of-two remainder
         // sequences with one `andi`, without adding a new scalar rewrite.
-        if let Some(mut condition) =
-            resolve_condition_local(block, source, definition_index, remaining, state)
+        if let Some(mut condition) = resolve_condition_local(block, source, definition_index, state)
         {
             condition.inverted ^= wrapper_inverts;
             return Some(condition);
@@ -639,27 +629,6 @@ fn resolve_condition_rvalue<'a>(
         .filter(|_| {
             comparison_inputs_stable(block, definition_index, definition_local, rvalue, state)
         })
-}
-
-fn reaching_local_rvalue(
-    block: &BasicBlock,
-    local: LocalId,
-    before: usize,
-) -> Option<(usize, &Rvalue)> {
-    for (index, statement) in block.statements[..before].iter().enumerate().rev() {
-        match statement {
-            Statement::Assign {
-                place: Place::Local(destination),
-                rvalue,
-            } if *destination == local => return Some((index, rvalue)),
-            Statement::ZeroInit {
-                place: Place::Local(destination),
-                ..
-            } if *destination == local => return None,
-            Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => {}
-        }
-    }
-    None
 }
 
 fn boolean_zero_wrapper(rvalue: &Rvalue) -> Option<(LocalId, bool)> {

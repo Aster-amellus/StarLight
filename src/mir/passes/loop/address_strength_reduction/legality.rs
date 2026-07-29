@@ -6,6 +6,7 @@ use crate::mir::analysis::range::{IntRangeFact, RangeFacts};
 use crate::mir::analysis::scev::{ScevAnalysis, ScevValue};
 use crate::mir::analysis::{Cfg, NaturalLoop};
 use crate::mir::core::expr::{operand_const_i32, operand_local};
+use crate::mir::core::visit::reaching_local_rvalue;
 use crate::mir::{
     BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Statement,
     Terminator,
@@ -71,7 +72,7 @@ pub(super) fn proves_minimum_unit_trip_count(
         return false;
     };
     let Some((_, reaching_start)) =
-        reaching_local_definition(preheader_block, induction, preheader_block.statements.len())
+        reaching_local_rvalue(preheader_block, induction, preheader_block.statements.len())
     else {
         return false;
     };
@@ -195,14 +196,9 @@ fn comparison_proves_minimum_trips(
     else {
         return false;
     };
-    let Some(lhs_offset) = guard_affine_offset_at(
-        block,
-        lhs,
-        induction,
-        comparison_index,
-        address_taken,
-        MAX_BOOLEAN_WRAPPER_DEPTH,
-    ) else {
+    let Some(lhs_offset) =
+        guard_affine_offset_at(block, lhs, induction, comparison_index, address_taken)
+    else {
         return false;
     };
     if lhs_offset != expected_offset {
@@ -258,8 +254,6 @@ fn has_unique_exit(
     exits == [(guard, exit)]
 }
 
-const MAX_BOOLEAN_WRAPPER_DEPTH: usize = 8;
-
 /// Resolves the canonical `cmp; ne cmp, 0; switch` chain without accepting an
 /// inverted condition. Definitions are followed backwards from each use, so a
 /// later reassignment cannot be mistaken for the value consumed by the guard.
@@ -274,13 +268,7 @@ fn resolve_switch_comparison<'a>(
     let Place::Local(local) = place.as_ref() else {
         return None;
     };
-    resolve_comparison_local(
-        block,
-        *local,
-        block.statements.len(),
-        address_taken,
-        MAX_BOOLEAN_WRAPPER_DEPTH,
-    )
+    resolve_comparison_local(block, *local, block.statements.len(), address_taken)
 }
 
 fn resolve_comparison_local<'a>(
@@ -288,12 +276,11 @@ fn resolve_comparison_local<'a>(
     local: LocalId,
     before: usize,
     address_taken: &HashSet<LocalId>,
-    remaining: usize,
 ) -> Option<(usize, &'a Rvalue)> {
-    if remaining == 0 || address_taken.contains(&local) {
+    if address_taken.contains(&local) {
         return None;
     }
-    let (definition_index, rvalue) = reaching_local_definition(block, local, before)?;
+    let (definition_index, rvalue) = reaching_local_rvalue(block, local, before)?;
 
     if matches!(
         rvalue,
@@ -309,13 +296,7 @@ fn resolve_comparison_local<'a>(
         let Place::Local(source) = source.as_ref() else {
             return None;
         };
-        return resolve_comparison_local(
-            block,
-            *source,
-            definition_index,
-            address_taken,
-            remaining - 1,
-        );
+        return resolve_comparison_local(block, *source, definition_index, address_taken);
     }
     let Rvalue::Binary {
         op: MirBinaryOp::Ne,
@@ -333,13 +314,7 @@ fn resolve_comparison_local<'a>(
     } else {
         None
     }?;
-    resolve_comparison_local(
-        block,
-        source,
-        definition_index,
-        address_taken,
-        remaining - 1,
-    )
+    resolve_comparison_local(block, source, definition_index, address_taken)
 }
 
 /// Resolves only definitions that execute before the comparison in the guard
@@ -352,11 +327,7 @@ fn guard_affine_offset_at(
     induction: LocalId,
     before: usize,
     address_taken: &HashSet<LocalId>,
-    remaining: usize,
 ) -> Option<i32> {
-    if remaining == 0 {
-        return None;
-    }
     let Operand::Copy(place) = operand else {
         return None;
     };
@@ -373,16 +344,11 @@ fn guard_affine_offset_at(
         .then_some(0);
     }
 
-    let (definition_index, rvalue) = reaching_local_definition(block, *local, before)?;
+    let (definition_index, rvalue) = reaching_local_rvalue(block, *local, before)?;
     match rvalue {
-        Rvalue::Use(source) => guard_affine_offset_at(
-            block,
-            source,
-            induction,
-            definition_index,
-            address_taken,
-            remaining - 1,
-        ),
+        Rvalue::Use(source) => {
+            guard_affine_offset_at(block, source, induction, definition_index, address_taken)
+        }
         Rvalue::Binary {
             op: MirBinaryOp::Add,
             lhs,
@@ -390,26 +356,12 @@ fn guard_affine_offset_at(
             ty: ScalarType::I32,
         } => {
             if let Some(constant) = operand_const_i32(rhs) {
-                guard_affine_offset_at(
-                    block,
-                    lhs,
-                    induction,
-                    definition_index,
-                    address_taken,
-                    remaining - 1,
-                )?
-                .checked_add(constant)
+                guard_affine_offset_at(block, lhs, induction, definition_index, address_taken)?
+                    .checked_add(constant)
             } else {
                 let constant = operand_const_i32(lhs)?;
-                guard_affine_offset_at(
-                    block,
-                    rhs,
-                    induction,
-                    definition_index,
-                    address_taken,
-                    remaining - 1,
-                )?
-                .checked_add(constant)
+                guard_affine_offset_at(block, rhs, induction, definition_index, address_taken)?
+                    .checked_add(constant)
             }
         }
         Rvalue::Binary {
@@ -417,42 +369,14 @@ fn guard_affine_offset_at(
             lhs,
             rhs,
             ty: ScalarType::I32,
-        } => guard_affine_offset_at(
-            block,
-            lhs,
-            induction,
-            definition_index,
-            address_taken,
-            remaining - 1,
-        )?
-        .checked_sub(operand_const_i32(rhs)?),
+        } => guard_affine_offset_at(block, lhs, induction, definition_index, address_taken)?
+            .checked_sub(operand_const_i32(rhs)?),
         Rvalue::Binary { .. }
         | Rvalue::Unary { .. }
         | Rvalue::Cast { .. }
         | Rvalue::AddressOf(_)
         | Rvalue::Load(_) => None,
     }
-}
-
-fn reaching_local_definition(
-    block: &BasicBlock,
-    local: LocalId,
-    before: usize,
-) -> Option<(usize, &Rvalue)> {
-    for (index, statement) in block.statements[..before].iter().enumerate().rev() {
-        match statement {
-            Statement::Assign {
-                place: Place::Local(destination),
-                rvalue,
-            } if *destination == local => return Some((index, rvalue)),
-            Statement::ZeroInit {
-                place: Place::Local(destination),
-                ..
-            } if *destination == local => return None,
-            Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => {}
-        }
-    }
-    None
 }
 
 fn statement_defines_local(statement: &Statement, local: LocalId) -> bool {

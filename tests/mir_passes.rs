@@ -6529,6 +6529,34 @@ fn loop_address_strength_proves_exact_rotated_streaming_trip_boundary() {
     for (trip_count, expected_cursors) in [(2, 0), (3, 1)] {
         let mut program =
             dynamic_streaming_store_program(trip_count, 0, StreamingLoopGuard::Rotated, false);
+        let function = &mut program.functions[0];
+        let latch = BasicBlockId::from_raw(3);
+        let mut discr = match &test_block(function, 3).terminator {
+            Terminator::SwitchBool { discr, .. } => discr.clone(),
+            _ => panic!("missing rotated bool switch"),
+        };
+        for index in 0..10 {
+            let copy = push_temp_i32_local(&mut function.locals, &format!("guard_copy{index}"));
+            test_block_mut(function, 3)
+                .statements
+                .push(Statement::Assign {
+                    place: Place::Local(copy),
+                    rvalue: Rvalue::Use(discr),
+                });
+            discr = copy_local(copy);
+        }
+        let Terminator::SwitchBool {
+            discr: switch_discr,
+            ..
+        } = &mut function
+            .blocks
+            .get_mut(latch)
+            .unwrap_or_else(|| panic!("missing rotated latch"))
+            .terminator
+        else {
+            panic!("missing rotated bool switch");
+        };
+        *switch_discr = discr;
         let mut pass = LoopStrengthReduce;
         let mut ctx = MirPassContext::default();
 

@@ -944,6 +944,16 @@ fn affine_resolver_recovers_use_point_add_sub_chain() {
     let variable = push_local(&mut locals, "variable", MirType::I32, None);
     let constant = push_local(&mut locals, "constant", MirType::I32, None);
     let sum = push_local(&mut locals, "sum", MirType::I32, None);
+    let passthroughs = (0..20)
+        .map(|index| {
+            push_local(
+                &mut locals,
+                &format!("passthrough{index}"),
+                MirType::I32,
+                None,
+            )
+        })
+        .collect::<Vec<_>>();
     let target = push_local(&mut locals, "target", MirType::I32, None);
     let mut blocks = Arena::new();
     blocks.push(BasicBlock {
@@ -953,27 +963,34 @@ fn affine_resolver_recovers_use_point_add_sub_chain() {
         }],
         terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
     });
+    let mut statements = vec![Statement::Assign {
+        place: Place::Local(sum),
+        rvalue: Rvalue::Binary {
+            op: MirBinaryOp::Add,
+            lhs: Operand::Copy(Box::new(Place::Local(variable))),
+            rhs: Operand::Copy(Box::new(Place::Local(constant))),
+            ty: ScalarType::I32,
+        },
+    }];
+    let mut source = sum;
+    for passthrough in passthroughs {
+        statements.push(Statement::Assign {
+            place: Place::Local(passthrough),
+            rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(source)))),
+        });
+        source = passthrough;
+    }
+    statements.push(Statement::Assign {
+        place: Place::Local(target),
+        rvalue: Rvalue::Binary {
+            op: MirBinaryOp::Sub,
+            lhs: Operand::Copy(Box::new(Place::Local(source))),
+            rhs: Operand::Const(ConstValue::I32(2)),
+            ty: ScalarType::I32,
+        },
+    });
     blocks.push(BasicBlock {
-        statements: vec![
-            Statement::Assign {
-                place: Place::Local(sum),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Add,
-                    lhs: Operand::Copy(Box::new(Place::Local(variable))),
-                    rhs: Operand::Copy(Box::new(Place::Local(constant))),
-                    ty: ScalarType::I32,
-                },
-            },
-            Statement::Assign {
-                place: Place::Local(target),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Sub,
-                    lhs: Operand::Copy(Box::new(Place::Local(sum))),
-                    rhs: Operand::Const(ConstValue::I32(2)),
-                    ty: ScalarType::I32,
-                },
-            },
-        ],
+        statements,
         terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(target))))),
     });
     let function = MirFunction {
@@ -1698,35 +1715,40 @@ fn range_facts_refine_through_copy_and_ne_zero_boolean_wrappers() {
     let mut locals = Arena::new();
     let x = push_local(&mut locals, "x", MirType::I32, None);
     let comparison = push_local(&mut locals, "comparison", MirType::I32, None);
-    let copied = push_local(&mut locals, "copied", MirType::I32, None);
+    let copies = (0..10)
+        .map(|index| push_local(&mut locals, &format!("copy{index}"), MirType::I32, None))
+        .collect::<Vec<_>>();
     let normalized = push_local(&mut locals, "normalized", MirType::I32, None);
     let mut blocks = Arena::new();
 
+    let mut statements = vec![Statement::Assign {
+        place: Place::Local(comparison),
+        rvalue: Rvalue::Binary {
+            op: MirBinaryOp::Lt,
+            lhs: Operand::Copy(Box::new(Place::Local(x))),
+            rhs: Operand::Const(ConstValue::I32(48)),
+            ty: ScalarType::I32,
+        },
+    }];
+    let mut source = comparison;
+    for copied in copies {
+        statements.push(Statement::Assign {
+            place: Place::Local(copied),
+            rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(source)))),
+        });
+        source = copied;
+    }
+    statements.push(Statement::Assign {
+        place: Place::Local(normalized),
+        rvalue: Rvalue::Binary {
+            op: MirBinaryOp::Ne,
+            lhs: Operand::Copy(Box::new(Place::Local(source))),
+            rhs: Operand::Const(ConstValue::I32(0)),
+            ty: ScalarType::I32,
+        },
+    });
     blocks.push(BasicBlock {
-        statements: vec![
-            Statement::Assign {
-                place: Place::Local(comparison),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Lt,
-                    lhs: Operand::Copy(Box::new(Place::Local(x))),
-                    rhs: Operand::Const(ConstValue::I32(48)),
-                    ty: ScalarType::I32,
-                },
-            },
-            Statement::Assign {
-                place: Place::Local(copied),
-                rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(comparison)))),
-            },
-            Statement::Assign {
-                place: Place::Local(normalized),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Ne,
-                    lhs: Operand::Copy(Box::new(Place::Local(copied))),
-                    rhs: Operand::Const(ConstValue::I32(0)),
-                    ty: ScalarType::I32,
-                },
-            },
-        ],
+        statements,
         terminator: Terminator::SwitchBool {
             discr: Operand::Copy(Box::new(Place::Local(normalized))),
             false_target: BasicBlockId::from_raw(1),

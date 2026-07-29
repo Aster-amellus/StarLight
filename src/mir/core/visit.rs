@@ -428,6 +428,30 @@ pub fn statement_def_place(statement: &Statement) -> Option<&Place> {
     }
 }
 
+/// Returns the last scalar-local assignment before one exact statement
+/// boundary. Following the returned rvalue recursively is finite when every
+/// next lookup uses the returned index as its new boundary.
+pub(crate) fn reaching_local_rvalue(
+    block: &crate::mir::BasicBlock,
+    local: LocalId,
+    before: usize,
+) -> Option<(usize, &Rvalue)> {
+    for (index, statement) in block.statements.get(..before)?.iter().enumerate().rev() {
+        match statement {
+            Statement::Assign {
+                place: Place::Local(destination),
+                rvalue,
+            } if *destination == local => return Some((index, rvalue)),
+            Statement::ZeroInit {
+                place: Place::Local(destination),
+                ..
+            } if *destination == local => return None,
+            Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => {}
+        }
+    }
+    None
+}
+
 pub fn statement_def_place_mut(statement: &mut Statement) -> Option<&mut Place> {
     match statement {
         Statement::Assign { place, .. } | Statement::ZeroInit { place, .. } => Some(place),
