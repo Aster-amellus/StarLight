@@ -698,6 +698,46 @@ Validation:
   total from `59598` to `59724`; subsequent refactoring must recover this cost
   without weakening the verifier.
 
+## 2026-07-30 Batched LoopSimplify Boundaries
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct attribution
+baseline for this stage is `7c2816c fix(ssa): verify value dominance before
+lcssa`.
+
+The four top-level LoopSimplify placements are intentional: before overwrite
+analysis, after the main IPO/loop optimizer, after late inlining and global
+promotion, and immediately before SSA. The avoidable internal cost was rebuilding
+CFG, dominators, and LoopInfo after every individual preheader, latch, or exit
+insertion, while independently rescanning all terminators for each header edge
+query.
+
+LoopSimplify now builds one predecessor-edge index per analysis snapshot,
+including the exact terminator edge slot needed for safe redirection. For one
+selected natural loop it may establish a unique preheader, merge its backedges,
+and split all non-dedicated exits before rebuilding analyses. These edits are
+independent in the stale snapshot: preheader and latch consume disjoint external
+and internal header inputs, while exit rewrites consume edges to distinct exit
+targets. The pass stops before selecting another loop or attempting a
+path-induction rewrite, so no later transform observes stale loop membership.
+
+Optimization admission and validation:
+
+- target metric: compiler time in LoopSimplify; abort below a 5% median
+  improvement or on any output/trigger-count regression;
+- three alternating 60-case baseline measurements were `31,892`, `32,003`, and
+  `32,174` microseconds, with a `32,003` microsecond median;
+- three current measurements were `24,844`, `24,695`, and `24,928`
+  microseconds, with a `24,844` microsecond median: a `22.37%` reduction;
+- both versions run LoopSimplify 258 times and report exactly 186 preheaders,
+  24 latches, 183 dedicated exits, and 9 path-induction merges;
+- a focused two-exit regression test proves that both non-dedicated exits of one
+  loop are normalized in one pass snapshot;
+- all 60 performance inputs pass MIR/SSA/LIR verification in all three current
+  runs; all 180 generated assemblies are byte-identical to `7c2816c`;
+- the complete Rust test suite passes;
+- Docker functional and h_functional suites pass `100/100` and `40/40`;
+- production Rust falls from `59724` to `59714` lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:

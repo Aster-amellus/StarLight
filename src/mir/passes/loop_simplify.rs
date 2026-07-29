@@ -16,14 +16,6 @@ use crate::mir::{
 
 pub struct LoopSimplify;
 
-#[derive(Debug, Clone, Copy)]
-enum LoopSimplifyChange {
-    Preheader,
-    Latch,
-    DedicatedExit,
-    PathInduction,
-}
-
 #[derive(Debug, Default)]
 struct LoopSimplifyChanges {
     preheaders: usize,
@@ -35,15 +27,6 @@ struct LoopSimplifyChanges {
 }
 
 impl LoopSimplifyChanges {
-    fn record(&mut self, change: LoopSimplifyChange) {
-        match change {
-            LoopSimplifyChange::Preheader => self.preheaders += 1,
-            LoopSimplifyChange::Latch => self.latches += 1,
-            LoopSimplifyChange::DedicatedExit => self.dedicated_exits += 1,
-            LoopSimplifyChange::PathInduction => self.path_inductions += 1,
-        }
-    }
-
     fn changed(&self) -> bool {
         self.cfg_changed() || self.path_inductions != 0
     }
@@ -128,30 +111,34 @@ fn simplify_function(function: &mut MirFunction) -> Result<LoopSimplifyChanges, 
         let cfg = Cfg::new(function);
         let doms = DominatorTree::new(function, &cfg);
         let loops = LoopInfo::new(function, &cfg, &doms);
+        let incoming = incoming_edge_index(function)?;
         let mut regions = loops.loops.iter().collect::<Vec<_>>();
         regions.sort_by_key(|region| (region.blocks.len(), region.header.raw()));
-        let mut change = None;
+        let mut boundary_changed = false;
 
         for region in &regions {
-            if ensure_unique_preheader(function, region)? {
-                change = Some(LoopSimplifyChange::Preheader);
-                break;
+            if ensure_unique_preheader(function, region, &incoming)? {
+                changes.preheaders += 1;
+                boundary_changed = true;
             }
-            if ensure_unique_latch(function, region)? {
-                change = Some(LoopSimplifyChange::Latch);
-                break;
+            if ensure_unique_latch(function, region, &incoming)? {
+                changes.latches += 1;
+                boundary_changed = true;
             }
-            if ensure_dedicated_exit(function, &cfg, region)? {
-                change = Some(LoopSimplifyChange::DedicatedExit);
+            let dedicated_exits = ensure_dedicated_exits(function, &cfg, region)?;
+            changes.dedicated_exits += dedicated_exits;
+            boundary_changed |= dedicated_exits != 0;
+            if boundary_changed {
                 break;
             }
             if merge_path_induction(function, &cfg, region)? {
-                change = Some(LoopSimplifyChange::PathInduction);
+                changes.path_inductions += 1;
+                boundary_changed = true;
                 break;
             }
         }
 
-        let Some(change) = change else {
+        if !boundary_changed {
             for region in regions {
                 if !doms.dominates(function.entry, region.header) {
                     continue;
@@ -168,8 +155,7 @@ fn simplify_function(function: &mut MirFunction) -> Result<LoopSimplifyChanges, 
                 changes.canonical_loops_verified += 1;
             }
             return Ok(changes);
-        };
-        changes.record(change);
+        }
     }
 }
 
@@ -283,9 +269,13 @@ fn induction_step_through_block<'a>(
 fn ensure_unique_preheader(
     function: &mut MirFunction,
     region: &NaturalLoop,
+    incoming: &[Vec<EdgeRef>],
 ) -> Result<bool, CompileError> {
-    let incoming = incoming_edges(function, region.header)?
-        .into_iter()
+    let incoming = incoming
+        .get(region.header.raw() as usize)
+        .ok_or_else(|| CompileError::new("internal error: invalid loop header"))?
+        .iter()
+        .copied()
         .filter(|edge| !region.blocks.contains(&edge.from))
         .collect::<Vec<_>>();
 
@@ -318,9 +308,13 @@ fn ensure_unique_preheader(
 fn ensure_unique_latch(
     function: &mut MirFunction,
     region: &NaturalLoop,
+    incoming: &[Vec<EdgeRef>],
 ) -> Result<bool, CompileError> {
-    let backedges = incoming_edges(function, region.header)?
-        .into_iter()
+    let backedges = incoming
+        .get(region.header.raw() as usize)
+        .ok_or_else(|| CompileError::new("internal error: invalid loop header"))?
+        .iter()
+        .copied()
         .filter(|edge| region.blocks.contains(&edge.from))
         .collect::<Vec<_>>();
     if backedges.is_empty() || region.unique_latch().is_some() {
@@ -339,11 +333,11 @@ fn ensure_unique_latch(
     Ok(true)
 }
 
-fn ensure_dedicated_exit(
+fn ensure_dedicated_exits(
     function: &mut MirFunction,
     cfg: &Cfg,
     region: &NaturalLoop,
-) -> Result<bool, CompileError> {
+) -> Result<usize, CompileError> {
     let mut exits = Vec::<(BasicBlockId, Vec<EdgeRef>)>::new();
     for block_id in &region.blocks {
         let block = function
@@ -363,6 +357,7 @@ fn ensure_dedicated_exit(
     }
     exits.sort_by_key(|(target, _)| target.raw());
 
+    let mut inserted = 0usize;
     for (target, edges) in exits {
         if cfg
             .predecessors(target)
@@ -377,27 +372,22 @@ fn ensure_dedicated_exit(
             terminator: Terminator::Goto(target),
         });
         redirect_edges(function, &edges, dedicated_exit)?;
-        return Ok(true);
+        inserted += 1;
     }
-    Ok(false)
+    Ok(inserted)
 }
 
-fn incoming_edges(
-    function: &MirFunction,
-    target: BasicBlockId,
-) -> Result<Vec<EdgeRef>, CompileError> {
-    let mut incoming = Vec::new();
+fn incoming_edge_index(function: &MirFunction) -> Result<Vec<Vec<EdgeRef>>, CompileError> {
+    let mut incoming = vec![Vec::new(); function.blocks.len()];
     for (block_id, block) in function.blocks.iter() {
-        incoming.extend(
-            terminator_edges(block_id, &block.terminator)
-                .into_iter()
-                .filter(|edge| edge.to == target),
-        );
-    }
-    if function.blocks.get(target).is_none() {
-        return Err(CompileError::new(
-            "internal error: loop edge targets missing block",
-        ));
+        for edge in terminator_edges(block_id, &block.terminator) {
+            let Some(edges) = incoming.get_mut(edge.to.raw() as usize) else {
+                return Err(CompileError::new(
+                    "internal error: loop edge targets missing block",
+                ));
+            };
+            edges.push(edge);
+        }
     }
     Ok(incoming)
 }

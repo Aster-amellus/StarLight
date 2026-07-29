@@ -1087,6 +1087,92 @@ fn loop_simplify_creates_dedicated_exit_and_is_idempotent() {
 }
 
 #[test]
+fn loop_simplify_batches_all_dedicated_exits_for_one_loop() {
+    let mut locals = Arena::new();
+    let enter_loop = push_i32_local(&mut locals, "enter_loop");
+    let outside_choice = push_i32_local(&mut locals, "outside_choice");
+    let first_exit = push_i32_local(&mut locals, "first_exit");
+    let second_exit = push_i32_local(&mut locals, "second_exit");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(enter_loop),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(7),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(outside_choice),
+            false_target: BasicBlockId::from_raw(5),
+            true_target: BasicBlockId::from_raw(6),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(first_exit),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(5),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(second_exit),
+            false_target: BasicBlockId::from_raw(4),
+            true_target: BasicBlockId::from_raw(6),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(const_i32(0))),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(const_i32(1))),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut ctx = MirPassContext::default();
+    LoopSimplify
+        .run_with_context(&mut program, &mut ctx)
+        .unwrap_or_else(|error| panic!("{error}"));
+
+    assert_eq!(
+        ctx.stats
+            .counter("loop-simplify", "dedicated_exits_inserted"),
+        2
+    );
+    let function = &program.functions[0];
+    let cfg = Cfg::new(function);
+    let doms = DominatorTree::new(function, &cfg);
+    let loops = LoopInfo::new(function, &cfg, &doms);
+    let natural_loop = loops
+        .loops
+        .iter()
+        .find(|natural_loop| natural_loop.header == BasicBlockId::from_raw(2))
+        .unwrap_or_else(|| panic!("missing two-exit loop"));
+    let form = LoopSimplifyForm::analyze(function, &cfg, natural_loop)
+        .unwrap_or_else(|| panic!("two-exit loop is not simplified"));
+    assert_eq!(form.dedicated_exits().len(), 2);
+    if let Err(error) = verify_mir_program(&program) {
+        panic!("{error}");
+    }
+}
+
+#[test]
 fn loop_simplify_merges_only_path_equivalent_induction_updates() {
     let mut locals = Arena::new();
     let induction = push_i32_local(&mut locals, "induction");

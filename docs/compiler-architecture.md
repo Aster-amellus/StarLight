@@ -1128,8 +1128,12 @@ RISC-V backend: target-specific peephole and ABI lowering
   一律拒绝。
   仍需要纯 goto latch 的 consumer 必须通过 `LoopSimplifyForm` 的严格查询显式
   拒绝其他 terminator。入口即 header 时新建函数入口；所有重定向都按精确
-  terminator edge slot 完成，避免误改共享的 switch target；pass 对 CFG 规范化
-  和 recurrence 下沉分别报告 CFG / scalar-value invalidation；
+  terminator edge slot 完成，避免误改共享的 switch target。每轮只扫描一次 CFG
+  建立保留 edge slot 的 predecessor index；同一个 loop region 的 preheader、
+  latch 和全部 dedicated exit 可在一个分析快照内建立，随后立即重建 CFG、
+  dominator 和 `LoopInfo`，path-induction merge 因而只读取重建后的 CFG。
+  pass 对 CFG 规范化和 recurrence 下沉分别报告 CFG / scalar-value
+  invalidation；
 - `LoopTailExit`：只做结构化的空尾部控制流重定向。它消费共享
   `CountedLoop + SCEV` 提供的 header/body/latch/exit、`iv < bound` 和唯一 unit
   recurrence，要求 guard 为同一 induction 与循环不变量的严格比较，并确认纯
