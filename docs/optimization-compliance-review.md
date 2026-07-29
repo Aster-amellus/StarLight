@@ -238,3 +238,9 @@ Reduction and pointwise candidates now run their complete structural, affine,
 dependence, and pressure proofs. The production suite still records six
 rewrites, including three pointwise rewrites, and all 60 assemblies match the
 direct baseline.
+
+The perfect-nest tranche split shared loop legality into a general perfectly
+connected counted nest and a square-domain query layered above it. Triangular
+pointwise jam now consumes the shared preheader, latch, stable-bound, block-set,
+definition-set, and loop-closed value contracts; it no longer rebuilds those
+facts or a private exit-liveness result.

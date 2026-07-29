@@ -223,6 +223,7 @@ fn match_candidate(
 
     let outer_blocks = nest.outer_blocks;
     let inner_blocks = nest.inner_blocks;
+    let defined = nest.outer_defs;
     let expected_outer = HashSet::from([
         outer_loop.header,
         inner_preheader,
@@ -241,9 +242,6 @@ fn match_candidate(
     if outer_blocks != expected_outer || inner_blocks != expected_inner {
         return Err(Reject::NestShape);
     }
-
-    let defined = crate::mir::core::loop_facts::assigned_locals_in_blocks(function, &outer_blocks)
-        .ok_or(Reject::ControlShape)?;
 
     let inner_init =
         match_zero_initialized_accumulator(function, inner_preheader, inner_guard.induction)

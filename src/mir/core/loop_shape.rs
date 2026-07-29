@@ -123,18 +123,18 @@ pub struct CountedLoop {
     pub body_on_true: bool,
 }
 
-/// Two perfectly connected zero-based counted loops over the same stable
-/// iteration bound.
+/// Two perfectly connected counted loops with stable iteration bounds.
 ///
-/// This is the common affine domain required by square-nest transforms. It
-/// proves control connectivity and scalar domain closure only; clients still
-/// own the exact body shape and memory-dependence proof for their rewrite.
+/// This proves control connectivity and loop-closed scalar boundaries only;
+/// clients still own the exact body shape, iteration-domain relation, and
+/// memory-dependence proof for their rewrite.
 #[derive(Debug, Clone)]
-pub struct SquareCountedLoopNest {
+pub struct PerfectCountedLoopNest {
     pub outer: CountedLoop,
     pub inner: CountedLoop,
     pub outer_blocks: HashSet<BasicBlockId>,
     pub inner_blocks: HashSet<BasicBlockId>,
+    pub outer_defs: HashSet<LocalId>,
     pub outer_values: LoopValueContract,
     pub inner_values: LoopValueContract,
 }
@@ -364,16 +364,34 @@ pub fn analyze_square_counted_loop_nest(
     scev: &ScevAnalysis,
     outer_loop: &NaturalLoop,
     inner_loop: &NaturalLoop,
-) -> Option<SquareCountedLoopNest> {
+) -> Option<PerfectCountedLoopNest> {
+    let nest = analyze_perfect_counted_loop_nest(function, cfg, scev, outer_loop, inner_loop)?;
+    if nest.outer.bound != nest.inner.bound
+        || !nest
+            .outer
+            .has_zero_start_unit_step_from(nest.outer.preheader)
+        || !nest
+            .inner
+            .has_zero_start_unit_step_from(nest.inner.preheader)
+    {
+        return None;
+    }
+    Some(nest)
+}
+
+pub fn analyze_perfect_counted_loop_nest(
+    function: &MirFunction,
+    cfg: &Cfg,
+    scev: &ScevAnalysis,
+    outer_loop: &NaturalLoop,
+    inner_loop: &NaturalLoop,
+) -> Option<PerfectCountedLoopNest> {
     let outer = analyze_counted_loop(function, cfg, outer_loop, scev)?;
     let inner = analyze_counted_loop(function, cfg, inner_loop, scev)?;
     if !outer.has_exact_forward_lt_guard()
         || !inner.has_exact_forward_lt_guard()
         || outer.body != inner.preheader
         || inner.exit != outer.latch
-        || outer.bound != inner.bound
-        || !outer.has_zero_start_unit_step_from(outer.preheader)
-        || !inner.has_zero_start_unit_step_from(inner.preheader)
         || !is_plain_backedge(function, outer.latch, outer.header)
         || !is_plain_backedge(function, inner.latch, inner.header)
     {
@@ -382,8 +400,13 @@ pub fn analyze_square_counted_loop_nest(
 
     let outer_blocks = loop_block_set(outer_loop);
     let inner_blocks = loop_block_set(inner_loop);
-    let defined = crate::mir::core::loop_facts::assigned_locals_in_blocks(function, &outer_blocks)?;
-    if !crate::mir::core::loop_facts::i32_operand_is_loop_invariant(&outer.bound, &defined) {
+    let outer_defs =
+        crate::mir::core::loop_facts::assigned_locals_in_blocks(function, &outer_blocks)?;
+    let inner_defs =
+        crate::mir::core::loop_facts::assigned_locals_in_blocks(function, &inner_blocks)?;
+    if !crate::mir::core::loop_facts::i32_operand_is_loop_invariant(&outer.bound, &outer_defs)
+        || !crate::mir::core::loop_facts::i32_operand_is_loop_invariant(&inner.bound, &inner_defs)
+    {
         return None;
     }
     let outer_form = LoopSimplifyForm::analyze(function, cfg, outer_loop)?;
@@ -391,11 +414,12 @@ pub fn analyze_square_counted_loop_nest(
     let outer_values = LoopValueContract::analyze(function, cfg, &outer_form).ok()?;
     let inner_values = LoopValueContract::analyze(function, cfg, &inner_form).ok()?;
 
-    Some(SquareCountedLoopNest {
+    Some(PerfectCountedLoopNest {
         outer,
         inner,
         outer_blocks,
         inner_blocks,
+        outer_defs,
         outer_values,
         inner_values,
     })
