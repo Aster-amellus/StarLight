@@ -332,3 +332,14 @@ calls, branches, or multiply/divide/remainder counts. Matched 5-run ×
 3-iteration QEMU medians show slowdowns of 0.8% to 1.6% across the three cases,
 below the declared 5% abort threshold. Production Rust is 60,332 physical
 lines, 29,762 below `regional/main` and 20,332 above the 40,000-line target.
+
+The following MemorySSA representation tranche removed the explicit
+`MemoryPhi` object graph after its only production inspector disappeared.
+Load forwarding and repeated-load materialization consume only stable
+`ReachingMemoryDef` equality, so the solver still assigns one monotone join ID
+per `(block, channel)` but no longer stores incoming sources, block/key
+metadata, or operand-cell accounting in the analysis snapshot. Diamond,
+loop-backedge, function-entry-loop, unknown-call, unreachable-predecessor, and
+cross-key tests retain the version-separation contract. All 60 pass-counter
+files and final performance assemblies are identical to `ed51e0a`. This removes
+96 production lines and leaves 60,236 physical Rust lines under `src/`.

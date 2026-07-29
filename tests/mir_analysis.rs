@@ -4,8 +4,7 @@ use starlight_compiler::mir::analysis::affine::AffineResolver;
 use starlight_compiler::mir::analysis::alias::{AliasFacts, MemoryBase, MemoryClobber, MemoryKey};
 use starlight_compiler::mir::analysis::memory_effects::RegionMemoryEffects;
 use starlight_compiler::mir::analysis::memory_ssa::{
-    MemoryAccess, MemoryAccessKind, MemoryLocation, MemoryPhiId, MemoryPhiIncoming, MemorySsaLite,
-    ReachingMemoryDef,
+    MemoryAccess, MemoryAccessKind, MemoryLocation, MemoryPhiId, MemorySsaLite, ReachingMemoryDef,
 };
 use starlight_compiler::mir::analysis::range::{IntRangeFact, RangeFacts, RangeState};
 use starlight_compiler::mir::analysis::scev::{ScevAnalysis, ScevValue};
@@ -2634,12 +2633,6 @@ fn memory_ssa_builds_exact_key_phi_for_diamond() {
 
     let memory = memory_ssa(&function);
     let global_key = MemoryKey::Global(global.raw());
-    let store = find_memory_def(
-        &memory,
-        MemoryLocation::Statement { block: 2, index: 0 },
-        Some(&global_key),
-        false,
-    );
     let joined_load = find_memory_use(
         &memory,
         MemoryLocation::Statement { block: 3, index: 0 },
@@ -2652,27 +2645,7 @@ fn memory_ssa_builds_exact_key_phi_for_diamond() {
     let Some(key_def) = stamp.key else {
         panic!("expected an exact-key reaching definition");
     };
-    let phi_id = expect_memory_phi(key_def);
-    let Some(phi) = memory.phi(phi_id) else {
-        panic!("missing exact-key memory phi {phi_id:?}");
-    };
-    assert_eq!(phi.id, phi_id);
-    assert_eq!(phi.block, BasicBlockId::from_raw(3));
-    assert_eq!(phi.key, Some(global_key.clone()));
-    assert_eq!(
-        phi.incomings.as_slice(),
-        &[
-            (
-                MemoryPhiIncoming::Block(BasicBlockId::from_raw(1)),
-                ReachingMemoryDef::Entry,
-            ),
-            (
-                MemoryPhiIncoming::Block(BasicBlockId::from_raw(2)),
-                ReachingMemoryDef::Access(store.id),
-            ),
-        ]
-    );
-    assert_eq!(memory.phis().len(), 1);
+    expect_memory_phi(key_def);
 
     // Direct-global Phi identity is the admitted analysis boundary; consumers
     // still prove scalar type separately. Locals keep the conservative join
@@ -2690,12 +2663,6 @@ fn memory_ssa_builds_exact_key_phi_for_diamond() {
         panic!("expected joined local access to be a use");
     };
     assert_eq!(local_stamp.key, Some(ReachingMemoryDef::Unknown));
-    assert!(
-        memory
-            .phis()
-            .iter()
-            .all(|candidate| candidate.key.as_ref() != Some(&local_key))
-    );
 }
 
 #[test]
@@ -2764,12 +2731,6 @@ fn memory_ssa_keeps_common_def_isolated_from_other_key_phi() {
         Some(&common_key),
         false,
     );
-    let other_store = find_memory_def(
-        &memory,
-        MemoryLocation::Statement { block: 2, index: 0 },
-        Some(&other_key),
-        false,
-    );
     let common_load = find_memory_use(
         &memory,
         MemoryLocation::Statement { block: 3, index: 0 },
@@ -2806,25 +2767,7 @@ fn memory_ssa_keeps_common_def_isolated_from_other_key_phi() {
     let Some(other_key_def) = other_stamp.key else {
         panic!("expected other-global exact-key reaching definition");
     };
-    let phi_id = expect_memory_phi(other_key_def);
-    let Some(phi) = memory.phi(phi_id) else {
-        panic!("missing other-key memory phi {phi_id:?}");
-    };
-    assert_eq!(phi.key, Some(other_key));
-    assert_eq!(
-        phi.incomings.as_slice(),
-        &[
-            (
-                MemoryPhiIncoming::Block(BasicBlockId::from_raw(1)),
-                ReachingMemoryDef::Entry,
-            ),
-            (
-                MemoryPhiIncoming::Block(BasicBlockId::from_raw(2)),
-                ReachingMemoryDef::Access(other_store.id),
-            ),
-        ]
-    );
-    assert_eq!(memory.phis().len(), 1);
+    expect_memory_phi(other_key_def);
 }
 
 #[test]
@@ -2888,12 +2831,6 @@ fn memory_ssa_keeps_loop_phi_stable_across_backedge() {
     let memory = memory_ssa(&function);
     let global_key = MemoryKey::Global(global.raw());
     let untouched_key = MemoryKey::Global(untouched_global.raw());
-    let backedge_store = find_memory_def(
-        &memory,
-        MemoryLocation::Statement { block: 2, index: 0 },
-        Some(&global_key),
-        false,
-    );
     let header_load = find_memory_use(
         &memory,
         MemoryLocation::Statement { block: 1, index: 0 },
@@ -2907,35 +2844,6 @@ fn memory_ssa_keeps_loop_phi_stable_across_backedge() {
         panic!("expected loop-header exact-key reaching definition");
     };
     let phi_id = expect_memory_phi(key_def);
-    let Some(phi) = memory.phi(phi_id) else {
-        panic!("missing loop-header memory phi {phi_id:?}");
-    };
-    assert_eq!(phi.block, BasicBlockId::from_raw(1));
-    assert_eq!(phi.key, Some(global_key.clone()));
-    assert_eq!(
-        phi.incomings.as_slice(),
-        &[
-            (
-                MemoryPhiIncoming::Block(BasicBlockId::from_raw(0)),
-                ReachingMemoryDef::Entry,
-            ),
-            (
-                MemoryPhiIncoming::Block(BasicBlockId::from_raw(2)),
-                ReachingMemoryDef::Access(backedge_store.id),
-            ),
-        ]
-    );
-    assert_eq!(
-        memory
-            .phis()
-            .iter()
-            .filter(|candidate| {
-                candidate.block == BasicBlockId::from_raw(1)
-                    && candidate.key.as_ref() == Some(&global_key)
-            })
-            .count(),
-        1
-    );
 
     // Both the header use and its dominated exit use must refer to the same
     // stable Phi ID after the backedge reaches the fixed point.
@@ -3018,7 +2926,6 @@ fn memory_ssa_builds_unknown_channel_phi_for_call_edge() {
 
     let memory = memory_ssa(&function);
     let global_key = MemoryKey::Global(global.raw());
-    let call_def = find_memory_def(&memory, MemoryLocation::Terminator { block: 2 }, None, true);
     let joined_load = find_memory_use(
         &memory,
         MemoryLocation::Statement { block: 3, index: 0 },
@@ -3031,26 +2938,7 @@ fn memory_ssa_builds_unknown_channel_phi_for_call_edge() {
     // Calls advance only the may-alias channel here; the exact global channel
     // remains at Entry and must not acquire a redundant phi.
     assert_eq!(stamp.key, Some(ReachingMemoryDef::Entry));
-    let phi_id = expect_memory_phi(stamp.unknown);
-    let Some(phi) = memory.phi(phi_id) else {
-        panic!("missing unknown-channel memory phi {phi_id:?}");
-    };
-    assert_eq!(phi.block, BasicBlockId::from_raw(3));
-    assert_eq!(phi.key, None);
-    assert_eq!(
-        phi.incomings.as_slice(),
-        &[
-            (
-                MemoryPhiIncoming::Block(BasicBlockId::from_raw(1)),
-                ReachingMemoryDef::Entry,
-            ),
-            (
-                MemoryPhiIncoming::Block(BasicBlockId::from_raw(2)),
-                ReachingMemoryDef::Access(call_def.id),
-            ),
-        ]
-    );
-    assert_eq!(memory.phis().len(), 1);
+    expect_memory_phi(stamp.unknown);
 }
 
 #[test]
@@ -3106,7 +2994,6 @@ fn memory_ssa_ignores_unreachable_clobber_predecessor() {
     assert_eq!(stamp.unknown, ReachingMemoryDef::Entry);
     assert_eq!(stamp.key, Some(ReachingMemoryDef::Entry));
     assert!(memory.in_state(BasicBlockId::from_raw(2)).is_none());
-    assert!(memory.phis().is_empty());
 }
 
 #[test]
@@ -3154,12 +3041,6 @@ fn memory_ssa_entry_loop_phi_keeps_synthetic_entry_incoming() {
     let memory = memory_ssa(&function);
     assert!(memory.is_complete());
     let global_key = MemoryKey::Global(global.raw());
-    let backedge_store = find_memory_def(
-        &memory,
-        MemoryLocation::Statement { block: 1, index: 0 },
-        Some(&global_key),
-        false,
-    );
     let header_load = find_memory_use(
         &memory,
         MemoryLocation::Statement { block: 0, index: 0 },
@@ -3172,36 +3053,7 @@ fn memory_ssa_entry_loop_phi_keeps_synthetic_entry_incoming() {
     let Some(key_def) = stamp.key else {
         panic!("expected entry-header exact-key reaching definition");
     };
-    let phi_id = expect_memory_phi(key_def);
-    let Some(phi) = memory.phi(phi_id) else {
-        panic!("missing entry-header memory phi {phi_id:?}");
-    };
-
-    // The function-entry fact is a real dataflow input, not a fabricated CFG
-    // predecessor block, so it remains distinguishable from the backedge.
-    assert_eq!(phi.block, BasicBlockId::from_raw(0));
-    assert_eq!(phi.key, Some(global_key.clone()));
-    assert_eq!(
-        phi.incomings.as_slice(),
-        &[
-            (MemoryPhiIncoming::Entry, ReachingMemoryDef::Entry),
-            (
-                MemoryPhiIncoming::Block(BasicBlockId::from_raw(1)),
-                ReachingMemoryDef::Access(backedge_store.id),
-            ),
-        ]
-    );
-    assert_eq!(
-        memory
-            .phis()
-            .iter()
-            .filter(|candidate| {
-                candidate.block == BasicBlockId::from_raw(0)
-                    && candidate.key.as_ref() == Some(&global_key)
-            })
-            .count(),
-        1
-    );
+    expect_memory_phi(key_def);
 }
 
 #[test]
@@ -3251,9 +3103,6 @@ fn memory_ssa_ignores_unreachable_predecessor_to_entry() {
     assert_eq!(stamp.unknown, ReachingMemoryDef::Entry);
     assert_eq!(stamp.key, Some(ReachingMemoryDef::Entry));
     assert!(memory.in_state(BasicBlockId::from_raw(1)).is_none());
-    assert!(memory.phis().iter().all(|phi| {
-        phi.block != BasicBlockId::from_raw(0) || phi.key.as_ref() != Some(&global_key)
-    }));
 }
 
 #[test]
@@ -3312,9 +3161,6 @@ fn memory_ssa_no_write_loop_avoids_target_key_phi() {
     };
     assert_eq!(stamp.unknown, ReachingMemoryDef::Entry);
     assert_eq!(stamp.key, Some(ReachingMemoryDef::Entry));
-    assert!(memory.phis().iter().all(|phi| {
-        phi.block != BasicBlockId::from_raw(1) || phi.key.as_ref() != Some(&global_key)
-    }));
 }
 
 fn branch_join_function() -> MirFunction {

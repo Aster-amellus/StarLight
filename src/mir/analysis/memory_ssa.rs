@@ -16,15 +16,11 @@ impl MemoryAccessId {
 }
 
 /// Stable identity for one memory-version merge at a CFG block entry.
+///
+/// Consumers compare this identity; the analysis deliberately does not retain
+/// incoming operands because no optimization needs a MemoryPhi object graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MemoryPhiId(u32);
-
-impl MemoryPhiId {
-    /// Returns the dense analysis-local index used by [`MemorySsaLite::phi`].
-    pub fn raw(self) -> u32 {
-        self.0
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MemoryLocation {
@@ -39,37 +35,6 @@ pub enum ReachingMemoryDef {
     /// Stable block-entry merge of distinct reaching definitions.
     Phi(MemoryPhiId),
     Unknown,
-}
-
-/// Identifies either synthetic function entry or a reachable unique
-/// predecessor feeding a memory phi. A typed entry source avoids sentinel IDs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum MemoryPhiIncoming {
-    /// The memory state before the function executes its entry block.
-    Entry,
-    /// The state carried by a reachable unique predecessor.
-    Block(BasicBlockId),
-}
-
-/// A block-entry merge for one independent memory-version channel.
-///
-/// `key == None` denotes the unknown-memory channel. A concrete key denotes
-/// the exact direct-global channel currently admitted for Phi construction;
-/// the two channels intentionally remain independent.
-///
-/// Stable identity may retain a Phi whose final operands are equal. Incoming
-/// sources are deterministic: synthetic entry first, then unique predecessor
-/// blocks in ascending block-ID order.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MemoryPhi {
-    /// Stable identity retained across fixed-point solver iterations.
-    pub id: MemoryPhiId,
-    /// Block whose entry state owns this merge.
-    pub block: BasicBlockId,
-    /// Exact-key channel, or `None` for the unknown-memory channel.
-    pub key: Option<MemoryKey>,
-    /// Final reaching definition supplied by each reachable incoming source.
-    pub incomings: Vec<(MemoryPhiIncoming, ReachingMemoryDef)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -146,14 +111,12 @@ pub struct MemorySsaLite {
     by_location: BTreeMap<MemoryLocation, Vec<MemoryAccessId>>,
     events_by_block: Vec<Vec<MemoryAccessId>>,
     in_states: Vec<Option<MemoryState>>,
-    phis: Vec<MemoryPhi>,
 }
 
 // PERF: The solver can retain O(B*A) reaching-definition cells. Preserve that
 // admission model for both input and output states, and bound the additional
 // O(rounds*edges*channels) merge work separately below.
 const MAX_MEMORY_STATE_CELLS: usize = 2_000_000;
-const MAX_MEMORY_PHI_OPERANDS: usize = 1_000_000;
 const MAX_MEMORY_MERGE_OPERAND_VISITS: usize = 4_000_000;
 const MAX_MEMORY_SOLVER_STEPS: usize = 1_000_000;
 
@@ -182,7 +145,6 @@ impl MemorySsaLite {
             by_location: builder.by_location,
             events_by_block: builder.events_by_block,
             in_states: solved.in_states,
-            phis: solved.phis,
         };
         this.fill_use_stamps(function);
         this
@@ -195,7 +157,6 @@ impl MemorySsaLite {
             by_location: BTreeMap::new(),
             events_by_block: vec![Vec::new(); block_count],
             in_states: vec![None; block_count],
-            phis: Vec::new(),
         }
     }
 
@@ -247,16 +208,6 @@ impl MemorySsaLite {
         self.in_states
             .get(block.raw() as usize)
             .and_then(Option::as_ref)
-    }
-
-    /// Returns all stable block-entry memory-version merges.
-    pub fn phis(&self) -> &[MemoryPhi] {
-        &self.phis
-    }
-
-    /// Looks up a memory phi by its stable analysis-local identity.
-    pub fn phi(&self, id: MemoryPhiId) -> Option<&MemoryPhi> {
-        self.phis.get(id.raw() as usize)
     }
 
     /// Returns the exact-key and unknown-memory channels for a matching use.
@@ -493,18 +444,15 @@ impl<'a> MemoryEventBuilder<'a> {
 
 struct SolvedMemoryStates {
     in_states: Vec<Option<MemoryState>>,
-    phis: Vec<MemoryPhi>,
 }
 
 #[derive(Default)]
-struct MemoryPhiTable {
+struct MemoryJoinTable {
     ids: BTreeMap<(u32, Option<MemoryKey>), MemoryPhiId>,
-    phis: Vec<MemoryPhi>,
-    operand_cells: usize,
     merge_operand_visits: usize,
 }
 
-impl MemoryPhiTable {
+impl MemoryJoinTable {
     fn charge_merge_visits(&mut self, additional: usize) -> Result<(), ()> {
         let Some(next_visits) = self.merge_operand_visits.checked_add(additional) else {
             return Err(());
@@ -520,14 +468,14 @@ impl MemoryPhiTable {
         &mut self,
         block: BasicBlockId,
         key: Option<MemoryKey>,
-        incomings: &[(MemoryPhiIncoming, ReachingMemoryDef)],
+        incomings: &[ReachingMemoryDef],
     ) -> Result<ReachingMemoryDef, ()> {
         self.charge_merge_visits(incomings.len())?;
-        let Some(common) = incomings.first().map(|(_, def)| *def) else {
+        let Some(common) = incomings.first().copied() else {
             return Err(());
         };
-        let all_common = incomings.iter().all(|(_, def)| *def == common);
-        if !memory_phi_supported_channel(key.as_ref()) {
+        let all_common = incomings.iter().all(|def| *def == common);
+        if !stable_join_supported_channel(key.as_ref()) {
             // PERF: The P14B consumer queries direct Global keys and proves
             // scalar legality separately. Local and indexed keys can number
             // in the hundreds in one loop-heavy MIR function; retaining their
@@ -545,45 +493,12 @@ impl MemoryPhiTable {
         }
 
         let id = if let Some(id) = existing {
-            let index = id.raw() as usize;
-            let Some(phi) = self.phis.get(index) else {
-                return Err(());
-            };
-            let Some(base_cells) = self.operand_cells.checked_sub(phi.incomings.len()) else {
-                return Err(());
-            };
-            let Some(next_cells) = base_cells.checked_add(incomings.len()) else {
-                return Err(());
-            };
-            if next_cells > MAX_MEMORY_PHI_OPERANDS {
-                return Err(());
-            }
-            let stored_incomings = incomings.to_vec();
-            self.operand_cells = next_cells;
-            let Some(phi) = self.phis.get_mut(index) else {
-                return Err(());
-            };
-            phi.incomings = stored_incomings;
             id
         } else {
-            let Some(next_cells) = self.operand_cells.checked_add(incomings.len()) else {
-                return Err(());
-            };
-            if next_cells > MAX_MEMORY_PHI_OPERANDS {
-                return Err(());
-            }
-            let Ok(raw) = u32::try_from(self.phis.len()) else {
+            let Ok(raw) = u32::try_from(self.ids.len()) else {
                 return Err(());
             };
             let id = MemoryPhiId(raw);
-            let stored_incomings = incomings.to_vec();
-            self.operand_cells = next_cells;
-            self.phis.push(MemoryPhi {
-                id,
-                block,
-                key,
-                incomings: stored_incomings,
-            });
             self.ids.insert(component, id);
             id
         };
@@ -591,7 +506,7 @@ impl MemoryPhiTable {
         // Once a component has observed distinct reaching definitions, keep
         // its stable phi identity even if a later solver round temporarily
         // presents equal operands. This monotone identity makes cyclic CFG
-        // fixed points converge without renumbering phis.
+        // fixed points converge without retaining or renumbering operands.
         Ok(ReachingMemoryDef::Phi(id))
     }
 }
@@ -608,7 +523,7 @@ fn solve_memory_states(
     if entry >= in_states.len() {
         return None;
     }
-    let mut phis = MemoryPhiTable::default();
+    let mut joins = MemoryJoinTable::default();
     let mut queued = vec![false; function.blocks.len()];
     // PERF: A LIFO worklist carries definitions through deep loop paths before
     // revisiting their headers. On the P14B conv2d probe, FIFO pushed block
@@ -638,7 +553,7 @@ fn solve_memory_states(
             block_id == function.entry,
             predecessors.get(block_index)?,
             &out_states,
-            &mut phis,
+            &mut joins,
         )
         .ok()?;
         let Some(next_in) = next_in else {
@@ -657,10 +572,9 @@ fn solve_memory_states(
             return None;
         };
         *out_slot = Some(next_out);
-        // Phi operands can change while the block's outgoing Phi IDs remain
-        // identical. Downstream states refer to those stable IDs and observe
-        // the final operands through `phis`, so only an ID/state change needs
-        // to requeue successors.
+        // Incoming definitions can change while the block's outgoing join IDs
+        // remain identical. Downstream states compare those stable IDs, so
+        // only an ID/state change needs to requeue successors.
         if !out_changed {
             continue;
         }
@@ -680,10 +594,7 @@ fn solve_memory_states(
         }
     }
 
-    Some(SolvedMemoryStates {
-        in_states,
-        phis: phis.phis,
-    })
+    Some(SolvedMemoryStates { in_states })
 }
 
 fn unique_predecessors(function: &MirFunction) -> Option<Vec<Vec<BasicBlockId>>> {
@@ -705,12 +616,12 @@ fn merge_predecessor_states(
     include_function_entry: bool,
     predecessors: &[BasicBlockId],
     out_states: &[Option<MemoryState>],
-    phis: &mut MemoryPhiTable,
+    joins: &mut MemoryJoinTable,
 ) -> Result<Option<MemoryState>, ()> {
     let entry_state = MemoryState::entry();
     let mut reachable = Vec::new();
     if include_function_entry {
-        reachable.push((MemoryPhiIncoming::Entry, &entry_state));
+        reachable.push(&entry_state);
     }
     for predecessor in predecessors {
         let Some(state) = out_states
@@ -719,7 +630,7 @@ fn merge_predecessor_states(
         else {
             continue;
         };
-        reachable.push((MemoryPhiIncoming::Block(*predecessor), state));
+        reachable.push(state);
     }
     if reachable.is_empty() {
         return Ok(None);
@@ -729,22 +640,18 @@ fn merge_predecessor_states(
     // avoids the O(number-of-tracked-keys) Phi-table work below. On the P14B
     // conv2d compile-time probe, applying the generic merge to these blocks was
     // the dominant cause of the MemorySSA build regression.
-    if let [(.., state)] = reachable.as_slice() {
+    if let [state] = reachable.as_slice() {
         return Ok(Some((*state).clone()));
     }
-    // PERF: Reuse one buffer for every channel at this join. Loop-heavy MIR can
-    // carry hundreds of keys, while only a small scalar-global subset may
-    // materialize a Phi and therefore needs an owned operand vector.
+    // PERF: Reuse one temporary definition buffer for every channel at this
+    // join. Loop-heavy MIR can carry hundreds of keys, but join identity needs
+    // only the definitions for the channel currently being merged.
     let mut incomings = Vec::with_capacity(reachable.len());
-    incomings.extend(
-        reachable
-            .iter()
-            .map(|(source, state)| (*source, state.unknown())),
-    );
-    let unknown = phis.merge_component(block, None, &incomings)?;
+    incomings.extend(reachable.iter().map(|state| state.unknown()));
+    let unknown = joins.merge_component(block, None, &incomings)?;
 
     let mut keys = BTreeSet::new();
-    for (_, state) in &reachable {
+    for state in &reachable {
         keys.extend(state.keys.keys().cloned());
     }
     // A previously-created Phi keeps its stable ID even if every current
@@ -752,9 +659,9 @@ fn merge_predecessor_states(
     // otherwise omit it from the sparse state maps.
     // Count the full-table walk before performing it so oversized analyses
     // become explicitly incomplete rather than bypassing the merge-work cap.
-    phis.charge_merge_visits(phis.ids.len())?;
-    keys.extend(phis.ids.iter().filter_map(|((phi_block, key), _)| {
-        (*phi_block == block.raw())
+    joins.charge_merge_visits(joins.ids.len())?;
+    keys.extend(joins.ids.iter().filter_map(|((join_block, key), _)| {
+        (*join_block == block.raw())
             .then_some(key.as_ref())
             .flatten()
             .cloned()
@@ -765,12 +672,8 @@ fn merge_predecessor_states(
     };
     for key in keys {
         incomings.clear();
-        incomings.extend(
-            reachable
-                .iter()
-                .map(|(source, state)| (*source, state.key(&key))),
-        );
-        let def = phis.merge_component(block, Some(key.clone()), &incomings)?;
+        incomings.extend(reachable.iter().map(|state| state.key(&key)));
+        let def = joins.merge_component(block, Some(key.clone()), &incomings)?;
         merged.set_key(key, def);
     }
     Ok(Some(merged))
@@ -817,6 +720,6 @@ fn entry_stamp(key: Option<&MemoryKey>) -> MemoryStamp {
     }
 }
 
-fn memory_phi_supported_channel(key: Option<&MemoryKey>) -> bool {
+fn stable_join_supported_channel(key: Option<&MemoryKey>) -> bool {
     key.is_none_or(|key| matches!(key, MemoryKey::Global(_)))
 }

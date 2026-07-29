@@ -190,22 +190,23 @@ normalize 后的循环上界因此可证明 `(7*i) >= 0`，后续 `% 16 -> & 15`
 `MemoryKey` channel 分别维护 block-entry/block-exit state。可达 unique
 predecessor 的 reaching definition 首次出现分歧时，unknown-memory channel 与
 direct `MemoryKey::Global` channel 会在 block entry 建立由
-`(block, Option<MemoryKey>)` 标识的 `MemoryPhi`；该 ID 只在本次 analysis 的
-fixed-point 求解内保持稳定。其余非 Global exact-key channel 暂时保留原有的
-保守 `Unknown` join，避免在尚无合法消费者时建立大量无用 Phi。function entry
-使用有类型的 synthetic `Entry` incoming，因此 entry 同时是 loop header 时，
-可将初始内存状态与可达 backedge 一同合并；不可达前驱不参与 merge。求解完成后
-只保留 block-entry state、use stamp 与 Phi，edge/block-exit state 不进入 analysis
-snapshot。state cell、phi operand、merge-work visit 和 solver step 都有硬预算；
-任一预算超限或计数溢出都会产生 `is_complete() == false` 的空分析结果，依赖
-“无 clobber”结论的变换必须拒绝。完整分析还按 block 暴露源码顺序的连续
+`(block, Option<MemoryKey>)` 标识的稳定 join ID；该 ID 只在本次 analysis 的
+fixed-point 求解内有意义，consumer 只比较版本身份。显式 Phi incoming 对象图
+已经删除，因为生产 pass 不读取 block/key/incoming 列表。其余非 Global
+exact-key channel 暂时保留原有的保守 `Unknown` join，避免在尚无合法消费者时
+建立大量无用版本。function entry 的 synthetic `Entry` state 会与可达 backedge
+一同合并，不可达前驱不参与 merge。求解完成后只保留 block-entry state 与 use
+stamp，edge/block-exit state 和 join table 都不进入 analysis snapshot。state
+cell、merge-work visit 和 solver step 都有硬预算；任一预算超限或计数溢出都会
+产生 `is_complete() == false` 的空分析结果，依赖“无 clobber”结论的变换必须
+拒绝。完整分析还按 block 暴露源码顺序的连续
 access slice；`RegionMemoryEffects` 可直接从这些 Def 事件建立 alias-aware
 clobber summary，避免 consumer 重新扫描 MIR 或按函数事件过滤 block。
 
 这仍不是带 clobber walker 和 object/base epoch 的完整 MemorySSA。exact-key 与
 unknown-memory 两个 channel 的 stamp 可支撑现有保守查询，但稳定 Phi 身份当前
 只承诺给 direct-global key；具体变换仍须独立证明对象是标量。indexed/range PRE
-仍须独立的 overlap proof 或 object/base epoch，不能仅因存在 `MemoryPhi` 就获得
+仍须独立的 overlap proof 或 object/base epoch，不能仅因存在稳定 join ID 就获得
 合法性。
 
 Loop transforms that reorder iterations or statements must ask dependence
