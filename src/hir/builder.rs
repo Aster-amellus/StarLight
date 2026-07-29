@@ -1,8 +1,8 @@
 use crate::error::CompileError;
 use crate::frontend::ast;
 use crate::hir::symbol::{
-    FunctionSig, ParamSig, ScopeStack, Symbol, SymbolId, SymbolKind, SymbolLookup, SymbolTable,
-    empty_symbol,
+    FunctionContract, FunctionSig, ParamSig, ScopeStack, Symbol, SymbolId, SymbolKind,
+    SymbolLookup, SymbolTable, empty_symbol,
 };
 use crate::hir::tree::{
     GlobalInit, HirBinaryOp, HirBlock, HirBlockItem, HirDecl, HirExpr, HirExprKind, HirFunction,
@@ -53,7 +53,7 @@ impl HirBuilder {
                       name: &str,
                       ret: HirType,
                       params: Vec<ParamSig>|
-         -> Result<(), CompileError> {
+         -> Result<SymbolId, CompileError> {
             builder.declare_symbol(SymbolSpec {
                 name: name.to_string(),
                 kind: SymbolKind::RuntimeFunction,
@@ -64,25 +64,32 @@ impl HirBuilder {
                 is_const: false,
                 const_value: None,
                 signature: Some(FunctionSig { ret, params }),
-            })?;
-            Ok(())
+            })
         };
 
         insert(self, "getint", HirType::I32, Vec::new())?;
         insert(self, "getch", HirType::I32, Vec::new())?;
         insert(self, "getfloat", HirType::F32, Vec::new())?;
-        insert(
+        let getarray = insert(
             self,
             "getarray",
             HirType::I32,
             vec![ParamSig::array(ScalarType::I32, Vec::new())],
         )?;
-        insert(
+        let getfarray = insert(
             self,
             "getfarray",
             HirType::I32,
             vec![ParamSig::array(ScalarType::F32, Vec::new())],
         )?;
+        for function in [getarray, getfarray] {
+            self.symbols.set_function_contract(
+                function,
+                FunctionContract {
+                    returns_nonnegative: true,
+                },
+            );
+        }
         insert(
             self,
             "putint",

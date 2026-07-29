@@ -22,6 +22,11 @@ pub struct FunctionSig {
     pub params: Vec<ParamSig>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FunctionContract {
+    pub returns_nonnegative: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParamSig {
     pub ty: HirType,
@@ -60,6 +65,7 @@ pub struct Symbol {
 #[derive(Default, Clone)]
 pub struct SymbolTable {
     symbols: Arena<Symbol>,
+    function_contracts: BTreeMap<u32, FunctionContract>,
 }
 
 impl SymbolTable {
@@ -76,6 +82,17 @@ impl SymbolTable {
 
     pub fn get(&self, id: SymbolId) -> Option<&Symbol> {
         self.symbols.get(id)
+    }
+
+    pub fn set_function_contract(&mut self, id: SymbolId, contract: FunctionContract) {
+        self.function_contracts.insert(id.raw(), contract);
+    }
+
+    pub fn function_contract(&self, id: SymbolId) -> FunctionContract {
+        self.function_contracts
+            .get(&id.raw())
+            .copied()
+            .unwrap_or_default()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (SymbolId, &Symbol)> {

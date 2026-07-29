@@ -379,9 +379,7 @@ fn nonnegative_runtime_call_dests(
 }
 
 fn runtime_call_returns_nonnegative(symbols: &SymbolTable, callee: SymbolId) -> bool {
-    symbols
-        .get(callee)
-        .is_some_and(|symbol| matches!(symbol.name.as_str(), "getarray" | "getfarray"))
+    symbols.function_contract(callee).returns_nonnegative
 }
 
 fn local_defs(function: &MirFunction, local: LocalId) -> Vec<DefSite> {

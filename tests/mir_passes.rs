@@ -10154,12 +10154,18 @@ fn pure_call_cse_keeps_memory_argument_after_index_redefinition() {
 fn loop_overwrite_elim_keeps_only_final_readonly_call_iteration() {
     let mut symbols = SymbolTable::new();
     let getarray = symbols.alloc(runtime_function_symbol(
-        "getarray",
+        "array_input",
         FunctionSig {
             ret: HirType::I32,
             params: vec![ParamSig::array(ScalarType::I32, Vec::new())],
         },
     ));
+    symbols.set_function_contract(
+        getarray,
+        starlight_compiler::hir::symbol::FunctionContract {
+            returns_nonnegative: true,
+        },
+    );
     let array = symbols.alloc(Symbol {
         id: SymbolId::from_raw(0),
         name: "a".to_string(),
