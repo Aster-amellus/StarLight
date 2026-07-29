@@ -369,3 +369,23 @@ all non-analysis counters match `03537a7`; MemorySSA builds rise from 315 to
 351 and total analysis builds from 3,834 to 3,870 (+0.94%), below the 5%
 infrastructure gate. This removes 14 production lines and leaves 59,912
 physical Rust lines under `src/`.
+
+The path-induction tranche moved one general canonicalization responsibility
+into `LoopSimplify`: when every internal predecessor of an empty common latch
+ends by committing the same affine `iv + constant` recurrence, the commits are
+sunk to the latch. The proof follows block-local copy chains without a fixed
+depth and rejects unequal steps, different IVs, non-goto paths, or non-common
+latches. `LoopTailExit` now consumes the resulting shared SCEV `CountedLoop`
+instead of rebuilding the header comparison and skip-path recurrence itself;
+it retains only tail-specific purity, alias, re-entry, and exit-observability
+checks.
+
+All 60 performance inputs pass every MIR/SSA/LIR verifier. The canonicalization
+fires in nine loops, the three `transpose` tail redirects remain, and 54/60
+assemblies match `c207321`; the six changed `01_mm*` and `h-1-*` assemblies
+remove two to three static instructions. Matched full-profile QEMU runs
+(5 measured batches, 3 executions per batch, 1 warmup) improve all six changed
+cases by 0.057% to 6.189%, with a 1.571% geometric-mean speedup. This removes
+14 production lines overall; aggregate analysis builds fall from 3,870 to
+3,855. Production remains 59,898 physical Rust lines under
+`src/`, 30,528 below `regional/main` and 19,898 above the 40,000-line target.

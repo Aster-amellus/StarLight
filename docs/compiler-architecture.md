@@ -1111,15 +1111,21 @@ RISC-V backend: target-specific peephole and ABI lowering
 - `LoopSimplify`：消费 `LoopInfo` 已按 header 合并的完整循环区域，并形成唯一 goto
   preheader、唯一结构 latch 和 dedicated exits。只有存在多个不同 latch block
   时才合并 backedge；唯一 conditional/call latch 不再套一层空 goto block。
+  当多个内部 predecessor 都以数学等价的 `iv = iv + C`（允许任意长度的块内
+  copy chain）结束并汇入空公共 latch 时，pass 会把最终 IV commit 下沉到 latch。
+  这让 SCEV 只需识别一个真实 recurrence，而不是由每个 loop consumer 重建
+  path-specific induction matcher；不同 IV、不同 step、非纯 goto 或非公共 latch
+  一律拒绝。
   仍需要纯 goto latch 的 consumer 必须通过 `LoopSimplifyForm` 的严格查询显式
   拒绝其他 terminator。入口即 header 时新建函数入口；所有重定向都按精确
-  terminator edge slot 完成，避免误改共享的 switch target；pass 仅对实际修改的
-  function 报告 CFG invalidation；
-- `LoopTailExit`：只做结构化的空尾部控制流重定向。它要求 header 的 `iv < bound`
-  支配 guard、guard 为同一 induction 与循环不变量的严格比较、skip path 仅做
-  可证明不溢出的单调 induction 更新，并通过 alias 与 `LoopExitFacts` 证明被跳过
-  的标量写不可观察；随后把空尾部直接导向 dedicated exit。pass 不再投影或改写
-  循环 bound，也不删除 guard 的标量定义，因此不维护第二套 preheader/latch/嵌套
+  terminator edge slot 完成，避免误改共享的 switch target；pass 对 CFG 规范化
+  和 recurrence 下沉分别报告 CFG / scalar-value invalidation；
+- `LoopTailExit`：只做结构化的空尾部控制流重定向。它消费共享
+  `CountedLoop + SCEV` 提供的 header/body/latch/exit、`iv < bound` 和唯一 unit
+  recurrence，要求 guard 为同一 induction 与循环不变量的严格比较，并确认纯
+  skip path 必经该公共 latch。alias 与 `LoopExitFacts` 再证明被跳过的标量写不可
+  观察，随后把空尾部直接导向 dedicated exit。pass 不再投影或改写循环 bound，
+  也不删除 guard 的标量定义，因此不维护第二套 preheader/latch/induction/嵌套
   loop 形状识别；
 - `LoopExitFacts`：在某个 candidate 首次到达 exit-observability proof 时按函数
   惰性构建一次 local liveness 和 address-exposure 集合，统一回答 use-point

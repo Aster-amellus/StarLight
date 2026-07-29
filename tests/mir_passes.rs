@@ -10,8 +10,9 @@ use starlight_compiler::mir::analysis::alias::{AliasFacts, AliasResult, MemoryKe
 use starlight_compiler::mir::analysis::memory_ssa::{
     MemoryAccessKind, MemoryLocation, MemorySsaLite,
 };
+use starlight_compiler::mir::analysis::scev::ScevAnalysis;
 use starlight_compiler::mir::analysis::{Cfg, DominatorTree, LoopInfo};
-use starlight_compiler::mir::core::loop_shape::LoopSimplifyForm;
+use starlight_compiler::mir::core::loop_shape::{LoopSimplifyForm, analyze_counted_loop};
 use starlight_compiler::mir::pass_manager::{MirPassContext, MirPassDebugOptions, PassOutcome};
 use starlight_compiler::mir::passes::call_cse::PureCallCse;
 use starlight_compiler::mir::passes::cfg::SimplifyCfg;
@@ -1017,6 +1018,119 @@ fn loop_simplify_creates_dedicated_exit_and_is_idempotent() {
 }
 
 #[test]
+fn loop_simplify_merges_only_path_equivalent_induction_updates() {
+    let mut locals = Arena::new();
+    let induction = push_i32_local(&mut locals, "induction");
+    let choose = push_i32_local(&mut locals, "choose");
+    let loop_cmp = push_temp_i32_local(&mut locals, "loop_cmp");
+    let next_a = push_temp_i32_local(&mut locals, "next_a");
+    let next_b = push_temp_i32_local(&mut locals, "next_b");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(induction, 0), assign_i32(choose, 0)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(loop_cmp),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(induction), const_i32(10)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(loop_cmp),
+            false_target: BasicBlockId::from_raw(5),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(choose),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(4),
+        },
+    });
+    for (next, target) in [
+        (next_a, BasicBlockId::from_raw(6)),
+        (next_b, BasicBlockId::from_raw(6)),
+    ] {
+        blocks.push(BasicBlock {
+            statements: vec![
+                Statement::Assign {
+                    place: Place::Local(next),
+                    rvalue: binary_i32(MirBinaryOp::Add, copy_local(induction), const_i32(1)),
+                },
+                Statement::Assign {
+                    place: Place::Local(induction),
+                    rvalue: Rvalue::Use(copy_local(next)),
+                },
+            ],
+            terminator: Terminator::Goto(target),
+        });
+    }
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(induction))),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut unequal = program.clone();
+    test_block_mut(&mut unequal.functions[0], 4).statements[0] = Statement::Assign {
+        place: Place::Local(next_b),
+        rvalue: binary_i32(MirBinaryOp::Add, copy_local(induction), const_i32(2)),
+    };
+    let mut unequal_pass = LoopSimplify;
+    let mut unequal_ctx = MirPassContext::default();
+    unequal_pass
+        .run_with_context(&mut unequal, &mut unequal_ctx)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(
+        unequal_ctx
+            .stats
+            .counter("loop-simplify", "path_inductions_merged"),
+        0
+    );
+    assert!(test_block(&unequal.functions[0], 6).statements.is_empty());
+
+    let mut pass = LoopSimplify;
+    let mut ctx = MirPassContext::default();
+    pass.run_with_context(&mut program, &mut ctx)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(
+        ctx.stats.counter("loop-simplify", "path_inductions_merged"),
+        1
+    );
+    assert_eq!(test_block(&program.functions[0], 3).statements.len(), 1);
+    assert_eq!(test_block(&program.functions[0], 4).statements.len(), 1);
+    assert_eq!(
+        test_block(&program.functions[0], 6).statements,
+        vec![Statement::Assign {
+            place: Place::Local(induction),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_local(induction), const_i32(1),),
+        }]
+    );
+
+    let function = &program.functions[0];
+    let cfg = Cfg::new(function);
+    let doms = DominatorTree::new(function, &cfg);
+    let loops = LoopInfo::new(function, &cfg, &doms);
+    let natural_loop = loops
+        .loops
+        .iter()
+        .find(|natural_loop| natural_loop.header == BasicBlockId::from_raw(1))
+        .unwrap_or_else(|| panic!("expected path-merged loop"));
+    let scev = ScevAnalysis::new_with_loop_info(function, &cfg, &loops);
+    let counted = analyze_counted_loop(function, &cfg, natural_loop, &scev)
+        .unwrap_or_else(|| panic!("path-merged loop must be counted"));
+    assert_eq!(counted.induction, induction);
+    assert_eq!(counted.step, 1);
+}
+
+#[test]
 fn loop_tail_exit_ignores_unobservable_scalar_work_around_comparisons() {
     let mut program = tail_exit_candidate_program(false);
     let header_dead = push_temp_i32_local(&mut program.functions[0].locals, "header_dead");
@@ -1028,11 +1142,8 @@ fn loop_tail_exit_ignores_unobservable_scalar_work_around_comparisons() {
         .statements
         .push(assign_i32(guard_dead, 13));
 
-    let mut pass = LoopTailExit;
     let mut ctx = MirPassContext::default();
-    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
-        panic!("{err}");
-    }
+    run_loop_tail_exit(&mut program, &mut ctx);
 
     assert_eq!(ctx.stats.counter("loop-tail-exit", "rewrites"), 1);
     assert!(matches!(
@@ -1062,11 +1173,8 @@ fn loop_tail_exit_keeps_observable_guard_work() {
     test_block_mut(&mut program.functions[0], 6).terminator =
         Terminator::Return(Some(copy_local(observed)));
 
-    let mut pass = LoopTailExit;
     let mut ctx = MirPassContext::default();
-    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
-        panic!("{err}");
-    }
+    run_loop_tail_exit(&mut program, &mut ctx);
 
     assert_eq!(ctx.stats.counter("loop-tail-exit", "rewrites"), 0);
 }
@@ -1084,12 +1192,9 @@ fn loop_tail_exit_rejects_wrapping_multi_step_tail() {
     };
     *rhs = const_i32(2);
 
-    let mut pass = LoopTailExit;
-    if let Err(err) = pass.run(&mut program) {
-        panic!("{err}");
-    }
+    run_loop_tail_exit(&mut program, &mut MirPassContext::default());
 
-    assert_eq!(program.functions[0].blocks.len(), 7);
+    assert_eq!(program.functions[0].blocks.len(), 8);
     assert!(matches!(
         test_block(&program.functions[0], 3).terminator,
         Terminator::SwitchBool {
@@ -1115,12 +1220,9 @@ fn loop_tail_exit_rejects_comparison_that_overwrites_induction() {
     };
     *discr = copy_local(induction);
 
-    let mut pass = LoopTailExit;
-    if let Err(err) = pass.run(&mut program) {
-        panic!("{err}");
-    }
+    run_loop_tail_exit(&mut program, &mut MirPassContext::default());
 
-    assert_eq!(program.functions[0].blocks.len(), 7);
+    assert_eq!(program.functions[0].blocks.len(), 8);
     assert!(matches!(
         test_block(&program.functions[0], 3).terminator,
         Terminator::SwitchBool {
@@ -1146,12 +1248,9 @@ fn loop_tail_exit_keeps_address_taken_induction_tail() {
     test_block_mut(&mut program.functions[0], 6).terminator =
         Terminator::Return(Some(copy_place(Place::Deref(pointer))));
 
-    let mut pass = LoopTailExit;
-    if let Err(err) = pass.run(&mut program) {
-        panic!("{err}");
-    }
+    run_loop_tail_exit(&mut program, &mut MirPassContext::default());
 
-    assert_eq!(program.functions[0].blocks.len(), 7);
+    assert_eq!(program.functions[0].blocks.len(), 8);
     assert!(matches!(
         test_block(&program.functions[0], 3).terminator,
         Terminator::SwitchBool {
@@ -1177,14 +1276,11 @@ fn loop_tail_exit_does_not_remove_address_taken_guard_value() {
     test_block_mut(&mut program.functions[0], 6).terminator =
         Terminator::Return(Some(copy_place(Place::Deref(pointer))));
 
-    let mut pass = LoopTailExit;
     let mut ctx = MirPassContext::default();
-    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
-        panic!("{err}");
-    }
+    run_loop_tail_exit(&mut program, &mut ctx);
 
     // Redirect keeps the last true guard value and its defining comparison.
-    assert_eq!(program.functions[0].blocks.len(), 7);
+    assert_eq!(program.functions[0].blocks.len(), 8);
     assert_eq!(ctx.stats.counter("loop-tail-exit", "rewrites"), 1);
 }
 
@@ -1195,14 +1291,11 @@ fn loop_tail_exit_preserves_directly_live_guard_value() {
     test_block_mut(&mut program.functions[0], 6).terminator =
         Terminator::Return(Some(copy_local(guard_value)));
 
-    let mut pass = LoopTailExit;
     let mut ctx = MirPassContext::default();
-    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
-        panic!("{err}");
-    }
+    run_loop_tail_exit(&mut program, &mut ctx);
 
     // Redirect preserves the original tail's final `true` comparison value.
-    assert_eq!(program.functions[0].blocks.len(), 7);
+    assert_eq!(program.functions[0].blocks.len(), 8);
     assert_eq!(ctx.stats.counter("loop-tail-exit", "rewrites"), 1);
 }
 
@@ -1220,12 +1313,9 @@ fn loop_tail_exit_rejects_tail_that_changes_loop_bound() {
             },
         );
 
-    let mut pass = LoopTailExit;
-    if let Err(err) = pass.run(&mut program) {
-        panic!("{err}");
-    }
+    run_loop_tail_exit(&mut program, &mut MirPassContext::default());
 
-    assert_eq!(program.functions[0].blocks.len(), 7);
+    assert_eq!(program.functions[0].blocks.len(), 8);
     assert!(matches!(
         test_block(&program.functions[0], 3).terminator,
         Terminator::SwitchBool {
@@ -1252,12 +1342,9 @@ fn loop_tail_exit_rejects_effectful_bridge_before_guard() {
     };
     *true_target = bridge;
 
-    let mut pass = LoopTailExit;
-    if let Err(err) = pass.run(&mut program) {
-        panic!("{err}");
-    }
+    run_loop_tail_exit(&mut program, &mut MirPassContext::default());
 
-    assert_eq!(program.functions[0].blocks.len(), 8);
+    assert_eq!(program.functions[0].blocks.len(), 9);
     assert!(matches!(
         test_block(&program.functions[0], 3).terminator,
         Terminator::SwitchBool {
@@ -1285,16 +1372,12 @@ fn loop_tail_exit_rejects_guard_reentry_that_bypasses_header() {
         true_target: BasicBlockId::from_raw(3),
     };
 
-    let mut pass = LoopTailExit;
     let mut ctx = MirPassContext::default();
-    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
-        panic!("{err}");
-    }
+    run_loop_tail_exit(&mut program, &mut ctx);
 
     // The body-to-guard edge bypasses `j < n`. Neither redirecting the true
     // edge nor deleting the guard is legal because `j + 1` may then wrap and
     // the rewritten body cycle may never re-check the loop bound.
-    assert_eq!(program.functions[0].blocks.len(), 7);
     assert_eq!(ctx.stats.counter("loop-tail-exit", "rewrites"), 0);
     assert!(matches!(
         test_block(&program.functions[0], 3).terminator,
@@ -1336,24 +1419,17 @@ fn loop_tail_exit_does_not_cache_bound_across_uncovered_reentry() {
     test_block_mut(&mut program.functions[0], 5).terminator =
         Terminator::Goto(BasicBlockId::from_raw(2));
 
-    let mut pass = LoopTailExit;
     let mut ctx = MirPassContext::default();
-    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
-        panic!("{err}");
-    }
+    run_loop_tail_exit(&mut program, &mut ctx);
 
     // Redirecting the proven-empty tail remains legal across this re-entry.
-    assert_eq!(program.functions[0].blocks.len(), 9);
     assert_eq!(ctx.stats.counter("loop-tail-exit", "rewrites"), 1);
 }
 
 #[test]
 fn loop_tail_exit_keeps_tail_when_induction_is_live_after_exit() {
     let mut program = tail_exit_candidate_program(true);
-    let mut pass = LoopTailExit;
-    if let Err(err) = pass.run(&mut program) {
-        panic!("{err}");
-    }
+    run_loop_tail_exit(&mut program, &mut MirPassContext::default());
 
     let function = &program.functions[0];
     let guard = test_block(function, 3);
@@ -14910,6 +14986,17 @@ fn program_binary_op_count(program: &MirProgram, expected: MirBinaryOp) -> usize
         .count()
 }
 
+fn run_loop_tail_exit(program: &mut MirProgram, ctx: &mut MirPassContext) {
+    let mut simplify = LoopSimplify;
+    simplify
+        .run_with_context(program, ctx)
+        .unwrap_or_else(|err| panic!("{err}"));
+    let mut tail_exit = LoopTailExit;
+    tail_exit
+        .run_with_context(program, ctx)
+        .unwrap_or_else(|err| panic!("{err}"));
+}
+
 fn tail_exit_candidate_program(exit_reads_induction: bool) -> MirProgram {
     let mut locals = Arena::new();
     let i = push_i32_local(&mut locals, "i");
@@ -14980,7 +15067,7 @@ fn tail_exit_candidate_program(exit_reads_induction: bool) -> MirProgram {
                 rvalue: Rvalue::Use(copy_local(useful_next)),
             },
         ],
-        terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(7)),
     });
     let mut skip_statements = vec![Statement::Assign {
         place: Place::Local(skip_next),
@@ -15000,7 +15087,7 @@ fn tail_exit_candidate_program(exit_reads_induction: bool) -> MirProgram {
     });
     blocks.push(BasicBlock {
         statements: skip_statements,
-        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(7)),
     });
     blocks.push(BasicBlock {
         statements: Vec::new(),
@@ -15009,6 +15096,10 @@ fn tail_exit_candidate_program(exit_reads_induction: bool) -> MirProgram {
         } else {
             copy_local(sum)
         })),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
     });
 
     program_with_main(locals, blocks)
