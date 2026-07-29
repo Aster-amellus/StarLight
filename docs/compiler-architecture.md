@@ -1086,8 +1086,12 @@ RISC-V backend: target-specific peephole and ABI lowering
   pass 不新增 local，每函数改写一次后停止使用旧 CFG/LoopInfo，且可用
   `STARLIGHT_DISABLE_LOOP_MODULAR_RECURRENCE_COLLAPSE` 做 on/off 二分；
 - `LoopSimplify`：消费 `LoopInfo` 已按 header 合并的完整循环区域，并形成唯一 goto
-  preheader、唯一 goto latch 和 dedicated exits。入口即 header 时新建函数入口；
-  所有重定向都按精确 terminator edge slot 完成，避免误改共享的 switch target；
+  preheader、唯一结构 latch 和 dedicated exits。只有存在多个不同 latch block
+  时才合并 backedge；唯一 conditional/call latch 不再套一层空 goto block。
+  仍需要纯 goto latch 的 consumer 必须通过 `LoopSimplifyForm` 的严格查询显式
+  拒绝其他 terminator。入口即 header 时新建函数入口；所有重定向都按精确
+  terminator edge slot 完成，避免误改共享的 switch target；pass 仅对实际修改的
+  function 报告 CFG invalidation；
 - `LoopGlobalValueHoist`：在 `loop-simplify` 之后、`licm` 之前运行，把
   natural loop 中反复读取的只读 scalar global 复制到 preheader temp。它只接受
   唯一 goto preheader、loop 内无 call/unknown store、且 `AliasFacts` 证明

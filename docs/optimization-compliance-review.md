@@ -145,6 +145,14 @@ The admitted implementation order is:
 This is infrastructure work, not an arbitrary affine scheduler. The complete
 polyhedral experiment remains isolated on `experiment/polyhedral-8aa3a3e`.
 
+The loop-form phase completed with 60/60 verified performance compilations.
+Relative to its direct parent, latch bridges inserted by `loop-simplify` fell
+from 27 to 18, the new structural-form counter recorded nine unique non-`goto`
+latches, and aggregate analysis builds fell from 2,856 to 2,838. Modular
+recurrence and bitwise reduction retained three and 21 collapses respectively.
+All 60 final assemblies happened to remain identical in this phase; that is
+validation evidence, not a requirement imposed on later phases.
+
 ## Shared counted-loop migration
 
 The first behavior-preserving loop-infrastructure tranche is complete:

@@ -11,7 +11,7 @@ use starlight_compiler::mir::analysis::memory_ssa::{
     MemoryAccessKind, MemoryLocation, MemorySsaLite,
 };
 use starlight_compiler::mir::analysis::{Cfg, DominatorTree, LoopInfo};
-use starlight_compiler::mir::core::loop_shape::CanonicalLoop;
+use starlight_compiler::mir::core::loop_shape::LoopSimplifyForm;
 use starlight_compiler::mir::pass_manager::{MirPassContext, MirPassDebugOptions, PassOutcome};
 use starlight_compiler::mir::passes::bool_branch::BoolBranchSimplify;
 use starlight_compiler::mir::passes::bool_canonical::BoolCfgCanonicalize;
@@ -669,10 +669,16 @@ fn loop_simplify_inserts_unique_preheader_for_conditional_loop_entry() {
     });
 
     let mut program = program_with_main(locals, blocks);
+    let symbol = program.functions[0].symbol;
     let mut pass = LoopSimplify;
-    if let Err(err) = pass.run(&mut program) {
-        panic!("{err}");
-    }
+    let mut ctx = MirPassContext::default();
+    let outcome = pass
+        .run_with_context(&mut program, &mut ctx)
+        .unwrap_or_else(|err| panic!("{err}"));
+    let PassOutcome::Functions(changes) = outcome else {
+        panic!("expected function-local loop-simplify outcome");
+    };
+    assert_eq!(changes.keys().copied().collect::<Vec<_>>(), vec![symbol]);
 
     let function = &program.functions[0];
     assert_eq!(function.blocks.len(), 5);
@@ -692,6 +698,62 @@ fn loop_simplify_inserts_unique_preheader_for_conditional_loop_entry() {
         test_block(function, 2).terminator,
         Terminator::Goto(BasicBlockId::from_raw(1))
     );
+}
+
+#[test]
+fn loop_simplify_keeps_unique_conditional_latch() {
+    let mut locals = Arena::new();
+    let stay_in_loop = push_i32_local(&mut locals, "stay_in_loop");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(stay_in_loop),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(const_i32(0))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = LoopSimplify;
+    let mut ctx = MirPassContext::default();
+    let outcome = pass
+        .run_with_context(&mut program, &mut ctx)
+        .unwrap_or_else(|err| panic!("{err}"));
+
+    assert_eq!(program.functions[0].blocks.len(), 4);
+    assert_eq!(outcome, PassOutcome::Functions(Default::default()));
+    assert_eq!(ctx.stats.counter("loop-simplify", "latches_inserted"), 0);
+    assert_eq!(
+        ctx.stats
+            .counter("loop-simplify", "single_non_goto_latches"),
+        1
+    );
+
+    let function = &program.functions[0];
+    let cfg = Cfg::new(function);
+    let doms = DominatorTree::new(function, &cfg);
+    let loops = LoopInfo::new(function, &cfg, &doms);
+    let [natural_loop] = loops.loops.as_slice() else {
+        panic!("expected one loop, got {:?}", loops.loops);
+    };
+    let form = LoopSimplifyForm::analyze(function, &cfg, natural_loop)
+        .unwrap_or_else(|| panic!("expected loop-simplify form"));
+    assert_eq!(form.latch(), BasicBlockId::from_raw(2));
+    assert_eq!(form.unique_plain_goto_latch(function), None);
 }
 
 #[test]
@@ -881,7 +943,7 @@ fn loop_simplify_creates_dedicated_exit_and_is_idempotent() {
         loops
             .loops
             .iter()
-            .all(|natural_loop| CanonicalLoop::analyze(function, &cfg, natural_loop).is_some())
+            .all(|natural_loop| LoopSimplifyForm::analyze(function, &cfg, natural_loop).is_some())
     );
     if let Err(err) = verify_mir_program(&program) {
         panic!("{err}");

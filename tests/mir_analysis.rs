@@ -10,7 +10,9 @@ use starlight_compiler::mir::analysis::range::{IntRangeFact, RangeFacts, RangeSt
 use starlight_compiler::mir::analysis::scev::{ScevAnalysis, ScevValue};
 use starlight_compiler::mir::analysis::{Cfg, DominatorTree, LoopInfo, LoopNestAnalysis};
 use starlight_compiler::mir::core::loop_facts::LoopRegion;
-use starlight_compiler::mir::core::loop_shape::{CanonicalLoop, CountedLoop, analyze_counted_loop};
+use starlight_compiler::mir::core::loop_shape::{
+    CountedLoop, LoopSimplifyForm, analyze_counted_loop,
+};
 use starlight_compiler::mir::ssa::SsaLitePlan;
 use starlight_compiler::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction,
@@ -73,13 +75,14 @@ fn loop_region_exposes_canonical_entry_and_exit_boundary() {
     assert!(region.has_only_header_exit(natural_loop.header, Some(exit)));
     assert!(!region.reaches_from_avoiding(&cfg, exit, Some(preheader)));
 
-    let canonical = CanonicalLoop::analyze(&function, &cfg, natural_loop)
-        .unwrap_or_else(|| panic!("expected canonical loop"));
-    assert_eq!(canonical.preheader(), preheader);
-    assert_eq!(canonical.header(), natural_loop.header);
-    assert_eq!(canonical.latch(), latch);
-    assert_eq!(canonical.dedicated_exits(), &[exit]);
-    assert_eq!(canonical.region().blocks(), region.blocks());
+    let form = LoopSimplifyForm::analyze(&function, &cfg, natural_loop)
+        .unwrap_or_else(|| panic!("expected loop-simplify form"));
+    assert_eq!(form.preheader(), preheader);
+    assert_eq!(form.header(), natural_loop.header);
+    assert_eq!(form.latch(), latch);
+    assert_eq!(form.unique_plain_goto_latch(&function), Some(latch));
+    assert_eq!(form.dedicated_exits(), &[exit]);
+    assert_eq!(form.region().blocks(), region.blocks());
 }
 
 #[test]
@@ -111,9 +114,13 @@ fn canonical_loop_accepts_no_explicit_exit() {
         panic!("expected one loop, got {:?}", loops.loops);
     };
 
-    let canonical = CanonicalLoop::analyze(&function, &cfg, natural_loop)
-        .unwrap_or_else(|| panic!("expected canonical loop"));
-    assert!(canonical.dedicated_exits().is_empty());
+    let form = LoopSimplifyForm::analyze(&function, &cfg, natural_loop)
+        .unwrap_or_else(|| panic!("expected loop-simplify form"));
+    assert!(form.dedicated_exits().is_empty());
+    assert_eq!(
+        form.unique_plain_goto_latch(&function),
+        Some(BasicBlockId::from_raw(1))
+    );
 }
 
 #[test]

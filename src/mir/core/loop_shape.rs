@@ -20,14 +20,15 @@ pub struct BasicInduction {
     pub step: i32,
 }
 
-/// Loop control and boundary facts guaranteed by `loop-simplify`.
+/// Structural loop form guaranteed by `loop-simplify`.
 ///
 /// Construction succeeds only for a single-entry loop with a unique goto
-/// preheader, a unique goto latch, and dedicated explicit exits. `Return` and
-/// `Unreachable` remain represented by [`LoopRegion`] because they have no CFG
-/// edge to split.
+/// preheader, a unique structural latch, and dedicated explicit exits. A
+/// consumer that needs a plain backedge block must explicitly query
+/// [`LoopSimplifyForm::unique_plain_goto_latch`]. `Return` and `Unreachable`
+/// remain represented by [`LoopRegion`] because they have no CFG edge to split.
 #[derive(Debug, Clone)]
-pub struct CanonicalLoop {
+pub struct LoopSimplifyForm {
     region: LoopRegion,
     preheader: BasicBlockId,
     header: BasicBlockId,
@@ -35,17 +36,10 @@ pub struct CanonicalLoop {
     dedicated_exits: Vec<BasicBlockId>,
 }
 
-impl CanonicalLoop {
+impl LoopSimplifyForm {
     pub fn analyze(function: &MirFunction, cfg: &Cfg, natural_loop: &NaturalLoop) -> Option<Self> {
         let preheader = unique_goto_preheader(function, cfg, natural_loop)?;
         let latch = natural_loop.unique_latch()?;
-        let latch_block = function.blocks.get(latch)?;
-        if !matches!(
-            latch_block.terminator,
-            Terminator::Goto(target) if target == natural_loop.header
-        ) {
-            return None;
-        }
 
         let region = LoopRegion::from_natural_loop(function, cfg, natural_loop)?;
         if !region.has_single_external_entry(natural_loop.header, Some(preheader))
@@ -78,6 +72,21 @@ impl CanonicalLoop {
 
     pub fn latch(&self) -> BasicBlockId {
         self.latch
+    }
+
+    /// Returns the latch only when it is a plain `goto` to the loop header.
+    ///
+    /// This keeps exact-shape consumers honest without forcing loop-simplify to
+    /// materialize an otherwise useless bridge for every conditional or call
+    /// backedge.
+    pub fn unique_plain_goto_latch(&self, function: &MirFunction) -> Option<BasicBlockId> {
+        function.blocks.get(self.latch).and_then(|block| {
+            matches!(
+                block.terminator,
+                Terminator::Goto(target) if target == self.header
+            )
+            .then_some(self.latch)
+        })
     }
 
     pub fn dedicated_exits(&self) -> &[BasicBlockId] {

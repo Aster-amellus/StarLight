@@ -1,8 +1,10 @@
+use std::collections::BTreeMap;
+
 use crate::error::CompileError;
 use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, NaturalLoop};
 use crate::mir::core::cfg::{EdgeRef, replace_edge_slot, terminator_edges};
-use crate::mir::core::loop_shape::CanonicalLoop;
-use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
+use crate::mir::core::loop_shape::LoopSimplifyForm;
+use crate::mir::pass_manager::{MirPassContext, PassOutcome, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::framework::{ChangeSet, PassInfo};
 use crate::mir::{BasicBlock, BasicBlockId, MirFunction, MirProgram, Terminator};
@@ -22,6 +24,7 @@ struct LoopSimplifyChanges {
     latches: usize,
     dedicated_exits: usize,
     canonical_loops_verified: usize,
+    single_non_goto_latches: usize,
 }
 
 impl LoopSimplifyChanges {
@@ -48,23 +51,28 @@ impl MirPass for LoopSimplify {
         program: &mut MirProgram,
         ctx: &mut MirPassContext,
     ) -> Result<PreservedAnalyses, CompileError> {
-        let mut changed_functions = 0usize;
+        let mut function_changes = BTreeMap::new();
         let mut preheaders = 0usize;
         let mut latches = 0usize;
         let mut dedicated_exits = 0usize;
         let mut canonical_loops_verified = 0usize;
+        let mut single_non_goto_latches = 0usize;
         for function in &mut program.functions {
             let changes = simplify_function(function)?;
             if changes.changed() {
-                changed_functions += 1;
+                function_changes.insert(function.symbol, ChangeSet::cfg());
             }
             preheaders += changes.preheaders;
             latches += changes.latches;
             dedicated_exits += changes.dedicated_exits;
             canonical_loops_verified += changes.canonical_loops_verified;
+            single_non_goto_latches += changes.single_non_goto_latches;
         }
-        ctx.stats
-            .inc(self.info().name, "changed_functions", changed_functions);
+        ctx.stats.inc(
+            self.info().name,
+            "changed_functions",
+            function_changes.len(),
+        );
         ctx.stats
             .inc(self.info().name, "preheaders_inserted", preheaders);
         ctx.stats.inc(self.info().name, "latches_inserted", latches);
@@ -78,7 +86,12 @@ impl MirPass for LoopSimplify {
             "canonical_loops_verified",
             canonical_loops_verified,
         );
-        Ok(ChangeSet::cfg().preserved_if(changed_functions != 0))
+        ctx.stats.inc(
+            self.info().name,
+            "single_non_goto_latches",
+            single_non_goto_latches,
+        );
+        Ok(PassOutcome::functions(function_changes))
     }
 }
 
@@ -112,11 +125,14 @@ fn simplify_function(function: &mut MirFunction) -> Result<LoopSimplifyChanges, 
                 if !doms.dominates(function.entry, region.header) {
                     continue;
                 }
-                if CanonicalLoop::analyze(function, &cfg, region).is_none() {
+                let Some(form) = LoopSimplifyForm::analyze(function, &cfg, region) else {
                     return Err(CompileError::new(format!(
                         "internal error: loop-simplify did not canonicalize loop header bb{}",
                         region.header.raw()
                     )));
+                };
+                if form.unique_plain_goto_latch(function).is_none() {
+                    changes.single_non_goto_latches += 1;
                 }
                 changes.canonical_loops_verified += 1;
             }
@@ -169,14 +185,14 @@ fn ensure_unique_latch(
         .into_iter()
         .filter(|edge| region.blocks.contains(&edge.from))
         .collect::<Vec<_>>();
-    if backedges.is_empty() || is_unique_goto_edge(function, region.header, &backedges) {
+    if backedges.is_empty() || region.unique_latch().is_some() {
         return Ok(false);
     }
 
     validate_edges(function, &backedges)?;
-    // PERF: existing loop consumers model one explicit latch update. Merging
-    // equivalent backedges exposes those general transforms; later CFG cleanup
-    // can remove the bridge when no consumer leaves useful work on it.
+    // PERF: merge only genuinely distinct latch blocks. A unique conditional
+    // or call backedge is already a valid structural latch; wrapping it in an
+    // empty goto block adds CFG/analysis work without exposing more legality.
     let latch = function.blocks.push(BasicBlock {
         statements: Vec::new(),
         terminator: Terminator::Goto(region.header),
