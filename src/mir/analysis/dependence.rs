@@ -37,7 +37,7 @@ impl DependenceAnalysis {
         if memory_bases_do_not_alias(left.memory_base, right.memory_base) {
             return DependenceDecision::Reorderable;
         }
-        if !base_is_precise(left.memory_base) || !base_is_precise(right.memory_base) {
+        if !left.memory_base.is_precise() || !right.memory_base.is_precise() {
             return DependenceDecision::Rejected(DependenceReject::UnknownBase);
         }
 
@@ -116,8 +116,4 @@ fn memory_bases_do_not_alias(left: MemoryBase, right: MemoryBase) -> bool {
         | (MemoryBase::DerefLocal(_), _)
         | (_, MemoryBase::DerefLocal(_)) => false,
     }
-}
-
-fn base_is_precise(base: MemoryBase) -> bool {
-    matches!(base, MemoryBase::Local(_) | MemoryBase::Global(_))
 }

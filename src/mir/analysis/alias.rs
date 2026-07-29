@@ -41,6 +41,13 @@ pub enum MemoryBase {
     Unknown,
 }
 
+impl MemoryBase {
+    /// Returns whether the base denotes one independently identifiable object.
+    pub const fn is_precise(self) -> bool {
+        matches!(self, Self::Local(_) | Self::Global(_))
+    }
+}
+
 /// Conservative target descriptor for one memory write.
 ///
 /// `Exact` preserves both the independent MemorySSA key channel and the

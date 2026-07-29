@@ -1,20 +1,22 @@
 use std::collections::HashSet;
 
 use crate::error::CompileError;
-use crate::hir::{ConstValue, ScalarType};
+use crate::hir::ScalarType;
 use crate::mir::analysis::NaturalLoop;
-use crate::mir::analysis::alias::{AliasFacts, MemoryBase};
+use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::core::expr::{
     assigned_copy, assigned_i32_add_const as assigned_add_const, assigned_i32_binary,
     assigned_i32_const, const_i32, copied_local, copy_local,
-    is_simple_i32_operand as simple_i32_index, operand_const_i32 as i32_constant,
-    operands_are_copied_locals as operands_are_locals,
+    is_simple_i32_operand as simple_i32_index, local_is_plain_i32,
+    operand_const_i32 as i32_constant, operands_are_copied_locals as operands_are_locals,
 };
 use crate::mir::core::liveness::peak_integer_pressure;
+use crate::mir::core::loop_facts::{
+    assigned_locals_in_blocks, i32_operand_is_loop_invariant, locals_read_reachable_outside_blocks,
+};
 use crate::mir::core::loop_shape::unique_goto_preheader;
 use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm};
 use crate::mir::core::remap::{LocalMap, remap_operand, remap_statement};
-use crate::mir::core::visit::{statement_reads_local, terminator_reads_local};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
@@ -265,8 +267,8 @@ fn match_candidate(
     if outer_guard.bound != inner_guard.bound {
         return Err(Reject::Domain);
     }
-    let defined = defined_locals(function, &outer_blocks);
-    if !operand_is_loop_invariant(&outer_guard.bound, &defined) {
+    let defined = assigned_locals_in_blocks(function, &outer_blocks).ok_or(Reject::ControlShape)?;
+    if !i32_operand_is_loop_invariant(&outer_guard.bound, &defined) {
         return Err(Reject::Domain);
     }
     require_zero_start_unit_induction(&outer_guard, outer_preheader)?;
@@ -323,7 +325,7 @@ fn match_candidate(
     {
         return Err(Reject::AddressTaken);
     }
-    if lane_private_value_is_read_after_loop(
+    if locals_read_reachable_outside_blocks(
         function,
         cfg,
         outer_guard.exit,
@@ -687,9 +689,9 @@ fn match_crossed_matrix_accesses(
             let output_base = alias.place_base(&output.root);
             let first_base = alias.place_base(&predicate_common.root);
             let second_base = alias.place_base(&predicate_lane.root);
-            if !precise_base(output_base)
-                || !precise_base(first_base)
-                || !precise_base(second_base)
+            if !output_base.is_precise()
+                || !first_base.is_precise()
+                || !second_base.is_precise()
                 || output_base == first_base
                 || output_base == second_base
                 || first_base == second_base
@@ -756,7 +758,7 @@ fn crossed_roles_match(
         && copied_local(&reduction_common.column) == Some(inner_induction)
         && copied_local(&reduction_lane.row) == Some(inner_induction)
         && copied_local(&reduction_lane.column) == Some(outer_induction)
-        && operand_is_loop_invariant(&output.row, defined)
+        && i32_operand_is_loop_invariant(&output.row, defined)
 }
 
 fn matrix_access_from_operand(function: &MirFunction, operand: &Operand) -> Option<MatrixAccess> {
@@ -1503,64 +1505,6 @@ fn require_zero_start_unit_induction(
     Ok(())
 }
 
-fn defined_locals(function: &MirFunction, blocks: &HashSet<BasicBlockId>) -> HashSet<LocalId> {
-    let mut defined = HashSet::new();
-    for block_id in blocks {
-        let Some(block) = function.blocks.get(*block_id) else {
-            continue;
-        };
-        for statement in &block.statements {
-            if let Statement::Assign {
-                place: Place::Local(local),
-                ..
-            } = statement
-            {
-                defined.insert(*local);
-            }
-        }
-        if let Terminator::Call {
-            destination: Some(Place::Local(local)),
-            ..
-        } = &block.terminator
-        {
-            defined.insert(*local);
-        }
-    }
-    defined
-}
-
-fn lane_private_value_is_read_after_loop(
-    function: &MirFunction,
-    cfg: &crate::mir::analysis::Cfg,
-    exit: BasicBlockId,
-    loop_blocks: &HashSet<BasicBlockId>,
-    lane_private: &[LocalId],
-) -> bool {
-    let mut pending = vec![exit];
-    let mut visited = HashSet::new();
-    while let Some(block_id) = pending.pop() {
-        if !visited.insert(block_id) {
-            continue;
-        }
-        if !loop_blocks.contains(&block_id) {
-            let Some(block) = function.blocks.get(block_id) else {
-                return true;
-            };
-            if lane_private.iter().any(|local| {
-                block
-                    .statements
-                    .iter()
-                    .any(|statement| statement_reads_local(statement, *local))
-                    || terminator_reads_local(&block.terminator, *local)
-            }) {
-                return true;
-            }
-        }
-        pending.extend(cfg.successors(block_id).iter().copied());
-    }
-    false
-}
-
 fn local_address_is_taken(function: &MirFunction, local: LocalId) -> bool {
     function.blocks.iter().any(|(_, block)| {
         block.statements.iter().any(|statement| {
@@ -1592,27 +1536,6 @@ fn assigned_destination(statement: &Statement) -> Option<LocalId> {
         return None;
     };
     Some(*local)
-}
-
-fn operand_is_loop_invariant(operand: &Operand, defined: &HashSet<LocalId>) -> bool {
-    match operand {
-        Operand::Const(ConstValue::I32(_)) => true,
-        Operand::Copy(place) => {
-            matches!(place.as_ref(), Place::Local(local) if !defined.contains(local))
-        }
-        Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => false,
-    }
-}
-
-fn precise_base(base: MemoryBase) -> bool {
-    matches!(base, MemoryBase::Local(_) | MemoryBase::Global(_))
-}
-
-fn local_is_plain_i32(function: &MirFunction, local: LocalId) -> bool {
-    function
-        .locals
-        .get(local)
-        .is_some_and(|decl| decl.ty == MirType::I32 && decl.object.is_none())
 }
 
 fn push_i32_temp(function: &mut MirFunction) -> LocalId {

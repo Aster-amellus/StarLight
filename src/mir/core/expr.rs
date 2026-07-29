@@ -65,6 +65,13 @@ pub fn local_address_is_taken(function: &MirFunction, local: LocalId) -> bool {
     })
 }
 
+pub fn local_is_plain_i32(function: &MirFunction, local: LocalId) -> bool {
+    function
+        .locals
+        .get(local)
+        .is_some_and(|decl| decl.ty == crate::mir::MirType::I32 && decl.object.is_none())
+}
+
 pub fn operand_const_i32(operand: &Operand) -> Option<i32> {
     match operand {
         Operand::Const(ConstValue::I32(value)) => Some(*value),
