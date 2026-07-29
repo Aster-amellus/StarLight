@@ -148,10 +148,6 @@ impl LoopExitFacts {
         self.address_taken.contains(&local)
     }
 
-    pub(crate) fn is_observable_at(&self, block: BasicBlockId, local: LocalId) -> bool {
-        self.is_address_taken(local) || self.is_live_at(block, local)
-    }
-
     pub(crate) fn all_unobservable_out(
         &self,
         region: &LoopRegion,

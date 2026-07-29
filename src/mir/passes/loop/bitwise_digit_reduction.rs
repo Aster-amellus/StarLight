@@ -8,8 +8,8 @@ use crate::mir::core::expr::{
     assigned_i32_binary_rhs_const, assigned_i32_unary_local, const_i32,
     copied_local as operand_local, copy_local, last_direct_i32_const_assignment,
 };
-use crate::mir::core::loop_facts::LoopExitFacts;
-use crate::mir::core::loop_shape::{LoopConditionForm, unique_goto_preheader};
+use crate::mir::core::loop_facts::{LoopExitFacts, LoopValueContract};
+use crate::mir::core::loop_shape::{LoopConditionForm, LoopSimplifyForm};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
@@ -82,7 +82,6 @@ impl DigitOp {
 
 #[derive(Debug, Clone, Copy)]
 enum Reject {
-    MultipleLatches,
     MissingPreheader,
     UnsupportedLocals,
     AddressTaken,
@@ -96,8 +95,7 @@ enum Reject {
 impl RejectReason for Reject {
     fn class(self) -> RejectClass {
         match self {
-            Self::MultipleLatches
-            | Self::MissingPreheader
+            Self::MissingPreheader
             | Self::UnsupportedLocals
             | Self::AddressTaken
             | Self::InitialState
@@ -110,7 +108,6 @@ impl RejectReason for Reject {
 
     fn counter_name(self) -> &'static str {
         match self {
-            Self::MultipleLatches => "rejected_multiple_latches",
             Self::MissingPreheader => "rejected_preheader",
             Self::UnsupportedLocals => "rejected_locals",
             Self::AddressTaken => "rejected_address_taken",
@@ -163,17 +160,17 @@ fn optimize_function(
             continue;
         }
 
-        let Some(candidate) = discover_candidate(function, analyses, natural_loop) else {
+        let Some(form) = LoopSimplifyForm::analyze(function, analyses.cfg(), natural_loop) else {
+            continue;
+        };
+        let Some(candidate) = discover_candidate(function, analyses, natural_loop, &form) else {
             continue;
         };
         counters.inc("candidates_seen");
 
-        if natural_loop.unique_latch().is_none() {
-            counters.reject(Reject::MultipleLatches);
-            continue;
-        }
-
-        if let Err(reason) = prove_candidate(function, analyses, candidate, &mut exit_facts) {
+        let values = LoopExitFacts::get_or_compute(&mut exit_facts, function, analyses.cfg())
+            .contract(function, form.region(), form.header())?;
+        if let Err(reason) = prove_candidate(function, analyses, candidate, &values) {
             counters.reject(reason);
             continue;
         }
@@ -264,8 +261,9 @@ fn discover_candidate(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
     natural_loop: &NaturalLoop,
+    form: &LoopSimplifyForm,
 ) -> Option<Candidate> {
-    let latch = natural_loop.unique_latch()?;
+    let latch = form.latch();
     if natural_loop.blocks.len() != 2 || natural_loop.header == latch {
         return None;
     }
@@ -277,12 +275,14 @@ fn discover_candidate(
     {
         return None;
     }
-    let preheader = unique_goto_preheader(function, analyses.cfg(), natural_loop)?;
+    let preheader = form.preheader();
     let control = analyses.counted_loop(function, natural_loop)?;
     if control.preheader != preheader
-        || control.header != natural_loop.header
+        || control.header != form.header()
         || control.body != body_id
         || control.latch != body_id
+        || form.unique_plain_goto_latch(function) != Some(body_id)
+        || form.dedicated_exits() != [control.exit]
         || control.original_predicate != MirBinaryOp::Ne
         || control.predicate != MirBinaryOp::Ne
         || !control.induction_on_lhs
@@ -470,7 +470,7 @@ fn prove_candidate(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
     candidate: Candidate,
-    exit_facts: &mut Option<LoopExitFacts>,
+    values: &LoopValueContract,
 ) -> Result<(), Reject> {
     if candidate
         .mutated_blocks()
@@ -496,11 +496,10 @@ fn prove_candidate(
     {
         return Err(Reject::UnsupportedLocals);
     }
-    let exit_facts = LoopExitFacts::get_or_compute(exit_facts, function, analyses.cfg());
     if candidate
         .defined_locals
         .into_iter()
-        .any(|local| exit_facts.is_address_taken(local))
+        .any(|local| values.is_address_exposed(local))
     {
         return Err(Reject::AddressTaken);
     }
@@ -516,12 +515,6 @@ fn prove_candidate(
         // dead pseudo-preheader could satisfy the constant initialization
         // matcher while the real function entry bypasses that state.
         return Err(Reject::MissingPreheader);
-    }
-    if analyses.cfg().predecessors(candidate.body) != [candidate.header] {
-        // Clearing the old body is valid only when the proven header is its
-        // sole entry. Even an unreachable side predecessor is rejected so the
-        // transform does not depend on prior unreachable-block cleanup.
-        return Err(Reject::SideEntry);
     }
     if candidate.rounds <= 0 {
         return Err(Reject::TripCount);
@@ -541,7 +534,7 @@ fn prove_candidate(
         .defined_locals
         .into_iter()
         .filter(|local| *local != candidate.accumulator)
-        .any(|local| exit_facts.is_observable_at(candidate.exit, local))
+        .any(|local| values.is_observable_at(local, candidate.exit))
     {
         return Err(Reject::LiveOut);
     }
