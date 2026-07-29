@@ -641,19 +641,38 @@ fn place_has_const_index_path(place: &Place) -> bool {
 }
 
 fn address_taken_locals(function: &MirFunction) -> HashSet<LocalId> {
-    let mut out = HashSet::new();
+    let mut out = explicitly_addressed_locals(function);
     for (_, block) in function.blocks.iter() {
         for statement in &block.statements {
             match statement {
-                Statement::Assign {
-                    rvalue: Rvalue::AddressOf(place),
-                    ..
+                Statement::ZeroInit { place, .. } => {
+                    collect_address_taken_place(place, &mut out);
                 }
-                | Statement::ZeroInit { place, .. } => collect_address_taken_place(place, &mut out),
                 Statement::Assign { .. } | Statement::Store { .. } => {}
             }
         }
         collect_terminator_address_taken(&block.terminator, &mut out);
+    }
+    out
+}
+
+/// Returns local roots whose addresses are explicitly formed by `AddressOf`.
+///
+/// This is narrower than the conservative address-exposure model used by
+/// [`AliasFacts`]: it excludes destinations that merely require evaluating an
+/// aggregate address.
+pub fn explicitly_addressed_locals(function: &MirFunction) -> HashSet<LocalId> {
+    let mut out = HashSet::new();
+    for (_, block) in function.blocks.iter() {
+        for statement in &block.statements {
+            if let Statement::Assign {
+                rvalue: Rvalue::AddressOf(place),
+                ..
+            } = statement
+            {
+                collect_address_taken_place(place, &mut out);
+            }
+        }
     }
     out
 }

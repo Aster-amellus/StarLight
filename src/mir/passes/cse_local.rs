@@ -1,6 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashSet};
 
 use crate::error::CompileError;
+use crate::mir::analysis::alias::explicitly_addressed_locals;
 use crate::mir::core::cfg::{block_index, forward_successors, predecessor_counts};
 use crate::mir::core::expr::copy_local;
 use crate::mir::core::visit::visit_rvalue_locals;
@@ -55,7 +56,7 @@ fn eliminate_function(function: &mut MirFunction) -> Result<ChangeSet, CompileEr
         .iter()
         .map(|(_, local)| local.kind)
         .collect::<Vec<_>>();
-    let address_taken = address_taken_locals(function);
+    let address_taken = explicitly_addressed_locals(function);
     let pred_count = predecessor_counts(function)?;
     let mut incoming = vec![None; function.blocks.len()];
     let block_ids = function.blocks.ids().collect::<Vec<_>>();
@@ -87,7 +88,7 @@ fn eliminate_function(function: &mut MirFunction) -> Result<ChangeSet, CompileEr
 fn eliminate_block(
     block: &mut BasicBlock,
     local_kinds: &[LocalKind],
-    address_taken: &BTreeSet<u32>,
+    address_taken: &HashSet<LocalId>,
     exprs: &mut BTreeMap<Rvalue, CachedExpr>,
 ) -> bool {
     let mut changed = false;
@@ -179,7 +180,7 @@ fn is_commutative(op: MirBinaryOp) -> bool {
 
 fn kill_place_write(
     place: &Place,
-    address_taken: &BTreeSet<u32>,
+    address_taken: &HashSet<LocalId>,
     exprs: &mut BTreeMap<Rvalue, CachedExpr>,
 ) {
     match place {
@@ -192,15 +193,15 @@ fn kill_place_write(
 }
 
 fn kill_unknown_memory_write(
-    address_taken: &BTreeSet<u32>,
+    address_taken: &HashSet<LocalId>,
     exprs: &mut BTreeMap<Rvalue, CachedExpr>,
 ) {
     exprs.retain(|_, cached| {
-        !address_taken.contains(&cached.local.raw())
+        !address_taken.contains(&cached.local)
             && cached
                 .uses
                 .iter()
-                .all(|local| !address_taken.contains(&local.raw()))
+                .all(|local| !address_taken.contains(local))
             && cached.memory_deps.is_empty()
     });
 }
@@ -222,32 +223,6 @@ fn memory_write_dep(place: &Place) -> Option<MemoryDep> {
 
 fn kill_local(local: LocalId, exprs: &mut BTreeMap<Rvalue, CachedExpr>) {
     exprs.retain(|_, cached| cached.local != local && !cached.uses.contains(&local));
-}
-
-fn address_taken_locals(function: &MirFunction) -> BTreeSet<u32> {
-    let mut locals = BTreeSet::new();
-    for (_, block) in function.blocks.iter() {
-        for statement in &block.statements {
-            if let Statement::Assign {
-                rvalue: Rvalue::AddressOf(place),
-                ..
-            } = statement
-            {
-                mark_addressed_place(place, &mut locals);
-            }
-        }
-    }
-    locals
-}
-
-fn mark_addressed_place(place: &Place, out: &mut BTreeSet<u32>) {
-    match place {
-        Place::Local(local) => {
-            out.insert(local.raw());
-        }
-        Place::Global(_) | Place::Deref(_) => {}
-        Place::Index { base, .. } => mark_addressed_place(base, out),
-    }
 }
 
 fn rvalue_uses(rvalue: &Rvalue) -> Vec<LocalId> {

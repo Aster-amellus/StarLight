@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use crate::hir::ScalarType;
+use crate::mir::analysis::alias::explicitly_addressed_locals;
 use crate::mir::analysis::range::{IntRangeFact, RangeFacts};
 use crate::mir::analysis::scev::{ScevAnalysis, ScevValue};
 use crate::mir::analysis::{Cfg, NaturalLoop};
@@ -149,7 +150,7 @@ fn guard_proves_minimum_trips(
     if !has_unique_exit(function, cfg, natural_loop, block_id, *false_target) {
         return false;
     }
-    let address_taken = address_taken_locals(function);
+    let address_taken = explicitly_addressed_locals(function);
     if address_taken.contains(&induction) {
         return false;
     }
@@ -452,32 +453,6 @@ fn reaching_local_definition(
         }
     }
     None
-}
-
-fn address_taken_locals(function: &MirFunction) -> HashSet<LocalId> {
-    let mut address_taken = HashSet::new();
-    for (_, block) in function.blocks.iter() {
-        for statement in &block.statements {
-            if let Statement::Assign {
-                rvalue: Rvalue::AddressOf(place),
-                ..
-            } = statement
-            {
-                collect_address_taken_place(place, &mut address_taken);
-            }
-        }
-    }
-    address_taken
-}
-
-fn collect_address_taken_place(place: &Place, address_taken: &mut HashSet<LocalId>) {
-    match place {
-        Place::Local(local) => {
-            address_taken.insert(*local);
-        }
-        Place::Index { base, .. } => collect_address_taken_place(base, address_taken),
-        Place::Global(_) | Place::Deref(_) => {}
-    }
 }
 
 fn statement_defines_local(statement: &Statement, local: LocalId) -> bool {

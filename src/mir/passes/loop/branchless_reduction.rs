@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::Cfg;
+use crate::mir::analysis::alias::explicitly_addressed_locals;
 use crate::mir::core::expr::{binary_i32, copied_local, copy_local, unary_i32};
 use crate::mir::core::liveness::LocalLiveness;
 use crate::mir::core::visit::{visit_statement_use_locals, visit_terminator_use_locals};
@@ -197,7 +198,7 @@ fn optimize_function(
     let loops = analyses.loops();
     let loop_nest = analyses.loop_nest();
     let counts = LocalCounts::build(function);
-    let address_taken = address_taken_locals(function);
+    let address_taken = explicitly_addressed_locals(function);
     let mut candidates = Vec::new();
     let mut occupied = BTreeSet::new();
     let mut seen_heads = BTreeSet::new();
@@ -289,7 +290,7 @@ fn optimize_function(
 fn has_structural_candidate(function: &MirFunction) -> bool {
     let cfg = Cfg::new(function);
     let counts = LocalCounts::build(function);
-    let address_taken = address_taken_locals(function);
+    let address_taken = explicitly_addressed_locals(function);
     function.blocks.iter().any(|(first, _)| {
         is_two_level_candidate_head(function, first)
             && match_structural_candidate(function, &cfg, &address_taken, &counts, first).is_ok()
@@ -467,36 +468,6 @@ fn is_promotable_i32_local(function: &MirFunction, local: LocalId) -> bool {
                 LocalKind::Source | LocalKind::Temp | LocalKind::Param
             )
     })
-}
-
-fn address_taken_locals(function: &MirFunction) -> HashSet<LocalId> {
-    // PERF: AliasFacts also solves pointer provenance to a fixed point. This
-    // transform only needs the narrower "was this scalar's address exposed?"
-    // fact, so a linear AddressOf scan avoids rebuilding the full alias model
-    // on no-op loop-optimizer rounds.
-    let mut addressed = HashSet::new();
-    for (_, block) in function.blocks.iter() {
-        for statement in &block.statements {
-            if let Statement::Assign {
-                rvalue: Rvalue::AddressOf(place),
-                ..
-            } = statement
-            {
-                collect_addressed_locals(place, &mut addressed);
-            }
-        }
-    }
-    addressed
-}
-
-fn collect_addressed_locals(place: &Place, addressed: &mut HashSet<LocalId>) {
-    match place {
-        Place::Local(local) => {
-            addressed.insert(*local);
-        }
-        Place::Index { base, .. } => collect_addressed_locals(base, addressed),
-        Place::Global(_) | Place::Deref(_) => {}
-    }
 }
 
 fn bool_targets(

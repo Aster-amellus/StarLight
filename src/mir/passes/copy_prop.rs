@@ -1,6 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashSet};
 
 use crate::error::CompileError;
+use crate::mir::analysis::alias::explicitly_addressed_locals;
 use crate::mir::core::visit::operand_value_uses_local;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -31,7 +32,7 @@ impl MirPass for CopyProp {
 }
 
 fn propagate_function(function: &mut MirFunction, counters: &mut PassCounters) -> ChangeSet {
-    let address_taken = address_taken_locals(function);
+    let address_taken = explicitly_addressed_locals(function);
     let mut changed = false;
     for (_, block) in function.blocks.iter_mut() {
         changed |= propagate_block(block, &address_taken, counters);
@@ -45,7 +46,7 @@ fn propagate_function(function: &mut MirFunction, counters: &mut PassCounters) -
 
 fn propagate_block(
     block: &mut BasicBlock,
-    address_taken: &BTreeSet<LocalId>,
+    address_taken: &HashSet<LocalId>,
     counters: &mut PassCounters,
 ) -> bool {
     let mut changed = false;
@@ -195,7 +196,7 @@ fn canonicalize_address_of_deref(rvalue: &mut Rvalue, counters: &mut PassCounter
 fn simple_replacement(
     operand: &Operand,
     assigned: LocalId,
-    address_taken: &BTreeSet<LocalId>,
+    address_taken: &HashSet<LocalId>,
 ) -> Option<Operand> {
     match operand {
         Operand::Const(_) => Some(operand.clone()),
@@ -211,7 +212,7 @@ fn simple_replacement(
 
 fn retain_safe_across_memory_write(
     copies: &mut BTreeMap<LocalId, Operand>,
-    address_taken: &BTreeSet<LocalId>,
+    address_taken: &HashSet<LocalId>,
 ) {
     copies.retain(|assigned, operand| {
         !address_taken.contains(assigned)
@@ -219,7 +220,7 @@ fn retain_safe_across_memory_write(
     });
 }
 
-fn operand_safe_across_memory_write(operand: &Operand, address_taken: &BTreeSet<LocalId>) -> bool {
+fn operand_safe_across_memory_write(operand: &Operand, address_taken: &HashSet<LocalId>) -> bool {
     match operand {
         Operand::Const(_) => true,
         Operand::Copy(place) => matches!(
@@ -227,32 +228,6 @@ fn operand_safe_across_memory_write(operand: &Operand, address_taken: &BTreeSet<
             Place::Local(local) if !address_taken.contains(local)
         ),
         Operand::Move(_) => false,
-    }
-}
-
-fn address_taken_locals(function: &MirFunction) -> BTreeSet<LocalId> {
-    let mut locals = BTreeSet::new();
-    for (_, block) in function.blocks.iter() {
-        for statement in &block.statements {
-            if let Statement::Assign {
-                rvalue: Rvalue::AddressOf(place),
-                ..
-            } = statement
-            {
-                mark_addressed_place(place, &mut locals);
-            }
-        }
-    }
-    locals
-}
-
-fn mark_addressed_place(place: &Place, out: &mut BTreeSet<LocalId>) {
-    match place {
-        Place::Local(local) => {
-            out.insert(*local);
-        }
-        Place::Global(_) | Place::Deref(_) => {}
-        Place::Index { base, .. } => mark_addressed_place(base, out),
     }
 }
 
