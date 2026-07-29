@@ -1,7 +1,7 @@
 use crate::error::CompileError;
 use crate::mir::MirProgram;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses, run_one_mir_pass};
-use crate::mir::passes::framework::PassInfo;
+use crate::mir::passes::framework::{ChangeSet, PassInfo};
 use crate::mir::passes::{
     MirPass, cfg, const_fold, copy_prop, cse_local, dead_store, dead_temp, licm, load_store,
     loop_address, loop_branch_reduction_jam, loop_branchless_reduction,
@@ -15,9 +15,47 @@ pub const MAX_SCALAR_CLEANUP_ROUNDS: usize = 8;
 pub struct LoopOptimizerPipeline;
 pub struct ScalarCleanupPipeline;
 
+struct GroupRunner<'a> {
+    program: &'a mut MirProgram,
+    ctx: &'a mut MirPassContext,
+    name: &'a str,
+    changes: ChangeSet,
+}
+
+impl<'a> GroupRunner<'a> {
+    fn new(program: &'a mut MirProgram, ctx: &'a mut MirPassContext, name: &'a str) -> Self {
+        Self {
+            program,
+            ctx,
+            name,
+            changes: ChangeSet::none(),
+        }
+    }
+
+    fn run(&mut self, pass: &mut dyn MirPass) -> Result<bool, CompileError> {
+        let child_name = pass.info().name;
+        let outcome = run_one_mir_pass(self.program, pass, self.ctx)?;
+        self.changes = self.changes.union(outcome.change);
+        if outcome.ran {
+            self.ctx.stats.inc(
+                self.name,
+                &format!("child.{child_name}.changed"),
+                outcome.changed() as usize,
+            );
+        }
+        Ok(outcome.changed())
+    }
+
+    fn finish(self) -> ChangeSet {
+        self.changes
+    }
+}
+
 impl MirPass for LoopOptimizerPipeline {
     fn info(&self) -> PassInfo {
-        PassInfo::new("loop-optimizer").with_legacy_names(&["loop-opt"])
+        PassInfo::new("loop-optimizer")
+            .with_legacy_names(&["loop-opt"])
+            .as_nested_pipeline()
     }
 
     fn run_with_context(
@@ -26,100 +64,53 @@ impl MirPass for LoopOptimizerPipeline {
         ctx: &mut MirPassContext,
     ) -> Result<PreservedAnalyses, CompileError> {
         let group_name = self.info().name;
-        run_child(program, ctx, group_name, &mut loop_simplify::LoopSimplify)?;
-        run_child(
-            program,
-            ctx,
-            group_name,
-            &mut loop_global::LoopGlobalValueHoist,
-        )?;
-        run_child(program, ctx, group_name, &mut licm::LoopInvariantCodeMotion)?;
-        run_child(program, ctx, group_name, &mut loop_tail_exit::LoopTailExit)?;
+        let mut group = GroupRunner::new(program, ctx, group_name);
+        group.run(&mut loop_simplify::LoopSimplify)?;
+        group.run(&mut loop_global::LoopGlobalValueHoist)?;
+        group.run(&mut licm::LoopInvariantCodeMotion)?;
+        group.run(&mut loop_tail_exit::LoopTailExit)?;
 
-        let stencil_changed = run_child(
-            program,
-            ctx,
-            group_name,
-            &mut loop_stencil_interior_versioning::LoopStencilInteriorVersioning,
-        )?;
+        let stencil_changed =
+            group.run(&mut loop_stencil_interior_versioning::LoopStencilInteriorVersioning)?;
         if stencil_changed {
             // PERF: Versioning exposes straight-line stores and loads. Pay for
             // alias/MemorySSA cleanup only when that transform changed MIR.
-            run_child(program, ctx, group_name, &mut load_store::LoadStoreForward)?;
-            run_child(program, ctx, group_name, &mut dead_store::DeadStoreElim)?;
+            group.run(&mut load_store::LoadStoreForward)?;
+            group.run(&mut dead_store::DeadStoreElim)?;
         }
 
         let mut structured_changed = stencil_changed;
-        let branch_jam_changed = run_child(
-            program,
-            ctx,
-            group_name,
-            &mut loop_branch_reduction_jam::LoopBranchReductionJam,
-        )?;
+        let branch_jam_changed =
+            group.run(&mut loop_branch_reduction_jam::LoopBranchReductionJam)?;
         structured_changed |= branch_jam_changed;
-        structured_changed |= run_child(
-            program,
-            ctx,
-            group_name,
-            &mut loop_unroll_and_jam::LoopUnrollAndJam,
-        )?;
-        structured_changed |= run_child(
-            program,
-            ctx,
-            group_name,
-            &mut loop_branchless_reduction::LoopBranchlessReduction,
-        )?;
+        structured_changed |= group.run(&mut loop_unroll_and_jam::LoopUnrollAndJam)?;
+        structured_changed |= group.run(&mut loop_branchless_reduction::LoopBranchlessReduction)?;
         // PERF: Branch-jam lanes retain constant affine offsets only until
         // scalar cleanup rewrites them as derived induction temporaries.
         let branch_lane_addresses_lowered = if branch_jam_changed {
-            run_child(
-                program,
-                ctx,
-                group_name,
-                &mut loop_address::LoopStrengthReduce,
-            )?
+            group.run(&mut loop_address::LoopStrengthReduce)?
         } else {
             false
         };
         if structured_changed {
-            run_scalar_cleanup(program, ctx, group_name)?;
-            run_child(program, ctx, group_name, &mut loop_simplify::LoopSimplify)?;
-            run_child(program, ctx, group_name, &mut licm::LoopInvariantCodeMotion)?;
+            run_scalar_cleanup(&mut group)?;
+            group.run(&mut loop_simplify::LoopSimplify)?;
+            group.run(&mut licm::LoopInvariantCodeMotion)?;
         }
-        let lowered = run_child(
-            program,
-            ctx,
-            group_name,
-            &mut loop_address::LoopStrengthReduce,
-        )?;
-        run_child(
-            program,
-            ctx,
-            group_name,
-            &mut loop_simple_unroll::SimpleLoopUnroll,
-        )?;
-        let carried = run_child(
-            program,
-            ctx,
-            group_name,
-            &mut loop_carried_store_forwarding::LoopCarriedStoreForwarding,
-        )?;
-        let reused_call = run_child(
-            program,
-            ctx,
-            group_name,
-            &mut loop_pure_call_cse::LoopPureCallCse,
-        )?;
+        let lowered = group.run(&mut loop_address::LoopStrengthReduce)?;
+        group.run(&mut loop_simple_unroll::SimpleLoopUnroll)?;
+        let carried = group.run(&mut loop_carried_store_forwarding::LoopCarriedStoreForwarding)?;
+        let reused_call = group.run(&mut loop_pure_call_cse::LoopPureCallCse)?;
         if branch_lane_addresses_lowered || lowered || carried || reused_call {
-            run_scalar_cleanup(program, ctx, group_name)?;
+            run_scalar_cleanup(&mut group)?;
         }
-        Ok(PreservedAnalyses::All)
+        Ok(group.finish().preserved())
     }
 }
 
 impl MirPass for ScalarCleanupPipeline {
     fn info(&self) -> PassInfo {
-        PassInfo::new("scalar-cleanup")
+        PassInfo::new("scalar-cleanup").as_nested_pipeline()
     }
 
     fn run_with_context(
@@ -127,35 +118,25 @@ impl MirPass for ScalarCleanupPipeline {
         program: &mut MirProgram,
         ctx: &mut MirPassContext,
     ) -> Result<PreservedAnalyses, CompileError> {
-        run_scalar_cleanup(program, ctx, self.info().name)?;
-        Ok(PreservedAnalyses::All)
+        let mut group = GroupRunner::new(program, ctx, self.info().name);
+        run_scalar_cleanup(&mut group)?;
+        Ok(group.finish().preserved())
     }
 }
 
-fn run_scalar_cleanup(
-    program: &mut MirProgram,
-    ctx: &mut MirPassContext,
-    group_name: &str,
-) -> Result<bool, CompileError> {
-    let mut any_changed = false;
+fn run_scalar_cleanup(group: &mut GroupRunner<'_>) -> Result<(), CompileError> {
     for round in 0..MAX_SCALAR_CLEANUP_ROUNDS {
         let mut changed = false;
-        changed |= run_child(program, ctx, group_name, &mut cfg::SimplifyCfg)?;
-        changed |= run_child(program, ctx, group_name, &mut const_fold::ConstFold)?;
-        changed |= run_child(
-            program,
-            ctx,
-            group_name,
-            &mut scalar_canonicalization::ScalarCanonicalization,
-        )?;
-        changed |= run_child(program, ctx, group_name, &mut copy_prop::CopyProp)?;
-        changed |= run_child(program, ctx, group_name, &mut dead_temp::DeadTempElim)?;
-        ctx.stats.inc(
-            group_name,
+        changed |= group.run(&mut cfg::SimplifyCfg)?;
+        changed |= group.run(&mut const_fold::ConstFold)?;
+        changed |= group.run(&mut scalar_canonicalization::ScalarCanonicalization)?;
+        changed |= group.run(&mut copy_prop::CopyProp)?;
+        changed |= group.run(&mut dead_temp::DeadTempElim)?;
+        group.ctx.stats.inc(
+            group.name,
             &format!("scalar-round{round}.changed"),
             changed as usize,
         );
-        any_changed |= changed;
         if !changed {
             break;
         }
@@ -163,28 +144,10 @@ fn run_scalar_cleanup(
     // Local CSE is a complete forward scan. Keep it outside the fixed point:
     // CSE can introduce a reuse copy that CopyProp immediately removes, so
     // treating either transient rewrite as convergence would oscillate.
-    let cse_changed = run_child(program, ctx, group_name, &mut cse_local::CseLocal)?;
+    let cse_changed = group.run(&mut cse_local::CseLocal)?;
     if cse_changed {
-        run_child(program, ctx, group_name, &mut copy_prop::CopyProp)?;
-        run_child(program, ctx, group_name, &mut dead_temp::DeadTempElim)?;
+        group.run(&mut copy_prop::CopyProp)?;
+        group.run(&mut dead_temp::DeadTempElim)?;
     }
-    Ok(any_changed || cse_changed)
-}
-
-fn run_child(
-    program: &mut MirProgram,
-    ctx: &mut MirPassContext,
-    group_name: &str,
-    pass: &mut dyn MirPass,
-) -> Result<bool, CompileError> {
-    let child_name = pass.info().name;
-    let outcome = run_one_mir_pass(program, pass, ctx)?;
-    if outcome.ran {
-        ctx.stats.inc(
-            group_name,
-            &format!("child.{child_name}.changed"),
-            outcome.changed as usize,
-        );
-    }
-    Ok(outcome.changed)
+    Ok(())
 }

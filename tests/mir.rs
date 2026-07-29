@@ -584,6 +584,31 @@ fn loop_group_records_phase_and_child_stats() {
     assert_eq!(ctx.stats.pass_count("loop-simplify"), 1);
 }
 
+#[test]
+fn loop_group_reports_aggregate_child_changes() {
+    let mut program = checked_mir(
+        r#"
+        int width;
+        int main() {
+            width = getint();
+            int i = 0;
+            while (i < width) {
+                i = i + 1;
+            }
+            return i;
+        }
+        "#,
+    );
+    let mut pass = LoopOptimizerPipeline;
+    let mut ctx = MirPassContext::default();
+    let outcome = pass
+        .run_with_context(&mut program, &mut ctx)
+        .unwrap_or_else(|err| panic!("{err}"));
+
+    assert!(outcome.changed());
+    assert!(outcome.aggregate_change().memory_effects);
+}
+
 #[derive(Clone, Copy)]
 enum CounterReject {
     Shape,

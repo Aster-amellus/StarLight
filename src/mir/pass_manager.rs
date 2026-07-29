@@ -646,7 +646,13 @@ pub fn run_mir_pipeline(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MirPassRunOutcome {
     pub ran: bool,
-    pub changed: bool,
+    pub change: ChangeSet,
+}
+
+impl MirPassRunOutcome {
+    pub fn changed(self) -> bool {
+        !self.change.is_empty()
+    }
 }
 
 pub(crate) fn run_one_mir_pass(
@@ -661,7 +667,7 @@ pub(crate) fn run_one_mir_pass(
             ctx.stats.inc(name, "skipped_disabled", 1);
             return Ok(MirPassRunOutcome {
                 ran: false,
-                changed: false,
+                change: ChangeSet::none(),
             });
         }
     }
@@ -673,9 +679,9 @@ pub(crate) fn run_one_mir_pass(
     let start = Instant::now();
     let outcome = pass.run_with_context(program, ctx)?;
     let elapsed = start.elapsed();
-    let changed = outcome.changed();
+    let change = outcome.aggregate_change();
     ctx.stats.record_run(name, elapsed);
-    ctx.analyses.invalidate(&outcome);
+    invalidate_pass_analyses(&mut ctx.analyses, info, &outcome);
 
     if ctx.debug.verify_each {
         verify_mir_program(program)
@@ -687,7 +693,17 @@ pub(crate) fn run_one_mir_pass(
         eprintln!("{}", dump_mir(program));
     }
 
-    Ok(MirPassRunOutcome { ran: true, changed })
+    Ok(MirPassRunOutcome { ran: true, change })
+}
+
+fn invalidate_pass_analyses(
+    analyses: &mut MirAnalysisManager,
+    info: PassInfo,
+    outcome: &PassOutcome,
+) {
+    if !info.nested_pipeline {
+        analyses.invalidate(outcome);
+    }
 }
 
 fn pass_matches(patterns: &[String], pass_info: PassInfo) -> bool {
@@ -698,7 +714,8 @@ fn pass_matches(patterns: &[String], pass_info: PassInfo) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::mir::passes::framework::PassInfo;
+    use crate::mir::pass_manager::{MirAnalysisKind, MirAnalysisManager, invalidate_pass_analyses};
+    use crate::mir::passes::framework::{ChangeSet, PassInfo};
 
     #[test]
     fn pass_info_matches_canonical_and_legacy_names() {
@@ -707,5 +724,19 @@ mod tests {
         assert!(info.matches("licm"));
         assert!(info.matches("loop-invariant-code-motion"));
         assert!(!info.matches("loop-reduce"));
+    }
+
+    #[test]
+    fn nested_pipeline_does_not_invalidate_child_changes_twice() {
+        let mut analyses = MirAnalysisManager::default();
+        let outcome = ChangeSet::cfg().preserved();
+        analyses.invalidate(&outcome);
+        invalidate_pass_analyses(
+            &mut analyses,
+            PassInfo::new("nested-pipeline").as_nested_pipeline(),
+            &outcome,
+        );
+
+        assert_eq!(analyses.epoch(MirAnalysisKind::Cfg), 1);
     }
 }

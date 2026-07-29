@@ -21,6 +21,9 @@ pub struct PassInfo {
     /// Backward-compatible debug filter names. These allow old scripts to keep
     /// working while new diagnostics converge on LLVM-style pass IDs.
     pub legacy_names: &'static [&'static str],
+    /// This pass only aggregates child passes run through the shared pass
+    /// manager. Child outcomes therefore perform all required invalidation.
+    pub nested_pipeline: bool,
 }
 
 impl PassInfo {
@@ -29,6 +32,7 @@ impl PassInfo {
             name,
             disable_env: None,
             legacy_names: &[],
+            nested_pipeline: false,
         }
     }
 
@@ -37,11 +41,17 @@ impl PassInfo {
             name,
             disable_env: Some(env),
             legacy_names: &[],
+            nested_pipeline: false,
         }
     }
 
     pub const fn with_legacy_names(mut self, legacy_names: &'static [&'static str]) -> Self {
         self.legacy_names = legacy_names;
+        self
+    }
+
+    pub const fn as_nested_pipeline(mut self) -> Self {
+        self.nested_pipeline = true;
         self
     }
 
