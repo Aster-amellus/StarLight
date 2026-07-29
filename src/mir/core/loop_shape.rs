@@ -4,7 +4,10 @@ use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::scev::{ScevAnalysis, ScevValue};
 use crate::mir::analysis::{Cfg, NaturalLoop};
-use crate::mir::core::expr::{copied_local, operand_const_i32 as operand_i32};
+use crate::mir::core::expr::{
+    assigned_copy, assigned_i32_add_const, assigned_i32_const, copied_local,
+    operand_const_i32 as operand_i32,
+};
 use crate::mir::core::loop_facts::{LoopRegion, loop_assigned_local_counts};
 use crate::mir::core::visit::statement_defines_local;
 use crate::mir::{
@@ -114,6 +117,73 @@ pub enum LoopConditionForm {
     Direct,
     Copy,
     NeZero,
+}
+
+#[derive(Debug, Clone)]
+pub struct ZeroInitializedAccumulator {
+    pub initializers: Vec<Statement>,
+    pub accumulator: LocalId,
+}
+
+/// Matches the strict `iv = 0; accumulator = 0; goto` preheader shape used by
+/// loop-nest transforms that clone lane-private reduction state.
+pub fn match_zero_initialized_accumulator(
+    function: &MirFunction,
+    preheader: BasicBlockId,
+    induction: LocalId,
+) -> Option<ZeroInitializedAccumulator> {
+    let block = function.blocks.get(preheader)?;
+    let [induction_init, accumulator_init] = block.statements.as_slice() else {
+        return None;
+    };
+    if assigned_i32_const(induction_init) != Some((induction, 0)) {
+        return None;
+    }
+    let (accumulator, value) = assigned_i32_const(accumulator_init)?;
+    if accumulator == induction || value != 0 || !matches!(block.terminator, Terminator::Goto(_)) {
+        return None;
+    }
+    Some(ZeroInitializedAccumulator {
+        initializers: vec![induction_init.clone(), accumulator_init.clone()],
+        accumulator,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct AccumulatorOutputLatch {
+    pub output: Statement,
+    pub update_temp: LocalId,
+}
+
+/// Matches `indexed_place = accumulator; next = iv + 1; iv = next`.
+pub fn match_accumulator_output_latch(
+    function: &MirFunction,
+    latch: BasicBlockId,
+    induction: LocalId,
+    accumulator: LocalId,
+) -> Option<AccumulatorOutputLatch> {
+    let block = function.blocks.get(latch)?;
+    let [output, update, copy] = block.statements.as_slice() else {
+        return None;
+    };
+    let Statement::Assign {
+        place: Place::Index { .. },
+        rvalue: Rvalue::Use(value),
+    } = output
+    else {
+        return None;
+    };
+    if copied_local(value) != Some(accumulator) {
+        return None;
+    }
+    let (update_temp, base, amount) = assigned_i32_add_const(update)?;
+    if base != induction || amount != 1 || assigned_copy(copy) != Some((induction, update_temp)) {
+        return None;
+    }
+    Some(AccumulatorOutputLatch {
+        output: output.clone(),
+        update_temp,
+    })
 }
 
 impl CountedLoop {

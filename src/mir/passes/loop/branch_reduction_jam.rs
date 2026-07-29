@@ -5,17 +5,18 @@ use crate::hir::ScalarType;
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::core::expr::{
-    assigned_copy, assigned_i32_add_const as assigned_add_const, assigned_i32_binary,
-    assigned_i32_const, const_i32, copied_local, copy_local,
-    is_simple_i32_operand as simple_i32_index, local_is_plain_i32,
+    assigned_copy, assigned_i32_add_const as assigned_add_const, assigned_i32_binary, const_i32,
+    copied_local, copy_local, is_simple_i32_operand as simple_i32_index, local_is_plain_i32,
     operand_const_i32 as i32_constant, operands_are_copied_locals as operands_are_locals,
 };
 use crate::mir::core::liveness::peak_integer_pressure;
 use crate::mir::core::loop_facts::{
     assigned_locals_in_blocks, i32_operand_is_loop_invariant, locals_read_reachable_outside_blocks,
 };
-use crate::mir::core::loop_shape::unique_goto_preheader;
-use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm};
+use crate::mir::core::loop_shape::{
+    CountedLoop, LoopConditionForm, match_accumulator_output_latch,
+    match_zero_initialized_accumulator, unique_goto_preheader,
+};
 use crate::mir::core::remap::{LocalMap, remap_operand, remap_statement};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -274,15 +275,17 @@ fn match_candidate(
     require_zero_start_unit_induction(&outer_guard, outer_preheader)?;
     require_zero_start_unit_induction(&inner_guard, inner_preheader)?;
 
-    let (inner_initializers, accumulator) =
-        match_inner_initializers(function, inner_preheader, inner_guard.induction)
+    let inner_init =
+        match_zero_initialized_accumulator(function, inner_preheader, inner_guard.induction)
             .ok_or(Reject::InitializerShape)?;
+    let accumulator = inner_init.accumulator;
     let predicate = match_predicate(function, diamond.predicate_block, diamond.condition)?;
     let reduction = match_reduction(function, diamond.true_block, accumulator)?;
     let inner_update = match_inner_update(function, inner_latch, inner_guard.induction)
         .ok_or(Reject::BodyShape)?;
-    let latch = match_outer_latch(function, outer_latch, outer_guard.induction, accumulator)
-        .ok_or(Reject::LatchShape)?;
+    let latch =
+        match_accumulator_output_latch(function, outer_latch, outer_guard.induction, accumulator)
+            .ok_or(Reject::LatchShape)?;
 
     let predicate_operands =
         predicate_operands(function, diamond.predicate_block, predicate.product)
@@ -345,7 +348,7 @@ fn match_candidate(
         reduction.product,
         reduction.accumulate_temp,
         inner_update_temp,
-        latch.outer_update_temp,
+        latch.update_temp,
         outer_guard.comparison,
         inner_guard.comparison,
     ];
@@ -406,13 +409,13 @@ fn match_candidate(
         bound: outer_guard.bound.clone(),
         inner_condition_statements,
         inner_condition: inner_guard.condition,
-        inner_initializers,
+        inner_initializers: inner_init.initializers,
         accumulator,
         predicate,
         reduction,
         inner_update,
         output: latch.output,
-        outer_update_temp: latch.outer_update_temp,
+        outer_update_temp: latch.update_temp,
         accesses,
         factor,
     })
@@ -550,28 +553,6 @@ fn reduction_operands(
     predicate_operands(function, block, product)
 }
 
-fn match_inner_initializers(
-    function: &MirFunction,
-    preheader: BasicBlockId,
-    induction: LocalId,
-) -> Option<(Vec<Statement>, LocalId)> {
-    let block = function.blocks.get(preheader)?;
-    let [induction_init, accumulator_init] = block.statements.as_slice() else {
-        return None;
-    };
-    if assigned_i32_const(induction_init) != Some((induction, 0)) {
-        return None;
-    }
-    let (accumulator, value) = assigned_i32_const(accumulator_init)?;
-    if accumulator == induction || value != 0 {
-        return None;
-    }
-    matches!(block.terminator, Terminator::Goto(_)).then_some((
-        vec![induction_init.clone(), accumulator_init.clone()],
-        accumulator,
-    ))
-}
-
 fn match_inner_update(
     function: &MirFunction,
     latch: BasicBlockId,
@@ -590,45 +571,6 @@ fn match_inner_update(
         return None;
     }
     Some(vec![update.clone(), copy.clone()])
-}
-
-#[derive(Clone)]
-struct OuterLatch {
-    output: Statement,
-    outer_update_temp: LocalId,
-}
-
-fn match_outer_latch(
-    function: &MirFunction,
-    latch: BasicBlockId,
-    induction: LocalId,
-    accumulator: LocalId,
-) -> Option<OuterLatch> {
-    let block = function.blocks.get(latch)?;
-    let [output, update, copy] = block.statements.as_slice() else {
-        return None;
-    };
-    let Statement::Assign {
-        place: Place::Index { .. },
-        rvalue: Rvalue::Use(value),
-    } = output
-    else {
-        return None;
-    };
-    if copied_local(value) != Some(accumulator) {
-        return None;
-    }
-    let (outer_update_temp, base, amount) = assigned_add_const(update)?;
-    if base != induction
-        || amount != 1
-        || assigned_copy(copy) != Some((induction, outer_update_temp))
-    {
-        return None;
-    }
-    Some(OuterLatch {
-        output: output.clone(),
-        outer_update_temp,
-    })
 }
 
 #[derive(Clone)]

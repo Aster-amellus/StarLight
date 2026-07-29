@@ -13,8 +13,10 @@ use crate::mir::core::liveness::peak_integer_pressure;
 use crate::mir::core::loop_facts::{
     assigned_locals_in_blocks, i32_operand_is_loop_invariant, locals_read_reachable_outside_blocks,
 };
-use crate::mir::core::loop_shape::CountedLoop;
-use crate::mir::core::loop_shape::unique_goto_preheader;
+use crate::mir::core::loop_shape::{
+    CountedLoop, match_accumulator_output_latch, match_zero_initialized_accumulator,
+    unique_goto_preheader,
+};
 use crate::mir::core::remap::{LocalMap, remap_operand, remap_statement};
 use crate::mir::core::visit::{visit_statement_use_locals, visit_terminator_use_locals};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
@@ -304,13 +306,15 @@ fn match_reduction_candidate(
     require_zero_start_unit_induction(&outer_guard, outer_preheader)?;
     require_zero_start_unit_induction(&inner_guard, inner_preheader)?;
 
-    let (inner_initializers, accumulator) =
-        match_inner_initializers(function, inner_preheader, inner_guard.induction)
+    let inner_init =
+        match_zero_initialized_accumulator(function, inner_preheader, inner_guard.induction)
             .ok_or(Reject::InitializerShape)?;
+    let accumulator = inner_init.accumulator;
     let body = match_inner_body(function, inner_latch, inner_guard.induction, accumulator)
         .ok_or(Reject::BodyShape)?;
-    let latch = match_outer_latch(function, outer_latch, outer_guard.induction, accumulator)
-        .ok_or(Reject::LatchShape)?;
+    let latch =
+        match_accumulator_output_latch(function, outer_latch, outer_guard.induction, accumulator)
+            .ok_or(Reject::LatchShape)?;
 
     // Splitting adjacent columns creates lane-private scalar state. The grouped
     // path leaves the original locals holding lane zero, whereas scalar
@@ -349,7 +353,7 @@ fn match_reduction_candidate(
         body.product,
         body.accumulate_temp,
         body.inner_update_temp,
-        latch.outer_update_temp,
+        latch.update_temp,
         outer_guard.condition,
         inner_guard.condition,
     ]);
@@ -378,7 +382,7 @@ fn match_reduction_candidate(
         inner_condition: inner_guard.condition,
         outer_induction: outer_guard.induction,
         bound: outer_guard.bound.clone(),
-        inner_initializers,
+        inner_initializers: inner_init.initializers,
         accumulator,
         product: body.product,
         common_operand: matrix.common,
@@ -387,7 +391,7 @@ fn match_reduction_candidate(
         lane_zero_accumulate: body.lane_zero_accumulate,
         inner_update: body.inner_update,
         output: latch.output,
-        outer_update_temp: latch.outer_update_temp,
+        outer_update_temp: latch.update_temp,
     })
 }
 
@@ -847,28 +851,6 @@ fn statement_assigns_local(statement: &Statement, local: LocalId) -> bool {
     )
 }
 
-fn match_inner_initializers(
-    function: &MirFunction,
-    preheader: BasicBlockId,
-    induction: LocalId,
-) -> Option<(Vec<Statement>, LocalId)> {
-    let block = function.blocks.get(preheader)?;
-    let [induction_init, accumulator_init] = block.statements.as_slice() else {
-        return None;
-    };
-    if assigned_i32_const(induction_init) != Some((induction, 0)) {
-        return None;
-    }
-    let (accumulator, value) = assigned_i32_const(accumulator_init)?;
-    if accumulator == induction || value != 0 {
-        return None;
-    }
-    matches!(block.terminator, Terminator::Goto(_)).then_some((
-        vec![induction_init.clone(), accumulator_init.clone()],
-        accumulator,
-    ))
-}
-
 #[derive(Clone)]
 struct InnerBody {
     product: LocalId,
@@ -953,45 +935,6 @@ fn match_inner_body(
         inner_update_temp,
         lane_zero_accumulate: vec![add_statement.clone(), accumulate_statement.clone()],
         inner_update: vec![update_statement.clone(), copy_statement.clone()],
-    })
-}
-
-#[derive(Clone)]
-struct OuterLatch {
-    output: Statement,
-    outer_update_temp: LocalId,
-}
-
-fn match_outer_latch(
-    function: &MirFunction,
-    latch: BasicBlockId,
-    induction: LocalId,
-    accumulator: LocalId,
-) -> Option<OuterLatch> {
-    let block = function.blocks.get(latch)?;
-    let [output, update, copy] = block.statements.as_slice() else {
-        return None;
-    };
-    let Statement::Assign {
-        place: Place::Index { .. },
-        rvalue: Rvalue::Use(value),
-    } = output
-    else {
-        return None;
-    };
-    if copied_local(value) != Some(accumulator) {
-        return None;
-    }
-    let (outer_update_temp, update_base, update_amount) = assigned_add_const(update)?;
-    if update_base != induction
-        || update_amount != 1
-        || assigned_copy(copy) != Some((induction, outer_update_temp))
-    {
-        return None;
-    }
-    Some(OuterLatch {
-        output: output.clone(),
-        outer_update_temp,
     })
 }
 
