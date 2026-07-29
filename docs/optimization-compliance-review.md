@@ -481,3 +481,13 @@ same two live ranges from being pressure-gated and counted as both mixed and
 paired. All 43 address-strength tests pass, and all 60 verifier-enabled
 performance assemblies and pass counters match `606b5ea`. Production Rust is
 52,969 code lines by `cloc`.
+
+The optional-cursor pressure tranche replaced three admission-specific gates
+with one aggregate live-range budget. Streaming-store control legality remains
+separate, but every optional cursor now contributes to the same projected
+integer pressure and at most one whole-function liveness fixed point is built
+per loop. The old pressure diagnostics collapse to `optional_cursor_*`; across
+the 60 performance inputs the 12 affected counter files retain identical
+values under the new names, and every generated assembly matches `532a312`.
+All 43 address-strength tests pass. Production Rust is 52,941 code lines by
+`cloc`.

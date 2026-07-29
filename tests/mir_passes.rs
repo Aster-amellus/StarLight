@@ -5967,8 +5967,10 @@ fn loop_address_strength_rejects_three_cowalkers_under_integer_pressure() {
         1
     );
     assert_eq!(
-        ctx.stats
-            .counter("loop-reduce", "mixed_cowalk_candidates_rejected_pressure"),
+        ctx.stats.counter(
+            "loop-reduce",
+            "optional_cursor_candidates_rejected_pressure"
+        ),
         3
     );
     assert!(verify_mir_program(&program).is_ok());
@@ -6020,7 +6022,7 @@ fn loop_address_strength_rejects_paired_cowalk_under_integer_pressure() {
     assert_eq!(
         ctx.stats.counter(
             "loop-reduce",
-            "paired_nested_cowalk_candidates_rejected_pressure"
+            "optional_cursor_candidates_rejected_pressure"
         ),
         2
     );
@@ -6507,7 +6509,7 @@ fn loop_address_strength_reduces_one_dynamic_streaming_store_under_reentry() {
     );
     assert_eq!(
         ctx.stats
-            .counter("loop-reduce", "streaming_store_pressure_checks"),
+            .counter("loop-reduce", "optional_cursor_pressure_checks"),
         1
     );
     assert_eq!(
@@ -6518,7 +6520,7 @@ fn loop_address_strength_reduces_one_dynamic_streaming_store_under_reentry() {
     assert_eq!(
         ctx.stats.counter(
             "loop-reduce",
-            "streaming_store_candidates_rejected_pressure"
+            "optional_cursor_candidates_rejected_pressure"
         ),
         0
     );
@@ -6555,7 +6557,7 @@ fn loop_address_strength_rejects_dynamic_store_after_induction_update() {
     );
     assert_eq!(
         ctx.stats
-            .counter("loop-reduce", "streaming_store_pressure_checks"),
+            .counter("loop-reduce", "optional_cursor_pressure_checks"),
         0
     );
     assert!(verify_mir_program(&program).is_ok());
@@ -6582,13 +6584,13 @@ fn loop_address_strength_accepts_dynamic_streaming_store_at_pressure_limit() {
     );
     assert_eq!(
         ctx.stats
-            .counter("loop-reduce", "streaming_store_existing_integer_pressure"),
+            .counter("loop-reduce", "optional_cursor_existing_integer_pressure"),
         19
     );
     assert_eq!(
         ctx.stats.counter(
             "loop-reduce",
-            "streaming_store_candidates_rejected_pressure"
+            "optional_cursor_candidates_rejected_pressure"
         ),
         0
     );
@@ -6619,13 +6621,13 @@ fn loop_address_strength_rejects_dynamic_streaming_store_over_pressure_limit() {
     );
     assert_eq!(
         ctx.stats
-            .counter("loop-reduce", "streaming_store_existing_integer_pressure"),
+            .counter("loop-reduce", "optional_cursor_existing_integer_pressure"),
         20
     );
     assert_eq!(
         ctx.stats.counter(
             "loop-reduce",
-            "streaming_store_candidates_rejected_pressure"
+            "optional_cursor_candidates_rejected_pressure"
         ),
         1
     );
@@ -7047,7 +7049,7 @@ fn loop_address_strength_rejects_conditional_dynamic_streaming_store() {
     );
     assert_eq!(
         ctx.stats
-            .counter("loop-reduce", "streaming_store_pressure_checks"),
+            .counter("loop-reduce", "optional_cursor_pressure_checks"),
         0
     );
     assert!(verify_mir_program(&program).is_ok());

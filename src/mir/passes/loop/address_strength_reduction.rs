@@ -179,41 +179,10 @@ fn optimize_loop(
             .iter()
             .filter(|candidate| candidate.admission == CursorAdmission::MixedCowalk)
             .count();
-        if mixed_candidates > 1 {
-            counters.inc("mixed_cowalk_pressure_checks");
-            let existing_pressure = peak_integer_pressure(function, cfg, &loop_blocks);
-            counters.add("mixed_cowalk_existing_integer_pressure", existing_pressure);
-            if existing_pressure.saturating_add(mixed_candidates)
-                > MAX_OPTIONAL_CURSOR_MIR_INTEGER_PRESSURE
-            {
-                candidates.retain(|candidate| candidate.admission != CursorAdmission::MixedCowalk);
-                counters.add(
-                    "mixed_cowalk_candidates_rejected_pressure",
-                    mixed_candidates,
-                );
-            }
-        }
         let paired_candidates = candidates
             .iter()
             .filter(|candidate| candidate.admission == CursorAdmission::PairedCowalk)
             .count();
-        if paired_candidates > 0 {
-            counters.inc("paired_nested_cowalk_pressure_checks");
-            let existing_pressure = peak_integer_pressure(function, cfg, &loop_blocks);
-            counters.add(
-                "paired_nested_cowalk_existing_integer_pressure",
-                existing_pressure,
-            );
-            if existing_pressure.saturating_add(paired_candidates)
-                > MAX_OPTIONAL_CURSOR_MIR_INTEGER_PRESSURE
-            {
-                candidates.retain(|candidate| candidate.admission != CursorAdmission::PairedCowalk);
-                counters.add(
-                    "paired_nested_cowalk_candidates_rejected_pressure",
-                    paired_candidates,
-                );
-            }
-        }
         let streaming_store_candidates_considered = candidates
             .iter()
             .filter(|candidate| candidate.admission == CursorAdmission::StreamingStore)
@@ -245,21 +214,24 @@ fn optimize_loop(
             .iter()
             .filter(|candidate| candidate.admission == CursorAdmission::StreamingStore)
             .count();
-        if streaming_store_candidates > 0 {
-            counters.inc("streaming_store_pressure_checks");
+        if mixed_candidates > 1 || paired_candidates > 0 || streaming_store_candidates > 0 {
             let existing_pressure = peak_integer_pressure(function, cfg, &loop_blocks);
+            let optional_cursor_count = candidates
+                .iter()
+                .filter(|candidate| candidate.admission != CursorAdmission::Independent)
+                .count();
+            counters.inc("optional_cursor_pressure_checks");
             counters.add(
-                "streaming_store_existing_integer_pressure",
+                "optional_cursor_existing_integer_pressure",
                 existing_pressure,
             );
-            if existing_pressure.saturating_add(streaming_store_candidates)
+            if existing_pressure.saturating_add(optional_cursor_count)
                 > MAX_OPTIONAL_CURSOR_MIR_INTEGER_PRESSURE
             {
-                candidates
-                    .retain(|candidate| candidate.admission != CursorAdmission::StreamingStore);
+                candidates.retain(|candidate| candidate.admission == CursorAdmission::Independent);
                 counters.add(
-                    "streaming_store_candidates_rejected_pressure",
-                    streaming_store_candidates,
+                    "optional_cursor_candidates_rejected_pressure",
+                    optional_cursor_count,
                 );
             }
         }
