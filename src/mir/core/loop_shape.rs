@@ -4,7 +4,9 @@ use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::scev::{ScevAnalysis, ScevValue};
 use crate::mir::analysis::{Cfg, NaturalLoop};
+use crate::mir::core::expr::{copied_local, operand_const_i32 as operand_i32};
 use crate::mir::core::loop_facts::{LoopRegion, loop_assigned_local_counts};
+use crate::mir::core::visit::statement_defines_local;
 use crate::mir::{
     BasicBlockId, LocalId, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Statement, Terminator,
 };
@@ -454,13 +456,6 @@ fn operand_local(operand: &Operand) -> Option<LocalId> {
     Some(*local)
 }
 
-fn operand_i32(operand: &Operand) -> Option<i32> {
-    match operand {
-        Operand::Const(ConstValue::I32(value)) => Some(*value),
-        Operand::Const(ConstValue::F32(_)) | Operand::Copy(_) | Operand::Move(_) => None,
-    }
-}
-
 fn normalized_condition(
     tail: &[Statement],
     comparison: LocalId,
@@ -500,29 +495,6 @@ fn normalized_condition(
         }
         _ => None,
     }
-}
-
-fn statement_defines_local(statement: &Statement, local: LocalId) -> bool {
-    matches!(
-        statement,
-        Statement::Assign {
-            place: Place::Local(destination),
-            ..
-        } | Statement::ZeroInit {
-            place: Place::Local(destination),
-            ..
-        } if *destination == local
-    )
-}
-
-fn copied_local(operand: &Operand) -> Option<LocalId> {
-    let Operand::Copy(place) = operand else {
-        return None;
-    };
-    let Place::Local(local) = place.as_ref() else {
-        return None;
-    };
-    Some(*local)
 }
 
 const fn is_comparison(op: MirBinaryOp) -> bool {

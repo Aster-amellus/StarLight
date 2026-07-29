@@ -4,7 +4,11 @@ use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::alias::{AliasFacts, MemoryBase};
-use crate::mir::core::expr::{const_i32, copy_local};
+use crate::mir::core::expr::{
+    assigned_copy, assigned_i32_add_const as assigned_add_const, assigned_i32_const, const_i32,
+    copied_local, copy_local, is_simple_i32_operand as simple_i32_index,
+    operand_const_i32 as i32_constant, operands_are_copied_locals as operands_are_locals,
+};
 use crate::mir::core::liveness::peak_integer_pressure;
 use crate::mir::core::loop_shape::CountedLoop;
 use crate::mir::core::loop_shape::unique_goto_preheader;
@@ -1307,10 +1311,6 @@ fn matrix_access_from_place(place: &Place) -> Option<MatrixAccess> {
     })
 }
 
-fn simple_i32_index(operand: &Operand) -> bool {
-    matches!(operand, Operand::Const(ConstValue::I32(_))) || copied_local(operand).is_some()
-}
-
 fn precise_base(base: MemoryBase) -> bool {
     matches!(base, MemoryBase::Local(_) | MemoryBase::Global(_))
 }
@@ -1432,73 +1432,6 @@ fn lane_private_value_is_read_after_loop(
     }
 
     false
-}
-
-fn copied_local(operand: &Operand) -> Option<LocalId> {
-    let Operand::Copy(place) = operand else {
-        return None;
-    };
-    let Place::Local(local) = place.as_ref() else {
-        return None;
-    };
-    Some(*local)
-}
-
-fn assigned_i32_const(statement: &Statement) -> Option<(LocalId, i32)> {
-    let Statement::Assign {
-        place: Place::Local(local),
-        rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(value))),
-    } = statement
-    else {
-        return None;
-    };
-    Some((*local, *value))
-}
-
-fn assigned_copy(statement: &Statement) -> Option<(LocalId, LocalId)> {
-    let Statement::Assign {
-        place: Place::Local(destination),
-        rvalue: Rvalue::Use(source),
-    } = statement
-    else {
-        return None;
-    };
-    Some((*destination, copied_local(source)?))
-}
-
-fn assigned_add_const(statement: &Statement) -> Option<(LocalId, LocalId, i32)> {
-    let Statement::Assign {
-        place: Place::Local(destination),
-        rvalue:
-            Rvalue::Binary {
-                op: MirBinaryOp::Add,
-                lhs,
-                rhs,
-                ty: ScalarType::I32,
-            },
-    } = statement
-    else {
-        return None;
-    };
-    if let (Some(base), Some(amount)) = (copied_local(lhs), i32_constant(rhs)) {
-        return Some((*destination, base, amount));
-    }
-    let (Some(base), Some(amount)) = (copied_local(rhs), i32_constant(lhs)) else {
-        return None;
-    };
-    Some((*destination, base, amount))
-}
-
-fn i32_constant(operand: &Operand) -> Option<i32> {
-    match operand {
-        Operand::Const(ConstValue::I32(value)) => Some(*value),
-        Operand::Const(ConstValue::F32(_)) | Operand::Copy(_) | Operand::Move(_) => None,
-    }
-}
-
-fn operands_are_locals(lhs: &Operand, rhs: &Operand, first: LocalId, second: LocalId) -> bool {
-    (copied_local(lhs) == Some(first) && copied_local(rhs) == Some(second))
-        || (copied_local(lhs) == Some(second) && copied_local(rhs) == Some(first))
 }
 
 fn push_i32_temp(function: &mut MirFunction) -> LocalId {

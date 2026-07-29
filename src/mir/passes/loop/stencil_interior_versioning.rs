@@ -6,7 +6,11 @@ use crate::mir::analysis::affine::AffineExpr;
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::analysis::memory_effects::RegionMemoryEffects;
 use crate::mir::analysis::{DominatorTree, NaturalLoop};
-use crate::mir::core::expr::{binary_i32, const_i32, copy_local};
+use crate::mir::core::expr::{
+    assigned_copy, assigned_i32_add_const as assigned_add_const,
+    assigned_i32_const as assigned_const, binary_i32, const_i32, copied_local, copy_local,
+    operand_const_i32 as const_i32_operand,
+};
 use crate::mir::core::liveness::peak_integer_pressure;
 use crate::mir::core::loop_shape::CountedLoop;
 use crate::mir::core::loop_shape::unique_goto_preheader;
@@ -1254,65 +1258,6 @@ fn plain_backedge(function: &MirFunction, natural_loop: &NaturalLoop) -> bool {
         function.blocks.get(latch).map(|block| &block.terminator),
         Some(Terminator::Goto(target)) if *target == natural_loop.header
     )
-}
-
-fn assigned_const(statement: &Statement) -> Option<(LocalId, i32)> {
-    let Statement::Assign {
-        place: Place::Local(local),
-        rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(value))),
-    } = statement
-    else {
-        return None;
-    };
-    Some((*local, *value))
-}
-
-fn assigned_copy(statement: &Statement) -> Option<(LocalId, LocalId)> {
-    let Statement::Assign {
-        place: Place::Local(destination),
-        rvalue: Rvalue::Use(source),
-    } = statement
-    else {
-        return None;
-    };
-    Some((*destination, copied_local(source)?))
-}
-
-fn assigned_add_const(statement: &Statement) -> Option<(LocalId, LocalId, i32)> {
-    let Statement::Assign {
-        place: Place::Local(destination),
-        rvalue:
-            Rvalue::Binary {
-                op: MirBinaryOp::Add,
-                lhs,
-                rhs,
-                ty: ScalarType::I32,
-            },
-    } = statement
-    else {
-        return None;
-    };
-    copied_local(lhs)
-        .zip(const_i32_operand(rhs))
-        .or_else(|| copied_local(rhs).zip(const_i32_operand(lhs)))
-        .map(|(base, amount)| (*destination, base, amount))
-}
-
-fn copied_local(operand: &Operand) -> Option<LocalId> {
-    let Operand::Copy(place) = operand else {
-        return None;
-    };
-    let Place::Local(local) = place.as_ref() else {
-        return None;
-    };
-    Some(*local)
-}
-
-fn const_i32_operand(operand: &Operand) -> Option<i32> {
-    match operand {
-        Operand::Const(ConstValue::I32(value)) => Some(*value),
-        Operand::Const(ConstValue::F32(_)) | Operand::Copy(_) | Operand::Move(_) => None,
-    }
 }
 
 fn push_i32_temp(function: &mut MirFunction, name: &str) -> LocalId {

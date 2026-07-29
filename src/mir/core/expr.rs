@@ -83,6 +83,70 @@ pub fn is_const_i32(operand: &Operand, expected: i32) -> bool {
     operand_const_i32(operand) == Some(expected)
 }
 
+pub fn assigned_i32_const(statement: &Statement) -> Option<(LocalId, i32)> {
+    let Statement::Assign {
+        place: Place::Local(local),
+        rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(value))),
+    } = statement
+    else {
+        return None;
+    };
+    Some((*local, *value))
+}
+
+pub fn assigned_copy(statement: &Statement) -> Option<(LocalId, LocalId)> {
+    let Statement::Assign {
+        place: Place::Local(destination),
+        rvalue: Rvalue::Use(source),
+    } = statement
+    else {
+        return None;
+    };
+    Some((*destination, copied_local(source)?))
+}
+
+pub fn assigned_i32_binary(
+    statement: &Statement,
+    expected: MirBinaryOp,
+) -> Option<(LocalId, &Operand, &Operand)> {
+    let Statement::Assign {
+        place: Place::Local(destination),
+        rvalue:
+            Rvalue::Binary {
+                op,
+                lhs,
+                rhs,
+                ty: ScalarType::I32,
+            },
+    } = statement
+    else {
+        return None;
+    };
+    (*op == expected).then_some((*destination, lhs, rhs))
+}
+
+pub fn assigned_i32_add_const(statement: &Statement) -> Option<(LocalId, LocalId, i32)> {
+    let (destination, lhs, rhs) = assigned_i32_binary(statement, MirBinaryOp::Add)?;
+    copied_local(lhs)
+        .zip(operand_const_i32(rhs))
+        .or_else(|| copied_local(rhs).zip(operand_const_i32(lhs)))
+        .map(|(base, amount)| (destination, base, amount))
+}
+
+pub fn operands_are_copied_locals(
+    lhs: &Operand,
+    rhs: &Operand,
+    first: LocalId,
+    second: LocalId,
+) -> bool {
+    (copied_local(lhs) == Some(first) && copied_local(rhs) == Some(second))
+        || (copied_local(lhs) == Some(second) && copied_local(rhs) == Some(first))
+}
+
+pub fn is_simple_i32_operand(operand: &Operand) -> bool {
+    operand_const_i32(operand).is_some() || copied_local(operand).is_some()
+}
+
 pub fn assign_local(local: LocalId, rvalue: Rvalue) -> Statement {
     Statement::Assign {
         place: Place::Local(local),

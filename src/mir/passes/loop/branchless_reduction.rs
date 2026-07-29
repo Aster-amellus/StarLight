@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::Cfg;
-use crate::mir::core::expr::{binary_i32, copy_local, unary_i32};
+use crate::mir::core::expr::{binary_i32, copied_local, copy_local, unary_i32};
 use crate::mir::core::liveness::LocalLiveness;
 use crate::mir::core::visit::{visit_statement_use_locals, visit_terminator_use_locals};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
@@ -641,16 +641,6 @@ fn reduction_from_add(
         accumulator,
         contribution: contribution.clone(),
     })
-}
-
-fn copied_local(operand: &Operand) -> Option<LocalId> {
-    let Operand::Copy(place) = operand else {
-        return None;
-    };
-    let Place::Local(local) = place.as_ref() else {
-        return None;
-    };
-    Some(*local)
 }
 
 fn statement_local_def(statement: &Statement) -> Option<LocalId> {
