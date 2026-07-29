@@ -95,6 +95,38 @@ impl ScalarBlockTransfer {
         self.nodes[id.0]
     }
 
+    pub(crate) fn input(&self, id: ScalarValueId) -> Option<LocalId> {
+        match self.value(id) {
+            ScalarValue::Input(local) => Some(local),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn constant(&self, id: ScalarValueId) -> Option<i32> {
+        match self.value(id) {
+            ScalarValue::Const(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn unary(&self, id: ScalarValueId, expected: MirUnaryOp) -> Option<ScalarValueId> {
+        match self.value(id) {
+            ScalarValue::Unary { op, arg } if op == expected => Some(arg),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn binary(
+        &self,
+        id: ScalarValueId,
+        expected: MirBinaryOp,
+    ) -> Option<(ScalarValueId, ScalarValueId)> {
+        match self.value(id) {
+            ScalarValue::Binary { op, lhs, rhs } if op == expected => Some((lhs, rhs)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn input_locals(&self) -> impl Iterator<Item = LocalId> + '_ {
         self.inputs.keys().copied()
     }

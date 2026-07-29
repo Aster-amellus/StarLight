@@ -257,7 +257,6 @@ fn rejects_unreachable_body_side_entry() {
     let context = run_digit_reduction(&mut program);
 
     assert_eq!(context.stats.counter(PASS_NAME, "collapsed_loops"), 1);
-    assert!(context.stats.counter(PASS_NAME, "rejected_side_entry") >= 1);
     assert_eq!(
         format!("{:#?}", function_named(&program, "digit_and")),
         before

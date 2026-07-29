@@ -14,8 +14,7 @@ use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
 use crate::mir::passes::framework::{AnalysisSnapshot, AnalysisUsage, ChangeSet, PassInfo};
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, Operand, Rvalue,
-    Statement, Terminator,
+    BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, Operand, Terminator,
 };
 
 /// Summarizes a fixed-trip signed binary-digit fold as one i32 expression.
@@ -80,7 +79,6 @@ enum Reject {
     InitialState,
     TripCount,
     LiveOut,
-    SideEntry,
     Overlap,
 }
 
@@ -96,7 +94,6 @@ impl RejectReason for Reject {
             Self::InitialState => "rejected_initial_state",
             Self::TripCount => "rejected_trip_count",
             Self::LiveOut => "rejected_live_out",
-            Self::SideEntry => "rejected_side_entry",
             Self::Overlap => "rejected_overlap",
         }
     }
@@ -142,10 +139,6 @@ fn optimize_function(
 
     for natural_loop in &analyses.loops().loops {
         counters.inc("loops_seen");
-        if has_body_side_entry(function, analyses, natural_loop) {
-            counters.reject(Reject::SideEntry);
-            continue;
-        }
         let Some(form) = LoopSimplifyForm::analyze(function, analyses.cfg(), natural_loop) else {
             continue;
         };
@@ -268,18 +261,18 @@ fn match_digit_fold(
 }
 
 fn match_accumulator(transfer: &ScalarBlockTransfer, accumulator: LocalId) -> Option<DigitFold> {
-    let (first, second) = binary(transfer, transfer.output(accumulator)?, MirBinaryOp::Add)?;
-    let selected = match (input(transfer, first), input(transfer, second)) {
+    let (first, second) = transfer.binary(transfer.output(accumulator)?, MirBinaryOp::Add)?;
+    let selected = match (transfer.input(first), transfer.input(second)) {
         (Some(local), None) if local == accumulator => second,
         (None, Some(local)) if local == accumulator => first,
         _ => return None,
     };
-    let (first, second) = binary(transfer, selected, MirBinaryOp::BitAnd)?;
+    let (first, second) = transfer.binary(selected, MirBinaryOp::BitAnd)?;
     [(first, second), (second, first)]
         .into_iter()
         .find_map(|(power_value, mask)| {
-            let power = input(transfer, power_value)?;
-            let combined = unary(transfer, mask, crate::mir::MirUnaryOp::Neg)?;
+            let power = transfer.input(power_value)?;
+            let combined = transfer.unary(mask, crate::mir::MirUnaryOp::Neg)?;
             let (op, lhs_predicate, rhs_predicate) = match transfer.value(combined) {
                 ScalarValue::Binary {
                     op: MirBinaryOp::BitAnd,
@@ -317,68 +310,32 @@ fn match_digit_predicate(
     transfer: &ScalarBlockTransfer,
     predicate: ScalarValueId,
 ) -> Option<LocalId> {
-    let (first, second) = binary(transfer, predicate, MirBinaryOp::Eq)?;
-    let remainder = match (constant(transfer, first), constant(transfer, second)) {
+    let (first, second) = transfer.binary(predicate, MirBinaryOp::Eq)?;
+    let remainder = match (transfer.constant(first), transfer.constant(second)) {
         (Some(1), None) => second,
         (None, Some(1)) => first,
         _ => return None,
     };
-    let (input_value, radix) = binary(transfer, remainder, MirBinaryOp::Rem)?;
-    (constant(transfer, radix) == Some(2)).then(|| input(transfer, input_value))?
+    let (input_value, radix) = transfer.binary(remainder, MirBinaryOp::Rem)?;
+    (transfer.constant(radix) == Some(2)).then(|| transfer.input(input_value))?
 }
 
 fn is_quotient_recurrence(transfer: &ScalarBlockTransfer, local: LocalId) -> bool {
     transfer
         .output(local)
-        .and_then(|value| binary(transfer, value, MirBinaryOp::Div))
+        .and_then(|value| transfer.binary(value, MirBinaryOp::Div))
         .is_some_and(|(value, divisor)| {
-            input(transfer, value) == Some(local) && constant(transfer, divisor) == Some(2)
+            transfer.input(value) == Some(local) && transfer.constant(divisor) == Some(2)
         })
 }
 
 fn is_shift_recurrence(transfer: &ScalarBlockTransfer, local: LocalId) -> bool {
     transfer
         .output(local)
-        .and_then(|value| binary(transfer, value, MirBinaryOp::Shl))
+        .and_then(|value| transfer.binary(value, MirBinaryOp::Shl))
         .is_some_and(|(value, amount)| {
-            input(transfer, value) == Some(local) && constant(transfer, amount) == Some(1)
+            transfer.input(value) == Some(local) && transfer.constant(amount) == Some(1)
         })
-}
-
-fn binary(
-    transfer: &ScalarBlockTransfer,
-    value: ScalarValueId,
-    expected: MirBinaryOp,
-) -> Option<(ScalarValueId, ScalarValueId)> {
-    match transfer.value(value) {
-        ScalarValue::Binary { op, lhs, rhs } if op == expected => Some((lhs, rhs)),
-        _ => None,
-    }
-}
-
-fn unary(
-    transfer: &ScalarBlockTransfer,
-    value: ScalarValueId,
-    expected: crate::mir::MirUnaryOp,
-) -> Option<ScalarValueId> {
-    match transfer.value(value) {
-        ScalarValue::Unary { op, arg } if op == expected => Some(arg),
-        _ => None,
-    }
-}
-
-fn input(transfer: &ScalarBlockTransfer, value: ScalarValueId) -> Option<LocalId> {
-    match transfer.value(value) {
-        ScalarValue::Input(local) => Some(local),
-        _ => None,
-    }
-}
-
-fn constant(transfer: &ScalarBlockTransfer, value: ScalarValueId) -> Option<i32> {
-    match transfer.value(value) {
-        ScalarValue::Const(constant) => Some(constant),
-        _ => None,
-    }
 }
 
 fn prove_candidate(
@@ -493,52 +450,13 @@ fn apply_candidate(function: &mut MirFunction, candidate: &Candidate) -> Result<
     Ok(())
 }
 
-fn has_body_side_entry(
-    function: &MirFunction,
-    analyses: &AnalysisSnapshot,
-    natural_loop: &NaturalLoop,
-) -> bool {
-    let Some(body_id) = natural_loop.unique_latch() else {
-        return false;
-    };
-    let Some(body) = function.blocks.get(body_id) else {
-        return false;
-    };
-    natural_loop.header != body_id
-        && is_digit_body_prefilter(body)
-        && matches!(body.terminator, Terminator::Goto(target) if target == natural_loop.header)
-        && analyses.cfg().predecessors(body_id) != [natural_loop.header]
-}
-
 fn has_structural_candidate(function: &MirFunction) -> bool {
-    function
-        .blocks
-        .iter()
-        .any(|(_, block)| is_digit_body_prefilter(block))
-}
-
-fn is_digit_body_prefilter(block: &BasicBlock) -> bool {
-    matches!(block.terminator, Terminator::Goto(_))
-        && [MirBinaryOp::Rem, MirBinaryOp::Div]
-            .into_iter()
-            .all(|expected| {
-                block
-                    .statements
-                    .iter()
-                    .filter(|statement| {
-                        matches!(
-                            statement,
-                            Statement::Assign {
-                                rvalue: Rvalue::Binary {
-                                    op,
-                                    ty: crate::hir::ScalarType::I32,
-                                    ..
-                                },
-                                ..
-                            } if *op == expected
-                        )
-                    })
-                    .count()
-                    >= 2
+    function.blocks.iter().any(|(_, block)| {
+        matches!(block.terminator, Terminator::Goto(_))
+            && ScalarBlockTransfer::analyze(function, block).is_some_and(|transfer| {
+                transfer
+                    .defined_locals()
+                    .any(|local| match_accumulator(&transfer, local).is_some())
             })
+    })
 }

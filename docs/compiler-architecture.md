@@ -1296,7 +1296,10 @@ RISC-V backend: target-specific peephole and ABI lowering
   二进制 digit AND/OR 归约。共享 `ScalarBlockTransfer` 按程序顺序把 straight-line
   block 符号执行为“block-entry local → block-exit value”的纯 i32 expression DAG；
   copy chain 直接合并为同一 value，因而 matcher 消费 recurrence 方程而不是语句
-  数量、临时变量名或固定 statement index。该 transfer 拒绝 load/store、Move、
+  数量、临时变量名或固定 statement index。`input/constant/unary/binary` 解构由
+  transfer 统一提供，power-ladder 与 digit recurrence 不再各自复制 DAG visitor；
+  cheap prefilter 也复用 accumulator 方程，不再统计 `Div/Rem` 语句数。该 transfer
+  拒绝 load/store、Move、
   cast、可能 trap 的 div/rem 与动态/越界 shift，但允许不影响方程的 dead total
   scalar expression。只做表达式识别的 consumer 可显式把精确 memory operand
   建模为符号 input；该模式本身不提供移动或复制内存读取的许可，alias、dominance
@@ -1304,7 +1307,8 @@ RISC-V backend: target-specific peephole and ABI lowering
   原循环必须从 `counter=N>0`、`result=0`、`power=1` 开始，并满足
   `x' = x / 2`、`power' = power << 1` 与
   `result' = result + (power & -combine(x % 2 == 1, y % 2 == 1))`；
-  CFG 还必须是唯一 goto preheader、单 header/body/backedge 且 body 无侧入口。
+  CFG 还必须满足共享 `LoopSimplifyForm` 的唯一 goto preheader、单
+  header/body/backedge 合同；body 侧入口由该结构分析统一拒绝。
   SysY signed remainder
   使负数每一位只可能为 0 或 -1，因此闭式不是直接对原输入做位运算，而是先计算
   `nonnegative_mask(x) & x`，再做 AND/OR；`N<32` 时再与

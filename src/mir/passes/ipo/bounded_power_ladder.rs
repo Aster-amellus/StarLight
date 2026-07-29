@@ -270,7 +270,7 @@ fn parse_test_block(
     }
     let condition = transfer.output(operand_local(discr)?)?;
     let equality = strip_ne_zero(&transfer, condition).unwrap_or(condition);
-    let (lhs, rhs) = binary(&transfer, equality, MirBinaryOp::Eq)?;
+    let (lhs, rhs) = transfer.binary(equality, MirBinaryOp::Eq)?;
     let (n, case_value) = input_and_constant(&transfer, lhs, rhs)?;
     Some(TestBlock {
         n,
@@ -306,8 +306,8 @@ fn parse_return_arm(
             rhs,
         } => (
             LadderOperation::SignedDivide,
-            input(&transfer, lhs)?,
-            constant(&transfer, rhs)?,
+            transfer.input(lhs)?,
+            transfer.constant(rhs)?,
         ),
         _ => return None,
     };
@@ -327,13 +327,13 @@ fn is_default_return(function: &MirFunction, block: &BasicBlock, x: LocalId) -> 
             && (returned == x
                 || transfer
                     .output(returned)
-                    .is_some_and(|value| input(&transfer, value) == Some(x)))
+                    .is_some_and(|value| transfer.input(value) == Some(x)))
     })
 }
 
 fn strip_ne_zero(transfer: &ScalarBlockTransfer, value: ScalarValueId) -> Option<ScalarValueId> {
-    let (lhs, rhs) = binary(transfer, value, MirBinaryOp::Ne)?;
-    match (constant(transfer, lhs), constant(transfer, rhs)) {
+    let (lhs, rhs) = transfer.binary(value, MirBinaryOp::Ne)?;
+    match (transfer.constant(lhs), transfer.constant(rhs)) {
         (Some(0), None) => Some(rhs),
         (None, Some(0)) => Some(lhs),
         _ => None,
@@ -343,7 +343,7 @@ fn strip_ne_zero(transfer: &ScalarBlockTransfer, value: ScalarValueId) -> Option
 fn preserves_input(transfer: &ScalarBlockTransfer, local: LocalId) -> bool {
     transfer
         .output(local)
-        .is_none_or(|value| input(transfer, value) == Some(local))
+        .is_none_or(|value| transfer.input(value) == Some(local))
 }
 
 fn input_and_constant(
@@ -351,37 +351,12 @@ fn input_and_constant(
     lhs: ScalarValueId,
     rhs: ScalarValueId,
 ) -> Option<(LocalId, i32)> {
-    match (input(transfer, lhs), constant(transfer, rhs)) {
+    match (transfer.input(lhs), transfer.constant(rhs)) {
         (Some(local), Some(value)) => Some((local, value)),
-        _ => match (constant(transfer, lhs), input(transfer, rhs)) {
+        _ => match (transfer.constant(lhs), transfer.input(rhs)) {
             (Some(value), Some(local)) => Some((local, value)),
             _ => None,
         },
-    }
-}
-
-fn binary(
-    transfer: &ScalarBlockTransfer,
-    value: ScalarValueId,
-    expected: MirBinaryOp,
-) -> Option<(ScalarValueId, ScalarValueId)> {
-    match transfer.value(value) {
-        ScalarValue::Binary { op, lhs, rhs } if op == expected => Some((lhs, rhs)),
-        _ => None,
-    }
-}
-
-fn input(transfer: &ScalarBlockTransfer, value: ScalarValueId) -> Option<LocalId> {
-    match transfer.value(value) {
-        ScalarValue::Input(local) => Some(local),
-        _ => None,
-    }
-}
-
-fn constant(transfer: &ScalarBlockTransfer, value: ScalarValueId) -> Option<i32> {
-    match transfer.value(value) {
-        ScalarValue::Const(value) => Some(value),
-        _ => None,
     }
 }
 

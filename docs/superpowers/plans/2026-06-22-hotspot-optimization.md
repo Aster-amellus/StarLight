@@ -863,6 +863,32 @@ Validation:
   byte-identical to `9490592`;
 - production Rust falls from `54023` to `53973` `cloc` code lines.
 
+## 2026-07-30 Shared Scalar DAG Queries
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct attribution
+baseline for this stage is `c815450 refactor(mir): generalize power ladder
+operands`.
+
+Bounded-power and bitwise-digit reduction each carried private helpers for
+decoding input, constant, unary, and binary `ScalarValue` nodes. The bitwise
+pass also prefiltered functions by counting two `Div` and two `Rem` statements
+in one block, even though its real matcher already consumed value equations.
+
+`ScalarBlockTransfer` now owns the four typed DAG queries. Both reductions use
+them directly. Bitwise candidate prefiltering searches the accumulator equation
+through the same transfer, and side-entry rejection relies on
+`LoopSimplifyForm` instead of a second source-idiom scan.
+
+Validation:
+
+- all 10 bounded-power and 10 bitwise-digit focused tests pass;
+- the complete Rust test suite passes;
+- Docker functional and h_functional suites pass `100/100` and `40/40`;
+- all 60 performance inputs pass MIR/SSA/LIR verification;
+- pass statistics and every generated assembly are byte-identical to
+  `c815450`;
+- production Rust falls from `53973` to `53903` `cloc` code lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:
