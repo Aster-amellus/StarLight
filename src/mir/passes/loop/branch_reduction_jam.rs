@@ -6,6 +6,7 @@ use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::affine::{AffineExpr, AffineMemoryAccess};
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::core::expr::{
+    assign_copy, assign_i32_add_const, assign_i32_binary, assign_i32_const, assign_local,
     assigned_copy, assigned_i32_add_const as assigned_add_const, assigned_i32_binary, const_i32,
     copied_local, copy_local, local_is_plain_i32, operand_const_i32 as i32_constant,
     operands_are_copied_locals as operands_are_locals,
@@ -872,10 +873,10 @@ fn apply_quad_candidate(
     // executes until the current read-only predicate has branched.
     let quad_predicate =
         |lane: Operand| predicate_statements(candidate, copy_local(shared_predicate_value), lane);
-    let mut lane_zero_predicate_statements = vec![Statement::Assign {
-        place: Place::Local(shared_predicate_value),
-        rvalue: Rvalue::Use(candidate.accesses.predicate_common.clone()),
-    }];
+    let mut lane_zero_predicate_statements = vec![assign_local(
+        shared_predicate_value,
+        Rvalue::Use(candidate.accesses.predicate_common.clone()),
+    )];
     lane_zero_predicate_statements
         .extend(quad_predicate(candidate.accesses.predicate_lane.clone()));
     let lane_one_predicate_statements = quad_predicate(lane_one_predicate_operand);
@@ -899,30 +900,25 @@ fn apply_quad_candidate(
     let lane_one_reduction = quad_reduction(lane_one.accumulator, lane_one_reduction_operand);
     let lane_two_reduction = quad_reduction(lane_two.accumulator, lane_two_reduction_operand);
     let lane_three_reduction = quad_reduction(lane_three.accumulator, lane_three_reduction_operand);
-    let shared_reduction_load = Statement::Assign {
-        place: Place::Local(shared_reduction_value),
-        rvalue: Rvalue::Use(candidate.accesses.reduction_common.clone()),
-    };
+    let shared_reduction_load = assign_local(
+        shared_reduction_value,
+        Rvalue::Use(candidate.accesses.reduction_common.clone()),
+    );
 
     // `j < bound - 3` proves all four lanes and the `j + 4` update are in
     // signed-i32 range. The false edge enters the untouched scalar loop, which
     // handles at most three remaining lanes and preserves the original exit.
-    function.blocks.push(BasicBlock {
-        statements: vec![Statement::Assign {
-            place: Place::Local(candidate.outer_condition),
-            rvalue: Rvalue::Binary {
-                op: MirBinaryOp::Lt,
-                lhs: copy_local(candidate.outer_induction),
-                rhs: const_i32(quad_limit),
-                ty: ScalarType::I32,
-            },
-        }],
-        terminator: Terminator::SwitchBool {
-            discr: copy_local(candidate.outer_condition),
-            false_target: candidate.outer_header,
-            true_target: quad_preheader,
-        },
-    });
+    function.blocks.push(BasicBlock::switch_bool(
+        vec![assign_i32_binary(
+            candidate.outer_condition,
+            MirBinaryOp::Lt,
+            copy_local(candidate.outer_induction),
+            const_i32(quad_limit),
+        )],
+        copy_local(candidate.outer_condition),
+        candidate.outer_header,
+        quad_preheader,
+    ));
 
     let mut initializers = Vec::with_capacity(candidate.inner_initializers.len() + 6);
     for (destination, amount) in [
@@ -930,15 +926,11 @@ fn apply_quad_candidate(
         (lane_two.index, 2),
         (lane_three.index, 3),
     ] {
-        initializers.push(Statement::Assign {
-            place: Place::Local(destination),
-            rvalue: Rvalue::Binary {
-                op: MirBinaryOp::Add,
-                lhs: copy_local(candidate.outer_induction),
-                rhs: const_i32(amount),
-                ty: ScalarType::I32,
-            },
-        });
+        initializers.push(assign_i32_add_const(
+            destination,
+            candidate.outer_induction,
+            amount,
+        ));
     }
     initializers.extend(candidate.inner_initializers.clone());
     for accumulator in [
@@ -946,15 +938,11 @@ fn apply_quad_candidate(
         lane_two.accumulator,
         lane_three.accumulator,
     ] {
-        initializers.push(Statement::Assign {
-            place: Place::Local(accumulator),
-            rvalue: Rvalue::Use(const_i32(0)),
-        });
+        initializers.push(assign_i32_const(accumulator, 0));
     }
-    function.blocks.push(BasicBlock {
-        statements: initializers,
-        terminator: Terminator::Goto(lane_zero_predicate),
-    });
+    function
+        .blocks
+        .push(BasicBlock::goto(initializers, lane_zero_predicate));
 
     // PERF: The common bound is a direct constant >= 16 and k starts at zero,
     // so the inner loop has at least one iteration. Rotating its guard into the
@@ -964,14 +952,12 @@ fn apply_quad_candidate(
     // branches instead of keeping four booleans live together. The first true
     // edge performs the only reduction-common load; 0000 performs no load and
     // every other predicate mask performs exactly one.
-    function.blocks.push(BasicBlock {
-        statements: lane_zero_predicate_statements,
-        terminator: Terminator::SwitchBool {
-            discr: copy_local(candidate.predicate.condition),
-            false_target: lane_one_predicate_unloaded,
-            true_target: lane_zero_reduce_load,
-        },
-    });
+    function.blocks.push(BasicBlock::switch_bool(
+        lane_zero_predicate_statements,
+        copy_local(candidate.predicate.condition),
+        lane_one_predicate_unloaded,
+        lane_zero_reduce_load,
+    ));
     for (statements, unloaded_false, loaded_false, load, reduce) in [
         (
             lane_one_predicate_statements,
@@ -995,30 +981,26 @@ fn apply_quad_candidate(
             lane_three_reduce,
         ),
     ] {
-        function.blocks.push(BasicBlock {
-            statements: statements.clone(),
-            terminator: Terminator::SwitchBool {
-                discr: copy_local(candidate.predicate.condition),
-                false_target: unloaded_false,
-                true_target: load,
-            },
-        });
-        function.blocks.push(BasicBlock {
+        function.blocks.push(BasicBlock::switch_bool(
+            statements.clone(),
+            copy_local(candidate.predicate.condition),
+            unloaded_false,
+            load,
+        ));
+        function.blocks.push(BasicBlock::switch_bool(
             statements,
-            terminator: Terminator::SwitchBool {
-                discr: copy_local(candidate.predicate.condition),
-                false_target: loaded_false,
-                true_target: reduce,
-            },
-        });
+            copy_local(candidate.predicate.condition),
+            loaded_false,
+            reduce,
+        ));
     }
 
     let mut lane_zero_load_and_reduce = vec![shared_reduction_load.clone()];
     lane_zero_load_and_reduce.extend(lane_zero_reduction);
-    function.blocks.push(BasicBlock {
-        statements: lane_zero_load_and_reduce,
-        terminator: Terminator::Goto(lane_one_predicate_loaded),
-    });
+    function.blocks.push(BasicBlock::goto(
+        lane_zero_load_and_reduce,
+        lane_one_predicate_loaded,
+    ));
     for (reduction_block, reduction, next) in [
         (
             lane_one_reduce,
@@ -1032,26 +1014,21 @@ fn apply_quad_candidate(
         ),
         (lane_three_reduce, lane_three_reduction, quad_inner_latch),
     ] {
-        function.blocks.push(BasicBlock {
-            statements: vec![shared_reduction_load.clone()],
-            terminator: Terminator::Goto(reduction_block),
-        });
-        function.blocks.push(BasicBlock {
-            statements: reduction,
-            terminator: Terminator::Goto(next),
-        });
+        function.blocks.push(BasicBlock::goto(
+            vec![shared_reduction_load.clone()],
+            reduction_block,
+        ));
+        function.blocks.push(BasicBlock::goto(reduction, next));
     }
 
     let mut inner_latch = candidate.inner_update.clone();
     inner_latch.extend(candidate.inner_condition_statements.clone());
-    function.blocks.push(BasicBlock {
-        statements: inner_latch,
-        terminator: Terminator::SwitchBool {
-            discr: copy_local(candidate.inner_condition),
-            false_target: quad_outer_latch,
-            true_target: lane_zero_predicate,
-        },
-    });
+    function.blocks.push(BasicBlock::switch_bool(
+        inner_latch,
+        copy_local(candidate.inner_condition),
+        quad_outer_latch,
+        lane_zero_predicate,
+    ));
 
     let mut outer_latch = Vec::with_capacity(9);
     for (destination, amount) in [
@@ -1059,39 +1036,23 @@ fn apply_quad_candidate(
         (lane_two_output_index, 2),
         (lane_three_output_index, 3),
     ] {
-        outer_latch.push(Statement::Assign {
-            place: Place::Local(destination),
-            rvalue: Rvalue::Binary {
-                op: MirBinaryOp::Add,
-                lhs: copy_local(candidate.outer_induction),
-                rhs: const_i32(amount),
-                ty: ScalarType::I32,
-            },
-        });
+        outer_latch.push(assign_i32_add_const(
+            destination,
+            candidate.outer_induction,
+            amount,
+        ));
     }
     outer_latch.extend([
         candidate.output.clone(),
         lane_one_output,
         lane_two_output,
         lane_three_output,
-        Statement::Assign {
-            place: Place::Local(candidate.outer_update_temp),
-            rvalue: Rvalue::Binary {
-                op: MirBinaryOp::Add,
-                lhs: copy_local(candidate.outer_induction),
-                rhs: const_i32(4),
-                ty: ScalarType::I32,
-            },
-        },
-        Statement::Assign {
-            place: Place::Local(candidate.outer_induction),
-            rvalue: Rvalue::Use(copy_local(candidate.outer_update_temp)),
-        },
+        assign_i32_add_const(candidate.outer_update_temp, candidate.outer_induction, 4),
+        assign_copy(candidate.outer_induction, candidate.outer_update_temp),
     ]);
-    function.blocks.push(BasicBlock {
-        statements: outer_latch,
-        terminator: Terminator::Goto(quad_guard),
-    });
+    function
+        .blocks
+        .push(BasicBlock::goto(outer_latch, quad_guard));
 
     let outer_preheader = function
         .blocks
@@ -1146,28 +1107,14 @@ fn reduction_statements(
         (lane, common)
     };
     vec![
-        Statement::Assign {
-            place: Place::Local(product),
-            rvalue: Rvalue::Binary {
-                op: MirBinaryOp::Mul,
-                lhs,
-                rhs,
-                ty: ScalarType::I32,
-            },
-        },
-        Statement::Assign {
-            place: Place::Local(accumulate_temp),
-            rvalue: Rvalue::Binary {
-                op: MirBinaryOp::Add,
-                lhs: copy_local(accumulator),
-                rhs: copy_local(product),
-                ty: ScalarType::I32,
-            },
-        },
-        Statement::Assign {
-            place: Place::Local(accumulator),
-            rvalue: Rvalue::Use(copy_local(accumulate_temp)),
-        },
+        assign_i32_binary(product, MirBinaryOp::Mul, lhs, rhs),
+        assign_i32_binary(
+            accumulate_temp,
+            MirBinaryOp::Add,
+            copy_local(accumulator),
+            copy_local(product),
+        ),
+        assign_copy(accumulator, accumulate_temp),
     ]
 }
 
