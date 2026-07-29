@@ -141,6 +141,12 @@ impl Candidate {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CandidateRejections {
+    reduction: Reject,
+    pointwise: Reject,
+}
+
 #[derive(Clone)]
 struct ReductionCandidate {
     outer_preheader: BasicBlockId,
@@ -221,10 +227,12 @@ fn optimize_function(
                 // loop, dominance, or SCEV facts.
                 return Ok(ChangeSet::cfg().union(ChangeSet::locals()));
             }
-            Err(reject) => {
-                counters.inc(reject.counter());
-                if reject.is_shape() {
-                    counters.inc("rejected_shape");
+            Err(rejections) => {
+                for reject in [rejections.reduction, rejections.pointwise] {
+                    counters.inc(reject.counter());
+                    if reject.is_shape() {
+                        counters.inc("rejected_shape");
+                    }
                 }
             }
         }
@@ -240,14 +248,19 @@ fn match_candidate(
     inner_id: usize,
     outer_loop: &NaturalLoop,
     inner_loop: &NaturalLoop,
-) -> Result<Candidate, Reject> {
-    if looks_like_pointwise_kernel(function, analyses, outer_loop, inner_loop) {
-        return match_pointwise_candidate(
+) -> Result<Candidate, CandidateRejections> {
+    match match_reduction_candidate(function, analyses, outer_loop, inner_loop) {
+        Ok(candidate) => Ok(Candidate::Reduction(candidate)),
+        Err(reduction) => match match_pointwise_candidate(
             function, analyses, outer_id, inner_id, outer_loop, inner_loop,
-        )
-        .map(Candidate::Pointwise);
+        ) {
+            Ok(candidate) => Ok(Candidate::Pointwise(candidate)),
+            Err(pointwise) => Err(CandidateRejections {
+                reduction,
+                pointwise,
+            }),
+        },
     }
-    match_reduction_candidate(function, analyses, outer_loop, inner_loop).map(Candidate::Reduction)
 }
 
 fn match_reduction_candidate(
@@ -371,54 +384,6 @@ fn match_reduction_candidate(
         inner_update: body.inner_update,
         output: latch.output,
         outer_update_temp: latch.update_temp,
-    })
-}
-
-fn looks_like_pointwise_kernel(
-    function: &MirFunction,
-    analyses: &AnalysisSnapshot,
-    outer_loop: &NaturalLoop,
-    inner_loop: &NaturalLoop,
-) -> bool {
-    let Some(inner_latch) = inner_loop.unique_latch() else {
-        return false;
-    };
-    let cfg = analyses.cfg();
-    let Some(inner_preheader) = unique_goto_preheader(function, cfg, inner_loop) else {
-        return false;
-    };
-    let Some(inner_guard) = analyses.exact_forward_lt_loop(function, inner_loop) else {
-        return false;
-    };
-    let initializer_matches = function.blocks.get(inner_preheader).is_some_and(|block| {
-        matches!(block.statements.as_slice(), [statement]
-                if assigned_i32_const(statement) == Some((inner_guard.induction, 0)))
-    });
-    if !initializer_matches || !outer_loop.blocks.contains(&inner_preheader) {
-        return false;
-    }
-    function.blocks.get(inner_latch).is_some_and(|block| {
-        block.statements.iter().any(|statement| {
-            matches!(
-                statement,
-                Statement::Assign {
-                    rvalue: Rvalue::Binary {
-                        op: MirBinaryOp::Mul,
-                        ty: ScalarType::F32,
-                        ..
-                    },
-                    ..
-                }
-            )
-        }) && block.statements.iter().any(|statement| {
-            matches!(
-                statement,
-                Statement::Store {
-                    ty: ScalarType::F32,
-                    ..
-                }
-            )
-        })
     })
 }
 

@@ -1107,6 +1107,10 @@ RISC-V backend: target-specific peephole and ABI lowering
   value contract。unroll-and-jam、branch-reduction-jam 和 stencil versioning
   共享该迭代域，不再各自重建 preheader/latch/domain，lane-private live-out
   也通过 loop-closed output 查询而不是私有 liveness matcher；
+- `LoopUnrollAndJam` 的 reduction 与 triangular pointwise 候选分别运行完整的
+  控制域、affine access、依赖和寄存器压力证明；不再通过 inner latch 中是否出现
+  `f32 mul + store` 猜测要进入哪个 matcher。两个证明都失败时分别记录拒绝原因，
+  避免语句外观决定优化语义；
 - `LoopGlobalValueHoist`：在 `loop-simplify` 之后、`licm` 之前运行，把
   natural loop 中反复读取的只读 scalar global 复制到 preheader temp。它只接受
   唯一 goto preheader、loop 内无 call/unknown store、且 `AliasFacts` 证明

@@ -231,3 +231,10 @@ and both square pairs in stencil versioning consume that fact; their private
 preheader/latch/domain checks and branch-jam's separate exit-liveness scan were
 removed. All 99 targeted MIR analysis/transform tests passed and all 60
 performance assemblies matched the direct baseline.
+
+The unroll-and-jam dispatch tranche removed the `f32 multiply plus store`
+appearance probe that previously selected the pointwise candidate family.
+Reduction and pointwise candidates now run their complete structural, affine,
+dependence, and pressure proofs. The production suite still records six
+rewrites, including three pointwise rewrites, and all 60 assemblies match the
+direct baseline.
