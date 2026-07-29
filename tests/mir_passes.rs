@@ -1017,105 +1017,6 @@ fn loop_simplify_creates_dedicated_exit_and_is_idempotent() {
 }
 
 #[test]
-fn loop_tail_exit_projects_empty_monotone_tail_into_tight_bound() {
-    let mut program = tail_exit_candidate_program(false);
-    let preheader_marker = push_temp_i32_local(&mut program.functions[0].locals, "preheader");
-    test_block_mut(&mut program.functions[0], 1)
-        .statements
-        .push(assign_i32(preheader_marker, 7));
-    let mut pass = LoopTailExit;
-    if let Err(err) = pass.run(&mut program) {
-        panic!("{err}");
-    }
-
-    let function = &program.functions[0];
-    assert_eq!(function.blocks.len(), 10);
-
-    let preheader = test_block(function, 1);
-    let (tight_path, original_path) = match preheader.terminator {
-        Terminator::SwitchBool {
-            true_target,
-            false_target,
-            ..
-        } => (true_target, false_target),
-        _ => panic!("expected a one-time tight-bound selection"),
-    };
-    let selected_bound = match &test_block(function, tight_path.raw()).statements[..] {
-        [
-            Statement::Assign {
-                place: Place::Local(bound),
-                rvalue:
-                    Rvalue::Binary {
-                        op: MirBinaryOp::Add,
-                        rhs: Operand::Const(ConstValue::I32(1)),
-                        ty: ScalarType::I32,
-                        ..
-                    },
-            },
-        ] => *bound,
-        _ => panic!("expected the guarded affine upper bound"),
-    };
-    assert!(matches!(
-        &test_block(function, original_path.raw()).statements[..],
-        [Statement::Assign {
-            place: Place::Local(bound),
-            rvalue: Rvalue::Use(Operand::Copy(_)),
-        }] if *bound == selected_bound
-    ));
-
-    let join = match (
-        &test_block(function, tight_path.raw()).terminator,
-        &test_block(function, original_path.raw()).terminator,
-    ) {
-        (Terminator::Goto(tight_join), Terminator::Goto(original_join))
-            if tight_join == original_join =>
-        {
-            *tight_join
-        }
-        _ => panic!("expected both bound choices to share one loop preheader"),
-    };
-    let loop_bound = match &test_block(function, join.raw()).statements[..] {
-        [
-            Statement::Assign {
-                place: Place::Local(marker),
-                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(7))),
-            },
-            Statement::Assign {
-                place: Place::Local(bound),
-                rvalue: Rvalue::Use(Operand::Copy(selected)),
-            },
-        ] if *marker == preheader_marker
-            && matches!(selected.as_ref(), Place::Local(local) if *local == selected_bound) =>
-        {
-            *bound
-        }
-        _ => panic!("expected a material loop preheader bound definition"),
-    };
-
-    let header = test_block(function, 2);
-    assert!(matches!(
-        &header.statements[..],
-        [Statement::Assign {
-            rvalue:
-                Rvalue::Binary {
-                    op: MirBinaryOp::Lt,
-                    rhs: Operand::Copy(bound),
-                    ty: ScalarType::I32,
-                    ..
-                },
-            ..
-        }] if matches!(bound.as_ref(), Place::Local(local) if *local == loop_bound)
-    ));
-
-    let guard = test_block(function, 3);
-    assert!(guard.statements.is_empty());
-    assert_eq!(
-        guard.terminator,
-        Terminator::Goto(BasicBlockId::from_raw(4))
-    );
-}
-
-#[test]
 fn loop_tail_exit_ignores_unobservable_scalar_work_around_comparisons() {
     let mut program = tail_exit_candidate_program(false);
     let header_dead = push_temp_i32_local(&mut program.functions[0].locals, "header_dead");
@@ -1133,7 +1034,7 @@ fn loop_tail_exit_ignores_unobservable_scalar_work_around_comparisons() {
         panic!("{err}");
     }
 
-    assert_eq!(ctx.stats.counter("loop-tail-exit", "tightened_bounds"), 1);
+    assert_eq!(ctx.stats.counter("loop-tail-exit", "rewrites"), 1);
     assert!(matches!(
         test_block(&program.functions[0], 2).statements.first(),
         Some(Statement::Assign {
@@ -1141,10 +1042,14 @@ fn loop_tail_exit_ignores_unobservable_scalar_work_around_comparisons() {
             rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(11))),
         }) if *local == header_dead
     ));
-    assert_eq!(
-        test_block(&program.functions[0], 3).statements,
-        vec![assign_i32(guard_dead, 13)]
-    );
+    let guard_statements = &test_block(&program.functions[0], 3).statements;
+    assert_eq!(guard_statements.len(), 2);
+    assert_eq!(guard_statements.last(), Some(&assign_i32(guard_dead, 13)));
+    assert!(matches!(
+        test_block(&program.functions[0], 3).terminator,
+        Terminator::SwitchBool { true_target, .. }
+            if true_target == BasicBlockId::from_raw(6)
+    ));
 }
 
 #[test]
@@ -1278,15 +1183,13 @@ fn loop_tail_exit_does_not_remove_address_taken_guard_value() {
         panic!("{err}");
     }
 
-    // Redirect keeps the last true guard value, while tight-bound projection
-    // would remove its defining comparison and is therefore forbidden.
+    // Redirect keeps the last true guard value and its defining comparison.
     assert_eq!(program.functions[0].blocks.len(), 7);
-    assert_eq!(ctx.stats.counter("loop-tail-exit", "tightened_bounds"), 0);
     assert_eq!(ctx.stats.counter("loop-tail-exit", "rewrites"), 1);
 }
 
 #[test]
-fn loop_tail_exit_does_not_project_directly_live_guard_value() {
+fn loop_tail_exit_preserves_directly_live_guard_value() {
     let mut program = tail_exit_candidate_program(false);
     let guard_value = LocalId::from_raw(5);
     test_block_mut(&mut program.functions[0], 6).terminator =
@@ -1299,10 +1202,7 @@ fn loop_tail_exit_does_not_project_directly_live_guard_value() {
     }
 
     // Redirect preserves the original tail's final `true` comparison value.
-    // Projection would instead leave the last useful iteration's `false`
-    // value live at the exit, so only the control-flow redirect is legal.
     assert_eq!(program.functions[0].blocks.len(), 7);
-    assert_eq!(ctx.stats.counter("loop-tail-exit", "tightened_bounds"), 0);
     assert_eq!(ctx.stats.counter("loop-tail-exit", "rewrites"), 1);
 }
 
@@ -1442,10 +1342,8 @@ fn loop_tail_exit_does_not_cache_bound_across_uncovered_reentry() {
         panic!("{err}");
     }
 
-    // Redirecting the proven-empty tail remains legal, but caching the bound
-    // before the uncovered invariant update would be stale on re-entry.
+    // Redirecting the proven-empty tail remains legal across this re-entry.
     assert_eq!(program.functions[0].blocks.len(), 9);
-    assert_eq!(ctx.stats.counter("loop-tail-exit", "tightened_bounds"), 0);
     assert_eq!(ctx.stats.counter("loop-tail-exit", "rewrites"), 1);
 }
 

@@ -343,3 +343,16 @@ loop-backedge, function-entry-loop, unknown-call, unreachable-predecessor, and
 cross-key tests retain the version-separation contract. All 60 pass-counter
 files and final performance assemblies are identical to `ed51e0a`. This removes
 96 production lines and leaves 60,236 physical Rust lines under `src/`.
+
+The tail-exit tranche removed the unused affine-bound projection submechanism.
+Across the 60 performance cases its `tightened_bounds` counter was zero, while
+the retained control-flow redirect fired three times in `transpose-0/1/2`.
+Disabling the entire pass adds three static instructions in each of those
+assemblies and removes a hot-path branch/stride calculation optimization, so
+the pass itself remains performance-admitted. The retained rewrite uses only
+the dominating counted-loop comparison, a monotone non-wrapping induction
+step, exact guard shape, alias precision, and the shared loop-exit value
+contract; it no longer discovers an inner loop or synthesizes a one-time
+projected bound. Twelve focused legality tests cover live and address-exposed
+state, re-entry, wrapping, effectful bridges, and bound mutation. This removes
+310 production lines and leaves 59,926 physical Rust lines under `src/`.

@@ -1,14 +1,12 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::error::CompileError;
-use crate::hir::{ConstValue, ScalarType};
+use crate::hir::ScalarType;
 use crate::mir::analysis::alias::AliasFacts;
-use crate::mir::analysis::{Cfg, LoopInfo, NaturalLoop};
-use crate::mir::core::expr::{
-    copied_local as operand_local, copy_local, operand_const_i32 as operand_i32,
-};
-use crate::mir::core::loop_facts::{LoopExitFacts, LoopRegion, local_defined_in_blocks};
-use crate::mir::core::visit::{LocalAccessCounts, reaching_local_rvalue, statement_defines_local};
+use crate::mir::analysis::{Cfg, NaturalLoop};
+use crate::mir::core::expr::{copied_local as operand_local, operand_const_i32 as operand_i32};
+use crate::mir::core::loop_facts::LoopExitFacts;
+use crate::mir::core::visit::{LocalAccessCounts, reaching_local_rvalue};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
@@ -16,8 +14,8 @@ use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, MirType, Operand,
-    Place, Rvalue, Statement, Terminator,
+    BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, Operand, Place,
+    Rvalue, Statement, Terminator,
 };
 
 pub struct LoopTailExit;
@@ -55,7 +53,6 @@ fn optimize_function(
     let tail_analyses = TailExitAnalyses {
         cfg: analyses.cfg(),
         alias: analyses.alias(),
-        loops: analyses.loops(),
         local_counts: &local_counts,
     };
     for natural_loop in &analyses.loops().loops {
@@ -68,49 +65,20 @@ fn optimize_function(
             &loop_blocks,
             &mut exit_facts,
         ) {
-            let tightened_bound = rewrite.tightens_bound();
             apply_rewrite(function, rewrite)?;
             counters.inc("rewrites");
-            if tightened_bound {
-                counters.inc("tightened_bounds");
-            }
-            let mut change = ChangeSet::cfg();
-            if tightened_bound {
-                change = change.union(ChangeSet::locals());
-            }
-            return Ok(change);
+            return Ok(ChangeSet::cfg());
         }
     }
 
     Ok(ChangeSet::none())
 }
 
-#[derive(Debug, Clone)]
-enum TailExitRewrite {
-    Redirect {
-        guard: BasicBlockId,
-        skip_was_true: bool,
-        exit: BasicBlockId,
-    },
-    TightenBound(TightBoundRewrite),
-}
-
-impl TailExitRewrite {
-    const fn tightens_bound(&self) -> bool {
-        matches!(self, Self::TightenBound(_))
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
-struct TightBoundRewrite {
-    preheader: BasicBlockId,
-    header: BasicBlockId,
+struct TailExitRewrite {
     guard: BasicBlockId,
-    body: BasicBlockId,
-    invariant: LocalId,
-    original_bound: LocalId,
-    header_condition: LocalComparison,
-    guard_condition: LocalComparison,
+    skip_was_true: bool,
+    exit: BasicBlockId,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -123,27 +91,12 @@ struct LoopExit {
 #[derive(Debug, Clone)]
 struct SkipPath {
     assigned: HashSet<LocalId>,
-    blocks: HashSet<BasicBlockId>,
-    final_preheader: BasicBlockId,
     induction_step: i32,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct StrictTailShape {
-    header_condition: LocalComparison,
-    guard_condition: LocalComparison,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct LocalComparison {
-    condition: LocalId,
-    statement_index: usize,
 }
 
 struct TailExitAnalyses<'a> {
     cfg: &'a Cfg,
     alias: &'a AliasFacts,
-    loops: &'a LoopInfo,
     local_counts: &'a LocalAccessCounts,
 }
 
@@ -206,7 +159,7 @@ fn find_tail_exit_rewrite(
         {
             continue;
         }
-        let Some(strict_shape) = strict_tail_shape(
+        let Some(()) = strict_tail_shape(
             function,
             analyses.alias,
             analyses.local_counts,
@@ -216,33 +169,15 @@ fn find_tail_exit_rewrite(
         ) else {
             continue;
         };
-        // Both rewrites rely on the header's `iv < bound` check dominating
+        // The redirect relies on the header's `iv < bound` check dominating
         // every guard execution. A second edge into the guard would bypass
-        // that range proof: redirecting the tail could then increment a
-        // wrapping induction value, while deleting the guard could create an
-        // unchecked body cycle.
+        // that range proof and could increment a wrapping induction value.
         let guard_predecessors = analyses.cfg.predecessors(*block_id);
         if guard_predecessors.len() != 1 || guard_predecessors[0] != loop_exit.condition {
             continue;
         }
 
-        if let Some(rewrite) = find_tight_bound_rewrite(
-            function,
-            analyses.cfg,
-            analyses.alias,
-            analyses.loops,
-            loop_blocks,
-            &skip_path,
-            *block_id,
-            guard,
-            loop_exit,
-            strict_shape,
-            exit_facts,
-        ) {
-            return Some(TailExitRewrite::TightenBound(rewrite));
-        }
-
-        return Some(TailExitRewrite::Redirect {
+        return Some(TailExitRewrite {
             guard: *block_id,
             skip_was_true: guard.skip_was_true,
             exit: loop_exit.exit,
@@ -341,7 +276,7 @@ fn strict_tail_shape(
     guard_id: BasicBlockId,
     guard: TailGuard,
     loop_exit: LoopExit,
-) -> Option<StrictTailShape> {
+) -> Option<()> {
     let header = function.blocks.get(loop_exit.condition)?;
     let Terminator::SwitchBool {
         discr: header_discr,
@@ -354,7 +289,7 @@ fn strict_tail_shape(
     if *false_target != loop_exit.exit || *true_target != guard_id {
         return None;
     }
-    let header_condition = strict_local_comparison(
+    strict_local_comparison(
         header,
         header_discr,
         MirBinaryOp::Lt,
@@ -376,7 +311,7 @@ fn strict_tail_shape(
     if *body_target != guard.body_target || *skip_target != guard.skip_target {
         return None;
     }
-    let guard_condition = strict_local_comparison(
+    strict_local_comparison(
         guard_block,
         guard_discr,
         MirBinaryOp::Lt,
@@ -386,135 +321,7 @@ fn strict_tail_shape(
         local_counts,
     )?;
 
-    Some(StrictTailShape {
-        header_condition,
-        guard_condition,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn find_tight_bound_rewrite(
-    function: &MirFunction,
-    cfg: &Cfg,
-    alias: &AliasFacts,
-    loop_info: &LoopInfo,
-    loop_blocks: &HashSet<BasicBlockId>,
-    skip_path: &SkipPath,
-    guard_id: BasicBlockId,
-    guard: TailGuard,
-    loop_exit: LoopExit,
-    strict_shape: StrictTailShape,
-    exit_facts: &mut Option<LoopExitFacts>,
-) -> Option<TightBoundRewrite> {
-    let mut inner_loop = None;
-    for candidate in &loop_info.loops {
-        if candidate.header != loop_exit.condition
-            || !candidate.blocks.contains(&guard_id)
-            || !candidate.blocks.contains(&guard.body_target)
-            || candidate.blocks.contains(&guard.skip_target)
-        {
-            continue;
-        }
-        if inner_loop.replace(candidate).is_some() {
-            return None;
-        }
-    }
-    let inner_loop = inner_loop?;
-    let inner_blocks = inner_loop.blocks.iter().copied().collect::<HashSet<_>>();
-
-    // The tight-bound form removes the guard comparison. Its temporary is
-    // normally consumed only by the switch, but reject unusual MIR that also
-    // observes the value on the body or exit path.
-    let facts = LoopExitFacts::get_or_compute(exit_facts, function, cfg);
-    if alias
-        .precise_place_key(&Place::Local(strict_shape.guard_condition.condition))
-        .is_none()
-        || facts.is_live_at(guard.body_target, strict_shape.guard_condition.condition)
-    {
-        return None;
-    }
-
-    let outside_predecessors = cfg
-        .predecessors(inner_loop.header)
-        .iter()
-        .copied()
-        .filter(|predecessor| !inner_blocks.contains(predecessor))
-        .collect::<Vec<_>>();
-    let entry_predecessors = outside_predecessors
-        .iter()
-        .copied()
-        .filter(|predecessor| !skip_path.blocks.contains(predecessor))
-        .collect::<Vec<_>>();
-    let preheader = match entry_predecessors.as_slice() {
-        [preheader] => *preheader,
-        [] if outside_predecessors.contains(&skip_path.final_preheader)
-            && cfg
-                .predecessors(skip_path.final_preheader)
-                .iter()
-                .any(|predecessor| !loop_blocks.contains(predecessor)) =>
-        {
-            skip_path.final_preheader
-        }
-        [] | [_, _, ..] => return None,
-    };
-    if !matches!(
-        function.blocks.get(preheader)?.terminator,
-        Terminator::Goto(target) if target == inner_loop.header
-    ) {
-        return None;
-    }
-    if [guard.invariant, loop_exit.bound].into_iter().any(|local| {
-        function.blocks.get(preheader).is_none_or(|block| {
-            block
-                .statements
-                .iter()
-                .any(|statement| statement_defines_local(statement, local))
-        })
-    }) {
-        return None;
-    }
-
-    let mut stable_region = inner_blocks;
-    stable_region.extend(skip_path.blocks.iter().copied());
-    let stable_region_facts = LoopRegion::analyze(function, cfg, stable_region.iter().copied())?;
-    // Every path that remains within the current inner-loop invocation must
-    // stay in the proved region. Exiting through the designated exit is safe
-    // only when re-entry cannot bypass the new bound-selecting preheader.
-    if stable_region.iter().copied().any(|block| {
-        cfg.successors(block).iter().copied().any(|successor| {
-            !stable_region.contains(&successor)
-                && successor != loop_exit.exit
-                && successor != preheader
-        })
-    }) || stable_region_facts.reaches_from_avoiding(cfg, loop_exit.exit, Some(preheader))
-    {
-        return None;
-    }
-
-    // The projected domain reads these scalar values once in the preheader.
-    // Direct or indirect mutation inside the loop would otherwise make that
-    // cached upper bound stale.
-    if [guard.induction, guard.invariant, loop_exit.bound]
-        .into_iter()
-        .any(|local| {
-            alias.precise_place_key(&Place::Local(local)).is_none()
-                || (local != guard.induction
-                    && local_defined_in_blocks(function, &stable_region, local))
-        })
-    {
-        return None;
-    }
-
-    Some(TightBoundRewrite {
-        preheader,
-        header: inner_loop.header,
-        guard: guard_id,
-        body: guard.body_target,
-        invariant: guard.invariant,
-        original_bound: loop_exit.bound,
-        header_condition: strict_shape.header_condition,
-        guard_condition: strict_shape.guard_condition,
-    })
+    Some(())
 }
 
 fn strict_local_comparison(
@@ -525,7 +332,7 @@ fn strict_local_comparison(
     expected_rhs: LocalId,
     alias: &AliasFacts,
     local_counts: &LocalAccessCounts,
-) -> Option<LocalComparison> {
+) -> Option<()> {
     let condition = operand_local(discr)?;
     let (statement_index, rvalue) =
         reaching_local_rvalue(block, condition, block.statements.len())?;
@@ -551,10 +358,7 @@ fn strict_local_comparison(
                 index == statement_index
                     || unobservable_pure_local_assignment(statement, alias, local_counts)
             }))
-    .then_some(LocalComparison {
-        condition,
-        statement_index,
-    })
+    .then_some(())
 }
 
 fn unobservable_pure_local_assignment(
@@ -584,7 +388,6 @@ fn analyze_skip_path(
     let mut defs = HashMap::<LocalId, Rvalue>::new();
     let mut induction_updates = 0usize;
     let mut induction_step = None;
-    let mut final_preheader = None;
 
     while cursor != stop {
         if !loop_blocks.contains(&cursor) || !seen.insert(cursor) {
@@ -610,9 +413,6 @@ fn analyze_skip_path(
         let Terminator::Goto(next) = block.terminator else {
             return None;
         };
-        if next == stop {
-            final_preheader = Some(cursor);
-        }
         cursor = next;
     }
 
@@ -621,8 +421,6 @@ fn analyze_skip_path(
     }
     Some(SkipPath {
         assigned,
-        blocks: seen,
-        final_preheader: final_preheader?,
         induction_step: induction_step?,
     })
 }
@@ -756,14 +554,7 @@ fn condition_for_discriminant(block: &BasicBlock, discr: &Operand) -> Option<Con
 }
 
 fn apply_rewrite(function: &mut MirFunction, rewrite: TailExitRewrite) -> Result<(), CompileError> {
-    match rewrite {
-        TailExitRewrite::Redirect {
-            guard,
-            skip_was_true,
-            exit,
-        } => apply_redirect(function, guard, skip_was_true, exit),
-        TailExitRewrite::TightenBound(rewrite) => apply_tight_bound(function, rewrite),
-    }
+    apply_redirect(function, rewrite.guard, rewrite.skip_was_true, rewrite.exit)
 }
 
 fn apply_redirect(
@@ -791,105 +582,5 @@ fn apply_redirect(
     } else {
         *false_target = exit;
     }
-    Ok(())
-}
-
-fn apply_tight_bound(
-    function: &mut MirFunction,
-    rewrite: TightBoundRewrite,
-) -> Result<(), CompileError> {
-    let selected_bound = function.push_named_temp("tail_exit_selected_bound", MirType::I32);
-    let loop_bound = function.push_named_temp("tail_exit_bound", MirType::I32);
-    let choose_tight = function.push_named_temp("tail_exit_bound_cmp", MirType::I32);
-
-    let preheader_statements = {
-        let preheader = function
-            .blocks
-            .get_mut(rewrite.preheader)
-            .ok_or_else(|| CompileError::new("internal error: invalid loop tail preheader"))?;
-        std::mem::take(&mut preheader.statements)
-    };
-
-    // PERF: project `j < bound && j <= invariant` into one counted-loop
-    // condition. The one-time preheader split replaces one hot conditional
-    // branch per useful iteration. `invariant + 1` is evaluated only on the
-    // `invariant < bound` edge, which also proves the i32 addition cannot wrap.
-    // Keep the join non-empty and move the original preheader statements into
-    // it: CFG cleanup must preserve one material loop preheader so loop-reduce
-    // can still derive pointer recurrences instead of rebuilding addresses in
-    // every iteration.
-    let mut join_statements = preheader_statements;
-    join_statements.push(Statement::Assign {
-        place: Place::Local(loop_bound),
-        rvalue: Rvalue::Use(copy_local(selected_bound)),
-    });
-    let join = function.blocks.push(BasicBlock {
-        statements: join_statements,
-        terminator: Terminator::Goto(rewrite.header),
-    });
-    let tight_path = function.blocks.push(BasicBlock {
-        statements: vec![Statement::Assign {
-            place: Place::Local(selected_bound),
-            rvalue: Rvalue::Binary {
-                op: MirBinaryOp::Add,
-                lhs: copy_local(rewrite.invariant),
-                rhs: Operand::Const(ConstValue::I32(1)),
-                ty: ScalarType::I32,
-            },
-        }],
-        terminator: Terminator::Goto(join),
-    });
-    let original_path = function.blocks.push(BasicBlock {
-        statements: vec![Statement::Assign {
-            place: Place::Local(selected_bound),
-            rvalue: Rvalue::Use(copy_local(rewrite.original_bound)),
-        }],
-        terminator: Terminator::Goto(join),
-    });
-
-    let preheader = function
-        .blocks
-        .get_mut(rewrite.preheader)
-        .ok_or_else(|| CompileError::new("internal error: invalid loop tail preheader"))?;
-    preheader.statements.push(Statement::Assign {
-        place: Place::Local(choose_tight),
-        rvalue: Rvalue::Binary {
-            op: MirBinaryOp::Lt,
-            lhs: copy_local(rewrite.invariant),
-            rhs: copy_local(rewrite.original_bound),
-            ty: ScalarType::I32,
-        },
-    });
-    preheader.terminator = Terminator::SwitchBool {
-        discr: copy_local(choose_tight),
-        false_target: original_path,
-        true_target: tight_path,
-    };
-
-    let header = function
-        .blocks
-        .get_mut(rewrite.header)
-        .ok_or_else(|| CompileError::new("internal error: invalid loop tail header"))?;
-    let Some(Statement::Assign {
-        rvalue: Rvalue::Binary { rhs, .. },
-        ..
-    }) = header
-        .statements
-        .get_mut(rewrite.header_condition.statement_index)
-    else {
-        return Err(CompileError::new(
-            "internal error: loop tail header shape changed during rewrite",
-        ));
-    };
-    *rhs = copy_local(loop_bound);
-
-    let guard = function
-        .blocks
-        .get_mut(rewrite.guard)
-        .ok_or_else(|| CompileError::new("internal error: invalid loop tail guard"))?;
-    guard
-        .statements
-        .remove(rewrite.guard_condition.statement_index);
-    guard.terminator = Terminator::Goto(rewrite.body);
     Ok(())
 }

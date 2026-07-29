@@ -1115,6 +1115,12 @@ RISC-V backend: target-specific peephole and ABI lowering
   拒绝其他 terminator。入口即 header 时新建函数入口；所有重定向都按精确
   terminator edge slot 完成，避免误改共享的 switch target；pass 仅对实际修改的
   function 报告 CFG invalidation；
+- `LoopTailExit`：只做结构化的空尾部控制流重定向。它要求 header 的 `iv < bound`
+  支配 guard、guard 为同一 induction 与循环不变量的严格比较、skip path 仅做
+  可证明不溢出的单调 induction 更新，并通过 alias 与 `LoopExitFacts` 证明被跳过
+  的标量写不可观察；随后把空尾部直接导向 dedicated exit。pass 不再投影或改写
+  循环 bound，也不删除 guard 的标量定义，因此不维护第二套 preheader/latch/嵌套
+  loop 形状识别；
 - `LoopExitFacts`：在某个 candidate 首次到达 exit-observability proof 时按函数
   惰性构建一次 local liveness 和 address-exposure 集合，统一回答 use-point
   live、region live-out、address-taken 与“全部不可观察”。tail-exit、
