@@ -51,12 +51,11 @@ pub fn rotate_machine_loop_branches(function: &mut MachineFunction) -> MachineLo
     // edge. Rotation legality and liveness must agree on the complete CFG;
     // reject the whole function when they do not instead of overlooking a
     // bypass entry or a second backedge.
-    if function.blocks.iter().any(|(_, block)| {
-        !same_successors(
-            explicit_block_successors(block),
-            function.block_successors(block),
-        )
-    }) {
+    if function
+        .blocks
+        .iter()
+        .any(|(_, block)| !block.has_explicit_successors(&function.block_successors(block)))
+    {
         stats.rejected_cfg = 1;
         return stats;
     }
@@ -546,37 +545,6 @@ fn raise_rotation_pressure(
     }
     peak.int = peak.int.max(current.int);
     peak.float = peak.float.max(current.float);
-}
-
-/// Collect every explicit branch target, including sparse-switch edges that
-/// are separated by non-terminator immediate materializations.
-fn explicit_block_successors(block: &super::MachineBlock) -> Vec<MachineBlockId> {
-    let mut successors = Vec::new();
-    for inst in &block.insts {
-        let has_block_targets = match inst.opcode {
-            MachineOpcode::Rv(opcode) => opcode.is_branch(),
-            MachineOpcode::Pseudo(PseudoOpcode::JumpTable) => true,
-            MachineOpcode::Pseudo(_) => false,
-        };
-        if !has_block_targets {
-            continue;
-        }
-        for operand in &inst.operands {
-            let MachineOperand::Block(target) = operand else {
-                continue;
-            };
-            if !successors.contains(target) {
-                successors.push(*target);
-            }
-        }
-    }
-    successors
-}
-
-fn same_successors(mut lhs: Vec<MachineBlockId>, mut rhs: Vec<MachineBlockId>) -> bool {
-    lhs.sort_unstable();
-    rhs.sort_unstable();
-    lhs == rhs
 }
 
 fn machine_block_predecessors(function: &MachineFunction) -> Vec<Vec<MachineBlockId>> {

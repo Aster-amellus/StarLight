@@ -140,6 +140,41 @@ impl MachineBlock {
             insts: Vec::new(),
         }
     }
+
+    /// Collects every explicit branch target in the block.
+    ///
+    /// Unlike [`MachineFunction::block_successors`], this scans through
+    /// non-terminator instructions so legality checks can detect sparse switch
+    /// edges separated by immediate materialization.
+    pub(crate) fn explicit_successors(&self) -> Vec<MachineBlockId> {
+        let mut successors = Vec::new();
+        for inst in &self.insts {
+            if !matches!(
+                inst.opcode,
+                MachineOpcode::Rv(opcode) if opcode.is_branch()
+            ) && inst.opcode != MachineOpcode::Pseudo(super::PseudoOpcode::JumpTable)
+            {
+                continue;
+            }
+            for operand in &inst.operands {
+                let MachineOperand::Block(target) = operand else {
+                    continue;
+                };
+                if !successors.contains(target) {
+                    successors.push(*target);
+                }
+            }
+        }
+        successors
+    }
+
+    pub(crate) fn has_explicit_successors(&self, expected: &[MachineBlockId]) -> bool {
+        let mut actual = self.explicit_successors();
+        let mut expected = expected.to_vec();
+        actual.sort_unstable();
+        expected.sort_unstable();
+        actual == expected
+    }
 }
 
 #[derive(Debug, Clone)]

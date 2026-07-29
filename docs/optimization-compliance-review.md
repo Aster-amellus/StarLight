@@ -412,3 +412,12 @@ only when each destination has that exact unique function-wide definition and
 each guard-local use is dominated by an earlier definition. The 20 focused
 promotion tests pass, and all 60 performance assemblies and pass counters match
 `364273c`. Production Rust is 53,287 code lines by `cloc`.
+
+The Machine CFG edge tranche moved the complete explicit-successor scan into
+`MachineBlock`. Frame planning, loop rotation, invariant hoisting, and all
+loop-cursor shapes now use the same distinction between every explicit
+branch/jump-table edge and the bounded terminator bundle consumed by liveness.
+This removes four copies of sparse-switch handling without weakening their
+fail-closed CFG checks. All 134 backend tests pass, and all 60 performance
+assemblies and pass counters match `ddec662`. Production Rust is 53,197 code
+lines by `cloc`, 90 below the direct baseline.

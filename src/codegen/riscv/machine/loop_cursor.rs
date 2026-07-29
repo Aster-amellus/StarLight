@@ -150,12 +150,11 @@ struct RegisterPressure {
 /// byte stride on each iteration.
 pub fn eliminate_machine_loop_control_iv(function: &mut MachineFunction) -> MachineLoopCursorStats {
     let mut stats = MachineLoopCursorStats::default();
-    if function.blocks.iter().any(|(_, block)| {
-        !same_successors(
-            explicit_block_successors(block),
-            function.block_successors(block),
-        )
-    }) {
+    if function
+        .blocks
+        .iter()
+        .any(|(_, block)| !block.has_explicit_successors(&function.block_successors(block)))
+    {
         stats.rejected_cfg = 1;
         return stats;
     }
@@ -163,11 +162,7 @@ pub fn eliminate_machine_loop_control_iv(function: &mut MachineFunction) -> Mach
     let loop_blocks = function
         .blocks
         .iter()
-        .filter_map(|(block, data)| {
-            explicit_block_successors(data)
-                .contains(&block)
-                .then_some(block)
-        })
+        .filter_map(|(block, data)| data.explicit_successors().contains(&block).then_some(block))
         .collect::<Vec<_>>();
 
     for loop_block in loop_blocks {
@@ -290,7 +285,7 @@ fn find_candidate(
         .filter(|inst| inst.is_branch())
         .count()
         != 2
-        || !same_successors(explicit_block_successors(loop_data), vec![loop_block, exit])
+        || !loop_data.has_explicit_successors(&[loop_block, exit])
     {
         return Err(Reject::Cfg);
     }
@@ -416,7 +411,7 @@ fn unique_split_copy_latch(
     body: MachineBlockId,
 ) -> Option<MachineBlockId> {
     let body_data = function.blocks.get(body)?;
-    let successors = explicit_block_successors(body_data);
+    let successors = body_data.explicit_successors();
     if successors.contains(&body) {
         return None;
     }
@@ -459,7 +454,7 @@ fn copy_only_latch_target(
                 && inst.implicit_uses.is_empty()
                 && inst.implicit_defs.is_empty()
         })
-        || explicit_block_successors(latch_data).len() != 1
+        || latch_data.explicit_successors().len() != 1
     {
         return None;
     }
@@ -680,10 +675,7 @@ fn find_split_candidate(
             .filter(|inst| inst.is_branch())
             .count()
             != 2
-        || !same_successors(
-            explicit_block_successors(control_data),
-            vec![exit, loop_shape.latch],
-        )
+        || !control_data.has_explicit_successors(&[exit, loop_shape.latch])
         || loop_shape.blocks.contains(&exit)
     {
         return Err(Reject::Cfg);
@@ -715,7 +707,7 @@ fn find_split_candidate(
             .filter(|inst| inst.is_branch())
             .count()
             != 1
-        || explicit_block_successors(preheader_data) != [loop_shape.header]
+        || !preheader_data.has_explicit_successors(&[loop_shape.header])
     {
         return Err(Reject::Cfg);
     }
@@ -1733,7 +1725,7 @@ fn machine_block_predecessors(
         .map(|(block, _)| (block, Vec::new()))
         .collect::<BTreeMap<_, _>>();
     for (block, data) in function.blocks.iter() {
-        for successor in explicit_block_successors(data) {
+        for successor in data.explicit_successors() {
             let entries = predecessors.entry(successor).or_default();
             if !entries.contains(&block) {
                 entries.push(block);
@@ -1741,35 +1733,6 @@ fn machine_block_predecessors(
         }
     }
     predecessors
-}
-
-fn explicit_block_successors(block: &MachineBlock) -> Vec<MachineBlockId> {
-    let mut successors = Vec::new();
-    for inst in &block.insts {
-        let has_block_targets = match inst.opcode {
-            MachineOpcode::Rv(opcode) => opcode.is_branch(),
-            MachineOpcode::Pseudo(PseudoOpcode::JumpTable) => true,
-            MachineOpcode::Pseudo(_) => false,
-        };
-        if !has_block_targets {
-            continue;
-        }
-        for operand in &inst.operands {
-            let MachineOperand::Block(target) = operand else {
-                continue;
-            };
-            if !successors.contains(target) {
-                successors.push(*target);
-            }
-        }
-    }
-    successors
-}
-
-fn same_successors(mut lhs: Vec<MachineBlockId>, mut rhs: Vec<MachineBlockId>) -> bool {
-    lhs.sort_unstable();
-    rhs.sort_unstable();
-    lhs == rhs
 }
 
 fn inst_at(function: &MachineFunction, location: InstLocation) -> Option<&MachineInst> {

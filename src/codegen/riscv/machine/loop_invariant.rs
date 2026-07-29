@@ -92,12 +92,11 @@ pub fn hoist_machine_loop_constants(function: &mut MachineFunction) -> MachineLo
     // liveness. A mismatch in any block can hide a value that is live back at a
     // candidate preheader, so checking only the two blocks being rewritten is
     // not sufficient to protect the new cross-block live range.
-    if function.blocks.iter().any(|(_, block)| {
-        !same_successors(
-            explicit_block_successors(block),
-            function.block_successors(block),
-        )
-    }) {
+    if function
+        .blocks
+        .iter()
+        .any(|(_, block)| !block.has_explicit_successors(&function.block_successors(block)))
+    {
         stats.rejected_cfg = 1;
         return stats;
     }
@@ -484,7 +483,7 @@ fn machine_block_predecessors(
         .map(|(block, _)| (block, Vec::new()))
         .collect::<BTreeMap<_, _>>();
     for (block, block_data) in function.blocks.iter() {
-        for successor in explicit_block_successors(block_data) {
+        for successor in block_data.explicit_successors() {
             let entries = predecessors.entry(successor).or_default();
             if !entries.contains(&block) {
                 entries.push(block);
@@ -500,7 +499,7 @@ fn machine_loop_region(
     body: MachineBlockId,
 ) -> Option<MachineLoopRegion> {
     let body_data = function.blocks.get(body)?;
-    let successors = explicit_block_successors(body_data);
+    let successors = body_data.explicit_successors();
     if successors.contains(&body) {
         return Some(MachineLoopRegion {
             body,
@@ -539,7 +538,7 @@ fn is_split_copy_latch(
     };
     if latch == body
         || predecessors.get(&latch).map(Vec::as_slice) != Some(&[body])
-        || explicit_block_successors(latch_data) != [body]
+        || !latch_data.has_explicit_successors(&[body])
     {
         return false;
     }
@@ -568,40 +567,6 @@ fn zero_jump_target(inst: &MachineInst) -> Option<MachineBlockId> {
     };
     (inst.opcode == MachineOpcode::Rv(RvOpcode::Jal) && *reg == super::target::ZERO)
         .then_some(*target)
-}
-
-/// Collect every explicit CFG edge, including sparse-switch branches that are
-/// separated by immediate materializations. `MachineFunction::block_successors`
-/// intentionally recognizes only a contiguous terminator bundle, which is not
-/// strong enough for a motion legality proof because an earlier switch edge can
-/// still enter the candidate loop.
-fn explicit_block_successors(block: &super::MachineBlock) -> Vec<MachineBlockId> {
-    let mut successors = Vec::new();
-    for inst in &block.insts {
-        let has_block_targets = match inst.opcode {
-            MachineOpcode::Rv(opcode) => opcode.is_branch(),
-            MachineOpcode::Pseudo(PseudoOpcode::JumpTable) => true,
-            MachineOpcode::Pseudo(_) => false,
-        };
-        if !has_block_targets {
-            continue;
-        }
-        for operand in &inst.operands {
-            let MachineOperand::Block(target) = operand else {
-                continue;
-            };
-            if !successors.contains(target) {
-                successors.push(*target);
-            }
-        }
-    }
-    successors
-}
-
-fn same_successors(mut lhs: Vec<MachineBlockId>, mut rhs: Vec<MachineBlockId>) -> bool {
-    lhs.sort_unstable();
-    rhs.sort_unstable();
-    lhs == rhs
 }
 
 fn combined_pressure(

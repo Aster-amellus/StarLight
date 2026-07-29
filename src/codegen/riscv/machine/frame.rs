@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::target::{S0, SP};
 use super::{
-    MachineBlock, MachineBlockId, MachineFrameObjectId, MachineFunction, MachineOpcode,
-    MachineOperand, MachineReg, PhysReg, PseudoOpcode, RegClass, RvOpcode, is_callee_saved,
+    MachineBlockId, MachineFrameObjectId, MachineFunction, MachineOpcode, MachineOperand,
+    MachineReg, PhysReg, PseudoOpcode, RegClass, RvOpcode, is_callee_saved,
 };
 use crate::codegen::riscv::asm::align_to;
 
@@ -386,39 +386,10 @@ impl MachineCfgFacts {
 pub(super) fn machine_cfg_matches_explicit_successors(function: &MachineFunction) -> bool {
     function.blocks.get(function.entry).is_some()
         && function.blocks.iter().all(|(_, block)| {
-            let explicit = explicit_block_successors(block);
+            let explicit = block.explicit_successors();
             explicit
                 .iter()
                 .all(|target| function.blocks.get(*target).is_some())
-                && same_block_successors(explicit, function.block_successors(block))
+                && block.has_explicit_successors(&function.block_successors(block))
         })
-}
-
-fn explicit_block_successors(block: &MachineBlock) -> Vec<MachineBlockId> {
-    let mut successors = Vec::new();
-    for inst in &block.insts {
-        let has_block_targets = match inst.opcode {
-            MachineOpcode::Rv(opcode) => opcode.is_branch(),
-            MachineOpcode::Pseudo(PseudoOpcode::JumpTable) => true,
-            MachineOpcode::Pseudo(_) => false,
-        };
-        if !has_block_targets {
-            continue;
-        }
-        for operand in &inst.operands {
-            let MachineOperand::Block(target) = operand else {
-                continue;
-            };
-            if !successors.contains(target) {
-                successors.push(*target);
-            }
-        }
-    }
-    successors
-}
-
-fn same_block_successors(mut lhs: Vec<MachineBlockId>, mut rhs: Vec<MachineBlockId>) -> bool {
-    lhs.sort_unstable();
-    rhs.sort_unstable();
-    lhs == rhs
 }
