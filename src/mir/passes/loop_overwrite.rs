@@ -1,9 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crate::error::CompileError;
 use crate::hir::ConstValue;
-use crate::hir::symbol::{SymbolId, SymbolKind, SymbolTable};
-use crate::mir::analysis::NaturalLoop;
+use crate::hir::symbol::{SymbolId, SymbolTable};
+use crate::mir::analysis::{FunctionEffectAnalysis, NaturalLoop};
 use crate::mir::core::expr::{const_i32, operand_const_i32, operand_local};
 use crate::mir::core::loop_facts::{LoopExitFacts, LoopRegion, loop_defined_locals};
 use crate::mir::core::visit::{
@@ -20,11 +20,6 @@ use crate::mir::{
 };
 
 pub struct LoopOverwriteElim;
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct FunctionEffects {
-    may_write_or_observe: bool,
-}
 
 #[derive(Debug, Clone, Copy)]
 struct Candidate {
@@ -66,7 +61,7 @@ impl MirPass for LoopOverwriteElim {
         ctx: &mut MirPassContext,
     ) -> Result<PreservedAnalyses, CompileError> {
         let symbols = program.symbols.clone();
-        let effects = function_effects(program, &symbols);
+        let effects = FunctionEffectAnalysis::new(program);
         FunctionPassDriver::new(self.info(), AnalysisUsage::scev_loops()).run(
             program,
             ctx,
@@ -86,7 +81,7 @@ impl MirPass for LoopOverwriteElim {
 fn eliminate_function(
     function: &mut MirFunction,
     symbols: &SymbolTable,
-    effects: &BTreeMap<u32, FunctionEffects>,
+    effects: &FunctionEffectAnalysis,
     analyses: &AnalysisSnapshot,
 ) -> Result<usize, CompileError> {
     let candidates = analyses
@@ -106,7 +101,7 @@ fn eliminate_function(
 fn find_candidate(
     function: &MirFunction,
     symbols: &SymbolTable,
-    effects: &BTreeMap<u32, FunctionEffects>,
+    effects: &FunctionEffectAnalysis,
     analyses: &AnalysisSnapshot,
     natural_loop: &NaturalLoop,
 ) -> Option<Candidate> {
@@ -212,10 +207,8 @@ fn apply_candidate(function: &mut MirFunction, candidate: &Candidate) -> Result<
     Ok(())
 }
 
-fn call_is_readonly(callee: SymbolId, effects: &BTreeMap<u32, FunctionEffects>) -> bool {
-    effects
-        .get(&callee.raw())
-        .is_some_and(|effect| !effect.may_write_or_observe)
+fn call_is_readonly(callee: SymbolId, effects: &FunctionEffectAnalysis) -> bool {
+    effects.is_readonly(callee)
 }
 
 fn block_statements_are_local_and_side_effect_free(
@@ -421,75 +414,4 @@ fn replace_operand_local_with_one(operand: &mut Operand, local: LocalId) {
     if operand_local(operand) == Some(local) {
         *operand = const_i32(1);
     }
-}
-
-fn function_effects(program: &MirProgram, symbols: &SymbolTable) -> BTreeMap<u32, FunctionEffects> {
-    let functions = program
-        .functions
-        .iter()
-        .map(|function| function.symbol.raw())
-        .collect::<BTreeSet<_>>();
-    let mut effects = functions
-        .iter()
-        .copied()
-        .map(|symbol| (symbol, FunctionEffects::default()))
-        .collect::<BTreeMap<_, _>>();
-
-    loop {
-        let before = effects.clone();
-        for function in &program.functions {
-            let effect = infer_function_effect(function, symbols, &before, &functions);
-            effects.insert(function.symbol.raw(), effect);
-        }
-        if effects == before {
-            return effects;
-        }
-    }
-}
-
-fn infer_function_effect(
-    function: &MirFunction,
-    symbols: &SymbolTable,
-    previous: &BTreeMap<u32, FunctionEffects>,
-    functions: &BTreeSet<u32>,
-) -> FunctionEffects {
-    let mut effect = FunctionEffects::default();
-    for (_, block) in function.blocks.iter() {
-        if block.statements.iter().any(statement_may_write_or_observe)
-            || terminator_may_write_or_observe(&block.terminator, symbols, previous, functions)
-        {
-            effect.may_write_or_observe = true;
-            break;
-        }
-    }
-    effect
-}
-
-fn statement_may_write_or_observe(statement: &Statement) -> bool {
-    !matches!(
-        statement,
-        Statement::Assign {
-            place: Place::Local(_),
-            ..
-        }
-    )
-}
-
-fn terminator_may_write_or_observe(
-    terminator: &Terminator,
-    symbols: &SymbolTable,
-    previous: &BTreeMap<u32, FunctionEffects>,
-    functions: &BTreeSet<u32>,
-) -> bool {
-    let Terminator::Call { callee, .. } = terminator else {
-        return false;
-    };
-    if functions.contains(&callee.raw()) {
-        return previous
-            .get(&callee.raw())
-            .is_none_or(|effect| effect.may_write_or_observe);
-    }
-    symbols
-        .get(*callee)
-        .is_none_or(|symbol| symbol.kind != SymbolKind::Function)
 }

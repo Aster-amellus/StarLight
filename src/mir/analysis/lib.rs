@@ -1,5 +1,6 @@
 pub mod affine;
 pub mod alias;
+mod function_effects;
 pub mod loop_nest;
 pub mod memory_effects;
 pub mod memory_ssa;
@@ -11,6 +12,7 @@ use std::collections::HashSet;
 use crate::mir::core::cfg::unique_terminator_successors;
 use crate::mir::{BasicBlockId, MirFunction};
 
+pub use function_effects::FunctionEffectAnalysis;
 pub use loop_nest::{LoopId, LoopNestAnalysis, LoopNestNode};
 
 #[derive(Debug, Clone)]

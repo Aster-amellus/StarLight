@@ -1,15 +1,14 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 
 use crate::error::CompileError;
 use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
-use crate::mir::analysis::{DominatorTree, NaturalLoop};
+use crate::mir::analysis::{DominatorTree, FunctionEffectAnalysis, NaturalLoop};
 use crate::mir::core::cfg::{EdgeSlot, replace_edge_slot};
 use crate::mir::core::loop_facts::{is_innermost_loop, loop_local_def_counts};
 use crate::mir::core::loop_shape::unique_goto_preheader;
 use crate::mir::core::visit::{statement_reads_local, terminator_reads_local};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
-use crate::mir::passes::call_cse::pure_function_symbols;
 use crate::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
 use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
@@ -42,7 +41,7 @@ impl MirPass for LoopPureCallCse {
         program: &mut MirProgram,
         ctx: &mut MirPassContext,
     ) -> Result<PreservedAnalyses, CompileError> {
-        let pure = pure_function_symbols(program);
+        let effects = FunctionEffectAnalysis::new(program);
         FunctionPassDriver::new(
             self.info(),
             AnalysisUsage {
@@ -51,7 +50,7 @@ impl MirPass for LoopPureCallCse {
             },
         )
         .run(program, ctx, |function, analyses, counters| {
-            optimize_function(function, analyses, &pure, counters)
+            optimize_function(function, analyses, &effects, counters)
         })
     }
 }
@@ -59,7 +58,7 @@ impl MirPass for LoopPureCallCse {
 fn optimize_function(
     function: &mut MirFunction,
     analyses: &AnalysisSnapshot,
-    pure: &BTreeSet<u32>,
+    effects: &FunctionEffectAnalysis,
     counters: &mut PassCounters,
 ) -> Result<ChangeSet, CompileError> {
     for natural_loop in &analyses.loops().loops {
@@ -73,7 +72,7 @@ fn optimize_function(
             continue;
         }
 
-        match prove_rewrite(function, analyses, natural_loop, pure) {
+        match prove_rewrite(function, analyses, natural_loop, effects) {
             Ok(rewrite) => {
                 let cloned_statements = rewrite.entry_header.statements.len();
                 apply_rewrite(function, rewrite)?;
@@ -103,7 +102,7 @@ fn prove_rewrite(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
     natural_loop: &NaturalLoop,
-    pure: &BTreeSet<u32>,
+    effects: &FunctionEffectAnalysis,
 ) -> Result<CallCseRewrite, CallCseProofError> {
     let latch = natural_loop
         .unique_latch()
@@ -143,10 +142,10 @@ fn prove_rewrite(
     else {
         return Err(CallCseReject::CallBlockShape.into());
     };
-    if !pure.contains(&callee.raw()) {
+    if !effects.is_pure(*callee) {
         return Err(CallCseReject::ImpureCall.into());
     }
-    if args.len() > MAX_CALL_ARGS || !loop_calls_are_pure_scalar(function, &loop_blocks, pure) {
+    if args.len() > MAX_CALL_ARGS || !loop_calls_are_pure_scalar(function, &loop_blocks, effects) {
         return Err(CallCseReject::ImpureLoopCall.into());
     }
     if !loop_blocks.contains(call_target)
@@ -310,7 +309,7 @@ fn cloned_header_operand_is_scalar(operand: &Operand) -> bool {
 fn loop_calls_are_pure_scalar(
     function: &MirFunction,
     loop_blocks: &HashSet<BasicBlockId>,
-    pure: &BTreeSet<u32>,
+    effects: &FunctionEffectAnalysis,
 ) -> bool {
     loop_blocks.iter().all(|block_id| {
         let Some(block) = function.blocks.get(*block_id) else {
@@ -324,7 +323,7 @@ fn loop_calls_are_pure_scalar(
         else {
             return true;
         };
-        pure.contains(&callee.raw())
+        effects.is_pure(*callee)
             && destination.as_ref().is_none_or(|place| {
                 let Place::Local(local) = place else {
                     return false;

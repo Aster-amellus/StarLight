@@ -1,7 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::error::CompileError;
 use crate::hir::symbol::SymbolId;
+use crate::mir::analysis::FunctionEffectAnalysis;
 use crate::mir::core::cfg::{block_index, block_successors, predecessor_counts};
 use crate::mir::core::expr::copy_local;
 use crate::mir::core::visit::visit_operand_locals;
@@ -122,17 +123,17 @@ impl MirPass for PureCallCse {
 }
 
 fn eliminate_program(program: &mut MirProgram) -> Result<EliminationStats, CompileError> {
-    let pure = pure_function_symbols(program);
+    let effects = FunctionEffectAnalysis::new(program);
     let mut eliminated = EliminationStats::default();
     for function in &mut program.functions {
-        eliminated.add(eliminate_function(function, &pure)?);
+        eliminated.add(eliminate_function(function, &effects)?);
     }
     Ok(eliminated)
 }
 
 fn eliminate_function(
     function: &mut MirFunction,
-    pure: &BTreeSet<u32>,
+    effects: &FunctionEffectAnalysis,
 ) -> Result<EliminationStats, CompileError> {
     let pred_count = predecessor_counts(function)?;
     let mut incoming = vec![None; function.blocks.len()];
@@ -153,7 +154,7 @@ fn eliminate_function(
                 block_id,
                 block,
                 &pred_count,
-                pure,
+                effects,
                 &mut state,
                 &mut insertions,
             )?);
@@ -210,7 +211,7 @@ fn process_terminator(
     block_id: BasicBlockId,
     block: &mut BasicBlock,
     pred_count: &[usize],
-    pure: &BTreeSet<u32>,
+    effects: &FunctionEffectAnalysis,
     state: &mut PathState,
     insertions: &mut Vec<(BasicBlockId, Statement)>,
 ) -> Result<EliminationStats, CompileError> {
@@ -229,12 +230,12 @@ fn process_terminator(
     }
 
     let Some(dst) = destination.as_ref().and_then(local_place) else {
-        if !pure.contains(&callee.raw()) {
+        if !effects.is_pure(*callee) {
             kill_memory(&mut state.calls);
         }
         return Ok(EliminationStats::default());
     };
-    if !pure.contains(&callee.raw()) {
+    if !effects.is_pure(*callee) {
         state.scalar_values.assign_fresh(dst)?;
         kill_memory(&mut state.calls);
         return Ok(EliminationStats::default());
@@ -283,94 +284,6 @@ fn process_terminator(
     }
 
     Ok(EliminationStats::default())
-}
-
-pub(crate) fn pure_function_symbols(program: &MirProgram) -> BTreeSet<u32> {
-    let mut pure = program
-        .functions
-        .iter()
-        .map(|function| function.symbol.raw())
-        .collect::<BTreeSet<_>>();
-
-    loop {
-        let before = pure.clone();
-        pure.retain(|symbol| {
-            program
-                .functions
-                .iter()
-                .find(|function| function.symbol.raw() == *symbol)
-                .is_some_and(|function| function_is_pure(function, &before))
-        });
-        if pure == before {
-            return pure;
-        }
-    }
-}
-
-fn function_is_pure(function: &MirFunction, pure: &BTreeSet<u32>) -> bool {
-    function.blocks.iter().all(|(_, block)| {
-        block
-            .statements
-            .iter()
-            .all(|statement| statement_is_pure(function, statement))
-            && terminator_is_pure(function, &block.terminator, pure)
-    })
-}
-
-fn statement_is_pure(function: &MirFunction, statement: &Statement) -> bool {
-    match statement {
-        Statement::Assign {
-            place: Place::Local(local),
-            rvalue,
-        } => local_is_scalar(function, *local) && rvalue_is_pure(rvalue),
-        Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => false,
-    }
-}
-
-fn terminator_is_pure(
-    function: &MirFunction,
-    terminator: &Terminator,
-    pure: &BTreeSet<u32>,
-) -> bool {
-    match terminator {
-        Terminator::Goto(_) | Terminator::Unreachable => true,
-        Terminator::SwitchBool { discr, .. } => operand_is_pure(discr),
-        Terminator::SwitchInt { discr, .. } => operand_is_pure(discr),
-        Terminator::Return(value) => value.as_ref().is_none_or(operand_is_pure),
-        Terminator::Call {
-            callee,
-            args,
-            destination,
-            ..
-        } => {
-            pure.contains(&callee.raw())
-                && args.iter().all(operand_is_pure)
-                && destination.as_ref().is_none_or(|place| {
-                    local_place(place).is_some_and(|local| local_is_scalar(function, local))
-                })
-        }
-    }
-}
-
-fn rvalue_is_pure(rvalue: &Rvalue) -> bool {
-    match rvalue {
-        Rvalue::Use(operand) => operand_is_pure(operand),
-        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => operand_is_pure(arg),
-        Rvalue::Binary { lhs, rhs, .. } => operand_is_pure(lhs) && operand_is_pure(rhs),
-        Rvalue::AddressOf(_) | Rvalue::Load(_) => false,
-    }
-}
-
-fn operand_is_pure(operand: &Operand) -> bool {
-    matches!(operand, Operand::Const(_))
-        || matches!(operand, Operand::Copy(place) | Operand::Move(place) if local_place(place).is_some())
-}
-
-fn local_is_scalar(function: &MirFunction, local: LocalId) -> bool {
-    function
-        .locals
-        .get(local)
-        .is_some_and(|decl| decl.object.is_none())
 }
 
 fn call_key(
