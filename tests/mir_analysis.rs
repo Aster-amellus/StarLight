@@ -571,6 +571,54 @@ fn affine_expr_marks_arithmetic_overflow() {
 }
 
 #[test]
+fn affine_memory_access_flattens_nested_indices() {
+    use starlight_compiler::mir::analysis::affine::AffineMemoryAccess;
+
+    let root = LocalId::from_raw(1);
+    let row = LocalId::from_raw(2);
+    let column = LocalId::from_raw(3);
+    let place = Place::Index {
+        base: Box::new(Place::Index {
+            base: Box::new(Place::Local(root)),
+            index: Operand::Copy(Box::new(Place::Local(row))),
+            stride: 64,
+            element: ScalarType::I32,
+        }),
+        index: Operand::Copy(Box::new(Place::Local(column))),
+        stride: 1,
+        element: ScalarType::I32,
+    };
+    let access = AffineMemoryAccess::from_place(&place).expect("expected affine access");
+
+    assert_eq!(access.root(), &Place::Local(root));
+    assert_eq!(access.offset().coeff(row), 64);
+    assert_eq!(access.offset().coeff(column), 1);
+    assert_eq!(access.element(), ScalarType::I32);
+}
+
+#[test]
+fn affine_divisibility_proves_adjacent_lane_disjointness() {
+    use starlight_compiler::mir::analysis::affine::{AffineExpr, integer_equality_is_impossible};
+
+    let row = LocalId::from_raw(1);
+    let reduction = LocalId::from_raw(2);
+    let lane = LocalId::from_raw(3);
+    let output = AffineExpr::term(row, 4).add(AffineExpr::term(lane, 1));
+    let input = AffineExpr::term(reduction, 4).add(AffineExpr::term(lane, 1));
+
+    assert!(integer_equality_is_impossible(
+        &output.shift(lane, 0),
+        &input.shift(lane, 3),
+    ));
+    assert!(!integer_equality_is_impossible(
+        &AffineExpr::term(row, 2).add(AffineExpr::term(lane, 1)),
+        &AffineExpr::term(reduction, 2)
+            .add(AffineExpr::term(lane, 1))
+            .shift(lane, 2),
+    ));
+}
+
+#[test]
 fn scev_lite_finds_i32_counted_loop_addrec() {
     let (function, induction) = counted_loop_function();
     let scev = ScevAnalysis::new(&function);

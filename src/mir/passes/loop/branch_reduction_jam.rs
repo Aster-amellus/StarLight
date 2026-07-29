@@ -3,11 +3,12 @@ use std::collections::HashSet;
 use crate::error::CompileError;
 use crate::hir::ScalarType;
 use crate::mir::analysis::NaturalLoop;
+use crate::mir::analysis::affine::{AffineExpr, AffineMemoryAccess};
 use crate::mir::analysis::alias::{AliasFacts, explicitly_addressed_locals};
 use crate::mir::core::expr::{
     assigned_copy, assigned_i32_add_const as assigned_add_const, assigned_i32_binary, const_i32,
-    copied_local, copy_local, is_simple_i32_operand as simple_i32_index, local_is_plain_i32,
-    operand_const_i32 as i32_constant, operands_are_copied_locals as operands_are_locals,
+    copied_local, copy_local, local_is_plain_i32, operand_const_i32 as i32_constant,
+    operands_are_copied_locals as operands_are_locals,
 };
 use crate::mir::core::liveness::peak_integer_pressure;
 use crate::mir::core::loop_facts::{
@@ -156,7 +157,7 @@ struct CrossedAccesses {
     reduction_common: Operand,
     reduction_lane: Operand,
     reduction_common_is_lhs: bool,
-    row_stride: usize,
+    lane_stride: usize,
 }
 
 fn optimize_function(
@@ -366,7 +367,7 @@ fn match_candidate(
     }
 
     if !i32_constant(&outer_guard.bound)
-        .is_some_and(|bound| bound >= MIN_BRANCH_JAM_QUAD_TRIP_COUNT && accesses.row_stride >= 4)
+        .is_some_and(|bound| bound >= MIN_BRANCH_JAM_QUAD_TRIP_COUNT && accesses.lane_stride >= 4)
     {
         return Err(Reject::Domain);
     }
@@ -555,14 +556,6 @@ fn match_inner_update(
     Some(vec![update.clone(), copy.clone()])
 }
 
-#[derive(Clone)]
-struct MatrixAccess {
-    root: Place,
-    row: Operand,
-    column: Operand,
-    row_stride: usize,
-}
-
 struct CrossedMatrixPattern<'a> {
     predicate_operands: (&'a Operand, &'a Operand),
     reduction_operands: (&'a Operand, &'a Operand),
@@ -580,15 +573,27 @@ fn match_crossed_matrix_accesses(
     let Statement::Assign { place: output, .. } = pattern.output_statement else {
         return Err(Reject::LatchShape);
     };
-    let output = matrix_access_from_place(function, output).ok_or(Reject::LatchShape)?;
-    let predicate_lhs = matrix_access_from_operand(function, pattern.predicate_operands.0)
+    let output = AffineMemoryAccess::from_place(output).ok_or(Reject::LatchShape)?;
+    let predicate_lhs = AffineMemoryAccess::from_operand(pattern.predicate_operands.0)
         .ok_or(Reject::PredicateShape)?;
-    let predicate_rhs = matrix_access_from_operand(function, pattern.predicate_operands.1)
+    let predicate_rhs = AffineMemoryAccess::from_operand(pattern.predicate_operands.1)
         .ok_or(Reject::PredicateShape)?;
-    let reduction_lhs = matrix_access_from_operand(function, pattern.reduction_operands.0)
-        .ok_or(Reject::BodyShape)?;
-    let reduction_rhs = matrix_access_from_operand(function, pattern.reduction_operands.1)
-        .ok_or(Reject::BodyShape)?;
+    let reduction_lhs =
+        AffineMemoryAccess::from_operand(pattern.reduction_operands.0).ok_or(Reject::BodyShape)?;
+    let reduction_rhs =
+        AffineMemoryAccess::from_operand(pattern.reduction_operands.1).ok_or(Reject::BodyShape)?;
+    if [
+        &output,
+        &predicate_lhs,
+        &predicate_rhs,
+        &reduction_lhs,
+        &reduction_rhs,
+    ]
+    .into_iter()
+    .any(|access| !has_static_object_root(function, access))
+    {
+        return Err(Reject::Dependence);
+    }
 
     for (predicate_common, predicate_lane, predicate_common_is_lhs) in [
         (&predicate_lhs, &predicate_rhs, true),
@@ -598,7 +603,7 @@ fn match_crossed_matrix_accesses(
             (&reduction_lhs, &reduction_rhs, true),
             (&reduction_rhs, &reduction_lhs, false),
         ] {
-            if !crossed_roles_match(
+            let Some(lane_stride) = crossed_roles_match(
                 &output,
                 predicate_common,
                 predicate_lane,
@@ -607,12 +612,12 @@ fn match_crossed_matrix_accesses(
                 defined,
                 outer_induction,
                 inner_induction,
-            ) {
+            ) else {
                 continue;
-            }
-            let output_base = alias.place_base(&output.root);
-            let first_base = alias.place_base(&predicate_common.root);
-            let second_base = alias.place_base(&predicate_lane.root);
+            };
+            let output_base = alias.place_base(output.root());
+            let first_base = alias.place_base(predicate_common.root());
+            let second_base = alias.place_base(predicate_lane.root());
             if !output_base.is_precise()
                 || !first_base.is_precise()
                 || !second_base.is_precise()
@@ -645,7 +650,7 @@ fn match_crossed_matrix_accesses(
                     pattern.reduction_operands.0.clone()
                 },
                 reduction_common_is_lhs,
-                row_stride: output.row_stride,
+                lane_stride,
             });
         }
     }
@@ -654,86 +659,63 @@ fn match_crossed_matrix_accesses(
 
 #[allow(clippy::too_many_arguments)]
 fn crossed_roles_match(
-    output: &MatrixAccess,
-    predicate_common: &MatrixAccess,
-    predicate_lane: &MatrixAccess,
-    reduction_common: &MatrixAccess,
-    reduction_lane: &MatrixAccess,
+    output: &AffineMemoryAccess,
+    predicate_common: &AffineMemoryAccess,
+    predicate_lane: &AffineMemoryAccess,
+    reduction_common: &AffineMemoryAccess,
+    reduction_lane: &AffineMemoryAccess,
     defined: &HashSet<LocalId>,
     outer_induction: LocalId,
     inner_induction: LocalId,
-) -> bool {
-    let stride = output.row_stride;
-    stride > 1
-        && predicate_common.row_stride == stride
-        && predicate_lane.row_stride == stride
-        && reduction_common.row_stride == stride
-        && reduction_lane.row_stride == stride
-        && predicate_common.root == reduction_lane.root
-        && predicate_lane.root == reduction_common.root
-        && output.root != predicate_common.root
-        && output.root != predicate_lane.root
-        && output.row == predicate_common.row
-        && output.row == reduction_common.row
-        && copied_local(&output.column) == Some(outer_induction)
-        && copied_local(&predicate_common.column) == Some(inner_induction)
-        && copied_local(&predicate_lane.row) == Some(inner_induction)
-        && copied_local(&predicate_lane.column) == Some(outer_induction)
-        && copied_local(&reduction_common.column) == Some(inner_induction)
-        && copied_local(&reduction_lane.row) == Some(inner_induction)
-        && copied_local(&reduction_lane.column) == Some(outer_induction)
-        && i32_operand_is_loop_invariant(&output.row, defined)
-}
-
-fn matrix_access_from_operand(function: &MirFunction, operand: &Operand) -> Option<MatrixAccess> {
-    let Operand::Copy(place) = operand else {
-        return None;
-    };
-    matrix_access_from_place(function, place)
-}
-
-fn matrix_access_from_place(function: &MirFunction, place: &Place) -> Option<MatrixAccess> {
-    let Place::Index {
-        base,
-        index: column,
-        stride: 1,
-        element: ScalarType::I32,
-    } = place
-    else {
-        return None;
-    };
-    let Place::Index {
-        base: root,
-        index: row,
-        stride: row_stride,
-        element: ScalarType::I32,
-    } = base.as_ref()
-    else {
-        return None;
-    };
-    let root_is_distinct_object = match root.as_ref() {
-        Place::Global(_) => true,
-        Place::Local(local) => function.locals.get(*local).is_some_and(|decl| {
-            decl.object.as_ref().is_some_and(|object| {
-                object.element == ScalarType::I32
-                    && object.dims.as_slice().get(1) == Some(row_stride)
-                    && object.dims.len() == 2
-            })
-        }),
-        Place::Deref(_) | Place::Index { .. } => false,
-    };
-    // A non-object local may hold the same pointer value as another local even
-    // when their LocalIds differ. Requiring a real local array object prevents
-    // the alias proof below from mistaking pointer identity for storage identity.
-    if !root_is_distinct_object || !simple_i32_index(row) || !simple_i32_index(column) {
+) -> Option<usize> {
+    if [
+        output,
+        predicate_common,
+        predicate_lane,
+        reduction_common,
+        reduction_lane,
+    ]
+    .into_iter()
+    .any(|access| access.element() != ScalarType::I32)
+        || predicate_common.root() != reduction_lane.root()
+        || predicate_lane.root() != reduction_common.root()
+        || output.root() == predicate_common.root()
+        || output.root() == predicate_lane.root()
+        || output.offset().coeff(outer_induction) != 1
+        || output.offset().coeff(inner_induction) != 0
+    {
         return None;
     }
-    Some(MatrixAccess {
-        root: root.as_ref().clone(),
-        row: row.clone(),
-        column: column.clone(),
-        row_stride: *row_stride,
-    })
+    let row = output
+        .offset()
+        .clone()
+        .sub(AffineExpr::term(outer_induction, 1));
+    if row.locals().iter().any(|local| defined.contains(local)) {
+        return None;
+    }
+    let common = row.add(AffineExpr::term(inner_induction, 1));
+    let lane_stride = predicate_lane.offset().coeff(inner_induction);
+    let lane =
+        AffineExpr::term(inner_induction, lane_stride).add(AffineExpr::term(outer_induction, 1));
+    (lane_stride > 1
+        && predicate_common.offset() == &common
+        && reduction_common.offset() == &common
+        && predicate_lane.offset() == &lane
+        && reduction_lane.offset() == &lane)
+        .then(|| usize::try_from(lane_stride).ok())
+        .flatten()
+}
+
+fn has_static_object_root(function: &MirFunction, access: &AffineMemoryAccess) -> bool {
+    match access.root() {
+        Place::Global(_) => true,
+        Place::Local(local) => function.locals.get(*local).is_some_and(|decl| {
+            decl.object
+                .as_ref()
+                .is_some_and(|object| object.element == access.element())
+        }),
+        Place::Deref(_) | Place::Index { .. } => false,
+    }
 }
 
 fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(), CompileError> {

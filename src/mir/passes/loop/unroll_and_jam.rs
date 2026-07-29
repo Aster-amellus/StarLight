@@ -3,6 +3,9 @@ use std::collections::HashSet;
 use crate::error::CompileError;
 use crate::hir::ScalarType;
 use crate::mir::analysis::NaturalLoop;
+use crate::mir::analysis::affine::{
+    AffineExpr, AffineMemoryAccess, integer_equality_is_impossible,
+};
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::core::expr::{
     assigned_copy, assigned_i32_add_const as assigned_add_const, assigned_i32_const, const_i32,
@@ -939,7 +942,7 @@ fn match_inner_body(
 }
 
 #[derive(Clone)]
-struct MatrixAccess {
+struct F32MatrixAccess {
     root: Place,
     row: Operand,
     column: Operand,
@@ -1056,9 +1059,9 @@ fn match_pointwise_matrix_pattern(
 }
 
 fn pointwise_roles_match(
-    output: &MatrixAccess,
-    common: &MatrixAccess,
-    lane: &MatrixAccess,
+    output: &F32MatrixAccess,
+    common: &F32MatrixAccess,
+    lane: &F32MatrixAccess,
     source_row: LocalId,
     outer_induction: LocalId,
     inner_induction: LocalId,
@@ -1087,9 +1090,9 @@ fn match_matrix_pattern(
     let Statement::Assign { place: output, .. } = output_statement else {
         return Err(Reject::LatchShape);
     };
-    let output = matrix_access_from_place(output).ok_or(Reject::LatchShape)?;
-    let lhs = matrix_access_from_operand(product_lhs).ok_or(Reject::BodyShape)?;
-    let rhs = matrix_access_from_operand(product_rhs).ok_or(Reject::BodyShape)?;
+    let output = AffineMemoryAccess::from_place(output).ok_or(Reject::LatchShape)?;
+    let lhs = AffineMemoryAccess::from_operand(product_lhs).ok_or(Reject::BodyShape)?;
+    let rhs = AffineMemoryAccess::from_operand(product_rhs).ok_or(Reject::BodyShape)?;
 
     let (common, lane, common_is_lhs) = if matrix_roles_match(
         &output,
@@ -1113,27 +1116,34 @@ fn match_matrix_pattern(
         return Err(Reject::Dependence);
     };
 
-    let output_base = alias.place_base(&output.root);
-    let lane_base = alias.place_base(&lane.root);
-    let common_base = alias.place_base(&common.root);
+    let output_base = alias.place_base(output.root());
+    let lane_base = alias.place_base(lane.root());
+    let common_base = alias.place_base(common.root());
     if !output_base.is_precise()
         || !lane_base.is_precise()
         || !common_base.is_precise()
         || output_base != lane_base
-        || output.root != lane.root
+        || output.root() != lane.root()
         || common_base == output_base
     {
         return Err(Reject::Dependence);
     }
 
-    // The only memory-order reversals are later-lane A[k][j+d] reads moving
-    // before earlier-lane A[row][j+e] stores. Equality would require
-    // `row_stride * (row - k) = d - e`, where 1 <= d - e <= 3. A row stride
-    // greater than the largest lane distance makes every such integer equation
-    // impossible. C is a different precise object, and all other cross-lane
-    // pairs are read/read or retain their original order.
-    if output.row_stride <= LAST_LANE_OFFSET as usize {
-        return Err(Reject::Dependence);
+    // The only reversed memory pairs are a prior lane's output store and a
+    // later lane's input read. Prove each address equation unsatisfiable over
+    // all integers; this is rank-independent and stronger than matching one
+    // source-level matrix spelling.
+    for earlier_lane in 0..JAM_FACTOR {
+        for later_lane in (earlier_lane + 1)..JAM_FACTOR {
+            if !integer_equality_is_impossible(
+                &output
+                    .offset()
+                    .shift(outer_induction, i64::from(earlier_lane)),
+                &lane.offset().shift(outer_induction, i64::from(later_lane)),
+            ) {
+                return Err(Reject::Dependence);
+            }
+        }
     }
 
     Ok(MatrixPattern {
@@ -1152,39 +1162,43 @@ fn match_matrix_pattern(
 }
 
 fn matrix_roles_match(
-    output: &MatrixAccess,
-    common: &MatrixAccess,
-    lane: &MatrixAccess,
+    output: &AffineMemoryAccess,
+    common: &AffineMemoryAccess,
+    lane: &AffineMemoryAccess,
     defined: &HashSet<LocalId>,
     outer_induction: LocalId,
     inner_induction: LocalId,
 ) -> bool {
-    output.root == lane.root
-        && output.row_stride == lane.row_stride
-        && output.row_stride == common.row_stride
-        && copied_local(&output.column) == Some(outer_induction)
-        && copied_local(&lane.column) == Some(outer_induction)
-        && copied_local(&lane.row) == Some(inner_induction)
-        && copied_local(&common.column) == Some(inner_induction)
-        && common.row == output.row
-        && i32_operand_is_loop_invariant(&output.row, defined)
+    if output.element() != ScalarType::I32
+        || common.element() != ScalarType::I32
+        || lane.element() != ScalarType::I32
+        || output.root() != lane.root()
+        || output.offset().coeff(outer_induction) != 1
+        || output.offset().coeff(inner_induction) != 0
+    {
+        return false;
+    }
+    let row = output
+        .offset()
+        .clone()
+        .sub(AffineExpr::term(outer_induction, 1));
+    let lane_stride = lane.offset().coeff(inner_induction);
+    lane_stride > 0
+        && row.locals().iter().all(|local| !defined.contains(local))
+        && common.offset() == &row.clone().add(AffineExpr::term(inner_induction, 1))
+        && lane.offset()
+            == &AffineExpr::term(inner_induction, lane_stride)
+                .add(AffineExpr::term(outer_induction, 1))
 }
 
-fn matrix_access_from_operand(operand: &Operand) -> Option<MatrixAccess> {
-    let Operand::Copy(place) = operand else {
-        return None;
-    };
-    matrix_access_from_place(place)
-}
-
-fn f32_matrix_access_from_operand(operand: &Operand) -> Option<MatrixAccess> {
+fn f32_matrix_access_from_operand(operand: &Operand) -> Option<F32MatrixAccess> {
     let Operand::Copy(place) = operand else {
         return None;
     };
     f32_matrix_access_from_place(place)
 }
 
-fn f32_matrix_access_from_place(place: &Place) -> Option<MatrixAccess> {
+fn f32_matrix_access_from_place(place: &Place) -> Option<F32MatrixAccess> {
     let Place::Index {
         base,
         index: column,
@@ -1213,40 +1227,7 @@ fn f32_matrix_access_from_place(place: &Place) -> Option<MatrixAccess> {
     {
         return None;
     }
-    Some(MatrixAccess {
-        root: root.as_ref().clone(),
-        row: row.clone(),
-        column: column.clone(),
-        row_stride: *row_stride,
-    })
-}
-
-fn matrix_access_from_place(place: &Place) -> Option<MatrixAccess> {
-    let Place::Index {
-        base,
-        index: column,
-        stride: 1,
-        element: ScalarType::I32,
-    } = place
-    else {
-        return None;
-    };
-    let Place::Index {
-        base: root,
-        index: row,
-        stride: row_stride,
-        element: ScalarType::I32,
-    } = base.as_ref()
-    else {
-        return None;
-    };
-    if !matches!(root.as_ref(), Place::Local(_) | Place::Global(_))
-        || !simple_i32_index(row)
-        || !simple_i32_index(column)
-    {
-        return None;
-    }
-    Some(MatrixAccess {
+    Some(F32MatrixAccess {
         root: root.as_ref().clone(),
         row: row.clone(),
         column: column.clone(),

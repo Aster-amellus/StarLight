@@ -1192,6 +1192,11 @@ RISC-V backend: target-specific peephole and ABI lowering
   原 step-1 循环处理至多三个 tail lane，因此边界行为保持不变。现有整数
   peak-live 加 10 必须不超过 20；一次命中后停止使用旧分析；
   `STARLIGHT_DISABLE_LOOP_BRANCH_REDUCTION_JAM` 可独立做 on/off 汇编比较；
+- `AffineMemoryAccess` 把任意层数的 MIR `Place::Index` 统一折叠为
+  `base + Σ(coeff * local)` 的元素偏移；循环变换据此比较访问关系，而不再各自
+  匹配固定二维数组语法。`LoopUnrollAndJam` 对每个被重排的 store/load lane 对
+  构造整数地址等式，并用系数 GCD 不整除常数项证明该等式无整数解；不能证明时
+  保守拒绝。该检查只提供充分的 no-alias 证明，不把 affine 表示本身当作重排许可；
 - `LoopBranchlessReduction` / `loop-branchless-reduction`：把 innermost、唯一 latch
   自然循环中的严格两级短路条件归约
   `if (p && q) acc += value` / `if (p || q) acc += value` 改成

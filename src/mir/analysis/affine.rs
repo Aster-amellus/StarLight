@@ -59,6 +59,12 @@ impl AffineExpr {
         self.overflowed
     }
 
+    /// Substitutes `local + distance` for `local`.
+    pub fn shift(&self, local: LocalId, distance: i64) -> Self {
+        self.clone()
+            .add(Self::constant(self.coeff(local)).scale(distance))
+    }
+
     pub fn add(mut self, rhs: Self) -> Self {
         self.overflowed |= rhs.overflowed;
         self.constant = match self.constant.checked_add(rhs.constant) {
@@ -118,6 +124,112 @@ impl AffineExpr {
             self.terms.remove(&local);
         }
     }
+}
+
+/// A memory place flattened to one affine element offset from a stable root.
+///
+/// Nested MIR indices already carry their flattened stride, so this
+/// representation is independent of source-level array rank.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AffineMemoryAccess {
+    root: Place,
+    offset: AffineExpr,
+    element: ScalarType,
+}
+
+impl AffineMemoryAccess {
+    pub fn from_operand(operand: &Operand) -> Option<Self> {
+        let Operand::Copy(place) = operand else {
+            return None;
+        };
+        Self::from_place(place)
+    }
+
+    pub fn from_place(place: &Place) -> Option<Self> {
+        let mut element = None;
+        let (root, offset) = flatten_place(place, &mut element)?;
+        Some(Self {
+            root,
+            offset,
+            element: element?,
+        })
+    }
+
+    pub fn root(&self) -> &Place {
+        &self.root
+    }
+
+    pub fn offset(&self) -> &AffineExpr {
+        &self.offset
+    }
+
+    pub fn element(&self) -> ScalarType {
+        self.element
+    }
+
+    pub fn shifted(&self, local: LocalId, distance: i64) -> Self {
+        Self {
+            root: self.root.clone(),
+            offset: self.offset.shift(local, distance),
+            element: self.element,
+        }
+    }
+}
+
+/// Proves that two affine integer expressions cannot be equal.
+///
+/// For `c + Σ(ai*xi) = 0`, an integer solution requires `gcd(ai)` to divide
+/// `c`. This deliberately answers only the impossible case; callers must
+/// remain conservative when the divisibility condition holds.
+pub fn integer_equality_is_impossible(lhs: &AffineExpr, rhs: &AffineExpr) -> bool {
+    let difference = lhs.clone().sub(rhs.clone());
+    if difference.overflowed() {
+        return false;
+    }
+    let divisor = difference.terms.values().fold(0, |gcd, coefficient| {
+        gcd_u64(gcd, coefficient.unsigned_abs())
+    });
+    if divisor == 0 {
+        return difference.constant != 0;
+    }
+    difference.constant.unsigned_abs() % divisor != 0
+}
+
+fn flatten_place(place: &Place, element: &mut Option<ScalarType>) -> Option<(Place, AffineExpr)> {
+    let Place::Index {
+        base,
+        index,
+        stride,
+        element: index_element,
+    } = place
+    else {
+        return Some((place.clone(), AffineExpr::zero()));
+    };
+    if element.is_some_and(|element| element != *index_element) {
+        return None;
+    }
+    *element = Some(*index_element);
+    let (root, base_offset) = flatten_place(base, element)?;
+    let stride = i64::try_from(*stride).ok()?;
+    let index = match index {
+        Operand::Const(ConstValue::I32(value)) => AffineExpr::constant(i64::from(*value)),
+        Operand::Copy(place) => match place.as_ref() {
+            Place::Local(local) => AffineExpr::term(*local, 1),
+            Place::Global(_) | Place::Deref(_) | Place::Index { .. } => return None,
+        },
+        Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => return None,
+    };
+    let offset = base_offset.add(index.scale(stride));
+    (!offset.overflowed()).then_some((root, offset))
+}
+
+const fn gcd_u64(mut lhs: u64, mut rhs: u64) -> u64 {
+    while rhs != 0 {
+        let remainder = lhs % rhs;
+        lhs = rhs;
+        rhs = remainder;
+    }
+    lhs
 }
 
 /// Recovers a scalar affine expression at one exact statement boundary.
