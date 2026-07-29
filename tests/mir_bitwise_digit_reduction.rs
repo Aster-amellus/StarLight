@@ -20,19 +20,21 @@ enum DigitOp {
 }
 
 #[test]
-fn collapses_exact_32_round_and_or_reductions() {
+fn collapses_fixed_trip_and_or_reductions() {
     // The edge grid is also the semantic oracle for the rewrite. In
     // particular, negative signed remainders never compare equal to +1, so a
     // negative input contributes no bits, including `i32::MIN`.
     let edges = [i32::MIN, -3, -2, -1, 0, 1, 2, 3, 17, i32::MAX];
-    for lhs in edges {
-        for rhs in edges {
-            for op in [DigitOp::And, DigitOp::Or] {
-                assert_eq!(
-                    digit_reference(lhs, rhs, 32, op),
-                    digit_closed_form(lhs, rhs, op),
-                    "closed form disagrees for lhs={lhs}, rhs={rhs}"
-                );
+    for rounds in [1, 7, 16, 31, 32, 33, 64] {
+        for lhs in edges {
+            for rhs in edges {
+                for op in [DigitOp::And, DigitOp::Or] {
+                    assert_eq!(
+                        digit_reference(lhs, rhs, rounds, op),
+                        digit_closed_form(lhs, rhs, rounds, op),
+                        "closed form disagrees for lhs={lhs}, rhs={rhs}, rounds={rounds}"
+                    );
+                }
             }
         }
     }
@@ -69,14 +71,28 @@ fn collapses_exact_32_round_and_or_reductions() {
 }
 
 #[test]
-fn rejects_16_round_reduction_without_mutation() {
-    // Sixteen rounds intentionally omit high positive bits, so replacing this
-    // loop with a full-width bitwise operation would change the result.
-    assert_ne!(
+fn collapses_16_round_reduction_with_low_bit_mask() {
+    assert_eq!(
         digit_reference(0x1234_5678, 0x7fff_ffff, 16, DigitOp::And),
-        digit_closed_form(0x1234_5678, 0x7fff_ffff, DigitOp::And)
+        digit_closed_form(0x1234_5678, 0x7fff_ffff, 16, DigitOp::And)
     );
     let mut program = prepare_program(&digit_source(16, false));
+
+    let context = run_digit_reduction(&mut program);
+
+    assert_eq!(context.stats.counter(PASS_NAME, "collapsed_loops"), 2);
+    for name in ["digit_and", "digit_or"] {
+        let function = function_named(&program, name);
+        assert_eq!(natural_loop_count(function), 0);
+        assert_eq!(binary_op_count(function, MirBinaryOp::Div), 0);
+        assert_eq!(binary_op_count(function, MirBinaryOp::Rem), 0);
+    }
+    verify(&program, "16-round masked rewrite");
+}
+
+#[test]
+fn rejects_negative_round_count_without_mutation() {
+    let mut program = prepare_program(&digit_source(-1, false));
     let before = format!("{program:#?}");
 
     let context = run_digit_reduction(&mut program);
@@ -84,7 +100,7 @@ fn rejects_16_round_reduction_without_mutation() {
     assert_eq!(context.stats.counter(PASS_NAME, "collapsed_loops"), 0);
     assert!(context.stats.counter(PASS_NAME, "rejected_trip_count") >= 2);
     assert_eq!(format!("{program:#?}"), before);
-    verify(&program, "16-round rejection");
+    verify(&program, "negative round rejection");
 }
 
 #[test]
@@ -192,12 +208,17 @@ fn digit_reference(mut lhs: i32, mut rhs: i32, rounds: usize, op: DigitOp) -> i3
     result
 }
 
-fn digit_closed_form(lhs: i32, rhs: i32, op: DigitOp) -> i32 {
+fn digit_closed_form(lhs: i32, rhs: i32, rounds: usize, op: DigitOp) -> i32 {
     let lhs = if lhs >= 0 { lhs } else { 0 };
     let rhs = if rhs >= 0 { rhs } else { 0 };
-    match op {
+    let result = match op {
         DigitOp::And => lhs & rhs,
         DigitOp::Or => lhs | rhs,
+    };
+    if rounds >= 32 {
+        result
+    } else {
+        result & ((1u32 << rounds as u32) - 1) as i32
     }
 }
 

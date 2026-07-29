@@ -17,8 +17,8 @@ use crate::mir::{
     BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, MirType, Statement, Terminator,
 };
 
-/// Replaces an exact 32-round signed binary-digit AND/OR reduction with its
-/// full-width scalar closed form.
+/// Replaces a fixed-trip signed binary-digit AND/OR reduction with its scalar
+/// closed form.
 ///
 /// Signed SysY remainder is the important semantic boundary: a negative value
 /// produces remainders 0 or -1 while repeatedly dividing by two, so
@@ -27,7 +27,7 @@ use crate::mir::{
 /// it is not equivalent to an unconditional bitwise operation on the inputs.
 pub struct LoopBitwiseDigitReduction;
 
-const EXACT_ROUNDS: i32 = 32;
+const I32_DIGITS: i32 = 32;
 const BODY_STATEMENT_COUNT: usize = 18;
 
 impl MirPass for LoopBitwiseDigitReduction {
@@ -131,9 +131,9 @@ struct Candidate {
     exit: BasicBlockId,
     lhs: LocalId,
     rhs: LocalId,
-    counter: LocalId,
     accumulator: LocalId,
     power: LocalId,
+    rounds: i32,
     // The loop makes these six values dead on exit. Reusing them for the
     // summary avoids adding six independent locals for the mask chain.
     scratch: [LocalId; 6],
@@ -199,7 +199,10 @@ fn optimize_function(
     counters.add("eliminated_backedges", candidates.len());
     counters.add(
         "eliminated_fixed_iterations",
-        candidates.len() * EXACT_ROUNDS as usize,
+        candidates
+            .iter()
+            .map(|candidate| candidate.rounds as usize)
+            .sum(),
     );
     Ok(ChangeSet::cfg())
 }
@@ -436,9 +439,13 @@ fn discover_candidate(
         exit: *exit,
         lhs,
         rhs,
-        counter,
         accumulator,
         power,
+        rounds: function
+            .blocks
+            .get(preheader)
+            .and_then(|block| last_direct_i32_const_assignment(block, counter))
+            .unwrap_or(0),
         scratch: [
             lhs_remainder,
             lhs_bit,
@@ -508,7 +515,7 @@ fn prove_candidate(
         // transform does not depend on prior unreachable-block cleanup.
         return Err(Reject::SideEntry);
     }
-    if last_direct_i32_const_assignment(preheader, candidate.counter) != Some(EXACT_ROUNDS) {
+    if candidate.rounds <= 0 {
         return Err(Reject::TripCount);
     }
     if last_direct_i32_const_assignment(preheader, candidate.accumulator) != Some(0)
@@ -542,7 +549,7 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
         rhs_mask,
         rhs_positive,
     ] = candidate.scratch;
-    let statements = vec![
+    let mut statements = vec![
         assign_i32_binary(
             lhs_sign,
             MirBinaryOp::Shr,
@@ -586,6 +593,15 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
             copy_local(rhs_positive),
         ),
     ];
+    if candidate.rounds < I32_DIGITS {
+        let mask = ((1u32 << candidate.rounds as u32) - 1) as i32;
+        statements.push(assign_i32_binary(
+            candidate.accumulator,
+            MirBinaryOp::BitAnd,
+            copy_local(candidate.accumulator),
+            const_i32(mask),
+        ));
+    }
 
     if function.blocks.get(candidate.preheader).is_none()
         || function.blocks.get(candidate.header).is_none()
@@ -604,8 +620,8 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
         ));
     }
 
-    // PERF: One accepted loop replaces 32 iterations of two signed divides,
-    // two signed remainders, predicate masking, and a backedge with seven
+    // PERF: One accepted loop replaces every iteration's two signed divides,
+    // two signed remainders, predicate masking, and backedge with at most eight
     // straight-line integer operations. Arithmetic sign shift plus xor forms
     // `x >= 0 ? -1 : 0` without compare normalization. Reusing proven-dead
     // loop temporaries keeps the local count unchanged; huffman-01 on/off RA
