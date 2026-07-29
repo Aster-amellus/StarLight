@@ -8,7 +8,7 @@ use crate::mir::analysis::scev::ScevValue;
 use crate::mir::analysis::{LoopId, NaturalLoop};
 use crate::mir::core::expr::{
     assign_copy, assign_i32_binary, assign_i32_const, const_i32, copy_local,
-    local_address_is_taken, operand_const_i32, operand_local,
+    local_address_is_taken, operand_const_i32,
 };
 use crate::mir::core::loop_facts::{LoopExitFacts, LoopRegion, loop_defined_locals};
 use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm};
@@ -486,7 +486,7 @@ fn parse_loop_domain(
     if !induction_update_is_closed(function, &control, local_counts) {
         return None;
     }
-    let upper = stable_bound(function, counted, local_counts, &control.bound)?;
+    let upper = stable_bound(function, analyses, counted, local_counts, &control)?;
     Some(LoopDomain {
         loop_id,
         header: natural_loop.header,
@@ -532,44 +532,33 @@ fn loop_lower_bound(
 
 fn stable_bound(
     function: &MirFunction,
+    analyses: &AnalysisSnapshot,
     counted: &RepeatLoop,
     local_counts: &LocalAccessCounts,
-    operand: &Operand,
+    control: &CountedLoop,
 ) -> Option<StableBound> {
-    if let Some(value) = operand_const_i32(operand) {
-        return Some(StableBound::Const(value));
+    let variables = function
+        .locals
+        .iter()
+        .map(|(local, _)| local)
+        .filter(|local| {
+            !local_address_is_taken(function, *local)
+                && local_counts
+                    .definition_sites(*local)
+                    .iter()
+                    .all(|site| !counted.blocks.contains(&site.block()))
+        })
+        .collect::<Vec<_>>();
+    let header = function.blocks.get(control.header)?;
+    let prefix = header.statements.get(..control.comparison_statement)?;
+    let expression = AffineResolver::after_prefix(function, analyses.dom(), control.header, prefix)
+        .resolve_operand(&control.bound, &variables)?;
+    if expression.is_constant() {
+        return i32::try_from(expression.constant_value())
+            .ok()
+            .map(StableBound::Const);
     }
-    let mut local = operand_local(operand)?;
-    for _ in 0..5 {
-        let definitions = local_counts
-            .definition_sites(local)
-            .iter()
-            .copied()
-            .filter(|site| counted.blocks.contains(&site.block()))
-            .collect::<Vec<_>>();
-        match definitions.as_slice() {
-            [] => {
-                return (!local_address_is_taken(function, local))
-                    .then_some(StableBound::Local(local));
-            }
-            [LocalDefinitionSite::Statement { block, index }] => {
-                let statement = function.blocks.get(*block)?.statements.get(*index)?;
-                let Statement::Assign {
-                    rvalue: Rvalue::Use(value),
-                    ..
-                } = statement
-                else {
-                    return None;
-                };
-                if let Some(value) = operand_const_i32(value) {
-                    return Some(StableBound::Const(value));
-                }
-                local = operand_local(value)?;
-            }
-            _ => return None,
-        }
-    }
-    None
+    expression.unit_local().map(StableBound::Local)
 }
 
 fn find_rect_reset(

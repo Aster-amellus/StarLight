@@ -1000,6 +1000,113 @@ fn affine_resolver_recovers_use_point_add_sub_chain() {
 }
 
 #[test]
+fn affine_resolver_recovers_dominating_cross_block_chain() {
+    let mut locals = Arena::new();
+    let variable = push_local(&mut locals, "variable", MirType::I32, None);
+    let sum = push_local(&mut locals, "sum", MirType::I32, None);
+    let target = push_local(&mut locals, "target", MirType::I32, None);
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(sum),
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::Add,
+                lhs: Operand::Copy(Box::new(Place::Local(variable))),
+                rhs: Operand::Const(ConstValue::I32(3)),
+                ty: ScalarType::I32,
+            },
+        }],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(target),
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::Sub,
+                lhs: Operand::Copy(Box::new(Place::Local(sum))),
+                rhs: Operand::Const(ConstValue::I32(2)),
+                ty: ScalarType::I32,
+            },
+        }],
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(target))))),
+    });
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::I32,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+    let cfg = Cfg::new(&function);
+    let doms = DominatorTree::new(&function, &cfg);
+    let resolver = AffineResolver::at_block_end(&function, &doms, BasicBlockId::from_raw(1))
+        .expect("missing affine use block");
+    let expression = resolver
+        .resolve(target, &[variable])
+        .expect("expected dominating cross-block affine expression");
+
+    assert_eq!(expression.coeff(variable), 1);
+    assert_eq!(expression.constant_value(), 1);
+    assert_eq!(expression.locals(), vec![variable]);
+}
+
+#[test]
+fn affine_resolver_rejects_non_dominating_cross_block_chain() {
+    let mut locals = Arena::new();
+    let condition = push_local(&mut locals, "condition", MirType::I32, None);
+    let variable = push_local(&mut locals, "variable", MirType::I32, None);
+    let sum = push_local(&mut locals, "sum", MirType::I32, None);
+    let target = push_local(&mut locals, "target", MirType::I32, None);
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(condition))),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(sum),
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::Add,
+                lhs: Operand::Copy(Box::new(Place::Local(variable))),
+                rhs: Operand::Const(ConstValue::I32(1)),
+                ty: ScalarType::I32,
+            },
+        }],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(target),
+            rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(sum)))),
+        }],
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(target))))),
+    });
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::I32,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+    let cfg = Cfg::new(&function);
+    let doms = DominatorTree::new(&function, &cfg);
+    let resolver = AffineResolver::at_block_end(&function, &doms, BasicBlockId::from_raw(2))
+        .expect("missing affine use block");
+
+    assert!(resolver.resolve(target, &[variable]).is_none());
+}
+
+#[test]
 fn affine_resolver_rejects_definition_after_use() {
     let mut locals = Arena::new();
     let late = push_local(&mut locals, "late", MirType::I32, None);
