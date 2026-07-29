@@ -7,8 +7,8 @@ use crate::mir::analysis::affine::{AffineExpr, AffineResolver};
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::analysis::memory_effects::RegionMemoryEffects;
 use crate::mir::core::expr::{
-    assigned_copy, assigned_i32_add_const as assigned_add_const,
-    assigned_i32_const as assigned_const, binary_i32, const_i32, copied_local, copy_local,
+    assign_i32_binary, assigned_copy, assigned_i32_add_const as assigned_add_const,
+    assigned_i32_const as assigned_const, const_i32, copied_local, copy_local,
     operand_const_i32 as const_i32_operand,
 };
 use crate::mir::core::liveness::peak_integer_pressure;
@@ -930,54 +930,30 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
 
     let interior_statements = interior_guard_statements(&candidate, condition, upper, scratch);
     let blocks = [
-        BasicBlock {
-            statements: kr_header.statements,
-            terminator: Terminator::SwitchBool {
-                discr: loop_condition_operand(&kr_header.terminator)?,
-                false_target: candidate.output_latch,
-                true_target: fast_kc_preheader,
-            },
-        },
-        BasicBlock {
-            statements: kc_preheader.statements,
-            terminator: Terminator::Goto(fast_kc_header),
-        },
-        BasicBlock {
-            statements: kc_header.statements,
-            terminator: Terminator::SwitchBool {
-                discr: loop_condition_operand(&kc_header.terminator)?,
-                false_target: fast_kr_latch,
-                true_target: fast_coordinate,
-            },
-        },
-        BasicBlock {
-            statements: candidate.coordinate_prefix,
-            terminator: Terminator::Goto(fast_mac),
-        },
-        BasicBlock {
-            statements: mac.statements,
-            terminator: Terminator::Goto(fast_kc_latch),
-        },
-        BasicBlock {
-            statements: kc_latch.statements,
-            terminator: Terminator::Goto(fast_kc_header),
-        },
-        BasicBlock {
-            statements: kr_latch.statements,
-            terminator: Terminator::Goto(fast_kr_header),
-        },
-        BasicBlock {
-            statements: interior_statements,
-            terminator: Terminator::SwitchBool {
-                discr: copy_local(condition),
-                false_target: slow_entry,
-                true_target: fast_kr_header,
-            },
-        },
-        BasicBlock {
-            statements: Vec::new(),
-            terminator: Terminator::Goto(candidate.kr_header),
-        },
+        BasicBlock::switch_bool(
+            kr_header.statements,
+            loop_condition_operand(&kr_header.terminator)?,
+            candidate.output_latch,
+            fast_kc_preheader,
+        ),
+        BasicBlock::goto(kc_preheader.statements, fast_kc_header),
+        BasicBlock::switch_bool(
+            kc_header.statements,
+            loop_condition_operand(&kc_header.terminator)?,
+            fast_kr_latch,
+            fast_coordinate,
+        ),
+        BasicBlock::goto(candidate.coordinate_prefix, fast_mac),
+        BasicBlock::goto(mac.statements, fast_kc_latch),
+        BasicBlock::goto(kc_latch.statements, fast_kc_header),
+        BasicBlock::goto(kr_latch.statements, fast_kr_header),
+        BasicBlock::switch_bool(
+            interior_statements,
+            copy_local(condition),
+            slow_entry,
+            fast_kr_header,
+        ),
+        BasicBlock::goto(Vec::new(), candidate.kr_header),
     ];
     for (offset, block) in blocks.into_iter().enumerate() {
         let pushed = function.blocks.push(block);
@@ -1009,14 +985,12 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
     // it implies 0 <= r+kr-pad,c+kc-pad < N. MIR i32 add/sub is wrapping, but
     // these final mathematical values are representable, so the modulo result
     // equals the proved in-range value even if an intermediate addition wraps.
-    preheader.statements.push(Statement::Assign {
-        place: Place::Local(condition),
-        rvalue: binary_i32(
-            MirBinaryOp::Ge,
-            candidate.bound.clone(),
-            const_i32(candidate.extent),
-        ),
-    });
+    preheader.statements.push(assign_i32_binary(
+        condition,
+        MirBinaryOp::Ge,
+        candidate.bound.clone(),
+        const_i32(candidate.extent),
+    ));
     preheader.terminator = Terminator::SwitchBool {
         discr: copy_local(condition),
         false_target: slow_entry,
@@ -1032,70 +1006,54 @@ fn interior_guard_statements(
     scratch: LocalId,
 ) -> Vec<Statement> {
     vec![
-        Statement::Assign {
-            place: Place::Local(upper),
-            rvalue: binary_i32(
-                MirBinaryOp::Sub,
-                candidate.bound.clone(),
-                const_i32(candidate.pad),
-            ),
-        },
-        Statement::Assign {
-            place: Place::Local(condition),
-            rvalue: binary_i32(
-                MirBinaryOp::Ge,
-                copy_local(candidate.row),
-                const_i32(candidate.pad),
-            ),
-        },
-        Statement::Assign {
-            place: Place::Local(scratch),
-            rvalue: binary_i32(
-                MirBinaryOp::Lt,
-                copy_local(candidate.row),
-                copy_local(upper),
-            ),
-        },
-        Statement::Assign {
-            place: Place::Local(condition),
-            rvalue: binary_i32(
-                MirBinaryOp::BitAnd,
-                copy_local(condition),
-                copy_local(scratch),
-            ),
-        },
-        Statement::Assign {
-            place: Place::Local(scratch),
-            rvalue: binary_i32(
-                MirBinaryOp::Ge,
-                copy_local(candidate.column),
-                const_i32(candidate.pad),
-            ),
-        },
-        Statement::Assign {
-            place: Place::Local(condition),
-            rvalue: binary_i32(
-                MirBinaryOp::BitAnd,
-                copy_local(condition),
-                copy_local(scratch),
-            ),
-        },
-        Statement::Assign {
-            place: Place::Local(scratch),
-            rvalue: binary_i32(
-                MirBinaryOp::Lt,
-                copy_local(candidate.column),
-                copy_local(upper),
-            ),
-        },
-        Statement::Assign {
-            place: Place::Local(condition),
-            rvalue: binary_i32(
-                MirBinaryOp::BitAnd,
-                copy_local(condition),
-                copy_local(scratch),
-            ),
-        },
+        assign_i32_binary(
+            upper,
+            MirBinaryOp::Sub,
+            candidate.bound.clone(),
+            const_i32(candidate.pad),
+        ),
+        assign_i32_binary(
+            condition,
+            MirBinaryOp::Ge,
+            copy_local(candidate.row),
+            const_i32(candidate.pad),
+        ),
+        assign_i32_binary(
+            scratch,
+            MirBinaryOp::Lt,
+            copy_local(candidate.row),
+            copy_local(upper),
+        ),
+        assign_i32_binary(
+            condition,
+            MirBinaryOp::BitAnd,
+            copy_local(condition),
+            copy_local(scratch),
+        ),
+        assign_i32_binary(
+            scratch,
+            MirBinaryOp::Ge,
+            copy_local(candidate.column),
+            const_i32(candidate.pad),
+        ),
+        assign_i32_binary(
+            condition,
+            MirBinaryOp::BitAnd,
+            copy_local(condition),
+            copy_local(scratch),
+        ),
+        assign_i32_binary(
+            scratch,
+            MirBinaryOp::Lt,
+            copy_local(candidate.column),
+            copy_local(upper),
+        ),
+        assign_i32_binary(
+            condition,
+            MirBinaryOp::BitAnd,
+            copy_local(condition),
+            copy_local(scratch),
+        ),
     ]
 }
 
