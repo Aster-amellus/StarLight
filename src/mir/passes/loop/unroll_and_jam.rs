@@ -4,13 +4,13 @@ use crate::error::CompileError;
 use crate::hir::ScalarType;
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::affine::{
-    AffineExpr, AffineMemoryAccess, integer_equality_is_impossible,
+    AffineExpr, AffineMemoryAccess, AffineResolver, integer_equality_is_impossible,
 };
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::core::expr::{
     assign_copy, assign_i32_add_const, assign_i32_binary, assign_i32_const, assign_local,
     assigned_copy, assigned_i32_add_const as assigned_add_const, assigned_i32_const, const_i32,
-    copied_local, copy_local, local_is_plain_i32, operand_const_i32 as i32_constant,
+    copied_local, copy_local, local_is_plain_i32,
     operands_are_copied_locals as operands_are_locals,
 };
 use crate::mir::core::liveness::peak_integer_pressure;
@@ -456,8 +456,9 @@ fn match_pointwise_candidate(
     if outer_guard.bound != inner_guard.bound || outer_guard.bound != parent_guard.bound {
         return Err(Reject::Domain);
     }
-    let source_row = successor_start_source(function, outer_preheader, outer_guard.induction)
-        .ok_or(Reject::InitializerShape)?;
+    let source_row =
+        successor_start_source(function, analyses, outer_preheader, outer_guard.induction)
+            .ok_or(Reject::InitializerShape)?;
     if parent_guard.induction != source_row || defined.contains(&source_row) {
         return Err(Reject::Domain);
     }
@@ -692,83 +693,39 @@ fn require_unit_step_induction(counted: &CountedLoop) -> Result<(), Reject> {
 
 fn successor_start_source(
     function: &MirFunction,
+    analyses: &AnalysisSnapshot,
     preheader: BasicBlockId,
     induction: LocalId,
 ) -> Option<LocalId> {
     let statements = &function.blocks.get(preheader)?.statements;
-    let (source, defining_index) =
-        resolve_successor_start(statements, induction, statements.len(), 0)?;
-    if source == induction
-        || statements[defining_index + 1..]
-            .iter()
-            .any(|statement| statement_assigns_local(statement, source))
-    {
-        return None;
-    }
-    Some(source)
-}
-
-fn resolve_successor_start(
-    statements: &[Statement],
-    local: LocalId,
-    before: usize,
-    depth: usize,
-) -> Option<(LocalId, usize)> {
-    if depth > 4 {
-        return None;
-    }
-    let (index, rvalue) =
-        statements[..before]
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, statement)| {
-                let Statement::Assign {
-                    place: Place::Local(destination),
-                    rvalue,
-                } = statement
-                else {
-                    return None;
-                };
-                (*destination == local).then_some((index, rvalue))
-            })?;
-    match rvalue {
-        Rvalue::Binary {
-            op: MirBinaryOp::Add,
-            lhs,
-            rhs,
-            ty: ScalarType::I32,
-        } => {
-            if i32_constant(rhs) == Some(1) {
-                return copied_local(lhs).map(|source| (source, index));
+    let assigned = statements
+        .iter()
+        .filter_map(|statement| match statement {
+            Statement::Assign {
+                place: Place::Local(local),
+                ..
             }
-            if i32_constant(lhs) == Some(1) {
-                return copied_local(rhs).map(|source| (source, index));
-            }
-            None
-        }
-        Rvalue::Use(source) => {
-            resolve_successor_start(statements, copied_local(source)?, index, depth + 1)
-        }
-        Rvalue::Unary { .. }
-        | Rvalue::Binary { .. }
-        | Rvalue::Cast { .. }
-        | Rvalue::AddressOf(_)
-        | Rvalue::Load(_) => None,
-    }
-}
-
-fn statement_assigns_local(statement: &Statement, local: LocalId) -> bool {
-    matches!(
-        statement,
-        Statement::Assign {
-            place: Place::Local(destination),
-            ..
-        } | Statement::ZeroInit {
-            place: Place::Local(destination),
-            ..
-        } if *destination == local
-    )
+            | Statement::ZeroInit {
+                place: Place::Local(local),
+                ..
+            } => Some(*local),
+            Statement::Assign { .. } | Statement::ZeroInit { .. } | Statement::Store { .. } => None,
+        })
+        .collect::<HashSet<_>>();
+    let variables = function
+        .locals
+        .iter()
+        .map(|(local, _)| local)
+        .filter(|local| !assigned.contains(local))
+        .collect::<Vec<_>>();
+    let expression = AffineResolver::at_block_end(function, analyses.dom(), preheader)?
+        .resolve(induction, &variables)?;
+    let locals = expression.locals();
+    let [source] = locals.as_slice() else {
+        return None;
+    };
+    (expression.coeff(*source) == 1 && expression.constant_value() == 1 && *source != induction)
+        .then_some(*source)
 }
 
 #[derive(Clone)]

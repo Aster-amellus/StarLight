@@ -190,6 +190,66 @@ fn run_loop_reduce(program: &mut MirProgram) -> MirPassContext {
     ctx
 }
 
+fn add_pointwise_successor_passthroughs(program: &mut MirProgram, count: usize) {
+    let function = function_named_mut(program, "kernel");
+    let induction = function
+        .locals
+        .iter()
+        .find_map(|(local, declaration)| {
+            (declaration.name.as_deref() == Some("j")).then_some(local)
+        })
+        .unwrap_or_else(|| panic!("missing pointwise successor induction"));
+    let (block_id, statement_index, mut source) = function
+        .blocks
+        .iter()
+        .find_map(|(block_id, block)| {
+            block
+                .statements
+                .iter()
+                .enumerate()
+                .find_map(|(statement_index, statement)| {
+                    let Statement::Assign {
+                        place: Place::Local(destination),
+                        rvalue: Rvalue::Use(source),
+                    } = statement
+                    else {
+                        return None;
+                    };
+                    (*destination == induction)
+                        .then(|| {
+                            operand_local(source).map(|source| (block_id, statement_index, source))
+                        })
+                        .flatten()
+                })
+        })
+        .unwrap_or_else(|| panic!("missing pointwise successor seed"));
+    let mut passthroughs = Vec::new();
+    for index in 0..count {
+        let local = function.locals.push(LocalDecl {
+            name: Some(format!("pointwise_passthrough_{index}")),
+            ty: MirType::I32,
+            object: None,
+            kind: LocalKind::Temp,
+        });
+        passthroughs.push(Statement::Assign {
+            place: Place::Local(local),
+            rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(source)))),
+        });
+        source = local;
+    }
+    let block = function
+        .blocks
+        .get_mut(block_id)
+        .unwrap_or_else(|| panic!("missing pointwise successor preheader"));
+    let Statement::Assign { rvalue, .. } = &mut block.statements[statement_index] else {
+        panic!("pointwise successor seed is not an assignment");
+    };
+    *rvalue = Rvalue::Use(Operand::Copy(Box::new(Place::Local(source))));
+    block
+        .statements
+        .splice(statement_index..statement_index, passthroughs);
+}
+
 fn program_shape(program: &MirProgram) -> ProgramShape {
     ProgramShape {
         blocks: program
@@ -1317,6 +1377,23 @@ fn unroll_and_jam_groups_triangular_pointwise_rows_with_one_shared_load() {
         4,
         "each destination stream needs a lane-private address local so loop-reduce can form four unit-stride cursors"
     );
+}
+
+#[test]
+fn unroll_and_jam_accepts_deep_pointwise_successor_copy_chain() {
+    let mut program = prepare_update_store_program(TRIANGULAR_POINTWISE_NEST);
+    add_pointwise_successor_passthroughs(&mut program, 6);
+
+    let ctx = run_unroll_and_jam(&mut program);
+
+    assert_eq!(
+        ctx.stats
+            .counter("loop-unroll-and-jam", "pointwise_rewrites"),
+        1
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("deep-copy pointwise MIR failed verification: {err}");
+    }
 }
 
 #[test]
