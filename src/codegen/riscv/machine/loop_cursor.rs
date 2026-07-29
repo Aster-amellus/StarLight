@@ -93,17 +93,16 @@ struct SplitLoopCursorCandidate {
 }
 
 #[derive(Debug, Clone)]
-struct RegionalSplitLoop {
+struct SplitLoopShape {
     header: MachineBlockId,
     control: MachineBlockId,
     latch: MachineBlockId,
-    preheader: MachineBlockId,
     blocks: BTreeSet<MachineBlockId>,
 }
 
-/// Control locations shared by the direct split-latch and regional matchers.
-/// Each matcher proves its own CFG shape before constructing these facts; the
-/// common candidate builder only proves scalar-IV and cursor recurrences.
+/// Canonical control locations shared by every split-latch loop shape. CFG
+/// discovery proves the region, while construction here proves the common
+/// control tail, preheader, scalar-IV, and cursor recurrences.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SplitControlShape {
     control: MachineBlockId,
@@ -184,24 +183,13 @@ pub fn eliminate_machine_loop_control_iv(function: &mut MachineFunction) -> Mach
         };
         stats.candidates_seen += 1;
 
-        let baseline = function.clone();
-        if !rewrite_candidate(function, candidate) {
-            *function = baseline;
-            stats.rejected_cfg += 1;
-            continue;
-        }
-
         let pressure_blocks = [candidate.preheader, candidate.loop_block];
-        let baseline_pressure = peak_register_pressure(&baseline, &pressure_blocks);
-        let candidate_pressure = peak_register_pressure(function, &pressure_blocks);
-        let pressure_limit = INT_ALLOCATABLE_GREEDY
-            .len()
-            .saturating_sub(INT_PRESSURE_RESERVE);
-        if candidate_pressure.int > pressure_limit
-            || candidate_pressure.float > baseline_pressure.float
-        {
-            *function = baseline;
-            stats.rejected_pressure += 1;
+        if !rewrite_under_pressure_limit(
+            function,
+            &pressure_blocks,
+            |function| rewrite_candidate(function, candidate),
+            &mut stats,
+        ) {
             continue;
         }
 
@@ -221,14 +209,19 @@ pub fn eliminate_machine_loop_control_iv(function: &mut MachineFunction) -> Mach
         .blocks
         .iter()
         .filter_map(|(body, _)| {
-            unique_split_copy_latch(function, &predecessors, body).map(|latch| (body, latch))
+            unique_split_copy_latch(function, &predecessors, body).map(|latch| SplitLoopShape {
+                header: body,
+                control: body,
+                latch,
+                blocks: BTreeSet::from([body, latch]),
+            })
         })
         .collect::<Vec<_>>();
-    for (body, latch) in split_loops {
+    for loop_shape in split_loops {
         stats.loops_seen += 1;
         let predecessors = machine_block_predecessors(function);
         let summaries = summarize_vregs(function);
-        let candidate = match find_split_candidate(function, &predecessors, &summaries, body, latch)
+        let candidate = match find_split_candidate(function, &predecessors, &summaries, &loop_shape)
         {
             Ok(candidate) => candidate,
             Err(reject) => {
@@ -238,24 +231,13 @@ pub fn eliminate_machine_loop_control_iv(function: &mut MachineFunction) -> Mach
         };
         stats.candidates_seen += 1;
 
-        let baseline = function.clone();
-        if !rewrite_split_candidate(function, candidate) {
-            *function = baseline;
-            stats.rejected_cfg += 1;
-            continue;
-        }
-
         let pressure_blocks = [candidate.preheader, candidate.body, candidate.latch];
-        let baseline_pressure = peak_register_pressure(&baseline, &pressure_blocks);
-        let candidate_pressure = peak_register_pressure(function, &pressure_blocks);
-        let pressure_limit = INT_ALLOCATABLE_GREEDY
-            .len()
-            .saturating_sub(INT_PRESSURE_RESERVE);
-        if candidate_pressure.int > pressure_limit
-            || candidate_pressure.float > baseline_pressure.float
-        {
-            *function = baseline;
-            stats.rejected_pressure += 1;
+        if !rewrite_under_pressure_limit(
+            function,
+            &pressure_blocks,
+            |function| rewrite_split_candidate(function, candidate),
+            &mut stats,
+        ) {
             continue;
         }
 
@@ -277,40 +259,25 @@ pub fn eliminate_machine_loop_control_iv(function: &mut MachineFunction) -> Mach
         stats.loops_seen += 1;
         let predecessors = machine_block_predecessors(function);
         let summaries = summarize_vregs(function);
-        let candidate = match find_regional_split_candidate(
-            function,
-            &predecessors,
-            &summaries,
-            &loop_region,
-        ) {
-            Ok(candidate) => candidate,
-            Err(reject) => {
-                record_reject(&mut stats, reject);
-                continue;
-            }
-        };
+        let candidate =
+            match find_split_candidate(function, &predecessors, &summaries, &loop_region) {
+                Ok(candidate) => candidate,
+                Err(reject) => {
+                    record_reject(&mut stats, reject);
+                    continue;
+                }
+            };
         stats.candidates_seen += 1;
 
-        let baseline = function.clone();
-        if !rewrite_split_candidate(function, candidate) {
-            *function = baseline;
-            stats.rejected_cfg += 1;
-            continue;
-        }
-
         let mut pressure_blocks = Vec::with_capacity(loop_region.blocks.len() + 1);
-        pressure_blocks.push(loop_region.preheader);
+        pressure_blocks.push(candidate.preheader);
         pressure_blocks.extend(loop_region.blocks.iter().copied());
-        let baseline_pressure = peak_register_pressure(&baseline, &pressure_blocks);
-        let candidate_pressure = peak_register_pressure(function, &pressure_blocks);
-        let pressure_limit = INT_ALLOCATABLE_GREEDY
-            .len()
-            .saturating_sub(INT_PRESSURE_RESERVE);
-        if candidate_pressure.int > pressure_limit
-            || candidate_pressure.float > baseline_pressure.float
-        {
-            *function = baseline;
-            stats.rejected_pressure += 1;
+        if !rewrite_under_pressure_limit(
+            function,
+            &pressure_blocks,
+            |function| rewrite_split_candidate(function, candidate),
+            &mut stats,
+        ) {
             continue;
         }
 
@@ -322,6 +289,33 @@ pub fn eliminate_machine_loop_control_iv(function: &mut MachineFunction) -> Mach
     }
 
     stats
+}
+
+fn rewrite_under_pressure_limit(
+    function: &mut MachineFunction,
+    pressure_blocks: &[MachineBlockId],
+    rewrite: impl FnOnce(&mut MachineFunction) -> bool,
+    stats: &mut MachineLoopCursorStats,
+) -> bool {
+    let baseline = function.clone();
+    if !rewrite(function) {
+        *function = baseline;
+        stats.rejected_cfg += 1;
+        return false;
+    }
+
+    let baseline_pressure = peak_register_pressure(&baseline, pressure_blocks);
+    let candidate_pressure = peak_register_pressure(function, pressure_blocks);
+    let pressure_limit = INT_ALLOCATABLE_GREEDY
+        .len()
+        .saturating_sub(INT_PRESSURE_RESERVE);
+    if candidate_pressure.int > pressure_limit || candidate_pressure.float > baseline_pressure.float
+    {
+        *function = baseline;
+        stats.rejected_pressure += 1;
+        return false;
+    }
+    true
 }
 
 fn find_candidate(
@@ -522,7 +516,7 @@ fn copy_only_latch_target(
     parse_zero_jump(jump)
 }
 
-fn collect_regional_split_loops(function: &MachineFunction) -> Vec<RegionalSplitLoop> {
+fn collect_regional_split_loops(function: &MachineFunction) -> Vec<SplitLoopShape> {
     let Some(cfg) = MachineCfgFacts::new(function) else {
         return Vec::new();
     };
@@ -537,7 +531,7 @@ fn regional_split_loop(
     cfg: &MachineCfgFacts,
     predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
     latch: MachineBlockId,
-) -> Option<RegionalSplitLoop> {
+) -> Option<SplitLoopShape> {
     let header = copy_only_latch_target(function, latch)?;
     let [control] = predecessors.get(&latch)?.as_slice() else {
         return None;
@@ -627,11 +621,10 @@ fn regional_split_loop(
         return None;
     }
 
-    Some(RegionalSplitLoop {
+    Some(SplitLoopShape {
         header,
         control: *control,
         latch,
-        preheader: *preheader,
         blocks,
     })
 }
@@ -679,13 +672,22 @@ fn regional_loop_is_acyclic_without_backedge(
     visited == blocks.len()
 }
 
-fn find_regional_split_candidate(
+fn find_split_candidate(
     function: &MachineFunction,
     predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
     summaries: &BTreeMap<u32, VRegSummary>,
-    loop_region: &RegionalSplitLoop,
+    loop_shape: &SplitLoopShape,
 ) -> Result<SplitLoopCursorCandidate, Reject> {
-    if loop_region.blocks.iter().any(|block| {
+    if loop_shape.header == loop_shape.latch
+        || !loop_shape.blocks.contains(&loop_shape.header)
+        || !loop_shape.blocks.contains(&loop_shape.control)
+        || !loop_shape.blocks.contains(&loop_shape.latch)
+        || predecessors.get(&loop_shape.latch).map(Vec::as_slice) != Some(&[loop_shape.control])
+        || copy_only_latch_target(function, loop_shape.latch) != Some(loop_shape.header)
+    {
+        return Err(Reject::Cfg);
+    }
+    if loop_shape.blocks.iter().any(|block| {
         function
             .blocks
             .get(*block)
@@ -693,19 +695,17 @@ fn find_regional_split_candidate(
     }) {
         return Err(Reject::Call);
     }
-    let control_data = function
-        .blocks
-        .get(loop_region.control)
-        .ok_or(Reject::Cfg)?;
+
+    let control_data = function.blocks.get(loop_shape.control).ok_or(Reject::Cfg)?;
     let [bottom_branch_index, latch_jump_index] = tail_indices(control_data).ok_or(Reject::Cfg)?;
     let bottom_branch = InstLocation {
-        block: loop_region.control,
+        block: loop_shape.control,
         index: bottom_branch_index,
     };
     let (iv_next, bound, exit) =
         parse_signed_greater_equal_branch(&control_data.insts[bottom_branch_index])
             .ok_or(Reject::Control)?;
-    if parse_zero_jump(&control_data.insts[latch_jump_index]) != Some(loop_region.latch)
+    if parse_zero_jump(&control_data.insts[latch_jump_index]) != Some(loop_shape.latch)
         || control_data
             .insts
             .iter()
@@ -714,102 +714,19 @@ fn find_regional_split_candidate(
             != 2
         || !same_successors(
             explicit_block_successors(control_data),
-            vec![exit, loop_region.latch],
+            vec![exit, loop_shape.latch],
         )
-        || loop_region.blocks.contains(&exit)
-    {
-        return Err(Reject::Cfg);
-    }
-
-    let preheader_data = function
-        .blocks
-        .get(loop_region.preheader)
-        .ok_or(Reject::Cfg)?;
-    if preheader_data.insts.iter().any(MachineInst::is_call) {
-        return Err(Reject::Call);
-    }
-    let preheader_jump_index = preheader_data
-        .insts
-        .len()
-        .checked_sub(1)
-        .ok_or(Reject::Cfg)?;
-    if parse_zero_jump(&preheader_data.insts[preheader_jump_index]) != Some(loop_region.header)
-        || preheader_data
-            .insts
-            .iter()
-            .filter(|inst| inst.is_branch())
-            .count()
-            != 1
-        || explicit_block_successors(preheader_data) != [loop_region.header]
-    {
-        return Err(Reject::Cfg);
-    }
-    let preheader_anchor = InstLocation {
-        block: loop_region.preheader,
-        index: preheader_jump_index,
-    };
-
-    finish_split_candidate(
-        function,
-        predecessors,
-        summaries,
-        SplitControlShape {
-            control: loop_region.control,
-            latch: loop_region.latch,
-            preheader: loop_region.preheader,
-            preheader_anchor,
-            bottom_branch,
-            iv_next,
-            bound,
-            exit,
-        },
-    )
-}
-
-fn find_split_candidate(
-    function: &MachineFunction,
-    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
-    summaries: &BTreeMap<u32, VRegSummary>,
-    body: MachineBlockId,
-    latch: MachineBlockId,
-) -> Result<SplitLoopCursorCandidate, Reject> {
-    if !is_split_copy_latch(function, predecessors, body, latch) {
-        return Err(Reject::Cfg);
-    }
-    let body_data = function.blocks.get(body).ok_or(Reject::Cfg)?;
-    let latch_data = function.blocks.get(latch).ok_or(Reject::Cfg)?;
-    if body_data.insts.iter().any(MachineInst::is_call)
-        || latch_data.insts.iter().any(MachineInst::is_call)
-    {
-        return Err(Reject::Call);
-    }
-
-    let [bottom_branch_index, latch_jump_index] = tail_indices(body_data).ok_or(Reject::Cfg)?;
-    let bottom_branch = InstLocation {
-        block: body,
-        index: bottom_branch_index,
-    };
-    let (iv_next, bound, exit) =
-        parse_signed_greater_equal_branch(&body_data.insts[bottom_branch_index])
-            .ok_or(Reject::Control)?;
-    if parse_zero_jump(&body_data.insts[latch_jump_index]) != Some(latch)
-        || body_data
-            .insts
-            .iter()
-            .filter(|inst| inst.is_branch())
-            .count()
-            != 2
-        || !same_successors(explicit_block_successors(body_data), vec![exit, latch])
+        || loop_shape.blocks.contains(&exit)
     {
         return Err(Reject::Cfg);
     }
 
     let outside_predecessors = predecessors
-        .get(&body)
+        .get(&loop_shape.header)
         .into_iter()
         .flatten()
         .copied()
-        .filter(|predecessor| *predecessor != latch)
+        .filter(|predecessor| !loop_shape.blocks.contains(predecessor))
         .collect::<Vec<_>>();
     let [preheader] = outside_predecessors.as_slice() else {
         return Err(Reject::Cfg);
@@ -823,14 +740,14 @@ fn find_split_candidate(
         .len()
         .checked_sub(1)
         .ok_or(Reject::Cfg)?;
-    if parse_zero_jump(&preheader_data.insts[preheader_jump_index]) != Some(body)
+    if parse_zero_jump(&preheader_data.insts[preheader_jump_index]) != Some(loop_shape.header)
         || preheader_data
             .insts
             .iter()
             .filter(|inst| inst.is_branch())
             .count()
             != 1
-        || explicit_block_successors(preheader_data) != [body]
+        || explicit_block_successors(preheader_data) != [loop_shape.header]
     {
         return Err(Reject::Cfg);
     }
@@ -844,8 +761,8 @@ fn find_split_candidate(
         predecessors,
         summaries,
         SplitControlShape {
-            control: body,
-            latch,
+            control: loop_shape.control,
+            latch: loop_shape.latch,
             preheader: *preheader,
             preheader_anchor,
             bottom_branch,
