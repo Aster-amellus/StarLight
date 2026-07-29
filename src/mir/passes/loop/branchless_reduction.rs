@@ -4,7 +4,7 @@ use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::Cfg;
 use crate::mir::core::expr::{binary_i32, copy_local, unary_i32};
-use crate::mir::core::liveness::IntegerPressureAnalysis;
+use crate::mir::core::liveness::LocalLiveness;
 use crate::mir::core::visit::{visit_statement_use_locals, visit_terminator_use_locals};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -249,7 +249,7 @@ fn optimize_function(
                 counters.reject(Reject::Overlap);
                 continue;
             }
-            // PERF: IntegerPressureAnalysis solves whole-function liveness.
+            // PERF: LocalLiveness solves whole-function liveness.
             // Delay it until every legality check succeeds, solve it once per
             // function, and cache each loop query. A no-op fixed-point round
             // therefore performs no pressure solve.
@@ -259,7 +259,7 @@ fn optimize_function(
                 counters.inc("pressure_checks");
                 let analysis = pressure_analysis.get_or_insert_with(|| {
                     counters.inc("pressure_solves");
-                    IntegerPressureAnalysis::new(function, cfg)
+                    LocalLiveness::new(function, cfg)
                 });
                 let pressure = analysis.peak_in_blocks(function, &loop_blocks);
                 pressure_by_loop.insert(loop_id, pressure);

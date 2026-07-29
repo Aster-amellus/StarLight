@@ -4,7 +4,7 @@ use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::analysis::{Cfg, LoopInfo, NaturalLoop};
-use crate::mir::core::liveness::local_read_before_definition_from;
+use crate::mir::core::liveness::LocalLiveness;
 use crate::mir::core::loop_facts::LoopRegion;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -47,6 +47,7 @@ fn optimize_function(
     analyses: &AnalysisSnapshot,
     counters: &mut PassCounters,
 ) -> Result<ChangeSet, CompileError> {
+    let mut liveness = None;
     for natural_loop in &analyses.loops().loops {
         counters.inc("loops_seen");
         let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
@@ -57,6 +58,7 @@ fn optimize_function(
             analyses.loops(),
             natural_loop,
             &loop_blocks,
+            &mut liveness,
         ) {
             let tightened_bound = rewrite.tightens_bound();
             apply_rewrite(function, rewrite)?;
@@ -132,6 +134,7 @@ fn find_tail_exit_rewrite(
     loop_info: &LoopInfo,
     natural_loop: &NaturalLoop,
     loop_blocks: &HashSet<BasicBlockId>,
+    liveness: &mut Option<LocalLiveness>,
 ) -> Option<TailExitRewrite> {
     for block_id in &natural_loop.blocks {
         let block = function.blocks.get(*block_id)?;
@@ -176,10 +179,11 @@ fn find_tail_exit_rewrite(
         {
             continue;
         }
+        let live_out = liveness.get_or_insert_with(|| LocalLiveness::new(function, cfg));
         if skip_path
             .assigned
             .iter()
-            .any(|local| local_read_before_definition_from(function, loop_exit.exit, *local))
+            .any(|local| live_out.is_live_in(loop_exit.exit, *local))
         {
             continue;
         }
@@ -207,6 +211,7 @@ fn find_tail_exit_rewrite(
             guard,
             loop_exit,
             strict_shape,
+            liveness,
         ) {
             return Some(TailExitRewrite::TightenBound(rewrite));
         }
@@ -367,6 +372,7 @@ fn find_tight_bound_rewrite(
     guard: TailGuard,
     loop_exit: LoopExit,
     strict_shape: StrictTailShape,
+    liveness: &mut Option<LocalLiveness>,
 ) -> Option<TightBoundRewrite> {
     let mut inner_loop = None;
     for candidate in &loop_info.loops {
@@ -387,14 +393,11 @@ fn find_tight_bound_rewrite(
     // The tight-bound form removes the guard comparison. Its temporary is
     // normally consumed only by the switch, but reject unusual MIR that also
     // observes the value on the body or exit path.
+    let live_out = liveness.get_or_insert_with(|| LocalLiveness::new(function, cfg));
     if alias
         .precise_place_key(&Place::Local(strict_shape.guard_condition))
         .is_none()
-        || local_read_before_definition_from(
-            function,
-            guard.body_target,
-            strict_shape.guard_condition,
-        )
+        || live_out.is_live_in(guard.body_target, strict_shape.guard_condition)
     {
         return None;
     }

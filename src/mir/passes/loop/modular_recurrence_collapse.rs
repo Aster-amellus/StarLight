@@ -5,7 +5,7 @@ use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::{Cfg, NaturalLoop};
 use crate::mir::core::cfg::terminator_edges;
 use crate::mir::core::expr::place_root_local;
-use crate::mir::core::liveness::local_read_before_definition_from;
+use crate::mir::core::liveness::LocalLiveness;
 use crate::mir::core::visit::statement_defines_local;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -57,6 +57,7 @@ fn optimize_function(
     analyses: &AnalysisSnapshot,
     counters: &mut PassCounters,
 ) -> Result<ChangeSet, CompileError> {
+    let mut liveness = None;
     for natural_loop in &analyses.loops().loops {
         counters.inc("loops_seen");
 
@@ -70,7 +71,7 @@ fn optimize_function(
             continue;
         }
 
-        match prove_rewrite(function, analyses, shape) {
+        match prove_rewrite(function, analyses, shape, &mut liveness) {
             Ok(rewrite) => {
                 let repair_count = usize::from(rewrite.live_remainder)
                     + usize::from(rewrite.live_induction)
@@ -262,6 +263,7 @@ fn prove_rewrite(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
     shape: RecurrenceShape,
+    liveness: &mut Option<LocalLiveness>,
 ) -> Result<CollapseRewrite, CollapseReject> {
     // For a self-edge the executable loop body is exactly the header. Derive
     // its outside predecessor directly instead of relying on the natural-loop
@@ -371,24 +373,17 @@ fn prove_rewrite(
     // The pre-remainder add from the final original iteration is not uniquely
     // recoverable from the final remainder. Other loop-defined values have an
     // exact closed form and are repaired only when the exit actually reads them.
-    if local_read_before_definition_from(function, shape.exit, shape.add_temp) {
+    let liveness = liveness.get_or_insert_with(|| LocalLiveness::new(function, analyses.cfg()));
+    if liveness.is_live_in(shape.exit, shape.add_temp) {
         return Err(CollapseReject::LiveAddTemp);
     }
 
     Ok(CollapseRewrite {
         shape,
-        live_remainder: local_read_before_definition_from(
-            function,
-            shape.exit,
-            shape.remainder_temp,
-        ),
-        live_induction: local_read_before_definition_from(function, shape.exit, shape.induction),
-        live_next_induction: local_read_before_definition_from(
-            function,
-            shape.exit,
-            shape.next_induction,
-        ),
-        live_condition: local_read_before_definition_from(function, shape.exit, shape.condition),
+        live_remainder: liveness.is_live_in(shape.exit, shape.remainder_temp),
+        live_induction: liveness.is_live_in(shape.exit, shape.induction),
+        live_next_induction: liveness.is_live_in(shape.exit, shape.next_induction),
+        live_condition: liveness.is_live_in(shape.exit, shape.condition),
     })
 }
 

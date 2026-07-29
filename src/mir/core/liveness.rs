@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 
 use crate::mir::analysis::Cfg;
-use crate::mir::core::cfg::unique_terminator_successors;
 use crate::mir::core::visit::{visit_statement_use_locals, visit_terminator_use_locals};
 use crate::mir::{BasicBlockId, LocalId, MirFunction, MirType, Place, Statement, Terminator};
 
@@ -23,70 +22,22 @@ pub(crate) fn peak_integer_pressure(
     cfg: &Cfg,
     measured_blocks: &HashSet<BasicBlockId>,
 ) -> usize {
-    IntegerPressureAnalysis::new(function, cfg).peak_in_blocks(function, measured_blocks)
+    LocalLiveness::new(function, cfg).peak_in_blocks(function, measured_blocks)
 }
 
-/// Reports whether the incoming value of `local` can be read before a
-/// path-local definition on any path starting at `start`.
+/// Reusable whole-function scalar-local liveness.
 ///
-/// This is the MIR equivalent of asking whether a loop-defined scalar is live
-/// through an exit. A call destination defines its local after evaluating the
-/// call arguments and before control reaches the normal target.
-pub(crate) fn local_read_before_definition_from(
-    function: &MirFunction,
-    start: BasicBlockId,
-    local: LocalId,
-) -> bool {
-    let mut worklist = vec![start];
-    let mut visited = HashSet::new();
-    while let Some(block_id) = worklist.pop() {
-        if !visited.insert(block_id) {
-            continue;
-        }
-        let Some(block) = function.blocks.get(block_id) else {
-            return true;
-        };
-        let mut defined = false;
-        for statement in &block.statements {
-            let mut reads_local = false;
-            visit_statement_use_locals(statement, &mut |used| reads_local |= used == local);
-            if reads_local {
-                return true;
-            }
-            if statement_defined_local(statement) == Some(local) {
-                defined = true;
-                break;
-            }
-        }
-        if defined {
-            continue;
-        }
-
-        let mut reads_local = false;
-        visit_terminator_use_locals(&block.terminator, &mut |used| reads_local |= used == local);
-        if reads_local {
-            return true;
-        }
-        if terminator_defined_local(&block.terminator) == Some(local) {
-            continue;
-        }
-        worklist.extend(unique_terminator_successors(&block.terminator));
-    }
-    false
-}
-
-/// Reusable whole-function liveness behind MIR integer-pressure gates.
-///
-/// Building live-in/live-out sets requires a fixed point over the complete
-/// CFG, while measuring another loop only needs a local reverse walk. Passes
-/// with multiple candidates should build this once and query each region.
+/// The same fixed point serves loop-closed live-out queries and MIR
+/// integer-pressure gates. A call's arguments are uses in the call block and
+/// its destination is a definition before the normal successor, so an
+/// incoming destination value remains live only when an argument reads it.
 /// Every query must use the same, still-unmodified function and CFG that were
-/// supplied to [`IntegerPressureAnalysis::new`].
-pub(crate) struct IntegerPressureAnalysis {
+/// supplied to [`LocalLiveness::new`].
+pub(crate) struct LocalLiveness {
     liveness: Vec<BlockLocalLiveness>,
 }
 
-impl IntegerPressureAnalysis {
+impl LocalLiveness {
     pub(crate) fn new(function: &MirFunction, cfg: &Cfg) -> Self {
         let mut liveness = function
             .blocks
@@ -153,6 +104,12 @@ impl IntegerPressureAnalysis {
         }
 
         Self { liveness }
+    }
+
+    pub(crate) fn is_live_in(&self, block: BasicBlockId, local: LocalId) -> bool {
+        self.liveness
+            .get(block.raw() as usize)
+            .is_none_or(|data| data.live_in.contains(&local))
     }
 
     pub(crate) fn peak_in_blocks(
@@ -243,7 +200,9 @@ mod tests {
         Terminator,
     };
 
-    use super::local_read_before_definition_from;
+    use crate::mir::analysis::Cfg;
+
+    use super::LocalLiveness;
 
     #[test]
     fn call_destination_kills_the_incoming_value_after_argument_reads() {
@@ -279,11 +238,9 @@ mod tests {
             entry: BasicBlockId::from_raw(0),
         };
 
-        assert!(!local_read_before_definition_from(
-            &function,
-            function.entry,
-            value
-        ));
+        let cfg = Cfg::new(&function);
+        let liveness = LocalLiveness::new(&function, &cfg);
+        assert!(!liveness.is_live_in(function.entry, value));
 
         let Some(entry) = function.blocks.get_mut(function.entry) else {
             panic!("missing entry block");
@@ -292,10 +249,8 @@ mod tests {
             panic!("expected call entry");
         };
         args.push(Operand::Copy(Box::new(Place::Local(value))));
-        assert!(local_read_before_definition_from(
-            &function,
-            function.entry,
-            value
-        ));
+        let cfg = Cfg::new(&function);
+        let liveness = LocalLiveness::new(&function, &cfg);
+        assert!(liveness.is_live_in(function.entry, value));
     }
 }

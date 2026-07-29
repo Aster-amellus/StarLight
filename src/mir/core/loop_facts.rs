@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::error::CompileError;
 use crate::mir::analysis::{Cfg, LoopInfo, NaturalLoop};
 use crate::mir::core::cfg::{EdgeRef, terminator_edges};
+use crate::mir::core::liveness::LocalLiveness;
 use crate::mir::{
     BasicBlockId, LocalId, MirFunction, Operand, Place, Rvalue, Statement, Terminator,
 };
@@ -109,6 +110,12 @@ impl LoopRegion {
                 .iter()
                 .all(|predecessor| self.blocks.contains(predecessor))
         })
+    }
+
+    pub(crate) fn is_local_live_out(&self, liveness: &LocalLiveness, local: LocalId) -> bool {
+        self.exit_edges
+            .iter()
+            .any(|edge| liveness.is_live_in(edge.to, local))
     }
 
     pub fn has_single_external_entry(

@@ -4,7 +4,7 @@ use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::core::expr::place_root_local;
-use crate::mir::core::liveness::local_read_before_definition_from;
+use crate::mir::core::liveness::LocalLiveness;
 use crate::mir::core::loop_shape::unique_goto_preheader;
 use crate::mir::core::visit::statement_defines_local;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
@@ -152,6 +152,7 @@ fn optimize_function(
 ) -> Result<ChangeSet, CompileError> {
     let mut occupied_blocks = HashSet::new();
     let mut candidates = Vec::new();
+    let mut liveness = None;
 
     for natural_loop in &analyses.loops().loops {
         counters.inc("loops_seen");
@@ -170,7 +171,7 @@ fn optimize_function(
             continue;
         }
 
-        if let Err(reason) = prove_candidate(function, analyses, candidate) {
+        if let Err(reason) = prove_candidate(function, analyses, candidate, &mut liveness) {
             counters.reject(reason);
             continue;
         }
@@ -453,6 +454,7 @@ fn prove_candidate(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
     candidate: Candidate,
+    liveness: &mut Option<LocalLiveness>,
 ) -> Result<(), Reject> {
     if candidate
         .mutated_blocks()
@@ -516,12 +518,14 @@ fn prove_candidate(
     // Every loop-defined value except the closed-form accumulator has a
     // different exit value from its entry value. Reject rather than silently
     // exposing the entry value or reconstructing only a subset of those
-    // states. The path walk stops at the first redefining statement.
+    // states. Liveness propagation stops across a block that redefines it
+    // before use.
+    let liveness = liveness.get_or_insert_with(|| LocalLiveness::new(function, analyses.cfg()));
     if candidate
         .defined_locals
         .into_iter()
         .filter(|local| *local != candidate.accumulator)
-        .any(|local| local_read_before_definition_from(function, candidate.exit, local))
+        .any(|local| liveness.is_live_in(candidate.exit, local))
     {
         return Err(Reject::LiveOut);
     }
