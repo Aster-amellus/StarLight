@@ -277,6 +277,33 @@ fn modular_recurrence_collapse_accepts_independent_update_reordering() {
 }
 
 #[test]
+fn modular_recurrence_collapse_ignores_dead_local_copy() {
+    let (mut program, locals) =
+        modular_recurrence_program(2047, 128, 65535, ModularRecurrenceExit::Recurrence);
+    let function = &mut program.functions[0];
+    let dead_copy = push_temp_i32_local(&mut function.locals, "dead_copy");
+    test_block_mut(function, 1).statements.insert(
+        2,
+        Statement::Assign {
+            place: Place::Local(dead_copy),
+            rvalue: Rvalue::Use(copy_local(locals.recurrence)),
+        },
+    );
+
+    let ctx = run_named_o1_pass(&mut program, "loop-modular-recurrence-collapse");
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        ctx.stats
+            .counter("loop-modular-recurrence-collapse", "collapsed_loops"),
+        1
+    );
+    assert_eq!(program.functions[0].blocks.len(), 4);
+}
+
+#[test]
 fn modular_recurrence_collapse_accepts_unique_guarded_entry_edge() {
     let (mut program, _) =
         modular_recurrence_program(2047, 128, 65535, ModularRecurrenceExit::Recurrence);

@@ -6,11 +6,12 @@ use crate::mir::analysis::range::IntRangeFact;
 use crate::mir::analysis::scev::{ScevModRec, ScevValue};
 use crate::mir::core::cfg::terminator_edges;
 use crate::mir::core::expr::{
-    assign_copy, assign_i32_binary, assign_i32_const, const_i32, copied_local as operand_local,
-    copy_local,
+    assign_copy, assign_i32_binary, assign_i32_const, assigned_copy, const_i32,
+    copied_local as operand_local, copy_local,
 };
 use crate::mir::core::loop_facts::{LoopExitFacts, LoopRegion};
 use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm};
+use crate::mir::core::visit::LocalAccessCounts;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
@@ -61,6 +62,7 @@ fn optimize_function(
     counters: &mut PassCounters,
 ) -> Result<ChangeSet, CompileError> {
     let mut exit_facts = None;
+    let local_counts = LocalAccessCounts::analyze(function);
     for natural_loop in &analyses.loops().loops {
         counters.inc("loops_seen");
 
@@ -75,7 +77,7 @@ fn optimize_function(
             .scev()
             .loop_modular_recs(function, latch)
             .into_iter()
-            .find_map(|recurrence| discover_shape(function, &control, &recurrence))
+            .find_map(|recurrence| discover_shape(function, &control, &recurrence, &local_counts))
         else {
             continue;
         };
@@ -121,6 +123,7 @@ fn discover_shape(
     function: &MirFunction,
     control: &CountedLoop,
     recurrence: &ScevModRec,
+    local_counts: &LocalAccessCounts,
 ) -> Option<RecurrenceShape> {
     if control.header != control.latch
         || control.body != control.header
@@ -161,8 +164,20 @@ fn discover_shape(
         .copied()
         .chain(std::iter::once(control.comparison_statement))
         .collect::<HashSet<_>>();
-    if covered.len() != block.statements.len()
-        || covered.iter().any(|index| *index >= block.statements.len())
+    if covered.iter().any(|index| *index >= block.statements.len()) {
+        return None;
+    }
+    if !block
+        .statements
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !covered.contains(index))
+        .all(|(_, statement)| {
+            assigned_copy(statement).is_some_and(|(destination, _)| {
+                local_counts.definition_count(destination) == 1
+                    && local_counts.use_count(destination) == 0
+            })
+        })
     {
         return None;
     }
