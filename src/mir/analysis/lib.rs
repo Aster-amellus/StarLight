@@ -3,6 +3,7 @@ pub mod alias;
 pub mod dependence;
 pub mod loop_access;
 pub mod loop_nest;
+pub mod memory_effects;
 pub mod memory_ssa;
 pub mod range;
 pub mod scev;

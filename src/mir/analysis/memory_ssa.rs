@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::mir::analysis::alias::{AliasFacts, MemoryBase, MemoryKey};
+use crate::mir::analysis::alias::{AliasFacts, MemoryClobber, MemoryKey};
 use crate::mir::core::cfg::unique_terminator_successors;
 use crate::mir::{
     BasicBlock, BasicBlockId, MirFunction, Operand, Place, Rvalue, Statement, Terminator,
@@ -85,9 +85,17 @@ pub enum MemoryAccessKind {
         stamp: MemoryStamp,
     },
     Def {
-        key: Option<MemoryKey>,
-        clobbers_unknown: bool,
+        clobber: MemoryClobber,
     },
+}
+
+impl MemoryAccessKind {
+    pub fn key(&self) -> Option<&MemoryKey> {
+        match self {
+            Self::Use { key, .. } => key.as_ref(),
+            Self::Def { clobber } => clobber.exact_key(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -269,9 +277,10 @@ impl MemorySsaLite {
         expected_key: &MemoryKey,
     ) -> Option<ReachingMemoryDef> {
         self.accesses_at(location).find_map(|access| {
-            let MemoryAccessKind::Def { key: Some(key), .. } = &access.kind else {
+            let MemoryAccessKind::Def { clobber } = &access.kind else {
                 return None;
             };
+            let key = clobber.exact_key()?;
             (key == expected_key).then_some(ReachingMemoryDef::Access(access.id))
         })
     }
@@ -360,7 +369,7 @@ impl<'a> MemoryEventBuilder<'a> {
             Statement::Store { address, value, .. } => {
                 self.collect_operand_read(address, location);
                 self.collect_operand_read(value, location);
-                self.push_def(location, self.alias.precise_address_key(address), true);
+                self.push_def(location, self.alias.address_clobber(address));
             }
             Statement::ZeroInit { place, .. } => self.collect_place_write(place, location),
         }
@@ -376,7 +385,7 @@ impl<'a> MemoryEventBuilder<'a> {
                 for arg in args {
                     self.collect_operand_read(arg, location);
                 }
-                self.push_def(location, None, true);
+                self.push_def(location, MemoryClobber::Unknown);
                 if let Some(destination) = destination {
                     self.collect_place_write(destination, location);
                 }
@@ -414,9 +423,7 @@ impl<'a> MemoryEventBuilder<'a> {
 
     fn collect_place_write(&mut self, place: &Place, location: MemoryLocation) {
         self.collect_place_address_inputs(place, location);
-        let key = self.write_key_for_place(place);
-        let clobbers_unknown = key.as_ref().is_none_or(key_needs_unknown_clobber);
-        self.push_def(location, key, clobbers_unknown);
+        self.push_def(location, self.alias.place_clobber(place));
     }
 
     fn collect_place_address_inputs(&mut self, place: &Place, location: MemoryLocation) {
@@ -438,12 +445,6 @@ impl<'a> MemoryEventBuilder<'a> {
             .or_else(|| self.alias.exact_place_key(place))
     }
 
-    fn write_key_for_place(&self, place: &Place) -> Option<MemoryKey> {
-        self.alias
-            .precise_place_key(place)
-            .or_else(|| self.alias.exact_place_key(place))
-    }
-
     fn push_use(&mut self, location: MemoryLocation, key: Option<MemoryKey>) {
         self.push_access(
             location,
@@ -454,19 +455,8 @@ impl<'a> MemoryEventBuilder<'a> {
         );
     }
 
-    fn push_def(
-        &mut self,
-        location: MemoryLocation,
-        key: Option<MemoryKey>,
-        clobbers_unknown: bool,
-    ) {
-        self.push_access(
-            location,
-            MemoryAccessKind::Def {
-                key,
-                clobbers_unknown,
-            },
-        );
+    fn push_def(&mut self, location: MemoryLocation, clobber: MemoryClobber) {
+        self.push_access(location, MemoryAccessKind::Def { clobber });
     }
 
     fn push_access(&mut self, location: MemoryLocation, kind: MemoryAccessKind) {
@@ -782,18 +772,14 @@ fn transfer_block_state(
 }
 
 fn transfer_access(state: &mut MemoryState, id: MemoryAccessId, kind: &MemoryAccessKind) {
-    let MemoryAccessKind::Def {
-        key,
-        clobbers_unknown,
-    } = kind
-    else {
+    let MemoryAccessKind::Def { clobber } = kind else {
         return;
     };
     let def = ReachingMemoryDef::Access(id);
-    if *clobbers_unknown {
+    if clobber.clobbers_unknown() {
         state.unknown = def;
     }
-    if let Some(key) = key {
+    if let Some(key) = clobber.exact_key() {
         state.set_key(key.clone(), def);
     }
 }
@@ -809,16 +795,6 @@ fn entry_stamp(key: Option<&MemoryKey>) -> MemoryStamp {
     MemoryStamp {
         unknown: ReachingMemoryDef::Entry,
         key: key.map(|_| ReachingMemoryDef::Entry),
-    }
-}
-
-fn key_needs_unknown_clobber(key: &MemoryKey) -> bool {
-    match key {
-        MemoryKey::Local(_) | MemoryKey::Global(_) => false,
-        MemoryKey::DerefLocal(_) | MemoryKey::ExactPlace { .. } => true,
-        MemoryKey::ConstIndex { base, .. } => {
-            matches!(base, MemoryBase::DerefLocal(_) | MemoryBase::Unknown)
-        }
     }
 }
 

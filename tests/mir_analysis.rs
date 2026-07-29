@@ -1,6 +1,7 @@
 use starlight_compiler::collection::Arena;
 use starlight_compiler::hir::{ConstValue, FunctionSig, HirType, ParamSig, ScalarType, SymbolId};
-use starlight_compiler::mir::analysis::alias::{AliasFacts, MemoryBase, MemoryKey};
+use starlight_compiler::mir::analysis::alias::{AliasFacts, MemoryBase, MemoryClobber, MemoryKey};
+use starlight_compiler::mir::analysis::memory_effects::RegionMemoryEffects;
 use starlight_compiler::mir::analysis::memory_ssa::{
     MemoryAccess, MemoryAccessKind, MemoryLocation, MemoryPhiId, MemoryPhiIncoming, MemorySsaLite,
     ReachingMemoryDef,
@@ -372,6 +373,101 @@ fn alias_facts_keep_pointer_parameter_entry_provenance_unknown() {
         AliasFacts::new(&function).address_base(&Operand::Copy(Box::new(Place::Local(pointer)))),
         MemoryBase::DerefLocal(pointer.raw())
     );
+}
+
+#[test]
+fn memory_clobbers_distinguish_exact_base_and_unknown_writes() {
+    let mut locals = Arena::new();
+    let pointer = push_local(
+        &mut locals,
+        "pointer",
+        MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+        None,
+    );
+    let global = SymbolId::from_raw(1);
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(pointer),
+            rvalue: Rvalue::AddressOf(Place::Global(global)),
+        }],
+        terminator: Terminator::Return(None),
+    });
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            ret: HirType::Void,
+            params: Vec::new(),
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+    let aliases = AliasFacts::new(&function);
+
+    assert_eq!(
+        aliases.place_clobber(&Place::Global(global)),
+        MemoryClobber::Exact {
+            key: MemoryKey::Global(global.raw()),
+            clobbers_unknown: false,
+        }
+    );
+    assert_eq!(
+        aliases.address_clobber(&Operand::Move(Box::new(Place::Local(pointer)))),
+        MemoryClobber::Base(MemoryBase::Global(global.raw()))
+    );
+    assert_eq!(
+        aliases.address_clobber(&Operand::Const(ConstValue::I32(0))),
+        MemoryClobber::Unknown
+    );
+}
+
+#[test]
+fn region_memory_effects_scan_writes_once_and_preserve_alias_precision() {
+    let mut locals = Arena::new();
+    let value = push_local(&mut locals, "value", MirType::I32, None);
+    let written = SymbolId::from_raw(1);
+    let untouched = SymbolId::from_raw(2);
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(value),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(7))),
+            },
+            Statement::Assign {
+                place: Place::Global(written),
+                rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(value)))),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            ret: HirType::Void,
+            params: Vec::new(),
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+    let aliases = AliasFacts::new(&function);
+    let effects = RegionMemoryEffects::analyze(&function, &aliases, [BasicBlockId::from_raw(0)])
+        .unwrap_or_else(|| panic!("valid block region must be analyzable"));
+    let empty = RegionMemoryEffects::analyze(&function, &aliases, [BasicBlockId::from_raw(1)])
+        .unwrap_or_else(|| panic!("valid block region must be analyzable"));
+
+    assert!(!effects.is_read_only());
+    assert!(effects.may_clobber(&aliases, &MemoryKey::Global(written.raw())));
+    assert!(!effects.may_clobber(&aliases, &MemoryKey::Global(untouched.raw())));
+    assert!(empty.is_read_only());
 }
 
 #[test]
@@ -3367,17 +3463,13 @@ fn find_memory_def<'a>(
     expected_unknown_clobber: bool,
 ) -> &'a MemoryAccess {
     for access in memory.accesses_at(location) {
-        if let MemoryAccessKind::Def {
-            key,
-            clobbers_unknown,
-        } = &access.kind
-        {
-            let key_matches = match (key.as_ref(), expected_key) {
+        if let MemoryAccessKind::Def { clobber } = &access.kind {
+            let key_matches = match (clobber.exact_key(), expected_key) {
                 (Some(actual), Some(expected)) => actual == expected,
                 (None, None) => true,
                 (Some(_), None) | (None, Some(_)) => false,
             };
-            if key_matches && *clobbers_unknown == expected_unknown_clobber {
+            if key_matches && clobber.clobbers_unknown() == expected_unknown_clobber {
                 return access;
             }
         }

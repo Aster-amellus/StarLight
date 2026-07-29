@@ -2527,10 +2527,11 @@ fn loop_scalar_global_promotion_allows_unknown_channel_def_on_noalias_global() {
         access.location == MemoryLocation::Statement { block: 2, index: 1 }
             && matches!(
                 &access.kind,
-                MemoryAccessKind::Def {
-                    key: Some(key),
-                    clobbers_unknown: true,
-                } if alias.keys_alias(&target, key) == AliasResult::NoAlias
+                MemoryAccessKind::Def { clobber }
+                    if clobber.clobbers_unknown()
+                        && clobber.exact_key().is_some_and(
+                            |key| alias.keys_alias(&target, key) == AliasResult::NoAlias
+                        )
             )
     }));
 
@@ -2585,10 +2586,11 @@ fn loop_scalar_global_promotion_rejects_unknown_channel_def_on_same_global() {
         access.location == MemoryLocation::Statement { block: 2, index: 1 }
             && matches!(
                 &access.kind,
-                MemoryAccessKind::Def {
-                    key: Some(key),
-                    clobbers_unknown: true,
-                } if alias.keys_alias(&target, key) != AliasResult::NoAlias
+                MemoryAccessKind::Def { clobber }
+                    if clobber.clobbers_unknown()
+                        && clobber.exact_key().is_some_and(
+                            |key| alias.keys_alias(&target, key) != AliasResult::NoAlias
+                        )
             )
     }));
 
@@ -14894,7 +14896,9 @@ fn exact_global_access_counts(function: &MirFunction, symbol: SymbolId) -> (usiz
         .iter()
         .fold((0, 0), |(uses, defs), access| match &access.kind {
             MemoryAccessKind::Use { key: Some(key), .. } if *key == target => (uses + 1, defs),
-            MemoryAccessKind::Def { key: Some(key), .. } if *key == target => (uses, defs + 1),
+            MemoryAccessKind::Def { clobber } if clobber.exact_key() == Some(&target) => {
+                (uses, defs + 1)
+            }
             MemoryAccessKind::Use { .. } | MemoryAccessKind::Def { .. } => (uses, defs),
         })
 }

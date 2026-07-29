@@ -382,7 +382,7 @@ fn plan_boundary(
                 access_blocks.insert(block);
                 read_blocks.insert(block);
             }
-            MemoryAccessKind::Def { key, .. } if key.as_ref() == Some(&target) => {
+            MemoryAccessKind::Def { clobber } if clobber.exact_key() == Some(&target) => {
                 access_blocks.insert(block);
             }
             MemoryAccessKind::Use { .. } | MemoryAccessKind::Def { .. } => {}
@@ -715,8 +715,11 @@ fn plan_memory_phi_preheader_seed(
                 seed_unknown = Some(stamp.unknown);
             }
             MemoryAccessKind::Use { key: Some(key), .. }
-            | MemoryAccessKind::Def { key: Some(key), .. }
                 if alias.keys_alias(target, key) == AliasResult::NoAlias => {}
+            MemoryAccessKind::Def { clobber }
+                if clobber
+                    .exact_key()
+                    .is_some_and(|key| alias.keys_alias(target, key) == AliasResult::NoAlias) => {}
             MemoryAccessKind::Use { .. } | MemoryAccessKind::Def { .. } => {
                 counters.inc("region_seed_may_alias_access");
                 return None;
@@ -818,7 +821,7 @@ fn plan_memory_phi_exit_commit(
                     return None;
                 }
             }
-            MemoryAccessKind::Def { key: Some(key), .. } if key == target => {
+            MemoryAccessKind::Def { clobber } if clobber.exact_key() == Some(target) => {
                 let MemoryLocation::Statement { index, .. } = access.location else {
                     return None;
                 };
@@ -856,9 +859,7 @@ fn plan_memory_phi_exit_commit(
         if block != exit.raw() || index > target_write_statement {
             continue;
         }
-        let key = match &access.kind {
-            MemoryAccessKind::Use { key, .. } | MemoryAccessKind::Def { key, .. } => key,
-        };
+        let key = access.kind.key();
         match key {
             Some(key) if key == target => {}
             Some(key) if alias.keys_alias(target, key) == AliasResult::NoAlias => {}
@@ -1060,10 +1061,7 @@ fn definition_seed_dominates_target_accesses(
 
     let mut seed_defs = 0usize;
     for access in memory.accesses() {
-        let key = match &access.kind {
-            MemoryAccessKind::Use { key, .. } | MemoryAccessKind::Def { key, .. } => key,
-        };
-        if key.as_ref() != Some(target) {
+        if access.kind.key() != Some(target) {
             continue;
         }
         let block = memory_location_block(access.location);
@@ -1209,11 +1207,7 @@ fn activation_target_read_precedes_write(
     let mut first_read = None;
     let mut first_write = None;
     for access in memory.accesses() {
-        let matches_target = match &access.kind {
-            MemoryAccessKind::Use { key, .. } | MemoryAccessKind::Def { key, .. } => {
-                key.as_ref() == Some(target)
-            }
-        };
+        let matches_target = access.kind.key() == Some(target);
         if !matches_target || memory_location_block(access.location) != activation {
             continue;
         }
@@ -1423,8 +1417,8 @@ fn analyze_candidate(
                     return None;
                 }
             }
-            MemoryAccessKind::Def { key, .. } => {
-                let key = key.as_ref()?;
+            MemoryAccessKind::Def { clobber } => {
+                let key = clobber.exact_key()?;
                 if key == &target {
                     candidate.writes += 1;
                     candidate.must_writes += usize::from(must_execute);
