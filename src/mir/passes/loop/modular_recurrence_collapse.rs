@@ -5,9 +5,8 @@ use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::{Cfg, NaturalLoop};
 use crate::mir::core::cfg::terminator_edges;
 use crate::mir::core::expr::place_root_local;
-use crate::mir::core::visit::{
-    statement_defines_local, statement_reads_local, terminator_reads_local,
-};
+use crate::mir::core::liveness::local_read_before_definition_from;
+use crate::mir::core::visit::statement_defines_local;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
@@ -372,16 +371,24 @@ fn prove_rewrite(
     // The pre-remainder add from the final original iteration is not uniquely
     // recoverable from the final remainder. Other loop-defined values have an
     // exact closed form and are repaired only when the exit actually reads them.
-    if local_read_before_def_from(function, shape.exit, shape.add_temp) {
+    if local_read_before_definition_from(function, shape.exit, shape.add_temp) {
         return Err(CollapseReject::LiveAddTemp);
     }
 
     Ok(CollapseRewrite {
         shape,
-        live_remainder: local_read_before_def_from(function, shape.exit, shape.remainder_temp),
-        live_induction: local_read_before_def_from(function, shape.exit, shape.induction),
-        live_next_induction: local_read_before_def_from(function, shape.exit, shape.next_induction),
-        live_condition: local_read_before_def_from(function, shape.exit, shape.condition),
+        live_remainder: local_read_before_definition_from(
+            function,
+            shape.exit,
+            shape.remainder_temp,
+        ),
+        live_induction: local_read_before_definition_from(function, shape.exit, shape.induction),
+        live_next_induction: local_read_before_definition_from(
+            function,
+            shape.exit,
+            shape.next_induction,
+        ),
+        live_condition: local_read_before_definition_from(function, shape.exit, shape.condition),
     })
 }
 
@@ -557,50 +564,6 @@ fn local_address_is_taken(function: &MirFunction, local: LocalId) -> bool {
     })
 }
 
-fn local_read_before_def_from(function: &MirFunction, start: BasicBlockId, local: LocalId) -> bool {
-    let mut stack = vec![start];
-    let mut seen = HashSet::new();
-
-    while let Some(block_id) = stack.pop() {
-        if !seen.insert(block_id) {
-            continue;
-        }
-        let Some(block) = function.blocks.get(block_id) else {
-            return true;
-        };
-        let mut killed = false;
-        for statement in &block.statements {
-            if statement_reads_local(statement, local) {
-                return true;
-            }
-            if statement_defines_local(statement, local) {
-                killed = true;
-                break;
-            }
-        }
-        if killed {
-            continue;
-        }
-        if terminator_reads_local(&block.terminator, local) {
-            return true;
-        }
-        if matches!(
-            &block.terminator,
-            Terminator::Call {
-                destination: Some(Place::Local(destination)),
-                ..
-            } if *destination == local
-        ) {
-            // A direct call result is defined before control reaches the call
-            // target, so later reads do not make the old loop value live-out.
-            continue;
-        }
-        push_successors(&block.terminator, &mut stack);
-    }
-
-    false
-}
-
 fn block_reachable_avoiding(
     cfg: &Cfg,
     start: BasicBlockId,
@@ -652,29 +615,6 @@ fn unique_self_loop_entry_predecessor(
         .filter(|edge| edge.to == header)
         .count();
     (supported_entry_terminator && entry_edges == 1).then_some(*preheader)
-}
-
-fn push_successors(terminator: &Terminator, stack: &mut Vec<BasicBlockId>) {
-    match terminator {
-        Terminator::Goto(target) | Terminator::Call { target, .. } => stack.push(*target),
-        Terminator::SwitchBool {
-            false_target,
-            true_target,
-            ..
-        } => {
-            stack.push(*false_target);
-            stack.push(*true_target);
-        }
-        Terminator::SwitchInt {
-            cases,
-            default_target,
-            ..
-        } => {
-            stack.push(*default_target);
-            stack.extend(cases.iter().map(|case| case.target));
-        }
-        Terminator::Return(_) | Terminator::Unreachable => {}
-    }
 }
 
 fn apply_rewrite(function: &mut MirFunction, rewrite: CollapseRewrite) -> Result<(), CompileError> {

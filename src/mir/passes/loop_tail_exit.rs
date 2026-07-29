@@ -4,8 +4,8 @@ use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::analysis::{Cfg, LoopInfo, NaturalLoop};
+use crate::mir::core::liveness::local_read_before_definition_from;
 use crate::mir::core::loop_facts::LoopRegion;
-use crate::mir::core::visit::{statement_reads_local, terminator_reads_local};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
@@ -179,7 +179,7 @@ fn find_tail_exit_rewrite(
         if skip_path
             .assigned
             .iter()
-            .any(|local| local_read_before_def_from(function, loop_exit.exit, *local))
+            .any(|local| local_read_before_definition_from(function, loop_exit.exit, *local))
         {
             continue;
         }
@@ -390,7 +390,11 @@ fn find_tight_bound_rewrite(
     if alias
         .precise_place_key(&Place::Local(strict_shape.guard_condition))
         .is_none()
-        || local_read_before_def_from(function, guard.body_target, strict_shape.guard_condition)
+        || local_read_before_definition_from(
+            function,
+            guard.body_target,
+            strict_shape.guard_condition,
+        )
     {
         return None;
     }
@@ -729,56 +733,6 @@ fn operand_i32(operand: &Operand) -> Option<i32> {
         Operand::Const(ConstValue::I32(value)) => Some(*value),
         Operand::Const(ConstValue::F32(_)) | Operand::Copy(_) | Operand::Move(_) => None,
     }
-}
-
-fn local_read_before_def_from(function: &MirFunction, start: BasicBlockId, local: LocalId) -> bool {
-    let mut stack = vec![start];
-    let mut seen = HashSet::new();
-    while let Some(block_id) = stack.pop() {
-        if !seen.insert(block_id) {
-            continue;
-        }
-        let Some(block) = function.blocks.get(block_id) else {
-            return true;
-        };
-        let mut defined = false;
-        for statement in &block.statements {
-            if statement_reads_local(statement, local) {
-                return true;
-            }
-            if statement_defines_local(statement, local) {
-                defined = true;
-                break;
-            }
-        }
-        if defined {
-            continue;
-        }
-        if terminator_reads_local(&block.terminator, local) {
-            return true;
-        }
-        match &block.terminator {
-            Terminator::Goto(target) | Terminator::Call { target, .. } => stack.push(*target),
-            Terminator::SwitchBool {
-                false_target,
-                true_target,
-                ..
-            } => {
-                stack.push(*false_target);
-                stack.push(*true_target);
-            }
-            Terminator::SwitchInt {
-                cases,
-                default_target,
-                ..
-            } => {
-                stack.push(*default_target);
-                stack.extend(cases.iter().map(|case| case.target));
-            }
-            Terminator::Return(_) | Terminator::Unreachable => {}
-        }
-    }
-    false
 }
 
 fn statement_defines_local(statement: &Statement, local: LocalId) -> bool {

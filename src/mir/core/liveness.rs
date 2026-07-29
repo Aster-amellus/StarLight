@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use crate::mir::analysis::Cfg;
+use crate::mir::core::cfg::unique_terminator_successors;
 use crate::mir::core::visit::{visit_statement_use_locals, visit_terminator_use_locals};
 use crate::mir::{BasicBlockId, LocalId, MirFunction, MirType, Place, Statement, Terminator};
 
@@ -23,6 +24,55 @@ pub(crate) fn peak_integer_pressure(
     measured_blocks: &HashSet<BasicBlockId>,
 ) -> usize {
     IntegerPressureAnalysis::new(function, cfg).peak_in_blocks(function, measured_blocks)
+}
+
+/// Reports whether the incoming value of `local` can be read before a
+/// path-local definition on any path starting at `start`.
+///
+/// This is the MIR equivalent of asking whether a loop-defined scalar is live
+/// through an exit. A call destination defines its local after evaluating the
+/// call arguments and before control reaches the normal target.
+pub(crate) fn local_read_before_definition_from(
+    function: &MirFunction,
+    start: BasicBlockId,
+    local: LocalId,
+) -> bool {
+    let mut worklist = vec![start];
+    let mut visited = HashSet::new();
+    while let Some(block_id) = worklist.pop() {
+        if !visited.insert(block_id) {
+            continue;
+        }
+        let Some(block) = function.blocks.get(block_id) else {
+            return true;
+        };
+        let mut defined = false;
+        for statement in &block.statements {
+            let mut reads_local = false;
+            visit_statement_use_locals(statement, &mut |used| reads_local |= used == local);
+            if reads_local {
+                return true;
+            }
+            if statement_defined_local(statement) == Some(local) {
+                defined = true;
+                break;
+            }
+        }
+        if defined {
+            continue;
+        }
+
+        let mut reads_local = false;
+        visit_terminator_use_locals(&block.terminator, &mut |used| reads_local |= used == local);
+        if reads_local {
+            return true;
+        }
+        if terminator_defined_local(&block.terminator) == Some(local) {
+            continue;
+        }
+        worklist.extend(unique_terminator_successors(&block.terminator));
+    }
+    false
 }
 
 /// Reusable whole-function liveness behind MIR integer-pressure gates.
@@ -182,4 +232,70 @@ fn integer_live_count(function: &MirFunction, live: &HashSet<LocalId>) -> usize 
                 .is_some_and(|decl| matches!(decl.ty, MirType::I32 | MirType::Pointer { .. }))
         })
         .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::collection::Arena;
+    use crate::hir::{FunctionSig, HirType, SymbolId};
+    use crate::mir::{
+        BasicBlock, BasicBlockId, LocalDecl, LocalKind, MirFunction, MirType, Operand, Place,
+        Terminator,
+    };
+
+    use super::local_read_before_definition_from;
+
+    #[test]
+    fn call_destination_kills_the_incoming_value_after_argument_reads() {
+        let mut locals = Arena::new();
+        let value = locals.push(LocalDecl {
+            name: Some("value".to_string()),
+            ty: MirType::I32,
+            object: None,
+            kind: LocalKind::Temp,
+        });
+        let mut blocks = Arena::new();
+        blocks.push(BasicBlock {
+            statements: Vec::new(),
+            terminator: Terminator::Call {
+                callee: SymbolId::from_raw(1),
+                args: Vec::new(),
+                destination: Some(Place::Local(value)),
+                target: BasicBlockId::from_raw(1),
+            },
+        });
+        blocks.push(BasicBlock {
+            statements: Vec::new(),
+            terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(value))))),
+        });
+        let mut function = MirFunction {
+            symbol: SymbolId::from_raw(0),
+            sig: FunctionSig {
+                params: Vec::new(),
+                ret: HirType::I32,
+            },
+            locals,
+            blocks,
+            entry: BasicBlockId::from_raw(0),
+        };
+
+        assert!(!local_read_before_definition_from(
+            &function,
+            function.entry,
+            value
+        ));
+
+        let Some(entry) = function.blocks.get_mut(function.entry) else {
+            panic!("missing entry block");
+        };
+        let Terminator::Call { args, .. } = &mut entry.terminator else {
+            panic!("expected call entry");
+        };
+        args.push(Operand::Copy(Box::new(Place::Local(value))));
+        assert!(local_read_before_definition_from(
+            &function,
+            function.entry,
+            value
+        ));
+    }
 }

@@ -6,6 +6,7 @@ use crate::mir::analysis::alias::{AliasFacts, MemoryBase};
 use crate::mir::analysis::scev::ScevValue;
 use crate::mir::analysis::{LoopId, NaturalLoop};
 use crate::mir::core::expr::{binary_i32, const_i32, copy_local, operand_const_i32, operand_local};
+use crate::mir::core::liveness::local_read_before_definition_from;
 use crate::mir::core::loop_facts::LoopRegion;
 use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm};
 use crate::mir::core::visit::{
@@ -263,7 +264,7 @@ fn plan_rewrite(
         .ok_or(Reject::Reset)?;
     counters.inc("rect_resets_found");
     if !iteration_scalars_are_fresh(function, analyses, &counted)
-        || assigned_locals_are_dead_on_exit(function, analyses, &counted).is_none()
+        || assigned_locals_are_dead_on_exit(function, &counted).is_none()
     {
         return Err(Reject::Scalar);
     }
@@ -1324,11 +1325,7 @@ fn transfer_defs(
     available
 }
 
-fn assigned_locals_are_dead_on_exit(
-    function: &MirFunction,
-    analyses: &AnalysisSnapshot,
-    counted: &RepeatLoop,
-) -> Option<()> {
+fn assigned_locals_are_dead_on_exit(function: &MirFunction, counted: &RepeatLoop) -> Option<()> {
     let mut assigned = BTreeSet::new();
     for block_id in &counted.blocks {
         let block = function.blocks.get(*block_id)?;
@@ -1342,44 +1339,8 @@ fn assigned_locals_are_dead_on_exit(
     }
     assigned
         .iter()
-        .all(|local| !local_read_before_definition(function, analyses, counted.exit, *local))
+        .all(|local| !local_read_before_definition_from(function, counted.exit, *local))
         .then_some(())
-}
-
-fn local_read_before_definition(
-    function: &MirFunction,
-    analyses: &AnalysisSnapshot,
-    start: BasicBlockId,
-    local: LocalId,
-) -> bool {
-    let mut pending = vec![start];
-    let mut visited = BTreeSet::new();
-    while let Some(block_id) = pending.pop() {
-        if !visited.insert(block_id) {
-            continue;
-        }
-        let Some(block) = function.blocks.get(block_id) else {
-            return true;
-        };
-        let mut redefined = false;
-        for statement in &block.statements {
-            if statement_reads_local(statement, local) {
-                return true;
-            }
-            if matches!(statement_def_place(statement), Some(Place::Local(dst)) if *dst == local) {
-                redefined = true;
-                break;
-            }
-        }
-        if redefined {
-            continue;
-        }
-        if terminator_reads_local(&block.terminator, local) {
-            return true;
-        }
-        pending.extend(analyses.cfg().successors(block_id));
-    }
-    false
 }
 
 fn local_address_is_taken(function: &MirFunction, local: LocalId) -> bool {
