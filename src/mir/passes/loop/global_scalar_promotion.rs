@@ -6,7 +6,8 @@ use crate::hir::symbol::SymbolId;
 use crate::hir::types::ScalarType;
 use crate::mir::analysis::alias::{AliasFacts, AliasResult, MemoryKey};
 use crate::mir::analysis::memory_ssa::{
-    MemoryAccessKind, MemoryLocation, MemoryPhiIncoming, MemorySsaLite, ReachingMemoryDef,
+    MemoryAccess, MemoryAccessKind, MemoryLocation, MemoryPhiIncoming, MemorySsaLite,
+    ReachingMemoryDef,
 };
 use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
 use crate::mir::core::cfg::{EdgeRef, replace_edge_slot, rewrite_targets, terminator_edges};
@@ -284,6 +285,18 @@ fn plan_loop(
     let loop_region = LoopRegion::from_natural_loop(function, cfg, natural_loop)?;
     let loop_blocks = loop_region.blocks();
     let preheader = preheader_plan(function, cfg, natural_loop, &loop_region)?;
+    // PERF: Build one O(A_loop) view instead of rescanning all function
+    // accesses for every scalar-global candidate and boundary proof.
+    let mut ordered_loop_blocks = natural_loop.blocks.clone();
+    ordered_loop_blocks.sort_by_key(|block| block.raw());
+    let mut loop_accesses = Vec::new();
+    for block in ordered_loop_blocks {
+        loop_accesses.extend(
+            memory
+                .accesses_in_block(block)?
+                .map(|access| (block, access)),
+        );
+    }
 
     // A return inside the loop has no CFG successor on which to place the
     // required writeback. This first slice rejects it rather than duplicating
@@ -318,10 +331,10 @@ fn plan_loop(
             analyze_candidate(
                 function,
                 alias,
-                memory,
                 doms,
                 natural_loop,
                 &loop_blocks,
+                &loop_accesses,
                 global.symbol,
                 scalar,
             )
@@ -337,6 +350,7 @@ fn plan_loop(
             memory,
             natural_loop,
             &loop_region,
+            &loop_accesses,
             &exits,
             preheader,
             candidate,
@@ -364,6 +378,7 @@ fn plan_boundary(
     memory: &MemorySsaLite,
     natural_loop: &NaturalLoop,
     loop_region: &LoopRegion,
+    loop_accesses: &[(BasicBlockId, &MemoryAccess)],
     exits: &[BasicBlockId],
     preheader: PreheaderPlan,
     candidate: Candidate,
@@ -373,11 +388,7 @@ fn plan_boundary(
     let target = MemoryKey::Global(candidate.symbol.raw());
     let mut access_blocks = HashSet::new();
     let mut read_blocks = HashSet::new();
-    for access in memory.accesses() {
-        let block = memory_location_block(access.location);
-        if !loop_blocks.contains(&block) {
-            continue;
-        }
+    for &(block, access) in loop_accesses {
         match &access.kind {
             MemoryAccessKind::Use { key, .. } if key.as_ref() == Some(&target) => {
                 access_blocks.insert(block);
@@ -410,9 +421,9 @@ fn plan_boundary(
         function,
         cfg,
         doms,
-        memory,
         natural_loop,
         loop_blocks,
+        loop_accesses,
         &access_blocks,
         &write_blocks,
         loop_region.has_single_external_entry(
@@ -691,10 +702,7 @@ fn plan_memory_phi_preheader_seed(
     let mut seed_unknown = None;
     let mut target_uses = 0usize;
 
-    for access in memory.accesses() {
-        if memory_location_block(access.location) != preheader {
-            continue;
-        }
+    for access in memory.accesses_in_block(preheader)? {
         match &access.kind {
             MemoryAccessKind::Use {
                 key: Some(key),
@@ -803,10 +811,7 @@ fn plan_memory_phi_exit_commit(
     let mut target_use_statement = None;
     let mut target_write_statement = None;
 
-    for access in memory.accesses() {
-        if memory_location_block(access.location) != exit {
-            continue;
-        }
+    for access in memory.accesses_in_block(exit)? {
         match &access.kind {
             MemoryAccessKind::Use {
                 key: Some(key),
@@ -853,11 +858,11 @@ fn plan_memory_phi_exit_commit(
     // Only the prefix whose target write is delayed needs an alias proof.
     // The real global commit is reinserted immediately after that statement,
     // so later calls or indirect accesses observe the baseline value.
-    for access in memory.accesses() {
-        let MemoryLocation::Statement { block, index } = access.location else {
+    for access in memory.accesses_in_block(exit)? {
+        let MemoryLocation::Statement { index, .. } = access.location else {
             continue;
         };
-        if block != exit.raw() || index > target_write_statement {
+        if index > target_write_statement {
             continue;
         }
         let key = access.kind.key();
@@ -921,9 +926,9 @@ fn plan_definition_seeded_entry(
     function: &MirFunction,
     cfg: &Cfg,
     doms: &DominatorTree,
-    memory: &MemorySsaLite,
     natural_loop: &NaturalLoop,
     loop_blocks: &HashSet<BasicBlockId>,
+    loop_accesses: &[(BasicBlockId, &MemoryAccess)],
     access_blocks: &HashSet<BasicBlockId>,
     write_blocks: &HashSet<BasicBlockId>,
     has_single_external_entry: bool,
@@ -980,10 +985,9 @@ fn plan_definition_seeded_entry(
             continue;
         }
         match definition_seed_dominates_target_accesses(
-            memory,
             doms,
             natural_loop,
-            loop_blocks,
+            loop_accesses,
             target,
             seed,
         ) {
@@ -1046,10 +1050,9 @@ fn plan_definition_seeded_entry(
 }
 
 fn definition_seed_dominates_target_accesses(
-    memory: &MemorySsaLite,
     doms: &DominatorTree,
     natural_loop: &NaturalLoop,
-    loop_blocks: &HashSet<BasicBlockId>,
+    loop_accesses: &[(BasicBlockId, &MemoryAccess)],
     target: &MemoryKey,
     seed: DefinitionSeed,
 ) -> Result<(), DefinitionSeedRejection> {
@@ -1061,12 +1064,8 @@ fn definition_seed_dominates_target_accesses(
     }
 
     let mut seed_defs = 0usize;
-    for access in memory.accesses() {
+    for &(block, access) in loop_accesses {
         if access.kind.key() != Some(target) {
-            continue;
-        }
-        let block = memory_location_block(access.location);
-        if !loop_blocks.contains(&block) {
             continue;
         }
         if block != seed.block {
@@ -1207,9 +1206,12 @@ fn activation_target_read_precedes_write(
 ) -> bool {
     let mut first_read = None;
     let mut first_write = None;
-    for access in memory.accesses() {
+    let Some(accesses) = memory.accesses_in_block(activation) else {
+        return false;
+    };
+    for access in accesses {
         let matches_target = access.kind.key() == Some(target);
-        if !matches_target || memory_location_block(access.location) != activation {
+        if !matches_target {
             continue;
         }
         let MemoryLocation::Statement { index, .. } = access.location else {
@@ -1383,10 +1385,10 @@ fn preheader_plan(
 fn analyze_candidate(
     function: &MirFunction,
     alias: &AliasFacts,
-    memory: &MemorySsaLite,
     doms: &DominatorTree,
     natural_loop: &NaturalLoop,
     loop_blocks: &HashSet<BasicBlockId>,
+    loop_accesses: &[(BasicBlockId, &MemoryAccess)],
     symbol: SymbolId,
     scalar: ScalarType,
 ) -> Option<Candidate> {
@@ -1401,11 +1403,7 @@ fn analyze_candidate(
         must_writes: 0,
     };
 
-    for access in memory.accesses() {
-        let block = memory_location_block(access.location);
-        if !loop_blocks.contains(&block) {
-            continue;
-        }
+    for &(block, access) in loop_accesses {
         let must_execute = doms.dominates(block, latch);
         match &access.kind {
             MemoryAccessKind::Use { key, .. } => {
@@ -1456,13 +1454,6 @@ fn compare_candidates(lhs: &Candidate, rhs: &Candidate) -> Ordering {
         .then(rhs.must_reads.cmp(&lhs.must_reads))
         .then(rhs.total_accesses().cmp(&lhs.total_accesses()))
         .then(lhs.symbol.raw().cmp(&rhs.symbol.raw()))
-}
-
-fn memory_location_block(location: MemoryLocation) -> BasicBlockId {
-    let raw = match location {
-        MemoryLocation::Statement { block, .. } | MemoryLocation::Terminator { block } => block,
-    };
-    BasicBlockId::from_raw(raw)
 }
 
 fn loop_has_unsupported_target_zero_init(
