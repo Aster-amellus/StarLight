@@ -593,6 +593,13 @@ fn affine_memory_access_flattens_nested_indices() {
     assert_eq!(access.root(), &Place::Local(root));
     assert_eq!(access.offset().coeff(row), 64);
     assert_eq!(access.offset().coeff(column), 1);
+    assert_eq!(access.indices().len(), 2);
+    assert_eq!(access.indices()[0].expr().unit_local(), Some(row));
+    assert_eq!(access.indices()[0].stride(), 64);
+    assert_eq!(access.indices()[1].expr().unit_local(), Some(column));
+    assert_eq!(access.indices()[1].stride(), 1);
+    assert!(access.has_row_major_shape(&[7, 64]));
+    assert!(!access.has_row_major_shape(&[7, 63]));
     assert_eq!(access.element(), ScalarType::I32);
 }
 

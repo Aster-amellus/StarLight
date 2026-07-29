@@ -59,6 +59,15 @@ impl AffineExpr {
         self.overflowed
     }
 
+    pub fn unit_local(&self) -> Option<LocalId> {
+        if self.constant != 0 || self.overflowed || self.terms.len() != 1 {
+            return None;
+        }
+        self.terms
+            .first_key_value()
+            .and_then(|(local, coeff)| (*coeff == 1).then_some(*local))
+    }
+
     /// Substitutes `local + distance` for `local`.
     pub fn shift(&self, local: LocalId, distance: i64) -> Self {
         self.clone()
@@ -126,14 +135,30 @@ impl AffineExpr {
     }
 }
 
-/// A memory place flattened to one affine element offset from a stable root.
-///
-/// Nested MIR indices already carry their flattened stride, so this
-/// representation is independent of source-level array rank.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AffineIndex {
+    expr: AffineExpr,
+    stride: usize,
+}
+
+impl AffineIndex {
+    pub fn expr(&self) -> &AffineExpr {
+        &self.expr
+    }
+
+    pub fn stride(&self) -> usize {
+        self.stride
+    }
+}
+
+/// An affine memory access with both its flattened offset and source
+/// dimensions. Keeping the two views together lets legality checks reason
+/// about object shape without reparsing MIR places.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AffineMemoryAccess {
     root: Place,
     offset: AffineExpr,
+    indices: Vec<AffineIndex>,
     element: ScalarType,
 }
 
@@ -147,10 +172,12 @@ impl AffineMemoryAccess {
 
     pub fn from_place(place: &Place) -> Option<Self> {
         let mut element = None;
-        let (root, offset) = flatten_place(place, &mut element)?;
+        let mut indices = Vec::new();
+        let (root, offset) = flatten_place(place, &mut element, &mut indices)?;
         Some(Self {
             root,
             offset,
+            indices,
             element: element?,
         })
     }
@@ -163,6 +190,20 @@ impl AffineMemoryAccess {
         &self.offset
     }
 
+    pub fn indices(&self) -> &[AffineIndex] {
+        &self.indices
+    }
+
+    pub fn has_row_major_shape(&self, dimensions: &[usize]) -> bool {
+        self.indices.len() == dimensions.len()
+            && self.indices.iter().enumerate().all(|(dimension, index)| {
+                dimensions[dimension + 1..]
+                    .iter()
+                    .try_fold(1usize, |product, extent| product.checked_mul(*extent))
+                    == Some(index.stride)
+            })
+    }
+
     pub fn element(&self) -> ScalarType {
         self.element
     }
@@ -171,6 +212,14 @@ impl AffineMemoryAccess {
         Self {
             root: self.root.clone(),
             offset: self.offset.shift(local, distance),
+            indices: self
+                .indices
+                .iter()
+                .map(|index| AffineIndex {
+                    expr: index.expr.shift(local, distance),
+                    stride: index.stride,
+                })
+                .collect(),
             element: self.element,
         }
     }
@@ -195,7 +244,11 @@ pub fn integer_equality_is_impossible(lhs: &AffineExpr, rhs: &AffineExpr) -> boo
     difference.constant.unsigned_abs() % divisor != 0
 }
 
-fn flatten_place(place: &Place, element: &mut Option<ScalarType>) -> Option<(Place, AffineExpr)> {
+fn flatten_place(
+    place: &Place,
+    element: &mut Option<ScalarType>,
+    indices: &mut Vec<AffineIndex>,
+) -> Option<(Place, AffineExpr)> {
     let Place::Index {
         base,
         index,
@@ -209,9 +262,8 @@ fn flatten_place(place: &Place, element: &mut Option<ScalarType>) -> Option<(Pla
         return None;
     }
     *element = Some(*index_element);
-    let (root, base_offset) = flatten_place(base, element)?;
-    let stride = i64::try_from(*stride).ok()?;
-    let index = match index {
+    let (root, base_offset) = flatten_place(base, element, indices)?;
+    let affine_index = match index {
         Operand::Const(ConstValue::I32(value)) => AffineExpr::constant(i64::from(*value)),
         Operand::Copy(place) => match place.as_ref() {
             Place::Local(local) => AffineExpr::term(*local, 1),
@@ -219,7 +271,12 @@ fn flatten_place(place: &Place, element: &mut Option<ScalarType>) -> Option<(Pla
         },
         Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => return None,
     };
-    let offset = base_offset.add(index.scale(stride));
+    indices.push(AffineIndex {
+        expr: affine_index.clone(),
+        stride: *stride,
+    });
+    let stride = i64::try_from(*stride).ok()?;
+    let offset = base_offset.add(affine_index.scale(stride));
     (!offset.overflowed()).then_some((root, offset))
 }
 

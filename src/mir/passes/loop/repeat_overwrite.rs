@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::error::CompileError;
 use crate::hir::ScalarType;
-use crate::mir::analysis::alias::{AliasFacts, MemoryBase};
+use crate::mir::analysis::affine::AffineMemoryAccess;
+use crate::mir::analysis::alias::MemoryBase;
 use crate::mir::analysis::scev::ScevValue;
 use crate::mir::analysis::{LoopId, NaturalLoop};
 use crate::mir::core::expr::{
@@ -147,13 +148,6 @@ struct Rewrite {
     start: i32,
     end: i32,
     runtime_bounds: Vec<RuntimeBound>,
-}
-
-#[derive(Debug, Clone)]
-struct IndexedAccess {
-    base: MemoryBase,
-    element: ScalarType,
-    indices: Vec<(Operand, usize)>,
 }
 
 impl MirPass for LoopRepeatOverwriteElim {
@@ -773,20 +767,21 @@ fn find_rect_reset(
         if unsupported || *reset_block != inner.latch {
             continue;
         }
-        let access = indexed_access(place, analyses.alias())?;
-        let object = object_for_base(function, global_objects, access.base)?;
+        let access = AffineMemoryAccess::from_place(place)?;
+        let base = analyses.alias().place_base(access.root());
+        let object = object_for_base(function, global_objects, base)?;
         if object.dims.len() != 2
-            || access.indices.len() != 2
-            || access.element != object.element
-            || operand_local(&access.indices[0].0) != Some(outer.induction)
-            || operand_local(&access.indices[1].0) != Some(inner.induction)
-            || !strides_match(&access, object)
+            || access.indices().len() != 2
+            || access.element() != object.element
+            || access.indices()[0].expr().unit_local() != Some(outer.induction)
+            || access.indices()[1].expr().unit_local() != Some(inner.induction)
+            || !access.has_row_major_shape(&object.dims)
         {
             continue;
         }
         return Some(RectRegion {
-            base: access.base,
-            element: access.element,
+            base,
+            element: access.element(),
             bounds: [outer.upper, inner.upper],
             reset_block: *reset_block,
             reset_statement: *reset_statement,
@@ -894,40 +889,41 @@ fn validate_memory_access(
     reset_write: bool,
     runtime_bounds: &mut BTreeMap<LocalId, i32>,
 ) -> bool {
-    let Some(access) = indexed_access(place, analyses.alias()) else {
+    let Some(access) = AffineMemoryAccess::from_place(place) else {
         return false;
     };
-    let Some(object) = object_for_base(function, global_objects, access.base) else {
+    let base = analyses.alias().place_base(access.root());
+    let Some(object) = object_for_base(function, global_objects, base) else {
         return false;
     };
-    if access.indices.len() != object.dims.len()
-        || access.element != object.element
-        || !strides_match(&access, object)
+    if access.indices().len() != object.dims.len()
+        || access.element() != object.element
+        || !access.has_row_major_shape(&object.dims)
     {
         return false;
     }
 
-    let target_access = access.base == region.base;
+    let target_access = base == region.base;
     if write && !target_access {
         return false;
     }
     if target_access && !reset_write && !analyses.dom().dominates(region.complete, block) {
         return false;
     }
-    if !target_access && !bases_are_noalias(access.base, region.base) {
+    if !target_access && !bases_are_noalias(base, region.base) {
         return false;
     }
-    if target_access && access.element != region.element {
+    if target_access && access.element() != region.element {
         return false;
     }
 
-    for (dimension, ((index, _), extent)) in access
-        .indices
+    for (dimension, (index, extent)) in access
+        .indices()
         .iter()
         .zip(object.dims.iter().copied())
         .enumerate()
     {
-        let Some(induction) = operand_local(index) else {
+        let Some(induction) = index.expr().unit_local() else {
             return false;
         };
         let Some(domain) = active_domain(domains, analyses.dom(), block, induction) else {
@@ -973,41 +969,6 @@ fn collect_operand_read<'a>(operand: &'a Operand, out: &mut Vec<&'a Place>) {
     }
 }
 
-fn indexed_access(place: &Place, alias: &AliasFacts) -> Option<IndexedAccess> {
-    let mut indices = Vec::new();
-    let element = flatten_indices(place, &mut indices)?;
-    Some(IndexedAccess {
-        base: alias.place_base(place),
-        element,
-        indices,
-    })
-}
-
-fn flatten_indices(place: &Place, out: &mut Vec<(Operand, usize)>) -> Option<ScalarType> {
-    let Place::Index {
-        base,
-        index,
-        stride,
-        element,
-    } = place
-    else {
-        return None;
-    };
-    if matches!(base.as_ref(), Place::Index { .. }) {
-        let inner_element = flatten_indices(base, out)?;
-        if inner_element != *element {
-            return None;
-        }
-    } else if !matches!(
-        base.as_ref(),
-        Place::Global(_) | Place::Local(_) | Place::Deref(_)
-    ) {
-        return None;
-    }
-    out.push((index.clone(), *stride));
-    Some(*element)
-}
-
 fn object_for_base<'a>(
     function: &'a MirFunction,
     global_objects: &'a GlobalObjects,
@@ -1018,22 +979,6 @@ fn object_for_base<'a>(
         MemoryBase::Local(raw) => function.locals.get(LocalId::from_raw(raw))?.object.as_ref(),
         MemoryBase::DerefLocal(_) | MemoryBase::Unknown => None,
     }
-}
-
-fn strides_match(access: &IndexedAccess, object: &MirObjectType) -> bool {
-    if access.indices.len() != object.dims.len() {
-        return false;
-    }
-    access
-        .indices
-        .iter()
-        .enumerate()
-        .all(|(dimension, (_, stride))| {
-            object.dims[dimension + 1..]
-                .iter()
-                .try_fold(1usize, |product, dim| product.checked_mul(*dim))
-                == Some(*stride)
-        })
 }
 
 fn active_domain<'a>(
