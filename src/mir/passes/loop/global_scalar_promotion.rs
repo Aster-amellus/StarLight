@@ -15,7 +15,8 @@ use crate::mir::core::loop_facts::LoopRegion;
 use crate::mir::core::loop_shape::LoopSimplifyForm;
 use crate::mir::core::scalar_transfer::ScalarReplayPolicy;
 use crate::mir::core::visit::{
-    count_direct_global_reads_in_statement, rewrite_direct_global_operand_reads_in_statement,
+    LocalAccessCounts, LocalDefinitionSite, count_direct_global_reads_in_statement,
+    rewrite_direct_global_operand_reads_in_statement,
     rewrite_direct_global_operand_reads_in_terminator, visit_statement_use_locals,
     visit_terminator_use_locals,
 };
@@ -835,31 +836,8 @@ fn definition_guard_is_replay_stable(
     doms: &DominatorTree,
     guard_blocks: &[BasicBlockId],
 ) -> bool {
-    let mut function_definitions = HashMap::<LocalId, usize>::new();
-    for (_, block) in function.blocks.iter() {
-        for statement in &block.statements {
-            if let Statement::Assign {
-                place: Place::Local(local),
-                ..
-            }
-            | Statement::ZeroInit {
-                place: Place::Local(local),
-                ..
-            } = statement
-            {
-                *function_definitions.entry(*local).or_default() += 1;
-            }
-        }
-        if let Terminator::Call {
-            destination: Some(Place::Local(local)),
-            ..
-        } = &block.terminator
-        {
-            *function_definitions.entry(*local).or_default() += 1;
-        }
-    }
-
-    let mut guard_definitions = HashMap::<LocalId, (BasicBlockId, usize)>::new();
+    let local_counts = LocalAccessCounts::analyze(function);
+    let guard_set = guard_blocks.iter().copied().collect::<HashSet<_>>();
     for block_id in guard_blocks {
         let Some(block) = function.blocks.get(*block_id) else {
             return false;
@@ -872,10 +850,11 @@ fn definition_guard_is_replay_stable(
             else {
                 return false;
             };
-            if guard_definitions
-                .insert(*local, (*block_id, statement_index))
-                .is_some()
-                || function_definitions.get(local).copied() != Some(1)
+            if local_counts.definition_sites(*local)
+                != [LocalDefinitionSite::Statement {
+                    block: *block_id,
+                    index: statement_index,
+                }]
             {
                 return false;
             }
@@ -894,13 +873,19 @@ fn definition_guard_is_replay_stable(
         for (statement_index, statement) in block.statements.iter().enumerate() {
             let mut stable = true;
             visit_statement_use_locals(statement, &mut |local| {
-                let Some((definition_block, definition_index)) =
-                    guard_definitions.get(&local).copied()
+                let [
+                    LocalDefinitionSite::Statement {
+                        block: definition_block,
+                        index: definition_index,
+                    },
+                ] = local_counts.definition_sites(local)
                 else {
                     return;
                 };
-                stable &= doms.dominates(definition_block, *block_id)
-                    && (definition_block != *block_id || definition_index < statement_index);
+                if guard_set.contains(definition_block) {
+                    stable &= doms.dominates(*definition_block, *block_id)
+                        && (definition_block != block_id || *definition_index < statement_index);
+                }
             });
             if !stable {
                 return false;
@@ -908,10 +893,18 @@ fn definition_guard_is_replay_stable(
         }
         let mut stable = true;
         visit_terminator_use_locals(&block.terminator, &mut |local| {
-            let Some((definition_block, _)) = guard_definitions.get(&local).copied() else {
+            let [
+                LocalDefinitionSite::Statement {
+                    block: definition_block,
+                    ..
+                },
+            ] = local_counts.definition_sites(local)
+            else {
                 return;
             };
-            stable &= doms.dominates(definition_block, *block_id);
+            if guard_set.contains(definition_block) {
+                stable &= doms.dominates(*definition_block, *block_id);
+            }
         });
         if !stable {
             return false;

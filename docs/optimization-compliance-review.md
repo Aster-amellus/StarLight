@@ -404,3 +404,11 @@ A loop pure-call regression covers the zero-trip division case. All 60
 performance assemblies match `9b72fba`; only the rejection classification for
 two `h-9` candidates changed, with no rewrite-count change. Production Rust is
 53,293 code lines by `cloc`, 18 below the direct baseline.
+
+The replay-definition tranche made scalar-global promotion consume
+`LocalAccessCounts` definition sites instead of rescanning every statement and
+call destination into a private count map. A cloned definition guard is stable
+only when each destination has that exact unique function-wide definition and
+each guard-local use is dominated by an earlier definition. The 20 focused
+promotion tests pass, and all 60 performance assemblies and pass counters match
+`364273c`. Production Rust is 53,287 code lines by `cloc`.
