@@ -1,14 +1,25 @@
+use std::collections::HashSet;
+
 use crate::error::CompileError;
-use crate::mir::ssa::analysis::SsaCfg;
+use crate::mir::ssa::analysis::{SsaCfg, SsaDominatorTree};
 use crate::mir::ssa::{
-    MirSsaBlockId, MirSsaCallDestination, MirSsaFunction, MirSsaOperand, MirSsaPhi, MirSsaPlace,
-    MirSsaProgram, MirSsaRvalue, MirSsaStatement, MirSsaTerminator, MirSsaValueId,
+    MirSsaBlockId, MirSsaCallDestination, MirSsaFunction, MirSsaOperand, MirSsaPhi, MirSsaPhiKind,
+    MirSsaPlace, MirSsaProgram, MirSsaRvalue, MirSsaStatement, MirSsaTerminator, MirSsaValueId,
     MirSsaValueOrigin,
 };
 
 pub fn verify_mir_ssa_program(program: &MirSsaProgram) -> Result<(), CompileError> {
     for function in &program.functions {
         verify_function(program, function)?;
+    }
+    Ok(())
+}
+
+pub fn verify_mir_ssa_lcssa(program: &MirSsaProgram) -> Result<(), CompileError> {
+    verify_mir_ssa_program(program)?;
+    for function in &program.functions {
+        let cfg = SsaCfg::new(function);
+        verify_loop_closed_values(function, &cfg)?;
     }
     Ok(())
 }
@@ -39,6 +50,16 @@ fn verify_phis(
     let expected = &predecessors[block.raw() as usize];
     for phi in phis {
         verify_value(function, block, phi.dst, defs)?;
+        if function.values.get(phi.dst).and_then(|value| value.source) != Some(phi.source) {
+            return Err(block_error(
+                function,
+                block,
+                format!(
+                    "phi ${} source local does not match its result",
+                    phi.dst.raw()
+                ),
+            ));
+        }
         for incoming in &phi.incomings {
             verify_target(function, block, incoming.block)?;
             verify_value(function, block, incoming.value, defs)?;
@@ -73,6 +94,214 @@ fn verify_phis(
         }
     }
     Ok(())
+}
+
+fn verify_loop_closed_values(function: &MirSsaFunction, cfg: &SsaCfg) -> Result<(), CompileError> {
+    let doms = SsaDominatorTree::new(function);
+    let loops = natural_loop_blocks(cfg, &doms);
+    if loops.is_empty() {
+        return Ok(());
+    }
+    let def_blocks = value_def_blocks(function);
+
+    for loop_blocks in loops {
+        for (block_id, block) in function.blocks.iter() {
+            if loop_blocks.contains(&block_id) {
+                continue;
+            }
+            for phi in &block.phis {
+                for incoming in &phi.incomings {
+                    if value_defined_in(&def_blocks, incoming.value, &loop_blocks)
+                        && !(phi.kind == MirSsaPhiKind::LoopExit
+                            && loop_blocks.contains(&incoming.block)
+                            && is_dedicated_exit(cfg, block_id, &loop_blocks))
+                    {
+                        return Err(block_error(
+                            function,
+                            block_id,
+                            format!(
+                                "value ${} leaves a loop through non-exit phi ${}",
+                                incoming.value.raw(),
+                                phi.dst.raw()
+                            ),
+                        ));
+                    }
+                }
+            }
+
+            let mut uses = Vec::new();
+            for statement in &block.statements {
+                collect_statement_values(statement, &mut uses);
+            }
+            collect_terminator_values(&block.terminator, &mut uses);
+            if let Some(value) = uses
+                .into_iter()
+                .find(|value| value_defined_in(&def_blocks, *value, &loop_blocks))
+            {
+                return Err(block_error(
+                    function,
+                    block_id,
+                    format!(
+                        "loop-defined value ${} is used outside without a loop-exit phi",
+                        value.raw()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn natural_loop_blocks(cfg: &SsaCfg, doms: &SsaDominatorTree) -> Vec<HashSet<MirSsaBlockId>> {
+    let mut loops = Vec::<(MirSsaBlockId, HashSet<MirSsaBlockId>)>::new();
+    for (from_index, successors) in cfg.successors().iter().enumerate() {
+        let from = MirSsaBlockId::from_raw(from_index as u32);
+        for header in successors {
+            if !doms.dominates(*header, from) {
+                continue;
+            }
+            let mut blocks = HashSet::from([*header, from]);
+            let mut pending = vec![from];
+            while let Some(block) = pending.pop() {
+                for predecessor in &cfg.predecessors()[block.raw() as usize] {
+                    // The predecessor closure reaches the preheader unless
+                    // membership is restricted by the header's dominance.
+                    if doms.dominates(*header, *predecessor)
+                        && blocks.insert(*predecessor)
+                        && *predecessor != *header
+                    {
+                        pending.push(*predecessor);
+                    }
+                }
+            }
+            if let Some((_, existing)) = loops
+                .iter_mut()
+                .find(|(loop_header, _)| loop_header == header)
+            {
+                existing.extend(blocks);
+            } else {
+                loops.push((*header, blocks));
+            }
+        }
+    }
+    loops.into_iter().map(|(_, blocks)| blocks).collect()
+}
+
+fn is_dedicated_exit(
+    cfg: &SsaCfg,
+    exit: MirSsaBlockId,
+    loop_blocks: &HashSet<MirSsaBlockId>,
+) -> bool {
+    let predecessors = &cfg.predecessors()[exit.raw() as usize];
+    !predecessors.is_empty()
+        && predecessors
+            .iter()
+            .all(|predecessor| loop_blocks.contains(predecessor))
+}
+
+fn value_def_blocks(function: &MirSsaFunction) -> Vec<Option<MirSsaBlockId>> {
+    let mut defs = vec![None; function.values.len()];
+    for (block_id, block) in function.blocks.iter() {
+        for phi in &block.phis {
+            defs[phi.dst.raw() as usize] = Some(block_id);
+        }
+        for statement in &block.statements {
+            if let MirSsaStatement::Assign { dst, .. } = statement {
+                defs[dst.raw() as usize] = Some(block_id);
+            }
+        }
+        if let MirSsaTerminator::Call {
+            destination: Some(MirSsaCallDestination::Value(dst)),
+            ..
+        } = block.terminator
+        {
+            defs[dst.raw() as usize] = Some(block_id);
+        }
+    }
+    defs
+}
+
+fn value_defined_in(
+    defs: &[Option<MirSsaBlockId>],
+    value: MirSsaValueId,
+    blocks: &HashSet<MirSsaBlockId>,
+) -> bool {
+    defs.get(value.raw() as usize)
+        .and_then(|block| *block)
+        .is_some_and(|block| blocks.contains(&block))
+}
+
+fn collect_statement_values(statement: &MirSsaStatement, out: &mut Vec<MirSsaValueId>) {
+    match statement {
+        MirSsaStatement::Assign { rvalue, .. } => collect_rvalue_values(rvalue, out),
+        MirSsaStatement::AssignPlace { place, rvalue } => {
+            collect_place_values(place, out);
+            collect_rvalue_values(rvalue, out);
+        }
+        MirSsaStatement::Store { address, value, .. } => {
+            collect_operand_values(address, out);
+            collect_operand_values(value, out);
+        }
+        MirSsaStatement::ZeroInit { place, .. } => collect_place_values(place, out),
+    }
+}
+
+fn collect_terminator_values(terminator: &MirSsaTerminator, out: &mut Vec<MirSsaValueId>) {
+    match terminator {
+        MirSsaTerminator::SwitchBool { discr, .. } | MirSsaTerminator::SwitchInt { discr, .. } => {
+            collect_operand_values(discr, out)
+        }
+        MirSsaTerminator::Call {
+            args, destination, ..
+        } => {
+            for argument in args {
+                collect_operand_values(argument, out);
+            }
+            if let Some(MirSsaCallDestination::Place(place)) = destination {
+                collect_place_values(place, out);
+            }
+        }
+        MirSsaTerminator::Return(Some(value)) => collect_operand_values(value, out),
+        MirSsaTerminator::Goto(_)
+        | MirSsaTerminator::Return(None)
+        | MirSsaTerminator::Unreachable => {}
+    }
+}
+
+fn collect_rvalue_values(rvalue: &MirSsaRvalue, out: &mut Vec<MirSsaValueId>) {
+    match rvalue {
+        MirSsaRvalue::Use(operand)
+        | MirSsaRvalue::Unary { arg: operand, .. }
+        | MirSsaRvalue::Cast { arg: operand, .. } => collect_operand_values(operand, out),
+        MirSsaRvalue::Binary { lhs, rhs, .. } => {
+            collect_operand_values(lhs, out);
+            collect_operand_values(rhs, out);
+        }
+        MirSsaRvalue::AddressOf(place) | MirSsaRvalue::Load(place) => {
+            collect_place_values(place, out);
+        }
+    }
+}
+
+fn collect_operand_values(operand: &MirSsaOperand, out: &mut Vec<MirSsaValueId>) {
+    match operand {
+        MirSsaOperand::Value(value) => out.push(*value),
+        MirSsaOperand::CopyPlace(place) | MirSsaOperand::MovePlace(place) => {
+            collect_place_values(place, out);
+        }
+        MirSsaOperand::Const(_) => {}
+    }
+}
+
+fn collect_place_values(place: &MirSsaPlace, out: &mut Vec<MirSsaValueId>) {
+    match place {
+        MirSsaPlace::Deref(address) => collect_operand_values(address, out),
+        MirSsaPlace::Index { base, index, .. } => {
+            collect_place_values(base, out);
+            collect_operand_values(index, out);
+        }
+        MirSsaPlace::Memory(_) | MirSsaPlace::Global(_) => {}
+    }
 }
 
 fn verify_statement(

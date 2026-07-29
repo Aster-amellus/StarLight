@@ -3,15 +3,18 @@ use starlight_compiler::hir::{
     ConstValue, FunctionSig, GlobalInit, HirType, ParamSig, ScalarType, SymbolId, SymbolTable,
 };
 use starlight_compiler::mir::ssa::{
-    MAX_SSA_OPT_ROUNDS, MirSsaBlockId, MirSsaPassDebugOptions, MirSsaTerminator,
+    MAX_SSA_OPT_ROUNDS, MirSsaBlockId, MirSsaPassDebugOptions, MirSsaPhiKind, MirSsaTerminator,
     build_ssa as build_ssa_program, dump_ssa, optimize_ssa, optimize_ssa_with_debug,
-    verify_mir_ssa_program,
+    verify_mir_ssa_lcssa, verify_mir_ssa_program,
 };
 use starlight_compiler::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalKind, MirFunction, MirGlobal, MirProgram, MirType,
     Operand, Place, Rvalue, Statement, Terminator,
 };
-use starlight_compiler::{CompileOptions, build_ssa, compile_to_ssa_dump_with_options};
+use starlight_compiler::{
+    CompileOptions, CompilerDebugOptions, build_ssa, build_ssa_with_debug,
+    compile_to_ssa_dump_with_options,
+};
 
 fn ssa_dump(source: &str) -> String {
     match compile_to_ssa_dump_with_options(source, CompileOptions::default()) {
@@ -76,6 +79,119 @@ fn inserts_phi_for_scalar_join() {
     );
     assert!(dump.contains(" = phi "));
     assert!(dump.contains("return $"));
+}
+
+#[test]
+fn inserts_loop_exit_phi_for_loop_defined_live_out() {
+    let program = match build_ssa(
+        r#"
+        int main() {
+            int i = 0;
+            int result = 0;
+            while (i < 4) {
+                result = i + 1;
+                i = i + 1;
+            }
+            return result;
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+
+    let exit_phis = program.functions[0]
+        .blocks
+        .iter()
+        .flat_map(|(_, block)| &block.phis)
+        .filter(|phi| phi.kind == MirSsaPhiKind::LoopExit)
+        .collect::<Vec<_>>();
+    assert_eq!(exit_phis.len(), 1);
+    assert_eq!(
+        program.functions[0]
+            .values
+            .get(exit_phis[0].dst)
+            .and_then(|value| value.name.as_deref()),
+        Some("result")
+    );
+}
+
+#[test]
+fn ssa_builder_does_not_create_dead_loop_exit_merges() {
+    let program = match build_ssa(
+        r#"
+        int main() {
+            int i = 0;
+            int dead = 0;
+            while (i < 4) {
+                dead = i + 1;
+                i = i + 1;
+            }
+            return i;
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+
+    assert!(program.functions[0].blocks.iter().all(|(_, block)| {
+        block.phis.iter().all(|phi| {
+            program.functions[0]
+                .values
+                .get(phi.dst)
+                .and_then(|value| value.name.as_deref())
+                != Some("dead")
+        })
+    }));
+}
+
+#[test]
+fn optimized_ssa_keeps_loop_preheader_values_outside_natural_loops() {
+    let source = include_str!("../Test_Cases/performance/many_mat_cal-1.sy");
+    let debug = CompilerDebugOptions {
+        mir: starlight_compiler::mir::MirPassDebugOptions {
+            verify_each: true,
+            ..Default::default()
+        },
+        verify_ssa: true,
+        ..Default::default()
+    };
+
+    if let Err(error) = build_ssa_with_debug(source, CompileOptions { optimize: true }, &debug) {
+        panic!("{error}");
+    }
+}
+
+#[test]
+fn ssa_verifier_rejects_loop_value_bypassing_exit_phi() {
+    let mut program = match build_ssa(
+        r#"
+        int main() {
+            int i = 0;
+            int result = 0;
+            while (i < 4) {
+                result = i + 1;
+                i = i + 1;
+            }
+            return result;
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let exit_phi = program.functions[0]
+        .blocks
+        .iter_mut()
+        .flat_map(|(_, block)| &mut block.phis)
+        .find(|phi| phi.kind == MirSsaPhiKind::LoopExit)
+        .unwrap_or_else(|| panic!("expected loop-exit phi"));
+    exit_phi.kind = MirSsaPhiKind::Merge;
+
+    let error = verify_mir_ssa_lcssa(&program)
+        .expect_err("loop-defined value must leave through a loop-exit phi");
+    assert!(error.to_string().contains("non-exit phi"));
 }
 
 #[test]

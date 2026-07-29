@@ -2,6 +2,7 @@ use crate::mir::ssa::{MirSsaBlockId, MirSsaFunction, MirSsaTerminator};
 
 #[derive(Debug, Clone)]
 pub struct SsaCfg {
+    successors: Vec<Vec<MirSsaBlockId>>,
     predecessors: Vec<Vec<MirSsaBlockId>>,
     reachable: Vec<bool>,
 }
@@ -12,9 +13,14 @@ impl SsaCfg {
         let predecessors = predecessors(function.blocks.len(), &successors);
         let reachable = reachable(function.entry, &successors);
         Self {
+            successors,
             predecessors,
             reachable,
         }
+    }
+
+    pub fn successors(&self) -> &[Vec<MirSsaBlockId>] {
+        &self.successors
     }
 
     pub fn predecessors(&self) -> &[Vec<MirSsaBlockId>] {
@@ -98,6 +104,14 @@ impl SsaDominatorTree {
             }
         }
         children
+    }
+
+    pub fn dominates(&self, dominator: MirSsaBlockId, block: MirSsaBlockId) -> bool {
+        self.doms
+            .get(block.raw() as usize)
+            .and_then(|row| row.get(dominator.raw() as usize))
+            .copied()
+            .unwrap_or(false)
     }
 
     fn immediate_dominator(&self, block: MirSsaBlockId) -> Option<MirSsaBlockId> {

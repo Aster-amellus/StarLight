@@ -14,8 +14,8 @@ pub use passes::{MAX_SSA_OPT_ROUNDS, optimize_ssa, optimize_ssa_with_debug};
 pub use promotion::SsaLitePlan;
 pub use tree::{
     MemoryObjectDecl, MemoryObjectId, MirSsaBlock, MirSsaBlockId, MirSsaCallDestination,
-    MirSsaFunction, MirSsaIncoming, MirSsaOperand, MirSsaPhi, MirSsaPlace, MirSsaProgram,
-    MirSsaRvalue, MirSsaStatement, MirSsaTerminator, MirSsaValueDecl, MirSsaValueId,
+    MirSsaFunction, MirSsaIncoming, MirSsaOperand, MirSsaPhi, MirSsaPhiKind, MirSsaPlace,
+    MirSsaProgram, MirSsaRvalue, MirSsaStatement, MirSsaTerminator, MirSsaValueDecl, MirSsaValueId,
     MirSsaValueOrigin,
 };
-pub use verify::verify_mir_ssa_program;
+pub use verify::{verify_mir_ssa_lcssa, verify_mir_ssa_program};

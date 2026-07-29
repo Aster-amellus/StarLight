@@ -8,7 +8,7 @@ use crate::mir::core::expr::{
     const_i32, copied_local as operand_local, copy_local, local_address_is_taken,
     operand_const_i32 as operand_i32,
 };
-use crate::mir::core::loop_facts::{LoopExitFacts, local_defined_in_blocks};
+use crate::mir::core::loop_facts::{LoopExitFacts, LoopRegion, local_defined_in_blocks};
 use crate::mir::core::visit::statement_defines_local;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -297,9 +297,14 @@ fn prove_rewrite(
         return Err(CollapseReject::UnsupportedLocals);
     }
     let exit_facts = LoopExitFacts::get_or_compute(exit_facts, function, analyses.cfg());
+    let region = LoopRegion::analyze(function, analyses.cfg(), [shape.header])
+        .ok_or(CollapseReject::UnsupportedLocals)?;
+    let contract = exit_facts
+        .contract(function, &region, shape.header)
+        .map_err(|_| CollapseReject::UnsupportedLocals)?;
     if locals
         .iter()
-        .any(|local| exit_facts.is_address_taken(*local))
+        .any(|local| contract.is_address_exposed(*local))
     {
         return Err(CollapseReject::AddressTaken);
     }
@@ -377,16 +382,16 @@ fn prove_rewrite(
     // The pre-remainder add from the final original iteration is not uniquely
     // recoverable from the final remainder. Other loop-defined values have an
     // exact closed form and are repaired only when the exit actually reads them.
-    if exit_facts.is_observable_at(shape.exit, shape.add_temp) {
+    if contract.is_observable_at(shape.add_temp, shape.exit) {
         return Err(CollapseReject::LiveAddTemp);
     }
 
     Ok(CollapseRewrite {
         shape,
-        live_remainder: exit_facts.is_live_at(shape.exit, shape.remainder_temp),
-        live_induction: exit_facts.is_live_at(shape.exit, shape.induction),
-        live_next_induction: exit_facts.is_live_at(shape.exit, shape.next_induction),
-        live_condition: exit_facts.is_live_at(shape.exit, shape.condition),
+        live_remainder: contract.is_output_at(shape.remainder_temp, shape.exit),
+        live_induction: contract.is_output_at(shape.induction, shape.exit),
+        live_next_induction: contract.is_output_at(shape.next_induction, shape.exit),
+        live_condition: contract.is_output_at(shape.condition, shape.exit),
     })
 }
 

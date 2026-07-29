@@ -469,7 +469,11 @@ fn stable_pipeline_uses_loop_group() {
     assert_eq!(MAX_SCALAR_CLEANUP_ROUNDS, 8);
     assert!(stable.contains(&"loop-optimizer"));
     assert!(stable.contains(&"scalar-cleanup"));
-    assert!(!stable.contains(&"loop-simplify"));
+    assert_eq!(
+        stable.last(),
+        Some(&"loop-simplify"),
+        "the final top-level canonicalizer must restore dedicated exits for SSA"
+    );
     assert!(!stable.contains(&"global-load-hoisting"));
     assert!(!stable.contains(&"loop-invariant-code-motion"));
     assert!(!stable.contains(&"licm"));

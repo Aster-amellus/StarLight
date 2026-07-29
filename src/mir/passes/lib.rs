@@ -111,5 +111,7 @@ pub fn run_o1_passes_with_debug(
 
 pub fn run_required_pre_ssa_lowering(program: &mut MirProgram) -> Result<(), CompileError> {
     let mut large_zero_init = zero_init_loop::LargeZeroInitLoop;
-    large_zero_init.run(program)
+    large_zero_init.run(program)?;
+    let mut loop_simplify = loop_simplify::LoopSimplify;
+    loop_simplify.run(program)
 }

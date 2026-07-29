@@ -10,7 +10,7 @@ use starlight_compiler::mir::analysis::memory_ssa::{
 use starlight_compiler::mir::analysis::range::{IntRangeFact, RangeFacts, RangeState};
 use starlight_compiler::mir::analysis::scev::{ScevAnalysis, ScevValue};
 use starlight_compiler::mir::analysis::{Cfg, DominatorTree, LoopInfo, LoopNestAnalysis};
-use starlight_compiler::mir::core::loop_facts::LoopRegion;
+use starlight_compiler::mir::core::loop_facts::{LoopRegion, LoopValueContract};
 use starlight_compiler::mir::core::loop_shape::{
     CountedLoop, LoopSimplifyForm, analyze_counted_loop,
 };
@@ -84,6 +84,30 @@ fn loop_region_exposes_canonical_entry_and_exit_boundary() {
     assert_eq!(form.unique_plain_goto_latch(&function), Some(latch));
     assert_eq!(form.dedicated_exits(), &[exit]);
     assert_eq!(form.region().blocks(), region.blocks());
+}
+
+#[test]
+fn loop_value_contract_classifies_inputs_carried_values_and_outputs() {
+    let (function, input, induction, carried, output) = loop_value_contract_function();
+    let cfg = Cfg::new(&function);
+    let doms = DominatorTree::new(&function, &cfg);
+    let loops = LoopInfo::new(&function, &cfg, &doms);
+    let natural_loop = loops
+        .loops
+        .iter()
+        .find(|natural_loop| natural_loop.header == BasicBlockId::from_raw(1))
+        .unwrap_or_else(|| panic!("expected loop header bb1"));
+    let form = LoopSimplifyForm::analyze(&function, &cfg, natural_loop)
+        .unwrap_or_else(|| panic!("expected loop-simplify form"));
+    let contract =
+        LoopValueContract::analyze(&function, &cfg, &form).unwrap_or_else(|err| panic!("{err}"));
+
+    assert_eq!(contract.inputs(), &[input]);
+    assert_eq!(contract.carried(), &[induction, carried, output]);
+    assert_eq!(contract.outputs().len(), 1);
+    assert_eq!(contract.outputs()[0].local(), output);
+    assert_eq!(contract.outputs()[0].exits(), &[BasicBlockId::from_raw(3)]);
+    assert!(!contract.has_address_exposed_defs());
 }
 
 #[test]
@@ -3072,6 +3096,94 @@ fn loop_function() -> MirFunction {
         blocks,
         entry: BasicBlockId::from_raw(0),
     }
+}
+
+fn loop_value_contract_function() -> (MirFunction, LocalId, LocalId, LocalId, LocalId) {
+    let mut locals = Arena::new();
+    let input = push_local(&mut locals, "input", MirType::I32, None);
+    let induction = push_local(&mut locals, "i", MirType::I32, None);
+    let carried = push_local(&mut locals, "carried", MirType::I32, None);
+    let output = push_local(&mut locals, "output", MirType::I32, None);
+    let condition = push_local(&mut locals, "condition", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(induction),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(0))),
+            },
+            Statement::Assign {
+                place: Place::Local(carried),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(0))),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(condition),
+            rvalue: Rvalue::Binary {
+                op: starlight_compiler::mir::MirBinaryOp::Lt,
+                lhs: Operand::Copy(Box::new(Place::Local(induction))),
+                rhs: Operand::Const(ConstValue::I32(4)),
+                ty: ScalarType::I32,
+            },
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(condition))),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(carried),
+                rvalue: Rvalue::Binary {
+                    op: starlight_compiler::mir::MirBinaryOp::Add,
+                    lhs: Operand::Copy(Box::new(Place::Local(carried))),
+                    rhs: Operand::Copy(Box::new(Place::Local(input))),
+                    ty: ScalarType::I32,
+                },
+            },
+            Statement::Assign {
+                place: Place::Local(output),
+                rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(carried)))),
+            },
+            Statement::Assign {
+                place: Place::Local(induction),
+                rvalue: Rvalue::Binary {
+                    op: starlight_compiler::mir::MirBinaryOp::Add,
+                    lhs: Operand::Copy(Box::new(Place::Local(induction))),
+                    rhs: Operand::Const(ConstValue::I32(1)),
+                    ty: ScalarType::I32,
+                },
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(output))))),
+    });
+
+    (
+        MirFunction {
+            symbol: SymbolId::from_raw(0),
+            sig: FunctionSig {
+                params: vec![ParamSig::scalar(HirType::I32)],
+                ret: HirType::I32,
+            },
+            locals,
+            blocks,
+            entry: BasicBlockId::from_raw(0),
+        },
+        input,
+        induction,
+        carried,
+        output,
+    )
 }
 
 fn test_counted_loop(function: &MirFunction) -> Option<CountedLoop> {

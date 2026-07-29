@@ -3,8 +3,9 @@ use std::collections::HashSet;
 use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::NaturalLoop;
-use crate::mir::core::expr::{const_i32, copy_local, local_address_is_taken, operand_local};
-use crate::mir::core::loop_shape::LoopConditionForm;
+use crate::mir::core::expr::{const_i32, copy_local, operand_local};
+use crate::mir::core::loop_facts::LoopExitFacts;
+use crate::mir::core::loop_shape::{LoopConditionForm, LoopSimplifyForm};
 use crate::mir::core::visit::{statement_defines_local, visit_statement_use_locals};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -61,6 +62,7 @@ struct Candidate {
     condition: LocalId,
     bound: Operand,
     body: Vec<Statement>,
+    condition_live_out: bool,
 }
 
 fn optimize_function(
@@ -68,6 +70,7 @@ fn optimize_function(
     analyses: &AnalysisSnapshot,
     counters: &mut PassCounters,
 ) -> Result<ChangeSet, CompileError> {
+    let mut exit_facts = None;
     for loop_id in (0..analyses.loops().loops.len()).rev() {
         if !analyses.loop_nest().is_innermost(loop_id) {
             continue;
@@ -76,7 +79,7 @@ fn optimize_function(
             continue;
         };
         counters.inc("loops_seen");
-        let Some(candidate) = match_candidate(function, analyses, natural_loop) else {
+        let Some(mut candidate) = match_candidate(function, analyses, natural_loop) else {
             counters.inc("rejected_legality_or_shape");
             continue;
         };
@@ -90,7 +93,13 @@ fn optimize_function(
                 .is_none_or(|statements| statements > MAX_FULL_UNROLL_CLONED_STATEMENTS)
             {
                 counters.inc("rejected_full_unroll_statement_budget");
-            } else if !full_unroll_live_outs_are_safe(function, &candidate) {
+            } else if !prepare_full_unroll_live_outs(
+                function,
+                analyses,
+                natural_loop,
+                &mut candidate,
+                &mut exit_facts,
+            ) {
                 counters.inc("rejected_full_unroll_observable_state");
             } else {
                 apply_full_unroll_candidate(function, candidate, trip_count)?;
@@ -122,17 +131,36 @@ fn exact_constant_trip_count(candidate: &Candidate) -> Option<usize> {
     usize::try_from(*bound).ok()
 }
 
-fn full_unroll_live_outs_are_safe(function: &MirFunction, candidate: &Candidate) -> bool {
+fn prepare_full_unroll_live_outs(
+    function: &MirFunction,
+    analyses: &AnalysisSnapshot,
+    natural_loop: &NaturalLoop,
+    candidate: &mut Candidate,
+    exit_facts: &mut Option<LoopExitFacts>,
+) -> bool {
     // An indirect write through either address would invalidate SCEV's exact
     // induction proof or make the removed per-iteration guard assignments
     // observable. Direct condition users are also rejected because the guard
     // would have supplied `true` before every original body execution.
-    !local_address_is_taken(function, candidate.induction)
-        && !local_address_is_taken(function, candidate.condition)
-        && candidate.body.iter().all(|statement| {
-            !statement_defines_local(statement, candidate.condition)
-                && !statement_uses_local(statement, candidate.condition)
+    let Some(form) = LoopSimplifyForm::analyze(function, analyses.cfg(), natural_loop) else {
+        return false;
+    };
+    let Ok(contract) = LoopExitFacts::get_or_compute(exit_facts, function, analyses.cfg())
+        .contract(function, form.region(), form.header())
+    else {
+        return false;
+    };
+    if contract.is_address_exposed(candidate.induction)
+        || contract.is_address_exposed(candidate.condition)
+        || candidate.body.iter().any(|statement| {
+            statement_defines_local(statement, candidate.condition)
+                || statement_uses_local(statement, candidate.condition)
         })
+    {
+        return false;
+    }
+    candidate.condition_live_out = contract.is_output_at(candidate.condition, candidate.exit);
+    true
 }
 
 fn match_candidate(
@@ -199,6 +227,7 @@ fn match_candidate(
         condition: control.condition,
         bound: control.bound.clone(),
         body: latch.statements.clone(),
+        condition_live_out: false,
     })
 }
 
@@ -299,12 +328,15 @@ fn apply_full_unroll_candidate(
         // loads and stores retain their original program order.
         expanded.extend(candidate.body.iter().cloned());
     }
-    // The original loop reaches its exit only after the final header compare
-    // writes false. Preserve that value for any direct live-out use.
-    expanded.push(Statement::Assign {
-        place: Place::Local(candidate.condition),
-        rvalue: Rvalue::Use(const_i32(0)),
-    });
+    if candidate.condition_live_out {
+        // The original loop reaches its exit only after the final header
+        // compare writes false. The loop-value contract makes this repair
+        // conditional on an actual loop output instead of pass-local scanning.
+        expanded.push(Statement::Assign {
+            place: Place::Local(candidate.condition),
+            rvalue: Rvalue::Use(const_i32(0)),
+        });
+    }
 
     let header = function
         .blocks

@@ -7577,8 +7577,15 @@ fn exact_trip_unroll_candidate_program(
         terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
     });
     blocks.push(BasicBlock {
-        statements: Vec::new(),
-        terminator: Terminator::Return(Some(copy_local(induction))),
+        statements: vec![Statement::Assign {
+            place: Place::Local(sum),
+            rvalue: binary_i32(
+                MirBinaryOp::Add,
+                copy_local(induction),
+                copy_local(condition),
+            ),
+        }],
+        terminator: Terminator::Return(Some(copy_local(sum))),
     });
 
     (

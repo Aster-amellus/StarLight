@@ -68,7 +68,14 @@ pub struct MirSsaBlock {
 pub struct MirSsaPhi {
     pub dst: MirSsaValueId,
     pub source: LocalId,
+    pub kind: MirSsaPhiKind,
     pub incomings: Vec<MirSsaIncoming>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirSsaPhiKind {
+    Merge,
+    LoopExit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -115,7 +115,7 @@ pub fn build_ssa_with_debug(
     }
     let mut program = mir::ssa::build_ssa(&program)?;
     if debug.verify_ssa {
-        mir::ssa::verify_mir_ssa_program(&program)?;
+        mir::ssa::verify_mir_ssa_lcssa(&program)?;
     }
     if options.optimize {
         mir::ssa::optimize_ssa_with_debug(

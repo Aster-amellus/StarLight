@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 
 use crate::collection::Arena;
 use crate::error::CompileError;
-use crate::mir::analysis::{Cfg, DominatorTree};
+use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo};
+use crate::mir::core::loop_facts::LoopExitFacts;
+use crate::mir::core::loop_shape::LoopSimplifyForm;
 use crate::mir::ssa::promotion::SsaLitePlan;
 use crate::mir::{
     BasicBlockId, LocalDecl, LocalId, LocalKind, MirFunction, MirProgram, MirType, Operand, Place,
@@ -11,9 +13,9 @@ use crate::mir::{
 
 use super::tree::{
     MemoryObjectDecl, MemoryObjectId, MirSsaBlock, MirSsaBlockId, MirSsaCallDestination,
-    MirSsaFunction, MirSsaIncoming, MirSsaOperand, MirSsaPhi, MirSsaPlace, MirSsaProgram,
-    MirSsaRvalue, MirSsaStatement, MirSsaSwitchIntCase, MirSsaTerminator, MirSsaValueDecl,
-    MirSsaValueId, MirSsaValueOrigin,
+    MirSsaFunction, MirSsaIncoming, MirSsaOperand, MirSsaPhi, MirSsaPhiKind, MirSsaPlace,
+    MirSsaProgram, MirSsaRvalue, MirSsaStatement, MirSsaSwitchIntCase, MirSsaTerminator,
+    MirSsaValueDecl, MirSsaValueId, MirSsaValueOrigin,
 };
 
 pub fn build_ssa(program: &MirProgram) -> Result<MirSsaProgram, CompileError> {
@@ -29,7 +31,7 @@ pub fn build_ssa(program: &MirProgram) -> Result<MirSsaProgram, CompileError> {
 }
 
 fn build_function(function: &MirFunction) -> Result<MirSsaFunction, CompileError> {
-    FunctionBuilder::new(function).build()
+    FunctionBuilder::new(function)?.build()
 }
 
 struct FunctionBuilder<'a> {
@@ -40,6 +42,7 @@ struct FunctionBuilder<'a> {
     memory_objects: Arena<MemoryObjectDecl>,
     local_memory_objects: HashMap<u32, MemoryObjectId>,
     phi_locals: Vec<Vec<LocalId>>,
+    loop_exit_phi_locals: Vec<HashSet<LocalId>>,
     dom_children: Vec<Vec<BasicBlockId>>,
     param_indices: HashMap<u32, usize>,
     values: Arena<MirSsaValueDecl>,
@@ -49,7 +52,7 @@ struct FunctionBuilder<'a> {
 }
 
 impl<'a> FunctionBuilder<'a> {
-    fn new(function: &'a MirFunction) -> Self {
+    fn new(function: &'a MirFunction) -> Result<Self, CompileError> {
         let cfg = Cfg::new(function);
         let doms = DominatorTree::new(function, &cfg);
         let ssa_plan = SsaLitePlan::new(function);
@@ -60,16 +63,16 @@ impl<'a> FunctionBuilder<'a> {
             .iter()
             .map(|(pointer, target)| (pointer.raw(), *target))
             .collect();
-        let phi_locals = place_phi_nodes(
+        let (phi_locals, loop_exit_phi_locals) = place_phi_nodes(
             function,
             &cfg,
             &doms,
             &promotable,
             ssa_plan.scalar_address_aliases(),
-        );
+        )?;
         let dom_children = dominator_children(function, &doms);
         let param_indices = param_indices(function);
-        Self {
+        Ok(Self {
             function,
             cfg,
             promotable,
@@ -77,13 +80,14 @@ impl<'a> FunctionBuilder<'a> {
             memory_objects,
             local_memory_objects,
             phi_locals,
+            loop_exit_phi_locals,
             dom_children,
             param_indices,
             values: Arena::new(),
             blocks: Vec::new(),
             stacks: HashMap::new(),
             visited: vec![false; function.blocks.len()],
-        }
+        })
     }
 
     fn build(mut self) -> Result<MirSsaFunction, CompileError> {
@@ -143,6 +147,11 @@ impl<'a> FunctionBuilder<'a> {
                 phis.push(MirSsaPhi {
                     dst,
                     source: local,
+                    kind: if self.loop_exit_phi_locals[block_id.raw() as usize].contains(&local) {
+                        MirSsaPhiKind::LoopExit
+                    } else {
+                        MirSsaPhiKind::Merge
+                    },
                     incomings: Vec::new(),
                 });
             }
@@ -581,8 +590,10 @@ fn place_phi_nodes(
     doms: &DominatorTree,
     promotable: &HashSet<LocalId>,
     scalar_address_aliases: &HashMap<LocalId, LocalId>,
-) -> Vec<Vec<LocalId>> {
+) -> Result<(Vec<Vec<LocalId>>, Vec<HashSet<LocalId>>), CompileError> {
     let mut phi_locals = vec![Vec::new(); function.blocks.len()];
+    let exit_facts = LoopExitFacts::new(function, cfg);
+    let loop_exit_phi_locals = loop_exit_phi_locals(function, cfg, doms, promotable, &exit_facts)?;
     let frontier = doms.dominance_frontier(cfg);
     let defs = definition_blocks(function, promotable, scalar_address_aliases);
 
@@ -595,8 +606,22 @@ fn place_phi_nodes(
             .collect::<Vec<_>>();
         let mut has_phi = HashSet::new();
         let mut known_defs = defs.get(local).cloned().unwrap_or_default();
+        for (block_index, forced) in loop_exit_phi_locals.iter().enumerate() {
+            if !forced.contains(local) {
+                continue;
+            }
+            let block = BasicBlockId::from_raw(block_index as u32);
+            has_phi.insert(block);
+            phi_locals[block_index].push(*local);
+            if known_defs.insert(block) {
+                worklist.push(block);
+            }
+        }
         while let Some(block) = worklist.pop() {
             for frontier_block in &frontier[block.raw() as usize] {
+                if !exit_facts.is_live_at(*frontier_block, *local) {
+                    continue;
+                }
                 if !has_phi.insert(*frontier_block) {
                     continue;
                 }
@@ -613,7 +638,35 @@ fn place_phi_nodes(
         locals.dedup();
     }
 
-    phi_locals
+    Ok((phi_locals, loop_exit_phi_locals))
+}
+
+fn loop_exit_phi_locals(
+    function: &MirFunction,
+    cfg: &Cfg,
+    doms: &DominatorTree,
+    promotable: &HashSet<LocalId>,
+    exit_facts: &LoopExitFacts,
+) -> Result<Vec<HashSet<LocalId>>, CompileError> {
+    let loops = LoopInfo::new(function, cfg, doms);
+    let mut exit_locals = vec![HashSet::new(); function.blocks.len()];
+
+    for natural_loop in &loops.loops {
+        let Some(form) = LoopSimplifyForm::analyze(function, cfg, natural_loop) else {
+            continue;
+        };
+        let contract = exit_facts.contract(function, form.region(), form.header())?;
+        for output in contract.outputs() {
+            if !promotable.contains(&output.local()) {
+                continue;
+            }
+            for exit in output.exits() {
+                exit_locals[exit.raw() as usize].insert(output.local());
+            }
+        }
+    }
+
+    Ok(exit_locals)
 }
 
 fn definition_blocks(
