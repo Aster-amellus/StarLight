@@ -1260,6 +1260,9 @@ RISC-V backend: target-specific peephole and ABI lowering
 - `AffineMemoryAccess` 把任意层数的 MIR `Place::Index` 统一表示为
   `base + Σ(coeff * local)` 的元素偏移及有序的 affine index/stride 维度；
   循环变换据此比较访问关系和对象 shape，而不再各自匹配固定二维数组语法。
+  `AffineExpr::unit_local_with_offset` 统一分解 `local + constant`，让嵌套域下界
+  和 successor-row 初值共享同一代数判断；各 pass 仍分别证明非负性、控制关系
+  与改写合法性，不从表达式形状推导变换许可。
   `LoopUnrollAndJam` 对每个被重排的 store/load lane 对
   构造整数地址等式，并用系数 GCD 不整除常数项证明该等式无整数解；不能证明时
   保守拒绝。该检查只提供充分的 no-alias 证明，不把 affine 表示本身当作重排许可。

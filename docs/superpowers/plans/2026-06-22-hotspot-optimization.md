@@ -808,6 +808,30 @@ Validation:
   `5056521`;
 - production Rust falls from `54069` to `54032` `cloc` code lines.
 
+## 2026-07-30 Affine Unit-Offset Decomposition
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct attribution
+baseline for this stage is `4b2cca5 refactor(mir): match branch predicates by
+dataflow`.
+
+`LoopRepeatOverwriteElim` and `LoopUnrollAndJam` separately unpacked the same
+affine expression shape: one unit-coefficient local plus a constant offset.
+`AffineExpr::unit_local_with_offset` now owns that algebraic decomposition.
+Repeat-overwrite still requires either zero or a nonnegative parent offset;
+pointwise jam still requires exactly `parent + 1`. The shared query therefore
+removes syntax-level duplication without granting either transform new
+legality.
+
+Validation:
+
+- all 14 repeat-overwrite and 19 unroll-and-jam focused tests pass;
+- the complete Rust test suite passes;
+- Docker functional and h_functional suites pass `100/100` and `40/40`;
+- all 60 performance inputs pass MIR/SSA/LIR verification;
+- pass statistics and every generated assembly are byte-identical to
+  `4b2cca5`;
+- production Rust falls from `54032` to `54023` `cloc` code lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:

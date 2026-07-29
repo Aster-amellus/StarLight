@@ -504,15 +504,9 @@ fn loop_lower_bound(
     if expression.is_constant() && expression.constant_value() == 0 {
         return Some(LowerBound::Zero);
     }
-    let locals = expression.locals();
-    let [parent] = locals.as_slice() else {
-        return None;
-    };
-    let offset = i32::try_from(expression.constant_value()).ok()?;
-    (expression.coeff(*parent) == 1 && offset >= 0).then_some(LowerBound::ParentPlus {
-        parent: *parent,
-        offset,
-    })
+    let (parent, offset) = expression.unit_local_with_offset()?;
+    let offset = i32::try_from(offset).ok()?;
+    (offset >= 0).then_some(LowerBound::ParentPlus { parent, offset })
 }
 
 fn stable_bound(

@@ -60,12 +60,14 @@ impl AffineExpr {
     }
 
     pub fn unit_local(&self) -> Option<LocalId> {
-        if self.constant != 0 || self.overflowed || self.terms.len() != 1 {
-            return None;
-        }
-        self.terms
-            .first_key_value()
-            .and_then(|(local, coeff)| (*coeff == 1).then_some(*local))
+        let (local, offset) = self.unit_local_with_offset()?;
+        (offset == 0).then_some(local)
+    }
+
+    pub fn unit_local_with_offset(&self) -> Option<(LocalId, i64)> {
+        let (local, coeff) = self.terms.first_key_value()?;
+        (!self.overflowed && self.terms.len() == 1 && *coeff == 1)
+            .then_some((*local, self.constant))
     }
 
     /// Substitutes `local + distance` for `local`.

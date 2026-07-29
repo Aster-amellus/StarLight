@@ -710,12 +710,8 @@ fn successor_start_source(
         .collect::<Vec<_>>();
     let expression = AffineResolver::at_block_end(function, analyses.dom(), preheader)?
         .resolve(induction, &variables)?;
-    let locals = expression.locals();
-    let [source] = locals.as_slice() else {
-        return None;
-    };
-    (expression.coeff(*source) == 1 && expression.constant_value() == 1 && *source != induction)
-        .then_some(*source)
+    let (source, offset) = expression.unit_local_with_offset()?;
+    (offset == 1 && source != induction).then_some(source)
 }
 
 #[derive(Clone)]

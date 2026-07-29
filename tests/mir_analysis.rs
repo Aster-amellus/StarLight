@@ -570,6 +570,17 @@ fn affine_expr_normalizes_constants_and_terms() {
 }
 
 #[test]
+fn affine_expr_decomposes_unit_local_with_offset() {
+    use starlight_compiler::mir::analysis::affine::AffineExpr;
+
+    let parent = LocalId::from_raw(1);
+    let expr = AffineExpr::term(parent, 1).add(AffineExpr::constant(3));
+
+    assert_eq!(expr.unit_local_with_offset(), Some((parent, 3)));
+    assert_eq!(expr.unit_local(), None);
+}
+
+#[test]
 fn affine_expr_marks_arithmetic_overflow() {
     use starlight_compiler::mir::analysis::affine::AffineExpr;
 
