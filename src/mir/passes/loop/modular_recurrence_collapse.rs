@@ -1,16 +1,16 @@
 use std::collections::HashSet;
 
 use crate::error::CompileError;
-use crate::hir::{ConstValue, ScalarType};
-use crate::mir::analysis::{Cfg, NaturalLoop};
+use crate::mir::analysis::Cfg;
+use crate::mir::analysis::range::IntRangeFact;
+use crate::mir::analysis::scev::{ScevModRec, ScevValue};
 use crate::mir::core::cfg::terminator_edges;
 use crate::mir::core::expr::{
-    assign_copy, assign_i32_binary, assign_i32_const, assigned_copy, assigned_i32_add_const,
-    assigned_i32_binary, assigned_i32_binary_rhs_const, const_i32, copied_local as operand_local,
-    copy_local, local_address_is_taken,
+    assign_copy, assign_i32_binary, assign_i32_const, const_i32, copied_local as operand_local,
+    copy_local,
 };
-use crate::mir::core::loop_facts::{LoopExitFacts, LoopRegion, local_defined_in_blocks};
-use crate::mir::core::visit::{LocalAccessCounts, LocalDefinitionSite};
+use crate::mir::core::loop_facts::{LoopExitFacts, LoopRegion};
+use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
@@ -18,8 +18,8 @@ use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, MirType, Operand,
-    Place, Rvalue, Statement, Terminator,
+    BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, MirType, Place,
+    Statement, Terminator,
 };
 
 /// Collapses a bounded, side-effect-free modular recurrence after its exact
@@ -32,7 +32,6 @@ use crate::mir::{
 /// be summarized by one multiply, add, and remainder.
 pub struct LoopModularRecurrenceCollapse;
 
-const MAX_DEFINITION_DEPTH: usize = 6;
 const MIN_MAX_REMAINING_ITERATIONS: i64 = 4;
 
 impl MirPass for LoopModularRecurrenceCollapse {
@@ -48,11 +47,11 @@ impl MirPass for LoopModularRecurrenceCollapse {
         program: &mut MirProgram,
         ctx: &mut MirPassContext,
     ) -> Result<PreservedAnalyses, CompileError> {
-        FunctionPassDriver::new(self.info(), AnalysisUsage::loops()).run(
-            program,
-            ctx,
-            optimize_function,
-        )
+        let usage = AnalysisUsage {
+            range: true,
+            ..AnalysisUsage::scev_loops()
+        };
+        FunctionPassDriver::new(self.info(), usage).run(program, ctx, optimize_function)
     }
 }
 
@@ -62,21 +61,27 @@ fn optimize_function(
     counters: &mut PassCounters,
 ) -> Result<ChangeSet, CompileError> {
     let mut exit_facts = None;
-    let local_counts = LocalAccessCounts::analyze(function);
     for natural_loop in &analyses.loops().loops {
         counters.inc("loops_seen");
 
-        let Some(shape) = discover_shape(function, natural_loop) else {
+        let Some(latch) = natural_loop.unique_latch() else {
+            counters.reject(CollapseReject::MultipleLatches);
+            continue;
+        };
+        let Some(control) = analyses.counted_loop(function, natural_loop) else {
+            continue;
+        };
+        let Some(shape) = analyses
+            .scev()
+            .loop_modular_recs(function, latch)
+            .into_iter()
+            .find_map(|recurrence| discover_shape(function, &control, &recurrence))
+        else {
             continue;
         };
         counters.inc("candidates_seen");
 
-        if natural_loop.unique_latch().is_none() {
-            counters.reject(CollapseReject::MultipleLatches);
-            continue;
-        }
-
-        match prove_rewrite(function, analyses, shape, &local_counts, &mut exit_facts) {
+        match prove_rewrite(function, analyses, shape, &mut exit_facts) {
             Ok(rewrite) => {
                 let repair_count = usize::from(rewrite.live_remainder)
                     + usize::from(rewrite.live_induction)
@@ -97,7 +102,7 @@ fn optimize_function(
     Ok(ChangeSet::none())
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct RecurrenceShape {
     header: BasicBlockId,
     exit: BasicBlockId,
@@ -112,83 +117,73 @@ struct RecurrenceShape {
     divisor: i32,
 }
 
-fn discover_shape(function: &MirFunction, natural_loop: &NaturalLoop) -> Option<RecurrenceShape> {
-    if natural_loop.header != natural_loop.unique_latch()? {
-        return None;
-    }
-
-    let block = function.blocks.get(natural_loop.header)?;
-    let [
-        add,
-        remainder,
-        recurrence_copy,
-        next,
-        induction_copy,
-        compare,
-    ] = block.statements.as_slice()
-    else {
-        return None;
-    };
-
-    let (add_temp, recurrence, increment) = assigned_i32_add_const(add)?;
-    let (remainder_temp, dividend, divisor) =
-        assigned_i32_binary_rhs_const(remainder, MirBinaryOp::Rem)?;
-    if operand_local(dividend) != Some(add_temp) {
-        return None;
-    }
-    let (recurrence_dst, recurrence_src) = assigned_copy(recurrence_copy)?;
-    if recurrence_dst != recurrence || recurrence_src != remainder_temp {
-        return None;
-    }
-
-    let (next_induction, induction, step) = assigned_i32_add_const(next)?;
-    if step != 1 {
-        return None;
-    }
-    let (induction_dst, induction_src) = assigned_copy(induction_copy)?;
-    if induction_dst != induction || induction_src != next_induction {
-        return None;
-    }
-
-    let (condition, compared_induction, limit) = assigned_i32_binary(compare, MirBinaryOp::Lt)?;
-    let (compared_induction, limit) = (operand_local(compared_induction)?, operand_local(limit)?);
-    // Canonicalization may compare either the fresh temp or the induction
-    // local written from that temp by the immediately preceding statement.
-    if compared_induction != next_induction && compared_induction != induction {
-        return None;
-    }
-
-    let Terminator::SwitchBool {
-        discr,
-        false_target: exit,
-        true_target,
-    } = &block.terminator
-    else {
-        return None;
-    };
-    if operand_local(discr) != Some(condition)
-        || *true_target != natural_loop.header
-        || *exit == natural_loop.header
+fn discover_shape(
+    function: &MirFunction,
+    control: &CountedLoop,
+    recurrence: &ScevModRec,
+) -> Option<RecurrenceShape> {
+    if control.header != control.latch
+        || control.body != control.header
+        || control.step != 1
+        || control.original_predicate != MirBinaryOp::Lt
+        || !control.induction_on_lhs
+        || !control.body_on_true
+        || control.condition_form != LoopConditionForm::Direct
+        || !control.guard_suffix_is_exact
+        || control.comparison != control.condition
+        || control
+            .induction_update_statements
+            .iter()
+            .any(|index| *index >= control.comparison_statement)
     {
         return None;
     }
 
+    let block = function.blocks.get(control.header)?;
+    let next_induction = control
+        .induction_update_statements
+        .first()
+        .and_then(|index| block.statements.get(*index))
+        .and_then(|statement| {
+            let Statement::Assign {
+                place: Place::Local(local),
+                ..
+            } = statement
+            else {
+                return None;
+            };
+            Some(*local)
+        })?;
+    let covered = recurrence
+        .update_statements
+        .iter()
+        .chain(&control.induction_update_statements)
+        .copied()
+        .chain(std::iter::once(control.comparison_statement))
+        .collect::<HashSet<_>>();
+    if covered.len() != block.statements.len()
+        || covered.iter().any(|index| *index >= block.statements.len())
+    {
+        return None;
+    }
+    let limit = operand_local(&control.bound)?;
+
     Some(RecurrenceShape {
-        header: natural_loop.header,
-        exit: *exit,
-        add_temp,
-        remainder_temp,
-        recurrence,
+        header: control.header,
+        exit: control.exit,
+        add_temp: recurrence.pre_remainder,
+        remainder_temp: recurrence.remainder,
+        recurrence: recurrence.local,
         next_induction,
-        induction,
-        condition,
+        induction: control.induction,
+        condition: control.condition,
         limit,
-        increment,
-        divisor,
+        increment: recurrence.increment,
+        divisor: recurrence.modulus,
     })
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct CollapseRewrite {
     shape: RecurrenceShape,
     live_remainder: bool,
@@ -201,7 +196,6 @@ fn prove_rewrite(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
     shape: RecurrenceShape,
-    local_counts: &LocalAccessCounts,
     exit_facts: &mut Option<LoopExitFacts>,
 ) -> Result<CollapseRewrite, CollapseReject> {
     // For a self-edge the executable loop body is exactly the header. Derive
@@ -249,19 +243,15 @@ fn prove_rewrite(
         return Err(CollapseReject::ConstantDomain);
     }
 
-    let loop_blocks = HashSet::from([shape.header]);
-    let entry_trace = EntryDefinitionTrace {
-        function,
-        analyses,
-        loop_blocks: &loop_blocks,
-        header: shape.header,
-        local_counts,
-    };
-    let (start_definition, _) = entry_trace
-        .definition(shape.induction)
+    let add_rec = analyses
+        .scev()
+        .add_rec(shape.header, shape.induction)
         .ok_or(CollapseReject::UnknownStart)?;
-    let start = entry_trace
-        .constant(shape.induction)
+    let ScevValue::ConstI32(start) = add_rec.start else {
+        return Err(CollapseReject::UnknownStart);
+    };
+    let start_definition = add_rec
+        .start_definition
         .ok_or(CollapseReject::UnknownStart)?;
     if start < 0 {
         return Err(CollapseReject::UnknownStart);
@@ -280,12 +270,16 @@ fn prove_rewrite(
     }
     let first_next = start.checked_add(1).ok_or(CollapseReject::OverflowRisk)?;
 
-    if local_defined_in_blocks(function, &loop_blocks, shape.limit) {
+    let IntRangeFact::Range {
+        max: upper_bound, ..
+    } = analyses
+        .range()
+        .in_state(shape.header)
+        .map(|state| state.operand_fact(&copy_local(shape.limit)))
+        .unwrap_or(IntRangeFact::Unknown)
+    else {
         return Err(CollapseReject::UnknownBound);
-    }
-    let upper_bound = entry_trace
-        .upper_bound(shape.limit)
-        .ok_or(CollapseReject::UnknownBound)?;
+    };
 
     let max_remaining = i64::from(upper_bound) - i64::from(first_next);
     if max_remaining < MIN_MAX_REMAINING_ITERATIONS {
@@ -323,132 +317,18 @@ fn prove_rewrite(
         return Err(CollapseReject::LiveAddTemp);
     }
 
+    let live_remainder = contract.is_output_at(shape.remainder_temp, shape.exit);
+    let live_induction = contract.is_output_at(shape.induction, shape.exit);
+    let live_next_induction = shape.next_induction != shape.induction
+        && contract.is_output_at(shape.next_induction, shape.exit);
+    let live_condition = contract.is_output_at(shape.condition, shape.exit);
     Ok(CollapseRewrite {
         shape,
-        live_remainder: contract.is_output_at(shape.remainder_temp, shape.exit),
-        live_induction: contract.is_output_at(shape.induction, shape.exit),
-        live_next_induction: contract.is_output_at(shape.next_induction, shape.exit),
-        live_condition: contract.is_output_at(shape.condition, shape.exit),
+        live_remainder,
+        live_induction,
+        live_next_induction,
+        live_condition,
     })
-}
-
-struct EntryDefinitionTrace<'a> {
-    function: &'a MirFunction,
-    analyses: &'a AnalysisSnapshot,
-    loop_blocks: &'a HashSet<BasicBlockId>,
-    header: BasicBlockId,
-    local_counts: &'a LocalAccessCounts,
-}
-
-impl EntryDefinitionTrace<'_> {
-    fn definition(&self, local: LocalId) -> Option<(BasicBlockId, &Rvalue)> {
-        unique_dominating_outside_rvalue(
-            self.function,
-            self.analyses,
-            self.loop_blocks,
-            self.header,
-            local,
-            self.local_counts,
-        )
-    }
-
-    fn constant(&self, local: LocalId) -> Option<i32> {
-        let mut seen = HashSet::new();
-        self.constant_inner(local, local, &mut seen, 0)
-    }
-
-    fn constant_inner(
-        &self,
-        root: LocalId,
-        local: LocalId,
-        seen: &mut HashSet<LocalId>,
-        depth: usize,
-    ) -> Option<i32> {
-        if depth > MAX_DEFINITION_DEPTH
-            || !seen.insert(local)
-            || local_address_is_taken(self.function, local)
-            || (local != root && local_defined_in_blocks(self.function, self.loop_blocks, local))
-        {
-            return None;
-        }
-        let (_, rvalue) = self.definition(local)?;
-        match rvalue {
-            Rvalue::Use(Operand::Const(ConstValue::I32(value))) => Some(*value),
-            Rvalue::Use(source) => {
-                self.constant_inner(root, operand_local(source)?, seen, depth + 1)
-            }
-            Rvalue::Unary { .. }
-            | Rvalue::Binary { .. }
-            | Rvalue::Cast { .. }
-            | Rvalue::AddressOf(_)
-            | Rvalue::Load(_) => None,
-        }
-    }
-
-    fn upper_bound(&self, local: LocalId) -> Option<i32> {
-        let mut seen = HashSet::new();
-        self.upper_bound_inner(local, &mut seen, 0)
-    }
-
-    fn upper_bound_inner(
-        &self,
-        local: LocalId,
-        seen: &mut HashSet<LocalId>,
-        depth: usize,
-    ) -> Option<i32> {
-        if depth > MAX_DEFINITION_DEPTH
-            || !seen.insert(local)
-            || local_address_is_taken(self.function, local)
-            || local_defined_in_blocks(self.function, self.loop_blocks, local)
-        {
-            return None;
-        }
-        let (_, rvalue) = self.definition(local)?;
-        match rvalue {
-            Rvalue::Use(Operand::Const(ConstValue::I32(value))) => Some(*value),
-            Rvalue::Use(source) => self.upper_bound_inner(operand_local(source)?, seen, depth + 1),
-            Rvalue::Binary {
-                op: MirBinaryOp::Rem,
-                rhs: Operand::Const(ConstValue::I32(divisor)),
-                ty: ScalarType::I32,
-                ..
-            } if *divisor > 0 => divisor.checked_sub(1),
-            Rvalue::Unary { .. }
-            | Rvalue::Binary { .. }
-            | Rvalue::Cast { .. }
-            | Rvalue::AddressOf(_)
-            | Rvalue::Load(_) => None,
-        }
-    }
-}
-
-fn unique_dominating_outside_rvalue<'a>(
-    function: &'a MirFunction,
-    analyses: &AnalysisSnapshot,
-    loop_blocks: &HashSet<BasicBlockId>,
-    header: BasicBlockId,
-    local: LocalId,
-    local_counts: &LocalAccessCounts,
-) -> Option<(BasicBlockId, &'a Rvalue)> {
-    let LocalDefinitionSite::Statement { block, index } =
-        local_counts.unique_definition_where(local, |site| !loop_blocks.contains(&site.block()))?
-    else {
-        return None;
-    };
-    let Statement::Assign {
-        place: Place::Local(actual),
-        rvalue,
-    } = function.blocks.get(block)?.statements.get(index)?
-    else {
-        return None;
-    };
-    if *actual != local {
-        return None;
-    }
-    analyses
-        .dom()
-        .dominates(block, header)
-        .then_some((block, rvalue))
 }
 
 fn block_reachable_avoiding(

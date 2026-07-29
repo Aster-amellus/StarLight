@@ -1082,12 +1082,16 @@ RISC-V backend: target-specific peephole and ABI lowering
   约束。base 边直接接原 continuation，non-base 边保留 residual call，因此不会
   复制大数组 body 或栈帧；`STARLIGHT_DISABLE_RECURSIVE_GUARD_INLINE` 可用于 on/off
   汇编和 QEMU 二分；
-- `LoopModularRecurrenceCollapse`：在 late cleanup 的第二次 `SimplifyCfg` 后识别
-  单块纯递推 `x = (x + C) % D` 与 0-based unit induction。它原样保留第一次
+- `LoopModularRecurrenceCollapse`：在 late cleanup 的第二次 `SimplifyCfg` 后消费
+  共享 `CountedLoop` 与 SCEV 的 def-use 递推式，识别单块纯递推
+  `x = (x + C) % D` 与非负常量起点的 unit induction；互不依赖的 recurrence/control
+  update 可以重排，不再要求六条语句处于唯一固定次序。SCEV 沿唯一前驱链记录
+  induction 起点及其定义块，`RangeFacts` 提供正除数 signed remainder 的上下界，
+  pass 本身只保留重入、溢出、成本和 live-out 合法性。它原样保留第一次
   wrapping add/remainder，再把有界的剩余迭代汇总为 `remaining*C`、一次 add 和
   一次 remainder，从 CFG 中删除热 backedge。合法性要求正数 `0 < C < D`、支配
-  且重入必经的 induction 初始化、可沿唯一 copy/remainder 定义链证明的 trip
-  上界、所有汇总中间值均可表示为 i32、无 address-taken/内存/call/额外 statement，
+  且重入必经的 induction 初始化、`RangeFacts` 可证明的 trip 上界、所有汇总
+  中间值均可表示为 i32、无 address-taken/内存/call/额外 statement，
   并对 exit live-out 做精确修复；最后一次 pre-remainder add 若 live-out 则拒绝。
   pass 不新增 local，每函数改写一次后停止使用旧 CFG/LoopInfo，且可用
   `STARLIGHT_DISABLE_LOOP_MODULAR_RECURRENCE_COLLAPSE` 做 on/off 二分；

@@ -639,6 +639,7 @@ fn scev_lite_finds_i32_counted_loop_addrec() {
     assert_eq!(add_rec.latch, latch);
     assert_eq!(add_rec.local, induction);
     assert_eq!(add_rec.start, ScevValue::ConstI32(0));
+    assert_eq!(add_rec.start_definition, Some(BasicBlockId::from_raw(0)));
     assert_eq!(add_rec.step, 1);
     assert_eq!(add_rec.update_statements, vec![0]);
     assert_eq!(scev.add_recs().count(), 1);
@@ -2180,6 +2181,27 @@ fn range_facts_keep_nonnegative_bitand_with_signed_mask() {
     assert_eq!(
         exit_state.local_fact(masked),
         IntRangeFact::Range { min: 0, max: 255 }
+    );
+}
+
+#[test]
+fn range_state_bounds_signed_remainder_with_positive_divisor() {
+    let dividend = LocalId::from_raw(0);
+    let remainder = LocalId::from_raw(1);
+    let mut state = RangeState::unknown(2);
+    state.transfer_statement(&Statement::Assign {
+        place: Place::Local(remainder),
+        rvalue: Rvalue::Binary {
+            op: MirBinaryOp::Rem,
+            lhs: Operand::Copy(Box::new(Place::Local(dividend))),
+            rhs: Operand::Const(ConstValue::I32(8)),
+            ty: ScalarType::I32,
+        },
+    });
+
+    assert_eq!(
+        state.local_fact(remainder),
+        IntRangeFact::Range { min: -7, max: 7 }
     );
 }
 

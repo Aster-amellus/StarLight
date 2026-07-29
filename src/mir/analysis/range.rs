@@ -1074,7 +1074,10 @@ fn eval_rem(lhs: IntRangeFact, rhs: IntRangeFact) -> IntRangeFact {
             max: rhs_max.saturating_sub(1),
         }
     } else {
-        IntRangeFact::Unknown
+        IntRangeFact::Range {
+            min: rhs_max.saturating_sub(1).saturating_neg(),
+            max: rhs_max.saturating_sub(1),
+        }
     }
 }
 

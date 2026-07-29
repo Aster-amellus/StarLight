@@ -255,6 +255,28 @@ fn modular_recurrence_collapse_builds_four_statement_summary() {
 }
 
 #[test]
+fn modular_recurrence_collapse_accepts_independent_update_reordering() {
+    let (mut program, _) =
+        modular_recurrence_program(2047, 128, 65535, ModularRecurrenceExit::Recurrence);
+    let header = test_block_mut(&mut program.functions[0], 1);
+    // Keep both def-use chains ordered while placing the independent induction
+    // update before the modular state update.
+    header.statements[..5].rotate_left(3);
+
+    let ctx = run_named_o1_pass(&mut program, "loop-modular-recurrence-collapse");
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        ctx.stats
+            .counter("loop-modular-recurrence-collapse", "collapsed_loops"),
+        1
+    );
+    assert_eq!(program.functions[0].blocks.len(), 4);
+}
+
+#[test]
 fn modular_recurrence_collapse_accepts_unique_guarded_entry_edge() {
     let (mut program, _) =
         modular_recurrence_program(2047, 128, 65535, ModularRecurrenceExit::Recurrence);

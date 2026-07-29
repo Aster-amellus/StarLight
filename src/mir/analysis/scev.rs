@@ -2,6 +2,10 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, NaturalLoop};
+use crate::mir::core::expr::{
+    assigned_copy, assigned_i32_add_const, assigned_i32_binary_rhs_const, copied_local,
+    local_address_is_taken,
+};
 use crate::mir::core::loop_facts::loop_local_def_counts;
 use crate::mir::core::loop_shape::unique_external_predecessor;
 use crate::mir::{
@@ -19,7 +23,22 @@ pub struct ScevAddRec {
     pub latch: BasicBlockId,
     pub local: LocalId,
     pub start: ScevValue,
+    pub start_definition: Option<BasicBlockId>,
     pub step: i32,
+    pub update_statements: Vec<usize>,
+}
+
+/// A loop-carried `state = (state + increment) % modulus` recurrence.
+///
+/// The update may be interleaved with independent loop-control statements,
+/// but its three defining statements must form an ordered local def-use chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScevModRec {
+    pub local: LocalId,
+    pub pre_remainder: LocalId,
+    pub remainder: LocalId,
+    pub increment: i32,
+    pub modulus: i32,
     pub update_statements: Vec<usize>,
 }
 
@@ -47,7 +66,6 @@ impl ScevAnalysis {
 
     pub fn new_with_loop_info(function: &MirFunction, cfg: &Cfg, loops: &LoopInfo) -> Self {
         let mut add_recs = BTreeMap::new();
-
         for natural_loop in &loops.loops {
             let Some(latch) = natural_loop.unique_latch() else {
                 continue;
@@ -57,8 +75,8 @@ impl ScevAnalysis {
                 continue;
             };
             for induction in loop_inductions(function, latch, &def_counts) {
-                let start = loop_initial_value(function, cfg, natural_loop, induction.local)
-                    .unwrap_or(ScevValue::Unknown);
+                let (start, start_definition) =
+                    loop_initial_value(function, cfg, natural_loop, induction.local);
                 add_recs.insert(
                     (natural_loop.header.raw(), induction.local.raw()),
                     ScevAddRec {
@@ -66,6 +84,7 @@ impl ScevAnalysis {
                         latch,
                         local: induction.local,
                         start,
+                        start_definition,
                         step: induction.step,
                         update_statements: induction.update_statements,
                     },
@@ -92,6 +111,62 @@ impl ScevAnalysis {
 
     pub fn add_recs(&self) -> impl Iterator<Item = &ScevAddRec> {
         self.add_recs.values()
+    }
+
+    pub fn loop_modular_recs(
+        &self,
+        function: &MirFunction,
+        latch: BasicBlockId,
+    ) -> Vec<ScevModRec> {
+        let Some(block) = function.blocks.get(latch) else {
+            return Vec::new();
+        };
+        let mut definitions = HashMap::new();
+        for (index, statement) in block.statements.iter().enumerate() {
+            let Statement::Assign {
+                place: Place::Local(local),
+                ..
+            } = statement
+            else {
+                continue;
+            };
+            definitions
+                .entry(*local)
+                .and_modify(|definition: &mut (usize, &Statement, bool)| definition.2 = false)
+                .or_insert((index, statement, true));
+        }
+        block
+            .statements
+            .iter()
+            .enumerate()
+            .filter_map(|(state_index, statement)| {
+                let (local, remainder) = assigned_copy(statement)?;
+                let &(remainder_index, remainder_statement, remainder_unique) =
+                    definitions.get(&remainder)?;
+                let (_, dividend, modulus) =
+                    assigned_i32_binary_rhs_const(remainder_statement, MirBinaryOp::Rem)?;
+                let pre_remainder = copied_local(dividend)?;
+                let &(add_index, add_statement, add_unique) = definitions.get(&pre_remainder)?;
+                let (_, recurrence, increment) = assigned_i32_add_const(add_statement)?;
+                (add_index < remainder_index
+                    && remainder_index < state_index
+                    && recurrence == local
+                    && definitions.get(&local)?.2
+                    && remainder_unique
+                    && add_unique
+                    && local != remainder
+                    && local != pre_remainder
+                    && remainder != pre_remainder)
+                    .then_some(ScevModRec {
+                        local,
+                        pre_remainder,
+                        remainder,
+                        increment,
+                        modulus,
+                        update_statements: vec![add_index, remainder_index, state_index],
+                    })
+            })
+            .collect()
     }
 }
 
@@ -233,21 +308,45 @@ fn loop_initial_value(
     cfg: &Cfg,
     natural_loop: &NaturalLoop,
     local: LocalId,
-) -> Option<ScevValue> {
-    let preheader = unique_external_predecessor(cfg, natural_loop)?;
-    let block = function.blocks.get(preheader)?;
-    block.statements.iter().rev().find_map(|statement| {
-        let Statement::Assign {
-            place: Place::Local(dst),
-            rvalue,
-        } = statement
-        else {
-            return None;
+) -> (ScevValue, Option<BasicBlockId>) {
+    if local_address_is_taken(function, local) {
+        return (ScevValue::Unknown, None);
+    }
+    let Some(mut block_id) = unique_external_predecessor(cfg, natural_loop) else {
+        return (ScevValue::Unknown, None);
+    };
+    let mut seen = std::collections::HashSet::new();
+    while seen.insert(block_id) && !natural_loop.blocks.contains(&block_id) {
+        let Some(block) = function.blocks.get(block_id) else {
+            break;
         };
-        (*dst == local)
-            .then(|| scev_value_from_rvalue(rvalue))
-            .flatten()
-    })
+        if matches!(
+            block.terminator,
+            crate::mir::Terminator::Call {
+                destination: Some(Place::Local(dst)),
+                ..
+            } if dst == local
+        ) {
+            break;
+        }
+        if let Some(value) = block.statements.iter().rev().find_map(|statement| {
+            let Statement::Assign {
+                place: Place::Local(dst),
+                rvalue,
+            } = statement
+            else {
+                return None;
+            };
+            (*dst == local).then(|| scev_value_from_rvalue(rvalue))
+        }) {
+            return (value.unwrap_or(ScevValue::Unknown), Some(block_id));
+        }
+        let [predecessor] = cfg.predecessors(block_id) else {
+            break;
+        };
+        block_id = *predecessor;
+    }
+    (ScevValue::Unknown, None)
 }
 
 fn scev_value_from_rvalue(rvalue: &Rvalue) -> Option<ScevValue> {
