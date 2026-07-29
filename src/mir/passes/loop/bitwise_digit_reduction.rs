@@ -1,19 +1,20 @@
 use std::collections::HashSet;
 
 use crate::error::CompileError;
-use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::NaturalLoop;
-use crate::mir::core::expr::{const_i32, copied_local as operand_local, copy_local};
+use crate::mir::core::expr::{
+    assign_i32_binary, assigned_copy, assigned_i32_binary, assigned_i32_binary_locals,
+    assigned_i32_binary_rhs_const, assigned_i32_unary_local, const_i32,
+    copied_local as operand_local, copy_local, last_direct_i32_const_assignment,
+};
 use crate::mir::core::loop_facts::LoopExitFacts;
 use crate::mir::core::loop_shape::unique_goto_preheader;
-use crate::mir::core::visit::statement_defines_local;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
 use crate::mir::passes::framework::{AnalysisSnapshot, AnalysisUsage, ChangeSet, PassInfo};
 use crate::mir::{
-    BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, MirType, Operand, Place, Rvalue,
-    Statement, Terminator,
+    BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, MirType, Statement, Terminator,
 };
 
 /// Replaces an exact 32-round signed binary-digit AND/OR reduction with its
@@ -315,26 +316,26 @@ fn discover_candidate(
 
     let (lhs_remainder, lhs) =
         assign_binary_local_const(lhs_remainder_statement, MirBinaryOp::Rem, 2)?;
-    let (lhs_bit, copied_lhs_remainder) = assign_copy(lhs_bit_statement)?;
+    let (lhs_bit, copied_lhs_remainder) = assigned_copy(lhs_bit_statement)?;
     if copied_lhs_remainder != lhs_remainder {
         return None;
     }
     let (rhs_remainder, rhs) =
         assign_binary_local_const(rhs_remainder_statement, MirBinaryOp::Rem, 2)?;
-    let (rhs_bit, copied_rhs_remainder) = assign_copy(rhs_bit_statement)?;
+    let (rhs_bit, copied_rhs_remainder) = assigned_copy(rhs_bit_statement)?;
     if copied_rhs_remainder != rhs_remainder {
         return None;
     }
 
     let (lhs_quotient, divided_lhs) =
         assign_binary_local_const(lhs_quotient_statement, MirBinaryOp::Div, 2)?;
-    let (updated_lhs, copied_lhs_quotient) = assign_copy(lhs_update_statement)?;
+    let (updated_lhs, copied_lhs_quotient) = assigned_copy(lhs_update_statement)?;
     if divided_lhs != lhs || updated_lhs != lhs || copied_lhs_quotient != lhs_quotient {
         return None;
     }
     let (rhs_quotient, divided_rhs) =
         assign_binary_local_const(rhs_quotient_statement, MirBinaryOp::Div, 2)?;
-    let (updated_rhs, copied_rhs_quotient) = assign_copy(rhs_update_statement)?;
+    let (updated_rhs, copied_rhs_quotient) = assigned_copy(rhs_update_statement)?;
     if divided_rhs != rhs || updated_rhs != rhs || copied_rhs_quotient != rhs_quotient {
         return None;
     }
@@ -348,7 +349,7 @@ fn discover_candidate(
     }
 
     let (combined, combine_op, first_predicate, second_predicate) =
-        assign_binary_locals(combine_statement)?;
+        assigned_i32_binary_locals(combine_statement)?;
     if !same_unordered_pair(
         first_predicate,
         second_predicate,
@@ -363,12 +364,12 @@ fn discover_candidate(
         _ => return None,
     };
 
-    let (mask, negated) = assign_unary_local(mask_statement, crate::mir::MirUnaryOp::Neg)?;
+    let (mask, negated) = assigned_i32_unary_local(mask_statement, crate::mir::MirUnaryOp::Neg)?;
     if negated != combined {
         return None;
     }
     let (selected, selected_op, selected_lhs, selected_rhs) =
-        assign_binary_locals(selected_statement)?;
+        assigned_i32_binary_locals(selected_statement)?;
     if selected_op != MirBinaryOp::BitAnd {
         return None;
     }
@@ -381,7 +382,7 @@ fn discover_candidate(
     };
 
     let (accumulator, accumulate_op, accumulate_lhs, accumulate_rhs) =
-        assign_binary_locals(accumulate_statement)?;
+        assigned_i32_binary_locals(accumulate_statement)?;
     if accumulate_op != MirBinaryOp::Add
         || !same_unordered_pair(accumulate_lhs, accumulate_rhs, accumulator, selected)
     {
@@ -390,13 +391,13 @@ fn discover_candidate(
 
     let (next_power, shifted_power) =
         assign_binary_local_const(next_power_statement, MirBinaryOp::Shl, 1)?;
-    let (updated_power, copied_next_power) = assign_copy(power_update_statement)?;
+    let (updated_power, copied_next_power) = assigned_copy(power_update_statement)?;
     if shifted_power != power || updated_power != power || copied_next_power != next_power {
         return None;
     }
     let (next_counter, decremented_counter) =
         assign_binary_local_const(next_counter_statement, MirBinaryOp::Sub, 1)?;
-    let (updated_counter, copied_next_counter) = assign_copy(counter_update_statement)?;
+    let (updated_counter, copied_next_counter) = assigned_copy(counter_update_statement)?;
     if decremented_counter != counter
         || updated_counter != counter
         || copied_next_counter != next_counter
@@ -507,11 +508,11 @@ fn prove_candidate(
         // transform does not depend on prior unreachable-block cleanup.
         return Err(Reject::SideEntry);
     }
-    if last_direct_i32_assignment(preheader, candidate.counter) != Some(EXACT_ROUNDS) {
+    if last_direct_i32_const_assignment(preheader, candidate.counter) != Some(EXACT_ROUNDS) {
         return Err(Reject::TripCount);
     }
-    if last_direct_i32_assignment(preheader, candidate.accumulator) != Some(0)
-        || last_direct_i32_assignment(preheader, candidate.power) != Some(1)
+    if last_direct_i32_const_assignment(preheader, candidate.accumulator) != Some(0)
+        || last_direct_i32_const_assignment(preheader, candidate.power) != Some(1)
     {
         return Err(Reject::InitialState);
     }
@@ -542,43 +543,43 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
         rhs_positive,
     ] = candidate.scratch;
     let statements = vec![
-        assign_binary(
+        assign_i32_binary(
             lhs_sign,
             MirBinaryOp::Shr,
             copy_local(candidate.lhs),
             const_i32(31),
         ),
-        assign_binary(
+        assign_i32_binary(
             lhs_mask,
             MirBinaryOp::BitXor,
             copy_local(lhs_sign),
             const_i32(-1),
         ),
-        assign_binary(
+        assign_i32_binary(
             lhs_positive,
             MirBinaryOp::BitAnd,
             copy_local(candidate.lhs),
             copy_local(lhs_mask),
         ),
-        assign_binary(
+        assign_i32_binary(
             rhs_sign,
             MirBinaryOp::Shr,
             copy_local(candidate.rhs),
             const_i32(31),
         ),
-        assign_binary(
+        assign_i32_binary(
             rhs_mask,
             MirBinaryOp::BitXor,
             copy_local(rhs_sign),
             const_i32(-1),
         ),
-        assign_binary(
+        assign_i32_binary(
             rhs_positive,
             MirBinaryOp::BitAnd,
             copy_local(candidate.rhs),
             copy_local(rhs_mask),
         ),
-        assign_binary(
+        assign_i32_binary(
             candidate.accumulator,
             candidate.op.mir_op(),
             copy_local(lhs_positive),
@@ -630,13 +631,7 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
 }
 
 fn is_binary_statement(statement: &Statement, expected: MirBinaryOp) -> bool {
-    matches!(
-        statement,
-        Statement::Assign {
-            rvalue: Rvalue::Binary { op, ty: ScalarType::I32, .. },
-            ..
-        } if *op == expected
-    )
+    assigned_i32_binary(statement, expected).is_some()
 }
 
 fn assign_binary_local_const(
@@ -644,68 +639,8 @@ fn assign_binary_local_const(
     expected_op: MirBinaryOp,
     expected_constant: i32,
 ) -> Option<(LocalId, LocalId)> {
-    let Statement::Assign {
-        place: Place::Local(destination),
-        rvalue:
-            Rvalue::Binary {
-                op,
-                lhs,
-                rhs: Operand::Const(ConstValue::I32(constant)),
-                ty: ScalarType::I32,
-            },
-    } = statement
-    else {
-        return None;
-    };
-    (*op == expected_op && *constant == expected_constant)
-        .then_some((*destination, operand_local(lhs)?))
-}
-
-fn assign_binary_locals(statement: &Statement) -> Option<(LocalId, MirBinaryOp, LocalId, LocalId)> {
-    let Statement::Assign {
-        place: Place::Local(destination),
-        rvalue:
-            Rvalue::Binary {
-                op,
-                lhs,
-                rhs,
-                ty: ScalarType::I32,
-            },
-    } = statement
-    else {
-        return None;
-    };
-    Some((*destination, *op, operand_local(lhs)?, operand_local(rhs)?))
-}
-
-fn assign_unary_local(
-    statement: &Statement,
-    expected_op: crate::mir::MirUnaryOp,
-) -> Option<(LocalId, LocalId)> {
-    let Statement::Assign {
-        place: Place::Local(destination),
-        rvalue:
-            Rvalue::Unary {
-                op,
-                arg,
-                ty: ScalarType::I32,
-            },
-    } = statement
-    else {
-        return None;
-    };
-    (*op == expected_op).then_some((*destination, operand_local(arg)?))
-}
-
-fn assign_copy(statement: &Statement) -> Option<(LocalId, LocalId)> {
-    let Statement::Assign {
-        place: Place::Local(destination),
-        rvalue: Rvalue::Use(source),
-    } = statement
-    else {
-        return None;
-    };
-    Some((*destination, operand_local(source)?))
+    let (destination, lhs, constant) = assigned_i32_binary_rhs_const(statement, expected_op)?;
+    (constant == expected_constant).then_some((destination, operand_local(lhs)?))
 }
 
 fn same_unordered_pair(
@@ -715,32 +650,4 @@ fn same_unordered_pair(
     expected_rhs: LocalId,
 ) -> bool {
     (lhs == expected_lhs && rhs == expected_rhs) || (lhs == expected_rhs && rhs == expected_lhs)
-}
-
-fn last_direct_i32_assignment(block: &crate::mir::BasicBlock, local: LocalId) -> Option<i32> {
-    for statement in block.statements.iter().rev() {
-        if !statement_defines_local(statement, local) {
-            continue;
-        }
-        return match statement {
-            Statement::Assign {
-                place: Place::Local(destination),
-                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(value))),
-            } if *destination == local => Some(*value),
-            Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => None,
-        };
-    }
-    None
-}
-
-fn assign_binary(destination: LocalId, op: MirBinaryOp, lhs: Operand, rhs: Operand) -> Statement {
-    Statement::Assign {
-        place: Place::Local(destination),
-        rvalue: Rvalue::Binary {
-            op,
-            lhs,
-            rhs,
-            ty: ScalarType::I32,
-        },
-    }
 }

@@ -5,8 +5,9 @@ use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::{Cfg, NaturalLoop};
 use crate::mir::core::cfg::terminator_edges;
 use crate::mir::core::expr::{
-    const_i32, copied_local as operand_local, copy_local, local_address_is_taken,
-    operand_const_i32 as operand_i32,
+    assign_copy, assign_i32_binary, assign_i32_const, assigned_copy, assigned_i32_add_const,
+    assigned_i32_binary, assigned_i32_binary_rhs_const, const_i32, copied_local as operand_local,
+    copy_local, local_address_is_taken,
 };
 use crate::mir::core::loop_facts::{LoopExitFacts, LoopRegion, local_defined_in_blocks};
 use crate::mir::core::visit::statement_defines_local;
@@ -128,26 +129,28 @@ fn discover_shape(function: &MirFunction, natural_loop: &NaturalLoop) -> Option<
         return None;
     };
 
-    let (add_temp, recurrence, increment) = local_add_constant(add)?;
-    let (remainder_temp, dividend, divisor) = local_rem_constant(remainder)?;
-    if dividend != add_temp {
+    let (add_temp, recurrence, increment) = assigned_i32_add_const(add)?;
+    let (remainder_temp, dividend, divisor) =
+        assigned_i32_binary_rhs_const(remainder, MirBinaryOp::Rem)?;
+    if operand_local(dividend) != Some(add_temp) {
         return None;
     }
-    let (recurrence_dst, recurrence_src) = local_copy(recurrence_copy)?;
+    let (recurrence_dst, recurrence_src) = assigned_copy(recurrence_copy)?;
     if recurrence_dst != recurrence || recurrence_src != remainder_temp {
         return None;
     }
 
-    let (next_induction, induction, step) = local_add_constant(next)?;
+    let (next_induction, induction, step) = assigned_i32_add_const(next)?;
     if step != 1 {
         return None;
     }
-    let (induction_dst, induction_src) = local_copy(induction_copy)?;
+    let (induction_dst, induction_src) = assigned_copy(induction_copy)?;
     if induction_dst != induction || induction_src != next_induction {
         return None;
     }
 
-    let (condition, compared_induction, limit) = local_less_than(compare)?;
+    let (condition, compared_induction, limit) = assigned_i32_binary(compare, MirBinaryOp::Lt)?;
+    let (compared_induction, limit) = (operand_local(compared_induction)?, operand_local(limit)?);
     // Canonicalization may compare either the fresh temp or the induction
     // local written from that temp by the immediately preceding statement.
     if compared_induction != next_induction && compared_induction != induction {
@@ -182,75 +185,6 @@ fn discover_shape(function: &MirFunction, natural_loop: &NaturalLoop) -> Option<
         increment,
         divisor,
     })
-}
-
-fn local_add_constant(statement: &Statement) -> Option<(LocalId, LocalId, i32)> {
-    let Statement::Assign {
-        place: Place::Local(destination),
-        rvalue:
-            Rvalue::Binary {
-                op: MirBinaryOp::Add,
-                lhs,
-                rhs,
-                ty: ScalarType::I32,
-            },
-    } = statement
-    else {
-        return None;
-    };
-
-    if let (Some(local), Some(constant)) = (operand_local(lhs), operand_i32(rhs)) {
-        Some((*destination, local, constant))
-    } else if let (Some(constant), Some(local)) = (operand_i32(lhs), operand_local(rhs)) {
-        Some((*destination, local, constant))
-    } else {
-        None
-    }
-}
-
-fn local_rem_constant(statement: &Statement) -> Option<(LocalId, LocalId, i32)> {
-    let Statement::Assign {
-        place: Place::Local(destination),
-        rvalue:
-            Rvalue::Binary {
-                op: MirBinaryOp::Rem,
-                lhs,
-                rhs,
-                ty: ScalarType::I32,
-            },
-    } = statement
-    else {
-        return None;
-    };
-    Some((*destination, operand_local(lhs)?, operand_i32(rhs)?))
-}
-
-fn local_copy(statement: &Statement) -> Option<(LocalId, LocalId)> {
-    let Statement::Assign {
-        place: Place::Local(destination),
-        rvalue: Rvalue::Use(source),
-    } = statement
-    else {
-        return None;
-    };
-    Some((*destination, operand_local(source)?))
-}
-
-fn local_less_than(statement: &Statement) -> Option<(LocalId, LocalId, LocalId)> {
-    let Statement::Assign {
-        place: Place::Local(destination),
-        rvalue:
-            Rvalue::Binary {
-                op: MirBinaryOp::Lt,
-                lhs,
-                rhs,
-                ty: ScalarType::I32,
-            },
-    } = statement
-    else {
-        return None;
-    };
-    Some((*destination, operand_local(lhs)?, operand_local(rhs)?))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -605,25 +539,25 @@ fn apply_rewrite(function: &mut MirFunction, rewrite: CollapseRewrite) -> Result
     }
 
     let mut statements = vec![
-        assign_binary(
+        assign_i32_binary(
             shape.add_temp,
             MirBinaryOp::Sub,
             copy_local(shape.limit),
             copy_local(shape.next_induction),
         ),
-        assign_binary(
+        assign_i32_binary(
             shape.add_temp,
             MirBinaryOp::Mul,
             copy_local(shape.add_temp),
             const_i32(shape.increment),
         ),
-        assign_binary(
+        assign_i32_binary(
             shape.add_temp,
             MirBinaryOp::Add,
             copy_local(shape.recurrence),
             copy_local(shape.add_temp),
         ),
-        assign_binary(
+        assign_i32_binary(
             shape.recurrence,
             MirBinaryOp::Rem,
             copy_local(shape.add_temp),
@@ -640,10 +574,7 @@ fn apply_rewrite(function: &mut MirFunction, rewrite: CollapseRewrite) -> Result
         statements.push(assign_copy(shape.next_induction, shape.limit));
     }
     if rewrite.live_condition {
-        statements.push(Statement::Assign {
-            place: Place::Local(shape.condition),
-            rvalue: Rvalue::Use(const_i32(0)),
-        });
+        statements.push(assign_i32_const(shape.condition, 0));
     }
 
     // PERF: A profitable candidate replaces every post-first backedge with a
@@ -664,30 +595,10 @@ fn apply_rewrite(function: &mut MirFunction, rewrite: CollapseRewrite) -> Result
 
     // `Arena::push` returns the `next_id()` captured above by construction.
     // No fallible step remains after the header edge is changed.
-    let _inserted = function.blocks.push(BasicBlock {
-        statements,
-        terminator: Terminator::Goto(shape.exit),
-    });
+    let _inserted = function
+        .blocks
+        .push(BasicBlock::goto(statements, shape.exit));
     Ok(())
-}
-
-fn assign_binary(destination: LocalId, op: MirBinaryOp, lhs: Operand, rhs: Operand) -> Statement {
-    Statement::Assign {
-        place: Place::Local(destination),
-        rvalue: Rvalue::Binary {
-            op,
-            lhs,
-            rhs,
-            ty: ScalarType::I32,
-        },
-    }
-}
-
-fn assign_copy(destination: LocalId, source: LocalId) -> Statement {
-    Statement::Assign {
-        place: Place::Local(destination),
-        rvalue: Rvalue::Use(copy_local(source)),
-    }
 }
 
 #[derive(Debug, Clone, Copy)]

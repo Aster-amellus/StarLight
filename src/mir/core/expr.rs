@@ -1,8 +1,9 @@
 use std::collections::HashSet;
 
 use crate::hir::{ConstValue, ScalarType};
+use crate::mir::core::visit::statement_defines_local;
 use crate::mir::{
-    LocalId, MirBinaryOp, MirFunction, MirUnaryOp, Operand, Place, Rvalue, Statement,
+    BasicBlock, LocalId, MirBinaryOp, MirFunction, MirUnaryOp, Operand, Place, Rvalue, Statement,
 };
 
 pub fn local_place(local: LocalId) -> Place {
@@ -149,12 +150,68 @@ pub fn assigned_i32_binary(
     (*op == expected).then_some((*destination, lhs, rhs))
 }
 
+pub fn assigned_i32_binary_locals(
+    statement: &Statement,
+) -> Option<(LocalId, MirBinaryOp, LocalId, LocalId)> {
+    let Statement::Assign {
+        place: Place::Local(destination),
+        rvalue:
+            Rvalue::Binary {
+                op,
+                lhs,
+                rhs,
+                ty: ScalarType::I32,
+            },
+    } = statement
+    else {
+        return None;
+    };
+    Some((*destination, *op, copied_local(lhs)?, copied_local(rhs)?))
+}
+
+pub fn assigned_i32_binary_rhs_const(
+    statement: &Statement,
+    expected: MirBinaryOp,
+) -> Option<(LocalId, &Operand, i32)> {
+    let (destination, lhs, rhs) = assigned_i32_binary(statement, expected)?;
+    Some((destination, lhs, operand_const_i32(rhs)?))
+}
+
+pub fn assigned_i32_unary_local(
+    statement: &Statement,
+    expected: MirUnaryOp,
+) -> Option<(LocalId, LocalId)> {
+    let Statement::Assign {
+        place: Place::Local(destination),
+        rvalue:
+            Rvalue::Unary {
+                op,
+                arg,
+                ty: ScalarType::I32,
+            },
+    } = statement
+    else {
+        return None;
+    };
+    (*op == expected).then_some((*destination, copied_local(arg)?))
+}
+
 pub fn assigned_i32_add_const(statement: &Statement) -> Option<(LocalId, LocalId, i32)> {
     let (destination, lhs, rhs) = assigned_i32_binary(statement, MirBinaryOp::Add)?;
     copied_local(lhs)
         .zip(operand_const_i32(rhs))
         .or_else(|| copied_local(rhs).zip(operand_const_i32(lhs)))
         .map(|(base, amount)| (destination, base, amount))
+}
+
+pub fn last_direct_i32_const_assignment(block: &BasicBlock, local: LocalId) -> Option<i32> {
+    let statement = block
+        .statements
+        .iter()
+        .rev()
+        .find(|statement| statement_defines_local(statement, local))?;
+    let (destination, value) = assigned_i32_const(statement)?;
+    (destination == local).then_some(value)
 }
 
 pub fn operands_are_copied_locals(
