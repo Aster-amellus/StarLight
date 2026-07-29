@@ -652,9 +652,12 @@ fn loop_exit_phi_locals(
     let mut exit_locals = vec![HashSet::new(); function.blocks.len()];
 
     for natural_loop in &loops.loops {
-        let Some(form) = LoopSimplifyForm::analyze(function, cfg, natural_loop) else {
-            continue;
-        };
+        let form = LoopSimplifyForm::analyze(function, cfg, natural_loop).ok_or_else(|| {
+            CompileError::new(format!(
+                "internal error: loop header bb{} is not in loop-simplify form before SSA",
+                natural_loop.header.raw()
+            ))
+        })?;
         let contract = exit_facts.contract(function, form.region(), form.header())?;
         for output in contract.outputs() {
             if !promotable.contains(&output.local()) {

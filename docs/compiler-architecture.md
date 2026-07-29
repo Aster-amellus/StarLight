@@ -1141,7 +1141,9 @@ RISC-V backend: target-specific peephole and ABI lowering
   input、carried value 和逐 dedicated-exit output，并记录 address-exposed
   definition；SSA construction 用同一个闭合边界生成 exit phi，删除或折叠循环的
   MIR pass 则区分 productive-body liveness 与 exit observability，不能用
-  header-carried 集合近似两者；后者组合两层
+  header-carried 集合近似两者。SSA builder 把 `LoopSimplifyForm` 作为强前置条件：
+  任何仍缺少唯一 goto preheader、唯一结构 latch 或 dedicated exit 的自然循环都会
+  直接报内部错误，而不是静默跳过 loop-exit phi；后者组合两层
   `CountedLoop`、plain latch、唯一 preheader、各自稳定的 affine bound 与内外层
   value contract，square query 再附加相同 bound 与 zero-based unit-step 约束。
   reduction/pointwise unroll-and-jam、branch-reduction-jam 和 stencil versioning

@@ -147,6 +147,57 @@ fn ssa_builder_does_not_create_dead_loop_exit_merges() {
 }
 
 #[test]
+fn ssa_builder_rejects_loop_without_simplified_boundary() {
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Const(ConstValue::I32(1)),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Const(ConstValue::I32(1)),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(Operand::Const(ConstValue::I32(0)))),
+    });
+    let program = MirProgram {
+        symbols: SymbolTable::new(),
+        globals: Vec::new(),
+        functions: vec![MirFunction {
+            symbol: SymbolId::from_raw(0),
+            sig: FunctionSig {
+                params: Vec::new(),
+                ret: HirType::I32,
+            },
+            locals: Arena::new(),
+            blocks,
+            entry: BasicBlockId::from_raw(0),
+        }],
+    };
+
+    let error = build_ssa_program(&program)
+        .expect_err("SSA construction requires loop-simplify boundaries");
+    assert!(
+        error
+            .to_string()
+            .contains("loop header bb1 is not in loop-simplify form")
+    );
+}
+
+#[test]
 fn optimized_ssa_keeps_loop_preheader_values_outside_natural_loops() {
     let source = include_str!("../Test_Cases/performance/many_mat_cal-1.sy");
     let debug = CompilerDebugOptions {

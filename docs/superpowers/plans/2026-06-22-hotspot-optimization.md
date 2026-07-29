@@ -495,6 +495,34 @@ Admission and validation:
   dead total expression, a dead divide-by-zero expression, and an unmodeled
   live-out.
 
+## 2026-07-29 Fail-Closed LCSSA Construction
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct attribution
+baseline for this stage is `c813862 refactor(mir): validate modular loop
+transfers`.
+
+`run_required_pre_ssa_lowering` and O1 both establish `LoopSimplifyForm`, and
+the SSA builder already used `LoopValueContract` to force live loop outputs
+through dedicated `LoopExit` phis. The remaining gap was at the consumption
+boundary: if a natural loop was not simplified, the builder silently skipped
+its exit-phi contract. That could construct non-loop-closed SSA whenever the
+optional verifier was disabled.
+
+SSA construction now fails with the unsimplified loop header instead of
+continuing. A direct MIR regression test builds a loop whose exit is also
+reachable from outside the loop; the old builder accepted it, while the new
+builder rejects the missing unique preheader/dedicated-exit boundary.
+
+Validation:
+
+- all 60 performance inputs pass MIR/SSA/LIR verification and emit assembly
+  byte-identical to `c813862`;
+- all 28 SSA integration tests pass, including live loop-output insertion,
+  dead output suppression, verifier rejection, optimizer preservation, and the
+  new fail-closed boundary case;
+- this is a correctness-invariant stage, not a runtime optimization; production
+  Rust grows from `59844` to `59847` lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:
