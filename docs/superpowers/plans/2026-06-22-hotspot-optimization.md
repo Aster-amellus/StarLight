@@ -916,6 +916,33 @@ Validation:
   `e5b18ff`;
 - production Rust falls from `53903` to `53689` `cloc` code lines.
 
+## 2026-07-30 Consumer-owned MIR Core Surface
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct attribution
+baseline for this stage is `955c07b refactor(mir): trim local remap surface`.
+
+A repository-wide symbol audit found another set of public helpers with no
+compiler or test consumer. Most importantly, the two statement-pattern latch
+induction finders duplicated the SCEV `AddRec` plus on-demand `CountedLoop`
+path now used by every retained loop transform. The old `loop_touches_memory`
+query also owned a complete private statement/rvalue/operand/place walker after
+its last consumer had migrated to alias and MemorySSA effects.
+
+The stage removes those implementations together with unused CFG whole-target
+replacement/unique-predecessor counting, expression matchers, address-only use
+walkers, manual range seeding, and hard-register operand constructors. Public
+CLI behavior, pass order, candidates, legality, and rewrites are unchanged.
+
+Validation:
+
+- all 63 MIR-analysis, 252 MIR-pass, and 134 MIR/backend focused tests pass;
+- the complete Rust test suite passes;
+- Docker functional and h_functional suites pass `100/100` and `40/40`;
+- all 60 performance inputs pass MIR/SSA/LIR verification;
+- pass statistics and every generated assembly are byte-identical to
+  `955c07b`;
+- production Rust falls from `53689` to `53311` `cloc` code lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:

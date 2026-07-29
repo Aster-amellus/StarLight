@@ -9,7 +9,7 @@ use crate::hir::symbol::SymbolTable;
 
 use super::frame::{layout_machine_frame, plan_machine_frame};
 use super::regalloc::{MachineBlockFrequency, estimate_machine_block_frequency};
-use super::target::{RA, S0, SP, T6, ZERO};
+use super::target::{S0, T6, ZERO};
 use super::{
     MachineBlockId, MachineFrameLayout, MachineFramePlan, MachineFunction, MachineInst,
     MachineOpcode, MachineOperand, MachineReg, PhysReg, PseudoOpcode, RegClass, RvOpcode,
@@ -950,18 +950,6 @@ fn runtime_name(name: &str) -> &str {
 
 pub fn hard_zero() -> MachineOperand {
     MachineOperand::reg(MachineReg::phys(ZERO))
-}
-
-pub fn hard_sp() -> MachineOperand {
-    MachineOperand::reg(MachineReg::phys(SP))
-}
-
-pub fn hard_s0() -> MachineOperand {
-    MachineOperand::reg(MachineReg::phys(S0))
-}
-
-pub fn hard_ra() -> MachineOperand {
-    MachineOperand::reg(MachineReg::phys(RA))
 }
 
 #[cfg(test)]

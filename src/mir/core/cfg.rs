@@ -133,23 +133,6 @@ pub fn terminator_edges(from: BasicBlockId, terminator: &Terminator) -> Vec<Edge
     }
 }
 
-pub fn replace_all_targets(
-    terminator: &mut Terminator,
-    old: BasicBlockId,
-    new: BasicBlockId,
-) -> usize {
-    let mut replaced = 0;
-    let _ = rewrite_targets(terminator, |target| {
-        if target == old {
-            replaced += 1;
-            Ok(new)
-        } else {
-            Ok(target)
-        }
-    });
-    replaced
-}
-
 pub fn replace_edge_slot(terminator: &mut Terminator, slot: EdgeSlot, new: BasicBlockId) -> bool {
     match (terminator, slot) {
         (Terminator::Goto(target), EdgeSlot::Goto)
@@ -214,16 +197,6 @@ pub fn predecessor_counts(function: &MirFunction) -> Result<Vec<usize>, CompileE
     let mut counts = vec![0; function.blocks.len()];
     for (_, block) in function.blocks.iter() {
         for target in block_successors(block) {
-            counts[block_index(function, target)?] += 1;
-        }
-    }
-    Ok(counts)
-}
-
-pub fn unique_predecessor_counts(function: &MirFunction) -> Result<Vec<usize>, CompileError> {
-    let mut counts = vec![0; function.blocks.len()];
-    for (_, block) in function.blocks.iter() {
-        for target in unique_block_successors(block) {
             counts[block_index(function, target)?] += 1;
         }
     }

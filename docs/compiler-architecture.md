@@ -254,6 +254,10 @@ admission gate，最终仍必须检查 GreedyRA 的 spill/reload/store。pass �
 当前 remap surface 只保留 jam rewrite 实际使用的 local operand/statement clone；
 block/terminator clone 必须在出现真实 CFG-region consumer 后再加入，避免核心层
 长期保留没有合法性 owner 的通用接口。
+同样，旧 latch-induction finder 已由 SCEV `AddRec` 和按需 `CountedLoop` 查询
+完全取代；core 不再保留另一套 statement-shape induction 搜索。memory-touch、
+address-only use 和 target/predecessor helper 也只在有真实 consumer 时存在，
+避免“可能以后会用”的 façade 持续扩大。
 
 ### Error
 

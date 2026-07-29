@@ -456,13 +456,6 @@ pub(crate) fn reaching_local_rvalue(
     None
 }
 
-pub fn statement_def_place_mut(statement: &mut Statement) -> Option<&mut Place> {
-    match statement {
-        Statement::Assign { place, .. } | Statement::ZeroInit { place, .. } => Some(place),
-        Statement::Store { .. } => None,
-    }
-}
-
 pub fn statement_defines_local(statement: &Statement, local: LocalId) -> bool {
     matches!(statement_def_place(statement), Some(Place::Local(def)) if *def == local)
 }
@@ -496,56 +489,6 @@ pub fn terminator_reads_local(terminator: &Terminator, local: LocalId) -> bool {
         }
         Terminator::Return(Some(value)) => operand_value_uses_local(value, local),
         Terminator::Goto(_) | Terminator::Return(None) | Terminator::Unreachable => false,
-    }
-}
-
-pub fn statement_address_uses_local(statement: &Statement, local: LocalId) -> bool {
-    match statement {
-        Statement::Assign { place, rvalue } => {
-            place_address_uses_local(place, local) || rvalue_address_uses_local(rvalue, local)
-        }
-        Statement::Store { address, value, .. } => {
-            operand_address_uses_local(address, local) || operand_address_uses_local(value, local)
-        }
-        Statement::ZeroInit { place, .. } => place_address_uses_local(place, local),
-    }
-}
-
-pub fn terminator_address_uses_local(terminator: &Terminator, local: LocalId) -> bool {
-    match terminator {
-        Terminator::SwitchBool { discr, .. } => operand_address_uses_local(discr, local),
-        Terminator::SwitchInt { discr, .. } => operand_address_uses_local(discr, local),
-        Terminator::Call {
-            args, destination, ..
-        } => {
-            args.iter()
-                .any(|arg| operand_address_uses_local(arg, local))
-                || destination
-                    .as_ref()
-                    .is_some_and(|place| place_address_uses_local(place, local))
-        }
-        Terminator::Return(Some(value)) => operand_address_uses_local(value, local),
-        Terminator::Goto(_) | Terminator::Return(None) | Terminator::Unreachable => false,
-    }
-}
-
-pub fn rvalue_address_uses_local(rvalue: &Rvalue, local: LocalId) -> bool {
-    match rvalue {
-        Rvalue::Use(operand) => operand_address_uses_local(operand, local),
-        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
-            operand_address_uses_local(arg, local)
-        }
-        Rvalue::Binary { lhs, rhs, .. } => {
-            operand_address_uses_local(lhs, local) || operand_address_uses_local(rhs, local)
-        }
-        Rvalue::AddressOf(place) | Rvalue::Load(place) => place_address_uses_local(place, local),
-    }
-}
-
-pub fn operand_address_uses_local(operand: &Operand, local: LocalId) -> bool {
-    match operand {
-        Operand::Const(_) => false,
-        Operand::Copy(place) | Operand::Move(place) => place_address_uses_local(place, local),
     }
 }
 

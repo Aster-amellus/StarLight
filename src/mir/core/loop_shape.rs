@@ -1,13 +1,12 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::scev::{ScevAnalysis, ScevValue};
 use crate::mir::analysis::{Cfg, NaturalLoop};
 use crate::mir::core::expr::{
     assigned_copy, assigned_i32_const, copied_local, operand_const_i32 as operand_i32,
 };
-use crate::mir::core::loop_facts::{LoopRegion, LoopValueContract, loop_assigned_local_counts};
+use crate::mir::core::loop_facts::{LoopRegion, LoopValueContract};
 use crate::mir::core::visit::{
     LocalAccessCounts, reaching_local_rvalue, statement_def_place, statement_defines_local,
 };
@@ -15,12 +14,6 @@ use crate::mir::{
     BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Statement,
     Terminator,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BasicInduction {
-    pub local: LocalId,
-    pub step: i32,
-}
 
 /// Structural loop form guaranteed by `loop-simplify`.
 ///
@@ -613,145 +606,11 @@ pub fn loop_block_set(natural_loop: &NaturalLoop) -> HashSet<BasicBlockId> {
     natural_loop.blocks.iter().copied().collect()
 }
 
-pub fn loop_backedge(function: &MirFunction, natural_loop: &NaturalLoop) -> Option<BasicBlockId> {
-    let latch = function.blocks.get(natural_loop.unique_latch()?)?;
-    match &latch.terminator {
-        Terminator::Goto(target) if *target == natural_loop.header => Some(*target),
-        Terminator::SwitchBool { false_target, .. } if *false_target == natural_loop.header => {
-            Some(*false_target)
-        }
-        Terminator::SwitchBool { true_target, .. } if *true_target == natural_loop.header => {
-            Some(*true_target)
-        }
-        Terminator::Goto(_)
-        | Terminator::SwitchBool { .. }
-        | Terminator::SwitchInt { .. }
-        | Terminator::Call { .. }
-        | Terminator::Return(_)
-        | Terminator::Unreachable => None,
-    }
-}
-
 fn is_plain_backedge(function: &MirFunction, latch: BasicBlockId, header: BasicBlockId) -> bool {
     function
         .blocks
         .get(latch)
         .is_some_and(|block| block.terminator == Terminator::Goto(header))
-}
-
-pub fn find_latch_induction(
-    function: &MirFunction,
-    natural_loop: &NaturalLoop,
-    allowed_steps: impl Fn(i32) -> bool,
-) -> Option<BasicInduction> {
-    let latch = function.blocks.get(natural_loop.unique_latch()?)?;
-    for (index, statement) in latch.statements.iter().enumerate() {
-        if let Some(induction) =
-            temp_induction(latch.statements.get(index), latch.statements.get(index + 1))
-        {
-            if allowed_steps(induction.step) {
-                return Some(induction);
-            }
-        }
-
-        let Statement::Assign {
-            place: Place::Local(local),
-            rvalue,
-        } = statement
-        else {
-            continue;
-        };
-        if let Some(step) = induction_step(*local, rvalue) {
-            if allowed_steps(step) {
-                return Some(BasicInduction {
-                    local: *local,
-                    step,
-                });
-            }
-        }
-    }
-    None
-}
-
-pub fn find_unique_latch_induction(
-    function: &MirFunction,
-    natural_loop: &NaturalLoop,
-    loop_blocks: &HashSet<BasicBlockId>,
-    allowed_steps: impl Fn(i32) -> bool,
-) -> Result<BasicInduction, CompileError> {
-    let def_counts = loop_assigned_local_counts(function, loop_blocks)?;
-    let latch_id = natural_loop
-        .unique_latch()
-        .ok_or_else(|| CompileError::new("loop does not have a unique latch"))?;
-    let latch = function
-        .blocks
-        .get(latch_id)
-        .ok_or_else(|| CompileError::new("missing latch"))?;
-
-    for (index, statement) in latch.statements.iter().enumerate() {
-        if let Statement::Assign {
-            place: Place::Local(local),
-            rvalue,
-        } = statement
-        {
-            if def_counts.get(local).copied().unwrap_or(0) == 1 {
-                if let Some(step) = induction_step(*local, rvalue) {
-                    if allowed_steps(step) {
-                        return Ok(BasicInduction {
-                            local: *local,
-                            step,
-                        });
-                    }
-                }
-            }
-        }
-
-        if let Some(induction) = unique_temp_induction(
-            latch.statements.get(index),
-            latch.statements.get(index + 1),
-            &def_counts,
-        ) {
-            if allowed_steps(induction.step) {
-                return Ok(induction);
-            }
-        }
-    }
-
-    Err(CompileError::new("no matching latch induction"))
-}
-
-fn temp_induction(current: Option<&Statement>, next: Option<&Statement>) -> Option<BasicInduction> {
-    let Statement::Assign {
-        place: Place::Local(temp),
-        rvalue,
-    } = current?
-    else {
-        return None;
-    };
-    let Statement::Assign {
-        place: Place::Local(local),
-        rvalue: Rvalue::Use(Operand::Copy(place)),
-    } = next?
-    else {
-        return None;
-    };
-    if !matches!(place.as_ref(), Place::Local(copy) if copy == temp) {
-        return None;
-    }
-    let step = induction_step(*local, rvalue)?;
-    Some(BasicInduction {
-        local: *local,
-        step,
-    })
-}
-
-fn unique_temp_induction(
-    current: Option<&Statement>,
-    next: Option<&Statement>,
-    def_counts: &HashMap<LocalId, usize>,
-) -> Option<BasicInduction> {
-    let induction = temp_induction(current, next)?;
-    (def_counts.get(&induction.local).copied().unwrap_or(0) == 1).then_some(induction)
 }
 
 pub fn induction_step(local: LocalId, rvalue: &Rvalue) -> Option<i32> {

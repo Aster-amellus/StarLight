@@ -14,16 +14,8 @@ pub fn copy_local(local: LocalId) -> Operand {
     Operand::Copy(Box::new(local_place(local)))
 }
 
-pub fn move_local(local: LocalId) -> Operand {
-    Operand::Move(Box::new(local_place(local)))
-}
-
 pub fn const_i32(value: i32) -> Operand {
     Operand::Const(ConstValue::I32(value))
-}
-
-pub fn const_bool(value: bool) -> Operand {
-    const_i32(if value { 1 } else { 0 })
 }
 
 pub fn rvalue_use(operand: Operand) -> Rvalue {
@@ -150,50 +142,12 @@ pub fn assigned_i32_binary(
     (*op == expected).then_some((*destination, lhs, rhs))
 }
 
-pub fn assigned_i32_binary_locals(
-    statement: &Statement,
-) -> Option<(LocalId, MirBinaryOp, LocalId, LocalId)> {
-    let Statement::Assign {
-        place: Place::Local(destination),
-        rvalue:
-            Rvalue::Binary {
-                op,
-                lhs,
-                rhs,
-                ty: ScalarType::I32,
-            },
-    } = statement
-    else {
-        return None;
-    };
-    Some((*destination, *op, copied_local(lhs)?, copied_local(rhs)?))
-}
-
 pub fn assigned_i32_binary_rhs_const(
     statement: &Statement,
     expected: MirBinaryOp,
 ) -> Option<(LocalId, &Operand, i32)> {
     let (destination, lhs, rhs) = assigned_i32_binary(statement, expected)?;
     Some((destination, lhs, operand_const_i32(rhs)?))
-}
-
-pub fn assigned_i32_unary_local(
-    statement: &Statement,
-    expected: MirUnaryOp,
-) -> Option<(LocalId, LocalId)> {
-    let Statement::Assign {
-        place: Place::Local(destination),
-        rvalue:
-            Rvalue::Unary {
-                op,
-                arg,
-                ty: ScalarType::I32,
-            },
-    } = statement
-    else {
-        return None;
-    };
-    (*op == expected).then_some((*destination, copied_local(arg)?))
 }
 
 pub fn assigned_i32_add_const(statement: &Statement) -> Option<(LocalId, LocalId, i32)> {
@@ -212,20 +166,6 @@ pub fn last_direct_i32_const_assignment(block: &BasicBlock, local: LocalId) -> O
         .find(|statement| statement_defines_local(statement, local))?;
     let (destination, value) = assigned_i32_const(statement)?;
     (destination == local).then_some(value)
-}
-
-pub fn operands_are_copied_locals(
-    lhs: &Operand,
-    rhs: &Operand,
-    first: LocalId,
-    second: LocalId,
-) -> bool {
-    (copied_local(lhs) == Some(first) && copied_local(rhs) == Some(second))
-        || (copied_local(lhs) == Some(second) && copied_local(rhs) == Some(first))
-}
-
-pub fn is_simple_i32_operand(operand: &Operand) -> bool {
-    operand_const_i32(operand).is_some() || copied_local(operand).is_some()
 }
 
 pub fn assign_local(local: LocalId, rvalue: Rvalue) -> Statement {
@@ -287,13 +227,6 @@ pub fn unary_i32(op: MirUnaryOp, arg: Operand) -> Rvalue {
         op,
         arg,
         ty: ScalarType::I32,
-    }
-}
-
-pub fn rvalue_const_i32(rvalue: &Rvalue) -> Option<i32> {
-    match rvalue {
-        Rvalue::Use(operand) => operand_const_i32(operand),
-        _ => None,
     }
 }
 
