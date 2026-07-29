@@ -5,9 +5,9 @@ use crate::hir::ConstValue;
 use crate::hir::symbol::{SymbolId, SymbolKind, SymbolTable};
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::core::expr::{const_i32, operand_const_i32, operand_local};
+use crate::mir::core::loop_facts::{LoopExitFacts, LoopRegion, loop_defined_locals};
 use crate::mir::core::visit::{
-    statement_def_place, statement_reads_local, terminator_reads_local,
-    visit_statement_operands_mut, visit_terminator_operands_mut,
+    statement_def_place, visit_statement_operands_mut, visit_terminator_operands_mut,
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -163,7 +163,13 @@ fn find_candidate(
         return None;
     }
     let update_index = induction_decrement_index(latch_block, counted.induction)?;
-    if !loop_has_no_carried_local_state(body_block, latch_block, counted.induction, update_index) {
+    let region = LoopRegion::from_natural_loop(function, analyses.cfg(), natural_loop)?;
+    let loop_defs = loop_defined_locals(function, region.blocks()).ok()?;
+    let exit_facts = LoopExitFacts::new(function, analyses.cfg());
+    if loop_defs
+        .iter()
+        .any(|local| *local != counted.induction && exit_facts.is_live_at(counted.body, *local))
+    {
         return None;
     }
     if proof == NonZeroProof::NeedsNonNegativeInduction
@@ -293,115 +299,6 @@ fn rvalue_is_induction_minus_one(rvalue: &Rvalue, induction: LocalId) -> bool {
             ty: crate::hir::ScalarType::I32,
         } if operand_local(lhs) == Some(induction) && operand_const_i32(rhs) == Some(1)
     )
-}
-
-fn loop_has_no_carried_local_state(
-    body: &BasicBlock,
-    latch: &BasicBlock,
-    induction: LocalId,
-    induction_update_index: usize,
-) -> bool {
-    let loop_defs = loop_defined_locals(body, latch);
-    let mut seen_defs = BTreeSet::new();
-
-    if !scan_statement_uses_and_defs(
-        body.statements.iter(),
-        &body.terminator,
-        &loop_defs,
-        induction,
-        &mut seen_defs,
-    ) {
-        return false;
-    }
-    for statement in &latch.statements[..=induction_update_index] {
-        if !statement_local_uses_are_available(statement, &loop_defs, induction, &seen_defs) {
-            return false;
-        }
-        if let Some(Place::Local(local)) = statement_def_place(statement) {
-            seen_defs.insert(*local);
-        }
-    }
-    !terminator_reads_any_loop_def(&latch.terminator, &loop_defs, induction, &seen_defs)
-}
-
-fn scan_statement_uses_and_defs<'a>(
-    statements: impl Iterator<Item = &'a Statement>,
-    terminator: &Terminator,
-    loop_defs: &BTreeSet<LocalId>,
-    induction: LocalId,
-    seen_defs: &mut BTreeSet<LocalId>,
-) -> bool {
-    for statement in statements {
-        if !statement_local_uses_are_available(statement, loop_defs, induction, seen_defs) {
-            return false;
-        }
-        if let Some(Place::Local(local)) = statement_def_place(statement) {
-            seen_defs.insert(*local);
-        }
-    }
-    if !terminator_local_uses_are_available(terminator, loop_defs, induction, seen_defs) {
-        return false;
-    }
-    if let Terminator::Call {
-        destination: Some(Place::Local(local)),
-        ..
-    } = terminator
-    {
-        seen_defs.insert(*local);
-    }
-    true
-}
-
-fn statement_local_uses_are_available(
-    statement: &Statement,
-    loop_defs: &BTreeSet<LocalId>,
-    induction: LocalId,
-    seen_defs: &BTreeSet<LocalId>,
-) -> bool {
-    loop_defs
-        .iter()
-        .copied()
-        .filter(|local| *local != induction && !seen_defs.contains(local))
-        .all(|local| !statement_reads_local(statement, local))
-}
-
-fn terminator_local_uses_are_available(
-    terminator: &Terminator,
-    loop_defs: &BTreeSet<LocalId>,
-    induction: LocalId,
-    seen_defs: &BTreeSet<LocalId>,
-) -> bool {
-    loop_defs
-        .iter()
-        .copied()
-        .filter(|local| *local != induction && !seen_defs.contains(local))
-        .all(|local| !terminator_reads_local(terminator, local))
-}
-
-fn terminator_reads_any_loop_def(
-    terminator: &Terminator,
-    loop_defs: &BTreeSet<LocalId>,
-    induction: LocalId,
-    seen_defs: &BTreeSet<LocalId>,
-) -> bool {
-    !terminator_local_uses_are_available(terminator, loop_defs, induction, seen_defs)
-}
-
-fn loop_defined_locals(body: &BasicBlock, latch: &BasicBlock) -> BTreeSet<LocalId> {
-    let mut defs = BTreeSet::new();
-    for statement in body.statements.iter().chain(latch.statements.iter()) {
-        if let Some(Place::Local(local)) = statement_def_place(statement) {
-            defs.insert(*local);
-        }
-    }
-    if let Terminator::Call {
-        destination: Some(Place::Local(local)),
-        ..
-    } = &body.terminator
-    {
-        defs.insert(*local);
-    }
-    defs
 }
 
 fn induction_has_nonnegative_entry_def(
