@@ -14,7 +14,11 @@ use crate::mir::core::cfg::{EdgeRef, replace_edge_slot, rewrite_targets, termina
 use crate::mir::core::expr::copy_local;
 use crate::mir::core::loop_facts::LoopRegion;
 use crate::mir::core::loop_shape::unique_goto_preheader;
-use crate::mir::core::visit::{visit_statement_use_locals, visit_terminator_use_locals};
+use crate::mir::core::visit::{
+    count_direct_global_reads_in_statement, rewrite_direct_global_operand_reads_in_statement,
+    rewrite_direct_global_operand_reads_in_terminator, visit_statement_use_locals,
+    visit_terminator_use_locals,
+};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
@@ -745,7 +749,7 @@ fn plan_memory_phi_preheader_seed(
         counters.inc("region_seed_invalid_statement");
         return None;
     };
-    if target_uses != 1 || direct_global_reads_in_statement(statement, symbol) != 1 {
+    if target_uses != 1 || count_direct_global_reads_in_statement(statement, symbol) != 1 {
         counters.inc("region_seed_non_direct_target_use");
         return None;
     }
@@ -843,8 +847,10 @@ fn plan_memory_phi_exit_commit(
     let target_use_statement = target_use_statement?;
     let target_write_statement = target_write_statement?;
     if target_use_statement > target_write_statement
-        || direct_global_reads_in_statement(block.statements.get(target_use_statement)?, symbol)
-            != 1
+        || count_direct_global_reads_in_statement(
+            block.statements.get(target_use_statement)?,
+            symbol,
+        ) != 1
         || !matches!(
             block.statements.get(target_write_statement)?,
             Statement::Assign {
@@ -969,7 +975,7 @@ fn plan_definition_seeded_entry(
         let Some(statement) = block.statements.get(seed.statement) else {
             return Err(DefinitionSeedRejection::Guard);
         };
-        if direct_global_reads_in_statement(statement, symbol) != 0 {
+        if count_direct_global_reads_in_statement(statement, symbol) != 0 {
             saw_read_before_definition = true;
             continue;
         }
@@ -1696,7 +1702,7 @@ fn apply_guarded_plan(
             ));
         };
         if *symbol != plan.candidate.symbol
-            || direct_global_reads_in_statement(seed, plan.candidate.symbol) != 0
+            || count_direct_global_reads_in_statement(seed, plan.candidate.symbol) != 0
             || !matches!(rvalue, Rvalue::Use(Operand::Const(_)))
         {
             return Err(CompileError::new(
@@ -1849,137 +1855,26 @@ fn push_promoted_local(function: &mut MirFunction, candidate: Candidate) -> Loca
     )
 }
 
-fn direct_global_reads_in_statement(statement: &Statement, symbol: SymbolId) -> usize {
-    match statement {
-        Statement::Assign { place, rvalue } => {
-            direct_global_reads_in_place_address(place, symbol)
-                + direct_global_reads_in_rvalue(rvalue, symbol)
-        }
-        Statement::Store { address, value, .. } => {
-            direct_global_reads_in_operand(address, symbol)
-                + direct_global_reads_in_operand(value, symbol)
-        }
-        Statement::ZeroInit { place, .. } => direct_global_reads_in_place_address(place, symbol),
-    }
-}
-
-fn direct_global_reads_in_rvalue(rvalue: &Rvalue, symbol: SymbolId) -> usize {
-    match rvalue {
-        Rvalue::Use(operand) => direct_global_reads_in_operand(operand, symbol),
-        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
-            direct_global_reads_in_operand(arg, symbol)
-        }
-        Rvalue::Binary { lhs, rhs, .. } => {
-            direct_global_reads_in_operand(lhs, symbol)
-                + direct_global_reads_in_operand(rhs, symbol)
-        }
-        Rvalue::AddressOf(place) => direct_global_reads_in_place_address(place, symbol),
-        Rvalue::Load(place) => direct_global_reads_in_place_value(place, symbol),
-    }
-}
-
-fn direct_global_reads_in_operand(operand: &Operand, symbol: SymbolId) -> usize {
-    match operand {
-        Operand::Const(_) => 0,
-        Operand::Copy(place) | Operand::Move(place) => {
-            direct_global_reads_in_place_value(place, symbol)
-        }
-    }
-}
-
-fn direct_global_reads_in_place_value(place: &Place, symbol: SymbolId) -> usize {
-    match place {
-        Place::Global(current) => usize::from(*current == symbol),
-        Place::Index { base, index, .. } => {
-            direct_global_reads_in_place_address(base, symbol)
-                + direct_global_reads_in_operand(index, symbol)
-        }
-        Place::Local(_) | Place::Deref(_) => 0,
-    }
-}
-
-fn direct_global_reads_in_place_address(place: &Place, symbol: SymbolId) -> usize {
-    match place {
-        Place::Index { base, index, .. } => {
-            direct_global_reads_in_place_address(base, symbol)
-                + direct_global_reads_in_operand(index, symbol)
-        }
-        Place::Local(_) | Place::Global(_) | Place::Deref(_) => 0,
-    }
-}
-
 fn rewrite_statement(statement: &mut Statement, symbol: SymbolId, local: LocalId) {
-    match statement {
-        Statement::Assign { place, rvalue } => {
-            rewrite_rvalue(rvalue, symbol, local);
-            rewrite_place_indices(place, symbol, local);
-            if matches!(place, Place::Global(current) if *current == symbol) {
-                *place = Place::Local(local);
-            }
-        }
-        Statement::Store { address, value, .. } => {
-            rewrite_operand(address, symbol, local);
-            rewrite_operand(value, symbol, local);
-        }
-        Statement::ZeroInit { place, .. } => rewrite_place_indices(place, symbol, local),
-    }
-}
-
-fn rewrite_rvalue(rvalue: &mut Rvalue, symbol: SymbolId, local: LocalId) {
-    if matches!(rvalue, Rvalue::Load(Place::Global(current)) if *current == symbol) {
+    if let Statement::Assign { rvalue, .. } = statement
+        && matches!(rvalue, Rvalue::Load(Place::Global(current)) if *current == symbol)
+    {
         *rvalue = Rvalue::Use(copy_local(local));
-        return;
     }
-    match rvalue {
-        Rvalue::Use(operand) => rewrite_operand(operand, symbol, local),
-        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => rewrite_operand(arg, symbol, local),
-        Rvalue::Binary { lhs, rhs, .. } => {
-            rewrite_operand(lhs, symbol, local);
-            rewrite_operand(rhs, symbol, local);
-        }
-        Rvalue::AddressOf(place) | Rvalue::Load(place) => {
-            // AddressOf must keep the global's identity; only value-producing
-            // index operands are rewritten.
-            rewrite_place_indices(place, symbol, local);
-        }
+    rewrite_direct_global_operand_reads_in_statement(statement, &mut |current| {
+        (current == symbol).then_some(local)
+    });
+    if let Statement::Assign { place, .. } = statement
+        && matches!(place, Place::Global(current) if *current == symbol)
+    {
+        *place = Place::Local(local);
     }
 }
 
 fn rewrite_terminator(terminator: &mut Terminator, symbol: SymbolId, local: LocalId) {
-    match terminator {
-        Terminator::Goto(_) | Terminator::Unreachable | Terminator::Return(None) => {}
-        Terminator::SwitchBool { discr, .. }
-        | Terminator::SwitchInt { discr, .. }
-        | Terminator::Return(Some(discr)) => rewrite_operand(discr, symbol, local),
-        Terminator::Call {
-            args, destination, ..
-        } => {
-            for arg in args {
-                rewrite_operand(arg, symbol, local);
-            }
-            if let Some(destination) = destination {
-                rewrite_place_indices(destination, symbol, local);
-            }
-        }
-    }
-}
-
-fn rewrite_operand(operand: &mut Operand, symbol: SymbolId, local: LocalId) {
-    let (Operand::Copy(place) | Operand::Move(place)) = operand else {
-        return;
-    };
-    if matches!(place.as_ref(), Place::Global(current) if *current == symbol) {
-        **place = Place::Local(local);
-    } else {
-        rewrite_place_indices(place, symbol, local);
-    }
-}
-
-fn rewrite_place_indices(place: &mut Place, symbol: SymbolId, local: LocalId) {
-    if let Place::Index { base, index, .. } = place {
-        rewrite_place_indices(base, symbol, local);
-        rewrite_operand(index, symbol, local);
-    }
+    rewrite_direct_global_operand_reads_in_terminator(terminator, &mut |current| {
+        (current == symbol).then_some(local)
+    });
 }
 
 fn copy_global(symbol: SymbolId) -> Operand {

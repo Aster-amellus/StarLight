@@ -1040,6 +1040,10 @@ RISC-V backend: target-specific peephole and ABI lowering
   形状；`STARLIGHT_DISABLE_LOOP_PURE_CALL_CSE` 可用于 on/off 二分；
 - `LoopScalarGlobalPromotion`：在 loop fixed point 之后每个函数最多选择一个
   反复读写的 scalar global，把活动循环中的访问改为 loop-carried local。
+  它与只读 global hoist 共享 `mir::core::visit` 中的直接 global operand
+  遍历；该遍历只替换值 operand 和地址下标，不会改写 assignment/call
+  destination 或 `AddressOf` 的 global 根。显式 `Load(Global)` 与 global
+  write 仍由 promotion 自己处理，使只读 hoist 不会因基础设施复用而扩大候选域。
   对有短路退出的循环，它只克隆最多 6 个、16 条 statement 的纯 guard block，
   在第一个支配所有目标访问的 read 处按需装载；只有证明退出前必经目标写的边
   才进入原循环，clean/EOF 边保持直接退出，活动退出边按精确 edge slot 拆出

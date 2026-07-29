@@ -7,6 +7,10 @@ use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
 use crate::mir::analysis::memory_effects::RegionMemoryEffects;
 use crate::mir::analysis::{Cfg, NaturalLoop};
 use crate::mir::core::loop_shape::unique_goto_preheader;
+use crate::mir::core::visit::{
+    rewrite_direct_global_operand_reads_in_statement,
+    rewrite_direct_global_operand_reads_in_terminator,
+};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
@@ -127,9 +131,13 @@ fn hoist_loop_globals(
             continue;
         };
         for statement in &mut block.statements {
-            rewrite_statement_global_reads(statement, &replacements);
+            rewrite_direct_global_operand_reads_in_statement(statement, &mut |symbol| {
+                replacements.get(&symbol).copied()
+            });
         }
-        rewrite_terminator_global_reads(&mut block.terminator, &replacements);
+        rewrite_direct_global_operand_reads_in_terminator(&mut block.terminator, &mut |symbol| {
+            replacements.get(&symbol).copied()
+        });
     }
 
     Ok(candidates.len())
@@ -284,87 +292,6 @@ fn hoistable_global(
         return None;
     }
     Some(scalar)
-}
-
-fn rewrite_statement_global_reads(
-    statement: &mut Statement,
-    replacements: &HashMap<SymbolId, LocalId>,
-) {
-    match statement {
-        Statement::Assign { place, rvalue } => {
-            rewrite_place_index_global_reads(place, replacements);
-            rewrite_rvalue_global_reads(rvalue, replacements);
-        }
-        Statement::Store { address, value, .. } => {
-            rewrite_operand_global_reads(address, replacements);
-            rewrite_operand_global_reads(value, replacements);
-        }
-        Statement::ZeroInit { place, .. } => rewrite_place_index_global_reads(place, replacements),
-    }
-}
-
-fn rewrite_rvalue_global_reads(rvalue: &mut Rvalue, replacements: &HashMap<SymbolId, LocalId>) {
-    match rvalue {
-        Rvalue::Use(operand) => rewrite_operand_global_reads(operand, replacements),
-        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
-            rewrite_operand_global_reads(arg, replacements)
-        }
-        Rvalue::Binary { lhs, rhs, .. } => {
-            rewrite_operand_global_reads(lhs, replacements);
-            rewrite_operand_global_reads(rhs, replacements);
-        }
-        Rvalue::AddressOf(place) | Rvalue::Load(place) => {
-            rewrite_place_index_global_reads(place, replacements);
-        }
-    }
-}
-
-fn rewrite_terminator_global_reads(
-    terminator: &mut Terminator,
-    replacements: &HashMap<SymbolId, LocalId>,
-) {
-    match terminator {
-        Terminator::Goto(_) | Terminator::Unreachable | Terminator::Return(None) => {}
-        Terminator::SwitchBool { discr, .. }
-        | Terminator::SwitchInt { discr, .. }
-        | Terminator::Return(Some(discr)) => {
-            rewrite_operand_global_reads(discr, replacements);
-        }
-        Terminator::Call {
-            args, destination, ..
-        } => {
-            for arg in args {
-                rewrite_operand_global_reads(arg, replacements);
-            }
-            if let Some(destination) = destination {
-                rewrite_place_index_global_reads(destination, replacements);
-            }
-        }
-    }
-}
-
-fn rewrite_operand_global_reads(operand: &mut Operand, replacements: &HashMap<SymbolId, LocalId>) {
-    match operand {
-        Operand::Const(_) => {}
-        Operand::Copy(place) | Operand::Move(place) => match place.as_mut() {
-            Place::Global(symbol) => {
-                if let Some(local) = replacements.get(symbol).copied() {
-                    **place = Place::Local(local);
-                }
-            }
-            place => rewrite_place_index_global_reads(place, replacements),
-        },
-    }
-}
-
-fn rewrite_place_index_global_reads(place: &mut Place, replacements: &HashMap<SymbolId, LocalId>) {
-    match place {
-        Place::Local(_) | Place::Global(_) | Place::Deref(_) => {}
-        Place::Index { base, index, .. } => {
-            rewrite_place_index_global_reads(base, replacements);
-            rewrite_operand_global_reads(index, replacements);
-        }
-    }
 }
 
 fn copy_global(symbol: SymbolId) -> Operand {

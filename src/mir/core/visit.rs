@@ -1,4 +1,112 @@
+use crate::hir::symbol::SymbolId;
 use crate::mir::{LocalId, Operand, Place, Rvalue, Statement, Terminator};
+
+/// Rewrites direct scalar-global reads represented as `Copy` or `Move`
+/// operands while preserving global object identity in addresses and writes.
+///
+/// The callback is only queried for a direct `Place::Global` value operand.
+/// Global bases of indexed places, `AddressOf` roots, and assignment
+/// destinations remain unchanged; their value-producing index operands are
+/// still visited.
+pub fn rewrite_direct_global_operand_reads_in_statement(
+    statement: &mut Statement,
+    replacement: &mut impl FnMut(SymbolId) -> Option<LocalId>,
+) {
+    visit_statement_operands_mut(statement, &mut |operand| {
+        rewrite_direct_global_operand_read(operand, replacement);
+    });
+}
+
+pub fn rewrite_direct_global_operand_reads_in_terminator(
+    terminator: &mut Terminator,
+    replacement: &mut impl FnMut(SymbolId) -> Option<LocalId>,
+) {
+    visit_terminator_operands_mut(terminator, &mut |operand| {
+        rewrite_direct_global_operand_read(operand, replacement);
+    });
+}
+
+fn rewrite_direct_global_operand_read(
+    operand: &mut Operand,
+    replacement: &mut impl FnMut(SymbolId) -> Option<LocalId>,
+) {
+    let (Operand::Copy(place) | Operand::Move(place)) = operand else {
+        return;
+    };
+    match place.as_mut() {
+        Place::Global(symbol) => {
+            if let Some(local) = replacement(*symbol) {
+                **place = Place::Local(local);
+            }
+        }
+        Place::Local(_) | Place::Deref(_) | Place::Index { .. } => {}
+    }
+}
+
+/// Counts direct scalar-global value reads in a statement.
+///
+/// Both operand-form reads and `Load(Place::Global)` count. Address formation
+/// and write targets only contribute reads from their index operands.
+pub fn count_direct_global_reads_in_statement(statement: &Statement, symbol: SymbolId) -> usize {
+    match statement {
+        Statement::Assign { place, rvalue } => {
+            count_direct_global_reads_in_place_address(place, symbol)
+                + count_direct_global_reads_in_rvalue(rvalue, symbol)
+        }
+        Statement::Store { address, value, .. } => {
+            count_direct_global_reads_in_operand(address, symbol)
+                + count_direct_global_reads_in_operand(value, symbol)
+        }
+        Statement::ZeroInit { place, .. } => {
+            count_direct_global_reads_in_place_address(place, symbol)
+        }
+    }
+}
+
+fn count_direct_global_reads_in_rvalue(rvalue: &Rvalue, symbol: SymbolId) -> usize {
+    match rvalue {
+        Rvalue::Use(operand) => count_direct_global_reads_in_operand(operand, symbol),
+        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
+            count_direct_global_reads_in_operand(arg, symbol)
+        }
+        Rvalue::Binary { lhs, rhs, .. } => {
+            count_direct_global_reads_in_operand(lhs, symbol)
+                + count_direct_global_reads_in_operand(rhs, symbol)
+        }
+        Rvalue::AddressOf(place) => count_direct_global_reads_in_place_address(place, symbol),
+        Rvalue::Load(place) => count_direct_global_reads_in_place_value(place, symbol),
+    }
+}
+
+fn count_direct_global_reads_in_operand(operand: &Operand, symbol: SymbolId) -> usize {
+    match operand {
+        Operand::Const(_) => 0,
+        Operand::Copy(place) | Operand::Move(place) => {
+            count_direct_global_reads_in_place_value(place, symbol)
+        }
+    }
+}
+
+fn count_direct_global_reads_in_place_value(place: &Place, symbol: SymbolId) -> usize {
+    match place {
+        Place::Global(current) => usize::from(*current == symbol),
+        Place::Index { base, index, .. } => {
+            count_direct_global_reads_in_place_address(base, symbol)
+                + count_direct_global_reads_in_operand(index, symbol)
+        }
+        Place::Local(_) | Place::Deref(_) => 0,
+    }
+}
+
+fn count_direct_global_reads_in_place_address(place: &Place, symbol: SymbolId) -> usize {
+    match place {
+        Place::Index { base, index, .. } => {
+            count_direct_global_reads_in_place_address(base, symbol)
+                + count_direct_global_reads_in_operand(index, symbol)
+        }
+        Place::Local(_) | Place::Global(_) | Place::Deref(_) => 0,
+    }
+}
 
 pub fn visit_place_operands_mut(place: &mut Place, f: &mut impl FnMut(&mut Operand)) {
     match place {
