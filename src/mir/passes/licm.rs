@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::error::CompileError;
 use crate::hir::{ConstValue, types::ScalarType};
-use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
+use crate::mir::analysis::alias::AliasFacts;
+use crate::mir::analysis::memory_effects::RegionMemoryEffects;
 use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
 use crate::mir::core::loop_facts::{LoopRegion, loop_local_def_counts};
 use crate::mir::core::loop_shape::unique_goto_preheader;
@@ -13,10 +14,10 @@ use crate::mir::passes::counters::PassCounters;
 use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
-use crate::mir::passes::invariant_motion::{loop_written_memory, outside_local_uses};
+use crate::mir::passes::invariant_motion::outside_local_uses;
 use crate::mir::{
     BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram, Operand, Place, Rvalue,
-    Statement, Terminator,
+    Statement,
 };
 
 pub struct LoopInvariantCodeMotion;
@@ -28,10 +29,8 @@ struct HoistContext<'a> {
     doms: &'a DominatorTree,
     exit_successors: &'a [BasicBlockId],
     latch: BasicBlockId,
-    can_hoist_loads: bool,
     alias: &'a AliasFacts,
-    written_memory: &'a HashSet<MemoryKey>,
-    has_unknown_write: bool,
+    memory_effects: &'a RegionMemoryEffects,
 }
 
 impl MirPass for LoopInvariantCodeMotion {
@@ -100,9 +99,8 @@ fn hoist_loop(
     let loop_blocks = loop_region.blocks();
     let def_counts = loop_local_def_counts(function, loop_blocks)?;
     let outside_uses = outside_local_uses(function, loop_blocks);
-    let can_hoist_loads = loop_is_read_only(function, loop_blocks)?;
-    let (written_memory, has_unknown_write) =
-        loop_written_memory(function, loop_blocks, alias, "LICM")?;
+    let memory_effects = RegionMemoryEffects::analyze(function, alias, loop_blocks.iter().copied())
+        .ok_or_else(|| CompileError::new("internal error: invalid LICM loop block"))?;
     let exit_successors = loop_region.exit_successors();
     let hoist_context = HoistContext {
         def_counts: &def_counts,
@@ -111,10 +109,8 @@ fn hoist_loop(
         doms,
         exit_successors: &exit_successors,
         latch,
-        can_hoist_loads,
         alias,
-        written_memory: &written_memory,
-        has_unknown_write,
+        memory_effects: &memory_effects,
     };
     let mut by_block = HashMap::<BasicBlockId, Vec<usize>>::new();
     let mut hoisted = Vec::new();
@@ -155,40 +151,6 @@ fn hoist_loop(
         .ok_or_else(|| CompileError::new("internal error: invalid LICM preheader"))?;
     preheader_block.statements.extend(hoisted);
     Ok(hoisted_count)
-}
-
-fn loop_is_read_only(
-    function: &MirFunction,
-    loop_blocks: &HashSet<BasicBlockId>,
-) -> Result<bool, CompileError> {
-    for block_id in loop_blocks {
-        let block = function
-            .blocks
-            .get(*block_id)
-            .ok_or_else(|| CompileError::new("internal error: invalid LICM loop block"))?;
-        for statement in &block.statements {
-            match statement {
-                Statement::Assign {
-                    place: Place::Local(local),
-                    ..
-                } => {
-                    let Some(local) = function.locals.get(*local) else {
-                        return Err(CompileError::new("internal error: invalid LICM local"));
-                    };
-                    if local.object.is_some() {
-                        return Ok(false);
-                    }
-                }
-                Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => {
-                    return Ok(false);
-                }
-            }
-        }
-        if matches!(block.terminator, Terminator::Call { .. }) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 fn is_hoistable_statement(
@@ -234,11 +196,10 @@ fn is_hoistable_statement(
             rvalue,
             context.def_counts,
             context.alias,
-            context.written_memory,
-            context.has_unknown_write,
+            context.memory_effects,
         );
     }
-    rvalue_is_loop_invariant(rvalue, context.def_counts, context.can_hoist_loads)
+    rvalue_is_loop_invariant(rvalue, context.def_counts)
 }
 
 fn definition_dominates_loop_uses(
@@ -295,11 +256,7 @@ fn definition_dominates_use(
     }
 }
 
-fn rvalue_is_loop_invariant(
-    rvalue: &Rvalue,
-    def_counts: &HashMap<LocalId, usize>,
-    can_hoist_loads: bool,
-) -> bool {
+fn rvalue_is_loop_invariant(rvalue: &Rvalue, def_counts: &HashMap<LocalId, usize>) -> bool {
     match rvalue {
         Rvalue::Use(operand) => operand_is_loop_invariant(operand, def_counts),
         Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
@@ -310,7 +267,7 @@ fn rvalue_is_loop_invariant(
                 && operand_is_loop_invariant(lhs, def_counts)
                 && operand_is_loop_invariant(rhs, def_counts)
         }
-        Rvalue::Load(place) => can_hoist_loads && load_place_is_loop_invariant(place, def_counts),
+        Rvalue::Load(_) => false,
         Rvalue::AddressOf(place) => address_of_place_is_loop_invariant(place, def_counts),
     }
 }
@@ -354,51 +311,32 @@ fn address_of_place_is_loop_invariant(place: &Place, def_counts: &HashMap<LocalI
     }
 }
 
-fn load_place_is_loop_invariant(place: &Place, def_counts: &HashMap<LocalId, usize>) -> bool {
-    match place {
-        Place::Local(local) | Place::Deref(local) => !def_counts.contains_key(local),
-        Place::Global(_) => true,
-        Place::Index { base, index, .. } => {
-            load_place_is_loop_invariant(base, def_counts)
-                && operand_is_loop_invariant(index, def_counts)
-        }
-    }
-}
-
 fn rvalue_is_loop_invariant_load(
     rvalue: &Rvalue,
     def_counts: &HashMap<LocalId, usize>,
     alias: &AliasFacts,
-    written_memory: &HashSet<MemoryKey>,
-    has_unknown_write: bool,
+    memory_effects: &RegionMemoryEffects,
 ) -> bool {
     let Rvalue::Load(place) = rvalue else {
         return false;
     };
-    load_place_not_aliased(place, def_counts, alias, written_memory, has_unknown_write)
+    load_place_not_aliased(place, def_counts, alias, memory_effects)
 }
 
 fn load_place_not_aliased(
     place: &Place,
     def_counts: &HashMap<LocalId, usize>,
     alias: &AliasFacts,
-    written_memory: &HashSet<MemoryKey>,
-    has_unknown_write: bool,
+    memory_effects: &RegionMemoryEffects,
 ) -> bool {
-    if has_unknown_write {
-        return false;
-    }
-    if written_memory
-        .iter()
-        .any(|key| alias.key_may_alias_place(key, place))
-    {
+    if memory_effects.may_clobber_place(alias, place) {
         return false;
     }
     match place {
         Place::Local(local) | Place::Deref(local) => !def_counts.contains_key(local),
         Place::Global(_) => true,
         Place::Index { base, index, .. } => {
-            load_place_not_aliased(base, def_counts, alias, written_memory, has_unknown_write)
+            load_place_not_aliased(base, def_counts, alias, memory_effects)
                 && operand_is_loop_invariant(index, def_counts)
         }
     }

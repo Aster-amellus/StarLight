@@ -1,5 +1,5 @@
 use crate::mir::analysis::alias::{AliasFacts, MemoryClobber, MemoryKey};
-use crate::mir::{BasicBlockId, MirFunction, Statement, Terminator};
+use crate::mir::{BasicBlockId, MirFunction, Place, Statement, Terminator};
 
 /// Conservative write summary for a selected MIR block region.
 ///
@@ -48,6 +48,12 @@ impl RegionMemoryEffects {
         self.clobbers
             .iter()
             .any(|clobber| clobber.may_clobber(alias, key))
+    }
+
+    pub fn may_clobber_place(&self, alias: &AliasFacts, place: &Place) -> bool {
+        self.clobbers
+            .iter()
+            .any(|clobber| clobber.may_clobber_place(alias, place))
     }
 
     pub fn clobbers(&self) -> &[MemoryClobber] {

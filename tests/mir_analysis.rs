@@ -411,9 +411,21 @@ fn memory_clobbers_distinguish_exact_base_and_unknown_writes() {
         aliases.place_clobber(&Place::Global(global)),
         MemoryClobber::Exact {
             key: MemoryKey::Global(global.raw()),
+            base: MemoryBase::Global(global.raw()),
             clobbers_unknown: false,
         }
     );
+    let pointer_store = aliases.address_clobber(&Operand::Copy(Box::new(Place::Local(pointer))));
+    assert_eq!(
+        pointer_store,
+        MemoryClobber::Exact {
+            key: MemoryKey::DerefLocal(pointer.raw()),
+            base: MemoryBase::Global(global.raw()),
+            clobbers_unknown: true,
+        }
+    );
+    assert!(pointer_store.may_clobber(&aliases, &MemoryKey::Global(global.raw())));
+    assert!(!pointer_store.may_clobber(&aliases, &MemoryKey::Global(global.raw() + 1)));
     assert_eq!(
         aliases.address_clobber(&Operand::Move(Box::new(Place::Local(pointer)))),
         MemoryClobber::Base(MemoryBase::Global(global.raw()))

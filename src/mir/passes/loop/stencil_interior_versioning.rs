@@ -3,7 +3,8 @@ use std::collections::HashSet;
 use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::affine::AffineExpr;
-use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
+use crate::mir::analysis::alias::AliasFacts;
+use crate::mir::analysis::memory_effects::RegionMemoryEffects;
 use crate::mir::analysis::{DominatorTree, NaturalLoop};
 use crate::mir::core::expr::{binary_i32, const_i32, copy_local};
 use crate::mir::core::liveness::peak_integer_pressure;
@@ -1126,25 +1127,8 @@ fn bound_is_stable_in_loop(
     let Some(key) = alias.precise_place_key(place) else {
         return false;
     };
-    natural_loop.blocks.iter().all(|block_id| {
-        let Some(block) = function.blocks.get(*block_id) else {
-            return false;
-        };
-        !matches!(block.terminator, Terminator::Call { .. })
-            && block
-                .statements
-                .iter()
-                .all(|statement| !statement_may_write_key(alias, &key, statement))
-    })
-}
-
-fn statement_may_write_key(alias: &AliasFacts, key: &MemoryKey, statement: &Statement) -> bool {
-    match statement {
-        Statement::Assign { place, .. } | Statement::ZeroInit { place, .. } => {
-            alias.key_may_alias_place(key, place)
-        }
-        Statement::Store { address, .. } => alias.key_may_alias_address(key, address),
-    }
+    RegionMemoryEffects::analyze(function, alias, natural_loop.blocks.iter().copied())
+        .is_some_and(|effects| !effects.may_clobber(alias, &key))
 }
 
 fn block_has_only_scalar_calculations(function: &MirFunction, block: BasicBlockId) -> bool {

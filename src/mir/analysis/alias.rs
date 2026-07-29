@@ -43,14 +43,16 @@ pub enum MemoryBase {
 
 /// Conservative target descriptor for one memory write.
 ///
-/// `Exact` preserves the independent MemorySSA key channel. The
-/// `clobbers_unknown` bit records whether the same write must also advance the
-/// catch-all channel. `Base` is useful when provenance is known but no stable
-/// exact address key exists; `Unknown` is a full memory barrier.
+/// `Exact` preserves both the independent MemorySSA key channel and the
+/// provenance base used by region alias queries. The `clobbers_unknown` bit
+/// records whether the same write must also advance the catch-all channel.
+/// `Base` is used when provenance is known but no stable exact address key
+/// exists; `Unknown` is a full memory barrier.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MemoryClobber {
     Exact {
         key: MemoryKey,
+        base: MemoryBase,
         clobbers_unknown: bool,
     },
     Base(MemoryBase),
@@ -77,9 +79,30 @@ impl MemoryClobber {
     pub fn may_clobber(&self, alias: &AliasFacts, key: &MemoryKey) -> bool {
         match self {
             Self::Exact {
-                key: clobber_key, ..
-            } => alias.keys_alias(clobber_key, key) != AliasResult::NoAlias,
+                key: clobber_key,
+                base,
+                ..
+            } => match alias.keys_alias(clobber_key, key) {
+                AliasResult::NoAlias => false,
+                AliasResult::MustAlias => true,
+                AliasResult::MayAlias => alias.key_may_alias_base(key, *base),
+            },
             Self::Base(base) => alias.key_may_alias_base(key, *base),
+            Self::Unknown => true,
+        }
+    }
+
+    pub fn may_clobber_place(&self, alias: &AliasFacts, place: &Place) -> bool {
+        if let Some(key) = alias
+            .precise_place_key(place)
+            .or_else(|| alias.exact_place_key(place))
+        {
+            return self.may_clobber(alias, &key);
+        }
+        match self {
+            Self::Exact { base, .. } | Self::Base(base) => {
+                alias.bases_alias(*base, alias.place_base(place)) != AliasResult::NoAlias
+            }
             Self::Unknown => true,
         }
     }
@@ -228,6 +251,7 @@ impl AliasFacts {
             .or_else(|| self.exact_place_key(place));
         match key {
             Some(key) => MemoryClobber::Exact {
+                base: key_base(&key),
                 clobbers_unknown: key_needs_unknown_clobber(&key),
                 key,
             },
@@ -241,6 +265,7 @@ impl AliasFacts {
         match self.precise_address_key(address) {
             Some(key) => MemoryClobber::Exact {
                 key,
+                base: self.address_base(address),
                 clobbers_unknown: true,
             },
             None => MemoryClobber::base(self.address_base(address)),
