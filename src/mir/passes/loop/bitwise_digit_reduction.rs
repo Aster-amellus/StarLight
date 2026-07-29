@@ -9,13 +9,14 @@ use crate::mir::core::expr::{
     copied_local as operand_local, copy_local, last_direct_i32_const_assignment,
 };
 use crate::mir::core::loop_facts::{LoopExitFacts, LoopValueContract};
-use crate::mir::core::loop_shape::{LoopConditionForm, LoopSimplifyForm};
+use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm, LoopSimplifyForm};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
 use crate::mir::passes::framework::{AnalysisSnapshot, AnalysisUsage, ChangeSet, PassInfo};
 use crate::mir::{
-    BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, MirType, Statement, Terminator,
+    BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, MirType, Operand,
+    Place, Statement, Terminator,
 };
 
 /// Replaces a fixed-trip signed binary-digit AND/OR reduction with its scalar
@@ -29,8 +30,6 @@ use crate::mir::{
 pub struct LoopBitwiseDigitReduction;
 
 const I32_DIGITS: i32 = 32;
-const BODY_STATEMENT_COUNT: usize = 18;
-
 impl MirPass for LoopBitwiseDigitReduction {
     fn info(&self) -> PassInfo {
         PassInfo::disabled_by(
@@ -120,7 +119,7 @@ impl RejectReason for Reject {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Candidate {
     op: DigitOp,
     preheader: BasicBlockId,
@@ -135,11 +134,31 @@ struct Candidate {
     // The loop makes these six values dead on exit. Reusing them for the
     // summary avoids adding six independent locals for the mask chain.
     scratch: [LocalId; 6],
-    defined_locals: [LocalId; 19],
+    defined_locals: Vec<LocalId>,
+}
+
+struct DigitBody {
+    op: DigitOp,
+    lhs: LocalId,
+    rhs: LocalId,
+    accumulator: LocalId,
+    power: LocalId,
+    scratch: [LocalId; 6],
+    defined_locals: Vec<LocalId>,
+}
+
+#[derive(Clone, Copy)]
+struct DigitLane {
+    input: LocalId,
+    predicate: LocalId,
+    remainder_index: usize,
+    quotient_index: usize,
+    input_update_index: usize,
+    predicate_index: usize,
 }
 
 impl Candidate {
-    fn mutated_blocks(self) -> [BasicBlockId; 3] {
+    fn mutated_blocks(&self) -> [BasicBlockId; 3] {
         [self.preheader, self.header, self.body]
     }
 }
@@ -170,7 +189,7 @@ fn optimize_function(
 
         let values = LoopExitFacts::get_or_compute(&mut exit_facts, function, analyses.cfg())
             .contract(function, form.region(), form.header())?;
-        if let Err(reason) = prove_candidate(function, analyses, candidate, &values) {
+        if let Err(reason) = prove_candidate(function, analyses, &candidate, &values) {
             counters.reject(reason);
             continue;
         }
@@ -190,7 +209,7 @@ fn optimize_function(
         return Ok(ChangeSet::none());
     }
 
-    for candidate in candidates.iter().copied() {
+    for candidate in &candidates {
         apply_candidate(function, candidate)?;
     }
     counters.add("collapsed_loops", candidates.len());
@@ -221,40 +240,16 @@ fn has_body_side_entry(
     };
     // Restrict the diagnostic to the same exact digit-body prefilter so an
     // arbitrary irreducible loop does not inflate this pass's reject stats.
-    body.statements.len() == BODY_STATEMENT_COUNT
+    is_digit_body_prefilter(body)
         && matches!(body.terminator, Terminator::Goto(target) if target == natural_loop.header)
-        && body
-            .statements
-            .iter()
-            .filter(|statement| is_binary_statement(statement, MirBinaryOp::Rem))
-            .count()
-            == 2
-        && body
-            .statements
-            .iter()
-            .filter(|statement| is_binary_statement(statement, MirBinaryOp::Div))
-            .count()
-            == 2
         && analyses.cfg().predecessors(latch) != [natural_loop.header]
 }
 
 fn has_structural_candidate(function: &MirFunction) -> bool {
-    function.blocks.iter().any(|(_, block)| {
-        block.statements.len() == BODY_STATEMENT_COUNT
-            && matches!(block.terminator, Terminator::Goto(_))
-            && block
-                .statements
-                .iter()
-                .filter(|statement| is_binary_statement(statement, MirBinaryOp::Rem))
-                .count()
-                == 2
-            && block
-                .statements
-                .iter()
-                .filter(|statement| is_binary_statement(statement, MirBinaryOp::Div))
-                .count()
-                == 2
-    })
+    function
+        .blocks
+        .iter()
+        .any(|(_, block)| is_digit_body_prefilter(block))
 }
 
 fn discover_candidate(
@@ -304,172 +299,245 @@ fn discover_candidate(
     let ScevValue::ConstI32(rounds) = control.start else {
         return None;
     };
-
-    let [
-        lhs_remainder_statement,
-        lhs_bit_statement,
-        rhs_remainder_statement,
-        rhs_bit_statement,
-        lhs_quotient_statement,
-        lhs_update_statement,
-        rhs_quotient_statement,
-        rhs_update_statement,
-        lhs_predicate_statement,
-        rhs_predicate_statement,
-        combine_statement,
-        mask_statement,
-        selected_statement,
-        accumulate_statement,
-        next_power_statement,
-        power_update_statement,
-        next_counter_statement,
-        counter_update_statement,
-    ] = body.statements.as_slice()
-    else {
-        return None;
-    };
-
-    let (lhs_remainder, lhs) =
-        assign_binary_local_const(lhs_remainder_statement, MirBinaryOp::Rem, 2)?;
-    let (lhs_bit, copied_lhs_remainder) = assigned_copy(lhs_bit_statement)?;
-    if copied_lhs_remainder != lhs_remainder {
-        return None;
-    }
-    let (rhs_remainder, rhs) =
-        assign_binary_local_const(rhs_remainder_statement, MirBinaryOp::Rem, 2)?;
-    let (rhs_bit, copied_rhs_remainder) = assigned_copy(rhs_bit_statement)?;
-    if copied_rhs_remainder != rhs_remainder {
-        return None;
-    }
-
-    let (lhs_quotient, divided_lhs) =
-        assign_binary_local_const(lhs_quotient_statement, MirBinaryOp::Div, 2)?;
-    let (updated_lhs, copied_lhs_quotient) = assigned_copy(lhs_update_statement)?;
-    if divided_lhs != lhs || updated_lhs != lhs || copied_lhs_quotient != lhs_quotient {
-        return None;
-    }
-    let (rhs_quotient, divided_rhs) =
-        assign_binary_local_const(rhs_quotient_statement, MirBinaryOp::Div, 2)?;
-    let (updated_rhs, copied_rhs_quotient) = assigned_copy(rhs_update_statement)?;
-    if divided_rhs != rhs || updated_rhs != rhs || copied_rhs_quotient != rhs_quotient {
-        return None;
-    }
-
-    let (lhs_predicate, compared_lhs_remainder) =
-        assign_binary_local_const(lhs_predicate_statement, MirBinaryOp::Eq, 1)?;
-    let (rhs_predicate, compared_rhs_remainder) =
-        assign_binary_local_const(rhs_predicate_statement, MirBinaryOp::Eq, 1)?;
-    if compared_lhs_remainder != lhs_remainder || compared_rhs_remainder != rhs_remainder {
-        return None;
-    }
-
-    let (combined, combine_op, first_predicate, second_predicate) =
-        assigned_i32_binary_locals(combine_statement)?;
-    if !same_unordered_pair(
-        first_predicate,
-        second_predicate,
-        lhs_predicate,
-        rhs_predicate,
-    ) {
-        return None;
-    }
-    let op = match combine_op {
-        MirBinaryOp::BitAnd => DigitOp::And,
-        MirBinaryOp::BitOr => DigitOp::Or,
-        _ => return None,
-    };
-
-    let (mask, negated) = assigned_i32_unary_local(mask_statement, crate::mir::MirUnaryOp::Neg)?;
-    if negated != combined {
-        return None;
-    }
-    let (selected, selected_op, selected_lhs, selected_rhs) =
-        assigned_i32_binary_locals(selected_statement)?;
-    if selected_op != MirBinaryOp::BitAnd {
-        return None;
-    }
-    let power = if selected_lhs == mask && selected_rhs != mask {
-        selected_rhs
-    } else if selected_rhs == mask && selected_lhs != mask {
-        selected_lhs
-    } else {
-        return None;
-    };
-
-    let (accumulator, accumulate_op, accumulate_lhs, accumulate_rhs) =
-        assigned_i32_binary_locals(accumulate_statement)?;
-    if accumulate_op != MirBinaryOp::Add
-        || !same_unordered_pair(accumulate_lhs, accumulate_rhs, accumulator, selected)
-    {
-        return None;
-    }
-
-    let (next_power, shifted_power) =
-        assign_binary_local_const(next_power_statement, MirBinaryOp::Shl, 1)?;
-    let (updated_power, copied_next_power) = assigned_copy(power_update_statement)?;
-    if shifted_power != power || updated_power != power || copied_next_power != next_power {
-        return None;
-    }
-    let (next_counter, decremented_counter) =
-        assign_binary_local_const(next_counter_statement, MirBinaryOp::Sub, 1)?;
-    let (updated_counter, copied_next_counter) = assigned_copy(counter_update_statement)?;
-    if decremented_counter != counter
-        || updated_counter != counter
-        || copied_next_counter != next_counter
-        || !matches!(body.terminator, Terminator::Goto(target) if target == natural_loop.header)
-    {
-        return None;
-    }
-
-    let defined_locals = [
-        condition,
-        lhs_remainder,
-        lhs_bit,
-        rhs_remainder,
-        rhs_bit,
-        lhs_quotient,
-        lhs,
-        rhs_quotient,
-        rhs,
-        lhs_predicate,
-        rhs_predicate,
-        combined,
-        mask,
-        selected,
-        accumulator,
-        next_power,
-        power,
-        next_counter,
-        counter,
-    ];
+    let digit = match_digit_body(body, condition, counter, &control)?;
 
     Some(Candidate {
-        op,
+        op: digit.op,
         preheader,
         header: natural_loop.header,
         body: body_id,
         exit: control.exit,
-        lhs,
-        rhs,
+        lhs: digit.lhs,
+        rhs: digit.rhs,
+        accumulator: digit.accumulator,
+        power: digit.power,
+        rounds,
+        scratch: digit.scratch,
+        defined_locals: digit.defined_locals,
+    })
+}
+
+fn match_digit_body(
+    body: &BasicBlock,
+    condition: LocalId,
+    counter: LocalId,
+    control: &CountedLoop,
+) -> Option<DigitBody> {
+    let statements = body.statements.as_slice();
+    let remainders = statements
+        .iter()
+        .enumerate()
+        .filter_map(|(index, statement)| {
+            assign_binary_local_const(statement, MirBinaryOp::Rem, 2)
+                .map(|(remainder, input)| (index, remainder, input))
+        })
+        .collect::<Vec<_>>();
+    let [
+        (lhs_remainder_index, lhs_remainder, lhs),
+        (rhs_remainder_index, rhs_remainder, rhs),
+    ] = remainders.as_slice()
+    else {
+        return None;
+    };
+    if lhs == rhs {
+        return None;
+    }
+    let lhs_lane = match_digit_lane(statements, *lhs_remainder_index, *lhs_remainder, *lhs)?;
+    let rhs_lane = match_digit_lane(statements, *rhs_remainder_index, *rhs_remainder, *rhs)?;
+
+    let (combine_index, (combined, op)) = unique_statement_match(statements, |statement| {
+        let (destination, op, first, second) = assigned_i32_binary_locals(statement)?;
+        let op = match op {
+            MirBinaryOp::BitAnd => DigitOp::And,
+            MirBinaryOp::BitOr => DigitOp::Or,
+            _ => return None,
+        };
+        same_unordered_pair(first, second, lhs_lane.predicate, rhs_lane.predicate)
+            .then_some((destination, op))
+    })?;
+    let (mask_index, mask) = unique_statement_match(statements, |statement| {
+        let (destination, negated) =
+            assigned_i32_unary_local(statement, crate::mir::MirUnaryOp::Neg)?;
+        (negated == combined).then_some(destination)
+    })?;
+    let (selected_index, (selected, power)) = unique_statement_match(statements, |statement| {
+        let (destination, op, lhs, rhs) = assigned_i32_binary_locals(statement)?;
+        if op != MirBinaryOp::BitAnd {
+            return None;
+        }
+        if lhs == mask && rhs != mask {
+            Some((destination, rhs))
+        } else if rhs == mask && lhs != mask {
+            Some((destination, lhs))
+        } else {
+            None
+        }
+    })?;
+    let (accumulate_index, accumulator) = unique_statement_match(statements, |statement| {
+        let (destination, op, lhs, rhs) = assigned_i32_binary_locals(statement)?;
+        (op == MirBinaryOp::Add
+            && destination != selected
+            && ((lhs == destination && rhs == selected) || (rhs == destination && lhs == selected)))
+            .then_some(destination)
+    })?;
+    let (shift_index, next_power) = unique_statement_match(statements, |statement| {
+        let (destination, shifted) = assign_binary_local_const(statement, MirBinaryOp::Shl, 1)?;
+        (shifted == power).then_some(destination)
+    })?;
+    let (power_update_index, _) = unique_statement_match(statements, |statement| {
+        let (destination, source) = assigned_copy(statement)?;
+        (destination == power && source == next_power).then_some(())
+    })?;
+
+    if lhs_lane.remainder_index >= lhs_lane.predicate_index
+        || lhs_lane.remainder_index >= lhs_lane.input_update_index
+        || lhs_lane.quotient_index >= lhs_lane.input_update_index
+        || rhs_lane.remainder_index >= rhs_lane.predicate_index
+        || rhs_lane.remainder_index >= rhs_lane.input_update_index
+        || rhs_lane.quotient_index >= rhs_lane.input_update_index
+        || lhs_lane.predicate_index >= combine_index
+        || rhs_lane.predicate_index >= combine_index
+        || combine_index >= mask_index
+        || mask_index >= selected_index
+        || selected_index >= accumulate_index
+        || selected_index >= shift_index
+        || shift_index >= power_update_index
+    {
+        return None;
+    }
+
+    let mut required = vec![
+        lhs_lane.remainder_index,
+        lhs_lane.quotient_index,
+        lhs_lane.input_update_index,
+        lhs_lane.predicate_index,
+        rhs_lane.remainder_index,
+        rhs_lane.quotient_index,
+        rhs_lane.input_update_index,
+        rhs_lane.predicate_index,
+        combine_index,
+        mask_index,
+        selected_index,
+        accumulate_index,
+        shift_index,
+        power_update_index,
+    ];
+    required.extend(control.induction_update_statements.iter().copied());
+    let required_set = required.iter().copied().collect::<HashSet<_>>();
+    if required_set.len() != required.len()
+        || required_set.iter().any(|index| *index >= statements.len())
+    {
+        return None;
+    }
+
+    let mut defined = HashSet::from([condition]);
+    for (index, statement) in statements.iter().enumerate() {
+        let Statement::Assign {
+            place: Place::Local(destination),
+            ..
+        } = statement
+        else {
+            return None;
+        };
+        if !defined.insert(*destination)
+            || (!required_set.contains(&index) && assigned_copy(statement).is_none())
+        {
+            return None;
+        }
+    }
+    if !defined.contains(&counter) {
+        return None;
+    }
+
+    let essential = HashSet::from([
+        condition,
+        counter,
+        lhs_lane.input,
+        rhs_lane.input,
         accumulator,
         power,
-        rounds,
-        scratch: [
-            lhs_remainder,
-            lhs_bit,
-            lhs_quotient,
-            rhs_remainder,
-            rhs_bit,
-            rhs_quotient,
-        ],
+    ]);
+    let mut scratch = defined
+        .iter()
+        .copied()
+        .filter(|local| !essential.contains(local))
+        .collect::<Vec<_>>();
+    scratch.sort_by_key(|local| local.raw());
+    let scratch: [LocalId; 6] = scratch.get(..6)?.try_into().ok()?;
+    let mut defined_locals = defined.into_iter().collect::<Vec<_>>();
+    defined_locals.sort_by_key(|local| local.raw());
+
+    Some(DigitBody {
+        op,
+        lhs: lhs_lane.input,
+        rhs: rhs_lane.input,
+        accumulator,
+        power,
+        scratch,
         defined_locals,
     })
+}
+
+fn match_digit_lane(
+    statements: &[Statement],
+    remainder_index: usize,
+    remainder: LocalId,
+    input: LocalId,
+) -> Option<DigitLane> {
+    let (quotient_index, quotient) = unique_statement_match(statements, |statement| {
+        let (destination, divided) = assign_binary_local_const(statement, MirBinaryOp::Div, 2)?;
+        (divided == input).then_some(destination)
+    })?;
+    let (input_update_index, _) = unique_statement_match(statements, |statement| {
+        let (destination, source) = assigned_copy(statement)?;
+        (destination == input && source == quotient).then_some(())
+    })?;
+    let (predicate_index, predicate) = unique_statement_match(statements, |statement| {
+        assigned_local_eq_const(statement, remainder, 1)
+    })?;
+    Some(DigitLane {
+        input,
+        predicate,
+        remainder_index,
+        quotient_index,
+        input_update_index,
+        predicate_index,
+    })
+}
+
+fn unique_statement_match<T>(
+    statements: &[Statement],
+    mut matcher: impl FnMut(&Statement) -> Option<T>,
+) -> Option<(usize, T)> {
+    let mut found = None;
+    for (index, statement) in statements.iter().enumerate() {
+        if let Some(value) = matcher(statement) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((index, value));
+        }
+    }
+    found
+}
+
+fn assigned_local_eq_const(
+    statement: &Statement,
+    local: LocalId,
+    constant: i32,
+) -> Option<LocalId> {
+    let (destination, lhs, rhs) = assigned_i32_binary(statement, MirBinaryOp::Eq)?;
+    ((operand_local(lhs) == Some(local)
+        && matches!(rhs, Operand::Const(crate::hir::ConstValue::I32(value)) if *value == constant))
+        || (operand_local(rhs) == Some(local)
+            && matches!(lhs, Operand::Const(crate::hir::ConstValue::I32(value)) if *value == constant)))
+    .then_some(destination)
 }
 
 fn prove_candidate(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
-    candidate: Candidate,
+    candidate: &Candidate,
     values: &LoopValueContract,
 ) -> Result<(), Reject> {
     if candidate
@@ -484,11 +552,12 @@ fn prove_candidate(
     }
     if candidate
         .defined_locals
-        .into_iter()
+        .iter()
+        .copied()
         .collect::<HashSet<_>>()
         .len()
         != candidate.defined_locals.len()
-        || candidate.defined_locals.into_iter().any(|local| {
+        || candidate.defined_locals.iter().copied().any(|local| {
             function.locals.get(local).is_none_or(|declaration| {
                 declaration.ty != MirType::I32 || declaration.object.is_some()
             })
@@ -498,7 +567,8 @@ fn prove_candidate(
     }
     if candidate
         .defined_locals
-        .into_iter()
+        .iter()
+        .copied()
         .any(|local| values.is_address_exposed(local))
     {
         return Err(Reject::AddressTaken);
@@ -532,7 +602,8 @@ fn prove_candidate(
     // before use.
     if candidate
         .defined_locals
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|local| *local != candidate.accumulator)
         .any(|local| values.is_observable_at(local, candidate.exit))
     {
@@ -541,7 +612,7 @@ fn prove_candidate(
     Ok(())
 }
 
-fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(), CompileError> {
+fn apply_candidate(function: &mut MirFunction, candidate: &Candidate) -> Result<(), CompileError> {
     let [
         lhs_sign,
         lhs_mask,
@@ -627,6 +698,22 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
 
 fn is_binary_statement(statement: &Statement, expected: MirBinaryOp) -> bool {
     assigned_i32_binary(statement, expected).is_some()
+}
+
+fn is_digit_body_prefilter(block: &BasicBlock) -> bool {
+    matches!(block.terminator, Terminator::Goto(_))
+        && block
+            .statements
+            .iter()
+            .filter(|statement| is_binary_statement(statement, MirBinaryOp::Rem))
+            .count()
+            >= 2
+        && block
+            .statements
+            .iter()
+            .filter(|statement| is_binary_statement(statement, MirBinaryOp::Div))
+            .count()
+            >= 2
 }
 
 fn assign_binary_local_const(

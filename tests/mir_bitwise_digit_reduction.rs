@@ -91,6 +91,51 @@ fn collapses_16_round_reduction_with_low_bit_mask() {
 }
 
 #[test]
+fn collapses_equivalent_reordered_digit_dataflow() {
+    let mut program = prepare_program(&digit_source(32, false));
+    for name in ["digit_and", "digit_or"] {
+        let latch = natural_loop_info(function_named(&program, name)).loops[0]
+            .unique_latch()
+            .unwrap_or_else(|| panic!("expected canonical digit loop"));
+        let body = function_named_mut(&mut program, name)
+            .blocks
+            .get_mut(latch)
+            .unwrap_or_else(|| panic!("missing digit loop body"));
+        let remainder_indices = body
+            .statements
+            .iter()
+            .enumerate()
+            .filter_map(|(index, statement)| {
+                matches!(
+                    statement,
+                    Statement::Assign {
+                        rvalue: Rvalue::Binary {
+                            op: MirBinaryOp::Rem,
+                            ..
+                        },
+                        ..
+                    }
+                )
+                .then_some(index)
+            })
+            .collect::<Vec<_>>();
+        let [first, second] = remainder_indices.as_slice() else {
+            panic!("expected two digit remainders");
+        };
+        body.statements.swap(*first, *second);
+    }
+    verify(&program, "reordered digit dataflow fixture");
+
+    let context = run_digit_reduction(&mut program);
+
+    assert_eq!(context.stats.counter(PASS_NAME, "collapsed_loops"), 2);
+    for name in ["digit_and", "digit_or"] {
+        assert_eq!(natural_loop_count(function_named(&program, name)), 0);
+    }
+    verify(&program, "reordered digit dataflow rewrite");
+}
+
+#[test]
 fn rejects_negative_round_count_without_mutation() {
     let mut program = prepare_program(&digit_source(-1, false));
     let before = format!("{program:#?}");
