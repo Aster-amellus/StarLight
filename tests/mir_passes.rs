@@ -2821,7 +2821,7 @@ fn loop_scalar_global_promotion_rejects_unknown_channel_def_on_same_global() {
 }
 
 #[test]
-fn loop_scalar_global_promotion_coalesces_memory_phi_region_across_zero_and_many_trips() {
+fn loop_scalar_global_promotion_guards_zero_and_many_trip_boundaries() {
     let state = SymbolId::from_raw(1);
     let mut program = regional_global_promotion_program(RegionalBoundaryEffect::SafeExitSuffix);
     assert_eq!(
@@ -2836,77 +2836,57 @@ fn loop_scalar_global_promotion_coalesces_memory_phi_region_across_zero_and_many
 
     assert_eq!(
         ctx.stats
-            .counter("loop-global-promotion", "memory_phi_regions"),
-        1
-    );
-    assert_eq!(
-        ctx.stats
-            .counter("loop-global-promotion", "coalesced_boundary_loads"),
-        2
-    );
-    assert_eq!(
-        ctx.stats
-            .counter("loop-global-promotion", "coalesced_boundary_stores"),
-        1
-    );
-    assert_eq!(
-        ctx.stats
             .counter("loop-global-promotion", "guarded_promotions"),
-        0
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-global-promotion", "activation_seed_edges"),
+        1
     );
 
     let function = &program.functions[0];
     let promoted = local_named(function, ".loop.promoted.global.1");
-    // The preheader already had to read the state to derive the trip bound.
-    // Reusing that value keeps both the zero-trip and productive paths at one
-    // physical load, while the dedicated exit performs the sole final commit.
-    assert_eq!(exact_global_access_counts(function, state), (1, 1));
-    assert_eq!(
-        test_block(function, 0).statements[1],
-        Statement::Assign {
-            place: Place::Local(promoted),
-            rvalue: Rvalue::Use(copy_global(state)),
-        }
-    );
+    // The general guarded lowering leaves the zero-trip path untouched and
+    // seeds only edges which are proven to execute the productive body.
+    assert_eq!(exact_global_access_counts(function, state), (3, 2));
     assert!(matches!(
-        test_block(function, 0).statements.get(2),
-        Some(Statement::Assign {
-            rvalue: Rvalue::Binary {
-                lhs: Operand::Copy(lhs),
-                ..
-            },
-            ..
-        }) if lhs.as_ref() == &Place::Local(promoted)
-    ));
-    assert!(matches!(
-        test_block(function, 0).terminator,
-        Terminator::Goto(target) if target.raw() == 4
-    ));
-    assert!(matches!(
-        test_block(function, 4).terminator,
-        Terminator::SwitchBool {
-            false_target,
-            true_target,
-            ..
-        } if false_target.raw() == 3 && true_target.raw() == 2
+        test_block(function, 0).statements.get(1),
+        Some(Statement::Assign { rvalue: Rvalue::Binary { lhs: Operand::Copy(lhs), .. }, .. })
+            if lhs.as_ref() == &Place::Global(state)
     ));
     assert!(test_block(function, 2).statements.iter().all(|statement| {
         !matches!(statement, Statement::Assign { place: Place::Global(symbol), .. } if *symbol == state)
+            && !matches!(statement, Statement::Assign { rvalue: Rvalue::Use(Operand::Copy(place)), .. } if place.as_ref() == &Place::Global(state))
     }));
-    assert_eq!(
-        test_block(function, 3).statements.get(2),
-        Some(&Statement::Assign {
-            place: Place::Global(state),
-            rvalue: Rvalue::Use(copy_local(promoted)),
+    let seed_blocks = function
+        .blocks
+        .iter()
+        .filter(|(_, block)| {
+            block.statements.iter().any(|statement| {
+                *statement
+                    == Statement::Assign {
+                        place: Place::Local(promoted),
+                        rvalue: Rvalue::Use(copy_global(state)),
+                    }
+            })
         })
-    );
-    assert!(matches!(
-        test_block(function, 3).statements.get(3),
-        Some(Statement::Assign {
-            rvalue: Rvalue::Load(Place::Deref(_)),
-            ..
+        .count();
+    let writeback_blocks = function
+        .blocks
+        .iter()
+        .filter(|(_, block)| {
+            block.statements.iter().any(|statement| {
+                *statement
+                    == Statement::Assign {
+                        place: Place::Global(state),
+                        rvalue: Rvalue::Use(copy_local(promoted)),
+                    }
+            })
         })
-    ));
+        .count();
+    assert_eq!(seed_blocks, 1);
+    assert_eq!(writeback_blocks, 1);
 }
 
 #[test]
@@ -2924,23 +2904,7 @@ fn loop_scalar_global_promotion_keeps_exit_visibility_before_may_alias() {
     }
 
     // The indirect exit load may observe `state` after the loop writeback.
-    // Region coalescing must reject that delayed-observation window and retain
-    // the older guarded 1R+1W lowering, whose writeback precedes this block.
-    assert_eq!(
-        ctx.stats
-            .counter("loop-global-promotion", "memory_phi_regions"),
-        0
-    );
-    assert_eq!(
-        ctx.stats
-            .counter("loop-global-promotion", "rejected_memory_phi_region"),
-        1
-    );
-    assert_eq!(
-        ctx.stats
-            .counter("loop-global-promotion", "region_rejected_exit_commit"),
-        1
-    );
+    // The guarded lowering commits before entering this may-alias exit block.
     assert_eq!(
         ctx.stats
             .counter("loop-global-promotion", "guarded_promotions"),
@@ -2983,19 +2947,8 @@ fn loop_scalar_global_promotion_rejects_stale_preheader_seed() {
         panic!("{err}");
     }
 
-    // The indirect store follows the reusable preheader read and may replace
-    // the target value before loop entry. The region seed is therefore stale;
-    // retain the guarded fallback, which reloads on the productive edge.
-    assert_eq!(
-        ctx.stats
-            .counter("loop-global-promotion", "memory_phi_regions"),
-        0
-    );
-    assert_eq!(
-        ctx.stats
-            .counter("loop-global-promotion", "rejected_memory_phi_region"),
-        1
-    );
+    // The indirect store may replace the target value before loop entry, so
+    // the productive edge must reload after the store.
     assert_eq!(
         ctx.stats
             .counter("loop-global-promotion", "guarded_promotions"),

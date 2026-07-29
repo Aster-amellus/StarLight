@@ -314,3 +314,21 @@ same suite, timed pass entries increased from 6,630 to 6,690, measured pass
 time from 926,797 us to 930,421 us (+0.39%), and analysis builds from 3,819 to
 3,828 (+0.24%), all inside the 5% infrastructure gate. Production Rust is
 60,873 physical lines.
+
+The scalar-global boundary tranche removed the separate `MemoryPhiRegion`
+rewrite from `global_scalar_promotion`. It recognized one exact combination of
+a direct-global loop-header MemoryPhi, an already materialized preheader load,
+a single dedicated exit, and a fixed exit-normalization order. Across all 60
+performance cases that path fired only for `conv2d-1/2/3`; the existing generic
+guarded promotion already proves the zero-trip path, productive activation
+edges, and exact writeback exits for the same loops.
+
+The retained lowering now always uses that guarded boundary contract. This
+deletes 474 production lines while preserving all target-loop replacements and
+the later modular-recurrence collapse. Against `2ffcaad`, 57/60 final
+performance assemblies are byte-identical. Each changed `conv2d` assembly adds
+exactly one loop-boundary `lw` and one loop-boundary `sw`, with no change in
+calls, branches, or multiply/divide/remainder counts. Matched 5-run ×
+3-iteration QEMU medians show slowdowns of 0.8% to 1.6% across the three cases,
+below the declared 5% abort threshold. Production Rust is 60,332 physical
+lines, 29,762 below `regional/main` and 20,332 above the 40,000-line target.

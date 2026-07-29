@@ -1069,7 +1069,11 @@ RISC-V backend: target-specific peephole and ABI lowering
   支配，并在同块中严格晚于定义。这个 replay-stability 证明排除 `t = t + 1` 一类纯但
   非幂等的 guard；非常量 seed、read-before-definition、非支配定义和不稳定 replay
   全部保守拒绝。原定义改写为 local 初始化，只有 active exit 执行最终 global
-  writeback，因此不会把零次循环变成一次内存访问。为暴露 helper 内存区域，
+  writeback，因此不会把零次循环变成一次内存访问。边界统一采用上述
+  guarded/definition-seeded 证明；pass 不再针对 direct-global `MemoryPhi`、
+  单一 exit normalization 和可复用 preheader load 的组合形状维护另一套区域化
+  seed/commit 重写。后者只在三个 `conv2d` 样例各省一对循环外 load/store，却
+  显著扩大形状和 clobber 合法性代码。为暴露 helper 内存区域，
   `LoopBitwiseDigitReduction` 后固定按 `SimplifyCfg -> InlineSmall ->
   LoopSimplify -> LoopScalarGlobalPromotion` 排序：先删闭式折叠留下的死 CFG，
   在既有增长门槛内内联，再恢复统一循环结构契约，最后执行仍受单 key 压力上限约束
