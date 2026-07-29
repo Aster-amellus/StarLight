@@ -11,7 +11,9 @@ use crate::mir::core::expr::{
 };
 use crate::mir::core::loop_facts::{LoopExitFacts, LoopRegion, loop_defined_locals};
 use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm};
-use crate::mir::core::visit::{statement_def_place, statement_reads_local, terminator_reads_local};
+use crate::mir::core::visit::{
+    LocalAccessCounts, statement_def_place, statement_reads_local, terminator_reads_local,
+};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
@@ -114,7 +116,7 @@ struct RepeatLoop {
     end: i32,
     seed_statement: usize,
     comparison_statement: usize,
-    update_statements: BTreeSet<usize>,
+    update_statements: Vec<usize>,
     blocks: HashSet<BasicBlockId>,
 }
 
@@ -198,6 +200,7 @@ fn optimize_function(
     counters: &mut PassCounters,
 ) -> Result<ChangeSet, CompileError> {
     let mut exit_facts = None;
+    let local_counts = LocalAccessCounts::analyze(function);
     for (loop_id, natural_loop) in analyses.loops().loops.iter().enumerate() {
         counters.inc("loops_seen");
         let rewrite = match plan_rewrite(
@@ -207,6 +210,7 @@ fn optimize_function(
             counters,
             loop_id,
             natural_loop,
+            &local_counts,
             &mut exit_facts,
         ) {
             Ok(rewrite) => rewrite,
@@ -233,9 +237,11 @@ fn plan_rewrite(
     counters: &mut PassCounters,
     loop_id: LoopId,
     natural_loop: &NaturalLoop,
+    local_counts: &LocalAccessCounts,
     exit_facts: &mut Option<LoopExitFacts>,
 ) -> Result<Rewrite, Reject> {
-    let counted = counted_loop(function, analyses, loop_id, natural_loop).ok_or(Reject::Trip)?;
+    let counted = counted_loop(function, analyses, loop_id, natural_loop, local_counts)
+        .ok_or(Reject::Trip)?;
     let trips = counted.end.checked_sub(counted.start).ok_or(Reject::Trip)?;
     if trips < MIN_REPEAT_TRIPS {
         return Err(Reject::Trip);
@@ -254,7 +260,7 @@ fn plan_rewrite(
         return Err(Reject::OuterIv);
     }
 
-    let domains = collect_nested_domains(function, analyses, &counted);
+    let domains = collect_nested_domains(function, analyses, &counted, local_counts);
     let region = find_rect_reset(function, global_objects, analyses, &counted, &domains)
         .ok_or(Reject::Reset)?;
     counters.inc("rect_resets_found");
@@ -310,6 +316,7 @@ fn counted_loop(
     analyses: &AnalysisSnapshot,
     loop_id: LoopId,
     natural_loop: &NaturalLoop,
+    local_counts: &LocalAccessCounts,
 ) -> Option<RepeatLoop> {
     let control = match_repeat_counted_loop(function, analyses, natural_loop)?;
     let ScevValue::ConstI32(start) = control.start else {
@@ -321,15 +328,10 @@ fn counted_loop(
     }
     let seed_statement =
         exact_constant_seed(function, control.preheader, control.induction, start)?;
-    let update_statements = exact_increment(function, control.latch, control.induction)?;
-    if !induction_has_only_latch_update(
-        function,
-        natural_loop,
-        control.induction,
-        &update_statements,
-    ) {
+    if !induction_update_is_closed(function, &control, local_counts) {
         return None;
     }
+    let update_statements = control.induction_update_statements;
 
     Some(RepeatLoop {
         loop_id,
@@ -394,90 +396,28 @@ fn exact_constant_seed(
     Some(*seed)
 }
 
-fn induction_has_only_latch_update(
+fn induction_update_is_closed(
     function: &MirFunction,
-    natural_loop: &NaturalLoop,
-    induction: LocalId,
-    update_statements: &BTreeSet<usize>,
+    control: &CountedLoop,
+    local_counts: &LocalAccessCounts,
 ) -> bool {
-    let Some(latch) = natural_loop.unique_latch() else {
+    let Some(latch) = function.blocks.get(control.latch) else {
         return false;
     };
-    natural_loop.blocks.iter().all(|block_id| {
-        let Some(block) = function.blocks.get(*block_id) else {
-            return false;
-        };
-        let statement_defs_are_expected =
-            block
-                .statements
-                .iter()
-                .enumerate()
-                .all(|(index, statement)| {
-                    !matches!(statement_def_place(statement), Some(Place::Local(local)) if *local == induction)
-                        || (*block_id == latch
-                            && update_statements.contains(&index))
-                });
-        let call_does_not_redefine_iv = !matches!(
-            block.terminator,
-            Terminator::Call {
-                destination: Some(Place::Local(local)),
-                ..
-            } if local == induction
-        );
-        statement_defs_are_expected && call_does_not_redefine_iv
-    })
-}
-
-fn exact_increment(
-    function: &MirFunction,
-    latch: BasicBlockId,
-    induction: LocalId,
-) -> Option<BTreeSet<usize>> {
-    let block = function.blocks.get(latch)?;
-    if !matches!(block.terminator, Terminator::Goto(_)) {
-        return None;
-    }
-    for (index, statement) in block.statements.iter().enumerate() {
-        let Statement::Assign {
-            place: Place::Local(destination),
-            rvalue,
-        } = statement
-        else {
-            continue;
-        };
-        if *destination == induction && rvalue_is_add_one(rvalue, induction) {
-            return Some(BTreeSet::from([index]));
-        }
-        let Some(next) = block.statements.get(index + 1) else {
-            continue;
-        };
-        if !rvalue_is_add_one(rvalue, induction)
-            || !matches!(
-                next,
-                Statement::Assign {
-                    place: Place::Local(local),
-                    rvalue: Rvalue::Use(value),
-                } if *local == induction && operand_local(value) == Some(*destination)
+    matches!(latch.terminator, Terminator::Goto(_))
+        && !control.induction_update_statements.is_empty()
+        && control
+            .induction_update_statements
+            .windows(2)
+            .all(|pair| pair[0] < pair[1])
+        && control.induction_update_statements.iter().all(|index| {
+            matches!(
+                latch.statements.get(*index).and_then(statement_def_place),
+                Some(Place::Local(local))
+                    if *local == control.induction
+                        || local_counts.is_single_def_single_use(*local)
             )
-        {
-            continue;
-        }
-        return Some(BTreeSet::from([index, index + 1]));
-    }
-    None
-}
-
-fn rvalue_is_add_one(rvalue: &Rvalue, induction: LocalId) -> bool {
-    matches!(
-        rvalue,
-        Rvalue::Binary {
-            op: MirBinaryOp::Add,
-            lhs,
-            rhs,
-            ty: ScalarType::I32,
-        } if (operand_local(lhs) == Some(induction) && operand_const_i32(rhs) == Some(1))
-            || (operand_local(rhs) == Some(induction) && operand_const_i32(lhs) == Some(1))
-    )
+        })
 }
 
 fn outer_induction_is_observed(function: &MirFunction, counted: &RepeatLoop) -> bool {
@@ -500,6 +440,7 @@ fn collect_nested_domains(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
     counted: &RepeatLoop,
+    local_counts: &LocalAccessCounts,
 ) -> Vec<LoopDomain> {
     analyses
         .loops()
@@ -514,7 +455,14 @@ fn collect_nested_domains(
                     .all(|block| counted.blocks.contains(block))
         })
         .filter_map(|(loop_id, natural_loop)| {
-            parse_loop_domain(function, analyses, counted, loop_id, natural_loop)
+            parse_loop_domain(
+                function,
+                analyses,
+                counted,
+                loop_id,
+                natural_loop,
+                local_counts,
+            )
         })
         .collect()
 }
@@ -525,19 +473,14 @@ fn parse_loop_domain(
     counted: &RepeatLoop,
     loop_id: LoopId,
     natural_loop: &NaturalLoop,
+    local_counts: &LocalAccessCounts,
 ) -> Option<LoopDomain> {
     let control = match_repeat_counted_loop(function, analyses, natural_loop)?;
     if control.step != 1 {
         return None;
     }
     let lower = loop_lower_bound(function, control.preheader, control.induction)?;
-    let update_statements = exact_increment(function, control.latch, control.induction)?;
-    if !induction_has_only_latch_update(
-        function,
-        natural_loop,
-        control.induction,
-        &update_statements,
-    ) {
+    if !induction_update_is_closed(function, &control, local_counts) {
         return None;
     }
     let upper = stable_bound(function, counted, &control.bound)?;

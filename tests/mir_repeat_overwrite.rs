@@ -10,8 +10,8 @@ use starlight_compiler::mir::passes::cse_local::CseLocal;
 use starlight_compiler::mir::passes::loop_repeat_overwrite::LoopRepeatOverwriteElim;
 use starlight_compiler::mir::passes::scalar_canonicalization::ScalarCanonicalization;
 use starlight_compiler::mir::{
-    LocalId, MirBinaryOp, MirFunction, MirPass, MirProgram, Operand, Place, Rvalue, Statement,
-    dump_mir, verify_mir_program,
+    LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirPass, MirProgram, MirType, Operand,
+    Place, Rvalue, Statement, dump_mir, verify_mir_program,
 };
 
 const PASS_NAME: &str = "loop-repeat-overwrite-elimination";
@@ -54,6 +54,18 @@ fn collapses_complete_dynamic_2d_reset_before_update() {
     assert_repeat_control_shape(rewritten);
     assert_runtime_bound_guard(rewritten);
     verify(&program, "complete dynamic 2D rewrite");
+}
+
+#[test]
+fn collapses_repeat_with_copy_chain_induction_update() {
+    let mut program = prepare_program(COMPLETE_DYNAMIC_2D_SOURCE);
+    add_repeat_update_passthrough(&mut program);
+
+    let context = run_repeat_overwrite(&mut program);
+
+    assert_eq!(context.stats.counter(PASS_NAME, "loops_rewritten"), 1);
+    assert_repeat_overwrite_markers(function_named(&program, "repeat_update"));
+    verify(&program, "copy-chain induction rewrite");
 }
 
 #[test]
@@ -694,6 +706,70 @@ fn function_named<'a>(program: &'a MirProgram, name: &str) -> &'a MirFunction {
         }
     }
     panic!("missing MIR function {name}");
+}
+
+fn add_repeat_update_passthrough(program: &mut MirProgram) {
+    let function_index = program
+        .functions
+        .iter()
+        .position(|function| {
+            program
+                .symbols
+                .get(function.symbol)
+                .is_some_and(|symbol| symbol.name == "repeat_update")
+        })
+        .unwrap_or_else(|| panic!("missing repeat_update"));
+    let function = &mut program.functions[function_index];
+    let repeat = function
+        .locals
+        .iter()
+        .find_map(|(local, declaration)| {
+            (declaration.name.as_deref() == Some("repeat")).then_some(local)
+        })
+        .unwrap_or_else(|| panic!("missing repeat induction"));
+    let update = function
+        .blocks
+        .iter()
+        .find_map(|(block_id, block)| {
+            block
+                .statements
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(index, statement)| {
+                    matches!(
+                        statement,
+                        Statement::Assign {
+                            place: Place::Local(destination),
+                            rvalue: Rvalue::Binary { .. } | Rvalue::Use(Operand::Copy(_)),
+                        } if *destination == repeat
+                    )
+                    .then_some((block_id, index))
+                })
+        })
+        .unwrap_or_else(|| panic!("missing repeat induction update"));
+    let passthrough = function.locals.push(LocalDecl {
+        name: Some("repeat_passthrough".to_string()),
+        ty: MirType::I32,
+        object: None,
+        kind: LocalKind::Temp,
+    });
+    let block = function
+        .blocks
+        .get_mut(update.0)
+        .unwrap_or_else(|| panic!("missing repeat latch"));
+    let Statement::Assign { rvalue, .. } = &mut block.statements[update.1] else {
+        panic!("repeat update is not an assignment");
+    };
+    let incoming = rvalue.clone();
+    *rvalue = Rvalue::Use(Operand::Copy(Box::new(Place::Local(passthrough))));
+    block.statements.insert(
+        update.1,
+        Statement::Assign {
+            place: Place::Local(passthrough),
+            rvalue: incoming,
+        },
+    );
 }
 
 fn assert_repeat_overwrite_markers(function: &MirFunction) {

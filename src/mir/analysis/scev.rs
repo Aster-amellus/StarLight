@@ -20,6 +20,7 @@ pub struct ScevAddRec {
     pub local: LocalId,
     pub start: ScevValue,
     pub step: i32,
+    pub update_statements: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,10 +30,11 @@ pub enum ScevValue {
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Induction {
     local: LocalId,
     step: i32,
+    update_statements: Vec<usize>,
 }
 
 impl ScevAnalysis {
@@ -65,6 +67,7 @@ impl ScevAnalysis {
                         local: induction.local,
                         start,
                         step: induction.step,
+                        update_statements: induction.update_statements,
                     },
                 );
             }
@@ -101,17 +104,13 @@ fn loop_inductions(
         return Vec::new();
     };
     let mut out = Vec::new();
-    let mut block_defs = HashMap::<LocalId, &Rvalue>::new();
+    let mut block_defs = HashMap::<LocalId, (usize, &Rvalue)>::new();
     for (index, statement) in block.statements.iter().enumerate() {
-        if let Some(induction) = direct_induction(statement, def_counts) {
+        if let Some(induction) = direct_induction(index, statement, def_counts) {
             out.push(induction);
-        } else if let Some(induction) = delayed_temp_induction(statement, &block_defs, def_counts) {
-            out.push(induction);
-        } else if let Some(induction) = temp_induction(
-            block.statements.get(index),
-            block.statements.get(index + 1),
-            def_counts,
-        ) {
+        } else if let Some(induction) =
+            delayed_temp_induction(index, statement, &block_defs, def_counts)
+        {
             out.push(induction);
         }
         if let Statement::Assign {
@@ -119,7 +118,7 @@ fn loop_inductions(
             rvalue,
         } = statement
         {
-            block_defs.insert(*local, rvalue);
+            block_defs.insert(*local, (index, rvalue));
         }
     }
     out.sort_by_key(|induction| induction.local.raw());
@@ -128,6 +127,7 @@ fn loop_inductions(
 }
 
 fn direct_induction(
+    index: usize,
     statement: &Statement,
     def_counts: &HashMap<LocalId, usize>,
 ) -> Option<Induction> {
@@ -142,41 +142,14 @@ fn direct_induction(
     (def_counts.get(local).copied().unwrap_or(0) == 1).then_some(Induction {
         local: *local,
         step,
-    })
-}
-
-fn temp_induction(
-    first: Option<&Statement>,
-    second: Option<&Statement>,
-    def_counts: &HashMap<LocalId, usize>,
-) -> Option<Induction> {
-    let Statement::Assign {
-        place: Place::Local(temp),
-        rvalue,
-    } = first?
-    else {
-        return None;
-    };
-    let Statement::Assign {
-        place: Place::Local(local),
-        rvalue: Rvalue::Use(Operand::Copy(value)),
-    } = second?
-    else {
-        return None;
-    };
-    if value.as_ref() != &Place::Local(*temp) {
-        return None;
-    }
-    let step = induction_step(*local, rvalue)?;
-    (def_counts.get(local).copied().unwrap_or(0) == 1).then_some(Induction {
-        local: *local,
-        step,
+        update_statements: vec![index],
     })
 }
 
 fn delayed_temp_induction(
+    index: usize,
     statement: &Statement,
-    block_defs: &HashMap<LocalId, &Rvalue>,
+    block_defs: &HashMap<LocalId, (usize, &Rvalue)>,
     def_counts: &HashMap<LocalId, usize>,
 ) -> Option<Induction> {
     let Statement::Assign {
@@ -190,28 +163,32 @@ fn delayed_temp_induction(
         return None;
     }
     let source = local_from_use(rvalue)?;
-    let step = induction_step_through_defs(*local, source, block_defs, 0)?;
+    let (step, mut update_statements) = induction_step_through_defs(*local, source, block_defs, 0)?;
+    update_statements.push(index);
     Some(Induction {
         local: *local,
         step,
+        update_statements,
     })
 }
 
 fn induction_step_through_defs(
     local: LocalId,
     source: LocalId,
-    block_defs: &HashMap<LocalId, &Rvalue>,
+    block_defs: &HashMap<LocalId, (usize, &Rvalue)>,
     depth: usize,
-) -> Option<i32> {
+) -> Option<(i32, Vec<usize>)> {
     if depth > 4 {
         return None;
     }
-    let rvalue = block_defs.get(&source)?;
+    let (index, rvalue) = block_defs.get(&source)?;
     if let Some(step) = induction_step(local, rvalue) {
-        return Some(step);
+        return Some((step, vec![*index]));
     }
     let next = local_from_use(rvalue)?;
-    induction_step_through_defs(local, next, block_defs, depth + 1)
+    let (step, mut statements) = induction_step_through_defs(local, next, block_defs, depth + 1)?;
+    statements.push(*index);
+    Some((step, statements))
 }
 
 fn induction_step(local: LocalId, rvalue: &Rvalue) -> Option<i32> {

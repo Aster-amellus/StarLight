@@ -640,6 +640,7 @@ fn scev_lite_finds_i32_counted_loop_addrec() {
     assert_eq!(add_rec.local, induction);
     assert_eq!(add_rec.start, ScevValue::ConstI32(0));
     assert_eq!(add_rec.step, 1);
+    assert_eq!(add_rec.update_statements, vec![0]);
     assert_eq!(scev.add_recs().count(), 1);
 }
 
@@ -659,6 +660,7 @@ fn scev_finds_normalized_counted_loop_control() {
     assert_eq!(counted.induction, induction);
     assert_eq!(counted.start, ScevValue::ConstI32(0));
     assert_eq!(counted.step, 1);
+    assert_eq!(counted.induction_update_statements, vec![0]);
     assert_eq!(counted.predicate, MirBinaryOp::Lt);
     assert_eq!(counted.bound, Operand::Const(ConstValue::I32(4)));
     assert!(counted.has_forward_lt_guard());
@@ -1146,6 +1148,7 @@ fn scev_lite_finds_delayed_copy_chain_induction_update() {
     assert_eq!(add_rec.latch, BasicBlockId::from_raw(2));
     assert_eq!(add_rec.start, ScevValue::ConstI32(0));
     assert_eq!(add_rec.step, 1);
+    assert_eq!(add_rec.update_statements, vec![0, 2, 3]);
 }
 
 #[test]
