@@ -453,3 +453,13 @@ loop boundary from `NaturalLoop`. The loop optimizer already runs
 LICM, and address-strength tests pass, and all 60 verifier-enabled performance
 assemblies and pass counters match `55f2b16`. Production Rust is 53,092 code
 lines by `cloc`, 19 below the direct baseline.
+
+The direct-global traversal tranche replaced `LoopGlobalValueHoist`'s private
+statement/rvalue/place/terminator walker with the mapper already used by
+scalar-global promotion. Returning a replacement local rewrites a direct
+scalar-global value operand; returning `None` observes it. Both modes preserve
+global address roots, indexed bases, assignment destinations, and call
+destinations while still visiting value-producing index operands. The 29
+focused hoist/promotion tests pass, and all 60 verifier-enabled performance
+assemblies and pass counters match `b959376`. Production Rust is 52,992 code
+lines by `cloc`, 100 below the direct baseline.

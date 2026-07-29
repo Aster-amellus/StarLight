@@ -8,8 +8,7 @@ use crate::mir::analysis::memory_effects::RegionMemoryEffects;
 use crate::mir::analysis::{Cfg, NaturalLoop};
 use crate::mir::core::loop_shape::LoopSimplifyForm;
 use crate::mir::core::visit::{
-    rewrite_direct_global_operand_reads_in_statement,
-    rewrite_direct_global_operand_reads_in_terminator,
+    map_direct_global_operand_reads_in_statement, map_direct_global_operand_reads_in_terminator,
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -19,7 +18,7 @@ use crate::mir::passes::framework::{
 };
 use crate::mir::{
     BasicBlockId, LocalId, MirFunction, MirGlobal, MirProgram, MirType, Operand, Place, Rvalue,
-    Statement, Terminator,
+    Statement,
 };
 
 pub struct LoopGlobalValueHoist;
@@ -101,7 +100,7 @@ fn hoist_loop_globals(
     let effects = RegionMemoryEffects::analyze(function, alias, loop_blocks.iter().copied())
         .ok_or_else(|| CompileError::new("internal error: invalid loop global block"))?;
 
-    let candidates = loop_scalar_global_reads(function, globals, &loop_blocks, alias, &effects);
+    let candidates = loop_scalar_global_reads(function, globals, loop_blocks, alias, &effects);
     if candidates.is_empty() {
         return Ok(0);
     }
@@ -131,11 +130,11 @@ fn hoist_loop_globals(
             continue;
         };
         for statement in &mut block.statements {
-            rewrite_direct_global_operand_reads_in_statement(statement, &mut |symbol| {
+            map_direct_global_operand_reads_in_statement(statement, &mut |symbol| {
                 replacements.get(&symbol).copied()
             });
         }
-        rewrite_direct_global_operand_reads_in_terminator(&mut block.terminator, &mut |symbol| {
+        map_direct_global_operand_reads_in_terminator(&mut block.terminator, &mut |symbol| {
             replacements.get(&symbol).copied()
         });
     }
@@ -144,7 +143,7 @@ fn hoist_loop_globals(
 }
 
 fn loop_scalar_global_reads(
-    function: &MirFunction,
+    function: &mut MirFunction,
     globals: &[MirGlobal],
     loop_blocks: &HashSet<BasicBlockId>,
     alias: &AliasFacts,
@@ -152,130 +151,27 @@ fn loop_scalar_global_reads(
 ) -> Vec<(SymbolId, ScalarType)> {
     let mut candidates = Vec::<(SymbolId, ScalarType)>::new();
     for block_id in loop_blocks {
-        let Some(block) = function.blocks.get(*block_id) else {
+        let Some(block) = function.blocks.get_mut(*block_id) else {
             continue;
         };
-        for statement in &block.statements {
-            collect_statement_global_reads(statement, globals, alias, effects, &mut candidates);
+        for statement in &mut block.statements {
+            map_direct_global_operand_reads_in_statement(statement, &mut |symbol| {
+                if let Some(scalar) = hoistable_global(symbol, globals, alias, effects) {
+                    candidates.push((symbol, scalar));
+                }
+                None
+            });
         }
-        collect_terminator_global_reads(
-            &block.terminator,
-            globals,
-            alias,
-            effects,
-            &mut candidates,
-        );
+        map_direct_global_operand_reads_in_terminator(&mut block.terminator, &mut |symbol| {
+            if let Some(scalar) = hoistable_global(symbol, globals, alias, effects) {
+                candidates.push((symbol, scalar));
+            }
+            None
+        });
     }
     candidates.sort_by_key(|(symbol, _)| symbol.raw());
     candidates.dedup_by_key(|(symbol, _)| symbol.raw());
     candidates
-}
-
-fn collect_statement_global_reads(
-    statement: &Statement,
-    globals: &[MirGlobal],
-    alias: &AliasFacts,
-    effects: &RegionMemoryEffects,
-    out: &mut Vec<(SymbolId, ScalarType)>,
-) {
-    match statement {
-        Statement::Assign { place, rvalue } => {
-            collect_place_index_global_reads(place, globals, alias, effects, out);
-            collect_rvalue_global_reads(rvalue, globals, alias, effects, out);
-        }
-        Statement::Store { address, value, .. } => {
-            collect_operand_global_reads(address, globals, alias, effects, out);
-            collect_operand_global_reads(value, globals, alias, effects, out);
-        }
-        Statement::ZeroInit { place, .. } => {
-            collect_place_index_global_reads(place, globals, alias, effects, out);
-        }
-    }
-}
-
-fn collect_rvalue_global_reads(
-    rvalue: &Rvalue,
-    globals: &[MirGlobal],
-    alias: &AliasFacts,
-    effects: &RegionMemoryEffects,
-    out: &mut Vec<(SymbolId, ScalarType)>,
-) {
-    match rvalue {
-        Rvalue::Use(operand) => collect_operand_global_reads(operand, globals, alias, effects, out),
-        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
-            collect_operand_global_reads(arg, globals, alias, effects, out)
-        }
-        Rvalue::Binary { lhs, rhs, .. } => {
-            collect_operand_global_reads(lhs, globals, alias, effects, out);
-            collect_operand_global_reads(rhs, globals, alias, effects, out);
-        }
-        Rvalue::AddressOf(place) | Rvalue::Load(place) => {
-            collect_place_index_global_reads(place, globals, alias, effects, out);
-        }
-    }
-}
-
-fn collect_terminator_global_reads(
-    terminator: &Terminator,
-    globals: &[MirGlobal],
-    alias: &AliasFacts,
-    effects: &RegionMemoryEffects,
-    out: &mut Vec<(SymbolId, ScalarType)>,
-) {
-    match terminator {
-        Terminator::Goto(_) | Terminator::Unreachable | Terminator::Return(None) => {}
-        Terminator::SwitchBool { discr, .. }
-        | Terminator::SwitchInt { discr, .. }
-        | Terminator::Return(Some(discr)) => {
-            collect_operand_global_reads(discr, globals, alias, effects, out);
-        }
-        Terminator::Call {
-            args, destination, ..
-        } => {
-            for arg in args {
-                collect_operand_global_reads(arg, globals, alias, effects, out);
-            }
-            if let Some(destination) = destination {
-                collect_place_index_global_reads(destination, globals, alias, effects, out);
-            }
-        }
-    }
-}
-
-fn collect_operand_global_reads(
-    operand: &Operand,
-    globals: &[MirGlobal],
-    alias: &AliasFacts,
-    effects: &RegionMemoryEffects,
-    out: &mut Vec<(SymbolId, ScalarType)>,
-) {
-    match operand {
-        Operand::Const(_) => {}
-        Operand::Copy(place) | Operand::Move(place) => match place.as_ref() {
-            Place::Global(symbol) => {
-                if let Some(scalar) = hoistable_global(*symbol, globals, alias, effects) {
-                    out.push((*symbol, scalar));
-                }
-            }
-            place => collect_place_index_global_reads(place, globals, alias, effects, out),
-        },
-    }
-}
-
-fn collect_place_index_global_reads(
-    place: &Place,
-    globals: &[MirGlobal],
-    alias: &AliasFacts,
-    effects: &RegionMemoryEffects,
-    out: &mut Vec<(SymbolId, ScalarType)>,
-) {
-    match place {
-        Place::Local(_) | Place::Global(_) | Place::Deref(_) => {}
-        Place::Index { base, index, .. } => {
-            collect_place_index_global_reads(base, globals, alias, effects, out);
-            collect_operand_global_reads(index, globals, alias, effects, out);
-        }
-    }
 }
 
 fn hoistable_global(

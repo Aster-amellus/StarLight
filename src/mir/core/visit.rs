@@ -115,14 +115,14 @@ fn increment_local_count(counts: &mut [usize], local: LocalId) {
     }
 }
 
-/// Rewrites direct scalar-global reads represented as `Copy` or `Move`
-/// operands while preserving global object identity in addresses and writes.
+/// Maps direct scalar-global reads represented as `Copy` or `Move` operands
+/// while preserving global object identity in addresses and writes.
 ///
 /// The callback is only queried for a direct `Place::Global` value operand.
 /// Global bases of indexed places, `AddressOf` roots, and assignment
 /// destinations remain unchanged; their value-producing index operands are
-/// still visited.
-pub fn rewrite_direct_global_operand_reads_in_statement(
+/// still visited. Returning `None` observes the read without changing it.
+pub fn map_direct_global_operand_reads_in_statement(
     statement: &mut Statement,
     replacement: &mut impl FnMut(SymbolId) -> Option<LocalId>,
 ) {
@@ -131,7 +131,7 @@ pub fn rewrite_direct_global_operand_reads_in_statement(
     });
 }
 
-pub fn rewrite_direct_global_operand_reads_in_terminator(
+pub fn map_direct_global_operand_reads_in_terminator(
     terminator: &mut Terminator,
     replacement: &mut impl FnMut(SymbolId) -> Option<LocalId>,
 ) {

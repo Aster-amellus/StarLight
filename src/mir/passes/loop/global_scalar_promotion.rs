@@ -16,9 +16,8 @@ use crate::mir::core::loop_shape::LoopSimplifyForm;
 use crate::mir::core::scalar_transfer::ScalarReplayPolicy;
 use crate::mir::core::visit::{
     LocalAccessCounts, LocalDefinitionSite, count_direct_global_reads_in_statement,
-    rewrite_direct_global_operand_reads_in_statement,
-    rewrite_direct_global_operand_reads_in_terminator, visit_statement_use_locals,
-    visit_terminator_use_locals,
+    map_direct_global_operand_reads_in_statement, map_direct_global_operand_reads_in_terminator,
+    visit_statement_use_locals, visit_terminator_use_locals,
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -1261,7 +1260,7 @@ fn rewrite_statement(statement: &mut Statement, symbol: SymbolId, local: LocalId
             *rvalue = Rvalue::Use(copy_local(local));
         }
     }
-    rewrite_direct_global_operand_reads_in_statement(statement, &mut |current| {
+    map_direct_global_operand_reads_in_statement(statement, &mut |current| {
         (current == symbol).then_some(local)
     });
     if let Statement::Assign { place, .. } = statement {
@@ -1272,7 +1271,7 @@ fn rewrite_statement(statement: &mut Statement, symbol: SymbolId, local: LocalId
 }
 
 fn rewrite_terminator(terminator: &mut Terminator, symbol: SymbolId, local: LocalId) {
-    rewrite_direct_global_operand_reads_in_terminator(terminator, &mut |current| {
+    map_direct_global_operand_reads_in_terminator(terminator, &mut |current| {
         (current == symbol).then_some(local)
     });
 }
