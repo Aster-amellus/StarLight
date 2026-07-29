@@ -629,6 +629,52 @@ fn loop_group_reports_aggregate_child_changes() {
     assert!(outcome.aggregate_change().memory_effects);
 }
 
+#[test]
+fn loop_group_cleans_tail_redirect_before_address_lowering() {
+    let mut program = checked_mir(
+        r#"
+        int data[4096];
+
+        int main() {
+            int size = getint();
+            int width = getint();
+            int height = size / width;
+            int row = 0;
+            while (row < height) {
+                int column = 0;
+                while (column < width) {
+                    if (row < column) {
+                        column = column + 1;
+                        continue;
+                    }
+                    data[column * height + row] =
+                        data[row * width + column];
+                    column = column + 1;
+                }
+                row = row + 1;
+            }
+            return data[0];
+        }
+        "#,
+    );
+    let mut passes = o1_pipeline();
+    let mut ctx = MirPassContext::new(MirPassDebugOptions {
+        verify_each: true,
+        ..MirPassDebugOptions::default()
+    });
+
+    if let Err(err) = run_mir_pipeline(&mut program, &mut passes, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(ctx.stats.counter("loop-tail-exit", "rewrites"), 1);
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "runtime_stride_candidates_applied"),
+        1
+    );
+}
+
 #[derive(Clone, Copy)]
 enum CounterReject {
     Shape,

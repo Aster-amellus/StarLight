@@ -68,7 +68,14 @@ impl MirPass for LoopOptimizerPipeline {
         group.run(&mut loop_simplify::LoopSimplify)?;
         group.run(&mut loop_global::LoopGlobalValueHoist)?;
         group.run(&mut licm::LoopInvariantCodeMotion)?;
-        group.run(&mut loop_tail_exit::LoopTailExit)?;
+        let tail_exit_changed = group.run(&mut loop_tail_exit::LoopTailExit)?;
+        if tail_exit_changed {
+            // PERF: A tail redirect can leave its dead comparison and bypass
+            // blocks between the loop and address lowering. Clean only that
+            // changed CFG so LoopStrengthReduce sees the stable recurrence;
+            // unchanged functions pay no additional scalar fixed point.
+            run_scalar_cleanup(&mut group)?;
+        }
 
         let stencil_changed =
             group.run(&mut loop_stencil_interior_versioning::LoopStencilInteriorVersioning)?;
