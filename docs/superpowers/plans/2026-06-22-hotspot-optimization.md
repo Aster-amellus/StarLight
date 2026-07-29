@@ -343,6 +343,53 @@ Stop condition:
   - `conv2d-1`: LICM hoists 31 statements and global hoist finds 6 globals, but ASR still rejects 14 non-innermost loops and 3 no-induction loops. This points at LoopNest/LoopAccess gaps before tiling or boundary splitting.
   - `many_mat_cal-1`: ASR applies 9 candidates, but 16 loops remain rejected as non-innermost and repeated-load materialization/store-back cleanup do not fire. Matrix-like kernels need affine access summaries and MemorySSA-backed redundancy, not another local peephole.
 
+## 2026-07-29 MemorySSA Region Query Refactor
+
+Authoritative long-range baseline remains
+`regional/main@8aa3a3e6197d3d39e5887b1af5116f14928f95bd`; the direct attribution
+baseline for this tranche is
+`9fe0bd5 refactor(mir): centralize use-point affine recovery`.
+
+The admitted target was compiler infrastructure cost and production source
+size, not a new runtime optimization. MemorySSA already retained block event
+IDs, while repeated-load materialization rebuilt loop clobbers from MIR and
+loop-global-promotion repeatedly filtered the full function access list. The
+implemented sequence was:
+
+- `31e4e4f`: fail-closed block access and MemorySSA-backed region summaries;
+- `ad39900`: repeated-load loop-entry legality now consumes the shared clobber
+  summary;
+- `0d0f8a3`: global promotion builds one loop-local access view and uses direct
+  block queries for preheader, exit, and activation checks;
+- `d1b5ce1`: block events are exposed as contiguous slices rather than an
+  ID-lookup iterator; the first representation caused a measured pass-time
+  regression and was not accepted;
+- `3ddccd5`: the bounded-analysis negative test was moved out of production
+  source while retaining coverage through the public analysis entry point.
+
+Correctness and performance evidence:
+
+- `cargo fmt --check`, `cargo check`, and `cargo test` pass;
+- Docker functional suites pass `100/100` and `37/37`; all performance samples
+  execute correctly (`60/60`);
+- all 60 final performance assemblies are byte-identical to the direct
+  baseline artifacts, so this tranche preserves the previously measured perf
+  runtime rather than claiming a new runtime win;
+- three complete 60-case pass-stat runs total loop-global-promotion at
+  `109432/107517/107349 us` (median `107517 us`) versus the frozen direct
+  baseline `108374 us`; repeated-load materialization totals
+  `26637/26474/26660 us` (median `26637 us`) versus `25764 us`, a `3.4%`
+  pass-local increase below the `5%` abort threshold;
+- final artifacts are under `temp_result/memory-region-3ddccd5/`; the direct
+  baseline artifacts are under `temp_result/affine-resolver-bc9001a/`.
+
+Production Rust under `src/` is `63276` physical lines, down `16` from the
+direct baseline's `63292` and down `27150` from `regional/main`'s `90426`.
+Reaching the `40000` target therefore still requires `23276` lines of justified
+removal. This tranche does not merge dominated-load CSE with repeated-load
+materialization, does not add classic scalar LCSSA, and does not introduce the
+experimental polyhedral pipeline into the production branch.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:

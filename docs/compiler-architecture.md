@@ -198,7 +198,9 @@ fixed-point 求解内保持稳定。其余非 Global exact-key channel 暂时保
 只保留 block-entry state、use stamp 与 Phi，edge/block-exit state 不进入 analysis
 snapshot。state cell、phi operand、merge-work visit 和 solver step 都有硬预算；
 任一预算超限或计数溢出都会产生 `is_complete() == false` 的空分析结果，依赖
-“无 clobber”结论的变换必须拒绝。
+“无 clobber”结论的变换必须拒绝。完整分析还按 block 暴露源码顺序的连续
+access slice；`RegionMemoryEffects` 可直接从这些 Def 事件建立 alias-aware
+clobber summary，避免 consumer 重新扫描 MIR 或按函数事件过滤 block。
 
 这仍不是带 clobber walker 和 object/base epoch 的完整 MemorySSA。exact-key 与
 unknown-memory 两个 channel 的 stamp 可支撑现有保守查询，但稳定 Phi 身份当前
@@ -1331,7 +1333,8 @@ RISC-V backend: target-specific peephole and ABI lowering
 - `MaterializeRepeatedLoads`：把 alias 可证明稳定的重复 scalar load
   materialize 到 temp，降低 LSU 压力；除同一 basic block 外，它还允许沿
   唯一前驱/唯一后继的 `goto` straight-line chain 传播 cached load。它不跨
-  call、branch join 或 may-alias write；
+  call、branch join 或 may-alias write；loop-entry 的 backedge clobber
+  合法性复用 `RegionMemoryEffects`，地址不变量仍由 loop-local def 计数独立证明；
 - `ScalarCanonicalization`：集中承载局部代数、常量和 range-driven 标量规则。
   每条规则必须声明 scalar-only change，保证结构性分析缓存能在 pass 间复用；
 - `ReuseUpdateStoreAddress`：复用 update-store 形态中的地址计算，减少
