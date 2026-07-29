@@ -1180,7 +1180,16 @@ fn scev_lite_finds_delayed_copy_chain_induction_update() {
     let i = push_local(&mut locals, "i", MirType::I32, None);
     let cond = push_local(&mut locals, "cond", MirType::I32, None);
     let next = push_local(&mut locals, "next", MirType::I32, None);
-    let passthrough = push_local(&mut locals, "passthrough", MirType::I32, None);
+    let passthroughs = (0..6)
+        .map(|index| {
+            push_local(
+                &mut locals,
+                &format!("passthrough{index}"),
+                MirType::I32,
+                None,
+            )
+        })
+        .collect::<Vec<_>>();
     let sink = push_local(&mut locals, "sink", MirType::I32, None);
     let mut blocks = Arena::new();
 
@@ -1207,30 +1216,35 @@ fn scev_lite_finds_delayed_copy_chain_induction_update() {
             true_target: BasicBlockId::from_raw(2),
         },
     });
+    let mut latch_statements = vec![
+        Statement::Assign {
+            place: Place::Local(next),
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::Add,
+                lhs: Operand::Copy(Box::new(Place::Local(i))),
+                rhs: Operand::Const(ConstValue::I32(1)),
+                ty: ScalarType::I32,
+            },
+        },
+        Statement::Assign {
+            place: Place::Local(sink),
+            rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(next)))),
+        },
+    ];
+    let mut source = next;
+    for passthrough in passthroughs {
+        latch_statements.push(Statement::Assign {
+            place: Place::Local(passthrough),
+            rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(source)))),
+        });
+        source = passthrough;
+    }
+    latch_statements.push(Statement::Assign {
+        place: Place::Local(i),
+        rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(source)))),
+    });
     blocks.push(BasicBlock {
-        statements: vec![
-            Statement::Assign {
-                place: Place::Local(next),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Add,
-                    lhs: Operand::Copy(Box::new(Place::Local(i))),
-                    rhs: Operand::Const(ConstValue::I32(1)),
-                    ty: ScalarType::I32,
-                },
-            },
-            Statement::Assign {
-                place: Place::Local(sink),
-                rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(next)))),
-            },
-            Statement::Assign {
-                place: Place::Local(passthrough),
-                rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(next)))),
-            },
-            Statement::Assign {
-                place: Place::Local(i),
-                rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(passthrough)))),
-            },
-        ],
+        statements: latch_statements,
         terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
     });
     blocks.push(BasicBlock {
@@ -1256,7 +1270,7 @@ fn scev_lite_finds_delayed_copy_chain_induction_update() {
     assert_eq!(add_rec.latch, BasicBlockId::from_raw(2));
     assert_eq!(add_rec.start, ScevValue::ConstI32(0));
     assert_eq!(add_rec.step, 1);
-    assert_eq!(add_rec.update_statements, vec![0, 2, 3]);
+    assert_eq!(add_rec.update_statements, vec![0, 2, 3, 4, 5, 6, 7, 8]);
 }
 
 #[test]

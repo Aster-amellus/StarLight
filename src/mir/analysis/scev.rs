@@ -238,7 +238,8 @@ fn delayed_temp_induction(
         return None;
     }
     let source = local_from_use(rvalue)?;
-    let (step, mut update_statements) = induction_step_through_defs(*local, source, block_defs, 0)?;
+    let (step, mut update_statements) =
+        induction_step_through_defs(*local, source, index, block_defs)?;
     update_statements.push(index);
     Some(Induction {
         local: *local,
@@ -249,21 +250,27 @@ fn delayed_temp_induction(
 
 fn induction_step_through_defs(
     local: LocalId,
-    source: LocalId,
+    mut source: LocalId,
+    mut use_index: usize,
     block_defs: &HashMap<LocalId, (usize, &Rvalue)>,
-    depth: usize,
 ) -> Option<(i32, Vec<usize>)> {
-    if depth > 4 {
-        return None;
+    let mut statements = Vec::new();
+    loop {
+        let (definition_index, rvalue) = block_defs.get(&source)?;
+        // Each copy must consume a definition that precedes it in the latch.
+        // Besides proving real block-local def-use, strict index descent makes
+        // arbitrarily long chains finite without a sample-shaped depth cap.
+        if *definition_index >= use_index {
+            return None;
+        }
+        statements.push(*definition_index);
+        if let Some(step) = induction_step(local, rvalue) {
+            statements.reverse();
+            return Some((step, statements));
+        }
+        source = local_from_use(rvalue)?;
+        use_index = *definition_index;
     }
-    let (index, rvalue) = block_defs.get(&source)?;
-    if let Some(step) = induction_step(local, rvalue) {
-        return Some((step, vec![*index]));
-    }
-    let next = local_from_use(rvalue)?;
-    let (step, mut statements) = induction_step_through_defs(local, next, block_defs, depth + 1)?;
-    statements.push(*index);
-    Some((step, statements))
 }
 
 fn induction_step(local: LocalId, rvalue: &Rvalue) -> Option<i32> {

@@ -154,7 +154,7 @@ fn candidate_for_place(
     else {
         return None;
     };
-    let runtime_index = runtime_index(index, induction, def_counts, defs, 0)?;
+    let runtime_index = runtime_index(index, induction, def_counts, defs, &mut HashSet::new())?;
     if !base_is_loop_invariant(function, base, induction, def_counts) {
         return None;
     }
@@ -175,19 +175,22 @@ fn runtime_index(
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
     defs: &HashMap<LocalId, Rvalue>,
-    depth: usize,
+    visiting: &mut HashSet<LocalId>,
 ) -> Option<RuntimeIndex> {
-    if depth > 4 {
-        return None;
-    }
     let Operand::Copy(place) = operand else {
         return None;
     };
     let Place::Local(local) = place.as_ref() else {
         return None;
     };
-    let rvalue = defs.get(local)?;
-    runtime_index_from_rvalue(rvalue, induction, def_counts, defs, depth + 1)
+    if !visiting.insert(*local) {
+        return None;
+    }
+    let result = defs.get(local).and_then(|rvalue| {
+        runtime_index_from_rvalue(rvalue, induction, def_counts, defs, visiting)
+    });
+    visiting.remove(local);
+    result
 }
 
 fn runtime_index_from_rvalue(
@@ -195,10 +198,10 @@ fn runtime_index_from_rvalue(
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
     defs: &HashMap<LocalId, Rvalue>,
-    depth: usize,
+    visiting: &mut HashSet<LocalId>,
 ) -> Option<RuntimeIndex> {
     match rvalue {
-        Rvalue::Use(operand) => runtime_index(operand, induction, def_counts, defs, depth),
+        Rvalue::Use(operand) => runtime_index(operand, induction, def_counts, defs, visiting),
         Rvalue::Binary {
             op: MirBinaryOp::Mul,
             lhs,
@@ -210,7 +213,7 @@ fn runtime_index_from_rvalue(
             lhs,
             rhs,
             ty: ScalarType::I32,
-        } => runtime_index_add(lhs, rhs, induction, def_counts, defs, depth),
+        } => runtime_index_add(lhs, rhs, induction, def_counts, defs, visiting),
         Rvalue::Binary { .. }
         | Rvalue::Unary { .. }
         | Rvalue::Cast { .. }
@@ -249,10 +252,10 @@ fn runtime_index_add(
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
     defs: &HashMap<LocalId, Rvalue>,
-    depth: usize,
+    visiting: &mut HashSet<LocalId>,
 ) -> Option<RuntimeIndex> {
-    let lhs_index = runtime_index(lhs, induction, def_counts, defs, depth);
-    let rhs_index = runtime_index(rhs, induction, def_counts, defs, depth);
+    let lhs_index = runtime_index(lhs, induction, def_counts, defs, visiting);
+    let rhs_index = runtime_index(rhs, induction, def_counts, defs, visiting);
     if lhs_index.is_some() && rhs_index.is_some() {
         return None;
     }

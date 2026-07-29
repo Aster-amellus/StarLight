@@ -4824,6 +4824,9 @@ fn loop_address_strength_reduces_triangular_runtime_stride_store() {
     let skip_cmp = push_temp_i32_local(&mut locals, "skip_cmp");
     let product = push_temp_i32_local(&mut locals, "product");
     let target = push_temp_i32_local(&mut locals, "target");
+    let target_copies = (0..6)
+        .map(|index| push_temp_i32_local(&mut locals, &format!("target_copy{index}")))
+        .collect::<Vec<_>>();
     let next_store = push_temp_i32_local(&mut locals, "next_store");
     let next_skip = push_temp_i32_local(&mut locals, "next_skip");
     let mut blocks = Arena::new();
@@ -4858,29 +4861,40 @@ fn loop_address_strength_reduces_triangular_runtime_stride_store() {
             true_target: BasicBlockId::from_raw(5),
         },
     });
+    let mut store_statements = vec![
+        Statement::Assign {
+            place: Place::Local(product),
+            rvalue: binary_i32(MirBinaryOp::Mul, copy_local(j), copy_local(colsize)),
+        },
+        Statement::Assign {
+            place: Place::Local(target),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_local(product), copy_local(i)),
+        },
+    ];
+    let mut copied_target = target;
+    for target_copy in target_copies {
+        store_statements.push(Statement::Assign {
+            place: Place::Local(target_copy),
+            rvalue: Rvalue::Use(copy_local(copied_target)),
+        });
+        copied_target = target_copy;
+    }
+    store_statements.extend([
+        Statement::Assign {
+            place: indexed_global_place(copied_target),
+            rvalue: Rvalue::Use(copy_local(j)),
+        },
+        Statement::Assign {
+            place: Place::Local(next_store),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_local(j), const_i32(1)),
+        },
+        Statement::Assign {
+            place: Place::Local(j),
+            rvalue: Rvalue::Use(copy_local(next_store)),
+        },
+    ]);
     blocks.push(BasicBlock {
-        statements: vec![
-            Statement::Assign {
-                place: Place::Local(product),
-                rvalue: binary_i32(MirBinaryOp::Mul, copy_local(j), copy_local(colsize)),
-            },
-            Statement::Assign {
-                place: Place::Local(target),
-                rvalue: binary_i32(MirBinaryOp::Add, copy_local(product), copy_local(i)),
-            },
-            Statement::Assign {
-                place: indexed_global_place(target),
-                rvalue: Rvalue::Use(copy_local(j)),
-            },
-            Statement::Assign {
-                place: Place::Local(next_store),
-                rvalue: binary_i32(MirBinaryOp::Add, copy_local(j), const_i32(1)),
-            },
-            Statement::Assign {
-                place: Place::Local(j),
-                rvalue: Rvalue::Use(copy_local(next_store)),
-            },
-        ],
+        statements: store_statements,
         terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
     });
     blocks.push(BasicBlock {
@@ -14996,6 +15010,9 @@ fn tail_exit_candidate_program(exit_reads_induction: bool) -> MirProgram {
     let useful_sum = push_temp_i32_local(&mut locals, "useful_sum");
     let useful_next = push_temp_i32_local(&mut locals, "useful_next");
     let skip_next = push_temp_i32_local(&mut locals, "skip_next");
+    let skip_copies = (0..6)
+        .map(|index| push_temp_i32_local(&mut locals, &format!("skip_copy{index}")))
+        .collect::<Vec<_>>();
     let mut blocks = Arena::new();
 
     blocks.push(BasicBlock {
@@ -15054,17 +15071,24 @@ fn tail_exit_candidate_program(exit_reads_induction: bool) -> MirProgram {
         ],
         terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
     });
+    let mut skip_statements = vec![Statement::Assign {
+        place: Place::Local(skip_next),
+        rvalue: binary_i32(MirBinaryOp::Add, copy_local(j), const_i32(1)),
+    }];
+    let mut copied_next = skip_next;
+    for skip_copy in skip_copies {
+        skip_statements.push(Statement::Assign {
+            place: Place::Local(skip_copy),
+            rvalue: Rvalue::Use(copy_local(copied_next)),
+        });
+        copied_next = skip_copy;
+    }
+    skip_statements.push(Statement::Assign {
+        place: Place::Local(j),
+        rvalue: Rvalue::Use(copy_local(copied_next)),
+    });
     blocks.push(BasicBlock {
-        statements: vec![
-            Statement::Assign {
-                place: Place::Local(skip_next),
-                rvalue: binary_i32(MirBinaryOp::Add, copy_local(j), const_i32(1)),
-            },
-            Statement::Assign {
-                place: Place::Local(j),
-                rvalue: Rvalue::Use(copy_local(skip_next)),
-            },
-        ],
+        statements: skip_statements,
         terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
     });
     blocks.push(BasicBlock {

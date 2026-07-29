@@ -543,7 +543,7 @@ fn analyze_skip_path(
         for statement in &block.statements {
             let (local, rvalue) = pure_local_assignment(statement)?;
             if local == induction {
-                let step = induction_step_from_rvalue(induction, rvalue, &defs, 0)?;
+                let step = induction_step_from_rvalue(induction, rvalue, &defs)?;
                 if step <= 0 {
                     return None;
                 }
@@ -617,25 +617,27 @@ fn operand_is_scalar_pure(operand: &Operand) -> bool {
     }
 }
 
-fn induction_step_from_rvalue(
+fn induction_step_from_rvalue<'a>(
     induction: LocalId,
-    rvalue: &Rvalue,
-    defs: &HashMap<LocalId, Rvalue>,
-    depth: usize,
+    mut rvalue: &'a Rvalue,
+    defs: &'a HashMap<LocalId, Rvalue>,
 ) -> Option<i32> {
-    if depth > 4 {
-        return None;
+    let mut visiting = HashSet::new();
+    loop {
+        if let Some(step) = direct_induction_step(induction, rvalue) {
+            return Some(step);
+        }
+        let Rvalue::Use(Operand::Copy(place)) = rvalue else {
+            return None;
+        };
+        let Place::Local(source) = place.as_ref() else {
+            return None;
+        };
+        if !visiting.insert(*source) {
+            return None;
+        }
+        rvalue = defs.get(source)?;
     }
-    if let Some(step) = direct_induction_step(induction, rvalue) {
-        return Some(step);
-    }
-    let Rvalue::Use(Operand::Copy(place)) = rvalue else {
-        return None;
-    };
-    let Place::Local(source) = place.as_ref() else {
-        return None;
-    };
-    induction_step_from_rvalue(induction, defs.get(source)?, defs, depth + 1)
 }
 
 fn direct_induction_step(induction: LocalId, rvalue: &Rvalue) -> Option<i32> {
