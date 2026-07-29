@@ -268,3 +268,13 @@ every loop containing its definition. A source-independent regression failed
 before the fix, and `fft0` with global promotion disabled now passes every SSA
 verifier hook. With the normal pipeline, all 60 verified performance assemblies
 remain byte-identical to `78069fa`.
+
+The following loop-structure tranche made the late MIR pipeline establish its
+contract at the actual consumer. `InlineSmall` can expose loops after the loop
+optimizer's internal canonicalization, so `LoopSimplify` now runs immediately
+before scalar-global promotion. The promotion pass consumes
+`LoopSimplifyForm` instead of duplicating preheader, latch, entry, and dedicated
+exit discovery; its function-entry preheader synthesis and the performance
+suite's zero-hit guaranteed-boundary lowering were removed. All 60 performance
+cases passed every MIR/SSA/LIR verifier, and their assemblies remained
+byte-identical to `2e92759`.

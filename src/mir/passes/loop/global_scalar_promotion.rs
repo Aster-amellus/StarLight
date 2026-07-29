@@ -13,7 +13,7 @@ use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
 use crate::mir::core::cfg::{EdgeRef, replace_edge_slot, rewrite_targets, terminator_edges};
 use crate::mir::core::expr::copy_local;
 use crate::mir::core::loop_facts::LoopRegion;
-use crate::mir::core::loop_shape::unique_goto_preheader;
+use crate::mir::core::loop_shape::LoopSimplifyForm;
 use crate::mir::core::visit::{
     count_direct_global_reads_in_statement, rewrite_direct_global_operand_reads_in_statement,
     rewrite_direct_global_operand_reads_in_terminator, visit_statement_use_locals,
@@ -69,28 +69,18 @@ impl MirPass for LoopScalarGlobalPromotion {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PreheaderPlan {
-    Existing(BasicBlockId),
-    CreateForEntry,
-}
-
 #[derive(Debug, Clone)]
 struct PromotionPlan {
     header: BasicBlockId,
     loop_blocks: Vec<BasicBlockId>,
     exits: Vec<BasicBlockId>,
-    preheader: PreheaderPlan,
+    preheader: BasicBlockId,
     candidate: Candidate,
     boundary: BoundaryPlan,
 }
 
 #[derive(Debug, Clone)]
 enum BoundaryPlan {
-    /// Every entry reaches both the seed read and a target write before exit.
-    /// The compact preheader-load / dedicated-exit-store form is therefore
-    /// profitable without cloning the loop guard.
-    Guaranteed,
     /// The first-iteration guard is specialized into a clean copy. Only an
     /// edge which is proven to reach a target write may enter the active loop.
     Guarded(GuardedEntryPlan),
@@ -194,10 +184,6 @@ fn optimize_function(
     let mut plans = Vec::new();
     for natural_loop in &analyses.loops().loops {
         counters.inc("loops_seen");
-        if natural_loop.unique_latch().is_none() {
-            counters.inc("rejected_multiple_latches");
-            continue;
-        }
         if let Some(plan) = plan_loop(
             function,
             globals,
@@ -221,7 +207,6 @@ fn optimize_function(
         return Ok(ChangeSet::none());
     };
 
-    let created_preheader = matches!(plan.preheader, PreheaderPlan::CreateForEntry);
     counters.add("promoted_reads", plan.candidate.reads);
     counters.add("promoted_writes", plan.candidate.writes);
     counters.add("writeback_exits", plan.exits.len());
@@ -250,14 +235,11 @@ fn optimize_function(
         counters.add("peeled_guard_blocks", region.guarded.guard_blocks.len());
     }
     counters.inc("promoted_globals");
-    let changed_cfg = apply_plan(function, &plan)?;
+    apply_plan(function, &plan)?;
 
-    let change = ChangeSet::memory().union(ChangeSet::locals());
-    Ok(if created_preheader || changed_cfg {
-        change.union(ChangeSet::cfg())
-    } else {
-        change
-    })
+    Ok(ChangeSet::memory()
+        .union(ChangeSet::locals())
+        .union(ChangeSet::cfg()))
 }
 
 fn compare_plans(lhs: &PromotionPlan, rhs: &PromotionPlan) -> Ordering {
@@ -286,9 +268,13 @@ fn plan_loop(
     natural_loop: &NaturalLoop,
     counters: &mut PassCounters,
 ) -> Option<PromotionPlan> {
-    let loop_region = LoopRegion::from_natural_loop(function, cfg, natural_loop)?;
+    let Some(loop_form) = LoopSimplifyForm::analyze(function, cfg, natural_loop) else {
+        counters.inc("rejected_non_simplify_form");
+        return None;
+    };
+    let loop_region = loop_form.region();
     let loop_blocks = loop_region.blocks();
-    let preheader = preheader_plan(function, cfg, natural_loop, &loop_region)?;
+    let preheader = loop_form.preheader();
     // PERF: Build one O(A_loop) view instead of rescanning all function
     // accesses for every scalar-global candidate and boundary proof.
     let mut ordered_loop_blocks = natural_loop.blocks.clone();
@@ -315,14 +301,10 @@ fn plan_loop(
         return None;
     }
 
-    let exits = loop_region.dedicated_exits(cfg)?;
-    let existing_preheader = match preheader {
-        PreheaderPlan::Existing(block) => Some(block),
-        PreheaderPlan::CreateForEntry => None,
-    };
+    let exits = loop_form.dedicated_exits().to_vec();
     if exits
         .iter()
-        .any(|exit| loop_region.reaches_from_avoiding(cfg, *exit, existing_preheader))
+        .any(|exit| loop_region.reaches_from_avoiding(cfg, *exit, Some(preheader)))
     {
         return None;
     }
@@ -365,7 +347,7 @@ fn plan_loop(
     })?;
 
     Some(PromotionPlan {
-        header: natural_loop.header,
+        header: loop_form.header(),
         loop_blocks: natural_loop.blocks.clone(),
         exits,
         preheader,
@@ -385,7 +367,7 @@ fn plan_boundary(
     loop_region: &LoopRegion,
     loop_accesses: &[(BasicBlockId, &MemoryAccess)],
     exits: &[BasicBlockId],
-    preheader: PreheaderPlan,
+    preheader: BasicBlockId,
     candidate: Candidate,
     counters: &mut PassCounters,
 ) -> Option<BoundaryPlan> {
@@ -431,13 +413,7 @@ fn plan_boundary(
         loop_accesses,
         &access_blocks,
         &write_blocks,
-        loop_region.has_single_external_entry(
-            natural_loop.header,
-            match preheader {
-                PreheaderPlan::Existing(block) => Some(block),
-                PreheaderPlan::CreateForEntry => None,
-            },
-        ),
+        true,
         candidate.symbol,
         &target,
         active_exit_edges.clone(),
@@ -476,15 +452,7 @@ fn plan_boundary(
         return None;
     };
 
-    let seed_on_every_exit = active_exit_edges
-        .iter()
-        .all(|edge| doms.dominates(activation, edge.from));
-    let writes_before_every_exit =
-        !reaches_exit_without_target_write(cfg, loop_blocks, &write_blocks, natural_loop.header);
     let single_recurrence = candidate.is_single_recurrence();
-    if !single_recurrence && seed_on_every_exit && writes_before_every_exit {
-        return Some(BoundaryPlan::Guaranteed);
-    }
 
     // PERF: When the first target read and a direct write share a productive
     // activation block, seeding its incoming edge replaces the first load and
@@ -564,7 +532,7 @@ fn plan_memory_phi_region(
     natural_loop: &NaturalLoop,
     loop_blocks: &HashSet<BasicBlockId>,
     exits: &[BasicBlockId],
-    preheader: PreheaderPlan,
+    preheader: BasicBlockId,
     symbol: SymbolId,
     target: &MemoryKey,
     guarded: GuardedEntryPlan,
@@ -578,10 +546,6 @@ fn plan_memory_phi_region(
         counters.inc("region_rejected_non_edge_seed");
         return None;
     }
-    let PreheaderPlan::Existing(preheader) = preheader else {
-        counters.inc("region_rejected_synthetic_preheader");
-        return None;
-    };
     let [exit] = exits else {
         counters.inc("region_rejected_exit_count");
         return None;
@@ -1373,21 +1337,6 @@ fn operand_is_cloneable_guard(operand: &Operand) -> bool {
     }
 }
 
-fn preheader_plan(
-    function: &MirFunction,
-    cfg: &Cfg,
-    natural_loop: &NaturalLoop,
-    loop_region: &LoopRegion,
-) -> Option<PreheaderPlan> {
-    if let Some(preheader) = unique_goto_preheader(function, cfg, natural_loop) {
-        return Some(PreheaderPlan::Existing(preheader));
-    }
-
-    (natural_loop.header == function.entry
-        && loop_region.has_single_external_entry(natural_loop.header, None))
-    .then_some(PreheaderPlan::CreateForEntry)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn analyze_candidate(
     function: &MirFunction,
@@ -1477,10 +1426,9 @@ fn loop_has_unsupported_target_zero_init(
     })
 }
 
-fn apply_plan(function: &mut MirFunction, plan: &PromotionPlan) -> Result<bool, CompileError> {
+fn apply_plan(function: &mut MirFunction, plan: &PromotionPlan) -> Result<(), CompileError> {
     let local = push_promoted_local(function, plan.candidate);
     match &plan.boundary {
-        BoundaryPlan::Guaranteed => apply_guaranteed_plan(function, plan, local),
         BoundaryPlan::Guarded(guarded) => apply_guarded_plan(function, plan, guarded, local),
         BoundaryPlan::MemoryPhiRegion(region) => {
             apply_memory_phi_region(function, plan, region, local)
@@ -1493,7 +1441,7 @@ fn apply_memory_phi_region(
     plan: &PromotionPlan,
     region: &MemoryPhiRegionPlan,
     local: LocalId,
-) -> Result<bool, CompileError> {
+) -> Result<(), CompileError> {
     let preheader = function.blocks.get_mut(region.preheader).ok_or_else(|| {
         CompileError::new("internal error: invalid MemoryPhi promotion preheader")
     })?;
@@ -1555,7 +1503,7 @@ fn apply_memory_phi_region(
     // Only the guard copy changes the CFG. It retains the exact first update
     // outside the steady loop so late modular-recurrence collapse can still
     // replace every remaining backedge with its bounded closed form.
-    Ok(true)
+    Ok(())
 }
 
 fn clone_guard_blocks(
@@ -1602,79 +1550,17 @@ fn redirect_guarded_preheader(
     let cloned_header = clones.get(&plan.header).copied().ok_or_else(|| {
         CompileError::new("internal error: missing guarded promotion header clone")
     })?;
-    match plan.preheader {
-        PreheaderPlan::Existing(preheader) => {
-            let block = function.blocks.get_mut(preheader).ok_or_else(|| {
-                CompileError::new("internal error: invalid guarded promotion preheader")
-            })?;
-            if !matches!(block.terminator, Terminator::Goto(target) if target == plan.header) {
-                return Err(CompileError::new(
-                    "internal error: guarded promotion preheader changed after planning",
-                ));
-            }
-            block.terminator = Terminator::Goto(cloned_header);
-        }
-        PreheaderPlan::CreateForEntry => function.entry = cloned_header,
-    }
-    Ok(())
-}
-
-fn apply_guaranteed_plan(
-    function: &mut MirFunction,
-    plan: &PromotionPlan,
-    local: LocalId,
-) -> Result<bool, CompileError> {
-    let preheader = match plan.preheader {
-        PreheaderPlan::Existing(block) => block,
-        PreheaderPlan::CreateForEntry => {
-            // The complete plan was built from the old analyses before this
-            // mutation. No analysis snapshot is consulted after creating the
-            // block, and the pass reports full CFG invalidation on return.
-            let block = function.blocks.push(BasicBlock {
-                statements: Vec::new(),
-                terminator: Terminator::Goto(plan.header),
-            });
-            function.entry = block;
-            block
-        }
-    };
-
-    let preheader_block = function
+    let block = function
         .blocks
-        .get_mut(preheader)
-        .ok_or_else(|| CompileError::new("internal error: invalid promotion preheader"))?;
-    preheader_block.statements.push(Statement::Assign {
-        place: Place::Local(local),
-        rvalue: Rvalue::Use(copy_global(plan.candidate.symbol)),
-    });
-
-    for block in &plan.loop_blocks {
-        let block = function
-            .blocks
-            .get_mut(*block)
-            .ok_or_else(|| CompileError::new("internal error: invalid promotion loop block"))?;
-        for statement in &mut block.statements {
-            rewrite_statement(statement, plan.candidate.symbol, local);
-        }
-        rewrite_terminator(&mut block.terminator, plan.candidate.symbol, local);
+        .get_mut(plan.preheader)
+        .ok_or_else(|| CompileError::new("internal error: invalid guarded promotion preheader"))?;
+    if !matches!(block.terminator, Terminator::Goto(target) if target == plan.header) {
+        return Err(CompileError::new(
+            "internal error: guarded promotion preheader changed after planning",
+        ));
     }
-
-    for exit in &plan.exits {
-        let exit = function
-            .blocks
-            .get_mut(*exit)
-            .ok_or_else(|| CompileError::new("internal error: invalid promotion exit block"))?;
-        // Every path to a dedicated exit executes both the seed read and a
-        // direct target write. Therefore no zero-trip path can pay this store.
-        exit.statements.insert(
-            0,
-            Statement::Assign {
-                place: Place::Global(plan.candidate.symbol),
-                rvalue: Rvalue::Use(copy_local(local)),
-            },
-        );
-    }
-    Ok(false)
+    block.terminator = Terminator::Goto(cloned_header);
+    Ok(())
 }
 
 fn apply_guarded_plan(
@@ -1682,7 +1568,7 @@ fn apply_guarded_plan(
     plan: &PromotionPlan,
     guarded: &GuardedEntryPlan,
     local: LocalId,
-) -> Result<bool, CompileError> {
+) -> Result<(), CompileError> {
     let definition_seed_rvalue = if let GuardSeed::DefinitionEdges { statement, .. } = &guarded.seed
     {
         let seed = function
@@ -1843,9 +1729,7 @@ fn apply_guarded_plan(
         }
     }
 
-    // Guard cloning and active-edge splitting always change the CFG. All MIR
-    // analyses are invalidated by the caller before another pass observes it.
-    Ok(true)
+    Ok(())
 }
 
 fn push_promoted_local(function: &mut MirFunction, candidate: Candidate) -> LocalId {
@@ -1856,18 +1740,18 @@ fn push_promoted_local(function: &mut MirFunction, candidate: Candidate) -> Loca
 }
 
 fn rewrite_statement(statement: &mut Statement, symbol: SymbolId, local: LocalId) {
-    if let Statement::Assign { rvalue, .. } = statement
-        && matches!(rvalue, Rvalue::Load(Place::Global(current)) if *current == symbol)
-    {
-        *rvalue = Rvalue::Use(copy_local(local));
+    if let Statement::Assign { rvalue, .. } = statement {
+        if matches!(rvalue, Rvalue::Load(Place::Global(current)) if *current == symbol) {
+            *rvalue = Rvalue::Use(copy_local(local));
+        }
     }
     rewrite_direct_global_operand_reads_in_statement(statement, &mut |current| {
         (current == symbol).then_some(local)
     });
-    if let Statement::Assign { place, .. } = statement
-        && matches!(place, Place::Global(current) if *current == symbol)
-    {
-        *place = Place::Local(local);
+    if let Statement::Assign { place, .. } = statement {
+        if matches!(place, Place::Global(current) if *current == symbol) {
+            *place = Place::Local(local);
+        }
     }
 }
 

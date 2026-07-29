@@ -83,6 +83,10 @@ fn loop_pipeline() -> Vec<Box<dyn MirPass>> {
         // one scalar-global key live through the surrounding loop.
         Box::new(cfg::SimplifyCfg),
         Box::new(inline_small::InlineSmall),
+        // Late inlining can expose new loops after the loop optimizer's
+        // internal canonicalization. Re-establish the structural contract at
+        // the point where global promotion consumes it.
+        Box::new(loop_simplify::LoopSimplify),
         // PERF: Global promotion has a deliberate one-key-per-function pressure
         // cap. Running it once outside the loop fixed point prevents round two
         // from extending a second global live range through the same loop.

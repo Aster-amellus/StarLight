@@ -128,6 +128,7 @@ fn o1_revisits_small_function_inlining_after_loop_simplification() {
             "loop-bitwise-digit-reduction",
             "simplify-cfg",
             "small-function-inlining",
+            "loop-simplify",
             "loop-global-promotion",
         ],
         "closed-form cleanup must expose late inlining before global promotion: {pass_names:?}"
@@ -2010,6 +2011,10 @@ fn loop_scalar_global_promotion_replaces_exact_reads_and_writes() {
 
     let mut program = program_with_main(locals, blocks);
     program.globals = vec![i32_global(state)];
+    let mut loop_simplify = LoopSimplify;
+    if let Err(err) = loop_simplify.run(&mut program) {
+        panic!("{err}");
+    }
     let mut pass = LoopScalarGlobalPromotion;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
@@ -2018,15 +2023,29 @@ fn loop_scalar_global_promotion_replaces_exact_reads_and_writes() {
     let function = &program.functions[0];
     let promoted = local_named(function, ".loop.promoted.global.1");
     assert_eq!(function.entry, BasicBlockId::from_raw(3));
+    assert!(test_block(function, 3).statements.is_empty());
+    let seeded_guard = function
+        .blocks
+        .iter()
+        .find_map(|(block_id, block)| {
+            (block.statements.first()
+                == Some(&Statement::Assign {
+                    place: Place::Local(promoted),
+                    rvalue: Rvalue::Use(copy_global(state)),
+                }))
+            .then_some(block_id)
+        })
+        .unwrap_or_else(|| panic!("missing guarded promotion seed"));
     assert_eq!(
-        test_block(function, 3).statements[0],
-        Statement::Assign {
-            place: Place::Local(promoted),
-            rvalue: Rvalue::Use(copy_global(state)),
-        }
+        test_block(function, 3).terminator,
+        Terminator::Goto(seeded_guard)
     );
     assert_eq!(
-        test_block(function, 3).statements[1],
+        function
+            .blocks
+            .get(seeded_guard)
+            .unwrap_or_else(|| panic!("missing seeded guard"))
+            .statements[1],
         Statement::Assign {
             place: Place::Local(first),
             rvalue: Rvalue::Use(copy_local(promoted)),
@@ -3307,103 +3326,6 @@ fn loop_scalar_global_promotion_rewrites_exact_switch_int_exit_slots() {
             (1, BasicBlockId::from_raw(2)),
             (2, writeback)
         ]
-    );
-}
-
-#[test]
-fn loop_scalar_global_promotion_handles_guaranteed_function_entry_loop() {
-    let mut locals = Arena::new();
-    let leave = push_i32_local(&mut locals, "leave");
-    let first = push_temp_i32_local(&mut locals, "first");
-    let second = push_temp_i32_local(&mut locals, "second");
-    let next = push_temp_i32_local(&mut locals, "next");
-    let state = SymbolId::from_raw(1);
-    let mut blocks = Arena::new();
-
-    // The function entry is also the loop header. Every exit executes the
-    // target write, so the compact seed/writeback form must not clone a guard.
-    blocks.push(BasicBlock {
-        statements: vec![
-            Statement::Assign {
-                place: Place::Local(first),
-                rvalue: Rvalue::Use(copy_global(state)),
-            },
-            Statement::Assign {
-                place: Place::Local(second),
-                rvalue: Rvalue::Use(copy_global(state)),
-            },
-            Statement::Assign {
-                place: Place::Local(next),
-                rvalue: binary_i32(MirBinaryOp::Add, copy_local(first), copy_local(second)),
-            },
-            Statement::Assign {
-                place: Place::Global(state),
-                rvalue: Rvalue::Use(copy_local(next)),
-            },
-        ],
-        terminator: Terminator::SwitchBool {
-            discr: copy_local(leave),
-            false_target: BasicBlockId::from_raw(1),
-            true_target: BasicBlockId::from_raw(2),
-        },
-    });
-    blocks.push(BasicBlock {
-        statements: Vec::new(),
-        terminator: Terminator::Goto(BasicBlockId::from_raw(0)),
-    });
-    blocks.push(BasicBlock {
-        statements: Vec::new(),
-        terminator: Terminator::Return(Some(copy_global(state))),
-    });
-
-    let mut program = program_with_main(locals, blocks);
-    program.globals = vec![i32_global(state)];
-    let mut pass = LoopScalarGlobalPromotion;
-    if let Err(err) = pass.run(&mut program) {
-        panic!("{err}");
-    }
-
-    let function = &program.functions[0];
-    let promoted = local_named(function, ".loop.promoted.global.1");
-    assert_eq!(function.blocks.len(), 4);
-    assert_eq!(function.entry, BasicBlockId::from_raw(3));
-    assert_eq!(
-        test_block(function, 3),
-        &BasicBlock {
-            statements: vec![Statement::Assign {
-                place: Place::Local(promoted),
-                rvalue: Rvalue::Use(copy_global(state)),
-            }],
-            terminator: Terminator::Goto(BasicBlockId::from_raw(0)),
-        }
-    );
-    assert_eq!(
-        test_block(function, 0).statements[0],
-        Statement::Assign {
-            place: Place::Local(first),
-            rvalue: Rvalue::Use(copy_local(promoted)),
-        }
-    );
-    assert_eq!(
-        test_block(function, 0).statements[1],
-        Statement::Assign {
-            place: Place::Local(second),
-            rvalue: Rvalue::Use(copy_local(promoted)),
-        }
-    );
-    assert_eq!(
-        test_block(function, 0).statements[3],
-        Statement::Assign {
-            place: Place::Local(promoted),
-            rvalue: Rvalue::Use(copy_local(next)),
-        }
-    );
-    assert_eq!(
-        test_block(function, 2).statements.first(),
-        Some(&Statement::Assign {
-            place: Place::Global(state),
-            rvalue: Rvalue::Use(copy_local(promoted)),
-        })
     );
 }
 

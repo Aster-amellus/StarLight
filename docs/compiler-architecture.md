@@ -1044,6 +1044,9 @@ RISC-V backend: target-specific peephole and ABI lowering
   形状；`STARLIGHT_DISABLE_LOOP_PURE_CALL_CSE` 可用于 on/off 二分；
 - `LoopScalarGlobalPromotion`：在 loop fixed point 之后每个函数最多选择一个
   反复读写的 scalar global，把活动循环中的访问改为 loop-carried local。
+  late inlining 之后会先重新运行 `LoopSimplify`；promotion 只消费
+  `LoopSimplifyForm` 已证明的唯一 goto preheader、唯一结构 latch 和 dedicated
+  exits，不再自行创建 function-entry preheader 或维护第二套循环形状判断。
   它与只读 global hoist 共享 `mir::core::visit` 中的直接 global operand
   遍历；该遍历只替换值 operand 和地址下标，不会改写 assignment/call
   destination 或 `AddressOf` 的 global 根。显式 `Load(Global)` 与 global
@@ -1068,8 +1071,9 @@ RISC-V backend: target-specific peephole and ABI lowering
   全部保守拒绝。原定义改写为 local 初始化，只有 active exit 执行最终 global
   writeback，因此不会把零次循环变成一次内存访问。为暴露 helper 内存区域，
   `LoopBitwiseDigitReduction` 后固定按 `SimplifyCfg -> InlineSmall ->
-  LoopScalarGlobalPromotion` 排序：先删闭式折叠留下的死 CFG，再在既有增长门槛内内联，
-  最后执行仍受单 key 压力上限约束的 promotion；
+  LoopSimplify -> LoopScalarGlobalPromotion` 排序：先删闭式折叠留下的死 CFG，
+  在既有增长门槛内内联，再恢复统一循环结构契约，最后执行仍受单 key 压力上限约束
+  的 promotion；
 - `InlineRecursiveGuards` / `recursive-guard-partial-inlining`：只在大递归函数的
   入口存在至多 2 层、8 条 statement
   的直接 base-return guard 时，把 guard 克隆到已证明重复执行的自递归 call 前。
