@@ -2121,10 +2121,10 @@ fn memory_ssa_tracks_precise_global_store_versions() {
     let memory = memory_ssa(&function);
     let block_zero_accesses = memory
         .accesses_in_block(BasicBlockId::from_raw(0))
-        .map(Iterator::count);
+        .map(<[MemoryAccess]>::len);
     let block_one_accesses = memory
         .accesses_in_block(BasicBlockId::from_raw(1))
-        .map(Iterator::count);
+        .map(<[MemoryAccess]>::len);
     let global_key = MemoryKey::Global(global.raw());
     let first_load = find_memory_use(
         &memory,

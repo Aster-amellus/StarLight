@@ -294,6 +294,7 @@ fn plan_loop(
         loop_accesses.extend(
             memory
                 .accesses_in_block(block)?
+                .iter()
                 .map(|access| (block, access)),
         );
     }

@@ -208,15 +208,18 @@ impl MemorySsaLite {
     /// Absence is deliberately ambiguous between an invalid block and an
     /// incomplete bounded analysis: either case is insufficient to prove that
     /// a region contains no clobbers.
-    pub fn accesses_in_block(
-        &self,
-        block: BasicBlockId,
-    ) -> Option<impl Iterator<Item = &MemoryAccess>> {
+    pub fn accesses_in_block(&self, block: BasicBlockId) -> Option<&[MemoryAccess]> {
         if !self.complete {
             return None;
         }
         let ids = self.events_by_block.get(block.raw() as usize)?;
-        Some(ids.iter().filter_map(|id| self.access(*id)))
+        let Some(first) = ids.first() else {
+            return Some(&[]);
+        };
+        // The builder visits one block at a time and assigns dense IDs, so a
+        // block's first ID and event count identify one contiguous slice.
+        let start = first.raw() as usize;
+        self.accesses.get(start..start.checked_add(ids.len())?)
     }
 
     /// Reports whether the analysis contains every memory event in the function.
