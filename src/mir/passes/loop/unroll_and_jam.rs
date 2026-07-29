@@ -14,7 +14,7 @@ use crate::mir::core::expr::{
 };
 use crate::mir::core::liveness::peak_integer_pressure;
 use crate::mir::core::loop_facts::{
-    assigned_locals_in_blocks, i32_operand_is_loop_invariant, locals_read_reachable_outside_blocks,
+    LoopExitFacts, assigned_locals_in_blocks, i32_operand_is_loop_invariant,
 };
 use crate::mir::core::loop_shape::{
     CountedLoop, match_accumulator_output_latch, match_zero_initialized_accumulator,
@@ -325,13 +325,11 @@ fn match_reduction_candidate(
     // path leaves the original locals holding lane zero, whereas scalar
     // execution would leave them holding the last lane. Reject the transform
     // when any such final value is observable after the outer loop.
-    if locals_read_reachable_outside_blocks(
-        function,
-        cfg,
-        outer_guard.exit,
-        &outer_blocks,
-        &[accumulator, body.product, body.accumulate_temp],
-    ) {
+    let exit_facts = LoopExitFacts::new(function, cfg);
+    if [accumulator, body.product, body.accumulate_temp]
+        .into_iter()
+        .any(|local| exit_facts.is_observable_at(outer_guard.exit, local))
+    {
         return Err(Reject::ScalarShape);
     }
 
@@ -556,13 +554,11 @@ fn match_pointwise_candidate(
         match_pointwise_outer_latch(function, outer_latch, outer_guard.induction)
             .ok_or(Reject::LatchShape)?;
 
-    if locals_read_reachable_outside_blocks(
-        function,
-        cfg,
-        outer_guard.exit,
-        &outer_blocks,
-        &[body.product, body.result, body.address],
-    ) {
+    let exit_facts = LoopExitFacts::new(function, cfg);
+    if [body.product, body.result, body.address]
+        .into_iter()
+        .any(|local| exit_facts.is_observable_at(outer_guard.exit, local))
+    {
         return Err(Reject::ScalarShape);
     }
 

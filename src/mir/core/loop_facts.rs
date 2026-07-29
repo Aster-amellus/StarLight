@@ -6,8 +6,7 @@ use crate::mir::core::cfg::{EdgeRef, terminator_edges};
 use crate::mir::core::expr::{address_taken_locals, operand_const_i32};
 use crate::mir::core::liveness::LocalLiveness;
 use crate::mir::core::visit::{
-    statement_defines_local, statement_reads_local, terminator_reads_local,
-    visit_statement_use_locals, visit_terminator_use_locals,
+    statement_defines_local, visit_statement_use_locals, visit_terminator_use_locals,
 };
 use crate::mir::{
     BasicBlockId, LocalId, MirFunction, Operand, Place, Rvalue, Statement, Terminator,
@@ -517,44 +516,6 @@ pub fn i32_operand_is_loop_invariant(operand: &Operand, assigned: &HashSet<Local
             Operand::Copy(place)
                 if matches!(place.as_ref(), Place::Local(local) if !assigned.contains(local))
         )
-}
-
-/// Conservatively checks whether any selected local is read on a reachable
-/// block outside `region`.
-///
-/// A missing block counts as a read. Re-entered region blocks are traversed but
-/// not inspected, matching the post-loop observability proof used by grouped
-/// loop transforms.
-pub fn locals_read_reachable_outside_blocks(
-    function: &MirFunction,
-    cfg: &Cfg,
-    start: BasicBlockId,
-    region: &HashSet<BasicBlockId>,
-    locals: &[LocalId],
-) -> bool {
-    let mut pending = vec![start];
-    let mut visited = HashSet::new();
-    while let Some(block_id) = pending.pop() {
-        if !visited.insert(block_id) {
-            continue;
-        }
-        if !region.contains(&block_id) {
-            let Some(block) = function.blocks.get(block_id) else {
-                return true;
-            };
-            if locals.iter().any(|local| {
-                block
-                    .statements
-                    .iter()
-                    .any(|statement| statement_reads_local(statement, *local))
-                    || terminator_reads_local(&block.terminator, *local)
-            }) {
-                return true;
-            }
-        }
-        pending.extend(cfg.successors(block_id).iter().copied());
-    }
-    false
 }
 
 pub fn loop_contains_call(function: &MirFunction, loop_blocks: &HashSet<BasicBlockId>) -> bool {

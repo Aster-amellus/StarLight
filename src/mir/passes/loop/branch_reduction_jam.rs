@@ -4,7 +4,7 @@ use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::affine::{AffineExpr, AffineMemoryAccess};
-use crate::mir::analysis::alias::{AliasFacts, explicitly_addressed_locals};
+use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::core::expr::{
     assigned_copy, assigned_i32_add_const as assigned_add_const, assigned_i32_binary, const_i32,
     copied_local, copy_local, local_is_plain_i32, operand_const_i32 as i32_constant,
@@ -12,7 +12,7 @@ use crate::mir::core::expr::{
 };
 use crate::mir::core::liveness::peak_integer_pressure;
 use crate::mir::core::loop_facts::{
-    assigned_locals_in_blocks, i32_operand_is_loop_invariant, locals_read_reachable_outside_blocks,
+    LoopExitFacts, assigned_locals_in_blocks, i32_operand_is_loop_invariant,
 };
 use crate::mir::core::loop_shape::{
     CountedLoop, LoopConditionForm, match_accumulator_output_latch,
@@ -303,23 +303,17 @@ fn match_candidate(
         reduction.accumulate_temp,
         inner_update_temp,
     ]);
-    // Lane one is moved to fresh locals. An address captured before the loop
-    // would still point at lane zero's original local and could observe a
-    // different final value indirectly even when no direct live-out exists.
-    let address_taken = explicitly_addressed_locals(function);
+    let exit_facts = LoopExitFacts::new(function, cfg);
     if lane_private
         .iter()
-        .any(|local| address_taken.contains(local))
+        .any(|local| exit_facts.is_address_taken(*local))
     {
         return Err(Reject::AddressTaken);
     }
-    if locals_read_reachable_outside_blocks(
-        function,
-        cfg,
-        outer_guard.exit,
-        &outer_blocks,
-        &lane_private,
-    ) {
+    if lane_private
+        .iter()
+        .any(|local| exit_facts.is_live_at(outer_guard.exit, *local))
+    {
         return Err(Reject::ScalarShape);
     }
 
