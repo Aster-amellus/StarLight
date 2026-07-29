@@ -832,6 +832,37 @@ Validation:
   `4b2cca5`;
 - production Rust falls from `54032` to `54023` `cloc` code lines.
 
+## 2026-07-30 Generalize Power-Ladder Operand Discovery
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct attribution
+baseline for this stage is `9490592 refactor(mir): share affine unit-offset
+decomposition`.
+
+A fixed-binary ablation first established that the power-ladder transform
+cannot simply be deleted: with the pass absent, `huffman-01/02/03` take
+`13.136/13.155/13.105ms`; the direct `9490592` binary takes
+`3.243/3.222/3.211ms` under one warmup plus 5×3 QEMU SysY timing. The runner
+must receive an explicit `COMPILER_BIN`; otherwise its automatic release build
+invalidates an ablation by rebuilding from the current source tree.
+
+The retained implementation now derives selector/value roles from
+`ScalarBlockTransfer` over an arbitrary parameter list. It preserves unrelated
+parameters and no longer requires exactly two i32 parameters or rejects a
+function merely because its local table contains source/return/object entries.
+The complete consecutive case coverage, all-block accounting, total scalar
+equations, default identity, and exact range guard remain the legality proof.
+
+Validation:
+
+- a focused test reduces a three-parameter ladder whose selected operands are
+  not the first two parameters;
+- all 10 focused tests pass;
+- the complete Rust test suite passes;
+- Docker functional and h_functional suites pass `100/100` and `40/40`;
+- all 60 performance inputs pass MIR/SSA/LIR verification and produce assembly
+  byte-identical to `9490592`;
+- production Rust falls from `54023` to `53973` `cloc` code lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:

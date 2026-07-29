@@ -990,8 +990,9 @@ RISC-V backend: target-specific peephole and ABI lowering
   RV64GC 指令减少 15 条且 RA 仍为零 spill/reload。它不尝试跨 branch join、loop
   backedge 或 memory-dependent call；
 - `BoundedPowerLadderReduction`：在第一次 `InlineSmall` 前识别完整、无副作用的
-  i32 返回梯形。它只接受两个独立标量参数、连续的 `1..=K` case、
-  `K in {4, 8, 16}`、每个 arm 都是同一 `x * 2^n` 或有符号
+  i32 返回梯形。它从任意参数列表中按表达式发现独立的 `x/n`，保留所有未参与
+  公式的参数，不再要求函数只有两个参数或 locals 只含 Param/Temp；随后要求连续的
+  `1..=K` case、power-of-two `K`、每个 arm 都是同一 `x * 2^n` 或有符号
   `x / 2^n`，且 default 原样返回 `x`；完整 CFG 必须恰好由比较块、返回 arm 和
   default 组成。比较及 bool normalization 的结果还必须写入 temp，避免原程序在
   false path 覆盖 `x/n` 后被错误折叠。rewrite 用

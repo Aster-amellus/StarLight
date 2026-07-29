@@ -73,9 +73,11 @@ from semantic IR shapes rather than benchmark identity:
 | Unroll-and-jam | `h-10`, `many_mat` | `many_mat` +105% to +116% | Keep; replace matrix contracts with general nest/dependence facts |
 | Machine loop-cursor elimination | Nine families, 27/60 cases, 72 IVs | `many_mat_cal-2` +95.8%, `many_mat_cal-3` +31.8% | Keep; consolidate its three CFG matchers behind one loop-shape adapter |
 
-The bounded power ladder was also retained: disabling it made the affected
-`huffman` run exceed the bounded experiment time before a full 5×3 sample could
-complete.
+The bounded power ladder is also retained. A fixed-binary 5×3 ablation measures
+about `13.13ms` without it versus `3.22ms` with it on each affected `huffman`
+case. Its matcher no longer requires exactly two i32 parameters or a
+Param/Temp-only local table: operand roles come from scalar value equations and
+unrelated parameters are preserved.
 
 The backend also retains a compact generic global-address anchor transform.
 It groups nearby same-section global references, chooses a common dominator

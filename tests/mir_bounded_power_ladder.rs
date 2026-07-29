@@ -138,10 +138,10 @@ fn scalar_transfer_accepts_copy_depth_and_dead_total_expressions() {
 }
 
 #[test]
-fn reversed_parameter_roles_are_remapped_without_swapping_values() {
+fn selected_parameter_roles_are_remapped_with_unrelated_parameters() {
     let mut program = checked_mir(
         r#"
-        int reversed_roles(int n, int x) {
+        int selected_roles(int unused, int n, int x) {
             if (n == 1) return x * 2;
             if (n == 2) return x * 4;
             if (n == 3) return x * 8;
@@ -150,19 +150,26 @@ fn reversed_parameter_roles_are_remapped_without_swapping_values() {
         }
 
         int main() {
-            return reversed_roles(3, 7);
+            return selected_roles(99, 3, 7);
         }
         "#,
     );
     prepare_to_reduction_entry(&mut program);
 
     let context = run_reduction(&mut program);
-    verify(&program, "reversed parameter-role ladder reduction");
+    verify(&program, "selected parameter-role ladder reduction");
 
-    let function = function_named(&program, "reversed_roles");
+    let function = function_named(&program, "selected_roles");
     let n = local_named(function, "n");
     let x = local_named(function, "x");
-    assert!(n.raw() < x.raw(), "source parameter order must stay n,x");
+    assert_eq!(
+        function
+            .locals
+            .iter()
+            .filter(|(_, decl)| decl.kind == LocalKind::Param)
+            .count(),
+        3
+    );
     assert_rewritten_multiply_roles(function, x, n, 2);
     assert_eq!(context.stats.counter(PASS_NAME, "ladders_reduced"), 1);
 }

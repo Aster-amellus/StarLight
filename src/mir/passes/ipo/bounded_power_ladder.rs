@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::collection::Arena;
 use crate::error::CompileError;
@@ -85,8 +85,6 @@ struct LadderPlan {
     operation: LadderOperation,
     x: LocalId,
     n: LocalId,
-    first_param: LocalId,
-    second_param: LocalId,
     case_count: usize,
 }
 
@@ -139,55 +137,20 @@ impl RejectReason for Reject {
 }
 
 fn has_structural_candidate(function: &MirFunction) -> bool {
-    if function.sig.ret != HirType::I32
-        || function.sig.params.len() != 2
-        || function
-            .sig
-            .params
-            .iter()
-            .any(|param| param.ty != HirType::I32 || param.array.is_some())
-        || function.blocks.len() < MIN_PROFITABLE_CASES * 2 + 1
-    {
+    if function.sig.ret != HirType::I32 || function.blocks.len() < MIN_PROFITABLE_CASES * 2 + 1 {
         return false;
     }
-
-    let mut params = 0usize;
-    for (_, local) in function.locals.iter() {
-        if local.ty != MirType::I32 || local.object.is_some() {
-            return false;
-        }
-        match local.kind {
-            LocalKind::Param => params += 1,
-            LocalKind::Temp => {}
-            LocalKind::Source | LocalKind::ReturnSlot => return false,
-        }
-    }
-    if params != 2 {
-        return false;
-    }
-
-    let parameters = function
-        .locals
-        .iter()
-        .filter_map(|(local, decl)| (decl.kind == LocalKind::Param).then_some(local))
-        .collect::<Vec<_>>();
-    let [first, second] = parameters.as_slice() else {
-        return false;
-    };
-    function.blocks.get(function.entry).is_some_and(|block| {
-        parse_test_block(function, block, [*first, *second])
-            .is_some_and(|test| test.case_value == 1)
-    })
+    let parameters = parameter_locals(function);
+    function
+        .blocks
+        .get(function.entry)
+        .and_then(|block| parse_test_block(function, block, &parameters))
+        .is_some_and(|test| test.case_value == 1)
 }
 
 fn discover_ladder(function: &MirFunction) -> Result<LadderPlan, Reject> {
-    let mut params = function
-        .locals
-        .iter()
-        .filter_map(|(id, local)| (local.kind == LocalKind::Param).then_some(id));
-    let first_param = params.next().ok_or(Reject::ControlShape)?;
-    let second_param = params.next().ok_or(Reject::ControlShape)?;
-    if params.next().is_some() {
+    let parameters = parameter_locals(function);
+    if parameters.is_empty() {
         return Err(Reject::ControlShape);
     }
 
@@ -203,8 +166,7 @@ fn discover_ladder(function: &MirFunction) -> Result<LadderPlan, Reject> {
             return Err(Reject::IncompleteCfg);
         }
         let block = function.blocks.get(current).ok_or(Reject::ControlShape)?;
-        let test = parse_test_block(function, block, [first_param, second_param])
-            .ok_or(Reject::ControlShape)?;
+        let test = parse_test_block(function, block, &parameters).ok_or(Reject::ControlShape)?;
         if test.case_value != expected_case {
             return Err(Reject::CaseSequence);
         }
@@ -266,10 +228,7 @@ fn discover_ladder(function: &MirFunction) -> Result<LadderPlan, Reject> {
 
     let x = x.ok_or(Reject::ReturnArm)?;
     let n = n.ok_or(Reject::CaseSequence)?;
-    if x == n
-        || !matches!(x, id if id == first_param || id == second_param)
-        || !matches!(n, id if id == first_param || id == second_param)
-    {
+    if x == n || !parameters.contains(&x) || !parameters.contains(&n) {
         return Err(Reject::ReturnArm);
     }
 
@@ -277,16 +236,22 @@ fn discover_ladder(function: &MirFunction) -> Result<LadderPlan, Reject> {
         operation: operation.ok_or(Reject::ReturnArm)?,
         x,
         n,
-        first_param,
-        second_param,
         case_count,
     })
+}
+
+fn parameter_locals(function: &MirFunction) -> Vec<LocalId> {
+    function
+        .locals
+        .iter()
+        .filter_map(|(id, local)| (local.kind == LocalKind::Param).then_some(id))
+        .collect()
 }
 
 fn parse_test_block(
     function: &MirFunction,
     block: &BasicBlock,
-    parameters: [LocalId; 2],
+    parameters: &[LocalId],
 ) -> Option<TestBlock> {
     let Terminator::SwitchBool {
         discr,
@@ -298,8 +263,8 @@ fn parse_test_block(
     };
     let transfer = ScalarBlockTransfer::analyze(function, block)?;
     if parameters
-        .into_iter()
-        .any(|parameter| !preserves_input(&transfer, parameter))
+        .iter()
+        .any(|parameter| !preserves_input(&transfer, *parameter))
     {
         return None;
     }
@@ -421,22 +386,21 @@ fn constant(transfer: &ScalarBlockTransfer, value: ScalarValueId) -> Option<i32>
 }
 
 fn rewrite_ladder(function: &mut MirFunction, plan: LadderPlan) -> Result<(), CompileError> {
-    let first_decl = function
-        .locals
-        .get(plan.first_param)
-        .cloned()
-        .ok_or_else(|| CompileError::new("internal error: missing first ladder parameter"))?;
-    let second_decl = function
-        .locals
-        .get(plan.second_param)
-        .cloned()
-        .ok_or_else(|| CompileError::new("internal error: missing second ladder parameter"))?;
-
     let mut locals = Arena::new();
-    let new_first = locals.push(first_decl);
-    let new_second = locals.push(second_decl);
-    let new_x = remap_parameter(plan.x, plan, new_first, new_second)?;
-    let new_n = remap_parameter(plan.n, plan, new_first, new_second)?;
+    let parameter_map = function
+        .locals
+        .iter()
+        .filter(|(_, decl)| decl.kind == LocalKind::Param)
+        .map(|(old, decl)| (old, locals.push(decl.clone())))
+        .collect::<HashMap<_, _>>();
+    let new_x = parameter_map
+        .get(&plan.x)
+        .copied()
+        .ok_or_else(|| CompileError::new("internal error: missing ladder value parameter"))?;
+    let new_n = parameter_map
+        .get(&plan.n)
+        .copied()
+        .ok_or_else(|| CompileError::new("internal error: missing ladder selector parameter"))?;
 
     let offset = push_temp(&mut locals);
     let bucket = push_temp(&mut locals);
@@ -541,23 +505,6 @@ fn rewrite_ladder(function: &mut MirFunction, plan: LadderPlan) -> Result<(), Co
     function.blocks = blocks;
     function.entry = guard;
     Ok(())
-}
-
-fn remap_parameter(
-    original: LocalId,
-    plan: LadderPlan,
-    new_first: LocalId,
-    new_second: LocalId,
-) -> Result<LocalId, CompileError> {
-    if original == plan.first_param {
-        Ok(new_first)
-    } else if original == plan.second_param {
-        Ok(new_second)
-    } else {
-        Err(CompileError::new(
-            "internal error: ladder operand is not a parameter",
-        ))
-    }
 }
 
 fn push_temp(locals: &mut Arena<LocalDecl>) -> LocalId {
