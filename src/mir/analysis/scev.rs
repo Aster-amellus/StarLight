@@ -39,7 +39,6 @@ pub struct ScevModRec {
     pub remainder: LocalId,
     pub increment: i32,
     pub modulus: i32,
-    pub update_statements: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,7 +162,6 @@ impl ScevAnalysis {
                         remainder,
                         increment,
                         modulus,
-                        update_statements: vec![add_index, remainder_index, state_index],
                     })
             })
             .collect()

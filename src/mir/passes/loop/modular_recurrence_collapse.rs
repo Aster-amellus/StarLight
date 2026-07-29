@@ -6,12 +6,12 @@ use crate::mir::analysis::range::IntRangeFact;
 use crate::mir::analysis::scev::{ScevModRec, ScevValue};
 use crate::mir::core::cfg::terminator_edges;
 use crate::mir::core::expr::{
-    assign_copy, assign_i32_binary, assign_i32_const, assigned_copy, const_i32,
-    copied_local as operand_local, copy_local,
+    assign_copy, assign_i32_binary, assign_i32_const, const_i32, copied_local as operand_local,
+    copy_local,
 };
 use crate::mir::core::loop_facts::{LoopExitFacts, LoopRegion};
 use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm};
-use crate::mir::core::visit::LocalAccessCounts;
+use crate::mir::core::scalar_transfer::ScalarBlockTransfer;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
@@ -62,7 +62,6 @@ fn optimize_function(
     counters: &mut PassCounters,
 ) -> Result<ChangeSet, CompileError> {
     let mut exit_facts = None;
-    let local_counts = LocalAccessCounts::analyze(function);
     for natural_loop in &analyses.loops().loops {
         counters.inc("loops_seen");
 
@@ -77,7 +76,7 @@ fn optimize_function(
             .scev()
             .loop_modular_recs(function, latch)
             .into_iter()
-            .find_map(|recurrence| discover_shape(function, &control, &recurrence, &local_counts))
+            .find_map(|recurrence| discover_shape(function, &control, &recurrence))
         else {
             continue;
         };
@@ -123,7 +122,6 @@ fn discover_shape(
     function: &MirFunction,
     control: &CountedLoop,
     recurrence: &ScevModRec,
-    local_counts: &LocalAccessCounts,
 ) -> Option<RecurrenceShape> {
     if control.header != control.latch
         || control.body != control.header
@@ -143,6 +141,7 @@ fn discover_shape(
     }
 
     let block = function.blocks.get(control.header)?;
+    ScalarBlockTransfer::analyze(function, block)?;
     let next_induction = control
         .induction_update_statements
         .first()
@@ -157,28 +156,6 @@ fn discover_shape(
             };
             Some(*local)
         })?;
-    let covered = recurrence
-        .update_statements
-        .iter()
-        .chain(&control.induction_update_statements)
-        .copied()
-        .chain(std::iter::once(control.comparison_statement))
-        .collect::<HashSet<_>>();
-    if covered.iter().any(|index| *index >= block.statements.len()) {
-        return None;
-    }
-    if !block
-        .statements
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| !covered.contains(index))
-        .all(|(_, statement)| {
-            assigned_copy(statement)
-                .is_some_and(|(destination, _)| local_counts.is_single_def_unused(destination))
-        })
-    {
-        return None;
-    }
     let limit = operand_local(&control.bound)?;
 
     Some(RecurrenceShape {
@@ -245,10 +222,7 @@ fn prove_rewrite(
     let contract = exit_facts
         .contract(function, &region, shape.header)
         .map_err(|_| CollapseReject::UnsupportedLocals)?;
-    if locals
-        .iter()
-        .any(|local| contract.is_address_exposed(*local))
-    {
+    if contract.has_address_exposed_defs() {
         return Err(CollapseReject::AddressTaken);
     }
 
@@ -328,6 +302,22 @@ fn prove_rewrite(
     // exact closed form and are repaired only when the exit actually reads them.
     if contract.is_observable_at(shape.add_temp, shape.exit) {
         return Err(CollapseReject::LiveAddTemp);
+    }
+    let summarized = [
+        shape.add_temp,
+        shape.remainder_temp,
+        shape.recurrence,
+        shape.next_induction,
+        shape.induction,
+        shape.condition,
+    ];
+    if contract
+        .defined()
+        .iter()
+        .copied()
+        .any(|local| !summarized.contains(&local) && contract.is_observable_at(local, shape.exit))
+    {
+        return Err(CollapseReject::LiveExtra);
     }
 
     let live_remainder = contract.is_output_at(shape.remainder_temp, shape.exit);
@@ -494,6 +484,7 @@ enum CollapseReject {
     InsufficientTrips,
     OverflowRisk,
     LiveAddTemp,
+    LiveExtra,
 }
 
 impl RejectReason for CollapseReject {
@@ -509,7 +500,8 @@ impl RejectReason for CollapseReject {
             | Self::UnknownBound
             | Self::AddressTaken
             | Self::OverflowRisk
-            | Self::LiveAddTemp => RejectClass::Capability,
+            | Self::LiveAddTemp
+            | Self::LiveExtra => RejectClass::Capability,
         }
     }
 
@@ -526,6 +518,7 @@ impl RejectReason for CollapseReject {
             Self::InsufficientTrips => "rejected_insufficient_trips",
             Self::OverflowRisk => "rejected_overflow",
             Self::LiveAddTemp => "rejected_live_add_temp",
+            Self::LiveExtra => "rejected_live_extra",
         }
     }
 }

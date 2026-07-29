@@ -458,6 +458,43 @@ Admission and validation:
 - production Rust falls from `59902` to `59853` lines. The pass itself falls
   from `735` to `544` lines while the reusable transfer adds `140` lines.
 
+## 2026-07-29 Modular Recurrence Transfer Validation
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct attribution
+baseline for this stage is `fc0c8a0 refactor(mir): summarize scalar loop
+transfers`.
+
+The modular-recurrence pass still had a private statement-index coverage set
+and accepted unrelated statements only when `LocalAccessCounts` classified
+them as dead copies. That policy tied legality to one syntactic spelling and
+duplicated work already represented by `ScalarBlockTransfer` and
+`LoopValueContract`.
+
+The accepted change validates the entire single-block loop as a total scalar
+transfer, then uses the loop-closed contract to reject every address-exposed
+definition and every observable value outside the closed-form summary. This
+admits dead total scalar expressions without admitting memory effects,
+potentially trapping division/remainder, or silently dropping an extra
+live-out. The obsolete modular-recurrence statement-index vector and private
+dead-copy whitelist are removed.
+
+Admission and validation:
+
+- target metric: remove syntax-specific legality code without losing the three
+  admitted `conv2d-*` recurrence collapses;
+- cost model: one linear scalar-transfer walk replaces a function-wide local
+  access count plus per-candidate statement-set construction;
+- abort condition: a changed performance assembly, a changed admitted-hit set,
+  or more than 5% pass-local compile-time regression;
+- all 60 performance inputs pass MIR/SSA/LIR verification, retain exactly one
+  collapsed loop in each of `conv2d-1/2/3`, and emit assembly byte-identical to
+  `fc0c8a0`;
+- three 60-case pass-stat runs total `8728/8904/8746 us` (median `8746 us`)
+  versus `9147/9186/9089 us` (median `9147 us`), a `4.4%` reduction;
+- production Rust falls from `59853` to `59844` lines. Targeted tests cover a
+  dead total expression, a dead divide-by-zero expression, and an unmodeled
+  live-out.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:

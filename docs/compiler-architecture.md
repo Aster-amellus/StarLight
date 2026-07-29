@@ -1104,8 +1104,11 @@ RISC-V backend: target-specific peephole and ABI lowering
   wrapping add/remainder，再把有界的剩余迭代汇总为 `remaining*C`、一次 add 和
   一次 remainder，从 CFG 中删除热 backedge。合法性要求正数 `0 < C < D`、支配
   且重入必经的 induction 初始化、`RangeFacts` 可证明的 trip 上界、所有汇总
-  中间值均可表示为 i32、无 address-taken/内存/call/额外 statement，
-  并对 exit live-out 做精确修复；最后一次 pre-remainder add 若 live-out 则拒绝。
+  中间值均可表示为 i32，且共享 `ScalarBlockTransfer` 能把整个 block 证明为无
+  内存/call/trap 的 total scalar transfer；因此无关的死标量计算不再破坏识别。
+  `LoopValueContract` 对全部 loop-defined local 拒绝 address exposure 和未建模
+  live-out，并对已建模的 exit live-out 做精确修复；最后一次 pre-remainder add
+  若 live-out 则拒绝。
   pass 不新增 local，每函数改写一次后停止使用旧 CFG/LoopInfo，且可用
   `STARLIGHT_DISABLE_LOOP_MODULAR_RECURRENCE_COLLAPSE` 做 on/off 二分；
 - `LoopSimplify`：消费 `LoopInfo` 已按 header 合并的完整循环区域，并形成唯一 goto

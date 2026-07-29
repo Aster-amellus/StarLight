@@ -299,16 +299,20 @@ fn modular_recurrence_collapse_accepts_independent_update_reordering() {
 }
 
 #[test]
-fn modular_recurrence_collapse_ignores_dead_local_copy() {
+fn modular_recurrence_collapse_ignores_dead_total_scalar_expression() {
     let (mut program, locals) =
         modular_recurrence_program(2047, 128, 65535, ModularRecurrenceExit::Recurrence);
     let function = &mut program.functions[0];
-    let dead_copy = push_temp_i32_local(&mut function.locals, "dead_copy");
+    let dead_value = push_temp_i32_local(&mut function.locals, "dead_value");
     test_block_mut(function, 1).statements.insert(
         2,
         Statement::Assign {
-            place: Place::Local(dead_copy),
-            rvalue: Rvalue::Use(copy_local(locals.recurrence)),
+            place: Place::Local(dead_value),
+            rvalue: binary_i32(
+                MirBinaryOp::Add,
+                copy_local(locals.recurrence),
+                const_i32(17),
+            ),
         },
     );
 
@@ -323,6 +327,71 @@ fn modular_recurrence_collapse_ignores_dead_local_copy() {
         1
     );
     assert_eq!(program.functions[0].blocks.len(), 4);
+}
+
+#[test]
+fn modular_recurrence_collapse_rejects_dead_potentially_trapping_expression() {
+    let (mut program, locals) =
+        modular_recurrence_program(2047, 128, 65535, ModularRecurrenceExit::Recurrence);
+    let function = &mut program.functions[0];
+    let dead_value = push_temp_i32_local(&mut function.locals, "dead_value");
+    test_block_mut(function, 1).statements.insert(
+        2,
+        Statement::Assign {
+            place: Place::Local(dead_value),
+            rvalue: binary_i32(
+                MirBinaryOp::Div,
+                copy_local(locals.recurrence),
+                const_i32(0),
+            ),
+        },
+    );
+
+    let ctx = run_named_o1_pass(&mut program, "loop-modular-recurrence-collapse");
+
+    assert_eq!(
+        ctx.stats
+            .counter("loop-modular-recurrence-collapse", "collapsed_loops"),
+        0
+    );
+    assert_eq!(program.functions[0].blocks.len(), 3);
+}
+
+#[test]
+fn modular_recurrence_collapse_rejects_unmodeled_live_out() {
+    let (mut program, locals) =
+        modular_recurrence_program(2047, 128, 65535, ModularRecurrenceExit::Recurrence);
+    let function = &mut program.functions[0];
+    let extra = push_temp_i32_local(&mut function.locals, "extra");
+    test_block_mut(function, 1).statements.insert(
+        2,
+        Statement::Assign {
+            place: Place::Local(extra),
+            rvalue: binary_i32(
+                MirBinaryOp::Add,
+                copy_local(locals.recurrence),
+                const_i32(17),
+            ),
+        },
+    );
+    test_block_mut(function, 2).terminator = Terminator::Return(Some(copy_local(extra)));
+
+    let ctx = run_named_o1_pass(&mut program, "loop-modular-recurrence-collapse");
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        ctx.stats
+            .counter("loop-modular-recurrence-collapse", "collapsed_loops"),
+        0
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-modular-recurrence-collapse", "rejected_live_extra"),
+        1
+    );
+    assert_eq!(program.functions[0].blocks.len(), 3);
 }
 
 #[test]
