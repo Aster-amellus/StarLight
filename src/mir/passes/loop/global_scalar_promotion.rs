@@ -13,6 +13,7 @@ use crate::mir::core::cfg::{EdgeRef, replace_edge_slot, rewrite_targets, termina
 use crate::mir::core::expr::copy_local;
 use crate::mir::core::loop_facts::LoopRegion;
 use crate::mir::core::loop_shape::LoopSimplifyForm;
+use crate::mir::core::scalar_transfer::ScalarReplayPolicy;
 use crate::mir::core::visit::{
     count_direct_global_reads_in_statement, rewrite_direct_global_operand_reads_in_statement,
     rewrite_direct_global_operand_reads_in_terminator, visit_statement_use_locals,
@@ -25,8 +26,8 @@ use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, MirGlobal, MirProgram,
-    MirType, Operand, Place, Rvalue, Statement, Terminator,
+    BasicBlock, BasicBlockId, LocalId, LocalKind, MirFunction, MirGlobal, MirProgram, MirType,
+    Operand, Place, Rvalue, Statement, Terminator,
 };
 
 const MAX_PEELED_GUARD_BLOCKS: usize = 6;
@@ -928,30 +929,10 @@ fn statement_is_cloneable_guard(function: &MirFunction, statement: &Statement) -
         return false;
     };
     function.locals.get(*local).is_some_and(|decl| {
-        decl.kind == LocalKind::Temp && decl.object.is_none() && rvalue_is_cloneable_guard(rvalue)
+        decl.kind == LocalKind::Temp
+            && decl.object.is_none()
+            && ScalarReplayPolicy::DirectValue.accepts_rvalue(rvalue)
     })
-}
-
-fn rvalue_is_cloneable_guard(rvalue: &Rvalue) -> bool {
-    match rvalue {
-        Rvalue::Use(operand) => operand_is_cloneable_guard(operand),
-        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => operand_is_cloneable_guard(arg),
-        Rvalue::Binary { op, lhs, rhs, .. } => {
-            !matches!(op, MirBinaryOp::Div | MirBinaryOp::Rem)
-                && operand_is_cloneable_guard(lhs)
-                && operand_is_cloneable_guard(rhs)
-        }
-        Rvalue::AddressOf(_) | Rvalue::Load(_) => false,
-    }
-}
-
-fn operand_is_cloneable_guard(operand: &Operand) -> bool {
-    match operand {
-        Operand::Const(_) => true,
-        Operand::Copy(place) | Operand::Move(place) => {
-            matches!(place.as_ref(), Place::Local(_) | Place::Global(_))
-        }
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

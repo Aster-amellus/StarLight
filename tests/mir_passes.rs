@@ -10052,6 +10052,64 @@ fn loop_pure_call_cse_rejects_indexed_entry_discriminator_growth() {
 }
 
 #[test]
+fn loop_pure_call_cse_does_not_speculate_potentially_trapping_header_math() {
+    let mut program = pure_call_loop_program();
+    let mut loop_simplify = LoopSimplify;
+    if let Err(err) = loop_simplify.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let helper = symbol_named(&program, "helper");
+    let main_symbol = symbol_named(&program, "main");
+    let header = {
+        let function = function_named(&program, "main");
+        let (call_block, _) = helper_call_site(function, helper);
+        let cfg = Cfg::new(function);
+        assert_eq!(cfg.predecessors(call_block).len(), 1);
+        cfg.predecessors(call_block)[0]
+    };
+    let function = program
+        .functions
+        .iter_mut()
+        .find(|function| function.symbol == main_symbol)
+        .unwrap_or_else(|| panic!("missing main"));
+    let divisor = function
+        .locals
+        .iter()
+        .find_map(|(local, decl)| (decl.name.as_deref() == Some("n")).then_some(local))
+        .unwrap_or_else(|| panic!("missing loop bound"));
+    let quotient = push_temp_i32_local(&mut function.locals, "guard_quotient");
+    function
+        .blocks
+        .get_mut(header)
+        .unwrap_or_else(|| panic!("missing loop header"))
+        .statements
+        .insert(
+            0,
+            Statement::Assign {
+                place: Place::Local(quotient),
+                rvalue: binary_i32(MirBinaryOp::Div, const_i32(1), copy_local(divisor)),
+            },
+        );
+
+    let mut pass = LoopPureCallCse;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    let function = function_named(&program, "main");
+    let (call_block, _) = helper_call_site(function, helper);
+    assert!(block_is_in_natural_loop(function, call_block));
+    assert_eq!(ctx.stats.counter("loop-pure-call-cse", "calls_reused"), 0);
+    assert_eq!(
+        ctx.stats
+            .counter("loop-pure-call-cse", "rejected_header_growth"),
+        1
+    );
+}
+
+#[test]
 fn pure_call_cse_reuses_stable_memory_value_argument() {
     let mut program = match build_mir(
         r#"

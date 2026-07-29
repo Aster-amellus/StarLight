@@ -8,6 +8,7 @@ use crate::mir::analysis::{Cfg, NaturalLoop};
 use crate::mir::core::expr::copied_local as operand_local;
 use crate::mir::core::loop_facts::LoopExitFacts;
 use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm, analyze_counted_loop};
+use crate::mir::core::scalar_transfer::ScalarReplayPolicy;
 use crate::mir::core::visit::{LocalAccessCounts, reaching_local_rvalue};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -354,33 +355,7 @@ fn pure_local_assignment(statement: &Statement) -> Option<(LocalId, &Rvalue)> {
 }
 
 fn rvalue_is_skip_pure(rvalue: &Rvalue) -> bool {
-    match rvalue {
-        Rvalue::Use(operand) => operand_is_scalar_pure(operand),
-        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => operand_is_scalar_pure(arg),
-        // Removing the tail must not remove a possible runtime trap. The
-        // current MIR has no non-zero/range proof attached to Div or Rem, so
-        // keep those paths intact even when their operands are scalar.
-        Rvalue::Binary {
-            op: MirBinaryOp::Div | MirBinaryOp::Rem,
-            ..
-        } => false,
-        Rvalue::Binary { lhs, rhs, .. } => {
-            operand_is_scalar_pure(lhs) && operand_is_scalar_pure(rhs)
-        }
-        // Address calculations are pure even when the resulting pointer would
-        // refer to memory; loads and stores remain rejected by the surrounding
-        // statement/rvalue checks.
-        Rvalue::AddressOf(_) => true,
-        Rvalue::Load(_) => false,
-    }
-}
-
-fn operand_is_scalar_pure(operand: &Operand) -> bool {
-    match operand {
-        Operand::Const(_) => true,
-        Operand::Copy(place) => matches!(place.as_ref(), Place::Local(_)),
-        Operand::Move(_) => false,
-    }
+    ScalarReplayPolicy::LocalOrAddress.accepts_rvalue(rvalue)
 }
 
 fn local_comparison_for_discriminant(

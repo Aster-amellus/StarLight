@@ -391,3 +391,16 @@ cases by 0.057% to 6.189%, with a 1.571% geometric-mean speedup. This removes
 14 production lines overall; aggregate analysis builds fall from 3,870 to
 3,855. Production remains 59,898 physical Rust lines under
 `src/`, 30,528 below `regional/main` and 19,898 above the 40,000-line target.
+
+The scalar-replay tranche replaced four private definitions of cloneable
+scalar work with one explicit policy in the scalar-transfer infrastructure.
+Tail deletion, cloned loop-entry guards, stencil fast paths, and scalar-global
+promotion retain distinct rules for local addresses, direct globals, and
+consuming moves, but now share the requirement that an integer operation be
+total before it can be deleted or executed on an additional path. In
+particular, dynamic or zero divisors, `-1` divisors with a possible
+`INT_MIN` dividend, and unproved shift amounts are no longer speculated.
+A loop pure-call regression covers the zero-trip division case. All 60
+performance assemblies match `9b72fba`; only the rejection classification for
+two `h-9` candidates changed, with no rewrite-count change. Production Rust is
+53,293 code lines by `cloc`, 18 below the direct baseline.

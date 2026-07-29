@@ -25,6 +25,63 @@ pub(crate) enum ScalarValue {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScalarReplayPolicy {
+    /// Copy local values or form addresses, but never consume a moved value.
+    LocalOrAddress,
+    /// Copy direct local/global scalar values.
+    DirectCopy,
+    /// Copy or move direct local/global scalar values.
+    DirectValue,
+}
+
+impl ScalarReplayPolicy {
+    pub(crate) fn accepts_rvalue(self, rvalue: &Rvalue) -> bool {
+        match rvalue {
+            Rvalue::Use(operand)
+            | Rvalue::Unary { arg: operand, .. }
+            | Rvalue::Cast { arg: operand, .. } => self.accepts_operand(operand),
+            Rvalue::Binary {
+                op, lhs, rhs, ty, ..
+            } => {
+                binary_is_total(*op, *ty, rhs)
+                    && self.accepts_operand(lhs)
+                    && self.accepts_operand(rhs)
+            }
+            Rvalue::AddressOf(_) => self == Self::LocalOrAddress,
+            Rvalue::Load(_) => false,
+        }
+    }
+
+    pub(crate) fn accepts_operand(self, operand: &Operand) -> bool {
+        match operand {
+            Operand::Const(_) => true,
+            Operand::Copy(place) => match self {
+                Self::LocalOrAddress => matches!(place.as_ref(), Place::Local(_)),
+                Self::DirectCopy | Self::DirectValue => {
+                    matches!(place.as_ref(), Place::Local(_) | Place::Global(_))
+                }
+            },
+            Operand::Move(place) => {
+                self == Self::DirectValue
+                    && matches!(place.as_ref(), Place::Local(_) | Place::Global(_))
+            }
+        }
+    }
+}
+
+fn binary_is_total(op: MirBinaryOp, ty: ScalarType, rhs: &Operand) -> bool {
+    match (op, ty) {
+        (MirBinaryOp::Div | MirBinaryOp::Rem, ScalarType::I32) => {
+            matches!(operand_const_i32(rhs), Some(value) if value != 0 && value != -1)
+        }
+        (MirBinaryOp::Shl | MirBinaryOp::Shr, ScalarType::I32) => {
+            operand_const_i32(rhs).is_some_and(|amount| (0..32).contains(&amount))
+        }
+        _ => true,
+    }
+}
+
 /// Symbolically executes one straight-line block of total i32 assignments.
 ///
 /// Each `Input` is the value on block entry; `output(local)` is the value after
@@ -156,16 +213,7 @@ impl ScalarBlockTransfer {
                 rhs,
                 ty: ScalarType::I32,
             } => {
-                let is_total = match op {
-                    MirBinaryOp::Div | MirBinaryOp::Rem => {
-                        matches!(operand_const_i32(rhs), Some(value) if value != 0 && value != -1)
-                    }
-                    MirBinaryOp::Shl | MirBinaryOp::Shr => {
-                        operand_const_i32(rhs).is_some_and(|amount| (0..32).contains(&amount))
-                    }
-                    _ => true,
-                };
-                if !is_total {
+                if !binary_is_total(*op, ScalarType::I32, rhs) {
                     return None;
                 }
                 let lhs = self.lower_operand(function, lhs)?;

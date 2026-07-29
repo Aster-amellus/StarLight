@@ -6,6 +6,7 @@ use crate::mir::analysis::{DominatorTree, FunctionEffectAnalysis, NaturalLoop};
 use crate::mir::core::cfg::{EdgeSlot, replace_edge_slot};
 use crate::mir::core::loop_facts::{is_innermost_loop, loop_local_def_counts};
 use crate::mir::core::loop_shape::unique_goto_preheader;
+use crate::mir::core::scalar_transfer::ScalarReplayPolicy;
 use crate::mir::core::visit::{statement_reads_local, terminator_reads_local};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -277,15 +278,7 @@ fn cloned_header_rvalue_is_bounded(rvalue: &Rvalue) -> bool {
     // The cloned entry guard is a static code-size trade. Restrict it to the
     // canonical scalar expressions produced for loop comparisons instead of
     // letting one syntactically small statement hide a deep address tree.
-    match rvalue {
-        Rvalue::Use(operand)
-        | Rvalue::Unary { arg: operand, .. }
-        | Rvalue::Cast { arg: operand, .. } => cloned_header_operand_is_scalar(operand),
-        Rvalue::Binary { lhs, rhs, .. } => {
-            cloned_header_operand_is_scalar(lhs) && cloned_header_operand_is_scalar(rhs)
-        }
-        Rvalue::AddressOf(_) | Rvalue::Load(_) => false,
-    }
+    ScalarReplayPolicy::DirectCopy.accepts_rvalue(rvalue)
 }
 
 fn cloned_header_terminator_is_bounded(terminator: &Terminator) -> bool {
@@ -294,16 +287,9 @@ fn cloned_header_terminator_is_bounded(terminator: &Terminator) -> bool {
     // cloned entry guard so the four-statement growth budget remains honest.
     matches!(
         terminator,
-        Terminator::SwitchBool { discr, .. } if cloned_header_operand_is_scalar(discr)
+        Terminator::SwitchBool { discr, .. }
+            if ScalarReplayPolicy::DirectCopy.accepts_operand(discr)
     )
-}
-
-fn cloned_header_operand_is_scalar(operand: &Operand) -> bool {
-    match operand {
-        Operand::Const(_) => true,
-        Operand::Copy(place) => matches!(place.as_ref(), Place::Local(_) | Place::Global(_)),
-        Operand::Move(_) => false,
-    }
 }
 
 fn loop_calls_are_pure_scalar(

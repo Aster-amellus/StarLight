@@ -14,6 +14,7 @@ use crate::mir::core::loop_facts::local_defined_in_blocks;
 use crate::mir::core::loop_shape::{
     analyze_square_counted_loop_nest, loop_block_set, unique_goto_preheader,
 };
+use crate::mir::core::scalar_transfer::ScalarReplayPolicy;
 use crate::mir::core::visit::LocalAccessCounts;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -695,20 +696,7 @@ fn statement_is_scalar_calculation(statement: &Statement) -> bool {
     else {
         return false;
     };
-    match rvalue {
-        Rvalue::Use(operand) => operand_is_scalar(operand),
-        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => operand_is_scalar(arg),
-        Rvalue::Binary { lhs, rhs, .. } => operand_is_scalar(lhs) && operand_is_scalar(rhs),
-        Rvalue::AddressOf(_) | Rvalue::Load(_) => false,
-    }
-}
-
-fn operand_is_scalar(operand: &Operand) -> bool {
-    match operand {
-        Operand::Const(_) => true,
-        Operand::Copy(place) => !matches!(place.as_ref(), Place::Deref(_) | Place::Index { .. }),
-        Operand::Move(_) => false,
-    }
+    ScalarReplayPolicy::DirectCopy.accepts_rvalue(rvalue)
 }
 
 fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(), CompileError> {
