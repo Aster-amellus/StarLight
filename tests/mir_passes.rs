@@ -11848,6 +11848,155 @@ fn load_store_forward_uses_new_version_after_global_write() {
 }
 
 #[test]
+fn load_store_forward_removes_exact_loaded_value_store_back() {
+    let mut locals = Arena::new();
+    let index = push_i32_local(&mut locals, "index");
+    let loaded = push_temp_i32_local(&mut locals, "loaded");
+    let indexed = indexed_global_place(index);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(loaded),
+                rvalue: Rvalue::Use(Operand::Copy(Box::new(indexed.clone()))),
+            },
+            Statement::Assign {
+                place: indexed,
+                rvalue: Rvalue::Use(copy_local(loaded)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(loaded))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = LoadStoreForward;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(test_block(&program.functions[0], 0).statements.len(), 1);
+    assert_eq!(
+        ctx.stats.counter("load-store-forwarding", "stores_removed"),
+        1
+    );
+}
+
+#[test]
+fn load_store_forward_keeps_loaded_value_store_to_different_index() {
+    let mut locals = Arena::new();
+    let source_index = push_i32_local(&mut locals, "source_index");
+    let target_index = push_i32_local(&mut locals, "target_index");
+    let loaded = push_temp_i32_local(&mut locals, "loaded");
+    let source = indexed_global_place(source_index);
+    let target = indexed_global_place(target_index);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(loaded),
+                rvalue: Rvalue::Use(Operand::Copy(Box::new(source))),
+            },
+            Statement::Assign {
+                place: target.clone(),
+                rvalue: Rvalue::Use(copy_local(loaded)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(loaded))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = LoadStoreForward;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        test_block(&program.functions[0], 0).statements[1],
+        Statement::Assign {
+            place: target,
+            rvalue: Rvalue::Use(copy_local(loaded)),
+        }
+    );
+}
+
+#[test]
+fn load_store_forward_keeps_value_live_through_same_value_alias_store() {
+    let mut locals = Arena::new();
+    let source_index = push_i32_local(&mut locals, "source_index");
+    let target_index = push_i32_local(&mut locals, "target_index");
+    let loaded = push_temp_i32_local(&mut locals, "loaded");
+    let source = indexed_global_place(source_index);
+    let target = indexed_global_place(target_index);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(loaded),
+                rvalue: Rvalue::Use(Operand::Copy(Box::new(source.clone()))),
+            },
+            Statement::Assign {
+                place: target,
+                rvalue: Rvalue::Use(copy_local(loaded)),
+            },
+            Statement::Assign {
+                place: source,
+                rvalue: Rvalue::Use(copy_local(loaded)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(loaded))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = LoadStoreForward;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(test_block(&program.functions[0], 0).statements.len(), 2);
+}
+
+#[test]
+fn load_store_forward_kills_value_on_different_may_alias_store() {
+    let mut locals = Arena::new();
+    let source_index = push_i32_local(&mut locals, "source_index");
+    let target_index = push_i32_local(&mut locals, "target_index");
+    let loaded = push_temp_i32_local(&mut locals, "loaded");
+    let source = indexed_global_place(source_index);
+    let target = indexed_global_place(target_index);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(loaded),
+                rvalue: Rvalue::Use(Operand::Copy(Box::new(source.clone()))),
+            },
+            Statement::Assign {
+                place: target,
+                rvalue: Rvalue::Use(const_i32(7)),
+            },
+            Statement::Assign {
+                place: source,
+                rvalue: Rvalue::Use(copy_local(loaded)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(loaded))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = LoadStoreForward;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(test_block(&program.functions[0], 0).statements.len(), 3);
+}
+
+#[test]
 fn load_store_forward_preserves_analyses_when_no_rewrite_happens() {
     let mut locals = Arena::new();
     let value = push_temp_i32_local(&mut locals, "value");

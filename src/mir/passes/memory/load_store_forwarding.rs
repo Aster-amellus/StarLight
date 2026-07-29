@@ -31,6 +31,7 @@ struct LoadVersionKey {
 struct CachedValue {
     value: Operand,
     uses: Vec<LocalId>,
+    loaded_from: Option<Place>,
 }
 
 impl MirPass for LoadStoreForward {
@@ -57,7 +58,7 @@ impl MirPass for LoadStoreForward {
 fn forward_function(
     function: &mut MirFunction,
     analyses: &AnalysisSnapshot,
-    _counters: &mut PassCounters,
+    counters: &mut PassCounters,
 ) -> Result<ChangeSet, CompileError> {
     let alias = analyses.alias();
     let memory = analyses.memory();
@@ -65,6 +66,7 @@ fn forward_function(
     let mut incoming = vec![None; function.blocks.len()];
     let block_ids = function.blocks.ids().collect::<Vec<_>>();
     let mut changed = false;
+    let mut stores_removed = 0;
     for block_id in block_ids {
         let index = block_index(function, block_id)?;
         let mut cache = incoming[index].take().unwrap_or_default();
@@ -72,7 +74,10 @@ fn forward_function(
             let Some(block) = function.blocks.get_mut(block_id) else {
                 return Err(CompileError::new("internal error: missing MIR block"));
             };
-            changed |= forward_block(block_id, block, &mut cache, alias, memory);
+            let (block_changed, block_stores_removed) =
+                forward_block(block_id, block, &mut cache, alias, memory);
+            changed |= block_changed;
+            stores_removed += block_stores_removed;
             forward_successors(block)
         };
         for target in targets {
@@ -82,6 +87,7 @@ fn forward_function(
             }
         }
     }
+    counters.add("stores_removed", stores_removed);
     Ok(if changed {
         ChangeSet::memory()
     } else {
@@ -95,8 +101,10 @@ fn forward_block(
     cache: &mut BTreeMap<LoadVersionKey, CachedValue>,
     alias: &AliasFacts,
     memory: &MemorySsaLite,
-) -> bool {
+) -> (bool, usize) {
     let mut changed = false;
+    let mut stores_removed = 0;
+    let mut remove = vec![false; block.statements.len()];
     for (index, statement) in block.statements.iter_mut().enumerate() {
         let before = statement.clone();
         let location = MemoryLocation::Statement {
@@ -105,15 +113,25 @@ fn forward_block(
         };
         match statement {
             Statement::Assign { place, rvalue } => {
-                rewrite_place_operands(place, location, cache, alias, memory);
                 rewrite_rvalue_operands(rvalue, location, cache, alias, memory);
+                // PERF: In the 60-case suite, exact load/store-back pairs cost
+                // an address chain and store in every affected loop iteration.
+                // The live MemorySSA-keyed cache entry and unchanged Place
+                // prove the write restores the value already at that address.
+                if !matches!(place, Place::Local(_)) && redundant_store_back(place, rvalue, cache) {
+                    remove[index] = true;
+                    stores_removed += 1;
+                    changed = true;
+                    continue;
+                }
+                rewrite_place_operands(place, location, cache, alias, memory);
                 match place {
                     Place::Local(local) => {
                         kill_local(*local, cache);
                         record_local_load(*local, rvalue, location, cache, alias, memory);
                     }
                     Place::Global(_) | Place::Deref(_) | Place::Index { .. } => {
-                        kill_may_alias_place(place, cache, alias);
+                        kill_may_alias_place(place, stored_value(rvalue), cache, alias);
                         record_memory_write(place, rvalue, location, cache, alias, memory);
                     }
                 }
@@ -121,11 +139,11 @@ fn forward_block(
             Statement::Store { address, value, .. } => {
                 rewrite_operand(address, location, cache, alias, memory);
                 rewrite_operand(value, location, cache, alias, memory);
-                kill_may_alias_address(address, cache, alias);
+                kill_may_alias_address(address, Some(value), cache, alias);
             }
             Statement::ZeroInit { place, .. } => {
                 rewrite_place_operands(place, location, cache, alias, memory);
-                kill_may_alias_place(place, cache, alias);
+                kill_may_alias_place(place, None, cache, alias);
             }
         }
         changed |= *statement != before;
@@ -140,7 +158,14 @@ fn forward_block(
         alias,
         memory,
     );
-    changed || block.terminator != before
+    changed |= block.terminator != before;
+    let mut index = 0;
+    block.statements.retain(|_| {
+        let keep = !remove[index];
+        index += 1;
+        keep
+    });
+    (changed, stores_removed)
 }
 
 fn record_local_load(
@@ -190,6 +215,7 @@ fn record_memory_write(
                     .into_iter()
                     .chain(local_uses_in_operand(value))
                     .collect(),
+                loaded_from: None,
             },
         );
     }
@@ -302,7 +328,28 @@ fn cached_copy_local_load(local: LocalId, loaded_place: &Place) -> CachedValue {
         // current values of its local address operands. Invalidating on those
         // local definitions prevents reusing `a[i]` after `i` changes.
         uses,
+        loaded_from: Some(loaded_place.clone()),
     }
+}
+
+fn redundant_store_back(
+    place: &Place,
+    rvalue: &Rvalue,
+    cache: &BTreeMap<LoadVersionKey, CachedValue>,
+) -> bool {
+    let Rvalue::Use(value) = rvalue else {
+        return false;
+    };
+    cache
+        .values()
+        .any(|cached| cached.loaded_from.as_ref() == Some(place) && cached.value == *value)
+}
+
+fn stored_value(rvalue: &Rvalue) -> Option<&Operand> {
+    let Rvalue::Use(value) = rvalue else {
+        return None;
+    };
+    Some(value)
 }
 
 fn load_cache_key(place: &Place, alias: &AliasFacts) -> Option<MemoryKey> {
@@ -335,18 +382,26 @@ fn store_version_key(
 
 fn kill_may_alias_place(
     place: &Place,
+    stored_value: Option<&Operand>,
     cache: &mut BTreeMap<LoadVersionKey, CachedValue>,
     alias: &AliasFacts,
 ) {
-    cache.retain(|version, _| !alias.key_may_alias_place(&version.key, place));
+    cache.retain(|version, cached| {
+        !alias.key_may_alias_place(&version.key, place)
+            || stored_value.is_some_and(|value| value == &cached.value)
+    });
 }
 
 fn kill_may_alias_address(
     address: &Operand,
+    stored_value: Option<&Operand>,
     cache: &mut BTreeMap<LoadVersionKey, CachedValue>,
     alias: &AliasFacts,
 ) {
-    cache.retain(|version, _| !alias.key_may_alias_address(&version.key, address));
+    cache.retain(|version, cached| {
+        !alias.key_may_alias_address(&version.key, address)
+            || stored_value.is_some_and(|value| value == &cached.value)
+    });
 }
 
 fn is_cacheable_value(value: &Operand) -> bool {

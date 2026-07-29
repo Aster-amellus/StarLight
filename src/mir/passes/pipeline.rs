@@ -112,6 +112,10 @@ fn late_cleanup() -> Vec<Box<dyn MirPass>> {
         Box::new(bool_branch::BoolBranchSimplify),
         Box::new(if_to_switch::IfToSwitch),
         Box::new(loop_group::ScalarCleanupPipeline),
+        // PERF: Loop lowering and scalar cleanup make equivalent dynamic
+        // addresses syntactically identical. Revisit load/store forwarding
+        // here to remove exact store-backs before final memory CSE.
+        Box::new(load_store::LoadStoreForward),
         // PERF: Boolean/CFG cleanup establishes the final dominance relation.
         // Build MemorySSA once here instead of paying for an earlier occurrence
         // that changed none of the 60 measured performance cases.

@@ -528,6 +528,26 @@ fn o1_pipeline_keeps_loop_optimizer_between_memory_and_late_cleanup() {
 }
 
 #[test]
+fn o1_pipeline_revisits_load_store_after_late_scalar_cleanup() {
+    let stable = pass_names(o1_pipeline());
+    let late_load_store = stable
+        .iter()
+        .rposition(|name| *name == "load-store-forwarding")
+        .expect("missing late load/store forwarding");
+    let preceding_scalar_cleanup = stable[..late_load_store]
+        .iter()
+        .rposition(|name| *name == "scalar-cleanup")
+        .expect("missing scalar cleanup before late load/store forwarding");
+    let dominated_load_cse = stable
+        .iter()
+        .position(|name| *name == "dominated-load-cse")
+        .expect("missing dominated load CSE");
+
+    assert!(preceding_scalar_cleanup < late_load_store);
+    assert!(late_load_store < dominated_load_cse);
+}
+
+#[test]
 fn loop_group_records_phase_and_child_stats() {
     let mut program = checked_mir(
         r#"
