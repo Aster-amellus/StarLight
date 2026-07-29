@@ -668,6 +668,65 @@ fn branch_jam_accepts_pure_comparison_predicate_template() {
 }
 
 #[test]
+fn branch_jam_matches_predicate_output_by_dataflow() {
+    let source = constant_bound_source(COMPARISON_BRANCH_REDUCTION, 32);
+    let mut program = prepare_program(&source);
+    let predicate_block = function_named(&program, "kernel")
+        .blocks
+        .iter()
+        .find_map(|(block_id, block)| {
+            block
+                .statements
+                .iter()
+                .any(|statement| {
+                    matches!(
+                        statement,
+                        Statement::Assign {
+                            rvalue: Rvalue::Binary {
+                                op: MirBinaryOp::Lt,
+                                lhs: Operand::Copy(lhs),
+                                rhs: Operand::Copy(rhs),
+                                ..
+                            },
+                            ..
+                        } if matches!(lhs.as_ref(), Place::Index { .. })
+                            && matches!(rhs.as_ref(), Place::Index { .. })
+                    )
+                })
+                .then_some(block_id)
+        })
+        .unwrap_or_else(|| panic!("missing comparison predicate block"));
+    let function = function_named_mut(&mut program, "kernel");
+    let dead = push_temp_i32(function, "dead_predicate_suffix");
+    let block = function
+        .blocks
+        .get_mut(predicate_block)
+        .unwrap_or_else(|| panic!("missing predicate block"));
+    block.statements.push(Statement::Assign {
+        place: Place::Local(dead),
+        rvalue: Rvalue::Binary {
+            op: MirBinaryOp::Add,
+            lhs: Operand::Const(ConstValue::I32(1)),
+            rhs: Operand::Const(ConstValue::I32(2)),
+            ty: ScalarType::I32,
+        },
+    });
+
+    let ctx = run_branch_jam(&mut program);
+
+    assert_eq!(
+        ctx.stats
+            .counter("loop-branch-reduction-jam", "factor_four_rewrites"),
+        1,
+        "{:#?}",
+        ctx.stats
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("dataflow predicate MIR failed verification: {err}");
+    }
+}
+
+#[test]
 fn branch_jam_resolves_reduction_and_deep_update_copies_by_dataflow() {
     let source = constant_bound_branch_reduction(32);
     let mut program = prepare_program(&source);

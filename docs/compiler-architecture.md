@@ -1243,9 +1243,11 @@ RISC-V backend: target-specific peephole and ABI lowering
   完整静态对象 shape 时成立：前者是原循环每次迭代的必经访问，因此这些条件也
   证明后者在同一点地址有效。无法取得对象 shape 或 shape 不等时保守拒绝。
   legality 还要求两个循环均从 0 开始、步长 1；predicate 是最多四条语句的纯
-  i32 expression DAG，恰有两个 affine indexed input，以 comparison（可带一条
-  bool copy）结束，且中间值只能引用 DAG 内先前定义。`div/rem` 仅接受不会除零或
-  触发 `INT_MIN / -1` 的常量除数。true edge 精确为一个 crossed matrix MAC，
+  i32 expression DAG，恰有两个 affine indexed input，branch condition 的
+  block-exit value 必须是 comparison。该判断消费共享 `ScalarBlockTransfer`
+  的值方程，不依赖 comparison 的 statement index、copy 深度或后续无关 total
+  scalar 语句。`div/rem` 仅接受不会除零或触发 `INT_MIN / -1` 的常量除数，
+  shift 仅接受 0..31 的常量位数。true edge 精确为一个 crossed matrix MAC，
   三个访问对象有 AliasFacts 可证明的互异 base，且没有 call、store、额外控制流
   或 lane-private live-out。rewrite 直接实例化已验证的 predicate 模板，不再
   重建某个固定算术 idiom。quad guard 证明 `j < bound - 3` 后才构造 `j+1..j+3`；
@@ -1291,7 +1293,10 @@ RISC-V backend: target-specific peephole and ABI lowering
   block 符号执行为“block-entry local → block-exit value”的纯 i32 expression DAG；
   copy chain 直接合并为同一 value，因而 matcher 消费 recurrence 方程而不是语句
   数量、临时变量名或固定 statement index。该 transfer 拒绝 load/store、Move、
-  cast 和可能 trap 的 div/rem，但允许不影响方程的 dead total scalar expression。
+  cast、可能 trap 的 div/rem 与动态/越界 shift，但允许不影响方程的 dead total
+  scalar expression。只做表达式识别的 consumer 可显式把精确 memory operand
+  建模为符号 input；该模式本身不提供移动或复制内存读取的许可，alias、dominance
+  和 speculation legality 仍由 consumer 单独证明。
   原循环必须从 `counter=N>0`、`result=0`、`power=1` 开始，并满足
   `x' = x / 2`、`power' = power << 1` 与
   `result' = result + (power & -combine(x % 2 == 1, y % 2 == 1))`；

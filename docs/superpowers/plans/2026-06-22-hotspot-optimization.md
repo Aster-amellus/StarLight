@@ -776,6 +776,38 @@ Optimization admission and validation:
 - production Rust falls by 168 physical lines and 144 `cloc` code lines, from
   `54213` to `54069` code lines.
 
+## 2026-07-30 Dataflow Predicate Recognition
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct attribution
+baseline for this stage is `5056521 refactor(mir): reuse scalar jam remainder`.
+
+Branch-reduction jam had a private statement walker for its predicate. It
+required each operation to be a binary assignment, tracked temporary
+availability itself, and required the comparison to be the final expression
+apart from one optional copy. Those constraints described one frontend spelling
+rather than the value computed at the branch.
+
+`ScalarBlockTransfer` now has an explicit analysis-only mode that represents
+exact memory operands as symbolic inputs. This mode carries no memory-motion
+permission: branch-jam still separately proves affine roles, equal object
+shape, exact alias separation, dominance, and safe speculation before replaying
+the predicate. The branch condition is matched as a comparison at block exit,
+so copy depth and dead total scalar suffixes no longer matter. The shared total
+operation contract now also rejects dynamic or out-of-range shifts in addition
+to unsafe division/remainder.
+
+Validation:
+
+- a new adversarial predicate test places a dead total expression after the
+  comparison and still obtains one legal factor-four rewrite;
+- all 21 branch-jam, 10 bitwise-digit, and 10 bounded-power focused tests pass;
+- the complete Rust test suite passes;
+- Docker functional and h_functional suites pass `100/100` and `40/40`;
+- all 60 performance inputs pass MIR/SSA/LIR verification;
+- pass statistics and every generated assembly are byte-identical to
+  `5056521`;
+- production Rust falls from `54069` to `54032` `cloc` code lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:

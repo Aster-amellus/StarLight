@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use crate::error::CompileError;
-use crate::hir::{ConstValue, ScalarType};
+use crate::hir::ScalarType;
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::affine::{AffineMemoryAccess, row_lane_access_pattern};
 use crate::mir::analysis::alias::{AliasFacts, StaticObjectFacts};
@@ -16,6 +16,7 @@ use crate::mir::core::loop_shape::{
     clone_zero_initializers, find_multiply_add_reduction, match_accumulator_output_latch,
 };
 use crate::mir::core::remap::{LocalMap, remap_operand, remap_statement};
+use crate::mir::core::scalar_transfer::{ScalarBlockTransfer, ScalarValue};
 use crate::mir::core::visit::{
     LocalAccessCounts, statement_def_place, visit_statement_operands_mut,
 };
@@ -437,123 +438,36 @@ fn match_predicate(
         return Err(Reject::PredicateShape);
     }
 
-    let (core, condition) = match block.statements.split_last() {
-        Some((tail, prefix))
-            if assigned_copy(tail)
-                .is_some_and(|(destination, _)| destination == terminator_condition) =>
-        {
-            (prefix, terminator_condition)
-        }
-        Some(_) => (block.statements.as_slice(), terminator_condition),
-        None => return Err(Reject::PredicateShape),
-    };
-    let Some(comparison_statement) = core.last() else {
-        return Err(Reject::PredicateShape);
-    };
-    let Statement::Assign {
-        place: Place::Local(comparison),
-        rvalue: Rvalue::Binary { op, .. },
-    } = comparison_statement
-    else {
-        return Err(Reject::PredicateShape);
-    };
-    let condition_matches_comparison = if condition == *comparison {
-        terminator_condition == *comparison
-    } else {
-        block
-            .statements
-            .last()
-            .is_some_and(|last| assigned_copy(last) == Some((terminator_condition, *comparison)))
-    };
-    if !is_comparison(*op) || !condition_matches_comparison {
+    let transfer = ScalarBlockTransfer::analyze_with_memory_inputs(function, block)
+        .ok_or(Reject::PredicateShape)?;
+    let condition = transfer
+        .output(terminator_condition)
+        .ok_or(Reject::PredicateShape)?;
+    if !matches!(
+        transfer.value(condition),
+        ScalarValue::Binary { op, .. } if is_comparison(op)
+    ) || transfer.input_locals().next().is_some()
+    {
         return Err(Reject::PredicateShape);
     }
-
-    let mut locals = Vec::with_capacity(block.statements.len());
-    let mut defined = HashSet::new();
-    let mut inputs = Vec::new();
-    for statement in core {
-        let Statement::Assign {
-            place: Place::Local(destination),
-            rvalue: Rvalue::Binary { op, lhs, rhs, ty },
-        } = statement
-        else {
-            return Err(Reject::PredicateShape);
-        };
-        if *ty != ScalarType::I32
-            || !predicate_binary_is_safe(*op, rhs)
-            || defined.contains(destination)
-            || !local_is_plain_i32(function, *destination)
-            || !predicate_operand_is_available(lhs, &defined, &mut inputs)
-            || !predicate_operand_is_available(rhs, &defined, &mut inputs)
-        {
-            return Err(Reject::PredicateShape);
-        }
-        defined.insert(*destination);
-        locals.push(*destination);
-    }
-    if condition != *comparison {
-        if !defined.insert(condition) || !local_is_plain_i32(function, condition) {
-            return Err(Reject::PredicateShape);
-        }
-        locals.push(condition);
-    }
+    let inputs = transfer.memory_inputs().cloned().collect::<Vec<_>>();
     let [first, second] = inputs.as_slice() else {
         return Err(Reject::PredicateShape);
     };
+    if !matches!(first, Operand::Copy(place) if matches!(place.as_ref(), Place::Index { .. }))
+        || !matches!(second, Operand::Copy(place) if matches!(place.as_ref(), Place::Index { .. }))
+    {
+        return Err(Reject::PredicateShape);
+    }
+    let mut locals = transfer.defined_locals().collect::<Vec<_>>();
+    locals.sort_by_key(|local| local.raw());
 
     Ok(Predicate {
         statements: block.statements.clone(),
         locals,
         inputs: (first.clone(), second.clone()),
-        condition,
+        condition: terminator_condition,
     })
-}
-
-fn predicate_binary_is_safe(op: MirBinaryOp, rhs: &Operand) -> bool {
-    match op {
-        MirBinaryOp::Div | MirBinaryOp::Rem => {
-            i32_constant(rhs).is_some_and(|divisor| divisor != 0 && divisor != -1)
-        }
-        MirBinaryOp::Shl | MirBinaryOp::Shr => {
-            i32_constant(rhs).is_some_and(|amount| (0..32).contains(&amount))
-        }
-        MirBinaryOp::And
-        | MirBinaryOp::Or
-        | MirBinaryOp::Eq
-        | MirBinaryOp::Ne
-        | MirBinaryOp::Lt
-        | MirBinaryOp::Le
-        | MirBinaryOp::Gt
-        | MirBinaryOp::Ge
-        | MirBinaryOp::Add
-        | MirBinaryOp::Sub
-        | MirBinaryOp::Mul
-        | MirBinaryOp::BitAnd
-        | MirBinaryOp::BitOr
-        | MirBinaryOp::BitXor => true,
-    }
-}
-
-fn predicate_operand_is_available(
-    operand: &Operand,
-    defined: &HashSet<LocalId>,
-    inputs: &mut Vec<Operand>,
-) -> bool {
-    match operand {
-        Operand::Const(ConstValue::I32(_)) => true,
-        Operand::Copy(place) => match place.as_ref() {
-            Place::Local(local) => defined.contains(local),
-            Place::Index { .. } => {
-                if !inputs.contains(operand) {
-                    inputs.push(operand.clone());
-                }
-                inputs.len() <= 2
-            }
-            Place::Global(_) | Place::Deref(_) => false,
-        },
-        Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => false,
-    }
 }
 
 const fn is_comparison(op: MirBinaryOp) -> bool {

@@ -12,6 +12,7 @@ pub(crate) struct ScalarValueId(usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScalarValue {
     Input(LocalId),
+    MemoryInput,
     Const(i32),
     Unary {
         op: MirUnaryOp,
@@ -35,15 +36,39 @@ pub(crate) enum ScalarValue {
 pub(crate) struct ScalarBlockTransfer {
     nodes: Vec<ScalarValue>,
     inputs: HashMap<LocalId, ScalarValueId>,
+    memory_inputs: Vec<(Operand, ScalarValueId)>,
     outputs: HashMap<LocalId, ScalarValueId>,
+    allow_memory_inputs: bool,
 }
 
 impl ScalarBlockTransfer {
     pub(crate) fn analyze(function: &MirFunction, block: &BasicBlock) -> Option<Self> {
+        Self::analyze_impl(function, block, false)
+    }
+
+    /// Symbolically analyzes exact memory operands as immutable DAG inputs.
+    ///
+    /// This does not prove that a caller may move or duplicate those reads.
+    /// Consumers must separately establish alias, dominance, and speculation
+    /// legality before replaying the represented expression.
+    pub(crate) fn analyze_with_memory_inputs(
+        function: &MirFunction,
+        block: &BasicBlock,
+    ) -> Option<Self> {
+        Self::analyze_impl(function, block, true)
+    }
+
+    fn analyze_impl(
+        function: &MirFunction,
+        block: &BasicBlock,
+        allow_memory_inputs: bool,
+    ) -> Option<Self> {
         let mut transfer = Self {
             nodes: Vec::new(),
             inputs: HashMap::new(),
+            memory_inputs: Vec::new(),
             outputs: HashMap::new(),
+            allow_memory_inputs,
         };
         for statement in &block.statements {
             let Statement::Assign {
@@ -70,6 +95,18 @@ impl ScalarBlockTransfer {
         self.nodes[id.0]
     }
 
+    pub(crate) fn input_locals(&self) -> impl Iterator<Item = LocalId> + '_ {
+        self.inputs.keys().copied()
+    }
+
+    pub(crate) fn memory_inputs(&self) -> impl Iterator<Item = &Operand> {
+        self.memory_inputs.iter().map(|(operand, _)| operand)
+    }
+
+    pub(crate) fn defined_locals(&self) -> impl Iterator<Item = LocalId> + '_ {
+        self.outputs.keys().copied()
+    }
+
     fn lower_rvalue(&mut self, function: &MirFunction, rvalue: &Rvalue) -> Option<ScalarValueId> {
         match rvalue {
             Rvalue::Use(operand) => self.lower_operand(function, operand),
@@ -87,9 +124,16 @@ impl ScalarBlockTransfer {
                 rhs,
                 ty: ScalarType::I32,
             } => {
-                if matches!(op, MirBinaryOp::Div | MirBinaryOp::Rem)
-                    && !matches!(operand_const_i32(rhs), Some(value) if value != 0 && value != -1)
-                {
+                let is_total = match op {
+                    MirBinaryOp::Div | MirBinaryOp::Rem => {
+                        matches!(operand_const_i32(rhs), Some(value) if value != 0 && value != -1)
+                    }
+                    MirBinaryOp::Shl | MirBinaryOp::Shr => {
+                        operand_const_i32(rhs).is_some_and(|amount| (0..32).contains(&amount))
+                    }
+                    _ => true,
+                };
+                if !is_total {
                     return None;
                 }
                 let lhs = self.lower_operand(function, lhs)?;
@@ -111,23 +155,35 @@ impl ScalarBlockTransfer {
     ) -> Option<ScalarValueId> {
         match operand {
             Operand::Const(ConstValue::I32(value)) => Some(self.push(ScalarValue::Const(*value))),
-            Operand::Copy(place) => {
-                let Place::Local(local) = place.as_ref() else {
-                    return None;
-                };
-                if !local_is_plain_i32(function, *local) {
-                    return None;
+            Operand::Copy(place) => match place.as_ref() {
+                Place::Local(local) => {
+                    if !local_is_plain_i32(function, *local) {
+                        return None;
+                    }
+                    if let Some(value) = self.outputs.get(local).copied() {
+                        return Some(value);
+                    }
+                    if let Some(value) = self.inputs.get(local).copied() {
+                        return Some(value);
+                    }
+                    let value = self.push(ScalarValue::Input(*local));
+                    self.inputs.insert(*local, value);
+                    Some(value)
                 }
-                if let Some(value) = self.outputs.get(local).copied() {
-                    return Some(value);
+                _ if self.allow_memory_inputs => {
+                    if let Some((_, value)) = self
+                        .memory_inputs
+                        .iter()
+                        .find(|(input, _)| input == operand)
+                    {
+                        return Some(*value);
+                    }
+                    let value = self.push(ScalarValue::MemoryInput);
+                    self.memory_inputs.push((operand.clone(), value));
+                    Some(value)
                 }
-                if let Some(value) = self.inputs.get(local).copied() {
-                    return Some(value);
-                }
-                let value = self.push(ScalarValue::Input(*local));
-                self.inputs.insert(*local, value);
-                Some(value)
-            }
+                _ => None,
+            },
             Operand::Const(_) | Operand::Move(_) => None,
         }
     }
