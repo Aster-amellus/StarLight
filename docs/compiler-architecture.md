@@ -1133,9 +1133,12 @@ RISC-V backend: target-specific peephole and ABI lowering
   repeat-overwrite、bitwise reduction 和 modular recurrence 共用这个合同；
   jam/unroll 的 loop re-entry 语义仍由各自的 region proof 处理，不混入普通
   live-out；
-- `LoopValueContract` / `PerfectCountedLoopNest`：前者把 loop-simplify region 的
-  scalar boundary 显式分成 input、carried value 和逐 dedicated-exit output，
-  SSA construction 用同一个闭合边界生成 exit phi；后者组合两层
+- `LoopValueContract` / `PerfectCountedLoopNest`：前者只扫描一次
+  loop-simplify region，把全部 loop-defined scalar 及其 boundary role 显式分成
+  input、carried value 和逐 dedicated-exit output，并记录 address-exposed
+  definition；SSA construction 用同一个闭合边界生成 exit phi，删除或折叠循环的
+  MIR pass 则区分 productive-body liveness 与 exit observability，不能用
+  header-carried 集合近似两者；后者组合两层
   `CountedLoop`、plain latch、唯一 preheader、各自稳定的 affine bound 与内外层
   value contract，square query 再附加相同 bound 与 zero-based unit-step 约束。
   reduction/pointwise unroll-and-jam、branch-reduction-jam 和 stencil versioning

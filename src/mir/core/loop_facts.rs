@@ -50,6 +50,7 @@ pub(crate) struct LoopExitFacts {
 /// SSA construction lowers the outputs to explicit loop-exit phis.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoopValueContract {
+    defined: Vec<LocalId>,
     inputs: Vec<LocalId>,
     carried: Vec<LocalId>,
     outputs: Vec<LoopOutput>,
@@ -73,6 +74,10 @@ impl LoopValueContract {
             address_taken: address_taken_locals(function),
         };
         facts.contract(function, form.region(), form.header())
+    }
+
+    pub fn defined(&self) -> &[LocalId] {
+        &self.defined
     }
 
     pub fn inputs(&self) -> &[LocalId] {
@@ -202,15 +207,19 @@ impl LoopExitFacts {
             })
             .collect::<Vec<_>>();
         let mut address_exposed_defs = defined
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|local| self.is_address_taken(*local))
             .collect::<Vec<_>>();
+        let mut defined = defined.into_iter().collect::<Vec<_>>();
 
+        defined.sort_by_key(|local| local.raw());
         inputs.sort_by_key(|local| local.raw());
         carried.sort_by_key(|local| local.raw());
         outputs.sort_by_key(|output| output.local.raw());
         address_exposed_defs.sort_by_key(|local| local.raw());
         Ok(LoopValueContract {
+            defined,
             inputs,
             carried,
             outputs,
@@ -368,15 +377,6 @@ impl LoopRegion {
                 .iter()
                 .all(|edge| edge.from == header && expected_exit.is_none_or(|exit| edge.to == exit))
     }
-}
-
-pub fn loop_defined_locals(
-    function: &MirFunction,
-    loop_blocks: &HashSet<BasicBlockId>,
-) -> Result<HashSet<LocalId>, CompileError> {
-    Ok(loop_local_def_counts(function, loop_blocks)?
-        .into_keys()
-        .collect())
 }
 
 pub fn loop_local_def_counts(

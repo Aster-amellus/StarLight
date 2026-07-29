@@ -10193,6 +10193,32 @@ fn loop_overwrite_elim_keeps_only_final_readonly_call_iteration() {
         ],
     };
 
+    let mut addressed = program.clone();
+    let answer_pointer =
+        push_temp_pointer_local(&mut addressed.functions[0].locals, "answer.address");
+    test_block_mut(&mut addressed.functions[0], 0)
+        .statements
+        .insert(
+            0,
+            Statement::Assign {
+                place: Place::Local(answer_pointer),
+                rvalue: Rvalue::AddressOf(Place::Local(ans)),
+            },
+        );
+    test_block_mut(&mut addressed.functions[0], 5).terminator =
+        Terminator::Return(Some(copy_place(Place::Deref(answer_pointer))));
+    let mut addressed_context = MirPassContext::default();
+    LoopOverwriteElim
+        .run_with_context(&mut addressed, &mut addressed_context)
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(
+        addressed_context
+            .stats
+            .counter("loop-overwrite-elimination", "loops_rewritten"),
+        0,
+        "address-exposed loop state must remain observable"
+    );
+
     let mut pass = LoopOverwriteElim;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");

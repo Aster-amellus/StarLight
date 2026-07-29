@@ -390,6 +390,38 @@ removal. This tranche does not merge dominated-load CSE with repeated-load
 materialization, does not add classic scalar LCSSA, and does not introduce the
 experimental polyhedral pipeline into the production branch.
 
+## 2026-07-29 Loop-Closed Boundary Consolidation
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct attribution
+baseline for this stage is `6dca5d1 refactor(mir): canonicalize path induction
+updates`.
+
+`loop-overwrite-elimination` and `loop-repeat-overwrite-elimination` rebuilt the
+set of loop-defined locals after `LoopValueContract` had already scanned the
+same simplified region. The former also checked ordinary local liveness without
+rejecting address-exposed loop state. The accepted change retains the complete,
+sorted definition set in the loop-closed contract and makes both consumers
+distinguish productive-body liveness from dedicated-exit observability. A
+regression test exposes an otherwise dead loop output through a pointer and
+requires the overwrite rewrite to reject it.
+
+Admission and validation:
+
+- target metric: remove duplicate loop-boundary scans and close the
+  address-observability hole without losing an admitted perf rewrite;
+- cost model: one contract scan and one function-local `LoopExitFacts` build
+  replace a second definition scan per candidate; no generated-code change is
+  expected for candidates that already satisfy the contract;
+- abort condition: any lost perf rewrite, changed performance assembly without
+  an explained legality improvement, or more than 5% compile-time regression;
+- all 60 performance inputs pass MIR/SSA/LIR verification and produce assembly
+  byte-identical to `6dca5d1`;
+- three complete 60-case pass-stat runs total loop-overwrite at
+  `5680/5605/5585 us` (median `5605 us`) versus `5519 us`, and
+  repeat-overwrite at `7354/7408/7398 us` (median `7398 us`) versus `7280 us`;
+  both deltas are below 2%;
+- targeted LoopValueContract, loop-overwrite, and repeat-overwrite tests pass.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:

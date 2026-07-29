@@ -87,7 +87,7 @@ fn loop_region_exposes_canonical_entry_and_exit_boundary() {
 
 #[test]
 fn loop_value_contract_classifies_inputs_carried_values_and_outputs() {
-    let (function, input, induction, carried, output) = loop_value_contract_function();
+    let (function, input, induction, carried, output, condition) = loop_value_contract_function();
     let cfg = Cfg::new(&function);
     let doms = DominatorTree::new(&function, &cfg);
     let loops = LoopInfo::new(&function, &cfg, &doms);
@@ -101,6 +101,7 @@ fn loop_value_contract_classifies_inputs_carried_values_and_outputs() {
     let contract =
         LoopValueContract::analyze(&function, &cfg, &form).unwrap_or_else(|err| panic!("{err}"));
 
+    assert_eq!(contract.defined(), &[induction, carried, output, condition]);
     assert_eq!(contract.inputs(), &[input]);
     assert_eq!(contract.carried(), &[induction, carried, output]);
     assert_eq!(contract.outputs().len(), 1);
@@ -3249,7 +3250,7 @@ fn loop_function() -> MirFunction {
     }
 }
 
-fn loop_value_contract_function() -> (MirFunction, LocalId, LocalId, LocalId, LocalId) {
+fn loop_value_contract_function() -> (MirFunction, LocalId, LocalId, LocalId, LocalId, LocalId) {
     let mut locals = Arena::new();
     let input = push_local(&mut locals, "input", MirType::I32, None);
     let induction = push_local(&mut locals, "i", MirType::I32, None);
@@ -3334,6 +3335,7 @@ fn loop_value_contract_function() -> (MirFunction, LocalId, LocalId, LocalId, Lo
         induction,
         carried,
         output,
+        condition,
     )
 }
 

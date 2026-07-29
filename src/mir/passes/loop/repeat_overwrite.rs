@@ -10,7 +10,7 @@ use crate::mir::core::expr::{
     assign_copy, assign_i32_binary, assign_i32_const, const_i32, copy_local,
     local_address_is_taken, operand_const_i32,
 };
-use crate::mir::core::loop_facts::{LoopExitFacts, loop_defined_locals};
+use crate::mir::core::loop_facts::LoopExitFacts;
 use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm, LoopSimplifyForm};
 use crate::mir::core::visit::{
     LocalAccessCounts, LocalDefinitionSite, statement_def_place, statement_reads_local,
@@ -268,18 +268,15 @@ fn plan_rewrite(
     let region = find_rect_reset(function, global_objects, analyses, &counted, &domains)
         .ok_or(Reject::Reset)?;
     counters.inc("rect_resets_found");
-    let assigned = loop_defined_locals(function, &counted.blocks).map_err(|_| Reject::Scalar)?;
     let exit_facts = LoopExitFacts::get_or_compute(exit_facts, function, analyses.cfg());
     let values = exit_facts
         .contract(function, form.region(), form.header())
         .map_err(|_| Reject::Scalar)?;
-    if assigned
-        .iter()
-        .any(|local| *local != counted.induction && exit_facts.is_live_at(counted.body, *local))
-        || assigned.iter().any(|local| {
-            *local != counted.induction && values.is_observable_at(*local, counted.exit)
-        })
-    {
+    if values.defined().iter().any(|local| {
+        *local != counted.induction
+            && (exit_facts.is_live_at(counted.body, *local)
+                || values.is_observable_at(*local, counted.exit))
+    }) {
         return Err(Reject::Scalar);
     }
 

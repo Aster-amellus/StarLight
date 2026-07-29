@@ -5,7 +5,7 @@ use crate::hir::ConstValue;
 use crate::hir::symbol::{SymbolId, SymbolTable};
 use crate::mir::analysis::{FunctionEffectAnalysis, NaturalLoop};
 use crate::mir::core::expr::{assign_i32_const, const_i32, operand_const_i32, operand_local};
-use crate::mir::core::loop_facts::{LoopExitFacts, loop_defined_locals};
+use crate::mir::core::loop_facts::LoopExitFacts;
 use crate::mir::core::loop_shape::LoopSimplifyForm;
 use crate::mir::core::visit::{
     LocalAccessCounts, LocalDefinitionSite, visit_statement_operands_mut,
@@ -76,6 +76,7 @@ fn eliminate_function(
     analyses: &AnalysisSnapshot,
 ) -> Result<usize, CompileError> {
     let local_counts = LocalAccessCounts::analyze(function);
+    let mut exit_facts = None;
     let candidates = analyses
         .loops()
         .loops
@@ -88,6 +89,7 @@ fn eliminate_function(
                 analyses,
                 natural_loop,
                 &local_counts,
+                &mut exit_facts,
             )
         })
         .collect::<Vec<_>>();
@@ -104,6 +106,7 @@ fn find_candidate(
     analyses: &AnalysisSnapshot,
     natural_loop: &NaturalLoop,
     local_counts: &LocalAccessCounts,
+    exit_facts: &mut Option<LoopExitFacts>,
 ) -> Option<Candidate> {
     let form = LoopSimplifyForm::analyze(function, analyses.cfg(), natural_loop)?;
     let counted = analyses.counted_loop(function, natural_loop)?;
@@ -168,11 +171,15 @@ fn find_candidate(
     ) {
         return None;
     }
-    let loop_defs = loop_defined_locals(function, form.region().blocks()).ok()?;
-    let exit_facts = LoopExitFacts::new(function, analyses.cfg());
-    if loop_defs
+    let exit_facts = LoopExitFacts::get_or_compute(exit_facts, function, analyses.cfg());
+    let values = exit_facts
+        .contract(function, form.region(), form.header())
+        .ok()?;
+    if values
+        .defined()
         .iter()
         .any(|local| *local != counted.induction && exit_facts.is_live_at(counted.body, *local))
+        || values.has_address_exposed_defs()
     {
         return None;
     }
