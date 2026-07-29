@@ -96,6 +96,32 @@ int main() {
 }
 "#;
 
+const RANK_INDEPENDENT_POINTWISE_NEST: &str = r#"
+float A[1][8][16];
+float B[1][8][8];
+
+int kernel(int n) {
+    int i = 0;
+    while (i < n) {
+        int j = i + 1;
+        while (j < n) {
+            int k = 0;
+            while (k < n) {
+                B[0][j][k] = B[0][j][k] - A[0][j][i] * B[0][i][k];
+                k = k + 1;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+int main() {
+    return kernel(7);
+}
+"#;
+
 #[derive(Debug, PartialEq)]
 struct ProgramShape {
     blocks: Vec<Vec<BasicBlock>>,
@@ -1291,6 +1317,23 @@ fn unroll_and_jam_groups_triangular_pointwise_rows_with_one_shared_load() {
         4,
         "each destination stream needs a lane-private address local so loop-reduce can form four unit-stride cursors"
     );
+}
+
+#[test]
+fn unroll_and_jam_uses_flattened_affine_pointwise_accesses() {
+    let mut program = prepare_update_store_program(RANK_INDEPENDENT_POINTWISE_NEST);
+    let ctx = run_unroll_and_jam(&mut program);
+
+    assert_eq!(ctx.stats.counter("loop-unroll-and-jam", "rewrites"), 1);
+    assert_eq!(
+        ctx.stats
+            .counter("loop-unroll-and-jam", "pointwise_rewrites"),
+        1,
+        "a constant rank prefix and a distinct factor-row stride are affine layout details, not a different dependence pattern"
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("rank-independent pointwise MIR failed verification: {err}");
+    }
 }
 
 #[test]

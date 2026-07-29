@@ -9,8 +9,8 @@ use crate::mir::analysis::affine::{
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::core::expr::{
     assigned_copy, assigned_i32_add_const as assigned_add_const, assigned_i32_const, const_i32,
-    copied_local, copy_local, is_simple_i32_operand as simple_i32_index, local_is_plain_i32,
-    operand_const_i32 as i32_constant, operands_are_copied_locals as operands_are_locals,
+    copied_local, copy_local, local_is_plain_i32, operand_const_i32 as i32_constant,
+    operands_are_copied_locals as operands_are_locals,
 };
 use crate::mir::core::liveness::peak_integer_pressure;
 use crate::mir::core::loop_facts::{
@@ -21,7 +21,9 @@ use crate::mir::core::loop_shape::{
     unique_goto_preheader,
 };
 use crate::mir::core::remap::{LocalMap, remap_operand, remap_statement};
-use crate::mir::core::visit::{visit_statement_use_locals, visit_terminator_use_locals};
+use crate::mir::core::visit::{
+    visit_place_operands_mut, visit_statement_use_locals, visit_terminator_use_locals,
+};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
@@ -942,14 +944,6 @@ fn match_inner_body(
 }
 
 #[derive(Clone)]
-struct F32MatrixAccess {
-    root: Place,
-    row: Operand,
-    column: Operand,
-    row_stride: usize,
-}
-
-#[derive(Clone)]
 struct MatrixPattern {
     common: Operand,
     lane: Operand,
@@ -981,44 +975,56 @@ fn match_pointwise_matrix_pattern(
     else {
         return Err(Reject::BodyShape);
     };
-    let output = f32_matrix_access_from_place(output).ok_or(Reject::BodyShape)?;
-    let lhs = f32_matrix_access_from_operand(product_lhs).ok_or(Reject::BodyShape)?;
-    let rhs = f32_matrix_access_from_operand(product_rhs).ok_or(Reject::BodyShape)?;
+    let output_access = AffineMemoryAccess::from_place(output).ok_or(Reject::BodyShape)?;
+    let lhs_access = AffineMemoryAccess::from_operand(product_lhs).ok_or(Reject::BodyShape)?;
+    let rhs_access = AffineMemoryAccess::from_operand(product_rhs).ok_or(Reject::BodyShape)?;
 
     let (common, lane, common_is_lhs) = if pointwise_roles_match(
-        &output,
-        &lhs,
-        &rhs,
+        &output_access,
+        &lhs_access,
+        &rhs_access,
         source_row,
         outer_induction,
         inner_induction,
     ) {
-        (lhs, rhs, true)
+        (&lhs_access, &rhs_access, true)
     } else if pointwise_roles_match(
-        &output,
-        &rhs,
-        &lhs,
+        &output_access,
+        &rhs_access,
+        &lhs_access,
         source_row,
         outer_induction,
         inner_induction,
     ) {
-        (rhs, lhs, false)
+        (&rhs_access, &lhs_access, false)
     } else {
         return Err(Reject::Dependence);
     };
 
-    let output_base = alias.place_base(&output.root);
-    let common_base = alias.place_base(&common.root);
-    let lane_base = alias.place_base(&lane.root);
+    let output_base = alias.place_base(output_access.root());
+    let common_base = alias.place_base(common.root());
+    let lane_base = alias.place_base(lane.root());
     if !output_base.is_precise()
         || !common_base.is_precise()
         || !lane_base.is_precise()
         || output_base != common_base
-        || output.root != common.root
+        || output_access.root() != common.root()
         || lane_base == output_base
     {
         return Err(Reject::Dependence);
     }
+    let common_operand = if common_is_lhs {
+        product_lhs
+    } else {
+        product_rhs
+    };
+    let Operand::Copy(common_place) = common_operand else {
+        return Err(Reject::BodyShape);
+    };
+    let common_seed =
+        address_seed_without_induction(common_place, inner_induction).ok_or(Reject::BodyShape)?;
+    let output_seed =
+        address_seed_without_induction(output, inner_induction).ok_or(Reject::BodyShape)?;
 
     // `j` enters at exactly `i + 1` and advances monotonically, so every
     // grouped destination row `j + d` is strictly greater than the shared
@@ -1027,28 +1033,8 @@ fn match_pointwise_matrix_pattern(
     // interleaving changes only read/read order and operations on disjoint
     // elements. Unknown provenance or a same-object factor fails closed.
     Ok(PointwisePattern {
-        common_seed: Place::Index {
-            base: Box::new(Place::Index {
-                base: Box::new(common.root),
-                index: common.row,
-                stride: common.row_stride,
-                element: ScalarType::F32,
-            }),
-            index: const_i32(0),
-            stride: 1,
-            element: ScalarType::F32,
-        },
-        output_seed: Place::Index {
-            base: Box::new(Place::Index {
-                base: Box::new(output.root),
-                index: output.row,
-                stride: output.row_stride,
-                element: ScalarType::F32,
-            }),
-            index: const_i32(0),
-            stride: 1,
-            element: ScalarType::F32,
-        },
+        common_seed,
+        output_seed,
         lane: if common_is_lhs {
             product_rhs.clone()
         } else {
@@ -1059,22 +1045,61 @@ fn match_pointwise_matrix_pattern(
 }
 
 fn pointwise_roles_match(
-    output: &F32MatrixAccess,
-    common: &F32MatrixAccess,
-    lane: &F32MatrixAccess,
+    output: &AffineMemoryAccess,
+    common: &AffineMemoryAccess,
+    lane: &AffineMemoryAccess,
     source_row: LocalId,
     outer_induction: LocalId,
     inner_induction: LocalId,
 ) -> bool {
-    output.root == common.root
-        && output.row_stride == common.row_stride
-        && output.row_stride == lane.row_stride
-        && copied_local(&output.row) == Some(outer_induction)
-        && copied_local(&output.column) == Some(inner_induction)
-        && copied_local(&common.row) == Some(source_row)
-        && copied_local(&common.column) == Some(inner_induction)
-        && copied_local(&lane.row) == Some(outer_induction)
-        && copied_local(&lane.column) == Some(source_row)
+    if output.element() != ScalarType::F32
+        || common.element() != ScalarType::F32
+        || lane.element() != ScalarType::F32
+        || output.root() != common.root()
+    {
+        return false;
+    }
+    let row_stride = output.offset().coeff(outer_induction);
+    let lane_stride = lane.offset().coeff(outer_induction);
+    if row_stride <= 0 || lane_stride <= 0 {
+        return false;
+    }
+    let shared_prefix = output
+        .offset()
+        .clone()
+        .sub(AffineExpr::term(outer_induction, row_stride))
+        .sub(AffineExpr::term(inner_induction, 1));
+    let lane_prefix = lane
+        .offset()
+        .clone()
+        .sub(AffineExpr::term(outer_induction, lane_stride))
+        .sub(AffineExpr::term(source_row, 1));
+    shared_prefix.is_constant()
+        && lane_prefix.is_constant()
+        && common.offset()
+            == &shared_prefix
+                .add(AffineExpr::term(source_row, row_stride))
+                .add(AffineExpr::term(inner_induction, 1))
+        && lane.offset()
+            == &lane_prefix
+                .add(AffineExpr::term(outer_induction, lane_stride))
+                .add(AffineExpr::term(source_row, 1))
+}
+
+fn address_seed_without_induction(place: &Place, induction: LocalId) -> Option<Place> {
+    // The preceding affine-role check proves an induction coefficient of one.
+    // MIR index strides are positive, so the flattened access can contain
+    // exactly one direct unit-stride use of this induction. Replacing that use
+    // with zero preserves every rank prefix while producing the row seed.
+    let mut seed = place.clone();
+    let mut replacements = 0;
+    visit_place_operands_mut(&mut seed, &mut |operand| {
+        if copied_local(operand) == Some(induction) {
+            *operand = const_i32(0);
+            replacements += 1;
+        }
+    });
+    (replacements == 1).then_some(seed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1189,50 +1214,6 @@ fn matrix_roles_match(
         && lane.offset()
             == &AffineExpr::term(inner_induction, lane_stride)
                 .add(AffineExpr::term(outer_induction, 1))
-}
-
-fn f32_matrix_access_from_operand(operand: &Operand) -> Option<F32MatrixAccess> {
-    let Operand::Copy(place) = operand else {
-        return None;
-    };
-    f32_matrix_access_from_place(place)
-}
-
-fn f32_matrix_access_from_place(place: &Place) -> Option<F32MatrixAccess> {
-    let Place::Index {
-        base,
-        index: column,
-        stride: 1,
-        element: ScalarType::F32,
-    } = place
-    else {
-        return None;
-    };
-    let Place::Index {
-        base: root,
-        index: row,
-        stride: row_stride,
-        element: ScalarType::F32,
-    } = base.as_ref()
-    else {
-        return None;
-    };
-    if *row_stride == 0
-        || !matches!(
-            root.as_ref(),
-            Place::Local(_) | Place::Global(_) | Place::Deref(_)
-        )
-        || !simple_i32_index(row)
-        || !simple_i32_index(column)
-    {
-        return None;
-    }
-    Some(F32MatrixAccess {
-        root: root.as_ref().clone(),
-        row: row.clone(),
-        column: column.clone(),
-        row_stride: *row_stride,
-    })
 }
 
 fn local_is_plain_f32(function: &MirFunction, local: LocalId) -> bool {

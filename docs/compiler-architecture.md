@@ -1152,9 +1152,9 @@ RISC-V backend: target-specific peephole and ABI lowering
   进入一次 factor-2 cleanup，最后由原 step-1 loop 处理 0..1 个剩余输出；因为
   factor-2 路径入口已知 `j + 3 >= bound`，它执行一对后不会再进入。
   该 pass 只接受从 0 开始、单位步长、
-  同一 loop-invariant bound、精确二维 base、`C[row][k] * A[k][j] -> A[row][j]`
-  的固定 MIR 形状；call、raw store、额外内存操作、非矩形域、
-  row stride `<= 3`、
+  同一 loop-invariant bound，以及 flattened affine offset 满足
+  `C[row][k] * A[k][j] -> A[row][j]` 依赖关系的访问；它不依赖源码数组 rank。
+  call、raw store、额外内存操作、非矩形域、lane stride `<= 3`、
   可能的跨 lane 冲突和 lane-private scalar live-out 都会拒绝。变换前还会对原
   outer nest 做 MIR integer peak-live 分析：固定 factor-4 改写最多增加 7 个
   活跃整数值（三个邻接 index、三个 accumulator 和一个 shared load），
@@ -1165,7 +1165,9 @@ RISC-V backend: target-specific peephole and ABI lowering
   记录 control/body/latch/scalar/dependence/pressure 拒绝原因。该 pass 还接受严格
   三角域 `j=i+1`、共享 `k` 上界的 pointwise row update：四个相邻 `j` lane 共享
   `B[i][k]` load 和 inner-loop control，各自保留 `A[j][i]` factor、destination
-  cursor 与 store；factor-4 后同样有 factor-2 cleanup 和原 scalar tail。精确
+  cursor 与 store；factor-4 后同样有 factor-2 cleanup 和原 scalar tail。其访问
+  合同同样基于 rank-independent affine element offset，source/destination 与
+  factor 可以有不同的静态 row stride。精确
   AliasFacts 必须证明 factor 对象与 source/destination 对象分离，并证明同一对象的
   source row `i` 与 destination rows `j>i` 不重叠。`h-10-01` 热 body 从 36 条降为
   25 条，load 从 8 次降为 5 次，定向 QEMU 五次样本的中位吞吐提高约 7.97%，但
