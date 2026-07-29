@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use crate::error::CompileError;
 use crate::hir::ScalarType;
 use crate::mir::analysis::NaturalLoop;
-use crate::mir::analysis::alias::AliasFacts;
+use crate::mir::analysis::alias::{AliasFacts, explicitly_addressed_locals};
 use crate::mir::core::expr::{
     assigned_copy, assigned_i32_add_const as assigned_add_const, assigned_i32_binary, const_i32,
     copied_local, copy_local, is_simple_i32_operand as simple_i32_index, local_is_plain_i32,
@@ -322,9 +322,10 @@ fn match_candidate(
     // Lane one is moved to fresh locals. An address captured before the loop
     // would still point at lane zero's original local and could observe a
     // different final value indirectly even when no direct live-out exists.
+    let address_taken = explicitly_addressed_locals(function);
     if lane_private
         .iter()
-        .any(|local| local_address_is_taken(function, *local))
+        .any(|local| address_taken.contains(local))
     {
         return Err(Reject::AddressTaken);
     }
@@ -1445,28 +1446,6 @@ fn require_zero_start_unit_induction(
         return Err(Reject::Induction);
     }
     Ok(())
-}
-
-fn local_address_is_taken(function: &MirFunction, local: LocalId) -> bool {
-    function.blocks.iter().any(|(_, block)| {
-        block.statements.iter().any(|statement| {
-            matches!(
-                statement,
-                Statement::Assign {
-                    rvalue: Rvalue::AddressOf(place),
-                    ..
-                } if addressed_place_roots_at_local(place, local)
-            )
-        })
-    })
-}
-
-fn addressed_place_roots_at_local(place: &Place, local: LocalId) -> bool {
-    match place {
-        Place::Local(root) => *root == local,
-        Place::Index { base, .. } => addressed_place_roots_at_local(base, local),
-        Place::Global(_) | Place::Deref(_) => false,
-    }
 }
 
 fn assigned_destination(statement: &Statement) -> Option<LocalId> {

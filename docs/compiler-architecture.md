@@ -1092,6 +1092,12 @@ RISC-V backend: target-specific peephole and ABI lowering
   拒绝其他 terminator。入口即 header 时新建函数入口；所有重定向都按精确
   terminator edge slot 完成，避免误改共享的 switch target；pass 仅对实际修改的
   function 报告 CFG invalidation；
+- `LoopExitFacts`：在某个 candidate 首次到达 exit-observability proof 时按函数
+  惰性构建一次 local liveness 和 address-exposure 集合，统一回答 use-point
+  live、region live-out、address-taken 与“全部不可观察”。tail-exit、
+  repeat-overwrite、bitwise reduction 和 modular recurrence 共用这个合同；
+  jam/unroll 的 loop re-entry 语义仍由各自的 region proof 处理，不混入普通
+  live-out；
 - `LoopGlobalValueHoist`：在 `loop-simplify` 之后、`licm` 之前运行，把
   natural loop 中反复读取的只读 scalar global 复制到 preheader temp。它只接受
   唯一 goto preheader、loop 内无 call/unknown store、且 `AliasFacts` 证明

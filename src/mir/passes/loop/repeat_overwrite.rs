@@ -8,8 +8,7 @@ use crate::mir::analysis::{LoopId, NaturalLoop};
 use crate::mir::core::expr::{
     binary_i32, const_i32, copy_local, local_address_is_taken, operand_const_i32, operand_local,
 };
-use crate::mir::core::liveness::LocalLiveness;
-use crate::mir::core::loop_facts::LoopRegion;
+use crate::mir::core::loop_facts::{LoopExitFacts, LoopRegion};
 use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm};
 use crate::mir::core::visit::{
     statement_def_place, statement_reads_local, terminator_reads_local, visit_statement_use_locals,
@@ -207,7 +206,7 @@ fn optimize_function(
     analyses: &AnalysisSnapshot,
     counters: &mut PassCounters,
 ) -> Result<ChangeSet, CompileError> {
-    let mut liveness = None;
+    let mut exit_facts = None;
     for (loop_id, natural_loop) in analyses.loops().loops.iter().enumerate() {
         counters.inc("loops_seen");
         let rewrite = match plan_rewrite(
@@ -217,7 +216,7 @@ fn optimize_function(
             counters,
             loop_id,
             natural_loop,
-            &mut liveness,
+            &mut exit_facts,
         ) {
             Ok(rewrite) => rewrite,
             Err(reason) => {
@@ -243,7 +242,7 @@ fn plan_rewrite(
     counters: &mut PassCounters,
     loop_id: LoopId,
     natural_loop: &NaturalLoop,
-    liveness: &mut Option<LocalLiveness>,
+    exit_facts: &mut Option<LoopExitFacts>,
 ) -> Result<Rewrite, Reject> {
     let counted = counted_loop(function, analyses, loop_id, natural_loop).ok_or(Reject::Trip)?;
     let trips = counted.end.checked_sub(counted.start).ok_or(Reject::Trip)?;
@@ -271,8 +270,8 @@ fn plan_rewrite(
     if !iteration_scalars_are_fresh(function, analyses, &counted) {
         return Err(Reject::Scalar);
     }
-    let liveness = liveness.get_or_insert_with(|| LocalLiveness::new(function, analyses.cfg()));
-    if assigned_locals_are_dead_on_exit(function, &counted, &outer_region, liveness).is_none() {
+    let exit_facts = LoopExitFacts::get_or_compute(exit_facts, function, analyses.cfg());
+    if assigned_locals_are_dead_on_exit(function, &counted, &outer_region, exit_facts).is_none() {
         return Err(Reject::Scalar);
     }
 
@@ -1336,7 +1335,7 @@ fn assigned_locals_are_dead_on_exit(
     function: &MirFunction,
     counted: &RepeatLoop,
     region: &LoopRegion,
-    liveness: &LocalLiveness,
+    exit_facts: &LoopExitFacts,
 ) -> Option<()> {
     let mut assigned = BTreeSet::new();
     for block_id in &counted.blocks {
@@ -1349,9 +1348,8 @@ fn assigned_locals_are_dead_on_exit(
             }
         }
     }
-    assigned
-        .iter()
-        .all(|local| !region.is_local_live_out(liveness, *local))
+    exit_facts
+        .all_unobservable_out(region, assigned.iter().copied())
         .then_some(())
 }
 

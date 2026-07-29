@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::{
     LocalId, MirBinaryOp, MirFunction, MirUnaryOp, Operand, Place, Rvalue, Statement,
@@ -63,6 +65,21 @@ pub fn local_address_is_taken(function: &MirFunction, local: LocalId) -> bool {
             )
         })
     })
+}
+
+pub(crate) fn address_taken_locals(function: &MirFunction) -> HashSet<LocalId> {
+    function
+        .blocks
+        .iter()
+        .flat_map(|(_, block)| &block.statements)
+        .filter_map(|statement| match statement {
+            Statement::Assign {
+                rvalue: Rvalue::AddressOf(place),
+                ..
+            } => place_root_local(place),
+            Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => None,
+        })
+        .collect()
 }
 
 pub fn local_is_plain_i32(function: &MirFunction, local: LocalId) -> bool {

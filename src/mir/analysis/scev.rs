@@ -1,11 +1,12 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::affine::AffineExpr;
 use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, NaturalLoop};
+use crate::mir::core::loop_facts::loop_local_def_counts;
 use crate::mir::core::loop_shape::unique_external_predecessor;
 use crate::mir::{
-    BasicBlockId, LocalId, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Statement, Terminator,
+    BasicBlockId, LocalId, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Statement,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -50,8 +51,10 @@ impl ScevAnalysis {
             let Some(latch) = natural_loop.unique_latch() else {
                 continue;
             };
-            let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
-            let def_counts = loop_local_def_counts(function, &loop_blocks);
+            let loop_blocks = natural_loop.blocks.iter().copied().collect();
+            let Ok(def_counts) = loop_local_def_counts(function, &loop_blocks) else {
+                continue;
+            };
             for induction in loop_inductions(function, latch, &def_counts) {
                 let start = loop_initial_value(function, cfg, natural_loop, induction.local)
                     .unwrap_or(ScevValue::Unknown);
@@ -115,41 +118,6 @@ impl ScevAnalysis {
             return Some(AffineExpr::term(*local, 1));
         }
         Some(AffineExpr::term(*local, 1))
-    }
-}
-
-fn loop_local_def_counts(
-    function: &MirFunction,
-    loop_blocks: &HashSet<BasicBlockId>,
-) -> HashMap<LocalId, usize> {
-    let mut counts = HashMap::new();
-    for block_id in loop_blocks {
-        let Some(block) = function.blocks.get(*block_id) else {
-            continue;
-        };
-        for statement in &block.statements {
-            if let Statement::Assign { place, .. } | Statement::ZeroInit { place, .. } = statement {
-                count_place_definition(place, &mut counts);
-            }
-        }
-        if let Terminator::Call {
-            destination: Some(destination),
-            ..
-        } = &block.terminator
-        {
-            count_place_definition(destination, &mut counts);
-        }
-    }
-    counts
-}
-
-fn count_place_definition(place: &Place, counts: &mut HashMap<LocalId, usize>) {
-    match place {
-        Place::Local(local) => {
-            *counts.entry(*local).or_insert(0) += 1;
-        }
-        Place::Index { base, .. } => count_place_definition(base, counts),
-        Place::Global(_) | Place::Deref(_) => {}
     }
 }
 

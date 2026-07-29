@@ -8,8 +8,7 @@ use crate::mir::core::expr::{
     const_i32, copied_local as operand_local, copy_local, local_address_is_taken,
     operand_const_i32 as operand_i32,
 };
-use crate::mir::core::liveness::LocalLiveness;
-use crate::mir::core::loop_facts::local_defined_in_blocks;
+use crate::mir::core::loop_facts::{LoopExitFacts, local_defined_in_blocks};
 use crate::mir::core::visit::statement_defines_local;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -61,7 +60,7 @@ fn optimize_function(
     analyses: &AnalysisSnapshot,
     counters: &mut PassCounters,
 ) -> Result<ChangeSet, CompileError> {
-    let mut liveness = None;
+    let mut exit_facts = None;
     for natural_loop in &analyses.loops().loops {
         counters.inc("loops_seen");
 
@@ -75,7 +74,7 @@ fn optimize_function(
             continue;
         }
 
-        match prove_rewrite(function, analyses, shape, &mut liveness) {
+        match prove_rewrite(function, analyses, shape, &mut exit_facts) {
             Ok(rewrite) => {
                 let repair_count = usize::from(rewrite.live_remainder)
                     + usize::from(rewrite.live_induction)
@@ -267,7 +266,7 @@ fn prove_rewrite(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
     shape: RecurrenceShape,
-    liveness: &mut Option<LocalLiveness>,
+    exit_facts: &mut Option<LoopExitFacts>,
 ) -> Result<CollapseRewrite, CollapseReject> {
     // For a self-edge the executable loop body is exactly the header. Derive
     // its outside predecessor directly instead of relying on the natural-loop
@@ -297,9 +296,10 @@ fn prove_rewrite(
     {
         return Err(CollapseReject::UnsupportedLocals);
     }
+    let exit_facts = LoopExitFacts::get_or_compute(exit_facts, function, analyses.cfg());
     if locals
         .iter()
-        .any(|local| local_address_is_taken(function, *local))
+        .any(|local| exit_facts.is_address_taken(*local))
     {
         return Err(CollapseReject::AddressTaken);
     }
@@ -377,17 +377,16 @@ fn prove_rewrite(
     // The pre-remainder add from the final original iteration is not uniquely
     // recoverable from the final remainder. Other loop-defined values have an
     // exact closed form and are repaired only when the exit actually reads them.
-    let liveness = liveness.get_or_insert_with(|| LocalLiveness::new(function, analyses.cfg()));
-    if liveness.is_live_in(shape.exit, shape.add_temp) {
+    if exit_facts.is_observable_at(shape.exit, shape.add_temp) {
         return Err(CollapseReject::LiveAddTemp);
     }
 
     Ok(CollapseRewrite {
         shape,
-        live_remainder: liveness.is_live_in(shape.exit, shape.remainder_temp),
-        live_induction: liveness.is_live_in(shape.exit, shape.induction),
-        live_next_induction: liveness.is_live_in(shape.exit, shape.next_induction),
-        live_condition: liveness.is_live_in(shape.exit, shape.condition),
+        live_remainder: exit_facts.is_live_at(shape.exit, shape.remainder_temp),
+        live_induction: exit_facts.is_live_at(shape.exit, shape.induction),
+        live_next_induction: exit_facts.is_live_at(shape.exit, shape.next_induction),
+        live_condition: exit_facts.is_live_at(shape.exit, shape.condition),
     })
 }
 

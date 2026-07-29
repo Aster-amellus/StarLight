@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::error::CompileError;
 use crate::mir::analysis::{Cfg, LoopInfo, NaturalLoop};
 use crate::mir::core::cfg::{EdgeRef, terminator_edges};
-use crate::mir::core::expr::operand_const_i32;
+use crate::mir::core::expr::{address_taken_locals, operand_const_i32};
 use crate::mir::core::liveness::LocalLiveness;
 use crate::mir::core::visit::{
     statement_defines_local, statement_reads_local, terminator_reads_local,
@@ -30,6 +30,58 @@ pub struct LoopRegion {
 pub struct LoopExitReentry {
     pub reaches_loop_without_preheader: bool,
     pub reaches_preheader: bool,
+}
+
+/// Lazily computed function facts used to prove loop-exit observability.
+///
+/// The combined fact is built only after a candidate reaches an exit proof;
+/// multiple candidates in one pass invocation then share both the liveness
+/// fixed point and the address-exposure scan.
+pub(crate) struct LoopExitFacts {
+    liveness: LocalLiveness,
+    address_taken: HashSet<LocalId>,
+}
+
+impl LoopExitFacts {
+    pub(crate) fn get_or_compute<'a>(
+        slot: &'a mut Option<Self>,
+        function: &MirFunction,
+        cfg: &Cfg,
+    ) -> &'a Self {
+        slot.get_or_insert_with(|| Self {
+            liveness: LocalLiveness::new(function, cfg),
+            address_taken: address_taken_locals(function),
+        })
+    }
+
+    pub(crate) fn is_live_at(&self, block: BasicBlockId, local: LocalId) -> bool {
+        self.liveness.is_live_in(block, local)
+    }
+
+    pub(crate) fn is_live_out(&self, region: &LoopRegion, local: LocalId) -> bool {
+        region
+            .exit_edges
+            .iter()
+            .any(|edge| self.is_live_at(edge.to, local))
+    }
+
+    pub(crate) fn is_address_taken(&self, local: LocalId) -> bool {
+        self.address_taken.contains(&local)
+    }
+
+    pub(crate) fn is_observable_at(&self, block: BasicBlockId, local: LocalId) -> bool {
+        self.is_address_taken(local) || self.is_live_at(block, local)
+    }
+
+    pub(crate) fn all_unobservable_out(
+        &self,
+        region: &LoopRegion,
+        locals: impl IntoIterator<Item = LocalId>,
+    ) -> bool {
+        locals
+            .into_iter()
+            .all(|local| !self.is_address_taken(local) && !self.is_live_out(region, local))
+    }
 }
 
 impl LoopRegion {
@@ -114,12 +166,6 @@ impl LoopRegion {
                 .iter()
                 .all(|predecessor| self.blocks.contains(predecessor))
         })
-    }
-
-    pub(crate) fn is_local_live_out(&self, liveness: &LocalLiveness, local: LocalId) -> bool {
-        self.exit_edges
-            .iter()
-            .any(|edge| liveness.is_live_in(edge.to, local))
     }
 
     pub fn has_single_external_entry(

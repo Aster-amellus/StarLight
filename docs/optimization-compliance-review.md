@@ -153,6 +153,15 @@ recurrence and bitwise reduction retained three and 21 collapses respectively.
 All 60 final assemblies happened to remain identical in this phase; that is
 validation evidence, not a requirement imposed on later phases.
 
+The exit-observability phase then moved tail-exit, repeat-overwrite, bitwise
+reduction, and modular recurrence to one lazy function-level `LoopExitFacts`.
+It also deleted SCEV's duplicate loop-local definition counter and
+branch-jam's duplicate address-root walker. Production Rust fell from 63,781
+to 63,770 physical lines across this phase. All 60 verified compilations,
+normalized pass counters, and final assemblies matched the preceding phase;
+modular and bitwise collapses remained three and 21, and analysis builds
+remained 2,838.
+
 ## Shared counted-loop migration
 
 The first behavior-preserving loop-infrastructure tranche is complete:

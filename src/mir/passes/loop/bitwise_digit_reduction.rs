@@ -3,10 +3,8 @@ use std::collections::HashSet;
 use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::NaturalLoop;
-use crate::mir::core::expr::{
-    const_i32, copied_local as operand_local, copy_local, local_address_is_taken,
-};
-use crate::mir::core::liveness::LocalLiveness;
+use crate::mir::core::expr::{const_i32, copied_local as operand_local, copy_local};
+use crate::mir::core::loop_facts::LoopExitFacts;
 use crate::mir::core::loop_shape::unique_goto_preheader;
 use crate::mir::core::visit::statement_defines_local;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
@@ -154,7 +152,7 @@ fn optimize_function(
 ) -> Result<ChangeSet, CompileError> {
     let mut occupied_blocks = HashSet::new();
     let mut candidates = Vec::new();
-    let mut liveness = None;
+    let mut exit_facts = None;
 
     for natural_loop in &analyses.loops().loops {
         counters.inc("loops_seen");
@@ -173,7 +171,7 @@ fn optimize_function(
             continue;
         }
 
-        if let Err(reason) = prove_candidate(function, analyses, candidate, &mut liveness) {
+        if let Err(reason) = prove_candidate(function, analyses, candidate, &mut exit_facts) {
             counters.reject(reason);
             continue;
         }
@@ -456,7 +454,7 @@ fn prove_candidate(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
     candidate: Candidate,
-    liveness: &mut Option<LocalLiveness>,
+    exit_facts: &mut Option<LoopExitFacts>,
 ) -> Result<(), Reject> {
     if candidate
         .mutated_blocks()
@@ -482,10 +480,11 @@ fn prove_candidate(
     {
         return Err(Reject::UnsupportedLocals);
     }
+    let exit_facts = LoopExitFacts::get_or_compute(exit_facts, function, analyses.cfg());
     if candidate
         .defined_locals
         .into_iter()
-        .any(|local| local_address_is_taken(function, local))
+        .any(|local| exit_facts.is_address_taken(local))
     {
         return Err(Reject::AddressTaken);
     }
@@ -522,12 +521,11 @@ fn prove_candidate(
     // exposing the entry value or reconstructing only a subset of those
     // states. Liveness propagation stops across a block that redefines it
     // before use.
-    let liveness = liveness.get_or_insert_with(|| LocalLiveness::new(function, analyses.cfg()));
     if candidate
         .defined_locals
         .into_iter()
         .filter(|local| *local != candidate.accumulator)
-        .any(|local| liveness.is_live_in(candidate.exit, local))
+        .any(|local| exit_facts.is_observable_at(candidate.exit, local))
     {
         return Err(Reject::LiveOut);
     }
