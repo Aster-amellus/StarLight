@@ -4,7 +4,7 @@ use crate::error::CompileError;
 use crate::hir::symbol::SymbolId;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::NaturalLoop;
-use crate::mir::analysis::affine::{AffineExpr, AffineMemoryAccess};
+use crate::mir::analysis::affine::{AffineMemoryAccess, row_lane_access_pattern};
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::core::expr::{
     assign_copy, assign_i32_add_const, assign_i32_binary, assign_i32_const, assign_local,
@@ -678,119 +678,91 @@ fn match_crossed_matrix_accesses(
         return Err(Reject::Dependence);
     }
 
-    for (predicate_common, predicate_lane, predicate_common_is_lhs) in [
-        (&predicate_lhs, &predicate_rhs, true),
-        (&predicate_rhs, &predicate_lhs, false),
-    ] {
-        for (reduction_common, reduction_lane, reduction_common_is_lhs) in [
-            (&reduction_lhs, &reduction_rhs, true),
-            (&reduction_rhs, &reduction_lhs, false),
-        ] {
-            let Some(lane_stride) = crossed_roles_match(
-                &output,
-                predicate_common,
-                predicate_lane,
-                reduction_common,
-                reduction_lane,
-                defined,
-                outer_induction,
-                inner_induction,
-            ) else {
-                continue;
-            };
-            let output_base = alias.place_base(output.root());
-            let first_base = alias.place_base(predicate_common.root());
-            let second_base = alias.place_base(predicate_lane.root());
-            let common_dimensions =
-                static_object_dimensions(function, global_dimensions, predicate_common);
-            let reduction_dimensions =
-                static_object_dimensions(function, global_dimensions, reduction_common);
-            if !output_base.is_precise()
-                || !first_base.is_precise()
-                || !second_base.is_precise()
-                || output_base == first_base
-                || output_base == second_base
-                || first_base == second_base
-                || common_dimensions != reduction_dimensions
-            {
-                continue;
-            }
-            return Ok(CrossedAccesses {
-                predicate_common: if predicate_common_is_lhs {
-                    pattern.predicate_operands.0.clone()
-                } else {
-                    pattern.predicate_operands.1.clone()
-                },
-                predicate_lane: if predicate_common_is_lhs {
-                    pattern.predicate_operands.1.clone()
-                } else {
-                    pattern.predicate_operands.0.clone()
-                },
-                reduction_common: if reduction_common_is_lhs {
-                    pattern.reduction_operands.0.clone()
-                } else {
-                    pattern.reduction_operands.1.clone()
-                },
-                reduction_lane: if reduction_common_is_lhs {
-                    pattern.reduction_operands.1.clone()
-                } else {
-                    pattern.reduction_operands.0.clone()
-                },
-                reduction_common_is_lhs,
-                lane_stride,
-            });
-        }
-    }
-    Err(Reject::Dependence)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn crossed_roles_match(
-    output: &AffineMemoryAccess,
-    predicate_common: &AffineMemoryAccess,
-    predicate_lane: &AffineMemoryAccess,
-    reduction_common: &AffineMemoryAccess,
-    reduction_lane: &AffineMemoryAccess,
-    defined: &HashSet<LocalId>,
-    outer_induction: LocalId,
-    inner_induction: LocalId,
-) -> Option<usize> {
     if [
-        output,
-        predicate_common,
-        predicate_lane,
-        reduction_common,
-        reduction_lane,
+        output.element(),
+        predicate_lhs.element(),
+        predicate_rhs.element(),
+        reduction_lhs.element(),
+        reduction_rhs.element(),
     ]
     .into_iter()
-    .any(|access| access.element() != ScalarType::I32)
+    .any(|element| element != ScalarType::I32)
+    {
+        return Err(Reject::Dependence);
+    }
+    let predicate_roles = row_lane_access_pattern(
+        &output,
+        &predicate_lhs,
+        &predicate_rhs,
+        defined,
+        outer_induction,
+        inner_induction,
+    )
+    .ok_or(Reject::Dependence)?;
+    let reduction_roles = row_lane_access_pattern(
+        &output,
+        &reduction_lhs,
+        &reduction_rhs,
+        defined,
+        outer_induction,
+        inner_induction,
+    )
+    .ok_or(Reject::Dependence)?;
+    let (predicate_common, predicate_lane) = if predicate_roles.common_is_lhs() {
+        (&predicate_lhs, &predicate_rhs)
+    } else {
+        (&predicate_rhs, &predicate_lhs)
+    };
+    let predicate_operands = if predicate_roles.common_is_lhs() {
+        pattern.predicate_operands
+    } else {
+        (pattern.predicate_operands.1, pattern.predicate_operands.0)
+    };
+    let (reduction_common, reduction_lane) = if reduction_roles.common_is_lhs() {
+        (&reduction_lhs, &reduction_rhs)
+    } else {
+        (&reduction_rhs, &reduction_lhs)
+    };
+    let reduction_operands = if reduction_roles.common_is_lhs() {
+        pattern.reduction_operands
+    } else {
+        (pattern.reduction_operands.1, pattern.reduction_operands.0)
+    };
+    let lane_stride = predicate_roles.lane_stride();
+    if lane_stride <= 1
+        || lane_stride != reduction_roles.lane_stride()
         || predicate_common.root() != reduction_lane.root()
         || predicate_lane.root() != reduction_common.root()
         || output.root() == predicate_common.root()
         || output.root() == predicate_lane.root()
-        || output.offset().coeff(outer_induction) != 1
-        || output.offset().coeff(inner_induction) != 0
     {
-        return None;
+        return Err(Reject::Dependence);
     }
-    let row = output
-        .offset()
-        .clone()
-        .sub(AffineExpr::term(outer_induction, 1));
-    if row.locals().iter().any(|local| defined.contains(local)) {
-        return None;
+    let output_base = alias.place_base(output.root());
+    let first_base = alias.place_base(predicate_common.root());
+    let second_base = alias.place_base(predicate_lane.root());
+    let common_dimensions = static_object_dimensions(function, global_dimensions, predicate_common);
+    let reduction_dimensions =
+        static_object_dimensions(function, global_dimensions, reduction_common);
+    if !output_base.is_precise()
+        || !first_base.is_precise()
+        || !second_base.is_precise()
+        || output_base == first_base
+        || output_base == second_base
+        || first_base == second_base
+        || common_dimensions != reduction_dimensions
+    {
+        return Err(Reject::Dependence);
     }
-    let common = row.add(AffineExpr::term(inner_induction, 1));
-    let lane_stride = predicate_lane.offset().coeff(inner_induction);
-    let lane =
-        AffineExpr::term(inner_induction, lane_stride).add(AffineExpr::term(outer_induction, 1));
-    (lane_stride > 1
-        && predicate_common.offset() == &common
-        && reduction_common.offset() == &common
-        && predicate_lane.offset() == &lane
-        && reduction_lane.offset() == &lane)
-        .then(|| usize::try_from(lane_stride).ok())
-        .flatten()
+    let lane_stride = usize::try_from(lane_stride).map_err(|_| Reject::Dependence)?;
+    Ok(CrossedAccesses {
+        predicate_common: predicate_operands.0.clone(),
+        predicate_lane: predicate_operands.1.clone(),
+        reduction_common: reduction_operands.0.clone(),
+        reduction_lane: reduction_operands.1.clone(),
+        reduction_common_is_lhs: reduction_roles.common_is_lhs(),
+        lane_stride,
+    })
 }
 
 fn static_object_dimensions<'a>(

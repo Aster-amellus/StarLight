@@ -285,3 +285,17 @@ transform—an empty loop-entry bridge reached by the two-stage version
 dispatch—while local names remain diagnostics only. The two-independent-nest
 test still versions one original nest per invocation and rejects a third
 invocation; all three verified `conv2d` assemblies match `ebd6545`.
+
+The affine-role tranche moved the shared matrix-loop equations out of
+branch-reduction jam and reduction unroll-and-jam. Both transforms now ask
+`row_lane_access_pattern` to classify
+`output = row + outer`, `common = row + inner`, and
+`lane = outer + stride * inner`, independent of operand order and local names.
+The result is deliberately not a legality proof: each consumer still checks
+element type, object identity and dimensions, alias precision, cross-access
+root relationships, pressure, and cross-iteration dependence. The dedicated
+analysis test covers both operand orders and rejects a row defined inside the
+transform region; 39 transform tests pass. All 60 performance inputs passed
+every MIR/SSA/LIR verifier and produced assemblies byte-identical to the
+preceding stage. Production Rust remains 60,887 physical lines: the shared
+analysis exactly offsets the deleted private matchers.

@@ -5,6 +5,7 @@ use crate::hir::ScalarType;
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::affine::{
     AffineExpr, AffineMemoryAccess, AffineResolver, integer_equality_is_impossible,
+    row_lane_access_pattern,
 };
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::core::expr::{
@@ -944,27 +945,27 @@ fn match_matrix_pattern(
     let lhs = AffineMemoryAccess::from_operand(product_lhs).ok_or(Reject::BodyShape)?;
     let rhs = AffineMemoryAccess::from_operand(product_rhs).ok_or(Reject::BodyShape)?;
 
-    let (common, lane, common_is_lhs) = if matrix_roles_match(
-        &output,
-        &lhs,
-        &rhs,
-        defined,
-        outer_induction,
-        inner_induction,
-    ) {
-        (lhs, rhs, true)
-    } else if matrix_roles_match(
-        &output,
-        &rhs,
-        &lhs,
-        defined,
-        outer_induction,
-        inner_induction,
-    ) {
-        (rhs, lhs, false)
-    } else {
+    if [output.element(), lhs.element(), rhs.element()]
+        .into_iter()
+        .any(|element| element != ScalarType::I32)
+    {
         return Err(Reject::Dependence);
+    }
+    let roles = row_lane_access_pattern(
+        &output,
+        &lhs,
+        &rhs,
+        defined,
+        outer_induction,
+        inner_induction,
+    )
+    .ok_or(Reject::Dependence)?;
+    let (common, lane) = if roles.common_is_lhs() {
+        (&lhs, &rhs)
+    } else {
+        (&rhs, &lhs)
     };
+    let common_is_lhs = roles.common_is_lhs();
 
     let output_base = alias.place_base(output.root());
     let lane_base = alias.place_base(lane.root());
@@ -1009,36 +1010,6 @@ fn match_matrix_pattern(
         },
         common_is_lhs,
     })
-}
-
-fn matrix_roles_match(
-    output: &AffineMemoryAccess,
-    common: &AffineMemoryAccess,
-    lane: &AffineMemoryAccess,
-    defined: &HashSet<LocalId>,
-    outer_induction: LocalId,
-    inner_induction: LocalId,
-) -> bool {
-    if output.element() != ScalarType::I32
-        || common.element() != ScalarType::I32
-        || lane.element() != ScalarType::I32
-        || output.root() != lane.root()
-        || output.offset().coeff(outer_induction) != 1
-        || output.offset().coeff(inner_induction) != 0
-    {
-        return false;
-    }
-    let row = output
-        .offset()
-        .clone()
-        .sub(AffineExpr::term(outer_induction, 1));
-    let lane_stride = lane.offset().coeff(inner_induction);
-    lane_stride > 0
-        && row.locals().iter().all(|local| !defined.contains(local))
-        && common.offset() == &row.clone().add(AffineExpr::term(inner_induction, 1))
-        && lane.offset()
-            == &AffineExpr::term(inner_induction, lane_stride)
-                .add(AffineExpr::term(outer_induction, 1))
 }
 
 fn local_is_plain_f32(function: &MirFunction, local: LocalId) -> bool {

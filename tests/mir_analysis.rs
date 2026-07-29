@@ -604,6 +604,58 @@ fn affine_memory_access_flattens_nested_indices() {
 }
 
 #[test]
+fn affine_row_lane_pattern_is_independent_of_operand_order_and_names() {
+    use std::collections::HashSet;
+
+    use starlight_compiler::mir::analysis::affine::{AffineMemoryAccess, row_lane_access_pattern};
+
+    let outer = LocalId::from_raw(10);
+    let inner = LocalId::from_raw(20);
+    let invariant_row = LocalId::from_raw(30);
+    let output_root = LocalId::from_raw(40);
+    let common_root = LocalId::from_raw(50);
+    let indexed = |root, major, minor| Place::Index {
+        base: Box::new(Place::Index {
+            base: Box::new(Place::Local(root)),
+            index: Operand::Copy(Box::new(Place::Local(major))),
+            stride: 16,
+            element: ScalarType::I32,
+        }),
+        index: Operand::Copy(Box::new(Place::Local(minor))),
+        stride: 1,
+        element: ScalarType::I32,
+    };
+    let output = AffineMemoryAccess::from_place(&indexed(output_root, invariant_row, outer))
+        .unwrap_or_else(|| panic!("expected affine output"));
+    let common = AffineMemoryAccess::from_place(&indexed(common_root, invariant_row, inner))
+        .unwrap_or_else(|| panic!("expected affine common access"));
+    let lane = AffineMemoryAccess::from_place(&indexed(output_root, inner, outer))
+        .unwrap_or_else(|| panic!("expected affine lane access"));
+    let region_defs = HashSet::from([outer, inner]);
+
+    let direct = row_lane_access_pattern(&output, &common, &lane, &region_defs, outer, inner)
+        .unwrap_or_else(|| panic!("expected direct row/lane classification"));
+    let swapped = row_lane_access_pattern(&output, &lane, &common, &region_defs, outer, inner)
+        .unwrap_or_else(|| panic!("expected swapped row/lane classification"));
+
+    assert!(direct.common_is_lhs());
+    assert!(!swapped.common_is_lhs());
+    assert_eq!(direct.lane_stride(), 16);
+    assert_eq!(swapped.lane_stride(), 16);
+    assert!(
+        row_lane_access_pattern(
+            &output,
+            &common,
+            &lane,
+            &HashSet::from([outer, inner, invariant_row]),
+            outer,
+            inner,
+        )
+        .is_none()
+    );
+}
+
+#[test]
 fn affine_divisibility_proves_adjacent_lane_disjointness() {
     use starlight_compiler::mir::analysis::affine::{AffineExpr, integer_equality_is_impossible};
 

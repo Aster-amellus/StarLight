@@ -162,6 +162,27 @@ pub struct AffineMemoryAccess {
     element: ScalarType,
 }
 
+/// Algebraic roles of two accesses in a row/lane product.
+///
+/// This classifies offsets only. Object identity, aliasing, element type, and
+/// cross-iteration dependence remain obligations of the transform consuming
+/// the result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowLaneAccessPattern {
+    common_is_lhs: bool,
+    lane_stride: i64,
+}
+
+impl RowLaneAccessPattern {
+    pub fn common_is_lhs(self) -> bool {
+        self.common_is_lhs
+    }
+
+    pub fn lane_stride(self) -> i64 {
+        self.lane_stride
+    }
+}
+
 impl AffineMemoryAccess {
     pub fn from_operand(operand: &Operand) -> Option<Self> {
         let Operand::Copy(place) = operand else {
@@ -223,6 +244,42 @@ impl AffineMemoryAccess {
             element: self.element,
         }
     }
+}
+
+/// Classifies `lhs` and `rhs` by the equalities `output = row + outer`,
+/// `common = row + inner`, and `lane = outer + stride * inner`.
+///
+/// The row must be invariant in `region_defs`. This proves a syntactic affine
+/// relation only; it does not prove alias or cross-iteration independence.
+pub fn row_lane_access_pattern(
+    output: &AffineMemoryAccess,
+    lhs: &AffineMemoryAccess,
+    rhs: &AffineMemoryAccess,
+    region_defs: &HashSet<LocalId>,
+    outer: LocalId,
+    inner: LocalId,
+) -> Option<RowLaneAccessPattern> {
+    if output.offset().coeff(outer) != 1 || output.offset().coeff(inner) != 0 {
+        return None;
+    }
+    let row = output.offset().clone().sub(AffineExpr::term(outer, 1));
+    if row.locals().iter().any(|local| region_defs.contains(local)) {
+        return None;
+    }
+    for (common, lane, common_is_lhs) in [(lhs, rhs, true), (rhs, lhs, false)] {
+        let lane_stride = lane.offset().coeff(inner);
+        if lane_stride > 0
+            && common.offset() == &row.clone().add(AffineExpr::term(inner, 1))
+            && lane.offset()
+                == &AffineExpr::term(inner, lane_stride).add(AffineExpr::term(outer, 1))
+        {
+            return Some(RowLaneAccessPattern {
+                common_is_lhs,
+                lane_stride,
+            });
+        }
+    }
+    None
 }
 
 /// Proves that two affine integer expressions cannot be equal.
