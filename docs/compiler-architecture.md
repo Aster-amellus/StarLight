@@ -251,6 +251,9 @@ MIR integer/pointer peak-live 估计，以及 pass stats。peak-live 只是变�
 admission gate，最终仍必须检查 GreedyRA 的 spill/reload/store。pass 仍然负责
 自己的 candidate、legality、profitability 和 rewrite 逻辑；不要把具体优化规则
 塞进 `mir/core`。
+当前 remap surface 只保留 jam rewrite 实际使用的 local operand/statement clone；
+block/terminator clone 必须在出现真实 CFG-region consumer 后再加入，避免核心层
+长期保留没有合法性 owner 的通用接口。
 
 ### Error
 

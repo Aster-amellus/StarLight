@@ -889,6 +889,33 @@ Validation:
   `c815450`;
 - production Rust falls from `53973` to `53903` `cloc` code lines.
 
+## 2026-07-30 Local-only MIR Remapping Surface
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct attribution
+baseline for this stage is `e5b18ff refactor(mir): share scalar transfer
+queries`.
+
+`mir::core::remap` exposed block maps, terminator/backedge remapping, keep-set
+variants, and place/rvalue entry points that had no caller anywhere in the
+compiler. The only production consumers are branch-reduction jam and
+unroll-and-jam, and both clone operands or statements while remapping
+lane-private locals.
+
+The core surface now contains only `LocalMap`, `remap_operand`, and
+`remap_statement`; recursive place and rvalue handling is private. This removes
+dead CFG-cloning infrastructure without changing either retained transform's
+candidate, legality, profitability, or rewrite.
+
+Validation:
+
+- all 21 branch-reduction-jam and 19 unroll-and-jam focused tests pass;
+- the complete Rust test suite passes;
+- Docker functional and h_functional suites pass `100/100` and `40/40`;
+- all 60 performance inputs pass MIR/SSA/LIR verification;
+- pass statistics and every generated assembly are byte-identical to
+  `e5b18ff`;
+- production Rust falls from `53903` to `53689` `cloc` code lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:
