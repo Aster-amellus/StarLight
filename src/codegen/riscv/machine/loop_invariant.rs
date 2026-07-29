@@ -101,7 +101,7 @@ pub fn hoist_machine_loop_constants(function: &mut MachineFunction) -> MachineLo
         return stats;
     }
 
-    let predecessors = machine_block_predecessors(function);
+    let predecessors = function.explicit_predecessors();
     let summaries = summarize_vregs(function);
     let vreg_classes = function
         .vregs
@@ -472,25 +472,6 @@ fn summarize_vregs(function: &MachineFunction) -> BTreeMap<u32, VRegSummary> {
         }
     }
     summaries
-}
-
-fn machine_block_predecessors(
-    function: &MachineFunction,
-) -> BTreeMap<MachineBlockId, Vec<MachineBlockId>> {
-    let mut predecessors = function
-        .blocks
-        .iter()
-        .map(|(block, _)| (block, Vec::new()))
-        .collect::<BTreeMap<_, _>>();
-    for (block, block_data) in function.blocks.iter() {
-        for successor in block_data.explicit_successors() {
-            let entries = predecessors.entry(successor).or_default();
-            if !entries.contains(&block) {
-                entries.push(block);
-            }
-        }
-    }
-    predecessors
 }
 
 fn machine_loop_region(

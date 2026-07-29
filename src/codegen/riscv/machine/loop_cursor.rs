@@ -167,7 +167,7 @@ pub fn eliminate_machine_loop_control_iv(function: &mut MachineFunction) -> Mach
 
     for loop_block in loop_blocks {
         stats.loops_seen += 1;
-        let predecessors = machine_block_predecessors(function);
+        let predecessors = function.explicit_predecessors();
         let summaries = summarize_vregs(function);
         let candidate = match find_candidate(function, &predecessors, &summaries, loop_block) {
             Ok(candidate) => candidate,
@@ -202,7 +202,7 @@ pub fn eliminate_machine_loop_control_iv(function: &mut MachineFunction) -> Mach
     let split_loops = collect_split_loops(function);
     for loop_shape in split_loops {
         stats.loops_seen += 1;
-        let predecessors = machine_block_predecessors(function);
+        let predecessors = function.explicit_predecessors();
         let summaries = summarize_vregs(function);
         let candidate = match find_split_candidate(function, &predecessors, &summaries, &loop_shape)
         {
@@ -462,7 +462,7 @@ fn copy_only_latch_target(
 }
 
 fn collect_split_loops(function: &MachineFunction) -> Vec<SplitLoopShape> {
-    let predecessors = machine_block_predecessors(function);
+    let predecessors = function.explicit_predecessors();
     let mut loops = function
         .blocks
         .iter()
@@ -483,7 +483,7 @@ fn collect_regional_split_loops(function: &MachineFunction) -> Vec<SplitLoopShap
     let Some(cfg) = MachineCfgFacts::new(function) else {
         return Vec::new();
     };
-    let predecessors = machine_block_predecessors(function);
+    let predecessors = function.explicit_predecessors();
     cfg.reachable_blocks()
         .filter_map(|latch| regional_split_loop(function, &cfg, &predecessors, latch))
         .collect()
@@ -1714,25 +1714,6 @@ fn summarize_vregs(function: &MachineFunction) -> BTreeMap<u32, VRegSummary> {
         }
     }
     summaries
-}
-
-fn machine_block_predecessors(
-    function: &MachineFunction,
-) -> BTreeMap<MachineBlockId, Vec<MachineBlockId>> {
-    let mut predecessors = function
-        .blocks
-        .iter()
-        .map(|(block, _)| (block, Vec::new()))
-        .collect::<BTreeMap<_, _>>();
-    for (block, data) in function.blocks.iter() {
-        for successor in data.explicit_successors() {
-            let entries = predecessors.entry(successor).or_default();
-            if !entries.contains(&block) {
-                entries.push(block);
-            }
-        }
-    }
-    predecessors
 }
 
 fn inst_at(function: &MachineFunction, location: InstLocation) -> Option<&MachineInst> {

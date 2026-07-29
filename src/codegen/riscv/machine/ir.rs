@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::collection::{Arena, Id};
 use crate::hir::symbol::SymbolId;
 use crate::lir::LirBlockId;
@@ -269,5 +271,22 @@ impl MachineFunction {
             }
         }
         successors
+    }
+
+    pub(crate) fn explicit_predecessors(&self) -> BTreeMap<MachineBlockId, Vec<MachineBlockId>> {
+        let mut predecessors = self
+            .blocks
+            .iter()
+            .map(|(block, _)| (block, Vec::new()))
+            .collect::<BTreeMap<_, _>>();
+        for (block, data) in self.blocks.iter() {
+            for successor in data.explicit_successors() {
+                let entries = predecessors.entry(successor).or_default();
+                if !entries.contains(&block) {
+                    entries.push(block);
+                }
+            }
+        }
+        predecessors
     }
 }

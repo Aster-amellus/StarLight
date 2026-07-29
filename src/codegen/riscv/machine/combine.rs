@@ -73,7 +73,7 @@ pub fn rotate_machine_loop_branches(function: &mut MachineFunction) -> MachineLo
         // An earlier inner-loop rewrite can change the predecessor relation of
         // an enclosing candidate. Recompute it instead of consuming a stale
         // whole-function CFG snapshot.
-        let predecessors = machine_block_predecessors(function);
+        let predecessors = function.explicit_predecessors();
         let Some(candidate) = loop_rotation_candidate(function, &predecessors, header) else {
             continue;
         };
@@ -87,7 +87,7 @@ pub fn rotate_machine_loop_branches(function: &mut MachineFunction) -> MachineLo
     let mut extended_candidates = headers
         .into_iter()
         .filter_map(|header| {
-            let predecessors = machine_block_predecessors(function);
+            let predecessors = function.explicit_predecessors();
             let candidate = loop_rotation_candidate(function, &predecessors, header)?;
             candidate.is_extended().then_some(candidate)
         })
@@ -195,7 +195,7 @@ struct ParsedLoopHeader {
 
 fn loop_rotation_candidate(
     function: &MachineFunction,
-    predecessors: &[Vec<MachineBlockId>],
+    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
     header: MachineBlockId,
 ) -> Option<MachineLoopRotationCandidate> {
     let header_block = function.blocks.get(header)?;
@@ -342,7 +342,7 @@ fn operand_vreg(operand: &MachineOperand) -> Option<MachineVRegId> {
 
 fn match_loop_region(
     function: &MachineFunction,
-    predecessors: &[Vec<MachineBlockId>],
+    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
     header: MachineBlockId,
     body: MachineBlockId,
 ) -> Option<(MachineBlockId, Vec<MachineBlockId>)> {
@@ -372,7 +372,7 @@ fn match_loop_region(
 
 fn natural_loop_region(
     function: &MachineFunction,
-    predecessors: &[Vec<MachineBlockId>],
+    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
     header: MachineBlockId,
     body: MachineBlockId,
     latch: MachineBlockId,
@@ -547,30 +547,11 @@ fn raise_rotation_pressure(
     peak.float = peak.float.max(current.float);
 }
 
-fn machine_block_predecessors(function: &MachineFunction) -> Vec<Vec<MachineBlockId>> {
-    let mut predecessors = vec![Vec::new(); function.blocks.len()];
-    for (block_id, block) in function.blocks.iter() {
-        for successor in function.block_successors(block) {
-            let Some(successor_predecessors) = predecessors.get_mut(successor.raw() as usize)
-            else {
-                continue;
-            };
-            if !successor_predecessors.contains(&block_id) {
-                successor_predecessors.push(block_id);
-            }
-        }
-    }
-    predecessors
-}
-
 fn block_predecessors(
-    predecessors: &[Vec<MachineBlockId>],
+    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
     block: MachineBlockId,
 ) -> &[MachineBlockId] {
-    predecessors
-        .get(block.raw() as usize)
-        .map(Vec::as_slice)
-        .unwrap_or(&[])
+    predecessors.get(&block).map(Vec::as_slice).unwrap_or(&[])
 }
 
 fn parse_integer_branch(

@@ -421,3 +421,14 @@ This removes four copies of sparse-switch handling without weakening their
 fail-closed CFG checks. All 134 backend tests pass, and all 60 performance
 assemblies and pass counters match `ddec662`. Production Rust is 53,197 code
 lines by `cloc`, 90 below the direct baseline.
+
+The Machine predecessor tranche built the full-function predecessor relation
+once from that shared explicit-successor contract. Loop rotation, invariant
+hoisting, and loop-cursor recognition now consume the same relation instead of
+maintaining three dense or sparse constructors. This deliberately remains
+separate from `MachineCfgFacts`: the latter is a reachable-CFG analysis, while
+these transforms historically inspect every machine block and must not
+silently stop processing unreachable regions. All 134 backend tests pass, and
+all 60 verifier-enabled performance assemblies and pass counters match
+`6db507f`. Production Rust is 53,160 code lines by `cloc`, 37 below the direct
+baseline.
