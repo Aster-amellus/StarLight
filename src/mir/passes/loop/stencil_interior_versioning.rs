@@ -12,8 +12,11 @@ use crate::mir::core::expr::{
     operand_const_i32 as const_i32_operand,
 };
 use crate::mir::core::liveness::peak_integer_pressure;
-use crate::mir::core::loop_shape::{analyze_square_counted_loop_nest, unique_goto_preheader};
-use crate::mir::core::visit::{visit_statement_use_locals, visit_terminator_use_locals};
+use crate::mir::core::loop_facts::local_defined_in_blocks;
+use crate::mir::core::loop_shape::{
+    analyze_square_counted_loop_nest, loop_block_set, unique_goto_preheader,
+};
+use crate::mir::core::visit::LocalAccessCounts;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
@@ -135,6 +138,7 @@ fn optimize_function(
 ) -> Result<ChangeSet, CompileError> {
     let loops = analyses.loops();
     let nest = analyses.loop_nest();
+    let local_counts = LocalAccessCounts::analyze(function);
     if function.locals.iter().any(|(_, local)| {
         local
             .name
@@ -188,6 +192,7 @@ fn optimize_function(
             column_loop,
             kr_loop,
             kc_loop,
+            &local_counts,
             counters,
         ) {
             Ok(candidate) => {
@@ -211,6 +216,7 @@ fn match_candidate(
     column_loop: &NaturalLoop,
     kr_loop: &NaturalLoop,
     kc_loop: &NaturalLoop,
+    local_counts: &LocalAccessCounts,
     counters: &mut PassCounters,
 ) -> Result<Candidate, Reject> {
     let cfg = analyses.cfg();
@@ -314,10 +320,10 @@ fn match_candidate(
     expected_column.extend([column_loop.header, kr_preheader, column_latch]);
     let mut expected_row = expected_column.clone();
     expected_row.extend([row_loop.header, column_preheader, row_latch]);
-    if loop_blocks(kc_loop) != expected_kc
-        || loop_blocks(kr_loop) != expected_kr
-        || loop_blocks(column_loop) != expected_column
-        || loop_blocks(row_loop) != expected_row
+    if loop_block_set(kc_loop) != expected_kc
+        || loop_block_set(kr_loop) != expected_kr
+        || loop_block_set(column_loop) != expected_column
+        || loop_block_set(row_loop) != expected_row
     {
         return Err(Reject::NestShape);
     }
@@ -378,15 +384,15 @@ fn match_candidate(
         .collect::<Vec<_>>();
     let distinct_guard_locals = guard_locals.iter().copied().collect::<HashSet<_>>();
     if distinct_guard_locals.len() != guard_locals.len()
-        || !guard_locals.iter().all(|local| {
-            local_def_count(function, *local) == 1 && local_use_count(function, *local) == 1
-        })
+        || !guard_locals
+            .iter()
+            .all(|local| local_counts.is_single_def_single_use(*local))
     {
         return Err(Reject::ObservableGuard);
     }
 
-    if local_defined_in_loop(function, kr_loop, row_guard.induction)
-        || local_defined_in_loop(function, kr_loop, column_guard.induction)
+    if local_defined_in_blocks(function, &kernel_nest.outer_blocks, row_guard.induction)
+        || local_defined_in_blocks(function, &kernel_nest.outer_blocks, column_guard.induction)
         || !bound_is_stable_in_loop(function, analyses.alias(), kr_loop, &row_guard.bound)
     {
         return Err(Reject::SideEffect);
@@ -409,7 +415,7 @@ fn match_candidate(
         return Err(Reject::Growth);
     }
 
-    let row_blocks = loop_blocks(row_loop);
+    let row_blocks = loop_block_set(row_loop);
     let original_peak = peak_integer_pressure(function, cfg, &row_blocks);
     counters.add("candidate_integer_pressure", original_peak);
     let dispatch_blocks = HashSet::from([kr_preheader]);
@@ -885,90 +891,6 @@ fn operand_is_scalar(operand: &Operand) -> bool {
         Operand::Copy(place) => !matches!(place.as_ref(), Place::Deref(_) | Place::Index { .. }),
         Operand::Move(_) => false,
     }
-}
-
-fn local_defined_in_loop(
-    function: &MirFunction,
-    natural_loop: &NaturalLoop,
-    local: LocalId,
-) -> bool {
-    natural_loop.blocks.iter().any(|block_id| {
-        function.blocks.get(*block_id).is_some_and(|block| {
-            block.statements.iter().any(|statement| {
-                matches!(
-                    statement,
-                    Statement::Assign {
-                        place: Place::Local(destination),
-                        ..
-                    } | Statement::ZeroInit {
-                        place: Place::Local(destination),
-                        ..
-                    } if *destination == local
-                )
-            }) || matches!(
-                block.terminator,
-                Terminator::Call {
-                    destination: Some(Place::Local(destination)),
-                    ..
-                } if destination == local
-            )
-        })
-    })
-}
-
-fn local_def_count(function: &MirFunction, local: LocalId) -> usize {
-    function
-        .blocks
-        .iter()
-        .map(|(_, block)| {
-            block
-                .statements
-                .iter()
-                .filter(|statement| {
-                    matches!(
-                        statement,
-                        Statement::Assign {
-                            place: Place::Local(destination),
-                            ..
-                        } | Statement::ZeroInit {
-                            place: Place::Local(destination),
-                            ..
-                        } if *destination == local
-                    )
-                })
-                .count()
-                + usize::from(matches!(
-                    block.terminator,
-                    Terminator::Call {
-                        destination: Some(Place::Local(destination)),
-                        ..
-                    } if destination == local
-                ))
-        })
-        .sum()
-}
-
-fn local_use_count(function: &MirFunction, local: LocalId) -> usize {
-    function
-        .blocks
-        .iter()
-        .map(|(_, block)| {
-            let mut uses = 0;
-            for statement in &block.statements {
-                visit_statement_use_locals(statement, &mut |used| {
-                    uses += usize::from(used == local);
-                });
-            }
-            visit_terminator_use_locals(&block.terminator, &mut |used| {
-                uses += usize::from(used == local);
-            });
-            uses
-        })
-        .sum()
-}
-
-fn loop_blocks(natural_loop: &NaturalLoop) -> HashSet<BasicBlockId> {
-    natural_loop.blocks.iter().copied().collect()
 }
 
 fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(), CompileError> {

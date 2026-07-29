@@ -1207,6 +1207,11 @@ RISC-V backend: target-specific peephole and ABI lowering
   `LoopUnrollAndJam` 对每个被重排的 store/load lane 对
   构造整数地址等式，并用系数 GCD 不整除常数项证明该等式无整数解；不能证明时
   保守拒绝。该检查只提供充分的 no-alias 证明，不把 affine 表示本身当作重排许可；
+- `LocalAccessCounts` 在 `mir::core::visit` 中统一统计 direct local 的函数级
+  definition/use 次数，明确把 indexed write 视为内存定义而不是地址 local 的定义。
+  branchless reduction、carried-store forwarding 和 stencil versioning 共享该事实；
+  stencil 不再为每个候选重复扫描整个函数，循环内定义次数则复用
+  `loop_local_def_counts`；
 - `LoopBranchlessReduction` / `loop-branchless-reduction`：把 innermost、唯一 latch
   自然循环中的严格两级短路条件归约
   `if (p && q) acc += value` / `if (p || q) acc += value` 改成

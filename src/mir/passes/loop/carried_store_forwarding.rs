@@ -5,10 +5,10 @@ use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
 use crate::mir::core::liveness::peak_integer_pressure;
+use crate::mir::core::loop_facts::loop_local_def_counts;
 use crate::mir::core::loop_shape::unique_goto_preheader;
 use crate::mir::core::visit::{
-    statement_defines_local, statement_reads_local, terminator_reads_local,
-    visit_statement_operands_mut,
+    LocalAccessCounts, statement_reads_local, terminator_reads_local, visit_statement_operands_mut,
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -122,6 +122,7 @@ fn optimize_function(
     analyses: &AnalysisSnapshot,
     counters: &mut PassCounters,
 ) -> Result<ChangeSet, CompileError> {
+    let local_counts = LocalAccessCounts::analyze(function);
     for natural_loop in &analyses.loops().loops {
         counters.inc("loops_seen");
         if natural_loop.unique_latch().is_none() {
@@ -129,11 +130,14 @@ fn optimize_function(
             continue;
         }
 
-        let Some(control) = discover_control(function, analyses, natural_loop) else {
+        let Some(control) = discover_control(function, analyses, natural_loop, &local_counts)
+        else {
             counters.reject(Reject::HeaderShape);
             continue;
         };
-        let Some(candidate) = discover_memory_candidate(function, natural_loop, control) else {
+        let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
+        let loop_def_counts = loop_local_def_counts(function, &loop_blocks)?;
+        let Some(candidate) = discover_memory_candidate(function, control, &loop_def_counts) else {
             counters.reject(Reject::MemoryShape);
             continue;
         };
@@ -144,7 +148,6 @@ fn optimize_function(
             continue;
         }
 
-        let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
         let existing_pressure = peak_integer_pressure(function, analyses.cfg(), &loop_blocks);
         counters.add("candidate_integer_pressure", existing_pressure);
         if existing_pressure.saturating_add(1) > MAX_PROJECTED_MIR_INTEGER_PRESSURE {
@@ -167,6 +170,7 @@ fn discover_control(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
     natural_loop: &NaturalLoop,
+    local_counts: &LocalAccessCounts,
 ) -> Option<LoopControl> {
     let latch = natural_loop.unique_latch()?;
     if natural_loop.blocks.len() != 2 || natural_loop.header == latch {
@@ -234,7 +238,7 @@ fn discover_control(
     // The first iteration bypasses the original header after the same guard is
     // evaluated in the preheader. Its sole definition therefore cannot feed
     // the body or escape; the original header remains the post-iteration test.
-    if local_definition_count(function, *condition) != 1
+    if local_counts.definition_count(*condition) != 1
         || local_read_outside_header_terminator(function, natural_loop.header, *condition)
     {
         return None;
@@ -252,8 +256,8 @@ fn discover_control(
 
 fn discover_memory_candidate(
     function: &MirFunction,
-    natural_loop: &NaturalLoop,
     control: LoopControl,
+    loop_def_counts: &std::collections::HashMap<LocalId, usize>,
 ) -> Option<Candidate> {
     let body = function.blocks.get(control.body)?;
 
@@ -261,7 +265,7 @@ fn discover_memory_candidate(
         let Some(pointer) = unit_i32_pointer_update(function, statement) else {
             continue;
         };
-        if loop_local_definition_count(function, natural_loop, pointer) != 1 {
+        if loop_def_counts.get(&pointer).copied() != Some(1) {
             continue;
         }
 
@@ -567,53 +571,6 @@ fn is_plain_i32_operand(function: &MirFunction, operand: &Operand) -> bool {
         }
         Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => false,
     }
-}
-
-fn local_definition_count(function: &MirFunction, local: LocalId) -> usize {
-    function
-        .blocks
-        .iter()
-        .map(|(_, block)| {
-            block
-                .statements
-                .iter()
-                .filter(|statement| statement_defines_local(statement, local))
-                .count()
-                + usize::from(matches!(
-                    block.terminator,
-                    Terminator::Call {
-                        destination: Some(Place::Local(destination)),
-                        ..
-                    } if destination == local
-                ))
-        })
-        .sum()
-}
-
-fn loop_local_definition_count(
-    function: &MirFunction,
-    natural_loop: &NaturalLoop,
-    local: LocalId,
-) -> usize {
-    natural_loop
-        .blocks
-        .iter()
-        .filter_map(|block| function.blocks.get(*block))
-        .map(|block| {
-            block
-                .statements
-                .iter()
-                .filter(|statement| statement_defines_local(statement, local))
-                .count()
-                + usize::from(matches!(
-                    block.terminator,
-                    Terminator::Call {
-                        destination: Some(Place::Local(destination)),
-                        ..
-                    } if destination == local
-                ))
-        })
-        .sum()
 }
 
 fn local_read_outside_header_terminator(

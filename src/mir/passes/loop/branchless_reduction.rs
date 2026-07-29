@@ -6,7 +6,7 @@ use crate::mir::analysis::Cfg;
 use crate::mir::analysis::alias::explicitly_addressed_locals;
 use crate::mir::core::expr::{binary_i32, copied_local, copy_local, unary_i32};
 use crate::mir::core::liveness::LocalLiveness;
-use crate::mir::core::visit::{visit_statement_use_locals, visit_terminator_use_locals};
+use crate::mir::core::visit::LocalAccessCounts;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
@@ -141,53 +141,6 @@ struct Reduction {
     contribution: Operand,
 }
 
-#[derive(Default)]
-struct LocalCounts {
-    defs: Vec<usize>,
-    uses: Vec<usize>,
-}
-
-impl LocalCounts {
-    fn build(function: &MirFunction) -> Self {
-        let mut counts = Self {
-            defs: vec![0; function.locals.len()],
-            uses: vec![0; function.locals.len()],
-        };
-        for (_, block) in function.blocks.iter() {
-            for statement in &block.statements {
-                if let Some(local) = statement_local_def(statement) {
-                    increment(&mut counts.defs, local);
-                }
-                visit_statement_use_locals(statement, &mut |local| {
-                    increment(&mut counts.uses, local);
-                });
-            }
-            if let Terminator::Call {
-                destination: Some(Place::Local(local)),
-                ..
-            } = &block.terminator
-            {
-                increment(&mut counts.defs, *local);
-            }
-            visit_terminator_use_locals(&block.terminator, &mut |local| {
-                increment(&mut counts.uses, local);
-            });
-        }
-        counts
-    }
-
-    fn is_single_def_single_use(&self, local: LocalId) -> bool {
-        self.defs.get(local.raw() as usize) == Some(&1)
-            && self.uses.get(local.raw() as usize) == Some(&1)
-    }
-}
-
-fn increment(counts: &mut [usize], local: LocalId) {
-    if let Some(slot) = counts.get_mut(local.raw() as usize) {
-        *slot = slot.saturating_add(1);
-    }
-}
-
 fn optimize_function(
     function: &mut MirFunction,
     analyses: &AnalysisSnapshot,
@@ -197,7 +150,7 @@ fn optimize_function(
     let dom = analyses.dom();
     let loops = analyses.loops();
     let loop_nest = analyses.loop_nest();
-    let counts = LocalCounts::build(function);
+    let counts = LocalAccessCounts::analyze(function);
     let address_taken = explicitly_addressed_locals(function);
     let mut candidates = Vec::new();
     let mut occupied = BTreeSet::new();
@@ -289,7 +242,7 @@ fn optimize_function(
 
 fn has_structural_candidate(function: &MirFunction) -> bool {
     let cfg = Cfg::new(function);
-    let counts = LocalCounts::build(function);
+    let counts = LocalAccessCounts::analyze(function);
     let address_taken = explicitly_addressed_locals(function);
     function.blocks.iter().any(|(first, _)| {
         is_two_level_candidate_head(function, first)
@@ -323,7 +276,7 @@ fn match_candidate(
     cfg: &crate::mir::analysis::Cfg,
     dom: &crate::mir::analysis::DominatorTree,
     address_taken: &HashSet<LocalId>,
-    counts: &LocalCounts,
+    counts: &LocalAccessCounts,
     natural_loop: &crate::mir::analysis::NaturalLoop,
     loop_blocks: &HashSet<BasicBlockId>,
     first: BasicBlockId,
@@ -356,7 +309,7 @@ fn match_structural_candidate(
     function: &MirFunction,
     cfg: &Cfg,
     address_taken: &HashSet<LocalId>,
-    counts: &LocalCounts,
+    counts: &LocalAccessCounts,
     first: BasicBlockId,
 ) -> Result<Candidate, Reject> {
     let first_block = function.blocks.get(first).ok_or(Reject::ControlShape)?;
@@ -503,7 +456,7 @@ fn match_fresh_comparison(
     function: &MirFunction,
     statement: Option<&Statement>,
     discr: &Operand,
-    counts: &LocalCounts,
+    counts: &LocalAccessCounts,
 ) -> Result<LocalId, Reject> {
     let condition = copied_local(discr).ok_or(Reject::PredicateShape)?;
     let Some(Statement::Assign {
@@ -558,7 +511,7 @@ fn is_plain_i32_operand(function: &MirFunction, operand: &Operand) -> bool {
 fn match_reduction(
     function: &MirFunction,
     block: &BasicBlock,
-    counts: &LocalCounts,
+    counts: &LocalAccessCounts,
 ) -> Result<Reduction, Reject> {
     match block.statements.as_slice() {
         [
@@ -612,20 +565,6 @@ fn reduction_from_add(
         accumulator,
         contribution: contribution.clone(),
     })
-}
-
-fn statement_local_def(statement: &Statement) -> Option<LocalId> {
-    match statement {
-        Statement::Assign {
-            place: Place::Local(local),
-            ..
-        }
-        | Statement::ZeroInit {
-            place: Place::Local(local),
-            ..
-        } => Some(*local),
-        Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => None,
-    }
 }
 
 fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(), CompileError> {

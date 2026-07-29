@@ -1,5 +1,66 @@
 use crate::hir::symbol::SymbolId;
-use crate::mir::{LocalId, Operand, Place, Rvalue, Statement, Terminator};
+use crate::mir::{LocalId, MirFunction, Operand, Place, Rvalue, Statement, Terminator};
+
+/// Function-wide direct local definition and value-use counts.
+///
+/// Definitions are scalar local assignment/zero-init roots and direct call
+/// destinations. Indexed writes define memory, not the local used to form
+/// their address. Uses follow the same address/value contexts as MIR liveness.
+pub struct LocalAccessCounts {
+    definitions: Vec<usize>,
+    uses: Vec<usize>,
+}
+
+impl LocalAccessCounts {
+    pub fn analyze(function: &MirFunction) -> Self {
+        let mut counts = Self {
+            definitions: vec![0; function.locals.len()],
+            uses: vec![0; function.locals.len()],
+        };
+        for (_, block) in function.blocks.iter() {
+            for statement in &block.statements {
+                if let Some(Place::Local(local)) = statement_def_place(statement) {
+                    increment_local_count(&mut counts.definitions, *local);
+                }
+                visit_statement_use_locals(statement, &mut |local| {
+                    increment_local_count(&mut counts.uses, local);
+                });
+            }
+            if let Terminator::Call {
+                destination: Some(Place::Local(local)),
+                ..
+            } = &block.terminator
+            {
+                increment_local_count(&mut counts.definitions, *local);
+            }
+            visit_terminator_use_locals(&block.terminator, &mut |local| {
+                increment_local_count(&mut counts.uses, local);
+            });
+        }
+        counts
+    }
+
+    pub fn definition_count(&self, local: LocalId) -> usize {
+        self.definitions
+            .get(local.raw() as usize)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn use_count(&self, local: LocalId) -> usize {
+        self.uses.get(local.raw() as usize).copied().unwrap_or(0)
+    }
+
+    pub fn is_single_def_single_use(&self, local: LocalId) -> bool {
+        self.definition_count(local) == 1 && self.use_count(local) == 1
+    }
+}
+
+fn increment_local_count(counts: &mut [usize], local: LocalId) {
+    if let Some(count) = counts.get_mut(local.raw() as usize) {
+        *count = count.saturating_add(1);
+    }
+}
 
 /// Rewrites direct scalar-global reads represented as `Copy` or `Move`
 /// operands while preserving global object identity in addresses and writes.
