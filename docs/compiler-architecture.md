@@ -701,14 +701,17 @@ callee-save 集合不变。冻结的 1 warmup + 5 runs QEMU SysY 内部计时中
 随后运行 strict Machine cursor/end-pointer control elimination。第一条路径接受 branch
 rotation 形成的单块 self-loop：唯一外部 preheader 保留 `0 >= bound` 的 zero-trip
 guard；i32 控制 IV 必须由可追溯的常量零初始化、仅有 `addiw +1` recurrence，且全部
-use 恰好是 guard、update 与 signed backedge compare。第二条隔离路径接受 SSA destruction
-留下的 `body -> copy-only latch -> body`：body 只能有唯一 preheader 和该 latch 两个
-predecessor，latch 只能由 body 进入并直接跳回 body，三块均不得有 call；body 必须以
-`bge iv.next, constant_bound, exit; jump latch` 结束。该路径没有 zero-trip guard，因此
-bound 必须是唯一 `LoadImm` definition、只供 backedge 使用且位于 `3..=i32::MAX`；IV
-仍须从零开始、严格 `addiw +1`，且 `iv`/`iv.next` 在控制链外没有 use。
+use 恰好是 guard、update 与 signed backedge compare。统一的 split-loop adapter
+接受 SSA destruction 留下的 `body -> copy-only latch -> body`，也接受 header 到
+control 之间为有界、单入口、移除 latch backedge 后无环的 branch DAG。两种形状都
+要求唯一 preheader、copy-only latch、唯一 control exit 且区域内无 call；control
+必须以 `bge iv.next, constant_bound, exit; jump latch` 结束。它们没有 zero-trip
+guard，因此 bound 必须是唯一 `LoadImm` definition、只供 backedge 使用且位于
+`3..=i32::MAX`；IV 仍须从零开始、严格 `addiw +1`，且 `iv`/`iv.next` 在控制链外
+没有 use。形状发现之后共享同一个 recurrence/cursor proof、同步 cursor 优先级、
+whole-region pressure transaction 和 instruction-removal rewrite driver。
 
-两条路径都要求 cursor 和 next 是同类型 Pointer、Int register class；cursor 在 entry
+所有路径都要求 cursor 和 next 是同类型 Pointer、Int register class；cursor 在 entry
 处有唯一 reaching definition，由唯一 latch copy 更新，next 只能供 latch 使用，cursor
 在 update 后不得再被 body 读取。split-latch 路径把退出条件改为
 `cursor.next == cursor.start + constant_bound * byte_step`，退出边绕过 latch，因此保留
@@ -717,7 +720,7 @@ current cursor 原有的 live-out 值。pass 优先选择至少两个同正 powe
 原 group 的全局最小 vreg witness 始终优先于任何 singleton，避免扩展改变既有汇编。
 
 self-loop 路径在 preheader 计算 `end = cursor.start + bound * byte_step`，把 hot
-backedge 改为 updated cursor 与 end 的 `bne`；两条路径都不移动或增删任何内存访问。
+backedge 改为 updated cursor 与 end 的 `bne`；所有路径都不移动或增删任何内存访问。
 byte offset 保留 RV64 pointer spill 宽度，避免大于 32 位的合法位移在 reload 时被
 截断。正 i32 trip count 与 I12 step 将总位移限制在 2^41 以下，因此 end 与原 RV64
 repeated-add one-past 值一致且不会提前模 2^64 相等。改写先以 Machine liveness 保留

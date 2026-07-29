@@ -204,19 +204,7 @@ pub fn eliminate_machine_loop_control_iv(function: &mut MachineFunction) -> Mach
     // latches need a different exit proof and compare the next cursor before
     // the latch, so admitting them through a separate matcher avoids silently
     // weakening any established self-loop precondition.
-    let predecessors = machine_block_predecessors(function);
-    let split_loops = function
-        .blocks
-        .iter()
-        .filter_map(|(body, _)| {
-            unique_split_copy_latch(function, &predecessors, body).map(|latch| SplitLoopShape {
-                header: body,
-                control: body,
-                latch,
-                blocks: BTreeSet::from([body, latch]),
-            })
-        })
-        .collect::<Vec<_>>();
+    let split_loops = collect_split_loops(function);
     for loop_shape in split_loops {
         stats.loops_seen += 1;
         let predecessors = machine_block_predecessors(function);
@@ -231,47 +219,9 @@ pub fn eliminate_machine_loop_control_iv(function: &mut MachineFunction) -> Mach
         };
         stats.candidates_seen += 1;
 
-        let pressure_blocks = [candidate.preheader, candidate.body, candidate.latch];
-        if !rewrite_under_pressure_limit(
-            function,
-            &pressure_blocks,
-            |function| rewrite_split_candidate(function, candidate),
-            &mut stats,
-        ) {
-            continue;
-        }
-
-        // PERF: The copy latch already carries a pointer advanced once per
-        // iteration. Comparing that next pointer with a precomputed end removes
-        // one hot `addiw` while adding only bounded preheader setup. On
-        // crypto-1 this is one instruction from each of 3.2 million RNG-loop
-        // iterations; the existing post-schedule GreedyRA transaction remains
-        // responsible for rejecting any spill, frame, or callee-save growth.
-        stats.control_ivs_eliminated += 1;
-    }
-
-    // Branch-heavy unrolled loops place their recurrence update and exit test
-    // in a common control block after an acyclic region, while the copy latch
-    // jumps back to a distinct header. Keep this shape separate from the two
-    // established matchers so their narrower CFG contracts remain unchanged.
-    let regional_loops = collect_regional_split_loops(function);
-    for loop_region in regional_loops {
-        stats.loops_seen += 1;
-        let predecessors = machine_block_predecessors(function);
-        let summaries = summarize_vregs(function);
-        let candidate =
-            match find_split_candidate(function, &predecessors, &summaries, &loop_region) {
-                Ok(candidate) => candidate,
-                Err(reject) => {
-                    record_reject(&mut stats, reject);
-                    continue;
-                }
-            };
-        stats.candidates_seen += 1;
-
-        let mut pressure_blocks = Vec::with_capacity(loop_region.blocks.len() + 1);
+        let mut pressure_blocks = Vec::with_capacity(loop_shape.blocks.len() + 1);
         pressure_blocks.push(candidate.preheader);
-        pressure_blocks.extend(loop_region.blocks.iter().copied());
+        pressure_blocks.extend(loop_shape.blocks.iter().copied());
         if !rewrite_under_pressure_limit(
             function,
             &pressure_blocks,
@@ -281,10 +231,9 @@ pub fn eliminate_machine_loop_control_iv(function: &mut MachineFunction) -> Mach
             continue;
         }
 
-        // PERF: The regional form removes one hot scalar `addiw` and the
-        // per-iteration constant-bound materialization. A single preheader end
-        // address replaces both; the whole-region pressure check above and the
-        // post-schedule GreedyRA transaction reject any register-cost growth.
+        // PERF: Comparing the already advanced pointer with one preheader end
+        // address removes a hot scalar `addiw` and constant-bound materialization.
+        // The complete loop region participates in both pressure gates.
         stats.control_ivs_eliminated += 1;
     }
 
@@ -426,7 +375,8 @@ fn find_candidate(
             .or_default()
             .push(recurrence);
     }
-    let cursor = select_cursor_recurrence(&cursors_by_step).ok_or(Reject::Cursor)?;
+    let cursor =
+        select_cursor_recurrence(&cursors_by_step, |cursor| cursor.cursor).ok_or(Reject::Cursor)?;
 
     // The machine lowering contract keeps MirType::I32 values canonically
     // sign-extended in RV64 registers. The signed zero-trip guard therefore
@@ -514,6 +464,24 @@ fn copy_only_latch_target(
         return None;
     }
     parse_zero_jump(jump)
+}
+
+fn collect_split_loops(function: &MachineFunction) -> Vec<SplitLoopShape> {
+    let predecessors = machine_block_predecessors(function);
+    let mut loops = function
+        .blocks
+        .iter()
+        .filter_map(|(body, _)| {
+            unique_split_copy_latch(function, &predecessors, body).map(|latch| SplitLoopShape {
+                header: body,
+                control: body,
+                latch,
+                blocks: BTreeSet::from([body, latch]),
+            })
+        })
+        .collect::<Vec<_>>();
+    loops.extend(collect_regional_split_loops(function));
+    loops
 }
 
 fn collect_regional_split_loops(function: &MachineFunction) -> Vec<SplitLoopShape> {
@@ -824,7 +792,8 @@ fn finish_split_candidate(
             .or_default()
             .push(recurrence);
     }
-    let cursor = select_split_cursor_recurrence(&cursors_by_step).ok_or(Reject::Cursor)?;
+    let cursor =
+        select_cursor_recurrence(&cursors_by_step, |cursor| cursor.cursor).ok_or(Reject::Cursor)?;
 
     // The zero-based i32 IV reaches a positive constant trip count before it
     // can overflow. The pointer advances by at most 1024 bytes for at most
@@ -1026,28 +995,10 @@ fn find_split_cursor_recurrence(
     Some(SplitCursorRecurrence { cursor, next, step })
 }
 
-fn select_split_cursor_recurrence(
-    cursors_by_step: &BTreeMap<i64, Vec<SplitCursorRecurrence>>,
-) -> Option<SplitCursorRecurrence> {
-    let grouped = cursors_by_step
-        .values()
-        .filter(|cursors| cursors.len() >= 2)
-        .flatten()
-        .min_by_key(|cursor| cursor.cursor.raw())
-        .copied();
-    if grouped.is_some() {
-        return grouped;
-    }
-    cursors_by_step
-        .values()
-        .flatten()
-        .min_by_key(|cursor| cursor.cursor.raw())
-        .copied()
-}
-
-fn select_cursor_recurrence(
-    cursors_by_step: &BTreeMap<i64, Vec<CursorRecurrence>>,
-) -> Option<CursorRecurrence> {
+fn select_cursor_recurrence<T: Copy>(
+    cursors_by_step: &BTreeMap<i64, Vec<T>>,
+    cursor_id: impl Fn(&T) -> MachineVRegId,
+) -> Option<T> {
     // Preserve the original pass's observable witness choice: any qualifying
     // synchronized group wins over every singleton, even when a singleton has
     // a lower vreg id. This keeps existing optimized assembly stable.
@@ -1055,7 +1006,7 @@ fn select_cursor_recurrence(
         .values()
         .filter(|cursors| cursors.len() >= 2)
         .flatten()
-        .min_by_key(|cursor| cursor.cursor.raw())
+        .min_by_key(|cursor| cursor_id(cursor).raw())
         .copied();
     if grouped.is_some() {
         return grouped;
@@ -1069,7 +1020,7 @@ fn select_cursor_recurrence(
     cursors_by_step
         .values()
         .flatten()
-        .min_by_key(|cursor| cursor.cursor.raw())
+        .min_by_key(|cursor| cursor_id(cursor).raw())
         .copied()
 }
 
@@ -1261,22 +1212,12 @@ fn rewrite_candidate(function: &mut MachineFunction, candidate: LoopCursorCandid
             MachineOperand::block(candidate.loop_block),
         ],
     );
-    let mut removed = [candidate.iv_update.index, candidate.iv_latch.index];
-    removed.sort_unstable_by(|lhs, rhs| rhs.cmp(lhs));
-    if removed.iter().any(|index| *index >= loop_data.insts.len()) {
+    if !remove_instruction_locations(
+        function,
+        &[candidate.iv_update, candidate.iv_latch, candidate.iv_init],
+    ) {
         return false;
     }
-    for index in removed {
-        loop_data.insts.remove(index);
-    }
-
-    let Some(init_block) = function.blocks.get_mut(candidate.iv_init.block) else {
-        return false;
-    };
-    if candidate.iv_init.index >= init_block.insts.len() {
-        return false;
-    }
-    init_block.insts.remove(candidate.iv_init.index);
     if let Some(source) = dead_zero_source {
         remove_dead_zero_chain(function, source);
     }

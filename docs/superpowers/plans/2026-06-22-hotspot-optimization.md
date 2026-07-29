@@ -523,6 +523,43 @@ Validation:
 - this is a correctness-invariant stage, not a runtime optimization; production
   Rust grows from `59844` to `59847` lines.
 
+## 2026-07-29 Machine Loop-Cursor Driver Consolidation
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct attribution
+baseline for this stage is `d74efcd fix(ssa): require loop-simplify
+boundaries`.
+
+Machine loop-control elimination is retained because its isolated removal
+regresses `many_mat_cal-2` by 95.8% and `many_mat_cal-3` by 31.8%. The
+implementation nevertheless repeated the full candidate/statistics/pressure
+transaction for the compact copy-latch loop and its regional branch-DAG
+generalization, and duplicated the same synchronized-cursor selection policy
+for self and split recurrences.
+
+Both copy-latch shapes now produce one `SplitLoopShape` stream and share one
+driver. That driver checks pressure over the complete shape region. A generic
+cursor selector preserves the existing policy—prefer any same-stride group
+over every singleton, then choose the lowest vreg—and guarded self-loop IV
+removal now uses the same cross-block, reverse-index instruction-removal
+transaction as the split rewrite. Dynamic-bound self-loop legality and
+constant-bound split legality remain separate.
+
+Admission and validation:
+
+- target metric: remove duplicate Machine loop plumbing while retaining all
+  control-IV eliminations and final code;
+- abort condition: any changed performance assembly, changed loop-cursor
+  boundary result, spill/frame growth, or more than 5% compile-time regression;
+- all 23 focused loop-cursor tests pass, including self, compact split,
+  regional DAG, live-out, side-entry, early-exit, call, address-step, and
+  pressure cases;
+- all 60 performance inputs pass verification and emit assembly byte-identical
+  to `d74efcd`; diagnostics report 69 eliminated control IVs across 24 cases;
+- three alternating 60-case compiler wall-time runs are
+  `1.54/1.54/1.55 s` for `d74efcd` versus `1.53/1.55/1.53 s` for the
+  candidate (median `1.54` versus `1.53 s`);
+- production Rust falls from `59847` to `59788` lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:
