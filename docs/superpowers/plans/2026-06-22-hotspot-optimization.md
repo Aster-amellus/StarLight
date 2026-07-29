@@ -738,6 +738,44 @@ Optimization admission and validation:
 - Docker functional and h_functional suites pass `100/100` and `40/40`;
 - production Rust falls from `59724` to `59714` lines.
 
+## 2026-07-30 Scalar Remainder for Factor-Four Jam
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct attribution
+baseline for this stage is `7a03ba4 refactor(mir): batch loop boundary
+normalization`.
+
+Both reduction and pointwise unroll-and-jam previously cloned a complete
+factor-two inner loop after the factor-four main loop. That loop could execute
+at most once and covered exactly two outer lanes; the preserved scalar loop was
+already the correctness fallback and could cover all zero-to-three remaining
+lanes. The separate pair path duplicated guard, preheader, inner header, body,
+latch, initializers, remapping, and cursor state for bounded cold work.
+
+The factor-four guards now branch directly to the original scalar loop when
+fewer than four lanes remain. The reduction domain still proves `j + 3` safe
+before forming the grouped lanes. The triangular pointwise form still evaluates
+its `j + 1`, `j + 2`, and `j + 3` guards sequentially, so no signed addition is
+speculated beyond a successful prior bound check. Boundary enumeration for
+trip counts zero through seven proves that `4 * groups + scalar_tail` covers
+each original iteration exactly once.
+
+Optimization admission and validation:
+
+- target metric: remove at least 150 physical production lines without more
+  than 2% median regression on either actually rewritten candidate family;
+- all 19 unroll-and-jam tests pass, including factor-four/scalar boundary CFG,
+  nonzero triangular starts, cursor legality, dependence, and pressure rejects;
+- all 60 performance inputs pass MIR/SSA/LIR verification; rewrite and rejection
+  counters are identical to `7a03ba4`;
+- only `h-10-01/02/03` and `many_mat_cal-1/2/3` change assembly; the former
+  lose 41 static instructions each and the latter lose 48 each;
+- five-batch, three-iteration QEMU SysY medians remain within noise for all six
+  rewrites: candidate/baseline ratios range from `-0.45%` to `+0.05%`;
+- the complete Rust test suite passes;
+- Docker functional and h_functional suites pass `100/100` and `40/40`;
+- production Rust falls by 168 physical lines and 144 `cloc` code lines, from
+  `54213` to `54069` code lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:

@@ -1220,9 +1220,6 @@ fn apply_reduction_candidate(
     let lane_two_accumulator = function.push_temp(MirType::I32);
     let lane_three_accumulator = function.push_temp(MirType::I32);
     let shared_value = function.push_temp(MirType::I32);
-    // The factor-two cleanup needs its own single-definition index. Reusing
-    // lane_one_index would make the later cursor coalescer reject both paths.
-    let cleanup_lane_one_index = function.push_temp(MirType::I32);
 
     let [
         group_header,
@@ -1230,11 +1227,6 @@ fn apply_reduction_candidate(
         group_inner_header,
         group_body,
         group_latch,
-        cleanup_header,
-        cleanup_preheader,
-        cleanup_inner_header,
-        cleanup_body,
-        cleanup_latch,
     ] = function
         .next_block_ids()
         .ok_or_else(|| CompileError::new("too many MIR blocks for unroll-and-jam"))?;
@@ -1277,29 +1269,6 @@ fn apply_reduction_candidate(
         lane_accumulate_sequences,
     );
 
-    let mut cleanup_map = LocalMap::default();
-    cleanup_map.insert(candidate.outer_induction, cleanup_lane_one_index);
-    cleanup_map.insert(candidate.accumulator, lane_one_accumulator);
-    let cleanup_lane_operands = vec![
-        candidate.lane_operand.clone(),
-        remap_operand(&candidate.lane_operand, &cleanup_map),
-    ];
-    let cleanup_accumulate_sequences = vec![
-        candidate.lane_zero_accumulate.clone(),
-        candidate
-            .lane_zero_accumulate
-            .iter()
-            .map(|statement| remap_statement(statement, &cleanup_map))
-            .collect(),
-    ];
-    let cleanup_body_statements = build_jammed_inner_body(
-        &candidate,
-        shared_value,
-        cleanup_lane_operands,
-        cleanup_accumulate_sequences,
-    );
-    let cleanup_lane_one_output = remap_statement(&candidate.output, &cleanup_map);
-
     let mut group_initializers = candidate.inner_initializers.clone();
     for accumulator in [
         lane_one_accumulator,
@@ -1311,11 +1280,10 @@ fn apply_reduction_candidate(
 
     // PERF: Four adjacent output columns share one C[row][k] load and one
     // inner branch while retaining four independent accumulator chains. For
-    // many_mat_cal-2 at T=411 this removes another 17,229,942 common loads and
-    // the same number of inner-loop control/update groups compared with the
-    // old factor-two form. A factor-two cleanup handles two remaining columns;
-    // the original step-one loop then handles the final 0..1 column without a
-    // cloned epilogue.
+    // For a large square reduction this removes approximately three quarters
+    // of the common loads and inner-loop control/update groups. The original
+    // step-one loop handles the bounded 0..3 lane remainder without a cloned
+    // epilogue.
     // The grouped induction starts at zero and advances by four. Its largest
     // reachable dispatch value is therefore at most i32::MAX - 3; a taken
     // `j + 3 < n` additionally proves the step-four update cannot overflow.
@@ -1336,7 +1304,7 @@ fn apply_reduction_candidate(
             ),
         ],
         copy_local(candidate.outer_condition),
-        cleanup_header,
+        candidate.outer_header,
         group_preheader,
     ));
     function
@@ -1364,47 +1332,6 @@ fn apply_reduction_candidate(
     function
         .blocks
         .push(BasicBlock::goto(lane_outputs, group_header));
-    function.blocks.push(BasicBlock::switch_bool(
-        vec![
-            assign_i32_add_const(cleanup_lane_one_index, candidate.outer_induction, 1),
-            assign_i32_binary(
-                candidate.outer_condition,
-                MirBinaryOp::Lt,
-                copy_local(cleanup_lane_one_index),
-                candidate.bound.clone(),
-            ),
-        ],
-        copy_local(candidate.outer_condition),
-        candidate.outer_header,
-        cleanup_preheader,
-    ));
-    let mut cleanup_initializers = candidate.inner_initializers.clone();
-    cleanup_initializers.push(assign_i32_const(lane_one_accumulator, 0));
-    function
-        .blocks
-        .push(BasicBlock::goto(cleanup_initializers, cleanup_inner_header));
-    function.blocks.push(BasicBlock::switch_bool(
-        candidate.inner_condition_statements,
-        copy_local(candidate.inner_condition),
-        cleanup_latch,
-        cleanup_body,
-    ));
-    function.blocks.push(BasicBlock::goto(
-        cleanup_body_statements,
-        cleanup_inner_header,
-    ));
-    function.blocks.push(BasicBlock::goto(
-        vec![
-            candidate.output,
-            cleanup_lane_one_output,
-            assign_i32_add_const(candidate.outer_update_temp, candidate.outer_induction, 2),
-            assign_copy(candidate.outer_induction, candidate.outer_update_temp),
-        ],
-        // The factor-four guard failed before entering this cleanup. After one
-        // pair advances `j` by two, `j + 1` is the already-proved-false
-        // `old_j + 3`, so this backedge can take the pair body at most once.
-        cleanup_header,
-    ));
 
     let Some(preheader) = function.blocks.get_mut(candidate.outer_preheader) else {
         return Err(CompileError::new(
@@ -1433,13 +1360,11 @@ fn apply_pointwise_candidate(
     let lane_one_index = function.push_temp(MirType::I32);
     let lane_two_index = function.push_temp(MirType::I32);
     let lane_three_index = function.push_temp(MirType::I32);
-    let cleanup_lane_one_index = function.push_temp(MirType::I32);
     let shared_value = function.push_temp(MirType::F32);
     // PERF: A[j + lane][i] is invariant in k. Materializing the four factors
     // in the grouped preheader turns the hot factor-four body from nine loads
     // into the intended five (four destination loads plus one shared B[i][k]
-    // load). The same four FPR temporaries are reused by the disjoint pair-tail
-    // path, keeping the pressure bound checked by the matcher exact.
+    // load).
     let lane_zero_factor = function.push_temp(MirType::F32);
     let lane_one_factor = function.push_temp(MirType::F32);
     let lane_two_factor = function.push_temp(MirType::F32);
@@ -1471,12 +1396,6 @@ fn apply_pointwise_candidate(
         group_inner_header,
         group_body,
         group_latch,
-        cleanup_header,
-        cleanup_lane_one_guard,
-        cleanup_preheader,
-        cleanup_inner_header,
-        cleanup_body,
-        cleanup_latch,
     ] = function
         .next_block_ids()
         .ok_or_else(|| CompileError::new("too many MIR blocks for pointwise unroll-and-jam"))?;
@@ -1493,15 +1412,12 @@ fn apply_pointwise_candidate(
         lane_two_factor,
         lane_three_factor,
     ];
-    let cleanup_lane_indices = [candidate.outer_induction, cleanup_lane_one_index];
-    let cleanup_lane_factors = [lane_zero_factor, lane_one_factor];
     let grouped_lane_addresses = [
         candidate.address,
         lane_one_address,
         lane_two_address,
         lane_three_address,
     ];
-    let cleanup_lane_addresses = [candidate.address, lane_one_address];
     let grouped_body_statements = build_pointwise_jammed_inner_body(
         &candidate,
         shared_value,
@@ -1509,14 +1425,6 @@ fn apply_pointwise_candidate(
         &grouped_lane_indices,
         &grouped_lane_factors,
         &grouped_lane_addresses,
-    );
-    let cleanup_body_statements = build_pointwise_jammed_inner_body(
-        &candidate,
-        shared_value,
-        common_cursor,
-        &cleanup_lane_indices,
-        &cleanup_lane_factors,
-        &cleanup_lane_addresses,
     );
     let mut grouped_initializers = vec![assign_local(
         common_cursor,
@@ -1533,21 +1441,6 @@ fn apply_pointwise_candidate(
         &grouped_lane_addresses,
     ));
     grouped_initializers.extend(candidate.inner_initializers.clone());
-    let mut cleanup_initializers = vec![assign_local(
-        common_cursor,
-        Rvalue::AddressOf(candidate.common_seed.clone()),
-    )];
-    cleanup_initializers.extend(build_pointwise_factor_materializations(
-        &candidate,
-        &cleanup_lane_indices,
-        &cleanup_lane_factors,
-    ));
-    cleanup_initializers.extend(build_pointwise_address_initializers(
-        &candidate,
-        &cleanup_lane_indices,
-        &cleanup_lane_addresses,
-    ));
-    cleanup_initializers.extend(candidate.inner_initializers.clone());
 
     // PERF: Four adjacent destination rows share one B[i][k] load and one hot
     // inner-loop branch. The extra staged row guards execute once per group,
@@ -1596,7 +1489,7 @@ fn apply_pointwise_candidate(
             ),
         ],
         copy_local(candidate.outer_condition),
-        cleanup_header,
+        candidate.outer_header,
         group_lane_three_guard,
     ));
     function.blocks.push(BasicBlock::switch_bool(
@@ -1610,7 +1503,7 @@ fn apply_pointwise_candidate(
             ),
         ],
         copy_local(candidate.outer_condition),
-        cleanup_header,
+        candidate.outer_header,
         group_preheader,
     ));
     function
@@ -1636,51 +1529,6 @@ fn apply_pointwise_candidate(
             assign_copy(candidate.outer_induction, candidate.outer_update_temp),
         ],
         group_header,
-    ));
-    function.blocks.push(BasicBlock::switch_bool(
-        vec![assign_i32_binary(
-            candidate.outer_condition,
-            MirBinaryOp::Lt,
-            copy_local(candidate.outer_induction),
-            candidate.bound.clone(),
-        )],
-        copy_local(candidate.outer_condition),
-        candidate.outer_header,
-        cleanup_lane_one_guard,
-    ));
-    function.blocks.push(BasicBlock::switch_bool(
-        vec![
-            assign_i32_add_const(cleanup_lane_one_index, candidate.outer_induction, 1),
-            assign_i32_binary(
-                candidate.outer_condition,
-                MirBinaryOp::Lt,
-                copy_local(cleanup_lane_one_index),
-                candidate.bound.clone(),
-            ),
-        ],
-        copy_local(candidate.outer_condition),
-        candidate.outer_header,
-        cleanup_preheader,
-    ));
-    function
-        .blocks
-        .push(BasicBlock::goto(cleanup_initializers, cleanup_inner_header));
-    function.blocks.push(BasicBlock::switch_bool(
-        candidate.inner_condition_statements,
-        copy_local(candidate.inner_condition),
-        cleanup_latch,
-        cleanup_body,
-    ));
-    function.blocks.push(BasicBlock::goto(
-        cleanup_body_statements,
-        cleanup_inner_header,
-    ));
-    function.blocks.push(BasicBlock::goto(
-        vec![
-            assign_i32_add_const(candidate.outer_update_temp, candidate.outer_induction, 2),
-            assign_copy(candidate.outer_induction, candidate.outer_update_temp),
-        ],
-        cleanup_header,
     ));
 
     let Some(preheader) = function.blocks.get_mut(candidate.outer_preheader) else {

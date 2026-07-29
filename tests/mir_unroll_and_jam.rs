@@ -623,7 +623,7 @@ fn operand_is_adjacent_from_deref(operand: &Operand, ptr: LocalId) -> bool {
     )
 }
 
-fn assert_grouped_dispatch_and_cleanup(
+fn assert_grouped_dispatch_and_scalar_tail(
     function: &MirFunction,
     induction: LocalId,
     scalar_header: BasicBlockId,
@@ -647,33 +647,13 @@ fn assert_grouped_dispatch_and_cleanup(
         }
     }
 
-    let Some((_group_header, cleanup_header, _group_preheader, bound)) = group_guard else {
+    let Some((_group_header, fallback, _group_preheader, bound)) = group_guard else {
         panic!("missing grouped guard in the form j + 3 < bound");
     };
-
-    let Some(cleanup_block) = function.blocks.get(cleanup_header) else {
-        panic!("missing factor-two cleanup header");
-    };
-    let cleanup_dispatch = add_defs(cleanup_block)
-        .into_iter()
-        .filter(|add| add.base == induction && add.amount == 1)
-        .find_map(|add| {
-            less_than_defs(cleanup_block)
-                .into_iter()
-                .find(|comparison| comparison.lhs == add.destination)
-                .and_then(|comparison| {
-                    switch_targets_on(cleanup_block, comparison.destination)
-                        .map(|targets| (targets, comparison.rhs))
-                })
-        });
-    let Some(((cleanup_false_target, _cleanup_preheader), cleanup_bound)) = cleanup_dispatch else {
-        panic!("missing factor-two cleanup guard in the form j + 1 < bound");
-    };
     assert_eq!(
-        cleanup_false_target, scalar_header,
-        "a failed factor-two guard must enter the preserved scalar loop"
+        fallback, scalar_header,
+        "a failed factor-four guard must enter the preserved scalar loop"
     );
-    assert_eq!(cleanup_bound, bound);
 
     let Some(scalar_header_block) = function.blocks.get(scalar_header) else {
         panic!("missing scalar cleanup header");
@@ -685,18 +665,17 @@ fn assert_grouped_dispatch_and_cleanup(
         "scalar cleanup must retain the original j < bound condition"
     );
 
-    // The three structural guards define a factor-4 main loop, factor-2
-    // cleanup, and scalar cleanup. Enumerating the boundary trip counts proves
-    // that they neither skip nor duplicate iterations.
+    // The factor-four guard and preserved scalar loop partition every boundary
+    // trip count without skipping or duplicating an iteration.
     let expected = [
-        (0, 0, 0),
-        (0, 0, 1),
-        (0, 1, 0),
-        (0, 1, 1),
-        (1, 0, 0),
-        (1, 0, 1),
-        (1, 1, 0),
-        (1, 1, 1),
+        (0, 0),
+        (0, 1),
+        (0, 2),
+        (0, 3),
+        (1, 0),
+        (1, 1),
+        (1, 2),
+        (1, 3),
     ];
     for (trip_count, expected_partition) in (0..=7).zip(expected) {
         let mut j = 0;
@@ -705,22 +684,17 @@ fn assert_grouped_dispatch_and_cleanup(
             j += 4;
             groups += 1;
         }
-        let mut pairs = 0;
-        while j + 1 < trip_count {
-            j += 2;
-            pairs += 1;
-        }
         let mut scalar_tail = 0;
         while j < trip_count {
             j += 1;
             scalar_tail += 1;
         }
-        assert_eq!((groups, pairs, scalar_tail), expected_partition);
-        assert_eq!(groups * 4 + pairs * 2 + scalar_tail, trip_count);
+        assert_eq!((groups, scalar_tail), expected_partition);
+        assert_eq!(groups * 4 + scalar_tail, trip_count);
     }
 }
 
-fn assert_pointwise_factor_four_pair_scalar_cfg(function: &MirFunction) {
+fn assert_pointwise_factor_four_scalar_cfg(function: &MirFunction) {
     let Some((group_latch, induction, group_header)) =
         function.blocks.iter().find_map(|(block_id, block)| {
             let Terminator::Goto(group_header) = block.terminator else {
@@ -777,12 +751,16 @@ fn assert_pointwise_factor_four_pair_scalar_cfg(function: &MirFunction) {
         "zero-or-one remaining row must enter the preserved scalar loop"
     );
 
-    let Some((lane_two, lane_two_bound, cleanup_header, group_lane_three_guard)) =
+    let Some((lane_two, lane_two_bound, lane_two_false, group_lane_three_guard)) =
         successor_guard(group_lane_two_guard, lane_one)
     else {
         panic!("factor-four dispatch must guard j + 2 < bound");
     };
     assert_eq!(lane_two_bound, bound);
+    assert_eq!(
+        lane_two_false, scalar_header,
+        "two remaining rows must enter the preserved scalar loop"
+    );
     let Some((_lane_three, lane_three_bound, lane_three_false, group_preheader)) =
         successor_guard(group_lane_three_guard, lane_two)
     else {
@@ -790,8 +768,8 @@ fn assert_pointwise_factor_four_pair_scalar_cfg(function: &MirFunction) {
     };
     assert_eq!(lane_three_bound, bound);
     assert_eq!(
-        lane_three_false, cleanup_header,
-        "two-or-three remaining rows must enter the factor-two cleanup"
+        lane_three_false, scalar_header,
+        "three remaining rows must enter the preserved scalar loop"
     );
 
     let Some(group_inner_header) = function.blocks.get(group_preheader).and_then(|block| {
@@ -826,65 +804,6 @@ fn assert_pointwise_factor_four_pair_scalar_cfg(function: &MirFunction) {
         function.blocks.get(group_body).map(|block| &block.terminator),
         Some(Terminator::Goto(target)) if *target == group_inner_header
     ));
-
-    let Some((cleanup_bound, cleanup_false, cleanup_lane_one_guard)) =
-        guarded_targets(cleanup_header, induction)
-    else {
-        panic!("factor-two cleanup must guard j < bound");
-    };
-    assert_eq!(cleanup_bound, bound);
-    assert_eq!(cleanup_false, scalar_header);
-    let Some((_cleanup_lane_one, cleanup_lane_bound, cleanup_lane_false, cleanup_preheader)) =
-        successor_guard(cleanup_lane_one_guard, induction)
-    else {
-        panic!("factor-two cleanup must guard j + 1 < bound");
-    };
-    assert_eq!(cleanup_lane_bound, bound);
-    assert_eq!(
-        cleanup_lane_false, scalar_header,
-        "the final single row must enter the preserved scalar loop"
-    );
-
-    let Some(cleanup_inner_header) = function.blocks.get(cleanup_preheader).and_then(|block| {
-        let Terminator::Goto(target) = block.terminator else {
-            return None;
-        };
-        Some(target)
-    }) else {
-        panic!("factor-two preheader must enter its inner loop");
-    };
-    let Some((cleanup_latch, cleanup_body)) =
-        function
-            .blocks
-            .get(cleanup_inner_header)
-            .and_then(|block| match block.terminator {
-                Terminator::SwitchBool {
-                    false_target,
-                    true_target,
-                    ..
-                } => Some((false_target, true_target)),
-                _ => None,
-            })
-    else {
-        panic!("factor-two inner header must branch to its body and latch");
-    };
-    assert_eq!(
-        function.blocks.get(cleanup_body).map(f32_store_count),
-        Some(2)
-    );
-    assert!(matches!(
-        function.blocks.get(cleanup_body).map(|block| &block.terminator),
-        Some(Terminator::Goto(target)) if *target == cleanup_inner_header
-    ));
-    assert!(
-        function.blocks.get(cleanup_latch).is_some_and(|block| {
-            add_defs(block)
-                .into_iter()
-                .any(|add| add.base == induction && add.amount == 2)
-                && block.terminator == Terminator::Goto(cleanup_header)
-        }),
-        "the factor-two latch must return to cleanup before scalar fallback"
-    );
 
     let Some((scalar_bound, _scalar_exit, scalar_preheader)) =
         guarded_targets(scalar_header, induction)
@@ -982,7 +901,7 @@ fn unroll_and_jam_groups_four_exact_affine_lanes_and_keeps_scalar_tail() {
 
     assert_ne!(grouped_latch_id, scalar_latch_id);
     assert_eq!(indexed_write_count(grouped_latch), 4);
-    assert_grouped_dispatch_and_cleanup(function, induction, scalar_header);
+    assert_grouped_dispatch_and_scalar_tail(function, induction, scalar_header);
 }
 
 #[test]
@@ -1011,8 +930,8 @@ fn loop_reduce_coalesces_grouped_lane_cursors_after_unroll_and_jam() {
         reduce_ctx
             .stats
             .counter("loop-reduce", "constant_prefix_cursors_coalesced"),
-        4,
-        "three grouped lanes and the factor-two cleanup must share row cursors"
+        3,
+        "the three grouped lanes must share row cursors"
     );
     // The full nested adjacent-column cursor shadows the recursively
     // discovered A[k][0] base cursor. Loop reduction must prune that parent
@@ -1169,16 +1088,16 @@ fn loop_reduce_does_not_coalesce_when_prefix_base_changes_before_seed() {
     assert_eq!(
         ctx.stats
             .counter("loop-reduce", "constant_prefix_cursors_coalesced"),
-        1,
-        "the group must be invalidated while the independent factor-two cleanup remains"
+        0,
+        "changing the grouped prefix base must invalidate the whole group"
     );
 }
 
 #[test]
 fn loop_reduce_uses_exact_rv64_memory_immediate_bounds() {
-    // Group lane one/two and the factor-two cleanup remain representable in
-    // every case. Only the mutated last group lane crosses the byte edge.
-    for (offset, expected_coalesced) in [(-512, 4), (511, 4), (512, 3)] {
+    // Group lane one/two remain representable in every case. Only the mutated
+    // last group lane crosses the byte edge.
+    for (offset, expected_coalesced) in [(-512, 3), (511, 3), (512, 2)] {
         let mut program = prepare_program(EXACT_NEST);
         let jam_ctx = run_unroll_and_jam(&mut program);
         assert_eq!(jam_ctx.stats.counter("loop-unroll-and-jam", "rewrites"), 1);
@@ -1536,13 +1455,13 @@ fn unroll_and_jam_rejects_triangular_pointwise_lane_private_live_out() {
 }
 
 #[test]
-fn unroll_and_jam_keeps_pair_and_scalar_tails_for_triangular_pointwise_rows() {
+fn unroll_and_jam_keeps_scalar_tail_for_triangular_pointwise_rows() {
     let mut program = prepare_update_store_program(TRIANGULAR_POINTWISE_NEST);
     let ctx = run_unroll_and_jam(&mut program);
     assert_eq!(ctx.stats.counter("loop-unroll-and-jam", "rewrites"), 1);
 
     let function = function_named(&program, "kernel");
-    assert_pointwise_factor_four_pair_scalar_cfg(function);
+    assert_pointwise_factor_four_scalar_cfg(function);
     let grouped_lane_counts = function
         .blocks
         .iter()
@@ -1556,12 +1475,12 @@ fn unroll_and_jam_keeps_pair_and_scalar_tails_for_triangular_pointwise_rows() {
         "the main path must cover four adjacent rows"
     );
     assert!(
-        grouped_lane_counts.contains(&2),
-        "an exact factor-two cleanup must cover two remaining rows"
+        grouped_lane_counts.contains(&1),
+        "the original scalar loop must cover the zero-to-three row tail"
     );
     assert!(
-        grouped_lane_counts.contains(&1),
-        "the original scalar loop must cover the final zero-or-one row tail"
+        !grouped_lane_counts.contains(&2),
+        "the bounded remainder must not clone a second inner loop"
     );
     assert!(
         function
@@ -1569,13 +1488,6 @@ fn unroll_and_jam_keeps_pair_and_scalar_tails_for_triangular_pointwise_rows() {
             .iter()
             .any(|(_, block)| { add_defs(block).into_iter().any(|add| add.amount == 4) }),
         "the grouped outer latch must advance by four"
-    );
-    assert!(
-        function
-            .blocks
-            .iter()
-            .any(|(_, block)| { add_defs(block).into_iter().any(|add| add.amount == 2) }),
-        "the cleanup outer latch must advance by two"
     );
     if let Err(err) = verify_mir_program(&program) {
         panic!("triangular tail MIR failed verification: {err}");

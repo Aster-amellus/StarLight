@@ -1200,9 +1200,9 @@ RISC-V backend: target-specific peephole and ABI lowering
 - `LoopUnrollAndJam` / `loop-unroll-and-jam`：对严格的两层矩形 i32
   multiply-accumulate nest，主路径把相邻四个外层输出 lane 合并到同一个
   inner loop。四条 lane 共享一个只读输入 load 和一个 inner branch，各自保留
-  独立 accumulator，product/add temp 则在 lane 间复用。factor-4 guard 失败后先
-  进入一次 factor-2 cleanup，最后由原 step-1 loop 处理 0..1 个剩余输出；因为
-  factor-2 路径入口已知 `j + 3 >= bound`，它执行一对后不会再进入。
+  独立 accumulator，product/add temp 则在 lane 间复用。factor-4 guard 失败后
+  直接回到原 step-1 loop 处理 0..3 个剩余输出；不再为至多执行一次的 pair tail
+  克隆完整 inner-loop CFG。
   该 pass 只接受从 0 开始、单位步长、
   同一 loop-invariant bound，以及 flattened affine offset 满足
   `C[row][k] * A[k][j] -> A[row][j]` 依赖关系的访问；它不依赖源码数组 rank。
@@ -1217,7 +1217,7 @@ RISC-V backend: target-specific peephole and ABI lowering
   记录 control/body/latch/scalar/dependence/pressure 拒绝原因。该 pass 还接受严格
   三角域 `j=i+1`、共享 `k` 上界的 pointwise row update：四个相邻 `j` lane 共享
   `B[i][k]` load 和 inner-loop control，各自保留 `A[j][i]` factor、destination
-  cursor 与 store；factor-4 后同样有 factor-2 cleanup 和原 scalar tail。其访问
+  cursor 与 store；factor-4 后同样复用原 scalar loop 完成余数。其访问
   合同同样基于 rank-independent affine element offset，source/destination 与
   factor 可以有不同的静态 row stride。精确
   AliasFacts 必须证明 factor 对象与 source/destination 对象分离，并证明同一对象的
@@ -1262,7 +1262,7 @@ RISC-V backend: target-specific peephole and ABI lowering
   构造整数地址等式，并用系数 GCD 不整除常数项证明该等式无整数解；不能证明时
   保守拒绝。该检查只提供充分的 no-alias 证明，不把 affine 表示本身当作重排许可。
   rewrite 使用共享的 scalar assignment 与 `BasicBlock::{goto,switch_bool}` 构造器，
-  让 factor-four、pair tail 的 CFG 编排直接表达控制目标，不再重复展开 MIR 字段；
+  让 factor-four CFG 编排直接表达控制目标，不再重复展开 MIR 字段；
 - `LocalAccessCounts` 在 `mir::core::visit` 中统一统计 direct local 的函数级
   definition/use 次数，明确把 indexed write 视为内存定义而不是地址 local 的定义。
   branchless reduction、carried-store forwarding 和 stencil versioning 共享该事实；
