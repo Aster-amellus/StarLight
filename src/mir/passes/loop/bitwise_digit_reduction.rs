@@ -151,16 +151,11 @@ fn optimize_function(
     analyses: &AnalysisSnapshot,
     counters: &mut PassCounters,
 ) -> Result<ChangeSet, CompileError> {
-    let mut seen_headers = HashSet::new();
     let mut occupied_blocks = HashSet::new();
     let mut candidates = Vec::new();
 
     for natural_loop in &analyses.loops().loops {
         counters.inc("loops_seen");
-        if !seen_headers.insert(natural_loop.header) {
-            continue;
-        }
-
         if has_body_side_entry(function, analyses, natural_loop) {
             counters.reject(Reject::SideEntry);
             continue;
@@ -171,14 +166,7 @@ fn optimize_function(
         };
         counters.inc("candidates_seen");
 
-        if analyses
-            .loops()
-            .loops
-            .iter()
-            .filter(|other| other.header == natural_loop.header)
-            .count()
-            != 1
-        {
+        if natural_loop.unique_latch().is_none() {
             counters.reject(Reject::MultipleLatches);
             continue;
         }
@@ -220,10 +208,13 @@ fn has_body_side_entry(
     analyses: &AnalysisSnapshot,
     natural_loop: &NaturalLoop,
 ) -> bool {
-    if natural_loop.header == natural_loop.latch {
+    let Some(latch) = natural_loop.unique_latch() else {
+        return false;
+    };
+    if natural_loop.header == latch {
         return false;
     }
-    let Some(body) = function.blocks.get(natural_loop.latch) else {
+    let Some(body) = function.blocks.get(latch) else {
         return false;
     };
     // Restrict the diagnostic to the same exact digit-body prefilter so an
@@ -242,7 +233,7 @@ fn has_body_side_entry(
             .filter(|statement| is_binary_statement(statement, MirBinaryOp::Div))
             .count()
             == 2
-        && analyses.cfg().predecessors(natural_loop.latch) != [natural_loop.header]
+        && analyses.cfg().predecessors(latch) != [natural_loop.header]
 }
 
 fn has_structural_candidate(function: &MirFunction) -> bool {
@@ -269,11 +260,12 @@ fn discover_candidate(
     analyses: &AnalysisSnapshot,
     natural_loop: &NaturalLoop,
 ) -> Option<Candidate> {
-    if natural_loop.blocks.len() != 2 || natural_loop.header == natural_loop.latch {
+    let latch = natural_loop.unique_latch()?;
+    if natural_loop.blocks.len() != 2 || natural_loop.header == latch {
         return None;
     }
     let header = function.blocks.get(natural_loop.header)?;
-    let body_id = natural_loop.latch;
+    let body_id = latch;
     let body = function.blocks.get(body_id)?;
     if !natural_loop.blocks.contains(&natural_loop.header)
         || !natural_loop.blocks.contains(&body_id)

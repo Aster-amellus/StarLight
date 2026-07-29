@@ -94,12 +94,6 @@ fn optimize_function_with_analyses(
         if !is_innermost_loop(loops, natural_loop) {
             counters.inc("rejected_non_innermost");
         } else {
-            let has_unique_loop_header = loops
-                .loops
-                .iter()
-                .filter(|candidate| candidate.header == natural_loop.header)
-                .count()
-                == 1;
             changed |= optimize_loop(
                 function,
                 cfg,
@@ -107,7 +101,7 @@ fn optimize_function_with_analyses(
                 range,
                 scev,
                 natural_loop,
-                has_unique_loop_header,
+                natural_loop.unique_latch().is_some(),
                 counters,
             )?;
         }
@@ -380,6 +374,10 @@ fn reduce_scalar_multiplications(
     natural_loop: &NaturalLoop,
     counters: &mut PassCounters,
 ) -> Result<bool, CompileError> {
+    let Some(latch) = natural_loop.unique_latch() else {
+        counters.inc("scalar_rejected_no_latch");
+        return Ok(false);
+    };
     let Some(preheader) = unique_goto_preheader(function, cfg, natural_loop) else {
         counters.inc("scalar_rejected_no_preheader");
         return Ok(false);
@@ -396,7 +394,7 @@ fn reduce_scalar_multiplications(
 
     let def_counts = loop_local_def_counts(function, &loop_blocks)?;
     let add_recs = scev
-        .loop_add_recs(natural_loop.header, natural_loop.latch)
+        .loop_add_recs(natural_loop.header, latch)
         .cloned()
         .collect::<Vec<_>>();
     let mut candidates = Vec::new();
@@ -420,7 +418,7 @@ fn reduce_scalar_multiplications(
     // recurrence is admitted only when its temporary has one loop definition
     // and every use follows that definition in the same block, so it adds one
     // live scalar without creating a loop phi or cross-block lifetime.
-    apply_scalar_recurrences(function, preheader, natural_loop.latch, &candidates)?;
+    apply_scalar_recurrences(function, preheader, latch, &candidates)?;
     counters.add("scalar_candidates_applied", candidates.len());
     Ok(true)
 }

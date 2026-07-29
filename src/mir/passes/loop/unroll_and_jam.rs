@@ -245,6 +245,8 @@ fn match_reduction_candidate(
     outer_loop: &NaturalLoop,
     inner_loop: &NaturalLoop,
 ) -> Result<ReductionCandidate, Reject> {
+    let outer_latch = outer_loop.unique_latch().ok_or(Reject::ControlShape)?;
+    let inner_latch = inner_loop.unique_latch().ok_or(Reject::ControlShape)?;
     let cfg = analyses.cfg();
     let outer_preheader =
         unique_goto_preheader(function, cfg, outer_loop).ok_or(Reject::ControlShape)?;
@@ -259,14 +261,14 @@ fn match_reduction_candidate(
         .ok_or(Reject::ControlShape)?;
 
     if outer_guard.body != inner_preheader
-        || inner_guard.exit != outer_loop.latch
-        || inner_loop.latch != inner_guard.body
+        || inner_guard.exit != outer_latch
+        || inner_latch != inner_guard.body
         || !matches!(
-            function.blocks.get(inner_loop.latch).map(|block| &block.terminator),
+            function.blocks.get(inner_latch).map(|block| &block.terminator),
             Some(Terminator::Goto(target)) if *target == inner_loop.header
         )
         || !matches!(
-            function.blocks.get(outer_loop.latch).map(|block| &block.terminator),
+            function.blocks.get(outer_latch).map(|block| &block.terminator),
             Some(Terminator::Goto(target)) if *target == outer_loop.header
         )
     {
@@ -279,10 +281,10 @@ fn match_reduction_candidate(
         outer_loop.header,
         inner_preheader,
         inner_loop.header,
-        inner_loop.latch,
-        outer_loop.latch,
+        inner_latch,
+        outer_latch,
     ]);
-    let expected_inner = HashSet::from([inner_loop.header, inner_loop.latch]);
+    let expected_inner = HashSet::from([inner_loop.header, inner_latch]);
     if outer_blocks != expected_outer || inner_blocks != expected_inner {
         return Err(Reject::NestShape);
     }
@@ -301,20 +303,10 @@ fn match_reduction_candidate(
     let (inner_initializers, accumulator) =
         match_inner_initializers(function, inner_preheader, inner_guard.induction)
             .ok_or(Reject::InitializerShape)?;
-    let body = match_inner_body(
-        function,
-        inner_loop.latch,
-        inner_guard.induction,
-        accumulator,
-    )
-    .ok_or(Reject::BodyShape)?;
-    let latch = match_outer_latch(
-        function,
-        outer_loop.latch,
-        outer_guard.induction,
-        accumulator,
-    )
-    .ok_or(Reject::LatchShape)?;
+    let body = match_inner_body(function, inner_latch, inner_guard.induction, accumulator)
+        .ok_or(Reject::BodyShape)?;
+    let latch = match_outer_latch(function, outer_latch, outer_guard.induction, accumulator)
+        .ok_or(Reject::LatchShape)?;
 
     // Splitting adjacent columns creates lane-private scalar state. The grouped
     // path leaves the original locals holding lane zero, whereas scalar
@@ -401,6 +393,9 @@ fn looks_like_pointwise_kernel(
     outer_loop: &NaturalLoop,
     inner_loop: &NaturalLoop,
 ) -> bool {
+    let Some(inner_latch) = inner_loop.unique_latch() else {
+        return false;
+    };
     let cfg = analyses.cfg();
     let Some(inner_preheader) = unique_goto_preheader(function, cfg, inner_loop) else {
         return false;
@@ -415,7 +410,7 @@ fn looks_like_pointwise_kernel(
     if !initializer_matches || !outer_loop.blocks.contains(&inner_preheader) {
         return false;
     }
-    function.blocks.get(inner_loop.latch).is_some_and(|block| {
+    function.blocks.get(inner_latch).is_some_and(|block| {
         block.statements.iter().any(|statement| {
             matches!(
                 statement,
@@ -463,6 +458,8 @@ fn match_pointwise_candidate(
     outer_loop: &NaturalLoop,
     inner_loop: &NaturalLoop,
 ) -> Result<PointwiseCandidate, Reject> {
+    let outer_latch = outer_loop.unique_latch().ok_or(Reject::ControlShape)?;
+    let inner_latch = inner_loop.unique_latch().ok_or(Reject::ControlShape)?;
     let cfg = analyses.cfg();
     let nest = analyses.loop_nest();
     if nest.parent(inner_id) != Some(outer_id) {
@@ -492,14 +489,14 @@ fn match_pointwise_candidate(
         .ok_or(Reject::ControlShape)?;
 
     if outer_guard.body != inner_preheader
-        || inner_guard.exit != outer_loop.latch
-        || inner_loop.latch != inner_guard.body
+        || inner_guard.exit != outer_latch
+        || inner_latch != inner_guard.body
         || !matches!(
-            function.blocks.get(inner_loop.latch).map(|block| &block.terminator),
+            function.blocks.get(inner_latch).map(|block| &block.terminator),
             Some(Terminator::Goto(target)) if *target == inner_loop.header
         )
         || !matches!(
-            function.blocks.get(outer_loop.latch).map(|block| &block.terminator),
+            function.blocks.get(outer_latch).map(|block| &block.terminator),
             Some(Terminator::Goto(target)) if *target == outer_loop.header
         )
     {
@@ -512,10 +509,10 @@ fn match_pointwise_candidate(
         outer_loop.header,
         inner_preheader,
         inner_loop.header,
-        inner_loop.latch,
-        outer_loop.latch,
+        inner_latch,
+        outer_latch,
     ]);
-    let expected_inner = HashSet::from([inner_loop.header, inner_loop.latch]);
+    let expected_inner = HashSet::from([inner_loop.header, inner_latch]);
     if outer_blocks != expected_outer || inner_blocks != expected_inner {
         return Err(Reject::NestShape);
     }
@@ -540,10 +537,10 @@ fn match_pointwise_candidate(
     let inner_initializers =
         match_pointwise_inner_initializers(function, inner_preheader, inner_guard.induction)
             .ok_or(Reject::InitializerShape)?;
-    let body = match_pointwise_body(function, inner_loop.latch, inner_guard.induction)
+    let body = match_pointwise_body(function, inner_latch, inner_guard.induction)
         .ok_or(Reject::BodyShape)?;
     let outer_update_temp =
-        match_pointwise_outer_latch(function, outer_loop.latch, outer_guard.induction)
+        match_pointwise_outer_latch(function, outer_latch, outer_guard.induction)
             .ok_or(Reject::LatchShape)?;
 
     if lane_private_value_is_read_after_loop(

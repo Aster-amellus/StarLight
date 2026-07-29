@@ -68,14 +68,7 @@ fn optimize_function(
             counters.reject(CallCseReject::NestedLoop);
             continue;
         }
-        if analyses
-            .loops()
-            .loops
-            .iter()
-            .filter(|candidate| candidate.header == natural_loop.header)
-            .count()
-            != 1
-        {
+        if natural_loop.unique_latch().is_none() {
             counters.reject(CallCseReject::MultipleLatches);
             continue;
         }
@@ -112,6 +105,9 @@ fn prove_rewrite(
     natural_loop: &NaturalLoop,
     pure: &BTreeSet<u32>,
 ) -> Result<CallCseRewrite, CallCseProofError> {
+    let latch = natural_loop
+        .unique_latch()
+        .ok_or(CallCseReject::MultipleLatches)?;
     let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
     let preheader = unique_goto_preheader(function, analyses.cfg(), natural_loop)
         .ok_or(CallCseReject::MissingPreheader)?;
@@ -200,15 +196,15 @@ fn prove_rewrite(
     let header_predecessors = analyses.cfg().predecessors(natural_loop.header);
     if header_predecessors.len() != 2
         || !header_predecessors.contains(&preheader)
-        || !header_predecessors.contains(&natural_loop.latch)
+        || !header_predecessors.contains(&latch)
         || !matches!(
-            function.blocks.get(natural_loop.latch),
+            function.blocks.get(latch),
             Some(BasicBlock {
                 terminator: Terminator::Goto(target),
                 ..
             }) if *target == natural_loop.header
         )
-        || !analyses.dom().dominates(call_block_id, natural_loop.latch)
+        || !analyses.dom().dominates(call_block_id, latch)
     {
         return Err(CallCseReject::BackedgeShape.into());
     }

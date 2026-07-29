@@ -65,9 +65,12 @@ fn outside_loop_reachability(
 }
 
 pub(super) fn is_supported_latch(function: &MirFunction, natural_loop: &NaturalLoop) -> bool {
+    let Some(latch) = natural_loop.unique_latch() else {
+        return false;
+    };
     function
         .blocks
-        .get(natural_loop.latch)
+        .get(latch)
         .map(|block| match &block.terminator {
             Terminator::Goto(target) => *target == natural_loop.header,
             Terminator::SwitchBool {
@@ -105,13 +108,16 @@ pub(super) fn proves_minimum_unit_trip_count(
     induction: LocalId,
     minimum_trips: usize,
 ) -> bool {
+    let Some(latch) = natural_loop.unique_latch() else {
+        return false;
+    };
     let Some(add_rec) = scev.add_rec(natural_loop.header, induction) else {
         return false;
     };
     let ScevValue::ConstI32(start) = add_rec.start else {
         return false;
     };
-    if add_rec.latch != natural_loop.latch || add_rec.step != 1 {
+    if add_rec.latch != latch || add_rec.step != 1 {
         return false;
     }
     let Some(preheader_block) = function.blocks.get(preheader) else {
@@ -133,7 +139,7 @@ pub(super) fn proves_minimum_unit_trip_count(
         return false;
     }
 
-    if natural_loop.header != natural_loop.latch
+    if natural_loop.header != latch
         && guard_proves_minimum_trips(
             function,
             cfg,
@@ -155,7 +161,7 @@ pub(super) fn proves_minimum_unit_trip_count(
         cfg,
         range,
         natural_loop,
-        natural_loop.latch,
+        latch,
         induction,
         start,
         1,

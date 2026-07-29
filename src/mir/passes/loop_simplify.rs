@@ -1,7 +1,5 @@
-use std::collections::HashSet;
-
 use crate::error::CompileError;
-use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo};
+use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, NaturalLoop};
 use crate::mir::core::cfg::{EdgeRef, replace_edge_slot, terminator_edges};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -36,12 +34,6 @@ impl LoopSimplifyChanges {
     fn changed(&self) -> bool {
         self.preheaders != 0 || self.latches != 0 || self.dedicated_exits != 0
     }
-}
-
-#[derive(Debug)]
-struct LoopRegion {
-    header: BasicBlockId,
-    blocks: HashSet<BasicBlockId>,
 }
 
 impl MirPass for LoopSimplify {
@@ -87,10 +79,11 @@ fn simplify_function(function: &mut MirFunction) -> Result<LoopSimplifyChanges, 
         let cfg = Cfg::new(function);
         let doms = DominatorTree::new(function, &cfg);
         let loops = LoopInfo::new(function, &cfg, &doms);
-        let regions = loop_regions(&loops);
+        let mut regions = loops.loops.iter().collect::<Vec<_>>();
+        regions.sort_by_key(|region| (region.blocks.len(), region.header.raw()));
         let mut change = None;
 
-        for region in &regions {
+        for region in regions {
             if ensure_unique_preheader(function, region)? {
                 change = Some(LoopSimplifyChange::Preheader);
                 break;
@@ -112,28 +105,9 @@ fn simplify_function(function: &mut MirFunction) -> Result<LoopSimplifyChanges, 
     }
 }
 
-fn loop_regions(loops: &LoopInfo) -> Vec<LoopRegion> {
-    let mut regions = Vec::<LoopRegion>::new();
-    for natural_loop in &loops.loops {
-        if let Some(region) = regions
-            .iter_mut()
-            .find(|region| region.header == natural_loop.header)
-        {
-            region.blocks.extend(natural_loop.blocks.iter().copied());
-        } else {
-            regions.push(LoopRegion {
-                header: natural_loop.header,
-                blocks: natural_loop.blocks.iter().copied().collect(),
-            });
-        }
-    }
-    regions.sort_by_key(|region| (region.blocks.len(), region.header.raw()));
-    regions
-}
-
 fn ensure_unique_preheader(
     function: &mut MirFunction,
-    region: &LoopRegion,
+    region: &NaturalLoop,
 ) -> Result<bool, CompileError> {
     let incoming = incoming_edges(function, region.header)?
         .into_iter()
@@ -168,7 +142,7 @@ fn ensure_unique_preheader(
 
 fn ensure_unique_latch(
     function: &mut MirFunction,
-    region: &LoopRegion,
+    region: &NaturalLoop,
 ) -> Result<bool, CompileError> {
     let backedges = incoming_edges(function, region.header)?
         .into_iter()
@@ -193,7 +167,7 @@ fn ensure_unique_latch(
 fn ensure_dedicated_exit(
     function: &mut MirFunction,
     cfg: &Cfg,
-    region: &LoopRegion,
+    region: &NaturalLoop,
 ) -> Result<bool, CompileError> {
     let mut exits = Vec::<(BasicBlockId, Vec<EdgeRef>)>::new();
     for block_id in &region.blocks {

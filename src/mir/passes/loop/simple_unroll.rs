@@ -140,17 +140,18 @@ fn match_candidate(
     analyses: &AnalysisSnapshot,
     natural_loop: &NaturalLoop,
 ) -> Option<Candidate> {
-    if natural_loop.header == natural_loop.latch {
+    let latch_id = natural_loop.unique_latch()?;
+    if natural_loop.header == latch_id {
         return None;
     }
     let blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
-    if blocks != HashSet::from([natural_loop.header, natural_loop.latch]) {
+    if blocks != HashSet::from([natural_loop.header, latch_id]) {
         return None;
     }
 
     let control = analyses.exact_forward_lt_loop(function, natural_loop)?;
     if control.condition_form != LoopConditionForm::Direct
-        || control.body != natural_loop.latch
+        || control.body != latch_id
         || blocks.contains(&control.exit)
         || !control.has_zero_start_unit_step()
     {
@@ -169,7 +170,7 @@ fn match_candidate(
         return None;
     }
 
-    let latch = function.blocks.get(natural_loop.latch)?;
+    let latch = function.blocks.get(latch_id)?;
     if !matches!(latch.terminator, Terminator::Goto(target) if target == natural_loop.header)
         || !(3..=MAX_BODY_STATEMENTS).contains(&latch.statements.len())
         || latch
@@ -192,7 +193,7 @@ fn match_candidate(
 
     Some(Candidate {
         header: natural_loop.header,
-        latch: natural_loop.latch,
+        latch: latch_id,
         exit: control.exit,
         induction: control.induction,
         condition: control.condition,

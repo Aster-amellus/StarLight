@@ -184,20 +184,10 @@ fn optimize_function(
         return Ok(ChangeSet::none());
     }
 
-    let mut header_counts = HashMap::<u32, usize>::new();
-    for natural_loop in &analyses.loops().loops {
-        *header_counts.entry(natural_loop.header.raw()).or_default() += 1;
-    }
-
     let mut plans = Vec::new();
     for natural_loop in &analyses.loops().loops {
         counters.inc("loops_seen");
-        if header_counts
-            .get(&natural_loop.header.raw())
-            .copied()
-            .unwrap_or(0)
-            != 1
-        {
+        if natural_loop.unique_latch().is_none() {
             counters.inc("rejected_multiple_latches");
             continue;
         }
@@ -1078,7 +1068,10 @@ fn definition_seed_dominates_target_accesses(
     target: &MemoryKey,
     seed: DefinitionSeed,
 ) -> Result<(), DefinitionSeedRejection> {
-    if seed.block == natural_loop.header || !doms.dominates(seed.block, natural_loop.latch) {
+    let latch = natural_loop
+        .unique_latch()
+        .ok_or(DefinitionSeedRejection::NotDominating)?;
+    if seed.block == natural_loop.header || !doms.dominates(seed.block, latch) {
         return Err(DefinitionSeedRejection::NotDominating);
     }
 
@@ -1494,6 +1487,7 @@ fn analyze_candidate(
     symbol: SymbolId,
     scalar: ScalarType,
 ) -> Option<Candidate> {
+    let latch = natural_loop.unique_latch()?;
     let target = MemoryKey::Global(symbol.raw());
     let mut candidate = Candidate {
         symbol,
@@ -1509,7 +1503,7 @@ fn analyze_candidate(
         if !loop_blocks.contains(&block) {
             continue;
         }
-        let must_execute = doms.dominates(block, natural_loop.latch);
+        let must_execute = doms.dominates(block, latch);
         match &access.kind {
             MemoryAccessKind::Use { key, .. } => {
                 let key = key.as_ref()?;

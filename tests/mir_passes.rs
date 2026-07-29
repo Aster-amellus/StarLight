@@ -778,14 +778,12 @@ fn loop_simplify_merges_multiple_backedges_into_one_latch() {
     let cfg = Cfg::new(function);
     let doms = DominatorTree::new(function, &cfg);
     let loops = LoopInfo::new(function, &cfg, &doms);
-    let loops_for_header = loops
-        .loops
-        .iter()
-        .filter(|natural_loop| natural_loop.header == BasicBlockId::from_raw(1))
-        .collect::<Vec<_>>();
-
-    assert_eq!(loops_for_header.len(), 1, "{loops_for_header:?}");
-    let latch = loops_for_header[0].latch;
+    let [natural_loop] = loops.loops.as_slice() else {
+        panic!("expected one loop, got {:?}", loops.loops);
+    };
+    let Some(latch) = natural_loop.unique_latch() else {
+        panic!("expected one latch, got {:?}", natural_loop.latches);
+    };
     assert_eq!(
         function.blocks.get(latch).map(|block| &block.terminator),
         Some(&Terminator::Goto(BasicBlockId::from_raw(1)))
@@ -1355,7 +1353,7 @@ fn loop_global_value_hoist_reuses_readonly_scalar_global_in_loop() {
 }
 
 #[test]
-fn loop_simplify_exposes_readonly_global_hoist_across_multiple_backedges() {
+fn loop_info_exposes_readonly_global_hoist_across_multiple_backedges() {
     let mut locals = Arena::new();
     let choose_body = push_i32_local(&mut locals, "choose_body");
     let first_backedge = push_i32_local(&mut locals, "first_backedge");
@@ -1403,32 +1401,13 @@ fn loop_simplify_exposes_readonly_global_hoist_across_multiple_backedges() {
     let mut program = program_with_main(locals, blocks);
     program.globals = vec![i32_global(width)];
 
-    let mut blocked_hoist = LoopGlobalValueHoist;
-    let mut blocked_ctx = MirPassContext::default();
-    if let Err(err) = blocked_hoist.run_with_context(&mut program, &mut blocked_ctx) {
+    let mut hoist = LoopGlobalValueHoist;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = hoist.run_with_context(&mut program, &mut ctx) {
         panic!("{err}");
     }
     assert_eq!(
-        blocked_ctx
-            .stats
-            .counter("global-load-hoisting", "hoisted_globals"),
-        0
-    );
-
-    let mut simplify = LoopSimplify;
-    if let Err(err) = simplify.run(&mut program) {
-        panic!("{err}");
-    }
-    let mut exposed_hoist = LoopGlobalValueHoist;
-    let mut exposed_ctx = MirPassContext::default();
-    if let Err(err) = exposed_hoist.run_with_context(&mut program, &mut exposed_ctx) {
-        panic!("{err}");
-    }
-
-    assert_eq!(
-        exposed_ctx
-            .stats
-            .counter("global-load-hoisting", "hoisted_globals"),
+        ctx.stats.counter("global-load-hoisting", "hoisted_globals"),
         1
     );
     let function = &program.functions[0];

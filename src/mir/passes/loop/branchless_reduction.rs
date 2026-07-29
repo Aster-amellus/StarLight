@@ -206,14 +206,13 @@ fn optimize_function(
 
     for (loop_id, natural_loop) in loops.loops.iter().enumerate() {
         counters.inc("loops_seen");
-        // NaturalLoop records one backedge at a time. Requiring the unique,
-        // innermost owner prevents a cold nested side path or one arm of a
-        // multi-latch loop from being treated as the steady-state loop body.
+        // Only an innermost loop with one canonical latch has a single
+        // steady-state iteration path suitable for this rewrite.
         if !loop_nest.is_innermost(loop_id) {
             counters.inc("loops_rejected_non_innermost");
             continue;
         }
-        if loop_nest.loops_for_header(natural_loop.header).len() != 1 {
+        if natural_loop.unique_latch().is_none() {
             counters.inc("loops_rejected_multiple_latches");
             continue;
         }
@@ -328,6 +327,7 @@ fn match_candidate(
     loop_blocks: &HashSet<BasicBlockId>,
     first: BasicBlockId,
 ) -> Result<Candidate, Reject> {
+    let latch = natural_loop.unique_latch().ok_or(Reject::ControlShape)?;
     let candidate = match_structural_candidate(function, cfg, address_taken, counts, first)?;
     if !candidate
         .blocks()
@@ -336,12 +336,12 @@ fn match_candidate(
     {
         return Err(Reject::ControlShape);
     }
-    if candidate.join != natural_loop.latch
-        || !dom.dominates(first, natural_loop.latch)
+    if candidate.join != latch
+        || !dom.dominates(first, latch)
         || !matches!(
             function
                 .blocks
-                .get(natural_loop.latch)
+                .get(latch)
                 .map(|block| &block.terminator),
             Some(Terminator::Goto(target)) if *target == natural_loop.header
         )

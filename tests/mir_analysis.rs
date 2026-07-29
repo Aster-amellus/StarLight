@@ -44,11 +44,9 @@ fn loop_info_finds_natural_backedge_loop() {
 
     let header = BasicBlockId::from_raw(1);
     let latch = BasicBlockId::from_raw(2);
-    let Some(natural_loop) = loops
-        .loops
-        .iter()
-        .find(|natural_loop| natural_loop.header == header && natural_loop.latch == latch)
-    else {
+    let Some(natural_loop) = loops.loops.iter().find(|natural_loop| {
+        natural_loop.header == header && natural_loop.unique_latch() == Some(latch)
+    }) else {
         panic!("expected loop header bb1 latch bb2, got {:?}", loops.loops);
     };
 
@@ -94,9 +92,78 @@ fn loop_info_keeps_self_loop_preheader_outside() {
         loops.loops,
         vec![starlight_compiler::mir::analysis::NaturalLoop {
             header: BasicBlockId::from_raw(1),
-            latch: BasicBlockId::from_raw(1),
+            latches: vec![BasicBlockId::from_raw(1)],
             blocks: vec![BasicBlockId::from_raw(1)],
         }]
+    );
+}
+
+#[test]
+fn loop_info_groups_multiple_backedges_by_header() {
+    let mut locals = Arena::new();
+    let choose_body = push_local(&mut locals, "choose_body", MirType::I32, None);
+    let first_backedge = push_local(&mut locals, "first_backedge", MirType::I32, None);
+    let second_backedge = push_local(&mut locals, "second_backedge", MirType::I32, None);
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(choose_body))),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(3),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(first_backedge))),
+            false_target: BasicBlockId::from_raw(4),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(second_backedge))),
+            false_target: BasicBlockId::from_raw(4),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            ret: HirType::Void,
+            params: Vec::new(),
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+    let cfg = Cfg::new(&function);
+    let doms = DominatorTree::new(&function, &cfg);
+    let loops = LoopInfo::new(&function, &cfg, &doms);
+
+    assert_eq!(loops.loops.len(), 1, "{:?}", loops.loops);
+    assert_eq!(
+        loops.loops[0].latches,
+        vec![BasicBlockId::from_raw(2), BasicBlockId::from_raw(3)]
+    );
+    assert_eq!(loops.loops[0].unique_latch(), None);
+    assert_eq!(
+        loops.loops[0].blocks,
+        vec![
+            BasicBlockId::from_raw(1),
+            BasicBlockId::from_raw(2),
+            BasicBlockId::from_raw(3),
+        ]
     );
 }
 
@@ -255,8 +322,8 @@ fn loop_nest_analysis_builds_parent_child_depth_for_nested_loops() {
 
     let outer_header = BasicBlockId::from_raw(1);
     let inner_header = BasicBlockId::from_raw(2);
-    let outer = only_loop_for_header(&nest, outer_header);
-    let inner = only_loop_for_header(&nest, inner_header);
+    let outer = only_loop_for_header(&loops, outer_header);
+    let inner = only_loop_for_header(&loops, inner_header);
 
     assert_eq!(nest.parent(outer), None);
     assert_eq!(nest.parent(inner), Some(outer));
@@ -3182,15 +3249,12 @@ fn indexed_loop_function() -> (MirFunction, LocalId, LocalId) {
     )
 }
 
-fn only_loop_for_header(nest: &LoopNestAnalysis, header: BasicBlockId) -> usize {
-    let loops = nest.loops_for_header(header);
-    assert_eq!(
-        loops.len(),
-        1,
-        "expected one loop for header bb{}",
-        header.raw()
-    );
-    loops[0]
+fn only_loop_for_header(loops: &LoopInfo, header: BasicBlockId) -> usize {
+    loops
+        .loops
+        .iter()
+        .position(|natural_loop| natural_loop.header == header)
+        .unwrap_or_else(|| panic!("expected loop for header bb{}", header.raw()))
 }
 
 fn push_local(

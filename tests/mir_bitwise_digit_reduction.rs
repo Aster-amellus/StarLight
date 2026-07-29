@@ -147,7 +147,9 @@ fn collapses_two_candidates_in_one_function() {
 #[test]
 fn rejects_unreachable_body_side_entry() {
     let mut program = prepare_program(&digit_source(32, false));
-    let body = natural_loop_info(function_named(&program, "digit_and")).loops[0].latch;
+    let body = natural_loop_info(function_named(&program, "digit_and")).loops[0]
+        .unique_latch()
+        .unwrap_or_else(|| panic!("expected canonical digit loop"));
     let function = function_named_mut(&mut program, "digit_and");
     // This block is deliberately unreachable, but it is still a CFG
     // predecessor of the body. The rewrite must not rely on an earlier pass

@@ -85,6 +85,7 @@ pub fn analyze_counted_loop(
     natural_loop: &NaturalLoop,
     scev: &ScevAnalysis,
 ) -> Option<CountedLoop> {
+    let latch = natural_loop.unique_latch()?;
     let loop_blocks = loop_block_set(natural_loop);
     let preheader = unique_goto_preheader(function, cfg, natural_loop)?;
     let block = function.blocks.get(natural_loop.header)?;
@@ -167,7 +168,7 @@ pub fn analyze_counted_loop(
         })?;
 
     let add_rec = scev.add_rec(natural_loop.header, induction)?;
-    if add_rec.latch != natural_loop.latch || add_rec.step == 0 {
+    if add_rec.latch != latch || add_rec.step == 0 {
         return None;
     }
     let mut predicate = if induction_on_lhs {
@@ -182,7 +183,7 @@ pub fn analyze_counted_loop(
     Some(CountedLoop {
         preheader,
         header: natural_loop.header,
-        latch: natural_loop.latch,
+        latch,
         body,
         exit,
         induction,
@@ -232,18 +233,19 @@ pub fn canonical_loop_shape(
     cfg: &Cfg,
     natural_loop: &NaturalLoop,
 ) -> Option<CanonicalLoopShape> {
+    let latch = natural_loop.unique_latch()?;
     let preheader = unique_goto_preheader(function, cfg, natural_loop)?;
     let backedge = loop_backedge(function, natural_loop)?;
     Some(CanonicalLoopShape {
         preheader,
         header: natural_loop.header,
-        latch: natural_loop.latch,
+        latch,
         backedge,
     })
 }
 
 pub fn loop_backedge(function: &MirFunction, natural_loop: &NaturalLoop) -> Option<BasicBlockId> {
-    let latch = function.blocks.get(natural_loop.latch)?;
+    let latch = function.blocks.get(natural_loop.unique_latch()?)?;
     match &latch.terminator {
         Terminator::Goto(target) if *target == natural_loop.header => Some(*target),
         Terminator::SwitchBool { false_target, .. } if *false_target == natural_loop.header => {
@@ -266,7 +268,7 @@ pub fn find_latch_induction(
     natural_loop: &NaturalLoop,
     allowed_steps: impl Fn(i32) -> bool,
 ) -> Option<BasicInduction> {
-    let latch = function.blocks.get(natural_loop.latch)?;
+    let latch = function.blocks.get(natural_loop.unique_latch()?)?;
     for (index, statement) in latch.statements.iter().enumerate() {
         if let Some(induction) =
             temp_induction(latch.statements.get(index), latch.statements.get(index + 1))
@@ -302,9 +304,12 @@ pub fn find_unique_latch_induction(
     allowed_steps: impl Fn(i32) -> bool,
 ) -> Result<BasicInduction, CompileError> {
     let def_counts = loop_assigned_local_counts(function, loop_blocks)?;
+    let latch_id = natural_loop
+        .unique_latch()
+        .ok_or_else(|| CompileError::new("loop does not have a unique latch"))?;
     let latch = function
         .blocks
-        .get(natural_loop.latch)
+        .get(latch_id)
         .ok_or_else(|| CompileError::new("missing latch"))?;
 
     for (index, statement) in latch.statements.iter().enumerate() {

@@ -91,6 +91,9 @@ fn hoist_loop(
     let Some(preheader) = unique_goto_preheader(function, cfg, natural_loop) else {
         return Ok(0);
     };
+    let Some(latch) = natural_loop.unique_latch() else {
+        return Ok(0);
+    };
 
     let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
     let def_counts = loop_local_def_counts(function, &loop_blocks)?;
@@ -105,7 +108,7 @@ fn hoist_loop(
         outside_uses: &outside_uses,
         doms,
         exit_successors: &exit_successors,
-        latch: natural_loop.latch,
+        latch,
         can_hoist_loads,
         alias,
         written_memory: &written_memory,

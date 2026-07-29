@@ -40,7 +40,10 @@ pub(super) struct Candidate {
 }
 
 pub(super) fn loop_inductions(scev: &ScevAnalysis, natural_loop: &NaturalLoop) -> Vec<Induction> {
-    scev.loop_add_recs(natural_loop.header, natural_loop.latch)
+    let Some(latch) = natural_loop.unique_latch() else {
+        return Vec::new();
+    };
+    scev.loop_add_recs(natural_loop.header, latch)
         .map(|add_rec| Induction {
             local: add_rec.local,
             step: add_rec.step,
@@ -250,6 +253,9 @@ pub(super) fn candidate_must_execute(
     affine_defs: &HashMap<LocalId, AffineIndex>,
     candidate: &Candidate,
 ) -> bool {
+    let Some(latch) = natural_loop.unique_latch() else {
+        return false;
+    };
     let mut found = false;
     for block_id in &natural_loop.blocks {
         let Some(block) = function.blocks.get(*block_id) else {
@@ -268,7 +274,7 @@ pub(super) fn candidate_must_execute(
         }
         if block_candidates.contains_key(&candidate.target) {
             found = true;
-            if !dom.dominates(*block_id, natural_loop.latch) {
+            if !dom.dominates(*block_id, latch) {
                 return false;
             }
         }

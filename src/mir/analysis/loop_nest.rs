@@ -15,7 +15,6 @@ pub struct LoopNestNode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoopNestAnalysis {
     nodes: Vec<LoopNestNode>,
-    header_to_loops: BTreeMap<BasicBlockId, Vec<LoopId>>,
     innermost_loop_for_block: BTreeMap<BasicBlockId, LoopId>,
 }
 
@@ -49,7 +48,7 @@ impl LoopNestAnalysis {
         for loop_id in 0..loop_block_sets.len() {
             children[loop_id].sort_by_key(|child| {
                 let natural_loop = &loops.loops[*child];
-                (natural_loop.header.raw(), natural_loop.latch.raw())
+                natural_loop.header.raw()
             });
             nodes.push(LoopNestNode {
                 parent: parents[loop_id],
@@ -58,13 +57,8 @@ impl LoopNestAnalysis {
             });
         }
 
-        let mut header_to_loops = BTreeMap::<BasicBlockId, Vec<LoopId>>::new();
         let mut innermost_loop_for_block = BTreeMap::<BasicBlockId, LoopId>::new();
         for (loop_id, natural_loop) in loops.loops.iter().enumerate() {
-            header_to_loops
-                .entry(natural_loop.header)
-                .or_default()
-                .push(loop_id);
             for block in &natural_loop.blocks {
                 let replace = innermost_loop_for_block
                     .get(block)
@@ -82,7 +76,6 @@ impl LoopNestAnalysis {
 
         Self {
             nodes,
-            header_to_loops,
             innermost_loop_for_block,
         }
     }
@@ -116,10 +109,6 @@ impl LoopNestAnalysis {
         self.children(loop_id).is_empty()
     }
 
-    pub fn loops_for_header(&self, header: BasicBlockId) -> &[LoopId] {
-        self.header_to_loops.get(&header).map_or(&[], Vec::as_slice)
-    }
-
     pub fn innermost_loop_for_block(&self, block: BasicBlockId) -> Option<LoopId> {
         self.innermost_loop_for_block.get(&block).copied()
     }
@@ -132,8 +121,8 @@ fn parent_loop(
 ) -> Option<LoopId> {
     // A loop parent must strictly contain the child loop's blocks. Choosing the
     // smallest strict superset gives the immediate parent and leaves sibling
-    // loops, irreducible overlaps, and duplicate-header loops unparented rather
-    // than inventing an unsafe tree edge.
+    // loops and irreducible overlaps unparented rather than inventing an unsafe
+    // tree edge.
     loop_block_sets
         .iter()
         .enumerate()

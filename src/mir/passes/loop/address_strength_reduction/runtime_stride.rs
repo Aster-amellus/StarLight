@@ -40,6 +40,9 @@ pub(super) fn apply(
     if induction_step != 1 {
         return Ok(0);
     }
+    let Some(latch) = natural_loop.unique_latch() else {
+        return Ok(0);
+    };
     let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
     let defs = local_defs(function, &loop_blocks, def_counts)?;
     let mut candidates = collect_candidates(function, natural_loop, induction, def_counts, &defs)?;
@@ -60,7 +63,7 @@ pub(super) fn apply(
     }
     insert_initializers(function, preheader, induction, &candidates)?;
     rewrite_loop_places(function, natural_loop, &candidates);
-    append_latch_updates(function, natural_loop.latch, &candidates)?;
+    append_latch_updates(function, latch, &candidates)?;
     Ok(candidates.len())
 }
 

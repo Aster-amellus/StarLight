@@ -211,6 +211,10 @@ fn match_candidate(
     kc_loop: &NaturalLoop,
     counters: &mut PassCounters,
 ) -> Result<Candidate, Reject> {
+    let row_latch = row_loop.unique_latch().ok_or(Reject::ControlShape)?;
+    let column_latch = column_loop.unique_latch().ok_or(Reject::ControlShape)?;
+    let kr_latch = kr_loop.unique_latch().ok_or(Reject::ControlShape)?;
+    let kc_latch = kc_loop.unique_latch().ok_or(Reject::ControlShape)?;
     let cfg = analyses.cfg();
     let row_preheader =
         unique_goto_preheader(function, cfg, row_loop).ok_or(Reject::ControlShape)?;
@@ -234,10 +238,10 @@ fn match_candidate(
 
     if row_guard.body != column_preheader
         || column_guard.body != kr_preheader
-        || column_guard.exit != row_loop.latch
+        || column_guard.exit != row_latch
         || kr_guard.body != kc_preheader
-        || kr_guard.exit != column_loop.latch
-        || kc_guard.exit != kr_loop.latch
+        || kr_guard.exit != column_latch
+        || kc_guard.exit != kr_latch
         || !plain_backedge(function, row_loop)
         || !plain_backedge(function, column_loop)
         || !plain_backedge(function, kr_loop)
@@ -272,7 +276,7 @@ fn match_candidate(
     if copied_local(&row_lower.rhs).is_some()
         || const_i32_operand(&row_lower.rhs) != Some(0)
         || copied_local(&row_lower.lhs).is_none()
-        || row_lower.false_target != kc_loop.latch
+        || row_lower.false_target != kc_latch
     {
         return Err(Reject::GuardShape);
     }
@@ -296,10 +300,10 @@ fn match_candidate(
         || !column_upper.prefix.is_empty()
         || copied_local(&row_upper.lhs) != Some(row_value)
         || row_upper.rhs != row_guard.bound
-        || row_upper.false_target != kc_loop.latch
+        || row_upper.false_target != kc_latch
         || const_i32_operand(&column_lower.rhs) != Some(0)
-        || column_lower.false_target != kc_loop.latch
-        || column_upper.false_target != kc_loop.latch
+        || column_lower.false_target != kc_latch
+        || column_upper.false_target != kc_latch
         || column_upper.rhs != row_guard.bound
     {
         return Err(Reject::GuardShape);
@@ -311,7 +315,7 @@ fn match_candidate(
     let mac = column_upper.true_target;
     if !matches!(
         function.blocks.get(mac).map(|block| &block.terminator),
-        Some(Terminator::Goto(target)) if *target == kc_loop.latch
+        Some(Terminator::Goto(target)) if *target == kc_latch
     ) {
         return Err(Reject::ControlShape);
     }
@@ -324,14 +328,14 @@ fn match_candidate(
         row_upper.true_target,
         column_lower.true_target,
         mac,
-        kc_loop.latch,
+        kc_latch,
     ]);
     let mut expected_kr = expected_kc.clone();
-    expected_kr.extend([kr_loop.header, kc_preheader, kr_loop.latch]);
+    expected_kr.extend([kr_loop.header, kc_preheader, kr_latch]);
     let mut expected_column = expected_kr.clone();
-    expected_column.extend([column_loop.header, kr_preheader, column_loop.latch]);
+    expected_column.extend([column_loop.header, kr_preheader, column_latch]);
     let mut expected_row = expected_column.clone();
-    expected_row.extend([row_loop.header, column_preheader, row_loop.latch]);
+    expected_row.extend([row_loop.header, column_preheader, row_latch]);
     if loop_blocks(kc_loop) != expected_kc
         || loop_blocks(kr_loop) != expected_kr
         || loop_blocks(column_loop) != expected_column
@@ -342,12 +346,12 @@ fn match_candidate(
 
     let accumulator = match_output_latch(
         function,
-        column_loop.latch,
+        column_latch,
         column_loop.header,
         column_guard.induction,
     )
     .ok_or(Reject::BodyShape)?;
-    if !match_mac_body(function, mac, accumulator, kc_loop.latch) {
+    if !match_mac_body(function, mac, accumulator, kc_latch) {
         return Err(Reject::BodyShape);
     }
     if !match_exact_initializers(
@@ -423,8 +427,8 @@ fn match_candidate(
         kc_preheader,
         kc_loop.header,
         mac,
-        kc_loop.latch,
-        kr_loop.latch,
+        kc_latch,
+        kr_latch,
     ]
     .into_iter()
     .filter_map(|block| function.blocks.get(block))
@@ -459,9 +463,9 @@ fn match_candidate(
         kc_header: kc_loop.header,
         coordinate_prefix: row_lower.prefix,
         mac,
-        kc_latch: kc_loop.latch,
-        kr_latch: kr_loop.latch,
-        output_latch: column_loop.latch,
+        kc_latch,
+        kr_latch,
+        output_latch: column_latch,
         row: row_guard.induction,
         column: column_guard.induction,
         bound: row_guard.bound.clone(),
@@ -1259,8 +1263,11 @@ fn loop_blocks(natural_loop: &NaturalLoop) -> HashSet<BasicBlockId> {
 }
 
 fn plain_backedge(function: &MirFunction, natural_loop: &NaturalLoop) -> bool {
+    let Some(latch) = natural_loop.unique_latch() else {
+        return false;
+    };
     matches!(
-        function.blocks.get(natural_loop.latch).map(|block| &block.terminator),
+        function.blocks.get(latch).map(|block| &block.terminator),
         Some(Terminator::Goto(target)) if *target == natural_loop.header
     )
 }

@@ -122,19 +122,9 @@ fn optimize_function(
     analyses: &AnalysisSnapshot,
     counters: &mut PassCounters,
 ) -> Result<ChangeSet, CompileError> {
-    let mut seen_headers = HashSet::new();
-
     for natural_loop in &analyses.loops().loops {
         counters.inc("loops_seen");
-        if !seen_headers.insert(natural_loop.header)
-            || analyses
-                .loops()
-                .loops
-                .iter()
-                .filter(|other| other.header == natural_loop.header)
-                .count()
-                != 1
-        {
+        if natural_loop.unique_latch().is_none() {
             counters.reject(Reject::ControlShape);
             continue;
         }
@@ -178,12 +168,13 @@ fn discover_control(
     analyses: &AnalysisSnapshot,
     natural_loop: &NaturalLoop,
 ) -> Option<LoopControl> {
-    if natural_loop.blocks.len() != 2 || natural_loop.header == natural_loop.latch {
+    let latch = natural_loop.unique_latch()?;
+    if natural_loop.blocks.len() != 2 || natural_loop.header == latch {
         return None;
     }
     let preheader = unique_goto_preheader(function, analyses.cfg(), natural_loop)?;
     let header = function.blocks.get(natural_loop.header)?;
-    let body = function.blocks.get(natural_loop.latch)?;
+    let body = function.blocks.get(latch)?;
     let [guard_statement] = header.statements.as_slice() else {
         return None;
     };
@@ -223,7 +214,7 @@ fn discover_control(
         return None;
     };
     if discr.as_ref() != &Place::Local(*condition)
-        || *true_target != natural_loop.latch
+        || *true_target != latch
         || natural_loop.blocks.contains(exit)
         || !matches!(body.terminator, Terminator::Goto(target) if target == natural_loop.header)
     {
@@ -233,8 +224,8 @@ fn discover_control(
     let header_predecessors = analyses.cfg().predecessors(natural_loop.header);
     if header_predecessors.len() != 2
         || !header_predecessors.contains(&preheader)
-        || !header_predecessors.contains(&natural_loop.latch)
-        || analyses.cfg().predecessors(natural_loop.latch) != [natural_loop.header]
+        || !header_predecessors.contains(&latch)
+        || analyses.cfg().predecessors(latch) != [natural_loop.header]
         || analyses.cfg().predecessors(*exit) != [natural_loop.header]
     {
         return None;
@@ -252,7 +243,7 @@ fn discover_control(
     Some(LoopControl {
         preheader,
         header: natural_loop.header,
-        body: natural_loop.latch,
+        body: latch,
         exit: *exit,
         condition: *condition,
         guard_statement: guard_statement.clone(),

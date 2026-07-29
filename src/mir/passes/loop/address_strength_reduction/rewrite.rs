@@ -185,9 +185,12 @@ pub(super) fn apply(
         }
     }
 
+    let latch_id = natural_loop
+        .unique_latch()
+        .ok_or_else(|| CompileError::new("loop does not have a unique latch"))?;
     let latch = function
         .blocks
-        .get_mut(natural_loop.latch)
+        .get_mut(latch_id)
         .ok_or_else(|| CompileError::new("internal error: invalid loop latch"))?;
     for candidate in &candidates {
         latch.statements.push(Statement::Assign {

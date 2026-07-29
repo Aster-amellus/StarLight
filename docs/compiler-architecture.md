@@ -159,6 +159,11 @@ LoopNest、LoopAccess、RangeFacts、AliasFacts、MemorySSA 和 ScalarEvolution�
 缓存失效会递归考虑 analysis 依赖：保留 MemorySSA 但不保留 CFG 或 AliasFacts 时，
 MemorySSA 也会失效。
 
+`LoopInfo` 对每个支配回边构造 natural-loop predecessor closure，再按 header
+合并 blocks 和 latches。因此一个 header 只对应一个循环；多回边循环显式保存全部
+latches，需要 steady-state 单回边的分析和变换必须通过 `unique_latch()` 保守拒绝。
+`LoopNestAnalysis` 只负责严格 block-set 包含关系，不再维护重复 header 的适配表。
+
 `RangeFacts` 会沿 `SwitchBool` 的 true/false edge 传播 i32 比较边界，并可向后
 解析同一 block 中最多 8 层 `copy`、`bool != 0` 和 `bool == 0` 包装。解析使用
 terminator 前的 reaching definition；comparison 输入若在定义后被改写、使用
@@ -1080,8 +1085,8 @@ RISC-V backend: target-specific peephole and ABI lowering
   并对 exit live-out 做精确修复；最后一次 pre-remainder add 若 live-out 则拒绝。
   pass 不新增 local，每函数改写一次后停止使用旧 CFG/LoopInfo，且可用
   `STARLIGHT_DISABLE_LOOP_MODULAR_RECURRENCE_COLLAPSE` 做 on/off 二分；
-- `LoopSimplify`：按共同 header 合并多条 natural backedge 的循环区域，并形成唯一
-  goto preheader、唯一 goto latch 和 dedicated exits。入口即 header 时新建函数入口；
+- `LoopSimplify`：消费 `LoopInfo` 已按 header 合并的完整循环区域，并形成唯一 goto
+  preheader、唯一 goto latch 和 dedicated exits。入口即 header 时新建函数入口；
   所有重定向都按精确 terminator edge slot 完成，避免误改共享的 switch target；
 - `LoopGlobalValueHoist`：在 `loop-simplify` 之后、`licm` 之前运行，把
   natural loop 中反复读取的只读 scalar global 复制到 preheader temp。它只接受

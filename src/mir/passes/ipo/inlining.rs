@@ -357,18 +357,15 @@ fn recursive_call_is_proven_profitable(
                 .saturating_mul(RECURSIVE_GUARD_STATEMENT_COST),
         );
     loops.loops.iter().any(|natural_loop| {
+        let Some(latch) = natural_loop.unique_latch() else {
+            return false;
+        };
         // Legality/profit invariant: membership plus dominance of the unique
         // latch makes the site execute on every completed iteration. Allowing
         // only the canonical header exit rules out break/return paths that
         // would invalidate the constant trip proof below.
         if !natural_loop.blocks.contains(&site.block)
-            || loops
-                .loops
-                .iter()
-                .filter(|candidate| candidate.header == natural_loop.header)
-                .count()
-                != 1
-            || !doms.dominates(site.block, natural_loop.latch)
+            || !doms.dominates(site.block, latch)
             || !loop_has_only_header_exit(function, natural_loop)
             || !body_entry_must_reach_loop(function, plan.body_entry, natural_loop.header)
         {
@@ -448,6 +445,7 @@ fn counted_loop_repeated_calls(
     natural_loop: &NaturalLoop,
     scev: &ScevAnalysis,
 ) -> Option<usize> {
+    let latch = natural_loop.unique_latch()?;
     let Some((induction, upper_bound)) = canonical_lt_loop_bound(function, natural_loop) else {
         return None;
     };
@@ -459,7 +457,7 @@ fn counted_loop_repeated_calls(
     let Some(add_rec) = scev.add_rec(natural_loop.header, induction) else {
         return None;
     };
-    if add_rec.latch != natural_loop.latch || add_rec.step != 1 {
+    if add_rec.latch != latch || add_rec.step != 1 {
         return None;
     }
     let Some(preheader) = unique_goto_preheader(function, cfg, natural_loop) else {

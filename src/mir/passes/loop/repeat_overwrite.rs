@@ -301,9 +301,6 @@ fn counted_loop(
     loop_id: LoopId,
     natural_loop: &NaturalLoop,
 ) -> Option<RepeatLoop> {
-    if analyses.loop_nest().loops_for_header(natural_loop.header) != [loop_id] {
-        return None;
-    }
     let control = match_repeat_counted_loop(function, analyses, natural_loop)?;
     let ScevValue::ConstI32(start) = control.start else {
         return None;
@@ -314,7 +311,7 @@ fn counted_loop(
     }
     let seed_statement =
         exact_constant_seed(function, control.preheader, control.induction, start)?;
-    let update_statements = exact_increment(function, natural_loop.latch, control.induction)?;
+    let update_statements = exact_increment(function, control.latch, control.induction)?;
     if !induction_has_only_latch_update(
         function,
         natural_loop,
@@ -327,7 +324,7 @@ fn counted_loop(
     Some(RepeatLoop {
         loop_id,
         header: natural_loop.header,
-        latch: natural_loop.latch,
+        latch: control.latch,
         preheader: control.preheader,
         exit: control.exit,
         body: control.body,
@@ -393,6 +390,9 @@ fn induction_has_only_latch_update(
     induction: LocalId,
     update_statements: &BTreeSet<usize>,
 ) -> bool {
+    let Some(latch) = natural_loop.unique_latch() else {
+        return false;
+    };
     natural_loop.blocks.iter().all(|block_id| {
         let Some(block) = function.blocks.get(*block_id) else {
             return false;
@@ -404,7 +404,7 @@ fn induction_has_only_latch_update(
                 .enumerate()
                 .all(|(index, statement)| {
                     !matches!(statement_def_place(statement), Some(Place::Local(local)) if *local == induction)
-                        || (*block_id == natural_loop.latch
+                        || (*block_id == latch
                             && update_statements.contains(&index))
                 });
         let call_does_not_redefine_iv = !matches!(
@@ -547,7 +547,7 @@ fn parse_loop_domain(
         return None;
     }
     let lower = loop_lower_bound(function, control.preheader, control.induction)?;
-    let update_statements = exact_increment(function, natural_loop.latch, control.induction)?;
+    let update_statements = exact_increment(function, control.latch, control.induction)?;
     if !induction_has_only_latch_update(
         function,
         natural_loop,
@@ -560,7 +560,7 @@ fn parse_loop_domain(
     Some(LoopDomain {
         loop_id,
         header: natural_loop.header,
-        latch: natural_loop.latch,
+        latch: control.latch,
         preheader: control.preheader,
         body: control.body,
         exit: control.exit,

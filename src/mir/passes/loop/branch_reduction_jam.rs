@@ -209,6 +209,8 @@ fn match_candidate(
     outer_loop: &NaturalLoop,
     inner_loop: &NaturalLoop,
 ) -> Result<Candidate, Reject> {
+    let outer_latch = outer_loop.unique_latch().ok_or(Reject::ControlShape)?;
+    let inner_latch = inner_loop.unique_latch().ok_or(Reject::ControlShape)?;
     let cfg = analyses.cfg();
     let outer_preheader =
         unique_goto_preheader(function, cfg, outer_loop).ok_or(Reject::ControlShape)?;
@@ -219,15 +221,15 @@ fn match_candidate(
     let inner_guard =
         match_branch_counted_loop(function, analyses, inner_loop).ok_or(Reject::ControlShape)?;
 
-    let diamond = match_diamond(function, inner_guard.body, inner_loop.latch)?;
+    let diamond = match_diamond(function, inner_guard.body, inner_latch)?;
     if outer_guard.body != inner_preheader
-        || inner_guard.exit != outer_loop.latch
+        || inner_guard.exit != outer_latch
         || !matches!(
-            function.blocks.get(inner_loop.latch).map(|block| &block.terminator),
+            function.blocks.get(inner_latch).map(|block| &block.terminator),
             Some(Terminator::Goto(target)) if *target == inner_loop.header
         )
         || !matches!(
-            function.blocks.get(outer_loop.latch).map(|block| &block.terminator),
+            function.blocks.get(outer_latch).map(|block| &block.terminator),
             Some(Terminator::Goto(target)) if *target == outer_loop.header
         )
     {
@@ -242,14 +244,14 @@ fn match_candidate(
         inner_loop.header,
         diamond.predicate_block,
         diamond.true_block,
-        inner_loop.latch,
-        outer_loop.latch,
+        inner_latch,
+        outer_latch,
     ]);
     let expected_inner = HashSet::from([
         inner_loop.header,
         diamond.predicate_block,
         diamond.true_block,
-        inner_loop.latch,
+        inner_latch,
     ]);
     if outer_blocks != expected_outer || inner_blocks != expected_inner {
         return Err(Reject::NestShape);
@@ -270,15 +272,10 @@ fn match_candidate(
             .ok_or(Reject::InitializerShape)?;
     let predicate = match_predicate(function, diamond.predicate_block, diamond.condition)?;
     let reduction = match_reduction(function, diamond.true_block, accumulator)?;
-    let inner_update = match_inner_update(function, inner_loop.latch, inner_guard.induction)
+    let inner_update = match_inner_update(function, inner_latch, inner_guard.induction)
         .ok_or(Reject::BodyShape)?;
-    let latch = match_outer_latch(
-        function,
-        outer_loop.latch,
-        outer_guard.induction,
-        accumulator,
-    )
-    .ok_or(Reject::LatchShape)?;
+    let latch = match_outer_latch(function, outer_latch, outer_guard.induction, accumulator)
+        .ok_or(Reject::LatchShape)?;
 
     let predicate_operands =
         predicate_operands(function, diamond.predicate_block, predicate.product)

@@ -789,7 +789,8 @@ fn assert_strict_candidate_loop(program: &MirProgram) {
         "short-circuit reduction escaped its natural loop"
     );
     assert_eq!(
-        natural_loop.latch, join,
+        natural_loop.unique_latch(),
+        Some(join),
         "the branch join must be the loop's sole latch"
     );
     assert_eq!(cfg.successors(join), &[natural_loop.header]);

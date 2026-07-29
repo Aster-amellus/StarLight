@@ -46,16 +46,19 @@ impl ScevAnalysis {
         let mut add_recs = BTreeMap::new();
 
         for natural_loop in &loops.loops {
+            let Some(latch) = natural_loop.unique_latch() else {
+                continue;
+            };
             let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
             let def_counts = loop_local_def_counts(function, &loop_blocks);
-            for induction in loop_inductions(function, natural_loop, &def_counts) {
+            for induction in loop_inductions(function, latch, &def_counts) {
                 let start = loop_initial_value(function, cfg, natural_loop, induction.local)
                     .unwrap_or(ScevValue::Unknown);
                 add_recs.insert(
                     (natural_loop.header.raw(), induction.local.raw()),
                     ScevAddRec {
                         loop_header: natural_loop.header,
-                        latch: natural_loop.latch,
+                        latch,
                         local: induction.local,
                         start,
                         step: induction.step,
@@ -151,10 +154,10 @@ fn count_place_definition(place: &Place, counts: &mut HashMap<LocalId, usize>) {
 
 fn loop_inductions(
     function: &MirFunction,
-    natural_loop: &NaturalLoop,
+    latch: BasicBlockId,
     def_counts: &HashMap<LocalId, usize>,
 ) -> Vec<Induction> {
-    let Some(block) = function.blocks.get(natural_loop.latch) else {
+    let Some(block) = function.blocks.get(latch) else {
         return Vec::new();
     };
     let mut out = Vec::new();

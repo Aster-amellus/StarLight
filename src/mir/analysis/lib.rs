@@ -168,11 +168,26 @@ impl DominatorTree {
     }
 }
 
+/// One reducible loop region, uniquely identified by its dominating header.
+///
+/// `blocks` is the union of the natural-loop closures for every backedge.
+/// Consumers that require canonical steady-state control must use
+/// [`NaturalLoop::unique_latch`] rather than choosing one backedge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NaturalLoop {
     pub header: BasicBlockId,
-    pub latch: BasicBlockId,
+    pub latches: Vec<BasicBlockId>,
     pub blocks: Vec<BasicBlockId>,
+}
+
+impl NaturalLoop {
+    /// Returns the sole latch, conservatively rejecting multi-backedge loops.
+    pub fn unique_latch(&self) -> Option<BasicBlockId> {
+        let [latch] = self.latches.as_slice() else {
+            return None;
+        };
+        Some(*latch)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -182,11 +197,23 @@ pub struct LoopInfo {
 
 impl LoopInfo {
     pub fn new(function: &MirFunction, cfg: &Cfg, doms: &DominatorTree) -> Self {
-        let mut loops = Vec::new();
+        let mut loops = Vec::<NaturalLoop>::new();
         for (block_id, _) in function.blocks.iter() {
             for target in cfg.successors(block_id) {
                 if doms.dominates(*target, block_id) {
-                    loops.push(collect_natural_loop(*target, block_id, cfg));
+                    let backedge_loop = collect_natural_loop(*target, block_id, cfg);
+                    if let Some(natural_loop) = loops
+                        .iter_mut()
+                        .find(|natural_loop| natural_loop.header == *target)
+                    {
+                        natural_loop.latches.push(block_id);
+                        natural_loop.latches.sort_by_key(|latch| latch.raw());
+                        natural_loop.blocks.extend(backedge_loop.blocks);
+                        natural_loop.blocks.sort_by_key(|block| block.raw());
+                        natural_loop.blocks.dedup();
+                    } else {
+                        loops.push(backedge_loop);
+                    }
                 }
             }
         }
@@ -258,7 +285,7 @@ fn collect_natural_loop(header: BasicBlockId, latch: BasicBlockId, cfg: &Cfg) ->
     blocks.sort_by_key(|block| block.raw());
     NaturalLoop {
         header,
-        latch,
+        latches: vec![latch],
         blocks,
     }
 }

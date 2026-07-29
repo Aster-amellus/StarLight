@@ -58,12 +58,7 @@ fn optimize_function(
     analyses: &AnalysisSnapshot,
     counters: &mut PassCounters,
 ) -> Result<ChangeSet, CompileError> {
-    let mut seen_headers = HashSet::new();
-
     for natural_loop in &analyses.loops().loops {
-        if !seen_headers.insert(natural_loop.header) {
-            continue;
-        }
         counters.inc("loops_seen");
 
         let Some(shape) = discover_shape(function, natural_loop) else {
@@ -71,13 +66,7 @@ fn optimize_function(
         };
         counters.inc("candidates_seen");
 
-        let loops_with_header = analyses
-            .loops()
-            .loops
-            .iter()
-            .filter(|candidate| candidate.header == natural_loop.header)
-            .count();
-        if loops_with_header != 1 {
+        if natural_loop.unique_latch().is_none() {
             counters.reject(CollapseReject::MultipleLatches);
             continue;
         }
@@ -119,7 +108,7 @@ struct RecurrenceShape {
 }
 
 fn discover_shape(function: &MirFunction, natural_loop: &NaturalLoop) -> Option<RecurrenceShape> {
-    if natural_loop.header != natural_loop.latch {
+    if natural_loop.header != natural_loop.unique_latch()? {
         return None;
     }
 
