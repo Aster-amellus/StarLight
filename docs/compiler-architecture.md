@@ -1180,16 +1180,17 @@ RISC-V backend: target-specific peephole and ABI lowering
   删除全部 pair/tail backedge；最终 RA 保持 0 spill/reload，`.text` 增长 24B，
   `conv2d-1/3` 的定向 QEMU 吞吐分别提高 7.91%/2.15%；
 - `LoopBranchReductionJam` / `loop-branch-reduction-jam`：处理带纯条件 diamond
-  的两层 crossed matrix reduction。它把相邻两个输出列放进同一个 inner loop，
-  共享与列无关的 predicate 输入、归约输入和 inner loop control；两条 lane 的
-  predicate 与 accumulator 仍保持独立。CFG 为 lane-one 保留 shared/unshared
-  两条路径，所以只有至少一个 predicate 为真时才读取归约公共值，both-false
-  路径不会投机 load。legality 要求两个循环均从 0 开始、步长 1、共享同一
-  loop-invariant bound，predicate 精确为纯 i32 `mul % 2 == 0`，true edge 精确为
-  一个 crossed matrix MAC，三个二维对象有 AliasFacts 可证明的互异 base，且没有
-  call、store、额外控制流或 lane-private live-out。原 outer header 先证明
-  `j < bound`，再计算 `j + 1`；失败边进入原 step-1 body，因而 odd tail 与 i32
-  边界均保留。变换同样经过 MIR peak-live gate，并在一次命中后停止使用旧分析；
+  的两层 crossed matrix reduction。它只处理直接静态公共上界至少为 16、连续维
+  stride 至少为 4 的区域，并把四个相邻输出列放进同一个 inner loop；共享与列
+  无关的 predicate 输入、归约输入和 inner loop control，各 lane 的 predicate 与
+  accumulator 仍保持独立。紧凑 first-true 状态图按顺序计算四个 predicate；仅当
+  至少一个 predicate 为真时读取一次归约公共值，`0000` 路径不会投机 load。
+  legality 还要求两个循环均从 0 开始、步长 1、predicate 精确为纯 i32
+  `mul % 2 == 0`，true edge 精确为一个 crossed matrix MAC，三个二维对象有
+  AliasFacts 可证明的互异 base，且没有 call、store、额外控制流或
+  lane-private live-out。quad guard 证明 `j < bound - 3` 后才构造 `j+1..j+3`；
+  原 step-1 循环处理至多三个 tail lane，因此边界行为保持不变。现有整数
+  peak-live 加 10 必须不超过 20；一次命中后停止使用旧分析；
   `STARLIGHT_DISABLE_LOOP_BRANCH_REDUCTION_JAM` 可独立做 on/off 汇编比较；
 - `LoopBranchlessReduction` / `loop-branchless-reduction`：把 innermost、唯一 latch
   自然循环中的严格两级短路条件归约

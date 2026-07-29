@@ -29,17 +29,14 @@ use crate::mir::{
     MirType, Operand, Place, Rvalue, Statement, Terminator,
 };
 
-/// Pairs adjacent output lanes of a strict branch-controlled integer reduction.
+/// Groups four adjacent lanes of a strict branch-controlled integer reduction.
 pub struct LoopBranchReductionJam;
 
 // PERF: GreedyRA exposes 25 allocatable integer registers. Keep five registers
-// for address lowering and other backend temporaries. The pair schedule adds a
-// second accumulator/lane index plus bounded predicate/product state; the quad
-// schedule keeps two more lane indices and accumulators live. Its compact
-// first-true graph reuses one predicate scratch tuple, but the extra address
-// streams still need three more registers than the pair schedule.
+// for address lowering and other backend temporaries. The compact first-true
+// graph reuses one predicate scratch tuple, while four adjacent address streams
+// keep three more lane indices and accumulators live.
 const MAX_BRANCH_JAM_INTEGER_PRESSURE: usize = 20;
-const MAX_NEW_BRANCH_JAM_PAIR_INTEGER_LIVE: usize = 7;
 const MAX_NEW_BRANCH_JAM_QUAD_INTEGER_LIVE: usize = 10;
 
 // PERF: The four-lane schedule keeps the original scalar loop as a bounded
@@ -129,13 +126,6 @@ struct Candidate {
     output: Statement,
     outer_update_temp: LocalId,
     accesses: CrossedAccesses,
-    factor: JamFactor,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum JamFactor {
-    Pair,
-    Quad,
 }
 
 #[derive(Clone, Copy)]
@@ -193,13 +183,9 @@ fn optimize_function(
         counters.inc("nests_seen");
         match match_candidate(function, analyses, outer_loop, inner_loop) {
             Ok(candidate) => {
-                let factor = candidate.factor;
                 apply_candidate(function, candidate)?;
                 counters.inc("rewrites");
-                counters.inc(match factor {
-                    JamFactor::Pair => "factor_two_rewrites",
-                    JamFactor::Quad => "factor_four_rewrites",
-                });
+                counters.inc("factor_four_rewrites");
                 // The loop/dominance snapshot describes the scalar CFG. Stop
                 // after one rewrite so a later candidate cannot consume it.
                 return Ok(ChangeSet::cfg().union(ChangeSet::locals()));
@@ -379,21 +365,17 @@ fn match_candidate(
         return Err(Reject::ScalarShape);
     }
 
+    if !i32_constant(&outer_guard.bound)
+        .is_some_and(|bound| bound >= MIN_BRANCH_JAM_QUAD_TRIP_COUNT && accesses.row_stride >= 4)
+    {
+        return Err(Reject::Domain);
+    }
     let original_peak = peak_integer_pressure(function, cfg, &outer_blocks);
-    if original_peak.saturating_add(MAX_NEW_BRANCH_JAM_PAIR_INTEGER_LIVE)
+    if original_peak.saturating_add(MAX_NEW_BRANCH_JAM_QUAD_INTEGER_LIVE)
         > MAX_BRANCH_JAM_INTEGER_PRESSURE
     {
         return Err(Reject::Pressure);
     }
-    let factor = if i32_constant(&outer_guard.bound)
-        .is_some_and(|bound| bound >= MIN_BRANCH_JAM_QUAD_TRIP_COUNT && accesses.row_stride >= 4)
-        && original_peak.saturating_add(MAX_NEW_BRANCH_JAM_QUAD_INTEGER_LIVE)
-            <= MAX_BRANCH_JAM_INTEGER_PRESSURE
-    {
-        JamFactor::Quad
-    } else {
-        JamFactor::Pair
-    };
 
     let inner_condition_statements = function
         .blocks
@@ -418,7 +400,6 @@ fn match_candidate(
         output: latch.output,
         outer_update_temp: latch.update_temp,
         accesses,
-        factor,
     })
 }
 
@@ -775,224 +756,7 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
             "internal error: branch-reduction outer header changed before rewrite",
         ));
     }
-
-    if candidate.factor == JamFactor::Quad {
-        return apply_quad_candidate(function, &candidate);
-    }
-
-    let lane_one_index = push_i32_temp(function);
-    let lane_one_accumulator = push_i32_temp(function);
-    let shared_predicate_value = push_i32_temp(function);
-    let lane_one_predicate_product = push_i32_temp(function);
-    let lane_one_remainder = push_i32_temp(function);
-    let lane_one_condition = push_i32_temp(function);
-    let shared_reduction_value = push_i32_temp(function);
-    let lane_one_product = push_i32_temp(function);
-    let lane_one_accumulate = push_i32_temp(function);
-
-    let base = function.blocks.next_id().raw();
-    let block_id = |offset: u32| {
-        base.checked_add(offset)
-            .map(BasicBlockId::from_raw)
-            .ok_or_else(|| CompileError::new("too many MIR blocks for branch-reduction jam"))
-    };
-    let pair_guard = block_id(0)?;
-    let pair_preheader = block_id(1)?;
-    let pair_inner_header = block_id(2)?;
-    let lane_zero_predicate = block_id(3)?;
-    let lane_zero_reduce = block_id(4)?;
-    let lane_one_predicate_shared = block_id(5)?;
-    let lane_one_predicate_unshared = block_id(6)?;
-    let lane_one_reduce_shared = block_id(7)?;
-    let lane_one_reduce_load = block_id(8)?;
-    let pair_inner_latch = block_id(9)?;
-    let pair_outer_latch = block_id(10)?;
-
-    let mut lane_map = LocalMap::default();
-    lane_map.insert(candidate.outer_induction, lane_one_index);
-    lane_map.insert(candidate.accumulator, lane_one_accumulator);
-    let lane_one_predicate_operand = remap_operand(&candidate.accesses.predicate_lane, &lane_map);
-    let lane_one_reduction_operand = remap_operand(&candidate.accesses.reduction_lane, &lane_map);
-    let lane_one_output = remap_statement(&candidate.output, &lane_map);
-
-    let lane_zero_predicate_statements = predicate_statements(
-        &candidate,
-        candidate.predicate.product,
-        candidate.predicate.remainder,
-        candidate.predicate.comparison,
-        Some(candidate.predicate.condition),
-        copy_local(shared_predicate_value),
-        candidate.accesses.predicate_lane.clone(),
-    );
-    let lane_one_predicate_statements = predicate_statements(
-        &candidate,
-        lane_one_predicate_product,
-        lane_one_remainder,
-        lane_one_condition,
-        None,
-        copy_local(shared_predicate_value),
-        lane_one_predicate_operand,
-    );
-    let lane_zero_reduction_statements = reduction_statements(
-        &candidate,
-        candidate.accumulator,
-        candidate.reduction.product,
-        candidate.reduction.accumulate_temp,
-        copy_local(shared_reduction_value),
-        candidate.accesses.reduction_lane.clone(),
-    );
-    let lane_one_reduction_statements = reduction_statements(
-        &candidate,
-        lane_one_accumulator,
-        lane_one_product,
-        lane_one_accumulate,
-        copy_local(shared_reduction_value),
-        lane_one_reduction_operand,
-    );
-
-    let shared_predicate_load = Statement::Assign {
-        place: Place::Local(shared_predicate_value),
-        rvalue: Rvalue::Use(candidate.accesses.predicate_common.clone()),
-    };
-    let shared_reduction_load = Statement::Assign {
-        place: Place::Local(shared_reduction_value),
-        rvalue: Rvalue::Use(candidate.accesses.reduction_common.clone()),
-    };
-    let mut pair_initializers = candidate.inner_initializers.clone();
-    pair_initializers.push(Statement::Assign {
-        place: Place::Local(lane_one_accumulator),
-        rvalue: Rvalue::Use(const_i32(0)),
-    });
-
-    // PERF: Two adjacent output lanes share the j-independent predicate load,
-    // one inner guard/backedge, and the reduction-common load whenever either
-    // predicate is true. The split lane-one blocks deliberately avoid loading
-    // that reduction operand on the both-false path. Exact crossed-base and
-    // pure-diamond checks above make all moved operations read-only.
-    //
-    // Keep the original outer header in front of this pair guard. Its `j < n`
-    // edge proves `j <= i32::MAX - 1` before evaluating `j + 1`; a successful
-    // pair guard further proves the later `j + 2` update cannot overflow. The
-    // false edge enters the original scalar body, which remains the odd tail.
-    function.blocks.push(BasicBlock {
-        statements: vec![
-            Statement::Assign {
-                place: Place::Local(lane_one_index),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Add,
-                    lhs: copy_local(candidate.outer_induction),
-                    rhs: const_i32(1),
-                    ty: ScalarType::I32,
-                },
-            },
-            Statement::Assign {
-                place: Place::Local(lane_one_condition),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Lt,
-                    lhs: copy_local(lane_one_index),
-                    rhs: candidate.bound.clone(),
-                    ty: ScalarType::I32,
-                },
-            },
-        ],
-        terminator: Terminator::SwitchBool {
-            discr: copy_local(lane_one_condition),
-            false_target: candidate.scalar_body,
-            true_target: pair_preheader,
-        },
-    });
-    function.blocks.push(BasicBlock {
-        statements: pair_initializers,
-        terminator: Terminator::Goto(pair_inner_header),
-    });
-    function.blocks.push(BasicBlock {
-        statements: candidate.inner_condition_statements.clone(),
-        terminator: Terminator::SwitchBool {
-            discr: copy_local(candidate.inner_condition),
-            false_target: pair_outer_latch,
-            true_target: lane_zero_predicate,
-        },
-    });
-    let mut first_predicate = vec![shared_predicate_load.clone()];
-    first_predicate.extend(lane_zero_predicate_statements);
-    function.blocks.push(BasicBlock {
-        statements: first_predicate,
-        terminator: Terminator::SwitchBool {
-            discr: copy_local(candidate.predicate.condition),
-            false_target: lane_one_predicate_unshared,
-            true_target: lane_zero_reduce,
-        },
-    });
-    let mut first_reduction = vec![shared_reduction_load.clone()];
-    first_reduction.extend(lane_zero_reduction_statements);
-    function.blocks.push(BasicBlock {
-        statements: first_reduction,
-        terminator: Terminator::Goto(lane_one_predicate_shared),
-    });
-    function.blocks.push(BasicBlock {
-        statements: lane_one_predicate_statements.clone(),
-        terminator: Terminator::SwitchBool {
-            discr: copy_local(lane_one_condition),
-            false_target: pair_inner_latch,
-            true_target: lane_one_reduce_shared,
-        },
-    });
-    function.blocks.push(BasicBlock {
-        statements: lane_one_predicate_statements,
-        terminator: Terminator::SwitchBool {
-            discr: copy_local(lane_one_condition),
-            false_target: pair_inner_latch,
-            true_target: lane_one_reduce_load,
-        },
-    });
-    function.blocks.push(BasicBlock {
-        statements: lane_one_reduction_statements.clone(),
-        terminator: Terminator::Goto(pair_inner_latch),
-    });
-    let mut second_reduction = vec![shared_reduction_load.clone()];
-    second_reduction.extend(lane_one_reduction_statements);
-    function.blocks.push(BasicBlock {
-        statements: second_reduction,
-        terminator: Terminator::Goto(pair_inner_latch),
-    });
-    function.blocks.push(BasicBlock {
-        statements: candidate.inner_update.clone(),
-        terminator: Terminator::Goto(pair_inner_header),
-    });
-    function.blocks.push(BasicBlock {
-        statements: vec![
-            candidate.output.clone(),
-            lane_one_output.clone(),
-            Statement::Assign {
-                place: Place::Local(candidate.outer_update_temp),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Add,
-                    lhs: copy_local(candidate.outer_induction),
-                    rhs: const_i32(2),
-                    ty: ScalarType::I32,
-                },
-            },
-            Statement::Assign {
-                place: Place::Local(candidate.outer_induction),
-                rvalue: Rvalue::Use(copy_local(candidate.outer_update_temp)),
-            },
-        ],
-        terminator: Terminator::Goto(candidate.outer_header),
-    });
-
-    let outer_header = function
-        .blocks
-        .get_mut(candidate.outer_header)
-        .ok_or_else(|| {
-            CompileError::new("internal error: missing branch-reduction outer header")
-        })?;
-    let Terminator::SwitchBool { true_target, .. } = &mut outer_header.terminator else {
-        return Err(CompileError::new(
-            "internal error: branch-reduction outer guard is no longer conditional",
-        ));
-    };
-    *true_target = pair_guard;
-    Ok(())
+    apply_quad_candidate(function, &candidate)
 }
 
 fn apply_quad_candidate(

@@ -114,7 +114,6 @@ struct ProgramShape {
 
 #[derive(Clone, Copy)]
 struct AddDef {
-    destination: LocalId,
     base: LocalId,
     amount: i32,
 }
@@ -328,7 +327,7 @@ fn add_defs(block: &BasicBlock) -> Vec<AddDef> {
         .iter()
         .filter_map(|statement| {
             let Statement::Assign {
-                place: Place::Local(destination),
+                place: Place::Local(_),
                 rvalue:
                     Rvalue::Binary {
                         op: MirBinaryOp::Add,
@@ -343,11 +342,7 @@ fn add_defs(block: &BasicBlock) -> Vec<AddDef> {
             let (base, amount) = operand_local(lhs)
                 .zip(operand_i32(rhs))
                 .or_else(|| operand_local(rhs).zip(operand_i32(lhs)))?;
-            Some(AddDef {
-                destination: *destination,
-                base,
-                amount,
-            })
+            Some(AddDef { base, amount })
         })
         .collect()
 }
@@ -369,7 +364,11 @@ fn indexed_write_count(block: &BasicBlock) -> usize {
 }
 
 fn constant_bound_branch_reduction(bound: i32) -> String {
-    EXACT_BRANCH_REDUCTION
+    constant_bound_source(EXACT_BRANCH_REDUCTION, bound)
+}
+
+fn constant_bound_source(source: &str, bound: i32) -> String {
+    source
         .replace("[8][8]", &format!("[{bound}][{bound}]"))
         .replace("while (j < n)", &format!("while (j < {bound})"))
         .replace("while (k < n)", &format!("while (k < {bound})"))
@@ -573,176 +572,6 @@ fn assert_quad_loaded_state_paths(function: &MirFunction, before_blocks: usize) 
     }
 }
 
-fn assert_scalar_tail_is_reachable(function: &MirFunction) {
-    let Some((paired_latch_id, paired_latch, induction)) =
-        function.blocks.iter().find_map(|(id, block)| {
-            (indexed_write_count(block) == 2)
-                .then(|| {
-                    add_defs(block)
-                        .into_iter()
-                        .find(|add| add.amount == 2)
-                        .map(|add| (id, block, add.base))
-                })
-                .flatten()
-        })
-    else {
-        panic!("missing paired outer latch");
-    };
-
-    let Some((outer_header, scalar_latch_id)) = function.blocks.iter().find_map(|(id, block)| {
-        if id == paired_latch_id || indexed_write_count(block) != 1 {
-            return None;
-        }
-        let has_step_one = add_defs(block)
-            .into_iter()
-            .any(|add| add.base == induction && add.amount == 1);
-        match (&block.terminator, has_step_one) {
-            (Terminator::Goto(header), true) => Some((*header, id)),
-            _ => None,
-        }
-    }) else {
-        panic!("missing preserved scalar cleanup latch");
-    };
-    assert_ne!(paired_latch_id, scalar_latch_id);
-    assert!(
-        matches!(paired_latch.terminator, Terminator::Goto(target) if target == outer_header),
-        "paired step-two latch must return through the original overflow-safe outer guard"
-    );
-
-    let Some(header) = function.blocks.get(outer_header) else {
-        panic!("missing original outer header");
-    };
-    let Terminator::SwitchBool {
-        true_target: pair_guard,
-        ..
-    } = header.terminator
-    else {
-        panic!("original outer header must remain a conditional j < bound guard");
-    };
-    let Some(pair_guard_block) = function.blocks.get(pair_guard) else {
-        panic!("missing adjacent-lane guard");
-    };
-    let Some(scalar_body) = function.blocks.iter().find_map(|(id, block)| {
-        let [inner_induction_init, accumulator_init] = block.statements.as_slice() else {
-            return None;
-        };
-        let assigns_zero = [inner_induction_init, accumulator_init]
-            .into_iter()
-            .all(|statement| {
-                matches!(
-                    statement,
-                    Statement::Assign {
-                        place: Place::Local(_),
-                        rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(0))),
-                    }
-                )
-            });
-        (assigns_zero && matches!(block.terminator, Terminator::Goto(_))).then_some(id)
-    }) else {
-        panic!("missing original scalar inner-loop preheader");
-    };
-    let Some(next_lane) = add_defs(pair_guard_block)
-        .into_iter()
-        .find(|add| add.base == induction && add.amount == 1)
-    else {
-        panic!("missing j + 1 in adjacent-lane guard");
-    };
-    let comparison_uses_next = pair_guard_block.statements.iter().any(|statement| {
-        matches!(
-            statement,
-            Statement::Assign {
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Lt,
-                    lhs,
-                    ty: ScalarType::I32,
-                    ..
-                },
-                ..
-            } if operand_local(lhs) == Some(next_lane.destination)
-        )
-    });
-    let pair_dispatches_to_scalar = comparison_uses_next
-        && matches!(
-            pair_guard_block.terminator,
-            Terminator::SwitchBool {
-                false_target,
-                true_target,
-                ..
-            } if false_target == scalar_body && true_target != scalar_body
-        );
-    assert!(
-        pair_dispatches_to_scalar,
-        "failed j + 1 < bound guard must enter the original scalar body"
-    );
-
-    // The original `j < bound` guard executes before `j + 1`; this both proves
-    // that the latter cannot overflow and preserves a scalar body for an odd
-    // final lane. These boundary counts show the two schedules partition work.
-    for trip_count in 0..=3 {
-        let mut j = 0;
-        let mut visited = 0;
-        while j + 1 < trip_count {
-            j += 2;
-            visited += 2;
-        }
-        while j < trip_count {
-            j += 1;
-            visited += 1;
-        }
-        assert_eq!(visited, trip_count);
-    }
-}
-
-#[test]
-fn branch_jam_pairs_exact_crossed_reduction_and_preserves_conditional_loads() {
-    let mut program = prepare_program(EXACT_BRANCH_REDUCTION);
-    let before_blocks = function_named(&program, "kernel").blocks.len();
-    let ctx = run_branch_jam(&mut program);
-
-    assert_eq!(
-        ctx.stats.counter("loop-branch-reduction-jam", "rewrites"),
-        1,
-        "{:#?}",
-        ctx.stats
-    );
-    if let Err(err) = verify_mir_program(&program) {
-        panic!("rewritten MIR failed verification: {err}");
-    }
-    let function = function_named(&program, "kernel");
-    assert_eq!(function.blocks.len(), before_blocks + 11);
-    let added = function
-        .blocks
-        .iter()
-        .skip(before_blocks)
-        .map(|(id, block)| (id, block))
-        .collect::<Vec<_>>();
-
-    // PERF invariant: p0=true loads the shared reduction operand once and p1
-    // reuses it; p0=false/p1=true has its own load, while both false jumps to
-    // the inner latch without speculating that load.
-    assert_eq!(added[4].1.statements.len(), 4);
-    assert_eq!(added[7].1.statements.len(), 3);
-    assert_eq!(added[8].1.statements.len(), 4);
-    assert_eq!(added[4].1.statements[0], added[8].1.statements[0]);
-    assert!(matches!(
-        added[5].1.terminator,
-        Terminator::SwitchBool {
-            false_target,
-            true_target,
-            ..
-        } if false_target == added[9].0 && true_target == added[7].0
-    ));
-    assert!(matches!(
-        added[6].1.terminator,
-        Terminator::SwitchBool {
-            false_target,
-            true_target,
-            ..
-        } if false_target == added[9].0 && true_target == added[8].0
-    ));
-    assert_scalar_tail_is_reachable(function);
-}
-
 #[test]
 fn branch_jam_quads_large_constant_crossed_reduction_with_scalar_tail() {
     let source = constant_bound_branch_reduction(32);
@@ -760,13 +589,6 @@ fn branch_jam_quads_large_constant_crossed_reduction_with_scalar_tail() {
         ctx.stats
             .counter("loop-branch-reduction-jam", "factor_four_rewrites"),
         1,
-        "{:#?}",
-        ctx.stats
-    );
-    assert_eq!(
-        ctx.stats
-            .counter("loop-branch-reduction-jam", "factor_two_rewrites"),
-        0,
         "{:#?}",
         ctx.stats
     );
@@ -803,44 +625,32 @@ fn branch_jam_quad_loaded_state_executes_each_selected_lane_once() {
 }
 
 #[test]
-fn branch_jam_keeps_factor_two_for_small_constant_trip_count() {
+fn branch_jam_rejects_trip_count_below_quad_amortization_floor() {
     let source = constant_bound_branch_reduction(15);
     let mut program = prepare_program(&source);
-    let before_blocks = function_named(&program, "kernel").blocks.len();
+    let before = program_shape(&program);
     let ctx = run_branch_jam(&mut program);
 
     assert_eq!(
         ctx.stats.counter("loop-branch-reduction-jam", "rewrites"),
-        1,
-        "{:#?}",
-        ctx.stats
-    );
-    assert_eq!(
-        ctx.stats
-            .counter("loop-branch-reduction-jam", "factor_two_rewrites"),
-        1,
-        "{:#?}",
-        ctx.stats
-    );
-    assert_eq!(
-        ctx.stats
-            .counter("loop-branch-reduction-jam", "factor_four_rewrites"),
         0,
         "{:#?}",
         ctx.stats
     );
-    if let Err(err) = verify_mir_program(&program) {
-        panic!("factor-two constant-bound MIR failed verification: {err}");
-    }
     assert_eq!(
-        function_named(&program, "kernel").blocks.len(),
-        before_blocks + 11
+        ctx.stats
+            .counter("loop-branch-reduction-jam", "rejected_domain"),
+        1,
+        "{:#?}",
+        ctx.stats
     );
+    assert_eq!(program_shape(&program), before);
 }
 
 #[test]
 fn branch_jam_retains_shared_row_cursor_after_pruning_shadowed_parents() {
-    let mut program = prepare_program(EXACT_BRANCH_REDUCTION);
+    let source = constant_bound_branch_reduction(32);
+    let mut program = prepare_program(&source);
     let before_blocks = function_named(&program, "kernel").blocks.len();
     let jam_ctx = run_branch_jam(&mut program);
     assert_eq!(
@@ -849,7 +659,7 @@ fn branch_jam_retains_shared_row_cursor_after_pruning_shadowed_parents() {
             .counter("loop-branch-reduction-jam", "rewrites"),
         1
     );
-    let paired_blocks = function_named(&program, "kernel")
+    let jammed_blocks = function_named(&program, "kernel")
         .blocks
         .iter()
         .skip(before_blocks)
@@ -857,7 +667,7 @@ fn branch_jam_retains_shared_row_cursor_after_pruning_shadowed_parents() {
         .collect::<Vec<_>>();
 
     let reduce_ctx = run_loop_reduce(&mut program);
-    // Two adjacent A[k][j] / B[k][j] lanes share cursor anchors. Their
+    // Four adjacent A[k][j] / B[k][j] lanes share cursor anchors. Their
     // recursively discovered A[k] / B[k] parents are never referenced once
     // the full nested places rewrite. The bounded cohort admits the three raw
     // mixed candidates, then offset coalescing and shadow pruning must leave
@@ -895,24 +705,24 @@ fn branch_jam_retains_shared_row_cursor_after_pruning_shadowed_parents() {
         .iter()
         .filter_map(|(local, decl)| (decl.name.as_deref() == Some("idx.ptr")).then_some(local))
         .collect::<BTreeSet<_>>();
-    let mut paired_cursor_uses = BTreeSet::new();
-    for block_id in paired_blocks {
+    let mut jammed_cursor_uses = BTreeSet::new();
+    for block_id in jammed_blocks {
         let block = function
             .blocks
             .get(block_id)
-            .unwrap_or_else(|| panic!("missing paired block {block_id:?}"));
+            .unwrap_or_else(|| panic!("missing jammed block {block_id:?}"));
         for statement in &block.statements {
             visit_statement_use_locals(statement, &mut |local| {
                 if cursor_locals.contains(&local) {
-                    paired_cursor_uses.insert(local);
+                    jammed_cursor_uses.insert(local);
                 }
             });
         }
     }
     assert_eq!(
-        paired_cursor_uses.len(),
+        jammed_cursor_uses.len(),
         4,
-        "paired k-loop should carry two row-stride and two stride-one cursors"
+        "quad k-loop should carry two row-stride and two stride-one cursors"
     );
 }
 
@@ -1024,7 +834,8 @@ fn loop_optimizer_preserves_affine_lane_shape_until_address_reduction() {
 
 #[test]
 fn branch_jam_rejects_output_that_can_alias_an_input() {
-    let source = EXACT_BRANCH_REDUCTION.replace("Z[row][j] = sum;", "X[row][j] = sum;");
+    let source =
+        constant_bound_branch_reduction(32).replace("Z[row][j] = sum;", "X[row][j] = sum;");
     let mut program = prepare_program(&source);
     let before = program_shape(&program);
     let ctx = run_branch_jam(&mut program);
@@ -1043,7 +854,7 @@ fn branch_jam_rejects_output_that_can_alias_an_input() {
 
 #[test]
 fn branch_jam_rejects_non_exact_predicate() {
-    let source = EXACT_BRANCH_REDUCTION.replace("% 2 == 0", "% 3 == 0");
+    let source = constant_bound_branch_reduction(32).replace("% 2 == 0", "% 3 == 0");
     let mut program = prepare_program(&source);
     let before = program_shape(&program);
     let ctx = run_branch_jam(&mut program);
@@ -1062,7 +873,7 @@ fn branch_jam_rejects_non_exact_predicate() {
 
 #[test]
 fn branch_jam_rejects_side_effecting_predicate() {
-    let source = EXACT_BRANCH_REDUCTION
+    let source = constant_bound_branch_reduction(32)
         .replace(
             "int kernel(int n, int row) {",
             "int observe(int x) { putint(x); return x; }\n\nint kernel(int n, int row) {",
@@ -1091,7 +902,8 @@ fn branch_jam_rejects_side_effecting_predicate() {
 
 #[test]
 fn branch_jam_rejects_predicate_condition_reusing_accumulator() {
-    let mut program = prepare_program(EXACT_BRANCH_REDUCTION);
+    let source = constant_bound_branch_reduction(32);
+    let mut program = prepare_program(&source);
     let shape = branch_reduction_shape(function_named(&program, "kernel"))
         .unwrap_or_else(|| panic!("missing strict branch-reduction diamond"));
     let function = function_named_mut(&mut program, "kernel");
@@ -1132,7 +944,8 @@ fn branch_jam_rejects_predicate_condition_reusing_accumulator() {
 
 #[test]
 fn branch_jam_rejects_inner_update_temp_reusing_accumulator() {
-    let mut program = prepare_program(EXACT_BRANCH_REDUCTION);
+    let source = constant_bound_branch_reduction(32);
+    let mut program = prepare_program(&source);
     let shape = branch_reduction_shape(function_named(&program, "kernel"))
         .unwrap_or_else(|| panic!("missing strict branch-reduction diamond"));
     let function = function_named_mut(&mut program, "kernel");
@@ -1144,8 +957,8 @@ fn branch_jam_rejects_inner_update_temp_reusing_accumulator() {
         panic!("inner latch no longer has update-and-copy shape");
     };
 
-    // Reusing `sum` for k+1 is legal MIR, but the paired loop carries only the
-    // lane-zero write. A fresh lane-one accumulator would retain a different
+    // Reusing `sum` for k+1 is legal MIR, but the jammed loop carries only the
+    // lane-zero write. Fresh lane accumulators would retain different
     // value, so this local-role collision must block the transformation.
     let Statement::Assign { place, .. } = update else {
         panic!("inner update is not an assignment");
@@ -1176,7 +989,8 @@ fn branch_jam_rejects_inner_update_temp_reusing_accumulator() {
 
 #[test]
 fn branch_jam_rejects_indirectly_observable_lane_private_local() {
-    let mut program = prepare_program(EXACT_BRANCH_REDUCTION);
+    let source = constant_bound_branch_reduction(32);
+    let mut program = prepare_program(&source);
     let accumulator = branch_reduction_shape(function_named(&program, "kernel"))
         .unwrap_or_else(|| panic!("missing strict branch-reduction diamond"))
         .accumulator;
@@ -1244,7 +1058,8 @@ fn branch_jam_rejects_indirectly_observable_lane_private_local() {
 
 #[test]
 fn branch_jam_rejects_pointer_local_matrix_root() {
-    let mut program = prepare_program(LOCAL_ARRAY_BRANCH_REDUCTION);
+    let source = constant_bound_source(LOCAL_ARRAY_BRANCH_REDUCTION, 32);
+    let mut program = prepare_program(&source);
 
     // First prove that the otherwise identical real local-array shape is a
     // positive candidate; the negative half below changes only root identity.
@@ -1316,7 +1131,8 @@ fn branch_jam_rejects_pointer_local_matrix_root() {
 
 #[test]
 fn branch_jam_rejects_exhausted_integer_pressure_reserve() {
-    let mut program = prepare_program(HIGH_PRESSURE_BRANCH_REDUCTION);
+    let source = constant_bound_source(HIGH_PRESSURE_BRANCH_REDUCTION, 32);
+    let mut program = prepare_program(&source);
     let before = program_shape(&program);
     let ctx = run_branch_jam(&mut program);
 
