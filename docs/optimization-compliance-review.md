@@ -1,9 +1,12 @@
 # Optimization Compliance and Reduction Review
 
-This review uses the compiler state at `8aa3a3e` plus the user's pre-existing
-workspace changes as the baseline. It does not compare against `origin/main`.
-Performance means the 60 cases in `Test_Cases/performance`; QEMU is an iteration
-signal, while BOOM v3 remains the final target.
+This review uses the exact `regional/main` revision
+`8aa3a3e6197d3d39e5887b1af5116f14928f95bd` as the authoritative baseline. It
+does not compare against `origin/main`. A patch's direct parent may also be
+measured to attribute a change, but it never replaces `regional/main` as the
+acceptance baseline. Performance means the 60 cases in
+`Test_Cases/performance`; QEMU is an iteration signal, while BOOM v3 remains
+the final target.
 
 ## Decision rule
 
@@ -102,6 +105,45 @@ SSA, register allocation, or emission. In particular, `unroll_and_jam`,
 `global_scalar_promotion` account for roughly 9.5k physical lines and repeat
 CFG/loop legality machinery. They must not be replaced by an unproved generic
 pass in one rewrite.
+
+## Frozen baseline for the loop-infrastructure tranche
+
+The next tranche starts from production HEAD
+`c390c10b8146e12561ef175404072ded4d31a135`, with `regional/main@8aa3a3e` kept
+as the authoritative comparison point. At admission:
+
+- production Rust source is 63,756 physical lines versus 90,426 at
+  `regional/main`, a reduction of 26,670 lines;
+- the exact full QEMU protocol (`full`, 5 measured process runs, 3 benchmark
+  iterations, one warmup, median wall time) passes all 60 performance cases for
+  both compilers;
+- the QEMU score geomean is 125.55 for `regional/main` and 125.52 for the
+  starting HEAD, a difference of -0.03 percentage points and not a BOOM
+  performance claim;
+- aggregate MIR leaf-pass executions fell from 6,540 to 5,820, measured leaf
+  time from 956,030 us to 585,098 us, and analysis builds from 6,036 to 2,856.
+
+The tranche gate is: all 60 cases remain correct, stable per-case QEMU
+regressions stay within 5%, score geomean within 2%, and MIR leaf time and
+analysis builds within 5%. `loop-modular-recurrence-collapse` must retain three
+collapses and the bitwise reduction path must retain 21 collapses. Any
+behavioral phase that crosses a gate is reverted independently; analysis types
+and precise invalidation may remain when they are behavior-preserving.
+
+The admitted implementation order is:
+
+1. make loop-simplify describe a unique structural latch instead of requiring
+   every unique backedge to be wrapped in an empty `goto` block, while retaining
+   true multiple-backedge merging;
+2. return function-local CFG changes from loop-simplify;
+3. centralize loop-exit liveness and address observability queries, then migrate
+   one retained consumer at a time;
+4. centralize exact use-point affine expression recovery for loop transforms;
+5. remove only analysis/cache surfaces that have no production legality
+   consumer after those migrations.
+
+This is infrastructure work, not an arbitrary affine scheduler. The complete
+polyhedral experiment remains isolated on `experiment/polyhedral-8aa3a3e`.
 
 ## Shared counted-loop migration
 
