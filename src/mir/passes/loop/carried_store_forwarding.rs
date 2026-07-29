@@ -6,7 +6,7 @@ use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
 use crate::mir::core::liveness::peak_integer_pressure;
 use crate::mir::core::loop_facts::loop_local_def_counts;
-use crate::mir::core::loop_shape::unique_goto_preheader;
+use crate::mir::core::loop_shape::{LoopConditionForm, LoopSimplifyForm};
 use crate::mir::core::visit::{
     LocalAccessCounts, statement_reads_local, terminator_reads_local, visit_statement_operands_mut,
 };
@@ -15,8 +15,8 @@ use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
 use crate::mir::passes::framework::{AnalysisSnapshot, AnalysisUsage, ChangeSet, PassInfo};
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, MirType, Operand,
-    Place, Rvalue, Statement, Terminator,
+    BasicBlock, BasicBlockId, LocalId, MirFunction, MirProgram, MirType, Operand, Place, Rvalue,
+    Statement, Terminator,
 };
 
 const MAX_PROJECTED_MIR_INTEGER_PRESSURE: usize = 20;
@@ -55,7 +55,7 @@ impl MirPass for LoopCarriedStoreForwarding {
                 function,
                 AnalysisUsage {
                     alias: true,
-                    ..AnalysisUsage::loops()
+                    ..AnalysisUsage::scev_loops()
                 },
             );
             let change = optimize_function(function, &analyses, &mut counters)?;
@@ -172,84 +172,43 @@ fn discover_control(
     natural_loop: &NaturalLoop,
     local_counts: &LocalAccessCounts,
 ) -> Option<LoopControl> {
-    let latch = natural_loop.unique_latch()?;
-    if natural_loop.blocks.len() != 2 || natural_loop.header == latch {
+    let form = LoopSimplifyForm::analyze(function, analyses.cfg(), natural_loop)?;
+    let counted = analyses.counted_loop(function, natural_loop)?;
+    if natural_loop.blocks.len() != 2
+        || counted.header == counted.latch
+        || counted.body != counted.latch
+        || !counted.body_on_true
+        || counted.comparison_statement != 0
+        || counted.condition_form != LoopConditionForm::Direct
+        || !counted.guard_suffix_is_exact
+        || form.preheader() != counted.preheader
+        || form.header() != counted.header
+        || form.unique_plain_goto_latch(function) != Some(counted.latch)
+        || form.dedicated_exits() != [counted.exit]
+        || !is_plain_i32_local(function, counted.condition)
+    {
         return None;
     }
-    let preheader = unique_goto_preheader(function, analyses.cfg(), natural_loop)?;
-    let header = function.blocks.get(natural_loop.header)?;
-    let body = function.blocks.get(latch)?;
+    let header = function.blocks.get(counted.header)?;
     let [guard_statement] = header.statements.as_slice() else {
         return None;
     };
-    let Statement::Assign {
-        place: Place::Local(condition),
-        rvalue:
-            Rvalue::Binary {
-                op,
-                lhs,
-                rhs,
-                ty: ScalarType::I32,
-            },
-    } = guard_statement
-    else {
-        return None;
-    };
-    if !matches!(
-        op,
-        MirBinaryOp::Eq
-            | MirBinaryOp::Ne
-            | MirBinaryOp::Lt
-            | MirBinaryOp::Le
-            | MirBinaryOp::Gt
-            | MirBinaryOp::Ge
-    ) || !is_plain_i32_operand(function, lhs)
-        || !is_plain_i32_operand(function, rhs)
-        || !is_plain_i32_local(function, *condition)
-    {
-        return None;
-    }
-    let Terminator::SwitchBool {
-        discr: Operand::Copy(discr),
-        false_target: exit,
-        true_target,
-    } = &header.terminator
-    else {
-        return None;
-    };
-    if discr.as_ref() != &Place::Local(*condition)
-        || *true_target != latch
-        || natural_loop.blocks.contains(exit)
-        || !matches!(body.terminator, Terminator::Goto(target) if target == natural_loop.header)
-    {
-        return None;
-    }
-
-    let header_predecessors = analyses.cfg().predecessors(natural_loop.header);
-    if header_predecessors.len() != 2
-        || !header_predecessors.contains(&preheader)
-        || !header_predecessors.contains(&latch)
-        || analyses.cfg().predecessors(latch) != [natural_loop.header]
-        || analyses.cfg().predecessors(*exit) != [natural_loop.header]
-    {
-        return None;
-    }
 
     // The first iteration bypasses the original header after the same guard is
     // evaluated in the preheader. Its sole definition therefore cannot feed
     // the body or escape; the original header remains the post-iteration test.
-    if local_counts.definition_count(*condition) != 1
-        || local_read_outside_header_terminator(function, natural_loop.header, *condition)
+    if local_counts.definition_count(counted.condition) != 1
+        || local_read_outside_header_terminator(function, counted.header, counted.condition)
     {
         return None;
     }
 
     Some(LoopControl {
-        preheader,
-        header: natural_loop.header,
-        body: latch,
-        exit: *exit,
-        condition: *condition,
+        preheader: counted.preheader,
+        header: counted.header,
+        body: counted.latch,
+        exit: counted.exit,
+        condition: counted.condition,
         guard_statement: guard_statement.clone(),
     })
 }
