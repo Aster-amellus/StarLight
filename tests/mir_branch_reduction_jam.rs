@@ -399,6 +399,26 @@ fn indexed_write_count(block: &BasicBlock) -> usize {
         .count()
 }
 
+fn zero_initializes(statement: &Statement, local: LocalId) -> bool {
+    matches!(
+        statement,
+        Statement::Assign {
+            place: Place::Local(destination),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(0))),
+        } if *destination == local
+    )
+}
+
+fn outputs_accumulator(statement: &Statement, accumulator: LocalId) -> bool {
+    matches!(
+        statement,
+        Statement::Assign {
+            place: Place::Index { .. },
+            rvalue: Rvalue::Use(value),
+        } if operand_local(value) == Some(accumulator)
+    )
+}
+
 fn constant_bound_branch_reduction(bound: i32) -> String {
     constant_bound_source(EXACT_BRANCH_REDUCTION, bound)
 }
@@ -744,6 +764,84 @@ fn branch_jam_resolves_reduction_and_deep_update_copies_by_dataflow() {
     if let Err(err) = verify_mir_program(&program) {
         panic!("dataflow-matched branch jam failed verification: {err}");
     }
+}
+
+#[test]
+fn branch_jam_uses_loop_facts_for_initializer_and_output_order() {
+    let source = constant_bound_branch_reduction(32);
+    let mut program = prepare_program(&source);
+    let shape = branch_reduction_shape(function_named(&program, "kernel"))
+        .unwrap_or_else(|| panic!("missing branch-reduction diamond"));
+    let function = function_named_mut(&mut program, "kernel");
+    let dead_initializer = push_temp_i32(function, "dead_initializer");
+    let (_, inner_preheader) = function
+        .blocks
+        .iter_mut()
+        .find(|(_, block)| {
+            block.statements.len() == 2
+                && block
+                    .statements
+                    .iter()
+                    .any(|statement| zero_initializes(statement, shape.accumulator))
+        })
+        .unwrap_or_else(|| panic!("missing reduction preheader"));
+    inner_preheader.statements.swap(0, 1);
+    inner_preheader.statements.push(Statement::Assign {
+        place: Place::Local(dead_initializer),
+        rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(0))),
+    });
+
+    let (_, outer_latch) = function
+        .blocks
+        .iter_mut()
+        .find(|(_, block)| {
+            block
+                .statements
+                .iter()
+                .any(|statement| outputs_accumulator(statement, shape.accumulator))
+        })
+        .unwrap_or_else(|| panic!("missing reduction output latch"));
+    outer_latch.statements.swap(0, 1);
+
+    let ctx = run_branch_jam(&mut program);
+    assert_eq!(
+        ctx.stats
+            .counter("loop-branch-reduction-jam", "factor_four_rewrites"),
+        1,
+        "{:#?}",
+        ctx.stats
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("loop-fact matched branch jam failed verification: {err}");
+    }
+}
+
+#[test]
+fn branch_jam_rejects_output_after_induction_writeback() {
+    let source = constant_bound_branch_reduction(32);
+    let mut program = prepare_program(&source);
+    let shape = branch_reduction_shape(function_named(&program, "kernel"))
+        .unwrap_or_else(|| panic!("missing branch-reduction diamond"));
+    let function = function_named_mut(&mut program, "kernel");
+    let (_, outer_latch) = function
+        .blocks
+        .iter_mut()
+        .find(|(_, block)| {
+            block
+                .statements
+                .iter()
+                .any(|statement| outputs_accumulator(statement, shape.accumulator))
+        })
+        .unwrap_or_else(|| panic!("missing reduction output latch"));
+    outer_latch.statements.rotate_left(1);
+
+    let before = program_shape(&program);
+    let ctx = run_branch_jam(&mut program);
+    assert_eq!(
+        ctx.stats.counter("loop-branch-reduction-jam", "rewrites"),
+        0
+    );
+    assert_eq!(program_shape(&program), before);
 }
 
 #[test]

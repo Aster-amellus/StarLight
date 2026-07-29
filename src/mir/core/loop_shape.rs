@@ -5,11 +5,12 @@ use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::scev::{ScevAnalysis, ScevValue};
 use crate::mir::analysis::{Cfg, NaturalLoop};
 use crate::mir::core::expr::{
-    assigned_copy, assigned_i32_add_const, assigned_i32_const, copied_local,
-    operand_const_i32 as operand_i32,
+    assigned_copy, assigned_i32_const, copied_local, operand_const_i32 as operand_i32,
 };
 use crate::mir::core::loop_facts::{LoopRegion, LoopValueContract, loop_assigned_local_counts};
-use crate::mir::core::visit::{reaching_local_rvalue, statement_defines_local};
+use crate::mir::core::visit::{
+    LocalAccessCounts, reaching_local_rvalue, statement_def_place, statement_defines_local,
+};
 use crate::mir::{
     BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Statement,
     Terminator,
@@ -148,34 +149,59 @@ pub enum LoopConditionForm {
     NeZero,
 }
 
-#[derive(Debug, Clone)]
-pub struct ZeroInitializedAccumulator {
-    pub initializers: Vec<Statement>,
-    pub accumulator: LocalId,
+/// Clones exactly the requested zero initializers from a loop preheader.
+///
+/// Unused scalar initializers may coexist in the block but are intentionally
+/// omitted from the transformed path.
+pub fn clone_zero_initializers(
+    function: &MirFunction,
+    local_counts: &LocalAccessCounts,
+    counted: &CountedLoop,
+    required: &[LocalId],
+) -> Option<Vec<Statement>> {
+    let block = function.blocks.get(counted.preheader)?;
+    if !counted.has_zero_start_unit_step()
+        || !matches!(block.terminator, Terminator::Goto(target) if target == counted.header)
+    {
+        return None;
+    }
+    let mut selected = Vec::with_capacity(required.len());
+    for local in required {
+        let mut matches = block
+            .statements
+            .iter()
+            .enumerate()
+            .filter(|(_, statement)| assigned_i32_const(statement) == Some((*local, 0)));
+        selected.push(matches.next()?);
+        matches.next().is_none().then_some(())?;
+    }
+    if block
+        .statements
+        .iter()
+        .enumerate()
+        .any(|(index, statement)| {
+            !selected
+                .iter()
+                .any(|(selected_index, _)| *selected_index == index)
+                && !unobservable_local_initializer(statement, local_counts)
+        })
+    {
+        return None;
+    }
+    selected.sort_by_key(|(index, _)| *index);
+    Some(
+        selected
+            .into_iter()
+            .map(|(_, statement)| statement.clone())
+            .collect(),
+    )
 }
 
-/// Matches the strict `iv = 0; accumulator = 0; goto` preheader shape used by
-/// loop-nest transforms that clone lane-private reduction state.
-pub fn match_zero_initialized_accumulator(
-    function: &MirFunction,
-    preheader: BasicBlockId,
-    induction: LocalId,
-) -> Option<ZeroInitializedAccumulator> {
-    let block = function.blocks.get(preheader)?;
-    let [induction_init, accumulator_init] = block.statements.as_slice() else {
-        return None;
-    };
-    if assigned_i32_const(induction_init) != Some((induction, 0)) {
-        return None;
-    }
-    let (accumulator, value) = assigned_i32_const(accumulator_init)?;
-    if accumulator == induction || value != 0 || !matches!(block.terminator, Terminator::Goto(_)) {
-        return None;
-    }
-    Some(ZeroInitializedAccumulator {
-        initializers: vec![induction_init.clone(), accumulator_init.clone()],
-        accumulator,
-    })
+fn unobservable_local_initializer(statement: &Statement, local_counts: &LocalAccessCounts) -> bool {
+    assigned_i32_const(statement)
+        .map(|(destination, _)| destination)
+        .or_else(|| assigned_copy(statement).map(|(destination, _)| destination))
+        .is_some_and(|destination| local_counts.is_single_def_unused(destination))
 }
 
 #[derive(Debug, Clone)]
@@ -186,6 +212,7 @@ pub struct AccumulatorOutputLatch {
 
 #[derive(Debug, Clone)]
 pub struct MultiplyAddReduction {
+    pub accumulator: LocalId,
     pub product: LocalId,
     pub product_lhs: Operand,
     pub product_rhs: Operand,
@@ -197,7 +224,16 @@ pub struct MultiplyAddReduction {
 ///
 /// Each use is tied to the nearest preceding definition, so independent
 /// statements may be reordered without accepting a stale or cyclic value.
-pub fn match_multiply_add_reduction(
+pub fn find_multiply_add_reduction(block: &BasicBlock) -> Option<MultiplyAddReduction> {
+    let mut reductions = block.statements.iter().filter_map(|statement| {
+        let (accumulator, _) = assigned_copy(statement)?;
+        match_multiply_add_reduction(block, accumulator)
+    });
+    let reduction = reductions.next()?;
+    reductions.next().is_none().then_some(reduction)
+}
+
+fn match_multiply_add_reduction(
     block: &BasicBlock,
     accumulator: LocalId,
 ) -> Option<MultiplyAddReduction> {
@@ -222,6 +258,7 @@ pub fn match_multiply_add_reduction(
     let (product_index, product_rvalue) = reaching_local_rvalue(block, product, add_index)?;
     let (product_lhs, product_rhs) = i32_binary_operands(product_rvalue, MirBinaryOp::Mul)?;
     Some(MultiplyAddReduction {
+        accumulator,
         product,
         product_lhs: product_lhs.clone(),
         product_rhs: product_rhs.clone(),
@@ -240,34 +277,49 @@ fn i32_binary_operands(rvalue: &Rvalue, expected: MirBinaryOp) -> Option<(&Opera
     (*op == expected && *ty == ScalarType::I32).then_some((lhs, rhs))
 }
 
-/// Matches `indexed_place = accumulator; next = iv + 1; iv = next`.
+/// Matches one accumulator output plus the complete SCEV-proven IV update.
+///
+/// Computing the next IV may precede the output, but committing it may not:
+/// an indexed output can still read the current IV directly.
 pub fn match_accumulator_output_latch(
     function: &MirFunction,
-    latch: BasicBlockId,
-    induction: LocalId,
+    counted: &CountedLoop,
     accumulator: LocalId,
 ) -> Option<AccumulatorOutputLatch> {
-    let block = function.blocks.get(latch)?;
-    let [output, update, copy] = block.statements.as_slice() else {
-        return None;
-    };
-    let Statement::Assign {
-        place: Place::Index { .. },
-        rvalue: Rvalue::Use(value),
-    } = output
-    else {
-        return None;
-    };
-    if copied_local(value) != Some(accumulator) {
+    let block = function.blocks.get(counted.latch)?;
+    if counted.step != 1
+        || counted.induction_update_statements.is_empty()
+        || !matches!(block.terminator, Terminator::Goto(target) if target == counted.header)
+    {
         return None;
     }
-    let (update_temp, base, amount) = assigned_i32_add_const(update)?;
-    if base != induction || amount != 1 || assigned_copy(copy) != Some((induction, update_temp)) {
+    let mut outputs = block
+        .statements
+        .iter()
+        .enumerate()
+        .filter(|(_, statement)| {
+            matches!(
+                statement,
+                Statement::Assign {
+                    place: Place::Index { .. },
+                    rvalue: Rvalue::Use(value),
+                } if copied_local(value) == Some(accumulator)
+            )
+        });
+    let (output_index, output) = outputs.next()?;
+    outputs.next().is_none().then_some(())?;
+    if block.statements.iter().enumerate().any(|(index, _)| {
+        index != output_index && !counted.induction_update_statements.contains(&index)
+    }) {
+        return None;
+    }
+    let writeback_index = counted.induction_writeback_index(function)?;
+    if output_index >= writeback_index {
         return None;
     }
     Some(AccumulatorOutputLatch {
         output: output.clone(),
-        update_temp,
+        update_temp: counted.induction_update_temp(function)?,
     })
 }
 
@@ -286,6 +338,46 @@ impl CountedLoop {
 
     pub fn has_zero_start_unit_step_from(&self, preheader: BasicBlockId) -> bool {
         self.preheader == preheader && self.has_zero_start_unit_step()
+    }
+
+    pub fn induction_update_temp(&self, function: &MirFunction) -> Option<LocalId> {
+        let block = function.blocks.get(self.latch)?;
+        let Place::Local(local) = statement_def_place(
+            block
+                .statements
+                .get(*self.induction_update_statements.first()?)?,
+        )?
+        else {
+            return None;
+        };
+        Some(*local)
+    }
+
+    /// Locates the SCEV update statement that commits the next induction value.
+    pub fn induction_writeback_index(&self, function: &MirFunction) -> Option<usize> {
+        let block = function.blocks.get(self.latch)?;
+        self.induction_update_statements
+            .iter()
+            .copied()
+            .find(|index| {
+                block
+                    .statements
+                    .get(*index)
+                    .is_some_and(|statement| statement_defines_local(statement, self.induction))
+            })
+    }
+
+    /// Returns the update temporary when the latch contains no loop work
+    /// other than the SCEV-proven recurrence.
+    pub fn exclusive_induction_update_temp(&self, function: &MirFunction) -> Option<LocalId> {
+        let block = function.blocks.get(self.latch)?;
+        if self.step != 1
+            || block.statements.len() != self.induction_update_statements.len()
+            || !matches!(block.terminator, Terminator::Goto(target) if target == self.header)
+        {
+            return None;
+        }
+        self.induction_update_temp(function)
     }
 
     /// Clones the complete SCEV-proven recurrence update, including any

@@ -1397,6 +1397,41 @@ fn unroll_and_jam_accepts_deep_pointwise_successor_copy_chain() {
 }
 
 #[test]
+fn unroll_and_jam_matches_pointwise_update_by_scev_position() {
+    let mut program = prepare_update_store_program(TRIANGULAR_POINTWISE_NEST);
+    let function = function_named_mut(&mut program, "kernel");
+    let (_, body) = function
+        .blocks
+        .iter_mut()
+        .find(|(_, block)| {
+            block.statements.iter().any(|statement| {
+                matches!(
+                    statement,
+                    Statement::Store {
+                        ty: ScalarType::F32,
+                        ..
+                    }
+                )
+            })
+        })
+        .unwrap_or_else(|| panic!("missing pointwise body"));
+    let update = body.statements.remove(4);
+    body.statements.insert(0, update);
+
+    let ctx = run_unroll_and_jam(&mut program);
+    assert_eq!(
+        ctx.stats
+            .counter("loop-unroll-and-jam", "pointwise_rewrites"),
+        1,
+        "{:#?}",
+        ctx.stats
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("SCEV-positioned pointwise MIR failed verification: {err}");
+    }
+}
+
+#[test]
 fn unroll_and_jam_uses_flattened_affine_pointwise_accesses() {
     let mut program = prepare_update_store_program(RANK_INDEPENDENT_POINTWISE_NEST);
     let ctx = run_unroll_and_jam(&mut program);

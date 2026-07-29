@@ -9,18 +9,17 @@ use crate::mir::analysis::affine::{
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::core::expr::{
     assign_copy, assign_i32_add_const, assign_i32_binary, assign_i32_const, assign_local,
-    assigned_copy, assigned_i32_add_const as assigned_add_const, assigned_i32_const, const_i32,
-    copied_local, copy_local, local_is_plain_i32,
+    const_i32, copied_local, copy_local, local_is_plain_i32,
 };
 use crate::mir::core::liveness::peak_integer_pressure;
 use crate::mir::core::loop_shape::{
     CountedLoop, analyze_perfect_counted_loop_nest, analyze_square_counted_loop_nest,
-    match_accumulator_output_latch, match_multiply_add_reduction,
-    match_zero_initialized_accumulator, unique_goto_preheader,
+    clone_zero_initializers, find_multiply_add_reduction, match_accumulator_output_latch,
+    unique_goto_preheader,
 };
 use crate::mir::core::remap::{LocalMap, remap_operand, remap_statement};
 use crate::mir::core::visit::{
-    statement_def_place, visit_place_operands_mut, visit_statement_use_locals,
+    LocalAccessCounts, statement_def_place, visit_place_operands_mut, visit_statement_use_locals,
     visit_terminator_use_locals,
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
@@ -196,6 +195,7 @@ fn optimize_function(
 ) -> Result<ChangeSet, CompileError> {
     let loops = analyses.loops();
     let nest = analyses.loop_nest();
+    let local_counts = LocalAccessCounts::analyze(function);
 
     for outer_id in 0..nest.len() {
         let [inner_id] = nest.children(outer_id) else {
@@ -212,7 +212,13 @@ fn optimize_function(
 
         counters.inc("nests_seen");
         match match_candidate(
-            function, analyses, outer_id, *inner_id, outer_loop, inner_loop,
+            function,
+            analyses,
+            &local_counts,
+            outer_id,
+            *inner_id,
+            outer_loop,
+            inner_loop,
         ) {
             Ok(candidate) => {
                 let pointwise = candidate.is_pointwise();
@@ -243,15 +249,22 @@ fn optimize_function(
 fn match_candidate(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
+    local_counts: &LocalAccessCounts,
     outer_id: usize,
     inner_id: usize,
     outer_loop: &NaturalLoop,
     inner_loop: &NaturalLoop,
 ) -> Result<Candidate, CandidateRejections> {
-    match match_reduction_candidate(function, analyses, outer_loop, inner_loop) {
+    match match_reduction_candidate(function, analyses, local_counts, outer_loop, inner_loop) {
         Ok(candidate) => Ok(Candidate::Reduction(candidate)),
         Err(reduction) => match match_pointwise_candidate(
-            function, analyses, outer_id, inner_id, outer_loop, inner_loop,
+            function,
+            analyses,
+            local_counts,
+            outer_id,
+            inner_id,
+            outer_loop,
+            inner_loop,
         ) {
             Ok(candidate) => Ok(Candidate::Pointwise(candidate)),
             Err(pointwise) => Err(CandidateRejections {
@@ -265,6 +278,7 @@ fn match_candidate(
 fn match_reduction_candidate(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
+    local_counts: &LocalAccessCounts,
     outer_loop: &NaturalLoop,
     inner_loop: &NaturalLoop,
 ) -> Result<ReductionCandidate, Reject> {
@@ -298,14 +312,17 @@ fn match_reduction_candidate(
         return Err(Reject::NestShape);
     }
 
-    let inner_init =
-        match_zero_initialized_accumulator(function, inner_preheader, inner_guard.induction)
-            .ok_or(Reject::InitializerShape)?;
-    let accumulator = inner_init.accumulator;
-    let body = match_inner_body(function, &inner_guard, accumulator).ok_or(Reject::BodyShape)?;
-    let latch =
-        match_accumulator_output_latch(function, outer_latch, outer_guard.induction, accumulator)
-            .ok_or(Reject::LatchShape)?;
+    let body = match_inner_body(function, &inner_guard).ok_or(Reject::BodyShape)?;
+    let accumulator = body.accumulator;
+    let inner_initializers = clone_zero_initializers(
+        function,
+        local_counts,
+        &inner_guard,
+        &[inner_guard.induction, accumulator],
+    )
+    .ok_or(Reject::InitializerShape)?;
+    let latch = match_accumulator_output_latch(function, &outer_guard, accumulator)
+        .ok_or(Reject::LatchShape)?;
 
     // Splitting adjacent columns creates lane-private scalar state. The grouped
     // path leaves the original locals holding lane zero, whereas scalar
@@ -370,7 +387,7 @@ fn match_reduction_candidate(
         inner_condition: inner_guard.condition,
         outer_induction: outer_guard.induction,
         bound: outer_guard.bound.clone(),
-        inner_initializers: inner_init.initializers,
+        inner_initializers,
         accumulator,
         product: body.product,
         common_operand: matrix.common,
@@ -401,6 +418,7 @@ struct PointwiseBody {
 fn match_pointwise_candidate(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
+    local_counts: &LocalAccessCounts,
     outer_id: usize,
     inner_id: usize,
     outer_loop: &NaturalLoop,
@@ -466,14 +484,17 @@ fn match_pointwise_candidate(
     require_unit_step_induction(&outer_guard)?;
     require_zero_start_unit_induction(&inner_guard, inner_preheader)?;
 
-    let inner_initializers =
-        match_pointwise_inner_initializers(function, inner_preheader, inner_guard.induction)
-            .ok_or(Reject::InitializerShape)?;
-    let body = match_pointwise_body(function, inner_latch, inner_guard.induction)
-        .ok_or(Reject::BodyShape)?;
-    let outer_update_temp =
-        match_pointwise_outer_latch(function, outer_latch, outer_guard.induction)
-            .ok_or(Reject::LatchShape)?;
+    let inner_initializers = clone_zero_initializers(
+        function,
+        local_counts,
+        &inner_guard,
+        &[inner_guard.induction],
+    )
+    .ok_or(Reject::InitializerShape)?;
+    let body = match_pointwise_body(function, &inner_guard).ok_or(Reject::BodyShape)?;
+    let outer_update_temp = outer_guard
+        .exclusive_induction_update_temp(function)
+        .ok_or(Reject::LatchShape)?;
 
     if [body.product, body.result, body.address]
         .into_iter()
@@ -551,40 +572,32 @@ fn match_pointwise_candidate(
     })
 }
 
-fn match_pointwise_inner_initializers(
-    function: &MirFunction,
-    preheader: BasicBlockId,
-    induction: LocalId,
-) -> Option<Vec<Statement>> {
-    let block = function.blocks.get(preheader)?;
-    let [induction_init] = block.statements.as_slice() else {
+fn match_pointwise_body(function: &MirFunction, counted: &CountedLoop) -> Option<PointwiseBody> {
+    let block = function.blocks.get(counted.latch)?;
+    let writeback_index = counted.induction_writeback_index(function)?;
+    let work = block
+        .statements
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !counted.induction_update_statements.contains(index))
+        .collect::<Vec<_>>();
+    let [
+        (product_index, product_statement),
+        (address_index, address_statement),
+        (result_index, result_statement),
+        (store_index, store_statement),
+    ] = work.as_slice()
+    else {
         return None;
     };
-    if assigned_i32_const(induction_init) != Some((induction, 0))
+    if counted.step != 1
+        || [product_index, address_index, result_index, store_index]
+            .into_iter()
+            .any(|index| *index >= writeback_index)
         || !matches!(block.terminator, Terminator::Goto(_))
     {
         return None;
     }
-    Some(vec![induction_init.clone()])
-}
-
-fn match_pointwise_body(
-    function: &MirFunction,
-    body: BasicBlockId,
-    induction: LocalId,
-) -> Option<PointwiseBody> {
-    let block = function.blocks.get(body)?;
-    let [
-        product_statement,
-        address_statement,
-        result_statement,
-        store_statement,
-        update_statement,
-        copy_statement,
-    ] = block.statements.as_slice()
-    else {
-        return None;
-    };
 
     let Statement::Assign {
         place: Place::Local(product),
@@ -635,43 +648,19 @@ fn match_pointwise_body(
     if copied_local(store_address) != Some(*address) || copied_local(value) != Some(*result) {
         return None;
     }
-    let (inner_update_temp, update_base, update_amount) = assigned_add_const(update_statement)?;
-    if update_base != induction
-        || update_amount != 1
-        || assigned_copy(copy_statement) != Some((induction, inner_update_temp))
-        || !matches!(block.terminator, Terminator::Goto(_))
-    {
-        return None;
-    }
 
     Some(PointwiseBody {
         product: *product,
         product_lhs: product_lhs.clone(),
         product_rhs: product_rhs.clone(),
         address: *address,
-        address_statement: address_statement.clone(),
+        address_statement: (*address_statement).clone(),
         result: *result,
-        result_statement: result_statement.clone(),
-        store_statement: store_statement.clone(),
-        inner_update_temp,
-        inner_update: vec![update_statement.clone(), copy_statement.clone()],
+        result_statement: (*result_statement).clone(),
+        store_statement: (*store_statement).clone(),
+        inner_update_temp: counted.induction_update_temp(function)?,
+        inner_update: counted.clone_induction_update(function)?,
     })
-}
-
-fn match_pointwise_outer_latch(
-    function: &MirFunction,
-    latch: BasicBlockId,
-    induction: LocalId,
-) -> Option<LocalId> {
-    let block = function.blocks.get(latch)?;
-    let [update, copy] = block.statements.as_slice() else {
-        return None;
-    };
-    let (outer_update_temp, update_base, update_amount) = assigned_add_const(update)?;
-    (update_base == induction
-        && update_amount == 1
-        && assigned_copy(copy) == Some((induction, outer_update_temp)))
-    .then_some(outer_update_temp)
 }
 
 fn require_zero_start_unit_induction(
@@ -730,6 +719,7 @@ fn successor_start_source(
 
 #[derive(Clone)]
 struct InnerBody {
+    accumulator: LocalId,
     product: LocalId,
     product_lhs: Operand,
     product_rhs: Operand,
@@ -739,13 +729,9 @@ struct InnerBody {
     inner_update: Vec<Statement>,
 }
 
-fn match_inner_body(
-    function: &MirFunction,
-    counted: &CountedLoop,
-    accumulator: LocalId,
-) -> Option<InnerBody> {
+fn match_inner_body(function: &MirFunction, counted: &CountedLoop) -> Option<InnerBody> {
     let block = function.blocks.get(counted.latch)?;
-    let reduction = match_multiply_add_reduction(block, accumulator)?;
+    let reduction = find_multiply_add_reduction(block)?;
     if counted.step != 1
         || counted.induction_update_statements.is_empty()
         || block.statements.iter().enumerate().any(|(index, _)| {
@@ -768,6 +754,7 @@ fn match_inner_body(
     };
 
     Some(InnerBody {
+        accumulator: reduction.accumulator,
         product: reduction.product,
         product_lhs: reduction.product_lhs,
         product_rhs: reduction.product_rhs,

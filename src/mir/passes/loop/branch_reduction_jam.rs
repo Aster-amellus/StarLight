@@ -13,8 +13,7 @@ use crate::mir::core::expr::{
 use crate::mir::core::liveness::peak_integer_pressure;
 use crate::mir::core::loop_shape::{
     CountedLoop, LoopConditionForm, MultiplyAddReduction, analyze_square_counted_loop_nest,
-    match_accumulator_output_latch, match_multiply_add_reduction,
-    match_zero_initialized_accumulator,
+    clone_zero_initializers, find_multiply_add_reduction, match_accumulator_output_latch,
 };
 use crate::mir::core::remap::{LocalMap, remap_operand, remap_statement};
 use crate::mir::core::visit::{
@@ -242,23 +241,20 @@ fn match_candidate(
         return Err(Reject::NestShape);
     }
 
-    let inner_init =
-        match_zero_initialized_accumulator(function, inner_preheader, inner_guard.induction)
-            .ok_or(Reject::InitializerShape)?;
-    let accumulator = inner_init.accumulator;
     let predicate = match_predicate(function, diamond.predicate_block, diamond.condition)?;
-    let reduction = match_reduction(
+    let reduction = match_reduction(function, analyses.alias(), local_counts, diamond.true_block)?;
+    let accumulator = reduction.accumulator;
+    let inner_initializers = clone_zero_initializers(
         function,
-        analyses.alias(),
         local_counts,
-        diamond.true_block,
-        accumulator,
-    )?;
+        &inner_guard,
+        &[inner_guard.induction, accumulator],
+    )
+    .ok_or(Reject::InitializerShape)?;
     let inner_update = match_inner_update(function, analyses.alias(), local_counts, &inner_guard)
         .ok_or(Reject::BodyShape)?;
-    let latch =
-        match_accumulator_output_latch(function, outer_latch, outer_guard.induction, accumulator)
-            .ok_or(Reject::LatchShape)?;
+    let latch = match_accumulator_output_latch(function, &outer_guard, accumulator)
+        .ok_or(Reject::LatchShape)?;
 
     let accesses = match_crossed_matrix_accesses(
         function,
@@ -363,7 +359,7 @@ fn match_candidate(
         bound: outer_guard.bound.clone(),
         inner_condition_statements,
         inner_condition: inner_guard.condition,
-        inner_initializers: inner_init.initializers,
+        inner_initializers,
         accumulator,
         predicate,
         reduction,
@@ -562,10 +558,9 @@ fn match_reduction(
     alias: &AliasFacts,
     local_counts: &LocalAccessCounts,
     block: BasicBlockId,
-    accumulator: LocalId,
 ) -> Result<MultiplyAddReduction, Reject> {
     let block = function.blocks.get(block).ok_or(Reject::BodyShape)?;
-    let reduction = match_multiply_add_reduction(block, accumulator).ok_or(Reject::BodyShape)?;
+    let reduction = find_multiply_add_reduction(block).ok_or(Reject::BodyShape)?;
     if block
         .statements
         .iter()
