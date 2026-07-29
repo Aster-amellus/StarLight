@@ -2,13 +2,14 @@ use std::collections::HashSet;
 
 use crate::error::CompileError;
 use crate::mir::analysis::NaturalLoop;
+use crate::mir::analysis::scev::ScevValue;
 use crate::mir::core::expr::{
     assign_i32_binary, assigned_copy, assigned_i32_binary, assigned_i32_binary_locals,
     assigned_i32_binary_rhs_const, assigned_i32_unary_local, const_i32,
     copied_local as operand_local, copy_local, last_direct_i32_const_assignment,
 };
 use crate::mir::core::loop_facts::LoopExitFacts;
-use crate::mir::core::loop_shape::unique_goto_preheader;
+use crate::mir::core::loop_shape::{LoopConditionForm, unique_goto_preheader};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
@@ -54,7 +55,7 @@ impl MirPass for LoopBitwiseDigitReduction {
                 continue;
             }
             counters.inc("functions_analyzed");
-            let analyses = ctx.snapshot_function(function, AnalysisUsage::loops());
+            let analyses = ctx.snapshot_function(function, AnalysisUsage::scev_loops());
             let change = optimize_function(function, &analyses, &mut counters)?;
             total_change = total_change.union(change);
         }
@@ -277,21 +278,32 @@ fn discover_candidate(
         return None;
     }
     let preheader = unique_goto_preheader(function, analyses.cfg(), natural_loop)?;
-    let [condition_statement] = header.statements.as_slice() else {
-        return None;
-    };
-    let (condition, counter) = assign_binary_local_const(condition_statement, MirBinaryOp::Ne, 0)?;
-    let Terminator::SwitchBool {
-        discr,
-        false_target: exit,
-        true_target,
-    } = &header.terminator
-    else {
-        return None;
-    };
-    if operand_local(discr) != Some(condition) || *true_target != body_id {
+    let control = analyses.counted_loop(function, natural_loop)?;
+    if control.preheader != preheader
+        || control.header != natural_loop.header
+        || control.body != body_id
+        || control.latch != body_id
+        || control.original_predicate != MirBinaryOp::Ne
+        || control.predicate != MirBinaryOp::Ne
+        || !control.induction_on_lhs
+        || !control.body_on_true
+        || control.condition_form != LoopConditionForm::Direct
+        || control.comparison_statement != 0
+        || !control.guard_suffix_is_exact
+        || control.step != -1
+        || !matches!(
+            control.bound,
+            crate::mir::Operand::Const(crate::hir::ConstValue::I32(0))
+        )
+        || header.statements.len() != 1
+    {
         return None;
     }
+    let condition = control.comparison;
+    let counter = control.induction;
+    let ScevValue::ConstI32(rounds) = control.start else {
+        return None;
+    };
 
     let [
         lhs_remainder_statement,
@@ -436,16 +448,12 @@ fn discover_candidate(
         preheader,
         header: natural_loop.header,
         body: body_id,
-        exit: *exit,
+        exit: control.exit,
         lhs,
         rhs,
         accumulator,
         power,
-        rounds: function
-            .blocks
-            .get(preheader)
-            .and_then(|block| last_direct_i32_const_assignment(block, counter))
-            .unwrap_or(0),
+        rounds,
         scratch: [
             lhs_remainder,
             lhs_bit,
@@ -549,50 +557,28 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
         rhs_mask,
         rhs_positive,
     ] = candidate.scratch;
-    let mut statements = vec![
-        assign_i32_binary(
-            lhs_sign,
-            MirBinaryOp::Shr,
-            copy_local(candidate.lhs),
-            const_i32(31),
-        ),
-        assign_i32_binary(
-            lhs_mask,
-            MirBinaryOp::BitXor,
-            copy_local(lhs_sign),
-            const_i32(-1),
-        ),
-        assign_i32_binary(
-            lhs_positive,
-            MirBinaryOp::BitAnd,
-            copy_local(candidate.lhs),
-            copy_local(lhs_mask),
-        ),
-        assign_i32_binary(
-            rhs_sign,
-            MirBinaryOp::Shr,
-            copy_local(candidate.rhs),
-            const_i32(31),
-        ),
-        assign_i32_binary(
-            rhs_mask,
-            MirBinaryOp::BitXor,
-            copy_local(rhs_sign),
-            const_i32(-1),
-        ),
-        assign_i32_binary(
-            rhs_positive,
-            MirBinaryOp::BitAnd,
-            copy_local(candidate.rhs),
-            copy_local(rhs_mask),
-        ),
-        assign_i32_binary(
-            candidate.accumulator,
-            candidate.op.mir_op(),
-            copy_local(lhs_positive),
-            copy_local(rhs_positive),
-        ),
-    ];
+    let mut statements = Vec::with_capacity(8);
+    for (input, sign, mask, positive) in [
+        (candidate.lhs, lhs_sign, lhs_mask, lhs_positive),
+        (candidate.rhs, rhs_sign, rhs_mask, rhs_positive),
+    ] {
+        statements.extend([
+            assign_i32_binary(sign, MirBinaryOp::Shr, copy_local(input), const_i32(31)),
+            assign_i32_binary(mask, MirBinaryOp::BitXor, copy_local(sign), const_i32(-1)),
+            assign_i32_binary(
+                positive,
+                MirBinaryOp::BitAnd,
+                copy_local(input),
+                copy_local(mask),
+            ),
+        ]);
+    }
+    statements.push(assign_i32_binary(
+        candidate.accumulator,
+        candidate.op.mir_op(),
+        copy_local(lhs_positive),
+        copy_local(rhs_positive),
+    ));
     if candidate.rounds < I32_DIGITS {
         let mask = ((1u32 << candidate.rounds as u32) - 1) as i32;
         statements.push(assign_i32_binary(
