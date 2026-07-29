@@ -600,6 +600,32 @@ Admission and validation:
 - Docker functional and h_functional suites pass `100/100` and `40/40`;
 - production Rust falls from `59788` to `59629` lines.
 
+## 2026-07-30 Static Object and Base-Alias Facts
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct attribution
+baseline for this stage is `e14b1a1 refactor(mir): generalize affine window
+versioning`.
+
+`loop-repeat-overwrite-elimination` and `loop-branch-reduction-jam` separately
+cloned global object-shape maps. Repeat-overwrite also copied the local/global
+base-alias decision already owned by `AliasFacts`. `StaticObjectFacts` now
+retains only aggregate type/dimensions and resolves them through the same
+`MemoryBase` identity used by alias analysis; it never clones a global
+initializer. Branch-jam deliberately keeps its old direct global/local-root
+restriction, because provenance alone does not recover an interior pointer's
+source-level offset.
+
+Validation:
+
+- all 20 branch-reduction-jam and 14 repeat-overwrite focused tests pass;
+- the complete Rust test suite passes;
+- all 60 performance inputs pass MIR/SSA/LIR verification and emit assembly
+  byte-identical to `e14b1a1`;
+- repeat-overwrite still rewrites only `h-10-01/02/03`, and branch-reduction
+  jam still rewrites only `matmul1/2/3`;
+- Docker functional and h_functional suites pass `100/100` and `40/40`;
+- production Rust falls from `59629` to `59616` lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:

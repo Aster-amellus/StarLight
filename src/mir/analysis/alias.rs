@@ -1,8 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::hir::ConstValue;
 use crate::mir::{
-    LocalId, LocalKind, MirFunction, MirType, Operand, Place, Rvalue, Statement, Terminator,
+    LocalId, LocalKind, MirFunction, MirObjectType, MirProgram, MirType, Operand, Place, Rvalue,
+    Statement, Terminator,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -45,6 +46,44 @@ impl MemoryBase {
     /// Returns whether the base denotes one independently identifiable object.
     pub const fn is_precise(self) -> bool {
         matches!(self, Self::Local(_) | Self::Global(_))
+    }
+}
+
+/// Static aggregate shapes indexed by alias-analysis object identity.
+///
+/// Only object metadata is retained; potentially large global initializers
+/// remain in the program. Pointer-derived and unknown bases deliberately have
+/// no static object.
+#[derive(Debug, Clone)]
+pub struct StaticObjectFacts {
+    globals: HashMap<u32, MirObjectType>,
+}
+
+impl StaticObjectFacts {
+    pub fn new(program: &MirProgram) -> Self {
+        let globals = program
+            .globals
+            .iter()
+            .filter_map(|global| {
+                global
+                    .object
+                    .clone()
+                    .map(|object| (global.symbol.raw(), object))
+            })
+            .collect();
+        Self { globals }
+    }
+
+    pub fn object<'a>(
+        &'a self,
+        function: &'a MirFunction,
+        base: MemoryBase,
+    ) -> Option<&'a MirObjectType> {
+        match base {
+            MemoryBase::Global(raw) => self.globals.get(&raw),
+            MemoryBase::Local(raw) => function.locals.get(LocalId::from_raw(raw))?.object.as_ref(),
+            MemoryBase::DerefLocal(_) | MemoryBase::Unknown => None,
+        }
     }
 }
 
@@ -307,7 +346,8 @@ impl AliasFacts {
         self.bases_alias(key_base(key), base) != AliasResult::NoAlias
     }
 
-    fn bases_alias(&self, lhs: MemoryBase, rhs: MemoryBase) -> AliasResult {
+    /// Conservatively classifies aliasing between two provenance bases.
+    pub fn bases_alias(&self, lhs: MemoryBase, rhs: MemoryBase) -> AliasResult {
         match (lhs, rhs) {
             (MemoryBase::Local(lhs), MemoryBase::Local(rhs)) => {
                 if lhs == rhs {

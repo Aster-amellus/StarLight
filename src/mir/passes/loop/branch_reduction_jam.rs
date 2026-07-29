@@ -1,11 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use crate::error::CompileError;
-use crate::hir::symbol::SymbolId;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::affine::{AffineMemoryAccess, row_lane_access_pattern};
-use crate::mir::analysis::alias::AliasFacts;
+use crate::mir::analysis::alias::{AliasFacts, StaticObjectFacts};
 use crate::mir::core::expr::{
     assign_copy, assign_i32_add_const, assign_i32_binary, assign_i32_const, assign_local,
     assigned_copy, const_i32, copied_local, copy_local, local_is_plain_i32,
@@ -27,8 +26,8 @@ use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirObjectType, MirProgram,
-    MirType, Operand, Place, Rvalue, Statement, Terminator,
+    BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, MirType, Operand,
+    Place, Rvalue, Statement, Terminator,
 };
 
 /// Groups four adjacent lanes of a strict branch-controlled integer reduction.
@@ -62,6 +61,7 @@ impl MirPass for LoopBranchReductionJam {
         program: &mut MirProgram,
         ctx: &mut MirPassContext,
     ) -> Result<PreservedAnalyses, CompileError> {
+        let objects = StaticObjectFacts::new(program);
         FunctionPassDriver::new(
             self.info(),
             AnalysisUsage {
@@ -75,18 +75,8 @@ impl MirPass for LoopBranchReductionJam {
             },
         )
         .run(program, ctx, {
-            let global_dimensions = program
-                .globals
-                .iter()
-                .filter_map(|global| {
-                    global
-                        .object
-                        .as_ref()
-                        .map(|object| (global.symbol, object.clone()))
-                })
-                .collect::<HashMap<_, _>>();
             move |function, analyses, counters| {
-                optimize_function(function, analyses, counters, &global_dimensions)
+                optimize_function(function, analyses, counters, &objects)
             }
         })
     }
@@ -173,7 +163,7 @@ fn optimize_function(
     function: &mut MirFunction,
     analyses: &AnalysisSnapshot,
     counters: &mut PassCounters,
-    global_dimensions: &HashMap<SymbolId, MirObjectType>,
+    objects: &StaticObjectFacts,
 ) -> Result<ChangeSet, CompileError> {
     let loops = analyses.loops();
     let nest = analyses.loop_nest();
@@ -197,7 +187,7 @@ fn optimize_function(
             function,
             analyses,
             &local_counts,
-            global_dimensions,
+            objects,
             outer_loop,
             inner_loop,
         ) {
@@ -220,7 +210,7 @@ fn match_candidate(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
     local_counts: &LocalAccessCounts,
-    global_dimensions: &HashMap<SymbolId, MirObjectType>,
+    objects: &StaticObjectFacts,
     outer_loop: &NaturalLoop,
     inner_loop: &NaturalLoop,
 ) -> Result<Candidate, Reject> {
@@ -283,7 +273,7 @@ fn match_candidate(
     let accesses = match_crossed_matrix_accesses(
         function,
         analyses.alias(),
-        global_dimensions,
+        objects,
         &defined,
         outer_guard.induction,
         inner_guard.induction,
@@ -647,7 +637,7 @@ struct CrossedMatrixPattern<'a> {
 fn match_crossed_matrix_accesses(
     function: &MirFunction,
     alias: &AliasFacts,
-    global_dimensions: &HashMap<SymbolId, MirObjectType>,
+    objects: &StaticObjectFacts,
     defined: &HashSet<LocalId>,
     outer_induction: LocalId,
     inner_induction: LocalId,
@@ -673,7 +663,7 @@ fn match_crossed_matrix_accesses(
         &reduction_rhs,
     ]
     .into_iter()
-    .any(|access| static_object_dimensions(function, global_dimensions, access).is_none())
+    .any(|access| static_object_dimensions(function, alias, objects, access).is_none())
     {
         return Err(Reject::Dependence);
     }
@@ -741,9 +731,8 @@ fn match_crossed_matrix_accesses(
     let output_base = alias.place_base(output.root());
     let first_base = alias.place_base(predicate_common.root());
     let second_base = alias.place_base(predicate_lane.root());
-    let common_dimensions = static_object_dimensions(function, global_dimensions, predicate_common);
-    let reduction_dimensions =
-        static_object_dimensions(function, global_dimensions, reduction_common);
+    let common_dimensions = static_object_dimensions(function, alias, objects, predicate_common);
+    let reduction_dimensions = static_object_dimensions(function, alias, objects, reduction_common);
     if !output_base.is_precise()
         || !first_base.is_precise()
         || !second_base.is_precise()
@@ -767,20 +756,16 @@ fn match_crossed_matrix_accesses(
 
 fn static_object_dimensions<'a>(
     function: &'a MirFunction,
-    globals: &'a HashMap<SymbolId, MirObjectType>,
+    alias: &AliasFacts,
+    objects: &'a StaticObjectFacts,
     access: &AffineMemoryAccess,
 ) -> Option<&'a [usize]> {
-    match access.root() {
-        Place::Global(symbol) => {
-            let object = globals.get(symbol)?;
-            (object.element == access.element()).then_some(object.dims.as_slice())
-        }
-        Place::Local(local) => {
-            let object = function.locals.get(*local)?.object.as_ref()?;
-            (object.element == access.element()).then_some(object.dims.as_slice())
-        }
-        Place::Deref(_) | Place::Index { .. } => None,
-    }
+    let base = match access.root() {
+        Place::Global(_) | Place::Local(_) => alias.place_base(access.root()),
+        Place::Deref(_) | Place::Index { .. } => return None,
+    };
+    let object = objects.object(function, base)?;
+    (object.element == access.element()).then_some(object.dims.as_slice())
 }
 
 fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(), CompileError> {

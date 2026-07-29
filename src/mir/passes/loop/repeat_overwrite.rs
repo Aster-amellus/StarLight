@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use crate::error::CompileError;
 use crate::hir::ScalarType;
 use crate::mir::analysis::affine::{AffineMemoryAccess, AffineResolver};
-use crate::mir::analysis::alias::MemoryBase;
+use crate::mir::analysis::alias::{AliasResult, MemoryBase, StaticObjectFacts};
 use crate::mir::analysis::scev::ScevValue;
 use crate::mir::analysis::{LoopId, NaturalLoop};
 use crate::mir::core::expr::{
@@ -23,11 +23,9 @@ use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
 use crate::mir::{
-    BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, MirObjectType, MirProgram, MirType,
-    Operand, Place, Rvalue, Statement, Terminator,
+    BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram, MirType, Operand,
+    Place, Rvalue, Statement, Terminator,
 };
-
-type GlobalObjects = BTreeMap<u32, MirObjectType>;
 
 /// Collapses a repeated region whose first action completely rebuilds every
 /// memory location consumed by the rest of the iteration.
@@ -164,18 +162,7 @@ impl MirPass for LoopRepeatOverwriteElim {
         program: &mut MirProgram,
         ctx: &mut MirPassContext,
     ) -> Result<PreservedAnalyses, CompileError> {
-        // PERF: The proof needs only object shape. Avoid cloning GlobalInit,
-        // which can contain the complete contents of a large initialized array.
-        let global_objects = program
-            .globals
-            .iter()
-            .filter_map(|global| {
-                global
-                    .object
-                    .clone()
-                    .map(|object| (global.symbol.raw(), object))
-            })
-            .collect::<GlobalObjects>();
+        let objects = StaticObjectFacts::new(program);
         let usage = AnalysisUsage {
             cfg: true,
             dom: true,
@@ -189,7 +176,7 @@ impl MirPass for LoopRepeatOverwriteElim {
             program,
             ctx,
             |function, analyses, counters| {
-                optimize_function(function, &global_objects, analyses, counters)
+                optimize_function(function, &objects, analyses, counters)
             },
         )
     }
@@ -197,7 +184,7 @@ impl MirPass for LoopRepeatOverwriteElim {
 
 fn optimize_function(
     function: &mut MirFunction,
-    global_objects: &GlobalObjects,
+    objects: &StaticObjectFacts,
     analyses: &AnalysisSnapshot,
     counters: &mut PassCounters,
 ) -> Result<ChangeSet, CompileError> {
@@ -207,7 +194,7 @@ fn optimize_function(
         counters.inc("loops_seen");
         let rewrite = match plan_rewrite(
             function,
-            global_objects,
+            objects,
             analyses,
             counters,
             loop_id,
@@ -234,7 +221,7 @@ fn optimize_function(
 
 fn plan_rewrite(
     function: &MirFunction,
-    global_objects: &GlobalObjects,
+    objects: &StaticObjectFacts,
     analyses: &AnalysisSnapshot,
     counters: &mut PassCounters,
     loop_id: LoopId,
@@ -265,8 +252,8 @@ fn plan_rewrite(
     }
 
     let domains = collect_nested_domains(function, analyses, &counted, local_counts);
-    let region = find_rect_reset(function, global_objects, analyses, &counted, &domains)
-        .ok_or(Reject::Reset)?;
+    let region =
+        find_rect_reset(function, objects, analyses, &counted, &domains).ok_or(Reject::Reset)?;
     counters.inc("rect_resets_found");
     let exit_facts = LoopExitFacts::get_or_compute(exit_facts, function, analyses.cfg());
     let values = exit_facts
@@ -283,7 +270,7 @@ fn plan_rewrite(
     let mut runtime_bounds = BTreeMap::<LocalId, i32>::new();
     if !iteration_effects_are_closed(
         function,
-        global_objects,
+        objects,
         analyses,
         &counted,
         &domains,
@@ -561,7 +548,7 @@ fn stable_bound(
 
 fn find_rect_reset(
     function: &MirFunction,
-    global_objects: &GlobalObjects,
+    objects: &StaticObjectFacts,
     analyses: &AnalysisSnapshot,
     counted: &RepeatLoop,
     domains: &[LoopDomain],
@@ -653,7 +640,7 @@ fn find_rect_reset(
         }
         let access = AffineMemoryAccess::from_place(place)?;
         let base = analyses.alias().place_base(access.root());
-        let object = object_for_base(function, global_objects, base)?;
+        let object = objects.object(function, base)?;
         if object.dims.len() != nest.len()
             || access.indices().len() != nest.len()
             || access.element() != object.element
@@ -680,7 +667,7 @@ fn find_rect_reset(
 
 fn iteration_effects_are_closed(
     function: &MirFunction,
-    global_objects: &GlobalObjects,
+    objects: &StaticObjectFacts,
     analyses: &AnalysisSnapshot,
     counted: &RepeatLoop,
     domains: &[LoopDomain],
@@ -716,7 +703,7 @@ fn iteration_effects_are_closed(
                             && statement_index == region.reset_statement;
                         if !validate_memory_access(
                             function,
-                            global_objects,
+                            objects,
                             analyses,
                             domains,
                             region,
@@ -734,7 +721,7 @@ fn iteration_effects_are_closed(
                     for read in reads {
                         if !validate_memory_access(
                             function,
-                            global_objects,
+                            objects,
                             analyses,
                             domains,
                             region,
@@ -767,7 +754,7 @@ fn operand_has_direct_memory(operand: &Operand) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn validate_memory_access(
     function: &MirFunction,
-    global_objects: &GlobalObjects,
+    objects: &StaticObjectFacts,
     analyses: &AnalysisSnapshot,
     domains: &[LoopDomain],
     region: &RectRegion,
@@ -781,7 +768,7 @@ fn validate_memory_access(
         return false;
     };
     let base = analyses.alias().place_base(access.root());
-    let Some(object) = object_for_base(function, global_objects, base) else {
+    let Some(object) = objects.object(function, base) else {
         return false;
     };
     if access.indices().len() != object.dims.len()
@@ -798,7 +785,7 @@ fn validate_memory_access(
     if target_access && !reset_write && !analyses.dom().dominates(region.complete, block) {
         return false;
     }
-    if !target_access && !bases_are_noalias(base, region.base) {
+    if !target_access && analyses.alias().bases_alias(base, region.base) != AliasResult::NoAlias {
         return false;
     }
     if target_access && access.element() != region.element {
@@ -854,18 +841,6 @@ fn collect_operand_read<'a>(operand: &'a Operand, out: &mut Vec<&'a Place>) {
         if !matches!(place.as_ref(), Place::Local(_)) {
             out.push(place);
         }
-    }
-}
-
-fn object_for_base<'a>(
-    function: &'a MirFunction,
-    global_objects: &'a GlobalObjects,
-    base: MemoryBase,
-) -> Option<&'a MirObjectType> {
-    match base {
-        MemoryBase::Global(raw) => global_objects.get(&raw),
-        MemoryBase::Local(raw) => function.locals.get(LocalId::from_raw(raw))?.object.as_ref(),
-        MemoryBase::DerefLocal(_) | MemoryBase::Unknown => None,
     }
 }
 
@@ -952,19 +927,6 @@ fn record_object_bound(
                 .or_insert(extent);
             true
         }
-    }
-}
-
-fn bases_are_noalias(lhs: MemoryBase, rhs: MemoryBase) -> bool {
-    match (lhs, rhs) {
-        (MemoryBase::Global(lhs), MemoryBase::Global(rhs)) => lhs != rhs,
-        (MemoryBase::Local(lhs), MemoryBase::Local(rhs)) => lhs != rhs,
-        (MemoryBase::Global(_), MemoryBase::Local(_))
-        | (MemoryBase::Local(_), MemoryBase::Global(_)) => true,
-        (MemoryBase::DerefLocal(_), _)
-        | (_, MemoryBase::DerefLocal(_))
-        | (MemoryBase::Unknown, _)
-        | (_, MemoryBase::Unknown) => false,
     }
 }
 

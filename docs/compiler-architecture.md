@@ -1481,7 +1481,11 @@ RISC-V backend: target-specific peephole and ABI lowering
   region 内看到的、完全相同且地址依赖只来自 stable scalar `Copy` 的
   dynamic `Place`，AA 还能
   生成可按 local 重定义失效的 exact key；不同动态下标之间、pointer param、
-  未知 provenance 的 deref 和复杂 index 仍保守 `MayAlias`；
+  未知 provenance 的 deref 和复杂 index 仍保守 `MayAlias`。`StaticObjectFacts`
+  只保留 global/local aggregate 的元素类型和维度，不复制大型 initializer；
+  repeat-overwrite 和 branch-reduction jam 通过同一 `MemoryBase` 查询对象形状，
+  后者仍显式要求 direct global/local root，不能用 provenance 猜测 interior
+  pointer 的源级下标；
 - MemorySSA / ScalarEvolution：作为 legality substrate 支撑 DSE、
   load/store forwarding、保守 LICM、loop address/scalar strength reduction
   和 repeated-load materialization。这两个通用分析的覆盖面仍然保守：
