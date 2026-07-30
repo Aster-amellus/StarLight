@@ -20,13 +20,13 @@ use starlight_compiler::mir::passes::cse_local::CseLocal;
 use starlight_compiler::mir::passes::dead_store::DeadStoreElim;
 use starlight_compiler::mir::passes::dead_temp::DeadTempElim;
 use starlight_compiler::mir::passes::defer_zero_init::DeferZeroInit;
+use starlight_compiler::mir::passes::dominated_load_cse::DominatedLoadCse;
 use starlight_compiler::mir::passes::function_dce::FunctionDce;
 use starlight_compiler::mir::passes::global_initializer_store_elim::GlobalInitializerStoreElim;
 use starlight_compiler::mir::passes::inline_small::{
     InlineRecursiveGuards, InlineSelfRecursiveOnce, InlineSmall,
 };
 use starlight_compiler::mir::passes::licm::LoopInvariantCodeMotion;
-use starlight_compiler::mir::passes::load_materialize::MaterializeRepeatedLoads;
 use starlight_compiler::mir::passes::load_store::LoadStoreForward;
 use starlight_compiler::mir::passes::loop_address::LoopStrengthReduce;
 use starlight_compiler::mir::passes::loop_carried_store_forwarding::LoopCarriedStoreForwarding;
@@ -11706,7 +11706,7 @@ fn materialize_repeated_loads_reuses_stable_pointer_origin_across_noalias_store(
     });
 
     let mut program = program_with_main(locals, blocks);
-    let mut pass = MaterializeRepeatedLoads;
+    let mut pass = DominatedLoadCse;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -11777,7 +11777,7 @@ fn materialize_repeated_loads_does_not_reuse_across_may_alias_store() {
     });
 
     let mut program = program_with_main(locals, blocks);
-    let mut pass = MaterializeRepeatedLoads;
+    let mut pass = DominatedLoadCse;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -11836,7 +11836,7 @@ fn materialize_repeated_loads_reuses_across_unique_goto_successor() {
     });
 
     let mut program = program_with_main(locals, blocks);
-    let mut pass = MaterializeRepeatedLoads;
+    let mut pass = DominatedLoadCse;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -11912,7 +11912,7 @@ fn materialize_repeated_loads_reuses_across_unique_goto_chain() {
     });
 
     let mut program = program_with_main(locals, blocks);
-    let mut pass = MaterializeRepeatedLoads;
+    let mut pass = DominatedLoadCse;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -12021,7 +12021,7 @@ fn materialize_repeated_loads_reuses_guard_load_through_loop_preheader() {
     });
 
     let mut program = program_with_main(locals, blocks);
-    let mut pass = MaterializeRepeatedLoads;
+    let mut pass = DominatedLoadCse;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -12084,7 +12084,7 @@ fn materialize_repeated_loads_does_not_carry_load_across_backedge_call() {
         Err(err) => panic!("{err}"),
     };
 
-    let mut pass = MaterializeRepeatedLoads;
+    let mut pass = DominatedLoadCse;
     let mut ctx = MirPassContext::default();
     if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
         panic!("{err}");
@@ -12093,11 +12093,7 @@ fn materialize_repeated_loads_does_not_carry_load_across_backedge_call() {
     // The call executes after the load and before the backedge. Reusing the
     // entry value in the loop would therefore observe stale memory beginning
     // with the second iteration.
-    assert_eq!(
-        ctx.stats
-            .counter("repeated-load-materialization", "load_reuses"),
-        0
-    );
+    assert_eq!(ctx.stats.counter("dominated-load-cse", "load_reuses"), 0);
     if let Err(err) = verify_mir_program(&program) {
         panic!("invalid MIR after repeated-load materialization: {err}");
     }
@@ -12131,17 +12127,13 @@ fn materialize_repeated_loads_does_not_carry_load_across_backedge_may_alias_stor
         Err(err) => panic!("{err}"),
     };
 
-    let mut pass = MaterializeRepeatedLoads;
+    let mut pass = DominatedLoadCse;
     let mut ctx = MirPassContext::default();
     if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
         panic!("{err}");
     }
 
-    assert_eq!(
-        ctx.stats
-            .counter("repeated-load-materialization", "load_reuses"),
-        0
-    );
+    assert_eq!(ctx.stats.counter("dominated-load-cse", "load_reuses"), 0);
 }
 
 #[test]
@@ -12168,7 +12160,7 @@ fn materialize_repeated_loads_carries_load_across_backedge_noalias_store() {
         Err(err) => panic!("{err}"),
     };
 
-    let mut pass = MaterializeRepeatedLoads;
+    let mut pass = DominatedLoadCse;
     let mut ctx = MirPassContext::default();
     if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
         panic!("{err}");
@@ -12176,11 +12168,7 @@ fn materialize_repeated_loads_carries_load_across_backedge_noalias_store() {
 
     // A write to a distinct global object does not invalidate source[0], so
     // the loop-entry reuse remains legal and profitable.
-    assert_eq!(
-        ctx.stats
-            .counter("repeated-load-materialization", "load_reuses"),
-        1
-    );
+    assert_eq!(ctx.stats.counter("dominated-load-cse", "load_reuses"), 1);
 }
 
 #[test]
@@ -12257,7 +12245,7 @@ fn materialize_repeated_loads_does_not_carry_loop_variant_address_through_header
     });
 
     let mut program = program_with_main(locals, blocks);
-    let mut pass = MaterializeRepeatedLoads;
+    let mut pass = DominatedLoadCse;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -12330,7 +12318,7 @@ fn materialize_repeated_loads_does_not_reuse_across_goto_chain_may_alias_store()
     });
 
     let mut program = program_with_main(locals, blocks);
-    let mut pass = MaterializeRepeatedLoads;
+    let mut pass = DominatedLoadCse;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
@@ -12401,7 +12389,7 @@ fn materialize_repeated_loads_does_not_reuse_into_multi_pred_successor() {
     });
 
     let mut program = program_with_main(locals, blocks);
-    let mut pass = MaterializeRepeatedLoads;
+    let mut pass = DominatedLoadCse;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }

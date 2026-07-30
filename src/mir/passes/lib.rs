@@ -24,8 +24,6 @@ pub mod inline_small;
 #[path = "loop/invariant_motion.rs"]
 pub(crate) mod invariant_motion;
 pub mod licm;
-#[path = "memory/repeated_load_materialization.rs"]
-pub mod load_materialize;
 #[path = "memory/load_store_forwarding.rs"]
 pub mod load_store;
 #[path = "loop/address_strength_reduction.rs"]

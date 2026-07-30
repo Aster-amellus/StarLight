@@ -1,8 +1,8 @@
 use crate::mir::passes::{
     MirPass, bounded_power_ladder, call_cse, cfg, const_fold, dead_store, defer_zero_init,
-    dominated_load_cse, function_dce, global_initializer_store_elim, inline_small,
-    load_materialize, load_store, loop_bitwise_digit_reduction, loop_group, loop_overwrite,
-    loop_repeat_overwrite, loop_simplify, tail_recursion, update_store, zero_init_loop,
+    dominated_load_cse, function_dce, global_initializer_store_elim, inline_small, load_store,
+    loop_bitwise_digit_reduction, loop_group, loop_overwrite, loop_repeat_overwrite, loop_simplify,
+    tail_recursion, update_store, zero_init_loop,
 };
 
 pub fn o1_pipeline() -> Vec<Box<dyn MirPass>> {
@@ -109,7 +109,6 @@ fn late_cleanup() -> Vec<Box<dyn MirPass>> {
         // PERF: Late CFG and scalar cleanup establish the final dominance
         // relation. Build MemorySSA only once here.
         Box::new(dominated_load_cse::DominatedLoadCse),
-        Box::new(load_materialize::MaterializeRepeatedLoads),
         Box::new(loop_group::ScalarCleanupPipeline),
         // SSA construction requires dedicated exits to materialize loop-exit
         // phis. Late CFG cleanup may merge those bridges, so re-establish the

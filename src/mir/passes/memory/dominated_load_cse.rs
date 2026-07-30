@@ -1,12 +1,14 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::error::CompileError;
 use crate::hir::ScalarType;
 use crate::mir::analysis::DominatorTree;
+use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
 use crate::mir::analysis::memory_ssa::{MemoryLocation, MemorySsaLite, MemoryStamp};
+use crate::mir::core::loop_facts::loop_local_def_counts;
 use crate::mir::core::visit::{
-    map_statement_copy_loads, map_terminator_copy_loads, visit_statement_copy_loads,
-    visit_terminator_copy_loads,
+    CopyLoadKind, map_statement_copy_loads, map_terminator_copy_loads, statement_def_place,
+    visit_statement_copy_loads, visit_terminator_copy_loads,
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -14,19 +16,26 @@ use crate::mir::passes::counters::PassCounters;
 use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
+use crate::mir::passes::memory_common::local_uses_in_place;
 use crate::mir::{
     BasicBlock, BasicBlockId, LocalId, MirFunction, MirProgram, MirType, Operand, Place, Rvalue,
     Statement, Terminator,
 };
 
-/// Reuses a scalar-global load when an equal MemorySSA version already has a
+/// Reuses an exact scalar load when an equal MemorySSA version already has a
 /// materialized value on every path to the dominated use.
 pub struct DominatedLoadCse;
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct LoadKey {
-    symbol: u32,
+    memory: MemoryKey,
     stamp: MemoryStamp,
+}
+
+#[derive(Clone)]
+struct LoadAvailability {
+    local: Option<LocalId>,
+    address_uses: Vec<LocalId>,
 }
 
 #[derive(Default)]
@@ -39,13 +48,14 @@ struct RewriteStats {
 struct LoadContext<'a> {
     location: MemoryLocation,
     global_scalars: &'a BTreeMap<u32, ScalarType>,
+    alias: &'a AliasFacts,
     memory: &'a MemorySsaLite,
 }
 
 struct RewriteContext<'a> {
     load: LoadContext<'a>,
     eligible: &'a BTreeSet<LoadKey>,
-    cache: &'a mut BTreeMap<LoadKey, LocalId>,
+    cache: &'a mut BTreeMap<LoadKey, LoadAvailability>,
     prefix: &'a mut Vec<Statement>,
     stats: &'a mut RewriteStats,
 }
@@ -74,6 +84,7 @@ impl MirPass for DominatedLoadCse {
             self.info(),
             AnalysisUsage {
                 dom: true,
+                loops: true,
                 ..AnalysisUsage::memory()
             },
         )
@@ -90,19 +101,22 @@ fn cse_function(
     counters: &mut PassCounters,
 ) -> Result<ChangeSet, CompileError> {
     let memory = analyses.memory();
-    if !memory.is_complete() || global_scalars.is_empty() {
+    if !memory.is_complete() {
         return Ok(ChangeSet::none());
     }
 
     let children = dominator_children(function, analyses.dom());
+    let loop_defs = loop_definition_counts(function, analyses)?;
     let mut eligible = BTreeSet::new();
     discover_reuses(
         function,
         function.entry,
         &children,
         global_scalars,
+        analyses.alias(),
         memory,
-        &BTreeSet::new(),
+        &loop_defs,
+        &BTreeMap::new(),
         &mut eligible,
     );
     if eligible.is_empty() {
@@ -118,7 +132,9 @@ fn cse_function(
         function.entry,
         &children,
         global_scalars,
+        analyses.alias(),
         memory,
+        &loop_defs,
         &eligible,
         &BTreeMap::new(),
         &mut stats,
@@ -147,20 +163,38 @@ fn dominator_children(function: &MirFunction, dom: &DominatorTree) -> Vec<Vec<Ba
     children
 }
 
+fn loop_definition_counts(
+    function: &MirFunction,
+    analyses: &AnalysisSnapshot,
+) -> Result<HashMap<BasicBlockId, HashMap<LocalId, usize>>, CompileError> {
+    analyses
+        .loops()
+        .loops
+        .iter()
+        .map(|natural_loop| {
+            let blocks = natural_loop.blocks.iter().copied().collect();
+            loop_local_def_counts(function, &blocks).map(|defs| (natural_loop.header, defs))
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn discover_reuses(
     function: &MirFunction,
     block_id: BasicBlockId,
     children: &[Vec<BasicBlockId>],
     global_scalars: &BTreeMap<u32, ScalarType>,
+    alias: &AliasFacts,
     memory: &MemorySsaLite,
-    inherited: &BTreeSet<LoadKey>,
+    loop_defs: &HashMap<BasicBlockId, HashMap<LocalId, usize>>,
+    inherited: &BTreeMap<LoadKey, LoadAvailability>,
     eligible: &mut BTreeSet<LoadKey>,
 ) {
     let Some(block) = function.blocks.get(block_id) else {
         return;
     };
     let mut available = inherited.clone();
+    retain_loop_invariant_addresses(&mut available, loop_defs.get(&block_id));
     for (index, statement) in block.statements.iter().enumerate() {
         let context = LoadContext {
             location: MemoryLocation::Statement {
@@ -168,30 +202,42 @@ fn discover_reuses(
                 index,
             },
             global_scalars,
+            alias,
             memory,
         };
-        visit_statement_copy_loads(statement, &mut |place, _| {
-            let Some((key, _)) = direct_global_load(place, &context) else {
+        visit_statement_copy_loads(statement, &mut |place, kind| {
+            let Some((key, _, address_uses)) = exact_load(place, kind, &context) else {
                 return false;
             };
-            observe_key(key, &mut available, eligible);
+            observe_key(key, address_uses, &mut available, eligible);
             true
         });
+        if let Some(Place::Local(local)) = statement_def_place(statement) {
+            kill_address_dependent(*local, &mut available);
+        }
     }
     let context = LoadContext {
         location: MemoryLocation::Terminator {
             block: block_id.raw(),
         },
         global_scalars,
+        alias,
         memory,
     };
-    visit_terminator_copy_loads(&block.terminator, &mut |place, _| {
-        let Some((key, _)) = direct_global_load(place, &context) else {
+    visit_terminator_copy_loads(&block.terminator, &mut |place, kind| {
+        let Some((key, _, address_uses)) = exact_load(place, kind, &context) else {
             return false;
         };
-        observe_key(key, &mut available, eligible);
+        observe_key(key, address_uses, &mut available, eligible);
         true
     });
+    if let Terminator::Call {
+        destination: Some(Place::Local(local)),
+        ..
+    } = &block.terminator
+    {
+        kill_address_dependent(*local, &mut available);
+    }
 
     for child in children.get(block_id.raw() as usize).into_iter().flatten() {
         discover_reuses(
@@ -199,17 +245,52 @@ fn discover_reuses(
             *child,
             children,
             global_scalars,
+            alias,
             memory,
+            loop_defs,
             &available,
             eligible,
         );
     }
 }
 
-fn observe_key(key: LoadKey, available: &mut BTreeSet<LoadKey>, eligible: &mut BTreeSet<LoadKey>) {
-    if !available.insert(key.clone()) {
+fn observe_key(
+    key: LoadKey,
+    address_uses: Vec<LocalId>,
+    available: &mut BTreeMap<LoadKey, LoadAvailability>,
+    eligible: &mut BTreeSet<LoadKey>,
+) {
+    if available
+        .insert(
+            key.clone(),
+            LoadAvailability {
+                local: None,
+                address_uses,
+            },
+        )
+        .is_some()
+    {
         eligible.insert(key);
     }
+}
+
+fn kill_address_dependent(local: LocalId, available: &mut BTreeMap<LoadKey, LoadAvailability>) {
+    available.retain(|_, value| !value.address_uses.contains(&local));
+}
+
+fn retain_loop_invariant_addresses(
+    available: &mut BTreeMap<LoadKey, LoadAvailability>,
+    loop_defs: Option<&HashMap<LocalId, usize>>,
+) {
+    let Some(loop_defs) = loop_defs else {
+        return;
+    };
+    available.retain(|_, value| {
+        value
+            .address_uses
+            .iter()
+            .all(|local| !loop_defs.contains_key(local))
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -218,9 +299,11 @@ fn rewrite_dominator_subtree(
     block_id: BasicBlockId,
     children: &[Vec<BasicBlockId>],
     global_scalars: &BTreeMap<u32, ScalarType>,
+    alias: &AliasFacts,
     memory: &MemorySsaLite,
+    loop_defs: &HashMap<BasicBlockId, HashMap<LocalId, usize>>,
     eligible: &BTreeSet<LoadKey>,
-    inherited: &BTreeMap<LoadKey, LocalId>,
+    inherited: &BTreeMap<LoadKey, LoadAvailability>,
     stats: &mut RewriteStats,
 ) -> Result<(), CompileError> {
     let Some(block_slot) = function.blocks.get_mut(block_id) else {
@@ -236,6 +319,7 @@ fn rewrite_dominator_subtree(
         },
     );
     let mut cache = inherited.clone();
+    retain_loop_invariant_addresses(&mut cache, loop_defs.get(&block_id));
     let mut rewritten = Vec::with_capacity(block.statements.len());
     for (index, mut statement) in block.statements.drain(..).enumerate() {
         let mut prefix = Vec::new();
@@ -246,6 +330,7 @@ fn rewrite_dominator_subtree(
                     index,
                 },
                 global_scalars,
+                alias,
                 memory,
             },
             eligible,
@@ -253,10 +338,13 @@ fn rewrite_dominator_subtree(
             prefix: &mut prefix,
             stats,
         };
-        map_statement_copy_loads(&mut statement, &mut |place, _| {
-            let (key, scalar) = direct_global_load(place, &context.load)?;
-            materialize_or_reuse(function, place, key, scalar, &mut context)
+        map_statement_copy_loads(&mut statement, &mut |place, kind| {
+            let (key, scalar, address_uses) = exact_load(place, kind, &context.load)?;
+            materialize_or_reuse(function, place, key, scalar, address_uses, &mut context)
         });
+        if let Some(Place::Local(local)) = statement_def_place(&statement) {
+            kill_redefined_local(*local, &mut cache);
+        }
         rewritten.extend(prefix);
         rewritten.push(statement);
     }
@@ -267,6 +355,7 @@ fn rewrite_dominator_subtree(
                     block: block_id.raw(),
                 },
                 global_scalars,
+                alias,
                 memory,
             },
             eligible,
@@ -274,10 +363,17 @@ fn rewrite_dominator_subtree(
             prefix: &mut rewritten,
             stats,
         };
-        map_terminator_copy_loads(&mut block.terminator, &mut |place, _| {
-            let (key, scalar) = direct_global_load(place, &context.load)?;
-            materialize_or_reuse(function, place, key, scalar, &mut context)
+        map_terminator_copy_loads(&mut block.terminator, &mut |place, kind| {
+            let (key, scalar, address_uses) = exact_load(place, kind, &context.load)?;
+            materialize_or_reuse(function, place, key, scalar, address_uses, &mut context)
         });
+    }
+    if let Terminator::Call {
+        destination: Some(Place::Local(local)),
+        ..
+    } = &block.terminator
+    {
+        kill_redefined_local(*local, &mut cache);
     }
     block.statements = rewritten;
     if let Some(block_slot) = function.blocks.get_mut(block_id) {
@@ -290,7 +386,9 @@ fn rewrite_dominator_subtree(
             *child,
             children,
             global_scalars,
+            alias,
             memory,
+            loop_defs,
             eligible,
             &cache,
             stats,
@@ -304,12 +402,13 @@ fn materialize_or_reuse(
     place: &Place,
     key: LoadKey,
     scalar: ScalarType,
+    address_uses: Vec<LocalId>,
     context: &mut RewriteContext<'_>,
 ) -> Option<LocalId> {
     if !context.eligible.contains(&key) {
         return None;
     }
-    if let Some(local) = context.cache.get(&key).copied() {
+    if let Some(local) = context.cache.get(&key).and_then(|cached| cached.local) {
         context.stats.load_reuses += 1;
         return Some(local);
     }
@@ -323,26 +422,42 @@ fn materialize_or_reuse(
         place: Place::Local(local),
         rvalue: Rvalue::Use(Operand::Copy(Box::new(place.clone()))),
     });
-    context.cache.insert(key, local);
+    context.cache.insert(
+        key,
+        LoadAvailability {
+            local: Some(local),
+            address_uses,
+        },
+    );
     context.stats.loads_materialized += 1;
     Some(local)
 }
 
-fn direct_global_load(place: &Place, context: &LoadContext<'_>) -> Option<(LoadKey, ScalarType)> {
-    let Place::Global(symbol) = place else {
-        return None;
+fn exact_load(
+    place: &Place,
+    kind: CopyLoadKind,
+    context: &LoadContext<'_>,
+) -> Option<(LoadKey, ScalarType, Vec<LocalId>)> {
+    let scalar = match place {
+        Place::Global(symbol) => context.global_scalars.get(&symbol.raw()).copied()?,
+        Place::Index { element, .. } if kind == CopyLoadKind::OperandCopy => *element,
+        Place::Local(_) | Place::Deref(_) | Place::Index { .. } => return None,
     };
-    let scalar = context.global_scalars.get(&symbol.raw()).copied()?;
-    let memory_key = crate::mir::analysis::alias::MemoryKey::Global(symbol.raw());
+    let memory = context
+        .alias
+        .precise_place_key(place)
+        .or_else(|| context.alias.exact_place_key(place))?;
     let stamp = context
         .memory
-        .use_stamp_at(context.location, &memory_key)?
+        .use_stamp_at(context.location, &memory)?
         .clone();
     Some((
-        LoadKey {
-            symbol: symbol.raw(),
-            stamp,
-        },
+        LoadKey { memory, stamp },
         scalar,
+        local_uses_in_place(place),
     ))
+}
+
+fn kill_redefined_local(local: LocalId, cache: &mut BTreeMap<LoadKey, LoadAvailability>) {
+    cache.retain(|_, cached| cached.local != Some(local) && !cached.address_uses.contains(&local));
 }

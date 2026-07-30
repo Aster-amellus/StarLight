@@ -606,3 +606,16 @@ instead of three recursive Rvalue/Operand/Place walkers. Against `10fb489`,
 the full Rust suite and Docker `100/100 + 40/40` oracles pass; all 60
 verifier-enabled performance assemblies and complete pass statistics are
 byte-identical. Production Rust falls from 50,430 to 50,329 `cloc` code lines.
+
+The indexed memory-value-numbering tranche retires the separate
+`MaterializeRepeatedLoads` pass. `DominatedLoadCse` now keys both scalar-global
+and indexed loads by exact `MemoryKey` plus the complete MemorySSA stamp, and
+tracks every local used by an address. A local redefinition invalidates the
+cached value; crossing a natural-loop header additionally drops values whose
+addresses depend on any loop-defined local, preserving MIR's non-SSA local
+semantics on backedges. The migrated positive and negative tests cover unique
+forward paths, loop entries, no-alias and may-alias stores, calls, and
+loop-variant addresses. Against `b96548e`, the full Rust suite and Docker
+`100/100 + 40/40` oracles pass, and all 60 verifier-enabled performance
+assemblies are byte-identical. Production Rust falls from 50,768 to 50,419
+`cloc` code lines.
