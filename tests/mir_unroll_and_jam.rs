@@ -1355,6 +1355,23 @@ fn unroll_and_jam_replays_pointwise_body_with_common_operand_first() {
 }
 
 #[test]
+fn unroll_and_jam_uses_effects_and_accesses_instead_of_a_subtract_idiom() {
+    let source = TRIANGULAR_POINTWISE_NEST
+        .replace("B[j][k] - A[j][i] * B[i][k]", "B[j][k] + A[j][i] * B[i][k]");
+    let mut program = prepare_update_store_program(&source);
+    let ctx = run_unroll_and_jam(&mut program);
+
+    assert_eq!(
+        ctx.stats
+            .counter("loop-unroll-and-jam", "pointwise_rewrites"),
+        1
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("generic pointwise MIR failed verification: {err}");
+    }
+}
+
+#[test]
 fn unroll_and_jam_accepts_deep_pointwise_successor_copy_chain() {
     let mut program = prepare_update_store_program(TRIANGULAR_POINTWISE_NEST);
     add_pointwise_successor_passthroughs(&mut program, 6);

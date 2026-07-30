@@ -21,8 +21,6 @@ pub mod function_dce;
 pub mod global_initializer_store_elim;
 #[path = "ipo/inlining.rs"]
 pub mod inline_small;
-#[path = "loop/invariant_motion.rs"]
-pub(crate) mod invariant_motion;
 pub mod licm;
 #[path = "memory/load_store_forwarding.rs"]
 pub mod load_store;

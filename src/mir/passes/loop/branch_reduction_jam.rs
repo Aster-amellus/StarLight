@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use crate::error::CompileError;
 use crate::hir::ScalarType;
 use crate::mir::analysis::NaturalLoop;
-use crate::mir::analysis::affine::{GroupedRowLaneAccesses, have_same_static_index_domain};
+use crate::mir::analysis::affine::{GroupedLaneAccesses, have_same_static_index_domain};
 use crate::mir::analysis::alias::{AliasFacts, StaticObjectFacts};
 use crate::mir::core::conditional_region::{ConditionalPredicate, ScalarConditionalRegion};
 use crate::mir::core::expr::{
@@ -251,7 +251,7 @@ fn match_candidate(
     let Statement::Assign { place: output, .. } = &latch.output else {
         return Err(Reject::LatchShape);
     };
-    let grouped = GroupedRowLaneAccesses::analyze(
+    let grouped = GroupedLaneAccesses::analyze(
         analyses.alias(),
         output,
         &[
@@ -260,9 +260,11 @@ fn match_candidate(
         ],
         &defined,
         outer_guard.induction,
-        inner_guard.induction,
+        &[outer_guard.induction, inner_guard.induction],
         GROUPED_LANE_STEP,
         ScalarType::I32,
+        &[],
+        &[],
     )
     .ok_or(Reject::Dependence)?;
     let [predicate_roles, reduction_roles] = grouped.roles.as_slice() else {
@@ -272,12 +274,21 @@ fn match_candidate(
         function,
         analyses.alias(),
         objects,
-        &predicate_roles.common_access,
-        &reduction_roles.common_access,
+        &predicate_roles.invariant_access,
+        &reduction_roles.invariant_access,
     ) {
         return Err(Reject::Dependence);
     }
-    let lane_stride = predicate_roles.lane_stride.min(reduction_roles.lane_stride);
+    let lane_stride = predicate_roles
+        .varying_access
+        .offset()
+        .coeff(inner_guard.induction)
+        .min(
+            reduction_roles
+                .varying_access
+                .offset()
+                .coeff(inner_guard.induction),
+        );
     if lane_stride <= 1 {
         return Err(Reject::Dependence);
     }
@@ -361,8 +372,8 @@ fn match_candidate(
         inner_update,
         output: latch.output,
         promotions: vec![
-            predicate_roles.common.clone(),
-            reduction_roles.common.clone(),
+            predicate_roles.invariant.clone(),
+            reduction_roles.invariant.clone(),
         ],
     })
 }

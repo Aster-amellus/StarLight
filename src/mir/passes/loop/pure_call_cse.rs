@@ -5,8 +5,8 @@ use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
 use crate::mir::analysis::memory_effects::RegionMemoryEffects;
 use crate::mir::analysis::{DominatorTree, FunctionEffectAnalysis, NaturalLoop};
 use crate::mir::core::cfg::{EdgeSlot, replace_edge_slot};
-use crate::mir::core::loop_facts::{is_innermost_loop, loop_local_def_counts};
-use crate::mir::core::loop_shape::unique_goto_preheader;
+use crate::mir::core::loop_facts::{LoopValueContract, is_innermost_loop, loop_local_def_counts};
+use crate::mir::core::loop_shape::{LoopSimplifyForm, unique_goto_preheader};
 use crate::mir::core::scalar_transfer::ScalarReplayPolicy;
 use crate::mir::core::visit::{statement_reads_local, terminator_reads_local};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
@@ -15,7 +15,6 @@ use crate::mir::passes::counters::{PassCounters, rejection_reasons};
 use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
-use crate::mir::passes::invariant_motion::outside_local_uses;
 use crate::mir::{
     BasicBlock, BasicBlockId, LocalId, LocalKind, MirFunction, MirProgram, MirType, Operand, Place,
     Rvalue, Statement, Terminator,
@@ -181,7 +180,14 @@ fn prove_rewrite(
     {
         return Err(CallCseReject::ResultDefinition.into());
     }
-    if outside_local_uses(function, &loop_blocks).contains(result)
+    let form = LoopSimplifyForm::analyze(function, analyses.cfg(), natural_loop)
+        .ok_or(CallCseReject::MissingPreheader)?;
+    let values = LoopValueContract::analyze(function, analyses.cfg(), &form)?;
+    if values.is_address_exposed(*result)
+        || values
+            .outputs()
+            .iter()
+            .any(|output| output.local() == *result)
         || !result_uses_are_dominated(
             function,
             &loop_blocks,

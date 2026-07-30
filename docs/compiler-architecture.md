@@ -1545,14 +1545,17 @@ RISC-V backend: target-specific peephole and ABI lowering
 移除。后续如果要恢复某类热点优化，应先接入通用分析、pass stats 和独立
 benchmark 证据，而不是把源码名字或样例形态写死进默认 pipeline。
 
-当前尚未实现的升级包括 MemorySSA clobber walker / object-base epoch、复杂 AA、
-通用多层 tiling/strip-mining、skew/wavefront scheduling、runtime pointer-alias
-versioning、live-range splitting、RVV reserve path 和更强 scheduler；它们都需要先补齐各自
-legality、局部增长/压力门槛、pass stats 和独立回归测试。多面体分析、fusion
-与 interchange 因默认流水线收益不足而保留在
+当前尚未实现的升级包括复杂 AA、通用多层 tiling/strip-mining、
+skew/wavefront scheduling、runtime pointer-alias versioning、live-range
+splitting、RVV reserve path 和更强 scheduler；它们都需要先补齐各自 legality、
+局部增长/压力门槛、pass stats 和独立回归测试。MemorySSA 已区分 unknown、
+base-object 和 exact-key epoch，indexed value numbering 只能在完整 stamp
+相同时复用。多面体分析、fusion 与 interchange 因默认流水线收益不足而保留在
 `experiment/polyhedral-8aa3a3e` 分支，不计入当前生产编译器。factor-4
-unroll-and-jam 仍是一个有严格 matrix-access 合同的 consumer，不是通用
-polyhedral tiler。不要把源码名字或样例形态写死进默认 pipeline。
+unroll-and-jam 通过通用 affine lane 角色和反例可行性查询证明内存顺序，
+但仍是有界 schedule template，不是通用 polyhedral tiler。LICM、loop
+pure-call CSE 和 loop rewrite 必须使用 `LoopValueContract` 处理 carried、
+output 与 address-exposed 值。不要把源码名字或样例形态写死进默认 pipeline。
 
 Benchmark 结果解释要区分三类情况：现有 expected 是否可信、StarLight
 是否和可信 oracle 一致、双方都正确但 StarLight 较慢。Runner 会把 SysY

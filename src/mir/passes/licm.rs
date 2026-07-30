@@ -5,7 +5,7 @@ use crate::hir::{ConstValue, types::ScalarType};
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::analysis::memory_effects::RegionMemoryEffects;
 use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
-use crate::mir::core::loop_facts::loop_local_def_counts;
+use crate::mir::core::loop_facts::{LoopValueContract, loop_local_def_counts};
 use crate::mir::core::loop_shape::LoopSimplifyForm;
 use crate::mir::core::visit::{statement_reads_local, terminator_reads_local};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
@@ -14,7 +14,6 @@ use crate::mir::passes::counters::PassCounters;
 use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
-use crate::mir::passes::invariant_motion::outside_local_uses;
 use crate::mir::{
     BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram, Operand, Place, Rvalue,
     Statement,
@@ -25,7 +24,7 @@ pub struct LoopInvariantCodeMotion;
 struct HoistContext<'a> {
     def_counts: &'a HashMap<LocalId, usize>,
     loop_blocks: &'a HashSet<BasicBlockId>,
-    outside_uses: &'a HashSet<LocalId>,
+    values: &'a LoopValueContract,
     doms: &'a DominatorTree,
     exit_successors: &'a [BasicBlockId],
     latch: BasicBlockId,
@@ -93,13 +92,13 @@ fn hoist_loop(
 
     let loop_blocks = form.region().blocks();
     let def_counts = loop_local_def_counts(function, loop_blocks)?;
-    let outside_uses = outside_local_uses(function, loop_blocks);
+    let values = LoopValueContract::analyze(function, cfg, &form)?;
     let memory_effects = RegionMemoryEffects::analyze(function, alias, loop_blocks.iter().copied())
         .ok_or_else(|| CompileError::new("internal error: invalid LICM loop block"))?;
     let hoist_context = HoistContext {
         def_counts: &def_counts,
         loop_blocks,
-        outside_uses: &outside_uses,
+        values: &values,
         doms,
         exit_successors: form.dedicated_exits(),
         latch: form.latch(),
@@ -177,7 +176,13 @@ fn is_hoistable_statement(
         .exit_successors
         .iter()
         .all(|exit| context.doms.dominates(block_id, *exit));
-    if context.outside_uses.contains(dst) && !block_dominates_exits {
+    let crosses_boundary = context.values.is_address_exposed(*dst)
+        || context
+            .values
+            .outputs()
+            .iter()
+            .any(|output| output.local() == *dst);
+    if crosses_boundary && !block_dominates_exits {
         return false;
     }
     if matches!(rvalue, Rvalue::Load(_))

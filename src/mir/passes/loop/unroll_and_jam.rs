@@ -4,9 +4,8 @@ use crate::error::CompileError;
 use crate::hir::ScalarType;
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::affine::{
-    AffineExpr, AffineMemoryAccess, AffineResolver, GroupedRowLaneAccesses,
+    AffineConstraint, AffineExpr, AffineResolver, GroupedLaneAccesses,
 };
-use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::core::expr::{
     assign_i32_add_const, assign_i32_binary, assign_local, const_i32, copied_local, copy_local,
     local_is_plain_i32,
@@ -278,15 +277,17 @@ fn match_reduction_candidate(
     let Statement::Assign { place: output, .. } = &latch.output else {
         return Err(Reject::LatchShape);
     };
-    let grouped = GroupedRowLaneAccesses::analyze(
+    let grouped = GroupedLaneAccesses::analyze(
         analyses.alias(),
         output,
         &[(&body.product_lhs, &body.product_rhs)],
         &defined,
         outer_guard.induction,
-        inner_guard.induction,
+        &[outer_guard.induction, inner_guard.induction],
         GROUPED_LANE_STEP,
         ScalarType::I32,
+        &[],
+        &[],
     )
     .ok_or(Reject::Dependence)?;
     let [matrix] = grouped.roles.as_slice() else {
@@ -334,18 +335,16 @@ fn match_reduction_candidate(
         body: GroupedLaneBody::Linear(body.lane_body),
         inner_update: body.inner_update,
         output: latch.output,
-        promotions: vec![matrix.common.clone()],
+        promotions: vec![matrix.invariant.clone()],
     })
 }
 
 #[derive(Clone)]
 struct PointwiseBody {
-    product: LocalId,
-    product_lhs: Operand,
-    product_rhs: Operand,
     address: LocalId,
-    address_statement: Statement,
-    result: LocalId,
+    output: Place,
+    direct_inputs: [Operand; 2],
+    private_locals: Vec<LocalId>,
     lane_body: Vec<Statement>,
     inner_update_temp: LocalId,
     inner_update: Vec<Statement>,
@@ -434,17 +433,17 @@ fn match_pointwise_candidate(
         .ok_or(Reject::LatchShape)?;
 
     let boundary = outer_values
-        .scalar_remainder_contract([body.product, body.result, body.address], outer_guard.exit)
+        .scalar_remainder_contract(body.private_locals.iter().copied(), outer_guard.exit)
         .map_err(|_| Reject::ScalarShape)?;
 
-    let pointwise = match_pointwise_matrix_pattern(
+    let pointwise = analyze_grouped_update_accesses(
         analyses.alias(),
+        &defined,
         source_row,
         outer_guard.induction,
         inner_guard.induction,
-        &body.product_lhs,
-        &body.product_rhs,
-        &body.address_statement,
+        &body.direct_inputs,
+        &body.output,
     )?;
 
     let distinct = HashSet::from([
@@ -460,10 +459,7 @@ fn match_pointwise_candidate(
         || !distinct
             .iter()
             .all(|local| local_is_plain_i32(function, *local))
-        || !local_is_plain_f32(function, body.product)
-        || !local_is_plain_f32(function, body.result)
         || !local_is_pointer(function, body.address)
-        || body.product == body.result
     {
         return Err(Reject::ScalarShape);
     }
@@ -509,81 +505,72 @@ fn match_pointwise_body(function: &MirFunction, counted: &CountedLoop) -> Option
         .enumerate()
         .filter(|(index, _)| !counted.induction_update_statements.contains(index))
         .collect::<Vec<_>>();
-    let [
-        (product_index, product_statement),
-        (address_index, address_statement),
-        (result_index, result_statement),
-        (store_index, store_statement),
-    ] = work.as_slice()
-    else {
-        return None;
-    };
     if counted.step != 1
-        || [product_index, address_index, result_index, store_index]
-            .into_iter()
-            .any(|index| *index >= writeback_index)
+        || work.iter().any(|(index, _)| *index >= writeback_index)
         || !matches!(block.terminator, Terminator::Goto(_))
     {
         return None;
     }
 
-    let Statement::Assign {
-        place: Place::Local(product),
-        rvalue:
-            Rvalue::Binary {
-                op: MirBinaryOp::Mul,
-                lhs: product_lhs,
-                rhs: product_rhs,
+    let mut address = None;
+    let mut output = None;
+    let mut store_count = 0;
+    let mut private_locals = Vec::new();
+    for (_, statement) in &work {
+        match statement {
+            Statement::Assign {
+                place: Place::Local(destination),
+                rvalue: Rvalue::AddressOf(place),
+            } if address.is_none() => {
+                address = Some(*destination);
+                output = Some(place.clone());
+                private_locals.push(*destination);
+            }
+            Statement::Assign {
+                place: Place::Local(destination),
+                ..
+            } => private_locals.push(*destination),
+            Statement::Store {
                 ty: ScalarType::F32,
-            },
-    } = product_statement
-    else {
-        return None;
-    };
-    let Statement::Assign {
-        place: Place::Local(address),
-        rvalue: Rvalue::AddressOf(_),
-    } = address_statement
-    else {
-        return None;
-    };
-    let Statement::Assign {
-        place: Place::Local(result),
-        rvalue:
-            Rvalue::Binary {
-                op: MirBinaryOp::Sub,
-                lhs,
-                rhs,
-                ty: ScalarType::F32,
-            },
-    } = result_statement
-    else {
-        return None;
-    };
-    if !matches!(lhs, Operand::Copy(place) if place.as_ref() == &Place::Deref(*address))
-        || copied_local(rhs) != Some(*product)
+                ..
+            } => store_count += 1,
+            Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => {
+                return None;
+            }
+        }
+    }
+    let address = address?;
+    let output = output?;
+    if store_count != 1
+        || !work
+            .iter()
+            .all(|(_, statement)| pointwise_statement_is_replayable(function, statement, address))
     {
         return None;
     }
-    let Statement::Store {
-        address: store_address,
-        value,
-        ty: ScalarType::F32,
-    } = store_statement
-    else {
+    private_locals.sort_by_key(|local| local.raw());
+    private_locals.dedup();
+
+    let mut direct_inputs = Vec::new();
+    for (_, statement) in &work {
+        let mut statement = (*statement).clone();
+        visit_statement_operands_mut(&mut statement, &mut |operand| {
+            if matches!(operand, Operand::Copy(place) if matches!(place.as_ref(), Place::Index { .. }))
+                && !direct_inputs.contains(operand)
+            {
+                direct_inputs.push(operand.clone());
+            }
+        });
+    }
+    let [first, second] = direct_inputs.as_slice() else {
         return None;
     };
-    if copied_local(store_address) != Some(*address) || copied_local(value) != Some(*result) {
-        return None;
-    }
 
     Some(PointwiseBody {
-        product: *product,
-        product_lhs: product_lhs.clone(),
-        product_rhs: product_rhs.clone(),
-        address: *address,
-        address_statement: (*address_statement).clone(),
-        result: *result,
+        address,
+        output,
+        direct_inputs: [first.clone(), second.clone()],
+        private_locals,
         lane_body: work
             .iter()
             .map(|(_, statement)| (*statement).clone())
@@ -591,6 +578,60 @@ fn match_pointwise_body(function: &MirFunction, counted: &CountedLoop) -> Option
         inner_update_temp: counted.induction_update_temp(function)?,
         inner_update: counted.clone_induction_update(function)?,
     })
+}
+
+fn pointwise_statement_is_replayable(
+    function: &MirFunction,
+    statement: &Statement,
+    address: LocalId,
+) -> bool {
+    match statement {
+        Statement::Assign {
+            place: Place::Local(destination),
+            rvalue: Rvalue::AddressOf(_),
+        } => *destination == address,
+        Statement::Assign {
+            place: Place::Local(destination),
+            rvalue,
+        } => {
+            local_is_plain_f32(function, *destination)
+                && match rvalue {
+                    Rvalue::Use(operand) | Rvalue::Unary { arg: operand, .. } => {
+                        pointwise_operand_is_replayable(operand, address)
+                    }
+                    Rvalue::Binary { lhs, rhs, ty, .. } => {
+                        *ty == ScalarType::F32
+                            && pointwise_operand_is_replayable(lhs, address)
+                            && pointwise_operand_is_replayable(rhs, address)
+                    }
+                    Rvalue::Cast { arg, to, .. } => {
+                        *to == ScalarType::F32 && pointwise_operand_is_replayable(arg, address)
+                    }
+                    Rvalue::AddressOf(_) | Rvalue::Load(_) => false,
+                }
+        }
+        Statement::Store {
+            address: store_address,
+            value,
+            ty: ScalarType::F32,
+        } => {
+            copied_local(store_address) == Some(address)
+                && matches!(value, Operand::Copy(place) if matches!(place.as_ref(), Place::Local(_)))
+        }
+        Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => false,
+    }
+}
+
+fn pointwise_operand_is_replayable(operand: &Operand, address: LocalId) -> bool {
+    match operand {
+        Operand::Const(_) => true,
+        Operand::Copy(place) => match place.as_ref() {
+            Place::Local(_) | Place::Index { .. } => true,
+            Place::Deref(local) => *local == address,
+            Place::Global(_) => false,
+        },
+        Operand::Move(_) => false,
+    }
 }
 
 fn require_zero_start_unit_induction(
@@ -702,128 +743,53 @@ struct PointwisePattern {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn match_pointwise_matrix_pattern(
-    alias: &AliasFacts,
+fn analyze_grouped_update_accesses(
+    alias: &crate::mir::analysis::alias::AliasFacts,
+    region_defs: &HashSet<LocalId>,
     source_row: LocalId,
     outer_induction: LocalId,
     inner_induction: LocalId,
-    product_lhs: &Operand,
-    product_rhs: &Operand,
-    address_statement: &Statement,
+    inputs: &[Operand; 2],
+    output: &Place,
 ) -> Result<PointwisePattern, Reject> {
-    let Statement::Assign {
-        rvalue: Rvalue::AddressOf(output),
-        ..
-    } = address_statement
-    else {
-        return Err(Reject::BodyShape);
-    };
-    let output_access = AffineMemoryAccess::from_place(output).ok_or(Reject::BodyShape)?;
-    let lhs_access = AffineMemoryAccess::from_operand(product_lhs).ok_or(Reject::BodyShape)?;
-    let rhs_access = AffineMemoryAccess::from_operand(product_rhs).ok_or(Reject::BodyShape)?;
-
-    let (common, lane, common_is_lhs) = if pointwise_roles_match(
-        &output_access,
-        &lhs_access,
-        &rhs_access,
-        source_row,
+    let [lhs, rhs] = inputs;
+    let domain = [AffineConstraint::GreaterEqual(
+        AffineExpr::term(outer_induction, 1)
+            .sub(AffineExpr::term(source_row, 1))
+            .sub(AffineExpr::constant(1)),
+    )];
+    let grouped = GroupedLaneAccesses::analyze(
+        alias,
+        output,
+        &[(lhs, rhs)],
+        region_defs,
         outer_induction,
-        inner_induction,
-    ) {
-        (&lhs_access, &rhs_access, true)
-    } else if pointwise_roles_match(
-        &output_access,
-        &rhs_access,
-        &lhs_access,
-        source_row,
-        outer_induction,
-        inner_induction,
-    ) {
-        (&rhs_access, &lhs_access, false)
-    } else {
+        &[outer_induction, inner_induction],
+        GROUPED_LANE_STEP,
+        ScalarType::F32,
+        &domain,
+        &[],
+    )
+    .ok_or(Reject::Dependence)?;
+    let [role] = grouped.roles.as_slice() else {
         return Err(Reject::Dependence);
     };
-
-    let output_base = alias.place_base(output_access.root());
-    let common_base = alias.place_base(common.root());
-    let lane_base = alias.place_base(lane.root());
-    if !output_base.is_precise()
-        || !common_base.is_precise()
-        || !lane_base.is_precise()
-        || output_base != common_base
-        || output_access.root() != common.root()
-        || lane_base == output_base
+    if role.invariant_access.offset().coeff(inner_induction) != 1
+        || role.varying_access.offset().coeff(inner_induction) != 0
     {
         return Err(Reject::Dependence);
     }
-    let common_operand = if common_is_lhs {
-        product_lhs
-    } else {
-        product_rhs
-    };
-    let Operand::Copy(common_place) = common_operand else {
+    let Operand::Copy(common_place) = &role.invariant else {
         return Err(Reject::BodyShape);
     };
     let common_seed =
         address_seed_without_induction(common_place, inner_induction).ok_or(Reject::BodyShape)?;
 
-    // `j` enters at exactly `i + 1` and advances monotonically, so every
-    // grouped destination row `j + d` is strictly greater than the shared
-    // source row `i`; the four destination rows are also pairwise distinct.
-    // The factor comes from a different precise object. Consequently the
-    // interleaving changes only read/read order and operations on disjoint
-    // elements. Unknown provenance or a same-object factor fails closed.
     Ok(PointwisePattern {
         common_seed,
-        common: common_operand.clone(),
-        lane: if common_is_lhs {
-            product_rhs.clone()
-        } else {
-            product_lhs.clone()
-        },
+        common: role.invariant.clone(),
+        lane: role.varying.clone(),
     })
-}
-
-fn pointwise_roles_match(
-    output: &AffineMemoryAccess,
-    common: &AffineMemoryAccess,
-    lane: &AffineMemoryAccess,
-    source_row: LocalId,
-    outer_induction: LocalId,
-    inner_induction: LocalId,
-) -> bool {
-    if output.element() != ScalarType::F32
-        || common.element() != ScalarType::F32
-        || lane.element() != ScalarType::F32
-        || output.root() != common.root()
-    {
-        return false;
-    }
-    let row_stride = output.offset().coeff(outer_induction);
-    let lane_stride = lane.offset().coeff(outer_induction);
-    if row_stride <= 0 || lane_stride <= 0 {
-        return false;
-    }
-    let shared_prefix = output
-        .offset()
-        .clone()
-        .sub(AffineExpr::term(outer_induction, row_stride))
-        .sub(AffineExpr::term(inner_induction, 1));
-    let lane_prefix = lane
-        .offset()
-        .clone()
-        .sub(AffineExpr::term(outer_induction, lane_stride))
-        .sub(AffineExpr::term(source_row, 1));
-    shared_prefix.is_constant()
-        && lane_prefix.is_constant()
-        && common.offset()
-            == &shared_prefix
-                .add(AffineExpr::term(source_row, row_stride))
-                .add(AffineExpr::term(inner_induction, 1))
-        && lane.offset()
-            == &lane_prefix
-                .add(AffineExpr::term(outer_induction, lane_stride))
-                .add(AffineExpr::term(source_row, 1))
 }
 
 fn address_seed_without_induction(place: &Place, induction: LocalId) -> Option<Place> {

@@ -790,15 +790,14 @@ fn affine_memory_access_flattens_nested_indices() {
 }
 
 #[test]
-fn affine_row_lane_pattern_is_independent_of_operand_order_and_names() {
+fn affine_lane_classification_is_independent_of_operand_order_and_names() {
     use std::collections::HashSet;
 
-    use starlight_compiler::mir::analysis::affine::{AffineMemoryAccess, row_lane_operands};
+    use starlight_compiler::mir::analysis::affine::lane_operands;
 
     let outer = LocalId::from_raw(10);
     let inner = LocalId::from_raw(20);
     let invariant_row = LocalId::from_raw(30);
-    let output_root = LocalId::from_raw(40);
     let common_root = LocalId::from_raw(50);
     let indexed = |root, major, minor| Place::Index {
         base: Box::new(Place::Index {
@@ -811,29 +810,26 @@ fn affine_row_lane_pattern_is_independent_of_operand_order_and_names() {
         stride: 1,
         element: ScalarType::I32,
     };
-    let output = AffineMemoryAccess::from_place(&indexed(output_root, invariant_row, outer))
-        .unwrap_or_else(|| panic!("expected affine output"));
     let common = Operand::Copy(Box::new(indexed(common_root, invariant_row, inner)));
-    let lane = Operand::Copy(Box::new(indexed(output_root, inner, outer)));
+    let lane = Operand::Copy(Box::new(indexed(common_root, inner, outer)));
     let region_defs = HashSet::from([outer, inner]);
 
-    let direct = row_lane_operands(&output, &common, &lane, &region_defs, outer, inner)
-        .unwrap_or_else(|| panic!("expected direct row/lane classification"));
-    let swapped = row_lane_operands(&output, &lane, &common, &region_defs, outer, inner)
-        .unwrap_or_else(|| panic!("expected swapped row/lane classification"));
+    let direct = lane_operands(&common, &lane, &region_defs, outer, &[outer, inner])
+        .unwrap_or_else(|| panic!("expected direct lane classification"));
+    let swapped = lane_operands(&lane, &common, &region_defs, outer, &[outer, inner])
+        .unwrap_or_else(|| panic!("expected swapped lane classification"));
 
-    assert!(direct.common_is_lhs);
-    assert!(!swapped.common_is_lhs);
-    assert_eq!(direct.lane_stride, 16);
-    assert_eq!(swapped.lane_stride, 16);
+    assert!(direct.invariant_is_lhs);
+    assert!(!swapped.invariant_is_lhs);
+    assert_eq!(direct.varying_access.offset().coeff(inner), 16);
+    assert_eq!(swapped.varying_access.offset().coeff(inner), 16);
     assert!(
-        row_lane_operands(
-            &output,
+        lane_operands(
             &common,
             &lane,
             &HashSet::from([outer, inner, invariant_row]),
             outer,
-            inner,
+            &[outer, inner],
         )
         .is_none()
     );
@@ -935,6 +931,32 @@ fn bounded_affine_feasibility_handles_conjunctive_domains() {
     assert_eq!(
         affine_integer_set_feasibility(&triangular, &bounds[..1]),
         AffineFeasibility::Unknown
+    );
+}
+
+#[test]
+fn affine_feasibility_proves_symbolic_order_without_finite_bounds() {
+    use starlight_compiler::mir::analysis::affine::{
+        AffineConstraint, AffineExpr, AffineFeasibility, affine_integer_set_feasibility,
+    };
+
+    let source = LocalId::from_raw(1);
+    let destination = LocalId::from_raw(2);
+    let row_stride = 64;
+    let constraints = [
+        AffineConstraint::GreaterEqual(
+            AffineExpr::term(destination, 1)
+                .sub(AffineExpr::term(source, 1))
+                .sub(AffineExpr::constant(1)),
+        ),
+        AffineConstraint::Equality(
+            AffineExpr::term(destination, row_stride).sub(AffineExpr::term(source, row_stride)),
+        ),
+    ];
+
+    assert_eq!(
+        affine_integer_set_feasibility(&constraints, &[]),
+        AffineFeasibility::Empty
     );
 }
 

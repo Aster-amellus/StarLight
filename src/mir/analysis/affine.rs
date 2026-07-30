@@ -436,55 +436,66 @@ fn affine_loop_upper_bound(
     expression.unit_local().map(AffineLoopBound::Local)
 }
 
-/// Operand roles proven by the affine row/lane equations.
+/// Operand roles for a grouped schedule over one induction variable.
 #[derive(Debug, Clone)]
-pub struct RowLaneOperands {
-    pub common: Operand,
-    pub lane: Operand,
-    pub common_access: AffineMemoryAccess,
-    pub lane_access: AffineMemoryAccess,
-    pub common_is_lhs: bool,
-    pub lane_stride: i64,
+pub struct LaneOperands {
+    pub invariant: Operand,
+    pub varying: Operand,
+    pub invariant_access: AffineMemoryAccess,
+    pub varying_access: AffineMemoryAccess,
+    pub invariant_is_lhs: bool,
 }
 
-/// Affine access roles and dependence proof for one grouped outer-lane
-/// schedule.
+/// Affine access roles plus a dependence proof for one grouped schedule.
 #[derive(Debug, Clone)]
-pub struct GroupedRowLaneAccesses {
-    pub output: AffineMemoryAccess,
-    pub roles: Vec<RowLaneOperands>,
+pub struct GroupedLaneAccesses {
+    pub roles: Vec<LaneOperands>,
 }
 
-impl GroupedRowLaneAccesses {
+impl GroupedLaneAccesses {
     #[allow(clippy::too_many_arguments)]
     pub fn analyze(
         alias: &AliasFacts,
         output: &Place,
         operand_pairs: &[(&Operand, &Operand)],
         region_defs: &HashSet<LocalId>,
-        outer: LocalId,
-        inner: LocalId,
+        lane_induction: LocalId,
+        iteration_variables: &[LocalId],
         lane_count: i32,
         element: ScalarType,
+        domain: &[AffineConstraint],
+        bounds: &[AffineVariableBound],
     ) -> Option<Self> {
         let output = AffineMemoryAccess::from_place(output)?;
         let roles = operand_pairs
             .iter()
-            .map(|(lhs, rhs)| row_lane_operands(&output, lhs, rhs, region_defs, outer, inner))
+            .map(|(lhs, rhs)| {
+                lane_operands(lhs, rhs, region_defs, lane_induction, iteration_variables)
+            })
             .collect::<Option<Vec<_>>>()?;
         if output.element() != element
+            || access_uses_variant_symbol(&output, region_defs, iteration_variables)
             || roles.iter().any(|role| {
-                role.common_access.element() != element || role.lane_access.element() != element
+                role.invariant_access.element() != element
+                    || role.varying_access.element() != element
             })
         {
             return None;
         }
         let reads = roles
             .iter()
-            .flat_map(|role| [&role.common_access, &role.lane_access])
+            .flat_map(|role| [&role.invariant_access, &role.varying_access])
             .collect::<Vec<_>>();
-        grouped_lane_output_is_independent(alias, &output, &reads, outer, lane_count)
-            .then_some(Self { output, roles })
+        grouped_lane_memory_is_independent(
+            alias,
+            &output,
+            &reads,
+            lane_induction,
+            lane_count,
+            domain,
+            bounds,
+        )
+        .then_some(Self { roles })
     }
 }
 
@@ -551,32 +562,54 @@ impl AffineMemoryAccess {
     }
 }
 
-/// Resolves operand roles; alias and schedule legality remain caller proofs.
-pub fn row_lane_operands(
-    output: &AffineMemoryAccess,
+/// Classifies one pair by whether its address changes across grouped lanes.
+///
+/// Symbols defined inside the rewritten region are rejected unless they are
+/// the lane induction itself. This keeps promotion independent of mutable MIR
+/// temporaries without imposing a matrix-specific row/column formula.
+pub fn lane_operands(
     lhs: &Operand,
     rhs: &Operand,
     region_defs: &HashSet<LocalId>,
-    outer: LocalId,
-    inner: LocalId,
-) -> Option<RowLaneOperands> {
+    lane_induction: LocalId,
+    iteration_variables: &[LocalId],
+) -> Option<LaneOperands> {
     let lhs_access = AffineMemoryAccess::from_operand(lhs)?;
     let rhs_access = AffineMemoryAccess::from_operand(rhs)?;
-    let (common_is_lhs, lane_stride) =
-        row_lane_access_pattern(output, &lhs_access, &rhs_access, region_defs, outer, inner)?;
-    let (common, lane, common_access, lane_access) = if common_is_lhs {
+    if access_uses_variant_symbol(&lhs_access, region_defs, iteration_variables)
+        || access_uses_variant_symbol(&rhs_access, region_defs, iteration_variables)
+    {
+        return None;
+    }
+    let lhs_is_invariant = lhs_access.offset().coeff(lane_induction) == 0;
+    let rhs_is_invariant = rhs_access.offset().coeff(lane_induction) == 0;
+    if lhs_is_invariant == rhs_is_invariant {
+        return None;
+    }
+    let (invariant, varying, invariant_access, varying_access) = if lhs_is_invariant {
         (lhs, rhs, lhs_access, rhs_access)
     } else {
         (rhs, lhs, rhs_access, lhs_access)
     };
-    Some(RowLaneOperands {
-        common: common.clone(),
-        lane: lane.clone(),
-        common_access,
-        lane_access,
-        common_is_lhs,
-        lane_stride,
+    Some(LaneOperands {
+        invariant: invariant.clone(),
+        varying: varying.clone(),
+        invariant_access,
+        varying_access,
+        invariant_is_lhs: lhs_is_invariant,
     })
+}
+
+fn access_uses_variant_symbol(
+    access: &AffineMemoryAccess,
+    region_defs: &HashSet<LocalId>,
+    iteration_variables: &[LocalId],
+) -> bool {
+    access
+        .offset()
+        .locals()
+        .into_iter()
+        .any(|local| region_defs.contains(&local) && !iteration_variables.contains(&local))
 }
 
 fn static_object_dimensions<'a>(
@@ -623,16 +656,33 @@ pub fn have_same_static_index_domain(
 /// pair is therefore an earlier lane's final write versus a later lane's read.
 /// `Empty` is the sole proof result: imprecise provenance, arithmetic overflow,
 /// or an equality that needs unavailable symbolic bounds rejects the schedule.
-fn grouped_lane_output_is_independent(
+fn grouped_lane_memory_is_independent(
     alias: &AliasFacts,
     output: &AffineMemoryAccess,
     reads: &[&AffineMemoryAccess],
-    outer_induction: LocalId,
+    lane_induction: LocalId,
     lane_count: i32,
+    domain: &[AffineConstraint],
+    bounds: &[AffineVariableBound],
 ) -> bool {
     let output_base = alias.place_base(output.root());
     if !output_base.is_precise() || lane_count < 2 {
         return false;
+    }
+    for earlier_lane in 0..lane_count {
+        for later_lane in (earlier_lane + 1)..lane_count {
+            if accesses_may_equal(
+                output,
+                earlier_lane,
+                output,
+                later_lane,
+                lane_induction,
+                domain,
+                bounds,
+            ) {
+                return false;
+            }
+        }
     }
     for read in reads {
         let read_base = alias.place_base(read.root());
@@ -644,14 +694,15 @@ fn grouped_lane_output_is_independent(
         }
         for earlier_lane in 0..lane_count {
             for later_lane in (earlier_lane + 1)..lane_count {
-                if affine_equality_feasibility(
-                    &output
-                        .offset()
-                        .shift(outer_induction, i64::from(earlier_lane)),
-                    &read.offset().shift(outer_induction, i64::from(later_lane)),
-                    &[],
-                ) != AffineFeasibility::Empty
-                {
+                if accesses_may_equal(
+                    output,
+                    earlier_lane,
+                    read,
+                    later_lane,
+                    lane_induction,
+                    domain,
+                    bounds,
+                ) {
                     return false;
                 }
             }
@@ -660,37 +711,83 @@ fn grouped_lane_output_is_independent(
     true
 }
 
-/// Classifies `lhs` and `rhs` by the equalities `output = row + outer`,
-/// `common = row + inner`, and `lane = outer + stride * inner`.
-///
-/// The row must be invariant in `region_defs`. This proves a syntactic affine
-/// relation only; it does not prove alias or cross-iteration independence.
-fn row_lane_access_pattern(
-    output: &AffineMemoryAccess,
+#[allow(clippy::too_many_arguments)]
+fn accesses_may_equal(
     lhs: &AffineMemoryAccess,
+    lhs_lane: i32,
     rhs: &AffineMemoryAccess,
-    region_defs: &HashSet<LocalId>,
-    outer: LocalId,
-    inner: LocalId,
-) -> Option<(bool, i64)> {
-    if output.offset().coeff(outer) != 1 || output.offset().coeff(inner) != 0 {
-        return None;
-    }
-    let row = output.offset().clone().sub(AffineExpr::term(outer, 1));
-    if row.locals().iter().any(|local| region_defs.contains(local)) {
-        return None;
-    }
-    for (common, lane, common_is_lhs) in [(lhs, rhs, true), (rhs, lhs, false)] {
-        let lane_stride = lane.offset().coeff(inner);
-        if lane_stride > 0
-            && common.offset() == &row.clone().add(AffineExpr::term(inner, 1))
-            && lane.offset()
-                == &AffineExpr::term(inner, lane_stride).add(AffineExpr::term(outer, 1))
-        {
-            return Some((common_is_lhs, lane_stride));
+    rhs_lane: i32,
+    lane_induction: LocalId,
+    domain: &[AffineConstraint],
+    bounds: &[AffineVariableBound],
+) -> bool {
+    let mut constraints = domain.to_vec();
+    constraints.push(AffineConstraint::Equality(
+        lhs.offset()
+            .shift(lane_induction, i64::from(lhs_lane))
+            .sub(rhs.offset().shift(lane_induction, i64::from(rhs_lane))),
+    ));
+    affine_integer_set_feasibility(&constraints, bounds) != AffineFeasibility::Empty
+}
+
+fn symbolic_constraints_are_contradictory(constraints: &[AffineConstraint]) -> bool {
+    for constraint in constraints {
+        match constraint {
+            AffineConstraint::Equality(expression) => {
+                if integer_equality_is_impossible(expression, &AffineExpr::zero()) {
+                    return true;
+                }
+            }
+            AffineConstraint::GreaterEqual(expression) => {
+                if expression.is_constant() && expression.constant_value() < 0 {
+                    return true;
+                }
+            }
         }
     }
-    None
+    constraints.iter().any(|equality| {
+        let AffineConstraint::Equality(equality) = equality else {
+            return false;
+        };
+        constraints.iter().any(|inequality| {
+            let AffineConstraint::GreaterEqual(inequality) = inequality else {
+                return false;
+            };
+            proportional_inequality_is_negative(equality, inequality)
+        })
+    })
+}
+
+fn proportional_inequality_is_negative(equality: &AffineExpr, inequality: &AffineExpr) -> bool {
+    let Some((&pivot, _)) = equality.terms.first_key_value() else {
+        return false;
+    };
+    let equality_pivot = i128::from(equality.coeff(pivot));
+    let inequality_pivot = i128::from(inequality.coeff(pivot));
+    if inequality
+        .terms
+        .keys()
+        .any(|local| !equality.terms.contains_key(local))
+        || equality.terms.iter().any(|(local, coefficient)| {
+            i128::from(inequality.coeff(*local))
+                .checked_mul(equality_pivot)
+                .zip(i128::from(*coefficient).checked_mul(inequality_pivot))
+                .is_none_or(|(lhs, rhs)| lhs != rhs)
+        })
+    {
+        return false;
+    }
+    let Some(numerator) = i128::from(inequality.constant_value())
+        .checked_mul(equality_pivot)
+        .and_then(|value| {
+            i128::from(equality.constant_value())
+                .checked_mul(inequality_pivot)
+                .and_then(|subtrahend| value.checked_sub(subtrahend))
+        })
+    else {
+        return false;
+    };
+    (numerator < 0) != (equality_pivot < 0)
 }
 
 /// Proves that two affine integer expressions cannot be equal.
@@ -723,9 +820,6 @@ pub fn affine_equality_feasibility(
     rhs: &AffineExpr,
     bounds: &[AffineVariableBound],
 ) -> AffineFeasibility {
-    if integer_equality_is_impossible(lhs, rhs) {
-        return AffineFeasibility::Empty;
-    }
     let difference = lhs.clone().sub(rhs.clone());
     affine_integer_set_feasibility(&[AffineConstraint::Equality(difference)], bounds)
 }
@@ -742,6 +836,9 @@ pub fn affine_integer_set_feasibility(
         }
     }) {
         return AffineFeasibility::Unknown;
+    }
+    if symbolic_constraints_are_contradictory(constraints) {
+        return AffineFeasibility::Empty;
     }
     let mut variables = constraints
         .iter()
