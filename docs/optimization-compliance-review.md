@@ -520,3 +520,13 @@ and type proofs. Dynamic scaled bounds and constant trip displacements also
 share one pointer-width-preserving end-address builder. All 23 cursor tests
 pass, and all 60 verifier-enabled performance assemblies and pass counters
 match `b20b61b`. Production Rust is 52,650 code lines by `cloc`.
+
+The unroll-and-jam control tranche keeps the separately proved reduction and
+pointwise memory semantics, but gives both one grouped-loop control contract
+and one inner header/body/latch builder. Lane state is represented as a fixed
+four-lane schedule; the pointwise overflow-safe guard chain is generated from
+that schedule instead of spelling four blocks independently. The `many_mat`
+reduction path and `h-10` pointwise path retain identical MIR, pass counters,
+and final assembly across all 60 performance inputs relative to `eab5623`.
+All 19 focused unroll-and-jam tests pass. Production Rust is 52,609 code lines
+by `cloc`.

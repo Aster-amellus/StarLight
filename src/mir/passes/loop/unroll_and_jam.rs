@@ -138,6 +138,13 @@ impl Candidate {
     const fn is_pointwise(&self) -> bool {
         matches!(self, Self::Pointwise(_))
     }
+
+    const fn control(&self) -> &JammedLoopControl {
+        match self {
+            Self::Reduction(candidate) => &candidate.control,
+            Self::Pointwise(candidate) => &candidate.control,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -147,7 +154,7 @@ struct CandidateRejections {
 }
 
 #[derive(Clone)]
-struct ReductionCandidate {
+struct JammedLoopControl {
     outer_preheader: BasicBlockId,
     outer_header: BasicBlockId,
     outer_condition: LocalId,
@@ -156,6 +163,12 @@ struct ReductionCandidate {
     outer_induction: LocalId,
     bound: Operand,
     inner_initializers: Vec<Statement>,
+    outer_update_temp: LocalId,
+}
+
+#[derive(Clone)]
+struct ReductionCandidate {
+    control: JammedLoopControl,
     accumulator: LocalId,
     product: LocalId,
     common_operand: Operand,
@@ -164,19 +177,11 @@ struct ReductionCandidate {
     lane_zero_accumulate: Vec<Statement>,
     inner_update: Vec<Statement>,
     output: Statement,
-    outer_update_temp: LocalId,
 }
 
 #[derive(Clone)]
 struct PointwiseCandidate {
-    outer_preheader: BasicBlockId,
-    outer_header: BasicBlockId,
-    outer_condition: LocalId,
-    inner_condition_statements: Vec<Statement>,
-    inner_condition: LocalId,
-    outer_induction: LocalId,
-    bound: Operand,
-    inner_initializers: Vec<Statement>,
+    control: JammedLoopControl,
     product: LocalId,
     common_seed: Place,
     output_seed: Place,
@@ -186,7 +191,6 @@ struct PointwiseCandidate {
     result_statement: Statement,
     store_statement: Statement,
     inner_update: Vec<Statement>,
-    outer_update_temp: LocalId,
 }
 
 fn optimize_function(
@@ -381,14 +385,17 @@ fn match_reduction_candidate(
     }
 
     Ok(ReductionCandidate {
-        outer_preheader,
-        outer_header: outer_loop.header,
-        outer_condition: outer_guard.condition,
-        inner_condition_statements,
-        inner_condition: inner_guard.condition,
-        outer_induction: outer_guard.induction,
-        bound: outer_guard.bound.clone(),
-        inner_initializers,
+        control: JammedLoopControl {
+            outer_preheader,
+            outer_header: outer_loop.header,
+            outer_condition: outer_guard.condition,
+            inner_condition_statements,
+            inner_condition: inner_guard.condition,
+            outer_induction: outer_guard.induction,
+            bound: outer_guard.bound.clone(),
+            inner_initializers,
+            outer_update_temp: latch.update_temp,
+        },
         accumulator,
         product: body.product,
         common_operand: matrix.common,
@@ -397,7 +404,6 @@ fn match_reduction_candidate(
         lane_zero_accumulate: body.lane_zero_accumulate,
         inner_update: body.inner_update,
         output: latch.output,
-        outer_update_temp: latch.update_temp,
     })
 }
 
@@ -552,14 +558,17 @@ fn match_pointwise_candidate(
         .ok_or(Reject::ControlShape)?;
 
     Ok(PointwiseCandidate {
-        outer_preheader,
-        outer_header: outer_loop.header,
-        outer_condition: outer_guard.condition,
-        inner_condition_statements,
-        inner_condition: inner_guard.condition,
-        outer_induction: outer_guard.induction,
-        bound: outer_guard.bound.clone(),
-        inner_initializers,
+        control: JammedLoopControl {
+            outer_preheader,
+            outer_header: outer_loop.header,
+            outer_condition: outer_guard.condition,
+            inner_condition_statements,
+            inner_condition: inner_guard.condition,
+            outer_induction: outer_guard.induction,
+            bound: outer_guard.bound.clone(),
+            inner_initializers,
+            outer_update_temp,
+        },
         product: body.product,
         common_seed: pointwise.common_seed,
         output_seed: pointwise.output_seed,
@@ -569,7 +578,6 @@ fn match_pointwise_candidate(
         result_statement: body.result_statement,
         store_statement: body.store_statement,
         inner_update: body.inner_update,
-        outer_update_temp,
     })
 }
 
@@ -1067,7 +1075,7 @@ fn build_pointwise_jammed_inner_body<const LANES: usize>(
         lane_indices.iter().zip(lane_factors).zip(lane_addresses)
     {
         let mut lane_map = LocalMap::default();
-        lane_map.insert(candidate.outer_induction, *lane_index);
+        lane_map.insert(candidate.control.outer_induction, *lane_index);
         lane_map.insert(candidate.address, *lane_address);
         let lane_operand = copy_local(*lane_factor);
         statements.push(assign_local(
@@ -1122,7 +1130,7 @@ fn build_pointwise_factor_materializations<const LANES: usize>(
         .zip(lane_factors)
         .map(|(lane_index, lane_factor)| {
             let mut lane_map = LocalMap::default();
-            lane_map.insert(candidate.outer_induction, *lane_index);
+            lane_map.insert(candidate.control.outer_induction, *lane_index);
             assign_local(
                 *lane_factor,
                 Rvalue::Use(remap_operand(&candidate.lane_operand, &lane_map)),
@@ -1145,7 +1153,7 @@ fn build_pointwise_address_initializers<const LANES: usize>(
         .zip(lane_addresses)
         .map(|(lane_index, lane_address)| {
             let mut lane_map = LocalMap::default();
-            lane_map.insert(candidate.outer_induction, *lane_index);
+            lane_map.insert(candidate.control.outer_induction, *lane_index);
             lane_map.insert(candidate.address, *lane_address);
             remap_statement(&seed, &lane_map)
         })
@@ -1189,32 +1197,73 @@ fn build_jammed_inner_body(
 }
 
 fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(), CompileError> {
+    let control = candidate.control();
+    if !function
+        .blocks
+        .get(control.outer_preheader)
+        .is_some_and(|block| block.terminator == Terminator::Goto(control.outer_header))
+    {
+        return Err(CompileError::new(
+            "unroll-and-jam preheader changed before rewrite",
+        ));
+    }
     match candidate {
         Candidate::Reduction(candidate) => apply_reduction_candidate(function, candidate),
         Candidate::Pointwise(candidate) => apply_pointwise_candidate(function, candidate),
     }
 }
 
+fn append_jammed_inner_loop(
+    function: &mut MirFunction,
+    control: &JammedLoopControl,
+    group_header: BasicBlockId,
+    blocks: [BasicBlockId; 4],
+    initializers: Vec<Statement>,
+    body: Vec<Statement>,
+    latch: Vec<Statement>,
+) -> Result<(), CompileError> {
+    let [_, group_inner_header, group_body, group_latch] = blocks;
+    function
+        .blocks
+        .push(BasicBlock::goto(initializers, group_inner_header));
+    function.blocks.push(BasicBlock::switch_bool(
+        control.inner_condition_statements.clone(),
+        copy_local(control.inner_condition),
+        group_latch,
+        group_body,
+    ));
+    function
+        .blocks
+        .push(BasicBlock::goto(body, group_inner_header));
+    function.blocks.push(BasicBlock::goto(latch, group_header));
+
+    let preheader = function
+        .blocks
+        .get_mut(control.outer_preheader)
+        .ok_or_else(|| CompileError::new("missing unroll-and-jam preheader"))?;
+    preheader.terminator = Terminator::Goto(group_header);
+
+    Ok(())
+}
+
 fn apply_reduction_candidate(
     function: &mut MirFunction,
     candidate: ReductionCandidate,
 ) -> Result<(), CompileError> {
-    let preheader_is_current = function
-        .blocks
-        .get(candidate.outer_preheader)
-        .is_some_and(|block| block.terminator == Terminator::Goto(candidate.outer_header));
-    if !preheader_is_current {
-        return Err(CompileError::new(
-            "internal error: unroll-and-jam preheader changed before rewrite",
-        ));
-    }
-
-    let lane_one_index = function.push_temp(MirType::I32);
-    let lane_two_index = function.push_temp(MirType::I32);
-    let lane_three_index = function.push_temp(MirType::I32);
-    let lane_one_accumulator = function.push_temp(MirType::I32);
-    let lane_two_accumulator = function.push_temp(MirType::I32);
-    let lane_three_accumulator = function.push_temp(MirType::I32);
+    let lane_indices: [LocalId; 4] = std::array::from_fn(|lane| {
+        if lane == 0 {
+            candidate.control.outer_induction
+        } else {
+            function.push_temp(MirType::I32)
+        }
+    });
+    let lane_accumulators: [LocalId; 4] = std::array::from_fn(|lane| {
+        if lane == 0 {
+            candidate.accumulator
+        } else {
+            function.push_temp(MirType::I32)
+        }
+    });
     let shared_value = function.push_temp(MirType::I32);
 
     let [
@@ -1227,25 +1276,16 @@ fn apply_reduction_candidate(
         .next_block_ids()
         .ok_or_else(|| CompileError::new("too many MIR blocks for unroll-and-jam"))?;
 
-    let lane_indices = [
-        candidate.outer_induction,
-        lane_one_index,
-        lane_two_index,
-        lane_three_index,
-    ];
-    let lane_accumulators = [
-        candidate.accumulator,
-        lane_one_accumulator,
-        lane_two_accumulator,
-        lane_three_accumulator,
-    ];
-
     let mut lane_operands = Vec::with_capacity(JAM_FACTOR as usize);
     let mut lane_accumulate_sequences = Vec::with_capacity(JAM_FACTOR as usize);
     let mut lane_outputs = Vec::with_capacity(JAM_FACTOR as usize);
-    for (lane_index, lane_accumulator) in lane_indices.into_iter().zip(lane_accumulators) {
+    for (lane_index, lane_accumulator) in lane_indices
+        .iter()
+        .copied()
+        .zip(lane_accumulators.iter().copied())
+    {
         let mut lane_map = LocalMap::default();
-        lane_map.insert(candidate.outer_induction, lane_index);
+        lane_map.insert(candidate.control.outer_induction, lane_index);
         lane_map.insert(candidate.accumulator, lane_accumulator);
         lane_operands.push(remap_operand(&candidate.lane_operand, &lane_map));
         lane_accumulate_sequences.push(
@@ -1265,13 +1305,9 @@ fn apply_reduction_candidate(
         lane_accumulate_sequences,
     );
 
-    let mut group_initializers = candidate.inner_initializers.clone();
-    for accumulator in [
-        lane_one_accumulator,
-        lane_two_accumulator,
-        lane_three_accumulator,
-    ] {
-        group_initializers.push(assign_i32_const(accumulator, 0));
+    let mut group_initializers = candidate.control.inner_initializers.clone();
+    for accumulator in &lane_accumulators[1..] {
+        group_initializers.push(assign_i32_const(*accumulator, 0));
     }
 
     // PERF: Four adjacent output columns share one C[row][k] load and one
@@ -1285,99 +1321,75 @@ fn apply_reduction_candidate(
     // `j + 3 < n` additionally proves the step-four update cannot overflow.
     function.blocks.push(BasicBlock::switch_bool(
         vec![
-            assign_i32_add_const(lane_one_index, candidate.outer_induction, 1),
-            assign_i32_add_const(lane_two_index, candidate.outer_induction, 2),
+            assign_i32_add_const(lane_indices[1], candidate.control.outer_induction, 1),
+            assign_i32_add_const(lane_indices[2], candidate.control.outer_induction, 2),
             assign_i32_add_const(
-                lane_three_index,
-                candidate.outer_induction,
+                lane_indices[3],
+                candidate.control.outer_induction,
                 LAST_LANE_OFFSET,
             ),
             assign_i32_binary(
-                candidate.outer_condition,
+                candidate.control.outer_condition,
                 MirBinaryOp::Lt,
-                copy_local(lane_three_index),
-                candidate.bound.clone(),
+                copy_local(lane_indices[3]),
+                candidate.control.bound.clone(),
             ),
         ],
-        copy_local(candidate.outer_condition),
-        candidate.outer_header,
+        copy_local(candidate.control.outer_condition),
+        candidate.control.outer_header,
         group_preheader,
     ));
-    function
-        .blocks
-        .push(BasicBlock::goto(group_initializers, group_inner_header));
-    function.blocks.push(BasicBlock::switch_bool(
-        candidate.inner_condition_statements.clone(),
-        copy_local(candidate.inner_condition),
-        group_latch,
-        group_body,
-    ));
-    function.blocks.push(BasicBlock::goto(
-        grouped_body_statements,
-        group_inner_header,
-    ));
     lane_outputs.push(assign_i32_add_const(
-        candidate.outer_update_temp,
-        candidate.outer_induction,
+        candidate.control.outer_update_temp,
+        candidate.control.outer_induction,
         JAM_FACTOR,
     ));
     lane_outputs.push(assign_copy(
-        candidate.outer_induction,
-        candidate.outer_update_temp,
+        candidate.control.outer_induction,
+        candidate.control.outer_update_temp,
     ));
-    function
-        .blocks
-        .push(BasicBlock::goto(lane_outputs, group_header));
-
-    let Some(preheader) = function.blocks.get_mut(candidate.outer_preheader) else {
-        return Err(CompileError::new(
-            "internal error: missing unroll-and-jam preheader",
-        ));
-    };
-    preheader.terminator = Terminator::Goto(group_header);
-
-    Ok(())
+    append_jammed_inner_loop(
+        function,
+        &candidate.control,
+        group_header,
+        [group_preheader, group_inner_header, group_body, group_latch],
+        group_initializers,
+        grouped_body_statements,
+        lane_outputs,
+    )
 }
 
 fn apply_pointwise_candidate(
     function: &mut MirFunction,
     candidate: PointwiseCandidate,
 ) -> Result<(), CompileError> {
-    let preheader_is_current = function
-        .blocks
-        .get(candidate.outer_preheader)
-        .is_some_and(|block| block.terminator == Terminator::Goto(candidate.outer_header));
-    if !preheader_is_current {
-        return Err(CompileError::new(
-            "internal error: pointwise unroll-and-jam preheader changed before rewrite",
-        ));
-    }
-
-    let lane_one_index = function.push_temp(MirType::I32);
-    let lane_two_index = function.push_temp(MirType::I32);
-    let lane_three_index = function.push_temp(MirType::I32);
+    let grouped_lane_indices: [LocalId; 4] = std::array::from_fn(|lane| {
+        if lane == 0 {
+            candidate.control.outer_induction
+        } else {
+            function.push_temp(MirType::I32)
+        }
+    });
     let shared_value = function.push_temp(MirType::F32);
     // PERF: A[j + lane][i] is invariant in k. Materializing the four factors
     // in the grouped preheader turns the hot factor-four body from nine loads
     // into the intended five (four destination loads plus one shared B[i][k]
     // load).
-    let lane_zero_factor = function.push_temp(MirType::F32);
-    let lane_one_factor = function.push_temp(MirType::F32);
-    let lane_two_factor = function.push_temp(MirType::F32);
-    let lane_three_factor = function.push_temp(MirType::F32);
+    let grouped_lane_factors: [LocalId; 4] =
+        std::array::from_fn(|_| function.push_temp(MirType::F32));
     // PERF: The exact matrix proof permits four independent destination
     // cursors. Seed them outside k and advance each by four bytes after its
     // store, instead of rebuilding `base + row_offset + k * 4` in every lane
     // and iteration. Together with the shared-source cursor this costs five
     // pointer adds per four rows, versus eight in four scalar k loops.
-    let lane_one_address = function.push_temp(MirType::Pointer {
-        pointee: ScalarType::F32,
-    });
-    let lane_two_address = function.push_temp(MirType::Pointer {
-        pointee: ScalarType::F32,
-    });
-    let lane_three_address = function.push_temp(MirType::Pointer {
-        pointee: ScalarType::F32,
+    let grouped_lane_addresses: [LocalId; 4] = std::array::from_fn(|lane| {
+        if lane == 0 {
+            candidate.address
+        } else {
+            function.push_temp(MirType::Pointer {
+                pointee: ScalarType::F32,
+            })
+        }
     });
     let common_cursor = function.push_temp(MirType::Pointer {
         pointee: ScalarType::F32,
@@ -1396,24 +1408,6 @@ fn apply_pointwise_candidate(
         .next_block_ids()
         .ok_or_else(|| CompileError::new("too many MIR blocks for pointwise unroll-and-jam"))?;
 
-    let grouped_lane_indices = [
-        candidate.outer_induction,
-        lane_one_index,
-        lane_two_index,
-        lane_three_index,
-    ];
-    let grouped_lane_factors = [
-        lane_zero_factor,
-        lane_one_factor,
-        lane_two_factor,
-        lane_three_factor,
-    ];
-    let grouped_lane_addresses = [
-        candidate.address,
-        lane_one_address,
-        lane_two_address,
-        lane_three_address,
-    ];
     let grouped_body_statements = build_pointwise_jammed_inner_body(
         &candidate,
         shared_value,
@@ -1436,7 +1430,7 @@ fn apply_pointwise_candidate(
         &grouped_lane_indices,
         &grouped_lane_addresses,
     ));
-    grouped_initializers.extend(candidate.inner_initializers.clone());
+    grouped_initializers.extend(candidate.control.inner_initializers.clone());
 
     // PERF: Four adjacent destination rows share one B[i][k] load and one hot
     // inner-loop branch. The extra staged row guards execute once per group,
@@ -1449,90 +1443,53 @@ fn apply_pointwise_candidate(
     // step-four/two updates are likewise dominated by successful checks for
     // lane three/one. This staged form is required for a non-zero `i + 1`
     // start: eagerly evaluating `j + 3` could overflow near i32::MAX.
-    function.blocks.push(BasicBlock::switch_bool(
-        vec![assign_i32_binary(
-            candidate.outer_condition,
-            MirBinaryOp::Lt,
-            copy_local(candidate.outer_induction),
-            candidate.bound.clone(),
-        )],
-        copy_local(candidate.outer_condition),
-        candidate.outer_header,
-        group_lane_one_guard,
-    ));
-    function.blocks.push(BasicBlock::switch_bool(
-        vec![
-            assign_i32_add_const(lane_one_index, candidate.outer_induction, 1),
-            assign_i32_binary(
-                candidate.outer_condition,
-                MirBinaryOp::Lt,
-                copy_local(lane_one_index),
-                candidate.bound.clone(),
-            ),
-        ],
-        copy_local(candidate.outer_condition),
-        candidate.outer_header,
-        group_lane_two_guard,
-    ));
-    function.blocks.push(BasicBlock::switch_bool(
-        vec![
-            assign_i32_add_const(lane_two_index, lane_one_index, 1),
-            assign_i32_binary(
-                candidate.outer_condition,
-                MirBinaryOp::Lt,
-                copy_local(lane_two_index),
-                candidate.bound.clone(),
-            ),
-        ],
-        copy_local(candidate.outer_condition),
-        candidate.outer_header,
-        group_lane_three_guard,
-    ));
-    function.blocks.push(BasicBlock::switch_bool(
-        vec![
-            assign_i32_add_const(lane_three_index, lane_two_index, 1),
-            assign_i32_binary(
-                candidate.outer_condition,
-                MirBinaryOp::Lt,
-                copy_local(lane_three_index),
-                candidate.bound.clone(),
-            ),
-        ],
-        copy_local(candidate.outer_condition),
-        candidate.outer_header,
-        group_preheader,
-    ));
-    function
-        .blocks
-        .push(BasicBlock::goto(grouped_initializers, group_inner_header));
-    function.blocks.push(BasicBlock::switch_bool(
-        candidate.inner_condition_statements.clone(),
-        copy_local(candidate.inner_condition),
-        group_latch,
-        group_body,
-    ));
-    function.blocks.push(BasicBlock::goto(
-        grouped_body_statements,
-        group_inner_header,
-    ));
-    function.blocks.push(BasicBlock::goto(
-        vec![
-            assign_i32_add_const(
-                candidate.outer_update_temp,
-                candidate.outer_induction,
-                JAM_FACTOR,
-            ),
-            assign_copy(candidate.outer_induction, candidate.outer_update_temp),
-        ],
+    let guards = [
         group_header,
-    ));
-
-    let Some(preheader) = function.blocks.get_mut(candidate.outer_preheader) else {
-        return Err(CompileError::new(
-            "internal error: missing pointwise unroll-and-jam preheader",
+        group_lane_one_guard,
+        group_lane_two_guard,
+        group_lane_three_guard,
+        group_preheader,
+    ];
+    for lane in 0..JAM_FACTOR as usize {
+        let mut statements = Vec::with_capacity(2);
+        if lane != 0 {
+            statements.push(assign_i32_add_const(
+                grouped_lane_indices[lane],
+                grouped_lane_indices[lane - 1],
+                1,
+            ));
+        }
+        statements.push(assign_i32_binary(
+            candidate.control.outer_condition,
+            MirBinaryOp::Lt,
+            copy_local(grouped_lane_indices[lane]),
+            candidate.control.bound.clone(),
         ));
-    };
-    preheader.terminator = Terminator::Goto(group_header);
-
-    Ok(())
+        function.blocks.push(BasicBlock::switch_bool(
+            statements,
+            copy_local(candidate.control.outer_condition),
+            candidate.control.outer_header,
+            guards[lane + 1],
+        ));
+    }
+    let latch = vec![
+        assign_i32_add_const(
+            candidate.control.outer_update_temp,
+            candidate.control.outer_induction,
+            JAM_FACTOR,
+        ),
+        assign_copy(
+            candidate.control.outer_induction,
+            candidate.control.outer_update_temp,
+        ),
+    ];
+    append_jammed_inner_loop(
+        function,
+        &candidate.control,
+        group_header,
+        [group_preheader, group_inner_header, group_body, group_latch],
+        grouped_initializers,
+        grouped_body_statements,
+        latch,
+    )
 }
