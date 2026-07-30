@@ -18,7 +18,6 @@ use crate::mir::core::loop_facts::LoopExitFacts;
 use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm, LoopSimplifyForm};
 use crate::mir::core::visit::{
     LocalAccessCounts, LocalDefinitionSite, statement_def_place, statement_reads_local,
-    terminator_reads_local,
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -60,7 +59,6 @@ rejection_reasons! {
 struct RepeatLoop {
     loop_id: LoopId,
     header: BasicBlockId,
-    latch: BasicBlockId,
     preheader: BasicBlockId,
     exit: BasicBlockId,
     body: BasicBlockId,
@@ -68,8 +66,7 @@ struct RepeatLoop {
     start: i32,
     end: i32,
     seed_statement: usize,
-    comparison_statement: usize,
-    update_statements: Vec<usize>,
+    induction_control_only: bool,
     blocks: HashSet<BasicBlockId>,
 }
 
@@ -198,9 +195,7 @@ fn plan_rewrite(
     {
         return Err(Reject::Control);
     }
-    if outer_induction_is_observed(function, &counted)
-        || local_address_is_taken(function, counted.induction)
-    {
+    if !counted.induction_control_only || local_address_is_taken(function, counted.induction) {
         return Err(Reject::OuterIv);
     }
 
@@ -282,15 +277,15 @@ fn counted_loop(
     }
     let seed_statement =
         exact_constant_seed(function, control.preheader, control.induction, start)?;
-    if !induction_update_is_closed(function, &control, local_counts) {
+    let blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
+    if !control.has_closed_induction_update(function, local_counts) {
         return None;
     }
-    let update_statements = control.induction_update_statements;
+    let induction_control_only = control.induction_is_control_only(function, &blocks);
 
     Some(RepeatLoop {
         loop_id,
         header: natural_loop.header,
-        latch: control.latch,
         preheader: control.preheader,
         exit: control.exit,
         body: control.body,
@@ -298,9 +293,8 @@ fn counted_loop(
         start,
         end,
         seed_statement,
-        comparison_statement: control.comparison_statement,
-        update_statements,
-        blocks: natural_loop.blocks.iter().copied().collect(),
+        induction_control_only,
+        blocks,
     })
 }
 
@@ -348,46 +342,6 @@ fn exact_constant_seed(
         return None;
     }
     Some(*seed)
-}
-
-fn induction_update_is_closed(
-    function: &MirFunction,
-    control: &CountedLoop,
-    local_counts: &LocalAccessCounts,
-) -> bool {
-    let Some(latch) = function.blocks.get(control.latch) else {
-        return false;
-    };
-    matches!(latch.terminator, Terminator::Goto(_))
-        && !control.induction_update_statements.is_empty()
-        && control
-            .induction_update_statements
-            .windows(2)
-            .all(|pair| pair[0] < pair[1])
-        && control.induction_update_statements.iter().all(|index| {
-            matches!(
-                latch.statements.get(*index).and_then(statement_def_place),
-                Some(Place::Local(local))
-                    if *local == control.induction
-                        || local_counts.is_single_def_single_use(*local)
-            )
-        })
-}
-
-fn outer_induction_is_observed(function: &MirFunction, counted: &RepeatLoop) -> bool {
-    counted.blocks.iter().any(|block_id| {
-        let Some(block) = function.blocks.get(*block_id) else {
-            return true;
-        };
-        for (index, statement) in block.statements.iter().enumerate() {
-            let allowed = (*block_id == counted.header && index == counted.comparison_statement)
-                || (*block_id == counted.latch && counted.update_statements.contains(&index));
-            if !allowed && statement_reads_local(statement, counted.induction) {
-                return true;
-            }
-        }
-        terminator_reads_local(&block.terminator, counted.induction)
-    })
 }
 
 fn find_rect_reset(

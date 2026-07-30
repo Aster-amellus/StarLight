@@ -10,6 +10,7 @@ use crate::mir::core::expr::{
 use crate::mir::core::loop_facts::{LoopRegion, LoopValueContract, ScalarRemainderContract};
 use crate::mir::core::visit::{
     LocalAccessCounts, reaching_local_rvalue, statement_def_place, statement_defines_local,
+    statement_reads_local, terminator_reads_local,
 };
 use crate::mir::{
     BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirType, Operand, Place, Rvalue,
@@ -496,6 +497,56 @@ impl CountedLoop {
 
     pub fn has_zero_start_unit_step_from(&self, preheader: BasicBlockId) -> bool {
         self.preheader == preheader && self.has_zero_start_unit_step()
+    }
+
+    /// Proves that every temporary in the SCEV-recognized IV update is private
+    /// to that update chain.
+    pub fn has_closed_induction_update(
+        &self,
+        function: &MirFunction,
+        local_counts: &LocalAccessCounts,
+    ) -> bool {
+        let Some(latch) = function.blocks.get(self.latch) else {
+            return false;
+        };
+        matches!(latch.terminator, Terminator::Goto(_))
+            && !self.induction_update_statements.is_empty()
+            && self
+                .induction_update_statements
+                .windows(2)
+                .all(|pair| pair[0] < pair[1])
+            && self.induction_update_statements.iter().all(|index| {
+                matches!(
+                    latch.statements.get(*index).and_then(statement_def_place),
+                    Some(Place::Local(local))
+                        if *local == self.induction
+                            || local_counts.is_single_def_single_use(*local)
+                )
+            })
+    }
+
+    /// Returns whether the IV is read only by its normalized comparison and
+    /// update chain inside `blocks`.
+    pub fn induction_is_control_only(
+        &self,
+        function: &MirFunction,
+        blocks: &HashSet<BasicBlockId>,
+    ) -> bool {
+        blocks.iter().all(|block_id| {
+            function.blocks.get(*block_id).is_some_and(|block| {
+                block
+                    .statements
+                    .iter()
+                    .enumerate()
+                    .all(|(index, statement)| {
+                        (*block_id == self.header && index == self.comparison_statement)
+                            || (*block_id == self.latch
+                                && self.induction_update_statements.contains(&index))
+                            || !statement_reads_local(statement, self.induction)
+                    })
+                    && !terminator_reads_local(&block.terminator, self.induction)
+            })
+        })
     }
 
     pub fn induction_update_temp(&self, function: &MirFunction) -> Option<LocalId> {

@@ -4,8 +4,7 @@ use crate::hir::{ConstValue, ScalarType};
 use crate::mir::core::expr::local_address_is_taken;
 use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm, analyze_counted_loop};
 use crate::mir::core::visit::{
-    LocalAccessCounts, statement_def_place, visit_statement_read_places,
-    visit_terminator_read_places,
+    LocalAccessCounts, visit_statement_read_places, visit_terminator_read_places,
 };
 use crate::mir::{
     BasicBlockId, LocalId, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Statement, Terminator,
@@ -339,7 +338,7 @@ pub fn nested_affine_loop_domains(
             if !control.has_forward_lt_guard()
                 || control.condition_form != LoopConditionForm::Direct
                 || control.step != 1
-                || !closed_induction_update(function, &control, local_counts)
+                || !control.has_closed_induction_update(function, local_counts)
             {
                 return None;
             }
@@ -380,30 +379,6 @@ impl AffineLoopDomain {
             })
             .max_by_key(|domain| domain.depth)
     }
-}
-
-fn closed_induction_update(
-    function: &MirFunction,
-    control: &CountedLoop,
-    local_counts: &LocalAccessCounts,
-) -> bool {
-    let Some(latch) = function.blocks.get(control.latch) else {
-        return false;
-    };
-    matches!(latch.terminator, Terminator::Goto(_))
-        && !control.induction_update_statements.is_empty()
-        && control
-            .induction_update_statements
-            .windows(2)
-            .all(|pair| pair[0] < pair[1])
-        && control.induction_update_statements.iter().all(|index| {
-            matches!(
-                latch.statements.get(*index).and_then(statement_def_place),
-                Some(Place::Local(local))
-                    if *local == control.induction
-                        || local_counts.is_single_def_single_use(*local)
-            )
-        })
 }
 
 fn affine_loop_lower_bound(

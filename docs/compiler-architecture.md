@@ -1351,9 +1351,10 @@ RISC-V backend: target-specific peephole and ABI lowering
   四层 `row/column/window-row/window-column` counted loop，把每个输出坐标版本化为
   check-free interior window 与原 boundary-checked slow path。它只依赖四个
   0-based unit induction、相同 row/column bound、相同常量 window extent、完整的
-  四个短路 bounds guard，以及 use-point affine 恢复得到的
+  两组 `coord >= 0` / `coord < bound` 短路 guard，以及 use-point affine 恢复得到的
   `coord = outer + inner + offset`；不再匹配 MAC、零 accumulator initializer、
-  固定 output store 或 statement 名称。令
+  固定 output store、guard 排列顺序或 statement 名称。direct 与 LICM-hoisted
+  comparison 先统一还原成数学谓词，再按坐标配对。令
   `lower = -offset`、`upper = extent - 1 + offset`，仅要求两个 margin 非负；
   因而偶数和非对称 window 同样合法。dispatch 先证明 `N >= extent`，之后才计算
   `N - upper`；`lower <= row,column < N-upper` 与 inner 域共同证明 fast path

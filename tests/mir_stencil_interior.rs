@@ -108,6 +108,28 @@ fn versions_even_and_asymmetric_affine_windows() {
 }
 
 #[test]
+fn versions_affine_window_guards_independent_of_condition_order() {
+    let mut program = prepare_program(&stencil_source(
+        5,
+        2,
+        "cc < n && rr >= 0 && cc >= 0 && rr < n",
+        "",
+    ));
+
+    let context = run_stencil_versioning(&mut program);
+
+    assert_eq!(
+        context.stats.counter(PASS_NAME, "rewrites"),
+        1,
+        "reordered guard rejection counters: {}",
+        rejection_summary(&context)
+    );
+    if let Err(error) = verify_mir_program(&program) {
+        panic!("reordered affine guard failed verification: {error}");
+    }
+}
+
+#[test]
 fn rejects_incomplete_guard_and_bound_clobber() {
     let mut missing_guard =
         prepare_program(&stencil_source(5, 2, "rr >= 0 && rr < n && cc >= 0", ""));

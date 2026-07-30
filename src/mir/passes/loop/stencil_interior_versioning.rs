@@ -106,7 +106,9 @@ struct Candidate {
 
 #[derive(Clone)]
 struct ConditionBlock {
+    block: BasicBlockId,
     prefix: Vec<Statement>,
+    op: MirBinaryOp,
     lhs: Operand,
     rhs: Operand,
     false_target: BasicBlockId,
@@ -232,51 +234,18 @@ fn match_candidate(
         return Err(Reject::EmptyFastDomain);
     }
 
-    let row_lower = match_condition_block(function, kc_guard.body, MirBinaryOp::Ge)
-        .or_else(|| {
-            match_hoisted_condition_block(function, kc_guard.body, MirBinaryOp::Ge, kc_preheader)
-        })
-        .ok_or(Reject::GuardShape)?;
-    if copied_local(&row_lower.rhs).is_some()
-        || const_i32_operand(&row_lower.rhs) != Some(0)
-        || copied_local(&row_lower.lhs).is_none()
-        || row_lower.false_target != kc_latch
-    {
-        return Err(Reject::GuardShape);
+    let mut guards = Vec::with_capacity(4);
+    let mut guard_block = kc_guard.body;
+    for _ in 0..4 {
+        let guard =
+            match_condition_block(function, guard_block, kc_preheader).ok_or(Reject::GuardShape)?;
+        if guard.false_target != kc_latch {
+            return Err(Reject::GuardShape);
+        }
+        guard_block = guard.true_target;
+        guards.push(guard);
     }
-    let row_value = copied_local(&row_lower.lhs).ok_or(Reject::GuardShape)?;
-    let row_upper = match_condition_block(function, row_lower.true_target, MirBinaryOp::Lt)
-        .or_else(|| {
-            match_hoisted_condition_block(
-                function,
-                row_lower.true_target,
-                MirBinaryOp::Lt,
-                kc_preheader,
-            )
-        })
-        .ok_or(Reject::GuardShape)?;
-    let column_lower = match_condition_block(function, row_upper.true_target, MirBinaryOp::Ge)
-        .ok_or(Reject::GuardShape)?;
-    let column_upper = match_condition_block(function, column_lower.true_target, MirBinaryOp::Lt)
-        .ok_or(Reject::GuardShape)?;
-    if !row_upper.prefix.is_empty()
-        || !column_lower.prefix.is_empty()
-        || !column_upper.prefix.is_empty()
-        || copied_local(&row_upper.lhs) != Some(row_value)
-        || row_upper.rhs != row_guard.bound
-        || row_upper.false_target != kc_latch
-        || const_i32_operand(&column_lower.rhs) != Some(0)
-        || column_lower.false_target != kc_latch
-        || column_upper.false_target != kc_latch
-        || column_upper.rhs != row_guard.bound
-    {
-        return Err(Reject::GuardShape);
-    }
-    let column_value = copied_local(&column_lower.lhs).ok_or(Reject::GuardShape)?;
-    if copied_local(&column_upper.lhs) != Some(column_value) {
-        return Err(Reject::GuardShape);
-    }
-    let mac = column_upper.true_target;
+    let mac = guard_block;
     if !matches!(
         function.blocks.get(mac).map(|block| &block.terminator),
         Some(Terminator::Goto(target)) if *target == kc_latch
@@ -284,15 +253,11 @@ fn match_candidate(
         return Err(Reject::ControlShape);
     }
 
-    let expected_kc = HashSet::from([
-        kc_loop.header,
-        kc_guard.body,
-        row_lower.true_target,
-        row_upper.true_target,
-        column_lower.true_target,
-        mac,
-        kc_latch,
-    ]);
+    let expected_kc = guards
+        .iter()
+        .map(|guard| guard.block)
+        .chain([kc_loop.header, mac, kc_latch])
+        .collect::<HashSet<_>>();
     let mut expected_kr = expected_kc.clone();
     expected_kr.extend([kr_loop.header, kc_preheader, kr_latch]);
     let mut expected_column = expected_kr.clone();
@@ -308,37 +273,68 @@ fn match_candidate(
     }
 
     if !block_has_only_scalar_calculations(function, kc_preheader)
-        || !row_lower.prefix.iter().all(statement_is_scalar_calculation)
+        || guards
+            .iter()
+            .flat_map(|guard| &guard.prefix)
+            .any(|statement| !statement_is_scalar_calculation(statement))
     {
         return Err(Reject::SideEffect);
     }
 
-    let row_affine = AffineResolver::at_block_end(function, analyses.dom(), kc_preheader)
-        .and_then(|resolver| {
-            resolver.resolve(row_value, &[row_guard.induction, kr_guard.induction])
-        })
-        .ok_or(Reject::Affine)?;
-    let column_affine =
-        AffineResolver::after_prefix(function, analyses.dom(), kc_guard.body, &row_lower.prefix)
-            .resolve(column_value, &[column_guard.induction, kc_guard.induction])
-            .ok_or(Reject::Affine)?;
-    let (lower_margin, upper_margin) = interior_margins(
-        &row_affine,
+    let coordinate_prefix = guards
+        .iter()
+        .flat_map(|guard| guard.prefix.iter().cloned())
+        .collect::<Vec<_>>();
+    let coordinates =
+        classify_window_coordinates(&guards, &row_guard.bound).ok_or(Reject::GuardShape)?;
+    let [first, second] = coordinates;
+    let variables = [
+        row_guard.induction,
+        column_guard.induction,
+        kr_guard.induction,
+        kc_guard.induction,
+    ];
+    let resolve_coordinate = |coordinate: LocalId| {
+        AffineResolver::at_block_end(function, analyses.dom(), kc_preheader)
+            .and_then(|resolver| resolver.resolve(coordinate, &variables))
+            .or_else(|| {
+                AffineResolver::after_prefix(
+                    function,
+                    analyses.dom(),
+                    kc_guard.body,
+                    &coordinate_prefix,
+                )
+                .resolve(coordinate, &variables)
+            })
+    };
+    let first_affine = resolve_coordinate(first).ok_or(Reject::Affine)?;
+    let second_affine = resolve_coordinate(second).ok_or(Reject::Affine)?;
+    let margins = interior_margins(
+        &first_affine,
         row_guard.induction,
         kr_guard.induction,
-        &column_affine,
+        &second_affine,
         column_guard.induction,
         kc_guard.induction,
         extent,
     )
+    .or_else(|| {
+        interior_margins(
+            &second_affine,
+            row_guard.induction,
+            kr_guard.induction,
+            &first_affine,
+            column_guard.induction,
+            kc_guard.induction,
+            extent,
+        )
+    })
     .ok_or(Reject::Affine)?;
+    let (lower_margin, upper_margin) = margins;
 
-    let guard_locals = row_lower
-        .defined_locals
+    let guard_locals = guards
         .iter()
-        .chain(&row_upper.defined_locals)
-        .chain(&column_lower.defined_locals)
-        .chain(&column_upper.defined_locals)
+        .flat_map(|guard| &guard.defined_locals)
         .copied()
         .collect::<Vec<_>>();
     let distinct_guard_locals = guard_locals.iter().copied().collect::<HashSet<_>>();
@@ -369,7 +365,7 @@ fn match_candidate(
     .filter_map(|block| function.blocks.get(block))
     .map(|block| block.statements.len())
     .sum::<usize>()
-        + row_lower.prefix.len();
+        + guards.iter().map(|guard| guard.prefix.len()).sum::<usize>();
     if copied_statements > MAX_FAST_STATEMENTS {
         return Err(Reject::Growth);
     }
@@ -396,7 +392,7 @@ fn match_candidate(
         kr_header: kr_loop.header,
         kc_preheader,
         kc_header: kc_loop.header,
-        coordinate_prefix: row_lower.prefix,
+        coordinate_prefix,
         mac,
         kc_latch,
         kr_latch,
@@ -447,46 +443,6 @@ fn has_versioned_slow_entry(
 fn match_condition_block(
     function: &MirFunction,
     block_id: BasicBlockId,
-    expected_op: MirBinaryOp,
-) -> Option<ConditionBlock> {
-    let block = function.blocks.get(block_id)?;
-    let Terminator::SwitchBool {
-        discr,
-        false_target,
-        true_target,
-    } = &block.terminator
-    else {
-        return None;
-    };
-    let condition = copied_local(discr)?;
-    let comparison = resolve_i32_comparison(block, discr, |_| true)?;
-    let Rvalue::Binary { op, lhs, rhs, .. } = comparison.rvalue else {
-        return None;
-    };
-    let expected_suffix = usize::from(condition != comparison.destination);
-    if *op != expected_op
-        || comparison.inverted
-        || comparison.has_inverting_wrapper
-        || block.statements.len() != comparison.statement_index + expected_suffix + 1
-    {
-        return None;
-    }
-    let mut defined_locals = vec![comparison.destination, condition];
-    defined_locals.dedup();
-    Some(ConditionBlock {
-        prefix: block.statements[..comparison.statement_index].to_vec(),
-        lhs: lhs.clone(),
-        rhs: rhs.clone(),
-        false_target: *false_target,
-        true_target: *true_target,
-        defined_locals,
-    })
-}
-
-fn match_hoisted_condition_block(
-    function: &MirFunction,
-    block_id: BasicBlockId,
-    expected_op: MirBinaryOp,
     defining_block: BasicBlockId,
 ) -> Option<ConditionBlock> {
     let block = function.blocks.get(block_id)?;
@@ -499,26 +455,54 @@ fn match_hoisted_condition_block(
         return None;
     };
     let condition = copied_local(discr)?;
+    let direct = resolve_i32_comparison(block, discr, |_| true).and_then(|comparison| {
+        let Rvalue::Binary { op, lhs, rhs, .. } = comparison.rvalue else {
+            return None;
+        };
+        let unresolved_wrapper = *op == MirBinaryOp::Ne
+            && (copied_local(lhs).is_some() && const_i32_operand(rhs) == Some(0)
+                || copied_local(rhs).is_some() && const_i32_operand(lhs) == Some(0));
+        let suffix = usize::from(condition != comparison.destination);
+        (!unresolved_wrapper
+            && !comparison.inverted
+            && !comparison.has_inverting_wrapper
+            && block.statements.len() == comparison.statement_index + suffix + 1)
+            .then(|| {
+                (
+                    *op,
+                    lhs.clone(),
+                    rhs.clone(),
+                    block.statements[..comparison.statement_index].to_vec(),
+                    vec![comparison.destination, condition],
+                )
+            })
+    });
     let defining_block = function.blocks.get(defining_block)?;
-    let direct = comparison_definition(defining_block, condition, expected_op);
-    let (lhs, rhs, prefix, defined_locals) = if let Some((lhs, rhs)) = direct {
-        (lhs, rhs, block.statements.clone(), vec![condition])
+    let (op, lhs, rhs, prefix, mut defined_locals) = if let Some(direct) = direct {
+        direct
+    } else if let Some((op, lhs, rhs)) = comparison_definition(defining_block, condition) {
+        (op, lhs, rhs, block.statements.clone(), vec![condition])
     } else {
         let wrapper = block.statements.last()?;
         let (wrapper_destination, comparison) = assigned_ne_zero(wrapper)?;
         if wrapper_destination != condition {
             return None;
         }
-        let (lhs, rhs) = comparison_definition(defining_block, comparison, expected_op)?;
+        let (op, lhs, rhs) = comparison_definition(defining_block, comparison)?;
         (
+            op,
             lhs,
             rhs,
             block.statements[..block.statements.len() - 1].to_vec(),
             vec![comparison, condition],
         )
     };
+    defined_locals.sort_by_key(|local| local.raw());
+    defined_locals.dedup();
     Some(ConditionBlock {
+        block: block_id,
         prefix,
+        op,
         lhs,
         rhs,
         false_target: *false_target,
@@ -530,14 +514,41 @@ fn match_hoisted_condition_block(
 fn comparison_definition(
     block: &BasicBlock,
     destination: LocalId,
-    expected_op: MirBinaryOp,
-) -> Option<(Operand, Operand)> {
-    let mut definitions = block.statements.iter().filter_map(|statement| {
-        let (current, lhs, rhs) = assigned_i32_binary(statement, expected_op)?;
-        (current == destination).then(|| (lhs.clone(), rhs.clone()))
-    });
-    let definition = definitions.next()?;
-    definitions.next().is_none().then_some(definition)
+) -> Option<(MirBinaryOp, Operand, Operand)> {
+    let comparison = resolve_i32_comparison(block, &copy_local(destination), |_| true)?;
+    if comparison.inverted || comparison.has_inverting_wrapper {
+        return None;
+    }
+    let Rvalue::Binary { op, lhs, rhs, .. } = comparison.rvalue else {
+        return None;
+    };
+    Some((*op, lhs.clone(), rhs.clone()))
+}
+
+fn classify_window_coordinates(guards: &[ConditionBlock], bound: &Operand) -> Option<[LocalId; 2]> {
+    let mut lower = Vec::new();
+    let mut upper = Vec::new();
+    for guard in guards {
+        let local = copied_local(&guard.lhs)?;
+        let coordinates = match guard.op {
+            MirBinaryOp::Ge if const_i32_operand(&guard.rhs) == Some(0) => &mut lower,
+            MirBinaryOp::Lt if &guard.rhs == bound => &mut upper,
+            _ => return None,
+        };
+        if coordinates.contains(&local) {
+            return None;
+        }
+        coordinates.push(local);
+    }
+    lower.sort_by_key(|local| local.raw());
+    upper.sort_by_key(|local| local.raw());
+    if lower != upper {
+        return None;
+    }
+    match lower.as_slice() {
+        [first, second] => Some([*first, *second]),
+        _ => None,
+    }
 }
 
 fn assigned_ne_zero(statement: &Statement) -> Option<(LocalId, LocalId)> {
