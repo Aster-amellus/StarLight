@@ -6,6 +6,7 @@ use crate::mir::{
 };
 
 use super::DominatorTree;
+use super::alias::{AliasFacts, StaticObjectFacts};
 use super::bounded_integer::{
     BoundedIntegerSystem, Feasibility as BoundedFeasibility, LinearConstraint,
 };
@@ -187,25 +188,15 @@ pub struct AffineMemoryAccess {
     element: ScalarType,
 }
 
-/// Algebraic roles of two accesses in a row/lane product.
-///
-/// This classifies offsets only. Object identity, aliasing, element type, and
-/// cross-iteration dependence remain obligations of the transform consuming
-/// the result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RowLaneAccessPattern {
-    common_is_lhs: bool,
-    lane_stride: i64,
-}
-
-impl RowLaneAccessPattern {
-    pub fn common_is_lhs(self) -> bool {
-        self.common_is_lhs
-    }
-
-    pub fn lane_stride(self) -> i64 {
-        self.lane_stride
-    }
+/// Operand roles proven by the affine row/lane equations.
+#[derive(Debug, Clone)]
+pub struct RowLaneOperands {
+    pub common: Operand,
+    pub lane: Operand,
+    pub common_access: AffineMemoryAccess,
+    pub lane_access: AffineMemoryAccess,
+    pub common_is_lhs: bool,
+    pub lane_stride: i64,
 }
 
 impl AffineMemoryAccess {
@@ -271,19 +262,65 @@ impl AffineMemoryAccess {
     }
 }
 
+/// Resolves operand roles; alias and schedule legality remain caller proofs.
+pub fn row_lane_operands(
+    output: &AffineMemoryAccess,
+    lhs: &Operand,
+    rhs: &Operand,
+    region_defs: &HashSet<LocalId>,
+    outer: LocalId,
+    inner: LocalId,
+) -> Option<RowLaneOperands> {
+    let lhs_access = AffineMemoryAccess::from_operand(lhs)?;
+    let rhs_access = AffineMemoryAccess::from_operand(rhs)?;
+    let (common_is_lhs, lane_stride) =
+        row_lane_access_pattern(output, &lhs_access, &rhs_access, region_defs, outer, inner)?;
+    let (common, lane, common_access, lane_access) = if common_is_lhs {
+        (lhs, rhs, lhs_access, rhs_access)
+    } else {
+        (rhs, lhs, rhs_access, lhs_access)
+    };
+    Some(RowLaneOperands {
+        common: common.clone(),
+        lane: lane.clone(),
+        common_access,
+        lane_access,
+        common_is_lhs,
+        lane_stride,
+    })
+}
+
+/// Returns the complete static object shape for an affine access.
+///
+/// Pointer-derived and unknown roots have no object identity and therefore
+/// reject rather than borrowing a shape from source spelling.
+pub fn static_object_dimensions<'a>(
+    function: &'a MirFunction,
+    alias: &AliasFacts,
+    objects: &'a StaticObjectFacts,
+    access: &AffineMemoryAccess,
+) -> Option<&'a [usize]> {
+    let base = match access.root() {
+        Place::Global(_) | Place::Local(_) => alias.place_base(access.root()),
+        Place::Deref(_) | Place::Index { .. } => return None,
+    };
+    let object = objects.object(function, base)?;
+    (object.element == access.element()).then_some(object.dims.as_slice())
+}
+
 /// Classifies `lhs` and `rhs` by the equalities `output = row + outer`,
 /// `common = row + inner`, and `lane = outer + stride * inner`.
 ///
 /// The row must be invariant in `region_defs`. This proves a syntactic affine
 /// relation only; it does not prove alias or cross-iteration independence.
-pub fn row_lane_access_pattern(
+fn row_lane_access_pattern(
     output: &AffineMemoryAccess,
     lhs: &AffineMemoryAccess,
     rhs: &AffineMemoryAccess,
     region_defs: &HashSet<LocalId>,
     outer: LocalId,
     inner: LocalId,
-) -> Option<RowLaneAccessPattern> {
+) -> Option<(bool, i64)> {
     if output.offset().coeff(outer) != 1 || output.offset().coeff(inner) != 0 {
         return None;
     }
@@ -298,10 +335,7 @@ pub fn row_lane_access_pattern(
             && lane.offset()
                 == &AffineExpr::term(inner, lane_stride).add(AffineExpr::term(outer, 1))
         {
-            return Some(RowLaneAccessPattern {
-                common_is_lhs,
-                lane_stride,
-            });
+            return Some((common_is_lhs, lane_stride));
         }
     }
     None

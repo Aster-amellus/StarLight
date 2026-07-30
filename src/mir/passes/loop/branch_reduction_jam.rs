@@ -3,7 +3,9 @@ use std::collections::HashSet;
 use crate::error::CompileError;
 use crate::hir::ScalarType;
 use crate::mir::analysis::NaturalLoop;
-use crate::mir::analysis::affine::{AffineMemoryAccess, row_lane_access_pattern};
+use crate::mir::analysis::affine::{
+    AffineMemoryAccess, row_lane_operands, static_object_dimensions,
+};
 use crate::mir::analysis::alias::{AliasFacts, StaticObjectFacts};
 use crate::mir::core::conditional_region::{ConditionalPredicate, ScalarConditionalRegion};
 use crate::mir::core::expr::{
@@ -493,20 +495,30 @@ fn match_crossed_matrix_accesses(
         return Err(Reject::LatchShape);
     };
     let output = AffineMemoryAccess::from_place(output).ok_or(Reject::LatchShape)?;
-    let predicate_lhs = AffineMemoryAccess::from_operand(pattern.predicate_operands.0)
-        .ok_or(Reject::PredicateShape)?;
-    let predicate_rhs = AffineMemoryAccess::from_operand(pattern.predicate_operands.1)
-        .ok_or(Reject::PredicateShape)?;
-    let reduction_lhs =
-        AffineMemoryAccess::from_operand(pattern.reduction_operands.0).ok_or(Reject::BodyShape)?;
-    let reduction_rhs =
-        AffineMemoryAccess::from_operand(pattern.reduction_operands.1).ok_or(Reject::BodyShape)?;
+    let predicate = row_lane_operands(
+        &output,
+        pattern.predicate_operands.0,
+        pattern.predicate_operands.1,
+        defined,
+        outer_induction,
+        inner_induction,
+    )
+    .ok_or(Reject::Dependence)?;
+    let reduction = row_lane_operands(
+        &output,
+        pattern.reduction_operands.0,
+        pattern.reduction_operands.1,
+        defined,
+        outer_induction,
+        inner_induction,
+    )
+    .ok_or(Reject::Dependence)?;
     if [
         &output,
-        &predicate_lhs,
-        &predicate_rhs,
-        &reduction_lhs,
-        &reduction_rhs,
+        &predicate.common_access,
+        &predicate.lane_access,
+        &reduction.common_access,
+        &reduction.lane_access,
     ]
     .into_iter()
     .any(|access| static_object_dimensions(function, alias, objects, access).is_none())
@@ -516,57 +528,23 @@ fn match_crossed_matrix_accesses(
 
     if [
         output.element(),
-        predicate_lhs.element(),
-        predicate_rhs.element(),
-        reduction_lhs.element(),
-        reduction_rhs.element(),
+        predicate.common_access.element(),
+        predicate.lane_access.element(),
+        reduction.common_access.element(),
+        reduction.lane_access.element(),
     ]
     .into_iter()
     .any(|element| element != ScalarType::I32)
     {
         return Err(Reject::Dependence);
     }
-    let predicate_roles = row_lane_access_pattern(
-        &output,
-        &predicate_lhs,
-        &predicate_rhs,
-        defined,
-        outer_induction,
-        inner_induction,
-    )
-    .ok_or(Reject::Dependence)?;
-    let reduction_roles = row_lane_access_pattern(
-        &output,
-        &reduction_lhs,
-        &reduction_rhs,
-        defined,
-        outer_induction,
-        inner_induction,
-    )
-    .ok_or(Reject::Dependence)?;
-    let (predicate_common, predicate_lane) = if predicate_roles.common_is_lhs() {
-        (&predicate_lhs, &predicate_rhs)
-    } else {
-        (&predicate_rhs, &predicate_lhs)
-    };
-    let predicate_operands = if predicate_roles.common_is_lhs() {
-        pattern.predicate_operands
-    } else {
-        (pattern.predicate_operands.1, pattern.predicate_operands.0)
-    };
-    let (reduction_common, reduction_lane) = if reduction_roles.common_is_lhs() {
-        (&reduction_lhs, &reduction_rhs)
-    } else {
-        (&reduction_rhs, &reduction_lhs)
-    };
-    let reduction_operands = if reduction_roles.common_is_lhs() {
-        pattern.reduction_operands
-    } else {
-        (pattern.reduction_operands.1, pattern.reduction_operands.0)
-    };
-    let lane_stride = predicate_roles.lane_stride();
+    let predicate_common = &predicate.common_access;
+    let predicate_lane = &predicate.lane_access;
+    let reduction_common = &reduction.common_access;
+    let reduction_lane = &reduction.lane_access;
+    let lane_stride = predicate.lane_stride;
     if lane_stride <= 1
-        || lane_stride != reduction_roles.lane_stride()
+        || lane_stride != reduction.lane_stride
         || predicate_common.root() != reduction_lane.root()
         || predicate_lane.root() != reduction_common.root()
         || output.root() == predicate_common.root()
@@ -591,27 +569,13 @@ fn match_crossed_matrix_accesses(
     }
     let lane_stride = usize::try_from(lane_stride).map_err(|_| Reject::Dependence)?;
     Ok(CrossedAccesses {
-        predicate_common: predicate_operands.0.clone(),
-        predicate_lane: predicate_operands.1.clone(),
-        reduction_common: reduction_operands.0.clone(),
-        reduction_lane: reduction_operands.1.clone(),
-        reduction_common_is_lhs: reduction_roles.common_is_lhs(),
+        predicate_common: predicate.common,
+        predicate_lane: predicate.lane,
+        reduction_common: reduction.common,
+        reduction_lane: reduction.lane,
+        reduction_common_is_lhs: reduction.common_is_lhs,
         lane_stride,
     })
-}
-
-fn static_object_dimensions<'a>(
-    function: &'a MirFunction,
-    alias: &AliasFacts,
-    objects: &'a StaticObjectFacts,
-    access: &AffineMemoryAccess,
-) -> Option<&'a [usize]> {
-    let base = match access.root() {
-        Place::Global(_) | Place::Local(_) => alias.place_base(access.root()),
-        Place::Deref(_) | Place::Index { .. } => return None,
-    };
-    let object = objects.object(function, base)?;
-    (object.element == access.element()).then_some(object.dims.as_slice())
 }
 
 fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(), CompileError> {

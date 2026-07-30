@@ -5,7 +5,7 @@ use crate::hir::ScalarType;
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::affine::{
     AffineExpr, AffineFeasibility, AffineMemoryAccess, AffineResolver, affine_equality_feasibility,
-    row_lane_access_pattern,
+    row_lane_operands,
 };
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::core::expr::{
@@ -894,30 +894,27 @@ fn match_matrix_pattern(
         return Err(Reject::LatchShape);
     };
     let output = AffineMemoryAccess::from_place(output).ok_or(Reject::LatchShape)?;
-    let lhs = AffineMemoryAccess::from_operand(product_lhs).ok_or(Reject::BodyShape)?;
-    let rhs = AffineMemoryAccess::from_operand(product_rhs).ok_or(Reject::BodyShape)?;
-
-    if [output.element(), lhs.element(), rhs.element()]
-        .into_iter()
-        .any(|element| element != ScalarType::I32)
-    {
-        return Err(Reject::Dependence);
-    }
-    let roles = row_lane_access_pattern(
+    let roles = row_lane_operands(
         &output,
-        &lhs,
-        &rhs,
+        product_lhs,
+        product_rhs,
         defined,
         outer_induction,
         inner_induction,
     )
     .ok_or(Reject::Dependence)?;
-    let (common, lane) = if roles.common_is_lhs() {
-        (&lhs, &rhs)
-    } else {
-        (&rhs, &lhs)
-    };
-    let common_is_lhs = roles.common_is_lhs();
+    if [
+        output.element(),
+        roles.common_access.element(),
+        roles.lane_access.element(),
+    ]
+    .into_iter()
+    .any(|element| element != ScalarType::I32)
+    {
+        return Err(Reject::Dependence);
+    }
+    let common = &roles.common_access;
+    let lane = &roles.lane_access;
 
     let output_base = alias.place_base(output.root());
     let lane_base = alias.place_base(lane.root());
@@ -952,17 +949,9 @@ fn match_matrix_pattern(
     }
 
     Ok(MatrixPattern {
-        common: if common_is_lhs {
-            product_lhs.clone()
-        } else {
-            product_rhs.clone()
-        },
-        lane: if common_is_lhs {
-            product_rhs.clone()
-        } else {
-            product_lhs.clone()
-        },
-        common_is_lhs,
+        common: roles.common,
+        lane: roles.lane,
+        common_is_lhs: roles.common_is_lhs,
     })
 }
 
