@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use crate::error::CompileError;
 use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
+use crate::mir::analysis::memory_effects::RegionMemoryEffects;
 use crate::mir::analysis::{DominatorTree, FunctionEffectAnalysis, NaturalLoop};
 use crate::mir::core::cfg::{EdgeSlot, replace_edge_slot};
 use crate::mir::core::loop_facts::{is_innermost_loop, loop_local_def_counts};
@@ -14,7 +15,7 @@ use crate::mir::passes::counters::{PassCounters, rejection_reasons};
 use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
-use crate::mir::passes::invariant_motion::{loop_written_memory, outside_local_uses};
+use crate::mir::passes::invariant_motion::outside_local_uses;
 use crate::mir::{
     BasicBlock, BasicBlockId, LocalId, LocalKind, MirFunction, MirProgram, MirType, Operand, Place,
     Rvalue, Statement, Terminator,
@@ -209,20 +210,19 @@ fn prove_rewrite(
         return Err(CallCseReject::BackedgeShape.into());
     }
 
-    let (written_memory, has_unknown_write) = loop_written_memory(
+    let memory_effects = RegionMemoryEffects::from_statements(
         function,
-        &loop_blocks,
         analyses.alias(),
-        "loop pure-call CSE",
-    )?;
+        loop_blocks.iter().copied(),
+    )
+    .ok_or_else(|| CompileError::new("internal error: invalid loop pure-call CSE block"))?;
     if !args.iter().all(|arg| {
         call_arg_is_loop_invariant(
             function,
             arg,
             &def_counts,
             analyses.alias(),
-            &written_memory,
-            has_unknown_write,
+            &memory_effects,
         )
     }) {
         return Err(CallCseReject::ModifiedArgument.into());
@@ -350,8 +350,7 @@ fn call_arg_is_loop_invariant(
     arg: &Operand,
     def_counts: &std::collections::HashMap<LocalId, usize>,
     alias: &AliasFacts,
-    written_memory: &HashSet<MemoryKey>,
-    has_unknown_write: bool,
+    memory_effects: &RegionMemoryEffects,
 ) -> bool {
     match arg {
         Operand::Const(_) => true,
@@ -366,12 +365,7 @@ fn call_arg_is_loop_invariant(
                         Some(MemoryKey::Local(raw)) if raw == local.raw()
                     )
             }
-            Place::Global(_) => {
-                !has_unknown_write
-                    && !written_memory
-                        .iter()
-                        .any(|key| alias.key_may_alias_place(key, place))
-            }
+            Place::Global(_) => !memory_effects.may_clobber_place(alias, place),
             Place::Deref(_) | Place::Index { .. } => false,
         },
         Operand::Move(_) => false,

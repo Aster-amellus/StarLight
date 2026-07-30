@@ -46,22 +46,28 @@ impl RegionMemoryEffects {
         let mut effects = Self::default();
         for block in blocks {
             let block = function.blocks.get(block)?;
-            for statement in &block.statements {
-                match statement {
-                    Statement::Assign { place, .. } | Statement::ZeroInit { place, .. } => {
-                        effects.record(alias.place_clobber(place));
-                    }
-                    Statement::Store { address, .. } => {
-                        effects.record(alias.address_clobber(address));
-                    }
-                }
-            }
+            effects.record_statements(alias, block);
             if let Terminator::Call { destination, .. } = &block.terminator {
                 effects.record(MemoryClobber::Unknown);
                 if let Some(destination) = destination {
                     effects.record(alias.place_clobber(destination));
                 }
             }
+        }
+        Some(effects)
+    }
+
+    /// Summarizes statement writes only. This boundary is for clients that
+    /// separately prove call effects, such as pure-call loop transforms.
+    pub(crate) fn from_statements(
+        function: &MirFunction,
+        alias: &AliasFacts,
+        blocks: impl IntoIterator<Item = BasicBlockId>,
+    ) -> Option<Self> {
+        let mut effects = Self::default();
+        for block in blocks {
+            let block = function.blocks.get(block)?;
+            effects.record_statements(alias, block);
         }
         Some(effects)
     }
@@ -89,6 +95,19 @@ impl RegionMemoryEffects {
     fn record(&mut self, clobber: MemoryClobber) {
         if !self.clobbers.contains(&clobber) {
             self.clobbers.push(clobber);
+        }
+    }
+
+    fn record_statements(&mut self, alias: &AliasFacts, block: &crate::mir::BasicBlock) {
+        for statement in &block.statements {
+            match statement {
+                Statement::Assign { place, .. } | Statement::ZeroInit { place, .. } => {
+                    self.record(alias.place_clobber(place));
+                }
+                Statement::Store { address, .. } => {
+                    self.record(alias.address_clobber(address));
+                }
+            }
         }
     }
 }
