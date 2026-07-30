@@ -15,6 +15,17 @@ pub enum MemoryKey {
     ExactPlace { base: MemoryBase, place: PlaceKey },
 }
 
+impl MemoryKey {
+    pub const fn base(&self) -> MemoryBase {
+        match self {
+            Self::Local(local) => MemoryBase::Local(*local),
+            Self::Global(symbol) => MemoryBase::Global(*symbol),
+            Self::DerefLocal(local) => MemoryBase::DerefLocal(*local),
+            Self::ConstIndex { base, .. } | Self::ExactPlace { base, .. } => *base,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PlaceKey {
     Local(u32),
@@ -91,9 +102,11 @@ impl StaticObjectFacts {
 ///
 /// `Exact` preserves both the independent MemorySSA key channel and the
 /// provenance base used by region alias queries. The `clobbers_unknown` bit
-/// records whether the same write must also advance the catch-all channel.
-/// `Base` is used when provenance is known but no stable exact address key
-/// exists; `Unknown` is a full memory barrier.
+/// records whether the write lacks a precise object and must therefore
+/// advance the alias-barrier channel. Every write separately advances the
+/// all-writes channel used by imprecise loads. `Base` is used when provenance
+/// is known but no stable exact address key exists; `Unknown` is a full memory
+/// barrier.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MemoryClobber {
     Exact {
@@ -118,7 +131,15 @@ impl MemoryClobber {
             Self::Exact {
                 clobbers_unknown, ..
             } => *clobbers_unknown,
-            Self::Base(_) | Self::Unknown => true,
+            Self::Base(base) => !base.is_precise(),
+            Self::Unknown => true,
+        }
+    }
+
+    pub const fn epoch_base(&self) -> Option<MemoryBase> {
+        match self {
+            Self::Exact { base, .. } | Self::Base(base) => Some(*base),
+            Self::Unknown => None,
         }
     }
 
@@ -290,7 +311,7 @@ impl AliasFacts {
     }
 
     /// Describes a direct MIR place write using the same exact-key and
-    /// catch-all-channel policy as MemorySSA.
+    /// alias-barrier policy as MemorySSA.
     pub fn place_clobber(&self, place: &Place) -> MemoryClobber {
         let key = self
             .precise_place_key(place)
@@ -306,7 +327,7 @@ impl AliasFacts {
     }
 
     /// Describes a raw-address store. Raw stores always advance MemorySSA's
-    /// catch-all channel even when a stable pointer-local key is available.
+    /// alias-barrier channel even when a stable pointer-local key is available.
     pub fn address_clobber(&self, address: &Operand) -> MemoryClobber {
         match self.precise_address_key(address) {
             Some(key) => MemoryClobber::Exact {
@@ -573,18 +594,14 @@ fn address_of_base_fact(place: &Place, facts: &[PointerBaseFact]) -> PointerBase
 }
 
 fn key_base(key: &MemoryKey) -> MemoryBase {
-    match key {
-        MemoryKey::Local(local) => MemoryBase::Local(*local),
-        MemoryKey::Global(symbol) => MemoryBase::Global(*symbol),
-        MemoryKey::DerefLocal(local) => MemoryBase::DerefLocal(*local),
-        MemoryKey::ConstIndex { base, .. } | MemoryKey::ExactPlace { base, .. } => *base,
-    }
+    key.base()
 }
 
 fn key_needs_unknown_clobber(key: &MemoryKey) -> bool {
     match key {
         MemoryKey::Local(_) | MemoryKey::Global(_) => false,
-        MemoryKey::DerefLocal(_) | MemoryKey::ExactPlace { .. } => true,
+        MemoryKey::DerefLocal(_) => true,
+        MemoryKey::ExactPlace { base, .. } => !base.is_precise(),
         MemoryKey::ConstIndex { base, .. } => {
             matches!(base, MemoryBase::DerefLocal(_) | MemoryBase::Unknown)
         }

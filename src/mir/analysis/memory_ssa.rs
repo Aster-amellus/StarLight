@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::mir::analysis::alias::{AliasFacts, MemoryClobber, MemoryKey};
+use crate::mir::analysis::alias::{AliasFacts, MemoryBase, MemoryClobber, MemoryKey};
 use crate::mir::core::cfg::unique_terminator_successors;
 use crate::mir::core::visit::{visit_statement_read_places, visit_terminator_read_places};
 use crate::mir::{BasicBlock, BasicBlockId, MirFunction, Place, Statement, Terminator};
@@ -38,7 +38,12 @@ pub enum ReachingMemoryDef {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MemoryStamp {
+    /// Reaching write whose target is not confined to one precise object.
     pub unknown: ReachingMemoryDef,
+    /// Reaching write to any object. Only imprecise-base uses need this
+    /// channel; precise uses are instead guarded by `unknown` plus `base`.
+    pub all: Option<ReachingMemoryDef>,
+    pub base: Option<ReachingMemoryDef>,
     pub key: Option<ReachingMemoryDef>,
 }
 
@@ -71,16 +76,24 @@ pub struct MemoryAccess {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryState {
+    all: ReachingMemoryDef,
     unknown: ReachingMemoryDef,
+    bases: BTreeMap<MemoryBase, ReachingMemoryDef>,
     keys: BTreeMap<MemoryKey, ReachingMemoryDef>,
 }
 
 impl MemoryState {
     pub fn entry() -> Self {
         Self {
+            all: ReachingMemoryDef::Entry,
             unknown: ReachingMemoryDef::Entry,
+            bases: BTreeMap::new(),
             keys: BTreeMap::new(),
         }
+    }
+
+    pub fn all(&self) -> ReachingMemoryDef {
+        self.all
     }
 
     pub fn unknown(&self) -> ReachingMemoryDef {
@@ -92,6 +105,21 @@ impl MemoryState {
             .get(key)
             .copied()
             .unwrap_or(ReachingMemoryDef::Entry)
+    }
+
+    pub fn base(&self, base: MemoryBase) -> ReachingMemoryDef {
+        self.bases
+            .get(&base)
+            .copied()
+            .unwrap_or(ReachingMemoryDef::Entry)
+    }
+
+    fn set_base(&mut self, base: MemoryBase, def: ReachingMemoryDef) {
+        if def == ReachingMemoryDef::Entry {
+            self.bases.remove(&base);
+        } else {
+            self.bases.insert(base, def);
+        }
     }
 
     fn set_key(&mut self, key: MemoryKey, def: ReachingMemoryDef) {
@@ -128,7 +156,9 @@ impl MemorySsaLite {
             .len()
             .checked_add(1)
             .and_then(|channels| function.blocks.len().checked_mul(channels))
-            .and_then(|cells| cells.checked_mul(2));
+            // One access can introduce both an exact-key and a base channel;
+            // retain input and output states for each CFG block.
+            .and_then(|cells| cells.checked_mul(4));
         if state_cells.is_none_or(|cells| cells > MAX_MEMORY_STATE_CELLS) {
             return Self::empty(function.blocks.len());
         }
@@ -209,11 +239,12 @@ impl MemorySsaLite {
             .and_then(Option::as_ref)
     }
 
-    /// Returns the exact-key and unknown-memory channels for a matching use.
+    /// Returns the exact-key, base, and alias-barrier channels for a use.
     ///
-    /// Both channels are required for scalar global/local motion. Indexed and
-    /// range-sensitive motion additionally needs an object/base epoch or an
-    /// independent overlap proof; this two-channel stamp alone is not enough.
+    /// A precise object's stamp contains its exact key, base epoch, and the
+    /// epoch of writes with unknown provenance. An imprecise object instead
+    /// contains the all-writes epoch, so a precise write can never disappear
+    /// from a potentially aliasing load's version.
     pub fn use_stamp_at(
         &self,
         location: MemoryLocation,
@@ -394,8 +425,16 @@ struct SolvedMemoryStates {
 
 #[derive(Default)]
 struct MemoryJoinTable {
-    ids: BTreeMap<(u32, Option<MemoryKey>), MemoryPhiId>,
+    ids: BTreeMap<(u32, MemoryChannel), MemoryPhiId>,
     merge_operand_visits: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum MemoryChannel {
+    All,
+    Unknown,
+    Base(MemoryBase),
+    Key(MemoryKey),
 }
 
 impl MemoryJoinTable {
@@ -413,7 +452,7 @@ impl MemoryJoinTable {
     fn merge_component(
         &mut self,
         block: BasicBlockId,
-        key: Option<MemoryKey>,
+        channel: MemoryChannel,
         incomings: &[ReachingMemoryDef],
     ) -> Result<ReachingMemoryDef, ()> {
         self.charge_merge_visits(incomings.len())?;
@@ -421,18 +460,18 @@ impl MemoryJoinTable {
             return Err(());
         };
         let all_common = incomings.iter().all(|def| *def == common);
-        if !stable_join_supported_channel(key.as_ref()) {
-            // PERF: The P14B consumer queries direct Global keys and proves
-            // scalar legality separately. Local and indexed keys can number
-            // in the hundreds in one loop-heavy MIR function; retaining their
-            // conservative Unknown join avoids Phi explosion until an
-            // object/base epoch can make indexed motion a legal consumer.
+        if !stable_join_supported_channel(&channel) {
+            // PERF: Local and indexed exact keys can number in the hundreds
+            // in one loop-heavy MIR function. Base epochs now retain the
+            // object-level legality proof, while conservative Unknown exact-
+            // key joins avoid a Phi explosion for consumers that still query
+            // exact definitions.
             if all_common {
                 return Ok(common);
             }
             return Ok(ReachingMemoryDef::Unknown);
         }
-        let component = (block.raw(), key.clone());
+        let component = (block.raw(), channel);
         let existing = self.ids.get(&component).copied();
         if existing.is_none() && all_common {
             return Ok(common);
@@ -593,11 +632,17 @@ fn merge_predecessor_states(
     // join. Loop-heavy MIR can carry hundreds of keys, but join identity needs
     // only the definitions for the channel currently being merged.
     let mut incomings = Vec::with_capacity(reachable.len());
-    incomings.extend(reachable.iter().map(|state| state.unknown()));
-    let unknown = joins.merge_component(block, None, &incomings)?;
+    incomings.extend(reachable.iter().map(|state| state.all()));
+    let all = joins.merge_component(block, MemoryChannel::All, &incomings)?;
 
+    incomings.clear();
+    incomings.extend(reachable.iter().map(|state| state.unknown()));
+    let unknown = joins.merge_component(block, MemoryChannel::Unknown, &incomings)?;
+
+    let mut bases = BTreeSet::new();
     let mut keys = BTreeSet::new();
     for state in &reachable {
+        bases.extend(state.bases.keys().copied());
         keys.extend(state.keys.keys().cloned());
     }
     // A previously-created Phi keeps its stable ID even if every current
@@ -606,20 +651,36 @@ fn merge_predecessor_states(
     // Count the full-table walk before performing it so oversized analyses
     // become explicitly incomplete rather than bypassing the merge-work cap.
     joins.charge_merge_visits(joins.ids.len())?;
-    keys.extend(joins.ids.iter().filter_map(|((join_block, key), _)| {
-        (*join_block == block.raw())
-            .then_some(key.as_ref())
-            .flatten()
-            .cloned()
-    }));
+    for ((join_block, channel), _) in &joins.ids {
+        if *join_block != block.raw() {
+            continue;
+        }
+        match channel {
+            MemoryChannel::Base(base) => {
+                bases.insert(*base);
+            }
+            MemoryChannel::Key(key) => {
+                keys.insert(key.clone());
+            }
+            MemoryChannel::All | MemoryChannel::Unknown => {}
+        }
+    }
     let mut merged = MemoryState {
+        all,
         unknown,
+        bases: BTreeMap::new(),
         keys: BTreeMap::new(),
     };
+    for base in bases {
+        incomings.clear();
+        incomings.extend(reachable.iter().map(|state| state.base(base)));
+        let def = joins.merge_component(block, MemoryChannel::Base(base), &incomings)?;
+        merged.set_base(base, def);
+    }
     for key in keys {
         incomings.clear();
         incomings.extend(reachable.iter().map(|state| state.key(&key)));
-        let def = joins.merge_component(block, Some(key.clone()), &incomings)?;
+        let def = joins.merge_component(block, MemoryChannel::Key(key.clone()), &incomings)?;
         merged.set_key(key, def);
     }
     Ok(Some(merged))
@@ -644,8 +705,12 @@ fn transfer_access(state: &mut MemoryState, id: MemoryAccessId, kind: &MemoryAcc
         return;
     };
     let def = ReachingMemoryDef::Access(id);
+    state.all = def;
     if clobber.clobbers_unknown() {
         state.unknown = def;
+    }
+    if let Some(base) = clobber.epoch_base().filter(|base| base.is_precise()) {
+        state.set_base(base, def);
     }
     if let Some(key) = clobber.exact_key() {
         state.set_key(key.clone(), def);
@@ -653,19 +718,31 @@ fn transfer_access(state: &mut MemoryState, id: MemoryAccessId, kind: &MemoryAcc
 }
 
 fn stamp_for_key(state: &MemoryState, key: Option<&MemoryKey>) -> MemoryStamp {
+    let precise_base = key.map(MemoryKey::base).filter(|base| base.is_precise());
     MemoryStamp {
         unknown: state.unknown(),
+        all: precise_base.is_none().then(|| state.all()),
+        base: precise_base.map(|base| state.base(base)),
         key: key.map(|key| state.key(key)),
     }
 }
 
 fn entry_stamp(key: Option<&MemoryKey>) -> MemoryStamp {
+    let precise_base = key.map(MemoryKey::base).filter(|base| base.is_precise());
     MemoryStamp {
         unknown: ReachingMemoryDef::Entry,
+        all: precise_base.is_none().then_some(ReachingMemoryDef::Entry),
+        base: precise_base.map(|_| ReachingMemoryDef::Entry),
         key: key.map(|_| ReachingMemoryDef::Entry),
     }
 }
 
-fn stable_join_supported_channel(key: Option<&MemoryKey>) -> bool {
-    key.is_none_or(|key| matches!(key, MemoryKey::Global(_)))
+fn stable_join_supported_channel(channel: &MemoryChannel) -> bool {
+    matches!(
+        channel,
+        MemoryChannel::All
+            | MemoryChannel::Unknown
+            | MemoryChannel::Base(MemoryBase::Local(_) | MemoryBase::Global(_))
+            | MemoryChannel::Key(MemoryKey::Global(_))
+    )
 }

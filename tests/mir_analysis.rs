@@ -2774,6 +2774,184 @@ fn memory_ssa_tracks_precise_global_store_versions() {
 }
 
 #[test]
+fn memory_ssa_separates_precise_base_epochs_for_dynamic_indices() {
+    let written = SymbolId::from_raw(7);
+    let untouched = SymbolId::from_raw(8);
+    let mut locals = Arena::new();
+    let first_index = push_local(&mut locals, "first_index", MirType::I32, None);
+    let second_index = push_local(&mut locals, "second_index", MirType::I32, None);
+    let untouched_value = push_local(&mut locals, "untouched_value", MirType::I32, None);
+    let written_value = push_local(&mut locals, "written_value", MirType::I32, None);
+    let indexed = |global, index| Place::Index {
+        base: Box::new(Place::Global(global)),
+        index: Operand::Copy(Box::new(Place::Local(index))),
+        stride: 1,
+        element: ScalarType::I32,
+    };
+    let untouched_at_first = indexed(untouched, first_index);
+    let written_at_first = indexed(written, first_index);
+    let written_at_second = indexed(written, second_index);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(first_index),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(0))),
+            },
+            Statement::Assign {
+                place: Place::Local(second_index),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(1))),
+            },
+            Statement::Assign {
+                place: written_at_second.clone(),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(5))),
+            },
+            Statement::Assign {
+                place: Place::Local(untouched_value),
+                rvalue: Rvalue::Load(untouched_at_first.clone()),
+            },
+            Statement::Assign {
+                place: Place::Local(written_value),
+                rvalue: Rvalue::Load(written_at_first.clone()),
+            },
+        ],
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(written_value))))),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::I32,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+    let aliases = AliasFacts::new(&function);
+    let write_key = aliases
+        .exact_place_key(&written_at_second)
+        .unwrap_or_else(|| panic!("expected exact dynamic write key"));
+    let untouched_key = aliases
+        .exact_place_key(&untouched_at_first)
+        .unwrap_or_else(|| panic!("expected exact untouched key"));
+    let written_key = aliases
+        .exact_place_key(&written_at_first)
+        .unwrap_or_else(|| panic!("expected exact written-base key"));
+    let memory = MemorySsaLite::new(&function, &aliases);
+    let write = find_memory_def(
+        &memory,
+        MemoryLocation::Statement { block: 0, index: 2 },
+        Some(&write_key),
+        false,
+    );
+
+    let untouched_load = find_memory_use(
+        &memory,
+        MemoryLocation::Statement { block: 0, index: 3 },
+        &untouched_key,
+    );
+    let MemoryAccessKind::Use {
+        stamp: untouched_stamp,
+        ..
+    } = &untouched_load.kind
+    else {
+        panic!("expected untouched dynamic load");
+    };
+    assert_eq!(untouched_stamp.unknown, ReachingMemoryDef::Entry);
+    assert_eq!(untouched_stamp.all, None);
+    assert_eq!(untouched_stamp.base, Some(ReachingMemoryDef::Entry));
+    assert_eq!(untouched_stamp.key, Some(ReachingMemoryDef::Entry));
+
+    let written_load = find_memory_use(
+        &memory,
+        MemoryLocation::Statement { block: 0, index: 4 },
+        &written_key,
+    );
+    let MemoryAccessKind::Use {
+        stamp: written_stamp,
+        ..
+    } = &written_load.kind
+    else {
+        panic!("expected same-base dynamic load");
+    };
+    assert_eq!(written_stamp.unknown, ReachingMemoryDef::Entry);
+    assert_eq!(written_stamp.all, None);
+    assert_eq!(
+        written_stamp.base,
+        Some(ReachingMemoryDef::Access(write.id))
+    );
+    assert_eq!(written_stamp.key, Some(ReachingMemoryDef::Entry));
+}
+
+#[test]
+fn memory_ssa_imprecise_load_observes_every_precise_write() {
+    let written = SymbolId::from_raw(7);
+    let mut locals = Arena::new();
+    let pointer = locals.push(LocalDecl {
+        name: Some("pointer".to_string()),
+        ty: MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+        object: None,
+        kind: LocalKind::Param,
+    });
+    let value = push_local(&mut locals, "value", MirType::I32, None);
+    let dereference = Place::Deref(pointer);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Global(written),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(5))),
+            },
+            Statement::Assign {
+                place: Place::Local(value),
+                rvalue: Rvalue::Load(dereference.clone()),
+            },
+        ],
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(value))))),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: vec![ParamSig::array(ScalarType::I32, Vec::new())],
+            ret: HirType::I32,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+    let aliases = AliasFacts::new(&function);
+    let global_key = MemoryKey::Global(written.raw());
+    let dereference_key = aliases
+        .exact_place_key(&dereference)
+        .unwrap_or_else(|| panic!("expected imprecise dereference key"));
+    let memory = MemorySsaLite::new(&function, &aliases);
+    let write = find_memory_def(
+        &memory,
+        MemoryLocation::Statement { block: 0, index: 0 },
+        Some(&global_key),
+        false,
+    );
+    let load = find_memory_use(
+        &memory,
+        MemoryLocation::Statement { block: 0, index: 1 },
+        &dereference_key,
+    );
+    let MemoryAccessKind::Use { stamp, .. } = &load.kind else {
+        panic!("expected dereference load");
+    };
+    assert_eq!(stamp.unknown, ReachingMemoryDef::Entry);
+    assert_eq!(stamp.all, Some(ReachingMemoryDef::Access(write.id)));
+    assert_eq!(stamp.base, None);
+    assert_eq!(stamp.key, Some(ReachingMemoryDef::Entry));
+}
+
+#[test]
 fn memory_ssa_block_accesses_reject_incomplete_analysis() {
     let mut locals = Arena::new();
     let value = push_local(&mut locals, "value", MirType::I32, None);
@@ -2942,6 +3120,11 @@ fn memory_ssa_builds_exact_key_phi_for_diamond() {
         panic!("expected joined global access to be a use");
     };
     assert_eq!(stamp.unknown, ReachingMemoryDef::Entry);
+    assert_eq!(stamp.all, None);
+    let Some(base_def) = stamp.base else {
+        panic!("expected a precise-base reaching definition");
+    };
+    expect_memory_phi(base_def);
     let Some(key_def) = stamp.key else {
         panic!("expected an exact-key reaching definition");
     };
