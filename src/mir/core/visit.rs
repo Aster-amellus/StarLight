@@ -628,6 +628,17 @@ pub fn visit_operand_locals(operand: &Operand, f: &mut impl FnMut(LocalId)) {
     }
 }
 
+/// Returns whether evaluating an operand obtains a value from non-local
+/// storage. Address inputs are deliberately not classified separately: a
+/// copied or moved non-local place is itself the memory-valued operation.
+pub fn operand_reads_memory(operand: &Operand) -> bool {
+    matches!(
+        operand,
+        Operand::Copy(place) | Operand::Move(place)
+            if !matches!(place.as_ref(), Place::Local(_))
+    )
+}
+
 pub fn visit_rvalue_locals(rvalue: &Rvalue, f: &mut impl FnMut(LocalId)) {
     match rvalue {
         Rvalue::Use(operand) => visit_operand_locals(operand, f),
@@ -637,6 +648,33 @@ pub fn visit_rvalue_locals(rvalue: &Rvalue, f: &mut impl FnMut(LocalId)) {
             visit_operand_locals(rhs, f);
         }
         Rvalue::AddressOf(place) | Rvalue::Load(place) => visit_place_read_locals(place, f),
+    }
+}
+
+/// Returns whether evaluating an rvalue obtains a value from memory.
+///
+/// `AddressOf` only forms an address, while an explicit `Load` always reads
+/// memory. This value/address distinction is shared by profitability and
+/// invalidation clients.
+pub fn rvalue_reads_memory(rvalue: &Rvalue) -> bool {
+    match rvalue {
+        Rvalue::Use(operand) => operand_reads_memory(operand),
+        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => operand_reads_memory(arg),
+        Rvalue::Binary { lhs, rhs, .. } => operand_reads_memory(lhs) || operand_reads_memory(rhs),
+        Rvalue::Load(_) => true,
+        Rvalue::AddressOf(_) => false,
+    }
+}
+
+/// Returns whether a statement obtains an input value from memory.
+///
+/// Destination and store-address formation are excluded; callers that reason
+/// about complete memory effects must use the read-place traversal instead.
+pub fn statement_reads_memory(statement: &Statement) -> bool {
+    match statement {
+        Statement::Assign { rvalue, .. } => rvalue_reads_memory(rvalue),
+        Statement::Store { value, .. } => operand_reads_memory(value),
+        Statement::ZeroInit { .. } => false,
     }
 }
 

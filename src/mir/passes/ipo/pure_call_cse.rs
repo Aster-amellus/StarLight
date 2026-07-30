@@ -5,7 +5,7 @@ use crate::hir::symbol::SymbolId;
 use crate::mir::analysis::FunctionEffectAnalysis;
 use crate::mir::core::cfg::{block_index, block_successors, predecessor_counts};
 use crate::mir::core::expr::copy_local;
-use crate::mir::core::visit::visit_operand_locals;
+use crate::mir::core::visit::{operand_reads_memory, visit_operand_locals};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::framework::PassInfo;
@@ -349,13 +349,6 @@ fn copied_scalar_value(
         return Ok(None);
     };
     scalar_values.value_for(*source).map(Some)
-}
-
-fn operand_reads_memory(operand: &Operand) -> bool {
-    match operand {
-        Operand::Const(_) => false,
-        Operand::Copy(place) | Operand::Move(place) => !matches!(place.as_ref(), Place::Local(_)),
-    }
 }
 
 fn kill_written_place(place: &Place, calls: &mut BTreeMap<CallKey, CachedCall>) {

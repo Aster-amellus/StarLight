@@ -6,7 +6,9 @@ use crate::mir::analysis::NaturalLoop;
 use crate::mir::core::expr::{const_i32, copy_local, operand_local};
 use crate::mir::core::loop_facts::LoopExitFacts;
 use crate::mir::core::loop_shape::{LoopConditionForm, LoopSimplifyForm};
-use crate::mir::core::visit::{statement_defines_local, visit_statement_use_locals};
+use crate::mir::core::visit::{
+    statement_defines_local, statement_reads_memory, visit_statement_use_locals,
+};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
@@ -281,32 +283,6 @@ fn body_has_memory_fed_scalar_recurrence(
         }
     }
     false
-}
-
-fn statement_reads_memory(statement: &Statement) -> bool {
-    match statement {
-        Statement::Assign { rvalue, .. } => rvalue_reads_memory(rvalue),
-        Statement::Store { value, .. } => operand_reads_memory(value),
-        Statement::ZeroInit { .. } => false,
-    }
-}
-
-fn rvalue_reads_memory(rvalue: &Rvalue) -> bool {
-    match rvalue {
-        Rvalue::Use(operand) => operand_reads_memory(operand),
-        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => operand_reads_memory(arg),
-        Rvalue::Binary { lhs, rhs, .. } => operand_reads_memory(lhs) || operand_reads_memory(rhs),
-        Rvalue::Load(_) => true,
-        Rvalue::AddressOf(_) => false,
-    }
-}
-
-fn operand_reads_memory(operand: &Operand) -> bool {
-    matches!(
-        operand,
-        Operand::Copy(place) | Operand::Move(place)
-            if !matches!(place.as_ref(), Place::Local(_))
-    )
 }
 
 fn apply_full_unroll_candidate(

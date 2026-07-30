@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use crate::error::CompileError;
+use crate::mir::core::visit::{visit_operand_locals, visit_rvalue_locals};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::framework::{ChangeSet, PassInfo};
@@ -158,29 +159,13 @@ fn is_empty_return_block(function: &MirFunction, block_id: BasicBlockId) -> bool
 }
 
 fn rvalue_uses_any(rvalue: &Rvalue, locals: &HashSet<LocalId>) -> bool {
-    match rvalue {
-        Rvalue::Use(operand) => operand_uses_any(operand, locals),
-        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => operand_uses_any(arg, locals),
-        Rvalue::Binary { lhs, rhs, .. } => {
-            operand_uses_any(lhs, locals) || operand_uses_any(rhs, locals)
-        }
-        Rvalue::AddressOf(place) | Rvalue::Load(place) => place_uses_any(place, locals),
-    }
+    let mut found = false;
+    visit_rvalue_locals(rvalue, &mut |local| found |= locals.contains(&local));
+    found
 }
 
 fn operand_uses_any(operand: &Operand, locals: &HashSet<LocalId>) -> bool {
-    match operand {
-        Operand::Const(_) => false,
-        Operand::Copy(place) | Operand::Move(place) => place_uses_any(place, locals),
-    }
-}
-
-fn place_uses_any(place: &Place, locals: &HashSet<LocalId>) -> bool {
-    match place {
-        Place::Local(local) | Place::Deref(local) => locals.contains(local),
-        Place::Global(_) => false,
-        Place::Index { base, index, .. } => {
-            place_uses_any(base, locals) || operand_uses_any(index, locals)
-        }
-    }
+    let mut found = false;
+    visit_operand_locals(operand, &mut |local| found |= locals.contains(&local));
+    found
 }
