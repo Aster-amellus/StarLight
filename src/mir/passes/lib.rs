@@ -40,8 +40,6 @@ pub mod loop_branchless_reduction;
 pub mod loop_carried_store_forwarding;
 pub mod loop_global;
 pub mod loop_group;
-#[path = "loop/modular_recurrence_collapse.rs"]
-pub mod loop_modular_recurrence;
 pub mod loop_overwrite;
 #[path = "loop/pure_call_cse.rs"]
 pub mod loop_pure_call_cse;

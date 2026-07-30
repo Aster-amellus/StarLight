@@ -44,6 +44,7 @@ cost-model evidence; they do not affect control flow.
 | Late boolean CFG/branch canonicalization, dense-if conversion, constant-return call rewrite | None of the four passes changed any function in the 60-case production pipeline after the earlier scalar, ladder, and inlining phases | 60/60 final assemblies unchanged after removing all four passes and the now-empty intervening CFG cleanup |
 | Scalar induction-multiply recurrence subpass | The `loop-reduce` child produced no candidate in the 60-case pipeline and duplicated address-strength recurrence rewriting with a separate use-replacement engine | Disabling `STARLIGHT_DISABLE_INDVARS` changed 0/60 final assemblies |
 | Late Machine compare/branch fusion | Machine lowering already emits fused integer branches; the post-RA matcher duplicated that lowering rule and never fired | Zero matches across 60 performance and 140 functional/h_functional cases; 60/60 final performance assemblies unchanged after removal |
+| Bounded modular-recurrence collapse | The exact `x = (x + C) % D` idiom became inactive after scalar-global promotion was removed, while retaining a private SCEV recognizer and CFG rewrite | Explicit disable changed 0/60 final assemblies and the pass reported zero collapses across all 60 cases |
 
 Polyhedral work is preserved at branch `experiment/polyhedral-8aa3a3e`. The
 production backend still retains local compiler-owned global address aliases,
@@ -60,7 +61,6 @@ from semantic IR shapes rather than benchmark identity:
 | Tail-exit rewrite | `transpose` | up to +109.9% | Keep; migrate legality to shared loop/SCEV facts |
 | Loop overwrite | `crc` | about +123% to +125% | Keep; share region-overwrite analysis with DSE |
 | Branchless and bitwise reductions | `huffman` | about +220% to +282% | Keep; express idioms through known-bits/range facts |
-| Modular recurrence collapse | `conv2d` | about +192% to +1296% | Keep; move recurrence recognition into SCEV |
 | Branch-reduction jam | `matmul` | +5.24% to +9.31% | Keep; converge on a general loop-distribution/jam cost model |
 | Carried-store forwarding | `sl` | +3.20% to +14.55% | Keep; consume common MemorySSA clobber queries |
 | Loop pure-call CSE | `fft` | +15.7% to +60.5% | Keep; unify with interprocedural purity/value numbering |
@@ -130,8 +130,9 @@ as the authoritative comparison point. At admission:
 
 The tranche gate is: all 60 cases remain correct, stable per-case QEMU
 regressions stay within 5%, score geomean within 2%, and MIR leaf time and
-analysis builds within 5%. `loop-modular-recurrence-collapse` must retain three
-collapses and the bitwise reduction path must retain 21 collapses. Any
+analysis builds within 5%. At that historical tranche,
+`loop-modular-recurrence-collapse` had to retain three collapses and the bitwise
+reduction path had to retain 21 collapses. Any
 behavioral phase that crosses a gate is reverted independently; analysis types
 and precise invalidation may remain when they are behavior-preserving.
 
@@ -583,3 +584,17 @@ unroll-and-jam retain their specific-counter-only diagnostics. Against direct
 baseline `730c6ae`, the full Rust suite passes and all 60 verifier-enabled
 performance assemblies and complete pass-stat outputs are byte-identical.
 Production Rust falls from 51,157 to 50,981 `cloc` code lines.
+
+The modular-recurrence retirement tranche supersedes the historical retained
+classification above. Its old `conv2d` effect depended on scalar-global
+promotion first creating a local recurrence. After that producer was retired,
+an isolated disable changed 0/60 performance assemblies and the pass reported
+zero collapses. The exact-idiom pass, its private `ScevModRec` recognizer, and
+their dedicated fixtures therefore no longer met the optimization admission
+gate. General add recurrences, range facts, `LoopSimplifyForm`, and
+`LoopValueContract` remain available to shape-independent loop transforms.
+All Rust tests pass, Docker functional and h_functional pass `100/100` and
+`40/40`, and all 60 verifier-enabled performance compilations reproduce the
+`a80f447` assembly. After removing only the retired pass section, all other
+pass counters match; aggregate analysis builds fall from 3,492 to 3,411 and
+cache-hit queries from 15,693 to 14,724.

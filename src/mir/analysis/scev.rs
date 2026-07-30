@@ -2,10 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, NaturalLoop};
-use crate::mir::core::expr::{
-    assigned_copy, assigned_i32_add_const, assigned_i32_binary_rhs_const, copied_local,
-    local_address_is_taken,
-};
+use crate::mir::core::expr::local_address_is_taken;
 use crate::mir::core::loop_facts::loop_local_def_counts;
 use crate::mir::core::loop_shape::unique_external_predecessor;
 use crate::mir::{
@@ -26,19 +23,6 @@ pub struct ScevAddRec {
     pub start_definition: Option<BasicBlockId>,
     pub step: i32,
     pub update_statements: Vec<usize>,
-}
-
-/// A loop-carried `state = (state + increment) % modulus` recurrence.
-///
-/// The update may be interleaved with independent loop-control statements,
-/// but its three defining statements must form an ordered local def-use chain.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScevModRec {
-    pub local: LocalId,
-    pub pre_remainder: LocalId,
-    pub remainder: LocalId,
-    pub increment: i32,
-    pub modulus: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,61 +94,6 @@ impl ScevAnalysis {
 
     pub fn add_recs(&self) -> impl Iterator<Item = &ScevAddRec> {
         self.add_recs.values()
-    }
-
-    pub fn loop_modular_recs(
-        &self,
-        function: &MirFunction,
-        latch: BasicBlockId,
-    ) -> Vec<ScevModRec> {
-        let Some(block) = function.blocks.get(latch) else {
-            return Vec::new();
-        };
-        let mut definitions = HashMap::new();
-        for (index, statement) in block.statements.iter().enumerate() {
-            let Statement::Assign {
-                place: Place::Local(local),
-                ..
-            } = statement
-            else {
-                continue;
-            };
-            definitions
-                .entry(*local)
-                .and_modify(|definition: &mut (usize, &Statement, bool)| definition.2 = false)
-                .or_insert((index, statement, true));
-        }
-        block
-            .statements
-            .iter()
-            .enumerate()
-            .filter_map(|(state_index, statement)| {
-                let (local, remainder) = assigned_copy(statement)?;
-                let &(remainder_index, remainder_statement, remainder_unique) =
-                    definitions.get(&remainder)?;
-                let (_, dividend, modulus) =
-                    assigned_i32_binary_rhs_const(remainder_statement, MirBinaryOp::Rem)?;
-                let pre_remainder = copied_local(dividend)?;
-                let &(add_index, add_statement, add_unique) = definitions.get(&pre_remainder)?;
-                let (_, recurrence, increment) = assigned_i32_add_const(add_statement)?;
-                (add_index < remainder_index
-                    && remainder_index < state_index
-                    && recurrence == local
-                    && definitions.get(&local)?.2
-                    && remainder_unique
-                    && add_unique
-                    && local != remainder
-                    && local != pre_remainder
-                    && remainder != pre_remainder)
-                    .then_some(ScevModRec {
-                        local,
-                        pre_remainder,
-                        remainder,
-                        increment,
-                        modulus,
-                    })
-            })
-            .collect()
     }
 }
 

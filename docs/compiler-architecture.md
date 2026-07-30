@@ -1080,22 +1080,11 @@ RISC-V backend: target-specific peephole and ABI lowering
   约束。base 边直接接原 continuation，non-base 边保留 residual call，因此不会
   复制大数组 body 或栈帧；`STARLIGHT_DISABLE_RECURSIVE_GUARD_INLINE` 可用于 on/off
   汇编和 QEMU 二分；
-- `LoopModularRecurrenceCollapse`：在 late cleanup 的第二次 `SimplifyCfg` 后消费
-  共享 `CountedLoop` 与 SCEV 的 def-use 递推式，识别单块纯递推
-  `x = (x + C) % D` 与非负常量起点的 unit induction；互不依赖的 recurrence/control
-  update 可以重排，不再要求六条语句处于唯一固定次序。SCEV 沿唯一前驱链记录
-  induction 起点及其定义块，`RangeFacts` 提供正除数 signed remainder 的上下界，
-  pass 本身只保留重入、溢出、成本和 live-out 合法性。它原样保留第一次
-  wrapping add/remainder，再把有界的剩余迭代汇总为 `remaining*C`、一次 add 和
-  一次 remainder，从 CFG 中删除热 backedge。合法性要求正数 `0 < C < D`、支配
-  且重入必经的 induction 初始化、`RangeFacts` 可证明的 trip 上界、所有汇总
-  中间值均可表示为 i32，且共享 `ScalarBlockTransfer` 能把整个 block 证明为无
-  内存/call/trap 的 total scalar transfer；因此无关的死标量计算不再破坏识别。
-  `LoopValueContract` 对全部 loop-defined local 拒绝 address exposure 和未建模
-  live-out，并对已建模的 exit live-out 做精确修复；最后一次 pre-remainder add
-  若 live-out 则拒绝。
-  pass 不新增 local，每函数改写一次后停止使用旧 CFG/LoopInfo，且可用
-  `STARLIGHT_DISABLE_LOOP_MODULAR_RECURRENCE_COLLAPSE` 做 on/off 二分；
+- 原 `LoopModularRecurrenceCollapse` 已从 stable pipeline 退役。它只识别
+  `x = (x + C) % D` 的窄递推形状；在 scalar-global promotion 退役后，对全部
+  60 个 performance 样例禁用该 pass 不再改变任何汇编，pass 统计也没有一次
+  collapse。随 pass 一并删除了只服务于它的 `ScevModRec` 识别器；通用
+  `{start,+,step}` SCEV、范围事实和 loop value contract 保留；
 - `LoopSimplify`：消费 `LoopInfo` 已按 header 合并的完整循环区域，并形成唯一 goto
   preheader、唯一结构 latch 和 dedicated exits。只有存在多个不同 latch block
   时才合并 backedge；唯一 conditional/call latch 不再套一层空 goto block。
@@ -1122,7 +1111,7 @@ RISC-V backend: target-specific peephole and ABI lowering
 - `LoopExitFacts`：在某个 candidate 首次到达 exit-observability proof 时按函数
   惰性构建一次 local liveness 和 address-exposure 集合，统一回答 use-point
   live、region live-out、address-taken 与“全部不可观察”。tail-exit、
-  repeat-overwrite、bitwise reduction 和 modular recurrence 共用这个合同；
+  repeat-overwrite 和 bitwise reduction 共用这个合同；
   jam/unroll 的 loop re-entry 语义仍由各自的 region proof 处理，不混入普通
   live-out；
 - `LoopValueContract` / `PerfectCountedLoopNest`：前者只扫描一次

@@ -1,9 +1,8 @@
 use crate::mir::passes::{
     MirPass, bounded_power_ladder, call_cse, cfg, const_fold, dead_store, defer_zero_init,
     dominated_load_cse, function_dce, global_initializer_store_elim, inline_small,
-    load_materialize, load_store, loop_bitwise_digit_reduction, loop_group,
-    loop_modular_recurrence, loop_overwrite, loop_repeat_overwrite, loop_simplify, tail_recursion,
-    update_store, zero_init_loop,
+    load_materialize, load_store, loop_bitwise_digit_reduction, loop_group, loop_overwrite,
+    loop_repeat_overwrite, loop_simplify, tail_recursion, update_store, zero_init_loop,
 };
 
 pub fn o1_pipeline() -> Vec<Box<dyn MirPass>> {
@@ -102,9 +101,6 @@ fn late_cleanup() -> Vec<Box<dyn MirPass>> {
         Box::new(inline_small::InlineSmall),
         Box::new(function_dce::FunctionDce),
         Box::new(cfg::SimplifyCfg),
-        // Late inlining can leave the old header bypassed. This CFG fold
-        // exposes the stable one-block recurrence consumed here.
-        Box::new(loop_modular_recurrence::LoopModularRecurrenceCollapse),
         Box::new(loop_group::ScalarCleanupPipeline),
         // PERF: Loop lowering and scalar cleanup make equivalent dynamic
         // addresses syntactically identical. Revisit load/store forwarding

@@ -461,6 +461,7 @@ fn stable_pipeline_has_no_removed_research_passes() {
     assert!(!stable.contains(&"kernel-eqsat"));
     assert!(!stable.contains(&"schedule-search"));
     assert!(!stable.contains(&"loop-global-promotion"));
+    assert!(!stable.contains(&"loop-modular-recurrence-collapse"));
 }
 
 #[test]

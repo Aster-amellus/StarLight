@@ -1001,6 +1001,48 @@ verification, and both their generated assemblies and complete pass-stat
 outputs are byte-identical to `730c6ae`. Production Rust falls from `51,157`
 to `50,981` `cloc` code lines.
 
+## Modular Recurrence Retirement Admission
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct attribution
+baseline is `a80f447 refactor(mir): declare rejection schemas once`.
+
+1. **Target metric.** Remove an inactive exact-idiom loop transform and its
+   private analysis/test surface without changing current performance output.
+2. **Baseline command and result.** The release compiler compiled all 60
+   performance inputs with and without
+   `STARLIGHT_DISABLE_LOOP_MODULAR_RECURRENCE_COLLAPSE=1`. The two groups
+   produced identical final assembly for every input.
+3. **Hot-path evidence.** Exact pass-section statistics reported zero
+   `collapsed_loops` for this pass across all 60 inputs. Other similarly named
+   collapse counters belong to independent bitwise transforms.
+4. **Cost model.** The transform replaces repeated signed remainder operations
+   with one bounded summary, but only after matching the exact
+   `x = (x + C) % D` statement chain. Once scalar-global promotion stopped
+   manufacturing that local shape, the stable pipeline had no candidate.
+5. **Expected upper bound.** Explicit disable changes 0/60 assemblies, so the
+   current-suite runtime upper bound is exactly the existing generated code;
+   QEMU timing cannot distinguish identical binaries.
+6. **Correctness risks.** Removing a named pass changes pass diagnostics and
+   could expose tests or pipeline-order assumptions. General SCEV add
+   recurrences, range analysis, loop form, and loop value contracts remain
+   unchanged.
+7. **Benchmark protocol.** Run the full Rust suite and both Docker functional
+   suites. Recompile all 60 performance inputs with MIR/SSA/LIR verifiers,
+   compare assembly to `a80f447`, and compare pass statistics after deleting
+   only the retired empty pass section from the baseline output.
+8. **Abort condition.** Restore the pass if any final assembly differs, any
+   non-retired pass statistic changes, or a verifier or functional oracle
+   fails.
+
+The source deletion removes the pass, its private `ScevModRec` recognizer,
+dedicated fixtures, and one now-unreferenced global-read visitor. Production
+Rust falls from `50,981` to `50,430` `cloc` code lines.
+The full Rust suite passes, Docker functional and h_functional pass `100/100`
+and `40/40`, and all 60 verifier-enabled performance compilations reproduce
+the `a80f447` assembly. All non-analysis pass statistics match after removing
+the retired pass section. Aggregate analysis builds fall from 3,492 to 3,411,
+and analysis cache-hit queries fall from 15,693 to 14,724.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:
