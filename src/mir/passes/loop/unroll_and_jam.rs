@@ -5,7 +5,7 @@ use crate::hir::ScalarType;
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::affine::{
     AffineExpr, AffineFeasibility, AffineMemoryAccess, AffineResolver, affine_equality_feasibility,
-    row_lane_operands,
+    order_common_lane, row_lane_operands,
 };
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::core::expr::{
@@ -981,20 +981,17 @@ fn build_pointwise_jammed_inner_body<const LANES: usize>(
             (candidate.address, *lane_address),
         ];
         let lane_operand = copy_local(*lane_factor);
+        let (lhs, rhs) = order_common_lane(
+            candidate.common_is_lhs,
+            shared_operand.clone(),
+            lane_operand,
+        );
         statements.push(assign_local(
             candidate.product,
             Rvalue::Binary {
                 op: MirBinaryOp::Mul,
-                lhs: if candidate.common_is_lhs {
-                    shared_operand.clone()
-                } else {
-                    lane_operand.clone()
-                },
-                rhs: if candidate.common_is_lhs {
-                    lane_operand
-                } else {
-                    shared_operand.clone()
-                },
+                lhs,
+                rhs,
                 ty: ScalarType::F32,
             },
         ));
@@ -1023,44 +1020,34 @@ fn build_pointwise_jammed_inner_body<const LANES: usize>(
     statements
 }
 
-fn build_pointwise_factor_materializations<const LANES: usize>(
+fn build_pointwise_lane_initializers<const LANES: usize>(
     candidate: &PointwiseCandidate,
     lane_indices: &[LocalId; LANES],
     lane_factors: &[LocalId; LANES],
-) -> Vec<Statement> {
-    lane_indices
-        .iter()
-        .zip(lane_factors)
-        .map(|(lane_index, lane_factor)| {
-            let lane_map = [(candidate.control.outer_induction, *lane_index)];
-            assign_local(
-                *lane_factor,
-                Rvalue::Use(remap_operand(&candidate.lane_operand, &lane_map)),
-            )
-        })
-        .collect()
-}
-
-fn build_pointwise_address_initializers<const LANES: usize>(
-    candidate: &PointwiseCandidate,
-    lane_indices: &[LocalId; LANES],
     lane_addresses: &[LocalId; LANES],
 ) -> Vec<Statement> {
     let seed = assign_local(
         candidate.address,
         Rvalue::AddressOf(candidate.output_seed.clone()),
     );
-    lane_indices
-        .iter()
-        .zip(lane_addresses)
-        .map(|(lane_index, lane_address)| {
-            let lane_map = [
-                (candidate.control.outer_induction, *lane_index),
-                (candidate.address, *lane_address),
-            ];
-            remap_statement(&seed, &lane_map)
-        })
-        .collect()
+    let mut factors = Vec::with_capacity(LANES);
+    let mut addresses = Vec::with_capacity(LANES);
+    for ((lane_index, lane_factor), lane_address) in
+        lane_indices.iter().zip(lane_factors).zip(lane_addresses)
+    {
+        let factor_map = [(candidate.control.outer_induction, *lane_index)];
+        let address_map = [
+            (candidate.control.outer_induction, *lane_index),
+            (candidate.address, *lane_address),
+        ];
+        factors.push(assign_local(
+            *lane_factor,
+            Rvalue::Use(remap_operand(&candidate.lane_operand, &factor_map)),
+        ));
+        addresses.push(remap_statement(&seed, &address_map));
+    }
+    factors.extend(addresses);
+    factors
 }
 
 fn build_jammed_inner_body(
@@ -1079,19 +1066,16 @@ fn build_jammed_inner_body(
     {
         // Product and add-result locals are dead before the next lane starts,
         // so reusing them avoids two new virtual registers per extra lane.
+        let (lhs, rhs) = order_common_lane(
+            candidate.common_is_lhs,
+            shared_operand.clone(),
+            lane_operand,
+        );
         statements.push(assign_i32_binary(
             candidate.product,
             MirBinaryOp::Mul,
-            if candidate.common_is_lhs {
-                shared_operand.clone()
-            } else {
-                lane_operand.clone()
-            },
-            if candidate.common_is_lhs {
-                lane_operand
-            } else {
-                shared_operand.clone()
-            },
+            lhs,
+            rhs,
         ));
         statements.extend(accumulate_sequence);
     }
@@ -1255,14 +1239,10 @@ fn apply_pointwise_candidate(
         common_cursor,
         Rvalue::AddressOf(candidate.common_seed.clone()),
     )];
-    grouped_initializers.extend(build_pointwise_factor_materializations(
+    grouped_initializers.extend(build_pointwise_lane_initializers(
         &candidate,
         grouped_lane_indices.locals(),
         &grouped_lane_factors,
-    ));
-    grouped_initializers.extend(build_pointwise_address_initializers(
-        &candidate,
-        grouped_lane_indices.locals(),
         grouped_lane_addresses.locals(),
     ));
     grouped_initializers.extend(candidate.control.inner_initializers.clone());

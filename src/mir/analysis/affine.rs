@@ -472,6 +472,14 @@ pub struct RowLaneOperands {
     pub lane_stride: i64,
 }
 
+pub fn order_common_lane<T>(common_is_lhs: bool, common: T, lane: T) -> (T, T) {
+    if common_is_lhs {
+        (common, lane)
+    } else {
+        (lane, common)
+    }
+}
+
 impl AffineMemoryAccess {
     pub fn from_operand(operand: &Operand) -> Option<Self> {
         let Operand::Copy(place) = operand else {

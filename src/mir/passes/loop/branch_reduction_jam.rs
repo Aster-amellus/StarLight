@@ -4,7 +4,7 @@ use crate::error::CompileError;
 use crate::hir::ScalarType;
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::affine::{
-    AffineMemoryAccess, row_lane_operands, static_object_dimensions,
+    AffineMemoryAccess, order_common_lane, row_lane_operands, static_object_dimensions,
 };
 use crate::mir::analysis::alias::{AliasFacts, StaticObjectFacts};
 use crate::mir::core::conditional_region::{ConditionalPredicate, ScalarConditionalRegion};
@@ -823,11 +823,7 @@ fn reduction_statements(
     common: Operand,
     lane: Operand,
 ) -> Vec<Statement> {
-    let (lhs, rhs) = if candidate.accesses.reduction_common_is_lhs {
-        (common, lane)
-    } else {
-        (lane, common)
-    };
+    let (lhs, rhs) = order_common_lane(candidate.accesses.reduction_common_is_lhs, common, lane);
     vec![
         assign_i32_binary(product, MirBinaryOp::Mul, lhs, rhs),
         assign_i32_binary(
