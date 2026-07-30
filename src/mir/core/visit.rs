@@ -302,7 +302,7 @@ pub fn visit_terminator_copy_loads(
     }
 }
 
-fn visit_rvalue_copy_loads(rvalue: &Rvalue, f: &mut impl FnMut(&Place, CopyLoadKind) -> bool) {
+pub fn visit_rvalue_copy_loads(rvalue: &Rvalue, f: &mut impl FnMut(&Place, CopyLoadKind) -> bool) {
     match rvalue {
         Rvalue::Use(operand) => visit_operand_copy_loads(operand, f),
         Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {

@@ -5252,7 +5252,7 @@ fn loop_address_strength_rejects_loop_defined_deref_base() {
 
 #[test]
 fn loop_carried_store_forwarding_carries_previous_store_value() {
-    let (mut program, ids) = loop_carried_store_forwarding_program(false, 0);
+    let (mut program, ids) = loop_carried_store_forwarding_program(false, 0, 1);
     let mut pass = LoopCarriedStoreForwarding;
     let mut ctx = MirPassContext::default();
 
@@ -5283,7 +5283,8 @@ fn loop_carried_store_forwarding_carries_previous_store_value() {
         [Statement::Assign {
             place: Place::Local(local),
             rvalue: Rvalue::Use(operand),
-        }] if *local == carry && operand_is_index_from_deref(operand, ids.pointer, -1)
+        }] if *local == carry
+            && operand_is_index_from_deref(operand, ids.pointer, ids.read_offset)
     ));
     assert!(
         !body
@@ -5309,8 +5310,35 @@ fn loop_carried_store_forwarding_carries_previous_store_value() {
 }
 
 #[test]
+fn loop_carried_store_forwarding_uses_affine_stream_distance() {
+    let (mut program, ids) = loop_carried_store_forwarding_program(false, 0, 2);
+    let mut context = MirPassContext::default();
+
+    LoopCarriedStoreForwarding
+        .run_with_context(&mut program, &mut context)
+        .unwrap_or_else(|error| panic!("{error}"));
+
+    let carry = local_named(&program.functions[0], "loop.carry");
+    assert!(matches!(
+        test_block(&program.functions[0], 4).statements.as_slice(),
+        [Statement::Assign {
+            place: Place::Local(local),
+            rvalue: Rvalue::Use(operand),
+        }] if *local == carry
+            && operand_is_index_from_deref(operand, ids.pointer, ids.read_offset)
+    ));
+    assert_eq!(
+        context
+            .stats
+            .counter("loop-carried-store-forwarding", "rewrites"),
+        1
+    );
+    assert!(verify_mir_program(&program).is_ok());
+}
+
+#[test]
 fn loop_carried_store_forwarding_rejects_may_alias_write() {
-    let (mut program, _) = loop_carried_store_forwarding_program(true, 0);
+    let (mut program, _) = loop_carried_store_forwarding_program(true, 0, 1);
     let before = format!("{:#?}", program.functions[0].blocks);
     let mut pass = LoopCarriedStoreForwarding;
     let mut ctx = MirPassContext::default();
@@ -5335,7 +5363,7 @@ fn loop_carried_store_forwarding_rejects_may_alias_write() {
 
 #[test]
 fn loop_carried_store_forwarding_rejects_integer_pressure() {
-    let (mut program, _) = loop_carried_store_forwarding_program(false, 20);
+    let (mut program, _) = loop_carried_store_forwarding_program(false, 20, 1);
     let mut pass = LoopCarriedStoreForwarding;
     let mut ctx = MirPassContext::default();
 
@@ -12560,11 +12588,13 @@ fn exact_global_access_counts(function: &MirFunction, symbol: SymbolId) -> (usiz
 struct LoopCarriedForwardingIds {
     pointer: LocalId,
     stored_value: LocalId,
+    read_offset: i32,
 }
 
 fn loop_carried_store_forwarding_program(
     add_may_alias_write: bool,
     pressure_local_count: usize,
+    stream_step: i32,
 ) -> (MirProgram, LoopCarriedForwardingIds) {
     let mut locals = Arena::new();
     let index = push_i32_local(&mut locals, "index");
@@ -12581,7 +12611,7 @@ fn loop_carried_store_forwarding_program(
     let global = SymbolId::from_raw(1);
     let predecessor = Place::Index {
         base: Box::new(Place::Deref(pointer)),
-        index: const_i32(-1),
+        index: const_i32(-stream_step),
         stride: 1,
         element: ScalarType::I32,
     };
@@ -12594,7 +12624,7 @@ fn loop_carried_store_forwarding_program(
             place: Place::Local(pointer),
             rvalue: Rvalue::AddressOf(Place::Index {
                 base: Box::new(Place::Global(global)),
-                index: const_i32(1),
+                index: const_i32(stream_step),
                 stride: 1,
                 element: ScalarType::I32,
             }),
@@ -12660,7 +12690,7 @@ fn loop_carried_store_forwarding_program(
             place: Place::Local(pointer),
             rvalue: Rvalue::AddressOf(Place::Index {
                 base: Box::new(Place::Deref(pointer)),
-                index: const_i32(1),
+                index: const_i32(stream_step),
                 stride: 1,
                 element: ScalarType::I32,
             }),
@@ -12699,6 +12729,7 @@ fn loop_carried_store_forwarding_program(
         LoopCarriedForwardingIds {
             pointer,
             stored_value,
+            read_offset: -stream_step,
         },
     )
 }

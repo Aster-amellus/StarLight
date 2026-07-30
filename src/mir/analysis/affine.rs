@@ -7,7 +7,8 @@ use crate::mir::core::visit::{
     LocalAccessCounts, visit_statement_read_places, visit_terminator_read_places,
 };
 use crate::mir::{
-    BasicBlockId, LocalId, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Statement, Terminator,
+    BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirType, Operand, Place, Rvalue, Statement,
+    Terminator,
 };
 
 use super::alias::{AliasFacts, AliasResult, StaticObjectFacts};
@@ -207,6 +208,7 @@ pub struct AffineAccessSite {
     pub block: BasicBlockId,
     pub statement: usize,
     pub kind: AffineAccessKind,
+    pub place: Place,
     pub access: AffineMemoryAccess,
 }
 
@@ -276,7 +278,8 @@ impl AffineRegionFootprint {
                         block: block_id,
                         statement,
                         kind: AffineAccessKind::Write,
-                        access: AffineMemoryAccess::from_place(place)?,
+                        place: place.clone(),
+                        access: AffineMemoryAccess::from_typed_place(function, place)?,
                     });
                 }
                 let mut valid = true;
@@ -284,7 +287,7 @@ impl AffineRegionFootprint {
                     if matches!(place, Place::Local(_)) {
                         return;
                     }
-                    let Some(access) = AffineMemoryAccess::from_place(place) else {
+                    let Some(access) = AffineMemoryAccess::from_typed_place(function, place) else {
                         valid = false;
                         return;
                     };
@@ -292,6 +295,7 @@ impl AffineRegionFootprint {
                         block: block_id,
                         statement,
                         kind: AffineAccessKind::Read,
+                        place: place.clone(),
                         access,
                     });
                 });
@@ -516,6 +520,31 @@ impl AffineMemoryAccess {
             offset,
             indices,
             element: element?,
+        })
+    }
+
+    /// Builds an access after recovering the scalar type of a bare pointer
+    /// dereference from the MIR local declaration.
+    ///
+    /// Indexed places carry their element type in the place itself. A cursor
+    /// stream also uses `Deref(pointer)` for offset zero, so analyses comparing
+    /// that access with `pointer[constant]` need one typed representation.
+    pub(crate) fn from_typed_place(function: &MirFunction, place: &Place) -> Option<Self> {
+        let mut element = None;
+        let mut indices = Vec::new();
+        let (root, offset) = flatten_place(place, &mut element, &mut indices)?;
+        let element = element.or_else(|| match root {
+            Place::Deref(pointer) => match function.locals.get(pointer)?.ty {
+                MirType::Pointer { pointee } => Some(pointee),
+                MirType::Void | MirType::I32 | MirType::F32 => None,
+            },
+            Place::Local(_) | Place::Global(_) | Place::Index { .. } => None,
+        })?;
+        Some(Self {
+            root,
+            offset,
+            indices,
+            element,
         })
     }
 

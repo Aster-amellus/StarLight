@@ -1,9 +1,17 @@
+use std::collections::HashMap;
+
+use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::NaturalLoop;
+use crate::mir::analysis::affine::AffineAccessSite;
+use crate::mir::analysis::affine::{AffineAccessKind, AffineMemoryAccess, AffineRegionFootprint};
 use crate::mir::analysis::alias::{AliasFacts, MemoryClobber, MemoryKey};
-use crate::mir::analysis::memory_ssa::{MemoryAccessKind, MemorySsaLite};
+use crate::mir::analysis::memory_effects::RegionMemoryEffects;
+use crate::mir::analysis::memory_ssa::{MemoryAccessKind, MemoryLocation, MemorySsaLite};
+use crate::mir::core::expr::local_is_plain_scalar;
 use crate::mir::core::scalar_transfer::{ScalarBlockTransfer, ScalarValueId};
+use crate::mir::core::visit::{CopyLoadKind, visit_statement_copy_loads};
 use crate::mir::{
-    BasicBlockId, LocalId, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Statement,
+    BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirType, Operand, Place, Rvalue, Statement,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +32,28 @@ pub struct LoopTransition {
     state_input: ScalarValueId,
     next: ScalarValueId,
     transfer: ScalarBlockTransfer,
+}
+
+/// A distance-one value flow through an affine pointer stream.
+///
+/// The transition is expressed by relative element offsets rather than one
+/// hard-coded MIR place:
+///
+/// `pointer[n + 1] = pointer[n] + step`
+/// `read_offset + step = write_offset`
+///
+/// Discovery proves only the straight-line value relation and exact access
+/// order. Consumers must additionally prove the surrounding loop boundary,
+/// alias isolation, and profitability before rewriting it.
+#[derive(Debug, Clone)]
+pub(crate) struct LoopMemoryStreamTransition {
+    pub(crate) block: BasicBlockId,
+    pub(crate) element: ScalarType,
+    pub(crate) read_place: Place,
+    pub(crate) read_statement: usize,
+    pub(crate) write_place: Place,
+    pub(crate) write_statement: usize,
+    pub(crate) stored_value: Operand,
 }
 
 impl LoopTransition {
@@ -181,6 +211,170 @@ impl LoopTransition {
             next,
             transfer,
         })
+    }
+}
+
+impl LoopMemoryStreamTransition {
+    pub(crate) fn block_has_stream_transition(function: &MirFunction, block: BasicBlockId) -> bool {
+        let Some(body) = function.blocks.get(block) else {
+            return false;
+        };
+        let assumed_unique = body
+            .statements
+            .iter()
+            .filter_map(|statement| pointer_add_rec(function, statement))
+            .map(|(pointer, _, _)| (pointer, 1))
+            .collect();
+        Self::analyze_block(function, block, &assumed_unique).is_some()
+    }
+
+    pub(crate) fn analyze_block(
+        function: &MirFunction,
+        block: BasicBlockId,
+        loop_def_counts: &HashMap<LocalId, usize>,
+    ) -> Option<Self> {
+        let Some(body) = function.blocks.get(block) else {
+            return None;
+        };
+        let footprint = AffineRegionFootprint::analyze(function, [block])?;
+
+        for (update_statement, statement) in body.statements.iter().enumerate() {
+            let Some((pointer, step, element)) = pointer_add_rec(function, statement) else {
+                continue;
+            };
+            if loop_def_counts.get(&pointer).copied() != Some(1) {
+                continue;
+            }
+            let root = Place::Deref(pointer);
+            for write in footprint.accesses.iter().filter(|site| {
+                site.kind == AffineAccessKind::Write
+                    && site.statement < update_statement
+                    && is_constant_stream_access(&site.access, &root, element)
+            }) {
+                let write_offset = write.access.offset().constant_value();
+                let Some(read_offset) = write_offset.checked_sub(step) else {
+                    continue;
+                };
+                let matching = |site: &&AffineAccessSite, kind, offset| {
+                    site.kind == kind
+                        && is_constant_stream_access(&site.access, &root, element)
+                        && site.access.offset().constant_value() == offset
+                };
+                let mut reads = footprint
+                    .accesses
+                    .iter()
+                    .filter(|site| matching(site, AffineAccessKind::Read, read_offset));
+                let Some(read) = reads.next() else {
+                    continue;
+                };
+                if reads.next().is_some()
+                    || read.statement >= write.statement
+                    || footprint
+                        .accesses
+                        .iter()
+                        .filter(|site| matching(site, AffineAccessKind::Write, write_offset))
+                        .count()
+                        != 1
+                {
+                    continue;
+                }
+                let mut exact_copies = 0;
+                visit_statement_copy_loads(&body.statements[read.statement], &mut |place, kind| {
+                    exact_copies +=
+                        usize::from(kind == CopyLoadKind::OperandCopy && place == &read.place);
+                    place == &read.place
+                });
+                let Statement::Assign {
+                    rvalue: Rvalue::Use(stored_value),
+                    ..
+                } = &body.statements[write.statement]
+                else {
+                    continue;
+                };
+                if exact_copies != 1 || !plain_scalar_operand(function, stored_value, element) {
+                    continue;
+                }
+                return Some(Self {
+                    block,
+                    element,
+                    read_place: read.place.clone(),
+                    read_statement: read.statement,
+                    write_place: write.place.clone(),
+                    write_statement: write.statement,
+                    stored_value: stored_value.clone(),
+                });
+            }
+        }
+
+        None
+    }
+
+    pub(crate) fn has_isolated_memory_state(
+        &self,
+        alias: &AliasFacts,
+        memory: &MemorySsaLite,
+        natural_loop: &NaturalLoop,
+    ) -> bool {
+        let Some(target) = alias.exact_place_key(&self.write_place) else {
+            return false;
+        };
+        let excluded = MemoryLocation::Statement {
+            block: self.block.raw(),
+            index: self.write_statement,
+        };
+        RegionMemoryEffects::from_memory_ssa(
+            memory,
+            natural_loop.blocks.iter().copied(),
+            Some(excluded),
+        )
+        .is_some_and(|effects| !effects.may_clobber(alias, &target))
+    }
+}
+
+fn pointer_add_rec(
+    function: &MirFunction,
+    statement: &Statement,
+) -> Option<(LocalId, i64, ScalarType)> {
+    let Statement::Assign {
+        place: Place::Local(pointer),
+        rvalue: Rvalue::AddressOf(address),
+    } = statement
+    else {
+        return None;
+    };
+    let MirType::Pointer { pointee } = function.locals.get(*pointer)?.ty else {
+        return None;
+    };
+    let access = AffineMemoryAccess::from_typed_place(function, address)?;
+    let offset = access.offset();
+    (access.root() == &Place::Deref(*pointer)
+        && access.element() == pointee
+        && offset.is_constant()
+        && !offset.overflowed()
+        && offset.constant_value() != 0)
+        .then_some((*pointer, offset.constant_value(), pointee))
+}
+
+fn is_constant_stream_access(
+    access: &AffineMemoryAccess,
+    root: &Place,
+    element: ScalarType,
+) -> bool {
+    access.root() == root
+        && access.element() == element
+        && access.offset().is_constant()
+        && !access.offset().overflowed()
+}
+
+fn plain_scalar_operand(function: &MirFunction, value: &Operand, element: ScalarType) -> bool {
+    match value {
+        Operand::Const(ConstValue::I32(_)) => element == ScalarType::I32,
+        Operand::Const(ConstValue::F32(_)) => element == ScalarType::F32,
+        Operand::Copy(place) => matches!(
+            place.as_ref(),
+            Place::Local(local) if local_is_plain_scalar(function, *local, element)
+        ),
+        Operand::Move(_) => false,
     }
 }
 

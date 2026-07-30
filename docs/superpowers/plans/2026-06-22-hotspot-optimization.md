@@ -1102,6 +1102,30 @@ All 60 performance inputs pass MIR/SSA/LIR verification; complete pass stats
 and final assembly are byte-identical to `41191a4`. Production Rust falls from
 `50,327` to `50,201` `cloc` code lines.
 
+## Affine Memory Stream Transition
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct baseline
+is `d2af9fc refactor(mir): share grouped lane replay`.
+
+`LoopCarriedStoreForwarding` previously recognized only the literal i32 shape
+`P[-1]`, `P[0] = value`, `P = &P[1]` and privately walked every rvalue and
+operand. The shared transition analysis now derives a typed pointer AddRec and
+proves the distance-one relation `read_offset + step = write_offset` over
+flattened affine accesses. MemorySSA still rejects incomplete state and every
+competing aliasing clobber; `LoopValueContract` now proves that the rotated
+header condition is closed. A non-unit `step=2`, `read_offset=-2` regression
+test prevents the old literal matcher from returning.
+
+The same copy-load traversal removes duplicate update-store walkers, while the
+readonly final-iteration rewrite keeps its existing runtime nonnegative
+contract with less private bookkeeping. The complete Rust suite passes; Docker
+functional and h_functional pass `100/100` and `40/40`. All 60 performance
+inputs pass MIR/SSA/LIR verification and reproduce `d2af9fc` assembly
+byte-for-byte. Thirty inputs now skip an unproductive CFG/SCEV/MemorySSA build
+at the carried-forwarding prefilter; all admitted `sl*`, `crc*`, and `h-10-*`
+rewrite counts remain unchanged. Production Rust falls from `50,132` to
+`50,032` `cloc` code lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:

@@ -1,8 +1,6 @@
-use std::collections::BTreeSet;
-
 use crate::error::CompileError;
 use crate::hir::ConstValue;
-use crate::hir::symbol::{SymbolId, SymbolTable};
+use crate::hir::symbol::SymbolTable;
 use crate::mir::analysis::{FunctionEffectAnalysis, NaturalLoop};
 use crate::mir::core::expr::{assign_i32_const, const_i32, operand_const_i32, operand_local};
 use crate::mir::core::loop_facts::LoopExitFacts;
@@ -30,12 +28,6 @@ struct Candidate {
     exit: BasicBlockId,
     induction: LocalId,
     induction_update_index: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NonZeroProof {
-    PositiveOnTakenEdge,
-    NeedsNonNegativeInduction,
 }
 
 impl MirPass for LoopOverwriteElim {
@@ -110,13 +102,13 @@ fn find_candidate(
 ) -> Option<Candidate> {
     let form = LoopSimplifyForm::analyze(function, analyses.cfg(), natural_loop)?;
     let counted = analyses.counted_loop(function, natural_loop)?;
-    let proof = match (
+    let needs_nonnegative_entry = match (
         counted.predicate,
         operand_const_i32(&counted.bound)?,
         counted.step,
     ) {
-        (MirBinaryOp::Ne, 0, -1) => NonZeroProof::NeedsNonNegativeInduction,
-        (MirBinaryOp::Gt, 0, -1) | (MirBinaryOp::Ge, 1, -1) => NonZeroProof::PositiveOnTakenEdge,
+        (MirBinaryOp::Ne, 0, -1) => true,
+        (MirBinaryOp::Gt, 0, -1) | (MirBinaryOp::Ge, 1, -1) => false,
         _ => return None,
     };
     if !counted.guard_suffix_is_exact
@@ -139,7 +131,7 @@ fn find_candidate(
     else {
         return None;
     };
-    if !call_is_readonly(*callee, effects) {
+    if !effects.is_readonly(*callee) {
         return None;
     }
     if !destination.as_ref().is_some_and(
@@ -183,7 +175,7 @@ fn find_candidate(
     {
         return None;
     }
-    if proof == NonZeroProof::NeedsNonNegativeInduction
+    if needs_nonnegative_entry
         && !induction_has_nonnegative_entry_def(
             function,
             symbols,
@@ -221,28 +213,17 @@ fn apply_candidate(function: &mut MirFunction, candidate: &Candidate) -> Result<
     Ok(())
 }
 
-fn call_is_readonly(callee: SymbolId, effects: &FunctionEffectAnalysis) -> bool {
-    effects.is_readonly(callee)
-}
-
 fn block_statements_are_local_and_side_effect_free(
     function: &MirFunction,
     block: &BasicBlock,
 ) -> bool {
-    block
-        .statements
-        .iter()
-        .all(|statement| statement_is_local_and_side_effect_free(function, statement))
-}
-
-fn statement_is_local_and_side_effect_free(function: &MirFunction, statement: &Statement) -> bool {
-    match statement {
+    block.statements.iter().all(|statement| match statement {
         Statement::Assign {
             place: Place::Local(local),
             ..
         } => local_is_plain_value(function, *local),
         Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => false,
-    }
+    })
 }
 
 fn local_is_plain_value(function: &MirFunction, local: LocalId) -> bool {
@@ -260,7 +241,6 @@ fn induction_has_nonnegative_entry_def(
     induction_update_index: usize,
     local_counts: &LocalAccessCounts,
 ) -> bool {
-    let nonnegative_call_dests = nonnegative_runtime_call_dests(function, symbols);
     let Some(entry_def) = local_counts.unique_definition_where(induction, |def| {
         def != LocalDefinitionSite::Statement {
             block: latch,
@@ -277,56 +257,32 @@ fn induction_has_nonnegative_entry_def(
             let Some(Statement::Assign { rvalue, .. }) = block.statements.get(index) else {
                 return false;
             };
-            rvalue_is_nonnegative_entry(rvalue, &nonnegative_call_dests)
+            match rvalue {
+                Rvalue::Use(Operand::Const(ConstValue::I32(value))) => *value >= 0,
+                Rvalue::Use(operand) => operand_local(operand).is_some_and(|local| {
+                    function.blocks.iter().any(|(_, block)| {
+                        matches!(
+                            &block.terminator,
+                            Terminator::Call {
+                                callee,
+                                destination: Some(Place::Local(destination)),
+                                ..
+                            } if *destination == local
+                                && symbols.function_contract(*callee).returns_nonnegative
+                        )
+                    })
+                }),
+                _ => false,
+            }
         }
-        LocalDefinitionSite::Call { block } => {
-            let Some(block) = function.blocks.get(block) else {
-                return false;
-            };
+        LocalDefinitionSite::Call { block } => function.blocks.get(block).is_some_and(|block| {
             matches!(
                 &block.terminator,
-                Terminator::Call { callee, .. } if runtime_call_returns_nonnegative(symbols, *callee)
+                Terminator::Call { callee, .. }
+                    if symbols.function_contract(*callee).returns_nonnegative
             )
-        }
+        }),
     }
-}
-
-fn rvalue_is_nonnegative_entry(
-    rvalue: &Rvalue,
-    nonnegative_call_dests: &BTreeSet<LocalId>,
-) -> bool {
-    match rvalue {
-        Rvalue::Use(Operand::Const(ConstValue::I32(value))) => *value >= 0,
-        Rvalue::Use(operand) => {
-            operand_local(operand).is_some_and(|local| nonnegative_call_dests.contains(&local))
-        }
-        _ => false,
-    }
-}
-
-fn nonnegative_runtime_call_dests(
-    function: &MirFunction,
-    symbols: &SymbolTable,
-) -> BTreeSet<LocalId> {
-    let mut out = BTreeSet::new();
-    for (_, block) in function.blocks.iter() {
-        let Terminator::Call {
-            callee,
-            destination: Some(Place::Local(local)),
-            ..
-        } = &block.terminator
-        else {
-            continue;
-        };
-        if runtime_call_returns_nonnegative(symbols, *callee) {
-            out.insert(*local);
-        }
-    }
-    out
-}
-
-fn runtime_call_returns_nonnegative(symbols: &SymbolTable, callee: SymbolId) -> bool {
-    symbols.function_contract(callee).returns_nonnegative
 }
 
 fn replace_local_uses_with_const_one(block: &mut BasicBlock, local: LocalId) {

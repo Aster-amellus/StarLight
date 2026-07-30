@@ -1,17 +1,13 @@
 use std::collections::HashSet;
 
 use crate::error::CompileError;
-use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::NaturalLoop;
-use crate::mir::analysis::memory_effects::RegionMemoryEffects;
-use crate::mir::analysis::memory_ssa::MemoryLocation;
+use crate::mir::analysis::loop_transition::LoopMemoryStreamTransition;
 use crate::mir::core::expr::local_is_plain_i32;
 use crate::mir::core::liveness::{loop_integer_pressure_fits, peak_integer_pressure};
-use crate::mir::core::loop_facts::loop_local_def_counts;
+use crate::mir::core::loop_facts::{LoopValueContract, loop_local_def_counts};
 use crate::mir::core::loop_shape::{LoopConditionForm, LoopSimplifyForm};
-use crate::mir::core::visit::{
-    LocalAccessCounts, statement_reads_local, terminator_reads_local, visit_statement_operands_mut,
-};
+use crate::mir::core::visit::{CopyLoadKind, LocalAccessCounts, map_statement_copy_loads};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::{PassCounters, rejection_reasons};
@@ -24,10 +20,10 @@ use crate::mir::{
 /// Carries an exact previous-iteration store value into a distance-one load.
 ///
 /// The supported loop is deliberately narrow: a pure counted-loop guard feeds
-/// one straight-line body, one i32 cursor advances by one element in the body,
-/// and that body reads `P[-1]` before must-executing `P[0] = value`. Unknown
-/// aliasing or any additional write that may touch the cursor's object rejects
-/// the transform.
+/// one straight-line body, one typed cursor advances by a nonzero constant
+/// stride, and that body reads the preceding stream element before a
+/// must-executing current-element store. Unknown aliasing or any additional
+/// write that may touch the cursor's object rejects the transform.
 pub struct LoopCarriedStoreForwarding;
 
 impl MirPass for LoopCarriedStoreForwarding {
@@ -89,16 +85,6 @@ struct LoopControl {
     guard_statement: Statement,
 }
 
-#[derive(Clone)]
-struct Candidate {
-    control: LoopControl,
-    pointer: LocalId,
-    predecessor: Place,
-    load_index: usize,
-    store_index: usize,
-    stored_value: Operand,
-}
-
 fn optimize_function(
     function: &mut MirFunction,
     analyses: &AnalysisSnapshot,
@@ -119,13 +105,16 @@ fn optimize_function(
         };
         let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
         let loop_def_counts = loop_local_def_counts(function, &loop_blocks)?;
-        let Some(candidate) = discover_memory_candidate(function, control, &loop_def_counts) else {
+        let Some(transition) =
+            LoopMemoryStreamTransition::analyze_block(function, control.body, &loop_def_counts)
+        else {
             counters.reject(Reject::MemoryShape);
             continue;
         };
         counters.inc("candidates_seen");
 
-        if loop_has_may_alias_write(natural_loop, &candidate, analyses) {
+        if !transition.has_isolated_memory_state(analyses.alias(), analyses.memory(), natural_loop)
+        {
             counters.reject(Reject::Alias);
             continue;
         }
@@ -137,7 +126,7 @@ fn optimize_function(
             continue;
         }
 
-        rewrite_candidate(function, &candidate)?;
+        rewrite_candidate(function, &control, &transition)?;
         counters.inc("rewrites");
         counters.inc("loads_removed_per_steady_iteration");
         // The CFG rotation and new loop-carried local invalidate every cached
@@ -155,6 +144,7 @@ fn discover_control(
     local_counts: &LocalAccessCounts,
 ) -> Option<LoopControl> {
     let form = LoopSimplifyForm::analyze(function, analyses.cfg(), natural_loop)?;
+    let values = LoopValueContract::analyze(function, analyses.cfg(), &form).ok()?;
     let counted = analyses.counted_loop(function, natural_loop)?;
     if !counted.has_single_latch_body(function, natural_loop, &form)
         || !counted.body_on_true
@@ -174,7 +164,7 @@ fn discover_control(
     // evaluated in the preheader. Its sole definition therefore cannot feed
     // the body or escape; the original header remains the post-iteration test.
     if local_counts.definition_count(counted.condition) != 1
-        || local_read_outside_header_terminator(function, counted.header, counted.condition)
+        || !values.is_rewrite_private(counted.condition)
     {
         return None;
     }
@@ -189,97 +179,35 @@ fn discover_control(
     })
 }
 
-fn discover_memory_candidate(
-    function: &MirFunction,
-    control: LoopControl,
-    loop_def_counts: &std::collections::HashMap<LocalId, usize>,
-) -> Option<Candidate> {
-    let body = function.blocks.get(control.body)?;
-
-    for (update_index, statement) in body.statements.iter().enumerate() {
-        let Some(pointer) = unit_i32_pointer_update(function, statement) else {
-            continue;
-        };
-        if loop_def_counts.get(&pointer).copied() != Some(1) {
-            continue;
-        }
-
-        let predecessor = Place::Index {
-            base: Box::new(Place::Deref(pointer)),
-            index: Operand::Const(ConstValue::I32(-1)),
-            stride: 1,
-            element: ScalarType::I32,
-        };
-        let mut load_match = None;
-        let mut load_count = 0usize;
-        let mut unsupported_move = false;
-        let mut store_match = None;
-        let mut store_count = 0usize;
-
-        for (index, current) in body.statements.iter().enumerate() {
-            let (copies, moved) = exact_copy_loads(current, &predecessor);
-            load_count = load_count.saturating_add(copies);
-            unsupported_move |= moved;
-            if copies != 0 {
-                load_match = Some(index);
-            }
-            if let Some(value) = exact_pointer_store(function, current, pointer) {
-                store_count += 1;
-                store_match = Some((index, value));
-            }
-        }
-
-        let (Some(load_index), Some((store_index, stored_value))) = (load_match, store_match)
-        else {
-            continue;
-        };
-        if unsupported_move
-            || load_count != 1
-            || store_count != 1
-            || load_index >= store_index
-            || store_index >= update_index
-        {
-            continue;
-        }
-
-        return Some(Candidate {
-            control,
-            pointer,
-            predecessor,
-            load_index,
-            store_index,
-            stored_value,
-        });
-    }
-
-    None
-}
-
 fn rewrite_candidate(
     function: &mut MirFunction,
-    candidate: &Candidate,
+    control: &LoopControl,
+    transition: &LoopMemoryStreamTransition,
 ) -> Result<(), CompileError> {
-    let carry = function.push_named_temp("loop.carry", MirType::I32);
+    let carry = function.push_named_temp("loop.carry", MirType::from_scalar(transition.element));
     let seed_id = function.blocks.next_id();
 
-    let body = function
-        .blocks
-        .get_mut(candidate.control.body)
-        .ok_or_else(|| {
-            CompileError::new("internal error: loop-carried forwarding body disappeared")
-        })?;
-    if !matches!(body.terminator, Terminator::Goto(target) if target == candidate.control.header) {
+    let body = function.blocks.get_mut(control.body).ok_or_else(|| {
+        CompileError::new("internal error: loop-carried forwarding body disappeared")
+    })?;
+    if !matches!(body.terminator, Terminator::Goto(target) if target == control.header) {
         return Err(CompileError::new(
             "internal error: loop-carried forwarding latch changed before rewrite",
         ));
     }
     let load_statement = body
         .statements
-        .get_mut(candidate.load_index)
+        .get_mut(transition.read_statement)
         .ok_or_else(|| {
             CompileError::new("internal error: loop-carried forwarding load disappeared")
         })?;
-    let replaced = replace_exact_copy_load(load_statement, &candidate.predecessor, carry);
+    let mut replaced = 0;
+    map_statement_copy_loads(load_statement, &mut |place, kind| {
+        (kind == CopyLoadKind::OperandCopy && place == &transition.read_place).then(|| {
+            replaced += 1;
+            carry
+        })
+    });
     if replaced != 1 {
         return Err(CompileError::new(
             "internal error: loop-carried forwarding load shape changed",
@@ -287,54 +215,56 @@ fn rewrite_candidate(
     }
     if body
         .statements
-        .get(candidate.store_index)
-        .and_then(|statement| exact_pointer_store_from_shape(statement, candidate.pointer))
-        != Some(candidate.stored_value.clone())
+        .get(transition.write_statement)
+        .is_none_or(|statement| {
+            !matches!(
+                statement,
+                Statement::Assign {
+                    place,
+                    rvalue: Rvalue::Use(value),
+                } if place == &transition.write_place
+                    && value == &transition.stored_value
+            )
+        })
     {
         return Err(CompileError::new(
             "internal error: loop-carried forwarding store changed before rewrite",
         ));
     }
     body.statements.insert(
-        candidate.store_index + 1,
+        transition.write_statement + 1,
         Statement::Assign {
             place: Place::Local(carry),
-            rvalue: Rvalue::Use(candidate.stored_value.clone()),
+            rvalue: Rvalue::Use(transition.stored_value.clone()),
         },
     );
 
-    let preheader = function
-        .blocks
-        .get_mut(candidate.control.preheader)
-        .ok_or_else(|| {
-            CompileError::new("internal error: loop-carried forwarding preheader disappeared")
-        })?;
-    if !matches!(preheader.terminator, Terminator::Goto(target) if target == candidate.control.header)
-    {
+    let preheader = function.blocks.get_mut(control.preheader).ok_or_else(|| {
+        CompileError::new("internal error: loop-carried forwarding preheader disappeared")
+    })?;
+    if !matches!(preheader.terminator, Terminator::Goto(target) if target == control.header) {
         return Err(CompileError::new(
             "internal error: loop-carried forwarding preheader changed before rewrite",
         ));
     }
-    preheader
-        .statements
-        .push(candidate.control.guard_statement.clone());
+    preheader.statements.push(control.guard_statement.clone());
     preheader.terminator = Terminator::SwitchBool {
-        discr: Operand::Copy(Box::new(Place::Local(candidate.control.condition))),
-        false_target: candidate.control.exit,
+        discr: Operand::Copy(Box::new(Place::Local(control.condition))),
+        false_target: control.exit,
         true_target: seed_id,
     };
 
     // PERF: One body-only seed load preserves zero-trip behavior. Directly
     // entering the first body avoids duplicating its already-proven pure guard;
-    // the store value then supplies every later `P[-1]`, removing one hot LSU
-    // operation per steady iteration. Exact cursor, alias, CFG, and pressure
-    // gates above are the profitability and legality boundary for this rotate.
+    // the store value then supplies every later predecessor read, removing one
+    // hot LSU operation per steady iteration. Exact cursor, alias, CFG, and
+    // pressure gates above are the profitability and legality boundary.
     let inserted_seed = function.blocks.push(BasicBlock {
         statements: vec![Statement::Assign {
             place: Place::Local(carry),
-            rvalue: Rvalue::Use(Operand::Copy(Box::new(candidate.predecessor.clone()))),
+            rvalue: Rvalue::Use(Operand::Copy(Box::new(transition.read_place.clone()))),
         }],
-        terminator: Terminator::Goto(candidate.control.body),
+        terminator: Terminator::Goto(control.body),
     });
     if inserted_seed != seed_id {
         return Err(CompileError::new(
@@ -346,150 +276,8 @@ fn rewrite_candidate(
 }
 
 fn has_structural_candidate(function: &MirFunction) -> bool {
-    function.blocks.iter().any(|(_, block)| {
-        block
-            .statements
-            .iter()
-            .any(|statement| unit_i32_pointer_update(function, statement).is_some())
-    })
-}
-
-fn unit_i32_pointer_update(function: &MirFunction, statement: &Statement) -> Option<LocalId> {
-    let Statement::Assign {
-        place: Place::Local(pointer),
-        rvalue:
-            Rvalue::AddressOf(Place::Index {
-                base,
-                index: Operand::Const(ConstValue::I32(1)),
-                stride: 1,
-                element: ScalarType::I32,
-            }),
-    } = statement
-    else {
-        return None;
-    };
-    if base.as_ref() != &Place::Deref(*pointer)
-        || !matches!(
-            function.locals.get(*pointer).map(|local| local.ty),
-            Some(MirType::Pointer {
-                pointee: ScalarType::I32
-            })
-        )
-    {
-        return None;
-    }
-    Some(*pointer)
-}
-
-fn exact_pointer_store(
-    function: &MirFunction,
-    statement: &Statement,
-    pointer: LocalId,
-) -> Option<Operand> {
-    let value = exact_pointer_store_from_shape(statement, pointer)?;
-    is_plain_i32_operand(function, &value).then_some(value)
-}
-
-fn exact_pointer_store_from_shape(statement: &Statement, pointer: LocalId) -> Option<Operand> {
-    let Statement::Assign {
-        place: Place::Deref(stored_pointer),
-        rvalue: Rvalue::Use(value),
-    } = statement
-    else {
-        return None;
-    };
-    (*stored_pointer == pointer).then(|| value.clone())
-}
-
-fn exact_copy_loads(statement: &Statement, target: &Place) -> (usize, bool) {
-    match statement {
-        Statement::Assign { rvalue, .. } => exact_copy_loads_in_rvalue(rvalue, target),
-        Statement::Store { address, value, .. } => combine_load_matches(
-            exact_copy_loads_in_operand(address, target),
-            exact_copy_loads_in_operand(value, target),
-        ),
-        Statement::ZeroInit { .. } => (0, false),
-    }
-}
-
-fn exact_copy_loads_in_rvalue(rvalue: &Rvalue, target: &Place) -> (usize, bool) {
-    match rvalue {
-        Rvalue::Use(operand)
-        | Rvalue::Unary { arg: operand, .. }
-        | Rvalue::Cast { arg: operand, .. } => exact_copy_loads_in_operand(operand, target),
-        Rvalue::Binary { lhs, rhs, .. } => combine_load_matches(
-            exact_copy_loads_in_operand(lhs, target),
-            exact_copy_loads_in_operand(rhs, target),
-        ),
-        Rvalue::Load(place) if place == target => (0, true),
-        Rvalue::AddressOf(_) | Rvalue::Load(_) => (0, false),
-    }
-}
-
-fn exact_copy_loads_in_operand(operand: &Operand, target: &Place) -> (usize, bool) {
-    match operand {
-        Operand::Copy(place) if place.as_ref() == target => (1, false),
-        Operand::Move(place) if place.as_ref() == target => (0, true),
-        Operand::Const(_) | Operand::Copy(_) | Operand::Move(_) => (0, false),
-    }
-}
-
-fn combine_load_matches(lhs: (usize, bool), rhs: (usize, bool)) -> (usize, bool) {
-    (lhs.0.saturating_add(rhs.0), lhs.1 || rhs.1)
-}
-
-fn replace_exact_copy_load(statement: &mut Statement, target: &Place, carry: LocalId) -> usize {
-    let mut replaced = 0usize;
-    visit_statement_operands_mut(statement, &mut |operand| {
-        if matches!(operand, Operand::Copy(place) if place.as_ref() == target) {
-            *operand = Operand::Copy(Box::new(Place::Local(carry)));
-            replaced += 1;
-        }
-    });
-    replaced
-}
-
-fn loop_has_may_alias_write(
-    natural_loop: &NaturalLoop,
-    candidate: &Candidate,
-    analyses: &AnalysisSnapshot,
-) -> bool {
-    let alias = analyses.alias();
-    let Some(target_key) = alias.exact_place_key(&Place::Deref(candidate.pointer)) else {
-        return true;
-    };
-    let excluded = MemoryLocation::Statement {
-        block: candidate.control.body.raw(),
-        index: candidate.store_index,
-    };
-    RegionMemoryEffects::from_memory_ssa(
-        analyses.memory(),
-        natural_loop.blocks.iter().copied(),
-        Some(excluded),
-    )
-    .is_none_or(|effects| effects.may_clobber(alias, &target_key))
-}
-
-fn is_plain_i32_operand(function: &MirFunction, operand: &Operand) -> bool {
-    match operand {
-        Operand::Const(ConstValue::I32(_)) => true,
-        Operand::Copy(place) => {
-            matches!(place.as_ref(), Place::Local(local) if local_is_plain_i32(function, *local))
-        }
-        Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => false,
-    }
-}
-
-fn local_read_outside_header_terminator(
-    function: &MirFunction,
-    header: BasicBlockId,
-    local: LocalId,
-) -> bool {
-    function.blocks.iter().any(|(block_id, block)| {
-        block
-            .statements
-            .iter()
-            .any(|statement| statement_reads_local(statement, local))
-            || (block_id != header && terminator_reads_local(&block.terminator, local))
-    })
+    function
+        .blocks
+        .ids()
+        .any(|block| LoopMemoryStreamTransition::block_has_stream_transition(function, block))
 }
