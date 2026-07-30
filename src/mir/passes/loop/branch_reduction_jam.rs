@@ -136,12 +136,6 @@ struct Candidate {
     accesses: CrossedAccesses,
 }
 
-#[derive(Clone, Copy)]
-struct QuadLane {
-    index: LocalId,
-    accumulator: LocalId,
-}
-
 #[derive(Clone)]
 struct Predicate {
     statements: Vec<Statement>,
@@ -716,17 +710,28 @@ fn apply_quad_candidate(
         CompileError::new("internal error: factor-four branch jam bound underflow")
     })?;
 
-    let lane_one = push_quad_lane(function);
-    let lane_two = push_quad_lane(function);
-    let lane_three = push_quad_lane(function);
+    let lanes: [(LocalId, LocalId); 4] = std::array::from_fn(|lane| {
+        if lane == 0 {
+            (candidate.outer_induction, candidate.accumulator)
+        } else {
+            (
+                function.push_temp(MirType::I32),
+                function.push_temp(MirType::I32),
+            )
+        }
+    });
     let shared_predicate_value = function.push_temp(MirType::I32);
     let shared_reduction_value = function.push_temp(MirType::I32);
     // Output-only indices are deliberately separate from the preheader lane
     // indices. Once loop-reduce has seeded adjacent cursors, this keeps j+1..3
     // from remaining live across the entire hot inner loop.
-    let lane_one_output_index = function.push_temp(MirType::I32);
-    let lane_two_output_index = function.push_temp(MirType::I32);
-    let lane_three_output_index = function.push_temp(MirType::I32);
+    let output_indices: [LocalId; 4] = std::array::from_fn(|lane| {
+        if lane == 0 {
+            candidate.outer_induction
+        } else {
+            function.push_temp(MirType::I32)
+        }
+    });
 
     let [
         quad_guard,
@@ -745,18 +750,24 @@ fn apply_quad_candidate(
         CompileError::new("too many MIR blocks for factor-four branch-reduction jam")
     })?;
 
-    let remap_lane_operands = |lane: QuadLane| {
+    let remap_lane_operands = |(index, _)| {
         let mut map = LocalMap::default();
-        map.insert(candidate.outer_induction, lane.index);
+        map.insert(candidate.outer_induction, index);
         (
             remap_operand(&candidate.accesses.predicate_lane, &map),
             remap_operand(&candidate.accesses.reduction_lane, &map),
         )
     };
-    let (lane_one_predicate_operand, lane_one_reduction_operand) = remap_lane_operands(lane_one);
-    let (lane_two_predicate_operand, lane_two_reduction_operand) = remap_lane_operands(lane_two);
-    let (lane_three_predicate_operand, lane_three_reduction_operand) =
-        remap_lane_operands(lane_three);
+    let lane_operands: [(Operand, Operand); 4] = std::array::from_fn(|lane| {
+        if lane == 0 {
+            (
+                candidate.accesses.predicate_lane.clone(),
+                candidate.accesses.reduction_lane.clone(),
+            )
+        } else {
+            remap_lane_operands(lanes[lane])
+        }
+    });
 
     let remap_output = |index: LocalId, accumulator: LocalId| {
         let mut map = LocalMap::default();
@@ -764,9 +775,13 @@ fn apply_quad_candidate(
         map.insert(candidate.accumulator, accumulator);
         remap_statement(&candidate.output, &map)
     };
-    let lane_one_output = remap_output(lane_one_output_index, lane_one.accumulator);
-    let lane_two_output = remap_output(lane_two_output_index, lane_two.accumulator);
-    let lane_three_output = remap_output(lane_three_output_index, lane_three.accumulator);
+    let lane_outputs: [Statement; 4] = std::array::from_fn(|lane| {
+        if lane == 0 {
+            candidate.output.clone()
+        } else {
+            remap_output(output_indices[lane], lanes[lane].1)
+        }
+    });
 
     // Reuse one predicate scratch tuple and condition for every lane. Each
     // branch consumes the condition before another lane overwrites it, keeping
@@ -775,7 +790,7 @@ fn apply_quad_candidate(
     // executes until the current read-only predicate has branched.
     let quad_predicate =
         |lane: Operand| predicate_statements(candidate, copy_local(shared_predicate_value), lane);
-    let mut lane_zero_predicate_statements = vec![
+    let mut first_predicate = vec![
         assign_local(
             shared_predicate_value,
             Rvalue::Use(candidate.accesses.predicate_common.clone()),
@@ -785,11 +800,14 @@ fn apply_quad_candidate(
             Rvalue::Use(candidate.accesses.reduction_common.clone()),
         ),
     ];
-    lane_zero_predicate_statements
-        .extend(quad_predicate(candidate.accesses.predicate_lane.clone()));
-    let lane_one_predicate_statements = quad_predicate(lane_one_predicate_operand);
-    let lane_two_predicate_statements = quad_predicate(lane_two_predicate_operand);
-    let lane_three_predicate_statements = quad_predicate(lane_three_predicate_operand);
+    first_predicate.extend(quad_predicate(lane_operands[0].0.clone()));
+    let predicate_statements: [Vec<Statement>; 4] = std::array::from_fn(|lane| {
+        if lane == 0 {
+            std::mem::take(&mut first_predicate)
+        } else {
+            quad_predicate(lane_operands[lane].0.clone())
+        }
+    });
 
     let quad_reduction = |accumulator: LocalId, lane: Operand| {
         reduction_statements(
@@ -801,13 +819,8 @@ fn apply_quad_candidate(
             lane,
         )
     };
-    let lane_zero_reduction = quad_reduction(
-        candidate.accumulator,
-        candidate.accesses.reduction_lane.clone(),
-    );
-    let lane_one_reduction = quad_reduction(lane_one.accumulator, lane_one_reduction_operand);
-    let lane_two_reduction = quad_reduction(lane_two.accumulator, lane_two_reduction_operand);
-    let lane_three_reduction = quad_reduction(lane_three.accumulator, lane_three_reduction_operand);
+    let reductions: [Vec<Statement>; 4] =
+        std::array::from_fn(|lane| quad_reduction(lanes[lane].1, lane_operands[lane].1.clone()));
 
     // `j < bound - 3` proves all four lanes and the `j + 4` update are in
     // signed-i32 range. The false edge enters the untouched scalar loop, which
@@ -825,24 +838,16 @@ fn apply_quad_candidate(
     ));
 
     let mut initializers = Vec::with_capacity(candidate.inner_initializers.len() + 6);
-    for (destination, amount) in [
-        (lane_one.index, 1),
-        (lane_two.index, 2),
-        (lane_three.index, 3),
-    ] {
+    for (lane, (destination, _)) in lanes.iter().copied().enumerate().skip(1) {
         initializers.push(assign_i32_add_const(
             destination,
             candidate.outer_induction,
-            amount,
+            lane as i32,
         ));
     }
     initializers.extend(candidate.inner_initializers.clone());
-    for accumulator in [
-        lane_one.accumulator,
-        lane_two.accumulator,
-        lane_three.accumulator,
-    ] {
-        initializers.push(assign_i32_const(accumulator, 0));
+    for (_, accumulator) in &lanes[1..] {
+        initializers.push(assign_i32_const(*accumulator, 0));
     }
     function
         .blocks
@@ -857,42 +862,38 @@ fn apply_quad_candidate(
     // the first predicate block therefore preserves address validity while
     // removing the loaded/unloaded state split. Each condition is consumed
     // before the shared predicate scratch is overwritten.
-    for (statements, false_target, true_target) in [
-        (
-            lane_zero_predicate_statements,
-            lane_one_predicate,
-            lane_zero_reduce,
-        ),
-        (
-            lane_one_predicate_statements,
-            lane_two_predicate,
-            lane_one_reduce,
-        ),
-        (
-            lane_two_predicate_statements,
-            lane_three_predicate,
-            lane_two_reduce,
-        ),
-        (
-            lane_three_predicate_statements,
-            quad_inner_latch,
-            lane_three_reduce,
-        ),
-    ] {
+    let predicate_blocks = [
+        lane_zero_predicate,
+        lane_one_predicate,
+        lane_two_predicate,
+        lane_three_predicate,
+    ];
+    let reduction_blocks = [
+        lane_zero_reduce,
+        lane_one_reduce,
+        lane_two_reduce,
+        lane_three_reduce,
+    ];
+    for (lane, statements) in predicate_statements.into_iter().enumerate() {
+        let next = if lane + 1 < predicate_blocks.len() {
+            predicate_blocks[lane + 1]
+        } else {
+            quad_inner_latch
+        };
         function.blocks.push(BasicBlock::switch_bool(
             statements,
             copy_local(candidate.predicate.condition),
-            false_target,
-            true_target,
+            next,
+            reduction_blocks[lane],
         ));
     }
 
-    for (reduction, next) in [
-        (lane_zero_reduction, lane_one_predicate),
-        (lane_one_reduction, lane_two_predicate),
-        (lane_two_reduction, lane_three_predicate),
-        (lane_three_reduction, quad_inner_latch),
-    ] {
+    for (lane, reduction) in reductions.into_iter().enumerate() {
+        let next = if lane + 1 < predicate_blocks.len() {
+            predicate_blocks[lane + 1]
+        } else {
+            quad_inner_latch
+        };
         function.blocks.push(BasicBlock::goto(reduction, next));
     }
 
@@ -906,22 +907,15 @@ fn apply_quad_candidate(
     ));
 
     let mut outer_latch = Vec::with_capacity(9);
-    for (destination, amount) in [
-        (lane_one_output_index, 1),
-        (lane_two_output_index, 2),
-        (lane_three_output_index, 3),
-    ] {
+    for (lane, destination) in output_indices.iter().copied().enumerate().skip(1) {
         outer_latch.push(assign_i32_add_const(
             destination,
             candidate.outer_induction,
-            amount,
+            lane as i32,
         ));
     }
+    outer_latch.extend(lane_outputs);
     outer_latch.extend([
-        candidate.output.clone(),
-        lane_one_output,
-        lane_two_output,
-        lane_three_output,
         assign_i32_add_const(candidate.outer_update_temp, candidate.outer_induction, 4),
         assign_copy(candidate.outer_induction, candidate.outer_update_temp),
     ]);
@@ -945,13 +939,6 @@ fn apply_quad_candidate(
     }
     *target = quad_guard;
     Ok(())
-}
-
-fn push_quad_lane(function: &mut MirFunction) -> QuadLane {
-    QuadLane {
-        index: function.push_temp(MirType::I32),
-        accumulator: function.push_temp(MirType::I32),
-    }
 }
 
 fn predicate_statements(candidate: &Candidate, common: Operand, lane: Operand) -> Vec<Statement> {

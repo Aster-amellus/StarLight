@@ -530,3 +530,11 @@ reduction path and `h-10` pointwise path retain identical MIR, pass counters,
 and final assembly across all 60 performance inputs relative to `eab5623`.
 All 19 focused unroll-and-jam tests pass. Production Rust is 52,609 code lines
 by `cloc`.
+
+The branch-jam lane tranche replaced the factor-four rewriter's separately
+named lane-one/two/three locals, predicates, reductions, and outputs with one
+fixed-width lane schedule. Its crossed-access matcher, constant-trip
+amortization gate, alias proof, scalar tail, and pressure budget are unchanged.
+All 21 focused branch-jam tests pass, and all 60 verifier-enabled performance
+assemblies and pass counters match `936a8ef`. Production Rust is 52,598 code
+lines by `cloc`.
