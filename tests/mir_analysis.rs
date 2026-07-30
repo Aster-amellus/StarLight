@@ -620,7 +620,7 @@ fn memory_clobbers_distinguish_exact_base_and_unknown_writes() {
         MemoryClobber::Exact {
             key: MemoryKey::DerefLocal(pointer.raw()),
             base: MemoryBase::Global(global.raw()),
-            clobbers_unknown: true,
+            clobbers_unknown: false,
         }
     );
     assert!(pointer_store.may_clobber(&aliases, &MemoryKey::Global(global.raw())));

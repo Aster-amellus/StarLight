@@ -326,15 +326,20 @@ impl AliasFacts {
         }
     }
 
-    /// Describes a raw-address store. Raw stores always advance MemorySSA's
-    /// alias-barrier channel even when a stable pointer-local key is available.
+    /// Describes a raw-address store. A store through a pointer with proven
+    /// object provenance advances that object's epoch; imprecise loads still
+    /// observe it through the all-writes channel. Unknown pointer provenance
+    /// additionally advances the alias-barrier channel.
     pub fn address_clobber(&self, address: &Operand) -> MemoryClobber {
         match self.precise_address_key(address) {
-            Some(key) => MemoryClobber::Exact {
-                key,
-                base: self.address_base(address),
-                clobbers_unknown: true,
-            },
+            Some(key) => {
+                let base = self.address_base(address);
+                MemoryClobber::Exact {
+                    key,
+                    base,
+                    clobbers_unknown: !base.is_precise(),
+                }
+            }
             None => MemoryClobber::base(self.address_base(address)),
         }
     }

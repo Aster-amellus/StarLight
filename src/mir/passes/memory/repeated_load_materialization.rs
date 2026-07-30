@@ -3,8 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::error::CompileError;
 use crate::hir::types::ScalarType;
 use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
-use crate::mir::analysis::memory_effects::RegionMemoryEffects;
-use crate::mir::analysis::memory_ssa::{MemoryLocation, MemorySsaLite, ReachingMemoryDef};
+use crate::mir::analysis::memory_ssa::{MemoryLocation, MemorySsaLite, MemoryStamp};
 use crate::mir::analysis::{Cfg, LoopInfo};
 use crate::mir::core::cfg::{block_index, predecessor_counts, unique_block_successors};
 use crate::mir::core::expr::copy_local;
@@ -20,7 +19,7 @@ use crate::mir::passes::counters::PassCounters;
 use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
-use crate::mir::passes::memory_common::{local_uses_in_operand, local_uses_in_place};
+use crate::mir::passes::memory_common::local_uses_in_place;
 use crate::mir::{
     BasicBlock, BasicBlockId, LocalId, MirFunction, MirProgram, MirType, Operand, Place, Rvalue,
     Statement, Terminator,
@@ -28,22 +27,24 @@ use crate::mir::{
 
 pub struct MaterializeRepeatedLoads;
 
+/// A load value number over both its address expression and complete
+/// MemorySSA state. Memory writes need no pass-local alias kill: a may-alias
+/// write changes `stamp`; scalar address operands remain explicitly tracked
+/// because MIR locals are not themselves SSA-versioned here.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct LoadVersionKey {
     key: MemoryKey,
-    key_def: ReachingMemoryDef,
+    stamp: MemoryStamp,
 }
 
 #[derive(Clone)]
 struct CachedLoad {
     local: LocalId,
-    version: LoadVersionKey,
     uses: Vec<LocalId>,
 }
 
 #[derive(Clone)]
 struct SeenLoad {
-    version: LoadVersionKey,
     uses: Vec<LocalId>,
     count: usize,
 }
@@ -74,7 +75,6 @@ struct BlockRewriteState<'a> {
 
 struct LoopEntryFacts {
     local_defs: HashMap<LocalId, usize>,
-    memory_effects: RegionMemoryEffects,
 }
 
 impl MirPass for MaterializeRepeatedLoads {
@@ -114,7 +114,7 @@ fn materialize_function(
     if !memory.is_complete() {
         return Ok(ChangeSet::none());
     }
-    let loop_entries = loop_entry_facts(function, analyses.cfg(), analyses.loops(), memory)?;
+    let loop_entries = loop_entry_facts(function, analyses.cfg(), analyses.loops())?;
     let pred_count = predecessor_counts(function)?;
     let mut incoming = vec![None; function.blocks.len()];
     let block_ids = function.blocks.ids().collect::<Vec<_>>();
@@ -157,7 +157,7 @@ fn materialize_function(
         for target in targets {
             let mut outgoing = cache.clone();
             if let Some(facts) = loop_entries.get(&(block_id, target)) {
-                retain_loop_entry_cache(&mut outgoing, facts, alias);
+                retain_loop_entry_cache(&mut outgoing, facts);
             }
             incoming[block_index(function, target)?] = Some(outgoing);
         }
@@ -202,7 +202,9 @@ fn materialize_block(
                     map_rvalue_copy_loads(rvalue, &mut |place, kind| {
                         materialize_place_load(function, place, kind, &mut ctx)
                     });
-                    kill_place_write(place, state.cache, state.alias);
+                    if let Place::Local(local) = place {
+                        kill_local(*local, state.cache);
+                    }
                 }
             }
             Statement::Store { address, value, .. } => {
@@ -221,11 +223,8 @@ fn materialize_block(
                 map_operand_copy_loads(value, &mut |place, kind| {
                     materialize_place_load(function, place, kind, &mut ctx)
                 });
-                kill_address_write(address, state.cache, state.alias);
             }
-            Statement::ZeroInit { place, .. } => {
-                kill_place_write(place, state.cache, state.alias);
-            }
+            Statement::ZeroInit { .. } => {}
         }
         out.push(statement);
     }
@@ -272,7 +271,7 @@ fn repeated_stable_loads(
 
     while let Some((pred, current_id, mut current_active)) = stack.pop() {
         if let Some(facts) = loop_entries.get(&(pred, current_id)) {
-            retain_seen_loop_entry_loads(&mut current_active, facts, alias);
+            retain_seen_loop_entry_loads(&mut current_active, facts);
         }
         if !visited.insert((pred, current_id)) {
             continue;
@@ -301,7 +300,6 @@ fn loop_entry_facts(
     function: &MirFunction,
     cfg: &Cfg,
     loops: &LoopInfo,
-    memory: &MemorySsaLite,
 ) -> Result<HashMap<(BasicBlockId, BasicBlockId), LoopEntryFacts>, CompileError> {
     let mut facts = HashMap::new();
     for natural_loop in &loops.loops {
@@ -310,19 +308,9 @@ fn loop_entry_facts(
         };
         let loop_blocks = natural_loop.blocks.iter().copied().collect();
         let local_defs = loop_local_def_counts(function, &loop_blocks)?;
-        // PERF: Build one alias-aware loop summary from MemorySSA's block
-        // index; every carried load then performs only a summary lookup.
-        let memory_effects =
-            RegionMemoryEffects::from_memory_ssa(memory, natural_loop.blocks.iter().copied(), None)
-                .ok_or_else(|| {
-                    CompileError::new("internal error: invalid repeated-load loop block")
-                })?;
         facts.insert(
             (preheader, natural_loop.header),
-            LoopEntryFacts {
-                local_defs,
-                memory_effects,
-            },
+            LoopEntryFacts { local_defs },
         );
     }
     Ok(facts)
@@ -349,7 +337,6 @@ fn materialize_forward_successors(
 fn retain_loop_entry_cache(
     cache: &mut BTreeMap<LoadVersionKey, CachedLoad>,
     facts: &LoopEntryFacts,
-    alias: &AliasFacts,
 ) {
     // A cached load can be carried through a loop header only when the loaded
     // address and destination local stay invariant for every backedge visit.
@@ -359,20 +346,17 @@ fn retain_loop_entry_cache(
                 .uses
                 .iter()
                 .all(|local| !loop_defines_local(facts, *local))
-            && !facts.memory_effects.may_clobber(alias, &cached.version.key)
     });
 }
 
 fn retain_seen_loop_entry_loads(
     active: &mut BTreeMap<LoadVersionKey, SeenLoad>,
     facts: &LoopEntryFacts,
-    alias: &AliasFacts,
 ) {
     active.retain(|_, seen| {
         seen.uses
             .iter()
             .all(|local| !loop_defines_local(facts, *local))
-            && !facts.memory_effects.may_clobber(alias, &seen.version.key)
     });
 }
 
@@ -401,56 +385,27 @@ fn observe_block_loads(
                 return false;
             };
             let entry = active.entry(version.clone()).or_insert_with(|| SeenLoad {
-                version,
                 uses: local_uses_in_place(place),
                 count: 0,
             });
             entry.count += 1;
             if entry.count > 1 {
-                eligible.insert(entry.version.clone());
+                eligible.insert(version);
             }
             true
         });
-        match statement {
-            Statement::Assign { place, .. } => kill_seen_place_write(place, active, alias),
-            Statement::Store { address, .. } => kill_seen_address_write(address, active, alias),
-            Statement::ZeroInit { place, .. } => kill_seen_place_write(place, active, alias),
+        if let Statement::Assign {
+            place: Place::Local(local),
+            ..
+        } = statement
+        {
+            kill_seen_local(*local, active);
         }
     }
 }
 
-fn kill_seen_place_write(
-    place: &Place,
-    active: &mut BTreeMap<LoadVersionKey, SeenLoad>,
-    alias: &AliasFacts,
-) {
-    if let Place::Local(local) = place {
-        kill_seen_local(*local, active);
-        return;
-    }
-    let locals = local_uses_in_place(place);
-    active.retain(|_, seen| {
-        let killed_by_local = seen.uses.iter().any(|local| locals.contains(local));
-        let killed_by_alias = alias.key_may_alias_place(&seen.version.key, place);
-        !killed_by_local && !killed_by_alias
-    });
-}
-
 fn kill_seen_local(local: LocalId, active: &mut BTreeMap<LoadVersionKey, SeenLoad>) {
     active.retain(|_, seen| !seen.uses.contains(&local));
-}
-
-fn kill_seen_address_write(
-    address: &Operand,
-    active: &mut BTreeMap<LoadVersionKey, SeenLoad>,
-    alias: &AliasFacts,
-) {
-    let locals = local_uses_in_operand(address);
-    active.retain(|_, seen| {
-        let killed_by_local = seen.uses.iter().any(|local| locals.contains(local));
-        let killed_by_alias = alias.key_may_alias_address(&seen.version.key, address);
-        !killed_by_local && !killed_by_alias
-    });
 }
 
 fn record_or_rewrite_local_load(
@@ -478,7 +433,6 @@ fn record_or_rewrite_local_load(
         version.clone(),
         CachedLoad {
             local: dst,
-            version,
             uses: local_uses_in_place(place),
         },
     );
@@ -512,7 +466,6 @@ fn materialize_place_load(
         version.clone(),
         CachedLoad {
             local,
-            version,
             uses: local_uses_in_place(place),
         },
     );
@@ -530,8 +483,8 @@ fn cacheable_load(
     let key = alias
         .precise_place_key(place)
         .or_else(|| alias.exact_place_key(place))?;
-    let key_def = memory.key_use_def_at(location, &key)?;
-    Some((LoadVersionKey { key, key_def }, scalar))
+    let stamp = memory.use_stamp_at(location, &key)?.clone();
+    Some((LoadVersionKey { key, stamp }, scalar))
 }
 
 fn place_element(place: &Place) -> Option<ScalarType> {
@@ -541,36 +494,6 @@ fn place_element(place: &Place) -> Option<ScalarType> {
     }
 }
 
-fn kill_place_write(
-    place: &Place,
-    cache: &mut BTreeMap<LoadVersionKey, CachedLoad>,
-    alias: &AliasFacts,
-) {
-    if let Place::Local(local) = place {
-        kill_local(*local, cache);
-        return;
-    }
-    let locals = local_uses_in_place(place);
-    cache.retain(|_, cached| {
-        let killed_by_local = cached.uses.iter().any(|local| locals.contains(local));
-        let killed_by_alias = alias.key_may_alias_place(&cached.version.key, place);
-        !killed_by_local && !killed_by_alias
-    });
-}
-
 fn kill_local(local: LocalId, cache: &mut BTreeMap<LoadVersionKey, CachedLoad>) {
     cache.retain(|_, cached| cached.local != local && !cached.uses.contains(&local));
-}
-
-fn kill_address_write(
-    address: &Operand,
-    cache: &mut BTreeMap<LoadVersionKey, CachedLoad>,
-    alias: &AliasFacts,
-) {
-    let locals = local_uses_in_operand(address);
-    cache.retain(|_, cached| {
-        let killed_by_local = cached.uses.iter().any(|local| locals.contains(local));
-        let killed_by_alias = alias.key_may_alias_address(&cached.version.key, address);
-        !killed_by_local && !killed_by_alias
-    });
 }
