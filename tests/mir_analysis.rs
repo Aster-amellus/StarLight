@@ -864,6 +864,109 @@ fn affine_divisibility_proves_adjacent_lane_disjointness() {
 }
 
 #[test]
+fn bounded_affine_feasibility_proves_domain_disjointness() {
+    use starlight_compiler::mir::analysis::affine::{
+        AffineExpr, AffineFeasibility, AffineVariableBound, affine_equality_feasibility,
+    };
+
+    let source = LocalId::from_raw(1);
+    let sink = LocalId::from_raw(2);
+    let bounds = [
+        AffineVariableBound {
+            local: source,
+            lower: 0,
+            upper: 3,
+        },
+        AffineVariableBound {
+            local: sink,
+            lower: 5,
+            upper: 8,
+        },
+    ];
+    assert_eq!(
+        affine_equality_feasibility(
+            &AffineExpr::term(source, 1),
+            &AffineExpr::term(sink, 1),
+            &bounds,
+        ),
+        AffineFeasibility::Empty
+    );
+    assert_eq!(
+        affine_equality_feasibility(
+            &AffineExpr::term(source, 1).add(AffineExpr::constant(5)),
+            &AffineExpr::term(sink, 1),
+            &bounds,
+        ),
+        AffineFeasibility::NonEmpty
+    );
+}
+
+#[test]
+fn bounded_affine_feasibility_handles_conjunctive_domains() {
+    use starlight_compiler::mir::analysis::affine::{
+        AffineConstraint, AffineExpr, AffineFeasibility, AffineVariableBound,
+        affine_integer_set_feasibility,
+    };
+
+    let i = LocalId::from_raw(1);
+    let j = LocalId::from_raw(2);
+    let bounds = [
+        AffineVariableBound {
+            local: i,
+            lower: 0,
+            upper: 7,
+        },
+        AffineVariableBound {
+            local: j,
+            lower: 0,
+            upper: 7,
+        },
+    ];
+    let triangular = [
+        AffineConstraint::GreaterEqual(AffineExpr::term(j, 1).sub(AffineExpr::term(i, 1))),
+        AffineConstraint::Equality(
+            AffineExpr::term(i, 1)
+                .add(AffineExpr::term(j, 1))
+                .sub(AffineExpr::constant(3)),
+        ),
+    ];
+    assert_eq!(
+        affine_integer_set_feasibility(&triangular, &bounds),
+        AffineFeasibility::NonEmpty
+    );
+    assert_eq!(
+        affine_integer_set_feasibility(&triangular, &bounds[..1]),
+        AffineFeasibility::Unknown
+    );
+}
+
+#[test]
+fn bounded_affine_feasibility_fails_closed_on_dimension_limit() {
+    use starlight_compiler::mir::analysis::affine::{
+        AffineConstraint, AffineExpr, AffineFeasibility, AffineVariableBound,
+        affine_integer_set_feasibility,
+    };
+
+    let locals = (0..13).map(LocalId::from_raw).collect::<Vec<LocalId>>();
+    let expression = locals.iter().fold(AffineExpr::zero(), |sum, local| {
+        sum.add(AffineExpr::term(*local, 1))
+    });
+    let constraints = [AffineConstraint::Equality(expression)];
+    let bounds = locals
+        .iter()
+        .map(|local| AffineVariableBound {
+            local: *local,
+            lower: 0,
+            upper: 1,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        affine_integer_set_feasibility(&constraints, &bounds),
+        AffineFeasibility::Unknown
+    );
+}
+
+#[test]
 fn scev_lite_finds_i32_counted_loop_addrec() {
     let (function, induction) = counted_loop_function();
     let scev = ScevAnalysis::new(&function);

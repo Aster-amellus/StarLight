@@ -1,5 +1,6 @@
 pub mod affine;
 pub mod alias;
+mod bounded_integer;
 mod function_effects;
 pub mod loop_nest;
 pub mod loop_transition;

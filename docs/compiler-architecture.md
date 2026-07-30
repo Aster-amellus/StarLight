@@ -1269,8 +1269,11 @@ RISC-V backend: target-specific peephole and ABI lowering
   和 successor-row 初值共享同一代数判断；各 pass 仍分别证明非负性、控制关系
   与改写合法性，不从表达式形状推导变换许可。
   `LoopUnrollAndJam` 对每个被重排的 store/load lane 对
-  构造整数地址等式，并用系数 GCD 不整除常数项证明该等式无整数解；不能证明时
-  保守拒绝。该检查只提供充分的 no-alias 证明，不把 affine 表示本身当作重排许可。
+  构造整数地址等式。`affine_equality_feasibility` 先用系数 GCD 不整除常数项
+  做无界整数反证；所有变量具有有限界时，再交给最多 12 个变量、96 个约束和
+  4096 个搜索节点的有界整数求解器。求解结果为 `Empty / NonEmpty / Unknown`，
+  只有 `Empty` 可以证明无依赖；缺少边界、算术溢出或预算耗尽均保守拒绝。
+  该检查只提供充分的 no-alias 证明，不把 affine 表示本身当作重排许可。
   rewrite 使用共享的 scalar assignment 与 `BasicBlock::{goto,switch_bool}` 构造器，
   让 factor-four CFG 编排直接表达控制目标，不再重复展开 MIR 字段；
 - `LocalAccessCounts` 在 `mir::core::visit` 中统一统计 direct local 的函数级

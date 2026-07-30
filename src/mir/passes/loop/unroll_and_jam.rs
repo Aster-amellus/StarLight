@@ -4,7 +4,7 @@ use crate::error::CompileError;
 use crate::hir::ScalarType;
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::affine::{
-    AffineExpr, AffineMemoryAccess, AffineResolver, integer_equality_is_impossible,
+    AffineExpr, AffineFeasibility, AffineMemoryAccess, AffineResolver, affine_equality_feasibility,
     row_lane_access_pattern,
 };
 use crate::mir::analysis::alias::AliasFacts;
@@ -938,12 +938,14 @@ fn match_matrix_pattern(
     // source-level matrix spelling.
     for earlier_lane in 0..JAM_FACTOR {
         for later_lane in (earlier_lane + 1)..JAM_FACTOR {
-            if !integer_equality_is_impossible(
+            if affine_equality_feasibility(
                 &output
                     .offset()
                     .shift(outer_induction, i64::from(earlier_lane)),
                 &lane.offset().shift(outer_induction, i64::from(later_lane)),
-            ) {
+                &[],
+            ) != AffineFeasibility::Empty
+            {
                 return Err(Reject::Dependence);
             }
         }

@@ -6,6 +6,29 @@ use crate::mir::{
 };
 
 use super::DominatorTree;
+use super::bounded_integer::{
+    BoundedIntegerSystem, Feasibility as BoundedFeasibility, LinearConstraint,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AffineFeasibility {
+    Empty,
+    NonEmpty,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AffineVariableBound {
+    pub local: LocalId,
+    pub lower: i64,
+    pub upper: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AffineConstraint {
+    Equality(AffineExpr),
+    GreaterEqual(AffineExpr),
+}
 
 /// Integer affine expression of the form `constant + Σ coeff(local) * local`.
 ///
@@ -301,6 +324,84 @@ pub fn integer_equality_is_impossible(lhs: &AffineExpr, rhs: &AffineExpr) -> boo
         return difference.constant != 0;
     }
     difference.constant.unsigned_abs() % divisor != 0
+}
+
+/// Decides whether two affine expressions can be equal in one finite domain.
+///
+/// GCD divisibility is checked first and needs no variable bounds. The bounded
+/// solver is exact within its deterministic budget; missing bounds, arithmetic
+/// overflow, or budget exhaustion return `Unknown`. Transformations must use
+/// only `Empty` as a proof that reordering two accesses is legal.
+pub fn affine_equality_feasibility(
+    lhs: &AffineExpr,
+    rhs: &AffineExpr,
+    bounds: &[AffineVariableBound],
+) -> AffineFeasibility {
+    if integer_equality_is_impossible(lhs, rhs) {
+        return AffineFeasibility::Empty;
+    }
+    let difference = lhs.clone().sub(rhs.clone());
+    affine_integer_set_feasibility(&[AffineConstraint::Equality(difference)], bounds)
+}
+
+/// Decides the integer feasibility of a finite conjunction of affine
+/// equalities and `>= 0` inequalities.
+pub fn affine_integer_set_feasibility(
+    constraints: &[AffineConstraint],
+    bounds: &[AffineVariableBound],
+) -> AffineFeasibility {
+    if constraints.iter().any(|constraint| match constraint {
+        AffineConstraint::Equality(expression) | AffineConstraint::GreaterEqual(expression) => {
+            expression.overflowed()
+        }
+    }) {
+        return AffineFeasibility::Unknown;
+    }
+    let mut variables = constraints
+        .iter()
+        .flat_map(|constraint| match constraint {
+            AffineConstraint::Equality(expression) | AffineConstraint::GreaterEqual(expression) => {
+                expression.locals()
+            }
+        })
+        .collect::<Vec<_>>();
+    variables.sort_by_key(|local| local.raw());
+    variables.dedup();
+    let mut variable_bounds = Vec::with_capacity(variables.len());
+    for local in &variables {
+        let Some(bound) = bounds.iter().find(|bound| bound.local == *local) else {
+            return AffineFeasibility::Unknown;
+        };
+        variable_bounds.push((i128::from(bound.lower), i128::from(bound.upper)));
+    }
+    let constraints = constraints
+        .iter()
+        .map(|constraint| {
+            let expression = match constraint {
+                AffineConstraint::Equality(expression)
+                | AffineConstraint::GreaterEqual(expression) => expression,
+            };
+            let coefficients = variables
+                .iter()
+                .map(|local| i128::from(expression.coeff(*local)))
+                .collect();
+            match constraint {
+                AffineConstraint::Equality(_) => LinearConstraint::equality(
+                    coefficients,
+                    i128::from(expression.constant_value()),
+                ),
+                AffineConstraint::GreaterEqual(_) => LinearConstraint::greater_equal(
+                    coefficients,
+                    i128::from(expression.constant_value()),
+                ),
+            }
+        })
+        .collect();
+    match BoundedIntegerSystem::new(variable_bounds, constraints).feasibility() {
+        BoundedFeasibility::Empty => AffineFeasibility::Empty,
+        BoundedFeasibility::NonEmpty => AffineFeasibility::NonEmpty,
+        BoundedFeasibility::Unknown => AffineFeasibility::Unknown,
+    }
 }
 
 fn flatten_place(
