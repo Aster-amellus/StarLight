@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use crate::hir::{ConstValue, ScalarType};
-use crate::mir::core::visit::statement_defines_local;
+use crate::mir::core::visit::{reaching_local_rvalue, statement_defines_local};
 use crate::mir::{
     BasicBlock, LocalId, MirBinaryOp, MirFunction, MirUnaryOp, Operand, Place, Rvalue, Statement,
 };
@@ -156,6 +156,109 @@ pub fn assigned_i32_add_const(statement: &Statement) -> Option<(LocalId, LocalId
         .zip(operand_const_i32(rhs))
         .or_else(|| copied_local(rhs).zip(operand_const_i32(lhs)))
         .map(|(base, amount)| (destination, base, amount))
+}
+
+/// One i32 comparison reached through block-local copies and boolean-zero
+/// wrappers.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ResolvedI32Comparison<'a> {
+    pub(crate) destination: LocalId,
+    pub(crate) statement_index: usize,
+    pub(crate) rvalue: &'a Rvalue,
+    pub(crate) inverted: bool,
+    pub(crate) has_inverting_wrapper: bool,
+}
+
+/// Resolves the comparison value consumed by an operand at block end.
+///
+/// Definitions are followed from each exact use boundary, so a later
+/// reassignment cannot be mistaken for the value consumed by a branch.
+/// `accept_local` lets clients reject address-exposed or otherwise unstable
+/// locals without duplicating the definition-chain parser.
+pub(crate) fn resolve_i32_comparison<'a>(
+    block: &'a BasicBlock,
+    operand: &Operand,
+    mut accept_local: impl FnMut(LocalId) -> bool,
+) -> Option<ResolvedI32Comparison<'a>> {
+    resolve_i32_comparison_local(
+        block,
+        copied_local(operand)?,
+        block.statements.len(),
+        &mut accept_local,
+    )
+}
+
+fn resolve_i32_comparison_local<'a>(
+    block: &'a BasicBlock,
+    local: LocalId,
+    before: usize,
+    accept_local: &mut impl FnMut(LocalId) -> bool,
+) -> Option<ResolvedI32Comparison<'a>> {
+    if !accept_local(local) {
+        return None;
+    }
+    let (statement_index, rvalue) = reaching_local_rvalue(block, local, before)?;
+    if let Rvalue::Use(source) = rvalue {
+        return resolve_i32_comparison_local(
+            block,
+            copied_local(source)?,
+            statement_index,
+            accept_local,
+        );
+    }
+    if let Some((source, wrapper_inverts)) = i32_boolean_zero_wrapper(rvalue) {
+        if let Some(mut comparison) =
+            resolve_i32_comparison_local(block, source, statement_index, accept_local)
+        {
+            comparison.inverted ^= wrapper_inverts;
+            comparison.has_inverting_wrapper |= wrapper_inverts;
+            return Some(comparison);
+        }
+    }
+    is_i32_comparison(rvalue).then_some(ResolvedI32Comparison {
+        destination: local,
+        statement_index,
+        rvalue,
+        inverted: false,
+        has_inverting_wrapper: false,
+    })
+}
+
+fn is_i32_comparison(rvalue: &Rvalue) -> bool {
+    matches!(
+        rvalue,
+        Rvalue::Binary {
+            op:
+                MirBinaryOp::Eq
+                | MirBinaryOp::Ne
+                | MirBinaryOp::Lt
+                | MirBinaryOp::Le
+                | MirBinaryOp::Gt
+                | MirBinaryOp::Ge,
+            lhs,
+            rhs,
+            ty: ScalarType::I32,
+        } if !matches!(lhs, Operand::Move(_)) && !matches!(rhs, Operand::Move(_))
+    )
+}
+
+fn i32_boolean_zero_wrapper(rvalue: &Rvalue) -> Option<(LocalId, bool)> {
+    let Rvalue::Binary {
+        op,
+        lhs,
+        rhs,
+        ty: ScalarType::I32,
+    } = rvalue
+    else {
+        return None;
+    };
+    if !matches!(op, MirBinaryOp::Eq | MirBinaryOp::Ne) {
+        return None;
+    }
+    let source = copied_local(lhs)
+        .filter(|_| operand_const_i32(rhs) == Some(0))
+        .or_else(|| copied_local(rhs).filter(|_| operand_const_i32(lhs) == Some(0)))?;
+    Some((source, *op == MirBinaryOp::Eq))
 }
 
 pub fn last_direct_i32_const_assignment(block: &BasicBlock, local: LocalId) -> Option<i32> {

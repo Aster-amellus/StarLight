@@ -5,7 +5,7 @@ use crate::mir::analysis::alias::explicitly_addressed_locals;
 use crate::mir::analysis::range::{IntRangeFact, RangeFacts};
 use crate::mir::analysis::scev::{ScevAnalysis, ScevValue};
 use crate::mir::analysis::{Cfg, NaturalLoop};
-use crate::mir::core::expr::{operand_const_i32, operand_local};
+use crate::mir::core::expr::{operand_const_i32, operand_local, resolve_i32_comparison};
 use crate::mir::core::visit::reaching_local_rvalue;
 use crate::mir::{
     BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Statement,
@@ -155,8 +155,9 @@ fn guard_proves_minimum_trips(
     if address_taken.contains(&induction) {
         return false;
     }
-    let Some((comparison_index, comparison)) =
-        resolve_switch_comparison(block, discr, &address_taken)
+    let Some(comparison) =
+        resolve_i32_comparison(block, discr, |local| !address_taken.contains(&local))
+            .filter(|comparison| !comparison.has_inverting_wrapper)
     else {
         return false;
     };
@@ -165,8 +166,8 @@ fn guard_proves_minimum_trips(
     };
     comparison_proves_minimum_trips(
         block,
-        comparison,
-        comparison_index,
+        comparison.rvalue,
+        comparison.statement_index,
         state,
         induction,
         &address_taken,
@@ -252,69 +253,6 @@ fn has_unique_exit(
         );
     }
     exits == [(guard, exit)]
-}
-
-/// Resolves the canonical `cmp; ne cmp, 0; switch` chain without accepting an
-/// inverted condition. Definitions are followed backwards from each use, so a
-/// later reassignment cannot be mistaken for the value consumed by the guard.
-fn resolve_switch_comparison<'a>(
-    block: &'a BasicBlock,
-    discr: &Operand,
-    address_taken: &HashSet<LocalId>,
-) -> Option<(usize, &'a Rvalue)> {
-    let Operand::Copy(place) = discr else {
-        return None;
-    };
-    let Place::Local(local) = place.as_ref() else {
-        return None;
-    };
-    resolve_comparison_local(block, *local, block.statements.len(), address_taken)
-}
-
-fn resolve_comparison_local<'a>(
-    block: &'a BasicBlock,
-    local: LocalId,
-    before: usize,
-    address_taken: &HashSet<LocalId>,
-) -> Option<(usize, &'a Rvalue)> {
-    if address_taken.contains(&local) {
-        return None;
-    }
-    let (definition_index, rvalue) = reaching_local_rvalue(block, local, before)?;
-
-    if matches!(
-        rvalue,
-        Rvalue::Binary {
-            op: MirBinaryOp::Lt,
-            ty: ScalarType::I32,
-            ..
-        }
-    ) {
-        return Some((definition_index, rvalue));
-    }
-    if let Rvalue::Use(Operand::Copy(source)) = rvalue {
-        let Place::Local(source) = source.as_ref() else {
-            return None;
-        };
-        return resolve_comparison_local(block, *source, definition_index, address_taken);
-    }
-    let Rvalue::Binary {
-        op: MirBinaryOp::Ne,
-        lhs,
-        rhs,
-        ty: ScalarType::I32,
-    } = rvalue
-    else {
-        return None;
-    };
-    let source = if operand_const_i32(rhs) == Some(0) {
-        operand_local(lhs)
-    } else if operand_const_i32(lhs) == Some(0) {
-        operand_local(rhs)
-    } else {
-        None
-    }?;
-    resolve_comparison_local(block, source, definition_index, address_taken)
 }
 
 /// Resolves only definitions that execute before the comparison in the guard

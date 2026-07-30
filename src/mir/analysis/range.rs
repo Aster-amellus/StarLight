@@ -1,4 +1,5 @@
 use crate::hir::{ConstValue, ScalarType};
+use crate::mir::core::expr::resolve_i32_comparison;
 use crate::mir::core::visit::reaching_local_rvalue;
 use crate::mir::{
     BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirUnaryOp, Operand, Place,
@@ -492,21 +493,32 @@ fn successor_states(block: &BasicBlock, state: &RangeState) -> Vec<(BasicBlockId
             }
             let mut false_state = state.clone();
             let mut true_state = state.clone();
-            if let Some(condition) = resolve_switch_condition(block, discr, state) {
+            if let Some(condition) =
+                resolve_i32_comparison(block, discr, |local| state.local_is_trackable(local))
+                    .filter(|condition| {
+                        comparison_inputs_stable(
+                            block,
+                            condition.statement_index,
+                            condition.destination,
+                            condition.rvalue,
+                            state,
+                        )
+                    })
+            {
                 let (comparison_false_state, comparison_true_state) = if condition.inverted {
                     (&mut true_state, &mut false_state)
                 } else {
                     (&mut false_state, &mut true_state)
                 };
                 refine_comparison(
-                    condition.comparison,
+                    condition.rvalue,
                     &mut *comparison_false_state,
                     &mut *comparison_true_state,
                 );
                 refine_power_of_two_divisibility(
                     block,
-                    condition.comparison_index,
-                    condition.comparison,
+                    condition.statement_index,
+                    condition.rvalue,
                     &mut *comparison_false_state,
                     &mut *comparison_true_state,
                 );
@@ -536,130 +548,6 @@ fn successor_states(block: &BasicBlock, state: &RangeState) -> Vec<(BasicBlockId
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct ResolvedSwitchCondition<'a> {
-    comparison: &'a Rvalue,
-    comparison_index: usize,
-    inverted: bool,
-}
-
-/// Resolves the block-local boolean wrappers feeding a `SwitchBool`.
-///
-/// The statement index is part of the value identity: following a copy from
-/// its use point must find the last definition *before that use*, not a later
-/// reassignment of the same local.  The final comparison's inputs must also
-/// remain unchanged until the terminator because `RangeState` describes their
-/// values at the end of the block.
-fn resolve_switch_condition<'a>(
-    block: &'a BasicBlock,
-    discr: &Operand,
-    state: &RangeState,
-) -> Option<ResolvedSwitchCondition<'a>> {
-    let Operand::Copy(place) = discr else {
-        return None;
-    };
-    let Place::Local(discr_local) = place.as_ref() else {
-        return None;
-    };
-    resolve_condition_local(block, *discr_local, block.statements.len(), state)
-}
-
-fn resolve_condition_local<'a>(
-    block: &'a BasicBlock,
-    local: LocalId,
-    before: usize,
-    state: &RangeState,
-) -> Option<ResolvedSwitchCondition<'a>> {
-    if !state.local_is_trackable(local) {
-        return None;
-    }
-    let (definition_index, rvalue) = reaching_local_rvalue(block, local, before)?;
-    resolve_condition_rvalue(block, definition_index, local, rvalue, state)
-}
-
-fn resolve_condition_rvalue<'a>(
-    block: &'a BasicBlock,
-    definition_index: usize,
-    definition_local: LocalId,
-    rvalue: &'a Rvalue,
-    state: &RangeState,
-) -> Option<ResolvedSwitchCondition<'a>> {
-    if let Rvalue::Use(Operand::Copy(place)) = rvalue {
-        let Place::Local(source) = place.as_ref() else {
-            return None;
-        };
-        return resolve_condition_local(block, *source, definition_index, state);
-    }
-
-    if let Some((source, wrapper_inverts)) = boolean_zero_wrapper(rvalue) {
-        // PERF: HIR boolean normalization commonly produces
-        // `cmp; normalized = ne cmp, 0; switch normalized`.  Peeling that
-        // bounded, straight-line chain lets the existing RangeFacts consumer
-        // prove non-negativity and replace hot signed power-of-two remainder
-        // sequences with one `andi`, without adding a new scalar rewrite.
-        if let Some(mut condition) = resolve_condition_local(block, source, definition_index, state)
-        {
-            condition.inverted ^= wrapper_inverts;
-            return Some(condition);
-        }
-    }
-
-    is_refinable_comparison(rvalue)
-        .then(|| ResolvedSwitchCondition {
-            comparison: rvalue,
-            comparison_index: definition_index,
-            inverted: false,
-        })
-        .filter(|_| {
-            comparison_inputs_stable(block, definition_index, definition_local, rvalue, state)
-        })
-}
-
-fn boolean_zero_wrapper(rvalue: &Rvalue) -> Option<(LocalId, bool)> {
-    let Rvalue::Binary {
-        op,
-        lhs,
-        rhs,
-        ty: ScalarType::I32,
-    } = rvalue
-    else {
-        return None;
-    };
-    if !matches!(op, MirBinaryOp::Eq | MirBinaryOp::Ne) {
-        return None;
-    }
-    let source = match (copy_local_operand(lhs), operand_const_i32(rhs)) {
-        (Some(local), Some(0)) => Some(local),
-        _ => match (operand_const_i32(lhs), copy_local_operand(rhs)) {
-            (Some(0), Some(local)) => Some(local),
-            _ => None,
-        },
-    }?;
-    Some((source, *op == MirBinaryOp::Eq))
-}
-
-fn is_refinable_comparison(rvalue: &Rvalue) -> bool {
-    let Rvalue::Binary {
-        op,
-        lhs,
-        rhs,
-        ty: ScalarType::I32,
-    } = rvalue
-    else {
-        return false;
-    };
-    matches!(
-        op,
-        MirBinaryOp::Eq
-            | MirBinaryOp::Ne
-            | MirBinaryOp::Lt
-            | MirBinaryOp::Le
-            | MirBinaryOp::Gt
-            | MirBinaryOp::Ge
-    ) && !matches!(lhs, Operand::Move(_))
-        && !matches!(rhs, Operand::Move(_))
-}
-
 fn comparison_inputs_stable(
     block: &BasicBlock,
     definition_index: usize,
@@ -678,21 +566,10 @@ fn comparison_inputs_stable(
                 && local != definition_local
                 && !block.statements[definition_index + 1..]
                     .iter()
-                    .any(|statement| statement_directly_defines_local(statement, local))
+                    .any(|statement| {
+                        crate::mir::core::visit::statement_defines_local(statement, local)
+                    })
         })
-}
-
-fn statement_directly_defines_local(statement: &Statement, local: LocalId) -> bool {
-    matches!(
-        statement,
-        Statement::Assign {
-            place: Place::Local(destination),
-            ..
-        } | Statement::ZeroInit {
-            place: Place::Local(destination),
-            ..
-        } if *destination == local
-    )
 }
 
 fn copy_local_operand(operand: &Operand) -> Option<LocalId> {
@@ -760,7 +637,7 @@ fn refine_power_of_two_divisibility(
     }
     if block.statements[remainder_index + 1..]
         .iter()
-        .any(|statement| statement_directly_defines_local(statement, *dividend))
+        .any(|statement| crate::mir::core::visit::statement_defines_local(statement, *dividend))
     {
         return;
     }
