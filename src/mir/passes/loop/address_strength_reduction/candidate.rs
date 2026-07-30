@@ -1,11 +1,14 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::hir::ScalarType;
+use crate::error::CompileError;
+use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::scev::ScevAnalysis;
 use crate::mir::analysis::{DominatorTree, NaturalLoop};
 use crate::mir::core::expr::copy_local;
 use crate::mir::core::visit::{PlaceContext, visit_statement_places};
-use crate::mir::{LocalId, MirFunction, Operand, Place, Rvalue, Statement};
+use crate::mir::{
+    BasicBlockId, LocalId, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Statement,
+};
 
 use super::affine_index::{
     AffineIndex, affine_operand, base_is_loop_invariant, prefixed_base_place,
@@ -44,6 +47,21 @@ pub(super) struct AffineAddressStream {
     pub residual_stride: usize,
     pub element: ScalarType,
     pub nested_prefixed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct RuntimeStrideStream {
+    pub target: Place,
+    pub base: Place,
+    pub stride: usize,
+    pub element: ScalarType,
+    pub scale: Operand,
+    pub prefix: Option<Operand>,
+}
+
+struct RuntimeIndex {
+    scale: Operand,
+    prefix: Option<Operand>,
 }
 
 /// The unique profitability proof that admits an address cursor.
@@ -551,5 +569,196 @@ fn place_is_loop_invariant(
         Place::Local(local) => *local != induction && !def_counts.contains_key(local),
         Place::Global(_) => true,
         Place::Deref(_) | Place::Index { .. } => false,
+    }
+}
+
+pub(super) fn runtime_stride_streams(
+    function: &MirFunction,
+    natural_loop: &NaturalLoop,
+    induction: LocalId,
+    induction_step: i32,
+    def_counts: &HashMap<LocalId, usize>,
+) -> Result<Vec<RuntimeStrideStream>, CompileError> {
+    if induction_step != 1 {
+        return Ok(Vec::new());
+    }
+    let defs = runtime_local_defs(function, &natural_loop.blocks, def_counts)?;
+    let mut streams = BTreeMap::<Place, RuntimeStrideStream>::new();
+    for block_id in &natural_loop.blocks {
+        let block = function
+            .blocks
+            .get(*block_id)
+            .ok_or_else(|| CompileError::new("internal error: invalid runtime-stride block"))?;
+        for statement in &block.statements {
+            visit_statement_places(statement, &mut |place, _| {
+                let Some(stream) = runtime_stride_stream(place, induction, def_counts, &defs)
+                else {
+                    return;
+                };
+                streams.entry(stream.target.clone()).or_insert(stream);
+            });
+        }
+    }
+    Ok(streams.into_values().take(2).collect())
+}
+
+fn runtime_local_defs<'a>(
+    function: &'a MirFunction,
+    loop_blocks: &[BasicBlockId],
+    def_counts: &HashMap<LocalId, usize>,
+) -> Result<HashMap<LocalId, &'a Rvalue>, CompileError> {
+    let mut defs = HashMap::new();
+    for block_id in loop_blocks {
+        let block = function
+            .blocks
+            .get(*block_id)
+            .ok_or_else(|| CompileError::new("internal error: invalid runtime-stride block"))?;
+        for statement in &block.statements {
+            if let Statement::Assign {
+                place: Place::Local(local),
+                rvalue,
+            } = statement
+            {
+                if def_counts.get(local).copied() == Some(1) {
+                    defs.insert(*local, rvalue);
+                }
+            }
+        }
+    }
+    Ok(defs)
+}
+
+fn runtime_stride_stream(
+    place: &Place,
+    induction: LocalId,
+    def_counts: &HashMap<LocalId, usize>,
+    defs: &HashMap<LocalId, &Rvalue>,
+) -> Option<RuntimeStrideStream> {
+    let Place::Index {
+        base,
+        index,
+        stride,
+        element,
+    } = place
+    else {
+        return None;
+    };
+    if !base_is_loop_invariant(base, induction, def_counts) {
+        return None;
+    }
+    let index = runtime_index(index, induction, def_counts, defs, &mut HashSet::new())?;
+    Some(RuntimeStrideStream {
+        target: place.clone(),
+        base: *base.clone(),
+        stride: *stride,
+        element: *element,
+        scale: index.scale,
+        prefix: index.prefix,
+    })
+}
+
+fn runtime_index(
+    operand: &Operand,
+    induction: LocalId,
+    def_counts: &HashMap<LocalId, usize>,
+    defs: &HashMap<LocalId, &Rvalue>,
+    visiting: &mut HashSet<LocalId>,
+) -> Option<RuntimeIndex> {
+    let Operand::Copy(place) = operand else {
+        return None;
+    };
+    let Place::Local(local) = place.as_ref() else {
+        return None;
+    };
+    if !visiting.insert(*local) {
+        return None;
+    }
+    let result = defs.get(local).and_then(|rvalue| match rvalue {
+        Rvalue::Use(source) => runtime_index(source, induction, def_counts, defs, visiting),
+        Rvalue::Binary {
+            op: MirBinaryOp::Mul,
+            lhs,
+            rhs,
+            ty: ScalarType::I32,
+        } => runtime_product(lhs, rhs, induction, def_counts),
+        Rvalue::Binary {
+            op: MirBinaryOp::Add,
+            lhs,
+            rhs,
+            ty: ScalarType::I32,
+        } => runtime_sum(lhs, rhs, induction, def_counts, defs, visiting),
+        Rvalue::Binary { .. }
+        | Rvalue::Unary { .. }
+        | Rvalue::Cast { .. }
+        | Rvalue::AddressOf(_)
+        | Rvalue::Load(_) => None,
+    });
+    visiting.remove(local);
+    result
+}
+
+fn runtime_product(
+    lhs: &Operand,
+    rhs: &Operand,
+    induction: LocalId,
+    def_counts: &HashMap<LocalId, usize>,
+) -> Option<RuntimeIndex> {
+    let scale = if operand_is_local(lhs, induction)
+        && runtime_operand_is_invariant(rhs, induction, def_counts)
+    {
+        rhs
+    } else if operand_is_local(rhs, induction)
+        && runtime_operand_is_invariant(lhs, induction, def_counts)
+    {
+        lhs
+    } else {
+        return None;
+    };
+    Some(RuntimeIndex {
+        scale: scale.clone(),
+        prefix: None,
+    })
+}
+
+fn runtime_sum(
+    lhs: &Operand,
+    rhs: &Operand,
+    induction: LocalId,
+    def_counts: &HashMap<LocalId, usize>,
+    defs: &HashMap<LocalId, &Rvalue>,
+    visiting: &mut HashSet<LocalId>,
+) -> Option<RuntimeIndex> {
+    let lhs_index = runtime_index(lhs, induction, def_counts, defs, visiting);
+    let rhs_index = runtime_index(rhs, induction, def_counts, defs, visiting);
+    match (lhs_index, rhs_index) {
+        (Some(mut index), None) if runtime_operand_is_invariant(rhs, induction, def_counts) => {
+            index.prefix = Some(rhs.clone());
+            Some(index)
+        }
+        (None, Some(mut index)) if runtime_operand_is_invariant(lhs, induction, def_counts) => {
+            index.prefix = Some(lhs.clone());
+            Some(index)
+        }
+        _ => None,
+    }
+}
+
+fn operand_is_local(operand: &Operand, local: LocalId) -> bool {
+    matches!(operand, Operand::Copy(place) if place.as_ref() == &Place::Local(local))
+}
+
+fn runtime_operand_is_invariant(
+    operand: &Operand,
+    induction: LocalId,
+    def_counts: &HashMap<LocalId, usize>,
+) -> bool {
+    match operand {
+        Operand::Const(ConstValue::I32(_)) => true,
+        Operand::Copy(place) => match place.as_ref() {
+            Place::Local(local) => *local != induction && !def_counts.contains_key(local),
+            Place::Global(_) => true,
+            Place::Deref(_) | Place::Index { .. } => false,
+        },
+        Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => false,
     }
 }

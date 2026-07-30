@@ -6,8 +6,6 @@ mod candidate;
 mod legality;
 #[path = "address_strength_reduction/rewrite.rs"]
 mod rewrite;
-#[path = "address_strength_reduction/runtime_stride.rs"]
-mod runtime_stride;
 
 use crate::error::CompileError;
 use crate::mir::analysis::range::RangeFacts;
@@ -247,8 +245,8 @@ fn optimize_loop(
             // preheader pointer seed and latch increment. Candidate admission
             // requires repeated use, an independently profitable nested
             // strided stream, or a tightly bounded co-walking/fill cohort;
-            // runtime-stride recurrences are handled by the separate pass
-            // immediately below.
+            // runtime-stride recurrences are collected after refreshing facts
+            // from this rewrite.
             let rewrite_stats = rewrite::apply(
                 function,
                 natural_loop,
@@ -289,13 +287,19 @@ fn optimize_loop(
         // runtime-stride recognizer must consume facts from the current MIR,
         // not the snapshot that preceded that rewrite.
         let runtime_stride_def_counts = loop_local_def_counts(function, &loop_blocks)?;
-        let runtime_stride_applied = runtime_stride::apply(
+        let runtime_stride_streams = candidate::runtime_stride_streams(
+            function,
+            natural_loop,
+            induction.local,
+            induction.step,
+            &runtime_stride_def_counts,
+        )?;
+        let runtime_stride_applied = rewrite::apply_runtime_stride(
             function,
             natural_loop,
             preheader,
             induction.local,
-            induction.step,
-            &runtime_stride_def_counts,
+            runtime_stride_streams,
         )?;
         if runtime_stride_applied > 0 {
             counters.add("runtime_stride_candidates_applied", runtime_stride_applied);

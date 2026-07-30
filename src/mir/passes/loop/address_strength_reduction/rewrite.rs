@@ -4,16 +4,18 @@ use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::affine::{AffineExpr, AffineResolver};
 use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
-use crate::mir::core::expr::copy_local;
+use crate::mir::core::expr::{binary_i32, copy_local};
 use crate::mir::core::loop_facts::loop_local_def_counts;
 use crate::mir::core::visit::{visit_statement_place_roots_mut, visit_statement_use_locals};
 use crate::mir::{
-    BasicBlockId, LocalId, LocalKind, MirFunction, MirType, Operand, Place, Rvalue, Statement,
+    BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, MirType, Operand, Place, Rvalue,
+    Statement,
 };
 
 use super::affine_index::AffineIndex;
 use super::candidate::{
-    AffineAddressStream, Candidate, CursorAdmission, Induction, normalized_address_stream,
+    AffineAddressStream, Candidate, CursorAdmission, Induction, RuntimeStrideStream,
+    normalized_address_stream,
 };
 
 pub(super) struct AddressStrengthReductionPlan {
@@ -209,6 +211,111 @@ pub(super) fn apply(
         streaming_store_candidates_retained,
         shadowed_cursor_candidates_pruned: prepared.shadowed_cursor_candidates_pruned,
     })
+}
+
+pub(super) fn apply_runtime_stride(
+    function: &mut MirFunction,
+    natural_loop: &NaturalLoop,
+    preheader: BasicBlockId,
+    induction: LocalId,
+    streams: Vec<RuntimeStrideStream>,
+) -> Result<usize, CompileError> {
+    let Some(latch) = natural_loop.unique_latch() else {
+        return Ok(0);
+    };
+    let cursors = streams
+        .into_iter()
+        .map(|stream| {
+            let ptr = function.push_named_temp(
+                "idx.runtime.ptr",
+                MirType::Pointer {
+                    pointee: stream.element,
+                },
+            );
+            (stream, ptr)
+        })
+        .collect::<Vec<_>>();
+
+    let mut seeds = Vec::new();
+    for (stream, ptr) in &cursors {
+        let scaled = function.push_named_temp("idx.runtime.scale", MirType::I32);
+        seeds.push(Statement::Assign {
+            place: Place::Local(scaled),
+            rvalue: binary_i32(
+                MirBinaryOp::Mul,
+                copy_local(induction),
+                stream.scale.clone(),
+            ),
+        });
+        let index = if let Some(prefix) = &stream.prefix {
+            let index = function.push_named_temp("idx.runtime.index", MirType::I32);
+            seeds.push(Statement::Assign {
+                place: Place::Local(index),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(scaled), prefix.clone()),
+            });
+            copy_local(index)
+        } else {
+            copy_local(scaled)
+        };
+        seeds.push(Statement::Assign {
+            place: Place::Local(*ptr),
+            rvalue: Rvalue::AddressOf(Place::Index {
+                base: Box::new(stream.base.clone()),
+                index,
+                stride: stream.stride,
+                element: stream.element,
+            }),
+        });
+    }
+    function
+        .blocks
+        .get_mut(preheader)
+        .ok_or_else(|| CompileError::new("internal error: invalid runtime-stride preheader"))?
+        .statements
+        .extend(seeds);
+
+    let pointers = cursors
+        .iter()
+        .map(|(stream, ptr)| (stream.target.clone(), *ptr))
+        .collect::<BTreeMap<_, _>>();
+    for block_id in &natural_loop.blocks {
+        let Some(block) = function.blocks.get_mut(*block_id) else {
+            continue;
+        };
+        for statement in &mut block.statements {
+            visit_statement_place_roots_mut(statement, &mut |place, _| {
+                rewrite_exact_place(place, &pointers);
+            });
+        }
+    }
+
+    let block = function
+        .blocks
+        .get_mut(latch)
+        .ok_or_else(|| CompileError::new("internal error: invalid runtime-stride latch"))?;
+    for (stream, ptr) in &cursors {
+        block.statements.push(Statement::Assign {
+            place: Place::Local(*ptr),
+            rvalue: Rvalue::AddressOf(Place::Index {
+                base: Box::new(Place::Deref(*ptr)),
+                index: stream.scale.clone(),
+                stride: stream.stride,
+                element: stream.element,
+            }),
+        });
+    }
+    Ok(cursors.len())
+}
+
+fn rewrite_exact_place(place: &mut Place, pointers: &BTreeMap<Place, LocalId>) {
+    if let Some(ptr) = pointers.get(place) {
+        *place = Place::Deref(*ptr);
+    } else if let Place::Index { base, index, .. } = place {
+        rewrite_exact_place(base, pointers);
+        if let Operand::Copy(place) | Operand::Move(place) = index {
+            rewrite_exact_place(place, pointers);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
