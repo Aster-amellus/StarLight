@@ -511,3 +511,12 @@ relative instruction-order constraints, unique definitions, exact copy use,
 pointer width, and reaching initializer. All 23 cursor tests and all 134
 backend tests pass, while all 60 verifier-enabled performance assemblies and
 pass counters match `0652ee2`. Production Rust is 52,666 code lines by `cloc`.
+
+The Machine control-recurrence tranche likewise models the scalar IV as one
+zero-seeded `current -> next -> latch-copy` recurrence. A typed branch role
+states whether the loop guard consumes `current` or `next`; each role retains
+its exact use set while sharing definition, instruction-order, reaching-seed,
+and type proofs. Dynamic scaled bounds and constant trip displacements also
+share one pointer-width-preserving end-address builder. All 23 cursor tests
+pass, and all 60 verifier-enabled performance assemblies and pass counters
+match `b20b61b`. Production Rust is 52,650 code lines by `cloc`.
