@@ -13,6 +13,7 @@ use crate::mir::core::expr::{
     copied_local, copy_local, local_is_plain_i32, operand_const_i32 as i32_constant,
 };
 use crate::mir::core::liveness::{loop_integer_pressure_fits, peak_integer_pressure};
+use crate::mir::core::loop_facts::LoopRewriteBoundaryError;
 use crate::mir::core::loop_shape::{
     CountedLoop, GROUPED_LANE_COUNT, GROUPED_LANE_STEP, GroupedLaneIndices, JammedLoopControl,
     LoopConditionForm, MultiplyAddReduction, analyze_square_counted_loop_nest,
@@ -274,18 +275,12 @@ fn match_candidate(
         reduction.accumulate_temp,
         *inner_update_temp,
     ]);
-    if lane_private
-        .iter()
-        .any(|local| outer_values.is_address_exposed(*local))
-    {
-        return Err(Reject::AddressTaken);
-    }
-    if lane_private
-        .iter()
-        .any(|local| outer_values.is_observable_at(*local, outer_guard.exit))
-    {
-        return Err(Reject::ScalarShape);
-    }
+    let boundary = outer_values
+        .scalar_remainder_contract(lane_private, outer_guard.exit)
+        .map_err(|error| match error {
+            LoopRewriteBoundaryError::AddressExposed(_) => Reject::AddressTaken,
+            LoopRewriteBoundaryError::Output(_) => Reject::ScalarShape,
+        })?;
 
     let mut mandatory_distinct = vec![
         outer_guard.induction,
@@ -341,6 +336,7 @@ fn match_candidate(
             &inner_guard,
             inner_initializers,
             latch.update_temp,
+            boundary,
         )
         .ok_or(Reject::ControlShape)?,
         accumulator,

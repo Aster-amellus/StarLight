@@ -7,7 +7,7 @@ use crate::mir::core::expr::{
     assign_copy, assign_i32_add_const, assigned_copy, assigned_i32_const, copied_local, copy_local,
     operand_const_i32 as operand_i32,
 };
-use crate::mir::core::loop_facts::{LoopRegion, LoopValueContract};
+use crate::mir::core::loop_facts::{LoopRegion, LoopValueContract, ScalarRemainderContract};
 use crate::mir::core::visit::{
     LocalAccessCounts, reaching_local_rvalue, statement_def_place, statement_defines_local,
 };
@@ -204,6 +204,7 @@ impl JammedLoopControl {
         inner: &CountedLoop,
         inner_initializers: Vec<Statement>,
         outer_update_temp: LocalId,
+        _boundary: ScalarRemainderContract,
     ) -> Option<Self> {
         let inner_condition_statements = function.blocks.get(inner.header)?.statements.clone();
         Some(Self {

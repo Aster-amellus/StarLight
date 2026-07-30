@@ -289,12 +289,12 @@ fn match_reduction_candidate(
     // path leaves the original locals holding lane zero, whereas scalar
     // execution would leave them holding the last lane. Reject the transform
     // when any such final value is observable after the outer loop.
-    if [accumulator, body.product, body.accumulate_temp]
-        .into_iter()
-        .any(|local| outer_values.is_observable_at(local, outer_guard.exit))
-    {
-        return Err(Reject::ScalarShape);
-    }
+    let boundary = outer_values
+        .scalar_remainder_contract(
+            [accumulator, body.product, body.accumulate_temp],
+            outer_guard.exit,
+        )
+        .map_err(|_| Reject::ScalarShape)?;
 
     let matrix = match_matrix_pattern(
         analyses.alias(),
@@ -340,6 +340,7 @@ fn match_reduction_candidate(
             &inner_guard,
             inner_initializers,
             latch.update_temp,
+            boundary,
         )
         .ok_or(Reject::ControlShape)?,
         accumulator,
@@ -449,12 +450,9 @@ fn match_pointwise_candidate(
         .exclusive_induction_update_temp(function)
         .ok_or(Reject::LatchShape)?;
 
-    if [body.product, body.result, body.address]
-        .into_iter()
-        .any(|local| outer_values.is_observable_at(local, outer_guard.exit))
-    {
-        return Err(Reject::ScalarShape);
-    }
+    let boundary = outer_values
+        .scalar_remainder_contract([body.product, body.result, body.address], outer_guard.exit)
+        .map_err(|_| Reject::ScalarShape)?;
 
     let pointwise = match_pointwise_matrix_pattern(
         analyses.alias(),
@@ -507,6 +505,7 @@ fn match_pointwise_candidate(
             &inner_guard,
             inner_initializers,
             outer_update_temp,
+            boundary,
         )
         .ok_or(Reject::ControlShape)?,
         product: body.product,

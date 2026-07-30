@@ -61,6 +61,21 @@ pub struct LoopOutput {
     exits: Vec<BasicBlockId>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoopRewriteBoundaryError {
+    AddressExposed(LocalId),
+    Output(LocalId),
+}
+
+/// Proof token for a rewrite that retains the original scalar loop as its
+/// zero-trip and remainder path.
+///
+/// The token can be constructed only when every lane-private value is closed
+/// within the rewritten region. All other carried values and outputs continue
+/// through the untouched scalar path, which provides their original exit
+/// definitions.
+pub(crate) struct ScalarRemainderContract;
+
 impl LoopValueContract {
     pub fn analyze(
         function: &MirFunction,
@@ -107,6 +122,22 @@ impl LoopValueContract {
 
     pub fn is_observable_at(&self, local: LocalId, exit: BasicBlockId) -> bool {
         self.is_address_exposed(local) || self.is_output_at(local, exit)
+    }
+
+    pub(crate) fn scalar_remainder_contract(
+        &self,
+        lane_private: impl IntoIterator<Item = LocalId>,
+        exit: BasicBlockId,
+    ) -> Result<ScalarRemainderContract, LoopRewriteBoundaryError> {
+        for local in lane_private {
+            if self.is_address_exposed(local) {
+                return Err(LoopRewriteBoundaryError::AddressExposed(local));
+            }
+            if self.is_output_at(local, exit) {
+                return Err(LoopRewriteBoundaryError::Output(local));
+            }
+        }
+        Ok(ScalarRemainderContract)
     }
 }
 
