@@ -1126,6 +1126,25 @@ at the carried-forwarding prefilter; all admitted `sl*`, `crc*`, and `h-10-*`
 rewrite counts remain unchanged. Production Rust falls from `50,132` to
 `50,032` `cloc` code lines.
 
+## Tail-exit Loop Boundary Contract
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct baseline
+is `a23e740 refactor(mir): model affine memory stream transitions`.
+
+`LoopTailExit` previously combined a pass-local exit-liveness query with an
+AliasFacts place-precision test to decide whether definitions skipped by the
+shortened tail were observable. The retained rewrite now requires
+`LoopSimplifyForm` and uses `LoopValueContract::is_observable_at`, whose loop
+boundary owns both exit outputs and address-exposed definitions. Monotonicity,
+the retained path, and the CFG rewrite are unchanged, while the pass no longer
+requests AliasFacts.
+
+All 12 tail-exit positive and negative tests and the complete Rust suite pass.
+Docker functional and h_functional pass `100/100` and `40/40`. All 60
+performance inputs pass MIR/SSA/LIR verification and reproduce `a23e740`
+assembly byte-for-byte; `transpose0/1/2` each retain one rewrite. Production
+Rust falls from `50,032` to `50,019` `cloc` code lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:

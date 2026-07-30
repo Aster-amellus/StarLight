@@ -2,12 +2,13 @@ use std::collections::HashSet;
 
 use crate::error::CompileError;
 use crate::hir::ScalarType;
-use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::analysis::scev::ScevAnalysis;
 use crate::mir::analysis::{Cfg, NaturalLoop};
 use crate::mir::core::expr::copied_local as operand_local;
-use crate::mir::core::loop_facts::LoopExitFacts;
-use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm, analyze_counted_loop};
+use crate::mir::core::loop_facts::{LoopExitFacts, LoopValueContract};
+use crate::mir::core::loop_shape::{
+    CountedLoop, LoopConditionForm, LoopSimplifyForm, analyze_counted_loop,
+};
 use crate::mir::core::scalar_transfer::ScalarReplayPolicy;
 use crate::mir::core::visit::{LocalAccessCounts, reaching_local_rvalue};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
@@ -33,16 +34,11 @@ impl MirPass for LoopTailExit {
         program: &mut MirProgram,
         ctx: &mut MirPassContext,
     ) -> Result<PreservedAnalyses, CompileError> {
-        FunctionPassDriver::new(
-            self.info(),
-            AnalysisUsage {
-                alias: true,
-                ..AnalysisUsage::scev_loops()
-            },
+        FunctionPassDriver::new(self.info(), AnalysisUsage::scev_loops()).run(
+            program,
+            ctx,
+            |function, analyses, counters| optimize_function(function, analyses, counters),
         )
-        .run(program, ctx, |function, analyses, counters| {
-            optimize_function(function, analyses, counters)
-        })
     }
 }
 
@@ -55,7 +51,6 @@ fn optimize_function(
     let local_counts = LocalAccessCounts::analyze(function);
     let tail_analyses = TailExitAnalyses {
         cfg: analyses.cfg(),
-        alias: analyses.alias(),
         scev: analyses.scev(),
         local_counts: &local_counts,
     };
@@ -87,7 +82,6 @@ struct TailExitRewrite {
 
 struct TailExitAnalyses<'a> {
     cfg: &'a Cfg,
-    alias: &'a AliasFacts,
     scev: &'a ScevAnalysis,
     local_counts: &'a LocalAccessCounts,
 }
@@ -99,6 +93,7 @@ fn find_tail_exit_rewrite(
     loop_blocks: &HashSet<BasicBlockId>,
     exit_facts: &mut Option<LoopExitFacts>,
 ) -> Option<TailExitRewrite> {
+    let form = LoopSimplifyForm::analyze(function, analyses.cfg, natural_loop)?;
     let counted = analyze_counted_loop(function, analyses.cfg, natural_loop, analyses.scev)?;
     let bound = operand_local(&counted.bound)?;
     if counted.step != 1 || !counted.has_forward_lt_guard() {
@@ -128,28 +123,22 @@ fn find_tail_exit_rewrite(
         if skip_path.contains(&guard.invariant) || skip_path.contains(&bound) {
             continue;
         }
-        // The removed tail writes these locals. Direct liveness is not enough:
-        // an address-taken local could be observed through a dereference or an
-        // unknown call after the shortened loop.
-        if skip_path.iter().any(|local| {
-            analyses
-                .alias
-                .precise_place_key(&Place::Local(*local))
-                .is_none()
-        }) {
-            continue;
-        }
         let facts = LoopExitFacts::get_or_compute(exit_facts, function, analyses.cfg);
+        let values = facts
+            .contract(function, form.region(), form.header())
+            .ok()?;
+        // The shortened tail may omit definitions only when the loop-closed
+        // boundary proves they are neither exit outputs nor address-exposed.
         if skip_path
             .iter()
-            .any(|local| facts.is_live_at(counted.exit, *local))
+            .any(|local| values.is_observable_at(*local, counted.exit))
         {
             continue;
         }
         let Some(()) = strict_tail_shape(
             function,
-            analyses.alias,
             analyses.local_counts,
+            &values,
             *block_id,
             guard,
             &counted,
@@ -213,8 +202,8 @@ fn monotone_tail_guard(
 
 fn strict_tail_shape(
     function: &MirFunction,
-    alias: &AliasFacts,
     local_counts: &LocalAccessCounts,
+    values: &LoopValueContract,
     guard_id: BasicBlockId,
     guard: TailGuard,
     counted: &CountedLoop,
@@ -231,7 +220,7 @@ fn strict_tail_shape(
             .enumerate()
             .all(|(index, statement)| {
                 index == counted.comparison_statement
-                    || unobservable_pure_local_assignment(statement, alias, local_counts)
+                    || unobservable_pure_local_assignment(statement, local_counts, values)
             }))
     .then_some(())?;
 
@@ -253,8 +242,8 @@ fn strict_tail_shape(
         MirBinaryOp::Lt,
         guard.invariant,
         guard.induction,
-        alias,
         local_counts,
+        values,
     )?;
 
     Some(())
@@ -266,8 +255,8 @@ fn strict_local_comparison(
     expected_op: MirBinaryOp,
     expected_lhs: LocalId,
     expected_rhs: LocalId,
-    alias: &AliasFacts,
     local_counts: &LocalAccessCounts,
+    values: &LoopValueContract,
 ) -> Option<()> {
     let condition = operand_local(discr)?;
     let (statement_index, rvalue) =
@@ -292,23 +281,20 @@ fn strict_local_comparison(
             .enumerate()
             .all(|(index, statement)| {
                 index == statement_index
-                    || unobservable_pure_local_assignment(statement, alias, local_counts)
+                    || unobservable_pure_local_assignment(statement, local_counts, values)
             }))
     .then_some(())
 }
 
 fn unobservable_pure_local_assignment(
     statement: &Statement,
-    alias: &AliasFacts,
     local_counts: &LocalAccessCounts,
+    values: &LoopValueContract,
 ) -> bool {
     let Some((destination, _)) = pure_local_assignment(statement) else {
         return false;
     };
-    local_counts.is_single_def_unused(destination)
-        && alias
-            .precise_place_key(&Place::Local(destination))
-            .is_some()
+    local_counts.is_single_def_unused(destination) && !values.is_address_exposed(destination)
 }
 
 fn analyze_skip_path(
