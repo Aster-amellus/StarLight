@@ -7,7 +7,8 @@ use crate::mir::core::expr::{const_i32, copy_local, operand_local};
 use crate::mir::core::loop_facts::LoopExitFacts;
 use crate::mir::core::loop_shape::{LoopConditionForm, LoopSimplifyForm};
 use crate::mir::core::visit::{
-    statement_defines_local, statement_reads_memory, visit_statement_use_locals,
+    statement_def_place, statement_defines_local, statement_reads_memory,
+    visit_statement_use_locals,
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -100,6 +101,7 @@ fn optimize_function(
                 analyses,
                 natural_loop,
                 &mut candidate,
+                trip_count,
                 &mut exit_facts,
             ) {
                 counters.inc("rejected_full_unroll_observable_state");
@@ -138,6 +140,7 @@ fn prepare_full_unroll_live_outs(
     analyses: &AnalysisSnapshot,
     natural_loop: &NaturalLoop,
     candidate: &mut Candidate,
+    trip_count: usize,
     exit_facts: &mut Option<LoopExitFacts>,
 ) -> bool {
     // An indirect write through either address would invalidate SCEV's exact
@@ -159,6 +162,26 @@ fn prepare_full_unroll_live_outs(
                 || statement_uses_local(statement, candidate.condition)
         })
     {
+        return false;
+    }
+    let body_definitions = candidate
+        .body
+        .iter()
+        .filter_map(|statement| match statement_def_place(statement) {
+            Some(Place::Local(local)) => Some(*local),
+            _ => None,
+        })
+        .collect::<HashSet<_>>();
+    // This is the MIR-level LCSSA output mapping for loop elimination.
+    // The zero-trip replacement preserves every entry value. Otherwise each
+    // loop output must either be the explicitly repaired guard or be produced
+    // by every expanded body iteration; an unmapped output makes deleting the
+    // loop boundary invalid even when the local is not address-exposed.
+    if contract.outputs().iter().any(|output| {
+        output.local() != candidate.condition
+            && trip_count != 0
+            && !body_definitions.contains(&output.local())
+    }) {
         return false;
     }
     candidate.condition_live_out = contract.is_output_at(candidate.condition, candidate.exit);

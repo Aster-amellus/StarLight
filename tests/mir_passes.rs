@@ -5513,6 +5513,38 @@ fn simple_loop_unroll_fully_unrolls_exact_five_trip_loop_and_restores_live_outs(
 }
 
 #[test]
+fn simple_loop_unroll_preserves_zero_trip_entry_outputs() {
+    let (mut program, induction, condition, _) = exact_trip_unroll_candidate_program(0, 0);
+    let mut pass = SimpleLoopUnroll;
+    let mut ctx = MirPassContext::default();
+    if let Err(error) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("zero-trip full unroll failed: {error}");
+    }
+
+    assert_eq!(ctx.stats.counter("simple-loop-unroll", "full_unrolls"), 1);
+    let header = test_block(&program.functions[0], 1);
+    assert_eq!(
+        header.statements,
+        vec![Statement::Assign {
+            place: Place::Local(condition),
+            rvalue: Rvalue::Use(const_i32(0)),
+        }]
+    );
+    assert!(
+        header
+            .statements
+            .iter()
+            .all(|statement| !matches!(statement, Statement::Assign {
+            place: Place::Local(local),
+            ..
+        } if *local == induction))
+    );
+    if let Err(error) = verify_mir_program(&program) {
+        panic!("invalid MIR after zero-trip full unroll: {error}");
+    }
+}
+
+#[test]
 fn simple_loop_unroll_rejects_over_limit_or_observable_guard_full_unroll() {
     let (mut program, _, _, _) = exact_trip_unroll_candidate_program(6, 0);
     let mut pass = SimpleLoopUnroll;
