@@ -195,7 +195,7 @@ fn optimize_function(
                 pressure_by_loop.insert(loop_id, pressure);
                 pressure
             };
-            if pressure > MAX_EXISTING_INTEGER_PRESSURE {
+            if pressure.integer > MAX_EXISTING_INTEGER_PRESSURE {
                 counters.reject(Reject::Pressure);
                 continue;
             }

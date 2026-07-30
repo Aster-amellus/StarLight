@@ -12,17 +12,14 @@ use crate::mir::core::expr::{
     assign_i32_add_const, assign_i32_binary, assign_i32_const, assign_local, const_i32,
     copied_local, copy_local, local_is_plain_i32,
 };
-use crate::mir::core::liveness::peak_integer_pressure;
+use crate::mir::core::liveness::{peak_integer_pressure, peak_register_pressure};
 use crate::mir::core::loop_shape::{
     CountedLoop, JammedLoopControl, analyze_perfect_counted_loop_nest,
     analyze_square_counted_loop_nest, clone_zero_initializers, find_multiply_add_reduction,
     match_accumulator_output_latch, unique_goto_preheader,
 };
 use crate::mir::core::remap::{LocalMap, remap_operand, remap_statement};
-use crate::mir::core::visit::{
-    LocalAccessCounts, statement_def_place, visit_place_operands_mut, visit_statement_use_locals,
-    visit_terminator_use_locals,
-};
+use crate::mir::core::visit::{LocalAccessCounts, statement_def_place, visit_place_operands_mut};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::{PassCounters, rejection_reasons};
@@ -498,11 +495,14 @@ fn match_pointwise_candidate(
         return Err(Reject::ScalarShape);
     }
 
-    let original_integer_peak = peak_integer_pressure(function, cfg, &outer_blocks);
-    let original_float_locals = float_locals_in_blocks(function, &outer_blocks);
-    if original_integer_peak.saturating_add(MAX_NEW_POINTWISE_INTEGER_LIVE)
+    let original_pressure = peak_register_pressure(function, cfg, &outer_blocks);
+    if original_pressure
+        .integer
+        .saturating_add(MAX_NEW_POINTWISE_INTEGER_LIVE)
         > MAX_GROUPED_MIR_INTEGER_PRESSURE
-        || original_float_locals.saturating_add(MAX_NEW_POINTWISE_FLOAT_LIVE)
+        || original_pressure
+            .float
+            .saturating_add(MAX_NEW_POINTWISE_FLOAT_LIVE)
             > MAX_GROUPED_MIR_FLOAT_LOCALS
     {
         return Err(Reject::Pressure);
@@ -976,34 +976,6 @@ fn local_is_pointer(function: &MirFunction, local: LocalId) -> bool {
         .locals
         .get(local)
         .is_some_and(|decl| matches!(decl.ty, MirType::Pointer { .. }) && decl.object.is_none())
-}
-
-fn float_locals_in_blocks(function: &MirFunction, blocks: &HashSet<BasicBlockId>) -> usize {
-    let mut locals = HashSet::new();
-    for block_id in blocks {
-        let Some(block) = function.blocks.get(*block_id) else {
-            continue;
-        };
-        for statement in &block.statements {
-            if let Statement::Assign {
-                place: Place::Local(local),
-                ..
-            } = statement
-            {
-                locals.insert(*local);
-            }
-            visit_statement_use_locals(statement, &mut |local| {
-                locals.insert(local);
-            });
-        }
-        visit_terminator_use_locals(&block.terminator, &mut |local| {
-            locals.insert(local);
-        });
-    }
-    locals
-        .into_iter()
-        .filter(|local| local_is_plain_f32(function, *local))
-        .count()
 }
 
 fn build_pointwise_jammed_inner_body<const LANES: usize>(

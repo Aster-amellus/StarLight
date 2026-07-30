@@ -22,6 +22,21 @@ pub(crate) fn peak_integer_pressure(
     cfg: &Cfg,
     measured_blocks: &HashSet<BasicBlockId>,
 ) -> usize {
+    peak_register_pressure(function, cfg, measured_blocks).integer
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RegisterPressure {
+    pub(crate) integer: usize,
+    pub(crate) float: usize,
+}
+
+/// Returns the peak simultaneously live MIR values by register class.
+pub(crate) fn peak_register_pressure(
+    function: &MirFunction,
+    cfg: &Cfg,
+    measured_blocks: &HashSet<BasicBlockId>,
+) -> RegisterPressure {
     LocalLiveness::new(function, cfg).peak_in_blocks(function, measured_blocks)
 }
 
@@ -116,8 +131,8 @@ impl LocalLiveness {
         &self,
         function: &MirFunction,
         measured_blocks: &HashSet<BasicBlockId>,
-    ) -> usize {
-        let mut peak = 0;
+    ) -> RegisterPressure {
+        let mut peak = RegisterPressure::default();
         for block_id in measured_blocks {
             let Some(block) = function.blocks.get(*block_id) else {
                 continue;
@@ -127,7 +142,7 @@ impl LocalLiveness {
             };
             let mut live = data.live_out.clone();
             apply_terminator_liveness(&block.terminator, &mut live);
-            peak = peak.max(integer_live_count(function, &live));
+            peak.include(live_pressure(function, &live));
             for statement in block.statements.iter().rev() {
                 if let Some(local) = statement_defined_local(statement) {
                     live.remove(&local);
@@ -135,10 +150,17 @@ impl LocalLiveness {
                 visit_statement_use_locals(statement, &mut |local| {
                     live.insert(local);
                 });
-                peak = peak.max(integer_live_count(function, &live));
+                peak.include(live_pressure(function, &live));
             }
         }
         peak
+    }
+}
+
+impl RegisterPressure {
+    fn include(&mut self, other: Self) {
+        self.integer = self.integer.max(other.integer);
+        self.float = self.float.max(other.float);
     }
 }
 
@@ -180,15 +202,16 @@ fn terminator_defined_local(terminator: &Terminator) -> Option<LocalId> {
     }
 }
 
-fn integer_live_count(function: &MirFunction, live: &HashSet<LocalId>) -> usize {
-    live.iter()
-        .filter(|local| {
-            function
-                .locals
-                .get(**local)
-                .is_some_and(|decl| matches!(decl.ty, MirType::I32 | MirType::Pointer { .. }))
-        })
-        .count()
+fn live_pressure(function: &MirFunction, live: &HashSet<LocalId>) -> RegisterPressure {
+    let mut pressure = RegisterPressure::default();
+    for local in live {
+        match function.locals.get(*local).map(|decl| decl.ty) {
+            Some(MirType::I32 | MirType::Pointer { .. }) => pressure.integer += 1,
+            Some(MirType::F32) => pressure.float += 1,
+            Some(MirType::Void) | None => {}
+        }
+    }
+    pressure
 }
 
 #[cfg(test)]
