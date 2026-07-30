@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::liveness::{analyze_machine_liveness, collect_inst_accesses};
+use super::liveness::{
+    MachineRegisterPressure, analyze_machine_liveness, block_register_pressure,
+    collect_inst_accesses,
+};
 use super::target::INT_ALLOCATABLE_GREEDY;
 use super::{
     MachineBlockId, MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg,
@@ -68,12 +71,6 @@ impl MachineLoopRegion {
 struct VRegSummary {
     defs: Vec<InstLocation>,
     uses: Vec<InstLocation>,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct RegisterPressure {
-    int: usize,
-    float: usize,
 }
 
 /// Hoist selected loop-invariant integer producers from canonical Machine loops
@@ -555,50 +552,11 @@ fn combined_pressure(
     preheader_live_out: &BTreeSet<u32>,
     loop_blocks: &[(MachineBlockId, Vec<MachineInst>, BTreeSet<u32>)],
     vreg_classes: &BTreeMap<u32, RegClass>,
-) -> RegisterPressure {
+) -> MachineRegisterPressure {
     let mut peak = block_register_pressure(preheader_insts, preheader_live_out, vreg_classes);
     for (_, insts, live_out) in loop_blocks {
         let block = block_register_pressure(insts, live_out, vreg_classes);
-        peak.int = peak.int.max(block.int);
-        peak.float = peak.float.max(block.float);
+        peak.raise_to(block);
     }
     peak
-}
-
-fn block_register_pressure(
-    insts: &[MachineInst],
-    live_out: &BTreeSet<u32>,
-    vreg_classes: &BTreeMap<u32, RegClass>,
-) -> RegisterPressure {
-    let mut live = live_out.clone();
-    let mut peak = pressure_of(&live, vreg_classes);
-    for inst in insts.iter().rev() {
-        let accesses = collect_inst_accesses(inst);
-        for access in &accesses {
-            if let MachineRegAccess::Def(vreg) = access {
-                live.remove(&vreg.raw());
-            }
-        }
-        for access in &accesses {
-            if let MachineRegAccess::Use(vreg) = access {
-                live.insert(vreg.raw());
-            }
-        }
-        let current = pressure_of(&live, vreg_classes);
-        peak.int = peak.int.max(current.int);
-        peak.float = peak.float.max(current.float);
-    }
-    peak
-}
-
-fn pressure_of(live: &BTreeSet<u32>, vreg_classes: &BTreeMap<u32, RegClass>) -> RegisterPressure {
-    let mut pressure = RegisterPressure::default();
-    for vreg in live {
-        match vreg_classes.get(vreg) {
-            Some(RegClass::Int) => pressure.int += 1,
-            Some(RegClass::Float) => pressure.float += 1,
-            None => {}
-        }
-    }
-    pressure
 }

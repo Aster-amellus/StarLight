@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::mir::MirType;
 
 use super::frame::MachineCfgFacts;
-use super::liveness::{analyze_machine_liveness, collect_inst_accesses};
+use super::liveness::{collect_inst_accesses, peak_register_pressure};
 use super::target::{INT_ALLOCATABLE_GREEDY, ZERO};
 use super::{
     MachineBlock, MachineBlockId, MachineFunction, MachineInst, MachineOpcode, MachineOperand,
@@ -142,12 +142,6 @@ enum Reject {
     Init,
     Cursor,
     AddressSafety,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct RegisterPressure {
-    int: usize,
-    float: usize,
 }
 
 /// Replace a dead scalar loop-control IV with an already existing pointer
@@ -1641,62 +1635,6 @@ fn pointer_int_type(function: &MachineFunction, vreg: MachineVRegId) -> Option<M
     let declaration = function.vregs.get(vreg)?;
     let ty = declaration.ty?;
     (declaration.class == RegClass::Int && matches!(ty, MirType::Pointer { .. })).then_some(ty)
-}
-
-fn peak_register_pressure(
-    function: &MachineFunction,
-    selected_blocks: &[MachineBlockId],
-) -> RegisterPressure {
-    let liveness = analyze_machine_liveness(function);
-    let classes = function
-        .vregs
-        .iter()
-        .map(|(vreg, declaration)| (vreg.raw(), declaration.class))
-        .collect::<BTreeMap<_, _>>();
-    let mut peak = RegisterPressure::default();
-    for (block, data) in function.blocks.iter() {
-        if !selected_blocks.contains(&block) {
-            continue;
-        }
-        let mut live = liveness
-            .block_liveness
-            .get(&block.raw())
-            .map(|facts| facts.live_out.clone())
-            .unwrap_or_default();
-        raise_pressure(&mut peak, &live, &classes);
-        for inst in data.insts.iter().rev() {
-            let accesses = collect_inst_accesses(inst);
-            for access in &accesses {
-                if let MachineRegAccess::Def(vreg) = access {
-                    live.remove(&vreg.raw());
-                }
-            }
-            for access in &accesses {
-                if let MachineRegAccess::Use(vreg) = access {
-                    live.insert(vreg.raw());
-                }
-            }
-            raise_pressure(&mut peak, &live, &classes);
-        }
-    }
-    peak
-}
-
-fn raise_pressure(
-    peak: &mut RegisterPressure,
-    live: &BTreeSet<u32>,
-    classes: &BTreeMap<u32, RegClass>,
-) {
-    let mut current = RegisterPressure::default();
-    for vreg in live {
-        match classes.get(vreg) {
-            Some(RegClass::Int) => current.int += 1,
-            Some(RegClass::Float) => current.float += 1,
-            None => {}
-        }
-    }
-    peak.int = peak.int.max(current.int);
-    peak.float = peak.float.max(current.float);
 }
 
 fn record_reject(stats: &mut MachineLoopCursorStats, reject: Reject) {

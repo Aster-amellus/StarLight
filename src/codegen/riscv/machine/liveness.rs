@@ -46,11 +46,89 @@ pub struct MachineLiveIntervals {
     pub fixed_defs: BTreeMap<SlotIndex, Vec<PhysReg>>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct MachineRegisterPressure {
+    pub(super) int: usize,
+    pub(super) float: usize,
+}
+
+impl MachineRegisterPressure {
+    pub(super) fn raise_to(&mut self, other: Self) {
+        self.int = self.int.max(other.int);
+        self.float = self.float.max(other.float);
+    }
+}
+
 pub fn analyze_machine_liveness(function: &MachineFunction) -> MachineLiveIntervals {
     let mut block_liveness = initial_block_liveness(function);
     solve_block_liveness(&mut block_liveness);
     let builder = LiveIntervalBuilder::new(function, block_liveness);
     builder.build()
+}
+
+pub(super) fn peak_register_pressure(
+    function: &MachineFunction,
+    selected_blocks: &[MachineBlockId],
+) -> MachineRegisterPressure {
+    let liveness = analyze_machine_liveness(function);
+    let classes = function
+        .vregs
+        .iter()
+        .map(|(vreg, declaration)| (vreg.raw(), declaration.class))
+        .collect::<BTreeMap<_, _>>();
+    let mut peak = MachineRegisterPressure::default();
+    let empty_live_out = BTreeSet::new();
+    for (block, data) in function.blocks.iter() {
+        if !selected_blocks.contains(&block) {
+            continue;
+        }
+        let live_out = liveness
+            .block_liveness
+            .get(&block.raw())
+            .map(|facts| &facts.live_out)
+            .unwrap_or(&empty_live_out);
+        peak.raise_to(block_register_pressure(&data.insts, live_out, &classes));
+    }
+    peak
+}
+
+pub(super) fn block_register_pressure(
+    insts: &[MachineInst],
+    live_out: &BTreeSet<u32>,
+    vreg_classes: &BTreeMap<u32, RegClass>,
+) -> MachineRegisterPressure {
+    let mut live = live_out.clone();
+    let mut peak = register_pressure_of(&live, vreg_classes);
+    for inst in insts.iter().rev() {
+        let accesses = collect_inst_accesses(inst);
+        for access in &accesses {
+            if let MachineRegAccess::Def(vreg) = access {
+                live.remove(&vreg.raw());
+            }
+        }
+        for access in &accesses {
+            if let MachineRegAccess::Use(vreg) = access {
+                live.insert(vreg.raw());
+            }
+        }
+        peak.raise_to(register_pressure_of(&live, vreg_classes));
+    }
+    peak
+}
+
+fn register_pressure_of(
+    live: &BTreeSet<u32>,
+    vreg_classes: &BTreeMap<u32, RegClass>,
+) -> MachineRegisterPressure {
+    let mut pressure = MachineRegisterPressure::default();
+    for vreg in live {
+        match vreg_classes.get(vreg) {
+            Some(RegClass::Int) => pressure.int += 1,
+            Some(RegClass::Float) => pressure.float += 1,
+            None => {}
+        }
+    }
+    pressure
 }
 
 fn initial_block_liveness(function: &MachineFunction) -> BTreeMap<u32, MachineBlockLiveness> {
