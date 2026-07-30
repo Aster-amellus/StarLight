@@ -668,6 +668,25 @@ fn branch_jam_accepts_pure_comparison_predicate_template() {
 }
 
 #[test]
+fn branch_jam_does_not_require_crossed_input_objects() {
+    let source =
+        constant_bound_branch_reduction(32).replace("Y[row][k] * X[k][j]", "Y[row][k] * Y[k][j]");
+    let mut program = prepare_program(&source);
+    let ctx = run_branch_jam(&mut program);
+
+    assert_eq!(
+        ctx.stats
+            .counter("loop-branch-reduction-jam", "factor_four_rewrites"),
+        1,
+        "{:#?}",
+        ctx.stats
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("non-crossed branch-jam MIR failed verification: {err}");
+    }
+}
+
+#[test]
 fn branch_jam_matches_predicate_output_by_dataflow() {
     let source = constant_bound_source(COMPARISON_BRANCH_REDUCTION, 32);
     let mut program = prepare_program(&source);

@@ -4,7 +4,7 @@ use crate::error::CompileError;
 use crate::hir::ScalarType;
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::affine::{
-    AffineMemoryAccess, order_common_lane, row_lane_operands, static_object_dimensions,
+    GroupedRowLaneAccesses, RowLaneOperands, have_same_static_index_domain, order_common_lane,
 };
 use crate::mir::analysis::alias::{AliasFacts, StaticObjectFacts};
 use crate::mir::core::conditional_region::{ConditionalPredicate, ScalarConditionalRegion};
@@ -111,7 +111,7 @@ struct Candidate {
     reduction: MultiplyAddReduction,
     inner_update: Vec<Statement>,
     output: Statement,
-    accesses: CrossedAccesses,
+    accesses: BranchLaneAccesses,
 }
 
 #[derive(Clone)]
@@ -123,12 +123,9 @@ struct Predicate {
 }
 
 #[derive(Clone)]
-struct CrossedAccesses {
-    predicate_common: Operand,
-    predicate_lane: Operand,
-    reduction_common: Operand,
-    reduction_lane: Operand,
-    reduction_common_is_lhs: bool,
+struct BranchLaneAccesses {
+    predicate: RowLaneOperands,
+    reduction: RowLaneOperands,
     lane_stride: usize,
 }
 
@@ -248,19 +245,47 @@ fn match_candidate(
     let latch = match_accumulator_output_latch(function, &outer_guard, accumulator)
         .ok_or(Reject::LatchShape)?;
 
-    let accesses = match_crossed_matrix_accesses(
-        function,
+    let Statement::Assign { place: output, .. } = &latch.output else {
+        return Err(Reject::LatchShape);
+    };
+    let grouped = GroupedRowLaneAccesses::analyze(
         analyses.alias(),
-        objects,
+        output,
+        &[
+            (&predicate.inputs.0, &predicate.inputs.1),
+            (&reduction.product_lhs, &reduction.product_rhs),
+        ],
         &defined,
         outer_guard.induction,
         inner_guard.induction,
-        CrossedMatrixPattern {
-            predicate_operands: (&predicate.inputs.0, &predicate.inputs.1),
-            reduction_operands: (&reduction.product_lhs, &reduction.product_rhs),
-            output_statement: &latch.output,
-        },
-    )?;
+        GROUPED_LANE_STEP,
+        ScalarType::I32,
+    )
+    .ok_or(Reject::Dependence)?;
+    let [predicate_roles, reduction_roles] = grouped.roles.as_slice() else {
+        return Err(Reject::Dependence);
+    };
+    // The reduction-common load is hoisted beside the always-executed
+    // predicate-common load. Equal static index domains make that speculation
+    // safe without requiring benchmark-specific crossed object roles.
+    if !have_same_static_index_domain(
+        function,
+        analyses.alias(),
+        objects,
+        &predicate_roles.common_access,
+        &reduction_roles.common_access,
+    ) {
+        return Err(Reject::Dependence);
+    }
+    let lane_stride = predicate_roles.lane_stride.min(reduction_roles.lane_stride);
+    if lane_stride <= 1 {
+        return Err(Reject::Dependence);
+    }
+    let accesses = BranchLaneAccesses {
+        predicate: predicate_roles.clone(),
+        reduction: reduction_roles.clone(),
+        lane_stride: usize::try_from(lane_stride).map_err(|_| Reject::Dependence)?,
+    };
 
     let Place::Local(inner_update_temp) =
         statement_def_place(inner_update.first().ok_or(Reject::BodyShape)?)
@@ -462,108 +487,6 @@ fn unobservable_copy(
     })
 }
 
-struct CrossedMatrixPattern<'a> {
-    predicate_operands: (&'a Operand, &'a Operand),
-    reduction_operands: (&'a Operand, &'a Operand),
-    output_statement: &'a Statement,
-}
-
-fn match_crossed_matrix_accesses(
-    function: &MirFunction,
-    alias: &AliasFacts,
-    objects: &StaticObjectFacts,
-    defined: &HashSet<LocalId>,
-    outer_induction: LocalId,
-    inner_induction: LocalId,
-    pattern: CrossedMatrixPattern<'_>,
-) -> Result<CrossedAccesses, Reject> {
-    let Statement::Assign { place: output, .. } = pattern.output_statement else {
-        return Err(Reject::LatchShape);
-    };
-    let output = AffineMemoryAccess::from_place(output).ok_or(Reject::LatchShape)?;
-    let predicate = row_lane_operands(
-        &output,
-        pattern.predicate_operands.0,
-        pattern.predicate_operands.1,
-        defined,
-        outer_induction,
-        inner_induction,
-    )
-    .ok_or(Reject::Dependence)?;
-    let reduction = row_lane_operands(
-        &output,
-        pattern.reduction_operands.0,
-        pattern.reduction_operands.1,
-        defined,
-        outer_induction,
-        inner_induction,
-    )
-    .ok_or(Reject::Dependence)?;
-    if [
-        &output,
-        &predicate.common_access,
-        &predicate.lane_access,
-        &reduction.common_access,
-        &reduction.lane_access,
-    ]
-    .into_iter()
-    .any(|access| static_object_dimensions(function, alias, objects, access).is_none())
-    {
-        return Err(Reject::Dependence);
-    }
-
-    if [
-        output.element(),
-        predicate.common_access.element(),
-        predicate.lane_access.element(),
-        reduction.common_access.element(),
-        reduction.lane_access.element(),
-    ]
-    .into_iter()
-    .any(|element| element != ScalarType::I32)
-    {
-        return Err(Reject::Dependence);
-    }
-    let predicate_common = &predicate.common_access;
-    let predicate_lane = &predicate.lane_access;
-    let reduction_common = &reduction.common_access;
-    let reduction_lane = &reduction.lane_access;
-    let lane_stride = predicate.lane_stride;
-    if lane_stride <= 1
-        || lane_stride != reduction.lane_stride
-        || predicate_common.root() != reduction_lane.root()
-        || predicate_lane.root() != reduction_common.root()
-        || output.root() == predicate_common.root()
-        || output.root() == predicate_lane.root()
-    {
-        return Err(Reject::Dependence);
-    }
-    let output_base = alias.place_base(output.root());
-    let first_base = alias.place_base(predicate_common.root());
-    let second_base = alias.place_base(predicate_lane.root());
-    let common_dimensions = static_object_dimensions(function, alias, objects, predicate_common);
-    let reduction_dimensions = static_object_dimensions(function, alias, objects, reduction_common);
-    if !output_base.is_precise()
-        || !first_base.is_precise()
-        || !second_base.is_precise()
-        || output_base == first_base
-        || output_base == second_base
-        || first_base == second_base
-        || common_dimensions != reduction_dimensions
-    {
-        return Err(Reject::Dependence);
-    }
-    let lane_stride = usize::try_from(lane_stride).map_err(|_| Reject::Dependence)?;
-    Ok(CrossedAccesses {
-        predicate_common: predicate.common,
-        predicate_lane: predicate.lane,
-        reduction_common: reduction.common,
-        reduction_lane: reduction.lane,
-        reduction_common_is_lhs: reduction.common_is_lhs,
-        lane_stride,
-    })
-}
-
 fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(), CompileError> {
     let control = &candidate.control;
     if !function
@@ -632,15 +555,15 @@ fn apply_quad_candidate(
     let remap_lane_operands = |index| {
         let map = [(control.outer_induction, index)];
         (
-            remap_operand(&candidate.accesses.predicate_lane, &map),
-            remap_operand(&candidate.accesses.reduction_lane, &map),
+            remap_operand(&candidate.accesses.predicate.lane, &map),
+            remap_operand(&candidate.accesses.reduction.lane, &map),
         )
     };
     let lane_operands: [(Operand, Operand); 4] = std::array::from_fn(|lane| {
         if lane == 0 {
             (
-                candidate.accesses.predicate_lane.clone(),
-                candidate.accesses.reduction_lane.clone(),
+                candidate.accesses.predicate.lane.clone(),
+                candidate.accesses.reduction.lane.clone(),
             )
         } else {
             remap_lane_operands(lane_indices.locals()[lane])
@@ -675,11 +598,11 @@ fn apply_quad_candidate(
     let mut first_predicate = vec![
         assign_local(
             shared_predicate_value,
-            Rvalue::Use(candidate.accesses.predicate_common.clone()),
+            Rvalue::Use(candidate.accesses.predicate.common.clone()),
         ),
         assign_local(
             shared_reduction_value,
-            Rvalue::Use(candidate.accesses.reduction_common.clone()),
+            Rvalue::Use(candidate.accesses.reduction.common.clone()),
         ),
     ];
     first_predicate.extend(quad_predicate(lane_operands[0].0.clone()));
@@ -805,9 +728,9 @@ fn predicate_statements(candidate: &Candidate, common: Operand, lane: Operand) -
     let mut statements = candidate.predicate.statements.clone();
     for statement in &mut statements {
         visit_statement_operands_mut(statement, &mut |operand| {
-            if *operand == candidate.accesses.predicate_common {
+            if *operand == candidate.accesses.predicate.common {
                 *operand = common.clone();
-            } else if *operand == candidate.accesses.predicate_lane {
+            } else if *operand == candidate.accesses.predicate.lane {
                 *operand = lane.clone();
             }
         });
@@ -823,7 +746,7 @@ fn reduction_statements(
     common: Operand,
     lane: Operand,
 ) -> Vec<Statement> {
-    let (lhs, rhs) = order_common_lane(candidate.accesses.reduction_common_is_lhs, common, lane);
+    let (lhs, rhs) = order_common_lane(candidate.accesses.reduction.common_is_lhs, common, lane);
     vec![
         assign_i32_binary(product, MirBinaryOp::Mul, lhs, rhs),
         assign_i32_binary(

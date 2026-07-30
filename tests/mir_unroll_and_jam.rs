@@ -181,6 +181,25 @@ fn run_unroll_and_jam(program: &mut MirProgram) -> MirPassContext {
     ctx
 }
 
+#[test]
+fn unroll_and_jam_accepts_independent_output_object() {
+    let source = EXACT_NEST
+        .replace("int C[8][8];", "int C[8][8];\nint Z[8][8];")
+        .replace("A[i][j] = sum;", "Z[i][j] = sum;");
+    let mut program = prepare_program(&source);
+    let ctx = run_unroll_and_jam(&mut program);
+
+    assert_eq!(
+        ctx.stats.counter("loop-unroll-and-jam", "rewrites"),
+        1,
+        "{:#?}",
+        ctx.stats
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("independent-output jam MIR failed verification: {err}");
+    }
+}
+
 fn run_loop_reduce(program: &mut MirProgram) -> MirPassContext {
     let mut pass = LoopStrengthReduce;
     let mut ctx = MirPassContext::default();

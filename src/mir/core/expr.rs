@@ -142,22 +142,6 @@ pub fn assigned_i32_binary(
     (*op == expected).then_some((*destination, lhs, rhs))
 }
 
-pub fn assigned_i32_binary_rhs_const(
-    statement: &Statement,
-    expected: MirBinaryOp,
-) -> Option<(LocalId, &Operand, i32)> {
-    let (destination, lhs, rhs) = assigned_i32_binary(statement, expected)?;
-    Some((destination, lhs, operand_const_i32(rhs)?))
-}
-
-pub fn assigned_i32_add_const(statement: &Statement) -> Option<(LocalId, LocalId, i32)> {
-    let (destination, lhs, rhs) = assigned_i32_binary(statement, MirBinaryOp::Add)?;
-    copied_local(lhs)
-        .zip(operand_const_i32(rhs))
-        .or_else(|| copied_local(rhs).zip(operand_const_i32(lhs)))
-        .map(|(base, amount)| (destination, base, amount))
-}
-
 /// One i32 comparison reached through block-local copies and boolean-zero
 /// wrappers.
 #[derive(Debug, Clone, Copy)]

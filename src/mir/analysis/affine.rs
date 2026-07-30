@@ -11,7 +11,7 @@ use crate::mir::{
     BasicBlockId, LocalId, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Statement, Terminator,
 };
 
-use super::alias::{AliasFacts, StaticObjectFacts};
+use super::alias::{AliasFacts, AliasResult, StaticObjectFacts};
 use super::bounded_integer::{
     BoundedIntegerSystem, Feasibility as BoundedFeasibility, LinearConstraint,
 };
@@ -472,6 +472,47 @@ pub struct RowLaneOperands {
     pub lane_stride: i64,
 }
 
+/// Affine access roles and dependence proof for one grouped outer-lane
+/// schedule.
+#[derive(Debug, Clone)]
+pub struct GroupedRowLaneAccesses {
+    pub output: AffineMemoryAccess,
+    pub roles: Vec<RowLaneOperands>,
+}
+
+impl GroupedRowLaneAccesses {
+    #[allow(clippy::too_many_arguments)]
+    pub fn analyze(
+        alias: &AliasFacts,
+        output: &Place,
+        operand_pairs: &[(&Operand, &Operand)],
+        region_defs: &HashSet<LocalId>,
+        outer: LocalId,
+        inner: LocalId,
+        lane_count: i32,
+        element: ScalarType,
+    ) -> Option<Self> {
+        let output = AffineMemoryAccess::from_place(output)?;
+        let roles = operand_pairs
+            .iter()
+            .map(|(lhs, rhs)| row_lane_operands(&output, lhs, rhs, region_defs, outer, inner))
+            .collect::<Option<Vec<_>>>()?;
+        if output.element() != element
+            || roles.iter().any(|role| {
+                role.common_access.element() != element || role.lane_access.element() != element
+            })
+        {
+            return None;
+        }
+        let reads = roles
+            .iter()
+            .flat_map(|role| [&role.common_access, &role.lane_access])
+            .collect::<Vec<_>>();
+        grouped_lane_output_is_independent(alias, &output, &reads, outer, lane_count)
+            .then_some(Self { output, roles })
+    }
+}
+
 pub fn order_common_lane<T>(common_is_lhs: bool, common: T, lane: T) -> (T, T) {
     if common_is_lhs {
         (common, lane)
@@ -571,11 +612,7 @@ pub fn row_lane_operands(
     })
 }
 
-/// Returns the complete static object shape for an affine access.
-///
-/// Pointer-derived and unknown roots have no object identity and therefore
-/// reject rather than borrowing a shape from source spelling.
-pub fn static_object_dimensions<'a>(
+fn static_object_dimensions<'a>(
     function: &'a MirFunction,
     alias: &AliasFacts,
     objects: &'a StaticObjectFacts,
@@ -587,6 +624,73 @@ pub fn static_object_dimensions<'a>(
     };
     let object = objects.object(function, base)?;
     (object.element == access.element()).then_some(object.dims.as_slice())
+}
+
+/// Returns whether both accesses use the same flattened index in objects with
+/// the same static shape.
+///
+/// This is the legality condition for speculating `candidate` beside an
+/// already-executed `guard`: if the guard address is within its object, the
+/// candidate address is within an equal-shaped object as well. Pointer-derived
+/// objects and unequal index equations fail closed.
+pub fn have_same_static_index_domain(
+    function: &MirFunction,
+    alias: &AliasFacts,
+    objects: &StaticObjectFacts,
+    guard: &AffineMemoryAccess,
+    candidate: &AffineMemoryAccess,
+) -> bool {
+    let Some(guard_dimensions) = static_object_dimensions(function, alias, objects, guard) else {
+        return false;
+    };
+    guard.element() == candidate.element()
+        && guard.offset() == candidate.offset()
+        && Some(guard_dimensions) == static_object_dimensions(function, alias, objects, candidate)
+}
+
+/// Proves that grouping adjacent outer-loop lanes cannot move a final output
+/// write across a potentially aliasing read from a later lane.
+///
+/// The grouped schedules using this query preserve read order inside each lane
+/// and emit lane outputs in their original order. Their only reversed memory
+/// pair is therefore an earlier lane's final write versus a later lane's read.
+/// `Empty` is the sole proof result: imprecise provenance, arithmetic overflow,
+/// or an equality that needs unavailable symbolic bounds rejects the schedule.
+fn grouped_lane_output_is_independent(
+    alias: &AliasFacts,
+    output: &AffineMemoryAccess,
+    reads: &[&AffineMemoryAccess],
+    outer_induction: LocalId,
+    lane_count: i32,
+) -> bool {
+    let output_base = alias.place_base(output.root());
+    if !output_base.is_precise() || lane_count < 2 {
+        return false;
+    }
+    for read in reads {
+        let read_base = alias.place_base(read.root());
+        if !read_base.is_precise() {
+            return false;
+        }
+        if alias.bases_alias(output_base, read_base) == AliasResult::NoAlias {
+            continue;
+        }
+        for earlier_lane in 0..lane_count {
+            for later_lane in (earlier_lane + 1)..lane_count {
+                if affine_equality_feasibility(
+                    &output
+                        .offset()
+                        .shift(outer_induction, i64::from(earlier_lane)),
+                    &read.offset().shift(outer_induction, i64::from(later_lane)),
+                    &[],
+                ) != AffineFeasibility::Empty
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Classifies `lhs` and `rhs` by the equalities `output = row + outer`,

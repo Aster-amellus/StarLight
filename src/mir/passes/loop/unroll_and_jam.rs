@@ -4,8 +4,7 @@ use crate::error::CompileError;
 use crate::hir::ScalarType;
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::affine::{
-    AffineExpr, AffineFeasibility, AffineMemoryAccess, AffineResolver, affine_equality_feasibility,
-    order_common_lane, row_lane_operands,
+    AffineExpr, AffineMemoryAccess, AffineResolver, GroupedRowLaneAccesses, order_common_lane,
 };
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::core::expr::{
@@ -296,15 +295,23 @@ fn match_reduction_candidate(
         )
         .map_err(|_| Reject::ScalarShape)?;
 
-    let matrix = match_matrix_pattern(
+    let Statement::Assign { place: output, .. } = &latch.output else {
+        return Err(Reject::LatchShape);
+    };
+    let grouped = GroupedRowLaneAccesses::analyze(
         analyses.alias(),
+        output,
+        &[(&body.product_lhs, &body.product_rhs)],
         &defined,
         outer_guard.induction,
         inner_guard.induction,
-        &body.product_lhs,
-        &body.product_rhs,
-        &latch.output,
-    )?;
+        GROUPED_LANE_STEP,
+        ScalarType::I32,
+    )
+    .ok_or(Reject::Dependence)?;
+    let [matrix] = grouped.roles.as_slice() else {
+        return Err(Reject::Dependence);
+    };
 
     let distinct = HashSet::from([
         outer_guard.induction,
@@ -345,8 +352,8 @@ fn match_reduction_candidate(
         .ok_or(Reject::ControlShape)?,
         accumulator,
         product: body.product,
-        common_operand: matrix.common,
-        lane_operand: matrix.lane,
+        common_operand: matrix.common.clone(),
+        lane_operand: matrix.lane.clone(),
         common_is_lhs: matrix.common_is_lhs,
         lane_zero_accumulate: body.lane_zero_accumulate,
         inner_update: body.inner_update,
@@ -713,13 +720,6 @@ fn match_inner_body(function: &MirFunction, counted: &CountedLoop) -> Option<Inn
 }
 
 #[derive(Clone)]
-struct MatrixPattern {
-    common: Operand,
-    lane: Operand,
-    common_is_lhs: bool,
-}
-
-#[derive(Clone)]
 struct PointwisePattern {
     common_seed: Place,
     output_seed: Place,
@@ -869,81 +869,6 @@ fn address_seed_without_induction(place: &Place, induction: LocalId) -> Option<P
         }
     });
     (replacements == 1).then_some(seed)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn match_matrix_pattern(
-    alias: &AliasFacts,
-    defined: &HashSet<LocalId>,
-    outer_induction: LocalId,
-    inner_induction: LocalId,
-    product_lhs: &Operand,
-    product_rhs: &Operand,
-    output_statement: &Statement,
-) -> Result<MatrixPattern, Reject> {
-    let Statement::Assign { place: output, .. } = output_statement else {
-        return Err(Reject::LatchShape);
-    };
-    let output = AffineMemoryAccess::from_place(output).ok_or(Reject::LatchShape)?;
-    let roles = row_lane_operands(
-        &output,
-        product_lhs,
-        product_rhs,
-        defined,
-        outer_induction,
-        inner_induction,
-    )
-    .ok_or(Reject::Dependence)?;
-    if [
-        output.element(),
-        roles.common_access.element(),
-        roles.lane_access.element(),
-    ]
-    .into_iter()
-    .any(|element| element != ScalarType::I32)
-    {
-        return Err(Reject::Dependence);
-    }
-    let common = &roles.common_access;
-    let lane = &roles.lane_access;
-
-    let output_base = alias.place_base(output.root());
-    let lane_base = alias.place_base(lane.root());
-    let common_base = alias.place_base(common.root());
-    if !output_base.is_precise()
-        || !lane_base.is_precise()
-        || !common_base.is_precise()
-        || output_base != lane_base
-        || output.root() != lane.root()
-        || common_base == output_base
-    {
-        return Err(Reject::Dependence);
-    }
-
-    // The only reversed memory pairs are a prior lane's output store and a
-    // later lane's input read. Prove each address equation unsatisfiable over
-    // all integers; this is rank-independent and stronger than matching one
-    // source-level matrix spelling.
-    for earlier_lane in 0..GROUPED_LANE_STEP {
-        for later_lane in (earlier_lane + 1)..GROUPED_LANE_STEP {
-            if affine_equality_feasibility(
-                &output
-                    .offset()
-                    .shift(outer_induction, i64::from(earlier_lane)),
-                &lane.offset().shift(outer_induction, i64::from(later_lane)),
-                &[],
-            ) != AffineFeasibility::Empty
-            {
-                return Err(Reject::Dependence);
-            }
-        }
-    }
-
-    Ok(MatrixPattern {
-        common: roles.common,
-        lane: roles.lane,
-        common_is_lhs: roles.common_is_lhs,
-    })
 }
 
 fn local_is_plain_f32(function: &MirFunction, local: LocalId) -> bool {
