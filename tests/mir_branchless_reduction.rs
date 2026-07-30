@@ -177,6 +177,83 @@ fn converts_single_diamond_to_masked_add() {
 }
 
 #[test]
+fn converts_reduction_through_arbitrary_scalar_copy_chain() {
+    let source = reduction_source("", "i > lo", "kernel(8, 1, 7)");
+    let mut program = prepare_program(&source);
+    let kernel_symbol = function_named(&program, "kernel").symbol;
+    let Some(kernel) = program
+        .functions
+        .iter_mut()
+        .find(|function| function.symbol == kernel_symbol)
+    else {
+        panic!("missing mutable MIR function kernel");
+    };
+    let update = reduction_update_block(kernel);
+    let accumulator = local_named(kernel, "sum");
+    let Some(update_block) = kernel.blocks.get_mut(update) else {
+        panic!("missing reduction update block");
+    };
+    let Some(addition) = update_block.statements.iter().find_map(|statement| {
+        let Statement::Assign {
+            rvalue:
+                rvalue @ Rvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    ..
+                },
+            ..
+        } = statement
+        else {
+            return None;
+        };
+        Some(rvalue.clone())
+    }) else {
+        panic!("missing reduction addition");
+    };
+    let copies = (0..3)
+        .map(|index| {
+            kernel.locals.push(LocalDecl {
+                name: Some(format!("copy{index}")),
+                ty: MirType::I32,
+                object: None,
+                kind: LocalKind::Temp,
+            })
+        })
+        .collect::<Vec<_>>();
+    let Some(update_block) = kernel.blocks.get_mut(update) else {
+        panic!("missing mutable reduction update block");
+    };
+    update_block.statements = vec![
+        Statement::Assign {
+            place: Place::Local(copies[0]),
+            rvalue: addition,
+        },
+        Statement::Assign {
+            place: Place::Local(copies[1]),
+            rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(copies[0])))),
+        },
+        Statement::Assign {
+            place: Place::Local(copies[2]),
+            rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(copies[1])))),
+        },
+        Statement::Assign {
+            place: Place::Local(accumulator),
+            rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(copies[2])))),
+        },
+    ];
+    verify(&program, "copy-chain fixture");
+
+    let context = run_branchless_reduction(&mut program);
+
+    assert_eq!(
+        context.stats.counter(PASS_NAME, "rewrites"),
+        1,
+        "scalar equation was not recognized: {}",
+        rejection_summary(&context)
+    );
+    verify(&program, "copy-chain rewrite");
+}
+
+#[test]
 fn canonicalizes_monotone_count_reduction_without_range_iteration_growth() {
     let mut program = prepare_program(
         r#"

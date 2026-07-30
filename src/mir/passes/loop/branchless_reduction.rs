@@ -1,22 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::error::CompileError;
-use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::Cfg;
 use crate::mir::analysis::alias::explicitly_addressed_locals;
-use crate::mir::core::conditional_region::{
-    BoolCombine, ConditionalPredicate, ScalarConditionalRegion,
-};
-use crate::mir::core::expr::{binary_i32, const_i32, copied_local, copy_local, unary_i32};
+use crate::mir::core::conditional_region::{BoolCombine, ConditionalPredicate};
+use crate::mir::core::expr::{binary_i32, const_i32, copy_local, unary_i32};
 use crate::mir::core::liveness::LocalLiveness;
+use crate::mir::core::scalar_transfer::{ScalarRegionTransfer, ScalarValueId};
 use crate::mir::core::visit::LocalAccessCounts;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::{PassCounters, rejection_reasons};
 use crate::mir::passes::framework::{AnalysisSnapshot, AnalysisUsage, ChangeSet, PassInfo};
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram, MirType,
-    MirUnaryOp, Operand, Place, Rvalue, Statement, Terminator,
+    BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram, MirType, MirUnaryOp,
+    Operand, Place, Statement, Terminator,
 };
 
 /// If-converts a strict conditional integer reduction inside a natural loop.
@@ -71,7 +69,6 @@ rejection_reasons! {
     enum Reject {
         ControlShape => Capability, "rejected_control_shape",
         NotMustExecute => Capability, "rejected_not_must_execute",
-        PredicateShape => Capability, "rejected_predicate_shape",
         ReductionShape => Capability, "rejected_reduction_shape",
         AddressTaken => Capability, "rejected_address_taken",
         Pressure => Profitability, "rejected_pressure",
@@ -84,7 +81,8 @@ struct Candidate {
     first: BasicBlockId,
     update: BasicBlockId,
     join: BasicBlockId,
-    predicate: Predicate,
+    predicate: ConditionalPredicate,
+    replay: Vec<Statement>,
     accumulator: LocalId,
     contribution: Operand,
 }
@@ -92,38 +90,13 @@ struct Candidate {
 impl Candidate {
     fn blocks(&self) -> Vec<BasicBlockId> {
         std::iter::once(self.first)
-            .chain(self.predicate.extra_blocks())
+            .chain(self.predicate.extra_block())
             .chain([self.update, self.join])
             .collect()
     }
 
     fn removed_branches(&self) -> usize {
-        1 + self.predicate.extra_blocks().count()
-    }
-}
-
-#[derive(Clone)]
-enum Predicate {
-    Direct {
-        condition: LocalId,
-        update_on_true: bool,
-    },
-    ShortCircuit {
-        kind: BoolCombine,
-        second: BasicBlockId,
-        first_condition: LocalId,
-        second_condition: LocalId,
-        second_comparison: Statement,
-    },
-}
-
-impl Predicate {
-    fn extra_blocks(&self) -> impl Iterator<Item = BasicBlockId> {
-        match self {
-            Self::Direct { .. } => None,
-            Self::ShortCircuit { second, .. } => Some(*second),
-        }
-        .into_iter()
+        1 + usize::from(self.predicate.extra_block().is_some())
     }
 }
 
@@ -171,7 +144,7 @@ fn optimize_function(
                 continue;
             }
             counters.inc("candidates_seen");
-            let Some(region) = ScalarConditionalRegion::analyze(function, cfg, first) else {
+            let Some(region) = ScalarRegionTransfer::analyze(function, cfg, &counts, first) else {
                 counters.reject(Reject::ControlShape);
                 continue;
             };
@@ -179,7 +152,6 @@ fn optimize_function(
                 function,
                 dom,
                 &address_taken,
-                &counts,
                 natural_loop,
                 &loop_blocks,
                 region,
@@ -241,9 +213,8 @@ fn has_structural_candidate(function: &MirFunction) -> bool {
     let counts = LocalAccessCounts::analyze(function);
     let address_taken = explicitly_addressed_locals(function);
     function.blocks.iter().any(|(first, _)| {
-        ScalarConditionalRegion::analyze(function, &cfg, first).is_some_and(|region| {
-            match_region_candidate(function, &address_taken, &counts, region).is_ok()
-        })
+        ScalarRegionTransfer::analyze(function, &cfg, &counts, first)
+            .is_some_and(|region| match_region_candidate(function, &address_taken, region).is_ok())
     })
 }
 
@@ -273,13 +244,12 @@ fn match_candidate(
     function: &MirFunction,
     dom: &crate::mir::analysis::DominatorTree,
     address_taken: &HashSet<LocalId>,
-    counts: &LocalAccessCounts,
     natural_loop: &crate::mir::analysis::NaturalLoop,
     loop_blocks: &HashSet<BasicBlockId>,
-    region: ScalarConditionalRegion,
+    region: ScalarRegionTransfer,
 ) -> Result<Candidate, Reject> {
     let latch = natural_loop.unique_latch().ok_or(Reject::ControlShape)?;
-    let candidate = match_region_candidate(function, address_taken, counts, region)?;
+    let candidate = match_region_candidate(function, address_taken, region)?;
     if !candidate
         .blocks()
         .iter()
@@ -305,68 +275,10 @@ fn match_candidate(
 fn match_region_candidate(
     function: &MirFunction,
     address_taken: &HashSet<LocalId>,
-    counts: &LocalAccessCounts,
-    region: ScalarConditionalRegion,
+    region: ScalarRegionTransfer,
 ) -> Result<Candidate, Reject> {
     let first = region.entry;
-    let predicate = match region.predicate {
-        ConditionalPredicate::Direct {
-            condition,
-            update_on_true,
-        } => Predicate::Direct {
-            condition: match_fresh_comparison(
-                function,
-                function
-                    .blocks
-                    .get(first)
-                    .and_then(|block| block.statements.last()),
-                &condition,
-                counts,
-            )?,
-            update_on_true,
-        },
-        ConditionalPredicate::ShortCircuit {
-            kind,
-            second,
-            first_condition,
-            second_condition,
-        } => {
-            let first_condition = match_fresh_comparison(
-                function,
-                function
-                    .blocks
-                    .get(first)
-                    .and_then(|block| block.statements.last()),
-                &first_condition,
-                counts,
-            )?;
-            let second_block = function.blocks.get(second).ok_or(Reject::ControlShape)?;
-            let [second_comparison] = second_block.statements.as_slice() else {
-                return Err(Reject::PredicateShape);
-            };
-            let second_condition = match_fresh_comparison(
-                function,
-                Some(second_comparison),
-                &second_condition,
-                counts,
-            )?;
-            if first_condition == second_condition {
-                return Err(Reject::PredicateShape);
-            }
-            Predicate::ShortCircuit {
-                kind,
-                second,
-                first_condition,
-                second_condition,
-                second_comparison: second_comparison.clone(),
-            }
-        }
-    };
-    let update_block = function
-        .blocks
-        .get(region.update)
-        .ok_or(Reject::ControlShape)?;
-    let reduction = match_reduction(function, update_block, counts)?;
+    let reduction = match_reduction(function, &region)?;
     if is_promotable_i32_local(function, reduction.accumulator)
         && !address_taken.contains(&reduction.accumulator)
     {
@@ -374,7 +286,8 @@ fn match_region_candidate(
             first,
             update: region.update,
             join: region.join,
-            predicate,
+            predicate: region.predicate,
+            replay: region.replay,
             accumulator: reduction.accumulator,
             contribution: reduction.contribution,
         })
@@ -394,119 +307,46 @@ fn is_promotable_i32_local(function: &MirFunction, local: LocalId) -> bool {
     })
 }
 
-fn match_fresh_comparison(
-    function: &MirFunction,
-    statement: Option<&Statement>,
-    discr: &Operand,
-    counts: &LocalAccessCounts,
-) -> Result<LocalId, Reject> {
-    let condition = copied_local(discr).ok_or(Reject::PredicateShape)?;
-    let Some(Statement::Assign {
-        place: Place::Local(destination),
-        rvalue: Rvalue::Binary { op, lhs, rhs, ty },
-    }) = statement
-    else {
-        return Err(Reject::PredicateShape);
-    };
-    if *destination != condition
-        || *ty != ScalarType::I32
-        || !is_comparison(*op)
-        || !is_plain_i32_operand(function, lhs)
-        || !is_plain_i32_operand(function, rhs)
-        || !counts.is_single_def_single_use(condition)
-        || !function.locals.get(condition).is_some_and(|decl| {
-            decl.ty == MirType::I32 && decl.object.is_none() && decl.kind == LocalKind::Temp
-        })
-    {
-        return Err(Reject::PredicateShape);
-    }
-    Ok(condition)
-}
-
-fn is_comparison(op: MirBinaryOp) -> bool {
-    matches!(
-        op,
-        MirBinaryOp::Eq
-            | MirBinaryOp::Ne
-            | MirBinaryOp::Lt
-            | MirBinaryOp::Le
-            | MirBinaryOp::Gt
-            | MirBinaryOp::Ge
-    )
-}
-
-fn is_plain_i32_operand(function: &MirFunction, operand: &Operand) -> bool {
-    match operand {
-        Operand::Const(ConstValue::I32(_)) => true,
-        Operand::Copy(place) => matches!(
-            place.as_ref(),
-            Place::Local(local)
-                if function
-                    .locals
-                    .get(*local)
-                    .is_some_and(|decl| decl.ty == MirType::I32 && decl.object.is_none())
-        ),
-        Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => false,
-    }
-}
-
 fn match_reduction(
     function: &MirFunction,
-    block: &BasicBlock,
-    counts: &LocalAccessCounts,
+    region: &ScalarRegionTransfer,
 ) -> Result<Reduction, Reject> {
-    match block.statements.as_slice() {
-        [
-            Statement::Assign {
-                place: Place::Local(accumulator),
-                rvalue,
-            },
-        ] => reduction_from_add(function, *accumulator, rvalue),
-        [
-            Statement::Assign {
-                place: Place::Local(temporary),
-                rvalue,
-            },
-            Statement::Assign {
-                place: Place::Local(accumulator),
-                rvalue: Rvalue::Use(temporary_value),
-            },
-        ] if copied_local(temporary_value) == Some(*temporary)
-            && counts.is_single_def_single_use(*temporary) =>
-        {
-            reduction_from_add(function, *accumulator, rvalue)
-        }
-        _ => Err(Reject::ReductionShape),
+    let mut reductions = region.updated_locals().filter_map(|accumulator| {
+        let output = region.output(accumulator)?;
+        let (_, true_value, false_value) = region.select(output)?;
+        let updated = if region.input(false_value) == Some(accumulator) {
+            true_value
+        } else if region.input(true_value) == Some(accumulator) {
+            false_value
+        } else {
+            return None;
+        };
+        let (lhs, rhs) = region.binary(updated, MirBinaryOp::Add)?;
+        let contribution = if region.input(lhs) == Some(accumulator) {
+            scalar_operand(region, rhs)
+        } else if region.input(rhs) == Some(accumulator) {
+            scalar_operand(region, lhs)
+        } else {
+            None
+        }?;
+        Some(Reduction {
+            accumulator,
+            contribution,
+        })
+    });
+    let reduction = reductions.next().ok_or(Reject::ReductionShape)?;
+    if reductions.next().is_some() || !is_promotable_i32_local(function, reduction.accumulator) {
+        return Err(Reject::ReductionShape);
     }
+    Ok(reduction)
 }
 
-fn reduction_from_add(
-    function: &MirFunction,
-    accumulator: LocalId,
-    rvalue: &Rvalue,
-) -> Result<Reduction, Reject> {
-    let Rvalue::Binary {
-        op: MirBinaryOp::Add,
-        lhs,
-        rhs,
-        ty: ScalarType::I32,
-    } = rvalue
-    else {
-        return Err(Reject::ReductionShape);
-    };
-    let lhs_is_accumulator = copied_local(lhs) == Some(accumulator);
-    let rhs_is_accumulator = copied_local(rhs) == Some(accumulator);
-    if lhs_is_accumulator == rhs_is_accumulator {
-        return Err(Reject::ReductionShape);
+fn scalar_operand(region: &ScalarRegionTransfer, value: ScalarValueId) -> Option<Operand> {
+    if let Some(local) = region.input(value) {
+        Some(copy_local(local))
+    } else {
+        region.constant(value).map(const_i32)
     }
-    let contribution = if lhs_is_accumulator { rhs } else { lhs };
-    if !is_plain_i32_operand(function, contribution) {
-        return Err(Reject::ReductionShape);
-    }
-    Ok(Reduction {
-        accumulator,
-        contribution: contribution.clone(),
-    })
 }
 
 fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(), CompileError> {
@@ -515,12 +355,13 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
         update,
         join,
         predicate,
+        replay,
         accumulator,
         contribution,
     } = candidate;
     let mask = function.push_named_temp(".branchless.mask", MirType::I32);
     let selected = function.push_named_temp(".branchless.value", MirType::I32);
-    let combined = matches!(&predicate, Predicate::ShortCircuit { .. })
+    let combined = matches!(&predicate, ConditionalPredicate::ShortCircuit { .. })
         .then(|| function.push_named_temp(".branchless.predicate", MirType::I32));
     let Some(first_block) = function.blocks.get_mut(first) else {
         return Err(CompileError::new(
@@ -529,30 +370,29 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
     };
 
     let (mask_value, extra_dead_block) = match predicate {
-        Predicate::Direct {
+        ConditionalPredicate::Direct {
             condition,
             update_on_true,
         } => {
             let value = if update_on_true {
-                unary_i32(MirUnaryOp::Neg, copy_local(condition))
+                unary_i32(MirUnaryOp::Neg, condition)
             } else {
-                binary_i32(MirBinaryOp::Sub, copy_local(condition), const_i32(1))
+                binary_i32(MirBinaryOp::Sub, condition, const_i32(1))
             };
             (value, None)
         }
-        Predicate::ShortCircuit {
+        ConditionalPredicate::ShortCircuit {
             kind,
             second,
             first_condition,
             second_condition,
-            second_comparison,
         } => {
             let combined = combined.ok_or_else(|| {
                 CompileError::new("internal error: missing branchless predicate temporary")
             })?;
             // The second comparison is the only speculated operation. The
             // matcher proves it has no side effect, memory access, or trap.
-            first_block.statements.push(second_comparison);
+            first_block.statements.extend(replay);
             first_block.statements.push(Statement::Assign {
                 place: Place::Local(combined),
                 rvalue: binary_i32(
@@ -560,8 +400,8 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
                         BoolCombine::And => MirBinaryOp::BitAnd,
                         BoolCombine::Or => MirBinaryOp::BitOr,
                     },
-                    copy_local(first_condition),
-                    copy_local(second_condition),
+                    first_condition,
+                    second_condition,
                 ),
             });
             (

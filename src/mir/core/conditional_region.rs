@@ -23,6 +23,15 @@ pub(crate) enum ConditionalPredicate {
     },
 }
 
+impl ConditionalPredicate {
+    pub(crate) fn extra_block(&self) -> Option<BasicBlockId> {
+        match self {
+            Self::Direct { .. } => None,
+            Self::ShortCircuit { second, .. } => Some(*second),
+        }
+    }
+}
+
 /// Exact single-entry conditional region whose selected arm reaches one join.
 ///
 /// The descriptor proves only CFG closure. Consumers decide whether predicate

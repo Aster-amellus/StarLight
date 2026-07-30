@@ -1,9 +1,15 @@
 use std::collections::HashMap;
 
 use crate::hir::{ConstValue, ScalarType};
+use crate::mir::analysis::Cfg;
+use crate::mir::core::conditional_region::{
+    BoolCombine, ConditionalPredicate, ScalarConditionalRegion,
+};
 use crate::mir::core::expr::{local_is_plain_i32, operand_const_i32};
+use crate::mir::core::visit::LocalAccessCounts;
 use crate::mir::{
-    BasicBlock, LocalId, MirBinaryOp, MirFunction, MirUnaryOp, Operand, Place, Rvalue, Statement,
+    BasicBlock, BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, MirType, MirUnaryOp,
+    Operand, Place, Rvalue, Statement,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +29,26 @@ pub(crate) enum ScalarValue {
         lhs: ScalarValueId,
         rhs: ScalarValueId,
     },
+    Select {
+        condition: ScalarValueId,
+        true_value: ScalarValueId,
+        false_value: ScalarValueId,
+    },
+}
+
+/// Symbolic equations for one exact acyclic conditional region.
+///
+/// The graph represents every update-block local as a `Select` between its
+/// value on region entry and the value computed by the selected arm. The CFG
+/// matcher is deliberately confined here; consumers match equations rather
+/// than block counts, temporary names, or copy-chain depth.
+pub(crate) struct ScalarRegionTransfer {
+    pub(crate) entry: BasicBlockId,
+    pub(crate) update: BasicBlockId,
+    pub(crate) join: BasicBlockId,
+    pub(crate) predicate: ConditionalPredicate,
+    pub(crate) replay: Vec<Statement>,
+    transfer: ScalarBlockTransfer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +106,210 @@ fn binary_is_total(op: MirBinaryOp, ty: ScalarType, rhs: &Operand) -> bool {
         }
         _ => true,
     }
+}
+
+impl ScalarRegionTransfer {
+    pub(crate) fn analyze(
+        function: &MirFunction,
+        cfg: &Cfg,
+        counts: &LocalAccessCounts,
+        entry: BasicBlockId,
+    ) -> Option<Self> {
+        let shape = ScalarConditionalRegion::analyze(function, cfg, entry)?;
+        let replay = match &shape.predicate {
+            ConditionalPredicate::Direct {
+                condition,
+                update_on_true: _,
+            } => {
+                match_fresh_scalar_predicate(
+                    function,
+                    function.blocks.get(entry)?,
+                    condition,
+                    counts,
+                    true,
+                )?;
+                Vec::new()
+            }
+            ConditionalPredicate::ShortCircuit {
+                second,
+                first_condition,
+                second_condition,
+                ..
+            } => {
+                let first_condition = match_fresh_scalar_predicate(
+                    function,
+                    function.blocks.get(entry)?,
+                    first_condition,
+                    counts,
+                    true,
+                )?;
+                let second_block = function.blocks.get(*second)?;
+                let second_condition = match_fresh_scalar_predicate(
+                    function,
+                    second_block,
+                    second_condition,
+                    counts,
+                    false,
+                )?;
+                if first_condition == second_condition {
+                    return None;
+                }
+                second_block.statements.clone()
+            }
+        };
+
+        let update_block = function.blocks.get(shape.update)?;
+        let mut transfer = ScalarBlockTransfer::analyze(function, update_block)?;
+        let condition = match &shape.predicate {
+            ConditionalPredicate::Direct { condition, .. } => {
+                transfer.input_value(copied_local(condition)?)
+            }
+            ConditionalPredicate::ShortCircuit {
+                kind,
+                first_condition,
+                second_condition,
+                ..
+            } => {
+                let lhs = transfer.input_value(copied_local(first_condition)?);
+                let rhs = transfer.input_value(copied_local(second_condition)?);
+                transfer.push(ScalarValue::Binary {
+                    op: match kind {
+                        BoolCombine::And => MirBinaryOp::BitAnd,
+                        BoolCombine::Or => MirBinaryOp::BitOr,
+                    },
+                    lhs,
+                    rhs,
+                })
+            }
+        };
+        let update_on_true = !matches!(
+            &shape.predicate,
+            ConditionalPredicate::Direct {
+                update_on_true: false,
+                ..
+            }
+        );
+        let updated_locals = transfer.defined_locals().collect::<Vec<_>>();
+        for local in updated_locals {
+            let updated = transfer.output(local)?;
+            let unchanged = transfer.input_value(local);
+            let (true_value, false_value) = if update_on_true {
+                (updated, unchanged)
+            } else {
+                (unchanged, updated)
+            };
+            let selected = transfer.push(ScalarValue::Select {
+                condition,
+                true_value,
+                false_value,
+            });
+            transfer.outputs.insert(local, selected);
+        }
+        Some(Self {
+            entry,
+            update: shape.update,
+            join: shape.join,
+            predicate: shape.predicate,
+            replay,
+            transfer,
+        })
+    }
+
+    pub(crate) fn output(&self, local: LocalId) -> Option<ScalarValueId> {
+        self.transfer.output(local)
+    }
+
+    pub(crate) fn updated_locals(&self) -> impl Iterator<Item = LocalId> + '_ {
+        self.transfer.defined_locals()
+    }
+
+    pub(crate) fn input(&self, value: ScalarValueId) -> Option<LocalId> {
+        self.transfer.input(value)
+    }
+
+    pub(crate) fn constant(&self, value: ScalarValueId) -> Option<i32> {
+        self.transfer.constant(value)
+    }
+
+    pub(crate) fn binary(
+        &self,
+        value: ScalarValueId,
+        op: MirBinaryOp,
+    ) -> Option<(ScalarValueId, ScalarValueId)> {
+        self.transfer.binary(value, op)
+    }
+
+    pub(crate) fn select(
+        &self,
+        value: ScalarValueId,
+    ) -> Option<(ScalarValueId, ScalarValueId, ScalarValueId)> {
+        match self.transfer.value(value) {
+            ScalarValue::Select {
+                condition,
+                true_value,
+                false_value,
+            } => Some((condition, true_value, false_value)),
+            _ => None,
+        }
+    }
+}
+
+fn match_fresh_scalar_predicate(
+    function: &MirFunction,
+    block: &BasicBlock,
+    discr: &Operand,
+    counts: &LocalAccessCounts,
+    allow_memory_inputs: bool,
+) -> Option<LocalId> {
+    let transfer = if allow_memory_inputs {
+        ScalarBlockTransfer::analyze_with_memory_inputs(function, block)?
+    } else {
+        ScalarBlockTransfer::analyze(function, block)?
+    };
+    let condition = copied_local(discr)?;
+    let root = transfer.output(condition)?;
+    let ScalarValue::Binary { op, .. } = transfer.value(root) else {
+        return None;
+    };
+    if !is_comparison(op) {
+        return None;
+    }
+    is_fresh_predicate_temp(function, counts, condition).then_some(condition)
+}
+
+fn is_fresh_predicate_temp(
+    function: &MirFunction,
+    counts: &LocalAccessCounts,
+    local: LocalId,
+) -> bool {
+    counts.is_single_def_single_use(local)
+        && function.locals.get(local).is_some_and(|declaration| {
+            declaration.ty == MirType::I32
+                && declaration.object.is_none()
+                && declaration.kind == LocalKind::Temp
+        })
+}
+
+fn is_comparison(op: MirBinaryOp) -> bool {
+    matches!(
+        op,
+        MirBinaryOp::Eq
+            | MirBinaryOp::Ne
+            | MirBinaryOp::Lt
+            | MirBinaryOp::Le
+            | MirBinaryOp::Gt
+            | MirBinaryOp::Ge
+    )
+}
+
+fn copied_local(operand: &Operand) -> Option<LocalId> {
+    let Operand::Copy(place) = operand else {
+        return None;
+    };
+    let Place::Local(local) = place.as_ref() else {
+        return None;
+    };
+    Some(*local)
 }
 
 /// Symbolically executes one straight-line block of total i32 assignments.
@@ -172,6 +402,15 @@ impl ScalarBlockTransfer {
         }
     }
 
+    fn input_value(&mut self, local: LocalId) -> ScalarValueId {
+        if let Some(value) = self.inputs.get(&local).copied() {
+            return value;
+        }
+        let value = self.push(ScalarValue::Input(local));
+        self.inputs.insert(local, value);
+        value
+    }
+
     pub(crate) fn constant(&self, id: ScalarValueId) -> Option<i32> {
         match self.value(id) {
             ScalarValue::Const(value) => Some(value),
@@ -219,6 +458,15 @@ impl ScalarBlockTransfer {
             ScalarValue::Unary { arg, .. } => self.depends_on(arg, input),
             ScalarValue::Binary { lhs, rhs, .. } => {
                 self.depends_on(lhs, input) || self.depends_on(rhs, input)
+            }
+            ScalarValue::Select {
+                condition,
+                true_value,
+                false_value,
+            } => {
+                self.depends_on(condition, input)
+                    || self.depends_on(true_value, input)
+                    || self.depends_on(false_value, input)
             }
             ScalarValue::Input(_) | ScalarValue::MemoryInput | ScalarValue::Const(_) => false,
         }
@@ -275,12 +523,7 @@ impl ScalarBlockTransfer {
                     if let Some(value) = self.outputs.get(local).copied() {
                         return Some(value);
                     }
-                    if let Some(value) = self.inputs.get(local).copied() {
-                        return Some(value);
-                    }
-                    let value = self.push(ScalarValue::Input(*local));
-                    self.inputs.insert(*local, value);
-                    Some(value)
+                    Some(self.input_value(*local))
                 }
                 _ if self.allow_memory_inputs => {
                     if let Some((_, value)) = self

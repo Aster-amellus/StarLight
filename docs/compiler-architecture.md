@@ -1281,8 +1281,10 @@ RISC-V backend: target-specific peephole and ABI lowering
 - `ScalarConditionalRegion` 统一识别具有精确 predecessor 集的单入口、单出口
   scalar diamond，以及最多两级的 `&&` / `||` 短路区域。它只描述 CFG 闭合、
   predicate 数据入口和被选择的 update block，不推断表达式可投机性；
-  branchless reduction 与 branch-reduction-jam 分别继续证明自己的算术、内存、
-  must-execute 和压力条件；
+  `ScalarRegionTransfer` 进一步把无副作用的 update arm 表达为
+  `select(predicate, updated, entry)` 标量方程，copy chain 在 DAG 中直接折叠；
+  branchless reduction 因而按归约方程而不是 statement 数量或临时变量层数匹配。
+  branch-reduction-jam 仍独立证明其内存、must-execute 和压力条件；
 - `LoopBranchlessReduction` / `loop-branchless-reduction`：把 innermost、唯一 latch
   自然循环中的单比较 diamond
   `if (p) acc += value`，以及严格两级短路条件归约
@@ -1293,7 +1295,8 @@ RISC-V backend: target-specific peephole and ABI lowering
   单定义单使用、结果规范为 0/1 的纯 i32 比较，第二个 predicate block
   只能包含该比较；load、call、浮点、
   cast、division/remainder、`Move` 和其他可能有副作用或 trap 的 RHS 均不投机。
-  update 必须精确为直接或单 temp-copy 的 wrapping i32 `acc += value`，accumulator
+  update 必须是可符号执行的 total wrapping i32 `acc += value` 方程，允许任意深度
+  的纯 scalar copy chain；accumulator
   不得 address-taken，second/update 还必须具有精确 predecessor 集。为保证变换处于
   热稳态，join 必须就是唯一 latch、head 必须支配 latch，冷侧 diamond、nested
   owner 和 multi-latch 均拒绝。整数压力的全函数 liveness 每函数只求解一次，再对
