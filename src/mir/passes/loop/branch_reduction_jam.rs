@@ -7,7 +7,7 @@ use crate::mir::analysis::affine::{GroupedRowLaneAccesses, have_same_static_inde
 use crate::mir::analysis::alias::{AliasFacts, StaticObjectFacts};
 use crate::mir::core::conditional_region::{ConditionalPredicate, ScalarConditionalRegion};
 use crate::mir::core::expr::{
-    assigned_copy, copied_local, local_is_plain_i32, operand_const_i32 as i32_constant,
+    assigned_copy, copied_local, copy_local, local_is_plain_i32, operand_const_i32 as i32_constant,
 };
 use crate::mir::core::lane_schedule::{GroupedLaneBody, GroupedLaneSchedule};
 use crate::mir::core::liveness::{loop_integer_pressure_fits, peak_integer_pressure};
@@ -17,7 +17,7 @@ use crate::mir::core::loop_shape::{
     analyze_square_counted_loop_nest, clone_zero_initializers, find_multiply_add_reduction,
     match_accumulator_output_latch,
 };
-use crate::mir::core::scalar_transfer::{ScalarBlockTransfer, ScalarValue};
+use crate::mir::core::scalar_transfer::ScalarPredicateTransfer;
 use crate::mir::core::visit::{LocalAccessCounts, statement_def_place};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -25,10 +25,7 @@ use crate::mir::passes::counters::{PassCounters, rejection_reasons};
 use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
-use crate::mir::{
-    BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, Operand, Place, Statement,
-    Terminator,
-};
+use crate::mir::{BasicBlockId, MirFunction, MirProgram, Operand, Place, Statement, Terminator};
 
 /// Groups four adjacent lanes of a strict branch-controlled integer reduction.
 pub struct LoopBranchReductionJam;
@@ -96,14 +93,6 @@ rejection_reasons! {
         AddressTaken => Capability, "rejected_address_taken",
         Pressure => Profitability, "rejected_pressure",
     }
-}
-
-#[derive(Clone)]
-struct Predicate {
-    statements: Vec<Statement>,
-    locals: Vec<LocalId>,
-    inputs: (Operand, Operand),
-    condition: LocalId,
 }
 
 fn optimize_function(
@@ -207,7 +196,25 @@ fn match_candidate(
         return Err(Reject::NestShape);
     }
 
-    let predicate = match_predicate(function, diamond.entry, condition)?;
+    let predicate_block = function
+        .blocks
+        .get(diamond.entry)
+        .ok_or(Reject::PredicateShape)?;
+    let predicate =
+        ScalarPredicateTransfer::analyze(function, predicate_block, &copy_local(condition), true)
+            .filter(|predicate| {
+                predicate.statements.len() <= MAX_BRANCH_JAM_PREDICATE_STATEMENTS
+                    && predicate.local_inputs.is_empty()
+            })
+            .ok_or(Reject::PredicateShape)?;
+    let [predicate_lhs, predicate_rhs] = predicate.memory_inputs.as_slice() else {
+        return Err(Reject::PredicateShape);
+    };
+    if !matches!(predicate_lhs, Operand::Copy(place) if matches!(place.as_ref(), Place::Index { .. }))
+        || !matches!(predicate_rhs, Operand::Copy(place) if matches!(place.as_ref(), Place::Index { .. }))
+    {
+        return Err(Reject::PredicateShape);
+    }
     let reduction = match_reduction(function, analyses.alias(), local_counts, diamond.update)
         .ok_or(Reject::BodyShape)?;
     let accumulator = reduction.accumulator;
@@ -229,7 +236,7 @@ fn match_candidate(
         return Err(Reject::BodyShape);
     };
     let mut lane_private = vec![accumulator];
-    lane_private.extend(predicate.locals.iter().copied());
+    lane_private.extend(predicate.defined_locals.iter().copied());
     lane_private.extend([
         reduction.product,
         reduction.accumulate_temp,
@@ -248,7 +255,7 @@ fn match_candidate(
         analyses.alias(),
         output,
         &[
-            (&predicate.inputs.0, &predicate.inputs.1),
+            (predicate_lhs, predicate_rhs),
             (&reduction.product_lhs, &reduction.product_rhs),
         ],
         &defined,
@@ -286,7 +293,7 @@ fn match_candidate(
         outer_guard.comparison,
         inner_guard.comparison,
     ];
-    mandatory_distinct.extend(predicate.locals.iter().copied());
+    mandatory_distinct.extend(predicate.defined_locals.iter().copied());
     let mut distinct = HashSet::new();
     if mandatory_distinct
         .iter()
@@ -358,60 +365,6 @@ fn match_candidate(
             reduction_roles.common.clone(),
         ],
     })
-}
-
-fn match_predicate(
-    function: &MirFunction,
-    block: BasicBlockId,
-    terminator_condition: LocalId,
-) -> Result<Predicate, Reject> {
-    let block = function.blocks.get(block).ok_or(Reject::PredicateShape)?;
-    if block.statements.is_empty() || block.statements.len() > MAX_BRANCH_JAM_PREDICATE_STATEMENTS {
-        return Err(Reject::PredicateShape);
-    }
-
-    let transfer = ScalarBlockTransfer::analyze_with_memory_inputs(function, block)
-        .ok_or(Reject::PredicateShape)?;
-    let condition = transfer
-        .output(terminator_condition)
-        .ok_or(Reject::PredicateShape)?;
-    if !matches!(
-        transfer.value(condition),
-        ScalarValue::Binary { op, .. } if is_comparison(op)
-    ) || transfer.input_locals().next().is_some()
-    {
-        return Err(Reject::PredicateShape);
-    }
-    let inputs = transfer.memory_inputs().cloned().collect::<Vec<_>>();
-    let [first, second] = inputs.as_slice() else {
-        return Err(Reject::PredicateShape);
-    };
-    if !matches!(first, Operand::Copy(place) if matches!(place.as_ref(), Place::Index { .. }))
-        || !matches!(second, Operand::Copy(place) if matches!(place.as_ref(), Place::Index { .. }))
-    {
-        return Err(Reject::PredicateShape);
-    }
-    let mut locals = transfer.defined_locals().collect::<Vec<_>>();
-    locals.sort_by_key(|local| local.raw());
-
-    Ok(Predicate {
-        statements: block.statements.clone(),
-        locals,
-        inputs: (first.clone(), second.clone()),
-        condition: terminator_condition,
-    })
-}
-
-const fn is_comparison(op: MirBinaryOp) -> bool {
-    matches!(
-        op,
-        MirBinaryOp::Eq
-            | MirBinaryOp::Ne
-            | MirBinaryOp::Lt
-            | MirBinaryOp::Le
-            | MirBinaryOp::Gt
-            | MirBinaryOp::Ge
-    )
 }
 
 fn match_reduction(

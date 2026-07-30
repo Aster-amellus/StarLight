@@ -51,6 +51,19 @@ pub(crate) struct ScalarRegionTransfer {
     transfer: ScalarBlockTransfer,
 }
 
+/// A total scalar predicate lowered to an equation graph.
+///
+/// Consumers receive semantic inputs and defined locals without depending on
+/// the predicate's temporary or copy-chain spelling. Exact memory operands are
+/// inputs only; this analysis does not authorize moving or duplicating them.
+pub(crate) struct ScalarPredicateTransfer {
+    pub(crate) condition: LocalId,
+    pub(crate) statements: Vec<Statement>,
+    pub(crate) local_inputs: Vec<LocalId>,
+    pub(crate) memory_inputs: Vec<Operand>,
+    pub(crate) defined_locals: Vec<LocalId>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScalarReplayPolicy {
     /// Copy local values or form addresses, but never consume a moved value.
@@ -121,13 +134,13 @@ impl ScalarRegionTransfer {
                 condition,
                 update_on_true: _,
             } => {
-                match_fresh_scalar_predicate(
+                let predicate = ScalarPredicateTransfer::analyze(
                     function,
                     function.blocks.get(entry)?,
                     condition,
-                    counts,
                     true,
                 )?;
+                is_fresh_predicate_temp(function, counts, predicate.condition).then_some(())?;
                 Vec::new()
             }
             ConditionalPredicate::ShortCircuit {
@@ -136,25 +149,26 @@ impl ScalarRegionTransfer {
                 second_condition,
                 ..
             } => {
-                let first_condition = match_fresh_scalar_predicate(
+                let first_condition = ScalarPredicateTransfer::analyze(
                     function,
                     function.blocks.get(entry)?,
                     first_condition,
-                    counts,
                     true,
                 )?;
+                is_fresh_predicate_temp(function, counts, first_condition.condition)
+                    .then_some(())?;
                 let second_block = function.blocks.get(*second)?;
-                let second_condition = match_fresh_scalar_predicate(
+                let second = ScalarPredicateTransfer::analyze(
                     function,
                     second_block,
                     second_condition,
-                    counts,
                     false,
                 )?;
-                if first_condition == second_condition {
+                is_fresh_predicate_temp(function, counts, second.condition).then_some(())?;
+                if first_condition.condition == second.condition {
                     return None;
                 }
-                second_block.statements.clone()
+                second.statements
             }
         };
 
@@ -254,27 +268,38 @@ impl ScalarRegionTransfer {
     }
 }
 
-fn match_fresh_scalar_predicate(
-    function: &MirFunction,
-    block: &BasicBlock,
-    discr: &Operand,
-    counts: &LocalAccessCounts,
-    allow_memory_inputs: bool,
-) -> Option<LocalId> {
-    let transfer = if allow_memory_inputs {
-        ScalarBlockTransfer::analyze_with_memory_inputs(function, block)?
-    } else {
-        ScalarBlockTransfer::analyze(function, block)?
-    };
-    let condition = copied_local(discr)?;
-    let root = transfer.output(condition)?;
-    let ScalarValue::Binary { op, .. } = transfer.value(root) else {
-        return None;
-    };
-    if !is_comparison(op) {
-        return None;
+impl ScalarPredicateTransfer {
+    pub(crate) fn analyze(
+        function: &MirFunction,
+        block: &BasicBlock,
+        discr: &Operand,
+        allow_memory_inputs: bool,
+    ) -> Option<Self> {
+        let transfer = if allow_memory_inputs {
+            ScalarBlockTransfer::analyze_with_memory_inputs(function, block)?
+        } else {
+            ScalarBlockTransfer::analyze(function, block)?
+        };
+        let condition = copied_local(discr)?;
+        let root = transfer.output(condition)?;
+        let ScalarValue::Binary { op, .. } = transfer.value(root) else {
+            return None;
+        };
+        if !is_comparison(op) {
+            return None;
+        }
+        let mut local_inputs = transfer.input_locals().collect::<Vec<_>>();
+        local_inputs.sort_by_key(|local| local.raw());
+        let mut defined_locals = transfer.defined_locals().collect::<Vec<_>>();
+        defined_locals.sort_by_key(|local| local.raw());
+        Some(Self {
+            condition,
+            statements: block.statements.clone(),
+            local_inputs,
+            memory_inputs: transfer.memory_inputs().cloned().collect(),
+            defined_locals,
+        })
     }
-    is_fresh_predicate_temp(function, counts, condition).then_some(condition)
 }
 
 fn is_fresh_predicate_temp(
