@@ -1,13 +1,14 @@
 use std::collections::HashSet;
 
 use crate::error::CompileError;
-use crate::hir::{ConstValue, ScalarType};
+use crate::hir::ConstValue;
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::affine::{AffineExpr, AffineResolver};
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::analysis::memory_effects::RegionMemoryEffects;
 use crate::mir::core::expr::{
-    assign_i32_binary, const_i32, copied_local, copy_local, operand_const_i32 as const_i32_operand,
+    assign_i32_binary, assigned_i32_binary, const_i32, copied_local, copy_local,
+    operand_const_i32 as const_i32_operand, resolve_i32_comparison,
 };
 use crate::mir::core::liveness::peak_integer_pressure;
 use crate::mir::core::loop_facts::local_defined_in_blocks;
@@ -15,7 +16,7 @@ use crate::mir::core::loop_shape::{
     analyze_square_counted_loop_nest, loop_block_set, unique_goto_preheader,
 };
 use crate::mir::core::scalar_transfer::ScalarReplayPolicy;
-use crate::mir::core::visit::LocalAccessCounts;
+use crate::mir::core::visit::{LocalAccessCounts, statement_defines_local};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::{PassCounters, rejection_reasons};
@@ -449,78 +450,37 @@ fn match_condition_block(
     expected_op: MirBinaryOp,
 ) -> Option<ConditionBlock> {
     let block = function.blocks.get(block_id)?;
-    let len = block.statements.len();
-    let first_candidate = len.saturating_sub(2);
-    for comparison_index in first_candidate..len {
-        let Statement::Assign {
-            place: Place::Local(comparison),
-            rvalue:
-                Rvalue::Binary {
-                    op,
-                    lhs,
-                    rhs,
-                    ty: ScalarType::I32,
-                },
-        } = block.statements.get(comparison_index)?
-        else {
-            continue;
-        };
-        if *op != expected_op {
-            continue;
-        }
-        let tail = &block.statements[comparison_index + 1..];
-        let (condition, mut defined_locals) = match tail {
-            [] => (*comparison, vec![*comparison]),
-            [
-                Statement::Assign {
-                    place: Place::Local(condition),
-                    rvalue: Rvalue::Use(source),
-                },
-            ] if copied_local(source) == Some(*comparison) => {
-                (*condition, vec![*comparison, *condition])
-            }
-            [
-                Statement::Assign {
-                    place: Place::Local(condition),
-                    rvalue:
-                        Rvalue::Binary {
-                            op: MirBinaryOp::Ne,
-                            lhs: bool_lhs,
-                            rhs: bool_rhs,
-                            ty: ScalarType::I32,
-                        },
-                },
-            ] if (copied_local(bool_lhs) == Some(*comparison)
-                && const_i32_operand(bool_rhs) == Some(0))
-                || (copied_local(bool_rhs) == Some(*comparison)
-                    && const_i32_operand(bool_lhs) == Some(0)) =>
-            {
-                (*condition, vec![*comparison, *condition])
-            }
-            _ => continue,
-        };
-        defined_locals.dedup();
-        let Terminator::SwitchBool {
-            discr,
-            false_target,
-            true_target,
-        } = &block.terminator
-        else {
-            return None;
-        };
-        if copied_local(discr) != Some(condition) {
-            return None;
-        }
-        return Some(ConditionBlock {
-            prefix: block.statements[..comparison_index].to_vec(),
-            lhs: lhs.clone(),
-            rhs: rhs.clone(),
-            false_target: *false_target,
-            true_target: *true_target,
-            defined_locals,
-        });
+    let Terminator::SwitchBool {
+        discr,
+        false_target,
+        true_target,
+    } = &block.terminator
+    else {
+        return None;
+    };
+    let condition = copied_local(discr)?;
+    let comparison = resolve_i32_comparison(block, discr, |_| true)?;
+    let Rvalue::Binary { op, lhs, rhs, .. } = comparison.rvalue else {
+        return None;
+    };
+    let expected_suffix = usize::from(condition != comparison.destination);
+    if *op != expected_op
+        || comparison.inverted
+        || comparison.has_inverting_wrapper
+        || block.statements.len() != comparison.statement_index + expected_suffix + 1
+    {
+        return None;
     }
-    None
+    let mut defined_locals = vec![comparison.destination, condition];
+    defined_locals.dedup();
+    Some(ConditionBlock {
+        prefix: block.statements[..comparison.statement_index].to_vec(),
+        lhs: lhs.clone(),
+        rhs: rhs.clone(),
+        false_target: *false_target,
+        true_target: *true_target,
+        defined_locals,
+    })
 }
 
 fn match_hoisted_condition_block(
@@ -572,52 +532,20 @@ fn comparison_definition(
     destination: LocalId,
     expected_op: MirBinaryOp,
 ) -> Option<(Operand, Operand)> {
-    let mut definition = None;
-    for statement in &block.statements {
-        let Statement::Assign {
-            place: Place::Local(current),
-            rvalue:
-                Rvalue::Binary {
-                    op,
-                    lhs,
-                    rhs,
-                    ty: ScalarType::I32,
-                },
-        } = statement
-        else {
-            continue;
-        };
-        if *current == destination && *op == expected_op {
-            if definition.is_some() {
-                return None;
-            }
-            definition = Some((lhs.clone(), rhs.clone()));
-        }
-    }
-    definition
+    let mut definitions = block.statements.iter().filter_map(|statement| {
+        let (current, lhs, rhs) = assigned_i32_binary(statement, expected_op)?;
+        (current == destination).then(|| (lhs.clone(), rhs.clone()))
+    });
+    let definition = definitions.next()?;
+    definitions.next().is_none().then_some(definition)
 }
 
 fn assigned_ne_zero(statement: &Statement) -> Option<(LocalId, LocalId)> {
-    let Statement::Assign {
-        place: Place::Local(destination),
-        rvalue:
-            Rvalue::Binary {
-                op: MirBinaryOp::Ne,
-                lhs,
-                rhs,
-                ty: ScalarType::I32,
-            },
-    } = statement
-    else {
-        return None;
-    };
-    if let (Some(source), Some(0)) = (copied_local(lhs), const_i32_operand(rhs)) {
-        return Some((*destination, source));
-    }
-    let (Some(source), Some(0)) = (copied_local(rhs), const_i32_operand(lhs)) else {
-        return None;
-    };
-    Some((*destination, source))
+    let (destination, lhs, rhs) = assigned_i32_binary(statement, MirBinaryOp::Ne)?;
+    copied_local(lhs)
+        .filter(|_| const_i32_operand(rhs) == Some(0))
+        .or_else(|| copied_local(rhs).filter(|_| const_i32_operand(lhs) == Some(0)))
+        .map(|source| (destination, source))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -699,8 +627,10 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
     // LICM may have moved row-only guard comparisons into the kc preheader.
     // Their unique-use proof above makes them dead on the branch-free copy.
     kc_preheader.statements.retain(|statement| {
-        !statement_defined_local(statement)
-            .is_some_and(|local| candidate.skipped_guard_locals.contains(&local))
+        !candidate
+            .skipped_guard_locals
+            .iter()
+            .any(|local| statement_defines_local(statement, *local))
     });
 
     let ids @ [
@@ -854,20 +784,6 @@ fn clone_block(function: &MirFunction, block: BasicBlockId) -> Result<BasicBlock
         .get(block)
         .cloned()
         .ok_or_else(|| CompileError::new("internal error: missing stencil block"))
-}
-
-fn statement_defined_local(statement: &Statement) -> Option<LocalId> {
-    match statement {
-        Statement::Assign {
-            place: Place::Local(local),
-            ..
-        }
-        | Statement::ZeroInit {
-            place: Place::Local(local),
-            ..
-        } => Some(*local),
-        Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => None,
-    }
 }
 
 fn loop_condition_operand(terminator: &Terminator) -> Result<Operand, CompileError> {
