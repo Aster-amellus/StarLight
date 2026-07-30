@@ -8,6 +8,9 @@ use crate::mir::core::cfg::terminator_successors;
 use crate::mir::core::expr::local_address_is_taken;
 use crate::mir::core::loop_facts::LoopRegion;
 use crate::mir::core::loop_shape::analyze_counted_loop;
+use crate::mir::core::remap::{
+    try_remap_operand, try_remap_place, try_remap_rvalue, try_remap_statement,
+};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::framework::{ChangeSet, PassInfo};
@@ -767,7 +770,7 @@ fn inline_recursive_guard_site(
                 "internal error: recursive guard seed lost switch",
             ));
         };
-        let discr = map_guard_operand(discr, &local_map)?;
+        let discr = try_remap_operand(discr, &|local| mapped_local(&local_map, local))?;
         let continue_block = guard_blocks
             .get(index + 1)
             .copied()
@@ -798,7 +801,9 @@ fn inline_recursive_guard_site(
         if let (Some(value), Some(destination)) = (&step.base_value, &site.destination) {
             base_statements.push(Statement::Assign {
                 place: destination.clone(),
-                rvalue: Rvalue::Use(map_guard_operand(value, &local_map)?),
+                rvalue: Rvalue::Use(try_remap_operand(value, &|local| {
+                    mapped_local(&local_map, local)
+                })?),
             });
         }
         replace_block(
@@ -876,65 +881,12 @@ fn map_guard_statement(
         ));
     };
     let mapped = caller.locals.push(clone_inline_local(local));
-    let mapped_rvalue = map_guard_rvalue(rvalue, local_map)?;
+    let mapped_rvalue = try_remap_rvalue(rvalue, &|local| mapped_local(local_map, local))?;
     local_map.insert(dst.raw(), mapped);
     Ok(Statement::Assign {
         place: Place::Local(mapped),
         rvalue: mapped_rvalue,
     })
-}
-
-fn map_guard_rvalue(
-    rvalue: &Rvalue,
-    local_map: &BTreeMap<u32, LocalId>,
-) -> Result<Rvalue, CompileError> {
-    match rvalue {
-        Rvalue::Use(operand) => Ok(Rvalue::Use(map_guard_operand(operand, local_map)?)),
-        Rvalue::Unary { op, arg, ty } => Ok(Rvalue::Unary {
-            op: *op,
-            arg: map_guard_operand(arg, local_map)?,
-            ty: *ty,
-        }),
-        Rvalue::Binary { op, lhs, rhs, ty } => Ok(Rvalue::Binary {
-            op: *op,
-            lhs: map_guard_operand(lhs, local_map)?,
-            rhs: map_guard_operand(rhs, local_map)?,
-            ty: *ty,
-        }),
-        Rvalue::Cast { arg, from, to } => Ok(Rvalue::Cast {
-            arg: map_guard_operand(arg, local_map)?,
-            from: *from,
-            to: *to,
-        }),
-        Rvalue::AddressOf(_) | Rvalue::Load(_) => Err(CompileError::new(
-            "internal error: impure rvalue in recursive guard",
-        )),
-    }
-}
-
-fn map_guard_operand(
-    operand: &Operand,
-    local_map: &BTreeMap<u32, LocalId>,
-) -> Result<Operand, CompileError> {
-    match operand {
-        Operand::Const(value) => Ok(Operand::Const(*value)),
-        Operand::Copy(place) => {
-            let Place::Local(local) = place.as_ref() else {
-                return Err(CompileError::new(
-                    "internal error: non-local operand in recursive guard",
-                ));
-            };
-            let Some(mapped) = local_map.get(&local.raw()).copied() else {
-                return Err(CompileError::new(
-                    "internal error: unmapped recursive guard operand",
-                ));
-            };
-            Ok(Operand::Copy(Box::new(Place::Local(mapped))))
-        }
-        Operand::Move(_) => Err(CompileError::new(
-            "internal error: move operand in recursive guard",
-        )),
-    }
 }
 
 fn inline_self_recursive_bounded(function: &mut MirFunction) -> Result<usize, CompileError> {
@@ -1167,9 +1119,10 @@ fn inline_call(
     }
 
     for (block_id, block) in callee.blocks.iter() {
+        let map_local = |local: LocalId| mapped_local(&local_map, local);
         let mapped_id = mapped_block(&block_map, block_id)?;
         let mapped = if let Some(return_block) =
-            map_return_block(block, &local_map, destination, continuation)?
+            map_return_block(block, &map_local, destination, continuation)?
         {
             return_block
         } else {
@@ -1177,9 +1130,9 @@ fn inline_call(
                 statements: block
                     .statements
                     .iter()
-                    .map(|statement| map_statement(statement, &local_map))
+                    .map(|statement| try_remap_statement(statement, &map_local))
                     .collect::<Result<Vec<_>, _>>()?,
-                terminator: map_inline_terminator(&block.terminator, &local_map, &block_map)?,
+                terminator: map_inline_terminator(&block.terminator, &map_local, &block_map)?,
             }
         };
         let Some(mapped_block) = caller.blocks.get_mut(mapped_id) else {
@@ -1301,35 +1254,9 @@ fn clone_inline_local(local: &LocalDecl) -> LocalDecl {
     }
 }
 
-fn map_statement(
-    statement: &Statement,
-    local_map: &BTreeMap<u32, LocalId>,
-) -> Result<Statement, CompileError> {
-    match statement {
-        Statement::Assign { place, rvalue } => Ok(Statement::Assign {
-            place: map_place(place, local_map)?,
-            rvalue: map_rvalue(rvalue, local_map)?,
-        }),
-        Statement::Store { address, value, ty } => Ok(Statement::Store {
-            address: map_operand(address, local_map)?,
-            value: map_operand(value, local_map)?,
-            ty: *ty,
-        }),
-        Statement::ZeroInit {
-            place,
-            elements,
-            element,
-        } => Ok(Statement::ZeroInit {
-            place: map_place(place, local_map)?,
-            elements: *elements,
-            element: *element,
-        }),
-    }
-}
-
 fn map_inline_terminator(
     terminator: &Terminator,
-    local_map: &BTreeMap<u32, LocalId>,
+    map_local: &impl Fn(LocalId) -> Result<LocalId, CompileError>,
     block_map: &BTreeMap<u32, BasicBlockId>,
 ) -> Result<Terminator, CompileError> {
     match terminator {
@@ -1339,7 +1266,7 @@ fn map_inline_terminator(
             false_target,
             true_target,
         } => Ok(Terminator::SwitchBool {
-            discr: map_operand(discr, local_map)?,
+            discr: try_remap_operand(discr, map_local)?,
             false_target: mapped_block(block_map, *false_target)?,
             true_target: mapped_block(block_map, *true_target)?,
         }),
@@ -1348,7 +1275,7 @@ fn map_inline_terminator(
             cases,
             default_target,
         } => Ok(Terminator::SwitchInt {
-            discr: map_operand(discr, local_map)?,
+            discr: try_remap_operand(discr, map_local)?,
             cases: cases
                 .iter()
                 .map(|case| {
@@ -1369,11 +1296,11 @@ fn map_inline_terminator(
             callee: *callee,
             args: args
                 .iter()
-                .map(|arg| map_operand(arg, local_map))
+                .map(|arg| try_remap_operand(arg, map_local))
                 .collect::<Result<Vec<_>, _>>()?,
             destination: destination
                 .as_ref()
-                .map(|place| map_place(place, local_map))
+                .map(|place| try_remap_place(place, map_local))
                 .transpose()?,
             target: mapped_block(block_map, *target)?,
         }),
@@ -1386,7 +1313,7 @@ fn map_inline_terminator(
 
 fn map_return_block(
     block: &BasicBlock,
-    local_map: &BTreeMap<u32, LocalId>,
+    map_local: &impl Fn(LocalId) -> Result<LocalId, CompileError>,
     destination: Option<&Place>,
     continuation: BasicBlockId,
 ) -> Result<Option<BasicBlock>, CompileError> {
@@ -1397,71 +1324,17 @@ fn map_return_block(
         statements: block
             .statements
             .iter()
-            .map(|statement| map_statement(statement, local_map))
+            .map(|statement| try_remap_statement(statement, map_local))
             .collect::<Result<Vec<_>, _>>()?,
         terminator: Terminator::Goto(continuation),
     };
     if let (Some(destination), Some(value)) = (destination, value) {
         mapped.statements.push(Statement::Assign {
             place: destination.clone(),
-            rvalue: Rvalue::Use(map_operand(value, local_map)?),
+            rvalue: Rvalue::Use(try_remap_operand(value, map_local)?),
         });
     }
     Ok(Some(mapped))
-}
-
-fn map_rvalue(rvalue: &Rvalue, local_map: &BTreeMap<u32, LocalId>) -> Result<Rvalue, CompileError> {
-    match rvalue {
-        Rvalue::Use(operand) => Ok(Rvalue::Use(map_operand(operand, local_map)?)),
-        Rvalue::Unary { op, arg, ty } => Ok(Rvalue::Unary {
-            op: *op,
-            arg: map_operand(arg, local_map)?,
-            ty: *ty,
-        }),
-        Rvalue::Binary { op, lhs, rhs, ty } => Ok(Rvalue::Binary {
-            op: *op,
-            lhs: map_operand(lhs, local_map)?,
-            rhs: map_operand(rhs, local_map)?,
-            ty: *ty,
-        }),
-        Rvalue::Cast { arg, from, to } => Ok(Rvalue::Cast {
-            arg: map_operand(arg, local_map)?,
-            from: *from,
-            to: *to,
-        }),
-        Rvalue::AddressOf(place) => Ok(Rvalue::AddressOf(map_place(place, local_map)?)),
-        Rvalue::Load(place) => Ok(Rvalue::Load(map_place(place, local_map)?)),
-    }
-}
-
-fn map_operand(
-    operand: &Operand,
-    local_map: &BTreeMap<u32, LocalId>,
-) -> Result<Operand, CompileError> {
-    match operand {
-        Operand::Const(value) => Ok(Operand::Const(*value)),
-        Operand::Copy(place) => Ok(Operand::Copy(Box::new(map_place(place, local_map)?))),
-        Operand::Move(place) => Ok(Operand::Move(Box::new(map_place(place, local_map)?))),
-    }
-}
-
-fn map_place(place: &Place, local_map: &BTreeMap<u32, LocalId>) -> Result<Place, CompileError> {
-    match place {
-        Place::Local(local) => Ok(Place::Local(mapped_local(local_map, *local)?)),
-        Place::Global(symbol) => Ok(Place::Global(*symbol)),
-        Place::Deref(local) => Ok(Place::Deref(mapped_local(local_map, *local)?)),
-        Place::Index {
-            base,
-            index,
-            stride,
-            element,
-        } => Ok(Place::Index {
-            base: Box::new(map_place(base, local_map)?),
-            index: map_operand(index, local_map)?,
-            stride: *stride,
-            element: *element,
-        }),
-    }
 }
 
 fn mapped_local(
