@@ -2,7 +2,11 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::error::CompileError;
 use crate::hir::ScalarType;
-use crate::mir::analysis::affine::{AffineMemoryAccess, AffineResolver};
+use crate::mir::analysis::affine::{
+    AffineAccessKind, AffineLoopBound as StableBound, AffineLoopDomain as LoopDomain,
+    AffineLoopLowerBound as LowerBound, AffineMemoryAccess, AffineRegionFootprint,
+    nested_affine_loop_domains,
+};
 use crate::mir::analysis::alias::{AliasResult, MemoryBase, StaticObjectFacts};
 use crate::mir::analysis::scev::ScevValue;
 use crate::mir::analysis::{LoopId, NaturalLoop};
@@ -14,7 +18,7 @@ use crate::mir::core::loop_facts::LoopExitFacts;
 use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm, LoopSimplifyForm};
 use crate::mir::core::visit::{
     LocalAccessCounts, LocalDefinitionSite, statement_def_place, statement_reads_local,
-    terminator_reads_local, visit_statement_read_places, visit_terminator_read_places,
+    terminator_reads_local,
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -50,33 +54,6 @@ rejection_reasons! {
         Effects => Capability, "rejected_effects",
         GuardBudget => Profitability, "rejected_guard_budget",
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum StableBound {
-    Const(i32),
-    Local(LocalId),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LowerBound {
-    Zero,
-    ParentPlus { parent: LocalId, offset: i32 },
-}
-
-#[derive(Debug, Clone)]
-struct LoopDomain {
-    loop_id: LoopId,
-    header: BasicBlockId,
-    latch: BasicBlockId,
-    preheader: BasicBlockId,
-    body: BasicBlockId,
-    exit: BasicBlockId,
-    induction: LocalId,
-    lower: LowerBound,
-    upper: StableBound,
-    depth: usize,
-    blocks: HashSet<BasicBlockId>,
 }
 
 #[derive(Debug, Clone)]
@@ -227,10 +204,22 @@ fn plan_rewrite(
         return Err(Reject::OuterIv);
     }
 
-    let domains = collect_nested_domains(function, analyses, &counted, local_counts);
+    let domains = nested_affine_loop_domains(
+        function,
+        analyses.cfg(),
+        analyses.dom(),
+        analyses.loops(),
+        analyses.loop_nest(),
+        analyses.scev(),
+        counted.loop_id,
+        &counted.blocks,
+        local_counts,
+    );
     let region =
         find_rect_reset(function, objects, analyses, &counted, &domains).ok_or(Reject::Reset)?;
     counters.inc("rect_resets_found");
+    let footprint = AffineRegionFootprint::analyze(function, counted.blocks.iter().copied())
+        .ok_or(Reject::Effects)?;
     let exit_facts = LoopExitFacts::get_or_compute(exit_facts, function, analyses.cfg());
     let values = exit_facts
         .contract(function, form.region(), form.header())
@@ -251,6 +240,7 @@ fn plan_rewrite(
         &counted,
         &domains,
         &region,
+        &footprint,
         local_counts,
         &mut runtime_bounds,
     ) {
@@ -400,122 +390,6 @@ fn outer_induction_is_observed(function: &MirFunction, counted: &RepeatLoop) -> 
     })
 }
 
-fn collect_nested_domains(
-    function: &MirFunction,
-    analyses: &AnalysisSnapshot,
-    counted: &RepeatLoop,
-    local_counts: &LocalAccessCounts,
-) -> Vec<LoopDomain> {
-    analyses
-        .loops()
-        .loops
-        .iter()
-        .enumerate()
-        .filter(|(loop_id, natural_loop)| {
-            *loop_id != counted.loop_id
-                && natural_loop
-                    .blocks
-                    .iter()
-                    .all(|block| counted.blocks.contains(block))
-        })
-        .filter_map(|(loop_id, natural_loop)| {
-            parse_loop_domain(
-                function,
-                analyses,
-                counted,
-                loop_id,
-                natural_loop,
-                local_counts,
-            )
-        })
-        .collect()
-}
-
-fn parse_loop_domain(
-    function: &MirFunction,
-    analyses: &AnalysisSnapshot,
-    counted: &RepeatLoop,
-    loop_id: LoopId,
-    natural_loop: &NaturalLoop,
-    local_counts: &LocalAccessCounts,
-) -> Option<LoopDomain> {
-    let control = match_repeat_counted_loop(function, analyses, natural_loop)?;
-    if control.step != 1 {
-        return None;
-    }
-    let lower = loop_lower_bound(function, analyses, control.preheader, control.induction)?;
-    if !induction_update_is_closed(function, &control, local_counts) {
-        return None;
-    }
-    let upper = stable_bound(function, analyses, counted, local_counts, &control)?;
-    Some(LoopDomain {
-        loop_id,
-        header: natural_loop.header,
-        latch: control.latch,
-        preheader: control.preheader,
-        body: control.body,
-        exit: control.exit,
-        induction: control.induction,
-        lower,
-        upper,
-        depth: analyses.loop_nest().depth(loop_id)?,
-        blocks: natural_loop.blocks.iter().copied().collect(),
-    })
-}
-
-fn loop_lower_bound(
-    function: &MirFunction,
-    analyses: &AnalysisSnapshot,
-    preheader: BasicBlockId,
-    induction: LocalId,
-) -> Option<LowerBound> {
-    let variables = analyses
-        .scev()
-        .add_recs()
-        .map(|add_rec| add_rec.local)
-        .filter(|local| *local != induction)
-        .collect::<Vec<_>>();
-    let expression = AffineResolver::at_block_end(function, analyses.dom(), preheader)?
-        .resolve(induction, &variables)?;
-    if expression.is_constant() && expression.constant_value() == 0 {
-        return Some(LowerBound::Zero);
-    }
-    let (parent, offset) = expression.unit_local_with_offset()?;
-    let offset = i32::try_from(offset).ok()?;
-    (offset >= 0).then_some(LowerBound::ParentPlus { parent, offset })
-}
-
-fn stable_bound(
-    function: &MirFunction,
-    analyses: &AnalysisSnapshot,
-    counted: &RepeatLoop,
-    local_counts: &LocalAccessCounts,
-    control: &CountedLoop,
-) -> Option<StableBound> {
-    let variables = function
-        .locals
-        .iter()
-        .map(|(local, _)| local)
-        .filter(|local| {
-            !local_address_is_taken(function, *local)
-                && local_counts
-                    .definition_sites(*local)
-                    .iter()
-                    .all(|site| !counted.blocks.contains(&site.block()))
-        })
-        .collect::<Vec<_>>();
-    let header = function.blocks.get(control.header)?;
-    let prefix = header.statements.get(..control.comparison_statement)?;
-    let expression = AffineResolver::after_prefix(function, analyses.dom(), control.header, prefix)
-        .resolve_operand(&control.bound, &variables)?;
-    if expression.is_constant() {
-        return i32::try_from(expression.constant_value())
-            .ok()
-            .map(StableBound::Const);
-    }
-    expression.unit_local().map(StableBound::Local)
-}
-
 fn find_rect_reset(
     function: &MirFunction,
     objects: &StaticObjectFacts,
@@ -581,34 +455,21 @@ fn find_rect_reset(
             continue;
         }
 
-        let mut memory_writes = Vec::new();
-        let mut unsupported = false;
-        for block_id in &root.blocks {
-            let Some(block) = function.blocks.get(*block_id) else {
-                unsupported = true;
-                break;
-            };
-            if matches!(block.terminator, Terminator::Call { .. }) {
-                unsupported = true;
-                break;
-            }
-            for (statement_index, statement) in block.statements.iter().enumerate() {
-                match statement {
-                    Statement::Assign { place, .. } if !matches!(place, Place::Local(_)) => {
-                        memory_writes.push((*block_id, statement_index, place));
-                    }
-                    Statement::Store { .. } | Statement::ZeroInit { .. } => unsupported = true,
-                    Statement::Assign { .. } => {}
-                }
-            }
-        }
-        let [(reset_block, reset_statement, place)] = memory_writes.as_slice() else {
+        let footprint = AffineRegionFootprint::analyze(function, root.blocks.iter().copied())?;
+        let memory_writes = footprint
+            .accesses
+            .iter()
+            .filter(|site| {
+                site.kind == AffineAccessKind::Write && root.blocks.contains(&site.block)
+            })
+            .collect::<Vec<_>>();
+        let [reset] = memory_writes.as_slice() else {
             continue;
         };
-        if unsupported || *reset_block != inner.latch {
+        if reset.block != inner.latch {
             continue;
         }
-        let access = AffineMemoryAccess::from_place(place)?;
+        let access = &reset.access;
         let base = analyses.alias().place_base(access.root());
         let object = objects.object(function, base)?;
         if object.dims.len() != nest.len()
@@ -627,8 +488,8 @@ fn find_rect_reset(
             base,
             element: access.element(),
             bounds: nest.iter().map(|domain| domain.upper).collect(),
-            reset_block: *reset_block,
-            reset_statement: *reset_statement,
+            reset_block: reset.block,
+            reset_statement: reset.statement,
             complete: root.exit,
         });
     }
@@ -642,72 +503,27 @@ fn iteration_effects_are_closed(
     counted: &RepeatLoop,
     domains: &[LoopDomain],
     region: &RectRegion,
+    footprint: &AffineRegionFootprint,
     local_counts: &LocalAccessCounts,
     runtime_bounds: &mut BTreeMap<LocalId, i32>,
 ) -> bool {
-    for block_id in &counted.blocks {
-        let Some(block) = function.blocks.get(*block_id) else {
+    for site in &footprint.accesses {
+        let write = site.kind == AffineAccessKind::Write;
+        let is_reset =
+            write && site.block == region.reset_block && site.statement == region.reset_statement;
+        if !validate_memory_access(
+            function,
+            objects,
+            analyses,
+            domains,
+            region,
+            site.block,
+            &site.access,
+            write,
+            is_reset,
+            runtime_bounds,
+        ) {
             return false;
-        };
-        let mut terminator_reads_are_local = true;
-        visit_terminator_read_places(&block.terminator, &mut |place| {
-            terminator_reads_are_local &= matches!(place, Place::Local(_));
-        });
-        if !terminator_reads_are_local {
-            return false;
-        }
-        match &block.terminator {
-            Terminator::Call { .. } => return false,
-            Terminator::Goto(_)
-            | Terminator::SwitchBool { .. }
-            | Terminator::SwitchInt { .. }
-            | Terminator::Return(_)
-            | Terminator::Unreachable => {}
-        }
-        for (statement_index, statement) in block.statements.iter().enumerate() {
-            match statement {
-                Statement::Assign { place, .. } => {
-                    if !matches!(place, Place::Local(_)) {
-                        let is_reset = *block_id == region.reset_block
-                            && statement_index == region.reset_statement;
-                        if !validate_memory_access(
-                            function,
-                            objects,
-                            analyses,
-                            domains,
-                            region,
-                            *block_id,
-                            place,
-                            true,
-                            is_reset,
-                            runtime_bounds,
-                        ) {
-                            return false;
-                        }
-                    }
-                    let mut reads_are_valid = true;
-                    visit_statement_read_places(statement, &mut |read| {
-                        if !matches!(read, Place::Local(_)) {
-                            reads_are_valid &= validate_memory_access(
-                                function,
-                                objects,
-                                analyses,
-                                domains,
-                                region,
-                                *block_id,
-                                read,
-                                false,
-                                false,
-                                runtime_bounds,
-                            );
-                        }
-                    });
-                    if !reads_are_valid {
-                        return false;
-                    }
-                }
-                Statement::Store { .. } | Statement::ZeroInit { .. } => return false,
-            }
         }
     }
     runtime_bounds.iter().all(|(local, _)| {
@@ -723,14 +539,11 @@ fn validate_memory_access(
     domains: &[LoopDomain],
     region: &RectRegion,
     block: BasicBlockId,
-    place: &Place,
+    access: &AffineMemoryAccess,
     write: bool,
     reset_write: bool,
     runtime_bounds: &mut BTreeMap<LocalId, i32>,
 ) -> bool {
-    let Some(access) = AffineMemoryAccess::from_place(place) else {
-        return false;
-    };
     let base = analyses.alias().place_base(access.root());
     let Some(object) = objects.object(function, base) else {
         return false;
@@ -765,7 +578,7 @@ fn validate_memory_access(
         let Some(induction) = index.expr().unit_local() else {
             return false;
         };
-        let Some(domain) = active_domain(domains, analyses.dom(), block, induction) else {
+        let Some(domain) = LoopDomain::active_at(domains, analyses.dom(), block, induction) else {
             return false;
         };
         if !domain_is_nonnegative(domains, domain, extent, &mut BTreeSet::new()) {
@@ -784,25 +597,6 @@ fn validate_memory_access(
         }
     }
     true
-}
-
-fn active_domain<'a>(
-    domains: &'a [LoopDomain],
-    dom: &crate::mir::analysis::DominatorTree,
-    block: BasicBlockId,
-    induction: LocalId,
-) -> Option<&'a LoopDomain> {
-    domains
-        .iter()
-        .filter(|domain| {
-            domain.induction == induction
-                && domain.blocks.contains(&block)
-                // An access in the loop header executes before `iv < upper`
-                // is known. Requiring domination by the true-edge body proves
-                // that the canonical upper bound applies to this access.
-                && dom.dominates(domain.body, block)
-        })
-        .max_by_key(|domain| domain.depth)
 }
 
 fn domain_is_nonnegative(

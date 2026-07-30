@@ -1,15 +1,23 @@
 use std::collections::{BTreeMap, HashSet};
 
 use crate::hir::{ConstValue, ScalarType};
+use crate::mir::core::expr::local_address_is_taken;
+use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm, analyze_counted_loop};
+use crate::mir::core::visit::{
+    LocalAccessCounts, statement_def_place, visit_statement_read_places,
+    visit_terminator_read_places,
+};
 use crate::mir::{
     BasicBlockId, LocalId, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Statement, Terminator,
 };
 
-use super::DominatorTree;
 use super::alias::{AliasFacts, StaticObjectFacts};
 use super::bounded_integer::{
     BoundedIntegerSystem, Feasibility as BoundedFeasibility, LinearConstraint,
 };
+use super::loop_nest::LoopNestAnalysis;
+use super::scev::ScevAnalysis;
+use super::{Cfg, DominatorTree, LoopId, LoopInfo};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AffineFeasibility {
@@ -186,6 +194,271 @@ pub struct AffineMemoryAccess {
     offset: AffineExpr,
     indices: Vec<AffineIndex>,
     element: ScalarType,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AffineAccessKind {
+    Read,
+    Write,
+}
+
+/// One exact affine memory access in a side-effect-free MIR region.
+#[derive(Debug, Clone)]
+pub struct AffineAccessSite {
+    pub block: BasicBlockId,
+    pub statement: usize,
+    pub kind: AffineAccessKind,
+    pub access: AffineMemoryAccess,
+}
+
+/// Complete affine memory footprint of a call-free MIR block region.
+///
+/// Construction rejects raw stores, zero-initialization, calls, non-affine
+/// memory places, and memory reads in terminators. Consumers can therefore
+/// reason over `accesses` without rescanning MIR and accidentally weakening an
+/// unsupported effect to "no access".
+#[derive(Debug, Clone)]
+pub struct AffineRegionFootprint {
+    pub accesses: Vec<AffineAccessSite>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AffineLoopBound {
+    Const(i32),
+    Local(LocalId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AffineLoopLowerBound {
+    Zero,
+    ParentPlus { parent: LocalId, offset: i32 },
+}
+
+/// Canonical unit-step affine loop domain nested inside one root region.
+#[derive(Debug, Clone)]
+pub struct AffineLoopDomain {
+    pub loop_id: LoopId,
+    pub header: BasicBlockId,
+    pub latch: BasicBlockId,
+    pub preheader: BasicBlockId,
+    pub body: BasicBlockId,
+    pub exit: BasicBlockId,
+    pub induction: LocalId,
+    pub lower: AffineLoopLowerBound,
+    pub upper: AffineLoopBound,
+    pub depth: usize,
+    pub blocks: HashSet<BasicBlockId>,
+}
+
+impl AffineRegionFootprint {
+    pub fn analyze(
+        function: &MirFunction,
+        blocks: impl IntoIterator<Item = BasicBlockId>,
+    ) -> Option<Self> {
+        let mut accesses = Vec::new();
+        for block_id in blocks {
+            let block = function.blocks.get(block_id)?;
+            if matches!(block.terminator, Terminator::Call { .. }) {
+                return None;
+            }
+            let mut terminator_memory_read = false;
+            visit_terminator_read_places(&block.terminator, &mut |place| {
+                terminator_memory_read |= !matches!(place, Place::Local(_));
+            });
+            if terminator_memory_read {
+                return None;
+            }
+            for (statement, node) in block.statements.iter().enumerate() {
+                let Statement::Assign { place, .. } = node else {
+                    return None;
+                };
+                if !matches!(place, Place::Local(_)) {
+                    accesses.push(AffineAccessSite {
+                        block: block_id,
+                        statement,
+                        kind: AffineAccessKind::Write,
+                        access: AffineMemoryAccess::from_place(place)?,
+                    });
+                }
+                let mut valid = true;
+                visit_statement_read_places(node, &mut |place| {
+                    if matches!(place, Place::Local(_)) {
+                        return;
+                    }
+                    let Some(access) = AffineMemoryAccess::from_place(place) else {
+                        valid = false;
+                        return;
+                    };
+                    accesses.push(AffineAccessSite {
+                        block: block_id,
+                        statement,
+                        kind: AffineAccessKind::Read,
+                        access,
+                    });
+                });
+                if !valid {
+                    return None;
+                }
+            }
+        }
+        Some(Self { accesses })
+    }
+}
+
+/// Extracts canonical affine domains strictly nested in `root_loop`.
+///
+/// Bounds may reference only constants or scalar locals defined outside the
+/// root region. Lower bounds are zero or an outer induction plus a
+/// non-negative constant. Unsupported loops are omitted; consumers that need
+/// complete coverage must check the returned loop ids against their nest.
+#[allow(clippy::too_many_arguments)]
+pub fn nested_affine_loop_domains(
+    function: &MirFunction,
+    cfg: &Cfg,
+    dom: &DominatorTree,
+    loops: &LoopInfo,
+    nest: &LoopNestAnalysis,
+    scev: &ScevAnalysis,
+    root_loop: LoopId,
+    root_blocks: &HashSet<BasicBlockId>,
+    local_counts: &LocalAccessCounts,
+) -> Vec<AffineLoopDomain> {
+    loops
+        .loops
+        .iter()
+        .enumerate()
+        .filter(|(loop_id, natural_loop)| {
+            *loop_id != root_loop
+                && natural_loop
+                    .blocks
+                    .iter()
+                    .all(|block| root_blocks.contains(block))
+        })
+        .filter_map(|(loop_id, natural_loop)| {
+            let control = analyze_counted_loop(function, cfg, natural_loop, scev)?;
+            if !control.has_forward_lt_guard()
+                || control.condition_form != LoopConditionForm::Direct
+                || control.step != 1
+                || !closed_induction_update(function, &control, local_counts)
+            {
+                return None;
+            }
+            let lower = affine_loop_lower_bound(function, dom, scev, &control)?;
+            let upper =
+                affine_loop_upper_bound(function, dom, root_blocks, local_counts, &control)?;
+            Some(AffineLoopDomain {
+                loop_id,
+                header: control.header,
+                latch: control.latch,
+                preheader: control.preheader,
+                body: control.body,
+                exit: control.exit,
+                induction: control.induction,
+                lower,
+                upper,
+                depth: nest.depth(loop_id)?,
+                blocks: natural_loop.blocks.iter().copied().collect(),
+            })
+        })
+        .collect()
+}
+
+impl AffineLoopDomain {
+    /// Returns the most deeply nested domain active at `block`.
+    pub fn active_at<'a>(
+        domains: &'a [Self],
+        dom: &DominatorTree,
+        block: BasicBlockId,
+        induction: LocalId,
+    ) -> Option<&'a Self> {
+        domains
+            .iter()
+            .filter(|domain| {
+                domain.induction == induction
+                    && domain.blocks.contains(&block)
+                    && dom.dominates(domain.body, block)
+            })
+            .max_by_key(|domain| domain.depth)
+    }
+}
+
+fn closed_induction_update(
+    function: &MirFunction,
+    control: &CountedLoop,
+    local_counts: &LocalAccessCounts,
+) -> bool {
+    let Some(latch) = function.blocks.get(control.latch) else {
+        return false;
+    };
+    matches!(latch.terminator, Terminator::Goto(_))
+        && !control.induction_update_statements.is_empty()
+        && control
+            .induction_update_statements
+            .windows(2)
+            .all(|pair| pair[0] < pair[1])
+        && control.induction_update_statements.iter().all(|index| {
+            matches!(
+                latch.statements.get(*index).and_then(statement_def_place),
+                Some(Place::Local(local))
+                    if *local == control.induction
+                        || local_counts.is_single_def_single_use(*local)
+            )
+        })
+}
+
+fn affine_loop_lower_bound(
+    function: &MirFunction,
+    dom: &DominatorTree,
+    scev: &ScevAnalysis,
+    control: &CountedLoop,
+) -> Option<AffineLoopLowerBound> {
+    let variables = scev
+        .add_recs()
+        .map(|add_rec| add_rec.local)
+        .filter(|local| *local != control.induction)
+        .collect::<Vec<_>>();
+    let expression = AffineResolver::at_block_end(function, dom, control.preheader)?
+        .resolve(control.induction, &variables)?;
+    if expression.is_constant() && expression.constant_value() == 0 {
+        return Some(AffineLoopLowerBound::Zero);
+    }
+    let (outer, offset) = expression.unit_local_with_offset()?;
+    let offset = i32::try_from(offset).ok()?;
+    (offset >= 0).then_some(AffineLoopLowerBound::ParentPlus {
+        parent: outer,
+        offset,
+    })
+}
+
+fn affine_loop_upper_bound(
+    function: &MirFunction,
+    dom: &DominatorTree,
+    root_blocks: &HashSet<BasicBlockId>,
+    local_counts: &LocalAccessCounts,
+    control: &CountedLoop,
+) -> Option<AffineLoopBound> {
+    let variables = function
+        .locals
+        .iter()
+        .map(|(local, _)| local)
+        .filter(|local| {
+            !local_address_is_taken(function, *local)
+                && local_counts
+                    .definition_sites(*local)
+                    .iter()
+                    .all(|site| !root_blocks.contains(&site.block()))
+        })
+        .collect::<Vec<_>>();
+    let header = function.blocks.get(control.header)?;
+    let prefix = header.statements.get(..control.comparison_statement)?;
+    let expression = AffineResolver::after_prefix(function, dom, control.header, prefix)
+        .resolve_operand(&control.bound, &variables)?;
+    if expression.is_constant() {
+        return i32::try_from(expression.constant_value())
+            .ok()
+            .map(AffineLoopBound::Const);
+    }
+    expression.unit_local().map(AffineLoopBound::Local)
 }
 
 /// Operand roles proven by the affine row/lane equations.

@@ -10,8 +10,7 @@ use crate::mir::analysis::alias::{AliasFacts, StaticObjectFacts};
 use crate::mir::core::conditional_region::{ConditionalPredicate, ScalarConditionalRegion};
 use crate::mir::core::expr::{
     assign_copy, assign_i32_binary, assign_i32_const, assign_local, assigned_copy, const_i32,
-    copied_local, copy_local, local_is_plain_i32,
-    operand_const_i32 as i32_constant,
+    copied_local, copy_local, local_is_plain_i32, operand_const_i32 as i32_constant,
 };
 use crate::mir::core::liveness::{loop_integer_pressure_fits, peak_integer_pressure};
 use crate::mir::core::loop_shape::{
