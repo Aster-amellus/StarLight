@@ -5,6 +5,7 @@ use crate::hir::ScalarType;
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::affine::{AffineMemoryAccess, row_lane_access_pattern};
 use crate::mir::analysis::alias::{AliasFacts, StaticObjectFacts};
+use crate::mir::core::conditional_region::{ConditionalPredicate, ScalarConditionalRegion};
 use crate::mir::core::expr::{
     assign_copy, assign_i32_add_const, assign_i32_binary, assign_i32_const, assign_local,
     assigned_copy, const_i32, copied_local, copy_local, local_is_plain_i32,
@@ -201,7 +202,19 @@ fn match_candidate(
     let inner_latch = inner_guard.latch;
     let outer_values = nest.outer_values;
 
-    let diamond = match_diamond(function, inner_guard.body, inner_latch)?;
+    let diamond = ScalarConditionalRegion::analyze(function, cfg, inner_guard.body)
+        .ok_or(Reject::ControlShape)?;
+    let ConditionalPredicate::Direct {
+        condition,
+        update_on_true: true,
+    } = &diamond.predicate
+    else {
+        return Err(Reject::ControlShape);
+    };
+    if diamond.join != inner_latch {
+        return Err(Reject::ControlShape);
+    }
+    let condition = copied_local(condition).ok_or(Reject::PredicateShape)?;
 
     let outer_blocks = nest.outer_blocks;
     let inner_blocks = nest.inner_blocks;
@@ -210,23 +223,23 @@ fn match_candidate(
         outer_loop.header,
         inner_preheader,
         inner_loop.header,
-        diamond.predicate_block,
-        diamond.true_block,
+        diamond.entry,
+        diamond.update,
         inner_latch,
         outer_latch,
     ]);
     let expected_inner = HashSet::from([
         inner_loop.header,
-        diamond.predicate_block,
-        diamond.true_block,
+        diamond.entry,
+        diamond.update,
         inner_latch,
     ]);
     if outer_blocks != expected_outer || inner_blocks != expected_inner {
         return Err(Reject::NestShape);
     }
 
-    let predicate = match_predicate(function, diamond.predicate_block, diamond.condition)?;
-    let reduction = match_reduction(function, analyses.alias(), local_counts, diamond.true_block)?;
+    let predicate = match_predicate(function, diamond.entry, condition)?;
+    let reduction = match_reduction(function, analyses.alias(), local_counts, diamond.update)?;
     let accumulator = reduction.accumulator;
     let inner_initializers = clone_zero_initializers(
         function,
@@ -344,48 +357,6 @@ fn match_candidate(
         inner_update,
         output: latch.output,
         accesses,
-    })
-}
-
-#[derive(Clone, Copy)]
-struct Diamond {
-    predicate_block: BasicBlockId,
-    true_block: BasicBlockId,
-    condition: LocalId,
-}
-
-fn match_diamond(
-    function: &MirFunction,
-    predicate_block: BasicBlockId,
-    latch: BasicBlockId,
-) -> Result<Diamond, Reject> {
-    let block = function
-        .blocks
-        .get(predicate_block)
-        .ok_or(Reject::ControlShape)?;
-    let Terminator::SwitchBool {
-        discr,
-        false_target,
-        true_target,
-    } = &block.terminator
-    else {
-        return Err(Reject::ControlShape);
-    };
-    if *false_target != latch {
-        return Err(Reject::ControlShape);
-    }
-    let condition = copied_local(discr).ok_or(Reject::PredicateShape)?;
-    let true_block = function
-        .blocks
-        .get(*true_target)
-        .ok_or(Reject::ControlShape)?;
-    if !matches!(true_block.terminator, Terminator::Goto(target) if target == latch) {
-        return Err(Reject::ControlShape);
-    }
-    Ok(Diamond {
-        predicate_block,
-        true_block: *true_target,
-        condition,
     })
 }
 

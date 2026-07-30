@@ -4,6 +4,9 @@ use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::Cfg;
 use crate::mir::analysis::alias::explicitly_addressed_locals;
+use crate::mir::core::conditional_region::{
+    BoolCombine, ConditionalPredicate, ScalarConditionalRegion,
+};
 use crate::mir::core::expr::{binary_i32, const_i32, copied_local, copy_local, unary_i32};
 use crate::mir::core::liveness::LocalLiveness;
 use crate::mir::core::visit::LocalAccessCounts;
@@ -63,21 +66,6 @@ impl MirPass for LoopBranchlessReduction {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ShortCircuitKind {
-    And,
-    Or,
-}
-
-impl ShortCircuitKind {
-    const fn combine_op(self) -> MirBinaryOp {
-        match self {
-            Self::And => MirBinaryOp::BitAnd,
-            Self::Or => MirBinaryOp::BitOr,
-        }
-    }
-}
-
 rejection_reasons! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Reject {
@@ -121,7 +109,7 @@ enum Predicate {
         update_on_true: bool,
     },
     ShortCircuit {
-        kind: ShortCircuitKind,
+        kind: BoolCombine,
         second: BasicBlockId,
         first_condition: LocalId,
         second_condition: LocalId,
@@ -179,19 +167,22 @@ fn optimize_function(
         blocks.sort_by_key(|block| block.raw());
 
         for first in blocks {
-            if !is_candidate_head(function, first) || !seen_heads.insert(first) {
+            if !is_conditional_region_head(function, first) || !seen_heads.insert(first) {
                 continue;
             }
             counters.inc("candidates_seen");
+            let Some(region) = ScalarConditionalRegion::analyze(function, cfg, first) else {
+                counters.reject(Reject::ControlShape);
+                continue;
+            };
             let candidate = match match_candidate(
                 function,
-                cfg,
                 dom,
                 &address_taken,
                 &counts,
                 natural_loop,
                 &loop_blocks,
-                first,
+                region,
             ) {
                 Ok(candidate) => candidate,
                 Err(reject) => {
@@ -250,21 +241,18 @@ fn has_structural_candidate(function: &MirFunction) -> bool {
     let counts = LocalAccessCounts::analyze(function);
     let address_taken = explicitly_addressed_locals(function);
     function.blocks.iter().any(|(first, _)| {
-        is_candidate_head(function, first)
-            && match_structural_candidate(function, &cfg, &address_taken, &counts, first).is_ok()
+        ScalarConditionalRegion::analyze(function, &cfg, first).is_some_and(|region| {
+            match_region_candidate(function, &address_taken, &counts, region).is_ok()
+        })
     })
 }
 
-fn is_candidate_head(function: &MirFunction, first: BasicBlockId) -> bool {
-    let Some(BasicBlock {
-        terminator:
-            Terminator::SwitchBool {
-                false_target,
-                true_target,
-                ..
-            },
+fn is_conditional_region_head(function: &MirFunction, entry: BasicBlockId) -> bool {
+    let Some(Terminator::SwitchBool {
+        false_target,
+        true_target,
         ..
-    }) = function.blocks.get(first)
+    }) = function.blocks.get(entry).map(|block| &block.terminator)
     else {
         return false;
     };
@@ -283,16 +271,15 @@ fn is_candidate_head(function: &MirFunction, first: BasicBlockId) -> bool {
 
 fn match_candidate(
     function: &MirFunction,
-    cfg: &crate::mir::analysis::Cfg,
     dom: &crate::mir::analysis::DominatorTree,
     address_taken: &HashSet<LocalId>,
     counts: &LocalAccessCounts,
     natural_loop: &crate::mir::analysis::NaturalLoop,
     loop_blocks: &HashSet<BasicBlockId>,
-    first: BasicBlockId,
+    region: ScalarConditionalRegion,
 ) -> Result<Candidate, Reject> {
     let latch = natural_loop.unique_latch().ok_or(Reject::ControlShape)?;
-    let candidate = match_structural_candidate(function, cfg, address_taken, counts, first)?;
+    let candidate = match_region_candidate(function, address_taken, counts, region)?;
     if !candidate
         .blocks()
         .iter()
@@ -301,7 +288,7 @@ fn match_candidate(
         return Err(Reject::ControlShape);
     }
     if candidate.join != latch
-        || !dom.dominates(first, latch)
+        || !dom.dominates(candidate.first, latch)
         || !matches!(
             function
                 .blocks
@@ -315,191 +302,85 @@ fn match_candidate(
     Ok(candidate)
 }
 
-fn match_structural_candidate(
+fn match_region_candidate(
     function: &MirFunction,
-    cfg: &Cfg,
     address_taken: &HashSet<LocalId>,
     counts: &LocalAccessCounts,
-    first: BasicBlockId,
+    region: ScalarConditionalRegion,
 ) -> Result<Candidate, Reject> {
-    match match_direct_candidate(function, cfg, address_taken, counts, first) {
-        Ok(candidate) => Ok(candidate),
-        Err(Reject::ControlShape) => {
-            match_short_circuit_candidate(function, cfg, address_taken, counts, first)
-        }
-        Err(reject) => Err(reject),
-    }
-}
-
-fn match_direct_candidate(
-    function: &MirFunction,
-    cfg: &Cfg,
-    address_taken: &HashSet<LocalId>,
-    counts: &LocalAccessCounts,
-    first: BasicBlockId,
-) -> Result<Candidate, Reject> {
-    let first_block = function.blocks.get(first).ok_or(Reject::ControlShape)?;
-    let Terminator::SwitchBool {
-        discr,
-        false_target,
-        true_target,
-    } = &first_block.terminator
-    else {
-        return Err(Reject::ControlShape);
-    };
-    let (update, join, update_on_true) =
-        if goto_target(function, *true_target) == Some(*false_target) {
-            (*true_target, *false_target, true)
-        } else if goto_target(function, *false_target) == Some(*true_target) {
-            (*false_target, *true_target, false)
-        } else {
-            return Err(Reject::ControlShape);
-        };
-    if [first, update, join]
-        .into_iter()
-        .collect::<BTreeSet<_>>()
-        .len()
-        != 3
-        || !has_exact_predecessors(cfg, update, &[first])
-        || !has_exact_predecessors(cfg, join, &[first, update])
-    {
-        return Err(Reject::ControlShape);
-    }
-    let condition = match_fresh_comparison(function, first_block.statements.last(), discr, counts)?;
-    let update_block = function.blocks.get(update).ok_or(Reject::ControlShape)?;
-    let reduction = match_reduction(function, update_block, counts)?;
-    if !is_promotable_i32_local(function, reduction.accumulator)
-        || address_taken.contains(&reduction.accumulator)
-    {
-        return Err(Reject::AddressTaken);
-    }
-    Ok(Candidate {
-        first,
-        update,
-        join,
-        predicate: Predicate::Direct {
+    let first = region.entry;
+    let predicate = match region.predicate {
+        ConditionalPredicate::Direct {
             condition,
             update_on_true,
+        } => Predicate::Direct {
+            condition: match_fresh_comparison(
+                function,
+                function
+                    .blocks
+                    .get(first)
+                    .and_then(|block| block.statements.last()),
+                &condition,
+                counts,
+            )?,
+            update_on_true,
         },
-        accumulator: reduction.accumulator,
-        contribution: reduction.contribution,
-    })
-}
-
-fn match_short_circuit_candidate(
-    function: &MirFunction,
-    cfg: &Cfg,
-    address_taken: &HashSet<LocalId>,
-    counts: &LocalAccessCounts,
-    first: BasicBlockId,
-) -> Result<Candidate, Reject> {
-    let first_block = function.blocks.get(first).ok_or(Reject::ControlShape)?;
-    let Terminator::SwitchBool {
-        discr: first_discr,
-        false_target: first_false,
-        true_target: first_true,
-    } = &first_block.terminator
-    else {
-        return Err(Reject::ControlShape);
-    };
-
-    let shape = if let Some((second_false, second_true)) = bool_targets(function, *first_true) {
-        if second_false == *first_false {
-            Some((
-                ShortCircuitKind::And,
-                *first_true,
-                second_true,
-                *first_false,
-            ))
-        } else {
-            None
+        ConditionalPredicate::ShortCircuit {
+            kind,
+            second,
+            first_condition,
+            second_condition,
+        } => {
+            let first_condition = match_fresh_comparison(
+                function,
+                function
+                    .blocks
+                    .get(first)
+                    .and_then(|block| block.statements.last()),
+                &first_condition,
+                counts,
+            )?;
+            let second_block = function.blocks.get(second).ok_or(Reject::ControlShape)?;
+            let [second_comparison] = second_block.statements.as_slice() else {
+                return Err(Reject::PredicateShape);
+            };
+            let second_condition = match_fresh_comparison(
+                function,
+                Some(second_comparison),
+                &second_condition,
+                counts,
+            )?;
+            if first_condition == second_condition {
+                return Err(Reject::PredicateShape);
+            }
+            Predicate::ShortCircuit {
+                kind,
+                second,
+                first_condition,
+                second_condition,
+                second_comparison: second_comparison.clone(),
+            }
         }
-    } else {
-        None
-    }
-    .or_else(|| {
-        let (second_false, second_true) = bool_targets(function, *first_false)?;
-        (second_true == *first_true).then_some((
-            ShortCircuitKind::Or,
-            *first_false,
-            *first_true,
-            second_false,
-        ))
-    })
-    .ok_or(Reject::ControlShape)?;
-    let (kind, second, update, join) = shape;
-
-    let distinct = [first, second, update, join]
-        .into_iter()
-        .collect::<BTreeSet<_>>();
-    if distinct.len() != 4
-        || !matches!(
-            function.blocks.get(update).map(|block| &block.terminator),
-            Some(Terminator::Goto(target)) if *target == join
-        )
-    {
-        return Err(Reject::ControlShape);
-    }
-
-    if !has_exact_predecessors(cfg, second, &[first]) {
-        return Err(Reject::ControlShape);
-    }
-    let update_predecessors: &[BasicBlockId] = match kind {
-        ShortCircuitKind::And => &[second],
-        ShortCircuitKind::Or => &[first, second],
     };
-    if !has_exact_predecessors(cfg, update, update_predecessors) {
-        return Err(Reject::ControlShape);
-    }
-
-    let first_condition =
-        match_fresh_comparison(function, first_block.statements.last(), first_discr, counts)?;
-    let second_block = function.blocks.get(second).ok_or(Reject::ControlShape)?;
-    let [second_comparison] = second_block.statements.as_slice() else {
-        return Err(Reject::PredicateShape);
-    };
-    let Terminator::SwitchBool {
-        discr: second_discr,
-        ..
-    } = &second_block.terminator
-    else {
-        return Err(Reject::ControlShape);
-    };
-    let second_condition =
-        match_fresh_comparison(function, Some(second_comparison), second_discr, counts)?;
-    if first_condition == second_condition {
-        return Err(Reject::PredicateShape);
-    }
-
-    let update_block = function.blocks.get(update).ok_or(Reject::ControlShape)?;
+    let update_block = function
+        .blocks
+        .get(region.update)
+        .ok_or(Reject::ControlShape)?;
     let reduction = match_reduction(function, update_block, counts)?;
     if is_promotable_i32_local(function, reduction.accumulator)
         && !address_taken.contains(&reduction.accumulator)
     {
         Ok(Candidate {
             first,
-            update,
-            join,
-            predicate: Predicate::ShortCircuit {
-                kind,
-                second,
-                first_condition,
-                second_condition,
-                second_comparison: second_comparison.clone(),
-            },
+            update: region.update,
+            join: region.join,
+            predicate,
             accumulator: reduction.accumulator,
             contribution: reduction.contribution,
         })
     } else {
         Err(Reject::AddressTaken)
     }
-}
-
-fn goto_target(function: &MirFunction, block: BasicBlockId) -> Option<BasicBlockId> {
-    let Terminator::Goto(target) = function.blocks.get(block)?.terminator else {
-        return None;
-    };
-    Some(target)
 }
 
 fn is_promotable_i32_local(function: &MirFunction, local: LocalId) -> bool {
@@ -511,35 +392,6 @@ fn is_promotable_i32_local(function: &MirFunction, local: LocalId) -> bool {
                 LocalKind::Source | LocalKind::Temp | LocalKind::Param
             )
     })
-}
-
-fn bool_targets(
-    function: &MirFunction,
-    block: BasicBlockId,
-) -> Option<(BasicBlockId, BasicBlockId)> {
-    let Terminator::SwitchBool {
-        false_target,
-        true_target,
-        ..
-    } = &function.blocks.get(block)?.terminator
-    else {
-        return None;
-    };
-    Some((*false_target, *true_target))
-}
-
-fn has_exact_predecessors(
-    cfg: &crate::mir::analysis::Cfg,
-    block: BasicBlockId,
-    expected: &[BasicBlockId],
-) -> bool {
-    let actual = cfg
-        .predecessors(block)
-        .iter()
-        .copied()
-        .collect::<BTreeSet<_>>();
-    let expected = expected.iter().copied().collect::<BTreeSet<_>>();
-    actual == expected
 }
 
 fn match_fresh_comparison(
@@ -704,7 +556,10 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
             first_block.statements.push(Statement::Assign {
                 place: Place::Local(combined),
                 rvalue: binary_i32(
-                    kind.combine_op(),
+                    match kind {
+                        BoolCombine::And => MirBinaryOp::BitAnd,
+                        BoolCombine::Or => MirBinaryOp::BitOr,
+                    },
                     copy_local(first_condition),
                     copy_local(second_condition),
                 ),

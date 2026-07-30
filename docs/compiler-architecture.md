@@ -1274,6 +1274,11 @@ RISC-V backend: target-specific peephole and ABI lowering
   branchless reduction、carried-store forwarding 和 stencil versioning 共享该事实；
   stencil 不再为每个候选重复扫描整个函数，循环内定义次数则复用
   `loop_local_def_counts`；
+- `ScalarConditionalRegion` 统一识别具有精确 predecessor 集的单入口、单出口
+  scalar diamond，以及最多两级的 `&&` / `||` 短路区域。它只描述 CFG 闭合、
+  predicate 数据入口和被选择的 update block，不推断表达式可投机性；
+  branchless reduction 与 branch-reduction-jam 分别继续证明自己的算术、内存、
+  must-execute 和压力条件；
 - `LoopBranchlessReduction` / `loop-branchless-reduction`：把 innermost、唯一 latch
   自然循环中的单比较 diamond
   `if (p) acc += value`，以及严格两级短路条件归约
