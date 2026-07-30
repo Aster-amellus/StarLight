@@ -1,9 +1,8 @@
 use crate::error::CompileError;
 use crate::hir::ScalarType;
-use crate::mir::analysis::alias::{MemoryClobber, MemoryKey};
-use crate::mir::analysis::memory_ssa::MemoryAccessKind;
+use crate::mir::analysis::alias::MemoryKey;
+use crate::mir::analysis::loop_transition::{LoopTransition, StateKey};
 use crate::mir::analysis::range::IntRangeFact;
-use crate::mir::analysis::scev::ScevGlobalModRec;
 use crate::mir::core::expr::{assign_i32_binary, const_i32, copied_local, copy_local};
 use crate::mir::core::loop_facts::{LoopValueContract, loop_local_def_counts};
 use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm, LoopSimplifyForm};
@@ -23,11 +22,9 @@ const MIN_REMAINING_ITERATIONS: i64 = 4;
 
 /// Collapses an exact scalar-global modular recurrence after its first update.
 ///
-/// Scalar SCEV supplies loop control and the recurrence equation. MemorySSA
-/// separately proves that the direct-global key has exactly one read and one
-/// write in the loop, with no other observable memory operation. Keeping the
-/// first update preserves wrapping i32 addition for an arbitrary entry value;
-/// the bounded remainder then makes the remaining affine summary safe.
+/// SCEV supplies loop control; LoopTransition and MemorySSA supply the state
+/// equation and isolation proof. Keeping the first update preserves wrapping
+/// i32 addition for an arbitrary entry value.
 pub struct LoopStateRecurrence;
 
 impl MirPass for LoopStateRecurrence {
@@ -71,7 +68,6 @@ rejection_reasons! {
     }
 }
 
-#[derive(Clone)]
 struct Candidate {
     preheader: BasicBlockId,
     header: BasicBlockId,
@@ -79,7 +75,13 @@ struct Candidate {
     exit: BasicBlockId,
     guard: Statement,
     control: CountedLoop,
-    recurrence: ScevGlobalModRec,
+    recurrence: ModularRecurrence,
+}
+
+struct ModularRecurrence {
+    transition: LoopTransition,
+    increment: i32,
+    modulus: i32,
 }
 
 fn optimize_function(
@@ -126,10 +128,10 @@ fn optimize_function(
             continue;
         };
 
-        for recurrence in analyses
-            .scev()
-            .loop_global_mod_recs(function, control.latch)
-        {
+        for transition in LoopTransition::analyze_block(function, control.latch, analyses.alias()) {
+            let Some(recurrence) = match_modular_recurrence(transition) else {
+                continue;
+            };
             counters.inc("candidates_seen");
             let candidate = Candidate {
                 preheader: control.preheader,
@@ -154,6 +156,29 @@ fn optimize_function(
     Ok(ChangeSet::none())
 }
 
+fn match_modular_recurrence(transition: LoopTransition) -> Option<ModularRecurrence> {
+    let StateKey::Memory(MemoryKey::Global(_)) = transition.state() else {
+        return None;
+    };
+    let (dividend, modulus) = transition.binary(transition.root(), MirBinaryOp::Rem)?;
+    let modulus = transition.constant(modulus)?;
+    let (lhs, rhs) = transition.binary(dividend, MirBinaryOp::Add)?;
+    let increment = match (
+        transition.is_state_input(lhs),
+        transition.constant(rhs),
+        transition.constant(lhs),
+        transition.is_state_input(rhs),
+    ) {
+        (true, Some(increment), _, _) | (_, _, Some(increment), true) => increment,
+        _ => return None,
+    };
+    Some(ModularRecurrence {
+        transition,
+        increment,
+        modulus,
+    })
+}
+
 fn prove_candidate(
     function: &MirFunction,
     globals: &[MirGlobal],
@@ -163,6 +188,7 @@ fn prove_candidate(
     candidate: &Candidate,
 ) -> Result<(), Reject> {
     let recurrence = &candidate.recurrence;
+    let transition = &recurrence.transition;
     let loop_blocks = natural_loop.blocks.iter().copied().collect();
     let loop_def_counts =
         loop_local_def_counts(function, &loop_blocks).map_err(|_| Reject::Control)?;
@@ -173,64 +199,32 @@ fn prove_candidate(
     if recurrence.increment <= 0
         || recurrence.modulus <= 1
         || recurrence.increment >= recurrence.modulus
-        || recurrence.result == candidate.control.induction
-        || recurrence.result == candidate.control.condition
-        || bound_local == Some(recurrence.result)
+        || transition.result() == candidate.control.induction
+        || transition.result() == candidate.control.condition
+        || bound_local == Some(transition.result())
         || bound_local.is_some_and(|local| loop_def_counts.contains_key(&local))
-        || !globals.iter().any(|global| {
-            global.symbol == recurrence.symbol
-                && global.object.is_none()
-                && global.ty.scalar() == Some(ScalarType::I32)
-        })
     {
         return Err(Reject::State);
     }
+    let Place::Global(symbol) = transition.write_place() else {
+        return Err(Reject::State);
+    };
+    if !globals.iter().any(|global| {
+        global.symbol == *symbol
+            && global.object.is_none()
+            && global.ty.scalar() == Some(ScalarType::I32)
+    }) {
+        return Err(Reject::State);
+    }
     let body = function.blocks.get(candidate.body).ok_or(Reject::Control)?;
-    if body.statements[recurrence.write_statement + 1..]
+    if body.statements[transition.write_statement() + 1..]
         .iter()
         .any(|statement| !is_total_local_i32_assignment(function, statement))
     {
         return Err(Reject::State);
     }
 
-    let key = MemoryKey::Global(recurrence.symbol.raw());
-    let mut reads = 0usize;
-    let mut writes = 0usize;
-    for block in &natural_loop.blocks {
-        for access in analyses
-            .memory()
-            .accesses_in_block(*block)
-            .ok_or(Reject::Memory)?
-        {
-            match &access.kind {
-                MemoryAccessKind::Use {
-                    key: Some(used), ..
-                } => match used {
-                    // AliasFacts only creates Local keys for non-address-taken
-                    // scalar values. Their observability is handled by the
-                    // LoopValueContract below, not by the global state channel.
-                    MemoryKey::Local(_) => {}
-                    _ if used == &key => reads += 1,
-                    _ => return Err(Reject::Memory),
-                },
-                MemoryAccessKind::Use { key: None, .. } => return Err(Reject::Memory),
-                MemoryAccessKind::Def {
-                    clobber:
-                        MemoryClobber::Exact {
-                            key: written,
-                            clobbers_unknown,
-                            ..
-                        },
-                } => match written {
-                    MemoryKey::Local(_) => {}
-                    _ if written == &key && !clobbers_unknown => writes += 1,
-                    _ => return Err(Reject::Memory),
-                },
-                MemoryAccessKind::Def { .. } => return Err(Reject::Memory),
-            }
-        }
-    }
-    if reads != 1 || writes != 1 {
+    if !transition.has_isolated_memory_state(analyses.memory(), natural_loop) {
         return Err(Reject::Memory);
     }
 
@@ -291,6 +285,7 @@ fn is_total_local_i32_assignment(function: &MirFunction, statement: &Statement) 
 fn apply_candidate(function: &mut MirFunction, candidate: &Candidate) -> Result<(), CompileError> {
     let summary = function.blocks.next_id();
     let recurrence = &candidate.recurrence;
+    let transition = &recurrence.transition;
     let preheader_valid = function.blocks.get(candidate.preheader).is_some_and(
         |preheader| matches!(preheader.terminator, Terminator::Goto(target) if target == candidate.header),
     );
@@ -309,35 +304,35 @@ fn apply_candidate(function: &mut MirFunction, candidate: &Candidate) -> Result<
             "internal error: state-recurrence control changed before rewrite",
         ));
     }
-    let state = Operand::Copy(Box::new(Place::Global(recurrence.symbol)));
+    let state = Operand::Copy(Box::new(transition.write_place().clone()));
     let statements = vec![
         assign_i32_binary(
-            recurrence.result,
+            transition.result(),
             MirBinaryOp::Sub,
             candidate.control.bound.clone(),
             copy_local(candidate.control.induction),
         ),
         assign_i32_binary(
-            recurrence.result,
+            transition.result(),
             MirBinaryOp::Mul,
-            copy_local(recurrence.result),
+            copy_local(transition.result()),
             const_i32(recurrence.increment),
         ),
         assign_i32_binary(
-            recurrence.result,
+            transition.result(),
             MirBinaryOp::Add,
             state,
-            copy_local(recurrence.result),
+            copy_local(transition.result()),
         ),
         assign_i32_binary(
-            recurrence.result,
+            transition.result(),
             MirBinaryOp::Rem,
-            copy_local(recurrence.result),
+            copy_local(transition.result()),
             const_i32(recurrence.modulus),
         ),
         Statement::Assign {
-            place: Place::Global(recurrence.symbol),
-            rvalue: Rvalue::Use(copy_local(recurrence.result)),
+            place: transition.write_place().clone(),
+            rvalue: Rvalue::Use(copy_local(transition.result())),
         },
     ];
 

@@ -1,7 +1,8 @@
 #![allow(clippy::panic)]
 
 use starlight_compiler::build_mir;
-use starlight_compiler::mir::analysis::scev::ScevAnalysis;
+use starlight_compiler::mir::analysis::alias::{AliasFacts, MemoryKey};
+use starlight_compiler::mir::analysis::loop_transition::{LoopTransition, StateKey};
 use starlight_compiler::mir::analysis::{Cfg, DominatorTree, LoopInfo};
 use starlight_compiler::mir::pass_manager::MirPassContext;
 use starlight_compiler::mir::passes::cfg::SimplifyCfg;
@@ -15,7 +16,7 @@ use starlight_compiler::mir::{MirPass, MirProgram, dump_mir, verify_mir_program}
 const PASS_NAME: &str = "loop-state-recurrence";
 
 #[test]
-fn scev_models_direct_global_state_by_equation() {
+fn loop_transition_models_direct_global_state() {
     let program = prepared_program(
         r#"
 int state;
@@ -33,19 +34,21 @@ int main() {
     let cfg = Cfg::new(function);
     let dominators = DominatorTree::new(function, &cfg);
     let loops = LoopInfo::new(function, &cfg, &dominators);
-    let scev = ScevAnalysis::new_with_loop_info(function, &cfg, &loops);
-    let recurrences = loops
+    let alias = AliasFacts::new(function);
+    let transitions = loops
         .loops
         .iter()
         .filter_map(|natural_loop| natural_loop.unique_latch())
-        .flat_map(|latch| scev.loop_global_mod_recs(function, latch))
+        .flat_map(|latch| LoopTransition::analyze_block(function, latch, &alias))
         .collect::<Vec<_>>();
 
-    let [recurrence] = recurrences.as_slice() else {
-        panic!("expected one global modular recurrence");
+    let Some(transition) = transitions
+        .iter()
+        .find(|transition| matches!(transition.state(), StateKey::Memory(MemoryKey::Global(_))))
+    else {
+        panic!("expected one direct-global state transition");
     };
-    assert_eq!(recurrence.increment, 17);
-    assert_eq!(recurrence.modulus, 257);
+    assert!(function.locals.get(transition.result()).is_some());
 }
 
 #[test]

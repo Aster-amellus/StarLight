@@ -163,13 +163,13 @@ LoopNest、RangeFacts、AliasFacts、MemorySSA 和 ScalarEvolution。标量 affi
 缓存失效会递归考虑 analysis 依赖：保留 MemorySSA 但不保留 CFG 或 AliasFacts 时，
 MemorySSA 也会失效。
 
-ScalarEvolution 的 AddRec 仍只描述 SSA-like local value；内存位置不会伪装成
-标量 def-use。对 direct scalar global，SCEV 可按需给出
-`state' = (state + C) % M` 的值方程，并以 symbol 作为状态身份；该记录本身不授予
-改写许可。consumer 还必须用 MemorySSA 证明对应 `MemoryKey::Global` 在循环中只有
-方程所表示的一次 read/write，且没有 call、unknown clobber 或其他内存效果。
-这形成 `MemorySSA identity/version + SCEV value equation` 的组合模型，后续可沿同一
-边界扩展 exact local object 或稳定地址 key，而不把 MemorySSA 合并进 scalar SCEV。
+ScalarEvolution 的 AddRec 只描述 SSA-like local value；内存位置不会伪装成
+标量 def-use。内存状态方程由按需构建的 `LoopTransition` 表示：状态身份来自
+`AliasFacts` 的 `MemoryKey`，next-state 表达式来自 `ScalarBlockTransfer`，
+MemorySSA 则独立证明循环内对应 key 的 read/write 与 clobber 边界。该分析不匹配
+具体算术 idiom，也不授予改写许可；consumer 仍须证明自己的控制域、live-out 和
+算术语义。这样内存状态可扩展到 exact local object 或稳定地址 key，而无需把
+MemorySSA 或 benchmark-specific 方程合并进 scalar SCEV。
 
 `LoopInfo` 对每个支配回边构造 natural-loop predecessor closure，再按 header
 合并 blocks 和 latches。因此一个 header 只对应一个循环；多回边循环显式保存全部
@@ -1164,7 +1164,8 @@ RISC-V backend: target-specific peephole and ABI lowering
 - `LoopInvariantCodeMotion` / `licm`：对有唯一 preheader 的 natural loop，
   保守提升 loop-invariant temp 表达式；
 - `LoopStateRecurrence` / `loop-state-recurrence`：在 LICM 后消费上述
-  MemorySSA-keyed SCEV 方程。第一版只接受 zero-based unit-step、严格 `<`、
+  `LoopTransition` 状态方程与 MemorySSA 隔离证明。第一版只接受
+  zero-based unit-step、严格 `<`、
   两块 `LoopSimplifyForm`，以及唯一可观察的 direct i32 global read/write 的
   `(state + positive_constant) % positive_constant`。其余语句必须是 total local
   i32 assignment，bound 在 loop 内不可定义，`LoopValueContract` 不得有

@@ -2,6 +2,7 @@ pub mod affine;
 pub mod alias;
 mod function_effects;
 pub mod loop_nest;
+pub mod loop_transition;
 pub mod memory_effects;
 pub mod memory_ssa;
 pub mod range;

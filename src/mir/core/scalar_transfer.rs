@@ -205,6 +205,25 @@ impl ScalarBlockTransfer {
         self.memory_inputs.iter().map(|(operand, _)| operand)
     }
 
+    pub(crate) fn memory_input_value(&self, operand: &Operand) -> Option<ScalarValueId> {
+        self.memory_inputs
+            .iter()
+            .find_map(|(input, value)| (input == operand).then_some(*value))
+    }
+
+    pub(crate) fn depends_on(&self, value: ScalarValueId, input: ScalarValueId) -> bool {
+        if value == input {
+            return true;
+        }
+        match self.value(value) {
+            ScalarValue::Unary { arg, .. } => self.depends_on(arg, input),
+            ScalarValue::Binary { lhs, rhs, .. } => {
+                self.depends_on(lhs, input) || self.depends_on(rhs, input)
+            }
+            ScalarValue::Input(_) | ScalarValue::MemoryInput | ScalarValue::Const(_) => false,
+        }
+    }
+
     pub(crate) fn defined_locals(&self) -> impl Iterator<Item = LocalId> + '_ {
         self.outputs.keys().copied()
     }

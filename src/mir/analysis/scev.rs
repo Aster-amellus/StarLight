@@ -1,12 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
 
-use crate::hir::symbol::SymbolId;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, NaturalLoop};
 use crate::mir::core::expr::local_address_is_taken;
 use crate::mir::core::loop_facts::loop_local_def_counts;
 use crate::mir::core::loop_shape::unique_external_predecessor;
-use crate::mir::core::scalar_transfer::{ScalarBlockTransfer, ScalarValue, ScalarValueId};
 use crate::mir::{
     BasicBlockId, LocalId, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Statement,
 };
@@ -25,21 +23,6 @@ pub struct ScevAddRec {
     pub start_definition: Option<BasicBlockId>,
     pub step: i32,
     pub update_statements: Vec<usize>,
-}
-
-/// A direct scalar-global state updated by one modular affine recurrence.
-///
-/// MemorySSA is deliberately not folded into scalar SCEV. This record only
-/// describes the value equation; consumers must prove that the global's
-/// MemorySSA key has exactly the represented read/write chain and no unknown
-/// clobber before changing the loop.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScevGlobalModRec {
-    pub symbol: SymbolId,
-    pub result: LocalId,
-    pub increment: i32,
-    pub modulus: i32,
-    pub write_statement: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,67 +95,6 @@ impl ScevAnalysis {
     pub fn add_recs(&self) -> impl Iterator<Item = &ScevAddRec> {
         self.add_recs.values()
     }
-
-    pub fn loop_global_mod_recs(
-        &self,
-        function: &MirFunction,
-        latch: BasicBlockId,
-    ) -> Vec<ScevGlobalModRec> {
-        let Some(block) = function.blocks.get(latch) else {
-            return Vec::new();
-        };
-        block
-            .statements
-            .iter()
-            .enumerate()
-            .filter_map(|(write_statement, statement)| {
-                let Statement::Assign {
-                    place: Place::Global(symbol),
-                    rvalue: Rvalue::Use(Operand::Copy(result_place)),
-                } = statement
-                else {
-                    return None;
-                };
-                let Place::Local(result) = result_place.as_ref() else {
-                    return None;
-                };
-                let transfer = ScalarBlockTransfer::analyze_statements_with_memory_inputs(
-                    function,
-                    &block.statements[..write_statement],
-                )?;
-                let memory_inputs = transfer.memory_inputs().collect::<Vec<_>>();
-                if memory_inputs.len() != 1
-                    || memory_inputs[0] != &Operand::Copy(Box::new(Place::Global(*symbol)))
-                {
-                    return None;
-                }
-                let remainder = transfer.output(*result)?;
-                let (dividend, modulus) = transfer.binary(remainder, MirBinaryOp::Rem)?;
-                let modulus = transfer.constant(modulus)?;
-                let (lhs, rhs) = transfer.binary(dividend, MirBinaryOp::Add)?;
-                let increment = match (
-                    memory_input(&transfer, lhs),
-                    transfer.constant(rhs),
-                    transfer.constant(lhs),
-                    memory_input(&transfer, rhs),
-                ) {
-                    (true, Some(increment), _, _) | (_, _, Some(increment), true) => increment,
-                    _ => return None,
-                };
-                Some(ScevGlobalModRec {
-                    symbol: *symbol,
-                    result: *result,
-                    increment,
-                    modulus,
-                    write_statement,
-                })
-            })
-            .collect()
-    }
-}
-
-fn memory_input(transfer: &ScalarBlockTransfer, value: ScalarValueId) -> bool {
-    matches!(transfer.value(value), ScalarValue::MemoryInput)
 }
 
 fn loop_inductions(
