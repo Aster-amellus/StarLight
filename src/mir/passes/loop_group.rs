@@ -6,8 +6,8 @@ use crate::mir::passes::{
     MirPass, cfg, const_fold, copy_prop, cse_local, dead_store, dead_temp, licm, load_store,
     loop_address, loop_branch_reduction_jam, loop_branchless_reduction,
     loop_carried_store_forwarding, loop_global, loop_pure_call_cse, loop_simple_unroll,
-    loop_simplify, loop_stencil_interior_versioning, loop_tail_exit, loop_unroll_and_jam,
-    scalar_canonicalization,
+    loop_simplify, loop_state_recurrence, loop_stencil_interior_versioning, loop_tail_exit,
+    loop_unroll_and_jam, scalar_canonicalization,
 };
 
 pub const MAX_SCALAR_CLEANUP_ROUNDS: usize = 8;
@@ -68,6 +68,15 @@ impl MirPass for LoopOptimizerPipeline {
         group.run(&mut loop_simplify::LoopSimplify)?;
         group.run(&mut loop_global::LoopGlobalValueHoist)?;
         group.run(&mut licm::LoopInvariantCodeMotion)?;
+        let state_recurrence_changed =
+            group.run(&mut loop_state_recurrence::LoopStateRecurrence)?;
+        if state_recurrence_changed {
+            // The summary peels one productive iteration and removes the old
+            // backedge. Re-establish the scalar/loop boundary before later
+            // structured transforms inspect the enclosing loop nest.
+            run_scalar_cleanup(&mut group)?;
+            group.run(&mut loop_simplify::LoopSimplify)?;
+        }
         let tail_exit_changed = group.run(&mut loop_tail_exit::LoopTailExit)?;
         if tail_exit_changed {
             // PERF: A tail redirect can leave its dead comparison and bypass

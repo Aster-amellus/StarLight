@@ -100,7 +100,7 @@ pub(crate) struct ScalarBlockTransfer {
 
 impl ScalarBlockTransfer {
     pub(crate) fn analyze(function: &MirFunction, block: &BasicBlock) -> Option<Self> {
-        Self::analyze_impl(function, block, false)
+        Self::analyze_impl(function, &block.statements, false)
     }
 
     /// Symbolically analyzes exact memory operands as immutable DAG inputs.
@@ -112,12 +112,25 @@ impl ScalarBlockTransfer {
         function: &MirFunction,
         block: &BasicBlock,
     ) -> Option<Self> {
-        Self::analyze_impl(function, block, true)
+        Self::analyze_impl(function, &block.statements, true)
+    }
+
+    /// Analyzes one contiguous statement range while treating exact memory
+    /// operands as symbolic inputs.
+    ///
+    /// Consumers use this for a scalar transfer that ends in a separately
+    /// modeled memory write. The range itself must still contain only total
+    /// local i32 assignments.
+    pub(crate) fn analyze_statements_with_memory_inputs(
+        function: &MirFunction,
+        statements: &[Statement],
+    ) -> Option<Self> {
+        Self::analyze_impl(function, statements, true)
     }
 
     fn analyze_impl(
         function: &MirFunction,
-        block: &BasicBlock,
+        statements: &[Statement],
         allow_memory_inputs: bool,
     ) -> Option<Self> {
         let mut transfer = Self {
@@ -127,7 +140,7 @@ impl ScalarBlockTransfer {
             outputs: HashMap::new(),
             allow_memory_inputs,
         };
-        for statement in &block.statements {
+        for statement in statements {
             let Statement::Assign {
                 place: Place::Local(destination),
                 rvalue,

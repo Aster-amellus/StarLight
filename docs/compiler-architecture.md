@@ -163,6 +163,14 @@ LoopNest、RangeFacts、AliasFacts、MemorySSA 和 ScalarEvolution。标量 affi
 缓存失效会递归考虑 analysis 依赖：保留 MemorySSA 但不保留 CFG 或 AliasFacts 时，
 MemorySSA 也会失效。
 
+ScalarEvolution 的 AddRec 仍只描述 SSA-like local value；内存位置不会伪装成
+标量 def-use。对 direct scalar global，SCEV 可按需给出
+`state' = (state + C) % M` 的值方程，并以 symbol 作为状态身份；该记录本身不授予
+改写许可。consumer 还必须用 MemorySSA 证明对应 `MemoryKey::Global` 在循环中只有
+方程所表示的一次 read/write，且没有 call、unknown clobber 或其他内存效果。
+这形成 `MemorySSA identity/version + SCEV value equation` 的组合模型，后续可沿同一
+边界扩展 exact local object 或稳定地址 key，而不把 MemorySSA 合并进 scalar SCEV。
+
 `LoopInfo` 对每个支配回边构造 natural-loop predecessor closure，再按 header
 合并 blocks 和 latches。因此一个 header 只对应一个循环；多回边循环显式保存全部
 latches，需要 steady-state 单回边的分析和变换必须通过 `unique_latch()` 保守拒绝。
@@ -1155,6 +1163,18 @@ RISC-V backend: target-specific peephole and ABI lowering
   从内存读取的 pointer value 仍为 unknown。这个 pass 只做当前 scalar MIR 优化；
 - `LoopInvariantCodeMotion` / `licm`：对有唯一 preheader 的 natural loop，
   保守提升 loop-invariant temp 表达式；
+- `LoopStateRecurrence` / `loop-state-recurrence`：在 LICM 后消费上述
+  MemorySSA-keyed SCEV 方程。第一版只接受 zero-based unit-step、严格 `<`、
+  两块 `LoopSimplifyForm`，以及唯一可观察的 direct i32 global read/write 的
+  `(state + positive_constant) % positive_constant`。其余语句必须是 total local
+  i32 assignment，bound 在 loop 内不可定义，`LoopValueContract` 不得有
+  address-exposed definition 或 local output。改写保留原第一迭代，因此任意 entry
+  i32 的 wrapping add 语义不变；第一次 remainder 后再用已证明的 bound 检查
+  per-step 与 aggregate 中间值均不溢出，最后以固定五条 MIR assignment 总结剩余
+  迭代。它不恢复旧的 1281 行 scalar-global CFG promotion，也不匹配函数名、变量名
+  或 benchmark 输入。`conv2d-1` 当前未折叠版本的三次 QEMU SysY-time 中位数约
+  869.0ms；5 次 `regional/main`/候选交替测量的中位数分别为 19.07ms/19.65ms。
+  三组 conv oracle 均一致，最终结论仍以 BOOM v3 为准；
 - `FunctionDce`：从 `main` 出发保留仍可达的用户函数，删除被内联或
   cleanup 后不再被调用的小函数，降低汇编体积；
 - `InlineSmall`：在 `-O1` 中运行两次。第一轮在 `TailRecursionElim` 前，

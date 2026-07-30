@@ -48,6 +48,8 @@ pub mod loop_repeat_overwrite;
 #[path = "loop/simple_unroll.rs"]
 pub mod loop_simple_unroll;
 pub mod loop_simplify;
+#[path = "loop/state_recurrence.rs"]
+pub mod loop_state_recurrence;
 #[path = "loop/stencil_interior_versioning.rs"]
 pub mod loop_stencil_interior_versioning;
 pub mod loop_tail_exit;
