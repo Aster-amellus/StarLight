@@ -144,6 +144,7 @@ fn optimize_loop(
             loop_blocks,
             &def_counts,
             induction.local,
+            dom,
         )?;
         let invalid_keys = candidate::invalid_candidate_keys_after_induction_update(
             function,

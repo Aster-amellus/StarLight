@@ -72,7 +72,6 @@ pub(super) fn invalid_candidate_keys_after_induction_update(
         for statement in &block.statements {
             let mut statement_candidates = BTreeMap::new();
             collect_statement_candidates(
-                function,
                 statement,
                 induction,
                 def_counts,
@@ -121,7 +120,6 @@ pub(super) fn collect_candidates(
         };
         for statement in block.statements.clone() {
             collect_statement_candidates(
-                function,
                 &statement,
                 induction,
                 def_counts,
@@ -253,7 +251,6 @@ pub(super) fn candidate_must_execute(
         let mut block_candidates = BTreeMap::new();
         for statement in &block.statements {
             collect_statement_candidates(
-                function,
                 statement,
                 induction,
                 def_counts,
@@ -272,7 +269,6 @@ pub(super) fn candidate_must_execute(
 }
 
 fn collect_statement_candidates(
-    function: &MirFunction,
     statement: &Statement,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
@@ -286,7 +282,7 @@ fn collect_statement_candidates(
     };
     visit_statement_places(statement, &mut |place, context| {
         let Some((target, stride, element, _)) =
-            candidate_target(function, place, induction, def_counts, affine_defs)
+            candidate_target(place, induction, def_counts, affine_defs)
         else {
             return;
         };
@@ -314,14 +310,13 @@ fn collect_statement_candidates(
 }
 
 fn candidate_target(
-    function: &MirFunction,
     place: &Place,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
     affine_defs: &HashMap<LocalId, AffineIndex>,
 ) -> Option<(Place, usize, ScalarType, i32)> {
     if let Some(target) =
-        nested_prefixed_candidate_target(function, place, induction, def_counts, affine_defs)
+        nested_prefixed_candidate_target(place, induction, def_counts, affine_defs)
     {
         return Some(target);
     }
@@ -336,14 +331,14 @@ fn candidate_target(
         return None;
     };
     let affine = affine_operand(index, induction, affine_defs)?;
-    if !base_is_loop_invariant(function, base, induction, def_counts) {
+    if !base_is_loop_invariant(base, induction, def_counts) {
         return None;
     }
     let scaled_stride = stride.checked_mul(affine.scale)?;
     let target_base = prefixed_base_place(base, affine.prefix.clone(), *stride, *element);
     let target = Place::Index {
         base: Box::new(target_base),
-        index: copy_local(affine.base),
+        index: copy_local(induction),
         stride: scaled_stride,
         element: *element,
     };
@@ -351,7 +346,6 @@ fn candidate_target(
 }
 
 fn nested_prefixed_candidate_target(
-    function: &MirFunction,
     place: &Place,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
@@ -376,7 +370,7 @@ fn nested_prefixed_candidate_target(
         return None;
     };
     if row_element != element
-        || !base_is_loop_invariant(function, root_base, induction, def_counts)
+        || !base_is_loop_invariant(root_base, induction, def_counts)
         || !operand_is_loop_invariant(suffix, induction, def_counts)
     {
         return None;
@@ -398,7 +392,7 @@ fn nested_prefixed_candidate_target(
     };
     let target = Place::Index {
         base: Box::new(target_base),
-        index: copy_local(affine.base),
+        index: copy_local(induction),
         stride: scaled_stride,
         element: *element,
     };

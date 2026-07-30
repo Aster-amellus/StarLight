@@ -105,14 +105,7 @@ fn collect_candidates(
             CompileError::new("internal error: invalid runtime-stride loop block")
         })?;
         for statement in &block.statements {
-            collect_statement_candidates(
-                function,
-                statement,
-                induction,
-                def_counts,
-                defs,
-                &mut by_target,
-            );
+            collect_statement_candidates(statement, induction, def_counts, defs, &mut by_target);
         }
     }
     Ok(by_target
@@ -122,7 +115,6 @@ fn collect_candidates(
 }
 
 fn collect_statement_candidates(
-    function: &MirFunction,
     statement: &Statement,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
@@ -130,7 +122,7 @@ fn collect_statement_candidates(
     out: &mut BTreeMap<Place, RuntimeStrideCandidate>,
 ) {
     visit_statement_places(statement, &mut |place, _| {
-        if let Some(candidate) = candidate_for_place(function, place, induction, def_counts, defs) {
+        if let Some(candidate) = candidate_for_place(place, induction, def_counts, defs) {
             out.entry(candidate.target.clone())
                 .and_modify(|existing| existing.use_count += 1)
                 .or_insert(candidate);
@@ -139,7 +131,6 @@ fn collect_statement_candidates(
 }
 
 fn candidate_for_place(
-    function: &MirFunction,
     place: &Place,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
@@ -155,7 +146,7 @@ fn candidate_for_place(
         return None;
     };
     let runtime_index = runtime_index(index, induction, def_counts, defs, &mut HashSet::new())?;
-    if !base_is_loop_invariant(function, base, induction, def_counts) {
+    if !base_is_loop_invariant(base, induction, def_counts) {
         return None;
     }
     Some(RuntimeStrideCandidate {

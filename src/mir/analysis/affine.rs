@@ -472,6 +472,22 @@ impl<'a> AffineResolver<'a> {
                 rhs,
                 ty: ScalarType::I32,
             } => Some(self.operand(lhs, state)?.sub(self.operand(rhs, state)?)),
+            Rvalue::Binary {
+                op: MirBinaryOp::Mul,
+                lhs,
+                rhs,
+                ty: ScalarType::I32,
+            } => {
+                let lhs = self.operand(lhs, state)?;
+                let rhs = self.operand(rhs, state)?;
+                if lhs.is_constant() {
+                    Some(rhs.scale(lhs.constant_value()))
+                } else if rhs.is_constant() {
+                    Some(lhs.scale(rhs.constant_value()))
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }

@@ -409,7 +409,7 @@ fn rewrite_place(place: &mut Place, ctx: &RewriteContext<'_>) {
                     *stride,
                     *element,
                 )),
-                index: copy_local(affine.base),
+                index: copy_local(ctx.induction),
                 stride: scaled_stride,
                 element: *element,
             };
@@ -503,7 +503,7 @@ fn nested_prefixed_normalized_place(place: &Place, ctx: &RewriteContext<'_>) -> 
             stride: *suffix_stride,
             element: *element,
         }),
-        index: copy_local(affine.base),
+        index: copy_local(ctx.induction),
         stride: scaled_stride,
         element: *element,
     })

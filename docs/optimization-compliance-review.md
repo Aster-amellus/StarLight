@@ -549,3 +549,16 @@ are obtained by subtracting normalized `AffineExpr` values. All 43 focused ASR
 tests and the full test suite pass; all 60 verifier-enabled performance
 assemblies and pass counters match `7ce150b`. Production Rust is 52,481 code
 lines by `cloc`, 117 below the direct baseline.
+
+The ASR affine-index tranche removed the pass-local fixed-point expression
+interpreter. `AffineResolver` now handles constant-scaled multiplication in
+addition to add/sub chains, and ASR decomposes its result by coefficient into
+a positive induction scale, an optional unit-coefficient loop-invariant local,
+and an i32 constant. Definition order and cross-block use are therefore checked
+by the shared dominator-aware resolver. ASR also no longer treats a memory
+operand as a stable scalar prefix without MemorySSA proof, and it leaves
+loop-defined address bases to the preceding LICM contract instead of guessing
+invariance from a whole-function scan. All 43 focused ASR tests, the full test
+suite, and all 60 verifier-enabled performance cases pass; assemblies and pass
+counters match `afa5ae9`. Production Rust is 52,319 code lines by `cloc`, 162
+below the direct baseline.
