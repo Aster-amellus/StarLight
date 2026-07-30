@@ -4,7 +4,7 @@ use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::scev::{ScevAnalysis, ScevValue};
 use crate::mir::analysis::{Cfg, NaturalLoop};
 use crate::mir::core::expr::{
-    assign_copy, assign_i32_add_const, assigned_copy, assigned_i32_const, copied_local,
+    assign_copy, assign_i32_add_const, assigned_copy, assigned_i32_const, copied_local, copy_local,
     operand_const_i32 as operand_i32,
 };
 use crate::mir::core::loop_facts::{LoopRegion, LoopValueContract};
@@ -12,9 +12,12 @@ use crate::mir::core::visit::{
     LocalAccessCounts, reaching_local_rvalue, statement_def_place, statement_defines_local,
 };
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Statement,
-    Terminator,
+    BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirType, Operand, Place, Rvalue,
+    Statement, Terminator,
 };
+
+pub(crate) const GROUPED_LANE_COUNT: usize = 4;
+pub(crate) const GROUPED_LANE_STEP: i32 = GROUPED_LANE_COUNT as i32;
 
 /// Structural loop form guaranteed by `loop-simplify`.
 ///
@@ -156,6 +159,44 @@ pub(crate) struct JammedLoopControl {
     pub(crate) outer_update_temp: LocalId,
 }
 
+/// Adjacent outer-loop induction values used by the factor-four templates.
+///
+/// Lane zero aliases the original induction local. Later lanes are fresh MIR
+/// temporaries and are materialized only at a transform-selected use point, so
+/// a template can keep them out of the hot inner loop when appropriate.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GroupedLaneIndices([LocalId; GROUPED_LANE_COUNT]);
+
+impl GroupedLaneIndices {
+    pub(crate) fn allocate(function: &mut MirFunction, first: LocalId) -> Self {
+        Self(std::array::from_fn(|lane| {
+            if lane == 0 {
+                first
+            } else {
+                function.push_temp(MirType::I32)
+            }
+        }))
+    }
+
+    pub(crate) fn locals(&self) -> &[LocalId; GROUPED_LANE_COUNT] {
+        &self.0
+    }
+
+    /// Materializes lanes relative to lane zero.
+    ///
+    /// Callers must establish that evaluating the largest offset cannot
+    /// overflow before placing these statements on an unconditional path.
+    pub(crate) fn materialize_from_first(&self) -> Vec<Statement> {
+        self.0
+            .iter()
+            .copied()
+            .enumerate()
+            .skip(1)
+            .map(|(lane, destination)| assign_i32_add_const(destination, self.0[0], lane as i32))
+            .collect()
+    }
+}
+
 impl JammedLoopControl {
     pub(crate) fn from_counted_nest(
         function: &MirFunction,
@@ -205,6 +246,37 @@ impl JammedLoopControl {
             assign_i32_add_const(self.outer_update_temp, self.outer_induction, step),
             assign_copy(self.outer_induction, self.outer_update_temp),
         ]
+    }
+
+    /// Emits the canonical guarded grouped-inner-loop skeleton.
+    ///
+    /// The false grouped guard must enter the untouched scalar outer header,
+    /// which is the zero-trip and remainder path. `latch` must reproduce every
+    /// changed loop output before advancing the outer induction.
+    pub(crate) fn append_grouped_inner_loop(
+        &self,
+        function: &mut MirFunction,
+        group_header: BasicBlockId,
+        blocks: [BasicBlockId; 4],
+        initializers: Vec<Statement>,
+        body: Vec<Statement>,
+        latch: Vec<Statement>,
+    ) -> bool {
+        let [_, group_inner_header, group_body, group_latch] = blocks;
+        function
+            .blocks
+            .push(BasicBlock::goto(initializers, group_inner_header));
+        function.blocks.push(BasicBlock::switch_bool(
+            self.inner_condition_statements.clone(),
+            copy_local(self.inner_condition),
+            group_latch,
+            group_body,
+        ));
+        function
+            .blocks
+            .push(BasicBlock::goto(body, group_inner_header));
+        function.blocks.push(BasicBlock::goto(latch, group_header));
+        self.redirect_preheader(function, group_header)
     }
 }
 

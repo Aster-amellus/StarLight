@@ -17,9 +17,9 @@ use crate::mir::core::liveness::{
     peak_register_pressure,
 };
 use crate::mir::core::loop_shape::{
-    CountedLoop, JammedLoopControl, analyze_perfect_counted_loop_nest,
-    analyze_square_counted_loop_nest, clone_zero_initializers, find_multiply_add_reduction,
-    match_accumulator_output_latch, unique_goto_preheader,
+    CountedLoop, GROUPED_LANE_COUNT, GROUPED_LANE_STEP, GroupedLaneIndices, JammedLoopControl,
+    analyze_perfect_counted_loop_nest, analyze_square_counted_loop_nest, clone_zero_initializers,
+    find_multiply_add_reduction, match_accumulator_output_latch, unique_goto_preheader,
 };
 use crate::mir::core::remap::{LocalMap, remap_operand, remap_statement};
 use crate::mir::core::visit::{LocalAccessCounts, statement_def_place, visit_place_operands_mut};
@@ -52,9 +52,6 @@ const MAX_NEW_POINTWISE_INTEGER_LIVE: usize = 3;
 // authoritative spill gate.
 const MAX_GROUPED_MIR_FLOAT_LOCALS: usize = 24;
 const MAX_NEW_POINTWISE_FLOAT_LIVE: usize = 5;
-const JAM_FACTOR: i32 = 4;
-const LAST_LANE_OFFSET: i32 = JAM_FACTOR - 1;
-
 impl MirPass for LoopUnrollAndJam {
     fn info(&self) -> PassInfo {
         PassInfo::disabled_by(
@@ -928,8 +925,8 @@ fn match_matrix_pattern(
     // later lane's input read. Prove each address equation unsatisfiable over
     // all integers; this is rank-independent and stronger than matching one
     // source-level matrix spelling.
-    for earlier_lane in 0..JAM_FACTOR {
-        for later_lane in (earlier_lane + 1)..JAM_FACTOR {
+    for earlier_lane in 0..GROUPED_LANE_STEP {
+        for later_lane in (earlier_lane + 1)..GROUPED_LANE_STEP {
             if affine_equality_feasibility(
                 &output
                     .offset()
@@ -1109,48 +1106,12 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
     }
 }
 
-fn append_jammed_inner_loop(
-    function: &mut MirFunction,
-    control: &JammedLoopControl,
-    group_header: BasicBlockId,
-    blocks: [BasicBlockId; 4],
-    initializers: Vec<Statement>,
-    body: Vec<Statement>,
-    latch: Vec<Statement>,
-) -> Result<(), CompileError> {
-    let [_, group_inner_header, group_body, group_latch] = blocks;
-    function
-        .blocks
-        .push(BasicBlock::goto(initializers, group_inner_header));
-    function.blocks.push(BasicBlock::switch_bool(
-        control.inner_condition_statements.clone(),
-        copy_local(control.inner_condition),
-        group_latch,
-        group_body,
-    ));
-    function
-        .blocks
-        .push(BasicBlock::goto(body, group_inner_header));
-    function.blocks.push(BasicBlock::goto(latch, group_header));
-
-    control
-        .redirect_preheader(function, group_header)
-        .then_some(())
-        .ok_or_else(|| CompileError::new("unroll-and-jam preheader changed before rewrite"))
-}
-
 fn apply_reduction_candidate(
     function: &mut MirFunction,
     candidate: ReductionCandidate,
 ) -> Result<(), CompileError> {
-    let lane_indices: [LocalId; 4] = std::array::from_fn(|lane| {
-        if lane == 0 {
-            candidate.control.outer_induction
-        } else {
-            function.push_temp(MirType::I32)
-        }
-    });
-    let lane_accumulators: [LocalId; 4] = std::array::from_fn(|lane| {
+    let lane_indices = GroupedLaneIndices::allocate(function, candidate.control.outer_induction);
+    let lane_accumulators: [LocalId; GROUPED_LANE_COUNT] = std::array::from_fn(|lane| {
         if lane == 0 {
             candidate.accumulator
         } else {
@@ -1169,10 +1130,11 @@ fn apply_reduction_candidate(
         .next_block_ids()
         .ok_or_else(|| CompileError::new("too many MIR blocks for unroll-and-jam"))?;
 
-    let mut lane_operands = Vec::with_capacity(JAM_FACTOR as usize);
-    let mut lane_accumulate_sequences = Vec::with_capacity(JAM_FACTOR as usize);
-    let mut lane_outputs = Vec::with_capacity(JAM_FACTOR as usize);
+    let mut lane_operands = Vec::with_capacity(GROUPED_LANE_COUNT);
+    let mut lane_accumulate_sequences = Vec::with_capacity(GROUPED_LANE_COUNT);
+    let mut lane_outputs = Vec::with_capacity(GROUPED_LANE_COUNT);
     for (lane_index, lane_accumulator) in lane_indices
+        .locals()
         .iter()
         .copied()
         .zip(lane_accumulators.iter().copied())
@@ -1214,47 +1176,40 @@ fn apply_reduction_candidate(
     // `j + 3 < n` additionally proves the step-four update cannot overflow.
     function.blocks.push(BasicBlock::switch_bool(
         vec![
-            assign_i32_add_const(lane_indices[1], candidate.control.outer_induction, 1),
-            assign_i32_add_const(lane_indices[2], candidate.control.outer_induction, 2),
-            assign_i32_add_const(
-                lane_indices[3],
-                candidate.control.outer_induction,
-                LAST_LANE_OFFSET,
-            ),
-            assign_i32_binary(
+            lane_indices.materialize_from_first(),
+            vec![assign_i32_binary(
                 candidate.control.outer_condition,
                 MirBinaryOp::Lt,
-                copy_local(lane_indices[3]),
+                copy_local(lane_indices.locals()[GROUPED_LANE_COUNT - 1]),
                 candidate.control.bound.clone(),
-            ),
-        ],
+            )],
+        ]
+        .concat(),
         copy_local(candidate.control.outer_condition),
         candidate.control.outer_header,
         group_preheader,
     ));
-    lane_outputs.extend(candidate.control.outer_step(JAM_FACTOR));
-    append_jammed_inner_loop(
-        function,
-        &candidate.control,
-        group_header,
-        [group_preheader, group_inner_header, group_body, group_latch],
-        group_initializers,
-        grouped_body_statements,
-        lane_outputs,
-    )
+    lane_outputs.extend(candidate.control.outer_step(GROUPED_LANE_STEP));
+    candidate
+        .control
+        .append_grouped_inner_loop(
+            function,
+            group_header,
+            [group_preheader, group_inner_header, group_body, group_latch],
+            group_initializers,
+            grouped_body_statements,
+            lane_outputs,
+        )
+        .then_some(())
+        .ok_or_else(|| CompileError::new("unroll-and-jam preheader changed before rewrite"))
 }
 
 fn apply_pointwise_candidate(
     function: &mut MirFunction,
     candidate: PointwiseCandidate,
 ) -> Result<(), CompileError> {
-    let grouped_lane_indices: [LocalId; 4] = std::array::from_fn(|lane| {
-        if lane == 0 {
-            candidate.control.outer_induction
-        } else {
-            function.push_temp(MirType::I32)
-        }
-    });
+    let grouped_lane_indices =
+        GroupedLaneIndices::allocate(function, candidate.control.outer_induction);
     let shared_value = function.push_temp(MirType::F32);
     // PERF: A[j + lane][i] is invariant in k. Materializing the four factors
     // in the grouped preheader turns the hot factor-four body from nine loads
@@ -1297,7 +1252,7 @@ fn apply_pointwise_candidate(
         &candidate,
         shared_value,
         common_cursor,
-        &grouped_lane_indices,
+        grouped_lane_indices.locals(),
         &grouped_lane_factors,
         &grouped_lane_addresses,
     );
@@ -1307,12 +1262,12 @@ fn apply_pointwise_candidate(
     )];
     grouped_initializers.extend(build_pointwise_factor_materializations(
         &candidate,
-        &grouped_lane_indices,
+        grouped_lane_indices.locals(),
         &grouped_lane_factors,
     ));
     grouped_initializers.extend(build_pointwise_address_initializers(
         &candidate,
-        &grouped_lane_indices,
+        grouped_lane_indices.locals(),
         &grouped_lane_addresses,
     ));
     grouped_initializers.extend(candidate.control.inner_initializers.clone());
@@ -1335,19 +1290,19 @@ fn apply_pointwise_candidate(
         group_lane_three_guard,
         group_preheader,
     ];
-    for lane in 0..JAM_FACTOR as usize {
+    for lane in 0..GROUPED_LANE_COUNT {
         let mut statements = Vec::with_capacity(2);
         if lane != 0 {
             statements.push(assign_i32_add_const(
-                grouped_lane_indices[lane],
-                grouped_lane_indices[lane - 1],
+                grouped_lane_indices.locals()[lane],
+                grouped_lane_indices.locals()[lane - 1],
                 1,
             ));
         }
         statements.push(assign_i32_binary(
             candidate.control.outer_condition,
             MirBinaryOp::Lt,
-            copy_local(grouped_lane_indices[lane]),
+            copy_local(grouped_lane_indices.locals()[lane]),
             candidate.control.bound.clone(),
         ));
         function.blocks.push(BasicBlock::switch_bool(
@@ -1357,14 +1312,17 @@ fn apply_pointwise_candidate(
             guards[lane + 1],
         ));
     }
-    let latch = candidate.control.outer_step(JAM_FACTOR).to_vec();
-    append_jammed_inner_loop(
-        function,
-        &candidate.control,
-        group_header,
-        [group_preheader, group_inner_header, group_body, group_latch],
-        grouped_initializers,
-        grouped_body_statements,
-        latch,
-    )
+    let latch = candidate.control.outer_step(GROUPED_LANE_STEP).to_vec();
+    candidate
+        .control
+        .append_grouped_inner_loop(
+            function,
+            group_header,
+            [group_preheader, group_inner_header, group_body, group_latch],
+            grouped_initializers,
+            grouped_body_statements,
+            latch,
+        )
+        .then_some(())
+        .ok_or_else(|| CompileError::new("unroll-and-jam preheader changed before rewrite"))
 }

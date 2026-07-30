@@ -9,15 +9,15 @@ use crate::mir::analysis::affine::{
 use crate::mir::analysis::alias::{AliasFacts, StaticObjectFacts};
 use crate::mir::core::conditional_region::{ConditionalPredicate, ScalarConditionalRegion};
 use crate::mir::core::expr::{
-    assign_copy, assign_i32_add_const, assign_i32_binary, assign_i32_const, assign_local,
-    assigned_copy, const_i32, copied_local, copy_local, local_is_plain_i32,
+    assign_copy, assign_i32_binary, assign_i32_const, assign_local, assigned_copy, const_i32,
+    copied_local, copy_local, local_is_plain_i32,
     operand_const_i32 as i32_constant,
 };
 use crate::mir::core::liveness::{loop_integer_pressure_fits, peak_integer_pressure};
 use crate::mir::core::loop_shape::{
-    CountedLoop, JammedLoopControl, LoopConditionForm, MultiplyAddReduction,
-    analyze_square_counted_loop_nest, clone_zero_initializers, find_multiply_add_reduction,
-    match_accumulator_output_latch,
+    CountedLoop, GROUPED_LANE_COUNT, GROUPED_LANE_STEP, GroupedLaneIndices, JammedLoopControl,
+    LoopConditionForm, MultiplyAddReduction, analyze_square_counted_loop_nest,
+    clone_zero_initializers, find_multiply_add_reduction, match_accumulator_output_latch,
 };
 use crate::mir::core::remap::{LocalMap, remap_operand, remap_statement};
 use crate::mir::core::scalar_transfer::{ScalarBlockTransfer, ScalarValue};
@@ -605,14 +605,12 @@ fn apply_quad_candidate(
         CompileError::new("internal error: factor-four branch jam bound underflow")
     })?;
 
-    let lanes: [(LocalId, LocalId); 4] = std::array::from_fn(|lane| {
+    let lane_indices = GroupedLaneIndices::allocate(function, control.outer_induction);
+    let lane_accumulators: [LocalId; GROUPED_LANE_COUNT] = std::array::from_fn(|lane| {
         if lane == 0 {
-            (control.outer_induction, candidate.accumulator)
+            candidate.accumulator
         } else {
-            (
-                function.push_temp(MirType::I32),
-                function.push_temp(MirType::I32),
-            )
+            function.push_temp(MirType::I32)
         }
     });
     let shared_predicate_value = function.push_temp(MirType::I32);
@@ -620,13 +618,7 @@ fn apply_quad_candidate(
     // Output-only indices are deliberately separate from the preheader lane
     // indices. Once loop-reduce has seeded adjacent cursors, this keeps j+1..3
     // from remaining live across the entire hot inner loop.
-    let output_indices: [LocalId; 4] = std::array::from_fn(|lane| {
-        if lane == 0 {
-            control.outer_induction
-        } else {
-            function.push_temp(MirType::I32)
-        }
-    });
+    let output_indices = GroupedLaneIndices::allocate(function, control.outer_induction);
 
     let [
         quad_guard,
@@ -645,7 +637,7 @@ fn apply_quad_candidate(
         CompileError::new("too many MIR blocks for factor-four branch-reduction jam")
     })?;
 
-    let remap_lane_operands = |(index, _)| {
+    let remap_lane_operands = |index| {
         let mut map = LocalMap::default();
         map.insert(control.outer_induction, index);
         (
@@ -660,7 +652,7 @@ fn apply_quad_candidate(
                 candidate.accesses.reduction_lane.clone(),
             )
         } else {
-            remap_lane_operands(lanes[lane])
+            remap_lane_operands(lane_indices.locals()[lane])
         }
     });
 
@@ -674,7 +666,7 @@ fn apply_quad_candidate(
         if lane == 0 {
             candidate.output.clone()
         } else {
-            remap_output(output_indices[lane], lanes[lane].1)
+            remap_output(output_indices.locals()[lane], lane_accumulators[lane])
         }
     });
 
@@ -714,8 +706,9 @@ fn apply_quad_candidate(
             lane,
         )
     };
-    let reductions: [Vec<Statement>; 4] =
-        std::array::from_fn(|lane| quad_reduction(lanes[lane].1, lane_operands[lane].1.clone()));
+    let reductions: [Vec<Statement>; 4] = std::array::from_fn(|lane| {
+        quad_reduction(lane_accumulators[lane], lane_operands[lane].1.clone())
+    });
 
     // `j < bound - 3` proves all four lanes and the `j + 4` update are in
     // signed-i32 range. The false edge enters the untouched scalar loop, which
@@ -732,16 +725,9 @@ fn apply_quad_candidate(
         quad_preheader,
     ));
 
-    let mut initializers = Vec::with_capacity(control.inner_initializers.len() + 6);
-    for (lane, (destination, _)) in lanes.iter().copied().enumerate().skip(1) {
-        initializers.push(assign_i32_add_const(
-            destination,
-            control.outer_induction,
-            lane as i32,
-        ));
-    }
+    let mut initializers = lane_indices.materialize_from_first();
     initializers.extend(control.inner_initializers.clone());
-    for (_, accumulator) in &lanes[1..] {
+    for accumulator in &lane_accumulators[1..] {
         initializers.push(assign_i32_const(*accumulator, 0));
     }
     function
@@ -802,15 +788,9 @@ fn apply_quad_candidate(
     ));
 
     let mut outer_latch = Vec::with_capacity(9);
-    for (lane, destination) in output_indices.iter().copied().enumerate().skip(1) {
-        outer_latch.push(assign_i32_add_const(
-            destination,
-            control.outer_induction,
-            lane as i32,
-        ));
-    }
+    outer_latch.extend(output_indices.materialize_from_first());
     outer_latch.extend(lane_outputs);
-    outer_latch.extend(control.outer_step(4));
+    outer_latch.extend(control.outer_step(GROUPED_LANE_STEP));
     function
         .blocks
         .push(BasicBlock::goto(outer_latch, quad_guard));
