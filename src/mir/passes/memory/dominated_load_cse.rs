@@ -4,7 +4,10 @@ use crate::error::CompileError;
 use crate::hir::ScalarType;
 use crate::mir::analysis::DominatorTree;
 use crate::mir::analysis::memory_ssa::{MemoryLocation, MemorySsaLite, MemoryStamp};
-use crate::mir::core::expr::copy_local;
+use crate::mir::core::visit::{
+    map_statement_copy_loads, map_terminator_copy_loads, visit_statement_copy_loads,
+    visit_terminator_copy_loads,
+};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
@@ -167,7 +170,13 @@ fn discover_reuses(
             global_scalars,
             memory,
         };
-        observe_statement(statement, &context, &mut available, eligible);
+        visit_statement_copy_loads(statement, &mut |place, _| {
+            let Some((key, _)) = direct_global_load(place, &context) else {
+                return false;
+            };
+            observe_key(key, &mut available, eligible);
+            true
+        });
     }
     let context = LoadContext {
         location: MemoryLocation::Terminator {
@@ -176,7 +185,13 @@ fn discover_reuses(
         global_scalars,
         memory,
     };
-    observe_terminator(&block.terminator, &context, &mut available, eligible);
+    visit_terminator_copy_loads(&block.terminator, &mut |place, _| {
+        let Some((key, _)) = direct_global_load(place, &context) else {
+            return false;
+        };
+        observe_key(key, &mut available, eligible);
+        true
+    });
 
     for child in children.get(block_id.raw() as usize).into_iter().flatten() {
         discover_reuses(
@@ -194,109 +209,6 @@ fn discover_reuses(
 fn observe_key(key: LoadKey, available: &mut BTreeSet<LoadKey>, eligible: &mut BTreeSet<LoadKey>) {
     if !available.insert(key.clone()) {
         eligible.insert(key);
-    }
-}
-
-fn observe_statement(
-    statement: &Statement,
-    context: &LoadContext<'_>,
-    available: &mut BTreeSet<LoadKey>,
-    eligible: &mut BTreeSet<LoadKey>,
-) {
-    match statement {
-        Statement::Assign { place, rvalue } => {
-            observe_place_address(place, context, available, eligible);
-            observe_rvalue(rvalue, context, available, eligible);
-        }
-        Statement::Store { address, value, .. } => {
-            observe_operand(address, context, available, eligible);
-            observe_operand(value, context, available, eligible);
-        }
-        Statement::ZeroInit { place, .. } => {
-            observe_place_address(place, context, available, eligible);
-        }
-    }
-}
-
-fn observe_rvalue(
-    rvalue: &Rvalue,
-    context: &LoadContext<'_>,
-    available: &mut BTreeSet<LoadKey>,
-    eligible: &mut BTreeSet<LoadKey>,
-) {
-    match rvalue {
-        Rvalue::Use(operand) => observe_operand(operand, context, available, eligible),
-        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
-            observe_operand(arg, context, available, eligible)
-        }
-        Rvalue::Binary { lhs, rhs, .. } => {
-            observe_operand(lhs, context, available, eligible);
-            observe_operand(rhs, context, available, eligible);
-        }
-        Rvalue::Load(place) => {
-            if let Some((key, _)) = direct_global_load(place, context) {
-                observe_key(key, available, eligible);
-            } else {
-                observe_place_address(place, context, available, eligible);
-            }
-        }
-        Rvalue::AddressOf(place) => observe_place_address(place, context, available, eligible),
-    }
-}
-
-fn observe_operand(
-    operand: &Operand,
-    context: &LoadContext<'_>,
-    available: &mut BTreeSet<LoadKey>,
-    eligible: &mut BTreeSet<LoadKey>,
-) {
-    match operand {
-        Operand::Copy(place) => {
-            if let Some((key, _)) = direct_global_load(place, context) {
-                observe_key(key, available, eligible);
-            } else {
-                observe_place_address(place, context, available, eligible);
-            }
-        }
-        Operand::Move(place) => observe_place_address(place, context, available, eligible),
-        Operand::Const(_) => {}
-    }
-}
-
-fn observe_place_address(
-    place: &Place,
-    context: &LoadContext<'_>,
-    available: &mut BTreeSet<LoadKey>,
-    eligible: &mut BTreeSet<LoadKey>,
-) {
-    if let Place::Index { base, index, .. } = place {
-        observe_place_address(base, context, available, eligible);
-        observe_operand(index, context, available, eligible);
-    }
-}
-
-fn observe_terminator(
-    terminator: &Terminator,
-    context: &LoadContext<'_>,
-    available: &mut BTreeSet<LoadKey>,
-    eligible: &mut BTreeSet<LoadKey>,
-) {
-    match terminator {
-        Terminator::SwitchBool { discr, .. } | Terminator::SwitchInt { discr, .. } => {
-            observe_operand(discr, context, available, eligible)
-        }
-        Terminator::Call {
-            args, destination, ..
-        } => {
-            for arg in args {
-                observe_operand(arg, context, available, eligible);
-            }
-            if let Some(destination) = destination {
-                observe_place_address(destination, context, available, eligible);
-            }
-        }
-        Terminator::Return(Some(value)) => observe_operand(value, context, available, eligible),
-        Terminator::Goto(_) | Terminator::Return(None) | Terminator::Unreachable => {}
     }
 }
 
@@ -341,7 +253,10 @@ fn rewrite_dominator_subtree(
             prefix: &mut prefix,
             stats,
         };
-        rewrite_statement(function, &mut statement, &mut context);
+        map_statement_copy_loads(&mut statement, &mut |place, _| {
+            let (key, scalar) = direct_global_load(place, &context.load)?;
+            materialize_or_reuse(function, place, key, scalar, &mut context)
+        });
         rewritten.extend(prefix);
         rewritten.push(statement);
     }
@@ -359,7 +274,10 @@ fn rewrite_dominator_subtree(
             prefix: &mut rewritten,
             stats,
         };
-        rewrite_terminator(function, &mut block.terminator, &mut context);
+        map_terminator_copy_loads(&mut block.terminator, &mut |place, _| {
+            let (key, scalar) = direct_global_load(place, &context.load)?;
+            materialize_or_reuse(function, place, key, scalar, &mut context)
+        });
     }
     block.statements = rewritten;
     if let Some(block_slot) = function.blocks.get_mut(block_id) {
@@ -379,108 +297,6 @@ fn rewrite_dominator_subtree(
         )?;
     }
     Ok(())
-}
-
-fn rewrite_statement(
-    function: &mut MirFunction,
-    statement: &mut Statement,
-    context: &mut RewriteContext<'_>,
-) {
-    match statement {
-        Statement::Assign { place, rvalue } => {
-            rewrite_place_address(function, place, context);
-            rewrite_rvalue(function, rvalue, context);
-        }
-        Statement::Store { address, value, .. } => {
-            rewrite_operand(function, address, context);
-            rewrite_operand(function, value, context);
-        }
-        Statement::ZeroInit { place, .. } => {
-            rewrite_place_address(function, place, context);
-        }
-    }
-}
-
-fn rewrite_rvalue(
-    function: &mut MirFunction,
-    rvalue: &mut Rvalue,
-    context: &mut RewriteContext<'_>,
-) {
-    match rvalue {
-        Rvalue::Use(operand) => rewrite_operand(function, operand, context),
-        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
-            rewrite_operand(function, arg, context)
-        }
-        Rvalue::Binary { lhs, rhs, .. } => {
-            rewrite_operand(function, lhs, context);
-            rewrite_operand(function, rhs, context);
-        }
-        Rvalue::Load(place) => {
-            if let Some((key, scalar)) = direct_global_load(place, &context.load) {
-                if let Some(local) = materialize_or_reuse(function, place, key, scalar, context) {
-                    *rvalue = Rvalue::Use(copy_local(local));
-                }
-            } else {
-                rewrite_place_address(function, place, context);
-            }
-        }
-        Rvalue::AddressOf(place) => rewrite_place_address(function, place, context),
-    }
-}
-
-fn rewrite_operand(
-    function: &mut MirFunction,
-    operand: &mut Operand,
-    context: &mut RewriteContext<'_>,
-) {
-    match operand {
-        Operand::Copy(place) => {
-            if let Some((key, scalar)) = direct_global_load(place, &context.load) {
-                if let Some(local) = materialize_or_reuse(function, place, key, scalar, context) {
-                    *operand = copy_local(local);
-                }
-            } else {
-                rewrite_place_address(function, place, context);
-            }
-        }
-        Operand::Move(place) => rewrite_place_address(function, place, context),
-        Operand::Const(_) => {}
-    }
-}
-
-fn rewrite_place_address(
-    function: &mut MirFunction,
-    place: &mut Place,
-    context: &mut RewriteContext<'_>,
-) {
-    if let Place::Index { base, index, .. } = place {
-        rewrite_place_address(function, base, context);
-        rewrite_operand(function, index, context);
-    }
-}
-
-fn rewrite_terminator(
-    function: &mut MirFunction,
-    terminator: &mut Terminator,
-    context: &mut RewriteContext<'_>,
-) {
-    match terminator {
-        Terminator::SwitchBool { discr, .. } | Terminator::SwitchInt { discr, .. } => {
-            rewrite_operand(function, discr, context)
-        }
-        Terminator::Call {
-            args, destination, ..
-        } => {
-            for arg in args {
-                rewrite_operand(function, arg, context);
-            }
-            if let Some(destination) = destination {
-                rewrite_place_address(function, destination, context);
-            }
-        }
-        Terminator::Return(Some(value)) => rewrite_operand(function, value, context),
-        Terminator::Goto(_) | Terminator::Return(None) | Terminator::Unreachable => {}
-    }
 }
 
 fn materialize_or_reuse(

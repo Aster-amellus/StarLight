@@ -1082,6 +1082,26 @@ reproduce the `10457ea` assembly byte-for-byte. Every non-CFG pass run and
 every pass counter is unchanged; aggregate `SimplifyCfg` runs fall from 780 to
 660. Production Rust falls from `50,329` to `50,327` `cloc` code lines.
 
+## Shared Copy-Load Traversal
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct baseline
+is `41191a4 refactor(mir): remove redundant cfg scheduling`.
+
+`DominatedLoadCse` and `MaterializeRepeatedLoads` previously maintained
+separate recursive discovery and rewrite walkers over statements, rvalues,
+operands, places, and terminators. The shared traversal now gives each load
+site a typed `OperandCopy` or `ExplicitLoad` kind, descends into address inputs only
+when the complete load was not consumed, and never treats `Move`, `AddressOf`,
+or a write target as a replaceable load. The two passes retain independent
+dominance/loop-carried availability, alias, MemorySSA, and profitability
+policies; this is an IR-semantics refactor rather than a merged cost model.
+
+The complete Rust suite passes, including a new source-order and replacement
+boundary test. Docker functional and h_functional pass `100/100` and `40/40`.
+All 60 performance inputs pass MIR/SSA/LIR verification; complete pass stats
+and final assembly are byte-identical to `41191a4`. Production Rust falls from
+`50,327` to `50,201` `cloc` code lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:

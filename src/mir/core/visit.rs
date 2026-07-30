@@ -1,4 +1,5 @@
 use crate::hir::symbol::SymbolId;
+use crate::mir::core::expr::copy_local;
 use crate::mir::{
     BasicBlockId, LocalId, MirFunction, Operand, Place, Rvalue, Statement, Terminator,
 };
@@ -242,6 +243,193 @@ pub fn visit_terminator_read_places(terminator: &Terminator, f: &mut impl FnMut(
         }
         Terminator::Return(Some(value)) => visit_operand_read_places(value, f),
         Terminator::Goto(_) | Terminator::Return(None) | Terminator::Unreachable => {}
+    }
+}
+
+/// MIR syntax that produced a replaceable load site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyLoadKind {
+    /// `Operand::Copy(place)`.
+    OperandCopy,
+    /// `Rvalue::Load(place)`.
+    ExplicitLoad,
+}
+
+/// Visits load sites that may be replaced by a copied scalar value.
+///
+/// The callback returns whether it recognized the complete place. An
+/// unrecognized indexed place is followed into its address inputs; a
+/// recognized one is not, because replacing the load also removes its address
+/// evaluation. `Move` and `AddressOf` are never replacement sites.
+pub fn visit_statement_copy_loads(
+    statement: &Statement,
+    f: &mut impl FnMut(&Place, CopyLoadKind) -> bool,
+) {
+    match statement {
+        Statement::Assign { place, rvalue } => {
+            visit_place_address_copy_loads(place, f);
+            visit_rvalue_copy_loads(rvalue, f);
+        }
+        Statement::Store { address, value, .. } => {
+            visit_operand_copy_loads(address, f);
+            visit_operand_copy_loads(value, f);
+        }
+        Statement::ZeroInit { place, .. } => visit_place_address_copy_loads(place, f),
+    }
+}
+
+/// Terminator counterpart of [`visit_statement_copy_loads`].
+pub fn visit_terminator_copy_loads(
+    terminator: &Terminator,
+    f: &mut impl FnMut(&Place, CopyLoadKind) -> bool,
+) {
+    match terminator {
+        Terminator::SwitchBool { discr, .. } | Terminator::SwitchInt { discr, .. } => {
+            visit_operand_copy_loads(discr, f);
+        }
+        Terminator::Call {
+            args, destination, ..
+        } => {
+            for arg in args {
+                visit_operand_copy_loads(arg, f);
+            }
+            if let Some(destination) = destination {
+                visit_place_address_copy_loads(destination, f);
+            }
+        }
+        Terminator::Return(Some(value)) => visit_operand_copy_loads(value, f),
+        Terminator::Goto(_) | Terminator::Return(None) | Terminator::Unreachable => {}
+    }
+}
+
+fn visit_rvalue_copy_loads(rvalue: &Rvalue, f: &mut impl FnMut(&Place, CopyLoadKind) -> bool) {
+    match rvalue {
+        Rvalue::Use(operand) => visit_operand_copy_loads(operand, f),
+        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
+            visit_operand_copy_loads(arg, f);
+        }
+        Rvalue::Binary { lhs, rhs, .. } => {
+            visit_operand_copy_loads(lhs, f);
+            visit_operand_copy_loads(rhs, f);
+        }
+        Rvalue::AddressOf(place) => visit_place_address_copy_loads(place, f),
+        Rvalue::Load(place) if !f(place, CopyLoadKind::ExplicitLoad) => {
+            visit_place_address_copy_loads(place, f)
+        }
+        Rvalue::Load(_) => {}
+    }
+}
+
+fn visit_operand_copy_loads(operand: &Operand, f: &mut impl FnMut(&Place, CopyLoadKind) -> bool) {
+    match operand {
+        Operand::Copy(place) if !f(place, CopyLoadKind::OperandCopy) => {
+            visit_place_address_copy_loads(place, f)
+        }
+        Operand::Move(place) => visit_place_address_copy_loads(place, f),
+        Operand::Copy(_) | Operand::Const(_) => {}
+    }
+}
+
+fn visit_place_address_copy_loads(place: &Place, f: &mut impl FnMut(&Place, CopyLoadKind) -> bool) {
+    if let Place::Index { base, index, .. } = place {
+        visit_place_address_copy_loads(base, f);
+        visit_operand_copy_loads(index, f);
+    }
+}
+
+/// Replaces copyable load sites in one statement while preserving MIR
+/// evaluation order and address/value context.
+pub fn map_statement_copy_loads(
+    statement: &mut Statement,
+    replacement: &mut impl FnMut(&Place, CopyLoadKind) -> Option<LocalId>,
+) {
+    match statement {
+        Statement::Assign { place, rvalue } => {
+            map_place_address_copy_loads(place, replacement);
+            map_rvalue_copy_loads(rvalue, replacement);
+        }
+        Statement::Store { address, value, .. } => {
+            map_operand_copy_loads(address, replacement);
+            map_operand_copy_loads(value, replacement);
+        }
+        Statement::ZeroInit { place, .. } => map_place_address_copy_loads(place, replacement),
+    }
+}
+
+/// Terminator counterpart of [`map_statement_copy_loads`].
+pub fn map_terminator_copy_loads(
+    terminator: &mut Terminator,
+    replacement: &mut impl FnMut(&Place, CopyLoadKind) -> Option<LocalId>,
+) {
+    match terminator {
+        Terminator::SwitchBool { discr, .. } | Terminator::SwitchInt { discr, .. } => {
+            map_operand_copy_loads(discr, replacement);
+        }
+        Terminator::Call {
+            args, destination, ..
+        } => {
+            for arg in args {
+                map_operand_copy_loads(arg, replacement);
+            }
+            if let Some(destination) = destination {
+                map_place_address_copy_loads(destination, replacement);
+            }
+        }
+        Terminator::Return(Some(value)) => map_operand_copy_loads(value, replacement),
+        Terminator::Goto(_) | Terminator::Return(None) | Terminator::Unreachable => {}
+    }
+}
+
+/// Replaces copyable load sites nested in one rvalue.
+pub fn map_rvalue_copy_loads(
+    rvalue: &mut Rvalue,
+    replacement: &mut impl FnMut(&Place, CopyLoadKind) -> Option<LocalId>,
+) {
+    match rvalue {
+        Rvalue::Use(operand) => map_operand_copy_loads(operand, replacement),
+        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
+            map_operand_copy_loads(arg, replacement);
+        }
+        Rvalue::Binary { lhs, rhs, .. } => {
+            map_operand_copy_loads(lhs, replacement);
+            map_operand_copy_loads(rhs, replacement);
+        }
+        Rvalue::AddressOf(place) => map_place_address_copy_loads(place, replacement),
+        Rvalue::Load(place) => {
+            if let Some(local) = replacement(place, CopyLoadKind::ExplicitLoad) {
+                *rvalue = Rvalue::Use(copy_local(local));
+            } else {
+                map_place_address_copy_loads(place, replacement);
+            }
+        }
+    }
+}
+
+/// Replaces one copied place or copyable loads in its address inputs.
+pub fn map_operand_copy_loads(
+    operand: &mut Operand,
+    replacement: &mut impl FnMut(&Place, CopyLoadKind) -> Option<LocalId>,
+) {
+    match operand {
+        Operand::Copy(place) => {
+            if let Some(local) = replacement(place, CopyLoadKind::OperandCopy) {
+                *operand = copy_local(local);
+            } else {
+                map_place_address_copy_loads(place, replacement);
+            }
+        }
+        Operand::Move(place) => map_place_address_copy_loads(place, replacement),
+        Operand::Const(_) => {}
+    }
+}
+
+fn map_place_address_copy_loads(
+    place: &mut Place,
+    replacement: &mut impl FnMut(&Place, CopyLoadKind) -> Option<LocalId>,
+) {
+    if let Place::Index { base, index, .. } = place {
+        map_place_address_copy_loads(base, replacement);
+        map_operand_copy_loads(index, replacement);
     }
 }
 

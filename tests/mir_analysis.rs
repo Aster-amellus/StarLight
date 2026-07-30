@@ -14,7 +14,8 @@ use starlight_compiler::mir::core::loop_shape::{
     CountedLoop, LoopSimplifyForm, analyze_counted_loop,
 };
 use starlight_compiler::mir::core::visit::{
-    PlaceContext, visit_statement_place_roots_mut, visit_statement_read_places,
+    CopyLoadKind, PlaceContext, map_statement_copy_loads, visit_statement_copy_loads,
+    visit_statement_place_roots_mut, visit_statement_read_places,
 };
 use starlight_compiler::mir::ssa::SsaLitePlan;
 use starlight_compiler::mir::{
@@ -99,6 +100,90 @@ fn read_place_visitor_distinguishes_address_inputs_from_memory_reads() {
     reads.clear();
     visit_statement_read_places(&load, &mut |place| reads.push(place.clone()));
     assert_eq!(reads, vec![Place::Local(LocalId::from_raw(2)), loaded]);
+}
+
+#[test]
+fn copy_load_mapper_preserves_load_kind_and_address_order() {
+    let index_global = Place::Global(SymbolId::from_raw(1));
+    let indexed = Place::Index {
+        base: Box::new(Place::Global(SymbolId::from_raw(0))),
+        index: Operand::Copy(Box::new(index_global.clone())),
+        stride: 4,
+        element: ScalarType::I32,
+    };
+    let mut statement = Statement::Assign {
+        place: Place::Local(LocalId::from_raw(0)),
+        rvalue: Rvalue::Binary {
+            op: MirBinaryOp::Add,
+            lhs: Operand::Copy(Box::new(indexed.clone())),
+            rhs: Operand::Move(Box::new(Place::Global(SymbolId::from_raw(2)))),
+            ty: ScalarType::I32,
+        },
+    };
+    let mut visited = Vec::new();
+    visit_statement_copy_loads(&statement, &mut |place, kind| {
+        visited.push((place.clone(), kind));
+        false
+    });
+    assert_eq!(
+        visited,
+        vec![
+            (indexed, CopyLoadKind::OperandCopy),
+            (index_global.clone(), CopyLoadKind::OperandCopy),
+        ]
+    );
+
+    map_statement_copy_loads(&mut statement, &mut |place, kind| {
+        (kind == CopyLoadKind::OperandCopy && *place == index_global)
+            .then_some(LocalId::from_raw(3))
+    });
+    let Statement::Assign {
+        rvalue: Rvalue::Binary { lhs, rhs, .. },
+        ..
+    } = statement
+    else {
+        panic!("expected binary assignment");
+    };
+    let Operand::Copy(lhs_place) = lhs else {
+        panic!("expected copied indexed lhs");
+    };
+    let Place::Index { index, .. } = lhs_place.as_ref() else {
+        panic!("expected indexed lhs");
+    };
+    assert_eq!(
+        index,
+        &Operand::Copy(Box::new(Place::Local(LocalId::from_raw(3))))
+    );
+    assert_eq!(
+        rhs,
+        Operand::Move(Box::new(Place::Global(SymbolId::from_raw(2))))
+    );
+
+    let explicit_place = Place::Global(SymbolId::from_raw(4));
+    let mut explicit = Statement::Assign {
+        place: Place::Local(LocalId::from_raw(4)),
+        rvalue: Rvalue::Load(explicit_place.clone()),
+    };
+    visited.clear();
+    visit_statement_copy_loads(&explicit, &mut |place, kind| {
+        visited.push((place.clone(), kind));
+        true
+    });
+    assert_eq!(
+        visited,
+        vec![(explicit_place.clone(), CopyLoadKind::ExplicitLoad)]
+    );
+    map_statement_copy_loads(&mut explicit, &mut |place, kind| {
+        (kind == CopyLoadKind::ExplicitLoad && *place == explicit_place)
+            .then_some(LocalId::from_raw(5))
+    });
+    assert!(matches!(
+        explicit,
+        Statement::Assign {
+            rvalue: Rvalue::Use(Operand::Copy(place)),
+            ..
+        } if *place == Place::Local(LocalId::from_raw(5))
+    ));
 }
 
 #[test]

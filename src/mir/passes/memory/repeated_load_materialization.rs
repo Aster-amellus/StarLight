@@ -10,6 +10,10 @@ use crate::mir::core::cfg::{block_index, predecessor_counts, unique_block_succes
 use crate::mir::core::expr::copy_local;
 use crate::mir::core::loop_facts::loop_local_def_counts;
 use crate::mir::core::loop_shape::unique_goto_preheader;
+use crate::mir::core::visit::{
+    CopyLoadKind, map_operand_copy_loads, map_rvalue_copy_loads, map_terminator_copy_loads,
+    visit_statement_copy_loads,
+};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
@@ -195,7 +199,9 @@ fn materialize_block(
                     Place::Global(_) | Place::Deref(_) | Place::Index { .. } => false,
                 };
                 if !handled {
-                    rewrite_rvalue_loads(function, rvalue, &mut ctx);
+                    map_rvalue_copy_loads(rvalue, &mut |place, kind| {
+                        materialize_place_load(function, place, kind, &mut ctx)
+                    });
                     kill_place_write(place, state.cache, state.alias);
                 }
             }
@@ -209,8 +215,12 @@ fn materialize_block(
                     memory: state.memory,
                     stats: &mut *state.stats,
                 };
-                rewrite_operand_load(function, address, &mut ctx);
-                rewrite_operand_load(function, value, &mut ctx);
+                map_operand_copy_loads(address, &mut |place, kind| {
+                    materialize_place_load(function, place, kind, &mut ctx)
+                });
+                map_operand_copy_loads(value, &mut |place, kind| {
+                    materialize_place_load(function, place, kind, &mut ctx)
+                });
                 kill_address_write(address, state.cache, state.alias);
             }
             Statement::ZeroInit { place, .. } => {
@@ -231,7 +241,12 @@ fn materialize_block(
             memory: state.memory,
             stats: &mut *state.stats,
         };
-        rewrite_terminator_loads(function, &mut block.terminator, &mut ctx);
+        map_terminator_copy_loads(&mut block.terminator, &mut |place, kind| {
+            materialize_place_load(function, place, kind, &mut ctx)
+        });
+        if matches!(block.terminator, Terminator::Call { .. }) {
+            state.cache.clear();
+        }
     }
     block.statements = out;
 }
@@ -378,97 +393,29 @@ fn observe_block_loads(
             block: block_id.raw(),
             index,
         };
-        observe_statement_loads(statement, location, alias, memory, active, eligible);
+        visit_statement_copy_loads(statement, &mut |place, kind| {
+            if kind != CopyLoadKind::OperandCopy {
+                return false;
+            }
+            let Some((version, _)) = cacheable_load(place, location, alias, memory) else {
+                return false;
+            };
+            let entry = active.entry(version.clone()).or_insert_with(|| SeenLoad {
+                version,
+                uses: local_uses_in_place(place),
+                count: 0,
+            });
+            entry.count += 1;
+            if entry.count > 1 {
+                eligible.insert(entry.version.clone());
+            }
+            true
+        });
         match statement {
             Statement::Assign { place, .. } => kill_seen_place_write(place, active, alias),
             Statement::Store { address, .. } => kill_seen_address_write(address, active, alias),
             Statement::ZeroInit { place, .. } => kill_seen_place_write(place, active, alias),
         }
-    }
-}
-
-fn observe_statement_loads(
-    statement: &Statement,
-    location: MemoryLocation,
-    alias: &AliasFacts,
-    memory: &MemorySsaLite,
-    active: &mut BTreeMap<LoadVersionKey, SeenLoad>,
-    eligible: &mut BTreeSet<LoadVersionKey>,
-) {
-    match statement {
-        Statement::Assign { rvalue, .. } => {
-            observe_rvalue_loads(rvalue, location, alias, memory, active, eligible)
-        }
-        Statement::Store { address, value, .. } => {
-            observe_operand_loads(address, location, alias, memory, active, eligible);
-            observe_operand_loads(value, location, alias, memory, active, eligible);
-        }
-        Statement::ZeroInit { .. } => {}
-    }
-}
-
-fn observe_rvalue_loads(
-    rvalue: &Rvalue,
-    location: MemoryLocation,
-    alias: &AliasFacts,
-    memory: &MemorySsaLite,
-    active: &mut BTreeMap<LoadVersionKey, SeenLoad>,
-    eligible: &mut BTreeSet<LoadVersionKey>,
-) {
-    match rvalue {
-        Rvalue::Use(operand) => {
-            observe_operand_loads(operand, location, alias, memory, active, eligible)
-        }
-        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
-            observe_operand_loads(arg, location, alias, memory, active, eligible);
-        }
-        Rvalue::Binary { lhs, rhs, .. } => {
-            observe_operand_loads(lhs, location, alias, memory, active, eligible);
-            observe_operand_loads(rhs, location, alias, memory, active, eligible);
-        }
-        Rvalue::AddressOf(place) | Rvalue::Load(place) => {
-            observe_place_address_loads(place, location, alias, memory, active, eligible);
-        }
-    }
-}
-
-fn observe_operand_loads(
-    operand: &Operand,
-    location: MemoryLocation,
-    alias: &AliasFacts,
-    memory: &MemorySsaLite,
-    active: &mut BTreeMap<LoadVersionKey, SeenLoad>,
-    eligible: &mut BTreeSet<LoadVersionKey>,
-) {
-    let Operand::Copy(place) = operand else {
-        return;
-    };
-    if let Some((version, _)) = cacheable_load(place, location, alias, memory) {
-        let entry = active.entry(version.clone()).or_insert_with(|| SeenLoad {
-            version,
-            uses: local_uses_in_place(place),
-            count: 0,
-        });
-        entry.count += 1;
-        if entry.count > 1 {
-            eligible.insert(entry.version.clone());
-        }
-        return;
-    }
-    observe_place_address_loads(place, location, alias, memory, active, eligible);
-}
-
-fn observe_place_address_loads(
-    place: &Place,
-    location: MemoryLocation,
-    alias: &AliasFacts,
-    memory: &MemorySsaLite,
-    active: &mut BTreeMap<LoadVersionKey, SeenLoad>,
-    eligible: &mut BTreeSet<LoadVersionKey>,
-) {
-    if let Place::Index { base, index, .. } = place {
-        observe_place_address_loads(base, location, alias, memory, active, eligible);
-        observe_operand_loads(index, location, alias, memory, active, eligible);
     }
 }
 
@@ -539,92 +486,38 @@ fn record_or_rewrite_local_load(
     true
 }
 
-fn rewrite_rvalue_loads(
+fn materialize_place_load(
     function: &mut MirFunction,
-    rvalue: &mut Rvalue,
+    place: &Place,
+    kind: CopyLoadKind,
     ctx: &mut RewriteContext<'_>,
-) {
-    match rvalue {
-        Rvalue::Use(operand) => rewrite_operand_load(function, operand, ctx),
-        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
-            rewrite_operand_load(function, arg, ctx);
-        }
-        Rvalue::Binary { lhs, rhs, .. } => {
-            rewrite_operand_load(function, lhs, ctx);
-            rewrite_operand_load(function, rhs, ctx);
-        }
-        Rvalue::AddressOf(place) | Rvalue::Load(place) => {
-            rewrite_place_address_loads(function, place, ctx);
-        }
+) -> Option<LocalId> {
+    if kind != CopyLoadKind::OperandCopy {
+        return None;
     }
-}
-
-fn rewrite_terminator_loads(
-    function: &mut MirFunction,
-    terminator: &mut Terminator,
-    ctx: &mut RewriteContext<'_>,
-) {
-    match terminator {
-        Terminator::SwitchBool { discr, .. } => {
-            rewrite_operand_load(function, discr, ctx);
-        }
-        Terminator::SwitchInt { discr, .. } => {
-            rewrite_operand_load(function, discr, ctx);
-        }
-        Terminator::Call {
-            args, destination, ..
-        } => {
-            for arg in args {
-                rewrite_operand_load(function, arg, ctx);
-            }
-            if let Some(destination) = destination {
-                rewrite_place_address_loads(function, destination, ctx);
-            }
-            ctx.cache.clear();
-        }
-        Terminator::Return(Some(value)) => {
-            rewrite_operand_load(function, value, ctx);
-        }
-        Terminator::Goto(_) | Terminator::Return(None) | Terminator::Unreachable => {}
+    let (version, scalar) = cacheable_load(place, ctx.location, ctx.alias, ctx.memory)?;
+    if let Some(cached) = ctx.cache.get(&version) {
+        ctx.stats.load_reuses += 1;
+        return Some(cached.local);
     }
-}
-
-fn rewrite_operand_load(
-    function: &mut MirFunction,
-    operand: &mut Operand,
-    ctx: &mut RewriteContext<'_>,
-) {
-    let Operand::Copy(place) = operand else {
-        return;
-    };
-    if let Some((version, scalar)) = cacheable_load(place, ctx.location, ctx.alias, ctx.memory) {
-        if let Some(cached) = ctx.cache.get(&version) {
-            *operand = copy_local(cached.local);
-            ctx.stats.load_reuses += 1;
-            return;
-        }
-        if !ctx.eligible.contains(&version) {
-            rewrite_place_address_loads(function, place, ctx);
-            return;
-        }
-        let local = function.push_named_temp("load.cse", MirType::from_scalar(scalar));
-        ctx.out.push(Statement::Assign {
-            place: Place::Local(local),
-            rvalue: Rvalue::Use(Operand::Copy(place.clone())),
-        });
-        ctx.cache.insert(
-            version.clone(),
-            CachedLoad {
-                local,
-                version,
-                uses: local_uses_in_place(place),
-            },
-        );
-        *operand = copy_local(local);
-        ctx.stats.loads_materialized += 1;
-        return;
+    if !ctx.eligible.contains(&version) {
+        return None;
     }
-    rewrite_place_address_loads(function, place, ctx);
+    let local = function.push_named_temp("load.cse", MirType::from_scalar(scalar));
+    ctx.out.push(Statement::Assign {
+        place: Place::Local(local),
+        rvalue: Rvalue::Use(Operand::Copy(Box::new(place.clone()))),
+    });
+    ctx.cache.insert(
+        version.clone(),
+        CachedLoad {
+            local,
+            version,
+            uses: local_uses_in_place(place),
+        },
+    );
+    ctx.stats.loads_materialized += 1;
+    Some(local)
 }
 
 fn cacheable_load(
@@ -645,20 +538,6 @@ fn place_element(place: &Place) -> Option<ScalarType> {
     match place {
         Place::Local(_) | Place::Deref(_) | Place::Global(_) => None,
         Place::Index { element, .. } => Some(*element),
-    }
-}
-
-fn rewrite_place_address_loads(
-    function: &mut MirFunction,
-    place: &mut Place,
-    ctx: &mut RewriteContext<'_>,
-) {
-    match place {
-        Place::Index { base, index, .. } => {
-            rewrite_place_address_loads(function, base, ctx);
-            rewrite_operand_load(function, index, ctx);
-        }
-        Place::Local(_) | Place::Global(_) | Place::Deref(_) => {}
     }
 }
 

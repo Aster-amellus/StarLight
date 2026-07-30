@@ -208,7 +208,9 @@ MIR statement/terminator 的值读取顺序由 `mir::core::visit` 的
 `visit_*_read_places` 唯一定义：assignment destination 与 `AddressOf` 只枚举
 形成地址所需的值，普通 operand/load 才枚举被读取的完整 place。MemorySSA、
 DSE 和 repeat-overwrite 共用这一边界，不再各自维护一套 Rvalue/Operand/Place
-递归。
+递归。可被标量 copy 替换的 load site 也由同一模块区分 operand copy、显式
+`Rvalue::Load`、不可替换的 `Move`/`AddressOf` 和写目标；dominated-load CSE
+与 repeated-load materialization 只提供各自的 MemorySSA key、可用性和收益判断。
 
 这仍不是带 clobber walker 和 object/base epoch 的完整 MemorySSA。exact-key 与
 unknown-memory 两个 channel 的 stamp 可支撑现有保守查询，但稳定 Phi 身份当前
