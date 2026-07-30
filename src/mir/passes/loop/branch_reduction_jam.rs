@@ -15,11 +15,11 @@ use crate::mir::core::expr::{
 use crate::mir::core::liveness::{loop_integer_pressure_fits, peak_integer_pressure};
 use crate::mir::core::loop_facts::LoopRewriteBoundaryError;
 use crate::mir::core::loop_shape::{
-    CountedLoop, GROUPED_LANE_COUNT, GROUPED_LANE_STEP, GroupedLaneIndices, JammedLoopControl,
-    LoopConditionForm, MultiplyAddReduction, analyze_square_counted_loop_nest,
-    clone_zero_initializers, find_multiply_add_reduction, match_accumulator_output_latch,
+    CountedLoop, GROUPED_LANE_STEP, GroupedLaneLocals, JammedLoopControl, LoopConditionForm,
+    MultiplyAddReduction, analyze_square_counted_loop_nest, clone_zero_initializers,
+    find_multiply_add_reduction, match_accumulator_output_latch,
 };
-use crate::mir::core::remap::{LocalMap, remap_operand, remap_statement};
+use crate::mir::core::remap::{remap_operand, remap_statement};
 use crate::mir::core::scalar_transfer::{ScalarBlockTransfer, ScalarValue};
 use crate::mir::core::visit::{
     LocalAccessCounts, statement_def_place, visit_statement_operands_mut,
@@ -600,20 +600,17 @@ fn apply_quad_candidate(
         CompileError::new("internal error: factor-four branch jam bound underflow")
     })?;
 
-    let lane_indices = GroupedLaneIndices::allocate(function, control.outer_induction);
-    let lane_accumulators: [LocalId; GROUPED_LANE_COUNT] = std::array::from_fn(|lane| {
-        if lane == 0 {
-            candidate.accumulator
-        } else {
-            function.push_temp(MirType::I32)
-        }
-    });
+    let lane_indices =
+        GroupedLaneLocals::with_first(function, control.outer_induction, MirType::I32);
+    let lane_accumulators =
+        GroupedLaneLocals::with_first(function, candidate.accumulator, MirType::I32);
     let shared_predicate_value = function.push_temp(MirType::I32);
     let shared_reduction_value = function.push_temp(MirType::I32);
     // Output-only indices are deliberately separate from the preheader lane
     // indices. Once loop-reduce has seeded adjacent cursors, this keeps j+1..3
     // from remaining live across the entire hot inner loop.
-    let output_indices = GroupedLaneIndices::allocate(function, control.outer_induction);
+    let output_indices =
+        GroupedLaneLocals::with_first(function, control.outer_induction, MirType::I32);
 
     let [
         quad_guard,
@@ -633,8 +630,7 @@ fn apply_quad_candidate(
     })?;
 
     let remap_lane_operands = |index| {
-        let mut map = LocalMap::default();
-        map.insert(control.outer_induction, index);
+        let map = [(control.outer_induction, index)];
         (
             remap_operand(&candidate.accesses.predicate_lane, &map),
             remap_operand(&candidate.accesses.reduction_lane, &map),
@@ -652,16 +648,20 @@ fn apply_quad_candidate(
     });
 
     let remap_output = |index: LocalId, accumulator: LocalId| {
-        let mut map = LocalMap::default();
-        map.insert(control.outer_induction, index);
-        map.insert(candidate.accumulator, accumulator);
+        let map = [
+            (control.outer_induction, index),
+            (candidate.accumulator, accumulator),
+        ];
         remap_statement(&candidate.output, &map)
     };
     let lane_outputs: [Statement; 4] = std::array::from_fn(|lane| {
         if lane == 0 {
             candidate.output.clone()
         } else {
-            remap_output(output_indices.locals()[lane], lane_accumulators[lane])
+            remap_output(
+                output_indices.locals()[lane],
+                lane_accumulators.locals()[lane],
+            )
         }
     });
 
@@ -702,7 +702,10 @@ fn apply_quad_candidate(
         )
     };
     let reductions: [Vec<Statement>; 4] = std::array::from_fn(|lane| {
-        quad_reduction(lane_accumulators[lane], lane_operands[lane].1.clone())
+        quad_reduction(
+            lane_accumulators.locals()[lane],
+            lane_operands[lane].1.clone(),
+        )
     });
 
     // `j < bound - 3` proves all four lanes and the `j + 4` update are in
@@ -722,7 +725,7 @@ fn apply_quad_candidate(
 
     let mut initializers = lane_indices.materialize_from_first();
     initializers.extend(control.inner_initializers.clone());
-    for accumulator in &lane_accumulators[1..] {
+    for accumulator in &lane_accumulators.locals()[1..] {
         initializers.push(assign_i32_const(*accumulator, 0));
     }
     function

@@ -17,11 +17,11 @@ use crate::mir::core::liveness::{
     peak_register_pressure,
 };
 use crate::mir::core::loop_shape::{
-    CountedLoop, GROUPED_LANE_COUNT, GROUPED_LANE_STEP, GroupedLaneIndices, JammedLoopControl,
+    CountedLoop, GROUPED_LANE_COUNT, GROUPED_LANE_STEP, GroupedLaneLocals, JammedLoopControl,
     analyze_perfect_counted_loop_nest, analyze_square_counted_loop_nest, clone_zero_initializers,
     find_multiply_add_reduction, match_accumulator_output_latch, unique_goto_preheader,
 };
-use crate::mir::core::remap::{LocalMap, remap_operand, remap_statement};
+use crate::mir::core::remap::{remap_operand, remap_statement};
 use crate::mir::core::visit::{LocalAccessCounts, statement_def_place, visit_place_operands_mut};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -976,9 +976,10 @@ fn build_pointwise_jammed_inner_body<const LANES: usize>(
     for ((lane_index, lane_factor), lane_address) in
         lane_indices.iter().zip(lane_factors).zip(lane_addresses)
     {
-        let mut lane_map = LocalMap::default();
-        lane_map.insert(candidate.control.outer_induction, *lane_index);
-        lane_map.insert(candidate.address, *lane_address);
+        let lane_map = [
+            (candidate.control.outer_induction, *lane_index),
+            (candidate.address, *lane_address),
+        ];
         let lane_operand = copy_local(*lane_factor);
         statements.push(assign_local(
             candidate.product,
@@ -1031,8 +1032,7 @@ fn build_pointwise_factor_materializations<const LANES: usize>(
         .iter()
         .zip(lane_factors)
         .map(|(lane_index, lane_factor)| {
-            let mut lane_map = LocalMap::default();
-            lane_map.insert(candidate.control.outer_induction, *lane_index);
+            let lane_map = [(candidate.control.outer_induction, *lane_index)];
             assign_local(
                 *lane_factor,
                 Rvalue::Use(remap_operand(&candidate.lane_operand, &lane_map)),
@@ -1054,9 +1054,10 @@ fn build_pointwise_address_initializers<const LANES: usize>(
         .iter()
         .zip(lane_addresses)
         .map(|(lane_index, lane_address)| {
-            let mut lane_map = LocalMap::default();
-            lane_map.insert(candidate.control.outer_induction, *lane_index);
-            lane_map.insert(candidate.address, *lane_address);
+            let lane_map = [
+                (candidate.control.outer_induction, *lane_index),
+                (candidate.address, *lane_address),
+            ];
             remap_statement(&seed, &lane_map)
         })
         .collect()
@@ -1109,14 +1110,10 @@ fn apply_reduction_candidate(
     function: &mut MirFunction,
     candidate: ReductionCandidate,
 ) -> Result<(), CompileError> {
-    let lane_indices = GroupedLaneIndices::allocate(function, candidate.control.outer_induction);
-    let lane_accumulators: [LocalId; GROUPED_LANE_COUNT] = std::array::from_fn(|lane| {
-        if lane == 0 {
-            candidate.accumulator
-        } else {
-            function.push_temp(MirType::I32)
-        }
-    });
+    let lane_indices =
+        GroupedLaneLocals::with_first(function, candidate.control.outer_induction, MirType::I32);
+    let lane_accumulators =
+        GroupedLaneLocals::with_first(function, candidate.accumulator, MirType::I32);
     let shared_value = function.push_temp(MirType::I32);
 
     let [
@@ -1136,11 +1133,12 @@ fn apply_reduction_candidate(
         .locals()
         .iter()
         .copied()
-        .zip(lane_accumulators.iter().copied())
+        .zip(lane_accumulators.locals().iter().copied())
     {
-        let mut lane_map = LocalMap::default();
-        lane_map.insert(candidate.control.outer_induction, lane_index);
-        lane_map.insert(candidate.accumulator, lane_accumulator);
+        let lane_map = [
+            (candidate.control.outer_induction, lane_index),
+            (candidate.accumulator, lane_accumulator),
+        ];
         lane_operands.push(remap_operand(&candidate.lane_operand, &lane_map));
         lane_accumulate_sequences.push(
             candidate
@@ -1160,7 +1158,7 @@ fn apply_reduction_candidate(
     );
 
     let mut group_initializers = candidate.control.inner_initializers.clone();
-    for accumulator in &lane_accumulators[1..] {
+    for accumulator in &lane_accumulators.locals()[1..] {
         group_initializers.push(assign_i32_const(*accumulator, 0));
     }
 
@@ -1208,28 +1206,26 @@ fn apply_pointwise_candidate(
     candidate: PointwiseCandidate,
 ) -> Result<(), CompileError> {
     let grouped_lane_indices =
-        GroupedLaneIndices::allocate(function, candidate.control.outer_induction);
+        GroupedLaneLocals::with_first(function, candidate.control.outer_induction, MirType::I32);
     let shared_value = function.push_temp(MirType::F32);
     // PERF: A[j + lane][i] is invariant in k. Materializing the four factors
     // in the grouped preheader turns the hot factor-four body from nine loads
     // into the intended five (four destination loads plus one shared B[i][k]
     // load).
-    let grouped_lane_factors: [LocalId; 4] =
+    let grouped_lane_factors: [LocalId; GROUPED_LANE_COUNT] =
         std::array::from_fn(|_| function.push_temp(MirType::F32));
     // PERF: The exact matrix proof permits four independent destination
     // cursors. Seed them outside k and advance each by four bytes after its
     // store, instead of rebuilding `base + row_offset + k * 4` in every lane
     // and iteration. Together with the shared-source cursor this costs five
     // pointer adds per four rows, versus eight in four scalar k loops.
-    let grouped_lane_addresses: [LocalId; 4] = std::array::from_fn(|lane| {
-        if lane == 0 {
-            candidate.address
-        } else {
-            function.push_temp(MirType::Pointer {
-                pointee: ScalarType::F32,
-            })
-        }
-    });
+    let grouped_lane_addresses = GroupedLaneLocals::with_first(
+        function,
+        candidate.address,
+        MirType::Pointer {
+            pointee: ScalarType::F32,
+        },
+    );
     let common_cursor = function.push_temp(MirType::Pointer {
         pointee: ScalarType::F32,
     });
@@ -1253,7 +1249,7 @@ fn apply_pointwise_candidate(
         common_cursor,
         grouped_lane_indices.locals(),
         &grouped_lane_factors,
-        &grouped_lane_addresses,
+        grouped_lane_addresses.locals(),
     );
     let mut grouped_initializers = vec![assign_local(
         common_cursor,
@@ -1267,7 +1263,7 @@ fn apply_pointwise_candidate(
     grouped_initializers.extend(build_pointwise_address_initializers(
         &candidate,
         grouped_lane_indices.locals(),
-        &grouped_lane_addresses,
+        grouped_lane_addresses.locals(),
     ));
     grouped_initializers.extend(candidate.control.inner_initializers.clone());
 

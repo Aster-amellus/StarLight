@@ -159,21 +159,21 @@ pub(crate) struct JammedLoopControl {
     pub(crate) outer_update_temp: LocalId,
 }
 
-/// Adjacent outer-loop induction values used by the factor-four templates.
+/// Fixed-width local lanes used by factor-four loop templates.
 ///
-/// Lane zero aliases the original induction local. Later lanes are fresh MIR
-/// temporaries and are materialized only at a transform-selected use point, so
-/// a template can keep them out of the hot inner loop when appropriate.
+/// A set may retain an existing lane-zero local or allocate every lane fresh.
+/// Index sets are materialized only at a transform-selected use point, so a
+/// template can keep them out of the hot inner loop when appropriate.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct GroupedLaneIndices([LocalId; GROUPED_LANE_COUNT]);
+pub(crate) struct GroupedLaneLocals([LocalId; GROUPED_LANE_COUNT]);
 
-impl GroupedLaneIndices {
-    pub(crate) fn allocate(function: &mut MirFunction, first: LocalId) -> Self {
+impl GroupedLaneLocals {
+    pub(crate) fn with_first(function: &mut MirFunction, first: LocalId, ty: MirType) -> Self {
         Self(std::array::from_fn(|lane| {
             if lane == 0 {
                 first
             } else {
-                function.push_temp(MirType::I32)
+                function.push_temp(ty.clone())
             }
         }))
     }

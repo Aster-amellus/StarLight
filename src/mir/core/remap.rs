@@ -1,34 +1,12 @@
-use std::collections::BTreeMap;
 use std::convert::Infallible;
 
 use crate::mir::{LocalId, Operand, Place, Rvalue, Statement};
-
-#[derive(Debug, Clone, Default)]
-pub struct LocalMap {
-    map: BTreeMap<LocalId, LocalId>,
-}
-
-impl LocalMap {
-    pub fn insert(&mut self, old: LocalId, new: LocalId) {
-        self.map.insert(old, new);
-    }
-
-    fn get_or_identity(&self, old: LocalId) -> LocalId {
-        self.map.get(&old).copied().unwrap_or(old)
-    }
-}
 
 fn infallible<T>(result: Result<T, Infallible>) -> T {
     match result {
         Ok(value) => value,
         Err(error) => match error {},
     }
-}
-
-pub fn remap_place(place: &Place, locals: &LocalMap) -> Place {
-    infallible(try_remap_place(place, &|local| {
-        Ok(locals.get_or_identity(local))
-    }))
 }
 
 /// Clones a place while requiring the caller to map every referenced local.
@@ -54,9 +32,9 @@ pub fn try_remap_place<E>(
     }
 }
 
-pub fn remap_operand(operand: &Operand, locals: &LocalMap) -> Operand {
+pub fn remap_operand(operand: &Operand, locals: &[(LocalId, LocalId)]) -> Operand {
     infallible(try_remap_operand(operand, &|local| {
-        Ok(locals.get_or_identity(local))
+        Ok(remapped_local(locals, local))
     }))
 }
 
@@ -100,10 +78,17 @@ pub fn try_remap_rvalue<E>(
     }
 }
 
-pub fn remap_statement(statement: &Statement, locals: &LocalMap) -> Statement {
+pub fn remap_statement(statement: &Statement, locals: &[(LocalId, LocalId)]) -> Statement {
     infallible(try_remap_statement(statement, &|local| {
-        Ok(locals.get_or_identity(local))
+        Ok(remapped_local(locals, local))
     }))
+}
+
+fn remapped_local(locals: &[(LocalId, LocalId)], local: LocalId) -> LocalId {
+    locals
+        .iter()
+        .find_map(|(old, new)| (*old == local).then_some(*new))
+        .unwrap_or(local)
 }
 
 /// Clones a statement while requiring the caller to map every referenced local.
