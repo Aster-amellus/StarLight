@@ -445,6 +445,16 @@ that behavior and sparse-switch weighting. All 134 backend tests pass, and all
 60 verifier-enabled performance assemblies and pass counters match `05c9041`.
 Production Rust is 53,111 code lines by `cloc`, 49 below the direct baseline.
 
+The Machine loop-query tranche moved `MachineCfgFacts` out of frame planning
+and made it the common owner of natural-loop closure, topological traversal
+with one omitted backedge, and unique copy-only split-latch recognition.
+Loop rotation, copy coalescing, loop-cursor elimination, invariant hoisting,
+frame planning, global anchoring, and register allocation now consume the same
+bounded CFG contract instead of rebuilding loop regions in four passes. The
+134 backend tests pass, and all 60 verifier-enabled performance assemblies
+match `696cc54`. Production Rust is 50,236 code lines by `cloc`, 157 below the
+direct baseline.
+
 The classic-loop boundary tranche made global-load hoisting, LICM, and address
 strength reduction consume `LoopSimplifyForm` directly. Their preheader,
 structural latch, region membership, and dedicated exits now come from the

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::frame::MachineCfgFacts;
+use super::cfg::MachineCfgFacts;
 use super::liveness::collect_inst_accesses;
 use super::{
     MachineBlockId, MachineFunction, MachineInst, MachineLiveSegment, MachineOpcode,
@@ -152,24 +152,7 @@ fn split_backedge_loop(
         return None;
     }
 
-    // Walk predecessors from the dedicated copy latch, but stop at the
-    // header. Header dominance then turns this reverse closure into a
-    // single-entry natural-loop region and rejects hidden side entries.
-    let mut blocks = BTreeSet::from([header, latch]);
-    let mut worklist = vec![latch];
-    while let Some(block) = worklist.pop() {
-        for predecessor in cfg.predecessors(block) {
-            if *predecessor == header || blocks.contains(predecessor) {
-                continue;
-            }
-            if blocks.len() == MAX_BACKEDGE_COALESCE_BLOCKS || !cfg.dominates(header, *predecessor)
-            {
-                return None;
-            }
-            blocks.insert(*predecessor);
-            worklist.push(*predecessor);
-        }
-    }
+    let blocks = cfg.natural_loop_blocks_bounded(header, latch, MAX_BACKEDGE_COALESCE_BLOCKS)?;
     // A second recurrence would require nested loop-phi reasoning. Removing
     // the one proven latch edge must therefore leave an acyclic region.
     if blocks.len() > MAX_BACKEDGE_COALESCE_BLOCKS
@@ -183,7 +166,7 @@ fn split_backedge_loop(
     {
         return None;
     }
-    let topological_blocks = loop_topological_order_without_backedge(cfg, &blocks, latch, header)?;
+    let topological_blocks = cfg.topological_order_ignoring_edge(&blocks, Some((latch, header)))?;
 
     let inside_predecessors = cfg
         .predecessors(header)
@@ -215,49 +198,6 @@ fn split_backedge_loop(
         blocks,
         topological_blocks,
     })
-}
-
-fn loop_topological_order_without_backedge(
-    cfg: &MachineCfgFacts,
-    blocks: &BTreeSet<MachineBlockId>,
-    latch: MachineBlockId,
-    header: MachineBlockId,
-) -> Option<Vec<MachineBlockId>> {
-    let mut indegree = blocks
-        .iter()
-        .map(|block| (*block, 0usize))
-        .collect::<BTreeMap<_, _>>();
-    for block in blocks {
-        for successor in cfg.successors(*block) {
-            if *block == latch && *successor == header {
-                continue;
-            }
-            if let Some(count) = indegree.get_mut(successor) {
-                *count += 1;
-            }
-        }
-    }
-    let mut worklist = indegree
-        .iter()
-        .filter_map(|(block, count)| (*count == 0).then_some(*block))
-        .collect::<Vec<_>>();
-    let mut order = Vec::with_capacity(blocks.len());
-    while let Some(block) = worklist.pop() {
-        order.push(block);
-        for successor in cfg.successors(block) {
-            if block == latch && *successor == header {
-                continue;
-            }
-            let Some(count) = indegree.get_mut(successor) else {
-                continue;
-            };
-            *count -= 1;
-            if *count == 0 {
-                worklist.push(*successor);
-            }
-        }
-    }
-    (order.len() == blocks.len()).then_some(order)
 }
 
 fn split_backedge_phi_copy_is_safe(

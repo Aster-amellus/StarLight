@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use super::cfg::MachineCfgFacts;
 use super::liveness::{analyze_machine_liveness, collect_inst_accesses};
 use super::regalloc::estimate_machine_block_frequency;
 use super::target::INT_ALLOCATABLE_GREEDY;
@@ -51,14 +52,10 @@ pub fn rotate_machine_loop_branches(function: &mut MachineFunction) -> MachineLo
     // edge. Rotation legality and liveness must agree on the complete CFG;
     // reject the whole function when they do not instead of overlooking a
     // bypass entry or a second backedge.
-    if function
-        .blocks
-        .iter()
-        .any(|(_, block)| !block.has_explicit_successors(&function.block_successors(block)))
-    {
+    let Some(mut cfg) = MachineCfgFacts::new(function) else {
         stats.rejected_cfg = 1;
         return stats;
-    }
+    };
 
     let headers = function
         .blocks
@@ -73,22 +70,28 @@ pub fn rotate_machine_loop_branches(function: &mut MachineFunction) -> MachineLo
         // An earlier inner-loop rewrite can change the predecessor relation of
         // an enclosing candidate. Recompute it instead of consuming a stale
         // whole-function CFG snapshot.
-        let predecessors = function.explicit_predecessors();
-        let Some(candidate) = loop_rotation_candidate(function, &predecessors, header) else {
+        let Some(candidate) = loop_rotation_candidate(function, &cfg, header) else {
             continue;
         };
         if candidate.is_extended() {
             continue;
         }
+        let rotations_before = stats.loops_rotated;
         apply_rotation_candidate(function, candidate, &mut stats);
+        if stats.loops_rotated != rotations_before {
+            let Some(updated) = MachineCfgFacts::new(function) else {
+                stats.rejected_cfg += 1;
+                break;
+            };
+            cfg = updated;
+        }
     }
 
     let frequency = estimate_machine_block_frequency(function);
     let mut extended_candidates = headers
         .into_iter()
         .filter_map(|header| {
-            let predecessors = function.explicit_predecessors();
-            let candidate = loop_rotation_candidate(function, &predecessors, header)?;
+            let candidate = loop_rotation_candidate(function, &cfg, header)?;
             candidate.is_extended().then_some(candidate)
         })
         .collect::<Vec<_>>();
@@ -195,7 +198,7 @@ struct ParsedLoopHeader {
 
 fn loop_rotation_candidate(
     function: &MachineFunction,
-    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
+    cfg: &MachineCfgFacts,
     header: MachineBlockId,
 ) -> Option<MachineLoopRotationCandidate> {
     let header_block = function.blocks.get(header)?;
@@ -209,8 +212,7 @@ fn loop_rotation_candidate(
         (parsed.jump_target, parsed.condition_target, false),
         (parsed.condition_target, parsed.jump_target, true),
     ] {
-        let Some((latch, loop_blocks)) = match_loop_region(function, predecessors, header, body)
-        else {
+        let Some((latch, loop_blocks)) = match_loop_region(function, cfg, header, body) else {
             continue;
         };
         if loop_blocks.contains(&exit) {
@@ -342,24 +344,23 @@ fn operand_vreg(operand: &MachineOperand) -> Option<MachineVRegId> {
 
 fn match_loop_region(
     function: &MachineFunction,
-    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
+    cfg: &MachineCfgFacts,
     header: MachineBlockId,
     body: MachineBlockId,
 ) -> Option<(MachineBlockId, Vec<MachineBlockId>)> {
-    if block_predecessors(predecessors, body) != [header] {
+    if cfg.predecessors(body) != [header] {
         return None;
     }
 
     let mut choice = None;
-    for latch in block_predecessors(predecessors, header).iter().copied() {
+    for latch in cfg.predecessors(header).iter().copied() {
         let Some(latch_block) = function.blocks.get(latch) else {
             continue;
         };
         if latch_block.insts.last().and_then(parse_zero_jump) != Some(header) {
             continue;
         }
-        let Some(loop_blocks) = natural_loop_region(function, predecessors, header, body, latch)
-        else {
+        let Some(loop_blocks) = natural_loop_region(function, cfg, header, body, latch) else {
             continue;
         };
         if choice.is_some() {
@@ -372,20 +373,13 @@ fn match_loop_region(
 
 fn natural_loop_region(
     function: &MachineFunction,
-    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
+    cfg: &MachineCfgFacts,
     header: MachineBlockId,
     body: MachineBlockId,
     latch: MachineBlockId,
 ) -> Option<Vec<MachineBlockId>> {
-    let mut region = HashSet::from([latch]);
-    let mut worklist = vec![latch];
-    while let Some(block) = worklist.pop() {
-        for predecessor in block_predecessors(predecessors, block).iter().copied() {
-            if predecessor != header && region.insert(predecessor) {
-                worklist.push(predecessor);
-            }
-        }
-    }
+    let mut region = cfg.natural_loop_blocks(header, latch);
+    region.remove(&header);
     if !region.contains(&body) || region.contains(&header) || region.contains(&function.entry) {
         return None;
     }
@@ -393,13 +387,12 @@ fn natural_loop_region(
     // The reverse closure above includes any bypass predecessor. Requiring all
     // accepted blocks to be reachable from the sole body entry proves that the
     // loop has no second entry hidden behind an internal diamond.
-    let mut reachable = HashSet::from([body]);
+    let mut reachable = BTreeSet::from([body]);
     let mut worklist = vec![body];
     while let Some(block) = worklist.pop() {
-        let data = function.blocks.get(block)?;
-        for successor in function.block_successors(data) {
-            if region.contains(&successor) && reachable.insert(successor) {
-                worklist.push(successor);
+        for successor in cfg.successors(block) {
+            if region.contains(successor) && reachable.insert(*successor) {
+                worklist.push(*successor);
             }
         }
     }
@@ -412,12 +405,12 @@ fn natural_loop_region(
     // The region with the header edge removed must therefore be acyclic. A
     // conditional diamond remains eligible, while any nested recurrence makes
     // this an outer loop and is left unchanged.
-    if !loop_region_is_acyclic(function, &region) {
+    if cfg.topological_order_ignoring_edge(&region, None).is_none() {
         return None;
     }
 
     for block in &region {
-        let block_predecessors = block_predecessors(predecessors, *block);
+        let block_predecessors = cfg.predecessors(*block);
         if (*block == body && block_predecessors != [header])
             || (*block != body
                 && block_predecessors
@@ -428,7 +421,7 @@ fn natural_loop_region(
         }
     }
 
-    let header_predecessors = block_predecessors(predecessors, header);
+    let header_predecessors = cfg.predecessors(header);
     let inside_predecessors = header_predecessors
         .iter()
         .filter(|predecessor| region.contains(predecessor))
@@ -442,47 +435,7 @@ fn natural_loop_region(
         return None;
     }
 
-    let mut blocks = region.into_iter().collect::<Vec<_>>();
-    blocks.sort_by_key(|block| block.raw());
-    Some(blocks)
-}
-
-fn loop_region_is_acyclic(function: &MachineFunction, region: &HashSet<MachineBlockId>) -> bool {
-    let mut indegree = region
-        .iter()
-        .map(|block| (*block, 0usize))
-        .collect::<BTreeMap<_, _>>();
-    for block in region {
-        let Some(data) = function.blocks.get(*block) else {
-            return false;
-        };
-        for successor in function.block_successors(data) {
-            if let Some(count) = indegree.get_mut(&successor) {
-                *count += 1;
-            }
-        }
-    }
-    let mut worklist = indegree
-        .iter()
-        .filter_map(|(block, count)| (*count == 0).then_some(*block))
-        .collect::<Vec<_>>();
-    let mut visited = 0usize;
-    while let Some(block) = worklist.pop() {
-        visited += 1;
-        let Some(data) = function.blocks.get(block) else {
-            return false;
-        };
-        for successor in function.block_successors(data) {
-            let Some(count) = indegree.get_mut(&successor) else {
-                continue;
-            };
-            *count -= 1;
-            if *count == 0 {
-                worklist.push(successor);
-            }
-        }
-    }
-    visited == region.len()
+    Some(region.into_iter().collect())
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -545,13 +498,6 @@ fn raise_rotation_pressure(
     }
     peak.int = peak.int.max(current.int);
     peak.float = peak.float.max(current.float);
-}
-
-fn block_predecessors(
-    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
-    block: MachineBlockId,
-) -> &[MachineBlockId] {
-    predecessors.get(&block).map(Vec::as_slice).unwrap_or(&[])
 }
 
 fn parse_integer_branch(

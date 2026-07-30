@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::cfg::MachineCfgFacts;
 use super::liveness::{
     MachineRegisterPressure, analyze_machine_liveness, block_register_pressure,
     collect_inst_accesses,
@@ -89,16 +90,11 @@ pub fn hoist_machine_loop_constants(function: &mut MachineFunction) -> MachineLo
     // liveness. A mismatch in any block can hide a value that is live back at a
     // candidate preheader, so checking only the two blocks being rewritten is
     // not sufficient to protect the new cross-block live range.
-    if function
-        .blocks
-        .iter()
-        .any(|(_, block)| !block.has_explicit_successors(&function.block_successors(block)))
-    {
+    let Some(cfg) = MachineCfgFacts::new(function) else {
         stats.rejected_cfg = 1;
         return stats;
-    }
+    };
 
-    let predecessors = function.explicit_predecessors();
     let summaries = summarize_vregs(function);
     let vreg_classes = function
         .vregs
@@ -108,7 +104,7 @@ pub fn hoist_machine_loop_constants(function: &mut MachineFunction) -> MachineLo
     let candidate_loops = function
         .blocks
         .iter()
-        .filter_map(|(block_id, _)| machine_loop_region(function, &predecessors, block_id))
+        .filter_map(|(block_id, _)| machine_loop_region(function, &cfg, block_id))
         .collect::<Vec<_>>();
     let mut liveness = analyze_machine_liveness(function);
 
@@ -133,10 +129,9 @@ pub fn hoist_machine_loop_constants(function: &mut MachineFunction) -> MachineLo
         }
         stats.candidates_seen += candidates.len();
 
-        let outside_predecessors = predecessors
-            .get(&loop_block)
-            .into_iter()
-            .flatten()
+        let outside_predecessors = cfg
+            .predecessors(loop_block)
+            .iter()
             .copied()
             .filter(|predecessor| !loop_blocks.contains(predecessor))
             .collect::<Vec<_>>();
@@ -473,12 +468,10 @@ fn summarize_vregs(function: &MachineFunction) -> BTreeMap<u32, VRegSummary> {
 
 fn machine_loop_region(
     function: &MachineFunction,
-    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
+    cfg: &MachineCfgFacts,
     body: MachineBlockId,
 ) -> Option<MachineLoopRegion> {
-    let body_data = function.blocks.get(body)?;
-    let successors = body_data.explicit_successors();
-    if successors.contains(&body) {
+    if cfg.successors(body).contains(&body) {
         return Some(MachineLoopRegion {
             body,
             split_latch: None,
@@ -490,61 +483,11 @@ fn machine_loop_region(
     // hides invariant producers from this pass. Admit only the exact
     // body->copy-latch->body shape so the CFG and pressure proof remains as
     // bounded as the established single-block case.
-    let mut split_latch = None;
-    for successor in successors {
-        if !is_split_copy_latch(function, predecessors, body, successor) {
-            continue;
-        }
-        if split_latch.replace(successor).is_some() {
-            return None;
-        }
-    }
-    split_latch.map(|split_latch| MachineLoopRegion {
-        body,
-        split_latch: Some(split_latch),
-    })
-}
-
-fn is_split_copy_latch(
-    function: &MachineFunction,
-    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
-    body: MachineBlockId,
-    latch: MachineBlockId,
-) -> bool {
-    let Some(latch_data) = function.blocks.get(latch) else {
-        return false;
-    };
-    if latch == body
-        || predecessors.get(&latch).map(Vec::as_slice) != Some(&[body])
-        || !latch_data.has_explicit_successors(&[body])
-    {
-        return false;
-    }
-    let Some((jump, copies)) = latch_data.insts.split_last() else {
-        return false;
-    };
-    !copies.is_empty()
-        && copies.iter().all(|inst| {
-            inst.opcode == MachineOpcode::Pseudo(PseudoOpcode::Copy)
-                && inst.implicit_uses.is_empty()
-                && inst.implicit_defs.is_empty()
+    cfg.unique_split_copy_latch(function, body)
+        .map(|split_latch| MachineLoopRegion {
+            body,
+            split_latch: Some(split_latch),
         })
-        && zero_jump_target(jump) == Some(body)
-}
-
-fn zero_jump_target(inst: &MachineInst) -> Option<MachineBlockId> {
-    if !inst.implicit_uses.is_empty() || !inst.implicit_defs.is_empty() {
-        return None;
-    }
-    let [
-        MachineOperand::Reg(MachineReg::Phys(reg)),
-        MachineOperand::Block(target),
-    ] = inst.operands.as_slice()
-    else {
-        return None;
-    };
-    (inst.opcode == MachineOpcode::Rv(RvOpcode::Jal) && *reg == super::target::ZERO)
-        .then_some(*target)
 }
 
 fn combined_pressure(

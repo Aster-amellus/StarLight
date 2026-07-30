@@ -5,7 +5,7 @@ use crate::hir::symbol::SymbolId;
 use crate::hir::tree::GlobalInit;
 use crate::lir::LirGlobal;
 
-use super::frame::MachineCfgFacts;
+use super::cfg::MachineCfgFacts;
 use super::{
     MachineBlockId, MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg,
     MachineVRegId, OperandProfile, PseudoOpcode, RegClass, RvOpcode,

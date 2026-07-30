@@ -635,6 +635,14 @@ expression scratch -> Machine temp vreg or ABI fixed register
 call overflow args -> stack call area
 ```
 
+`src/codegen/riscv/machine/cfg.rs` 是 Machine CFG 查询的唯一所有者。它先确认
+完整显式 branch/jump-table edge 与 liveness、GreedyRA 使用的尾部 terminator
+模型一致，再统一构造 reachability、predecessor、dominator 和 natural loop。
+loop rotation、copy coalescing、loop cursor 与 invariant hoisting 共享同一套
+reverse-closed loop region、删除指定回边后的 topological order，以及
+`body -> copy-only latch -> body` 识别；这些 pass 只保留各自的收益模型和重写。
+任何 sparse edge、side entry、第二回边或剩余环都使对应变换保守拒绝。
+
 寄存器分配在 Machine IR 上运行，live interval 使用 instruction early/late
 slot、hole、fixed physreg use/def 和 call-crossing 信息。GreedyRA priority
 会从 Machine CFG 估计 loop depth，并用加权 use/def 密度优先保住热点循环中的

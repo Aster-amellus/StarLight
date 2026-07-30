@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::time::Instant;
 
-use super::frame::MachineCfgFacts;
+use super::cfg::MachineCfgFacts;
 use super::{
     MachineAllocationInterference, MachineAllocationMatrix, MachineBlockId, MachineFunction,
     MachineLiveInterval, MachineOpcode, MachineOperand, MachineReg, MachineVRegId, PhysReg,

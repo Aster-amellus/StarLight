@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::mir::MirType;
 
-use super::frame::MachineCfgFacts;
+use super::cfg::{MachineCfgFacts, copy_only_latch_target};
 use super::liveness::{collect_inst_accesses, peak_register_pressure};
 use super::target::{INT_ALLOCATABLE_GREEDY, ZERO};
 use super::{
@@ -419,79 +419,31 @@ fn find_candidate(
     })
 }
 
-fn unique_split_copy_latch(
-    function: &MachineFunction,
-    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
-    body: MachineBlockId,
-) -> Option<MachineBlockId> {
-    let body_data = function.blocks.get(body)?;
-    let successors = body_data.explicit_successors();
-    if successors.contains(&body) {
-        return None;
-    }
-
-    exactly_one(
-        successors
-            .into_iter()
-            .filter(|latch| is_split_copy_latch(function, predecessors, body, *latch)),
-    )
-}
-
-fn is_split_copy_latch(
-    function: &MachineFunction,
-    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
-    body: MachineBlockId,
-    latch: MachineBlockId,
-) -> bool {
-    if latch == body || predecessors.get(&latch).map(Vec::as_slice) != Some(&[body]) {
-        return false;
-    }
-    copy_only_latch_target(function, latch) == Some(body)
-}
-
-fn copy_only_latch_target(
-    function: &MachineFunction,
-    latch: MachineBlockId,
-) -> Option<MachineBlockId> {
-    let latch_data = function.blocks.get(latch)?;
-    let Some((jump, copies)) = latch_data.insts.split_last() else {
-        return None;
-    };
-    if copies.is_empty()
-        || !copies.iter().all(|inst| {
-            inst.opcode == MachineOpcode::Pseudo(PseudoOpcode::Copy)
-                && inst.implicit_uses.is_empty()
-                && inst.implicit_defs.is_empty()
-        })
-        || latch_data.explicit_successors().len() != 1
-    {
-        return None;
-    }
-    parse_zero_jump(jump)
-}
-
 fn collect_split_loops(function: &MachineFunction) -> Vec<SplitLoopShape> {
-    let predecessors = function.explicit_predecessors();
+    let Some(cfg) = MachineCfgFacts::new(function) else {
+        return Vec::new();
+    };
     let mut loops = function
         .blocks
         .iter()
         .filter_map(|(body, _)| {
-            unique_split_copy_latch(function, &predecessors, body).map(|latch| SplitLoopShape {
-                header: body,
-                control: body,
-                latch,
-                blocks: BTreeSet::from([body, latch]),
-            })
+            cfg.unique_split_copy_latch(function, body)
+                .map(|latch| SplitLoopShape {
+                    header: body,
+                    control: body,
+                    latch,
+                    blocks: BTreeSet::from([body, latch]),
+                })
         })
         .collect::<Vec<_>>();
-    loops.extend(collect_regional_split_loops(function));
+    loops.extend(collect_regional_split_loops(function, &cfg));
     loops
 }
 
-fn collect_regional_split_loops(function: &MachineFunction) -> Vec<SplitLoopShape> {
-    let Some(cfg) = MachineCfgFacts::new(function) else {
-        return Vec::new();
-    };
+fn collect_regional_split_loops(
+    function: &MachineFunction,
+    cfg: &MachineCfgFacts,
+) -> Vec<SplitLoopShape> {
     let predecessors = function.explicit_predecessors();
     cfg.reachable_blocks()
         .filter_map(|latch| regional_split_loop(function, &cfg, &predecessors, latch))
@@ -521,24 +473,13 @@ fn regional_split_loop(
     // Reconstruct the single-entry natural loop by walking backwards from the
     // dedicated latch. Header dominance rejects interior side entries; the
     // complete predecessor map below also accounts for unreachable blocks.
-    let mut blocks = BTreeSet::from([header, latch]);
-    let mut worklist = vec![latch];
-    while let Some(block) = worklist.pop() {
-        for predecessor in cfg.predecessors(block) {
-            if *predecessor == header || blocks.contains(predecessor) {
-                continue;
-            }
-            if blocks.len() == MAX_REGIONAL_CURSOR_BLOCKS || !cfg.dominates(header, *predecessor) {
-                return None;
-            }
-            blocks.insert(*predecessor);
-            worklist.push(*predecessor);
-        }
-    }
+    let blocks = cfg.natural_loop_blocks_bounded(header, latch, MAX_REGIONAL_CURSOR_BLOCKS)?;
     if !blocks.contains(control)
         || blocks.len() > MAX_REGIONAL_CURSOR_BLOCKS
         || blocks.iter().any(|block| !cfg.dominates(header, *block))
-        || !regional_loop_is_acyclic_without_backedge(cfg, &blocks, latch, header)
+        || cfg
+            .topological_order_ignoring_edge(&blocks, Some((latch, header)))
+            .is_none()
     {
         return None;
     }
@@ -593,49 +534,6 @@ fn regional_split_loop(
         latch,
         blocks,
     })
-}
-
-fn regional_loop_is_acyclic_without_backedge(
-    cfg: &MachineCfgFacts,
-    blocks: &BTreeSet<MachineBlockId>,
-    latch: MachineBlockId,
-    header: MachineBlockId,
-) -> bool {
-    let mut indegree = blocks
-        .iter()
-        .map(|block| (*block, 0usize))
-        .collect::<BTreeMap<_, _>>();
-    for block in blocks {
-        for successor in cfg.successors(*block) {
-            if *block == latch && *successor == header {
-                continue;
-            }
-            if let Some(count) = indegree.get_mut(successor) {
-                *count += 1;
-            }
-        }
-    }
-    let mut worklist = indegree
-        .iter()
-        .filter_map(|(block, count)| (*count == 0).then_some(*block))
-        .collect::<Vec<_>>();
-    let mut visited = 0usize;
-    while let Some(block) = worklist.pop() {
-        visited += 1;
-        for successor in cfg.successors(block) {
-            if block == latch && *successor == header {
-                continue;
-            }
-            let Some(count) = indegree.get_mut(successor) else {
-                continue;
-            };
-            *count -= 1;
-            if *count == 0 {
-                worklist.push(*successor);
-            }
-        }
-    }
-    visited == blocks.len()
 }
 
 fn find_split_candidate(

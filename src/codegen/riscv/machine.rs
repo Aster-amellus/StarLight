@@ -1,3 +1,5 @@
+#[path = "machine/cfg.rs"]
+mod cfg;
 #[path = "machine/coalesce.rs"]
 pub mod coalesce;
 #[path = "machine/combine.rs"]
