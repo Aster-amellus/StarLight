@@ -5,7 +5,7 @@ use crate::mir::analysis::alias::explicitly_addressed_locals;
 use crate::mir::core::visit::operand_value_uses_local;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
-use crate::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
+use crate::mir::passes::counters::{PassCounters, rejection_reasons};
 use crate::mir::passes::framework::{AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo};
 use crate::mir::{
     BasicBlock, LocalId, MirFunction, MirProgram, Operand, Place, Rvalue, Statement, Terminator,
@@ -236,23 +236,10 @@ fn kill_local(local: LocalId, copies: &mut BTreeMap<LocalId, Operand>) {
     copies.retain(|_, operand| !operand_value_uses_local(operand, local));
 }
 
-#[derive(Clone, Copy)]
-enum CopyPropReject {
-    AddressTaken,
-    UnsupportedValue,
-}
-
-impl RejectReason for CopyPropReject {
-    fn class(self) -> RejectClass {
-        match self {
-            Self::AddressTaken | Self::UnsupportedValue => RejectClass::Capability,
-        }
-    }
-
-    fn counter_name(self) -> &'static str {
-        match self {
-            Self::AddressTaken => "rejected_address_taken",
-            Self::UnsupportedValue => "rejected_value",
-        }
+rejection_reasons! {
+    #[derive(Clone, Copy)]
+    enum CopyPropReject {
+        AddressTaken => Capability, "rejected_address_taken",
+        UnsupportedValue => Capability, "rejected_value",
     }
 }

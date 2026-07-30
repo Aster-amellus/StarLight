@@ -13,7 +13,7 @@ use crate::mir::core::visit::{
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
-use crate::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
+use crate::mir::passes::counters::{PassCounters, rejection_reasons};
 use crate::mir::passes::framework::{AnalysisSnapshot, AnalysisUsage, ChangeSet, PassInfo};
 use crate::mir::{
     BasicBlock, BasicBlockId, LocalId, MirFunction, MirProgram, MirType, Operand, Place, Rvalue,
@@ -69,33 +69,14 @@ impl MirPass for LoopCarriedStoreForwarding {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Reject {
-    ControlShape,
-    HeaderShape,
-    MemoryShape,
-    Alias,
-    Pressure,
-}
-
-impl RejectReason for Reject {
-    fn class(self) -> RejectClass {
-        match self {
-            Self::Pressure => RejectClass::Profitability,
-            Self::ControlShape | Self::HeaderShape | Self::MemoryShape | Self::Alias => {
-                RejectClass::Capability
-            }
-        }
-    }
-
-    fn counter_name(self) -> &'static str {
-        match self {
-            Self::ControlShape => "rejected_control_shape",
-            Self::HeaderShape => "rejected_header_shape",
-            Self::MemoryShape => "rejected_memory_shape",
-            Self::Alias => "rejected_alias",
-            Self::Pressure => "rejected_pressure",
-        }
+rejection_reasons! {
+    #[derive(Debug, Clone, Copy)]
+    enum Reject {
+        ControlShape => Capability, "rejected_control_shape",
+        HeaderShape => Capability, "rejected_header_shape",
+        MemoryShape => Capability, "rejected_memory_shape",
+        Alias => Capability, "rejected_alias",
+        Pressure => Profitability, "rejected_pressure",
     }
 }
 

@@ -11,7 +11,7 @@ use crate::mir::core::loop_shape::{LoopConditionForm, LoopSimplifyForm};
 use crate::mir::core::scalar_transfer::{ScalarBlockTransfer, ScalarValue, ScalarValueId};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
-use crate::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
+use crate::mir::passes::counters::{PassCounters, rejection_reasons};
 use crate::mir::passes::framework::{AnalysisSnapshot, AnalysisUsage, ChangeSet, PassInfo};
 use crate::mir::{
     BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, Operand, Terminator,
@@ -72,30 +72,15 @@ impl DigitOp {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Reject {
-    MissingPreheader,
-    AddressTaken,
-    InitialState,
-    TripCount,
-    LiveOut,
-    Overlap,
-}
-
-impl RejectReason for Reject {
-    fn class(self) -> RejectClass {
-        RejectClass::Capability
-    }
-
-    fn counter_name(self) -> &'static str {
-        match self {
-            Self::MissingPreheader => "rejected_preheader",
-            Self::AddressTaken => "rejected_address_taken",
-            Self::InitialState => "rejected_initial_state",
-            Self::TripCount => "rejected_trip_count",
-            Self::LiveOut => "rejected_live_out",
-            Self::Overlap => "rejected_overlap",
-        }
+rejection_reasons! {
+    #[derive(Debug, Clone, Copy)]
+    enum Reject {
+        MissingPreheader => Capability, "rejected_preheader",
+        AddressTaken => Capability, "rejected_address_taken",
+        InitialState => Capability, "rejected_initial_state",
+        TripCount => Capability, "rejected_trip_count",
+        LiveOut => Capability, "rejected_live_out",
+        Overlap => Capability, "rejected_overlap",
     }
 }
 

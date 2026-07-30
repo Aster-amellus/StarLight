@@ -575,3 +575,11 @@ code. Read-only scalar-global reuse remains in `LoopGlobalValueHoist`, and
 dominance-qualified memory reuse remains in the MemorySSA cleanup passes.
 This isolated result supersedes earlier combined A/B attribution involving
 promotion and Machine LICM.
+
+The rejection-schema tranche replaces eleven pass-local enum/class/name
+mapping implementations with one declaration in the shared counter
+infrastructure. It preserves typed reasons and lets branch-jam, stencil, and
+unroll-and-jam retain their specific-counter-only diagnostics. Against direct
+baseline `730c6ae`, the full Rust suite passes and all 60 verifier-enabled
+performance assemblies and complete pass-stat outputs are byte-identical.
+Production Rust falls from 51,157 to 50,981 `cloc` code lines.

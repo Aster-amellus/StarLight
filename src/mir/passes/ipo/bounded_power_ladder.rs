@@ -7,7 +7,7 @@ use crate::mir::core::expr::{assign_local, binary_i32, const_i32, copy_local, op
 use crate::mir::core::scalar_transfer::{ScalarBlockTransfer, ScalarValue, ScalarValueId};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
-use crate::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
+use crate::mir::passes::counters::{PassCounters, rejection_reasons};
 use crate::mir::passes::framework::{ChangeSet, PassInfo};
 use crate::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram,
@@ -102,37 +102,15 @@ struct ReturnArm {
     x: LocalId,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Reject {
-    ControlShape,
-    CaseSequence,
-    ReturnArm,
-    DefaultValue,
-    CaseCount,
-    IncompleteCfg,
-}
-
-impl RejectReason for Reject {
-    fn class(self) -> RejectClass {
-        match self {
-            Self::ControlShape
-            | Self::CaseSequence
-            | Self::ReturnArm
-            | Self::DefaultValue
-            | Self::CaseCount
-            | Self::IncompleteCfg => RejectClass::Capability,
-        }
-    }
-
-    fn counter_name(self) -> &'static str {
-        match self {
-            Self::ControlShape => "rejected_control_shape",
-            Self::CaseSequence => "rejected_case_sequence",
-            Self::ReturnArm => "rejected_return_arm",
-            Self::DefaultValue => "rejected_default_value",
-            Self::CaseCount => "rejected_case_count",
-            Self::IncompleteCfg => "rejected_incomplete_cfg",
-        }
+rejection_reasons! {
+    #[derive(Debug, Clone, Copy)]
+    enum Reject {
+        ControlShape => Capability, "rejected_control_shape",
+        CaseSequence => Capability, "rejected_case_sequence",
+        ReturnArm => Capability, "rejected_return_arm",
+        DefaultValue => Capability, "rejected_default_value",
+        CaseCount => Capability, "rejected_case_count",
+        IncompleteCfg => Capability, "rejected_incomplete_cfg",
     }
 }
 

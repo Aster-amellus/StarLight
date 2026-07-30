@@ -10,7 +10,7 @@ use crate::mir::core::scalar_transfer::ScalarReplayPolicy;
 use crate::mir::core::visit::{statement_reads_local, terminator_reads_local};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
-use crate::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
+use crate::mir::passes::counters::{PassCounters, rejection_reasons};
 use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
@@ -439,60 +439,22 @@ impl From<CompileError> for CallCseProofError {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum CallCseReject {
-    NestedLoop,
-    MultipleLatches,
-    MissingPreheader,
-    HeaderShape,
-    HeaderGrowth,
-    CallBlockShape,
-    ImpureCall,
-    ImpureLoopCall,
-    ResultShape,
-    ResultAlias,
-    ResultDefinition,
-    ResultUse,
-    BackedgeShape,
-    ModifiedArgument,
-}
-
-impl RejectReason for CallCseReject {
-    fn class(self) -> RejectClass {
-        match self {
-            Self::HeaderGrowth => RejectClass::Profitability,
-            Self::NestedLoop
-            | Self::MultipleLatches
-            | Self::MissingPreheader
-            | Self::HeaderShape
-            | Self::CallBlockShape
-            | Self::ImpureCall
-            | Self::ImpureLoopCall
-            | Self::ResultShape
-            | Self::ResultAlias
-            | Self::ResultDefinition
-            | Self::ResultUse
-            | Self::BackedgeShape
-            | Self::ModifiedArgument => RejectClass::Capability,
-        }
-    }
-
-    fn counter_name(self) -> &'static str {
-        match self {
-            Self::NestedLoop => "rejected_nested_loop",
-            Self::MultipleLatches => "rejected_multiple_latches",
-            Self::MissingPreheader => "rejected_missing_preheader",
-            Self::HeaderShape => "rejected_header_shape",
-            Self::HeaderGrowth => "rejected_header_growth",
-            Self::CallBlockShape => "rejected_call_block_shape",
-            Self::ImpureCall => "rejected_impure_call",
-            Self::ImpureLoopCall => "rejected_impure_loop_call",
-            Self::ResultShape => "rejected_result_shape",
-            Self::ResultAlias => "rejected_result_alias",
-            Self::ResultDefinition => "rejected_result_definition",
-            Self::ResultUse => "rejected_result_use",
-            Self::BackedgeShape => "rejected_backedge_shape",
-            Self::ModifiedArgument => "rejected_modified_argument",
-        }
+rejection_reasons! {
+    #[derive(Debug, Clone, Copy)]
+    enum CallCseReject {
+        NestedLoop => Capability, "rejected_nested_loop",
+        MultipleLatches => Capability, "rejected_multiple_latches",
+        MissingPreheader => Capability, "rejected_missing_preheader",
+        HeaderShape => Capability, "rejected_header_shape",
+        HeaderGrowth => Profitability, "rejected_header_growth",
+        CallBlockShape => Capability, "rejected_call_block_shape",
+        ImpureCall => Capability, "rejected_impure_call",
+        ImpureLoopCall => Capability, "rejected_impure_loop_call",
+        ResultShape => Capability, "rejected_result_shape",
+        ResultAlias => Capability, "rejected_result_alias",
+        ResultDefinition => Capability, "rejected_result_definition",
+        ResultUse => Capability, "rejected_result_use",
+        BackedgeShape => Capability, "rejected_backedge_shape",
+        ModifiedArgument => Capability, "rejected_modified_argument",
     }
 }

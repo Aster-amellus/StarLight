@@ -214,7 +214,10 @@ analysis before changing order. A missing affine expression, unknown base
 object, unknown call side effect, or symbolic write overlap is a legality
 rejection, not a profitability decision. Rejection counters are preferred over
 optimistic rewrites because performance work must remain contest-compliant and
-independent of benchmark names.
+independent of benchmark names. `mir::passes::counters::rejection_reasons!`
+keeps each typed rejection, its capability/profitability class, and its stable
+counter name in one declaration; passes that intentionally expose only the
+specific counter can use the same schema without adding aggregate statistics.
 `--dump-before <pass>`、`--dump-after <pass>`、`--print-pass-stats` 和
 `--time-passes` 只向 stderr 输出 pass 调试信息，不改变 `-o` 文件内容。
 需要二分优化流水线时，`STARLIGHT_MIR_MAX_PASSES=N` 让 MIR O1 pipeline

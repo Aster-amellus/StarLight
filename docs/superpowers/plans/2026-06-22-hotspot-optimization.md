@@ -986,6 +986,21 @@ h_functional pass `100/100` and `40/40`, all 60 verifier-enabled performance
 compilations pass, and every assembly matches the explicit-disable group.
 Production Rust falls from `52,287` to `51,157` `cloc` code lines.
 
+## Typed Rejection Schema
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct attribution
+baseline is `730c6ae refactor(mir): retire unprofitable global promotion`.
+Eleven retained passes previously repeated three representations of every
+rejection reason: an enum, a capability/profitability match, and a stable-name
+match. The shared declaration now generates those representations together.
+This is diagnostic infrastructure only: it does not change analysis requests,
+candidate discovery, legality, profitability, pass order, or rewrites.
+
+The full Rust suite passes. All 60 performance inputs pass MIR/SSA/LIR
+verification, and both their generated assemblies and complete pass-stat
+outputs are byte-identical to `730c6ae`. Production Rust falls from `51,157`
+to `50,981` `cloc` code lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:

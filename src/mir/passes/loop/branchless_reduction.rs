@@ -9,7 +9,7 @@ use crate::mir::core::liveness::LocalLiveness;
 use crate::mir::core::visit::LocalAccessCounts;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
-use crate::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
+use crate::mir::passes::counters::{PassCounters, rejection_reasons};
 use crate::mir::passes::framework::{AnalysisSnapshot, AnalysisUsage, ChangeSet, PassInfo};
 use crate::mir::{
     BasicBlock, BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram, MirType,
@@ -78,40 +78,16 @@ impl ShortCircuitKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reject {
-    ControlShape,
-    NotMustExecute,
-    PredicateShape,
-    ReductionShape,
-    AddressTaken,
-    Pressure,
-    Overlap,
-}
-
-impl RejectReason for Reject {
-    fn class(self) -> RejectClass {
-        match self {
-            Self::Pressure => RejectClass::Profitability,
-            Self::ControlShape
-            | Self::NotMustExecute
-            | Self::PredicateShape
-            | Self::ReductionShape
-            | Self::AddressTaken
-            | Self::Overlap => RejectClass::Capability,
-        }
-    }
-
-    fn counter_name(self) -> &'static str {
-        match self {
-            Self::ControlShape => "rejected_control_shape",
-            Self::NotMustExecute => "rejected_not_must_execute",
-            Self::PredicateShape => "rejected_predicate_shape",
-            Self::ReductionShape => "rejected_reduction_shape",
-            Self::AddressTaken => "rejected_address_taken",
-            Self::Pressure => "rejected_pressure",
-            Self::Overlap => "rejected_overlap",
-        }
+rejection_reasons! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Reject {
+        ControlShape => Capability, "rejected_control_shape",
+        NotMustExecute => Capability, "rejected_not_must_execute",
+        PredicateShape => Capability, "rejected_predicate_shape",
+        ReductionShape => Capability, "rejected_reduction_shape",
+        AddressTaken => Capability, "rejected_address_taken",
+        Pressure => Profitability, "rejected_pressure",
+        Overlap => Capability, "rejected_overlap",
     }
 }
 

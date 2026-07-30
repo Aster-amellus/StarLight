@@ -25,7 +25,7 @@ use crate::mir::core::visit::{
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
-use crate::mir::passes::counters::PassCounters;
+use crate::mir::passes::counters::{PassCounters, rejection_reasons};
 use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
@@ -85,36 +85,23 @@ impl MirPass for LoopUnrollAndJam {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Reject {
-    ControlShape,
-    NestShape,
-    InitializerShape,
-    BodyShape,
-    LatchShape,
-    ScalarShape,
-    Domain,
-    Induction,
-    Dependence,
-    Pressure,
+rejection_reasons! {
+    #[derive(Debug, Clone, Copy)]
+    enum Reject {
+        ControlShape => Capability, "rejected_control_shape",
+        NestShape => Capability, "rejected_nest_shape",
+        InitializerShape => Capability, "rejected_initializer_shape",
+        BodyShape => Capability, "rejected_body_shape",
+        LatchShape => Capability, "rejected_latch_shape",
+        ScalarShape => Capability, "rejected_scalar_shape",
+        Domain => Capability, "rejected_domain",
+        Induction => Capability, "rejected_induction",
+        Dependence => Capability, "rejected_dependence",
+        Pressure => Profitability, "rejected_pressure",
+    }
 }
 
 impl Reject {
-    const fn counter(self) -> &'static str {
-        match self {
-            Self::ControlShape => "rejected_control_shape",
-            Self::NestShape => "rejected_nest_shape",
-            Self::InitializerShape => "rejected_initializer_shape",
-            Self::BodyShape => "rejected_body_shape",
-            Self::LatchShape => "rejected_latch_shape",
-            Self::ScalarShape => "rejected_scalar_shape",
-            Self::Domain => "rejected_domain",
-            Self::Induction => "rejected_induction",
-            Self::Dependence => "rejected_dependence",
-            Self::Pressure => "rejected_pressure",
-        }
-    }
-
     const fn is_shape(self) -> bool {
         matches!(
             self,
@@ -219,7 +206,7 @@ fn optimize_function(
             }
             Err(rejections) => {
                 for reject in [rejections.reduction, rejections.pointwise] {
-                    counters.inc(reject.counter());
+                    counters.inc(reject.counter_name());
                     if reject.is_shape() {
                         counters.inc("rejected_shape");
                     }

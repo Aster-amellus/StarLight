@@ -14,7 +14,7 @@ use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm};
 use crate::mir::core::scalar_transfer::ScalarBlockTransfer;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
-use crate::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
+use crate::mir::passes::counters::{PassCounters, rejection_reasons};
 use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
@@ -471,54 +471,20 @@ fn apply_rewrite(function: &mut MirFunction, rewrite: CollapseRewrite) -> Result
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy)]
-enum CollapseReject {
-    MultipleLatches,
-    MissingPreheader,
-    Reentry,
-    UnsupportedLocals,
-    ConstantDomain,
-    UnknownStart,
-    UnknownBound,
-    AddressTaken,
-    InsufficientTrips,
-    OverflowRisk,
-    LiveAddTemp,
-    LiveExtra,
-}
-
-impl RejectReason for CollapseReject {
-    fn class(self) -> RejectClass {
-        match self {
-            Self::InsufficientTrips => RejectClass::Profitability,
-            Self::MultipleLatches
-            | Self::MissingPreheader
-            | Self::Reentry
-            | Self::UnsupportedLocals
-            | Self::ConstantDomain
-            | Self::UnknownStart
-            | Self::UnknownBound
-            | Self::AddressTaken
-            | Self::OverflowRisk
-            | Self::LiveAddTemp
-            | Self::LiveExtra => RejectClass::Capability,
-        }
-    }
-
-    fn counter_name(self) -> &'static str {
-        match self {
-            Self::MultipleLatches => "rejected_multiple_latches",
-            Self::MissingPreheader => "rejected_preheader",
-            Self::Reentry => "rejected_reentry",
-            Self::UnsupportedLocals => "rejected_locals",
-            Self::ConstantDomain => "rejected_constant_domain",
-            Self::UnknownStart => "rejected_start",
-            Self::UnknownBound => "rejected_bound",
-            Self::AddressTaken => "rejected_address_taken",
-            Self::InsufficientTrips => "rejected_insufficient_trips",
-            Self::OverflowRisk => "rejected_overflow",
-            Self::LiveAddTemp => "rejected_live_add_temp",
-            Self::LiveExtra => "rejected_live_extra",
-        }
+rejection_reasons! {
+    #[derive(Debug, Clone, Copy)]
+    enum CollapseReject {
+        MultipleLatches => Capability, "rejected_multiple_latches",
+        MissingPreheader => Capability, "rejected_preheader",
+        Reentry => Capability, "rejected_reentry",
+        UnsupportedLocals => Capability, "rejected_locals",
+        ConstantDomain => Capability, "rejected_constant_domain",
+        UnknownStart => Capability, "rejected_start",
+        UnknownBound => Capability, "rejected_bound",
+        AddressTaken => Capability, "rejected_address_taken",
+        InsufficientTrips => Profitability, "rejected_insufficient_trips",
+        OverflowRisk => Capability, "rejected_overflow",
+        LiveAddTemp => Capability, "rejected_live_add_temp",
+        LiveExtra => Capability, "rejected_live_extra",
     }
 }

@@ -23,7 +23,7 @@ use crate::mir::core::visit::{
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
-use crate::mir::passes::counters::PassCounters;
+use crate::mir::passes::counters::{PassCounters, rejection_reasons};
 use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
@@ -84,36 +84,20 @@ impl MirPass for LoopBranchReductionJam {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Reject {
-    ControlShape,
-    NestShape,
-    InitializerShape,
-    PredicateShape,
-    BodyShape,
-    LatchShape,
-    ScalarShape,
-    Domain,
-    Dependence,
-    AddressTaken,
-    Pressure,
-}
-
-impl Reject {
-    const fn counter(self) -> &'static str {
-        match self {
-            Self::ControlShape => "rejected_control_shape",
-            Self::NestShape => "rejected_nest_shape",
-            Self::InitializerShape => "rejected_initializer_shape",
-            Self::PredicateShape => "rejected_predicate_shape",
-            Self::BodyShape => "rejected_body_shape",
-            Self::LatchShape => "rejected_latch_shape",
-            Self::ScalarShape => "rejected_scalar_shape",
-            Self::Domain => "rejected_domain",
-            Self::Dependence => "rejected_dependence",
-            Self::AddressTaken => "rejected_address_taken",
-            Self::Pressure => "rejected_pressure",
-        }
+rejection_reasons! {
+    #[derive(Debug, Clone, Copy)]
+    enum Reject {
+        ControlShape => Capability, "rejected_control_shape",
+        NestShape => Capability, "rejected_nest_shape",
+        InitializerShape => Capability, "rejected_initializer_shape",
+        PredicateShape => Capability, "rejected_predicate_shape",
+        BodyShape => Capability, "rejected_body_shape",
+        LatchShape => Capability, "rejected_latch_shape",
+        ScalarShape => Capability, "rejected_scalar_shape",
+        Domain => Capability, "rejected_domain",
+        Dependence => Capability, "rejected_dependence",
+        AddressTaken => Capability, "rejected_address_taken",
+        Pressure => Profitability, "rejected_pressure",
     }
 }
 
@@ -186,7 +170,7 @@ fn optimize_function(
                 // after one rewrite so a later candidate cannot consume it.
                 return Ok(ChangeSet::cfg().union(ChangeSet::locals()));
             }
-            Err(reject) => counters.inc(reject.counter()),
+            Err(reject) => counters.inc(reject.counter_name()),
         }
     }
 

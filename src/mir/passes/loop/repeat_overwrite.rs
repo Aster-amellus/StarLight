@@ -18,7 +18,7 @@ use crate::mir::core::visit::{
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
-use crate::mir::passes::counters::{PassCounters, RejectClass, RejectReason};
+use crate::mir::passes::counters::{PassCounters, rejection_reasons};
 use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
@@ -39,40 +39,16 @@ const MAX_RUNTIME_BOUNDS: usize = 2;
 const MAX_RESET_RANK: usize = 6;
 const MIN_REPEAT_TRIPS: i32 = 3;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reject {
-    Trip,
-    Control,
-    OuterIv,
-    Reset,
-    Scalar,
-    Effects,
-    GuardBudget,
-}
-
-impl RejectReason for Reject {
-    fn class(self) -> RejectClass {
-        match self {
-            Self::GuardBudget => RejectClass::Profitability,
-            Self::Trip
-            | Self::Control
-            | Self::OuterIv
-            | Self::Reset
-            | Self::Scalar
-            | Self::Effects => RejectClass::Capability,
-        }
-    }
-
-    fn counter_name(self) -> &'static str {
-        match self {
-            Self::Trip => "rejected_trip",
-            Self::Control => "rejected_control",
-            Self::OuterIv => "rejected_outer_iv",
-            Self::Reset => "rejected_reset",
-            Self::Scalar => "rejected_scalar",
-            Self::Effects => "rejected_effects",
-            Self::GuardBudget => "rejected_guard_budget",
-        }
+rejection_reasons! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Reject {
+        Trip => Capability, "rejected_trip",
+        Control => Capability, "rejected_control",
+        OuterIv => Capability, "rejected_outer_iv",
+        Reset => Capability, "rejected_reset",
+        Scalar => Capability, "rejected_scalar",
+        Effects => Capability, "rejected_effects",
+        GuardBudget => Profitability, "rejected_guard_budget",
     }
 }
 

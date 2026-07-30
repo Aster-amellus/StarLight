@@ -18,7 +18,7 @@ use crate::mir::core::scalar_transfer::ScalarReplayPolicy;
 use crate::mir::core::visit::LocalAccessCounts;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
-use crate::mir::passes::counters::PassCounters;
+use crate::mir::passes::counters::{PassCounters, rejection_reasons};
 use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
@@ -67,34 +67,19 @@ impl MirPass for LoopStencilInteriorVersioning {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Reject {
-    ControlShape,
-    NestShape,
-    Domain,
-    EmptyFastDomain,
-    GuardShape,
-    Affine,
-    SideEffect,
-    ObservableGuard,
-    Growth,
-    Pressure,
-}
-
-impl Reject {
-    const fn counter(self) -> &'static str {
-        match self {
-            Self::ControlShape => "rejected_control_shape",
-            Self::NestShape => "rejected_nest_shape",
-            Self::Domain => "rejected_domain",
-            Self::EmptyFastDomain => "rejected_empty_fast_domain",
-            Self::GuardShape => "rejected_guard_shape",
-            Self::Affine => "rejected_affine",
-            Self::SideEffect => "rejected_side_effect",
-            Self::ObservableGuard => "rejected_observable_guard",
-            Self::Growth => "rejected_growth",
-            Self::Pressure => "rejected_pressure",
-        }
+rejection_reasons! {
+    #[derive(Debug, Clone, Copy)]
+    enum Reject {
+        ControlShape => Capability, "rejected_control_shape",
+        NestShape => Capability, "rejected_nest_shape",
+        Domain => Capability, "rejected_domain",
+        EmptyFastDomain => Capability, "rejected_empty_fast_domain",
+        GuardShape => Capability, "rejected_guard_shape",
+        Affine => Capability, "rejected_affine",
+        SideEffect => Capability, "rejected_side_effect",
+        ObservableGuard => Capability, "rejected_observable_guard",
+        Growth => Profitability, "rejected_growth",
+        Pressure => Profitability, "rejected_pressure",
     }
 }
 
@@ -196,7 +181,7 @@ fn optimize_function(
                 // prevents a later candidate from consuming stale loop/SCEV data.
                 return Ok(ChangeSet::cfg().union(ChangeSet::locals()));
             }
-            Err(reject) => counters.inc(reject.counter()),
+            Err(reject) => counters.inc(reject.counter_name()),
         }
     }
     Ok(ChangeSet::none())
