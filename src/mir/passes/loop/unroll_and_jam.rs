@@ -9,14 +9,14 @@ use crate::mir::analysis::affine::{
 };
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::core::expr::{
-    assign_copy, assign_i32_add_const, assign_i32_binary, assign_i32_const, assign_local,
-    const_i32, copied_local, copy_local, local_is_plain_i32,
+    assign_i32_add_const, assign_i32_binary, assign_i32_const, assign_local, const_i32,
+    copied_local, copy_local, local_is_plain_i32,
 };
 use crate::mir::core::liveness::peak_integer_pressure;
 use crate::mir::core::loop_shape::{
-    CountedLoop, analyze_perfect_counted_loop_nest, analyze_square_counted_loop_nest,
-    clone_zero_initializers, find_multiply_add_reduction, match_accumulator_output_latch,
-    unique_goto_preheader,
+    CountedLoop, JammedLoopControl, analyze_perfect_counted_loop_nest,
+    analyze_square_counted_loop_nest, clone_zero_initializers, find_multiply_add_reduction,
+    match_accumulator_output_latch, unique_goto_preheader,
 };
 use crate::mir::core::remap::{LocalMap, remap_operand, remap_statement};
 use crate::mir::core::visit::{
@@ -138,32 +138,12 @@ impl Candidate {
     const fn is_pointwise(&self) -> bool {
         matches!(self, Self::Pointwise(_))
     }
-
-    const fn control(&self) -> &JammedLoopControl {
-        match self {
-            Self::Reduction(candidate) => &candidate.control,
-            Self::Pointwise(candidate) => &candidate.control,
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
 struct CandidateRejections {
     reduction: Reject,
     pointwise: Reject,
-}
-
-#[derive(Clone)]
-struct JammedLoopControl {
-    outer_preheader: BasicBlockId,
-    outer_header: BasicBlockId,
-    outer_condition: LocalId,
-    inner_condition_statements: Vec<Statement>,
-    inner_condition: LocalId,
-    outer_induction: LocalId,
-    bound: Operand,
-    inner_initializers: Vec<Statement>,
-    outer_update_temp: LocalId,
 }
 
 #[derive(Clone)]
@@ -293,7 +273,6 @@ fn match_reduction_candidate(
             .ok_or(Reject::ControlShape)?;
     let outer_guard = nest.outer;
     let inner_guard = nest.inner;
-    let outer_preheader = outer_guard.preheader;
     let inner_preheader = inner_guard.preheader;
     let outer_latch = outer_guard.latch;
     let inner_latch = inner_guard.latch;
@@ -340,12 +319,6 @@ fn match_reduction_candidate(
         return Err(Reject::ScalarShape);
     }
 
-    let inner_condition_statements = function
-        .blocks
-        .get(inner_loop.header)
-        .map(|block| block.statements.clone())
-        .ok_or(Reject::ControlShape)?;
-
     let matrix = match_matrix_pattern(
         analyses.alias(),
         &defined,
@@ -385,17 +358,14 @@ fn match_reduction_candidate(
     }
 
     Ok(ReductionCandidate {
-        control: JammedLoopControl {
-            outer_preheader,
-            outer_header: outer_loop.header,
-            outer_condition: outer_guard.condition,
-            inner_condition_statements,
-            inner_condition: inner_guard.condition,
-            outer_induction: outer_guard.induction,
-            bound: outer_guard.bound.clone(),
+        control: JammedLoopControl::from_counted_nest(
+            function,
+            &outer_guard,
+            &inner_guard,
             inner_initializers,
-            outer_update_temp: latch.update_temp,
-        },
+            latch.update_temp,
+        )
+        .ok_or(Reject::ControlShape)?,
         accumulator,
         product: body.product,
         common_operand: matrix.common,
@@ -551,24 +521,15 @@ fn match_pointwise_candidate(
         return Err(Reject::Pressure);
     }
 
-    let inner_condition_statements = function
-        .blocks
-        .get(inner_loop.header)
-        .map(|block| block.statements.clone())
-        .ok_or(Reject::ControlShape)?;
-
     Ok(PointwiseCandidate {
-        control: JammedLoopControl {
-            outer_preheader,
-            outer_header: outer_loop.header,
-            outer_condition: outer_guard.condition,
-            inner_condition_statements,
-            inner_condition: inner_guard.condition,
-            outer_induction: outer_guard.induction,
-            bound: outer_guard.bound.clone(),
+        control: JammedLoopControl::from_counted_nest(
+            function,
+            &outer_guard,
+            &inner_guard,
             inner_initializers,
             outer_update_temp,
-        },
+        )
+        .ok_or(Reject::ControlShape)?,
         product: body.product,
         common_seed: pointwise.common_seed,
         output_seed: pointwise.output_seed,
@@ -1197,16 +1158,6 @@ fn build_jammed_inner_body(
 }
 
 fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(), CompileError> {
-    let control = candidate.control();
-    if !function
-        .blocks
-        .get(control.outer_preheader)
-        .is_some_and(|block| block.terminator == Terminator::Goto(control.outer_header))
-    {
-        return Err(CompileError::new(
-            "unroll-and-jam preheader changed before rewrite",
-        ));
-    }
     match candidate {
         Candidate::Reduction(candidate) => apply_reduction_candidate(function, candidate),
         Candidate::Pointwise(candidate) => apply_pointwise_candidate(function, candidate),
@@ -1237,13 +1188,10 @@ fn append_jammed_inner_loop(
         .push(BasicBlock::goto(body, group_inner_header));
     function.blocks.push(BasicBlock::goto(latch, group_header));
 
-    let preheader = function
-        .blocks
-        .get_mut(control.outer_preheader)
-        .ok_or_else(|| CompileError::new("missing unroll-and-jam preheader"))?;
-    preheader.terminator = Terminator::Goto(group_header);
-
-    Ok(())
+    control
+        .redirect_preheader(function, group_header)
+        .then_some(())
+        .ok_or_else(|| CompileError::new("unroll-and-jam preheader changed before rewrite"))
 }
 
 fn apply_reduction_candidate(
@@ -1339,15 +1287,7 @@ fn apply_reduction_candidate(
         candidate.control.outer_header,
         group_preheader,
     ));
-    lane_outputs.push(assign_i32_add_const(
-        candidate.control.outer_update_temp,
-        candidate.control.outer_induction,
-        JAM_FACTOR,
-    ));
-    lane_outputs.push(assign_copy(
-        candidate.control.outer_induction,
-        candidate.control.outer_update_temp,
-    ));
+    lane_outputs.extend(candidate.control.outer_step(JAM_FACTOR));
     append_jammed_inner_loop(
         function,
         &candidate.control,
@@ -1472,17 +1412,7 @@ fn apply_pointwise_candidate(
             guards[lane + 1],
         ));
     }
-    let latch = vec![
-        assign_i32_add_const(
-            candidate.control.outer_update_temp,
-            candidate.control.outer_induction,
-            JAM_FACTOR,
-        ),
-        assign_copy(
-            candidate.control.outer_induction,
-            candidate.control.outer_update_temp,
-        ),
-    ];
+    let latch = candidate.control.outer_step(JAM_FACTOR).to_vec();
     append_jammed_inner_loop(
         function,
         &candidate.control,

@@ -4,7 +4,8 @@ use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::scev::{ScevAnalysis, ScevValue};
 use crate::mir::analysis::{Cfg, NaturalLoop};
 use crate::mir::core::expr::{
-    assigned_copy, assigned_i32_const, copied_local, operand_const_i32 as operand_i32,
+    assign_copy, assign_i32_add_const, assigned_copy, assigned_i32_const, copied_local,
+    operand_const_i32 as operand_i32,
 };
 use crate::mir::core::loop_facts::{LoopRegion, LoopValueContract};
 use crate::mir::core::visit::{
@@ -133,6 +134,78 @@ pub struct PerfectCountedLoopNest {
     pub outer_defs: HashSet<LocalId>,
     pub outer_values: LoopValueContract,
     pub inner_values: LoopValueContract,
+}
+
+/// Loop-closed control state shared by factor-jam rewrites.
+///
+/// The scalar outer loop remains the remainder path. The cloned inner guard
+/// and initializer statements are snapshots from the same simplified counted
+/// nest, so a rewrite does not rediscover control or scalar boundary facts
+/// after it starts mutating the CFG.
+#[derive(Debug, Clone)]
+pub(crate) struct JammedLoopControl {
+    pub(crate) outer_preheader: BasicBlockId,
+    pub(crate) outer_header: BasicBlockId,
+    pub(crate) outer_body: BasicBlockId,
+    pub(crate) outer_condition: LocalId,
+    pub(crate) outer_induction: LocalId,
+    pub(crate) bound: Operand,
+    pub(crate) inner_condition_statements: Vec<Statement>,
+    pub(crate) inner_condition: LocalId,
+    pub(crate) inner_initializers: Vec<Statement>,
+    pub(crate) outer_update_temp: LocalId,
+}
+
+impl JammedLoopControl {
+    pub(crate) fn from_counted_nest(
+        function: &MirFunction,
+        outer: &CountedLoop,
+        inner: &CountedLoop,
+        inner_initializers: Vec<Statement>,
+        outer_update_temp: LocalId,
+    ) -> Option<Self> {
+        let inner_condition_statements = function.blocks.get(inner.header)?.statements.clone();
+        Some(Self {
+            outer_preheader: outer.preheader,
+            outer_header: outer.header,
+            outer_body: outer.body,
+            outer_condition: outer.condition,
+            outer_induction: outer.induction,
+            bound: outer.bound.clone(),
+            inner_condition_statements,
+            inner_condition: inner.condition,
+            inner_initializers,
+            outer_update_temp,
+        })
+    }
+
+    /// Redirects the original scalar preheader only if its analyzed edge is
+    /// still intact. This is the mutation boundary between the grouped path
+    /// and the scalar remainder path.
+    pub(crate) fn redirect_preheader(
+        &self,
+        function: &mut MirFunction,
+        grouped_header: BasicBlockId,
+    ) -> bool {
+        let Some(block) = function.blocks.get_mut(self.outer_preheader) else {
+            return false;
+        };
+        let Terminator::Goto(target) = &mut block.terminator else {
+            return false;
+        };
+        if *target != self.outer_header {
+            return false;
+        }
+        *target = grouped_header;
+        true
+    }
+
+    pub(crate) fn outer_step(&self, step: i32) -> [Statement; 2] {
+        [
+            assign_i32_add_const(self.outer_update_temp, self.outer_induction, step),
+            assign_copy(self.outer_induction, self.outer_update_temp),
+        ]
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

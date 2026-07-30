@@ -12,8 +12,9 @@ use crate::mir::core::expr::{
 };
 use crate::mir::core::liveness::peak_integer_pressure;
 use crate::mir::core::loop_shape::{
-    CountedLoop, LoopConditionForm, MultiplyAddReduction, analyze_square_counted_loop_nest,
-    clone_zero_initializers, find_multiply_add_reduction, match_accumulator_output_latch,
+    CountedLoop, JammedLoopControl, LoopConditionForm, MultiplyAddReduction,
+    analyze_square_counted_loop_nest, clone_zero_initializers, find_multiply_add_reduction,
+    match_accumulator_output_latch,
 };
 use crate::mir::core::remap::{LocalMap, remap_operand, remap_statement};
 use crate::mir::core::scalar_transfer::{ScalarBlockTransfer, ScalarValue};
@@ -118,21 +119,12 @@ impl Reject {
 
 #[derive(Clone)]
 struct Candidate {
-    outer_preheader: BasicBlockId,
-    outer_header: BasicBlockId,
-    scalar_body: BasicBlockId,
-    outer_condition: LocalId,
-    outer_induction: LocalId,
-    bound: Operand,
-    inner_condition_statements: Vec<Statement>,
-    inner_condition: LocalId,
-    inner_initializers: Vec<Statement>,
+    control: JammedLoopControl,
     accumulator: LocalId,
     predicate: Predicate,
     reduction: MultiplyAddReduction,
     inner_update: Vec<Statement>,
     output: Statement,
-    outer_update_temp: LocalId,
     accesses: CrossedAccesses,
 }
 
@@ -220,7 +212,6 @@ fn match_candidate(
     {
         return Err(Reject::ControlShape);
     }
-    let outer_preheader = outer_guard.preheader;
     let inner_preheader = inner_guard.preheader;
     let outer_latch = outer_guard.latch;
     let inner_latch = inner_guard.latch;
@@ -300,7 +291,7 @@ fn match_candidate(
     }
     if lane_private
         .iter()
-        .any(|local| outer_values.is_output_at(*local, outer_guard.exit))
+        .any(|local| outer_values.is_observable_at(*local, outer_guard.exit))
     {
         return Err(Reject::ScalarShape);
     }
@@ -354,28 +345,20 @@ fn match_candidate(
         return Err(Reject::Pressure);
     }
 
-    let inner_condition_statements = function
-        .blocks
-        .get(inner_loop.header)
-        .map(|block| block.statements.clone())
-        .ok_or(Reject::ControlShape)?;
-
     Ok(Candidate {
-        outer_preheader,
-        outer_header: outer_loop.header,
-        scalar_body: outer_guard.body,
-        outer_condition: outer_guard.condition,
-        outer_induction: outer_guard.induction,
-        bound: outer_guard.bound.clone(),
-        inner_condition_statements,
-        inner_condition: inner_guard.condition,
-        inner_initializers,
+        control: JammedLoopControl::from_counted_nest(
+            function,
+            &outer_guard,
+            &inner_guard,
+            inner_initializers,
+            latch.update_temp,
+        )
+        .ok_or(Reject::ControlShape)?,
         accumulator,
         predicate,
         reduction,
         inner_update,
         output: latch.output,
-        outer_update_temp: latch.update_temp,
         accesses,
     })
 }
@@ -677,9 +660,10 @@ fn static_object_dimensions<'a>(
 }
 
 fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(), CompileError> {
+    let control = &candidate.control;
     if !function
         .blocks
-        .get(candidate.outer_header)
+        .get(control.outer_header)
         .is_some_and(|block| {
             matches!(
                 &block.terminator,
@@ -687,8 +671,8 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
                     discr,
                     true_target,
                     ..
-                } if copied_local(discr) == Some(candidate.outer_condition)
-                    && *true_target == candidate.scalar_body
+                } if copied_local(discr) == Some(control.outer_condition)
+                    && *true_target == control.outer_body
             )
         })
     {
@@ -703,7 +687,8 @@ fn apply_quad_candidate(
     function: &mut MirFunction,
     candidate: &Candidate,
 ) -> Result<(), CompileError> {
-    let bound = i32_constant(&candidate.bound).ok_or_else(|| {
+    let control = &candidate.control;
+    let bound = i32_constant(&control.bound).ok_or_else(|| {
         CompileError::new("internal error: factor-four branch jam lost its constant bound")
     })?;
     let quad_limit = bound.checked_sub(3).ok_or_else(|| {
@@ -712,7 +697,7 @@ fn apply_quad_candidate(
 
     let lanes: [(LocalId, LocalId); 4] = std::array::from_fn(|lane| {
         if lane == 0 {
-            (candidate.outer_induction, candidate.accumulator)
+            (control.outer_induction, candidate.accumulator)
         } else {
             (
                 function.push_temp(MirType::I32),
@@ -727,7 +712,7 @@ fn apply_quad_candidate(
     // from remaining live across the entire hot inner loop.
     let output_indices: [LocalId; 4] = std::array::from_fn(|lane| {
         if lane == 0 {
-            candidate.outer_induction
+            control.outer_induction
         } else {
             function.push_temp(MirType::I32)
         }
@@ -752,7 +737,7 @@ fn apply_quad_candidate(
 
     let remap_lane_operands = |(index, _)| {
         let mut map = LocalMap::default();
-        map.insert(candidate.outer_induction, index);
+        map.insert(control.outer_induction, index);
         (
             remap_operand(&candidate.accesses.predicate_lane, &map),
             remap_operand(&candidate.accesses.reduction_lane, &map),
@@ -771,7 +756,7 @@ fn apply_quad_candidate(
 
     let remap_output = |index: LocalId, accumulator: LocalId| {
         let mut map = LocalMap::default();
-        map.insert(candidate.outer_induction, index);
+        map.insert(control.outer_induction, index);
         map.insert(candidate.accumulator, accumulator);
         remap_statement(&candidate.output, &map)
     };
@@ -827,25 +812,25 @@ fn apply_quad_candidate(
     // handles at most three remaining lanes and preserves the original exit.
     function.blocks.push(BasicBlock::switch_bool(
         vec![assign_i32_binary(
-            candidate.outer_condition,
+            control.outer_condition,
             MirBinaryOp::Lt,
-            copy_local(candidate.outer_induction),
+            copy_local(control.outer_induction),
             const_i32(quad_limit),
         )],
-        copy_local(candidate.outer_condition),
-        candidate.outer_header,
+        copy_local(control.outer_condition),
+        control.outer_header,
         quad_preheader,
     ));
 
-    let mut initializers = Vec::with_capacity(candidate.inner_initializers.len() + 6);
+    let mut initializers = Vec::with_capacity(control.inner_initializers.len() + 6);
     for (lane, (destination, _)) in lanes.iter().copied().enumerate().skip(1) {
         initializers.push(assign_i32_add_const(
             destination,
-            candidate.outer_induction,
+            control.outer_induction,
             lane as i32,
         ));
     }
-    initializers.extend(candidate.inner_initializers.clone());
+    initializers.extend(control.inner_initializers.clone());
     for (_, accumulator) in &lanes[1..] {
         initializers.push(assign_i32_const(*accumulator, 0));
     }
@@ -898,10 +883,10 @@ fn apply_quad_candidate(
     }
 
     let mut inner_latch = candidate.inner_update.clone();
-    inner_latch.extend(candidate.inner_condition_statements.clone());
+    inner_latch.extend(control.inner_condition_statements.clone());
     function.blocks.push(BasicBlock::switch_bool(
         inner_latch,
-        copy_local(candidate.inner_condition),
+        copy_local(control.inner_condition),
         quad_outer_latch,
         lane_zero_predicate,
     ));
@@ -910,35 +895,22 @@ fn apply_quad_candidate(
     for (lane, destination) in output_indices.iter().copied().enumerate().skip(1) {
         outer_latch.push(assign_i32_add_const(
             destination,
-            candidate.outer_induction,
+            control.outer_induction,
             lane as i32,
         ));
     }
     outer_latch.extend(lane_outputs);
-    outer_latch.extend([
-        assign_i32_add_const(candidate.outer_update_temp, candidate.outer_induction, 4),
-        assign_copy(candidate.outer_induction, candidate.outer_update_temp),
-    ]);
+    outer_latch.extend(control.outer_step(4));
     function
         .blocks
         .push(BasicBlock::goto(outer_latch, quad_guard));
 
-    let outer_preheader = function
-        .blocks
-        .get_mut(candidate.outer_preheader)
-        .ok_or_else(|| CompileError::new("internal error: missing branch-jam outer preheader"))?;
-    let Terminator::Goto(target) = &mut outer_preheader.terminator else {
-        return Err(CompileError::new(
-            "internal error: branch-jam outer preheader is no longer direct",
-        ));
-    };
-    if *target != candidate.outer_header {
-        return Err(CompileError::new(
-            "internal error: branch-jam outer preheader target changed before rewrite",
-        ));
-    }
-    *target = quad_guard;
-    Ok(())
+    control
+        .redirect_preheader(function, quad_guard)
+        .then_some(())
+        .ok_or_else(|| {
+            CompileError::new("internal error: branch-jam outer preheader changed before rewrite")
+        })
 }
 
 fn predicate_statements(candidate: &Candidate, common: Operand, lane: Operand) -> Vec<Statement> {
