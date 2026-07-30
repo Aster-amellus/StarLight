@@ -53,6 +53,7 @@ struct VRegSummary {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CursorRecurrence {
     cursor: MachineVRegId,
+    next: MachineVRegId,
     step: i64,
 }
 
@@ -71,13 +72,6 @@ struct LoopCursorCandidate {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SplitCursorRecurrence {
-    cursor: MachineVRegId,
-    next: MachineVRegId,
-    step: i64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SplitLoopCursorCandidate {
     body: MachineBlockId,
     latch: MachineBlockId,
@@ -87,7 +81,7 @@ struct SplitLoopCursorCandidate {
     iv_update: InstLocation,
     iv_latch: InstLocation,
     bound_definition: InstLocation,
-    cursor: SplitCursorRecurrence,
+    cursor: CursorRecurrence,
     exit: MachineBlockId,
     trip_count: i64,
 }
@@ -359,8 +353,9 @@ fn find_candidate(
             predecessors,
             summaries,
             loop_block,
+            loop_block,
             preheader_guard,
-            bottom_branch_index,
+            bottom_branch,
             cursor,
         ) else {
             continue;
@@ -762,19 +757,19 @@ fn finish_split_candidate(
         shape.iv_next,
     )?;
 
-    let mut cursors_by_step = BTreeMap::<i64, Vec<SplitCursorRecurrence>>::new();
+    let mut cursors_by_step = BTreeMap::<i64, Vec<CursorRecurrence>>::new();
     for (cursor, _) in function.vregs.iter() {
         if pointer_int_type(function, cursor).is_none() {
             continue;
         }
-        let Some(recurrence) = find_split_cursor_recurrence(
+        let Some(recurrence) = find_cursor_recurrence(
             function,
             predecessors,
             summaries,
             shape.control,
             shape.latch,
             shape.preheader_anchor,
-            shape.bottom_branch.index,
+            shape.bottom_branch,
             cursor,
         ) else {
             continue;
@@ -928,65 +923,6 @@ fn find_split_control_iv(
     Ok((*iv_init, *iv_update, *iv_latch))
 }
 
-fn find_split_cursor_recurrence(
-    function: &MachineFunction,
-    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
-    summaries: &BTreeMap<u32, VRegSummary>,
-    body: MachineBlockId,
-    latch: MachineBlockId,
-    preheader_anchor: InstLocation,
-    bottom_branch_index: usize,
-    cursor: MachineVRegId,
-) -> Option<SplitCursorRecurrence> {
-    let cursor_ty = pointer_int_type(function, cursor)?;
-    let summary = summaries.get(&cursor.raw())?;
-    let latch_defs = summary
-        .defs
-        .iter()
-        .copied()
-        .filter(|location| location.block == latch)
-        .collect::<Vec<_>>();
-    let [latch_copy] = latch_defs.as_slice() else {
-        return None;
-    };
-    let next = parse_copy_destination_source(inst_at(function, *latch_copy)?)
-        .filter(|(destination, _)| *destination == cursor)
-        .map(|(_, source)| source)?;
-    if pointer_int_type(function, next) != Some(cursor_ty) {
-        return None;
-    }
-    let next_summary = summaries.get(&next.raw())?;
-    let [update] = next_summary.defs.as_slice() else {
-        return None;
-    };
-    let step = parse_positive_cursor_update(inst_at(function, *update)?, next, cursor)?;
-    if update.block != body
-        || update.index >= bottom_branch_index
-        || next_summary.uses.as_slice() != [*latch_copy]
-        || summary
-            .uses
-            .iter()
-            .any(|location| location.block == body && location.index > update.index)
-    {
-        return None;
-    }
-    let init_defs = summary
-        .defs
-        .iter()
-        .copied()
-        .filter(|location| *location != *latch_copy)
-        .collect::<Vec<_>>();
-    let [init] = init_defs.as_slice() else {
-        return None;
-    };
-    if reaching_defs_before(function, predecessors, cursor, preheader_anchor)
-        != BTreeSet::from([*init])
-    {
-        return None;
-    }
-    Some(SplitCursorRecurrence { cursor, next, step })
-}
-
 fn select_cursor_recurrence<T: Copy>(
     cursors_by_step: &BTreeMap<i64, Vec<T>>,
     cursor_id: impl Fn(&T) -> MachineVRegId,
@@ -1049,7 +985,8 @@ fn find_control_iv(
     };
     if iv_update.block != loop_block
         || iv_update.index >= iv_latch.index
-        || !is_unit_i32_update(inst_at(function, *iv_update).ok_or(Reject::Cfg)?, next, iv)
+        || parse_unit_i32_update_source(inst_at(function, *iv_update).ok_or(Reject::Cfg)?, next)
+            != Some(iv)
         || vreg_type(function, next) != Some(MirType::I32)
         || summaries
             .get(&next.raw())
@@ -1092,9 +1029,10 @@ fn find_cursor_recurrence(
     function: &MachineFunction,
     predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
     summaries: &BTreeMap<u32, VRegSummary>,
-    loop_block: MachineBlockId,
-    preheader_guard: InstLocation,
-    bottom_branch_index: usize,
+    update_block: MachineBlockId,
+    latch_block: MachineBlockId,
+    preheader_anchor: InstLocation,
+    bottom_branch: InstLocation,
     cursor: MachineVRegId,
 ) -> Option<CursorRecurrence> {
     let cursor_ty = pointer_int_type(function, cursor)?;
@@ -1103,12 +1041,12 @@ fn find_cursor_recurrence(
         .defs
         .iter()
         .copied()
-        .filter(|location| location.block == loop_block)
+        .filter(|location| location.block == latch_block)
         .collect::<Vec<_>>();
-    let [latch] = loop_defs.as_slice() else {
+    let [latch_copy] = loop_defs.as_slice() else {
         return None;
     };
-    let next = parse_copy_destination_source(inst_at(function, *latch)?)
+    let next = parse_copy_destination_source(inst_at(function, *latch_copy)?)
         .filter(|(destination, _)| *destination == cursor)
         .map(|(_, source)| source)?;
     // The end address and loop-carried next value may spill after this pass.
@@ -1122,12 +1060,13 @@ fn find_cursor_recurrence(
         return None;
     };
     let step = parse_positive_cursor_update(inst_at(function, *update)?, next, cursor)?;
-    if update.block != loop_block
-        || update.index >= latch.index
-        || latch.index >= bottom_branch_index
-        || next_summary.uses.as_slice() != [*latch]
+    if update.block != update_block
+        || (update.block == bottom_branch.block && update.index >= bottom_branch.index)
+        || (latch_copy.block == bottom_branch.block && latch_copy.index >= bottom_branch.index)
+        || (update.block == latch_copy.block && update.index >= latch_copy.index)
+        || next_summary.uses.as_slice() != [*latch_copy]
         || summary.uses.iter().any(|use_location| {
-            use_location.block == loop_block && use_location.index > update.index
+            use_location.block == update_block && use_location.index > update.index
         })
     {
         return None;
@@ -1136,17 +1075,17 @@ fn find_cursor_recurrence(
         .defs
         .iter()
         .copied()
-        .filter(|location| *location != *latch)
+        .filter(|location| *location != *latch_copy)
         .collect::<Vec<_>>();
     let [init] = init_defs.as_slice() else {
         return None;
     };
-    if reaching_defs_before(function, predecessors, cursor, preheader_guard)
+    if reaching_defs_before(function, predecessors, cursor, preheader_anchor)
         != BTreeSet::from([*init])
     {
         return None;
     }
-    Some(CursorRecurrence { cursor, step })
+    Some(CursorRecurrence { cursor, next, step })
 }
 
 fn rewrite_candidate(function: &mut MachineFunction, candidate: LoopCursorCandidate) -> bool {
@@ -1511,18 +1450,6 @@ fn parse_copy_destination_source(inst: &MachineInst) -> Option<(MachineVRegId, M
         return None;
     };
     Some((*destination, *source))
-}
-
-fn is_unit_i32_update(inst: &MachineInst, destination: MachineVRegId, iv: MachineVRegId) -> bool {
-    inst.opcode == MachineOpcode::Rv(RvOpcode::Addiw)
-        && inst.implicit_uses.is_empty()
-        && inst.implicit_defs.is_empty()
-        && inst.operands.as_slice()
-            == [
-                MachineOperand::reg(MachineReg::virt(destination)),
-                MachineOperand::reg(MachineReg::virt(iv)),
-                MachineOperand::imm(1),
-            ]
 }
 
 fn parse_unit_i32_update_source(

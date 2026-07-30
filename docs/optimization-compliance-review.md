@@ -502,3 +502,12 @@ while making LoopSimplify/SCEV the single source of trip-count legality. All 14
 recursive-guard tests pass, and all 60 verifier-enabled performance assemblies
 and pass counters match `2f7f4b8`. Production Rust is 52,736 code lines by
 `cloc`.
+
+The Machine cursor-recurrence tranche replaced separate self-loop and
+split-latch pointer matchers with one typed `(current, next, positive step)`
+recurrence proof. A shape supplies the update block, copy-latch block,
+preheader anchor, and control branch; the common proof retains each form's
+relative instruction-order constraints, unique definitions, exact copy use,
+pointer width, and reaching initializer. All 23 cursor tests and all 134
+backend tests pass, while all 60 verifier-enabled performance assemblies and
+pass counters match `0652ee2`. Production Rust is 52,666 code lines by `cloc`.
