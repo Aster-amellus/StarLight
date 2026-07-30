@@ -184,3 +184,149 @@ pub enum MirSsaRvalue {
     AddressOf(MirSsaPlace),
     Load(MirSsaPlace),
 }
+
+impl MirSsaStatement {
+    /// Visits SSA uses only; statement destinations remain definitions.
+    pub(crate) fn visit_values(&self, visit: &mut impl FnMut(MirSsaValueId)) {
+        match self {
+            Self::Assign { rvalue, .. } => rvalue.visit_values(visit),
+            Self::AssignPlace { place, rvalue } => {
+                place.visit_values(visit);
+                rvalue.visit_values(visit);
+            }
+            Self::Store { address, value, .. } => {
+                address.visit_values(visit);
+                value.visit_values(visit);
+            }
+            Self::ZeroInit { place, .. } => place.visit_values(visit),
+        }
+    }
+
+    /// Visits each operand before recursively visiting a remaining place operand.
+    pub(crate) fn visit_operands_mut(&mut self, visit: &mut impl FnMut(&mut MirSsaOperand)) {
+        match self {
+            Self::Assign { rvalue, .. } => rvalue.visit_operands_mut(visit),
+            Self::AssignPlace { place, rvalue } => {
+                place.visit_operands_mut(visit);
+                rvalue.visit_operands_mut(visit);
+            }
+            Self::Store { address, value, .. } => {
+                address.visit_operands_mut(visit);
+                value.visit_operands_mut(visit);
+            }
+            Self::ZeroInit { place, .. } => place.visit_operands_mut(visit),
+        }
+    }
+}
+
+impl MirSsaTerminator {
+    /// Visits SSA uses, excluding a call's value destination definition.
+    pub(crate) fn visit_values(&self, visit: &mut impl FnMut(MirSsaValueId)) {
+        match self {
+            Self::SwitchBool { discr, .. } | Self::SwitchInt { discr, .. } => {
+                discr.visit_values(visit);
+            }
+            Self::Call {
+                args, destination, ..
+            } => {
+                for argument in args {
+                    argument.visit_values(visit);
+                }
+                if let Some(MirSsaCallDestination::Place(place)) = destination {
+                    place.visit_values(visit);
+                }
+            }
+            Self::Return(Some(value)) => value.visit_values(visit),
+            Self::Goto(_) | Self::Return(None) | Self::Unreachable => {}
+        }
+    }
+
+    pub(crate) fn visit_operands_mut(&mut self, visit: &mut impl FnMut(&mut MirSsaOperand)) {
+        match self {
+            Self::SwitchBool { discr, .. } | Self::SwitchInt { discr, .. } => {
+                discr.visit_operands_mut(visit);
+            }
+            Self::Call {
+                args, destination, ..
+            } => {
+                for argument in args {
+                    argument.visit_operands_mut(visit);
+                }
+                if let Some(MirSsaCallDestination::Place(place)) = destination {
+                    place.visit_operands_mut(visit);
+                }
+            }
+            Self::Return(Some(value)) => value.visit_operands_mut(visit),
+            Self::Goto(_) | Self::Return(None) | Self::Unreachable => {}
+        }
+    }
+}
+
+impl MirSsaRvalue {
+    pub(crate) fn visit_values(&self, visit: &mut impl FnMut(MirSsaValueId)) {
+        match self {
+            Self::Use(operand)
+            | Self::Unary { arg: operand, .. }
+            | Self::Cast { arg: operand, .. } => operand.visit_values(visit),
+            Self::Binary { lhs, rhs, .. } => {
+                lhs.visit_values(visit);
+                rhs.visit_values(visit);
+            }
+            Self::AddressOf(place) | Self::Load(place) => place.visit_values(visit),
+        }
+    }
+
+    pub(crate) fn visit_operands_mut(&mut self, visit: &mut impl FnMut(&mut MirSsaOperand)) {
+        match self {
+            Self::Use(operand)
+            | Self::Unary { arg: operand, .. }
+            | Self::Cast { arg: operand, .. } => operand.visit_operands_mut(visit),
+            Self::Binary { lhs, rhs, .. } => {
+                lhs.visit_operands_mut(visit);
+                rhs.visit_operands_mut(visit);
+            }
+            Self::AddressOf(place) | Self::Load(place) => place.visit_operands_mut(visit),
+        }
+    }
+}
+
+impl MirSsaOperand {
+    fn visit_values(&self, visit: &mut impl FnMut(MirSsaValueId)) {
+        match self {
+            Self::Value(value) => visit(*value),
+            Self::CopyPlace(place) | Self::MovePlace(place) => place.visit_values(visit),
+            Self::Const(_) => {}
+        }
+    }
+
+    fn visit_operands_mut(&mut self, visit: &mut impl FnMut(&mut MirSsaOperand)) {
+        visit(self);
+        if let Self::CopyPlace(place) | Self::MovePlace(place) = self {
+            place.visit_operands_mut(visit);
+        }
+    }
+}
+
+impl MirSsaPlace {
+    fn visit_values(&self, visit: &mut impl FnMut(MirSsaValueId)) {
+        match self {
+            Self::Deref(address) => address.visit_values(visit),
+            Self::Index { base, index, .. } => {
+                base.visit_values(visit);
+                index.visit_values(visit);
+            }
+            Self::Memory(_) | Self::Global(_) => {}
+        }
+    }
+
+    fn visit_operands_mut(&mut self, visit: &mut impl FnMut(&mut MirSsaOperand)) {
+        match self {
+            Self::Deref(address) => address.visit_operands_mut(visit),
+            Self::Index { base, index, .. } => {
+                base.visit_operands_mut(visit);
+                index.visit_operands_mut(visit);
+            }
+            Self::Memory(_) | Self::Global(_) => {}
+        }
+    }
+}

@@ -260,6 +260,10 @@ SSA verifier 同时记录 entry、phi、statement 和 call terminator 的精确�
 普通 use 必须被定义支配且遵守同 block 的先定义后使用，phi incoming 则在对应
 predecessor edge 上验证。LCSSA verifier 直接复用这张定义位置表判断值是否在循环
 内定义，不再维护第二套 value-to-block 扫描。
+SSA tree 统一提供 use-only operand/value visitor：它跳过 assign、phi 和 call
+value destination 等定义，但递归枚举 call destination place、deref 和 index
+中的地址使用。verifier 的值收集、DCE 根传播和全部 value replacement 共用这套
+遍历，新增 SSA node 时不得分别维护三套枚举。
 更高阶的 SSA range/SCEV/memory analyses 还没有引入。
 
 `main` 会启动 64 MiB 栈的 worker thread。这个设计是为了应对深递归表达式、深嵌套语句和大测试样例，避免默认线程栈不足。

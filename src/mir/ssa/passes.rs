@@ -918,7 +918,7 @@ fn live_values(function: &MirSsaFunction) -> Vec<bool> {
                 else {
                     continue;
                 };
-                mark_rvalue_live(rvalue, &mut live, &mut worklist);
+                rvalue.visit_values(&mut |value| mark_value_live(value, &mut live, &mut worklist));
             }
         }
     }
@@ -972,22 +972,11 @@ fn mark_side_effect_statement_roots(
     live: &mut [bool],
     worklist: &mut Vec<MirSsaValueId>,
 ) {
-    match statement {
-        MirSsaStatement::Assign { rvalue, .. } if !removable_rvalue(rvalue) => {
-            mark_rvalue_live(rvalue, live, worklist);
-        }
-        MirSsaStatement::Assign { .. } => {}
-        MirSsaStatement::AssignPlace { place, rvalue } => {
-            mark_place_live(place, live, worklist);
-            mark_rvalue_live(rvalue, live, worklist);
-        }
-        MirSsaStatement::Store { address, value, .. } => {
-            mark_operand_live(address, live, worklist);
-            mark_operand_live(value, live, worklist);
-        }
-        MirSsaStatement::ZeroInit { place, .. } => {
-            mark_place_live(place, live, worklist);
-        }
+    if !matches!(
+        statement,
+        MirSsaStatement::Assign { rvalue, .. } if removable_rvalue(rvalue)
+    ) {
+        statement.visit_values(&mut |value| mark_value_live(value, live, worklist));
     }
 }
 
@@ -996,65 +985,7 @@ fn mark_terminator_roots(
     live: &mut [bool],
     worklist: &mut Vec<MirSsaValueId>,
 ) {
-    match terminator {
-        MirSsaTerminator::SwitchBool { discr, .. } => mark_operand_live(discr, live, worklist),
-        MirSsaTerminator::SwitchInt { discr, .. } => mark_operand_live(discr, live, worklist),
-        MirSsaTerminator::Call {
-            args, destination, ..
-        } => {
-            for arg in args {
-                mark_operand_live(arg, live, worklist);
-            }
-            if let Some(MirSsaCallDestination::Place(place)) = destination {
-                mark_place_live(place, live, worklist);
-            }
-        }
-        MirSsaTerminator::Return(Some(value)) => mark_operand_live(value, live, worklist),
-        MirSsaTerminator::Goto(_)
-        | MirSsaTerminator::Return(None)
-        | MirSsaTerminator::Unreachable => {}
-    }
-}
-
-fn mark_rvalue_live(rvalue: &MirSsaRvalue, live: &mut [bool], worklist: &mut Vec<MirSsaValueId>) {
-    match rvalue {
-        MirSsaRvalue::Use(operand) => mark_operand_live(operand, live, worklist),
-        MirSsaRvalue::Unary { arg, .. } | MirSsaRvalue::Cast { arg, .. } => {
-            mark_operand_live(arg, live, worklist);
-        }
-        MirSsaRvalue::Binary { lhs, rhs, .. } => {
-            mark_operand_live(lhs, live, worklist);
-            mark_operand_live(rhs, live, worklist);
-        }
-        MirSsaRvalue::AddressOf(place) | MirSsaRvalue::Load(place) => {
-            mark_place_live(place, live, worklist);
-        }
-    }
-}
-
-fn mark_operand_live(
-    operand: &MirSsaOperand,
-    live: &mut [bool],
-    worklist: &mut Vec<MirSsaValueId>,
-) {
-    match operand {
-        MirSsaOperand::Value(value) => mark_value_live(*value, live, worklist),
-        MirSsaOperand::CopyPlace(place) | MirSsaOperand::MovePlace(place) => {
-            mark_place_live(place, live, worklist);
-        }
-        MirSsaOperand::Const(_) => {}
-    }
-}
-
-fn mark_place_live(place: &MirSsaPlace, live: &mut [bool], worklist: &mut Vec<MirSsaValueId>) {
-    match place {
-        MirSsaPlace::Deref(address) => mark_operand_live(address, live, worklist),
-        MirSsaPlace::Index { base, index, .. } => {
-            mark_place_live(base, live, worklist);
-            mark_operand_live(index, live, worklist);
-        }
-        MirSsaPlace::Memory(_) | MirSsaPlace::Global(_) => {}
-    }
+    terminator.visit_values(&mut |value| mark_value_live(value, live, worklist));
 }
 
 fn mark_value_live(value: MirSsaValueId, live: &mut [bool], worklist: &mut Vec<MirSsaValueId>) {
@@ -1155,87 +1086,42 @@ fn rewrite_statement(
     statement: &mut MirSsaStatement,
     replacements: &BTreeMap<u32, MirSsaOperand>,
 ) -> bool {
-    match statement {
-        MirSsaStatement::Assign { rvalue, .. } => rewrite_rvalue(rvalue, replacements),
-        MirSsaStatement::AssignPlace { place, rvalue } => {
-            rewrite_place(place, replacements) | rewrite_rvalue(rvalue, replacements)
-        }
-        MirSsaStatement::Store { address, value, .. } => {
-            rewrite_operand(address, replacements) | rewrite_operand(value, replacements)
-        }
-        MirSsaStatement::ZeroInit { place, .. } => rewrite_place(place, replacements),
-    }
+    let mut changed = false;
+    statement
+        .visit_operands_mut(&mut |operand| changed |= rewrite_value_operand(operand, replacements));
+    changed
 }
 
 fn rewrite_terminator(
     terminator: &mut MirSsaTerminator,
     replacements: &BTreeMap<u32, MirSsaOperand>,
 ) -> bool {
-    match terminator {
-        MirSsaTerminator::SwitchBool { discr, .. } => rewrite_operand(discr, replacements),
-        MirSsaTerminator::SwitchInt { discr, .. } => rewrite_operand(discr, replacements),
-        MirSsaTerminator::Call {
-            args, destination, ..
-        } => {
-            let mut changed = false;
-            for arg in args {
-                changed |= rewrite_operand(arg, replacements);
-            }
-            if let Some(MirSsaCallDestination::Place(place)) = destination {
-                changed |= rewrite_place(place, replacements);
-            }
-            changed
-        }
-        MirSsaTerminator::Return(Some(value)) => rewrite_operand(value, replacements),
-        MirSsaTerminator::Goto(_)
-        | MirSsaTerminator::Return(None)
-        | MirSsaTerminator::Unreachable => false,
-    }
+    let mut changed = false;
+    terminator
+        .visit_operands_mut(&mut |operand| changed |= rewrite_value_operand(operand, replacements));
+    changed
 }
 
 fn rewrite_rvalue(rvalue: &mut MirSsaRvalue, replacements: &BTreeMap<u32, MirSsaOperand>) -> bool {
-    match rvalue {
-        MirSsaRvalue::Use(operand) => rewrite_operand(operand, replacements),
-        MirSsaRvalue::Unary { arg, .. } | MirSsaRvalue::Cast { arg, .. } => {
-            rewrite_operand(arg, replacements)
-        }
-        MirSsaRvalue::Binary { lhs, rhs, .. } => {
-            rewrite_operand(lhs, replacements) | rewrite_operand(rhs, replacements)
-        }
-        MirSsaRvalue::AddressOf(place) | MirSsaRvalue::Load(place) => {
-            rewrite_place(place, replacements)
-        }
-    }
+    let mut changed = false;
+    rvalue
+        .visit_operands_mut(&mut |operand| changed |= rewrite_value_operand(operand, replacements));
+    changed
 }
 
-fn rewrite_operand(
+fn rewrite_value_operand(
     operand: &mut MirSsaOperand,
     replacements: &BTreeMap<u32, MirSsaOperand>,
 ) -> bool {
-    match operand {
-        MirSsaOperand::Value(value) => {
-            if let Some(replacement) = replacement_operand(*value, replacements) {
-                let changed = *operand != replacement;
-                *operand = replacement;
-                changed
-            } else {
-                false
-            }
-        }
-        MirSsaOperand::CopyPlace(place) | MirSsaOperand::MovePlace(place) => {
-            rewrite_place(place, replacements)
-        }
-        MirSsaOperand::Const(_) => false,
-    }
-}
-
-fn rewrite_place(place: &mut MirSsaPlace, replacements: &BTreeMap<u32, MirSsaOperand>) -> bool {
-    match place {
-        MirSsaPlace::Deref(address) => rewrite_operand(address, replacements),
-        MirSsaPlace::Index { base, index, .. } => {
-            rewrite_place(base, replacements) | rewrite_operand(index, replacements)
-        }
-        MirSsaPlace::Memory(_) | MirSsaPlace::Global(_) => false,
+    let MirSsaOperand::Value(value) = operand else {
+        return false;
+    };
+    if let Some(replacement) = replacement_operand(*value, replacements) {
+        let changed = *operand != replacement;
+        *operand = replacement;
+        changed
+    } else {
+        false
     }
 }
 

@@ -1179,6 +1179,32 @@ assembly byte-for-byte. The existing three `matmul*`, three `many_mat_cal-*`,
 and three `h-10-*` grouped rewrites remain admitted. This correctness stage
 raises production Rust from `50,019` to `50,043` `cloc` code lines.
 
+## Stencil Versioning Retirement Ablation
+
+`LoopStencilInteriorVersioning` changes only `conv2d-1/2/3`, but disabling it
+under the full five-batch, three-measurement wall-time protocol regresses
+StarLight from `48.63/32.59/28.81 ms` to `67.27/37.77/30.46 ms`, or about
+`38.3%/15.9%/5.7%`. Removing the pass therefore fails the optimization gate.
+Its retained legality is the generic affine window equation and loop-domain
+proof; fixed benchmark names, source strings, and runtime input dispatch remain
+forbidden. A proposed variable-length redundant-guard matcher was also
+rejected before commit because it added production code without exposing a
+measured performance opportunity.
+
+## Shared SSA Use Traversal
+
+The direct baseline is `d0adaac refactor(mir): enforce grouped loop output
+contracts`. SSA verification, DCE liveness, and value replacement previously
+implemented three recursive enumerations over statements, rvalues, operands,
+and nested places. SSA nodes now own one use-only immutable visitor and one
+mutable operand visitor. Both exclude value definitions while preserving
+address uses in call destination places, dereferences, and indices.
+
+The complete Rust suite passes; Docker functional and h_functional pass
+`100/100` and `40/40`. All 60 performance inputs pass MIR/SSA/LIR verification
+and reproduce `d0adaac` assembly byte-for-byte. Production Rust falls from
+`50,043` to `50,004` `cloc` code lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:

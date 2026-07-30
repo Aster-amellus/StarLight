@@ -202,76 +202,11 @@ fn value_defined_in(
 }
 
 fn collect_statement_values(statement: &MirSsaStatement, out: &mut Vec<MirSsaValueId>) {
-    match statement {
-        MirSsaStatement::Assign { rvalue, .. } => collect_rvalue_values(rvalue, out),
-        MirSsaStatement::AssignPlace { place, rvalue } => {
-            collect_place_values(place, out);
-            collect_rvalue_values(rvalue, out);
-        }
-        MirSsaStatement::Store { address, value, .. } => {
-            collect_operand_values(address, out);
-            collect_operand_values(value, out);
-        }
-        MirSsaStatement::ZeroInit { place, .. } => collect_place_values(place, out),
-    }
+    statement.visit_values(&mut |value| out.push(value));
 }
 
 fn collect_terminator_values(terminator: &MirSsaTerminator, out: &mut Vec<MirSsaValueId>) {
-    match terminator {
-        MirSsaTerminator::SwitchBool { discr, .. } | MirSsaTerminator::SwitchInt { discr, .. } => {
-            collect_operand_values(discr, out)
-        }
-        MirSsaTerminator::Call {
-            args, destination, ..
-        } => {
-            for argument in args {
-                collect_operand_values(argument, out);
-            }
-            if let Some(MirSsaCallDestination::Place(place)) = destination {
-                collect_place_values(place, out);
-            }
-        }
-        MirSsaTerminator::Return(Some(value)) => collect_operand_values(value, out),
-        MirSsaTerminator::Goto(_)
-        | MirSsaTerminator::Return(None)
-        | MirSsaTerminator::Unreachable => {}
-    }
-}
-
-fn collect_rvalue_values(rvalue: &MirSsaRvalue, out: &mut Vec<MirSsaValueId>) {
-    match rvalue {
-        MirSsaRvalue::Use(operand)
-        | MirSsaRvalue::Unary { arg: operand, .. }
-        | MirSsaRvalue::Cast { arg: operand, .. } => collect_operand_values(operand, out),
-        MirSsaRvalue::Binary { lhs, rhs, .. } => {
-            collect_operand_values(lhs, out);
-            collect_operand_values(rhs, out);
-        }
-        MirSsaRvalue::AddressOf(place) | MirSsaRvalue::Load(place) => {
-            collect_place_values(place, out);
-        }
-    }
-}
-
-fn collect_operand_values(operand: &MirSsaOperand, out: &mut Vec<MirSsaValueId>) {
-    match operand {
-        MirSsaOperand::Value(value) => out.push(*value),
-        MirSsaOperand::CopyPlace(place) | MirSsaOperand::MovePlace(place) => {
-            collect_place_values(place, out);
-        }
-        MirSsaOperand::Const(_) => {}
-    }
-}
-
-fn collect_place_values(place: &MirSsaPlace, out: &mut Vec<MirSsaValueId>) {
-    match place {
-        MirSsaPlace::Deref(address) => collect_operand_values(address, out),
-        MirSsaPlace::Index { base, index, .. } => {
-            collect_place_values(base, out);
-            collect_operand_values(index, out);
-        }
-        MirSsaPlace::Memory(_) | MirSsaPlace::Global(_) => {}
-    }
+    terminator.visit_values(&mut |value| out.push(value));
 }
 
 fn verify_value_dominance(
