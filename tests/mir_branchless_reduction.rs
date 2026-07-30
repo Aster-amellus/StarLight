@@ -150,22 +150,63 @@ fn rejects_non_temp_predicate_destination_without_mutating_mir() {
 }
 
 #[test]
-fn rejects_single_diamond_without_mutating_mir() {
+fn converts_single_diamond_to_masked_add() {
     let source = reduction_source("", "i > lo", "kernel(8, 1, 7)");
     let mut program = prepare_program(&source);
-    let before = dump_mir(&program);
+    let function = function_named(&program, "kernel");
+    let update = reduction_update_block(function);
+    let before_locals = function.locals.len();
+    let before_switches = switch_bool_count(function);
 
     let context = run_branchless_reduction(&mut program);
 
-    // This pass intentionally recognizes only two-level short-circuit
-    // reductions; a single diamond belongs to a different transform shape.
-    assert_no_rewrite(&context);
-    assert_eq!(dump_mir(&program), before);
+    assert_eq!(context.stats.counter(PASS_NAME, "rewrites"), 1);
+    assert_eq!(context.stats.counter(PASS_NAME, "branches_removed"), 1);
+    let rewritten = function_named(&program, "kernel");
+    assert_eq!(rewritten.locals.len(), before_locals + 2);
+    assert_eq!(branchless_marker_count(rewritten), 2);
+    assert_cleared_unreachable_block(rewritten, update);
+    verify(&program, "single-diamond rewrite");
+
+    run_post_rewrite_cleanup(&mut program);
+    verify(&program, "single-diamond rewrite cleanup");
     assert_eq!(
-        branchless_marker_count(function_named(&program, "kernel")),
-        0
+        switch_bool_count(function_named(&program, "kernel")) + 1,
+        before_switches
     );
-    verify(&program, "single-diamond rejection");
+}
+
+#[test]
+fn canonicalizes_monotone_count_reduction_without_range_iteration_growth() {
+    let mut program = prepare_program(
+        r#"
+int kernel(int n, int gate) {
+    int i = 0;
+    int count = 0;
+    while (i < n) {
+        if (i != gate) {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+int main() {
+    return kernel(100, 50);
+}
+"#,
+    );
+
+    let context = run_branchless_reduction(&mut program);
+
+    assert_eq!(context.stats.counter(PASS_NAME, "rewrites"), 1);
+    assert_eq!(context.stats.counter(PASS_NAME, "branches_removed"), 1);
+    // ScalarCanonicalization requests RangeFacts. The loop-carried count
+    // expands by [0, 1] per iteration and therefore exercises backedge
+    // widening instead of iteration-proportional interval growth.
+    run_post_rewrite_cleanup(&mut program);
+    verify(&program, "monotone count reduction cleanup");
 }
 
 #[test]
@@ -567,6 +608,35 @@ fn local_definition(function: &MirFunction, local: LocalId) -> (BasicBlockId, &R
         }
     }
     found.unwrap_or_else(|| panic!("missing definition for local {local:?}"))
+}
+
+fn reduction_update_block(function: &MirFunction) -> BasicBlockId {
+    let accumulator = local_named(function, "sum");
+    function
+        .blocks
+        .iter()
+        .find_map(|(block_id, block)| {
+            block
+                .statements
+                .iter()
+                .any(|statement| {
+                    matches!(
+                        statement,
+                        Statement::Assign {
+                            rvalue: Rvalue::Binary {
+                                op: MirBinaryOp::Add,
+                                lhs,
+                                rhs,
+                                ..
+                            },
+                            ..
+                        } if operand_local(lhs) == Some(accumulator)
+                            || operand_local(rhs) == Some(accumulator)
+                    )
+                })
+                .then_some(block_id)
+        })
+        .unwrap_or_else(|| panic!("missing conditional reduction update"))
 }
 
 fn mark_second_predicate_as_source(program: &mut MirProgram) {

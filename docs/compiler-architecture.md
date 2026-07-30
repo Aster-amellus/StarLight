@@ -171,10 +171,14 @@ latches，需要 steady-state 单回边的分析和变换必须通过 `unique_la
 `RangeFacts` 会沿 `SwitchBool` 的 true/false edge 传播 i32 比较边界，并可向后
 解析同一 block 中最多 8 层 `copy`、`bool != 0` 和 `bool == 0` 包装。解析使用
 terminator 前的 reaching definition；comparison 输入若在定义后被改写、使用
-`Move` 或 self-overwrite，则保守拒绝。循环 join 只在两个区间存在包含关系时选择
-较宽区间，不计算一般凸包：这能让“精确 entry 值 + branch-bounded backedge”一次
-稳定到有界事实，同时避免按 trip count 逐步扩宽。`crypto-1` 中原先隐藏在 bool
-normalize 后的循环上界因此可证明 `(7*i) >= 0`，后续 `% 16 -> & 15` 多命中一次。
+`Move` 或 self-overwrite，则保守拒绝。普通 CFG join 只在两个区间存在包含关系时
+选择较宽区间，不计算一般凸包；若 incoming edge 是由支配关系证明的循环回边，则
+对真正向外增长的端点执行 widening 到 `i32::MIN/MAX`，未增长的 entry 端点保持不变。
+这既保留如“非负 entry + 单调 backedge”的下界，也避免 `result += [0, 1]` 按
+trip count 逐值扩宽。widening 后若下一次 wrapping i32 transfer 可能越界，
+算术 transfer 会退化为 `Unknown`，不会把数学整数区间错误套到机器整数递推上。
+`crypto-1` 中原先隐藏在 bool normalize 后的循环上界因此可证明 `(7*i) >= 0`，
+后续 `% 16 -> & 15` 多命中一次。
 
 `RangeFacts` 还维护独立的“保证低零位数”格。只有稳定的
 `x % 2^k == 0` 分支才会在精确边上把事实提高到 `k`；普通定义会 kill，CFG join
@@ -1250,25 +1254,27 @@ RISC-V backend: target-specific peephole and ABI lowering
   stencil 不再为每个候选重复扫描整个函数，循环内定义次数则复用
   `loop_local_def_counts`；
 - `LoopBranchlessReduction` / `loop-branchless-reduction`：把 innermost、唯一 latch
-  自然循环中的严格两级短路条件归约
-  `if (p && q) acc += value` / `if (p || q) acc += value` 改成
+  自然循环中的单比较 diamond
+  `if (p) acc += value`，以及严格两级短路条件归约
+  `if (p && q) acc += value` / `if (p || q) acc += value`，统一改成
   `predicate = p & q`（AND）或 `predicate = p | q`（OR），再执行
-  `mask = -predicate; acc += value & mask`，从稳态路径
-  删除两条数据相关分支。两个 predicate 必须分别是单定义单使用、结果规范为
-  0/1 的纯 i32 比较，第二个 predicate block 只能包含该比较；load、call、浮点、
+  `mask = -predicate; acc += value & mask`；单比较形式直接复用已有的 0/1
+  predicate，只删除一条分支且不投机任何表达式。两个 predicate 必须分别是
+  单定义单使用、结果规范为 0/1 的纯 i32 比较，第二个 predicate block
+  只能包含该比较；load、call、浮点、
   cast、division/remainder、`Move` 和其他可能有副作用或 trap 的 RHS 均不投机。
   update 必须精确为直接或单 temp-copy 的 wrapping i32 `acc += value`，accumulator
   不得 address-taken，second/update 还必须具有精确 predecessor 集。为保证变换处于
   热稳态，join 必须就是唯一 latch、head 必须支配 latch，冷侧 diamond、nested
   owner 和 multi-latch 均拒绝。整数压力的全函数 liveness 每函数只求解一次，再对
-  候选 loop 查询 peak；现有 peak 超过 21 时为三个 mask temp 和后端地址临时量保留
+  候选 loop 查询 peak；现有 peak 超过 21 时为至多三个 mask temp 和后端地址临时量保留
   空间并拒绝。huffman-01/02/03 的 5x5 QEMU SysY-time on/off 中位数从平均
   91.355ms 降到 82.218ms（耗时 -10.00%，吞吐 +11.11%），最终汇编无新增
   spill/reload/store，frame 仍为 64B；代价是 `.text` +106B。可用
   `STARLIGHT_DISABLE_LOOP_BRANCHLESS_REDUCTION` 独立二分；
 - `LoopBitwiseDigitReduction` / `loop-bitwise-digit-reduction`：在 loop optimizer
   已完成 branchless reduction 和标量 cleanup 后，识别正的常量轮数 signed i32
-  二进制 digit AND/OR 归约。共享 `ScalarBlockTransfer` 按程序顺序把 straight-line
+  二进制 digit AND/OR/XOR 归约。共享 `ScalarBlockTransfer` 按程序顺序把 straight-line
   block 符号执行为“block-entry local → block-exit value”的纯 i32 expression DAG；
   copy chain 直接合并为同一 value，因而 matcher 消费 recurrence 方程而不是语句
   数量、临时变量名或固定 statement index。`input/constant/unary/binary` 解构由
@@ -1281,22 +1287,27 @@ RISC-V backend: target-specific peephole and ABI lowering
   和 speculation legality 仍由 consumer 单独证明。
   原循环必须从 `counter=N>0`、`result=0`、`power=1` 开始，并满足
   `x' = x / 2`、`power' = power << 1` 与
-  `result' = result + (power & -combine(x % 2 == 1, y % 2 == 1))`；
+  `result' = result + (power & -predicate)`；AND/OR 的 predicate 分别是
+  `combine(x % 2 == 1, y % 2 == 1)`，XOR 则是
+  `x % 2 != y % 2`；
   CFG 还必须满足共享 `LoopSimplifyForm` 的唯一 goto preheader、单
   header/body/backedge 合同；body 侧入口由该结构分析统一拒绝。
   SysY signed remainder
-  使负数每一位只可能为 0 或 -1，因此闭式不是直接对原输入做位运算，而是先计算
-  `nonnegative_mask(x) & x`，再做 AND/OR；`N<32` 时再与
+  使负数每一位只可能为 0 或 -1，因此闭式不是直接对原输入做位运算。AND/OR
+  先计算 `nonnegative_mask(x) & x`；XOR 先用 wrapping i32 计算两个输入的
+  magnitude，符号相同时取 magnitude XOR，符号不同时取 magnitude OR。`N<32` 时再与
   `(1<<N)-1` 的低位 mask 相与，`N>=32` 时使用完整 i32 结果，这也覆盖 `INT_MIN`。
   除 result 外，所有
   loop-defined scalar 都必须在 exit 后先定义后读且不得 address-taken，否则拒绝；
-  非正常量轮数、XOR、call/memory effect 和多 latch 同样拒绝。rewrite
+  非正常量轮数、call/memory effect 和多 latch 同样拒绝。rewrite
   复用已证明 exit-dead 的两个输入与 power，不增加 local，并清除不可达
   header/body；寄存器
   压力由开关 A/B 的 GreedyRA 统计单独验证。huffman-01 的 on/off 5×3 QEMU
   wall-time 从 106.678ms 降到 42.881ms（耗时 -59.8%，约 2.49×），最终版同编译器
   开关 A/B 的静态汇编从 686 条降到 569 条，所有函数保持 0 spill/reload/store；可用
-  `STARLIGHT_DISABLE_LOOP_BITWISE_DIGIT_REDUCTION` 独立二分；
+  `STARLIGHT_DISABLE_LOOP_BITWISE_DIGIT_REDUCTION` 独立二分。CRC1 的通用
+  single-diamond canonicalization + XOR recurrence summary 将汇编从 170 行降到
+  129 行；7 次交替 QEMU SysY-time 中位数约从 116µs 降到 76µs；
 - `LoopStencilInteriorVersioning` / `loop-stencil-interior-versioning`：对严格的
   四层 `row/column/window-row/window-column` counted loop，把每个输出坐标版本化为
   check-free interior window 与原 boundary-checked slow path。它只依赖四个

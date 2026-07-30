@@ -2104,11 +2104,8 @@ fn range_facts_keep_a_branch_bound_after_a_loop_header_widens() {
         facts
             .in_state(BasicBlockId::from_raw(2))
             .map(|state| state.local_fact(x)),
-        Some(IntRangeFact::Range {
-            min: i32::MIN,
-            max: 63,
-        }),
-        "the broader true-edge range must subsume the first exact iteration"
+        Some(IntRangeFact::Range { min: 0, max: 63 }),
+        "backedge widening must preserve the nondecreasing entry lower bound"
     );
 }
 

@@ -17,6 +17,7 @@ const PASS_NAME: &str = "loop-bitwise-digit-reduction";
 enum DigitOp {
     And,
     Or,
+    Xor,
 }
 
 #[test]
@@ -68,6 +69,40 @@ fn collapses_fixed_trip_and_or_reductions() {
         assert_eq!(binary_op_count(function, MirBinaryOp::Rem), 0);
     }
     verify(&program, "exact 32-round rewrite");
+}
+
+#[test]
+fn collapses_branchy_signed_digit_xor_reduction() {
+    let edges = [i32::MIN, -3, -2, -1, 0, 1, 2, 3, 17, i32::MAX];
+    for rounds in [1, 7, 16, 31, 32, 33, 64] {
+        for lhs in edges {
+            for rhs in edges {
+                assert_eq!(
+                    digit_reference(lhs, rhs, rounds, DigitOp::Xor),
+                    digit_closed_form(lhs, rhs, rounds, DigitOp::Xor),
+                    "closed form disagrees for lhs={lhs}, rhs={rhs}, rounds={rounds}"
+                );
+            }
+        }
+    }
+
+    let mut program = prepare_program(&digit_xor_source(32));
+    assert_eq!(natural_loop_count(function_named(&program, "digit_xor")), 1);
+    let before_locals = function_named(&program, "digit_xor").locals.len();
+
+    let context = run_digit_reduction(&mut program);
+
+    assert_eq!(context.stats.counter(PASS_NAME, "collapsed_loops"), 1);
+    let function = function_named(&program, "digit_xor");
+    assert_eq!(natural_loop_count(function), 0);
+    assert_eq!(binary_op_count(function, MirBinaryOp::Div), 0);
+    assert_eq!(binary_op_count(function, MirBinaryOp::Rem), 0);
+    assert_eq!(
+        function.locals.len(),
+        before_locals,
+        "the summary should reuse dead loop temporaries"
+    );
+    verify(&program, "branchy signed digit xor rewrite");
 }
 
 #[test]
@@ -268,11 +303,12 @@ fn digit_reference(mut lhs: i32, mut rhs: i32, rounds: usize, op: DigitOp) -> i3
     let mut result = 0i32;
     let mut power = 1i32;
     for _ in 0..rounds {
-        let lhs_bit = lhs % 2 == 1;
-        let rhs_bit = rhs % 2 == 1;
+        let lhs_digit = lhs % 2;
+        let rhs_digit = rhs % 2;
         let selected = match op {
-            DigitOp::And => lhs_bit && rhs_bit,
-            DigitOp::Or => lhs_bit || rhs_bit,
+            DigitOp::And => lhs_digit == 1 && rhs_digit == 1,
+            DigitOp::Or => lhs_digit == 1 || rhs_digit == 1,
+            DigitOp::Xor => lhs_digit != rhs_digit,
         };
         if selected {
             result = result.wrapping_add(power);
@@ -285,17 +321,56 @@ fn digit_reference(mut lhs: i32, mut rhs: i32, rounds: usize, op: DigitOp) -> i3
 }
 
 fn digit_closed_form(lhs: i32, rhs: i32, rounds: usize, op: DigitOp) -> i32 {
-    let lhs = if lhs >= 0 { lhs } else { 0 };
-    let rhs = if rhs >= 0 { rhs } else { 0 };
     let result = match op {
-        DigitOp::And => lhs & rhs,
-        DigitOp::Or => lhs | rhs,
+        DigitOp::And => lhs.max(0) & rhs.max(0),
+        DigitOp::Or => lhs.max(0) | rhs.max(0),
+        DigitOp::Xor => {
+            let lhs_sign = lhs >> 31;
+            let rhs_sign = rhs >> 31;
+            let lhs_magnitude = (lhs ^ lhs_sign).wrapping_sub(lhs_sign);
+            let rhs_magnitude = (rhs ^ rhs_sign).wrapping_sub(rhs_sign);
+            if lhs_sign == rhs_sign {
+                lhs_magnitude ^ rhs_magnitude
+            } else {
+                lhs_magnitude | rhs_magnitude
+            }
+        }
     };
     if rounds >= 32 {
         result
     } else {
         result & ((1u32 << rounds as u32) - 1) as i32
     }
+}
+
+fn digit_xor_source(rounds: i32) -> String {
+    format!(
+        r#"
+int digit_xor(int a, int b) {{
+    int bit_a;
+    int bit_b;
+    int len = {rounds};
+    int result = 0;
+    int power = 1;
+    while (len) {{
+        bit_a = a % 2;
+        bit_b = b % 2;
+        a = a / 2;
+        b = b / 2;
+        if (bit_a != bit_b) {{
+            result = result + power;
+        }}
+        power = power * 2;
+        len = len - 1;
+    }}
+    return result;
+}}
+
+int main() {{
+    return digit_xor(-17, 9);
+}}
+"#
+    )
 }
 
 fn digit_source(rounds: i32, expose_lhs: bool) -> String {

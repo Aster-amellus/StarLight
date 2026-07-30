@@ -1,4 +1,5 @@
 use crate::hir::{ConstValue, ScalarType};
+use crate::mir::analysis::{Cfg, DominatorTree};
 use crate::mir::core::expr::resolve_i32_comparison;
 use crate::mir::core::visit::reaching_local_rvalue;
 use crate::mir::{
@@ -184,9 +185,21 @@ impl RangeState {
     }
 
     fn join_into(&mut self, incoming: &Self) -> bool {
+        self.merge_into(incoming, false)
+    }
+
+    fn widen_into(&mut self, incoming: &Self) -> bool {
+        self.merge_into(incoming, true)
+    }
+
+    fn merge_into(&mut self, incoming: &Self, widen: bool) -> bool {
         let mut changed = false;
         for (current, incoming) in self.locals.iter_mut().zip(incoming.locals.iter().copied()) {
-            let next = join_local_fact(*current, incoming);
+            let next = if widen {
+                widen_local_fact(*current, incoming)
+            } else {
+                join_local_fact(*current, incoming)
+            };
             if next != *current {
                 *current = next;
                 changed = true;
@@ -359,6 +372,22 @@ fn join_local_fact(current: IntRangeFact, incoming: IntRangeFact) -> IntRangeFac
     }
 }
 
+fn widen_local_fact(current: IntRangeFact, incoming: IntRangeFact) -> IntRangeFact {
+    match (current, incoming) {
+        (IntRangeFact::Unknown, _) | (_, IntRangeFact::Unknown) => IntRangeFact::Unknown,
+        (
+            IntRangeFact::Range { min, max },
+            IntRangeFact::Range {
+                min: incoming_min,
+                max: incoming_max,
+            },
+        ) => IntRangeFact::Range {
+            min: if incoming_min < min { i32::MIN } else { min },
+            max: if incoming_max > max { i32::MAX } else { max },
+        },
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RangeFacts {
     in_states: Vec<Option<RangeState>>,
@@ -389,6 +418,8 @@ impl RangeFacts {
         in_states[entry_index] = Some(RangeState::with_trackable_locals(
             function_trackable_locals(function),
         ));
+        let cfg = Cfg::new(function);
+        let dominators = DominatorTree::new(function, &cfg);
         let mut worklist = vec![function.entry];
 
         while let Some(block_id) = worklist.pop() {
@@ -409,6 +440,13 @@ impl RangeFacts {
                     continue;
                 }
                 let changed = match &mut in_states[successor_index] {
+                    // PERF: A monotone recurrence such as `x += [0, 1]`
+                    // otherwise expands its interval one value per worklist
+                    // visit. Widen only dominance backedges; acyclic joins
+                    // retain the existing precise containment behavior.
+                    Some(current) if dominators.dominates(successor, block_id) => {
+                        current.widen_into(&successor_state)
+                    }
                     Some(current) => current.join_into(&successor_state),
                     slot @ None => {
                         *slot = Some(successor_state);
@@ -996,6 +1034,25 @@ fn operand_const_i32(operand: &Operand) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn range_state_widens_monotone_backedge_recurrence() {
+        let local = LocalId::from_raw(0);
+        let mut header = RangeState::unknown(1);
+        header.locals[0] = IntRangeFact::Range { min: 0, max: 0 };
+        let mut backedge = RangeState::unknown(1);
+        backedge.locals[0] = IntRangeFact::Range { min: 0, max: 1 };
+
+        assert!(header.widen_into(&backedge));
+        assert_eq!(
+            header.local_fact(local),
+            IntRangeFact::Range {
+                min: 0,
+                max: i32::MAX,
+            }
+        );
+        assert!(!header.widen_into(&backedge));
+    }
 
     #[test]
     fn range_state_join_preserves_pathwise_address_exposure() {

@@ -14,7 +14,7 @@ use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::{PassCounters, rejection_reasons};
 use crate::mir::passes::framework::{AnalysisSnapshot, AnalysisUsage, ChangeSet, PassInfo};
 use crate::mir::{
-    BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, Operand, Terminator,
+    BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, Operand, Statement, Terminator,
 };
 
 /// Summarizes a fixed-trip signed binary-digit fold as one i32 expression.
@@ -61,6 +61,7 @@ impl MirPass for LoopBitwiseDigitReduction {
 enum DigitOp {
     And,
     Or,
+    Xor,
 }
 
 impl DigitOp {
@@ -68,6 +69,7 @@ impl DigitOp {
         match self {
             Self::And => MirBinaryOp::BitAnd,
             Self::Or => MirBinaryOp::BitOr,
+            Self::Xor => MirBinaryOp::BitXor,
         }
     }
 }
@@ -258,7 +260,7 @@ fn match_accumulator(transfer: &ScalarBlockTransfer, accumulator: LocalId) -> Op
         .find_map(|(power_value, mask)| {
             let power = transfer.input(power_value)?;
             let combined = transfer.unary(mask, crate::mir::MirUnaryOp::Neg)?;
-            let (op, lhs_predicate, rhs_predicate) = match transfer.value(combined) {
+            let (op, lhs, rhs) = match transfer.value(combined) {
                 ScalarValue::Binary {
                     op: MirBinaryOp::BitAnd,
                     lhs,
@@ -269,10 +271,23 @@ fn match_accumulator(transfer: &ScalarBlockTransfer, accumulator: LocalId) -> Op
                     lhs,
                     rhs,
                 } => (DigitOp::Or, lhs, rhs),
+                ScalarValue::Binary {
+                    op: MirBinaryOp::Ne,
+                    lhs,
+                    rhs,
+                } => (DigitOp::Xor, lhs, rhs),
                 _ => return None,
             };
-            let lhs = match_digit_predicate(transfer, lhs_predicate)?;
-            let rhs = match_digit_predicate(transfer, rhs_predicate)?;
+            let (lhs, rhs) = match op {
+                DigitOp::And | DigitOp::Or => (
+                    match_digit_predicate(transfer, lhs)?,
+                    match_digit_predicate(transfer, rhs)?,
+                ),
+                DigitOp::Xor => (
+                    match_digit_remainder(transfer, lhs)?,
+                    match_digit_remainder(transfer, rhs)?,
+                ),
+            };
             if lhs == rhs
                 || [lhs, rhs, accumulator].contains(&power)
                 || !is_shift_recurrence(transfer, power)
@@ -289,6 +304,14 @@ fn match_accumulator(transfer: &ScalarBlockTransfer, accumulator: LocalId) -> Op
                 power,
             })
         })
+}
+
+fn match_digit_remainder(
+    transfer: &ScalarBlockTransfer,
+    remainder: ScalarValueId,
+) -> Option<LocalId> {
+    let (input, radix) = transfer.binary(remainder, MirBinaryOp::Rem)?;
+    (transfer.constant(radix) == Some(2)).then(|| transfer.input(input))?
 }
 
 fn match_digit_predicate(
@@ -369,40 +392,52 @@ fn prove_candidate(
 }
 
 fn apply_candidate(function: &mut MirFunction, candidate: &Candidate) -> Result<(), CompileError> {
-    let mut statements = Vec::with_capacity(8);
-    for input in [candidate.lhs, candidate.rhs] {
+    let lhs = candidate.lhs;
+    let rhs = candidate.rhs;
+    let accumulator = candidate.accumulator;
+    let power = candidate.power;
+    let mut statements = Vec::with_capacity(12);
+    if candidate.op == DigitOp::Xor {
+        // PERF: Replace `rounds` executions of two signed div/rem recurrences
+        // and a conditional update with eleven total i32 ALU operations.
         statements.extend([
-            assign_i32_binary(
-                candidate.power,
-                MirBinaryOp::Shr,
-                copy_local(input),
-                const_i32(31),
-            ),
-            assign_i32_binary(
-                candidate.power,
-                MirBinaryOp::BitXor,
-                copy_local(candidate.power),
-                const_i32(-1),
-            ),
-            assign_i32_binary(
-                input,
-                MirBinaryOp::BitAnd,
-                copy_local(input),
-                copy_local(candidate.power),
+            local_binary(power, MirBinaryOp::Shr, lhs, const_i32(31)),
+            local_binary(lhs, MirBinaryOp::BitXor, lhs, copy_local(power)),
+            local_binary(lhs, MirBinaryOp::Sub, lhs, copy_local(power)),
+            local_binary(accumulator, MirBinaryOp::Shr, rhs, const_i32(31)),
+            local_binary(rhs, MirBinaryOp::BitXor, rhs, copy_local(accumulator)),
+            local_binary(rhs, MirBinaryOp::Sub, rhs, copy_local(accumulator)),
+            local_binary(power, MirBinaryOp::BitXor, power, copy_local(accumulator)),
+            local_binary(accumulator, MirBinaryOp::BitXor, lhs, copy_local(rhs)),
+            local_binary(lhs, MirBinaryOp::BitAnd, lhs, copy_local(rhs)),
+            local_binary(lhs, MirBinaryOp::BitAnd, lhs, copy_local(power)),
+            local_binary(
+                accumulator,
+                MirBinaryOp::BitOr,
+                accumulator,
+                copy_local(lhs),
             ),
         ]);
+    } else {
+        for input in [lhs, rhs] {
+            statements.extend([
+                local_binary(power, MirBinaryOp::Shr, input, const_i32(31)),
+                local_binary(power, MirBinaryOp::BitXor, power, const_i32(-1)),
+                local_binary(input, MirBinaryOp::BitAnd, input, copy_local(power)),
+            ]);
+        }
+        statements.push(local_binary(
+            accumulator,
+            candidate.op.mir_op(),
+            lhs,
+            copy_local(rhs),
+        ));
     }
-    statements.push(assign_i32_binary(
-        candidate.accumulator,
-        candidate.op.mir_op(),
-        copy_local(candidate.lhs),
-        copy_local(candidate.rhs),
-    ));
     if candidate.rounds < I32_DIGITS {
-        statements.push(assign_i32_binary(
-            candidate.accumulator,
+        statements.push(local_binary(
+            accumulator,
             MirBinaryOp::BitAnd,
-            copy_local(candidate.accumulator),
+            accumulator,
             const_i32(((1u32 << candidate.rounds as u32) - 1) as i32),
         ));
     }
@@ -433,6 +468,10 @@ fn apply_candidate(function: &mut MirFunction, candidate: &Candidate) -> Result<
         block.terminator = Terminator::Unreachable;
     }
     Ok(())
+}
+
+fn local_binary(destination: LocalId, op: MirBinaryOp, lhs: LocalId, rhs: Operand) -> Statement {
+    assign_i32_binary(destination, op, copy_local(lhs), rhs)
 }
 
 fn has_structural_candidate(function: &MirFunction) -> bool {

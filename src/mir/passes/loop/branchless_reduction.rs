@@ -4,7 +4,7 @@ use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::Cfg;
 use crate::mir::analysis::alias::explicitly_addressed_locals;
-use crate::mir::core::expr::{binary_i32, copied_local, copy_local, unary_i32};
+use crate::mir::core::expr::{binary_i32, const_i32, copied_local, copy_local, unary_i32};
 use crate::mir::core::liveness::LocalLiveness;
 use crate::mir::core::visit::LocalAccessCounts;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
@@ -16,10 +16,10 @@ use crate::mir::{
     MirUnaryOp, Operand, Place, Rvalue, Statement, Terminator,
 };
 
-/// If-converts a strict two-condition integer reduction inside a natural loop.
+/// If-converts a strict conditional integer reduction inside a natural loop.
 ///
-/// The accepted CFG is either `p && q` or `p || q`, with a single conditional
-/// `acc += value` update. Both predicates must already be pure i32 comparisons.
+/// The accepted predicate is one pure i32 comparison, or the short-circuit
+/// form `p && q` / `p || q`, with a single conditional `acc += value` update.
 /// This intentionally does not speculate loads, calls, division, or arbitrary
 /// branch bodies.
 pub struct LoopBranchlessReduction;
@@ -93,21 +93,49 @@ rejection_reasons! {
 
 #[derive(Clone)]
 struct Candidate {
-    kind: ShortCircuitKind,
     first: BasicBlockId,
-    second: BasicBlockId,
     update: BasicBlockId,
     join: BasicBlockId,
-    first_condition: LocalId,
-    second_condition: LocalId,
-    second_comparison: Statement,
+    predicate: Predicate,
     accumulator: LocalId,
     contribution: Operand,
 }
 
 impl Candidate {
-    fn blocks(&self) -> [BasicBlockId; 4] {
-        [self.first, self.second, self.update, self.join]
+    fn blocks(&self) -> Vec<BasicBlockId> {
+        std::iter::once(self.first)
+            .chain(self.predicate.extra_blocks())
+            .chain([self.update, self.join])
+            .collect()
+    }
+
+    fn removed_branches(&self) -> usize {
+        1 + self.predicate.extra_blocks().count()
+    }
+}
+
+#[derive(Clone)]
+enum Predicate {
+    Direct {
+        condition: LocalId,
+        update_on_true: bool,
+    },
+    ShortCircuit {
+        kind: ShortCircuitKind,
+        second: BasicBlockId,
+        first_condition: LocalId,
+        second_condition: LocalId,
+        second_comparison: Statement,
+    },
+}
+
+impl Predicate {
+    fn extra_blocks(&self) -> impl Iterator<Item = BasicBlockId> {
+        match self {
+            Self::Direct { .. } => None,
+            Self::ShortCircuit { second, .. } => Some(*second),
+        }
+        .into_iter()
     }
 }
 
@@ -151,7 +179,7 @@ fn optimize_function(
         blocks.sort_by_key(|block| block.raw());
 
         for first in blocks {
-            if !is_two_level_candidate_head(function, first) || !seen_heads.insert(first) {
+            if !is_candidate_head(function, first) || !seen_heads.insert(first) {
                 continue;
             }
             counters.inc("candidates_seen");
@@ -209,9 +237,10 @@ fn optimize_function(
     }
 
     for candidate in candidates {
+        let removed_branches = candidate.removed_branches();
         apply_candidate(function, candidate)?;
         counters.inc("rewrites");
-        counters.add("branches_removed", 2);
+        counters.add("branches_removed", removed_branches);
     }
     Ok(ChangeSet::cfg().union(ChangeSet::locals()))
 }
@@ -221,12 +250,12 @@ fn has_structural_candidate(function: &MirFunction) -> bool {
     let counts = LocalAccessCounts::analyze(function);
     let address_taken = explicitly_addressed_locals(function);
     function.blocks.iter().any(|(first, _)| {
-        is_two_level_candidate_head(function, first)
+        is_candidate_head(function, first)
             && match_structural_candidate(function, &cfg, &address_taken, &counts, first).is_ok()
     })
 }
 
-fn is_two_level_candidate_head(function: &MirFunction, first: BasicBlockId) -> bool {
+fn is_candidate_head(function: &MirFunction, first: BasicBlockId) -> bool {
     let Some(BasicBlock {
         terminator:
             Terminator::SwitchBool {
@@ -239,11 +268,16 @@ fn is_two_level_candidate_head(function: &MirFunction, first: BasicBlockId) -> b
     else {
         return false;
     };
-    [*false_target, *true_target].iter().any(|target| {
+    let targets = [*false_target, *true_target];
+    targets.iter().any(|target| {
         function
             .blocks
             .get(*target)
             .is_some_and(|block| matches!(block.terminator, Terminator::SwitchBool { .. }))
+    }) || targets.into_iter().any(|update| {
+        function.blocks.get(update).is_some_and(
+            |block| matches!(block.terminator, Terminator::Goto(join) if targets.contains(&join)),
+        )
     })
 }
 
@@ -282,6 +316,77 @@ fn match_candidate(
 }
 
 fn match_structural_candidate(
+    function: &MirFunction,
+    cfg: &Cfg,
+    address_taken: &HashSet<LocalId>,
+    counts: &LocalAccessCounts,
+    first: BasicBlockId,
+) -> Result<Candidate, Reject> {
+    match match_direct_candidate(function, cfg, address_taken, counts, first) {
+        Ok(candidate) => Ok(candidate),
+        Err(Reject::ControlShape) => {
+            match_short_circuit_candidate(function, cfg, address_taken, counts, first)
+        }
+        Err(reject) => Err(reject),
+    }
+}
+
+fn match_direct_candidate(
+    function: &MirFunction,
+    cfg: &Cfg,
+    address_taken: &HashSet<LocalId>,
+    counts: &LocalAccessCounts,
+    first: BasicBlockId,
+) -> Result<Candidate, Reject> {
+    let first_block = function.blocks.get(first).ok_or(Reject::ControlShape)?;
+    let Terminator::SwitchBool {
+        discr,
+        false_target,
+        true_target,
+    } = &first_block.terminator
+    else {
+        return Err(Reject::ControlShape);
+    };
+    let (update, join, update_on_true) =
+        if goto_target(function, *true_target) == Some(*false_target) {
+            (*true_target, *false_target, true)
+        } else if goto_target(function, *false_target) == Some(*true_target) {
+            (*false_target, *true_target, false)
+        } else {
+            return Err(Reject::ControlShape);
+        };
+    if [first, update, join]
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .len()
+        != 3
+        || !has_exact_predecessors(cfg, update, &[first])
+        || !has_exact_predecessors(cfg, join, &[first, update])
+    {
+        return Err(Reject::ControlShape);
+    }
+    let condition = match_fresh_comparison(function, first_block.statements.last(), discr, counts)?;
+    let update_block = function.blocks.get(update).ok_or(Reject::ControlShape)?;
+    let reduction = match_reduction(function, update_block, counts)?;
+    if !is_promotable_i32_local(function, reduction.accumulator)
+        || address_taken.contains(&reduction.accumulator)
+    {
+        return Err(Reject::AddressTaken);
+    }
+    Ok(Candidate {
+        first,
+        update,
+        join,
+        predicate: Predicate::Direct {
+            condition,
+            update_on_true,
+        },
+        accumulator: reduction.accumulator,
+        contribution: reduction.contribution,
+    })
+}
+
+fn match_short_circuit_candidate(
     function: &MirFunction,
     cfg: &Cfg,
     address_taken: &HashSet<LocalId>,
@@ -372,20 +477,29 @@ fn match_structural_candidate(
         && !address_taken.contains(&reduction.accumulator)
     {
         Ok(Candidate {
-            kind,
             first,
-            second,
             update,
             join,
-            first_condition,
-            second_condition,
-            second_comparison: second_comparison.clone(),
+            predicate: Predicate::ShortCircuit {
+                kind,
+                second,
+                first_condition,
+                second_condition,
+                second_comparison: second_comparison.clone(),
+            },
             accumulator: reduction.accumulator,
             contribution: reduction.contribution,
         })
     } else {
         Err(Reject::AddressTaken)
     }
+}
+
+fn goto_target(function: &MirFunction, block: BasicBlockId) -> Option<BasicBlockId> {
+    let Terminator::Goto(target) = function.blocks.get(block)?.terminator else {
+        return None;
+    };
+    Some(target)
 }
 
 fn is_promotable_i32_local(function: &MirFunction, local: LocalId) -> bool {
@@ -544,50 +658,82 @@ fn reduction_from_add(
 }
 
 fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(), CompileError> {
-    let combined = function.push_named_temp(".branchless.predicate", MirType::I32);
+    let Candidate {
+        first,
+        update,
+        join,
+        predicate,
+        accumulator,
+        contribution,
+    } = candidate;
     let mask = function.push_named_temp(".branchless.mask", MirType::I32);
     let selected = function.push_named_temp(".branchless.value", MirType::I32);
-    let Some(first) = function.blocks.get_mut(candidate.first) else {
+    let combined = matches!(&predicate, Predicate::ShortCircuit { .. })
+        .then(|| function.push_named_temp(".branchless.predicate", MirType::I32));
+    let Some(first_block) = function.blocks.get_mut(first) else {
         return Err(CompileError::new(
             "internal error: missing branchless-reduction head block",
         ));
     };
 
-    // The second comparison is the only speculated operation. The matcher
-    // proves it is an i32 local/constant comparison, so it has no side effect,
-    // memory access, or trap. Both comparison results are exactly 0 or 1.
-    first.statements.push(candidate.second_comparison);
-    first.statements.push(Statement::Assign {
-        place: Place::Local(combined),
-        rvalue: binary_i32(
-            candidate.kind.combine_op(),
-            copy_local(candidate.first_condition),
-            copy_local(candidate.second_condition),
-        ),
-    });
-    first.statements.push(Statement::Assign {
+    let (mask_value, extra_dead_block) = match predicate {
+        Predicate::Direct {
+            condition,
+            update_on_true,
+        } => {
+            let value = if update_on_true {
+                unary_i32(MirUnaryOp::Neg, copy_local(condition))
+            } else {
+                binary_i32(MirBinaryOp::Sub, copy_local(condition), const_i32(1))
+            };
+            (value, None)
+        }
+        Predicate::ShortCircuit {
+            kind,
+            second,
+            first_condition,
+            second_condition,
+            second_comparison,
+        } => {
+            let combined = combined.ok_or_else(|| {
+                CompileError::new("internal error: missing branchless predicate temporary")
+            })?;
+            // The second comparison is the only speculated operation. The
+            // matcher proves it has no side effect, memory access, or trap.
+            first_block.statements.push(second_comparison);
+            first_block.statements.push(Statement::Assign {
+                place: Place::Local(combined),
+                rvalue: binary_i32(
+                    kind.combine_op(),
+                    copy_local(first_condition),
+                    copy_local(second_condition),
+                ),
+            });
+            (
+                unary_i32(MirUnaryOp::Neg, copy_local(combined)),
+                Some(second),
+            )
+        }
+    };
+    first_block.statements.push(Statement::Assign {
         place: Place::Local(mask),
-        rvalue: unary_i32(MirUnaryOp::Neg, copy_local(combined)),
+        rvalue: mask_value,
     });
-    first.statements.push(Statement::Assign {
+    first_block.statements.push(Statement::Assign {
         place: Place::Local(selected),
-        rvalue: binary_i32(
-            MirBinaryOp::BitAnd,
-            candidate.contribution,
-            copy_local(mask),
-        ),
+        rvalue: binary_i32(MirBinaryOp::BitAnd, contribution, copy_local(mask)),
     });
-    first.statements.push(Statement::Assign {
-        place: Place::Local(candidate.accumulator),
+    first_block.statements.push(Statement::Assign {
+        place: Place::Local(accumulator),
         rvalue: binary_i32(
             MirBinaryOp::Add,
-            copy_local(candidate.accumulator),
+            copy_local(accumulator),
             copy_local(selected),
         ),
     });
-    first.terminator = Terminator::Goto(candidate.join);
+    first_block.terminator = Terminator::Goto(join);
 
-    // PERF: The conditional branch pair is replaced by a fixed mask chain.
+    // PERF: The conditional branch path is replaced by a fixed mask chain.
     // On huffman-01/02/03, a 5x5 QEMU SysY-time on/off run reduced mean time
     // from 91.355 ms to 82.218 ms with no spill, reload, store, or frame growth;
     // the accepted code-size cost was 106 bytes across four rewritten loops.
@@ -595,7 +741,7 @@ fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(
     // no remaining entry after redirecting `first`. Clear them now so later
     // loop analyses never observe duplicate definitions; SimplifyCfg removes
     // the unreachable arena entries after the remaining loop transforms.
-    for dead_block in [candidate.second, candidate.update] {
+    for dead_block in extra_dead_block.into_iter().chain([update]) {
         let Some(block) = function.blocks.get_mut(dead_block) else {
             return Err(CompileError::new(
                 "internal error: missing branchless-reduction dead block",
