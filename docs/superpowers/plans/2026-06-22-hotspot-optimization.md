@@ -943,6 +943,49 @@ Validation:
   `955c07b`;
 - production Rust falls from `53689` to `53311` `cloc` code lines.
 
+## Scalar-global Promotion Retirement Admission
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct attribution
+baseline for this stage is `e9952aa refactor(mir): share jammed loop control`.
+
+1. **Target metric.** Reduce stable compiler complexity without a measurable
+   loss on the 60 performance cases. The concrete target is to remove the
+   1,281-line scalar-global seed/guard/commit CFG rewriter if its isolated
+   runtime contribution is below QEMU noise.
+2. **Baseline command and result.** The current release compiler was run on all
+   60 performance inputs with and without
+   `STARLIGHT_DISABLE_LOOP_GLOBAL_PROMOTION=1`. Static ablation changed 15
+   assemblies: the three `03_sort`, `conv2d`, `crypto`, `fft`, and `huffman`
+   variants.
+3. **Hot-path evidence.** Only those 15 changed inputs were admitted to timing.
+   Each completed with the expected oracle in all measurement runs.
+4. **Cost model.** Promotion removes loop loads and stores but extends a scalar
+   live range across the loop, adds seed/writeback control, and can increase
+   register pressure and static code. It also existed mainly as a shape
+   producer for other transforms rather than as shared MemorySSA or loop-form
+   infrastructure.
+5. **Expected upper bound.** In baseline / disabled / baseline order, with one
+   warmup and three QEMU samples per run, the disabled SysY median relative to
+   the mean of the surrounding baselines ranged from `-0.86%` to `+0.38%`.
+   No family showed a repeatable improvement attributable to promotion.
+6. **Correctness risks.** Removing the pass can expose stale pipeline-order
+   assumptions and removes an incidental path that first converted a global
+   modular recurrence into a local one. The latter had no admitted benchmark
+   benefit; the retained SCEV-based local recurrence transform and its legality
+   tests remain unchanged.
+7. **Benchmark protocol.** After deletion, all 60 performance inputs are
+   compiled with MIR, SSA, and LIR verification. Their assemblies are compared
+   byte-for-byte with the `e9952aa` compiler's explicit-disable outputs.
+   Functional and h_functional Docker suites provide end-to-end oracles.
+8. **Abort condition.** Restore the pass if deletion changes any assembly
+   relative to the explicit-disable group, fails a verifier or oracle, or if a
+   repeatable family-level loss emerges above benchmark noise.
+
+The retirement passes its gate: all Rust tests pass, Docker functional and
+h_functional pass `100/100` and `40/40`, all 60 verifier-enabled performance
+compilations pass, and every assembly matches the explicit-disable group.
+Production Rust falls from `52,287` to `51,157` `cloc` code lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:

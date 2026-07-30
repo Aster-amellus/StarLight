@@ -562,3 +562,16 @@ invariance from a whole-function scan. All 43 focused ASR tests, the full test
 suite, and all 60 verifier-enabled performance cases pass; assemblies and pass
 counters match `afa5ae9`. Production Rust is 52,319 code lines by `cloc`, 162
 below the direct baseline.
+
+The scalar-global promotion retirement tranche removes the stable pass, its
+pipeline wiring, and its dedicated seed/guard/commit CFG test machinery.
+Current-baseline static ablation found assembly changes in 15 of 60 performance
+inputs. Those 15 inputs were then measured in baseline / disabled / baseline
+order with one warmup and three QEMU samples per run; all outputs matched their
+oracles, while the disabled SysY median relative to the mean of the surrounding
+baselines ranged only from `-0.86%` to `+0.38%`. That is benchmark noise, not
+evidence for maintaining a 1,281-line transform that also increased static
+code. Read-only scalar-global reuse remains in `LoopGlobalValueHoist`, and
+dominance-qualified memory reuse remains in the MemorySSA cleanup passes.
+This isolated result supersedes earlier combined A/B attribution involving
+promotion and Machine LICM.

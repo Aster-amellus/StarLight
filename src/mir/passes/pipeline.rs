@@ -1,7 +1,7 @@
 use crate::mir::passes::{
     MirPass, bounded_power_ladder, call_cse, cfg, const_fold, dead_store, defer_zero_init,
     dominated_load_cse, function_dce, global_initializer_store_elim, inline_small,
-    load_materialize, load_store, loop_bitwise_digit_reduction, loop_global_promotion, loop_group,
+    load_materialize, load_store, loop_bitwise_digit_reduction, loop_group,
     loop_modular_recurrence, loop_overwrite, loop_repeat_overwrite, loop_simplify, tail_recursion,
     update_store, zero_init_loop,
 };
@@ -74,24 +74,19 @@ fn loop_pipeline() -> Vec<Box<dyn MirPass>> {
     vec![
         Box::new(loop_group::LoopOptimizerPipeline),
         // PERF: The loop fixed point first exposes the exact branchless
-        // two-block digit recurrence. Collapse it before later global
-        // promotion loses the entry values that define the closed form.
+        // two-block digit recurrence while its entry values still define the
+        // closed form.
         Box::new(loop_bitwise_digit_reduction::LoopBitwiseDigitReduction),
         // PERF: Closed-form loop replacement can shrink a previously
         // oversized helper below InlineSmall's existing bounded growth gates.
         // Remove its dead recurrence blocks before cloning, then expose the
-        // complete caller memory region while global promotion can still keep
-        // one scalar-global key live through the surrounding loop.
+        // complete caller CFG for the remaining loop consumers.
         Box::new(cfg::SimplifyCfg),
         Box::new(inline_small::InlineSmall),
         // Late inlining can expose new loops after the loop optimizer's
-        // internal canonicalization. Re-establish the structural contract at
-        // the point where global promotion consumes it.
+        // internal canonicalization. Recursive guard inlining consumes exact
+        // counted control, so re-establish the structural contract first.
         Box::new(loop_simplify::LoopSimplify),
-        // PERF: Global promotion has a deliberate one-key-per-function pressure
-        // cap. Running it once outside the loop fixed point prevents round two
-        // from extending a second global live range through the same loop.
-        Box::new(loop_global_promotion::LoopScalarGlobalPromotion),
         // Only a proven multi-trip, must-execute loop call receives entry guards.
         Box::new(inline_small::InlineRecursiveGuards),
     ]
@@ -107,9 +102,8 @@ fn late_cleanup() -> Vec<Box<dyn MirPass>> {
         Box::new(inline_small::InlineSmall),
         Box::new(function_dce::FunctionDce),
         Box::new(cfg::SimplifyCfg),
-        // Global scalar promotion temporarily leaves the old header bypassed.
-        // This late CFG fold exposes the stable one-block recurrence consumed
-        // here; running earlier would miss it in LoopInfo.
+        // Late inlining can leave the old header bypassed. This CFG fold
+        // exposes the stable one-block recurrence consumed here.
         Box::new(loop_modular_recurrence::LoopModularRecurrenceCollapse),
         Box::new(loop_group::ScalarCleanupPipeline),
         // PERF: Loop lowering and scalar cleanup make equivalent dynamic

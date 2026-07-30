@@ -39,8 +39,6 @@ pub mod loop_branchless_reduction;
 #[path = "loop/carried_store_forwarding.rs"]
 pub mod loop_carried_store_forwarding;
 pub mod loop_global;
-#[path = "loop/global_scalar_promotion.rs"]
-pub mod loop_global_promotion;
 pub mod loop_group;
 #[path = "loop/modular_recurrence_collapse.rs"]
 pub mod loop_modular_recurrence;

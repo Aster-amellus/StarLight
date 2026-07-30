@@ -679,14 +679,12 @@ liveness 估算 preheader、body 和 split latch 的整数/浮点 peak pressure�
 `STARLIGHT_MACHINE_LOOP_STATS` 会输出候选、hoist 和 CFG/preheader/call/use-order/
 pressure 拒绝计数，最终 spill/reload/remat 仍是收益接受门。
 
-`crypto-1` 的冻结联合 A/B 说明两个边界必须配套：global promotion 把 RNG state 的
-每轮 `lw+sw` 变成入环前 seed 和退出后 writeback，而 split-latch Machine LICM 把因此
-暴露在 copy latch 形状中的 `131071` 与 `32000` materialization 移回 preheader，避免
-抵消 memory 收益。最终热循环从 23 条/76B 降为 21 条/72B；buffer store 保留，frame
-仍为 688B，callee-save 集不变，GreedyRA 两边均为零 spill/reload/store/remat/split。
-在 1 次预热加 5 次 QEMU SysY 内部计时中，中位数从 0.071874s 降到 0.065407s
-（时间 -9.00%，吞吐 +9.89%），两组 spread 分别为 0.384% 与 1.775%；输出通过
-expected oracle。该数字只作为 BOOM v3 前的定向迭代证据，不外推到其他 workload。
+历史冻结联合 A/B 曾把 `crypto-1` 的改善共同归因于 scalar-global promotion 与
+split-latch Machine LICM；该实验没有隔离两个 pass，已经不能作为保留 promotion
+的证据。当前 baseline 上对全部 15 个受 promotion 影响的 performance 样例做了
+baseline / disable / baseline 交替 QEMU 消融，禁用后的 SysY 中位数相对两侧
+baseline 均值只变化 `-0.86%..+0.38%`，落在本机噪声内。因此 stable pipeline
+已删除 promotion；Machine LICM 继续依据自身的通用合法性和独立汇编收益保留。
 
 在上述冻结联合 baseline 之上单独隔离 signed power-of-two lowering：
 `crypto-1` 的 `/131072` 不再物化跨环的 `131071`，`%256`、`%4`、
@@ -1058,42 +1056,11 @@ RISC-V backend: target-specific peephole and ABI lowering
   不变、结果是全函数单定义且未逃逸的标量 temp，并拒绝 unknown memory clobber、
   非纯 loop call 和循环外结果 use。命中后立即运行 `SimplifyCfg` 恢复 natural-loop
   形状；`STARLIGHT_DISABLE_LOOP_PURE_CALL_CSE` 可用于 on/off 二分；
-- `LoopScalarGlobalPromotion`：在 loop fixed point 之后每个函数最多选择一个
-  反复读写的 scalar global，把活动循环中的访问改为 loop-carried local。
-  late inlining 之后会先重新运行 `LoopSimplify`；promotion 只消费
-  `LoopSimplifyForm` 已证明的唯一 goto preheader、唯一结构 latch 和 dedicated
-  exits，不再自行创建 function-entry preheader 或维护第二套循环形状判断。
-  它与只读 global hoist 共享 `mir::core::visit` 中的直接 global operand
-  遍历；该遍历只替换值 operand 和地址下标，不会改写 assignment/call
-  destination 或 `AddressOf` 的 global 根。显式 `Load(Global)` 与 global
-  write 仍由 promotion 自己处理，使只读 hoist 不会因基础设施复用而扩大候选域。
-  对有短路退出的循环，它只克隆最多 6 个、16 条 statement 的纯 guard block，
-  在第一个支配所有目标访问的 read 处按需装载；只有证明退出前必经目标写的边
-  才进入原循环，clean/EOF 边保持直接退出，活动退出边按精确 edge slot 拆出
-  writeback。若 productive activation 内第一个目标 read 不晚于直接目标 write，
-  seed 可以放在所有进入该 activation 的 productive edge 上；这同时覆盖 1R+1W
-  recurrence 和不适合克隆 body 的 2R+1W 高复用形状。动态下标写即使保守推进
-  MemorySSA unknown channel，只要带精确 key 且 `AliasFacts` 证明其 base 与目标
-  global `NoAlias`，就不会阻止 promotion；MemorySSA 不完整、unknown-key clobber、
-  may-alias 访问、非 dedicated exit 或无法证明 write-before-exit 时仍跳过。
-  对 reset-style 循环，pass 还可以用循环内完整 direct scalar-global 定义作为 seed，
-  但 rvalue 必须是自包含常量。完整 MemorySSA 必须证明该定义前没有目标 read，定义
-  支配 latch 和所有目标访问；循环必须只有一个外部入口，productive path 的活动退出
-  仍按精确 edge slot 写回，而 zero-trip/clean edge 保持直接退出。由于 productive clone
-  经共享 bridge 初始化 local 后会回到原 header 并重放 guard，额外要求 guard 只含已有
-  有界纯表达式，且每个 guard-defined temp 在全函数唯一静态定义；guard 内 use 必须由该定义
-  支配，并在同块中严格晚于定义。这个 replay-stability 证明排除 `t = t + 1` 一类纯但
-  非幂等的 guard；非常量 seed、read-before-definition、非支配定义和不稳定 replay
-  全部保守拒绝。原定义改写为 local 初始化，只有 active exit 执行最终 global
-  writeback，因此不会把零次循环变成一次内存访问。边界统一采用上述
-  guarded/definition-seeded 证明；pass 不再针对 direct-global `MemoryPhi`、
-  单一 exit normalization 和可复用 preheader load 的组合形状维护另一套区域化
-  seed/commit 重写。后者只在三个 `conv2d` 样例各省一对循环外 load/store，却
-  显著扩大形状和 clobber 合法性代码。为暴露 helper 内存区域，
-  `LoopBitwiseDigitReduction` 后固定按 `SimplifyCfg -> InlineSmall ->
-  LoopSimplify -> LoopScalarGlobalPromotion` 排序：先删闭式折叠留下的死 CFG，
-  在既有增长门槛内内联，再恢复统一循环结构契约，最后执行仍受单 key 压力上限约束
-  的 promotion；
+- Scalar-global loop promotion 已从 stable pipeline 退役。对全部 15 个汇编
+  发生变化的 performance 样例做交替 QEMU 消融后，禁用它的 SysY 中位数仅变化
+  `-0.86%..+0.38%`；与此同时该 pass 增加静态代码并维护独立的
+  seed/guard/commit CFG rewriter。只读 global 复用继续由
+  `LoopGlobalValueHoist` 负责，精确的支配内存复用继续由 MemorySSA cleanup 负责。
 - `InlineRecursiveGuards` / `recursive-guard-partial-inlining`：只在大递归函数的
   入口存在至多 2 层、8 条 statement
   的直接 base-return guard 时，把 guard 克隆到已证明重复执行的自递归 call 前。
