@@ -905,6 +905,18 @@ fn scev_finds_normalized_counted_loop_control() {
     assert!(counted.has_forward_lt_guard());
     assert!(counted.has_exact_forward_lt_guard());
     assert!(counted.has_zero_start_unit_step());
+
+    let cfg = Cfg::new(&function);
+    let doms = DominatorTree::new(&function, &cfg);
+    let loops = LoopInfo::new(&function, &cfg, &doms);
+    let natural_loop = loops
+        .loops
+        .iter()
+        .find(|natural_loop| natural_loop.header == header)
+        .unwrap_or_else(|| panic!("missing natural loop"));
+    let form = LoopSimplifyForm::analyze(&function, &cfg, natural_loop)
+        .unwrap_or_else(|| panic!("missing loop-simplify form"));
+    assert!(counted.has_single_latch_body(&function, natural_loop, &form));
 }
 
 #[test]

@@ -157,17 +157,11 @@ fn discover_control(
 ) -> Option<LoopControl> {
     let form = LoopSimplifyForm::analyze(function, analyses.cfg(), natural_loop)?;
     let counted = analyses.counted_loop(function, natural_loop)?;
-    if natural_loop.blocks.len() != 2
-        || counted.header == counted.latch
-        || counted.body != counted.latch
+    if !counted.has_single_latch_body(function, natural_loop, &form)
         || !counted.body_on_true
         || counted.comparison_statement != 0
         || counted.condition_form != LoopConditionForm::Direct
         || !counted.guard_suffix_is_exact
-        || form.preheader() != counted.preheader
-        || form.header() != counted.header
-        || form.unique_plain_goto_latch(function) != Some(counted.latch)
-        || form.dedicated_exits() != [counted.exit]
         || !is_plain_i32_local(function, counted.condition)
     {
         return None;

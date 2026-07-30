@@ -390,6 +390,27 @@ pub fn match_accumulator_output_latch(
 }
 
 impl CountedLoop {
+    /// Returns whether this control is the complete body of a two-block
+    /// loop-simplify region whose body and structural latch are the same block.
+    ///
+    /// This is the common boundary required by transforms that summarize or
+    /// rotate one straight-line iteration. It proves no predicate, scalar, or
+    /// memory semantics beyond the counted control itself.
+    pub fn has_single_latch_body(
+        &self,
+        function: &MirFunction,
+        natural_loop: &NaturalLoop,
+        form: &LoopSimplifyForm,
+    ) -> bool {
+        natural_loop.blocks.len() == 2
+            && self.header != self.latch
+            && self.body == self.latch
+            && form.preheader() == self.preheader
+            && form.header() == self.header
+            && form.unique_plain_goto_latch(function) == Some(self.latch)
+            && form.dedicated_exits() == [self.exit]
+    }
+
     pub fn has_forward_lt_guard(&self) -> bool {
         self.original_predicate == MirBinaryOp::Lt && self.induction_on_lhs && self.body_on_true
     }

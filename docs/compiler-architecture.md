@@ -1122,6 +1122,10 @@ RISC-V backend: target-specific peephole and ABI lowering
   dominator 和 `LoopInfo`，path-induction merge 因而只读取重建后的 CFG。
   pass 对 CFG 规范化和 recurrence 下沉分别报告 CFG / scalar-value
   invalidation；
+- `CountedLoop::has_single_latch_body` 进一步统一“两块 loop-simplify region、
+  body 与 plain latch 相同、边界与唯一 dedicated exit 对齐”的严格查询。
+  state recurrence、bitwise digit reduction 与 carried-store forwarding 共享这项
+  控制事实，但各自继续证明 predicate、loop-closed scalar 与 memory legality；
 - `LoopTailExit`：只做结构化的空尾部控制流重定向。它消费共享
   `CountedLoop + SCEV` 提供的 header/body/latch/exit、`iv < bound` 和唯一 unit
   recurrence，要求 guard 为同一 induction 与循环不变量的严格比较，并确认纯

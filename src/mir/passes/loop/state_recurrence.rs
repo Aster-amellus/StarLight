@@ -104,17 +104,11 @@ fn optimize_function(
             counters.reject(Reject::Boundary);
             continue;
         };
-        if natural_loop.blocks.len() != 2
-            || control.header == control.latch
-            || control.body != control.latch
+        if !control.has_single_latch_body(function, natural_loop, &form)
             || control.condition_form != LoopConditionForm::Direct
             || control.comparison != control.condition
             || !control.has_exact_forward_lt_guard()
             || !control.has_zero_start_unit_step()
-            || form.preheader() != control.preheader
-            || form.header() != control.header
-            || form.unique_plain_goto_latch(function) != Some(control.latch)
-            || form.dedicated_exits() != [control.exit]
         {
             counters.reject(Reject::Control);
             continue;

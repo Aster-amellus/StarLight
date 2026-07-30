@@ -176,19 +176,8 @@ fn discover_candidate(
     form: &LoopSimplifyForm,
     exit_facts: &mut Option<LoopExitFacts>,
 ) -> Option<(Candidate, LoopValueContract)> {
-    let body = form.latch();
-    if natural_loop.blocks.len() != 2
-        || natural_loop.header == body
-        || form.unique_plain_goto_latch(function) != Some(body)
-    {
-        return None;
-    }
     let control = analyses.counted_loop(function, natural_loop)?;
-    if control.preheader != form.preheader()
-        || control.header != form.header()
-        || control.body != body
-        || control.latch != body
-        || form.dedicated_exits() != [control.exit]
+    if !control.has_single_latch_body(function, natural_loop, form)
         || control.original_predicate != MirBinaryOp::Ne
         || control.predicate != MirBinaryOp::Ne
         || !control.induction_on_lhs
@@ -208,6 +197,7 @@ fn discover_candidate(
     {
         return None;
     }
+    let body = control.latch;
     let transfer = ScalarBlockTransfer::analyze(function, function.blocks.get(body)?)?;
     let values = LoopExitFacts::get_or_compute(exit_facts, function, analyses.cfg())
         .contract(function, form.region(), form.header())
