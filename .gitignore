@@ -9,6 +9,7 @@ target/
 temp_result/
 docs/fpga-analysis/
 scripts/fpga-analysis/
-scripts/
+scripts/__pycache__/
+scripts/tests/__pycache__/
 arch_middle_and_backend/
 statics/

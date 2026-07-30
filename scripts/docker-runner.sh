@@ -5,6 +5,28 @@ shopt -s nullglob
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RISCV_ENV_LOADED=0
 
+refuse_existing_output() {
+  local output="$1"
+  if [[ -e "$output" ]]; then
+    echo "refusing to overwrite existing result directory: $output" >&2
+    return 2
+  fi
+  mkdir -p "$output"
+}
+
+sha256_file() {
+  sha256sum "$1" | awk '{print $1}'
+}
+
+repo_relative_path() {
+  local path="$1"
+  if [[ "$path" == "$ROOT"/* ]]; then
+    printf '%s\n' "${path#"$ROOT"/}"
+  else
+    printf '%s\n' "$path"
+  fi
+}
+
 usage() {
   cat <<'USAGE'
 usage: scripts/docker-runner.sh <all|check|functional|functional-nonfloat|neo-functional|bench|case> [args...]
@@ -235,17 +257,53 @@ is_float_related() {
 write_toolchain_report() {
   local out_root="$1"
   local default_opt="${2:-}"
-  mkdir -p "$out_root"
   ensure_riscv_env
+  local compiler_path="${COMPILER_BIN:-}"
+  local runtime_archive="$ROOT/compiler2025-main/libsysy_riscv.a"
+  local git_head="${STARLIGHT_GIT_HEAD:-$(git -C "$ROOT" rev-parse HEAD)}"
+  local git_status="${STARLIGHT_GIT_STATUS_SHORT:-}"
+  if [[ -z "${STARLIGHT_GIT_STATUS_SHORT+x}" ]]; then
+    if [[ -n "$(git -C "$ROOT" status --short)" ]]; then
+      git_status="dirty"
+    else
+      git_status="clean"
+    fi
+  fi
   {
-    printf 'compiler=%s\n' "${COMPILER_BIN:-cargo build --release}"
+    printf 'git_head=%s\n' "$git_head"
+    printf 'git_status_short=%s\n' "$git_status"
+    printf 'compiler_path=%s\n' "$compiler_path"
+    printf 'compiler_sha256=%s\n' "$(sha256_file "$compiler_path")"
+    printf 'rust_version=%s\n' "$(rustc --version)"
+    printf 'riscv_gcc_path=%s\n' "$RISCV_GCC"
+    printf 'riscv_gcc_version=%s\n' "$("$RISCV_GCC" --version | sed -n '1p')"
+    printf 'riscv_gcc_sha256=%s\n' "$(sha256_file "$RISCV_GCC")"
+    printf 'qemu_path=%s\n' "$QEMU_RISCV64"
+    printf 'qemu_version=%s\n' "$("$QEMU_RISCV64" --version | sed -n '1p')"
+    printf 'qemu_sha256=%s\n' "$(sha256_file "$QEMU_RISCV64")"
+    printf 'runtime_archive_path=%s\n' "$runtime_archive"
+    printf 'runtime_archive_sha256=%s\n' "$(sha256_file "$runtime_archive")"
+    printf 'docker_image_id=%s\n' "${STARLIGHT_DOCKER_IMAGE_ID:-host}"
     printf 'starlight_opt=%s\n' "$(compiler_opt_label "$default_opt")"
-    "$RISCV_GCC" --version | sed -n '1p'
-    "$QEMU_RISCV64" --version | sed -n '1p'
-    printf 'sysroot=%s\n' "$RISCV_SYSROOT"
     printf 'march=%s\n' "$RISCV_MARCH"
     printf 'mabi=%s\n' "$RISCV_MABI"
   } >"$out_root/toolchain.txt"
+}
+
+finish_toolchain_report() {
+  local out_root="$1"
+  local digest
+  # The protocol digest intentionally excludes candidate identity and selected
+  # population. It binds the runner/toolchain settings that must be identical
+  # when two immutable result directories are compared.
+  digest="$(
+    awk -F= '
+      $1 !~ /^(git_head|git_status_short|compiler_path|compiler_sha256|cases_dir|bench_case_filter|bench_skip_cases|functional_)/ {
+        print
+      }
+    ' "$out_root/toolchain.txt" | LC_ALL=C sort | sha256sum | awk '{print $1}'
+  )"
+  printf 'toolchain_protocol_sha256=%s\n' "$digest" >>"$out_root/toolchain.txt"
 }
 
 run_checks() {
@@ -324,7 +382,7 @@ run_functional() {
     sources_dir="$cases_dir/sources"
   fi
 
-  mkdir -p "$out_root"
+  refuse_existing_output "$out_root" || return $?
   ensure_compiler
   write_toolchain_report "$out_root"
   : >"$summary"
@@ -334,6 +392,23 @@ run_functional() {
     echo "no SysY cases found in $sources_dir" >&2
     exit 2
   fi
+
+  local population_file="$out_root/.functional-population"
+  local population_csv=""
+  local case_path
+  for case_path in "${case_paths[@]}"; do
+    basename "$case_path" .sy
+  done | sort >"$population_file"
+  population_csv="$(paste -sd, "$population_file")"
+  {
+    printf 'functional_cases_dir=%s\n' "$(repo_relative_path "$cases_dir")"
+    printf 'functional_case_filter=%s\n' "${FUNCTIONAL_CASES:-${CASES:-}}"
+    printf 'functional_population=%s\n' "$population_csv"
+    printf 'functional_population_count=%s\n' "${#case_paths[@]}"
+    printf 'functional_population_sha256=%s\n' "$(sha256_file "$population_file")"
+  } >>"$out_root/toolchain.txt"
+  finish_toolchain_report "$out_root"
+  rm "$population_file"
 
   for case_path in "${case_paths[@]}"; do
     local base
@@ -709,8 +784,8 @@ run_bench() {
     return $?
   fi
 
-  mkdir -p "$out_root"
-  printf 'baseline\tcase\tstatus\tgcc_sec\tstarlight_sec\tgcc_spread_pct\tstarlight_spread_pct\tscore\tgcc_asm\tstarlight_asm\tdiff\tcontest_score\n' >"$out_root/summary.tsv"
+  refuse_existing_output "$out_root" || return $?
+  printf 'baseline\tcase\tstatus\tgcc_sec\tstarlight_sec\tgcc_spread_pct\tstarlight_spread_pct\tscore\tgcc_asm\tstarlight_asm\tdiff\n' >"$out_root/summary.tsv"
 
   local failed=0
   for gcc_opt in "${gcc_opts[@]}"; do
@@ -728,6 +803,37 @@ run_bench() {
   if [[ "$failed" -ne 0 ]]; then
     return 1
   fi
+}
+
+run_compiler_timed() {
+  local report="$1"
+  local case_name="$2"
+  shift 2
+  local start_ns
+  local end_ns
+  local elapsed_ns
+  local status
+
+  start_ns="$(date +%s%N)"
+  set +e
+  "$@"
+  status=$?
+  set -e
+  end_ns="$(date +%s%N)"
+  elapsed_ns=$((end_ns - start_ns))
+  if [[ "$elapsed_ns" -le 0 ]]; then
+    elapsed_ns=1
+  fi
+  if [[ "$status" -eq 0 ]]; then
+    printf '%s\tPASS\t%s\t%.9f\n' \
+      "$case_name" "$elapsed_ns" "$(awk -v ns="$elapsed_ns" 'BEGIN { print ns / 1000000000 }')" \
+      >>"$report"
+  else
+    printf '%s\tFAIL\t%s\t%.9f\n' \
+      "$case_name" "$elapsed_ns" "$(awk -v ns="$elapsed_ns" 'BEGIN { print ns / 1000000000 }')" \
+      >>"$report"
+  fi
+  return "$status"
 }
 
 run_bench_once() {
@@ -748,8 +854,14 @@ run_bench_once() {
   local selected_cases="${BENCH_CASES:-${CASES:-}}"
   local case_count=0
   local case_max_score="NA"
+  local compile_report="$out_root/compile-times.tsv"
 
+  refuse_existing_output "$out_root" || return $?
   ensure_compiler
+  cp "$COMPILER_BIN" "$out_root/compiler.bin"
+  chmod 0755 "$out_root/compiler.bin"
+  COMPILER_BIN="$out_root/compiler.bin"
+  export COMPILER_BIN
   ensure_riscv_env
   ensure_runtime_lib
   write_toolchain_report "$out_root" "-O1"
@@ -762,6 +874,7 @@ run_bench_once() {
     printf 'bench_time_source=%s\n' "${BENCH_TIME_SOURCE:-wall}"
     printf 'bench_output_oracle=%s\n' "${BENCH_OUTPUT_ORACLE:-auto}"
     printf 'bench_profile=%s\n' "${STARLIGHT_BENCH_PROFILE:-local}"
+    printf 'bench_case_filter=%s\n' "$selected_cases"
     printf 'bench_skip_cases=%s\n' "${BENCH_SKIP_CASES:-}"
     printf 'timeout=%s\n' "${TIMEOUT:-60s}"
     printf 'gcc_opt=%s\n' "$gcc_opt"
@@ -772,7 +885,8 @@ run_bench_once() {
     opt_args+=("$opt")
   done < <(compiler_opt_args "-O1")
 
-  printf 'case\tstatus\tgcc_sec\tstarlight_sec\tgcc_spread_pct\tstarlight_spread_pct\tscore\tgcc_asm\tstarlight_asm\tdiff\tcontest_score\n' >"$summary"
+  printf 'case\tstatus\tgcc_sec\tstarlight_sec\tgcc_spread_pct\tstarlight_spread_pct\tscore\tgcc_asm\tstarlight_asm\tdiff\n' >"$summary"
+  printf 'case\tstatus\telapsed_ns\telapsed_sec\n' >"$compile_report"
 
   select_case_paths "$cases_dir" "$selected_cases" case_paths
   if [[ "${#case_paths[@]}" -eq 0 ]]; then
@@ -790,6 +904,7 @@ run_bench_once() {
     printf 'contest_score_case_max=%s\n' "$case_max_score"
     printf 'contest_score_formula=min(gcc_sec,starlight_sec)/starlight_sec*(100/contest_score_case_count)\n'
   } >>"$out_root/toolchain.txt"
+  finish_toolchain_report "$out_root"
 
   for case_path in "${skipped_case_paths[@]}"; do
     local base
@@ -854,7 +969,9 @@ run_bench_once() {
       status="GCC_COMPILE_FAIL"
     elif ! "$ROOT/scripts/riscv-link.sh" "$gcc_asm" "$gcc_elf" >"$gcc_dir/link.stdout" 2>"$gcc_dir/link.stderr"; then
       status="GCC_LINK_FAIL"
-    elif ! "$COMPILER_BIN" "$case_path" "${opt_args[@]}" -S -o "$starlight_asm" >"$starlight_dir/compile.stdout" 2>"$starlight_dir/compile.stderr"; then
+    elif ! run_compiler_timed "$compile_report" "$base" \
+      "$COMPILER_BIN" "$case_path" "${opt_args[@]}" -S -o "$starlight_asm" \
+      >"$starlight_dir/compile.stdout" 2>"$starlight_dir/compile.stderr"; then
       status="STARLIGHT_COMPILE_FAIL"
     elif ! "$ROOT/scripts/riscv-link.sh" "$starlight_asm" "$starlight_elf" >"$starlight_dir/link.stdout" 2>"$starlight_dir/link.stderr"; then
       status="STARLIGHT_LINK_FAIL"
@@ -933,7 +1050,7 @@ run_bench_once() {
     if [[ "$status" != "PASS" ]]; then
       fail_count=$((fail_count + 1))
     fi
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$base" "$status" "$gcc_sec" "$starlight_sec" "$gcc_spread_pct" "$starlight_spread_pct" "$score" "$gcc_asm" "$starlight_asm" "$diff_file" "$contest_score" | tee -a "$summary"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$base" "$status" "$gcc_sec" "$starlight_sec" "$gcc_spread_pct" "$starlight_spread_pct" "$score" "$gcc_asm" "$starlight_asm" "$diff_file" | tee -a "$summary"
   done
 
   local avg_score="NA"
@@ -944,8 +1061,8 @@ run_bench_once() {
   if [[ "$case_count" -gt 0 ]]; then
     contest_final_score="$(awk -v t="$contest_total_score" -v p="$precision" 'BEGIN { printf "%.*f", p, t }')"
   fi
-  printf 'AVERAGE\tSCORED_ONLY\tNA\tNA\tNA\tNA\t%s\tNA\tNA\tNA\tNA\n' "$avg_score" | tee -a "$summary"
-  printf 'TOTAL\tALL_CASES\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\t%s\n' "$contest_final_score" | tee -a "$summary"
+  printf 'AVERAGE\tSCORED_ONLY\tNA\tNA\tNA\tNA\t%s\tNA\tNA\tNA\n' "$avg_score" | tee -a "$summary"
+  printf 'TOTAL\tALL_CASES\tNA\tNA\tNA\tNA\t%s\tNA\tNA\tNA\n' "$contest_final_score" | tee -a "$summary"
   printf 'SUMMARY\tpass=%s\tfail=%s\tskip=%s\tscored=%s\tavg_score=%s\tcontest_cases=%s\tcontest_case_max_score=%s\tcontest_total_score=%s\tcontest_max_score=100\twork=%s\n' \
     "$pass_count" "$fail_count" "$skip_count" "$scored_count" "$avg_score" "$case_count" "$case_max_score" "$contest_final_score" "$out_root" | tee -a "$summary"
   if [[ "$fail_count" -gt 0 ]]; then

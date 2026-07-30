@@ -12,14 +12,42 @@ from __future__ import annotations
 import argparse
 import csv
 import math
+import random
 import re
+import statistics
 import sys
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Iterable
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+T3_SENTINEL_CASES = frozenset(
+    {
+        "03_sort1",
+        "huffman-01",
+        "knapsack_naive-1",
+        "many_mat_cal-1",
+        "01_mm2",
+        "conv2d-1",
+        "transpose2",
+        "crypto-1",
+    }
+)
+
+
+class EvidenceError(ValueError):
+    """Benchmark evidence is missing, malformed, or mutually incompatible."""
+
+
+class AdmissionGateProfile(str, Enum):
+    T2_STRONG = "t2-strong"
+    T2_CONDITIONAL = "t2-conditional"
+    T2_CONTAINMENT = "t2-containment"
+    T3 = "t3"
+    T4 = "t4"
 
 LOAD_OPS = {"lb", "lbu", "lh", "lhu", "lw", "lwu", "ld", "flw", "fld"}
 STORE_OPS = {"sb", "sh", "sw", "sd", "fsw", "fsd"}
@@ -44,6 +72,27 @@ class Row:
     gcc_asm: str
     starlight_asm: str
     diff: str
+
+
+@dataclass(frozen=True)
+class RawCaseBatches:
+    baseline: str
+    case: str
+    gcc: tuple[float, ...]
+    starlight: tuple[float, ...]
+
+
+@dataclass(frozen=True)
+class ConfidenceInterval:
+    point_pct: float
+    lower_pct: float
+    upper_pct: float
+
+
+@dataclass(frozen=True)
+class CompileTime:
+    status: str
+    elapsed_ns: int
 
 
 @dataclass
@@ -156,6 +205,146 @@ def read_summary(path: Path) -> list[Row]:
                 )
             )
         return rows
+
+
+def _read_times(path: Path) -> tuple[float, ...]:
+    if not path.is_file():
+        raise EvidenceError(f"missing raw batch file {path}")
+    values: list[float] = []
+    with path.open(encoding="utf-8", newline="") as handle:
+        reader = csv.reader(handle, delimiter="\t")
+        for line_number, fields in enumerate(reader, 1):
+            if len(fields) != 4:
+                raise EvidenceError(f"malformed raw batch row {path}:{line_number}")
+            try:
+                elapsed = float(fields[1])
+                status = int(fields[3])
+            except ValueError as error:
+                raise EvidenceError(
+                    f"invalid raw batch value {path}:{line_number}"
+                ) from error
+            if not math.isfinite(elapsed) or elapsed <= 0.0:
+                raise EvidenceError(
+                    f"non-positive or non-finite raw batch {path}:{line_number}"
+                )
+            # SysY programs conventionally return either C success (0) or the
+            # language runtime's normal main return status (3).
+            if status not in {0, 3}:
+                raise EvidenceError(
+                    f"failed benchmark batch {path}:{line_number}: exit status {status}"
+                )
+            values.append(elapsed)
+    if not values:
+        raise EvidenceError(f"empty raw batch file {path}")
+    return tuple(values)
+
+
+def read_raw_case_batches(row: Row) -> RawCaseBatches:
+    root = row.summary.parent / row.case
+    return RawCaseBatches(
+        row.baseline,
+        row.case,
+        _read_times(root / "gcc" / "time.times.tsv"),
+        _read_times(root / "starlight" / "time.times.tsv"),
+    )
+
+
+def read_toolchain(summary: Path) -> dict[str, str]:
+    path = summary.parent / "toolchain.txt"
+    if not path.is_file():
+        raise EvidenceError(f"missing protocol metadata {path}")
+    values: dict[str, str] = {}
+    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if "=" not in line:
+            raise EvidenceError(f"malformed protocol row {path}:{line_number}")
+        key, value = line.split("=", 1)
+        if not key or key in values:
+            raise EvidenceError(f"duplicate or empty protocol key {path}:{line_number}")
+        values[key] = value
+    return values
+
+
+def read_compile_times(summary: Path) -> dict[str, CompileTime]:
+    path = summary.parent / "compile-times.tsv"
+    if not path.is_file():
+        raise EvidenceError(f"missing compiler timing evidence {path}")
+    with path.open(encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle, delimiter="\t")
+        expected = ["case", "status", "elapsed_ns", "elapsed_sec"]
+        if reader.fieldnames != expected:
+            raise EvidenceError(
+                f"invalid compiler timing schema in {path}: {reader.fieldnames}"
+            )
+        result: dict[str, CompileTime] = {}
+        for raw in reader:
+            case = raw["case"]
+            if not case or case in result:
+                raise EvidenceError(f"duplicate or empty compiler timing case in {path}")
+            try:
+                elapsed_ns = int(raw["elapsed_ns"])
+                elapsed_sec = float(raw["elapsed_sec"])
+            except ValueError as error:
+                raise EvidenceError(f"invalid compiler timing for {case} in {path}") from error
+            if elapsed_ns <= 0 or not math.isfinite(elapsed_sec) or elapsed_sec <= 0.0:
+                raise EvidenceError(f"invalid compiler timing for {case} in {path}")
+            if abs(elapsed_sec - elapsed_ns / 1_000_000_000) > 5e-10:
+                raise EvidenceError(f"inconsistent compiler timing for {case} in {path}")
+            result[case] = CompileTime(raw["status"], elapsed_ns)
+        return result
+
+
+_PROTOCOL_COMPATIBILITY_KEYS = (
+    "riscv_gcc_version",
+    "riscv_gcc_sha256",
+    "qemu_version",
+    "qemu_sha256",
+    "runtime_archive_sha256",
+    "docker_image_id",
+    "march",
+    "mabi",
+    "starlight_opt",
+    "gcc_opt",
+    "runs",
+    "bench_iterations",
+    "bench_warmup_runs",
+    "bench_time_source",
+    "bench_time_mode",
+    "bench_output_oracle",
+    "timeout",
+    "score_precision",
+    "toolchain_protocol_sha256",
+)
+
+
+def _validate_protocol_values(
+    before: dict[str, str], after: dict[str, str], *, explicit_cases: bool
+) -> None:
+    for key in _PROTOCOL_COMPATIBILITY_KEYS:
+        if key not in before or key not in after:
+            raise EvidenceError(f"protocol metadata lacks {key}")
+        if before[key] != after[key]:
+            raise EvidenceError(
+                f"incompatible protocol metadata {key}: "
+                f"{before[key]!r} != {after[key]!r}"
+            )
+    if not explicit_cases:
+        for key in ("bench_profile", "bench_case_filter", "bench_skip_cases"):
+            if before.get(key) != after.get(key):
+                raise EvidenceError(f"incompatible protocol metadata {key}")
+    for key in ("compiler_sha256", "toolchain_protocol_sha256"):
+        if not before.get(key) or not after.get(key):
+            raise EvidenceError(f"protocol metadata lacks {key}")
+
+
+def _protocol_name(values: dict[str, str]) -> str:
+    try:
+        runs = int(values["runs"])
+        iterations = int(values["bench_iterations"])
+    except (KeyError, ValueError) as error:
+        raise EvidenceError("protocol lacks integer runs/bench_iterations") from error
+    if runs <= 0 or iterations <= 0:
+        raise EvidenceError("protocol runs and iterations must be positive")
+    return f"{runs}x{iterations}"
 
 
 def dedup(rows: Iterable[Row]) -> list[Row]:
@@ -355,6 +544,591 @@ def summarize(name: str, rows: list[Row], limit: int, spread_threshold: float) -
     )
 
 
+def _score(raw: RawCaseBatches) -> float:
+    return statistics.median(raw.gcc) / statistics.median(raw.starlight)
+
+
+def _percentile(sorted_values: list[float], quantile: float) -> float:
+    if not sorted_values:
+        raise EvidenceError("cannot compute a percentile of empty evidence")
+    position = quantile * (len(sorted_values) - 1)
+    lower = math.floor(position)
+    upper = math.ceil(position)
+    if lower == upper:
+        return sorted_values[lower]
+    weight = position - lower
+    return sorted_values[lower] * (1.0 - weight) + sorted_values[upper] * weight
+
+
+def bootstrap_geomean_change(
+    before: list[RawCaseBatches],
+    after: list[RawCaseBatches],
+    *,
+    resamples: int,
+    seed: int,
+) -> ConfidenceInterval:
+    if resamples <= 0:
+        raise EvidenceError("bootstrap resamples must be positive")
+    before_map = {(item.baseline, item.case): item for item in before}
+    after_map = {(item.baseline, item.case): item for item in after}
+    if not before_map or before_map.keys() != after_map.keys():
+        raise EvidenceError("bootstrap case populations differ or are empty")
+
+    keys = sorted(before_map)
+    point_ratios = [_score(after_map[key]) / _score(before_map[key]) for key in keys]
+    point = geomean(point_ratios)
+    if point is None:
+        raise EvidenceError("bootstrap point estimate is not finite and positive")
+
+    rng = random.Random(seed)
+    changes: list[float] = []
+    for _ in range(resamples):
+        ratios: list[float] = []
+        for key in keys:
+            before_item = before_map[key]
+            after_item = after_map[key]
+
+            def sample_score(item: RawCaseBatches) -> float:
+                gcc = [rng.choice(item.gcc) for _ in item.gcc]
+                starlight = [rng.choice(item.starlight) for _ in item.starlight]
+                return statistics.median(gcc) / statistics.median(starlight)
+
+            ratios.append(sample_score(after_item) / sample_score(before_item))
+        estimate = geomean(ratios)
+        if estimate is None:
+            raise EvidenceError("bootstrap produced an invalid estimate")
+        changes.append((estimate - 1.0) * 100.0)
+    changes.sort()
+    return ConfidenceInterval(
+        (point - 1.0) * 100.0,
+        _percentile(changes, 0.025),
+        _percentile(changes, 0.975),
+    )
+
+
+def _filter_fixed_population(
+    before: list[Row],
+    after: list[Row],
+    requested_cases: list[str] | None,
+    allow_case_mismatch: bool,
+) -> tuple[list[Row], list[Row], set[tuple[str, str]]]:
+    before_map = {(row.baseline, row.case): row for row in dedup(before)}
+    after_map = {(row.baseline, row.case): row for row in dedup(after)}
+    before_keys = set(before_map)
+    after_keys = set(after_map)
+    if requested_cases:
+        requested = set(requested_cases)
+        if len(requested) != len(requested_cases):
+            raise EvidenceError("--cases contains duplicates")
+        before_selected = {key for key in before_keys if key[1] in requested}
+        after_selected = {key for key in after_keys if key[1] in requested}
+        if {key[1] for key in before_selected} != requested:
+            raise EvidenceError("before summary lacks requested cases")
+        if {key[1] for key in after_selected} != requested:
+            raise EvidenceError("after summary lacks requested cases")
+        keys = before_selected & after_selected
+    else:
+        if before_keys != after_keys and not allow_case_mismatch:
+            raise EvidenceError("summary case sets differ")
+        keys = before_keys & after_keys
+    if not keys:
+        raise EvidenceError("comparison population is empty")
+    return (
+        [before_map[key] for key in sorted(keys)],
+        [after_map[key] for key in sorted(keys)],
+        keys,
+    )
+
+
+def _validated_raw(rows: list[Row], expected_runs: int) -> list[RawCaseBatches]:
+    result = []
+    for row in rows:
+        raw = read_raw_case_batches(row)
+        if len(raw.gcc) != expected_runs or len(raw.starlight) != expected_runs:
+            raise EvidenceError(
+                f"expected {expected_runs} raw batches for {row.case}, found "
+                f"gcc={len(raw.gcc)} starlight={len(raw.starlight)}"
+            )
+        result.append(raw)
+    return result
+
+
+def _case_ratio_changes(
+    before: list[Row], after: list[Row]
+) -> dict[tuple[str, str], float]:
+    before_map = {(row.baseline, row.case): row for row in before}
+    result: dict[tuple[str, str], float] = {}
+    for row in after:
+        key = (row.baseline, row.case)
+        old = before_map[key]
+        if (
+            old.status != "PASS"
+            or row.status != "PASS"
+            or old.score is None
+            or row.score is None
+            or old.score <= 0.0
+            or row.score <= 0.0
+        ):
+            raise EvidenceError(f"case {key} lacks a finite positive PASS score")
+        result[key] = (row.score / old.score - 1.0) * 100.0
+    return result
+
+
+def _confidence_report(
+    before: list[Row],
+    after: list[Row],
+    before_raw: list[RawCaseBatches],
+    after_raw: list[RawCaseBatches],
+    *,
+    resamples: int,
+    seed: int,
+) -> tuple[ConfidenceInterval, dict[str, ConfidenceInterval]]:
+    overall = bootstrap_geomean_change(
+        before_raw, after_raw, resamples=resamples, seed=seed
+    )
+    before_map = {(item.baseline, item.case): item for item in before_raw}
+    after_map = {(item.baseline, item.case): item for item in after_raw}
+    families: dict[str, ConfidenceInterval] = {}
+    for name in sorted({family(row.case) for row in before}):
+        keys = [key for key in sorted(before_map) if family(key[1]) == name]
+        families[name] = bootstrap_geomean_change(
+            [before_map[key] for key in keys],
+            [after_map[key] for key in keys],
+            resamples=resamples,
+            seed=seed,
+        )
+    print(
+        "confidence: overall "
+        f"point={overall.point_pct:.2f}% "
+        f"95%=[{overall.lower_pct:.2f}%, {overall.upper_pct:.2f}%]"
+    )
+    for name, interval in families.items():
+        print(
+            f"confidence: family {name} point={interval.point_pct:.2f}% "
+            f"95%=[{interval.lower_pct:.2f}%, {interval.upper_pct:.2f}%]"
+        )
+    return overall, families
+
+
+def _compile_report(
+    before_summary: Path, after_summary: Path, cases: set[str]
+) -> tuple[float, dict[str, float]]:
+    before = read_compile_times(before_summary)
+    after = read_compile_times(after_summary)
+    if not cases <= before.keys() or not cases <= after.keys():
+        raise EvidenceError("compiler timing evidence lacks compared cases")
+    ratios = {
+        case: after[case].elapsed_ns / before[case].elapsed_ns for case in sorted(cases)
+    }
+    before_total = sum(before[case].elapsed_ns for case in cases)
+    after_total = sum(after[case].elapsed_ns for case in cases)
+    ratio = after_total / before_total
+    print(
+        "compile time: "
+        f"before={before_total / 1e9:.6f}s "
+        f"after={after_total / 1e9:.6f}s ratio={ratio:.3f}"
+    )
+    return ratio, ratios
+
+
+GATE_HEADER = [
+    "profile",
+    "protocol",
+    "scope",
+    "metric",
+    "point",
+    "lower",
+    "upper",
+    "operator",
+    "threshold",
+    "result",
+    "detail",
+]
+
+
+def _comparison_passes(point: float, operator: str, threshold: float) -> bool:
+    epsilon = 1e-9
+    if operator == ">=":
+        return point + epsilon >= threshold
+    if operator == ">":
+        return point > threshold + epsilon
+    if operator == "<=":
+        return point <= threshold + epsilon
+    raise EvidenceError(f"unknown gate comparator {operator}")
+
+
+def _gate_row(
+    profile: AdmissionGateProfile,
+    protocol: str,
+    scope: str,
+    metric: str,
+    point: float | None,
+    lower: float | None,
+    upper: float | None,
+    operator: str,
+    threshold: float | str,
+    result: str,
+    detail: str = "",
+) -> list[str]:
+    number = lambda value: "-" if value is None else f"{value:.9f}"
+    threshold_text = (
+        f"{threshold:.9f}" if isinstance(threshold, float) else str(threshold)
+    )
+    return [
+        profile.value,
+        protocol,
+        scope,
+        metric,
+        number(point),
+        number(lower),
+        number(upper),
+        operator,
+        threshold_text,
+        result,
+        detail,
+    ]
+
+
+def _write_gate(path: Path, rows: list[list[str]]) -> None:
+    if path.exists():
+        raise EvidenceError(f"refusing to overwrite gate output {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
+        writer.writerow(GATE_HEADER)
+        writer.writerows(sorted(rows))
+
+
+def run_gate(
+    profile: AdmissionGateProfile,
+    before_summary: Path,
+    after_summary: Path,
+    output: Path,
+    *,
+    requested_cases: list[str] | None,
+    resamples: int,
+    seed: int,
+    spread_threshold: float,
+) -> int:
+    if output.exists():
+        print(f"refusing to overwrite gate output {output}", file=sys.stderr)
+        return 2
+
+    rows: list[list[str]] = []
+    protocol = "unknown"
+    bindings = {
+        "before_summary": str(before_summary),
+        "after_summary": str(after_summary),
+        "effective_cases": ",".join(sorted(requested_cases or [])),
+        "before_compiler_sha256": "",
+        "after_compiler_sha256": "",
+        "toolchain_protocol_sha256": "",
+        "bootstrap_seed": str(seed),
+        "bootstrap_resamples": str(resamples),
+    }
+    try:
+        before_all = read_summary(before_summary)
+        after_all = read_summary(after_summary)
+        before, after, keys = _filter_fixed_population(
+            before_all, after_all, requested_cases, False
+        )
+        cases = sorted(case for _, case in keys)
+        bindings["effective_cases"] = ",".join(cases)
+
+        before_protocol = read_toolchain(before_summary)
+        after_protocol = read_toolchain(after_summary)
+        _validate_protocol_values(
+            before_protocol, after_protocol, explicit_cases=bool(requested_cases)
+        )
+        protocol = _protocol_name(before_protocol)
+        if protocol not in {"5x3", "9x5"}:
+            raise EvidenceError(
+                f"gate requires a 5x3 or 9x5 raw protocol, found {protocol}"
+            )
+        bindings["before_compiler_sha256"] = before_protocol["compiler_sha256"]
+        bindings["after_compiler_sha256"] = after_protocol["compiler_sha256"]
+        bindings["toolchain_protocol_sha256"] = before_protocol[
+            "toolchain_protocol_sha256"
+        ]
+
+        if profile in {
+            AdmissionGateProfile.T2_STRONG,
+            AdmissionGateProfile.T2_CONDITIONAL,
+            AdmissionGateProfile.T2_CONTAINMENT,
+        }:
+            if len(cases) != 3 or len({family(case) for case in cases}) != 1:
+                raise EvidenceError("T2 requires one exact three-case family")
+        elif profile == AdmissionGateProfile.T3:
+            if set(cases) != T3_SENTINEL_CASES:
+                raise EvidenceError("T3 requires the fixed eight-case sentinel population")
+        elif profile == AdmissionGateProfile.T4 and len(cases) != 60:
+            raise EvidenceError("T4 requires a fixed 60-case population")
+
+        spreads = [
+            value
+            for item in before + after
+            for value in (item.gcc_spread_pct, item.starlight_spread_pct)
+        ]
+        if len(spreads) != 4 * len(cases) or any(
+            value is None or not math.isfinite(value) or value < 0.0
+            for value in spreads
+        ):
+            raise EvidenceError("gate requires complete finite nonnegative spread evidence")
+
+        expected_runs = int(before_protocol["runs"])
+        before_raw = _validated_raw(before, expected_runs)
+        after_raw = _validated_raw(after, expected_runs)
+        overall, family_intervals = _confidence_report(
+            before,
+            after,
+            before_raw,
+            after_raw,
+            resamples=resamples,
+            seed=seed,
+        )
+        total_compile_ratio, compile_ratios = _compile_report(
+            before_summary, after_summary, set(cases)
+        )
+        before_compile = read_compile_times(before_summary)
+        ratios = _case_ratio_changes(before, after)
+
+        comparisons: list[
+            tuple[str, str, float, float | None, float | None, str, float]
+        ] = []
+        if profile in {
+            AdmissionGateProfile.T2_STRONG,
+            AdmissionGateProfile.T2_CONDITIONAL,
+            AdmissionGateProfile.T2_CONTAINMENT,
+        }:
+            name = family(cases[0])
+            family_values = [
+                value for (_, case), value in ratios.items() if case in cases
+            ]
+            point = statistics.median(family_values)
+            interval = family_intervals[name]
+            threshold = (
+                5.0 if profile == AdmissionGateProfile.T2_CONDITIONAL else 0.0
+            )
+            comparisons.append(
+                (
+                    f"family:{name}",
+                    "family_median_ratio_change_pct",
+                    point,
+                    interval.lower_pct,
+                    interval.upper_pct,
+                    ">=",
+                    threshold,
+                )
+            )
+            for key, value in sorted(ratios.items()):
+                comparisons.append(
+                    (
+                        f"case:{key[0]}/{key[1]}",
+                        "case_ratio_change_pct",
+                        value,
+                        None,
+                        None,
+                        ">=",
+                        -1.0,
+                    )
+                )
+        elif profile == AdmissionGateProfile.T3:
+            comparisons.append(
+                (
+                    "overall",
+                    "fixed_population_geomean_ratio_change_pct",
+                    overall.point_pct,
+                    overall.lower_pct,
+                    overall.upper_pct,
+                    ">=",
+                    0.0,
+                )
+            )
+            for key, value in sorted(ratios.items()):
+                comparisons.append(
+                    (
+                        f"case:{key[0]}/{key[1]}",
+                        "case_ratio_change_pct",
+                        value,
+                        None,
+                        None,
+                        ">=",
+                        -1.0,
+                    )
+                )
+        else:
+            comparisons.append(
+                (
+                    "overall",
+                    "overall_confidence_lower_pct",
+                    overall.lower_pct,
+                    overall.lower_pct,
+                    overall.upper_pct,
+                    ">",
+                    0.5,
+                )
+            )
+            for name, interval in sorted(family_intervals.items()):
+                comparisons.append(
+                    (
+                        f"family:{name}",
+                        "family_confidence_lower_pct",
+                        interval.lower_pct,
+                        interval.lower_pct,
+                        interval.upper_pct,
+                        ">=",
+                        -1.0,
+                    )
+                )
+            for key, value in sorted(ratios.items()):
+                comparisons.append(
+                    (
+                        f"case:{key[0]}/{key[1]}",
+                        "case_ratio_change_pct",
+                        value,
+                        None,
+                        None,
+                        ">",
+                        -5.0,
+                    )
+                )
+            comparisons.append(
+                (
+                    "compile:total",
+                    "compile_ratio",
+                    total_compile_ratio,
+                    None,
+                    None,
+                    "<=",
+                    5.0,
+                )
+            )
+            for case in cases:
+                if before_compile[case].elapsed_ns >= 50_000_000:
+                    comparisons.append(
+                        (
+                            f"compile:{case}",
+                            "compile_ratio",
+                            compile_ratios[case],
+                            None,
+                            None,
+                            "<=",
+                            5.0,
+                        )
+                    )
+
+        failed = False
+        near_boundary = False
+        for scope, metric, point, lower, upper, operator, threshold in comparisons:
+            passed = _comparison_passes(point, operator, threshold)
+            failed |= not passed
+            near_boundary |= abs(point - threshold) <= 1.0 + 1e-9
+            rows.append(
+                _gate_row(
+                    profile,
+                    protocol,
+                    scope,
+                    metric,
+                    point,
+                    lower,
+                    upper,
+                    operator,
+                    threshold,
+                    "PASS" if passed else "FAIL",
+                )
+            )
+
+        max_spread = max(value for value in spreads if value is not None)
+        confirmation = (
+            profile != AdmissionGateProfile.T4
+            and protocol == "5x3"
+            and (max_spread > spread_threshold + 1e-9 or near_boundary)
+        )
+        if (
+            profile != AdmissionGateProfile.T4
+            and protocol == "9x5"
+            and max_spread > spread_threshold + 1e-9
+        ):
+            raise EvidenceError(
+                f"9x5 confirmation remains noisy: spread {max_spread:.6f}%"
+            )
+        rows.append(
+            _gate_row(
+                profile,
+                protocol,
+                "protocol",
+                "confirmation_required",
+                None,
+                None,
+                None,
+                "=",
+                str(confirmation).lower(),
+                "INCONCLUSIVE" if confirmation else "PASS",
+                "CONFIRM_REQUIRED" if confirmation else "decisive",
+            )
+        )
+        if profile == AdmissionGateProfile.T2_CONTAINMENT:
+            rows.append(
+                _gate_row(
+                    profile,
+                    protocol,
+                    "classification",
+                    "non_benefit_containment",
+                    None,
+                    None,
+                    None,
+                    "=",
+                    "true",
+                    "PASS",
+                )
+            )
+
+        for metric, value in bindings.items():
+            rows.append(
+                _gate_row(
+                    profile,
+                    protocol,
+                    "binding",
+                    metric,
+                    None,
+                    None,
+                    None,
+                    "=",
+                    value,
+                    "PASS",
+                )
+            )
+        _write_gate(output, rows)
+        if confirmation:
+            print("confidence: INCONCLUSIVE: CONFIRM_REQUIRED", file=sys.stderr)
+            return 2
+        return 1 if failed else 0
+    except (EvidenceError, OSError, csv.Error, ValueError) as error:
+        for metric, value in bindings.items():
+            rows.append(
+                _gate_row(
+                    profile,
+                    protocol,
+                    "binding",
+                    metric,
+                    None,
+                    None,
+                    None,
+                    "=",
+                    value,
+                    "INCONCLUSIVE",
+                    str(error),
+                )
+            )
+        try:
+            _write_gate(output, rows)
+        except (EvidenceError, OSError) as write_error:
+            print(str(write_error), file=sys.stderr)
+            return 2
+        print(f"confidence: INCONCLUSIVE: {error}", file=sys.stderr)
+        return 2
+
+
 def compare(before: list[Row], after: list[Row], limit: int, allow_case_mismatch: bool) -> int:
     before_map = {(row.baseline, row.case): row for row in dedup(before)}
     after_map = {(row.baseline, row.case): row for row in dedup(after)}
@@ -386,8 +1160,21 @@ def compare(before: list[Row], after: list[Row], limit: int, allow_case_mismatch
         b_geo = geomean(row.score for row in b)
         a_geo = geomean(row.score for row in a)
         delta = None if b_geo is None or a_geo is None else a_geo - b_geo
-        overall_rows.append([baseline, str(len(a)), fmt(b_geo), fmt(a_geo), fmt(delta)])
-    print_table(["baseline", "pass_cases", "before_geomean", "after_geomean", "delta"], overall_rows)
+        ratio = None if b_geo is None or a_geo is None else (a_geo / b_geo - 1.0) * 100.0
+        overall_rows.append(
+            [baseline, str(len(a)), fmt(b_geo), fmt(a_geo), fmt(delta), pct(ratio)]
+        )
+    print_table(
+        [
+            "baseline",
+            "pass_cases",
+            "before_geomean",
+            "after_geomean",
+            "delta",
+            "ratio_change",
+        ],
+        overall_rows,
+    )
 
     family_rows: list[list[str]] = []
     for baseline in sorted({key[0] for key in keys}):
@@ -397,23 +1184,51 @@ def compare(before: list[Row], after: list[Row], limit: int, allow_case_mismatch
             b_geo = geomean(row.score for row in b)
             a_geo = geomean(row.score for row in a)
             delta = None if b_geo is None or a_geo is None else a_geo - b_geo
-            family_rows.append([baseline, fam, str(len(a)), fmt(b_geo), fmt(a_geo), fmt(delta)])
-    print_table(["baseline", "family", "cases", "before", "after", "delta"], family_rows)
+            ratio = None if b_geo is None or a_geo is None else (a_geo / b_geo - 1.0) * 100.0
+            family_rows.append(
+                [baseline, fam, str(len(a)), fmt(b_geo), fmt(a_geo), fmt(delta), pct(ratio)]
+            )
+    print_table(
+        ["baseline", "family", "cases", "before", "after", "delta", "ratio_change"],
+        family_rows,
+    )
 
     case_rows: list[tuple[float, Row, Row]] = []
     for key in keys:
         b = before_map[key]
         a = after_map[key]
         if b.score is not None and a.score is not None:
-            case_rows.append((a.score - b.score, b, a))
+            case_rows.append(((a.score / b.score - 1.0) * 100.0, b, a))
     case_rows.sort(key=lambda item: item[0])
     print_table(
-        ["baseline", "case", "before", "after", "delta", "after_spread"],
-        [[a.baseline, a.case, fmt(b.score), fmt(a.score), fmt(delta), pct(a.starlight_spread_pct)] for delta, b, a in case_rows[:limit]],
+        ["baseline", "case", "before", "after", "delta", "ratio_change", "after_spread"],
+        [
+            [
+                a.baseline,
+                a.case,
+                fmt(b.score),
+                fmt(a.score),
+                fmt(a.score - b.score),
+                pct(ratio),
+                pct(a.starlight_spread_pct),
+            ]
+            for ratio, b, a in case_rows[:limit]
+        ],
     )
     print_table(
-        ["baseline", "case", "before", "after", "delta", "after_spread"],
-        [[a.baseline, a.case, fmt(b.score), fmt(a.score), fmt(delta), pct(a.starlight_spread_pct)] for delta, b, a in reversed(case_rows[-limit:])],
+        ["baseline", "case", "before", "after", "delta", "ratio_change", "after_spread"],
+        [
+            [
+                a.baseline,
+                a.case,
+                fmt(b.score),
+                fmt(a.score),
+                fmt(a.score - b.score),
+                pct(ratio),
+                pct(a.starlight_spread_pct),
+            ]
+            for ratio, b, a in reversed(case_rows[-limit:])
+        ],
     )
     return 0
 
@@ -425,15 +1240,101 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--spread-threshold", type=float, default=10.0, help="percent spread considered noisy")
     parser.add_argument("--diff", nargs=2, metavar=("BEFORE", "AFTER"), type=Path, help="compare two summary.tsv files")
     parser.add_argument("--allow-case-mismatch", action="store_true", help="compare only intersecting cases in --diff mode")
+    parser.add_argument(
+        "--cases",
+        nargs="+",
+        help="compare one explicit fixed case population",
+    )
+    parser.add_argument(
+        "--require-confidence",
+        action="store_true",
+        help="require compatible raw batches and print bootstrap confidence",
+    )
+    parser.add_argument(
+        "--bootstrap-resamples",
+        type=int,
+        default=10_000,
+        help="bootstrap samples for confidence intervals",
+    )
+    parser.add_argument(
+        "--bootstrap-seed",
+        type=int,
+        default=20_260_711,
+        help="deterministic bootstrap seed",
+    )
+    parser.add_argument(
+        "--gate-profile",
+        type=AdmissionGateProfile,
+        choices=list(AdmissionGateProfile),
+        help="evaluate an optimization admission profile",
+    )
+    parser.add_argument(
+        "--gate-output",
+        type=Path,
+        help="write immutable TSV gate evidence",
+    )
     args = parser.parse_args(argv)
 
     if args.limit < 1:
         parser.error("--limit must be positive")
+    if args.bootstrap_resamples < 1:
+        parser.error("--bootstrap-resamples must be positive")
+    if (args.gate_profile is None) != (args.gate_output is None):
+        parser.error("--gate-profile and --gate-output must be used together")
+    if args.gate_profile is not None and args.diff is None:
+        parser.error("--gate-profile requires --diff")
 
     if args.diff is not None:
-        before = read_summary(args.diff[0])
-        after = read_summary(args.diff[1])
-        return compare(before, after, args.limit, args.allow_case_mismatch)
+        if args.gate_profile is not None:
+            return run_gate(
+                args.gate_profile,
+                args.diff[0],
+                args.diff[1],
+                args.gate_output,
+                requested_cases=args.cases,
+                resamples=args.bootstrap_resamples,
+                seed=args.bootstrap_seed,
+                spread_threshold=args.spread_threshold,
+            )
+        try:
+            before_all = read_summary(args.diff[0])
+            after_all = read_summary(args.diff[1])
+            before, after, _ = _filter_fixed_population(
+                before_all,
+                after_all,
+                args.cases,
+                args.allow_case_mismatch,
+            )
+            status = compare(before, after, args.limit, False)
+            if status != 0 or not args.require_confidence:
+                return status
+            before_protocol = read_toolchain(args.diff[0])
+            after_protocol = read_toolchain(args.diff[1])
+            _validate_protocol_values(
+                before_protocol,
+                after_protocol,
+                explicit_cases=bool(args.cases),
+            )
+            runs = int(before_protocol["runs"])
+            before_raw = _validated_raw(before, runs)
+            after_raw = _validated_raw(after, runs)
+            _confidence_report(
+                before,
+                after,
+                before_raw,
+                after_raw,
+                resamples=args.bootstrap_resamples,
+                seed=args.bootstrap_seed,
+            )
+            _compile_report(
+                args.diff[0],
+                args.diff[1],
+                {row.case for row in before},
+            )
+            return 0
+        except (EvidenceError, OSError, csv.Error, ValueError) as error:
+            print(f"confidence: INCONCLUSIVE: {error}", file=sys.stderr)
+            return 2
 
     if not args.summaries:
         parser.error("at least one summary.tsv is required outside --diff mode")

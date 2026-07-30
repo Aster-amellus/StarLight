@@ -73,6 +73,30 @@ if [[ -n "${STARLIGHT_OPT+x}" ]]; then
   run_args+=(-e STARLIGHT_OPT="$STARLIGHT_OPT")
 fi
 
+if [[ -n "${COMPILER_BIN+x}" ]]; then
+  if [[ "$COMPILER_BIN" != /w/* ]]; then
+    echo "COMPILER_BIN must refer to a compiler under /w" >&2
+    exit 2
+  fi
+  host_compiler="$ROOT/${COMPILER_BIN#/w/}"
+  if [[ ! -f "$host_compiler" || ! -x "$host_compiler" ]]; then
+    echo "COMPILER_BIN does not resolve to an executable workspace file: $COMPILER_BIN" >&2
+    exit 2
+  fi
+  run_args+=(-e "COMPILER_BIN=$COMPILER_BIN")
+fi
+
+git_head="$(git -C "$ROOT" rev-parse HEAD)"
+if [[ -n "$(git -C "$ROOT" status --short)" ]]; then
+  git_status_short="dirty"
+else
+  git_status_short="clean"
+fi
+run_args+=(
+  -e "STARLIGHT_GIT_HEAD=$git_head"
+  -e "STARLIGHT_GIT_STATUS_SHORT=$git_status_short"
+)
+
 for var in \
   STARLIGHT_MIR_MAX_PASSES \
   STARLIGHT_SKIP_BENCH \
@@ -130,6 +154,9 @@ fi
 if [[ "${STARLIGHT_DOCKER_BUILD:-1}" != "0" ]]; then
   docker build "${build_args[@]}" "$ROOT"
 fi
+
+docker_image_id="$(docker image inspect "$IMAGE" --format '{{.Id}}')"
+run_args+=(-e "STARLIGHT_DOCKER_IMAGE_ID=$docker_image_id")
 
 if [[ "$COMMAND" == "shell" ]]; then
   exec docker run -it "${run_args[@]}" "$IMAGE" bash
