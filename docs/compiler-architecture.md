@@ -1157,6 +1157,11 @@ RISC-V backend: target-specific peephole and ABI lowering
   直接报内部错误，而不是静默跳过 loop-exit phi；后者组合两层
   `CountedLoop`、plain latch、唯一 preheader、各自稳定的 affine bound 与内外层
   value contract，square query 再附加相同 bound 与 zero-based unit-step 约束。
+  保留原标量循环作为 zero-trip/remainder path 的 grouped rewrite 必须消费
+  `ScalarRemainderContract`：合同拒绝任意 address-exposed loop definition，并携带
+  该 dedicated exit 的完整 output 集合。`JammedLoopControl` 逐项证明 output 由
+  grouped outer recurrence 更新，或在重新进入必经的原 outer header 时重算；
+  emitter 不得丢弃这个合同或用 lane-private 集合近似全部出口值；
   reduction/pointwise unroll-and-jam、branch-reduction-jam 和 stencil versioning
   共享这些迭代域，lane-private live-out 也通过 loop-closed output 查询而不是
   私有 liveness matcher；

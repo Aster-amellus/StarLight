@@ -67,14 +67,17 @@ pub(crate) enum LoopRewriteBoundaryError {
     Output(LocalId),
 }
 
-/// Proof token for a rewrite that retains the original scalar loop as its
-/// zero-trip and remainder path.
+/// Proof for a rewrite that retains the original scalar loop as its zero-trip
+/// and remainder path.
 ///
 /// The token can be constructed only when every lane-private value is closed
 /// within the rewritten region. All other carried values and outputs continue
-/// through the untouched scalar path, which provides their original exit
-/// definitions.
-pub(crate) struct ScalarRemainderContract;
+/// through the untouched scalar path. `outputs` makes the remaining LCSSA-like
+/// obligations explicit so the shared control rewriter can prove that its
+/// grouped latch or the mandatory scalar header recreates every exit value.
+pub(crate) struct ScalarRemainderContract {
+    outputs: Vec<LocalId>,
+}
 
 /// Proves that removing a loop maps every output and no definition escapes by address.
 #[derive(Debug, Clone, Copy)]
@@ -143,15 +146,21 @@ impl LoopValueContract {
         lane_private: impl IntoIterator<Item = LocalId>,
         exit: BasicBlockId,
     ) -> Result<ScalarRemainderContract, LoopRewriteBoundaryError> {
+        if let Some(local) = self.address_exposed_defs.first() {
+            return Err(LoopRewriteBoundaryError::AddressExposed(*local));
+        }
         for local in lane_private {
-            if self.is_address_exposed(local) {
-                return Err(LoopRewriteBoundaryError::AddressExposed(local));
-            }
             if self.is_output_at(local, exit) {
                 return Err(LoopRewriteBoundaryError::Output(local));
             }
         }
-        Ok(ScalarRemainderContract)
+        let outputs = self
+            .outputs
+            .iter()
+            .filter(|output| output.exits.binary_search(&exit).is_ok())
+            .map(LoopOutput::local)
+            .collect();
+        Ok(ScalarRemainderContract { outputs })
     }
 
     pub(crate) fn elimination_contract(
@@ -165,6 +174,12 @@ impl LoopValueContract {
             return Err(LoopRewriteBoundaryError::Output(output.local));
         }
         Ok(LoopEliminationContract)
+    }
+}
+
+impl ScalarRemainderContract {
+    pub(crate) fn outputs(&self) -> &[LocalId] {
+        &self.outputs
     }
 }
 

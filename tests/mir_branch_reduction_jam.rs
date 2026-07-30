@@ -1390,6 +1390,100 @@ fn branch_jam_rejects_indirectly_observable_lane_private_local() {
 }
 
 #[test]
+fn branch_jam_rejects_address_exposed_loop_control() {
+    let source = constant_bound_branch_reduction(32);
+    let mut program = prepare_program(&source);
+    let function = function_named_mut(&mut program, "kernel");
+    let induction = function
+        .locals
+        .iter()
+        .find_map(|(local, declaration)| {
+            (declaration.name.as_deref() == Some("j")).then_some(local)
+        })
+        .unwrap_or_else(|| panic!("missing outer induction"));
+    let control_output = function
+        .blocks
+        .iter()
+        .flat_map(|(_, block)| &block.statements)
+        .find_map(|statement| {
+            let Statement::Assign {
+                place: Place::Local(destination),
+                rvalue:
+                    Rvalue::Binary {
+                        op: MirBinaryOp::Lt,
+                        lhs,
+                        rhs,
+                        ..
+                    },
+            } = statement
+            else {
+                return None;
+            };
+            (operand_local(lhs) == Some(induction) || operand_local(rhs) == Some(induction))
+                .then_some(*destination)
+        })
+        .unwrap_or_else(|| panic!("missing outer comparison result"));
+    let pointer = function.locals.push(LocalDecl {
+        name: Some("escaped_loop_control".to_string()),
+        ty: MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+        object: None,
+        kind: starlight_compiler::mir::LocalKind::Temp,
+    });
+    let observed = function.locals.push(LocalDecl {
+        name: Some("observed_loop_control".to_string()),
+        ty: MirType::I32,
+        object: None,
+        kind: starlight_compiler::mir::LocalKind::Temp,
+    });
+    let entry = function.entry;
+    function
+        .blocks
+        .get_mut(entry)
+        .unwrap_or_else(|| panic!("missing kernel entry"))
+        .statements
+        .insert(
+            0,
+            Statement::Assign {
+                place: Place::Local(pointer),
+                rvalue: Rvalue::AddressOf(Place::Local(control_output)),
+            },
+        );
+    let (return_block, _) = function
+        .blocks
+        .iter()
+        .find(|(_, block)| matches!(block.terminator, Terminator::Return(Some(_))))
+        .unwrap_or_else(|| panic!("missing kernel return block"));
+    let return_block = function
+        .blocks
+        .get_mut(return_block)
+        .unwrap_or_else(|| panic!("missing kernel return block"));
+    return_block.statements.push(Statement::Assign {
+        place: Place::Local(observed),
+        rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Deref(pointer)))),
+    });
+    return_block.terminator = Terminator::Return(Some(copy_local(observed)));
+
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("crafted address-exposed output MIR failed verification: {err}");
+    }
+    let before = program_shape(&program);
+    let ctx = run_branch_jam(&mut program);
+
+    assert_eq!(
+        ctx.stats.counter("loop-branch-reduction-jam", "rewrites"),
+        0
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-branch-reduction-jam", "rejected_address_taken"),
+        1
+    );
+    assert_eq!(program_shape(&program), before);
+}
+
+#[test]
 fn branch_jam_rejects_pointer_local_matrix_root() {
     let source = constant_bound_source(LOCAL_ARRAY_BRANCH_REDUCTION, 32);
     let mut program = prepare_program(&source);

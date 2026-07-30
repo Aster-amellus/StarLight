@@ -1145,6 +1145,40 @@ performance inputs pass MIR/SSA/LIR verification and reproduce `a23e740`
 assembly byte-for-byte; `transpose0/1/2` each retain one rewrite. Production
 Rust falls from `50,032` to `50,019` `cloc` code lines.
 
+## Recursive-guard Retirement Ablation
+
+`InlineRecursiveGuards` is narrow but not dead: across the 60 performance
+inputs it changes only `03_sort1/2/3`. Disabling it removes five static
+instructions and one call from each result, yet the required five-batch,
+three-measurement median protocol regresses the family from
+`73.95/74.00/73.89 ms` to `78.99/78.73/78.34 ms`, about `6.4%` overall.
+Deletion therefore fails the optimization gate. The pass remains because the
+measured dynamic benefit is real; its entry-guard proof must not be replaced by
+function-name, source-string, or input-value dispatch.
+
+## Grouped-loop Remainder Output Contract
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct baseline
+is `1560976 refactor(mir): close tail exits with loop contracts`.
+
+`ScalarRemainderContract` was previously a zero-sized proof token that
+`JammedLoopControl` accepted and discarded. It proved only that selected
+lane-private values were not live out, so a grouped rewrite could still alter
+an address-exposed loop definition or omit an unrelated dedicated-exit output.
+The contract now rejects every address-exposed loop definition and carries the
+complete output set for the selected exit. The shared control rewriter accepts
+an output only when it is the grouped outer recurrence or is recomputed in the
+mandatory original outer header before the scalar remainder or exit.
+
+A new negative test takes the address of an outer-loop comparison result and
+observes it after the loop; it rewrote before this change and is now rejected.
+All branch-jam and unroll-and-jam tests and the complete Rust suite pass.
+Docker functional and h_functional pass `100/100` and `40/40`. All 60
+performance inputs pass MIR/SSA/LIR verification and reproduce `1560976`
+assembly byte-for-byte. The existing three `matmul*`, three `many_mat_cal-*`,
+and three `h-10-*` grouped rewrites remain admitted. This correctness stage
+raises production Rust from `50,019` to `50,043` `cloc` code lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:

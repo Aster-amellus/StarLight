@@ -217,9 +217,25 @@ impl JammedLoopControl {
         inner: &CountedLoop,
         inner_initializers: Vec<Statement>,
         outer_update_temp: LocalId,
-        _boundary: ScalarRemainderContract,
+        boundary: ScalarRemainderContract,
     ) -> Option<Self> {
         let inner_condition_statements = function.blocks.get(inner.header)?.statements.clone();
+        let outer_header = function.blocks.get(outer.header)?;
+        // The grouped schedule rejoins the untouched scalar header before it
+        // can exit. Consequently every scalar loop output must either be the
+        // grouped outer recurrence itself or be recomputed by that mandatory
+        // header. Lane-private outputs and all address-exposed definitions were
+        // already rejected when the boundary proof was built.
+        if boundary.outputs().iter().any(|local| {
+            *local != outer.induction
+                && *local != outer_update_temp
+                && !outer_header
+                    .statements
+                    .iter()
+                    .any(|statement| statement_defines_local(statement, *local))
+        }) {
+            return None;
+        }
         Some(Self {
             outer_preheader: outer.preheader,
             outer_header: outer.header,
