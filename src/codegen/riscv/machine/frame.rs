@@ -84,6 +84,116 @@ pub fn layout_machine_frame(
     }
 }
 
+/// Resolves frame references that fit native RV64 load/store immediates after
+/// register allocation has fixed the saved-register area.
+// PERF: Making encodable frame offsets explicit lets the post-schedule Machine
+// combiner remove address materializations without parsing emitted assembly.
+pub fn finalize_machine_frame_operands(function: &mut MachineFunction) -> usize {
+    let saved_regs = used_callee_saved_regs(function);
+    let frame = layout_machine_frame(function, &saved_regs);
+    let mut resolved = 0usize;
+
+    for (_, block) in function.blocks.iter_mut() {
+        for inst in &mut block.insts {
+            match resolved_frame_inst(inst, &frame) {
+                Some(ResolvedFrameInst::MemoryOffset(offset)) => {
+                    inst.operands[2] = MachineOperand::imm(offset);
+                    resolved += 1;
+                }
+                Some(ResolvedFrameInst::Address {
+                    destination,
+                    offset,
+                }) => {
+                    inst.opcode = MachineOpcode::Rv(RvOpcode::Addi);
+                    inst.operands = vec![
+                        MachineOperand::reg(destination),
+                        MachineOperand::reg(MachineReg::phys(S0)),
+                        MachineOperand::imm(offset),
+                    ];
+                    resolved += 1;
+                }
+                None => {}
+            }
+        }
+    }
+
+    resolved
+}
+
+enum ResolvedFrameInst {
+    MemoryOffset(i64),
+    Address {
+        destination: MachineReg,
+        offset: i64,
+    },
+}
+
+fn resolved_frame_inst(
+    inst: &super::MachineInst,
+    frame: &MachineFrameLayout,
+) -> Option<ResolvedFrameInst> {
+    if let MachineOpcode::Rv(opcode) = inst.opcode {
+        if matches!(
+            opcode.profile(),
+            super::OperandProfile::Load { .. } | super::OperandProfile::Store { .. }
+        ) {
+            let MachineOperand::FrameIndex(frame_index) = inst.operands.get(2)? else {
+                return None;
+            };
+            let offset = frame.frame_offset(*frame_index)?;
+            if (-2048..=2047).contains(&offset) {
+                return Some(ResolvedFrameInst::MemoryOffset(offset));
+            }
+        }
+        return None;
+    }
+
+    if inst.opcode != MachineOpcode::Pseudo(PseudoOpcode::FrameAddress)
+        || !inst.implicit_uses.is_empty()
+        || !inst.implicit_defs.is_empty()
+    {
+        return None;
+    }
+    let [
+        MachineOperand::Reg(destination @ MachineReg::Phys(_)),
+        MachineOperand::FrameIndex(frame_index),
+    ] = inst.operands.as_slice()
+    else {
+        return None;
+    };
+    let offset = frame.frame_offset(*frame_index)?;
+    if !(-2048..=2047).contains(&offset) {
+        return None;
+    }
+    Some(ResolvedFrameInst::Address {
+        destination: *destination,
+        offset,
+    })
+}
+
+pub(crate) fn used_callee_saved_regs(function: &MachineFunction) -> Vec<PhysReg> {
+    let mut regs = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (_, block) in function.blocks.iter() {
+        for inst in &block.insts {
+            for operand in &inst.operands {
+                let MachineOperand::Reg(MachineReg::Phys(reg)) = operand else {
+                    continue;
+                };
+                if is_callee_saved(*reg) && seen.insert(reg.name()) {
+                    regs.push(*reg);
+                }
+            }
+            for reg in inst.implicit_uses.iter().chain(&inst.implicit_defs) {
+                if is_callee_saved(*reg) && seen.insert(reg.name()) {
+                    regs.push(*reg);
+                }
+            }
+        }
+    }
+    regs
+}
+
 /// Places the frame prologue at the deepest block that dominates every
 /// frame-requiring operation when the resulting framed region is closed.
 pub fn plan_machine_frame(function: &MachineFunction) -> MachineFramePlan {

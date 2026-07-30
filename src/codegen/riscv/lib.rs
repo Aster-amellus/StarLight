@@ -13,7 +13,8 @@ use self::machine::{
     GlobalAddressLayout, GlobalAnchorStats, GreedyMachineAllocation, GreedyMachineAllocator,
     GreedyMachineAllocatorConfig, MachineFunction, MachineLoopCursorStats, Rv64GcTarget,
     apply_machine_register_assignments, combine_machine_producer_copies, dump_machine_function,
-    eliminate_machine_loop_control_iv, emit_machine_function, fold_physical_producer_copies,
+    eliminate_machine_loop_control_iv, emit_machine_function, finalize_machine_frame_operands,
+    fold_physical_producer_copies, fold_post_schedule_physical_identities,
     forward_redundant_spill_reloads, global_align, global_bytes, hoist_machine_loop_constants,
     layout_machine_frame, localize_owned_global_addresses, lower_lir_function_to_machine,
     rotate_machine_loop_branches, schedule_machine_function, share_dominating_global_anchor,
@@ -272,15 +273,9 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
             );
         }
         stage_start = Instant::now();
-        let physical_combine_stats = fold_physical_producer_copies(&mut machine);
+        let mut physical_combine_stats = fold_physical_producer_copies(&mut machine);
         if stage_stats {
             print_machine_stage_stats(&function_name, "combine-physical", stage_start, &machine);
-        }
-        if std::env::var_os("STARLIGHT_MACHINE_COMBINE_STATS").is_some() {
-            eprintln!(
-                "machine-combine-physical\t{}\tphysical_producer_copies_folded={}",
-                function_name, physical_combine_stats.physical_producer_copies_folded,
-            );
         }
         stage_start = Instant::now();
         let schedule_stats = schedule_machine_function(&mut machine);
@@ -291,6 +286,34 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
             eprintln!(
                 "machine-schedule\t{}\tloads_hoisted={}\tload_use_gaps_filled={}",
                 function_name, schedule_stats.loads_hoisted, schedule_stats.load_use_gaps_filled,
+            );
+        }
+        stage_start = Instant::now();
+        let scheduled_copy_stats = fold_physical_producer_copies(&mut machine);
+        physical_combine_stats.physical_producer_copies_folded +=
+            scheduled_copy_stats.physical_producer_copies_folded;
+        let frame_operands_resolved = finalize_machine_frame_operands(&mut machine);
+        let identity_stats = fold_post_schedule_physical_identities(&mut machine);
+        physical_combine_stats.physical_zero_stores_folded +=
+            identity_stats.physical_zero_stores_folded;
+        physical_combine_stats.physical_address_offsets_folded +=
+            identity_stats.physical_address_offsets_folded;
+        if stage_stats {
+            print_machine_stage_stats(
+                &function_name,
+                "combine-post-schedule",
+                stage_start,
+                &machine,
+            );
+        }
+        if std::env::var_os("STARLIGHT_MACHINE_COMBINE_STATS").is_some() {
+            eprintln!(
+                "machine-combine-physical\t{}\tphysical_producer_copies_folded={}\tframe_operands_resolved={}\tphysical_zero_stores_folded={}\tphysical_address_offsets_folded={}",
+                function_name,
+                physical_combine_stats.physical_producer_copies_folded,
+                frame_operands_resolved,
+                physical_combine_stats.physical_zero_stores_folded,
+                physical_combine_stats.physical_address_offsets_folded,
             );
         }
         stage_start = Instant::now();

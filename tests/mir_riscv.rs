@@ -3,9 +3,11 @@ use starlight_compiler::codegen::riscv::machine::{
     MachineFramePlan, MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg,
     MachineVRegId, PseudoOpcode, RegClass, Rv64GcTarget, RvOpcode, analyze_machine_liveness,
     coalesce_machine_copies, eliminate_machine_loop_control_iv, emit_machine_function,
-    fold_physical_producer_copies, forward_redundant_spill_reloads, hoist_machine_loop_constants,
-    is_callee_saved, lower_lir_function_to_machine, plan_machine_frame, rewrite_machine_spills,
-    rotate_machine_loop_branches, schedule_machine_function,
+    finalize_machine_frame_operands, fold_physical_producer_copies,
+    fold_post_schedule_physical_identities, forward_redundant_spill_reloads,
+    hoist_machine_loop_constants, is_callee_saved, lower_lir_function_to_machine,
+    plan_machine_frame, rewrite_machine_spills, rotate_machine_loop_branches,
+    schedule_machine_function,
     target::{A0, A1, A2, S0, S1, S2, S3, S4, T0, T1, ZERO},
     verify_machine_function,
 };
@@ -4946,6 +4948,141 @@ fn folds_physical_counter_update_copy_chains() {
     assert_eq!(
         block.insts[1].operands[0],
         MachineOperand::reg(MachineReg::phys(A1))
+    );
+}
+
+#[test]
+fn folds_post_schedule_frame_address_and_zero_store() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    let slot = function.add_frame_object(4, 4, Some("local".to_string()));
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::imm(0),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::FrameAddress),
+            vec![
+                MachineOperand::reg(MachineReg::phys(T0)),
+                MachineOperand::FrameIndex(slot),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Sw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::reg(MachineReg::phys(T0)),
+                MachineOperand::imm(0),
+            ],
+        ),
+    );
+
+    assert_eq!(finalize_machine_frame_operands(&mut function), 1);
+    let stats = fold_post_schedule_physical_identities(&mut function);
+    let block = function.blocks.get(entry).unwrap();
+    assert_eq!(stats.physical_address_offsets_folded, 1);
+    assert_eq!(stats.physical_zero_stores_folded, 1);
+    assert_eq!(block.insts.len(), 1);
+    assert_eq!(block.insts[0].opcode, MachineOpcode::Rv(RvOpcode::Sw));
+    assert_eq!(
+        block.insts[0].operands,
+        vec![
+            MachineOperand::reg(MachineReg::phys(ZERO)),
+            MachineOperand::reg(MachineReg::phys(S0)),
+            MachineOperand::imm(-20),
+        ]
+    );
+}
+
+#[test]
+fn post_schedule_address_fold_keeps_live_address_register() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addi),
+            vec![
+                MachineOperand::reg(MachineReg::phys(T0)),
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::imm(4),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Lw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A1)),
+                MachineOperand::reg(MachineReg::phys(T0)),
+                MachineOperand::imm(8),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addiw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A2)),
+                MachineOperand::reg(MachineReg::phys(T0)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+
+    let stats = fold_post_schedule_physical_identities(&mut function);
+    let block = function.blocks.get(entry).unwrap();
+    assert_eq!(stats.physical_address_offsets_folded, 0);
+    assert_eq!(block.insts.len(), 3);
+    assert_eq!(block.insts[0].opcode, MachineOpcode::Rv(RvOpcode::Addi));
+}
+
+#[test]
+fn post_schedule_fold_preserves_callee_saved_frame_layout() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+            vec![
+                MachineOperand::reg(MachineReg::phys(S1)),
+                MachineOperand::imm(0),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Sw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(S1)),
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::imm(0),
+            ],
+        ),
+    );
+
+    let stats = fold_post_schedule_physical_identities(&mut function);
+    let block = function.blocks.get(entry).unwrap();
+    assert_eq!(stats.physical_zero_stores_folded, 0);
+    assert_eq!(block.insts.len(), 2);
+    assert_eq!(
+        block.insts[1].operands[0],
+        MachineOperand::reg(MachineReg::phys(S1))
     );
 }
 

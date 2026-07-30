@@ -15,6 +15,8 @@ use super::{
 pub struct MachineCombineStats {
     pub producer_copies_folded: usize,
     pub physical_producer_copies_folded: usize,
+    pub physical_zero_stores_folded: usize,
+    pub physical_address_offsets_folded: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -616,6 +618,186 @@ pub fn fold_physical_producer_copies(function: &mut MachineFunction) -> MachineC
     }
 
     stats
+}
+
+/// Folds identities exposed by post-RA scheduling while operands still carry
+/// register and memory roles.
+// PERF: The 60-case backend ablation attributes 27 producer-copy folds and 72
+// adjacent zero/address folds to this position after scheduling.
+pub fn fold_post_schedule_physical_identities(
+    function: &mut MachineFunction,
+) -> MachineCombineStats {
+    let mut stats = MachineCombineStats::default();
+    if MachineCfgFacts::new(function).is_none() {
+        return stats;
+    }
+    let liveness = analyze_physical_block_liveness(function);
+
+    for (block_id, block) in function.blocks.iter_mut() {
+        let live_out = liveness.get(&block_id.raw()).map(|block| &block.live_out);
+        let mut index = 0usize;
+        while index + 1 < block.insts.len() {
+            if foldable_physical_zero_store(&block.insts, index, live_out).is_some() {
+                block.insts[index + 1].operands[0] = MachineOperand::reg(MachineReg::phys(ZERO));
+                block.insts.remove(index);
+                stats.physical_zero_stores_folded += 1;
+                index = index.saturating_sub(1);
+                continue;
+            }
+
+            if let Some((base, combined_offset)) =
+                foldable_physical_address_offset(&block.insts, index, live_out)
+            {
+                block.insts[index + 1].operands[1] = MachineOperand::reg(MachineReg::phys(base));
+                block.insts[index + 1].operands[2] = MachineOperand::imm(combined_offset);
+                block.insts.remove(index);
+                stats.physical_address_offsets_folded += 1;
+                index = index.saturating_sub(1);
+                continue;
+            }
+            index += 1;
+        }
+    }
+
+    stats
+}
+
+fn foldable_physical_zero_store(
+    insts: &[MachineInst],
+    index: usize,
+    live_out: Option<&HashSet<PhysReg>>,
+) -> Option<PhysReg> {
+    let zero_reg = zero_materialization_destination(insts.get(index)?)?;
+    let store = insts.get(index + 1)?;
+    if super::is_callee_saved(zero_reg)
+        || physical_store_source(store) != Some(zero_reg)
+        || physical_memory_base(store) == Some(zero_reg)
+        || physical_reg_live_after(insts, index + 1, live_out, zero_reg)
+    {
+        return None;
+    }
+    Some(zero_reg)
+}
+
+fn foldable_physical_address_offset(
+    insts: &[MachineInst],
+    index: usize,
+    live_out: Option<&HashSet<PhysReg>>,
+) -> Option<(PhysReg, i64)> {
+    let (address, base, displacement) = physical_addi(insts.get(index)?)?;
+    let (value, memory_base, offset, is_load) = physical_memory_access(insts.get(index + 1)?)?;
+    if super::is_callee_saved(address)
+        || address == base
+        || memory_base != address
+        || !is_load && value == address
+        || !(is_load && value == address)
+            && physical_reg_live_after(insts, index + 1, live_out, address)
+    {
+        return None;
+    }
+    let combined_offset = displacement.checked_add(offset)?;
+    (-2048..=2047)
+        .contains(&combined_offset)
+        .then_some((base, combined_offset))
+}
+
+fn zero_materialization_destination(inst: &MachineInst) -> Option<PhysReg> {
+    if inst.opcode != MachineOpcode::Pseudo(PseudoOpcode::LoadImm)
+        || !inst.implicit_uses.is_empty()
+        || !inst.implicit_defs.is_empty()
+    {
+        return None;
+    }
+    let [
+        MachineOperand::Reg(MachineReg::Phys(destination)),
+        MachineOperand::Imm(0),
+    ] = inst.operands.as_slice()
+    else {
+        return None;
+    };
+    Some(*destination)
+}
+
+fn physical_store_source(inst: &MachineInst) -> Option<PhysReg> {
+    if inst.opcode == MachineOpcode::Pseudo(PseudoOpcode::SpillStore)
+        && inst.implicit_uses.is_empty()
+        && inst.implicit_defs.is_empty()
+    {
+        let MachineOperand::Reg(MachineReg::Phys(source)) = inst.operands.first()? else {
+            return None;
+        };
+        return Some(*source);
+    }
+    let MachineOpcode::Rv(opcode) = inst.opcode else {
+        return None;
+    };
+    if !matches!(opcode.profile(), OperandProfile::Store { .. })
+        || !inst.implicit_uses.is_empty()
+        || !inst.implicit_defs.is_empty()
+    {
+        return None;
+    }
+    let MachineOperand::Reg(MachineReg::Phys(source)) = inst.operands.first()? else {
+        return None;
+    };
+    Some(*source)
+}
+
+fn physical_memory_base(inst: &MachineInst) -> Option<PhysReg> {
+    let MachineOpcode::Rv(opcode) = inst.opcode else {
+        return None;
+    };
+    if !matches!(
+        opcode.profile(),
+        OperandProfile::Load { .. } | OperandProfile::Store { .. }
+    ) {
+        return None;
+    }
+    let MachineOperand::Reg(MachineReg::Phys(base)) = inst.operands.get(1)? else {
+        return None;
+    };
+    Some(*base)
+}
+
+fn physical_addi(inst: &MachineInst) -> Option<(PhysReg, PhysReg, i64)> {
+    if inst.opcode != MachineOpcode::Rv(RvOpcode::Addi)
+        || !inst.implicit_uses.is_empty()
+        || !inst.implicit_defs.is_empty()
+    {
+        return None;
+    }
+    let [
+        MachineOperand::Reg(MachineReg::Phys(destination)),
+        MachineOperand::Reg(MachineReg::Phys(base)),
+        MachineOperand::Imm(displacement),
+    ] = inst.operands.as_slice()
+    else {
+        return None;
+    };
+    Some((*destination, *base, *displacement))
+}
+
+fn physical_memory_access(inst: &MachineInst) -> Option<(PhysReg, PhysReg, i64, bool)> {
+    let MachineOpcode::Rv(opcode) = inst.opcode else {
+        return None;
+    };
+    let is_load = match opcode.profile() {
+        OperandProfile::Load { .. } => true,
+        OperandProfile::Store { .. } => false,
+        _ => return None,
+    };
+    if !inst.implicit_uses.is_empty() || !inst.implicit_defs.is_empty() {
+        return None;
+    }
+    let [
+        MachineOperand::Reg(MachineReg::Phys(value)),
+        MachineOperand::Reg(MachineReg::Phys(base)),
+        MachineOperand::Imm(offset),
+    ] = inst.operands.as_slice()
+    else {
+        return None;
+    };
+    Some((*value, *base, *offset, is_load))
 }
 
 fn foldable_producer_copy(

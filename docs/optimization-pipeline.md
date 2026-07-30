@@ -42,7 +42,9 @@ reuse copy.
 The production loop-analysis path uses `LoopNestAnalysis`, `ScalarEvolution`,
 exact use-point `AffineResolver` results, alias/range facts, and bounded pressure models. Machine
 optimization then applies target combines, greedy register allocation, the
-local load-use scheduler, block placement, branch folding, and peepholes.
+local load-use scheduler, typed post-schedule physical combines, frame-operand
+finalization, and block-aware fallthrough emission. Text assembly cleanup is
+limited to final-distance long-branch relaxation.
 
 The former Presburger-backed dependence checks and polyhedral scheduler are
 preserved on `experiment/polyhedral-8aa3a3e`; they are not part of the production

@@ -835,7 +835,8 @@ prologue/epilogue store/load，并可能让对齐后的 frame 缩小 16 字节�
 - `machine.rs`：寄存器类、物理寄存器、虚拟寄存器、live interval、
   register assignment；
 - `asm.rs`：保留 Machine emitter 共用的 immediate/load/store helper、
-  constant data emission 和最终 assembly cleanup。
+  constant data emission，以及唯一需要最终字节布局的 long-branch relaxation。
+  寄存器、访存和 fallthrough peephole 不再解析汇编字符串。
 
 ### Backend Pipeline
 
@@ -855,9 +856,10 @@ MIR optimized
   -> Greedy register allocation
   -> Spill rewrite and reallocation
   -> Machine local scheduling
-  -> Frame layout finalization
+  -> Post-schedule physical combine and frame-operand finalization
   -> Prologue / epilogue insertion
-  -> Machine assembly emission
+  -> Machine block fallthrough emission
+  -> Final long-branch relaxation
 ```
 
 当前实现状态：
@@ -870,8 +872,8 @@ MIR optimized
   machine combiner 和 RVV/SIMD。
 
 LIR 仍然是可产物化的后端边界，但默认发射输入已经是 Machine IR。后续不应
-恢复旧 LIR string emitter；目标相关改进应落在 Machine lowering、GreedyRA、
-Machine peephole 或最终 assembly cleanup 上。
+恢复旧 LIR string emitter；目标相关改进应落在 Machine lowering、GreedyRA
+或 typed Machine peephole。文本层只保留必须知道最终字节距离的 relaxation。
 
 Machine frame finalization 有一个重要 ABI 不变量：如果 Machine lowering 为
 callee 的栈上传参生成了显式 `s0` 访问，例如第 9 个整数/指针参数从 `0(s0)`
@@ -1463,19 +1465,20 @@ RISC-V backend: target-specific peephole and ABI lowering
 - `ReuseUpdateStoreAddress`：复用 update-store 形态中的地址计算，减少
   重复 `Index` 降级成本；
 - LIR cleanup / backend peephole：O1 LIR lowering 后会做块内 vreg copy
-  propagation 和 dead vreg 赋值删除；最终汇编 cleanup 继续删除 `mv x, x`、
-  跳到下一条 label 的 `j`、显然冗余的 `addi x, x, 0`，并在地址寄存器
-  已死时把相邻 `addi addr, base, imm; load/store off(addr)` 折成单条
-  带偏移访存；当 `li/add/addi/load/la` 等单定义指令后紧跟 `mv`，且原
-  目标寄存器之后已死时，会把定义直接改到 `mv` 目标上；`li r, 0; sw r`
-  在 `r` 已死时改成 `sw zero`，减少 BOOMv3 前端和 rename 阶段的无用 uop；
-  如果 long-branch 规划因为 machine-instruction upper bound 生成了
+  propagation 和 dead vreg 赋值删除。Machine scheduler 后再次运行 typed
+  physical producer-copy combine，并以 Machine operand profile 和 CFG
+  liveness 折叠 `li r, 0; store r` 及
+  `addi addr, base, imm; load/store off(addr)`。可编码的 `FrameIndex` 会在
+  saved-register 集合稳定后定型为 RV64 offset/`addi`，所以栈地址也走同一
+  合法性逻辑；未知、大偏移仍交给 pseudo emitter 保守展开。文本层不再猜测
+  opcode 的 def/use。如果 long-branch 规划因为 machine-instruction upper bound 生成了
   `branch-to-skip + lla + jalr` trampoline，但最终汇编布局证明目标仍在安全
   条件分支范围内，cleanup 会把它缩回单条条件分支；
 - machine block layout：后端发射汇编前会按 successor 贪心重排 basic
   block，使无条件跳转目标优先成为下一条 label；如果 jump 目标已排过，
-  则尝试让条件分支目标成为 fallthrough，交给最终 asm cleanup 做 branch
-  inversion。这主要降低 BOOMv3 前端在 loop header、if ladder 和 call
+  则尝试让条件分支目标成为 fallthrough。Machine emitter 根据相邻 block
+  identity 直接省略 `jal`，必要时反转条件并保留另一条 CFG edge，而不再把
+  block label 关系降成字符串后重新识别。这主要降低 BOOMv3 前端在 loop header、if ladder 和 call
   continuation 上的无条件跳转压力；
 - machine frame emission：没有 call、frame object、outgoing stack arg、
   callee-saved 使用，且 Machine IR 没有显式 `s0` 访问的 leaf function 不再

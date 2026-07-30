@@ -641,3 +641,21 @@ and other self-loop gains without benchmark-name or input dispatch. The full
 Rust suite and Docker `100/100 + 40/40` oracles pass; all 60 verifier-enabled
 performance assemblies match the measured split-disabled compiler. Production
 Rust falls from 50,004 to 49,505 `cloc` code lines.
+
+The Machine assembly-cleanup retirement tranche removes register-name parsing,
+textual def/use guesses, and duplicated move/address/store matchers from the
+assembly layer. Block fallthrough is resolved from Machine block identity;
+post-schedule producer copies, zero stores, and address offsets use typed
+operands plus full physical CFG liveness. Encodable frame references are
+finalized only after the saved-register set is fixed. Unknown offsets, live
+address temporaries, and store-value/address aliasing reject the fold. The
+remaining textual step only relaxes compiler-generated long-branch trampolines
+using final byte distance.
+
+Against direct baseline `f98043a`, 54/60 performance assemblies are identical;
+`01_mm1/2/3` and `crypto-1/2/3` only remove dead zero materializations. The
+five-batch, three-measurement, one-warmup median-wall protocol changes those
+six StarLight times by `-0.92%/-0.71%/-0.53%/+0.39%/+0.45%/+0.03%`,
+respectively. No regression reaches 1%. The full Rust suite, Docker
+`100/100 + 40/40`, and all 60 verifier-enabled compilations pass. Production
+Rust falls from 49,505 to 49,435 `cloc` code lines.

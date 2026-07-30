@@ -42,11 +42,15 @@ pub mod verify;
 pub use coalesce::{MachineCopyCoalesceStats, coalesce_machine_copies};
 pub use combine::{
     MachineCombineStats, MachineLoopBranchStats, combine_machine_producer_copies,
-    fold_physical_producer_copies, rotate_machine_loop_branches,
+    fold_physical_producer_copies, fold_post_schedule_physical_identities,
+    rotate_machine_loop_branches,
 };
 pub use dump::dump_machine_function;
 pub use emit::emit_machine_function;
-pub use frame::{MachineFrameLayout, MachineFramePlan, layout_machine_frame, plan_machine_frame};
+pub use frame::{
+    MachineFrameLayout, MachineFramePlan, finalize_machine_frame_operands, layout_machine_frame,
+    plan_machine_frame,
+};
 pub use global_anchor::{
     GlobalAddress, GlobalAddressLayout, GlobalAnchorStats, GlobalSection, global_align,
     global_bytes, localize_owned_global_addresses, share_dominating_global_anchor,

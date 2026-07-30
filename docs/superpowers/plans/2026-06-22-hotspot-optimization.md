@@ -1228,6 +1228,35 @@ inputs pass MIR/SSA/LIR verification, and their assembly is byte-identical to
 the measured split-disabled compiler. Production Rust falls from `50,004` to
 `49,505` `cloc` code lines.
 
+## Typed Machine Cleanup and Fallthrough Emission
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct baseline
+is `f98043a refactor(machine): retire neutral split cursor paths`.
+
+Disabling the former textual assembly cleanup changed 57/60 performance
+outputs: 2,184 jumps, 51 branch inversions, 39 address additions, 33 zero
+stores, 27 producer moves, nine loads, and three final-distance long branches.
+The first two groups are now derived directly from Machine block layout during
+emission. Scheduling-exposed producer copies are handled by rerunning the
+physical combiner, while zero stores and encodable address offsets use operand
+profiles plus whole-CFG physical liveness. Frame references are resolved after
+register allocation fixes the saved-register area. Only the three
+`matmul1/2/3` final-distance relaxations remain textual.
+
+The old cleanup's register-string parser, local deadness guess, move matcher,
+and load/store parser are deleted. Focused tests cover fallthrough inversion,
+the frame-address/zero-store fold chain, and rejection when an address register
+remains live. The full Rust suite and Rust 1.85 Docker build pass; Docker
+functional and h_functional pass `100/100` and `40/40`. All 60 performance
+inputs pass verifier-enabled compilation. Relative to the direct baseline,
+54 assemblies are byte-identical and `01_mm1/2/3` plus `crypto-1/2/3` only
+remove dead zero materializations.
+
+The affected six cases pass the full five-batch, three-measurement,
+one-warmup median-wall protocol. Candidate deltas are
+`-0.92%/-0.71%/-0.53%/+0.39%/+0.45%/+0.03%`; no regression reaches 1%.
+Production Rust falls from `49,505` to `49,435` `cloc` code lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:

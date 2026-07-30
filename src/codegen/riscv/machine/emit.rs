@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::codegen::riscv::asm::{
     emit_addi_or_li_add, emit_adjust_sp, emit_load_double, emit_load_float, emit_load_reg,
@@ -7,13 +7,13 @@ use crate::codegen::riscv::asm::{
 use crate::error::CompileError;
 use crate::hir::symbol::SymbolTable;
 
+pub(crate) use super::frame::used_callee_saved_regs;
 use super::frame::{layout_machine_frame, plan_machine_frame};
 use super::regalloc::{MachineBlockFrequency, estimate_machine_block_frequency};
 use super::target::{S0, T6, ZERO};
 use super::{
     MachineBlockId, MachineFrameLayout, MachineFramePlan, MachineFunction, MachineInst,
-    MachineOpcode, MachineOperand, MachineReg, PhysReg, PseudoOpcode, RegClass, RvOpcode,
-    is_callee_saved,
+    MachineOpcode, MachineOperand, MachineReg, PseudoOpcode, RegClass, RvOpcode,
 };
 
 const CONDITIONAL_BRANCH_SAFE_BYTES: u64 = 3500;
@@ -58,15 +58,38 @@ pub fn emit_machine_function(
         frame_prologue_size_upper_bound(&frame, has_calls),
     );
     let mut long_branch_counter = 0usize;
-    for block_id in block_ids {
+    for (layout_index, block_id) in block_ids.iter().copied().enumerate() {
         let Some(block) = function.blocks.get(block_id) else {
             return Err(CompileError::new("internal error: missing machine block"));
         };
+        let fallthrough = block_ids.get(layout_index + 1).copied();
+        let tail = fallthrough.and_then(|next| fallthrough_tail(block, next));
+        let return_falls_through = fallthrough.is_none()
+            && !frame_plan.return_is_unframed(block_id)
+            && block
+                .insts
+                .last()
+                .is_some_and(|inst| inst.opcode == MachineOpcode::Pseudo(PseudoOpcode::Return));
         out.push(format!("{}:", block_label(&function.name, block_id)));
         if frame_plan.prologue_block() == Some(block_id) {
             emit_frame_prologue(&mut out, &frame, has_calls);
         }
         for (inst_index, inst) in block.insts.iter().enumerate() {
+            if tail
+                .as_ref()
+                .is_some_and(|tail| tail.omitted_jump == inst_index)
+                || return_falls_through && inst_index + 1 == block.insts.len()
+            {
+                continue;
+            }
+            let inst = tail
+                .as_ref()
+                .and_then(|tail| {
+                    tail.rewritten_branch
+                        .as_ref()
+                        .and_then(|(index, branch)| (*index == inst_index).then_some(branch))
+                })
+                .unwrap_or(inst);
             emit_inst(
                 function,
                 symbols,
@@ -89,6 +112,48 @@ pub fn emit_machine_function(
     out.push("\tret".to_string());
     out.push(format!("\t.size {}, .-{}", function.name, function.name));
     Ok(out)
+}
+
+struct FallthroughTail {
+    omitted_jump: usize,
+    rewritten_branch: Option<(usize, MachineInst)>,
+}
+
+// PERF: Block placement deliberately makes a hot successor adjacent. Resolving
+// that relation here removes the corresponding `jal`, and inverts a two-way
+// tail when the conditional edge is the selected fallthrough.
+fn fallthrough_tail(
+    block: &super::MachineBlock,
+    next_block: MachineBlockId,
+) -> Option<FallthroughTail> {
+    let jump_index = block.insts.len().checked_sub(1)?;
+    let jump_target = unconditional_jump_target(block.insts.get(jump_index)?)?;
+    if jump_target == next_block {
+        return Some(FallthroughTail {
+            omitted_jump: jump_index,
+            rewritten_branch: None,
+        });
+    }
+
+    let branch_index = jump_index.checked_sub(1)?;
+    let branch = block.insts.get(branch_index)?;
+    if conditional_branch_target(branch) != Some(next_block) {
+        return None;
+    }
+    let MachineOpcode::Rv(opcode) = branch.opcode else {
+        return None;
+    };
+    let mut rewritten = branch.clone();
+    rewritten.opcode = MachineOpcode::Rv(invert_branch_opcode(opcode).ok()?);
+    let target = rewritten
+        .operands
+        .iter_mut()
+        .find(|operand| matches!(operand, MachineOperand::Block(_)))?;
+    *target = MachineOperand::Block(jump_target);
+    Some(FallthroughTail {
+        omitted_jump: jump_index,
+        rewritten_branch: Some((branch_index, rewritten)),
+    })
 }
 
 fn emit_frame_prologue(out: &mut Vec<String>, frame: &MachineFrameLayout, has_calls: bool) {
@@ -741,29 +806,6 @@ fn invert_branch_opcode(opcode: RvOpcode) -> Result<RvOpcode, CompileError> {
     }
 }
 
-pub(crate) fn used_callee_saved_regs(function: &MachineFunction) -> Vec<PhysReg> {
-    let mut regs = Vec::new();
-    let mut seen = BTreeSet::new();
-    for (_, block) in function.blocks.iter() {
-        for inst in &block.insts {
-            for operand in &inst.operands {
-                let MachineOperand::Reg(MachineReg::Phys(reg)) = operand else {
-                    continue;
-                };
-                if is_callee_saved(*reg) && seen.insert(reg.name()) {
-                    regs.push(*reg);
-                }
-            }
-            for reg in inst.implicit_uses.iter().chain(&inst.implicit_defs) {
-                if is_callee_saved(*reg) && seen.insert(reg.name()) {
-                    regs.push(*reg);
-                }
-            }
-        }
-    }
-    regs
-}
-
 fn function_has_calls(function: &MachineFunction) -> bool {
     function
         .blocks
@@ -1030,5 +1072,38 @@ mod tests {
         let layout = layout_machine_blocks(&function);
         assert_eq!(layout.first(), Some(&entry));
         assert_eq!(layout.get(1), Some(&loop_header));
+    }
+
+    #[test]
+    fn fallthrough_tail_inverts_branch_to_omit_jump() {
+        let mut function = MachineFunction::new(SymbolId::from_raw(0), "layout");
+        let entry = function.entry;
+        let fallthrough = function.append_block(Some("fallthrough".to_string()));
+        let other = function.append_block(Some("other".to_string()));
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Bne),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(A0)),
+                    hard_zero(),
+                    MachineOperand::block(fallthrough),
+                ],
+            ),
+        );
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Jal),
+                vec![hard_zero(), MachineOperand::block(other)],
+            ),
+        );
+
+        let block = function.blocks.get(entry).expect("entry block");
+        let tail = fallthrough_tail(block, fallthrough).expect("fallthrough rewrite");
+        let (_, branch) = tail.rewritten_branch.expect("rewritten branch");
+        assert_eq!(tail.omitted_jump, 1);
+        assert_eq!(branch.opcode, MachineOpcode::Rv(RvOpcode::Beq));
+        assert_eq!(branch.operands[2], MachineOperand::block(other));
     }
 }
