@@ -6,7 +6,7 @@ use crate::mir::analysis::alias::explicitly_addressed_locals;
 use crate::mir::core::conditional_region::{BoolCombine, ConditionalPredicate};
 use crate::mir::core::expr::{binary_i32, const_i32, copy_local, unary_i32};
 use crate::mir::core::liveness::LocalLiveness;
-use crate::mir::core::scalar_transfer::{ScalarRegionTransfer, ScalarValueId};
+use crate::mir::core::scalar_transfer::ScalarRegionTransfer;
 use crate::mir::core::visit::LocalAccessCounts;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -323,9 +323,9 @@ fn match_reduction(
         };
         let (lhs, rhs) = region.binary(updated, MirBinaryOp::Add)?;
         let contribution = if region.input(lhs) == Some(accumulator) {
-            scalar_operand(region, rhs)
+            region.operand(rhs)
         } else if region.input(rhs) == Some(accumulator) {
-            scalar_operand(region, lhs)
+            region.operand(lhs)
         } else {
             None
         }?;
@@ -339,14 +339,6 @@ fn match_reduction(
         return Err(Reject::ReductionShape);
     }
     Ok(reduction)
-}
-
-fn scalar_operand(region: &ScalarRegionTransfer, value: ScalarValueId) -> Option<Operand> {
-    if let Some(local) = region.input(value) {
-        Some(copy_local(local))
-    } else {
-        region.constant(value).map(const_i32)
-    }
 }
 
 fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(), CompileError> {

@@ -924,6 +924,21 @@ fn unroll_and_jam_groups_four_exact_affine_lanes_and_keeps_scalar_tail() {
 }
 
 #[test]
+fn unroll_and_jam_matches_the_multiply_add_equation_not_operand_order() {
+    let source = EXACT_NEST.replace(
+        "sum = sum + C[i][k] * A[k][j];",
+        "sum = C[i][k] * A[k][j] + sum;",
+    );
+    let mut program = prepare_program(&source);
+    let ctx = run_unroll_and_jam(&mut program);
+
+    assert_eq!(ctx.stats.counter("loop-unroll-and-jam", "rewrites"), 1);
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("equation-matched MIR failed verification: {err}");
+    }
+}
+
+#[test]
 fn unroll_and_jam_rejects_exhausted_integer_pressure_reserve() {
     let mut program = prepare_program(HIGH_PRESSURE_NEST);
     let before = program_shape(&program);

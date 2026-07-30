@@ -269,10 +269,7 @@ fn match_reduction_candidate(
     let latch = match_accumulator_output_latch(function, &outer_guard, accumulator)
         .ok_or(Reject::LatchShape)?;
     let boundary = outer_values
-        .scalar_remainder_contract(
-            [accumulator, body.product, body.accumulate_temp],
-            outer_guard.exit,
-        )
+        .scalar_remainder_contract(body.defined_locals.iter().copied(), outer_guard.exit)
         .map_err(|_| Reject::ScalarShape)?;
     let Statement::Assign { place: output, .. } = &latch.output else {
         return Err(Reject::LatchShape);
@@ -280,7 +277,7 @@ fn match_reduction_candidate(
     let grouped = GroupedLaneAccesses::analyze(
         analyses.alias(),
         output,
-        &[(&body.product_lhs, &body.product_rhs)],
+        &[(&body.lhs, &body.rhs)],
         &defined,
         outer_guard.induction,
         &[outer_guard.induction, inner_guard.induction],
@@ -294,18 +291,18 @@ fn match_reduction_candidate(
         return Err(Reject::Dependence);
     };
 
-    let distinct = HashSet::from([
+    let mut distinct = HashSet::from([
         outer_guard.induction,
         inner_guard.induction,
-        accumulator,
-        body.product,
-        body.accumulate_temp,
         body.inner_update_temp,
         latch.update_temp,
         outer_guard.condition,
         inner_guard.condition,
     ]);
-    if distinct.len() != 9
+    if body
+        .defined_locals
+        .iter()
+        .any(|local| !distinct.insert(*local))
         || !distinct
             .iter()
             .all(|local| local_is_plain_i32(function, *local))
@@ -332,7 +329,10 @@ fn match_reduction_candidate(
         )
         .ok_or(Reject::ControlShape)?,
         carried: accumulator,
-        body: GroupedLaneBody::Linear(body.lane_body),
+        body: GroupedLaneBody::Reduction {
+            lhs: body.lhs,
+            rhs: body.rhs,
+        },
         inner_update: body.inner_update,
         output: latch.output,
         promotions: vec![matrix.invariant.clone()],
@@ -687,30 +687,31 @@ fn successor_start_source(
 #[derive(Clone)]
 struct InnerBody {
     accumulator: LocalId,
-    product: LocalId,
-    product_lhs: Operand,
-    product_rhs: Operand,
-    accumulate_temp: LocalId,
+    lhs: Operand,
+    rhs: Operand,
+    defined_locals: Vec<LocalId>,
     inner_update_temp: LocalId,
-    lane_body: Vec<Statement>,
     inner_update: Vec<Statement>,
 }
 
 fn match_inner_body(function: &MirFunction, counted: &CountedLoop) -> Option<InnerBody> {
     let block = function.blocks.get(counted.latch)?;
-    let reduction = find_multiply_add_reduction(block)?;
+    let lane_body = block
+        .statements
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !counted.induction_update_statements.contains(index))
+        .map(|(_, statement)| statement.clone())
+        .collect::<Vec<_>>();
+    let reduction = find_multiply_add_reduction(function, &lane_body)?;
     if counted.step != 1
         || counted.induction_update_statements.is_empty()
-        || block.statements.iter().enumerate().any(|(index, _)| {
-            !reduction.statement_indices.contains(&index)
-                && !counted.induction_update_statements.contains(&index)
-        })
         || !matches!(block.terminator, Terminator::Goto(_))
     {
         return None;
     }
-    if !matches!(&reduction.product_lhs, Operand::Copy(place) if matches!(place.as_ref(), Place::Index { .. }))
-        || !matches!(&reduction.product_rhs, Operand::Copy(place) if matches!(place.as_ref(), Place::Index { .. }))
+    if !matches!(&reduction.lhs, Operand::Copy(place) if matches!(place.as_ref(), Place::Index { .. }))
+        || !matches!(&reduction.rhs, Operand::Copy(place) if matches!(place.as_ref(), Place::Index { .. }))
     {
         return None;
     }
@@ -721,16 +722,10 @@ fn match_inner_body(function: &MirFunction, counted: &CountedLoop) -> Option<Inn
 
     Some(InnerBody {
         accumulator: reduction.accumulator,
-        product: reduction.product,
-        product_lhs: reduction.product_lhs,
-        product_rhs: reduction.product_rhs,
-        accumulate_temp: reduction.accumulate_temp,
+        lhs: reduction.lhs,
+        rhs: reduction.rhs,
+        defined_locals: reduction.defined_locals,
         inner_update_temp: *inner_update_temp,
-        lane_body: reduction
-            .statement_indices
-            .iter()
-            .map(|index| block.statements.get(*index).cloned())
-            .collect::<Option<Vec<_>>>()?,
         inner_update,
     })
 }

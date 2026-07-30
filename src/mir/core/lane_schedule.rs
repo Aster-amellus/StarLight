@@ -11,11 +11,15 @@ use crate::mir::{
 
 /// Exact acyclic region executed once for each grouped outer-loop lane.
 pub(crate) enum GroupedLaneBody {
-    Linear(Vec<Statement>),
+    Reduction {
+        lhs: Operand,
+        rhs: Operand,
+    },
     Conditional {
         predicate: Vec<Statement>,
         condition: LocalId,
-        selected: Vec<Statement>,
+        lhs: Operand,
+        rhs: Operand,
         base_limit: i32,
     },
 }
@@ -44,14 +48,16 @@ impl GroupedLaneSchedule {
             .iter()
             .map(|_| function.push_temp(MirType::I32))
             .collect::<Vec<_>>();
+        let product = function.push_temp(MirType::I32);
         match &self.body {
-            GroupedLaneBody::Linear(body) => {
-                self.emit_linear(function, indices, carried, &promoted, body)
+            GroupedLaneBody::Reduction { lhs, rhs } => {
+                self.emit_linear(function, indices, carried, &promoted, product, lhs, rhs)
             }
             GroupedLaneBody::Conditional {
                 predicate,
                 condition,
-                selected,
+                lhs,
+                rhs,
                 base_limit,
             } => self.emit_conditional(
                 function,
@@ -60,7 +66,9 @@ impl GroupedLaneSchedule {
                 &promoted,
                 predicate,
                 *condition,
-                selected,
+                product,
+                lhs,
+                rhs,
                 *base_limit,
             ),
         }
@@ -72,14 +80,17 @@ impl GroupedLaneSchedule {
         indices: GroupedLaneLocals,
         carried: GroupedLaneLocals,
         promoted: &[LocalId],
-        lane_body: &[Statement],
+        product: LocalId,
+        lhs: &Operand,
+        rhs: &Operand,
     ) -> Result<(), CompileError> {
         let [header, preheader, inner_header, body, latch] = function
             .next_block_ids()
             .ok_or_else(|| CompileError::new("too many MIR blocks for grouped lane loop"))?;
         let mut statements = self.promotion_statements(promoted);
+        let reduction = self.reduction_body(product, lhs, rhs);
         for lane in 0..GROUPED_LANE_COUNT {
-            statements.extend(self.remap_lane(lane_body, &indices, &carried, promoted, lane));
+            statements.extend(self.remap_lane(&reduction, &indices, &carried, promoted, lane));
         }
         statements.extend(self.inner_update.clone());
 
@@ -120,7 +131,9 @@ impl GroupedLaneSchedule {
         promoted: &[LocalId],
         predicate: &[Statement],
         condition: LocalId,
-        selected: &[Statement],
+        product: LocalId,
+        lhs: &Operand,
+        rhs: &Operand,
         base_limit: i32,
     ) -> Result<(), CompileError> {
         let output_indices =
@@ -159,6 +172,7 @@ impl GroupedLaneSchedule {
 
         let predicates = [pred0, pred1, pred2, pred3];
         let selected_blocks = [selected0, selected1, selected2, selected3];
+        let reduction = self.reduction_body(product, lhs, rhs);
         for lane in 0..GROUPED_LANE_COUNT {
             let next = predicates.get(lane + 1).copied().unwrap_or(inner_latch);
             let mut statements = if lane == 0 {
@@ -177,7 +191,7 @@ impl GroupedLaneSchedule {
         for lane in 0..GROUPED_LANE_COUNT {
             let next = predicates.get(lane + 1).copied().unwrap_or(inner_latch);
             function.blocks.push(BasicBlock::goto(
-                self.remap_lane(selected, &indices, &carried, promoted, lane),
+                self.remap_lane(&reduction, &indices, &carried, promoted, lane),
                 next,
             ));
         }
@@ -244,6 +258,18 @@ impl GroupedLaneSchedule {
             .zip(promoted)
             .map(|(promotion, local)| assign_local(*local, Rvalue::Use(promotion.clone())))
             .collect()
+    }
+
+    fn reduction_body(&self, product: LocalId, lhs: &Operand, rhs: &Operand) -> [Statement; 2] {
+        [
+            assign_i32_binary(product, MirBinaryOp::Mul, lhs.clone(), rhs.clone()),
+            assign_i32_binary(
+                self.carried,
+                MirBinaryOp::Add,
+                copy_local(self.carried),
+                copy_local(product),
+            ),
+        ]
     }
 
     fn grouped_initializers(

@@ -13,7 +13,7 @@ use crate::mir::core::lane_schedule::{GroupedLaneBody, GroupedLaneSchedule};
 use crate::mir::core::liveness::{loop_integer_pressure_fits, peak_integer_pressure};
 use crate::mir::core::loop_facts::LoopRewriteBoundaryError;
 use crate::mir::core::loop_shape::{
-    CountedLoop, GROUPED_LANE_STEP, JammedLoopControl, LoopConditionForm, MultiplyAddReduction,
+    CountedLoop, GROUPED_LANE_STEP, JammedLoopControl, LoopConditionForm,
     analyze_square_counted_loop_nest, clone_zero_initializers, find_multiply_add_reduction,
     match_accumulator_output_latch,
 };
@@ -25,7 +25,7 @@ use crate::mir::passes::counters::{PassCounters, rejection_reasons};
 use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
-use crate::mir::{BasicBlockId, MirFunction, MirProgram, Operand, Place, Statement, Terminator};
+use crate::mir::{MirFunction, MirProgram, Operand, Place, Statement, Terminator};
 
 /// Groups four adjacent lanes of a strict branch-controlled integer reduction.
 pub struct LoopBranchReductionJam;
@@ -215,8 +215,15 @@ fn match_candidate(
     {
         return Err(Reject::PredicateShape);
     }
-    let reduction = match_reduction(function, analyses.alias(), local_counts, diamond.update)
-        .ok_or(Reject::BodyShape)?;
+    let reduction = find_multiply_add_reduction(
+        function,
+        &function
+            .blocks
+            .get(diamond.update)
+            .ok_or(Reject::BodyShape)?
+            .statements,
+    )
+    .ok_or(Reject::BodyShape)?;
     let accumulator = reduction.accumulator;
     let inner_initializers = clone_zero_initializers(
         function,
@@ -235,13 +242,9 @@ fn match_candidate(
     else {
         return Err(Reject::BodyShape);
     };
-    let mut lane_private = vec![accumulator];
+    let mut lane_private = reduction.defined_locals.clone();
     lane_private.extend(predicate.defined_locals.iter().copied());
-    lane_private.extend([
-        reduction.product,
-        reduction.accumulate_temp,
-        *inner_update_temp,
-    ]);
+    lane_private.push(*inner_update_temp);
     let boundary = outer_values
         .scalar_remainder_contract(lane_private, outer_guard.exit)
         .map_err(|error| match error {
@@ -256,7 +259,7 @@ fn match_candidate(
         output,
         &[
             (predicate_lhs, predicate_rhs),
-            (&reduction.product_lhs, &reduction.product_rhs),
+            (&reduction.lhs, &reduction.rhs),
         ],
         &defined,
         outer_guard.induction,
@@ -296,14 +299,12 @@ fn match_candidate(
     let mut mandatory_distinct = vec![
         outer_guard.induction,
         inner_guard.induction,
-        accumulator,
-        reduction.product,
-        reduction.accumulate_temp,
         *inner_update_temp,
         latch.update_temp,
         outer_guard.comparison,
         inner_guard.comparison,
     ];
+    mandatory_distinct.extend(reduction.defined_locals.iter().copied());
     mandatory_distinct.extend(predicate.defined_locals.iter().copied());
     let mut distinct = HashSet::new();
     if mandatory_distinct
@@ -340,18 +341,6 @@ fn match_candidate(
         return Err(Reject::Pressure);
     }
 
-    let selected = reduction
-        .statement_indices
-        .iter()
-        .map(|index| {
-            function
-                .blocks
-                .get(diamond.update)
-                .and_then(|block| block.statements.get(*index))
-                .cloned()
-                .ok_or(Reject::BodyShape)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
     Ok(GroupedLaneSchedule {
         control: JammedLoopControl::from_counted_nest(
             function,
@@ -366,7 +355,8 @@ fn match_candidate(
         body: GroupedLaneBody::Conditional {
             predicate: predicate.statements,
             condition: predicate.condition,
-            selected,
+            lhs: reduction.lhs,
+            rhs: reduction.rhs,
             base_limit: bound.checked_sub(3).ok_or(Reject::Domain)?,
         },
         inner_update,
@@ -376,25 +366,6 @@ fn match_candidate(
             reduction_roles.invariant.clone(),
         ],
     })
-}
-
-fn match_reduction(
-    function: &MirFunction,
-    alias: &AliasFacts,
-    local_counts: &LocalAccessCounts,
-    block: BasicBlockId,
-) -> Option<MultiplyAddReduction> {
-    let block = function.blocks.get(block)?;
-    let reduction = find_multiply_add_reduction(block)?;
-    (!block
-        .statements
-        .iter()
-        .enumerate()
-        .any(|(index, statement)| {
-            !reduction.statement_indices.contains(&index)
-                && !unobservable_copy(statement, alias, local_counts)
-        }))
-    .then_some(reduction)
 }
 
 fn match_inner_update(

@@ -241,8 +241,8 @@ impl ScalarRegionTransfer {
         self.transfer.input(value)
     }
 
-    pub(crate) fn constant(&self, value: ScalarValueId) -> Option<i32> {
-        self.transfer.constant(value)
+    pub(crate) fn operand(&self, value: ScalarValueId) -> Option<Operand> {
+        self.transfer.operand(value)
     }
 
     pub(crate) fn binary(
@@ -473,6 +473,21 @@ impl ScalarBlockTransfer {
         self.memory_inputs
             .iter()
             .find_map(|(input, value)| (input == operand).then_some(*value))
+    }
+
+    /// Recovers a leaf operand without exposing the graph's temporary spelling.
+    pub(crate) fn operand(&self, id: ScalarValueId) -> Option<Operand> {
+        match self.value(id) {
+            ScalarValue::Input(local) => Some(crate::mir::core::expr::copy_local(local)),
+            ScalarValue::MemoryInput => self
+                .memory_inputs
+                .iter()
+                .find_map(|(operand, value)| (*value == id).then(|| operand.clone())),
+            ScalarValue::Const(value) => Some(crate::mir::core::expr::const_i32(value)),
+            ScalarValue::Unary { .. } | ScalarValue::Binary { .. } | ScalarValue::Select { .. } => {
+                None
+            }
+        }
     }
 
     pub(crate) fn depends_on(&self, value: ScalarValueId, input: ScalarValueId) -> bool {

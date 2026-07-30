@@ -8,9 +8,10 @@ use crate::mir::core::expr::{
     operand_const_i32 as operand_i32,
 };
 use crate::mir::core::loop_facts::{LoopRegion, LoopValueContract, ScalarRemainderContract};
+use crate::mir::core::scalar_transfer::ScalarBlockTransfer;
 use crate::mir::core::visit::{
-    LocalAccessCounts, reaching_local_rvalue, statement_def_place, statement_defines_local,
-    statement_reads_local, terminator_reads_local,
+    LocalAccessCounts, statement_def_place, statement_defines_local, statement_reads_local,
+    terminator_reads_local,
 };
 use crate::mir::{
     BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirType, Operand, Place, Rvalue,
@@ -351,68 +352,56 @@ pub struct AccumulatorOutputLatch {
 #[derive(Debug, Clone)]
 pub struct MultiplyAddReduction {
     pub accumulator: LocalId,
-    pub product: LocalId,
-    pub product_lhs: Operand,
-    pub product_rhs: Operand,
-    pub accumulate_temp: LocalId,
-    pub statement_indices: [usize; 3],
+    pub lhs: Operand,
+    pub rhs: Operand,
+    pub defined_locals: Vec<LocalId>,
 }
 
-/// Resolves `accumulator += lhs * rhs` through block-local temporaries.
+/// Recognizes the equation `accumulator' = accumulator + lhs * rhs`.
 ///
-/// Each use is tied to the nearest preceding definition, so independent
-/// statements may be reordered without accepting a stale or cyclic value.
-pub fn find_multiply_add_reduction(block: &BasicBlock) -> Option<MultiplyAddReduction> {
-    let mut reductions = block.statements.iter().filter_map(|statement| {
-        let (accumulator, _) = assigned_copy(statement)?;
-        match_multiply_add_reduction(block, accumulator)
-    });
+/// Copy depth, temporary identity, and independent total assignments are
+/// erased by the scalar equation graph. Consumers still own loop closure,
+/// memory dependence, and profitability.
+pub fn find_multiply_add_reduction(
+    function: &MirFunction,
+    statements: &[Statement],
+) -> Option<MultiplyAddReduction> {
+    let transfer =
+        ScalarBlockTransfer::analyze_statements_with_memory_inputs(function, statements)?;
+    let mut reductions = transfer
+        .defined_locals()
+        .filter_map(|accumulator| match_multiply_add_reduction(&transfer, accumulator));
     let reduction = reductions.next()?;
     reductions.next().is_none().then_some(reduction)
 }
 
 fn match_multiply_add_reduction(
-    block: &BasicBlock,
+    transfer: &ScalarBlockTransfer,
     accumulator: LocalId,
 ) -> Option<MultiplyAddReduction> {
-    let mut writebacks = block
-        .statements
-        .iter()
-        .enumerate()
-        .filter_map(|(index, statement)| {
-            assigned_copy(statement)
-                .filter(|(destination, _)| *destination == accumulator)
-                .map(|(_, source)| (index, source))
-        });
-    let (writeback_index, accumulate_temp) = writebacks.next()?;
-    writebacks.next().is_none().then_some(())?;
-    let (add_index, add) = reaching_local_rvalue(block, accumulate_temp, writeback_index)?;
-    let (lhs, rhs) = i32_binary_operands(add, MirBinaryOp::Add)?;
-    let product = match (copied_local(lhs), copied_local(rhs)) {
-        (Some(local), Some(product)) if local == accumulator && product != accumulator => product,
-        (Some(product), Some(local)) if local == accumulator && product != accumulator => product,
+    let output = transfer.output(accumulator)?;
+    let (lhs, rhs) = transfer.binary(output, MirBinaryOp::Add)?;
+    let product = match (transfer.input(lhs), transfer.input(rhs)) {
+        (Some(local), _) if local == accumulator => rhs,
+        (_, Some(local)) if local == accumulator => lhs,
         _ => return None,
     };
-    let (product_index, product_rvalue) = reaching_local_rvalue(block, product, add_index)?;
-    let (product_lhs, product_rhs) = i32_binary_operands(product_rvalue, MirBinaryOp::Mul)?;
+    let (lhs, rhs) = transfer.binary(product, MirBinaryOp::Mul)?;
+    let mut defined_locals = transfer.defined_locals().collect::<Vec<_>>();
+    defined_locals.sort_by_key(|local| local.raw());
+    if defined_locals.iter().any(|local| {
+        transfer
+            .output(*local)
+            .is_none_or(|value| !transfer.depends_on(output, value))
+    }) {
+        return None;
+    }
     Some(MultiplyAddReduction {
         accumulator,
-        product,
-        product_lhs: product_lhs.clone(),
-        product_rhs: product_rhs.clone(),
-        accumulate_temp,
-        statement_indices: [product_index, add_index, writeback_index],
+        lhs: transfer.operand(lhs)?,
+        rhs: transfer.operand(rhs)?,
+        defined_locals,
     })
-}
-
-fn i32_binary_operands(rvalue: &Rvalue, expected: MirBinaryOp) -> Option<(&Operand, &Operand)> {
-    let Rvalue::Binary {
-        op, lhs, rhs, ty, ..
-    } = rvalue
-    else {
-        return None;
-    };
-    (*op == expected && *ty == ScalarType::I32).then_some((lhs, rhs))
 }
 
 /// Matches one accumulator output plus the complete SCEV-proven IV update.
