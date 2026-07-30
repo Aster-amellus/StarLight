@@ -1318,6 +1318,31 @@ fn unroll_and_jam_groups_triangular_pointwise_rows_with_one_shared_load() {
 }
 
 #[test]
+fn unroll_and_jam_replays_pointwise_body_with_common_operand_first() {
+    let source = TRIANGULAR_POINTWISE_NEST.replace("A[j][i] * B[i][k]", "B[i][k] * A[j][i]");
+    let mut program = prepare_update_store_program(&source);
+    let ctx = run_unroll_and_jam(&mut program);
+
+    assert_eq!(
+        ctx.stats
+            .counter("loop-unroll-and-jam", "pointwise_rewrites"),
+        1
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("common-first pointwise MIR failed verification: {err}");
+    }
+    let function = function_named(&program, "kernel");
+    let grouped_body = function.blocks.iter().find_map(|(_, block)| {
+        (f32_store_count(block) == 4 && f32_binary_count(block, MirBinaryOp::Mul) == 4)
+            .then_some(block)
+    });
+    assert!(
+        grouped_body.is_some_and(|block| shared_f32_mul_load(block, 4).is_some()),
+        "body replay must preserve operand order while sharing B[i][k]"
+    );
+}
+
+#[test]
 fn unroll_and_jam_accepts_deep_pointwise_successor_copy_chain() {
     let mut program = prepare_update_store_program(TRIANGULAR_POINTWISE_NEST);
     add_pointwise_successor_passthroughs(&mut program, 6);

@@ -4,7 +4,7 @@ use crate::error::CompileError;
 use crate::hir::ScalarType;
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::affine::{
-    AffineExpr, AffineMemoryAccess, AffineResolver, GroupedRowLaneAccesses, order_common_lane,
+    AffineExpr, AffineMemoryAccess, AffineResolver, GroupedRowLaneAccesses,
 };
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::core::expr::{
@@ -22,7 +22,9 @@ use crate::mir::core::loop_shape::{
     find_multiply_add_reduction, match_accumulator_output_latch, unique_goto_preheader,
 };
 use crate::mir::core::remap::{remap_operand, remap_statement};
-use crate::mir::core::visit::{LocalAccessCounts, statement_def_place, visit_place_operands_mut};
+use crate::mir::core::visit::{
+    LocalAccessCounts, statement_def_place, visit_place_operands_mut, visit_statement_operands_mut,
+};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::{PassCounters, rejection_reasons};
@@ -131,14 +133,12 @@ struct CandidateRejections {
 #[derive(Clone)]
 struct PointwiseCandidate {
     control: JammedLoopControl,
-    product: LocalId,
     common_seed: Place,
     output_seed: Place,
+    common_operand: Operand,
     lane_operand: Operand,
-    common_is_lhs: bool,
     address: LocalId,
-    result_statement: Statement,
-    store_statement: Statement,
+    lane_body: Vec<Statement>,
     inner_update: Vec<Statement>,
 }
 
@@ -347,8 +347,7 @@ struct PointwiseBody {
     address: LocalId,
     address_statement: Statement,
     result: LocalId,
-    result_statement: Statement,
-    store_statement: Statement,
+    lane_body: Vec<Statement>,
     inner_update_temp: LocalId,
     inner_update: Vec<Statement>,
 }
@@ -493,14 +492,12 @@ fn match_pointwise_candidate(
             boundary,
         )
         .ok_or(Reject::ControlShape)?,
-        product: body.product,
         common_seed: pointwise.common_seed,
         output_seed: pointwise.output_seed,
+        common_operand: pointwise.common,
         lane_operand: pointwise.lane,
-        common_is_lhs: pointwise.common_is_lhs,
         address: body.address,
-        result_statement: body.result_statement,
-        store_statement: body.store_statement,
+        lane_body: body.lane_body,
         inner_update: body.inner_update,
     })
 }
@@ -589,8 +586,10 @@ fn match_pointwise_body(function: &MirFunction, counted: &CountedLoop) -> Option
         address: *address,
         address_statement: (*address_statement).clone(),
         result: *result,
-        result_statement: (*result_statement).clone(),
-        store_statement: (*store_statement).clone(),
+        lane_body: work
+            .iter()
+            .map(|(_, statement)| (*statement).clone())
+            .collect(),
         inner_update_temp: counted.induction_update_temp(function)?,
         inner_update: counted.clone_induction_update(function)?,
     })
@@ -701,8 +700,8 @@ fn match_inner_body(function: &MirFunction, counted: &CountedLoop) -> Option<Inn
 struct PointwisePattern {
     common_seed: Place,
     output_seed: Place,
+    common: Operand,
     lane: Operand,
-    common_is_lhs: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -782,12 +781,12 @@ fn match_pointwise_matrix_pattern(
     Ok(PointwisePattern {
         common_seed,
         output_seed,
+        common: common_operand.clone(),
         lane: if common_is_lhs {
             product_rhs.clone()
         } else {
             product_lhs.clone()
         },
-        common_is_lhs,
     })
 }
 
@@ -883,23 +882,28 @@ fn build_pointwise_jammed_inner_body<const LANES: usize>(
             (candidate.control.outer_induction, *lane_index),
             (candidate.address, *lane_address),
         ];
-        let lane_operand = copy_local(*lane_factor);
-        let (lhs, rhs) = order_common_lane(
-            candidate.common_is_lhs,
-            shared_operand.clone(),
-            lane_operand,
-        );
-        statements.push(assign_local(
-            candidate.product,
-            Rvalue::Binary {
-                op: MirBinaryOp::Mul,
-                lhs,
-                rhs,
-                ty: ScalarType::F32,
-            },
-        ));
-        statements.push(remap_statement(&candidate.result_statement, &lane_map));
-        statements.push(remap_statement(&candidate.store_statement, &lane_map));
+        let lane_operand = remap_operand(&candidate.lane_operand, &lane_map);
+        // PERF: Replay the already-proven scalar region instead of rebuilding
+        // a fixed mul/sub/store idiom. Replacing only the two classified loads
+        // preserves statement order while retaining one shared load and four
+        // preheader-materialized lane values in the hot grouped loop.
+        for statement in &candidate.lane_body {
+            if matches!(
+                statement_def_place(statement),
+                Some(Place::Local(local)) if *local == candidate.address
+            ) {
+                continue;
+            }
+            let mut statement = remap_statement(statement, &lane_map);
+            visit_statement_operands_mut(&mut statement, &mut |operand| {
+                if operand == &candidate.common_operand {
+                    *operand = shared_operand.clone();
+                } else if operand == &lane_operand {
+                    *operand = copy_local(*lane_factor);
+                }
+            });
+            statements.push(statement);
+        }
         statements.push(assign_local(
             *lane_address,
             Rvalue::AddressOf(Place::Index {
