@@ -1315,6 +1315,18 @@ fn unroll_and_jam_groups_triangular_pointwise_rows_with_one_shared_load() {
         4,
         "each destination stream needs a lane-private address local so loop-reduce can form four unit-stride cursors"
     );
+
+    let reduce_ctx = run_loop_reduce(&mut program);
+    assert!(
+        reduce_ctx
+            .stats
+            .counter("loop-reduce", "candidates_applied")
+            >= 4,
+        "the generic address recurrence pass must carry all four destination streams"
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("cursor-reduced triangular MIR failed verification: {err}");
+    }
 }
 
 #[test]

@@ -37,7 +37,7 @@ pub(super) struct RewriteStats {
     pub coalesced: usize,
     pub mixed_candidates_dropped: usize,
     pub mixed_candidates_retained: usize,
-    pub paired_candidates_retained: usize,
+    pub grouped_candidates_retained: usize,
     pub streaming_store_candidates_retained: usize,
     pub shadowed_cursor_candidates_pruned: usize,
 }
@@ -102,7 +102,7 @@ pub(super) fn apply(
         // PERF: Profitability is decided on raw Place keys, but adjacent lanes
         // can later share one cursor through an imm12 prefix offset. Gate the
         // optional mixed cohort on the number of cursors that actually remain
-        // after that coalescing. The paired cohort is admitted only when
+        // after that coalescing. The grouped cohort is admitted only when
         // the raw candidate count is already at most four, so it cannot reach
         // this post-coalescing overflow path.
         mixed_candidates_dropped = admitted_candidates
@@ -130,21 +130,24 @@ pub(super) fn apply(
         .iter()
         .filter(|candidate| candidate.admission == CursorAdmission::MixedCowalk)
         .count();
-    let paired_candidates_retained = candidates
+    let grouped_candidates_retained = candidates
         .iter()
-        .filter(|candidate| candidate.admission == CursorAdmission::PairedCowalk)
+        .filter(|candidate| candidate.admission == CursorAdmission::GroupedCowalk)
         .count();
     let streaming_store_candidates_retained = candidates
         .iter()
         .filter(|candidate| candidate.admission == CursorAdmission::StreamingStore)
         .count();
     for candidate in &mut candidates {
-        candidate.ptr = function.push_named_temp(
-            "idx.ptr",
-            MirType::Pointer {
-                pointee: candidate.element,
-            },
-        );
+        candidate.ptr = match (candidate.admission, candidate.address_result) {
+            (CursorAdmission::GroupedCowalk, Some(address_result)) => address_result,
+            _ => function.push_named_temp(
+                "idx.ptr",
+                MirType::Pointer {
+                    pointee: candidate.element,
+                },
+            ),
+        };
     }
     let by_key = candidates
         .iter()
@@ -191,8 +194,13 @@ pub(super) fn apply(
         .blocks
         .get_mut(latch_id)
         .ok_or_else(|| CompileError::new("internal error: invalid loop latch"))?;
+    let has_full_lane_cohort = candidates
+        .iter()
+        .filter(|candidate| candidate.admission == CursorAdmission::GroupedCowalk)
+        .count()
+        == MAX_RETAINED_ADDRESS_CURSORS;
     for candidate in &candidates {
-        latch.statements.push(Statement::Assign {
+        let update = Statement::Assign {
             place: Place::Local(candidate.ptr),
             rvalue: Rvalue::AddressOf(Place::Index {
                 base: Box::new(Place::Deref(candidate.ptr)),
@@ -200,14 +208,34 @@ pub(super) fn apply(
                 stride: candidate.stride,
                 element: candidate.element,
             }),
-        });
+        };
+        // PERF: A full pressure-gated lane cohort otherwise places four
+        // independent pointer adds together at the latch end. Reused address
+        // results add no new live values, so overlap their updates with later
+        // lane work. Synthetic cursors retain the established latch schedule.
+        let insert_at = if has_full_lane_cohort && candidate.address_result.is_some() {
+            latch
+                .statements
+                .iter()
+                .rposition(|statement| {
+                    let mut uses_cursor = false;
+                    visit_statement_use_locals(statement, &mut |local| {
+                        uses_cursor |= local == candidate.ptr;
+                    });
+                    uses_cursor
+                })
+                .map_or(latch.statements.len(), |index| index + 1)
+        } else {
+            latch.statements.len()
+        };
+        latch.statements.insert(insert_at, update);
     }
     Ok(RewriteStats {
         candidates_applied,
         coalesced,
         mixed_candidates_dropped,
         mixed_candidates_retained,
-        paired_candidates_retained,
+        grouped_candidates_retained,
         streaming_store_candidates_retained,
         shadowed_cursor_candidates_pruned: prepared.shadowed_cursor_candidates_pruned,
     })

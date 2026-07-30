@@ -27,6 +27,9 @@ pub(super) struct Candidate {
     pub element: ScalarType,
     pub use_count: usize,
     pub admission: CursorAdmission,
+    // A direct `local = &target` result can carry a single-use grouped stream
+    // without a second pointer local once LoopValueContract proves it closed.
+    pub address_result: Option<LocalId>,
     // PERF: Affine-prefix canonicalization can synthesize a nested target for
     // a flat source access. Preserve source shape so that synthetic nesting
     // cannot qualify as the stronger mixed co-walk profitability anchor.
@@ -72,7 +75,7 @@ struct RuntimeIndex {
 pub(super) enum CursorAdmission {
     Independent,
     MixedCowalk,
-    PairedCowalk,
+    GroupedCowalk,
     StreamingStore,
 }
 
@@ -200,15 +203,15 @@ pub(super) fn collect_candidates(
     let allow_single_use_mixed_cowalk = min_use_count > 1
         && (has_repeated_use_cowalk_anchor || has_strided_nested_anchor)
         && single_use_nested_cowalk_count > 0;
-    // PERF: After invariant row bases are available, two nested stride-one
-    // streams each cost an RV64GC scale-plus-add per iteration. Advancing two
-    // cursors costs two addi instructions, so the exact pair saves two dynamic
-    // address instructions while keeping live-pointer growth bounded. The
-    // rewrite preserves access order and therefore needs no alias assumption.
-    // Count only legality-surviving keys so an invalid second stream cannot
-    // accidentally admit the remaining stream as a singleton.
-    let allow_single_use_paired_cowalk =
-        min_use_count > 1 && single_use_nested_cowalk_count == 2 && by_key.len() <= 4;
+    // PERF: After invariant row bases are available, each nested stride-one
+    // stream costs an RV64GC scale-plus-add per iteration and one cursor add
+    // removes that pair. Admit a pair or a complete four-lane cohort; the
+    // caller's pressure gate bounds the added live pointers. Three unrelated
+    // streams retain the conservative policy established by BOOM ablation.
+    // Count only legality-surviving keys so an invalid partner cannot admit a
+    // remaining singleton.
+    let allow_single_use_grouped_cowalk =
+        min_use_count > 1 && matches!(single_use_nested_cowalk_count, 2 | 4) && by_key.len() <= 4;
     // PERF: A lone flat `base[i] = dynamic_value` store still rebuilds a
     // scale-plus-add address every iteration. Under safe preheader reentry, a
     // single cursor replaces that rebuild with one pointer add. Requiring the
@@ -232,8 +235,8 @@ pub(super) fn collect_candidates(
                 allow_single_use_cowalk && candidate_is_single_use_cowalk(&candidate);
             let profitable_mixed_cowalk_single_use =
                 allow_single_use_mixed_cowalk && candidate_is_single_use_nested_cowalk(&candidate);
-            let profitable_paired_cowalk_single_use =
-                allow_single_use_paired_cowalk && candidate_is_single_use_nested_cowalk(&candidate);
+            let profitable_grouped_cowalk_single_use = allow_single_use_grouped_cowalk
+                && candidate_is_single_use_nested_cowalk(&candidate);
             let profitable_store_single_use =
                 min_use_count > 1 && profitable_single_use_store_candidate(&candidate);
             let profitable_streaming_store_single_use = allow_single_use_streaming_store
@@ -247,8 +250,8 @@ pub(super) fn collect_candidates(
                 CursorAdmission::Independent
             } else if profitable_mixed_cowalk_single_use {
                 CursorAdmission::MixedCowalk
-            } else if profitable_paired_cowalk_single_use {
-                CursorAdmission::PairedCowalk
+            } else if profitable_grouped_cowalk_single_use {
+                CursorAdmission::GroupedCowalk
             } else if profitable_streaming_store_single_use {
                 CursorAdmission::StreamingStore
             } else {
@@ -307,6 +310,13 @@ fn collect_statement_candidates(
     affine_defs: &HashMap<LocalId, AffineIndex>,
     out: &mut BTreeMap<Place, Candidate>,
 ) {
+    let address_result = match statement {
+        Statement::Assign {
+            place: Place::Local(destination),
+            rvalue: Rvalue::AddressOf(address),
+        } => Some((*destination, address)),
+        _ => None,
+    };
     let fill_write = match statement {
         Statement::Assign { rvalue, .. } => rvalue_is_loop_invariant(rvalue, induction, def_counts),
         Statement::ZeroInit { .. } => true,
@@ -325,12 +335,16 @@ fn collect_statement_candidates(
             element: stream.element,
             use_count: 0,
             admission: CursorAdmission::Independent,
+            address_result: None,
             source_has_nested_base,
             write_count: 0,
             fill_write_count: 0,
         });
         candidate.source_has_nested_base |= source_has_nested_base;
         candidate.use_count += 1;
+        if address_result.is_some_and(|(_, address)| address == place) {
+            candidate.address_result = address_result.map(|(destination, _)| destination);
+        }
         if context == PlaceContext::WriteTarget {
             candidate.write_count += 1;
             if fill_write {

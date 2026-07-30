@@ -12,7 +12,9 @@ use crate::mir::analysis::range::RangeFacts;
 use crate::mir::analysis::scev::ScevAnalysis;
 use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
 use crate::mir::core::liveness::{loop_integer_pressure_fits, peak_integer_pressure};
-use crate::mir::core::loop_facts::{is_innermost_loop, loop_contains_call, loop_local_def_counts};
+use crate::mir::core::loop_facts::{
+    LoopValueContract, is_innermost_loop, loop_contains_call, loop_local_def_counts,
+};
 use crate::mir::core::loop_shape::LoopSimplifyForm;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -172,13 +174,33 @@ fn optimize_loop(
                     3,
                 ),
         );
+        if candidates.iter().any(|candidate| {
+            candidate.admission == CursorAdmission::GroupedCowalk
+                && candidate.address_result.is_some()
+        }) {
+            let values = LoopValueContract::analyze(function, cfg, &form)?;
+            let mut rejected_boundary_reuse = 0;
+            for candidate in &mut candidates {
+                let Some(address_result) = candidate.address_result else {
+                    continue;
+                };
+                if !values.is_rewrite_private(address_result) {
+                    candidate.address_result = None;
+                    rejected_boundary_reuse += 1;
+                }
+            }
+            counters.add(
+                "grouped_address_result_reuse_rejected_boundary",
+                rejected_boundary_reuse,
+            );
+        }
         let mixed_candidates = candidates
             .iter()
             .filter(|candidate| candidate.admission == CursorAdmission::MixedCowalk)
             .count();
-        let paired_candidates = candidates
+        let grouped_candidates = candidates
             .iter()
-            .filter(|candidate| candidate.admission == CursorAdmission::PairedCowalk)
+            .filter(|candidate| candidate.admission == CursorAdmission::GroupedCowalk)
             .count();
         let streaming_store_candidates_considered = candidates
             .iter()
@@ -211,7 +233,7 @@ fn optimize_loop(
             .iter()
             .filter(|candidate| candidate.admission == CursorAdmission::StreamingStore)
             .count();
-        if mixed_candidates > 1 || paired_candidates > 0 || streaming_store_candidates > 0 {
+        if mixed_candidates > 1 || grouped_candidates > 0 || streaming_store_candidates > 0 {
             let existing_pressure = peak_integer_pressure(function, cfg, &loop_blocks);
             let optional_cursor_count = candidates
                 .iter()
@@ -272,7 +294,7 @@ fn optimize_loop(
             );
             counters.add(
                 "paired_nested_cowalk_candidates_retained",
-                rewrite_stats.paired_candidates_retained,
+                rewrite_stats.grouped_candidates_retained,
             );
             counters.add(
                 "streaming_store_candidates_retained",

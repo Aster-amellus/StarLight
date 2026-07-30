@@ -3570,6 +3570,74 @@ fn loop_address_strength_reduces_exact_pair_of_single_use_deref_cowalkers() {
 }
 
 #[test]
+fn loop_address_strength_reduces_four_deref_cowalkers() {
+    let mut program = pointer_nested_cowalk_program(4);
+    let mut pass = LoopStrengthReduce;
+    let mut ctx = MirPassContext::default();
+
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    let ptrs = function
+        .locals
+        .iter()
+        .filter_map(|(id, local)| (local.name.as_deref() == Some("idx.ptr")).then_some(id))
+        .collect::<Vec<_>>();
+    assert_eq!(ptrs.len(), 4);
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "paired_nested_cowalk_candidates_retained"),
+        4
+    );
+    let body = test_block(function, 4);
+    assert!(ptrs.iter().all(|ptr| {
+        body.statements
+            .iter()
+            .any(|statement| statement_uses_deref(statement, *ptr))
+    }));
+    assert!(verify_mir_program(&program).is_ok());
+}
+
+#[test]
+fn loop_address_strength_does_not_reuse_grouped_cursor_output() {
+    let (mut program, output_address) = pointer_nested_address_result_cowalk_program();
+    let mut pass = LoopStrengthReduce;
+    let mut ctx = MirPassContext::default();
+
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    assert_eq!(
+        function
+            .locals
+            .iter()
+            .filter(|(_, local)| local.name.as_deref() == Some("idx.ptr"))
+            .count(),
+        1,
+        "the observable address result needs a distinct cursor; the other three closed results should carry their own recurrences"
+    );
+    assert_eq!(
+        ctx.stats.counter(
+            "loop-reduce",
+            "grouped_address_result_reuse_rejected_boundary"
+        ),
+        1
+    );
+    assert!(test_block(function, 6).statements.iter().any(|statement| {
+        matches!(
+            statement,
+            Statement::Store { address, .. }
+                if operand_local(address) == Some(output_address)
+        )
+    }));
+    assert!(verify_mir_program(&program).is_ok());
+}
+
+#[test]
 fn loop_address_strength_keeps_one_single_use_deref_stream_unreduced() {
     let mut program = pointer_nested_cowalk_program(1);
     let mut pass = LoopStrengthReduce;
@@ -12982,6 +13050,46 @@ fn dynamic_streaming_store_program(
 
 fn pointer_nested_cowalk_program(stream_count: usize) -> MirProgram {
     pointer_nested_cowalk_program_with_pressure(stream_count, 0)
+}
+
+fn pointer_nested_address_result_cowalk_program() -> (MirProgram, LocalId) {
+    let mut program = pointer_nested_cowalk_program(4);
+    let function = &mut program.functions[0];
+    let i = local_named(function, "i");
+    let j = local_named(function, "j");
+    let sum = local_named(function, "sum");
+    let bases = (0..4)
+        .map(|index| local_named(function, &format!("base{index}")))
+        .collect::<Vec<_>>();
+    let addresses = (0..4)
+        .map(|index| push_temp_pointer_local(&mut function.locals, &format!("address{index}")))
+        .collect::<Vec<_>>();
+    let induction_updates = test_block(function, 4).statements[4..].to_vec();
+    let mut body = Vec::with_capacity(10);
+    for (base, address) in bases.into_iter().zip(addresses.iter().copied()) {
+        body.push(Statement::Assign {
+            place: Place::Local(address),
+            rvalue: Rvalue::AddressOf(indexed_pointer_row_place(base, i, j)),
+        });
+        body.push(Statement::Assign {
+            place: Place::Local(sum),
+            rvalue: binary_i32(
+                MirBinaryOp::Add,
+                copy_local(sum),
+                copy_place(Place::Deref(address)),
+            ),
+        });
+    }
+    body.extend(induction_updates);
+    test_block_mut(function, 4).statements = body;
+    test_block_mut(function, 6)
+        .statements
+        .push(Statement::Store {
+            address: copy_local(addresses[0]),
+            value: const_i32(0),
+            ty: ScalarType::I32,
+        });
+    (program, addresses[0])
 }
 
 fn pointer_nested_cowalk_program_with_pressure(

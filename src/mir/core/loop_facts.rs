@@ -117,6 +117,16 @@ impl LoopValueContract {
         self.address_exposed_defs.binary_search(&local).is_ok()
     }
 
+    pub(crate) fn is_rewrite_private(&self, local: LocalId) -> bool {
+        self.defined.binary_search(&local).is_ok()
+            && !self.is_address_exposed(local)
+            && self.carried.binary_search(&local).is_err()
+            && self
+                .outputs
+                .binary_search_by_key(&local, LoopOutput::local)
+                .is_err()
+    }
+
     pub fn is_output_at(&self, local: LocalId, exit: BasicBlockId) -> bool {
         self.outputs
             .binary_search_by_key(&local, LoopOutput::local)

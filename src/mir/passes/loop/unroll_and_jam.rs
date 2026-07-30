@@ -134,7 +134,6 @@ struct CandidateRejections {
 struct PointwiseCandidate {
     control: JammedLoopControl,
     common_seed: Place,
-    output_seed: Place,
     common_operand: Operand,
     lane_operand: Operand,
     address: LocalId,
@@ -493,7 +492,6 @@ fn match_pointwise_candidate(
         )
         .ok_or(Reject::ControlShape)?,
         common_seed: pointwise.common_seed,
-        output_seed: pointwise.output_seed,
         common_operand: pointwise.common,
         lane_operand: pointwise.lane,
         address: body.address,
@@ -699,7 +697,6 @@ fn match_inner_body(function: &MirFunction, counted: &CountedLoop) -> Option<Inn
 #[derive(Clone)]
 struct PointwisePattern {
     common_seed: Place,
-    output_seed: Place,
     common: Operand,
     lane: Operand,
 }
@@ -769,8 +766,6 @@ fn match_pointwise_matrix_pattern(
     };
     let common_seed =
         address_seed_without_induction(common_place, inner_induction).ok_or(Reject::BodyShape)?;
-    let output_seed =
-        address_seed_without_induction(output, inner_induction).ok_or(Reject::BodyShape)?;
 
     // `j` enters at exactly `i + 1` and advances monotonically, so every
     // grouped destination row `j + d` is strictly greater than the shared
@@ -780,7 +775,6 @@ fn match_pointwise_matrix_pattern(
     // elements. Unknown provenance or a same-object factor fails closed.
     Ok(PointwisePattern {
         common_seed,
-        output_seed,
         common: common_operand.clone(),
         lane: if common_is_lhs {
             product_rhs.clone()
@@ -888,12 +882,6 @@ fn build_pointwise_jammed_inner_body<const LANES: usize>(
         // preserves statement order while retaining one shared load and four
         // preheader-materialized lane values in the hot grouped loop.
         for statement in &candidate.lane_body {
-            if matches!(
-                statement_def_place(statement),
-                Some(Place::Local(local)) if *local == candidate.address
-            ) {
-                continue;
-            }
             let mut statement = remap_statement(statement, &lane_map);
             visit_statement_operands_mut(&mut statement, &mut |operand| {
                 if operand == &candidate.common_operand {
@@ -904,15 +892,6 @@ fn build_pointwise_jammed_inner_body<const LANES: usize>(
             });
             statements.push(statement);
         }
-        statements.push(assign_local(
-            *lane_address,
-            Rvalue::AddressOf(Place::Index {
-                base: Box::new(Place::Deref(*lane_address)),
-                index: const_i32(1),
-                stride: 1,
-                element: ScalarType::F32,
-            }),
-        ));
     }
     statements.push(assign_local(
         common_cursor,
@@ -931,29 +910,15 @@ fn build_pointwise_lane_initializers<const LANES: usize>(
     candidate: &PointwiseCandidate,
     lane_indices: &[LocalId; LANES],
     lane_factors: &[LocalId; LANES],
-    lane_addresses: &[LocalId; LANES],
 ) -> Vec<Statement> {
-    let seed = assign_local(
-        candidate.address,
-        Rvalue::AddressOf(candidate.output_seed.clone()),
-    );
     let mut factors = Vec::with_capacity(LANES);
-    let mut addresses = Vec::with_capacity(LANES);
-    for ((lane_index, lane_factor), lane_address) in
-        lane_indices.iter().zip(lane_factors).zip(lane_addresses)
-    {
+    for (lane_index, lane_factor) in lane_indices.iter().zip(lane_factors) {
         let factor_map = [(candidate.control.outer_induction, *lane_index)];
-        let address_map = [
-            (candidate.control.outer_induction, *lane_index),
-            (candidate.address, *lane_address),
-        ];
         factors.push(assign_local(
             *lane_factor,
             Rvalue::Use(remap_operand(&candidate.lane_operand, &factor_map)),
         ));
-        addresses.push(remap_statement(&seed, &address_map));
     }
-    factors.extend(addresses);
     factors
 }
 
@@ -977,11 +942,8 @@ fn apply_pointwise_candidate(
     // load).
     let grouped_lane_factors: [LocalId; GROUPED_LANE_COUNT] =
         std::array::from_fn(|_| function.push_temp(MirType::F32));
-    // PERF: The exact matrix proof permits four independent destination
-    // cursors. Seed them outside k and advance each by four bytes after its
-    // store, instead of rebuilding `base + row_offset + k * 4` in every lane
-    // and iteration. Together with the shared-source cursor this costs five
-    // pointer adds per four rows, versus eight in four scalar k loops.
+    // Lane-private address locals preserve four independent affine streams.
+    // The later loop-reduce stage owns cursor formation and its pressure gate.
     let grouped_lane_addresses = GroupedLaneLocals::with_first(
         function,
         candidate.address,
@@ -1022,7 +984,6 @@ fn apply_pointwise_candidate(
         &candidate,
         grouped_lane_indices.locals(),
         &grouped_lane_factors,
-        grouped_lane_addresses.locals(),
     ));
     grouped_initializers.extend(candidate.control.inner_initializers.clone());
 
