@@ -76,6 +76,10 @@ pub(crate) enum LoopRewriteBoundaryError {
 /// definitions.
 pub(crate) struct ScalarRemainderContract;
 
+/// Proves that removing a loop maps every output and no definition escapes by address.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LoopEliminationContract;
+
 impl LoopValueContract {
     pub fn analyze(
         function: &MirFunction,
@@ -138,6 +142,19 @@ impl LoopValueContract {
             }
         }
         Ok(ScalarRemainderContract)
+    }
+
+    pub(crate) fn elimination_contract(
+        &self,
+        mapped: impl Fn(LocalId) -> bool,
+    ) -> Result<LoopEliminationContract, LoopRewriteBoundaryError> {
+        if let Some(local) = self.address_exposed_defs.first() {
+            return Err(LoopRewriteBoundaryError::AddressExposed(*local));
+        }
+        if let Some(output) = self.outputs.iter().find(|output| !mapped(output.local)) {
+            return Err(LoopRewriteBoundaryError::Output(output.local));
+        }
+        Ok(LoopEliminationContract)
     }
 }
 
@@ -350,26 +367,6 @@ impl LoopRegion {
             Some(preheader) => self.entry_edges.as_slice() == [(preheader, header)],
             None => self.entry_edges.is_empty(),
         }
-    }
-
-    pub fn reaches_from_avoiding(
-        &self,
-        cfg: &Cfg,
-        start: BasicBlockId,
-        avoid: Option<BasicBlockId>,
-    ) -> bool {
-        let mut stack = vec![start];
-        let mut visited = HashSet::new();
-        while let Some(block) = stack.pop() {
-            if avoid == Some(block) || !visited.insert(block) {
-                continue;
-            }
-            if self.blocks.contains(&block) {
-                return true;
-            }
-            stack.extend(cfg.successors(block).iter().copied());
-        }
-        false
     }
 
     pub fn exit_reentry(&self, cfg: &Cfg, preheader: BasicBlockId) -> LoopExitReentry {

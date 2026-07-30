@@ -4,7 +4,9 @@ use crate::mir::analysis::alias::MemoryKey;
 use crate::mir::analysis::loop_transition::{LoopTransition, StateKey};
 use crate::mir::analysis::range::IntRangeFact;
 use crate::mir::core::expr::{assign_i32_binary, const_i32, copied_local, copy_local};
-use crate::mir::core::loop_facts::{LoopValueContract, loop_local_def_counts};
+use crate::mir::core::loop_facts::{
+    LoopEliminationContract, LoopValueContract, loop_local_def_counts,
+};
 use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm, LoopSimplifyForm};
 use crate::mir::core::scalar_transfer::ScalarReplayPolicy;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
@@ -137,8 +139,8 @@ fn optimize_function(
                 recurrence,
             };
             match prove_candidate(function, globals, analyses, natural_loop, &form, &candidate) {
-                Ok(()) => {
-                    apply_candidate(function, &candidate)?;
+                Ok(boundary) => {
+                    apply_candidate(function, &candidate, boundary)?;
                     counters.inc("collapsed_loops");
                     counters.inc("eliminated_backedges");
                     return Ok(ChangeSet::cfg().union(ChangeSet::memory()));
@@ -180,7 +182,7 @@ fn prove_candidate(
     natural_loop: &crate::mir::analysis::NaturalLoop,
     form: &LoopSimplifyForm,
     candidate: &Candidate,
-) -> Result<(), Reject> {
+) -> Result<LoopEliminationContract, Reject> {
     let recurrence = &candidate.recurrence;
     let transition = &recurrence.transition;
     let loop_blocks = natural_loop.blocks.iter().copied().collect();
@@ -224,9 +226,9 @@ fn prove_candidate(
 
     let contract =
         LoopValueContract::analyze(function, analyses.cfg(), form).map_err(|_| Reject::Boundary)?;
-    if contract.has_address_exposed_defs() || !contract.outputs().is_empty() {
-        return Err(Reject::Boundary);
-    }
+    let boundary = contract
+        .elimination_contract(|_| false)
+        .map_err(|_| Reject::Boundary)?;
 
     let IntRangeFact::Range {
         max: upper_bound, ..
@@ -258,7 +260,7 @@ fn prove_candidate(
     {
         return Err(Reject::Domain);
     }
-    Ok(())
+    Ok(boundary)
 }
 
 fn is_total_local_i32_assignment(function: &MirFunction, statement: &Statement) -> bool {
@@ -276,7 +278,11 @@ fn is_total_local_i32_assignment(function: &MirFunction, statement: &Statement) 
         && ScalarReplayPolicy::DirectCopy.accepts_rvalue(rvalue)
 }
 
-fn apply_candidate(function: &mut MirFunction, candidate: &Candidate) -> Result<(), CompileError> {
+fn apply_candidate(
+    function: &mut MirFunction,
+    candidate: &Candidate,
+    _boundary: LoopEliminationContract,
+) -> Result<(), CompileError> {
     let summary = function.blocks.next_id();
     let recurrence = &candidate.recurrence;
     let transition = &recurrence.transition;

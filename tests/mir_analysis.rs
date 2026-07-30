@@ -240,7 +240,6 @@ fn loop_region_exposes_canonical_entry_and_exit_boundary() {
     assert!(region.has_single_external_entry(natural_loop.header, Some(preheader)));
     assert_eq!(region.dedicated_exits(&cfg), Some(vec![exit]));
     assert!(region.has_only_header_exit(natural_loop.header, Some(exit)));
-    assert!(!region.reaches_from_avoiding(&cfg, exit, Some(preheader)));
 
     let form = LoopSimplifyForm::analyze(&function, &cfg, natural_loop)
         .unwrap_or_else(|| panic!("expected loop-simplify form"));
@@ -685,12 +684,12 @@ fn region_memory_effects_scan_writes_once_and_preserve_alias_precision() {
     let empty = RegionMemoryEffects::analyze(&function, &aliases, [BasicBlockId::from_raw(1)])
         .unwrap_or_else(|| panic!("valid block region must be analyzable"));
 
-    assert!(!effects.is_read_only());
+    assert!(!effects.clobbers().is_empty());
     assert!(effects.may_clobber(&aliases, &MemoryKey::Global(written.raw())));
     assert!(!effects.may_clobber(&aliases, &MemoryKey::Global(untouched.raw())));
     assert_eq!(memory_effects.clobbers(), effects.clobbers());
     assert!(!effects_without_write.may_clobber(&aliases, &MemoryKey::Global(written.raw())));
-    assert!(empty.is_read_only());
+    assert!(empty.clobbers().is_empty());
 }
 
 #[test]

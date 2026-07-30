@@ -4,7 +4,7 @@ use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::core::expr::{const_i32, copy_local, operand_local};
-use crate::mir::core::loop_facts::LoopExitFacts;
+use crate::mir::core::loop_facts::{LoopEliminationContract, LoopExitFacts};
 use crate::mir::core::loop_shape::{LoopConditionForm, LoopSimplifyForm};
 use crate::mir::core::visit::{
     statement_def_place, statement_defines_local, statement_reads_memory,
@@ -96,7 +96,7 @@ fn optimize_function(
                 .is_none_or(|statements| statements > MAX_FULL_UNROLL_CLONED_STATEMENTS)
             {
                 counters.inc("rejected_full_unroll_statement_budget");
-            } else if !prepare_full_unroll_live_outs(
+            } else if let Some(boundary) = prepare_full_unroll_live_outs(
                 function,
                 analyses,
                 natural_loop,
@@ -104,14 +104,14 @@ fn optimize_function(
                 trip_count,
                 &mut exit_facts,
             ) {
-                counters.inc("rejected_full_unroll_observable_state");
-            } else {
-                apply_full_unroll_candidate(function, candidate, trip_count)?;
+                apply_full_unroll_candidate(function, candidate, trip_count, boundary)?;
                 counters.inc("full_unrolls");
                 counters.inc("loops_unrolled");
                 // The analysis snapshot describes the old CFG. One rewrite per
                 // function lets the enclosing loop fixed point rebuild exact facts.
                 return Ok(ChangeSet::cfg());
+            } else {
+                counters.inc("rejected_full_unroll_observable_state");
             }
         }
 
@@ -142,18 +142,18 @@ fn prepare_full_unroll_live_outs(
     candidate: &mut Candidate,
     trip_count: usize,
     exit_facts: &mut Option<LoopExitFacts>,
-) -> bool {
+) -> Option<LoopEliminationContract> {
     // An indirect write through either address would invalidate SCEV's exact
     // induction proof or make the removed per-iteration guard assignments
     // observable. Direct condition users are also rejected because the guard
     // would have supplied `true` before every original body execution.
     let Some(form) = LoopSimplifyForm::analyze(function, analyses.cfg(), natural_loop) else {
-        return false;
+        return None;
     };
     let Ok(contract) = LoopExitFacts::get_or_compute(exit_facts, function, analyses.cfg())
         .contract(function, form.region(), form.header())
     else {
-        return false;
+        return None;
     };
     if contract.is_address_exposed(candidate.induction)
         || contract.is_address_exposed(candidate.condition)
@@ -162,7 +162,7 @@ fn prepare_full_unroll_live_outs(
                 || statement_uses_local(statement, candidate.condition)
         })
     {
-        return false;
+        return None;
     }
     let body_definitions = candidate
         .body
@@ -177,15 +177,13 @@ fn prepare_full_unroll_live_outs(
     // loop output must either be the explicitly repaired guard or be produced
     // by every expanded body iteration; an unmapped output makes deleting the
     // loop boundary invalid even when the local is not address-exposed.
-    if contract.outputs().iter().any(|output| {
-        output.local() != candidate.condition
-            && trip_count != 0
-            && !body_definitions.contains(&output.local())
-    }) {
-        return false;
-    }
+    let boundary = contract
+        .elimination_contract(|local| {
+            trip_count == 0 || local == candidate.condition || body_definitions.contains(&local)
+        })
+        .ok()?;
     candidate.condition_live_out = contract.is_output_at(candidate.condition, candidate.exit);
-    true
+    Some(boundary)
 }
 
 fn match_candidate(
@@ -312,6 +310,7 @@ fn apply_full_unroll_candidate(
     function: &mut MirFunction,
     candidate: Candidate,
     trip_count: usize,
+    _boundary: LoopEliminationContract,
 ) -> Result<(), CompileError> {
     let cloned_statements = candidate
         .body

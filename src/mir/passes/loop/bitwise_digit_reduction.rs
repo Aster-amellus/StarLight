@@ -6,7 +6,9 @@ use crate::mir::analysis::scev::ScevValue;
 use crate::mir::core::expr::{
     assign_i32_binary, const_i32, copy_local, last_direct_i32_const_assignment,
 };
-use crate::mir::core::loop_facts::{LoopExitFacts, LoopValueContract};
+use crate::mir::core::loop_facts::{
+    LoopEliminationContract, LoopExitFacts, LoopRewriteBoundaryError, LoopValueContract,
+};
 use crate::mir::core::loop_shape::{LoopConditionForm, LoopSimplifyForm};
 use crate::mir::core::scalar_transfer::{ScalarBlockTransfer, ScalarValue, ScalarValueId};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
@@ -135,10 +137,13 @@ fn optimize_function(
             continue;
         };
         counters.inc("candidates_seen");
-        if let Err(reason) = prove_candidate(function, analyses, &candidate, &values) {
-            counters.reject(reason);
-            continue;
-        }
+        let boundary = match prove_candidate(function, analyses, &candidate, &values) {
+            Ok(boundary) => boundary,
+            Err(reason) => {
+                counters.reject(reason);
+                continue;
+            }
+        };
         if candidate
             .mutated_blocks()
             .into_iter()
@@ -148,11 +153,11 @@ fn optimize_function(
             continue;
         }
         occupied_blocks.extend(candidate.mutated_blocks());
-        candidates.push(candidate);
+        candidates.push((candidate, boundary));
     }
 
-    for candidate in &candidates {
-        apply_candidate(function, candidate)?;
+    for (candidate, boundary) in &candidates {
+        apply_candidate(function, candidate, *boundary)?;
     }
     if candidates.is_empty() {
         return Ok(ChangeSet::none());
@@ -163,7 +168,7 @@ fn optimize_function(
         "eliminated_fixed_iterations",
         candidates
             .iter()
-            .map(|candidate| candidate.rounds as usize)
+            .map(|(candidate, _)| candidate.rounds as usize)
             .sum(),
     );
     Ok(ChangeSet::cfg())
@@ -341,7 +346,7 @@ fn prove_candidate(
     analyses: &AnalysisSnapshot,
     candidate: &Candidate,
     values: &LoopValueContract,
-) -> Result<(), Reject> {
+) -> Result<LoopEliminationContract, Reject> {
     if candidate
         .mutated_blocks()
         .into_iter()
@@ -355,9 +360,6 @@ fn prove_candidate(
     {
         return Err(Reject::MissingPreheader);
     }
-    if values.has_address_exposed_defs() {
-        return Err(Reject::AddressTaken);
-    }
     if candidate.rounds <= 0 {
         return Err(Reject::TripCount);
     }
@@ -369,19 +371,19 @@ fn prove_candidate(
     {
         return Err(Reject::InitialState);
     }
-    if values
-        .defined()
-        .iter()
-        .copied()
-        .filter(|local| *local != candidate.accumulator)
-        .any(|local| values.is_observable_at(local, candidate.exit))
-    {
-        return Err(Reject::LiveOut);
-    }
-    Ok(())
+    values
+        .elimination_contract(|local| local == candidate.accumulator)
+        .map_err(|error| match error {
+            LoopRewriteBoundaryError::AddressExposed(_) => Reject::AddressTaken,
+            LoopRewriteBoundaryError::Output(_) => Reject::LiveOut,
+        })
 }
 
-fn apply_candidate(function: &mut MirFunction, candidate: &Candidate) -> Result<(), CompileError> {
+fn apply_candidate(
+    function: &mut MirFunction,
+    candidate: &Candidate,
+    _boundary: LoopEliminationContract,
+) -> Result<(), CompileError> {
     let lhs = candidate.lhs;
     let rhs = candidate.rhs;
     let accumulator = candidate.accumulator;

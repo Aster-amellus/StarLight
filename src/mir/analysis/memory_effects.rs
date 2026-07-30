@@ -72,10 +72,6 @@ impl RegionMemoryEffects {
         Some(effects)
     }
 
-    pub fn is_read_only(&self) -> bool {
-        self.clobbers.is_empty()
-    }
-
     pub fn may_clobber(&self, alias: &AliasFacts, key: &MemoryKey) -> bool {
         self.clobbers
             .iter()
