@@ -32,6 +32,20 @@ pub(super) struct Candidate {
     fill_write_count: usize,
 }
 
+/// Canonical address recurrence for one affine MIR place.
+///
+/// `cursor_stride` advances the retained pointer between iterations, while
+/// `residual_stride` scales a constant offset left in the original access.
+/// They differ for `base[scale * iv + offset]`.
+pub(super) struct AffineAddressStream {
+    pub target: Place,
+    pub cursor_stride: usize,
+    pub residual_offset: i32,
+    pub residual_stride: usize,
+    pub element: ScalarType,
+    pub nested_prefixed: bool,
+}
+
 /// The unique profitability proof that admits an address cursor.
 ///
 /// Legality is common to every variant. Optional variants additionally need
@@ -281,17 +295,16 @@ fn collect_statement_candidates(
         Statement::Store { .. } => false,
     };
     visit_statement_places(statement, &mut |place, context| {
-        let Some((target, stride, element, _)) =
-            candidate_target(place, induction, def_counts, affine_defs)
+        let Some(stream) = candidate_address_stream(place, induction, def_counts, affine_defs)
         else {
             return;
         };
         let source_has_nested_base = place_has_nested_index_base(place);
-        let candidate = out.entry(target.clone()).or_insert(Candidate {
-            target,
+        let candidate = out.entry(stream.target.clone()).or_insert(Candidate {
+            target: stream.target,
             ptr: LocalId::from_raw(0),
-            stride,
-            element,
+            stride: stream.cursor_stride,
+            element: stream.element,
             use_count: 0,
             admission: CursorAdmission::Independent,
             source_has_nested_base,
@@ -309,18 +322,40 @@ fn collect_statement_candidates(
     });
 }
 
-fn candidate_target(
+fn candidate_address_stream(
     place: &Place,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
     affine_defs: &HashMap<LocalId, AffineIndex>,
-) -> Option<(Place, usize, ScalarType, i32)> {
-    if let Some(target) =
-        nested_prefixed_candidate_target(place, induction, def_counts, affine_defs)
-    {
+) -> Option<AffineAddressStream> {
+    normalize_address_stream(place, induction, def_counts, affine_defs, true)
+}
+
+pub(super) fn normalized_address_stream(
+    place: &Place,
+    induction: LocalId,
+    def_counts: &HashMap<LocalId, usize>,
+    affine_defs: &HashMap<LocalId, AffineIndex>,
+) -> Option<AffineAddressStream> {
+    normalize_address_stream(place, induction, def_counts, affine_defs, false)
+}
+
+fn normalize_address_stream(
+    place: &Place,
+    induction: LocalId,
+    def_counts: &HashMap<LocalId, usize>,
+    affine_defs: &HashMap<LocalId, AffineIndex>,
+    require_invariant_inputs: bool,
+) -> Option<AffineAddressStream> {
+    if let Some(target) = nested_prefixed_address_stream(
+        place,
+        induction,
+        def_counts,
+        affine_defs,
+        require_invariant_inputs,
+    ) {
         return Some(target);
     }
-
     let Place::Index {
         base,
         index,
@@ -331,7 +366,7 @@ fn candidate_target(
         return None;
     };
     let affine = affine_operand(index, induction, affine_defs)?;
-    if !base_is_loop_invariant(base, induction, def_counts) {
+    if require_invariant_inputs && !base_is_loop_invariant(base, induction, def_counts) {
         return None;
     }
     let scaled_stride = stride.checked_mul(affine.scale)?;
@@ -342,15 +377,23 @@ fn candidate_target(
         stride: scaled_stride,
         element: *element,
     };
-    Some((target, scaled_stride, *element, affine.offset))
+    Some(AffineAddressStream {
+        target,
+        cursor_stride: scaled_stride,
+        residual_offset: affine.offset,
+        residual_stride: *stride,
+        element: *element,
+        nested_prefixed: false,
+    })
 }
 
-fn nested_prefixed_candidate_target(
+fn nested_prefixed_address_stream(
     place: &Place,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
     affine_defs: &HashMap<LocalId, AffineIndex>,
-) -> Option<(Place, usize, ScalarType, i32)> {
+    require_invariant_inputs: bool,
+) -> Option<AffineAddressStream> {
     let Place::Index {
         base,
         index: suffix,
@@ -369,9 +412,12 @@ fn nested_prefixed_candidate_target(
     else {
         return None;
     };
-    if row_element != element
-        || !base_is_loop_invariant(root_base, induction, def_counts)
-        || !operand_is_loop_invariant(suffix, induction, def_counts)
+    if row_element != element {
+        return None;
+    }
+    if require_invariant_inputs
+        && (!base_is_loop_invariant(root_base, induction, def_counts)
+            || !operand_is_loop_invariant(suffix, induction, def_counts))
     {
         return None;
     }
@@ -396,7 +442,14 @@ fn nested_prefixed_candidate_target(
         stride: scaled_stride,
         element: *element,
     };
-    Some((target, scaled_stride, *element, 0))
+    Some(AffineAddressStream {
+        target,
+        cursor_stride: scaled_stride,
+        residual_offset: 0,
+        residual_stride: *suffix_stride,
+        element: *element,
+        nested_prefixed: true,
+    })
 }
 
 fn profitable_single_use_nested_candidate(candidate: &Candidate) -> bool {

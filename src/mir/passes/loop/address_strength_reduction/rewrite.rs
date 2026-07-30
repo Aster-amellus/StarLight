@@ -11,8 +11,10 @@ use crate::mir::{
     BasicBlockId, LocalId, LocalKind, MirFunction, MirType, Operand, Place, Rvalue, Statement,
 };
 
-use super::affine_index::{AffineIndex, affine_operand, prefixed_base_place};
-use super::candidate::{Candidate, CursorAdmission, Induction};
+use super::affine_index::AffineIndex;
+use super::candidate::{
+    AffineAddressStream, Candidate, CursorAdmission, Induction, normalized_address_stream,
+};
 
 pub(super) struct AddressStrengthReductionPlan {
     pub preheader: BasicBlockId,
@@ -351,98 +353,70 @@ fn rewrite_operand(operand: &mut Operand, ctx: &RewriteContext<'_>) {
 }
 
 fn rewrite_place(place: &mut Place, ctx: &RewriteContext<'_>) {
-    if let Some(normalized) = nested_prefixed_normalized_place(place, ctx) {
-        if let Some(candidate) = ctx.candidates.get(&normalized) {
-            *place = Place::Deref(candidate.ptr);
-            return;
-        }
-        let (inner_stride, inner_element) = match place {
-            Place::Index {
-                stride, element, ..
-            } => (*stride, *element),
-            Place::Local(_) | Place::Global(_) | Place::Deref(_) => return,
-        };
-        if let Some(rewritten) =
-            rewrite_coalesced_candidate(&normalized, 0, inner_stride, inner_element, ctx)
-        {
-            *place = rewritten;
-            return;
-        }
-        if let Some(rewritten) = rewrite_via_constant_prefix_offset(
-            &normalized,
-            ctx.candidates,
-            0,
-            inner_stride,
-            inner_element,
-            ctx.induction,
-            ctx.def_counts,
-            ctx.seed_prefix_offsets,
-        ) {
-            // Try the full nested address before recursively reducing its base.
-            // Once A[k][j + 1] becomes a cursor for A[k][0] plus dynamic j,
-            // the constant relationship to the A[k][j] cursor is no longer
-            // visible and the backend must rebuild the suffix every trip.
-            *place = rewritten;
-            return;
+    let stream = normalized_address_stream(place, ctx.induction, ctx.def_counts, ctx.affine_defs);
+    if let Some(stream) = stream.as_ref() {
+        if stream.nested_prefixed {
+            if let Some(rewritten) = rewritten_address_stream(stream, ctx, ctx.seed_prefix_offsets)
+            {
+                *place = rewritten;
+                return;
+            }
         }
     }
 
     match place {
-        Place::Index {
-            base,
-            index,
-            stride,
-            element,
-        } => {
+        Place::Index { base, index, .. } => {
             rewrite_place(base, ctx);
             rewrite_operand(index, ctx);
-            let Some(affine) = affine_operand(index, ctx.induction, ctx.affine_defs) else {
-                return;
-            };
-            let Some(scaled_stride) = stride.checked_mul(affine.scale) else {
-                return;
-            };
-            let normalized = Place::Index {
-                base: Box::new(prefixed_base_place(
-                    base,
-                    affine.prefix.clone(),
-                    *stride,
-                    *element,
-                )),
-                index: copy_local(ctx.induction),
-                stride: scaled_stride,
-                element: *element,
-            };
-            if let Some(candidate) = ctx.candidates.get(&normalized) {
-                if affine.offset == 0 {
-                    *place = Place::Deref(candidate.ptr);
-                } else {
-                    *place = Place::Index {
-                        base: Box::new(Place::Deref(candidate.ptr)),
-                        index: Operand::Const(ConstValue::I32(affine.offset)),
-                        stride: *stride,
-                        element: *element,
-                    };
-                }
-            } else if let Some(rewritten) =
-                rewrite_coalesced_candidate(&normalized, affine.offset, *stride, *element, ctx)
+            if let Some(stream) =
+                normalized_address_stream(place, ctx.induction, ctx.def_counts, ctx.affine_defs)
             {
-                *place = rewritten;
-            } else if let Some(rewritten) = rewrite_via_constant_prefix_offset(
-                &normalized,
-                ctx.candidates,
-                affine.offset,
-                *stride,
-                *element,
-                ctx.induction,
-                ctx.def_counts,
-                ctx.prefix_offsets,
-            ) {
-                *place = rewritten;
+                if let Some(rewritten) = rewritten_address_stream(&stream, ctx, ctx.prefix_offsets)
+                {
+                    *place = rewritten;
+                }
             }
         }
         Place::Local(_) | Place::Global(_) | Place::Deref(_) => {}
     }
+}
+
+fn rewritten_address_stream(
+    stream: &AffineAddressStream,
+    ctx: &RewriteContext<'_>,
+    prefix_offsets: &PrefixOffsets,
+) -> Option<Place> {
+    if let Some(candidate) = ctx.candidates.get(&stream.target) {
+        return Some(if stream.residual_offset == 0 {
+            Place::Deref(candidate.ptr)
+        } else {
+            Place::Index {
+                base: Box::new(Place::Deref(candidate.ptr)),
+                index: Operand::Const(ConstValue::I32(stream.residual_offset)),
+                stride: stream.residual_stride,
+                element: stream.element,
+            }
+        });
+    }
+    if let Some(rewritten) = rewrite_coalesced_candidate(
+        &stream.target,
+        stream.residual_offset,
+        stream.residual_stride,
+        stream.element,
+        ctx,
+    ) {
+        return Some(rewritten);
+    }
+    rewrite_via_constant_prefix_offset(
+        &stream.target,
+        ctx.candidates,
+        stream.residual_offset,
+        stream.residual_stride,
+        stream.element,
+        ctx.induction,
+        ctx.def_counts,
+        prefix_offsets,
+    )
 }
 
 fn rewrite_coalesced_candidate(
@@ -464,49 +438,6 @@ fn rewrite_coalesced_candidate(
         ctx.seed_prefix_offsets,
     )
     .map(|(_, place)| place)
-}
-
-fn nested_prefixed_normalized_place(place: &Place, ctx: &RewriteContext<'_>) -> Option<Place> {
-    let Place::Index {
-        base,
-        index: suffix,
-        stride: suffix_stride,
-        element,
-    } = place
-    else {
-        return None;
-    };
-    let Place::Index {
-        base: root_base,
-        index,
-        stride: row_stride,
-        element: row_element,
-    } = base.as_ref()
-    else {
-        return None;
-    };
-    if row_element != element {
-        return None;
-    }
-    let affine = affine_operand(index, ctx.induction, ctx.affine_defs)?;
-    if affine.offset != 0 {
-        return None;
-    }
-    let scaled_stride = row_stride.checked_mul(affine.scale)?;
-    // Must match candidate.rs normalization exactly: A[i][j] becomes
-    // A[j][i * row_stride] only when j is loop-invariant.
-    let row_base = prefixed_base_place(root_base, affine.prefix.clone(), *row_stride, *element);
-    Some(Place::Index {
-        base: Box::new(Place::Index {
-            base: Box::new(row_base),
-            index: suffix.clone(),
-            stride: *suffix_stride,
-            element: *element,
-        }),
-        index: copy_local(ctx.induction),
-        stride: scaled_stride,
-        element: *element,
-    })
 }
 
 // Cursor deletion needs a relation that is true at the preheader seed point,
