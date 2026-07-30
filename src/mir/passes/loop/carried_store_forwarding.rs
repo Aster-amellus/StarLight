@@ -5,6 +5,7 @@ use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::memory_effects::RegionMemoryEffects;
 use crate::mir::analysis::memory_ssa::MemoryLocation;
+use crate::mir::core::expr::local_is_plain_i32;
 use crate::mir::core::liveness::{loop_integer_pressure_fits, peak_integer_pressure};
 use crate::mir::core::loop_facts::loop_local_def_counts;
 use crate::mir::core::loop_shape::{LoopConditionForm, LoopSimplifyForm};
@@ -160,7 +161,7 @@ fn discover_control(
         || counted.comparison_statement != 0
         || counted.condition_form != LoopConditionForm::Direct
         || !counted.guard_suffix_is_exact
-        || !is_plain_i32_local(function, counted.condition)
+        || !local_is_plain_i32(function, counted.condition)
     {
         return None;
     }
@@ -469,18 +470,11 @@ fn loop_has_may_alias_write(
     .is_none_or(|effects| effects.may_clobber(alias, &target_key))
 }
 
-fn is_plain_i32_local(function: &MirFunction, local: LocalId) -> bool {
-    function
-        .locals
-        .get(local)
-        .is_some_and(|declaration| declaration.ty == MirType::I32 && declaration.object.is_none())
-}
-
 fn is_plain_i32_operand(function: &MirFunction, operand: &Operand) -> bool {
     match operand {
         Operand::Const(ConstValue::I32(_)) => true,
         Operand::Copy(place) => {
-            matches!(place.as_ref(), Place::Local(local) if is_plain_i32_local(function, *local))
+            matches!(place.as_ref(), Place::Local(local) if local_is_plain_i32(function, *local))
         }
         Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => false,
     }

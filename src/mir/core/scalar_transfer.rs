@@ -72,6 +72,8 @@ pub(crate) enum ScalarReplayPolicy {
     DirectCopy,
     /// Copy or move direct local/global scalar values.
     DirectValue,
+    /// Copy scalar locals, affine indexed values, or one proven local address.
+    IndexedOrLocal { address: LocalId },
 }
 
 impl ScalarReplayPolicy {
@@ -87,7 +89,9 @@ impl ScalarReplayPolicy {
                     && self.accepts_operand(lhs)
                     && self.accepts_operand(rhs)
             }
-            Rvalue::AddressOf(_) => self == Self::LocalOrAddress,
+            Rvalue::AddressOf(_) => {
+                matches!(self, Self::LocalOrAddress | Self::IndexedOrLocal { .. })
+            }
             Rvalue::Load(_) => false,
         }
     }
@@ -100,6 +104,11 @@ impl ScalarReplayPolicy {
                 Self::DirectCopy | Self::DirectValue => {
                     matches!(place.as_ref(), Place::Local(_) | Place::Global(_))
                 }
+                Self::IndexedOrLocal { address } => match place.as_ref() {
+                    Place::Local(_) | Place::Index { .. } => true,
+                    Place::Deref(local) => *local == address,
+                    Place::Global(_) => false,
+                },
             },
             Operand::Move(place) => {
                 self == Self::DirectValue

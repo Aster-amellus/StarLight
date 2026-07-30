@@ -76,10 +76,14 @@ pub(crate) fn address_taken_locals(function: &MirFunction) -> HashSet<LocalId> {
 }
 
 pub fn local_is_plain_i32(function: &MirFunction, local: LocalId) -> bool {
+    local_is_plain_scalar(function, local, ScalarType::I32)
+}
+
+pub fn local_is_plain_scalar(function: &MirFunction, local: LocalId, scalar: ScalarType) -> bool {
     function
         .locals
         .get(local)
-        .is_some_and(|decl| decl.ty == crate::mir::MirType::I32 && decl.object.is_none())
+        .is_some_and(|decl| decl.ty.scalar() == Some(scalar) && decl.object.is_none())
 }
 
 pub fn operand_const_i32(operand: &Operand) -> Option<i32> {

@@ -148,20 +148,20 @@ fn match_candidate(
     let nest =
         analyze_square_counted_loop_nest(function, cfg, analyses.scev(), outer_loop, inner_loop)
             .ok_or(Reject::ControlShape)?;
-    let outer_guard = nest.outer;
-    let inner_guard = nest.inner;
-    if outer_guard.condition_form == LoopConditionForm::NeZero
-        || inner_guard.condition_form == LoopConditionForm::NeZero
+    if nest.outer.condition_form == LoopConditionForm::NeZero
+        || nest.inner.condition_form == LoopConditionForm::NeZero
     {
         return Err(Reject::ControlShape);
     }
-    let inner_preheader = inner_guard.preheader;
-    let outer_latch = outer_guard.latch;
+    let diamond = ScalarConditionalRegion::analyze(function, cfg, nest.inner.body)
+        .ok_or(Reject::ControlShape)?;
+    if !nest.has_exact_inner_region([diamond.entry, diamond.update]) {
+        return Err(Reject::NestShape);
+    }
+    let outer_guard = nest.outer;
+    let inner_guard = nest.inner;
     let inner_latch = inner_guard.latch;
     let outer_values = nest.outer_values;
-
-    let diamond = ScalarConditionalRegion::analyze(function, cfg, inner_guard.body)
-        .ok_or(Reject::ControlShape)?;
     let ConditionalPredicate::Direct {
         condition,
         update_on_true: true,
@@ -175,26 +175,7 @@ fn match_candidate(
     let condition = copied_local(condition).ok_or(Reject::PredicateShape)?;
 
     let outer_blocks = nest.outer_blocks;
-    let inner_blocks = nest.inner_blocks;
     let defined = nest.outer_defs;
-    let expected_outer = HashSet::from([
-        outer_loop.header,
-        inner_preheader,
-        inner_loop.header,
-        diamond.entry,
-        diamond.update,
-        inner_latch,
-        outer_latch,
-    ]);
-    let expected_inner = HashSet::from([
-        inner_loop.header,
-        diamond.entry,
-        diamond.update,
-        inner_latch,
-    ]);
-    if outer_blocks != expected_outer || inner_blocks != expected_inner {
-        return Err(Reject::NestShape);
-    }
 
     let predicate_block = function
         .blocks

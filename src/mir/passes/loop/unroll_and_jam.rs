@@ -6,21 +6,20 @@ use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::affine::{
     AffineConstraint, AffineExpr, AffineResolver, GroupedLaneAccesses,
 };
-use crate::mir::core::expr::{
-    assign_i32_add_const, assign_i32_binary, assign_local, const_i32, copied_local, copy_local,
-    local_is_plain_i32,
+use crate::mir::core::expr::{const_i32, copied_local, local_is_plain_i32, local_is_plain_scalar};
+use crate::mir::core::lane_schedule::{
+    GroupedLaneBody, GroupedLaneSchedule, GroupedReplaySchedule,
 };
-use crate::mir::core::lane_schedule::{GroupedLaneBody, GroupedLaneSchedule};
 use crate::mir::core::liveness::{
     LOOP_INTEGER_PRESSURE_LIMIT, loop_integer_pressure_fits, peak_integer_pressure,
     peak_register_pressure,
 };
 use crate::mir::core::loop_shape::{
-    CountedLoop, GROUPED_LANE_COUNT, GROUPED_LANE_STEP, GroupedLaneLocals, JammedLoopControl,
-    analyze_perfect_counted_loop_nest, analyze_square_counted_loop_nest, clone_zero_initializers,
-    find_multiply_add_reduction, match_accumulator_output_latch, unique_goto_preheader,
+    CountedLoop, GROUPED_LANE_STEP, JammedLoopControl, analyze_perfect_counted_loop_nest,
+    analyze_square_counted_loop_nest, clone_zero_initializers, find_multiply_add_reduction,
+    match_accumulator_output_latch, unique_goto_preheader,
 };
-use crate::mir::core::remap::{remap_operand, remap_statement};
+use crate::mir::core::scalar_transfer::ScalarReplayPolicy;
 use crate::mir::core::visit::{
     LocalAccessCounts, statement_def_place, visit_place_operands_mut, visit_statement_operands_mut,
 };
@@ -31,8 +30,8 @@ use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, MirType, Operand,
-    Place, Rvalue, Statement, Terminator,
+    BasicBlockId, LocalId, MirFunction, MirProgram, MirType, Operand, Place, Rvalue, Statement,
+    Terminator,
 };
 
 pub struct LoopUnrollAndJam;
@@ -114,30 +113,13 @@ impl Reject {
 
 enum Candidate {
     Reduction(GroupedLaneSchedule),
-    Pointwise(PointwiseCandidate),
-}
-
-impl Candidate {
-    const fn is_pointwise(&self) -> bool {
-        matches!(self, Self::Pointwise(_))
-    }
+    Pointwise(GroupedReplaySchedule),
 }
 
 #[derive(Clone, Copy)]
 struct CandidateRejections {
     reduction: Reject,
     pointwise: Reject,
-}
-
-#[derive(Clone)]
-struct PointwiseCandidate {
-    control: JammedLoopControl,
-    common_seed: Place,
-    common_operand: Operand,
-    lane_operand: Operand,
-    address: LocalId,
-    lane_body: Vec<Statement>,
-    inner_update: Vec<Statement>,
 }
 
 fn optimize_function(
@@ -167,7 +149,7 @@ fn optimize_function(
             inner_loop,
         ) {
             Ok(candidate) => {
-                let pointwise = candidate.is_pointwise();
+                let pointwise = matches!(candidate, Candidate::Pointwise(_));
                 apply_candidate(function, candidate)?;
                 counters.inc("rewrites");
                 if pointwise {
@@ -232,30 +214,14 @@ fn match_reduction_candidate(
     let nest =
         analyze_square_counted_loop_nest(function, cfg, analyses.scev(), outer_loop, inner_loop)
             .ok_or(Reject::ControlShape)?;
-    let outer_guard = nest.outer;
-    let inner_guard = nest.inner;
-    let inner_preheader = inner_guard.preheader;
-    let outer_latch = outer_guard.latch;
-    let inner_latch = inner_guard.latch;
-    let outer_values = nest.outer_values;
-    if inner_latch != inner_guard.body {
-        return Err(Reject::ControlShape);
-    }
-
-    let outer_blocks = nest.outer_blocks;
-    let inner_blocks = nest.inner_blocks;
-    let defined = nest.outer_defs;
-    let expected_outer = HashSet::from([
-        outer_loop.header,
-        inner_preheader,
-        inner_loop.header,
-        inner_latch,
-        outer_latch,
-    ]);
-    let expected_inner = HashSet::from([inner_loop.header, inner_latch]);
-    if outer_blocks != expected_outer || inner_blocks != expected_inner {
+    if !nest.has_exact_inner_region([]) {
         return Err(Reject::NestShape);
     }
+    let outer_guard = nest.outer;
+    let inner_guard = nest.inner;
+    let outer_values = nest.outer_values;
+    let outer_blocks = nest.outer_blocks;
+    let defined = nest.outer_defs;
 
     let body = match_inner_body(function, &inner_guard).ok_or(Reject::BodyShape)?;
     let accumulator = body.accumulator;
@@ -359,7 +325,7 @@ fn match_pointwise_candidate(
     inner_id: usize,
     outer_loop: &NaturalLoop,
     inner_loop: &NaturalLoop,
-) -> Result<PointwiseCandidate, Reject> {
+) -> Result<GroupedReplaySchedule, Reject> {
     let cfg = analyses.cfg();
     let nest = analyses.loop_nest();
     if nest.parent(inner_id) != Some(outer_id) {
@@ -377,35 +343,20 @@ fn match_pointwise_candidate(
     let counted =
         analyze_perfect_counted_loop_nest(function, cfg, analyses.scev(), outer_loop, inner_loop)
             .ok_or(Reject::ControlShape)?;
+    if !counted.has_exact_inner_region([]) {
+        return Err(Reject::NestShape);
+    }
     let outer_guard = counted.outer;
     let inner_guard = counted.inner;
     let outer_preheader = outer_guard.preheader;
     let inner_preheader = inner_guard.preheader;
-    let outer_latch = outer_guard.latch;
-    let inner_latch = inner_guard.latch;
     let outer_values = counted.outer_values;
     let parent_guard = analyses
         .exact_forward_lt_loop(function, parent_loop)
         .ok_or(Reject::ControlShape)?;
 
-    if inner_latch != inner_guard.body {
-        return Err(Reject::ControlShape);
-    }
-
     let outer_blocks = counted.outer_blocks;
-    let inner_blocks = counted.inner_blocks;
     let defined = counted.outer_defs;
-    let expected_outer = HashSet::from([
-        outer_loop.header,
-        inner_preheader,
-        inner_loop.header,
-        inner_latch,
-        outer_latch,
-    ]);
-    let expected_inner = HashSet::from([inner_loop.header, inner_latch]);
-    if outer_blocks != expected_outer || inner_blocks != expected_inner {
-        return Err(Reject::NestShape);
-    }
 
     if outer_guard.bound != inner_guard.bound || outer_guard.bound != parent_guard.bound {
         return Err(Reject::Domain);
@@ -416,9 +367,12 @@ fn match_pointwise_candidate(
     if parent_guard.induction != source_row || defined.contains(&source_row) {
         return Err(Reject::Domain);
     }
-    require_zero_start_unit_induction(&parent_guard, parent_preheader)?;
-    require_unit_step_induction(&outer_guard)?;
-    require_zero_start_unit_induction(&inner_guard, inner_preheader)?;
+    if !parent_guard.has_zero_start_unit_step_from(parent_preheader)
+        || outer_guard.step != 1
+        || !inner_guard.has_zero_start_unit_step_from(inner_preheader)
+    {
+        return Err(Reject::Induction);
+    }
 
     let inner_initializers = clone_zero_initializers(
         function,
@@ -459,7 +413,10 @@ fn match_pointwise_candidate(
         || !distinct
             .iter()
             .all(|local| local_is_plain_i32(function, *local))
-        || !local_is_pointer(function, body.address)
+        || !function
+            .locals
+            .get(body.address)
+            .is_some_and(|decl| matches!(decl.ty, MirType::Pointer { .. }) && decl.object.is_none())
     {
         return Err(Reject::ScalarShape);
     }
@@ -477,7 +434,7 @@ fn match_pointwise_candidate(
         return Err(Reject::Pressure);
     }
 
-    Ok(PointwiseCandidate {
+    Ok(GroupedReplaySchedule {
         control: JammedLoopControl::from_counted_nest(
             function,
             &outer_guard,
@@ -491,32 +448,36 @@ fn match_pointwise_candidate(
         common_operand: pointwise.common,
         lane_operand: pointwise.lane,
         address: body.address,
-        lane_body: body.lane_body,
+        body: body.lane_body,
         inner_update: body.inner_update,
+        value_type: ScalarType::F32,
     })
 }
 
 fn match_pointwise_body(function: &MirFunction, counted: &CountedLoop) -> Option<PointwiseBody> {
     let block = function.blocks.get(counted.latch)?;
     let writeback_index = counted.induction_writeback_index(function)?;
-    let work = block
+    if counted.step != 1
+        || !matches!(block.terminator, Terminator::Goto(_))
+        || block.statements.iter().enumerate().any(|(index, _)| {
+            index >= writeback_index && !counted.induction_update_statements.contains(&index)
+        })
+    {
+        return None;
+    }
+    let lane_body = block
         .statements
         .iter()
         .enumerate()
         .filter(|(index, _)| !counted.induction_update_statements.contains(index))
+        .map(|(_, statement)| statement.clone())
         .collect::<Vec<_>>();
-    if counted.step != 1
-        || work.iter().any(|(index, _)| *index >= writeback_index)
-        || !matches!(block.terminator, Terminator::Goto(_))
-    {
-        return None;
-    }
 
     let mut address = None;
     let mut output = None;
     let mut store_count = 0;
     let mut private_locals = Vec::new();
-    for (_, statement) in &work {
+    for statement in &lane_body {
         match statement {
             Statement::Assign {
                 place: Place::Local(destination),
@@ -542,9 +503,9 @@ fn match_pointwise_body(function: &MirFunction, counted: &CountedLoop) -> Option
     let address = address?;
     let output = output?;
     if store_count != 1
-        || !work
+        || !lane_body
             .iter()
-            .all(|(_, statement)| pointwise_statement_is_replayable(function, statement, address))
+            .all(|statement| pointwise_statement_is_replayable(function, statement, address))
     {
         return None;
     }
@@ -552,8 +513,8 @@ fn match_pointwise_body(function: &MirFunction, counted: &CountedLoop) -> Option
     private_locals.dedup();
 
     let mut direct_inputs = Vec::new();
-    for (_, statement) in &work {
-        let mut statement = (*statement).clone();
+    for statement in &lane_body {
+        let mut statement = statement.clone();
         visit_statement_operands_mut(&mut statement, &mut |operand| {
             if matches!(operand, Operand::Copy(place) if matches!(place.as_ref(), Place::Index { .. }))
                 && !direct_inputs.contains(operand)
@@ -571,10 +532,7 @@ fn match_pointwise_body(function: &MirFunction, counted: &CountedLoop) -> Option
         output,
         direct_inputs: [first.clone(), second.clone()],
         private_locals,
-        lane_body: work
-            .iter()
-            .map(|(_, statement)| (*statement).clone())
-            .collect(),
+        lane_body,
         inner_update_temp: counted.induction_update_temp(function)?,
         inner_update: counted.clone_induction_update(function)?,
     })
@@ -594,21 +552,10 @@ fn pointwise_statement_is_replayable(
             place: Place::Local(destination),
             rvalue,
         } => {
-            local_is_plain_f32(function, *destination)
-                && match rvalue {
-                    Rvalue::Use(operand) | Rvalue::Unary { arg: operand, .. } => {
-                        pointwise_operand_is_replayable(operand, address)
-                    }
-                    Rvalue::Binary { lhs, rhs, ty, .. } => {
-                        *ty == ScalarType::F32
-                            && pointwise_operand_is_replayable(lhs, address)
-                            && pointwise_operand_is_replayable(rhs, address)
-                    }
-                    Rvalue::Cast { arg, to, .. } => {
-                        *to == ScalarType::F32 && pointwise_operand_is_replayable(arg, address)
-                    }
-                    Rvalue::AddressOf(_) | Rvalue::Load(_) => false,
-                }
+            local_is_plain_scalar(function, *destination, ScalarType::F32)
+                && !matches!(rvalue, Rvalue::Binary { ty, .. } if *ty != ScalarType::F32)
+                && !matches!(rvalue, Rvalue::Cast { to, .. } if *to != ScalarType::F32)
+                && ScalarReplayPolicy::IndexedOrLocal { address }.accepts_rvalue(rvalue)
         }
         Statement::Store {
             address: store_address,
@@ -620,35 +567,6 @@ fn pointwise_statement_is_replayable(
         }
         Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => false,
     }
-}
-
-fn pointwise_operand_is_replayable(operand: &Operand, address: LocalId) -> bool {
-    match operand {
-        Operand::Const(_) => true,
-        Operand::Copy(place) => match place.as_ref() {
-            Place::Local(_) | Place::Index { .. } => true,
-            Place::Deref(local) => *local == address,
-            Place::Global(_) => false,
-        },
-        Operand::Move(_) => false,
-    }
-}
-
-fn require_zero_start_unit_induction(
-    counted: &CountedLoop,
-    preheader: BasicBlockId,
-) -> Result<(), Reject> {
-    if !counted.has_zero_start_unit_step_from(preheader) {
-        return Err(Reject::Induction);
-    }
-    Ok(())
-}
-
-fn require_unit_step_induction(counted: &CountedLoop) -> Result<(), Reject> {
-    if counted.step != 1 {
-        return Err(Reject::Induction);
-    }
-    Ok(())
 }
 
 fn successor_start_source(
@@ -803,202 +721,9 @@ fn address_seed_without_induction(place: &Place, induction: LocalId) -> Option<P
     (replacements == 1).then_some(seed)
 }
 
-fn local_is_plain_f32(function: &MirFunction, local: LocalId) -> bool {
-    function
-        .locals
-        .get(local)
-        .is_some_and(|decl| decl.ty == MirType::F32 && decl.object.is_none())
-}
-
-fn local_is_pointer(function: &MirFunction, local: LocalId) -> bool {
-    function
-        .locals
-        .get(local)
-        .is_some_and(|decl| matches!(decl.ty, MirType::Pointer { .. }) && decl.object.is_none())
-}
-
-fn build_pointwise_jammed_inner_body<const LANES: usize>(
-    candidate: &PointwiseCandidate,
-    shared_value: LocalId,
-    common_cursor: LocalId,
-    lane_indices: &[LocalId; LANES],
-    lane_factors: &[LocalId; LANES],
-    lane_addresses: &[LocalId; LANES],
-) -> Vec<Statement> {
-    let shared_operand = copy_local(shared_value);
-    let mut statements = vec![assign_local(
-        shared_value,
-        Rvalue::Use(Operand::Copy(Box::new(Place::Deref(common_cursor)))),
-    )];
-    for ((lane_index, lane_factor), lane_address) in
-        lane_indices.iter().zip(lane_factors).zip(lane_addresses)
-    {
-        let lane_map = [
-            (candidate.control.outer_induction, *lane_index),
-            (candidate.address, *lane_address),
-        ];
-        let lane_operand = remap_operand(&candidate.lane_operand, &lane_map);
-        // PERF: Replay the already-proven scalar region instead of rebuilding
-        // a fixed mul/sub/store idiom. Replacing only the two classified loads
-        // preserves statement order while retaining one shared load and four
-        // preheader-materialized lane values in the hot grouped loop.
-        for statement in &candidate.lane_body {
-            let mut statement = remap_statement(statement, &lane_map);
-            visit_statement_operands_mut(&mut statement, &mut |operand| {
-                if operand == &candidate.common_operand {
-                    *operand = shared_operand.clone();
-                } else if operand == &lane_operand {
-                    *operand = copy_local(*lane_factor);
-                }
-            });
-            statements.push(statement);
-        }
-    }
-    statements.push(assign_local(
-        common_cursor,
-        Rvalue::AddressOf(Place::Index {
-            base: Box::new(Place::Deref(common_cursor)),
-            index: const_i32(1),
-            stride: 1,
-            element: ScalarType::F32,
-        }),
-    ));
-    statements.extend(candidate.inner_update.clone());
-    statements
-}
-
-fn build_pointwise_lane_initializers<const LANES: usize>(
-    candidate: &PointwiseCandidate,
-    lane_indices: &[LocalId; LANES],
-    lane_factors: &[LocalId; LANES],
-) -> Vec<Statement> {
-    let mut factors = Vec::with_capacity(LANES);
-    for (lane_index, lane_factor) in lane_indices.iter().zip(lane_factors) {
-        let factor_map = [(candidate.control.outer_induction, *lane_index)];
-        factors.push(assign_local(
-            *lane_factor,
-            Rvalue::Use(remap_operand(&candidate.lane_operand, &factor_map)),
-        ));
-    }
-    factors
-}
-
 fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(), CompileError> {
     match candidate {
         Candidate::Reduction(schedule) => schedule.apply(function),
-        Candidate::Pointwise(candidate) => apply_pointwise_candidate(function, candidate),
+        Candidate::Pointwise(schedule) => schedule.apply(function),
     }
-}
-
-fn apply_pointwise_candidate(
-    function: &mut MirFunction,
-    candidate: PointwiseCandidate,
-) -> Result<(), CompileError> {
-    let grouped_lane_indices =
-        GroupedLaneLocals::with_first(function, candidate.control.outer_induction, MirType::I32);
-    let shared_value = function.push_temp(MirType::F32);
-    // PERF: A[j + lane][i] is invariant in k. Materializing the four factors
-    // in the grouped preheader turns the hot factor-four body from nine loads
-    // into the intended five (four destination loads plus one shared B[i][k]
-    // load).
-    let grouped_lane_factors: [LocalId; GROUPED_LANE_COUNT] =
-        std::array::from_fn(|_| function.push_temp(MirType::F32));
-    // Lane-private address locals preserve four independent affine streams.
-    // The later loop-reduce stage owns cursor formation and its pressure gate.
-    let grouped_lane_addresses = GroupedLaneLocals::with_first(
-        function,
-        candidate.address,
-        MirType::Pointer {
-            pointee: ScalarType::F32,
-        },
-    );
-    let common_cursor = function.push_temp(MirType::Pointer {
-        pointee: ScalarType::F32,
-    });
-
-    let [
-        group_header,
-        group_lane_one_guard,
-        group_lane_two_guard,
-        group_lane_three_guard,
-        group_preheader,
-        group_inner_header,
-        group_body,
-        group_latch,
-    ] = function
-        .next_block_ids()
-        .ok_or_else(|| CompileError::new("too many MIR blocks for pointwise unroll-and-jam"))?;
-
-    let grouped_body_statements = build_pointwise_jammed_inner_body(
-        &candidate,
-        shared_value,
-        common_cursor,
-        grouped_lane_indices.locals(),
-        &grouped_lane_factors,
-        grouped_lane_addresses.locals(),
-    );
-    let mut grouped_initializers = vec![assign_local(
-        common_cursor,
-        Rvalue::AddressOf(candidate.common_seed.clone()),
-    )];
-    grouped_initializers.extend(build_pointwise_lane_initializers(
-        &candidate,
-        grouped_lane_indices.locals(),
-        &grouped_lane_factors,
-    ));
-    grouped_initializers.extend(candidate.control.inner_initializers.clone());
-
-    // PERF: Four adjacent destination rows share one B[i][k] load and one hot
-    // inner-loop branch. The extra staged row guards execute once per group,
-    // outside the O(n) k loop, while avoiding three duplicate shared loads and
-    // three inner control/update groups. Exact parent-IV and AA proofs above
-    // establish that all four destination streams are disjoint from B[i][k].
-    //
-    // Each `lane + 1` is formed only on a path where `lane < bound`; because
-    // `bound` is i32, that comparison proves `lane <= i32::MAX - 1`. The final
-    // step-four/two updates are likewise dominated by successful checks for
-    // lane three/one. This staged form is required for a non-zero `i + 1`
-    // start: eagerly evaluating `j + 3` could overflow near i32::MAX.
-    let guards = [
-        group_header,
-        group_lane_one_guard,
-        group_lane_two_guard,
-        group_lane_three_guard,
-        group_preheader,
-    ];
-    for lane in 0..GROUPED_LANE_COUNT {
-        let mut statements = Vec::with_capacity(2);
-        if lane != 0 {
-            statements.push(assign_i32_add_const(
-                grouped_lane_indices.locals()[lane],
-                grouped_lane_indices.locals()[lane - 1],
-                1,
-            ));
-        }
-        statements.push(assign_i32_binary(
-            candidate.control.outer_condition,
-            MirBinaryOp::Lt,
-            copy_local(grouped_lane_indices.locals()[lane]),
-            candidate.control.bound.clone(),
-        ));
-        function.blocks.push(BasicBlock::switch_bool(
-            statements,
-            copy_local(candidate.control.outer_condition),
-            candidate.control.outer_header,
-            guards[lane + 1],
-        ));
-    }
-    let latch = candidate.control.outer_step(GROUPED_LANE_STEP).to_vec();
-    candidate
-        .control
-        .append_grouped_inner_loop(
-            function,
-            group_header,
-            [group_preheader, group_inner_header, group_body, group_latch],
-            grouped_initializers,
-            grouped_body_statements,
-            latch,
-        )
-        .then_some(())
-        .ok_or_else(|| CompileError::new("unroll-and-jam preheader changed before rewrite"))
 }

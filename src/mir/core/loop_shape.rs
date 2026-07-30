@@ -4,8 +4,8 @@ use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::scev::{ScevAnalysis, ScevValue};
 use crate::mir::analysis::{Cfg, NaturalLoop};
 use crate::mir::core::expr::{
-    assign_copy, assign_i32_add_const, assigned_copy, assigned_i32_const, copied_local, copy_local,
-    operand_const_i32 as operand_i32,
+    assign_copy, assign_i32_add_const, assign_i32_binary, assigned_copy, assigned_i32_const,
+    copied_local, copy_local, operand_const_i32 as operand_i32,
 };
 use crate::mir::core::loop_facts::{LoopRegion, LoopValueContract, ScalarRemainderContract};
 use crate::mir::core::scalar_transfer::ScalarBlockTransfer;
@@ -139,6 +139,18 @@ pub struct PerfectCountedLoopNest {
     pub outer_defs: HashSet<LocalId>,
     pub outer_values: LoopValueContract,
     pub inner_values: LoopValueContract,
+}
+
+impl PerfectCountedLoopNest {
+    /// Checks that the perfect nest contains exactly the supplied inner-body
+    /// region in addition to its canonical guards, preheader, and latches.
+    pub fn has_exact_inner_region(&self, region: impl IntoIterator<Item = BasicBlockId>) -> bool {
+        let mut inner = HashSet::from([self.inner.header, self.inner.latch]);
+        inner.extend(region);
+        let mut outer = inner.clone();
+        outer.extend([self.outer.header, self.inner.preheader, self.outer.latch]);
+        self.inner_blocks == inner && self.outer_blocks == outer
+    }
 }
 
 /// Loop-closed control state shared by factor-jam rewrites.
@@ -278,6 +290,55 @@ impl JammedLoopControl {
             .push(BasicBlock::goto(body, group_inner_header));
         function.blocks.push(BasicBlock::goto(latch, group_header));
         self.redirect_preheader(function, group_header)
+    }
+
+    /// Emits overflow-safe lane guards followed by the grouped inner loop.
+    ///
+    /// Each successor lane is formed only after the previous lane compares
+    /// below the i32 bound, so `lane + 1` cannot overflow. The untouched scalar
+    /// header remains the zero-trip and remainder path.
+    pub(crate) fn append_staged_grouped_inner_loop(
+        &self,
+        function: &mut MirFunction,
+        indices: GroupedLaneLocals,
+        initializers: Vec<Statement>,
+        body: Vec<Statement>,
+        latch: Vec<Statement>,
+    ) -> bool {
+        let blocks: [BasicBlockId; 8] = match function.next_block_ids() {
+            Some(blocks) => blocks,
+            None => return false,
+        };
+        for lane in 0..GROUPED_LANE_COUNT {
+            let mut statements = Vec::with_capacity(2);
+            if lane != 0 {
+                statements.push(assign_i32_add_const(
+                    indices.locals()[lane],
+                    indices.locals()[lane - 1],
+                    1,
+                ));
+            }
+            statements.push(assign_i32_binary(
+                self.outer_condition,
+                MirBinaryOp::Lt,
+                copy_local(indices.locals()[lane]),
+                self.bound.clone(),
+            ));
+            function.blocks.push(BasicBlock::switch_bool(
+                statements,
+                copy_local(self.outer_condition),
+                self.outer_header,
+                blocks[lane + 1],
+            ));
+        }
+        self.append_grouped_inner_loop(
+            function,
+            blocks[0],
+            [blocks[4], blocks[5], blocks[6], blocks[7]],
+            initializers,
+            body,
+            latch,
+        )
     }
 }
 
