@@ -8,9 +8,10 @@ use crate::mir::analysis::affine::{
 };
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::core::expr::{
-    assign_i32_add_const, assign_i32_binary, assign_i32_const, assign_local, const_i32,
-    copied_local, copy_local, local_is_plain_i32,
+    assign_i32_add_const, assign_i32_binary, assign_local, const_i32, copied_local, copy_local,
+    local_is_plain_i32,
 };
+use crate::mir::core::lane_schedule::{GroupedLaneBody, GroupedLaneSchedule};
 use crate::mir::core::liveness::{
     LOOP_INTEGER_PRESSURE_LIMIT, loop_integer_pressure_fits, peak_integer_pressure,
     peak_register_pressure,
@@ -110,9 +111,8 @@ impl Reject {
     }
 }
 
-#[derive(Clone)]
 enum Candidate {
-    Reduction(ReductionCandidate),
+    Reduction(GroupedLaneSchedule),
     Pointwise(PointwiseCandidate),
 }
 
@@ -126,19 +126,6 @@ impl Candidate {
 struct CandidateRejections {
     reduction: Reject,
     pointwise: Reject,
-}
-
-#[derive(Clone)]
-struct ReductionCandidate {
-    control: JammedLoopControl,
-    accumulator: LocalId,
-    product: LocalId,
-    common_operand: Operand,
-    lane_operand: Operand,
-    common_is_lhs: bool,
-    lane_zero_accumulate: Vec<Statement>,
-    inner_update: Vec<Statement>,
-    output: Statement,
 }
 
 #[derive(Clone)]
@@ -242,7 +229,7 @@ fn match_reduction_candidate(
     local_counts: &LocalAccessCounts,
     outer_loop: &NaturalLoop,
     inner_loop: &NaturalLoop,
-) -> Result<ReductionCandidate, Reject> {
+) -> Result<GroupedLaneSchedule, Reject> {
     let cfg = analyses.cfg();
     let nest =
         analyze_square_counted_loop_nest(function, cfg, analyses.scev(), outer_loop, inner_loop)
@@ -283,18 +270,12 @@ fn match_reduction_candidate(
     .ok_or(Reject::InitializerShape)?;
     let latch = match_accumulator_output_latch(function, &outer_guard, accumulator)
         .ok_or(Reject::LatchShape)?;
-
-    // Splitting adjacent columns creates lane-private scalar state. The grouped
-    // path leaves the original locals holding lane zero, whereas scalar
-    // execution would leave them holding the last lane. Reject the transform
-    // when any such final value is observable after the outer loop.
     let boundary = outer_values
         .scalar_remainder_contract(
             [accumulator, body.product, body.accumulate_temp],
             outer_guard.exit,
         )
         .map_err(|_| Reject::ScalarShape)?;
-
     let Statement::Assign { place: output, .. } = &latch.output else {
         return Err(Reject::LatchShape);
     };
@@ -340,7 +321,7 @@ fn match_reduction_candidate(
         return Err(Reject::Pressure);
     }
 
-    Ok(ReductionCandidate {
+    Ok(GroupedLaneSchedule {
         control: JammedLoopControl::from_counted_nest(
             function,
             &outer_guard,
@@ -350,14 +331,11 @@ fn match_reduction_candidate(
             boundary,
         )
         .ok_or(Reject::ControlShape)?,
-        accumulator,
-        product: body.product,
-        common_operand: matrix.common.clone(),
-        lane_operand: matrix.lane.clone(),
-        common_is_lhs: matrix.common_is_lhs,
-        lane_zero_accumulate: body.lane_zero_accumulate,
+        carried: accumulator,
+        body: GroupedLaneBody::Linear(body.lane_body),
         inner_update: body.inner_update,
         output: latch.output,
+        promotions: vec![matrix.common.clone()],
     })
 }
 
@@ -676,7 +654,7 @@ struct InnerBody {
     product_rhs: Operand,
     accumulate_temp: LocalId,
     inner_update_temp: LocalId,
-    lane_zero_accumulate: Vec<Statement>,
+    lane_body: Vec<Statement>,
     inner_update: Vec<Statement>,
 }
 
@@ -698,7 +676,6 @@ fn match_inner_body(function: &MirFunction, counted: &CountedLoop) -> Option<Inn
     {
         return None;
     }
-    let [_, add_index, writeback_index] = reduction.statement_indices;
     let inner_update = counted.clone_induction_update(function)?;
     let Place::Local(inner_update_temp) = statement_def_place(inner_update.first()?)? else {
         return None;
@@ -711,10 +688,11 @@ fn match_inner_body(function: &MirFunction, counted: &CountedLoop) -> Option<Inn
         product_rhs: reduction.product_rhs,
         accumulate_temp: reduction.accumulate_temp,
         inner_update_temp: *inner_update_temp,
-        lane_zero_accumulate: vec![
-            block.statements.get(add_index)?.clone(),
-            block.statements.get(writeback_index)?.clone(),
-        ],
+        lane_body: reduction
+            .statement_indices
+            .iter()
+            .map(|index| block.statements.get(*index).cloned())
+            .collect::<Option<Vec<_>>>()?,
         inner_update,
     })
 }
@@ -975,139 +953,11 @@ fn build_pointwise_lane_initializers<const LANES: usize>(
     factors
 }
 
-fn build_jammed_inner_body(
-    candidate: &ReductionCandidate,
-    shared_value: LocalId,
-    lane_operands: Vec<Operand>,
-    lane_accumulate_sequences: Vec<Vec<Statement>>,
-) -> Vec<Statement> {
-    let shared_operand = copy_local(shared_value);
-    let mut statements = vec![assign_local(
-        shared_value,
-        Rvalue::Use(candidate.common_operand.clone()),
-    )];
-    for (lane_operand, accumulate_sequence) in
-        lane_operands.into_iter().zip(lane_accumulate_sequences)
-    {
-        // Product and add-result locals are dead before the next lane starts,
-        // so reusing them avoids two new virtual registers per extra lane.
-        let (lhs, rhs) = order_common_lane(
-            candidate.common_is_lhs,
-            shared_operand.clone(),
-            lane_operand,
-        );
-        statements.push(assign_i32_binary(
-            candidate.product,
-            MirBinaryOp::Mul,
-            lhs,
-            rhs,
-        ));
-        statements.extend(accumulate_sequence);
-    }
-    statements.extend(candidate.inner_update.clone());
-    statements
-}
-
 fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(), CompileError> {
     match candidate {
-        Candidate::Reduction(candidate) => apply_reduction_candidate(function, candidate),
+        Candidate::Reduction(schedule) => schedule.apply(function),
         Candidate::Pointwise(candidate) => apply_pointwise_candidate(function, candidate),
     }
-}
-
-fn apply_reduction_candidate(
-    function: &mut MirFunction,
-    candidate: ReductionCandidate,
-) -> Result<(), CompileError> {
-    let lane_indices =
-        GroupedLaneLocals::with_first(function, candidate.control.outer_induction, MirType::I32);
-    let lane_accumulators =
-        GroupedLaneLocals::with_first(function, candidate.accumulator, MirType::I32);
-    let shared_value = function.push_temp(MirType::I32);
-
-    let [
-        group_header,
-        group_preheader,
-        group_inner_header,
-        group_body,
-        group_latch,
-    ] = function
-        .next_block_ids()
-        .ok_or_else(|| CompileError::new("too many MIR blocks for unroll-and-jam"))?;
-
-    let mut lane_operands = Vec::with_capacity(GROUPED_LANE_COUNT);
-    let mut lane_accumulate_sequences = Vec::with_capacity(GROUPED_LANE_COUNT);
-    let mut lane_outputs = Vec::with_capacity(GROUPED_LANE_COUNT);
-    for (lane_index, lane_accumulator) in lane_indices
-        .locals()
-        .iter()
-        .copied()
-        .zip(lane_accumulators.locals().iter().copied())
-    {
-        let lane_map = [
-            (candidate.control.outer_induction, lane_index),
-            (candidate.accumulator, lane_accumulator),
-        ];
-        lane_operands.push(remap_operand(&candidate.lane_operand, &lane_map));
-        lane_accumulate_sequences.push(
-            candidate
-                .lane_zero_accumulate
-                .iter()
-                .map(|statement| remap_statement(statement, &lane_map))
-                .collect::<Vec<_>>(),
-        );
-        lane_outputs.push(remap_statement(&candidate.output, &lane_map));
-    }
-
-    let grouped_body_statements = build_jammed_inner_body(
-        &candidate,
-        shared_value,
-        lane_operands,
-        lane_accumulate_sequences,
-    );
-
-    let mut group_initializers = candidate.control.inner_initializers.clone();
-    for accumulator in &lane_accumulators.locals()[1..] {
-        group_initializers.push(assign_i32_const(*accumulator, 0));
-    }
-
-    // PERF: Four adjacent output columns share one C[row][k] load and one
-    // inner branch while retaining four independent accumulator chains. For
-    // For a large square reduction this removes approximately three quarters
-    // of the common loads and inner-loop control/update groups. The original
-    // step-one loop handles the bounded 0..3 lane remainder without a cloned
-    // epilogue.
-    // The grouped induction starts at zero and advances by four. Its largest
-    // reachable dispatch value is therefore at most i32::MAX - 3; a taken
-    // `j + 3 < n` additionally proves the step-four update cannot overflow.
-    function.blocks.push(BasicBlock::switch_bool(
-        vec![
-            lane_indices.materialize_from_first(),
-            vec![assign_i32_binary(
-                candidate.control.outer_condition,
-                MirBinaryOp::Lt,
-                copy_local(lane_indices.locals()[GROUPED_LANE_COUNT - 1]),
-                candidate.control.bound.clone(),
-            )],
-        ]
-        .concat(),
-        copy_local(candidate.control.outer_condition),
-        candidate.control.outer_header,
-        group_preheader,
-    ));
-    lane_outputs.extend(candidate.control.outer_step(GROUPED_LANE_STEP));
-    candidate
-        .control
-        .append_grouped_inner_loop(
-            function,
-            group_header,
-            [group_preheader, group_inner_header, group_body, group_latch],
-            group_initializers,
-            grouped_body_statements,
-            lane_outputs,
-        )
-        .then_some(())
-        .ok_or_else(|| CompileError::new("unroll-and-jam preheader changed before rewrite"))
 }
 
 fn apply_pointwise_candidate(

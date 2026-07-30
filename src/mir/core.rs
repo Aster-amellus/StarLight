@@ -4,6 +4,8 @@ pub mod cfg;
 pub(crate) mod conditional_region;
 #[path = "core/expr.rs"]
 pub mod expr;
+#[path = "core/lane_schedule.rs"]
+pub(crate) mod lane_schedule;
 #[path = "core/liveness.rs"]
 pub(crate) mod liveness;
 #[path = "core/loop_facts.rs"]

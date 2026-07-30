@@ -149,7 +149,6 @@ pub struct PerfectCountedLoopNest {
 pub(crate) struct JammedLoopControl {
     pub(crate) outer_preheader: BasicBlockId,
     pub(crate) outer_header: BasicBlockId,
-    pub(crate) outer_body: BasicBlockId,
     pub(crate) outer_condition: LocalId,
     pub(crate) outer_induction: LocalId,
     pub(crate) bound: Operand,
@@ -210,7 +209,6 @@ impl JammedLoopControl {
         Some(Self {
             outer_preheader: outer.preheader,
             outer_header: outer.header,
-            outer_body: outer.body,
             outer_condition: outer.condition,
             outer_induction: outer.induction,
             bound: outer.bound.clone(),

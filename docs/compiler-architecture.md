@@ -1274,8 +1274,11 @@ RISC-V backend: target-specific peephole and ABI lowering
   4096 个搜索节点的有界整数求解器。求解结果为 `Empty / NonEmpty / Unknown`，
   只有 `Empty` 可以证明无依赖；缺少边界、算术溢出或预算耗尽均保守拒绝。
   该检查只提供充分的 no-alias 证明，不把 affine 表示本身当作重排许可。
-  rewrite 使用共享的 scalar assignment 与 `BasicBlock::{goto,switch_bool}` 构造器，
-  让 factor-four CFG 编排直接表达控制目标，不再重复展开 MIR 字段；
+  `GroupedLaneSchedule` 接收已经通过合法性检查的线性或单臂条件 acyclic region，
+  统一完成 factor-four local remap、公共 operand promotion、grouped guard、
+  inner-loop CFG 和 scalar remainder 接线；branch-reduction-jam 与普通
+  reduction unroll-and-jam 只保留各自的 affine/收益证明，pointwise 的专用
+  地址游标策略暂不混入该重写器；
 - `LocalAccessCounts` 在 `mir::core::visit` 中统一统计 direct local 的函数级
   definition/use 次数，明确把 indexed write 视为内存定义而不是地址 local 的定义。
   branchless reduction、carried-store forwarding 和 stencil versioning 共享该事实；

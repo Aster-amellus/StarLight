@@ -1,0 +1,285 @@
+use crate::error::CompileError;
+use crate::mir::core::expr::{assign_i32_binary, assign_local, const_i32, copy_local};
+use crate::mir::core::loop_shape::{
+    GROUPED_LANE_COUNT, GROUPED_LANE_STEP, GroupedLaneLocals, JammedLoopControl,
+};
+use crate::mir::core::remap::remap_statement;
+use crate::mir::core::visit::{statement_def_place, visit_statement_operands_mut};
+use crate::mir::{
+    BasicBlock, LocalId, MirBinaryOp, MirFunction, MirType, Operand, Place, Rvalue, Statement,
+};
+
+/// Exact acyclic region executed once for each grouped outer-loop lane.
+pub(crate) enum GroupedLaneBody {
+    Linear(Vec<Statement>),
+    Conditional {
+        predicate: Vec<Statement>,
+        condition: LocalId,
+        selected: Vec<Statement>,
+        base_limit: i32,
+    },
+}
+
+/// Factor-four CFG rewrite after the consumer has proved domain and dependence legality.
+///
+/// The original scalar loop remains the zero-trip and remainder path. One
+/// carried scalar and one output cover the current reduction consumers without
+/// exposing unused schedule-tree or arbitrary-lane machinery.
+pub(crate) struct GroupedLaneSchedule {
+    pub(crate) control: JammedLoopControl,
+    pub(crate) carried: LocalId,
+    pub(crate) body: GroupedLaneBody,
+    pub(crate) inner_update: Vec<Statement>,
+    pub(crate) output: Statement,
+    pub(crate) promotions: Vec<Operand>,
+}
+
+impl GroupedLaneSchedule {
+    pub(crate) fn apply(self, function: &mut MirFunction) -> Result<(), CompileError> {
+        let indices =
+            GroupedLaneLocals::with_first(function, self.control.outer_induction, MirType::I32);
+        let carried = GroupedLaneLocals::with_first(function, self.carried, MirType::I32);
+        let promoted = self
+            .promotions
+            .iter()
+            .map(|_| function.push_temp(MirType::I32))
+            .collect::<Vec<_>>();
+        match &self.body {
+            GroupedLaneBody::Linear(body) => {
+                self.emit_linear(function, indices, carried, &promoted, body)
+            }
+            GroupedLaneBody::Conditional {
+                predicate,
+                condition,
+                selected,
+                base_limit,
+            } => self.emit_conditional(
+                function,
+                indices,
+                carried,
+                &promoted,
+                predicate,
+                *condition,
+                selected,
+                *base_limit,
+            ),
+        }
+    }
+
+    fn emit_linear(
+        &self,
+        function: &mut MirFunction,
+        indices: GroupedLaneLocals,
+        carried: GroupedLaneLocals,
+        promoted: &[LocalId],
+        lane_body: &[Statement],
+    ) -> Result<(), CompileError> {
+        let [header, preheader, inner_header, body, latch] = function
+            .next_block_ids()
+            .ok_or_else(|| CompileError::new("too many MIR blocks for grouped lane loop"))?;
+        let mut statements = self.promotion_statements(promoted);
+        for lane in 0..GROUPED_LANE_COUNT {
+            statements.extend(self.remap_lane(lane_body, &indices, &carried, promoted, lane));
+        }
+        statements.extend(self.inner_update.clone());
+
+        let mut guard = indices.materialize_from_first();
+        guard.push(assign_i32_binary(
+            self.control.outer_condition,
+            MirBinaryOp::Lt,
+            copy_local(indices.locals()[GROUPED_LANE_COUNT - 1]),
+            self.control.bound.clone(),
+        ));
+        function.blocks.push(BasicBlock::switch_bool(
+            guard,
+            copy_local(self.control.outer_condition),
+            self.control.outer_header,
+            preheader,
+        ));
+        let mut outputs = self.grouped_outputs(&indices, &carried);
+        outputs.extend(self.control.outer_step(GROUPED_LANE_STEP));
+        self.control
+            .append_grouped_inner_loop(
+                function,
+                header,
+                [preheader, inner_header, body, latch],
+                self.grouped_initializers(&indices, &carried, false),
+                statements,
+                outputs,
+            )
+            .then_some(())
+            .ok_or_else(|| CompileError::new("grouped lane preheader changed before rewrite"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_conditional(
+        &self,
+        function: &mut MirFunction,
+        indices: GroupedLaneLocals,
+        carried: GroupedLaneLocals,
+        promoted: &[LocalId],
+        predicate: &[Statement],
+        condition: LocalId,
+        selected: &[Statement],
+        base_limit: i32,
+    ) -> Result<(), CompileError> {
+        let output_indices =
+            GroupedLaneLocals::with_first(function, self.control.outer_induction, MirType::I32);
+        let [
+            header,
+            preheader,
+            pred0,
+            pred1,
+            pred2,
+            pred3,
+            selected0,
+            selected1,
+            selected2,
+            selected3,
+            inner_latch,
+            outer_latch,
+        ] = function.next_block_ids().ok_or_else(|| {
+            CompileError::new("too many MIR blocks for conditional grouped lane loop")
+        })?;
+        function.blocks.push(BasicBlock::switch_bool(
+            vec![assign_i32_binary(
+                self.control.outer_condition,
+                MirBinaryOp::Lt,
+                copy_local(self.control.outer_induction),
+                const_i32(base_limit),
+            )],
+            copy_local(self.control.outer_condition),
+            self.control.outer_header,
+            preheader,
+        ));
+        function.blocks.push(BasicBlock::goto(
+            self.grouped_initializers(&indices, &carried, true),
+            pred0,
+        ));
+
+        let predicates = [pred0, pred1, pred2, pred3];
+        let selected_blocks = [selected0, selected1, selected2, selected3];
+        for lane in 0..GROUPED_LANE_COUNT {
+            let next = predicates.get(lane + 1).copied().unwrap_or(inner_latch);
+            let mut statements = if lane == 0 {
+                self.promotion_statements(promoted)
+            } else {
+                Vec::new()
+            };
+            statements.extend(self.remap_lane(predicate, &indices, &carried, promoted, lane));
+            function.blocks.push(BasicBlock::switch_bool(
+                statements,
+                copy_local(condition),
+                next,
+                selected_blocks[lane],
+            ));
+        }
+        for lane in 0..GROUPED_LANE_COUNT {
+            let next = predicates.get(lane + 1).copied().unwrap_or(inner_latch);
+            function.blocks.push(BasicBlock::goto(
+                self.remap_lane(selected, &indices, &carried, promoted, lane),
+                next,
+            ));
+        }
+
+        let mut inner_statements = self.inner_update.clone();
+        inner_statements.extend(self.control.inner_condition_statements.clone());
+        function.blocks.push(BasicBlock::switch_bool(
+            inner_statements,
+            copy_local(self.control.inner_condition),
+            outer_latch,
+            pred0,
+        ));
+        let mut outputs = output_indices.materialize_from_first();
+        outputs.extend(self.grouped_outputs(&output_indices, &carried));
+        outputs.extend(self.control.outer_step(GROUPED_LANE_STEP));
+        function.blocks.push(BasicBlock::goto(outputs, header));
+        self.control
+            .redirect_preheader(function, header)
+            .then_some(())
+            .ok_or_else(|| CompileError::new("grouped lane preheader changed before rewrite"))
+    }
+
+    fn lane_map(
+        &self,
+        indices: &GroupedLaneLocals,
+        carried: &GroupedLaneLocals,
+        lane: usize,
+    ) -> [(LocalId, LocalId); 2] {
+        [
+            (self.control.outer_induction, indices.locals()[lane]),
+            (self.carried, carried.locals()[lane]),
+        ]
+    }
+
+    fn remap_lane(
+        &self,
+        statements: &[Statement],
+        indices: &GroupedLaneLocals,
+        carried: &GroupedLaneLocals,
+        promoted: &[LocalId],
+        lane: usize,
+    ) -> Vec<Statement> {
+        let map = self.lane_map(indices, carried, lane);
+        statements
+            .iter()
+            .map(|statement| {
+                let mut statement = remap_statement(statement, &map);
+                visit_statement_operands_mut(&mut statement, &mut |operand| {
+                    for (promotion, local) in self.promotions.iter().zip(promoted) {
+                        if operand == promotion {
+                            *operand = copy_local(*local);
+                            break;
+                        }
+                    }
+                });
+                statement
+            })
+            .collect()
+    }
+
+    fn promotion_statements(&self, promoted: &[LocalId]) -> Vec<Statement> {
+        self.promotions
+            .iter()
+            .zip(promoted)
+            .map(|(promotion, local)| assign_local(*local, Rvalue::Use(promotion.clone())))
+            .collect()
+    }
+
+    fn grouped_initializers(
+        &self,
+        indices: &GroupedLaneLocals,
+        carried: &GroupedLaneLocals,
+        materialize_indices: bool,
+    ) -> Vec<Statement> {
+        let mut result = materialize_indices
+            .then(|| indices.materialize_from_first())
+            .unwrap_or_default();
+        result.extend(self.control.inner_initializers.clone());
+        for statement in &self.control.inner_initializers {
+            if !matches!(
+                statement_def_place(statement),
+                Some(Place::Local(local)) if *local == self.carried
+            ) {
+                continue;
+            }
+            for lane in 1..GROUPED_LANE_COUNT {
+                result.push(remap_statement(
+                    statement,
+                    &self.lane_map(indices, carried, lane),
+                ));
+            }
+        }
+        result
+    }
+
+    fn grouped_outputs(
+        &self,
+        indices: &GroupedLaneLocals,
+        carried: &GroupedLaneLocals,
+    ) -> Vec<Statement> {
+        (0..GROUPED_LANE_COUNT)
+            .map(|lane| remap_statement(&self.output, &self.lane_map(indices, carried, lane)))
+            .collect()
+    }
+}

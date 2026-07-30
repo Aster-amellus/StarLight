@@ -3,27 +3,22 @@ use std::collections::HashSet;
 use crate::error::CompileError;
 use crate::hir::ScalarType;
 use crate::mir::analysis::NaturalLoop;
-use crate::mir::analysis::affine::{
-    GroupedRowLaneAccesses, RowLaneOperands, have_same_static_index_domain, order_common_lane,
-};
+use crate::mir::analysis::affine::{GroupedRowLaneAccesses, have_same_static_index_domain};
 use crate::mir::analysis::alias::{AliasFacts, StaticObjectFacts};
 use crate::mir::core::conditional_region::{ConditionalPredicate, ScalarConditionalRegion};
 use crate::mir::core::expr::{
-    assign_copy, assign_i32_binary, assign_i32_const, assign_local, assigned_copy, const_i32,
-    copied_local, copy_local, local_is_plain_i32, operand_const_i32 as i32_constant,
+    assigned_copy, copied_local, local_is_plain_i32, operand_const_i32 as i32_constant,
 };
+use crate::mir::core::lane_schedule::{GroupedLaneBody, GroupedLaneSchedule};
 use crate::mir::core::liveness::{loop_integer_pressure_fits, peak_integer_pressure};
 use crate::mir::core::loop_facts::LoopRewriteBoundaryError;
 use crate::mir::core::loop_shape::{
-    CountedLoop, GROUPED_LANE_STEP, GroupedLaneLocals, JammedLoopControl, LoopConditionForm,
-    MultiplyAddReduction, analyze_square_counted_loop_nest, clone_zero_initializers,
-    find_multiply_add_reduction, match_accumulator_output_latch,
+    CountedLoop, GROUPED_LANE_STEP, JammedLoopControl, LoopConditionForm, MultiplyAddReduction,
+    analyze_square_counted_loop_nest, clone_zero_initializers, find_multiply_add_reduction,
+    match_accumulator_output_latch,
 };
-use crate::mir::core::remap::{remap_operand, remap_statement};
 use crate::mir::core::scalar_transfer::{ScalarBlockTransfer, ScalarValue};
-use crate::mir::core::visit::{
-    LocalAccessCounts, statement_def_place, visit_statement_operands_mut,
-};
+use crate::mir::core::visit::{LocalAccessCounts, statement_def_place};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::{PassCounters, rejection_reasons};
@@ -31,8 +26,8 @@ use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, MirType, Operand,
-    Place, Rvalue, Statement, Terminator,
+    BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirProgram, Operand, Place, Statement,
+    Terminator,
 };
 
 /// Groups four adjacent lanes of a strict branch-controlled integer reduction.
@@ -104,29 +99,11 @@ rejection_reasons! {
 }
 
 #[derive(Clone)]
-struct Candidate {
-    control: JammedLoopControl,
-    accumulator: LocalId,
-    predicate: Predicate,
-    reduction: MultiplyAddReduction,
-    inner_update: Vec<Statement>,
-    output: Statement,
-    accesses: BranchLaneAccesses,
-}
-
-#[derive(Clone)]
 struct Predicate {
     statements: Vec<Statement>,
     locals: Vec<LocalId>,
     inputs: (Operand, Operand),
     condition: LocalId,
-}
-
-#[derive(Clone)]
-struct BranchLaneAccesses {
-    predicate: RowLaneOperands,
-    reduction: RowLaneOperands,
-    lane_stride: usize,
 }
 
 fn optimize_function(
@@ -155,8 +132,8 @@ fn optimize_function(
             outer_loop,
             inner_loop,
         ) {
-            Ok(candidate) => {
-                apply_candidate(function, candidate)?;
+            Ok(schedule) => {
+                schedule.apply(function)?;
                 counters.inc("rewrites");
                 counters.inc("factor_four_rewrites");
                 // The loop/dominance snapshot describes the scalar CFG. Stop
@@ -177,7 +154,7 @@ fn match_candidate(
     objects: &StaticObjectFacts,
     outer_loop: &NaturalLoop,
     inner_loop: &NaturalLoop,
-) -> Result<Candidate, Reject> {
+) -> Result<GroupedLaneSchedule, Reject> {
     let cfg = analyses.cfg();
     let nest =
         analyze_square_counted_loop_nest(function, cfg, analyses.scev(), outer_loop, inner_loop)
@@ -231,7 +208,8 @@ fn match_candidate(
     }
 
     let predicate = match_predicate(function, diamond.entry, condition)?;
-    let reduction = match_reduction(function, analyses.alias(), local_counts, diamond.update)?;
+    let reduction = match_reduction(function, analyses.alias(), local_counts, diamond.update)
+        .ok_or(Reject::BodyShape)?;
     let accumulator = reduction.accumulator;
     let inner_initializers = clone_zero_initializers(
         function,
@@ -244,7 +222,25 @@ fn match_candidate(
         .ok_or(Reject::BodyShape)?;
     let latch = match_accumulator_output_latch(function, &outer_guard, accumulator)
         .ok_or(Reject::LatchShape)?;
-
+    let Place::Local(inner_update_temp) =
+        statement_def_place(inner_update.first().ok_or(Reject::BodyShape)?)
+            .ok_or(Reject::BodyShape)?
+    else {
+        return Err(Reject::BodyShape);
+    };
+    let mut lane_private = vec![accumulator];
+    lane_private.extend(predicate.locals.iter().copied());
+    lane_private.extend([
+        reduction.product,
+        reduction.accumulate_temp,
+        *inner_update_temp,
+    ]);
+    let boundary = outer_values
+        .scalar_remainder_contract(lane_private, outer_guard.exit)
+        .map_err(|error| match error {
+            LoopRewriteBoundaryError::AddressExposed(_) => Reject::AddressTaken,
+            LoopRewriteBoundaryError::Output(_) => Reject::ScalarShape,
+        })?;
     let Statement::Assign { place: output, .. } = &latch.output else {
         return Err(Reject::LatchShape);
     };
@@ -265,9 +261,6 @@ fn match_candidate(
     let [predicate_roles, reduction_roles] = grouped.roles.as_slice() else {
         return Err(Reject::Dependence);
     };
-    // The reduction-common load is hoisted beside the always-executed
-    // predicate-common load. Equal static index domains make that speculation
-    // safe without requiring benchmark-specific crossed object roles.
     if !have_same_static_index_domain(
         function,
         analyses.alias(),
@@ -281,31 +274,6 @@ fn match_candidate(
     if lane_stride <= 1 {
         return Err(Reject::Dependence);
     }
-    let accesses = BranchLaneAccesses {
-        predicate: predicate_roles.clone(),
-        reduction: reduction_roles.clone(),
-        lane_stride: usize::try_from(lane_stride).map_err(|_| Reject::Dependence)?,
-    };
-
-    let Place::Local(inner_update_temp) =
-        statement_def_place(inner_update.first().ok_or(Reject::BodyShape)?)
-            .ok_or(Reject::BodyShape)?
-    else {
-        return Err(Reject::BodyShape);
-    };
-    let mut lane_private = vec![accumulator];
-    lane_private.extend(predicate.locals.iter().copied());
-    lane_private.extend([
-        reduction.product,
-        reduction.accumulate_temp,
-        *inner_update_temp,
-    ]);
-    let boundary = outer_values
-        .scalar_remainder_contract(lane_private, outer_guard.exit)
-        .map_err(|error| match error {
-            LoopRewriteBoundaryError::AddressExposed(_) => Reject::AddressTaken,
-            LoopRewriteBoundaryError::Output(_) => Reject::ScalarShape,
-        })?;
 
     let mut mandatory_distinct = vec![
         outer_guard.induction,
@@ -344,17 +312,29 @@ fn match_candidate(
         return Err(Reject::ScalarShape);
     }
 
-    if !i32_constant(&outer_guard.bound)
-        .is_some_and(|bound| bound >= MIN_BRANCH_JAM_QUAD_TRIP_COUNT && accesses.lane_stride >= 4)
-    {
+    let Some(bound) = i32_constant(&outer_guard.bound)
+        .filter(|bound| *bound >= MIN_BRANCH_JAM_QUAD_TRIP_COUNT && lane_stride >= 4)
+    else {
         return Err(Reject::Domain);
-    }
+    };
     let original_peak = peak_integer_pressure(function, cfg, &outer_blocks);
     if !loop_integer_pressure_fits(original_peak, MAX_NEW_BRANCH_JAM_QUAD_INTEGER_LIVE) {
         return Err(Reject::Pressure);
     }
 
-    Ok(Candidate {
+    let selected = reduction
+        .statement_indices
+        .iter()
+        .map(|index| {
+            function
+                .blocks
+                .get(diamond.update)
+                .and_then(|block| block.statements.get(*index))
+                .cloned()
+                .ok_or(Reject::BodyShape)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(GroupedLaneSchedule {
         control: JammedLoopControl::from_counted_nest(
             function,
             &outer_guard,
@@ -364,12 +344,19 @@ fn match_candidate(
             boundary,
         )
         .ok_or(Reject::ControlShape)?,
-        accumulator,
-        predicate,
-        reduction,
+        carried: accumulator,
+        body: GroupedLaneBody::Conditional {
+            predicate: predicate.statements,
+            condition: predicate.condition,
+            selected,
+            base_limit: bound.checked_sub(3).ok_or(Reject::Domain)?,
+        },
         inner_update,
         output: latch.output,
-        accesses,
+        promotions: vec![
+            predicate_roles.common.clone(),
+            reduction_roles.common.clone(),
+        ],
     })
 }
 
@@ -432,21 +419,18 @@ fn match_reduction(
     alias: &AliasFacts,
     local_counts: &LocalAccessCounts,
     block: BasicBlockId,
-) -> Result<MultiplyAddReduction, Reject> {
-    let block = function.blocks.get(block).ok_or(Reject::BodyShape)?;
-    let reduction = find_multiply_add_reduction(block).ok_or(Reject::BodyShape)?;
-    if block
+) -> Option<MultiplyAddReduction> {
+    let block = function.blocks.get(block)?;
+    let reduction = find_multiply_add_reduction(block)?;
+    (!block
         .statements
         .iter()
         .enumerate()
         .any(|(index, statement)| {
             !reduction.statement_indices.contains(&index)
                 && !unobservable_copy(statement, alias, local_counts)
-        })
-    {
-        return Err(Reject::BodyShape);
-    }
-    Ok(reduction)
+        }))
+    .then_some(reduction)
 }
 
 fn match_inner_update(
@@ -485,276 +469,4 @@ fn unobservable_copy(
                 .precise_place_key(&Place::Local(destination))
                 .is_some()
     })
-}
-
-fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(), CompileError> {
-    let control = &candidate.control;
-    if !function
-        .blocks
-        .get(control.outer_header)
-        .is_some_and(|block| {
-            matches!(
-                &block.terminator,
-                Terminator::SwitchBool {
-                    discr,
-                    true_target,
-                    ..
-                } if copied_local(discr) == Some(control.outer_condition)
-                    && *true_target == control.outer_body
-            )
-        })
-    {
-        return Err(CompileError::new(
-            "internal error: branch-reduction outer header changed before rewrite",
-        ));
-    }
-    apply_quad_candidate(function, &candidate)
-}
-
-fn apply_quad_candidate(
-    function: &mut MirFunction,
-    candidate: &Candidate,
-) -> Result<(), CompileError> {
-    let control = &candidate.control;
-    let bound = i32_constant(&control.bound).ok_or_else(|| {
-        CompileError::new("internal error: factor-four branch jam lost its constant bound")
-    })?;
-    let quad_limit = bound.checked_sub(3).ok_or_else(|| {
-        CompileError::new("internal error: factor-four branch jam bound underflow")
-    })?;
-
-    let lane_indices =
-        GroupedLaneLocals::with_first(function, control.outer_induction, MirType::I32);
-    let lane_accumulators =
-        GroupedLaneLocals::with_first(function, candidate.accumulator, MirType::I32);
-    let shared_predicate_value = function.push_temp(MirType::I32);
-    let shared_reduction_value = function.push_temp(MirType::I32);
-    // Output-only indices are deliberately separate from the preheader lane
-    // indices. Once loop-reduce has seeded adjacent cursors, this keeps j+1..3
-    // from remaining live across the entire hot inner loop.
-    let output_indices =
-        GroupedLaneLocals::with_first(function, control.outer_induction, MirType::I32);
-
-    let [
-        quad_guard,
-        quad_preheader,
-        lane_zero_predicate,
-        lane_one_predicate,
-        lane_two_predicate,
-        lane_three_predicate,
-        lane_zero_reduce,
-        lane_one_reduce,
-        lane_two_reduce,
-        lane_three_reduce,
-        quad_inner_latch,
-        quad_outer_latch,
-    ] = function.next_block_ids().ok_or_else(|| {
-        CompileError::new("too many MIR blocks for factor-four branch-reduction jam")
-    })?;
-
-    let remap_lane_operands = |index| {
-        let map = [(control.outer_induction, index)];
-        (
-            remap_operand(&candidate.accesses.predicate.lane, &map),
-            remap_operand(&candidate.accesses.reduction.lane, &map),
-        )
-    };
-    let lane_operands: [(Operand, Operand); 4] = std::array::from_fn(|lane| {
-        if lane == 0 {
-            (
-                candidate.accesses.predicate.lane.clone(),
-                candidate.accesses.reduction.lane.clone(),
-            )
-        } else {
-            remap_lane_operands(lane_indices.locals()[lane])
-        }
-    });
-
-    let remap_output = |index: LocalId, accumulator: LocalId| {
-        let map = [
-            (control.outer_induction, index),
-            (candidate.accumulator, accumulator),
-        ];
-        remap_statement(&candidate.output, &map)
-    };
-    let lane_outputs: [Statement; 4] = std::array::from_fn(|lane| {
-        if lane == 0 {
-            candidate.output.clone()
-        } else {
-            remap_output(
-                output_indices.locals()[lane],
-                lane_accumulators.locals()[lane],
-            )
-        }
-    });
-
-    // Reuse one predicate scratch tuple and condition for every lane. Each
-    // branch consumes the condition before another lane overwrites it, keeping
-    // the three later booleans out of the hot loop's simultaneous live set.
-    // The reduction product is a legal comparison scratch because no reduction
-    // executes until the current read-only predicate has branched.
-    let quad_predicate =
-        |lane: Operand| predicate_statements(candidate, copy_local(shared_predicate_value), lane);
-    let mut first_predicate = vec![
-        assign_local(
-            shared_predicate_value,
-            Rvalue::Use(candidate.accesses.predicate.common.clone()),
-        ),
-        assign_local(
-            shared_reduction_value,
-            Rvalue::Use(candidate.accesses.reduction.common.clone()),
-        ),
-    ];
-    first_predicate.extend(quad_predicate(lane_operands[0].0.clone()));
-    let predicate_statements: [Vec<Statement>; 4] = std::array::from_fn(|lane| {
-        if lane == 0 {
-            std::mem::take(&mut first_predicate)
-        } else {
-            quad_predicate(lane_operands[lane].0.clone())
-        }
-    });
-
-    let quad_reduction = |accumulator: LocalId, lane: Operand| {
-        reduction_statements(
-            candidate,
-            accumulator,
-            candidate.reduction.product,
-            candidate.reduction.accumulate_temp,
-            copy_local(shared_reduction_value),
-            lane,
-        )
-    };
-    let reductions: [Vec<Statement>; 4] = std::array::from_fn(|lane| {
-        quad_reduction(
-            lane_accumulators.locals()[lane],
-            lane_operands[lane].1.clone(),
-        )
-    });
-
-    // `j < bound - 3` proves all four lanes and the `j + 4` update are in
-    // signed-i32 range. The false edge enters the untouched scalar loop, which
-    // handles at most three remaining lanes and preserves the original exit.
-    function.blocks.push(BasicBlock::switch_bool(
-        vec![assign_i32_binary(
-            control.outer_condition,
-            MirBinaryOp::Lt,
-            copy_local(control.outer_induction),
-            const_i32(quad_limit),
-        )],
-        copy_local(control.outer_condition),
-        control.outer_header,
-        quad_preheader,
-    ));
-
-    let mut initializers = lane_indices.materialize_from_first();
-    initializers.extend(control.inner_initializers.clone());
-    for accumulator in &lane_accumulators.locals()[1..] {
-        initializers.push(assign_i32_const(*accumulator, 0));
-    }
-    function
-        .blocks
-        .push(BasicBlock::goto(initializers, lane_zero_predicate));
-
-    // PERF: The common bound is a direct constant >= 16 and k starts at zero,
-    // so the inner loop has at least one iteration. Rotating its guard into the
-    // latch removes one hot control transfer per four-lane outer group.
-    // The predicate-common access executes on every original inner iteration.
-    // Its affine address is equal to the reduction-common address, and both
-    // static objects have the same element type and full shape. Loading both in
-    // the first predicate block therefore preserves address validity while
-    // removing the loaded/unloaded state split. Each condition is consumed
-    // before the shared predicate scratch is overwritten.
-    let predicate_blocks = [
-        lane_zero_predicate,
-        lane_one_predicate,
-        lane_two_predicate,
-        lane_three_predicate,
-    ];
-    let reduction_blocks = [
-        lane_zero_reduce,
-        lane_one_reduce,
-        lane_two_reduce,
-        lane_three_reduce,
-    ];
-    for (lane, statements) in predicate_statements.into_iter().enumerate() {
-        let next = if lane + 1 < predicate_blocks.len() {
-            predicate_blocks[lane + 1]
-        } else {
-            quad_inner_latch
-        };
-        function.blocks.push(BasicBlock::switch_bool(
-            statements,
-            copy_local(candidate.predicate.condition),
-            next,
-            reduction_blocks[lane],
-        ));
-    }
-
-    for (lane, reduction) in reductions.into_iter().enumerate() {
-        let next = if lane + 1 < predicate_blocks.len() {
-            predicate_blocks[lane + 1]
-        } else {
-            quad_inner_latch
-        };
-        function.blocks.push(BasicBlock::goto(reduction, next));
-    }
-
-    let mut inner_latch = candidate.inner_update.clone();
-    inner_latch.extend(control.inner_condition_statements.clone());
-    function.blocks.push(BasicBlock::switch_bool(
-        inner_latch,
-        copy_local(control.inner_condition),
-        quad_outer_latch,
-        lane_zero_predicate,
-    ));
-
-    let mut outer_latch = Vec::with_capacity(9);
-    outer_latch.extend(output_indices.materialize_from_first());
-    outer_latch.extend(lane_outputs);
-    outer_latch.extend(control.outer_step(GROUPED_LANE_STEP));
-    function
-        .blocks
-        .push(BasicBlock::goto(outer_latch, quad_guard));
-
-    control
-        .redirect_preheader(function, quad_guard)
-        .then_some(())
-        .ok_or_else(|| {
-            CompileError::new("internal error: branch-jam outer preheader changed before rewrite")
-        })
-}
-
-fn predicate_statements(candidate: &Candidate, common: Operand, lane: Operand) -> Vec<Statement> {
-    let mut statements = candidate.predicate.statements.clone();
-    for statement in &mut statements {
-        visit_statement_operands_mut(statement, &mut |operand| {
-            if *operand == candidate.accesses.predicate.common {
-                *operand = common.clone();
-            } else if *operand == candidate.accesses.predicate.lane {
-                *operand = lane.clone();
-            }
-        });
-    }
-    statements
-}
-
-fn reduction_statements(
-    candidate: &Candidate,
-    accumulator: LocalId,
-    product: LocalId,
-    accumulate_temp: LocalId,
-    common: Operand,
-    lane: Operand,
-) -> Vec<Statement> {
-    let (lhs, rhs) = order_common_lane(candidate.accesses.reduction.common_is_lhs, common, lane);
-    vec![
-        assign_i32_binary(product, MirBinaryOp::Mul, lhs, rhs),
-        assign_i32_binary(
-            accumulate_temp,
-            MirBinaryOp::Add,
-            copy_local(accumulator),
-            copy_local(product),
-        ),
-        assign_copy(accumulator, accumulate_temp),
-    ]
 }
