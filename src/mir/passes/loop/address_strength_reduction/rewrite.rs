@@ -2,13 +2,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
+use crate::mir::analysis::affine::{AffineExpr, AffineResolver};
 use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
 use crate::mir::core::expr::copy_local;
 use crate::mir::core::loop_facts::loop_local_def_counts;
 use crate::mir::core::visit::{visit_statement_place_roots_mut, visit_statement_use_locals};
 use crate::mir::{
-    BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, MirType, Operand, Place, Rvalue,
-    Statement, Terminator,
+    BasicBlockId, LocalId, LocalKind, MirFunction, MirType, Operand, Place, Rvalue, Statement,
 };
 
 use super::affine_index::{AffineIndex, affine_operand, prefixed_base_place};
@@ -22,11 +22,7 @@ pub(super) struct AddressStrengthReductionPlan {
     pub candidates: Vec<Candidate>,
 }
 
-#[derive(Clone, Copy)]
-struct PrefixOffset {
-    base: LocalId,
-    offset: i32,
-}
+type PrefixOffsets = HashMap<LocalId, AffineExpr>;
 
 const RV64_MEMORY_IMMEDIATE_MIN: i64 = -2048;
 const RV64_MEMORY_IMMEDIATE_MAX: i64 = 2047;
@@ -54,8 +50,8 @@ struct RewriteContext<'a> {
     induction: LocalId,
     affine_defs: &'a HashMap<LocalId, AffineIndex>,
     def_counts: &'a HashMap<LocalId, usize>,
-    prefix_offsets: &'a HashMap<LocalId, PrefixOffset>,
-    seed_prefix_offsets: &'a HashMap<LocalId, PrefixOffset>,
+    prefix_offsets: &'a PrefixOffsets,
+    seed_prefix_offsets: &'a PrefixOffsets,
 }
 
 pub(super) fn apply(
@@ -79,7 +75,8 @@ pub(super) fn apply(
         plan.preheader,
         plan.induction.local,
         &plan.def_counts,
-    );
+        dom,
+    )?;
     let admitted_candidates = plan.candidates;
     let mut prepared = prepare_candidates(
         function,
@@ -219,8 +216,8 @@ fn prepare_candidates(
     induction: LocalId,
     affine_defs: &HashMap<LocalId, AffineIndex>,
     def_counts: &HashMap<LocalId, usize>,
-    prefix_offsets: &HashMap<LocalId, PrefixOffset>,
-    seed_prefix_offsets: &HashMap<LocalId, PrefixOffset>,
+    prefix_offsets: &PrefixOffsets,
+    seed_prefix_offsets: &PrefixOffsets,
     admitted: Vec<Candidate>,
 ) -> Result<PreparedCandidates, CompileError> {
     let (mut retained, mut coalesced_targets) =
@@ -309,7 +306,7 @@ fn coalesce_constant_prefix_candidates(
     candidates: Vec<Candidate>,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
-    prefix_offsets: &HashMap<LocalId, PrefixOffset>,
+    prefix_offsets: &PrefixOffsets,
 ) -> (Vec<Candidate>, BTreeMap<Place, Place>) {
     let mut retained = Vec::<Candidate>::new();
     let mut coalesced = BTreeMap::new();
@@ -523,9 +520,7 @@ fn collect_seed_prefix_offsets(
     def_counts: &HashMap<LocalId, usize>,
     cfg: &Cfg,
     dom: &DominatorTree,
-) -> Result<HashMap<LocalId, PrefixOffset>, CompileError> {
-    let all_blocks = function.blocks.iter().map(|(block, _)| block).collect();
-    let function_def_counts = loop_local_def_counts(function, &all_blocks)?;
+) -> Result<PrefixOffsets, CompileError> {
     let mut block_ids = Vec::with_capacity(2);
     if let [predecessor] = cfg.predecessors(preheader) {
         if *predecessor != preheader && dom.dominates(*predecessor, preheader) {
@@ -533,64 +528,14 @@ fn collect_seed_prefix_offsets(
         }
     }
     block_ids.push(preheader);
-
-    let mut offsets = HashMap::new();
-    for block_id in block_ids {
-        let Some(block) = function.blocks.get(block_id) else {
-            continue;
-        };
-        for statement in &block.statements {
-            let defined = match statement {
-                Statement::Assign {
-                    place: Place::Local(local),
-                    ..
-                }
-                | Statement::ZeroInit {
-                    place: Place::Local(local),
-                    ..
-                } => Some(*local),
-                Statement::Assign { .. } | Statement::ZeroInit { .. } | Statement::Store { .. } => {
-                    None
-                }
-            };
-            let Some(local) = defined else {
-                continue;
-            };
-            invalidate_prefix_offset(local, &mut offsets);
-            let Statement::Assign { rvalue, .. } = statement else {
-                continue;
-            };
-            if function_def_counts.get(&local).copied() != Some(1)
-                || function
-                    .locals
-                    .get(local)
-                    .is_none_or(|decl| decl.kind != LocalKind::Temp)
-            {
-                continue;
-            }
-            let Some(offset) = prefix_offset_rvalue(rvalue, induction, def_counts, &offsets) else {
-                continue;
-            };
-            if offset.base != local {
-                offsets.insert(local, offset);
-            }
-        }
-        if block_id != preheader {
-            if let Terminator::Call {
-                destination: Some(Place::Local(local)),
-                ..
-            } = &block.terminator
-            {
-                invalidate_prefix_offset(*local, &mut offsets);
-            }
-        }
-    }
-    Ok(offsets)
-}
-
-fn invalidate_prefix_offset(local: LocalId, offsets: &mut HashMap<LocalId, PrefixOffset>) {
-    offsets.remove(&local);
-    offsets.retain(|_, offset| offset.base != local);
+    collect_resolved_prefix_offsets(
+        function,
+        dom,
+        &block_ids,
+        Some(preheader),
+        induction,
+        def_counts,
+    )
 }
 
 // Adjacent rows often materialize their `j +/- c` index in the preheader while
@@ -602,126 +547,82 @@ fn collect_prefix_offsets(
     preheader: BasicBlockId,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
-) -> HashMap<LocalId, PrefixOffset> {
-    let mut offsets = HashMap::new();
+    dom: &DominatorTree,
+) -> Result<PrefixOffsets, CompileError> {
     let mut block_ids = vec![preheader];
     block_ids.extend(natural_loop.blocks.iter().copied());
     block_ids.sort_by_key(|block| block.raw());
     block_ids.dedup();
-    let scoped_def_counts = scoped_local_def_counts(function, &block_ids);
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for block_id in &block_ids {
-            let Some(block) = function.blocks.get(*block_id) else {
-                continue;
-            };
-            for statement in &block.statements {
-                let Statement::Assign {
-                    place: Place::Local(local),
-                    rvalue,
-                } = statement
-                else {
-                    continue;
-                };
-                if offsets.contains_key(local)
-                    || scoped_def_counts.get(local).copied().unwrap_or(0) != 1
-                    || function
-                        .locals
-                        .get(*local)
-                        .is_none_or(|decl| decl.kind != LocalKind::Temp)
-                {
-                    continue;
-                }
-                let Some(offset) = prefix_offset_rvalue(rvalue, induction, def_counts, &offsets)
-                else {
-                    continue;
-                };
-                offsets.insert(*local, offset);
-                changed = true;
-            }
-        }
-    }
-    offsets
+    collect_resolved_prefix_offsets(function, dom, &block_ids, None, induction, def_counts)
 }
 
-fn scoped_local_def_counts(
+/// Resolves affine `root + constant` relations at the boundary where they are
+/// consumed. Locals defined outside `block_ids` are symbolic roots; locals
+/// defined in the region must have one dominating scalar definition.
+fn collect_resolved_prefix_offsets(
     function: &MirFunction,
+    dom: &DominatorTree,
     block_ids: &[BasicBlockId],
-) -> HashMap<LocalId, usize> {
-    let mut counts = HashMap::new();
+    common_boundary: Option<BasicBlockId>,
+    induction: LocalId,
+    forbidden_roots: &HashMap<LocalId, usize>,
+) -> Result<PrefixOffsets, CompileError> {
+    let scoped_blocks = block_ids.iter().copied().collect::<HashSet<_>>();
+    let scoped_def_counts = loop_local_def_counts(function, &scoped_blocks)?;
+    let variables = function
+        .locals
+        .iter()
+        .filter_map(|(local, _)| {
+            (local != induction
+                && (common_boundary.is_none() || !scoped_def_counts.contains_key(&local))
+                && !forbidden_roots.contains_key(&local))
+            .then_some(local)
+        })
+        .collect::<Vec<_>>();
+    let mut offsets = HashMap::new();
     for block_id in block_ids {
         let Some(block) = function.blocks.get(*block_id) else {
             continue;
         };
         for statement in &block.statements {
-            match statement {
-                Statement::Assign {
-                    place: Place::Local(local),
-                    ..
-                }
-                | Statement::ZeroInit {
-                    place: Place::Local(local),
-                    ..
-                } => {
-                    *counts.entry(*local).or_insert(0) += 1;
-                }
-                Statement::Assign { .. } | Statement::ZeroInit { .. } | Statement::Store { .. } => {
-                }
+            let Statement::Assign {
+                place: Place::Local(local),
+                ..
+            } = statement
+            else {
+                continue;
+            };
+            if scoped_def_counts.get(local).copied() != Some(1)
+                || function
+                    .locals
+                    .get(*local)
+                    .is_none_or(|decl| decl.kind != LocalKind::Temp)
+            {
+                continue;
+            }
+            let boundary = common_boundary.unwrap_or(*block_id);
+            let Some(expression) = AffineResolver::at_block_end(function, dom, boundary)
+                .and_then(|resolver| resolver.resolve_operand(&copy_local(*local), &variables))
+            else {
+                continue;
+            };
+            let Some((base, offset)) = expression.unit_local_with_offset() else {
+                continue;
+            };
+            if base != *local && i32::try_from(offset).is_ok() {
+                offsets.insert(*local, expression);
             }
         }
     }
-    counts
-}
-
-fn prefix_offset_rvalue(
-    rvalue: &Rvalue,
-    induction: LocalId,
-    def_counts: &HashMap<LocalId, usize>,
-    offsets: &HashMap<LocalId, PrefixOffset>,
-) -> Option<PrefixOffset> {
-    match rvalue {
-        Rvalue::Use(operand) => prefix_offset_operand(operand, induction, def_counts, offsets),
-        Rvalue::Binary {
-            op,
-            lhs,
-            rhs,
-            ty: ScalarType::I32,
-        } => match op {
-            MirBinaryOp::Add => {
-                if let Some(lhs_offset) = prefix_offset_operand(lhs, induction, def_counts, offsets)
-                {
-                    const_i32(rhs).and_then(|offset| lhs_offset.with_offset(offset))
-                } else if let Some(rhs_offset) =
-                    prefix_offset_operand(rhs, induction, def_counts, offsets)
-                {
-                    const_i32(lhs).and_then(|offset| rhs_offset.with_offset(offset))
-                } else {
-                    None
-                }
-            }
-            MirBinaryOp::Sub => prefix_offset_operand(lhs, induction, def_counts, offsets)
-                .and_then(|lhs_offset| {
-                    const_i32(rhs)
-                        .and_then(i32::checked_neg)
-                        .and_then(|offset| lhs_offset.with_offset(offset))
-                }),
-            _ => None,
-        },
-        Rvalue::Binary { .. }
-        | Rvalue::Unary { .. }
-        | Rvalue::Cast { .. }
-        | Rvalue::AddressOf(_)
-        | Rvalue::Load(_) => None,
-    }
+    Ok(offsets)
 }
 
 fn prefix_offset_operand(
     operand: &Operand,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
-    offsets: &HashMap<LocalId, PrefixOffset>,
-) -> Option<PrefixOffset> {
+    offsets: &PrefixOffsets,
+) -> Option<AffineExpr> {
     let Operand::Copy(place) = operand else {
         return None;
     };
@@ -732,28 +633,9 @@ fn prefix_offset_operand(
         return None;
     }
     if let Some(offset) = offsets.get(local) {
-        return Some(*offset);
+        return Some(offset.clone());
     }
-    (!def_counts.contains_key(local)).then_some(PrefixOffset {
-        base: *local,
-        offset: 0,
-    })
-}
-
-impl PrefixOffset {
-    fn with_offset(self, offset: i32) -> Option<Self> {
-        Some(Self {
-            base: self.base,
-            offset: self.offset.checked_add(offset)?,
-        })
-    }
-}
-
-fn const_i32(operand: &Operand) -> Option<i32> {
-    let Operand::Const(ConstValue::I32(value)) = operand else {
-        return None;
-    };
-    Some(*value)
+    (!def_counts.contains_key(local)).then_some(AffineExpr::term(*local, 1))
 }
 
 fn rewrite_via_constant_prefix_offset(
@@ -764,7 +646,7 @@ fn rewrite_via_constant_prefix_offset(
     inner_element: ScalarType,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
-    prefix_offsets: &HashMap<LocalId, PrefixOffset>,
+    prefix_offsets: &PrefixOffsets,
 ) -> Option<Place> {
     let mut best = None::<(usize, i32, Place)>;
     for candidate in candidates.values() {
@@ -799,7 +681,7 @@ fn rewrite_with_candidate_prefix_offset(
     inner_element: ScalarType,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
-    prefix_offsets: &HashMap<LocalId, PrefixOffset>,
+    prefix_offsets: &PrefixOffsets,
 ) -> Option<(i32, Place)> {
     let Place::Index {
         base: normalized_base,
@@ -874,7 +756,7 @@ fn prefix_delta(
     candidate_base: &Place,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
-    prefix_offsets: &HashMap<LocalId, PrefixOffset>,
+    prefix_offsets: &PrefixOffsets,
 ) -> Option<(i32, usize, ScalarType)> {
     let Place::Index {
         base: normalized_outer,
@@ -904,13 +786,12 @@ fn prefix_delta(
         prefix_offset_operand(normalized_prefix, induction, def_counts, prefix_offsets)?;
     let candidate_offset =
         prefix_offset_operand(candidate_prefix, induction, def_counts, prefix_offsets)?;
-    if normalized_offset.base != candidate_offset.base {
+    let delta = normalized_offset.sub(candidate_offset);
+    if !delta.is_constant() || delta.overflowed() {
         return None;
     }
     Some((
-        normalized_offset
-            .offset
-            .checked_sub(candidate_offset.offset)?,
+        i32::try_from(delta.constant_value()).ok()?,
         *normalized_stride,
         *normalized_element,
     ))

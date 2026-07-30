@@ -538,3 +538,14 @@ amortization gate, alias proof, scalar tail, and pressure budget are unchanged.
 All 21 focused branch-jam tests pass, and all 60 verifier-enabled performance
 assemblies and pass counters match `936a8ef`. Production Rust is 52,598 code
 lines by `cloc`.
+
+The ASR affine-prefix tranche removed its private `PrefixOffset` arithmetic and
+two hand-written add/sub propagation loops. Cursor seeding and loop-body
+neighbor reuse now query the shared overflow-aware `AffineResolver` at their
+distinct semantic boundaries: the preheader seed expands local temporaries,
+while loop-body resolution keeps loop-invariant locals as symbolic roots and
+requires loop-local definitions to dominate the query. Constant cursor deltas
+are obtained by subtracting normalized `AffineExpr` values. All 43 focused ASR
+tests and the full test suite pass; all 60 verifier-enabled performance
+assemblies and pass counters match `7ce150b`. Production Rust is 52,481 code
+lines by `cloc`, 117 below the direct baseline.
