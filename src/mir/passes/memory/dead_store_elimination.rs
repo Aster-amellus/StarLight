@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use crate::error::CompileError;
 use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
 use crate::mir::core::cfg::{block_index, predecessor_counts};
+use crate::mir::core::visit::{visit_statement_read_places, visit_terminator_read_places};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
@@ -11,8 +12,7 @@ use crate::mir::passes::framework::{
 };
 use crate::mir::passes::memory_common::forward_successors;
 use crate::mir::{
-    BasicBlock, BasicBlockId, MirFunction, MirProgram, Operand, Place, Rvalue, Statement,
-    Terminator,
+    BasicBlock, BasicBlockId, MirFunction, MirProgram, Operand, Place, Statement, Terminator,
 };
 
 pub struct DeadStoreElim;
@@ -116,7 +116,9 @@ fn eliminate_block(
     stores_removed: &mut usize,
 ) {
     for (index, statement) in block.statements.iter().enumerate() {
-        kill_reads(statement, last_write, alias);
+        visit_statement_read_places(statement, &mut |place| {
+            kill_may_alias_place(place, last_write, alias);
+        });
         let location = StoreLocation {
             block: block_id,
             index,
@@ -133,7 +135,12 @@ fn eliminate_block(
             }
         }
     }
-    kill_terminator_reads(&block.terminator, last_write, alias);
+    visit_terminator_read_places(&block.terminator, &mut |place| {
+        kill_may_alias_place(place, last_write, alias);
+    });
+    if matches!(block.terminator, Terminator::Call { .. }) {
+        last_write.clear();
+    }
 }
 
 fn record_assignment(
@@ -222,114 +229,6 @@ fn mark_removed(location: StoreLocation, remove: &mut [Vec<bool>], stores_remove
     if !*slot {
         *slot = true;
         *stores_removed += 1;
-    }
-}
-
-fn kill_reads(
-    statement: &Statement,
-    last_write: &mut BTreeMap<MemoryKey, StoreLocation>,
-    alias: &AliasFacts,
-) {
-    match statement {
-        Statement::Assign { place, rvalue } => {
-            kill_place_address_reads(place, last_write, alias);
-            kill_rvalue_reads(rvalue, last_write, alias);
-        }
-        Statement::Store { address, value, .. } => {
-            kill_operand_reads(address, last_write, alias);
-            kill_operand_reads(value, last_write, alias);
-        }
-        Statement::ZeroInit { place, .. } => {
-            kill_place_address_reads(place, last_write, alias);
-        }
-    }
-}
-
-fn kill_terminator_reads(
-    terminator: &Terminator,
-    last_write: &mut BTreeMap<MemoryKey, StoreLocation>,
-    alias: &AliasFacts,
-) {
-    match terminator {
-        Terminator::SwitchBool { discr, .. } => {
-            kill_operand_reads(discr, last_write, alias);
-        }
-        Terminator::SwitchInt { discr, .. } => {
-            kill_operand_reads(discr, last_write, alias);
-        }
-        Terminator::Call {
-            args, destination, ..
-        } => {
-            for arg in args {
-                kill_operand_reads(arg, last_write, alias);
-            }
-            if let Some(destination) = destination {
-                kill_place_address_reads(destination, last_write, alias);
-            }
-            last_write.clear();
-        }
-        Terminator::Return(Some(value)) => {
-            kill_operand_reads(value, last_write, alias);
-        }
-        Terminator::Goto(_) | Terminator::Return(None) | Terminator::Unreachable => {}
-    }
-}
-
-fn kill_rvalue_reads(
-    rvalue: &Rvalue,
-    last_write: &mut BTreeMap<MemoryKey, StoreLocation>,
-    alias: &AliasFacts,
-) {
-    match rvalue {
-        Rvalue::Use(operand) => kill_operand_reads(operand, last_write, alias),
-        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
-            kill_operand_reads(arg, last_write, alias);
-        }
-        Rvalue::Binary { lhs, rhs, .. } => {
-            kill_operand_reads(lhs, last_write, alias);
-            kill_operand_reads(rhs, last_write, alias);
-        }
-        Rvalue::AddressOf(place) => kill_place_address_reads(place, last_write, alias),
-        Rvalue::Load(place) => kill_place_value_reads(place, last_write, alias),
-    }
-}
-
-fn kill_operand_reads(
-    operand: &Operand,
-    last_write: &mut BTreeMap<MemoryKey, StoreLocation>,
-    alias: &AliasFacts,
-) {
-    match operand {
-        Operand::Const(_) => {}
-        Operand::Copy(place) | Operand::Move(place) => {
-            kill_place_value_reads(place, last_write, alias);
-        }
-    }
-}
-
-fn kill_place_value_reads(
-    place: &Place,
-    last_write: &mut BTreeMap<MemoryKey, StoreLocation>,
-    alias: &AliasFacts,
-) {
-    kill_may_alias_place(place, last_write, alias);
-    kill_place_address_reads(place, last_write, alias);
-}
-
-fn kill_place_address_reads(
-    place: &Place,
-    last_write: &mut BTreeMap<MemoryKey, StoreLocation>,
-    alias: &AliasFacts,
-) {
-    match place {
-        Place::Index { base, index, .. } => {
-            kill_place_address_reads(base, last_write, alias);
-            kill_operand_reads(index, last_write, alias);
-        }
-        Place::Deref(local) => {
-            last_write.remove(&MemoryKey::Local(local.raw()));
-        }
-        Place::Local(_) | Place::Global(_) => {}
     }
 }
 

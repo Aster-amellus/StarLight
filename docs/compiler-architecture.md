@@ -202,6 +202,11 @@ cell、merge-work visit 和 solver step 都有硬预算；任一预算超限或�
 拒绝。完整分析还按 block 暴露源码顺序的连续
 access slice；`RegionMemoryEffects` 可直接从这些 Def 事件建立 alias-aware
 clobber summary，避免 consumer 重新扫描 MIR 或按函数事件过滤 block。
+MIR statement/terminator 的值读取顺序由 `mir::core::visit` 的
+`visit_*_read_places` 唯一定义：assignment destination 与 `AddressOf` 只枚举
+形成地址所需的值，普通 operand/load 才枚举被读取的完整 place。MemorySSA、
+DSE 和 repeat-overwrite 共用这一边界，不再各自维护一套 Rvalue/Operand/Place
+递归。
 
 这仍不是带 clobber walker 和 object/base epoch 的完整 MemorySSA。exact-key 与
 unknown-memory 两个 channel 的 stamp 可支撑现有保守查询，但稳定 Phi 身份当前
@@ -1023,7 +1028,7 @@ RISC-V backend: target-specific peephole and ABI lowering
   pending write 仍可沿 `goto` 直线边传播到唯一后继/唯一前驱 successor，
   但不跨 branch join、call 或 may-alias read/write。这个 dynamic-place 能力由
   stencil versioning 后的 `LoadStoreForward` / DSE 以及其他保持多维 `Place`
-  的通用变换消费；
+  的通用变换消费；读取枚举直接消费上述共享 MIR visitor；
 - `GlobalInitializerStoreElim`：在第一次 function DCE 后、地址降低前扫描完整的
   可达 SysY 程序，只处理静态 `GlobalInit::Zero` 对象。如果某个 global 的所有直接
   `Assign`/`ZeroInit` 都写入类型匹配的精确零，且它从未被读取、取址、用作 call

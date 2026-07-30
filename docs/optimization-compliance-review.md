@@ -598,3 +598,11 @@ All Rust tests pass, Docker functional and h_functional pass `100/100` and
 `a80f447` assembly. After removing only the retired pass section, all other
 pass counters match; aggregate analysis builds fall from 3,492 to 3,411 and
 cache-hit queries from 15,693 to 14,724.
+
+The read-place traversal tranche then centralizes the MIR distinction between
+address inputs and actual memory reads. MemorySSA event construction, DSE read
+kills, and repeat-overwrite legality now consume the same source-order visitor
+instead of three recursive Rvalue/Operand/Place walkers. Against `10fb489`,
+the full Rust suite and Docker `100/100 + 40/40` oracles pass; all 60
+verifier-enabled performance assemblies and complete pass statistics are
+byte-identical. Production Rust falls from 50,430 to 50,329 `cloc` code lines.

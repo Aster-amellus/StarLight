@@ -13,7 +13,9 @@ use starlight_compiler::mir::core::loop_facts::{LoopRegion, LoopValueContract};
 use starlight_compiler::mir::core::loop_shape::{
     CountedLoop, LoopSimplifyForm, analyze_counted_loop,
 };
-use starlight_compiler::mir::core::visit::{PlaceContext, visit_statement_place_roots_mut};
+use starlight_compiler::mir::core::visit::{
+    PlaceContext, visit_statement_place_roots_mut, visit_statement_read_places,
+};
 use starlight_compiler::mir::ssa::SsaLitePlan;
 use starlight_compiler::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction,
@@ -62,6 +64,41 @@ fn mutable_place_root_visitor_preserves_context_and_source_order() {
             rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(LocalId::from_raw(3))))),
         }
     );
+}
+
+#[test]
+fn read_place_visitor_distinguishes_address_inputs_from_memory_reads() {
+    let index = |symbol, local| Place::Index {
+        base: Box::new(Place::Global(SymbolId::from_raw(symbol))),
+        index: Operand::Copy(Box::new(Place::Local(LocalId::from_raw(local)))),
+        stride: 4,
+        element: ScalarType::I32,
+    };
+    let destination = index(0, 0);
+    let addressed = index(1, 1);
+    let loaded = index(2, 2);
+
+    let address_of = Statement::Assign {
+        place: destination,
+        rvalue: Rvalue::AddressOf(addressed),
+    };
+    let mut reads = Vec::new();
+    visit_statement_read_places(&address_of, &mut |place| reads.push(place.clone()));
+    assert_eq!(
+        reads,
+        vec![
+            Place::Local(LocalId::from_raw(0)),
+            Place::Local(LocalId::from_raw(1)),
+        ]
+    );
+
+    let load = Statement::Assign {
+        place: Place::Local(LocalId::from_raw(3)),
+        rvalue: Rvalue::Load(loaded.clone()),
+    };
+    reads.clear();
+    visit_statement_read_places(&load, &mut |place| reads.push(place.clone()));
+    assert_eq!(reads, vec![Place::Local(LocalId::from_raw(2)), loaded]);
 }
 
 #[test]

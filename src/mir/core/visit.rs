@@ -201,6 +201,87 @@ pub fn visit_statement_operands_mut(statement: &mut Statement, f: &mut impl FnMu
     }
 }
 
+/// Visits each place whose stored value is read while evaluating a statement.
+///
+/// The visit order follows MIR evaluation order. Forming an address visits
+/// only value-producing address inputs; it does not treat the addressed
+/// memory as read. This distinction is required by MemorySSA and dead-store
+/// legality, so keep it centralized rather than rebuilding it in each pass.
+pub fn visit_statement_read_places(statement: &Statement, f: &mut impl FnMut(&Place)) {
+    match statement {
+        Statement::Assign { place, rvalue } => {
+            visit_place_address_reads(place, f);
+            visit_rvalue_read_places(rvalue, f);
+        }
+        Statement::Store { address, value, .. } => {
+            visit_operand_read_places(address, f);
+            visit_operand_read_places(value, f);
+        }
+        Statement::ZeroInit { place, .. } => visit_place_address_reads(place, f),
+    }
+}
+
+/// Visits each place whose stored value is read while evaluating a terminator.
+///
+/// A call's implicit unknown-memory effect and destination write are not reads;
+/// clients account for those effects after consuming this traversal.
+pub fn visit_terminator_read_places(terminator: &Terminator, f: &mut impl FnMut(&Place)) {
+    match terminator {
+        Terminator::SwitchBool { discr, .. } | Terminator::SwitchInt { discr, .. } => {
+            visit_operand_read_places(discr, f);
+        }
+        Terminator::Call {
+            args, destination, ..
+        } => {
+            for arg in args {
+                visit_operand_read_places(arg, f);
+            }
+            if let Some(destination) = destination {
+                visit_place_address_reads(destination, f);
+            }
+        }
+        Terminator::Return(Some(value)) => visit_operand_read_places(value, f),
+        Terminator::Goto(_) | Terminator::Return(None) | Terminator::Unreachable => {}
+    }
+}
+
+fn visit_rvalue_read_places(rvalue: &Rvalue, f: &mut impl FnMut(&Place)) {
+    match rvalue {
+        Rvalue::Use(operand) => visit_operand_read_places(operand, f),
+        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
+            visit_operand_read_places(arg, f);
+        }
+        Rvalue::Binary { lhs, rhs, .. } => {
+            visit_operand_read_places(lhs, f);
+            visit_operand_read_places(rhs, f);
+        }
+        Rvalue::AddressOf(place) => visit_place_address_reads(place, f),
+        Rvalue::Load(place) => visit_place_value_reads(place, f),
+    }
+}
+
+fn visit_operand_read_places(operand: &Operand, f: &mut impl FnMut(&Place)) {
+    if let Operand::Copy(place) | Operand::Move(place) = operand {
+        visit_place_value_reads(place, f);
+    }
+}
+
+fn visit_place_value_reads(place: &Place, f: &mut impl FnMut(&Place)) {
+    visit_place_address_reads(place, f);
+    f(place);
+}
+
+fn visit_place_address_reads(place: &Place, f: &mut impl FnMut(&Place)) {
+    match place {
+        Place::Deref(local) => f(&Place::Local(*local)),
+        Place::Index { base, index, .. } => {
+            visit_place_address_reads(base, f);
+            visit_operand_read_places(index, f);
+        }
+        Place::Local(_) | Place::Global(_) => {}
+    }
+}
+
 /// Describes how the current statement uses the visited place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaceContext {

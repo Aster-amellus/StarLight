@@ -1043,6 +1043,24 @@ the `a80f447` assembly. All non-analysis pass statistics match after removing
 the retired pass section. Aggregate analysis builds fall from 3,492 to 3,411,
 and analysis cache-hit queries fall from 15,693 to 14,724.
 
+## Shared MIR Read Traversal
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct baseline
+is `10fb489 refactor(mir): retire inactive modular recurrence`.
+
+MemorySSA, DSE, and repeat-overwrite previously encoded the same recursive
+Rvalue/Operand/Place read semantics three times. The shared traversal now
+distinguishes an actual place value read from address formation, preserves
+source order, and makes call effects and writes explicit client obligations.
+This is analysis infrastructure only: it does not change a transform's
+candidate, legality threshold, cost model, pass order, or rewrite.
+
+The full Rust suite passes, including a new AddressOf/index boundary test.
+Docker functional and h_functional pass `100/100` and `40/40`. All 60
+performance inputs pass MIR/SSA/LIR verification; final assemblies and complete
+pass-stat outputs are byte-identical to `10fb489`. Production Rust falls from
+`50,430` to `50,329` `cloc` code lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:

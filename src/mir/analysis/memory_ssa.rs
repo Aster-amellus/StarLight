@@ -2,9 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::mir::analysis::alias::{AliasFacts, MemoryClobber, MemoryKey};
 use crate::mir::core::cfg::unique_terminator_successors;
-use crate::mir::{
-    BasicBlock, BasicBlockId, MirFunction, Operand, Place, Rvalue, Statement, Terminator,
-};
+use crate::mir::core::visit::{visit_statement_read_places, visit_terminator_read_places};
+use crate::mir::{BasicBlock, BasicBlockId, MirFunction, Place, Statement, Terminator};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MemoryAccessId(u32);
@@ -331,80 +330,27 @@ impl<'a> MemoryEventBuilder<'a> {
     }
 
     fn collect_statement(&mut self, statement: &Statement, location: MemoryLocation) {
+        visit_statement_read_places(statement, &mut |place| {
+            self.push_use(location, self.read_key_for_place(place));
+        });
         match statement {
-            Statement::Assign { place, rvalue } => {
-                self.collect_rvalue_uses(rvalue, location);
-                self.collect_place_write(place, location);
+            Statement::Assign { place, .. } | Statement::ZeroInit { place, .. } => {
+                self.push_def(location, self.alias.place_clobber(place));
             }
-            Statement::Store { address, value, .. } => {
-                self.collect_operand_read(address, location);
-                self.collect_operand_read(value, location);
+            Statement::Store { address, .. } => {
                 self.push_def(location, self.alias.address_clobber(address));
             }
-            Statement::ZeroInit { place, .. } => self.collect_place_write(place, location),
         }
     }
 
     fn collect_terminator(&mut self, terminator: &Terminator, location: MemoryLocation) {
-        match terminator {
-            Terminator::SwitchBool { discr, .. } => self.collect_operand_read(discr, location),
-            Terminator::SwitchInt { discr, .. } => self.collect_operand_read(discr, location),
-            Terminator::Call {
-                args, destination, ..
-            } => {
-                for arg in args {
-                    self.collect_operand_read(arg, location);
-                }
-                self.push_def(location, MemoryClobber::Unknown);
-                if let Some(destination) = destination {
-                    self.collect_place_write(destination, location);
-                }
-            }
-            Terminator::Return(Some(value)) => self.collect_operand_read(value, location),
-            Terminator::Goto(_) | Terminator::Return(None) | Terminator::Unreachable => {}
-        }
-    }
-
-    fn collect_rvalue_uses(&mut self, rvalue: &Rvalue, location: MemoryLocation) {
-        match rvalue {
-            Rvalue::Use(operand) => self.collect_operand_read(operand, location),
-            Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
-                self.collect_operand_read(arg, location);
-            }
-            Rvalue::Binary { lhs, rhs, .. } => {
-                self.collect_operand_read(lhs, location);
-                self.collect_operand_read(rhs, location);
-            }
-            Rvalue::AddressOf(place) => self.collect_place_address_inputs(place, location),
-            Rvalue::Load(place) => self.collect_place_read(place, location),
-        }
-    }
-
-    fn collect_operand_read(&mut self, operand: &Operand, location: MemoryLocation) {
-        if let Operand::Copy(place) | Operand::Move(place) = operand {
-            self.collect_place_read(place, location);
-        }
-    }
-
-    fn collect_place_read(&mut self, place: &Place, location: MemoryLocation) {
-        self.collect_place_address_inputs(place, location);
-        self.push_use(location, self.read_key_for_place(place));
-    }
-
-    fn collect_place_write(&mut self, place: &Place, location: MemoryLocation) {
-        self.collect_place_address_inputs(place, location);
-        self.push_def(location, self.alias.place_clobber(place));
-    }
-
-    fn collect_place_address_inputs(&mut self, place: &Place, location: MemoryLocation) {
-        match place {
-            Place::Local(_) | Place::Global(_) => {}
-            Place::Deref(local) => {
-                self.push_use(location, self.read_key_for_place(&Place::Local(*local)));
-            }
-            Place::Index { base, index, .. } => {
-                self.collect_place_address_inputs(base, location);
-                self.collect_operand_read(index, location);
+        visit_terminator_read_places(terminator, &mut |place| {
+            self.push_use(location, self.read_key_for_place(place));
+        });
+        if let Terminator::Call { destination, .. } = terminator {
+            self.push_def(location, MemoryClobber::Unknown);
+            if let Some(destination) = destination {
+                self.push_def(location, self.alias.place_clobber(destination));
             }
         }
     }

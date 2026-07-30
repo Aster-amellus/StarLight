@@ -14,7 +14,7 @@ use crate::mir::core::loop_facts::LoopExitFacts;
 use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm, LoopSimplifyForm};
 use crate::mir::core::visit::{
     LocalAccessCounts, LocalDefinitionSite, statement_def_place, statement_reads_local,
-    terminator_reads_local,
+    terminator_reads_local, visit_statement_read_places, visit_terminator_read_places,
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -23,8 +23,8 @@ use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
 use crate::mir::{
-    BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram, MirType, Operand,
-    Place, Rvalue, Statement, Terminator,
+    BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram, MirType, Place, Rvalue,
+    Statement, Terminator,
 };
 
 /// Collapses a repeated region whose first action completely rebuilds every
@@ -649,16 +649,15 @@ fn iteration_effects_are_closed(
         let Some(block) = function.blocks.get(*block_id) else {
             return false;
         };
+        let mut terminator_reads_are_local = true;
+        visit_terminator_read_places(&block.terminator, &mut |place| {
+            terminator_reads_are_local &= matches!(place, Place::Local(_));
+        });
+        if !terminator_reads_are_local {
+            return false;
+        }
         match &block.terminator {
             Terminator::Call { .. } => return false,
-            // Canonical lowering materializes branch conditions into locals,
-            // but keep that MIR invariant explicit: a future direct memory
-            // discriminator must not bypass the access/dominance proof below.
-            Terminator::SwitchBool { discr, .. } | Terminator::SwitchInt { discr, .. }
-                if operand_has_direct_memory(discr) =>
-            {
-                return false;
-            }
             Terminator::Goto(_)
             | Terminator::SwitchBool { .. }
             | Terminator::SwitchInt { .. }
@@ -667,7 +666,7 @@ fn iteration_effects_are_closed(
         }
         for (statement_index, statement) in block.statements.iter().enumerate() {
             match statement {
-                Statement::Assign { place, rvalue } => {
+                Statement::Assign { place, .. } => {
                     if !matches!(place, Place::Local(_)) {
                         let is_reset = *block_id == region.reset_block
                             && statement_index == region.reset_statement;
@@ -686,23 +685,25 @@ fn iteration_effects_are_closed(
                             return false;
                         }
                     }
-                    let mut reads = Vec::new();
-                    collect_rvalue_reads(rvalue, &mut reads);
-                    for read in reads {
-                        if !validate_memory_access(
-                            function,
-                            objects,
-                            analyses,
-                            domains,
-                            region,
-                            *block_id,
-                            read,
-                            false,
-                            false,
-                            runtime_bounds,
-                        ) {
-                            return false;
+                    let mut reads_are_valid = true;
+                    visit_statement_read_places(statement, &mut |read| {
+                        if !matches!(read, Place::Local(_)) {
+                            reads_are_valid &= validate_memory_access(
+                                function,
+                                objects,
+                                analyses,
+                                domains,
+                                region,
+                                *block_id,
+                                read,
+                                false,
+                                false,
+                                runtime_bounds,
+                            );
                         }
+                    });
+                    if !reads_are_valid {
+                        return false;
                     }
                 }
                 Statement::Store { .. } | Statement::ZeroInit { .. } => return false,
@@ -712,13 +713,6 @@ fn iteration_effects_are_closed(
     runtime_bounds.iter().all(|(local, _)| {
         bound_is_available_at_preheader(function, analyses, counted, local_counts, *local)
     })
-}
-
-fn operand_has_direct_memory(operand: &Operand) -> bool {
-    matches!(
-        operand,
-        Operand::Copy(place) | Operand::Move(place) if !matches!(place.as_ref(), Place::Local(_))
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -790,28 +784,6 @@ fn validate_memory_access(
         }
     }
     true
-}
-
-fn collect_rvalue_reads<'a>(rvalue: &'a Rvalue, out: &mut Vec<&'a Place>) {
-    match rvalue {
-        Rvalue::Use(operand)
-        | Rvalue::Unary { arg: operand, .. }
-        | Rvalue::Cast { arg: operand, .. } => collect_operand_read(operand, out),
-        Rvalue::Binary { lhs, rhs, .. } => {
-            collect_operand_read(lhs, out);
-            collect_operand_read(rhs, out);
-        }
-        Rvalue::Load(place) => out.push(place),
-        Rvalue::AddressOf(_) => {}
-    }
-}
-
-fn collect_operand_read<'a>(operand: &'a Operand, out: &mut Vec<&'a Place>) {
-    if let Operand::Copy(place) | Operand::Move(place) = operand {
-        if !matches!(place.as_ref(), Place::Local(_)) {
-            out.push(place);
-        }
-    }
 }
 
 fn active_domain<'a>(
