@@ -2,12 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
-use crate::mir::analysis::scev::ScevAnalysis;
+use crate::mir::analysis::scev::{ScevAnalysis, ScevValue};
 use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, NaturalLoop};
 use crate::mir::core::cfg::terminator_successors;
 use crate::mir::core::expr::local_address_is_taken;
 use crate::mir::core::loop_facts::LoopRegion;
-use crate::mir::core::loop_shape::unique_goto_preheader;
+use crate::mir::core::loop_shape::analyze_counted_loop;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::framework::{ChangeSet, PassInfo};
@@ -430,245 +430,31 @@ fn counted_loop_repeated_calls(
     natural_loop: &NaturalLoop,
     scev: &ScevAnalysis,
 ) -> Option<usize> {
-    let latch = natural_loop.unique_latch()?;
-    let Some((induction, upper_bound)) = canonical_lt_loop_bound(function, natural_loop) else {
+    let counted = analyze_counted_loop(function, cfg, natural_loop, scev)?;
+    if !counted.has_exact_forward_lt_guard()
+        || counted.step != 1
+        || !matches!(
+            function.blocks.get(counted.preheader)?.terminator,
+            Terminator::Goto(target) if target == counted.header
+        )
+    {
         return None;
-    };
+    }
     // An indirect store to an addressed induction local can invalidate both
     // SCEV's start and the exact trip count without an explicit local def.
-    if local_address_is_taken(function, induction) {
+    if local_address_is_taken(function, counted.induction) {
         return None;
     }
-    let Some(add_rec) = scev.add_rec(natural_loop.header, induction) else {
+    let ScevValue::ConstI32(start) = counted.start else {
         return None;
     };
-    if add_rec.latch != latch || add_rec.step != 1 {
-        return None;
-    }
-    let Some(preheader) = unique_goto_preheader(function, cfg, natural_loop) else {
-        return None;
-    };
-    let Some(start) = constant_local_at_block_end(function, cfg, preheader, induction) else {
+    let Operand::Const(ConstValue::I32(upper_bound)) = counted.bound else {
         return None;
     };
     let repeated_calls = i64::from(upper_bound).checked_sub(i64::from(start))?;
     usize::try_from(repeated_calls)
         .ok()
         .filter(|calls| *calls >= 2)
-}
-
-fn canonical_lt_loop_bound(
-    function: &MirFunction,
-    natural_loop: &NaturalLoop,
-) -> Option<(LocalId, i32)> {
-    let header = function.blocks.get(natural_loop.header)?;
-    let [
-        Statement::Assign {
-            place: Place::Local(comparison),
-            rvalue:
-                Rvalue::Binary {
-                    op: MirBinaryOp::Lt,
-                    lhs,
-                    rhs: Operand::Const(ConstValue::I32(upper_bound)),
-                    ty: ScalarType::I32,
-                },
-        },
-    ] = header.statements.as_slice()
-    else {
-        return None;
-    };
-    let Operand::Copy(induction) = lhs else {
-        return None;
-    };
-    let Place::Local(induction) = induction.as_ref() else {
-        return None;
-    };
-    let Terminator::SwitchBool {
-        discr: Operand::Copy(discr),
-        false_target,
-        true_target,
-    } = &header.terminator
-    else {
-        return None;
-    };
-    if discr.as_ref() != &Place::Local(*comparison)
-        || natural_loop.blocks.contains(false_target)
-        || !natural_loop.blocks.contains(true_target)
-    {
-        return None;
-    }
-    Some((*induction, *upper_bound))
-}
-
-fn constant_local_at_block_end(
-    function: &MirFunction,
-    cfg: &Cfg,
-    block: BasicBlockId,
-    local: LocalId,
-) -> Option<i32> {
-    // SCEV intentionally leaves some loop starts symbolic, so trace only
-    // scalar definitions through unique predecessors. Any merge, unknown
-    // definition, overflow, or potentially aliasing call rejects.
-    let statement_count = function.blocks.get(block)?.statements.len();
-    let mut visiting = BTreeSet::new();
-    constant_local_before_statement(
-        function,
-        cfg,
-        block,
-        statement_count,
-        local,
-        &mut visiting,
-        0,
-    )
-}
-
-fn constant_local_before_statement(
-    function: &MirFunction,
-    cfg: &Cfg,
-    block_id: BasicBlockId,
-    statement_limit: usize,
-    local: LocalId,
-    visiting: &mut BTreeSet<(u32, usize, u32)>,
-    depth: usize,
-) -> Option<i32> {
-    if depth > 24
-        || local_address_is_taken(function, local)
-        || !visiting.insert((block_id.raw(), statement_limit, local.raw()))
-    {
-        return None;
-    }
-    let block = function.blocks.get(block_id)?;
-    for (index, statement) in block.statements[..statement_limit].iter().enumerate().rev() {
-        let Statement::Assign {
-            place: Place::Local(destination),
-            rvalue,
-        } = statement
-        else {
-            continue;
-        };
-        if *destination == local {
-            return constant_i32_rvalue_before_statement(
-                function,
-                cfg,
-                block_id,
-                index,
-                rvalue,
-                visiting,
-                depth + 1,
-            );
-        }
-    }
-
-    let [predecessor] = cfg.predecessors(block_id) else {
-        return None;
-    };
-    let predecessor_block = function.blocks.get(*predecessor)?;
-    if let Terminator::Call { destination, .. } = &predecessor_block.terminator {
-        if matches!(destination, Some(Place::Local(destination)) if *destination == local) {
-            return None;
-        }
-    }
-    constant_local_before_statement(
-        function,
-        cfg,
-        *predecessor,
-        predecessor_block.statements.len(),
-        local,
-        visiting,
-        depth + 1,
-    )
-}
-
-fn constant_i32_rvalue_before_statement(
-    function: &MirFunction,
-    cfg: &Cfg,
-    block: BasicBlockId,
-    statement_index: usize,
-    rvalue: &Rvalue,
-    visiting: &mut BTreeSet<(u32, usize, u32)>,
-    depth: usize,
-) -> Option<i32> {
-    match rvalue {
-        Rvalue::Use(operand) => constant_i32_operand_before_statement(
-            function,
-            cfg,
-            block,
-            statement_index,
-            operand,
-            visiting,
-            depth,
-        ),
-        Rvalue::Binary {
-            op: MirBinaryOp::Add | MirBinaryOp::Sub,
-            lhs,
-            rhs,
-            ty: ScalarType::I32,
-        } => {
-            let lhs = constant_i32_operand_before_statement(
-                function,
-                cfg,
-                block,
-                statement_index,
-                lhs,
-                visiting,
-                depth,
-            )?;
-            let rhs = constant_i32_operand_before_statement(
-                function,
-                cfg,
-                block,
-                statement_index,
-                rhs,
-                visiting,
-                depth,
-            )?;
-            match rvalue {
-                Rvalue::Binary {
-                    op: MirBinaryOp::Add,
-                    ..
-                } => lhs.checked_add(rhs),
-                Rvalue::Binary {
-                    op: MirBinaryOp::Sub,
-                    ..
-                } => lhs.checked_sub(rhs),
-                _ => None,
-            }
-        }
-        Rvalue::Unary { .. }
-        | Rvalue::Binary { .. }
-        | Rvalue::Cast { .. }
-        | Rvalue::AddressOf(_)
-        | Rvalue::Load(_) => None,
-    }
-}
-
-fn constant_i32_operand_before_statement(
-    function: &MirFunction,
-    cfg: &Cfg,
-    block: BasicBlockId,
-    statement_index: usize,
-    operand: &Operand,
-    visiting: &mut BTreeSet<(u32, usize, u32)>,
-    depth: usize,
-) -> Option<i32> {
-    match operand {
-        Operand::Const(ConstValue::I32(value)) => Some(*value),
-        Operand::Copy(place) | Operand::Move(place) => {
-            let Place::Local(local) = place.as_ref() else {
-                return None;
-            };
-            constant_local_before_statement(
-                function,
-                cfg,
-                block,
-                statement_index,
-                *local,
-                visiting,
-                depth + 1,
-            )
-        }
-        Operand::Const(ConstValue::F32(_)) => None,
-    }
 }
 
 fn recursive_call_has_guard_wrapper(function: &MirFunction, site: &InlineSite) -> bool {

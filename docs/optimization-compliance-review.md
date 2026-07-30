@@ -491,3 +491,14 @@ the 60 performance inputs the 12 affected counter files retain identical
 values under the new names, and every generated assembly matches `532a312`.
 All 43 address-strength tests pass. Production Rust is 52,941 code lines by
 `cloc`.
+
+The recursive-loop admission tranche removed the partial inliner's private
+header matcher and bounded scalar-constant interpreter. Recursive guard
+profitability now accepts only the shared `CountedLoop` model's exact forward
+less-than guard, unit recurrence, plain preheader, constant start, and constant
+bound; an address-exposed induction still rejects the proof. This keeps the
+target cost model and rewrite independent of function or benchmark identity
+while making LoopSimplify/SCEV the single source of trip-count legality. All 14
+recursive-guard tests pass, and all 60 verifier-enabled performance assemblies
+and pass counters match `2f7f4b8`. Production Rust is 52,736 code lines by
+`cloc`.
