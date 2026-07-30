@@ -4,6 +4,12 @@ use crate::mir::analysis::Cfg;
 use crate::mir::core::visit::{visit_statement_use_locals, visit_terminator_use_locals};
 use crate::mir::{BasicBlockId, LocalId, MirFunction, MirType, Place, Statement, Terminator};
 
+pub(crate) const LOOP_INTEGER_PRESSURE_LIMIT: usize = 20;
+
+pub(crate) fn loop_integer_pressure_fits(existing: usize, additional: usize) -> bool {
+    existing.saturating_add(additional) <= LOOP_INTEGER_PRESSURE_LIMIT
+}
+
 #[derive(Clone, Default, PartialEq, Eq)]
 struct BlockLocalLiveness {
     uses: HashSet<LocalId>,

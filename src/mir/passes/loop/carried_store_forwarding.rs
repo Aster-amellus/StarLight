@@ -5,7 +5,7 @@ use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::memory_effects::RegionMemoryEffects;
 use crate::mir::analysis::memory_ssa::MemoryLocation;
-use crate::mir::core::liveness::peak_integer_pressure;
+use crate::mir::core::liveness::{loop_integer_pressure_fits, peak_integer_pressure};
 use crate::mir::core::loop_facts::loop_local_def_counts;
 use crate::mir::core::loop_shape::{LoopConditionForm, LoopSimplifyForm};
 use crate::mir::core::visit::{
@@ -19,8 +19,6 @@ use crate::mir::{
     BasicBlock, BasicBlockId, LocalId, MirFunction, MirProgram, MirType, Operand, Place, Rvalue,
     Statement, Terminator,
 };
-
-const MAX_PROJECTED_MIR_INTEGER_PRESSURE: usize = 20;
 
 /// Carries an exact previous-iteration store value into a distance-one load.
 ///
@@ -133,7 +131,7 @@ fn optimize_function(
 
         let existing_pressure = peak_integer_pressure(function, analyses.cfg(), &loop_blocks);
         counters.add("candidate_integer_pressure", existing_pressure);
-        if existing_pressure.saturating_add(1) > MAX_PROJECTED_MIR_INTEGER_PRESSURE {
+        if !loop_integer_pressure_fits(existing_pressure, 1) {
             counters.reject(Reject::Pressure);
             continue;
         }

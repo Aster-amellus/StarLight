@@ -12,7 +12,10 @@ use crate::mir::core::expr::{
     assign_i32_add_const, assign_i32_binary, assign_i32_const, assign_local, const_i32,
     copied_local, copy_local, local_is_plain_i32,
 };
-use crate::mir::core::liveness::{peak_integer_pressure, peak_register_pressure};
+use crate::mir::core::liveness::{
+    LOOP_INTEGER_PRESSURE_LIMIT, loop_integer_pressure_fits, peak_integer_pressure,
+    peak_register_pressure,
+};
 use crate::mir::core::loop_shape::{
     CountedLoop, JammedLoopControl, analyze_perfect_counted_loop_nest,
     analyze_square_counted_loop_nest, clone_zero_initializers, find_multiply_add_reduction,
@@ -37,7 +40,6 @@ pub struct LoopUnrollAndJam;
 // address lowering, ABI-fixed shuffles, and values introduced after MIR. Four
 // adjacent output lanes add three indices, three accumulators, and one shared
 // load value; the original product/add temporaries are reused lane by lane.
-const MAX_GROUPED_MIR_INTEGER_PRESSURE: usize = 20;
 const MAX_NEW_GROUPED_INTEGER_LIVE: usize = 7;
 // PERF: The staged guards and the jammed loop's three extra address cursors
 // each add at most three integer values at their respective pressure peak;
@@ -166,15 +168,9 @@ fn optimize_function(
     let nest = analyses.loop_nest();
     let local_counts = LocalAccessCounts::analyze(function);
 
-    for outer_id in 0..nest.len() {
-        let [inner_id] = nest.children(outer_id) else {
-            continue;
-        };
-        if !nest.is_innermost(*inner_id) {
-            continue;
-        }
+    for (outer_id, inner_id) in nest.innermost_pairs() {
         let (Some(outer_loop), Some(inner_loop)) =
-            (loops.loops.get(outer_id), loops.loops.get(*inner_id))
+            (loops.loops.get(outer_id), loops.loops.get(inner_id))
         else {
             continue;
         };
@@ -185,7 +181,7 @@ fn optimize_function(
             analyses,
             &local_counts,
             outer_id,
-            *inner_id,
+            inner_id,
             outer_loop,
             inner_loop,
         ) {
@@ -336,8 +332,7 @@ fn match_reduction_candidate(
     // The exact matcher fixes the rewrite's live-state growth, so this static
     // upper bound rejects nests that have consumed the backend reserve before
     // adding three accumulator lanes and their adjacent indices.
-    if original_peak.saturating_add(MAX_NEW_GROUPED_INTEGER_LIVE) > MAX_GROUPED_MIR_INTEGER_PRESSURE
-    {
+    if !loop_integer_pressure_fits(original_peak, MAX_NEW_GROUPED_INTEGER_LIVE) {
         return Err(Reject::Pressure);
     }
 
@@ -499,7 +494,7 @@ fn match_pointwise_candidate(
     if original_pressure
         .integer
         .saturating_add(MAX_NEW_POINTWISE_INTEGER_LIVE)
-        > MAX_GROUPED_MIR_INTEGER_PRESSURE
+        > LOOP_INTEGER_PRESSURE_LIMIT
         || original_pressure
             .float
             .saturating_add(MAX_NEW_POINTWISE_FLOAT_LIVE)

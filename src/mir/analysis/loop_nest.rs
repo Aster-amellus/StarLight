@@ -109,6 +109,16 @@ impl LoopNestAnalysis {
         self.children(loop_id).is_empty()
     }
 
+    /// Iterates two-level nest edges whose child has no nested loop.
+    pub fn innermost_pairs(&self) -> impl Iterator<Item = (LoopId, LoopId)> + '_ {
+        self.nodes.iter().enumerate().filter_map(|(outer, node)| {
+            let [inner] = node.children.as_slice() else {
+                return None;
+            };
+            self.is_innermost(*inner).then_some((outer, *inner))
+        })
+    }
+
     pub fn innermost_loop_for_block(&self, block: BasicBlockId) -> Option<LoopId> {
         self.innermost_loop_for_block.get(&block).copied()
     }

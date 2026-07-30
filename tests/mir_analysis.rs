@@ -713,6 +713,7 @@ fn loop_nest_analysis_builds_parent_child_depth_for_nested_loops() {
     assert_eq!(nest.depth(inner), Some(2));
     assert!(!nest.is_innermost(outer));
     assert!(nest.is_innermost(inner));
+    assert_eq!(nest.innermost_pairs().collect::<Vec<_>>(), [(outer, inner)]);
     assert_eq!(
         nest.innermost_loop_for_block(BasicBlockId::from_raw(3)),
         Some(inner)

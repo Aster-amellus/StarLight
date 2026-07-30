@@ -13,7 +13,7 @@ use crate::mir::core::expr::{
     assigned_copy, const_i32, copied_local, copy_local, local_is_plain_i32,
     operand_const_i32 as i32_constant,
 };
-use crate::mir::core::liveness::peak_integer_pressure;
+use crate::mir::core::liveness::{loop_integer_pressure_fits, peak_integer_pressure};
 use crate::mir::core::loop_shape::{
     CountedLoop, JammedLoopControl, LoopConditionForm, MultiplyAddReduction,
     analyze_square_counted_loop_nest, clone_zero_initializers, find_multiply_add_reduction,
@@ -42,7 +42,6 @@ pub struct LoopBranchReductionJam;
 // for address lowering and other backend temporaries. The predicated schedule
 // reuses one predicate scratch tuple, while four adjacent address streams keep
 // three more lane indices and accumulators live.
-const MAX_BRANCH_JAM_INTEGER_PRESSURE: usize = 20;
 const MAX_NEW_BRANCH_JAM_QUAD_INTEGER_LIVE: usize = 10;
 
 // PERF: The four-lane schedule keeps the original scalar loop as a bounded
@@ -143,15 +142,9 @@ fn optimize_function(
     let nest = analyses.loop_nest();
     let local_counts = LocalAccessCounts::analyze(function);
 
-    for outer_id in 0..nest.len() {
-        let [inner_id] = nest.children(outer_id) else {
-            continue;
-        };
-        if !nest.is_innermost(*inner_id) {
-            continue;
-        }
+    for (outer_id, inner_id) in nest.innermost_pairs() {
         let (Some(outer_loop), Some(inner_loop)) =
-            (loops.loops.get(outer_id), loops.loops.get(*inner_id))
+            (loops.loops.get(outer_id), loops.loops.get(inner_id))
         else {
             continue;
         };
@@ -338,9 +331,7 @@ fn match_candidate(
         return Err(Reject::Domain);
     }
     let original_peak = peak_integer_pressure(function, cfg, &outer_blocks);
-    if original_peak.saturating_add(MAX_NEW_BRANCH_JAM_QUAD_INTEGER_LIVE)
-        > MAX_BRANCH_JAM_INTEGER_PRESSURE
-    {
+    if !loop_integer_pressure_fits(original_peak, MAX_NEW_BRANCH_JAM_QUAD_INTEGER_LIVE) {
         return Err(Reject::Pressure);
     }
 

@@ -13,7 +13,7 @@ use crate::error::CompileError;
 use crate::mir::analysis::range::RangeFacts;
 use crate::mir::analysis::scev::ScevAnalysis;
 use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
-use crate::mir::core::liveness::peak_integer_pressure;
+use crate::mir::core::liveness::{loop_integer_pressure_fits, peak_integer_pressure};
 use crate::mir::core::loop_facts::{is_innermost_loop, loop_contains_call, loop_local_def_counts};
 use crate::mir::core::loop_shape::LoopSimplifyForm;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
@@ -37,8 +37,6 @@ const MAX_LOOP_ADDRESS_BLOCKS: usize = 16;
 // cohorts add one or two loop-carried pointers; cap the projected MIR peak at
 // 20 so address lowering and Machine combines retain five registers before the
 // final RA audit.
-const MAX_OPTIONAL_CURSOR_MIR_INTEGER_PRESSURE: usize = 20;
-
 impl MirPass for LoopStrengthReduce {
     fn info(&self) -> PassInfo {
         PassInfo::disabled_by("loop-reduce", "STARLIGHT_DISABLE_LOOP_REDUCE").with_legacy_names(&[
@@ -226,9 +224,7 @@ fn optimize_loop(
                 "optional_cursor_existing_integer_pressure",
                 existing_pressure,
             );
-            if existing_pressure.saturating_add(optional_cursor_count)
-                > MAX_OPTIONAL_CURSOR_MIR_INTEGER_PRESSURE
-            {
+            if !loop_integer_pressure_fits(existing_pressure, optional_cursor_count) {
                 candidates.retain(|candidate| candidate.admission == CursorAdmission::Independent);
                 counters.add(
                     "optional_cursor_candidates_rejected_pressure",
