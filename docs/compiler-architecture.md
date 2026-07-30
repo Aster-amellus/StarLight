@@ -148,7 +148,9 @@ MIR O1 由 `src/mir/pass_manager.rs` 中的 `run_mir_pipeline` 驱动。
 `src/mir/passes/pipeline.rs` 只拼装阶段化 O1 顺序，具体 pass 组合放在
 `src/mir/passes/pipeline.rs`。阶段边界用于说明为什么 source-shape cleanup、
 IPO、memory cleanup、loop normalize、loop transform 和 late cleanup 按这个
-顺序运行；默认 pass name 顺序仍保持稳定。默认路径不额外运行 verifier，
+顺序运行。只移动 entry 语句的 zero-init defer 后不重复扫描 CFG；late
+inlining 暴露的 CFG 清理由随后 scalar cleanup 的首个 `SimplifyCfg` 统一承担，
+避免相邻的完整 CFG 扫描。默认路径不额外运行 verifier，
 以兼容第一个 CFG cleanup 前仍保留的语义不可达块。`--verify-each` 会启用
 MIR、SSA 和 LIR 验证：MIR 在每个 pass 后验证，SSA 在 construction 和 cleanup
 后验证，优化阶段则在每个 SSA child pass 后验证，LIR 在 lowering 和 cleanup

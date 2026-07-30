@@ -486,6 +486,30 @@ fn stable_pipeline_uses_loop_group() {
 }
 
 #[test]
+fn o1_pipeline_does_not_repeat_structurally_redundant_cfg_cleanup() {
+    let stable = pass_names(o1_pipeline());
+    assert_eq!(
+        &stable[..3],
+        &[
+            "simplify-cfg",
+            "defer-zero-initialization",
+            "large-zero-init-lowering",
+        ],
+        "moving entry statements cannot expose a CFG simplification: {stable:?}"
+    );
+
+    let late_function_dce = stable
+        .iter()
+        .rposition(|name| *name == "function-dead-code-elimination")
+        .expect("missing late function DCE");
+    assert_eq!(
+        stable.get(late_function_dce + 1),
+        Some(&"scalar-cleanup"),
+        "scalar cleanup owns the CFG cleanup after late inlining: {stable:?}"
+    );
+}
+
+#[test]
 fn o1_pipeline_keeps_loop_optimizer_between_memory_and_late_cleanup() {
     let stable = pass_names(o1_pipeline());
     let dead_store_pos = stable

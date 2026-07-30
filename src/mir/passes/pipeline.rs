@@ -32,7 +32,6 @@ fn canonicalization_prelude() -> Vec<Box<dyn MirPass>> {
     vec![
         Box::new(cfg::SimplifyCfg),
         Box::new(defer_zero_init::DeferZeroInit),
-        Box::new(cfg::SimplifyCfg),
         Box::new(zero_init_loop::LargeZeroInitLoop),
         Box::new(const_fold::ConstFold),
         Box::new(loop_simplify::LoopSimplify),
@@ -100,7 +99,8 @@ fn late_cleanup() -> Vec<Box<dyn MirPass>> {
         // in particular, fixed digit-reduction helpers become single blocks.
         Box::new(inline_small::InlineSmall),
         Box::new(function_dce::FunctionDce),
-        Box::new(cfg::SimplifyCfg),
+        // Scalar cleanup begins with SimplifyCfg, so it also consumes CFG
+        // changes exposed by late inlining.
         Box::new(loop_group::ScalarCleanupPipeline),
         // PERF: Loop lowering and scalar cleanup make equivalent dynamic
         // addresses syntactically identical. Revisit load/store forwarding

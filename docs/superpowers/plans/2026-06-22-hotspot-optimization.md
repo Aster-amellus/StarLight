@@ -1061,6 +1061,27 @@ performance inputs pass MIR/SSA/LIR verification; final assemblies and complete
 pass-stat outputs are byte-identical to `10fb489`. Production Rust falls from
 `50,430` to `50,329` `cloc` code lines.
 
+## Redundant CFG Scheduling Audit
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct baseline
+is `10457ea refactor(mir): share read-place traversal`.
+
+The O1 pipeline no longer runs `SimplifyCfg` immediately after
+`DeferZeroInit`, because that pass only moves statements and cannot change a
+terminator or CFG edge. Late cleanup likewise lets `ScalarCleanupPipeline`'s
+first `SimplifyCfg` consume changes exposed by inlining instead of running an
+identical top-level scan immediately before it. Across the 60 performance
+inputs, the two removed scans ran 120 times and consumed 2.066 ms of
+pass-internal time without an independent rewrite. The fourth
+`InlineSmall` remains because it inlines three calls across the 140 functional
+inputs; the second `PureCallCse` also remains because a zero current-suite hit
+rate does not prove that inlining cannot expose a duplicate pure call.
+The full Rust suite passes; Docker functional and h_functional pass `100/100`
+and `40/40`. All 60 performance inputs pass MIR/SSA/LIR verification and
+reproduce the `10457ea` assembly byte-for-byte. Every non-CFG pass run and
+every pass counter is unchanged; aggregate `SimplifyCfg` runs fall from 780 to
+660. Production Rust falls from `50,329` to `50,327` `cloc` code lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:
