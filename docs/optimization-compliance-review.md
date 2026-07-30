@@ -629,3 +629,15 @@ loop-variant addresses. Against `b96548e`, the full Rust suite and Docker
 `100/100 + 40/40` oracles pass, and all 60 verifier-enabled performance
 assemblies are byte-identical. Production Rust falls from 50,768 to 50,419
 `cloc` code lines.
+
+The Machine split-cursor retirement tranche keeps the general
+zero-trip-guarded self-loop control-IV elimination but deletes its separate
+constant split-latch and regional branch-DAG matchers. On the current baseline
+those paths affect only `matmul1/2/3`; two order-reversed complete measurements
+show disabled deltas of `+0.40%/+0.95%/-1.83%` and
+`+0.75%/+1.27%/-1.85%`, with no stable 2% regression and a near-neutral
+family result. The retained path still covers the proven `many_mat`, `01_mm`,
+and other self-loop gains without benchmark-name or input dispatch. The full
+Rust suite and Docker `100/100 + 40/40` oracles pass; all 60 verifier-enabled
+performance assemblies match the measured split-disabled compiler. Production
+Rust falls from 50,004 to 49,505 `cloc` code lines.

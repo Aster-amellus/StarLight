@@ -642,7 +642,7 @@ call overflow args -> stack call area
 `src/codegen/riscv/machine/cfg.rs` 是 Machine CFG 查询的唯一所有者。它先确认
 完整显式 branch/jump-table edge 与 liveness、GreedyRA 使用的尾部 terminator
 模型一致，再统一构造 reachability、predecessor、dominator 和 natural loop。
-loop rotation、copy coalescing、loop cursor 与 invariant hoisting 共享同一套
+loop rotation、copy coalescing 与 invariant hoisting 共享同一套
 reverse-closed loop region、删除指定回边后的 topological order，以及
 `body -> copy-only latch -> body` 识别；这些 pass 只保留各自的收益模型和重写。
 任何 sparse edge、side entry、第二回边或剩余环都使对应变换保守拒绝。
@@ -743,28 +743,16 @@ callee-save 集合不变。冻结的 1 warmup + 5 runs QEMU SysY 内部计时中
 0.7055%，输出通过 expected oracle。该时间变化位于本机噪声内，因此这里只接受
 汇编级收益，不声明运行时提升；BOOM v3 收益仍需独立验证。
 
-随后运行 strict Machine cursor/end-pointer control elimination。第一条路径接受 branch
+随后运行 strict Machine cursor/end-pointer control elimination。它只接受 branch
 rotation 形成的单块 self-loop：唯一外部 preheader 保留 `0 >= bound` 的 zero-trip
 guard；i32 控制 IV 必须由可追溯的常量零初始化、仅有 `addiw +1` recurrence，且全部
-use 恰好是 guard、update 与 signed backedge compare。统一的 split-loop adapter
-接受 SSA destruction 留下的 `body -> copy-only latch -> body`，也接受 header 到
-control 之间为有界、单入口、移除 latch backedge 后无环的 branch DAG。两种形状都
-要求唯一 preheader、copy-only latch、唯一 control exit 且区域内无 call；control
-必须以 `bge iv.next, constant_bound, exit; jump latch` 结束。它们没有 zero-trip
-guard，因此 bound 必须是唯一 `LoadImm` definition、只供 backedge 使用且位于
-`3..=i32::MAX`；IV 仍须从零开始、严格 `addiw +1`，且 `iv`/`iv.next` 在控制链外
-没有 use。形状发现之后共享同一个 recurrence/cursor proof、同步 cursor 优先级、
-whole-region pressure transaction 和 instruction-removal rewrite driver。
+use 恰好是 guard、update 与 signed backedge compare。cursor 和 next 必须是同类型
+Pointer、Int register class；cursor 在 entry 处有唯一 reaching definition，由 self-loop
+latch copy 更新，next 只能供 latch 使用，cursor 在 update 后不得再被读取。pass 优先
+选择至少两个同正 power-of-two byte step 的同步 pointer cursor；若不存在这种 group，
+则允许一个独立证明的 singleton cursor。
 
-所有路径都要求 cursor 和 next 是同类型 Pointer、Int register class；cursor 在 entry
-处有唯一 reaching definition，由唯一 latch copy 更新，next 只能供 latch 使用，cursor
-在 update 后不得再被 body 读取。split-latch 路径把退出条件改为
-`cursor.next == cursor.start + constant_bound * byte_step`，退出边绕过 latch，因此保留
-current cursor 原有的 live-out 值。pass 优先选择至少两个同正 power-of-two byte step
-的同步 pointer cursor；若不存在这种 group，则允许一个独立证明的 singleton cursor。
-原 group 的全局最小 vreg witness 始终优先于任何 singleton，避免扩展改变既有汇编。
-
-self-loop 路径在 preheader 计算 `end = cursor.start + bound * byte_step`，把 hot
+pass 在 preheader 计算 `end = cursor.start + bound * byte_step`，把 hot
 backedge 改为 updated cursor 与 end 的 `bne`；所有路径都不移动或增删任何内存访问。
 byte offset 保留 RV64 pointer spill 宽度，避免大于 32 位的合法位移在 reload 时被
 截断。正 i32 trip count 与 I12 step 将总位移限制在 2^41 以下，因此 end 与原 RV64
@@ -787,18 +775,11 @@ QEMU 吞吐提高 5.17%；`conv2d-1` 与 `01_mm2` 的小幅负 signal 位于批�
 而汇编分别净删约 67.9 万与 22.4 万条动态 IV 更新且后端门禁全部改善或持平，因此没有
 据此收紧合法的通用形状。
 
-split-latch 路径进一步命中 `crypto-1` 的固定 32000-trip RNG/store loop。最终汇编把
-`addiw iv, iv, 1; addi cursor, cursor, 4; blt iv, 32000` 改为
-`addi cursor, cursor, 4; bne cursor, end`，steady loop 从 18 条/60B 降到
-17 条/58B；外层执行 100 次，因此净删除约 320 万条动态标量 IV 更新。GreedyRA 的
-allocated vreg 从 248 降到 247，两边均为零 spill/reload/store/remat/split；frame
-保持 688B、callee-save 集合不变。object/main `.text` 均保持 1136B，链接后 `.text`
-保持 3614B，没有用静态尺寸交换热路径收益。冻结编译器 SHA 为 baseline
-`312930ba...`、candidate `3b092b8c...`，汇编 SHA 为 `ed79497e...`、`c8bb7ab4...`。
-单样例 1 warmup + 5 runs、每次 3 次 SysY 内部计时的 QEMU 中位数从 0.063804667s
-降到 0.063548667s（约 -0.40%），但两组 spread 为 0.4665% 和 1.5825%；输出通过
-expected oracle。该变化小于候选 spread，因此只记录确定的汇编收益，QEMU 判为中性，
-BOOM v3 收益仍需独立验证。所有 QEMU 数字都只是迭代信号。
+旧 split-copy latch 和 regional branch-DAG 路径已从 stable pipeline 删除。当前
+baseline 上它们只改变 `matmul1/2/3`，两轮交叉顺序的完整 perf 测量中，禁用后的变化
+分别为 `+0.40%/+0.95%/-1.83%` 和 `+0.75%/+1.27%/-1.85%`；没有稳定超过 2% 的
+单例回退，family 整体近中性，不足以继续维护独立 CFG、常量 trip-count 和 rewrite
+matcher。单块 self-loop 路径仍保留 `many_mat`、`01_mm`、`conv2d` 等已证明收益。
 
 `STARLIGHT_MACHINE_LOOP_STATS` 会输出 shape/初始化/cursor/address-safety/pressure
 拒绝原因与最终 rollback 状态。

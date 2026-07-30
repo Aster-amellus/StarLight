@@ -1205,6 +1205,29 @@ The complete Rust suite passes; Docker functional and h_functional pass
 and reproduce `d0adaac` assembly byte-for-byte. Production Rust falls from
 `50,043` to `50,004` `cloc` code lines.
 
+## Machine Split-Cursor Retirement
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct baseline
+is `219f472 refactor(ssa): share value use traversal`. The complete
+loop-cursor pass cannot be retired because the guarded self-loop path retains
+large `many_mat` and matrix-family gains. Static ablation, however, shows that
+its split-copy-latch and regional branch-DAG paths now change only
+`matmul1/2/3`.
+
+Two complete, order-reversed perf protocols measured split enabled versus
+disabled. The disabled deltas were `+0.40%/+0.95%/-1.83%` in the first round
+and `+0.75%/+1.27%/-1.85%` in the second. No case has a stable 2% regression
+and the family result is near neutral, so the separate CFG reconstruction,
+constant-bound proof, regional pressure transaction, end-address cases, and
+rewrite are below the admission threshold.
+
+The stable pass now accepts only the zero-trip-guarded single-block self-loop.
+All 11 retained cursor tests and the complete Rust suite pass. Docker
+functional and h_functional pass `100/100` and `40/40`. All 60 performance
+inputs pass MIR/SSA/LIR verification, and their assembly is byte-identical to
+the measured split-disabled compiler. Production Rust falls from `50,004` to
+`49,505` `cloc` code lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:
