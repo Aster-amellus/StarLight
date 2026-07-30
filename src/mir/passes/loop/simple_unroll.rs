@@ -1,14 +1,11 @@
-use std::collections::HashSet;
-
 use crate::error::CompileError;
-use crate::hir::{ConstValue, ScalarType};
+use crate::hir::ConstValue;
 use crate::mir::analysis::NaturalLoop;
-use crate::mir::core::expr::{const_i32, copy_local, operand_local};
-use crate::mir::core::loop_facts::{LoopEliminationContract, LoopExitFacts};
+use crate::mir::core::expr::{assign_i32_binary, const_i32, copy_local, operand_local};
+use crate::mir::core::loop_facts::{LoopEliminationContract, LoopExitFacts, LoopValueContract};
 use crate::mir::core::loop_shape::{LoopConditionForm, LoopSimplifyForm};
 use crate::mir::core::visit::{
-    statement_def_place, statement_defines_local, statement_reads_memory,
-    visit_statement_use_locals,
+    statement_defines_local, statement_reads_memory, visit_statement_use_locals,
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -82,7 +79,9 @@ fn optimize_function(
             continue;
         };
         counters.inc("loops_seen");
-        let Some(mut candidate) = match_candidate(function, analyses, natural_loop) else {
+        let Some((mut candidate, values)) =
+            match_candidate(function, analyses, natural_loop, &mut exit_facts)
+        else {
             counters.inc("rejected_legality_or_shape");
             continue;
         };
@@ -96,14 +95,9 @@ fn optimize_function(
                 .is_none_or(|statements| statements > MAX_FULL_UNROLL_CLONED_STATEMENTS)
             {
                 counters.inc("rejected_full_unroll_statement_budget");
-            } else if let Some(boundary) = prepare_full_unroll_live_outs(
-                function,
-                analyses,
-                natural_loop,
-                &mut candidate,
-                trip_count,
-                &mut exit_facts,
-            ) {
+            } else if let Some(boundary) =
+                prepare_full_unroll_live_outs(&mut candidate, trip_count, &values)
+            {
                 apply_full_unroll_candidate(function, candidate, trip_count, boundary)?;
                 counters.inc("full_unrolls");
                 counters.inc("loops_unrolled");
@@ -136,27 +130,16 @@ fn exact_constant_trip_count(candidate: &Candidate) -> Option<usize> {
 }
 
 fn prepare_full_unroll_live_outs(
-    function: &MirFunction,
-    analyses: &AnalysisSnapshot,
-    natural_loop: &NaturalLoop,
     candidate: &mut Candidate,
     trip_count: usize,
-    exit_facts: &mut Option<LoopExitFacts>,
+    values: &LoopValueContract,
 ) -> Option<LoopEliminationContract> {
     // An indirect write through either address would invalidate SCEV's exact
     // induction proof or make the removed per-iteration guard assignments
     // observable. Direct condition users are also rejected because the guard
     // would have supplied `true` before every original body execution.
-    let Some(form) = LoopSimplifyForm::analyze(function, analyses.cfg(), natural_loop) else {
-        return None;
-    };
-    let Ok(contract) = LoopExitFacts::get_or_compute(exit_facts, function, analyses.cfg())
-        .contract(function, form.region(), form.header())
-    else {
-        return None;
-    };
-    if contract.is_address_exposed(candidate.induction)
-        || contract.is_address_exposed(candidate.condition)
+    if values.is_address_exposed(candidate.induction)
+        || values.is_address_exposed(candidate.condition)
         || candidate.body.iter().any(|statement| {
             statement_defines_local(statement, candidate.condition)
                 || statement_uses_local(statement, candidate.condition)
@@ -164,25 +147,22 @@ fn prepare_full_unroll_live_outs(
     {
         return None;
     }
-    let body_definitions = candidate
-        .body
-        .iter()
-        .filter_map(|statement| match statement_def_place(statement) {
-            Some(Place::Local(local)) => Some(*local),
-            _ => None,
-        })
-        .collect::<HashSet<_>>();
     // This is the MIR-level LCSSA output mapping for loop elimination.
     // The zero-trip replacement preserves every entry value. Otherwise each
     // loop output must either be the explicitly repaired guard or be produced
     // by every expanded body iteration; an unmapped output makes deleting the
     // loop boundary invalid even when the local is not address-exposed.
-    let boundary = contract
+    let boundary = values
         .elimination_contract(|local| {
-            trip_count == 0 || local == candidate.condition || body_definitions.contains(&local)
+            trip_count == 0
+                || local == candidate.condition
+                || candidate
+                    .body
+                    .iter()
+                    .any(|statement| statement_defines_local(statement, local))
         })
         .ok()?;
-    candidate.condition_live_out = contract.is_output_at(candidate.condition, candidate.exit);
+    candidate.condition_live_out = values.is_output_at(candidate.condition, candidate.exit);
     Some(boundary)
 }
 
@@ -190,20 +170,12 @@ fn match_candidate(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
     natural_loop: &NaturalLoop,
-) -> Option<Candidate> {
-    let latch_id = natural_loop.unique_latch()?;
-    if natural_loop.header == latch_id {
-        return None;
-    }
-    let blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
-    if blocks != HashSet::from([natural_loop.header, latch_id]) {
-        return None;
-    }
-
+    exit_facts: &mut Option<LoopExitFacts>,
+) -> Option<(Candidate, LoopValueContract)> {
+    let form = LoopSimplifyForm::analyze(function, analyses.cfg(), natural_loop)?;
     let control = analyses.exact_forward_lt_loop(function, natural_loop)?;
     if control.condition_form != LoopConditionForm::Direct
-        || control.body != latch_id
-        || blocks.contains(&control.exit)
+        || !control.has_single_latch_body(function, natural_loop, &form)
         || !control.has_zero_start_unit_step()
     {
         return None;
@@ -221,7 +193,10 @@ fn match_candidate(
         return None;
     }
 
-    let latch = function.blocks.get(latch_id)?;
+    let values = LoopExitFacts::get_or_compute(exit_facts, function, analyses.cfg())
+        .contract(function, form.region(), form.header())
+        .ok()?;
+    let latch = function.blocks.get(control.latch)?;
     if !matches!(latch.terminator, Terminator::Goto(target) if target == natural_loop.header)
         || !(3..=MAX_BODY_STATEMENTS).contains(&latch.statements.len())
         || latch
@@ -234,76 +209,44 @@ fn match_candidate(
         return None;
     }
     // PERF: Generic memory-loop unrolling previously regressed BOOM by
-    // increasing LSU traffic and spill pressure. Admit only the measured
-    // profitable shape: a memory read feeds a scalar value carried between
-    // iterations (for example an integer or floating-point reduction). Pure
+    // increasing LSU traffic and spill pressure. Admit only a loop that both
+    // reads memory and has a non-control scalar carried across the normalized
+    // boundary (for example an integer or floating-point reduction). Pure
     // store/copy loops retain the established no-unroll policy.
-    if !body_has_memory_fed_scalar_recurrence(function, &latch.statements, control.induction) {
+    if !has_memory_loop_carried_scalar(function, &latch.statements, &values, control.induction) {
         return None;
     }
 
-    Some(Candidate {
+    let candidate = Candidate {
         header: natural_loop.header,
-        latch: latch_id,
+        latch: control.latch,
         exit: control.exit,
         induction: control.induction,
         condition: control.condition,
         bound: control.bound.clone(),
         body: latch.statements.clone(),
         condition_live_out: false,
-    })
+    };
+    Some((candidate, values))
 }
 
-fn body_has_memory_fed_scalar_recurrence(
+fn has_memory_loop_carried_scalar(
     function: &MirFunction,
     body: &[Statement],
+    values: &LoopValueContract,
     induction: LocalId,
 ) -> bool {
-    if !body.iter().any(statement_reads_memory) {
-        return false;
-    }
-
-    let assigned_scalars = body
-        .iter()
-        .filter_map(|statement| match statement {
-            Statement::Assign {
-                place: Place::Local(local),
-                ..
-            } if *local != induction
+    body.iter().any(statement_reads_memory)
+        && values.carried().iter().copied().any(|local| {
+            local != induction
                 && function
                     .locals
-                    .get(*local)
-                    .is_some_and(|declaration| declaration.ty.scalar().is_some()) =>
-            {
-                Some(*local)
-            }
-            Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => None,
+                    .get(local)
+                    .is_some_and(|declaration| declaration.ty.scalar().is_some())
+                && body
+                    .iter()
+                    .any(|statement| statement_defines_local(statement, local))
         })
-        .collect::<HashSet<_>>();
-    if assigned_scalars.is_empty() {
-        return false;
-    }
-
-    let mut defined = HashSet::new();
-    for statement in body {
-        let mut carries_value = false;
-        visit_statement_use_locals(statement, &mut |local| {
-            if assigned_scalars.contains(&local) && !defined.contains(&local) {
-                carries_value = true;
-            }
-        });
-        if carries_value {
-            return true;
-        }
-        if let Statement::Assign {
-            place: Place::Local(local),
-            ..
-        } = statement
-        {
-            defined.insert(*local);
-        }
-    }
-    false
 }
 
 fn apply_full_unroll_candidate(
@@ -361,55 +304,41 @@ fn apply_factor_two_candidate(
 ) -> Result<(), CompileError> {
     let pair_limit = function.push_named_temp(".unroll.pair_limit", MirType::I32);
 
-    let tail_body = function.blocks.push(BasicBlock {
-        statements: candidate.body.clone(),
-        terminator: Terminator::Goto(candidate.exit),
-    });
-    let tail_header = function.blocks.push(BasicBlock {
-        statements: vec![Statement::Assign {
-            place: Place::Local(candidate.condition),
-            rvalue: Rvalue::Binary {
-                op: MirBinaryOp::Lt,
-                lhs: copy_local(candidate.induction),
-                rhs: candidate.bound.clone(),
-                ty: ScalarType::I32,
-            },
-        }],
-        terminator: Terminator::SwitchBool {
-            discr: copy_local(candidate.condition),
-            false_target: candidate.exit,
-            true_target: tail_body,
-        },
-    });
-    let pair_header = function.blocks.push(BasicBlock {
-        statements: vec![
-            Statement::Assign {
-                place: Place::Local(pair_limit),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Sub,
-                    lhs: candidate.bound.clone(),
-                    rhs: const_i32(1),
-                    ty: ScalarType::I32,
-                },
-            },
-            Statement::Assign {
-                place: Place::Local(candidate.condition),
-                rvalue: Rvalue::Binary {
-                    op: MirBinaryOp::Lt,
-                    lhs: copy_local(candidate.induction),
-                    rhs: copy_local(pair_limit),
-                    ty: ScalarType::I32,
-                },
-            },
+    let tail_body = function
+        .blocks
+        .push(BasicBlock::goto(candidate.body.clone(), candidate.exit));
+    let tail_header = function.blocks.push(BasicBlock::switch_bool(
+        vec![assign_i32_binary(
+            candidate.condition,
+            MirBinaryOp::Lt,
+            copy_local(candidate.induction),
+            candidate.bound.clone(),
+        )],
+        copy_local(candidate.condition),
+        candidate.exit,
+        tail_body,
+    ));
+    let pair_header = function.blocks.push(BasicBlock::switch_bool(
+        vec![
+            assign_i32_binary(
+                pair_limit,
+                MirBinaryOp::Sub,
+                candidate.bound.clone(),
+                const_i32(1),
+            ),
+            assign_i32_binary(
+                candidate.condition,
+                MirBinaryOp::Lt,
+                copy_local(candidate.induction),
+                copy_local(pair_limit),
+            ),
         ],
-        terminator: Terminator::SwitchBool {
-            discr: copy_local(candidate.condition),
-            // The original entry guard proves the first iteration exists. If
-            // a pair does not exist here, exactly one scalar iteration does.
-            false_target: tail_body,
-            true_target: candidate.latch,
-        },
-    });
+        copy_local(candidate.condition),
+        // The original entry guard proves the first iteration exists. If
+        // a pair does not exist here, exactly one scalar iteration does.
+        tail_body,
+        candidate.latch,
+    ));
 
     let header = function
         .blocks
@@ -429,15 +358,12 @@ fn apply_factor_two_candidate(
     // parallel live ranges. The two copies remain sequential, exposing both
     // iterations to Machine scheduling without increasing semantic pressure.
     latch.statements.extend(candidate.body);
-    latch.statements.push(Statement::Assign {
-        place: Place::Local(candidate.condition),
-        rvalue: Rvalue::Binary {
-            op: MirBinaryOp::Lt,
-            lhs: copy_local(candidate.induction),
-            rhs: copy_local(pair_limit),
-            ty: ScalarType::I32,
-        },
-    });
+    latch.statements.push(assign_i32_binary(
+        candidate.condition,
+        MirBinaryOp::Lt,
+        copy_local(candidate.induction),
+        copy_local(pair_limit),
+    ));
     latch.terminator = Terminator::SwitchBool {
         discr: copy_local(candidate.condition),
         false_target: tail_header,
