@@ -5,6 +5,10 @@ use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
 use crate::mir::analysis::memory_ssa::{MemoryLocation, MemorySsaLite, ReachingMemoryDef};
 use crate::mir::core::cfg::{block_index, forward_successors, predecessor_counts};
 use crate::mir::core::expr::copy_local;
+use crate::mir::core::visit::{
+    visit_operand_uses_mut, visit_place_operands_mut, visit_rvalue_operands_mut,
+    visit_terminator_operands_mut,
+};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
@@ -113,7 +117,9 @@ fn forward_block(
         };
         match statement {
             Statement::Assign { place, rvalue } => {
-                rewrite_rvalue_operands(rvalue, location, cache, alias, memory);
+                visit_rvalue_operands_mut(rvalue, &mut |operand| {
+                    rewrite_operand(operand, location, cache, alias, memory);
+                });
                 // PERF: In the 60-case suite, exact load/store-back pairs cost
                 // an address chain and store in every affected loop iteration.
                 // The live MemorySSA-keyed cache entry and unchanged Place
@@ -124,7 +130,9 @@ fn forward_block(
                     changed = true;
                     continue;
                 }
-                rewrite_place_operands(place, location, cache, alias, memory);
+                visit_place_operands_mut(place, &mut |operand| {
+                    rewrite_operand(operand, location, cache, alias, memory);
+                });
                 match place {
                     Place::Local(local) => {
                         kill_local(*local, cache);
@@ -137,12 +145,18 @@ fn forward_block(
                 }
             }
             Statement::Store { address, value, .. } => {
-                rewrite_operand(address, location, cache, alias, memory);
-                rewrite_operand(value, location, cache, alias, memory);
+                visit_operand_uses_mut(address, &mut |operand| {
+                    rewrite_operand(operand, location, cache, alias, memory);
+                });
+                visit_operand_uses_mut(value, &mut |operand| {
+                    rewrite_operand(operand, location, cache, alias, memory);
+                });
                 kill_may_alias_address(address, Some(value), cache, alias);
             }
             Statement::ZeroInit { place, .. } => {
-                rewrite_place_operands(place, location, cache, alias, memory);
+                visit_place_operands_mut(place, &mut |operand| {
+                    rewrite_operand(operand, location, cache, alias, memory);
+                });
                 kill_may_alias_place(place, None, cache, alias);
             }
         }
@@ -228,49 +242,11 @@ fn rewrite_terminator(
     alias: &AliasFacts,
     memory: &MemorySsaLite,
 ) {
-    match terminator {
-        Terminator::Goto(_) | Terminator::Unreachable => {}
-        Terminator::SwitchBool { discr, .. } => {
-            rewrite_operand(discr, location, cache, alias, memory)
-        }
-        Terminator::SwitchInt { discr, .. } => {
-            rewrite_operand(discr, location, cache, alias, memory)
-        }
-        Terminator::Call {
-            args, destination, ..
-        } => {
-            for arg in args {
-                rewrite_operand(arg, location, cache, alias, memory);
-            }
-            if let Some(destination) = destination {
-                rewrite_place_operands(destination, location, cache, alias, memory);
-            }
-            cache.clear();
-        }
-        Terminator::Return(Some(value)) => rewrite_operand(value, location, cache, alias, memory),
-        Terminator::Return(None) => {}
-    }
-}
-
-fn rewrite_rvalue_operands(
-    rvalue: &mut Rvalue,
-    location: MemoryLocation,
-    cache: &BTreeMap<LoadVersionKey, CachedValue>,
-    alias: &AliasFacts,
-    memory: &MemorySsaLite,
-) {
-    match rvalue {
-        Rvalue::Use(operand) => rewrite_operand(operand, location, cache, alias, memory),
-        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
-            rewrite_operand(arg, location, cache, alias, memory)
-        }
-        Rvalue::Binary { lhs, rhs, .. } => {
-            rewrite_operand(lhs, location, cache, alias, memory);
-            rewrite_operand(rhs, location, cache, alias, memory);
-        }
-        Rvalue::AddressOf(place) | Rvalue::Load(place) => {
-            rewrite_place_operands(place, location, cache, alias, memory)
-        }
+    visit_terminator_operands_mut(terminator, &mut |operand| {
+        rewrite_operand(operand, location, cache, alias, memory);
+    });
+    if matches!(terminator, Terminator::Call { .. }) {
+        cache.clear();
     }
 }
 
@@ -281,32 +257,12 @@ fn rewrite_operand(
     alias: &AliasFacts,
     memory: &MemorySsaLite,
 ) {
-    match operand {
-        Operand::Const(_) | Operand::Move(_) => {}
-        Operand::Copy(place) => {
-            if let Some(version) = load_version_key(place, location, alias, memory) {
-                if let Some(cached) = cache.get(&version) {
-                    *operand = cached.value.clone();
-                    return;
-                }
-            }
-            rewrite_place_operands(place, location, cache, alias, memory);
-        }
-    }
-}
-
-fn rewrite_place_operands(
-    place: &mut Place,
-    location: MemoryLocation,
-    cache: &BTreeMap<LoadVersionKey, CachedValue>,
-    alias: &AliasFacts,
-    memory: &MemorySsaLite,
-) {
-    match place {
-        Place::Local(_) | Place::Global(_) | Place::Deref(_) => {}
-        Place::Index { base, index, .. } => {
-            rewrite_place_operands(base, location, cache, alias, memory);
-            rewrite_operand(index, location, cache, alias, memory);
+    let Operand::Copy(place) = operand else {
+        return;
+    };
+    if let Some(version) = load_version_key(place, location, alias, memory) {
+        if let Some(cached) = cache.get(&version) {
+            *operand = cached.value.clone();
         }
     }
 }
