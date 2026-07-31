@@ -1,6 +1,8 @@
 use std::convert::Infallible;
 
-use crate::mir::{LocalId, Operand, Place, Rvalue, Statement};
+use crate::mir::{
+    BasicBlockId, LocalId, Operand, Place, Rvalue, Statement, SwitchIntCase, Terminator,
+};
 
 fn infallible<T>(result: Result<T, Infallible>) -> T {
     match result {
@@ -115,5 +117,75 @@ pub fn try_remap_statement<E>(
             elements: *elements,
             element: *element,
         }),
+    }
+}
+
+pub fn remap_terminator(terminator: &Terminator, locals: &[(LocalId, LocalId)]) -> Terminator {
+    infallible(try_remap_terminator(
+        terminator,
+        &|local| Ok(remapped_local(locals, local)),
+        &|block| Ok(block),
+    ))
+}
+
+/// Clones a terminator while requiring the caller to map every referenced
+/// local and CFG target.
+pub fn try_remap_terminator<E>(
+    terminator: &Terminator,
+    map_local: &impl Fn(LocalId) -> Result<LocalId, E>,
+    map_block: &impl Fn(BasicBlockId) -> Result<BasicBlockId, E>,
+) -> Result<Terminator, E> {
+    match terminator {
+        Terminator::Goto(target) => Ok(Terminator::Goto(map_block(*target)?)),
+        Terminator::SwitchBool {
+            discr,
+            false_target,
+            true_target,
+        } => Ok(Terminator::SwitchBool {
+            discr: try_remap_operand(discr, map_local)?,
+            false_target: map_block(*false_target)?,
+            true_target: map_block(*true_target)?,
+        }),
+        Terminator::SwitchInt {
+            discr,
+            cases,
+            default_target,
+        } => Ok(Terminator::SwitchInt {
+            discr: try_remap_operand(discr, map_local)?,
+            cases: cases
+                .iter()
+                .map(|case| {
+                    Ok(SwitchIntCase {
+                        value: case.value,
+                        target: map_block(case.target)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, E>>()?,
+            default_target: map_block(*default_target)?,
+        }),
+        Terminator::Call {
+            callee,
+            args,
+            destination,
+            target,
+        } => Ok(Terminator::Call {
+            callee: *callee,
+            args: args
+                .iter()
+                .map(|arg| try_remap_operand(arg, map_local))
+                .collect::<Result<Vec<_>, E>>()?,
+            destination: destination
+                .as_ref()
+                .map(|place| try_remap_place(place, map_local))
+                .transpose()?,
+            target: map_block(*target)?,
+        }),
+        Terminator::Return(value) => Ok(Terminator::Return(
+            value
+                .as_ref()
+                .map(|operand| try_remap_operand(operand, map_local))
+                .transpose()?,
+        )),
+        Terminator::Unreachable => Ok(Terminator::Unreachable),
     }
 }

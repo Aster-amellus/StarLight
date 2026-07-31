@@ -1339,6 +1339,22 @@ Verifier-enabled compilation of all 60 performance inputs also passes, and
 all final assemblies are byte-identical to the direct baseline. Production
 Rust falls from `49,207` to `49,165` `cloc` code lines.
 
+## MIR Clone/Remap Ownership
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct baseline
+is `8619204 refactor(mir): share operand traversal`.
+
+Inlining and tail-recursion elimination previously duplicated terminator and
+local-remapping recursion around the existing shared place, operand, rvalue,
+and statement remappers. `mir::core::remap` now owns complete terminator
+cloning, including local references, call destinations, returns, and every CFG
+target. Both transforms only provide their local/block mapping policies.
+
+Focused inlining and tail-recursion tests and the complete Rust suite pass.
+Verifier-enabled compilation of all 60 performance inputs also passes, and
+all final assemblies are byte-identical to the direct baseline. Production
+Rust falls from `49,165` to `49,113` `cloc` code lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:

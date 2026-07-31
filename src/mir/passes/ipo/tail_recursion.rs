@@ -1,7 +1,6 @@
-use std::collections::HashMap;
-
 use crate::error::CompileError;
 use crate::mir::core::expr::copy_local;
+use crate::mir::core::remap::{remap_statement, remap_terminator};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::framework::{ChangeSet, PassInfo};
@@ -74,8 +73,7 @@ fn optimize_function(function: &mut MirFunction) -> Result<bool, CompileError> {
         .iter()
         .copied()
         .zip(loop_params.iter().copied())
-        .map(|(param, loop_param)| (param.raw(), loop_param))
-        .collect::<HashMap<_, _>>();
+        .collect::<Vec<_>>();
     rewrite_body_params(function, &local_map);
     let rewrites = tail_blocks
         .into_iter()
@@ -209,81 +207,11 @@ fn insert_param_prologue(
     function.entry = prologue;
 }
 
-fn rewrite_body_params(function: &mut MirFunction, local_map: &HashMap<u32, LocalId>) {
+fn rewrite_body_params(function: &mut MirFunction, local_map: &[(LocalId, LocalId)]) {
     for (_, block) in function.blocks.iter_mut() {
         for statement in &mut block.statements {
-            rewrite_statement(statement, local_map);
+            *statement = remap_statement(statement, local_map);
         }
-        rewrite_terminator(&mut block.terminator, local_map);
-    }
-}
-
-fn rewrite_statement(statement: &mut Statement, local_map: &HashMap<u32, LocalId>) {
-    match statement {
-        Statement::Assign { place, rvalue } => {
-            rewrite_place(place, local_map);
-            rewrite_rvalue(rvalue, local_map);
-        }
-        Statement::Store { address, value, .. } => {
-            rewrite_operand(address, local_map);
-            rewrite_operand(value, local_map);
-        }
-        Statement::ZeroInit { place, .. } => rewrite_place(place, local_map),
-    }
-}
-
-fn rewrite_terminator(terminator: &mut Terminator, local_map: &HashMap<u32, LocalId>) {
-    match terminator {
-        Terminator::Goto(_) | Terminator::Unreachable => {}
-        Terminator::SwitchBool { discr, .. } => rewrite_operand(discr, local_map),
-        Terminator::SwitchInt { discr, .. } => rewrite_operand(discr, local_map),
-        Terminator::Call {
-            args, destination, ..
-        } => {
-            for arg in args {
-                rewrite_operand(arg, local_map);
-            }
-            if let Some(destination) = destination {
-                rewrite_place(destination, local_map);
-            }
-        }
-        Terminator::Return(Some(value)) => rewrite_operand(value, local_map),
-        Terminator::Return(None) => {}
-    }
-}
-
-fn rewrite_rvalue(rvalue: &mut Rvalue, local_map: &HashMap<u32, LocalId>) {
-    match rvalue {
-        Rvalue::Use(operand) => rewrite_operand(operand, local_map),
-        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
-            rewrite_operand(arg, local_map);
-        }
-        Rvalue::Binary { lhs, rhs, .. } => {
-            rewrite_operand(lhs, local_map);
-            rewrite_operand(rhs, local_map);
-        }
-        Rvalue::AddressOf(place) | Rvalue::Load(place) => rewrite_place(place, local_map),
-    }
-}
-
-fn rewrite_operand(operand: &mut Operand, local_map: &HashMap<u32, LocalId>) {
-    match operand {
-        Operand::Const(_) => {}
-        Operand::Copy(place) | Operand::Move(place) => rewrite_place(place, local_map),
-    }
-}
-
-fn rewrite_place(place: &mut Place, local_map: &HashMap<u32, LocalId>) {
-    match place {
-        Place::Local(local) | Place::Deref(local) => {
-            if let Some(mapped) = local_map.get(&local.raw()).copied() {
-                *local = mapped;
-            }
-        }
-        Place::Global(_) => {}
-        Place::Index { base, index, .. } => {
-            rewrite_place(base, local_map);
-            rewrite_operand(index, local_map);
-        }
+        block.terminator = remap_terminator(&block.terminator, local_map);
     }
 }

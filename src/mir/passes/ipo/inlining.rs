@@ -9,7 +9,7 @@ use crate::mir::core::expr::local_address_is_taken;
 use crate::mir::core::loop_facts::LoopRegion;
 use crate::mir::core::loop_shape::analyze_counted_loop;
 use crate::mir::core::remap::{
-    try_remap_operand, try_remap_place, try_remap_rvalue, try_remap_statement,
+    try_remap_operand, try_remap_rvalue, try_remap_statement, try_remap_terminator,
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -1132,7 +1132,9 @@ fn inline_call(
                     .iter()
                     .map(|statement| try_remap_statement(statement, &map_local))
                     .collect::<Result<Vec<_>, _>>()?,
-                terminator: map_inline_terminator(&block.terminator, &map_local, &block_map)?,
+                terminator: try_remap_terminator(&block.terminator, &map_local, &|block| {
+                    mapped_block(&block_map, block)
+                })?,
             }
         };
         let Some(mapped_block) = caller.blocks.get_mut(mapped_id) else {
@@ -1251,63 +1253,6 @@ fn clone_inline_local(local: &LocalDecl) -> LocalDecl {
             }
             other => other,
         },
-    }
-}
-
-fn map_inline_terminator(
-    terminator: &Terminator,
-    map_local: &impl Fn(LocalId) -> Result<LocalId, CompileError>,
-    block_map: &BTreeMap<u32, BasicBlockId>,
-) -> Result<Terminator, CompileError> {
-    match terminator {
-        Terminator::Goto(target) => Ok(Terminator::Goto(mapped_block(block_map, *target)?)),
-        Terminator::SwitchBool {
-            discr,
-            false_target,
-            true_target,
-        } => Ok(Terminator::SwitchBool {
-            discr: try_remap_operand(discr, map_local)?,
-            false_target: mapped_block(block_map, *false_target)?,
-            true_target: mapped_block(block_map, *true_target)?,
-        }),
-        Terminator::SwitchInt {
-            discr,
-            cases,
-            default_target,
-        } => Ok(Terminator::SwitchInt {
-            discr: try_remap_operand(discr, map_local)?,
-            cases: cases
-                .iter()
-                .map(|case| {
-                    Ok(crate::mir::SwitchIntCase {
-                        value: case.value,
-                        target: mapped_block(block_map, case.target)?,
-                    })
-                })
-                .collect::<Result<Vec<_>, CompileError>>()?,
-            default_target: mapped_block(block_map, *default_target)?,
-        }),
-        Terminator::Call {
-            callee,
-            args,
-            destination,
-            target,
-        } => Ok(Terminator::Call {
-            callee: *callee,
-            args: args
-                .iter()
-                .map(|arg| try_remap_operand(arg, map_local))
-                .collect::<Result<Vec<_>, _>>()?,
-            destination: destination
-                .as_ref()
-                .map(|place| try_remap_place(place, map_local))
-                .transpose()?,
-            target: mapped_block(block_map, *target)?,
-        }),
-        Terminator::Return(_) => Err(CompileError::new(
-            "internal error: inline return must be handled by block rewrite",
-        )),
-        Terminator::Unreachable => Ok(Terminator::Unreachable),
     }
 }
 
