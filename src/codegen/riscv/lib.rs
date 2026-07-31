@@ -14,11 +14,10 @@ use self::machine::{
     GreedyMachineAllocatorConfig, MachineFunction, MachineLoopCursorStats, Rv64GcTarget,
     apply_machine_register_assignments, combine_machine_producer_copies, dump_machine_function,
     eliminate_machine_loop_control_iv, emit_machine_function, finalize_machine_frame_operands,
-    fold_physical_producer_copies, fold_post_schedule_physical_identities,
-    forward_redundant_spill_reloads, global_align, global_bytes, hoist_machine_loop_constants,
-    layout_machine_frame, localize_owned_global_addresses, lower_lir_function_to_machine,
-    rotate_machine_loop_branches, schedule_machine_function, share_dominating_global_anchor,
-    verify_machine_function,
+    fold_physical_producer_copies, fold_post_schedule_physical_identities, global_align,
+    global_bytes, hoist_machine_loop_constants, layout_machine_frame,
+    localize_owned_global_addresses, lower_lir_function_to_machine, rotate_machine_loop_branches,
+    schedule_machine_function, share_dominating_global_anchor, verify_machine_function,
 };
 
 pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<String, CompileError> {
@@ -258,19 +257,6 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
         apply_machine_register_assignments(&mut machine, &allocation.assignments);
         if stage_stats {
             print_machine_stage_stats(&function_name, "apply-registers", stage_start, &machine);
-        }
-        stage_start = Instant::now();
-        let spill_forward_stats = forward_redundant_spill_reloads(&mut machine);
-        if stage_stats {
-            print_machine_stage_stats(&function_name, "spill-forward", stage_start, &machine);
-        }
-        if std::env::var_os("STARLIGHT_MACHINE_GREEDY_STATS").is_some() {
-            eprintln!(
-                "machine-spill-forward\t{}\treloads_forwarded={}\tdead_stores_removed={}",
-                function_name,
-                spill_forward_stats.reloads_forwarded,
-                spill_forward_stats.dead_stores_removed,
-            );
         }
         stage_start = Instant::now();
         let mut physical_combine_stats = fold_physical_producer_copies(&mut machine);

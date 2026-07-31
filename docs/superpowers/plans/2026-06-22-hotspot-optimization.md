@@ -1355,6 +1355,24 @@ Verifier-enabled compilation of all 60 performance inputs also passes, and
 all final assemblies are byte-identical to the direct baseline. Production
 Rust falls from `49,165` to `49,113` `cloc` code lines.
 
+## Retired Zero-Yield Spill Forwarding
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct baseline
+is `ebb4a68 refactor(mir): share terminator remapping`.
+
+The post-allocation adjacent spill-store/reload forwarder ran a physical
+liveness analysis and two instruction scans after every allocation. Aggregated
+machine statistics across all 60 performance inputs reported zero forwarded
+reloads and zero dead stores, so the pass had no performance-code effect on the
+admission suite. The pass, its diagnostics, exports, and dedicated tests are
+removed; spill rewriting, call-boundary splitting, and rematerialization remain
+unchanged.
+
+The complete Rust suite, Docker functional `100/100`, and Docker h_functional
+`40/40` pass. Verifier-enabled compilation of all 60 performance inputs also
+passes, and all final assemblies are byte-identical to the direct baseline.
+Production Rust falls from `49,113` to `48,979` `cloc` code lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:

@@ -4,10 +4,9 @@ use starlight_compiler::codegen::riscv::machine::{
     MachineVRegId, PseudoOpcode, RegClass, Rv64GcTarget, RvOpcode, analyze_machine_liveness,
     coalesce_machine_copies, eliminate_machine_loop_control_iv, emit_machine_function,
     finalize_machine_frame_operands, fold_physical_producer_copies,
-    fold_post_schedule_physical_identities, forward_redundant_spill_reloads,
-    hoist_machine_loop_constants, is_callee_saved, lower_lir_function_to_machine,
-    plan_machine_frame, rewrite_machine_spills, rotate_machine_loop_branches,
-    schedule_machine_function,
+    fold_post_schedule_physical_identities, hoist_machine_loop_constants, is_callee_saved,
+    lower_lir_function_to_machine, plan_machine_frame, rewrite_machine_spills,
+    rotate_machine_loop_branches, schedule_machine_function,
     target::{A0, A1, A2, S0, S1, S2, S3, S4, T0, T1, ZERO},
     verify_machine_function,
 };
@@ -2562,140 +2561,6 @@ fn spill_rewrite_keeps_memory_for_cross_block_use() {
     assert_eq!(rewrite.loads_inserted, 1);
     assert_eq!(rewrite.stores_inserted, 1);
     assert_eq!(rewrite.frame_slots.len(), 1);
-}
-
-#[test]
-fn forwards_adjacent_physical_spill_roundtrip() {
-    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
-    let entry = function.entry;
-    let slot = function.add_frame_object(4, 4, Some("spill".to_string()));
-    function.append_inst(
-        entry,
-        MachineInst::new(
-            MachineOpcode::Pseudo(PseudoOpcode::SpillStore),
-            vec![
-                MachineOperand::reg(MachineReg::phys(T0)),
-                MachineOperand::FrameIndex(slot),
-            ],
-        ),
-    );
-    function.append_inst(
-        entry,
-        MachineInst::new(
-            MachineOpcode::Pseudo(PseudoOpcode::SpillLoad),
-            vec![
-                MachineOperand::reg(MachineReg::phys(T1)),
-                MachineOperand::FrameIndex(slot),
-            ],
-        ),
-    );
-    function.append_inst(
-        entry,
-        MachineInst::new(
-            MachineOpcode::Rv(RvOpcode::Addw),
-            vec![
-                MachineOperand::reg(MachineReg::phys(A0)),
-                MachineOperand::reg(MachineReg::phys(T1)),
-                MachineOperand::reg(MachineReg::phys(A1)),
-            ],
-        ),
-    );
-
-    let stats = forward_redundant_spill_reloads(&mut function);
-    let insts = &function.blocks.get(entry).unwrap().insts;
-    assert_eq!(stats.reloads_forwarded, 1);
-    assert_eq!(stats.dead_stores_removed, 1);
-    assert_eq!(insts.len(), 1);
-    assert_eq!(
-        insts[0].operands[1],
-        MachineOperand::reg(MachineReg::phys(T0))
-    );
-}
-
-#[test]
-fn keeps_spill_reload_when_forwarded_register_is_reused() {
-    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
-    let entry = function.entry;
-    let slot = function.add_frame_object(4, 4, Some("spill".to_string()));
-    function.append_inst(
-        entry,
-        MachineInst::new(
-            MachineOpcode::Pseudo(PseudoOpcode::SpillStore),
-            vec![
-                MachineOperand::reg(MachineReg::phys(T0)),
-                MachineOperand::FrameIndex(slot),
-            ],
-        ),
-    );
-    function.append_inst(
-        entry,
-        MachineInst::new(
-            MachineOpcode::Pseudo(PseudoOpcode::SpillLoad),
-            vec![
-                MachineOperand::reg(MachineReg::phys(T1)),
-                MachineOperand::FrameIndex(slot),
-            ],
-        ),
-    );
-    function.append_inst(
-        entry,
-        MachineInst::new(
-            MachineOpcode::Rv(RvOpcode::Addw),
-            vec![
-                MachineOperand::reg(MachineReg::phys(A0)),
-                MachineOperand::reg(MachineReg::phys(T1)),
-                MachineOperand::reg(MachineReg::phys(T0)),
-            ],
-        ),
-    );
-
-    let stats = forward_redundant_spill_reloads(&mut function);
-    assert_eq!(stats.reloads_forwarded, 0);
-    assert_eq!(function.blocks.get(entry).unwrap().insts.len(), 3);
-}
-
-#[test]
-fn keeps_spill_reload_with_a_later_use_before_redefinition() {
-    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
-    let entry = function.entry;
-    let slot = function.add_frame_object(4, 4, Some("spill".to_string()));
-    function.append_inst(
-        entry,
-        MachineInst::new(
-            MachineOpcode::Pseudo(PseudoOpcode::SpillStore),
-            vec![
-                MachineOperand::reg(MachineReg::phys(T0)),
-                MachineOperand::FrameIndex(slot),
-            ],
-        ),
-    );
-    function.append_inst(
-        entry,
-        MachineInst::new(
-            MachineOpcode::Pseudo(PseudoOpcode::SpillLoad),
-            vec![
-                MachineOperand::reg(MachineReg::phys(T1)),
-                MachineOperand::FrameIndex(slot),
-            ],
-        ),
-    );
-    for destination in [A0, A2] {
-        function.append_inst(
-            entry,
-            MachineInst::new(
-                MachineOpcode::Rv(RvOpcode::Addw),
-                vec![
-                    MachineOperand::reg(MachineReg::phys(destination)),
-                    MachineOperand::reg(MachineReg::phys(T1)),
-                    MachineOperand::reg(MachineReg::phys(A1)),
-                ],
-            ),
-        );
-    }
-
-    let stats = forward_redundant_spill_reloads(&mut function);
-    assert_eq!(stats.reloads_forwarded, 0);
-    assert_eq!(function.blocks.get(entry).unwrap().insts.len(), 4);
 }
 
 #[test]
