@@ -1391,6 +1391,24 @@ The complete Rust suite, Docker functional `100/100`, and Docker h_functional
 passes, and all final assemblies are byte-identical to the direct baseline.
 Production Rust falls from `48,979` to `48,563` `cloc` code lines.
 
+## Retired Unused Spill Rematerialization
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct baseline
+is `b95c6a5 refactor(machine): retire unused call splitting`.
+
+GreedyRA reports no spilled interval, rewrite round, or rematerialized
+instruction across all 60 performance inputs. The spill rewriter therefore no
+longer builds whole-function def-use summaries to recognize constants,
+addresses, and predicate expressions for rematerialization. Its general
+correctness path remains intact: every actual spill receives a frame slot and
+is rewritten with explicit reloads and stores.
+
+The focused cross-block spill test and complete Rust suite pass, as do Docker
+functional `100/100` and h_functional `40/40`. Verifier-enabled compilation of
+all 60 performance inputs also passes, and all final assemblies are
+byte-identical to the direct baseline. Production Rust falls from `48,563` to
+`48,280` `cloc` code lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:

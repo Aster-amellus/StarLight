@@ -48,7 +48,6 @@ pub struct GreedyMachineAllocationStats {
     pub rewrite_rounds: usize,
     pub reloads_inserted: usize,
     pub spill_stores_inserted: usize,
-    pub rematerialized_inserted: usize,
     pub coalesced_copies: usize,
     pub callee_saved_regs_removed: usize,
     pub callee_saved_vregs_recolored: usize,
@@ -192,7 +191,6 @@ impl<M: MachineSpillCostModel> GreedyMachineAllocator<M> {
         let mut rewrite_rounds = 0usize;
         let mut reloads_inserted = 0usize;
         let mut spill_stores_inserted = 0usize;
-        let mut rematerialized_inserted = 0usize;
         while !final_allocation.spilled.is_empty()
             && rewrite_rounds < self.config.max_spill_rewrite_rounds
         {
@@ -207,7 +205,6 @@ impl<M: MachineSpillCostModel> GreedyMachineAllocator<M> {
             rewrite_rounds += 1;
             reloads_inserted += rewrite.loads_inserted;
             spill_stores_inserted += rewrite.stores_inserted;
-            rematerialized_inserted += rewrite.rematerialized_inserted;
             stage_start = Instant::now();
             final_allocation = self.allocate_without_rewrite(function);
             if trace {
@@ -217,7 +214,6 @@ impl<M: MachineSpillCostModel> GreedyMachineAllocator<M> {
         final_allocation.stats.rewrite_rounds = rewrite_rounds;
         final_allocation.stats.reloads_inserted = reloads_inserted;
         final_allocation.stats.spill_stores_inserted = spill_stores_inserted;
-        final_allocation.stats.rematerialized_inserted = rematerialized_inserted;
         final_allocation.stats.coalesced_copies = coalesce_stats.merged_pairs;
         final_allocation
     }

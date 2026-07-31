@@ -221,14 +221,13 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
         }
         if std::env::var_os("STARLIGHT_MACHINE_GREEDY_STATS").is_some() {
             eprintln!(
-                "machine-greedy\t{}\tallocated={}\tspilled={}\trewrites={}\treloads={}\tstores={}\tremats={}\tcoalesced={}\tcallee_saved_removed={}\tcallee_saved_recolored={}\tcallee_saved_search_nodes={}",
+                "machine-greedy\t{}\tallocated={}\tspilled={}\trewrites={}\treloads={}\tstores={}\tcoalesced={}\tcallee_saved_removed={}\tcallee_saved_recolored={}\tcallee_saved_search_nodes={}",
                 function_name,
                 allocation.stats.allocated,
                 allocation.stats.spilled,
                 allocation.stats.rewrite_rounds,
                 allocation.stats.reloads_inserted,
                 allocation.stats.spill_stores_inserted,
-                allocation.stats.rematerialized_inserted,
                 allocation.stats.coalesced_copies,
                 allocation.stats.callee_saved_regs_removed,
                 allocation.stats.callee_saved_vregs_recolored,
@@ -339,7 +338,6 @@ fn allocation_cost_is_higher(
         || candidate.stats.rewrite_rounds > baseline.stats.rewrite_rounds
         || candidate.stats.reloads_inserted > baseline.stats.reloads_inserted
         || candidate.stats.spill_stores_inserted > baseline.stats.spill_stores_inserted
-        || candidate.stats.rematerialized_inserted > baseline.stats.rematerialized_inserted
         || candidate.split_plans.len() > baseline.split_plans.len()
 }
 
@@ -565,7 +563,6 @@ mod tests {
 
         assert_eq!(baseline_allocation.stats.reloads_inserted, 0);
         assert_eq!(baseline_allocation.stats.spill_stores_inserted, 0);
-        assert_eq!(candidate_allocation.stats.rematerialized_inserted, 0);
         assert!(
             candidate_allocation.stats.reloads_inserted
                 > baseline_allocation.stats.reloads_inserted
