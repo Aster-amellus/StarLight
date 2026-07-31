@@ -221,7 +221,7 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
         }
         if std::env::var_os("STARLIGHT_MACHINE_GREEDY_STATS").is_some() {
             eprintln!(
-                "machine-greedy\t{}\tallocated={}\tspilled={}\trewrites={}\treloads={}\tstores={}\tremats={}\tsplits={}\tcall_split_candidates={}\tcall_split_plans={}\tcall_split_rollbacks={}\tcall_split_reject_not_crossing={}\tcall_split_reject_multi_def={}\tcall_split_reject_call_count={}\tcall_split_reject_def_order={}\tcall_split_reject_cfg={}\tcall_split_reject_use={}\tcall_split_reject_no_post_use={}\tcoalesced={}\tcallee_saved_removed={}\tcallee_saved_recolored={}\tcallee_saved_search_nodes={}",
+                "machine-greedy\t{}\tallocated={}\tspilled={}\trewrites={}\treloads={}\tstores={}\tremats={}\tcoalesced={}\tcallee_saved_removed={}\tcallee_saved_recolored={}\tcallee_saved_search_nodes={}",
                 function_name,
                 allocation.stats.allocated,
                 allocation.stats.spilled,
@@ -229,17 +229,6 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
                 allocation.stats.reloads_inserted,
                 allocation.stats.spill_stores_inserted,
                 allocation.stats.rematerialized_inserted,
-                allocation.stats.live_range_splits,
-                allocation.stats.call_split_candidates,
-                allocation.stats.call_split_plans,
-                allocation.stats.call_split_rollbacks,
-                allocation.stats.call_split_rejected_not_call_crossing,
-                allocation.stats.call_split_rejected_multi_def,
-                allocation.stats.call_split_rejected_call_count,
-                allocation.stats.call_split_rejected_def_not_before_call,
-                allocation.stats.call_split_rejected_cfg_shape,
-                allocation.stats.call_split_rejected_use_shape,
-                allocation.stats.call_split_rejected_no_post_call_use,
                 allocation.stats.coalesced_copies,
                 allocation.stats.callee_saved_regs_removed,
                 allocation.stats.callee_saved_vregs_recolored,
@@ -351,7 +340,6 @@ fn allocation_cost_is_higher(
         || candidate.stats.reloads_inserted > baseline.stats.reloads_inserted
         || candidate.stats.spill_stores_inserted > baseline.stats.spill_stores_inserted
         || candidate.stats.rematerialized_inserted > baseline.stats.rematerialized_inserted
-        || candidate.stats.live_range_splits > baseline.stats.live_range_splits
         || candidate.split_plans.len() > baseline.split_plans.len()
 }
 

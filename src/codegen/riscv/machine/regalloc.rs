@@ -7,7 +7,7 @@ use super::{
     MachineAllocationInterference, MachineAllocationMatrix, MachineBlockId, MachineFunction,
     MachineLiveInterval, MachineOpcode, MachineOperand, MachineReg, MachineVRegId, PhysReg,
     PseudoOpcode, RegClass, Rv64GcTarget, SlotIndex, analyze_machine_liveness,
-    coalesce_machine_copies, rewrite_machine_spills, split_machine_live_ranges_around_calls,
+    coalesce_machine_copies, rewrite_machine_spills,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,7 +17,6 @@ pub struct GreedyMachineAllocatorConfig {
     pub max_spill_rewrite_rounds: usize,
 }
 
-const MAX_CALL_SPLIT_VREGS: usize = 4096;
 const MAX_DIRECT_ALLOC_SEGMENTS: usize = 512;
 const MAX_CALLEE_SAVED_COMPACTION_VREGS: usize = 64;
 const MAX_CALLEE_SAVED_COMPACTION_SEGMENTS: usize = 1024;
@@ -50,17 +49,6 @@ pub struct GreedyMachineAllocationStats {
     pub reloads_inserted: usize,
     pub spill_stores_inserted: usize,
     pub rematerialized_inserted: usize,
-    pub call_split_candidates: usize,
-    pub call_split_plans: usize,
-    pub call_split_rollbacks: usize,
-    pub call_split_rejected_not_call_crossing: usize,
-    pub call_split_rejected_multi_def: usize,
-    pub call_split_rejected_call_count: usize,
-    pub call_split_rejected_def_not_before_call: usize,
-    pub call_split_rejected_cfg_shape: usize,
-    pub call_split_rejected_use_shape: usize,
-    pub call_split_rejected_no_post_call_use: usize,
-    pub live_range_splits: usize,
     pub coalesced_copies: usize,
     pub callee_saved_regs_removed: usize,
     pub callee_saved_vregs_recolored: usize,
@@ -205,39 +193,9 @@ impl<M: MachineSpillCostModel> GreedyMachineAllocator<M> {
         let mut reloads_inserted = 0usize;
         let mut spill_stores_inserted = 0usize;
         let mut rematerialized_inserted = 0usize;
-        let mut live_range_splits = 0usize;
-        let mut call_split_stats = GreedyMachineAllocationStats::default();
         while !final_allocation.spilled.is_empty()
             && rewrite_rounds < self.config.max_spill_rewrite_rounds
         {
-            if function.vregs.len() <= MAX_CALL_SPLIT_VREGS {
-                let before_split = function.clone();
-                stage_start = Instant::now();
-                let split =
-                    split_machine_live_ranges_around_calls(function, &final_allocation.spilled);
-                if trace {
-                    trace_greedy_stage(function, "split-around-calls", stage_start);
-                }
-                record_call_split_stats(&mut call_split_stats, &split);
-                if !split.new_vregs.is_empty() {
-                    stage_start = Instant::now();
-                    let split_allocation = self.allocate_without_rewrite(function);
-                    if trace {
-                        trace_greedy_stage(function, "allocate-after-split", stage_start);
-                    }
-                    if split_allocation.spilled.is_empty() {
-                        rewrite_rounds += 1;
-                        live_range_splits += split.splits_inserted;
-                        reloads_inserted += split.loads_inserted;
-                        spill_stores_inserted += split.stores_inserted;
-                        final_allocation = split_allocation;
-                        continue;
-                    }
-                    call_split_stats.call_split_rollbacks += split.splits_inserted;
-                    *function = before_split;
-                }
-            }
-
             stage_start = Instant::now();
             let rewrite = rewrite_machine_spills(function, &final_allocation.spilled);
             if trace {
@@ -260,27 +218,7 @@ impl<M: MachineSpillCostModel> GreedyMachineAllocator<M> {
         final_allocation.stats.reloads_inserted = reloads_inserted;
         final_allocation.stats.spill_stores_inserted = spill_stores_inserted;
         final_allocation.stats.rematerialized_inserted = rematerialized_inserted;
-        final_allocation.stats.live_range_splits = live_range_splits;
         final_allocation.stats.coalesced_copies = coalesce_stats.merged_pairs;
-        final_allocation.stats.call_split_candidates = call_split_stats.call_split_candidates;
-        final_allocation.stats.call_split_plans = call_split_stats.call_split_plans;
-        final_allocation.stats.call_split_rollbacks = call_split_stats.call_split_rollbacks;
-        final_allocation.stats.call_split_rejected_not_call_crossing =
-            call_split_stats.call_split_rejected_not_call_crossing;
-        final_allocation.stats.call_split_rejected_multi_def =
-            call_split_stats.call_split_rejected_multi_def;
-        final_allocation.stats.call_split_rejected_call_count =
-            call_split_stats.call_split_rejected_call_count;
-        final_allocation
-            .stats
-            .call_split_rejected_def_not_before_call =
-            call_split_stats.call_split_rejected_def_not_before_call;
-        final_allocation.stats.call_split_rejected_cfg_shape =
-            call_split_stats.call_split_rejected_cfg_shape;
-        final_allocation.stats.call_split_rejected_use_shape =
-            call_split_stats.call_split_rejected_use_shape;
-        final_allocation.stats.call_split_rejected_no_post_call_use =
-            call_split_stats.call_split_rejected_no_post_call_use;
         final_allocation
     }
 
@@ -583,21 +521,6 @@ fn trace_greedy_stage(function: &MachineFunction, stage: &str, start: Instant) {
         insts,
         function.vregs.len(),
     );
-}
-
-fn record_call_split_stats(
-    stats: &mut GreedyMachineAllocationStats,
-    split: &super::MachineLiveRangeSplitResult,
-) {
-    stats.call_split_candidates += split.candidates_seen;
-    stats.call_split_plans += split.plans_built;
-    stats.call_split_rejected_not_call_crossing += split.rejected_not_call_crossing;
-    stats.call_split_rejected_multi_def += split.rejected_multi_def;
-    stats.call_split_rejected_call_count += split.rejected_call_count;
-    stats.call_split_rejected_def_not_before_call += split.rejected_def_not_before_call;
-    stats.call_split_rejected_cfg_shape += split.rejected_cfg_shape;
-    stats.call_split_rejected_use_shape += split.rejected_use_shape;
-    stats.call_split_rejected_no_post_call_use += split.rejected_no_post_call_use;
 }
 
 enum EvictionOutcome {

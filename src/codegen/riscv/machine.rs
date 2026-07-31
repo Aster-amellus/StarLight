@@ -74,10 +74,7 @@ pub use regalloc::{
 };
 pub use schedule::{MachineScheduleStats, schedule_machine_function};
 pub use slot::{SlotIndex, SlotPhase};
-pub use spill::{
-    MachineLiveRangeSplitResult, MachineSpillRewriteResult, rewrite_machine_spills,
-    split_machine_live_ranges_around_calls,
-};
+pub use spill::{MachineSpillRewriteResult, rewrite_machine_spills};
 pub use target::Rv64GcTarget;
 pub use verify::verify_machine_function;
 

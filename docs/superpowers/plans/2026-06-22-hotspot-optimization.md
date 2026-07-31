@@ -1373,6 +1373,24 @@ The complete Rust suite, Docker functional `100/100`, and Docker h_functional
 passes, and all final assemblies are byte-identical to the direct baseline.
 Production Rust falls from `49,113` to `48,979` `cloc` code lines.
 
+## Retired Unused Call-Boundary Splitting
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct baseline
+is `088184c refactor(machine): retire unused spill forwarding`.
+
+Across all 60 performance inputs GreedyRA reports no spilled interval, rewrite
+round, or call-split candidate. The speculative call-boundary splitter,
+rollback transaction, reject taxonomy, and associated statistics therefore
+had a measured performance-code upper bound of zero on the admission suite.
+They are removed while the general spill rewrite remains intact: a real
+allocation failure still receives frame slots and explicit reload/store
+rewriting.
+
+The complete Rust suite, Docker functional `100/100`, and Docker h_functional
+`40/40` pass. Verifier-enabled compilation of all 60 performance inputs also
+passes, and all final assemblies are byte-identical to the direct baseline.
+Production Rust falls from `48,979` to `48,563` `cloc` code lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:
