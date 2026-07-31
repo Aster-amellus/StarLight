@@ -5,7 +5,7 @@ use crate::hir::symbol::SymbolId;
 use crate::lir::LirBlockId;
 use crate::mir::MirType;
 
-use super::{MachineOpcode, PhysReg, RegClass};
+use super::{MachineOpcode, PhysReg, RegClass, opcode::OperandRole};
 
 pub type MachineVRegId = Id<MachineVRegDecl>;
 pub type MachineFrameObjectId = Id<MachineFrameObject>;
@@ -91,6 +91,14 @@ impl MachineInst {
         self.implicit_uses = implicit_uses;
         self.implicit_defs = implicit_defs;
         self
+    }
+
+    pub(super) fn operand_roles(&self) -> impl Iterator<Item = (usize, OperandRole)> + use<> {
+        let opcode = self.opcode;
+        // PERF: spill rewriting visits every explicit operand; keep this query
+        // allocation-free instead of rebuilding a role vector per instruction.
+        (0..self.operands.len())
+            .filter_map(move |index| opcode.operand_role(index).map(|role| (index, role)))
     }
 
     pub fn is_call(&self) -> bool {

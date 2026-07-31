@@ -118,6 +118,37 @@ pub enum OperandProfile {
     Fence,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OperandRole {
+    Use,
+    Def,
+}
+
+impl OperandProfile {
+    pub(super) fn operand_role(self, index: usize) -> Option<OperandRole> {
+        use OperandProfile::{
+            AtomicLoad, AtomicStore, Branch, Csr, CsrImm, I, J, Jalr, Load, R, R4, Store, U, Unary,
+        };
+        match (self, index) {
+            (R { .. }, 0) | (R4 { .. }, 0) => Some(OperandRole::Def),
+            (R { .. }, 1 | 2) | (R4 { .. }, 1..=3) => Some(OperandRole::Use),
+            (I { .. } | Unary { .. } | Load { .. } | Jalr { .. } | AtomicLoad { .. }, 0) => {
+                Some(OperandRole::Def)
+            }
+            (I { .. } | Unary { .. } | Load { .. } | Jalr { .. } | AtomicLoad { .. }, 1) => {
+                Some(OperandRole::Use)
+            }
+            (Store { .. } | Branch { .. }, 0 | 1) => Some(OperandRole::Use),
+            (U { .. } | J { .. } | CsrImm { .. }, 0) => Some(OperandRole::Def),
+            (Csr { .. }, 0) => Some(OperandRole::Def),
+            (Csr { .. }, 2) => Some(OperandRole::Use),
+            (AtomicStore { .. }, 0) => Some(OperandRole::Def),
+            (AtomicStore { .. }, 1 | 2) => Some(OperandRole::Use),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PseudoOpcode {
     Copy,
@@ -145,6 +176,13 @@ impl MachineOpcode {
             MachineOpcode::Pseudo(opcode) => opcode.mnemonic(),
         }
     }
+
+    pub(super) fn operand_role(self, index: usize) -> Option<OperandRole> {
+        match self {
+            MachineOpcode::Rv(opcode) => opcode.profile().operand_role(index),
+            MachineOpcode::Pseudo(opcode) => opcode.operand_role(index),
+        }
+    }
 }
 
 impl PseudoOpcode {
@@ -160,6 +198,39 @@ impl PseudoOpcode {
             PseudoOpcode::Return => "pseudo.ret",
             PseudoOpcode::ParallelCopy => "pseudo.parallelcopy",
             PseudoOpcode::JumpTable => "pseudo.jumptable",
+        }
+    }
+
+    const fn operand_role(self, index: usize) -> Option<OperandRole> {
+        match (self, index) {
+            (PseudoOpcode::Copy, 0)
+            | (
+                PseudoOpcode::LoadImm
+                | PseudoOpcode::LoadAddress
+                | PseudoOpcode::FrameAddress
+                | PseudoOpcode::SpillLoad,
+                0,
+            ) => Some(OperandRole::Def),
+            (PseudoOpcode::Copy, 1) | (PseudoOpcode::SpillStore | PseudoOpcode::JumpTable, 0) => {
+                Some(OperandRole::Use)
+            }
+            (PseudoOpcode::ParallelCopy, index) => Some(if index % 2 == 0 {
+                OperandRole::Def
+            } else {
+                OperandRole::Use
+            }),
+            (
+                PseudoOpcode::Call
+                | PseudoOpcode::Return
+                | PseudoOpcode::LoadImm
+                | PseudoOpcode::LoadAddress
+                | PseudoOpcode::FrameAddress
+                | PseudoOpcode::SpillLoad
+                | PseudoOpcode::SpillStore
+                | PseudoOpcode::JumpTable,
+                _,
+            )
+            | (PseudoOpcode::Copy, _) => None,
         }
     }
 }
@@ -517,5 +588,27 @@ impl RvOpcode {
             self.profile(),
             OperandProfile::Branch { .. } | OperandProfile::J { .. } | OperandProfile::Jalr { .. }
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MachineOpcode, OperandRole, PseudoOpcode, RvOpcode};
+
+    #[test]
+    fn operand_roles_cover_irregular_machine_forms() {
+        let csr = MachineOpcode::Rv(RvOpcode::Csrrw);
+        assert_eq!(csr.operand_role(0), Some(OperandRole::Def));
+        assert_eq!(csr.operand_role(1), None);
+        assert_eq!(csr.operand_role(2), Some(OperandRole::Use));
+
+        let atomic = MachineOpcode::Rv(RvOpcode::ScW);
+        assert_eq!(atomic.operand_role(0), Some(OperandRole::Def));
+        assert_eq!(atomic.operand_role(1), Some(OperandRole::Use));
+        assert_eq!(atomic.operand_role(2), Some(OperandRole::Use));
+
+        let copies = MachineOpcode::Pseudo(PseudoOpcode::ParallelCopy);
+        assert_eq!(copies.operand_role(2), Some(OperandRole::Def));
+        assert_eq!(copies.operand_role(3), Some(OperandRole::Use));
     }
 }

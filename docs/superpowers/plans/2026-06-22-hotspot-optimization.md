@@ -1282,6 +1282,28 @@ the direct baseline, all 60 final assemblies are byte-identical; the three
 remain admitted. Production Rust falls from `49,435` to `49,425` `cloc` code
 lines.
 
+## Machine Operand Role Ownership
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct baseline
+is `e947922 refactor(mir): unify conditional scalar regions`.
+
+Machine liveness, spill rewriting, and the physical producer combiner each
+carried a separate opcode-to-use/def table. Besides duplicating the target
+contract, the spill copy allocated a role vector for every visited
+instruction. `OperandProfile` and `PseudoOpcode` now own one indexed operand
+role query, and `MachineInst` exposes it as an allocation-free iterator.
+Implicit call effects remain explicit on each instruction, while producer
+foldability remains a separate combiner policy.
+
+The shared table also removes two conservative inconsistencies: CSR register
+uses are attached to operand two rather than the CSR immediate, and physical
+liveness/counting sees definitions from every valid RV operand profile rather
+than only opcodes accepted by producer folding. Focused irregular-form tests,
+the complete Rust suite, and verifier-enabled compilation of all 60 performance
+inputs pass. Relative to the direct baseline, all 60 final assemblies are
+byte-identical. Production Rust falls from `49,425` to `49,290` `cloc` code
+lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:

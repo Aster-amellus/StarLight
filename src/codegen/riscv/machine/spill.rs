@@ -4,7 +4,7 @@ use super::combine::{analyze_physical_block_liveness, physical_reg_live_after};
 use super::{
     MachineBlockId, MachineFrameObjectId, MachineFunction, MachineInst, MachineLiveInterval,
     MachineLiveIntervals, MachineOpcode, MachineOperand, MachineReg, MachineVRegId, PseudoOpcode,
-    RegClass, RvOpcode, SlotIndex, analyze_machine_liveness,
+    RegClass, RvOpcode, SlotIndex, analyze_machine_liveness, opcode::OperandRole,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,9 +137,8 @@ fn rewrite_explicit_uses(
     source: MachineReg,
     replacement: MachineReg,
 ) -> usize {
-    let roles = operand_roles(inst);
     let mut rewritten = 0usize;
-    for (index, role) in roles.into_iter().enumerate() {
+    for (index, role) in inst.operand_roles() {
         if role != OperandRole::Use {
             continue;
         }
@@ -341,7 +340,7 @@ fn collect_vreg_summaries(function: &MachineFunction) -> BTreeMap<u32, VRegSumma
     let mut summaries = BTreeMap::<u32, VRegSummary>::new();
     for (_, block) in function.blocks.iter() {
         for inst in &block.insts {
-            for (index, role) in operand_roles(inst).into_iter().enumerate() {
+            for (index, role) in inst.operand_roles() {
                 let Some(MachineOperand::Reg(MachineReg::Virt(vreg))) = inst.operands.get(index)
                 else {
                     continue;
@@ -481,7 +480,7 @@ fn rematerialized_expression_template(
     let mut included_load_imm = false;
     let mut insts = Vec::new();
     let mut removed_defs = Vec::new();
-    for (index, role) in operand_roles(inst).into_iter().enumerate() {
+    for (index, role) in inst.operand_roles() {
         let Some(MachineOperand::Reg(MachineReg::Virt(vreg))) = inst.operands.get(index) else {
             continue;
         };
@@ -652,7 +651,7 @@ fn call_crossing_indices(
 }
 
 fn apply_reverse_vreg_transfer(live: &mut BTreeSet<u32>, inst: &MachineInst) {
-    for (index, role) in operand_roles(inst).into_iter().enumerate() {
+    for (index, role) in inst.operand_roles() {
         if role != OperandRole::Def {
             continue;
         }
@@ -660,7 +659,7 @@ fn apply_reverse_vreg_transfer(live: &mut BTreeSet<u32>, inst: &MachineInst) {
             live.remove(&vreg.raw());
         }
     }
-    for (index, role) in operand_roles(inst).into_iter().enumerate() {
+    for (index, role) in inst.operand_roles() {
         if role != OperandRole::Use {
             continue;
         }
@@ -788,7 +787,7 @@ fn rewrite_use_operands(
     replacement: MachineVRegId,
 ) -> MachineInst {
     let mut operands = inst.operands.clone();
-    for (index, role) in operand_roles(&inst).into_iter().enumerate() {
+    for (index, role) in inst.operand_roles() {
         if role != OperandRole::Use {
             continue;
         }
@@ -832,7 +831,7 @@ impl SpillRewriter {
 
         let mut operands = inst.operands.clone();
         let mut stores = Vec::new();
-        for (index, role) in operand_roles(&inst).into_iter().enumerate() {
+        for (index, role) in inst.operand_roles() {
             let Some(MachineOperand::Reg(MachineReg::Virt(vreg))) = operands.get(index) else {
                 continue;
             };
@@ -902,7 +901,7 @@ impl SpillRewriter {
         let mut insts = Vec::new();
         for inst in template.insts {
             let mut operands = inst.operands.clone();
-            for (index, role) in operand_roles(&inst).into_iter().enumerate() {
+            for (index, role) in inst.operand_roles() {
                 if role != OperandRole::Def {
                     continue;
                 }
@@ -955,69 +954,6 @@ impl SpillRewriter {
 struct RematerializedUse {
     vreg: MachineVRegId,
     insts: Vec<MachineInst>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OperandRole {
-    Use,
-    Def,
-}
-
-fn operand_roles(inst: &MachineInst) -> Vec<OperandRole> {
-    match inst.opcode {
-        super::MachineOpcode::Rv(opcode) => rv_operand_roles(opcode.profile()),
-        super::MachineOpcode::Pseudo(opcode) => pseudo_operand_roles(opcode, inst.operands.len()),
-    }
-}
-
-fn rv_operand_roles(profile: super::OperandProfile) -> Vec<OperandRole> {
-    use super::OperandProfile;
-    match profile {
-        OperandProfile::R { .. } => vec![OperandRole::Def, OperandRole::Use, OperandRole::Use],
-        OperandProfile::R4 { .. } => vec![
-            OperandRole::Def,
-            OperandRole::Use,
-            OperandRole::Use,
-            OperandRole::Use,
-        ],
-        OperandProfile::I { .. }
-        | OperandProfile::Unary { .. }
-        | OperandProfile::Load { .. }
-        | OperandProfile::Jalr { .. } => vec![OperandRole::Def, OperandRole::Use],
-        OperandProfile::Store { .. } | OperandProfile::Branch { .. } => {
-            vec![OperandRole::Use, OperandRole::Use]
-        }
-        OperandProfile::U { .. } | OperandProfile::J { .. } => vec![OperandRole::Def],
-        OperandProfile::Csr { .. } => vec![OperandRole::Def, OperandRole::Use, OperandRole::Use],
-        OperandProfile::CsrImm { .. } => vec![OperandRole::Def],
-        OperandProfile::AtomicLoad { .. } => vec![OperandRole::Def, OperandRole::Use],
-        OperandProfile::AtomicStore { .. } => {
-            vec![OperandRole::Def, OperandRole::Use, OperandRole::Use]
-        }
-        OperandProfile::None | OperandProfile::Fence => Vec::new(),
-    }
-}
-
-fn pseudo_operand_roles(opcode: PseudoOpcode, operand_count: usize) -> Vec<OperandRole> {
-    match opcode {
-        PseudoOpcode::Copy => vec![OperandRole::Def, OperandRole::Use],
-        PseudoOpcode::LoadImm | PseudoOpcode::LoadAddress | PseudoOpcode::FrameAddress => {
-            vec![OperandRole::Def]
-        }
-        PseudoOpcode::SpillLoad => vec![OperandRole::Def],
-        PseudoOpcode::SpillStore => vec![OperandRole::Use],
-        PseudoOpcode::Call | PseudoOpcode::Return => Vec::new(),
-        PseudoOpcode::JumpTable => vec![OperandRole::Use],
-        PseudoOpcode::ParallelCopy => (0..operand_count)
-            .map(|index| {
-                if index % 2 == 0 {
-                    OperandRole::Def
-                } else {
-                    OperandRole::Use
-                }
-            })
-            .collect(),
-    }
 }
 
 fn spill_bytes(ty: Option<crate::mir::MirType>) -> i64 {

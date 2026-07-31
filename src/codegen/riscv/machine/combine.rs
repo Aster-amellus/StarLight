@@ -8,7 +8,8 @@ use super::target::INT_ALLOCATABLE_GREEDY;
 use super::{
     MachineBlockId, MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg,
     MachineRegAccess, MachineVRegId, PhysReg, PseudoOpcode, RegClass, RvOpcode,
-    opcode::OperandProfile, target::ZERO,
+    opcode::{OperandProfile, OperandRole},
+    target::ZERO,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1051,36 +1052,9 @@ pub(super) fn analyze_physical_block_liveness(
 
 fn physical_inst_uses(inst: &MachineInst) -> Vec<PhysReg> {
     let mut uses = inst.implicit_uses.clone();
-    match inst.opcode {
-        MachineOpcode::Pseudo(PseudoOpcode::Copy) => {
-            collect_physical_operands(inst.operands.get(1..).unwrap_or(&[]), &mut uses);
-        }
-        MachineOpcode::Pseudo(PseudoOpcode::ParallelCopy) => {
-            for pair in inst.operands.chunks(2) {
-                if let Some(src) = pair.get(1) {
-                    collect_physical_operand(src, &mut uses);
-                }
-            }
-        }
-        MachineOpcode::Pseudo(PseudoOpcode::Call) | MachineOpcode::Pseudo(PseudoOpcode::Return) => {
-        }
-        MachineOpcode::Pseudo(PseudoOpcode::JumpTable) => {
-            collect_physical_operands(inst.operands.get(0..1).unwrap_or(&[]), &mut uses);
-        }
-        MachineOpcode::Pseudo(
-            PseudoOpcode::LoadImm | PseudoOpcode::LoadAddress | PseudoOpcode::FrameAddress,
-        ) => {}
-        MachineOpcode::Pseudo(PseudoOpcode::SpillLoad) => {
-            collect_physical_operands(inst.operands.get(1..).unwrap_or(&[]), &mut uses);
-        }
-        MachineOpcode::Pseudo(PseudoOpcode::SpillStore) => {
-            collect_physical_operands(&inst.operands, &mut uses);
-        }
-        MachineOpcode::Rv(_) if rewritable_producer_class(inst).is_some() => {
-            collect_physical_operands(inst.operands.get(1..).unwrap_or(&[]), &mut uses);
-        }
-        MachineOpcode::Rv(_) => {
-            collect_physical_operands(&inst.operands, &mut uses);
+    for (index, role) in inst.operand_roles() {
+        if role == OperandRole::Use {
+            collect_physical_operand(&inst.operands[index], &mut uses);
         }
     }
     uses
@@ -1088,16 +1062,12 @@ fn physical_inst_uses(inst: &MachineInst) -> Vec<PhysReg> {
 
 fn physical_inst_defs(inst: &MachineInst) -> Vec<PhysReg> {
     let mut defs = inst.implicit_defs.clone();
-    for operand in def_operands(inst) {
-        collect_physical_operand(operand, &mut defs);
+    for (index, role) in inst.operand_roles() {
+        if role == OperandRole::Def {
+            collect_physical_operand(&inst.operands[index], &mut defs);
+        }
     }
     defs
-}
-
-fn collect_physical_operands(operands: &[MachineOperand], regs: &mut Vec<PhysReg>) {
-    for operand in operands {
-        collect_physical_operand(operand, regs);
-    }
 }
 
 fn collect_physical_operand(operand: &MachineOperand, regs: &mut Vec<PhysReg>) {
@@ -1117,9 +1087,11 @@ fn count_vreg_uses(function: &MachineFunction) -> Vec<usize> {
     let mut uses = vec![0usize; function.vregs.len()];
     for (_, block) in function.blocks.iter() {
         for inst in &block.insts {
-            for operand in use_operands(inst) {
-                if let MachineOperand::Reg(MachineReg::Virt(vreg)) = operand {
-                    uses[vreg.raw() as usize] += 1;
+            for (index, role) in inst.operand_roles() {
+                if role == OperandRole::Use {
+                    if let MachineOperand::Reg(MachineReg::Virt(vreg)) = &inst.operands[index] {
+                        uses[vreg.raw() as usize] += 1;
+                    }
                 }
             }
         }
@@ -1131,9 +1103,11 @@ fn count_vreg_defs(function: &MachineFunction) -> Vec<usize> {
     let mut defs = vec![0usize; function.vregs.len()];
     for (_, block) in function.blocks.iter() {
         for inst in &block.insts {
-            for operand in def_operands(inst) {
-                if let MachineOperand::Reg(MachineReg::Virt(vreg)) = operand {
-                    defs[vreg.raw() as usize] += 1;
+            for (index, role) in inst.operand_roles() {
+                if role == OperandRole::Def {
+                    if let MachineOperand::Reg(MachineReg::Virt(vreg)) = &inst.operands[index] {
+                        defs[vreg.raw() as usize] += 1;
+                    }
                 }
             }
         }
@@ -1205,53 +1179,6 @@ fn rv_def_class(opcode: RvOpcode) -> Option<RegClass> {
         | RvOpcode::FcvtSW
         | RvOpcode::FmvWX => Some(RegClass::Float),
         _ => None,
-    }
-}
-
-fn def_operand(inst: &MachineInst) -> Option<&MachineOperand> {
-    rewritable_producer_class(inst)?;
-    inst.operands.first()
-}
-
-fn def_operands(inst: &MachineInst) -> Vec<&MachineOperand> {
-    match inst.opcode {
-        MachineOpcode::Pseudo(PseudoOpcode::Copy)
-        | MachineOpcode::Pseudo(PseudoOpcode::LoadImm)
-        | MachineOpcode::Pseudo(PseudoOpcode::LoadAddress)
-        | MachineOpcode::Pseudo(PseudoOpcode::FrameAddress)
-        | MachineOpcode::Pseudo(PseudoOpcode::SpillLoad) => {
-            inst.operands.first().into_iter().collect()
-        }
-        MachineOpcode::Pseudo(PseudoOpcode::ParallelCopy) => inst
-            .operands
-            .chunks(2)
-            .filter_map(|pair| pair.first())
-            .collect(),
-        MachineOpcode::Rv(_) => def_operand(inst).into_iter().collect(),
-        MachineOpcode::Pseudo(PseudoOpcode::SpillStore)
-        | MachineOpcode::Pseudo(PseudoOpcode::Call)
-        | MachineOpcode::Pseudo(PseudoOpcode::Return)
-        | MachineOpcode::Pseudo(PseudoOpcode::JumpTable) => Vec::new(),
-    }
-}
-
-fn use_operands(inst: &MachineInst) -> &[MachineOperand] {
-    match inst.opcode {
-        MachineOpcode::Pseudo(PseudoOpcode::Copy) => inst.operands.get(1..).unwrap_or(&[]),
-        MachineOpcode::Pseudo(PseudoOpcode::ParallelCopy) => &inst.operands,
-        MachineOpcode::Pseudo(PseudoOpcode::Call) | MachineOpcode::Pseudo(PseudoOpcode::Return) => {
-            &[]
-        }
-        MachineOpcode::Pseudo(PseudoOpcode::JumpTable) => inst.operands.get(0..1).unwrap_or(&[]),
-        MachineOpcode::Pseudo(PseudoOpcode::LoadImm)
-        | MachineOpcode::Pseudo(PseudoOpcode::LoadAddress)
-        | MachineOpcode::Pseudo(PseudoOpcode::FrameAddress) => &[],
-        MachineOpcode::Pseudo(PseudoOpcode::SpillLoad) => inst.operands.get(1..).unwrap_or(&[]),
-        MachineOpcode::Pseudo(PseudoOpcode::SpillStore) => &inst.operands,
-        MachineOpcode::Rv(_) if rewritable_producer_class(inst).is_some() => {
-            inst.operands.get(1..).unwrap_or(&[])
-        }
-        MachineOpcode::Rv(_) => &inst.operands,
     }
 }
 

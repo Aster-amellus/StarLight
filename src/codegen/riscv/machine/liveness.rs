@@ -469,95 +469,14 @@ fn merge_segments(segments: &[MachineLiveSegment]) -> Vec<MachineLiveSegment> {
 
 pub(super) fn collect_inst_accesses(inst: &MachineInst) -> Vec<MachineRegAccess> {
     let mut accesses = Vec::new();
-    match inst.opcode {
-        super::MachineOpcode::Rv(opcode) => match opcode.profile() {
-            super::OperandProfile::R { .. } => {
-                push_def_operand(inst, 0, &mut accesses);
-                push_use_operand(inst, 1, &mut accesses);
-                push_use_operand(inst, 2, &mut accesses);
-            }
-            super::OperandProfile::R4 { .. } => {
-                push_def_operand(inst, 0, &mut accesses);
-                push_use_operand(inst, 1, &mut accesses);
-                push_use_operand(inst, 2, &mut accesses);
-                push_use_operand(inst, 3, &mut accesses);
-            }
-            super::OperandProfile::I { .. } | super::OperandProfile::Unary { .. } => {
-                push_def_operand(inst, 0, &mut accesses);
-                push_use_operand(inst, 1, &mut accesses);
-            }
-            super::OperandProfile::Load { .. } => {
-                push_def_operand(inst, 0, &mut accesses);
-                push_use_operand(inst, 1, &mut accesses);
-            }
-            super::OperandProfile::Store { .. } => {
-                push_use_operand(inst, 0, &mut accesses);
-                push_use_operand(inst, 1, &mut accesses);
-            }
-            super::OperandProfile::Branch { .. } => {
-                push_use_operand(inst, 0, &mut accesses);
-                push_use_operand(inst, 1, &mut accesses);
-            }
-            super::OperandProfile::U { .. } | super::OperandProfile::J { .. } => {
-                push_def_operand(inst, 0, &mut accesses);
-            }
-            super::OperandProfile::Jalr { .. } => {
-                push_def_operand(inst, 0, &mut accesses);
-                push_use_operand(inst, 1, &mut accesses);
-            }
-            super::OperandProfile::Csr { .. } => {
-                push_def_operand(inst, 0, &mut accesses);
-                push_use_operand(inst, 2, &mut accesses);
-            }
-            super::OperandProfile::CsrImm { .. } => {
-                push_def_operand(inst, 0, &mut accesses);
-            }
-            super::OperandProfile::AtomicLoad { .. } => {
-                push_def_operand(inst, 0, &mut accesses);
-                push_use_operand(inst, 1, &mut accesses);
-            }
-            super::OperandProfile::AtomicStore { .. } => {
-                push_def_operand(inst, 0, &mut accesses);
-                push_use_operand(inst, 1, &mut accesses);
-                push_use_operand(inst, 2, &mut accesses);
-            }
-            super::OperandProfile::None | super::OperandProfile::Fence => {
-                for operand in &inst.operands {
-                    if let MachineOperand::Reg(reg) = operand {
-                        push_reg_use(*reg, &mut accesses);
-                    }
-                }
-            }
-        },
-        super::MachineOpcode::Pseudo(opcode) => match opcode {
-            super::PseudoOpcode::Copy
-            | super::PseudoOpcode::LoadImm
-            | super::PseudoOpcode::LoadAddress
-            | super::PseudoOpcode::FrameAddress
-            | super::PseudoOpcode::SpillLoad => {
-                push_def_operand(inst, 0, &mut accesses);
-                if matches!(opcode, super::PseudoOpcode::Copy) {
-                    push_use_operand(inst, 1, &mut accesses);
-                }
-            }
-            super::PseudoOpcode::SpillStore => {
-                push_use_operand(inst, 0, &mut accesses);
-            }
-            super::PseudoOpcode::Call | super::PseudoOpcode::Return => {}
-            super::PseudoOpcode::JumpTable => {
-                push_use_operand(inst, 0, &mut accesses);
-            }
-            super::PseudoOpcode::ParallelCopy => {
-                for operands in inst.operands.chunks(2) {
-                    if let Some(dst) = operands.first() {
-                        push_operand_reg(dst, true, &mut accesses);
-                    }
-                    if let Some(src) = operands.get(1) {
-                        push_operand_reg(src, false, &mut accesses);
-                    }
-                }
-            }
-        },
+    for (index, role) in inst.operand_roles() {
+        if let Some(operand) = inst.operands.get(index) {
+            push_operand_reg(
+                operand,
+                role == super::opcode::OperandRole::Def,
+                &mut accesses,
+            );
+        }
     }
     for reg in &inst.implicit_uses {
         accesses.push(MachineRegAccess::FixedUse(*reg));
@@ -568,18 +487,6 @@ pub(super) fn collect_inst_accesses(inst: &MachineInst) -> Vec<MachineRegAccess>
     accesses
 }
 
-fn push_def_operand(inst: &MachineInst, index: usize, accesses: &mut Vec<MachineRegAccess>) {
-    if let Some(operand) = inst.operands.get(index) {
-        push_operand_reg(operand, true, accesses);
-    }
-}
-
-fn push_use_operand(inst: &MachineInst, index: usize, accesses: &mut Vec<MachineRegAccess>) {
-    if let Some(operand) = inst.operands.get(index) {
-        push_operand_reg(operand, false, accesses);
-    }
-}
-
 fn push_operand_reg(operand: &MachineOperand, is_def: bool, accesses: &mut Vec<MachineRegAccess>) {
     if let MachineOperand::Reg(reg) = operand {
         match (reg, is_def) {
@@ -588,12 +495,5 @@ fn push_operand_reg(operand: &MachineOperand, is_def: bool, accesses: &mut Vec<M
             (MachineReg::Phys(reg), true) => accesses.push(MachineRegAccess::FixedDef(*reg)),
             (MachineReg::Phys(reg), false) => accesses.push(MachineRegAccess::FixedUse(*reg)),
         }
-    }
-}
-
-fn push_reg_use(reg: MachineReg, accesses: &mut Vec<MachineRegAccess>) {
-    match reg {
-        MachineReg::Virt(vreg) => accesses.push(MachineRegAccess::Use(vreg)),
-        MachineReg::Phys(reg) => accesses.push(MachineRegAccess::FixedUse(reg)),
     }
 }
