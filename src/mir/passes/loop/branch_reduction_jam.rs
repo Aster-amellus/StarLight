@@ -4,10 +4,9 @@ use crate::error::CompileError;
 use crate::hir::ScalarType;
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::affine::{GroupedLaneAccesses, have_same_static_index_domain};
-use crate::mir::analysis::alias::{AliasFacts, StaticObjectFacts};
-use crate::mir::core::conditional_region::{ConditionalPredicate, ScalarConditionalRegion};
+use crate::mir::analysis::alias::StaticObjectFacts;
 use crate::mir::core::expr::{
-    assigned_copy, copied_local, copy_local, local_is_plain_i32, operand_const_i32 as i32_constant,
+    assigned_copy, local_is_plain_i32, operand_const_i32 as i32_constant,
 };
 use crate::mir::core::lane_schedule::{GroupedLaneBody, GroupedLaneSchedule};
 use crate::mir::core::liveness::{loop_integer_pressure_fits, peak_integer_pressure};
@@ -17,7 +16,9 @@ use crate::mir::core::loop_shape::{
     analyze_square_counted_loop_nest, clone_zero_initializers, find_multiply_add_reduction,
     match_accumulator_output_latch,
 };
-use crate::mir::core::scalar_transfer::ScalarPredicateTransfer;
+use crate::mir::core::scalar_transfer::{
+    ConditionalPredicate, ScalarRegionAnalysisError, ScalarRegionTransfer,
+};
 use crate::mir::core::visit::{LocalAccessCounts, statement_def_place};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -153,41 +154,43 @@ fn match_candidate(
     {
         return Err(Reject::ControlShape);
     }
-    let diamond = ScalarConditionalRegion::analyze(function, cfg, nest.inner.body)
-        .ok_or(Reject::ControlShape)?;
-    if !nest.has_exact_inner_region([diamond.entry, diamond.update]) {
+    let (region, predicate) = ScalarRegionTransfer::analyze_with_memory_inputs(
+        function,
+        cfg,
+        local_counts,
+        nest.inner.body,
+    )
+    .map_err(|error| match error {
+        ScalarRegionAnalysisError::Control => Reject::ControlShape,
+        ScalarRegionAnalysisError::Predicate => Reject::PredicateShape,
+        ScalarRegionAnalysisError::Update => Reject::BodyShape,
+    })?;
+    if !nest.has_exact_inner_region([region.entry, region.update]) {
         return Err(Reject::NestShape);
     }
     let outer_guard = nest.outer;
     let inner_guard = nest.inner;
     let inner_latch = inner_guard.latch;
     let outer_values = nest.outer_values;
-    let ConditionalPredicate::Direct {
-        condition,
-        update_on_true: true,
-    } = &diamond.predicate
-    else {
-        return Err(Reject::ControlShape);
-    };
-    if diamond.join != inner_latch {
+    if region.join != inner_latch {
         return Err(Reject::ControlShape);
     }
-    let condition = copied_local(condition).ok_or(Reject::PredicateShape)?;
 
     let outer_blocks = nest.outer_blocks;
     let defined = nest.outer_defs;
 
-    let predicate_block = function
-        .blocks
-        .get(diamond.entry)
-        .ok_or(Reject::PredicateShape)?;
-    let predicate =
-        ScalarPredicateTransfer::analyze(function, predicate_block, &copy_local(condition), true)
-            .filter(|predicate| {
-                predicate.statements.len() <= MAX_BRANCH_JAM_PREDICATE_STATEMENTS
-                    && predicate.local_inputs.is_empty()
-            })
-            .ok_or(Reject::PredicateShape)?;
+    if !matches!(
+        region.predicate,
+        ConditionalPredicate::Direct {
+            update_on_true: true,
+            ..
+        }
+    ) || predicate.statements.len() > MAX_BRANCH_JAM_PREDICATE_STATEMENTS
+        || !predicate.local_inputs.is_empty()
+    {
+        return Err(Reject::PredicateShape);
+    }
+    let update = region.update;
     let [predicate_lhs, predicate_rhs] = predicate.memory_inputs.as_slice() else {
         return Err(Reject::PredicateShape);
     };
@@ -200,7 +203,7 @@ fn match_candidate(
         function,
         &function
             .blocks
-            .get(diamond.update)
+            .get(update)
             .ok_or(Reject::BodyShape)?
             .statements,
     )
@@ -213,8 +216,8 @@ fn match_candidate(
         &[inner_guard.induction, accumulator],
     )
     .ok_or(Reject::InitializerShape)?;
-    let inner_update = match_inner_update(function, analyses.alias(), local_counts, &inner_guard)
-        .ok_or(Reject::BodyShape)?;
+    let inner_update =
+        match_inner_update(function, local_counts, &inner_guard).ok_or(Reject::BodyShape)?;
     let latch = match_accumulator_output_latch(function, &outer_guard, accumulator)
         .ok_or(Reject::LatchShape)?;
     let Place::Local(inner_update_temp) =
@@ -351,7 +354,6 @@ fn match_candidate(
 
 fn match_inner_update(
     function: &MirFunction,
-    alias: &AliasFacts,
     local_counts: &LocalAccessCounts,
     counted: &CountedLoop,
 ) -> Option<Vec<Statement>> {
@@ -366,23 +368,12 @@ fn match_inner_update(
             .enumerate()
             .any(|(index, statement)| {
                 !counted.induction_update_statements.contains(&index)
-                    && !unobservable_copy(statement, alias, local_counts)
+                    && !assigned_copy(statement).is_some_and(|(destination, _)| {
+                        local_counts.is_single_def_unused(destination)
+                    })
             })
     {
         return None;
     }
     Some(update)
-}
-
-fn unobservable_copy(
-    statement: &Statement,
-    alias: &AliasFacts,
-    local_counts: &LocalAccessCounts,
-) -> bool {
-    assigned_copy(statement).is_some_and(|(destination, _)| {
-        local_counts.is_single_def_unused(destination)
-            && alias
-                .precise_place_key(&Place::Local(destination))
-                .is_some()
-    })
 }

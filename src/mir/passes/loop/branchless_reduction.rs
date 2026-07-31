@@ -3,10 +3,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use crate::error::CompileError;
 use crate::mir::analysis::Cfg;
 use crate::mir::analysis::alias::explicitly_addressed_locals;
-use crate::mir::core::conditional_region::{BoolCombine, ConditionalPredicate};
 use crate::mir::core::expr::{binary_i32, const_i32, copy_local, unary_i32};
 use crate::mir::core::liveness::LocalLiveness;
-use crate::mir::core::scalar_transfer::ScalarRegionTransfer;
+use crate::mir::core::scalar_transfer::{BoolCombine, ConditionalPredicate, ScalarRegionTransfer};
 use crate::mir::core::visit::LocalAccessCounts;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -100,12 +99,6 @@ impl Candidate {
     }
 }
 
-#[derive(Clone)]
-struct Reduction {
-    accumulator: LocalId,
-    contribution: Operand,
-}
-
 fn optimize_function(
     function: &mut MirFunction,
     analyses: &AnalysisSnapshot,
@@ -140,7 +133,12 @@ fn optimize_function(
         blocks.sort_by_key(|block| block.raw());
 
         for first in blocks {
-            if !is_conditional_region_head(function, first) || !seen_heads.insert(first) {
+            if !seen_heads.insert(first)
+                || !matches!(
+                    function.blocks.get(first).map(|block| &block.terminator),
+                    Some(Terminator::SwitchBool { .. })
+                )
+            {
                 continue;
             }
             counters.inc("candidates_seen");
@@ -218,28 +216,6 @@ fn has_structural_candidate(function: &MirFunction) -> bool {
     })
 }
 
-fn is_conditional_region_head(function: &MirFunction, entry: BasicBlockId) -> bool {
-    let Some(Terminator::SwitchBool {
-        false_target,
-        true_target,
-        ..
-    }) = function.blocks.get(entry).map(|block| &block.terminator)
-    else {
-        return false;
-    };
-    let targets = [*false_target, *true_target];
-    targets.iter().any(|target| {
-        function
-            .blocks
-            .get(*target)
-            .is_some_and(|block| matches!(block.terminator, Terminator::SwitchBool { .. }))
-    }) || targets.into_iter().any(|update| {
-        function.blocks.get(update).is_some_and(
-            |block| matches!(block.terminator, Terminator::Goto(join) if targets.contains(&join)),
-        )
-    })
-}
-
 fn match_candidate(
     function: &MirFunction,
     dom: &crate::mir::analysis::DominatorTree,
@@ -278,7 +254,9 @@ fn match_region_candidate(
     region: ScalarRegionTransfer,
 ) -> Result<Candidate, Reject> {
     let first = region.entry;
-    let reduction = match_reduction(function, &region)?;
+    let reduction = region
+        .conditional_add_reduction()
+        .ok_or(Reject::ReductionShape)?;
     if is_promotable_i32_local(function, reduction.accumulator)
         && !address_taken.contains(&reduction.accumulator)
     {
@@ -305,40 +283,6 @@ fn is_promotable_i32_local(function: &MirFunction, local: LocalId) -> bool {
                 LocalKind::Source | LocalKind::Temp | LocalKind::Param
             )
     })
-}
-
-fn match_reduction(
-    function: &MirFunction,
-    region: &ScalarRegionTransfer,
-) -> Result<Reduction, Reject> {
-    let mut reductions = region.updated_locals().filter_map(|accumulator| {
-        let output = region.output(accumulator)?;
-        let (_, true_value, false_value) = region.select(output)?;
-        let updated = if region.input(false_value) == Some(accumulator) {
-            true_value
-        } else if region.input(true_value) == Some(accumulator) {
-            false_value
-        } else {
-            return None;
-        };
-        let (lhs, rhs) = region.binary(updated, MirBinaryOp::Add)?;
-        let contribution = if region.input(lhs) == Some(accumulator) {
-            region.operand(rhs)
-        } else if region.input(rhs) == Some(accumulator) {
-            region.operand(lhs)
-        } else {
-            None
-        }?;
-        Some(Reduction {
-            accumulator,
-            contribution,
-        })
-    });
-    let reduction = reductions.next().ok_or(Reject::ReductionShape)?;
-    if reductions.next().is_some() || !is_promotable_i32_local(function, reduction.accumulator) {
-        return Err(Reject::ReductionShape);
-    }
-    Ok(reduction)
 }
 
 fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(), CompileError> {

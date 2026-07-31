@@ -1,15 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::Cfg;
-use crate::mir::core::conditional_region::{
-    BoolCombine, ConditionalPredicate, ScalarConditionalRegion,
-};
 use crate::mir::core::expr::{local_is_plain_i32, operand_const_i32};
 use crate::mir::core::visit::LocalAccessCounts;
 use crate::mir::{
     BasicBlock, BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, MirType, MirUnaryOp,
-    Operand, Place, Rvalue, Statement,
+    Operand, Place, Rvalue, Statement, Terminator,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +31,41 @@ pub(crate) enum ScalarValue {
         true_value: ScalarValueId,
         false_value: ScalarValueId,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoolCombine {
+    And,
+    Or,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ConditionalPredicate {
+    Direct {
+        condition: Operand,
+        update_on_true: bool,
+    },
+    ShortCircuit {
+        kind: BoolCombine,
+        second: BasicBlockId,
+        first_condition: Operand,
+        second_condition: Operand,
+    },
+}
+
+impl ConditionalPredicate {
+    pub(crate) fn extra_block(&self) -> Option<BasicBlockId> {
+        match self {
+            Self::Direct { .. } => None,
+            Self::ShortCircuit { second, .. } => Some(*second),
+        }
+    }
+}
+
+struct ScalarConditionalRegion {
+    update: BasicBlockId,
+    join: BasicBlockId,
+    predicate: ConditionalPredicate,
 }
 
 /// Symbolic equations for one exact acyclic conditional region.
@@ -62,6 +94,18 @@ pub(crate) struct ScalarPredicateTransfer {
     pub(crate) local_inputs: Vec<LocalId>,
     pub(crate) memory_inputs: Vec<Operand>,
     pub(crate) defined_locals: Vec<LocalId>,
+}
+
+pub(crate) struct ConditionalAddReduction {
+    pub(crate) accumulator: LocalId,
+    pub(crate) contribution: Operand,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScalarRegionAnalysisError {
+    Control,
+    Predicate,
+    Update,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +174,133 @@ fn binary_is_total(op: MirBinaryOp, ty: ScalarType, rhs: &Operand) -> bool {
     }
 }
 
+impl ScalarConditionalRegion {
+    fn analyze(function: &MirFunction, cfg: &Cfg, entry: BasicBlockId) -> Option<Self> {
+        Self::direct(function, cfg, entry).or_else(|| Self::short_circuit(function, cfg, entry))
+    }
+
+    fn direct(function: &MirFunction, cfg: &Cfg, entry: BasicBlockId) -> Option<Self> {
+        let Terminator::SwitchBool {
+            discr,
+            false_target,
+            true_target,
+        } = &function.blocks.get(entry)?.terminator
+        else {
+            return None;
+        };
+        let (update, join, update_on_true) =
+            if goto_target(function, *true_target) == Some(*false_target) {
+                (*true_target, *false_target, true)
+            } else if goto_target(function, *false_target) == Some(*true_target) {
+                (*false_target, *true_target, false)
+            } else {
+                return None;
+            };
+        exact_region(
+            cfg,
+            &[entry, update, join],
+            &[(update, &[entry]), (join, &[entry, update])],
+        )?;
+        Some(Self {
+            update,
+            join,
+            predicate: ConditionalPredicate::Direct {
+                condition: discr.clone(),
+                update_on_true,
+            },
+        })
+    }
+
+    fn short_circuit(function: &MirFunction, cfg: &Cfg, entry: BasicBlockId) -> Option<Self> {
+        let (first_condition, first_false, first_true) = bool_targets(function, entry)?;
+        let (kind, second, update, join, second_condition) = if let Some((
+            condition,
+            second_false,
+            second_true,
+        )) =
+            bool_targets(function, first_true)
+        {
+            (second_false == first_false).then_some((
+                BoolCombine::And,
+                first_true,
+                second_true,
+                first_false,
+                condition,
+            ))
+        } else {
+            None
+        }
+        .or_else(|| {
+            let (condition, second_false, second_true) = bool_targets(function, first_false)?;
+            (second_true == first_true).then_some((
+                BoolCombine::Or,
+                first_false,
+                first_true,
+                second_false,
+                condition,
+            ))
+        })?;
+        let update_predecessors = match kind {
+            BoolCombine::And => &[second][..],
+            BoolCombine::Or => &[entry, second][..],
+        };
+        if goto_target(function, update) != Some(join) {
+            return None;
+        }
+        exact_region(
+            cfg,
+            &[entry, second, update, join],
+            &[(second, &[entry]), (update, update_predecessors)],
+        )?;
+        Some(Self {
+            update,
+            join,
+            predicate: ConditionalPredicate::ShortCircuit {
+                kind,
+                second,
+                first_condition,
+                second_condition,
+            },
+        })
+    }
+}
+
+fn goto_target(function: &MirFunction, block: BasicBlockId) -> Option<BasicBlockId> {
+    match function.blocks.get(block)?.terminator {
+        Terminator::Goto(target) => Some(target),
+        _ => None,
+    }
+}
+
+fn bool_targets(
+    function: &MirFunction,
+    block: BasicBlockId,
+) -> Option<(Operand, BasicBlockId, BasicBlockId)> {
+    match &function.blocks.get(block)?.terminator {
+        Terminator::SwitchBool {
+            discr,
+            false_target,
+            true_target,
+        } => Some((discr.clone(), *false_target, *true_target)),
+        _ => None,
+    }
+}
+
+fn exact_region(
+    cfg: &Cfg,
+    blocks: &[BasicBlockId],
+    predecessors: &[(BasicBlockId, &[BasicBlockId])],
+) -> Option<()> {
+    (blocks.iter().copied().collect::<BTreeSet<_>>().len() == blocks.len()
+        && predecessors.iter().all(|(block, expected)| {
+            cfg.predecessors(*block).len() == expected.len()
+                && expected
+                    .iter()
+                    .all(|predecessor| cfg.predecessors(*block).contains(predecessor))
+        }))
+    .then_some(())
+}
+
 impl ScalarRegionTransfer {
     pub(crate) fn analyze(
         function: &MirFunction,
@@ -137,52 +308,94 @@ impl ScalarRegionTransfer {
         counts: &LocalAccessCounts,
         entry: BasicBlockId,
     ) -> Option<Self> {
+        Self::analyze_impl(
+            function,
+            cfg,
+            counts,
+            entry,
+            false,
+            true,
+            &mut ScalarRegionAnalysisError::Control,
+        )
+        .map(|(region, _)| region)
+    }
+
+    /// Builds a conditional transfer whose selected arm may consume exact
+    /// memory operands as symbolic leaves.
+    ///
+    /// The result still grants no permission to speculate, duplicate, or
+    /// reorder those reads. A transforming consumer must separately prove
+    /// alias and execution-order legality.
+    pub(crate) fn analyze_with_memory_inputs(
+        function: &MirFunction,
+        cfg: &Cfg,
+        counts: &LocalAccessCounts,
+        entry: BasicBlockId,
+    ) -> Result<(Self, ScalarPredicateTransfer), ScalarRegionAnalysisError> {
+        let mut error = ScalarRegionAnalysisError::Control;
+        Self::analyze_impl(function, cfg, counts, entry, true, false, &mut error).ok_or(error)
+    }
+
+    fn analyze_impl(
+        function: &MirFunction,
+        cfg: &Cfg,
+        counts: &LocalAccessCounts,
+        entry: BasicBlockId,
+        allow_update_memory_inputs: bool,
+        require_private_predicate: bool,
+        error: &mut ScalarRegionAnalysisError,
+    ) -> Option<(Self, ScalarPredicateTransfer)> {
         let shape = ScalarConditionalRegion::analyze(function, cfg, entry)?;
-        let replay = match &shape.predicate {
-            ConditionalPredicate::Direct {
-                condition,
-                update_on_true: _,
-            } => {
-                let predicate = ScalarPredicateTransfer::analyze(
+        *error = ScalarRegionAnalysisError::Predicate;
+        let (first_predicate, replay) = match &shape.predicate {
+            ConditionalPredicate::Direct { condition, .. } => (
+                analyze_region_predicate(
                     function,
                     function.blocks.get(entry)?,
                     condition,
                     true,
-                )?;
-                is_fresh_predicate_temp(function, counts, predicate.condition).then_some(())?;
-                Vec::new()
-            }
+                    counts,
+                    require_private_predicate,
+                )?,
+                Vec::new(),
+            ),
             ConditionalPredicate::ShortCircuit {
                 second,
                 first_condition,
                 second_condition,
                 ..
             } => {
-                let first_condition = ScalarPredicateTransfer::analyze(
+                let first_condition = analyze_region_predicate(
                     function,
                     function.blocks.get(entry)?,
                     first_condition,
                     true,
+                    counts,
+                    require_private_predicate,
                 )?;
-                is_fresh_predicate_temp(function, counts, first_condition.condition)
-                    .then_some(())?;
-                let second_block = function.blocks.get(*second)?;
-                let second = ScalarPredicateTransfer::analyze(
+                let second = analyze_region_predicate(
                     function,
-                    second_block,
+                    function.blocks.get(*second)?,
                     second_condition,
                     false,
+                    counts,
+                    require_private_predicate,
                 )?;
-                is_fresh_predicate_temp(function, counts, second.condition).then_some(())?;
                 if first_condition.condition == second.condition {
                     return None;
                 }
-                second.statements
+                let replay = second.statements;
+                (first_condition, replay)
             }
         };
 
+        *error = ScalarRegionAnalysisError::Update;
         let update_block = function.blocks.get(shape.update)?;
-        let mut transfer = ScalarBlockTransfer::analyze(function, update_block)?;
+        let mut transfer = if allow_update_memory_inputs {
+            ScalarBlockTransfer::analyze_with_memory_inputs(function, update_block)
+        } else {
+            ScalarBlockTransfer::analyze(function, update_block)
+        }?;
         let condition = match &shape.predicate {
             ConditionalPredicate::Direct { condition, .. } => {
                 transfer.input_value(copied_local(condition)?)
@@ -228,52 +441,55 @@ impl ScalarRegionTransfer {
             });
             transfer.outputs.insert(local, selected);
         }
-        Some(Self {
-            entry,
-            update: shape.update,
-            join: shape.join,
-            predicate: shape.predicate,
-            replay,
-            transfer,
-        })
+        Some((
+            Self {
+                entry,
+                update: shape.update,
+                join: shape.join,
+                predicate: shape.predicate,
+                replay,
+                transfer,
+            },
+            first_predicate,
+        ))
     }
 
-    pub(crate) fn output(&self, local: LocalId) -> Option<ScalarValueId> {
-        self.transfer.output(local)
-    }
-
-    pub(crate) fn updated_locals(&self) -> impl Iterator<Item = LocalId> + '_ {
-        self.transfer.defined_locals()
-    }
-
-    pub(crate) fn input(&self, value: ScalarValueId) -> Option<LocalId> {
-        self.transfer.input(value)
-    }
-
-    pub(crate) fn operand(&self, value: ScalarValueId) -> Option<Operand> {
-        self.transfer.operand(value)
-    }
-
-    pub(crate) fn binary(
-        &self,
-        value: ScalarValueId,
-        op: MirBinaryOp,
-    ) -> Option<(ScalarValueId, ScalarValueId)> {
-        self.transfer.binary(value, op)
-    }
-
-    pub(crate) fn select(
-        &self,
-        value: ScalarValueId,
-    ) -> Option<(ScalarValueId, ScalarValueId, ScalarValueId)> {
-        match self.transfer.value(value) {
-            ScalarValue::Select {
-                condition,
+    /// Finds one selected `acc' = acc + contribution` equation.
+    ///
+    /// The contribution remains a graph value so a consumer may either require
+    /// a leaf operand or continue matching a higher-level algebraic operation.
+    pub(crate) fn conditional_add_reduction(&self) -> Option<ConditionalAddReduction> {
+        let mut reductions = self.transfer.defined_locals().filter_map(|accumulator| {
+            let ScalarValue::Select {
                 true_value,
                 false_value,
-            } => Some((condition, true_value, false_value)),
-            _ => None,
-        }
+                ..
+            } = self.transfer.value(self.transfer.output(accumulator)?)
+            else {
+                return None;
+            };
+            let updated = if self.transfer.input(false_value) == Some(accumulator) {
+                true_value
+            } else if self.transfer.input(true_value) == Some(accumulator) {
+                false_value
+            } else {
+                return None;
+            };
+            let (lhs, rhs) = self.transfer.binary(updated, MirBinaryOp::Add)?;
+            let contribution = if self.transfer.input(lhs) == Some(accumulator) {
+                rhs
+            } else if self.transfer.input(rhs) == Some(accumulator) {
+                lhs
+            } else {
+                return None;
+            };
+            Some(ConditionalAddReduction {
+                accumulator,
+                contribution: self.transfer.operand(contribution)?,
+            })
+        });
+        let reduction = reductions.next()?;
+        reductions.next().is_none().then_some(reduction)
     }
 }
 
@@ -308,6 +524,23 @@ impl ScalarPredicateTransfer {
             memory_inputs: transfer.memory_inputs().cloned().collect(),
             defined_locals,
         })
+    }
+}
+
+fn analyze_region_predicate(
+    function: &MirFunction,
+    block: &BasicBlock,
+    condition: &Operand,
+    allow_memory_inputs: bool,
+    counts: &LocalAccessCounts,
+    require_private: bool,
+) -> Option<ScalarPredicateTransfer> {
+    let predicate =
+        ScalarPredicateTransfer::analyze(function, block, condition, allow_memory_inputs)?;
+    if !require_private || is_fresh_predicate_temp(function, counts, predicate.condition) {
+        Some(predicate)
+    } else {
+        None
     }
 }
 

@@ -1257,6 +1257,31 @@ one-warmup median-wall protocol. Candidate deltas are
 `-0.92%/-0.71%/-0.53%/+0.39%/+0.45%/+0.03%`; no regression reaches 1%.
 Production Rust falls from `49,505` to `49,435` `cloc` code lines.
 
+## Conditional Scalar Region Ownership
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct baseline
+is `1a1e3f0 refactor(machine): move assembly peepholes into machine ir`.
+
+Branch-reduction jam still combined the CFG-only `ScalarConditionalRegion`
+with a second `ScalarPredicateTransfer`, while branchless reduction consumed
+`ScalarRegionTransfer` and then privately decoded the selected-add equation.
+The CFG descriptor had no independent consumer after the migration.
+
+`ScalarRegionTransfer` now owns the exact direct/short-circuit region shape,
+predicate dataflow, and conditional-add equation. Its explicit memory-input
+mode represents exact indexed reads only as symbolic leaves; it does not grant
+speculation or reordering permission, so branch-jam still requires the existing
+alias, affine-dependence, domain, LCSSA-like output, and pressure proofs. The
+standalone conditional-region module and the branch-jam CFG/predicate matcher
+are removed.
+
+All 23 branch-jam and 14 branchless focused tests and the complete Rust suite
+pass. All 60 performance inputs pass verifier-enabled compilation. Relative to
+the direct baseline, all 60 final assemblies are byte-identical; the three
+`matmul*` factor-four rewrites and the `crc*`/`huffman-*` branchless rewrites
+remain admitted. Production Rust falls from `49,435` to `49,425` `cloc` code
+lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:

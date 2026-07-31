@@ -1286,13 +1286,15 @@ RISC-V backend: target-specific peephole and ABI lowering
   branchless reduction、carried-store forwarding 和 stencil versioning 共享该事实；
   stencil 不再为每个候选重复扫描整个函数，循环内定义次数则复用
   `loop_local_def_counts`；
-- `ScalarConditionalRegion` 统一识别具有精确 predecessor 集的单入口、单出口
-  scalar diamond，以及最多两级的 `&&` / `||` 短路区域。它只描述 CFG 闭合、
-  predicate 数据入口和被选择的 update block，不推断表达式可投机性；
-  `ScalarRegionTransfer` 进一步把无副作用的 update arm 表达为
+- `ScalarRegionTransfer` 统一识别具有精确 predecessor 集的单入口、单出口
+  scalar diamond，以及最多两级的 `&&` / `||` 短路区域，并把无副作用的
+  update arm 表达为
   `select(predicate, updated, entry)` 标量方程，copy chain 在 DAG 中直接折叠；
-  branchless reduction 因而按归约方程而不是 statement 数量或临时变量层数匹配。
-  branch-reduction-jam 仍独立证明其内存、must-execute 和压力条件；
+  旧的纯 CFG `ScalarConditionalRegion` 中间层已经删除。branchless reduction
+  因而按共享的 conditional-add 方程而不是 statement 数量或临时变量层数匹配。
+  branch-reduction-jam 也从同一 region 取得 direct predicate 和 update 方程；
+  它允许精确 indexed operand 作为不可移动的符号叶子，并仍独立证明 alias、
+  affine dependence、must-execute 和压力条件；
 - `LoopBranchlessReduction` / `loop-branchless-reduction`：把 innermost、唯一 latch
   自然循环中的单比较 diamond
   `if (p) acc += value`，以及严格两级短路条件归约

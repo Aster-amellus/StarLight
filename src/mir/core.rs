@@ -1,7 +1,5 @@
 #[path = "core/cfg.rs"]
 pub mod cfg;
-#[path = "core/conditional_region.rs"]
-pub(crate) mod conditional_region;
 #[path = "core/expr.rs"]
 pub mod expr;
 #[path = "core/lane_schedule.rs"]
