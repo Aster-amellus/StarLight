@@ -2,7 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::mir::MirType;
 
-use super::liveness::{collect_inst_accesses, peak_register_pressure};
+use super::cfg::MachineCfgFacts;
+use super::liveness::{
+    MachineInstLocation as InstLocation, MachineVRegSummary as VRegSummary, collect_inst_accesses,
+    machine_inst_at as inst_at, peak_register_pressure, summarize_machine_vregs as summarize_vregs,
+};
 use super::target::{INT_ALLOCATABLE_GREEDY, ZERO};
 use super::{
     MachineBlock, MachineBlockId, MachineFunction, MachineInst, MachineOpcode, MachineOperand,
@@ -29,21 +33,9 @@ pub struct MachineLoopCursorStats {
     pub rejected_pressure: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct InstLocation {
-    block: MachineBlockId,
-    index: usize,
-}
-
 fn exactly_one<T>(mut values: impl Iterator<Item = T>) -> Option<T> {
     let value = values.next()?;
     values.next().is_none().then_some(value)
-}
-
-#[derive(Debug, Default)]
-struct VRegSummary {
-    defs: Vec<InstLocation>,
-    uses: Vec<InstLocation>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,24 +89,19 @@ enum Reject {
 /// byte stride on each iteration.
 pub fn eliminate_machine_loop_control_iv(function: &mut MachineFunction) -> MachineLoopCursorStats {
     let mut stats = MachineLoopCursorStats::default();
-    if function
-        .blocks
-        .iter()
-        .any(|(_, block)| !block.has_explicit_successors(&function.block_successors(block)))
-    {
+    let Some(cfg) = MachineCfgFacts::new(function) else {
         stats.rejected_cfg = 1;
         return stats;
-    }
+    };
 
-    let loop_blocks = function
-        .blocks
-        .iter()
-        .filter_map(|(block, data)| data.explicit_successors().contains(&block).then_some(block))
+    let loop_blocks = cfg
+        .reachable_blocks()
+        .filter(|block| cfg.successors(*block).contains(block))
         .collect::<Vec<_>>();
+    let predecessors = function.explicit_predecessors();
 
     for loop_block in loop_blocks {
         stats.loops_seen += 1;
-        let predecessors = function.explicit_predecessors();
         let summaries = summarize_vregs(function);
         let candidate = match find_candidate(function, &predecessors, &summaries, loop_block) {
             Ok(candidate) => candidate,
@@ -921,34 +908,6 @@ fn inst_defines_vreg(inst: &MachineInst, vreg: MachineVRegId) -> bool {
     collect_inst_accesses(inst)
         .iter()
         .any(|access| *access == MachineRegAccess::Def(vreg))
-}
-
-fn summarize_vregs(function: &MachineFunction) -> BTreeMap<u32, VRegSummary> {
-    let mut summaries = BTreeMap::<u32, VRegSummary>::new();
-    for (block, data) in function.blocks.iter() {
-        for (index, inst) in data.insts.iter().enumerate() {
-            let location = InstLocation { block, index };
-            for access in collect_inst_accesses(inst) {
-                match access {
-                    MachineRegAccess::Use(vreg) => {
-                        summaries.entry(vreg.raw()).or_default().uses.push(location);
-                    }
-                    MachineRegAccess::Def(vreg) => {
-                        summaries.entry(vreg.raw()).or_default().defs.push(location);
-                    }
-                    MachineRegAccess::FixedUse(_) | MachineRegAccess::FixedDef(_) => {}
-                }
-            }
-        }
-    }
-    summaries
-}
-
-fn inst_at(function: &MachineFunction, location: InstLocation) -> Option<&MachineInst> {
-    function
-        .blocks
-        .get(location.block)
-        .and_then(|block| block.insts.get(location.index))
 }
 
 fn vreg_type(function: &MachineFunction, vreg: MachineVRegId) -> Option<MirType> {

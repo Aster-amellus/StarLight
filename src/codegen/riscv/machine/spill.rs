@@ -1,6 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::combine::{analyze_physical_block_liveness, physical_reg_live_after};
+use super::liveness::{
+    MachineVRegSummary as VRegSummary, machine_inst_at,
+    summarize_machine_vregs as collect_vreg_summaries,
+};
 use super::{
     MachineBlockId, MachineFrameObjectId, MachineFunction, MachineInst, MachineLiveInterval,
     MachineLiveIntervals, MachineOpcode, MachineOperand, MachineReg, MachineVRegId, PseudoOpcode,
@@ -312,20 +316,15 @@ fn collect_rematerialized_values(
         .filter_map(|raw| {
             let source = MachineVRegId::from_raw(*raw);
             let summary = summaries.get(raw)?;
+            let def_inst = machine_inst_at(function, *summary.defs.first()?)?;
             let candidate = RematerializedCandidate {
-                def_count: summary.def_count,
-                use_count: summary.use_count,
-                template: rematerialized_template(summary.def_inst.as_ref()?, source).or_else(
-                    || {
-                        rematerialized_expression_template(
-                            function,
-                            summary.def_inst.as_ref()?,
-                            source,
-                            summaries,
-                            spilled,
-                        )
-                    },
-                ),
+                def_count: summary.defs.len(),
+                use_count: summary.uses.len(),
+                template: rematerialized_template(def_inst, source).or_else(|| {
+                    rematerialized_expression_template(
+                        function, def_inst, source, summaries, spilled,
+                    )
+                }),
             };
             if candidate.is_profitable() {
                 candidate.template.map(|template| (*raw, template))
@@ -334,43 +333,6 @@ fn collect_rematerialized_values(
             }
         })
         .collect()
-}
-
-fn collect_vreg_summaries(function: &MachineFunction) -> BTreeMap<u32, VRegSummary> {
-    let mut summaries = BTreeMap::<u32, VRegSummary>::new();
-    for (_, block) in function.blocks.iter() {
-        for inst in &block.insts {
-            for (index, role) in inst.operand_roles() {
-                let Some(MachineOperand::Reg(MachineReg::Virt(vreg))) = inst.operands.get(index)
-                else {
-                    continue;
-                };
-                let summary = summaries.entry(vreg.raw()).or_default();
-                match role {
-                    OperandRole::Use => summary.use_count += 1,
-                    OperandRole::Def => summary.record_def(inst),
-                }
-            }
-        }
-    }
-    summaries
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct VRegSummary {
-    def_count: usize,
-    use_count: usize,
-    def_inst: Option<MachineInst>,
-}
-
-impl VRegSummary {
-    fn record_def(&mut self, inst: &MachineInst) {
-        self.def_count += 1;
-        self.def_inst = match self.def_inst.take() {
-            None if self.def_count == 1 => Some(inst.clone()),
-            _ => None,
-        };
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -498,13 +460,13 @@ fn rematerialized_expression_template(
                 if spilled.contains(&vreg.raw()) {
                     return None;
                 }
-                if let Some(load_imm) = single_use_load_imm_def(*vreg, summaries) {
+                if let Some(load_imm) = single_use_load_imm_def(function, *vreg, summaries) {
                     insts.push(load_imm.clone());
                     removed_defs.push(load_imm);
                     included_load_imm = true;
                 } else if summaries
                     .get(&vreg.raw())
-                    .is_none_or(|summary| summary.def_count != 1)
+                    .is_none_or(|summary| summary.defs.len() != 1)
                 {
                     return None;
                 }
@@ -523,24 +485,26 @@ fn rematerialized_expression_template(
 }
 
 fn single_use_load_imm_def(
+    function: &MachineFunction,
     vreg: MachineVRegId,
     summaries: &BTreeMap<u32, VRegSummary>,
 ) -> Option<MachineInst> {
     let summary = summaries.get(&vreg.raw())?;
-    if summary.def_count != 1 || summary.use_count != 1 {
+    if summary.defs.len() != 1 || summary.uses.len() != 1 {
         return None;
     }
-    match summary.def_inst.as_ref()?.operands.as_slice() {
+    let def_inst = machine_inst_at(function, summary.defs[0])?;
+    match def_inst.operands.as_slice() {
         [
             MachineOperand::Reg(MachineReg::Virt(dst)),
             MachineOperand::Imm(_),
         ] if *dst == vreg
             && matches!(
-                summary.def_inst.as_ref()?.opcode,
+                def_inst.opcode,
                 MachineOpcode::Pseudo(PseudoOpcode::LoadImm)
             ) =>
         {
-            summary.def_inst.clone()
+            Some(def_inst.clone())
         }
         _ => None,
     }

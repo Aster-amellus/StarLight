@@ -13,6 +13,51 @@ pub enum MachineRegAccess {
     FixedDef(PhysReg),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct MachineInstLocation {
+    pub(super) block: MachineBlockId,
+    pub(super) index: usize,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct MachineVRegSummary {
+    pub(super) defs: Vec<MachineInstLocation>,
+    pub(super) uses: Vec<MachineInstLocation>,
+}
+
+pub(super) fn summarize_machine_vregs(
+    function: &MachineFunction,
+) -> BTreeMap<u32, MachineVRegSummary> {
+    let mut summaries = BTreeMap::<u32, MachineVRegSummary>::new();
+    for (block, data) in function.blocks.iter() {
+        for (index, inst) in data.insts.iter().enumerate() {
+            let location = MachineInstLocation { block, index };
+            for access in collect_inst_accesses(inst) {
+                match access {
+                    MachineRegAccess::Use(vreg) => {
+                        summaries.entry(vreg.raw()).or_default().uses.push(location);
+                    }
+                    MachineRegAccess::Def(vreg) => {
+                        summaries.entry(vreg.raw()).or_default().defs.push(location);
+                    }
+                    MachineRegAccess::FixedUse(_) | MachineRegAccess::FixedDef(_) => {}
+                }
+            }
+        }
+    }
+    summaries
+}
+
+pub(super) fn machine_inst_at(
+    function: &MachineFunction,
+    location: MachineInstLocation,
+) -> Option<&MachineInst> {
+    function
+        .blocks
+        .get(location.block)
+        .and_then(|block| block.insts.get(location.index))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachineBlockLiveness {
     pub uses: BTreeSet<u32>,

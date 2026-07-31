@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::cfg::MachineCfgFacts;
-use super::liveness::{analyze_machine_liveness, collect_inst_accesses};
+use super::liveness::{
+    MachineVRegSummary, analyze_machine_liveness, collect_inst_accesses, summarize_machine_vregs,
+};
 use super::regalloc::estimate_machine_block_frequency;
 use super::target::INT_ALLOCATABLE_GREEDY;
 
@@ -568,8 +570,7 @@ fn zero_jump(target: MachineBlockId) -> MachineInst {
 }
 
 pub fn combine_machine_producer_copies(function: &mut MachineFunction) -> MachineCombineStats {
-    let uses = count_vreg_uses(function);
-    let defs = count_vreg_defs(function);
+    let summaries = summarize_machine_vregs(function);
     let classes = function
         .vregs
         .iter()
@@ -580,7 +581,7 @@ pub fn combine_machine_producer_copies(function: &mut MachineFunction) -> Machin
     for (_, block) in function.blocks.iter_mut() {
         let mut index = 0usize;
         while index + 1 < block.insts.len() {
-            if let Some(dst) = foldable_producer_copy(&classes, &block.insts, index, &uses, &defs) {
+            if let Some(dst) = foldable_producer_copy(&classes, &block.insts, index, &summaries) {
                 if let Some(operand) = block.insts[index].operands.first_mut() {
                     *operand = MachineOperand::reg(dst);
                 }
@@ -805,8 +806,7 @@ fn foldable_producer_copy(
     classes: &[RegClass],
     insts: &[MachineInst],
     index: usize,
-    uses: &[usize],
-    defs: &[usize],
+    summaries: &BTreeMap<u32, MachineVRegSummary>,
 ) -> Option<MachineReg> {
     let producer = insts.get(index)?;
     let copy = insts.get(index + 1)?;
@@ -829,10 +829,11 @@ fn foldable_producer_copy(
     let MachineReg::Virt(src_vreg) = copy_src else {
         return None;
     };
-    if defs.get(src_vreg.raw() as usize).copied().unwrap_or(0) != 1
-        || uses.get(src_vreg.raw() as usize).copied().unwrap_or(0) != 1
+    if summaries
+        .get(&src_vreg.raw())
+        .is_none_or(|summary| summary.defs.len() != 1 || summary.uses.len() != 1)
         || reg_class(classes, *copy_dst)? != producer_class
-        || !copy_destination_is_single_def_vreg_or_phys(*copy_dst, defs)
+        || !copy_destination_is_single_def_vreg_or_phys(*copy_dst, summaries)
     {
         return None;
     }
@@ -1076,43 +1077,16 @@ fn collect_physical_operand(operand: &MachineOperand, regs: &mut Vec<PhysReg>) {
     }
 }
 
-fn copy_destination_is_single_def_vreg_or_phys(reg: MachineReg, defs: &[usize]) -> bool {
+fn copy_destination_is_single_def_vreg_or_phys(
+    reg: MachineReg,
+    summaries: &BTreeMap<u32, MachineVRegSummary>,
+) -> bool {
     match reg {
         MachineReg::Phys(_) => true,
-        MachineReg::Virt(vreg) => defs.get(vreg.raw() as usize).copied().unwrap_or(0) == 1,
+        MachineReg::Virt(vreg) => summaries
+            .get(&vreg.raw())
+            .is_some_and(|summary| summary.defs.len() == 1),
     }
-}
-
-fn count_vreg_uses(function: &MachineFunction) -> Vec<usize> {
-    let mut uses = vec![0usize; function.vregs.len()];
-    for (_, block) in function.blocks.iter() {
-        for inst in &block.insts {
-            for (index, role) in inst.operand_roles() {
-                if role == OperandRole::Use {
-                    if let MachineOperand::Reg(MachineReg::Virt(vreg)) = &inst.operands[index] {
-                        uses[vreg.raw() as usize] += 1;
-                    }
-                }
-            }
-        }
-    }
-    uses
-}
-
-fn count_vreg_defs(function: &MachineFunction) -> Vec<usize> {
-    let mut defs = vec![0usize; function.vregs.len()];
-    for (_, block) in function.blocks.iter() {
-        for inst in &block.insts {
-            for (index, role) in inst.operand_roles() {
-                if role == OperandRole::Def {
-                    if let MachineOperand::Reg(MachineReg::Virt(vreg)) = &inst.operands[index] {
-                        defs[vreg.raw() as usize] += 1;
-                    }
-                }
-            }
-        }
-    }
-    defs
 }
 
 fn rewritable_producer_class(inst: &MachineInst) -> Option<RegClass> {

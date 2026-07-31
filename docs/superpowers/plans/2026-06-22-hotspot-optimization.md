@@ -1304,6 +1304,25 @@ inputs pass. Relative to the direct baseline, all 60 final assemblies are
 byte-identical. Production Rust falls from `49,425` to `49,290` `cloc` code
 lines.
 
+## Machine Def/Use Fact Ownership
+
+The long-range baseline remains `regional/main@8aa3a3e`; the direct baseline
+is `f4bf5cc refactor(machine): centralize operand roles`.
+
+Loop-cursor elimination and Machine LICM previously built identical virtual
+register definition/use location tables, spill rewriting built a third
+count-and-unique-definition variant, and producer-copy folding scanned the
+function twice more for separate counts. Liveness now owns one location-based
+summary. All four consumers derive counts, unique definitions, and instruction
+lookups from that same fact. Loop-cursor discovery also consumes
+`MachineCfgFacts`; its CFG-preserving rewrite reuses one predecessor map rather
+than rebuilding it for every self-loop.
+
+The complete Rust suite and verifier-enabled compilation of all 60 performance
+inputs pass. Relative to the direct baseline, all 60 final assemblies are
+byte-identical. Production Rust falls from `49,290` to `49,207` `cloc` code
+lines.
+
 ## Global Validation Matrix
 
 Run these before claiming any stage complete:

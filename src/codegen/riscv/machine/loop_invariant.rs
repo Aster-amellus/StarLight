@@ -2,13 +2,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::cfg::MachineCfgFacts;
 use super::liveness::{
-    MachineRegisterPressure, analyze_machine_liveness, block_register_pressure,
-    collect_inst_accesses,
+    MachineInstLocation as InstLocation, MachineRegisterPressure,
+    MachineVRegSummary as VRegSummary, analyze_machine_liveness, block_register_pressure,
+    summarize_machine_vregs as summarize_vregs,
 };
 use super::target::INT_ALLOCATABLE_GREEDY;
 use super::{
     MachineBlockId, MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg,
-    MachineRegAccess, MachineVRegId, PseudoOpcode, RegClass, RvOpcode,
+    MachineVRegId, PseudoOpcode, RegClass, RvOpcode,
 };
 
 /// Keep two integer registers outside the locally estimated peak. This is a
@@ -31,12 +32,6 @@ pub struct MachineLoopInvariantStats {
     pub rejected_external_use: usize,
     pub rejected_use_order: usize,
     pub rejected_pressure: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct InstLocation {
-    block: MachineBlockId,
-    index: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,12 +61,6 @@ impl MachineLoopRegion {
         }
         blocks
     }
-}
-
-#[derive(Debug, Default)]
-struct VRegSummary {
-    defs: Vec<InstLocation>,
-    uses: Vec<InstLocation>,
 }
 
 /// Hoist selected loop-invariant integer producers from canonical Machine loops
@@ -443,27 +432,6 @@ fn defines_candidate(inst: &MachineInst, candidate: LoopInvariantCandidate) -> b
                 )
         }
     }
-}
-
-fn summarize_vregs(function: &MachineFunction) -> BTreeMap<u32, VRegSummary> {
-    let mut summaries = BTreeMap::<u32, VRegSummary>::new();
-    for (block, block_data) in function.blocks.iter() {
-        for (index, inst) in block_data.insts.iter().enumerate() {
-            let location = InstLocation { block, index };
-            for access in collect_inst_accesses(inst) {
-                match access {
-                    MachineRegAccess::Use(vreg) => {
-                        summaries.entry(vreg.raw()).or_default().uses.push(location);
-                    }
-                    MachineRegAccess::Def(vreg) => {
-                        summaries.entry(vreg.raw()).or_default().defs.push(location);
-                    }
-                    MachineRegAccess::FixedUse(_) | MachineRegAccess::FixedDef(_) => {}
-                }
-            }
-        }
-    }
-    summaries
 }
 
 fn machine_loop_region(
