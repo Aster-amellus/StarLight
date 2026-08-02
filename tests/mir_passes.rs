@@ -3639,6 +3639,33 @@ fn loop_address_strength_does_not_reuse_grouped_cursor_output() {
 }
 
 #[test]
+fn loop_address_strength_projects_reused_grouped_cursor_pressure() {
+    let mut program = pointer_nested_interleaved_address_result_cowalk_program(8);
+    let mut pass = LoopStrengthReduce;
+    let mut ctx = MirPassContext::default();
+
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        ctx.stats.counter(
+            "loop-reduce",
+            "optional_cursor_candidates_rejected_pressure"
+        ),
+        0,
+        "reused address results already live together must not be charged as four new cursors: {:#?}",
+        ctx.stats
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-reduce", "paired_nested_cowalk_candidates_retained"),
+        4
+    );
+    assert!(verify_mir_program(&program).is_ok());
+}
+
+#[test]
 fn loop_address_strength_keeps_one_single_use_deref_stream_unreduced() {
     let mut program = pointer_nested_cowalk_program(1);
     let mut pass = LoopStrengthReduce;
@@ -5491,7 +5518,7 @@ fn exact_trip_unroll_candidate_program(
 }
 
 #[test]
-fn simple_loop_unroll_builds_exact_runtime_tail() {
+fn simple_loop_unroll_keeps_dynamic_trip_loop_scalar_in_o1() {
     let mut program = match build_mir(
         r#"
         int values[16];
@@ -5515,41 +5542,47 @@ fn simple_loop_unroll_builds_exact_runtime_tail() {
     }
 
     let function = &program.functions[0];
-    let pair_limit = function
-        .locals
-        .iter()
-        .find_map(|(local, declaration)| {
-            (declaration.name.as_deref() == Some(".unroll.pair_limit")).then_some(local)
-        })
-        .unwrap_or_else(|| panic!("O1 did not build the factor-two loop guard"));
-    assert!(function.blocks.iter().any(|(_, block)| {
-        block.statements.iter().any(|statement| {
-            matches!(
-                statement,
-                Statement::Assign {
-                    place: Place::Local(local),
-                    rvalue: Rvalue::Binary {
-                        op: MirBinaryOp::Sub,
-                        ..
-                    },
-                } if *local == pair_limit
-            )
-        }) && block.statements.iter().any(|statement| {
-            matches!(
-                statement,
-                Statement::Assign {
-                    rvalue: Rvalue::Binary {
-                        op: MirBinaryOp::Lt,
-                        rhs,
-                        ..
-                    },
-                    ..
-                } if operand_is_local(rhs, pair_limit)
-            )
-        })
+    assert!(!function.locals.iter().any(|(_, declaration)| {
+        declaration
+            .name
+            .as_deref()
+            .is_some_and(|name| name.starts_with(".unroll."))
     }));
     if let Err(error) = verify_mir_program(&program) {
         panic!("invalid MIR after simple loop unroll: {error}");
+    }
+}
+
+#[test]
+fn simple_loop_unroll_preserves_runtime_guard_live_out_on_scalar_loop() {
+    let (mut program, _, condition, _) = exact_trip_unroll_candidate_program(8, 0);
+    let bound = push_param_i32_local(&mut program.functions[0].locals, "bound");
+    let Some(Statement::Assign {
+        rvalue: Rvalue::Binary { rhs, .. },
+        ..
+    }) = test_block_mut(&mut program.functions[0], 1)
+        .statements
+        .first_mut()
+    else {
+        panic!("missing runtime counted-loop comparison");
+    };
+    *rhs = copy_local(bound);
+
+    let mut pass = SimpleLoopUnroll;
+    let mut ctx = MirPassContext::default();
+    let original_blocks = program.functions[0].blocks.len();
+    if let Err(error) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("runtime scalar-loop preservation failed: {error}");
+    }
+
+    assert_eq!(ctx.stats.counter("simple-loop-unroll", "loops_unrolled"), 0);
+    assert_eq!(program.functions[0].blocks.len(), original_blocks);
+    assert!(matches!(
+        test_block(&program.functions[0], 1).terminator,
+        Terminator::SwitchBool { ref discr, .. } if operand_is_local(discr, condition)
+    ));
+    if let Err(error) = verify_mir_program(&program) {
+        panic!("invalid MIR after repairing runtime guard live-out: {error}");
     }
 }
 
@@ -5564,11 +5597,6 @@ fn simple_loop_unroll_fully_unrolls_exact_five_trip_loop_and_restores_live_outs(
     }
 
     assert_eq!(ctx.stats.counter("simple-loop-unroll", "full_unrolls"), 1);
-    assert_eq!(
-        ctx.stats
-            .counter("simple-loop-unroll", "factor_two_unrolls"),
-        0
-    );
     let header = test_block(&program.functions[0], 1);
     assert_eq!(
         header.statements.len(),
@@ -5610,6 +5638,47 @@ fn simple_loop_unroll_fully_unrolls_exact_five_trip_loop_and_restores_live_outs(
 }
 
 #[test]
+fn simple_loop_unroll_eliminates_large_exact_single_trip_loop_without_cloning() {
+    let (mut program, _, _, body_statements) = exact_trip_unroll_candidate_program(1, 32);
+    let bound = push_i32_local(&mut program.functions[0].locals, "bound");
+    test_block_mut(&mut program.functions[0], 0)
+        .statements
+        .push(assign_i32(bound, 1));
+    let Some(Statement::Assign {
+        rvalue: Rvalue::Binary { rhs, .. },
+        ..
+    }) = test_block_mut(&mut program.functions[0], 1)
+        .statements
+        .first_mut()
+    else {
+        panic!("missing counted-loop comparison");
+    };
+    *rhs = copy_local(bound);
+    assert!(body_statements > 14);
+    let mut pass = SimpleLoopUnroll;
+    let mut ctx = MirPassContext::default();
+    if let Err(error) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("large single-trip loop elimination failed: {error}");
+    }
+
+    assert_eq!(ctx.stats.counter("simple-loop-unroll", "full_unrolls"), 1);
+    let header = test_block(&program.functions[0], 1);
+    assert_eq!(
+        header.statements.len(),
+        body_statements + 1,
+        "the body must move once and retain the final false guard value"
+    );
+    assert!(matches!(
+        header.terminator,
+        Terminator::Goto(target) if target == BasicBlockId::from_raw(3)
+    ));
+    assert!(test_block(&program.functions[0], 2).statements.is_empty());
+    if let Err(error) = verify_mir_program(&program) {
+        panic!("invalid MIR after large single-trip loop elimination: {error}");
+    }
+}
+
+#[test]
 fn simple_loop_unroll_preserves_zero_trip_entry_outputs() {
     let (mut program, induction, condition, _) = exact_trip_unroll_candidate_program(0, 0);
     let mut pass = SimpleLoopUnroll;
@@ -5647,7 +5716,7 @@ fn simple_loop_unroll_rejects_over_limit_or_observable_guard_full_unroll() {
     let mut pass = SimpleLoopUnroll;
     let mut ctx = MirPassContext::default();
     if let Err(error) = pass.run_with_context(&mut program, &mut ctx) {
-        panic!("factor-two trip-limit fallback failed: {error}");
+        panic!("over-limit scalar fallback failed: {error}");
     }
 
     assert_eq!(ctx.stats.counter("simple-loop-unroll", "full_unrolls"), 0);
@@ -5656,17 +5725,13 @@ fn simple_loop_unroll_rejects_over_limit_or_observable_guard_full_unroll() {
             .counter("simple-loop-unroll", "rejected_full_unroll_trip_count"),
         1
     );
-    assert_eq!(
-        ctx.stats
-            .counter("simple-loop-unroll", "factor_two_unrolls"),
-        1
-    );
-    assert!(
-        program.functions[0]
-            .locals
-            .iter()
-            .any(|(_, local)| { local.name.as_deref() == Some(".unroll.pair_limit") })
-    );
+    assert_eq!(ctx.stats.counter("simple-loop-unroll", "loops_unrolled"), 0);
+    assert!(!program.functions[0].locals.iter().any(|(_, local)| {
+        local
+            .name
+            .as_deref()
+            .is_some_and(|name| name.starts_with(".unroll."))
+    }));
 
     let (mut observable, _, condition, _) = exact_trip_unroll_candidate_program(5, 0);
     let pointer = observable.functions[0]
@@ -5688,27 +5753,20 @@ fn simple_loop_unroll_rejects_over_limit_or_observable_guard_full_unroll() {
     }
     assert_eq!(ctx.stats.counter("simple-loop-unroll", "full_unrolls"), 0);
     assert_eq!(
-        ctx.stats.counter(
-            "simple-loop-unroll",
-            "rejected_full_unroll_observable_state"
-        ),
-        1
-    );
-    assert_eq!(
         ctx.stats
-            .counter("simple-loop-unroll", "factor_two_unrolls"),
+            .counter("simple-loop-unroll", "rejected_legality_or_shape"),
         1
     );
 }
 
 #[test]
-fn simple_loop_unroll_keeps_factor_two_fallback_above_full_statement_budget() {
+fn simple_loop_unroll_keeps_scalar_loop_above_full_statement_budget() {
     let (mut program, _, _, body_statements) = exact_trip_unroll_candidate_program(5, 6);
     assert_eq!(body_statements, 11);
     let mut pass = SimpleLoopUnroll;
     let mut ctx = MirPassContext::default();
     if let Err(error) = pass.run_with_context(&mut program, &mut ctx) {
-        panic!("factor-two pressure fallback failed: {error}");
+        panic!("statement-budget scalar fallback failed: {error}");
     }
 
     assert_eq!(ctx.stats.counter("simple-loop-unroll", "full_unrolls"), 0);
@@ -5719,11 +5777,13 @@ fn simple_loop_unroll_keeps_factor_two_fallback_above_full_statement_budget() {
         ),
         1
     );
-    assert_eq!(
-        ctx.stats
-            .counter("simple-loop-unroll", "factor_two_unrolls"),
-        1
-    );
+    assert_eq!(ctx.stats.counter("simple-loop-unroll", "loops_unrolled"), 0);
+    assert!(!program.functions[0].locals.iter().any(|(_, local)| {
+        local
+            .name
+            .as_deref()
+            .is_some_and(|name| name.starts_with(".unroll."))
+    }));
 }
 
 #[test]
@@ -5749,12 +5809,12 @@ fn simple_loop_unroll_rejects_loop_with_call() {
         panic!("O1 failed for call-loop fixture: {error}");
     }
 
-    assert!(
-        !program.functions[0]
-            .locals
-            .iter()
-            .any(|(_, local)| { local.name.as_deref() == Some(".unroll.pair_limit") })
-    );
+    assert!(!program.functions[0].locals.iter().any(|(_, local)| {
+        local
+            .name
+            .as_deref()
+            .is_some_and(|name| name.starts_with(".unroll."))
+    }));
     if let Err(error) = verify_mir_program(&program) {
         panic!("invalid MIR after rejecting call loop: {error}");
     }
@@ -8932,6 +8992,154 @@ fn inline_recursive_guards_bypasses_direct_base_returns() {
     // The non-base edge retains one residual call; only the proven direct
     // base-return edges bypass it.
     assert_eq!(self_call_count(function, recursive), 1);
+    let direct_equality_guards = function
+        .blocks
+        .iter()
+        .filter(|(_, block)| {
+            matches!(
+                &block.terminator,
+                Terminator::SwitchInt { cases, .. }
+                    if cases.len() == 1 && cases[0].value == -1
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(direct_equality_guards.len(), 1);
+    assert!(
+        direct_equality_guards[0]
+            .1
+            .statements
+            .iter()
+            .all(|statement| {
+                !matches!(
+                    statement,
+                    Statement::Assign {
+                        rvalue: Rvalue::Binary {
+                            op: MirBinaryOp::Eq | MirBinaryOp::Ne,
+                            ..
+                        },
+                        ..
+                    }
+                )
+            })
+    );
+}
+
+#[test]
+fn inline_recursive_guards_preserves_ne_constant_side_and_targets() {
+    let (mut program, _, _, result) = recursive_guard_test_program(0, 16, true);
+    let Some(result) = result else {
+        panic!("missing recursive test result");
+    };
+    let bit = local_named(&program.functions[0], "bit");
+    let Statement::Assign { rvalue, .. } =
+        &mut test_block_mut(&mut program.functions[0], 0).statements[0]
+    else {
+        panic!("missing recursive entry comparison");
+    };
+    *rvalue = binary_i32(MirBinaryOp::Ne, const_i32(-1), copy_local(bit));
+
+    let mut pass = InlineRecursiveGuards;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    let Some((case_target, default_target)) = function.blocks.iter().find_map(|(_, block)| {
+        let Terminator::SwitchInt {
+            cases,
+            default_target,
+            ..
+        } = &block.terminator
+        else {
+            return None;
+        };
+        (cases.len() == 1 && cases[0].value == -1).then_some((cases[0].target, *default_target))
+    }) else {
+        panic!("missing direct inequality guard");
+    };
+    assert_ne!(case_target, default_target);
+    assert!(
+        test_block(function, default_target.raw())
+            .statements
+            .iter()
+            .any(|statement| {
+                matches!(
+                    statement,
+                    Statement::Assign {
+                        place: Place::Local(destination),
+                        rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(7))),
+                    } if *destination == result
+                )
+            })
+    );
+}
+
+#[test]
+fn inline_recursive_guards_keeps_direct_guard_value_with_later_use() {
+    let (mut program, _, _, _) = recursive_guard_test_program(0, 16, false);
+    let bit_is_base = local_named(&program.functions[0], "bit_is_base");
+    let next_left = local_named(&program.functions[0], "next_left");
+    let Statement::Assign { rvalue, .. } =
+        &mut test_block_mut(&mut program.functions[0], 1).statements[0]
+    else {
+        panic!("missing recursive range setup");
+    };
+    *rvalue = binary_i32(MirBinaryOp::Add, copy_local(bit_is_base), const_i32(1));
+
+    let mut pass = InlineRecursiveGuards;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    let Some((_, direct_guard)) = function.blocks.iter().find(|(_, block)| {
+        matches!(
+            &block.terminator,
+            Terminator::SwitchInt { cases, .. }
+                if cases.len() == 1 && cases[0].value == -1
+        )
+    }) else {
+        panic!("missing direct equality guard");
+    };
+    let retained_result = direct_guard.statements.iter().find_map(|statement| {
+        let Statement::Assign {
+            place: Place::Local(local),
+            rvalue:
+                Rvalue::Binary {
+                    op: MirBinaryOp::Eq,
+                    ..
+                },
+        } = statement
+        else {
+            return None;
+        };
+        Some(*local)
+    });
+    let Some(retained_result) = retained_result else {
+        panic!("missing retained multi-use comparison");
+    };
+    assert_ne!(retained_result, bit_is_base);
+    assert_ne!(retained_result, next_left);
+    assert!(function.blocks.iter().any(|(_, block)| {
+        block.statements.iter().any(|statement| {
+            matches!(
+                statement,
+                Statement::Assign {
+                    rvalue: Rvalue::Binary {
+                        lhs: Operand::Copy(place),
+                        ..
+                    },
+                    ..
+                } if place.as_ref() == &Place::Local(retained_result)
+            )
+        })
+    }));
 }
 
 #[test]
@@ -10746,6 +10954,113 @@ fn reuse_update_store_address_introduces_address_temp() {
 }
 
 #[test]
+fn reuse_update_store_address_follows_a_short_scalar_update_chain() {
+    let mut locals = Arena::new();
+    let index = push_i32_local(&mut locals, "i");
+    let product = push_temp_i32_local(&mut locals, "product");
+    let value = push_temp_i32_local(&mut locals, "value");
+    let indexed = indexed_global_place(index);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(product),
+                rvalue: binary_i32(
+                    MirBinaryOp::Mul,
+                    Operand::Copy(Box::new(indexed.clone())),
+                    const_i32(2),
+                ),
+            },
+            Statement::Assign {
+                place: Place::Local(value),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(product), const_i32(3)),
+            },
+            Statement::Assign {
+                place: indexed.clone(),
+                rvalue: Rvalue::Use(copy_local(value)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(value))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = ReuseUpdateStoreAddress;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let addr = LocalId::from_raw(3);
+    let block = test_block(&program.functions[0], 0);
+    assert_eq!(block.statements.len(), 4);
+    assert_eq!(
+        block.statements[0],
+        Statement::Assign {
+            place: Place::Local(addr),
+            rvalue: Rvalue::AddressOf(indexed),
+        }
+    );
+    assert!(matches!(
+        &block.statements[1],
+        Statement::Assign {
+            place: Place::Local(destination),
+            rvalue: Rvalue::Binary {
+                lhs: Operand::Copy(place),
+                ..
+            },
+        } if *destination == product && place.as_ref() == &Place::Deref(addr)
+    ));
+    assert!(matches!(
+        &block.statements[3],
+        Statement::Store {
+            address,
+            value: stored,
+            ty: ScalarType::I32,
+        } if *address == copy_local(addr) && *stored == copy_local(value)
+    ));
+}
+
+#[test]
+fn reuse_update_store_address_rejects_changed_index_between_load_and_store() {
+    let mut locals = Arena::new();
+    let index = push_i32_local(&mut locals, "i");
+    let value = push_temp_i32_local(&mut locals, "value");
+    let indexed = indexed_global_place(index);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(value),
+                rvalue: Rvalue::Use(Operand::Copy(Box::new(indexed.clone()))),
+            },
+            Statement::Assign {
+                place: Place::Local(index),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(index), const_i32(1)),
+            },
+            Statement::Assign {
+                place: indexed,
+                rvalue: Rvalue::Use(copy_local(value)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(value))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let before = test_block(&program.functions[0], 0).statements.clone();
+    let mut pass = ReuseUpdateStoreAddress;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        test_block(&program.functions[0], 0).statements,
+        before,
+        "forming the address before an index update would change the stored element"
+    );
+}
+
+#[test]
 fn o1_folds_const_temp_branch_and_removes_dead_temp_assignment() {
     let mut locals = Arena::new();
     let temp = push_temp_i32_local(&mut locals, "cond");
@@ -11664,6 +11979,218 @@ fn licm_does_not_hoist_global_reads() {
             rvalue: binary_i32(MirBinaryOp::Add, copy_global(global), const_i32(1)),
         }
     );
+}
+
+#[test]
+fn materialize_repeated_loads_reuses_direct_deref_in_one_expression() {
+    let mut locals = Arena::new();
+    let pointer = push_temp_pointer_local(&mut locals, "pointer");
+    let product = push_temp_i32_local(&mut locals, "product");
+    let global = SymbolId::from_raw(1);
+    let load = Place::Deref(pointer);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(pointer),
+                rvalue: Rvalue::AddressOf(Place::Global(global)),
+            },
+            Statement::Assign {
+                place: Place::Local(product),
+                rvalue: binary_i32(
+                    MirBinaryOp::Mul,
+                    copy_place(load.clone()),
+                    copy_place(load.clone()),
+                ),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(product))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = DominatedLoadCse;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(ctx.stats.counter("dominated-load-cse", "load_reuses"), 1);
+    let block = test_block(&program.functions[0], 0);
+    let materialized = block
+        .statements
+        .iter()
+        .find_map(|statement| match statement {
+            Statement::Assign {
+                place: Place::Local(local),
+                rvalue: Rvalue::Use(Operand::Copy(place)),
+            } if place.as_ref() == &load => Some(*local),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing materialized direct dereference"));
+    assert!(matches!(
+        block.statements.last(),
+        Some(Statement::Assign {
+            place: Place::Local(local),
+            rvalue: Rvalue::Binary { lhs, rhs, .. },
+        }) if *local == product
+            && lhs == &copy_local(materialized)
+            && rhs == &copy_local(materialized)
+    ));
+}
+
+#[test]
+fn materialize_repeated_loads_reuses_direct_deref_in_dominated_branch() {
+    let mut locals = Arena::new();
+    let pointer = push_temp_pointer_local(&mut locals, "pointer");
+    let condition = push_temp_i32_local(&mut locals, "condition");
+    let value = push_temp_i32_local(&mut locals, "value");
+    let global = SymbolId::from_raw(1);
+    let load = Place::Deref(pointer);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(pointer),
+                rvalue: Rvalue::AddressOf(Place::Global(global)),
+            },
+            Statement::Assign {
+                place: Place::Local(condition),
+                rvalue: binary_i32(MirBinaryOp::Lt, copy_place(load.clone()), const_i32(10)),
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(condition),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(value),
+            rvalue: Rvalue::Use(copy_place(load.clone())),
+        }],
+        terminator: Terminator::Return(Some(copy_local(value))),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(const_i32(0))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = DominatedLoadCse;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(ctx.stats.counter("dominated-load-cse", "load_reuses"), 1);
+    let entry = test_block(&program.functions[0], 0);
+    let materialized = entry
+        .statements
+        .iter()
+        .find_map(|statement| match statement {
+            Statement::Assign {
+                place: Place::Local(local),
+                rvalue: Rvalue::Use(Operand::Copy(place)),
+            } if place.as_ref() == &load => Some(*local),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing materialized direct dereference"));
+    assert!(matches!(
+        &test_block(&program.functions[0], 1).statements[0],
+        Statement::Assign {
+            place: Place::Local(local),
+            rvalue: Rvalue::Use(operand),
+        } if *local == value && operand == &copy_local(materialized)
+    ));
+}
+
+#[test]
+fn materialize_repeated_loads_does_not_reuse_direct_deref_across_may_alias_store() {
+    let mut locals = Arena::new();
+    let pointer = push_temp_pointer_local(&mut locals, "pointer");
+    let first = push_temp_i32_local(&mut locals, "first");
+    let second = push_temp_i32_local(&mut locals, "second");
+    let global = SymbolId::from_raw(1);
+    let load = Place::Deref(pointer);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(pointer),
+                rvalue: Rvalue::AddressOf(Place::Global(global)),
+            },
+            Statement::Assign {
+                place: Place::Local(first),
+                rvalue: Rvalue::Use(copy_place(load.clone())),
+            },
+            Statement::Store {
+                address: copy_local(pointer),
+                value: const_i32(9),
+                ty: ScalarType::I32,
+            },
+            Statement::Assign {
+                place: Place::Local(second),
+                rvalue: Rvalue::Use(copy_place(load)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(second))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = DominatedLoadCse;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(ctx.stats.counter("dominated-load-cse", "load_reuses"), 0);
+}
+
+#[test]
+fn materialize_repeated_loads_does_not_reuse_direct_deref_after_pointer_redefinition() {
+    let mut locals = Arena::new();
+    let pointer = push_temp_pointer_local(&mut locals, "pointer");
+    let first = push_temp_i32_local(&mut locals, "first");
+    let second = push_temp_i32_local(&mut locals, "second");
+    let global_a = SymbolId::from_raw(1);
+    let global_b = SymbolId::from_raw(2);
+    let load = Place::Deref(pointer);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(pointer),
+                rvalue: Rvalue::AddressOf(Place::Global(global_a)),
+            },
+            Statement::Assign {
+                place: Place::Local(first),
+                rvalue: Rvalue::Use(copy_place(load.clone())),
+            },
+            Statement::Assign {
+                place: Place::Local(pointer),
+                rvalue: Rvalue::AddressOf(Place::Global(global_b)),
+            },
+            Statement::Assign {
+                place: Place::Local(second),
+                rvalue: Rvalue::Use(copy_place(load)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(second))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = DominatedLoadCse;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(ctx.stats.counter("dominated-load-cse", "load_reuses"), 0);
 }
 
 #[test]
@@ -13110,6 +13637,42 @@ fn pointer_nested_address_result_cowalk_program() -> (MirProgram, LocalId) {
             ty: ScalarType::I32,
         });
     (program, addresses[0])
+}
+
+fn pointer_nested_interleaved_address_result_cowalk_program(
+    pressure_local_count: usize,
+) -> MirProgram {
+    let mut program = pointer_nested_cowalk_program_with_pressure(4, pressure_local_count);
+    let function = &mut program.functions[0];
+    let i = local_named(function, "i");
+    let j = local_named(function, "j");
+    let sum = local_named(function, "sum");
+    let bases = (0..4)
+        .map(|index| local_named(function, &format!("base{index}")))
+        .collect::<Vec<_>>();
+    let addresses = (0..4)
+        .map(|index| push_temp_pointer_local(&mut function.locals, &format!("address{index}")))
+        .collect::<Vec<_>>();
+    let induction_updates = test_block(function, 4).statements[4..].to_vec();
+    let mut body = bases
+        .into_iter()
+        .zip(addresses.iter().copied())
+        .map(|(base, address)| Statement::Assign {
+            place: Place::Local(address),
+            rvalue: Rvalue::AddressOf(indexed_pointer_row_place(base, i, j)),
+        })
+        .collect::<Vec<_>>();
+    body.extend(addresses.into_iter().map(|address| Statement::Assign {
+        place: Place::Local(sum),
+        rvalue: binary_i32(
+            MirBinaryOp::Add,
+            copy_local(sum),
+            copy_place(Place::Deref(address)),
+        ),
+    }));
+    body.extend(induction_updates);
+    test_block_mut(function, 4).statements = body;
+    program
 }
 
 fn pointer_nested_cowalk_program_with_pressure(

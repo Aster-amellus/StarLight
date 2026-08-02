@@ -34,6 +34,8 @@ pub mod loop_branch_reduction_jam;
 pub mod loop_branchless_reduction;
 #[path = "loop/carried_store_forwarding.rs"]
 pub mod loop_carried_store_forwarding;
+#[path = "loop/domain_partition.rs"]
+pub mod loop_domain_partition;
 pub mod loop_global;
 pub mod loop_group;
 pub mod loop_overwrite;

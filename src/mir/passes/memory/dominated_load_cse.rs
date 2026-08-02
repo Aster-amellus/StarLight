@@ -48,6 +48,7 @@ struct RewriteStats {
 struct LoadContext<'a> {
     location: MemoryLocation,
     global_scalars: &'a BTreeMap<u32, ScalarType>,
+    deref_scalars: &'a [Option<ScalarType>],
     alias: &'a AliasFacts,
     memory: &'a MemorySsaLite,
 }
@@ -104,6 +105,14 @@ fn cse_function(
     if !memory.is_complete() {
         return Ok(ChangeSet::none());
     }
+    let deref_scalars = function
+        .locals
+        .iter()
+        .map(|(_, declaration)| match declaration.ty {
+            MirType::Pointer { pointee } => Some(pointee),
+            MirType::Void | MirType::I32 | MirType::F32 => None,
+        })
+        .collect::<Vec<_>>();
 
     let children = dominator_children(function, analyses.dom());
     let loop_defs = loop_definition_counts(function, analyses)?;
@@ -113,6 +122,7 @@ fn cse_function(
         function.entry,
         &children,
         global_scalars,
+        &deref_scalars,
         analyses.alias(),
         memory,
         &loop_defs,
@@ -132,6 +142,7 @@ fn cse_function(
         function.entry,
         &children,
         global_scalars,
+        &deref_scalars,
         analyses.alias(),
         memory,
         &loop_defs,
@@ -184,6 +195,7 @@ fn discover_reuses(
     block_id: BasicBlockId,
     children: &[Vec<BasicBlockId>],
     global_scalars: &BTreeMap<u32, ScalarType>,
+    deref_scalars: &[Option<ScalarType>],
     alias: &AliasFacts,
     memory: &MemorySsaLite,
     loop_defs: &HashMap<BasicBlockId, HashMap<LocalId, usize>>,
@@ -202,6 +214,7 @@ fn discover_reuses(
                 index,
             },
             global_scalars,
+            deref_scalars,
             alias,
             memory,
         };
@@ -221,6 +234,7 @@ fn discover_reuses(
             block: block_id.raw(),
         },
         global_scalars,
+        deref_scalars,
         alias,
         memory,
     };
@@ -245,6 +259,7 @@ fn discover_reuses(
             *child,
             children,
             global_scalars,
+            deref_scalars,
             alias,
             memory,
             loop_defs,
@@ -299,6 +314,7 @@ fn rewrite_dominator_subtree(
     block_id: BasicBlockId,
     children: &[Vec<BasicBlockId>],
     global_scalars: &BTreeMap<u32, ScalarType>,
+    deref_scalars: &[Option<ScalarType>],
     alias: &AliasFacts,
     memory: &MemorySsaLite,
     loop_defs: &HashMap<BasicBlockId, HashMap<LocalId, usize>>,
@@ -330,6 +346,7 @@ fn rewrite_dominator_subtree(
                     index,
                 },
                 global_scalars,
+                deref_scalars,
                 alias,
                 memory,
             },
@@ -355,6 +372,7 @@ fn rewrite_dominator_subtree(
                     block: block_id.raw(),
                 },
                 global_scalars,
+                deref_scalars,
                 alias,
                 memory,
             },
@@ -386,6 +404,7 @@ fn rewrite_dominator_subtree(
             *child,
             children,
             global_scalars,
+            deref_scalars,
             alias,
             memory,
             loop_defs,
@@ -440,13 +459,26 @@ fn exact_load(
 ) -> Option<(LoadKey, ScalarType, Vec<LocalId>)> {
     let scalar = match place {
         Place::Global(symbol) => context.global_scalars.get(&symbol.raw()).copied()?,
+        Place::Deref(local) if kind == CopyLoadKind::OperandCopy => context
+            .deref_scalars
+            .get(local.raw() as usize)
+            .copied()
+            .flatten()?,
         Place::Index { element, .. } if kind == CopyLoadKind::OperandCopy => *element,
         Place::Local(_) | Place::Deref(_) | Place::Index { .. } => return None,
     };
-    let memory = context
-        .alias
-        .precise_place_key(place)
-        .or_else(|| context.alias.exact_place_key(place))?;
+    // PERF: Address-strength reduction turns hot affine accesses into direct
+    // pointer dereferences. Admit those values only when the pointer local is
+    // structurally stable; equal full MemorySSA stamps then remove a repeated
+    // LSU operation without carrying the value through any write or call.
+    let memory = if matches!(place, Place::Deref(_)) {
+        context.alias.locally_stable_exact_place_key(place)?
+    } else {
+        context
+            .alias
+            .precise_place_key(place)
+            .or_else(|| context.alias.exact_place_key(place))?
+    };
     let stamp = context
         .memory
         .use_stamp_at(context.location, &memory)?

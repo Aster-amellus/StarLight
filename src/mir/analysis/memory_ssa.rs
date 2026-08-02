@@ -239,6 +239,28 @@ impl MemorySsaLite {
             .and_then(Option::as_ref)
     }
 
+    /// Returns the memory state immediately before all events at `location`.
+    ///
+    /// A MIR statement evaluates every read before applying its destination
+    /// write, so all reads attached to one statement share this state.
+    pub(crate) fn state_before_location(&self, location: MemoryLocation) -> Option<MemoryState> {
+        if !self.complete {
+            return None;
+        }
+        let block = match location {
+            MemoryLocation::Statement { block, .. } | MemoryLocation::Terminator { block } => block,
+        };
+        let mut state = self.in_states.get(block as usize)?.clone()?;
+        for id in self.events_by_block.get(block as usize)? {
+            let access = self.access(*id)?;
+            if access.location == location {
+                return Some(state);
+            }
+            transfer_access(&mut state, *id, &access.kind);
+        }
+        None
+    }
+
     /// Returns the exact-key, base, and alias-barrier channels for a use.
     ///
     /// A precise object's stamp contains its exact key, base epoch, and the

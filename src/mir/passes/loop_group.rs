@@ -5,9 +5,9 @@ use crate::mir::passes::framework::{ChangeSet, PassInfo};
 use crate::mir::passes::{
     MirPass, cfg, const_fold, copy_prop, cse_local, dead_store, dead_temp, licm, load_store,
     loop_address, loop_branch_reduction_jam, loop_branchless_reduction,
-    loop_carried_store_forwarding, loop_global, loop_pure_call_cse, loop_simple_unroll,
-    loop_simplify, loop_state_recurrence, loop_stencil_interior_versioning, loop_tail_exit,
-    loop_unroll_and_jam, scalar_canonicalization,
+    loop_carried_store_forwarding, loop_domain_partition, loop_global, loop_pure_call_cse,
+    loop_simple_unroll, loop_simplify, loop_state_recurrence, loop_stencil_interior_versioning,
+    loop_tail_exit, loop_unroll_and_jam, scalar_canonicalization,
 };
 
 pub const MAX_SCALAR_CLEANUP_ROUNDS: usize = 8;
@@ -95,6 +95,15 @@ impl MirPass for LoopOptimizerPipeline {
             run_scalar_cleanup(&mut group)?;
         }
 
+        let domain_changed = group.run(&mut loop_domain_partition::EarlyLoopDomainPartition)?;
+        if domain_changed {
+            // Value materialization runs before phase cloning in the same
+            // analysis snapshot. Rebuild the scalar/loop boundary once after
+            // their combined change.
+            run_scalar_cleanup(&mut group)?;
+            group.run(&mut loop_simplify::LoopSimplify)?;
+        }
+
         let stencil_changed =
             group.run(&mut loop_stencil_interior_versioning::LoopStencilInteriorVersioning)?;
         if stencil_changed {
@@ -123,10 +132,24 @@ impl MirPass for LoopOptimizerPipeline {
             group.run(&mut licm::LoopInvariantCodeMotion)?;
         }
         let lowered = group.run(&mut loop_address::LoopStrengthReduce)?;
-        group.run(&mut loop_simple_unroll::SimpleLoopUnroll)?;
+        let mut exact_unrolled = false;
+        for round in 0..2 {
+            let changed = group.run(&mut loop_simple_unroll::SimpleLoopUnroll)?;
+            if !changed {
+                break;
+            }
+            exact_unrolled = true;
+            // PERF: Each pass invocation rewrites one exact loop per function.
+            // Two bounded rounds expose a 2-D constant kernel without creating
+            // a generic unroll fixed point or reviving runtime-trip expansion.
+            run_scalar_cleanup(&mut group)?;
+            if round == 0 {
+                group.run(&mut loop_simplify::LoopSimplify)?;
+            }
+        }
         let carried = group.run(&mut loop_carried_store_forwarding::LoopCarriedStoreForwarding)?;
         let reused_call = group.run(&mut loop_pure_call_cse::LoopPureCallCse)?;
-        if branch_lane_addresses_lowered || lowered || carried || reused_call {
+        if branch_lane_addresses_lowered || lowered || exact_unrolled || carried || reused_call {
             run_scalar_cleanup(&mut group)?;
         }
         Ok(group.finish().preserved())

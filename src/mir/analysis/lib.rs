@@ -9,6 +9,7 @@ pub mod memory_effects;
 pub mod memory_ssa;
 pub mod range;
 pub mod scev;
+mod small_object_values;
 
 use std::collections::HashSet;
 
@@ -18,6 +19,7 @@ use crate::mir::{BasicBlockId, MirFunction};
 pub use function_effects::FunctionEffectAnalysis;
 pub(crate) use function_memory_summary::FunctionMemorySummaryAnalysis;
 pub use loop_nest::{LoopId, LoopNestAnalysis, LoopNestNode};
+pub(crate) use small_object_values::{SmallObjectValueAnalysis, SmallObjectValueQuery};
 
 #[derive(Debug, Clone)]
 pub struct Cfg {

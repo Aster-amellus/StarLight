@@ -11,12 +11,13 @@ use crate::mir::core::loop_shape::analyze_counted_loop;
 use crate::mir::core::remap::{
     try_remap_operand, try_remap_rvalue, try_remap_statement, try_remap_terminator,
 };
+use crate::mir::core::visit::LocalAccessCounts;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::framework::{ChangeSet, PassInfo};
 use crate::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalId, MirBinaryOp, MirFunction, MirProgram, MirType,
-    Operand, Place, Rvalue, Statement, Terminator,
+    Operand, Place, Rvalue, Statement, SwitchIntCase, Terminator,
 };
 
 pub struct InlineSmall;
@@ -714,6 +715,7 @@ fn inline_recursive_guard_site(
     plan: &RecursiveGuardPlan,
     site: &InlineSite,
 ) -> Result<(), CompileError> {
+    let seed_accesses = LocalAccessCounts::analyze(seed);
     let params = seed
         .locals
         .iter()
@@ -770,24 +772,37 @@ fn inline_recursive_guard_site(
                 "internal error: recursive guard seed lost switch",
             ));
         };
+        let comparison_is_single_use = seed_block.statements.last().is_some_and(|statement| {
+            matches!(
+                statement,
+                Statement::Assign {
+                    place: Place::Local(local),
+                    ..
+                } if seed_accesses.is_single_def_single_use(*local)
+            )
+        });
         let discr = try_remap_operand(discr, &|local| mapped_local(&local_map, local))?;
         let continue_block = guard_blocks
             .get(index + 1)
             .copied()
             .unwrap_or(residual_block);
-        let terminator = if step.base_on_true {
-            Terminator::SwitchBool {
-                discr,
-                false_target: continue_block,
-                true_target: base_blocks[index],
-            }
+        let (false_target, true_target) = if step.base_on_true {
+            (continue_block, base_blocks[index])
         } else {
-            Terminator::SwitchBool {
-                discr,
-                false_target: base_blocks[index],
-                true_target: continue_block,
-            }
+            (base_blocks[index], continue_block)
         };
+        let terminator = direct_integer_guard_terminator(
+            &mut statements,
+            &discr,
+            false_target,
+            true_target,
+            comparison_is_single_use,
+        )
+        .unwrap_or_else(|| Terminator::SwitchBool {
+            discr,
+            false_target,
+            true_target,
+        });
         replace_block(
             caller,
             guard_blocks[index],
@@ -837,6 +852,76 @@ fn inline_recursive_guard_site(
     call_block.statements.extend(parameter_assignments);
     call_block.terminator = Terminator::Goto(guard_blocks[0]);
     Ok(())
+}
+
+fn direct_integer_guard_terminator(
+    statements: &mut Vec<Statement>,
+    discr: &Operand,
+    false_target: BasicBlockId,
+    true_target: BasicBlockId,
+    comparison_is_single_use: bool,
+) -> Option<Terminator> {
+    let (op, switch_discr, value) = {
+        let Statement::Assign {
+            place: Place::Local(result),
+            rvalue:
+                Rvalue::Binary {
+                    op,
+                    lhs,
+                    rhs,
+                    ty: ScalarType::I32,
+                },
+        } = statements.last()?
+        else {
+            return None;
+        };
+        if !matches!(
+            discr,
+            Operand::Copy(place) | Operand::Move(place)
+                if place.as_ref() == &Place::Local(*result)
+        ) {
+            return None;
+        }
+        if !matches!(op, MirBinaryOp::Eq | MirBinaryOp::Ne) {
+            return None;
+        }
+        let (switch_discr, value) = match (lhs, rhs) {
+            (Operand::Const(ConstValue::I32(value)), other)
+                if !matches!(other, Operand::Const(_)) =>
+            {
+                (other.clone(), *value)
+            }
+            (other, Operand::Const(ConstValue::I32(value)))
+                if !matches!(other, Operand::Const(_)) =>
+            {
+                (other.clone(), *value)
+            }
+            _ => return None,
+        };
+        (*op, switch_discr, value)
+    };
+
+    // PERF: Preserve an integer equality guard as a direct switch instead of
+    // materializing a boolean. When the guard wraps a call inside a loop, the
+    // boolean form invites global CSE to create a cross-call live range and a
+    // callee-saved register; the direct form has the same compare/branch cost
+    // and keeps the compared value local to each cloned guard.
+    if comparison_is_single_use {
+        statements.pop();
+    }
+    let (case_target, default_target) = match op {
+        MirBinaryOp::Eq => (true_target, false_target),
+        MirBinaryOp::Ne => (false_target, true_target),
+        _ => return None,
+    };
+    Some(Terminator::SwitchInt {
+        discr: switch_discr,
+        cases: vec![SwitchIntCase {
+            value,
+            target: case_target,
+        }],
+        default_target,
+    })
 }
 
 fn push_unreachable_block(function: &mut MirFunction) -> BasicBlockId {
