@@ -626,7 +626,8 @@ pub fn fold_physical_producer_copies(function: &mut MachineFunction) -> MachineC
 /// Folds identities exposed by post-RA scheduling while operands still carry
 /// register and memory roles.
 // PERF: The 60-case backend ablation attributes 27 producer-copy folds and 72
-// adjacent zero/address folds to this position after scheduling.
+// adjacent zero/address folds to this position after scheduling. The bounded
+// sink search adds 57 folds across nine cases in three performance families.
 pub fn fold_post_schedule_physical_identities(
     function: &mut MachineFunction,
 ) -> MachineCombineStats {
@@ -640,19 +641,19 @@ pub fn fold_post_schedule_physical_identities(
         let live_out = liveness.get(&block_id.raw()).map(|block| &block.live_out);
         let mut index = 0usize;
         while index + 1 < block.insts.len() {
-            if foldable_physical_zero_store(&block.insts, index, live_out).is_some() {
-                block.insts[index + 1].operands[0] = MachineOperand::reg(MachineReg::phys(ZERO));
+            if let Some(store_index) = foldable_physical_zero_store(&block.insts, index, live_out) {
+                block.insts[store_index].operands[0] = MachineOperand::reg(MachineReg::phys(ZERO));
                 block.insts.remove(index);
                 stats.physical_zero_stores_folded += 1;
                 index = index.saturating_sub(1);
                 continue;
             }
 
-            if let Some((base, combined_offset)) =
+            if let Some((memory_index, base, combined_offset)) =
                 foldable_physical_address_offset(&block.insts, index, live_out)
             {
-                block.insts[index + 1].operands[1] = MachineOperand::reg(MachineReg::phys(base));
-                block.insts[index + 1].operands[2] = MachineOperand::imm(combined_offset);
+                block.insts[memory_index].operands[1] = MachineOperand::reg(MachineReg::phys(base));
+                block.insts[memory_index].operands[2] = MachineOperand::imm(combined_offset);
                 block.insts.remove(index);
                 stats.physical_address_offsets_folded += 1;
                 index = index.saturating_sub(1);
@@ -666,6 +667,11 @@ pub fn fold_post_schedule_physical_identities(
 
     stats
 }
+
+// PERF: Post-RA scheduling commonly separates a foldable producer from its
+// sink by address-independent arithmetic. Six instructions cover the observed
+// sort, shuffle, and matrix-transition gaps while bounding compile-time work.
+const MAX_PHYSICAL_SINK_FOLD_DISTANCE: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct PhysicalRegisterValue {
@@ -846,39 +852,77 @@ fn foldable_physical_zero_store(
     insts: &[MachineInst],
     index: usize,
     live_out: Option<&HashSet<PhysReg>>,
-) -> Option<PhysReg> {
+) -> Option<usize> {
     let zero_reg = zero_materialization_destination(insts.get(index)?)?;
-    let store = insts.get(index + 1)?;
-    if super::is_callee_saved(zero_reg)
-        || physical_store_source(store) != Some(zero_reg)
-        || physical_memory_base(store) == Some(zero_reg)
-        || physical_reg_live_after(insts, index + 1, live_out, zero_reg)
-    {
+    if super::is_callee_saved(zero_reg) {
         return None;
     }
-    Some(zero_reg)
+    let scan_end = insts
+        .len()
+        .min(index.saturating_add(MAX_PHYSICAL_SINK_FOLD_DISTANCE + 1));
+    for store_index in index + 1..scan_end {
+        let store = insts.get(store_index)?;
+        if physical_store_source(store) == Some(zero_reg) {
+            return (physical_memory_base(store) != Some(zero_reg)
+                && !physical_reg_live_after(insts, store_index, live_out, zero_reg))
+            .then_some(store_index);
+        }
+        if physical_sink_fold_barrier(store) || inst_mentions_phys_reg(store, zero_reg) {
+            return None;
+        }
+    }
+    None
 }
 
 fn foldable_physical_address_offset(
     insts: &[MachineInst],
     index: usize,
     live_out: Option<&HashSet<PhysReg>>,
-) -> Option<(PhysReg, i64)> {
+) -> Option<(usize, PhysReg, i64)> {
     let (address, base, displacement) = physical_addi(insts.get(index)?)?;
-    let (value, memory_base, offset, is_load) = physical_memory_access(insts.get(index + 1)?)?;
-    if super::is_callee_saved(address)
-        || address == base
-        || memory_base != address
-        || !is_load && value == address
-        || !(is_load && value == address)
-            && physical_reg_live_after(insts, index + 1, live_out, address)
-    {
+    if super::is_callee_saved(address) || address == ZERO || address == base {
         return None;
     }
-    let combined_offset = displacement.checked_add(offset)?;
-    (-2048..=2047)
-        .contains(&combined_offset)
-        .then_some((base, combined_offset))
+    let scan_end = insts
+        .len()
+        .min(index.saturating_add(MAX_PHYSICAL_SINK_FOLD_DISTANCE + 1));
+    for memory_index in index + 1..scan_end {
+        let memory = insts.get(memory_index)?;
+        if let Some((value, memory_base, offset, is_load)) = physical_memory_access(memory) {
+            if memory_base == address {
+                let store_reads_address_value = !is_load && value == address;
+                let load_redefines_address = is_load && value == address;
+                if store_reads_address_value
+                    || !load_redefines_address
+                        && physical_reg_live_after(insts, memory_index, live_out, address)
+                {
+                    return None;
+                }
+                let combined_offset = displacement.checked_add(offset)?;
+                return (-2048..=2047).contains(&combined_offset).then_some((
+                    memory_index,
+                    base,
+                    combined_offset,
+                ));
+            }
+        }
+        if physical_sink_fold_barrier(memory)
+            || inst_mentions_phys_reg(memory, address)
+            || inst_defines_phys_reg(memory, base)
+        {
+            return None;
+        }
+    }
+    None
+}
+
+fn physical_sink_fold_barrier(inst: &MachineInst) -> bool {
+    inst.is_branch()
+        || inst.is_call()
+        || matches!(
+            inst.opcode,
+            MachineOpcode::Rv(RvOpcode::Ecall | RvOpcode::Ebreak)
+        )
 }
 
 fn zero_materialization_destination(inst: &MachineInst) -> Option<PhysReg> {
@@ -1131,7 +1175,15 @@ fn inst_mentions_phys_reg(inst: &MachineInst, reg: PhysReg) -> bool {
         || inst.implicit_defs.contains(&reg)
         || inst.operands.iter().any(|operand| {
             matches!(operand, MachineOperand::Reg(MachineReg::Phys(phys)) if *phys == reg)
-    })
+        })
+}
+
+fn inst_defines_phys_reg(inst: &MachineInst, reg: PhysReg) -> bool {
+    inst.implicit_defs.contains(&reg)
+        || inst.operand_roles().any(|(index, role)| {
+            role == OperandRole::Def
+                && inst.operands.get(index) == Some(&MachineOperand::reg(MachineReg::phys(reg)))
+        })
 }
 
 pub(super) fn physical_reg_live_after(
