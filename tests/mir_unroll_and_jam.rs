@@ -899,7 +899,7 @@ fn assert_grouped_dispatch_and_scalar_tail(
     }
 }
 
-fn assert_pointwise_factor_four_scalar_cfg(function: &MirFunction) {
+fn assert_pointwise_factor_four_pair_cfg(function: &MirFunction) {
     let Some((group_latch, induction, group_header)) =
         function.blocks.iter().find_map(|(block_id, block)| {
             let Terminator::Goto(group_header) = block.terminator else {
@@ -977,7 +977,7 @@ fn assert_pointwise_factor_four_scalar_cfg(function: &MirFunction) {
         "three remaining rows must enter the preserved scalar loop"
     );
 
-    let Some(group_inner_header) = function.blocks.get(group_preheader).and_then(|block| {
+    let Some(entry_header) = function.blocks.get(group_preheader).and_then(|block| {
         let Terminator::Goto(target) = block.terminator else {
             return None;
         };
@@ -985,30 +985,134 @@ fn assert_pointwise_factor_four_scalar_cfg(function: &MirFunction) {
     }) else {
         panic!("factor-four preheader must enter its inner loop");
     };
-    let Some((group_exit, group_body)) =
-        function
-            .blocks
-            .get(group_inner_header)
-            .and_then(|block| match block.terminator {
-                Terminator::SwitchBool {
-                    false_target,
-                    true_target,
-                    ..
-                } => Some((false_target, true_target)),
-                _ => None,
-            })
+    let Some(entry_comparison) = function
+        .blocks
+        .get(entry_header)
+        .and_then(|block| less_than_defs(block).into_iter().next())
     else {
-        panic!("factor-four inner header must branch to its body and latch");
+        panic!("paired inner entry must retain its original condition");
     };
-    assert_eq!(group_exit, group_latch);
-    assert_eq!(
-        function.blocks.get(group_body).map(f32_store_count),
-        Some(4)
+    assert_eq!(entry_comparison.rhs, bound);
+    let inner_induction = entry_comparison.lhs;
+    let Some((entry_exit, setup)) = function.blocks.get(entry_header).and_then(|block| {
+        let Terminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        } = block.terminator
+        else {
+            return None;
+        };
+        Some((false_target, true_target))
+    }) else {
+        panic!("paired inner entry must branch to setup or its grouped latch");
+    };
+    assert_eq!(entry_exit, group_latch);
+
+    let Some((pair_limit, pair_header)) = function.blocks.get(setup).and_then(|block| {
+        let pair_limit = block.statements.iter().find_map(|statement| {
+            let Statement::Assign {
+                place: Place::Local(destination),
+                rvalue:
+                    Rvalue::Binary {
+                        op: MirBinaryOp::Sub,
+                        lhs,
+                        rhs: Operand::Const(ConstValue::I32(1)),
+                        ty: ScalarType::I32,
+                    },
+            } = statement
+            else {
+                return None;
+            };
+            (*lhs == bound).then_some(*destination)
+        })?;
+        let Terminator::Goto(pair_header) = block.terminator else {
+            return None;
+        };
+        Some((pair_limit, pair_header))
+    }) else {
+        panic!("paired inner setup must form bound - 1");
+    };
+
+    let Some(pair_comparison) = function.blocks.get(pair_header).and_then(|block| {
+        less_than_defs(block).into_iter().find(|comparison| {
+            comparison.lhs == inner_induction && operand_local(&comparison.rhs) == Some(pair_limit)
+        })
+    }) else {
+        panic!("paired inner header must guard induction < bound - 1");
+    };
+    let Some((tail_header, pair_body)) = function
+        .blocks
+        .get(pair_header)
+        .and_then(|block| switch_targets_on(block, pair_comparison.destination))
+    else {
+        panic!("paired inner header must branch to its pair body or tail check");
+    };
+    let Some(pair_body_block) = function.blocks.get(pair_body) else {
+        panic!("missing paired inner body");
+    };
+    assert_eq!(f32_store_count(pair_body_block), 4);
+    assert_eq!(indexed_write_count(pair_body_block), 4);
+    assert!(
+        add_defs(pair_body_block)
+            .into_iter()
+            .any(|add| add.base == inner_induction && add.amount == 2),
+        "the paired body must advance the source induction by two"
     );
-    assert!(matches!(
-        function.blocks.get(group_body).map(|block| &block.terminator),
-        Some(Terminator::Goto(target)) if *target == group_inner_header
-    ));
+    assert_eq!(
+        cursor_advance_distances(pair_body_block),
+        vec![2, 2, 2, 2, 2]
+    );
+    assert_eq!(pair_body_block.terminator, Terminator::Goto(pair_header));
+
+    let Some((tail_condition, tail_body)) = function.blocks.get(tail_header).and_then(|block| {
+        let condition = block.statements.iter().find_map(|statement| {
+            let Statement::Assign {
+                place: Place::Local(destination),
+                rvalue:
+                    Rvalue::Binary {
+                        op: MirBinaryOp::Eq,
+                        lhs,
+                        rhs,
+                        ty: ScalarType::I32,
+                    },
+            } = statement
+            else {
+                return None;
+            };
+            (operand_local(lhs) == Some(inner_induction) && operand_local(rhs) == Some(pair_limit))
+                .then_some(*destination)
+        })?;
+        let (no_tail, tail_body) = switch_targets_on(block, condition)?;
+        (no_tail == group_latch).then_some((condition, tail_body))
+    }) else {
+        panic!("paired inner exit must test for one final scalar iteration");
+    };
+    let Some(tail_body_block) = function.blocks.get(tail_body) else {
+        panic!("missing paired scalar tail body");
+    };
+    assert_eq!(f32_store_count(tail_body_block), 4);
+    assert_eq!(indexed_write_count(tail_body_block), 0);
+    assert!(
+        add_defs(tail_body_block)
+            .into_iter()
+            .any(|add| add.base == inner_induction && add.amount == 1),
+        "the odd tail must retain the source induction step"
+    );
+    assert_eq!(
+        cursor_advance_distances(tail_body_block),
+        vec![1, 1, 1, 1, 1]
+    );
+    assert!(tail_body_block.statements.iter().any(|statement| {
+        matches!(
+            statement,
+            Statement::Assign {
+                place: Place::Local(destination),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(0))),
+            } if *destination == tail_condition
+        )
+    }));
+    assert_eq!(tail_body_block.terminator, Terminator::Goto(group_latch));
 
     let Some((scalar_bound, _scalar_exit, scalar_preheader)) =
         guarded_targets(scalar_header, induction)
@@ -1052,6 +1156,38 @@ fn assert_pointwise_factor_four_scalar_cfg(function: &MirFunction) {
         }),
         "the scalar latch must finish the final row and return to its header"
     );
+}
+
+#[test]
+fn paired_inner_schedule_partitions_zero_odd_even_and_i32_bounds() {
+    for bound in -3i32..=33 {
+        let mut visited = Vec::new();
+        let mut induction = 0i32;
+        if induction < bound {
+            let pair_limit = bound - 1;
+            while induction < pair_limit {
+                visited.push(induction);
+                visited.push(induction + 1);
+                induction += 2;
+            }
+            if induction == pair_limit {
+                visited.push(induction);
+                induction += 1;
+            }
+        }
+        assert_eq!(visited, (0..bound.max(0)).collect::<Vec<_>>());
+        assert_eq!(induction, bound.max(0));
+    }
+
+    let odd_bound = i32::MAX;
+    let odd_pair_count = (odd_bound - 1) / 2;
+    let odd_tail_start = odd_pair_count * 2;
+    assert_eq!(odd_tail_start, odd_bound - 1);
+    assert_eq!(odd_tail_start.checked_add(1), Some(odd_bound));
+
+    let even_bound = i32::MAX - 1;
+    let even_pair_count = even_bound / 2;
+    assert_eq!(even_pair_count * 2, even_bound);
 }
 
 #[test]
@@ -1231,6 +1367,11 @@ fn unroll_and_jam_caps_strict_float_pointwise_rows_at_factor_four() {
     assert_eq!(
         ctx.stats
             .counter("loop-unroll-and-jam", "latency_interleaved_rewrites"),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-unroll-and-jam", "inner_pair_replays"),
         1
     );
     if let Err(err) = verify_mir_program(&program) {
@@ -1685,6 +1826,18 @@ fn unroll_and_jam_groups_predicated_integer_rows_with_one_shared_load() {
         ctx.stats
     );
     assert_eq!(ctx.stats.counter("loop-unroll-and-jam", "rewrites"), 1);
+    assert_eq!(
+        ctx.stats
+            .counter("loop-unroll-and-jam", "factor_four_rewrites"),
+        1,
+        "the low-pressure predicated schedule should keep four outer lanes"
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-unroll-and-jam", "inner_pair_replays"),
+        0,
+        "the factor-four predicated schedule must keep its scalar inner loop when the pair CFG exceeds the growth cap"
+    );
     if let Err(err) = verify_mir_program(&program) {
         panic!("rewritten predicated pointwise MIR failed verification: {err}");
     }
@@ -1713,6 +1866,41 @@ fn unroll_and_jam_groups_predicated_integer_rows_with_one_shared_load() {
             .any(|(_, block)| i32_store_count(block) == 1),
         "the original scalar body must remain the guarded fallback and remainder"
     );
+}
+
+#[test]
+fn unroll_and_jam_pairs_predicated_inner_after_factor_two_pressure_fallback() {
+    let source = PREDICATED_POINTWISE_NEST
+        .replace(
+            "int kernel(int n) {",
+            "int kernel(int n, int p0, int p1, int p2) {",
+        )
+        .replace("return C[0][0];", "return C[0][0] + p0 + p1 + p2;")
+        .replace("return kernel(7);", "return kernel(7, 1, 2, 3);");
+    let mut program = prepare_update_store_program(&source);
+    let ctx = run_unroll_and_jam(&mut program);
+
+    assert_eq!(
+        ctx.stats
+            .counter("loop-unroll-and-jam", "factor_two_rewrites"),
+        1,
+        "{:#?}",
+        ctx.stats
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-unroll-and-jam", "inner_pair_replays"),
+        1,
+        "the admitted factor-two schedule must reduce its inner backedges"
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-unroll-and-jam", "budget_added_blocks"),
+        12
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("paired predicated pointwise MIR failed verification: {err}");
+    }
 }
 
 #[test]
@@ -2014,7 +2202,7 @@ fn unroll_and_jam_keeps_scalar_tail_for_triangular_pointwise_rows() {
     assert_eq!(ctx.stats.counter("loop-unroll-and-jam", "rewrites"), 1);
 
     let function = function_named(&program, "kernel");
-    assert_pointwise_factor_four_scalar_cfg(function);
+    assert_pointwise_factor_four_pair_cfg(function);
     let grouped_lane_counts = function
         .blocks
         .iter()

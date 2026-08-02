@@ -4,8 +4,8 @@ use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::scev::{ScevAnalysis, ScevValue};
 use crate::mir::analysis::{Cfg, NaturalLoop};
 use crate::mir::core::expr::{
-    assign_copy, assign_i32_add_const, assign_i32_binary, assigned_copy, assigned_i32_const,
-    copied_local, copy_local, operand_const_i32 as operand_i32,
+    assign_copy, assign_i32_add_const, assign_i32_binary, assign_i32_const, assigned_copy,
+    assigned_i32_const, const_i32, copied_local, copy_local, operand_const_i32 as operand_i32,
 };
 use crate::mir::core::loop_facts::{LoopRegion, LoopValueContract, ScalarRemainderContract};
 use crate::mir::core::scalar_transfer::ScalarBlockTransfer;
@@ -213,8 +213,34 @@ pub(crate) struct JammedLoopControl {
     pub(crate) bound: Operand,
     pub(crate) inner_condition_statements: Vec<Statement>,
     pub(crate) inner_condition: LocalId,
+    pub(crate) inner_induction: LocalId,
+    pub(crate) inner_bound: Operand,
+    pub(crate) inner_update_temp: LocalId,
     pub(crate) inner_initializers: Vec<Statement>,
     pub(crate) outer_update_temp: LocalId,
+}
+
+/// Inner-loop body selected by one adjacent-lane schedule.
+///
+/// `Pair` executes two source iterations per steady-state backedge and retains
+/// one scalar tail. The caller supplies bodies whose statement order already
+/// preserves every lane's sequential semantics.
+pub(crate) enum GroupedInnerSchedule {
+    Scalar(Vec<Statement>),
+    Pair {
+        pair_limit: LocalId,
+        pair_body: Vec<Statement>,
+        tail_body: Vec<Statement>,
+    },
+}
+
+impl GroupedInnerSchedule {
+    const fn block_count(&self) -> usize {
+        match self {
+            Self::Scalar(_) => 4,
+            Self::Pair { .. } => 8,
+        }
+    }
 }
 
 /// Local lanes used by one selected schedule factor.
@@ -292,6 +318,9 @@ impl JammedLoopControl {
             bound: outer.bound.clone(),
             inner_condition_statements,
             inner_condition: inner.condition,
+            inner_induction: inner.induction,
+            inner_bound: inner.bound.clone(),
+            inner_update_temp: inner.induction_update_temp(function)?,
             inner_initializers,
             outer_update_temp,
         })
@@ -334,26 +363,107 @@ impl JammedLoopControl {
         &self,
         function: &mut MirFunction,
         group_header: BasicBlockId,
-        blocks: [BasicBlockId; 4],
+        blocks: &[BasicBlockId],
         initializers: Vec<Statement>,
-        body: Vec<Statement>,
+        schedule: GroupedInnerSchedule,
         latch: Vec<Statement>,
     ) -> bool {
-        let [_, group_inner_header, group_body, group_latch] = blocks;
-        function
-            .blocks
-            .push(BasicBlock::goto(initializers, group_inner_header));
-        function.blocks.push(BasicBlock::switch_bool(
-            self.inner_condition_statements.clone(),
-            copy_local(self.inner_condition),
-            group_latch,
-            group_body,
-        ));
-        function
-            .blocks
-            .push(BasicBlock::goto(body, group_inner_header));
-        function.blocks.push(BasicBlock::goto(latch, group_header));
-        self.redirect_preheader(function, group_header)
+        match schedule {
+            GroupedInnerSchedule::Scalar(body) => {
+                let [_, group_inner_header, group_body, group_latch] = blocks else {
+                    return false;
+                };
+                function
+                    .blocks
+                    .push(BasicBlock::goto(initializers, *group_inner_header));
+                function.blocks.push(BasicBlock::switch_bool(
+                    self.inner_condition_statements.clone(),
+                    copy_local(self.inner_condition),
+                    *group_latch,
+                    *group_body,
+                ));
+                function
+                    .blocks
+                    .push(BasicBlock::goto(body, *group_inner_header));
+                function.blocks.push(BasicBlock::goto(latch, group_header));
+            }
+            GroupedInnerSchedule::Pair {
+                pair_limit,
+                pair_body,
+                mut tail_body,
+            } => {
+                let [
+                    _,
+                    entry_header,
+                    setup,
+                    pair_header,
+                    pair_body_block,
+                    tail_header,
+                    tail_body_block,
+                    group_latch,
+                ] = blocks
+                else {
+                    return false;
+                };
+                function
+                    .blocks
+                    .push(BasicBlock::goto(initializers, *entry_header));
+                function.blocks.push(BasicBlock::switch_bool(
+                    self.inner_condition_statements.clone(),
+                    copy_local(self.inner_condition),
+                    *group_latch,
+                    *setup,
+                ));
+                // On the constructed CFG, the accepted zero-based unit-step
+                // loop reaches this setup only after proving one iteration
+                // exists, so `bound - 1` separates complete pairs from the
+                // optional scalar tail. MIR i32 subtraction is wrapping and
+                // total, which also makes later hoisting across zero-trip safe.
+                function.blocks.push(BasicBlock::goto(
+                    vec![assign_i32_binary(
+                        pair_limit,
+                        MirBinaryOp::Sub,
+                        self.inner_bound.clone(),
+                        const_i32(1),
+                    )],
+                    *pair_header,
+                ));
+                function.blocks.push(BasicBlock::switch_bool(
+                    vec![assign_i32_binary(
+                        self.inner_condition,
+                        MirBinaryOp::Lt,
+                        copy_local(self.inner_induction),
+                        copy_local(pair_limit),
+                    )],
+                    copy_local(self.inner_condition),
+                    *tail_header,
+                    *pair_body_block,
+                ));
+                function
+                    .blocks
+                    .push(BasicBlock::goto(pair_body, *pair_header));
+                function.blocks.push(BasicBlock::switch_bool(
+                    vec![assign_i32_binary(
+                        self.inner_condition,
+                        MirBinaryOp::Eq,
+                        copy_local(self.inner_induction),
+                        copy_local(pair_limit),
+                    )],
+                    copy_local(self.inner_condition),
+                    *group_latch,
+                    *tail_body_block,
+                ));
+                // A taken tail leaves the original loop condition false after
+                // its final header check. Materialize that observable scalar
+                // value before leaving the cloned inner loop.
+                tail_body.push(assign_i32_const(self.inner_condition, 0));
+                function
+                    .blocks
+                    .push(BasicBlock::goto(tail_body, *group_latch));
+                function.blocks.push(BasicBlock::goto(latch, group_header));
+            }
+        }
+        true
     }
 
     /// Emits overflow-safe lane guards followed by the grouped inner loop.
@@ -367,10 +477,11 @@ impl JammedLoopControl {
         factor: LaneFactor,
         indices: LaneLocals,
         initializers: Vec<Statement>,
-        body: Vec<Statement>,
+        body: GroupedInnerSchedule,
         latch: Vec<Statement>,
     ) -> bool {
-        let Some(block_count) = factor.width().checked_add(4) else {
+        let inner_blocks = body.block_count();
+        let Some(block_count) = factor.width().checked_add(inner_blocks) else {
             return false;
         };
         let blocks = match function.next_block_ids_vec(block_count) {
@@ -402,16 +513,11 @@ impl JammedLoopControl {
         self.append_grouped_inner_loop(
             function,
             blocks[0],
-            [
-                blocks[factor.width()],
-                blocks[factor.width() + 1],
-                blocks[factor.width() + 2],
-                blocks[factor.width() + 3],
-            ],
+            &blocks[factor.width()..],
             initializers,
             body,
             latch,
-        )
+        ) && self.redirect_preheader(function, blocks[0])
     }
 
     /// Emits an all-active fast path for a lane predicate outside the inner loop.
@@ -430,14 +536,18 @@ impl JammedLoopControl {
         predicate_condition: LocalId,
         active_on_true: bool,
         initializers: Vec<Statement>,
-        body: Vec<Statement>,
+        body: GroupedInnerSchedule,
         latch: Vec<Statement>,
     ) -> bool {
         let width = factor.width();
         if predicate_statements.len() != width {
             return false;
         }
-        let Some(block_count) = width.checked_mul(2).and_then(|count| count.checked_add(4)) else {
+        let inner_blocks = body.block_count();
+        let Some(block_count) = width
+            .checked_mul(2)
+            .and_then(|count| count.checked_add(inner_blocks))
+        else {
             return false;
         };
         let blocks = match function.next_block_ids_vec(block_count) {
@@ -483,23 +593,14 @@ impl JammedLoopControl {
             ));
         }
 
-        let group_inner_header = blocks[width * 2 + 1];
-        let group_body = blocks[width * 2 + 2];
-        let group_latch = blocks[width * 2 + 3];
-        function
-            .blocks
-            .push(BasicBlock::goto(initializers, group_inner_header));
-        function.blocks.push(BasicBlock::switch_bool(
-            self.inner_condition_statements.clone(),
-            copy_local(self.inner_condition),
-            group_latch,
-            group_body,
-        ));
-        function
-            .blocks
-            .push(BasicBlock::goto(body, group_inner_header));
-        function.blocks.push(BasicBlock::goto(latch, blocks[0]));
-        self.redirect_predicated_boundaries(function, blocks[0])
+        self.append_grouped_inner_loop(
+            function,
+            blocks[0],
+            &blocks[width * 2..],
+            initializers,
+            body,
+            latch,
+        ) && self.redirect_predicated_boundaries(function, blocks[0])
     }
 
     fn redirect_predicated_boundaries(

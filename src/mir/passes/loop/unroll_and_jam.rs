@@ -8,7 +8,8 @@ use crate::mir::analysis::affine::{
 };
 use crate::mir::core::expr::{const_i32, copied_local, local_is_plain_i32, local_is_plain_scalar};
 use crate::mir::core::lane_schedule::{
-    GroupedLaneBody, LanePlan, LaneReplayPlan, LaneReplayPredicate, ReductionProductSchedule,
+    GroupedLaneBody, InnerReplayFactor, LanePlan, LaneReplayPlan, LaneReplayPredicate,
+    ReductionProductSchedule, double_unit_induction_update,
 };
 use crate::mir::core::liveness::{
     LoopTransformAssessment, LoopTransformBudget, LoopTransformBudgetRejection, RegisterPressure,
@@ -146,6 +147,13 @@ impl Candidate {
         matches!(self, Self::Pointwise(plan) if plan.predicate.is_some())
     }
 
+    fn uses_inner_pair_replay(&self) -> bool {
+        matches!(
+            self,
+            Self::Pointwise(plan) if plan.inner_replay == InnerReplayFactor::Two
+        )
+    }
+
     fn outer_preheader(&self) -> BasicBlockId {
         match self {
             Self::Reduction(plan) => plan.control.outer_preheader,
@@ -223,6 +231,7 @@ fn optimize_function(
     for candidate in planned {
         let pointwise = matches!(candidate, Candidate::Pointwise(_));
         let predicated_pointwise = candidate.is_predicated_pointwise();
+        let inner_pair_replay = candidate.uses_inner_pair_replay();
         let interleaved = candidate.interleaves_latency_chains();
         let factor = candidate.factor();
         let budget = candidate.budget();
@@ -233,6 +242,9 @@ fn optimize_function(
         }
         if predicated_pointwise {
             counters.inc("predicated_pointwise_rewrites");
+        }
+        if inner_pair_replay {
+            counters.inc("inner_pair_replays");
         }
         if interleaved {
             counters.inc("latency_interleaved_rewrites");
@@ -617,7 +629,7 @@ fn match_pointwise_candidate_for_factor(
             Some(MirType::Void) | None => return Err(Reject::ScalarShape),
         }
     }
-    let budget = if let Some(predicate) = &predicate {
+    let budget_model = if let Some(predicate) = &predicate {
         LoopTransformBudget::grouped_predicated_pointwise(
             factor,
             body.value_type,
@@ -637,9 +649,43 @@ fn match_pointwise_candidate_for_factor(
             body.lane_body.len(),
             private_pressure,
         )
-    }
-    .assess_lane(original_pressure)
-    .map_err(budget_reject)?;
+    };
+    let scalar_budget = budget_model
+        .assess_lane(original_pressure)
+        .map_err(budget_reject)?;
+    let grouped_iteration_statements = factor
+        .width()
+        .saturating_mul(body.lane_body.len().saturating_sub(1))
+        .saturating_add(1);
+    // The paired body contains two iterations and the odd tail retains one;
+    // compared with the scalar grouped loop this clones two additional
+    // iterations plus the three pair-control statements.
+    let additional_pair_statements = grouped_iteration_statements
+        .saturating_mul(2)
+        .saturating_add(3);
+    let pair_shape_supported = pointwise.output_stride.checked_mul(2).is_some()
+        && double_unit_induction_update(
+            &body.inner_update,
+            body.inner_update_temp,
+            inner_guard.induction,
+        )
+        .is_some();
+    let pair_budget = if pair_shape_supported {
+        match budget_model
+            .with_inner_pair_replay(additional_pair_statements)
+            .assess_lane(original_pressure)
+        {
+            Ok(budget) => Some(budget),
+            Err(LoopTransformBudgetRejection::Growth) => None,
+            Err(rejection) => return Err(budget_reject(rejection)),
+        }
+    } else {
+        None
+    };
+    let (budget, inner_replay) = match pair_budget {
+        Some(budget) => (budget, InnerReplayFactor::Two),
+        None => (scalar_budget, InnerReplayFactor::One),
+    };
 
     let predicate = predicate.map(|predicate| LaneReplayPredicate {
         statements: predicate.transfer.statements,
@@ -668,6 +714,7 @@ fn match_pointwise_candidate_for_factor(
         private_locals: body.private_locals,
         body: body.lane_body,
         inner_update: body.inner_update,
+        inner_replay,
         value_type: body.value_type,
         predicate,
     })

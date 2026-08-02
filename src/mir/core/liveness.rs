@@ -329,6 +329,28 @@ impl LoopTransformBudget {
         )
     }
 
+    /// Accounts for the extra steady-state iteration and scalar tail emitted
+    /// by a factor-two inner replay.
+    pub(crate) fn with_inner_pair_replay(mut self, additional_cloned_statements: usize) -> Self {
+        // PERF: The loop-invariant pair limit is one additional integer live
+        // range. It consumes one target-reserved control register rather than
+        // one of the lane-state slots, so move the projection and its cap
+        // together; final assembly remains the authoritative spill/frame gate.
+        self.additional.integer = self.additional.integer.saturating_add(1);
+        self.limit.integer = self.limit.integer.saturating_add(1);
+        if let Some(lane) = &mut self.lane {
+            // PERF: The pair schedule halves steady-state backedges and batches
+            // cursor increments, at the cost of a cloned odd tail and four CFG
+            // blocks. Final assembly still owns the spill/frame gate.
+            lane.growth.cloned_statements = lane
+                .growth
+                .cloned_statements
+                .saturating_add(additional_cloned_statements);
+            lane.growth.added_blocks = lane.growth.added_blocks.saturating_add(4);
+        }
+        self
+    }
+
     pub(crate) fn admits(self, existing: RegisterPressure) -> bool {
         self.projected_pressure(existing)
             .is_some_and(|projected| self.pressure_admits(projected))
@@ -649,6 +671,32 @@ mod tests {
         .unwrap_or_else(|reject| panic!("unexpected budget rejection: {reject:?}"));
         assert_eq!(pointwise.candidate_pressure.integer, 14);
         assert_eq!(pointwise.candidate_pressure.float, 12);
+
+        let paired = LoopTransformBudget::grouped_pointwise(
+            factor,
+            24,
+            5,
+            RegisterPressure {
+                integer: 1,
+                float: 2,
+            },
+        )
+        .with_inner_pair_replay(25)
+        .assess_lane(RegisterPressure {
+            integer: 8,
+            float: 1,
+        })
+        .unwrap_or_else(|reject| panic!("unexpected pair budget rejection: {reject:?}"));
+        assert_eq!(
+            paired.candidate_pressure.integer,
+            pointwise.candidate_pressure.integer + 1
+        );
+        assert_eq!(
+            paired.candidate_pressure.float,
+            pointwise.candidate_pressure.float
+        );
+        assert_eq!(paired.cloned_statements, pointwise.cloned_statements + 25);
+        assert_eq!(paired.added_blocks, pointwise.added_blocks + 4);
     }
 
     #[test]
@@ -692,6 +740,29 @@ mod tests {
         assert_eq!(
             excessive_growth.assess_lane(RegisterPressure::default()),
             Err(LoopTransformBudgetRejection::Growth)
+        );
+
+        let predicated_factor_four = LoopTransformBudget::grouped_predicated_pointwise(
+            LaneFactor::DESCENDING[1],
+            crate::hir::ScalarType::I32,
+            25,
+            24,
+            4,
+            2,
+            RegisterPressure {
+                integer: 1,
+                float: 0,
+            },
+        );
+        assert_eq!(
+            predicated_factor_four
+                .with_inner_pair_replay(1)
+                .assess_lane(RegisterPressure {
+                    integer: 8,
+                    float: 0,
+                }),
+            Err(LoopTransformBudgetRejection::Growth),
+            "a pair schedule must fall back when its four CFG blocks exceed the cap"
         );
 
         assert_eq!(

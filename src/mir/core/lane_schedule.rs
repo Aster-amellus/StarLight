@@ -1,10 +1,17 @@
 use crate::error::CompileError;
 use crate::hir::ScalarType;
-use crate::mir::core::expr::{assign_i32_binary, assign_local, const_i32, copy_local};
+use crate::mir::core::expr::{
+    assign_i32_binary, assign_local, const_i32, copied_local, copy_local, operand_const_i32,
+};
 use crate::mir::core::liveness::LoopTransformAssessment;
-use crate::mir::core::loop_shape::{JammedLoopControl, LaneFactor, LaneLocals};
+use crate::mir::core::loop_shape::{
+    GroupedInnerSchedule, JammedLoopControl, LaneFactor, LaneLocals,
+};
 use crate::mir::core::remap::{remap_operand, remap_statement};
-use crate::mir::core::visit::{statement_def_place, visit_statement_operands_mut};
+use crate::mir::core::visit::{
+    place_value_uses_local, statement_def_place, visit_statement_operands_mut,
+    visit_statement_place_roots_mut,
+};
 use crate::mir::{
     BasicBlock, LocalId, MirBinaryOp, MirFunction, MirType, Operand, Place, Rvalue, Statement,
 };
@@ -29,6 +36,59 @@ pub(crate) enum GroupedLaneBody {
 pub(crate) enum ReductionProductSchedule {
     Sequential,
     Interleaved,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InnerReplayFactor {
+    One,
+    Two,
+}
+
+/// Clones one SCEV-proven `iv += 1` update while changing its step to two.
+///
+/// The complete update chain is retained so a temporary arithmetic result and
+/// its eventual induction writeback keep their original order.
+pub(crate) fn double_unit_induction_update(
+    statements: &[Statement],
+    update_temp: LocalId,
+    induction: LocalId,
+) -> Option<Vec<Statement>> {
+    let mut doubled = statements.to_vec();
+    let mut rewrites = 0usize;
+    for statement in &mut doubled {
+        let Statement::Assign {
+            place: Place::Local(destination),
+            rvalue: Rvalue::Binary { op, lhs, rhs, ty },
+        } = statement
+        else {
+            continue;
+        };
+        if *destination != update_temp || *ty != ScalarType::I32 {
+            continue;
+        }
+        match *op {
+            MirBinaryOp::Add
+                if copied_local(lhs) == Some(induction) && operand_const_i32(rhs) == Some(1) =>
+            {
+                *rhs = const_i32(2);
+                rewrites += 1;
+            }
+            MirBinaryOp::Add
+                if copied_local(rhs) == Some(induction) && operand_const_i32(lhs) == Some(1) =>
+            {
+                *lhs = const_i32(2);
+                rewrites += 1;
+            }
+            MirBinaryOp::Sub
+                if copied_local(lhs) == Some(induction) && operand_const_i32(rhs) == Some(-1) =>
+            {
+                *rhs = const_i32(-2);
+                rewrites += 1;
+            }
+            _ => {}
+        }
+    }
+    (rewrites == 1).then_some(doubled)
 }
 
 /// Adjacent-lane CFG rewrite after the consumer has proved domain and dependence legality.
@@ -65,6 +125,7 @@ pub(crate) struct LaneReplayPlan {
     pub(crate) private_locals: Vec<LocalId>,
     pub(crate) body: Vec<Statement>,
     pub(crate) inner_update: Vec<Statement>,
+    pub(crate) inner_replay: InnerReplayFactor,
     pub(crate) value_type: ScalarType,
     pub(crate) predicate: Option<LaneReplayPredicate>,
 }
@@ -209,17 +270,16 @@ impl LanePlan {
         ));
         let mut outputs = self.grouped_outputs(&indices, &carried);
         outputs.extend(self.control.outer_step(self.factor.step()));
-        self.control
-            .append_grouped_inner_loop(
-                function,
-                header,
-                [preheader, inner_header, body, latch],
-                self.grouped_initializers(&indices, &carried, false),
-                statements,
-                outputs,
-            )
-            .then_some(())
-            .ok_or_else(|| CompileError::new("grouped lane preheader changed before rewrite"))
+        (self.control.append_grouped_inner_loop(
+            function,
+            header,
+            &[preheader, inner_header, body, latch],
+            self.grouped_initializers(&indices, &carried, false),
+            GroupedInnerSchedule::Scalar(statements),
+            outputs,
+        ) && self.control.redirect_preheader(function, header))
+        .then_some(())
+        .ok_or_else(|| CompileError::new("grouped lane preheader changed before rewrite"))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -453,14 +513,59 @@ impl LaneReplayPlan {
             .find_map(|(local, lanes)| (*local == self.output_address).then_some(lanes.clone()))
             .ok_or_else(|| CompileError::new("pointwise output address is not lane-private"))?;
 
-        let body = self.grouped_body(
+        let first_body = self.grouped_iteration_body(
             shared_value,
             common_cursor,
             &output_cursors,
             &indices,
             &lane_values,
             &private_lanes,
-        );
+            0,
+        )?;
+        let schedule = match self.inner_replay {
+            InnerReplayFactor::One => {
+                let mut body = first_body;
+                body.extend(self.cursor_advances(common_cursor, &output_cursors, 1)?);
+                body.extend(self.inner_update.clone());
+                GroupedInnerSchedule::Scalar(body)
+            }
+            InnerReplayFactor::Two => {
+                // PERF: Two adjacent grouped iterations share one backedge and
+                // one batch of cursor increments. The second iteration is
+                // appended after the first with constant affine offsets, so
+                // strict-FP and per-lane statement order remain unchanged.
+                let mut tail_body = first_body.clone();
+                tail_body.extend(self.cursor_advances(common_cursor, &output_cursors, 1)?);
+                tail_body.extend(self.inner_update.clone());
+
+                let mut pair_body = first_body;
+                pair_body.extend(self.grouped_iteration_body(
+                    shared_value,
+                    common_cursor,
+                    &output_cursors,
+                    &indices,
+                    &lane_values,
+                    &private_lanes,
+                    1,
+                )?);
+                pair_body.extend(self.cursor_advances(common_cursor, &output_cursors, 2)?);
+                pair_body.extend(
+                    double_unit_induction_update(
+                        &self.inner_update,
+                        self.control.inner_update_temp,
+                        self.control.inner_induction,
+                    )
+                    .ok_or_else(|| {
+                        CompileError::new("paired lane replay lost its unit induction update")
+                    })?,
+                );
+                GroupedInnerSchedule::Pair {
+                    pair_limit: function.push_named_temp(".lane.pair_limit", MirType::I32),
+                    pair_body,
+                    tail_body,
+                }
+            }
+        };
         let mut initializers = vec![assign_local(
             common_cursor,
             Rvalue::AddressOf(self.common_seed.clone()),
@@ -514,7 +619,7 @@ impl LaneReplayPlan {
                 predicate.condition,
                 predicate.active_on_true,
                 initializers,
-                body,
+                schedule,
                 self.control.outer_step(self.factor.step()).to_vec(),
             )
         } else {
@@ -523,7 +628,7 @@ impl LaneReplayPlan {
                 self.factor,
                 indices,
                 initializers,
-                body,
+                schedule,
                 self.control.outer_step(self.factor.step()).to_vec(),
             )
         };
@@ -562,7 +667,7 @@ impl LaneReplayPlan {
             .collect()
     }
 
-    fn grouped_body(
+    fn grouped_iteration_body(
         &self,
         shared_value: LocalId,
         common_cursor: LocalId,
@@ -570,10 +675,13 @@ impl LaneReplayPlan {
         indices: &LaneLocals,
         lane_values: &[LocalId],
         private_lanes: &[(LocalId, LaneLocals)],
-    ) -> Vec<Statement> {
+        iteration_offset: i32,
+    ) -> Result<Vec<Statement>, CompileError> {
         let mut grouped = vec![assign_local(
             shared_value,
-            Rvalue::Use(Operand::Copy(Box::new(Place::Deref(common_cursor)))),
+            Rvalue::Use(Operand::Copy(Box::new(
+                self.cursor_place(common_cursor, iteration_offset),
+            ))),
         )];
         let lane_maps = (0..self.factor.width())
             .map(|lane| {
@@ -610,21 +718,90 @@ impl LaneReplayPlan {
                         *operand = copy_local(lane_values[lane]);
                     }
                 });
+                if iteration_offset != 0 {
+                    let distance = self
+                        .output_stride
+                        .checked_mul(iteration_offset)
+                        .ok_or_else(|| CompileError::new("paired output cursor offset overflow"))?;
+                    statement = self.offset_output_statement(
+                        statement,
+                        output_cursors.locals()[lane],
+                        distance,
+                    )?;
+                }
                 grouped.push(statement);
             }
         }
-        grouped.push(self.advance_cursor(common_cursor, 1));
-        if self.output_stride != 0 {
-            grouped.extend(
+        Ok(grouped)
+    }
+
+    fn offset_output_statement(
+        &self,
+        mut statement: Statement,
+        cursor: LocalId,
+        distance: i32,
+    ) -> Result<Statement, CompileError> {
+        statement = match statement {
+            Statement::Store { address, value, .. } => {
+                if copied_local(&address) != Some(cursor) {
+                    return Err(CompileError::new(
+                        "paired lane replay found a non-cursor store",
+                    ));
+                }
+                return Ok(Statement::Assign {
+                    place: self.cursor_place(cursor, distance),
+                    rvalue: Rvalue::Use(value),
+                });
+            }
+            statement => statement,
+        };
+
+        let mut supported = true;
+        visit_statement_place_roots_mut(&mut statement, &mut |place, _| {
+            if matches!(place, Place::Deref(local) if *local == cursor) {
+                *place = self.cursor_place(cursor, distance);
+            } else if place_value_uses_local(place, cursor) {
+                supported = false;
+            }
+        });
+        supported
+            .then_some(statement)
+            .ok_or_else(|| CompileError::new("paired lane replay found a compound cursor use"))
+    }
+
+    fn cursor_advances(
+        &self,
+        common_cursor: LocalId,
+        output_cursors: &LaneLocals,
+        iterations: i32,
+    ) -> Result<Vec<Statement>, CompileError> {
+        let mut advances = vec![self.advance_cursor(common_cursor, iterations)];
+        let output_distance = self
+            .output_stride
+            .checked_mul(iterations)
+            .ok_or_else(|| CompileError::new("paired output cursor advance overflow"))?;
+        if output_distance != 0 {
+            advances.extend(
                 output_cursors
                     .locals()
                     .iter()
                     .copied()
-                    .map(|cursor| self.advance_cursor(cursor, self.output_stride)),
+                    .map(|cursor| self.advance_cursor(cursor, output_distance)),
             );
         }
-        grouped.extend(self.inner_update.clone());
-        grouped
+        Ok(advances)
+    }
+
+    fn cursor_place(&self, cursor: LocalId, distance: i32) -> Place {
+        if distance == 0 {
+            return Place::Deref(cursor);
+        }
+        Place::Index {
+            base: Box::new(Place::Deref(cursor)),
+            index: const_i32(distance),
+            stride: 1,
+            element: self.value_type,
+        }
     }
 
     fn advance_cursor(&self, cursor: LocalId, distance: i32) -> Statement {
