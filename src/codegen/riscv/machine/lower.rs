@@ -809,6 +809,14 @@ impl<'a> LowerContext<'a> {
                     return Ok(result);
                 }
             }
+            if op == MirBinaryOp::Sub && const_i32(lhs) == Some(0) {
+                let rhs = self.lower_operand(rhs, MirType::I32)?;
+                let dst = self.temp(RegClass::Int, Some(MirType::I32), "neg");
+                // PERF: x0 is the architectural i32 zero, so using it as the
+                // minuend removes one LoadImm and its integer live range.
+                self.rv3(RvOpcode::Subw, dst, MachineReg::phys(ZERO), rhs);
+                return Ok(MachineReg::virt(dst));
+            }
             if matches!(
                 op,
                 MirBinaryOp::Add
@@ -1549,12 +1557,21 @@ impl<'a> LowerContext<'a> {
     fn const_reg(&mut self, value: ConstValue, expected: MirType) -> MachineReg {
         match expected {
             MirType::F32 => {
+                let dst = self.temp(RegClass::Float, Some(MirType::F32), "fconst");
+                if value == ConstValue::F32(0) {
+                    // PERF: exact +0.0 has the all-zero IEEE-754 bit pattern;
+                    // moving x0 avoids a LoadImm and an integer live range.
+                    self.inst(
+                        MachineOpcode::Rv(RvOpcode::FmvWX),
+                        vec![reg(MachineReg::virt(dst)), reg(MachineReg::phys(ZERO))],
+                    );
+                    return MachineReg::virt(dst);
+                }
                 let bits = match value {
                     ConstValue::F32(bits) => bits as i32,
                     ConstValue::I32(value) => value,
                 };
                 let int_tmp = self.temp(RegClass::Int, Some(MirType::I32), "fconst_bits");
-                let dst = self.temp(RegClass::Float, Some(MirType::F32), "fconst");
                 self.inst(
                     MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
                     vec![

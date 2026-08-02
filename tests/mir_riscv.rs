@@ -4122,6 +4122,53 @@ fn emits_float_ops_from_lir() {
 }
 
 #[test]
+fn lowers_i32_zero_minus_value_with_zero_register() {
+    let asm = optimized_lir_asm(
+        r#"
+        int main() {
+            int value = getint();
+            return 0 - value;
+        }
+        "#,
+    );
+    let has_zero_lhs = asm.lines().map(str::trim).any(|line| {
+        line.starts_with("subw ")
+            && line
+                .split(',')
+                .nth(1)
+                .is_some_and(|operand| operand.trim() == "zero")
+    });
+    assert!(has_zero_lhs, "expected subw to read x0 directly:\n{asm}");
+}
+
+#[test]
+fn lowers_positive_float_zero_without_integer_materialization() {
+    let asm = optimized_lir_asm(
+        r#"
+        int main() {
+            putfloat(0.0);
+            return 0;
+        }
+        "#,
+    );
+    assert!(asm.contains("\tfmv.w.x fa0, zero"), "{asm}");
+}
+
+#[test]
+fn preserves_negative_float_zero_bits() {
+    let asm = optimized_lir_asm(
+        r#"
+        int main() {
+            putfloat(-0.0);
+            return 0;
+        }
+        "#,
+    );
+    assert!(asm.contains(", -2147483648"), "{asm}");
+    assert!(!asm.contains("\tfmv.w.x fa0, zero"), "{asm}");
+}
+
+#[test]
 fn keeps_scalar_locals_in_callee_saved_registers() {
     let asm = lir_asm(
         r#"
