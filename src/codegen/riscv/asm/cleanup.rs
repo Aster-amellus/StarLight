@@ -8,7 +8,38 @@ const CONDITIONAL_BRANCH_SHRINK_SAFE_BYTES: u64 = 3500;
 /// physical liveness are explicit. At this point only exact post-expansion
 /// branch distance is unavailable to the Machine pipeline.
 pub(crate) fn cleanup_asm_lines(lines: Vec<String>) -> Vec<String> {
-    shrink_nearby_long_conditional_branches(lines)
+    remove_fallthrough_jumps(shrink_nearby_long_conditional_branches(lines))
+}
+
+fn remove_fallthrough_jumps(lines: Vec<String>) -> Vec<String> {
+    lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let target = parse_unconditional_jump(line);
+            let falls_through = target.is_some_and(|target| {
+                lines[index + 1..]
+                    .iter()
+                    .map(|next| next.trim())
+                    .take_while(|next| next.is_empty() || parse_label(next).is_some())
+                    .any(|next| parse_label(next) == Some(target))
+            });
+            (!falls_through).then(|| line.clone())
+        })
+        .collect()
+}
+
+fn parse_unconditional_jump(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    if let Some(target) = trimmed.strip_prefix("j ") {
+        return Some(target.trim());
+    }
+    let rest = trimmed.strip_prefix("jal ")?;
+    let operands = split_operands(rest);
+    let [destination, target] = operands.as_slice() else {
+        return None;
+    };
+    (*destination == "zero").then_some(*target)
 }
 
 fn shrink_nearby_long_conditional_branches(lines: Vec<String>) -> Vec<String> {
@@ -241,5 +272,37 @@ mod tests {
         assert!(cleaned.contains(&"\tlla t6, .L_main_bb2".to_string()));
         assert!(cleaned.contains(&"\tjalr zero, t6, 0".to_string()));
         assert!(cleaned.contains(&".L_main_longbr0:".to_string()));
+    }
+
+    #[test]
+    fn removes_jump_to_fallthrough_through_empty_labels() {
+        let cleaned = cleanup_asm_lines(vec![
+            "\tj .L_epilogue".to_string(),
+            ".L_empty:".to_string(),
+            ".L_epilogue:".to_string(),
+            "\tret".to_string(),
+        ]);
+
+        assert_eq!(
+            cleaned,
+            vec![
+                ".L_empty:".to_string(),
+                ".L_epilogue:".to_string(),
+                "\tret".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn keeps_jump_when_an_instruction_precedes_the_target() {
+        let lines = vec![
+            "\tj .L_epilogue".to_string(),
+            ".L_other:".to_string(),
+            "\taddi a0, a0, 1".to_string(),
+            ".L_epilogue:".to_string(),
+            "\tret".to_string(),
+        ];
+
+        assert_eq!(cleanup_asm_lines(lines.clone()), lines);
     }
 }
