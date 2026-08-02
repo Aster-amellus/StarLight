@@ -9,7 +9,7 @@ use starlight_compiler::hir::{
 use starlight_compiler::mir::analysis::alias::{AliasFacts, MemoryKey};
 use starlight_compiler::mir::analysis::memory_ssa::{MemoryAccessKind, MemorySsaLite};
 use starlight_compiler::mir::analysis::scev::ScevAnalysis;
-use starlight_compiler::mir::analysis::{Cfg, DominatorTree, LoopInfo};
+use starlight_compiler::mir::analysis::{Cfg, DominatorTree, FunctionEffectAnalysis, LoopInfo};
 use starlight_compiler::mir::core::loop_shape::{LoopSimplifyForm, analyze_counted_loop};
 use starlight_compiler::mir::pass_manager::{MirPassContext, MirPassDebugOptions, PassOutcome};
 use starlight_compiler::mir::passes::call_cse::PureCallCse;
@@ -38,6 +38,7 @@ use starlight_compiler::mir::passes::loop_simplify::LoopSimplify;
 use starlight_compiler::mir::passes::loop_tail_exit::LoopTailExit;
 use starlight_compiler::mir::passes::pipeline::o1_pipeline;
 use starlight_compiler::mir::passes::scalar_canonicalization::ScalarCanonicalization;
+use starlight_compiler::mir::passes::structural_recursion::StructuralRecursionElim;
 use starlight_compiler::mir::passes::tail_recursion::TailRecursionElim;
 use starlight_compiler::mir::passes::update_store::ReuseUpdateStoreAddress;
 use starlight_compiler::mir::passes::zero_init_loop::LargeZeroInitLoop;
@@ -8645,6 +8646,56 @@ fn inline_small_inlines_leaf_function_with_array_local() {
 }
 
 #[test]
+fn inline_small_keeps_large_compiler_frame_out_of_caller_frame() {
+    let mut program = match build_mir(
+        r#"
+        int callee() {
+            int values[32] = {};
+            return values[0];
+        }
+
+        int main() {
+            return callee();
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let callee = function_named(&program, "callee").symbol;
+    let Some(callee_function) = program
+        .functions
+        .iter_mut()
+        .find(|function| function.symbol == callee)
+    else {
+        panic!("missing callee");
+    };
+    let Some(frame) = callee_function.locals.iter().find_map(|(local, decl)| {
+        decl.object
+            .as_ref()
+            .is_some_and(|object| object.dims.as_slice() == [32])
+            .then_some(local)
+    }) else {
+        panic!("missing compiler frame");
+    };
+    let Some(frame_decl) = callee_function.locals.get_mut(frame) else {
+        panic!("missing compiler frame declaration");
+    };
+    frame_decl.kind = LocalKind::CompilerFrame;
+    let mut pass = InlineSmall;
+
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert!(program.functions.iter().any(|function| {
+        function.blocks.iter().any(|(_, block)| {
+            matches!(block.terminator, Terminator::Call { callee: called, .. } if called == callee)
+        })
+    }));
+}
+
+#[test]
 fn inline_small_inlines_non_recursive_nested_calls() {
     let mut symbols = SymbolTable::new();
     let main = symbols.alloc(function_symbol(
@@ -9663,6 +9714,264 @@ fn inline_self_recursive_once_expands_bounded_current_levels() {
 }
 
 #[test]
+fn structural_recursion_elim_lowers_single_dividing_self_call() {
+    let mut program = match build_mir(
+        r#"
+        int fold(int seed, int rank) {
+            if (rank == 0) {
+                return seed;
+            }
+            int child = fold(seed, rank / 2);
+            if (rank % 2 == 0) {
+                return child + seed;
+            }
+            return child - seed;
+        }
+
+        int main() {
+            int rank = getint();
+            return fold(1, rank) + fold(2, rank);
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let mut pass = StructuralRecursionElim;
+    let mut ctx = MirPassContext::default();
+
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    let function = function_named(&program, "fold");
+    assert_eq!(self_call_count(function, function.symbol), 0);
+    assert_eq!(
+        function
+            .locals
+            .iter()
+            .filter(|(_, local)| {
+                local
+                    .object
+                    .as_ref()
+                    .is_some_and(|object| object.dims.as_slice() == [32])
+            })
+            .count(),
+        1,
+        "only the changing rank should require an explicit frame"
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("structural-recursion-elimination", "rewrites"),
+        1
+    );
+    let symbol = function.symbol;
+    assert!(
+        FunctionEffectAnalysis::new(&program).is_pure(symbol),
+        "compiler-owned recursion frames must not make a pure function observable"
+    );
+    verify_mir_program(&program).unwrap_or_else(|err| panic!("{err}"));
+}
+
+#[test]
+fn structural_recursion_elim_rejects_missing_nonzero_guard() {
+    let mut program = match build_mir(
+        r#"
+        int fold(int rank) {
+            int child = fold(rank / 2);
+            return child + rank;
+        }
+
+        int main() {
+            return fold(getint());
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let symbol = function_named(&program, "fold").symbol;
+    let mut pass = StructuralRecursionElim;
+    let mut ctx = MirPassContext::default();
+
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    let function = function_named(&program, "fold");
+    assert_eq!(self_call_count(function, symbol), 1);
+    assert!(
+        function
+            .locals
+            .iter()
+            .all(|(_, local)| local.object.is_none())
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("structural-recursion-elimination", "rejected_termination"),
+        1
+    );
+}
+
+#[test]
+fn structural_recursion_elim_rejects_excessive_frame_state() {
+    let mut program = match build_mir(
+        r#"
+        int fold(int rank) {
+            if (rank == 0) {
+                return 0;
+            }
+            int v0 = rank + 1;
+            int v1 = rank + 2;
+            int v2 = rank + 3;
+            int v3 = rank + 4;
+            int v4 = rank + 5;
+            int child = fold(rank / 2);
+            return child + v0 + v1 + v2 + v3 + v4;
+        }
+
+        int main() {
+            return fold(getint());
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let symbol = function_named(&program, "fold").symbol;
+    let mut pass = StructuralRecursionElim;
+    let mut ctx = MirPassContext::default();
+
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(self_call_count(function_named(&program, "fold"), symbol), 1);
+    assert_eq!(
+        ctx.stats
+            .counter("structural-recursion-elimination", "rejected_pressure"),
+        1
+    );
+}
+
+#[test]
+fn structural_recursion_elim_rejects_non_dividing_rank() {
+    let mut program = match build_mir(
+        r#"
+        int fold(int rank) {
+            if (rank == 0) {
+                return 0;
+            }
+            int child = fold(rank - 1);
+            return child + rank;
+        }
+
+        int main() {
+            int rank = getint();
+            return fold(rank) + fold(rank);
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let symbol = function_named(&program, "fold").symbol;
+    let mut pass = StructuralRecursionElim;
+    let mut ctx = MirPassContext::default();
+
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(self_call_count(function_named(&program, "fold"), symbol), 1);
+    assert_eq!(
+        ctx.stats
+            .counter("structural-recursion-elimination", "rejected_ranking"),
+        1
+    );
+}
+
+#[test]
+fn structural_recursion_elim_rejects_readonly_memory_environment() {
+    let mut program = match build_mir(
+        r#"
+        int value = 7;
+
+        int fold(int rank) {
+            if (rank == 0) {
+                return value;
+            }
+            int child = fold(rank / 2);
+            return child + value;
+        }
+
+        int main() {
+            int rank = getint();
+            return fold(rank) + fold(rank);
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let symbol = function_named(&program, "fold").symbol;
+    let mut pass = StructuralRecursionElim;
+    let mut ctx = MirPassContext::default();
+
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(self_call_count(function_named(&program, "fold"), symbol), 1);
+    assert_eq!(
+        ctx.stats
+            .counter("structural-recursion-elimination", "rejected_effect"),
+        1
+    );
+}
+
+#[test]
+fn structural_recursion_elim_rejects_mutual_reentry() {
+    let mut program = match build_mir(
+        r#"
+        int bounce(int rank) {
+            return fold(rank);
+        }
+
+        int fold(int rank) {
+            if (rank == 0) {
+                return 0;
+            }
+            int child = fold(rank / 2);
+            return child + bounce(rank);
+        }
+
+        int main() {
+            int rank = getint();
+            return fold(rank) + fold(rank);
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let symbol = function_named(&program, "fold").symbol;
+    let mut pass = StructuralRecursionElim;
+    let mut ctx = MirPassContext::default();
+
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(self_call_count(function_named(&program, "fold"), symbol), 1);
+    assert_eq!(
+        ctx.stats
+            .counter("structural-recursion-elimination", "rejected_reentry"),
+        1
+    );
+}
+
+#[test]
 fn tail_recursion_elim_uses_loop_locals_not_entry_params() {
     let mut symbols = SymbolTable::new();
     let fun = symbols.alloc(function_symbol(
@@ -9678,7 +9987,6 @@ fn tail_recursion_elim_uses_loop_locals_not_entry_params() {
     let mut locals = Arena::new();
     let n = push_param_i32_local(&mut locals, "n");
     let acc = push_param_i32_local(&mut locals, "acc");
-    let next_n = push_temp_i32_local(&mut locals, "next_n");
     let next_acc = push_temp_i32_local(&mut locals, "next_acc");
     let call_result = push_temp_i32_local(&mut locals, "call_result");
     let mut blocks = Arena::new();
@@ -9686,7 +9994,7 @@ fn tail_recursion_elim_uses_loop_locals_not_entry_params() {
         statements: Vec::new(),
         terminator: Terminator::Call {
             callee: fun,
-            args: vec![copy_local(next_n), copy_local(next_acc)],
+            args: vec![copy_local(n), copy_local(next_acc)],
             destination: Some(Place::Local(call_result)),
             target: BasicBlockId::from_raw(1),
         },
@@ -9742,6 +10050,7 @@ fn tail_recursion_elim_uses_loop_locals_not_entry_params() {
     )));
 
     let block = test_block(function, 0);
+    let n_tail = local_named(function, "n.tail");
     assert_eq!(
         block.terminator,
         Terminator::Goto(BasicBlockId::from_raw(0))
@@ -9751,7 +10060,14 @@ fn tail_recursion_elim_uses_loop_locals_not_entry_params() {
         Statement::Assign {
             rvalue: Rvalue::Use(value),
             ..
-        } if operand_local(value) == Some(next_n)
+        } if operand_local(value) == Some(n_tail)
+    )));
+    assert!(!block.statements.iter().any(|statement| matches!(
+        statement,
+        Statement::Assign {
+            rvalue: Rvalue::Use(value),
+            ..
+        } if operand_local(value) == Some(n)
     )));
     assert!(block.statements.iter().any(|statement| matches!(
         statement,

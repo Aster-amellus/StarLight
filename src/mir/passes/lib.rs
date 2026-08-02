@@ -59,6 +59,8 @@ pub mod pipeline;
 #[path = "memory/region_scalar_promotion.rs"]
 pub mod region_scalar_promotion;
 pub mod scalar_canonicalization;
+#[path = "ipo/structural_recursion.rs"]
+pub mod structural_recursion;
 #[path = "ipo/tail_recursion.rs"]
 pub mod tail_recursion;
 #[path = "memory/store_address_reuse.rs"]

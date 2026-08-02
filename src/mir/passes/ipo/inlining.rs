@@ -16,8 +16,8 @@ use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::framework::{ChangeSet, PassInfo};
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalDecl, LocalId, MirBinaryOp, MirFunction, MirProgram, MirType,
-    Operand, Place, Rvalue, Statement, SwitchIntCase, Terminator,
+    BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram,
+    MirType, Operand, Place, Rvalue, Statement, SwitchIntCase, Terminator,
 };
 
 pub struct InlineSmall;
@@ -27,6 +27,7 @@ pub struct InlineSelfRecursiveOnce;
 
 const MAX_INLINE_BLOCKS: usize = 64;
 const MAX_INLINE_STATEMENTS: usize = 640;
+const MAX_INLINE_COMPILER_FRAME_ELEMENTS: usize = 16;
 const MAX_INLINE_ROUNDS: usize = 8;
 const MAX_CALLER_BLOCKS_AFTER_INLINE: usize = 128;
 const MAX_CALLER_STATEMENTS_AFTER_INLINE: usize = 1600;
@@ -1284,6 +1285,14 @@ fn is_inline_candidate(function: &MirFunction, call_graph: &BTreeMap<u32, Vec<u3
     if function_is_recursive(function.symbol.raw(), call_graph) {
         return false;
     }
+    // PERF: Structural recursion deliberately replaces dynamic call frames with
+    // bounded compiler-owned storage. Inlining such a function would duplicate
+    // that storage and undo the transformation's code-size/frame-size budget.
+    if compiler_frame_elements(function)
+        .is_none_or(|elements| elements > MAX_INLINE_COMPILER_FRAME_ELEMENTS)
+    {
+        return false;
+    }
     let mut statement_count = 0usize;
     for (_, block) in function.blocks.iter() {
         statement_count += block.statements.len();
@@ -1292,6 +1301,25 @@ fn is_inline_candidate(function: &MirFunction, call_graph: &BTreeMap<u32, Vec<u3
         }
     }
     true
+}
+
+fn compiler_frame_elements(function: &MirFunction) -> Option<usize> {
+    function
+        .locals
+        .iter()
+        .filter(|(_, local)| local.kind == LocalKind::CompilerFrame)
+        .filter_map(|(_, local)| local.object.as_ref())
+        .try_fold(0usize, |total, object| {
+            let elements = if object.dims.is_empty() {
+                1
+            } else {
+                object
+                    .dims
+                    .iter()
+                    .try_fold(1usize, |count, dim| count.checked_mul(*dim))?
+            };
+            total.checked_add(elements)
+        })
 }
 
 fn function_statement_count(function: &MirFunction) -> usize {

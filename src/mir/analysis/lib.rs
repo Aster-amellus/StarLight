@@ -8,6 +8,7 @@ pub mod loop_transition;
 pub mod memory_effects;
 pub mod memory_ssa;
 pub mod range;
+mod recursive_region;
 pub mod scev;
 mod small_object_values;
 
@@ -19,6 +20,7 @@ use crate::mir::{BasicBlockId, MirFunction};
 pub use function_effects::FunctionEffectAnalysis;
 pub(crate) use function_memory_summary::FunctionMemorySummaryAnalysis;
 pub use loop_nest::{LoopId, LoopNestAnalysis, LoopNestNode};
+pub(crate) use recursive_region::{RecursiveCallSite, RecursiveRegionSummary};
 pub(crate) use small_object_values::{SmallObjectValueAnalysis, SmallObjectValueQuery};
 
 #[derive(Debug, Clone)]

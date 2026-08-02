@@ -2,8 +2,8 @@ use crate::mir::passes::{
     MirPass, bounded_power_ladder, call_cse, cfg, const_fold, dead_store, defer_zero_init,
     dominated_load_cse, function_dce, global_initializer_store_elim, inline_small, load_store,
     loop_bitwise_digit_reduction, loop_domain_partition, loop_group, loop_overwrite,
-    loop_repeat_overwrite, loop_simplify, region_scalar_promotion, tail_recursion, update_store,
-    zero_init_loop,
+    loop_repeat_overwrite, loop_simplify, region_scalar_promotion, structural_recursion,
+    tail_recursion, update_store, zero_init_loop,
 };
 
 pub fn o1_pipeline() -> Vec<Box<dyn MirPass>> {
@@ -51,6 +51,7 @@ fn ipo_cleanup() -> Vec<Box<dyn MirPass>> {
         Box::new(bounded_power_ladder::BoundedPowerLadderReduction),
         Box::new(inline_small::InlineSmall),
         Box::new(tail_recursion::TailRecursionElim),
+        Box::new(structural_recursion::StructuralRecursionElim),
         Box::new(inline_small::InlineSelfRecursiveOnce),
         Box::new(inline_small::InlineSmall),
         Box::new(call_cse::PureCallCse),

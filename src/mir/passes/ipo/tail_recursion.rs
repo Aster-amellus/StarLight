@@ -1,4 +1,5 @@
 use crate::error::CompileError;
+use crate::mir::analysis::RecursiveRegionSummary;
 use crate::mir::core::expr::copy_local;
 use crate::mir::core::remap::{remap_statement, remap_terminator};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
@@ -36,32 +37,17 @@ impl MirPass for TailRecursionElim {
 }
 
 fn optimize_function(function: &mut MirFunction) -> Result<bool, CompileError> {
-    let params = param_locals(function);
+    let summary = RecursiveRegionSummary::analyze(function);
+    let params = summary.params().to_vec();
     if params.is_empty() {
         return Ok(false);
     }
 
-    let tail_blocks = function
-        .blocks
+    let tail_blocks = summary
+        .self_calls()
         .iter()
-        .filter_map(|(block_id, block)| {
-            let Terminator::Call {
-                callee,
-                args,
-                destination,
-                target,
-            } = &block.terminator
-            else {
-                return None;
-            };
-            if *callee != function.symbol || args.len() != params.len() {
-                return None;
-            }
-            if !tail_return_matches(function, *target, destination) {
-                return None;
-            }
-            Some(block_id)
-        })
+        .filter(|call| call.tail && call.args.len() == params.len())
+        .map(|call| call.block)
         .collect::<Vec<_>>();
     if tail_blocks.is_empty() {
         return Ok(false);
@@ -78,52 +64,24 @@ fn optimize_function(function: &mut MirFunction) -> Result<bool, CompileError> {
     let rewrites = tail_blocks
         .into_iter()
         .map(|block_id| {
-            let args = match function.blocks.get(block_id) {
-                Some(BasicBlock {
-                    terminator: Terminator::Call { args, .. },
-                    ..
-                }) => args.clone(),
-                _ => Vec::new(),
+            let Some(BasicBlock {
+                terminator: Terminator::Call { args, .. },
+                ..
+            }) = function.blocks.get(block_id)
+            else {
+                return Err(CompileError::new(
+                    "internal error: tail recursion call disappeared during parameter remap",
+                ));
             };
-            (block_id, args)
+            Ok((block_id, args.clone()))
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, _>>()?;
     insert_param_prologue(function, old_entry, &params, &loop_params);
 
     for (block_id, args) in rewrites {
         rewrite_tail_call(function, block_id, old_entry, &loop_params, args)?;
     }
     Ok(true)
-}
-
-fn param_locals(function: &MirFunction) -> Vec<LocalId> {
-    function
-        .locals
-        .iter()
-        .filter(|(_, local)| local.kind == LocalKind::Param)
-        .map(|(local_id, _)| local_id)
-        .collect()
-}
-
-fn tail_return_matches(
-    function: &MirFunction,
-    target: BasicBlockId,
-    destination: &Option<Place>,
-) -> bool {
-    let Some(block) = function.blocks.get(target) else {
-        return false;
-    };
-    if !block.statements.is_empty() {
-        return false;
-    }
-    match (&block.terminator, destination) {
-        (Terminator::Return(None), None) => true,
-        (Terminator::Return(Some(Operand::Copy(value))), Some(destination))
-        | (Terminator::Return(Some(Operand::Move(value))), Some(destination)) => {
-            value.as_ref() == destination
-        }
-        _ => false,
-    }
 }
 
 fn rewrite_tail_call(

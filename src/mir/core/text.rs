@@ -8,6 +8,7 @@ pub fn local_kind_text(kind: LocalKind) -> &'static str {
         LocalKind::Param => "param",
         LocalKind::Source => "source",
         LocalKind::Temp => "temp",
+        LocalKind::CompilerFrame => "compiler-frame",
         LocalKind::ReturnSlot => "return",
     }
 }

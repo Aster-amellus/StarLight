@@ -144,6 +144,8 @@ pub enum LocalKind {
     Param,
     Source,
     Temp,
+    /// Compiler-owned bounded storage with pass-proven initialization.
+    CompilerFrame,
     ReturnSlot,
 }
 

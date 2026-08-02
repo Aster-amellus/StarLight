@@ -415,7 +415,10 @@ impl AliasFacts {
                 && !self.address_taken.contains(&local)
                 && matches!(
                     info.kind,
-                    LocalKind::Source | LocalKind::Temp | LocalKind::Param
+                    LocalKind::Source
+                        | LocalKind::Temp
+                        | LocalKind::CompilerFrame
+                        | LocalKind::Param
                 )
         })
     }
@@ -425,7 +428,10 @@ impl AliasFacts {
             !self.address_taken.contains(&local)
                 && matches!(
                     info.kind,
-                    LocalKind::Source | LocalKind::Temp | LocalKind::Param
+                    LocalKind::Source
+                        | LocalKind::Temp
+                        | LocalKind::CompilerFrame
+                        | LocalKind::Param
                 )
         })
     }
