@@ -463,32 +463,35 @@ impl<M: MachineSpillCostModel> GreedyMachineAllocator<M> {
         copy_affinity: &MachineCopyAffinity,
         intervals: &BTreeMap<u32, MachineLiveInterval>,
     ) -> Option<PhysReg> {
-        let mut candidates = self
+        // PERF: This is the hottest GreedyRA loop. The former stable sort
+        // recomputed copy affinity and reservation costs O(R log R) times for
+        // every live interval. The rank includes target order, so a linear
+        // minimum over the identical total-order key preserves the chosen
+        // register while computing each candidate's costs once.
+        let mut best = None;
+        for (target_order, reg) in self
             .target
             .allocatable_regs(interval.class)
             .iter()
             .copied()
             .enumerate()
-            .filter(|(_, reg)| matrix.can_assign(interval, *reg))
-            .collect::<Vec<_>>();
-        candidates.sort_by(|(lhs_index, lhs), (rhs_index, rhs)| {
-            let lhs_affinity = copy_affinity.assigned_weight(interval.vreg, *lhs, matrix);
-            let rhs_affinity = copy_affinity.assigned_weight(interval.vreg, *rhs, matrix);
-            rhs_affinity
-                .cmp(&lhs_affinity)
-                .then_with(|| {
-                    let lhs_reserved = copy_affinity
-                        .reserved_for_overlapping_affinity(interval, *lhs, matrix, intervals);
-                    let rhs_reserved = copy_affinity
-                        .reserved_for_overlapping_affinity(interval, *rhs, matrix, intervals);
-                    lhs_reserved.cmp(&rhs_reserved)
-                })
-                .then_with(|| {
-                    self.register_rank(interval, *lhs, *lhs_index)
-                        .cmp(&self.register_rank(interval, *rhs, *rhs_index))
-                })
-        });
-        candidates.first().map(|(_, reg)| *reg)
+        {
+            if !matrix.can_assign(interval, reg) {
+                continue;
+            }
+            let affinity = copy_affinity.assigned_weight(interval.vreg, reg, matrix);
+            let reserved =
+                copy_affinity.reserved_for_overlapping_affinity(interval, reg, matrix, intervals);
+            let rank = self.register_rank(interval, reg, target_order);
+            let key = (std::cmp::Reverse(affinity), reserved, rank);
+            if best
+                .as_ref()
+                .is_none_or(|(best_key, _): &(_, PhysReg)| key < *best_key)
+            {
+                best = Some((key, reg));
+            }
+        }
+        best.map(|(_, reg)| reg)
     }
 
     fn register_rank(
