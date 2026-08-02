@@ -1,13 +1,13 @@
 use starlight_compiler::codegen::riscv::machine::{
     GreedyMachineAllocator, GreedyMachineAllocatorConfig, MachineAllocationMatrix, MachineBlockId,
     MachineFramePlan, MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg,
-    MachineVRegId, PseudoOpcode, RegClass, Rv64GcTarget, RvOpcode, analyze_machine_liveness,
-    coalesce_machine_copies, eliminate_machine_loop_control_iv, emit_machine_function,
-    finalize_machine_frame_operands, fold_physical_producer_copies,
+    MachineVRegId, PhysReg, PseudoOpcode, RegClass, Rv64GcTarget, RvOpcode,
+    analyze_machine_liveness, coalesce_machine_copies, eliminate_machine_loop_control_iv,
+    emit_machine_function, finalize_machine_frame_operands, fold_physical_producer_copies,
     fold_post_schedule_physical_identities, hoist_machine_loop_constants, is_callee_saved,
     lower_lir_function_to_machine, plan_machine_frame, rewrite_machine_spills,
     rotate_machine_loop_branches, schedule_machine_function, strength_reduce_machine_loop_divisors,
-    target::{A0, A1, A2, FA0, FA1, FA2, S0, S1, S2, S3, S4, T0, T1, ZERO},
+    target::{A0, A1, A2, A3, A4, FA0, FA1, FA2, S0, S1, S2, S3, S4, T0, T1, T2, ZERO},
     verify_machine_function,
 };
 use starlight_compiler::hir::symbol::SymbolId;
@@ -720,6 +720,166 @@ fn machine_scheduler_moves_late_physical_self_update_into_load_use_gap() {
         schedule_machine_function(&mut function).late_load_use_gaps_filled,
         0
     );
+}
+
+#[test]
+fn machine_scheduler_moves_late_physical_integer_work_into_load_use_gap() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    function.append_inst(entry, physical_load_word(T0, A0));
+    function.append_inst(entry, physical_r3(RvOpcode::Mulw, T1, T0, A1));
+    function.append_inst(entry, physical_store_word(T1, A2));
+    function.append_inst(entry, physical_r3(RvOpcode::Addw, T2, A3, A4));
+
+    let stats = schedule_machine_function(&mut function);
+    let insts = &function.blocks.get(entry).unwrap().insts;
+    assert_eq!(stats.late_load_use_gaps_filled, 1);
+    assert_eq!(insts[0].opcode, MachineOpcode::Rv(RvOpcode::Lw));
+    assert_eq!(insts[1].opcode, MachineOpcode::Rv(RvOpcode::Addw));
+    assert_eq!(insts[2].opcode, MachineOpcode::Rv(RvOpcode::Mulw));
+    assert_eq!(insts[3].opcode, MachineOpcode::Rv(RvOpcode::Sw));
+}
+
+#[test]
+fn machine_scheduler_keeps_late_integer_work_after_crossed_war() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    function.append_inst(entry, physical_load_word(T0, A0));
+    function.append_inst(entry, physical_r3(RvOpcode::Mulw, T1, T0, A1));
+    function.append_inst(entry, physical_store_word(T1, A2));
+    function.append_inst(entry, physical_r3(RvOpcode::Addw, A2, A3, A4));
+
+    let stats = schedule_machine_function(&mut function);
+    let insts = &function.blocks.get(entry).unwrap().insts;
+    assert_eq!(stats.late_load_use_gaps_filled, 0);
+    assert_eq!(insts[1].opcode, MachineOpcode::Rv(RvOpcode::Mulw));
+    assert_eq!(insts[2].opcode, MachineOpcode::Rv(RvOpcode::Sw));
+    assert_eq!(insts[3].opcode, MachineOpcode::Rv(RvOpcode::Addw));
+}
+
+#[test]
+fn machine_scheduler_keeps_late_integer_work_after_crossed_raw() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    function.append_inst(entry, physical_load_word(T0, A0));
+    function.append_inst(entry, physical_r3(RvOpcode::Mulw, T1, T0, A1));
+    function.append_inst(entry, physical_store_word(T1, A2));
+    function.append_inst(entry, physical_r3(RvOpcode::Addw, T2, T1, A3));
+
+    let stats = schedule_machine_function(&mut function);
+    let insts = &function.blocks.get(entry).unwrap().insts;
+    assert_eq!(stats.late_load_use_gaps_filled, 0);
+    assert_eq!(insts[1].opcode, MachineOpcode::Rv(RvOpcode::Mulw));
+    assert_eq!(insts[2].opcode, MachineOpcode::Rv(RvOpcode::Sw));
+    assert_eq!(insts[3].opcode, MachineOpcode::Rv(RvOpcode::Addw));
+}
+
+#[test]
+fn machine_scheduler_keeps_late_float_copy_out_of_integer_load_gap() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    function.append_inst(entry, physical_load_word(T0, A0));
+    function.append_inst(entry, physical_r3(RvOpcode::Mulw, T1, T0, A1));
+    function.append_inst(entry, physical_store_word(T1, A2));
+    function.append_inst(entry, physical_copy(FA1, FA0));
+
+    let stats = schedule_machine_function(&mut function);
+    let insts = &function.blocks.get(entry).unwrap().insts;
+    assert_eq!(stats.late_load_use_gaps_filled, 0);
+    assert_eq!(insts[1].opcode, MachineOpcode::Rv(RvOpcode::Mulw));
+    assert_eq!(insts[2].opcode, MachineOpcode::Rv(RvOpcode::Sw));
+    assert_eq!(insts[3].opcode, MachineOpcode::Pseudo(PseudoOpcode::Copy));
+}
+
+#[test]
+fn machine_scheduler_keeps_late_work_with_an_inflight_input() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    function.append_inst(entry, physical_load_word(T0, A0));
+    function.append_inst(entry, physical_r3(RvOpcode::Mulw, T1, A3, A4));
+    function.append_inst(entry, physical_r3(RvOpcode::Mulw, T2, T0, A1));
+    function.append_inst(entry, physical_r3(RvOpcode::Addw, A3, T1, A2));
+
+    let stats = schedule_machine_function(&mut function);
+    let insts = &function.blocks.get(entry).unwrap().insts;
+    assert_eq!(stats.late_load_use_gaps_filled, 0);
+    assert_eq!(insts[1].opcode, MachineOpcode::Rv(RvOpcode::Mulw));
+    assert_eq!(insts[2].opcode, MachineOpcode::Rv(RvOpcode::Mulw));
+    assert_eq!(insts[3].opcode, MachineOpcode::Rv(RvOpcode::Addw));
+}
+
+#[test]
+fn machine_scheduler_prefers_a_late_self_update_over_nearer_integer_work() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    function.append_inst(entry, physical_load_word(T0, A0));
+    function.append_inst(entry, physical_r3(RvOpcode::Mulw, T1, T0, A1));
+    function.append_inst(entry, physical_store_word(T1, A2));
+    function.append_inst(entry, physical_r3(RvOpcode::Addw, T2, A3, A4));
+    function.append_inst(entry, physical_addi(A0, A0, 4));
+
+    let stats = schedule_machine_function(&mut function);
+    let insts = &function.blocks.get(entry).unwrap().insts;
+    assert_eq!(stats.late_load_use_gaps_filled, 2);
+    assert_eq!(insts[0].opcode, MachineOpcode::Rv(RvOpcode::Lw));
+    assert_eq!(insts[1].opcode, MachineOpcode::Rv(RvOpcode::Addi));
+    assert_eq!(insts[2].opcode, MachineOpcode::Rv(RvOpcode::Addw));
+    assert_eq!(insts[3].opcode, MachineOpcode::Rv(RvOpcode::Mulw));
+    assert_eq!(insts[4].opcode, MachineOpcode::Rv(RvOpcode::Sw));
+}
+
+fn physical_load_word(destination: PhysReg, address: PhysReg) -> MachineInst {
+    MachineInst::new(
+        MachineOpcode::Rv(RvOpcode::Lw),
+        vec![
+            MachineOperand::reg(MachineReg::phys(destination)),
+            MachineOperand::reg(MachineReg::phys(address)),
+            MachineOperand::imm(0),
+        ],
+    )
+}
+
+fn physical_store_word(value: PhysReg, address: PhysReg) -> MachineInst {
+    MachineInst::new(
+        MachineOpcode::Rv(RvOpcode::Sw),
+        vec![
+            MachineOperand::reg(MachineReg::phys(value)),
+            MachineOperand::reg(MachineReg::phys(address)),
+            MachineOperand::imm(0),
+        ],
+    )
+}
+
+fn physical_r3(opcode: RvOpcode, destination: PhysReg, lhs: PhysReg, rhs: PhysReg) -> MachineInst {
+    MachineInst::new(
+        MachineOpcode::Rv(opcode),
+        vec![
+            MachineOperand::reg(MachineReg::phys(destination)),
+            MachineOperand::reg(MachineReg::phys(lhs)),
+            MachineOperand::reg(MachineReg::phys(rhs)),
+        ],
+    )
+}
+
+fn physical_addi(destination: PhysReg, source: PhysReg, immediate: i64) -> MachineInst {
+    MachineInst::new(
+        MachineOpcode::Rv(RvOpcode::Addi),
+        vec![
+            MachineOperand::reg(MachineReg::phys(destination)),
+            MachineOperand::reg(MachineReg::phys(source)),
+            MachineOperand::imm(immediate),
+        ],
+    )
+}
+
+fn physical_copy(destination: PhysReg, source: PhysReg) -> MachineInst {
+    MachineInst::new(
+        MachineOpcode::Pseudo(PseudoOpcode::Copy),
+        vec![
+            MachineOperand::reg(MachineReg::phys(destination)),
+            MachineOperand::reg(MachineReg::phys(source)),
+        ],
+    )
 }
 
 #[test]

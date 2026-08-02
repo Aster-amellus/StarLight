@@ -44,7 +44,7 @@ pub fn schedule_machine_function(function: &mut MachineFunction) -> MachineSched
         while index + 2 < block.insts.len() {
             let filled = fill_load_use_gap(&mut block.insts, index);
             stats.load_use_gaps_filled += filled;
-            let late_filled = fill_late_physical_self_updates(&mut block.insts, index);
+            let late_filled = fill_late_physical_integer_work(&mut block.insts, index);
             stats.late_load_use_gaps_filled += late_filled;
             index += filled.saturating_add(late_filled).saturating_add(1);
         }
@@ -52,7 +52,7 @@ pub fn schedule_machine_function(function: &mut MachineFunction) -> MachineSched
     stats
 }
 
-fn fill_late_physical_self_updates(insts: &mut [MachineInst], load_index: usize) -> usize {
+fn fill_late_physical_integer_work(insts: &mut [MachineInst], load_index: usize) -> usize {
     let Some(load) = insts.get(load_index) else {
         return 0;
     };
@@ -68,21 +68,31 @@ fn fill_late_physical_self_updates(insts: &mut [MachineInst], load_index: usize)
         let search_end = insts
             .len()
             .min(use_index.saturating_add(MAX_LATE_FILLER_LOOKAHEAD + 1));
-        let Some(candidate_index) = ((use_index + 1)..search_end).find(|candidate_index| {
-            let candidate = &insts[*candidate_index];
-            is_physical_self_update(candidate)
-                && independent_of_load_result(candidate, &load_access)
-                && insts[use_index..*candidate_index]
+        let mut candidates = (use_index + 1)..search_end;
+        let legal_candidate = |candidate_index: usize| {
+            let candidate = &insts[candidate_index];
+            independent_of_load_result(candidate, &load_access)
+                && inputs_ready_before_load(insts, load_index, candidate_index)
+                && insts[use_index..candidate_index]
                     .iter()
                     .all(|crossed| can_cross_late_filler(crossed, candidate))
+        };
+        let preferred = candidates.clone().find(|candidate_index| {
+            is_physical_self_update(&insts[*candidate_index]) && legal_candidate(*candidate_index)
+        });
+        let Some(candidate_index) = preferred.or_else(|| {
+            candidates.find(|candidate_index| {
+                is_late_physical_integer_work(&insts[*candidate_index])
+                    && legal_candidate(*candidate_index)
+            })
         }) else {
             break;
         };
 
-        // PERF: Post-RA self-updates cannot raise register pressure. Moving one
-        // after the old value's last use fills an exposed load-use slot while
-        // preserving every memory/FP instruction's relative order. Full typed
-        // RAW/WAR/WAW checks above reject an old-address use or fixed boundary.
+        // PERF: Post-RA register assignments are fixed, so moving independent
+        // single-issue integer work cannot create spills. It fills an exposed
+        // load-use slot while preserving every memory/FP instruction's relative
+        // order. Full typed RAW/WAR/WAW checks reject fixed-register hazards.
         insts[use_index..=candidate_index].rotate_right(1);
         filled += 1;
         use_index += 1;
@@ -120,6 +130,53 @@ fn independent_of_load_result(candidate: &MachineInst, load_access: &RegAccess) 
     let candidate_access = reg_access(candidate);
     disjoint(&load_access.defs, &candidate_access.uses)
         && disjoint(&load_access.defs, &candidate_access.defs)
+}
+
+fn inputs_ready_before_load(
+    insts: &[MachineInst],
+    load_index: usize,
+    candidate_index: usize,
+) -> bool {
+    let Some(candidate) = insts.get(candidate_index) else {
+        return false;
+    };
+    let Some(inflight) = insts.get(load_index + 1..candidate_index) else {
+        return false;
+    };
+    let candidate_access = reg_access(candidate);
+    // PERF: A filler must already be ready when the load issues. Otherwise
+    // hiding load latency can shorten a different producer-consumer chain.
+    inflight.iter().all(|inst| {
+        let access = reg_access(inst);
+        disjoint(&access.defs, &candidate_access.uses)
+    })
+}
+
+fn is_late_physical_integer_work(inst: &MachineInst) -> bool {
+    if !inst.implicit_uses.is_empty() || !inst.implicit_defs.is_empty() {
+        return false;
+    }
+
+    has_only_physical_registers(inst)
+        && (matches!(
+            inst.opcode,
+            MachineOpcode::Rv(opcode)
+                if opcode.extension() == super::RvExtension::I
+                    && matches!(
+                        opcode.profile(),
+                        OperandProfile::R { .. }
+                            | OperandProfile::I { .. }
+                            | OperandProfile::Unary { .. }
+                    )
+        ) || (matches!(inst.opcode, MachineOpcode::Pseudo(PseudoOpcode::Copy))
+            && matches!(
+                inst.operands.as_slice(),
+                [
+                    MachineOperand::Reg(MachineReg::Phys(destination)),
+                    MachineOperand::Reg(MachineReg::Phys(source)),
+                ] if destination.class() == super::RegClass::Int
+                    && source.class() == super::RegClass::Int
+            )))
 }
 
 fn is_physical_self_update(inst: &MachineInst) -> bool {
