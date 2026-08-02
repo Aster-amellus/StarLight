@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::mir::MirType;
 
-use super::cfg::MachineCfgFacts;
 use super::liveness::{
     MachineInstLocation as InstLocation, MachineVRegSummary as VRegSummary, collect_inst_accesses,
     machine_inst_at as inst_at, peak_register_pressure, summarize_machine_vregs as summarize_vregs,
 };
+use super::loop_info::{MachineLoopInfo, MachineNaturalLoop};
 use super::target::{INT_ALLOCATABLE_GREEDY, ZERO};
 use super::{
     MachineBlock, MachineBlockId, MachineFunction, MachineInst, MachineOpcode, MachineOperand,
@@ -24,6 +24,8 @@ pub struct MachineLoopCursorStats {
     pub loops_seen: usize,
     pub candidates_seen: usize,
     pub control_ivs_eliminated: usize,
+    pub entry_guards_eliminated: usize,
+    pub entry_guard_rollbacks: usize,
     pub rejected_cfg: usize,
     pub rejected_call: usize,
     pub rejected_control: usize,
@@ -88,20 +90,34 @@ enum Reject {
 /// sufficient. Every selected cursor advances by a positive power-of-two I12
 /// byte stride on each iteration.
 pub fn eliminate_machine_loop_control_iv(function: &mut MachineFunction) -> MachineLoopCursorStats {
+    eliminate_machine_loop_control_iv_impl(function, true)
+}
+
+pub(crate) fn eliminate_machine_loop_control_iv_preserving_entry_guards(
+    function: &mut MachineFunction,
+) -> MachineLoopCursorStats {
+    eliminate_machine_loop_control_iv_impl(function, false)
+}
+
+fn eliminate_machine_loop_control_iv_impl(
+    function: &mut MachineFunction,
+    eliminate_implied_entry_guards: bool,
+) -> MachineLoopCursorStats {
     let mut stats = MachineLoopCursorStats::default();
-    let Some(cfg) = MachineCfgFacts::new(function) else {
+    let Some(loop_info) = MachineLoopInfo::new(function) else {
         stats.rejected_cfg = 1;
         return stats;
     };
 
-    let loop_blocks = cfg
+    let loop_blocks = loop_info
+        .cfg()
         .reachable_blocks()
-        .filter(|block| cfg.successors(*block).contains(block))
+        .filter(|block| loop_info.cfg().successors(*block).contains(block))
         .collect::<Vec<_>>();
-    let predecessors = function.explicit_predecessors();
 
     for loop_block in loop_blocks {
         stats.loops_seen += 1;
+        let predecessors = function.explicit_predecessors();
         let summaries = summarize_vregs(function);
         let candidate = match find_candidate(function, &predecessors, &summaries, loop_block) {
             Ok(candidate) => candidate,
@@ -111,12 +127,20 @@ pub fn eliminate_machine_loop_control_iv(function: &mut MachineFunction) -> Mach
             }
         };
         stats.candidates_seen += 1;
+        let entry_guard_redundant = eliminate_implied_entry_guards
+            && same_positive_outer_domain(
+                function,
+                &loop_info,
+                &predecessors,
+                &summaries,
+                candidate,
+            );
 
         let pressure_blocks = [candidate.preheader, candidate.loop_block];
         if !rewrite_under_pressure_limit(
             function,
             &pressure_blocks,
-            |function| rewrite_candidate(function, candidate),
+            |function| rewrite_candidate(function, candidate, entry_guard_redundant),
             &mut stats,
         ) {
             continue;
@@ -127,9 +151,175 @@ pub fn eliminate_machine_loop_control_iv(function: &mut MachineFunction) -> Mach
         // this removes one of nine dynamically executed body instructions
         // (11.1%) while the two end-address producers execute once per entry.
         stats.control_ivs_eliminated += 1;
+        stats.entry_guards_eliminated += usize::from(entry_guard_redundant);
     }
 
     stats
+}
+
+fn same_positive_outer_domain(
+    function: &MachineFunction,
+    loop_info: &MachineLoopInfo,
+    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
+    summaries: &BTreeMap<u32, VRegSummary>,
+    candidate: LoopCursorCandidate,
+) -> bool {
+    loop_info.loops().iter().any(|outer| {
+        outer.header != candidate.loop_block
+            && outer.blocks.contains(&candidate.preheader)
+            && outer.blocks.contains(&candidate.loop_block)
+            && entered_zero_based_domain_proves_positive_bound(
+                function,
+                loop_info,
+                predecessors,
+                summaries,
+                outer,
+                candidate.preheader,
+                candidate.bound,
+            )
+    })
+}
+
+fn entered_zero_based_domain_proves_positive_bound(
+    function: &MachineFunction,
+    loop_info: &MachineLoopInfo,
+    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
+    summaries: &BTreeMap<u32, VRegSummary>,
+    outer: &MachineNaturalLoop,
+    inner_preheader: MachineBlockId,
+    bound: MachineVRegId,
+) -> bool {
+    let Some(header) = function.blocks.get(outer.header) else {
+        return false;
+    };
+    let Some([condition_index, jump_index]) = tail_indices(header) else {
+        return false;
+    };
+    let Some(jump_target) = parse_zero_jump(&header.insts[jump_index]) else {
+        return false;
+    };
+    let condition = InstLocation {
+        block: outer.header,
+        index: condition_index,
+    };
+    let entered = parse_signed_greater_equal_branch(&header.insts[condition_index])
+        .and_then(|(iv, actual_bound, exit)| {
+            (actual_bound == bound
+                && !outer.blocks.contains(&exit)
+                && outer.blocks.contains(&jump_target))
+            .then_some((iv, jump_target, exit))
+        })
+        .or_else(|| {
+            parse_signed_less_branch(&header.insts[condition_index]).and_then(
+                |(iv, actual_bound, body)| {
+                    (actual_bound == bound
+                        && outer.blocks.contains(&body)
+                        && !outer.blocks.contains(&jump_target))
+                    .then_some((iv, body, jump_target))
+                },
+            )
+        });
+    let Some((iv, body, exit)) = entered else {
+        return false;
+    };
+    if header.insts.iter().filter(|inst| inst.is_branch()).count() != 2
+        || !header.has_explicit_successors(&[body, exit])
+        || !loop_info.cfg().dominates(body, inner_preheader)
+        || summaries.get(&bound.raw()).is_some_and(|summary| {
+            summary
+                .defs
+                .iter()
+                .any(|definition| outer.blocks.contains(&definition.block))
+        })
+    {
+        return false;
+    }
+
+    zero_based_unit_counter_is_exact(
+        function,
+        loop_info,
+        predecessors,
+        summaries,
+        outer,
+        condition,
+        iv,
+    )
+}
+
+fn zero_based_unit_counter_is_exact(
+    function: &MachineFunction,
+    loop_info: &MachineLoopInfo,
+    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
+    summaries: &BTreeMap<u32, VRegSummary>,
+    outer: &MachineNaturalLoop,
+    condition: InstLocation,
+    iv: MachineVRegId,
+) -> bool {
+    let [latch] = outer.latches.as_slice() else {
+        return false;
+    };
+    let Some(summary) = summaries.get(&iv.raw()) else {
+        return false;
+    };
+    let inside = summary
+        .defs
+        .iter()
+        .copied()
+        .filter(|definition| outer.blocks.contains(&definition.block))
+        .collect::<Vec<_>>();
+    let outside = summary
+        .defs
+        .iter()
+        .copied()
+        .filter(|definition| !outer.blocks.contains(&definition.block))
+        .collect::<Vec<_>>();
+    let ([latch_definition], [initial_definition]) = (inside.as_slice(), outside.as_slice()) else {
+        return false;
+    };
+    let Some((destination, next)) =
+        inst_at(function, *latch_definition).and_then(parse_copy_destination_source)
+    else {
+        return false;
+    };
+    let Some(next_summary) = summaries.get(&next.raw()) else {
+        return false;
+    };
+    let [update] = next_summary.defs.as_slice() else {
+        return false;
+    };
+    let Some(update_inst) = inst_at(function, *update) else {
+        return false;
+    };
+    let update_precedes_latch =
+        update.block != latch_definition.block || update.index < latch_definition.index;
+    let reaching = reaching_defs_before(function, predecessors, iv, condition);
+
+    // The outer test admits an iteration only when iv < bound. Starting at
+    // zero and advancing by one cannot wrap: for a positive i32 bound the last
+    // update produces at most INT_MAX, while a non-positive bound admits no
+    // first iteration. Therefore every dominated entered edge proves
+    // `bound > 0`, making an inner `0 >= bound` guard redundant.
+    vreg_type(function, iv) == Some(MirType::I32)
+        && vreg_type(function, next) == Some(MirType::I32)
+        && destination == iv
+        && latch_definition.block == *latch
+        && outer.preheader.is_some()
+        && loop_info
+            .cfg()
+            .dominates(initial_definition.block, outer.header)
+        && loop_info.cfg().dominates(update.block, *latch)
+        && update_precedes_latch
+        && parse_unit_i32_update_source(update_inst, next) == Some(iv)
+        && next_summary.uses.as_slice() == [*latch_definition]
+        && reaching == BTreeSet::from([*initial_definition, *latch_definition])
+        && definition_is_zero(
+            function,
+            predecessors,
+            *initial_definition,
+            iv,
+            ZERO_COPY_DEPTH,
+            &mut BTreeSet::new(),
+        )
 }
 
 fn rewrite_under_pressure_limit(
@@ -471,7 +661,11 @@ fn find_cursor_recurrence(
     Some(CursorRecurrence { cursor, next, step })
 }
 
-fn rewrite_candidate(function: &mut MachineFunction, candidate: LoopCursorCandidate) -> bool {
+fn rewrite_candidate(
+    function: &mut MachineFunction,
+    candidate: LoopCursorCandidate,
+    entry_guard_redundant: bool,
+) -> bool {
     let dead_zero_source = inst_at(function, candidate.iv_init)
         .and_then(parse_copy_destination_source)
         .filter(|(destination, _)| *destination == candidate.iv)
@@ -486,16 +680,18 @@ fn rewrite_candidate(function: &mut MachineFunction, candidate: LoopCursorCandid
         return false;
     };
 
-    let Some(preheader) = function.blocks.get_mut(candidate.preheader) else {
-        return false;
-    };
-    let Some(guard) = preheader.insts.get_mut(candidate.preheader_guard.index) else {
-        return false;
-    };
-    let Some(lhs) = guard.operands.first_mut() else {
-        return false;
-    };
-    *lhs = MachineOperand::reg(MachineReg::phys(ZERO));
+    if !entry_guard_redundant {
+        let Some(preheader) = function.blocks.get_mut(candidate.preheader) else {
+            return false;
+        };
+        let Some(guard) = preheader.insts.get_mut(candidate.preheader_guard.index) else {
+            return false;
+        };
+        let Some(lhs) = guard.operands.first_mut() else {
+            return false;
+        };
+        *lhs = MachineOperand::reg(MachineReg::phys(ZERO));
+    }
 
     let Some(loop_data) = function.blocks.get_mut(candidate.loop_block) else {
         return false;
@@ -511,18 +707,21 @@ fn rewrite_candidate(function: &mut MachineFunction, candidate: LoopCursorCandid
             MachineOperand::block(candidate.loop_block),
         ],
     );
-    if !remove_instruction_locations(
-        function,
-        &[candidate.iv_update, candidate.iv_latch, candidate.iv_init],
-    ) {
+    let mut dead_locations = vec![candidate.iv_update, candidate.iv_latch, candidate.iv_init];
+    if entry_guard_redundant {
+        dead_locations.push(candidate.preheader_guard);
+    }
+    if !remove_instruction_locations(function, &dead_locations) {
         return false;
     }
     if let Some(source) = dead_zero_source {
         remove_dead_zero_chain(function, source);
     }
 
-    // PERF: Two loop-invariant producers are paid once on the guarded entry
-    // path and replace one scalar `addiw` on every steady-state iteration.
+    // PERF: Two loop-invariant producers are paid once on the entry path and
+    // replace one scalar `addiw` on every steady-state iteration. When an
+    // enclosing exact counted domain proves the common bound positive, the
+    // now-constant zero-trip branch is removed as well.
     insert_before_first_branch(function, candidate.preheader, end_setup)
 }
 

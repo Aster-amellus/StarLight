@@ -6,7 +6,7 @@ use starlight_compiler::codegen::riscv::machine::{
     finalize_machine_frame_operands, fold_physical_producer_copies,
     fold_post_schedule_physical_identities, hoist_machine_loop_constants, is_callee_saved,
     lower_lir_function_to_machine, plan_machine_frame, rewrite_machine_spills,
-    rotate_machine_loop_branches, schedule_machine_function,
+    rotate_machine_loop_branches, schedule_machine_function, strength_reduce_machine_loop_divisors,
     target::{A0, A1, A2, FA0, FA1, FA2, S0, S1, S2, S3, S4, T0, T1, ZERO},
     verify_machine_function,
 };
@@ -31,7 +31,189 @@ fn optimized_lir_asm(source: &str) -> String {
 }
 
 #[test]
-fn schedules_independent_loop_load_before_multiply_prior_to_allocation() {
+fn default_pipeline_admits_two_independent_loop_global_addresses() {
+    let asm = optimized_lir_asm(
+        r#"
+        int first[8][1024];
+        int second[8][1024];
+
+        int main() {
+            int n = getint();
+            int sum = 0;
+            int row = 0;
+            while (row < 8) {
+                int column = 0;
+                while (column < n) {
+                    sum = sum + first[row][column];
+                    column = column + 1;
+                }
+                row = row + 1;
+            }
+            row = 0;
+            while (row < 8) {
+                int column = 0;
+                while (column < n) {
+                    sum = sum + second[row][column];
+                    column = column + 1;
+                }
+                row = row + 1;
+            }
+            return sum;
+        }
+        "#,
+    );
+
+    assert_eq!(
+        asm.matches("\tlla ").count(),
+        2,
+        "the transform must move, rather than duplicate, each exact address:\n{asm}"
+    );
+    let materialized_in_loop_body = asm
+        .lines()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .filter(|lines| lines[0].starts_with(".L_main_bb") && lines[1].starts_with("\tlla "))
+        .count();
+    assert_eq!(
+        materialized_in_loop_body, 0,
+        "both independent inner-loop addresses must be paid on their true-entry edges:\n{asm}"
+    );
+}
+
+#[test]
+fn default_pipeline_summarizes_long_linear_transition_with_scalar_fallback() {
+    let asm = optimized_lir_asm(
+        r#"
+        int main() {
+            int iterations = getint();
+            int a = 1;
+            int b = 2;
+            int c = 3;
+            int d = 4;
+            int i = 0;
+            while (i < iterations) {
+                a = a + b;
+                b = b + c;
+                c = c + d;
+                d = d + a;
+                i = i + 1;
+            }
+            int first = a + b + c + d;
+
+            a = 1;
+            b = 2;
+            c = 3;
+            d = 4;
+            i = 0;
+            while (i < iterations) {
+                int next_a = a + b;
+                int next_b = b + c;
+                int next_c = c + d;
+                int next_d = d + a;
+                a = next_a;
+                b = next_b;
+                c = next_c;
+                d = next_d;
+                i = i + 1;
+            }
+            return first + a + b + c + d;
+        }
+        "#,
+    );
+
+    assert_eq!(
+        asm.matches("\n__starlight_linear_transition_").count(),
+        2,
+        "the two distinct ordered transitions need separate power tables:\n{asm}"
+    );
+    assert!(
+        !asm.contains("\t.globl __starlight_linear_transition_"),
+        "compiler-owned tables must not acquire source linkage:\n{asm}"
+    );
+    assert!(
+        asm.contains("\tandi ") && asm.contains("\tmulw "),
+        "the long-trip table bit scan is missing:\n{asm}"
+    );
+    assert!(
+        asm.contains("\tblt "),
+        "the exact short-trip scalar fallback vanished:\n{asm}"
+    );
+    assert!(
+        !asm.lines().any(|line| {
+            let line = line.trim_start();
+            (line.starts_with("lw ") || line.starts_with("sw "))
+                && (line.contains("(sp)") || line.contains("(s0)"))
+        }),
+        "the summary introduced word spills or reloads:\n{asm}"
+    );
+}
+
+#[test]
+fn default_pipeline_strength_reduces_shared_loop_invariant_dynamic_divrem() {
+    let asm = optimized_lir_asm(
+        r#"
+        int main() {
+            int limit = getint();
+            int divisor = getint();
+            int quotient_sum = 0;
+            int remainder_sum = 0;
+            int i = 0;
+            while (i < limit) {
+                quotient_sum = quotient_sum + i / divisor;
+                remainder_sum = remainder_sum + i % divisor;
+                i = i + 1;
+            }
+            return quotient_sum + remainder_sum;
+        }
+        "#,
+    );
+
+    assert!(!asm.contains("\tdivw "), "direct division remains:\n{asm}");
+    assert!(!asm.contains("\tremw "), "direct remainder remains:\n{asm}");
+    assert_eq!(
+        asm.matches("\tdivu ").count(),
+        1,
+        "the shared divisor needs exactly one reciprocal setup:\n{asm}"
+    );
+}
+
+#[test]
+fn default_pipeline_strength_reduces_nested_invariant_dynamic_division() {
+    let asm = optimized_lir_asm(
+        r#"
+        int main() {
+            int outer = getint();
+            int inner = getint();
+            int divisor = getint();
+            int sum = 0;
+            int i = 0;
+            while (i < outer) {
+                int j = 0;
+                while (j < inner) {
+                    sum = sum + (i + j) / divisor;
+                    j = j + 1;
+                }
+                i = i + 1;
+            }
+            return sum;
+        }
+        "#,
+    );
+
+    assert!(!asm.contains("\tdivw "), "direct division remains:\n{asm}");
+    assert_eq!(
+        asm.matches("\tdivu ").count(),
+        1,
+        "the inner loop needs one reciprocal setup per outer iteration:\n{asm}"
+    );
+    assert!(
+        asm.contains("\tmulhu "),
+        "the exact reciprocal multiply is missing:\n{asm}"
+    );
+}
+
+#[test]
+fn schedules_independent_loop_loads_and_fills_the_dependent_use_gap() {
     let asm = optimized_lir_asm(
         r#"
         int lhs[16];
@@ -50,18 +232,20 @@ fn schedules_independent_loop_load_before_multiply_prior_to_allocation() {
         "#,
     );
     let lines = asm.lines().map(str::trim).collect::<Vec<_>>();
-    let scheduled = lines.windows(3).any(|window| {
+    let scheduled = lines.windows(4).any(|window| {
         window[0].starts_with("lw ")
             && window[1].starts_with("lw ")
-            && window[2].starts_with("mulw ")
+            && window[2].starts_with("addi ")
+            && window[3].starts_with("mulw ")
     });
 
     // Both loads use loop-carried addresses. Scheduling while they are still
     // virtual registers makes their results overlap, so GreedyRA cannot reuse
-    // one physical register and block the profitable order.
+    // one physical register and block the profitable order. After allocation,
+    // the independent pointer update fills the remaining load-use slot.
     assert!(
         scheduled,
-        "expected independent loads before multiply:\n{asm}"
+        "expected two loads and a pointer update before multiply:\n{asm}"
     );
 }
 
@@ -1087,6 +1271,7 @@ struct MachineCursorLoopFixture {
     preheader: MachineBlockId,
     loop_block: MachineBlockId,
     exit: MachineBlockId,
+    bound: MachineVRegId,
     iv: MachineVRegId,
     cursor0: MachineVRegId,
     cursor1: MachineVRegId,
@@ -1221,12 +1406,177 @@ fn machine_cursor_loop_fixture() -> MachineCursorLoopFixture {
         preheader,
         loop_block,
         exit,
+        bound,
         iv,
         cursor0,
         cursor1,
         cursor0_next,
         cursor1_next,
     }
+}
+
+fn wrap_machine_cursor_in_outer_counted_loop(
+    fixture: &mut MachineCursorLoopFixture,
+    outer_start: i64,
+    share_bound: bool,
+) {
+    let outer_entry = fixture
+        .function
+        .append_block(Some("outer.entry".to_string()));
+    let outer_header = fixture
+        .function
+        .append_block(Some("outer.header".to_string()));
+    let outer_latch = fixture
+        .function
+        .append_block(Some("outer.latch".to_string()));
+    let outer_exit = fixture
+        .function
+        .append_block(Some("outer.exit".to_string()));
+    let outer_zero = fixture.function.add_vreg(
+        RegClass::Int,
+        Some(MirType::I32),
+        Some("outer.zero".to_string()),
+    );
+    let outer_iv = fixture.function.add_vreg(
+        RegClass::Int,
+        Some(MirType::I32),
+        Some("outer.iv".to_string()),
+    );
+    let outer_next = fixture.function.add_vreg(
+        RegClass::Int,
+        Some(MirType::I32),
+        Some("outer.next".to_string()),
+    );
+    let outer_bound = if share_bound {
+        fixture.bound
+    } else {
+        let bound = fixture.function.add_vreg(
+            RegClass::Int,
+            Some(MirType::I32),
+            Some("outer.bound".to_string()),
+        );
+        fixture
+            .function
+            .append_inst(outer_entry, load_imm(bound, 8));
+        bound
+    };
+
+    fixture.function.entry = outer_entry;
+    fixture
+        .function
+        .append_inst(outer_entry, load_imm(outer_zero, outer_start));
+    fixture
+        .function
+        .append_inst(outer_entry, machine_copy(outer_iv, outer_zero));
+    fixture
+        .function
+        .append_inst(outer_entry, jump_to(outer_header));
+    fixture.function.append_inst(
+        outer_header,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Bge),
+            vec![
+                MachineOperand::reg(MachineReg::virt(outer_iv)),
+                MachineOperand::reg(MachineReg::virt(outer_bound)),
+                MachineOperand::block(outer_exit),
+            ],
+        ),
+    );
+    fixture
+        .function
+        .append_inst(outer_header, jump_to(fixture.preheader));
+    fixture.function.blocks.get_mut(fixture.exit).unwrap().insts = vec![jump_to(outer_latch)];
+    fixture.function.append_inst(
+        outer_latch,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addiw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(outer_next)),
+                MachineOperand::reg(MachineReg::virt(outer_iv)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+    fixture
+        .function
+        .append_inst(outer_latch, machine_copy(outer_iv, outer_next));
+    fixture
+        .function
+        .append_inst(outer_latch, jump_to(outer_header));
+    fixture.function.append_inst(
+        outer_exit,
+        MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), Vec::new()),
+    );
+}
+
+#[test]
+fn machine_loop_cursor_removes_entry_guard_in_same_positive_outer_domain() {
+    let mut fixture = machine_cursor_loop_fixture();
+    wrap_machine_cursor_in_outer_counted_loop(&mut fixture, 0, true);
+
+    let stats = eliminate_machine_loop_control_iv(&mut fixture.function);
+
+    assert_eq!(stats.control_ivs_eliminated, 1);
+    assert_eq!(stats.entry_guards_eliminated, 1);
+    let preheader = &fixture
+        .function
+        .blocks
+        .get(fixture.preheader)
+        .unwrap()
+        .insts;
+    assert!(
+        preheader
+            .iter()
+            .all(|inst| inst.opcode != MachineOpcode::Rv(RvOpcode::Bge)),
+        "the entered zero-based outer loop proves the shared bound positive"
+    );
+}
+
+#[test]
+fn machine_loop_cursor_keeps_entry_guard_without_same_positive_outer_domain() {
+    for (outer_start, share_bound) in [(-1, true), (0, false)] {
+        let mut fixture = machine_cursor_loop_fixture();
+        wrap_machine_cursor_in_outer_counted_loop(&mut fixture, outer_start, share_bound);
+
+        let stats = eliminate_machine_loop_control_iv(&mut fixture.function);
+
+        assert_eq!(stats.control_ivs_eliminated, 1);
+        assert_eq!(stats.entry_guards_eliminated, 0);
+        assert!(
+            fixture
+                .function
+                .blocks
+                .get(fixture.preheader)
+                .unwrap()
+                .insts
+                .iter()
+                .any(|inst| inst.opcode == MachineOpcode::Rv(RvOpcode::Bge)),
+            "outer_start={outer_start}, share_bound={share_bound}"
+        );
+    }
+}
+
+#[test]
+fn machine_loop_cursor_keeps_entry_guard_for_outer_variant_bound() {
+    let mut fixture = machine_cursor_loop_fixture();
+    wrap_machine_cursor_in_outer_counted_loop(&mut fixture, 0, true);
+    let exit = fixture.function.blocks.get_mut(fixture.exit).unwrap();
+    exit.insts.insert(0, load_imm(fixture.bound, 1));
+
+    let stats = eliminate_machine_loop_control_iv(&mut fixture.function);
+
+    assert_eq!(stats.control_ivs_eliminated, 1);
+    assert_eq!(stats.entry_guards_eliminated, 0);
+    assert!(
+        fixture
+            .function
+            .blocks
+            .get(fixture.preheader)
+            .unwrap()
+            .insts
+            .iter()
+            .any(|inst| inst.opcode == MachineOpcode::Rv(RvOpcode::Bge))
+    );
 }
 
 fn make_second_machine_cursor_dynamic(fixture: &mut MachineCursorLoopFixture) -> MachineVRegId {
@@ -1841,6 +2191,253 @@ fn machine_split_copy_latch_fixture() -> MachineSplitCopyLatchFixture {
 }
 
 #[test]
+fn machine_invariant_divisor_rewrites_shared_divrem_after_zero_trip_guard() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let preheader = function.entry;
+    let loop_block = function.append_block(Some("loop".to_string()));
+    let exit = function.append_block(Some("exit".to_string()));
+    let i32_vreg = |function: &mut MachineFunction, name: &str| {
+        function.add_vreg(RegClass::Int, Some(MirType::I32), Some(name.to_string()))
+    };
+    let divisor = i32_vreg(&mut function, "divisor");
+    let first = i32_vreg(&mut function, "first");
+    let quotient = i32_vreg(&mut function, "quotient");
+    let remainder = i32_vreg(&mut function, "remainder");
+    let induction = i32_vreg(&mut function, "induction");
+    let limit = i32_vreg(&mut function, "limit");
+    for (destination, value) in [
+        (divisor, -7),
+        (first, i32::MIN as i64),
+        (divisor, 3),
+        (induction, 0),
+        (limit, 8),
+    ] {
+        function.append_inst(
+            preheader,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(destination)),
+                    MachineOperand::imm(value),
+                ],
+            ),
+        );
+    }
+    function.append_inst(
+        preheader,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Bge),
+            vec![
+                MachineOperand::reg(MachineReg::virt(induction)),
+                MachineOperand::reg(MachineReg::virt(limit)),
+                MachineOperand::block(exit),
+            ],
+        ),
+    );
+    function.append_inst(preheader, jump_to(loop_block));
+    function.append_inst(
+        loop_block,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Remw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(remainder)),
+                MachineOperand::reg(MachineReg::virt(first)),
+                MachineOperand::reg(MachineReg::virt(divisor)),
+            ],
+        ),
+    );
+    function.append_inst(
+        loop_block,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Divw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(quotient)),
+                MachineOperand::reg(MachineReg::virt(first)),
+                MachineOperand::reg(MachineReg::virt(divisor)),
+            ],
+        ),
+    );
+    function.append_inst(
+        loop_block,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Blt),
+            vec![
+                MachineOperand::reg(MachineReg::virt(induction)),
+                MachineOperand::reg(MachineReg::virt(limit)),
+                MachineOperand::block(loop_block),
+            ],
+        ),
+    );
+    function.append_inst(loop_block, jump_to(exit));
+
+    let stats = strength_reduce_machine_loop_divisors(&mut function);
+
+    assert_eq!(stats.divisors_reduced, 1);
+    assert_eq!(stats.divrem_rewritten, 2);
+    let loop_insts = &function.blocks.get(loop_block).unwrap().insts;
+    assert!(loop_insts.iter().all(|inst| {
+        !matches!(
+            inst.opcode,
+            MachineOpcode::Rv(RvOpcode::Divw | RvOpcode::Remw)
+        )
+    }));
+    assert_eq!(
+        loop_insts
+            .iter()
+            .filter(|inst| inst.opcode == MachineOpcode::Rv(RvOpcode::Mulhu))
+            .count(),
+        1,
+        "the dominating remainder must publish its quotient instead of recomputing it"
+    );
+    let preheader_insts = &function.blocks.get(preheader).unwrap().insts;
+    let guard = preheader_insts
+        .iter()
+        .position(|inst| inst.opcode == MachineOpcode::Rv(RvOpcode::Bge))
+        .unwrap();
+    let setup_division = preheader_insts
+        .iter()
+        .position(|inst| inst.opcode == MachineOpcode::Rv(RvOpcode::Divu))
+        .unwrap();
+    let jump = preheader_insts
+        .iter()
+        .rposition(|inst| inst.opcode == MachineOpcode::Rv(RvOpcode::Jal))
+        .unwrap();
+    assert!(guard < setup_division && setup_division < jump);
+}
+
+#[test]
+fn machine_invariant_divisor_rejects_shallow_single_operation() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let preheader = function.entry;
+    let loop_block = function.append_block(Some("loop".to_string()));
+    let exit = function.append_block(Some("exit".to_string()));
+    let divisor = function.add_vreg(
+        RegClass::Int,
+        Some(MirType::I32),
+        Some("divisor".to_string()),
+    );
+    let numerator = function.add_vreg(
+        RegClass::Int,
+        Some(MirType::I32),
+        Some("numerator".to_string()),
+    );
+    let quotient = function.add_vreg(
+        RegClass::Int,
+        Some(MirType::I32),
+        Some("quotient".to_string()),
+    );
+    function.append_inst(
+        preheader,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+            vec![
+                MachineOperand::reg(MachineReg::virt(divisor)),
+                MachineOperand::imm(3),
+            ],
+        ),
+    );
+    function.append_inst(preheader, jump_to(loop_block));
+    let division = MachineInst::new(
+        MachineOpcode::Rv(RvOpcode::Divw),
+        vec![
+            MachineOperand::reg(MachineReg::virt(quotient)),
+            MachineOperand::reg(MachineReg::virt(numerator)),
+            MachineOperand::reg(MachineReg::virt(divisor)),
+        ],
+    );
+    function.append_inst(loop_block, division.clone());
+    function.append_inst(
+        loop_block,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Bne),
+            vec![
+                MachineOperand::reg(MachineReg::virt(numerator)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(loop_block),
+            ],
+        ),
+    );
+    function.append_inst(loop_block, jump_to(exit));
+
+    let stats = strength_reduce_machine_loop_divisors(&mut function);
+
+    assert_eq!(stats.divrem_rewritten, 0);
+    assert_eq!(stats.rejected_unprofitable, 1);
+    assert!(
+        function
+            .blocks
+            .get(loop_block)
+            .unwrap()
+            .insts
+            .contains(&division)
+    );
+}
+
+#[test]
+fn machine_invariant_divisor_rejects_loop_variant_divisor() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let preheader = function.entry;
+    let loop_block = function.append_block(Some("loop".to_string()));
+    let exit = function.append_block(Some("exit".to_string()));
+    let divisor = function.add_vreg(
+        RegClass::Int,
+        Some(MirType::I32),
+        Some("divisor".to_string()),
+    );
+    let numerator = function.add_vreg(
+        RegClass::Int,
+        Some(MirType::I32),
+        Some("numerator".to_string()),
+    );
+    let quotient = function.add_vreg(
+        RegClass::Int,
+        Some(MirType::I32),
+        Some("quotient".to_string()),
+    );
+    function.append_inst(preheader, jump_to(loop_block));
+    function.append_inst(
+        loop_block,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+            vec![
+                MachineOperand::reg(MachineReg::virt(divisor)),
+                MachineOperand::imm(3),
+            ],
+        ),
+    );
+    for _ in 0..2 {
+        function.append_inst(
+            loop_block,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Divw),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(quotient)),
+                    MachineOperand::reg(MachineReg::virt(numerator)),
+                    MachineOperand::reg(MachineReg::virt(divisor)),
+                ],
+            ),
+        );
+    }
+    function.append_inst(
+        loop_block,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Bne),
+            vec![
+                MachineOperand::reg(MachineReg::virt(numerator)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(loop_block),
+            ],
+        ),
+    );
+    function.append_inst(loop_block, jump_to(exit));
+
+    let stats = strength_reduce_machine_loop_divisors(&mut function);
+
+    assert_eq!(stats.divrem_rewritten, 0);
+    assert_eq!(stats.rejected_variant_divisor, 2);
+}
+
+#[test]
 fn machine_loop_constant_hoist_moves_large_immediate_to_unique_preheader() {
     let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
     let preheader = function.entry;
@@ -1927,6 +2524,221 @@ fn machine_loop_constant_hoist_moves_large_immediate_to_unique_preheader() {
     assert_eq!(
         hoist_machine_loop_constants(&mut function).constants_hoisted,
         0
+    );
+}
+
+#[test]
+fn machine_natural_loop_constant_hoist_prefers_cse_and_limits_live_ranges() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let preheader = function.entry;
+    let header = function.append_block(Some("loop.header".to_string()));
+    let left = function.append_block(Some("loop.left".to_string()));
+    let right = function.append_block(Some("loop.right".to_string()));
+    let latch = function.append_block(Some("loop.latch".to_string()));
+    let exit = function.append_block(Some("exit".to_string()));
+    let predicate = function.add_vreg(RegClass::Int, None, Some("predicate".to_string()));
+    let induction = function.add_vreg(RegClass::Int, None, Some("induction".to_string()));
+    let left_constant = function.add_vreg(RegClass::Int, None, Some("left.constant".to_string()));
+    let right_constant = function.add_vreg(RegClass::Int, None, Some("right.constant".to_string()));
+    let singleton_constant =
+        function.add_vreg(RegClass::Int, None, Some("singleton.constant".to_string()));
+    let left_result = function.add_vreg(RegClass::Int, None, Some("left.result".to_string()));
+    let right_result = function.add_vreg(RegClass::Int, None, Some("right.result".to_string()));
+    let singleton_result =
+        function.add_vreg(RegClass::Int, None, Some("singleton.result".to_string()));
+    let load_left = MachineInst::new(
+        MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+        vec![
+            MachineOperand::reg(MachineReg::virt(left_constant)),
+            MachineOperand::imm(5600),
+        ],
+    );
+    let load_right = MachineInst::new(
+        MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+        vec![
+            MachineOperand::reg(MachineReg::virt(right_constant)),
+            MachineOperand::imm(5600),
+        ],
+    );
+    let load_singleton = MachineInst::new(
+        MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+        vec![
+            MachineOperand::reg(MachineReg::virt(singleton_constant)),
+            MachineOperand::imm(4096),
+        ],
+    );
+
+    function.append_inst(preheader, jump_to(header));
+    function.append_inst(
+        header,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Beq),
+            vec![
+                MachineOperand::reg(MachineReg::virt(predicate)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(left),
+            ],
+        ),
+    );
+    function.append_inst(header, jump_to(right));
+    function.append_inst(left, load_left.clone());
+    function.append_inst(
+        left,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Add),
+            vec![
+                MachineOperand::reg(MachineReg::virt(left_result)),
+                MachineOperand::reg(MachineReg::virt(induction)),
+                MachineOperand::reg(MachineReg::virt(left_constant)),
+            ],
+        ),
+    );
+    function.append_inst(left, load_singleton.clone());
+    function.append_inst(
+        left,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Add),
+            vec![
+                MachineOperand::reg(MachineReg::virt(singleton_result)),
+                MachineOperand::reg(MachineReg::virt(left_result)),
+                MachineOperand::reg(MachineReg::virt(singleton_constant)),
+            ],
+        ),
+    );
+    function.append_inst(left, jump_to(latch));
+    function.append_inst(right, load_right.clone());
+    function.append_inst(
+        right,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Add),
+            vec![
+                MachineOperand::reg(MachineReg::virt(right_result)),
+                MachineOperand::reg(MachineReg::virt(induction)),
+                MachineOperand::reg(MachineReg::virt(right_constant)),
+            ],
+        ),
+    );
+    function.append_inst(right, jump_to(latch));
+    function.append_inst(
+        latch,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Bne),
+            vec![
+                MachineOperand::reg(MachineReg::virt(induction)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(header),
+            ],
+        ),
+    );
+    function.append_inst(latch, jump_to(exit));
+
+    let stats = hoist_machine_loop_constants(&mut function);
+
+    assert_eq!(stats.constants_hoisted, 1);
+    assert_eq!(stats.constant_materializations_eliminated, 1);
+    assert_eq!(stats.rejected_unprofitable, 1);
+    assert_eq!(function.blocks.get(preheader).unwrap().insts[0], load_left);
+    assert!([left, right].into_iter().all(|block| {
+        function
+            .blocks
+            .get(block)
+            .unwrap()
+            .insts
+            .iter()
+            .all(|inst| inst != &load_left && inst != &load_right)
+    }));
+    assert!(
+        function
+            .blocks
+            .get(left)
+            .unwrap()
+            .insts
+            .contains(&load_singleton)
+    );
+    assert!(matches!(
+        function.blocks.get(right).unwrap().insts[0].operands.get(2),
+        Some(MachineOperand::Reg(MachineReg::Virt(actual))) if *actual == left_constant
+    ));
+}
+
+#[test]
+fn machine_natural_loop_constant_hoist_rejects_path_use_before_definition() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let preheader = function.entry;
+    let header = function.append_block(Some("loop.header".to_string()));
+    let definition = function.append_block(Some("loop.definition".to_string()));
+    let exit = function.append_block(Some("exit".to_string()));
+    let constant = function.add_vreg(RegClass::Int, None, Some("constant".to_string()));
+    let other_constant = function.add_vreg(RegClass::Int, None, Some("other.constant".to_string()));
+    let result = function.add_vreg(RegClass::Int, None, Some("result".to_string()));
+    let other_result = function.add_vreg(RegClass::Int, None, Some("other.result".to_string()));
+    let induction = function.add_vreg(RegClass::Int, None, Some("induction".to_string()));
+    let load_constant = MachineInst::new(
+        MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+        vec![
+            MachineOperand::reg(MachineReg::virt(constant)),
+            MachineOperand::imm(4096),
+        ],
+    );
+    let load_other_constant = MachineInst::new(
+        MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+        vec![
+            MachineOperand::reg(MachineReg::virt(other_constant)),
+            MachineOperand::imm(4096),
+        ],
+    );
+
+    function.append_inst(preheader, jump_to(header));
+    function.append_inst(
+        header,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Add),
+            vec![
+                MachineOperand::reg(MachineReg::virt(result)),
+                MachineOperand::reg(MachineReg::virt(induction)),
+                MachineOperand::reg(MachineReg::virt(constant)),
+            ],
+        ),
+    );
+    function.append_inst(header, jump_to(definition));
+    function.append_inst(definition, load_constant.clone());
+    function.append_inst(definition, load_other_constant.clone());
+    function.append_inst(
+        definition,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Add),
+            vec![
+                MachineOperand::reg(MachineReg::virt(other_result)),
+                MachineOperand::reg(MachineReg::virt(induction)),
+                MachineOperand::reg(MachineReg::virt(other_constant)),
+            ],
+        ),
+    );
+    function.append_inst(
+        definition,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Bne),
+            vec![
+                MachineOperand::reg(MachineReg::virt(induction)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(header),
+            ],
+        ),
+    );
+    function.append_inst(definition, jump_to(exit));
+
+    let stats = hoist_machine_loop_constants(&mut function);
+
+    assert_eq!(stats.constants_hoisted, 0);
+    assert_eq!(stats.rejected_use_order, 1);
+    assert_eq!(stats.rejected_unprofitable, 1);
+    assert_eq!(
+        function.blocks.get(definition).unwrap().insts[0],
+        load_constant
+    );
+    assert_eq!(
+        function.blocks.get(definition).unwrap().insts[1],
+        load_other_constant
     );
 }
 

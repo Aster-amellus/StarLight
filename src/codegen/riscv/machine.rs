@@ -18,6 +18,8 @@ pub mod ir;
 pub mod liveness;
 #[path = "machine/loop_cursor.rs"]
 pub mod loop_cursor;
+#[path = "machine/loop_info.rs"]
+mod loop_info;
 #[path = "machine/loop_invariant.rs"]
 pub mod loop_invariant;
 #[path = "machine/lower.rs"]
@@ -55,6 +57,10 @@ pub use global_anchor::{
     GlobalAddress, GlobalAddressLayout, GlobalAnchorStats, GlobalSection, global_align,
     global_bytes, localize_owned_global_addresses, share_dominating_global_anchor,
 };
+pub(crate) use global_anchor::{
+    share_block_local_global_addresses, share_bounded_natural_loop_global_addresses,
+    share_natural_loop_global_addresses,
+};
 pub use ir::{
     MachineBlock, MachineBlockId, MachineFrameObject, MachineFrameObjectId, MachineFunction,
     MachineInst, MachineOperand, MachineReg, MachineVRegDecl, MachineVRegId,
@@ -63,8 +69,15 @@ pub use liveness::{
     MachineBlockLiveness, MachineLiveInterval, MachineLiveIntervals, MachineLiveSegment,
     MachineRegAccess, analyze_machine_liveness,
 };
+pub(crate) use loop_cursor::eliminate_machine_loop_control_iv_preserving_entry_guards;
 pub use loop_cursor::{MachineLoopCursorStats, eliminate_machine_loop_control_iv};
-pub use loop_invariant::{MachineLoopInvariantStats, hoist_machine_loop_constants};
+pub use loop_invariant::{
+    MachineInvariantDivisorStats, MachineLoopInvariantStats, hoist_machine_loop_constants,
+    strength_reduce_machine_loop_divisors,
+};
+pub(crate) use loop_invariant::{
+    hoist_machine_natural_loop_constants, hoist_machine_simple_loop_constants,
+};
 pub use lower::lower_lir_function_to_machine;
 pub use matrix::{MachineAllocationError, MachineAllocationInterference, MachineAllocationMatrix};
 pub use opcode::{MachineOpcode, OperandProfile, PseudoOpcode, RvExtension, RvOpcode};
