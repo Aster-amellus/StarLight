@@ -18,8 +18,35 @@ use crate::mir::{
     Statement, Terminator,
 };
 
-pub(crate) const GROUPED_LANE_COUNT: usize = 4;
-pub(crate) const GROUPED_LANE_STEP: i32 = GROUPED_LANE_COUNT as i32;
+/// Width of an adjacent-iteration lane schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LaneFactor(u8);
+
+impl LaneFactor {
+    pub(crate) const DESCENDING: [Self; 3] = [Self(8), Self(4), Self(2)];
+
+    pub(crate) const fn width(self) -> usize {
+        self.0 as usize
+    }
+
+    pub(crate) const fn step(self) -> i32 {
+        self.width() as i32
+    }
+
+    pub(crate) const fn last_offset(self) -> i32 {
+        self.step() - 1
+    }
+}
+
+#[cfg(test)]
+mod lane_factor_tests {
+    use super::LaneFactor;
+
+    #[test]
+    fn lane_factor_orders_all_supported_widths_by_expected_benefit() {
+        assert_eq!(LaneFactor::DESCENDING.map(LaneFactor::width), [8, 4, 2]);
+    }
+}
 
 /// Structural loop form guaranteed by `loop-simplify`.
 ///
@@ -141,6 +168,23 @@ pub struct PerfectCountedLoopNest {
     pub inner_values: LoopValueContract,
 }
 
+/// A counted outer loop whose only imperfect region conditionally skips one
+/// complete counted inner loop.
+///
+/// This is the control substrate for predicated strip-mine-and-jam. It proves
+/// connectivity and loop-closed scalar boundaries only; the consumer still
+/// owns predicate totality, affine memory dependence, and profitability.
+#[derive(Debug, Clone)]
+pub(crate) struct GuardedCountedLoopNest {
+    pub(crate) outer: CountedLoop,
+    pub(crate) inner: CountedLoop,
+    pub(crate) predicate: BasicBlockId,
+    pub(crate) inner_on_true: bool,
+    pub(crate) outer_blocks: HashSet<BasicBlockId>,
+    pub(crate) outer_defs: HashSet<LocalId>,
+    pub(crate) outer_values: LoopValueContract,
+}
+
 impl PerfectCountedLoopNest {
     /// Checks that the perfect nest contains exactly the supplied inner-body
     /// region in addition to its canonical guards, preheader, and latches.
@@ -163,6 +207,7 @@ impl PerfectCountedLoopNest {
 pub(crate) struct JammedLoopControl {
     pub(crate) outer_preheader: BasicBlockId,
     pub(crate) outer_header: BasicBlockId,
+    pub(crate) outer_latch: BasicBlockId,
     pub(crate) outer_condition: LocalId,
     pub(crate) outer_induction: LocalId,
     pub(crate) bound: Operand,
@@ -172,26 +217,28 @@ pub(crate) struct JammedLoopControl {
     pub(crate) outer_update_temp: LocalId,
 }
 
-/// Fixed-width local lanes used by factor-four loop templates.
+/// Local lanes used by one selected schedule factor.
 ///
 /// A set may retain an existing lane-zero local or allocate every lane fresh.
 /// Index sets are materialized only at a transform-selected use point, so a
 /// template can keep them out of the hot inner loop when appropriate.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct GroupedLaneLocals([LocalId; GROUPED_LANE_COUNT]);
+#[derive(Debug, Clone)]
+pub(crate) struct LaneLocals(Vec<LocalId>);
 
-impl GroupedLaneLocals {
-    pub(crate) fn with_first(function: &mut MirFunction, first: LocalId, ty: MirType) -> Self {
-        Self(std::array::from_fn(|lane| {
-            if lane == 0 {
-                first
-            } else {
-                function.push_temp(ty.clone())
-            }
-        }))
+impl LaneLocals {
+    pub(crate) fn with_first(
+        function: &mut MirFunction,
+        first: LocalId,
+        ty: MirType,
+        factor: LaneFactor,
+    ) -> Self {
+        let mut locals = Vec::with_capacity(factor.width());
+        locals.push(first);
+        locals.extend((1..factor.width()).map(|_| function.push_temp(ty.clone())));
+        Self(locals)
     }
 
-    pub(crate) fn locals(&self) -> &[LocalId; GROUPED_LANE_COUNT] {
+    pub(crate) fn locals(&self) -> &[LocalId] {
         &self.0
     }
 
@@ -239,6 +286,7 @@ impl JammedLoopControl {
         Some(Self {
             outer_preheader: outer.preheader,
             outer_header: outer.header,
+            outer_latch: outer.latch,
             outer_condition: outer.condition,
             outer_induction: outer.induction,
             bound: outer.bound.clone(),
@@ -316,16 +364,20 @@ impl JammedLoopControl {
     pub(crate) fn append_staged_grouped_inner_loop(
         &self,
         function: &mut MirFunction,
-        indices: GroupedLaneLocals,
+        factor: LaneFactor,
+        indices: LaneLocals,
         initializers: Vec<Statement>,
         body: Vec<Statement>,
         latch: Vec<Statement>,
     ) -> bool {
-        let blocks: [BasicBlockId; 8] = match function.next_block_ids() {
+        let Some(block_count) = factor.width().checked_add(4) else {
+            return false;
+        };
+        let blocks = match function.next_block_ids_vec(block_count) {
             Some(blocks) => blocks,
             None => return false,
         };
-        for lane in 0..GROUPED_LANE_COUNT {
+        for lane in 0..factor.width() {
             let mut statements = Vec::with_capacity(2);
             if lane != 0 {
                 statements.push(assign_i32_add_const(
@@ -350,11 +402,129 @@ impl JammedLoopControl {
         self.append_grouped_inner_loop(
             function,
             blocks[0],
-            [blocks[4], blocks[5], blocks[6], blocks[7]],
+            [
+                blocks[factor.width()],
+                blocks[factor.width() + 1],
+                blocks[factor.width() + 2],
+                blocks[factor.width() + 3],
+            ],
             initializers,
             body,
             latch,
         )
+    }
+
+    /// Emits an all-active fast path for a lane predicate outside the inner loop.
+    ///
+    /// A failed range or predicate guard executes one untouched scalar outer
+    /// iteration, whose latch retries this grouped header. Thus sparse active
+    /// lanes retain exact behavior without cloning the scalar body, while a
+    /// dense run can share the inner-loop load and backedge.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn append_staged_predicated_grouped_inner_loop(
+        &self,
+        function: &mut MirFunction,
+        factor: LaneFactor,
+        indices: LaneLocals,
+        predicate_statements: Vec<Vec<Statement>>,
+        predicate_condition: LocalId,
+        active_on_true: bool,
+        initializers: Vec<Statement>,
+        body: Vec<Statement>,
+        latch: Vec<Statement>,
+    ) -> bool {
+        let width = factor.width();
+        if predicate_statements.len() != width {
+            return false;
+        }
+        let Some(block_count) = width.checked_mul(2).and_then(|count| count.checked_add(4)) else {
+            return false;
+        };
+        let blocks = match function.next_block_ids_vec(block_count) {
+            Some(blocks) => blocks,
+            None => return false,
+        };
+
+        for lane in 0..width {
+            let mut statements = Vec::with_capacity(2);
+            if lane != 0 {
+                statements.push(assign_i32_add_const(
+                    indices.locals()[lane],
+                    indices.locals()[lane - 1],
+                    1,
+                ));
+            }
+            statements.push(assign_i32_binary(
+                self.outer_condition,
+                MirBinaryOp::Lt,
+                copy_local(indices.locals()[lane]),
+                self.bound.clone(),
+            ));
+            function.blocks.push(BasicBlock::switch_bool(
+                statements,
+                copy_local(self.outer_condition),
+                self.outer_header,
+                blocks[lane + 1],
+            ));
+        }
+
+        for (lane, statements) in predicate_statements.into_iter().enumerate() {
+            let next = blocks[width + lane + 1];
+            let (false_target, true_target) = if active_on_true {
+                (self.outer_header, next)
+            } else {
+                (next, self.outer_header)
+            };
+            function.blocks.push(BasicBlock::switch_bool(
+                statements,
+                copy_local(predicate_condition),
+                false_target,
+                true_target,
+            ));
+        }
+
+        let group_inner_header = blocks[width * 2 + 1];
+        let group_body = blocks[width * 2 + 2];
+        let group_latch = blocks[width * 2 + 3];
+        function
+            .blocks
+            .push(BasicBlock::goto(initializers, group_inner_header));
+        function.blocks.push(BasicBlock::switch_bool(
+            self.inner_condition_statements.clone(),
+            copy_local(self.inner_condition),
+            group_latch,
+            group_body,
+        ));
+        function
+            .blocks
+            .push(BasicBlock::goto(body, group_inner_header));
+        function.blocks.push(BasicBlock::goto(latch, blocks[0]));
+        self.redirect_predicated_boundaries(function, blocks[0])
+    }
+
+    fn redirect_predicated_boundaries(
+        &self,
+        function: &mut MirFunction,
+        grouped_header: BasicBlockId,
+    ) -> bool {
+        if self.outer_preheader == self.outer_latch
+            || ![self.outer_preheader, self.outer_latch]
+                .into_iter()
+                .all(|block_id| {
+                    function.blocks.get(block_id).is_some_and(|block| {
+                        matches!(block.terminator, Terminator::Goto(target) if target == self.outer_header)
+                    })
+                })
+        {
+            return false;
+        }
+        for block_id in [self.outer_preheader, self.outer_latch] {
+            let Some(block) = function.blocks.get_mut(block_id) else {
+                return false;
+            };
+            block.terminator = Terminator::Goto(grouped_header);
+        }
+        true
     }
 }
 
@@ -858,6 +1028,104 @@ pub fn analyze_perfect_counted_loop_nest(
         outer_defs,
         outer_values,
         inner_values,
+    })
+}
+
+pub(crate) fn analyze_guarded_counted_loop_nest(
+    function: &MirFunction,
+    cfg: &Cfg,
+    scev: &ScevAnalysis,
+    outer_loop: &NaturalLoop,
+    inner_loop: &NaturalLoop,
+) -> Option<GuardedCountedLoopNest> {
+    let outer = analyze_counted_loop(function, cfg, outer_loop, scev)?;
+    let inner = analyze_counted_loop(function, cfg, inner_loop, scev)?;
+    if !outer.has_exact_forward_lt_guard()
+        || !inner.has_exact_forward_lt_guard()
+        || !is_plain_backedge(function, outer.latch, outer.header)
+        || !is_plain_backedge(function, inner.latch, inner.header)
+    {
+        return None;
+    }
+
+    let predicate = outer.body;
+    let Terminator::SwitchBool {
+        false_target,
+        true_target,
+        ..
+    } = &function.blocks.get(predicate)?.terminator
+    else {
+        return None;
+    };
+    let (inner_on_true, inactive_target) = if *true_target == inner.preheader {
+        (true, *false_target)
+    } else if *false_target == inner.preheader {
+        (false, *true_target)
+    } else {
+        return None;
+    };
+    let bridge_to_outer_latch = |block_id: BasicBlockId| {
+        function.blocks.get(block_id).is_some_and(|block| {
+            block.statements.is_empty()
+                && matches!(block.terminator, Terminator::Goto(target) if target == outer.latch)
+        })
+    };
+    let inactive_bridge = if inactive_target == outer.latch {
+        None
+    } else if bridge_to_outer_latch(inactive_target) {
+        Some(inactive_target)
+    } else {
+        return None;
+    };
+    let inner_exit_bridge = if inner.exit == outer.latch {
+        None
+    } else if bridge_to_outer_latch(inner.exit) {
+        Some(inner.exit)
+    } else {
+        return None;
+    };
+
+    let inner_blocks = loop_block_set(inner_loop);
+    if inner_blocks != HashSet::from([inner.header, inner.latch]) {
+        return None;
+    }
+    let outer_blocks = loop_block_set(outer_loop);
+    let mut expected_outer = HashSet::from([
+        outer.header,
+        predicate,
+        inner.preheader,
+        inner.header,
+        inner.latch,
+        outer.latch,
+    ]);
+    expected_outer.extend(inner_exit_bridge);
+    expected_outer.extend(inactive_bridge);
+    if outer_blocks != expected_outer {
+        return None;
+    }
+
+    let outer_defs =
+        crate::mir::core::loop_facts::assigned_locals_in_blocks(function, &outer_blocks)?;
+    let inner_defs =
+        crate::mir::core::loop_facts::assigned_locals_in_blocks(function, &inner_blocks)?;
+    if !crate::mir::core::loop_facts::i32_operand_is_loop_invariant(&outer.bound, &outer_defs)
+        || !crate::mir::core::loop_facts::i32_operand_is_loop_invariant(&inner.bound, &inner_defs)
+    {
+        return None;
+    }
+    let outer_form = LoopSimplifyForm::analyze(function, cfg, outer_loop)?;
+    let inner_form = LoopSimplifyForm::analyze(function, cfg, inner_loop)?;
+    let outer_values = LoopValueContract::analyze(function, cfg, &outer_form).ok()?;
+    LoopValueContract::analyze(function, cfg, &inner_form).ok()?;
+
+    Some(GuardedCountedLoopNest {
+        outer,
+        inner,
+        predicate,
+        inner_on_true,
+        outer_blocks,
+        outer_defs,
+        outer_values,
     })
 }
 

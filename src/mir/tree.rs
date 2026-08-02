@@ -48,6 +48,18 @@ impl MirFunction {
             BasicBlockId::from_raw(base + offset as u32)
         }))
     }
+
+    /// Returns the IDs that the next `count` block insertions must allocate.
+    pub(crate) fn next_block_ids_vec(&self, count: usize) -> Option<Vec<BasicBlockId>> {
+        let base = self.blocks.next_id().raw();
+        let count = u32::try_from(count).ok()?;
+        base.checked_add(count)?;
+        Some(
+            (0..count)
+                .map(|offset| BasicBlockId::from_raw(base + offset))
+                .collect(),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

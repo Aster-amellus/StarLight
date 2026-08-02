@@ -1,7 +1,9 @@
 use crate::error::CompileError;
 use crate::hir::ScalarType;
 use crate::mir::core::expr::{copy_local, operand_local};
-use crate::mir::core::visit::{CopyLoadKind, visit_rvalue_copy_loads, visit_rvalue_operands_mut};
+use crate::mir::core::visit::{
+    CopyLoadKind, statement_def_place, visit_rvalue_copy_loads, visit_rvalue_operands_mut,
+};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::framework::{ChangeSet, PassInfo};
@@ -11,7 +13,18 @@ use crate::mir::{
 
 pub struct ReuseUpdateStoreAddress;
 
-struct UpdateStore(LocalId, Place, Rvalue, ScalarType);
+// PERF: Update expressions produced by the frontend are short scalar chains.
+// Bounding the scan keeps this canonicalization linear while exposing the
+// stable address to loop cursor formation without cloning the expression.
+const MAX_UPDATE_CHAIN_STATEMENTS: usize = 8;
+
+struct UpdateStore {
+    end: usize,
+    stored_value: LocalId,
+    place: Place,
+    rvalue: Rvalue,
+    element: ScalarType,
+}
 
 impl MirPass for ReuseUpdateStoreAddress {
     fn info(&self) -> PassInfo {
@@ -45,34 +58,39 @@ fn rewrite_block(
     let mut rewrites = 0;
 
     while index + 1 < block.statements.len() {
-        if let Some(update) =
-            update_store_pattern(block.statements.get(index), block.statements.get(index + 1))
-        {
-            let UpdateStore(value, place, rvalue, element) = update;
+        if let Some(update) = update_store_pattern(&block.statements, index) {
             let addr = locals.push(LocalDecl::named_temp(
                 "update.addr",
-                MirType::Pointer { pointee: element },
+                MirType::Pointer {
+                    pointee: update.element,
+                },
             ));
-            block.statements.splice(
-                index..index + 2,
-                [
-                    Statement::Assign {
-                        place: Place::Local(addr),
-                        rvalue: Rvalue::AddressOf(place.clone()),
-                    },
-                    Statement::Assign {
-                        place: Place::Local(value),
-                        rvalue: rewrite_rvalue_place_load(rvalue, &place, addr),
-                    },
-                    Statement::Store {
-                        address: copy_local(addr),
-                        value: copy_local(value),
-                        ty: element,
-                    },
-                ],
+            let mut replacement = block.statements[index..=update.end].to_vec();
+            let Some(Statement::Assign { rvalue, .. }) = replacement.first_mut() else {
+                index += 1;
+                continue;
+            };
+            *rvalue = rewrite_rvalue_place_load(update.rvalue, &update.place, addr);
+            let Some(last) = replacement.last_mut() else {
+                index += 1;
+                continue;
+            };
+            *last = Statement::Store {
+                address: copy_local(addr),
+                value: copy_local(update.stored_value),
+                ty: update.element,
+            };
+            replacement.insert(
+                0,
+                Statement::Assign {
+                    place: Place::Local(addr),
+                    rvalue: Rvalue::AddressOf(update.place),
+                },
             );
+            let replacement_len = replacement.len();
+            block.statements.splice(index..=update.end, replacement);
             rewrites += 1;
-            index += 3;
+            index += replacement_len;
             continue;
         }
         index += 1;
@@ -80,32 +98,97 @@ fn rewrite_block(
     rewrites
 }
 
-fn update_store_pattern(
-    first: Option<&Statement>,
-    second: Option<&Statement>,
-) -> Option<UpdateStore> {
+fn update_store_pattern(statements: &[Statement], start: usize) -> Option<UpdateStore> {
     let Statement::Assign {
-        place: Place::Local(value),
+        place: Place::Local(loaded_value),
         rvalue,
-    } = first?
+    } = statements.get(start)?
     else {
         return None;
     };
-    let Statement::Assign {
-        place,
-        rvalue: Rvalue::Use(operand),
-    } = second?
-    else {
-        return None;
-    };
-    let element = indexed_place_element(place)?;
-    let mut exact_copies = 0;
-    visit_rvalue_copy_loads(rvalue, &mut |candidate, kind| {
-        exact_copies += usize::from(kind == CopyLoadKind::OperandCopy && candidate == place);
-        candidate == place
+    let mut current_value = *loaded_value;
+    let end_limit = statements
+        .len()
+        .min(start.saturating_add(MAX_UPDATE_CHAIN_STATEMENTS));
+    for end in start + 1..end_limit {
+        let statement = statements.get(end)?;
+        if let Statement::Assign {
+            place,
+            rvalue: Rvalue::Use(operand),
+        } = statement
+        {
+            if operand_local(operand) == Some(current_value) {
+                if let Some(element) = indexed_place_element(place) {
+                    let mut exact_copies = 0;
+                    visit_rvalue_copy_loads(rvalue, &mut |candidate, kind| {
+                        exact_copies +=
+                            usize::from(kind == CopyLoadKind::OperandCopy && candidate == place);
+                        candidate == place
+                    });
+                    if exact_copies == 1
+                        && statements[start + 1..end]
+                            .iter()
+                            .all(|statement| !statement_changes_place_address(statement, place))
+                    {
+                        return Some(UpdateStore {
+                            end,
+                            stored_value: current_value,
+                            place: place.clone(),
+                            rvalue: rvalue.clone(),
+                            element,
+                        });
+                    }
+                    return None;
+                }
+            }
+        }
+
+        let Statement::Assign {
+            place: Place::Local(next_value),
+            rvalue: next_rvalue,
+        } = statement
+        else {
+            return None;
+        };
+        if rvalue_local_use_count(next_rvalue, current_value) != 1 {
+            return None;
+        }
+        current_value = *next_value;
+    }
+    None
+}
+
+fn rvalue_local_use_count(rvalue: &Rvalue, local: LocalId) -> usize {
+    let mut rvalue = rvalue.clone();
+    let mut uses = 0;
+    visit_rvalue_operands_mut(&mut rvalue, &mut |operand| {
+        uses += usize::from(operand_local(operand) == Some(local));
     });
-    (operand_local(operand) == Some(*value) && exact_copies == 1)
-        .then(|| UpdateStore(*value, place.clone(), rvalue.clone(), element))
+    uses
+}
+
+fn statement_changes_place_address(statement: &Statement, place: &Place) -> bool {
+    let Some(Place::Local(destination)) = statement_def_place(statement) else {
+        return false;
+    };
+    place_uses_local(place, *destination)
+}
+
+fn place_uses_local(place: &Place, local: LocalId) -> bool {
+    match place {
+        Place::Local(candidate) | Place::Deref(candidate) => *candidate == local,
+        Place::Global(_) => false,
+        Place::Index { base, index, .. } => {
+            place_uses_local(base, local) || operand_uses_local(index, local)
+        }
+    }
+}
+
+fn operand_uses_local(operand: &Operand, local: LocalId) -> bool {
+    match operand {
+        Operand::Copy(place) | Operand::Move(place) => place_uses_local(place, local),
+        Operand::Const(_) => false,
+    }
 }
 
 fn rewrite_rvalue_place_load(rvalue: Rvalue, place: &Place, addr: LocalId) -> Rvalue {

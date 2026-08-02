@@ -4,7 +4,7 @@ use crate::error::CompileError;
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::loop_transition::LoopMemoryStreamTransition;
 use crate::mir::core::expr::local_is_plain_i32;
-use crate::mir::core::liveness::{loop_integer_pressure_fits, peak_integer_pressure};
+use crate::mir::core::liveness::{LoopTransformBudget, peak_register_pressure};
 use crate::mir::core::loop_facts::{LoopValueContract, loop_local_def_counts};
 use crate::mir::core::loop_shape::{LoopConditionForm, LoopSimplifyForm};
 use crate::mir::core::visit::{CopyLoadKind, LocalAccessCounts, map_statement_copy_loads};
@@ -119,9 +119,9 @@ fn optimize_function(
             continue;
         }
 
-        let existing_pressure = peak_integer_pressure(function, analyses.cfg(), &loop_blocks);
-        counters.add("candidate_integer_pressure", existing_pressure);
-        if !loop_integer_pressure_fits(existing_pressure, 1) {
+        let existing_pressure = peak_register_pressure(function, analyses.cfg(), &loop_blocks);
+        counters.add("candidate_integer_pressure", existing_pressure.integer);
+        if !LoopTransformBudget::integer(1).admits(existing_pressure) {
             counters.reject(Reject::Pressure);
             continue;
         }

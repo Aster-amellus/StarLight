@@ -4,22 +4,23 @@ use crate::error::CompileError;
 use crate::hir::ScalarType;
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::affine::{
-    AffineConstraint, AffineExpr, AffineResolver, GroupedLaneAccesses,
+    AffineConstraint, AffineExpr, AffineMemoryAccess, AffineResolver, GroupedLaneAccesses,
 };
 use crate::mir::core::expr::{const_i32, copied_local, local_is_plain_i32, local_is_plain_scalar};
 use crate::mir::core::lane_schedule::{
-    GroupedLaneBody, GroupedLaneSchedule, GroupedReplaySchedule,
+    GroupedLaneBody, LanePlan, LaneReplayPlan, LaneReplayPredicate, ReductionProductSchedule,
 };
 use crate::mir::core::liveness::{
-    LOOP_INTEGER_PRESSURE_LIMIT, loop_integer_pressure_fits, peak_integer_pressure,
+    LoopTransformAssessment, LoopTransformBudget, LoopTransformBudgetRejection, RegisterPressure,
     peak_register_pressure,
 };
+use crate::mir::core::loop_facts::LoopValueContract;
 use crate::mir::core::loop_shape::{
-    CountedLoop, GROUPED_LANE_STEP, JammedLoopControl, analyze_perfect_counted_loop_nest,
-    analyze_square_counted_loop_nest, clone_zero_initializers, find_multiply_add_reduction,
-    match_accumulator_output_latch, unique_goto_preheader,
+    CountedLoop, JammedLoopControl, LaneFactor, analyze_guarded_counted_loop_nest,
+    analyze_perfect_counted_loop_nest, analyze_square_counted_loop_nest, clone_zero_initializers,
+    find_multiply_add_reduction, match_accumulator_output_latch, unique_goto_preheader,
 };
-use crate::mir::core::scalar_transfer::ScalarReplayPolicy;
+use crate::mir::core::scalar_transfer::{ScalarPredicateTransfer, ScalarReplayPolicy};
 use crate::mir::core::visit::{
     LocalAccessCounts, statement_def_place, visit_place_operands_mut, visit_statement_operands_mut,
 };
@@ -36,22 +37,20 @@ use crate::mir::{
 
 pub struct LoopUnrollAndJam;
 
-// PERF: GreedyRA exposes 25 allocatable integer registers. Reserve five for
-// address lowering, ABI-fixed shuffles, and values introduced after MIR. Four
-// adjacent output lanes add three indices, three accumulators, and one shared
-// load value; the original product/add temporaries are reused lane by lane.
-const MAX_NEW_GROUPED_INTEGER_LIVE: usize = 7;
 // PERF: The staged guards and the jammed loop's three extra address cursors
-// each add at most three integer values at their respective pressure peak;
+// add one integer value per additional lane at their respective pressure peak;
 // row indices die after the cursor seeds are formed. Reserve the same five
 // integer registers as the reduction path.
-const MAX_NEW_POINTWISE_INTEGER_LIVE: usize = 3;
-// PERF: LICM may turn the four lane-private factors plus the shared row value
-// into five loop-carried FPR values. Keep eight of RV64's 32 FPRs available for
+// PERF: LICM may turn the lane-private factors plus the shared row value into
+// loop-carried FPR values. Keep eight of RV64's 32 FPRs available for
 // lowering and short-lived arithmetic results; final assembly remains the
 // authoritative spill gate.
 const MAX_GROUPED_MIR_FLOAT_LOCALS: usize = 24;
-const MAX_NEW_POINTWISE_FLOAT_LIVE: usize = 5;
+// PERF: The all-active integer template retains lane predicates outside the
+// inner loop and is admitted only through factor 2/4 plus the final spill
+// audit. RV64 has enough allocatable GPRs for the observed 25-value factor-two
+// peak; the generic reduction cap of 20 would reject it before code generation.
+const MAX_PREDICATED_POINTWISE_INTEGER_LOCALS: usize = 25;
 impl MirPass for LoopUnrollAndJam {
     fn info(&self) -> PassInfo {
         PassInfo::disabled_by(
@@ -94,6 +93,11 @@ rejection_reasons! {
         Induction => Capability, "rejected_induction",
         Dependence => Capability, "rejected_dependence",
         Pressure => Profitability, "rejected_pressure",
+        Growth => Profitability, "rejected_growth",
+        NoDynamicBenefit => Profitability, "rejected_no_dynamic_benefit",
+        ExpensiveOperation => Profitability, "rejected_expensive_operation",
+        DependencyHeight => Profitability, "rejected_dependency_height",
+        BudgetUnknown => Profitability, "rejected_budget_unknown",
     }
 }
 
@@ -112,8 +116,42 @@ impl Reject {
 }
 
 enum Candidate {
-    Reduction(GroupedLaneSchedule),
-    Pointwise(GroupedReplaySchedule),
+    Reduction(LanePlan),
+    Pointwise(LaneReplayPlan),
+}
+
+impl Candidate {
+    fn factor(&self) -> LaneFactor {
+        match self {
+            Self::Reduction(plan) => plan.factor,
+            Self::Pointwise(plan) => plan.factor,
+        }
+    }
+
+    fn budget(&self) -> LoopTransformAssessment {
+        match self {
+            Self::Reduction(plan) => plan.budget,
+            Self::Pointwise(plan) => plan.budget,
+        }
+    }
+
+    fn interleaves_latency_chains(&self) -> bool {
+        match self {
+            Self::Reduction(plan) => plan.interleaves_latency_chains(),
+            Self::Pointwise(plan) => plan.interleaves_latency_chains(),
+        }
+    }
+
+    fn is_predicated_pointwise(&self) -> bool {
+        matches!(self, Self::Pointwise(plan) if plan.predicate.is_some())
+    }
+
+    fn outer_preheader(&self) -> BasicBlockId {
+        match self {
+            Self::Reduction(plan) => plan.control.outer_preheader,
+            Self::Pointwise(plan) => plan.control.outer_preheader,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -130,6 +168,8 @@ fn optimize_function(
     let loops = analyses.loops();
     let nest = analyses.loop_nest();
     let local_counts = LocalAccessCounts::analyze(function);
+    let mut planned = Vec::new();
+    let mut claimed_blocks = HashSet::new();
 
     for (outer_id, inner_id) in nest.innermost_pairs() {
         let (Some(outer_loop), Some(inner_loop)) =
@@ -139,6 +179,14 @@ fn optimize_function(
         };
 
         counters.inc("nests_seen");
+        if outer_loop
+            .blocks
+            .iter()
+            .any(|block| claimed_blocks.contains(block))
+        {
+            counters.inc("overlapping_candidates_skipped");
+            continue;
+        }
         match match_candidate(
             function,
             analyses,
@@ -149,16 +197,10 @@ fn optimize_function(
             inner_loop,
         ) {
             Ok(candidate) => {
-                let pointwise = matches!(candidate, Candidate::Pointwise(_));
-                apply_candidate(function, candidate)?;
-                counters.inc("rewrites");
-                if pointwise {
-                    counters.inc("pointwise_rewrites");
-                }
-                // The snapshot describes the pre-rewrite CFG. Stop after one
-                // nest in this function so no later candidate consumes stale
-                // loop, dominance, or SCEV facts.
-                return Ok(ChangeSet::cfg().union(ChangeSet::locals()));
+                let mut footprint = outer_loop.blocks.iter().copied().collect::<HashSet<_>>();
+                footprint.insert(candidate.outer_preheader());
+                claimed_blocks.extend(footprint.iter().copied());
+                planned.push(candidate);
             }
             Err(rejections) => {
                 for reject in [rejections.reduction, rejections.pointwise] {
@@ -171,7 +213,34 @@ fn optimize_function(
         }
     }
 
-    Ok(ChangeSet::none())
+    if planned.is_empty() {
+        return Ok(ChangeSet::none());
+    }
+    // PERF: Every candidate was costed against the same unmodified function,
+    // and disjoint footprints guarantee that appending one grouped CFG cannot
+    // invalidate another candidate's original redirect boundary. Planning
+    // first avoids rebuilding loop/SCEV/alias analyses once per hot nest.
+    for candidate in planned {
+        let pointwise = matches!(candidate, Candidate::Pointwise(_));
+        let predicated_pointwise = candidate.is_predicated_pointwise();
+        let interleaved = candidate.interleaves_latency_chains();
+        let factor = candidate.factor();
+        let budget = candidate.budget();
+        apply_candidate(function, candidate)?;
+        counters.inc("rewrites");
+        if pointwise {
+            counters.inc("pointwise_rewrites");
+        }
+        if predicated_pointwise {
+            counters.inc("predicated_pointwise_rewrites");
+        }
+        if interleaved {
+            counters.inc("latency_interleaved_rewrites");
+        }
+        record_factor(counters, factor);
+        counters.record_loop_transform_budget(budget);
+    }
+    Ok(ChangeSet::cfg().union(ChangeSet::locals()))
 }
 
 fn match_candidate(
@@ -209,7 +278,44 @@ fn match_reduction_candidate(
     local_counts: &LocalAccessCounts,
     outer_loop: &NaturalLoop,
     inner_loop: &NaturalLoop,
-) -> Result<GroupedLaneSchedule, Reject> {
+) -> Result<LanePlan, Reject> {
+    let mut last_reject = Reject::Domain;
+    for factor in LaneFactor::DESCENDING {
+        match match_reduction_candidate_for_factor(
+            function,
+            analyses,
+            local_counts,
+            outer_loop,
+            inner_loop,
+            factor,
+        ) {
+            Ok(plan) => return Ok(plan),
+            Err(
+                reject @ (Reject::Domain
+                | Reject::Dependence
+                | Reject::Pressure
+                | Reject::Growth
+                | Reject::NoDynamicBenefit
+                | Reject::ExpensiveOperation
+                | Reject::DependencyHeight
+                | Reject::BudgetUnknown),
+            ) => {
+                last_reject = reject;
+            }
+            Err(reject) => return Err(reject),
+        }
+    }
+    Err(last_reject)
+}
+
+fn match_reduction_candidate_for_factor(
+    function: &MirFunction,
+    analyses: &AnalysisSnapshot,
+    local_counts: &LocalAccessCounts,
+    outer_loop: &NaturalLoop,
+    inner_loop: &NaturalLoop,
+    factor: LaneFactor,
+) -> Result<LanePlan, Reject> {
     let cfg = analyses.cfg();
     let nest =
         analyze_square_counted_loop_nest(function, cfg, analyses.scev(), outer_loop, inner_loop)
@@ -247,7 +353,7 @@ fn match_reduction_candidate(
         &defined,
         outer_guard.induction,
         &[outer_guard.induction, inner_guard.induction],
-        GROUPED_LANE_STEP,
+        factor.step(),
         ScalarType::I32,
         &[],
         &[],
@@ -256,7 +362,6 @@ fn match_reduction_candidate(
     let [matrix] = grouped.roles.as_slice() else {
         return Err(Reject::Dependence);
     };
-
     let mut distinct = HashSet::from([
         outer_guard.induction,
         inner_guard.induction,
@@ -276,15 +381,28 @@ fn match_reduction_candidate(
         return Err(Reject::ScalarShape);
     }
 
-    let original_peak = peak_integer_pressure(function, cfg, &outer_blocks);
-    // The exact matcher fixes the rewrite's live-state growth, so this static
-    // upper bound rejects nests that have consumed the backend reserve before
-    // adding three accumulator lanes and their adjacent indices.
-    if !loop_integer_pressure_fits(original_peak, MAX_NEW_GROUPED_INTEGER_LIVE) {
-        return Err(Reject::Pressure);
-    }
+    let original_pressure = peak_register_pressure(function, cfg, &outer_blocks);
+    // PERF: Prefer lane-private products because they expose multiply latency
+    // across independent reduction lanes. If only those extra product live
+    // ranges exceed the pressure limit, retain the same factor with the proven
+    // sequential schedule; narrower factors remain the outer fallback.
+    let (budget, product_schedule) =
+        match LoopTransformBudget::grouped_reduction_interleaved(factor, 1)
+            .assess_lane(original_pressure)
+        {
+            Ok(budget) => (budget, ReductionProductSchedule::Interleaved),
+            Err(LoopTransformBudgetRejection::Pressure) => (
+                LoopTransformBudget::grouped_reduction(factor, 1)
+                    .assess_lane(original_pressure)
+                    .map_err(budget_reject)?,
+                ReductionProductSchedule::Sequential,
+            ),
+            Err(reject) => return Err(budget_reject(reject)),
+        };
 
-    Ok(GroupedLaneSchedule {
+    Ok(LanePlan {
+        factor,
+        budget,
         control: JammedLoopControl::from_counted_nest(
             function,
             &outer_guard,
@@ -298,6 +416,7 @@ fn match_reduction_candidate(
         body: GroupedLaneBody::Reduction {
             lhs: body.lhs,
             rhs: body.rhs,
+            product_schedule,
         },
         inner_update: body.inner_update,
         output: latch.output,
@@ -314,6 +433,23 @@ struct PointwiseBody {
     lane_body: Vec<Statement>,
     inner_update_temp: LocalId,
     inner_update: Vec<Statement>,
+    value_type: ScalarType,
+}
+
+struct PointwisePredicate {
+    transfer: ScalarPredicateTransfer,
+    active_on_true: bool,
+}
+
+struct PointwiseControl {
+    outer: CountedLoop,
+    inner: CountedLoop,
+    outer_values: LoopValueContract,
+    outer_blocks: HashSet<BasicBlockId>,
+    defined: HashSet<LocalId>,
+    parent_induction: LocalId,
+    domain: Vec<AffineConstraint>,
+    predicate: Option<PointwisePredicate>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -325,54 +461,74 @@ fn match_pointwise_candidate(
     inner_id: usize,
     outer_loop: &NaturalLoop,
     inner_loop: &NaturalLoop,
-) -> Result<GroupedReplaySchedule, Reject> {
+) -> Result<LaneReplayPlan, Reject> {
+    let mut last_reject = Reject::Domain;
+    // PERF: Eight strict-FP pointwise lanes create eight simultaneous address
+    // streams before loop reduction. On the frozen pressure sample that
+    // defeated cursor formation and added frame traffic after GreedyRA. Start
+    // at four lanes so the generic cursor pass can carry every stream; factor
+    // two remains the pressure fallback.
+    for factor in LaneFactor::DESCENDING.into_iter().skip(1) {
+        match match_pointwise_candidate_for_factor(
+            function,
+            analyses,
+            local_counts,
+            outer_id,
+            inner_id,
+            outer_loop,
+            inner_loop,
+            factor,
+        ) {
+            Ok(plan) => return Ok(plan),
+            Err(
+                reject @ (Reject::Domain
+                | Reject::Dependence
+                | Reject::Pressure
+                | Reject::Growth
+                | Reject::NoDynamicBenefit
+                | Reject::ExpensiveOperation
+                | Reject::DependencyHeight
+                | Reject::BudgetUnknown),
+            ) => {
+                last_reject = reject;
+            }
+            Err(reject) => return Err(reject),
+        }
+    }
+    Err(last_reject)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_pointwise_candidate_for_factor(
+    function: &MirFunction,
+    analyses: &AnalysisSnapshot,
+    local_counts: &LocalAccessCounts,
+    outer_id: usize,
+    inner_id: usize,
+    outer_loop: &NaturalLoop,
+    inner_loop: &NaturalLoop,
+    factor: LaneFactor,
+) -> Result<LaneReplayPlan, Reject> {
     let cfg = analyses.cfg();
-    let nest = analyses.loop_nest();
-    if nest.parent(inner_id) != Some(outer_id) {
-        return Err(Reject::NestShape);
-    }
-    let parent_id = nest.parent(outer_id).ok_or(Reject::Domain)?;
-    let parent_loop = analyses
-        .loops()
-        .loops
-        .get(parent_id)
-        .ok_or(Reject::NestShape)?;
-
-    let parent_preheader =
-        unique_goto_preheader(function, cfg, parent_loop).ok_or(Reject::ControlShape)?;
-    let counted =
-        analyze_perfect_counted_loop_nest(function, cfg, analyses.scev(), outer_loop, inner_loop)
-            .ok_or(Reject::ControlShape)?;
-    if !counted.has_exact_inner_region([]) {
-        return Err(Reject::NestShape);
-    }
-    let outer_guard = counted.outer;
-    let inner_guard = counted.inner;
-    let outer_preheader = outer_guard.preheader;
-    let inner_preheader = inner_guard.preheader;
-    let outer_values = counted.outer_values;
-    let parent_guard = analyses
-        .exact_forward_lt_loop(function, parent_loop)
-        .ok_or(Reject::ControlShape)?;
-
-    let outer_blocks = counted.outer_blocks;
-    let defined = counted.outer_defs;
-
-    if outer_guard.bound != inner_guard.bound || outer_guard.bound != parent_guard.bound {
-        return Err(Reject::Domain);
-    }
-    let source_row =
-        successor_start_source(function, analyses, outer_preheader, outer_guard.induction)
-            .ok_or(Reject::InitializerShape)?;
-    if parent_guard.induction != source_row || defined.contains(&source_row) {
-        return Err(Reject::Domain);
-    }
-    if !parent_guard.has_zero_start_unit_step_from(parent_preheader)
-        || outer_guard.step != 1
-        || !inner_guard.has_zero_start_unit_step_from(inner_preheader)
-    {
-        return Err(Reject::Induction);
-    }
+    let control = match_pointwise_control(
+        function,
+        analyses,
+        local_counts,
+        outer_id,
+        inner_id,
+        outer_loop,
+        inner_loop,
+    )?;
+    let PointwiseControl {
+        outer: outer_guard,
+        inner: inner_guard,
+        outer_values,
+        outer_blocks,
+        defined,
+        parent_induction,
+        domain,
+        predicate,
+    } = control;
 
     let inner_initializers = clone_zero_initializers(
         function,
@@ -386,55 +542,114 @@ fn match_pointwise_candidate(
         .exclusive_induction_update_temp(function)
         .ok_or(Reject::LatchShape)?;
 
+    let mut boundary_locals = body.private_locals.clone();
+    if let Some(predicate) = &predicate {
+        boundary_locals.extend(predicate.transfer.defined_locals.iter().copied());
+    }
     let boundary = outer_values
-        .scalar_remainder_contract(body.private_locals.iter().copied(), outer_guard.exit)
+        .scalar_remainder_contract(boundary_locals, outer_guard.exit)
         .map_err(|_| Reject::ScalarShape)?;
 
     let pointwise = analyze_grouped_update_accesses(
         analyses.alias(),
         &defined,
-        source_row,
         outer_guard.induction,
         inner_guard.induction,
         &body.direct_inputs,
         &body.output,
+        factor,
+        body.value_type,
+        &domain,
     )?;
+    if let Some(predicate) = &predicate {
+        if body.value_type != ScalarType::I32
+            || !matches!(
+                predicate.transfer.memory_inputs.as_slice(),
+                [input] if input == &pointwise.lane
+            )
+        {
+            return Err(Reject::Dependence);
+        }
+    }
 
-    let distinct = HashSet::from([
-        source_row,
+    let mut distinct = HashSet::from([
+        parent_induction,
         outer_guard.induction,
         inner_guard.induction,
         outer_guard.condition,
         inner_guard.condition,
-        body.inner_update_temp,
-        outer_update_temp,
     ]);
-    if distinct.len() != 7
+    if distinct.len() != 5
+        || predicate
+            .as_ref()
+            .is_some_and(|predicate| !distinct.insert(predicate.transfer.condition))
+        || [
+            (body.inner_update_temp, inner_guard.induction),
+            (outer_update_temp, outer_guard.induction),
+        ]
+        .into_iter()
+        .any(|(temporary, induction)| temporary != induction && !distinct.insert(temporary))
         || !distinct
             .iter()
             .all(|local| local_is_plain_i32(function, *local))
-        || !function
-            .locals
-            .get(body.address)
-            .is_some_and(|decl| matches!(decl.ty, MirType::Pointer { .. }) && decl.object.is_none())
+        || body
+            .private_locals
+            .iter()
+            .any(|local| distinct.contains(local))
+        || !function.locals.get(body.address).is_some_and(|decl| {
+            matches!(decl.ty, MirType::Pointer { pointee } if pointee == body.value_type)
+                && decl.object.is_none()
+        })
     {
         return Err(Reject::ScalarShape);
     }
 
     let original_pressure = peak_register_pressure(function, cfg, &outer_blocks);
-    if original_pressure
-        .integer
-        .saturating_add(MAX_NEW_POINTWISE_INTEGER_LIVE)
-        > LOOP_INTEGER_PRESSURE_LIMIT
-        || original_pressure
-            .float
-            .saturating_add(MAX_NEW_POINTWISE_FLOAT_LIVE)
-            > MAX_GROUPED_MIR_FLOAT_LOCALS
-    {
-        return Err(Reject::Pressure);
+    let mut private_pressure = RegisterPressure::default();
+    for local in &body.private_locals {
+        match function
+            .locals
+            .get(*local)
+            .map(|declaration| declaration.ty)
+        {
+            Some(MirType::I32 | MirType::Pointer { .. }) => private_pressure.integer += 1,
+            Some(MirType::F32) => private_pressure.float += 1,
+            Some(MirType::Void) | None => return Err(Reject::ScalarShape),
+        }
     }
+    let budget = if let Some(predicate) = &predicate {
+        LoopTransformBudget::grouped_predicated_pointwise(
+            factor,
+            body.value_type,
+            MAX_PREDICATED_POINTWISE_INTEGER_LOCALS,
+            MAX_GROUPED_MIR_FLOAT_LOCALS,
+            body.lane_body.len(),
+            predicate.transfer.statements.len(),
+            private_pressure,
+        )
+    } else {
+        if body.value_type != ScalarType::F32 {
+            return Err(Reject::BodyShape);
+        }
+        LoopTransformBudget::grouped_pointwise(
+            factor,
+            MAX_GROUPED_MIR_FLOAT_LOCALS,
+            body.lane_body.len(),
+            private_pressure,
+        )
+    }
+    .assess_lane(original_pressure)
+    .map_err(budget_reject)?;
 
-    Ok(GroupedReplaySchedule {
+    let predicate = predicate.map(|predicate| LaneReplayPredicate {
+        statements: predicate.transfer.statements,
+        condition: predicate.transfer.condition,
+        active_on_true: predicate.active_on_true,
+    });
+
+    Ok(LaneReplayPlan {
+        factor,
+        budget,
         control: JammedLoopControl::from_counted_nest(
             function,
             &outer_guard,
@@ -447,10 +662,134 @@ fn match_pointwise_candidate(
         common_seed: pointwise.common_seed,
         common_operand: pointwise.common,
         lane_operand: pointwise.lane,
-        address: body.address,
+        output_seed: pointwise.output_seed,
+        output_address: body.address,
+        output_stride: pointwise.output_stride,
+        private_locals: body.private_locals,
         body: body.lane_body,
         inner_update: body.inner_update,
-        value_type: ScalarType::F32,
+        value_type: body.value_type,
+        predicate,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_pointwise_control(
+    function: &MirFunction,
+    analyses: &AnalysisSnapshot,
+    local_counts: &LocalAccessCounts,
+    outer_id: usize,
+    inner_id: usize,
+    outer_loop: &NaturalLoop,
+    inner_loop: &NaturalLoop,
+) -> Result<PointwiseControl, Reject> {
+    let cfg = analyses.cfg();
+    let nest = analyses.loop_nest();
+    if nest.parent(inner_id) != Some(outer_id) {
+        return Err(Reject::NestShape);
+    }
+    let parent_id = nest.parent(outer_id).ok_or(Reject::Domain)?;
+    let parent_loop = analyses
+        .loops()
+        .loops
+        .get(parent_id)
+        .ok_or(Reject::NestShape)?;
+    let parent_preheader =
+        unique_goto_preheader(function, cfg, parent_loop).ok_or(Reject::ControlShape)?;
+    let parent_guard = analyses
+        .exact_forward_lt_loop(function, parent_loop)
+        .ok_or(Reject::ControlShape)?;
+
+    if let Some(counted) =
+        analyze_perfect_counted_loop_nest(function, cfg, analyses.scev(), outer_loop, inner_loop)
+    {
+        if !counted.has_exact_inner_region([]) {
+            return Err(Reject::NestShape);
+        }
+        let outer = counted.outer;
+        let inner = counted.inner;
+        if outer.bound != inner.bound || outer.bound != parent_guard.bound {
+            return Err(Reject::Domain);
+        }
+        let source_row =
+            successor_start_source(function, analyses, outer.preheader, outer.induction)
+                .ok_or(Reject::InitializerShape)?;
+        if parent_guard.induction != source_row || counted.outer_defs.contains(&source_row) {
+            return Err(Reject::Domain);
+        }
+        if !parent_guard.has_zero_start_unit_step_from(parent_preheader)
+            || outer.step != 1
+            || !inner.has_zero_start_unit_step_from(inner.preheader)
+        {
+            return Err(Reject::Induction);
+        }
+        let outer_induction = outer.induction;
+        return Ok(PointwiseControl {
+            outer,
+            inner,
+            outer_values: counted.outer_values,
+            outer_blocks: counted.outer_blocks,
+            defined: counted.outer_defs,
+            parent_induction: source_row,
+            domain: vec![AffineConstraint::GreaterEqual(
+                AffineExpr::term(outer_induction, 1)
+                    .sub(AffineExpr::term(source_row, 1))
+                    .sub(AffineExpr::constant(1)),
+            )],
+            predicate: None,
+        });
+    }
+
+    let counted =
+        analyze_guarded_counted_loop_nest(function, cfg, analyses.scev(), outer_loop, inner_loop)
+            .ok_or(Reject::ControlShape)?;
+    let outer = counted.outer;
+    let inner = counted.inner;
+    if outer.bound != inner.bound
+        || outer.bound != parent_guard.bound
+        || counted.outer_defs.contains(&parent_guard.induction)
+    {
+        return Err(Reject::Domain);
+    }
+    if !parent_guard.has_zero_start_unit_step_from(parent_preheader)
+        || !outer.has_zero_start_unit_step_from(outer.preheader)
+        || !inner.has_zero_start_unit_step_from(inner.preheader)
+    {
+        return Err(Reject::Induction);
+    }
+    let predicate_block = function
+        .blocks
+        .get(counted.predicate)
+        .ok_or(Reject::ControlShape)?;
+    let Terminator::SwitchBool { discr, .. } = &predicate_block.terminator else {
+        return Err(Reject::ControlShape);
+    };
+    let transfer = ScalarPredicateTransfer::analyze(function, predicate_block, discr, true)
+        .ok_or(Reject::BodyShape)?;
+    if transfer.statements.is_empty()
+        || transfer
+            .defined_locals
+            .iter()
+            .any(|local| !local_counts.is_single_def_single_use(*local))
+        || transfer
+            .local_inputs
+            .iter()
+            .any(|local| *local != outer.induction && counted.outer_defs.contains(local))
+    {
+        return Err(Reject::ScalarShape);
+    }
+    Ok(PointwiseControl {
+        outer,
+        inner,
+        outer_values: counted.outer_values,
+        outer_blocks: counted.outer_blocks,
+        defined: counted.outer_defs,
+        parent_induction: parent_guard.induction,
+        domain: Vec::new(),
+        predicate: Some(PointwisePredicate {
+            transfer,
+            active_on_true: counted.inner_on_true,
+        }),
     })
 }
 
@@ -476,6 +815,7 @@ fn match_pointwise_body(function: &MirFunction, counted: &CountedLoop) -> Option
     let mut address = None;
     let mut output = None;
     let mut store_count = 0;
+    let mut value_type = None;
     let mut private_locals = Vec::new();
     for statement in &lane_body {
         match statement {
@@ -491,21 +831,38 @@ fn match_pointwise_body(function: &MirFunction, counted: &CountedLoop) -> Option
                 place: Place::Local(destination),
                 ..
             } => private_locals.push(*destination),
-            Statement::Store {
-                ty: ScalarType::F32,
-                ..
-            } => store_count += 1,
-            Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => {
+            Statement::Store { ty, .. } => {
+                if value_type.is_some_and(|value_type| value_type != *ty) {
+                    return None;
+                }
+                value_type = Some(*ty);
+                store_count += 1;
+            }
+            Statement::Assign { .. } | Statement::ZeroInit { .. } => {
                 return None;
             }
         }
     }
     let address = address?;
     let output = output?;
+    let value_type = value_type?;
     if store_count != 1
-        || !lane_body
+        || lane_body
             .iter()
-            .all(|statement| pointwise_statement_is_replayable(function, statement, address))
+            .filter(|statement| {
+                matches!(
+                    statement,
+                    Statement::Assign {
+                        place: Place::Local(destination),
+                        rvalue: Rvalue::AddressOf(_),
+                    } if *destination == address
+                )
+            })
+            .count()
+            != 1
+        || !lane_body.iter().all(|statement| {
+            pointwise_statement_is_replayable(function, statement, address, value_type)
+        })
     {
         return None;
     }
@@ -535,6 +892,7 @@ fn match_pointwise_body(function: &MirFunction, counted: &CountedLoop) -> Option
         lane_body,
         inner_update_temp: counted.induction_update_temp(function)?,
         inner_update: counted.clone_induction_update(function)?,
+        value_type,
     })
 }
 
@@ -542,6 +900,7 @@ fn pointwise_statement_is_replayable(
     function: &MirFunction,
     statement: &Statement,
     address: LocalId,
+    value_type: ScalarType,
 ) -> bool {
     match statement {
         Statement::Assign {
@@ -552,20 +911,21 @@ fn pointwise_statement_is_replayable(
             place: Place::Local(destination),
             rvalue,
         } => {
-            local_is_plain_scalar(function, *destination, ScalarType::F32)
-                && !matches!(rvalue, Rvalue::Binary { ty, .. } if *ty != ScalarType::F32)
-                && !matches!(rvalue, Rvalue::Cast { to, .. } if *to != ScalarType::F32)
+            local_is_plain_scalar(function, *destination, value_type)
+                && !matches!(rvalue, Rvalue::Binary { ty, .. } if *ty != value_type)
+                && !matches!(rvalue, Rvalue::Cast { to, .. } if *to != value_type)
                 && ScalarReplayPolicy::IndexedOrLocal { address }.accepts_rvalue(rvalue)
         }
         Statement::Store {
             address: store_address,
             value,
-            ty: ScalarType::F32,
+            ty,
         } => {
-            copied_local(store_address) == Some(address)
+            *ty == value_type
+                && copied_local(store_address) == Some(address)
                 && matches!(value, Operand::Copy(place) if matches!(place.as_ref(), Place::Local(_)))
         }
-        Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => false,
+        Statement::Assign { .. } | Statement::ZeroInit { .. } => false,
     }
 }
 
@@ -653,24 +1013,23 @@ struct PointwisePattern {
     common_seed: Place,
     common: Operand,
     lane: Operand,
+    output_seed: Place,
+    output_stride: i32,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn analyze_grouped_update_accesses(
     alias: &crate::mir::analysis::alias::AliasFacts,
     region_defs: &HashSet<LocalId>,
-    source_row: LocalId,
     outer_induction: LocalId,
     inner_induction: LocalId,
     inputs: &[Operand; 2],
     output: &Place,
+    factor: LaneFactor,
+    value_type: ScalarType,
+    domain: &[AffineConstraint],
 ) -> Result<PointwisePattern, Reject> {
     let [lhs, rhs] = inputs;
-    let domain = [AffineConstraint::GreaterEqual(
-        AffineExpr::term(outer_induction, 1)
-            .sub(AffineExpr::term(source_row, 1))
-            .sub(AffineExpr::constant(1)),
-    )];
     let grouped = GroupedLaneAccesses::analyze(
         alias,
         output,
@@ -678,9 +1037,9 @@ fn analyze_grouped_update_accesses(
         region_defs,
         outer_induction,
         &[outer_induction, inner_induction],
-        GROUPED_LANE_STEP,
-        ScalarType::F32,
-        &domain,
+        factor.step(),
+        value_type,
+        domain,
         &[],
     )
     .ok_or(Reject::Dependence)?;
@@ -695,35 +1054,67 @@ fn analyze_grouped_update_accesses(
     let Operand::Copy(common_place) = &role.invariant else {
         return Err(Reject::BodyShape);
     };
-    let common_seed =
-        address_seed_without_induction(common_place, inner_induction).ok_or(Reject::BodyShape)?;
+    let common_seed = address_seed_at_zero(common_place, inner_induction);
+    let output_access = AffineMemoryAccess::from_place(output).ok_or(Reject::Dependence)?;
+    let output_stride = i32::try_from(output_access.offset().coeff(inner_induction))
+        .map_err(|_| Reject::Dependence)?;
+    if !access_root_is_region_invariant(&output_access, region_defs) {
+        return Err(Reject::Dependence);
+    }
 
     Ok(PointwisePattern {
         common_seed,
         common: role.invariant.clone(),
         lane: role.varying.clone(),
+        output_seed: address_seed_at_zero(output, inner_induction),
+        output_stride,
     })
 }
 
-fn address_seed_without_induction(place: &Place, induction: LocalId) -> Option<Place> {
-    // The preceding affine-role check proves an induction coefficient of one.
-    // MIR index strides are positive, so the flattened access can contain
-    // exactly one direct unit-stride use of this induction. Replacing that use
-    // with zero preserves every rank prefix while producing the row seed.
+fn address_seed_at_zero(place: &Place, induction: LocalId) -> Place {
     let mut seed = place.clone();
-    let mut replacements = 0;
     visit_place_operands_mut(&mut seed, &mut |operand| {
         if copied_local(operand) == Some(induction) {
             *operand = const_i32(0);
-            replacements += 1;
         }
     });
-    (replacements == 1).then_some(seed)
+    seed
+}
+
+fn access_root_is_region_invariant(
+    access: &AffineMemoryAccess,
+    region_defs: &HashSet<LocalId>,
+) -> bool {
+    match access.root() {
+        Place::Local(local) | Place::Deref(local) => !region_defs.contains(local),
+        Place::Global(_) => true,
+        Place::Index { .. } => false,
+    }
 }
 
 fn apply_candidate(function: &mut MirFunction, candidate: Candidate) -> Result<(), CompileError> {
     match candidate {
         Candidate::Reduction(schedule) => schedule.apply(function),
         Candidate::Pointwise(schedule) => schedule.apply(function),
+    }
+}
+
+fn record_factor(counters: &mut PassCounters, factor: LaneFactor) {
+    match factor.width() {
+        2 => counters.inc("factor_two_rewrites"),
+        4 => counters.inc("factor_four_rewrites"),
+        8 => counters.inc("factor_eight_rewrites"),
+        _ => {}
+    }
+}
+
+fn budget_reject(reject: LoopTransformBudgetRejection) -> Reject {
+    match reject {
+        LoopTransformBudgetRejection::Unknown => Reject::BudgetUnknown,
+        LoopTransformBudgetRejection::Pressure => Reject::Pressure,
+        LoopTransformBudgetRejection::Growth => Reject::Growth,
+        LoopTransformBudgetRejection::NoDynamicBenefit => Reject::NoDynamicBenefit,
+        LoopTransformBudgetRejection::ExpensiveOperation => Reject::ExpensiveOperation,
+        LoopTransformBudgetRejection::DependencyHeight => Reject::DependencyHeight,
     }
 }

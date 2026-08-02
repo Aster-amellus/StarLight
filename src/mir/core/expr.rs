@@ -54,7 +54,7 @@ pub fn local_address_is_taken(function: &MirFunction, local: LocalId) -> bool {
                 Statement::Assign {
                     rvalue: Rvalue::AddressOf(place),
                     ..
-                } if place_root_local(place) == Some(local)
+                } if explicitly_addressed_root_local(place) == Some(local)
             )
         })
     })
@@ -69,10 +69,22 @@ pub(crate) fn address_taken_locals(function: &MirFunction) -> HashSet<LocalId> {
             Statement::Assign {
                 rvalue: Rvalue::AddressOf(place),
                 ..
-            } => place_root_local(place),
+            } => explicitly_addressed_root_local(place),
             Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => None,
         })
         .collect()
+}
+
+/// Returns the local object whose address is formed, if any.
+///
+/// `AddressOf(Deref(pointer))` computes the address already stored in
+/// `pointer`; it does not expose the storage of the pointer local itself.
+fn explicitly_addressed_root_local(place: &Place) -> Option<LocalId> {
+    match place {
+        Place::Local(local) => Some(*local),
+        Place::Index { base, .. } => explicitly_addressed_root_local(base),
+        Place::Global(_) | Place::Deref(_) => None,
+    }
 }
 
 pub fn local_is_plain_i32(function: &MirFunction, local: LocalId) -> bool {

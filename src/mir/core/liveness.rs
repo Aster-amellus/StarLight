@@ -1,14 +1,18 @@
 use std::collections::HashSet;
 
+use crate::hir::ScalarType;
 use crate::mir::analysis::Cfg;
+use crate::mir::core::loop_shape::LaneFactor;
 use crate::mir::core::visit::{visit_statement_use_locals, visit_terminator_use_locals};
 use crate::mir::{BasicBlockId, LocalId, MirFunction, MirType, Place, Statement, Terminator};
 
-pub(crate) const LOOP_INTEGER_PRESSURE_LIMIT: usize = 20;
-
-pub(crate) fn loop_integer_pressure_fits(existing: usize, additional: usize) -> bool {
-    existing.saturating_add(additional) <= LOOP_INTEGER_PRESSURE_LIMIT
-}
+const LOOP_INTEGER_PRESSURE_LIMIT: usize = 20;
+// PERF: Lane rewrites are bounded locally before final assembly supplies the
+// percentage-growth gate. These caps admit the bounded linear and factor-four
+// conditional bodies, but prevent schedule construction from cloning an
+// unbounded scalar region.
+const MAX_LANE_CLONED_STATEMENTS: usize = 96;
+const MAX_LANE_ADDED_BLOCKS: usize = 12;
 
 #[derive(Clone, Default, PartialEq, Eq)]
 struct BlockLocalLiveness {
@@ -18,23 +22,375 @@ struct BlockLocalLiveness {
     live_out: HashSet<LocalId>,
 }
 
-/// Returns the peak number of simultaneously live integer or pointer locals.
-///
-/// Loop transforms use this MIR-level estimate as a conservative admission
-/// gate before they lengthen live ranges. It is not a replacement for the
-/// backend allocator: final assembly must still be checked for spills.
-pub(crate) fn peak_integer_pressure(
-    function: &MirFunction,
-    cfg: &Cfg,
-    measured_blocks: &HashSet<BasicBlockId>,
-) -> usize {
-    peak_register_pressure(function, cfg, measured_blocks).integer
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct RegisterPressure {
     pub(crate) integer: usize,
     pub(crate) float: usize,
+}
+
+/// Estimated dynamic work for one complete group of logical outer iterations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LoopDynamicCost {
+    pub(crate) loads: usize,
+    pub(crate) shared_loads: usize,
+    pub(crate) stores: usize,
+    pub(crate) branches: usize,
+    pub(crate) div_rem: usize,
+    pub(crate) calls: usize,
+    pub(crate) independent_chains: usize,
+    pub(crate) loop_carried_dependency_height: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LoopCodeGrowth {
+    cloned_statements: usize,
+    added_blocks: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LaneBudget {
+    growth: LoopCodeGrowth,
+    original: LoopDynamicCost,
+    candidate: LoopDynamicCost,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoopTransformBudgetRejection {
+    Unknown,
+    Pressure,
+    Growth,
+    NoDynamicBenefit,
+    ExpensiveOperation,
+    DependencyHeight,
+}
+
+/// Exact pressure projection and structural work estimate for an admitted lane rewrite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LoopTransformAssessment {
+    pub(crate) original_pressure: RegisterPressure,
+    pub(crate) candidate_pressure: RegisterPressure,
+    pub(crate) cloned_statements: usize,
+    pub(crate) added_blocks: usize,
+    pub(crate) original: LoopDynamicCost,
+    pub(crate) candidate: LoopDynamicCost,
+}
+
+impl LoopTransformAssessment {
+    pub(crate) fn loads_saved_per_group(self) -> usize {
+        self.original.loads.saturating_sub(self.candidate.loads)
+    }
+
+    pub(crate) fn branches_saved_per_group(self) -> usize {
+        self.original
+            .branches
+            .saturating_sub(self.candidate.branches)
+    }
+}
+
+/// Static register-pressure increment admitted for one loop rewrite.
+///
+/// This is a conservative MIR growth gate, not a substitute for checking the
+/// final allocator result for spills and reloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LoopTransformBudget {
+    additional: RegisterPressure,
+    limit: RegisterPressure,
+    lane: Option<LaneBudget>,
+}
+
+impl LoopTransformBudget {
+    pub(crate) const fn integer(additional: usize) -> Self {
+        Self {
+            additional: RegisterPressure {
+                integer: additional,
+                float: 0,
+            },
+            limit: RegisterPressure {
+                integer: LOOP_INTEGER_PRESSURE_LIMIT,
+                float: usize::MAX,
+            },
+            lane: None,
+        }
+    }
+
+    pub(crate) const fn integer_and_float(
+        additional_integer: usize,
+        additional_float: usize,
+        float_limit: usize,
+    ) -> Self {
+        Self {
+            additional: RegisterPressure {
+                integer: additional_integer,
+                float: additional_float,
+            },
+            limit: RegisterPressure {
+                integer: LOOP_INTEGER_PRESSURE_LIMIT,
+                float: float_limit,
+            },
+            lane: None,
+        }
+    }
+
+    /// Extra live state for adjacent-lane integer reductions.
+    pub(crate) fn grouped_reduction(factor: LaneFactor, promotion_count: usize) -> Self {
+        let width = factor.width();
+        let extra_lanes = factor.width() - 1;
+        // Each additional lane carries one adjacent index and one accumulator.
+        // The promoted invariant replaces the original direct memory operand
+        // and dies with each inner-body replay.
+        Self::integer(extra_lanes.saturating_mul(2)).with_lane_budget(LaneBudget {
+            growth: LoopCodeGrowth {
+                cloned_statements: width
+                    .saturating_mul(3)
+                    .saturating_add(width.saturating_sub(1))
+                    .saturating_add(promotion_count)
+                    .saturating_add(4),
+                added_blocks: 5,
+            },
+            original: LoopDynamicCost {
+                loads: width.saturating_mul(2),
+                stores: width,
+                branches: width,
+                independent_chains: 1,
+                loop_carried_dependency_height: 1,
+                ..LoopDynamicCost::default()
+            },
+            candidate: LoopDynamicCost {
+                loads: width.saturating_add(1),
+                shared_loads: 1,
+                stores: width,
+                branches: 1,
+                independent_chains: width,
+                loop_carried_dependency_height: 1,
+                ..LoopDynamicCost::default()
+            },
+        })
+    }
+
+    /// Extra live state when independent lane products are kept until every
+    /// product in the group has been issued.
+    pub(crate) fn grouped_reduction_interleaved(
+        factor: LaneFactor,
+        promotion_count: usize,
+    ) -> Self {
+        let mut budget = Self::grouped_reduction(factor, promotion_count);
+        // PERF: The sequential schedule reuses one product temporary. The
+        // interleaved schedule needs one product per lane so the backend can
+        // issue independent multiplies before their accumulator consumers.
+        // LaneFactor is restricted to 2/4/8, so this addition cannot overflow.
+        budget.additional.integer += factor.width() - 1;
+        budget
+    }
+
+    /// Extra live state for strict-FP pointwise lane replay.
+    pub(crate) fn grouped_pointwise(
+        factor: LaneFactor,
+        float_limit: usize,
+        lane_statement_count: usize,
+        private_pressure: RegisterPressure,
+    ) -> Self {
+        let width = factor.width();
+        let extra_lanes = factor.width() - 1;
+        // One integer lane index is always widened. Every scalar temporary in
+        // `private_pressure` also needs one copy for each additional lane.
+        // The width lane operands and one shared value are new FP live ranges.
+        let additional_integer = extra_lanes + extra_lanes * private_pressure.integer;
+        let additional_float = width + 1 + extra_lanes * private_pressure.float;
+        Self::integer_and_float(additional_integer, additional_float, float_limit).with_lane_budget(
+            LaneBudget {
+                growth: LoopCodeGrowth {
+                    cloned_statements: width
+                        .saturating_mul(lane_statement_count.saturating_add(3))
+                        .saturating_add(4),
+                    added_blocks: width.saturating_add(4),
+                },
+                original: LoopDynamicCost {
+                    loads: width.saturating_mul(2),
+                    stores: width,
+                    branches: width,
+                    independent_chains: 1,
+                    loop_carried_dependency_height: 2,
+                    ..LoopDynamicCost::default()
+                },
+                candidate: LoopDynamicCost {
+                    loads: width.saturating_add(1),
+                    shared_loads: 1,
+                    stores: width,
+                    branches: 1,
+                    independent_chains: width,
+                    loop_carried_dependency_height: 2,
+                    ..LoopDynamicCost::default()
+                },
+            },
+        )
+    }
+
+    /// Extra live state for an all-active predicated pointwise replay.
+    pub(crate) fn grouped_predicated_pointwise(
+        factor: LaneFactor,
+        value_type: ScalarType,
+        integer_limit: usize,
+        float_limit: usize,
+        lane_statement_count: usize,
+        predicate_statement_count: usize,
+        private_pressure: RegisterPressure,
+    ) -> Self {
+        let width = factor.width();
+        let extra_lanes = width - 1;
+        // PERF: Predicate values are materialized once per lane outside the
+        // inner loop. Count them in their register class; the common value is
+        // one additional live range shared by every replayed lane.
+        let mut additional = RegisterPressure {
+            integer: extra_lanes + extra_lanes * private_pressure.integer,
+            float: extra_lanes * private_pressure.float,
+        };
+        match value_type {
+            ScalarType::I32 => additional.integer += width + 1,
+            ScalarType::F32 => additional.float += width + 1,
+        }
+        Self {
+            additional,
+            limit: RegisterPressure {
+                integer: integer_limit,
+                float: float_limit,
+            },
+            lane: None,
+        }
+        .with_lane_budget(LaneBudget {
+            growth: LoopCodeGrowth {
+                cloned_statements: width
+                    .saturating_mul(
+                        lane_statement_count
+                            .saturating_add(predicate_statement_count)
+                            .saturating_add(4),
+                    )
+                    .saturating_add(4),
+                added_blocks: width.saturating_mul(2).saturating_add(4),
+            },
+            // Predicate loads and branches occur in both schedules. The hot
+            // win is one shared common-row load and one inner backedge for the
+            // all-active group; a failed predicate runs the scalar fallback.
+            original: LoopDynamicCost {
+                loads: width.saturating_mul(3),
+                stores: width,
+                branches: width.saturating_mul(2),
+                independent_chains: 1,
+                loop_carried_dependency_height: 2,
+                ..LoopDynamicCost::default()
+            },
+            candidate: LoopDynamicCost {
+                loads: width.saturating_mul(2).saturating_add(1),
+                shared_loads: 1,
+                stores: width,
+                branches: width.saturating_add(1),
+                independent_chains: width,
+                loop_carried_dependency_height: 2,
+                ..LoopDynamicCost::default()
+            },
+        })
+    }
+
+    /// Extra live state for a predicated integer lane schedule.
+    pub(crate) fn grouped_conditional(
+        factor: LaneFactor,
+        predicate_statement_count: usize,
+        promotion_count: usize,
+    ) -> Self {
+        let width = factor.width();
+        let extra_lanes = factor.width() - 1;
+        // Each additional lane carries one adjacent index and one accumulator;
+        // four more values cover the predicate/product/address cohort.
+        Self::integer(extra_lanes.saturating_mul(2).saturating_add(4)).with_lane_budget(
+            LaneBudget {
+                growth: LoopCodeGrowth {
+                    cloned_statements: width
+                        .saturating_mul(predicate_statement_count.saturating_add(4))
+                        .saturating_add(promotion_count)
+                        .saturating_add(4),
+                    added_blocks: width.saturating_mul(2).saturating_add(4),
+                },
+                // Predicate loads remain lane-private. The quantified win here is
+                // one shared loop backedge for the group, not speculative CSE.
+                original: LoopDynamicCost {
+                    stores: width,
+                    branches: width.saturating_mul(2),
+                    independent_chains: 1,
+                    loop_carried_dependency_height: 2,
+                    ..LoopDynamicCost::default()
+                },
+                candidate: LoopDynamicCost {
+                    stores: width,
+                    branches: width.saturating_add(1),
+                    independent_chains: width,
+                    loop_carried_dependency_height: 2,
+                    ..LoopDynamicCost::default()
+                },
+            },
+        )
+    }
+
+    pub(crate) fn admits(self, existing: RegisterPressure) -> bool {
+        self.projected_pressure(existing)
+            .is_some_and(|projected| self.pressure_admits(projected))
+    }
+
+    pub(crate) fn assess_lane(
+        self,
+        existing: RegisterPressure,
+    ) -> Result<LoopTransformAssessment, LoopTransformBudgetRejection> {
+        let projected = self
+            .projected_pressure(existing)
+            .ok_or(LoopTransformBudgetRejection::Unknown)?;
+        if !self.pressure_admits(projected) {
+            return Err(LoopTransformBudgetRejection::Pressure);
+        }
+        let lane = self.lane.ok_or(LoopTransformBudgetRejection::Unknown)?;
+        if lane.growth.cloned_statements > MAX_LANE_CLONED_STATEMENTS
+            || lane.growth.added_blocks > MAX_LANE_ADDED_BLOCKS
+        {
+            return Err(LoopTransformBudgetRejection::Growth);
+        }
+        if lane.candidate.loads >= lane.original.loads
+            && lane.candidate.branches >= lane.original.branches
+        {
+            return Err(LoopTransformBudgetRejection::NoDynamicBenefit);
+        }
+        if lane.candidate.stores > lane.original.stores
+            || lane.candidate.div_rem > lane.original.div_rem
+            || lane.candidate.calls > lane.original.calls
+        {
+            return Err(LoopTransformBudgetRejection::ExpensiveOperation);
+        }
+        if lane.candidate.loop_carried_dependency_height
+            > lane.original.loop_carried_dependency_height
+        {
+            return Err(LoopTransformBudgetRejection::DependencyHeight);
+        }
+        Ok(LoopTransformAssessment {
+            original_pressure: existing,
+            candidate_pressure: projected,
+            cloned_statements: lane.growth.cloned_statements,
+            added_blocks: lane.growth.added_blocks,
+            original: lane.original,
+            candidate: lane.candidate,
+        })
+    }
+
+    fn with_lane_budget(mut self, lane: LaneBudget) -> Self {
+        self.lane = Some(lane);
+        self
+    }
+
+    fn projected_pressure(self, existing: RegisterPressure) -> Option<RegisterPressure> {
+        Some(RegisterPressure {
+            integer: existing.integer.checked_add(self.additional.integer)?,
+            float: existing.float.checked_add(self.additional.float)?,
+        })
+    }
+
+    fn pressure_admits(self, projected: RegisterPressure) -> bool {
+        projected.integer <= self.limit.integer && projected.float <= self.limit.float
+    }
 }
 
 /// Returns the peak simultaneously live MIR values by register class.
@@ -138,6 +494,20 @@ impl LocalLiveness {
         function: &MirFunction,
         measured_blocks: &HashSet<BasicBlockId>,
     ) -> RegisterPressure {
+        self.peak_in_blocks_with_forced_live(function, measured_blocks, &HashSet::new())
+    }
+
+    /// Projects pressure after existing locals become live throughout a region.
+    ///
+    /// This differs from adding one register per local: a local may already be
+    /// live at the original peak, so the projection must take the union at
+    /// every program point.
+    pub(crate) fn peak_in_blocks_with_forced_live(
+        &self,
+        function: &MirFunction,
+        measured_blocks: &HashSet<BasicBlockId>,
+        forced_live: &HashSet<LocalId>,
+    ) -> RegisterPressure {
         let mut peak = RegisterPressure::default();
         for block_id in measured_blocks {
             let Some(block) = function.blocks.get(*block_id) else {
@@ -147,7 +517,9 @@ impl LocalLiveness {
                 continue;
             };
             let mut live = data.live_out.clone();
+            live.extend(forced_live.iter().copied());
             apply_terminator_liveness(&block.terminator, &mut live);
+            live.extend(forced_live.iter().copied());
             peak.include(live_pressure(function, &live));
             for statement in block.statements.iter().rev() {
                 if let Some(local) = statement_defined_local(statement) {
@@ -156,6 +528,7 @@ impl LocalLiveness {
                 visit_statement_use_locals(statement, &mut |local| {
                     live.insert(local);
                 });
+                live.extend(forced_live.iter().copied());
                 peak.include(live_pressure(function, &live));
             }
         }
@@ -229,8 +602,152 @@ mod tests {
     };
 
     use crate::mir::analysis::Cfg;
+    use crate::mir::core::loop_shape::LaneFactor;
 
-    use super::LocalLiveness;
+    use super::{
+        LaneBudget, LocalLiveness, LoopCodeGrowth, LoopDynamicCost, LoopTransformBudget,
+        LoopTransformBudgetRejection, RegisterPressure,
+    };
+
+    #[test]
+    fn lane_budget_records_dynamic_savings_and_projected_pressure() {
+        let factor = LaneFactor::DESCENDING[1];
+        let assessment = LoopTransformBudget::grouped_reduction(factor, 1)
+            .assess_lane(RegisterPressure {
+                integer: 10,
+                float: 0,
+            })
+            .unwrap_or_else(|reject| panic!("unexpected budget rejection: {reject:?}"));
+
+        assert_eq!(assessment.original_pressure.integer, 10);
+        assert_eq!(assessment.candidate_pressure.integer, 16);
+        assert_eq!(assessment.loads_saved_per_group(), 3);
+        assert_eq!(assessment.branches_saved_per_group(), 3);
+        assert_eq!(assessment.candidate.independent_chains, 4);
+
+        let interleaved = LoopTransformBudget::grouped_reduction_interleaved(factor, 1)
+            .assess_lane(RegisterPressure {
+                integer: 10,
+                float: 0,
+            })
+            .unwrap_or_else(|reject| panic!("unexpected budget rejection: {reject:?}"));
+        assert_eq!(interleaved.candidate_pressure.integer, 19);
+
+        let pointwise = LoopTransformBudget::grouped_pointwise(
+            factor,
+            24,
+            5,
+            RegisterPressure {
+                integer: 1,
+                float: 2,
+            },
+        )
+        .assess_lane(RegisterPressure {
+            integer: 8,
+            float: 1,
+        })
+        .unwrap_or_else(|reject| panic!("unexpected budget rejection: {reject:?}"));
+        assert_eq!(pointwise.candidate_pressure.integer, 14);
+        assert_eq!(pointwise.candidate_pressure.float, 12);
+    }
+
+    #[test]
+    fn lane_budget_rejects_pressure_growth_and_missing_dynamic_benefit() {
+        let factor = LaneFactor::DESCENDING[0];
+        assert_eq!(
+            LoopTransformBudget::grouped_reduction(factor, 1).assess_lane(RegisterPressure {
+                integer: 10,
+                float: 0,
+            }),
+            Err(LoopTransformBudgetRejection::Pressure)
+        );
+
+        let no_benefit = LoopTransformBudget::integer(0).with_lane_budget(LaneBudget {
+            growth: LoopCodeGrowth {
+                cloned_statements: 1,
+                added_blocks: 1,
+            },
+            original: LoopDynamicCost::default(),
+            candidate: LoopDynamicCost::default(),
+        });
+        assert_eq!(
+            no_benefit.assess_lane(RegisterPressure::default()),
+            Err(LoopTransformBudgetRejection::NoDynamicBenefit)
+        );
+
+        let excessive_growth = LoopTransformBudget::integer(0).with_lane_budget(LaneBudget {
+            growth: LoopCodeGrowth {
+                cloned_statements: super::MAX_LANE_CLONED_STATEMENTS + 1,
+                added_blocks: 1,
+            },
+            original: LoopDynamicCost {
+                branches: 2,
+                ..LoopDynamicCost::default()
+            },
+            candidate: LoopDynamicCost {
+                branches: 1,
+                ..LoopDynamicCost::default()
+            },
+        });
+        assert_eq!(
+            excessive_growth.assess_lane(RegisterPressure::default()),
+            Err(LoopTransformBudgetRejection::Growth)
+        );
+
+        assert_eq!(
+            LoopTransformBudget::grouped_reduction(LaneFactor::DESCENDING[2], 1).assess_lane(
+                RegisterPressure {
+                    integer: usize::MAX,
+                    float: 0,
+                }
+            ),
+            Err(LoopTransformBudgetRejection::Unknown)
+        );
+    }
+
+    #[test]
+    fn lane_budget_rejects_expensive_operations_and_longer_dependencies() {
+        let expensive = LoopTransformBudget::integer(0).with_lane_budget(LaneBudget {
+            growth: LoopCodeGrowth {
+                cloned_statements: 1,
+                added_blocks: 1,
+            },
+            original: LoopDynamicCost {
+                branches: 2,
+                ..LoopDynamicCost::default()
+            },
+            candidate: LoopDynamicCost {
+                stores: 1,
+                branches: 1,
+                ..LoopDynamicCost::default()
+            },
+        });
+        assert_eq!(
+            expensive.assess_lane(RegisterPressure::default()),
+            Err(LoopTransformBudgetRejection::ExpensiveOperation)
+        );
+
+        let longer_dependency = LoopTransformBudget::integer(0).with_lane_budget(LaneBudget {
+            growth: LoopCodeGrowth {
+                cloned_statements: 1,
+                added_blocks: 1,
+            },
+            original: LoopDynamicCost {
+                branches: 2,
+                loop_carried_dependency_height: 1,
+                ..LoopDynamicCost::default()
+            },
+            candidate: LoopDynamicCost {
+                branches: 1,
+                loop_carried_dependency_height: 2,
+                ..LoopDynamicCost::default()
+            },
+        });
+        assert_eq!(
+            longer_dependency.assess_lane(RegisterPressure::default()),
+            Err(LoopTransformBudgetRejection::DependencyHeight)
+        );
+    }
 
     #[test]
     fn call_destination_kills_the_incoming_value_after_argument_reads() {

@@ -1,14 +1,12 @@
 use crate::error::CompileError;
 use crate::hir::ScalarType;
 use crate::mir::core::expr::{assign_i32_binary, assign_local, const_i32, copy_local};
-use crate::mir::core::loop_shape::{
-    GROUPED_LANE_COUNT, GROUPED_LANE_STEP, GroupedLaneLocals, JammedLoopControl,
-};
+use crate::mir::core::liveness::LoopTransformAssessment;
+use crate::mir::core::loop_shape::{JammedLoopControl, LaneFactor, LaneLocals};
 use crate::mir::core::remap::{remap_operand, remap_statement};
 use crate::mir::core::visit::{statement_def_place, visit_statement_operands_mut};
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirType, Operand, Place, Rvalue,
-    Statement,
+    BasicBlock, LocalId, MirBinaryOp, MirFunction, MirType, Operand, Place, Rvalue, Statement,
 };
 
 /// Exact acyclic region executed once for each grouped outer-loop lane.
@@ -16,6 +14,7 @@ pub(crate) enum GroupedLaneBody {
     Reduction {
         lhs: Operand,
         rhs: Operand,
+        product_schedule: ReductionProductSchedule,
     },
     Conditional {
         predicate: Vec<Statement>,
@@ -26,12 +25,20 @@ pub(crate) enum GroupedLaneBody {
     },
 }
 
-/// Factor-four CFG rewrite after the consumer has proved domain and dependence legality.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReductionProductSchedule {
+    Sequential,
+    Interleaved,
+}
+
+/// Adjacent-lane CFG rewrite after the consumer has proved domain and dependence legality.
 ///
 /// The original scalar loop remains the zero-trip and remainder path. One
 /// carried scalar and one output cover the current reduction consumers without
-/// exposing unused schedule-tree or arbitrary-lane machinery.
-pub(crate) struct GroupedLaneSchedule {
+/// exposing unused schedule-tree machinery.
+pub(crate) struct LanePlan {
+    pub(crate) factor: LaneFactor,
+    pub(crate) budget: LoopTransformAssessment,
     pub(crate) control: JammedLoopControl,
     pub(crate) carried: LocalId,
     pub(crate) body: GroupedLaneBody,
@@ -45,78 +52,153 @@ pub(crate) struct GroupedLaneSchedule {
 /// The consumer proves affine legality and supplies the two semantic memory
 /// inputs. This rewriter owns lane-local remapping, shared-input promotion,
 /// overflow-safe lane guards, and the scalar remainder edge.
-pub(crate) struct GroupedReplaySchedule {
+pub(crate) struct LaneReplayPlan {
+    pub(crate) factor: LaneFactor,
+    pub(crate) budget: LoopTransformAssessment,
     pub(crate) control: JammedLoopControl,
     pub(crate) common_seed: Place,
     pub(crate) common_operand: Operand,
     pub(crate) lane_operand: Operand,
-    pub(crate) address: LocalId,
+    pub(crate) output_seed: Place,
+    pub(crate) output_address: LocalId,
+    pub(crate) output_stride: i32,
+    pub(crate) private_locals: Vec<LocalId>,
     pub(crate) body: Vec<Statement>,
     pub(crate) inner_update: Vec<Statement>,
     pub(crate) value_type: ScalarType,
+    pub(crate) predicate: Option<LaneReplayPredicate>,
 }
 
-impl GroupedLaneSchedule {
+/// Total outer-lane predicate guarding one pointwise inner loop.
+pub(crate) struct LaneReplayPredicate {
+    pub(crate) statements: Vec<Statement>,
+    pub(crate) condition: LocalId,
+    pub(crate) active_on_true: bool,
+}
+
+impl LanePlan {
+    pub(crate) fn interleaves_latency_chains(&self) -> bool {
+        matches!(
+            self.body,
+            GroupedLaneBody::Reduction {
+                product_schedule: ReductionProductSchedule::Interleaved,
+                ..
+            }
+        )
+    }
+
     pub(crate) fn apply(self, function: &mut MirFunction) -> Result<(), CompileError> {
-        let indices =
-            GroupedLaneLocals::with_first(function, self.control.outer_induction, MirType::I32);
-        let carried = GroupedLaneLocals::with_first(function, self.carried, MirType::I32);
+        let indices = LaneLocals::with_first(
+            function,
+            self.control.outer_induction,
+            MirType::I32,
+            self.factor,
+        );
+        let carried = LaneLocals::with_first(function, self.carried, MirType::I32, self.factor);
         let promoted = self
             .promotions
             .iter()
             .map(|_| function.push_temp(MirType::I32))
             .collect::<Vec<_>>();
-        let product = function.push_temp(MirType::I32);
         match &self.body {
-            GroupedLaneBody::Reduction { lhs, rhs } => {
-                self.emit_linear(function, indices, carried, &promoted, product, lhs, rhs)
-            }
+            GroupedLaneBody::Reduction {
+                lhs,
+                rhs,
+                product_schedule,
+            } => self.emit_linear(
+                function,
+                indices,
+                carried,
+                &promoted,
+                lhs,
+                rhs,
+                *product_schedule,
+            ),
             GroupedLaneBody::Conditional {
                 predicate,
                 condition,
                 lhs,
                 rhs,
                 base_limit,
-            } => self.emit_conditional(
-                function,
-                indices,
-                carried,
-                &promoted,
-                predicate,
-                *condition,
-                product,
-                lhs,
-                rhs,
-                *base_limit,
-            ),
+            } => {
+                let product = function.push_temp(MirType::I32);
+                self.emit_conditional(
+                    function,
+                    indices,
+                    carried,
+                    &promoted,
+                    predicate,
+                    *condition,
+                    product,
+                    lhs,
+                    rhs,
+                    *base_limit,
+                )
+            }
         }
     }
 
     fn emit_linear(
         &self,
         function: &mut MirFunction,
-        indices: GroupedLaneLocals,
-        carried: GroupedLaneLocals,
+        indices: LaneLocals,
+        carried: LaneLocals,
         promoted: &[LocalId],
-        product: LocalId,
         lhs: &Operand,
         rhs: &Operand,
+        product_schedule: ReductionProductSchedule,
     ) -> Result<(), CompileError> {
         let [header, preheader, inner_header, body, latch] = function
             .next_block_ids()
             .ok_or_else(|| CompileError::new("too many MIR blocks for grouped lane loop"))?;
         let mut statements = self.promotion_statements(promoted);
-        let reduction = self.reduction_body(product, lhs, rhs);
-        for lane in 0..GROUPED_LANE_COUNT {
-            statements.extend(self.remap_lane(&reduction, &indices, &carried, promoted, lane));
+        let first_product = function.push_temp(MirType::I32);
+        let products = match product_schedule {
+            ReductionProductSchedule::Sequential => {
+                vec![first_product; self.factor.width()]
+            }
+            ReductionProductSchedule::Interleaved => {
+                LaneLocals::with_first(function, first_product, MirType::I32, self.factor)
+                    .locals()
+                    .to_vec()
+            }
+        };
+        match product_schedule {
+            ReductionProductSchedule::Sequential => {
+                for (lane, product) in products.iter().copied().enumerate() {
+                    let reduction = self.reduction_body(product, lhs, rhs);
+                    statements
+                        .extend(self.remap_lane(&reduction, &indices, &carried, promoted, lane));
+                }
+            }
+            ReductionProductSchedule::Interleaved => {
+                // PERF: All lane products are independent after the affine
+                // dependence proof. Keeping their results lane-private lets
+                // Machine scheduling overlap multiply latency before the
+                // per-lane accumulator chains consume them.
+                for (lane, product) in products.iter().copied().enumerate() {
+                    let product = [self.reduction_product(product, lhs, rhs)];
+                    statements
+                        .extend(self.remap_lane(&product, &indices, &carried, promoted, lane));
+                }
+                for (lane, product) in products.iter().copied().enumerate() {
+                    let accumulate = [self.reduction_accumulate(product)];
+                    statements.extend(self.remap_lane(
+                        &accumulate,
+                        &indices,
+                        &carried,
+                        promoted,
+                        lane,
+                    ));
+                }
+            }
         }
         statements.extend(self.inner_update.clone());
-
         let mut guard = indices.materialize_from_first();
         guard.push(assign_i32_binary(
             self.control.outer_condition,
             MirBinaryOp::Lt,
-            copy_local(indices.locals()[GROUPED_LANE_COUNT - 1]),
+            copy_local(indices.locals()[self.factor.width() - 1]),
             self.control.bound.clone(),
         ));
         function.blocks.push(BasicBlock::switch_bool(
@@ -126,7 +208,7 @@ impl GroupedLaneSchedule {
             preheader,
         ));
         let mut outputs = self.grouped_outputs(&indices, &carried);
-        outputs.extend(self.control.outer_step(GROUPED_LANE_STEP));
+        outputs.extend(self.control.outer_step(self.factor.step()));
         self.control
             .append_grouped_inner_loop(
                 function,
@@ -144,8 +226,8 @@ impl GroupedLaneSchedule {
     fn emit_conditional(
         &self,
         function: &mut MirFunction,
-        indices: GroupedLaneLocals,
-        carried: GroupedLaneLocals,
+        indices: LaneLocals,
+        carried: LaneLocals,
         promoted: &[LocalId],
         predicate: &[Statement],
         condition: LocalId,
@@ -154,15 +236,29 @@ impl GroupedLaneSchedule {
         rhs: &Operand,
         base_limit: i32,
     ) -> Result<(), CompileError> {
-        let output_indices =
-            GroupedLaneLocals::with_first(function, self.control.outer_induction, MirType::I32);
-        let blocks: [BasicBlockId; 12] = function.next_block_ids().ok_or_else(|| {
+        let output_indices = LaneLocals::with_first(
+            function,
+            self.control.outer_induction,
+            MirType::I32,
+            self.factor,
+        );
+        let block_count = self
+            .factor
+            .width()
+            .checked_mul(2)
+            .and_then(|count| count.checked_add(4))
+            .ok_or_else(|| CompileError::new("too many MIR blocks for lane plan"))?;
+        let blocks = function.next_block_ids_vec(block_count).ok_or_else(|| {
             CompileError::new("too many MIR blocks for conditional grouped lane loop")
         })?;
-        let [header, preheader, inner_latch, outer_latch] =
-            [blocks[0], blocks[1], blocks[10], blocks[11]];
-        let predicates = [blocks[2], blocks[3], blocks[4], blocks[5]];
-        let selected_blocks = [blocks[6], blocks[7], blocks[8], blocks[9]];
+        let [header, preheader, inner_latch, outer_latch] = [
+            blocks[0],
+            blocks[1],
+            blocks[block_count - 2],
+            blocks[block_count - 1],
+        ];
+        let predicates = &blocks[2..2 + self.factor.width()];
+        let selected_blocks = &blocks[2 + self.factor.width()..2 + self.factor.width() * 2];
         function.blocks.push(BasicBlock::switch_bool(
             vec![assign_i32_binary(
                 self.control.outer_condition,
@@ -180,7 +276,7 @@ impl GroupedLaneSchedule {
         ));
 
         let reduction = self.reduction_body(product, lhs, rhs);
-        for lane in 0..GROUPED_LANE_COUNT {
+        for lane in 0..self.factor.width() {
             let next = predicates.get(lane + 1).copied().unwrap_or(inner_latch);
             let mut statements = if lane == 0 {
                 self.promotion_statements(promoted)
@@ -195,7 +291,7 @@ impl GroupedLaneSchedule {
                 selected_blocks[lane],
             ));
         }
-        for lane in 0..GROUPED_LANE_COUNT {
+        for lane in 0..self.factor.width() {
             let next = predicates.get(lane + 1).copied().unwrap_or(inner_latch);
             function.blocks.push(BasicBlock::goto(
                 self.remap_lane(&reduction, &indices, &carried, promoted, lane),
@@ -213,7 +309,7 @@ impl GroupedLaneSchedule {
         ));
         let mut outputs = output_indices.materialize_from_first();
         outputs.extend(self.grouped_outputs(&output_indices, &carried));
-        outputs.extend(self.control.outer_step(GROUPED_LANE_STEP));
+        outputs.extend(self.control.outer_step(self.factor.step()));
         function.blocks.push(BasicBlock::goto(outputs, header));
         self.control
             .redirect_preheader(function, header)
@@ -223,8 +319,8 @@ impl GroupedLaneSchedule {
 
     fn lane_map(
         &self,
-        indices: &GroupedLaneLocals,
-        carried: &GroupedLaneLocals,
+        indices: &LaneLocals,
+        carried: &LaneLocals,
         lane: usize,
     ) -> [(LocalId, LocalId); 2] {
         [
@@ -236,8 +332,8 @@ impl GroupedLaneSchedule {
     fn remap_lane(
         &self,
         statements: &[Statement],
-        indices: &GroupedLaneLocals,
-        carried: &GroupedLaneLocals,
+        indices: &LaneLocals,
+        carried: &LaneLocals,
         promoted: &[LocalId],
         lane: usize,
     ) -> Vec<Statement> {
@@ -269,20 +365,28 @@ impl GroupedLaneSchedule {
 
     fn reduction_body(&self, product: LocalId, lhs: &Operand, rhs: &Operand) -> [Statement; 2] {
         [
-            assign_i32_binary(product, MirBinaryOp::Mul, lhs.clone(), rhs.clone()),
-            assign_i32_binary(
-                self.carried,
-                MirBinaryOp::Add,
-                copy_local(self.carried),
-                copy_local(product),
-            ),
+            self.reduction_product(product, lhs, rhs),
+            self.reduction_accumulate(product),
         ]
+    }
+
+    fn reduction_product(&self, product: LocalId, lhs: &Operand, rhs: &Operand) -> Statement {
+        assign_i32_binary(product, MirBinaryOp::Mul, lhs.clone(), rhs.clone())
+    }
+
+    fn reduction_accumulate(&self, product: LocalId) -> Statement {
+        assign_i32_binary(
+            self.carried,
+            MirBinaryOp::Add,
+            copy_local(self.carried),
+            copy_local(product),
+        )
     }
 
     fn grouped_initializers(
         &self,
-        indices: &GroupedLaneLocals,
-        carried: &GroupedLaneLocals,
+        indices: &LaneLocals,
+        carried: &LaneLocals,
         materialize_indices: bool,
     ) -> Vec<Statement> {
         let mut result = materialize_indices
@@ -296,7 +400,7 @@ impl GroupedLaneSchedule {
             ) {
                 continue;
             }
-            for lane in 1..GROUPED_LANE_COUNT {
+            for lane in 1..self.factor.width() {
                 result.push(remap_statement(
                     statement,
                     &self.lane_map(indices, carried, lane),
@@ -306,91 +410,199 @@ impl GroupedLaneSchedule {
         result
     }
 
-    fn grouped_outputs(
-        &self,
-        indices: &GroupedLaneLocals,
-        carried: &GroupedLaneLocals,
-    ) -> Vec<Statement> {
-        (0..GROUPED_LANE_COUNT)
+    fn grouped_outputs(&self, indices: &LaneLocals, carried: &LaneLocals) -> Vec<Statement> {
+        (0..self.factor.width())
             .map(|lane| remap_statement(&self.output, &self.lane_map(indices, carried, lane)))
             .collect()
     }
 }
 
-impl GroupedReplaySchedule {
+impl LaneReplayPlan {
+    pub(crate) const fn interleaves_latency_chains(&self) -> bool {
+        true
+    }
+
     pub(crate) fn apply(self, function: &mut MirFunction) -> Result<(), CompileError> {
-        let indices =
-            GroupedLaneLocals::with_first(function, self.control.outer_induction, MirType::I32);
-        let shared_value = function.push_temp(MirType::from_scalar(self.value_type));
-        let lane_values: [LocalId; GROUPED_LANE_COUNT] =
-            std::array::from_fn(|_| function.push_temp(MirType::from_scalar(self.value_type)));
-        let addresses = GroupedLaneLocals::with_first(
+        let indices = LaneLocals::with_first(
             function,
-            self.address,
-            MirType::Pointer {
-                pointee: self.value_type,
-            },
+            self.control.outer_induction,
+            MirType::I32,
+            self.factor,
         );
+        let shared_value = function.push_temp(MirType::from_scalar(self.value_type));
+        let lane_values = (0..self.factor.width())
+            .map(|_| function.push_temp(MirType::from_scalar(self.value_type)))
+            .collect::<Vec<_>>();
+        let mut private_lanes = Vec::with_capacity(self.private_locals.len());
+        for local in &self.private_locals {
+            let ty = function
+                .locals
+                .get(*local)
+                .map(|declaration| declaration.ty.clone())
+                .ok_or_else(|| CompileError::new("lane-private local disappeared"))?;
+            private_lanes.push((
+                *local,
+                LaneLocals::with_first(function, *local, ty, self.factor),
+            ));
+        }
         let common_cursor = function.push_temp(MirType::Pointer {
             pointee: self.value_type,
         });
+        let output_cursors = private_lanes
+            .iter()
+            .find_map(|(local, lanes)| (*local == self.output_address).then_some(lanes.clone()))
+            .ok_or_else(|| CompileError::new("pointwise output address is not lane-private"))?;
 
         let body = self.grouped_body(
             shared_value,
             common_cursor,
+            &output_cursors,
             &indices,
             &lane_values,
-            &addresses,
+            &private_lanes,
         );
         let mut initializers = vec![assign_local(
             common_cursor,
             Rvalue::AddressOf(self.common_seed.clone()),
         )];
-        initializers.extend(indices.locals().iter().zip(lane_values).map(
-            |(lane_index, lane_value)| {
-                assign_local(
-                    lane_value,
-                    Rvalue::Use(remap_operand(
-                        &self.lane_operand,
-                        &[(self.control.outer_induction, *lane_index)],
-                    )),
-                )
-            },
-        ));
+        let output_seed = assign_local(
+            self.output_address,
+            Rvalue::AddressOf(self.output_seed.clone()),
+        );
+        // PERF: The affine proof gives one constant output-address delta per
+        // inner iteration. Seed every lane once after the staged guards, then
+        // keep the existing lane-private address locals as cursors so the hot
+        // body does not rebuild flattened indexes.
+        initializers.extend(
+            indices
+                .locals()
+                .iter()
+                .copied()
+                .zip(output_cursors.locals().iter().copied())
+                .map(|(lane_index, output_cursor)| {
+                    remap_statement(
+                        &output_seed,
+                        &[
+                            (self.control.outer_induction, lane_index),
+                            (self.output_address, output_cursor),
+                        ],
+                    )
+                }),
+        );
+        if self.predicate.is_none() {
+            initializers.extend(indices.locals().iter().zip(lane_values.iter()).map(
+                |(lane_index, lane_value)| {
+                    assign_local(
+                        *lane_value,
+                        Rvalue::Use(remap_operand(
+                            &self.lane_operand,
+                            &[(self.control.outer_induction, *lane_index)],
+                        )),
+                    )
+                },
+            ));
+        }
         initializers.extend(self.control.inner_initializers.clone());
 
-        self.control
-            .append_staged_grouped_inner_loop(
+        let rewritten = if let Some(predicate) = &self.predicate {
+            let predicate_statements = self.grouped_predicates(predicate, &indices, &lane_values);
+            self.control.append_staged_predicated_grouped_inner_loop(
                 function,
+                self.factor,
+                indices,
+                predicate_statements,
+                predicate.condition,
+                predicate.active_on_true,
+                initializers,
+                body,
+                self.control.outer_step(self.factor.step()).to_vec(),
+            )
+        } else {
+            self.control.append_staged_grouped_inner_loop(
+                function,
+                self.factor,
                 indices,
                 initializers,
                 body,
-                self.control.outer_step(GROUPED_LANE_STEP).to_vec(),
+                self.control.outer_step(self.factor.step()).to_vec(),
             )
+        };
+        rewritten
             .then_some(())
             .ok_or_else(|| CompileError::new("grouped replay boundary changed before rewrite"))
+    }
+
+    fn grouped_predicates(
+        &self,
+        predicate: &LaneReplayPredicate,
+        indices: &LaneLocals,
+        lane_values: &[LocalId],
+    ) -> Vec<Vec<Statement>> {
+        indices
+            .locals()
+            .iter()
+            .copied()
+            .zip(lane_values.iter().copied())
+            .map(|(lane_index, lane_value)| {
+                let map = [(self.control.outer_induction, lane_index)];
+                let lane_operand = remap_operand(&self.lane_operand, &map);
+                let mut statements =
+                    vec![assign_local(lane_value, Rvalue::Use(lane_operand.clone()))];
+                statements.extend(predicate.statements.iter().map(|statement| {
+                    let mut statement = remap_statement(statement, &map);
+                    visit_statement_operands_mut(&mut statement, &mut |operand| {
+                        if operand == &lane_operand {
+                            *operand = copy_local(lane_value);
+                        }
+                    });
+                    statement
+                }));
+                statements
+            })
+            .collect()
     }
 
     fn grouped_body(
         &self,
         shared_value: LocalId,
         common_cursor: LocalId,
-        indices: &GroupedLaneLocals,
-        lane_values: &[LocalId; GROUPED_LANE_COUNT],
-        addresses: &GroupedLaneLocals,
+        output_cursors: &LaneLocals,
+        indices: &LaneLocals,
+        lane_values: &[LocalId],
+        private_lanes: &[(LocalId, LaneLocals)],
     ) -> Vec<Statement> {
         let mut grouped = vec![assign_local(
             shared_value,
             Rvalue::Use(Operand::Copy(Box::new(Place::Deref(common_cursor)))),
         )];
-        for lane in 0..GROUPED_LANE_COUNT {
-            let map = [
-                (self.control.outer_induction, indices.locals()[lane]),
-                (self.address, addresses.locals()[lane]),
-            ];
-            let lane_operand = remap_operand(&self.lane_operand, &map);
-            for statement in &self.body {
-                let mut statement = remap_statement(statement, &map);
+        let lane_maps = (0..self.factor.width())
+            .map(|lane| {
+                let mut map = Vec::with_capacity(private_lanes.len() + 1);
+                map.push((self.control.outer_induction, indices.locals()[lane]));
+                map.extend(
+                    private_lanes
+                        .iter()
+                        .map(|(local, lanes)| (*local, lanes.locals()[lane])),
+                );
+                map
+            })
+            .collect::<Vec<_>>();
+        // PERF: GroupedLaneAccesses has already rejected every cross-lane
+        // memory dependence. Round-robin replay keeps each lane's scalar
+        // statement order while exposing independent load/FP chains together.
+        for statement in &self.body {
+            if matches!(
+                statement,
+                Statement::Assign {
+                    place: Place::Local(destination),
+                    rvalue: Rvalue::AddressOf(_),
+                } if *destination == self.output_address
+            ) {
+                continue;
+            }
+            for (lane, map) in lane_maps.iter().enumerate() {
+                let lane_operand = remap_operand(&self.lane_operand, map);
+                let mut statement = remap_statement(statement, map);
                 visit_statement_operands_mut(&mut statement, &mut |operand| {
                     if operand == &self.common_operand {
                         *operand = copy_local(shared_value);
@@ -401,16 +613,29 @@ impl GroupedReplaySchedule {
                 grouped.push(statement);
             }
         }
-        grouped.push(assign_local(
-            common_cursor,
+        grouped.push(self.advance_cursor(common_cursor, 1));
+        if self.output_stride != 0 {
+            grouped.extend(
+                output_cursors
+                    .locals()
+                    .iter()
+                    .copied()
+                    .map(|cursor| self.advance_cursor(cursor, self.output_stride)),
+            );
+        }
+        grouped.extend(self.inner_update.clone());
+        grouped
+    }
+
+    fn advance_cursor(&self, cursor: LocalId, distance: i32) -> Statement {
+        assign_local(
+            cursor,
             Rvalue::AddressOf(Place::Index {
-                base: Box::new(Place::Deref(common_cursor)),
-                index: const_i32(1),
+                base: Box::new(Place::Deref(cursor)),
+                index: const_i32(distance),
                 stride: 1,
                 element: self.value_type,
             }),
-        ));
-        grouped.extend(self.inner_update.clone());
-        grouped
+        )
     }
 }

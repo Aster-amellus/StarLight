@@ -10,7 +10,7 @@ use crate::mir::core::expr::{
     assign_i32_binary, assigned_i32_binary, const_i32, copied_local, copy_local,
     operand_const_i32 as const_i32_operand, resolve_i32_comparison,
 };
-use crate::mir::core::liveness::peak_integer_pressure;
+use crate::mir::core::liveness::peak_register_pressure;
 use crate::mir::core::loop_facts::local_defined_in_blocks;
 use crate::mir::core::loop_shape::{
     analyze_square_counted_loop_nest, loop_block_set, unique_goto_preheader,
@@ -371,10 +371,11 @@ fn match_candidate(
     }
 
     let row_blocks = loop_block_set(row_loop);
-    let original_peak = peak_integer_pressure(function, cfg, &row_blocks);
+    let original_peak = peak_register_pressure(function, cfg, &row_blocks).integer;
     counters.add("candidate_integer_pressure", original_peak);
     let dispatch_blocks = HashSet::from([kr_preheader]);
-    let projected_dispatch_peak = peak_integer_pressure(function, cfg, &dispatch_blocks)
+    let projected_dispatch_peak = peak_register_pressure(function, cfg, &dispatch_blocks)
+        .integer
         .saturating_add(NEW_GUARD_INTEGER_LIVE_UPPER_BOUND);
     counters.add(
         "projected_dispatch_integer_pressure",

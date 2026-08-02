@@ -202,6 +202,238 @@ pub enum AffineAccessKind {
     Write,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DependenceKind {
+    Raw,
+    War,
+    Waw,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DependenceResult {
+    Empty,
+    Counterexample(DependenceKind),
+    Unknown,
+}
+
+/// One affine access under both the original and a candidate schedule.
+///
+/// The original schedule is lexicographic `(lane, original_order)`. The
+/// candidate schedule is lexicographic
+/// `(scheduled_phase, scheduled_order, lane)`. Consumers use phases to model
+/// bounded templates such as delaying all lane outputs until after the jammed
+/// body without introducing an arbitrary schedule tree.
+#[derive(Debug, Clone)]
+pub(crate) struct AffineScheduleAccess {
+    kind: AffineAccessKind,
+    original_order: usize,
+    scheduled_phase: usize,
+    scheduled_order: usize,
+    access: AffineMemoryAccess,
+    require_lane_disjoint: bool,
+}
+
+impl AffineScheduleAccess {
+    pub(crate) fn new(
+        kind: AffineAccessKind,
+        original_order: usize,
+        scheduled_phase: usize,
+        scheduled_order: usize,
+        access: AffineMemoryAccess,
+    ) -> Self {
+        Self {
+            kind,
+            original_order,
+            scheduled_phase,
+            scheduled_order,
+            access,
+            require_lane_disjoint: false,
+        }
+    }
+
+    fn requiring_lane_disjoint(mut self) -> Self {
+        self.require_lane_disjoint = true;
+        self
+    }
+}
+
+/// Bounded affine domain and access order for one adjacent-lane template.
+#[derive(Debug, Clone)]
+pub(crate) struct AffineScheduleRegion {
+    lane_induction: LocalId,
+    lane_count: i32,
+    accesses: Vec<AffineScheduleAccess>,
+    domain: Vec<AffineConstraint>,
+    bounds: Vec<AffineVariableBound>,
+}
+
+impl AffineScheduleRegion {
+    pub(crate) fn new(
+        lane_induction: LocalId,
+        lane_count: i32,
+        accesses: Vec<AffineScheduleAccess>,
+        domain: Vec<AffineConstraint>,
+        bounds: Vec<AffineVariableBound>,
+    ) -> Self {
+        Self {
+            lane_induction,
+            lane_count,
+            accesses,
+            domain,
+            bounds,
+        }
+    }
+}
+
+/// Searches one bounded schedule template for a RAW, WAR, or WAW
+/// counterexample. Only `Empty` is a legality proof.
+pub(crate) struct DependenceQuery<'a> {
+    alias: &'a AliasFacts,
+    region: &'a AffineScheduleRegion,
+}
+
+impl<'a> DependenceQuery<'a> {
+    pub(crate) fn new(alias: &'a AliasFacts, region: &'a AffineScheduleRegion) -> Self {
+        Self { alias, region }
+    }
+
+    pub(crate) fn solve(&self) -> DependenceResult {
+        if self.region.lane_count < 1 {
+            return DependenceResult::Unknown;
+        }
+        let mut saw_unknown = false;
+        for (source_index, source) in self.region.accesses.iter().enumerate() {
+            if source.require_lane_disjoint && source.kind == AffineAccessKind::Write {
+                match self.lane_disjointness(source) {
+                    DependenceResult::Empty => {}
+                    DependenceResult::Unknown => saw_unknown = true,
+                    counterexample @ DependenceResult::Counterexample(_) => {
+                        return counterexample;
+                    }
+                }
+            }
+            for (sink_index, sink) in self.region.accesses.iter().enumerate() {
+                if source.kind == AffineAccessKind::Read && sink.kind == AffineAccessKind::Read {
+                    continue;
+                }
+                let Some(kind) = dependence_kind(source.kind, sink.kind) else {
+                    continue;
+                };
+                let source_base = self.alias.place_base(source.access.root());
+                let sink_base = self.alias.place_base(sink.access.root());
+                if self.alias.bases_alias(source_base, sink_base) == AliasResult::NoAlias {
+                    continue;
+                }
+                if !source_base.is_precise() || !sink_base.is_precise() {
+                    saw_unknown = true;
+                    continue;
+                }
+                for source_lane in 0..self.region.lane_count {
+                    for sink_lane in 0..self.region.lane_count {
+                        if source_index == sink_index && source_lane == sink_lane {
+                            continue;
+                        }
+                        if !original_precedes(source, source_lane, sink, sink_lane)
+                            || !candidate_violates(source, source_lane, sink, sink_lane)
+                        {
+                            continue;
+                        }
+                        match self.same_address(
+                            &source.access,
+                            source_lane,
+                            &sink.access,
+                            sink_lane,
+                        ) {
+                            AffineFeasibility::Empty => {}
+                            AffineFeasibility::NonEmpty => {
+                                return DependenceResult::Counterexample(kind);
+                            }
+                            AffineFeasibility::Unknown => saw_unknown = true,
+                        }
+                    }
+                }
+            }
+        }
+        if saw_unknown {
+            DependenceResult::Unknown
+        } else {
+            DependenceResult::Empty
+        }
+    }
+
+    fn lane_disjointness(&self, access: &AffineScheduleAccess) -> DependenceResult {
+        let base = self.alias.place_base(access.access.root());
+        if !base.is_precise() {
+            return DependenceResult::Unknown;
+        }
+        let mut saw_unknown = false;
+        for source_lane in 0..self.region.lane_count {
+            for sink_lane in (source_lane + 1)..self.region.lane_count {
+                match self.same_address(&access.access, source_lane, &access.access, sink_lane) {
+                    AffineFeasibility::Empty => {}
+                    AffineFeasibility::NonEmpty => {
+                        return DependenceResult::Counterexample(DependenceKind::Waw);
+                    }
+                    AffineFeasibility::Unknown => saw_unknown = true,
+                }
+            }
+        }
+        if saw_unknown {
+            DependenceResult::Unknown
+        } else {
+            DependenceResult::Empty
+        }
+    }
+
+    fn same_address(
+        &self,
+        source: &AffineMemoryAccess,
+        source_lane: i32,
+        sink: &AffineMemoryAccess,
+        sink_lane: i32,
+    ) -> AffineFeasibility {
+        let mut constraints = self.region.domain.clone();
+        constraints.push(AffineConstraint::Equality(
+            source
+                .offset()
+                .shift(self.region.lane_induction, i64::from(source_lane))
+                .sub(
+                    sink.offset()
+                        .shift(self.region.lane_induction, i64::from(sink_lane)),
+                ),
+        ));
+        affine_integer_set_feasibility(&constraints, &self.region.bounds)
+    }
+}
+
+fn dependence_kind(source: AffineAccessKind, sink: AffineAccessKind) -> Option<DependenceKind> {
+    match (source, sink) {
+        (AffineAccessKind::Write, AffineAccessKind::Read) => Some(DependenceKind::Raw),
+        (AffineAccessKind::Read, AffineAccessKind::Write) => Some(DependenceKind::War),
+        (AffineAccessKind::Write, AffineAccessKind::Write) => Some(DependenceKind::Waw),
+        (AffineAccessKind::Read, AffineAccessKind::Read) => None,
+    }
+}
+
+fn original_precedes(
+    source: &AffineScheduleAccess,
+    source_lane: i32,
+    sink: &AffineScheduleAccess,
+    sink_lane: i32,
+) -> bool {
+    (source_lane, source.original_order) < (sink_lane, sink.original_order)
+}
+
+fn candidate_violates(
+    source: &AffineScheduleAccess,
+    source_lane: i32,
+    sink: &AffineScheduleAccess,
+    sink_lane: i32,
+) -> bool {
+    (source.scheduled_phase, source.scheduled_order, source_lane)
+        >= (sink.scheduled_phase, sink.scheduled_order, sink_lane)
+}
+
 /// One exact affine memory access in a side-effect-free MIR region.
 #[derive(Debug, Clone)]
 pub struct AffineAccessSite {
@@ -490,16 +722,32 @@ impl GroupedLaneAccesses {
             .iter()
             .flat_map(|role| [&role.invariant_access, &role.varying_access])
             .collect::<Vec<_>>();
-        grouped_lane_memory_is_independent(
-            alias,
-            &output,
-            &reads,
+        let mut accesses = reads
+            .iter()
+            .enumerate()
+            .map(|(order, access)| {
+                AffineScheduleAccess::new(
+                    AffineAccessKind::Read,
+                    order,
+                    0,
+                    order,
+                    (*access).clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        accesses.push(
+            AffineScheduleAccess::new(AffineAccessKind::Write, reads.len(), 1, 0, output.clone())
+                .requiring_lane_disjoint(),
+        );
+        let region = AffineScheduleRegion::new(
             lane_induction,
             lane_count,
-            domain,
-            bounds,
-        )
-        .then_some(Self { roles })
+            accesses,
+            domain.to_vec(),
+            bounds.to_vec(),
+        );
+        (DependenceQuery::new(alias, &region).solve() == DependenceResult::Empty)
+            .then_some(Self { roles })
     }
 }
 
@@ -675,88 +923,6 @@ pub fn have_same_static_index_domain(
     guard.element() == candidate.element()
         && guard.offset() == candidate.offset()
         && Some(guard_dimensions) == static_object_dimensions(function, alias, objects, candidate)
-}
-
-/// Proves that grouping adjacent outer-loop lanes cannot move a final output
-/// write across a potentially aliasing read from a later lane.
-///
-/// The grouped schedules using this query preserve read order inside each lane
-/// and emit lane outputs in their original order. Their only reversed memory
-/// pair is therefore an earlier lane's final write versus a later lane's read.
-/// `Empty` is the sole proof result: imprecise provenance, arithmetic overflow,
-/// or an equality that needs unavailable symbolic bounds rejects the schedule.
-fn grouped_lane_memory_is_independent(
-    alias: &AliasFacts,
-    output: &AffineMemoryAccess,
-    reads: &[&AffineMemoryAccess],
-    lane_induction: LocalId,
-    lane_count: i32,
-    domain: &[AffineConstraint],
-    bounds: &[AffineVariableBound],
-) -> bool {
-    let output_base = alias.place_base(output.root());
-    if !output_base.is_precise() || lane_count < 2 {
-        return false;
-    }
-    for earlier_lane in 0..lane_count {
-        for later_lane in (earlier_lane + 1)..lane_count {
-            if accesses_may_equal(
-                output,
-                earlier_lane,
-                output,
-                later_lane,
-                lane_induction,
-                domain,
-                bounds,
-            ) {
-                return false;
-            }
-        }
-    }
-    for read in reads {
-        let read_base = alias.place_base(read.root());
-        if !read_base.is_precise() {
-            return false;
-        }
-        if alias.bases_alias(output_base, read_base) == AliasResult::NoAlias {
-            continue;
-        }
-        for earlier_lane in 0..lane_count {
-            for later_lane in (earlier_lane + 1)..lane_count {
-                if accesses_may_equal(
-                    output,
-                    earlier_lane,
-                    read,
-                    later_lane,
-                    lane_induction,
-                    domain,
-                    bounds,
-                ) {
-                    return false;
-                }
-            }
-        }
-    }
-    true
-}
-
-#[allow(clippy::too_many_arguments)]
-fn accesses_may_equal(
-    lhs: &AffineMemoryAccess,
-    lhs_lane: i32,
-    rhs: &AffineMemoryAccess,
-    rhs_lane: i32,
-    lane_induction: LocalId,
-    domain: &[AffineConstraint],
-    bounds: &[AffineVariableBound],
-) -> bool {
-    let mut constraints = domain.to_vec();
-    constraints.push(AffineConstraint::Equality(
-        lhs.offset()
-            .shift(lane_induction, i64::from(lhs_lane))
-            .sub(rhs.offset().shift(lane_induction, i64::from(rhs_lane))),
-    ));
-    affine_integer_set_feasibility(&constraints, bounds) != AffineFeasibility::Empty
 }
 
 fn symbolic_constraints_are_contradictory(constraints: &[AffineConstraint]) -> bool {
@@ -1204,4 +1370,211 @@ fn unique_function_definition(
         }
     }
     Ok(definition)
+}
+
+#[cfg(test)]
+mod schedule_tests {
+    use crate::collection::Arena;
+    use crate::hir::{ConstValue, FunctionSig, HirType, ScalarType, SymbolId};
+    use crate::mir::analysis::alias::AliasFacts;
+    use crate::mir::{
+        BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirFunction, MirObjectType,
+        MirType, Operand, Place, Terminator,
+    };
+
+    use super::{
+        AffineAccessKind, AffineMemoryAccess, AffineScheduleAccess, AffineScheduleRegion,
+        DependenceKind, DependenceQuery, DependenceResult,
+    };
+
+    #[test]
+    fn distinguishes_raw_war_and_waw() {
+        let (function, induction, first, _) = schedule_function();
+        let alias = AliasFacts::new(&function);
+        let access = AffineMemoryAccess::from_place(&test_index(first, induction, 1, 0))
+            .unwrap_or_else(|| panic!("expected affine test access"));
+
+        let solve = |source_kind, sink_kind| {
+            let region = AffineScheduleRegion::new(
+                induction,
+                2,
+                vec![
+                    AffineScheduleAccess::new(source_kind, 0, 1, 0, access.clone()),
+                    AffineScheduleAccess::new(sink_kind, 1, 0, 0, access.clone()),
+                ],
+                Vec::new(),
+                Vec::new(),
+            );
+            DependenceQuery::new(&alias, &region).solve()
+        };
+
+        assert_eq!(
+            solve(AffineAccessKind::Write, AffineAccessKind::Read),
+            DependenceResult::Counterexample(DependenceKind::Raw)
+        );
+        assert_eq!(
+            solve(AffineAccessKind::Read, AffineAccessKind::Write),
+            DependenceResult::Counterexample(DependenceKind::War)
+        );
+        assert_eq!(
+            solve(AffineAccessKind::Write, AffineAccessKind::Write),
+            DependenceResult::Counterexample(DependenceKind::Waw)
+        );
+    }
+
+    #[test]
+    fn skips_noalias_and_fails_closed_on_unknown_base() {
+        let (function, induction, first, second) = schedule_function();
+        let alias = AliasFacts::new(&function);
+        let first = AffineMemoryAccess::from_place(&test_index(first, induction, 1, 0))
+            .unwrap_or_else(|| panic!("expected first affine access"));
+        let second = AffineMemoryAccess::from_place(&test_index(second, induction, 1, 0))
+            .unwrap_or_else(|| panic!("expected second affine access"));
+        let noalias = AffineScheduleRegion::new(
+            induction,
+            2,
+            vec![
+                AffineScheduleAccess::new(AffineAccessKind::Write, 0, 1, 0, first),
+                AffineScheduleAccess::new(AffineAccessKind::Read, 1, 0, 0, second),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        assert_eq!(
+            DependenceQuery::new(&alias, &noalias).solve(),
+            DependenceResult::Empty
+        );
+
+        let pointer = LocalId::from_raw(3);
+        let dereference = AffineMemoryAccess::from_place(&Place::Index {
+            base: Box::new(Place::Deref(pointer)),
+            index: Operand::Copy(Box::new(Place::Local(induction))),
+            stride: 1,
+            element: ScalarType::I32,
+        })
+        .unwrap_or_else(|| panic!("expected pointer affine access"));
+        let unknown = AffineScheduleRegion::new(
+            induction,
+            2,
+            vec![
+                AffineScheduleAccess::new(AffineAccessKind::Write, 0, 1, 0, dereference.clone()),
+                AffineScheduleAccess::new(AffineAccessKind::Read, 1, 0, 0, dereference),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        assert_eq!(
+            DependenceQuery::new(&alias, &unknown).solve(),
+            DependenceResult::Unknown
+        );
+    }
+
+    #[test]
+    fn uses_integer_infeasibility() {
+        let (function, induction, first, _) = schedule_function();
+        let alias = AliasFacts::new(&function);
+        let even = AffineMemoryAccess::from_place(&test_index(first, induction, 2, 0))
+            .unwrap_or_else(|| panic!("expected even affine access"));
+        let odd = AffineMemoryAccess::from_place(&test_index(first, induction, 2, 1))
+            .unwrap_or_else(|| panic!("expected odd affine access"));
+        let region = AffineScheduleRegion::new(
+            induction,
+            2,
+            vec![
+                AffineScheduleAccess::new(AffineAccessKind::Write, 0, 1, 0, even),
+                AffineScheduleAccess::new(AffineAccessKind::Read, 1, 0, 0, odd),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+
+        assert_eq!(
+            DependenceQuery::new(&alias, &region).solve(),
+            DependenceResult::Empty
+        );
+    }
+
+    fn schedule_function() -> (MirFunction, LocalId, LocalId, LocalId) {
+        let mut locals = Arena::new();
+        let induction = push_local(&mut locals, "i", MirType::I32, None);
+        let first = push_local(
+            &mut locals,
+            "first",
+            MirType::I32,
+            Some(MirObjectType {
+                element: ScalarType::I32,
+                dims: vec![32],
+            }),
+        );
+        let second = push_local(
+            &mut locals,
+            "second",
+            MirType::I32,
+            Some(MirObjectType {
+                element: ScalarType::I32,
+                dims: vec![32],
+            }),
+        );
+        push_local(
+            &mut locals,
+            "pointer",
+            MirType::Pointer {
+                pointee: ScalarType::I32,
+            },
+            None,
+        );
+        let mut blocks = Arena::new();
+        blocks.push(BasicBlock {
+            statements: Vec::new(),
+            terminator: Terminator::Return(None),
+        });
+        (
+            MirFunction {
+                symbol: SymbolId::from_raw(0),
+                sig: FunctionSig {
+                    params: Vec::new(),
+                    ret: HirType::Void,
+                },
+                locals,
+                blocks,
+                entry: BasicBlockId::from_raw(0),
+            },
+            induction,
+            first,
+            second,
+        )
+    }
+
+    fn push_local(
+        locals: &mut Arena<LocalDecl>,
+        name: &str,
+        ty: MirType,
+        object: Option<MirObjectType>,
+    ) -> LocalId {
+        locals.push(LocalDecl {
+            name: Some(name.to_string()),
+            ty,
+            object,
+            kind: LocalKind::Source,
+        })
+    }
+
+    fn test_index(root: LocalId, induction: LocalId, stride: usize, offset: i32) -> Place {
+        let base = Place::Index {
+            base: Box::new(Place::Local(root)),
+            index: Operand::Copy(Box::new(Place::Local(induction))),
+            stride,
+            element: ScalarType::I32,
+        };
+        if offset == 0 {
+            base
+        } else {
+            Place::Index {
+                base: Box::new(base),
+                index: Operand::Const(ConstValue::I32(offset)),
+                stride: 1,
+                element: ScalarType::I32,
+            }
+        }
+    }
 }

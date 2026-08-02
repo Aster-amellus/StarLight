@@ -617,6 +617,18 @@ fn branch_jam_quads_large_constant_crossed_reduction_with_scalar_tail() {
         "{:#?}",
         ctx.stats
     );
+    assert_eq!(
+        ctx.stats.counter(
+            "loop-branch-reduction-jam",
+            "budget_branches_saved_per_group"
+        ),
+        3
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-branch-reduction-jam", "budget_independent_chains"),
+        4
+    );
     if let Err(err) = verify_mir_program(&program) {
         panic!("factor-four MIR failed verification: {err}");
     }
@@ -939,8 +951,8 @@ fn branch_jam_rejects_observable_extra_reduction_copy() {
 }
 
 #[test]
-fn branch_jam_rejects_trip_count_below_quad_amortization_floor() {
-    let source = constant_bound_branch_reduction(15);
+fn branch_jam_rejects_trip_count_below_smallest_factor_amortization_floor() {
+    let source = constant_bound_branch_reduction(7);
     let mut program = prepare_program(&source);
     let before = program_shape(&program);
     let ctx = run_branch_jam(&mut program);
@@ -959,6 +971,31 @@ fn branch_jam_rejects_trip_count_below_quad_amortization_floor() {
         ctx.stats
     );
     assert_eq!(program_shape(&program), before);
+}
+
+#[test]
+fn branch_jam_falls_back_to_factor_two_for_small_legal_domain() {
+    let source = constant_bound_branch_reduction(8);
+    let mut program = prepare_program(&source);
+    let ctx = run_branch_jam(&mut program);
+
+    assert_eq!(
+        ctx.stats
+            .counter("loop-branch-reduction-jam", "factor_two_rewrites"),
+        1,
+        "{:#?}",
+        ctx.stats
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-branch-reduction-jam", "factor_four_rewrites"),
+        0,
+        "{:#?}",
+        ctx.stats
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("factor-two fallback MIR failed verification: {err}");
+    }
 }
 
 #[test]

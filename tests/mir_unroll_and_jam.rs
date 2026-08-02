@@ -38,6 +38,34 @@ int main() {
 }
 "#;
 
+const THREE_LEVEL_REDUCTION_NEST: &str = r#"
+int A[8][8];
+int C[8][8];
+
+int kernel(int n, int p0, int p1, int p2) {
+    int i = 0;
+    while (i < n) {
+        int j = 0;
+        while (j < n) {
+            int k = 0;
+            int sum = 0;
+            while (k < n) {
+                sum = sum + C[i][k] * A[k][j];
+                k = k + 1;
+            }
+            A[i][j] = sum;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return A[0][0] + p0 + p1 + p2;
+}
+
+int main() {
+    return kernel(8, 1, 2, 3);
+}
+"#;
+
 const HIGH_PRESSURE_NEST: &str = r#"
 int A[8][8];
 int C[8][8];
@@ -89,6 +117,35 @@ int kernel(int n) {
         i = i + 1;
     }
     return 0;
+}
+
+int main() {
+    return kernel(7);
+}
+"#;
+
+const PREDICATED_POINTWISE_NEST: &str = r#"
+int A[8][8];
+int B[8][8];
+int C[8][8];
+
+int kernel(int n) {
+    int k = 0;
+    while (k < n) {
+        int i = 0;
+        while (i < n) {
+            if (A[i][k] != 1) {
+                int j = 0;
+                while (j < n) {
+                    C[i][j] = C[i][j] * A[i][k] + B[k][j];
+                    j = j + 1;
+                }
+            }
+            i = i + 1;
+        }
+        k = k + 1;
+    }
+    return C[0][0];
 }
 
 int main() {
@@ -411,7 +468,7 @@ fn switch_targets_on(block: &BasicBlock, discr: LocalId) -> Option<(BasicBlockId
 
 fn pair_dispatch(function: &MirFunction) -> Option<PairDispatch> {
     function.blocks.iter().find_map(|(header, block)| {
-        for add in add_defs(block).into_iter().filter(|add| add.amount == 3) {
+        for add in add_defs(block).into_iter().filter(|add| add.amount == 7) {
             for comparison in less_than_defs(block)
                 .into_iter()
                 .filter(|comparison| comparison.lhs == add.destination)
@@ -523,6 +580,146 @@ fn f32_store_count(block: &BasicBlock) -> usize {
                     ty: ScalarType::F32,
                     ..
                 }
+            )
+        })
+        .count()
+}
+
+fn i32_store_count(block: &BasicBlock) -> usize {
+    block
+        .statements
+        .iter()
+        .filter(|statement| {
+            matches!(
+                statement,
+                Statement::Store {
+                    ty: ScalarType::I32,
+                    ..
+                }
+            )
+        })
+        .count()
+}
+
+fn direct_address_formation_count(block: &BasicBlock) -> usize {
+    block
+        .statements
+        .iter()
+        .filter(|statement| {
+            matches!(
+                statement,
+                Statement::Assign {
+                    rvalue: Rvalue::AddressOf(place),
+                    ..
+                } if !matches!(
+                    place,
+                    Place::Index { base, .. }
+                        if matches!(base.as_ref(), Place::Deref(_))
+                )
+            )
+        })
+        .count()
+}
+
+fn cursor_advance_distances(block: &BasicBlock) -> Vec<i32> {
+    block
+        .statements
+        .iter()
+        .filter_map(|statement| match statement {
+            Statement::Assign {
+                place: Place::Local(destination),
+                rvalue:
+                    Rvalue::AddressOf(Place::Index {
+                        base,
+                        index: Operand::Const(ConstValue::I32(distance)),
+                        stride: 1,
+                        ..
+                    }),
+            } if matches!(base.as_ref(), Place::Deref(source) if source == destination) => {
+                Some(*distance)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn shared_i32_add_load(block: &BasicBlock, lane_count: usize) -> Option<LocalId> {
+    let mut add_uses = std::collections::HashMap::<LocalId, usize>::new();
+    for statement in &block.statements {
+        let Statement::Assign {
+            rvalue:
+                Rvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs,
+                    rhs,
+                    ty: ScalarType::I32,
+                },
+            ..
+        } = statement
+        else {
+            continue;
+        };
+        for operand in [lhs, rhs] {
+            if let Some(local) = operand_local(operand) {
+                *add_uses.entry(local).or_insert(0) += 1;
+            }
+        }
+    }
+
+    add_uses.into_iter().find_map(|(local, uses)| {
+        if uses != lane_count {
+            return None;
+        }
+        block
+            .statements
+            .iter()
+            .any(|statement| {
+                matches!(
+                    statement,
+                    Statement::Assign {
+                        place: Place::Local(destination),
+                        rvalue: Rvalue::Use(Operand::Copy(source)),
+                    } if *destination == local
+                        && matches!(source.as_ref(), Place::Index { .. } | Place::Deref(_))
+                )
+            })
+            .then_some(local)
+    })
+}
+
+fn binary_count_before(
+    block: &BasicBlock,
+    before: MirBinaryOp,
+    counted: MirBinaryOp,
+    ty: ScalarType,
+) -> usize {
+    block
+        .statements
+        .iter()
+        .take_while(|statement| {
+            !matches!(
+                statement,
+                Statement::Assign {
+                    rvalue: Rvalue::Binary {
+                        op,
+                        ty: statement_ty,
+                        ..
+                    },
+                    ..
+                } if *op == before && *statement_ty == ty
+            )
+        })
+        .filter(|statement| {
+            matches!(
+                statement,
+                Statement::Assign {
+                    rvalue: Rvalue::Binary {
+                        op,
+                        ty: statement_ty,
+                        ..
+                    },
+                    ..
+                } if *op == counted && *statement_ty == ty
             )
         })
         .count()
@@ -651,7 +848,7 @@ fn assert_grouped_dispatch_and_scalar_tail(
     for (block_id, block) in function.blocks.iter() {
         for add in add_defs(block)
             .into_iter()
-            .filter(|add| add.base == induction && add.amount == 3)
+            .filter(|add| add.base == induction && add.amount == 7)
         {
             for comparison in less_than_defs(block)
                 .into_iter()
@@ -671,7 +868,7 @@ fn assert_grouped_dispatch_and_scalar_tail(
     };
     assert_eq!(
         fallback, scalar_header,
-        "a failed factor-four guard must enter the preserved scalar loop"
+        "a failed factor-eight guard must enter the preserved scalar loop"
     );
 
     let Some(scalar_header_block) = function.blocks.get(scalar_header) else {
@@ -684,23 +881,13 @@ fn assert_grouped_dispatch_and_scalar_tail(
         "scalar cleanup must retain the original j < bound condition"
     );
 
-    // The factor-four guard and preserved scalar loop partition every boundary
+    // The factor-eight guard and preserved scalar loop partition every boundary
     // trip count without skipping or duplicating an iteration.
-    let expected = [
-        (0, 0),
-        (0, 1),
-        (0, 2),
-        (0, 3),
-        (1, 0),
-        (1, 1),
-        (1, 2),
-        (1, 3),
-    ];
-    for (trip_count, expected_partition) in (0..=7).zip(expected) {
+    for trip_count in 0..=15 {
         let mut j = 0;
         let mut groups = 0;
-        while j + 3 < trip_count {
-            j += 4;
+        while j + 7 < trip_count {
+            j += 8;
             groups += 1;
         }
         let mut scalar_tail = 0;
@@ -708,8 +895,7 @@ fn assert_grouped_dispatch_and_scalar_tail(
             j += 1;
             scalar_tail += 1;
         }
-        assert_eq!((groups, scalar_tail), expected_partition);
-        assert_eq!(groups * 4 + scalar_tail, trip_count);
+        assert_eq!(groups * 8 + scalar_tail, trip_count);
     }
 }
 
@@ -869,7 +1055,7 @@ fn assert_pointwise_factor_four_scalar_cfg(function: &MirFunction) {
 }
 
 #[test]
-fn unroll_and_jam_groups_four_exact_affine_lanes_and_keeps_scalar_tail() {
+fn unroll_and_jam_groups_eight_exact_affine_lanes_and_keeps_scalar_tail() {
     let mut program = prepare_program(EXACT_NEST);
     let ctx = run_unroll_and_jam(&mut program);
     assert_eq!(ctx.stats.counter("loop-unroll-and-jam", "rewrites"), 1);
@@ -882,23 +1068,23 @@ fn unroll_and_jam_groups_four_exact_affine_lanes_and_keeps_scalar_tail() {
         function
             .blocks
             .iter()
-            .any(|(_, block)| i32_mul_count(block) == 4),
-        "grouped inner body must carry four independent i32 multiply-accumulate lanes"
+            .any(|(_, block)| i32_mul_count(block) == 8),
+        "grouped inner body must carry eight independent i32 multiply-accumulate lanes"
     );
 
     let Some((grouped_latch_id, grouped_latch, induction)) =
         function.blocks.iter().find_map(|(block_id, block)| {
-            if indexed_write_count(block) != 4 {
+            if indexed_write_count(block) != 8 {
                 return None;
             }
             let induction = add_defs(block)
                 .into_iter()
-                .find(|add| add.amount == 4)?
+                .find(|add| add.amount == 8)?
                 .base;
             Some((block_id, block, induction))
         })
     else {
-        panic!("missing grouped latch with four indexed writes and a step-four update");
+        panic!("missing grouped latch with eight indexed writes and a step-eight update");
     };
 
     let Some((scalar_latch_id, scalar_header)) =
@@ -919,8 +1105,152 @@ fn unroll_and_jam_groups_four_exact_affine_lanes_and_keeps_scalar_tail() {
     };
 
     assert_ne!(grouped_latch_id, scalar_latch_id);
-    assert_eq!(indexed_write_count(grouped_latch), 4);
+    assert_eq!(indexed_write_count(grouped_latch), 8);
     assert_grouped_dispatch_and_scalar_tail(function, induction, scalar_header);
+}
+
+#[test]
+fn unroll_and_jam_selects_factor_eight_when_pressure_allows() {
+    let mut program = prepare_program(EXACT_NEST);
+    let ctx = run_unroll_and_jam(&mut program);
+
+    assert_eq!(
+        ctx.stats
+            .counter("loop-unroll-and-jam", "factor_eight_rewrites"),
+        1,
+        "{:#?}",
+        ctx.stats
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-unroll-and-jam", "budget_loads_saved_per_group"),
+        7
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-unroll-and-jam", "budget_branches_saved_per_group"),
+        7
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-unroll-and-jam", "budget_independent_chains"),
+        8
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-unroll-and-jam", "latency_interleaved_rewrites"),
+        0,
+        "product widening must fall back to the same factor-eight schedule under pressure"
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("factor-eight MIR failed verification: {err}");
+    }
+    let function = function_named(&program, "kernel");
+    assert!(
+        function
+            .blocks
+            .iter()
+            .any(|(_, block)| i32_mul_count(block) == 8),
+        "the selected grouped body must contain eight independent reduction lanes"
+    );
+    let grouped_body = function
+        .blocks
+        .iter()
+        .find_map(|(_, block)| (i32_mul_count(block) == 8).then_some(block))
+        .unwrap_or_else(|| panic!("missing factor-eight grouped reduction body"));
+    assert_eq!(
+        binary_count_before(
+            grouped_body,
+            MirBinaryOp::Add,
+            MirBinaryOp::Mul,
+            ScalarType::I32,
+        ),
+        1,
+        "the pressure fallback must reuse one sequential product temporary"
+    );
+    assert!(
+        function.blocks.iter().any(|(_, block)| {
+            indexed_write_count(block) == 8
+                && add_defs(block).into_iter().any(|add| add.amount == 8)
+        }),
+        "the selected grouped latch must commit eight lanes and advance by eight"
+    );
+}
+
+#[test]
+fn unroll_and_jam_interleaves_independent_reduction_products() {
+    let mut program = prepare_program(THREE_LEVEL_REDUCTION_NEST);
+    let ctx = run_unroll_and_jam(&mut program);
+
+    assert_eq!(ctx.stats.counter("loop-unroll-and-jam", "rewrites"), 1);
+    assert_eq!(
+        ctx.stats
+            .counter("loop-unroll-and-jam", "latency_interleaved_rewrites"),
+        1
+    );
+    let function = function_named(&program, "kernel");
+    let grouped_body = function
+        .blocks
+        .iter()
+        .find_map(|(_, block)| (i32_mul_count(block) == 4).then_some(block))
+        .unwrap_or_else(|| panic!("missing factor-four grouped reduction body"));
+    assert_eq!(
+        binary_count_before(
+            grouped_body,
+            MirBinaryOp::Add,
+            MirBinaryOp::Mul,
+            ScalarType::I32,
+        ),
+        4,
+        "every independent product must be ready before the first accumulator update"
+    );
+}
+
+#[test]
+fn unroll_and_jam_caps_strict_float_pointwise_rows_at_factor_four() {
+    let mut program = prepare_update_store_program(TRIANGULAR_POINTWISE_NEST);
+    let ctx = run_unroll_and_jam(&mut program);
+
+    assert_eq!(
+        ctx.stats
+            .counter("loop-unroll-and-jam", "factor_four_rewrites"),
+        1,
+        "{:#?}",
+        ctx.stats
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-unroll-and-jam", "budget_loads_saved_per_group"),
+        3
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-unroll-and-jam", "budget_branches_saved_per_group"),
+        3
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("loop-unroll-and-jam", "latency_interleaved_rewrites"),
+        1
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("factor-four strict-float MIR failed verification: {err}");
+    }
+    let grouped_body = function_named(&program, "kernel")
+        .blocks
+        .iter()
+        .find_map(|(_, block)| (f32_store_count(block) == 4).then_some(block))
+        .unwrap_or_else(|| panic!("missing strict-FP grouped body"));
+    assert_eq!(
+        binary_count_before(
+            grouped_body,
+            MirBinaryOp::Sub,
+            MirBinaryOp::Mul,
+            ScalarType::F32,
+        ),
+        4,
+        "all independent lane multiplies must precede the first lane subtract"
+    );
 }
 
 #[test]
@@ -964,8 +1294,8 @@ fn loop_reduce_coalesces_grouped_lane_cursors_after_unroll_and_jam() {
         reduce_ctx
             .stats
             .counter("loop-reduce", "constant_prefix_cursors_coalesced"),
-        3,
-        "the three grouped lanes must share row cursors"
+        7,
+        "the seven adjacent grouped lanes must share row cursors"
     );
     // The full nested adjacent-column cursor shadows the recursively
     // discovered A[k][0] base cursor. Loop reduction must prune that parent
@@ -989,7 +1319,7 @@ fn loop_reduce_coalesces_grouped_lane_cursors_after_unroll_and_jam() {
     let Some(grouped_body) = function
         .blocks
         .iter()
-        .find_map(|(_, block)| (i32_mul_count(block) == 4).then_some(block))
+        .find_map(|(_, block)| (i32_mul_count(block) == 8).then_some(block))
     else {
         panic!("missing grouped multiply-accumulate body");
     };
@@ -1129,9 +1459,9 @@ fn loop_reduce_does_not_coalesce_when_prefix_base_changes_before_seed() {
 
 #[test]
 fn loop_reduce_uses_exact_rv64_memory_immediate_bounds() {
-    // Group lane one/two remain representable in every case. Only the mutated
+    // Earlier group lanes remain representable in every case. Only the mutated
     // last group lane crosses the byte edge.
-    for (offset, expected_coalesced) in [(-512, 3), (511, 3), (512, 2)] {
+    for (offset, expected_coalesced) in [(-512, 7), (511, 7), (512, 6)] {
         let mut program = prepare_program(EXACT_NEST);
         let jam_ctx = run_unroll_and_jam(&mut program);
         assert_eq!(jam_ctx.stats.counter("loop-unroll-and-jam", "rewrites"), 1);
@@ -1213,7 +1543,7 @@ fn unroll_and_jam_rejects_transposed_lane_input() {
 
 #[test]
 fn unroll_and_jam_rejects_row_stride_shorter_than_the_lane_group() {
-    let source = EXACT_NEST.replace("[8][8]", "[8][3]");
+    let source = EXACT_NEST.replace("[8][8]", "[8][1]");
     let mut program = prepare_program(&source);
     let before = program_shape(&program);
     let ctx = run_unroll_and_jam(&mut program);
@@ -1223,7 +1553,7 @@ fn unroll_and_jam_rejects_row_stride_shorter_than_the_lane_group() {
         ctx.stats
             .counter("loop-unroll-and-jam", "rejected_dependence")
             >= 1,
-        "stride three permits A[k][j + 3] to alias A[k + 1][j]"
+        "stride one cannot represent even the smallest two-lane group"
     );
     assert_eq!(program_shape(&program), before);
 }
@@ -1328,19 +1658,154 @@ fn unroll_and_jam_groups_triangular_pointwise_rows_with_one_shared_load() {
     assert_eq!(
         distinct_f32_store_addresses(grouped_body),
         4,
-        "each destination stream needs a lane-private address local so loop-reduce can form four unit-stride cursors"
+        "each destination stream needs a lane-private address cursor"
+    );
+    assert_eq!(
+        direct_address_formation_count(grouped_body),
+        0,
+        "the grouped hot body must advance proven affine output cursors instead of rebuilding indexed addresses"
     );
 
-    let reduce_ctx = run_loop_reduce(&mut program);
+    let _reduce_ctx = run_loop_reduce(&mut program);
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("planned-cursor triangular MIR failed verification after loop reduction: {err}");
+    }
+}
+
+#[test]
+fn unroll_and_jam_groups_predicated_integer_rows_with_one_shared_load() {
+    let mut program = prepare_update_store_program(PREDICATED_POINTWISE_NEST);
+    let ctx = run_unroll_and_jam(&mut program);
+
+    assert_eq!(
+        ctx.stats
+            .counter("loop-unroll-and-jam", "predicated_pointwise_rewrites"),
+        1,
+        "{:#?}",
+        ctx.stats
+    );
+    assert_eq!(ctx.stats.counter("loop-unroll-and-jam", "rewrites"), 1);
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("rewritten predicated pointwise MIR failed verification: {err}");
+    }
+
+    let function = function_named(&program, "kernel");
+    let grouped_body = function.blocks.iter().find_map(|(_, block)| {
+        let lanes = i32_store_count(block);
+        ((lanes == 2 || lanes == 4) && i32_mul_count(block) == lanes).then_some((block, lanes))
+    });
+    let Some((grouped_body, lanes)) = grouped_body else {
+        panic!("missing grouped predicated integer body");
+    };
     assert!(
-        reduce_ctx
-            .stats
-            .counter("loop-reduce", "candidates_applied")
-            >= 4,
-        "the generic address recurrence pass must carry all four destination streams"
+        shared_i32_add_load(grouped_body, lanes).is_some(),
+        "all active lanes must consume one explicitly materialized shared row load"
+    );
+    assert_eq!(
+        direct_address_formation_count(grouped_body),
+        0,
+        "the grouped hot body must advance lane output cursors instead of rebuilding C[i][j]"
+    );
+    assert!(
+        function
+            .blocks
+            .iter()
+            .any(|(_, block)| i32_store_count(block) == 1),
+        "the original scalar body must remain the guarded fallback and remainder"
+    );
+}
+
+#[test]
+fn unroll_and_jam_advances_output_cursors_by_the_affine_element_stride() {
+    let source = PREDICATED_POINTWISE_NEST
+        .replace("int C[8][8];", "int C[8][8][2];")
+        .replace("C[i][j]", "C[i][j][0]")
+        .replace("return C[0][0];", "return C[0][0][0];");
+    let mut program = prepare_update_store_program(&source);
+    let ctx = run_unroll_and_jam(&mut program);
+
+    assert_eq!(
+        ctx.stats
+            .counter("loop-unroll-and-jam", "predicated_pointwise_rewrites"),
+        1,
+        "{:#?}",
+        ctx.stats
+    );
+    let function = function_named(&program, "kernel");
+    let Some((grouped_body, lanes)) = function.blocks.iter().find_map(|(_, block)| {
+        let lanes = i32_store_count(block);
+        ((lanes == 2 || lanes == 4) && i32_mul_count(block) == lanes).then_some((block, lanes))
+    }) else {
+        panic!("missing grouped strided-output body");
+    };
+    let advances = cursor_advance_distances(grouped_body);
+    assert_eq!(
+        advances.iter().filter(|distance| **distance == 1).count(),
+        1,
+        "the shared B[k][j] input must advance by one element"
+    );
+    assert_eq!(
+        advances.iter().filter(|distance| **distance == 2).count(),
+        lanes,
+        "every C[i][j][0] lane must advance by its flattened coefficient"
     );
     if let Err(err) = verify_mir_program(&program) {
-        panic!("cursor-reduced triangular MIR failed verification: {err}");
+        panic!("strided output cursor MIR failed verification: {err}");
+    }
+}
+
+#[test]
+fn unroll_and_jam_rejects_predicated_factor_alias_with_output() {
+    let source = PREDICATED_POINTWISE_NEST
+        .replace("int A[8][8];\n", "")
+        .replace("A[i][k]", "C[i][k]");
+    let mut program = prepare_update_store_program(&source);
+    let before = program_shape(&program);
+    let ctx = run_unroll_and_jam(&mut program);
+
+    assert_eq!(ctx.stats.counter("loop-unroll-and-jam", "rewrites"), 0);
+    assert!(
+        ctx.stats
+            .counter("loop-unroll-and-jam", "rejected_dependence")
+            >= 1,
+        "a predicated factor load from the written object must fail closed: {:#?}",
+        ctx.stats
+    );
+    assert_eq!(program_shape(&program), before);
+}
+
+#[test]
+fn unroll_and_jam_rewrites_two_disjoint_pointwise_nests_in_one_function() {
+    let second_nest = r#"
+    k = 0;
+    while (k < n) {
+        int i = 0;
+        while (i < n) {
+            if (A[i][k] != 1) {
+                int j = 0;
+                while (j < n) {
+                    C[i][j] = C[i][j] * A[i][k] + B[k][j];
+                    j = j + 1;
+                }
+            }
+            i = i + 1;
+        }
+        k = k + 1;
+    }
+    return C[0][0];
+"#;
+    let source = PREDICATED_POINTWISE_NEST.replace("    return C[0][0];\n", second_nest);
+    let mut program = prepare_update_store_program(&source);
+    let ctx = run_unroll_and_jam(&mut program);
+
+    assert_eq!(
+        ctx.stats.counter("loop-unroll-and-jam", "rewrites"),
+        2,
+        "all disjoint candidates must be planned before the first CFG mutation: {:#?}",
+        ctx.stats
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("two rewritten pointwise nests failed verification: {err}");
     }
 }
 

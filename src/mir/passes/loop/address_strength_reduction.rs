@@ -7,11 +7,13 @@ mod legality;
 #[path = "address_strength_reduction/rewrite.rs"]
 mod rewrite;
 
+use std::collections::HashSet;
+
 use crate::error::CompileError;
 use crate::mir::analysis::range::RangeFacts;
 use crate::mir::analysis::scev::ScevAnalysis;
 use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
-use crate::mir::core::liveness::{loop_integer_pressure_fits, peak_integer_pressure};
+use crate::mir::core::liveness::{LocalLiveness, LoopTransformBudget};
 use crate::mir::core::loop_facts::{
     LoopValueContract, is_innermost_loop, loop_contains_call, loop_local_def_counts,
 };
@@ -234,17 +236,37 @@ fn optimize_loop(
             .filter(|candidate| candidate.admission == CursorAdmission::StreamingStore)
             .count();
         if mixed_candidates > 1 || grouped_candidates > 0 || streaming_store_candidates > 0 {
-            let existing_pressure = peak_integer_pressure(function, cfg, &loop_blocks);
             let optional_cursor_count = candidates
                 .iter()
                 .filter(|candidate| candidate.admission != CursorAdmission::Independent)
                 .count();
+            let reused_results = candidates
+                .iter()
+                .filter_map(|candidate| {
+                    (candidate.admission == CursorAdmission::GroupedCowalk)
+                        .then_some(candidate.address_result)
+                        .flatten()
+                })
+                .collect::<HashSet<_>>();
+            let new_cursor_count = optional_cursor_count.saturating_sub(reused_results.len());
+            // PERF: A grouped cursor can carry a closed AddressOf result in
+            // that same local. Project those existing locals as loop-live so
+            // overlap at the true peak is counted once; only synthetic cursor
+            // locals are additive. This retains the five-register backend
+            // reserve without double-charging interleaved lane addresses.
+            let existing_pressure = LocalLiveness::new(function, cfg)
+                .peak_in_blocks_with_forced_live(function, &loop_blocks, &reused_results);
             counters.inc("optional_cursor_pressure_checks");
             counters.add(
                 "optional_cursor_existing_integer_pressure",
-                existing_pressure,
+                existing_pressure.integer,
             );
-            if !loop_integer_pressure_fits(existing_pressure, optional_cursor_count) {
+            counters.add(
+                "optional_cursor_reused_results_projected",
+                reused_results.len(),
+            );
+            counters.add("optional_cursor_new_live_ranges", new_cursor_count);
+            if !LoopTransformBudget::integer(new_cursor_count).admits(existing_pressure) {
                 candidates.retain(|candidate| candidate.admission == CursorAdmission::Independent);
                 counters.add(
                     "optional_cursor_candidates_rejected_pressure",

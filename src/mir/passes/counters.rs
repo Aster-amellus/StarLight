@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::mir::core::liveness::LoopTransformAssessment;
 use crate::mir::pass_manager::MirPassContext;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -16,6 +17,59 @@ impl PassCounters {
         if value != 0 {
             *self.counters.entry(name).or_default() += value;
         }
+    }
+
+    pub(crate) fn record_loop_transform_budget(&mut self, budget: LoopTransformAssessment) {
+        self.add(
+            "budget_integer_pressure_before",
+            budget.original_pressure.integer,
+        );
+        self.add(
+            "budget_integer_pressure_after",
+            budget.candidate_pressure.integer,
+        );
+        self.add(
+            "budget_float_pressure_before",
+            budget.original_pressure.float,
+        );
+        self.add(
+            "budget_float_pressure_after",
+            budget.candidate_pressure.float,
+        );
+        self.add("budget_cloned_statements", budget.cloned_statements);
+        self.add("budget_added_blocks", budget.added_blocks);
+        self.add("budget_original_loads_per_group", budget.original.loads);
+        self.add("budget_candidate_loads_per_group", budget.candidate.loads);
+        self.add(
+            "budget_shared_loads_per_group",
+            budget.candidate.shared_loads,
+        );
+        self.add("budget_original_stores_per_group", budget.original.stores);
+        self.add("budget_candidate_stores_per_group", budget.candidate.stores);
+        self.add(
+            "budget_original_branches_per_group",
+            budget.original.branches,
+        );
+        self.add(
+            "budget_candidate_branches_per_group",
+            budget.candidate.branches,
+        );
+        self.add(
+            "budget_loads_saved_per_group",
+            budget.loads_saved_per_group(),
+        );
+        self.add(
+            "budget_branches_saved_per_group",
+            budget.branches_saved_per_group(),
+        );
+        self.add(
+            "budget_independent_chains",
+            budget.candidate.independent_chains,
+        );
+        self.add(
+            "budget_loop_carried_dependency_height",
+            budget.candidate.loop_carried_dependency_height,
+        );
     }
 
     pub fn reject<R: RejectReason>(&mut self, reason: R) {

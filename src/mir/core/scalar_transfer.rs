@@ -9,7 +9,7 @@ use crate::mir::{
     Operand, Place, Rvalue, Statement, Terminator,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct ScalarValueId(usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

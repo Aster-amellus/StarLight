@@ -8,11 +8,13 @@ use crate::mir::analysis::alias::StaticObjectFacts;
 use crate::mir::core::expr::{
     assigned_copy, local_is_plain_i32, operand_const_i32 as i32_constant,
 };
-use crate::mir::core::lane_schedule::{GroupedLaneBody, GroupedLaneSchedule};
-use crate::mir::core::liveness::{loop_integer_pressure_fits, peak_integer_pressure};
+use crate::mir::core::lane_schedule::{GroupedLaneBody, LanePlan};
+use crate::mir::core::liveness::{
+    LoopTransformBudget, LoopTransformBudgetRejection, peak_register_pressure,
+};
 use crate::mir::core::loop_facts::LoopRewriteBoundaryError;
 use crate::mir::core::loop_shape::{
-    CountedLoop, GROUPED_LANE_STEP, JammedLoopControl, LoopConditionForm,
+    CountedLoop, JammedLoopControl, LaneFactor, LoopConditionForm,
     analyze_square_counted_loop_nest, clone_zero_initializers, find_multiply_add_reduction,
     match_accumulator_output_latch,
 };
@@ -28,19 +30,12 @@ use crate::mir::passes::framework::{
 };
 use crate::mir::{MirFunction, MirProgram, Operand, Place, Statement, Terminator};
 
-/// Groups four adjacent lanes of a strict branch-controlled integer reduction.
+/// Groups adjacent lanes of a strict branch-controlled integer reduction.
 pub struct LoopBranchReductionJam;
 
-// PERF: GreedyRA exposes 25 allocatable integer registers. Keep five registers
-// for address lowering and other backend temporaries. The predicated schedule
-// reuses one predicate scratch tuple, while four adjacent address streams keep
-// three more lane indices and accumulators live.
-const MAX_NEW_BRANCH_JAM_QUAD_INTEGER_LIVE: usize = 10;
-
-// PERF: The four-lane schedule keeps the original scalar loop as a bounded
-// tail. Require a direct, sufficiently large common trip count so its fixed
-// decision-graph cost is amortized without guessing a runtime parameter range.
-const MIN_BRANCH_JAM_QUAD_TRIP_COUNT: i32 = 16;
+// PERF: Require at least four complete groups for a predicated schedule so its
+// cloned decision graph is amortized without guessing a runtime distribution.
+const MIN_BRANCH_JAM_GROUPS: i32 = 4;
 // PERF: The predicated schedule clones the predicate into four lane blocks.
 // Bound code growth independently of the predicate's algebraic spelling.
 const MAX_BRANCH_JAM_PREDICATE_STATEMENTS: usize = 4;
@@ -93,6 +88,11 @@ rejection_reasons! {
         Dependence => Capability, "rejected_dependence",
         AddressTaken => Capability, "rejected_address_taken",
         Pressure => Profitability, "rejected_pressure",
+        Growth => Profitability, "rejected_growth",
+        NoDynamicBenefit => Profitability, "rejected_no_dynamic_benefit",
+        ExpensiveOperation => Profitability, "rejected_expensive_operation",
+        DependencyHeight => Profitability, "rejected_dependency_height",
+        BudgetUnknown => Profitability, "rejected_budget_unknown",
     }
 }
 
@@ -123,9 +123,12 @@ fn optimize_function(
             inner_loop,
         ) {
             Ok(schedule) => {
+                let factor = schedule.factor;
+                let budget = schedule.budget;
                 schedule.apply(function)?;
                 counters.inc("rewrites");
-                counters.inc("factor_four_rewrites");
+                record_factor(counters, factor);
+                counters.record_loop_transform_budget(budget);
                 // The loop/dominance snapshot describes the scalar CFG. Stop
                 // after one rewrite so a later candidate cannot consume it.
                 return Ok(ChangeSet::cfg().union(ChangeSet::locals()));
@@ -144,7 +147,47 @@ fn match_candidate(
     objects: &StaticObjectFacts,
     outer_loop: &NaturalLoop,
     inner_loop: &NaturalLoop,
-) -> Result<GroupedLaneSchedule, Reject> {
+) -> Result<LanePlan, Reject> {
+    let mut last_reject = Reject::Domain;
+    for factor in LaneFactor::DESCENDING {
+        match match_candidate_for_factor(
+            function,
+            analyses,
+            local_counts,
+            objects,
+            outer_loop,
+            inner_loop,
+            factor,
+        ) {
+            Ok(plan) => return Ok(plan),
+            Err(
+                reject @ (Reject::Domain
+                | Reject::Dependence
+                | Reject::Pressure
+                | Reject::Growth
+                | Reject::NoDynamicBenefit
+                | Reject::ExpensiveOperation
+                | Reject::DependencyHeight
+                | Reject::BudgetUnknown),
+            ) => {
+                last_reject = reject;
+            }
+            Err(reject) => return Err(reject),
+        }
+    }
+    Err(last_reject)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_candidate_for_factor(
+    function: &MirFunction,
+    analyses: &AnalysisSnapshot,
+    local_counts: &LocalAccessCounts,
+    objects: &StaticObjectFacts,
+    outer_loop: &NaturalLoop,
+    inner_loop: &NaturalLoop,
+    factor: LaneFactor,
+) -> Result<LanePlan, Reject> {
     let cfg = analyses.cfg();
     let nest =
         analyze_square_counted_loop_nest(function, cfg, analyses.scev(), outer_loop, inner_loop)
@@ -248,7 +291,7 @@ fn match_candidate(
         &defined,
         outer_guard.induction,
         &[outer_guard.induction, inner_guard.induction],
-        GROUPED_LANE_STEP,
+        factor.step(),
         ScalarType::I32,
         &[],
         &[],
@@ -315,17 +358,22 @@ fn match_candidate(
         return Err(Reject::ScalarShape);
     }
 
-    let Some(bound) = i32_constant(&outer_guard.bound)
-        .filter(|bound| *bound >= MIN_BRANCH_JAM_QUAD_TRIP_COUNT && lane_stride >= 4)
-    else {
+    let Some(bound) = i32_constant(&outer_guard.bound).filter(|bound| {
+        *bound >= factor.step() * MIN_BRANCH_JAM_GROUPS && lane_stride >= i64::from(factor.step())
+    }) else {
         return Err(Reject::Domain);
     };
-    let original_peak = peak_integer_pressure(function, cfg, &outer_blocks);
-    if !loop_integer_pressure_fits(original_peak, MAX_NEW_BRANCH_JAM_QUAD_INTEGER_LIVE) {
-        return Err(Reject::Pressure);
-    }
+    let original_pressure = peak_register_pressure(function, cfg, &outer_blocks);
+    // PERF: Wider schedules execute fewer grouped outer-loop branches but keep
+    // more lane indices and accumulators live. Try 8/4/2 in that order and let
+    // measured MIR pressure select the widest factor with backend headroom.
+    let budget = LoopTransformBudget::grouped_conditional(factor, predicate.statements.len(), 2)
+        .assess_lane(original_pressure)
+        .map_err(budget_reject)?;
 
-    Ok(GroupedLaneSchedule {
+    Ok(LanePlan {
+        factor,
+        budget,
         control: JammedLoopControl::from_counted_nest(
             function,
             &outer_guard,
@@ -341,7 +389,9 @@ fn match_candidate(
             condition: predicate.condition,
             lhs: reduction.lhs,
             rhs: reduction.rhs,
-            base_limit: bound.checked_sub(3).ok_or(Reject::Domain)?,
+            base_limit: bound
+                .checked_sub(factor.last_offset())
+                .ok_or(Reject::Domain)?,
         },
         inner_update,
         output: latch.output,
@@ -376,4 +426,24 @@ fn match_inner_update(
         return None;
     }
     Some(update)
+}
+
+fn record_factor(counters: &mut PassCounters, factor: LaneFactor) {
+    match factor.width() {
+        2 => counters.inc("factor_two_rewrites"),
+        4 => counters.inc("factor_four_rewrites"),
+        8 => counters.inc("factor_eight_rewrites"),
+        _ => {}
+    }
+}
+
+fn budget_reject(reject: LoopTransformBudgetRejection) -> Reject {
+    match reject {
+        LoopTransformBudgetRejection::Unknown => Reject::BudgetUnknown,
+        LoopTransformBudgetRejection::Pressure => Reject::Pressure,
+        LoopTransformBudgetRejection::Growth => Reject::Growth,
+        LoopTransformBudgetRejection::NoDynamicBenefit => Reject::NoDynamicBenefit,
+        LoopTransformBudgetRejection::ExpensiveOperation => Reject::ExpensiveOperation,
+        LoopTransformBudgetRejection::DependencyHeight => Reject::DependencyHeight,
+    }
 }
