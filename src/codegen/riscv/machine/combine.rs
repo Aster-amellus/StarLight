@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::cfg::MachineCfgFacts;
 use super::liveness::{
@@ -9,7 +9,7 @@ use super::target::INT_ALLOCATABLE_GREEDY;
 
 use super::{
     MachineBlockId, MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg,
-    MachineRegAccess, MachineVRegId, PhysReg, PseudoOpcode, RegClass, RvOpcode,
+    MachineRegAccess, MachineVRegId, PhysReg, PseudoOpcode, RegClass, RvExtension, RvOpcode,
     opcode::{OperandProfile, OperandRole},
     target::ZERO,
 };
@@ -20,6 +20,7 @@ pub struct MachineCombineStats {
     pub physical_producer_copies_folded: usize,
     pub physical_zero_stores_folded: usize,
     pub physical_address_offsets_folded: usize,
+    pub physical_redundant_expressions_folded: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -659,9 +660,186 @@ pub fn fold_post_schedule_physical_identities(
             }
             index += 1;
         }
+        stats.physical_redundant_expressions_folded +=
+            fold_redundant_physical_integer_expressions(&mut block.insts);
     }
 
     stats
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct PhysicalRegisterValue {
+    reg: PhysReg,
+    epoch: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PhysicalIntegerExpressionOperands {
+    Register {
+        source: PhysicalRegisterValue,
+    },
+    RegisterImmediate {
+        source: PhysicalRegisterValue,
+        immediate: i64,
+    },
+    RegisterRegister {
+        lhs: PhysicalRegisterValue,
+        rhs: PhysicalRegisterValue,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct PhysicalIntegerExpression {
+    opcode: RvOpcode,
+    destination: PhysReg,
+    operands: PhysicalIntegerExpressionOperands,
+}
+
+// PERF: The frozen S15b 60-case assembly contains 31 same-destination integer
+// expressions whose source and destination physical registers remain unchanged,
+// across sort, h-10, many_mat, matmul, and sl. Running after allocation lets this
+// fold remove one instruction per hit without extending a live range or rerunning RA.
+fn fold_redundant_physical_integer_expressions(insts: &mut Vec<MachineInst>) -> usize {
+    let mut epochs = HashMap::<PhysReg, u64>::new();
+    let mut available = HashMap::<PhysicalIntegerExpression, u64>::new();
+    let mut folded = 0usize;
+
+    insts.retain(|inst| {
+        if inst.is_call()
+            || matches!(
+                inst.opcode,
+                MachineOpcode::Rv(RvOpcode::Ecall | RvOpcode::Ebreak)
+            )
+        {
+            // Calls and environment transfers are ABI register-effect boundaries,
+            // not ordinary explicit def-use operations.
+            epochs.clear();
+            available.clear();
+            return true;
+        }
+
+        let expression = physical_integer_expression(inst, &epochs);
+        if let Some(expression) = expression {
+            let destination_epoch = epochs.get(&expression.destination).copied().unwrap_or(0);
+            if available.get(&expression).copied() == Some(destination_epoch) {
+                folded += 1;
+                return false;
+            }
+        }
+
+        if !advance_physical_register_epochs(inst, &mut epochs) {
+            // The epoch is only an analysis identity. Starting a fresh universe
+            // after clearing all available values is conservative on overflow.
+            epochs.clear();
+            available.clear();
+            return true;
+        }
+
+        if let Some(expression) = expression {
+            let result_epoch = epochs.get(&expression.destination).copied().unwrap_or(0);
+            available.insert(expression, result_epoch);
+        }
+        true
+    });
+
+    folded
+}
+
+fn physical_integer_expression(
+    inst: &MachineInst,
+    epochs: &HashMap<PhysReg, u64>,
+) -> Option<PhysicalIntegerExpression> {
+    if !inst.implicit_uses.is_empty() || !inst.implicit_defs.is_empty() {
+        return None;
+    }
+    let MachineOpcode::Rv(opcode) = inst.opcode else {
+        return None;
+    };
+    if !matches!(opcode.extension(), RvExtension::I | RvExtension::M) {
+        return None;
+    }
+
+    let (destination, operands) = match (opcode.profile(), inst.operands.as_slice()) {
+        (
+            OperandProfile::Unary { .. },
+            [
+                MachineOperand::Reg(MachineReg::Phys(destination)),
+                MachineOperand::Reg(MachineReg::Phys(source)),
+            ],
+        ) => (
+            *destination,
+            PhysicalIntegerExpressionOperands::Register {
+                source: physical_register_value(*source, epochs)?,
+            },
+        ),
+        (
+            OperandProfile::I { .. },
+            [
+                MachineOperand::Reg(MachineReg::Phys(destination)),
+                MachineOperand::Reg(MachineReg::Phys(source)),
+                MachineOperand::Imm(immediate),
+            ],
+        ) => (
+            *destination,
+            PhysicalIntegerExpressionOperands::RegisterImmediate {
+                source: physical_register_value(*source, epochs)?,
+                immediate: *immediate,
+            },
+        ),
+        (
+            OperandProfile::R { .. },
+            [
+                MachineOperand::Reg(MachineReg::Phys(destination)),
+                MachineOperand::Reg(MachineReg::Phys(lhs)),
+                MachineOperand::Reg(MachineReg::Phys(rhs)),
+            ],
+        ) => (
+            *destination,
+            PhysicalIntegerExpressionOperands::RegisterRegister {
+                lhs: physical_register_value(*lhs, epochs)?,
+                rhs: physical_register_value(*rhs, epochs)?,
+            },
+        ),
+        _ => return None,
+    };
+    if destination == ZERO || destination.class() != RegClass::Int {
+        return None;
+    }
+
+    Some(PhysicalIntegerExpression {
+        opcode,
+        destination,
+        operands,
+    })
+}
+
+fn physical_register_value(
+    reg: PhysReg,
+    epochs: &HashMap<PhysReg, u64>,
+) -> Option<PhysicalRegisterValue> {
+    (reg.class() == RegClass::Int).then(|| PhysicalRegisterValue {
+        reg,
+        epoch: epochs.get(&reg).copied().unwrap_or(0),
+    })
+}
+
+fn advance_physical_register_epochs(
+    inst: &MachineInst,
+    epochs: &mut HashMap<PhysReg, u64>,
+) -> bool {
+    for access in collect_inst_accesses(inst) {
+        let MachineRegAccess::FixedDef(reg) = access else {
+            continue;
+        };
+        if reg == ZERO {
+            continue;
+        }
+        let Some(next_epoch) = epochs.get(&reg).copied().unwrap_or(0).checked_add(1) else {
+            return false;
+        };
+        epochs.insert(reg, next_epoch);
+    }
+    true
 }
 
 fn foldable_physical_zero_store(

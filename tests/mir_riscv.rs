@@ -7,7 +7,7 @@ use starlight_compiler::codegen::riscv::machine::{
     fold_post_schedule_physical_identities, hoist_machine_loop_constants, is_callee_saved,
     lower_lir_function_to_machine, plan_machine_frame, rewrite_machine_spills,
     rotate_machine_loop_branches, schedule_machine_function,
-    target::{A0, A1, A2, S0, S1, S2, S3, S4, T0, T1, ZERO},
+    target::{A0, A1, A2, FA0, FA1, FA2, S0, S1, S2, S3, S4, T0, T1, ZERO},
     verify_machine_function,
 };
 use starlight_compiler::hir::symbol::SymbolId;
@@ -4915,6 +4915,178 @@ fn folds_post_schedule_frame_address_and_zero_store() {
             MachineOperand::imm(-20),
         ]
     );
+}
+
+#[test]
+fn folds_repeated_post_schedule_integer_expression() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    for opcode in [RvOpcode::Slliw, RvOpcode::Addiw, RvOpcode::Slliw] {
+        let operands = if opcode == RvOpcode::Slliw {
+            vec![
+                MachineOperand::reg(MachineReg::phys(A1)),
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::imm(12),
+            ]
+        } else {
+            vec![
+                MachineOperand::reg(MachineReg::phys(A2)),
+                MachineOperand::reg(MachineReg::phys(A2)),
+                MachineOperand::imm(1),
+            ]
+        };
+        function.append_inst(entry, MachineInst::new(MachineOpcode::Rv(opcode), operands));
+    }
+
+    let stats = fold_post_schedule_physical_identities(&mut function);
+    let block = function.blocks.get(entry).unwrap();
+    assert_eq!(stats.physical_redundant_expressions_folded, 1);
+    assert_eq!(block.insts.len(), 2);
+    assert_eq!(block.insts[0].opcode, MachineOpcode::Rv(RvOpcode::Slliw));
+    assert_eq!(block.insts[1].opcode, MachineOpcode::Rv(RvOpcode::Addiw));
+}
+
+#[test]
+fn post_schedule_expression_fold_tracks_source_and_destination_redefinitions() {
+    let mut source_redefined = MachineFunction::new(SymbolId::from_raw(0), "source_redefined");
+    let entry = source_redefined.entry;
+    for (opcode, destination, source, immediate) in [
+        (RvOpcode::Slliw, A1, A0, 12),
+        (RvOpcode::Addiw, A0, A2, 1),
+        (RvOpcode::Slliw, A1, A0, 12),
+    ] {
+        source_redefined.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Rv(opcode),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(destination)),
+                    MachineOperand::reg(MachineReg::phys(source)),
+                    MachineOperand::imm(immediate),
+                ],
+            ),
+        );
+    }
+    let stats = fold_post_schedule_physical_identities(&mut source_redefined);
+    assert_eq!(stats.physical_redundant_expressions_folded, 0);
+    assert_eq!(source_redefined.blocks.get(entry).unwrap().insts.len(), 3);
+
+    let mut destination_redefined =
+        MachineFunction::new(SymbolId::from_raw(0), "destination_redefined");
+    let entry = destination_redefined.entry;
+    for (opcode, destination, source, immediate) in [
+        (RvOpcode::Slliw, A1, A0, 12),
+        (RvOpcode::Addiw, A1, A2, 1),
+        (RvOpcode::Slliw, A1, A0, 12),
+    ] {
+        destination_redefined.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Rv(opcode),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(destination)),
+                    MachineOperand::reg(MachineReg::phys(source)),
+                    MachineOperand::imm(immediate),
+                ],
+            ),
+        );
+    }
+    let stats = fold_post_schedule_physical_identities(&mut destination_redefined);
+    assert_eq!(stats.physical_redundant_expressions_folded, 0);
+    assert_eq!(
+        destination_redefined.blocks.get(entry).unwrap().insts.len(),
+        3
+    );
+}
+
+#[test]
+fn post_schedule_expression_fold_rejects_rmw_memory_fp_and_implicit_effects() {
+    let cases = [
+        (
+            RvOpcode::Addiw,
+            vec![
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::imm(1),
+            ],
+        ),
+        (
+            RvOpcode::Lw,
+            vec![
+                MachineOperand::reg(MachineReg::phys(A1)),
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::imm(0),
+            ],
+        ),
+        (
+            RvOpcode::FaddS,
+            vec![
+                MachineOperand::reg(MachineReg::phys(FA0)),
+                MachineOperand::reg(MachineReg::phys(FA1)),
+                MachineOperand::reg(MachineReg::phys(FA2)),
+            ],
+        ),
+    ];
+    for (opcode, operands) in cases {
+        let mut function = MachineFunction::new(SymbolId::from_raw(0), opcode.mnemonic());
+        let entry = function.entry;
+        function.append_inst(
+            entry,
+            MachineInst::new(MachineOpcode::Rv(opcode), operands.clone()),
+        );
+        function.append_inst(entry, MachineInst::new(MachineOpcode::Rv(opcode), operands));
+        let stats = fold_post_schedule_physical_identities(&mut function);
+        assert_eq!(stats.physical_redundant_expressions_folded, 0);
+        assert_eq!(
+            function.blocks.get(entry).unwrap().insts.len(),
+            2,
+            "{} must not be folded",
+            opcode.mnemonic()
+        );
+    }
+
+    let mut implicit = MachineFunction::new(SymbolId::from_raw(0), "implicit");
+    let entry = implicit.entry;
+    let operands = vec![
+        MachineOperand::reg(MachineReg::phys(A1)),
+        MachineOperand::reg(MachineReg::phys(A0)),
+        MachineOperand::imm(12),
+    ];
+    implicit.append_inst(
+        entry,
+        MachineInst::new(MachineOpcode::Rv(RvOpcode::Slliw), operands.clone()),
+    );
+    implicit.append_inst(
+        entry,
+        MachineInst::new(MachineOpcode::Rv(RvOpcode::Slliw), operands)
+            .with_implicits(vec![T0], Vec::new()),
+    );
+    let stats = fold_post_schedule_physical_identities(&mut implicit);
+    assert_eq!(stats.physical_redundant_expressions_folded, 0);
+    assert_eq!(implicit.blocks.get(entry).unwrap().insts.len(), 2);
+
+    let mut call = MachineFunction::new(SymbolId::from_raw(0), "call");
+    let entry = call.entry;
+    let operands = vec![
+        MachineOperand::reg(MachineReg::phys(A1)),
+        MachineOperand::reg(MachineReg::phys(A0)),
+        MachineOperand::imm(12),
+    ];
+    call.append_inst(
+        entry,
+        MachineInst::new(MachineOpcode::Rv(RvOpcode::Slliw), operands.clone()),
+    );
+    call.append_inst(
+        entry,
+        MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Call), Vec::new()),
+    );
+    call.append_inst(
+        entry,
+        MachineInst::new(MachineOpcode::Rv(RvOpcode::Slliw), operands),
+    );
+    let stats = fold_post_schedule_physical_identities(&mut call);
+    assert_eq!(stats.physical_redundant_expressions_folded, 0);
+    assert_eq!(call.blocks.get(entry).unwrap().insts.len(), 3);
 }
 
 #[test]
