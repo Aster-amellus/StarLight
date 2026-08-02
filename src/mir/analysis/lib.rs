@@ -2,6 +2,7 @@ pub mod affine;
 pub mod alias;
 mod bounded_integer;
 mod function_effects;
+mod function_memory_summary;
 pub mod loop_nest;
 pub mod loop_transition;
 pub mod memory_effects;
@@ -15,6 +16,7 @@ use crate::mir::core::cfg::unique_terminator_successors;
 use crate::mir::{BasicBlockId, MirFunction};
 
 pub use function_effects::FunctionEffectAnalysis;
+pub(crate) use function_memory_summary::FunctionMemorySummaryAnalysis;
 pub use loop_nest::{LoopId, LoopNestAnalysis, LoopNestNode};
 
 #[derive(Debug, Clone)]

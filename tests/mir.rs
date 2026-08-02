@@ -295,6 +295,20 @@ fn changeset_scalar_values_preserves_structural_analyses() {
     assert!(set.contains(MirAnalysisKind::LoopInfo));
     assert!(set.contains(MirAnalysisKind::AliasFacts));
     assert!(!set.contains(MirAnalysisKind::RangeFacts));
+
+    let memory_outcome = ChangeSet::scalar_values()
+        .union(ChangeSet::memory())
+        .preserved();
+    let PreservedAnalysisSet::Some(memory_set) = memory_outcome.preserved_analyses() else {
+        panic!("expected scalar memory changes to preserve structural analyses");
+    };
+    assert!(memory_set.contains(MirAnalysisKind::AliasFacts));
+
+    let local_outcome = ChangeSet::memory().union(ChangeSet::locals()).preserved();
+    let PreservedAnalysisSet::Some(local_set) = local_outcome.preserved_analyses() else {
+        panic!("expected local changes to preserve CFG analyses");
+    };
+    assert!(!local_set.contains(MirAnalysisKind::AliasFacts));
 }
 
 #[test]

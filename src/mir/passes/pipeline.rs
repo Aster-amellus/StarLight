@@ -2,7 +2,7 @@ use crate::mir::passes::{
     MirPass, bounded_power_ladder, call_cse, cfg, const_fold, dead_store, defer_zero_init,
     dominated_load_cse, function_dce, global_initializer_store_elim, inline_small, load_store,
     loop_bitwise_digit_reduction, loop_group, loop_overwrite, loop_repeat_overwrite, loop_simplify,
-    tail_recursion, update_store, zero_init_loop,
+    region_scalar_promotion, tail_recursion, update_store, zero_init_loop,
 };
 
 pub fn o1_pipeline() -> Vec<Box<dyn MirPass>> {
@@ -102,6 +102,9 @@ fn late_cleanup() -> Vec<Box<dyn MirPass>> {
         // Scalar cleanup begins with SimplifyCfg, so it also consumes CFG
         // changes exposed by late inlining.
         Box::new(loop_group::ScalarCleanupPipeline),
+        // Loop summaries consume exact global recurrences before promotion
+        // turns the remaining closed scalar state into locals.
+        Box::new(region_scalar_promotion::RegionScalarPromotion),
         // PERF: Loop lowering and scalar cleanup make equivalent dynamic
         // addresses syntactically identical. Revisit load/store forwarding
         // here to remove exact store-backs before final memory CSE.

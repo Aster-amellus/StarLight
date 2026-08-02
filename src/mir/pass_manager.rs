@@ -427,7 +427,10 @@ fn preserved_analyses_for(change: ChangeSet) -> PreservedAnalysisSet {
         MirAnalysisKind::LoopInfo,
         MirAnalysisKind::LoopNest,
     ];
-    if change.scalar_values && !(change.address_values || change.memory_effects || change.locals) {
+    // AliasFacts depends on local declarations and address-producing values,
+    // not on adding/removing memory reads or writes. A pass that also changes
+    // either of those structural inputs must still invalidate it explicitly.
+    if !change.address_values && !change.locals {
         preserved.push(MirAnalysisKind::AliasFacts);
     }
     PreservedAnalysisSet::Some(AnalysisSet::new(preserved))

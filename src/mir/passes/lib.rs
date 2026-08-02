@@ -54,6 +54,8 @@ pub mod loop_unroll_and_jam;
 #[path = "memory/common.rs"]
 pub(crate) mod memory_common;
 pub mod pipeline;
+#[path = "memory/region_scalar_promotion.rs"]
+pub mod region_scalar_promotion;
 pub mod scalar_canonicalization;
 #[path = "ipo/tail_recursion.rs"]
 pub mod tail_recursion;
