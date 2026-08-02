@@ -2,7 +2,7 @@
 
 use starlight_compiler::build_mir;
 use starlight_compiler::mir::analysis::alias::{AliasFacts, MemoryBase};
-use starlight_compiler::mir::core::expr::{copied_local, copy_local};
+use starlight_compiler::mir::core::expr::{copied_local, copy_local, operand_const_i32};
 use starlight_compiler::mir::core::visit::visit_statement_read_places;
 use starlight_compiler::mir::pass_manager::MirPassContext;
 use starlight_compiler::mir::passes::copy_prop::CopyProp;
@@ -59,6 +59,37 @@ fn object_read_count(function: &MirFunction, base: MemoryBase) -> usize {
                 .sum::<usize>()
         })
         .sum()
+}
+
+fn active_const_phase_guard_count(
+    function: &MirFunction,
+    induction: LocalId,
+    thresholds: &[i32],
+) -> usize {
+    function
+        .blocks
+        .iter()
+        .filter(|(_, block)| {
+            matches!(block.terminator, Terminator::SwitchBool { .. })
+                && block.statements.iter().any(|statement| {
+                    matches!(
+                        statement,
+                        Statement::Assign {
+                            rvalue:
+                                Rvalue::Binary {
+                                    op: MirBinaryOp::Lt,
+                                    lhs,
+                                    rhs,
+                                    ..
+                                },
+                            ..
+                        } if copied_local(lhs) == Some(induction)
+                            && operand_const_i32(rhs)
+                                .is_some_and(|value| thresholds.contains(&value))
+                    )
+                })
+        })
+        .count()
 }
 
 #[test]
@@ -934,6 +965,60 @@ fn domain_partition_splits_loop_at_invariant_monotone_guard() {
             .all(|(_, block)| { matches!(block.terminator, Terminator::Goto(_)) })
     );
     verify_mir_program(&program).expect("invalid MIR after monotone phase splitting");
+}
+
+#[test]
+fn o1_domain_partition_cleans_one_phase_without_recloning() {
+    let mut program = build_mir(
+        r#"
+        int main() {
+            int sum = 0;
+            int i = 0;
+            while (i < 64) {
+                if (i < 16) {
+                    sum = sum + i;
+                } else if (i < 32) {
+                    sum = sum + i * 2;
+                } else if (i < 48) {
+                    sum = sum + i * 3;
+                } else {
+                    sum = sum + i * 4;
+                }
+                i = i + 1;
+            }
+            return sum;
+        }
+        "#,
+    )
+    .expect("failed to build phase-cleanup fixture");
+    let induction = local_named(main_function(&program), "i");
+
+    let mut passes = o1_pipeline();
+    let mut context = MirPassContext::default();
+    run_mir_pipeline(&mut program, &mut passes, &mut context)
+        .expect("O1 failed for phase-cleanup fixture");
+
+    assert_eq!(
+        context
+            .stats
+            .counter("loop-domain-partition", "phases_split"),
+        1
+    );
+    assert_eq!(
+        context
+            .stats
+            .counter("loop-domain-partition", "phase_cleanup_runs"),
+        1
+    );
+    assert_eq!(
+        active_const_phase_guard_count(main_function(&program), induction, &[16]),
+        0
+    );
+    assert!(
+        active_const_phase_guard_count(main_function(&program), induction, &[32, 48]) > 0,
+        "later phase guards must remain for a future separately admitted transform"
+    );
+    verify_mir_program(&program).expect("invalid MIR after one phase split and cleanup");
 }
 
 #[test]

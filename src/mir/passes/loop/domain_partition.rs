@@ -22,15 +22,16 @@ use crate::mir::core::visit::{
     CopyLoadKind, LocalAccessCounts, map_statement_copy_loads, statement_def_place,
     visit_statement_copy_loads,
 };
-use crate::mir::pass_manager::{MirPassContext, PassOutcome, PreservedAnalyses};
+use crate::mir::pass_manager::{MirPassContext, PassOutcome, PreservedAnalyses, run_one_mir_pass};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
 use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
+use crate::mir::passes::{loop_group, loop_simplify};
 use crate::mir::{
     BasicBlock, BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, MirProgram, MirType,
-    Operand, Place, Rvalue, Statement, Terminator,
+    Operand, Place, Rvalue, Statement, Terminator, verify_mir_program,
 };
 
 const MAX_PHASE_PREDECESSORS: usize = 8;
@@ -72,7 +73,7 @@ pub(crate) struct EarlyLoopDomainPartition;
 /// Reconsiders deferred recursive phase peeling after guard partial inlining.
 pub(crate) struct LateLoopDomainPartition;
 
-/// Clones admitted monotone phases only after expensive MIR memory analyses.
+/// Clones one admitted monotone phase only after expensive MIR memory analyses.
 pub(crate) struct FinalLoopDomainPhasePartition;
 
 impl MirPass for LoopDomainPartition {
@@ -161,6 +162,7 @@ impl MirPass for FinalLoopDomainPhasePartition {
             "loop-domain-partition",
             "STARLIGHT_DISABLE_LOOP_DOMAIN_PARTITION",
         )
+        .as_nested_pipeline()
     }
 
     fn run_with_context(
@@ -168,6 +170,7 @@ impl MirPass for FinalLoopDomainPhasePartition {
         program: &mut MirProgram,
         ctx: &mut MirPassContext,
     ) -> Result<PreservedAnalyses, CompileError> {
+        let info = self.info();
         let mut counters = PassCounters::default();
         let mut changes = BTreeMap::new();
         for function in &mut program.functions {
@@ -189,8 +192,33 @@ impl MirPass for FinalLoopDomainPhasePartition {
                 changes.insert(function.symbol, change);
             }
         }
-        counters.record(self.info().name, ctx);
-        Ok(PassOutcome::functions(changes))
+        counters.record(info.name, ctx);
+        let outcome = PassOutcome::functions(changes);
+        let split_change = outcome.aggregate_change();
+        if split_change.is_empty() {
+            return Ok(outcome);
+        }
+
+        // The split makes the cloned phase guard constant, but the following
+        // top-level LoopSimplify does not fold scalar comparisons. Run the
+        // existing bounded cleanup immediately so the branch disappears before
+        // SSA lowering. Do not reconsider another split here: repeated cloning
+        // increased code size and regressed the representative digest loop.
+        // PERF: Frozen assembly probes across digest, convolution, matrix, and
+        // transpose shapes remove 1-4 final branches with this single cleanup;
+        // a second split is deliberately outside this pass's growth budget.
+        ctx.analyses.invalidate(&outcome);
+        ctx.stats.inc(info.name, "phase_cleanup_runs", 1);
+        if ctx.debug.verify_each {
+            verify_mir_program(program).map_err(|error| {
+                CompileError::new(format!("{error} after pass {} phase split", info.name))
+            })?;
+        }
+
+        let cleanup = run_one_mir_pass(program, &mut loop_group::ScalarCleanupPipeline, ctx)?;
+        let simplify = run_one_mir_pass(program, &mut loop_simplify::LoopSimplify, ctx)?;
+        let combined_change = split_change.union(cleanup.change).union(simplify.change);
+        Ok(combined_change.preserved())
     }
 }
 
