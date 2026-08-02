@@ -45,7 +45,12 @@ const MAX_FULL_UNROLL_CLONED_STATEMENTS: usize = 50;
 // scan cap covers a five-tap normalized kernel while the post-fold cap below
 // bounds the straight-line code that reaches instruction selection.
 const MAX_SPECIALIZED_BODY_STATEMENTS: usize = 64;
-const MAX_SPECIALIZED_EXPANDED_STATEMENTS: usize = 96;
+// PERF: Normalized affine addresses make a five-iteration table-specialized
+// reduction reach 140 MIR statements after dead-scalar pruning even though it
+// removes 25 loads and 22 multiplies dynamically. A 160-statement hard cap
+// admits that bounded win with modest headroom while the cost gate below still
+// requires fewer loads and no extra mul/store/div work.
+const MAX_SPECIALIZED_EXPANDED_STATEMENTS: usize = 160;
 
 impl MirPass for SimpleLoopUnroll {
     fn info(&self) -> PassInfo {

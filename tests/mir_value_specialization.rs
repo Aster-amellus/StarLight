@@ -7,7 +7,10 @@ use starlight_compiler::mir::core::visit::visit_statement_read_places;
 use starlight_compiler::mir::pass_manager::MirPassContext;
 use starlight_compiler::mir::passes::copy_prop::CopyProp;
 use starlight_compiler::mir::passes::dead_temp::DeadTempElim;
+use starlight_compiler::mir::passes::inline_small::InlineSmall;
 use starlight_compiler::mir::passes::loop_domain_partition::LoopDomainPartition;
+use starlight_compiler::mir::passes::loop_group::ScalarCleanupPipeline;
+use starlight_compiler::mir::passes::loop_simple_unroll::SimpleLoopUnroll;
 use starlight_compiler::mir::passes::loop_simplify::LoopSimplify;
 use starlight_compiler::mir::passes::loop_tail_exit::LoopTailExit;
 use starlight_compiler::mir::passes::pipeline::o1_pipeline;
@@ -38,6 +41,20 @@ fn local_named(function: &MirFunction, name: &str) -> LocalId {
             (declaration.name.as_deref() == Some(name)).then_some(local)
         })
         .unwrap_or_else(|| panic!("missing local {name}"))
+}
+
+fn global_named(program: &MirProgram, name: &str) -> MemoryBase {
+    program
+        .globals
+        .iter()
+        .find_map(|global| {
+            program
+                .symbols
+                .get(global.symbol)
+                .is_some_and(|symbol| symbol.name == name)
+                .then_some(MemoryBase::Global(global.symbol.raw()))
+        })
+        .unwrap_or_else(|| panic!("missing global {name}"))
 }
 
 fn object_read_count(function: &MirFunction, base: MemoryBase) -> usize {
@@ -360,6 +377,248 @@ fn domain_partition_rejects_incompletely_initialized_small_object() {
         0
     );
     verify_mir_program(&program).expect("invalid MIR after incomplete initialization rejection");
+}
+
+#[test]
+fn domain_partition_tracks_table_initialized_through_inlined_array_parameter() {
+    let mut program = build_mir(
+        r#"
+        int coefficients[25];
+
+        void initialize(int coefficients[]) {
+            int i = 0;
+            while (i < 25) {
+                coefficients[i] = i % 3 - 1;
+                i = i + 1;
+            }
+        }
+
+        int main() {
+            initialize(coefficients);
+            int sum = 0;
+            int i = 0;
+            while (i < 8) {
+                sum = sum + coefficients[0];
+                i = i + 1;
+            }
+            return sum;
+        }
+        "#,
+    )
+    .expect("failed to build inlined-array-parameter fixture");
+    let coefficients = global_named(&program, "coefficients");
+    assert_eq!(object_read_count(main_function(&program), coefficients), 1);
+
+    let mut passes = o1_pipeline();
+    let mut context = MirPassContext::default();
+    run_mir_pipeline(&mut program, &mut passes, &mut context)
+        .expect("O1 failed for inlined array parameter");
+
+    assert_eq!(
+        context
+            .stats
+            .counter("loop-domain-partition", "objects_analyzed"),
+        1
+    );
+    assert_eq!(
+        context
+            .stats
+            .counter("loop-domain-partition", "loads_materialized"),
+        1
+    );
+    assert_eq!(object_read_count(main_function(&program), coefficients), 0);
+    verify_mir_program(&program).expect("invalid MIR after inlined array materialization");
+}
+
+#[test]
+fn o1_rejects_inlined_array_parameter_table_after_runtime_clobber() {
+    let mut program = build_mir(
+        r#"
+        int coefficients[25];
+
+        void initialize(int coefficients[]) {
+            int i = 0;
+            while (i < 25) {
+                coefficients[i] = i % 3 - 1;
+                i = i + 1;
+            }
+        }
+
+        int main() {
+            initialize(coefficients);
+            getarray(coefficients);
+            int sum = 0;
+            int i = 0;
+            while (i < 8) {
+                sum = sum + coefficients[0];
+                i = i + 1;
+            }
+            return sum;
+        }
+        "#,
+    )
+    .expect("failed to build inlined-array clobber fixture");
+    let coefficients = global_named(&program, "coefficients");
+
+    let mut passes = o1_pipeline();
+    let mut context = MirPassContext::default();
+    run_mir_pipeline(&mut program, &mut passes, &mut context)
+        .expect("O1 failed for inlined array clobber");
+
+    assert!(object_read_count(main_function(&program), coefficients) > 0);
+    assert_eq!(
+        context
+            .stats
+            .counter("loop-domain-partition", "loads_materialized"),
+        0
+    );
+    verify_mir_program(&program).expect("invalid MIR after inlined array clobber rejection");
+}
+
+#[test]
+fn o1_tracks_bounded_phase_table_initialized_through_array_parameter() {
+    let mut program = build_mir(
+        r#"
+        int table[64];
+
+        void initialize(int table[]) {
+            int i = 0;
+            while (i < 64) {
+                if (i < 16) {
+                    table[i] = 7;
+                } else {
+                    table[i] = 9;
+                }
+                i = i + 1;
+            }
+        }
+
+        int main() {
+            initialize(table);
+            int sum = 0;
+            int i = 0;
+            while (i < 64) {
+                if (i < 16) {
+                    sum = sum + table[i];
+                } else {
+                    sum = sum - table[i];
+                }
+                i = i + 1;
+            }
+            return sum;
+        }
+        "#,
+    )
+    .expect("failed to build inlined bounded-phase fixture");
+    let table = global_named(&program, "table");
+
+    let mut passes = o1_pipeline();
+    let mut context = MirPassContext::default();
+    run_mir_pipeline(&mut program, &mut passes, &mut context)
+        .expect("O1 failed for inlined bounded-phase table");
+
+    assert!(
+        context
+            .stats
+            .counter("loop-domain-partition", "phases_split")
+            >= 1
+    );
+    assert!(
+        context
+            .stats
+            .counter("loop-domain-partition", "loads_materialized")
+            >= 1
+    );
+    assert_eq!(object_read_count(main_function(&program), table), 0);
+    verify_mir_program(&program).expect("invalid MIR after inlined bounded-phase specialization");
+}
+
+#[test]
+fn exact_unroll_accepts_profitable_large_table_specialization() {
+    let mut program = build_mir(
+        r#"
+        int input[25];
+        int coefficients[25];
+
+        void initialize(int values[]) {
+            int i = 0;
+            while (i < 25) {
+                values[i] = i % 3 - 1;
+                i = i + 1;
+            }
+        }
+
+        int main() {
+            getarray(input);
+            initialize(coefficients);
+            int sum = 0;
+            int row = 0;
+            while (row < 5) {
+                int base = row * 5;
+                sum = sum + input[base] * coefficients[base];
+                sum = sum + input[base + 1] * coefficients[base + 1];
+                sum = sum + input[base + 2] * coefficients[base + 2];
+                sum = sum + input[base + 3] * coefficients[base + 3];
+                sum = sum + input[base + 4] * coefficients[base + 4];
+                sum = sum + input[base];
+                sum = sum + input[base + 1];
+                sum = sum + input[base + 2];
+                sum = sum + input[base + 3];
+                sum = sum + input[base + 4];
+                sum = sum + input[base];
+                sum = sum + input[base + 1];
+                sum = sum + input[base + 2];
+                sum = sum + input[base + 3];
+                sum = sum + input[base + 4];
+                sum = sum + input[base];
+                row = row + 1;
+            }
+            return sum;
+        }
+        "#,
+    )
+    .expect("failed to build large specialized-unroll fixture");
+    let coefficients = global_named(&program, "coefficients");
+    LoopSimplify
+        .run(&mut program)
+        .expect("failed to canonicalize specialized-unroll fixture");
+    InlineSmall
+        .run(&mut program)
+        .expect("failed to inline specialized-unroll initializer");
+    ScalarCleanupPipeline
+        .run(&mut program)
+        .expect("failed to clean inlined specialized-unroll fixture");
+    LoopSimplify
+        .run(&mut program)
+        .expect("failed to canonicalize inlined specialized-unroll fixture");
+
+    let mut context = MirPassContext::default();
+    SimpleLoopUnroll
+        .run_with_context(&mut program, &mut context)
+        .expect("value-specialized unroll failed");
+
+    assert_eq!(
+        context
+            .stats
+            .counter("simple-loop-unroll", "value_specialized_unrolls"),
+        1,
+        "unexpected unroll counters: {:#?}",
+        context.stats
+    );
+    assert_eq!(
+        context
+            .stats
+            .counter("simple-loop-unroll", "specialized_loads_folded"),
+        25
+    );
+    assert!(
+        context
+            .stats
+            .counter("simple-loop-unroll", "specialized_muls_removed")
+            >= 16
+    );
+    assert_eq!(object_read_count(main_function(&program), coefficients), 0);
+    verify_mir_program(&program).expect("invalid MIR after large table specialization");
 }
 
 #[test]

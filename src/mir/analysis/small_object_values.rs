@@ -12,7 +12,7 @@ use crate::mir::core::expr::{fold_binary_const, fold_unary_const, operand_local}
 use crate::mir::core::loop_shape::{CountedLoop, analyze_counted_loop};
 use crate::mir::core::visit::reaching_local_rvalue;
 use crate::mir::{
-    BasicBlockId, LocalId, MirFunction, Operand, Place, Rvalue, Statement, Terminator,
+    BasicBlockId, LocalId, MirFunction, MirType, Operand, Place, Rvalue, Statement, Terminator,
 };
 
 const MAX_OBJECT_ELEMENTS: usize = 128;
@@ -438,12 +438,7 @@ impl<'a> InitializerInterpreter<'a> {
             Statement::Assign { place, rvalue } => {
                 let value = self.eval_rvalue(rvalue);
                 if let Place::Local(local) = place {
-                    if self
-                        .function
-                        .locals
-                        .get(*local)
-                        .is_some_and(|declaration| declaration.object.is_none())
-                    {
+                    if local_holds_abstract_value(self.function, *local) {
                         let slot = self.locals.get_mut(local.raw() as usize)?;
                         *slot = value;
                         return Some(());
@@ -535,18 +530,11 @@ impl<'a> InitializerInterpreter<'a> {
             Operand::Const(ConstValue::I32(value)) => AbstractValue::I32(*value),
             Operand::Const(ConstValue::F32(_)) => AbstractValue::Unknown,
             Operand::Copy(place) | Operand::Move(place) => match place.as_ref() {
-                Place::Local(local)
-                    if self
-                        .function
-                        .locals
-                        .get(*local)
-                        .is_some_and(|declaration| declaration.object.is_none()) =>
-                {
-                    self.locals
-                        .get(local.raw() as usize)
-                        .copied()
-                        .unwrap_or(AbstractValue::Unknown)
-                }
+                Place::Local(local) if local_holds_abstract_value(self.function, *local) => self
+                    .locals
+                    .get(local.raw() as usize)
+                    .copied()
+                    .unwrap_or(AbstractValue::Unknown),
                 _ => self.eval_memory_place(place),
             },
         }
@@ -613,6 +601,16 @@ impl<'a> InitializerInterpreter<'a> {
             .or_insert_with(|| ObjectState::new(object.element_count()));
         state.write(offset, value)
     }
+}
+
+fn local_holds_abstract_value(function: &MirFunction, local: LocalId) -> bool {
+    function.locals.get(local).is_some_and(|declaration| {
+        // PERF: Array parameters retain pointee-shape metadata after inlining,
+        // but the local itself still stores a pointer value. Tracking that
+        // value lets bounded initialization reach the precise caller object;
+        // aggregate locals remain memory because their MIR type is scalar.
+        declaration.object.is_none() || matches!(declaration.ty, MirType::Pointer { .. })
+    })
 }
 
 fn simulate_initializer(
