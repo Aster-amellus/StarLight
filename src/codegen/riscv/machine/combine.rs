@@ -36,11 +36,14 @@ pub struct MachineLoopBranchStats {
 // loop. Leave two of GreedyRA's integer registers outside the local peak; the
 // final spill/reload audit remains the benchmark acceptance gate.
 const LOOP_ROTATION_INT_PRESSURE_RESERVE: usize = 2;
-// PERF: Every invariant-header candidate extends a constant through its loop.
-// Rank by static trip bound times loop-depth weight and admit only the hottest
-// candidate per function; this bounds cumulative whole-function interference
-// while still selecting nested high-trip kernels such as RNG and matrix loops.
-const MAX_EXTENDED_LOOP_ROTATIONS_PER_FUNCTION: usize = 1;
+// PERF: An invariant-header rotation removes the steady-state constant loads,
+// guard branch, and latch jump at the cost of keeping at most two integer
+// constants live. A 60-case S39 assembly/RA ablation found profitable candidates
+// in five families without spills at four rotations per function. Only the
+// highest-ranked candidate may be a constant-free multi-block loop: admitting
+// more of those perturbed layout enough to sink global-address materialization
+// into hot pointer loops, while offering no repeated constant-load saving.
+const MAX_EXTENDED_LOOP_ROTATIONS_PER_FUNCTION: usize = 4;
 
 /// Turns a strict top-tested loop into a guarded bottom-tested loop.
 ///
@@ -111,6 +114,10 @@ pub fn rotate_machine_loop_branches(function: &mut MachineFunction) -> MachineLo
     });
     for candidate in extended_candidates
         .into_iter()
+        .enumerate()
+        .filter_map(|(rank, candidate)| {
+            (rank == 0 || candidate.header_constants != 0).then_some(candidate)
+        })
         .take(MAX_EXTENDED_LOOP_ROTATIONS_PER_FUNCTION)
     {
         apply_rotation_candidate(function, candidate, &mut stats);
