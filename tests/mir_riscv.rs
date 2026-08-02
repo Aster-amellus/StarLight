@@ -213,6 +213,117 @@ fn default_pipeline_strength_reduces_nested_invariant_dynamic_division() {
 }
 
 #[test]
+fn default_pipeline_shares_invariant_divisor_across_disjoint_loops() {
+    let asm = optimized_lir_asm(
+        r#"
+        int main() {
+            int first_limit = getint();
+            int second_limit = getint();
+            int divisor = getint();
+            int sum = 0;
+            int i = 0;
+            while (i < first_limit) {
+                sum = sum + i % divisor;
+                i = i + 1;
+            }
+            int j = 0;
+            while (j < second_limit) {
+                sum = sum + j % divisor;
+                j = j + 1;
+            }
+            return sum;
+        }
+        "#,
+    );
+
+    assert!(
+        !asm.contains("\tremw "),
+        "the disjoint loops still contain direct remainders:\n{asm}"
+    );
+    assert_eq!(
+        asm.matches("\tdivu ").count(),
+        1,
+        "both loops must share one reciprocal setup:\n{asm}"
+    );
+}
+
+#[test]
+fn default_pipeline_does_not_share_invariant_divisor_across_call() {
+    let asm = optimized_lir_asm(
+        r#"
+        int main() {
+            int first_limit = getint();
+            int second_limit = getint();
+            int divisor = getint();
+            int sum = 0;
+            int i = 0;
+            while (i < first_limit) {
+                sum = sum + i % divisor;
+                i = i + 1;
+            }
+            putint(sum);
+            int j = 0;
+            while (j < second_limit) {
+                sum = sum + j % divisor;
+                j = j + 1;
+            }
+            return sum;
+        }
+        "#,
+    );
+
+    assert_eq!(
+        asm.matches("\tremw ").count(),
+        2,
+        "a reciprocal must not stay live across the call:\n{asm}"
+    );
+    assert_eq!(
+        asm.matches("\tdivu ").count(),
+        0,
+        "the rejected group left an unused reciprocal setup:\n{asm}"
+    );
+}
+
+#[test]
+fn default_pipeline_does_not_share_invariant_divisor_across_exclusive_loops() {
+    let asm = optimized_lir_asm(
+        r#"
+        int main() {
+            int choose_first = getint();
+            int limit = getint();
+            int divisor = getint();
+            int sum = 0;
+            if (choose_first != 0) {
+                int i = 0;
+                while (i < limit) {
+                    sum = sum + i % divisor;
+                    i = i + 1;
+                }
+            } else {
+                int j = 0;
+                while (j < limit) {
+                    sum = sum + j % divisor;
+                    j = j + 1;
+                }
+            }
+            return sum;
+        }
+        "#,
+    );
+
+    assert_eq!(
+        asm.matches("\tremw ").count(),
+        2,
+        "mutually exclusive loops cannot amortize a shared setup:\n{asm}"
+    );
+    assert_eq!(
+        asm.matches("\tdivu ").count(),
+        0,
+        "the exclusive loops left an unused reciprocal setup:\n{asm}"
+    );
+}
+
+#[test]
 fn schedules_independent_loop_loads_and_fills_the_dependent_use_gap() {
     let asm = optimized_lir_asm(
         r#"
@@ -2370,6 +2481,118 @@ fn machine_invariant_divisor_rejects_shallow_single_operation() {
             .unwrap()
             .insts
             .contains(&division)
+    );
+}
+
+#[test]
+fn machine_invariant_divisor_does_not_share_across_a_redefinition() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let first_preheader = function.entry;
+    let first_loop = function.append_block(Some("first_loop".to_string()));
+    let second_preheader = function.append_block(Some("second_preheader".to_string()));
+    let second_loop = function.append_block(Some("second_loop".to_string()));
+    let exit = function.append_block(Some("exit".to_string()));
+    let i32_vreg = |function: &mut MachineFunction, name: &str| {
+        function.add_vreg(RegClass::Int, Some(MirType::I32), Some(name.to_string()))
+    };
+    let divisor = i32_vreg(&mut function, "divisor");
+    let numerator = i32_vreg(&mut function, "numerator");
+    let first_remainder = i32_vreg(&mut function, "first_remainder");
+    let second_remainder = i32_vreg(&mut function, "second_remainder");
+
+    function.append_inst(
+        first_preheader,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+            vec![
+                MachineOperand::reg(MachineReg::virt(divisor)),
+                MachineOperand::imm(3),
+            ],
+        ),
+    );
+    function.append_inst(first_preheader, jump_to(first_loop));
+    function.append_inst(
+        first_loop,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Remw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(first_remainder)),
+                MachineOperand::reg(MachineReg::virt(numerator)),
+                MachineOperand::reg(MachineReg::virt(divisor)),
+            ],
+        ),
+    );
+    function.append_inst(
+        first_loop,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Bne),
+            vec![
+                MachineOperand::reg(MachineReg::virt(numerator)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(first_loop),
+            ],
+        ),
+    );
+    function.append_inst(first_loop, jump_to(second_preheader));
+
+    function.append_inst(
+        second_preheader,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+            vec![
+                MachineOperand::reg(MachineReg::virt(divisor)),
+                MachineOperand::imm(5),
+            ],
+        ),
+    );
+    function.append_inst(second_preheader, jump_to(second_loop));
+    function.append_inst(
+        second_loop,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Remw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(second_remainder)),
+                MachineOperand::reg(MachineReg::virt(numerator)),
+                MachineOperand::reg(MachineReg::virt(divisor)),
+            ],
+        ),
+    );
+    function.append_inst(
+        second_loop,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Bne),
+            vec![
+                MachineOperand::reg(MachineReg::virt(numerator)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(second_loop),
+            ],
+        ),
+    );
+    function.append_inst(second_loop, jump_to(exit));
+    function.append_inst(
+        exit,
+        MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), Vec::new()),
+    );
+
+    let stats = strength_reduce_machine_loop_divisors(&mut function);
+
+    assert_eq!(stats.divrem_rewritten, 0);
+    assert_eq!(stats.rejected_unprofitable, 2);
+    assert_eq!(
+        function
+            .blocks
+            .iter()
+            .flat_map(|(_, block)| &block.insts)
+            .filter(|inst| inst.opcode == MachineOpcode::Rv(RvOpcode::Remw))
+            .count(),
+        2
+    );
+    assert!(
+        function
+            .blocks
+            .iter()
+            .flat_map(|(_, block)| &block.insts)
+            .all(|inst| inst.opcode != MachineOpcode::Rv(RvOpcode::Divu))
     );
 }
 

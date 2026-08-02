@@ -102,6 +102,13 @@ struct InvariantDivRem {
     divisor: MachineVRegId,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DisjointLoopDivisorCandidate {
+    operation: InvariantDivRem,
+    preheader: MachineBlockId,
+    loop_blocks: BTreeSet<MachineBlockId>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SharedQuotientRole {
     Producer(MachineVRegId),
@@ -111,9 +118,11 @@ enum SharedQuotientRole {
 /// Replaces profitable signed i32 division/remainder operations whose divisor
 /// is invariant in a natural loop with an exact reciprocal sequence.
 ///
-/// Setup is inserted immediately before the preheader's final jump into the
-/// loop, after any zero-trip guard. The transform handles every RV64 DIVW/REMW
-/// edge case explicitly and leaves register-allocation profitability to the
+/// Setup for one loop is inserted immediately before the preheader's final
+/// jump, after any zero-trip guard. Multiple disjoint loops may instead share
+/// one setup at a call-free common dominator when one divisor definition
+/// dominates that point. The transform handles every RV64 DIVW/REMW edge case
+/// explicitly and leaves register-allocation profitability to the
 /// transactional GreedyRA gate in the pipeline.
 pub fn strength_reduce_machine_loop_divisors(
     function: &mut MachineFunction,
@@ -123,14 +132,7 @@ pub fn strength_reduce_machine_loop_divisors(
     // unnecessary when lowering emitted no dynamic i32 division/remainder.
     // This opcode prefilter is exact and leaves every real candidate on the
     // existing legality and profitability path.
-    if !function.blocks.iter().any(|(_, block)| {
-        block.insts.iter().any(|inst| {
-            matches!(
-                inst.opcode,
-                MachineOpcode::Rv(RvOpcode::Divw | RvOpcode::Remw)
-            )
-        })
-    }) {
+    if !has_dynamic_i32_divrem(function) {
         return stats;
     }
     let Some(loop_info) = MachineLoopInfo::new(function) else {
@@ -190,7 +192,6 @@ pub fn strength_reduce_machine_loop_divisors(
 
         for candidates in by_divisor.into_values() {
             if candidates.len() < 2 && natural.nesting_depth < 2 {
-                stats.rejected_unprofitable += candidates.len();
                 continue;
             }
             let divisor = candidates[0].divisor;
@@ -199,42 +200,13 @@ pub fn strength_reduce_machine_loop_divisors(
             let setup_insts = setup.instructions;
             let shared_quotients =
                 find_shared_quotients(function, loop_info.cfg(), &natural, &summaries, &candidates);
-
-            let mut candidates_by_block =
-                BTreeMap::<MachineBlockId, BTreeMap<usize, InvariantDivRem>>::new();
-            for candidate in &candidates {
-                candidates_by_block
-                    .entry(candidate.block)
-                    .or_default()
-                    .insert(candidate.index, *candidate);
-            }
-            for (block, replacements) in candidates_by_block {
-                let Some(data) = function.blocks.get(block) else {
-                    continue;
-                };
-                let old = data.insts.clone();
-                let extra = replacements.len().saturating_mul(15);
-                let mut rewritten = Vec::with_capacity(old.len().saturating_add(extra));
-                for (index, inst) in old.into_iter().enumerate() {
-                    let Some(candidate) = replacements.get(&index).copied() else {
-                        rewritten.push(inst);
-                        continue;
-                    };
-                    let role = shared_quotients.get(&(block, index)).copied();
-                    let Some(replacement) =
-                        build_divrem_replacement(function, candidate, setup_values, role)
-                    else {
-                        rewritten.push(inst);
-                        stats.rejected_shape += 1;
-                        continue;
-                    };
-                    rewritten.extend(replacement);
-                    stats.divrem_rewritten += 1;
-                }
-                if let Some(data) = function.blocks.get_mut(block) {
-                    data.insts = rewritten;
-                }
-            }
+            rewrite_divrem_candidates(
+                function,
+                &candidates,
+                setup_values,
+                &shared_quotients,
+                &mut stats,
+            );
             if let Some(data) = function.blocks.get_mut(preheader) {
                 data.insts.splice(insert_index..insert_index, setup_insts);
                 stats.divisors_reduced += 1;
@@ -242,7 +214,271 @@ pub fn strength_reduce_machine_loop_divisors(
         }
     }
 
+    strength_reduce_disjoint_loop_divisors(function, &mut stats);
+
     stats
+}
+
+fn rewrite_divrem_candidates(
+    function: &mut MachineFunction,
+    candidates: &[InvariantDivRem],
+    setup: ReciprocalSetupValues,
+    shared_quotients: &BTreeMap<(MachineBlockId, usize), SharedQuotientRole>,
+    stats: &mut MachineInvariantDivisorStats,
+) {
+    let mut candidates_by_block =
+        BTreeMap::<MachineBlockId, BTreeMap<usize, InvariantDivRem>>::new();
+    for candidate in candidates {
+        candidates_by_block
+            .entry(candidate.block)
+            .or_default()
+            .insert(candidate.index, *candidate);
+    }
+    for (block, replacements) in candidates_by_block {
+        let Some(data) = function.blocks.get(block) else {
+            continue;
+        };
+        let old = data.insts.clone();
+        let extra = replacements.len().saturating_mul(15);
+        let mut rewritten = Vec::with_capacity(old.len().saturating_add(extra));
+        for (index, inst) in old.into_iter().enumerate() {
+            let Some(candidate) = replacements.get(&index).copied() else {
+                rewritten.push(inst);
+                continue;
+            };
+            let role = shared_quotients.get(&(block, index)).copied();
+            let Some(replacement) = build_divrem_replacement(function, candidate, setup, role)
+            else {
+                rewritten.push(inst);
+                stats.rejected_shape += 1;
+                continue;
+            };
+            rewritten.extend(replacement);
+            stats.divrem_rewritten += 1;
+        }
+        if let Some(data) = function.blocks.get_mut(block) {
+            data.insts = rewritten;
+        }
+    }
+}
+
+fn strength_reduce_disjoint_loop_divisors(
+    function: &mut MachineFunction,
+    stats: &mut MachineInvariantDivisorStats,
+) {
+    // PERF: The primary loop-local path often consumes every operation (for
+    // example the nested stencil case), so avoid rebuilding CFG, dominators,
+    // loops, and vreg summaries when no shallow singleton remains.
+    if !has_dynamic_i32_divrem(function) {
+        return;
+    }
+    let Some(loop_info) = MachineLoopInfo::new(function) else {
+        return;
+    };
+    let summaries = summarize_vregs(function);
+    let mut eligible = BTreeSet::<(MachineBlockId, usize)>::new();
+    let mut by_divisor = BTreeMap::<u32, Vec<DisjointLoopDivisorCandidate>>::new();
+
+    for natural in loop_info
+        .loops()
+        .iter()
+        .filter(|natural| natural.nesting_depth == 1)
+    {
+        let Some(preheader) = natural.preheader else {
+            continue;
+        };
+        let Some(insert_index) = true_entry_insert_index(function, preheader, natural.header)
+        else {
+            continue;
+        };
+        if natural.blocks.iter().chain([&preheader]).any(|block| {
+            function
+                .blocks
+                .get(*block)
+                .is_some_and(|data| data.insts.iter().any(MachineInst::is_call))
+        }) {
+            continue;
+        }
+
+        let mut loop_candidates = Vec::new();
+        for block in &natural.blocks {
+            let Some(data) = function.blocks.get(*block) else {
+                continue;
+            };
+            for (index, inst) in data.insts.iter().enumerate() {
+                let Some(candidate) = parse_invariant_divrem(function, *block, index, inst) else {
+                    continue;
+                };
+                if divisor_is_invariant_at_true_entry(
+                    &summaries,
+                    candidate.divisor,
+                    natural,
+                    preheader,
+                    insert_index,
+                ) {
+                    eligible.insert((candidate.block, candidate.index));
+                    loop_candidates.push(candidate);
+                }
+            }
+        }
+        let [operation] = loop_candidates.as_slice() else {
+            continue;
+        };
+        by_divisor
+            .entry(operation.divisor.raw())
+            .or_default()
+            .push(DisjointLoopDivisorCandidate {
+                operation: *operation,
+                preheader,
+                loop_blocks: natural.blocks.clone(),
+            });
+    }
+
+    let mut rewritten = 0usize;
+    for candidates in by_divisor.into_values() {
+        // PERF: Two sequential, disjoint hot-loop sites amortize one exact
+        // reciprocal setup. Pairwise entry dominance rejects mutually
+        // exclusive sites; the transactional GreedyRA gate still rejects an
+        // expensive reciprocal live range spanning the accepted loops.
+        if candidates.len() < 2
+            || !loops_are_pairwise_disjoint(&candidates)
+            || !loop_entries_form_dominance_chain(loop_info.cfg(), &candidates)
+        {
+            continue;
+        }
+        let Some((insert_block, insert_index)) =
+            shared_divisor_setup_location(function, loop_info.cfg(), &summaries, &candidates)
+        else {
+            continue;
+        };
+        let operations = candidates
+            .iter()
+            .map(|candidate| candidate.operation)
+            .collect::<Vec<_>>();
+        let setup = build_reciprocal_setup(function, operations[0].divisor);
+        let before = stats.divrem_rewritten;
+        rewrite_divrem_candidates(function, &operations, setup.values, &BTreeMap::new(), stats);
+        let group_rewritten = stats.divrem_rewritten.saturating_sub(before);
+        if group_rewritten == 0 {
+            continue;
+        }
+        let Some(data) = function.blocks.get_mut(insert_block) else {
+            continue;
+        };
+        data.insts
+            .splice(insert_index..insert_index, setup.instructions);
+        stats.divisors_reduced += 1;
+        rewritten += group_rewritten;
+    }
+    stats.rejected_unprofitable += eligible.len().saturating_sub(rewritten);
+}
+
+fn has_dynamic_i32_divrem(function: &MachineFunction) -> bool {
+    function.blocks.iter().any(|(_, block)| {
+        block.insts.iter().any(|inst| {
+            matches!(
+                inst.opcode,
+                MachineOpcode::Rv(RvOpcode::Divw | RvOpcode::Remw)
+            )
+        })
+    })
+}
+
+fn loops_are_pairwise_disjoint(candidates: &[DisjointLoopDivisorCandidate]) -> bool {
+    candidates.iter().enumerate().all(|(index, candidate)| {
+        candidates[index + 1..]
+            .iter()
+            .all(|other| candidate.loop_blocks.is_disjoint(&other.loop_blocks))
+    })
+}
+
+fn loop_entries_form_dominance_chain(
+    cfg: &MachineCfgFacts,
+    candidates: &[DisjointLoopDivisorCandidate],
+) -> bool {
+    candidates.iter().enumerate().all(|(index, candidate)| {
+        candidates[index + 1..].iter().all(|other| {
+            cfg.dominates(candidate.preheader, other.preheader)
+                || cfg.dominates(other.preheader, candidate.preheader)
+        })
+    })
+}
+
+fn shared_divisor_setup_location(
+    function: &MachineFunction,
+    cfg: &MachineCfgFacts,
+    summaries: &BTreeMap<u32, VRegSummary>,
+    candidates: &[DisjointLoopDivisorCandidate],
+) -> Option<(MachineBlockId, usize)> {
+    let preheaders = candidates
+        .iter()
+        .map(|candidate| candidate.preheader)
+        .collect::<Vec<_>>();
+    let block = cfg.deepest_common_dominator(&preheaders)?;
+    if candidates
+        .iter()
+        .any(|candidate| candidate.loop_blocks.contains(&block))
+    {
+        return None;
+    }
+    let data = function.blocks.get(block)?;
+    let insert_index = data
+        .insts
+        .iter()
+        .position(MachineInst::is_branch)
+        .unwrap_or(data.insts.len());
+    if data.insts[insert_index..].iter().any(MachineInst::is_call) {
+        return None;
+    }
+
+    let divisor = candidates.first()?.operation.divisor;
+    let summary = summaries.get(&divisor.raw())?;
+    let [definition] = summary.defs.as_slice() else {
+        return None;
+    };
+    if definition.block == block {
+        if definition.index >= insert_index {
+            return None;
+        }
+    } else if !cfg.dominates(definition.block, block) {
+        return None;
+    }
+
+    shared_setup_paths_are_call_free(function, cfg, block, candidates)
+        .then_some((block, insert_index))
+}
+
+fn shared_setup_paths_are_call_free(
+    function: &MachineFunction,
+    cfg: &MachineCfgFacts,
+    setup_block: MachineBlockId,
+    candidates: &[DisjointLoopDivisorCandidate],
+) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut worklist = candidates
+        .iter()
+        .map(|candidate| candidate.operation.block)
+        .collect::<Vec<_>>();
+    while let Some(block) = worklist.pop() {
+        if block == setup_block || !visited.insert(block) {
+            continue;
+        }
+        if !cfg.dominates(setup_block, block)
+            || function
+                .blocks
+                .get(block)
+                .is_none_or(|data| data.insts.iter().any(MachineInst::is_call))
+        {
+            return false;
+        }
+        worklist.extend(
+            cfg.predecessors(block)
+                .iter()
+                .copied()
+                .filter(|predecessor| cfg.dominates(setup_block, *predecessor)),
+        );
+    }
+    true
 }
 
 #[derive(Debug, Clone, Copy)]
