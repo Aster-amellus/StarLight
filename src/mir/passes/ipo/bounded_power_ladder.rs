@@ -3,7 +3,10 @@ use std::collections::{BTreeSet, HashMap};
 use crate::collection::Arena;
 use crate::error::CompileError;
 use crate::hir::HirType;
-use crate::mir::core::expr::{assign_local, binary_i32, const_i32, copy_local, operand_local};
+use crate::mir::core::expr::{
+    SignedPow2QuotientTemps, assign_local, binary_i32, const_i32, copy_local, operand_local,
+    signed_pow2_quotient_statements,
+};
 use crate::mir::core::scalar_transfer::{ScalarBlockTransfer, ScalarValue, ScalarValueId};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -385,42 +388,18 @@ fn rewrite_ladder(function: &mut MirFunction, plan: LadderPlan) -> Result<(), Co
             binary_i32(MirBinaryOp::Shl, copy_local(new_x), copy_local(new_n)),
         )],
         LadderOperation::SignedDivide => {
-            let power = push_temp(&mut locals);
             let mask = push_temp(&mut locals);
-            let sign = push_temp(&mut locals);
             let bias = push_temp(&mut locals);
-            let adjusted = push_temp(&mut locals);
-
-            // Signed division truncates toward zero, whereas MIR `Shr` is an
-            // arithmetic shift rounding negative inputs toward minus infinity.
-            // Adding `(x >> 31) & ((1 << n) - 1)` before the shift is exactly
-            // the missing truncation bias for every admitted `1 <= n <= K`.
-            vec![
-                assign_local(
-                    power,
-                    binary_i32(MirBinaryOp::Shl, const_i32(1), copy_local(new_n)),
-                ),
-                assign_local(
-                    mask,
-                    binary_i32(MirBinaryOp::Sub, copy_local(power), const_i32(1)),
-                ),
-                assign_local(
-                    sign,
-                    binary_i32(MirBinaryOp::Shr, copy_local(new_x), const_i32(31)),
-                ),
-                assign_local(
-                    bias,
-                    binary_i32(MirBinaryOp::BitAnd, copy_local(sign), copy_local(mask)),
-                ),
-                assign_local(
-                    adjusted,
-                    binary_i32(MirBinaryOp::Add, copy_local(new_x), copy_local(bias)),
-                ),
-                assign_local(
-                    result,
-                    binary_i32(MirBinaryOp::Shr, copy_local(adjusted), copy_local(new_n)),
-                ),
-            ]
+            signed_pow2_quotient_statements(
+                result,
+                new_x,
+                new_n,
+                SignedPow2QuotientTemps { mask, bias },
+            )
+            .map(Vec::from)
+            .ok_or_else(|| {
+                CompileError::new("internal error: overlapping signed quotient ladder locals")
+            })?
         }
     };
 

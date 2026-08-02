@@ -1591,6 +1591,7 @@ fn loop_global_value_hoist_rejects_pointer_loaded_from_global_memory() {
         },
         object: None,
         init: GlobalInit::Zero,
+        compiler_internal: false,
     });
     if let Err(err) = verify_mir_program(&program) {
         panic!("invalid pointer-load fixture: {err}");
@@ -13259,6 +13260,7 @@ fn i32_global(symbol: SymbolId) -> MirGlobal {
         ty: MirType::I32,
         object: None,
         init: GlobalInit::Zero,
+        compiler_internal: false,
     }
 }
 
@@ -13271,6 +13273,7 @@ fn i32_array_global(symbol: SymbolId, elements: usize) -> MirGlobal {
             dims: vec![elements],
         }),
         init: GlobalInit::Zero,
+        compiler_internal: false,
     }
 }
 

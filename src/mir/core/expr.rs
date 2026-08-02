@@ -295,6 +295,66 @@ pub fn assign_i32_binary(
     assign_local(destination, binary_i32(op, lhs, rhs))
 }
 
+/// Scratch locals for an exact signed division by a runtime power of two.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SignedPow2QuotientTemps {
+    pub(crate) mask: LocalId,
+    pub(crate) bias: LocalId,
+}
+
+/// Builds `value / (1 << shift)` with i32 truncation toward zero.
+///
+/// The caller must prove `1 <= shift <= 31`. `result` may alias `value`, but
+/// the shift and scratch locals must be distinct from every input/output whose
+/// value remains needed by the sequence.
+pub(crate) fn signed_pow2_quotient_statements(
+    result: LocalId,
+    value: LocalId,
+    shift: LocalId,
+    temps: SignedPow2QuotientTemps,
+) -> Option<[Statement; 6]> {
+    let SignedPow2QuotientTemps { mask, bias } = temps;
+    if mask == bias
+        || mask == shift
+        || bias == shift
+        || value == mask
+        || value == bias
+        || value == shift
+        || result == mask
+        || result == bias
+        || result == shift
+    {
+        return None;
+    }
+
+    // PERF: Six scalar ALU operations replace a signed runtime division. The
+    // bias converts arithmetic-shift floor semantics to i32 truncation toward
+    // zero; for the admitted shift range `value + bias` cannot overflow.
+    Some([
+        assign_i32_binary(mask, MirBinaryOp::Shl, const_i32(1), copy_local(shift)),
+        assign_i32_binary(mask, MirBinaryOp::Sub, copy_local(mask), const_i32(1)),
+        assign_i32_binary(bias, MirBinaryOp::Shr, copy_local(value), const_i32(31)),
+        assign_i32_binary(
+            bias,
+            MirBinaryOp::BitAnd,
+            copy_local(bias),
+            copy_local(mask),
+        ),
+        assign_i32_binary(
+            result,
+            MirBinaryOp::Add,
+            copy_local(value),
+            copy_local(bias),
+        ),
+        assign_i32_binary(
+            result,
+            MirBinaryOp::Shr,
+            copy_local(result),
+            copy_local(shift),
+        ),
+    ])
+}
+
 pub fn assign_i32_add_const(destination: LocalId, source: LocalId, amount: i32) -> Statement {
     assign_i32_binary(
         destination,

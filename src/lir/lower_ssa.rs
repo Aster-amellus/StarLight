@@ -30,6 +30,7 @@ pub fn lower_mir_ssa_to_lir(program: &MirSsaProgram) -> Result<LirProgram, Compi
                     GlobalInit::Zero => GlobalInit::Zero,
                     GlobalInit::ConstWords(words) => GlobalInit::ConstWords(words.clone()),
                 },
+                compiler_internal: global.compiler_internal,
             })
             .collect(),
         functions: program

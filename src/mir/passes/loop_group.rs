@@ -68,9 +68,18 @@ impl MirPass for LoopOptimizerPipeline {
         group.run(&mut loop_simplify::LoopSimplify)?;
         group.run(&mut loop_global::LoopGlobalValueHoist)?;
         group.run(&mut licm::LoopInvariantCodeMotion)?;
-        let state_recurrence_changed =
-            group.run(&mut loop_state_recurrence::LoopStateRecurrence)?;
-        if state_recurrence_changed {
+        let linear_state_recurrence_changed =
+            group.run(&mut loop_state_recurrence::LoopLinearStateRecurrence)?;
+        if linear_state_recurrence_changed {
+            // PERF: Linear summaries install a hidden power table and replace
+            // the loop CFG. Rebuild analyses before the exact-memory strategy
+            // so disjoint local and memory transitions can both be summarized.
+            run_scalar_cleanup(&mut group)?;
+            group.run(&mut loop_simplify::LoopSimplify)?;
+        }
+        let memory_state_recurrence_changed =
+            group.run(&mut loop_state_recurrence::LoopMemoryStateRecurrence)?;
+        if memory_state_recurrence_changed {
             // The summary peels one productive iteration and removes the old
             // backedge. Re-establish the scalar/loop boundary before later
             // structured transforms inspect the enclosing loop nest.

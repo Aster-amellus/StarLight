@@ -562,6 +562,7 @@ mod tests {
             ty: MirType::I32,
             object: None,
             init,
+            compiler_internal: false,
         }
     }
 

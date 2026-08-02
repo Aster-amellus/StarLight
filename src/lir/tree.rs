@@ -23,6 +23,7 @@ pub struct LirGlobal {
     pub ty: MirType,
     pub object: Option<MirObjectType>,
     pub init: GlobalInit,
+    pub compiler_internal: bool,
 }
 
 #[derive(Debug, Clone)]

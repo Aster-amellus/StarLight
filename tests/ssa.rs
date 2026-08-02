@@ -852,6 +852,7 @@ fn optimized_manual_load_dump(with_write: bool) -> String {
             ty: MirType::I32,
             object: None,
             init: GlobalInit::Zero,
+            compiler_internal: false,
         }],
         functions: vec![MirFunction {
             symbol: SymbolId::from_raw(0),
@@ -1017,6 +1018,7 @@ fn optimized_branch_write_load_dump() -> String {
             ty: MirType::I32,
             object: None,
             init: GlobalInit::Zero,
+            compiler_internal: false,
         }],
         functions: vec![MirFunction {
             symbol: SymbolId::from_raw(0),

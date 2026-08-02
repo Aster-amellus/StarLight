@@ -11,11 +11,13 @@ use crate::mir::core::expr::local_is_plain_scalar;
 use crate::mir::core::scalar_transfer::{ScalarBlockTransfer, ScalarValueId};
 use crate::mir::core::visit::{CopyLoadKind, visit_statement_copy_loads};
 use crate::mir::{
-    BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirType, Operand, Place, Rvalue, Statement,
+    BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirType, MirUnaryOp, Operand, Place, Rvalue,
+    Statement,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StateKey {
+    Local(LocalId),
     Memory(MemoryKey),
 }
 
@@ -32,6 +34,35 @@ pub struct LoopTransition {
     state_input: ScalarValueId,
     next: ScalarValueId,
     transfer: ScalarBlockTransfer,
+}
+
+enum LoopTransitionSetKind {
+    Local {
+        transfer: ScalarBlockTransfer,
+        roots: Vec<ScalarValueId>,
+    },
+    Memory(LoopTransition),
+}
+
+/// Ordered entry-to-next equations for every state carried by one loop body.
+///
+/// Discovery preserves statement order through [`ScalarBlockTransfer`].
+/// Consumers still own loop-boundary, observability, alias, and profitability
+/// proofs before replacing the original loop.
+pub(crate) struct LoopTransitionSet {
+    states: Vec<StateKey>,
+    kind: LoopTransitionSetKind,
+}
+
+/// A constant-coefficient wrapping-i32 vector transition.
+///
+/// The square matrix uses homogeneous coordinates: the final row preserves
+/// the implicit constant `1`. Matrix arithmetic is performed in the i32
+/// wrapping ring, matching RV64 `addw`/`mulw` behavior.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LinearTransition {
+    dimension: usize,
+    matrix: Vec<i32>,
 }
 
 /// A distance-one value flow through an affine pointer stream.
@@ -54,6 +85,334 @@ pub(crate) struct LoopMemoryStreamTransition {
     pub(crate) write_place: Place,
     pub(crate) write_statement: usize,
     pub(crate) stored_value: Operand,
+}
+
+impl LoopTransitionSet {
+    pub(crate) fn analyze_local_block(
+        function: &MirFunction,
+        block: BasicBlockId,
+        states: impl IntoIterator<Item = LocalId>,
+    ) -> Option<Self> {
+        let block = function.blocks.get(block)?;
+        let transfer = ScalarBlockTransfer::analyze(function, block)?;
+        let mut locals = states.into_iter().collect::<Vec<_>>();
+        locals.sort_by_key(|local| local.raw());
+        locals.dedup();
+        if !(2..=4).contains(&locals.len()) {
+            return None;
+        }
+        let roots = locals
+            .iter()
+            .map(|local| transfer.output(*local))
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            states: locals.iter().copied().map(StateKey::Local).collect(),
+            kind: LoopTransitionSetKind::Local { transfer, roots },
+        })
+    }
+
+    pub(crate) fn from_memory_transition(transition: LoopTransition) -> Self {
+        Self {
+            states: vec![transition.state.clone()],
+            kind: LoopTransitionSetKind::Memory(transition),
+        }
+    }
+
+    pub(crate) fn analyze_memory_block(
+        function: &MirFunction,
+        block: BasicBlockId,
+        alias: &AliasFacts,
+    ) -> Vec<Self> {
+        LoopTransition::analyze_block(function, block, alias)
+            .into_iter()
+            .map(Self::from_memory_transition)
+            .collect()
+    }
+
+    pub(crate) fn into_memory_transition(self) -> Option<LoopTransition> {
+        match self.kind {
+            LoopTransitionSetKind::Memory(transition) => Some(transition),
+            LoopTransitionSetKind::Local { .. } => None,
+        }
+    }
+}
+
+impl LinearTransition {
+    pub(crate) fn analyze(transitions: &LoopTransitionSet) -> Option<Self> {
+        let LoopTransitionSetKind::Local { transfer, roots } = &transitions.kind else {
+            return None;
+        };
+        let locals = transitions
+            .states
+            .iter()
+            .map(|state| match state {
+                StateKey::Local(local) => Some(*local),
+                StateKey::Memory(_) => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let dimension = locals.len();
+        let side = dimension.checked_add(1)?;
+        let cells = side.checked_mul(side)?;
+        let mut matrix = vec![0i32; cells];
+        let mut cache = HashMap::<ScalarValueId, Vec<i32>>::new();
+        for (row, root) in roots.iter().copied().enumerate() {
+            let coefficients = linearize_value(transfer, root, &locals, &mut cache, dimension)?;
+            matrix[row * side..(row + 1) * side].copy_from_slice(&coefficients);
+        }
+        matrix[dimension * side + dimension] = 1;
+        Some(Self { dimension, matrix })
+    }
+
+    pub(crate) const fn dimension(&self) -> usize {
+        self.dimension
+    }
+
+    pub(crate) fn table_key(&self) -> Vec<i32> {
+        self.matrix.clone()
+    }
+
+    /// Returns the state rows of `T^(2^bit)` for every positive i32 bit.
+    pub(crate) fn power_table_words(&self) -> Vec<u32> {
+        const I32_POSITIVE_BITS: usize = 31;
+        let side = self.dimension + 1;
+        let mut power = self.matrix.clone();
+        let mut words = Vec::with_capacity(I32_POSITIVE_BITS * self.dimension * side);
+        for _ in 0..I32_POSITIVE_BITS {
+            for row in 0..self.dimension {
+                words.extend(
+                    power[row * side..(row + 1) * side]
+                        .iter()
+                        .map(|value| *value as u32),
+                );
+            }
+            power = wrapping_matrix_product(&power, &power, side);
+        }
+        words
+    }
+}
+
+fn linearize_value(
+    transfer: &ScalarBlockTransfer,
+    value: ScalarValueId,
+    states: &[LocalId],
+    cache: &mut HashMap<ScalarValueId, Vec<i32>>,
+    dimension: usize,
+) -> Option<Vec<i32>> {
+    if let Some(coefficients) = cache.get(&value) {
+        return Some(coefficients.clone());
+    }
+    let mut coefficients = match transfer.value(value) {
+        crate::mir::core::scalar_transfer::ScalarValue::Input(local) => {
+            let mut coefficients = vec![0; dimension + 1];
+            let index = states.iter().position(|state| *state == local)?;
+            coefficients[index] = 1;
+            coefficients
+        }
+        crate::mir::core::scalar_transfer::ScalarValue::Const(constant) => {
+            let mut coefficients = vec![0; dimension + 1];
+            coefficients[dimension] = constant;
+            coefficients
+        }
+        crate::mir::core::scalar_transfer::ScalarValue::Unary { op, arg } => {
+            let coefficients = linearize_value(transfer, arg, states, cache, dimension)?;
+            match op {
+                MirUnaryOp::Pos => coefficients,
+                MirUnaryOp::Neg => coefficients.into_iter().map(i32::wrapping_neg).collect(),
+                MirUnaryOp::Not => return None,
+            }
+        }
+        crate::mir::core::scalar_transfer::ScalarValue::Binary { op, lhs, rhs } => {
+            let lhs = linearize_value(transfer, lhs, states, cache, dimension)?;
+            let rhs = linearize_value(transfer, rhs, states, cache, dimension)?;
+            match op {
+                MirBinaryOp::Add => combine_coefficients(lhs, rhs, i32::wrapping_add),
+                MirBinaryOp::Sub => combine_coefficients(lhs, rhs, i32::wrapping_sub),
+                MirBinaryOp::Mul => multiply_linear_coefficients(lhs, rhs, dimension)?,
+                _ => return None,
+            }
+        }
+        crate::mir::core::scalar_transfer::ScalarValue::MemoryInput
+        | crate::mir::core::scalar_transfer::ScalarValue::Select { .. } => return None,
+    };
+    if coefficients.len() != dimension + 1 {
+        return None;
+    }
+    cache.insert(value, coefficients.clone());
+    Some(std::mem::take(&mut coefficients))
+}
+
+fn combine_coefficients(lhs: Vec<i32>, rhs: Vec<i32>, combine: fn(i32, i32) -> i32) -> Vec<i32> {
+    lhs.into_iter()
+        .zip(rhs)
+        .map(|(lhs, rhs)| combine(lhs, rhs))
+        .collect()
+}
+
+fn multiply_linear_coefficients(
+    lhs: Vec<i32>,
+    rhs: Vec<i32>,
+    dimension: usize,
+) -> Option<Vec<i32>> {
+    let lhs_constant = lhs[..dimension].iter().all(|coefficient| *coefficient == 0);
+    let rhs_constant = rhs[..dimension].iter().all(|coefficient| *coefficient == 0);
+    match (lhs_constant, rhs_constant) {
+        (true, _) => Some(
+            rhs.into_iter()
+                .map(|coefficient| coefficient.wrapping_mul(lhs[dimension]))
+                .collect(),
+        ),
+        (_, true) => Some(
+            lhs.into_iter()
+                .map(|coefficient| coefficient.wrapping_mul(rhs[dimension]))
+                .collect(),
+        ),
+        (false, false) => None,
+    }
+}
+
+fn wrapping_matrix_product(lhs: &[i32], rhs: &[i32], side: usize) -> Vec<i32> {
+    let mut product = vec![0i32; side * side];
+    for row in 0..side {
+        for column in 0..side {
+            let mut cell = 0i32;
+            for inner in 0..side {
+                cell = cell
+                    .wrapping_add(lhs[row * side + inner].wrapping_mul(rhs[inner * side + column]));
+            }
+            product[row * side + column] = cell;
+        }
+    }
+    product
+}
+
+#[cfg(test)]
+mod linear_transition_tests {
+    use super::LinearTransition;
+
+    #[test]
+    fn power_table_uses_wrapping_i32_matrix_arithmetic() {
+        let transition = LinearTransition {
+            dimension: 2,
+            matrix: vec![i32::MAX, 0, 1, 0, 1, 0, 0, 0, 1],
+        };
+        let words = transition.power_table_words();
+
+        assert_eq!(
+            &words[..6],
+            &[i32::MAX as u32, 0, 1, 0, 1, 0],
+            "the first table row group is the original transition"
+        );
+        assert_eq!(
+            &words[6..12],
+            &[1, 0, i32::MIN as u32, 0, 1, 0],
+            "T^2 must wrap both multiplication and addition in the i32 ring"
+        );
+    }
+
+    #[test]
+    fn bit_scanned_power_table_matches_iterated_transition() {
+        let transition = LinearTransition {
+            dimension: 2,
+            matrix: vec![i32::MAX, -3, 17, 5, i32::MIN, -11, 0, 0, 1],
+        };
+        for iterations in [0, 1, 2, 3, 7, 31, 64, 127, 257] {
+            for initial in [[0, 0], [1, -1], [i32::MIN, i32::MAX]] {
+                assert_eq!(
+                    apply_power_table(&transition, initial, iterations),
+                    iterate_transition(&transition, initial, iterations),
+                    "iterations={iterations} initial={initial:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn power_table_matches_deterministic_random_counterexamples() {
+        let mut bits = 0x7c4a_7f9d_1234_5678_u64;
+        let mut next_i32 = || {
+            bits ^= bits << 13;
+            bits ^= bits >> 7;
+            bits ^= bits << 17;
+            bits as i32
+        };
+
+        for case in 0..256 {
+            let transition = LinearTransition {
+                dimension: 2,
+                matrix: vec![
+                    next_i32(),
+                    next_i32(),
+                    next_i32(),
+                    next_i32(),
+                    next_i32(),
+                    next_i32(),
+                    0,
+                    0,
+                    1,
+                ],
+            };
+            let initial = [next_i32(), next_i32()];
+            let iterations = (next_i32() as u32) & 1023;
+            assert_eq!(
+                apply_power_table(&transition, initial, iterations),
+                iterate_transition(&transition, initial, iterations),
+                "case={case} iterations={iterations} initial={initial:?}"
+            );
+        }
+    }
+
+    fn apply_power_table(
+        transition: &LinearTransition,
+        mut state: [i32; 2],
+        mut iterations: u32,
+    ) -> [i32; 2] {
+        let words = transition.power_table_words();
+        let row_words = transition.dimension + 1;
+        let power_words = transition.dimension * row_words;
+        let mut power = 0usize;
+        while iterations != 0 {
+            if iterations & 1 != 0 {
+                let old = state;
+                for row in 0..transition.dimension {
+                    let mut value = 0i32;
+                    for (column, input) in old.into_iter().enumerate() {
+                        value = value.wrapping_add(
+                            (words[power * power_words + row * row_words + column] as i32)
+                                .wrapping_mul(input),
+                        );
+                    }
+                    state[row] = value.wrapping_add(
+                        words[power * power_words + row * row_words + transition.dimension] as i32,
+                    );
+                }
+            }
+            iterations >>= 1;
+            power += 1;
+        }
+        state
+    }
+
+    fn iterate_transition(
+        transition: &LinearTransition,
+        mut state: [i32; 2],
+        iterations: u32,
+    ) -> [i32; 2] {
+        let row_words = transition.dimension + 1;
+        for _ in 0..iterations {
+            let old = state;
+            for row in 0..transition.dimension {
+                let mut value = 0i32;
+                for (column, input) in old.into_iter().enumerate() {
+                    value = value.wrapping_add(
+                        transition.matrix[row * row_words + column].wrapping_mul(input),
+                    );
+                }
+                state[row] =
+                    value.wrapping_add(transition.matrix[row * row_words + transition.dimension]);
+            }
+        }
+        state
+    }
 }
 
 impl LoopTransition {
@@ -111,7 +470,9 @@ impl LoopTransition {
         memory: &MemorySsaLite,
         natural_loop: &NaturalLoop,
     ) -> bool {
-        let StateKey::Memory(state) = &self.state;
+        let StateKey::Memory(state) = &self.state else {
+            return false;
+        };
         let mut reads = 0;
         let mut writes = 0;
         for block in &natural_loop.blocks {

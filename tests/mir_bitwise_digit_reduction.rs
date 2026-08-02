@@ -21,6 +21,156 @@ enum DigitOp {
 }
 
 #[test]
+fn signed_power_of_two_quotient_summary_matches_i32_edge_oracle() {
+    let values = [i32::MIN, -257, -17, -1, 0, 1, 17, 257, i32::MAX];
+    for divisor in [2i32, 4, 8, 16, 1 << 30] {
+        let shift = divisor.ilog2() as i32;
+        let zero_limit = (32 + shift - 1) / shift;
+        for rounds in [
+            i32::MIN,
+            -1,
+            0,
+            1,
+            zero_limit - 1,
+            zero_limit,
+            zero_limit + 1,
+            i32::MAX,
+        ] {
+            for value in values {
+                assert_eq!(
+                    quotient_reference(value, divisor, rounds),
+                    quotient_summary(value, divisor, rounds),
+                    "summary disagrees for value={value}, divisor={divisor}, rounds={rounds}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn collapses_two_nested_dynamic_power_of_two_quotient_loops() {
+    let mut program = prepare_program(TWO_DYNAMIC_QUOTIENTS_SOURCE);
+    let function = function_named(&program, "quotient_pair");
+    assert_eq!(natural_loop_count(function), 3);
+    let before_locals = function.locals.len();
+
+    let context = run_digit_reduction(&mut program);
+
+    assert_eq!(
+        context.stats.counter(PASS_NAME, "quotient_loops_collapsed"),
+        2
+    );
+    assert_eq!(context.stats.counter(PASS_NAME, "collapsed_loops"), 2);
+    let function = function_named(&program, "quotient_pair");
+    assert_eq!(natural_loop_count(function), 1);
+    assert_eq!(binary_op_count(function, MirBinaryOp::Div), 0);
+    assert_eq!(
+        function.locals.len(),
+        before_locals,
+        "the summary must reuse loop-private temporaries"
+    );
+    verify(&program, "two dynamic quotient summaries");
+}
+
+#[test]
+fn rejects_standalone_dynamic_quotient_loop_as_unprofitable() {
+    let mut program = prepare_program(STANDALONE_DYNAMIC_QUOTIENT_SOURCE);
+    let before = format!("{program:#?}");
+
+    let context = run_digit_reduction(&mut program);
+
+    assert_eq!(context.stats.counter(PASS_NAME, "collapsed_loops"), 0);
+    assert!(context.stats.counter(PASS_NAME, "rejected_profitability") >= 1);
+    assert_eq!(format!("{program:#?}"), before);
+    verify(&program, "standalone dynamic quotient rejection");
+}
+
+#[test]
+fn rejects_dynamic_divisor_and_additional_live_state() {
+    let mut program = prepare_program(UNSAFE_DYNAMIC_QUOTIENTS_SOURCE);
+    let before = format!("{program:#?}");
+
+    let context = run_digit_reduction(&mut program);
+
+    assert_eq!(context.stats.counter(PASS_NAME, "collapsed_loops"), 0);
+    assert!(context.stats.counter(PASS_NAME, "rejected_divisor") >= 1);
+    assert!(context.stats.counter(PASS_NAME, "rejected_live_out") >= 1);
+    assert_eq!(format!("{program:#?}"), before);
+    verify(&program, "unsafe dynamic quotient rejection");
+}
+
+#[test]
+fn rejects_address_exposed_dynamic_quotient_state() {
+    let mut program = prepare_program(TWO_DYNAMIC_QUOTIENTS_SOURCE);
+    let states = natural_loop_info(function_named(&program, "quotient_pair"))
+        .loops
+        .iter()
+        .filter_map(|natural_loop| {
+            let latch = natural_loop.unique_latch()?;
+            function_named(&program, "quotient_pair")
+                .blocks
+                .get(latch)?
+                .statements
+                .iter()
+                .find_map(|statement| {
+                    let Statement::Assign {
+                        rvalue:
+                            Rvalue::Binary {
+                                op: MirBinaryOp::Div,
+                                lhs: Operand::Copy(place),
+                                ..
+                            },
+                        ..
+                    } = statement
+                    else {
+                        return None;
+                    };
+                    let Place::Local(state) = place.as_ref() else {
+                        return None;
+                    };
+                    Some(*state)
+                })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(states.len(), 2);
+
+    let function = function_named_mut(&mut program, "quotient_pair");
+    let mut address_takes = Vec::with_capacity(states.len());
+    for state in states {
+        let pointer = function.locals.push(LocalDecl {
+            name: Some(".quotient.address".to_string()),
+            ty: MirType::Pointer {
+                pointee: ScalarType::I32,
+            },
+            object: None,
+            kind: LocalKind::Temp,
+        });
+        address_takes.push(Statement::Assign {
+            place: Place::Local(pointer),
+            rvalue: Rvalue::AddressOf(Place::Local(state)),
+        });
+    }
+    function
+        .blocks
+        .get_mut(function.entry)
+        .unwrap_or_else(|| panic!("missing quotient entry"))
+        .statements
+        .splice(0..0, address_takes);
+    verify(&program, "address-exposed dynamic quotient fixture");
+    let before = format!("{program:#?}");
+
+    let context = run_digit_reduction(&mut program);
+
+    assert_eq!(context.stats.counter(PASS_NAME, "collapsed_loops"), 0);
+    assert_eq!(
+        context.stats.counter(PASS_NAME, "rejected_address_taken"),
+        2
+    );
+    assert_eq!(format!("{program:#?}"), before);
+    verify(&program, "address-exposed dynamic quotient rejection");
+}
+
+#[test]
 fn collapses_fixed_trip_and_or_reductions() {
     // The edge grid is also the semantic oracle for the rewrite. In
     // particular, negative signed remainders never compare equal to +1, so a
@@ -343,6 +493,29 @@ fn digit_closed_form(lhs: i32, rhs: i32, rounds: usize, op: DigitOp) -> i32 {
     }
 }
 
+fn quotient_reference(mut value: i32, divisor: i32, rounds: i32) -> i32 {
+    let mut iteration = 0;
+    while iteration < rounds && value != 0 {
+        value /= divisor;
+        iteration += 1;
+    }
+    value
+}
+
+fn quotient_summary(value: i32, divisor: i32, rounds: i32) -> i32 {
+    if rounds <= 0 {
+        return value;
+    }
+    let radix_shift = divisor.ilog2() as i32;
+    let zero_limit = (32 + radix_shift - 1) / radix_shift;
+    if rounds >= zero_limit {
+        return 0;
+    }
+    let shift = (radix_shift * rounds) as u32;
+    let mask = ((1u32 << shift) - 1) as i32;
+    value.wrapping_add((value >> 31) & mask) >> shift
+}
+
 fn digit_xor_source(rounds: i32) -> String {
     format!(
         r#"
@@ -467,6 +640,80 @@ int digit_both(int a, int b) {
 
 int main() {
     return digit_both(17, 9);
+}
+"#;
+
+const TWO_DYNAMIC_QUOTIENTS_SOURCE: &str = r#"
+int quotient_pair(int seed, int rounds, int count) {
+    int total = 0;
+    int outer = 0;
+    while (outer < count) {
+        int first = seed + outer;
+        int first_round = 0;
+        while (first_round < rounds) {
+            first = first / 16;
+            first_round = first_round + 1;
+        }
+        int second = seed - outer;
+        int second_round = 0;
+        while (second_round < rounds) {
+            second = second / 4;
+            second_round = second_round + 1;
+        }
+        total = total + first + second;
+        outer = outer + 1;
+    }
+    return total;
+}
+
+int main() {
+    return quotient_pair(-257, 3, 5);
+}
+"#;
+
+const STANDALONE_DYNAMIC_QUOTIENT_SOURCE: &str = r#"
+int quotient_once(int value, int rounds) {
+    int iteration = 0;
+    while (iteration < rounds) {
+        value = value / 16;
+        iteration = iteration + 1;
+    }
+    return value;
+}
+
+int main() {
+    return quotient_once(-257, 3);
+}
+"#;
+
+const UNSAFE_DYNAMIC_QUOTIENTS_SOURCE: &str = r#"
+int unsafe_quotients(int value, int rounds, int divisor, int count) {
+    int total = 0;
+    int outer = 0;
+    while (outer < count) {
+        int dynamic_value = value;
+        int dynamic_round = 0;
+        while (dynamic_round < rounds) {
+            dynamic_value = dynamic_value / divisor;
+            dynamic_round = dynamic_round + 1;
+        }
+
+        int observed_value = value;
+        int checksum = 0;
+        int observed_round = 0;
+        while (observed_round < rounds) {
+            observed_value = observed_value / 16;
+            checksum = checksum + observed_round;
+            observed_round = observed_round + 1;
+        }
+        total = total + dynamic_value + observed_value + checksum;
+        outer = outer + 1;
+    }
+    return total;
+}
+
+int main() {
+    return unsafe_quotients(-257, 3, 16, 2);
 }
 "#;
 

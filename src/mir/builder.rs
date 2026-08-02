@@ -37,6 +37,7 @@ impl MirBuilder {
                         ty: MirType::from_hir(symbol.ty),
                         object: object_type(symbol),
                         init: global.init.clone(),
+                        compiler_internal: false,
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;

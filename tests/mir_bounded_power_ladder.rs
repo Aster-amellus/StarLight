@@ -233,7 +233,11 @@ fn signed_divide_ladder_uses_truncation_bias_and_matches_edge_oracle() {
 
     let function = function_named(&program, "divide_pow2");
     assert_eq!(function.blocks.len(), 3);
-    assert_eq!(function.locals.len(), 11);
+    assert_eq!(
+        function.locals.len(),
+        8,
+        "the shared quotient sequence needs only two scratch locals"
+    );
     assert_eq!(binary_op_count(function, MirBinaryOp::Div), 0);
     assert_eq!(binary_op_count(function, MirBinaryOp::Shl), 1);
     assert_eq!(binary_op_count(function, MirBinaryOp::Shr), 3);
