@@ -2,24 +2,28 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::error::CompileError;
 use crate::hir::symbol::SymbolId;
-use crate::mir::analysis::FunctionMemorySummaryAnalysis;
+use crate::mir::analysis::scev::ScevAnalysis;
+use crate::mir::analysis::{Cfg, DominatorTree, FunctionMemorySummaryAnalysis, LoopInfo};
+use crate::mir::core::expr::{operand_const_i32, operand_local};
 use crate::mir::core::liveness::{LoopTransformBudget, peak_register_pressure};
+use crate::mir::core::loop_shape::{LoopSimplifyForm, analyze_counted_loop};
 use crate::mir::core::visit::{
     PlaceContext, map_direct_global_operand_reads_in_statement,
-    map_direct_global_operand_reads_in_terminator, visit_statement_place_roots_mut,
-    visit_statement_places, visit_terminator_read_places,
+    map_direct_global_operand_reads_in_terminator, reaching_local_rvalue,
+    visit_statement_place_roots_mut, visit_statement_places, visit_terminator_read_places,
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::framework::{ChangeSet, PassInfo};
 use crate::mir::{
-    BasicBlock, LocalId, MirFunction, MirGlobal, MirProgram, MirType, Operand, Place, Rvalue,
-    Statement, Terminator,
+    BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, MirGlobal, MirProgram, MirType,
+    Operand, Place, Rvalue, Statement, Terminator,
 };
 
 pub struct RegionScalarPromotion;
 
 const MIN_DIRECT_ACCESSES: usize = 4;
+const MIN_LOOP_PROMOTION_TRIPS: i32 = 4;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct GlobalAccess {
@@ -37,6 +41,27 @@ impl GlobalAccess {
 #[derive(Debug, Clone, Copy)]
 struct Promotion {
     local: LocalId,
+}
+
+#[derive(Debug, Default)]
+struct LoopPromotionStats {
+    loops_seen: usize,
+    candidates_seen: usize,
+    rejected_control: usize,
+    rejected_profitability: usize,
+    rejected_call: usize,
+    rejected_pressure: usize,
+    promoted_globals: usize,
+}
+
+#[derive(Debug, Clone)]
+struct LoopPromotionCandidate {
+    symbol: SymbolId,
+    ty: MirType,
+    preheader: BasicBlockId,
+    blocks: HashSet<BasicBlockId>,
+    exits: Vec<BasicBlockId>,
+    static_accesses: usize,
 }
 
 impl MirPass for RegionScalarPromotion {
@@ -62,9 +87,18 @@ impl MirPass for RegionScalarPromotion {
 
         let mut promoted_globals = 0usize;
         let mut changed_functions = 0usize;
+        let mut loop_stats = LoopPromotionStats::default();
         for function in &mut program.functions {
-            let promoted =
+            let function_promoted =
                 promote_function(function, &memory_summaries, &scalar_globals, &exposed)?;
+            let loop_promoted = promote_loop_region(
+                function,
+                &memory_summaries,
+                &scalar_globals,
+                &exposed,
+                &mut loop_stats,
+            )?;
+            let promoted = function_promoted.saturating_add(loop_promoted);
             promoted_globals = promoted_globals.saturating_add(promoted);
             changed_functions += usize::from(promoted != 0);
         }
@@ -73,12 +107,256 @@ impl MirPass for RegionScalarPromotion {
             .inc(self.info().name, "promoted_globals", promoted_globals);
         ctx.stats
             .inc(self.info().name, "changed_functions", changed_functions);
+        ctx.stats
+            .inc(self.info().name, "loop_regions_seen", loop_stats.loops_seen);
+        ctx.stats.inc(
+            self.info().name,
+            "loop_candidates_seen",
+            loop_stats.candidates_seen,
+        );
+        ctx.stats.inc(
+            self.info().name,
+            "loop_rejected_control",
+            loop_stats.rejected_control,
+        );
+        ctx.stats.inc(
+            self.info().name,
+            "loop_rejected_profitability",
+            loop_stats.rejected_profitability,
+        );
+        ctx.stats.inc(
+            self.info().name,
+            "loop_rejected_call",
+            loop_stats.rejected_call,
+        );
+        ctx.stats.inc(
+            self.info().name,
+            "loop_rejected_pressure",
+            loop_stats.rejected_pressure,
+        );
+        ctx.stats.inc(
+            self.info().name,
+            "loop_promoted_globals",
+            loop_stats.promoted_globals,
+        );
         Ok(ChangeSet::memory()
             .union(ChangeSet::cfg())
             .union(ChangeSet::locals())
             .union(ChangeSet::scalar_values())
             .preserved_if(changed_functions != 0))
     }
+}
+
+fn promote_loop_region(
+    function: &mut MirFunction,
+    memory_summaries: &FunctionMemorySummaryAnalysis,
+    scalar_globals: &BTreeMap<SymbolId, MirType>,
+    exposed: &BTreeSet<SymbolId>,
+    stats: &mut LoopPromotionStats,
+) -> Result<usize, CompileError> {
+    if scalar_globals
+        .iter()
+        .all(|(symbol, ty)| *ty != MirType::I32 || exposed.contains(symbol))
+    {
+        return Ok(0);
+    }
+
+    let cfg = Cfg::new(function);
+    let doms = DominatorTree::new(function, &cfg);
+    let loops = LoopInfo::new(function, &cfg, &doms);
+    let scev = ScevAnalysis::new_with_loop_info(function, &cfg, &loops);
+    let mut best = None::<LoopPromotionCandidate>;
+
+    for natural_loop in &loops.loops {
+        stats.loops_seen = stats.loops_seen.saturating_add(1);
+        let Some(form) = LoopSimplifyForm::analyze(function, &cfg, natural_loop) else {
+            stats.rejected_control = stats.rejected_control.saturating_add(1);
+            continue;
+        };
+        if form.dedicated_exits().is_empty()
+            || natural_loop.blocks.iter().any(|block_id| {
+                function.blocks.get(*block_id).is_none_or(|block| {
+                    matches!(
+                        block.terminator,
+                        Terminator::Return(_) | Terminator::Unreachable
+                    )
+                })
+            })
+        {
+            stats.rejected_control = stats.rejected_control.saturating_add(1);
+            continue;
+        }
+
+        let blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
+        let accesses = direct_global_accesses_in_blocks(function, &blocks)?;
+        for (symbol, access) in accesses {
+            if scalar_globals.get(&symbol) != Some(&MirType::I32)
+                || exposed.contains(&symbol)
+                || access.unsupported_write
+                || access.reads == 0
+                || access.writes == 0
+            {
+                continue;
+            }
+            stats.candidates_seen = stats.candidates_seen.saturating_add(1);
+
+            let repeated = access.total() >= MIN_DIRECT_ACCESSES
+                || analyze_counted_loop(function, &cfg, natural_loop, &scev).is_some_and(
+                    |counted| {
+                        counted.has_zero_start_unit_step()
+                            && counted.predicate == MirBinaryOp::Lt
+                            && resolve_preheader_i32_constant(
+                                function,
+                                counted.preheader,
+                                &counted.bound,
+                            )
+                            .is_some_and(|bound| bound >= MIN_LOOP_PROMOTION_TRIPS)
+                    },
+                );
+            if !repeated {
+                stats.rejected_profitability = stats.rejected_profitability.saturating_add(1);
+                continue;
+            }
+            // The boundary load is appended before the preheader terminator.
+            // A call that writes the state there would make the cached value
+            // stale before the first loop iteration.
+            if function.blocks.get(form.preheader()).is_none_or(|block| {
+                matches!(
+                    block.terminator,
+                    Terminator::Call { callee, .. }
+                        if call_may_write_global(memory_summaries, callee, symbol)
+                )
+            }) {
+                stats.rejected_call = stats.rejected_call.saturating_add(1);
+                continue;
+            }
+            if blocks.iter().any(|block_id| {
+                function.blocks.get(*block_id).is_none_or(|block| {
+                    matches!(
+                        block.terminator,
+                        Terminator::Call { callee, .. }
+                            if call_may_access_global(memory_summaries, callee, symbol)
+                    )
+                })
+            }) {
+                stats.rejected_call = stats.rejected_call.saturating_add(1);
+                continue;
+            }
+
+            let pressure = peak_register_pressure(function, &cfg, &blocks);
+            if !LoopTransformBudget::integer(1).admits(pressure) {
+                stats.rejected_pressure = stats.rejected_pressure.saturating_add(1);
+                continue;
+            }
+
+            let candidate = LoopPromotionCandidate {
+                symbol,
+                ty: MirType::I32,
+                preheader: form.preheader(),
+                blocks: blocks.clone(),
+                exits: form.dedicated_exits().to_vec(),
+                static_accesses: access.total(),
+            };
+            let replaces_best = best.as_ref().is_none_or(|current| {
+                (
+                    candidate.static_accesses,
+                    usize::MAX - candidate.blocks.len(),
+                ) > (current.static_accesses, usize::MAX - current.blocks.len())
+            });
+            if replaces_best {
+                best = Some(candidate);
+            }
+        }
+    }
+
+    let Some(candidate) = best else {
+        return Ok(0);
+    };
+    rewrite_loop_region(function, &candidate)?;
+    stats.promoted_globals = stats.promoted_globals.saturating_add(1);
+    Ok(1)
+}
+
+fn resolve_preheader_i32_constant(
+    function: &MirFunction,
+    preheader: BasicBlockId,
+    operand: &Operand,
+) -> Option<i32> {
+    if let Some(value) = operand_const_i32(operand) {
+        return Some(value);
+    }
+    let block = function.blocks.get(preheader)?;
+    let mut local = operand_local(operand)?;
+    let mut before = block.statements.len();
+    loop {
+        let (definition, rvalue) = reaching_local_rvalue(block, local, before)?;
+        let Rvalue::Use(value) = rvalue else {
+            return None;
+        };
+        if let Some(value) = operand_const_i32(value) {
+            return Some(value);
+        }
+        local = operand_local(value)?;
+        before = definition;
+    }
+}
+
+fn rewrite_loop_region(
+    function: &mut MirFunction,
+    candidate: &LoopPromotionCandidate,
+) -> Result<(), CompileError> {
+    let local = function.push_named_temp(
+        format!(".region.loop.global.{}", candidate.symbol.raw()),
+        candidate.ty,
+    );
+    let promotions = BTreeMap::from([(candidate.symbol, Promotion { local })]);
+
+    let preheader = function
+        .blocks
+        .get_mut(candidate.preheader)
+        .ok_or_else(|| {
+            CompileError::new("internal error: missing loop scalar-promotion preheader")
+        })?;
+    preheader.statements.push(Statement::Assign {
+        place: Place::Local(local),
+        rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Global(candidate.symbol)))),
+    });
+
+    for block_id in &candidate.blocks {
+        let block = function.blocks.get_mut(*block_id).ok_or_else(|| {
+            CompileError::new("internal error: missing loop scalar-promotion block")
+        })?;
+        for statement in &mut block.statements {
+            map_direct_global_operand_reads_in_statement(statement, &mut |symbol| {
+                promotions.get(&symbol).map(|promotion| promotion.local)
+            });
+            visit_statement_place_roots_mut(statement, &mut |place, _| {
+                replace_direct_global(place, &promotions);
+            });
+        }
+        map_direct_global_operand_reads_in_terminator(&mut block.terminator, &mut |symbol| {
+            promotions.get(&symbol).map(|promotion| promotion.local)
+        });
+    }
+
+    for exit in &candidate.exits {
+        let block = function.blocks.get_mut(*exit).ok_or_else(|| {
+            CompileError::new("internal error: missing loop scalar-promotion exit")
+        })?;
+        // PERF: The exact scalar state is loaded once before the closed loop
+        // and written once on each dedicated exit. The profitability gate
+        // requires either four static accesses or at least four proven trips,
+        // replacing at least one hot load/store pair without extending the
+        // local through unrelated high-pressure regions.
+        block.statements.insert(
+            0,
+            Statement::Assign {
+                place: Place::Global(candidate.symbol),
+                rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(local)))),
+            },
+        );
+    }
+    Ok(())
 }
 
 fn scalar_global(global: &MirGlobal) -> Option<(SymbolId, MirType)> {
@@ -244,40 +522,61 @@ fn promote_function(
 fn direct_global_accesses(function: &MirFunction) -> BTreeMap<SymbolId, GlobalAccess> {
     let mut accesses = BTreeMap::<SymbolId, GlobalAccess>::new();
     for (_, block) in function.blocks.iter() {
-        for statement in &block.statements {
-            visit_statement_places(statement, &mut |place, context| {
-                let Place::Global(symbol) = place else {
-                    return;
-                };
-                let access = accesses.entry(*symbol).or_default();
-                match context {
-                    PlaceContext::Value => access.reads = access.reads.saturating_add(1),
-                    PlaceContext::WriteTarget => {
-                        access.writes = access.writes.saturating_add(1);
-                        if matches!(statement, Statement::ZeroInit { .. }) {
-                            access.unsupported_write = true;
-                        }
-                    }
-                }
-            });
-        }
-        visit_terminator_read_places(&block.terminator, &mut |place| {
-            if let Place::Global(symbol) = place {
-                let access = accesses.entry(*symbol).or_default();
-                access.reads = access.reads.saturating_add(1);
-            }
-        });
-        if let Terminator::Call {
-            destination: Some(Place::Global(symbol)),
-            ..
-        } = &block.terminator
-        {
-            let access = accesses.entry(*symbol).or_default();
-            access.writes = access.writes.saturating_add(1);
-            access.unsupported_write = true;
-        }
+        record_direct_global_accesses(block, &mut accesses);
     }
     accesses
+}
+
+fn direct_global_accesses_in_blocks(
+    function: &MirFunction,
+    blocks: &HashSet<BasicBlockId>,
+) -> Result<BTreeMap<SymbolId, GlobalAccess>, CompileError> {
+    let mut accesses = BTreeMap::<SymbolId, GlobalAccess>::new();
+    for block_id in blocks {
+        let block = function.blocks.get(*block_id).ok_or_else(|| {
+            CompileError::new("internal error: missing scalar-promotion loop block")
+        })?;
+        record_direct_global_accesses(block, &mut accesses);
+    }
+    Ok(accesses)
+}
+
+fn record_direct_global_accesses(
+    block: &BasicBlock,
+    accesses: &mut BTreeMap<SymbolId, GlobalAccess>,
+) {
+    for statement in &block.statements {
+        visit_statement_places(statement, &mut |place, context| {
+            let Place::Global(symbol) = place else {
+                return;
+            };
+            let access = accesses.entry(*symbol).or_default();
+            match context {
+                PlaceContext::Value => access.reads = access.reads.saturating_add(1),
+                PlaceContext::WriteTarget => {
+                    access.writes = access.writes.saturating_add(1);
+                    if matches!(statement, Statement::ZeroInit { .. }) {
+                        access.unsupported_write = true;
+                    }
+                }
+            }
+        });
+    }
+    visit_terminator_read_places(&block.terminator, &mut |place| {
+        if let Place::Global(symbol) = place {
+            let access = accesses.entry(*symbol).or_default();
+            access.reads = access.reads.saturating_add(1);
+        }
+    });
+    if let Terminator::Call {
+        destination: Some(Place::Global(symbol)),
+        ..
+    } = &block.terminator
+    {
+        let access = accesses.entry(*symbol).or_default();
+        access.writes = access.writes.saturating_add(1);
+        access.unsupported_write = true;
+    }
 }
 
 fn replace_direct_global(place: &mut Place, promotions: &BTreeMap<SymbolId, Promotion>) {

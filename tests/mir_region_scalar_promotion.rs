@@ -2,6 +2,8 @@
 
 use starlight_compiler::build_mir;
 use starlight_compiler::hir::ScalarType;
+use starlight_compiler::mir::analysis::{Cfg, DominatorTree, LoopInfo};
+use starlight_compiler::mir::core::loop_shape::LoopSimplifyForm;
 use starlight_compiler::mir::passes::region_scalar_promotion::RegionScalarPromotion;
 use starlight_compiler::mir::{
     LocalDecl, LocalKind, MirPass, MirType, Operand, Place, Rvalue, Statement, Terminator,
@@ -226,7 +228,7 @@ fn region_scalar_promotion_rejects_address_exposed_global() {
         declaration
             .name
             .as_deref()
-            .is_some_and(|name| name.starts_with(".region.global."))
+            .is_some_and(|name| name.starts_with(".region."))
     }));
 }
 
@@ -547,4 +549,262 @@ int main() {
                 )
             })
     );
+}
+
+#[test]
+fn region_scalar_promotion_promotes_one_read_one_write_loop_region() {
+    let mut program = build_mir(
+        r#"
+int state;
+
+int main() {
+    state = getint();
+    int i = 0;
+    while (i < 64) {
+        state = state + i;
+        i = i + 1;
+    }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let state = program.globals[0].symbol;
+
+    RegionScalarPromotion.run(&mut program).unwrap();
+    verify_mir_program(&program).unwrap();
+
+    let function = &program.functions[0];
+    assert!(function.locals.iter().any(|(_, declaration)| {
+        declaration
+            .name
+            .as_deref()
+            .is_some_and(|name| name.starts_with(".region.loop.global."))
+    }));
+    assert!(function.blocks.iter().any(|(_, block)| {
+        block.statements.iter().any(|statement| {
+            matches!(
+                statement,
+                Statement::Assign {
+                    rvalue: Rvalue::Use(Operand::Copy(place)),
+                    ..
+                } if place.as_ref() == &Place::Global(state)
+            )
+        })
+    }));
+    assert!(function.blocks.iter().any(|(_, block)| {
+        block.statements.iter().any(|statement| {
+            matches!(
+                statement,
+                Statement::Assign {
+                    place: Place::Global(symbol),
+                    ..
+                } if *symbol == state
+            )
+        })
+    }));
+}
+
+#[test]
+fn region_scalar_promotion_rejects_loop_observed_by_call() {
+    let mut program = build_mir(
+        r#"
+int state;
+
+void observe() {
+    putint(state);
+}
+
+int main() {
+    state = 1;
+    int i = 0;
+    while (i < 64) {
+        state = state + i;
+        observe();
+        i = i + 1;
+    }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    RegionScalarPromotion.run(&mut program).unwrap();
+    verify_mir_program(&program).unwrap();
+
+    let main = program
+        .functions
+        .iter()
+        .find(|function| {
+            program
+                .symbols
+                .get(function.symbol)
+                .is_some_and(|symbol| symbol.name == "main")
+        })
+        .expect("missing main");
+    assert!(!main.locals.iter().any(|(_, declaration)| {
+        declaration
+            .name
+            .as_deref()
+            .is_some_and(|name| name.starts_with(".region.loop.global."))
+    }));
+}
+
+#[test]
+fn region_scalar_promotion_rejects_preheader_call_that_writes_global() {
+    let mut program = build_mir(
+        r#"
+int state;
+
+void reset_state() {
+    state = 7;
+}
+
+int main() {
+    state = 1;
+    int i = 0;
+    while (i < 64) {
+        state = state + i;
+        i = i + 1;
+    }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let reset_state = program
+        .functions
+        .iter()
+        .find(|function| {
+            program
+                .symbols
+                .get(function.symbol)
+                .is_some_and(|symbol| symbol.name == "reset_state")
+        })
+        .expect("missing reset_state")
+        .symbol;
+    let main_index = program
+        .functions
+        .iter()
+        .position(|function| {
+            program
+                .symbols
+                .get(function.symbol)
+                .is_some_and(|symbol| symbol.name == "main")
+        })
+        .expect("missing main");
+    let main = &mut program.functions[main_index];
+    let cfg = Cfg::new(main);
+    let dominators = DominatorTree::new(main, &cfg);
+    let loops = LoopInfo::new(main, &cfg, &dominators);
+    let form = loops
+        .loops
+        .iter()
+        .find_map(|natural_loop| LoopSimplifyForm::analyze(main, &cfg, natural_loop))
+        .expect("missing simplified loop");
+    let preheader = main
+        .blocks
+        .get_mut(form.preheader())
+        .expect("missing preheader");
+    let Terminator::Goto(target) = preheader.terminator else {
+        panic!("expected goto preheader");
+    };
+    preheader.terminator = Terminator::Call {
+        callee: reset_state,
+        args: Vec::new(),
+        destination: None,
+        target,
+    };
+
+    RegionScalarPromotion.run(&mut program).unwrap();
+    verify_mir_program(&program).unwrap();
+
+    let main = program
+        .functions
+        .iter()
+        .find(|function| {
+            program
+                .symbols
+                .get(function.symbol)
+                .is_some_and(|symbol| symbol.name == "main")
+        })
+        .expect("missing main");
+    assert!(!main.locals.iter().any(|(_, declaration)| {
+        declaration
+            .name
+            .as_deref()
+            .is_some_and(|name| name.starts_with(".region.loop.global."))
+    }));
+}
+
+#[test]
+fn region_scalar_promotion_rejects_short_loop_region() {
+    let mut program = build_mir(
+        r#"
+int state;
+
+int main() {
+    state = 1;
+    int i = 0;
+    while (i < 1) {
+        state = state + i;
+        i = i + 1;
+    }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    RegionScalarPromotion.run(&mut program).unwrap();
+    verify_mir_program(&program).unwrap();
+
+    let function = &program.functions[0];
+    assert!(!function.locals.iter().any(|(_, declaration)| {
+        declaration
+            .name
+            .as_deref()
+            .is_some_and(|name| name.starts_with(".region.loop.global."))
+    }));
+}
+
+#[test]
+fn region_scalar_promotion_rejects_loop_region_over_pressure_limit() {
+    let mut program = build_mir(
+        r#"
+int state;
+
+int main() {
+    state = 1;
+    int a00 = getint(); int a01 = getint(); int a02 = getint();
+    int a03 = getint(); int a04 = getint(); int a05 = getint();
+    int a06 = getint(); int a07 = getint(); int a08 = getint();
+    int a09 = getint(); int a10 = getint(); int a11 = getint();
+    int a12 = getint(); int a13 = getint(); int a14 = getint();
+    int a15 = getint(); int a16 = getint(); int a17 = getint();
+    int a18 = getint(); int a19 = getint(); int a20 = getint();
+    int i = 0;
+    while (i < 64) {
+        state = state + i;
+        i = i + 1;
+    }
+    return state + a00 + a01 + a02 + a03 + a04 + a05 + a06
+        + a07 + a08 + a09 + a10 + a11 + a12 + a13 + a14
+        + a15 + a16 + a17 + a18 + a19 + a20;
+}
+"#,
+    )
+    .unwrap();
+
+    RegionScalarPromotion.run(&mut program).unwrap();
+    verify_mir_program(&program).unwrap();
+
+    let function = &program.functions[0];
+    assert!(!function.locals.iter().any(|(_, declaration)| {
+        declaration
+            .name
+            .as_deref()
+            .is_some_and(|name| name.starts_with(".region.loop.global."))
+    }));
 }
