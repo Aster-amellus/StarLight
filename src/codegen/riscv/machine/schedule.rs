@@ -8,7 +8,17 @@ use super::{
 pub struct MachineScheduleStats {
     pub loads_hoisted: usize,
     pub load_use_gaps_filled: usize,
+    pub late_load_use_gaps_filled: usize,
 }
+
+// PERF: The target cost model values two independent integer issue slots
+// between a load and its first consumer. Keep this target-wide and bounded:
+// moving farther grows live ranges without another modeled latency benefit.
+const MAX_LOAD_USE_GAP: usize = 2;
+
+// PERF: Keep the post-RA search bounded. The longest admitted steady-state
+// shape has one pointer update behind four independent FP lanes and stores.
+const MAX_LATE_FILLER_LOOKAHEAD: usize = 24;
 
 pub fn schedule_machine_function(function: &mut MachineFunction) -> MachineScheduleStats {
     let mut stats = MachineScheduleStats::default();
@@ -32,24 +42,188 @@ pub fn schedule_machine_function(function: &mut MachineFunction) -> MachineSched
 
         let mut index = 0usize;
         while index + 2 < block.insts.len() {
-            if can_fill_load_use_gap(
-                &block.insts[index],
-                &block.insts[index + 1],
-                &block.insts[index + 2],
-            ) {
-                // PERF: Pull one independent integer instruction into an
-                // immediate load-use gap. On BOOM this gives the load one more
-                // issue slot to complete without changing instruction count;
-                // the one-instruction bound limits live-range growth.
-                block.insts.swap(index + 1, index + 2);
-                stats.load_use_gaps_filled += 1;
-                index += 3;
-            } else {
-                index += 1;
-            }
+            let filled = fill_load_use_gap(&mut block.insts, index);
+            stats.load_use_gaps_filled += filled;
+            let late_filled = fill_late_physical_self_updates(&mut block.insts, index);
+            stats.late_load_use_gaps_filled += late_filled;
+            index += filled.saturating_add(late_filled).saturating_add(1);
         }
     }
     stats
+}
+
+fn fill_late_physical_self_updates(insts: &mut [MachineInst], load_index: usize) -> usize {
+    let Some(load) = insts.get(load_index) else {
+        return 0;
+    };
+    if !is_ordinary_load(load) || !has_only_physical_registers(load) {
+        return 0;
+    }
+    let load_access = reg_access(load);
+    let Some(mut use_index) = first_dependent_use(insts, load_index, &load_access.defs) else {
+        return 0;
+    };
+    let mut filled = 0usize;
+    while use_index.saturating_sub(load_index + 1) < MAX_LOAD_USE_GAP {
+        let search_end = insts
+            .len()
+            .min(use_index.saturating_add(MAX_LATE_FILLER_LOOKAHEAD + 1));
+        let Some(candidate_index) = ((use_index + 1)..search_end).find(|candidate_index| {
+            let candidate = &insts[*candidate_index];
+            is_physical_self_update(candidate)
+                && independent_of_load_result(candidate, &load_access)
+                && insts[use_index..*candidate_index]
+                    .iter()
+                    .all(|crossed| can_cross_late_filler(crossed, candidate))
+        }) else {
+            break;
+        };
+
+        // PERF: Post-RA self-updates cannot raise register pressure. Moving one
+        // after the old value's last use fills an exposed load-use slot while
+        // preserving every memory/FP instruction's relative order. Full typed
+        // RAW/WAR/WAW checks above reject an old-address use or fixed boundary.
+        insts[use_index..=candidate_index].rotate_right(1);
+        filled += 1;
+        use_index += 1;
+    }
+    filled
+}
+
+fn first_dependent_use(
+    insts: &[MachineInst],
+    load_index: usize,
+    load_defs: &[MachineReg],
+) -> Option<usize> {
+    let search_end = insts.len().min(load_index + MAX_LOAD_USE_GAP + 2);
+    for (index, inst) in insts
+        .iter()
+        .enumerate()
+        .take(search_end)
+        .skip(load_index + 1)
+    {
+        if !can_be_in_late_filler_region(inst) {
+            return None;
+        }
+        let access = reg_access(inst);
+        if !disjoint(load_defs, &access.uses) {
+            return Some(index);
+        }
+        if !disjoint(load_defs, &access.defs) {
+            return None;
+        }
+    }
+    None
+}
+
+fn independent_of_load_result(candidate: &MachineInst, load_access: &RegAccess) -> bool {
+    let candidate_access = reg_access(candidate);
+    disjoint(&load_access.defs, &candidate_access.uses)
+        && disjoint(&load_access.defs, &candidate_access.defs)
+}
+
+fn is_physical_self_update(inst: &MachineInst) -> bool {
+    if !inst.implicit_uses.is_empty() || !inst.implicit_defs.is_empty() {
+        return false;
+    }
+    if !matches!(
+        inst.opcode,
+        MachineOpcode::Rv(super::RvOpcode::Addi | super::RvOpcode::Addiw)
+    ) {
+        return false;
+    }
+    let [
+        MachineOperand::Reg(MachineReg::Phys(destination)),
+        MachineOperand::Reg(MachineReg::Phys(source)),
+        MachineOperand::Imm(_),
+    ] = inst.operands.as_slice()
+    else {
+        return false;
+    };
+    destination == source && super::target::INT_ALLOCATABLE_GREEDY.contains(destination)
+}
+
+fn can_cross_late_filler(crossed: &MachineInst, candidate: &MachineInst) -> bool {
+    can_be_in_late_filler_region(crossed) && can_swap_independent(candidate, crossed)
+}
+
+fn can_be_in_late_filler_region(inst: &MachineInst) -> bool {
+    if !inst.implicit_uses.is_empty()
+        || !inst.implicit_defs.is_empty()
+        || !has_only_physical_registers(inst)
+    {
+        return false;
+    }
+
+    matches!(
+        inst.opcode,
+        MachineOpcode::Rv(opcode)
+            if matches!(
+                opcode.profile(),
+                OperandProfile::R { .. }
+                    | OperandProfile::R4 { .. }
+                    | OperandProfile::I { .. }
+                    | OperandProfile::Unary { .. }
+                    | OperandProfile::Load { .. }
+                    | OperandProfile::Store { .. }
+            )
+    ) || matches!(
+        inst.opcode,
+        MachineOpcode::Pseudo(
+            PseudoOpcode::Copy
+                | PseudoOpcode::LoadImm
+                | PseudoOpcode::LoadAddress
+                | PseudoOpcode::FrameAddress
+                | PseudoOpcode::SpillLoad
+                | PseudoOpcode::SpillStore
+        )
+    )
+}
+
+fn has_only_physical_registers(inst: &MachineInst) -> bool {
+    inst.operands
+        .iter()
+        .all(|operand| !matches!(operand, MachineOperand::Reg(MachineReg::Virt(_))))
+}
+
+fn fill_load_use_gap(insts: &mut [MachineInst], load_index: usize) -> usize {
+    let (load_access, use_access) = {
+        let Some(use_inst) = insts.get(load_index + 1) else {
+            return 0;
+        };
+        let Some(load) = insts.get(load_index) else {
+            return 0;
+        };
+        if !is_schedulable_load(load) || !is_simple_reorderable_inst(use_inst) {
+            return 0;
+        }
+        (reg_access(load), reg_access(use_inst))
+    };
+    if disjoint(&load_access.defs, &use_access.uses) {
+        return 0;
+    }
+
+    let mut filled = 0usize;
+    while filled < MAX_LOAD_USE_GAP {
+        let current_use = load_index + 1 + filled;
+        let candidate_index = current_use + 1;
+        let can_move = {
+            let Some(candidate) = insts.get(candidate_index) else {
+                break;
+            };
+            let candidate_access = reg_access(candidate);
+            // Another consumer of the load is legal to move, but it cannot
+            // hide that load's latency and therefore fails profitability.
+            disjoint(&load_access.defs, &candidate_access.uses)
+                && can_fill_load_use_gap(&insts[load_index], &insts[current_use], candidate)
+        };
+        if !can_move {
+            break;
+        }
+        insts.swap(current_use, candidate_index);
+        filled += 1;
+    }
+    filled
 }
 
 fn can_fill_load_use_gap(

@@ -330,6 +330,263 @@ fn machine_scheduler_fills_load_use_gap_with_independent_copy() {
 }
 
 #[test]
+fn machine_scheduler_fills_two_load_use_slots_without_reordering_candidates() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    let address = function.add_vreg(RegClass::Int, None, Some("address".to_string()));
+    let loaded = function.add_vreg(RegClass::Int, None, Some("loaded".to_string()));
+    let addend = function.add_vreg(RegClass::Int, None, Some("addend".to_string()));
+    let result = function.add_vreg(RegClass::Int, None, Some("result".to_string()));
+    let first_src = function.add_vreg(RegClass::Int, None, Some("first.src".to_string()));
+    let first_dst = function.add_vreg(RegClass::Int, None, Some("first.dst".to_string()));
+    let second_src = function.add_vreg(RegClass::Int, None, Some("second.src".to_string()));
+    let second_dst = function.add_vreg(RegClass::Int, None, Some("second.dst".to_string()));
+    function.append_inst(entry, load_word(loaded, address));
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(result)),
+                MachineOperand::reg(MachineReg::virt(loaded)),
+                MachineOperand::reg(MachineReg::virt(addend)),
+            ],
+        ),
+    );
+    function.append_inst(entry, machine_copy(first_dst, first_src));
+    function.append_inst(entry, machine_copy(second_dst, second_src));
+
+    let stats = schedule_machine_function(&mut function);
+    let insts = &function.blocks.get(entry).unwrap().insts;
+    assert_eq!(stats.load_use_gaps_filled, 2);
+    assert_eq!(insts[0], load_word(loaded, address));
+    assert_eq!(insts[1], machine_copy(first_dst, first_src));
+    assert_eq!(insts[2], machine_copy(second_dst, second_src));
+    assert_eq!(insts[3].opcode, MachineOpcode::Rv(RvOpcode::Addw));
+}
+
+#[test]
+fn machine_scheduler_moves_late_physical_self_update_into_load_use_gap() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Lw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(T0)),
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::imm(0),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Mulw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(T1)),
+                MachineOperand::reg(MachineReg::phys(T0)),
+                MachineOperand::reg(MachineReg::phys(A1)),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Sw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(T1)),
+                MachineOperand::reg(MachineReg::phys(A2)),
+                MachineOperand::imm(0),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addi),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::imm(4),
+            ],
+        ),
+    );
+
+    let stats = schedule_machine_function(&mut function);
+    let insts = &function.blocks.get(entry).unwrap().insts;
+    assert_eq!(stats.late_load_use_gaps_filled, 1);
+    assert_eq!(insts[0].opcode, MachineOpcode::Rv(RvOpcode::Lw));
+    assert_eq!(insts[1].opcode, MachineOpcode::Rv(RvOpcode::Addi));
+    assert_eq!(insts[2].opcode, MachineOpcode::Rv(RvOpcode::Mulw));
+    assert_eq!(insts[3].opcode, MachineOpcode::Rv(RvOpcode::Sw));
+    assert_eq!(
+        schedule_machine_function(&mut function).late_load_use_gaps_filled,
+        0
+    );
+}
+
+#[test]
+fn machine_scheduler_keeps_late_update_after_old_address_use() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Lw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(T0)),
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::imm(0),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Mulw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(T1)),
+                MachineOperand::reg(MachineReg::phys(T0)),
+                MachineOperand::reg(MachineReg::phys(A1)),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Sw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(T1)),
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::imm(0),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addi),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::imm(4),
+            ],
+        ),
+    );
+
+    let stats = schedule_machine_function(&mut function);
+    let insts = &function.blocks.get(entry).unwrap().insts;
+    assert_eq!(stats.late_load_use_gaps_filled, 0);
+    assert_eq!(insts[1].opcode, MachineOpcode::Rv(RvOpcode::Mulw));
+    assert_eq!(insts[2].opcode, MachineOpcode::Rv(RvOpcode::Sw));
+    assert_eq!(insts[3].opcode, MachineOpcode::Rv(RvOpcode::Addi));
+}
+
+#[test]
+fn machine_scheduler_keeps_late_update_after_fence() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Lw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(T0)),
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::imm(0),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Mulw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(T1)),
+                MachineOperand::reg(MachineReg::phys(T0)),
+                MachineOperand::reg(MachineReg::phys(A1)),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(MachineOpcode::Rv(RvOpcode::Fence), Vec::new()),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addi),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::imm(4),
+            ],
+        ),
+    );
+
+    let stats = schedule_machine_function(&mut function);
+    let insts = &function.blocks.get(entry).unwrap().insts;
+    assert_eq!(stats.late_load_use_gaps_filled, 0);
+    assert_eq!(insts[1].opcode, MachineOpcode::Rv(RvOpcode::Mulw));
+    assert_eq!(insts[2].opcode, MachineOpcode::Rv(RvOpcode::Fence));
+    assert_eq!(insts[3].opcode, MachineOpcode::Rv(RvOpcode::Addi));
+}
+
+#[test]
+fn machine_scheduler_does_not_extend_virtual_self_update_lifetime() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    let address = function.add_vreg(RegClass::Int, None, Some("address".to_string()));
+    let loaded = function.add_vreg(RegClass::Int, None, Some("loaded".to_string()));
+    let factor = function.add_vreg(RegClass::Int, None, Some("factor".to_string()));
+    let product = function.add_vreg(RegClass::Int, None, Some("product".to_string()));
+    let stored_at = function.add_vreg(RegClass::Int, None, Some("stored.at".to_string()));
+    function.append_inst(entry, load_word(loaded, address));
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Mulw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(product)),
+                MachineOperand::reg(MachineReg::virt(loaded)),
+                MachineOperand::reg(MachineReg::virt(factor)),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Sw),
+            vec![
+                MachineOperand::reg(MachineReg::virt(product)),
+                MachineOperand::reg(MachineReg::virt(stored_at)),
+                MachineOperand::imm(0),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addi),
+            vec![
+                MachineOperand::reg(MachineReg::virt(address)),
+                MachineOperand::reg(MachineReg::virt(address)),
+                MachineOperand::imm(4),
+            ],
+        ),
+    );
+
+    let stats = schedule_machine_function(&mut function);
+    let insts = &function.blocks.get(entry).unwrap().insts;
+    assert_eq!(stats.late_load_use_gaps_filled, 0);
+    assert_eq!(insts[1].opcode, MachineOpcode::Rv(RvOpcode::Mulw));
+    assert_eq!(insts[2].opcode, MachineOpcode::Rv(RvOpcode::Sw));
+    assert_eq!(insts[3].opcode, MachineOpcode::Rv(RvOpcode::Addi));
+}
+
+#[test]
 fn machine_scheduler_does_not_move_value_needed_by_load_use() {
     let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
     let entry = function.entry;
