@@ -9,7 +9,7 @@ use crate::mir::analysis::affine::{
 use crate::mir::core::expr::{const_i32, copied_local, local_is_plain_i32, local_is_plain_scalar};
 use crate::mir::core::lane_schedule::{
     GroupedLaneBody, InnerReplayFactor, LanePlan, LaneReplayPlan, LaneReplayPredicate,
-    ReductionProductSchedule, double_unit_induction_update,
+    ReductionProductSchedule, scale_unit_induction_update,
 };
 use crate::mir::core::liveness::{
     LoopTransformAssessment, LoopTransformBudget, LoopTransformBudgetRejection, RegisterPressure,
@@ -147,11 +147,11 @@ impl Candidate {
         matches!(self, Self::Pointwise(plan) if plan.predicate.is_some())
     }
 
-    fn uses_inner_pair_replay(&self) -> bool {
-        matches!(
-            self,
-            Self::Pointwise(plan) if plan.inner_replay == InnerReplayFactor::Two
-        )
+    fn inner_replay(&self) -> InnerReplayFactor {
+        match self {
+            Self::Reduction(_) => InnerReplayFactor::One,
+            Self::Pointwise(plan) => plan.inner_replay,
+        }
     }
 
     fn outer_preheader(&self) -> BasicBlockId {
@@ -231,7 +231,7 @@ fn optimize_function(
     for candidate in planned {
         let pointwise = matches!(candidate, Candidate::Pointwise(_));
         let predicated_pointwise = candidate.is_predicated_pointwise();
-        let inner_pair_replay = candidate.uses_inner_pair_replay();
+        let inner_replay = candidate.inner_replay();
         let interleaved = candidate.interleaves_latency_chains();
         let factor = candidate.factor();
         let budget = candidate.budget();
@@ -243,8 +243,10 @@ fn optimize_function(
         if predicated_pointwise {
             counters.inc("predicated_pointwise_rewrites");
         }
-        if inner_pair_replay {
-            counters.inc("inner_pair_replays");
+        match inner_replay {
+            InnerReplayFactor::One => {}
+            InnerReplayFactor::Two => counters.inc("inner_pair_replays"),
+            InnerReplayFactor::Four => counters.inc("inner_quad_replays"),
         }
         if interleaved {
             counters.inc("latency_interleaved_rewrites");
@@ -657,35 +659,43 @@ fn match_pointwise_candidate_for_factor(
         .width()
         .saturating_mul(body.lane_body.len().saturating_sub(1))
         .saturating_add(1);
-    // The paired body contains two iterations and the odd tail retains one;
-    // compared with the scalar grouped loop this clones two additional
-    // iterations plus the three pair-control statements.
-    let additional_pair_statements = grouped_iteration_statements
-        .saturating_mul(2)
-        .saturating_add(3);
-    let pair_shape_supported = pointwise.output_stride.checked_mul(2).is_some()
-        && double_unit_induction_update(
-            &body.inner_update,
-            body.inner_update_temp,
-            inner_guard.induction,
-        )
-        .is_some();
-    let pair_budget = if pair_shape_supported {
+    let mut selected_replay = None;
+    // PERF: Four inner iterations halve the remaining pair-loop backedges and
+    // cursor updates without widening any outer lane state. Try it before the
+    // existing pair schedule; either growth or an unrepresentable affine
+    // offset falls back to factor two, then to the scalar grouped loop.
+    for replay in [InnerReplayFactor::Four, InnerReplayFactor::Two] {
+        let iterations = replay.iterations();
+        if pointwise.output_stride.checked_mul(iterations).is_none()
+            || scale_unit_induction_update(
+                &body.inner_update,
+                body.inner_update_temp,
+                inner_guard.induction,
+                iterations,
+            )
+            .is_none()
+        {
+            continue;
+        }
+        // The replay body and scalar tail together clone `iterations` more
+        // grouped iterations than the scalar schedule, plus three control
+        // statements used to form and test the replay limit.
+        let additional_statements = grouped_iteration_statements
+            .saturating_mul(iterations as usize)
+            .saturating_add(3);
         match budget_model
-            .with_inner_pair_replay(additional_pair_statements)
+            .with_inner_replay(additional_statements)
             .assess_lane(original_pressure)
         {
-            Ok(budget) => Some(budget),
-            Err(LoopTransformBudgetRejection::Growth) => None,
+            Ok(budget) => {
+                selected_replay = Some((budget, replay));
+                break;
+            }
+            Err(LoopTransformBudgetRejection::Growth) => {}
             Err(rejection) => return Err(budget_reject(rejection)),
         }
-    } else {
-        None
-    };
-    let (budget, inner_replay) = match pair_budget {
-        Some(budget) => (budget, InnerReplayFactor::Two),
-        None => (scalar_budget, InnerReplayFactor::One),
-    };
+    }
+    let (budget, inner_replay) = selected_replay.unwrap_or((scalar_budget, InnerReplayFactor::One));
 
     let predicate = predicate.map(|predicate| LaneReplayPredicate {
         statements: predicate.transfer.statements,

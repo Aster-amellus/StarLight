@@ -42,20 +42,35 @@ pub(crate) enum ReductionProductSchedule {
 pub(crate) enum InnerReplayFactor {
     One,
     Two,
+    Four,
 }
 
-/// Clones one SCEV-proven `iv += 1` update while changing its step to two.
+impl InnerReplayFactor {
+    pub(crate) const fn iterations(self) -> i32 {
+        match self {
+            Self::One => 1,
+            Self::Two => 2,
+            Self::Four => 4,
+        }
+    }
+}
+
+/// Clones one SCEV-proven `iv += 1` update while changing its step.
 ///
 /// The complete update chain is retained so a temporary arithmetic result and
 /// its eventual induction writeback keep their original order.
-pub(crate) fn double_unit_induction_update(
+pub(crate) fn scale_unit_induction_update(
     statements: &[Statement],
     update_temp: LocalId,
     induction: LocalId,
+    step: i32,
 ) -> Option<Vec<Statement>> {
-    let mut doubled = statements.to_vec();
+    if step <= 1 {
+        return None;
+    }
+    let mut scaled = statements.to_vec();
     let mut rewrites = 0usize;
-    for statement in &mut doubled {
+    for statement in &mut scaled {
         let Statement::Assign {
             place: Place::Local(destination),
             rvalue: Rvalue::Binary { op, lhs, rhs, ty },
@@ -70,25 +85,25 @@ pub(crate) fn double_unit_induction_update(
             MirBinaryOp::Add
                 if copied_local(lhs) == Some(induction) && operand_const_i32(rhs) == Some(1) =>
             {
-                *rhs = const_i32(2);
+                *rhs = const_i32(step);
                 rewrites += 1;
             }
             MirBinaryOp::Add
                 if copied_local(rhs) == Some(induction) && operand_const_i32(lhs) == Some(1) =>
             {
-                *lhs = const_i32(2);
+                *lhs = const_i32(step);
                 rewrites += 1;
             }
             MirBinaryOp::Sub
                 if copied_local(lhs) == Some(induction) && operand_const_i32(rhs) == Some(-1) =>
             {
-                *rhs = const_i32(-2);
+                *rhs = const_i32(-step);
                 rewrites += 1;
             }
             _ => {}
         }
     }
-    (rewrites == 1).then_some(doubled)
+    (rewrites == 1).then_some(scaled)
 }
 
 /// Adjacent-lane CFG rewrite after the consumer has proved domain and dependence legality.
@@ -529,39 +544,48 @@ impl LaneReplayPlan {
                 body.extend(self.inner_update.clone());
                 GroupedInnerSchedule::Scalar(body)
             }
-            InnerReplayFactor::Two => {
-                // PERF: Two adjacent grouped iterations share one backedge and
-                // one batch of cursor increments. The second iteration is
-                // appended after the first with constant affine offsets, so
-                // strict-FP and per-lane statement order remain unchanged.
+            replay @ (InnerReplayFactor::Two | InnerReplayFactor::Four) => {
+                let iterations = replay.iterations();
+                // PERF: Two or four adjacent grouped iterations share one
+                // backedge and one batch of cursor increments. Each later
+                // iteration uses a constant affine offset and is appended in
+                // source order, so strict-FP and per-lane order are unchanged.
                 let mut tail_body = first_body.clone();
                 tail_body.extend(self.cursor_advances(common_cursor, &output_cursors, 1)?);
                 tail_body.extend(self.inner_update.clone());
 
-                let mut pair_body = first_body;
-                pair_body.extend(self.grouped_iteration_body(
-                    shared_value,
+                let mut replay_body = first_body;
+                for iteration_offset in 1..iterations {
+                    replay_body.extend(self.grouped_iteration_body(
+                        shared_value,
+                        common_cursor,
+                        &output_cursors,
+                        &indices,
+                        &lane_values,
+                        &private_lanes,
+                        iteration_offset,
+                    )?);
+                }
+                replay_body.extend(self.cursor_advances(
                     common_cursor,
                     &output_cursors,
-                    &indices,
-                    &lane_values,
-                    &private_lanes,
-                    1,
+                    iterations,
                 )?);
-                pair_body.extend(self.cursor_advances(common_cursor, &output_cursors, 2)?);
-                pair_body.extend(
-                    double_unit_induction_update(
+                replay_body.extend(
+                    scale_unit_induction_update(
                         &self.inner_update,
                         self.control.inner_update_temp,
                         self.control.inner_induction,
+                        iterations,
                     )
                     .ok_or_else(|| {
-                        CompileError::new("paired lane replay lost its unit induction update")
+                        CompileError::new("grouped lane replay lost its unit induction update")
                     })?,
                 );
-                GroupedInnerSchedule::Pair {
-                    pair_limit: function.push_named_temp(".lane.pair_limit", MirType::I32),
-                    pair_body,
+                GroupedInnerSchedule::Replay {
+                    replay_limit: function.push_named_temp(".lane.replay_limit", MirType::I32),
+                    replay_step: iterations,
+                    replay_body,
                     tail_body,
                 }
             }

@@ -4,8 +4,8 @@ use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::scev::{ScevAnalysis, ScevValue};
 use crate::mir::analysis::{Cfg, NaturalLoop};
 use crate::mir::core::expr::{
-    assign_copy, assign_i32_add_const, assign_i32_binary, assign_i32_const, assigned_copy,
-    assigned_i32_const, const_i32, copied_local, copy_local, operand_const_i32 as operand_i32,
+    assign_copy, assign_i32_add_const, assign_i32_binary, assigned_copy, assigned_i32_const,
+    const_i32, copied_local, copy_local, operand_const_i32 as operand_i32,
 };
 use crate::mir::core::loop_facts::{LoopRegion, LoopValueContract, ScalarRemainderContract};
 use crate::mir::core::scalar_transfer::ScalarBlockTransfer;
@@ -222,14 +222,15 @@ pub(crate) struct JammedLoopControl {
 
 /// Inner-loop body selected by one adjacent-lane schedule.
 ///
-/// `Pair` executes two source iterations per steady-state backedge and retains
-/// one scalar tail. The caller supplies bodies whose statement order already
-/// preserves every lane's sequential semantics.
+/// `Replay` executes a bounded number of source iterations per steady-state
+/// backedge and retains the original scalar body for the remainder. The caller
+/// supplies bodies whose statement order preserves every lane's semantics.
 pub(crate) enum GroupedInnerSchedule {
     Scalar(Vec<Statement>),
-    Pair {
-        pair_limit: LocalId,
-        pair_body: Vec<Statement>,
+    Replay {
+        replay_limit: LocalId,
+        replay_step: i32,
+        replay_body: Vec<Statement>,
         tail_body: Vec<Statement>,
     },
 }
@@ -238,7 +239,7 @@ impl GroupedInnerSchedule {
     const fn block_count(&self) -> usize {
         match self {
             Self::Scalar(_) => 4,
-            Self::Pair { .. } => 8,
+            Self::Replay { .. } => 8,
         }
     }
 }
@@ -387,17 +388,18 @@ impl JammedLoopControl {
                     .push(BasicBlock::goto(body, *group_inner_header));
                 function.blocks.push(BasicBlock::goto(latch, group_header));
             }
-            GroupedInnerSchedule::Pair {
-                pair_limit,
-                pair_body,
-                mut tail_body,
+            GroupedInnerSchedule::Replay {
+                replay_limit,
+                replay_step,
+                replay_body,
+                tail_body,
             } => {
                 let [
                     _,
                     entry_header,
                     setup,
-                    pair_header,
-                    pair_body_block,
+                    replay_header,
+                    replay_body_block,
                     tail_header,
                     tail_body_block,
                     group_latch,
@@ -405,6 +407,12 @@ impl JammedLoopControl {
                 else {
                     return false;
                 };
+                let Some(replay_offset) = replay_step.checked_sub(1) else {
+                    return false;
+                };
+                if replay_offset <= 0 {
+                    return false;
+                }
                 function
                     .blocks
                     .push(BasicBlock::goto(initializers, *entry_header));
@@ -414,52 +422,42 @@ impl JammedLoopControl {
                     *group_latch,
                     *setup,
                 ));
-                // On the constructed CFG, the accepted zero-based unit-step
-                // loop reaches this setup only after proving one iteration
-                // exists, so `bound - 1` separates complete pairs from the
-                // optional scalar tail. MIR i32 subtraction is wrapping and
-                // total, which also makes later hoisting across zero-trip safe.
+                // The accepted zero-based unit-step loop reaches setup only
+                // after proving `bound > 0`. Therefore `bound - (step - 1)`
+                // cannot overflow and exactly separates complete replay groups
+                // from the zero-to-(step-1) scalar remainder.
                 function.blocks.push(BasicBlock::goto(
                     vec![assign_i32_binary(
-                        pair_limit,
+                        replay_limit,
                         MirBinaryOp::Sub,
                         self.inner_bound.clone(),
-                        const_i32(1),
+                        const_i32(replay_offset),
                     )],
-                    *pair_header,
+                    *replay_header,
                 ));
                 function.blocks.push(BasicBlock::switch_bool(
                     vec![assign_i32_binary(
                         self.inner_condition,
                         MirBinaryOp::Lt,
                         copy_local(self.inner_induction),
-                        copy_local(pair_limit),
+                        copy_local(replay_limit),
                     )],
                     copy_local(self.inner_condition),
                     *tail_header,
-                    *pair_body_block,
+                    *replay_body_block,
                 ));
                 function
                     .blocks
-                    .push(BasicBlock::goto(pair_body, *pair_header));
+                    .push(BasicBlock::goto(replay_body, *replay_header));
                 function.blocks.push(BasicBlock::switch_bool(
-                    vec![assign_i32_binary(
-                        self.inner_condition,
-                        MirBinaryOp::Eq,
-                        copy_local(self.inner_induction),
-                        copy_local(pair_limit),
-                    )],
+                    self.inner_condition_statements.clone(),
                     copy_local(self.inner_condition),
                     *group_latch,
                     *tail_body_block,
                 ));
-                // A taken tail leaves the original loop condition false after
-                // its final header check. Materialize that observable scalar
-                // value before leaving the cloned inner loop.
-                tail_body.push(assign_i32_const(self.inner_condition, 0));
                 function
                     .blocks
-                    .push(BasicBlock::goto(tail_body, *group_latch));
+                    .push(BasicBlock::goto(tail_body, *tail_header));
                 function.blocks.push(BasicBlock::goto(latch, group_header));
             }
         }

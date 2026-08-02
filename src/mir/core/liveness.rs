@@ -329,19 +329,19 @@ impl LoopTransformBudget {
         )
     }
 
-    /// Accounts for the extra steady-state iteration and scalar tail emitted
-    /// by a factor-two inner replay.
-    pub(crate) fn with_inner_pair_replay(mut self, additional_cloned_statements: usize) -> Self {
-        // PERF: The loop-invariant pair limit is one additional integer live
-        // range. It consumes one target-reserved control register rather than
-        // one of the lane-state slots, so move the projection and its cap
-        // together; final assembly remains the authoritative spill/frame gate.
+    /// Accounts for the wider steady state and scalar tail emitted by a
+    /// bounded inner replay.
+    pub(crate) fn with_inner_replay(mut self, additional_cloned_statements: usize) -> Self {
+        // PERF: The loop-invariant replay limit is one additional integer live
+        // range for either factor two or four. It consumes one target-reserved
+        // control register rather than a lane-state slot, so move the
+        // projection and cap together; final assembly remains the spill gate.
         self.additional.integer = self.additional.integer.saturating_add(1);
         self.limit.integer = self.limit.integer.saturating_add(1);
         if let Some(lane) = &mut self.lane {
-            // PERF: The pair schedule halves steady-state backedges and batches
-            // cursor increments, at the cost of a cloned odd tail and four CFG
-            // blocks. Final assembly still owns the spill/frame gate.
+            // PERF: The replay schedule batches backedges and cursor increments
+            // at the cost of one cloned scalar tail and four CFG blocks. Final
+            // assembly still owns the spill/frame gate.
             lane.growth.cloned_statements = lane
                 .growth
                 .cloned_statements
@@ -681,7 +681,7 @@ mod tests {
                 float: 2,
             },
         )
-        .with_inner_pair_replay(25)
+        .with_inner_replay(25)
         .assess_lane(RegisterPressure {
             integer: 8,
             float: 1,
@@ -756,7 +756,7 @@ mod tests {
         );
         assert_eq!(
             predicated_factor_four
-                .with_inner_pair_replay(1)
+                .with_inner_replay(1)
                 .assess_lane(RegisterPressure {
                     integer: 8,
                     float: 0,
