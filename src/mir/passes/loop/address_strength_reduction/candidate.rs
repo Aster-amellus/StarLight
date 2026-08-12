@@ -97,6 +97,7 @@ pub(super) fn invalid_candidate_keys_after_induction_update(
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
     affine_defs: &HashMap<LocalId, AffineIndex>,
+    address_taken: &HashSet<LocalId>,
 ) -> BTreeSet<Place> {
     let mut invalid = BTreeSet::new();
     for block_id in &natural_loop.blocks {
@@ -111,6 +112,7 @@ pub(super) fn invalid_candidate_keys_after_induction_update(
                 induction,
                 def_counts,
                 affine_defs,
+                address_taken,
                 &mut statement_candidates,
             );
             if induction_updated {
@@ -144,6 +146,7 @@ pub(super) fn collect_candidates(
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
     affine_defs: &HashMap<LocalId, AffineIndex>,
+    address_taken: &HashSet<LocalId>,
     invalid_keys: &BTreeSet<Place>,
     min_use_count: usize,
     allow_reentered_streaming_store: bool,
@@ -159,6 +162,7 @@ pub(super) fn collect_candidates(
                 induction,
                 def_counts,
                 affine_defs,
+                address_taken,
                 &mut by_key,
             );
         }
@@ -273,6 +277,7 @@ pub(super) fn candidate_must_execute(
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
     affine_defs: &HashMap<LocalId, AffineIndex>,
+    address_taken: &HashSet<LocalId>,
     candidate: &Candidate,
 ) -> bool {
     let Some(latch) = natural_loop.unique_latch() else {
@@ -290,6 +295,7 @@ pub(super) fn candidate_must_execute(
                 induction,
                 def_counts,
                 affine_defs,
+                address_taken,
                 &mut block_candidates,
             );
         }
@@ -308,6 +314,7 @@ fn collect_statement_candidates(
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
     affine_defs: &HashMap<LocalId, AffineIndex>,
+    address_taken: &HashSet<LocalId>,
     out: &mut BTreeMap<Place, Candidate>,
 ) {
     let address_result = match statement {
@@ -318,12 +325,15 @@ fn collect_statement_candidates(
         _ => None,
     };
     let fill_write = match statement {
-        Statement::Assign { rvalue, .. } => rvalue_is_loop_invariant(rvalue, induction, def_counts),
+        Statement::Assign { rvalue, .. } => {
+            rvalue_is_loop_invariant(rvalue, induction, def_counts, address_taken)
+        }
         Statement::ZeroInit { .. } => true,
         Statement::Store { .. } => false,
     };
     visit_statement_places(statement, &mut |place, context| {
-        let Some(stream) = candidate_address_stream(place, induction, def_counts, affine_defs)
+        let Some(stream) =
+            candidate_address_stream(place, induction, def_counts, affine_defs, address_taken)
         else {
             return;
         };
@@ -359,8 +369,16 @@ fn candidate_address_stream(
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
     affine_defs: &HashMap<LocalId, AffineIndex>,
+    address_taken: &HashSet<LocalId>,
 ) -> Option<AffineAddressStream> {
-    normalize_address_stream(place, induction, def_counts, affine_defs, true)
+    normalize_address_stream(
+        place,
+        induction,
+        def_counts,
+        affine_defs,
+        address_taken,
+        true,
+    )
 }
 
 pub(super) fn normalized_address_stream(
@@ -368,8 +386,42 @@ pub(super) fn normalized_address_stream(
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
     affine_defs: &HashMap<LocalId, AffineIndex>,
+    address_taken: &HashSet<LocalId>,
 ) -> Option<AffineAddressStream> {
-    normalize_address_stream(place, induction, def_counts, affine_defs, false)
+    if !place_avoids_address_unstable_values(place, address_taken) {
+        return None;
+    }
+    normalize_address_stream(
+        place,
+        induction,
+        def_counts,
+        affine_defs,
+        address_taken,
+        false,
+    )
+}
+
+fn place_avoids_address_unstable_values(place: &Place, address_taken: &HashSet<LocalId>) -> bool {
+    match place {
+        Place::Local(local) | Place::Deref(local) => !address_taken.contains(local),
+        Place::Global(_) => true,
+        Place::Index { base, index, .. } => {
+            place_avoids_address_unstable_values(base, address_taken)
+                && operand_avoids_address_unstable_values(index, address_taken)
+        }
+    }
+}
+
+fn operand_avoids_address_unstable_values(
+    operand: &Operand,
+    address_taken: &HashSet<LocalId>,
+) -> bool {
+    match operand {
+        Operand::Const(_) => true,
+        Operand::Copy(place) | Operand::Move(place) => {
+            place_avoids_address_unstable_values(place, address_taken)
+        }
+    }
 }
 
 fn normalize_address_stream(
@@ -377,6 +429,7 @@ fn normalize_address_stream(
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
     affine_defs: &HashMap<LocalId, AffineIndex>,
+    address_taken: &HashSet<LocalId>,
     require_invariant_inputs: bool,
 ) -> Option<AffineAddressStream> {
     if let Some(target) = nested_prefixed_address_stream(
@@ -384,6 +437,7 @@ fn normalize_address_stream(
         induction,
         def_counts,
         affine_defs,
+        address_taken,
         require_invariant_inputs,
     ) {
         return Some(target);
@@ -398,7 +452,16 @@ fn normalize_address_stream(
         return None;
     };
     let affine = affine_operand(index, induction, affine_defs)?;
-    if require_invariant_inputs && !base_is_loop_invariant(base, induction, def_counts) {
+    if affine
+        .prefix
+        .as_ref()
+        .is_some_and(|prefix| !operand_avoids_address_unstable_values(prefix, address_taken))
+    {
+        return None;
+    }
+    if require_invariant_inputs
+        && !base_is_loop_invariant(base, induction, def_counts, address_taken)
+    {
         return None;
     }
     let scaled_stride = stride.checked_mul(affine.scale)?;
@@ -424,6 +487,7 @@ fn nested_prefixed_address_stream(
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
     affine_defs: &HashMap<LocalId, AffineIndex>,
+    address_taken: &HashSet<LocalId>,
     require_invariant_inputs: bool,
 ) -> Option<AffineAddressStream> {
     let Place::Index {
@@ -448,12 +512,19 @@ fn nested_prefixed_address_stream(
         return None;
     }
     if require_invariant_inputs
-        && (!base_is_loop_invariant(root_base, induction, def_counts)
-            || !operand_is_loop_invariant(suffix, induction, def_counts))
+        && (!base_is_loop_invariant(root_base, induction, def_counts, address_taken)
+            || !operand_is_loop_invariant(suffix, induction, def_counts, address_taken))
     {
         return None;
     }
     let affine = affine_operand(index, induction, affine_defs)?;
+    if affine
+        .prefix
+        .as_ref()
+        .is_some_and(|prefix| !operand_avoids_address_unstable_values(prefix, address_taken))
+    {
+        return None;
+    }
     if affine.offset != 0 {
         return None;
     }
@@ -546,17 +617,22 @@ fn rvalue_is_loop_invariant(
     rvalue: &Rvalue,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
+    address_taken: &HashSet<LocalId>,
 ) -> bool {
     match rvalue {
-        Rvalue::Use(operand) => operand_is_loop_invariant(operand, induction, def_counts),
+        Rvalue::Use(operand) => {
+            operand_is_loop_invariant(operand, induction, def_counts, address_taken)
+        }
         Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
-            operand_is_loop_invariant(arg, induction, def_counts)
+            operand_is_loop_invariant(arg, induction, def_counts, address_taken)
         }
         Rvalue::Binary { lhs, rhs, .. } => {
-            operand_is_loop_invariant(lhs, induction, def_counts)
-                && operand_is_loop_invariant(rhs, induction, def_counts)
+            operand_is_loop_invariant(lhs, induction, def_counts, address_taken)
+                && operand_is_loop_invariant(rhs, induction, def_counts, address_taken)
         }
-        Rvalue::AddressOf(place) => place_is_loop_invariant(place, induction, def_counts),
+        Rvalue::AddressOf(place) => {
+            place_is_loop_invariant(place, induction, def_counts, address_taken)
+        }
         Rvalue::Load(_) => false,
     }
 }
@@ -565,11 +641,12 @@ fn operand_is_loop_invariant(
     operand: &Operand,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
+    address_taken: &HashSet<LocalId>,
 ) -> bool {
     match operand {
         Operand::Const(_) => true,
         Operand::Copy(place) | Operand::Move(place) => {
-            place_is_loop_invariant(place, induction, def_counts)
+            place_is_loop_invariant(place, induction, def_counts, address_taken)
         }
     }
 }
@@ -578,11 +655,16 @@ fn place_is_loop_invariant(
     place: &Place,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
+    address_taken: &HashSet<LocalId>,
 ) -> bool {
     match place {
-        Place::Local(local) => *local != induction && !def_counts.contains_key(local),
-        Place::Global(_) => true,
-        Place::Deref(_) | Place::Index { .. } => false,
+        Place::Local(local) => {
+            *local != induction && !def_counts.contains_key(local) && !address_taken.contains(local)
+        }
+        // This predicate classifies a copied value, not the identity of a
+        // base address. A global copy is a memory read and has no stable value
+        // without a RegionMemoryEffects/MemorySSA proof.
+        Place::Global(_) | Place::Deref(_) | Place::Index { .. } => false,
     }
 }
 
@@ -592,6 +674,7 @@ pub(super) fn runtime_stride_streams(
     induction: LocalId,
     induction_step: i32,
     def_counts: &HashMap<LocalId, usize>,
+    address_taken: &HashSet<LocalId>,
 ) -> Result<Vec<RuntimeStrideStream>, CompileError> {
     if induction_step != 1 {
         return Ok(Vec::new());
@@ -605,7 +688,8 @@ pub(super) fn runtime_stride_streams(
             .ok_or_else(|| CompileError::new("internal error: invalid runtime-stride block"))?;
         for statement in &block.statements {
             visit_statement_places(statement, &mut |place, _| {
-                let Some(stream) = runtime_stride_stream(place, induction, def_counts, &defs)
+                let Some(stream) =
+                    runtime_stride_stream(place, induction, def_counts, address_taken, &defs)
                 else {
                     return;
                 };
@@ -646,6 +730,7 @@ fn runtime_stride_stream(
     place: &Place,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
+    address_taken: &HashSet<LocalId>,
     defs: &HashMap<LocalId, &Rvalue>,
 ) -> Option<RuntimeStrideStream> {
     let Place::Index {
@@ -657,10 +742,17 @@ fn runtime_stride_stream(
     else {
         return None;
     };
-    if !base_is_loop_invariant(base, induction, def_counts) {
+    if !base_is_loop_invariant(base, induction, def_counts, address_taken) {
         return None;
     }
-    let index = runtime_index(index, induction, def_counts, defs, &mut HashSet::new())?;
+    let index = runtime_index(
+        index,
+        induction,
+        def_counts,
+        address_taken,
+        defs,
+        &mut HashSet::new(),
+    )?;
     Some(RuntimeStrideStream {
         target: place.clone(),
         base: *base.clone(),
@@ -675,6 +767,7 @@ fn runtime_index(
     operand: &Operand,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
+    address_taken: &HashSet<LocalId>,
     defs: &HashMap<LocalId, &Rvalue>,
     visiting: &mut HashSet<LocalId>,
 ) -> Option<RuntimeIndex> {
@@ -688,19 +781,29 @@ fn runtime_index(
         return None;
     }
     let result = defs.get(local).and_then(|rvalue| match rvalue {
-        Rvalue::Use(source) => runtime_index(source, induction, def_counts, defs, visiting),
+        Rvalue::Use(source) => {
+            runtime_index(source, induction, def_counts, address_taken, defs, visiting)
+        }
         Rvalue::Binary {
             op: MirBinaryOp::Mul,
             lhs,
             rhs,
             ty: ScalarType::I32,
-        } => runtime_product(lhs, rhs, induction, def_counts),
+        } => runtime_product(lhs, rhs, induction, def_counts, address_taken),
         Rvalue::Binary {
             op: MirBinaryOp::Add,
             lhs,
             rhs,
             ty: ScalarType::I32,
-        } => runtime_sum(lhs, rhs, induction, def_counts, defs, visiting),
+        } => runtime_sum(
+            lhs,
+            rhs,
+            induction,
+            def_counts,
+            address_taken,
+            defs,
+            visiting,
+        ),
         Rvalue::Binary { .. }
         | Rvalue::Unary { .. }
         | Rvalue::Cast { .. }
@@ -716,13 +819,14 @@ fn runtime_product(
     rhs: &Operand,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
+    address_taken: &HashSet<LocalId>,
 ) -> Option<RuntimeIndex> {
     let scale = if operand_is_local(lhs, induction)
-        && runtime_operand_is_invariant(rhs, induction, def_counts)
+        && runtime_operand_is_invariant(rhs, induction, def_counts, address_taken)
     {
         rhs
     } else if operand_is_local(rhs, induction)
-        && runtime_operand_is_invariant(lhs, induction, def_counts)
+        && runtime_operand_is_invariant(lhs, induction, def_counts, address_taken)
     {
         lhs
     } else {
@@ -739,17 +843,22 @@ fn runtime_sum(
     rhs: &Operand,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
+    address_taken: &HashSet<LocalId>,
     defs: &HashMap<LocalId, &Rvalue>,
     visiting: &mut HashSet<LocalId>,
 ) -> Option<RuntimeIndex> {
-    let lhs_index = runtime_index(lhs, induction, def_counts, defs, visiting);
-    let rhs_index = runtime_index(rhs, induction, def_counts, defs, visiting);
+    let lhs_index = runtime_index(lhs, induction, def_counts, address_taken, defs, visiting);
+    let rhs_index = runtime_index(rhs, induction, def_counts, address_taken, defs, visiting);
     match (lhs_index, rhs_index) {
-        (Some(mut index), None) if runtime_operand_is_invariant(rhs, induction, def_counts) => {
+        (Some(mut index), None)
+            if runtime_operand_is_invariant(rhs, induction, def_counts, address_taken) =>
+        {
             index.prefix = Some(rhs.clone());
             Some(index)
         }
-        (None, Some(mut index)) if runtime_operand_is_invariant(lhs, induction, def_counts) => {
+        (None, Some(mut index))
+            if runtime_operand_is_invariant(lhs, induction, def_counts, address_taken) =>
+        {
             index.prefix = Some(lhs.clone());
             Some(index)
         }
@@ -765,13 +874,19 @@ fn runtime_operand_is_invariant(
     operand: &Operand,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
+    address_taken: &HashSet<LocalId>,
 ) -> bool {
     match operand {
         Operand::Const(ConstValue::I32(_)) => true,
         Operand::Copy(place) => match place.as_ref() {
-            Place::Local(local) => *local != induction && !def_counts.contains_key(local),
-            Place::Global(_) => true,
-            Place::Deref(_) | Place::Index { .. } => false,
+            Place::Local(local) => {
+                *local != induction
+                    && !def_counts.contains_key(local)
+                    && !address_taken.contains(local)
+            }
+            // Global address identity is stable, but its loaded scalar value
+            // may change between iterations and cannot seed a cursor.
+            Place::Global(_) | Place::Deref(_) | Place::Index { .. } => false,
         },
         Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => false,
     }

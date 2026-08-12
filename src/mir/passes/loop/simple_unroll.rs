@@ -9,7 +9,8 @@ use crate::mir::analysis::{
     DominatorTree, NaturalLoop, SmallObjectValueAnalysis, SmallObjectValueQuery,
 };
 use crate::mir::core::expr::{
-    const_i32, fold_binary_const, fold_unary_const, operand_const, operand_local,
+    binary_operation_is_total, const_i32, fold_binary_const, fold_unary_const,
+    local_address_is_taken, operand_const, operand_local,
 };
 use crate::mir::core::loop_facts::{LoopEliminationContract, LoopExitFacts, LoopValueContract};
 use crate::mir::core::loop_shape::{LoopConditionForm, LoopSimplifyForm};
@@ -231,14 +232,18 @@ fn match_candidate(
         return None;
     }
     if operand_local(&control.bound).is_some_and(|local| {
-        natural_loop.blocks.iter().any(|block_id| {
-            function.blocks.get(*block_id).is_some_and(|block| {
-                block
-                    .statements
-                    .iter()
-                    .any(|statement| statement_defines_local(statement, local))
+        // Invariant: after preheader constant resolution, unrolling snapshots
+        // the bound once. Every original header guard must observe that value;
+        // direct loop defs or address exposure can change it between trips.
+        local_address_is_taken(function, local)
+            || natural_loop.blocks.iter().any(|block_id| {
+                function.blocks.get(*block_id).is_some_and(|block| {
+                    block
+                        .statements
+                        .iter()
+                        .any(|statement| statement_defines_local(statement, local))
+                })
             })
-        })
     }) {
         return None;
     }
@@ -936,21 +941,11 @@ fn rvalue_is_discardable(rvalue: &Rvalue) -> bool {
         return false;
     }
     match rvalue {
-        Rvalue::Binary {
-            op: MirBinaryOp::Div | MirBinaryOp::Rem,
-            ..
-        } => false,
-        Rvalue::Binary {
-            op: MirBinaryOp::Shl | MirBinaryOp::Shr,
-            rhs,
-            ty: ScalarType::I32,
-            ..
-        } => operand_i32(rhs).is_some_and(|shift| (0..32).contains(&shift)),
-        Rvalue::Use(_)
-        | Rvalue::Unary { .. }
-        | Rvalue::Binary { .. }
-        | Rvalue::Cast { .. }
-        | Rvalue::AddressOf(_) => true,
+        Rvalue::Binary { op, rhs, ty, .. } => binary_operation_is_total(*op, *ty, rhs),
+        // The recursive address-input check is the `rvalue_reads_memory`
+        // guard above; reaching this arm proves address formation is inert.
+        Rvalue::AddressOf(_) => true,
+        Rvalue::Use(_) | Rvalue::Unary { .. } | Rvalue::Cast { .. } => true,
         Rvalue::Load(_) => false,
     }
 }

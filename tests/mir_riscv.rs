@@ -7,7 +7,7 @@ use starlight_compiler::codegen::riscv::machine::{
     fold_post_schedule_physical_identities, hoist_machine_loop_constants, is_callee_saved,
     lower_lir_function_to_machine, plan_machine_frame, rewrite_machine_spills,
     rotate_machine_loop_branches, schedule_machine_function, strength_reduce_machine_loop_divisors,
-    target::{A0, A1, A2, A3, A4, FA0, FA1, FA2, S0, S1, S2, S3, S4, T0, T1, T2, ZERO},
+    target::{A0, A1, A2, A3, A4, FA0, FA1, FA2, S0, S1, S2, S3, S4, T0, T1, T2, T4, T5, ZERO},
     verify_machine_function,
 };
 use starlight_compiler::hir::symbol::SymbolId;
@@ -6595,6 +6595,160 @@ fn delayed_post_schedule_folds_track_intervening_defs_uses_and_calls() {
 }
 
 #[test]
+fn post_schedule_effect_barriers_stop_zero_store_scan() {
+    let barriers = [
+        MachineInst::new(MachineOpcode::Rv(RvOpcode::Fence), Vec::new()),
+        MachineInst::new(MachineOpcode::Rv(RvOpcode::FenceI), Vec::new()),
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Csrrw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A2)),
+                MachineOperand::imm(0x300),
+                MachineOperand::reg(MachineReg::phys(A3)),
+            ],
+        ),
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::AmoAddW),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A2)),
+                MachineOperand::reg(MachineReg::phys(A3)),
+                MachineOperand::reg(MachineReg::phys(A4)),
+            ],
+        ),
+    ];
+
+    for barrier in barriers {
+        let mut function = MachineFunction::new(SymbolId::from_raw(0), "effect_barrier");
+        let entry = function.entry;
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(A0)),
+                    MachineOperand::imm(0),
+                ],
+            ),
+        );
+        function.append_inst(entry, barrier.clone());
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Sw),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(A0)),
+                    MachineOperand::reg(MachineReg::phys(T0)),
+                    MachineOperand::imm(0),
+                ],
+            ),
+        );
+
+        let stats = fold_post_schedule_physical_identities(&mut function);
+        assert_eq!(
+            stats.physical_zero_stores_folded, 0,
+            "scan crossed {:?}",
+            barrier.opcode
+        );
+        assert_eq!(function.blocks.get(entry).unwrap().insts.len(), 3);
+    }
+}
+
+#[test]
+fn post_schedule_fence_stops_address_offset_scan() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "fence_address");
+    let entry = function.entry;
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addi),
+            vec![
+                MachineOperand::reg(MachineReg::phys(T0)),
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::imm(4),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(MachineOpcode::Rv(RvOpcode::Fence), Vec::new()),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Lw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A1)),
+                MachineOperand::reg(MachineReg::phys(T0)),
+                MachineOperand::imm(0),
+            ],
+        ),
+    );
+
+    let stats = fold_post_schedule_physical_identities(&mut function);
+    assert_eq!(stats.physical_address_offsets_folded, 0);
+    assert_eq!(function.blocks.get(entry).unwrap().insts.len(), 3);
+}
+
+#[test]
+fn physical_copy_fold_does_not_scan_across_fence() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "fence_copy");
+    let entry = function.entry;
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addiw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(T0)),
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(MachineOpcode::Rv(RvOpcode::Fence), Vec::new()),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::Copy),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A1)),
+                MachineOperand::reg(MachineReg::phys(T0)),
+            ],
+        ),
+    );
+
+    let stats = fold_physical_producer_copies(&mut function);
+    assert_eq!(stats.physical_producer_copies_folded, 0);
+    assert_eq!(function.blocks.get(entry).unwrap().insts.len(), 3);
+}
+
+#[test]
+fn post_schedule_fence_invalidates_redundant_expression_facts() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "fence_expression");
+    let entry = function.entry;
+    let expression = MachineInst::new(
+        MachineOpcode::Rv(RvOpcode::Addiw),
+        vec![
+            MachineOperand::reg(MachineReg::phys(T0)),
+            MachineOperand::reg(MachineReg::phys(A0)),
+            MachineOperand::imm(1),
+        ],
+    );
+    function.append_inst(entry, expression.clone());
+    function.append_inst(
+        entry,
+        MachineInst::new(MachineOpcode::Rv(RvOpcode::Fence), Vec::new()),
+    );
+    function.append_inst(entry, expression);
+
+    let stats = fold_post_schedule_physical_identities(&mut function);
+    assert_eq!(stats.physical_redundant_expressions_folded, 0);
+    assert_eq!(function.blocks.get(entry).unwrap().insts.len(), 3);
+}
+
+#[test]
 fn delayed_post_schedule_address_fold_rejects_architectural_and_encoding_hazards() {
     let cases = [
         (
@@ -7125,6 +7279,161 @@ fn physical_copy_fold_keeps_source_live_out_to_successor() {
 }
 
 #[test]
+fn physical_copy_fold_rejects_cfg_missing_a_sparse_live_out_edge() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    let sparse_target = function.append_block(Some("sparse_target".to_string()));
+    let fallthrough = function.append_block(Some("fallthrough".to_string()));
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addiw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(T0)),
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::Copy),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A1)),
+                MachineOperand::reg(MachineReg::phys(T0)),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Bne),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A2)),
+                MachineOperand::reg(MachineReg::phys(ZERO)),
+                MachineOperand::block(sparse_target),
+            ],
+        ),
+    );
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+            vec![
+                MachineOperand::reg(MachineReg::phys(T1)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+    function.append_inst(entry, jump_to(fallthrough));
+    function.append_inst(
+        sparse_target,
+        MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Addiw),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::reg(MachineReg::phys(T0)),
+                MachineOperand::imm(1),
+            ],
+        ),
+    );
+
+    let stats = fold_physical_producer_copies(&mut function);
+    let block = function.blocks.get(entry).unwrap();
+    assert_eq!(stats.physical_producer_copies_folded, 0);
+    assert_eq!(block.insts.len(), 5);
+    assert_eq!(
+        block.insts[0].operands[0],
+        MachineOperand::reg(MachineReg::phys(T0))
+    );
+}
+
+#[test]
+fn machine_verifier_rejects_jump_table_without_emitter_clobbers() {
+    let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+    let entry = function.entry;
+    let target = function.append_block(Some("target".to_string()));
+    function.append_inst(
+        entry,
+        MachineInst::new(
+            MachineOpcode::Pseudo(PseudoOpcode::JumpTable),
+            vec![
+                MachineOperand::reg(MachineReg::phys(A0)),
+                MachineOperand::imm(0),
+                MachineOperand::imm(1),
+                MachineOperand::block(target),
+                MachineOperand::Label(".L_main_jt0".to_string()),
+                MachineOperand::block(target),
+            ],
+        ),
+    );
+
+    let error = verify_machine_function(&function)
+        .expect_err("jump table must declare the registers clobbered by emission");
+    assert!(
+        error.to_string().contains("implicit definitions"),
+        "{error}"
+    );
+
+    let jump_table = &mut function.blocks.get_mut(entry).unwrap().insts[0];
+    jump_table.implicit_defs = vec![T4, T5];
+    if let Err(err) = verify_machine_function(&function) {
+        panic!("valid jump-table clobbers were rejected: {err}");
+    }
+
+    let jump_table = &mut function.blocks.get_mut(entry).unwrap().insts[0];
+    jump_table.implicit_uses = vec![T4];
+    let error = verify_machine_function(&function)
+        .expect_err("jump table must not claim an emitter scratch input");
+    assert!(error.to_string().contains("no implicit uses"), "{error}");
+}
+
+#[test]
+fn emits_signed_jump_table_boundaries_without_overflow() {
+    for min in [i32::MIN, i32::MAX - 3] {
+        let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
+        let entry = function.entry;
+        let target = function.append_block(Some("target".to_string()));
+        function.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::JumpTable),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(A0)),
+                    MachineOperand::imm(i64::from(min)),
+                    MachineOperand::imm(4),
+                    MachineOperand::block(target),
+                    MachineOperand::Label(format!(".L_main_jt{min}")),
+                    MachineOperand::block(target),
+                    MachineOperand::block(target),
+                    MachineOperand::block(target),
+                    MachineOperand::block(target),
+                ],
+            )
+            .with_implicits(Vec::new(), vec![T4, T5]),
+        );
+        function.append_inst(
+            target,
+            MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), Vec::new()),
+        );
+
+        if let Err(err) = verify_machine_function(&function) {
+            panic!("invalid signed-boundary jump table: {err}");
+        }
+        let asm = match emit_machine_function(&function, &SymbolTable::new()) {
+            Ok(lines) => lines.join("\n"),
+            Err(err) => panic!("{err}"),
+        };
+        let delta = -i64::from(min);
+        assert!(asm.contains(&format!("\tli t4, {delta}")), "{asm}");
+        assert!(asm.contains("\taddw t4, a0, t4"), "{asm}");
+        assert!(asm.contains("\tli t5, 4"), "{asm}");
+        assert!(asm.contains("\tbgeu t4, t5, .L_main_bb1"), "{asm}");
+    }
+}
+
+#[test]
 fn emits_long_default_branch_for_far_jump_table_target() {
     let mut function = MachineFunction::new(SymbolId::from_raw(0), "main");
     let entry = function.entry;
@@ -7146,7 +7455,8 @@ fn emits_long_default_branch_for_far_jump_table_target() {
                 MachineOperand::block(target),
                 MachineOperand::block(target),
             ],
-        ),
+        )
+        .with_implicits(Vec::new(), vec![T4, T5]),
     );
     for _ in 0..1000 {
         function.append_inst(

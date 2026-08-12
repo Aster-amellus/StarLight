@@ -6,7 +6,7 @@ use crate::mir::analysis::alias::explicitly_addressed_locals;
 use crate::mir::core::expr::{binary_i32, const_i32, copy_local, unary_i32};
 use crate::mir::core::liveness::LocalLiveness;
 use crate::mir::core::scalar_transfer::{BoolCombine, ConditionalPredicate, ScalarRegionTransfer};
-use crate::mir::core::visit::LocalAccessCounts;
+use crate::mir::core::visit::{LocalAccessCounts, statement_reads_local, terminator_reads_local};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::{PassCounters, rejection_reasons};
@@ -69,6 +69,7 @@ rejection_reasons! {
         ControlShape => Capability, "rejected_control_shape",
         NotMustExecute => Capability, "rejected_not_must_execute",
         ReductionShape => Capability, "rejected_reduction_shape",
+        AdditionalOutputs => Capability, "rejected_additional_outputs",
         AddressTaken => Capability, "rejected_address_taken",
         Pressure => Profitability, "rejected_pressure",
         Overlap => Capability, "rejected_overlap",
@@ -149,6 +150,7 @@ fn optimize_function(
             let candidate = match match_candidate(
                 function,
                 dom,
+                &counts,
                 &address_taken,
                 natural_loop,
                 &loop_blocks,
@@ -211,21 +213,26 @@ fn has_structural_candidate(function: &MirFunction) -> bool {
     let counts = LocalAccessCounts::analyze(function);
     let address_taken = explicitly_addressed_locals(function);
     function.blocks.iter().any(|(first, _)| {
-        ScalarRegionTransfer::analyze(function, &cfg, &counts, first)
-            .is_some_and(|region| match_region_candidate(function, &address_taken, region).is_ok())
+        ScalarRegionTransfer::analyze(function, &cfg, &counts, first).is_some_and(|region| {
+            matches!(
+                match_region_candidate(function, &counts, &address_taken, region),
+                Ok(_) | Err(Reject::AdditionalOutputs)
+            )
+        })
     })
 }
 
 fn match_candidate(
     function: &MirFunction,
     dom: &crate::mir::analysis::DominatorTree,
+    counts: &LocalAccessCounts,
     address_taken: &HashSet<LocalId>,
     natural_loop: &crate::mir::analysis::NaturalLoop,
     loop_blocks: &HashSet<BasicBlockId>,
     region: ScalarRegionTransfer,
 ) -> Result<Candidate, Reject> {
     let latch = natural_loop.unique_latch().ok_or(Reject::ControlShape)?;
-    let candidate = match_region_candidate(function, address_taken, region)?;
+    let candidate = match_region_candidate(function, counts, address_taken, region)?;
     if !candidate
         .blocks()
         .iter()
@@ -250,6 +257,7 @@ fn match_candidate(
 
 fn match_region_candidate(
     function: &MirFunction,
+    counts: &LocalAccessCounts,
     address_taken: &HashSet<LocalId>,
     region: ScalarRegionTransfer,
 ) -> Result<Candidate, Reject> {
@@ -257,6 +265,21 @@ fn match_region_candidate(
     let reduction = region
         .conditional_add_reduction()
         .ok_or(Reject::ReductionShape)?;
+    let dead_blocks = std::iter::once(region.update)
+        .chain(region.predicate.extra_block())
+        .collect::<HashSet<_>>();
+    // Invariant: applying this rewrite deletes the old update region and only
+    // emits the masked accumulator update in the entry block. Every other
+    // local defined by that region must therefore be a private compiler temp
+    // whose definitions and reads are wholly inside the region being deleted.
+    // Source locals or live-out temps are real region outputs and must reject
+    // until a transform emits their selected values explicitly.
+    if region.defined_locals().any(|local| {
+        local != reduction.accumulator
+            && !is_private_deleted_region_temp(function, counts, &dead_blocks, local)
+    }) {
+        return Err(Reject::AdditionalOutputs);
+    }
     if is_promotable_i32_local(function, reduction.accumulator)
         && !address_taken.contains(&reduction.accumulator)
     {
@@ -272,6 +295,34 @@ fn match_region_candidate(
     } else {
         Err(Reject::AddressTaken)
     }
+}
+
+fn is_private_deleted_region_temp(
+    function: &MirFunction,
+    counts: &LocalAccessCounts,
+    dead_blocks: &HashSet<BasicBlockId>,
+    local: LocalId,
+) -> bool {
+    if !function.locals.get(local).is_some_and(|decl| {
+        decl.ty == MirType::I32 && decl.object.is_none() && decl.kind == LocalKind::Temp
+    }) {
+        return false;
+    }
+    if !counts
+        .definition_sites(local)
+        .iter()
+        .all(|site| dead_blocks.contains(&site.block()))
+    {
+        return false;
+    }
+    function.blocks.iter().all(|(block_id, block)| {
+        dead_blocks.contains(&block_id)
+            || (!block
+                .statements
+                .iter()
+                .any(|statement| statement_reads_local(statement, local))
+                && !terminator_reads_local(&block.terminator, local))
+    })
 }
 
 fn is_promotable_i32_local(function: &MirFunction, local: LocalId) -> bool {

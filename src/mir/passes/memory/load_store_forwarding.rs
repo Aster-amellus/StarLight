@@ -192,11 +192,23 @@ fn record_local_load(
 ) {
     match rvalue {
         Rvalue::Use(Operand::Copy(place)) => {
+            // Invariant: after `local = place`, every later spelling of
+            // `place` observes the new value of `local`. If `local` helped
+            // form the loaded address, the just-loaded value belongs to the
+            // old address expression and cannot be cached for the new one.
+            if local_uses_in_place(place).contains(&local) {
+                return;
+            }
             if let Some(version) = load_version_key(place, location, alias, memory) {
                 cache.insert(version, cached_copy_local_load(local, place));
             }
         }
         Rvalue::Load(place) => {
+            // Same address-stability boundary as copy loads: the destination
+            // cannot also be an address input for the cached dynamic place.
+            if local_uses_in_place(place).contains(&local) {
+                return;
+            }
             if let Some(version) = load_version_key(place, location, alias, memory) {
                 cache.insert(version, cached_copy_local_load(local, place));
             }
@@ -311,7 +323,7 @@ fn stored_value(rvalue: &Rvalue) -> Option<&Operand> {
 fn load_cache_key(place: &Place, alias: &AliasFacts) -> Option<MemoryKey> {
     alias
         .precise_place_key(place)
-        .or_else(|| alias.exact_place_key(place))
+        .or_else(|| alias.locally_stable_exact_place_key(place))
 }
 
 fn load_version_key(

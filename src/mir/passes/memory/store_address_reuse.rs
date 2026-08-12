@@ -28,7 +28,10 @@ struct UpdateStore {
 
 impl MirPass for ReuseUpdateStoreAddress {
     fn info(&self) -> PassInfo {
-        PassInfo::new("store-address-reuse")
+        PassInfo::disabled_by(
+            "store-address-reuse",
+            "STARLIGHT_DISABLE_STORE_ADDRESS_REUSE",
+        )
     }
 
     fn run_with_context(
@@ -126,6 +129,7 @@ fn update_store_pattern(statements: &[Statement], start: usize) -> Option<Update
                         candidate == place
                     });
                     if exact_copies == 1
+                        && !place_uses_local(place, *loaded_value)
                         && statements[start + 1..end]
                             .iter()
                             .all(|statement| !statement_changes_place_address(statement, place))

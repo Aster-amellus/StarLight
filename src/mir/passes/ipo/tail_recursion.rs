@@ -1,6 +1,6 @@
 use crate::error::CompileError;
 use crate::mir::analysis::RecursiveRegionSummary;
-use crate::mir::core::expr::copy_local;
+use crate::mir::core::expr::{copy_local, local_address_is_taken};
 use crate::mir::core::remap::{remap_statement, remap_terminator};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -23,34 +23,57 @@ impl MirPass for TailRecursionElim {
         ctx: &mut MirPassContext,
     ) -> Result<PreservedAnalyses, CompileError> {
         let mut changed_functions = 0usize;
+        let mut rejected_destination = 0usize;
         for function in &mut program.functions {
-            if optimize_function(function)? {
+            let result = optimize_function(function)?;
+            if result.changed {
                 changed_functions += 1;
             }
+            rejected_destination += result.rejected_destination;
         }
         ctx.stats
             .inc(self.info().name, "changed_functions", changed_functions);
+        ctx.stats.inc(
+            self.info().name,
+            "rejected_destination",
+            rejected_destination,
+        );
         Ok(ChangeSet::cfg()
             .union(ChangeSet::locals())
             .preserved_if(changed_functions != 0))
     }
 }
 
-fn optimize_function(function: &mut MirFunction) -> Result<bool, CompileError> {
+#[derive(Default)]
+struct TailRecursionResult {
+    changed: bool,
+    rejected_destination: usize,
+}
+
+fn optimize_function(function: &mut MirFunction) -> Result<TailRecursionResult, CompileError> {
     let summary = RecursiveRegionSummary::analyze(function);
     let params = summary.params().to_vec();
     if params.is_empty() {
-        return Ok(false);
+        return Ok(TailRecursionResult::default());
     }
 
+    let mut result = TailRecursionResult::default();
     let tail_blocks = summary
         .self_calls()
         .iter()
-        .filter(|call| call.tail && call.args.len() == params.len())
-        .map(|call| call.block)
+        .filter_map(|call| {
+            if !call.tail || call.args.len() != params.len() {
+                return None;
+            }
+            if !tail_destination_is_discardable(function, &call.destination) {
+                result.rejected_destination += 1;
+                return None;
+            }
+            Some(call.block)
+        })
         .collect::<Vec<_>>();
     if tail_blocks.is_empty() {
-        return Ok(false);
+        return Ok(result);
     }
 
     let old_entry = function.entry;
@@ -81,7 +104,27 @@ fn optimize_function(function: &mut MirFunction) -> Result<bool, CompileError> {
     for (block_id, args) in rewrites {
         rewrite_tail_call(function, block_id, old_entry, &loop_params, args)?;
     }
-    Ok(true)
+    result.changed = true;
+    Ok(result)
+}
+
+fn tail_destination_is_discardable(function: &MirFunction, destination: &Option<Place>) -> bool {
+    // Tail-call lowering removes the recursive return assignment. That write
+    // is unobservable only for a plain scalar local whose storage cannot be
+    // reached through an address; every non-local or unknown destination
+    // remains a real effect and rejects the rewrite.
+    match destination {
+        None => true,
+        Some(Place::Local(local)) => function.locals.get(*local).is_some_and(|decl| {
+            decl.object.is_none()
+                && matches!(
+                    decl.kind,
+                    LocalKind::Param | LocalKind::Source | LocalKind::Temp
+                )
+                && !local_address_is_taken(function, *local)
+        }),
+        Some(Place::Global(_) | Place::Deref(_) | Place::Index { .. }) => false,
+    }
 }
 
 fn rewrite_tail_call(

@@ -471,13 +471,18 @@ fn exact_load(
     // pointer dereferences. Admit those values only when the pointer local is
     // structurally stable; equal full MemorySSA stamps then remove a repeated
     // LSU operation without carrying the value through any write or call.
+    // Invariant: an equal MemorySSA stamp proves the loaded object is
+    // unchanged, but it does not version memory reads used to form that
+    // object's address. Dynamic fallback keys therefore require an address
+    // expression made only from constants and non-address-exposed copied
+    // locals; a memory-valued or moved index is Unknown and rejects.
     let memory = if matches!(place, Place::Deref(_)) {
         context.alias.locally_stable_exact_place_key(place)?
     } else {
         context
             .alias
             .precise_place_key(place)
-            .or_else(|| context.alias.exact_place_key(place))?
+            .or_else(|| context.alias.locally_stable_exact_place_key(place))?
     };
     let stamp = context
         .memory

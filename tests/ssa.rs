@@ -772,6 +772,122 @@ fn optimized_ssa_removes_dead_scalar_assignments() {
 }
 
 #[test]
+fn optimized_ssa_keeps_unused_potentially_trapping_division() {
+    let dump = ssa_optimized_without_mir_o1_dump(
+        r#"
+        int main() {
+            int divisor = getint();
+            int quotient = 1 / divisor;
+            return 0;
+        }
+        "#,
+    );
+
+    assert!(dump.contains("div.i32"), "{dump}");
+}
+
+#[test]
+fn optimized_ssa_keeps_unused_division_by_negative_one() {
+    let dump = ssa_optimized_without_mir_o1_dump(
+        r#"
+        int main() {
+            int value = getint();
+            int quotient = value / -1;
+            return 0;
+        }
+        "#,
+    );
+
+    assert!(dump.contains("div.i32"), "{dump}");
+}
+
+#[test]
+fn optimized_ssa_removes_unused_proven_total_division() {
+    let dump = ssa_optimized_without_mir_o1_dump(
+        r#"
+        int main() {
+            int value = getint();
+            int quotient = value / 3;
+            return 0;
+        }
+        "#,
+    );
+
+    assert!(!dump.contains("div.i32"), "{dump}");
+}
+
+#[test]
+fn optimized_ssa_keeps_unused_address_with_memory_valued_index() {
+    let pointer_ty = MirType::Pointer {
+        pointee: ScalarType::I32,
+    };
+    let mut locals = Arena::new();
+    let base = locals.push(LocalDecl {
+        name: Some("base".to_string()),
+        ty: pointer_ty,
+        object: None,
+        kind: LocalKind::Param,
+    });
+    let index_address = locals.push(LocalDecl {
+        name: Some("index_address".to_string()),
+        ty: pointer_ty,
+        object: None,
+        kind: LocalKind::Param,
+    });
+    let address = locals.push(LocalDecl {
+        name: Some("address".to_string()),
+        ty: pointer_ty,
+        object: None,
+        kind: LocalKind::Temp,
+    });
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(address),
+            rvalue: Rvalue::AddressOf(Place::Index {
+                base: Box::new(Place::Deref(base)),
+                index: Operand::Copy(Box::new(Place::Deref(index_address))),
+                stride: 1,
+                element: ScalarType::I32,
+            }),
+        }],
+        terminator: Terminator::Return(Some(Operand::Const(ConstValue::I32(0)))),
+    });
+    let mut program = match build_ssa_program(&MirProgram {
+        symbols: SymbolTable::new(),
+        globals: Vec::new(),
+        functions: vec![MirFunction {
+            symbol: SymbolId::from_raw(0),
+            sig: FunctionSig {
+                params: vec![
+                    ParamSig::scalar(HirType::Pointer {
+                        pointee: ScalarType::I32,
+                    }),
+                    ParamSig::scalar(HirType::Pointer {
+                        pointee: ScalarType::I32,
+                    }),
+                ],
+                ret: HirType::I32,
+            },
+            locals,
+            blocks,
+            entry: BasicBlockId::from_raw(0),
+        }],
+    }) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+
+    if let Err(err) = verify_mir_ssa_program(&program) {
+        panic!("invalid SSA test fixture: {err}");
+    }
+    optimize_ssa(&mut program);
+    let dump = dump_ssa(&program);
+
+    assert!(dump.contains(" = addr_of "), "{dump}");
+}
+
+#[test]
 fn optimized_ssa_adce_removes_dead_phi_tree() {
     let dump = ssa_optimized_without_mir_o1_dump(
         r#"

@@ -5,6 +5,7 @@ use crate::hir::{ConstValue, types::ScalarType};
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::analysis::memory_effects::RegionMemoryEffects;
 use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
+use crate::mir::core::expr::{address_taken_plain_locals, binary_operation_is_total};
 use crate::mir::core::loop_facts::{LoopValueContract, loop_local_def_counts};
 use crate::mir::core::loop_shape::LoopSimplifyForm;
 use crate::mir::core::visit::{statement_reads_local, terminator_reads_local};
@@ -30,6 +31,7 @@ struct HoistContext<'a> {
     latch: BasicBlockId,
     alias: &'a AliasFacts,
     memory_effects: &'a RegionMemoryEffects,
+    address_taken: &'a HashSet<LocalId>,
 }
 
 impl MirPass for LoopInvariantCodeMotion {
@@ -95,6 +97,7 @@ fn hoist_loop(
     let values = LoopValueContract::analyze(function, cfg, &form)?;
     let memory_effects = RegionMemoryEffects::analyze(function, alias, loop_blocks.iter().copied())
         .ok_or_else(|| CompileError::new("internal error: invalid LICM loop block"))?;
+    let address_unstable = address_taken_plain_locals(function);
     let hoist_context = HoistContext {
         def_counts: &def_counts,
         loop_blocks,
@@ -104,6 +107,7 @@ fn hoist_loop(
         latch: form.latch(),
         alias,
         memory_effects: &memory_effects,
+        address_taken: &address_unstable,
     };
     let mut by_block = HashMap::<BasicBlockId, Vec<usize>>::new();
     let mut hoisted = Vec::new();
@@ -196,9 +200,10 @@ fn is_hoistable_statement(
             context.def_counts,
             context.alias,
             context.memory_effects,
+            context.address_taken,
         );
     }
-    rvalue_is_loop_invariant(rvalue, context.def_counts)
+    rvalue_is_loop_invariant(rvalue, context.def_counts, context.address_taken)
 }
 
 fn definition_dominates_loop_uses(
@@ -255,23 +260,32 @@ fn definition_dominates_use(
     }
 }
 
-fn rvalue_is_loop_invariant(rvalue: &Rvalue, def_counts: &HashMap<LocalId, usize>) -> bool {
+fn rvalue_is_loop_invariant(
+    rvalue: &Rvalue,
+    def_counts: &HashMap<LocalId, usize>,
+    address_taken: &HashSet<LocalId>,
+) -> bool {
     match rvalue {
-        Rvalue::Use(operand) => operand_is_loop_invariant(operand, def_counts),
+        Rvalue::Use(operand) => operand_is_loop_invariant(operand, def_counts, address_taken),
         Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
-            operand_is_loop_invariant(arg, def_counts)
+            operand_is_loop_invariant(arg, def_counts, address_taken)
         }
         Rvalue::Binary { op, lhs, rhs, ty } => {
             is_safe_hoist_binary(*op, *ty, rhs)
-                && operand_is_loop_invariant(lhs, def_counts)
-                && operand_is_loop_invariant(rhs, def_counts)
+                && operand_is_loop_invariant(lhs, def_counts, address_taken)
+                && operand_is_loop_invariant(rhs, def_counts, address_taken)
         }
         Rvalue::Load(_) => false,
-        Rvalue::AddressOf(place) => address_of_place_is_loop_invariant(place, def_counts),
+        Rvalue::AddressOf(place) => {
+            address_of_place_is_loop_invariant(place, def_counts, address_taken)
+        }
     }
 }
 
 fn is_safe_hoist_binary(op: MirBinaryOp, ty: ScalarType, rhs: &Operand) -> bool {
+    if !binary_operation_is_total(op, ty, rhs) {
+        return false;
+    }
     match (op, ty) {
         // PERF: A positive constant i32 divisor cannot divide by zero or trigger
         // the MIN / -1 overflow case, so speculative loop-preheader execution is
@@ -284,28 +298,42 @@ fn is_safe_hoist_binary(op: MirBinaryOp, ty: ScalarType, rhs: &Operand) -> bool 
     }
 }
 
-fn operand_is_loop_invariant(operand: &Operand, def_counts: &HashMap<LocalId, usize>) -> bool {
+fn operand_is_loop_invariant(
+    operand: &Operand,
+    def_counts: &HashMap<LocalId, usize>,
+    address_taken: &HashSet<LocalId>,
+) -> bool {
     match operand {
         Operand::Const(_) => true,
-        Operand::Copy(place) | Operand::Move(place) => place_is_loop_invariant(place, def_counts),
+        Operand::Copy(place) | Operand::Move(place) => {
+            place_is_loop_invariant(place, def_counts, address_taken)
+        }
     }
 }
 
-fn place_is_loop_invariant(place: &Place, def_counts: &HashMap<LocalId, usize>) -> bool {
+fn place_is_loop_invariant(
+    place: &Place,
+    def_counts: &HashMap<LocalId, usize>,
+    address_taken: &HashSet<LocalId>,
+) -> bool {
     match place {
-        Place::Local(local) => !def_counts.contains_key(local),
+        Place::Local(local) => !def_counts.contains_key(local) && !address_taken.contains(local),
         Place::Global(_) | Place::Deref(_) | Place::Index { .. } => false,
     }
 }
 
-fn address_of_place_is_loop_invariant(place: &Place, def_counts: &HashMap<LocalId, usize>) -> bool {
+fn address_of_place_is_loop_invariant(
+    place: &Place,
+    def_counts: &HashMap<LocalId, usize>,
+    address_taken: &HashSet<LocalId>,
+) -> bool {
     match place {
-        Place::Local(local) => !def_counts.contains_key(local),
+        Place::Local(local) => !def_counts.contains_key(local) && !address_taken.contains(local),
         Place::Global(_) => true,
-        Place::Deref(local) => !def_counts.contains_key(local),
+        Place::Deref(local) => !def_counts.contains_key(local) && !address_taken.contains(local),
         Place::Index { base, index, .. } => {
-            address_of_place_is_loop_invariant(base, def_counts)
-                && operand_is_loop_invariant(index, def_counts)
+            address_of_place_is_loop_invariant(base, def_counts, address_taken)
+                && operand_is_loop_invariant(index, def_counts, address_taken)
         }
     }
 }
@@ -315,11 +343,12 @@ fn rvalue_is_loop_invariant_load(
     def_counts: &HashMap<LocalId, usize>,
     alias: &AliasFacts,
     memory_effects: &RegionMemoryEffects,
+    address_taken: &HashSet<LocalId>,
 ) -> bool {
     let Rvalue::Load(place) = rvalue else {
         return false;
     };
-    load_place_not_aliased(place, def_counts, alias, memory_effects)
+    load_place_not_aliased(place, def_counts, alias, memory_effects, address_taken)
 }
 
 fn load_place_not_aliased(
@@ -327,16 +356,19 @@ fn load_place_not_aliased(
     def_counts: &HashMap<LocalId, usize>,
     alias: &AliasFacts,
     memory_effects: &RegionMemoryEffects,
+    address_taken: &HashSet<LocalId>,
 ) -> bool {
     if memory_effects.may_clobber_place(alias, place) {
         return false;
     }
     match place {
-        Place::Local(local) | Place::Deref(local) => !def_counts.contains_key(local),
+        Place::Local(local) | Place::Deref(local) => {
+            !def_counts.contains_key(local) && !address_taken.contains(local)
+        }
         Place::Global(_) => true,
         Place::Index { base, index, .. } => {
-            load_place_not_aliased(base, def_counts, alias, memory_effects)
-                && operand_is_loop_invariant(index, def_counts)
+            load_place_not_aliased(base, def_counts, alias, memory_effects, address_taken)
+                && operand_is_loop_invariant(index, def_counts, address_taken)
         }
     }
 }

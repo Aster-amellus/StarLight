@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, HashSet};
 
 use crate::hir::symbol::SymbolId;
-use crate::mir::core::expr::address_taken_locals;
+use crate::mir::core::cfg::unique_terminator_successors;
+use crate::mir::core::expr::{address_taken_locals, binary_operation_is_total};
+use crate::mir::core::visit::place_address_reads_memory;
 use crate::mir::{
     LocalId, LocalKind, MirFunction, MirProgram, Operand, Place, Rvalue, Statement, Terminator,
 };
@@ -20,6 +22,7 @@ enum Effect {
 /// remaining functions. Unknown and runtime calls are observable.
 pub struct FunctionEffectAnalysis {
     effects: BTreeMap<u32, Effect>,
+    total: BTreeMap<u32, bool>,
 }
 
 impl FunctionEffectAnalysis {
@@ -35,13 +38,24 @@ impl FunctionEffectAnalysis {
             .map(|symbol| (symbol, Effect::Pure))
             .collect::<BTreeMap<_, _>>();
 
+        let mut total = functions
+            .iter()
+            .copied()
+            .map(|symbol| (symbol, false))
+            .collect::<BTreeMap<_, _>>();
+
         loop {
             let before = effects.clone();
+            let total_before = total.clone();
             for function in &program.functions {
                 effects.insert(function.symbol.raw(), function_effect(function, &before));
+                total.insert(
+                    function.symbol.raw(),
+                    function_is_total(function, &total_before),
+                );
             }
-            if effects == before {
-                return Self { effects };
+            if effects == before && total == total_before {
+                return Self { effects, total };
             }
         }
     }
@@ -54,6 +68,10 @@ impl FunctionEffectAnalysis {
         self.effects
             .get(&callee.raw())
             .is_some_and(|effect| *effect <= Effect::ReadOnly)
+    }
+
+    pub fn is_total(&self, callee: SymbolId) -> bool {
+        self.total.get(&callee.raw()).copied().unwrap_or(false)
     }
 }
 
@@ -237,4 +255,123 @@ fn local_is_scalar(function: &MirFunction, local: LocalId) -> bool {
         .locals
         .get(local)
         .is_some_and(|decl| decl.object.is_none())
+}
+
+fn function_is_total(function: &MirFunction, total: &BTreeMap<u32, bool>) -> bool {
+    let Some(entry) = function.blocks.get(function.entry) else {
+        return false;
+    };
+    let mut visiting = HashSet::new();
+    let mut visited = HashSet::new();
+    block_is_total_dag(
+        function,
+        function.entry,
+        entry,
+        total,
+        &mut visiting,
+        &mut visited,
+    )
+}
+
+fn block_is_total_dag(
+    function: &MirFunction,
+    block_id: crate::mir::BasicBlockId,
+    block: &crate::mir::BasicBlock,
+    total: &BTreeMap<u32, bool>,
+    visiting: &mut HashSet<crate::mir::BasicBlockId>,
+    visited: &mut HashSet<crate::mir::BasicBlockId>,
+) -> bool {
+    if visited.contains(&block_id) {
+        return true;
+    }
+    if !visiting.insert(block_id) {
+        return false;
+    }
+    if !block.statements.iter().all(statement_is_total)
+        || !terminator_is_total(&block.terminator, total)
+    {
+        return false;
+    }
+    for successor in unique_terminator_successors(&block.terminator) {
+        let Some(successor_block) = function.blocks.get(successor) else {
+            return false;
+        };
+        if !block_is_total_dag(
+            function,
+            successor,
+            successor_block,
+            total,
+            visiting,
+            visited,
+        ) {
+            return false;
+        }
+    }
+    visiting.remove(&block_id);
+    visited.insert(block_id);
+    true
+}
+
+fn statement_is_total(statement: &Statement) -> bool {
+    match statement {
+        Statement::Assign { place, rvalue } => {
+            place_address_is_total(place) && rvalue_is_total(rvalue)
+        }
+        Statement::Store { address, value, .. } => {
+            operand_is_total(address) && operand_is_total(value)
+        }
+        Statement::ZeroInit { place, .. } => place_address_is_total(place),
+    }
+}
+
+fn terminator_is_total(terminator: &Terminator, total: &BTreeMap<u32, bool>) -> bool {
+    match terminator {
+        Terminator::Goto(_) => true,
+        Terminator::Unreachable => false,
+        Terminator::SwitchBool { discr, .. } | Terminator::SwitchInt { discr, .. } => {
+            operand_is_total(discr)
+        }
+        Terminator::Return(value) => value.as_ref().is_none_or(operand_is_total),
+        Terminator::Call {
+            callee,
+            args,
+            destination,
+            ..
+        } => {
+            total.get(&callee.raw()).copied().unwrap_or(false)
+                && args.iter().all(operand_is_total)
+                && destination.as_ref().is_none_or(place_address_is_total)
+        }
+    }
+}
+
+fn rvalue_is_total(rvalue: &Rvalue) -> bool {
+    match rvalue {
+        Rvalue::Use(operand) => operand_is_total(operand),
+        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => operand_is_total(arg),
+        Rvalue::Binary {
+            op, lhs, rhs, ty, ..
+        } => {
+            operand_is_total(lhs)
+                && operand_is_total(rhs)
+                && binary_operation_is_total(*op, *ty, rhs)
+        }
+        Rvalue::AddressOf(place) => place_address_is_total(place),
+        Rvalue::Load(_) => false,
+    }
+}
+
+fn operand_is_total(operand: &Operand) -> bool {
+    match operand {
+        Operand::Const(_) => true,
+        Operand::Copy(place) | Operand::Move(place) => place_value_is_total(place),
+    }
+}
+
+fn place_value_is_total(place: &Place) -> bool {
+    matches!(place, Place::Local(_) | Place::Global(_))
+}
+
+fn place_address_is_total(place: &Place) -> bool {
+    !place_address_reads_memory(place)
 }

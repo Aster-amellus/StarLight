@@ -59,7 +59,7 @@ fn can_swap_load_before(load: &LirStatement, previous: &LirStatement) -> bool {
     else {
         return false;
     };
-    if !pure_non_memory_rvalue(prev_rvalue) {
+    if !rvalue_is_reorderable_before_load(prev_rvalue) {
         return false;
     }
     if prev_dst == load_dst {
@@ -71,43 +71,6 @@ fn can_swap_load_before(load: &LirStatement, previous: &LirStatement) -> bool {
     }
     let prev_uses = rvalue_vregs(prev_rvalue);
     !prev_uses.contains(load_dst)
-}
-
-fn pure_non_memory_rvalue(rvalue: &LirRvalue) -> bool {
-    matches!(
-        rvalue,
-        LirRvalue::Use(_)
-            | LirRvalue::Unary { .. }
-            | LirRvalue::Binary { .. }
-            | LirRvalue::Cast { .. }
-            | LirRvalue::AddressOf(_)
-    ) && !rvalue_has_memory_read(rvalue)
-}
-
-fn rvalue_has_memory_read(rvalue: &LirRvalue) -> bool {
-    match rvalue {
-        LirRvalue::Load(_) => true,
-        LirRvalue::Use(operand) => operand_has_memory_read(operand),
-        LirRvalue::Unary { arg, .. } | LirRvalue::Cast { arg, .. } => operand_has_memory_read(arg),
-        LirRvalue::Binary { lhs, rhs, .. } => {
-            operand_has_memory_read(lhs) || operand_has_memory_read(rhs)
-        }
-        LirRvalue::AddressOf(_) => false,
-    }
-}
-
-fn operand_has_memory_read(operand: &LirOperand) -> bool {
-    match operand {
-        LirOperand::Const(_) => false,
-        LirOperand::Copy(place) | LirOperand::Move(place) => place_has_memory_read(place),
-    }
-}
-
-fn place_has_memory_read(place: &LirPlace) -> bool {
-    match place {
-        LirPlace::Deref(_) | LirPlace::Index { .. } => true,
-        LirPlace::VReg(_) | LirPlace::FrameObject(_) | LirPlace::Global(_) => false,
-    }
 }
 
 fn rvalue_vregs(rvalue: &LirRvalue) -> Vec<VRegId> {

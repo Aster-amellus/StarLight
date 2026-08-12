@@ -715,6 +715,49 @@ liveness 估算 preheader、body 和 split latch 的整数/浮点 peak pressure�
 `STARLIGHT_MACHINE_LOOP_STATS` 会输出候选、hoist 和 CFG/preheader/call/use-order/
 pressure 拒绝计数，最终 spill/reload/remat 仍是收益接受门。
 
+严格形状的 Machine invariant materialization 之后、自然循环常量 CSE 与 cursor
+elimination 之前运行 exact runtime-divisor strength reduction。它复用
+`MachineLoopInfo` 的完整 CFG、自然循环、preheader、嵌套深度
+和 loop-invariant 定义查询，只处理 `divw/remw` 的 divisor 在循环真正入口之前定义、
+循环内不改写且 loop/preheader 均无 call 的候选。setup 插在 zero-trip guard 之后、进入
+header 的最终 jump 之前；同一自然循环中相同 divisor 的候选共享 setup，支配后续同一
+numerator 的 `remw` 还可把已算出的 quotient 交给 `divw`，不重复 reciprocal product。
+
+精确 lowering 先把 signed-i32 numerator/divisor 转成 unsigned absolute value，并令
+`safe_d=max(abs(d),1)`。setup 只执行一次硬件
+`M = floor((2^63-1)/safe_d)+1 = ceil(2^63/safe_d)`；每次迭代的无符号商是
+`mulhu(2*abs(n), M)`。因为 `abs(n), safe_d <= 2^31`，向上取整 reciprocal 带来的商
+误差严格小于 `2^-32`，而任一非整数 i32 商距下一个整数至少 `1/d >= 2^-31`，所以高
+64 位就是精确 floor quotient，不需要 multiply-back/correction。随后按 numerator 与
+divisor 的符号恢复商；remainder 仍按 `n-q*d` 计算。`d==0` 显式选择 RV64
+`DIVW=-1/REMW=n`，`INT_MIN/-1` 也保持 RV64 wrapping 结果。所有 reciprocal 运算使用
+64-bit Machine opcode，源 MIR 的 i32 类型和严格 FP 路径均不改变。
+
+盈利性只接受“同一循环每轮至少两个相同 divisor 操作”或“候选位于至少二层自然循环”
+之一；普通动态单层单操作保留硬件 `divw/remw`。候选和 baseline 在相同 pre-RA
+schedule 后分别运行真实 GreedyRA，任何新增 spill/reload/store/split、callee-save 或
+frame byte 都整函数回滚。`sl1/2/3` 因嵌套 stencil 的每点 `/f` 命中，hot path 的
+`divw` 被一个 setup `divu` 和每点一个 `mulhu` 取代；`h-9-01/02/03` 的 paired
+`remw/divw` 共享 quotient。其余 54 个 performance fixture 汇编逐字节不变；
+`shuffle` 的两个浅层单操作因不盈利拒绝，`h-5`、sort 与 transpose 的 loop-variant
+divisor 拒绝。`STARLIGHT_MACHINE_LOOP_STATS` 额外输出 divisor candidate、rewrite、
+细分拒绝与 RA rollback 计数。
+
+runtime-divisor 之后，同一 `loop-invariant` 子阶段还用 `MachineLoopInfo` 覆盖旧 pass
+无法表示的多块自然循环。候选仅为大整数 `pseudo.loadimm`；自然循环必须完整可达、header
+支配全部 loop block、存在唯一 preheader，且 loop/preheader 均无 call。每个候选 vreg
+必须单定义，所有 use 留在循环内，定义支配每个跨块 use，同块 use 严格位于定义之后。
+相同 immediate 还必须具有相同 Machine 类型，才会合并为一个 preheader
+materialization。未知 CFG、旁路入口、外部 use、多定义和 loop-carried 旧值读取均保留原码。
+
+多块变换只接受至少两个同类 materialization，并且每个函数最多选择一个等价类；排序先看
+可删除 materialization 数，再看自然循环 nesting depth。这个门槛保证候选在寄存器分配前
+已经净删至少一条静态指令，避免单例 LICM 被 GreedyRA 变成“preheader `li` + 每轮 `mv`”。
+候选从已经接受 runtime-divisor 的机器码建立事务 baseline，再经相同 scheduler、verifier
+和真实 GreedyRA；任何新增 spill/reload/store/split、callee-save 或 frame byte 都只回滚
+该自然循环 CSE，不丢失 divisor 和旧严格形状 LICM。`reject_unprofitable` 记录单例拒绝，
+`constant_materializations_eliminated` 记录实际 CSE 数。
+
 历史冻结联合 A/B 曾把 `crypto-1` 的改善共同归因于 scalar-global promotion 与
 split-latch Machine LICM；该实验没有隔离两个 pass，已经不能作为保留 promotion
 的证据。当前 baseline 上对全部 15 个受 promotion 影响的 performance 样例做了
@@ -761,6 +804,23 @@ repeated-add one-past 值一致且不会提前模 2^64 相等。改写先以 Mac
 GreedyRA，任何新增 spill/reload/store/remat/split、frame growth 或 callee-save growth
 都整函数回滚。
 
+cursor rewrite 还会查询同一个 `MachineLoopInfo`，但只在严格的 entered-domain 蕴含成立时
+删除 inner zero-trip guard：外层 natural loop 必须是同一 i32 bound 上的 signed
+`iv < bound`，IV 由唯一的零初始化和唯一 latch `addiw +1` 构成，bound 在整个外层循环
+内不改写，而且外层 entered body edge 支配 inner preheader。零起点循环在
+`bound <= 0` 时不可能进入；在 `bound > 0` 时最后一次更新最多得到 `INT_MAX`，因此递推
+不会 wrapping，任何已进入的 inner preheader 都严格蕴含 `bound > 0`。不同 bound、负
+起点、多 latch、非 unit update、旁路入口或 loop-variant bound 均保留原 guard。
+
+删除冷 guard 仍可能改变 GreedyRA 的分配选择。后端因此保留两级事务：先评估
+`cursor + implied-guard elimination`；若它增加 callee-save、frame 或任何 spill/split
+成本，再从同一未调度 baseline 生成保留 entry guard 的 cursor，经过相同 schedule 和
+GreedyRA 后作为保守 fallback。这样不会因激进子阶段失败而丢失原 steady-state cursor
+收益。最终 60-case 汇编中，`01_mm` 每例删除 4 条、`many_mat` 每例删除 7 条、
+`h-10` 与 `conv2d` 每例各删除 1 条条件分支，共 4 个 family、12 个 fixture；`sl`
+三例触发保守 fallback 并与阶段前汇编逐字节相同，其余 48 例也不变。两级结果分别由
+`entry_guards_eliminated` 与 `entry_guard_rollbacks` 统计。
+
 `01_mm1/2/3` 的两个主要 pointwise inner loop 因此从 9 条降为 8 条 steady-state
 指令，最终 RA 仍为零 spill；严格配对的 5 次 QEMU 中位吞吐分别提高 12.68%、14.22%
 和 13.87%，即使采用最佳 baseline 对最差 candidate 的保守比较仍提高 6.37%、9.83%
@@ -788,6 +848,21 @@ pre-RA scheduling 之后会局部化 compiler-owned global 地址。
 `GlobalAddressLayout` 和 global emitter 共享完全相同的 `.data`/`.bss` 顺序、
 对齐和 padding，因此后端可以给本编译单元定义的 global 生成同地址局部别名，
 并用 `lla` 代替 PIE 下会经过 GOT load 的 `la`。外部 symbol 保持原始取址语义。
+既有 global-address transaction 和首次 GreedyRA 完成后，后端还会有界地尝试一次
+自然循环内的同符号地址共享。候选必须来自精确的 compiler-owned local label，具有
+唯一 preheader 和显式 `jal zero` true-entry，loop/preheader 均无 call；每个地址定义
+的全部替换 use 必须 loop-local、由原定义支配且同块位于定义之后。pass 复用一个已有
+address vreg，把其 `LoadAddress` 移到 zero-trip guard 之后的 true-entry，最多处理一个
+候选，不移动 load/store 或 FP 指令。
+
+该子阶段复用首次 allocation 作为 baseline，只对实际候选再运行一次 GreedyRA。新增
+spill/reload/store、split、callee-save 或 frame byte 会回滚；随后以 `lla=2`、其他
+Machine 指令 `=1`，在物理 copy fold、schedule 与 frame operand finalization 后比较
+最终成本，静态成本增长同样回滚。冻结的 60-case 汇编中只有 FFT、Huffman、shuffle
+各三例改变：每例分别删除 1、2、2 个循环内 `lla`，load/store/branch、frame 和
+callee-save 不变；所有其他 fixture 逐字节不变。早期多候选版本因约 24.5% 编译时间
+增长已被废弃。
+
 复杂的跨 global 共享 anchor 已移出默认 pipeline：perf 消融中 crypto 与 huffman
 变化在约 ±1.2% 内，knapsack 删除后持平或改善，而实现需要约 1300 行候选搜索、
 区域放置和 RA 回滚逻辑。
@@ -849,7 +924,9 @@ MIR optimized
   -> LIR cleanup
   -> LIR-to-Machine lowering
   -> Machine producer/copy combine
-  -> Machine loop branch rotation and invariant materialization hoist
+  -> Machine loop branch rotation, invariant materialization hoist,
+     and exact invariant-divisor strength reduction
+  -> Machine cursor/end-pointer rewrite and entered-domain guard implication
   -> Machine pre-RA scheduling
   -> owned-global localization and bounded global anchor formation
   -> SlotIndex/live interval construction
@@ -1350,7 +1427,22 @@ RISC-V backend: target-specific peephole and ABI lowering
   开关 A/B 的静态汇编从 686 条降到 569 条，所有函数保持 0 spill/reload/store；可用
   `STARLIGHT_DISABLE_LOOP_BITWISE_DIGIT_REDUCTION` 独立二分。CRC1 的通用
   single-diamond canonicalization + XOR recurrence summary 将汇编从 170 行降到
-  129 行；7 次交替 QEMU SysY-time 中位数约从 116µs 降到 76µs；
+  129 行；7 次交替 QEMU SysY-time 中位数约从 116µs 降到 76µs。
+  同一 pass 还消费 canonical zero-start/unit-step 的两块 counted loop，并把
+  `state' = state / 2^k` 的动态轮数递推折叠成一个精确商。动态 bound 只在已有外层
+  natural loop 中接受，常量 bound 至少为 2；state 必须是唯一可观察输出，bound
+  loop-invariant，所有其他 loop-defined local 都必须 rewrite-private 且不得
+  address-taken。`rounds <= 0` 继续走原 header 的 zero-trip 路径；令
+  `L = ceil(32/k)`，`rounds >= L` 时结果必为 0，否则 `1 <= k*rounds <= 31`，使用
+  `(x + ((x >> 31) & ((1 << shift) - 1))) >> shift` 保持 signed i32 向零截断。
+  该公式由 `mir::core::expr` 与 bounded power ladder 共享，scratch 必须来自
+  `LoopValueContract` 证明的 rewrite-private local，不增加 local 或地址暴露；未知
+  divisor、额外 live-out、非嵌套动态短 loop 与 scratch 不足均拒绝。sort1/2/3 的
+  两条内层商循环各自从每轮四条商 lowering ALU、IV update 和 backedge 变成一次
+  bounded variable-shift 摘要；5×3 QEMU SysY-time 中位数平均从 21.653ms 降到
+  12.352ms（耗时 -43.0%），最终汇编每例增加 13 条冷 guard/summary 指令，但没有
+  新增 spill、reload、callee-save 或 frame traffic，其他 57 个 performance 样例
+  汇编不变；
 - `LoopStencilInteriorVersioning` / `loop-stencil-interior-versioning`：对严格的
   四层 `row/column/window-row/window-column` counted loop，把每个输出坐标版本化为
   check-free interior window 与原 boundary-checked slow path。它只依赖四个
@@ -1472,8 +1564,18 @@ RISC-V backend: target-specific peephole and ABI lowering
   liveness 折叠 `li r, 0; store r` 及
   `addi addr, base, imm; load/store off(addr)`。可编码的 `FrameIndex` 会在
   saved-register 集合稳定后定型为 RV64 offset/`addi`，所以栈地址也走同一
-  合法性逻辑；未知、大偏移仍交给 pseudo emitter 保守展开。文本层不再猜测
-  opcode 的 def/use。如果 long-branch 规划因为 machine-instruction upper bound 生成了
+  合法性逻辑。随后同一稳定子阶段还执行 post-RA block-local integer value
+  numbering：表达式 key 包含 I/M opcode、立即数、目标物理寄存器和每个源物理
+  寄存器的当前 epoch；只有同一目标仍保存已有结果时才删除后一次计算。每条未删除
+  指令按 typed operand role 更新 explicit/implicit def epoch，call 与
+  `ecall/ebreak` 是 ABI 边界；source/destination redefinition 和 two-address RMW
+  因此自然失效。候选只含无 implicit effect 的整数 R/I/Unary 指令，memory、FP、
+  CSR、atomic、control-flow、AUIPC 和 pseudo 均不进入表达式表。这一位置在
+  GreedyRA 之后，删除要求复用相同 physical destination，所以不延长 live range、
+  不重跑 RA，也不能新增 spill/frame traffic。S16 冻结的 60-case 汇编中，sort、
+  h-10、many_mat、matmul 和 sl 共 13 个 fixture 纯删除 31 条 `addi/slli/slliw`，
+  其余 47 个逐字节不变；unknown、大偏移仍交给 pseudo emitter 保守展开。文本层
+  不再猜测 opcode 的 def/use。如果 long-branch 规划因为 machine-instruction upper bound 生成了
   `branch-to-skip + lla + jalr` trampoline，但最终汇编布局证明目标仍在安全
   条件分支范围内，cleanup 会把它缩回单条条件分支；
 - machine block layout：后端发射汇编前会按 successor 贪心重排 basic

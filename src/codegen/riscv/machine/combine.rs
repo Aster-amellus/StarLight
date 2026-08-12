@@ -718,14 +718,9 @@ fn fold_redundant_physical_integer_expressions(insts: &mut Vec<MachineInst>) -> 
     let mut folded = 0usize;
 
     insts.retain(|inst| {
-        if inst.is_call()
-            || matches!(
-                inst.opcode,
-                MachineOpcode::Rv(RvOpcode::Ecall | RvOpcode::Ebreak)
-            )
-        {
-            // Calls and environment transfers are ABI register-effect boundaries,
-            // not ordinary explicit def-use operations.
+        if physical_effect_barrier(inst) {
+            // Effect boundaries are not ordinary explicit def-use operations.
+            // Facts never flow across them without an opcode-specific proof.
             epochs.clear();
             available.clear();
             return true;
@@ -924,12 +919,26 @@ fn foldable_physical_address_offset(
 }
 
 fn physical_sink_fold_barrier(inst: &MachineInst) -> bool {
-    inst.is_branch()
-        || inst.is_call()
-        || matches!(
-            inst.opcode,
-            MachineOpcode::Rv(RvOpcode::Ecall | RvOpcode::Ebreak)
-        )
+    physical_effect_barrier(inst)
+}
+
+fn physical_effect_barrier(inst: &MachineInst) -> bool {
+    if inst.is_branch() || inst.is_call() {
+        return true;
+    }
+    let MachineOpcode::Rv(opcode) = inst.opcode else {
+        return false;
+    };
+    matches!(
+        opcode,
+        RvOpcode::Ecall | RvOpcode::Ebreak | RvOpcode::Fence | RvOpcode::FenceI
+    ) || matches!(
+        opcode.profile(),
+        OperandProfile::Csr { .. }
+            | OperandProfile::CsrImm { .. }
+            | OperandProfile::AtomicLoad { .. }
+            | OperandProfile::AtomicStore { .. }
+    )
 }
 
 fn zero_materialization_destination(inst: &MachineInst) -> Option<PhysReg> {
@@ -1101,7 +1110,7 @@ fn foldable_physical_producer_copy(
                 return Some(copy_index);
             }
         }
-        if inst_mentions_phys_reg(copy, producer_dst) || copy.is_branch() || copy.is_call() {
+        if inst_mentions_phys_reg(copy, producer_dst) || physical_effect_barrier(copy) {
             return None;
         }
     }
@@ -1168,8 +1177,7 @@ fn physical_copy_fold_clobbers_live_reg(
     copy_dst: PhysReg,
 ) -> bool {
     insts.iter().any(|inst| {
-        inst.is_branch()
-            || inst.is_call()
+        physical_effect_barrier(inst)
             || !inst.implicit_uses.is_empty()
             || !inst.implicit_defs.is_empty()
             || inst_mentions_phys_reg(inst, producer_dst)
@@ -1244,7 +1252,11 @@ pub(super) fn analyze_physical_block_liveness(
                 defs,
                 live_in: HashSet::new(),
                 live_out: HashSet::new(),
-                successors: function.block_successors(block),
+                // Retargeting a physical producer is legal only when the old
+                // destination is dead on every explicit outgoing edge. Sparse
+                // switch lowering can place a branch before a non-terminator,
+                // so the bounded terminator bundle is insufficient here.
+                successors: block.explicit_successors(),
             },
         );
     }

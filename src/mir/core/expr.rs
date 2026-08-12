@@ -75,6 +75,22 @@ pub(crate) fn address_taken_locals(function: &MirFunction) -> HashSet<LocalId> {
         .collect()
 }
 
+/// Plain locals whose stored value may be changed through an unmodelled
+/// indirect write. Local objects remain stable address identities even when
+/// their contents are mutable, so callers that reason about scalar or pointer
+/// values must distinguish them from address-taken plain storage.
+pub(crate) fn address_taken_plain_locals(function: &MirFunction) -> HashSet<LocalId> {
+    address_taken_locals(function)
+        .into_iter()
+        .filter(|local| {
+            function
+                .locals
+                .get(*local)
+                .is_some_and(|decl| decl.object.is_none())
+        })
+        .collect()
+}
+
 /// Returns the local object whose address is formed, if any.
 ///
 /// `AddressOf(Deref(pointer))` computes the address already stored in
@@ -109,6 +125,79 @@ pub fn operand_const(operand: &Operand) -> Option<ConstValue> {
     match operand {
         Operand::Const(value) => Some(*value),
         Operand::Copy(_) | Operand::Move(_) => None,
+    }
+}
+
+/// Returns whether evaluating one MIR binary operation is total under the
+/// compiler's scalar execution contract.
+///
+/// Integer division/remainder may fail for zero and for the signed
+/// `MIN / -1` overflow case. Without a range proof for the left operand, a
+/// constant `-1` divisor is therefore still Unknown. Integer shifts require a
+/// statically in-range amount; consumers must reject dynamic amounts rather
+/// than assuming target masking semantics.
+pub(crate) fn binary_operation_is_total(op: MirBinaryOp, ty: ScalarType, rhs: &Operand) -> bool {
+    binary_operation_is_total_for_i32_rhs(op, ty, operand_const_i32(rhs))
+}
+
+/// IR-independent core of [`binary_operation_is_total`]. SSA and LIR use the
+/// same rule after extracting an immediate i32 right operand from their own
+/// operand types.
+pub(crate) fn binary_operation_is_total_for_i32_rhs(
+    op: MirBinaryOp,
+    ty: ScalarType,
+    rhs_i32: Option<i32>,
+) -> bool {
+    match (op, ty) {
+        (MirBinaryOp::Div | MirBinaryOp::Rem, ScalarType::I32) => {
+            matches!(rhs_i32, Some(value) if value != 0 && value != -1)
+        }
+        (MirBinaryOp::Shl | MirBinaryOp::Shr, ScalarType::I32) => {
+            rhs_i32.is_some_and(|amount| (0..32).contains(&amount))
+        }
+        (
+            MirBinaryOp::Or
+            | MirBinaryOp::And
+            | MirBinaryOp::Eq
+            | MirBinaryOp::Ne
+            | MirBinaryOp::Lt
+            | MirBinaryOp::Le
+            | MirBinaryOp::Gt
+            | MirBinaryOp::Ge
+            | MirBinaryOp::Add
+            | MirBinaryOp::Sub
+            | MirBinaryOp::Mul
+            | MirBinaryOp::BitAnd
+            | MirBinaryOp::BitOr
+            | MirBinaryOp::BitXor,
+            ScalarType::I32,
+        ) => true,
+        (
+            MirBinaryOp::Or
+            | MirBinaryOp::And
+            | MirBinaryOp::Eq
+            | MirBinaryOp::Ne
+            | MirBinaryOp::Lt
+            | MirBinaryOp::Le
+            | MirBinaryOp::Gt
+            | MirBinaryOp::Ge
+            | MirBinaryOp::Add
+            | MirBinaryOp::Sub
+            | MirBinaryOp::Mul
+            | MirBinaryOp::Div,
+            ScalarType::F32,
+        ) => true,
+        // These op/type combinations are not produced by typed HIR. Treat
+        // malformed IR as Unknown instead of granting a speculative proof.
+        (
+            MirBinaryOp::Rem
+            | MirBinaryOp::BitAnd
+            | MirBinaryOp::BitOr
+            | MirBinaryOp::BitXor
+            | MirBinaryOp::Shl
+            | MirBinaryOp::Shr,
+            ScalarType::F32,
+        ) => false,
     }
 }
 

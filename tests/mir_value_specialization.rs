@@ -1465,6 +1465,52 @@ fn domain_partition_rejects_phase_threshold_changed_in_loop() {
 }
 
 #[test]
+fn domain_partition_rejects_nonlocal_phase_boundary_with_counter() {
+    let mut program = build_mir(
+        r#"
+        int Threshold[1];
+
+        int main() {
+            int sum = 0;
+            int i = 0;
+            while (i < 64) {
+                if (i < Threshold[0]) {
+                    sum = sum + i;
+                } else {
+                    sum = sum - i;
+                }
+                i = i + 1;
+            }
+            return sum;
+        }
+        "#,
+    )
+    .expect("failed to build nonlocal phase-boundary fixture");
+    LoopSimplify
+        .run(&mut program)
+        .expect("failed to canonicalize nonlocal phase-boundary fixture");
+
+    let mut context = MirPassContext::default();
+    LoopDomainPartition
+        .run_with_context(&mut program, &mut context)
+        .expect("domain partition failed");
+
+    assert_eq!(
+        context
+            .stats
+            .counter("loop-domain-partition", "phases_split"),
+        0
+    );
+    assert_eq!(
+        context
+            .stats
+            .counter("loop-domain-partition", "rejected_unknown_phase_boundary"),
+        1
+    );
+    verify_mir_program(&program).expect("invalid MIR after nonlocal phase-boundary rejection");
+}
+
+#[test]
 fn domain_partition_rejects_nonunit_monotone_phase_loop() {
     let mut program = build_mir(
         r#"

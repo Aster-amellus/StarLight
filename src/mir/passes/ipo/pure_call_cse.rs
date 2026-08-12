@@ -1,10 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::error::CompileError;
 use crate::hir::symbol::SymbolId;
 use crate::mir::analysis::FunctionEffectAnalysis;
 use crate::mir::core::cfg::{block_index, block_successors, predecessor_counts};
-use crate::mir::core::expr::copy_local;
+use crate::mir::core::expr::{address_taken_locals, copy_local};
 use crate::mir::core::visit::{operand_reads_memory, visit_operand_locals};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -96,7 +96,7 @@ impl EliminationStats {
 
 impl MirPass for PureCallCse {
     fn info(&self) -> PassInfo {
-        PassInfo::new("pure-call-cse")
+        PassInfo::disabled_by("pure-call-cse", "STARLIGHT_DISABLE_PURE_CALL_CSE")
     }
 
     fn run_with_context(
@@ -135,6 +135,7 @@ fn eliminate_function(
     function: &mut MirFunction,
     effects: &FunctionEffectAnalysis,
 ) -> Result<EliminationStats, CompileError> {
+    let address_taken = address_taken_locals(function);
     let pred_count = predecessor_counts(function)?;
     let mut incoming = vec![None; function.blocks.len()];
     let block_ids = function.blocks.ids().collect::<Vec<_>>();
@@ -149,12 +150,13 @@ fn eliminate_function(
             let Some(block) = function.blocks.get_mut(block_id) else {
                 return Err(CompileError::new("internal error: missing MIR block"));
             };
-            process_statements(block, &mut state)?;
+            process_statements(block, &address_taken, &mut state)?;
             eliminated.add(process_terminator(
                 block_id,
                 block,
                 &pred_count,
                 effects,
+                &address_taken,
                 &mut state,
                 &mut insertions,
             )?);
@@ -181,7 +183,11 @@ fn eliminate_function(
     Ok(eliminated)
 }
 
-fn process_statements(block: &BasicBlock, state: &mut PathState) -> Result<(), CompileError> {
+fn process_statements(
+    block: &BasicBlock,
+    address_taken: &HashSet<LocalId>,
+    state: &mut PathState,
+) -> Result<(), CompileError> {
     for statement in &block.statements {
         match statement {
             Statement::Assign {
@@ -191,7 +197,8 @@ fn process_statements(block: &BasicBlock, state: &mut PathState) -> Result<(), C
                 // Snapshot the source value before killing the destination. A
                 // copy keeps the old definition alive even if its source local
                 // is redefined later on this unique-predecessor path.
-                let copied_value = copied_scalar_value(rvalue, &mut state.scalar_values)?;
+                let copied_value =
+                    copied_scalar_value(rvalue, address_taken, &mut state.scalar_values)?;
                 kill_local(*local, &mut state.calls);
                 if let Some(value) = copied_value {
                     state.scalar_values.assign_value(*local, value);
@@ -212,6 +219,7 @@ fn process_terminator(
     block: &mut BasicBlock,
     pred_count: &[usize],
     effects: &FunctionEffectAnalysis,
+    address_taken: &HashSet<LocalId>,
     state: &mut PathState,
     insertions: &mut Vec<(BasicBlockId, Statement)>,
 ) -> Result<EliminationStats, CompileError> {
@@ -240,7 +248,7 @@ fn process_terminator(
         kill_memory(&mut state.calls);
         return Ok(EliminationStats::default());
     }
-    let Some(key) = call_key(*callee, args, &mut state.scalar_values)? else {
+    let Some(key) = call_key(*callee, args, address_taken, &mut state.scalar_values)? else {
         state.scalar_values.assign_fresh(dst)?;
         return Ok(EliminationStats::default());
     };
@@ -289,13 +297,21 @@ fn process_terminator(
 fn call_key(
     callee: SymbolId,
     args: &[Operand],
+    address_taken: &HashSet<LocalId>,
     scalar_values: &mut ReachingScalarValues,
 ) -> Result<Option<CallKey>, CompileError> {
     let mut keyed_args = Vec::with_capacity(args.len());
     for arg in args {
         let key = match arg {
             Operand::Copy(place) => match place.as_ref() {
-                Place::Local(local) => CallArgKey::Scalar(scalar_values.value_for(*local)?),
+                // Invariant: a reaching direct definition identifies a
+                // scalar value only while no indirect write can change that
+                // local. Function-wide address exposure makes that proof
+                // unavailable, so Unknown rejects the call key.
+                Place::Local(local) if !address_taken.contains(local) => {
+                    CallArgKey::Scalar(scalar_values.value_for(*local)?)
+                }
+                Place::Local(_) => return Ok(None),
                 _ if place_is_keyable(place) => CallArgKey::Structural(arg.clone()),
                 _ => return Ok(None),
             },
@@ -340,6 +356,7 @@ fn call_arg_location_uses(args: &[Operand]) -> Vec<LocalId> {
 
 fn copied_scalar_value(
     rvalue: &Rvalue,
+    address_taken: &HashSet<LocalId>,
     scalar_values: &mut ReachingScalarValues,
 ) -> Result<Option<ScalarValue>, CompileError> {
     let Rvalue::Use(Operand::Copy(place)) = rvalue else {
@@ -348,6 +365,12 @@ fn copied_scalar_value(
     let Place::Local(source) = place.as_ref() else {
         return Ok(None);
     };
+    // Do not let a copy launder an address-exposed local into an apparently
+    // stable scalar value number. The copy receives a fresh value identity;
+    // later copies of that snapshot may still be CSE'd safely.
+    if address_taken.contains(source) {
+        return Ok(None);
+    }
     scalar_values.value_for(*source).map(Some)
 }
 

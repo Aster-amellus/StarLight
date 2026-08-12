@@ -25,7 +25,7 @@ pub(super) fn remove_dead_vreg_assignments(function: &mut LirFunction) -> bool {
                         rvalue,
                     } if assignment_is_self_copy(&LirPlace::VReg(*vreg), rvalue)
                         || uses.get(vreg.raw() as usize).copied().unwrap_or(0) == 0
-                            && removable_rvalue(rvalue)
+                            && rvalue_is_removable(rvalue)
                 )
             });
             changed |= block.statements.len() != old_len;
@@ -131,16 +131,5 @@ pub(super) fn count_place_address_uses(place: &LirPlace, counts: &mut [usize]) {
             count_operand_uses(index, counts);
         }
         LirPlace::VReg(_) | LirPlace::FrameObject(_) | LirPlace::Global(_) => {}
-    }
-}
-
-pub(super) fn removable_rvalue(rvalue: &LirRvalue) -> bool {
-    match rvalue {
-        LirRvalue::Use(_)
-        | LirRvalue::Unary { .. }
-        | LirRvalue::Binary { .. }
-        | LirRvalue::Cast { .. }
-        | LirRvalue::AddressOf(_) => true,
-        LirRvalue::Load(_) => false,
     }
 }

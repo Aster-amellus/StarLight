@@ -10,7 +10,7 @@ use crate::mir::core::loop_shape::{
     CountedLoop, LoopConditionForm, LoopSimplifyForm, analyze_counted_loop,
 };
 use crate::mir::core::scalar_transfer::ScalarReplayPolicy;
-use crate::mir::core::visit::{LocalAccessCounts, reaching_local_rvalue};
+use crate::mir::core::visit::{LocalAccessCounts, reaching_local_rvalue, rvalue_reads_memory};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
@@ -341,7 +341,7 @@ fn pure_local_assignment(statement: &Statement) -> Option<(LocalId, &Rvalue)> {
 }
 
 fn rvalue_is_skip_pure(rvalue: &Rvalue) -> bool {
-    ScalarReplayPolicy::LocalOrAddress.accepts_rvalue(rvalue)
+    !rvalue_reads_memory(rvalue) && ScalarReplayPolicy::LocalOrAddress.accepts_rvalue(rvalue)
 }
 
 fn local_comparison_for_discriminant(

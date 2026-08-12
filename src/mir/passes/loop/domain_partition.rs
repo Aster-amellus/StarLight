@@ -766,6 +766,7 @@ fn match_phase_split(
     }
     if !stable_phase_boundary_operand(&control.bound) || !stable_phase_boundary_operand(&threshold)
     {
+        counters.inc("rejected_unknown_phase_boundary");
         return Ok(None);
     }
 

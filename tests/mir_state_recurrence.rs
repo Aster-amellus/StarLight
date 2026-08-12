@@ -1,6 +1,7 @@
 #![allow(clippy::panic)]
 
 use starlight_compiler::build_mir;
+use starlight_compiler::hir::{ConstValue, ScalarType};
 use starlight_compiler::mir::analysis::alias::{AliasFacts, MemoryKey};
 use starlight_compiler::mir::analysis::loop_transition::{LoopTransition, StateKey};
 use starlight_compiler::mir::analysis::{Cfg, DominatorTree, LoopInfo};
@@ -12,7 +13,10 @@ use starlight_compiler::mir::passes::loop_group::LoopOptimizerPipeline;
 use starlight_compiler::mir::passes::loop_simplify::LoopSimplify;
 use starlight_compiler::mir::passes::loop_state_recurrence::LoopStateRecurrence;
 use starlight_compiler::mir::passes::scalar_canonicalization::ScalarCanonicalization;
-use starlight_compiler::mir::{MirPass, MirProgram, dump_mir, verify_mir_program};
+use starlight_compiler::mir::{
+    LocalDecl, LocalKind, MirBinaryOp, MirPass, MirProgram, MirType, Operand, Place, Rvalue,
+    Statement, dump_mir, verify_mir_program,
+};
 
 const PASS_NAME: &str = "loop-state-recurrence";
 
@@ -155,6 +159,91 @@ int main() {
     );
     assert_eq!(dump_mir(&program), before);
     verify(&program, "short recurrence rejection");
+}
+
+#[test]
+fn rejects_memory_summary_with_address_exposed_bound() {
+    let mut program = prepared_program(
+        r#"
+int state;
+
+int advance() {
+    int i = 0;
+    while (i < 8) {
+        state = (state + 17) % 257;
+        i = i + 1;
+    }
+    return state;
+}
+
+int main() {
+    return advance();
+}
+"#,
+    );
+    let function = &mut program.functions[0];
+    let bound = function.locals.push(LocalDecl {
+        name: Some(".memory.bound".to_string()),
+        ty: MirType::I32,
+        object: None,
+        kind: LocalKind::Source,
+    });
+    let pointer = function.locals.push(LocalDecl {
+        name: Some(".memory.bound.addr".to_string()),
+        ty: MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+        object: None,
+        kind: LocalKind::Temp,
+    });
+    let cfg = Cfg::new(function);
+    let dominators = DominatorTree::new(function, &cfg);
+    let loops = LoopInfo::new(function, &cfg, &dominators);
+    let header = loops.loops[0].header;
+    let Some(header_block) = function.blocks.get_mut(header) else {
+        panic!("missing memory recurrence header");
+    };
+    let Some(Statement::Assign {
+        rvalue:
+            Rvalue::Binary {
+                op: MirBinaryOp::Lt,
+                rhs,
+                ..
+            },
+        ..
+    }) = header_block.statements.first_mut()
+    else {
+        panic!("missing memory recurrence guard");
+    };
+    *rhs = Operand::Copy(Box::new(Place::Local(bound)));
+    let Some(entry) = function.blocks.get_mut(function.entry) else {
+        panic!("missing memory recurrence entry");
+    };
+    entry.statements.splice(
+        0..0,
+        [
+            Statement::Assign {
+                place: Place::Local(bound),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(8))),
+            },
+            Statement::Assign {
+                place: Place::Local(pointer),
+                rvalue: Rvalue::AddressOf(Place::Local(bound)),
+            },
+        ],
+    );
+    verify(&program, "address-exposed memory bound fixture");
+    let before = dump_mir(&program);
+    let context = run_state_recurrence(&mut program);
+
+    assert_eq!(context.stats.counter(PASS_NAME, "collapsed_loops"), 0);
+    assert!(
+        context.stats.counter(PASS_NAME, "rejected_state") >= 1,
+        "a copied bound with address exposure cannot be snapshotted:\n{}",
+        dump_mir(&program)
+    );
+    assert_eq!(dump_mir(&program), before);
+    verify(&program, "address-exposed memory bound rejection");
 }
 
 #[test]
@@ -304,6 +393,109 @@ int main() {
     assert!(context.stats.counter(PASS_NAME, "rejected_linear") >= 1);
     assert_eq!(dump_mir(&program), before);
     verify(&program, "non-linear local transition rejection");
+}
+
+#[test]
+fn rejects_linear_summary_with_address_exposed_bound() -> Result<(), String> {
+    let source = r#"
+int run(int iterations) {
+    int a = 1;
+    int b = 2;
+    int i = 0;
+    while (i < iterations) {
+        a = a + b;
+        b = b + a;
+        i = i + 1;
+    }
+    return a + b;
+}
+
+int main() {
+    return run(getint());
+}
+"#;
+    let mut program = prepared_program(source);
+    let function = &mut program.functions[0];
+    let bound = function.locals.iter().find_map(|(local, declaration)| {
+        (declaration.name.as_deref() == Some("iterations")).then_some(local)
+    });
+    let Some(bound) = bound else {
+        return Err("missing iterations local".to_string());
+    };
+    let pointer = function.locals.push(LocalDecl {
+        name: Some(".linear.bound.addr".to_string()),
+        ty: MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+        object: None,
+        kind: LocalKind::Temp,
+    });
+    let Some(entry) = function.blocks.get_mut(function.entry) else {
+        return Err("missing run entry block".to_string());
+    };
+    entry.statements.insert(
+        0,
+        Statement::Assign {
+            place: Place::Local(pointer),
+            rvalue: Rvalue::AddressOf(Place::Local(bound)),
+        },
+    );
+    verify(&program, "address-exposed bound fixture");
+    let before = dump_mir(&program);
+    let context = run_state_recurrence(&mut program);
+
+    assert_eq!(context.stats.counter(PASS_NAME, "linear_summaries"), 0);
+    assert!(
+        context
+            .stats
+            .counter(PASS_NAME, "rejected_changing_linear_bound")
+            >= 1,
+        "copied-local loop bounds must not be address-exposed: candidates={} linear={} changing_bound={}\n{}",
+        context.stats.counter(PASS_NAME, "linear_candidates_seen"),
+        context.stats.counter(PASS_NAME, "rejected_linear"),
+        context
+            .stats
+            .counter(PASS_NAME, "rejected_changing_linear_bound"),
+        dump_mir(&program)
+    );
+    assert_eq!(dump_mir(&program), before);
+    verify(&program, "address-exposed bound rejection");
+    Ok(())
+}
+
+#[test]
+fn rejects_source_linear_recurrence_with_mutated_trip_bound() {
+    let source = r#"
+int run(int n) {
+    int i = 0;
+    int x = 0;
+    while (i < n) {
+        x = x + 1;
+        n = n - x;
+        i = i + 1;
+    }
+    return x * 1000 + n * 10 + i;
+}
+
+int main() {
+    return run(100);
+}
+"#;
+    let mut program = prepared_program(source);
+    let before = dump_mir(&program);
+    let context = run_state_recurrence(&mut program);
+
+    assert_eq!(context.stats.counter(PASS_NAME, "linear_summaries"), 0);
+    assert!(
+        context
+            .stats
+            .counter(PASS_NAME, "rejected_changing_linear_bound")
+            >= 1,
+        "the summary must reject a trip bound defined by the loop:\n{}",
+        dump_mir(&program)
+    );
+    assert_eq!(dump_mir(&program), before);
+    verify(&program, "source loop-mutated bound rejection");
 }
 
 #[test]

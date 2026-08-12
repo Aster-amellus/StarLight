@@ -2411,7 +2411,9 @@ fn jump_table_slots(
 
     let mut slots = Vec::with_capacity(span);
     for offset in 0..span {
-        let value = min.wrapping_add(offset as i32);
+        // `span` was computed in i64 and capped above, so every enumerated
+        // slot lies in the inclusive signed range `[min, max]`.
+        let value = i32::try_from(i64::from(min) + offset as i64).ok()?;
         slots.push(by_value.get(&value).copied().unwrap_or(default_target));
     }
     Some((min, slots))
@@ -2725,7 +2727,45 @@ fn shift_sub_parts(value: u32, max_sub_parts: u32) -> Option<(u32, Vec<u32>)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SignedDivMagic, signed_div_magic_positive};
+    use crate::lir::{LirBlockId, LirSwitchIntCase};
+
+    use super::{SignedDivMagic, jump_table_slots, signed_div_magic_positive};
+
+    #[test]
+    fn jump_table_slots_handle_signed_i32_boundaries_without_wrapping() {
+        let default_target = LirBlockId::from_raw(0);
+        let targets = [
+            LirBlockId::from_raw(1),
+            LirBlockId::from_raw(2),
+            LirBlockId::from_raw(3),
+            LirBlockId::from_raw(4),
+        ];
+        for values in [
+            [i32::MIN, i32::MIN + 1, i32::MIN + 2, i32::MIN + 3],
+            [i32::MAX - 3, i32::MAX - 2, i32::MAX - 1, i32::MAX],
+        ] {
+            let cases = values
+                .into_iter()
+                .zip(targets)
+                .map(|(value, target)| LirSwitchIntCase { value, target })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                jump_table_slots(&cases, default_target),
+                Some((values[0], targets.to_vec()))
+            );
+        }
+
+        let wide_cases = [
+            (i32::MIN, targets[0]),
+            (i32::MIN + 1, targets[1]),
+            (i32::MAX - 1, targets[2]),
+            (i32::MAX, targets[3]),
+        ]
+        .into_iter()
+        .map(|(value, target)| LirSwitchIntCase { value, target })
+        .collect::<Vec<_>>();
+        assert!(jump_table_slots(&wide_cases, default_target).is_none());
+    }
 
     fn apply_signed_pow2(dividend: i32, divisor: i32) -> (i32, i32) {
         let shift = divisor.trailing_zeros();

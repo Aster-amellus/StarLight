@@ -10,11 +10,11 @@ use crate::mir::analysis::loop_transition::{
 };
 use crate::mir::analysis::range::IntRangeFact;
 use crate::mir::core::expr::{
-    assign_i32_binary, const_i32, copied_local, copy_local, local_is_plain_scalar,
-    operand_const_i32,
+    assign_i32_binary, const_i32, copied_local, copy_local, local_address_is_taken,
+    local_is_plain_scalar, operand_const_i32,
 };
 use crate::mir::core::loop_facts::{
-    LoopEliminationContract, LoopValueContract, loop_local_def_counts,
+    LoopEliminationContract, LoopValueContract, local_defined_in_blocks, loop_local_def_counts,
 };
 use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm, LoopSimplifyForm};
 use crate::mir::core::scalar_transfer::ScalarReplayPolicy;
@@ -245,6 +245,8 @@ rejection_reasons! {
         Domain => Capability, "rejected_domain",
         Trips => Profitability, "rejected_trips",
         Linear => Capability, "rejected_linear",
+        LinearBound => Capability, "rejected_linear_bound",
+        ChangingLinearBound => Capability, "rejected_changing_linear_bound",
         LinearTrips => Profitability, "rejected_linear_trips",
         Overlap => Capability, "rejected_linear_overlap",
     }
@@ -315,12 +317,15 @@ fn analyze_linear_candidates(
             .collect::<Vec<_>>();
         states.sort_by_key(|local| local.raw());
         states.dedup();
+        counters.inc("linear_candidates_seen");
+        if !linear_bound_is_stable(function, natural_loop, &control, counters) {
+            continue;
+        }
         let Some(transitions) =
             LoopTransitionSet::analyze_local_block(function, control.latch, states.iter().copied())
         else {
             continue;
         };
-        counters.inc("linear_candidates_seen");
         let Some(transition) = LinearTransition::analyze(&transitions) else {
             counters.reject(Reject::Linear);
             continue;
@@ -362,6 +367,33 @@ fn analyze_linear_candidates(
         });
     }
     Ok(candidates)
+}
+
+fn linear_bound_is_stable(
+    function: &MirFunction,
+    natural_loop: &crate::mir::analysis::NaturalLoop,
+    control: &CountedLoop,
+    counters: &mut PassCounters,
+) -> bool {
+    // Invariant: the closed-form rewrite snapshots `bound` outside the loop,
+    // so every original header test must observe that same value. A constant
+    // proves this directly; a copied local must have neither an in-loop
+    // definition nor an exposed address through which it could be changed.
+    if operand_const_i32(&control.bound).is_some() {
+        return true;
+    }
+    let Some(bound) = copied_local(&control.bound) else {
+        counters.reject(Reject::LinearBound);
+        return false;
+    };
+    let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
+    if local_defined_in_blocks(function, &loop_blocks, bound)
+        || local_address_is_taken(function, bound)
+    {
+        counters.reject(Reject::ChangingLinearBound);
+        return false;
+    }
+    true
 }
 
 fn install_linear_transition_table(
@@ -783,7 +815,9 @@ fn prove_candidate(
         || transition.result() == candidate.control.induction
         || transition.result() == candidate.control.condition
         || bound_local == Some(transition.result())
-        || bound_local.is_some_and(|local| loop_def_counts.contains_key(&local))
+        || bound_local.is_some_and(|local| {
+            loop_def_counts.contains_key(&local) || local_address_is_taken(function, local)
+        })
     {
         return Err(Reject::State);
     }

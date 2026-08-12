@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::collection::Arena;
 use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
-use crate::mir::core::expr::{fold_binary_const, fold_unary_const};
+use crate::mir::core::expr::{
+    binary_operation_is_total_for_i32_rhs, fold_binary_const, fold_unary_const,
+};
 use crate::mir::ssa::analysis::{SsaCfg, SsaDominatorTree, SsaNaturalLoop, natural_loops};
 use crate::mir::ssa::pass_manager::{
     MirSsaPass, MirSsaPassContext, MirSsaPassDebugOptions, SsaPassInfo, SsaPassResult,
@@ -1005,14 +1007,41 @@ fn value_is_live(value: MirSsaValueId, live: &[bool]) -> bool {
 }
 
 fn removable_rvalue(rvalue: &MirSsaRvalue) -> bool {
+    match rvalue {
+        MirSsaRvalue::Use(_) | MirSsaRvalue::Unary { .. } | MirSsaRvalue::Cast { .. } => true,
+        MirSsaRvalue::Binary { op, rhs, ty, .. } => {
+            let rhs_i32 = match rhs {
+                MirSsaOperand::Const(ConstValue::I32(value)) => Some(*value),
+                MirSsaOperand::Const(ConstValue::F32(_))
+                | MirSsaOperand::Value(_)
+                | MirSsaOperand::CopyPlace(_)
+                | MirSsaOperand::MovePlace(_) => None,
+            };
+            binary_operation_is_total_for_i32_rhs(*op, *ty, rhs_i32)
+        }
+        // SSA CopyPlace/MovePlace operands are replaceable value reads. An
+        // AddressOf with memory-valued address operands is kept because no
+        // analysis here proves those address-input evaluations are total.
+        MirSsaRvalue::AddressOf(place) => !ssa_place_address_reads_memory(place),
+        MirSsaRvalue::Load(_) => false,
+    }
+}
+
+fn ssa_operand_reads_memory(operand: &MirSsaOperand) -> bool {
     matches!(
-        rvalue,
-        MirSsaRvalue::Use(_)
-            | MirSsaRvalue::Unary { .. }
-            | MirSsaRvalue::Binary { .. }
-            | MirSsaRvalue::Cast { .. }
-            | MirSsaRvalue::AddressOf(_)
+        operand,
+        MirSsaOperand::CopyPlace(_) | MirSsaOperand::MovePlace(_)
     )
+}
+
+fn ssa_place_address_reads_memory(place: &MirSsaPlace) -> bool {
+    match place {
+        MirSsaPlace::Memory(_) | MirSsaPlace::Global(_) => false,
+        MirSsaPlace::Deref(address) => ssa_operand_reads_memory(address),
+        MirSsaPlace::Index { base, index, .. } => {
+            ssa_place_address_reads_memory(base) || ssa_operand_reads_memory(index)
+        }
+    }
 }
 
 fn eliminate_replaced_phis(

@@ -23,6 +23,7 @@ pub(super) struct AddressStrengthReductionPlan {
     pub induction: Induction,
     pub affine_defs: HashMap<LocalId, AffineIndex>,
     pub def_counts: HashMap<LocalId, usize>,
+    pub address_unstable: HashSet<LocalId>,
     pub candidates: Vec<Candidate>,
 }
 
@@ -54,6 +55,7 @@ struct RewriteContext<'a> {
     induction: LocalId,
     affine_defs: &'a HashMap<LocalId, AffineIndex>,
     def_counts: &'a HashMap<LocalId, usize>,
+    address_unstable: &'a HashSet<LocalId>,
     prefix_offsets: &'a PrefixOffsets,
     seed_prefix_offsets: &'a PrefixOffsets,
 }
@@ -88,6 +90,7 @@ pub(super) fn apply(
         plan.induction.local,
         &plan.affine_defs,
         &plan.def_counts,
+        &plan.address_unstable,
         &prefix_offsets,
         &seed_prefix_offsets,
         admitted_candidates.clone(),
@@ -115,6 +118,7 @@ pub(super) fn apply(
             plan.induction.local,
             &plan.affine_defs,
             &plan.def_counts,
+            &plan.address_unstable,
             &prefix_offsets,
             &seed_prefix_offsets,
             admitted_candidates
@@ -174,6 +178,7 @@ pub(super) fn apply(
             induction: plan.induction.local,
             affine_defs: &plan.affine_defs,
             def_counts: &plan.def_counts,
+            address_unstable: &plan.address_unstable,
             prefix_offsets: &prefix_offsets,
             seed_prefix_offsets: &seed_prefix_offsets,
         };
@@ -353,6 +358,7 @@ fn prepare_candidates(
     induction: LocalId,
     affine_defs: &HashMap<LocalId, AffineIndex>,
     def_counts: &HashMap<LocalId, usize>,
+    address_unstable: &HashSet<LocalId>,
     prefix_offsets: &PrefixOffsets,
     seed_prefix_offsets: &PrefixOffsets,
     admitted: Vec<Candidate>,
@@ -387,6 +393,7 @@ fn prepare_candidates(
         induction,
         affine_defs,
         def_counts,
+        address_unstable,
         prefix_offsets,
         seed_prefix_offsets,
     };
@@ -488,7 +495,15 @@ fn rewrite_operand(operand: &mut Operand, ctx: &RewriteContext<'_>) {
 }
 
 fn rewrite_place(place: &mut Place, ctx: &RewriteContext<'_>) {
-    let stream = normalized_address_stream(place, ctx.induction, ctx.def_counts, ctx.affine_defs);
+    // Related non-candidate places may reuse an admitted cursor only under the
+    // same scalar-address invariance proof used during candidate admission.
+    let stream = normalized_address_stream(
+        place,
+        ctx.induction,
+        ctx.def_counts,
+        ctx.affine_defs,
+        ctx.address_unstable,
+    );
     if let Some(stream) = stream.as_ref() {
         if stream.nested_prefixed {
             if let Some(rewritten) = rewritten_address_stream(stream, ctx, ctx.seed_prefix_offsets)
@@ -503,9 +518,13 @@ fn rewrite_place(place: &mut Place, ctx: &RewriteContext<'_>) {
         Place::Index { base, index, .. } => {
             rewrite_place(base, ctx);
             rewrite_operand(index, ctx);
-            if let Some(stream) =
-                normalized_address_stream(place, ctx.induction, ctx.def_counts, ctx.affine_defs)
-            {
+            if let Some(stream) = normalized_address_stream(
+                place,
+                ctx.induction,
+                ctx.def_counts,
+                ctx.affine_defs,
+                ctx.address_unstable,
+            ) {
                 if let Some(rewritten) = rewritten_address_stream(&stream, ctx, ctx.prefix_offsets)
                 {
                     *place = rewritten;

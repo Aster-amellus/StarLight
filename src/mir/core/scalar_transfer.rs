@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::Cfg;
-use crate::mir::core::expr::{local_is_plain_i32, operand_const_i32};
+use crate::mir::core::expr::{binary_operation_is_total, local_is_plain_i32};
 use crate::mir::core::visit::LocalAccessCounts;
 use crate::mir::{
     BasicBlock, BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, MirType, MirUnaryOp,
@@ -129,7 +129,7 @@ impl ScalarReplayPolicy {
             Rvalue::Binary {
                 op, lhs, rhs, ty, ..
             } => {
-                binary_is_total(*op, *ty, rhs)
+                binary_operation_is_total(*op, *ty, rhs)
                     && self.accepts_operand(lhs)
                     && self.accepts_operand(rhs)
             }
@@ -159,18 +159,6 @@ impl ScalarReplayPolicy {
                     && matches!(place.as_ref(), Place::Local(_) | Place::Global(_))
             }
         }
-    }
-}
-
-fn binary_is_total(op: MirBinaryOp, ty: ScalarType, rhs: &Operand) -> bool {
-    match (op, ty) {
-        (MirBinaryOp::Div | MirBinaryOp::Rem, ScalarType::I32) => {
-            matches!(operand_const_i32(rhs), Some(value) if value != 0 && value != -1)
-        }
-        (MirBinaryOp::Shl | MirBinaryOp::Shr, ScalarType::I32) => {
-            operand_const_i32(rhs).is_some_and(|amount| (0..32).contains(&amount))
-        }
-        _ => true,
     }
 }
 
@@ -491,6 +479,10 @@ impl ScalarRegionTransfer {
         let reduction = reductions.next()?;
         reductions.next().is_none().then_some(reduction)
     }
+
+    pub(crate) fn defined_locals(&self) -> impl Iterator<Item = LocalId> + '_ {
+        self.transfer.defined_locals()
+    }
 }
 
 impl ScalarPredicateTransfer {
@@ -775,7 +767,7 @@ impl ScalarBlockTransfer {
                 rhs,
                 ty: ScalarType::I32,
             } => {
-                if !binary_is_total(*op, ScalarType::I32, rhs) {
+                if !binary_operation_is_total(*op, ScalarType::I32, rhs) {
                     return None;
                 }
                 let lhs = self.lower_operand(function, lhs)?;

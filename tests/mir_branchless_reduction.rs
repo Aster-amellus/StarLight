@@ -177,6 +177,49 @@ fn converts_single_diamond_to_masked_add() {
 }
 
 #[test]
+fn rejects_region_with_non_accumulator_output_without_mutating_mir() {
+    let source = r#"
+int kernel() {
+    int i = 0;
+    int sum = 0;
+    int last = 0;
+    while (i < 4) {
+        if (i > 1) {
+            last = i;
+            sum = sum + 1;
+        }
+        i = i + 1;
+    }
+    return sum + last;
+}
+
+int main() {
+    return kernel();
+}
+"#;
+    let mut program = prepare_program(source);
+    let before = dump_mir(&program);
+
+    let context = run_branchless_reduction(&mut program);
+
+    assert_no_rewrite(&context);
+    assert!(
+        context
+            .stats
+            .counter(PASS_NAME, "rejected_additional_outputs")
+            >= 1,
+        "branchless reduction must not delete a region that defines a non-accumulator output: {}",
+        rejection_summary(&context)
+    );
+    assert_eq!(dump_mir(&program), before);
+    assert_eq!(
+        branchless_marker_count(function_named(&program, "kernel")),
+        0
+    );
+    verify(&program, "additional-output rejection");
+}
+
+#[test]
 fn converts_reduction_through_arbitrary_scalar_copy_chain() {
     let source = reduction_source("", "i > lo", "kernel(8, 1, 7)");
     let mut program = prepare_program(&source);
@@ -1039,6 +1082,7 @@ fn rejection_summary(context: &MirPassContext) -> String {
         "rejected_not_must_execute",
         "rejected_predicate_shape",
         "rejected_reduction_shape",
+        "rejected_additional_outputs",
         "rejected_address_taken",
         "rejected_pressure",
         "rejected_overlap",

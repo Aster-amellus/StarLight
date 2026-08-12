@@ -142,6 +142,36 @@ fn rejects_incomplete_guard_and_bound_clobber() {
 }
 
 #[test]
+fn rejects_mir_bound_assignment_without_mutating_mir() {
+    let mut program = prepare_program(&stencil_source(5, 2, FULL_GUARD, ""));
+    let bound = local_named(function_named(&program, "stencil"), "n");
+    clobber_local_before_mac(&mut program, bound);
+    let before = dump_mir(&program);
+
+    let context = run_stencil_versioning(&mut program);
+
+    assert_eq!(context.stats.counter(PASS_NAME, "rewrites"), 0);
+    assert_eq!(dump_mir(&program), before);
+}
+
+#[test]
+fn rejects_memory_backed_bound_base_assignment_without_mutating_mir() {
+    let source = stencil_source(5, 2, FULL_GUARD, "").replace(
+        "int pad = 2;",
+        "int Limit[1];\n    Limit[0] = n;\n    int pad = 2;",
+    );
+    let mut program = prepare_program(&source);
+    rewrite_n_bound_comparisons_to_limit_element(&mut program);
+    clobber_limit_element_before_mac(&mut program);
+    let before = dump_mir(&program);
+
+    let context = run_stencil_versioning(&mut program);
+
+    assert_eq!(context.stats.counter(PASS_NAME, "rewrites"), 0);
+    assert_eq!(dump_mir(&program), before);
+}
+
+#[test]
 fn rejects_affine_dependency_defined_after_its_use_without_mutating_mir() {
     let mut program = prepare_program(&stencil_source(5, 2, FULL_GUARD, ""));
     move_rr_dependency_after_rr_assignment(&mut program);
@@ -466,6 +496,96 @@ fn local_named_with_prefix(function: &MirFunction, prefix: &str) -> LocalId {
     panic!("missing MIR local with prefix {prefix}");
 }
 
+fn limit_element_place(function: &MirFunction) -> Place {
+    Place::Index {
+        base: Box::new(Place::Local(local_named(function, "Limit"))),
+        index: Operand::Const(ConstValue::I32(0)),
+        stride: 1,
+        element: ScalarType::I32,
+    }
+}
+
+fn rewrite_n_bound_comparisons_to_limit_element(program: &mut MirProgram) {
+    let n = local_named(function_named(program, "stencil"), "n");
+    let limit_element = limit_element_place(function_named(program, "stencil"));
+    let function = function_named_mut(program, "stencil");
+    for (_, block) in function.blocks.iter_mut() {
+        for statement in &mut block.statements {
+            let Statement::Assign {
+                rvalue:
+                    Rvalue::Binary {
+                        op: MirBinaryOp::Lt,
+                        rhs,
+                        ..
+                    },
+                ..
+            } = statement
+            else {
+                continue;
+            };
+            if matches!(rhs, Operand::Copy(place) if matches!(place.as_ref(), Place::Local(local) if *local == n))
+            {
+                *rhs = Operand::Copy(Box::new(limit_element.clone()));
+            }
+        }
+    }
+}
+
+fn stencil_mac_block(function: &MirFunction) -> BasicBlockId {
+    for (block_id, block) in function.blocks.iter() {
+        if block.statements.iter().any(|statement| {
+            matches!(
+                statement,
+                Statement::Assign {
+                    rvalue: Rvalue::Binary {
+                        op: MirBinaryOp::Mul,
+                        lhs: Operand::Copy(lhs),
+                        rhs: Operand::Copy(rhs),
+                        ..
+                    },
+                    ..
+                } if matches!(lhs.as_ref(), Place::Index { .. })
+                    && matches!(rhs.as_ref(), Place::Index { .. })
+            )
+        }) {
+            return block_id;
+        }
+    }
+    panic!("missing stencil MAC block");
+}
+
+fn insert_before_mac(function: &mut MirFunction, statement: Statement) {
+    let mac = stencil_mac_block(function);
+    let Some(block) = function.blocks.get_mut(mac) else {
+        panic!("missing stencil MAC block {}", mac.raw());
+    };
+    let insertion = block.statements.len().saturating_sub(2);
+    block.statements.insert(insertion, statement);
+}
+
+fn clobber_local_before_mac(program: &mut MirProgram, local: LocalId) {
+    let function = function_named_mut(program, "stencil");
+    insert_before_mac(
+        function,
+        Statement::Assign {
+            place: Place::Local(local),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(0))),
+        },
+    );
+}
+
+fn clobber_limit_element_before_mac(program: &mut MirProgram) {
+    let limit_element = limit_element_place(function_named(program, "stencil"));
+    let function = function_named_mut(program, "stencil");
+    insert_before_mac(
+        function,
+        Statement::Assign {
+            place: limit_element,
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(9))),
+        },
+    );
+}
+
 fn move_rr_dependency_after_rr_assignment(program: &mut MirProgram) {
     let rr = local_named(function_named(program, "stencil"), "rr");
     let function = function_named_mut(program, "stencil");
@@ -541,30 +661,7 @@ fn redefine_rr_before_its_guard(program: &mut MirProgram) {
 
 fn inflate_mac_with_scalar_assignments(program: &mut MirProgram, count: usize) {
     let function = function_named_mut(program, "stencil");
-    let mac = function.blocks.iter().find_map(|(block_id, block)| {
-        block
-            .statements
-            .iter()
-            .any(|statement| {
-                matches!(
-                    statement,
-                    Statement::Assign {
-                        rvalue: Rvalue::Binary {
-                            op: MirBinaryOp::Mul,
-                            lhs: Operand::Copy(lhs),
-                            rhs: Operand::Copy(rhs),
-                            ..
-                        },
-                        ..
-                    } if matches!(lhs.as_ref(), Place::Index { .. })
-                        && matches!(rhs.as_ref(), Place::Index { .. })
-                )
-            })
-            .then_some(block_id)
-    });
-    let Some(mac) = mac else {
-        panic!("missing stencil MAC block");
-    };
+    let mac = stencil_mac_block(function);
 
     let assignments = (0..count)
         .map(|index| {

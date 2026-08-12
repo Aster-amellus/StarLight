@@ -639,6 +639,18 @@ pub fn operand_reads_memory(operand: &Operand) -> bool {
     )
 }
 
+/// Returns whether computing a place's address obtains an input value from
+/// memory. The final `Deref` does not load its pointee, but every nested index
+/// expression is evaluated and may itself be memory-valued.
+pub fn place_address_reads_memory(place: &Place) -> bool {
+    match place {
+        Place::Local(_) | Place::Global(_) | Place::Deref(_) => false,
+        Place::Index { base, index, .. } => {
+            place_address_reads_memory(base) || operand_reads_memory(index)
+        }
+    }
+}
+
 pub fn visit_rvalue_locals(rvalue: &Rvalue, f: &mut impl FnMut(LocalId)) {
     match rvalue {
         Rvalue::Use(operand) => visit_operand_locals(operand, f),
@@ -653,16 +665,16 @@ pub fn visit_rvalue_locals(rvalue: &Rvalue, f: &mut impl FnMut(LocalId)) {
 
 /// Returns whether evaluating an rvalue obtains a value from memory.
 ///
-/// `AddressOf` only forms an address, while an explicit `Load` always reads
-/// memory. This value/address distinction is shared by profitability and
-/// invalidation clients.
+/// `AddressOf` does not read the final pointee, but forming an indexed address
+/// still evaluates all nested address operands. This value/address distinction
+/// is shared by profitability and invalidation clients.
 pub fn rvalue_reads_memory(rvalue: &Rvalue) -> bool {
     match rvalue {
         Rvalue::Use(operand) => operand_reads_memory(operand),
         Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => operand_reads_memory(arg),
         Rvalue::Binary { lhs, rhs, .. } => operand_reads_memory(lhs) || operand_reads_memory(rhs),
         Rvalue::Load(_) => true,
-        Rvalue::AddressOf(_) => false,
+        Rvalue::AddressOf(place) => place_address_reads_memory(place),
     }
 }
 

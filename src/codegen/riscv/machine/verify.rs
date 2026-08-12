@@ -1,6 +1,7 @@
 use crate::error::CompileError;
 
 use super::opcode::{OperandProfile, RegConstraint};
+use super::target::{T4, T5};
 use super::{MachineFunction, MachineOpcode, MachineOperand, PseudoOpcode, RegClass};
 
 pub fn verify_machine_function(function: &MachineFunction) -> Result<(), CompileError> {
@@ -39,7 +40,7 @@ impl MachineVerifier<'_> {
                 opcode.mnemonic(),
             ),
             MachineOpcode::Pseudo(opcode) => {
-                self.verify_pseudo(block_raw, inst_index, opcode, &inst.operands)
+                self.verify_pseudo(block_raw, inst_index, opcode, inst)
             }
         }
     }
@@ -49,8 +50,9 @@ impl MachineVerifier<'_> {
         block_raw: u32,
         inst_index: usize,
         opcode: PseudoOpcode,
-        operands: &[MachineOperand],
+        inst: &super::MachineInst,
     ) -> Result<(), CompileError> {
+        let operands = inst.operands.as_slice();
         match opcode {
             PseudoOpcode::Copy => {
                 self.expect_len(block_raw, inst_index, opcode.mnemonic(), operands, 2)?;
@@ -183,6 +185,23 @@ impl MachineVerifier<'_> {
                 Ok(())
             }
             PseudoOpcode::JumpTable => {
+                if !inst.implicit_uses.is_empty() {
+                    return Err(self.error_at(
+                        block_raw,
+                        inst_index,
+                        "jump table pseudo expects no implicit uses",
+                    ));
+                }
+                if inst.implicit_defs.as_slice() != [T4, T5] {
+                    return Err(self.error_at(
+                        block_raw,
+                        inst_index,
+                        format!(
+                            "jump table pseudo expects implicit definitions [t4, t5], got {:?}",
+                            inst.implicit_defs
+                        ),
+                    ));
+                }
                 if operands.len() < 6 {
                     return Err(self.error_at(
                         block_raw,

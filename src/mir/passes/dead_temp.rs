@@ -1,6 +1,8 @@
 use crate::error::CompileError;
+use crate::mir::core::expr::binary_operation_is_total;
 use crate::mir::core::visit::{
-    visit_rvalue_locals, visit_statement_use_locals, visit_terminator_use_locals,
+    place_address_reads_memory, visit_rvalue_locals, visit_statement_use_locals,
+    visit_terminator_use_locals,
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -143,11 +145,12 @@ fn is_dead_temp_assignment(
 
 fn rvalue_is_side_effect_free(rvalue: &Rvalue) -> bool {
     match rvalue {
-        Rvalue::Use(_)
-        | Rvalue::Unary { .. }
-        | Rvalue::Binary { .. }
-        | Rvalue::Cast { .. }
-        | Rvalue::AddressOf(_) => true,
+        Rvalue::Use(_) | Rvalue::Unary { .. } | Rvalue::Cast { .. } => true,
+        Rvalue::Binary { op, rhs, ty, .. } => binary_operation_is_total(*op, *ty, rhs),
+        // Ordinary Copy/Move loads are replaceable value reads in MIR; an
+        // AddressOf with memory-valued address operands is not a replacement
+        // site, so without a totality proof for those operands it stays live.
+        Rvalue::AddressOf(place) => !place_address_reads_memory(place),
         Rvalue::Load(_) => false,
     }
 }

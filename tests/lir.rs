@@ -213,6 +213,273 @@ fn lir_cleanup_removes_self_vreg_copy() {
 }
 
 #[test]
+fn lir_cleanup_keeps_unused_potentially_trapping_division() {
+    let mut vregs = Arena::new();
+    let divisor = vregs.push(vreg("divisor"));
+    let quotient = vregs.push(vreg("quotient"));
+    let division = LirStatement::Assign {
+        place: LirPlace::VReg(quotient),
+        rvalue: LirRvalue::Binary {
+            op: MirBinaryOp::Div,
+            lhs: LirOperand::Const(ConstValue::I32(1)),
+            rhs: copy_vreg(divisor),
+            ty: ScalarType::I32,
+        },
+    };
+    let mut blocks = Arena::new();
+    blocks.push(LirBlock {
+        source: BasicBlockId::from_raw(0),
+        statements: vec![division.clone()],
+        terminator: LirTerminator::Return(Some(LirOperand::Const(ConstValue::I32(0)))),
+    });
+    let mut program = one_block_program(vregs, blocks);
+
+    if let Err(err) = verify_lir_program(&program) {
+        panic!("invalid test fixture: {err}");
+    }
+
+    if let Err(err) = run_lir_cleanup(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = program.functions[0]
+        .blocks
+        .get(LirBlockId::from_raw(0))
+        .expect("entry block");
+    assert_eq!(block.statements, [division]);
+}
+
+#[test]
+fn lir_cleanup_keeps_unused_potentially_trapping_remainder() {
+    let mut vregs = Arena::new();
+    let divisor = vregs.push(vreg("divisor"));
+    let remainder = vregs.push(vreg("remainder"));
+    let operation = LirStatement::Assign {
+        place: LirPlace::VReg(remainder),
+        rvalue: LirRvalue::Binary {
+            op: MirBinaryOp::Rem,
+            lhs: LirOperand::Const(ConstValue::I32(1)),
+            rhs: copy_vreg(divisor),
+            ty: ScalarType::I32,
+        },
+    };
+    let mut blocks = Arena::new();
+    blocks.push(LirBlock {
+        source: BasicBlockId::from_raw(0),
+        statements: vec![operation.clone()],
+        terminator: LirTerminator::Return(Some(LirOperand::Const(ConstValue::I32(0)))),
+    });
+    let mut program = one_block_program(vregs, blocks);
+
+    if let Err(err) = verify_lir_program(&program) {
+        panic!("invalid test fixture: {err}");
+    }
+    if let Err(err) = run_lir_cleanup(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = program.functions[0]
+        .blocks
+        .get(LirBlockId::from_raw(0))
+        .expect("entry block");
+    assert_eq!(block.statements, [operation]);
+}
+
+#[test]
+fn lir_cleanup_removes_unused_proven_total_division() {
+    let mut vregs = Arena::new();
+    let quotient = vregs.push(vreg("quotient"));
+    let mut blocks = Arena::new();
+    blocks.push(LirBlock {
+        source: BasicBlockId::from_raw(0),
+        statements: vec![LirStatement::Assign {
+            place: LirPlace::VReg(quotient),
+            rvalue: LirRvalue::Binary {
+                op: MirBinaryOp::Div,
+                lhs: LirOperand::Const(ConstValue::I32(1)),
+                rhs: LirOperand::Const(ConstValue::I32(3)),
+                ty: ScalarType::I32,
+            },
+        }],
+        terminator: LirTerminator::Return(Some(LirOperand::Const(ConstValue::I32(0)))),
+    });
+    let mut program = one_block_program(vregs, blocks);
+
+    if let Err(err) = verify_lir_program(&program) {
+        panic!("invalid test fixture: {err}");
+    }
+    if let Err(err) = run_lir_cleanup(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = program.functions[0]
+        .blocks
+        .get(LirBlockId::from_raw(0))
+        .expect("entry block");
+    assert!(block.statements.is_empty());
+}
+
+#[test]
+fn lir_cleanup_requires_a_proven_shift_range() {
+    for (op, rhs, should_remain) in [
+        (MirBinaryOp::Shl, None, true),
+        (MirBinaryOp::Shr, Some(32), true),
+        (MirBinaryOp::Shl, Some(31), false),
+    ] {
+        let mut vregs = Arena::new();
+        let dynamic_amount = vregs.push(vreg("dynamic_amount"));
+        let result = vregs.push(vreg("result"));
+        let rhs = rhs.map_or_else(
+            || copy_vreg(dynamic_amount),
+            |amount| LirOperand::Const(ConstValue::I32(amount)),
+        );
+        let mut blocks = Arena::new();
+        blocks.push(LirBlock {
+            source: BasicBlockId::from_raw(0),
+            statements: vec![LirStatement::Assign {
+                place: LirPlace::VReg(result),
+                rvalue: LirRvalue::Binary {
+                    op,
+                    lhs: LirOperand::Const(ConstValue::I32(1)),
+                    rhs,
+                    ty: ScalarType::I32,
+                },
+            }],
+            terminator: LirTerminator::Return(Some(LirOperand::Const(ConstValue::I32(0)))),
+        });
+        let mut program = one_block_program(vregs, blocks);
+
+        if let Err(err) = verify_lir_program(&program) {
+            panic!("invalid test fixture: {err}");
+        }
+        if let Err(err) = run_lir_cleanup(&mut program) {
+            panic!("{err}");
+        }
+
+        let block = program.functions[0]
+            .blocks
+            .get(LirBlockId::from_raw(0))
+            .expect("entry block");
+        assert_eq!(
+            !block.statements.is_empty(),
+            should_remain,
+            "unexpected DCE result for {op:?}"
+        );
+    }
+}
+
+#[test]
+fn lir_cleanup_keeps_unused_address_with_memory_valued_index() {
+    let mut vregs = Arena::new();
+    let base = vregs.push(vreg_ty(
+        "base",
+        MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+    ));
+    let index_address = vregs.push(vreg_ty(
+        "index_address",
+        MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+    ));
+    let address = vregs.push(vreg_ty(
+        "address",
+        MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+    ));
+    let address_of = LirStatement::Assign {
+        place: LirPlace::VReg(address),
+        rvalue: LirRvalue::AddressOf(LirPlace::Index {
+            base: Box::new(LirPlace::Deref(Box::new(copy_vreg(base)))),
+            index: copy_place(LirPlace::Deref(Box::new(copy_vreg(index_address)))),
+            stride: 1,
+            element: ScalarType::I32,
+        }),
+    };
+    let mut blocks = Arena::new();
+    blocks.push(LirBlock {
+        source: BasicBlockId::from_raw(0),
+        statements: vec![address_of.clone()],
+        terminator: LirTerminator::Return(Some(LirOperand::Const(ConstValue::I32(0)))),
+    });
+    let mut program = one_block_program(vregs, blocks);
+
+    if let Err(err) = verify_lir_program(&program) {
+        panic!("invalid test fixture: {err}");
+    }
+
+    if let Err(err) = run_lir_cleanup(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = program.functions[0]
+        .blocks
+        .get(LirBlockId::from_raw(0))
+        .expect("entry block");
+    assert_eq!(block.statements, [address_of]);
+}
+
+#[test]
+fn lir_cleanup_keeps_unused_address_with_nested_memory_valued_base() {
+    let mut vregs = Arena::new();
+    let base = vregs.push(vreg_ty(
+        "base",
+        MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+    ));
+    let row_address = vregs.push(vreg_ty(
+        "row_address",
+        MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+    ));
+    let address = vregs.push(vreg_ty(
+        "address",
+        MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+    ));
+    let nested_base = LirPlace::Index {
+        base: Box::new(LirPlace::Deref(Box::new(copy_vreg(base)))),
+        index: copy_place(LirPlace::Deref(Box::new(copy_vreg(row_address)))),
+        stride: 16,
+        element: ScalarType::I32,
+    };
+    let address_of = LirStatement::Assign {
+        place: LirPlace::VReg(address),
+        rvalue: LirRvalue::AddressOf(LirPlace::Index {
+            base: Box::new(nested_base),
+            index: LirOperand::Const(ConstValue::I32(1)),
+            stride: 1,
+            element: ScalarType::I32,
+        }),
+    };
+    let mut blocks = Arena::new();
+    blocks.push(LirBlock {
+        source: BasicBlockId::from_raw(0),
+        statements: vec![address_of.clone()],
+        terminator: LirTerminator::Return(Some(LirOperand::Const(ConstValue::I32(0)))),
+    });
+    let mut program = one_block_program(vregs, blocks);
+
+    if let Err(err) = verify_lir_program(&program) {
+        panic!("invalid test fixture: {err}");
+    }
+    if let Err(err) = run_lir_cleanup(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = program.functions[0]
+        .blocks
+        .get(LirBlockId::from_raw(0))
+        .expect("entry block");
+    assert_eq!(block.statements, [address_of]);
+}
+
+#[test]
 fn lir_cleanup_does_not_reuse_row_base_across_index_redefinition() {
     let mut vregs = Arena::new();
     let base = vregs.push(vreg_ty(
@@ -962,6 +1229,129 @@ fn lir_cleanup_schedules_independent_load_before_alu_use() {
     assert_eq!(load_destination(&block.statements[0]), Some(loaded_a));
     assert_eq!(load_destination(&block.statements[1]), Some(loaded_b));
     assert_eq!(assign_destination(&block.statements[2]), Some(sum));
+}
+
+#[test]
+fn lir_cleanup_does_not_schedule_load_across_partial_binary_operation() {
+    for op in [MirBinaryOp::Div, MirBinaryOp::Rem, MirBinaryOp::Shl] {
+        let mut vregs = Arena::new();
+        let load_address = vregs.push(vreg_ty(
+            "load_address",
+            MirType::Pointer {
+                pointee: ScalarType::I32,
+            },
+        ));
+        let rhs = vregs.push(vreg("rhs"));
+        let partial_result = vregs.push(vreg("partial_result"));
+        let loaded = vregs.push(vreg("loaded"));
+        let mut blocks = Arena::new();
+        blocks.push(LirBlock {
+            source: BasicBlockId::from_raw(0),
+            statements: vec![
+                LirStatement::Assign {
+                    place: LirPlace::VReg(partial_result),
+                    rvalue: LirRvalue::Binary {
+                        op,
+                        lhs: LirOperand::Const(ConstValue::I32(1)),
+                        rhs: copy_vreg(rhs),
+                        ty: ScalarType::I32,
+                    },
+                },
+                LirStatement::Assign {
+                    place: LirPlace::VReg(loaded),
+                    rvalue: LirRvalue::Load(LirPlace::Deref(Box::new(copy_vreg(load_address)))),
+                },
+            ],
+            terminator: LirTerminator::Return(Some(copy_vreg(loaded))),
+        });
+        let mut program = one_block_program(vregs, blocks);
+
+        if let Err(err) = verify_lir_program(&program) {
+            panic!("invalid test fixture: {err}");
+        }
+        if let Err(err) = run_lir_cleanup(&mut program) {
+            panic!("{err}");
+        }
+
+        let block = program.functions[0]
+            .blocks
+            .get(LirBlockId::from_raw(0))
+            .expect("entry block");
+        assert_eq!(
+            assign_destination(&block.statements[0]),
+            Some(partial_result),
+            "load crossed {op:?}"
+        );
+        assert_eq!(load_destination(&block.statements[1]), Some(loaded));
+    }
+}
+
+#[test]
+fn lir_cleanup_does_not_schedule_load_across_memory_valued_address() {
+    let mut vregs = Arena::new();
+    let base = vregs.push(vreg_ty(
+        "base",
+        MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+    ));
+    let index_address = vregs.push(vreg_ty(
+        "index_address",
+        MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+    ));
+    let load_address = vregs.push(vreg_ty(
+        "load_address",
+        MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+    ));
+    let computed_address = vregs.push(vreg_ty(
+        "computed_address",
+        MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+    ));
+    let loaded = vregs.push(vreg("loaded"));
+    let mut blocks = Arena::new();
+    blocks.push(LirBlock {
+        source: BasicBlockId::from_raw(0),
+        statements: vec![
+            LirStatement::Assign {
+                place: LirPlace::VReg(computed_address),
+                rvalue: LirRvalue::AddressOf(LirPlace::Index {
+                    base: Box::new(LirPlace::Deref(Box::new(copy_vreg(base)))),
+                    index: copy_place(LirPlace::Deref(Box::new(copy_vreg(index_address)))),
+                    stride: 1,
+                    element: ScalarType::I32,
+                }),
+            },
+            LirStatement::Assign {
+                place: LirPlace::VReg(loaded),
+                rvalue: LirRvalue::Load(LirPlace::Deref(Box::new(copy_vreg(load_address)))),
+            },
+        ],
+        terminator: LirTerminator::Return(Some(copy_vreg(loaded))),
+    });
+    let mut program = one_block_program(vregs, blocks);
+
+    if let Err(err) = verify_lir_program(&program) {
+        panic!("invalid test fixture: {err}");
+    }
+    if let Err(err) = run_lir_cleanup(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = program.functions[0]
+        .blocks
+        .get(LirBlockId::from_raw(0))
+        .expect("entry block");
+    assert_eq!(
+        assign_destination(&block.statements[0]),
+        Some(computed_address)
+    );
+    assert_eq!(load_destination(&block.statements[1]), Some(loaded));
 }
 
 #[test]

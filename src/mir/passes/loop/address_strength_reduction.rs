@@ -13,6 +13,7 @@ use crate::error::CompileError;
 use crate::mir::analysis::range::RangeFacts;
 use crate::mir::analysis::scev::ScevAnalysis;
 use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
+use crate::mir::core::expr::address_taken_plain_locals;
 use crate::mir::core::liveness::{LocalLiveness, LoopTransformBudget};
 use crate::mir::core::loop_facts::{
     LoopValueContract, is_innermost_loop, loop_contains_call, loop_local_def_counts,
@@ -146,12 +147,14 @@ fn optimize_loop(
             induction.local,
             dom,
         )?;
+        let address_unstable = address_taken_plain_locals(function);
         let invalid_keys = candidate::invalid_candidate_keys_after_induction_update(
             function,
             natural_loop,
             induction.local,
             &def_counts,
             &affine_defs,
+            &address_unstable,
         );
         counters.add("rejected_preupdated_induction", invalid_keys.len());
         let mut candidates = candidate::collect_candidates(
@@ -160,6 +163,7 @@ fn optimize_loop(
             induction.local,
             &def_counts,
             &affine_defs,
+            &address_unstable,
             &invalid_keys,
             if reentry.reaches_preheader { 2 } else { 1 },
             has_unique_induction
@@ -223,6 +227,7 @@ fn optimize_loop(
                         induction.local,
                         &def_counts,
                         &affine_defs,
+                        &address_unstable,
                         candidate,
                     )
             });
@@ -301,6 +306,7 @@ fn optimize_loop(
                     induction,
                     affine_defs,
                     def_counts: def_counts.clone(),
+                    address_unstable: address_unstable.clone(),
                     candidates,
                 },
             )?;
@@ -337,6 +343,7 @@ fn optimize_loop(
             induction.local,
             induction.step,
             &runtime_stride_def_counts,
+            &address_unstable,
         )?;
         let runtime_stride_applied = rewrite::apply_runtime_stride(
             function,

@@ -113,19 +113,22 @@ pub(super) fn base_is_loop_invariant(
     place: &Place,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
+    address_taken: &HashSet<LocalId>,
 ) -> bool {
     match place {
         Place::Global(_) => true,
-        Place::Local(local) => *local != induction && !def_counts.contains_key(local),
+        Place::Local(local) => {
+            *local != induction && !def_counts.contains_key(local) && !address_taken.contains(local)
+        }
         Place::Index { base, index, .. } => {
-            base_is_loop_invariant(base, induction, def_counts)
-                && operand_is_loop_invariant_for_base(index, induction, def_counts)
+            base_is_loop_invariant(base, induction, def_counts, address_taken)
+                && operand_is_loop_invariant_for_base(index, induction, def_counts, address_taken)
         }
         Place::Deref(local) => {
             if *local == induction {
                 return false;
             }
-            !def_counts.contains_key(local)
+            !def_counts.contains_key(local) && !address_taken.contains(local)
         }
     }
 }
@@ -134,13 +137,20 @@ fn operand_is_loop_invariant_for_base(
     operand: &Operand,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
+    address_taken: &HashSet<LocalId>,
 ) -> bool {
     match operand {
         Operand::Const(_) => true,
         Operand::Copy(place) | Operand::Move(place) => match place.as_ref() {
-            Place::Local(local) => *local != induction && !def_counts.contains_key(local),
-            Place::Global(_) => true,
-            _ => false,
+            Place::Local(local) => {
+                *local != induction
+                    && !def_counts.contains_key(local)
+                    && !address_taken.contains(local)
+            }
+            // A global place has a stable address, but copying it obtains a
+            // memory value. Without a loop memory-version proof that value is
+            // not an invariant address input.
+            Place::Global(_) | Place::Deref(_) | Place::Index { .. } => false,
         },
     }
 }
