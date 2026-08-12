@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 
 use crate::hir::{ConstValue, ScalarType};
-use crate::mir::core::visit::{reaching_local_rvalue, statement_defines_local};
+use crate::mir::core::visit::{
+    place_address_reads_memory, reaching_local_rvalue, statement_defines_local,
+};
 use crate::mir::{
     BasicBlock, LocalId, MirBinaryOp, MirFunction, MirUnaryOp, Operand, Place, Rvalue, Statement,
 };
@@ -138,6 +140,54 @@ pub fn operand_const(operand: &Operand) -> Option<ConstValue> {
 /// than assuming target masking semantics.
 pub(crate) fn binary_operation_is_total(op: MirBinaryOp, ty: ScalarType, rhs: &Operand) -> bool {
     binary_operation_is_total_for_i32_rhs(op, ty, operand_const_i32(rhs))
+}
+
+/// Returns whether dropping an rvalue also drops no required evaluation.
+///
+/// Explicit `Load` remains observable, integer partial operations need their
+/// totality proof, and consuming `Move` operands are never discardable. Plain
+/// `Copy` value reads follow MIR's replaceable-read contract.
+pub(crate) fn rvalue_evaluation_is_discardable(rvalue: &Rvalue) -> bool {
+    match rvalue {
+        Rvalue::Use(operand) => operand_evaluation_is_discardable(operand),
+        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
+            operand_evaluation_is_discardable(arg)
+        }
+        Rvalue::Binary {
+            op, lhs, rhs, ty, ..
+        } => {
+            operand_evaluation_is_discardable(lhs)
+                && operand_evaluation_is_discardable(rhs)
+                && binary_operation_is_total(*op, *ty, rhs)
+        }
+        Rvalue::AddressOf(place) => place_address_evaluation_is_discardable(place),
+        Rvalue::Load(_) => false,
+    }
+}
+
+/// Returns whether an operand can be omitted without consuming a value.
+pub(crate) fn operand_evaluation_is_discardable(operand: &Operand) -> bool {
+    match operand {
+        Operand::Const(_) => true,
+        Operand::Copy(place) => !place_address_contains_move(place),
+        Operand::Move(_) => false,
+    }
+}
+
+/// Returns whether computing a write target or address value can be omitted.
+pub(crate) fn place_address_evaluation_is_discardable(place: &Place) -> bool {
+    !place_address_reads_memory(place) && !place_address_contains_move(place)
+}
+
+fn place_address_contains_move(place: &Place) -> bool {
+    match place {
+        Place::Index { base, index, .. } => {
+            place_address_contains_move(base)
+                || matches!(index, Operand::Move(_))
+                || matches!(index, Operand::Copy(place) if place_address_contains_move(place))
+        }
+        Place::Local(_) | Place::Global(_) | Place::Deref(_) => false,
+    }
 }
 
 /// IR-independent core of [`binary_operation_is_total`]. SSA and LIR use the

@@ -1,8 +1,13 @@
 use std::collections::BTreeMap;
 
 use crate::error::CompileError;
+use crate::hir::ScalarType;
 use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
 use crate::mir::core::cfg::{block_index, predecessor_counts};
+use crate::mir::core::expr::{
+    operand_evaluation_is_discardable, place_address_evaluation_is_discardable,
+    rvalue_evaluation_is_discardable,
+};
 use crate::mir::core::visit::{visit_statement_read_places, visit_terminator_read_places};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -12,7 +17,8 @@ use crate::mir::passes::framework::{
 };
 use crate::mir::passes::memory_common::forward_successors;
 use crate::mir::{
-    BasicBlock, BasicBlockId, MirFunction, MirProgram, Operand, Place, Statement, Terminator,
+    BasicBlock, BasicBlockId, MirFunction, MirProgram, Operand, Place, Rvalue, Statement,
+    Terminator,
 };
 
 pub struct DeadStoreElim;
@@ -21,6 +27,22 @@ pub struct DeadStoreElim;
 struct StoreLocation {
     block: BasicBlockId,
     index: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteCoverage {
+    Scalar,
+    ZeroInit {
+        elements: usize,
+        element: ScalarType,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingWrite {
+    location: StoreLocation,
+    coverage: WriteCoverage,
+    evaluation_is_discardable: bool,
 }
 
 impl MirPass for DeadStoreElim {
@@ -110,7 +132,7 @@ fn eliminate_function(
 fn eliminate_block(
     block_id: BasicBlockId,
     block: &BasicBlock,
-    last_write: &mut BTreeMap<MemoryKey, StoreLocation>,
+    last_write: &mut BTreeMap<MemoryKey, PendingWrite>,
     remove: &mut [Vec<bool>],
     alias: &AliasFacts,
     stores_removed: &mut usize,
@@ -124,14 +146,43 @@ fn eliminate_block(
             index,
         };
         match statement {
-            Statement::Assign { place, .. } => {
-                record_assignment(location, place, last_write, remove, alias, stores_removed);
+            Statement::Assign { place, rvalue } => {
+                record_assignment(
+                    location,
+                    place,
+                    rvalue,
+                    last_write,
+                    remove,
+                    alias,
+                    stores_removed,
+                );
             }
-            Statement::Store { address, .. } => {
-                record_store(location, address, last_write, remove, alias, stores_removed);
+            Statement::Store { address, value, .. } => {
+                record_store(
+                    location,
+                    address,
+                    value,
+                    last_write,
+                    remove,
+                    alias,
+                    stores_removed,
+                );
             }
-            Statement::ZeroInit { place, .. } => {
-                record_zero_init(location, place, last_write, remove, alias, stores_removed);
+            Statement::ZeroInit {
+                place,
+                elements,
+                element,
+            } => {
+                record_zero_init(
+                    location,
+                    place,
+                    *elements,
+                    *element,
+                    last_write,
+                    remove,
+                    alias,
+                    stores_removed,
+                );
             }
         }
     }
@@ -146,7 +197,8 @@ fn eliminate_block(
 fn record_assignment(
     location: StoreLocation,
     place: &Place,
-    last_write: &mut BTreeMap<MemoryKey, StoreLocation>,
+    rvalue: &Rvalue,
+    last_write: &mut BTreeMap<MemoryKey, PendingWrite>,
     remove: &mut [Vec<bool>],
     alias: &AliasFacts,
     stores_removed: &mut usize,
@@ -167,14 +219,23 @@ fn record_assignment(
         kill_may_alias_place(place, last_write, alias);
         return;
     };
-    if let Some(old_location) = last_write.insert(key, location) {
-        mark_removed(old_location, remove, stores_removed);
-    }
+    record_write(
+        key,
+        PendingWrite {
+            location,
+            coverage: WriteCoverage::Scalar,
+            evaluation_is_discardable: rvalue_evaluation_is_discardable(rvalue)
+                && place_address_evaluation_is_discardable(place),
+        },
+        last_write,
+        remove,
+        stores_removed,
+    );
 }
 
 fn invalidate_address_keys(
     local: crate::mir::LocalId,
-    writes: &mut BTreeMap<MemoryKey, StoreLocation>,
+    writes: &mut BTreeMap<MemoryKey, PendingWrite>,
     alias: &AliasFacts,
 ) {
     writes.retain(|key, _| !alias.key_address_depends_on_local(key, local));
@@ -183,7 +244,9 @@ fn invalidate_address_keys(
 fn record_zero_init(
     location: StoreLocation,
     place: &Place,
-    last_write: &mut BTreeMap<MemoryKey, StoreLocation>,
+    elements: usize,
+    element: ScalarType,
+    last_write: &mut BTreeMap<MemoryKey, PendingWrite>,
     remove: &mut [Vec<bool>],
     alias: &AliasFacts,
     stores_removed: &mut usize,
@@ -197,15 +260,24 @@ fn record_zero_init(
         kill_may_alias_place(place, last_write, alias);
         return;
     };
-    if let Some(old_location) = last_write.insert(key, location) {
-        mark_removed(old_location, remove, stores_removed);
-    }
+    record_write(
+        key,
+        PendingWrite {
+            location,
+            coverage: WriteCoverage::ZeroInit { elements, element },
+            evaluation_is_discardable: place_address_evaluation_is_discardable(place),
+        },
+        last_write,
+        remove,
+        stores_removed,
+    );
 }
 
 fn record_store(
     location: StoreLocation,
     address: &Operand,
-    last_write: &mut BTreeMap<MemoryKey, StoreLocation>,
+    value: &Operand,
+    last_write: &mut BTreeMap<MemoryKey, PendingWrite>,
     remove: &mut [Vec<bool>],
     alias: &AliasFacts,
     stores_removed: &mut usize,
@@ -214,8 +286,35 @@ fn record_store(
         kill_may_alias_address(address, last_write, alias);
         return;
     };
-    if let Some(old_location) = last_write.insert(key, location) {
-        mark_removed(old_location, remove, stores_removed);
+    record_write(
+        key,
+        PendingWrite {
+            location,
+            coverage: WriteCoverage::Scalar,
+            evaluation_is_discardable: operand_evaluation_is_discardable(address)
+                && operand_evaluation_is_discardable(value),
+        },
+        last_write,
+        remove,
+        stores_removed,
+    );
+}
+
+fn record_write(
+    key: MemoryKey,
+    write: PendingWrite,
+    last_write: &mut BTreeMap<MemoryKey, PendingWrite>,
+    remove: &mut [Vec<bool>],
+    stores_removed: &mut usize,
+) {
+    let Some(old_write) = last_write.insert(key, write) else {
+        return;
+    };
+    // The later write must cover exactly the same byte range, and deleting the
+    // old statement must not discard a partial operation, explicit load,
+    // consuming Move, or memory-valued address computation.
+    if old_write.coverage == write.coverage && old_write.evaluation_is_discardable {
+        mark_removed(old_write.location, remove, stores_removed);
     }
 }
 
@@ -234,7 +333,7 @@ fn mark_removed(location: StoreLocation, remove: &mut [Vec<bool>], stores_remove
 
 fn kill_may_alias_place(
     place: &Place,
-    last_write: &mut BTreeMap<MemoryKey, StoreLocation>,
+    last_write: &mut BTreeMap<MemoryKey, PendingWrite>,
     alias: &AliasFacts,
 ) {
     last_write.retain(|key, _| !alias.key_may_alias_place(key, place));
@@ -242,7 +341,7 @@ fn kill_may_alias_place(
 
 fn kill_may_alias_address(
     address: &Operand,
-    last_write: &mut BTreeMap<MemoryKey, StoreLocation>,
+    last_write: &mut BTreeMap<MemoryKey, PendingWrite>,
     alias: &AliasFacts,
 ) {
     last_write.retain(|key, _| !alias.key_may_alias_address(key, address));

@@ -46,7 +46,7 @@ pub(super) fn rewrite_rvalue(rvalue: &mut LirRvalue, copies: &HashMap<u32, VRegI
 
 pub(super) fn rewrite_operand(operand: &mut LirOperand, copies: &HashMap<u32, VRegId>) {
     match operand {
-        LirOperand::Copy(place) | LirOperand::Move(place) => {
+        LirOperand::Copy(place) => {
             if let LirPlace::VReg(vreg) = place.as_ref() {
                 if let Some(replacement) = copy_target(*vreg, copies) {
                     **place = LirPlace::VReg(replacement);
@@ -55,6 +55,10 @@ pub(super) fn rewrite_operand(operand: &mut LirOperand, copies: &HashMap<u32, VR
             }
             rewrite_place_address_operands(place, copies);
         }
+        // Replacing `move copied` with `move source` would consume different
+        // storage. The cleanup has no ownership proof that permits retargeting
+        // either the moved place or address operands evaluated as part of it.
+        LirOperand::Move(_) => {}
         LirOperand::Const(_) => {}
     }
 }

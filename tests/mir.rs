@@ -647,7 +647,7 @@ fn loop_group_reports_aggregate_child_changes() {
 }
 
 #[test]
-fn loop_group_cleans_tail_redirect_before_address_lowering() {
+fn loop_group_tail_cleanup_does_not_admit_unproved_runtime_stride() {
     let mut program = checked_mir(
         r#"
         int data[4096];
@@ -688,7 +688,8 @@ fn loop_group_cleans_tail_redirect_before_address_lowering() {
     assert_eq!(
         ctx.stats
             .counter("loop-reduce", "runtime_stride_candidates_applied"),
-        1
+        0,
+        "an unbounded i32 stride/index has no no-wrap proof for a 64-bit pointer recurrence"
     );
 }
 

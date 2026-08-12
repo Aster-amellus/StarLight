@@ -4,6 +4,7 @@ use crate::hir::symbol::SymbolTable;
 use crate::mir::analysis::{FunctionEffectAnalysis, NaturalLoop};
 use crate::mir::core::expr::{
     assign_i32_const, binary_operation_is_total, const_i32, operand_const_i32, operand_local,
+    place_address_evaluation_is_discardable,
 };
 use crate::mir::core::loop_facts::LoopExitFacts;
 use crate::mir::core::loop_shape::LoopSimplifyForm;
@@ -123,6 +124,13 @@ fn find_candidate(
     {
         return None;
     }
+    let header_block = function.blocks.get(counted.header)?;
+    // Invariant: the rewrite executes the header only at loop entry and
+    // bypasses every later guard, including the final false evaluation. Every
+    // skipped header statement must therefore be total and effect-free.
+    if !block_statements_are_local_and_side_effect_free(function, header_block) {
+        return None;
+    }
     let body_block = function.blocks.get(counted.body)?;
     let Terminator::Call {
         callee,
@@ -172,6 +180,20 @@ fn find_candidate(
     let values = exit_facts
         .contract(function, form.region(), form.header())
         .ok()?;
+    // A header-defined value observed at the loop exit belongs to the final
+    // false guard evaluation. The one-iteration rewrite does not reproduce
+    // that evaluation, so retaining the entry value would be incorrect.
+    if header_block.statements.iter().any(|statement| {
+        matches!(
+            statement,
+            Statement::Assign {
+                place: Place::Local(local),
+                ..
+            } if values.is_observable_at(*local, counted.exit)
+        )
+    }) {
+        return None;
+    }
     if values
         .defined()
         .iter()
@@ -234,7 +256,11 @@ fn block_statements_are_local_and_side_effect_free(
 fn argument_is_total_and_non_memory(argument: &Operand) -> bool {
     match argument {
         Operand::Const(_) => true,
-        Operand::Copy(place) | Operand::Move(place) => matches!(place.as_ref(), Place::Local(_)),
+        Operand::Copy(place) => matches!(place.as_ref(), Place::Local(_)),
+        // The rewrite deliberately skips all but the final iteration. Even a
+        // plain-local Move has an observable consumption count, so value
+        // totality alone cannot admit it as skipped work.
+        Operand::Move(_) => false,
     }
 }
 
@@ -253,7 +279,7 @@ fn rvalue_is_total_and_non_memory(rvalue: &Rvalue) -> bool {
                 && argument_is_total_and_non_memory(rhs)
                 && binary_operation_is_total(*op, *ty, rhs)
         }
-        Rvalue::AddressOf(_) => true,
+        Rvalue::AddressOf(place) => place_address_evaluation_is_discardable(place),
         Rvalue::Load(_) => false,
     }
 }

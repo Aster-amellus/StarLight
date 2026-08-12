@@ -213,6 +213,67 @@ fn lir_cleanup_removes_self_vreg_copy() {
 }
 
 #[test]
+fn lir_cleanup_keeps_unused_consuming_move() {
+    let mut vregs = Arena::new();
+    let source = vregs.push(vreg("source"));
+    let consumed = vregs.push(vreg("consumed"));
+    let consuming_assignment = LirStatement::Assign {
+        place: LirPlace::VReg(consumed),
+        rvalue: LirRvalue::Use(move_vreg(source)),
+    };
+    let mut blocks = Arena::new();
+    blocks.push(LirBlock {
+        source: BasicBlockId::from_raw(0),
+        statements: vec![consuming_assignment.clone()],
+        terminator: LirTerminator::Return(Some(LirOperand::Const(ConstValue::I32(0)))),
+    });
+    let mut program = one_block_program(vregs, blocks);
+
+    if let Err(err) = run_lir_cleanup(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = program.functions[0]
+        .blocks
+        .get(LirBlockId::from_raw(0))
+        .expect("entry block");
+    assert_eq!(block.statements, [consuming_assignment]);
+}
+
+#[test]
+fn lir_cleanup_does_not_retarget_consuming_move_through_copy() {
+    let mut vregs = Arena::new();
+    let source = vregs.push(vreg("source"));
+    let copied = vregs.push(vreg("copied"));
+    let consumed = vregs.push(vreg("consumed"));
+    let copy = LirStatement::Assign {
+        place: LirPlace::VReg(copied),
+        rvalue: LirRvalue::Use(copy_vreg(source)),
+    };
+    let consume_copy = LirStatement::Assign {
+        place: LirPlace::VReg(consumed),
+        rvalue: LirRvalue::Use(move_vreg(copied)),
+    };
+    let mut blocks = Arena::new();
+    blocks.push(LirBlock {
+        source: BasicBlockId::from_raw(0),
+        statements: vec![copy.clone(), consume_copy.clone()],
+        terminator: LirTerminator::Return(Some(copy_vreg(consumed))),
+    });
+    let mut program = one_block_program(vregs, blocks);
+
+    if let Err(err) = run_lir_cleanup(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = program.functions[0]
+        .blocks
+        .get(LirBlockId::from_raw(0))
+        .expect("entry block");
+    assert_eq!(block.statements, [copy, consume_copy]);
+}
+
+#[test]
 fn lir_cleanup_keeps_unused_potentially_trapping_division() {
     let mut vregs = Arena::new();
     let divisor = vregs.push(vreg("divisor"));
@@ -1232,6 +1293,42 @@ fn lir_cleanup_schedules_independent_load_before_alu_use() {
 }
 
 #[test]
+fn lir_cleanup_does_not_schedule_load_across_consumed_address() {
+    let pointer_ty = MirType::Pointer {
+        pointee: ScalarType::I32,
+    };
+    let mut vregs = Arena::new();
+    let address = vregs.push(vreg_ty("address", pointer_ty.clone()));
+    let consumed = vregs.push(vreg_ty("consumed", pointer_ty));
+    let loaded = vregs.push(vreg("loaded"));
+    let consume_address = LirStatement::Assign {
+        place: LirPlace::VReg(consumed),
+        rvalue: LirRvalue::Use(move_vreg(address)),
+    };
+    let load_after_move = LirStatement::Assign {
+        place: LirPlace::VReg(loaded),
+        rvalue: LirRvalue::Load(LirPlace::Deref(Box::new(copy_vreg(address)))),
+    };
+    let mut blocks = Arena::new();
+    blocks.push(LirBlock {
+        source: BasicBlockId::from_raw(0),
+        statements: vec![consume_address.clone(), load_after_move.clone()],
+        terminator: LirTerminator::Return(Some(copy_vreg(loaded))),
+    });
+    let mut program = one_block_program(vregs, blocks);
+
+    if let Err(err) = run_lir_cleanup(&mut program) {
+        panic!("{err}");
+    }
+
+    let block = program.functions[0]
+        .blocks
+        .get(LirBlockId::from_raw(0))
+        .expect("entry block");
+    assert_eq!(block.statements, [consume_address, load_after_move]);
+}
+
+#[test]
 fn lir_cleanup_does_not_schedule_load_across_partial_binary_operation() {
     for op in [MirBinaryOp::Div, MirBinaryOp::Rem, MirBinaryOp::Shl] {
         let mut vregs = Arena::new();
@@ -1651,6 +1748,10 @@ fn vreg_ty(name: &str, ty: MirType) -> VRegDecl {
 
 fn copy_vreg(vreg: starlight_compiler::lir::VRegId) -> LirOperand {
     LirOperand::Copy(Box::new(LirPlace::VReg(vreg)))
+}
+
+fn move_vreg(vreg: starlight_compiler::lir::VRegId) -> LirOperand {
+    LirOperand::Move(Box::new(LirPlace::VReg(vreg)))
 }
 
 fn copy_place(place: LirPlace) -> LirOperand {

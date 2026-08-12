@@ -2,6 +2,7 @@ use crate::collection::Arena;
 use crate::error::CompileError;
 use crate::hir::ConstValue;
 use crate::mir::core::cfg::{rewrite_targets, terminator_successors};
+use crate::mir::core::expr::operand_evaluation_is_discardable;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::framework::{ChangeSet, PassInfo};
@@ -75,10 +76,12 @@ fn simplify_terminator(terminator: &Terminator) -> Option<Terminator> {
             Some(Terminator::Goto(target))
         }
         Terminator::SwitchBool {
+            discr,
             false_target,
             true_target,
-            ..
-        } if false_target == true_target => Some(Terminator::Goto(*false_target)),
+        } if false_target == true_target && operand_evaluation_is_discardable(discr) => {
+            Some(Terminator::Goto(*false_target))
+        }
         Terminator::SwitchInt {
             discr: Operand::Const(ConstValue::I32(value)),
             cases,
@@ -92,10 +95,12 @@ fn simplify_terminator(terminator: &Terminator) -> Option<Terminator> {
             Some(Terminator::Goto(target))
         }
         Terminator::SwitchInt {
+            discr,
             cases,
             default_target,
-            ..
-        } if cases.is_empty() => Some(Terminator::Goto(*default_target)),
+        } if cases.is_empty() && operand_evaluation_is_discardable(discr) => {
+            Some(Terminator::Goto(*default_target))
+        }
         Terminator::Goto(_)
         | Terminator::Call { .. }
         | Terminator::Return(_)

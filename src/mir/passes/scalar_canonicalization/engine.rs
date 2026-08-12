@@ -4,6 +4,7 @@ use super::{AvailableScalarDefs, enabled_rules, function_context};
 use crate::error::CompileError;
 use crate::mir::BasicBlockId;
 use crate::mir::analysis::range::RangeState;
+use crate::mir::core::visit::rvalue_contains_move;
 use crate::mir::passes::counters::PassCounters;
 use crate::mir::passes::framework::{AnalysisSnapshot, ChangeSet};
 use crate::mir::{MirFunction, Rvalue, Statement};
@@ -58,6 +59,12 @@ fn rewrite_rvalue(
     range_state: Option<&RangeState>,
     counters: &mut PassCounters,
 ) -> Option<Rvalue> {
+    // Invariant: scalar rules prove value identities only. They do not model
+    // storage consumption, so no rule may rewrite an rvalue containing Move.
+    if rvalue_contains_move(rvalue) {
+        counters.inc("rejected_move");
+        return None;
+    }
     let context = function_context(local_defs, range_state);
     let mut current = rvalue.clone();
     let mut changed = false;

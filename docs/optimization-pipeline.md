@@ -60,6 +60,12 @@ scalar-evolution, known-bits, alias, and dependence facts prove the mathematical
 invariant. Missing proof is a legality rejection, not an opportunity for a
 best-effort rewrite.
 
+The canonical O1 legality domain is Move-free MIR. Frontend lowering emits
+`Copy` for SysY values, and `run_o1_passes_with_debug` rejects any `Move`
+operand before the first pass mutates the program. Individual pass tests may
+still construct `Move` to verify a pass-local conservative path, but no
+production O1 transform may rely on treating consumption as reusable data.
+
 This applies equally to bitfold idioms, helper functions such as hand-written
 bitwise operators, matrix kernels, transposes, convolution boundaries, and any
 future vectorization path.

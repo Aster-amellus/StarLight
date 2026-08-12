@@ -962,8 +962,11 @@ fn pointwise_statement_is_replayable(
     match statement {
         Statement::Assign {
             place: Place::Local(destination),
-            rvalue: Rvalue::AddressOf(_),
-        } => *destination == address,
+            rvalue: rvalue @ Rvalue::AddressOf(_),
+        } => {
+            *destination == address
+                && ScalarReplayPolicy::IndexedOrLocal { address }.accepts_rvalue(rvalue)
+        }
         Statement::Assign {
             place: Place::Local(destination),
             rvalue,

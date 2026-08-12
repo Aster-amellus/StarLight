@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::CompileError;
 use crate::hir::symbol::{SymbolId, SymbolKind, SymbolTable};
 use crate::hir::{ConstValue, GlobalInit, ScalarType};
+use crate::mir::core::expr::place_address_evaluation_is_discardable;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
@@ -24,6 +25,7 @@ pub struct GlobalInitializerStoreElim;
 struct Candidate {
     element: ScalarType,
     zero_writes: usize,
+    discardable_zero_writes: usize,
     read_or_escaped: bool,
     nonzero_write: bool,
     call_destination: bool,
@@ -35,6 +37,7 @@ impl Candidate {
         Self {
             element,
             zero_writes: 0,
+            discardable_zero_writes: 0,
             read_or_escaped: false,
             nonzero_write: false,
             call_destination: false,
@@ -43,7 +46,7 @@ impl Candidate {
     }
 
     fn is_eligible(self) -> bool {
-        self.zero_writes != 0
+        self.discardable_zero_writes != 0
             && !self.read_or_escaped
             && !self.nonzero_write
             && !self.call_destination
@@ -177,6 +180,8 @@ fn observe_direct_write(
                 rvalue.is_none_or(|value| rvalue_is_exact_zero(value, candidate.element));
             if writes_zero {
                 candidate.zero_writes += 1;
+                candidate.discardable_zero_writes +=
+                    usize::from(place_address_evaluation_is_discardable(place));
             } else {
                 candidate.nonzero_write = true;
             }
@@ -328,12 +333,14 @@ fn remove_zero_writes(
                             return true;
                         };
                         eligible.contains(&symbol)
+                            && place_address_evaluation_is_discardable(place)
                             && candidates.get(&symbol).is_some_and(|candidate| {
                                 rvalue_is_exact_zero(rvalue, candidate.element)
                             })
                     }
                     Statement::ZeroInit { place, .. } => {
-                        matches!(place_root(place), PlaceRoot::Global(symbol) if eligible.contains(&symbol))
+                        place_address_evaluation_is_discardable(place)
+                            && matches!(place_root(place), PlaceRoot::Global(symbol) if eligible.contains(&symbol))
                     }
                     Statement::Store { .. } => false,
                 };
@@ -366,6 +373,12 @@ fn record_rejections(candidates: &BTreeMap<SymbolId, Candidate>, counters: &mut 
         counters.add(
             "rejected_no_writes",
             usize::from(candidate.zero_writes == 0),
+        );
+        counters.add(
+            "rejected_address_evaluation",
+            candidate
+                .zero_writes
+                .saturating_sub(candidate.discardable_zero_writes),
         );
     }
 }

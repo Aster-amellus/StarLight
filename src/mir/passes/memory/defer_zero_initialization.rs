@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use crate::error::CompileError;
+use crate::mir::analysis::Cfg;
 use crate::mir::core::visit::{visit_operand_locals, visit_rvalue_locals};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -62,6 +63,13 @@ fn defer_function_zero_init(function: &mut MirFunction) -> Result<bool, CompileE
     if target == entry {
         return Ok(false);
     }
+    // Invariant: moving an entry initialization into an existing block must
+    // not increase its dynamic execution count. In particular, a loop header
+    // may be the first block that observes the object, but inserting there
+    // would clear it again on every backedge.
+    if block_can_reenter(function, target) {
+        return Ok(false);
+    }
 
     let zero_inits = {
         let Some(entry_block) = function.blocks.get_mut(entry) else {
@@ -79,6 +87,21 @@ fn defer_function_zero_init(function: &mut MirFunction) -> Result<bool, CompileE
     };
     target_block.statements.splice(0..0, zero_inits);
     Ok(true)
+}
+
+fn block_can_reenter(function: &MirFunction, target: BasicBlockId) -> bool {
+    let cfg = Cfg::new(function);
+    let mut worklist = cfg.successors(target).to_vec();
+    let mut seen = HashSet::new();
+    while let Some(block) = worklist.pop() {
+        if block == target {
+            return true;
+        }
+        if seen.insert(block) {
+            worklist.extend_from_slice(cfg.successors(block));
+        }
+    }
+    false
 }
 
 fn first_post_guard_block(
@@ -113,8 +136,9 @@ fn first_post_guard_block(
                 if operand_uses_any(discr, zero_locals) {
                     return Ok(Some(current));
                 }
-                let false_returns = is_empty_return_block(function, *false_target);
-                let true_returns = is_empty_return_block(function, *true_target);
+                let false_returns =
+                    is_unobserving_return_block(function, *false_target, zero_locals);
+                let true_returns = is_unobserving_return_block(function, *true_target, zero_locals);
                 match (false_returns, true_returns) {
                     (true, false) => current = *true_target,
                     (false, true) => current = *false_target,
@@ -152,9 +176,20 @@ fn guard_statements_are_safe(statements: &[Statement], zero_locals: &HashSet<Loc
     })
 }
 
-fn is_empty_return_block(function: &MirFunction, block_id: BasicBlockId) -> bool {
+fn is_unobserving_return_block(
+    function: &MirFunction,
+    block_id: BasicBlockId,
+    zero_locals: &HashSet<LocalId>,
+) -> bool {
     function.blocks.get(block_id).is_some_and(|block| {
-        block.statements.is_empty() && matches!(block.terminator, Terminator::Return(_))
+        block.statements.is_empty()
+            && matches!(
+                &block.terminator,
+                Terminator::Return(value)
+                    if value
+                        .as_ref()
+                        .is_none_or(|value| !operand_uses_any(value, zero_locals))
+            )
     })
 }
 

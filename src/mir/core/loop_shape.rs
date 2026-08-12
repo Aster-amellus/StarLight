@@ -1109,9 +1109,15 @@ pub fn analyze_perfect_counted_loop_nest(
         crate::mir::core::loop_facts::assigned_locals_in_blocks(function, &outer_blocks)?;
     let inner_defs =
         crate::mir::core::loop_facts::assigned_locals_in_blocks(function, &inner_blocks)?;
-    if !crate::mir::core::loop_facts::i32_operand_is_loop_invariant(&outer.bound, &outer_defs)
-        || !crate::mir::core::loop_facts::i32_operand_is_loop_invariant(&inner.bound, &inner_defs)
-    {
+    if !crate::mir::core::loop_facts::i32_operand_is_loop_stable(
+        function,
+        &outer.bound,
+        &outer_defs,
+    ) || !crate::mir::core::loop_facts::i32_operand_is_loop_stable(
+        function,
+        &inner.bound,
+        &inner_defs,
+    ) {
         return None;
     }
     let outer_form = LoopSimplifyForm::analyze(function, cfg, outer_loop)?;
@@ -1207,9 +1213,15 @@ pub(crate) fn analyze_guarded_counted_loop_nest(
         crate::mir::core::loop_facts::assigned_locals_in_blocks(function, &outer_blocks)?;
     let inner_defs =
         crate::mir::core::loop_facts::assigned_locals_in_blocks(function, &inner_blocks)?;
-    if !crate::mir::core::loop_facts::i32_operand_is_loop_invariant(&outer.bound, &outer_defs)
-        || !crate::mir::core::loop_facts::i32_operand_is_loop_invariant(&inner.bound, &inner_defs)
-    {
+    if !crate::mir::core::loop_facts::i32_operand_is_loop_stable(
+        function,
+        &outer.bound,
+        &outer_defs,
+    ) || !crate::mir::core::loop_facts::i32_operand_is_loop_stable(
+        function,
+        &inner.bound,
+        &inner_defs,
+    ) {
         return None;
     }
     let outer_form = LoopSimplifyForm::analyze(function, cfg, outer_loop)?;

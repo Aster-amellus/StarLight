@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::error::CompileError;
 use crate::mir::analysis::{Cfg, LoopInfo, NaturalLoop};
 use crate::mir::core::cfg::{EdgeRef, terminator_edges};
-use crate::mir::core::expr::{address_taken_locals, operand_const_i32};
+use crate::mir::core::expr::{address_taken_locals, local_address_is_taken, operand_const_i32};
 use crate::mir::core::liveness::LocalLiveness;
 use crate::mir::core::visit::{
     statement_defines_local, visit_statement_use_locals, visit_terminator_use_locals,
@@ -522,6 +522,28 @@ pub fn i32_operand_is_loop_invariant(operand: &Operand, assigned: &HashSet<Local
             operand,
             Operand::Copy(place)
                 if matches!(place.as_ref(), Place::Local(local) if !assigned.contains(local))
+        )
+}
+
+/// Proves that an i32 operand retains one value throughout a loop region.
+///
+/// A direct-definition check is insufficient for mutable MIR locals: an
+/// address-exposed local may also be changed through a pointer without a
+/// syntactic definition of that local in the loop.
+pub fn i32_operand_is_loop_stable(
+    function: &MirFunction,
+    operand: &Operand,
+    assigned: &HashSet<LocalId>,
+) -> bool {
+    operand_const_i32(operand).is_some()
+        || matches!(
+            operand,
+            Operand::Copy(place)
+                if matches!(
+                    place.as_ref(),
+                    Place::Local(local)
+                        if !assigned.contains(local) && !local_address_is_taken(function, *local)
+                )
         )
 }
 

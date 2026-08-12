@@ -8,7 +8,9 @@ use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
 use crate::mir::core::expr::{address_taken_plain_locals, binary_operation_is_total};
 use crate::mir::core::loop_facts::{LoopValueContract, loop_local_def_counts};
 use crate::mir::core::loop_shape::LoopSimplifyForm;
-use crate::mir::core::visit::{statement_reads_local, terminator_reads_local};
+use crate::mir::core::visit::{
+    rvalue_contains_move, statement_reads_local, terminator_reads_local,
+};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
@@ -168,6 +170,12 @@ fn is_hoistable_statement(
         return false;
     };
     if local.kind != LocalKind::Temp || local.object.is_some() {
+        return false;
+    }
+    // Hoisting changes both the execution count and the paths on which the
+    // expression is evaluated. A `Move` consumes its source, so loop
+    // invariance of the stored value does not imply invariance of evaluation.
+    if rvalue_contains_move(rvalue) {
         return false;
     }
     if context.def_counts.get(dst).copied().unwrap_or(0) != 1 {

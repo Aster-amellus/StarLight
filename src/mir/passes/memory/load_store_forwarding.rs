@@ -196,7 +196,9 @@ fn record_local_load(
             // `place` observes the new value of `local`. If `local` helped
             // form the loaded address, the just-loaded value belongs to the
             // old address expression and cannot be cached for the new one.
-            if local_uses_in_place(place).contains(&local) {
+            if local_uses_in_place(place).contains(&local)
+                || !local_value_is_cacheable(local, alias)
+            {
                 return;
             }
             if let Some(version) = load_version_key(place, location, alias, memory) {
@@ -206,7 +208,9 @@ fn record_local_load(
         Rvalue::Load(place) => {
             // Same address-stability boundary as copy loads: the destination
             // cannot also be an address input for the cached dynamic place.
-            if local_uses_in_place(place).contains(&local) {
+            if local_uses_in_place(place).contains(&local)
+                || !local_value_is_cacheable(local, alias)
+            {
                 return;
             }
             if let Some(version) = load_version_key(place, location, alias, memory) {
@@ -232,7 +236,7 @@ fn record_memory_write(
     let Rvalue::Use(value) = rvalue else {
         return;
     };
-    if is_cacheable_value(value) {
+    if is_cacheable_value(value, alias) {
         cache.insert(
             version,
             CachedValue {
@@ -372,6 +376,26 @@ fn kill_may_alias_address(
     });
 }
 
-fn is_cacheable_value(value: &Operand) -> bool {
-    matches!(value, Operand::Const(_) | Operand::Copy(_))
+fn is_cacheable_value(value: &Operand, alias: &AliasFacts) -> bool {
+    match value {
+        Operand::Const(_) => true,
+        // Invariant: a store-to-load cache records the value at the store,
+        // not an expression to evaluate again at the later load. A copied
+        // plain local is a stable value only while no indirect write can
+        // change its storage; `precise_place_key` proves that boundary.
+        Operand::Copy(place) => {
+            matches!(place.as_ref(), Place::Local(_)) && alias.precise_place_key(place).is_some()
+        }
+        Operand::Move(_) => false,
+    }
+}
+
+fn local_value_is_cacheable(local: LocalId, alias: &AliasFacts) -> bool {
+    // A cached load is represented by a copy of its destination local. That
+    // copy remains the originally loaded value only when the local cannot be
+    // changed through an unmodelled indirect write.
+    matches!(
+        alias.precise_place_key(&Place::Local(local)),
+        Some(MemoryKey::Local(raw)) if raw == local.raw()
+    )
 }

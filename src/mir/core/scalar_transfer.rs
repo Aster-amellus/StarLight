@@ -2,7 +2,10 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::Cfg;
-use crate::mir::core::expr::{binary_operation_is_total, local_is_plain_i32};
+use crate::mir::core::expr::{
+    binary_operation_is_total, local_is_plain_i32, operand_evaluation_is_discardable,
+    place_address_evaluation_is_discardable,
+};
 use crate::mir::core::visit::LocalAccessCounts;
 use crate::mir::{
     BasicBlock, BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, MirType, MirUnaryOp,
@@ -133,8 +136,9 @@ impl ScalarReplayPolicy {
                     && self.accepts_operand(lhs)
                     && self.accepts_operand(rhs)
             }
-            Rvalue::AddressOf(_) => {
+            Rvalue::AddressOf(place) => {
                 matches!(self, Self::LocalOrAddress | Self::IndexedOrLocal { .. })
+                    && place_address_evaluation_is_discardable(place)
             }
             Rvalue::Load(_) => false,
         }
@@ -143,17 +147,22 @@ impl ScalarReplayPolicy {
     pub(crate) fn accepts_operand(self, operand: &Operand) -> bool {
         match operand {
             Operand::Const(_) => true,
-            Operand::Copy(place) => match self {
-                Self::LocalOrAddress => matches!(place.as_ref(), Place::Local(_)),
-                Self::DirectCopy | Self::DirectValue => {
-                    matches!(place.as_ref(), Place::Local(_) | Place::Global(_))
+            Operand::Copy(place) => {
+                if !operand_evaluation_is_discardable(operand) {
+                    return false;
                 }
-                Self::IndexedOrLocal { address } => match place.as_ref() {
-                    Place::Local(_) | Place::Index { .. } => true,
-                    Place::Deref(local) => *local == address,
-                    Place::Global(_) => false,
-                },
-            },
+                match self {
+                    Self::LocalOrAddress => matches!(place.as_ref(), Place::Local(_)),
+                    Self::DirectCopy | Self::DirectValue => {
+                        matches!(place.as_ref(), Place::Local(_) | Place::Global(_))
+                    }
+                    Self::IndexedOrLocal { address } => match place.as_ref() {
+                        Place::Local(_) | Place::Index { .. } => true,
+                        Place::Deref(local) => *local == address,
+                        Place::Global(_) => false,
+                    },
+                }
+            }
             Operand::Move(place) => {
                 self == Self::DirectValue
                     && matches!(place.as_ref(), Place::Local(_) | Place::Global(_))

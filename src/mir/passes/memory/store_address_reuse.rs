@@ -1,5 +1,6 @@
 use crate::error::CompileError;
 use crate::hir::ScalarType;
+use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::core::expr::{copy_local, operand_local};
 use crate::mir::core::visit::{
     CopyLoadKind, statement_def_place, visit_rvalue_copy_loads, visit_rvalue_operands_mut,
@@ -41,9 +42,10 @@ impl MirPass for ReuseUpdateStoreAddress {
     ) -> Result<PreservedAnalyses, CompileError> {
         let mut rewrites = 0usize;
         for function in &mut program.functions {
+            let alias = AliasFacts::new(function);
             let locals = &mut function.locals;
             for (_, block) in function.blocks.iter_mut() {
-                rewrites += rewrite_block(block, locals);
+                rewrites += rewrite_block(block, locals, &alias);
             }
         }
         ctx.stats.inc(self.info().name, "rewrites", rewrites);
@@ -56,12 +58,13 @@ impl MirPass for ReuseUpdateStoreAddress {
 fn rewrite_block(
     block: &mut BasicBlock,
     locals: &mut crate::collection::Arena<LocalDecl>,
+    alias: &AliasFacts,
 ) -> usize {
     let mut index = 0;
     let mut rewrites = 0;
 
     while index + 1 < block.statements.len() {
-        if let Some(update) = update_store_pattern(&block.statements, index) {
+        if let Some(update) = update_store_pattern(&block.statements, index, alias) {
             let addr = locals.push(LocalDecl::named_temp(
                 "update.addr",
                 MirType::Pointer {
@@ -101,7 +104,11 @@ fn rewrite_block(
     rewrites
 }
 
-fn update_store_pattern(statements: &[Statement], start: usize) -> Option<UpdateStore> {
+fn update_store_pattern(
+    statements: &[Statement],
+    start: usize,
+    alias: &AliasFacts,
+) -> Option<UpdateStore> {
     let Statement::Assign {
         place: Place::Local(loaded_value),
         rvalue,
@@ -129,6 +136,12 @@ fn update_store_pattern(statements: &[Statement], start: usize) -> Option<Update
                         candidate == place
                     });
                     if exact_copies == 1
+                        // The rewrite freezes this address before the scalar
+                        // update chain. Constants and non-address-exposed
+                        // copied locals are the complete set of values that a
+                        // direct definition scan can prove unchanged; memory
+                        // reads, Moves, and exposed locals must reject.
+                        && alias.locally_stable_exact_place_key(place).is_some()
                         && !place_uses_local(place, *loaded_value)
                         && statements[start + 1..end]
                             .iter()

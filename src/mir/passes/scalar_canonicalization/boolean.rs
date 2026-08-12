@@ -191,7 +191,11 @@ fn bool_norm_rvalue(context: &ScalarRuleContext, operand: &Operand) -> Rvalue {
     binary_i32(MirBinaryOp::Ne, operand.clone(), const_i32(0))
 }
 
-fn operand_is_bool(context: &ScalarRuleContext, operand: &Operand, depth: usize) -> bool {
+pub(super) fn operand_is_bool(
+    context: &ScalarRuleContext,
+    operand: &Operand,
+    depth: usize,
+) -> bool {
     if depth > 8 {
         return false;
     }

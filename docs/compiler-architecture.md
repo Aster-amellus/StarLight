@@ -143,6 +143,9 @@ compiler testcase.sy --emit-lir -o testcase.lir
 LIR cleanup 和后端 peephole。当前 O1 以保守变换为主，并包含少量有严格
 形状、依赖和增长上限的循环变换；MemorySSA 和 ScalarEvolution 目前仍主要
 作为合法性分析底座，不据此做无界循环变换。
+前端 MIR lowering 对 SysY 值只生成 `Copy`；canonical O1 在首个 pass 前检查
+完整 MIR，并拒绝任何嵌套在值或地址表达式中的 `Move`。因此 O1 pass 的共享
+合法性 invariant 是输入 Move-free，而不是由各 matcher 猜测消费语义。
 
 MIR O1 由 `src/mir/pass_manager.rs` 中的 `run_mir_pipeline` 驱动。
 `src/mir/passes/pipeline.rs` 只拼装阶段化 O1 顺序，具体 pass 组合放在

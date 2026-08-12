@@ -52,6 +52,9 @@ fn can_swap_load_before(load: &LirStatement, previous: &LirStatement) -> bool {
     else {
         return false;
     };
+    if place_contains_move(load_place) {
+        return false;
+    }
     let LirStatement::Assign {
         place: LirPlace::VReg(prev_dst),
         rvalue: prev_rvalue,

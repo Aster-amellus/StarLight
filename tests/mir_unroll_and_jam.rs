@@ -852,30 +852,6 @@ fn f32_mul_local_use_counts(block: &BasicBlock) -> Vec<usize> {
     counts
 }
 
-fn operand_is_direct_deref(operand: &Operand, ptr: LocalId) -> bool {
-    matches!(
-        operand,
-        Operand::Copy(place) | Operand::Move(place)
-            if place.as_ref() == &Place::Deref(ptr)
-    )
-}
-
-fn operand_is_adjacent_from_deref(operand: &Operand, ptr: LocalId) -> bool {
-    matches!(
-        operand,
-        Operand::Copy(place) | Operand::Move(place)
-            if matches!(
-                place.as_ref(),
-                Place::Index {
-                    base,
-                    index: Operand::Const(ConstValue::I32(1)),
-                    stride: 1,
-                    element: ScalarType::I32,
-                } if base.as_ref() == &Place::Deref(ptr)
-            )
-    )
-}
-
 fn assert_grouped_dispatch_and_scalar_tail(
     function: &MirFunction,
     induction: LocalId,
@@ -1462,7 +1438,7 @@ fn unroll_and_jam_rejects_exhausted_integer_pressure_reserve() {
 }
 
 #[test]
-fn loop_reduce_coalesces_grouped_lane_cursors_after_unroll_and_jam() {
+fn loop_reduce_keeps_unbounded_grouped_lane_cursors_distinct_after_unroll_and_jam() {
     let mut program = prepare_program(EXACT_NEST);
     let jam_ctx = run_unroll_and_jam(&mut program);
     assert_eq!(jam_ctx.stats.counter("loop-unroll-and-jam", "rewrites"), 1);
@@ -1472,89 +1448,23 @@ fn loop_reduce_coalesces_grouped_lane_cursors_after_unroll_and_jam() {
         reduce_ctx
             .stats
             .counter("loop-reduce", "constant_prefix_cursors_coalesced"),
-        7,
-        "the seven adjacent grouped lanes must share row cursors"
+        0,
+        "parameter-bounded lane offsets do not prove i32 no-wrap at the cursor seed"
     );
-    // The full nested adjacent-column cursor shadows the recursively
-    // discovered A[k][0] base cursor. Loop reduction must prune that parent
-    // before applying its register-pressure cap, rather than relying on a
-    // later dead-temp cleanup to recover the register.
     assert!(
         reduce_ctx
             .stats
-            .counter("loop-reduce", "shadowed_cursor_candidates_pruned")
-            >= 1
+            .counter("loop-reduce", "candidates_applied")
+            >= 2,
+        "individually proved streams remain eligible"
     );
     let mut dead_temp = DeadTempElim;
     if let Err(err) = dead_temp.run(&mut program) {
         panic!("dead-temp-elimination failed: {err}");
     }
     if let Err(err) = verify_mir_program(&program) {
-        panic!("cursor-coalesced MIR failed verification: {err}");
+        panic!("non-coalesced grouped MIR failed verification: {err}");
     }
-
-    let function = function_named(&program, "kernel");
-    let Some(grouped_body) = function
-        .blocks
-        .iter()
-        .find_map(|(_, block)| (i32_mul_count(block) == 8).then_some(block))
-    else {
-        panic!("missing grouped multiply-accumulate body");
-    };
-    let grouped_operands = grouped_body
-        .statements
-        .iter()
-        .filter_map(|statement| match statement {
-            Statement::Assign {
-                rvalue:
-                    Rvalue::Binary {
-                        op: MirBinaryOp::Mul,
-                        lhs,
-                        rhs,
-                        ty: ScalarType::I32,
-                    },
-                ..
-            } => Some([lhs, rhs]),
-            _ => None,
-        })
-        .flatten()
-        .collect::<Vec<_>>();
-    let shared_lane_cursor = function.locals.iter().find_map(|(ptr, local)| {
-        (local.name.as_deref() == Some("idx.ptr")
-            && grouped_operands
-                .iter()
-                .any(|operand| operand_is_direct_deref(operand, ptr))
-            && grouped_operands
-                .iter()
-                .any(|operand| operand_is_adjacent_from_deref(operand, ptr)))
-        .then_some(ptr)
-    });
-    assert!(
-        shared_lane_cursor.is_some(),
-        "A[k][j] and A[k][j + 1] must share one stride-eight cursor with a +1 element load"
-    );
-    let row_stride_updates = grouped_body
-        .statements
-        .iter()
-        .filter(|statement| {
-            matches!(
-                statement,
-                Statement::Assign {
-                    rvalue: Rvalue::AddressOf(Place::Index {
-                        base,
-                        index: Operand::Const(ConstValue::I32(1)),
-                        stride: 8,
-                        element: ScalarType::I32,
-                    }),
-                    ..
-                } if matches!(base.as_ref(), Place::Deref(_))
-            )
-        })
-        .count();
-    assert_eq!(
-        row_stride_updates, 1,
-        "the grouped body must carry only one A-row cursor update"
-    );
 }
 
 #[test]
@@ -1636,10 +1546,8 @@ fn loop_reduce_does_not_coalesce_when_prefix_base_changes_before_seed() {
 }
 
 #[test]
-fn loop_reduce_uses_exact_rv64_memory_immediate_bounds() {
-    // Earlier group lanes remain representable in every case. Only the mutated
-    // last group lane crosses the byte edge.
-    for (offset, expected_coalesced) in [(-512, 7), (511, 7), (512, 6)] {
+fn loop_reduce_does_not_use_immediate_offsets_without_prefix_no_wrap_proof() {
+    for offset in [-512, 511, 512] {
         let mut program = prepare_program(EXACT_NEST);
         let jam_ctx = run_unroll_and_jam(&mut program);
         assert_eq!(jam_ctx.stats.counter("loop-unroll-and-jam", "rewrites"), 1);
@@ -1657,8 +1565,8 @@ fn loop_reduce_uses_exact_rv64_memory_immediate_bounds() {
         assert_eq!(
             ctx.stats
                 .counter("loop-reduce", "constant_prefix_cursors_coalesced"),
-            expected_coalesced,
-            "unexpected cursor decision for {offset} i32 elements"
+            0,
+            "an encodable byte offset is not a legality proof for {offset} i32 elements"
         );
     }
 }

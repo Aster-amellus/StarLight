@@ -138,9 +138,15 @@ fn rewrite_rvalue_operands(rvalue: &mut Rvalue, copies: &BTreeMap<LocalId, Opera
 }
 
 fn rewrite_operand(operand: &mut Operand, copies: &BTreeMap<LocalId, Operand>) {
+    if let Operand::Move(place) = operand {
+        // Invariant: forwarding a Move would retarget which storage is
+        // consumed. Only its non-consuming address inputs may be propagated.
+        rewrite_place_operands(place, copies);
+        return;
+    }
     let mut current = operand.clone();
     for _ in 0..16 {
-        let (Operand::Copy(place) | Operand::Move(place)) = &current else {
+        let Operand::Copy(place) = &current else {
             break;
         };
         let Place::Local(local) = place.as_ref() else {
@@ -155,7 +161,7 @@ fn rewrite_operand(operand: &mut Operand, copies: &BTreeMap<LocalId, Operand>) {
         current = next;
     }
     *operand = current;
-    if let Operand::Copy(place) | Operand::Move(place) = operand {
+    if let Operand::Copy(place) = operand {
         rewrite_place_operands(place, copies);
     }
 }

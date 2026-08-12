@@ -70,6 +70,7 @@ pub mod zero_init_loop;
 
 use crate::error::CompileError;
 use crate::mir::MirProgram;
+use crate::mir::core::visit::function_contains_move;
 use crate::mir::pass_manager::{
     MirPassContext, MirPassDebugOptions, PassOutcome, run_mir_pipeline,
 };
@@ -99,6 +100,16 @@ pub fn run_o1_passes_with_debug(
     program: &mut MirProgram,
     debug: MirPassDebugOptions,
 ) -> Result<(), CompileError> {
+    if let Some(function) = program
+        .functions
+        .iter()
+        .find(|function| function_contains_move(function))
+    {
+        return Err(CompileError::new(format!(
+            "O1 requires Move-free MIR, but function #{} contains a Move operand",
+            function.symbol.raw()
+        )));
+    }
     let mut passes = pipeline::o1_pipeline();
     let mut ctx = MirPassContext::new(debug);
     run_mir_pipeline(program, &mut passes, &mut ctx)

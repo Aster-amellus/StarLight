@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 use crate::error::CompileError;
 use crate::mir::analysis::range::RangeState;
-use crate::mir::core::visit::rvalue_uses_local;
+use crate::mir::core::visit::{rvalue_contains_move, rvalue_uses_local};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::framework::{AnalysisUsage, FunctionPassDriver, PassInfo};
@@ -52,6 +52,12 @@ impl AvailableScalarDefs {
         };
 
         self.kill_local(*local);
+        // Available definitions may be expanded into a later rvalue. A
+        // Move-bearing definition is not reusable: expansion would execute
+        // its storage consumption again while the original definition stays.
+        if rvalue_contains_move(rvalue) {
+            return;
+        }
         self.defs.insert(*local, rvalue.clone());
     }
 }

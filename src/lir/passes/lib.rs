@@ -94,17 +94,63 @@ fn rvalue_is_total(rvalue: &LirRvalue) -> bool {
 /// A load may move only across rvalues that have neither address-computation
 /// reads nor partial scalar operations.
 fn rvalue_is_reorderable_before_load(rvalue: &LirRvalue) -> bool {
-    !rvalue_reads_memory(rvalue) && rvalue_is_total(rvalue)
+    !rvalue_reads_memory(rvalue) && !rvalue_contains_move(rvalue) && rvalue_is_total(rvalue)
 }
 
 /// Dead LIR assignments may be removed when they are total and do not contain
-/// non-replaceable address-input reads. Ordinary Copy/Move loads remain
-/// replaceable value reads; explicit Load and memory-valued AddressOf stay live.
+/// non-replaceable address-input reads. Ordinary Copy loads remain replaceable
+/// value reads; Move, explicit Load, and memory-valued AddressOf stay live.
 fn rvalue_is_removable(rvalue: &LirRvalue) -> bool {
     match rvalue {
         LirRvalue::Load(_) => false,
-        LirRvalue::AddressOf(place) => !place_address_reads_memory(place),
-        LirRvalue::Use(_) | LirRvalue::Unary { .. } | LirRvalue::Cast { .. } => true,
-        LirRvalue::Binary { .. } => rvalue_is_total(rvalue),
+        LirRvalue::AddressOf(place) => {
+            !place_address_reads_memory(place) && !place_contains_move(place)
+        }
+        LirRvalue::Use(operand) => operand_evaluation_is_discardable(operand),
+        LirRvalue::Unary { arg, .. } | LirRvalue::Cast { arg, .. } => {
+            operand_evaluation_is_discardable(arg)
+        }
+        LirRvalue::Binary { lhs, rhs, .. } => {
+            operand_evaluation_is_discardable(lhs)
+                && operand_evaluation_is_discardable(rhs)
+                && rvalue_is_total(rvalue)
+        }
+    }
+}
+
+fn operand_evaluation_is_discardable(operand: &LirOperand) -> bool {
+    match operand {
+        LirOperand::Const(_) => true,
+        LirOperand::Copy(place) => !place_contains_move(place),
+        LirOperand::Move(_) => false,
+    }
+}
+
+fn rvalue_contains_move(rvalue: &LirRvalue) -> bool {
+    match rvalue {
+        LirRvalue::Use(operand) => operand_contains_move(operand),
+        LirRvalue::Unary { arg, .. } | LirRvalue::Cast { arg, .. } => operand_contains_move(arg),
+        LirRvalue::Binary { lhs, rhs, .. } => {
+            operand_contains_move(lhs) || operand_contains_move(rhs)
+        }
+        LirRvalue::AddressOf(place) | LirRvalue::Load(place) => place_contains_move(place),
+    }
+}
+
+fn operand_contains_move(operand: &LirOperand) -> bool {
+    match operand {
+        LirOperand::Move(_) => true,
+        LirOperand::Copy(place) => place_contains_move(place),
+        LirOperand::Const(_) => false,
+    }
+}
+
+fn place_contains_move(place: &LirPlace) -> bool {
+    match place {
+        LirPlace::Deref(address) => operand_contains_move(address),
+        LirPlace::Index { base, index, .. } => {
+            place_contains_move(base) || operand_contains_move(index)
+        }
+        LirPlace::VReg(_) | LirPlace::FrameObject(_) | LirPlace::Global(_) => false,
     }
 }

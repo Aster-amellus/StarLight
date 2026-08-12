@@ -1,14 +1,13 @@
 use crate::error::CompileError;
-use crate::mir::core::expr::binary_operation_is_total;
+use crate::mir::core::expr::rvalue_evaluation_is_discardable;
 use crate::mir::core::visit::{
-    place_address_reads_memory, visit_rvalue_locals, visit_statement_use_locals,
-    visit_terminator_use_locals,
+    visit_rvalue_locals, visit_statement_use_locals, visit_terminator_use_locals,
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
 use crate::mir::passes::framework::{AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo};
-use crate::mir::{LocalId, LocalKind, MirFunction, MirProgram, Place, Rvalue, Statement};
+use crate::mir::{LocalId, LocalKind, MirFunction, MirProgram, Place, Statement};
 
 pub struct DeadTempElim;
 
@@ -140,19 +139,7 @@ fn is_dead_temp_assignment(
         && use_counts
             .get(local.raw() as usize)
             .is_some_and(|count| *count == 0)
-        && rvalue_is_side_effect_free(rvalue)
-}
-
-fn rvalue_is_side_effect_free(rvalue: &Rvalue) -> bool {
-    match rvalue {
-        Rvalue::Use(_) | Rvalue::Unary { .. } | Rvalue::Cast { .. } => true,
-        Rvalue::Binary { op, rhs, ty, .. } => binary_operation_is_total(*op, *ty, rhs),
-        // Ordinary Copy/Move loads are replaceable value reads in MIR; an
-        // AddressOf with memory-valued address operands is not a replacement
-        // site, so without a totality proof for those operands it stays live.
-        Rvalue::AddressOf(place) => !place_address_reads_memory(place),
-        Rvalue::Load(_) => false,
-    }
+        && rvalue_evaluation_is_discardable(rvalue)
 }
 
 fn is_temp(local_kinds: &[LocalKind], local: LocalId) -> bool {

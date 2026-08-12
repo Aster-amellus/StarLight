@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::affine::{AffineExpr, AffineResolver};
+use crate::mir::analysis::range::{IntRangeFact, RangeFacts, RangeState};
 use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
 use crate::mir::core::expr::{binary_i32, copy_local};
 use crate::mir::core::loop_facts::loop_local_def_counts;
@@ -56,7 +57,6 @@ struct RewriteContext<'a> {
     affine_defs: &'a HashMap<LocalId, AffineIndex>,
     def_counts: &'a HashMap<LocalId, usize>,
     address_unstable: &'a HashSet<LocalId>,
-    prefix_offsets: &'a PrefixOffsets,
     seed_prefix_offsets: &'a PrefixOffsets,
 }
 
@@ -65,6 +65,7 @@ pub(super) fn apply(
     natural_loop: &NaturalLoop,
     cfg: &Cfg,
     dom: &DominatorTree,
+    range: &RangeFacts,
     plan: AddressStrengthReductionPlan,
 ) -> Result<RewriteStats, CompileError> {
     let seed_prefix_offsets = collect_seed_prefix_offsets(
@@ -74,14 +75,7 @@ pub(super) fn apply(
         &plan.def_counts,
         cfg,
         dom,
-    )?;
-    let prefix_offsets = collect_prefix_offsets(
-        function,
-        natural_loop,
-        plan.preheader,
-        plan.induction.local,
-        &plan.def_counts,
-        dom,
+        range,
     )?;
     let admitted_candidates = plan.candidates;
     let mut prepared = prepare_candidates(
@@ -91,7 +85,6 @@ pub(super) fn apply(
         &plan.affine_defs,
         &plan.def_counts,
         &plan.address_unstable,
-        &prefix_offsets,
         &seed_prefix_offsets,
         admitted_candidates.clone(),
     )?;
@@ -119,7 +112,6 @@ pub(super) fn apply(
             &plan.affine_defs,
             &plan.def_counts,
             &plan.address_unstable,
-            &prefix_offsets,
             &seed_prefix_offsets,
             admitted_candidates
                 .iter()
@@ -179,7 +171,6 @@ pub(super) fn apply(
             affine_defs: &plan.affine_defs,
             def_counts: &plan.def_counts,
             address_unstable: &plan.address_unstable,
-            prefix_offsets: &prefix_offsets,
             seed_prefix_offsets: &seed_prefix_offsets,
         };
         for block_id in &natural_loop.blocks {
@@ -359,7 +350,6 @@ fn prepare_candidates(
     affine_defs: &HashMap<LocalId, AffineIndex>,
     def_counts: &HashMap<LocalId, usize>,
     address_unstable: &HashSet<LocalId>,
-    prefix_offsets: &PrefixOffsets,
     seed_prefix_offsets: &PrefixOffsets,
     admitted: Vec<Candidate>,
 ) -> Result<PreparedCandidates, CompileError> {
@@ -394,7 +384,6 @@ fn prepare_candidates(
         affine_defs,
         def_counts,
         address_unstable,
-        prefix_offsets,
         seed_prefix_offsets,
     };
     let candidate_ptrs = retained
@@ -495,8 +484,6 @@ fn rewrite_operand(operand: &mut Operand, ctx: &RewriteContext<'_>) {
 }
 
 fn rewrite_place(place: &mut Place, ctx: &RewriteContext<'_>) {
-    // Related non-candidate places may reuse an admitted cursor only under the
-    // same scalar-address invariance proof used during candidate admission.
     let stream = normalized_address_stream(
         place,
         ctx.induction,
@@ -506,8 +493,7 @@ fn rewrite_place(place: &mut Place, ctx: &RewriteContext<'_>) {
     );
     if let Some(stream) = stream.as_ref() {
         if stream.nested_prefixed {
-            if let Some(rewritten) = rewritten_address_stream(stream, ctx, ctx.seed_prefix_offsets)
-            {
+            if let Some(rewritten) = rewritten_address_stream(stream, ctx) {
                 *place = rewritten;
                 return;
             }
@@ -525,8 +511,7 @@ fn rewrite_place(place: &mut Place, ctx: &RewriteContext<'_>) {
                 ctx.affine_defs,
                 ctx.address_unstable,
             ) {
-                if let Some(rewritten) = rewritten_address_stream(&stream, ctx, ctx.prefix_offsets)
-                {
+                if let Some(rewritten) = rewritten_address_stream(&stream, ctx) {
                     *place = rewritten;
                 }
             }
@@ -538,7 +523,6 @@ fn rewrite_place(place: &mut Place, ctx: &RewriteContext<'_>) {
 fn rewritten_address_stream(
     stream: &AffineAddressStream,
     ctx: &RewriteContext<'_>,
-    prefix_offsets: &PrefixOffsets,
 ) -> Option<Place> {
     if let Some(candidate) = ctx.candidates.get(&stream.target) {
         return Some(if stream.residual_offset == 0 {
@@ -552,24 +536,12 @@ fn rewritten_address_stream(
             }
         });
     }
-    if let Some(rewritten) = rewrite_coalesced_candidate(
+    rewrite_coalesced_candidate(
         &stream.target,
         stream.residual_offset,
         stream.residual_stride,
         stream.element,
         ctx,
-    ) {
-        return Some(rewritten);
-    }
-    rewrite_via_constant_prefix_offset(
-        &stream.target,
-        ctx.candidates,
-        stream.residual_offset,
-        stream.residual_stride,
-        stream.element,
-        ctx.induction,
-        ctx.def_counts,
-        prefix_offsets,
     )
 }
 
@@ -605,6 +577,7 @@ fn collect_seed_prefix_offsets(
     def_counts: &HashMap<LocalId, usize>,
     cfg: &Cfg,
     dom: &DominatorTree,
+    range: &RangeFacts,
 ) -> Result<PrefixOffsets, CompileError> {
     let mut block_ids = Vec::with_capacity(2);
     if let [predecessor] = cfg.predecessors(preheader) {
@@ -613,6 +586,15 @@ fn collect_seed_prefix_offsets(
         }
     }
     block_ids.push(preheader);
+    let Some(mut seed_state) = range.in_state(preheader).cloned() else {
+        return Ok(PrefixOffsets::new());
+    };
+    let Some(preheader_block) = function.blocks.get(preheader) else {
+        return Ok(PrefixOffsets::new());
+    };
+    for statement in &preheader_block.statements {
+        seed_state.transfer_statement(statement);
+    }
     collect_resolved_prefix_offsets(
         function,
         dom,
@@ -620,25 +602,8 @@ fn collect_seed_prefix_offsets(
         Some(preheader),
         induction,
         def_counts,
+        &seed_state,
     )
-}
-
-// Adjacent rows often materialize their `j +/- c` index in the preheader while
-// the cursor itself walks `k`. Keep only single-definition i32 prefix offsets so
-// a `row +/- 1, k` access can become a direct load/store offset from `row, k`.
-fn collect_prefix_offsets(
-    function: &MirFunction,
-    natural_loop: &NaturalLoop,
-    preheader: BasicBlockId,
-    induction: LocalId,
-    def_counts: &HashMap<LocalId, usize>,
-    dom: &DominatorTree,
-) -> Result<PrefixOffsets, CompileError> {
-    let mut block_ids = vec![preheader];
-    block_ids.extend(natural_loop.blocks.iter().copied());
-    block_ids.sort_by_key(|block| block.raw());
-    block_ids.dedup();
-    collect_resolved_prefix_offsets(function, dom, &block_ids, None, induction, def_counts)
 }
 
 /// Resolves affine `root + constant` relations at the boundary where they are
@@ -651,6 +616,7 @@ fn collect_resolved_prefix_offsets(
     common_boundary: Option<BasicBlockId>,
     induction: LocalId,
     forbidden_roots: &HashMap<LocalId, usize>,
+    state: &RangeState,
 ) -> Result<PrefixOffsets, CompileError> {
     let scoped_blocks = block_ids.iter().copied().collect::<HashSet<_>>();
     let scoped_def_counts = loop_local_def_counts(function, &scoped_blocks)?;
@@ -694,12 +660,36 @@ fn collect_resolved_prefix_offsets(
             let Some((base, offset)) = expression.unit_local_with_offset() else {
                 continue;
             };
-            if base != *local && i32::try_from(offset).is_ok() {
+            if base != *local
+                && i32::try_from(offset).is_ok()
+                && affine_expression_is_no_wrap(&expression, state)
+            {
                 offsets.insert(*local, expression);
             }
         }
     }
     Ok(offsets)
+}
+
+fn affine_expression_is_no_wrap(expression: &AffineExpr, state: &RangeState) -> bool {
+    if expression.overflowed() {
+        return false;
+    }
+    let mut bounds = (
+        i128::from(expression.constant_value()),
+        i128::from(expression.constant_value()),
+    );
+    for local in expression.locals() {
+        let coefficient = i128::from(expression.coeff(local));
+        let local_bounds = match state.local_fact(local) {
+            IntRangeFact::Range { min, max } => (i128::from(min), i128::from(max)),
+            IntRangeFact::Unknown => (i128::from(i32::MIN), i128::from(i32::MAX)),
+        };
+        let products = [local_bounds.0 * coefficient, local_bounds.1 * coefficient];
+        bounds.0 += products[0].min(products[1]);
+        bounds.1 += products[0].max(products[1]);
+    }
+    i128::from(i32::MIN) <= bounds.0 && bounds.1 <= i128::from(i32::MAX)
 }
 
 fn prefix_offset_operand(
@@ -721,41 +711,6 @@ fn prefix_offset_operand(
         return Some(offset.clone());
     }
     (!def_counts.contains_key(local)).then_some(AffineExpr::term(*local, 1))
-}
-
-fn rewrite_via_constant_prefix_offset(
-    normalized: &Place,
-    candidates: &BTreeMap<Place, Candidate>,
-    inner_offset: i32,
-    inner_stride: usize,
-    inner_element: ScalarType,
-    induction: LocalId,
-    def_counts: &HashMap<LocalId, usize>,
-    prefix_offsets: &PrefixOffsets,
-) -> Option<Place> {
-    let mut best = None::<(usize, i32, Place)>;
-    for candidate in candidates.values() {
-        let Some((delta, place)) = rewrite_with_candidate_prefix_offset(
-            normalized,
-            candidate,
-            inner_offset,
-            inner_stride,
-            inner_element,
-            induction,
-            def_counts,
-            prefix_offsets,
-        ) else {
-            continue;
-        };
-        let score = delta.unsigned_abs() as usize;
-        if best
-            .as_ref()
-            .is_none_or(|(best_score, ..)| score < *best_score)
-        {
-            best = Some((score, delta, place));
-        }
-    }
-    best.map(|(_, _, place)| place)
 }
 
 fn rewrite_with_candidate_prefix_offset(

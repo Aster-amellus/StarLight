@@ -148,15 +148,61 @@ fn optimize_loop(
             dom,
         )?;
         let address_unstable = address_taken_plain_locals(function);
-        let invalid_keys = candidate::invalid_candidate_keys_after_induction_update(
+        let mut invalid_keys = candidate::invalid_candidate_keys_after_induction_update(
             function,
             natural_loop,
+            dom,
             induction.local,
             &def_counts,
             &affine_defs,
             &address_unstable,
         );
         counters.add("rejected_preupdated_induction", invalid_keys.len());
+        let min_use_count = if reentry.reaches_preheader { 2 } else { 1 };
+        let allow_reentered_streaming_store = has_unique_induction
+            && reentry.reaches_preheader
+            && induction.step == 1
+            && legality::proves_minimum_unit_trip_count(
+                function,
+                cfg,
+                range,
+                scev,
+                natural_loop,
+                preheader,
+                induction.local,
+                3,
+            );
+        let provisional_candidates = candidate::collect_candidates(
+            function,
+            natural_loop,
+            induction.local,
+            &def_counts,
+            &affine_defs,
+            &address_unstable,
+            &invalid_keys,
+            min_use_count,
+            allow_reentered_streaming_store,
+        );
+        let wrapping_targets = provisional_candidates
+            .iter()
+            .filter(|candidate| {
+                !candidate::candidate_index_arithmetic_is_no_wrap(
+                    function,
+                    natural_loop,
+                    preheader,
+                    dom,
+                    range,
+                    induction.local,
+                    &def_counts,
+                    &affine_defs,
+                    &address_unstable,
+                    candidate,
+                )
+            })
+            .map(|candidate| candidate.target.clone())
+            .collect::<Vec<_>>();
+        counters.add("rejected_wrapping_index", wrapping_targets.len());
+        invalid_keys.extend(wrapping_targets);
         let mut candidates = candidate::collect_candidates(
             function,
             natural_loop,
@@ -165,20 +211,8 @@ fn optimize_loop(
             &affine_defs,
             &address_unstable,
             &invalid_keys,
-            if reentry.reaches_preheader { 2 } else { 1 },
-            has_unique_induction
-                && reentry.reaches_preheader
-                && induction.step == 1
-                && legality::proves_minimum_unit_trip_count(
-                    function,
-                    cfg,
-                    range,
-                    scev,
-                    natural_loop,
-                    preheader,
-                    induction.local,
-                    3,
-                ),
+            min_use_count,
+            allow_reentered_streaming_store,
         );
         if candidates.iter().any(|candidate| {
             candidate.admission == CursorAdmission::GroupedCowalk
@@ -301,6 +335,7 @@ fn optimize_loop(
                 natural_loop,
                 cfg,
                 dom,
+                range,
                 rewrite::AddressStrengthReductionPlan {
                     preheader,
                     induction,
@@ -340,6 +375,9 @@ fn optimize_loop(
         let runtime_stride_streams = candidate::runtime_stride_streams(
             function,
             natural_loop,
+            preheader,
+            dom,
+            range,
             induction.local,
             induction.step,
             &runtime_stride_def_counts,

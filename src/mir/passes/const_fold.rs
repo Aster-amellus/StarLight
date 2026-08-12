@@ -143,7 +143,7 @@ fn rewrite_rvalue_operands(rvalue: &mut Rvalue, consts: &[Option<ConstValue>]) {
 fn rewrite_operand(operand: &mut Operand, consts: &[Option<ConstValue>]) {
     match operand {
         Operand::Const(_) => {}
-        Operand::Copy(place) | Operand::Move(place) => {
+        Operand::Copy(place) => {
             if let Place::Local(local) = place.as_ref() {
                 if let Some(value) = const_for_local(consts, *local) {
                     *operand = Operand::Const(value);
@@ -152,6 +152,9 @@ fn rewrite_operand(operand: &mut Operand, consts: &[Option<ConstValue>]) {
             }
             rewrite_place_operands(place, consts);
         }
+        // Invariant: constant propagation may rewrite address inputs, but it
+        // cannot replace the storage whose value is consumed by this operand.
+        Operand::Move(place) => rewrite_place_operands(place, consts),
     }
 }
 

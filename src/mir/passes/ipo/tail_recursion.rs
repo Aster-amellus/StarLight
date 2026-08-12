@@ -24,12 +24,14 @@ impl MirPass for TailRecursionElim {
     ) -> Result<PreservedAnalyses, CompileError> {
         let mut changed_functions = 0usize;
         let mut rejected_destination = 0usize;
+        let mut rejected_address_exposed_params = 0usize;
         for function in &mut program.functions {
             let result = optimize_function(function)?;
             if result.changed {
                 changed_functions += 1;
             }
             rejected_destination += result.rejected_destination;
+            rejected_address_exposed_params += result.rejected_address_exposed_params;
         }
         ctx.stats
             .inc(self.info().name, "changed_functions", changed_functions);
@@ -37,6 +39,11 @@ impl MirPass for TailRecursionElim {
             self.info().name,
             "rejected_destination",
             rejected_destination,
+        );
+        ctx.stats.inc(
+            self.info().name,
+            "rejected_address_exposed_params",
+            rejected_address_exposed_params,
         );
         Ok(ChangeSet::cfg()
             .union(ChangeSet::locals())
@@ -48,6 +55,7 @@ impl MirPass for TailRecursionElim {
 struct TailRecursionResult {
     changed: bool,
     rejected_destination: usize,
+    rejected_address_exposed_params: usize,
 }
 
 fn optimize_function(function: &mut MirFunction) -> Result<TailRecursionResult, CompileError> {
@@ -58,6 +66,18 @@ fn optimize_function(function: &mut MirFunction) -> Result<TailRecursionResult, 
     }
 
     let mut result = TailRecursionResult::default();
+    // The loop rewrite deliberately reuses one storage slot for every logical
+    // activation. An address of a parameter distinguishes recursive frames:
+    // passing `&param` to the self-call must keep observing the caller's old
+    // slot after the callee parameters are initialized. Without a no-escape
+    // and non-observation proof, slot reuse is not equivalent.
+    if params
+        .iter()
+        .any(|param| local_address_is_taken(function, *param))
+    {
+        result.rejected_address_exposed_params = 1;
+        return Ok(result);
+    }
     let tail_blocks = summary
         .self_calls()
         .iter()

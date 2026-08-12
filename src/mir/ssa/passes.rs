@@ -613,7 +613,7 @@ fn fold_constant_branches(function: &mut MirSsaFunction) -> bool {
                 false_target,
                 true_target,
             } => {
-                if false_target == true_target {
+                if false_target == true_target && ssa_operand_evaluation_is_discardable(discr) {
                     Some(*false_target)
                 } else if let MirSsaOperand::Const(value) = discr {
                     Some(if value.is_true() {
@@ -630,7 +630,7 @@ fn fold_constant_branches(function: &mut MirSsaFunction) -> bool {
                 cases,
                 default_target,
             } => {
-                if cases.is_empty() {
+                if cases.is_empty() && ssa_operand_evaluation_is_discardable(discr) {
                     Some(*default_target)
                 } else if let MirSsaOperand::Const(ConstValue::I32(value)) = discr {
                     Some(
@@ -1008,8 +1008,13 @@ fn value_is_live(value: MirSsaValueId, live: &[bool]) -> bool {
 
 fn removable_rvalue(rvalue: &MirSsaRvalue) -> bool {
     match rvalue {
-        MirSsaRvalue::Use(_) | MirSsaRvalue::Unary { .. } | MirSsaRvalue::Cast { .. } => true,
-        MirSsaRvalue::Binary { op, rhs, ty, .. } => {
+        MirSsaRvalue::Use(operand) => ssa_operand_evaluation_is_discardable(operand),
+        MirSsaRvalue::Unary { arg, .. } | MirSsaRvalue::Cast { arg, .. } => {
+            ssa_operand_evaluation_is_discardable(arg)
+        }
+        MirSsaRvalue::Binary {
+            op, lhs, rhs, ty, ..
+        } => {
             let rhs_i32 = match rhs {
                 MirSsaOperand::Const(ConstValue::I32(value)) => Some(*value),
                 MirSsaOperand::Const(ConstValue::F32(_))
@@ -1017,13 +1022,34 @@ fn removable_rvalue(rvalue: &MirSsaRvalue) -> bool {
                 | MirSsaOperand::CopyPlace(_)
                 | MirSsaOperand::MovePlace(_) => None,
             };
-            binary_operation_is_total_for_i32_rhs(*op, *ty, rhs_i32)
+            ssa_operand_evaluation_is_discardable(lhs)
+                && ssa_operand_evaluation_is_discardable(rhs)
+                && binary_operation_is_total_for_i32_rhs(*op, *ty, rhs_i32)
         }
-        // SSA CopyPlace/MovePlace operands are replaceable value reads. An
-        // AddressOf with memory-valued address operands is kept because no
-        // analysis here proves those address-input evaluations are total.
-        MirSsaRvalue::AddressOf(place) => !ssa_place_address_reads_memory(place),
+        // SSA CopyPlace operands follow MIR's replaceable-read contract. A
+        // consuming MovePlace or memory-valued address input cannot be dropped.
+        MirSsaRvalue::AddressOf(place) => {
+            !ssa_place_address_reads_memory(place) && !ssa_place_contains_move(place)
+        }
         MirSsaRvalue::Load(_) => false,
+    }
+}
+
+fn ssa_operand_evaluation_is_discardable(operand: &MirSsaOperand) -> bool {
+    match operand {
+        MirSsaOperand::Const(_) | MirSsaOperand::Value(_) => true,
+        MirSsaOperand::CopyPlace(place) => !ssa_place_contains_move(place),
+        MirSsaOperand::MovePlace(_) => false,
+    }
+}
+
+fn ssa_place_contains_move(place: &MirSsaPlace) -> bool {
+    match place {
+        MirSsaPlace::Deref(address) => !ssa_operand_evaluation_is_discardable(address),
+        MirSsaPlace::Index { base, index, .. } => {
+            ssa_place_contains_move(base) || !ssa_operand_evaluation_is_discardable(index)
+        }
+        MirSsaPlace::Memory(_) | MirSsaPlace::Global(_) => false,
     }
 }
 
@@ -1375,9 +1401,8 @@ fn global_operand_keyable(operand: &MirSsaOperand) -> bool {
 fn local_operand_keyable(operand: &MirSsaOperand) -> bool {
     match operand {
         MirSsaOperand::Const(_) | MirSsaOperand::Value(_) => true,
-        MirSsaOperand::CopyPlace(place) | MirSsaOperand::MovePlace(place) => {
-            global_place_keyable(place)
-        }
+        MirSsaOperand::CopyPlace(place) => global_place_keyable(place),
+        MirSsaOperand::MovePlace(_) => false,
     }
 }
 

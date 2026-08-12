@@ -4,7 +4,7 @@ use crate::error::CompileError;
 use crate::mir::analysis::alias::explicitly_addressed_locals;
 use crate::mir::core::cfg::{block_index, forward_successors, predecessor_counts};
 use crate::mir::core::expr::copy_local;
-use crate::mir::core::visit::visit_rvalue_locals;
+use crate::mir::core::visit::{rvalue_contains_move, visit_rvalue_locals};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::framework::{ChangeSet, PassInfo};
@@ -24,6 +24,7 @@ struct CachedExpr {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MemoryDep {
+    Local(u32),
     Global(u32),
     Unknown,
 }
@@ -57,6 +58,11 @@ fn eliminate_function(function: &mut MirFunction) -> Result<ChangeSet, CompileEr
         .map(|(_, local)| local.kind)
         .collect::<Vec<_>>();
     let address_taken = explicitly_addressed_locals(function);
+    let local_objects = function
+        .locals
+        .iter()
+        .filter_map(|(local, declaration)| declaration.object.is_some().then_some(local))
+        .collect::<HashSet<_>>();
     let pred_count = predecessor_counts(function)?;
     let mut incoming = vec![None; function.blocks.len()];
     let block_ids = function.blocks.ids().collect::<Vec<_>>();
@@ -68,7 +74,13 @@ fn eliminate_function(function: &mut MirFunction) -> Result<ChangeSet, CompileEr
             let Some(block) = function.blocks.get_mut(block_id) else {
                 return Err(CompileError::new("internal error: missing MIR block"));
             };
-            changed |= eliminate_block(block, &local_kinds, &address_taken, &mut exprs);
+            changed |= eliminate_block(
+                block,
+                &local_kinds,
+                &local_objects,
+                &address_taken,
+                &mut exprs,
+            );
             forward_successors(block)
         };
         for target in targets {
@@ -88,6 +100,7 @@ fn eliminate_function(function: &mut MirFunction) -> Result<ChangeSet, CompileEr
 fn eliminate_block(
     block: &mut BasicBlock,
     local_kinds: &[LocalKind],
+    local_objects: &HashSet<LocalId>,
     address_taken: &HashSet<LocalId>,
     exprs: &mut BTreeMap<Rvalue, CachedExpr>,
 ) -> bool {
@@ -104,7 +117,7 @@ fn eliminate_block(
                 if !is_temp(local_kinds, *local) || uses.contains(local) {
                     continue;
                 }
-                if let Some((key, memory_deps)) = pure_rvalue_key(rvalue) {
+                if let Some((key, memory_deps)) = pure_rvalue_key(rvalue, local_objects) {
                     if let Some(cached) = exprs.get(&key) {
                         *rvalue = Rvalue::Use(copy_local(cached.local));
                     } else {
@@ -120,13 +133,13 @@ fn eliminate_block(
                 }
             }
             Statement::Assign { place, .. } => {
-                kill_place_write(place, address_taken, exprs);
+                kill_place_write(place, local_objects, address_taken, exprs);
             }
             Statement::Store { .. } => {
                 kill_unknown_memory_write(address_taken, exprs);
             }
             Statement::ZeroInit { place, .. } => {
-                kill_place_write(place, address_taken, exprs);
+                kill_place_write(place, local_objects, address_taken, exprs);
             }
         }
         changed |= *statement != before;
@@ -137,7 +150,15 @@ fn eliminate_block(
     changed
 }
 
-fn pure_rvalue_key(rvalue: &Rvalue) -> Option<(Rvalue, Vec<MemoryDep>)> {
+fn pure_rvalue_key(
+    rvalue: &Rvalue,
+    local_objects: &HashSet<LocalId>,
+) -> Option<(Rvalue, Vec<MemoryDep>)> {
+    // Invariant: local CSE models value and memory dependencies, not storage
+    // consumption. A Move-bearing expression therefore has no reusable key.
+    if rvalue_contains_move(rvalue) {
+        return None;
+    }
     let key = match rvalue {
         Rvalue::Unary { .. } => Some(rvalue.clone()),
         Rvalue::Binary { op, lhs, rhs, ty } => {
@@ -161,7 +182,7 @@ fn pure_rvalue_key(rvalue: &Rvalue) -> Option<(Rvalue, Vec<MemoryDep>)> {
         Rvalue::Use(_) | Rvalue::Load(_) => None,
     }?;
     let mut memory_deps = Vec::new();
-    collect_rvalue_memory_deps(rvalue, &mut memory_deps);
+    collect_rvalue_memory_deps(rvalue, local_objects, &mut memory_deps);
     Some((key, memory_deps))
 }
 
@@ -180,15 +201,18 @@ fn is_commutative(op: MirBinaryOp) -> bool {
 
 fn kill_place_write(
     place: &Place,
+    local_objects: &HashSet<LocalId>,
     address_taken: &HashSet<LocalId>,
     exprs: &mut BTreeMap<Rvalue, CachedExpr>,
 ) {
     match place {
         Place::Local(local) => kill_local(*local, exprs),
-        Place::Global(_) | Place::Deref(_) | Place::Index { .. } => match memory_write_dep(place) {
-            Some(dep) => kill_exact_memory_write(dep, exprs),
-            None => kill_unknown_memory_write(address_taken, exprs),
-        },
+        Place::Global(_) | Place::Deref(_) | Place::Index { .. } => {
+            match memory_write_dep(place, local_objects) {
+                Some(dep) => kill_exact_memory_write(dep, exprs),
+                None => kill_unknown_memory_write(address_taken, exprs),
+            }
+        }
     }
 }
 
@@ -212,10 +236,11 @@ fn kill_exact_memory_write(dep: MemoryDep, exprs: &mut BTreeMap<Rvalue, CachedEx
     });
 }
 
-fn memory_write_dep(place: &Place) -> Option<MemoryDep> {
+fn memory_write_dep(place: &Place, local_objects: &HashSet<LocalId>) -> Option<MemoryDep> {
     match place {
+        Place::Local(local) if local_objects.contains(local) => Some(MemoryDep::Local(local.raw())),
         Place::Global(symbol) => Some(MemoryDep::Global(symbol.raw())),
-        Place::Index { base, .. } => memory_write_dep(base),
+        Place::Index { base, .. } => memory_write_dep(base, local_objects),
         Place::Deref(_) => None,
         Place::Local(_) => None,
     }
@@ -233,36 +258,68 @@ fn rvalue_uses(rvalue: &Rvalue) -> Vec<LocalId> {
     out
 }
 
-fn collect_rvalue_memory_deps(rvalue: &Rvalue, out: &mut Vec<MemoryDep>) {
+fn collect_rvalue_memory_deps(
+    rvalue: &Rvalue,
+    local_objects: &HashSet<LocalId>,
+    out: &mut Vec<MemoryDep>,
+) {
     match rvalue {
-        Rvalue::Use(operand) => collect_operand_memory_deps(operand, out),
+        Rvalue::Use(operand) => collect_operand_memory_deps(operand, local_objects, out),
         Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
-            collect_operand_memory_deps(arg, out);
+            collect_operand_memory_deps(arg, local_objects, out);
         }
         Rvalue::Binary { lhs, rhs, .. } => {
-            collect_operand_memory_deps(lhs, out);
-            collect_operand_memory_deps(rhs, out);
+            collect_operand_memory_deps(lhs, local_objects, out);
+            collect_operand_memory_deps(rhs, local_objects, out);
         }
-        Rvalue::AddressOf(_) => {}
-        Rvalue::Load(place) => collect_place_memory_deps(place, out),
+        Rvalue::AddressOf(place) => collect_place_address_memory_deps(place, local_objects, out),
+        Rvalue::Load(place) => collect_place_memory_deps(place, local_objects, out),
     }
 }
 
-fn collect_operand_memory_deps(operand: &Operand, out: &mut Vec<MemoryDep>) {
+fn collect_operand_memory_deps(
+    operand: &Operand,
+    local_objects: &HashSet<LocalId>,
+    out: &mut Vec<MemoryDep>,
+) {
     match operand {
         Operand::Const(_) => {}
-        Operand::Copy(place) | Operand::Move(place) => collect_place_memory_deps(place, out),
+        Operand::Copy(place) | Operand::Move(place) => {
+            collect_place_memory_deps(place, local_objects, out)
+        }
     }
 }
 
-fn collect_place_memory_deps(place: &Place, out: &mut Vec<MemoryDep>) {
+fn collect_place_address_memory_deps(
+    place: &Place,
+    local_objects: &HashSet<LocalId>,
+    out: &mut Vec<MemoryDep>,
+) {
+    let Place::Index { base, index, .. } = place else {
+        return;
+    };
+    collect_place_address_memory_deps(base, local_objects, out);
+    // PERF: Reusing an indexed address avoids rebuilding its address chain, but
+    // only while every memory-valued index has the same memory version. Track
+    // those inputs without treating the final addressed object as a load.
+    collect_operand_memory_deps(index, local_objects, out);
+}
+
+fn collect_place_memory_deps(
+    place: &Place,
+    local_objects: &HashSet<LocalId>,
+    out: &mut Vec<MemoryDep>,
+) {
     match place {
+        Place::Local(local) if local_objects.contains(local) => {
+            push_memory_dep(out, MemoryDep::Local(local.raw()));
+        }
         Place::Local(_) => {}
         Place::Global(symbol) => push_memory_dep(out, MemoryDep::Global(symbol.raw())),
         Place::Deref(_) => push_memory_dep(out, MemoryDep::Unknown),
         Place::Index { base, index, .. } => {
-            collect_place_memory_deps(base, out);
-            collect_operand_memory_deps(index, out);
+            collect_place_memory_deps(base, local_objects, out);
+            collect_operand_memory_deps(index, local_objects, out);
         }
     }
 }

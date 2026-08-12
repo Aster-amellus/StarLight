@@ -4,6 +4,72 @@ use crate::mir::{
     BasicBlockId, LocalId, MirFunction, Operand, Place, Rvalue, Statement, Terminator,
 };
 
+/// Returns whether a function contains a consuming `Move` operand anywhere,
+/// including inside address expressions.
+pub(crate) fn function_contains_move(function: &MirFunction) -> bool {
+    function.blocks.iter().any(|(_, block)| {
+        block.statements.iter().any(statement_contains_move)
+            || terminator_contains_move(&block.terminator)
+    })
+}
+
+fn statement_contains_move(statement: &Statement) -> bool {
+    match statement {
+        Statement::Assign { place, rvalue } => {
+            place_contains_move(place) || rvalue_contains_move(rvalue)
+        }
+        Statement::Store { address, value, .. } => {
+            operand_contains_move(address) || operand_contains_move(value)
+        }
+        Statement::ZeroInit { place, .. } => place_contains_move(place),
+    }
+}
+
+fn terminator_contains_move(terminator: &Terminator) -> bool {
+    match terminator {
+        Terminator::Goto(_) | Terminator::Unreachable | Terminator::Return(None) => false,
+        Terminator::SwitchBool { discr, .. } | Terminator::SwitchInt { discr, .. } => {
+            operand_contains_move(discr)
+        }
+        Terminator::Call {
+            args, destination, ..
+        } => {
+            args.iter().any(operand_contains_move)
+                || destination.as_ref().is_some_and(place_contains_move)
+        }
+        Terminator::Return(Some(value)) => operand_contains_move(value),
+    }
+}
+
+/// Returns whether evaluating an rvalue consumes storage, including through
+/// an address expression. Passes that do not model move state must reject
+/// such rvalues instead of treating them as reusable scalar expressions.
+pub(crate) fn rvalue_contains_move(rvalue: &Rvalue) -> bool {
+    match rvalue {
+        Rvalue::Use(operand) => operand_contains_move(operand),
+        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => operand_contains_move(arg),
+        Rvalue::Binary { lhs, rhs, .. } => operand_contains_move(lhs) || operand_contains_move(rhs),
+        Rvalue::AddressOf(place) | Rvalue::Load(place) => place_contains_move(place),
+    }
+}
+
+fn operand_contains_move(operand: &Operand) -> bool {
+    match operand {
+        Operand::Move(_) => true,
+        Operand::Copy(place) => place_contains_move(place),
+        Operand::Const(_) => false,
+    }
+}
+
+fn place_contains_move(place: &Place) -> bool {
+    match place {
+        Place::Index { base, index, .. } => {
+            place_contains_move(base) || operand_contains_move(index)
+        }
+        Place::Local(_) | Place::Global(_) | Place::Deref(_) => false,
+    }
+}
+
 /// Function-wide direct local definition and value-use counts.
 ///
 /// Definitions are scalar local assignment/zero-init roots and direct call

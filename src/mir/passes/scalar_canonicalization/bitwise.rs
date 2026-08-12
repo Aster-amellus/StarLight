@@ -5,6 +5,8 @@ use crate::mir::core::expr::{
 use crate::mir::passes::scalar_canonicalization::{ScalarRule, ScalarRuleContext};
 use crate::mir::{MirBinaryOp, Operand, Rvalue};
 
+use super::boolean::operand_is_bool;
+
 const RULES: &[ScalarRule] = &[
     ScalarRule::new("bitand_zero", bitand_zero),
     ScalarRule::new("bitand_self", bitand_self),
@@ -166,6 +168,12 @@ fn shl_const_chain(context: &ScalarRuleContext, rvalue: &Rvalue) -> Option<Rvalu
         return None;
     };
     let inner_shift = operand_const_i32(inner_rhs)?;
+    // PERF: Collapsing the chain removes one shift, but equivalence requires
+    // both original operations to be total independently. A valid combined
+    // amount cannot make an out-of-range original shift legal.
+    if !(0..32).contains(&inner_shift) || !(0..32).contains(&outer_shift) {
+        return None;
+    }
     let total = inner_shift.checked_add(outer_shift)?;
     (0..32)
         .contains(&total)
@@ -234,6 +242,14 @@ fn xor_from_or_and_not_operands(
     let (or_lhs, or_rhs) = binary_def(context, maybe_or, MirBinaryOp::BitOr)?;
     let (and_lhs, and_rhs) = not_of_binary_def(context, maybe_not_and, MirBinaryOp::BitAnd)?;
     if !same_operand_pair(or_lhs, or_rhs, and_lhs, and_rhs) {
+        return None;
+    }
+    // PERF: MIR `Not` is logical negation, not bitwise complement. Therefore
+    // `(a | b) & !(a & b) == a ^ b` is valid only under the proved invariant
+    // `a,b ∈ {0,1}`; for example, `a = 2, b = 0` disproves the unrestricted
+    // pattern. `operand_is_bool` accepts only constants or exact reaching
+    // definitions whose operators preserve the boolean domain.
+    if !operand_is_bool(context, or_lhs, 0) || !operand_is_bool(context, or_rhs, 0) {
         return None;
     }
     Some(Rvalue::Binary {

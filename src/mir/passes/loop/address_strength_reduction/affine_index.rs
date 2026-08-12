@@ -11,6 +11,13 @@ pub(super) struct AffineIndex {
     pub scale: usize,
     pub offset: i32,
     pub prefix: Option<Operand>,
+    pub definition: Option<AffineDefinition>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct AffineDefinition {
+    pub block: BasicBlockId,
+    pub statement: usize,
 }
 
 pub(super) fn affine_defs_for_induction(
@@ -37,7 +44,7 @@ pub(super) fn affine_defs_for_induction(
             .ok_or_else(|| CompileError::new("internal error: invalid loop block"))?;
         let resolver = AffineResolver::at_block_end(function, dom, block_id)
             .ok_or_else(|| CompileError::new("internal error: invalid affine use block"))?;
-        for statement in &block.statements {
+        for (statement_index, statement) in block.statements.iter().enumerate() {
             let Statement::Assign {
                 place: Place::Local(local),
                 ..
@@ -56,7 +63,11 @@ pub(super) fn affine_defs_for_induction(
             let Some(expression) = resolver.resolve(*local, &variables) else {
                 continue;
             };
-            if let Some(index) = decompose_affine_index(&expression, induction, def_counts) {
+            if let Some(mut index) = decompose_affine_index(&expression, induction, def_counts) {
+                index.definition = Some(AffineDefinition {
+                    block: block_id,
+                    statement: statement_index,
+                });
                 defs.insert(*local, index);
             }
         }
@@ -88,6 +99,7 @@ fn decompose_affine_index(
         scale,
         offset,
         prefix,
+        definition: None,
     })
 }
 
@@ -141,7 +153,7 @@ fn operand_is_loop_invariant_for_base(
 ) -> bool {
     match operand {
         Operand::Const(_) => true,
-        Operand::Copy(place) | Operand::Move(place) => match place.as_ref() {
+        Operand::Copy(place) => match place.as_ref() {
             Place::Local(local) => {
                 *local != induction
                     && !def_counts.contains_key(local)
@@ -152,6 +164,10 @@ fn operand_is_loop_invariant_for_base(
             // not an invariant address input.
             Place::Global(_) | Place::Deref(_) | Place::Index { .. } => false,
         },
+        // Replacing an indexed place by a cursor removes evaluation of this
+        // operand on every use. Stable value is insufficient for `Move`, whose
+        // storage-consumption effect is part of MIR semantics.
+        Operand::Move(_) => false,
     }
 }
 
@@ -161,15 +177,16 @@ pub(super) fn affine_operand(
     defs: &HashMap<LocalId, AffineIndex>,
 ) -> Option<AffineIndex> {
     match operand {
-        Operand::Copy(place) | Operand::Move(place) => match place.as_ref() {
+        Operand::Copy(place) => match place.as_ref() {
             Place::Local(local) if *local == induction => Some(AffineIndex {
                 scale: 1,
                 offset: 0,
                 prefix: None,
+                definition: None,
             }),
             Place::Local(local) => defs.get(local).cloned(),
             Place::Global(_) | Place::Deref(_) | Place::Index { .. } => None,
         },
-        Operand::Const(_) => None,
+        Operand::Const(_) | Operand::Move(_) => None,
     }
 }

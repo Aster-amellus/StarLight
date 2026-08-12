@@ -380,6 +380,55 @@ fn domain_partition_rejects_incompletely_initialized_small_object() {
 }
 
 #[test]
+fn domain_partition_rejects_small_object_initializer_with_mutable_bound() {
+    let mut program = build_mir(
+        r#"
+        int main() {
+            int table[4] = { 1, 2, 3, 4 };
+            int bound = 4;
+            int i = 0;
+            while (i < bound) {
+                table[i] = 7;
+                bound = 1;
+                i = i + 1;
+            }
+            int sum = 0;
+            i = 0;
+            while (i < 4) {
+                sum = sum + table[i];
+                i = i + 1;
+            }
+            return sum;
+        }
+        "#,
+    )
+    .expect("failed to build mutable-bound initializer fixture");
+    LoopSimplify
+        .run(&mut program)
+        .expect("failed to canonicalize mutable-bound initializer loops");
+
+    let table = local_named(main_function(&program), "table");
+    let before = object_read_count(main_function(&program), MemoryBase::Local(table.raw()));
+    let mut context = MirPassContext::default();
+    LoopDomainPartition
+        .run_with_context(&mut program, &mut context)
+        .expect("domain partition failed");
+
+    assert_eq!(
+        object_read_count(main_function(&program), MemoryBase::Local(table.raw())),
+        before,
+        "a loop-mutated trip bound must not prove complete initialization"
+    );
+    assert_eq!(
+        context
+            .stats
+            .counter("loop-domain-partition", "objects_analyzed"),
+        0
+    );
+    verify_mir_program(&program).expect("invalid MIR after mutable-bound rejection");
+}
+
+#[test]
 fn domain_partition_tracks_table_initialized_through_inlined_array_parameter() {
     let mut program = build_mir(
         r#"

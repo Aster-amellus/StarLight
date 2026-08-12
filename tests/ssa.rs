@@ -4,8 +4,8 @@ use starlight_compiler::hir::{
 };
 use starlight_compiler::mir::ssa::{
     MAX_SSA_OPT_ROUNDS, MirSsaBlockId, MirSsaOperand, MirSsaPassDebugOptions, MirSsaPhiKind,
-    MirSsaStatement, MirSsaTerminator, build_ssa as build_ssa_program, dump_ssa, optimize_ssa,
-    optimize_ssa_with_debug, verify_mir_ssa_lcssa, verify_mir_ssa_program,
+    MirSsaRvalue, MirSsaStatement, MirSsaTerminator, build_ssa as build_ssa_program, dump_ssa,
+    optimize_ssa, optimize_ssa_with_debug, verify_mir_ssa_lcssa, verify_mir_ssa_program,
 };
 use starlight_compiler::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalKind, MirFunction, MirGlobal, MirProgram, MirType,
@@ -769,6 +769,146 @@ fn optimized_ssa_removes_dead_scalar_assignments() {
 
     assert!(!dump.contains("mul.i32"));
     assert!(!dump.contains("add.i32"));
+}
+
+#[test]
+fn optimized_ssa_keeps_dead_consuming_place_move() {
+    let mut program = match build_ssa("int g; int main(){ int x = g; return 0; }") {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let mut converted = false;
+    for (_, block) in program.functions[0].blocks.iter_mut() {
+        for statement in &mut block.statements {
+            let MirSsaStatement::Assign {
+                rvalue: MirSsaRvalue::Use(operand),
+                ..
+            } = statement
+            else {
+                continue;
+            };
+            let MirSsaOperand::CopyPlace(place) = operand else {
+                continue;
+            };
+            if matches!(
+                place.as_ref(),
+                starlight_compiler::mir::ssa::MirSsaPlace::Global(_)
+            ) {
+                *operand = MirSsaOperand::MovePlace(place.clone());
+                converted = true;
+            }
+        }
+    }
+    assert!(converted, "test fixture must contain a global place read");
+
+    optimize_ssa(&mut program);
+
+    assert!(program.functions[0].blocks.iter().any(|(_, block)| {
+        block.statements.iter().any(|statement| {
+            matches!(
+                statement,
+                MirSsaStatement::Assign {
+                    rvalue: MirSsaRvalue::Use(MirSsaOperand::MovePlace(_)),
+                    ..
+                }
+            )
+        })
+    }));
+}
+
+#[test]
+fn optimized_ssa_keeps_consuming_discriminator_when_targets_match() {
+    let mut program = match build_ssa("int g; int main(){ if (g) return 1; return 0; }") {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let global = program.globals[0].symbol;
+    let mut converted = false;
+    for (_, block) in program.functions[0].blocks.iter_mut() {
+        let MirSsaTerminator::SwitchBool {
+            discr,
+            false_target,
+            true_target,
+        } = &mut block.terminator
+        else {
+            continue;
+        };
+        *discr = MirSsaOperand::MovePlace(Box::new(
+            starlight_compiler::mir::ssa::MirSsaPlace::Global(global),
+        ));
+        *false_target = *true_target;
+        converted = true;
+        break;
+    }
+    assert!(converted, "test fixture must contain a global switch read");
+
+    optimize_ssa(&mut program);
+
+    assert!(program.functions[0].blocks.iter().any(|(_, block)| {
+        matches!(
+            block.terminator,
+            MirSsaTerminator::SwitchBool {
+                discr: MirSsaOperand::MovePlace(_),
+                false_target,
+                true_target,
+            } if false_target == true_target
+        )
+    }));
+}
+
+#[test]
+fn optimized_ssa_does_not_common_consuming_place_moves() {
+    let mut program =
+        match build_ssa("int g; int main(){ int x = g + 1; int y = g + 1; return x + y; }") {
+            Ok(program) => program,
+            Err(err) => panic!("{err}"),
+        };
+    let mut converted = 0usize;
+    for (_, block) in program.functions[0].blocks.iter_mut() {
+        for statement in &mut block.statements {
+            let MirSsaStatement::Assign {
+                rvalue: MirSsaRvalue::Binary { lhs, rhs, .. },
+                ..
+            } = statement
+            else {
+                continue;
+            };
+            for operand in [lhs, rhs] {
+                let MirSsaOperand::CopyPlace(place) = operand else {
+                    continue;
+                };
+                if matches!(
+                    place.as_ref(),
+                    starlight_compiler::mir::ssa::MirSsaPlace::Global(_)
+                ) {
+                    *operand = MirSsaOperand::MovePlace(place.clone());
+                    converted += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(converted, 2, "test fixture must contain two global reads");
+
+    optimize_ssa(&mut program);
+
+    let moves = program.functions[0]
+        .blocks
+        .iter()
+        .flat_map(|(_, block)| &block.statements)
+        .filter(|statement| {
+            matches!(
+                statement,
+                MirSsaStatement::Assign {
+                    rvalue: MirSsaRvalue::Binary {
+                        lhs: MirSsaOperand::MovePlace(_),
+                        ..
+                    },
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(moves, 2);
 }
 
 #[test]

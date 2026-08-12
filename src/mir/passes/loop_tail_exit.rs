@@ -214,6 +214,11 @@ fn strict_tail_shape(
         && counted.condition_form == LoopConditionForm::Direct
         && counted.comparison != counted.induction
         && counted.comparison != bound
+        // Redirecting the proven-empty tail bypasses the final header test.
+        // The original loop writes false to its comparison local immediately
+        // before taking this exit, so that definition must not be observable
+        // either directly or through an exposed address.
+        && !values.is_observable_at(counted.comparison, counted.exit)
         && header
             .statements
             .iter()

@@ -30,11 +30,20 @@ impl FunctionMemorySummary {
     }
 
     pub(crate) fn may_read_global(&self, symbol: SymbolId) -> bool {
-        self.unknown_global || self.access(MemorySummaryBase::Global(symbol)).read
+        // An unresolved pointer base may alias any source global.  Consumers
+        // must not interpret `unknown_memory` as disjoint from globals merely
+        // because the call did not name one directly.
+        self.unknown_global
+            || self.unknown_memory
+            || self.access(MemorySummaryBase::Global(symbol)).read
     }
 
     pub(crate) fn may_write_global(&self, symbol: SymbolId) -> bool {
-        self.unknown_global || self.access(MemorySummaryBase::Global(symbol)).write
+        // Keep the same alias invariant as `may_read_global`: without an exact
+        // pointer base, every global is a possible pointee.
+        self.unknown_global
+            || self.unknown_memory
+            || self.access(MemorySummaryBase::Global(symbol)).write
     }
 }
 
@@ -408,5 +417,33 @@ void observe() {
         assert!(!summary.may_write_global(observed));
         assert!(!summary.may_read_global(untouched));
         assert!(!summary.may_write_global(untouched));
+    }
+
+    #[test]
+    fn unresolved_pointer_effects_may_alias_any_global() {
+        let program = match crate::build_mir(
+            r#"
+int scalar;
+int values[1];
+
+void write_one(int output[]) {
+    output[0] = 1;
+}
+
+void wrapper() {
+    write_one(values);
+}
+"#,
+        ) {
+            Ok(program) => program,
+            Err(error) => panic!("{error}"),
+        };
+        let analysis = FunctionMemorySummaryAnalysis::new(&program);
+        let scalar = symbol_by_name(&program, "scalar").unwrap();
+        let wrapper = symbol_by_name(&program, "wrapper").unwrap();
+        let summary = analysis.get(wrapper).unwrap();
+
+        assert!(summary.may_read_global(scalar));
+        assert!(summary.may_write_global(scalar));
     }
 }

@@ -9,13 +9,13 @@ use crate::mir::analysis::{
     DominatorTree, NaturalLoop, SmallObjectValueAnalysis, SmallObjectValueQuery,
 };
 use crate::mir::core::expr::{
-    binary_operation_is_total, const_i32, fold_binary_const, fold_unary_const,
-    local_address_is_taken, operand_const, operand_local,
+    const_i32, fold_binary_const, fold_unary_const, local_address_is_taken, operand_const,
+    operand_local, rvalue_evaluation_is_discardable,
 };
 use crate::mir::core::loop_facts::{LoopEliminationContract, LoopExitFacts, LoopValueContract};
 use crate::mir::core::loop_shape::{LoopConditionForm, LoopSimplifyForm};
 use crate::mir::core::visit::{
-    reaching_local_rvalue, rvalue_reads_memory, statement_defines_local, statement_reads_memory,
+    reaching_local_rvalue, statement_defines_local, statement_reads_memory,
     visit_statement_copy_loads, visit_statement_use_locals,
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
@@ -917,7 +917,7 @@ fn prune_dead_scalar_assignments(statements: &mut Vec<Statement>, values: &LoopV
             ) => {
                 !values.is_address_exposed(local)
                     && !live.contains(&local)
-                    && rvalue_is_discardable(rvalue)
+                    && rvalue_evaluation_is_discardable(rvalue)
             }
             _ => false,
         };
@@ -934,20 +934,6 @@ fn prune_dead_scalar_assignments(statements: &mut Vec<Statement>, values: &LoopV
     }
     kept.reverse();
     *statements = kept;
-}
-
-fn rvalue_is_discardable(rvalue: &Rvalue) -> bool {
-    if rvalue_reads_memory(rvalue) {
-        return false;
-    }
-    match rvalue {
-        Rvalue::Binary { op, rhs, ty, .. } => binary_operation_is_total(*op, *ty, rhs),
-        // The recursive address-input check is the `rvalue_reads_memory`
-        // guard above; reaching this arm proves address formation is inert.
-        Rvalue::AddressOf(_) => true,
-        Rvalue::Use(_) | Rvalue::Unary { .. } | Rvalue::Cast { .. } => true,
-        Rvalue::Load(_) => false,
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
