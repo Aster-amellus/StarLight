@@ -1,4 +1,4 @@
-use crate::hir::{ConstValue, ScalarType};
+use crate::hir::ScalarType;
 use crate::mir::MirUnaryOp;
 use crate::mir::analysis::range::IntRangeFact;
 use crate::mir::core::expr::{
@@ -138,9 +138,9 @@ fn bitand_bool_one(context: &ScalarRuleContext, rvalue: &Rvalue) -> Option<Rvalu
     else {
         return None;
     };
-    if is_const_i32(rhs, 1) && operand_is_bool(context, lhs, 0) {
+    if is_const_i32(rhs, 1) && context.proves_boolean(lhs) {
         Some(rvalue_use(lhs.clone()))
-    } else if is_const_i32(lhs, 1) && operand_is_bool(context, rhs, 0) {
+    } else if is_const_i32(lhs, 1) && context.proves_boolean(rhs) {
         Some(rvalue_use(rhs.clone()))
     } else {
         None
@@ -157,8 +157,8 @@ fn bitor_bool_one(context: &ScalarRuleContext, rvalue: &Rvalue) -> Option<Rvalue
     else {
         return None;
     };
-    ((is_const_i32(rhs, 1) && operand_is_bool(context, lhs, 0))
-        || (is_const_i32(lhs, 1) && operand_is_bool(context, rhs, 0)))
+    ((is_const_i32(rhs, 1) && context.proves_boolean(lhs))
+        || (is_const_i32(lhs, 1) && context.proves_boolean(rhs)))
     .then(|| rvalue_i32_const(1))
 }
 
@@ -172,9 +172,9 @@ fn bool_ne_zero(context: &ScalarRuleContext, rvalue: &Rvalue) -> Option<Rvalue> 
     else {
         return None;
     };
-    if is_const_i32(rhs, 0) && operand_is_bool(context, lhs, 0) {
+    if is_const_i32(rhs, 0) && context.proves_boolean(lhs) {
         Some(rvalue_use(lhs.clone()))
-    } else if is_const_i32(lhs, 0) && operand_is_bool(context, rhs, 0) {
+    } else if is_const_i32(lhs, 0) && context.proves_boolean(rhs) {
         Some(rvalue_use(rhs.clone()))
     } else {
         None
@@ -185,56 +185,8 @@ fn bool_norm_rvalue(context: &ScalarRuleContext, operand: &Operand) -> Rvalue {
     if let Some(value) = operand_const_i32(operand) {
         return rvalue_i32_const(i32::from(value != 0));
     }
-    if operand_is_bool(context, operand, 0) {
+    if context.proves_boolean(operand) {
         return rvalue_use(operand.clone());
     }
     binary_i32(MirBinaryOp::Ne, operand.clone(), const_i32(0))
-}
-
-pub(super) fn operand_is_bool(
-    context: &ScalarRuleContext,
-    operand: &Operand,
-    depth: usize,
-) -> bool {
-    if depth > 8 {
-        return false;
-    }
-    match operand {
-        Operand::Const(ConstValue::I32(0 | 1)) => true,
-        Operand::Const(_) => false,
-        Operand::Copy(_) => context
-            .local_def(operand)
-            .is_some_and(|rvalue| rvalue_is_bool(context, rvalue, depth + 1)),
-        Operand::Move(_) => false,
-    }
-}
-
-fn rvalue_is_bool(context: &ScalarRuleContext, rvalue: &Rvalue, depth: usize) -> bool {
-    match rvalue {
-        Rvalue::Use(operand) => operand_is_bool(context, operand, depth + 1),
-        Rvalue::Unary {
-            op: MirUnaryOp::Not,
-            ..
-        } => true,
-        Rvalue::Binary { op, lhs, rhs, .. } => {
-            matches!(
-                op,
-                MirBinaryOp::Or
-                    | MirBinaryOp::And
-                    | MirBinaryOp::Eq
-                    | MirBinaryOp::Ne
-                    | MirBinaryOp::Lt
-                    | MirBinaryOp::Le
-                    | MirBinaryOp::Gt
-                    | MirBinaryOp::Ge
-            ) || (matches!(
-                op,
-                MirBinaryOp::BitAnd | MirBinaryOp::BitOr | MirBinaryOp::BitXor
-            ) && operand_is_bool(context, lhs, depth + 1)
-                && operand_is_bool(context, rhs, depth + 1))
-        }
-        Rvalue::Unary { .. } | Rvalue::Cast { .. } | Rvalue::AddressOf(_) | Rvalue::Load(_) => {
-            false
-        }
-    }
 }

@@ -3,6 +3,7 @@ use std::collections::HashSet;
 
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::alias::{AliasFacts, MemoryBase, StaticObjectFacts};
+use crate::mir::analysis::evaluation::{EvaluationFacts, EvaluationProof};
 use crate::mir::analysis::memory_ssa::{MemoryLocation, MemorySsaLite};
 use crate::mir::analysis::range::{IntRangeFact, RangeFacts, RangeState};
 use crate::mir::analysis::reaching_definition::ReachingDefinitionAnalysis;
@@ -10,9 +11,7 @@ use crate::mir::analysis::value_stability::{ValueStability, ValueStabilityAnalys
 use crate::mir::analysis::{
     DominatorTree, NaturalLoop, SmallObjectValueAnalysis, SmallObjectValueQuery,
 };
-use crate::mir::core::expr::{
-    const_i32, fold_binary_const, fold_unary_const, operand_const, rvalue_evaluation_is_discardable,
-};
+use crate::mir::core::expr::{const_i32, fold_binary_const, fold_unary_const, operand_const};
 use crate::mir::core::loop_facts::{LoopEliminationContract, LoopExitFacts, LoopValueContract};
 use crate::mir::core::loop_shape::{LoopConditionForm, LoopSimplifyForm};
 use crate::mir::core::visit::{
@@ -908,7 +907,10 @@ fn prune_dead_scalar_assignments(statements: &mut Vec<Statement>, values: &LoopV
             ) => {
                 !values.is_address_exposed(local)
                     && !live.contains(&local)
-                    && rvalue_evaluation_is_discardable(rvalue)
+                    && matches!(
+                        EvaluationFacts::new(None).can_discard(rvalue),
+                        EvaluationProof::Proven
+                    )
             }
             _ => false,
         };

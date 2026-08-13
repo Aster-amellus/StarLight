@@ -1,6 +1,7 @@
 pub mod affine;
 pub mod alias;
 mod bounded_integer;
+pub mod evaluation;
 mod function_effects;
 mod function_memory_summary;
 pub mod loop_nest;

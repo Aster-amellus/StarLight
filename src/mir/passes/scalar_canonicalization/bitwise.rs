@@ -5,8 +5,6 @@ use crate::mir::core::expr::{
 use crate::mir::passes::scalar_canonicalization::{ScalarRule, ScalarRuleContext};
 use crate::mir::{MirBinaryOp, Operand, Rvalue};
 
-use super::boolean::operand_is_bool;
-
 const RULES: &[ScalarRule] = &[
     ScalarRule::new("bitand_zero", bitand_zero),
     ScalarRule::new("bitand_self", bitand_self),
@@ -247,9 +245,9 @@ fn xor_from_or_and_not_operands(
     // PERF: MIR `Not` is logical negation, not bitwise complement. Therefore
     // `(a | b) & !(a & b) == a ^ b` is valid only under the proved invariant
     // `a,b ∈ {0,1}`; for example, `a = 2, b = 0` disproves the unrestricted
-    // pattern. `operand_is_bool` accepts only constants or exact reaching
-    // definitions whose operators preserve the boolean domain.
-    if !operand_is_bool(context, or_lhs, 0) || !operand_is_bool(context, or_rhs, 0) {
+    // pattern. Shared RangeFacts accepts only values proved to remain in the
+    // canonical boolean domain on every incoming path.
+    if !context.proves_boolean(or_lhs) || !context.proves_boolean(or_rhs) {
         return None;
     }
     Some(Rvalue::Binary {

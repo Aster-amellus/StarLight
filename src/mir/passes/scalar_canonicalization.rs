@@ -78,6 +78,13 @@ impl<'a> ScalarRuleContext<'a> {
         };
         self.available_defs.get(*local)
     }
+
+    pub(super) fn proves_boolean(&self, operand: &Operand) -> bool {
+        // PERF: Reusing the shared {0,1} fact removes redundant RV64GC boolean
+        // normalizations even when the proof crosses a CFG join.
+        self.range_state
+            .is_some_and(|range| range.proves_boolean(operand))
+    }
 }
 
 #[derive(Clone, Copy)]

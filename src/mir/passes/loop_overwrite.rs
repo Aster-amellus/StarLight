@@ -1,15 +1,13 @@
 use crate::error::CompileError;
 use crate::hir::ConstValue;
 use crate::hir::symbol::SymbolTable;
+use crate::mir::analysis::evaluation::{EvaluationFacts, EvaluationProof};
 use crate::mir::analysis::{FunctionEffectAnalysis, NaturalLoop};
-use crate::mir::core::expr::{
-    assign_i32_const, binary_operation_is_total, const_i32, operand_const_i32, operand_local,
-    place_address_evaluation_is_discardable,
-};
+use crate::mir::core::expr::{assign_i32_const, const_i32, operand_const_i32, operand_local};
 use crate::mir::core::loop_facts::LoopExitFacts;
 use crate::mir::core::loop_shape::LoopSimplifyForm;
 use crate::mir::core::visit::{
-    LocalAccessCounts, LocalDefinitionSite, rvalue_reads_memory, visit_statement_operands_mut,
+    LocalAccessCounts, LocalDefinitionSite, visit_statement_operands_mut,
     visit_terminator_operands_mut,
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
@@ -248,7 +246,13 @@ fn block_statements_are_local_and_side_effect_free(
         Statement::Assign {
             place: Place::Local(local),
             rvalue,
-        } => local_is_plain_value(function, *local) && rvalue_is_total_and_non_memory(rvalue),
+        } => {
+            local_is_plain_value(function, *local)
+                && matches!(
+                    EvaluationFacts::new(None).can_discard(rvalue),
+                    EvaluationProof::Proven
+                )
+        }
         Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => false,
     })
 }
@@ -261,26 +265,6 @@ fn argument_is_total_and_non_memory(argument: &Operand) -> bool {
         // plain-local Move has an observable consumption count, so value
         // totality alone cannot admit it as skipped work.
         Operand::Move(_) => false,
-    }
-}
-
-fn rvalue_is_total_and_non_memory(rvalue: &Rvalue) -> bool {
-    if rvalue_reads_memory(rvalue) {
-        return false;
-    }
-    match rvalue {
-        Rvalue::Use(operand)
-        | Rvalue::Unary { arg: operand, .. }
-        | Rvalue::Cast { arg: operand, .. } => argument_is_total_and_non_memory(operand),
-        Rvalue::Binary {
-            op, lhs, rhs, ty, ..
-        } => {
-            argument_is_total_and_non_memory(lhs)
-                && argument_is_total_and_non_memory(rhs)
-                && binary_operation_is_total(*op, *ty, rhs)
-        }
-        Rvalue::AddressOf(place) => place_address_evaluation_is_discardable(place),
-        Rvalue::Load(_) => false,
     }
 }
 

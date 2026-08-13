@@ -3,11 +3,12 @@ use std::collections::BTreeMap;
 use crate::error::CompileError;
 use crate::hir::ScalarType;
 use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
+use crate::mir::analysis::evaluation::{EvaluationFacts, EvaluationProof};
 use crate::mir::analysis::memory_ssa::{MemoryLocation, MemorySsaLite, StoredValueFact};
+use crate::mir::analysis::range::RangeState;
 use crate::mir::core::cfg::{block_index, predecessor_counts};
 use crate::mir::core::expr::{
     operand_evaluation_is_discardable, place_address_evaluation_is_discardable,
-    rvalue_evaluation_is_discardable,
 };
 use crate::mir::core::visit::{visit_statement_read_places, visit_terminator_read_places};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
@@ -59,7 +60,10 @@ impl MirPass for DeadStoreElim {
         program: &mut MirProgram,
         ctx: &mut MirPassContext,
     ) -> Result<PreservedAnalyses, CompileError> {
-        let usage = AnalysisUsage::memory();
+        let usage = AnalysisUsage {
+            range: true,
+            ..AnalysisUsage::memory()
+        };
         FunctionPassDriver::new(self.info(), usage).run(
             program,
             ctx,
@@ -75,6 +79,7 @@ fn eliminate_function(
 ) -> Result<ChangeSet, CompileError> {
     let alias = analyses.alias();
     let memory = analyses.memory();
+    let range = analyses.range();
     let pred_count = predecessor_counts(function)?;
     let mut incoming = vec![None; function.blocks.len()];
     let mut remove = function
@@ -92,6 +97,7 @@ fn eliminate_function(
         let mut last_write = incoming[block_index(function, block_id)?]
             .take()
             .unwrap_or_default();
+        let range_state = range.in_state(block_id).cloned();
         eliminate_block(
             block_id,
             block,
@@ -99,6 +105,7 @@ fn eliminate_function(
             &mut remove,
             alias,
             memory,
+            range_state,
             &mut stores_removed,
         );
         for target in forward_successors(block_id, block, &pred_count) {
@@ -133,6 +140,7 @@ fn eliminate_block(
     remove: &mut [Vec<bool>],
     alias: &AliasFacts,
     memory: &MemorySsaLite,
+    mut range_state: Option<RangeState>,
     stores_removed: &mut usize,
 ) {
     for (index, statement) in block.statements.iter().enumerate() {
@@ -142,6 +150,13 @@ fn eliminate_block(
         let location = StoreLocation {
             block: block_id,
             index,
+        };
+        let rvalue_is_discardable = match statement {
+            Statement::Assign { rvalue, .. } => matches!(
+                EvaluationFacts::new(range_state.as_ref()).can_discard(rvalue),
+                EvaluationProof::Proven
+            ),
+            Statement::Store { .. } | Statement::ZeroInit { .. } => false,
         };
         match statement {
             Statement::Assign { place, rvalue } => {
@@ -153,6 +168,7 @@ fn eliminate_block(
                     remove,
                     alias,
                     memory,
+                    rvalue_is_discardable,
                     stores_removed,
                 );
             }
@@ -184,6 +200,9 @@ fn eliminate_block(
                 );
             }
         }
+        if let Some(state) = &mut range_state {
+            state.transfer_statement(statement);
+        }
     }
     visit_terminator_read_places(&block.terminator, &mut |place| {
         kill_may_alias_place(place, last_write, alias);
@@ -201,6 +220,7 @@ fn record_assignment(
     remove: &mut [Vec<bool>],
     alias: &AliasFacts,
     memory: &MemorySsaLite,
+    rvalue_is_discardable: bool,
     stores_removed: &mut usize,
 ) {
     if let Place::Local(local) = place {
@@ -219,8 +239,8 @@ fn record_assignment(
         kill_may_alias_place(place, last_write, alias);
         return;
     };
-    if let Rvalue::Use(Operand::Const(value)) = rvalue
-        && memory.stored_value_before(
+    if let Rvalue::Use(Operand::Const(value)) = rvalue {
+        if memory.stored_value_before(
             alias,
             place,
             MemoryLocation::Statement {
@@ -228,20 +248,21 @@ fn record_assignment(
                 index: location.index,
             },
         ) == StoredValueFact::Proven(*value)
-        && rvalue_evaluation_is_discardable(rvalue)
-        && place_address_evaluation_is_discardable(place)
-    {
-        // PERF: A same-value MemorySSA meet removes the join store without
-        // extending a scalar live range or adding control flow.
-        mark_removed(location, remove, stores_removed);
-        return;
+            && rvalue_is_discardable
+            && place_address_evaluation_is_discardable(place)
+        {
+            // PERF: A same-value MemorySSA meet removes the join store without
+            // extending a scalar live range or adding control flow.
+            mark_removed(location, remove, stores_removed);
+            return;
+        }
     }
     record_write(
         key,
         PendingWrite {
             location,
             coverage: WriteCoverage::Scalar,
-            evaluation_is_discardable: rvalue_evaluation_is_discardable(rvalue)
+            evaluation_is_discardable: rvalue_is_discardable
                 && place_address_evaluation_is_discardable(place),
         },
         last_write,

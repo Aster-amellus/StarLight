@@ -1,12 +1,15 @@
 use crate::error::CompileError;
-use crate::mir::core::expr::rvalue_evaluation_is_discardable;
+use crate::mir::analysis::evaluation::{EvaluationFacts, EvaluationProof};
+use crate::mir::analysis::range::RangeState;
 use crate::mir::core::visit::{
     visit_rvalue_locals, visit_statement_use_locals, visit_terminator_use_locals,
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
-use crate::mir::passes::framework::{AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo};
+use crate::mir::passes::framework::{
+    AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
+};
 use crate::mir::{LocalId, LocalKind, MirFunction, MirProgram, Place, Statement};
 
 pub struct DeadTempElim;
@@ -21,16 +24,22 @@ impl MirPass for DeadTempElim {
         program: &mut MirProgram,
         ctx: &mut MirPassContext,
     ) -> Result<PreservedAnalyses, CompileError> {
-        FunctionPassDriver::new(self.info(), AnalysisUsage::none()).run(
-            program,
-            ctx,
-            |function, _analyses, counters| eliminate_function(function, counters),
+        FunctionPassDriver::new(
+            self.info(),
+            AnalysisUsage {
+                range: true,
+                ..AnalysisUsage::none()
+            },
         )
+        .run(program, ctx, |function, analyses, counters| {
+            eliminate_function(function, analyses, counters)
+        })
     }
 }
 
 fn eliminate_function(
     function: &mut MirFunction,
+    analyses: &AnalysisSnapshot,
     counters: &mut PassCounters,
 ) -> Result<ChangeSet, CompileError> {
     let local_kinds = function
@@ -43,11 +52,34 @@ fn eliminate_function(
     loop {
         let use_counts = count_uses(function)?;
         let mut changed = false;
-        for (_, block) in function.blocks.iter_mut() {
+        let range_entries = function
+            .blocks
+            .ids()
+            .filter_map(|block| {
+                analyses
+                    .range()
+                    .in_state(block)
+                    .cloned()
+                    .map(|state| (block, state))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        for (block_id, block) in function.blocks.iter_mut() {
             let before = block.statements.len();
-            block
-                .statements
-                .retain(|statement| !is_dead_temp_assignment(statement, &local_kinds, &use_counts));
+            let mut range_state = range_entries.get(&block_id).cloned();
+            block.statements.retain(|statement| {
+                let remove = is_dead_temp_assignment(
+                    statement,
+                    &local_kinds,
+                    &use_counts,
+                    range_state.as_ref(),
+                );
+                if !remove {
+                    if let Some(state) = &mut range_state {
+                        state.transfer_statement(statement);
+                    }
+                }
+                !remove
+            });
             let removed = before - block.statements.len();
             if removed != 0 {
                 counters.add("removed_assignments", removed);
@@ -126,6 +158,7 @@ fn is_dead_temp_assignment(
     statement: &Statement,
     local_kinds: &[LocalKind],
     use_counts: &[usize],
+    range_state: Option<&RangeState>,
 ) -> bool {
     let Statement::Assign {
         place: Place::Local(local),
@@ -139,7 +172,10 @@ fn is_dead_temp_assignment(
         && use_counts
             .get(local.raw() as usize)
             .is_some_and(|count| *count == 0)
-        && rvalue_evaluation_is_discardable(rvalue)
+        && matches!(
+            EvaluationFacts::new(range_state).can_discard(rvalue),
+            EvaluationProof::Proven
+        )
 }
 
 fn is_temp(local_kinds: &[LocalKind], local: LocalId) -> bool {

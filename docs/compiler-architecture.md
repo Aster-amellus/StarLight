@@ -4,7 +4,8 @@
 
 如果你要执行优化，先读 `docs/optimization-pipeline.md`；该文档定义 canonical
 phase order、pass naming、contest-compliance gate、注释规范和 commit 粒度。
-具体实现计划保存在 `docs/superpowers/plans/`，但当前架构事实以本文为准。
+当前 analysis-first 优化重构的目标、证明契约和汇编门禁保存在
+`docs/analysis-first-optimizer-refactor-plan.md`，但当前架构事实以本文为准。
 
 当前默认编译路径是：
 
@@ -184,12 +185,16 @@ MemorySSA 或 benchmark-specific 方程合并进 scalar SCEV。
 latches，需要 steady-state 单回边的分析和变换必须通过 `unique_latch()` 保守拒绝。
 `LoopNestAnalysis` 只负责严格 block-set 包含关系，不再维护重复 header 的适配表。
 
-`RangeFacts` 会沿 `SwitchBool` 的 true/false edge 传播 i32 比较边界，并可向后
-解析同一 block 中最多 8 层 `copy`、`bool != 0` 和 `bool == 0` 包装。解析使用
-terminator 前的 reaching definition；comparison 输入若在定义后被改写、使用
-`Move` 或 self-overwrite，则保守拒绝。普通 CFG join 只在两个区间存在包含关系时
-选择较宽区间，不计算一般凸包；若 incoming edge 是由支配关系证明的循环回边，则
-对真正向外增长的端点执行 widening 到 `i32::MIN/MAX`，未增长的 entry 端点保持不变。
+`RangeFacts` 会沿 `SwitchBool` 的 true/false edge 传播 i32 比较边界，并解析
+`copy`、`bool != 0` 和 `bool == 0` 包装。比较定义仍由 terminator 前的 reaching
+definition 找回；此外，range state 显式维护 copy 等价类，定义会 kill 所有依赖
+关系，CFG join 只保留每条 incoming path 都一致的关系。因此 lowering 引入的
+跨 block source/temp copy 可共享同一分支约束，而不是由 consumer 递归匹配固定
+深度语法。comparison 输入若在定义后被改写、使用 `Move` 或 self-overwrite，则
+保守拒绝。普通 CFG join 只在两个区间存在包含关系时选择较宽区间；唯一额外的
+convex hull 是两个 incoming 都在 `{0,1}` 时保留 boolean domain。若 incoming edge
+是由支配关系证明的循环回边，则对真正向外增长的端点执行 widening 到
+`i32::MIN/MAX`，未增长的 entry 端点保持不变。
 这既保留如“非负 entry + 单调 backedge”的下界，也避免 `result += [0, 1]` 按
 trip count 逐值扩宽。widening 后若下一次 wrapping i32 transfer 可能越界，
 算术 transfer 会退化为 `Unknown`，不会把数学整数区间错误套到机器整数递推上。
@@ -207,6 +212,16 @@ trip count 逐值扩宽。widening 后若下一次 wrapping i32 transfer 可能�
 73 条，RA allocated 由 41 降至 38，frame/spill/reload 均保持为零；冻结的
 1 warmup + 5 runs QEMU 中位数分别提升 1.32%、3.32% 和 1.16%，几何平均
 1.93%。QEMU 仅作为迭代信号，最终收益仍以 BOOM v3 为准。
+
+`EvaluationFacts` 是建立在精确 program-point `RangeState` 上的轻量 proof facade，
+不是第二套 data-flow solver。它把 rvalue 求值归类为 memory read、storage
+consumption 和 may-trap effect，并以 `Proven | Unknown` 回答 `can_discard`。动态
+i32 `Div/Rem` 只有在 divisor 排除 0，且
+`-1` 与 `i32::MIN` 不可能配对时才 total；动态 `Shl/Shr` 要求完整 shift range 位于
+`0..=31`。`Load`、memory-valued address、`Move`、不可用 range 和 malformed
+op/type 都返回 `Unknown`。`DeadTempElim` 与 `DeadStoreElim` 共享这个证明，
+`ScalarCanonicalization` 则直接消费 `proves_boolean`，不再维护固定深度 boolean
+matcher。
 
 当前 MemorySSA-lite 求解时为 unknown-memory channel 与每个被跟踪的
 `MemoryKey` channel 分别维护 block-entry/block-exit state。可达 unique

@@ -4,6 +4,7 @@ use starlight_compiler::mir::analysis::affine::{
     AffineResolver, AffineValueFact, RuntimeAffineIndexFact,
 };
 use starlight_compiler::mir::analysis::alias::{AliasFacts, MemoryBase, MemoryClobber, MemoryKey};
+use starlight_compiler::mir::analysis::evaluation::{EvaluationFacts, EvaluationProof};
 use starlight_compiler::mir::analysis::memory_effects::RegionMemoryEffects;
 use starlight_compiler::mir::analysis::memory_ssa::{
     MemoryAccess, MemoryAccessKind, MemoryLocation, MemoryPhiId, MemorySsaLite, ReachingMemoryDef,
@@ -3202,6 +3203,527 @@ fn range_state_rejects_consumed_operands_for_divisibility() {
             0,
         ),
         "Move must be rejected even when the requested bit count is zero"
+    );
+}
+
+#[test]
+fn range_facts_prove_joined_boolean_when_all_incoming_values_are_boolean() {
+    let mut locals = Arena::new();
+    let cond = push_local(&mut locals, "cond", MirType::I32, None);
+    let flag = push_local(&mut locals, "flag", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(cond),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    for value in [0, 1] {
+        blocks.push(BasicBlock {
+            statements: vec![Statement::Assign {
+                place: Place::Local(flag),
+                rvalue: Rvalue::Use(const_i32(value)),
+            }],
+            terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+        });
+    }
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(flag))),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::I32,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+    let facts = RangeFacts::new(&function);
+    let Some(join_state) = facts.in_state(BasicBlockId::from_raw(3)) else {
+        panic!("missing joined boolean state");
+    };
+
+    assert!(join_state.proves_boolean(&copy_local(flag)));
+}
+
+#[test]
+fn range_facts_do_not_prove_joined_boolean_when_one_incoming_value_is_not_boolean() {
+    let mut locals = Arena::new();
+    let cond = push_local(&mut locals, "cond", MirType::I32, None);
+    let flag = push_local(&mut locals, "flag", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(cond),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    for value in [0, 2] {
+        blocks.push(BasicBlock {
+            statements: vec![Statement::Assign {
+                place: Place::Local(flag),
+                rvalue: Rvalue::Use(const_i32(value)),
+            }],
+            terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+        });
+    }
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(flag))),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::I32,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+    let facts = RangeFacts::new(&function);
+    let Some(join_state) = facts.in_state(BasicBlockId::from_raw(3)) else {
+        panic!("missing joined non-boolean state");
+    };
+
+    assert!(!join_state.proves_boolean(&copy_local(flag)));
+}
+
+#[test]
+fn range_state_proves_boolean_only_for_zero_or_one_constants() {
+    let state = RangeState::unknown(0);
+
+    assert!(state.proves_boolean(&const_i32(0)));
+    assert!(state.proves_boolean(&const_i32(1)));
+    assert!(!state.proves_boolean(&const_i32(2)));
+}
+
+#[test]
+fn range_facts_preserve_nonzero_when_disjoint_incoming_values_exclude_zero() {
+    let mut locals = Arena::new();
+    let cond = push_local(&mut locals, "cond", MirType::I32, None);
+    let value = push_local(&mut locals, "value", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(cond),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    for incoming in [1, 2] {
+        blocks.push(BasicBlock {
+            statements: vec![Statement::Assign {
+                place: Place::Local(value),
+                rvalue: Rvalue::Use(const_i32(incoming)),
+            }],
+            terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+        });
+    }
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(value))),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::I32,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+    let facts = RangeFacts::new(&function);
+    let Some(join_state) = facts.in_state(BasicBlockId::from_raw(3)) else {
+        panic!("missing joined nonzero state");
+    };
+
+    assert_eq!(join_state.local_fact(value), IntRangeFact::Unknown);
+    assert!(join_state.proves_nonzero(&copy_local(value)));
+}
+
+#[test]
+fn range_facts_drop_nonzero_when_any_incoming_value_is_zero() {
+    let mut locals = Arena::new();
+    let cond = push_local(&mut locals, "cond", MirType::I32, None);
+    let value = push_local(&mut locals, "value", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(cond),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    for incoming in [0, 2] {
+        blocks.push(BasicBlock {
+            statements: vec![Statement::Assign {
+                place: Place::Local(value),
+                rvalue: Rvalue::Use(const_i32(incoming)),
+            }],
+            terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+        });
+    }
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(value))),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::I32,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+    let facts = RangeFacts::new(&function);
+    let Some(join_state) = facts.in_state(BasicBlockId::from_raw(3)) else {
+        panic!("missing joined maybe-zero state");
+    };
+
+    assert!(!join_state.proves_nonzero(&copy_local(value)));
+}
+
+#[test]
+fn range_state_zero_init_kills_copy_equivalence_before_branch_refinement() {
+    let source = LocalId::from_raw(0);
+    let overwritten = LocalId::from_raw(1);
+    let mut state = RangeState::unknown(2);
+    state.transfer_statement(&Statement::Assign {
+        place: Place::Local(overwritten),
+        rvalue: Rvalue::Use(copy_local(source)),
+    });
+    state.transfer_statement(&Statement::ZeroInit {
+        place: Place::Local(overwritten),
+        elements: 1,
+        element: ScalarType::I32,
+    });
+
+    assert_eq!(state.local_fact(overwritten), IntRangeFact::exact(0));
+    assert_eq!(state.local_fact(source), IntRangeFact::Unknown);
+    assert!(!state.proves_nonzero(&copy_local(source)));
+}
+
+#[test]
+fn evaluation_facts_discard_dynamic_division_when_divisor_is_proven_positive() {
+    let mut locals = Arena::new();
+    let dividend = push_local(&mut locals, "dividend", MirType::I32, None);
+    let divisor = push_local(&mut locals, "divisor", MirType::I32, None);
+    let positive = push_local(&mut locals, "positive", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(positive),
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::Gt,
+                lhs: copy_local(divisor),
+                rhs: const_i32(0),
+                ty: ScalarType::I32,
+            },
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(positive),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::Void,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+    let facts = RangeFacts::new(&function);
+    let Some(positive_state) = facts.in_state(BasicBlockId::from_raw(1)) else {
+        panic!("missing positive divisor state");
+    };
+    let division = Rvalue::Binary {
+        op: MirBinaryOp::Div,
+        lhs: copy_local(dividend),
+        rhs: copy_local(divisor),
+        ty: ScalarType::I32,
+    };
+
+    assert_eq!(
+        EvaluationFacts::new(Some(positive_state)).can_discard(&division),
+        EvaluationProof::Proven
+    );
+}
+
+#[test]
+fn evaluation_facts_do_not_discard_dynamic_division_when_divisor_can_be_zero() {
+    let dividend = LocalId::from_raw(0);
+    let divisor = LocalId::from_raw(1);
+    let mut state = RangeState::unknown(2);
+    state.transfer_statement(&Statement::Assign {
+        place: Place::Local(divisor),
+        rvalue: Rvalue::Use(const_i32(0)),
+    });
+    let division = Rvalue::Binary {
+        op: MirBinaryOp::Div,
+        lhs: copy_local(dividend),
+        rhs: copy_local(divisor),
+        ty: ScalarType::I32,
+    };
+
+    assert_eq!(
+        EvaluationFacts::new(Some(&state)).can_discard(&division),
+        EvaluationProof::Unknown
+    );
+}
+
+#[test]
+fn evaluation_facts_do_not_discard_dynamic_division_when_min_by_minus_one_is_possible() {
+    let dividend = LocalId::from_raw(0);
+    let divisor = LocalId::from_raw(1);
+    let mut state = RangeState::unknown(2);
+    state.transfer_statement(&Statement::Assign {
+        place: Place::Local(dividend),
+        rvalue: Rvalue::Use(const_i32(i32::MIN)),
+    });
+    state.transfer_statement(&Statement::Assign {
+        place: Place::Local(divisor),
+        rvalue: Rvalue::Use(const_i32(-1)),
+    });
+    let division = Rvalue::Binary {
+        op: MirBinaryOp::Div,
+        lhs: copy_local(dividend),
+        rhs: copy_local(divisor),
+        ty: ScalarType::I32,
+    };
+
+    assert_eq!(
+        EvaluationFacts::new(Some(&state)).can_discard(&division),
+        EvaluationProof::Unknown
+    );
+}
+
+#[test]
+fn evaluation_facts_discard_dynamic_remainder_when_min_by_minus_one_is_excluded() {
+    let mut locals = Arena::new();
+    let dividend = push_local(&mut locals, "dividend", MirType::I32, None);
+    let not_min = push_local(&mut locals, "not_min", MirType::I32, None);
+    let divisor = push_local(&mut locals, "divisor", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(divisor),
+                rvalue: Rvalue::Use(const_i32(-1)),
+            },
+            Statement::Assign {
+                place: Place::Local(not_min),
+                rvalue: Rvalue::Binary {
+                    op: MirBinaryOp::Gt,
+                    lhs: copy_local(dividend),
+                    rhs: const_i32(i32::MIN),
+                    ty: ScalarType::I32,
+                },
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(not_min),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::Void,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+    let facts = RangeFacts::new(&function);
+    let Some(non_min_state) = facts.in_state(BasicBlockId::from_raw(1)) else {
+        panic!("missing non-min dividend state");
+    };
+    let remainder = Rvalue::Binary {
+        op: MirBinaryOp::Rem,
+        lhs: copy_local(dividend),
+        rhs: copy_local(divisor),
+        ty: ScalarType::I32,
+    };
+
+    assert_eq!(
+        EvaluationFacts::new(Some(non_min_state)).can_discard(&remainder),
+        EvaluationProof::Proven
+    );
+}
+
+#[test]
+fn range_facts_prove_dynamic_shift_amount_after_lower_and_upper_bounds() {
+    let mut locals = Arena::new();
+    let amount = push_local(&mut locals, "amount", MirType::I32, None);
+    let nonnegative = push_local(&mut locals, "nonnegative", MirType::I32, None);
+    let below_width = push_local(&mut locals, "below_width", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(nonnegative),
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::Ge,
+                lhs: copy_local(amount),
+                rhs: const_i32(0),
+                ty: ScalarType::I32,
+            },
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(nonnegative),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(below_width),
+            rvalue: Rvalue::Binary {
+                op: MirBinaryOp::Lt,
+                lhs: copy_local(amount),
+                rhs: const_i32(32),
+                ty: ScalarType::I32,
+            },
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(below_width),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::Void,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+    let facts = RangeFacts::new(&function);
+    let Some(valid_state) = facts.in_state(BasicBlockId::from_raw(2)) else {
+        panic!("missing valid shift amount state");
+    };
+
+    assert!(valid_state.proves_valid_shift(&copy_local(amount)));
+}
+
+#[test]
+fn evaluation_facts_discard_dynamic_shift_when_amount_is_proven_valid() {
+    let value = LocalId::from_raw(0);
+    let amount = LocalId::from_raw(1);
+    let mut state = RangeState::unknown(2);
+    state.transfer_statement(&Statement::Assign {
+        place: Place::Local(amount),
+        rvalue: Rvalue::Use(const_i32(31)),
+    });
+    let shift = Rvalue::Binary {
+        op: MirBinaryOp::Shl,
+        lhs: copy_local(value),
+        rhs: copy_local(amount),
+        ty: ScalarType::I32,
+    };
+
+    assert_eq!(
+        EvaluationFacts::new(Some(&state)).can_discard(&shift),
+        EvaluationProof::Proven
+    );
+}
+
+#[test]
+fn range_state_proves_valid_shift_only_for_zero_through_thirty_one() {
+    for (amount, valid) in [(-1, false), (0, true), (31, true), (32, false)] {
+        let local = LocalId::from_raw(0);
+        let mut state = RangeState::unknown(1);
+        state.transfer_statement(&Statement::Assign {
+            place: Place::Local(local),
+            rvalue: Rvalue::Use(const_i32(amount)),
+        });
+
+        assert_eq!(
+            state.proves_valid_shift(&copy_local(local)),
+            valid,
+            "unexpected valid-shift proof for amount {amount}"
+        );
+    }
+}
+
+#[test]
+fn evaluation_facts_do_not_discard_dynamic_shift_when_amount_is_out_of_range() {
+    let value = LocalId::from_raw(0);
+    let amount = LocalId::from_raw(1);
+    let mut state = RangeState::unknown(2);
+    state.transfer_statement(&Statement::Assign {
+        place: Place::Local(amount),
+        rvalue: Rvalue::Use(const_i32(32)),
+    });
+    let shift = Rvalue::Binary {
+        op: MirBinaryOp::Shr,
+        lhs: copy_local(value),
+        rhs: copy_local(amount),
+        ty: ScalarType::I32,
+    };
+
+    assert_eq!(
+        EvaluationFacts::new(Some(&state)).can_discard(&shift),
+        EvaluationProof::Unknown
     );
 }
 

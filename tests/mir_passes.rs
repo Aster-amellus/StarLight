@@ -9020,6 +9020,132 @@ fn scalar_canonicalization_removes_redundant_bool_ne_zero() {
 }
 
 #[test]
+fn scalar_canonicalization_rewrites_bool_ne_zero_across_cfg_join() {
+    let mut locals = Arena::new();
+    let input = push_i32_local(&mut locals, "input");
+    let condition = push_i32_local(&mut locals, "condition");
+    let flag = push_i32_local(&mut locals, "flag");
+    let normalized = push_temp_i32_local(&mut locals, "normalized");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(input),
+                rvalue: Rvalue::Load(Place::Global(SymbolId::from_raw(1))),
+            },
+            Statement::Assign {
+                place: Place::Local(condition),
+                rvalue: binary_i32(MirBinaryOp::Ne, copy_local(input), const_i32(0)),
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(condition),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(flag, 0)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(flag, 1)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(normalized),
+            rvalue: binary_i32(MirBinaryOp::Ne, copy_local(flag), const_i32(0)),
+        }],
+        terminator: Terminator::Return(Some(copy_local(normalized))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    program.globals = vec![i32_global(SymbolId::from_raw(1))];
+    let mut pass = ScalarCanonicalization;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        ctx.stats.counter("scalar-canonicalization", "bool_ne_zero"),
+        1
+    );
+    assert_eq!(
+        test_block(&program.functions[0], 3).statements[0],
+        Statement::Assign {
+            place: Place::Local(normalized),
+            rvalue: Rvalue::Use(copy_local(flag)),
+        }
+    );
+}
+
+#[test]
+fn scalar_canonicalization_does_not_rewrite_bool_ne_zero_when_join_can_be_two() {
+    let mut locals = Arena::new();
+    let input = push_i32_local(&mut locals, "input");
+    let condition = push_i32_local(&mut locals, "condition");
+    let flag = push_i32_local(&mut locals, "flag");
+    let normalized = push_temp_i32_local(&mut locals, "normalized");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(input),
+                rvalue: Rvalue::Load(Place::Global(SymbolId::from_raw(1))),
+            },
+            Statement::Assign {
+                place: Place::Local(condition),
+                rvalue: binary_i32(MirBinaryOp::Ne, copy_local(input), const_i32(0)),
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(condition),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(flag, 0)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(flag, 2)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(normalized),
+            rvalue: binary_i32(MirBinaryOp::Ne, copy_local(flag), const_i32(0)),
+        }],
+        terminator: Terminator::Return(Some(copy_local(normalized))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    program.globals = vec![i32_global(SymbolId::from_raw(1))];
+    let mut pass = ScalarCanonicalization;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        ctx.stats.counter("scalar-canonicalization", "bool_ne_zero"),
+        0
+    );
+    assert_eq!(
+        test_block(&program.functions[0], 3).statements[0],
+        Statement::Assign {
+            place: Place::Local(normalized),
+            rvalue: binary_i32(MirBinaryOp::Ne, copy_local(flag), const_i32(0)),
+        }
+    );
+}
+
+#[test]
 fn copy_prop_rewrites_copy_chain_across_unrelated_store() {
     let mut locals = Arena::new();
     let x = push_i32_local(&mut locals, "x");
@@ -14317,30 +14443,143 @@ fn dead_store_elim_does_not_merge_static_zero_init_ranges() {
 }
 
 #[test]
-fn dead_store_elim_keeps_overwritten_assignment_with_dynamic_division() {
+fn dead_store_elim_removes_overwritten_range_proven_division() {
     let mut locals = Arena::new();
-    let divisor = push_i32_local(&mut locals, "divisor");
-    let x = push_i32_local(&mut locals, "x");
-    let statements = vec![
-        Statement::Assign {
-            place: Place::Local(x),
-            rvalue: binary_i32(MirBinaryOp::Div, const_i32(1), copy_local(divisor)),
-        },
-        assign_i32(x, 2),
-    ];
+    let numerator = push_i32_local(&mut locals, "numerator");
+    let divisor_value = push_i32_local(&mut locals, "divisor_value");
+    let condition = push_i32_local(&mut locals, "condition");
+    let result = push_i32_local(&mut locals, "result");
     let mut blocks = Arena::new();
+
     blocks.push(BasicBlock {
-        statements: statements.clone(),
-        terminator: Terminator::Return(Some(copy_local(x))),
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(numerator),
+                rvalue: Rvalue::Load(Place::Global(SymbolId::from_raw(1))),
+            },
+            Statement::Assign {
+                place: Place::Local(divisor_value),
+                rvalue: Rvalue::Load(Place::Global(SymbolId::from_raw(2))),
+            },
+            Statement::Assign {
+                place: Place::Local(condition),
+                rvalue: binary_i32(MirBinaryOp::Gt, copy_local(divisor_value), const_i32(0)),
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(condition),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(result),
+                rvalue: binary_i32(
+                    MirBinaryOp::Div,
+                    copy_local(numerator),
+                    copy_local(divisor_value),
+                ),
+            },
+            assign_i32(result, 2),
+        ],
+        terminator: Terminator::Return(Some(copy_local(result))),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(const_i32(0))),
     });
 
     let mut program = program_with_main(locals, blocks);
+    program.globals = vec![
+        i32_global(SymbolId::from_raw(1)),
+        i32_global(SymbolId::from_raw(2)),
+    ];
     let mut pass = DeadStoreElim;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
 
-    assert_eq!(test_block(&program.functions[0], 0).statements, statements);
+    assert_eq!(
+        test_block(&program.functions[0], 1).statements,
+        vec![assign_i32(result, 2)]
+    );
+}
+
+#[test]
+fn dead_store_elim_keeps_overwritten_division_when_divisor_may_be_negative_one() {
+    let mut locals = Arena::new();
+    let numerator = push_i32_local(&mut locals, "numerator");
+    let divisor_value = push_i32_local(&mut locals, "divisor_value");
+    let condition = push_i32_local(&mut locals, "condition");
+    let result = push_i32_local(&mut locals, "result");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(numerator),
+                rvalue: Rvalue::Load(Place::Global(SymbolId::from_raw(1))),
+            },
+            Statement::Assign {
+                place: Place::Local(divisor_value),
+                rvalue: Rvalue::Load(Place::Global(SymbolId::from_raw(2))),
+            },
+            Statement::Assign {
+                place: Place::Local(condition),
+                rvalue: binary_i32(MirBinaryOp::Lt, copy_local(divisor_value), const_i32(0)),
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(condition),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(result),
+                rvalue: binary_i32(
+                    MirBinaryOp::Div,
+                    copy_local(numerator),
+                    copy_local(divisor_value),
+                ),
+            },
+            assign_i32(result, 2),
+        ],
+        terminator: Terminator::Return(Some(copy_local(result))),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(const_i32(0))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    program.globals = vec![
+        i32_global(SymbolId::from_raw(1)),
+        i32_global(SymbolId::from_raw(2)),
+    ];
+    let mut pass = DeadStoreElim;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        test_block(&program.functions[0], 1).statements,
+        vec![
+            Statement::Assign {
+                place: Place::Local(result),
+                rvalue: binary_i32(
+                    MirBinaryOp::Div,
+                    copy_local(numerator),
+                    copy_local(divisor_value),
+                ),
+            },
+            assign_i32(result, 2),
+        ]
+    );
 }
 
 #[test]
@@ -15090,49 +15329,131 @@ fn dead_temp_elim_removes_transitively_unused_temp_assignments() {
 }
 
 #[test]
-fn dead_temp_elim_keeps_unused_potentially_trapping_division() {
+fn dead_temp_elim_removes_unused_range_proven_division() {
     let mut locals = Arena::new();
-    let divisor = push_i32_local(&mut locals, "divisor");
+    let numerator = push_i32_local(&mut locals, "numerator");
+    let divisor_value = push_i32_local(&mut locals, "divisor_value");
+    let condition = push_i32_local(&mut locals, "condition");
     let quotient = push_temp_i32_local(&mut locals, "quotient");
     let mut blocks = Arena::new();
-    let division = Statement::Assign {
-        place: Place::Local(quotient),
-        rvalue: binary_i32(MirBinaryOp::Div, const_i32(1), copy_local(divisor)),
-    };
+
     blocks.push(BasicBlock {
-        statements: vec![division.clone()],
-        terminator: Terminator::Return(Some(const_i32(0))),
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(numerator),
+                rvalue: Rvalue::Load(Place::Global(SymbolId::from_raw(1))),
+            },
+            Statement::Assign {
+                place: Place::Local(divisor_value),
+                rvalue: Rvalue::Load(Place::Global(SymbolId::from_raw(2))),
+            },
+            Statement::Assign {
+                place: Place::Local(condition),
+                rvalue: binary_i32(MirBinaryOp::Gt, copy_local(divisor_value), const_i32(0)),
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(condition),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(1),
+        },
     });
-
-    let mut program = program_with_main(locals, blocks);
-    let mut pass = DeadTempElim;
-    if let Err(err) = pass.run(&mut program) {
-        panic!("{err}");
-    }
-
-    assert_eq!(test_block(&program.functions[0], 0).statements, [division]);
-}
-
-#[test]
-fn dead_temp_elim_removes_unused_proven_total_division() {
-    let mut locals = Arena::new();
-    let quotient = push_temp_i32_local(&mut locals, "quotient");
-    let mut blocks = Arena::new();
     blocks.push(BasicBlock {
         statements: vec![Statement::Assign {
             place: Place::Local(quotient),
-            rvalue: binary_i32(MirBinaryOp::Div, const_i32(9), const_i32(3)),
+            rvalue: binary_i32(
+                MirBinaryOp::Div,
+                copy_local(numerator),
+                copy_local(divisor_value),
+            ),
         }],
+        terminator: Terminator::Return(Some(const_i32(0))),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
         terminator: Terminator::Return(Some(const_i32(0))),
     });
 
     let mut program = program_with_main(locals, blocks);
+    program.globals = vec![
+        i32_global(SymbolId::from_raw(1)),
+        i32_global(SymbolId::from_raw(2)),
+    ];
     let mut pass = DeadTempElim;
     if let Err(err) = pass.run(&mut program) {
         panic!("{err}");
     }
 
-    assert!(test_block(&program.functions[0], 0).statements.is_empty());
+    assert!(test_block(&program.functions[0], 1).statements.is_empty());
+}
+
+#[test]
+fn dead_temp_elim_keeps_unused_division_when_divisor_may_be_zero() {
+    let mut locals = Arena::new();
+    let numerator = push_i32_local(&mut locals, "numerator");
+    let divisor_value = push_i32_local(&mut locals, "divisor_value");
+    let condition = push_i32_local(&mut locals, "condition");
+    let quotient = push_temp_i32_local(&mut locals, "quotient");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(numerator),
+                rvalue: Rvalue::Load(Place::Global(SymbolId::from_raw(1))),
+            },
+            Statement::Assign {
+                place: Place::Local(divisor_value),
+                rvalue: Rvalue::Load(Place::Global(SymbolId::from_raw(2))),
+            },
+            Statement::Assign {
+                place: Place::Local(condition),
+                rvalue: binary_i32(MirBinaryOp::Ge, copy_local(divisor_value), const_i32(0)),
+            },
+        ],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(condition),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(quotient),
+            rvalue: binary_i32(
+                MirBinaryOp::Div,
+                copy_local(numerator),
+                copy_local(divisor_value),
+            ),
+        }],
+        terminator: Terminator::Return(Some(const_i32(0))),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(const_i32(0))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    program.globals = vec![
+        i32_global(SymbolId::from_raw(1)),
+        i32_global(SymbolId::from_raw(2)),
+    ];
+    let mut pass = DeadTempElim;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        test_block(&program.functions[0], 1).statements,
+        vec![Statement::Assign {
+            place: Place::Local(quotient),
+            rvalue: binary_i32(
+                MirBinaryOp::Div,
+                copy_local(numerator),
+                copy_local(divisor_value),
+            ),
+        }]
+    );
 }
 
 #[test]

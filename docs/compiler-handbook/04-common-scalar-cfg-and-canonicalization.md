@@ -1035,7 +1035,7 @@ r = f(1);\quad i = 0
 | `scalar-canonicalization` | `src/mir/passes/scalar_canonicalization.rs` | `engine::run_function`、`rewrite_rvalue`、`enabled_rules` |
 | 算术规则 | `src/mir/passes/scalar_canonicalization/arithmetic.rs` | `mul_pow2_to_shl`、`div_one`、`rem_one` |
 | 按位规则 | `src/mir/passes/scalar_canonicalization/bitwise.rs` | `shl_const_chain`、`bitand_const_chain`、`xor_from_or_and_not` |
-| 布尔规则 | `src/mir/passes/scalar_canonicalization/boolean.rs` | `range_proven_comparison`、`bool_ne_zero`、`operand_is_bool` |
+| 布尔规则 | `src/mir/passes/scalar_canonicalization/boolean.rs` | `range_proven_comparison`、`bool_ne_zero`、共享 `RangeState::proves_boolean` |
 | 整除规则 | `src/mir/passes/scalar_canonicalization/divisibility.rs` | `nonnegative_rem_pow2_to_bitand`、`nonnegative_div_pow2_to_shr`、`exact_div_pow2_to_shr` |
 | 线性规则 | `src/mir/passes/scalar_canonicalization/linear.rs` | `LinearExpr`、`linear_i32_const` |
 | `copy-propagation` | `src/mir/passes/copy_prop.rs` | `propagate_block`、`rewrite_operand`、`canonicalize_address_of_deref` |

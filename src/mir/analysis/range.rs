@@ -50,6 +50,18 @@ impl IntRangeFact {
         matches!(self, Self::Range { min, .. } if min >= 0)
     }
 
+    pub fn is_boolean(self) -> bool {
+        matches!(self, Self::Range { min, max } if min >= 0 && max <= 1)
+    }
+
+    pub fn excludes(self, value: i32) -> bool {
+        matches!(self, Self::Range { min, max } if value < min || value > max)
+    }
+
+    pub fn is_within(self, lower: i32, upper: i32) -> bool {
+        matches!(self, Self::Range { min, max } if lower <= min && max <= upper)
+    }
+
     pub fn contains_zero(self) -> bool {
         match self {
             Self::Unknown => true,
@@ -93,6 +105,19 @@ pub struct RangeState {
     // assigned scalar facts, which keeps both lattices sound without killing
     // every unrelated local at each memory write.
     trackable_locals: Vec<bool>,
+    // Independent nonzero lattice. Interval join deliberately drops
+    // disjoint ranges, but totality still needs to know that zero is excluded
+    // on every incoming path (for example, exact 1 versus exact 2).
+    known_nonzero: Vec<bool>,
+    // Independent canonical-boolean lattice. Keeping this separate from the
+    // interval join preserves loop-range convergence while still proving that
+    // every incoming value is in `{0, 1}`.
+    known_boolean: Vec<bool>,
+    // `copy_sources[x] = Some(y)` proves that the current scalar values of x
+    // and y are equal. Definitions break every relation that reaches the
+    // redefined local; CFG joins retain a relation only when every incoming
+    // state proves the same source.
+    copy_sources: Vec<Option<LocalId>>,
 }
 
 impl RangeState {
@@ -106,6 +131,9 @@ impl RangeState {
             locals: vec![IntRangeFact::Unknown; local_count],
             guaranteed_low_zero_bits: vec![0; local_count],
             trackable_locals,
+            known_nonzero: vec![false; local_count],
+            known_boolean: vec![false; local_count],
+            copy_sources: vec![None; local_count],
         }
     }
 
@@ -130,6 +158,93 @@ impl RangeState {
 
     pub fn operand_is_nonnegative(&self, operand: &Operand) -> bool {
         self.operand_fact(operand).is_nonnegative()
+    }
+
+    /// Proves that every value reaching this point belongs to the canonical
+    /// MIR boolean domain `{0, 1}`. Consuming operands are never reusable facts.
+    pub fn proves_boolean(&self, operand: &Operand) -> bool {
+        if matches!(operand, Operand::Move(_)) {
+            return false;
+        }
+        match operand {
+            Operand::Const(ConstValue::I32(value)) => matches!(value, 0 | 1),
+            Operand::Copy(place) => match place.as_ref() {
+                Place::Local(local) if self.local_is_trackable(*local) => {
+                    self.known_boolean
+                        .get(local.raw() as usize)
+                        .copied()
+                        .unwrap_or(false)
+                        || self.local_fact(*local).is_boolean()
+                }
+                Place::Local(_) | Place::Global(_) | Place::Deref(_) | Place::Index { .. } => false,
+            },
+            Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => false,
+        }
+    }
+
+    /// Proves that evaluating an i32 divisor cannot encounter zero.
+    pub fn proves_nonzero(&self, operand: &Operand) -> bool {
+        if matches!(operand, Operand::Move(_)) {
+            return false;
+        }
+        match operand {
+            Operand::Const(ConstValue::I32(value)) => *value != 0,
+            Operand::Copy(place) => match place.as_ref() {
+                Place::Local(local) if self.local_is_trackable(*local) => {
+                    self.known_nonzero
+                        .get(local.raw() as usize)
+                        .copied()
+                        .unwrap_or(false)
+                        || self.local_fact(*local).excludes(0)
+                }
+                Place::Local(_) | Place::Global(_) | Place::Deref(_) | Place::Index { .. } => false,
+            },
+            Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => false,
+        }
+    }
+
+    /// Proves that every dynamic i32 shift amount is accepted by MIR's scalar
+    /// execution contract rather than relying on target instruction masking.
+    pub fn proves_valid_shift(&self, operand: &Operand) -> bool {
+        !matches!(operand, Operand::Move(_)) && self.operand_fact(operand).is_within(0, 31)
+    }
+
+    /// Proves totality for one partial i32 binary operation at this point.
+    ///
+    /// Division and remainder reject zero and also reject the sole signed
+    /// overflow pair `i32::MIN / -1`. Shifts require the complete RHS range to
+    /// lie in `0..32`. All unsupported or Move-bearing inputs are Unknown.
+    pub fn proves_i32_operation_total(
+        &self,
+        op: MirBinaryOp,
+        lhs: &Operand,
+        rhs: &Operand,
+    ) -> bool {
+        if matches!(lhs, Operand::Move(_)) || matches!(rhs, Operand::Move(_)) {
+            return false;
+        }
+        match op {
+            MirBinaryOp::Div | MirBinaryOp::Rem => {
+                self.proves_nonzero(rhs)
+                    && (self.operand_fact(rhs).excludes(-1)
+                        || self.operand_fact(lhs).excludes(i32::MIN))
+            }
+            MirBinaryOp::Shl | MirBinaryOp::Shr => self.proves_valid_shift(rhs),
+            MirBinaryOp::Or
+            | MirBinaryOp::And
+            | MirBinaryOp::Eq
+            | MirBinaryOp::Ne
+            | MirBinaryOp::Lt
+            | MirBinaryOp::Le
+            | MirBinaryOp::Gt
+            | MirBinaryOp::Ge
+            | MirBinaryOp::Add
+            | MirBinaryOp::Sub
+            | MirBinaryOp::Mul
+            | MirBinaryOp::BitAnd
+            | MirBinaryOp::BitOr
+            | MirBinaryOp::BitXor => true,
+        }
     }
 
     /// Proves one exact i32 add, subtract, or multiply at this state.
@@ -197,15 +312,49 @@ impl RangeState {
                 if let Rvalue::AddressOf(addressed) = rvalue {
                     self.retire_address_taken_place(addressed);
                 }
+                let copy_source = match rvalue {
+                    Rvalue::Use(Operand::Copy(source)) => match source.as_ref() {
+                        Place::Local(source) if self.local_is_trackable(*source) => Some(*source),
+                        Place::Local(_)
+                        | Place::Global(_)
+                        | Place::Deref(_)
+                        | Place::Index { .. } => None,
+                    },
+                    Rvalue::Use(Operand::Const(_) | Operand::Move(_))
+                    | Rvalue::Unary { .. }
+                    | Rvalue::Binary { .. }
+                    | Rvalue::Cast { .. }
+                    | Rvalue::AddressOf(_)
+                    | Rvalue::Load(_) => None,
+                };
                 let low_zero_bits = self.rvalue_guaranteed_low_zero_bits(rvalue);
-                self.update_place(place, self.rvalue_fact(rvalue));
+                let fact = self.rvalue_fact(rvalue);
+                let nonzero = match rvalue {
+                    Rvalue::Use(operand) => self.proves_nonzero(operand),
+                    Rvalue::Unary { .. }
+                    | Rvalue::Binary { .. }
+                    | Rvalue::Cast { .. }
+                    | Rvalue::AddressOf(_)
+                    | Rvalue::Load(_) => fact.excludes(0),
+                };
+                let boolean = self.rvalue_is_boolean(rvalue, fact);
+                self.update_place(place, fact);
                 self.update_low_zero_bits(place, low_zero_bits);
+                self.update_nonzero(place, nonzero);
+                self.update_boolean(place, boolean);
+                if let (Place::Local(local), Some(source)) = (place, copy_source) {
+                    if local != &source && self.local_is_trackable(*local) {
+                        self.copy_sources[local.raw() as usize] = Some(source);
+                    }
+                }
             }
             Statement::Store { .. } => {}
             Statement::ZeroInit { place, .. } => {
                 self.retire_projected_write_base(place);
                 self.update_place(place, IntRangeFact::exact(0));
                 self.update_low_zero_bits(place, 32);
+                self.update_nonzero(place, false);
+                self.update_boolean(place, true);
             }
         }
     }
@@ -218,6 +367,8 @@ impl RangeState {
             self.retire_projected_write_base(destination);
             self.update_place(destination, IntRangeFact::Unknown);
             self.update_low_zero_bits(destination, 0);
+            self.update_nonzero(destination, false);
+            self.update_boolean(destination, false);
         }
     }
 
@@ -255,6 +406,31 @@ impl RangeState {
                 changed = true;
             }
         }
+        for (current, incoming) in self
+            .known_nonzero
+            .iter_mut()
+            .zip(incoming.known_nonzero.iter().copied())
+        {
+            // Nonzero is proved at a join only when every incoming path
+            // excludes zero.
+            let next = *current && incoming;
+            if next != *current {
+                *current = next;
+                changed = true;
+            }
+        }
+        for (current, incoming) in self
+            .known_boolean
+            .iter_mut()
+            .zip(incoming.known_boolean.iter().copied())
+        {
+            // Boolean is a must fact: every incoming path must prove it.
+            let next = *current && incoming;
+            if next != *current {
+                *current = next;
+                changed = true;
+            }
+        }
         for index in 0..self.trackable_locals.len() {
             let incoming_trackable = incoming
                 .trackable_locals
@@ -270,6 +446,36 @@ impl RangeState {
                 if let Some(low_zero_bits) = self.guaranteed_low_zero_bits.get_mut(index) {
                     *low_zero_bits = 0;
                 }
+                if let Some(nonzero) = self.known_nonzero.get_mut(index) {
+                    *nonzero = false;
+                }
+                if let Some(boolean) = self.known_boolean.get_mut(index) {
+                    *boolean = false;
+                }
+                changed = true;
+            }
+        }
+        let trackable_locals = &self.trackable_locals;
+        let incoming_trackable_locals = &incoming.trackable_locals;
+        for (index, current_source) in self.copy_sources.iter_mut().enumerate() {
+            let incoming_source = incoming.copy_sources.get(index).copied().flatten();
+            let next = if *current_source == incoming_source
+                && incoming_source.is_none_or(|source| {
+                    trackable_locals
+                        .get(source.raw() as usize)
+                        .copied()
+                        .unwrap_or(false)
+                        && incoming_trackable_locals
+                            .get(source.raw() as usize)
+                            .copied()
+                            .unwrap_or(false)
+                }) {
+                *current_source
+            } else {
+                None
+            };
+            if next != *current_source {
+                *current_source = next;
                 changed = true;
             }
         }
@@ -308,10 +514,49 @@ impl RangeState {
         }
     }
 
+    fn rvalue_is_boolean(&self, rvalue: &Rvalue, fact: IntRangeFact) -> bool {
+        if fact.is_boolean() {
+            return true;
+        }
+        match rvalue {
+            Rvalue::Use(operand) => self.proves_boolean(operand),
+            Rvalue::Unary {
+                op: MirUnaryOp::Not,
+                ..
+            }
+            | Rvalue::Binary {
+                op:
+                    MirBinaryOp::Or
+                    | MirBinaryOp::And
+                    | MirBinaryOp::Eq
+                    | MirBinaryOp::Ne
+                    | MirBinaryOp::Lt
+                    | MirBinaryOp::Le
+                    | MirBinaryOp::Gt
+                    | MirBinaryOp::Ge,
+                ..
+            } => true,
+            Rvalue::Binary {
+                op: MirBinaryOp::BitAnd | MirBinaryOp::BitOr | MirBinaryOp::BitXor,
+                lhs,
+                rhs,
+                ..
+            } => self.proves_boolean(lhs) && self.proves_boolean(rhs),
+            Rvalue::Unary { .. }
+            | Rvalue::Binary { .. }
+            | Rvalue::Cast { .. }
+            | Rvalue::AddressOf(_)
+            | Rvalue::Load(_) => false,
+        }
+    }
+
     fn update_place(&mut self, place: &Place, fact: IntRangeFact) {
         let Place::Local(local) = place else {
             return;
         };
+        // Every direct local definition, including ZeroInit and call
+        // destinations, reaches this single equality-kill boundary.
+        self.break_copy_relations_for_definition(*local);
         if !self.local_is_trackable(*local) {
             return;
         }
@@ -332,6 +577,30 @@ impl RangeState {
         }
     }
 
+    fn update_nonzero(&mut self, place: &Place, nonzero: bool) {
+        let Place::Local(local) = place else {
+            return;
+        };
+        if !self.local_is_trackable(*local) {
+            return;
+        }
+        if let Some(slot) = self.known_nonzero.get_mut(local.raw() as usize) {
+            *slot = nonzero;
+        }
+    }
+
+    fn update_boolean(&mut self, place: &Place, boolean: bool) {
+        let Place::Local(local) = place else {
+            return;
+        };
+        if !self.local_is_trackable(*local) {
+            return;
+        }
+        if let Some(slot) = self.known_boolean.get_mut(local.raw() as usize) {
+            *slot = boolean;
+        }
+    }
+
     fn mark_local_low_zero_bits(&mut self, local: LocalId, low_zero_bits: u8) {
         if !self.local_is_trackable(local) {
             return;
@@ -341,12 +610,31 @@ impl RangeState {
         }
     }
 
+    fn mark_local_nonzero(&mut self, local: LocalId) {
+        let Some(root) = self.copy_root(local) else {
+            return;
+        };
+        for index in 0..self.known_nonzero.len() {
+            let candidate = LocalId::from_raw(index as u32);
+            if self.copy_root(candidate) == Some(root) {
+                self.known_nonzero[index] = true;
+            }
+        }
+    }
+
     fn intersect_local(&mut self, local: LocalId, min: i32, max: i32) {
         if !self.local_is_trackable(local) {
             return;
         }
-        if let Some(slot) = self.locals.get_mut(local.raw() as usize) {
-            *slot = slot.intersect(min, max);
+        let Some(root) = self.copy_root(local) else {
+            return;
+        };
+        for index in 0..self.locals.len() {
+            let candidate = LocalId::from_raw(index as u32);
+            if self.copy_root(candidate) == Some(root) {
+                self.locals[index] = self.locals[index].intersect(min, max);
+                self.known_nonzero[index] = self.locals[index].excludes(0);
+            }
         }
     }
 
@@ -372,6 +660,7 @@ impl RangeState {
     }
 
     fn retire_local(&mut self, local: LocalId) {
+        self.break_copy_relations_for_definition(local);
         let index = local.raw() as usize;
         if let Some(trackable) = self.trackable_locals.get_mut(index) {
             *trackable = false;
@@ -381,6 +670,62 @@ impl RangeState {
         }
         if let Some(low_zero_bits) = self.guaranteed_low_zero_bits.get_mut(index) {
             *low_zero_bits = 0;
+        }
+        if let Some(nonzero) = self.known_nonzero.get_mut(index) {
+            *nonzero = false;
+        }
+        if let Some(boolean) = self.known_boolean.get_mut(index) {
+            *boolean = false;
+        }
+    }
+
+    fn copy_root(&self, local: LocalId) -> Option<LocalId> {
+        if !self.local_is_trackable(local) {
+            return None;
+        }
+        let mut current = local;
+        for _ in 0..=self.copy_sources.len() {
+            let source = self
+                .copy_sources
+                .get(current.raw() as usize)
+                .copied()
+                .flatten();
+            let Some(source) = source else {
+                return Some(current);
+            };
+            if !self.local_is_trackable(source) {
+                return None;
+            }
+            current = source;
+        }
+        None
+    }
+
+    fn copy_chain_contains(&self, local: LocalId, target: LocalId) -> bool {
+        let mut current = local;
+        for _ in 0..self.copy_sources.len() {
+            let Some(source) = self
+                .copy_sources
+                .get(current.raw() as usize)
+                .copied()
+                .flatten()
+            else {
+                return false;
+            };
+            if source == target {
+                return true;
+            }
+            current = source;
+        }
+        false
+    }
+
+    fn break_copy_relations_for_definition(&mut self, local: LocalId) {
+        for index in 0..self.copy_sources.len() {
+            let candidate = LocalId::from_raw(index as u32);
+            if candidate == local || self.copy_chain_contains(candidate, local) {
+                self.copy_sources[index] = None;
+            }
         }
     }
 }
@@ -435,10 +780,9 @@ const MAX_RANGE_STATE_CELLS: usize = 1_000_000;
 impl RangeFacts {
     pub fn new(function: &MirFunction) -> Self {
         let state_cells = function.blocks.len().checked_mul(function.locals.len());
-        // Range facts store one composite cell per local and reachable block:
-        // an interval, one low-zero byte, and a packed trackability bit. Keep
-        // the existing cell cap because the interval vector still dominates
-        // memory; the added lattices remain bounded by the same product.
+        // Range facts store a bounded composite state per local and reachable
+        // block. Keep the existing cell cap because every added lattice remains
+        // bounded by the same block-by-local product.
         // Very large generated functions are better handled conservatively
         // than spending seconds building a mostly-unknown state matrix.
         if state_cells.is_none_or(|cells| cells > MAX_RANGE_STATE_CELLS) {
@@ -827,8 +1171,18 @@ fn refine_local_const(
     true_state: &mut RangeState,
 ) {
     match op {
-        MirBinaryOp::Eq => true_state.intersect_local(local, constant, constant),
-        MirBinaryOp::Ne => false_state.intersect_local(local, constant, constant),
+        MirBinaryOp::Eq => {
+            true_state.intersect_local(local, constant, constant);
+            if constant == 0 {
+                false_state.mark_local_nonzero(local);
+            }
+        }
+        MirBinaryOp::Ne => {
+            false_state.intersect_local(local, constant, constant);
+            if constant == 0 {
+                true_state.mark_local_nonzero(local);
+            }
+        }
         MirBinaryOp::Lt => {
             if let Some(max) = constant.checked_sub(1) {
                 true_state.intersect_local(local, i32::MIN, max);
@@ -903,9 +1257,17 @@ fn eval_binary(op: MirBinaryOp, lhs: IntRangeFact, rhs: IntRangeFact) -> IntRang
         MirBinaryOp::Mul => eval_arithmetic(lhs, rhs, |a, b| a * b),
         MirBinaryOp::Div => eval_div(lhs, rhs),
         MirBinaryOp::Rem => eval_rem(lhs, rhs),
-        MirBinaryOp::BitAnd => eval_bitand(lhs, rhs),
+        MirBinaryOp::BitAnd => {
+            if lhs.is_boolean() && rhs.is_boolean() {
+                IntRangeFact::bool()
+            } else {
+                eval_bitand(lhs, rhs)
+            }
+        }
         MirBinaryOp::BitOr | MirBinaryOp::BitXor => {
-            if lhs.is_nonnegative() && rhs.is_nonnegative() {
+            if lhs.is_boolean() && rhs.is_boolean() {
+                IntRangeFact::bool()
+            } else if lhs.is_nonnegative() && rhs.is_nonnegative() {
                 IntRangeFact::Range {
                     min: 0,
                     max: i32::MAX,

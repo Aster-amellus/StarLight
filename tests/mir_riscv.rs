@@ -14,7 +14,9 @@ use starlight_compiler::hir::symbol::SymbolId;
 use starlight_compiler::hir::symbol::SymbolTable;
 use starlight_compiler::hir::types::ScalarType;
 use starlight_compiler::mir::MirType;
-use starlight_compiler::{CompileOptions, build_lir, compile_to_asm};
+use starlight_compiler::{
+    CompileOptions, CompilerDebugOptions, build_lir, compile_to_asm, compile_to_asm_with_debug,
+};
 
 fn lir_asm(source: &str) -> String {
     match compile_to_asm(source, CompileOptions::default()) {
@@ -25,6 +27,17 @@ fn lir_asm(source: &str) -> String {
 
 fn optimized_lir_asm(source: &str) -> String {
     match compile_to_asm(source, CompileOptions { optimize: true }) {
+        Ok(asm) => asm,
+        Err(err) => panic!("{err}"),
+    }
+}
+
+fn optimized_verified_lir_asm(source: &str) -> String {
+    let mut debug = CompilerDebugOptions::default();
+    debug.mir.verify_each = true;
+    debug.verify_ssa = true;
+    debug.verify_lir = true;
+    match compile_to_asm_with_debug(source, CompileOptions { optimize: true }, &debug) {
         Ok(asm) => asm,
         Err(err) => panic!("{err}"),
     }
@@ -5255,6 +5268,13 @@ fn has_large_stack_adjust(asm: &str, op: &str) -> bool {
     })
 }
 
+fn has_nonzero_normalization_sltu(asm: &str) -> bool {
+    asm.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("sltu ") && line.contains(", zero, ")
+    })
+}
+
 fn parse_li_reg_imm(line: &str) -> Option<(&str, i64)> {
     let rest = line.strip_prefix("li ")?;
     let (reg, imm) = rest.split_once(", ")?;
@@ -7841,6 +7861,76 @@ fn materializes_i32_zero_compare_without_subtracting_zero() {
     );
     assert!(ne_asm.contains("\tsltu "), "{ne_asm}");
     assert!(!ne_asm.contains("\tsub "), "{ne_asm}");
+}
+
+#[test]
+fn default_pipeline_removes_unused_dynamic_division_when_branch_proves_positive_divisor() {
+    let asm = optimized_verified_lir_asm(
+        r#"
+        int main() {
+            int value = getint();
+            int divisor = getint();
+            int result = 0;
+            if (divisor > 0) {
+                result = value / divisor;
+                result = 1;
+            }
+            return result;
+        }
+        "#,
+    );
+
+    assert!(
+        !asm.contains("\tdivw "),
+        "a dead division with a branch-proven positive divisor reached final asm:\n{asm}"
+    );
+}
+
+#[test]
+fn default_pipeline_keeps_unused_dynamic_division_when_divisor_may_be_zero() {
+    let asm = optimized_verified_lir_asm(
+        r#"
+        int main() {
+            int value = getint();
+            int divisor = getint();
+            int result = 0;
+            if (divisor >= 0) {
+                result = value / divisor;
+                result = 1;
+            }
+            return result;
+        }
+        "#,
+    );
+
+    assert!(
+        asm.contains("\tdivw "),
+        "a potentially trapping dead division was removed from final asm:\n{asm}"
+    );
+}
+
+#[test]
+fn default_pipeline_removes_redundant_boolean_normalization_after_cfg_join() {
+    let asm = optimized_verified_lir_asm(
+        r#"
+        int main() {
+            int lhs = getint();
+            int rhs = getint();
+            int flag;
+            if (lhs < rhs) {
+                flag = 1;
+            } else {
+                flag = 0;
+            }
+            return flag != 0;
+        }
+        "#,
+    );
+
+    assert!(
+        !has_nonzero_normalization_sltu(&asm),
+        "a {{0,1}} value was normalized again after the CFG join:\n{asm}"
+    );
 }
 
 #[test]

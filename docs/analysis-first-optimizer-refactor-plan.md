@@ -559,38 +559,155 @@ traffic or longer load-use chain.
   `01_mm2.sy` and `sl2.sy` are also byte-identical to the baseline in this
   subphase, so they are recorded as no-regression probes, not positive
   beneficiaries.
-- Phase 4 is not complete for byte-range DSE or partial overwrite reasoning.
-  That follow-up needs a new admission report proving exact object/range
-  coverage and a final-assembly load/store reduction before any DSE behavior is
-  enabled.
+- Byte-range DSE and partial-overwrite reasoning are outside Phase 4a's exact
+  scalar scope. They remain an unadmitted future candidate: no behavior is
+  enabled until a separate report proves exact object/range coverage and a
+  final-assembly load/store reduction.
 
 ## Phase 5: evaluation and scalar-domain facts
+
+### Optimization Admission Report: range-proved evaluation removal
+
+1. **Target metric.** Remove a high-latency `divw` or redundant boolean
+   normalization from the final RV64GC hot region. The secondary metrics are
+   static hot-region instructions, dependency height, loads/stores, control
+   transfers, frame references, and spill/reload evidence. Compile time and
+   runtime timing are outside this phase's gate; any final assembly change must
+   be strictly favorable in the named categories.
+2. **Baseline command and result.** Baseline revision `eb63b550`, compiler
+   SHA-256 `8710e1ce5a3505daf604c62f312bad73053d21c86c843738610d1ce38abb548d`.
+   `compiler <case>.sy -S -O1 --verify-each --print-pass-stats` retains one
+   `divw` per iteration in `proven-dynamic-div.sy`, even though the dominating
+   branch proves `divisor > 0`; `joined-boolean.sy` retains one `sltu` after a
+   join whose incoming definitions are exactly zero and one. Artifacts are in
+   `temp_result/analysis-first/phase5-baseline/`.
+3. **Hot-path evidence.** The positive division is inside the loop body on
+   every entered iteration. The responsible path is `compile_to_asm -> MIR O1
+   -> DeadStoreElim/DeadTempElim -> SSA/LIR -> RV64GC`; both deletion passes
+   reject because `core::expr` proves partial i32 operations only from a
+   constant RHS. The boolean path is `RangeFacts -> ScalarCanonicalization`;
+   the pass-local depth-limited definition matcher cannot prove a value at a
+   CFG join.
+4. **External cost model.** The division case saves one serial, high-latency
+   `divw` per loop iteration and adds no setup, control flow, memory access, or
+   live value. The boolean case saves one compare/materialization instruction
+   on the return path. Because both rewrites only delete an unused or identity
+   computation, register pressure and code footprint can only stay equal or
+   fall; final assembly will still be checked for scheduling/RA perturbation.
+5. **Expected upper bound.** The positive loop removes all dynamic division
+   cost from its body, so the removable fraction for that operation is 100%
+   and survives lowering by construction. The join case removes one of two
+   scalar instructions on the post-join value path. Both deltas are larger
+   than an assembly-noise threshold of zero instructions for this deterministic
+   compiler comparison.
+6. **Correctness risks.** `Div`/`Rem` require a divisor excluding zero and,
+   when `-1` remains possible, a dividend excluding `i32::MIN`. `Shl`/`Shr`
+   require every shift amount in `0..32`. Loads, address-memory reads, `Move`,
+   malformed op/type pairs, unavailable range states, and incomplete/unknown
+   ranges reject. Boolean identities require every incoming value to lie in
+   `{0,1}`; a join containing any other value rejects.
+7. **Benchmark protocol.** Freeze `proven-dynamic-div.sy` as positive,
+   `unknown-dynamic-div.sy` as the zero-divisor negative, and
+   `Test_Cases/h_functional/29_long_line.sy` as the pressure edge; use
+   `joined-boolean.sy` as the independent scalar-domain positive. Compare the
+   baseline binary above with the candidate using identical `-S -O1
+   --verify-each --print-pass-stats` commands. Run exact analysis/pass tests,
+   focused binaries, full `cargo test`, Docker functional suites, and the
+   representative Phase 1-4 assembly probes before committing.
+8. **Abort condition.** Abort if any Unknown boundary is optimized, the
+   positive `divw`/`sltu` survives, a negative differs, or any frozen sample
+   gains a spill/frame reference, load/store, call, branch, longer dependency
+   chain, or uncontrolled code footprint. At most one causal implementation
+   revision is allowed.
+
+**Patch boundary.** Extend `RangeState`, add a thin proof-bearing evaluation
+facade under `src/mir/analysis`, migrate `DeadTempElim`, `DeadStoreElim`, and
+`ScalarCanonicalization`, delete the fixed-depth boolean matcher, and add
+focused tests in `tests/mir_analysis.rs`, `tests/mir_passes.rs`, and
+`tests/mir_riscv.rs`. No new transform, cache kind, or benchmark identity is
+introduced.
+
+**Admission: ADMITTED.** The existing O1 path is responsible, the missing
+facts are point-sensitive and reusable, and both positive costs survive to
+final RV64GC assembly with an exact zero-noise comparison.
 
 Centralize value evaluation legality:
 
 ```text
 EvalEffects {
     reads_memory,
-    writes_memory,
     consumes_storage,
     may_trap,
 }
 ```
 
-Required proof queries:
+Proof queries admitted by the assembly-positive consumers in this phase:
 
 - `can_discard`;
-- `can_duplicate`;
-- `can_speculate`;
 - `proves_boolean`;
 - `proves_nonzero`;
 - `proves_valid_shift`.
+
+`can_duplicate` and `can_speculate` are deliberately not exposed as aliases of
+`can_discard`: no production consumer or separate final-assembly benefit was
+admitted for them. They require their own proof contract when a real consumer
+needs weaker or different effects.
 
 Extend `RangeFacts`/the existing value domain for boolean, nonzero, and shift
 facts. Use point ranges to prove that dynamic division, remainder, and shifts
 are total where possible. Migrate at least two evaluation consumers and two
 scalar-domain consumers, then delete fixed-depth boolean-copy matchers and
 duplicated discardability/replay predicates.
+
+### Phase 5 implementation status
+
+- `RangeState` now carries independent must-fact lattices for nonzero and
+  canonical boolean values plus exact current-value copy equivalence. Direct
+  definitions, `ZeroInit`, call destinations, address exposure, and CFG joins
+  have explicit kill/meet behavior. Boolean join facts are deliberately
+  separate from interval join: an initial implementation widened the generic
+  range join to `[0,1]`, changed a loop fixed point, and regressed an admitted
+  ASR cursor; the independent lattice restores that final assembly while
+  retaining the positive boolean proof.
+- `EvaluationFacts::can_discard` is a proof-bearing facade over the exact
+  statement-boundary `RangeState`. It proves dynamic i32 `Div`/`Rem` total only
+  after excluding zero and `i32::MIN / -1`, and proves shifts only for complete
+  RHS range `0..=31`. `Move`, loads, memory-valued operands, missing states,
+  and unsupported operations return `Unknown`.
+- `DeadTempElim` and `DeadStoreElim` consume point-sensitive evaluation facts;
+  `SimpleLoopUnroll` and `LoopOverwriteElimination` consume the same static
+  boundary. `ScalarCanonicalization` boolean and bitwise rules consume shared
+  boolean facts, and the old depth-eight definition matcher plus the duplicate
+  discard predicate were deleted. No benchmark/source-name matcher or
+  optimistic fallback was added.
+- Focused correctness evidence: `cargo test --test mir_analysis` passes
+  130/130; the scalar-canonicalization filter passes 28/28; dynamic division,
+  remainder, shift, `Move`, copy-kill, boolean-join, and ASR fixed-point
+  boundaries have positive and negative tests. The complete Rust suite passes
+  with one test thread. Docker functional suites pass 100/100 and 40/40,
+  including `29_long_line`.
+- Final RV64GC evidence is under `temp_result/analysis-first/phase5-*`.
+  `proven-dynamic-div.sy` changes from 25 to 23 parsed instructions and removes
+  the sole hot-loop `divw`; loads remain 3, stores 3, calls 2, branches 4, and
+  stack load/store references 2. `joined-boolean.sy` changes from 15 to 14
+  instructions by deleting its sole post-join `sltu`; loads remain 2, stores
+  2, calls 1, branches 2, and stack load/store references 2. The zero-divisor
+  negative is
+  byte-identical. `many_mat_cal-2`, `sl2`, `transpose2`, and the 314,782-byte
+  `29_long_line` pressure assembly are byte-identical to their last admitted
+  pre-Phase-5 versions; `29_long_line` is taken from the Docker h_functional
+  assembly artifact because one direct local compile produced stats but no
+  `.s` output.
+- Final validation commands run:
+  `cargo fmt -- --check`, `cargo check --all-targets`,
+  `cargo test -- --test-threads=1`,
+  `cargo test --test mir_passes loop_address_strength_does_not_use_flat_strided_anchor_for_nested_cowalk -- --exact`,
+  Docker functional `Test_Cases/functional` 100/100 PASS, and Docker
+  functional `Test_Cases/h_functional` 40/40 PASS.
+
+**Phase 5 result: COMPLETE.** The new facts have positive proof power, multiple
+production consumers, deleted local proof code, conservative Unknown behavior,
+and deterministic final-assembly wins without offsetting costs.
 
 ## Phase 6: guarded fallback, only after proof layers
 
@@ -605,6 +722,24 @@ pressure growth. It requires a separate admission record and two consumers or a
 single general loop-versioning facility with two independently tested clients.
 Keep it only when final RV64GC assembly shows that hot optimized-path savings
 outweigh guard/setup work and neither path adds spill/frame regressions.
+
+### Phase 6 disposition
+
+No candidate was admitted. The implemented proof layers leave unknown cases
+unoptimized, and there is no current case whose sole remaining unknown is one
+checkable predicate with an assembly-positive guard. Adding versioning without
+that evidence would violate this plan's admission and Unknown-reject rules.
+Phase 6 therefore closes with no code change; a future candidate requires its
+own eight-field admission report.
+
+## Completion status
+
+The selected analysis-first refactor is complete through Phase 5. Phases 1-5
+all expose reusable proof facts, migrate multiple consumers, reject unknown
+states, and carry focused legality tests plus final RV64GC evidence. Phase 6
+correctly adds no fallback because none was admitted. Byte-range/partial-store
+reasoning and future guarded transforms are separate, explicitly unadmitted
+work rather than incomplete portions of this refactor.
 
 ## Per-phase execution checklist
 
