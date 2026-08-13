@@ -7056,7 +7056,45 @@ fn simple_loop_unroll_preserves_runtime_guard_live_out_on_scalar_loop() {
 }
 
 #[test]
-fn simple_loop_unroll_rejects_address_taken_preheader_constant_bound() {
+fn simple_loop_unroll_accepts_address_taken_unclobbered_bound() {
+    let (mut program, _, _, _) = exact_trip_unroll_candidate_program(5, 0);
+    let function = &mut program.functions[0];
+    let bound = push_i32_local(&mut function.locals, "bound");
+    let bound_address = push_temp_pointer_local(&mut function.locals, "bound.addr");
+    test_block_mut(function, 0).statements.extend([
+        assign_i32(bound, 5),
+        Statement::Assign {
+            place: Place::Local(bound_address),
+            rvalue: Rvalue::AddressOf(Place::Local(bound)),
+        },
+    ]);
+    let Some(Statement::Assign {
+        rvalue: Rvalue::Binary { rhs, .. },
+        ..
+    }) = test_block_mut(function, 1).statements.first_mut()
+    else {
+        panic!("missing counted-loop comparison");
+    };
+    *rhs = copy_local(bound);
+    if let Err(error) = verify_mir_program(&program) {
+        panic!("invalid address-taken stable-bound fixture: {error}");
+    }
+
+    let mut pass = SimpleLoopUnroll;
+    let mut ctx = MirPassContext::default();
+    if let Err(error) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("address-taken stable-bound unroll failed: {error}");
+    }
+
+    assert_eq!(ctx.stats.counter("simple-loop-unroll", "full_unrolls"), 1);
+    assert_eq!(ctx.stats.counter("simple-loop-unroll", "loops_unrolled"), 1);
+    if let Err(error) = verify_mir_program(&program) {
+        panic!("invalid MIR after address-taken stable-bound unroll: {error}");
+    }
+}
+
+#[test]
+fn simple_loop_unroll_rejects_alias_store_clobbered_bound() {
     let (mut program, _, _, _) = exact_trip_unroll_candidate_program(5, 0);
     let function = &mut program.functions[0];
     let bound = push_i32_local(&mut function.locals, "bound");
@@ -14665,6 +14703,63 @@ fn reuse_update_store_address_follows_a_short_scalar_update_chain() {
 }
 
 #[test]
+fn reuse_update_store_address_accepts_address_exposed_index_without_interval_clobber() {
+    let mut locals = Arena::new();
+    let index = push_i32_local(&mut locals, "i");
+    let index_pointer = push_temp_pointer_local(&mut locals, "index_pointer");
+    let value = push_temp_i32_local(&mut locals, "value");
+    let indexed = indexed_global_place(index);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(index_pointer),
+                rvalue: Rvalue::AddressOf(Place::Local(index)),
+            },
+            Statement::Assign {
+                place: Place::Local(value),
+                rvalue: binary_i32(
+                    MirBinaryOp::Add,
+                    Operand::Copy(Box::new(indexed.clone())),
+                    const_i32(1),
+                ),
+            },
+            Statement::Assign {
+                place: indexed.clone(),
+                rvalue: Rvalue::Use(copy_local(value)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(value))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let mut pass = ReuseUpdateStoreAddress;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let addr = LocalId::from_raw(3);
+    let block = test_block(&program.functions[0], 0);
+    assert_eq!(
+        block.statements[1],
+        Statement::Assign {
+            place: Place::Local(addr),
+            rvalue: Rvalue::AddressOf(indexed),
+        },
+        "address exposure alone is not a clobber when stability proves the interval"
+    );
+    assert_eq!(
+        block.statements[3],
+        Statement::Store {
+            address: copy_local(addr),
+            value: copy_local(value),
+            ty: ScalarType::I32,
+        }
+    );
+}
+
+#[test]
 fn reuse_update_store_address_rejects_changed_index_between_load_and_store() {
     let mut locals = Arena::new();
     let index = push_i32_local(&mut locals, "i");
@@ -14701,6 +14796,52 @@ fn reuse_update_store_address_rejects_changed_index_between_load_and_store() {
         test_block(&program.functions[0], 0).statements,
         before,
         "forming the address before an index update would change the stored element"
+    );
+}
+
+#[test]
+fn reuse_update_store_address_rejects_index_written_through_address_between_load_and_store() {
+    let mut locals = Arena::new();
+    let index = push_i32_local(&mut locals, "i");
+    let index_pointer = push_temp_pointer_local(&mut locals, "index_pointer");
+    let value = push_temp_i32_local(&mut locals, "value");
+    let indexed = indexed_global_place(index);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(index_pointer),
+                rvalue: Rvalue::AddressOf(Place::Local(index)),
+            },
+            Statement::Assign {
+                place: Place::Local(value),
+                rvalue: Rvalue::Use(Operand::Copy(Box::new(indexed.clone()))),
+            },
+            Statement::Store {
+                address: copy_local(index_pointer),
+                value: const_i32(1),
+                ty: ScalarType::I32,
+            },
+            Statement::Assign {
+                place: indexed,
+                rvalue: Rvalue::Use(copy_local(value)),
+            },
+        ],
+        terminator: Terminator::Return(Some(copy_local(value))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    let before = test_block(&program.functions[0], 0).statements.clone();
+    let mut pass = ReuseUpdateStoreAddress;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        test_block(&program.functions[0], 0).statements,
+        before,
+        "the address cache must reject an index clobber through an exposed address"
     );
 }
 

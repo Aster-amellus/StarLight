@@ -7,6 +7,7 @@ use crate::mir::analysis::alias::StaticObjectFacts;
 use crate::mir::analysis::memory_ssa::MemoryLocation;
 use crate::mir::analysis::range::IntRangeFact;
 use crate::mir::analysis::scev::ScevValue;
+use crate::mir::analysis::value_stability::ValueStability;
 use crate::mir::analysis::{SmallObjectValueAnalysis, SmallObjectValueQuery};
 use crate::mir::core::cfg::unique_terminator_successors;
 use crate::mir::core::expr::{
@@ -14,7 +15,7 @@ use crate::mir::core::expr::{
     local_address_is_taken, operand_const_i32, resolve_i32_comparison,
 };
 use crate::mir::core::liveness::{LocalLiveness, peak_register_pressure};
-use crate::mir::core::loop_facts::{LoopValueContract, local_defined_in_blocks};
+use crate::mir::core::loop_facts::LoopValueContract;
 use crate::mir::core::loop_shape::LoopSimplifyForm;
 use crate::mir::core::remap::{try_remap_statement, try_remap_terminator};
 use crate::mir::core::scalar_transfer::ScalarReplayPolicy;
@@ -128,6 +129,7 @@ fn run_domain_partition_pass(
             reaching: true,
             scev: true,
             memory: true,
+            value_stability: true,
             ..AnalysisUsage::none()
         },
     )
@@ -187,7 +189,13 @@ impl MirPass for FinalLoopDomainPhasePartition {
                 continue;
             }
             counters.inc("phase_functions_analyzed");
-            let analyses = ctx.snapshot_function(function, AnalysisUsage::scev_loops());
+            let analyses = ctx.snapshot_function(
+                function,
+                AnalysisUsage {
+                    value_stability: true,
+                    ..AnalysisUsage::scev_loops()
+                },
+            );
             let change = optimize_phase_control_function(function, &analyses, &mut counters)?;
             if !change.is_empty() {
                 changes.insert(function.symbol, change);
@@ -527,10 +535,14 @@ fn match_tightened_bound(
     }
 
     let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
-    if local_defined_in_blocks(function, &loop_blocks, original_bound)
-        || local_defined_in_blocks(function, &loop_blocks, invariant)
-        || local_address_is_taken(function, original_bound)
-        || local_address_is_taken(function, invariant)
+    if loop_boundary_operand_stability(
+        function,
+        analyses,
+        natural_loop,
+        &copy_local(original_bound),
+    ) != BoundaryStability::Stable
+        || loop_boundary_operand_stability(function, analyses, natural_loop, &copy_local(invariant))
+            != BoundaryStability::Stable
     {
         counters.inc("rejected_changing_bound");
         return Ok(None);
@@ -755,17 +767,26 @@ fn match_phase_split(
         return Ok(None);
     }
 
-    let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
     let boundary_locals = [copied_local(&control.bound), copied_local(&threshold)];
-    if boundary_locals.into_iter().flatten().any(|local| {
-        local == control.induction
-            || local_defined_in_blocks(function, &loop_blocks, local)
-            || local_address_is_taken(function, local)
-    }) {
+    if boundary_locals
+        .into_iter()
+        .flatten()
+        .any(|local| local == control.induction)
+    {
         counters.inc("rejected_changing_phase_boundary");
         return Ok(None);
     }
-    if !stable_phase_boundary_operand(&control.bound) || !stable_phase_boundary_operand(&threshold)
+    let boundary_stability = [
+        loop_boundary_operand_stability(function, analyses, natural_loop, &control.bound),
+        loop_boundary_operand_stability(function, analyses, natural_loop, &threshold),
+    ];
+    if boundary_stability.contains(&BoundaryStability::Changing) {
+        counters.inc("rejected_changing_phase_boundary");
+        return Ok(None);
+    }
+    if boundary_stability
+        .into_iter()
+        .any(|stability| stability != BoundaryStability::Stable)
     {
         counters.inc("rejected_unknown_phase_boundary");
         return Ok(None);
@@ -880,9 +901,31 @@ fn phase_lt_boundary(rvalue: &Rvalue, induction: LocalId) -> Option<(Operand, bo
     }
 }
 
-fn stable_phase_boundary_operand(operand: &Operand) -> bool {
-    matches!(operand, Operand::Const(crate::hir::ConstValue::I32(_)))
-        || copied_local(operand).is_some()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundaryStability {
+    Stable,
+    Changing,
+    Unknown,
+}
+
+fn loop_boundary_operand_stability(
+    function: &MirFunction,
+    analyses: &AnalysisSnapshot,
+    natural_loop: &NaturalLoop,
+    operand: &Operand,
+) -> BoundaryStability {
+    match analyses
+        .try_value_stability()
+        .map(|stability| stability.is_loop_invariant(function, natural_loop, operand))
+    {
+        Some(ValueStability::Stable(_)) => BoundaryStability::Stable,
+        Some(ValueStability::DirectlyModified | ValueStability::IndirectlyClobbered) => {
+            BoundaryStability::Changing
+        }
+        Some(ValueStability::Consumed | ValueStability::Unknown(_)) | None => {
+            BoundaryStability::Unknown
+        }
+    }
 }
 
 fn comparison_truth_targets(
@@ -1504,6 +1547,9 @@ fn optimize_value_function(
     let reaching = analyses.reaching.as_ref().ok_or_else(|| {
         CompileError::new("internal error: domain partition requires reaching definitions")
     })?;
+    let value_stability = analyses.try_value_stability().ok_or_else(|| {
+        CompileError::new("internal error: domain partition requires value stability")
+    })?;
     let values = SmallObjectValueAnalysis::new(
         function,
         objects,
@@ -1513,6 +1559,7 @@ fn optimize_value_function(
         analyses.scev(),
         reaching,
         analyses.memory(),
+        value_stability,
     );
     counters.add("objects_analyzed", values.object_count());
     if values.object_count() == 0 {

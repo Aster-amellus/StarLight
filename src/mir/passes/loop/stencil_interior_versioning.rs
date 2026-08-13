@@ -1,11 +1,8 @@
 use std::collections::HashSet;
 
 use crate::error::CompileError;
-use crate::hir::ConstValue;
 use crate::mir::analysis::NaturalLoop;
 use crate::mir::analysis::affine::{AffineExpr, AffineResolver};
-use crate::mir::analysis::alias::AliasFacts;
-use crate::mir::analysis::memory_effects::RegionMemoryEffects;
 use crate::mir::core::expr::{
     assign_i32_binary, assigned_i32_binary, const_i32, copied_local, copy_local,
     operand_const_i32 as const_i32_operand, resolve_i32_comparison,
@@ -59,8 +56,8 @@ impl MirPass for LoopStencilInteriorVersioning {
                 dom: true,
                 loops: true,
                 loop_nest: true,
-                alias: true,
                 scev: true,
+                value_stability: true,
                 ..AnalysisUsage::none()
             },
         )
@@ -346,9 +343,19 @@ fn match_candidate(
         return Err(Reject::ObservableGuard);
     }
 
+    let stability = analyses.try_value_stability().ok_or(Reject::SideEffect)?;
+    let stable_bounds = stability.all_operands_are_loop_invariant(
+        function,
+        [
+            (row_loop, &row_guard.bound),
+            (column_loop, &column_guard.bound),
+            (kr_loop, &kr_guard.bound),
+            (kc_loop, &kc_guard.bound),
+        ],
+    );
     if local_defined_in_blocks(function, &kernel_nest.outer_blocks, row_guard.induction)
         || local_defined_in_blocks(function, &kernel_nest.outer_blocks, column_guard.induction)
-        || !bound_is_stable_in_loop(function, analyses.alias(), kr_loop, &row_guard.bound)
+        || !stable_bounds
     {
         return Err(Reject::SideEffect);
     }
@@ -586,24 +593,6 @@ fn interior_margins(
     let lower = offset.checked_neg()?;
     let upper = extent.checked_sub(1)?.checked_add(offset)?;
     (lower >= 0 && upper >= 0).then_some((lower, upper))
-}
-
-fn bound_is_stable_in_loop(
-    function: &MirFunction,
-    alias: &AliasFacts,
-    natural_loop: &NaturalLoop,
-    bound: &Operand,
-) -> bool {
-    let place = match bound {
-        Operand::Const(ConstValue::I32(_)) => return true,
-        Operand::Copy(place) => place.as_ref(),
-        Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => return false,
-    };
-    let Some(key) = alias.precise_place_key(place) else {
-        return false;
-    };
-    RegionMemoryEffects::analyze(function, alias, natural_loop.blocks.iter().copied())
-        .is_some_and(|effects| !effects.may_clobber(alias, &key))
 }
 
 fn block_has_only_scalar_calculations(function: &MirFunction, block: BasicBlockId) -> bool {

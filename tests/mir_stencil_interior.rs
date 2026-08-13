@@ -10,8 +10,9 @@ use starlight_compiler::mir::passes::loop_global::LoopGlobalValueHoist;
 use starlight_compiler::mir::passes::loop_simplify::LoopSimplify;
 use starlight_compiler::mir::passes::loop_stencil_interior_versioning::LoopStencilInteriorVersioning;
 use starlight_compiler::mir::{
-    BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirPass, MirProgram,
-    MirType, Operand, Place, Rvalue, Statement, Terminator, dump_mir, verify_mir_program,
+    BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirPass,
+    MirProgram, MirType, Operand, Place, Rvalue, Statement, Terminator, dump_mir,
+    verify_mir_program,
 };
 
 const PASS_NAME: &str = "loop-stencil-interior-versioning";
@@ -139,6 +140,38 @@ fn rejects_incomplete_guard_and_bound_clobber() {
     let mut clobbered = prepare_program(&stencil_source(5, 2, FULL_GUARD, "n = n - 1;"));
     let clobbered_context = run_stencil_versioning(&mut clobbered);
     assert_eq!(clobbered_context.stats.counter(PASS_NAME, "rewrites"), 0);
+}
+
+#[test]
+fn versions_address_exposed_bound_when_loop_does_not_clobber_it() {
+    let mut program = prepare_program(&stencil_source(5, 2, FULL_GUARD, ""));
+    expose_bound_address(&mut program);
+
+    let context = run_stencil_versioning(&mut program);
+
+    assert_eq!(
+        context.stats.counter(PASS_NAME, "rewrites"),
+        1,
+        "address-exposed bound rejection counters: {}",
+        rejection_summary(&context)
+    );
+    if let Err(error) = verify_mir_program(&program) {
+        panic!("address-exposed bound versioning failed verification: {error}");
+    }
+}
+
+#[test]
+fn rejects_alias_store_to_bound_inside_loop_without_mutating_mir() {
+    let mut program = prepare_program(&stencil_source(5, 2, FULL_GUARD, ""));
+    let bound_address = expose_bound_address(&mut program);
+    store_to_address_before_mac(&mut program, bound_address);
+    let before = dump_mir(&program);
+
+    let context = run_stencil_versioning(&mut program);
+
+    assert_eq!(context.stats.counter(PASS_NAME, "rewrites"), 0);
+    assert_eq!(context.stats.counter(PASS_NAME, "rejected_side_effect"), 1);
+    assert_eq!(dump_mir(&program), before);
 }
 
 #[test]
@@ -582,6 +615,41 @@ fn clobber_limit_element_before_mac(program: &mut MirProgram) {
         Statement::Assign {
             place: limit_element,
             rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(9))),
+        },
+    );
+}
+
+fn expose_bound_address(program: &mut MirProgram) -> LocalId {
+    let bound = local_named(function_named(program, "stencil"), "n");
+    let function = function_named_mut(program, "stencil");
+    let pointer = function.locals.push(LocalDecl {
+        name: Some("n_addr".to_string()),
+        ty: MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+        object: None,
+        kind: LocalKind::Temp,
+    });
+    let old_entry = function.entry;
+    let setup = function.blocks.push(BasicBlock::goto(
+        vec![Statement::Assign {
+            place: Place::Local(pointer),
+            rvalue: Rvalue::AddressOf(Place::Local(bound)),
+        }],
+        old_entry,
+    ));
+    function.entry = setup;
+    pointer
+}
+
+fn store_to_address_before_mac(program: &mut MirProgram, address: LocalId) {
+    let function = function_named_mut(program, "stencil");
+    insert_before_mac(
+        function,
+        Statement::Store {
+            address: Operand::Copy(Box::new(Place::Local(address))),
+            value: Operand::Const(ConstValue::I32(4)),
+            ty: ScalarType::I32,
         },
     );
 }

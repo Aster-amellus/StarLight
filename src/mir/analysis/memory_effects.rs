@@ -1,5 +1,7 @@
 use crate::mir::analysis::alias::{AliasFacts, MemoryClobber, MemoryKey};
-use crate::mir::analysis::memory_ssa::{MemoryAccessKind, MemoryLocation, MemorySsaLite};
+use crate::mir::analysis::memory_ssa::{
+    MemoryAccess, MemoryAccessKind, MemoryLocation, MemorySsaLite,
+};
 use crate::mir::{BasicBlockId, MirFunction, Place, Statement, Terminator};
 
 /// Conservative write summary for a selected MIR block region.
@@ -25,13 +27,50 @@ impl RegionMemoryEffects {
         blocks: impl IntoIterator<Item = BasicBlockId>,
         excluded_def: Option<MemoryLocation>,
     ) -> Option<Self> {
+        Self::from_memory_ssa_filtered(memory, blocks, excluded_def, |_| true)
+    }
+
+    pub(crate) fn from_memory_ssa_filtered(
+        memory: &MemorySsaLite,
+        blocks: impl IntoIterator<Item = BasicBlockId>,
+        excluded_def: Option<MemoryLocation>,
+        mut include_def: impl FnMut(&MemoryAccess) -> bool,
+    ) -> Option<Self> {
         let mut effects = Self::default();
         for block in blocks {
             for access in memory.accesses_in_block(block)? {
-                if excluded_def != Some(access.location) {
+                if excluded_def != Some(access.location) && include_def(access) {
                     if let MemoryAccessKind::Def { clobber } = &access.kind {
                         effects.record(clobber.clone());
                     }
+                }
+            }
+        }
+        Some(effects)
+    }
+
+    pub(crate) fn from_memory_ssa_statement_range_filtered(
+        memory: &MemorySsaLite,
+        block: BasicBlockId,
+        start: usize,
+        end: usize,
+        mut include_def: impl FnMut(&MemoryAccess) -> bool,
+    ) -> Option<Self> {
+        if start > end {
+            return None;
+        }
+        let mut effects = Self::default();
+        for access in memory.accesses_in_block(block)? {
+            let MemoryLocation::Statement {
+                block: access_block,
+                index,
+            } = access.location
+            else {
+                continue;
+            };
+            if access_block == block.raw() && start <= index && index < end && include_def(access) {
+                if let MemoryAccessKind::Def { clobber } = &access.kind {
+                    effects.record(clobber.clone());
                 }
             }
         }

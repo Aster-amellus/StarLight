@@ -6,6 +6,7 @@ use crate::mir::analysis::memory_ssa::MemorySsaLite;
 use crate::mir::analysis::range::RangeFacts;
 use crate::mir::analysis::reaching_definition::ReachingDefinitionAnalysis;
 use crate::mir::analysis::scev::ScevAnalysis;
+use crate::mir::analysis::value_stability::ValueStabilityAnalysis;
 use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, LoopNestAnalysis, NaturalLoop};
 use crate::mir::core::loop_shape::{CountedLoop, analyze_counted_loop};
 use crate::mir::pass_manager::{MirPassContext, PassOutcome};
@@ -179,6 +180,7 @@ pub struct AnalysisUsage {
     pub range: bool,
     pub scev: bool,
     pub memory: bool,
+    pub value_stability: bool,
 }
 
 impl AnalysisUsage {
@@ -193,6 +195,14 @@ impl AnalysisUsage {
             range: false,
             scev: false,
             memory: false,
+            value_stability: false,
+        }
+    }
+
+    pub const fn value_stability() -> Self {
+        Self {
+            value_stability: true,
+            ..Self::none()
         }
     }
 
@@ -246,6 +256,7 @@ pub struct AnalysisSnapshot {
     pub range: Option<RangeFacts>,
     pub scev: Option<ScevAnalysis>,
     pub memory: Option<MemorySsaLite>,
+    pub value_stability: Option<ValueStabilityAnalysis>,
 }
 
 impl AnalysisSnapshot {
@@ -311,6 +322,10 @@ impl AnalysisSnapshot {
         self.memory
             .as_ref()
             .expect("pass requested memory ssa analysis")
+    }
+
+    pub fn try_value_stability(&self) -> Option<&ValueStabilityAnalysis> {
+        self.value_stability.as_ref()
     }
 }
 

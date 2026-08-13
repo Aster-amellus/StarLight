@@ -12,6 +12,9 @@ use starlight_compiler::mir::analysis::reaching_definition::{
     ReachingOrigin, ReachingUnknown, RegionDefinitionFact,
 };
 use starlight_compiler::mir::analysis::scev::{ScevAnalysis, ScevValue};
+use starlight_compiler::mir::analysis::value_stability::{
+    ValueSource, ValueStability, ValueStabilityUnknown,
+};
 use starlight_compiler::mir::analysis::{Cfg, DominatorTree, LoopInfo, LoopNestAnalysis};
 use starlight_compiler::mir::core::loop_facts::{LoopRegion, LoopValueContract};
 use starlight_compiler::mir::core::loop_shape::{
@@ -21,6 +24,8 @@ use starlight_compiler::mir::core::visit::{
     CopyLoadKind, PlaceContext, map_statement_copy_loads, visit_statement_copy_loads,
     visit_statement_place_roots_mut, visit_statement_read_places,
 };
+use starlight_compiler::mir::pass_manager::{MirAnalysisKind, MirPassContext};
+use starlight_compiler::mir::passes::framework::AnalysisUsage;
 use starlight_compiler::mir::ssa::SsaLitePlan;
 use starlight_compiler::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction,
@@ -1076,6 +1081,335 @@ fn region_memory_effects_scan_writes_once_and_preserve_alias_precision() {
     assert_eq!(memory_effects.clobbers(), effects.clobbers());
     assert!(!effects_without_write.may_clobber(&aliases, &MemoryKey::Global(written.raw())));
     assert!(empty.clobbers().is_empty());
+}
+
+#[test]
+fn value_stability_keeps_address_exposed_index_stable_across_unrelated_local_write() {
+    let (function, index, _, _, address) =
+        value_stability_same_block_function(SameBlockEffect::None);
+    let analysis = value_stability_analysis(&function);
+    let start = ProgramPoint::before_statement(BasicBlockId::from_raw(0), 2);
+    let snapshot = match analysis.try_address_snapshot(&function, &address, start) {
+        Some(snapshot) => snapshot,
+        None => panic!("address-exposed scalar index must produce a dependency snapshot"),
+    };
+
+    assert_local_snapshot(snapshot.dependency_snapshots(), index, start);
+    assert!(matches!(
+        analysis.address_unchanged_between(
+            &function,
+            &snapshot,
+            ProgramPoint::after_statement(BasicBlockId::from_raw(0), 2),
+        ),
+        ValueStability::Stable(ValueSource::AddressSnapshot { at, .. }) if at == start
+    ));
+}
+
+#[test]
+fn value_stability_reports_direct_modification_in_statement_range() {
+    let (function, index, _, _, _) = value_stability_same_block_function(SameBlockEffect::Direct);
+    let analysis = value_stability_analysis(&function);
+
+    assert_eq!(
+        analysis.unchanged_between(
+            &function,
+            index,
+            ProgramPoint::before_statement(BasicBlockId::from_raw(0), 2),
+            ProgramPoint::after_statement(BasicBlockId::from_raw(0), 2),
+        ),
+        ValueStability::DirectlyModified
+    );
+    assert!(matches!(
+        analysis.unchanged_between(
+            &function,
+            index,
+            ProgramPoint::before_statement(BasicBlockId::from_raw(0), 1),
+            ProgramPoint::before_statement(BasicBlockId::from_raw(0), 2),
+        ),
+        ValueStability::Stable(_)
+    ));
+    assert!(matches!(
+        analysis.unchanged_between(
+            &function,
+            index,
+            ProgramPoint::before_statement(BasicBlockId::from_raw(0), 2),
+            ProgramPoint::before_statement(BasicBlockId::from_raw(0), 2),
+        ),
+        ValueStability::Stable(_)
+    ));
+}
+
+#[test]
+fn value_stability_reports_alias_store_in_statement_range() {
+    let (function, _, _, _, address) = value_stability_same_block_function(SameBlockEffect::Store);
+    let analysis = value_stability_analysis(&function);
+    let snapshot = match analysis.try_address_snapshot(
+        &function,
+        &address,
+        ProgramPoint::before_statement(BasicBlockId::from_raw(0), 2),
+    ) {
+        Some(snapshot) => snapshot,
+        None => panic!("address-exposed scalar index must produce a dependency snapshot"),
+    };
+
+    assert_eq!(
+        analysis.address_unchanged_between(
+            &function,
+            &snapshot,
+            ProgramPoint::after_statement(BasicBlockId::from_raw(0), 2),
+        ),
+        ValueStability::IndirectlyClobbered
+    );
+}
+
+#[test]
+fn value_stability_tracks_every_nested_index_dependency() {
+    for effect in [SameBlockEffect::None, SameBlockEffect::Direct] {
+        let (function, index, other, _, _) = value_stability_same_block_function(effect);
+        let changed = if effect == SameBlockEffect::None {
+            other
+        } else {
+            index
+        };
+        let address = Operand::Copy(Box::new(Place::Index {
+            base: Box::new(Place::Index {
+                base: Box::new(Place::Global(SymbolId::from_raw(101))),
+                index: Operand::Copy(Box::new(Place::Local(index))),
+                stride: 16,
+                element: ScalarType::I32,
+            }),
+            index: Operand::Copy(Box::new(Place::Local(other))),
+            stride: 4,
+            element: ScalarType::I32,
+        }));
+        let analysis = value_stability_analysis(&function);
+        let start = ProgramPoint::before_statement(BasicBlockId::from_raw(0), 2);
+        let snapshot = match analysis.try_address_snapshot(&function, &address, start) {
+            Some(snapshot) => snapshot,
+            None => panic!("nested address must snapshot both scalar indices"),
+        };
+        let dependency_locals = snapshot
+            .dependency_snapshots()
+            .iter()
+            .filter_map(|source| match source {
+                ValueSource::LocalSnapshot { local, .. } => Some(*local),
+                ValueSource::Constant(_) | ValueSource::AddressSnapshot { .. } => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(dependency_locals, vec![index, other]);
+        assert_eq!(
+            analysis.address_unchanged_between(
+                &function,
+                &snapshot,
+                ProgramPoint::after_statement(BasicBlockId::from_raw(0), 2),
+            ),
+            ValueStability::DirectlyModified,
+            "changing {changed:?} must invalidate the nested address"
+        );
+    }
+}
+
+#[test]
+fn value_stability_reports_unknown_call_region_clobber() {
+    let (function, index) = value_stability_call_region_function();
+    let analysis = value_stability_analysis(&function);
+
+    assert_eq!(
+        analysis.operand_invariant_in_blocks(
+            &function,
+            BasicBlockId::from_raw(1),
+            &[BasicBlockId::from_raw(1)],
+            &Operand::Copy(Box::new(Place::Local(index))),
+        ),
+        ValueStability::IndirectlyClobbered
+    );
+
+    let address = indexed_global_operand(SymbolId::from_raw(121), index);
+    let after_call = ProgramPoint::block_entry(BasicBlockId::from_raw(2));
+    let snapshot = match analysis.try_address_snapshot(&function, &address, after_call) {
+        Some(snapshot) => snapshot,
+        None => panic!("a prior unknown call may define, but does not poison, a new snapshot"),
+    };
+    assert!(matches!(
+        analysis.address_unchanged_between(&function, &snapshot, after_call),
+        ValueStability::Stable(_)
+    ));
+}
+
+#[test]
+fn value_stability_reports_move_consumption_and_rejects_move_snapshot() {
+    let (function, moved) = value_stability_move_function();
+    let analysis = value_stability_analysis(&function);
+
+    assert_eq!(
+        analysis.unchanged_between(
+            &function,
+            moved,
+            ProgramPoint::before_statement(BasicBlockId::from_raw(0), 0),
+            ProgramPoint::after_statement(BasicBlockId::from_raw(0), 0),
+        ),
+        ValueStability::Consumed
+    );
+    assert!(
+        analysis
+            .try_address_snapshot(
+                &function,
+                &Operand::Move(Box::new(Place::Local(moved))),
+                ProgramPoint::block_entry(BasicBlockId::from_raw(0)),
+            )
+            .is_none()
+    );
+}
+
+#[test]
+fn value_stability_rejects_memory_valued_index_snapshot() {
+    let (function, address) = value_stability_memory_index_function();
+    let analysis = value_stability_analysis(&function);
+
+    assert!(
+        analysis
+            .try_address_snapshot(
+                &function,
+                &address,
+                ProgramPoint::block_entry(BasicBlockId::from_raw(0)),
+            )
+            .is_none()
+    );
+}
+
+#[test]
+fn value_stability_proves_address_exposed_loop_bound_invariant() {
+    let (function, header, bound) = value_stability_loop_function(LoopEffect::None);
+    let cfg = Cfg::new(&function);
+    let doms = DominatorTree::new(&function, &cfg);
+    let loops = LoopInfo::new(&function, &cfg, &doms);
+    let loop_id = only_loop_for_header(&loops, header);
+    let analysis = value_stability_analysis(&function);
+
+    match analysis.is_loop_invariant(&function, &loops.loops[loop_id], &bound) {
+        ValueStability::Stable(ValueSource::LocalSnapshot { at, .. })
+            if at == ProgramPoint::block_entry(header) => {}
+        other => panic!("expected loop-entry value snapshot, got {other:?}"),
+    }
+}
+
+#[test]
+fn value_stability_allows_unrelated_direct_local_write_in_loop() {
+    let (function, header, bound) = value_stability_loop_function(LoopEffect::UnrelatedLocal);
+    let cfg = Cfg::new(&function);
+    let doms = DominatorTree::new(&function, &cfg);
+    let loops = LoopInfo::new(&function, &cfg, &doms);
+    let loop_id = only_loop_for_header(&loops, header);
+    let analysis = value_stability_analysis(&function);
+
+    match analysis.is_loop_invariant(&function, &loops.loops[loop_id], &bound) {
+        ValueStability::Stable(ValueSource::LocalSnapshot { at, .. })
+            if at == ProgramPoint::block_entry(header) => {}
+        other => panic!("expected stable loop-entry address snapshot, got {other:?}"),
+    }
+}
+
+#[test]
+fn value_stability_rejects_loop_carried_direct_definition() {
+    let (function, header, bound) = value_stability_loop_function(LoopEffect::Direct);
+    let cfg = Cfg::new(&function);
+    let doms = DominatorTree::new(&function, &cfg);
+    let loops = LoopInfo::new(&function, &cfg, &doms);
+    let loop_id = only_loop_for_header(&loops, header);
+    let analysis = value_stability_analysis(&function);
+
+    assert_eq!(
+        analysis.is_loop_invariant(&function, &loops.loops[loop_id], &bound),
+        ValueStability::DirectlyModified
+    );
+}
+
+#[test]
+fn value_stability_rejects_loop_bound_invariant_on_alias_store() {
+    let (function, header, bound) = value_stability_loop_function(LoopEffect::AliasStore);
+    let cfg = Cfg::new(&function);
+    let doms = DominatorTree::new(&function, &cfg);
+    let loops = LoopInfo::new(&function, &cfg, &doms);
+    let loop_id = only_loop_for_header(&loops, header);
+    let analysis = value_stability_analysis(&function);
+
+    assert_eq!(
+        analysis.is_loop_invariant(&function, &loops.loops[loop_id], &bound),
+        ValueStability::IndirectlyClobbered
+    );
+}
+
+#[test]
+fn value_stability_reports_unreachable_point_as_unknown() {
+    let (function, local) = value_stability_unreachable_function();
+    let analysis = value_stability_analysis(&function);
+
+    assert_eq!(
+        analysis.unchanged_between(
+            &function,
+            local,
+            ProgramPoint::block_entry(BasicBlockId::from_raw(1)),
+            ProgramPoint::block_entry(BasicBlockId::from_raw(1)),
+        ),
+        ValueStability::Unknown(ValueStabilityUnknown::Unreachable)
+    );
+}
+
+#[test]
+fn value_stability_rejects_unreachable_zero_dependency_address_snapshot() {
+    let (function, address) = value_stability_unreachable_global_address_function();
+    let analysis = value_stability_analysis(&function);
+
+    assert!(
+        analysis
+            .try_address_snapshot(
+                &function,
+                &address,
+                ProgramPoint::block_entry(BasicBlockId::from_raw(1)),
+            )
+            .is_none()
+    );
+}
+
+#[test]
+fn value_stability_reports_call_destination_direct_modification() {
+    let (function, local) = value_stability_call_destination_function();
+    let analysis = value_stability_analysis(&function);
+
+    assert_eq!(
+        analysis.operand_invariant_in_blocks(
+            &function,
+            BasicBlockId::from_raw(1),
+            &[BasicBlockId::from_raw(1)],
+            &Operand::Copy(Box::new(Place::Local(local))),
+        ),
+        ValueStability::DirectlyModified
+    );
+}
+
+#[test]
+fn value_stability_is_cached_and_available_through_try_snapshot_getter() {
+    let (function, index, _, _, address) =
+        value_stability_same_block_function(SameBlockEffect::None);
+    let mut ctx = MirPassContext::default();
+    let snapshot = ctx.snapshot_function(&function, AnalysisUsage::value_stability());
+    let analysis = match snapshot.try_value_stability() {
+        Some(analysis) => analysis,
+        None => panic!("value stability usage must populate the optional snapshot"),
+    };
+    let point = ProgramPoint::before_statement(BasicBlockId::from_raw(0), 2);
+    let address_snapshot = match analysis.try_address_snapshot(&function, &address, point) {
+        Some(snapshot) => snapshot,
+        None => panic!("address-exposed scalar index must produce a dependency snapshot"),
+    };
+
+    assert_local_snapshot(address_snapshot.dependency_snapshots(), index, point);
+    assert_eq!(
+        ctx.analyses
+            .stats()
+            .build_count(MirAnalysisKind::ValueStability),
+        1
+    );
 }
 
 #[test]
@@ -5094,6 +5428,406 @@ fn push_param(locals: &mut Arena<LocalDecl>, name: &str, ty: MirType) -> LocalId
 fn memory_ssa(function: &MirFunction) -> MemorySsaLite {
     let alias = AliasFacts::new(function);
     MemorySsaLite::new(function, &alias)
+}
+
+fn value_stability_analysis(
+    function: &MirFunction,
+) -> starlight_compiler::mir::analysis::value_stability::ValueStabilityAnalysis {
+    let cfg = Cfg::new(function);
+    let alias = AliasFacts::new(function);
+    let reaching = ReachingDefinitionAnalysis::new(function, &cfg, &alias);
+    let memory = MemorySsaLite::new(function, &alias);
+    starlight_compiler::mir::analysis::value_stability::ValueStabilityAnalysis::new(
+        function, &cfg, &alias, &reaching, &memory,
+    )
+}
+
+fn assert_local_snapshot(snapshots: &[ValueSource], local: LocalId, at: ProgramPoint) {
+    assert_eq!(snapshots.len(), 1);
+    match &snapshots[0] {
+        ValueSource::LocalSnapshot {
+            local: actual,
+            at: actual_at,
+            ..
+        } if *actual == local && *actual_at == at => {}
+        other => panic!("expected local snapshot for {local:?} at {at:?}, got {other:?}"),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SameBlockEffect {
+    None,
+    Direct,
+    Store,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopEffect {
+    None,
+    UnrelatedLocal,
+    Direct,
+    AliasStore,
+}
+
+fn value_stability_same_block_function(
+    effect: SameBlockEffect,
+) -> (MirFunction, LocalId, LocalId, LocalId, Operand) {
+    let global = SymbolId::from_raw(101);
+    let mut locals = Arena::new();
+    let index = push_local(&mut locals, "index", MirType::I32, None);
+    let other = push_local(&mut locals, "other", MirType::I32, None);
+    let pointer = push_local(
+        &mut locals,
+        "pointer",
+        MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+        None,
+    );
+    let address = indexed_global_operand(global, index);
+    let effect_statement = match effect {
+        SameBlockEffect::None => Statement::Assign {
+            place: Place::Local(other),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(9))),
+        },
+        SameBlockEffect::Direct => Statement::Assign {
+            place: Place::Local(index),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(1))),
+        },
+        SameBlockEffect::Store => Statement::Store {
+            address: Operand::Copy(Box::new(Place::Local(pointer))),
+            value: Operand::Const(ConstValue::I32(1)),
+            ty: ScalarType::I32,
+        },
+    };
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(index),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(0))),
+            },
+            Statement::Assign {
+                place: Place::Local(pointer),
+                rvalue: Rvalue::AddressOf(Place::Local(index)),
+            },
+            effect_statement,
+        ],
+        terminator: Terminator::Return(None),
+    });
+
+    (
+        MirFunction {
+            symbol: SymbolId::from_raw(100),
+            sig: FunctionSig {
+                ret: HirType::Void,
+                params: Vec::new(),
+            },
+            locals,
+            blocks,
+            entry: BasicBlockId::from_raw(0),
+        },
+        index,
+        other,
+        pointer,
+        address,
+    )
+}
+
+fn value_stability_call_region_function() -> (MirFunction, LocalId) {
+    let mut locals = Arena::new();
+    let index = push_local(&mut locals, "index", MirType::I32, None);
+    let pointer = push_local(
+        &mut locals,
+        "pointer",
+        MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+        None,
+    );
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(index),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(0))),
+            },
+            Statement::Assign {
+                place: Place::Local(pointer),
+                rvalue: Rvalue::AddressOf(Place::Local(index)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Call {
+            callee: SymbolId::from_raw(700),
+            args: Vec::new(),
+            destination: None,
+            target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+    (
+        MirFunction {
+            symbol: SymbolId::from_raw(101),
+            sig: FunctionSig {
+                ret: HirType::Void,
+                params: Vec::new(),
+            },
+            locals,
+            blocks,
+            entry: BasicBlockId::from_raw(0),
+        },
+        index,
+    )
+}
+
+fn value_stability_move_function() -> (MirFunction, LocalId) {
+    let mut locals = Arena::new();
+    let moved = push_local(&mut locals, "moved", MirType::I32, None);
+    let dst = push_local(&mut locals, "dst", MirType::I32, None);
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(dst),
+            rvalue: Rvalue::Use(Operand::Move(Box::new(Place::Local(moved)))),
+        }],
+        terminator: Terminator::Return(None),
+    });
+    (
+        MirFunction {
+            symbol: SymbolId::from_raw(102),
+            sig: FunctionSig {
+                ret: HirType::Void,
+                params: Vec::new(),
+            },
+            locals,
+            blocks,
+            entry: BasicBlockId::from_raw(0),
+        },
+        moved,
+    )
+}
+
+fn value_stability_memory_index_function() -> (MirFunction, Operand) {
+    let global = SymbolId::from_raw(102);
+    let mut locals = Arena::new();
+    let pointer = push_local(
+        &mut locals,
+        "pointer",
+        MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+        None,
+    );
+    let address = Operand::Copy(Box::new(Place::Index {
+        base: Box::new(Place::Global(global)),
+        index: Operand::Copy(Box::new(Place::Deref(pointer))),
+        stride: 4,
+        element: ScalarType::I32,
+    }));
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+    (
+        MirFunction {
+            symbol: SymbolId::from_raw(103),
+            sig: FunctionSig {
+                ret: HirType::Void,
+                params: Vec::new(),
+            },
+            locals,
+            blocks,
+            entry: BasicBlockId::from_raw(0),
+        },
+        address,
+    )
+}
+
+fn value_stability_unreachable_function() -> (MirFunction, LocalId) {
+    let mut locals = Arena::new();
+    let local = push_local(&mut locals, "local", MirType::I32, None);
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+    (
+        MirFunction {
+            symbol: SymbolId::from_raw(104),
+            sig: FunctionSig {
+                ret: HirType::Void,
+                params: Vec::new(),
+            },
+            locals,
+            blocks,
+            entry: BasicBlockId::from_raw(0),
+        },
+        local,
+    )
+}
+
+fn value_stability_unreachable_global_address_function() -> (MirFunction, Operand) {
+    let address = Operand::Copy(Box::new(Place::Global(SymbolId::from_raw(120))));
+    let locals = Arena::new();
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+    (
+        MirFunction {
+            symbol: SymbolId::from_raw(107),
+            sig: FunctionSig {
+                ret: HirType::Void,
+                params: Vec::new(),
+            },
+            locals,
+            blocks,
+            entry: BasicBlockId::from_raw(0),
+        },
+        address,
+    )
+}
+
+fn value_stability_call_destination_function() -> (MirFunction, LocalId) {
+    let mut locals = Arena::new();
+    let local = push_local(&mut locals, "local", MirType::I32, None);
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Call {
+            callee: SymbolId::from_raw(701),
+            args: Vec::new(),
+            destination: Some(Place::Local(local)),
+            target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+    (
+        MirFunction {
+            symbol: SymbolId::from_raw(105),
+            sig: FunctionSig {
+                ret: HirType::Void,
+                params: Vec::new(),
+            },
+            locals,
+            blocks,
+            entry: BasicBlockId::from_raw(0),
+        },
+        local,
+    )
+}
+
+fn value_stability_loop_function(effect: LoopEffect) -> (MirFunction, BasicBlockId, Operand) {
+    let mut locals = Arena::new();
+    let index = push_local(&mut locals, "index", MirType::I32, None);
+    let cond = push_local(&mut locals, "cond", MirType::I32, None);
+    let other = push_local(&mut locals, "other", MirType::I32, None);
+    let pointer = push_local(
+        &mut locals,
+        "pointer",
+        MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+        None,
+    );
+    let bound = Operand::Copy(Box::new(Place::Local(index)));
+    let loop_statements = match effect {
+        LoopEffect::None => Vec::new(),
+        LoopEffect::UnrelatedLocal => vec![Statement::Assign {
+            place: Place::Local(other),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(2))),
+        }],
+        LoopEffect::Direct => vec![Statement::Assign {
+            place: Place::Local(index),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(3))),
+        }],
+        LoopEffect::AliasStore => vec![Statement::Store {
+            address: Operand::Copy(Box::new(Place::Local(pointer))),
+            value: Operand::Const(ConstValue::I32(1)),
+            ty: ScalarType::I32,
+        }],
+    };
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(index),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(0))),
+            },
+            Statement::Assign {
+                place: Place::Local(cond),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(1))),
+            },
+            Statement::Assign {
+                place: Place::Local(other),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(0))),
+            },
+            Statement::Assign {
+                place: Place::Local(pointer),
+                rvalue: Rvalue::AddressOf(Place::Local(index)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: loop_statements,
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(cond))),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+    (
+        MirFunction {
+            symbol: SymbolId::from_raw(106),
+            sig: FunctionSig {
+                ret: HirType::Void,
+                params: Vec::new(),
+            },
+            locals,
+            blocks,
+            entry: BasicBlockId::from_raw(0),
+        },
+        BasicBlockId::from_raw(1),
+        bound,
+    )
+}
+
+fn indexed_global_operand(global: SymbolId, index: LocalId) -> Operand {
+    Operand::Copy(Box::new(Place::Index {
+        base: Box::new(Place::Global(global)),
+        index: Operand::Copy(Box::new(Place::Local(index))),
+        stride: 4,
+        element: ScalarType::I32,
+    }))
 }
 
 fn expect_memory_phi(def: ReachingMemoryDef) -> MemoryPhiId {

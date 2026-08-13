@@ -152,11 +152,11 @@ pub struct CountedLoop {
     pub body_on_true: bool,
 }
 
-/// Two perfectly connected counted loops with stable iteration bounds.
+/// Two perfectly connected counted loops with loop-closed scalar boundaries.
 ///
-/// This proves control connectivity and loop-closed scalar boundaries only;
-/// clients still own the exact body shape, iteration-domain relation, and
-/// memory-dependence proof for their rewrite.
+/// This proves control connectivity and loop-closed scalar boundaries only.
+/// Clients still own bound stability, the exact body shape,
+/// iteration-domain relation, and memory-dependence proof for their rewrite.
 #[derive(Debug, Clone)]
 pub struct PerfectCountedLoopNest {
     pub outer: CountedLoop,
@@ -1107,19 +1107,6 @@ pub fn analyze_perfect_counted_loop_nest(
     let inner_blocks = loop_block_set(inner_loop);
     let outer_defs =
         crate::mir::core::loop_facts::assigned_locals_in_blocks(function, &outer_blocks)?;
-    let inner_defs =
-        crate::mir::core::loop_facts::assigned_locals_in_blocks(function, &inner_blocks)?;
-    if !crate::mir::core::loop_facts::i32_operand_is_loop_stable(
-        function,
-        &outer.bound,
-        &outer_defs,
-    ) || !crate::mir::core::loop_facts::i32_operand_is_loop_stable(
-        function,
-        &inner.bound,
-        &inner_defs,
-    ) {
-        return None;
-    }
     let outer_form = LoopSimplifyForm::analyze(function, cfg, outer_loop)?;
     let inner_form = LoopSimplifyForm::analyze(function, cfg, inner_loop)?;
     let outer_values = LoopValueContract::analyze(function, cfg, &outer_form).ok()?;
@@ -1211,19 +1198,6 @@ pub(crate) fn analyze_guarded_counted_loop_nest(
 
     let outer_defs =
         crate::mir::core::loop_facts::assigned_locals_in_blocks(function, &outer_blocks)?;
-    let inner_defs =
-        crate::mir::core::loop_facts::assigned_locals_in_blocks(function, &inner_blocks)?;
-    if !crate::mir::core::loop_facts::i32_operand_is_loop_stable(
-        function,
-        &outer.bound,
-        &outer_defs,
-    ) || !crate::mir::core::loop_facts::i32_operand_is_loop_stable(
-        function,
-        &inner.bound,
-        &inner_defs,
-    ) {
-        return None;
-    }
     let outer_form = LoopSimplifyForm::analyze(function, cfg, outer_loop)?;
     let inner_form = LoopSimplifyForm::analyze(function, cfg, inner_loop)?;
     let outer_values = LoopValueContract::analyze(function, cfg, &outer_form).ok()?;

@@ -12,6 +12,7 @@ pub mod reaching_definition;
 mod recursive_region;
 pub mod scev;
 mod small_object_values;
+pub mod value_stability;
 
 use std::collections::HashSet;
 

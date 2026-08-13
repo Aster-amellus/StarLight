@@ -8,9 +8,9 @@ use crate::mir::analysis::memory_ssa::{
 use crate::mir::analysis::range::{IntRangeFact, RangeState};
 use crate::mir::analysis::reaching_definition::ReachingDefinitionAnalysis;
 use crate::mir::analysis::scev::ScevAnalysis;
+use crate::mir::analysis::value_stability::{ValueStability, ValueStabilityAnalysis};
 use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, NaturalLoop};
 use crate::mir::core::expr::{fold_binary_const, fold_unary_const, operand_local};
-use crate::mir::core::loop_facts::{assigned_locals_in_blocks, i32_operand_is_loop_stable};
 use crate::mir::core::loop_shape::{CountedLoop, analyze_counted_loop};
 use crate::mir::{
     BasicBlockId, LocalId, MirFunction, MirType, Operand, Place, Rvalue, Statement, Terminator,
@@ -64,6 +64,7 @@ impl SmallObjectValueAnalysis {
         scev: &ScevAnalysis,
         reaching: &ReachingDefinitionAnalysis,
         memory: &MemorySsaLite,
+        value_stability: &ValueStabilityAnalysis,
     ) -> Self {
         if !memory.is_complete() {
             return Self::default();
@@ -77,14 +78,13 @@ impl SmallObjectValueAnalysis {
             if !control.has_exact_forward_lt_guard() || !control.has_zero_start_unit_step() {
                 continue;
             }
-            let loop_blocks = natural_loop.blocks.iter().copied().collect::<HashSet<_>>();
-            let Some(assigned) = assigned_locals_in_blocks(function, &loop_blocks) else {
-                continue;
-            };
             // Invariant: the interpreter may replace the dynamic header with
             // a fixed trip count only when the compared bound cannot change
-            // through either a direct definition or an exposed address.
-            if !i32_operand_is_loop_stable(function, &control.bound, &assigned) {
+            // through direct definitions, memory clobbers, or moves.
+            if !matches!(
+                value_stability.is_loop_invariant(function, natural_loop, &control.bound),
+                ValueStability::Stable(_)
+            ) {
                 continue;
             }
             let Some(bound) = reaching

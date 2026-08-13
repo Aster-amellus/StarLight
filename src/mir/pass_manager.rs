@@ -8,6 +8,7 @@ use crate::mir::analysis::memory_ssa::MemorySsaLite;
 use crate::mir::analysis::range::RangeFacts;
 use crate::mir::analysis::reaching_definition::ReachingDefinitionAnalysis;
 use crate::mir::analysis::scev::ScevAnalysis;
+use crate::mir::analysis::value_stability::ValueStabilityAnalysis;
 use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, LoopNestAnalysis};
 use crate::mir::dump_mir;
 use crate::mir::passes::MirPass;
@@ -26,6 +27,7 @@ pub enum MirAnalysisKind {
     RangeFacts,
     Scev,
     MemorySsa,
+    ValueStability,
 }
 
 impl MirAnalysisKind {
@@ -40,6 +42,7 @@ impl MirAnalysisKind {
             Self::RangeFacts => "range",
             Self::Scev => "scev",
             Self::MemorySsa => "memory-ssa",
+            Self::ValueStability => "value-stability",
         }
     }
 }
@@ -136,6 +139,7 @@ pub struct MirAnalysisManager {
     range_facts: BTreeMap<u32, CachedAnalysis<RangeFacts>>,
     scev: BTreeMap<u32, CachedAnalysis<ScevAnalysis>>,
     memory_ssa: BTreeMap<u32, CachedAnalysis<MemorySsaLite>>,
+    value_stability: BTreeMap<u32, CachedAnalysis<ValueStabilityAnalysis>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -346,6 +350,24 @@ impl MirAnalysisManager {
         })
     }
 
+    pub fn value_stability(&mut self, function: &MirFunction) -> &ValueStabilityAnalysis {
+        const KIND: MirAnalysisKind = MirAnalysisKind::ValueStability;
+        let key = function_key(function.symbol);
+        let epoch = self.analysis_epoch(function.symbol, KIND);
+        let cfg = self.cfg(function).clone();
+        let alias = self.alias_facts(function).clone();
+        let reaching = self.reaching_definitions(function).clone();
+        let memory = self.memory_ssa(function).clone();
+        cached_analysis(
+            &mut self.value_stability,
+            &mut self.stats,
+            key,
+            KIND,
+            epoch,
+            || ValueStabilityAnalysis::new(function, &cfg, &alias, &reaching, &memory),
+        )
+    }
+
     fn analysis_epoch(&self, symbol: SymbolId, kind: MirAnalysisKind) -> AnalysisEpoch {
         AnalysisEpoch {
             program: self.epoch(kind),
@@ -406,7 +428,7 @@ fn cached_analysis<'a, T>(
         .value
 }
 
-const ALL_ANALYSES: [MirAnalysisKind; 9] = [
+const ALL_ANALYSES: [MirAnalysisKind; 10] = [
     MirAnalysisKind::Cfg,
     MirAnalysisKind::DominatorTree,
     MirAnalysisKind::LoopInfo,
@@ -416,6 +438,7 @@ const ALL_ANALYSES: [MirAnalysisKind; 9] = [
     MirAnalysisKind::RangeFacts,
     MirAnalysisKind::Scev,
     MirAnalysisKind::MemorySsa,
+    MirAnalysisKind::ValueStability,
 ];
 
 fn analysis_preserved_with_dependencies(kind: MirAnalysisKind, set: &AnalysisSet) -> bool {
@@ -470,6 +493,12 @@ fn analysis_dependencies(kind: MirAnalysisKind) -> &'static [MirAnalysisKind] {
         ],
         MirAnalysisKind::MemorySsa => &[MirAnalysisKind::Cfg, MirAnalysisKind::AliasFacts],
         MirAnalysisKind::ReachingDefinition => &[MirAnalysisKind::Cfg, MirAnalysisKind::AliasFacts],
+        MirAnalysisKind::ValueStability => &[
+            MirAnalysisKind::Cfg,
+            MirAnalysisKind::AliasFacts,
+            MirAnalysisKind::ReachingDefinition,
+            MirAnalysisKind::MemorySsa,
+        ],
         MirAnalysisKind::Cfg | MirAnalysisKind::AliasFacts => &[],
     }
 }
@@ -614,6 +643,9 @@ impl MirPassContext {
             memory: usage
                 .memory
                 .then(|| self.analyses.memory_ssa(function).clone()),
+            value_stability: usage
+                .value_stability
+                .then(|| self.analyses.value_stability(function).clone()),
         }
     }
 }

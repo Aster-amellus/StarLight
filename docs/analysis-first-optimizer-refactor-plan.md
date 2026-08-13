@@ -278,6 +278,74 @@ stencil interior versioning, or small-object value analysis. Delete their
 superseded local stability predicates. Target the repeated address reconstruction
 visible in `01_mm2.sy`; reject may-alias and unknown-call cases explicitly.
 
+### Phase 2 optimization admission report
+
+1. **Target metric.** In the final RV64GC hot loop, reuse the address already
+   formed for a load when the matching store has the same proved snapshot. The
+   admitted case must remove one index reload, one shift, and one add per
+   iteration without adding a frame, spill/reload, branch, call, or other memory
+   operation.
+2. **Baseline command and result.** At `2a9b786`, run the focused harness with
+   `cargo run --manifest-path
+   temp_result/analysis-first/phase2-address-harness/Cargo.toml -- apply
+   temp_result/analysis-first/phase2-address-harness/current-loop`. The current
+   pass rejects the address-exposed index and produces assembly identical to the
+   baseline. A separately forced, legality-prevalidated candidate removes the
+   three target instructions. Disabling store-address reuse for `01_mm2.sy` and
+   `sl2.sy` produces byte-identical assembly (263 and 253 lines respectively),
+   so those programs are no-regression probes, not claimed benefits.
+3. **Hot-path evidence.** The focused candidate is a loop-body read/modify/write
+   of `data[i]`; the duplicated `lw index; slli; add` sequence executes on every
+   iteration. The production call path is the O1 MIR pipeline's
+   `memory_cleanup()` group into `ReuseUpdateStoreAddress`.
+4. **Cost model.** Capturing the first exact address lengthens one address
+   register's live range through the update, but replaces a serial index load,
+   scale, and base add before the store. The data load/store and induction
+   update remain unchanged.
+5. **Expected upper bound.** The maximum demonstrated gain is three hot-loop
+   instructions per iteration: one load, one shift, and one add. No setup work
+   or branch is expected.
+6. **Correctness risks.** A direct dependency definition, an indirect may-alias
+   write, an unknown call, a consuming `Move`, a backedge/re-execution, or an
+   incomplete memory proof can invalidate the snapshot. Only a shared analysis
+   result of `Stable` authorizes the rewrite; every other lattice state rejects.
+7. **Benchmark protocol.** Freeze the address-exposed positive harness, an
+   intervening alias-write/unknown-call negative, and `29_long_line.sy` as the
+   pressure sample. Compare the same flags and complete final RV64GC function
+   before and after, counting address-chain instructions, loads/stores, calls,
+   branches, frame references, spills, setup, and static footprint. Re-run
+   `01_mm2.sy` and `sl2.sy` as byte/code-cost no-regression probes.
+8. **Abort condition.** Do not keep the behavior unlock if the actual
+   analysis-driven candidate fails to remove the three target instructions, if
+   any unknown state is accepted, or if final assembly adds a frame, spill,
+   branch, memory operation, longer critical dependency, or disproportionate
+   static code. The shared two-consumer analysis refactor may remain only if it
+   is behavior preserving and deletes the duplicated proof code.
+
+### Phase 2 evidence ledger
+
+- The shared `ValueStabilityAnalysis` is cached by the MIR analysis manager and
+  depends on CFG, alias facts, reaching definitions, and MemorySSA. Its positive
+  boundary is an address-exposed scalar whose dynamic snapshot has no direct or
+  aliasing clobber in the queried interval; direct definitions, alias stores,
+  unknown calls, `Move`, unreachable points, incomplete analysis, and
+  memory-valued address dependencies reject.
+- The analysis-driven address-reuse candidate is byte-identical to the frozen
+  legality-prevalidated upper bound. In `.L_main_bb4`, final RV64GC changes from
+  13 to 10 instructions, 4 to 3 loads, and 4 to 3 frame references; stores stay
+  at 2 and branches at 1, with no spill. It removes the second index reload,
+  shift, and base add. Artifacts are under
+  `temp_result/analysis-first/phase2-address-harness/`.
+- `01_mm2.sy`, `sl2.sy`, and the `29_long_line.sy` pressure sample remain
+  byte-identical to the pre-Phase-2 release baseline (`49bc4fd1...`,
+  `5740ba4e...`, and `e79d5825...`). They are no-regression probes, not claimed
+  positive beneficiaries of this phase.
+- Correctness evidence is the full Rust test suite and `100/100` Docker functional
+  cases. Focused producer and consumer coverage includes nested address
+  dependencies, half-open interval boundaries, prior versus in-region unknown
+  calls, address-exposed-but-unclobbered loop bounds, direct/alias clobbers, and
+  memory-valued indices.
+
 ## Phase 3: affine and no-wrap proofs
 
 Extend the existing `AffineResolver` and `RangeFacts`; do not add a competing

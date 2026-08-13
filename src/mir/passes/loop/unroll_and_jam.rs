@@ -74,6 +74,7 @@ impl MirPass for LoopUnrollAndJam {
                 loop_nest: true,
                 alias: true,
                 scev: true,
+                value_stability: true,
                 ..AnalysisUsage::none()
             },
         )
@@ -334,6 +335,18 @@ fn match_reduction_candidate_for_factor(
     let nest =
         analyze_square_counted_loop_nest(function, cfg, analyses.scev(), outer_loop, inner_loop)
             .ok_or(Reject::ControlShape)?;
+    let Some(stability) = analyses.try_value_stability() else {
+        return Err(Reject::ControlShape);
+    };
+    if !stability.all_operands_are_loop_invariant(
+        function,
+        [
+            (outer_loop, &nest.outer.bound),
+            (inner_loop, &nest.inner.bound),
+        ],
+    ) {
+        return Err(Reject::ControlShape);
+    }
     if !nest.has_exact_inner_region([]) {
         return Err(Reject::NestShape);
     }
@@ -763,6 +776,18 @@ fn match_pointwise_control(
         if !counted.has_exact_inner_region([]) {
             return Err(Reject::NestShape);
         }
+        let Some(stability) = analyses.try_value_stability() else {
+            return Err(Reject::ControlShape);
+        };
+        if !stability.all_operands_are_loop_invariant(
+            function,
+            [
+                (outer_loop, &counted.outer.bound),
+                (inner_loop, &counted.inner.bound),
+            ],
+        ) {
+            return Err(Reject::ControlShape);
+        }
         let outer = counted.outer;
         let inner = counted.inner;
         if outer.bound != inner.bound || outer.bound != parent_guard.bound {
@@ -800,6 +825,18 @@ fn match_pointwise_control(
     let counted =
         analyze_guarded_counted_loop_nest(function, cfg, analyses.scev(), outer_loop, inner_loop)
             .ok_or(Reject::ControlShape)?;
+    let Some(stability) = analyses.try_value_stability() else {
+        return Err(Reject::ControlShape);
+    };
+    if !stability.all_operands_are_loop_invariant(
+        function,
+        [
+            (outer_loop, &counted.outer.bound),
+            (inner_loop, &counted.inner.bound),
+        ],
+    ) {
+        return Err(Reject::ControlShape);
+    }
     let outer = counted.outer;
     let inner = counted.inner;
     if outer.bound != inner.bound

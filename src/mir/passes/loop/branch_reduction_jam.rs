@@ -63,6 +63,7 @@ impl MirPass for LoopBranchReductionJam {
                 loop_nest: true,
                 alias: true,
                 scev: true,
+                value_stability: true,
                 ..AnalysisUsage::none()
             },
         )
@@ -192,6 +193,18 @@ fn match_candidate_for_factor(
     let nest =
         analyze_square_counted_loop_nest(function, cfg, analyses.scev(), outer_loop, inner_loop)
             .ok_or(Reject::ControlShape)?;
+    let Some(stability) = analyses.try_value_stability() else {
+        return Err(Reject::ControlShape);
+    };
+    if !stability.all_operands_are_loop_invariant(
+        function,
+        [
+            (outer_loop, &nest.outer.bound),
+            (inner_loop, &nest.inner.bound),
+        ],
+    ) {
+        return Err(Reject::ControlShape);
+    }
     if nest.outer.condition_form == LoopConditionForm::NeZero
         || nest.inner.condition_form == LoopConditionForm::NeZero
     {

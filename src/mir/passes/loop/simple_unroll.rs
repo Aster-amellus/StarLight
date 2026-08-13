@@ -6,12 +6,12 @@ use crate::mir::analysis::alias::{AliasFacts, MemoryBase, StaticObjectFacts};
 use crate::mir::analysis::memory_ssa::{MemoryLocation, MemorySsaLite};
 use crate::mir::analysis::range::{IntRangeFact, RangeFacts, RangeState};
 use crate::mir::analysis::reaching_definition::ReachingDefinitionAnalysis;
+use crate::mir::analysis::value_stability::{ValueStability, ValueStabilityAnalysis};
 use crate::mir::analysis::{
     DominatorTree, NaturalLoop, SmallObjectValueAnalysis, SmallObjectValueQuery,
 };
 use crate::mir::core::expr::{
-    const_i32, fold_binary_const, fold_unary_const, local_address_is_taken, operand_const,
-    operand_local, rvalue_evaluation_is_discardable,
+    const_i32, fold_binary_const, fold_unary_const, operand_const, rvalue_evaluation_is_discardable,
 };
 use crate::mir::core::loop_facts::{LoopEliminationContract, LoopExitFacts, LoopValueContract};
 use crate::mir::core::loop_shape::{LoopConditionForm, LoopSimplifyForm};
@@ -74,6 +74,7 @@ impl MirPass for SimpleLoopUnroll {
                 loop_nest: true,
                 reaching: true,
                 scev: true,
+                value_stability: true,
                 ..AnalysisUsage::none()
             },
         )
@@ -104,6 +105,9 @@ fn optimize_function(
     let reaching = analyses.reaching.as_ref().ok_or_else(|| {
         CompileError::new("internal error: simple unroll requires reaching definitions")
     })?;
+    let value_stability = analyses.try_value_stability().ok_or_else(|| {
+        CompileError::new("internal error: simple unroll requires value stability")
+    })?;
     let mut specialization = None;
     let mut exit_facts = None;
     for loop_id in (0..analyses.loops().loops.len()).rev() {
@@ -114,9 +118,14 @@ fn optimize_function(
             continue;
         };
         counters.inc("loops_seen");
-        let Some((mut candidate, values)) =
-            match_candidate(function, analyses, reaching, natural_loop, &mut exit_facts)
-        else {
+        let Some((mut candidate, values)) = match_candidate(
+            function,
+            analyses,
+            reaching,
+            value_stability,
+            natural_loop,
+            &mut exit_facts,
+        ) else {
             counters.inc("rejected_legality_or_shape");
             continue;
         };
@@ -143,7 +152,13 @@ fn optimize_function(
                 None
             } else {
                 let specialization = specialization.get_or_insert_with(|| {
-                    ValueSpecializationFacts::new(function, objects, analyses, reaching)
+                    ValueSpecializationFacts::new(
+                        function,
+                        objects,
+                        analyses,
+                        reaching,
+                        value_stability,
+                    )
                 });
                 let Some(expansion) = build_value_specialized_expansion(
                     function,
@@ -226,6 +241,7 @@ fn match_candidate(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
     reaching: &ReachingDefinitionAnalysis,
+    value_stability: &ValueStabilityAnalysis,
     natural_loop: &NaturalLoop,
     exit_facts: &mut Option<LoopExitFacts>,
 ) -> Option<(Candidate, LoopValueContract)> {
@@ -237,20 +253,12 @@ fn match_candidate(
     {
         return None;
     }
-    if operand_local(&control.bound).is_some_and(|local| {
-        // Invariant: after preheader constant resolution, unrolling snapshots
-        // the bound once. Every original header guard must observe that value;
-        // direct loop defs or address exposure can change it between trips.
-        local_address_is_taken(function, local)
-            || natural_loop.blocks.iter().any(|block_id| {
-                function.blocks.get(*block_id).is_some_and(|block| {
-                    block
-                        .statements
-                        .iter()
-                        .any(|statement| statement_defines_local(statement, local))
-                })
-            })
-    }) {
+    // Invariant: after preheader constant resolution, unrolling snapshots the
+    // bound once. Every original header guard must observe that value.
+    if !matches!(
+        value_stability.is_loop_invariant(function, natural_loop, &control.bound),
+        ValueStability::Stable(_)
+    ) {
         return None;
     }
     let bound = reaching
@@ -348,6 +356,7 @@ impl ValueSpecializationFacts {
         objects: &StaticObjectFacts,
         analyses: &AnalysisSnapshot,
         reaching: &ReachingDefinitionAnalysis,
+        value_stability: &ValueStabilityAnalysis,
     ) -> Self {
         let alias = AliasFacts::new(function);
         let range = RangeFacts::new(function);
@@ -361,6 +370,7 @@ impl ValueSpecializationFacts {
             analyses.scev(),
             reaching,
             &memory,
+            value_stability,
         );
         Self {
             alias,
