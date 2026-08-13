@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::error::CompileError;
 use crate::hir::ScalarType;
 use crate::mir::analysis::DominatorTree;
-use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
-use crate::mir::analysis::memory_ssa::{MemoryLocation, MemorySsaLite, MemoryStamp};
+use crate::mir::analysis::alias::AliasFacts;
+use crate::mir::analysis::memory_ssa::{ExactMemoryUse, MemoryLocation, MemorySsaLite};
 use crate::mir::core::loop_facts::loop_local_def_counts;
 use crate::mir::core::visit::{
     CopyLoadKind, map_statement_copy_loads, map_terminator_copy_loads, statement_def_place,
@@ -25,12 +25,6 @@ use crate::mir::{
 /// Reuses an exact scalar load when an equal MemorySSA version already has a
 /// materialized value on every path to the dominated use.
 pub struct DominatedLoadCse;
-
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-struct LoadKey {
-    memory: MemoryKey,
-    stamp: MemoryStamp,
-}
 
 #[derive(Clone)]
 struct LoadAvailability {
@@ -55,8 +49,8 @@ struct LoadContext<'a> {
 
 struct RewriteContext<'a> {
     load: LoadContext<'a>,
-    eligible: &'a BTreeSet<LoadKey>,
-    cache: &'a mut BTreeMap<LoadKey, LoadAvailability>,
+    eligible: &'a BTreeSet<ExactMemoryUse>,
+    cache: &'a mut BTreeMap<ExactMemoryUse, LoadAvailability>,
     prefix: &'a mut Vec<Statement>,
     stats: &'a mut RewriteStats,
 }
@@ -199,8 +193,8 @@ fn discover_reuses(
     alias: &AliasFacts,
     memory: &MemorySsaLite,
     loop_defs: &HashMap<BasicBlockId, HashMap<LocalId, usize>>,
-    inherited: &BTreeMap<LoadKey, LoadAvailability>,
-    eligible: &mut BTreeSet<LoadKey>,
+    inherited: &BTreeMap<ExactMemoryUse, LoadAvailability>,
+    eligible: &mut BTreeSet<ExactMemoryUse>,
 ) {
     let Some(block) = function.blocks.get(block_id) else {
         return;
@@ -270,10 +264,10 @@ fn discover_reuses(
 }
 
 fn observe_key(
-    key: LoadKey,
+    key: ExactMemoryUse,
     address_uses: Vec<LocalId>,
-    available: &mut BTreeMap<LoadKey, LoadAvailability>,
-    eligible: &mut BTreeSet<LoadKey>,
+    available: &mut BTreeMap<ExactMemoryUse, LoadAvailability>,
+    eligible: &mut BTreeSet<ExactMemoryUse>,
 ) {
     if available
         .insert(
@@ -289,12 +283,15 @@ fn observe_key(
     }
 }
 
-fn kill_address_dependent(local: LocalId, available: &mut BTreeMap<LoadKey, LoadAvailability>) {
+fn kill_address_dependent(
+    local: LocalId,
+    available: &mut BTreeMap<ExactMemoryUse, LoadAvailability>,
+) {
     available.retain(|_, value| !value.address_uses.contains(&local));
 }
 
 fn retain_loop_invariant_addresses(
-    available: &mut BTreeMap<LoadKey, LoadAvailability>,
+    available: &mut BTreeMap<ExactMemoryUse, LoadAvailability>,
     loop_defs: Option<&HashMap<LocalId, usize>>,
 ) {
     let Some(loop_defs) = loop_defs else {
@@ -318,8 +315,8 @@ fn rewrite_dominator_subtree(
     alias: &AliasFacts,
     memory: &MemorySsaLite,
     loop_defs: &HashMap<BasicBlockId, HashMap<LocalId, usize>>,
-    eligible: &BTreeSet<LoadKey>,
-    inherited: &BTreeMap<LoadKey, LoadAvailability>,
+    eligible: &BTreeSet<ExactMemoryUse>,
+    inherited: &BTreeMap<ExactMemoryUse, LoadAvailability>,
     stats: &mut RewriteStats,
 ) -> Result<(), CompileError> {
     let Some(block_slot) = function.blocks.get_mut(block_id) else {
@@ -419,7 +416,7 @@ fn rewrite_dominator_subtree(
 fn materialize_or_reuse(
     function: &mut MirFunction,
     place: &Place,
-    key: LoadKey,
+    key: ExactMemoryUse,
     scalar: ScalarType,
     address_uses: Vec<LocalId>,
     context: &mut RewriteContext<'_>,
@@ -456,7 +453,7 @@ fn exact_load(
     place: &Place,
     kind: CopyLoadKind,
     context: &LoadContext<'_>,
-) -> Option<(LoadKey, ScalarType, Vec<LocalId>)> {
+) -> Option<(ExactMemoryUse, ScalarType, Vec<LocalId>)> {
     let scalar = match place {
         Place::Global(symbol) => context.global_scalars.get(&symbol.raw()).copied()?,
         Place::Deref(local) if kind == CopyLoadKind::OperandCopy => context
@@ -471,30 +468,12 @@ fn exact_load(
     // pointer dereferences. Admit those values only when the pointer local is
     // structurally stable; equal full MemorySSA stamps then remove a repeated
     // LSU operation without carrying the value through any write or call.
-    // Invariant: an equal MemorySSA stamp proves the loaded object is
-    // unchanged, but it does not version memory reads used to form that
-    // object's address. Dynamic fallback keys therefore require an address
-    // expression made only from constants and non-address-exposed copied
-    // locals; a memory-valued or moved index is Unknown and rejects.
-    let memory = if matches!(place, Place::Deref(_)) {
-        context.alias.locally_stable_exact_place_key(place)?
-    } else {
-        context
-            .alias
-            .precise_place_key(place)
-            .or_else(|| context.alias.locally_stable_exact_place_key(place))?
-    };
-    let stamp = context
+    let memory = context
         .memory
-        .use_stamp_at(context.location, &memory)?
-        .clone();
-    Some((
-        LoadKey { memory, stamp },
-        scalar,
-        local_uses_in_place(place),
-    ))
+        .exact_use_at(context.alias, place, context.location)?;
+    Some((memory, scalar, local_uses_in_place(place)))
 }
 
-fn kill_redefined_local(local: LocalId, cache: &mut BTreeMap<LoadKey, LoadAvailability>) {
+fn kill_redefined_local(local: LocalId, cache: &mut BTreeMap<ExactMemoryUse, LoadAvailability>) {
     cache.retain(|_, cached| cached.local != Some(local) && !cached.address_uses.contains(&local));
 }

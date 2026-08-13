@@ -13569,6 +13569,42 @@ fn load_store_forward_uses_new_version_after_global_write() {
 }
 
 #[test]
+fn load_store_forward_uses_equal_constant_memory_phi() {
+    let (mut program, global) = load_store_forward_diamond(7, 7);
+    let mut pass = LoadStoreForward;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        test_block(&program.functions[0], 3).terminator,
+        Terminator::Return(Some(const_i32(7)))
+    );
+    assert_eq!(
+        exact_global_access_counts(&program.functions[0], global),
+        (0, 2)
+    );
+}
+
+#[test]
+fn load_store_forward_rejects_conflicting_memory_phi_values() {
+    let (mut program, global) = load_store_forward_diamond(7, 8);
+    let mut pass = LoadStoreForward;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        test_block(&program.functions[0], 3).terminator,
+        Terminator::Return(Some(copy_global(global)))
+    );
+    assert_eq!(
+        exact_global_access_counts(&program.functions[0], global),
+        (1, 2)
+    );
+}
+
+#[test]
 fn load_store_forward_does_not_cache_memory_valued_store_as_a_snapshot() {
     let mut blocks = Arena::new();
     let source = SymbolId::from_raw(1);
@@ -14569,6 +14605,56 @@ fn dead_store_elim_keeps_write_before_multi_pred_successor_overwrite() {
     assert_eq!(
         test_block(&program.functions[0], 3).statements,
         vec![assign_i32(x, 2)]
+    );
+}
+
+#[test]
+fn dead_store_elim_removes_equal_constant_store_after_memory_phi() {
+    let (mut program, global) = load_store_forward_diamond(7, 7);
+    test_block_mut(&mut program.functions[0], 3)
+        .statements
+        .push(Statement::Assign {
+            place: Place::Global(global),
+            rvalue: Rvalue::Use(const_i32(7)),
+        });
+    let mut pass = DeadStoreElim;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert!(test_block(&program.functions[0], 3).statements.is_empty());
+    assert_eq!(
+        ctx.stats
+            .counter("dead-store-elimination", "stores_removed"),
+        1
+    );
+}
+
+#[test]
+fn dead_store_elim_keeps_store_after_conflicting_memory_phi() {
+    let (mut program, global) = load_store_forward_diamond(7, 8);
+    let join_store = Statement::Assign {
+        place: Place::Global(global),
+        rvalue: Rvalue::Use(const_i32(7)),
+    };
+    test_block_mut(&mut program.functions[0], 3)
+        .statements
+        .push(join_store.clone());
+    let mut pass = DeadStoreElim;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        test_block(&program.functions[0], 3).statements,
+        vec![join_store]
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("dead-store-elimination", "stores_removed"),
+        0
     );
 }
 
@@ -17517,6 +17603,37 @@ fn loop_carried_store_forwarding_program(
 fn program_with_main(locals: Arena<LocalDecl>, blocks: Arena<BasicBlock>) -> MirProgram {
     let (symbols, function_symbol) = symbol_table_with_main();
     program_with_symbol_table(symbols, function_symbol, locals, blocks)
+}
+
+fn load_store_forward_diamond(left: i32, right: i32) -> (MirProgram, SymbolId) {
+    let global = SymbolId::from_raw(1);
+    let mut locals = Arena::new();
+    let condition = push_i32_local(&mut locals, "condition");
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(condition),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    for value in [left, right] {
+        blocks.push(BasicBlock {
+            statements: vec![Statement::Assign {
+                place: Place::Global(global),
+                rvalue: Rvalue::Use(const_i32(value)),
+            }],
+            terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+        });
+    }
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_global(global))),
+    });
+    let mut program = program_with_main(locals, blocks);
+    program.globals = vec![i32_global(global)];
+    (program, global)
 }
 
 fn mir_from_source(source: &str) -> MirProgram {

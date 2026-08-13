@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use crate::error::CompileError;
 use crate::hir::ScalarType;
 use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
+use crate::mir::analysis::memory_ssa::{MemoryLocation, MemorySsaLite, StoredValueFact};
 use crate::mir::core::cfg::{block_index, predecessor_counts};
 use crate::mir::core::expr::{
     operand_evaluation_is_discardable, place_address_evaluation_is_discardable,
@@ -58,13 +59,7 @@ impl MirPass for DeadStoreElim {
         program: &mut MirProgram,
         ctx: &mut MirPassContext,
     ) -> Result<PreservedAnalyses, CompileError> {
-        // PERF: DSE maintains its own forward last-write map and only asks AA
-        // whether intervening reads may alias it. Requesting MemorySSA here
-        // rebuilt an otherwise-unused O(B*A) analysis for every function.
-        let usage = AnalysisUsage {
-            alias: true,
-            ..AnalysisUsage::none()
-        };
+        let usage = AnalysisUsage::memory();
         FunctionPassDriver::new(self.info(), usage).run(
             program,
             ctx,
@@ -79,6 +74,7 @@ fn eliminate_function(
     counters: &mut PassCounters,
 ) -> Result<ChangeSet, CompileError> {
     let alias = analyses.alias();
+    let memory = analyses.memory();
     let pred_count = predecessor_counts(function)?;
     let mut incoming = vec![None; function.blocks.len()];
     let mut remove = function
@@ -102,6 +98,7 @@ fn eliminate_function(
             &mut last_write,
             &mut remove,
             alias,
+            memory,
             &mut stores_removed,
         );
         for target in forward_successors(block_id, block, &pred_count) {
@@ -135,6 +132,7 @@ fn eliminate_block(
     last_write: &mut BTreeMap<MemoryKey, PendingWrite>,
     remove: &mut [Vec<bool>],
     alias: &AliasFacts,
+    memory: &MemorySsaLite,
     stores_removed: &mut usize,
 ) {
     for (index, statement) in block.statements.iter().enumerate() {
@@ -154,6 +152,7 @@ fn eliminate_block(
                     last_write,
                     remove,
                     alias,
+                    memory,
                     stores_removed,
                 );
             }
@@ -201,6 +200,7 @@ fn record_assignment(
     last_write: &mut BTreeMap<MemoryKey, PendingWrite>,
     remove: &mut [Vec<bool>],
     alias: &AliasFacts,
+    memory: &MemorySsaLite,
     stores_removed: &mut usize,
 ) {
     if let Place::Local(local) = place {
@@ -219,6 +219,23 @@ fn record_assignment(
         kill_may_alias_place(place, last_write, alias);
         return;
     };
+    if let Rvalue::Use(Operand::Const(value)) = rvalue
+        && memory.stored_value_before(
+            alias,
+            place,
+            MemoryLocation::Statement {
+                block: location.block.raw(),
+                index: location.index,
+            },
+        ) == StoredValueFact::Proven(*value)
+        && rvalue_evaluation_is_discardable(rvalue)
+        && place_address_evaluation_is_discardable(place)
+    {
+        // PERF: A same-value MemorySSA meet removes the join store without
+        // extending a scalar live range or adding control flow.
+        mark_removed(location, remove, stores_removed);
+        return;
+    }
     record_write(
         key,
         PendingWrite {

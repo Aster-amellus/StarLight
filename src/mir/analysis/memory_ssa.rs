@@ -1,9 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::hir::ConstValue;
 use crate::mir::analysis::alias::{AliasFacts, MemoryBase, MemoryClobber, MemoryKey};
 use crate::mir::core::cfg::unique_terminator_successors;
 use crate::mir::core::visit::{visit_statement_read_places, visit_terminator_read_places};
-use crate::mir::{BasicBlock, BasicBlockId, MirFunction, Place, Statement, Terminator};
+use crate::mir::{
+    BasicBlock, BasicBlockId, MirFunction, Operand, Place, Rvalue, Statement, Terminator,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MemoryAccessId(u32);
@@ -16,8 +19,9 @@ impl MemoryAccessId {
 
 /// Stable identity for one memory-version merge at a CFG block entry.
 ///
-/// Consumers compare this identity; the analysis deliberately does not retain
-/// incoming operands because no optimization needs a MemoryPhi object graph.
+/// Consumers compare this identity through proof queries. The analysis keeps a
+/// flat incoming-definition list only for conservative fact meets; it does not
+/// expose mutable solver state or a MemoryPhi object graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MemoryPhiId(u32);
 
@@ -47,6 +51,44 @@ pub struct MemoryStamp {
     pub key: Option<ReachingMemoryDef>,
 }
 
+/// Exact object version observed or established at one MIR program point.
+///
+/// Equality is meaningful because `definition` comes from the exact-key
+/// MemorySSA channel. `Unknown` is not an identity and is never exported by
+/// the exact-access queries.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ExactMemoryVersion {
+    key: MemoryKey,
+    definition: ReachingMemoryDef,
+}
+
+impl ExactMemoryVersion {
+    pub fn key(&self) -> &MemoryKey {
+        &self.key
+    }
+}
+
+/// Complete MemorySSA identity for one exact read.
+///
+/// The exact-key version supports store-to-load forwarding. The full stamp is
+/// additionally required when comparing two reads because may-alias writes
+/// advance the base or unknown channel without changing the exact-key channel.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ExactMemoryUse {
+    version: ExactMemoryVersion,
+    stamp: MemoryStamp,
+}
+
+impl ExactMemoryUse {
+    pub fn version(&self) -> &ExactMemoryVersion {
+        &self.version
+    }
+
+    pub fn key(&self) -> &MemoryKey {
+        self.version.key()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemoryAccessKind {
     Use {
@@ -65,6 +107,12 @@ impl MemoryAccessKind {
             Self::Def { clobber } => clobber.exact_key(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredValueFact {
+    Proven(ConstValue),
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +186,8 @@ pub struct MemorySsaLite {
     by_location: BTreeMap<MemoryLocation, Vec<MemoryAccessId>>,
     events_by_block: Vec<Vec<MemoryAccessId>>,
     in_states: Vec<Option<MemoryState>>,
+    stored_values: Vec<StoredValueFact>,
+    phi_incomings: BTreeMap<MemoryPhiId, Vec<ReachingMemoryDef>>,
 }
 
 // PERF: The solver can retain O(B*A) reaching-definition cells. Preserve that
@@ -174,6 +224,8 @@ impl MemorySsaLite {
             by_location: builder.by_location,
             events_by_block: builder.events_by_block,
             in_states: solved.in_states,
+            stored_values: builder.stored_values,
+            phi_incomings: solved.phi_incomings,
         };
         this.fill_use_stamps(function);
         this
@@ -186,6 +238,8 @@ impl MemorySsaLite {
             by_location: BTreeMap::new(),
             events_by_block: vec![Vec::new(); block_count],
             in_states: vec![None; block_count],
+            stored_values: Vec::new(),
+            phi_incomings: BTreeMap::new(),
         }
     }
 
@@ -307,6 +361,145 @@ impl MemorySsaLite {
         })
     }
 
+    /// Returns the shared exact access identity for a read of `place`.
+    ///
+    /// Dynamic places are admitted only when AliasFacts proves their address
+    /// expression changes solely through explicit scalar definitions. This is
+    /// the common legality boundary used by load forwarding and load CSE.
+    pub fn exact_use_at(
+        &self,
+        alias: &AliasFacts,
+        place: &Place,
+        location: MemoryLocation,
+    ) -> Option<ExactMemoryUse> {
+        let key = stable_exact_place_key(alias, place)?;
+        let stamp = self.use_stamp_at(location, &key)?.clone();
+        let definition = stamp.key?;
+        if definition == ReachingMemoryDef::Unknown
+            || stamp.unknown == ReachingMemoryDef::Unknown
+            || stamp.base == Some(ReachingMemoryDef::Unknown)
+            || stamp.all == Some(ReachingMemoryDef::Unknown)
+        {
+            return None;
+        }
+        Some(ExactMemoryUse {
+            version: ExactMemoryVersion { key, definition },
+            stamp,
+        })
+    }
+
+    /// Returns the exact version established by a write to `place`.
+    pub fn exact_def_at(
+        &self,
+        alias: &AliasFacts,
+        place: &Place,
+        location: MemoryLocation,
+    ) -> Option<ExactMemoryVersion> {
+        let key = stable_exact_place_key(alias, place)?;
+        let definition = self.key_def_at(location, &key)?;
+        Some(ExactMemoryVersion { key, definition })
+    }
+
+    /// Returns the scalar constant held by an exact global immediately before
+    /// `location`, when every reaching memory definition proves the same value.
+    pub fn stored_value_before(
+        &self,
+        alias: &AliasFacts,
+        place: &Place,
+        location: MemoryLocation,
+    ) -> StoredValueFact {
+        if !self.complete {
+            return StoredValueFact::Unknown;
+        }
+        let Some(key @ MemoryKey::Global(_)) = alias.precise_place_key(place) else {
+            return StoredValueFact::Unknown;
+        };
+        let Some(state) = self.state_before_location(location) else {
+            return StoredValueFact::Unknown;
+        };
+        self.stored_value_for_stamp(&key, &stamp_for_key(&state, Some(&key)))
+    }
+
+    pub fn stored_value_at_use(&self, exact_use: &ExactMemoryUse) -> StoredValueFact {
+        let expected_key = exact_use.key();
+        if !self.complete || !matches!(expected_key, MemoryKey::Global(_)) {
+            return StoredValueFact::Unknown;
+        }
+        self.stored_value_for_stamp(expected_key, &exact_use.stamp)
+    }
+
+    fn stored_value_for_stamp(
+        &self,
+        expected_key: &MemoryKey,
+        stamp: &MemoryStamp,
+    ) -> StoredValueFact {
+        if stamp.unknown != ReachingMemoryDef::Entry {
+            return StoredValueFact::Unknown;
+        }
+        let (Some(key_definition), Some(base_definition)) = (stamp.key, stamp.base) else {
+            return StoredValueFact::Unknown;
+        };
+        meet_stored_values([
+            self.stored_value_for_definition(expected_key, key_definition, &mut BTreeSet::new()),
+            self.stored_value_for_definition(expected_key, base_definition, &mut BTreeSet::new()),
+        ])
+    }
+
+    fn stored_value_for_definition(
+        &self,
+        expected_key: &MemoryKey,
+        definition: ReachingMemoryDef,
+        active_phis: &mut BTreeSet<MemoryPhiId>,
+    ) -> StoredValueFact {
+        match definition {
+            ReachingMemoryDef::Access(id) => self.stored_value_for_access(expected_key, id),
+            ReachingMemoryDef::Phi(id) => self.stored_value_for_phi(expected_key, id, active_phis),
+            ReachingMemoryDef::Entry | ReachingMemoryDef::Unknown => StoredValueFact::Unknown,
+        }
+    }
+
+    fn stored_value_for_access(
+        &self,
+        expected_key: &MemoryKey,
+        id: MemoryAccessId,
+    ) -> StoredValueFact {
+        let Some(access) = self.access(id) else {
+            return StoredValueFact::Unknown;
+        };
+        let MemoryAccessKind::Def { clobber } = &access.kind else {
+            return StoredValueFact::Unknown;
+        };
+        if clobber.clobbers_unknown() || clobber.exact_key() != Some(expected_key) {
+            return StoredValueFact::Unknown;
+        }
+        self.stored_values
+            .get(id.raw() as usize)
+            .cloned()
+            .unwrap_or(StoredValueFact::Unknown)
+    }
+
+    fn stored_value_for_phi(
+        &self,
+        expected_key: &MemoryKey,
+        id: MemoryPhiId,
+        active_phis: &mut BTreeSet<MemoryPhiId>,
+    ) -> StoredValueFact {
+        if !active_phis.insert(id) {
+            return StoredValueFact::Unknown;
+        }
+        let result = self
+            .phi_incomings
+            .get(&id)
+            .map(|incomings| {
+                meet_stored_values(incomings.iter().map(|definition| {
+                    self.stored_value_for_definition(expected_key, *definition, active_phis)
+                }))
+            })
+            .unwrap_or(StoredValueFact::Unknown);
+        active_phis.remove(&id);
+        result
+    }
+
     fn fill_use_stamps(&mut self, function: &MirFunction) {
         for (block_id, _) in function.blocks.iter() {
             let block_index = block_id.raw() as usize;
@@ -346,6 +539,7 @@ struct MemoryEventBuilder<'a> {
     accesses: Vec<MemoryAccess>,
     by_location: BTreeMap<MemoryLocation, Vec<MemoryAccessId>>,
     events_by_block: Vec<Vec<MemoryAccessId>>,
+    stored_values: Vec<StoredValueFact>,
 }
 
 impl<'a> MemoryEventBuilder<'a> {
@@ -355,6 +549,7 @@ impl<'a> MemoryEventBuilder<'a> {
             accesses: Vec::new(),
             by_location: BTreeMap::new(),
             events_by_block: vec![Vec::new(); function.blocks.len()],
+            stored_values: Vec::new(),
         }
     }
 
@@ -387,11 +582,27 @@ impl<'a> MemoryEventBuilder<'a> {
             self.push_use(location, self.read_key_for_place(place));
         });
         match statement {
-            Statement::Assign { place, .. } | Statement::ZeroInit { place, .. } => {
-                self.push_def(location, self.alias.place_clobber(place));
+            Statement::Assign { place, rvalue } => {
+                self.push_def(
+                    location,
+                    self.alias.place_clobber(place),
+                    stored_rvalue_snapshot(rvalue),
+                );
             }
-            Statement::Store { address, .. } => {
-                self.push_def(location, self.alias.address_clobber(address));
+            // A ZeroInit describes a byte range rather than one typed scalar
+            // value. Until the footprint analysis proves that it covers
+            // exactly one queried scalar, its stored-value fact is Unknown.
+            Statement::ZeroInit { place, .. } => self.push_def(
+                location,
+                self.alias.place_clobber(place),
+                StoredValueFact::Unknown,
+            ),
+            Statement::Store { address, value, .. } => {
+                self.push_def(
+                    location,
+                    self.alias.address_clobber(address),
+                    stored_operand_snapshot(value),
+                );
             }
         }
     }
@@ -401,9 +612,13 @@ impl<'a> MemoryEventBuilder<'a> {
             self.push_use(location, self.read_key_for_place(place));
         });
         if let Terminator::Call { destination, .. } = terminator {
-            self.push_def(location, MemoryClobber::Unknown);
+            self.push_def(location, MemoryClobber::Unknown, StoredValueFact::Unknown);
             if let Some(destination) = destination {
-                self.push_def(location, self.alias.place_clobber(destination));
+                self.push_def(
+                    location,
+                    self.alias.place_clobber(destination),
+                    StoredValueFact::Unknown,
+                );
             }
         }
     }
@@ -421,16 +636,28 @@ impl<'a> MemoryEventBuilder<'a> {
                 stamp: entry_stamp(key.as_ref()),
                 key,
             },
+            StoredValueFact::Unknown,
         );
     }
 
-    fn push_def(&mut self, location: MemoryLocation, clobber: MemoryClobber) {
-        self.push_access(location, MemoryAccessKind::Def { clobber });
+    fn push_def(
+        &mut self,
+        location: MemoryLocation,
+        clobber: MemoryClobber,
+        stored_value: StoredValueFact,
+    ) {
+        self.push_access(location, MemoryAccessKind::Def { clobber }, stored_value);
     }
 
-    fn push_access(&mut self, location: MemoryLocation, kind: MemoryAccessKind) {
+    fn push_access(
+        &mut self,
+        location: MemoryLocation,
+        kind: MemoryAccessKind,
+        stored_value: StoredValueFact,
+    ) {
         let id = MemoryAccessId(self.accesses.len() as u32);
         self.accesses.push(MemoryAccess { id, location, kind });
+        self.stored_values.push(stored_value);
         self.by_location.entry(location).or_default().push(id);
         let block = match location {
             MemoryLocation::Statement { block, .. } | MemoryLocation::Terminator { block } => block,
@@ -443,11 +670,13 @@ impl<'a> MemoryEventBuilder<'a> {
 
 struct SolvedMemoryStates {
     in_states: Vec<Option<MemoryState>>,
+    phi_incomings: BTreeMap<MemoryPhiId, Vec<ReachingMemoryDef>>,
 }
 
 #[derive(Default)]
 struct MemoryJoinTable {
     ids: BTreeMap<(u32, MemoryChannel), MemoryPhiId>,
+    incomings: BTreeMap<MemoryPhiId, Vec<ReachingMemoryDef>>,
     merge_operand_visits: usize,
 }
 
@@ -493,7 +722,7 @@ impl MemoryJoinTable {
             }
             return Ok(ReachingMemoryDef::Unknown);
         }
-        let component = (block.raw(), channel);
+        let component = (block.raw(), channel.clone());
         let existing = self.ids.get(&component).copied();
         if existing.is_none() && all_common {
             return Ok(common);
@@ -509,6 +738,7 @@ impl MemoryJoinTable {
             self.ids.insert(component, id);
             id
         };
+        self.incomings.insert(id, incomings.to_vec());
 
         // Once a component has observed distinct reaching definitions, keep
         // its stable phi identity even if a later solver round temporarily
@@ -601,7 +831,10 @@ fn solve_memory_states(
         }
     }
 
-    Some(SolvedMemoryStates { in_states })
+    Some(SolvedMemoryStates {
+        in_states,
+        phi_incomings: joins.incomings,
+    })
 }
 
 fn unique_predecessors(function: &MirFunction) -> Option<Vec<Vec<BasicBlockId>>> {
@@ -737,6 +970,45 @@ fn transfer_access(state: &mut MemoryState, id: MemoryAccessId, kind: &MemoryAcc
     if let Some(key) = clobber.exact_key() {
         state.set_key(key.clone(), def);
     }
+}
+
+fn stored_rvalue_snapshot(rvalue: &Rvalue) -> StoredValueFact {
+    match rvalue {
+        Rvalue::Use(value) => stored_operand_snapshot(value),
+        Rvalue::Load(_)
+        | Rvalue::Unary { .. }
+        | Rvalue::Binary { .. }
+        | Rvalue::Cast { .. }
+        | Rvalue::AddressOf(_) => StoredValueFact::Unknown,
+    }
+}
+
+fn stored_operand_snapshot(value: &Operand) -> StoredValueFact {
+    match value {
+        Operand::Const(value) => StoredValueFact::Proven(*value),
+        Operand::Copy(_) | Operand::Move(_) => StoredValueFact::Unknown,
+    }
+}
+
+fn meet_stored_values(values: impl IntoIterator<Item = StoredValueFact>) -> StoredValueFact {
+    let mut common = None;
+    for value in values {
+        let StoredValueFact::Proven(value) = value else {
+            return StoredValueFact::Unknown;
+        };
+        match &common {
+            None => common = Some(value),
+            Some(common) if *common == value => {}
+            Some(_) => return StoredValueFact::Unknown,
+        }
+    }
+    common.map_or(StoredValueFact::Unknown, StoredValueFact::Proven)
+}
+
+fn stable_exact_place_key(alias: &AliasFacts, place: &Place) -> Option<MemoryKey> {
+    alias
+        .precise_place_key(place)
+        .or_else(|| alias.locally_stable_exact_place_key(place))
 }
 
 fn stamp_for_key(state: &MemoryState, key: Option<&MemoryKey>) -> MemoryStamp {

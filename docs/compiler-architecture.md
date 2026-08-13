@@ -213,30 +213,43 @@ trip count 逐值扩宽。widening 后若下一次 wrapping i32 transfer 可能�
 predecessor 的 reaching definition 首次出现分歧时，unknown-memory channel 与
 direct `MemoryKey::Global` channel 会在 block entry 建立由
 `(block, Option<MemoryKey>)` 标识的稳定 join ID；该 ID 只在本次 analysis 的
-fixed-point 求解内有意义，consumer 只比较版本身份。显式 Phi incoming 对象图
-已经删除，因为生产 pass 不读取 block/key/incoming 列表。其余非 Global
-exact-key channel 暂时保留原有的保守 `Unknown` join，避免在尚无合法消费者时
-建立大量无用版本。function entry 的 synthetic `Entry` state 会与可达 backedge
-一同合并，不可达前驱不参与 merge。求解完成后只保留 block-entry state 与 use
-stamp，edge/block-exit state 和 join table 都不进入 analysis snapshot。state
-cell、merge-work visit 和 solver step 都有硬预算；任一预算超限或计数溢出都会
+fixed-point 求解内有意义。analysis snapshot 保留平坦的 Phi incoming definition
+列表，但不暴露可变的求解状态或 edge/block-exit state；consumer 只能通过
+`exact_use_at`、`exact_def_at` 和 stored-value query 消费证明事实。其余非 Global
+exact-key channel 暂时保留原有的保守 `Unknown` join，避免在尚无合法消费者时建立
+大量无用版本。function entry 的 synthetic `Entry` state 会与可达 backedge 一同
+合并，不可达前驱不参与 merge。state cell、merge-work visit 和 solver step 都有
+硬预算；任一预算超限或计数溢出都会
 产生 `is_complete() == false` 的空分析结果，依赖“无 clobber”结论的变换必须
 拒绝。完整分析还按 block 暴露源码顺序的连续
 access slice；`RegionMemoryEffects` 可直接从这些 Def 事件建立 alias-aware
 clobber summary，避免 consumer 重新扫描 MIR 或按函数事件过滤 block。
+
+MemorySSA 同时记录每个 Def access 的保守 stored-value snapshot。当前可证明的
+正事实只覆盖 direct scalar global：查询点必须有完整 analysis，unknown channel
+仍为 `Entry`，exact key 与 precise base 两个 reaching definition 都能递归解析为
+同一个 `ConstValue`；任一 incoming 是 `Entry`、`Unknown`、unknown call、may-alias
+clobber、Copy/Move、ZeroInit、不同常量、循环 Phi 或非 exact global 都返回
+`StoredValueFact::Unknown`。这个事实证明的是“该 program point 的 exact global
+持有同一常量值”，不是“MemoryPhi 身份相同所以值相同”。读点和写入前点分别由
+`stored_value_at_use` 与 `stored_value_before` 暴露。
 MIR statement/terminator 的值读取顺序由 `mir::core::visit` 的
 `visit_*_read_places` 唯一定义：assignment destination 与 `AddressOf` 只枚举
 形成地址所需的值，普通 operand/load 才枚举被读取的完整 place。MemorySSA、
 DSE 和 repeat-overwrite 共用这一边界，不再各自维护一套 Rvalue/Operand/Place
 递归。可被标量 copy 替换的 load site 也由同一模块区分 operand copy、显式
-`Rvalue::Load`、不可替换的 `Move`/`AddressOf` 和写目标；dominated-load CSE
-与 repeated-load materialization 只提供各自的 MemorySSA key、可用性和收益判断。
+`Rvalue::Load`、不可替换的 `Move`/`AddressOf` 和写目标；load/store forwarding
+与 dominated-load CSE 共用 `ExactMemoryUse`/`ExactMemoryVersion`，DSE 只通过
+`stored_value_before` 删除已证明的同值 direct-global store，不再增加自己的
+join-value meet。repeated-load materialization 仍只提供自己的 MemorySSA key、
+可用性和收益判断。
 
 这仍不是带 clobber walker 和 object/base epoch 的完整 MemorySSA。exact-key 与
 unknown-memory 两个 channel 的 stamp 可支撑现有保守查询，但稳定 Phi 身份当前
-只承诺给 direct-global key；具体变换仍须独立证明对象是标量。indexed/range PRE
-仍须独立的 overlap proof 或 object/base epoch，不能仅因存在稳定 join ID 就获得
-合法性。
+只承诺给 direct-global key；stored-value snapshot 也只承诺同一 exact global
+constant。具体变换仍须独立证明对象是标量。indexed/range PRE、byte-range DSE 和
+partial overwrite 仍须独立的 overlap proof 或 object/base epoch，不能仅因存在
+稳定 join ID 就获得合法性。
 
 Loop transforms that reorder iterations or statements must ask dependence
 analysis before changing order. A missing affine expression, unknown base

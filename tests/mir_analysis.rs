@@ -7,6 +7,7 @@ use starlight_compiler::mir::analysis::alias::{AliasFacts, MemoryBase, MemoryClo
 use starlight_compiler::mir::analysis::memory_effects::RegionMemoryEffects;
 use starlight_compiler::mir::analysis::memory_ssa::{
     MemoryAccess, MemoryAccessKind, MemoryLocation, MemoryPhiId, MemorySsaLite, ReachingMemoryDef,
+    StoredValueFact,
 };
 use starlight_compiler::mir::analysis::range::{
     I32NoWrapFact, IntRangeFact, RangeFacts, RangeState, prove_i32_binary_no_wrap_facts,
@@ -4486,6 +4487,49 @@ fn memory_ssa_builds_exact_key_phi_for_diamond() {
         panic!("expected joined local access to be a use");
     };
     assert_eq!(local_stamp.key, Some(ReachingMemoryDef::Unknown));
+    let alias = AliasFacts::new(&function);
+    assert_eq!(
+        memory.exact_use_at(
+            &alias,
+            &Place::Local(branch_local),
+            MemoryLocation::Statement { block: 3, index: 1 },
+        ),
+        None,
+        "an Unknown reaching definition is not an exact-version proof"
+    );
+}
+
+#[test]
+fn memory_ssa_proves_equal_constant_snapshots_at_join() {
+    let (function, global) =
+        stored_value_diamond(DiamondStoredValue::Const(7), DiamondStoredValue::Const(7));
+
+    assert_eq!(
+        stored_global_values_at_join(&function, global),
+        [
+            StoredValueFact::Proven(ConstValue::I32(7)),
+            StoredValueFact::Proven(ConstValue::I32(7)),
+        ]
+    );
+}
+
+#[test]
+fn memory_ssa_rejects_unproved_join_snapshots() {
+    let cases = [
+        (DiamondStoredValue::Const(7), DiamondStoredValue::Const(8)),
+        (DiamondStoredValue::Const(7), DiamondStoredValue::Missing),
+        (DiamondStoredValue::Const(7), DiamondStoredValue::Call),
+        (DiamondStoredValue::Copy, DiamondStoredValue::Copy),
+    ];
+
+    for (left, right) in cases {
+        let (function, global) = stored_value_diamond(left, right);
+        assert_eq!(
+            stored_global_values_at_join(&function, global),
+            [StoredValueFact::Unknown, StoredValueFact::Unknown],
+            "unexpected proof for {left:?} / {right:?}"
+        );
+    }
 }
 
 #[test]
@@ -5785,6 +5829,109 @@ fn push_param(locals: &mut Arena<LocalDecl>, name: &str, ty: MirType) -> LocalId
 fn memory_ssa(function: &MirFunction) -> MemorySsaLite {
     let alias = AliasFacts::new(function);
     MemorySsaLite::new(function, &alias)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DiamondStoredValue {
+    Const(i32),
+    Copy,
+    Missing,
+    Call,
+}
+
+fn stored_value_diamond(
+    left: DiamondStoredValue,
+    right: DiamondStoredValue,
+) -> (MirFunction, SymbolId) {
+    let global = SymbolId::from_raw(170);
+    let mut locals = Arena::new();
+    let condition = push_local(&mut locals, "condition", MirType::I32, None);
+    let source = push_local(&mut locals, "source", MirType::I32, None);
+    let result = push_local(&mut locals, "result", MirType::I32, None);
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(condition))),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    push_stored_value_branch(&mut blocks, global, source, left, BasicBlockId::from_raw(3));
+    push_stored_value_branch(
+        &mut blocks,
+        global,
+        source,
+        right,
+        BasicBlockId::from_raw(3),
+    );
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(result),
+            rvalue: Rvalue::Load(Place::Global(global)),
+        }],
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(result))))),
+    });
+    (
+        MirFunction {
+            symbol: SymbolId::from_raw(171),
+            sig: FunctionSig {
+                ret: HirType::I32,
+                params: Vec::new(),
+            },
+            locals,
+            blocks,
+            entry: BasicBlockId::from_raw(0),
+        },
+        global,
+    )
+}
+
+fn push_stored_value_branch(
+    blocks: &mut Arena<BasicBlock>,
+    global: SymbolId,
+    source: LocalId,
+    value: DiamondStoredValue,
+    target: BasicBlockId,
+) {
+    let statements = match value {
+        DiamondStoredValue::Const(value) => vec![Statement::Assign {
+            place: Place::Global(global),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(value))),
+        }],
+        DiamondStoredValue::Copy => vec![Statement::Assign {
+            place: Place::Global(global),
+            rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(source)))),
+        }],
+        DiamondStoredValue::Missing | DiamondStoredValue::Call => Vec::new(),
+    };
+    let terminator = if matches!(value, DiamondStoredValue::Call) {
+        Terminator::Call {
+            callee: SymbolId::from_raw(172),
+            args: Vec::new(),
+            destination: None,
+            target,
+        }
+    } else {
+        Terminator::Goto(target)
+    };
+    blocks.push(BasicBlock {
+        statements,
+        terminator,
+    });
+}
+
+fn stored_global_values_at_join(function: &MirFunction, global: SymbolId) -> [StoredValueFact; 2] {
+    let alias = AliasFacts::new(function);
+    let memory = MemorySsaLite::new(function, &alias);
+    let location = MemoryLocation::Statement { block: 3, index: 0 };
+    let exact_use = memory
+        .exact_use_at(&alias, &Place::Global(global), location)
+        .unwrap_or_else(|| panic!("missing exact join use"));
+    [
+        memory.stored_value_at_use(&exact_use),
+        memory.stored_value_before(&alias, &Place::Global(global), location),
+    ]
 }
 
 fn value_stability_analysis(

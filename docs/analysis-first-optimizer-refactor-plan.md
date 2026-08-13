@@ -447,30 +447,37 @@ adding spills, a longer recurrence dependency, or disproportionate setup code.
 
 ## Phase 4: precise memory access facts
 
-Extend MemorySSA and `RegionMemoryEffects` with reusable access footprints and
-value snapshots:
+Extend MemorySSA with reusable exact access identity and scalar stored-value
+snapshots. Byte-range footprints and coverage-driven DSE are separate follow-up
+work; they are not credited as complete until an exact overlap/coverage proof
+and assembly-positive consumer are admitted.
 
 ```text
-AccessFootprint = Exact { key, byte_range }
-                | MayAlias(base)
-                | Unknown(reason)
+ExactMemoryUse = { exact_key, exact_key_reaching_def, full_memory_stamp }
+
+StoredValueFact = Proven(ConstValue)
+                | Unknown
 ```
 
 Required queries:
 
-- read and write footprint at a program point;
-- whether a later write fully covers an earlier write;
-- whether a loaded value snapshot is stable between two points;
+- exact read identity at a program point;
+- exact write identity at a program point;
+- stored scalar value observed by an exact read, when all reaching exact/global
+  and base-channel definitions recursively agree;
 - exact clobber identity across CFG joins when supported.
 
-Migrate at least two of DSE, local CSE, load/store forwarding, repeated-load
-materialization, and redundant store-back elimination. Delete pass-local
-`WriteCoverage`, pending-write, memory-dependency, or equivalent walkers only
-after the shared queries cover their current negative cases.
+Migrate at least two of local CSE, load/store forwarding, repeated-load
+materialization, DSE, and redundant store-back elimination. Delete pass-local
+exact-key stamp or value-snapshot walkers only after the shared queries cover
+their current negative cases.
 
-Use `01_mm2.sy` and `sl2.sy` as positive probes and an intervening may-alias
-write/unknown-call case as the legality negative. The final assembly target is
-fewer hot loads/stores or address reconstructions with no replacement spill
+Use the scalar-global equal-store diamond as the positive probe and
+intervening different-value, one-sided write, copied value, and unknown-call
+cases as legality negatives. Use `01_mm2.sy` and `sl2.sy` only as
+no-regression pressure/transfer probes for this subphase unless their final
+assembly contains the admitted direct-global join shape. The final assembly
+target is fewer hot loads or address reconstructions with no replacement spill
 traffic or longer load-use chain.
 
 ### Phase 4 optimization admission report
@@ -509,6 +516,53 @@ traffic or longer load-use chain.
    load/store, frame/spill, branch, longer dependency chain, or disproportionate
    code footprint. Keep an analysis-only refactor only if both consumers use
    the shared fact and their duplicate proof logic is deleted.
+
+### Phase 4a implementation status
+
+- `MemorySsaLite` now exports `ExactMemoryUse`, `ExactMemoryVersion`, and
+  `stored_value_before`. `LoadStoreForward` and `DominatedLoadCse` both consume
+  the shared exact program-point facts; their pass-local exact-key/stamp structs
+  and helper queries were deleted. `DeadStoreElim` consumes the shared
+  stored-value fact only for same-value direct-global store deletion.
+- `MemorySsaLite::{stored_value_at_use, stored_value_before}` prove only direct
+  scalar global constant snapshots. The proof requires complete MemorySSA, an
+  exact global key, an `Entry` unknown-memory channel, and recursive agreement
+  through both exact-key and precise-base reaching definitions. `Entry`,
+  `Unknown`, cycles,
+  conflicting Phi incoming values, one-sided writes, unknown calls, may-alias
+  clobbers, `Copy`/`Move`, `ZeroInit`, and non-global exact keys return
+  `Unknown`.
+- `LoadStoreForward` uses the stored-value fact after its ordinary local cache
+  misses. The enabled load rewrite is the admitted diamond shape: both
+  predecessors store the same constant to the same exact scalar global and the
+  join reads it. `DeadStoreElim` uses the same fact before a constant store and
+  deletes only a store that writes the already-proved value. Equal MemorySSA Phi
+  identity by itself is never used as a value proof.
+- Focused correctness tests:
+  `cargo test --test mir_analysis memory_ssa -- --nocapture` passes 15/15;
+  `cargo test --test mir_passes load_store_forward -- --nocapture` passes
+  15/15; `cargo test --test mir_passes dead_store_elim -- --nocapture` passes
+  16/16. Positive tests prove the equal-constant join for both load forwarding
+  and same-value store deletion; negative tests cover conflicting values,
+  missing writes, unknown calls, copied values, and existing alias/cache
+  boundaries.
+- Final RV64GC evidence is under
+  `temp_result/analysis-first/phase4-*`. The positive diamond changes the join
+  from `lla` plus `lw` to `li 7`, eliminating the final global load; parsed
+  static assembly count changes from 12 to 11, loads from 1 to 0, stores remain
+  2, control-transfer instructions remain 3, and frame/spill references remain
+  zero. The independent `diamond_global_redundant_store.sy` probe changes from
+  14 to 11 static instructions and from 3 to 2 stores by deleting the join
+  `li` + `lla` + `sw`; control transfers stay at 3 and frame/spill references
+  stay at zero. Conflict, one-sided write, unknown-call, copied-value, and
+  conflicting redundant-store negatives are byte-identical to the baseline.
+  `01_mm2.sy` and `sl2.sy` are also byte-identical to the baseline in this
+  subphase, so they are recorded as no-regression probes, not positive
+  beneficiaries.
+- Phase 4 is not complete for byte-range DSE or partial overwrite reasoning.
+  That follow-up needs a new admission report proving exact object/range
+  coverage and a final-assembly load/store reduction before any DSE behavior is
+  enabled.
 
 ## Phase 5: evaluation and scalar-domain facts
 

@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 
 use crate::error::CompileError;
 use crate::mir::analysis::alias::{AliasFacts, MemoryKey};
-use crate::mir::analysis::memory_ssa::{MemoryLocation, MemorySsaLite, ReachingMemoryDef};
+use crate::mir::analysis::memory_ssa::{
+    ExactMemoryVersion, MemoryLocation, MemorySsaLite, StoredValueFact,
+};
 use crate::mir::core::cfg::{block_index, forward_successors, predecessor_counts};
 use crate::mir::core::expr::copy_local;
 use crate::mir::core::visit::{
@@ -24,12 +26,6 @@ use crate::mir::{
 };
 
 pub struct LoadStoreForward;
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct LoadVersionKey {
-    key: MemoryKey,
-    key_def: ReachingMemoryDef,
-}
 
 #[derive(Debug, Clone)]
 struct CachedValue {
@@ -102,7 +98,7 @@ fn forward_function(
 fn forward_block(
     block_id: BasicBlockId,
     block: &mut BasicBlock,
-    cache: &mut BTreeMap<LoadVersionKey, CachedValue>,
+    cache: &mut BTreeMap<ExactMemoryVersion, CachedValue>,
     alias: &AliasFacts,
     memory: &MemorySsaLite,
 ) -> (bool, usize) {
@@ -186,39 +182,29 @@ fn record_local_load(
     local: LocalId,
     rvalue: &Rvalue,
     location: MemoryLocation,
-    cache: &mut BTreeMap<LoadVersionKey, CachedValue>,
+    cache: &mut BTreeMap<ExactMemoryVersion, CachedValue>,
     alias: &AliasFacts,
     memory: &MemorySsaLite,
 ) {
-    match rvalue {
-        Rvalue::Use(Operand::Copy(place)) => {
-            // Invariant: after `local = place`, every later spelling of
-            // `place` observes the new value of `local`. If `local` helped
-            // form the loaded address, the just-loaded value belongs to the
-            // old address expression and cannot be cached for the new one.
-            if local_uses_in_place(place).contains(&local)
-                || !local_value_is_cacheable(local, alias)
-            {
-                return;
-            }
-            if let Some(version) = load_version_key(place, location, alias, memory) {
-                cache.insert(version, cached_copy_local_load(local, place));
-            }
+    let place = match rvalue {
+        Rvalue::Use(Operand::Copy(place)) => place.as_ref(),
+        Rvalue::Load(place) => place,
+        Rvalue::Use(_) | Rvalue::Unary { .. } | Rvalue::Binary { .. } | Rvalue::Cast { .. } => {
+            return;
         }
-        Rvalue::Load(place) => {
-            // Same address-stability boundary as copy loads: the destination
-            // cannot also be an address input for the cached dynamic place.
-            if local_uses_in_place(place).contains(&local)
-                || !local_value_is_cacheable(local, alias)
-            {
-                return;
-            }
-            if let Some(version) = load_version_key(place, location, alias, memory) {
-                cache.insert(version, cached_copy_local_load(local, place));
-            }
-        }
-        Rvalue::Use(_) | Rvalue::Unary { .. } | Rvalue::Binary { .. } | Rvalue::Cast { .. } => {}
-        Rvalue::AddressOf(_) => {}
+        Rvalue::AddressOf(_) => return,
+    };
+    // Invariant: after `local = place`, every later spelling of `place`
+    // observes the new value of `local`. If `local` helped form the loaded
+    // address, the just-loaded value belongs to the old address expression.
+    if local_uses_in_place(place).contains(&local) || !local_value_is_cacheable(local, alias) {
+        return;
+    }
+    if let Some(exact_use) = memory.exact_use_at(alias, place, location) {
+        cache.insert(
+            exact_use.version().clone(),
+            cached_copy_local_load(local, place),
+        );
     }
 }
 
@@ -226,11 +212,11 @@ fn record_memory_write(
     place: &Place,
     rvalue: &Rvalue,
     location: MemoryLocation,
-    cache: &mut BTreeMap<LoadVersionKey, CachedValue>,
+    cache: &mut BTreeMap<ExactMemoryVersion, CachedValue>,
     alias: &AliasFacts,
     memory: &MemorySsaLite,
 ) {
-    let Some(version) = store_version_key(place, location, alias, memory) else {
+    let Some(version) = memory.exact_def_at(alias, place, location) else {
         return;
     };
     let Rvalue::Use(value) = rvalue else {
@@ -254,7 +240,7 @@ fn record_memory_write(
 fn rewrite_terminator(
     terminator: &mut Terminator,
     location: MemoryLocation,
-    cache: &mut BTreeMap<LoadVersionKey, CachedValue>,
+    cache: &mut BTreeMap<ExactMemoryVersion, CachedValue>,
     alias: &AliasFacts,
     memory: &MemorySsaLite,
 ) {
@@ -269,21 +255,29 @@ fn rewrite_terminator(
 fn rewrite_operand(
     operand: &mut Operand,
     location: MemoryLocation,
-    cache: &BTreeMap<LoadVersionKey, CachedValue>,
+    cache: &BTreeMap<ExactMemoryVersion, CachedValue>,
     alias: &AliasFacts,
     memory: &MemorySsaLite,
 ) {
     let Operand::Copy(place) = operand else {
         return;
     };
-    if let Some(version) = load_version_key(place, location, alias, memory) {
-        if let Some(cached) = cache.get(&version) {
-            *operand = cached.value.clone();
-        }
+    let Some(exact_use) = memory.exact_use_at(alias, place, location) else {
+        return;
+    };
+    if let Some(cached) = cache.get(exact_use.version()) {
+        *operand = cached.value.clone();
+        return;
+    }
+    // PERF: Equal stored-value snapshots at a join remove the final exact
+    // global load and its address materialization without extending a live
+    // scalar across either predecessor.
+    if let StoredValueFact::Proven(value) = memory.stored_value_at_use(&exact_use) {
+        *operand = Operand::Const(value);
     }
 }
 
-fn kill_local(local: LocalId, cache: &mut BTreeMap<LoadVersionKey, CachedValue>) {
+fn kill_local(local: LocalId, cache: &mut BTreeMap<ExactMemoryVersion, CachedValue>) {
     cache.retain(|_, cached| {
         !cached.uses.contains(&local) && !operand_mentions_local(&cached.value, local)
     });
@@ -307,7 +301,7 @@ fn cached_copy_local_load(local: LocalId, loaded_place: &Place) -> CachedValue {
 fn redundant_store_back(
     place: &Place,
     rvalue: &Rvalue,
-    cache: &BTreeMap<LoadVersionKey, CachedValue>,
+    cache: &BTreeMap<ExactMemoryVersion, CachedValue>,
 ) -> bool {
     let Rvalue::Use(value) = rvalue else {
         return false;
@@ -324,42 +318,14 @@ fn stored_value(rvalue: &Rvalue) -> Option<&Operand> {
     Some(value)
 }
 
-fn load_cache_key(place: &Place, alias: &AliasFacts) -> Option<MemoryKey> {
-    alias
-        .precise_place_key(place)
-        .or_else(|| alias.locally_stable_exact_place_key(place))
-}
-
-fn load_version_key(
-    place: &Place,
-    location: MemoryLocation,
-    alias: &AliasFacts,
-    memory: &MemorySsaLite,
-) -> Option<LoadVersionKey> {
-    let key = load_cache_key(place, alias)?;
-    let key_def = memory.key_use_def_at(location, &key)?;
-    Some(LoadVersionKey { key, key_def })
-}
-
-fn store_version_key(
-    place: &Place,
-    location: MemoryLocation,
-    alias: &AliasFacts,
-    memory: &MemorySsaLite,
-) -> Option<LoadVersionKey> {
-    let key = load_cache_key(place, alias)?;
-    let key_def = memory.key_def_at(location, &key)?;
-    Some(LoadVersionKey { key, key_def })
-}
-
 fn kill_may_alias_place(
     place: &Place,
     stored_value: Option<&Operand>,
-    cache: &mut BTreeMap<LoadVersionKey, CachedValue>,
+    cache: &mut BTreeMap<ExactMemoryVersion, CachedValue>,
     alias: &AliasFacts,
 ) {
     cache.retain(|version, cached| {
-        !alias.key_may_alias_place(&version.key, place)
+        !alias.key_may_alias_place(version.key(), place)
             || stored_value.is_some_and(|value| value == &cached.value)
     });
 }
@@ -367,11 +333,11 @@ fn kill_may_alias_place(
 fn kill_may_alias_address(
     address: &Operand,
     stored_value: Option<&Operand>,
-    cache: &mut BTreeMap<LoadVersionKey, CachedValue>,
+    cache: &mut BTreeMap<ExactMemoryVersion, CachedValue>,
     alias: &AliasFacts,
 ) {
     cache.retain(|version, cached| {
-        !alias.key_may_alias_address(&version.key, address)
+        !alias.key_may_alias_address(version.key(), address)
             || stored_value.is_some_and(|value| value == &cached.value)
     });
 }
