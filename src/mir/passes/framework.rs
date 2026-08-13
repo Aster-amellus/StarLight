@@ -277,12 +277,6 @@ impl AnalysisSnapshot {
         self.scev.as_ref().expect("pass requested scev analysis")
     }
 
-    pub fn reaching(&self) -> &ReachingDefinitionAnalysis {
-        self.reaching
-            .as_ref()
-            .expect("pass requested reaching-definition analysis")
-    }
-
     pub fn range(&self) -> &RangeFacts {
         self.range.as_ref().expect("pass requested range analysis")
     }

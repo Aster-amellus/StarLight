@@ -141,7 +141,9 @@ Required queries:
 - `definition_rvalue(def_site)`;
 - `definition_reaches(def_site, point)`;
 - `value_use_points(local)`;
-- `all_value_uses_reached_by(def_site)`.
+- `all_value_uses_reached_by(def_site)`;
+- `definition_before_in_region_invocation(entry, blocks, local, point)` returning
+  `NoDefinition | MayDefinition | Unknown(reason)`.
 
 The forward data-flow join preserves a definition only when all reachable
 incoming states agree. Entry parameters begin as `EntryParam`; other scalar
@@ -157,6 +159,15 @@ inside a loop, one statement can execute multiple times and produce different
 dynamic values. Cross-point value equality belongs to Phase 2 and additionally
 requires proof that every path between the points avoids direct definitions,
 indirect clobbers, and re-execution through a backedge.
+
+The region query answers a different question needed by loop transforms. It
+starts a fresh invocation at the region entry and excludes edges that re-enter
+that entry. It can therefore prove that no induction definition executes
+earlier in the current iteration even when the ordinary reaching origin at the
+loop header is `Conflict` between the entry seed and a prior-iteration latch
+definition. Any direct definition, possible indirect clobber, call effect,
+unreachable point, or incomplete solve yields `MayDefinition` or `Unknown`;
+consumers must reject both.
 
 Initial manager dependencies are CFG and alias facts. Any mutation of CFG,
 scalar values, address values, memory effects, locals, or the function list
@@ -192,10 +203,16 @@ Delete the superseded local proof code in the same migration commits. Preserve
 existing conservative rejection for conflicts, entry provenance where a local
 definition is required, initial-zero provenance, and indirect clobbers.
 
+This phase migrates SSA pointer provenance only. The existing structural
+non-escape classification remains a separate prerequisite and is not credited
+as new analysis proof; moving escape classification into a reusable fact is a
+later analysis task.
+
 ### Frozen samples and assembly target
 
-- Positive: `Test_Cases/performance/many_mat_cal-2.sy`, affine address work that
-  currently loses definition availability/no-wrap opportunities.
+- Mechanism-positive: the focused MIR case in which `index = i * scale` reaches
+  two accesses and a dead second `index` definition occurs afterward.
+- Benchmark diagnostic: `Test_Cases/performance/many_mat_cal-2.sy`.
 - Legality-negative: the focused ASR merge-conflict/use-before-definition test.
 - Pressure/edge: `Test_Cases/h_functional/29_long_line.sy`.
 
@@ -204,6 +221,22 @@ reaching-definition rejection and the candidate final assembly removes hot
 address materialization or a serial cursor chain with no new frame/spill cost.
 If this fact alone produces no assembly change, keep only the behavior-neutral
 two-consumer refactor and move the unlock to the next dependent phase.
+
+### Phase 1 evidence ledger
+
+- ASR mechanism-positive, `7187a9d` versus the candidate compiler: final hot
+  loop `7 -> 3` instructions; `slliw + slli + lla + add` are replaced by one
+  pointer `addi`; load and branch counts are unchanged; neither side spills or
+  creates a frame. Artifacts are under
+  `temp_result/analysis-first/manual-mir-asr-harness/`.
+- SSA sequential same-target address definitions: the parameter-valued case
+  lowers from 12 instructions with three data loads, three data stores, and a
+  frame to `addiw; ret`, with no memory or frame traffic. Artifacts and the
+  exact pipeline are recorded in
+  `temp_result/analysis-first/ssa-reaching-benefit/REPORT.md`.
+- `many_mat_cal-2.sy` remains byte-identical at this phase. This is evidence of
+  no regression, not evidence for the behavior unlock; its remaining address
+  work belongs to the dependent affine/stability phases.
 
 ### Commit boundaries
 

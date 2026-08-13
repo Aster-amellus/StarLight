@@ -669,7 +669,7 @@ fn optimized_ssa_does_not_reuse_global_expression_across_global_write() {
 }
 
 #[test]
-fn optimized_ssa_promotes_non_escaping_scalar_address_store() {
+fn optimized_ssa_promotes_sequential_same_target_scalar_address_stores() {
     let mut locals = Arena::new();
     let x = locals.push(LocalDecl {
         name: Some("x".to_string()),
@@ -688,6 +688,15 @@ fn optimized_ssa_promotes_non_escaping_scalar_address_store() {
     let mut blocks = Arena::new();
     blocks.push(BasicBlock {
         statements: vec![
+            Statement::Assign {
+                place: Place::Local(p),
+                rvalue: Rvalue::AddressOf(Place::Local(x)),
+            },
+            Statement::Store {
+                address: Operand::Copy(Box::new(Place::Local(p))),
+                value: Operand::Const(ConstValue::I32(3)),
+                ty: ScalarType::I32,
+            },
             Statement::Assign {
                 place: Place::Local(p),
                 rvalue: Rvalue::AddressOf(Place::Local(x)),

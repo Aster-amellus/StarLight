@@ -3,14 +3,13 @@ use std::collections::HashSet;
 use crate::hir::ScalarType;
 use crate::mir::analysis::alias::explicitly_addressed_locals;
 use crate::mir::analysis::range::{IntRangeFact, RangeFacts};
-use crate::mir::analysis::reaching_definition::{
-    DefLocation, DefSite, ProgramPoint, ReachingDefinitionAnalysis, ReachingOrigin,
-};
 use crate::mir::analysis::scev::{ScevAnalysis, ScevValue};
 use crate::mir::analysis::{Cfg, NaturalLoop};
 use crate::mir::core::expr::{operand_const_i32, operand_local, resolve_i32_comparison};
+use crate::mir::core::visit::reaching_local_rvalue;
 use crate::mir::{
-    BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Terminator,
+    BasicBlock, BasicBlockId, LocalId, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Statement,
+    Terminator,
 };
 
 pub(super) fn is_supported_latch(function: &MirFunction, natural_loop: &NaturalLoop) -> bool {
@@ -52,7 +51,6 @@ pub(super) fn proves_minimum_unit_trip_count(
     cfg: &Cfg,
     range: &RangeFacts,
     scev: &ScevAnalysis,
-    reaching: &ReachingDefinitionAnalysis,
     natural_loop: &NaturalLoop,
     preheader: BasicBlockId,
     induction: LocalId,
@@ -73,12 +71,8 @@ pub(super) fn proves_minimum_unit_trip_count(
     let Some(preheader_block) = function.blocks.get(preheader) else {
         return false;
     };
-    let Some((_, reaching_start)) = reaching_local_rvalue_at_point(
-        function,
-        reaching,
-        induction,
-        ProgramPoint::before_terminator(preheader, preheader_block.statements.len()),
-    )
+    let Some((_, reaching_start)) =
+        reaching_local_rvalue(preheader_block, induction, preheader_block.statements.len())
     else {
         return false;
     };
@@ -98,7 +92,6 @@ pub(super) fn proves_minimum_unit_trip_count(
             function,
             cfg,
             range,
-            reaching,
             natural_loop,
             natural_loop.header,
             induction,
@@ -115,7 +108,6 @@ pub(super) fn proves_minimum_unit_trip_count(
         function,
         cfg,
         range,
-        reaching,
         natural_loop,
         latch,
         induction,
@@ -131,7 +123,6 @@ fn guard_proves_minimum_trips(
     function: &MirFunction,
     cfg: &Cfg,
     range: &RangeFacts,
-    reaching: &ReachingDefinitionAnalysis,
     natural_loop: &NaturalLoop,
     block_id: BasicBlockId,
     induction: LocalId,
@@ -174,9 +165,6 @@ fn guard_proves_minimum_trips(
         return false;
     };
     comparison_proves_minimum_trips(
-        function,
-        reaching,
-        block_id,
         block,
         comparison.rvalue,
         comparison.statement_index,
@@ -190,10 +178,7 @@ fn guard_proves_minimum_trips(
 }
 
 fn comparison_proves_minimum_trips(
-    function: &MirFunction,
-    reaching: &ReachingDefinitionAnalysis,
-    block_id: BasicBlockId,
-    _block: &BasicBlock,
+    block: &BasicBlock,
     rvalue: &Rvalue,
     comparison_index: usize,
     state: &crate::mir::analysis::range::RangeState,
@@ -213,15 +198,7 @@ fn comparison_proves_minimum_trips(
         return false;
     };
     let Some(lhs_offset) =
-        guard_affine_offset_at(
-            function,
-            reaching,
-            block_id,
-            lhs,
-            induction,
-            comparison_index,
-            address_taken,
-        )
+        guard_affine_offset_at(block, lhs, induction, comparison_index, address_taken)
     else {
         return false;
     };
@@ -230,19 +207,10 @@ fn comparison_proves_minimum_trips(
     }
     if operand_local(rhs).is_some_and(|bound| {
         address_taken.contains(&bound)
-            || !matches!(
-                reaching.origin_at(
-                    function,
-                    bound,
-                    ProgramPoint::before_statement(block_id, comparison_index)
-                ),
-                    ReachingOrigin::EntryParam(_)
-                    | ReachingOrigin::InitialZero(_)
-                    | ReachingOrigin::Unique(DefSite {
-                        location: DefLocation::Statement { .. },
-                        ..
-                    })
-            )
+            || block
+                .statements
+                .iter()
+                .any(|statement| statement_defines_local(statement, bound))
     }) {
         return false;
     }
@@ -292,15 +260,12 @@ fn has_unique_exit(
 /// map: a later `next = i + 1` describes the next iteration, not the value
 /// already consumed by an earlier guard.
 fn guard_affine_offset_at(
-    function: &MirFunction,
-    reaching: &ReachingDefinitionAnalysis,
-    block_id: BasicBlockId,
+    block: &BasicBlock,
     operand: &Operand,
     induction: LocalId,
     before: usize,
     address_taken: &HashSet<LocalId>,
 ) -> Option<i32> {
-    let point = ProgramPoint::before_statement(block_id, before);
     let Operand::Copy(place) = operand else {
         return None;
     };
@@ -311,34 +276,17 @@ fn guard_affine_offset_at(
         return None;
     }
     if *local == induction {
-        return match reaching.origin_at(function, induction, point) {
-            ReachingOrigin::EntryParam(_) | ReachingOrigin::InitialZero(_) => Some(0),
-            ReachingOrigin::Unique(DefSite {
-                location: DefLocation::Statement { block, statement },
-                ..
-            }) if block != block_id || statement >= before => Some(0),
-            _ => None,
-        };
+        return (!block.statements[..before]
+            .iter()
+            .any(|statement| statement_defines_local(statement, induction)))
+        .then_some(0);
     }
 
-    let (definition, rvalue) = reaching_local_rvalue_at_point(function, reaching, *local, point)?;
-    let DefLocation::Statement {
-        statement: definition_index,
-        ..
-    } = definition.location
-    else {
-        return None;
-    };
+    let (definition_index, rvalue) = reaching_local_rvalue(block, *local, before)?;
     match rvalue {
-        Rvalue::Use(source) => guard_affine_offset_at(
-            function,
-            reaching,
-            block_id,
-            source,
-            induction,
-            definition_index,
-            address_taken,
-        ),
+        Rvalue::Use(source) => {
+            guard_affine_offset_at(block, source, induction, definition_index, address_taken)
+        }
         Rvalue::Binary {
             op: MirBinaryOp::Add,
             lhs,
@@ -346,27 +294,11 @@ fn guard_affine_offset_at(
             ty: ScalarType::I32,
         } => {
             if let Some(constant) = operand_const_i32(rhs) {
-                guard_affine_offset_at(
-                    function,
-                    reaching,
-                    block_id,
-                    lhs,
-                    induction,
-                    definition_index,
-                    address_taken,
-                )?
+                guard_affine_offset_at(block, lhs, induction, definition_index, address_taken)?
                     .checked_add(constant)
             } else {
                 let constant = operand_const_i32(lhs)?;
-                guard_affine_offset_at(
-                    function,
-                    reaching,
-                    block_id,
-                    rhs,
-                    induction,
-                    definition_index,
-                    address_taken,
-                )?
+                guard_affine_offset_at(block, rhs, induction, definition_index, address_taken)?
                     .checked_add(constant)
             }
         }
@@ -375,16 +307,8 @@ fn guard_affine_offset_at(
             lhs,
             rhs,
             ty: ScalarType::I32,
-        } => guard_affine_offset_at(
-            function,
-            reaching,
-            block_id,
-            lhs,
-            induction,
-            definition_index,
-            address_taken,
-        )?
-        .checked_sub(operand_const_i32(rhs)?),
+        } => guard_affine_offset_at(block, lhs, induction, definition_index, address_taken)?
+            .checked_sub(operand_const_i32(rhs)?),
         Rvalue::Binary { .. }
         | Rvalue::Unary { .. }
         | Rvalue::Cast { .. }
@@ -393,15 +317,15 @@ fn guard_affine_offset_at(
     }
 }
 
-fn reaching_local_rvalue_at_point<'a>(
-    function: &'a MirFunction,
-    reaching: &'a ReachingDefinitionAnalysis,
-    local: LocalId,
-    point: ProgramPoint,
-) -> Option<(DefSite, &'a Rvalue)> {
-    let ReachingOrigin::Unique(definition) = reaching.origin_at(function, local, point) else {
-        return None;
-    };
-    let rvalue = reaching.definition_rvalue(function, definition)?;
-    Some((definition, rvalue))
+fn statement_defines_local(statement: &Statement, local: LocalId) -> bool {
+    matches!(
+        statement,
+        Statement::Assign {
+            place: Place::Local(destination),
+            ..
+        } | Statement::ZeroInit {
+            place: Place::Local(destination),
+            ..
+        } if *destination == local
+    )
 }

@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
+use crate::mir::analysis::Cfg;
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::analysis::reaching_definition::{
     DefLocation, ReachingDefinitionAnalysis, ReachingOrigin,
 };
-use crate::mir::analysis::Cfg;
 use crate::mir::core::visit::{operand_value_uses_local, place_value_uses_local};
 use crate::mir::{LocalId, MirFunction, MirType, Operand, Place, Rvalue, Statement, Terminator};
 

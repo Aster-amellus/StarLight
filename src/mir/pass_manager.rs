@@ -304,10 +304,7 @@ impl MirAnalysisManager {
         )
     }
 
-    pub fn reaching_definitions(
-        &mut self,
-        function: &MirFunction,
-    ) -> &ReachingDefinitionAnalysis {
+    pub fn reaching_definitions(&mut self, function: &MirFunction) -> &ReachingDefinitionAnalysis {
         const KIND: MirAnalysisKind = MirAnalysisKind::ReachingDefinition;
         let key = function_key(function.symbol);
         let epoch = self.analysis_epoch(function.symbol, KIND);
@@ -472,9 +469,7 @@ fn analysis_dependencies(kind: MirAnalysisKind) -> &'static [MirAnalysisKind] {
             MirAnalysisKind::LoopInfo,
         ],
         MirAnalysisKind::MemorySsa => &[MirAnalysisKind::Cfg, MirAnalysisKind::AliasFacts],
-        MirAnalysisKind::ReachingDefinition => {
-            &[MirAnalysisKind::Cfg, MirAnalysisKind::AliasFacts]
-        }
+        MirAnalysisKind::ReachingDefinition => &[MirAnalysisKind::Cfg, MirAnalysisKind::AliasFacts],
         MirAnalysisKind::Cfg | MirAnalysisKind::AliasFacts => &[],
     }
 }

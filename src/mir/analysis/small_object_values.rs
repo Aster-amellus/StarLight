@@ -6,12 +6,12 @@ use crate::mir::analysis::memory_ssa::{
     MemoryAccessKind, MemoryLocation, MemorySsaLite, ReachingMemoryDef,
 };
 use crate::mir::analysis::range::{IntRangeFact, RangeState};
+use crate::mir::analysis::reaching_definition::ReachingDefinitionAnalysis;
 use crate::mir::analysis::scev::ScevAnalysis;
 use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, NaturalLoop};
 use crate::mir::core::expr::{fold_binary_const, fold_unary_const, operand_local};
 use crate::mir::core::loop_facts::{assigned_locals_in_blocks, i32_operand_is_loop_stable};
 use crate::mir::core::loop_shape::{CountedLoop, analyze_counted_loop};
-use crate::mir::core::visit::reaching_local_rvalue;
 use crate::mir::{
     BasicBlockId, LocalId, MirFunction, MirType, Operand, Place, Rvalue, Statement, Terminator,
 };
@@ -62,6 +62,7 @@ impl SmallObjectValueAnalysis {
         dom: &DominatorTree,
         loops: &LoopInfo,
         scev: &ScevAnalysis,
+        reaching: &ReachingDefinitionAnalysis,
         memory: &MemorySsaLite,
     ) -> Self {
         if !memory.is_complete() {
@@ -86,7 +87,9 @@ impl SmallObjectValueAnalysis {
             if !i32_operand_is_loop_stable(function, &control.bound, &assigned) {
                 continue;
             }
-            let Some(bound) = resolve_i32_constant(function, control.preheader, &control.bound)
+            let Some(bound) = reaching
+                .i32_constant_before_terminator(function, control.preheader, &control.bound)
+                .value()
             else {
                 continue;
             };
@@ -316,33 +319,6 @@ fn syntactic_object_base(place: &Place) -> Option<MemoryBase> {
         Place::Global(symbol) => Some(MemoryBase::Global(symbol.raw())),
         Place::Index { base, .. } => syntactic_object_base(base),
         Place::Deref(_) => None,
-    }
-}
-
-fn resolve_i32_constant(
-    function: &MirFunction,
-    preheader: BasicBlockId,
-    operand: &Operand,
-) -> Option<i32> {
-    if let Operand::Const(ConstValue::I32(value)) = operand {
-        return Some(*value);
-    }
-    let block = function.blocks.get(preheader)?;
-    let mut local = operand_local(operand)?;
-    let mut before = block.statements.len();
-    loop {
-        let (index, rvalue) = reaching_local_rvalue(block, local, before)?;
-        let Rvalue::Use(value) = rvalue else {
-            return None;
-        };
-        match value {
-            Operand::Const(ConstValue::I32(value)) => return Some(*value),
-            Operand::Copy(_) | Operand::Move(_) => {
-                local = operand_local(value)?;
-                before = index;
-            }
-            Operand::Const(ConstValue::F32(_)) => return None,
-        }
     }
 }
 

@@ -363,6 +363,34 @@ fn analysis_manager_records_builds_and_cache_hits() {
 }
 
 #[test]
+fn scalar_value_change_invalidates_reaching_definition_but_reuses_inputs() {
+    let program = checked_mir(
+        r#"
+        int main() {
+            int x = 1;
+            int y = x + 1;
+            return y;
+        }
+        "#,
+    );
+    let function = &program.functions[0];
+    let mut ctx = MirPassContext::default();
+
+    ctx.analyses.reaching_definitions(function);
+    ctx.analyses.reaching_definitions(function);
+    ctx.analyses
+        .invalidate(&ChangeSet::scalar_values().preserved());
+    ctx.analyses.reaching_definitions(function);
+
+    let stats = ctx.analyses.stats();
+    assert_eq!(stats.build_count(MirAnalysisKind::ReachingDefinition), 2);
+    assert_eq!(stats.miss_count(MirAnalysisKind::ReachingDefinition), 2);
+    assert_eq!(stats.hit_count(MirAnalysisKind::ReachingDefinition), 1);
+    assert_eq!(stats.build_count(MirAnalysisKind::Cfg), 1);
+    assert_eq!(stats.build_count(MirAnalysisKind::AliasFacts), 1);
+}
+
+#[test]
 fn function_change_invalidates_only_that_functions_analysis_cache() {
     let program = checked_mir(
         r#"

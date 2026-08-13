@@ -36,8 +36,8 @@ use starlight_compiler::mir::passes::loop_pure_call_cse::LoopPureCallCse;
 use starlight_compiler::mir::passes::loop_simple_unroll::SimpleLoopUnroll;
 use starlight_compiler::mir::passes::loop_simplify::LoopSimplify;
 use starlight_compiler::mir::passes::loop_tail_exit::LoopTailExit;
-use starlight_compiler::mir::passes::region_scalar_promotion::RegionScalarPromotion;
 use starlight_compiler::mir::passes::pipeline::o1_pipeline;
+use starlight_compiler::mir::passes::region_scalar_promotion::RegionScalarPromotion;
 use starlight_compiler::mir::passes::scalar_canonicalization::ScalarCanonicalization;
 use starlight_compiler::mir::passes::structural_recursion::StructuralRecursionElim;
 use starlight_compiler::mir::passes::tail_recursion::TailRecursionElim;
@@ -1433,6 +1433,7 @@ fn loop_global_value_hoist_reuses_readonly_scalar_global_in_loop() {
 #[derive(Clone, Copy)]
 enum LoopBoundSource {
     Constant(i32),
+    CopiedConstant(i32),
     Param,
 }
 
@@ -1444,9 +1445,13 @@ fn region_scalar_promotion_loop_program(
     let i = push_i32_local(&mut locals, "i");
     let acc = push_i32_local(&mut locals, "acc");
     let bound = match bound_source {
-        LoopBoundSource::Constant(_) => push_i32_local(&mut locals, "bound"),
+        LoopBoundSource::Constant(_) | LoopBoundSource::CopiedConstant(_) => {
+            push_i32_local(&mut locals, "bound")
+        }
         LoopBoundSource::Param => push_param_i32_local(&mut locals, "bound"),
     };
+    let bound_source_local = matches!(bound_source, LoopBoundSource::CopiedConstant(_))
+        .then(|| push_i32_local(&mut locals, "bound.source"));
     let cmp = push_temp_i32_local(&mut locals, "cmp");
     let next = push_temp_i32_local(&mut locals, "next");
     let pressure_locals = (0..pressure_local_count)
@@ -1456,8 +1461,19 @@ fn region_scalar_promotion_loop_program(
     let mut blocks = Arena::new();
 
     let mut entry = vec![assign_i32(i, 0), assign_i32(acc, 0)];
-    if let LoopBoundSource::Constant(value) = bound_source {
-        entry.push(assign_i32(bound, value));
+    match bound_source {
+        LoopBoundSource::Constant(value) => entry.push(assign_i32(bound, value)),
+        LoopBoundSource::CopiedConstant(value) => {
+            let Some(source) = bound_source_local else {
+                panic!("missing copied bound source");
+            };
+            entry.push(assign_i32(source, value));
+            entry.push(Statement::Assign {
+                place: Place::Local(bound),
+                rvalue: Rvalue::Use(copy_local(source)),
+            });
+        }
+        LoopBoundSource::Param => {}
     }
     entry.extend(
         pressure_locals
@@ -1583,6 +1599,21 @@ fn region_scalar_promotion_reaches_entry_defined_loop_bound() {
 }
 
 #[test]
+fn region_scalar_promotion_reaches_cross_block_copy_chain_bound() {
+    let mut program = region_scalar_promotion_loop_program(LoopBoundSource::CopiedConstant(4), 0);
+    let ctx = run_region_scalar_promotion(&mut program);
+
+    assert_eq!(
+        ctx.stats
+            .counter("region-scalar-promotion", "loop_promoted_globals"),
+        1
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("invalid MIR after cross-block bound proof: {err}");
+    }
+}
+
+#[test]
 fn region_scalar_promotion_rejects_unproven_loop_bound() {
     let mut program = region_scalar_promotion_loop_program(LoopBoundSource::Param, 0);
     let ctx = run_region_scalar_promotion(&mut program);
@@ -1598,10 +1629,12 @@ fn region_scalar_promotion_rejects_unproven_loop_bound() {
         0
     );
     let function = &program.functions[0];
-    assert!(function
-        .locals
-        .iter()
-        .all(|(_, local)| local.name.as_deref() != Some(".region.loop.global.1")));
+    assert!(
+        function
+            .locals
+            .iter()
+            .all(|(_, local)| local.name.as_deref() != Some(".region.loop.global.1"))
+    );
     if let Err(err) = verify_mir_program(&program) {
         panic!("invalid MIR after rejecting unproven loop bound: {err}");
     }
@@ -1623,10 +1656,12 @@ fn region_scalar_promotion_rejects_pressure_heavy_loop() {
         0
     );
     let function = &program.functions[0];
-    assert!(function
-        .locals
-        .iter()
-        .all(|(_, local)| local.name.as_deref() != Some(".region.loop.global.1")));
+    assert!(
+        function
+            .locals
+            .iter()
+            .all(|(_, local)| local.name.as_deref() != Some(".region.loop.global.1"))
+    );
     if let Err(err) = verify_mir_program(&program) {
         panic!("invalid MIR after rejecting pressure-heavy loop: {err}");
     }
@@ -7266,6 +7301,59 @@ fn simple_loop_unroll_fully_unrolls_exact_five_trip_loop_and_restores_live_outs(
     assert!(test_block(&program.functions[0], 2).statements.is_empty());
     if let Err(error) = verify_mir_program(&program) {
         panic!("invalid MIR after exact-trip full unroll: {error}");
+    }
+}
+
+#[test]
+fn simple_loop_unroll_resolves_cross_block_bound_at_its_definition_point() {
+    let (mut program, _, condition, body_statements) = exact_trip_unroll_candidate_program(5, 0);
+    let function = &mut program.functions[0];
+    let source = push_i32_local(&mut function.locals, "bound.source");
+    let bound = push_i32_local(&mut function.locals, "bound");
+    let new_entry = function.blocks.push(BasicBlock {
+        statements: vec![
+            assign_i32(source, 5),
+            Statement::Assign {
+                place: Place::Local(bound),
+                rvalue: Rvalue::Use(copy_local(source)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(0)),
+    });
+    function.entry = new_entry;
+    test_block_mut(function, 0)
+        .statements
+        .push(assign_i32(source, 1));
+    let Some(Statement::Assign {
+        rvalue: Rvalue::Binary { rhs, .. },
+        ..
+    }) = test_block_mut(function, 1).statements.first_mut()
+    else {
+        panic!("missing counted-loop comparison");
+    };
+    *rhs = copy_local(bound);
+
+    let mut pass = SimpleLoopUnroll;
+    let mut ctx = MirPassContext::default();
+    if let Err(error) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("cross-block bound unroll failed: {error}");
+    }
+
+    assert_eq!(ctx.stats.counter("simple-loop-unroll", "full_unrolls"), 1);
+    assert_eq!(
+        test_block(&program.functions[0], 1).statements.len(),
+        body_statements * 5 + 1,
+        "the copied bound observes source=5 before the later source=1 definition"
+    );
+    assert_eq!(
+        test_block(&program.functions[0], 1).statements.last(),
+        Some(&Statement::Assign {
+            place: Place::Local(condition),
+            rvalue: Rvalue::Use(const_i32(0)),
+        })
+    );
+    if let Err(error) = verify_mir_program(&program) {
+        panic!("invalid MIR after cross-block bound unroll: {error}");
     }
 }
 

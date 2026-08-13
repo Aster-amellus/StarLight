@@ -3,12 +3,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use crate::error::CompileError;
 use crate::hir::symbol::SymbolId;
 use crate::mir::analysis::alias::AliasFacts;
-use crate::mir::analysis::reaching_definition::{
-    DefLocation, ProgramPoint, ReachingDefinitionAnalysis, ReachingOrigin,
-};
+use crate::mir::analysis::reaching_definition::ReachingDefinitionAnalysis;
 use crate::mir::analysis::scev::ScevAnalysis;
 use crate::mir::analysis::{Cfg, DominatorTree, FunctionMemorySummaryAnalysis, LoopInfo};
-use crate::mir::core::expr::{operand_const_i32, operand_local};
 use crate::mir::core::liveness::{LoopTransformBudget, peak_register_pressure};
 use crate::mir::core::loop_shape::{LoopSimplifyForm, analyze_counted_loop};
 use crate::mir::core::visit::{
@@ -220,12 +217,10 @@ fn promote_loop_region(
                     stats.rejected_profitability = stats.rejected_profitability.saturating_add(1);
                     false
                 } else {
-                    match resolve_preheader_i32_constant(
-                        function,
-                        &reaching,
-                        counted.preheader,
-                        &counted.bound,
-                    ) {
+                    match reaching
+                        .i32_constant_before_terminator(function, counted.preheader, &counted.bound)
+                        .value()
+                    {
                         Some(bound) if bound >= MIN_LOOP_PROMOTION_TRIPS => true,
                         Some(_) => {
                             stats.rejected_profitability =
@@ -303,38 +298,6 @@ fn promote_loop_region(
     rewrite_loop_region(function, &candidate)?;
     stats.promoted_globals = stats.promoted_globals.saturating_add(1);
     Ok(1)
-}
-
-fn resolve_preheader_i32_constant(
-    function: &MirFunction,
-    reaching: &ReachingDefinitionAnalysis,
-    preheader: BasicBlockId,
-    operand: &Operand,
-) -> Option<i32> {
-    if let Some(value) = operand_const_i32(operand) {
-        return Some(value);
-    }
-    let mut local = operand_local(operand)?;
-    let block = function.blocks.get(preheader)?;
-    let mut before = block.statements.len();
-    loop {
-        let point = ProgramPoint::before_statement(preheader, before);
-        let ReachingOrigin::Unique(definition) = reaching.origin_at(function, local, point) else {
-            return None;
-        };
-        let DefLocation::Statement { statement, .. } = definition.location else {
-            return None;
-        };
-        let rvalue = reaching.definition_rvalue(function, definition)?;
-        let Rvalue::Use(value) = rvalue else {
-            return None;
-        };
-        if let Some(value) = operand_const_i32(value) {
-            return Some(value);
-        }
-        local = operand_local(value)?;
-        before = statement;
-    }
 }
 
 fn rewrite_loop_region(

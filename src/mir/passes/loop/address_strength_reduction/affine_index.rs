@@ -16,6 +16,7 @@ pub(super) struct AffineIndex {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct AffineDefinition {
+    pub local: LocalId,
     pub block: BasicBlockId,
     pub statement: usize,
 }
@@ -65,6 +66,7 @@ pub(super) fn affine_defs_for_induction(
             };
             if let Some(mut index) = decompose_affine_index(&expression, induction, def_counts) {
                 index.definition = Some(AffineDefinition {
+                    local: *local,
                     block: block_id,
                     statement: statement_index,
                 });

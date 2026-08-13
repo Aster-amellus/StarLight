@@ -5,17 +5,18 @@ use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::range::{IntRangeFact, RangeFacts, RangeState};
 use crate::mir::analysis::reaching_definition::{
     DefLocation, DefSite, ProgramPoint, ReachingDefinitionAnalysis, ReachingOrigin,
+    RegionDefinitionFact,
 };
 use crate::mir::analysis::scev::ScevAnalysis;
 use crate::mir::analysis::{DominatorTree, NaturalLoop};
 use crate::mir::core::expr::copy_local;
-use crate::mir::core::visit::{visit_statement_places, PlaceContext};
+use crate::mir::core::visit::{PlaceContext, visit_statement_places};
 use crate::mir::{
     BasicBlockId, LocalId, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Statement,
 };
 
 use super::affine_index::{
-    affine_operand, base_is_loop_invariant, prefixed_base_place, AffineDefinition, AffineIndex,
+    AffineDefinition, AffineIndex, affine_operand, base_is_loop_invariant, prefixed_base_place,
 };
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Induction {
@@ -119,7 +120,7 @@ pub(super) fn invalid_candidate_keys_after_induction_update(
             continue;
         };
         for (statement_index, statement) in block.statements.iter().enumerate() {
-            if reaching_unique_loop_definition(
+            if !induction_is_proven_pre_update(
                 function,
                 reaching,
                 natural_loop,
@@ -155,7 +156,7 @@ pub(super) fn invalid_candidate_keys_after_induction_update(
     invalid
 }
 
-fn reaching_unique_loop_definition(
+fn induction_is_proven_pre_update(
     function: &MirFunction,
     reaching: &ReachingDefinitionAnalysis,
     natural_loop: &NaturalLoop,
@@ -164,16 +165,16 @@ fn reaching_unique_loop_definition(
     statement: usize,
 ) -> bool {
     let point = ProgramPoint::before_statement(block, statement);
-    let ReachingOrigin::Unique(definition) = reaching.origin_at(function, local, point) else {
-        return false;
-    };
-    let DefLocation::Statement {
-        block: def_block, ..
-    } = definition.location
-    else {
-        return false;
-    };
-    natural_loop.blocks.contains(&def_block)
+    matches!(
+        reaching.definition_before_in_region_invocation(
+            function,
+            natural_loop.header,
+            &natural_loop.blocks,
+            local,
+            point,
+        ),
+        RegionDefinitionFact::NoDefinition
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -936,7 +937,7 @@ pub(super) fn runtime_stride_streams(
                 );
                 match stream {
                     Some(stream)
-                        if !reaching_unique_loop_definition(
+                        if induction_is_proven_pre_update(
                             function,
                             reaching,
                             natural_loop,
@@ -1035,7 +1036,10 @@ fn reaching_local_rvalue_at_point<'a>(
     let ReachingOrigin::Unique(definition) = reaching.origin_at(function, local, point) else {
         return None;
     };
-    Some((definition, reaching.definition_rvalue(function, definition)?))
+    Some((
+        definition,
+        reaching.definition_rvalue(function, definition)?,
+    ))
 }
 
 fn runtime_index(

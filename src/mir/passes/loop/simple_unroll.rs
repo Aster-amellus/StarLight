@@ -5,6 +5,7 @@ use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::alias::{AliasFacts, MemoryBase, StaticObjectFacts};
 use crate::mir::analysis::memory_ssa::{MemoryLocation, MemorySsaLite};
 use crate::mir::analysis::range::{IntRangeFact, RangeFacts, RangeState};
+use crate::mir::analysis::reaching_definition::ReachingDefinitionAnalysis;
 use crate::mir::analysis::{
     DominatorTree, NaturalLoop, SmallObjectValueAnalysis, SmallObjectValueQuery,
 };
@@ -15,8 +16,8 @@ use crate::mir::core::expr::{
 use crate::mir::core::loop_facts::{LoopEliminationContract, LoopExitFacts, LoopValueContract};
 use crate::mir::core::loop_shape::{LoopConditionForm, LoopSimplifyForm};
 use crate::mir::core::visit::{
-    reaching_local_rvalue, statement_defines_local, statement_reads_memory,
-    visit_statement_copy_loads, visit_statement_use_locals,
+    statement_defines_local, statement_reads_memory, visit_statement_copy_loads,
+    visit_statement_use_locals,
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -71,6 +72,7 @@ impl MirPass for SimpleLoopUnroll {
                 dom: true,
                 loops: true,
                 loop_nest: true,
+                reaching: true,
                 scev: true,
                 ..AnalysisUsage::none()
             },
@@ -99,6 +101,9 @@ fn optimize_function(
     objects: &StaticObjectFacts,
     counters: &mut PassCounters,
 ) -> Result<ChangeSet, CompileError> {
+    let reaching = analyses.reaching.as_ref().ok_or_else(|| {
+        CompileError::new("internal error: simple unroll requires reaching definitions")
+    })?;
     let mut specialization = None;
     let mut exit_facts = None;
     for loop_id in (0..analyses.loops().loops.len()).rev() {
@@ -110,7 +115,7 @@ fn optimize_function(
         };
         counters.inc("loops_seen");
         let Some((mut candidate, values)) =
-            match_candidate(function, analyses, natural_loop, &mut exit_facts)
+            match_candidate(function, analyses, reaching, natural_loop, &mut exit_facts)
         else {
             counters.inc("rejected_legality_or_shape");
             continue;
@@ -138,7 +143,7 @@ fn optimize_function(
                 None
             } else {
                 let specialization = specialization.get_or_insert_with(|| {
-                    ValueSpecializationFacts::new(function, objects, analyses)
+                    ValueSpecializationFacts::new(function, objects, analyses, reaching)
                 });
                 let Some(expansion) = build_value_specialized_expansion(
                     function,
@@ -220,6 +225,7 @@ fn prepare_full_unroll_live_outs(
 fn match_candidate(
     function: &MirFunction,
     analyses: &AnalysisSnapshot,
+    reaching: &ReachingDefinitionAnalysis,
     natural_loop: &NaturalLoop,
     exit_facts: &mut Option<LoopExitFacts>,
 ) -> Option<(Candidate, LoopValueContract)> {
@@ -247,7 +253,10 @@ fn match_candidate(
     }) {
         return None;
     }
-    let bound = resolve_preheader_i32_constant(function, form.preheader(), &control.bound)
+    let bound = reaching
+        .i32_constant_before_terminator(function, form.preheader(), &control.bound)
+        .value()
+        .map(const_i32)
         .unwrap_or_else(|| control.bound.clone());
 
     let values = LoopExitFacts::get_or_compute(exit_facts, function, analyses.cfg())
@@ -296,36 +305,6 @@ fn match_candidate(
     Some((candidate, values))
 }
 
-fn resolve_preheader_i32_constant(
-    function: &MirFunction,
-    preheader: BasicBlockId,
-    operand: &Operand,
-) -> Option<Operand> {
-    if matches!(operand, Operand::Const(ConstValue::I32(_))) {
-        return Some(operand.clone());
-    }
-    let block = function.blocks.get(preheader)?;
-    let mut local = operand_local(operand)?;
-    let mut before = block.statements.len();
-    // Restrict resolution to a backwards chain in the unique preheader.
-    // Crossing a CFG edge would require reaching-definition merge semantics;
-    // failing this local proof leaves the original operand and scalar loop.
-    loop {
-        let (definition_index, rvalue) = reaching_local_rvalue(block, local, before)?;
-        let Rvalue::Use(value) = rvalue else {
-            return None;
-        };
-        match value {
-            Operand::Const(ConstValue::I32(value)) => return Some(const_i32(*value)),
-            Operand::Copy(_) | Operand::Move(_) => {
-                local = operand_local(value)?;
-                before = definition_index;
-            }
-            Operand::Const(_) => return None,
-        }
-    }
-}
-
 fn candidate_is_exact_single_trip(bound: &Operand) -> bool {
     matches!(bound, Operand::Const(ConstValue::I32(1)))
 }
@@ -368,6 +347,7 @@ impl ValueSpecializationFacts {
         function: &MirFunction,
         objects: &StaticObjectFacts,
         analyses: &AnalysisSnapshot,
+        reaching: &ReachingDefinitionAnalysis,
     ) -> Self {
         let alias = AliasFacts::new(function);
         let range = RangeFacts::new(function);
@@ -379,6 +359,7 @@ impl ValueSpecializationFacts {
             analyses.dom(),
             analyses.loops(),
             analyses.scev(),
+            reaching,
             &memory,
         );
         Self {

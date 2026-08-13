@@ -18,15 +18,15 @@ use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
 use crate::mir::core::expr::address_taken_plain_locals;
 use crate::mir::core::liveness::{LocalLiveness, LoopTransformBudget};
 use crate::mir::core::loop_facts::{
-    is_innermost_loop, loop_contains_call, loop_local_def_counts, LoopValueContract,
+    LoopValueContract, is_innermost_loop, loop_contains_call, loop_local_def_counts,
 };
 use crate::mir::core::loop_shape::LoopSimplifyForm;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
+use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
 use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
-use crate::mir::passes::MirPass;
 use crate::mir::{MirFunction, MirProgram};
 
 use self::candidate::CursorAdmission;
@@ -78,7 +78,9 @@ fn optimize_function_with_analyses(
     let dom = analyses.dom();
     let loops = analyses.loops();
     let scev = analyses.scev();
-    let reaching = analyses.reaching();
+    let reaching = analyses.reaching.as_ref().ok_or_else(|| {
+        CompileError::new("internal error: loop reduction requires reaching definitions")
+    })?;
     let range = analyses.range.as_ref().ok_or_else(|| {
         CompileError::new("internal error: loop reduction requires range analysis")
     })?;
@@ -181,7 +183,6 @@ fn optimize_loop(
                 cfg,
                 range,
                 scev,
-                reaching,
                 natural_loop,
                 preheader,
                 induction.local,

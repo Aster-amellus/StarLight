@@ -8,17 +8,18 @@ use starlight_compiler::mir::analysis::memory_ssa::{
 };
 use starlight_compiler::mir::analysis::range::{IntRangeFact, RangeFacts, RangeState};
 use starlight_compiler::mir::analysis::reaching_definition::{
-    DefLocation, DefSite, ProgramPoint, ReachingDefinitionAnalysis, ReachingOrigin, ReachingUnknown,
+    DefLocation, DefSite, I32ConstantFact, ProgramPoint, ReachingDefinitionAnalysis,
+    ReachingOrigin, ReachingUnknown, RegionDefinitionFact,
 };
 use starlight_compiler::mir::analysis::scev::{ScevAnalysis, ScevValue};
 use starlight_compiler::mir::analysis::{Cfg, DominatorTree, LoopInfo, LoopNestAnalysis};
 use starlight_compiler::mir::core::loop_facts::{LoopRegion, LoopValueContract};
 use starlight_compiler::mir::core::loop_shape::{
-    analyze_counted_loop, CountedLoop, LoopSimplifyForm,
+    CountedLoop, LoopSimplifyForm, analyze_counted_loop,
 };
 use starlight_compiler::mir::core::visit::{
-    map_statement_copy_loads, visit_statement_copy_loads, visit_statement_place_roots_mut,
-    visit_statement_read_places, CopyLoadKind, PlaceContext,
+    CopyLoadKind, PlaceContext, map_statement_copy_loads, visit_statement_copy_loads,
+    visit_statement_place_roots_mut, visit_statement_read_places,
 };
 use starlight_compiler::mir::ssa::SsaLitePlan;
 use starlight_compiler::mir::{
@@ -298,7 +299,7 @@ fn reaching_definition_reports_unique_def_at_branch_local_point() {
 
 #[test]
 fn reaching_definition_reports_conflict_after_joining_different_defs() {
-    let (function, x, _) = reaching_branch_join_function();
+    let (function, x, branch_local) = reaching_branch_join_function();
     let cfg = Cfg::new(&function);
     let alias = AliasFacts::new(&function);
     let reaching = ReachingDefinitionAnalysis::new(&function, &cfg, &alias);
@@ -310,6 +311,22 @@ fn reaching_definition_reports_conflict_after_joining_different_defs() {
             before_terminator(&function, BasicBlockId::from_raw(3))
         ),
         ReachingOrigin::Conflict
+    );
+    assert_eq!(
+        reaching.definition_before_in_region_invocation(
+            &function,
+            BasicBlockId::from_raw(0),
+            &[
+                BasicBlockId::from_raw(0),
+                BasicBlockId::from_raw(1),
+                BasicBlockId::from_raw(2),
+                BasicBlockId::from_raw(3),
+            ],
+            branch_local,
+            ProgramPoint::block_entry(BasicBlockId::from_raw(3)),
+        ),
+        RegionDefinitionFact::MayDefinition,
+        "a definition on only one incoming path is still possible"
     );
 }
 
@@ -328,6 +345,58 @@ fn reaching_definition_reports_initial_zero_before_first_non_param_def() {
         ),
         ReachingOrigin::InitialZero(x)
     );
+    assert_eq!(
+        reaching.i32_constant_at(
+            &function,
+            &Operand::Copy(Box::new(Place::Local(x))),
+            ProgramPoint::before_statement(BasicBlockId::from_raw(0), 0),
+        ),
+        I32ConstantFact::Constant(0)
+    );
+}
+
+#[test]
+fn reaching_definition_i32_constant_query_rejects_non_i32_initial_zero() {
+    let mut locals = Arena::new();
+    let float = push_local(&mut locals, "float", MirType::F32, None);
+    let pointer = push_local(
+        &mut locals,
+        "pointer",
+        MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+        None,
+    );
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(None),
+    });
+    let function = MirFunction {
+        symbol: SymbolId::from_raw(0),
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::Void,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    };
+    let cfg = Cfg::new(&function);
+    let alias = AliasFacts::new(&function);
+    let reaching = ReachingDefinitionAnalysis::new(&function, &cfg, &alias);
+    let point = ProgramPoint::block_entry(BasicBlockId::from_raw(0));
+
+    for local in [float, pointer] {
+        assert_eq!(
+            reaching.i32_constant_at(
+                &function,
+                &Operand::Copy(Box::new(Place::Local(local))),
+                point,
+            ),
+            I32ConstantFact::Unknown
+        );
+    }
 }
 
 #[test]
@@ -348,8 +417,7 @@ fn reaching_definition_reports_entry_param_before_assignment() {
 }
 
 #[test]
-fn reaching_definition_kills_address_exposed_scalar_on_indirect_store_and_recovers_after_direct_def(
-) {
+fn reaching_definition_clobbers_exposed_scalar_and_recovers_after_direct_def() {
     let (function, x) = reaching_indirect_clobber_function();
     let cfg = Cfg::new(&function);
     let alias = AliasFacts::new(&function);
@@ -382,6 +450,124 @@ fn reaching_definition_kills_address_exposed_scalar_on_indirect_store_and_recove
 }
 
 #[test]
+fn reaching_definition_models_call_clobbers_and_call_destinations_separately() {
+    let (function, exposed, destination) = reaching_call_effect_function();
+    let cfg = Cfg::new(&function);
+    let alias = AliasFacts::new(&function);
+    let reaching = ReachingDefinitionAnalysis::new(&function, &cfg, &alias);
+    let successor = ProgramPoint::block_entry(BasicBlockId::from_raw(1));
+
+    assert_eq!(
+        reaching.origin_at(&function, exposed, successor),
+        ReachingOrigin::Unknown(ReachingUnknown::IndirectClobber)
+    );
+    assert_eq!(
+        reaching.origin_at(&function, destination, successor),
+        ReachingOrigin::Unique(DefSite {
+            local: destination,
+            location: DefLocation::Call {
+                block: BasicBlockId::from_raw(0),
+            },
+        })
+    );
+    assert_eq!(
+        reaching.definition_before_in_region_invocation(
+            &function,
+            BasicBlockId::from_raw(0),
+            &[BasicBlockId::from_raw(0), BasicBlockId::from_raw(1)],
+            exposed,
+            successor,
+        ),
+        RegionDefinitionFact::MayDefinition,
+        "a call may define every address-exposed scalar in this invocation"
+    );
+}
+
+#[test]
+fn region_definition_fact_tracks_indirect_clobbers() {
+    let (function, exposed) = reaching_region_indirect_clobber_function();
+    let cfg = Cfg::new(&function);
+    let alias = AliasFacts::new(&function);
+    let reaching = ReachingDefinitionAnalysis::new(&function, &cfg, &alias);
+    let block = BasicBlockId::from_raw(0);
+
+    assert_eq!(
+        reaching.definition_before_in_region_invocation(
+            &function,
+            block,
+            &[block],
+            exposed,
+            ProgramPoint::before_statement(block, 1),
+        ),
+        RegionDefinitionFact::NoDefinition,
+        "taking an address does not define the addressed value"
+    );
+    assert_eq!(
+        reaching.definition_before_in_region_invocation(
+            &function,
+            block,
+            &[block],
+            exposed,
+            before_terminator(&function, block),
+        ),
+        RegionDefinitionFact::MayDefinition,
+        "an aliasing store may define the addressed value"
+    );
+}
+
+#[test]
+fn region_definition_fact_fails_closed_for_invalid_points() {
+    let (function, local) = reaching_initial_zero_function();
+    let cfg = Cfg::new(&function);
+    let alias = AliasFacts::new(&function);
+    let reaching = ReachingDefinitionAnalysis::new(&function, &cfg, &alias);
+    let block = BasicBlockId::from_raw(0);
+
+    assert_eq!(
+        reaching.definition_before_in_region_invocation(
+            &function,
+            block,
+            &[block],
+            local,
+            ProgramPoint::new(block, usize::MAX),
+        ),
+        RegionDefinitionFact::Unknown(ReachingUnknown::InvalidPoint)
+    );
+}
+
+#[test]
+fn region_definition_fact_fails_closed_when_move_makes_analysis_incomplete() {
+    let (mut function, local) = reaching_initial_zero_function();
+    let block = BasicBlockId::from_raw(0);
+    let Some(entry) = function.blocks.get_mut(block) else {
+        panic!("missing entry block");
+    };
+    entry.terminator = Terminator::Return(Some(Operand::Move(Box::new(Place::Local(local)))));
+    let cfg = Cfg::new(&function);
+    let alias = AliasFacts::new(&function);
+    let reaching = ReachingDefinitionAnalysis::new(&function, &cfg, &alias);
+
+    assert_eq!(
+        reaching.definition_before_in_region_invocation(
+            &function,
+            block,
+            &[block],
+            local,
+            ProgramPoint::block_entry(block),
+        ),
+        RegionDefinitionFact::Unknown(ReachingUnknown::ContainsMove)
+    );
+    assert_eq!(
+        reaching.i32_constant_at(
+            &function,
+            &Operand::Const(ConstValue::I32(1)),
+            ProgramPoint::block_entry(block),
+        ),
+        I32ConstantFact::Unknown
+    );
+}
+
+#[test]
 fn reaching_definition_ignores_address_of_when_checking_value_uses() {
     let (function, x) = reaching_address_of_value_use_function();
     let cfg = Cfg::new(&function);
@@ -394,6 +580,48 @@ fn reaching_definition_ignores_address_of_when_checking_value_uses() {
         Some(&Rvalue::Use(Operand::Const(ConstValue::I32(1))))
     );
     assert!(reaching.all_value_uses_reached_by(&function, def));
+}
+
+#[test]
+fn reaching_definition_resolves_cross_block_i32_copy_chain_at_use_point() {
+    let (function, value) = reaching_cross_block_constant_function(false);
+    let cfg = Cfg::new(&function);
+    let alias = AliasFacts::new(&function);
+    let reaching = ReachingDefinitionAnalysis::new(&function, &cfg, &alias);
+
+    assert_eq!(
+        reaching.i32_constant_at(
+            &function,
+            &Operand::Copy(Box::new(Place::Local(value))),
+            before_terminator(&function, BasicBlockId::from_raw(2)),
+        ),
+        I32ConstantFact::Constant(7)
+    );
+}
+
+#[test]
+fn reaching_definition_constant_query_rejects_merge_conflict_and_move() {
+    let (function, value) = reaching_cross_block_constant_function(true);
+    let cfg = Cfg::new(&function);
+    let alias = AliasFacts::new(&function);
+    let reaching = ReachingDefinitionAnalysis::new(&function, &cfg, &alias);
+
+    assert_eq!(
+        reaching.i32_constant_at(
+            &function,
+            &Operand::Copy(Box::new(Place::Local(value))),
+            ProgramPoint::block_entry(BasicBlockId::from_raw(3)),
+        ),
+        I32ConstantFact::Unknown
+    );
+    assert_eq!(
+        reaching.i32_constant_at(
+            &function,
+            &Operand::Move(Box::new(Place::Local(value))),
+            ProgramPoint::block_entry(BasicBlockId::from_raw(3)),
+        ),
+        I32ConstantFact::Unknown
+    );
 }
 
 #[test]
@@ -410,6 +638,27 @@ fn reaching_definition_keeps_entry_source_at_loop_header_join() {
             ProgramPoint::block_entry(BasicBlockId::from_raw(1))
         ),
         ReachingOrigin::Conflict
+    );
+    assert_eq!(
+        reaching.definition_before_in_region_invocation(
+            &function,
+            BasicBlockId::from_raw(1),
+            &[BasicBlockId::from_raw(1), BasicBlockId::from_raw(2)],
+            x,
+            ProgramPoint::block_entry(BasicBlockId::from_raw(1)),
+        ),
+        RegionDefinitionFact::NoDefinition,
+        "the backedge definition belongs to the previous iteration"
+    );
+    assert_eq!(
+        reaching.definition_before_in_region_invocation(
+            &function,
+            BasicBlockId::from_raw(1),
+            &[BasicBlockId::from_raw(1), BasicBlockId::from_raw(2)],
+            x,
+            before_terminator(&function, BasicBlockId::from_raw(2)),
+        ),
+        RegionDefinitionFact::MayDefinition
     );
 }
 
@@ -960,19 +1209,21 @@ fn affine_lane_classification_is_independent_of_operand_order_and_names() {
     assert!(!swapped.invariant_is_lhs);
     assert_eq!(direct.varying_access.offset().coeff(inner), 16);
     assert_eq!(swapped.varying_access.offset().coeff(inner), 16);
-    assert!(lane_operands(
-        &common,
-        &lane,
-        &HashSet::from([outer, inner, invariant_row]),
-        outer,
-        &[outer, inner],
-    )
-    .is_none());
+    assert!(
+        lane_operands(
+            &common,
+            &lane,
+            &HashSet::from([outer, inner, invariant_row]),
+            outer,
+            &[outer, inner],
+        )
+        .is_none()
+    );
 }
 
 #[test]
 fn affine_divisibility_proves_adjacent_lane_disjointness() {
-    use starlight_compiler::mir::analysis::affine::{integer_equality_is_impossible, AffineExpr};
+    use starlight_compiler::mir::analysis::affine::{AffineExpr, integer_equality_is_impossible};
 
     let row = LocalId::from_raw(1);
     let reduction = LocalId::from_raw(2);
@@ -995,7 +1246,7 @@ fn affine_divisibility_proves_adjacent_lane_disjointness() {
 #[test]
 fn bounded_affine_feasibility_proves_domain_disjointness() {
     use starlight_compiler::mir::analysis::affine::{
-        affine_equality_feasibility, AffineExpr, AffineFeasibility, AffineVariableBound,
+        AffineExpr, AffineFeasibility, AffineVariableBound, affine_equality_feasibility,
     };
 
     let source = LocalId::from_raw(1);
@@ -1033,8 +1284,8 @@ fn bounded_affine_feasibility_proves_domain_disjointness() {
 #[test]
 fn bounded_affine_feasibility_handles_conjunctive_domains() {
     use starlight_compiler::mir::analysis::affine::{
-        affine_integer_set_feasibility, AffineConstraint, AffineExpr, AffineFeasibility,
-        AffineVariableBound,
+        AffineConstraint, AffineExpr, AffineFeasibility, AffineVariableBound,
+        affine_integer_set_feasibility,
     };
 
     let i = LocalId::from_raw(1);
@@ -1072,7 +1323,7 @@ fn bounded_affine_feasibility_handles_conjunctive_domains() {
 #[test]
 fn affine_feasibility_proves_symbolic_order_without_finite_bounds() {
     use starlight_compiler::mir::analysis::affine::{
-        affine_integer_set_feasibility, AffineConstraint, AffineExpr, AffineFeasibility,
+        AffineConstraint, AffineExpr, AffineFeasibility, affine_integer_set_feasibility,
     };
 
     let source = LocalId::from_raw(1);
@@ -1098,8 +1349,8 @@ fn affine_feasibility_proves_symbolic_order_without_finite_bounds() {
 #[test]
 fn bounded_affine_feasibility_fails_closed_on_dimension_limit() {
     use starlight_compiler::mir::analysis::affine::{
-        affine_integer_set_feasibility, AffineConstraint, AffineExpr, AffineFeasibility,
-        AffineVariableBound,
+        AffineConstraint, AffineExpr, AffineFeasibility, AffineVariableBound,
+        affine_integer_set_feasibility,
     };
 
     let locals = (0..13).map(LocalId::from_raw).collect::<Vec<LocalId>>();
@@ -3378,9 +3629,11 @@ fn memory_ssa_block_accesses_reject_incomplete_analysis() {
     let memory = memory_ssa(&function);
 
     assert!(!memory.is_complete());
-    assert!(memory
-        .accesses_in_block(BasicBlockId::from_raw(0))
-        .is_none());
+    assert!(
+        memory
+            .accesses_in_block(BasicBlockId::from_raw(0))
+            .is_none()
+    );
 }
 
 #[test]
@@ -4537,6 +4790,122 @@ fn reaching_indirect_clobber_function() -> (MirFunction, LocalId) {
     )
 }
 
+fn reaching_region_indirect_clobber_function() -> (MirFunction, LocalId) {
+    let mut locals = Arena::new();
+    let x = push_local(&mut locals, "x", MirType::I32, None);
+    let p = push_local(
+        &mut locals,
+        "p",
+        MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+        None,
+    );
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(p),
+                rvalue: Rvalue::AddressOf(Place::Local(x)),
+            },
+            Statement::Store {
+                address: Operand::Copy(Box::new(Place::Local(p))),
+                value: Operand::Const(ConstValue::I32(2)),
+                ty: ScalarType::I32,
+            },
+        ],
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(x))))),
+    });
+
+    (
+        MirFunction {
+            symbol: SymbolId::from_raw(0),
+            sig: FunctionSig {
+                params: Vec::new(),
+                ret: HirType::I32,
+            },
+            locals,
+            blocks,
+            entry: BasicBlockId::from_raw(0),
+        },
+        x,
+    )
+}
+
+fn reaching_cross_block_constant_function(conflict: bool) -> (MirFunction, LocalId) {
+    let mut locals = Arena::new();
+    let source = push_local(&mut locals, "source", MirType::I32, None);
+    let value = push_local(&mut locals, "value", MirType::I32, None);
+    let condition = push_local(&mut locals, "condition", MirType::I32, None);
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(source),
+            rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(7))),
+        }],
+        terminator: if conflict {
+            Terminator::SwitchBool {
+                discr: Operand::Copy(Box::new(Place::Local(condition))),
+                false_target: BasicBlockId::from_raw(2),
+                true_target: BasicBlockId::from_raw(1),
+            }
+        } else {
+            Terminator::Goto(BasicBlockId::from_raw(1))
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(value),
+            rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(source)))),
+        }],
+        terminator: Terminator::Goto(if conflict {
+            BasicBlockId::from_raw(3)
+        } else {
+            BasicBlockId::from_raw(2)
+        }),
+    });
+    blocks.push(BasicBlock {
+        statements: if conflict {
+            vec![Statement::Assign {
+                place: Place::Local(value),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(8))),
+            }]
+        } else {
+            vec![Statement::Assign {
+                place: Place::Local(source),
+                rvalue: Rvalue::Use(Operand::Const(ConstValue::I32(8))),
+            }]
+        },
+        terminator: if conflict {
+            Terminator::Goto(BasicBlockId::from_raw(3))
+        } else {
+            Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(value)))))
+        },
+    });
+    if conflict {
+        blocks.push(BasicBlock {
+            statements: Vec::new(),
+            terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(value))))),
+        });
+    }
+
+    (
+        MirFunction {
+            symbol: SymbolId::from_raw(0),
+            sig: FunctionSig {
+                params: Vec::new(),
+                ret: HirType::I32,
+            },
+            locals,
+            blocks,
+            entry: BasicBlockId::from_raw(0),
+        },
+        value,
+    )
+}
+
 fn reaching_address_of_value_use_function() -> (MirFunction, LocalId) {
     let mut locals = Arena::new();
     let x = push_local(&mut locals, "x", MirType::I32, None);
@@ -4581,6 +4950,52 @@ fn reaching_address_of_value_use_function() -> (MirFunction, LocalId) {
             entry: BasicBlockId::from_raw(0),
         },
         x,
+    )
+}
+
+fn reaching_call_effect_function() -> (MirFunction, LocalId, LocalId) {
+    let mut locals = Arena::new();
+    let x = push_local(&mut locals, "x", MirType::I32, None);
+    let p = push_local(
+        &mut locals,
+        "p",
+        MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+        None,
+    );
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(p),
+            rvalue: Rvalue::AddressOf(Place::Local(x)),
+        }],
+        terminator: Terminator::Call {
+            callee: SymbolId::from_raw(1),
+            args: Vec::new(),
+            destination: Some(Place::Local(p)),
+            target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(x))))),
+    });
+
+    (
+        MirFunction {
+            symbol: SymbolId::from_raw(0),
+            sig: FunctionSig {
+                params: Vec::new(),
+                ret: HirType::I32,
+            },
+            locals,
+            blocks,
+            entry: BasicBlockId::from_raw(0),
+        },
+        x,
+        p,
     )
 }
 

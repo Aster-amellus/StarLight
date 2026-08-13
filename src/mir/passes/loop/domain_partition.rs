@@ -125,6 +125,7 @@ fn run_domain_partition_pass(
             loops: true,
             alias: true,
             range: true,
+            reaching: true,
             scev: true,
             memory: true,
             ..AnalysisUsage::none()
@@ -1500,6 +1501,9 @@ fn optimize_value_function(
     objects: &StaticObjectFacts,
     counters: &mut PassCounters,
 ) -> Result<ChangeSet, CompileError> {
+    let reaching = analyses.reaching.as_ref().ok_or_else(|| {
+        CompileError::new("internal error: domain partition requires reaching definitions")
+    })?;
     let values = SmallObjectValueAnalysis::new(
         function,
         objects,
@@ -1507,6 +1511,7 @@ fn optimize_value_function(
         analyses.dom(),
         analyses.loops(),
         analyses.scev(),
+        reaching,
         analyses.memory(),
     );
     counters.add("objects_analyzed", values.object_count());
