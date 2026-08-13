@@ -1,0 +1,359 @@
+# Analysis-First Optimizer Refactor Plan
+
+## Goal
+
+Refactor MIR O1 legality so that optimizations consume reusable, program-point
+analysis proofs instead of pass-local syntax scans. Every migrated rewrite must
+be justified by an explicit invariant, and every unknown fact must reject.
+
+The project is complete only when all of the following hold:
+
+1. each new or extended analysis turns at least one previously unknown safe
+   case into a proved fact;
+2. at least two production consumers use that fact;
+3. the equivalent pass-local proof code is deleted;
+4. positive, negative, and boundary tests exercise the analysis result rather
+   than a benchmark-specific shape;
+5. every behavior unlock survives lowering and reduces a named cost in the
+   final RV64GC hot region without an offsetting spill/frame, memory, branch,
+   dependency-chain, or uncontrolled code-footprint regression.
+
+Compile time is outside the acceptance gate. Runtime measurements may be
+recorded as supplementary evidence, but they are not required for this work.
+Profitability is decided from final RV64GC assembly; legality is decided only
+from compiler analyses.
+
+## Non-goals
+
+- No benchmark, source, function, or helper-name matching.
+- No pass-local pattern recognizer presented as an analysis.
+- No optimistic result for incomplete, over-budget, may-alias, may-wrap, or
+  conflicting data-flow states.
+- No parallel global cost model inside the compiler.
+- No duplicate `AffineMemoryAccess`, MemorySSA, range, or alias substrate when
+  an existing analysis can be extended.
+- No broad transform rewrite before its missing proof and responsible final
+  assembly cost have been localized.
+
+## Proof contract
+
+Every analysis query returns a proof-bearing fact or an explicit conservative
+state. Consumers may rewrite only on the proof-bearing result.
+
+```text
+analysis input + dependencies
+    -> proved fact | Uninitialized | Conflict | Unknown(reason)
+    -> at least two consumers
+    -> legality decision
+    -> rewrite and cleanup
+    -> final RV64GC cost comparison
+```
+
+An analysis phase is not complete when it merely centralizes rejection checks.
+Its positive tests must demonstrate a safe case that the previous local scan
+could not prove, such as a program point with one reaching definition despite
+multiple syntactic definitions elsewhere in the function.
+
+## Validation contract
+
+Correctness and profitability are separate gates.
+
+### Correctness gate
+
+- exact analysis tests at the owning layer;
+- exact positive and negative consumer tests;
+- MIR/SSA verification on frozen samples;
+- focused test binaries, followed by `cargo fmt --check` and `cargo test` at the
+  integration boundary;
+- functional suites before the final behavior-changing integration commit.
+
+### Assembly-profitability gate
+
+For each behavior unlock, freeze one positive, one legality-negative, and one
+pressure/edge sample before editing behavior. Compare the same compiler flags
+and the same final RV64GC functions before and after.
+
+Record, by hot region rather than total file count:
+
+- address materialization and serial address-chain operations;
+- loads, stores, calls, and branches;
+- multiply, divide, remainder, and shifts when relevant;
+- frame references and spill/reload evidence;
+- added setup work, dependency height, and static code footprint.
+
+Keep a change only when the intended hot cost falls and no offsetting category
+plausibly erases it. Abort that behavior unlock when final assembly is
+unchanged, the proof remains unknown, or the assembly trade is negative. An
+analysis-only refactor may remain only when it has two migrated consumers,
+deletes duplicated proof code, and is behavior preserving.
+
+## Worktree and artifact rules
+
+- Preserve unrelated dirty files and stage explicit paths only.
+- Store generated evidence under `temp_result/analysis-first/<phase>/`.
+- Record the exact source revision, compiler binary, flags, commands, and
+  assembly paths with every comparison.
+- Keep analysis, behavior migration, and behavior unlock in reviewable commits.
+
+## Phase 1: program-point reaching values
+
+### Missing invariant
+
+Address strength reduction and SSA scalar promotion currently maintain separate
+definition-site scans. They can reject a local because it has multiple
+syntactic definitions even when the queried program point has exactly one
+reaching definition. They also duplicate use-before-definition and dominance
+reasoning.
+
+### Analysis API
+
+Add `src/mir/analysis/reaching_value.rs` and cache it through
+`MirAnalysisManager`.
+
+```rust
+pub struct ProgramPoint {
+    pub block: BasicBlockId,
+    pub statement_boundary: usize,
+}
+
+pub struct DefSite {
+    pub block: BasicBlockId,
+    pub statement: usize,
+}
+
+pub enum ReachingValue {
+    Entry(LocalId),
+    Unique(DefSite),
+    Uninitialized,
+    Conflict,
+    Unknown(ReachingUnknown),
+}
+```
+
+Required queries:
+
+- `reaching_value(local, point)`;
+- `definition_rvalue(def_site)`;
+- `available_at(def_site, point)`;
+- `same_value(local, from, to)`;
+- `all_uses_reached_by(local, def_site)`.
+
+The forward data-flow join preserves a definition only when all reachable
+incoming states agree. Entry parameters begin as `Entry`; other locals begin as
+`Uninitialized`. Direct assignments, zero initialization, and call destinations
+create definitions. Indirect writes or calls that may modify address-exposed
+locals conservatively invalidate those locals. Solver incompleteness or budget
+exhaustion returns `Unknown`.
+
+Initial manager dependencies are CFG and alias facts. Any mutation of CFG,
+scalar values, address values, memory effects, locals, or the function list
+invalidates the cached result until a narrower preservation proof is added.
+
+### Required analysis tests
+
+Add tests to `tests/mir_analysis.rs` for:
+
+1. a point with a unique reaching definition even though the function contains
+   another definition on a path that cannot reach that point;
+2. conflicting definitions at a merge;
+3. use before definition;
+4. entry-parameter provenance;
+5. an address-exposed local invalidated by a possible indirect write or unknown
+   call.
+
+The first test must be RED before the analysis exists and must demonstrate new
+positive proof power, not only another rejection.
+
+### Consumer migration
+
+1. `LoopStrengthReduce`: replace its local runtime-definition table and
+   `definition_available_at` scan with `ReachingValueAnalysis` queries.
+2. SSA scalar promotion: replace `ScalarAliasDef` and its manual
+   dominates-all-reads scan with the same analysis. The SSA builder may
+   construct the analysis directly until it is routed through the MIR pass
+   manager, but it must use the same public fact type and transfer semantics.
+
+Delete the superseded local proof code in the same migration commits. Preserve
+existing conservative rejection for conflicts, entry provenance where a local
+definition is required, use-before-def, and indirect clobbers.
+
+### Frozen samples and assembly target
+
+- Positive: `Test_Cases/performance/many_mat_cal-2.sy`, affine address work that
+  currently loses definition availability/no-wrap opportunities.
+- Legality-negative: the focused ASR merge-conflict/use-before-definition test.
+- Pressure/edge: `Test_Cases/h_functional/29_long_line.sy`.
+
+The initial behavior unlock is admitted only if pass stats identify the
+reaching-definition rejection and the candidate final assembly removes hot
+address materialization or a serial cursor chain with no new frame/spill cost.
+If this fact alone produces no assembly change, keep only the behavior-neutral
+two-consumer refactor and move the unlock to the next dependent phase.
+
+### Commit boundaries
+
+1. analysis type, manager/cache/invalidation wiring, and analysis tests;
+2. behavior-preserving migration of ASR and SSA promotion with local proof-code
+   deletion;
+3. a separately admitted behavior unlock, only if final assembly improves.
+
+## Phase 2: value stability and address snapshots
+
+### Missing invariant
+
+Several memory and loop passes approximate stability by rejecting every
+address-exposed local or by rescanning a narrow statement shape. The required
+fact is whether a value source and its dependencies remain unchanged across a
+region, including indirect clobbers.
+
+Extend the shared analysis layer with:
+
+```text
+Stability = Stable(ValueSource)
+          | DirectlyModified
+          | IndirectlyClobbered
+          | Consumed
+          | Unknown(reason)
+```
+
+Required queries:
+
+- `unchanged_between(operand, from, to)`;
+- `is_loop_invariant(loop_id, operand)`;
+- `address_snapshot(place, point)` and snapshot equality across a region.
+
+Build on Phase 1, `AliasFacts`, MemorySSA, and `RegionMemoryEffects`; do not
+recreate local alias or memory walkers.
+
+Migrate at least two consumers, initially store-address reuse and one of LICM,
+stencil interior versioning, or small-object value analysis. Delete their
+superseded local stability predicates. Target the repeated address reconstruction
+visible in `01_mm2.sy`; reject may-alias and unknown-call cases explicitly.
+
+## Phase 3: affine and no-wrap proofs
+
+Extend the existing `AffineResolver` and `RangeFacts`; do not add a competing
+affine subsystem.
+
+Required facts:
+
+- point-specific affine resolution tied to an exact reaching definition;
+- interval facts for every arithmetic node, not only the final expression;
+- `prove_i32_no_wrap(expr, point)` with the first unknown or overflowing node;
+- expression equivalence across two points, dependent on Phase 2 stability.
+
+Migrate at least two consumers, initially `LoopStrengthReduce` and stencil
+interior versioning or loop dependence/access analysis. Remove ASR's duplicated
+fact-bound, product-bound, and no-wrap helpers after migration.
+
+Freeze `many_mat_cal-2.sy`, `sl2.sy`, and `transpose2.sy`. A behavior unlock must
+remove per-iteration multiply/shift/add address work in final assembly without
+adding spills, a longer recurrence dependency, or disproportionate setup code.
+
+## Phase 4: precise memory access facts
+
+Extend MemorySSA and `RegionMemoryEffects` with reusable access footprints and
+value snapshots:
+
+```text
+AccessFootprint = Exact { key, byte_range }
+                | MayAlias(base)
+                | Unknown(reason)
+```
+
+Required queries:
+
+- read and write footprint at a program point;
+- whether a later write fully covers an earlier write;
+- whether a loaded value snapshot is stable between two points;
+- exact clobber identity across CFG joins when supported.
+
+Migrate at least two of DSE, local CSE, load/store forwarding, repeated-load
+materialization, and redundant store-back elimination. Delete pass-local
+`WriteCoverage`, pending-write, memory-dependency, or equivalent walkers only
+after the shared queries cover their current negative cases.
+
+Use `01_mm2.sy` and `sl2.sy` as positive probes and an intervening may-alias
+write/unknown-call case as the legality negative. The final assembly target is
+fewer hot loads/stores or address reconstructions with no replacement spill
+traffic or longer load-use chain.
+
+## Phase 5: evaluation and scalar-domain facts
+
+Centralize value evaluation legality:
+
+```text
+EvalEffects {
+    reads_memory,
+    writes_memory,
+    consumes_storage,
+    may_trap,
+}
+```
+
+Required proof queries:
+
+- `can_discard`;
+- `can_duplicate`;
+- `can_speculate`;
+- `proves_boolean`;
+- `proves_nonzero`;
+- `proves_valid_shift`.
+
+Extend `RangeFacts`/the existing value domain for boolean, nonzero, and shift
+facts. Use point ranges to prove that dynamic division, remainder, and shifts
+are total where possible. Migrate at least two evaluation consumers and two
+scalar-domain consumers, then delete fixed-depth boolean-copy matchers and
+duplicated discardability/replay predicates.
+
+## Phase 6: guarded fallback, only after proof layers
+
+Runtime versioning is not a substitute for missing analysis. It may be admitted
+only for a candidate whose sole remaining unknown is a checkable predicate such
+as no-wrap, while CFG, dominance, value stability, alias, clobber, loop exits,
+and live-outs are all proved.
+
+The guard must partition all executions into a proved optimized path and an
+exact original fallback, preserve zero-trip behavior, and have bounded code and
+pressure growth. It requires a separate admission record and two consumers or a
+single general loop-versioning facility with two independently tested clients.
+Keep it only when final RV64GC assembly shows that hot optimized-path savings
+outweigh guard/setup work and neither path adds spill/frame regressions.
+
+## Per-phase execution checklist
+
+1. Run `git status --short --branch`; record unrelated changes.
+2. Trace the public O1 call path, current consumer, rejection reason, cleanup,
+   and final assembly cost.
+3. Freeze positive, legality-negative, and pressure/edge samples.
+4. Write the eight-field Optimization Admission Report with an assembly-only
+   profitability protocol.
+5. Add the positive analysis test first; confirm it fails for the missing fact.
+6. Implement the smallest sound analysis API and manager invalidation.
+7. Add negative and boundary analysis tests.
+8. Migrate two production consumers and delete their duplicate proof code.
+9. Run exact tests and verifiers.
+10. Compare final RV64GC hot regions and all offsetting cost categories.
+11. Keep, revise once, or abort the behavior unlock.
+12. Run focused binaries, formatting, integration correctness, and functional
+    suites at the appropriate commit boundary.
+13. Review changed files, remaining risk, and `git status`; stage only explicit
+    paths and commit with the invariant and assembly evidence in the message.
+
+## Stop conditions
+
+Stop the current behavior unlock when any of these is true:
+
+- the responsible code path or rejection cannot be reproduced;
+- legality needs a benchmark identity or syntax-only guess;
+- a required fact is `Unknown`, `Conflict`, incomplete, or over budget;
+- only one real consumer exists for a proposed abstraction;
+- the intended IR change disappears before final assembly;
+- final assembly is unchanged or adds an offsetting spill/frame, memory,
+  branch, dependency-chain, or uncontrolled code-footprint cost;
+- two focused revisions fail to improve the same admitted assembly metric.
+
+Do not report the full goal complete after Phase 1. Mark it complete only after
+all selected proof layers have two migrated consumers, their duplicate local
+proofs are removed, every enabled behavior passes correctness validation, and
+each behavior unlock meets the final-assembly gate.
