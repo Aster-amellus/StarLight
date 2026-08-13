@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use crate::hir::{ConstValue, ScalarType};
-use crate::mir::core::expr::local_address_is_taken;
+use crate::mir::core::expr::{copy_local, local_address_is_taken, operand_const_i32};
 use crate::mir::core::loop_shape::{CountedLoop, LoopConditionForm, analyze_counted_loop};
 use crate::mir::core::visit::{
     LocalAccessCounts, visit_statement_read_places, visit_terminator_read_places,
@@ -16,6 +16,10 @@ use super::bounded_integer::{
     BoundedIntegerSystem, Feasibility as BoundedFeasibility, LinearConstraint,
 };
 use super::loop_nest::LoopNestAnalysis;
+use super::range::{I32NoWrapFact, IntRangeFact, RangeFacts, prove_i32_binary_no_wrap_facts};
+use super::reaching_definition::{
+    DefLocation, ProgramPoint, ReachingDefinitionAnalysis, ReachingOrigin,
+};
 use super::scev::ScevAnalysis;
 use super::{Cfg, DominatorTree, LoopId, LoopInfo};
 
@@ -1127,18 +1131,162 @@ const fn gcd_u64(mut lhs: u64, mut rhs: u64) -> u64 {
     lhs
 }
 
+/// One point-specific affine value and its arithmetic proof.
+///
+/// `every_i32_node_no_wrap` is true only when range facts prove every add,
+/// subtract, and multiply followed through reaching definitions. Checking only
+/// the flattened expression would be unsound because an intermediate MIR node
+/// may wrap even when later arithmetic cancels it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AffineValue {
+    expression: AffineExpr,
+    every_i32_node_no_wrap: bool,
+}
+
+impl AffineValue {
+    pub fn expression(&self) -> &AffineExpr {
+        &self.expression
+    }
+
+    pub const fn proves_i32_no_wrap(&self) -> bool {
+        self.every_i32_node_no_wrap
+    }
+
+    pub fn into_expression(self) -> AffineExpr {
+        self.expression
+    }
+}
+
+/// Result of a point-specific affine query. `Unknown` never authorizes a
+/// rewrite; it covers invalid/unreachable points, non-unique definitions,
+/// indirect clobbers, calls, `Move`, cycles, and unsupported rvalues.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AffineValueFact {
+    Proven(AffineValue),
+    Unknown,
+}
+
+/// Point-specific proof that an operand is `induction * scale + prefix`.
+///
+/// `scale` is either an i32 constant or a copied caller-supplied invariant
+/// local. `prefix` is absent, an i32 constant, or a copied caller-supplied
+/// invariant local. The proof is valid only when every traversed i32 add and
+/// multiply MIR node is proven non-wrapping at its own program point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeAffineIndex {
+    induction: LocalId,
+    scale: Operand,
+    prefix: Option<Operand>,
+}
+
+impl RuntimeAffineIndex {
+    pub fn induction(&self) -> LocalId {
+        self.induction
+    }
+
+    pub fn scale(&self) -> &Operand {
+        &self.scale
+    }
+
+    pub fn prefix(&self) -> Option<&Operand> {
+        self.prefix.as_ref()
+    }
+
+    /// Proves that materializing this canonical index at `point` is exact i32
+    /// arithmetic. This is distinct from the proof over the original MIR
+    /// definition chain: a consumer may synthesize the product and prefix add
+    /// at a seed or use boundary where operand ranges differ.
+    pub fn proves_i32_no_wrap_at(
+        &self,
+        function: &MirFunction,
+        range: &RangeFacts,
+        point: ProgramPoint,
+    ) -> bool {
+        matches!(
+            prove_i32_affine_no_wrap_at(
+                function,
+                range,
+                point,
+                self.induction,
+                &self.scale,
+                self.prefix.as_ref(),
+                0,
+            ),
+            I32NoWrapFact::Proven(_)
+        )
+    }
+}
+
+/// Proves the synthesized i32 sequence
+/// `induction * scale + optional_prefix + offset` at one MIR boundary.
+///
+/// Each operation is checked in evaluation order. `Unknown` is returned for an
+/// invalid/unreachable point or the first operation whose full input range may
+/// wrap. This query is shared by affine consumers that materialize a canonical
+/// expression rather than replaying the original definition chain.
+pub fn prove_i32_affine_no_wrap_at(
+    function: &MirFunction,
+    range: &RangeFacts,
+    point: ProgramPoint,
+    induction: LocalId,
+    scale: &Operand,
+    prefix: Option<&Operand>,
+    offset: i32,
+) -> I32NoWrapFact {
+    let Some(state) = range.state_at(function, point) else {
+        return I32NoWrapFact::Unknown;
+    };
+    let Some(product) = state
+        .prove_i32_binary_no_wrap(MirBinaryOp::Mul, &copy_local(induction), scale)
+        .result()
+    else {
+        return I32NoWrapFact::Unknown;
+    };
+    let prefix = prefix.map_or(IntRangeFact::exact(0), |operand| {
+        state.operand_fact(operand)
+    });
+    let Some(base) = prove_i32_binary_no_wrap_facts(MirBinaryOp::Add, product, prefix).result()
+    else {
+        return I32NoWrapFact::Unknown;
+    };
+    prove_i32_binary_no_wrap_facts(MirBinaryOp::Add, base, IntRangeFact::exact(offset))
+}
+
+/// Result of a runtime affine index query. `Unknown` is the closed result for
+/// invalid points, non-unique reaching definitions, calls, indirect clobbers,
+/// `Move`, cycles, unsupported rvalues, and any unproved wrapping add/mul.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimeAffineIndexFact {
+    Proven(RuntimeAffineIndex),
+    Unknown,
+}
+
+enum ResolverScope<'a> {
+    /// Legacy syntactic scope retained for consumers that do not yet request
+    /// reaching definitions. It recovers an expression but cannot prove the
+    /// arithmetic nodes exact.
+    Syntactic {
+        doms: &'a DominatorTree,
+        block: BasicBlockId,
+        statements: &'a [Statement],
+    },
+    /// Shared proof scope at one real MIR boundary.
+    ProgramPoint {
+        reaching: &'a ReachingDefinitionAnalysis,
+        range: &'a RangeFacts,
+        point: ProgramPoint,
+    },
+}
+
 /// Recovers a scalar affine expression at one exact statement boundary.
 ///
-/// This is intentionally a syntactic, use-point query. It accepts only i32
-/// constants, caller-approved variables, copies, and i32 add/sub chains.
-/// Same-block definitions must precede the use; a cross-block value must have
-/// one function-wide definition that dominates the use. The result is not a
-/// memory-dependence or no-wrap proof.
+/// The program-point constructor follows the unique reaching definition of
+/// every non-symbolic local and uses range facts at each definition boundary.
+/// The older syntactic constructors remain for analysis clients that only need
+/// expression recovery; their result never carries a no-wrap proof.
 pub struct AffineResolver<'a> {
     function: &'a MirFunction,
-    doms: &'a DominatorTree,
-    block: BasicBlockId,
-    statements: &'a [Statement],
+    scope: ResolverScope<'a>,
 }
 
 impl<'a> AffineResolver<'a> {
@@ -1149,9 +1297,11 @@ impl<'a> AffineResolver<'a> {
     ) -> Option<Self> {
         Some(Self {
             function,
-            doms,
-            block,
-            statements: &function.blocks.get(block)?.statements,
+            scope: ResolverScope::Syntactic {
+                doms,
+                block,
+                statements: &function.blocks.get(block)?.statements,
+            },
         })
     }
 
@@ -1163,25 +1313,42 @@ impl<'a> AffineResolver<'a> {
     ) -> Self {
         Self {
             function,
-            doms,
-            block,
-            statements,
+            scope: ResolverScope::Syntactic {
+                doms,
+                block,
+                statements,
+            },
         }
     }
 
+    /// Creates a proof resolver at one real MIR statement boundary.
+    pub fn at_program_point(
+        function: &'a MirFunction,
+        reaching: &'a ReachingDefinitionAnalysis,
+        range: &'a RangeFacts,
+        point: ProgramPoint,
+    ) -> Option<Self> {
+        let block = function.blocks.get(point.block)?;
+        if point.statement_boundary > block.statements.len() {
+            return None;
+        }
+        Some(Self {
+            function,
+            scope: ResolverScope::ProgramPoint {
+                reaching,
+                range,
+                point,
+            },
+        })
+    }
+
     pub fn resolve(&self, target: LocalId, variables: &[LocalId]) -> Option<AffineExpr> {
-        // The target is used after this prefix. Resolve its operands at the
-        // target definition point so a later assignment cannot satisfy an
-        // earlier use.
-        let definition = unique_local_definition(self.statements, target).ok()??;
         let mut state = ResolveState {
             variables,
-            visiting: HashSet::from([target]),
+            visiting: HashSet::new(),
         };
-        let expression = self
-            .before_statement(self.block, definition.statement_index)?
-            .rvalue(definition.rvalue, &mut state)?;
-        (!expression.overflowed()).then_some(expression)
+        let value = self.local(target, &mut state)?;
+        (!value.expression.overflowed()).then_some(value.expression)
     }
 
     /// Resolves an operand at this resolver's exact statement boundary.
@@ -1190,92 +1357,315 @@ impl<'a> AffineResolver<'a> {
             variables,
             visiting: HashSet::new(),
         };
-        let expression = self.operand(operand, &mut state)?;
-        (!expression.overflowed()).then_some(expression)
+        let value = self.operand(operand, &mut state)?;
+        (!value.expression.overflowed()).then_some(value.expression)
     }
 
-    fn local(&self, local: LocalId, state: &mut ResolveState<'_>) -> Option<AffineExpr> {
+    /// Resolves an operand and records whether every traversed i32 arithmetic
+    /// node is proved non-wrapping at its own definition boundary.
+    pub fn resolve_operand_fact(
+        &self,
+        operand: &Operand,
+        variables: &[LocalId],
+    ) -> AffineValueFact {
+        if !matches!(self.scope, ResolverScope::ProgramPoint { .. }) {
+            return AffineValueFact::Unknown;
+        }
+        let mut state = ResolveState {
+            variables,
+            visiting: HashSet::new(),
+        };
+        match self.operand(operand, &mut state) {
+            Some(value) if !value.expression.overflowed() => AffineValueFact::Proven(value),
+            Some(_) | None => AffineValueFact::Unknown,
+        }
+    }
+
+    /// Proves a runtime affine index of the form
+    /// `induction * scale + optional_prefix` at this resolver's exact program
+    /// point.
+    ///
+    /// The caller supplies locals whose scalar values are invariant across the
+    /// intended rewrite region. Other locals must be the induction itself or
+    /// resolve through one unique reaching scalar definition. Every actual MIR
+    /// `Add` and `Mul` node followed by the proof must have a RangeFacts
+    /// no-wrap proof at that node's statement boundary.
+    pub fn resolve_runtime_index_fact(
+        &self,
+        operand: &Operand,
+        induction: LocalId,
+        invariant_locals: &[LocalId],
+    ) -> RuntimeAffineIndexFact {
+        if !matches!(self.scope, ResolverScope::ProgramPoint { .. }) {
+            return RuntimeAffineIndexFact::Unknown;
+        }
+        let mut state = RuntimeIndexResolveState {
+            induction,
+            invariant_locals,
+            visiting: HashSet::new(),
+        };
+        match self.runtime_operand(operand, &mut state) {
+            Some(RuntimeAffineTerm::Index(index)) => RuntimeAffineIndexFact::Proven(index),
+            Some(RuntimeAffineTerm::Invariant(_)) | None => RuntimeAffineIndexFact::Unknown,
+        }
+    }
+
+    fn local(&self, local: LocalId, state: &mut ResolveState<'_>) -> Option<AffineValue> {
         if state.variables.contains(&local) {
-            return Some(AffineExpr::term(local, 1));
+            return Some(AffineValue {
+                expression: AffineExpr::term(local, 1),
+                every_i32_node_no_wrap: true,
+            });
         }
         if !state.visiting.insert(local) {
             return None;
         }
-        let result = match unique_local_definition(self.statements, local) {
-            Ok(Some(definition)) => self
-                .before_statement(self.block, definition.statement_index)?
-                .rvalue(definition.rvalue, state),
-            Err(()) => None,
-            Ok(None) => {
-                let definition = unique_function_definition(self.function, local).ok()??;
-                if definition.block == self.block
-                    || !self.doms.dominates(definition.block, self.block)
-                {
-                    None
-                } else {
-                    self.before_statement(definition.block, definition.statement_index)?
-                        .rvalue(definition.rvalue, state)
+        let result = match &self.scope {
+            ResolverScope::Syntactic {
+                doms,
+                block,
+                statements,
+            } => match unique_local_definition(statements, local) {
+                Ok(Some(definition)) => self
+                    .before_statement(*block, definition.statement_index)?
+                    .rvalue(definition.rvalue, state),
+                Err(()) => None,
+                Ok(None) => {
+                    let definition = unique_function_definition(self.function, local).ok()??;
+                    if definition.block == *block || !doms.dominates(definition.block, *block) {
+                        None
+                    } else {
+                        self.before_statement(definition.block, definition.statement_index)?
+                            .rvalue(definition.rvalue, state)
+                    }
                 }
-            }
+            },
+            ResolverScope::ProgramPoint {
+                reaching, point, ..
+            } => match reaching.origin_at(self.function, local, *point) {
+                ReachingOrigin::InitialZero(initial) if initial == local => Some(AffineValue {
+                    expression: AffineExpr::constant(0),
+                    every_i32_node_no_wrap: true,
+                }),
+                ReachingOrigin::Unique(definition) => {
+                    let DefLocation::Statement { block, statement } = definition.location else {
+                        return None;
+                    };
+                    let rvalue = reaching.definition_rvalue(self.function, definition)?;
+                    self.before_statement(block, statement)?
+                        .rvalue(rvalue, state)
+                }
+                ReachingOrigin::EntryParam(_)
+                | ReachingOrigin::InitialZero(_)
+                | ReachingOrigin::Conflict
+                | ReachingOrigin::Unknown(_) => None,
+            },
         };
         state.visiting.remove(&local);
         result
     }
 
     fn before_statement(&self, block: BasicBlockId, statement_index: usize) -> Option<Self> {
+        let scope = match &self.scope {
+            ResolverScope::Syntactic { doms, .. } => ResolverScope::Syntactic {
+                doms,
+                block,
+                statements: self
+                    .function
+                    .blocks
+                    .get(block)?
+                    .statements
+                    .get(..statement_index)?,
+            },
+            ResolverScope::ProgramPoint {
+                reaching, range, ..
+            } => ResolverScope::ProgramPoint {
+                reaching,
+                range,
+                point: ProgramPoint::before_statement(block, statement_index),
+            },
+        };
         Some(Self {
             function: self.function,
-            doms: self.doms,
-            block,
-            statements: self
-                .function
-                .blocks
-                .get(block)?
-                .statements
-                .get(..statement_index)?,
+            scope,
         })
     }
 
-    fn rvalue(&self, rvalue: &Rvalue, state: &mut ResolveState<'_>) -> Option<AffineExpr> {
+    fn rvalue(&self, rvalue: &Rvalue, state: &mut ResolveState<'_>) -> Option<AffineValue> {
         match rvalue {
             Rvalue::Use(operand) => self.operand(operand, state),
             Rvalue::Binary {
-                op: MirBinaryOp::Add,
+                op: op @ (MirBinaryOp::Add | MirBinaryOp::Sub),
                 lhs,
                 rhs,
                 ty: ScalarType::I32,
-            } => Some(self.operand(lhs, state)?.add(self.operand(rhs, state)?)),
-            Rvalue::Binary {
-                op: MirBinaryOp::Sub,
-                lhs,
-                rhs,
-                ty: ScalarType::I32,
-            } => Some(self.operand(lhs, state)?.sub(self.operand(rhs, state)?)),
+            } => {
+                let lhs_value = self.operand(lhs, state)?;
+                let rhs_value = self.operand(rhs, state)?;
+                let expression = if *op == MirBinaryOp::Add {
+                    lhs_value.expression.add(rhs_value.expression)
+                } else {
+                    lhs_value.expression.sub(rhs_value.expression)
+                };
+                Some(AffineValue {
+                    expression,
+                    every_i32_node_no_wrap: lhs_value.every_i32_node_no_wrap
+                        && rhs_value.every_i32_node_no_wrap
+                        && self.binary_node_is_no_wrap(*op, lhs, rhs),
+                })
+            }
             Rvalue::Binary {
                 op: MirBinaryOp::Mul,
                 lhs,
                 rhs,
                 ty: ScalarType::I32,
             } => {
-                let lhs = self.operand(lhs, state)?;
-                let rhs = self.operand(rhs, state)?;
-                if lhs.is_constant() {
-                    Some(rhs.scale(lhs.constant_value()))
-                } else if rhs.is_constant() {
-                    Some(lhs.scale(rhs.constant_value()))
+                let lhs_value = self.operand(lhs, state)?;
+                let rhs_value = self.operand(rhs, state)?;
+                let expression = if lhs_value.expression.is_constant() {
+                    rhs_value
+                        .expression
+                        .scale(lhs_value.expression.constant_value())
+                } else if rhs_value.expression.is_constant() {
+                    lhs_value
+                        .expression
+                        .scale(rhs_value.expression.constant_value())
                 } else {
-                    None
-                }
+                    return None;
+                };
+                Some(AffineValue {
+                    expression,
+                    every_i32_node_no_wrap: lhs_value.every_i32_node_no_wrap
+                        && rhs_value.every_i32_node_no_wrap
+                        && self.binary_node_is_no_wrap(MirBinaryOp::Mul, lhs, rhs),
+                })
             }
             _ => None,
         }
     }
 
-    fn operand(&self, operand: &Operand, state: &mut ResolveState<'_>) -> Option<AffineExpr> {
+    fn operand(&self, operand: &Operand, state: &mut ResolveState<'_>) -> Option<AffineValue> {
         match operand {
-            Operand::Const(ConstValue::I32(value)) => Some(AffineExpr::constant(i64::from(*value))),
+            Operand::Const(ConstValue::I32(value)) => Some(AffineValue {
+                expression: AffineExpr::constant(i64::from(*value)),
+                every_i32_node_no_wrap: true,
+            }),
             Operand::Copy(place) => match place.as_ref() {
                 Place::Local(local) => self.local(*local, state),
+                Place::Global(_) | Place::Deref(_) | Place::Index { .. } => None,
+            },
+            Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => None,
+        }
+    }
+
+    fn binary_node_is_no_wrap(&self, op: MirBinaryOp, lhs: &Operand, rhs: &Operand) -> bool {
+        let ResolverScope::ProgramPoint { range, point, .. } = &self.scope else {
+            return false;
+        };
+        range.state_at(self.function, *point).is_some_and(|state| {
+            matches!(
+                state.prove_i32_binary_no_wrap(op, lhs, rhs),
+                I32NoWrapFact::Proven(_)
+            )
+        })
+    }
+
+    fn runtime_local(
+        &self,
+        local: LocalId,
+        state: &mut RuntimeIndexResolveState<'_>,
+    ) -> Option<RuntimeAffineTerm> {
+        if local == state.induction {
+            return Some(RuntimeAffineTerm::Index(RuntimeAffineIndex {
+                induction: local,
+                scale: Operand::Const(ConstValue::I32(1)),
+                prefix: None,
+            }));
+        }
+        if state.invariant_locals.contains(&local) {
+            return Some(RuntimeAffineTerm::Invariant(copy_local(local)));
+        }
+        if !state.visiting.insert(local) {
+            return None;
+        }
+        let result = match &self.scope {
+            ResolverScope::ProgramPoint {
+                reaching, point, ..
+            } => match reaching.origin_at(self.function, local, *point) {
+                ReachingOrigin::InitialZero(initial) if initial == local => Some(
+                    RuntimeAffineTerm::Invariant(Operand::Const(ConstValue::I32(0))),
+                ),
+                ReachingOrigin::Unique(definition) => {
+                    let DefLocation::Statement { block, statement } = definition.location else {
+                        return None;
+                    };
+                    let rvalue = reaching.definition_rvalue(self.function, definition)?;
+                    self.before_statement(block, statement)?
+                        .runtime_rvalue(rvalue, state)
+                }
+                ReachingOrigin::EntryParam(_)
+                | ReachingOrigin::InitialZero(_)
+                | ReachingOrigin::Conflict
+                | ReachingOrigin::Unknown(_) => None,
+            },
+            ResolverScope::Syntactic { .. } => None,
+        };
+        state.visiting.remove(&local);
+        result
+    }
+
+    fn runtime_rvalue(
+        &self,
+        rvalue: &Rvalue,
+        state: &mut RuntimeIndexResolveState<'_>,
+    ) -> Option<RuntimeAffineTerm> {
+        match rvalue {
+            Rvalue::Use(operand) => self.runtime_operand(operand, state),
+            Rvalue::Binary {
+                op: MirBinaryOp::Add,
+                lhs,
+                rhs,
+                ty: ScalarType::I32,
+            } => {
+                if !self.binary_node_is_no_wrap(MirBinaryOp::Add, lhs, rhs) {
+                    return None;
+                }
+                let lhs = self.runtime_operand(lhs, state)?;
+                let rhs = self.runtime_operand(rhs, state)?;
+                runtime_add(lhs, rhs)
+            }
+            Rvalue::Binary {
+                op: MirBinaryOp::Mul,
+                lhs,
+                rhs,
+                ty: ScalarType::I32,
+            } => {
+                if !self.binary_node_is_no_wrap(MirBinaryOp::Mul, lhs, rhs) {
+                    return None;
+                }
+                let lhs = self.runtime_operand(lhs, state)?;
+                let rhs = self.runtime_operand(rhs, state)?;
+                runtime_mul(lhs, rhs)
+            }
+            Rvalue::Binary { .. }
+            | Rvalue::Unary { .. }
+            | Rvalue::Cast { .. }
+            | Rvalue::AddressOf(_)
+            | Rvalue::Load(_) => None,
+        }
+    }
+
+    fn runtime_operand(
+        &self,
+        operand: &Operand,
+        state: &mut RuntimeIndexResolveState<'_>,
+    ) -> Option<RuntimeAffineTerm> {
+        match operand {
+            Operand::Const(ConstValue::I32(value)) => Some(RuntimeAffineTerm::Invariant(
+                Operand::Const(ConstValue::I32(*value)),
+            )),
+            Operand::Copy(place) => match place.as_ref() {
+                Place::Local(local) => self.runtime_local(*local, state),
                 Place::Global(_) | Place::Deref(_) | Place::Index { .. } => None,
             },
             Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => None,
@@ -1286,6 +1676,112 @@ impl<'a> AffineResolver<'a> {
 struct ResolveState<'a> {
     variables: &'a [LocalId],
     visiting: HashSet<LocalId>,
+}
+
+struct RuntimeIndexResolveState<'a> {
+    induction: LocalId,
+    invariant_locals: &'a [LocalId],
+    visiting: HashSet<LocalId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RuntimeAffineTerm {
+    Index(RuntimeAffineIndex),
+    Invariant(Operand),
+}
+
+fn runtime_add(lhs: RuntimeAffineTerm, rhs: RuntimeAffineTerm) -> Option<RuntimeAffineTerm> {
+    match (lhs, rhs) {
+        (RuntimeAffineTerm::Index(index), RuntimeAffineTerm::Invariant(prefix))
+        | (RuntimeAffineTerm::Invariant(prefix), RuntimeAffineTerm::Index(index)) => {
+            add_runtime_prefix(index, prefix).map(RuntimeAffineTerm::Index)
+        }
+        (RuntimeAffineTerm::Index(lhs), RuntimeAffineTerm::Index(rhs)) => {
+            add_runtime_indices(lhs, rhs).map(RuntimeAffineTerm::Index)
+        }
+        (RuntimeAffineTerm::Invariant(lhs), RuntimeAffineTerm::Invariant(rhs)) => {
+            add_invariant_operands(lhs, rhs).map(RuntimeAffineTerm::Invariant)
+        }
+    }
+}
+
+fn runtime_mul(lhs: RuntimeAffineTerm, rhs: RuntimeAffineTerm) -> Option<RuntimeAffineTerm> {
+    match (lhs, rhs) {
+        (RuntimeAffineTerm::Index(index), RuntimeAffineTerm::Invariant(scale))
+        | (RuntimeAffineTerm::Invariant(scale), RuntimeAffineTerm::Index(index)) => {
+            multiply_runtime_index(index, scale).map(RuntimeAffineTerm::Index)
+        }
+        (RuntimeAffineTerm::Invariant(lhs), RuntimeAffineTerm::Invariant(rhs)) => {
+            multiply_invariant_operands(lhs, rhs).map(RuntimeAffineTerm::Invariant)
+        }
+        (RuntimeAffineTerm::Index(_), RuntimeAffineTerm::Index(_)) => None,
+    }
+}
+
+fn multiply_runtime_index(
+    mut index: RuntimeAffineIndex,
+    scale: Operand,
+) -> Option<RuntimeAffineIndex> {
+    if index.prefix.is_some() || operand_const_i32(&index.scale)? != 1 {
+        return None;
+    }
+    if operand_const_i32(&scale) == Some(0) {
+        return None;
+    }
+    index.scale = scale;
+    Some(index)
+}
+
+fn add_runtime_prefix(
+    mut index: RuntimeAffineIndex,
+    prefix: Operand,
+) -> Option<RuntimeAffineIndex> {
+    if operand_const_i32(&prefix) == Some(0) {
+        return Some(index);
+    }
+    index.prefix = match index.prefix.take() {
+        None => Some(prefix),
+        Some(previous) => Some(add_invariant_operands(previous, prefix)?),
+    };
+    Some(index)
+}
+
+fn add_runtime_indices(
+    lhs: RuntimeAffineIndex,
+    rhs: RuntimeAffineIndex,
+) -> Option<RuntimeAffineIndex> {
+    if lhs.induction != rhs.induction || lhs.prefix.is_some() || rhs.prefix.is_some() {
+        return None;
+    }
+    let scale = operand_const_i32(&lhs.scale)?.checked_add(operand_const_i32(&rhs.scale)?)?;
+    (scale != 0).then_some(RuntimeAffineIndex {
+        induction: lhs.induction,
+        scale: Operand::Const(ConstValue::I32(scale)),
+        prefix: None,
+    })
+}
+
+fn add_invariant_operands(lhs: Operand, rhs: Operand) -> Option<Operand> {
+    match (operand_const_i32(&lhs), operand_const_i32(&rhs)) {
+        (Some(0), _) => Some(rhs),
+        (_, Some(0)) => Some(lhs),
+        (Some(lhs), Some(rhs)) => lhs
+            .checked_add(rhs)
+            .map(|value| Operand::Const(ConstValue::I32(value))),
+        (None, _) | (_, None) => None,
+    }
+}
+
+fn multiply_invariant_operands(lhs: Operand, rhs: Operand) -> Option<Operand> {
+    match (operand_const_i32(&lhs), operand_const_i32(&rhs)) {
+        (Some(1), _) => Some(rhs),
+        (_, Some(1)) => Some(lhs),
+        (Some(0), _) | (_, Some(0)) => Some(Operand::Const(ConstValue::I32(0))),
+        (Some(lhs), Some(rhs)) => lhs
+            .checked_mul(rhs)
+            .map(|value| Operand::Const(ConstValue::I32(value))),
+        (None, _) | (_, None) => None,
+    }
 }
 
 #[derive(Clone, Copy)]

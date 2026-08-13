@@ -2841,7 +2841,6 @@ fn loop_address_strength_rejects_affine_definition_after_use() {
 fn loop_address_strength_reduces_affine_definition_before_dead_redefinition() {
     let mut locals = Arena::new();
     let i = push_i32_local(&mut locals, "i");
-    let scale = push_i32_local(&mut locals, "scale");
     let index = push_temp_i32_local(&mut locals, "index");
     let cmp = push_temp_i32_local(&mut locals, "cmp");
     let first = push_temp_i32_local(&mut locals, "first");
@@ -2850,7 +2849,7 @@ fn loop_address_strength_reduces_affine_definition_before_dead_redefinition() {
     let mut blocks = Arena::new();
 
     blocks.push(BasicBlock {
-        statements: vec![assign_i32(i, 0), assign_i32(scale, 2), assign_i32(index, 0)],
+        statements: vec![assign_i32(i, 0), assign_i32(index, 0)],
         terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
     });
     blocks.push(BasicBlock {
@@ -2868,7 +2867,7 @@ fn loop_address_strength_reduces_affine_definition_before_dead_redefinition() {
         statements: vec![
             Statement::Assign {
                 place: Place::Local(index),
-                rvalue: binary_i32(MirBinaryOp::Mul, copy_local(i), copy_local(scale)),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(i), copy_local(i)),
             },
             Statement::Assign {
                 place: Place::Local(first),

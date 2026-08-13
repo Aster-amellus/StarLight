@@ -28,6 +28,9 @@ pub(super) fn affine_defs_for_induction(
     induction: LocalId,
     dom: &DominatorTree,
 ) -> Result<HashMap<LocalId, AffineIndex>, CompileError> {
+    // This syntactic resolver only catalogs candidate scalar index temporaries.
+    // Rewrite authorization is performed later at each real use and seed point
+    // with shared reaching-definition and range/no-wrap proofs.
     let variables = function
         .locals
         .iter()

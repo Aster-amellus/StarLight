@@ -366,6 +366,85 @@ Freeze `many_mat_cal-2.sy`, `sl2.sy`, and `transpose2.sy`. A behavior unlock mus
 remove per-iteration multiply/shift/add address work in final assembly without
 adding spills, a longer recurrence dependency, or disproportionate setup code.
 
+### Phase 3 optimization admission report
+
+1. **Target metric.** Reduce final RV64GC instructions used to form affine
+   addresses in an innermost loop. Compile time is deliberately outside this
+   phase's admission gate.
+2. **Baseline command and result.** Compile the frozen point-sensitive index
+   probe at `-O1` with simple unrolling disabled, once with loop reduction
+   disabled and once enabled. Without the transform, one repeated
+   `data[i * scale]` access retains `slliw; slli; add; lw` in the loop body.
+3. **Hot-path evidence.** The arithmetic is on every executed iteration of the
+   innermost loop and feeds its load address directly. The direct MIR pass
+   reports one runtime-stride candidate for the equivalent unique-reaching-def
+   case.
+4. **Cost model.** One preheader cursor seed and one loop-carried pointer add
+   replace the per-iteration i32 scale, byte scale, and base-address add. The
+   extra live pointer is capped by a local function budget; compile-time cost
+   is not part of the gate.
+5. **Expected upper bound.** Remove three address-formation ALU instructions
+   per executed iteration while preserving the load, loop branch, and zero
+   spill/frame counts.
+6. **Correctness risks.** A branch join can select different definitions; an
+   identical static definition can re-execute through a backedge; a use may be
+   after the induction update; and replacing wrapping i32 arithmetic with a
+   wider pointer recurrence changes semantics. Every such state must remain
+   `Unknown` or rejected.
+7. **Benchmark protocol.** First prove the affine expression and every i32
+   arithmetic node at its exact `ProgramPoint`; retain conflicting-definition
+   and wrapping negatives. Then compare the positive probe plus
+   `many_mat_cal-2.sy`, `sl2.sy`, and `transpose2.sy` at final RV64GC assembly,
+   counting hot-loop instructions, branches, memory operations, recurrence
+   depth, frame references, spills, and static setup.
+8. **Abort condition.** Abort the behavior unlock if the positive probe does
+   not remove hot address arithmetic, if any conflict/wrap case gains a cursor,
+   or if final assembly adds a spill/frame, memory operation, branch, longer
+   recurrence, or disproportionate setup. A behavior-preserving analysis
+   refactor may remain only when two consumers use it and the duplicated local
+   proof code is deleted.
+
+### Phase 3 implementation status
+
+- `AffineResolver::at_program_point` now follows `ReachingDefinitionAnalysis`
+  at each real MIR boundary. `AffineValueFact` records the recovered expression
+  and whether every traversed i32 arithmetic node is non-wrapping; conflicts,
+  indirect clobbers, calls, `Move`, invalid points, unsupported rvalues, and
+  cycles are `Unknown`.
+- `RuntimeAffineIndexFact` proves the canonical relation
+  `induction * scale + prefix`. Both the original definition chain and each
+  synthesized use/seed expression are checked through shared `RangeFacts`
+  queries. ASR's local runtime definition walker, product/sum recognizers, and
+  interval/no-wrap helpers have been deleted; no legacy fallback can authorize
+  a cursor after `Unknown`.
+- Loop strength reduction consumes the shared facts for runtime cursors and
+  preheader prefix coalescing. Stencil interior versioning resolves coordinates
+  at their actual guard points. Stencil intentionally does not require every
+  intermediate add/sub to be non-wrapping: it retains the original wrapping
+  coordinate prefix, while the interior-domain proof makes the final modular
+  value equal to the in-range mathematical value.
+- Runtime cursor admission is capped at one cursor per function. This is an
+  assembly profitability bound, not a legality proof: admitting two cursors in
+  `sl2` initially shortened its hot loop but added one spill/reload pair and two
+  frame references. The MIR pressure estimate alone did not predict that
+  backend outcome, so it is not used as a legality proof or as a substitute for
+  the final assembly gate.
+- Against the frozen `1c8129e` release baseline, `many_mat_cal-2` changes from
+  274 to 273 whole-function parsed instructions and 27 to 24 instructions in
+  hot `.L_main_bb63`; branches drop by one globally, hot shifts/setup/add-like
+  work drops, and loads/stores/frame references/spills do not increase. `sl2`
+  changes from 211 to 210 whole-function parsed instructions and 105 to 94 in
+  hot `.L_main_bb26`; the hot block removes one multiply, four shifts, one
+  setup op, and four add-like ops, while branches, loads/stores, frame
+  references, and spill counts remain unchanged. `transpose2` and the
+  standalone reaching-index probe are byte-identical. Evidence is under
+  `temp_result/analysis-first/phase3-final-candidate2/` and
+  `temp_result/analysis-first/phase3-final-analysis2/`; the current worktree
+  was recompiled and re-emitted to
+  `temp_result/analysis-first/phase3-verify-current/` with matching assembly
+  and stats hashes. Candidate compiler SHA-256 is
+  `ac31e1edf1d8b203b5cc8fe139d1f85fe697e10b8af898d1dac08b1658aa043a`.
+
 ## Phase 4: precise memory access facts
 
 Extend MemorySSA and `RegionMemoryEffects` with reusable access footprints and
@@ -393,6 +472,43 @@ Use `01_mm2.sy` and `sl2.sy` as positive probes and an intervening may-alias
 write/unknown-call case as the legality negative. The final assembly target is
 fewer hot loads/stores or address reconstructions with no replacement spill
 traffic or longer load-use chain.
+
+### Phase 4 optimization admission report
+
+1. **Target metric.** Remove a final RV64GC exact-global load and its address
+   materialization after a CFG join, then apply the same value fact to repeated
+   exact loads/store forwarding. Compile time is outside the gate.
+2. **Baseline command and result.** Compile a frozen diamond in which both
+   branches store `7` to the same scalar global and the join reads it, using
+   `-O1 --verify-each --print-pass-stats`. The current pipeline retains an
+   `lla` plus `lw` at the join because MemorySSA records a Phi definition but
+   no stored-value meet.
+3. **Hot-path evidence.** The join load is executed on every path after the
+   branch and directly feeds the return/expression. Existing load/store
+   forwarding only propagates a cache into a forward block with one
+   predecessor, so the two-path fact is not currently available.
+4. **Cost model.** A shared exact-key value snapshot whose incoming values all
+   agree replaces the join load with the proved constant. This removes one LSU
+   operation and its address formation without introducing a live value,
+   branch, or setup sequence.
+5. **Expected upper bound.** Remove one `lw` and one global-address materializer
+   from the join path. Loads/stores on the predecessor paths and CFG shape stay
+   unchanged.
+6. **Correctness risks.** Different incoming values, a predecessor without an
+   exact write, a may-alias store, an unknown call, an incomplete MemorySSA
+   solve, a memory-valued copied operand, or an unstable local snapshot must
+   produce `Unknown`. Equal MemorySSA Phi identity alone is not a value proof.
+7. **Benchmark protocol.** Freeze the same-constant positive, 7/8 conflict,
+   one-sided-write, and unknown-call/alias-clobber cases. Add analysis tests for
+   the value lattice and migrate both `LoadStoreForward` and
+   `DominatedLoadCse`; compare the positive and `01_mm2.sy`/`sl2.sy` final
+   assembly for loads, stores, address setup, frame/spills, branches,
+   dependency height, and total instructions.
+8. **Abort condition.** Abort the unlock if the positive final assembly is
+   unchanged, any negative becomes constant, or any frozen sample gains a
+   load/store, frame/spill, branch, longer dependency chain, or disproportionate
+   code footprint. Keep an analysis-only refactor only if both consumers use
+   the shared fact and their duplicate proof logic is deleted.
 
 ## Phase 5: evaluation and scalar-domain facts
 

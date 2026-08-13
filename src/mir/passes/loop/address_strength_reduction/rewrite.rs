@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
-use crate::mir::analysis::affine::{AffineExpr, AffineResolver};
-use crate::mir::analysis::range::{IntRangeFact, RangeFacts, RangeState};
+use crate::mir::analysis::affine::{AffineExpr, AffineResolver, AffineValueFact};
+use crate::mir::analysis::range::RangeFacts;
+use crate::mir::analysis::reaching_definition::{ProgramPoint, ReachingDefinitionAnalysis};
 use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
 use crate::mir::core::expr::{binary_i32, copy_local};
 use crate::mir::core::loop_facts::loop_local_def_counts;
@@ -66,6 +67,7 @@ pub(super) fn apply(
     cfg: &Cfg,
     dom: &DominatorTree,
     range: &RangeFacts,
+    reaching: &ReachingDefinitionAnalysis,
     plan: AddressStrengthReductionPlan,
 ) -> Result<RewriteStats, CompileError> {
     let seed_prefix_offsets = collect_seed_prefix_offsets(
@@ -76,6 +78,7 @@ pub(super) fn apply(
         cfg,
         dom,
         range,
+        reaching,
     )?;
     let admitted_candidates = plan.candidates;
     let mut prepared = prepare_candidates(
@@ -262,16 +265,13 @@ pub(super) fn apply_runtime_stride(
 
     let mut seeds = Vec::new();
     for (stream, ptr) in &cursors {
+        let scale = stream.index.scale();
         let scaled = function.push_named_temp("idx.runtime.scale", MirType::I32);
         seeds.push(Statement::Assign {
             place: Place::Local(scaled),
-            rvalue: binary_i32(
-                MirBinaryOp::Mul,
-                copy_local(induction),
-                stream.scale.clone(),
-            ),
+            rvalue: binary_i32(MirBinaryOp::Mul, copy_local(induction), scale.clone()),
         });
-        let index = if let Some(prefix) = &stream.prefix {
+        let index = if let Some(prefix) = stream.index.prefix() {
             let index = function.push_named_temp("idx.runtime.index", MirType::I32);
             seeds.push(Statement::Assign {
                 place: Place::Local(index),
@@ -322,7 +322,7 @@ pub(super) fn apply_runtime_stride(
             place: Place::Local(*ptr),
             rvalue: Rvalue::AddressOf(Place::Index {
                 base: Box::new(Place::Deref(*ptr)),
-                index: stream.scale.clone(),
+                index: stream.index.scale().clone(),
                 stride: stream.stride,
                 element: stream.element,
             }),
@@ -578,6 +578,7 @@ fn collect_seed_prefix_offsets(
     cfg: &Cfg,
     dom: &DominatorTree,
     range: &RangeFacts,
+    reaching: &ReachingDefinitionAnalysis,
 ) -> Result<PrefixOffsets, CompileError> {
     let mut block_ids = Vec::with_capacity(2);
     if let [predecessor] = cfg.predecessors(preheader) {
@@ -586,37 +587,33 @@ fn collect_seed_prefix_offsets(
         }
     }
     block_ids.push(preheader);
-    let Some(mut seed_state) = range.in_state(preheader).cloned() else {
-        return Ok(PrefixOffsets::new());
-    };
     let Some(preheader_block) = function.blocks.get(preheader) else {
         return Ok(PrefixOffsets::new());
     };
-    for statement in &preheader_block.statements {
-        seed_state.transfer_statement(statement);
-    }
     collect_resolved_prefix_offsets(
         function,
-        dom,
         &block_ids,
-        Some(preheader),
+        ProgramPoint::before_terminator(preheader, preheader_block.statements.len()),
         induction,
         def_counts,
-        &seed_state,
+        reaching,
+        range,
     )
 }
 
 /// Resolves affine `root + constant` relations at the boundary where they are
 /// consumed. Locals defined outside `block_ids` are symbolic roots; locals
-/// defined in the region must have one dominating scalar definition.
+/// defined in the region are resolved from the definition reaching the real
+/// seed boundary. Earlier or later dead definitions do not invalidate that
+/// point-specific proof.
 fn collect_resolved_prefix_offsets(
     function: &MirFunction,
-    dom: &DominatorTree,
     block_ids: &[BasicBlockId],
-    common_boundary: Option<BasicBlockId>,
+    boundary: ProgramPoint,
     induction: LocalId,
     forbidden_roots: &HashMap<LocalId, usize>,
-    state: &RangeState,
+    reaching: &ReachingDefinitionAnalysis,
+    range: &RangeFacts,
 ) -> Result<PrefixOffsets, CompileError> {
     let scoped_blocks = block_ids.iter().copied().collect::<HashSet<_>>();
     let scoped_def_counts = loop_local_def_counts(function, &scoped_blocks)?;
@@ -625,11 +622,15 @@ fn collect_resolved_prefix_offsets(
         .iter()
         .filter_map(|(local, _)| {
             (local != induction
-                && (common_boundary.is_none() || !scoped_def_counts.contains_key(&local))
+                && !scoped_def_counts.contains_key(&local)
                 && !forbidden_roots.contains_key(&local))
             .then_some(local)
         })
         .collect::<Vec<_>>();
+    let Some(resolver) = AffineResolver::at_program_point(function, reaching, range, boundary)
+    else {
+        return Ok(PrefixOffsets::new());
+    };
     let mut offsets = HashMap::new();
     for block_id in block_ids {
         let Some(block) = function.blocks.get(*block_id) else {
@@ -643,53 +644,31 @@ fn collect_resolved_prefix_offsets(
             else {
                 continue;
             };
-            if scoped_def_counts.get(local).copied() != Some(1)
-                || function
-                    .locals
-                    .get(*local)
-                    .is_none_or(|decl| decl.kind != LocalKind::Temp)
+            if function
+                .locals
+                .get(*local)
+                .is_none_or(|decl| decl.kind != LocalKind::Temp)
             {
                 continue;
             }
-            let boundary = common_boundary.unwrap_or(*block_id);
-            let Some(expression) = AffineResolver::at_block_end(function, dom, boundary)
-                .and_then(|resolver| resolver.resolve_operand(&copy_local(*local), &variables))
+            let AffineValueFact::Proven(value) =
+                resolver.resolve_operand_fact(&copy_local(*local), &variables)
             else {
                 continue;
             };
+            if !value.proves_i32_no_wrap() {
+                continue;
+            }
+            let expression = value.into_expression();
             let Some((base, offset)) = expression.unit_local_with_offset() else {
                 continue;
             };
-            if base != *local
-                && i32::try_from(offset).is_ok()
-                && affine_expression_is_no_wrap(&expression, state)
-            {
+            if base != *local && i32::try_from(offset).is_ok() {
                 offsets.insert(*local, expression);
             }
         }
     }
     Ok(offsets)
-}
-
-fn affine_expression_is_no_wrap(expression: &AffineExpr, state: &RangeState) -> bool {
-    if expression.overflowed() {
-        return false;
-    }
-    let mut bounds = (
-        i128::from(expression.constant_value()),
-        i128::from(expression.constant_value()),
-    );
-    for local in expression.locals() {
-        let coefficient = i128::from(expression.coeff(local));
-        let local_bounds = match state.local_fact(local) {
-            IntRangeFact::Range { min, max } => (i128::from(min), i128::from(max)),
-            IntRangeFact::Unknown => (i128::from(i32::MIN), i128::from(i32::MAX)),
-        };
-        let products = [local_bounds.0 * coefficient, local_bounds.1 * coefficient];
-        bounds.0 += products[0].min(products[1]);
-        bounds.1 += products[0].max(products[1]);
-    }
-    i128::from(i32::MIN) <= bounds.0 && bounds.1 <= i128::from(i32::MAX)
 }
 
 fn prefix_offset_operand(

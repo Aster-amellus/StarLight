@@ -161,8 +161,13 @@ MIR、SSA 和 LIR 验证：MIR 在每个 pass 后验证，SSA 在 construction �
 `--verify-mir-each`、`--verify-ssa-each` 或 `--verify-lir`。
 `MirAnalysisManager` 以 function symbol 为 key 缓存 CFG、dominator、loop、
 LoopNest、RangeFacts、AliasFacts、MemorySSA 和 ScalarEvolution。标量 affine
-表达式由 `AffineResolver` 在精确 statement boundary 按需恢复，不作为独立缓存：
-同块定义必须早于 use，跨块只接受唯一支配常量。
+表达式由 `AffineResolver` 在精确 `ProgramPoint` 按需恢复，不作为独立缓存：
+非符号 local 必须有唯一 reaching definition，分析在每个实际定义点递归，并由
+`RangeFacts` 分别证明所经过的 i32 add/sub/mul 节点。冲突定义、call destination、
+间接 clobber、`Move`、不可达点和任一未知节点都会返回 `Unknown`；consumer 不能以
+flatten 后最终区间代替中间节点证明。运行期 stride 查询额外产生
+`induction * scale + prefix` 事实，ASR 只消费该事实，不再自建 reaching/no-wrap
+matcher。
 缓存失效会递归考虑 analysis 依赖：保留 MemorySSA 但不保留 CFG 或 AliasFacts 时，
 MemorySSA 也会失效。
 

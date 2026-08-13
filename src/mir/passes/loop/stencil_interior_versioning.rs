@@ -2,7 +2,8 @@ use std::collections::HashSet;
 
 use crate::error::CompileError;
 use crate::mir::analysis::NaturalLoop;
-use crate::mir::analysis::affine::{AffineExpr, AffineResolver};
+use crate::mir::analysis::affine::{AffineExpr, AffineResolver, AffineValueFact};
+use crate::mir::analysis::reaching_definition::ProgramPoint;
 use crate::mir::core::expr::{
     assign_i32_binary, assigned_i32_binary, const_i32, copied_local, copy_local,
     operand_const_i32 as const_i32_operand, resolve_i32_comparison,
@@ -56,6 +57,8 @@ impl MirPass for LoopStencilInteriorVersioning {
                 dom: true,
                 loops: true,
                 loop_nest: true,
+                reaching: true,
+                range: true,
                 scev: true,
                 value_stability: true,
                 ..AnalysisUsage::none()
@@ -291,18 +294,26 @@ fn match_candidate(
         kr_guard.induction,
         kc_guard.induction,
     ];
+    let reaching = analyses.reaching.as_ref().ok_or(Reject::Affine)?;
+    let range = analyses.range.as_ref().ok_or(Reject::Affine)?;
     let resolve_coordinate = |coordinate: LocalId| {
-        AffineResolver::at_block_end(function, analyses.dom(), kc_preheader)
-            .and_then(|resolver| resolver.resolve(coordinate, &variables))
-            .or_else(|| {
-                AffineResolver::after_prefix(
-                    function,
-                    analyses.dom(),
-                    kc_guard.body,
-                    &coordinate_prefix,
-                )
-                .resolve(coordinate, &variables)
-            })
+        let guard = guards
+            .iter()
+            .find(|guard| copied_local(&guard.lhs) == Some(coordinate))?;
+        let block = function.blocks.get(guard.block)?;
+        let point = ProgramPoint::before_terminator(guard.block, block.statements.len());
+        let resolver = AffineResolver::at_program_point(function, reaching, range, point)?;
+        let AffineValueFact::Proven(value) =
+            resolver.resolve_operand_fact(&copy_local(coordinate), &variables)
+        else {
+            return None;
+        };
+        // The expression classifies the original coordinate value; the fast
+        // path copies that same MIR prefix instead of rebuilding a flattened
+        // expression. Its interior guard proves the final mathematical value
+        // representable, so wrapping intermediates remain semantically exact
+        // modulo i32 and do not require an every-node no-wrap proof here.
+        Some(value.into_expression())
     };
     let first_affine = resolve_coordinate(first).ok_or(Reject::Affine)?;
     let second_affine = resolve_coordinate(second).ok_or(Reject::Affine)?;

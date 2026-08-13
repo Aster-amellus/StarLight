@@ -59,6 +59,28 @@ fn versions_symmetric_affine_windows_and_builds_a_bounds_free_fast_loop() {
 }
 
 #[test]
+fn versions_coordinates_whose_intermediate_add_may_wrap() {
+    // `n` is an unconstrained i32 parameter. For the 5x5 interior domain,
+    // `r + kr` may overflow before subtracting two even though the final
+    // coordinate is mathematically in [0, n). The fast path retains those
+    // original wrapping MIR operations, so affine classification must not
+    // require every intermediate node to be non-wrapping.
+    let mut program = prepare_program(&stencil_source(5, 2, FULL_GUARD, ""));
+
+    let context = run_stencil_versioning(&mut program);
+
+    assert_eq!(
+        context.stats.counter(PASS_NAME, "rewrites"),
+        1,
+        "wrapping-intermediate rejection counters: {}",
+        rejection_summary(&context)
+    );
+    if let Err(error) = verify_mir_program(&program) {
+        panic!("wrapping-intermediate stencil failed verification: {error}");
+    }
+}
+
+#[test]
 fn versions_affine_guarded_body_without_mac_or_zero_accumulator_idioms() {
     let source = stencil_source(5, 2, FULL_GUARD, "")
         .replace("int sum = 0;", "int sum = 7;")

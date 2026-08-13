@@ -1,12 +1,16 @@
 use starlight_compiler::collection::Arena;
 use starlight_compiler::hir::{ConstValue, FunctionSig, HirType, ParamSig, ScalarType, SymbolId};
-use starlight_compiler::mir::analysis::affine::AffineResolver;
+use starlight_compiler::mir::analysis::affine::{
+    AffineResolver, AffineValueFact, RuntimeAffineIndexFact,
+};
 use starlight_compiler::mir::analysis::alias::{AliasFacts, MemoryBase, MemoryClobber, MemoryKey};
 use starlight_compiler::mir::analysis::memory_effects::RegionMemoryEffects;
 use starlight_compiler::mir::analysis::memory_ssa::{
     MemoryAccess, MemoryAccessKind, MemoryLocation, MemoryPhiId, MemorySsaLite, ReachingMemoryDef,
 };
-use starlight_compiler::mir::analysis::range::{IntRangeFact, RangeFacts, RangeState};
+use starlight_compiler::mir::analysis::range::{
+    I32NoWrapFact, IntRangeFact, RangeFacts, RangeState, prove_i32_binary_no_wrap_facts,
+};
 use starlight_compiler::mir::analysis::reaching_definition::{
     DefLocation, DefSite, I32ConstantFact, ProgramPoint, ReachingDefinitionAnalysis,
     ReachingOrigin, ReachingUnknown, RegionDefinitionFact,
@@ -16,6 +20,9 @@ use starlight_compiler::mir::analysis::value_stability::{
     ValueSource, ValueStability, ValueStabilityUnknown,
 };
 use starlight_compiler::mir::analysis::{Cfg, DominatorTree, LoopInfo, LoopNestAnalysis};
+use starlight_compiler::mir::core::expr::{
+    assign_i32_binary, assign_i32_const, const_i32, copy_local,
+};
 use starlight_compiler::mir::core::loop_facts::{LoopRegion, LoopValueContract};
 use starlight_compiler::mir::core::loop_shape::{
     CountedLoop, LoopSimplifyForm, analyze_counted_loop,
@@ -2282,6 +2289,356 @@ fn affine_resolver_rejects_move_operand() {
         .expect("missing affine use block");
 
     assert!(resolver.resolve(target, &[variable]).is_none());
+}
+
+fn single_block_i32_function(
+    symbol: SymbolId,
+    locals: Arena<LocalDecl>,
+    statements: Vec<Statement>,
+    result: LocalId,
+) -> MirFunction {
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements,
+        terminator: Terminator::Return(Some(copy_local(result))),
+    });
+    MirFunction {
+        symbol,
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::I32,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    }
+}
+
+fn diamond_i32_function(
+    symbol: SymbolId,
+    locals: Arena<LocalDecl>,
+    condition: LocalId,
+    entry_statements: Vec<Statement>,
+    branch_statement: Statement,
+    result: LocalId,
+) -> MirFunction {
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: entry_statements,
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(condition),
+            false_target: BasicBlockId::from_raw(1),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    for target in [BasicBlockId::from_raw(1), BasicBlockId::from_raw(2)] {
+        let pushed = blocks.push(BasicBlock {
+            statements: vec![branch_statement.clone()],
+            terminator: Terminator::Goto(BasicBlockId::from_raw(3)),
+        });
+        assert_eq!(pushed, target);
+    }
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(result))),
+    });
+    MirFunction {
+        symbol,
+        sig: FunctionSig {
+            params: Vec::new(),
+            ret: HirType::I32,
+        },
+        locals,
+        blocks,
+        entry: BasicBlockId::from_raw(0),
+    }
+}
+
+fn point_affine_fact(
+    function: &MirFunction,
+    point: ProgramPoint,
+    operand: &Operand,
+    variables: &[LocalId],
+) -> AffineValueFact {
+    let cfg = Cfg::new(function);
+    let alias = AliasFacts::new(function);
+    let reaching = ReachingDefinitionAnalysis::new(function, &cfg, &alias);
+    let range = RangeFacts::new(function);
+    let resolver = AffineResolver::at_program_point(function, &reaching, &range, point)
+        .unwrap_or_else(|| panic!("missing point affine resolver"));
+    resolver.resolve_operand_fact(operand, variables)
+}
+
+fn point_runtime_index_fact(
+    function: &MirFunction,
+    point: ProgramPoint,
+    operand: &Operand,
+    induction: LocalId,
+    invariant_locals: &[LocalId],
+) -> RuntimeAffineIndexFact {
+    let cfg = Cfg::new(function);
+    let alias = AliasFacts::new(function);
+    let reaching = ReachingDefinitionAnalysis::new(function, &cfg, &alias);
+    let range = RangeFacts::new(function);
+    let resolver = AffineResolver::at_program_point(function, &reaching, &range, point)
+        .unwrap_or_else(|| panic!("missing point affine resolver"));
+    resolver.resolve_runtime_index_fact(operand, induction, invariant_locals)
+}
+
+#[test]
+fn point_affine_proves_unique_reaching_definition_before_dead_redefinition() {
+    let mut locals = Arena::new();
+    let variable = push_local(&mut locals, "variable", MirType::I32, None);
+    let index = push_local(&mut locals, "index", MirType::I32, None);
+    let result = push_local(&mut locals, "result", MirType::I32, None);
+    let function = single_block_i32_function(
+        SymbolId::from_raw(210),
+        locals,
+        vec![
+            assign_i32_const(variable, 3),
+            assign_i32_binary(
+                index,
+                MirBinaryOp::Add,
+                copy_local(variable),
+                copy_local(variable),
+            ),
+            Statement::Assign {
+                place: Place::Local(result),
+                rvalue: Rvalue::Use(copy_local(index)),
+            },
+            assign_i32_const(index, 0),
+        ],
+        result,
+    );
+    let point = ProgramPoint::before_statement(BasicBlockId::from_raw(0), 2);
+    let fact = point_affine_fact(&function, point, &copy_local(index), &[variable]);
+    let AffineValueFact::Proven(value) = fact else {
+        panic!("expected point-specific affine proof, got {fact:?}");
+    };
+
+    assert_eq!(value.expression().coeff(variable), 2);
+    assert_eq!(value.expression().constant_value(), 0);
+    assert!(value.proves_i32_no_wrap());
+}
+
+#[test]
+fn point_affine_reports_intermediate_wrap_after_expression_cancellation() {
+    let mut locals = Arena::new();
+    let variable = push_local(&mut locals, "variable", MirType::I32, None);
+    let wrapped = push_local(&mut locals, "wrapped", MirType::I32, None);
+    let restored = push_local(&mut locals, "restored", MirType::I32, None);
+    let function = single_block_i32_function(
+        SymbolId::from_raw(211),
+        locals,
+        vec![
+            assign_i32_const(variable, i32::MAX),
+            assign_i32_binary(
+                wrapped,
+                MirBinaryOp::Add,
+                copy_local(variable),
+                const_i32(1),
+            ),
+            assign_i32_binary(
+                restored,
+                MirBinaryOp::Sub,
+                copy_local(wrapped),
+                const_i32(1),
+            ),
+        ],
+        restored,
+    );
+    let point = ProgramPoint::before_terminator(BasicBlockId::from_raw(0), 3);
+    let fact = point_affine_fact(&function, point, &copy_local(restored), &[variable]);
+    let AffineValueFact::Proven(value) = fact else {
+        panic!("expected wrapping affine expression, got {fact:?}");
+    };
+
+    assert_eq!(value.expression().coeff(variable), 1);
+    assert_eq!(value.expression().constant_value(), 0);
+    assert!(!value.proves_i32_no_wrap());
+}
+
+#[test]
+fn point_affine_rejects_conflicting_reaching_definitions() {
+    let mut locals = Arena::new();
+    let condition = push_local(&mut locals, "condition", MirType::I32, None);
+    let variable = push_local(&mut locals, "variable", MirType::I32, None);
+    let index = push_local(&mut locals, "index", MirType::I32, None);
+    let function = diamond_i32_function(
+        SymbolId::from_raw(212),
+        locals,
+        condition,
+        vec![assign_i32_const(variable, 3)],
+        assign_i32_binary(index, MirBinaryOp::Add, copy_local(variable), const_i32(1)),
+        index,
+    );
+    let point = ProgramPoint::block_entry(BasicBlockId::from_raw(3));
+
+    assert_eq!(
+        point_affine_fact(&function, point, &copy_local(index), &[variable],),
+        AffineValueFact::Unknown
+    );
+}
+
+#[test]
+fn point_runtime_affine_proves_runtime_scale_and_prefix() {
+    let mut locals = Arena::new();
+    let induction = push_local(&mut locals, "i", MirType::I32, None);
+    let scale = push_local(&mut locals, "scale", MirType::I32, None);
+    let prefix = push_local(&mut locals, "prefix", MirType::I32, None);
+    let product = push_local(&mut locals, "product", MirType::I32, None);
+    let index = push_local(&mut locals, "index", MirType::I32, None);
+    let function = single_block_i32_function(
+        SymbolId::from_raw(213),
+        locals,
+        vec![
+            assign_i32_const(induction, 4),
+            assign_i32_const(scale, 3),
+            assign_i32_const(prefix, 5),
+            assign_i32_binary(
+                product,
+                MirBinaryOp::Mul,
+                copy_local(induction),
+                copy_local(scale),
+            ),
+            assign_i32_binary(
+                index,
+                MirBinaryOp::Add,
+                copy_local(product),
+                copy_local(prefix),
+            ),
+        ],
+        index,
+    );
+    let point = before_terminator(&function, BasicBlockId::from_raw(0));
+    let fact = point_runtime_index_fact(
+        &function,
+        point,
+        &copy_local(index),
+        induction,
+        &[scale, prefix],
+    );
+    let RuntimeAffineIndexFact::Proven(value) = fact else {
+        panic!("expected runtime affine index proof, got {fact:?}");
+    };
+
+    assert_eq!(value.induction(), induction);
+    assert_eq!(value.scale(), &Operand::Copy(Box::new(Place::Local(scale))));
+    assert_eq!(
+        value.prefix(),
+        Some(&Operand::Copy(Box::new(Place::Local(prefix))))
+    );
+}
+
+#[test]
+fn point_runtime_affine_proves_induction_plus_induction() {
+    let mut locals = Arena::new();
+    let induction = push_local(&mut locals, "i", MirType::I32, None);
+    let index = push_local(&mut locals, "index", MirType::I32, None);
+    let function = single_block_i32_function(
+        SymbolId::from_raw(214),
+        locals,
+        vec![
+            assign_i32_const(induction, 9),
+            assign_i32_binary(
+                index,
+                MirBinaryOp::Add,
+                copy_local(induction),
+                copy_local(induction),
+            ),
+        ],
+        index,
+    );
+    let point = before_terminator(&function, BasicBlockId::from_raw(0));
+    let fact = point_runtime_index_fact(&function, point, &copy_local(index), induction, &[]);
+    let RuntimeAffineIndexFact::Proven(value) = fact else {
+        panic!("expected i + i runtime affine index proof, got {fact:?}");
+    };
+
+    assert_eq!(value.induction(), induction);
+    assert_eq!(value.scale(), &Operand::Const(ConstValue::I32(2)));
+    assert_eq!(value.prefix(), None);
+}
+
+#[test]
+fn point_runtime_affine_rejects_conflicting_reaching_definitions() {
+    let mut locals = Arena::new();
+    let condition = push_local(&mut locals, "condition", MirType::I32, None);
+    let induction = push_local(&mut locals, "i", MirType::I32, None);
+    let index = push_local(&mut locals, "index", MirType::I32, None);
+    let function = diamond_i32_function(
+        SymbolId::from_raw(215),
+        locals,
+        condition,
+        vec![assign_i32_const(induction, 3)],
+        assign_i32_binary(index, MirBinaryOp::Add, copy_local(induction), const_i32(1)),
+        index,
+    );
+    let point = ProgramPoint::block_entry(BasicBlockId::from_raw(3));
+
+    assert_eq!(
+        point_runtime_index_fact(&function, point, &copy_local(index), induction, &[]),
+        RuntimeAffineIndexFact::Unknown
+    );
+}
+
+#[test]
+fn point_runtime_affine_rejects_min_times_negative_one_wrap() {
+    let mut locals = Arena::new();
+    let induction = push_local(&mut locals, "i", MirType::I32, None);
+    let index = push_local(&mut locals, "index", MirType::I32, None);
+    let function = single_block_i32_function(
+        SymbolId::from_raw(217),
+        locals,
+        vec![
+            assign_i32_const(induction, i32::MIN),
+            assign_i32_binary(
+                index,
+                MirBinaryOp::Mul,
+                copy_local(induction),
+                const_i32(-1),
+            ),
+        ],
+        index,
+    );
+    let point = before_terminator(&function, BasicBlockId::from_raw(0));
+
+    assert_eq!(
+        point_runtime_index_fact(&function, point, &copy_local(index), induction, &[]),
+        RuntimeAffineIndexFact::Unknown
+    );
+}
+
+#[test]
+fn i32_no_wrap_identities_hold_at_lattice_top() {
+    let top = IntRangeFact::Unknown;
+    let zero = IntRangeFact::exact(0);
+    let one = IntRangeFact::exact(1);
+
+    assert_eq!(
+        prove_i32_binary_no_wrap_facts(MirBinaryOp::Add, top, zero),
+        I32NoWrapFact::Proven(top)
+    );
+    assert_eq!(
+        prove_i32_binary_no_wrap_facts(MirBinaryOp::Sub, top, zero),
+        I32NoWrapFact::Proven(top)
+    );
+    assert_eq!(
+        prove_i32_binary_no_wrap_facts(MirBinaryOp::Mul, top, one),
+        I32NoWrapFact::Proven(top)
+    );
+    assert_eq!(
+        prove_i32_binary_no_wrap_facts(MirBinaryOp::Mul, top, zero),
+        I32NoWrapFact::Proven(zero)
+    );
+    assert_eq!(
+        prove_i32_binary_no_wrap_facts(
+            MirBinaryOp::Mul,
+            IntRangeFact::exact(i32::MIN),
+            IntRangeFact::exact(-1),
+        ),
+        I32NoWrapFact::Unknown
+    );
 }
 
 #[test]

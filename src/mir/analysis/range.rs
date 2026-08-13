@@ -1,4 +1,5 @@
 use crate::hir::{ConstValue, ScalarType};
+use crate::mir::analysis::reaching_definition::ProgramPoint;
 use crate::mir::analysis::{Cfg, DominatorTree};
 use crate::mir::core::expr::resolve_i32_comparison;
 use crate::mir::core::visit::reaching_local_rvalue;
@@ -11,6 +12,26 @@ use crate::mir::{
 pub enum IntRangeFact {
     Unknown,
     Range { min: i32, max: i32 },
+}
+
+/// Proof that one MIR i32 arithmetic operation is equal to its mathematical
+/// result for every value admitted by the input ranges.
+///
+/// `Unknown` covers both unavailable operand ranges and a result that can leave
+/// the i32 domain. Consumers must not infer which of those reasons occurred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum I32NoWrapFact {
+    Proven(IntRangeFact),
+    Unknown,
+}
+
+impl I32NoWrapFact {
+    pub const fn result(self) -> Option<IntRangeFact> {
+        match self {
+            Self::Proven(result) => Some(result),
+            Self::Unknown => None,
+        }
+    }
 }
 
 impl IntRangeFact {
@@ -109,6 +130,22 @@ impl RangeState {
 
     pub fn operand_is_nonnegative(&self, operand: &Operand) -> bool {
         self.operand_fact(operand).is_nonnegative()
+    }
+
+    /// Proves one exact i32 add, subtract, or multiply at this state.
+    ///
+    /// The returned range is also the mathematical result range. Unsupported
+    /// operators, `Move`, unknown inputs, and any possible wrap are `Unknown`.
+    pub fn prove_i32_binary_no_wrap(
+        &self,
+        op: MirBinaryOp,
+        lhs: &Operand,
+        rhs: &Operand,
+    ) -> I32NoWrapFact {
+        if matches!(lhs, Operand::Move(_)) || matches!(rhs, Operand::Move(_)) {
+            return I32NoWrapFact::Unknown;
+        }
+        prove_i32_binary_no_wrap_facts(op, self.operand_fact(lhs), self.operand_fact(rhs))
     }
 
     /// Returns whether every value represented by `operand` has at least
@@ -465,6 +502,72 @@ impl RangeFacts {
     pub fn in_state(&self, block: BasicBlockId) -> Option<&RangeState> {
         let index = block.raw() as usize;
         self.in_states.get(index).and_then(Option::as_ref)
+    }
+
+    /// Materializes range facts at one exact statement boundary.
+    ///
+    /// `statement_boundary` is the number of statements already executed in
+    /// the block, matching [`ProgramPoint`]. A call terminator has not executed
+    /// at `before_terminator`, so its destination is intentionally not applied.
+    pub fn state_at(&self, function: &MirFunction, point: ProgramPoint) -> Option<RangeState> {
+        let block = function.blocks.get(point.block)?;
+        if point.statement_boundary > block.statements.len() {
+            return None;
+        }
+        let mut state = self.in_state(point.block)?.clone();
+        for statement in block.statements.iter().take(point.statement_boundary) {
+            state.transfer_statement(statement);
+        }
+        Some(state)
+    }
+}
+
+/// Proves one i32 add, subtract, or multiply from already-computed operand
+/// ranges. This is the shared arithmetic primitive for point-sensitive affine
+/// proofs and consumers that synthesize an equivalent arithmetic sequence.
+pub fn prove_i32_binary_no_wrap_facts(
+    op: MirBinaryOp,
+    lhs: IntRangeFact,
+    rhs: IntRangeFact,
+) -> I32NoWrapFact {
+    // These identities are exact over the entire i32 domain, including the
+    // lattice top. Keeping them here avoids consumer-side special cases and
+    // preserves proof power when a loop variable has no narrower interval.
+    match (op, lhs, rhs) {
+        (MirBinaryOp::Add, value, IntRangeFact::Range { min: 0, max: 0 })
+        | (MirBinaryOp::Add, IntRangeFact::Range { min: 0, max: 0 }, value)
+        | (MirBinaryOp::Sub, value, IntRangeFact::Range { min: 0, max: 0 })
+        | (MirBinaryOp::Mul, value, IntRangeFact::Range { min: 1, max: 1 })
+        | (MirBinaryOp::Mul, IntRangeFact::Range { min: 1, max: 1 }, value) => {
+            return I32NoWrapFact::Proven(value);
+        }
+        (MirBinaryOp::Mul, _, IntRangeFact::Range { min: 0, max: 0 })
+        | (MirBinaryOp::Mul, IntRangeFact::Range { min: 0, max: 0 }, _) => {
+            return I32NoWrapFact::Proven(IntRangeFact::exact(0));
+        }
+        _ => {}
+    }
+    let result = match op {
+        MirBinaryOp::Add | MirBinaryOp::Sub | MirBinaryOp::Mul => eval_binary(op, lhs, rhs),
+        MirBinaryOp::Or
+        | MirBinaryOp::And
+        | MirBinaryOp::Eq
+        | MirBinaryOp::Ne
+        | MirBinaryOp::Lt
+        | MirBinaryOp::Le
+        | MirBinaryOp::Gt
+        | MirBinaryOp::Ge
+        | MirBinaryOp::Div
+        | MirBinaryOp::Rem
+        | MirBinaryOp::BitAnd
+        | MirBinaryOp::BitOr
+        | MirBinaryOp::BitXor
+        | MirBinaryOp::Shl
+        | MirBinaryOp::Shr => return I32NoWrapFact::Unknown,
+    };
+    match result {
+        IntRangeFact::Range { .. } => I32NoWrapFact::Proven(result),
+        IntRangeFact::Unknown => I32NoWrapFact::Unknown,
     }
 }
 
