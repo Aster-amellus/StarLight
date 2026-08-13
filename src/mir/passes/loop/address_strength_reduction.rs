@@ -85,7 +85,6 @@ fn optimize_function_with_analyses(
         CompileError::new("internal error: loop reduction requires range analysis")
     })?;
     let mut changed = false;
-    let mut runtime_stride_used_in_function = false;
     for natural_loop in &loops.loops {
         counters.inc("loops_seen");
         if !is_innermost_loop(loops, natural_loop) {
@@ -100,7 +99,6 @@ fn optimize_function_with_analyses(
                 scev,
                 natural_loop,
                 counters,
-                &mut runtime_stride_used_in_function,
             )?;
         }
     }
@@ -120,7 +118,6 @@ fn optimize_loop(
     scev: &ScevAnalysis,
     natural_loop: &NaturalLoop,
     counters: &mut PassCounters,
-    runtime_stride_used_in_function: &mut bool,
 ) -> Result<bool, CompileError> {
     let Some(form) = LoopSimplifyForm::analyze(function, cfg, natural_loop) else {
         counters.inc("rejected_no_preheader");
@@ -397,7 +394,7 @@ fn optimize_loop(
         let runtime_reaching =
             ReachingDefinitionAnalysis::new(function, &runtime_cfg, &runtime_alias);
         let runtime_range = RangeFacts::new(function);
-        let mut runtime_stride_streams = candidate::runtime_stride_streams(
+        let runtime_stride_streams = candidate::runtime_stride_streams(
             function,
             natural_loop,
             preheader,
@@ -409,18 +406,6 @@ fn optimize_loop(
             &runtime_stride_def_counts,
             &address_unstable,
         )?;
-        if *runtime_stride_used_in_function && !runtime_stride_streams.is_empty() {
-            // PERF: A runtime-stride cursor removes hot index/address work but
-            // extends one pointer across the loop. Final RV64GC comparison of
-            // the frozen pressure sample showed the second cursor in one
-            // function adding a spill/reload pair, so keep at most one until
-            // backend liveness can prove the combined live-range pressure.
-            counters.add(
-                "runtime_stride_candidates_rejected_function_budget",
-                runtime_stride_streams.len(),
-            );
-            runtime_stride_streams.clear();
-        }
         let runtime_stride_applied = rewrite::apply_runtime_stride(
             function,
             natural_loop,
@@ -430,7 +415,6 @@ fn optimize_loop(
         )?;
         if runtime_stride_applied > 0 {
             counters.add("runtime_stride_candidates_applied", runtime_stride_applied);
-            *runtime_stride_used_in_function = true;
             applied_any = true;
         }
     }
