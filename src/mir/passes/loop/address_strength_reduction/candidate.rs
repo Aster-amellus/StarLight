@@ -1089,16 +1089,7 @@ fn runtime_index(
                     lhs,
                     rhs,
                     ty: ScalarType::I32,
-                } => runtime_product_at(
-                    lhs,
-                    rhs,
-                    induction,
-                    def_counts,
-                    address_taken,
-                    function,
-                    reaching,
-                    definition_boundary,
-                ),
+                } => runtime_product(lhs, rhs, induction, def_counts, address_taken),
                 Rvalue::Binary {
                     op: MirBinaryOp::Add,
                     lhs,
@@ -1127,32 +1118,18 @@ fn runtime_index(
     result
 }
 
-fn runtime_product_at(
+fn runtime_product(
     lhs: &Operand,
     rhs: &Operand,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
     address_taken: &HashSet<LocalId>,
-    function: &MirFunction,
-    reaching: &ReachingDefinitionAnalysis,
-    boundary: RuntimeBoundary,
 ) -> Option<RuntimeIndex> {
-    let scale = if runtime_operand_is_induction_at(
-        lhs,
-        induction,
-        function,
-        reaching,
-        boundary,
-    ) && runtime_operand_is_invariant(rhs, induction, def_counts, address_taken)
+    let scale = if operand_is_local(lhs, induction)
+        && runtime_operand_is_invariant(rhs, induction, def_counts, address_taken)
     {
         rhs
-    } else if runtime_operand_is_induction_at(
-        rhs,
-        induction,
-        function,
-        reaching,
-        boundary,
-    )
+    } else if operand_is_local(rhs, induction)
         && runtime_operand_is_invariant(lhs, induction, def_counts, address_taken)
     {
         lhs
@@ -1165,37 +1142,8 @@ fn runtime_product_at(
     })
 }
 
-fn runtime_operand_is_induction_at(
-    operand: &Operand,
-    induction: LocalId,
-    function: &MirFunction,
-    reaching: &ReachingDefinitionAnalysis,
-    boundary: RuntimeBoundary,
-) -> bool {
-    let Operand::Copy(place) = operand else {
-        return false;
-    };
-    let Place::Local(local) = place.as_ref() else {
-        return false;
-    };
-    if *local == induction {
-        return true;
-    }
-    let Some((definition, rvalue)) =
-        reaching_local_rvalue_at_point(function, reaching, *local, boundary)
-    else {
-        return false;
-    };
-    let DefLocation::Statement { block, statement } = definition.location else {
-        return false;
-    };
-    matches!(rvalue, Rvalue::Use(source) if runtime_operand_is_induction_at(
-        source,
-        induction,
-        function,
-        reaching,
-        RuntimeBoundary { block, statement },
-    ))
+fn operand_is_local(operand: &Operand, local: LocalId) -> bool {
+    matches!(operand, Operand::Copy(place) if place.as_ref() == &Place::Local(local))
 }
 
 fn runtime_sum(
