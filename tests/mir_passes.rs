@@ -12594,6 +12594,66 @@ fn tail_recursion_elim_rejects_address_exposed_parameter_storage() {
 }
 
 #[test]
+fn tail_recursion_elim_rejects_address_exposed_local_object_storage() {
+    let mut program = match build_mir(
+        r#"
+        int recurse(int n, int values[]) {
+            int local[1];
+            local[0] = n;
+            if (n == 0) {
+                return values[0];
+            }
+            return recurse(n - 1, local);
+        }
+
+        int main() {
+            int initial[1];
+            initial[0] = 99;
+            return recurse(2, initial);
+        }
+        "#,
+    ) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+    let function = function_named(&program, "recurse");
+    let recursive = function.symbol;
+    assert_eq!(self_call_count(function, recursive), 1);
+    let before = dump_mir(&program);
+
+    let mut pass = TailRecursionElim;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(&mut program, &mut ctx) {
+        panic!("{err}");
+    }
+
+    assert_eq!(
+        self_call_count(function_named(&program, "recurse"), recursive),
+        1,
+        "reusing a local object would collapse distinct recursive frame identities"
+    );
+    assert_eq!(
+        ctx.stats.counter(
+            "tail-recursion-elimination",
+            "rejected_address_exposed_frame_locals"
+        ),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("tail-recursion-elimination", "changed_functions"),
+        0
+    );
+    assert_eq!(
+        dump_mir(&program),
+        before,
+        "frame-identity rejection must precede mutation"
+    );
+    verify_mir_program(&program)
+        .unwrap_or_else(|err| panic!("invalid MIR after frame-local rejection: {err}"));
+}
+
+#[test]
 fn licm_keeps_tail_recursion_backedge_param_update_in_loop() {
     let mut program = match build_mir(
         r#"

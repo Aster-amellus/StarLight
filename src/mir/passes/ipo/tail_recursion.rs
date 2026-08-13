@@ -1,6 +1,6 @@
 use crate::error::CompileError;
 use crate::mir::analysis::RecursiveRegionSummary;
-use crate::mir::core::expr::{copy_local, local_address_is_taken};
+use crate::mir::core::expr::{address_taken_locals, copy_local, local_address_is_taken};
 use crate::mir::core::remap::{remap_statement, remap_terminator};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -25,6 +25,7 @@ impl MirPass for TailRecursionElim {
         let mut changed_functions = 0usize;
         let mut rejected_destination = 0usize;
         let mut rejected_address_exposed_params = 0usize;
+        let mut rejected_address_exposed_frame_locals = 0usize;
         for function in &mut program.functions {
             let result = optimize_function(function)?;
             if result.changed {
@@ -32,6 +33,7 @@ impl MirPass for TailRecursionElim {
             }
             rejected_destination += result.rejected_destination;
             rejected_address_exposed_params += result.rejected_address_exposed_params;
+            rejected_address_exposed_frame_locals += result.rejected_address_exposed_frame_locals;
         }
         ctx.stats
             .inc(self.info().name, "changed_functions", changed_functions);
@@ -45,6 +47,11 @@ impl MirPass for TailRecursionElim {
             "rejected_address_exposed_params",
             rejected_address_exposed_params,
         );
+        ctx.stats.inc(
+            self.info().name,
+            "rejected_address_exposed_frame_locals",
+            rejected_address_exposed_frame_locals,
+        );
         Ok(ChangeSet::cfg()
             .union(ChangeSet::locals())
             .preserved_if(changed_functions != 0))
@@ -56,6 +63,7 @@ struct TailRecursionResult {
     changed: bool,
     rejected_destination: usize,
     rejected_address_exposed_params: usize,
+    rejected_address_exposed_frame_locals: usize,
 }
 
 fn optimize_function(function: &mut MirFunction) -> Result<TailRecursionResult, CompileError> {
@@ -66,18 +74,6 @@ fn optimize_function(function: &mut MirFunction) -> Result<TailRecursionResult, 
     }
 
     let mut result = TailRecursionResult::default();
-    // The loop rewrite deliberately reuses one storage slot for every logical
-    // activation. An address of a parameter distinguishes recursive frames:
-    // passing `&param` to the self-call must keep observing the caller's old
-    // slot after the callee parameters are initialized. Without a no-escape
-    // and non-observation proof, slot reuse is not equivalent.
-    if params
-        .iter()
-        .any(|param| local_address_is_taken(function, *param))
-    {
-        result.rejected_address_exposed_params = 1;
-        return Ok(result);
-    }
     let tail_blocks = summary
         .self_calls()
         .iter()
@@ -93,6 +89,26 @@ fn optimize_function(function: &mut MirFunction) -> Result<TailRecursionResult, 
         })
         .collect::<Vec<_>>();
     if tail_blocks.is_empty() {
+        return Ok(result);
+    }
+
+    let address_taken = address_taken_locals(function);
+    // The loop rewrite deliberately reuses one storage slot for every logical
+    // activation. An address of a parameter distinguishes recursive frames:
+    // passing `&param` to the self-call must keep observing the caller's old
+    // slot after the callee parameters are initialized. Without a no-escape
+    // and non-observation proof, slot reuse is not equivalent.
+    if params.iter().any(|param| address_taken.contains(param)) {
+        result.rejected_address_exposed_params = 1;
+        return Ok(result);
+    }
+    // Non-parameter locals also belong to one logical recursive activation.
+    // Reusing their storage is valid only when no derived address can observe
+    // it from a later activation. This pass has no pointer escape/liveness
+    // proof, so every directly addressed frame local is conservatively
+    // rejected; Unknown must not collapse distinct frame identities.
+    if address_taken.iter().any(|local| !params.contains(local)) {
+        result.rejected_address_exposed_frame_locals = 1;
         return Ok(result);
     }
 
