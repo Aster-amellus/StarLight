@@ -2,6 +2,10 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::error::CompileError;
 use crate::hir::symbol::SymbolId;
+use crate::mir::analysis::alias::AliasFacts;
+use crate::mir::analysis::reaching_definition::{
+    DefLocation, ProgramPoint, ReachingDefinitionAnalysis, ReachingOrigin,
+};
 use crate::mir::analysis::scev::ScevAnalysis;
 use crate::mir::analysis::{Cfg, DominatorTree, FunctionMemorySummaryAnalysis, LoopInfo};
 use crate::mir::core::expr::{operand_const_i32, operand_local};
@@ -9,8 +13,8 @@ use crate::mir::core::liveness::{LoopTransformBudget, peak_register_pressure};
 use crate::mir::core::loop_shape::{LoopSimplifyForm, analyze_counted_loop};
 use crate::mir::core::visit::{
     PlaceContext, map_direct_global_operand_reads_in_statement,
-    map_direct_global_operand_reads_in_terminator, reaching_local_rvalue,
-    visit_statement_place_roots_mut, visit_statement_places, visit_terminator_read_places,
+    map_direct_global_operand_reads_in_terminator, visit_statement_place_roots_mut,
+    visit_statement_places, visit_terminator_read_places,
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -49,6 +53,7 @@ struct LoopPromotionStats {
     candidates_seen: usize,
     rejected_control: usize,
     rejected_profitability: usize,
+    rejected_bound: usize,
     rejected_call: usize,
     rejected_pressure: usize,
     promoted_globals: usize,
@@ -126,6 +131,11 @@ impl MirPass for RegionScalarPromotion {
         );
         ctx.stats.inc(
             self.info().name,
+            "loop_rejected_bound",
+            loop_stats.rejected_bound,
+        );
+        ctx.stats.inc(
+            self.info().name,
             "loop_rejected_call",
             loop_stats.rejected_call,
         );
@@ -162,6 +172,8 @@ fn promote_loop_region(
     }
 
     let cfg = Cfg::new(function);
+    let alias = AliasFacts::new(function);
+    let reaching = ReachingDefinitionAnalysis::new(function, &cfg, &alias);
     let doms = DominatorTree::new(function, &cfg);
     let loops = LoopInfo::new(function, &cfg, &doms);
     let scev = ScevAnalysis::new_with_loop_info(function, &cfg, &loops);
@@ -200,21 +212,37 @@ fn promote_loop_region(
             }
             stats.candidates_seen = stats.candidates_seen.saturating_add(1);
 
-            let repeated = access.total() >= MIN_DIRECT_ACCESSES
-                || analyze_counted_loop(function, &cfg, natural_loop, &scev).is_some_and(
-                    |counted| {
-                        counted.has_zero_start_unit_step()
-                            && counted.predicate == MirBinaryOp::Lt
-                            && resolve_preheader_i32_constant(
-                                function,
-                                counted.preheader,
-                                &counted.bound,
-                            )
-                            .is_some_and(|bound| bound >= MIN_LOOP_PROMOTION_TRIPS)
-                    },
-                );
-            if !repeated {
+            let repeated = if access.total() >= MIN_DIRECT_ACCESSES {
+                true
+            } else if let Some(counted) = analyze_counted_loop(function, &cfg, natural_loop, &scev)
+            {
+                if !counted.has_zero_start_unit_step() || counted.predicate != MirBinaryOp::Lt {
+                    stats.rejected_profitability = stats.rejected_profitability.saturating_add(1);
+                    false
+                } else {
+                    match resolve_preheader_i32_constant(
+                        function,
+                        &reaching,
+                        counted.preheader,
+                        &counted.bound,
+                    ) {
+                        Some(bound) if bound >= MIN_LOOP_PROMOTION_TRIPS => true,
+                        Some(_) => {
+                            stats.rejected_profitability =
+                                stats.rejected_profitability.saturating_add(1);
+                            false
+                        }
+                        None => {
+                            stats.rejected_bound = stats.rejected_bound.saturating_add(1);
+                            false
+                        }
+                    }
+                }
+            } else {
                 stats.rejected_profitability = stats.rejected_profitability.saturating_add(1);
+                false
+            };
+            if !repeated {
                 continue;
             }
             // The boundary load is appended before the preheader terminator.
@@ -279,17 +307,25 @@ fn promote_loop_region(
 
 fn resolve_preheader_i32_constant(
     function: &MirFunction,
+    reaching: &ReachingDefinitionAnalysis,
     preheader: BasicBlockId,
     operand: &Operand,
 ) -> Option<i32> {
     if let Some(value) = operand_const_i32(operand) {
         return Some(value);
     }
-    let block = function.blocks.get(preheader)?;
     let mut local = operand_local(operand)?;
+    let block = function.blocks.get(preheader)?;
     let mut before = block.statements.len();
     loop {
-        let (definition, rvalue) = reaching_local_rvalue(block, local, before)?;
+        let point = ProgramPoint::before_statement(preheader, before);
+        let ReachingOrigin::Unique(definition) = reaching.origin_at(function, local, point) else {
+            return None;
+        };
+        let DefLocation::Statement { statement, .. } = definition.location else {
+            return None;
+        };
+        let rvalue = reaching.definition_rvalue(function, definition)?;
         let Rvalue::Use(value) = rvalue else {
             return None;
         };
@@ -297,7 +333,7 @@ fn resolve_preheader_i32_constant(
             return Some(value);
         }
         local = operand_local(value)?;
-        before = definition;
+        before = statement;
     }
 }
 

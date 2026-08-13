@@ -36,6 +36,7 @@ use starlight_compiler::mir::passes::loop_pure_call_cse::LoopPureCallCse;
 use starlight_compiler::mir::passes::loop_simple_unroll::SimpleLoopUnroll;
 use starlight_compiler::mir::passes::loop_simplify::LoopSimplify;
 use starlight_compiler::mir::passes::loop_tail_exit::LoopTailExit;
+use starlight_compiler::mir::passes::region_scalar_promotion::RegionScalarPromotion;
 use starlight_compiler::mir::passes::pipeline::o1_pipeline;
 use starlight_compiler::mir::passes::scalar_canonicalization::ScalarCanonicalization;
 use starlight_compiler::mir::passes::structural_recursion::StructuralRecursionElim;
@@ -1429,6 +1430,208 @@ fn loop_global_value_hoist_reuses_readonly_scalar_global_in_loop() {
     );
 }
 
+#[derive(Clone, Copy)]
+enum LoopBoundSource {
+    Constant(i32),
+    Param,
+}
+
+fn region_scalar_promotion_loop_program(
+    bound_source: LoopBoundSource,
+    pressure_local_count: usize,
+) -> MirProgram {
+    let mut locals = Arena::new();
+    let i = push_i32_local(&mut locals, "i");
+    let acc = push_i32_local(&mut locals, "acc");
+    let bound = match bound_source {
+        LoopBoundSource::Constant(_) => push_i32_local(&mut locals, "bound"),
+        LoopBoundSource::Param => push_param_i32_local(&mut locals, "bound"),
+    };
+    let cmp = push_temp_i32_local(&mut locals, "cmp");
+    let next = push_temp_i32_local(&mut locals, "next");
+    let pressure_locals = (0..pressure_local_count)
+        .map(|index| push_temp_i32_local(&mut locals, &format!("pressure{index}")))
+        .collect::<Vec<_>>();
+    let cell = SymbolId::from_raw(1);
+    let mut blocks = Arena::new();
+
+    let mut entry = vec![assign_i32(i, 0), assign_i32(acc, 0)];
+    if let LoopBoundSource::Constant(value) = bound_source {
+        entry.push(assign_i32(bound, value));
+    }
+    entry.extend(
+        pressure_locals
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(index, local)| assign_i32(local, index as i32)),
+    );
+    blocks.push(BasicBlock {
+        statements: entry,
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(cmp),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(i), copy_local(bound)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(cmp),
+            false_target: BasicBlockId::from_raw(4),
+            true_target: BasicBlockId::from_raw(3),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(acc),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(acc), copy_global(cell)),
+            },
+            Statement::Assign {
+                place: Place::Global(cell),
+                rvalue: Rvalue::Use(copy_local(acc)),
+            },
+            Statement::Assign {
+                place: Place::Local(next),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(i), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(i),
+                rvalue: Rvalue::Use(copy_local(next)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
+    });
+    let exit = pressure_locals
+        .iter()
+        .copied()
+        .map(|local| Statement::Assign {
+            place: Place::Local(acc),
+            rvalue: binary_i32(MirBinaryOp::Add, copy_local(acc), copy_local(local)),
+        })
+        .collect::<Vec<_>>();
+    blocks.push(BasicBlock {
+        statements: exit,
+        terminator: Terminator::Return(Some(copy_local(acc))),
+    });
+
+    let mut program = program_with_main(locals, blocks);
+    program.globals = vec![i32_global(cell)];
+    program
+}
+
+fn run_region_scalar_promotion(program: &mut MirProgram) -> MirPassContext {
+    let mut pass = RegionScalarPromotion;
+    let mut ctx = MirPassContext::default();
+    if let Err(err) = pass.run_with_context(program, &mut ctx) {
+        panic!("{err}");
+    }
+    ctx
+}
+
+#[test]
+fn region_scalar_promotion_reaches_entry_defined_loop_bound() {
+    let mut program = region_scalar_promotion_loop_program(LoopBoundSource::Constant(4), 0);
+    let ctx = run_region_scalar_promotion(&mut program);
+
+    assert_eq!(
+        ctx.stats
+            .counter("region-scalar-promotion", "loop_promoted_globals"),
+        1
+    );
+    let function = &program.functions[0];
+    let cell = SymbolId::from_raw(1);
+    let promoted = local_named(function, ".region.loop.global.1");
+    let acc = local_named(function, "acc");
+    let i = local_named(function, "i");
+    let next = local_named(function, "next");
+    assert_eq!(
+        test_block(function, 1).statements,
+        vec![Statement::Assign {
+            place: Place::Local(promoted),
+            rvalue: Rvalue::Use(copy_global(cell)),
+        }]
+    );
+    assert_eq!(
+        test_block(function, 3).statements,
+        vec![
+            Statement::Assign {
+                place: Place::Local(acc),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(acc), copy_local(promoted)),
+            },
+            Statement::Assign {
+                place: Place::Local(promoted),
+                rvalue: Rvalue::Use(copy_local(acc)),
+            },
+            Statement::Assign {
+                place: Place::Local(next),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(i), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(i),
+                rvalue: Rvalue::Use(copy_local(next)),
+            },
+        ]
+    );
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("invalid MIR after region scalar promotion: {err}");
+    }
+}
+
+#[test]
+fn region_scalar_promotion_rejects_unproven_loop_bound() {
+    let mut program = region_scalar_promotion_loop_program(LoopBoundSource::Param, 0);
+    let ctx = run_region_scalar_promotion(&mut program);
+
+    assert_eq!(
+        ctx.stats
+            .counter("region-scalar-promotion", "loop_rejected_bound"),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("region-scalar-promotion", "loop_promoted_globals"),
+        0
+    );
+    let function = &program.functions[0];
+    assert!(function
+        .locals
+        .iter()
+        .all(|(_, local)| local.name.as_deref() != Some(".region.loop.global.1")));
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("invalid MIR after rejecting unproven loop bound: {err}");
+    }
+}
+
+#[test]
+fn region_scalar_promotion_rejects_pressure_heavy_loop() {
+    let mut program = region_scalar_promotion_loop_program(LoopBoundSource::Constant(4), 24);
+    let ctx = run_region_scalar_promotion(&mut program);
+
+    assert_eq!(
+        ctx.stats
+            .counter("region-scalar-promotion", "loop_rejected_pressure"),
+        1
+    );
+    assert_eq!(
+        ctx.stats
+            .counter("region-scalar-promotion", "loop_promoted_globals"),
+        0
+    );
+    let function = &program.functions[0];
+    assert!(function
+        .locals
+        .iter()
+        .all(|(_, local)| local.name.as_deref() != Some(".region.loop.global.1")));
+    if let Err(err) = verify_mir_program(&program) {
+        panic!("invalid MIR after rejecting pressure-heavy loop: {err}");
+    }
+}
+
 #[test]
 fn loop_info_exposes_readonly_global_hoist_across_multiple_backedges() {
     let mut locals = Arena::new();
@@ -2596,6 +2799,190 @@ fn loop_address_strength_rejects_affine_definition_after_use() {
             !matches!(local.name.as_deref(), Some("idx.ptr" | "idx.runtime.ptr"))
         }),
         "a later affine definition is not the value reaching an earlier access"
+    );
+}
+
+#[test]
+fn loop_address_strength_reduces_affine_definition_before_dead_redefinition() {
+    let mut locals = Arena::new();
+    let i = push_i32_local(&mut locals, "i");
+    let scale = push_i32_local(&mut locals, "scale");
+    let index = push_temp_i32_local(&mut locals, "index");
+    let cmp = push_temp_i32_local(&mut locals, "cmp");
+    let first = push_temp_i32_local(&mut locals, "first");
+    let second = push_temp_i32_local(&mut locals, "second");
+    let next = push_temp_i32_local(&mut locals, "next");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(i, 0), assign_i32(scale, 2), assign_i32(index, 0)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(cmp),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(i), const_i32(4)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(cmp),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(index),
+                rvalue: binary_i32(MirBinaryOp::Mul, copy_local(i), copy_local(scale)),
+            },
+            Statement::Assign {
+                place: Place::Local(first),
+                rvalue: Rvalue::Use(copy_place(indexed_global_place(index))),
+            },
+            Statement::Assign {
+                place: Place::Local(second),
+                rvalue: Rvalue::Use(copy_place(indexed_global_place(index))),
+            },
+            Statement::Assign {
+                place: Place::Local(index),
+                rvalue: Rvalue::Use(const_i32(0)),
+            },
+            Statement::Assign {
+                place: Place::Local(next),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(i), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(i),
+                rvalue: Rvalue::Use(copy_local(next)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(second))),
+    });
+    let mut program = program_with_main(locals, blocks);
+    program.globals = vec![i32_array_global(SymbolId::from_raw(1), 32)];
+
+    let mut pass = LoopStrengthReduce;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    let function = &program.functions[0];
+    let ptr = local_named(function, "idx.runtime.ptr");
+    let body = test_block(function, 2);
+    assert!(body.statements.iter().any(|statement| {
+        matches!(
+            statement,
+            Statement::Assign {
+                place: Place::Local(local),
+                rvalue: Rvalue::Use(operand),
+            } if *local == first && operand_is_deref(operand, ptr)
+        )
+    }));
+    assert!(body.statements.iter().any(|statement| {
+        matches!(
+            statement,
+            Statement::Assign {
+                place: Place::Local(local),
+                rvalue: Rvalue::Use(operand),
+            } if *local == second && operand_is_deref(operand, ptr)
+        )
+    }));
+}
+
+#[test]
+fn loop_address_strength_rejects_accesses_reached_by_different_affine_definitions() {
+    let mut locals = Arena::new();
+    let i = push_i32_local(&mut locals, "i");
+    let index = push_temp_i32_local(&mut locals, "index");
+    let cmp = push_temp_i32_local(&mut locals, "cmp");
+    let branch_cmp = push_temp_i32_local(&mut locals, "branch_cmp");
+    let first = push_temp_i32_local(&mut locals, "first");
+    let second = push_temp_i32_local(&mut locals, "second");
+    let next = push_temp_i32_local(&mut locals, "next");
+    let mut blocks = Arena::new();
+
+    blocks.push(BasicBlock {
+        statements: vec![assign_i32(i, 0), assign_i32(index, 0)],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(cmp),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(i), const_i32(4)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(cmp),
+            false_target: BasicBlockId::from_raw(6),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(branch_cmp),
+            rvalue: binary_i32(MirBinaryOp::Lt, copy_local(i), const_i32(2)),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: copy_local(branch_cmp),
+            false_target: BasicBlockId::from_raw(4),
+            true_target: BasicBlockId::from_raw(3),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(index),
+            rvalue: binary_i32(MirBinaryOp::Mul, copy_local(i), const_i32(2)),
+        }],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(5)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(index),
+            rvalue: binary_i32(MirBinaryOp::Mul, copy_local(i), const_i32(3)),
+        }],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(5)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![
+            Statement::Assign {
+                place: Place::Local(first),
+                rvalue: Rvalue::Use(copy_place(indexed_global_place(index))),
+            },
+            Statement::Assign {
+                place: Place::Local(second),
+                rvalue: Rvalue::Use(copy_place(indexed_global_place(index))),
+            },
+            Statement::Assign {
+                place: Place::Local(next),
+                rvalue: binary_i32(MirBinaryOp::Add, copy_local(i), const_i32(1)),
+            },
+            Statement::Assign {
+                place: Place::Local(i),
+                rvalue: Rvalue::Use(copy_local(next)),
+            },
+        ],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(copy_local(second))),
+    });
+    let mut program = program_with_main(locals, blocks);
+    program.globals = vec![i32_array_global(SymbolId::from_raw(1), 32)];
+
+    let mut pass = LoopStrengthReduce;
+    if let Err(err) = pass.run(&mut program) {
+        panic!("{err}");
+    }
+
+    assert!(
+        program.functions[0].locals.iter().all(|(_, local)| {
+            !matches!(local.name.as_deref(), Some("idx.ptr" | "idx.runtime.ptr"))
+        }),
+        "identical access sites reached by different affine definitions are not one stream"
     );
 }
 
