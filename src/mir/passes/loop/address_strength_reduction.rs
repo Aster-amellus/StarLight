@@ -10,21 +10,23 @@ mod rewrite;
 use std::collections::HashSet;
 
 use crate::error::CompileError;
+use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::analysis::range::RangeFacts;
+use crate::mir::analysis::reaching_definition::ReachingDefinitionAnalysis;
 use crate::mir::analysis::scev::ScevAnalysis;
 use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
 use crate::mir::core::expr::address_taken_plain_locals;
 use crate::mir::core::liveness::{LocalLiveness, LoopTransformBudget};
 use crate::mir::core::loop_facts::{
-    LoopValueContract, is_innermost_loop, loop_contains_call, loop_local_def_counts,
+    is_innermost_loop, loop_contains_call, loop_local_def_counts, LoopValueContract,
 };
 use crate::mir::core::loop_shape::LoopSimplifyForm;
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
-use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
 use crate::mir::passes::framework::{
     AnalysisSnapshot, AnalysisUsage, ChangeSet, FunctionPassDriver, PassInfo,
 };
+use crate::mir::passes::MirPass;
 use crate::mir::{MirFunction, MirProgram};
 
 use self::candidate::CursorAdmission;
@@ -56,6 +58,7 @@ impl MirPass for LoopStrengthReduce {
     ) -> Result<PreservedAnalyses, CompileError> {
         let mut usage = AnalysisUsage::scev_loops();
         usage.range = true;
+        usage.reaching = true;
         FunctionPassDriver::new(self.info(), usage).run(
             program,
             ctx,
@@ -75,6 +78,7 @@ fn optimize_function_with_analyses(
     let dom = analyses.dom();
     let loops = analyses.loops();
     let scev = analyses.scev();
+    let reaching = analyses.reaching();
     let range = analyses.range.as_ref().ok_or_else(|| {
         CompileError::new("internal error: loop reduction requires range analysis")
     })?;
@@ -84,7 +88,16 @@ fn optimize_function_with_analyses(
         if !is_innermost_loop(loops, natural_loop) {
             counters.inc("rejected_non_innermost");
         } else {
-            changed |= optimize_loop(function, cfg, dom, range, scev, natural_loop, counters)?;
+            changed |= optimize_loop(
+                function,
+                cfg,
+                dom,
+                range,
+                reaching,
+                scev,
+                natural_loop,
+                counters,
+            )?;
         }
     }
     Ok(if changed {
@@ -99,6 +112,7 @@ fn optimize_loop(
     cfg: &Cfg,
     dom: &DominatorTree,
     range: &RangeFacts,
+    reaching: &ReachingDefinitionAnalysis,
     scev: &ScevAnalysis,
     natural_loop: &NaturalLoop,
     counters: &mut PassCounters,
@@ -151,7 +165,7 @@ fn optimize_loop(
         let mut invalid_keys = candidate::invalid_candidate_keys_after_induction_update(
             function,
             natural_loop,
-            dom,
+            reaching,
             induction.local,
             &def_counts,
             &affine_defs,
@@ -167,6 +181,7 @@ fn optimize_loop(
                 cfg,
                 range,
                 scev,
+                reaching,
                 natural_loop,
                 preheader,
                 induction.local,
@@ -372,12 +387,17 @@ fn optimize_loop(
         // runtime-stride recognizer must consume facts from the current MIR,
         // not the snapshot that preceded that rewrite.
         let runtime_stride_def_counts = loop_local_def_counts(function, &loop_blocks)?;
+        let runtime_cfg = Cfg::new(function);
+        let runtime_alias = AliasFacts::new(function);
+        let runtime_reaching =
+            ReachingDefinitionAnalysis::new(function, &runtime_cfg, &runtime_alias);
         let runtime_stride_streams = candidate::runtime_stride_streams(
             function,
             natural_loop,
             preheader,
             dom,
             range,
+            &runtime_reaching,
             induction.local,
             induction.step,
             &runtime_stride_def_counts,

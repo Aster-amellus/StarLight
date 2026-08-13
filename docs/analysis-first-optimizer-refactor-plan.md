@@ -18,10 +18,9 @@ The project is complete only when all of the following hold:
    final RV64GC hot region without an offsetting spill/frame, memory, branch,
    dependency-chain, or uncontrolled code-footprint regression.
 
-Compile time is outside the acceptance gate. Runtime measurements may be
-recorded as supplementary evidence, but they are not required for this work.
-Profitability is decided from final RV64GC assembly; legality is decided only
-from compiler analyses.
+Compile time is outside the acceptance gate. Runtime measurements are optional
+diagnostics only and do not gate completion. Profitability is decided from
+final RV64GC assembly; legality is decided only from compiler analyses.
 
 ## Non-goals
 
@@ -85,7 +84,8 @@ Keep a change only when the intended hot cost falls and no offsetting category
 plausibly erases it. Abort that behavior unlock when final assembly is
 unchanged, the proof remains unknown, or the assembly trade is negative. An
 analysis-only refactor may remain only when it has two migrated consumers,
-deletes duplicated proof code, and is behavior preserving.
+deletes duplicated proof code, and is behavior preserving. Runtime regressions
+and compile-time regressions are not completion gates for this plan.
 
 ## Worktree and artifact rules
 
@@ -95,7 +95,7 @@ deletes duplicated proof code, and is behavior preserving.
   assembly paths with every comparison.
 - Keep analysis, behavior migration, and behavior unlock in reviewable commits.
 
-## Phase 1: program-point reaching values
+## Phase 1: program-point reaching definitions
 
 ### Missing invariant
 
@@ -107,7 +107,7 @@ reasoning.
 
 ### Analysis API
 
-Add `src/mir/analysis/reaching_value.rs` and cache it through
+Add `src/mir/analysis/reaching_definition.rs` and cache it through
 `MirAnalysisManager`.
 
 ```rust
@@ -117,14 +117,19 @@ pub struct ProgramPoint {
 }
 
 pub struct DefSite {
-    pub block: BasicBlockId,
-    pub statement: usize,
+    pub local: LocalId,
+    pub location: DefLocation,
 }
 
-pub enum ReachingValue {
-    Entry(LocalId),
+pub enum DefLocation {
+    Statement { block: BasicBlockId, statement: usize },
+    Call { block: BasicBlockId },
+}
+
+pub enum ReachingOrigin {
+    EntryParam(LocalId),
+    InitialZero(LocalId),
     Unique(DefSite),
-    Uninitialized,
     Conflict,
     Unknown(ReachingUnknown),
 }
@@ -132,18 +137,26 @@ pub enum ReachingValue {
 
 Required queries:
 
-- `reaching_value(local, point)`;
+- `origin_at(local, point)`;
 - `definition_rvalue(def_site)`;
-- `available_at(def_site, point)`;
-- `same_value(local, from, to)`;
-- `all_uses_reached_by(local, def_site)`.
+- `definition_reaches(def_site, point)`;
+- `value_use_points(local)`;
+- `all_value_uses_reached_by(def_site)`.
 
 The forward data-flow join preserves a definition only when all reachable
-incoming states agree. Entry parameters begin as `Entry`; other locals begin as
-`Uninitialized`. Direct assignments, zero initialization, and call destinations
+incoming states agree. Entry parameters begin as `EntryParam`; other scalar
+locals begin as `InitialZero`, matching the SSA builder's SysY zero-value
+convention. Direct assignments, zero initialization, and call destinations
 create definitions. Indirect writes or calls that may modify address-exposed
 locals conservatively invalidate those locals. Solver incompleteness or budget
 exhaustion returns `Unknown`.
+
+This phase proves only the static origin reaching one program point. It must
+not expose a `same_value` query based solely on equal static definition sites:
+inside a loop, one statement can execute multiple times and produce different
+dynamic values. Cross-point value equality belongs to Phase 2 and additionally
+requires proof that every path between the points avoids direct definitions,
+indirect clobbers, and re-execution through a backedge.
 
 Initial manager dependencies are CFG and alias facts. Any mutation of CFG,
 scalar values, address values, memory effects, locals, or the function list
@@ -156,7 +169,7 @@ Add tests to `tests/mir_analysis.rs` for:
 1. a point with a unique reaching definition even though the function contains
    another definition on a path that cannot reach that point;
 2. conflicting definitions at a merge;
-3. use before definition;
+3. the `InitialZero` source before the first local definition;
 4. entry-parameter provenance;
 5. an address-exposed local invalidated by a possible indirect write or unknown
    call.
@@ -167,15 +180,17 @@ positive proof power, not only another rejection.
 ### Consumer migration
 
 1. `LoopStrengthReduce`: replace its local runtime-definition table and
-   `definition_available_at` scan with `ReachingValueAnalysis` queries.
+   `definition_available_at` scan with `ReachingDefinitionAnalysis` queries.
 2. SSA scalar promotion: replace `ScalarAliasDef` and its manual
-   dominates-all-reads scan with the same analysis. The SSA builder may
+   dominates-all-reads scan with the same analysis. Every rewritten pointer use
+   must have a `Unique` reaching definition whose rvalue forms the same target
+   address. The SSA builder may
    construct the analysis directly until it is routed through the MIR pass
    manager, but it must use the same public fact type and transfer semantics.
 
 Delete the superseded local proof code in the same migration commits. Preserve
 existing conservative rejection for conflicts, entry provenance where a local
-definition is required, use-before-def, and indirect clobbers.
+definition is required, initial-zero provenance, and indirect clobbers.
 
 ### Frozen samples and assembly target
 

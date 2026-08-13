@@ -6,6 +6,7 @@ use crate::hir::SymbolId;
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::analysis::memory_ssa::MemorySsaLite;
 use crate::mir::analysis::range::RangeFacts;
+use crate::mir::analysis::reaching_definition::ReachingDefinitionAnalysis;
 use crate::mir::analysis::scev::ScevAnalysis;
 use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, LoopNestAnalysis};
 use crate::mir::dump_mir;
@@ -21,6 +22,7 @@ pub enum MirAnalysisKind {
     LoopInfo,
     LoopNest,
     AliasFacts,
+    ReachingDefinition,
     RangeFacts,
     Scev,
     MemorySsa,
@@ -34,6 +36,7 @@ impl MirAnalysisKind {
             Self::LoopInfo => "loop-info",
             Self::LoopNest => "loop-nest",
             Self::AliasFacts => "alias",
+            Self::ReachingDefinition => "reaching-def",
             Self::RangeFacts => "range",
             Self::Scev => "scev",
             Self::MemorySsa => "memory-ssa",
@@ -129,6 +132,7 @@ pub struct MirAnalysisManager {
     loops: BTreeMap<u32, CachedAnalysis<LoopInfo>>,
     loop_nests: BTreeMap<u32, CachedAnalysis<LoopNestAnalysis>>,
     alias_facts: BTreeMap<u32, CachedAnalysis<AliasFacts>>,
+    reaching_definitions: BTreeMap<u32, CachedAnalysis<ReachingDefinitionAnalysis>>,
     range_facts: BTreeMap<u32, CachedAnalysis<RangeFacts>>,
     scev: BTreeMap<u32, CachedAnalysis<ScevAnalysis>>,
     memory_ssa: BTreeMap<u32, CachedAnalysis<MemorySsaLite>>,
@@ -300,6 +304,25 @@ impl MirAnalysisManager {
         )
     }
 
+    pub fn reaching_definitions(
+        &mut self,
+        function: &MirFunction,
+    ) -> &ReachingDefinitionAnalysis {
+        const KIND: MirAnalysisKind = MirAnalysisKind::ReachingDefinition;
+        let key = function_key(function.symbol);
+        let epoch = self.analysis_epoch(function.symbol, KIND);
+        let cfg = self.cfg(function).clone();
+        let alias = self.alias_facts(function).clone();
+        cached_analysis(
+            &mut self.reaching_definitions,
+            &mut self.stats,
+            key,
+            KIND,
+            epoch,
+            || ReachingDefinitionAnalysis::new(function, &cfg, &alias),
+        )
+    }
+
     pub fn memory_ssa(&mut self, function: &MirFunction) -> &MemorySsaLite {
         const KIND: MirAnalysisKind = MirAnalysisKind::MemorySsa;
         let key = function_key(function.symbol);
@@ -386,12 +409,13 @@ fn cached_analysis<'a, T>(
         .value
 }
 
-const ALL_ANALYSES: [MirAnalysisKind; 8] = [
+const ALL_ANALYSES: [MirAnalysisKind; 9] = [
     MirAnalysisKind::Cfg,
     MirAnalysisKind::DominatorTree,
     MirAnalysisKind::LoopInfo,
     MirAnalysisKind::LoopNest,
     MirAnalysisKind::AliasFacts,
+    MirAnalysisKind::ReachingDefinition,
     MirAnalysisKind::RangeFacts,
     MirAnalysisKind::Scev,
     MirAnalysisKind::MemorySsa,
@@ -448,6 +472,9 @@ fn analysis_dependencies(kind: MirAnalysisKind) -> &'static [MirAnalysisKind] {
             MirAnalysisKind::LoopInfo,
         ],
         MirAnalysisKind::MemorySsa => &[MirAnalysisKind::Cfg, MirAnalysisKind::AliasFacts],
+        MirAnalysisKind::ReachingDefinition => {
+            &[MirAnalysisKind::Cfg, MirAnalysisKind::AliasFacts]
+        }
         MirAnalysisKind::Cfg | MirAnalysisKind::AliasFacts => &[],
     }
 }
@@ -582,6 +609,9 @@ impl MirPassContext {
             alias: usage
                 .alias
                 .then(|| self.analyses.alias_facts(function).clone()),
+            reaching: usage
+                .reaching
+                .then(|| self.analyses.reaching_definitions(function).clone()),
             range: usage
                 .range
                 .then(|| self.analyses.range_facts(function).clone()),

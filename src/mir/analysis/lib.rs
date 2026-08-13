@@ -8,6 +8,7 @@ pub mod loop_transition;
 pub mod memory_effects;
 pub mod memory_ssa;
 pub mod range;
+pub mod reaching_definition;
 mod recursive_region;
 pub mod scev;
 mod small_object_values;

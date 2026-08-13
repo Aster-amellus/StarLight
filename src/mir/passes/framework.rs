@@ -4,6 +4,7 @@ use crate::error::CompileError;
 use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::analysis::memory_ssa::MemorySsaLite;
 use crate::mir::analysis::range::RangeFacts;
+use crate::mir::analysis::reaching_definition::ReachingDefinitionAnalysis;
 use crate::mir::analysis::scev::ScevAnalysis;
 use crate::mir::analysis::{Cfg, DominatorTree, LoopInfo, LoopNestAnalysis, NaturalLoop};
 use crate::mir::core::loop_shape::{CountedLoop, analyze_counted_loop};
@@ -174,6 +175,7 @@ pub struct AnalysisUsage {
     pub loops: bool,
     pub loop_nest: bool,
     pub alias: bool,
+    pub reaching: bool,
     pub range: bool,
     pub scev: bool,
     pub memory: bool,
@@ -187,6 +189,7 @@ impl AnalysisUsage {
             loops: false,
             loop_nest: false,
             alias: false,
+            reaching: false,
             range: false,
             scev: false,
             memory: false,
@@ -239,6 +242,7 @@ pub struct AnalysisSnapshot {
     pub loops: Option<LoopInfo>,
     pub loop_nest: Option<LoopNestAnalysis>,
     pub alias: Option<AliasFacts>,
+    pub reaching: Option<ReachingDefinitionAnalysis>,
     pub range: Option<RangeFacts>,
     pub scev: Option<ScevAnalysis>,
     pub memory: Option<MemorySsaLite>,
@@ -271,6 +275,12 @@ impl AnalysisSnapshot {
 
     pub fn scev(&self) -> &ScevAnalysis {
         self.scev.as_ref().expect("pass requested scev analysis")
+    }
+
+    pub fn reaching(&self) -> &ReachingDefinitionAnalysis {
+        self.reaching
+            .as_ref()
+            .expect("pass requested reaching-definition analysis")
     }
 
     pub fn range(&self) -> &RangeFacts {

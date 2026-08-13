@@ -3,16 +3,19 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::error::CompileError;
 use crate::hir::{ConstValue, ScalarType};
 use crate::mir::analysis::range::{IntRangeFact, RangeFacts, RangeState};
+use crate::mir::analysis::reaching_definition::{
+    DefLocation, DefSite, ProgramPoint, ReachingDefinitionAnalysis, ReachingOrigin,
+};
 use crate::mir::analysis::scev::ScevAnalysis;
 use crate::mir::analysis::{DominatorTree, NaturalLoop};
 use crate::mir::core::expr::copy_local;
-use crate::mir::core::visit::{PlaceContext, visit_statement_places};
+use crate::mir::core::visit::{visit_statement_places, PlaceContext};
 use crate::mir::{
     BasicBlockId, LocalId, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Statement,
 };
 
 use super::affine_index::{
-    AffineDefinition, AffineIndex, affine_operand, base_is_loop_invariant, prefixed_base_place,
+    affine_operand, base_is_loop_invariant, prefixed_base_place, AffineDefinition, AffineIndex,
 };
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Induction {
@@ -56,7 +59,7 @@ pub(super) struct AffineAddressStream {
     affine_definition: Option<AffineDefinition>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RuntimeStrideStream {
     pub target: Place,
     pub base: Place,
@@ -69,13 +72,6 @@ pub(super) struct RuntimeStrideStream {
 struct RuntimeIndex {
     scale: Operand,
     prefix: Option<Operand>,
-}
-
-#[derive(Clone, Copy)]
-struct RuntimeLocalDef<'a> {
-    block: BasicBlockId,
-    statement: usize,
-    rvalue: &'a Rvalue,
 }
 
 #[derive(Clone, Copy)]
@@ -111,22 +107,26 @@ pub(super) fn loop_inductions(scev: &ScevAnalysis, natural_loop: &NaturalLoop) -
 pub(super) fn invalid_candidate_keys_after_induction_update(
     function: &MirFunction,
     natural_loop: &NaturalLoop,
-    dom: &DominatorTree,
+    reaching: &ReachingDefinitionAnalysis,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
     affine_defs: &HashMap<LocalId, AffineIndex>,
     address_taken: &HashSet<LocalId>,
 ) -> BTreeSet<Place> {
     let mut invalid = BTreeSet::new();
-    let induction_definitions = local_definition_sites(function, natural_loop, induction);
     for block_id in &natural_loop.blocks {
         let Some(block) = function.blocks.get(*block_id) else {
             continue;
         };
         for (statement_index, statement) in block.statements.iter().enumerate() {
-            if induction_definitions.iter().any(|definition| {
-                definition_available_at(*definition, *block_id, statement_index, dom)
-            }) {
+            if reaching_unique_loop_definition(
+                function,
+                reaching,
+                natural_loop,
+                induction,
+                *block_id,
+                statement_index,
+            ) {
                 let mut statement_candidates = BTreeMap::new();
                 collect_statement_candidates(
                     statement,
@@ -139,10 +139,11 @@ pub(super) fn invalid_candidate_keys_after_induction_update(
                 invalid.extend(statement_candidates.into_keys());
             } else {
                 invalid.extend(unavailable_affine_candidate_keys(
+                    function,
                     statement,
                     *block_id,
                     statement_index,
-                    dom,
+                    reaching,
                     induction,
                     def_counts,
                     affine_defs,
@@ -154,41 +155,34 @@ pub(super) fn invalid_candidate_keys_after_induction_update(
     invalid
 }
 
-fn local_definition_sites(
+fn reaching_unique_loop_definition(
     function: &MirFunction,
+    reaching: &ReachingDefinitionAnalysis,
     natural_loop: &NaturalLoop,
     local: LocalId,
-) -> Vec<AffineDefinition> {
-    natural_loop
-        .blocks
-        .iter()
-        .filter_map(|block_id| {
-            function
-                .blocks
-                .get(*block_id)
-                .map(|block| (*block_id, block))
-        })
-        .flat_map(|(block_id, block)| {
-            block
-                .statements
-                .iter()
-                .enumerate()
-                .filter_map(move |(statement, value)| {
-                    statement_defines_exact_local(value, local).then_some(AffineDefinition {
-                        block: block_id,
-                        statement,
-                    })
-                })
-        })
-        .collect()
+    block: BasicBlockId,
+    statement: usize,
+) -> bool {
+    let point = ProgramPoint::before_statement(block, statement);
+    let ReachingOrigin::Unique(definition) = reaching.origin_at(function, local, point) else {
+        return false;
+    };
+    let DefLocation::Statement {
+        block: def_block, ..
+    } = definition.location
+    else {
+        return false;
+    };
+    natural_loop.blocks.contains(&def_block)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn unavailable_affine_candidate_keys(
+    function: &MirFunction,
     statement: &Statement,
     block: BasicBlockId,
     statement_index: usize,
-    dom: &DominatorTree,
+    reaching: &ReachingDefinitionAnalysis,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
     affine_defs: &HashMap<LocalId, AffineIndex>,
@@ -201,7 +195,13 @@ fn unavailable_affine_candidate_keys(
         else {
             return;
         };
-        if !affine_definition_available_at(stream.affine_definition, block, statement_index, dom) {
+        if !affine_definition_available_at(
+            function,
+            stream.affine_definition,
+            block,
+            statement_index,
+            reaching,
+        ) {
             invalid.insert(stream.target);
         }
     });
@@ -209,42 +209,26 @@ fn unavailable_affine_candidate_keys(
 }
 
 fn affine_definition_available_at(
+    function: &MirFunction,
     definition: Option<AffineDefinition>,
     use_block: BasicBlockId,
     use_statement: usize,
-    dom: &DominatorTree,
+    reaching: &ReachingDefinitionAnalysis,
 ) -> bool {
     let Some(definition) = definition else {
         return true;
     };
-    definition_available_at(definition, use_block, use_statement, dom)
-}
-
-fn definition_available_at(
-    definition: AffineDefinition,
-    use_block: BasicBlockId,
-    use_statement: usize,
-    dom: &DominatorTree,
-) -> bool {
-    if definition.block == use_block {
-        definition.statement < use_statement
-    } else {
-        dom.dominates(definition.block, use_block)
-    }
-}
-
-fn statement_defines_exact_local(statement: &Statement, local: LocalId) -> bool {
-    match statement {
-        Statement::Assign {
-            place: Place::Local(assigned),
-            ..
-        }
-        | Statement::ZeroInit {
-            place: Place::Local(assigned),
-            ..
-        } => *assigned == local,
-        Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => false,
-    }
+    reaching.definition_reaches(
+        function,
+        DefSite {
+            local: definition.local,
+            location: DefLocation::Statement {
+                block: definition.block,
+                statement: definition.statement,
+            },
+        },
+        ProgramPoint::before_statement(use_block, use_statement),
+    )
 }
 
 pub(super) fn collect_candidates(
@@ -902,6 +886,7 @@ pub(super) fn runtime_stride_streams(
     preheader: BasicBlockId,
     dom: &DominatorTree,
     range: &RangeFacts,
+    reaching: &ReachingDefinitionAnalysis,
     induction: LocalId,
     induction_step: i32,
     def_counts: &HashMap<LocalId, usize>,
@@ -919,11 +904,9 @@ pub(super) fn runtime_stride_streams(
     for statement in &preheader_block.statements {
         seed_state.transfer_statement(statement);
     }
-    let defs = runtime_local_defs(function, &natural_loop.blocks, def_counts)?;
     let Some(latch) = natural_loop.unique_latch() else {
         return Ok(Vec::new());
     };
-    let induction_definitions = local_definition_sites(function, natural_loop, induction);
     let mut streams = BTreeMap::<Place, RuntimeStrideStream>::new();
     let mut invalid = BTreeSet::new();
     let mut seed_proved = BTreeSet::new();
@@ -944,23 +927,23 @@ pub(super) fn runtime_stride_streams(
             visit_statement_places(statement, &mut |place, _| {
                 let stream = runtime_stride_stream(
                     place,
+                    function,
                     boundary,
-                    dom,
+                    reaching,
                     induction,
                     def_counts,
                     address_taken,
-                    &defs,
                 );
                 match stream {
                     Some(stream)
-                        if !induction_definitions.iter().any(|definition| {
-                            definition_available_at(
-                                *definition,
-                                boundary.block,
-                                boundary.statement,
-                                dom,
-                            )
-                        }) && runtime_index_is_no_wrap(&stream, induction, &state) =>
+                        if !reaching_unique_loop_definition(
+                            function,
+                            reaching,
+                            natural_loop,
+                            induction,
+                            boundary.block,
+                            boundary.statement,
+                        ) && runtime_index_is_no_wrap(&stream, induction, &state) =>
                     {
                         let target = stream.target.clone();
                         if runtime_cursor_seed_is_no_wrap(&stream, induction, &seed_state) {
@@ -969,7 +952,15 @@ pub(super) fn runtime_stride_streams(
                         if dom.dominates(*block_id, latch) {
                             must_execute_before_update.insert(target.clone());
                         }
-                        streams.entry(target).or_insert(stream);
+                        match streams.get(&target) {
+                            Some(previous) if previous != &stream => {
+                                invalid.insert(target);
+                            }
+                            Some(_) => {}
+                            None => {
+                                streams.insert(target, stream);
+                            }
+                        }
                     }
                     Some(stream) => {
                         invalid.insert(stream.target);
@@ -993,47 +984,14 @@ pub(super) fn runtime_stride_streams(
     Ok(streams.into_values().take(2).collect())
 }
 
-fn runtime_local_defs<'a>(
-    function: &'a MirFunction,
-    loop_blocks: &[BasicBlockId],
-    def_counts: &HashMap<LocalId, usize>,
-) -> Result<HashMap<LocalId, RuntimeLocalDef<'a>>, CompileError> {
-    let mut defs = HashMap::new();
-    for block_id in loop_blocks {
-        let block = function
-            .blocks
-            .get(*block_id)
-            .ok_or_else(|| CompileError::new("internal error: invalid runtime-stride block"))?;
-        for (statement_index, statement) in block.statements.iter().enumerate() {
-            if let Statement::Assign {
-                place: Place::Local(local),
-                rvalue,
-            } = statement
-            {
-                if def_counts.get(local).copied() == Some(1) {
-                    defs.insert(
-                        *local,
-                        RuntimeLocalDef {
-                            block: *block_id,
-                            statement: statement_index,
-                            rvalue,
-                        },
-                    );
-                }
-            }
-        }
-    }
-    Ok(defs)
-}
-
 fn runtime_stride_stream(
     place: &Place,
+    function: &MirFunction,
     boundary: RuntimeBoundary,
-    dom: &DominatorTree,
+    reaching: &ReachingDefinitionAnalysis,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
     address_taken: &HashSet<LocalId>,
-    defs: &HashMap<LocalId, RuntimeLocalDef<'_>>,
 ) -> Option<RuntimeStrideStream> {
     let Place::Index {
         base,
@@ -1052,9 +1010,9 @@ fn runtime_stride_stream(
         induction,
         def_counts,
         address_taken,
-        defs,
+        function,
+        reaching,
         boundary,
-        dom,
         &mut HashSet::new(),
     )?;
     Some(RuntimeStrideStream {
@@ -1067,14 +1025,27 @@ fn runtime_stride_stream(
     })
 }
 
+fn reaching_local_rvalue_at_point<'a>(
+    function: &'a MirFunction,
+    reaching: &'a ReachingDefinitionAnalysis,
+    local: LocalId,
+    boundary: RuntimeBoundary,
+) -> Option<(DefSite, &'a Rvalue)> {
+    let point = ProgramPoint::before_statement(boundary.block, boundary.statement);
+    let ReachingOrigin::Unique(definition) = reaching.origin_at(function, local, point) else {
+        return None;
+    };
+    Some((definition, reaching.definition_rvalue(function, definition)?))
+}
+
 fn runtime_index(
     operand: &Operand,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
     address_taken: &HashSet<LocalId>,
-    defs: &HashMap<LocalId, RuntimeLocalDef<'_>>,
+    function: &MirFunction,
+    reaching: &ReachingDefinitionAnalysis,
     boundary: RuntimeBoundary,
-    dom: &DominatorTree,
     visiting: &mut HashSet<LocalId>,
 ) -> Option<RuntimeIndex> {
     let Operand::Copy(place) = operand else {
@@ -1089,78 +1060,99 @@ fn runtime_index(
     if !visiting.insert(*local) {
         return None;
     }
-    let result = defs.get(local).copied().and_then(|definition| {
-        if !definition_available_at(
-            AffineDefinition {
-                block: definition.block,
-                statement: definition.statement,
-            },
-            boundary.block,
-            boundary.statement,
-            dom,
-        ) {
-            return None;
-        }
-        let definition_boundary = RuntimeBoundary {
-            block: definition.block,
-            statement: definition.statement,
-        };
-        match definition.rvalue {
-            Rvalue::Use(source) => runtime_index(
-                source,
-                induction,
-                def_counts,
-                address_taken,
-                defs,
-                definition_boundary,
-                dom,
-                visiting,
-            ),
-            Rvalue::Binary {
-                op: MirBinaryOp::Mul,
-                lhs,
-                rhs,
-                ty: ScalarType::I32,
-            } => runtime_product(lhs, rhs, induction, def_counts, address_taken),
-            Rvalue::Binary {
-                op: MirBinaryOp::Add,
-                lhs,
-                rhs,
-                ty: ScalarType::I32,
-            } => runtime_sum(
-                lhs,
-                rhs,
-                induction,
-                def_counts,
-                address_taken,
-                defs,
-                definition_boundary,
-                dom,
-                visiting,
-            ),
-            Rvalue::Binary { .. }
-            | Rvalue::Unary { .. }
-            | Rvalue::Cast { .. }
-            | Rvalue::AddressOf(_)
-            | Rvalue::Load(_) => None,
-        }
-    });
+    let result = reaching_local_rvalue_at_point(function, reaching, *local, boundary).and_then(
+        |(definition, rvalue)| {
+            let DefLocation::Statement {
+                block: definition_block,
+                statement: definition_statement,
+            } = definition.location
+            else {
+                return None;
+            };
+            let definition_boundary = RuntimeBoundary {
+                block: definition_block,
+                statement: definition_statement,
+            };
+            match rvalue {
+                Rvalue::Use(source) => runtime_index(
+                    source,
+                    induction,
+                    def_counts,
+                    address_taken,
+                    function,
+                    reaching,
+                    definition_boundary,
+                    visiting,
+                ),
+                Rvalue::Binary {
+                    op: MirBinaryOp::Mul,
+                    lhs,
+                    rhs,
+                    ty: ScalarType::I32,
+                } => runtime_product_at(
+                    lhs,
+                    rhs,
+                    induction,
+                    def_counts,
+                    address_taken,
+                    function,
+                    reaching,
+                    definition_boundary,
+                ),
+                Rvalue::Binary {
+                    op: MirBinaryOp::Add,
+                    lhs,
+                    rhs,
+                    ty: ScalarType::I32,
+                } => runtime_sum(
+                    lhs,
+                    rhs,
+                    induction,
+                    def_counts,
+                    address_taken,
+                    function,
+                    reaching,
+                    definition_boundary,
+                    visiting,
+                ),
+                Rvalue::Binary { .. }
+                | Rvalue::Unary { .. }
+                | Rvalue::Cast { .. }
+                | Rvalue::AddressOf(_)
+                | Rvalue::Load(_) => None,
+            }
+        },
+    );
     visiting.remove(local);
     result
 }
 
-fn runtime_product(
+fn runtime_product_at(
     lhs: &Operand,
     rhs: &Operand,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
     address_taken: &HashSet<LocalId>,
+    function: &MirFunction,
+    reaching: &ReachingDefinitionAnalysis,
+    boundary: RuntimeBoundary,
 ) -> Option<RuntimeIndex> {
-    let scale = if operand_is_local(lhs, induction)
-        && runtime_operand_is_invariant(rhs, induction, def_counts, address_taken)
+    let scale = if runtime_operand_is_induction_at(
+        lhs,
+        induction,
+        function,
+        reaching,
+        boundary,
+    ) && runtime_operand_is_invariant(rhs, induction, def_counts, address_taken)
     {
         rhs
-    } else if operand_is_local(rhs, induction)
+    } else if runtime_operand_is_induction_at(
+        rhs,
+        induction,
+        function,
+        reaching,
+        boundary,
+    )
         && runtime_operand_is_invariant(lhs, induction, def_counts, address_taken)
     {
         lhs
@@ -1173,15 +1165,48 @@ fn runtime_product(
     })
 }
 
+fn runtime_operand_is_induction_at(
+    operand: &Operand,
+    induction: LocalId,
+    function: &MirFunction,
+    reaching: &ReachingDefinitionAnalysis,
+    boundary: RuntimeBoundary,
+) -> bool {
+    let Operand::Copy(place) = operand else {
+        return false;
+    };
+    let Place::Local(local) = place.as_ref() else {
+        return false;
+    };
+    if *local == induction {
+        return true;
+    }
+    let Some((definition, rvalue)) =
+        reaching_local_rvalue_at_point(function, reaching, *local, boundary)
+    else {
+        return false;
+    };
+    let DefLocation::Statement { block, statement } = definition.location else {
+        return false;
+    };
+    matches!(rvalue, Rvalue::Use(source) if runtime_operand_is_induction_at(
+        source,
+        induction,
+        function,
+        reaching,
+        RuntimeBoundary { block, statement },
+    ))
+}
+
 fn runtime_sum(
     lhs: &Operand,
     rhs: &Operand,
     induction: LocalId,
     def_counts: &HashMap<LocalId, usize>,
     address_taken: &HashSet<LocalId>,
-    defs: &HashMap<LocalId, RuntimeLocalDef<'_>>,
+    function: &MirFunction,
+    reaching: &ReachingDefinitionAnalysis,
     boundary: RuntimeBoundary,
-    dom: &DominatorTree,
     visiting: &mut HashSet<LocalId>,
 ) -> Option<RuntimeIndex> {
     let lhs_index = runtime_index(
@@ -1189,9 +1214,9 @@ fn runtime_sum(
         induction,
         def_counts,
         address_taken,
-        defs,
+        function,
+        reaching,
         boundary,
-        dom,
         visiting,
     );
     let rhs_index = runtime_index(
@@ -1199,9 +1224,9 @@ fn runtime_sum(
         induction,
         def_counts,
         address_taken,
-        defs,
+        function,
+        reaching,
         boundary,
-        dom,
         visiting,
     );
     match (lhs_index, rhs_index) {
@@ -1265,10 +1290,6 @@ fn interval_product(lhs: (i128, i128), rhs: (i128, i128)) -> (i128, i128) {
         max = max.max(value);
     }
     (min, max)
-}
-
-fn operand_is_local(operand: &Operand, local: LocalId) -> bool {
-    matches!(operand, Operand::Copy(place) if place.as_ref() == &Place::Local(local))
 }
 
 fn runtime_operand_is_invariant(

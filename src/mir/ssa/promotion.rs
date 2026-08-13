@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::mir::analysis::{Cfg, DominatorTree};
-use crate::mir::core::visit::{
-    operand_value_uses_local, place_value_uses_local, statement_reads_local, terminator_reads_local,
+use crate::mir::analysis::alias::AliasFacts;
+use crate::mir::analysis::reaching_definition::{
+    DefLocation, ReachingDefinitionAnalysis, ReachingOrigin,
 };
-use crate::mir::{
-    BasicBlockId, LocalId, MirFunction, MirType, Operand, Place, Rvalue, Statement, Terminator,
-};
+use crate::mir::analysis::Cfg;
+use crate::mir::core::visit::{operand_value_uses_local, place_value_uses_local};
+use crate::mir::{LocalId, MirFunction, MirType, Operand, Place, Rvalue, Statement, Terminator};
 
 #[derive(Debug, Clone)]
 pub struct SsaLitePlan {
@@ -62,22 +62,15 @@ impl SsaLitePlan {
 type AddressFacts = (
     HashSet<LocalId>,
     HashMap<LocalId, usize>,
-    HashMap<LocalId, Vec<ScalarAliasDef>>,
+    HashMap<LocalId, HashMap<LocalId, usize>>,
 );
-
-#[derive(Debug, Clone, Copy)]
-struct ScalarAliasDef {
-    target: LocalId,
-    block: BasicBlockId,
-    statement: usize,
-}
 
 fn collect_address_facts(function: &MirFunction) -> AddressFacts {
     let mut address_taken = HashSet::<LocalId>::new();
     let mut address_counts = HashMap::<LocalId, usize>::new();
-    let mut alias_defs = HashMap::<LocalId, Vec<ScalarAliasDef>>::new();
-    for (block_id, block) in function.blocks.iter() {
-        for (statement_index, statement) in block.statements.iter().enumerate() {
+    let mut alias_defs = HashMap::<LocalId, HashMap<LocalId, usize>>::new();
+    for (_, block) in function.blocks.iter() {
+        for statement in &block.statements {
             let Statement::Assign {
                 place,
                 rvalue: Rvalue::AddressOf(addressed),
@@ -106,11 +99,9 @@ fn collect_address_facts(function: &MirFunction) -> AddressFacts {
                 alias_defs
                     .entry(*pointer)
                     .or_default()
-                    .push(ScalarAliasDef {
-                        target: *target,
-                        block: block_id,
-                        statement: statement_index,
-                    });
+                    .entry(*target)
+                    .and_modify(|count| *count = count.saturating_add(1))
+                    .or_insert(1);
             }
         }
     }
@@ -120,14 +111,15 @@ fn collect_address_facts(function: &MirFunction) -> AddressFacts {
 fn non_escaping_scalar_address_aliases(
     function: &MirFunction,
     address_counts: &HashMap<LocalId, usize>,
-    alias_defs: HashMap<LocalId, Vec<ScalarAliasDef>>,
+    alias_defs: HashMap<LocalId, HashMap<LocalId, usize>>,
 ) -> HashMap<LocalId, LocalId> {
     let cfg = Cfg::new(function);
-    let dominators = DominatorTree::new(function, &cfg);
+    let alias = AliasFacts::new(function);
+    let reaching = ReachingDefinitionAnalysis::new(function, &cfg, &alias);
     let mut valid_aliases = Vec::<(LocalId, LocalId)>::new();
     let mut valid_counts = HashMap::<LocalId, usize>::new();
-    for (pointer, definitions) in alias_defs {
-        let [definition] = definitions.as_slice() else {
+    for (pointer, target_counts) in alias_defs {
+        let Some((target, definition_count)) = single_alias_target(&target_counts) else {
             continue;
         };
         // A parameter has an independently valid entry provenance before any
@@ -141,16 +133,15 @@ fn non_escaping_scalar_address_aliases(
         {
             continue;
         }
-        let target = definition.target;
-        // The alias substitution is legal only when every dereference reaches
-        // the one admitted `pointer = &target` definition.  A unique syntactic
-        // definition alone is insufficient because a local can be read before
-        // that definition or along a path that bypasses it.
+        // The alias substitution is legal only when every actual pointer value
+        // use reaches a statement definition assigning this same target.
+        // Reaching-definition rejects entry provenance, call destinations,
+        // indirect clobbers, and CFG joins that bypass or merge definitions.
         if alias_uses_do_not_escape(function, pointer, target)
-            && alias_definition_dominates_reads(function, &dominators, pointer, *definition)
+            && alias_uses_reach_scalar_address_target(function, &reaching, pointer, target)
         {
             valid_aliases.push((pointer, target));
-            *valid_counts.entry(target).or_default() += 1;
+            *valid_counts.entry(target).or_default() += definition_count;
         }
     }
 
@@ -160,45 +151,35 @@ fn non_escaping_scalar_address_aliases(
         .collect()
 }
 
-fn alias_definition_dominates_reads(
-    function: &MirFunction,
-    dominators: &DominatorTree,
-    pointer: LocalId,
-    definition: ScalarAliasDef,
-) -> bool {
-    function.blocks.iter().all(|(block_id, block)| {
-        let statements_are_dominated =
-            block
-                .statements
-                .iter()
-                .enumerate()
-                .all(|(statement_index, statement)| {
-                    !statement_reads_local(statement, pointer)
-                        || definition_dominates_statement(
-                            dominators,
-                            definition,
-                            block_id,
-                            statement_index,
-                        )
-                });
-        let terminator_is_dominated = !terminator_reads_local(&block.terminator, pointer)
-            || definition.block == block_id
-            || dominators.dominates(definition.block, block_id);
-        statements_are_dominated && terminator_is_dominated
-    })
+fn single_alias_target(target_counts: &HashMap<LocalId, usize>) -> Option<(LocalId, usize)> {
+    let mut targets = target_counts.iter();
+    let (target, count) = targets.next()?;
+    targets.next().is_none().then_some((*target, *count))
 }
 
-fn definition_dominates_statement(
-    dominators: &DominatorTree,
-    definition: ScalarAliasDef,
-    block: BasicBlockId,
-    statement: usize,
+fn alias_uses_reach_scalar_address_target(
+    function: &MirFunction,
+    reaching: &ReachingDefinitionAnalysis,
+    pointer: LocalId,
+    target: LocalId,
 ) -> bool {
-    if definition.block == block {
-        definition.statement < statement
-    } else {
-        dominators.dominates(definition.block, block)
-    }
+    reaching
+        .value_use_points(pointer)
+        .iter()
+        .copied()
+        .all(|point| match reaching.origin_at(function, pointer, point) {
+            ReachingOrigin::Unique(definition) => {
+                matches!(definition.location, DefLocation::Statement { .. })
+                    && matches!(
+                        reaching.definition_rvalue(function, definition),
+                        Some(Rvalue::AddressOf(Place::Local(addressed))) if *addressed == target
+                    )
+            }
+            ReachingOrigin::EntryParam(_)
+            | ReachingOrigin::InitialZero(_)
+            | ReachingOrigin::Conflict
+            | ReachingOrigin::Unknown(_) => false,
+        })
 }
 
 fn alias_uses_do_not_escape(function: &MirFunction, pointer: LocalId, target: LocalId) -> bool {
