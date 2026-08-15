@@ -442,6 +442,60 @@ class FuzzRunnerTests(unittest.TestCase):
         self.assertFalse((artifact / "gcc").exists())
         self.assertTrue((artifact / "unsupported-generator-shape.txt").is_file())
 
+    def test_yarpgen_single_self_contained_source_runs_differential(self) -> None:
+        self.write_fake_host_compilers()
+        yarpgen = self.root / "fake-yarpgen.py"
+        yarpgen.write_text(
+            textwrap.dedent(
+                """\
+                #!/usr/bin/env python3
+                import sys
+                from pathlib import Path
+
+                out = Path(sys.argv[sys.argv.index("-o") + 1])
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "driver.c").write_text("int main(void){return 0;}\\n", encoding="utf-8")
+                """
+            ),
+            encoding="utf-8",
+        )
+        yarpgen.chmod(0o755)
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "nightly",
+                    "generator": "yarpgen",
+                    "case": "",
+                    "seed": "78",
+                    "profile": "common-c",
+                    "features": "",
+                    "modes": "differential",
+                    "expect": "accept",
+                    "options": "",
+                }
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+            env=self.tool_env({"YARPGEN": str(yarpgen)}),
+        )
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        rows = self.rows(out)
+        self.assertEqual("PASS", rows[0]["status"])
+        self.assertEqual("none", rows[0]["class"])
+        artifact = Path(ROOT, rows[0]["artifact_dir"])
+        self.assertTrue((artifact / "gcc").is_dir())
+        self.assertTrue((artifact / "starlight").is_dir())
+
     def test_csmith_with_runtime_include_skips_helper_required_bundle_before_reference(self) -> None:
         csmith = self.root / "fake-csmith.py"
         csmith.write_text(
@@ -804,6 +858,49 @@ class FuzzRunnerTests(unittest.TestCase):
             ),
             "weekly manifest must include a deterministic reducer-smoke failure",
         )
+
+    def test_checked_in_weekly_manifest_parses_missing_optional_cells(self) -> None:
+        compiler = self.root / "weekly-compiler.py"
+        compiler.write_text(
+            textwrap.dedent(
+                """\
+                #!/usr/bin/env python3
+                import sys
+                from pathlib import Path
+
+                source = Path(sys.argv[1])
+                output = Path(sys.argv[sys.argv.index("-o") + 1])
+                text = source.read_text(encoding="utf-8")
+                if "case 1:" in text or "typedef int I" in text:
+                    print("synthetic compile failure", file=sys.stderr)
+                    sys.exit(1)
+                output.write_text(text, encoding="utf-8")
+                """
+            ),
+            encoding="utf-8",
+        )
+        compiler.chmod(0o755)
+        creduce = self.root / "fake-creduce.py"
+        creduce.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        creduce.chmod(0o755)
+        out = self.root / "weekly-out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(ROOT / "fuzz" / "manifests" / "weekly.tsv"),
+            "--out",
+            str(out),
+            "--compiler",
+            str(compiler),
+            env={"CSMITH": "definitely-missing-csmith", "CREDUCE": str(creduce)},
+        )
+
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        rows = self.rows(out)
+        self.assertEqual(["generate", "hir", "hir", "reduce"], [row["mode"] for row in rows])
+        self.assertEqual("PASS", rows[-1]["status"])
 
 
 if __name__ == "__main__":

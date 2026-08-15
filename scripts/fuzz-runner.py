@@ -108,7 +108,7 @@ def read_manifest(path: Path) -> list[ManifestCase]:
             )
             if not modes:
                 raise FuzzError(f"invalid manifest row {index}: modes are required")
-            options = tuple(shlex.split(row.get("options", "")))
+            options = tuple(shlex.split(row.get("options") or ""))
             rows.append(
                 ManifestCase(
                     stage=stage,
@@ -459,7 +459,7 @@ def yarpgen_bundle(gen_dir: Path) -> SourceBundle | None:
         return None
     driver_names = {"driver.c", "driver.cpp", "main.c", "main.cpp"}
     primary = next((source for source in sources if source.name in driver_names), sources[0])
-    include_dirs = tuple(sorted({source.parent for source in sources} | {path.parent for path in gen_dir.glob("*.h")}))
+    include_dirs = tuple(sorted({path.parent for path in gen_dir.glob("*.h")}))
     return SourceBundle(primary=primary, sources=sources, include_dirs=include_dirs)
 
 
