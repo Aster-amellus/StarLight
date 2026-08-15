@@ -22,6 +22,34 @@ pub enum TypeDef {
     Pointer(TypeId),
     Array { element: TypeId, len: ArrayLen },
     Function { ret: TypeId, params: FunctionParams },
+    Record(RecordType),
+    Enum(EnumType),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RecordKind {
+    Struct,
+    Union,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RecordType {
+    pub kind: RecordKind,
+    pub tag: Option<String>,
+    pub fields: Option<Vec<RecordField>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RecordField {
+    pub name: String,
+    pub ty: TypeId,
+    pub bit_width: Option<u8>,
+    pub anonymous: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EnumType {
+    pub tag: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -154,6 +182,19 @@ impl TypeContext {
         })
     }
 
+    pub fn record(
+        &mut self,
+        kind: RecordKind,
+        tag: Option<String>,
+        fields: Option<Vec<RecordField>>,
+    ) -> Result<TypeId, TypeContextError> {
+        self.intern(TypeDef::Record(RecordType { kind, tag, fields }))
+    }
+
+    pub fn enum_type(&mut self, tag: Option<String>) -> Result<TypeId, TypeContextError> {
+        self.intern(TypeDef::Enum(EnumType { tag }))
+    }
+
     pub fn typedef_alias(&self, aliased: TypeId) -> Result<TypeId, TypeContextError> {
         self.validate_type_id(aliased)?;
         Ok(aliased)
@@ -208,6 +249,20 @@ impl TypeContext {
                 f.write_str(" -> ")?;
                 self.fmt_type(*ret, f)
             }
+            Ok(TypeDef::Record(record)) => {
+                let keyword = match record.kind {
+                    RecordKind::Struct => "struct",
+                    RecordKind::Union => "union",
+                };
+                match &record.tag {
+                    Some(tag) => write!(f, "{keyword} {tag}"),
+                    None => write!(f, "{keyword} <anonymous>"),
+                }
+            }
+            Ok(TypeDef::Enum(enumeration)) => match &enumeration.tag {
+                Some(tag) => write!(f, "enum {tag}"),
+                None => f.write_str("enum <anonymous>"),
+            },
             Err(_) => f.write_str("<invalid-type>"),
         }
     }
@@ -229,9 +284,17 @@ impl TypeContext {
                     }
                 }
             }
+            TypeDef::Record(record) => {
+                if let Some(fields) = &record.fields {
+                    for field in fields {
+                        self.validate_type_id(field.ty)?;
+                    }
+                }
+                Ok(())
+            }
+            TypeDef::Enum(_) => Ok(()),
         }
     }
-
     fn validate_type_id(&self, id: TypeId) -> Result<(), TypeContextError> {
         if id.context != self.context {
             return Err(TypeContextError::InvalidType);
@@ -268,6 +331,29 @@ impl std::error::Error for TypeContextError {}
 pub struct ObjectLayout {
     pub size: u64,
     pub align: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldLayout {
+    pub name: String,
+    pub ty: TypeId,
+    pub offset: u64,
+    pub layout: ObjectLayout,
+    pub bit_field: Option<BitFieldLayout>,
+    pub flexible_array_member: bool,
+    pub anonymous: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BitFieldLayout {
+    pub bit_offset: u8,
+    pub bit_width: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordLayout {
+    pub object: ObjectLayout,
+    pub fields: Vec<FieldLayout>,
 }
 
 impl From<(u64, u64)> for ObjectLayout {
@@ -347,12 +433,194 @@ impl DataLayout {
                     align: element.align,
                 })
             }
+            Ok(TypeDef::Enum(_)) => Ok(ObjectLayout {
+                size: self.scalar_size,
+                align: self.scalar_align,
+            }),
+            Ok(TypeDef::Record(_)) => Ok(self.record_layout(context, id)?.object),
             Ok(TypeDef::Void | TypeDef::Function { .. }) => Err(TypeLayoutError::NotObject {
                 ty: context.display(id).to_string(),
             }),
             Err(_) => Err(TypeLayoutError::InvalidType),
         }
     }
+
+    pub fn record_layout(
+        self,
+        context: &TypeContext,
+        id: TypeId,
+    ) -> Result<RecordLayout, TypeLayoutError> {
+        let record = match context.def(id) {
+            Ok(TypeDef::Record(record)) => record,
+            Ok(_) => {
+                return Err(TypeLayoutError::NotObject {
+                    ty: context.display(id).to_string(),
+                });
+            }
+            Err(_) => return Err(TypeLayoutError::InvalidType),
+        };
+        let Some(fields) = &record.fields else {
+            return Err(TypeLayoutError::IncompleteObject {
+                ty: context.display(id).to_string(),
+            });
+        };
+        let mut out = Vec::new();
+        let mut size = 0u64;
+        let mut align = 1u64;
+        match record.kind {
+            RecordKind::Struct => {
+                let mut bit_unit_start = None::<u64>;
+                let mut bit_unit_used = 0u8;
+                for (index, field) in fields.iter().enumerate() {
+                    if let Some(bit_width) = field.bit_width {
+                        if !matches!(context.def(field.ty), Ok(TypeDef::I32 | TypeDef::Enum(_))) {
+                            return Err(TypeLayoutError::NotObject {
+                                ty: context.display(field.ty).to_string(),
+                            });
+                        }
+                        let layout = ObjectLayout { size: 4, align: 4 };
+                        align = align.max(layout.align);
+                        let fits_current = bit_unit_start.is_some()
+                            && u16::from(bit_unit_used) + u16::from(bit_width) <= 32;
+                        if !fits_current {
+                            size = align_to(size, layout.align)?;
+                            bit_unit_start = Some(size);
+                            bit_unit_used = 0;
+                            size = size
+                                .checked_add(layout.size)
+                                .ok_or(TypeLayoutError::SizeOverflow)?;
+                        }
+                        let offset = bit_unit_start.ok_or(TypeLayoutError::InvalidType)?;
+                        let bit_offset = bit_unit_used;
+                        bit_unit_used = bit_unit_used
+                            .checked_add(bit_width)
+                            .ok_or(TypeLayoutError::SizeOverflow)?;
+                        out.push(FieldLayout {
+                            name: field.name.clone(),
+                            ty: field.ty,
+                            offset,
+                            layout,
+                            bit_field: Some(BitFieldLayout {
+                                bit_offset,
+                                bit_width,
+                            }),
+                            flexible_array_member: false,
+                            anonymous: field.anonymous,
+                        });
+                        continue;
+                    }
+                    bit_unit_start = None;
+                    bit_unit_used = 0;
+                    let flexible_array_member = is_flexible_array_member(context, field.ty);
+                    let layout = if flexible_array_member {
+                        let TypeDef::Array { element, .. } = context
+                            .def(field.ty)
+                            .map_err(|_| TypeLayoutError::InvalidType)?
+                        else {
+                            return Err(TypeLayoutError::InvalidType);
+                        };
+                        let element = self.object_layout(context, *element)?;
+                        ObjectLayout {
+                            size: 0,
+                            align: element.align,
+                        }
+                    } else {
+                        self.object_layout(context, field.ty)?
+                    };
+                    let offset = align_to(size, layout.align)?;
+                    if flexible_array_member && index + 1 != fields.len() {
+                        return Err(TypeLayoutError::IncompleteObject {
+                            ty: context.display(field.ty).to_string(),
+                        });
+                    }
+                    size = offset
+                        .checked_add(layout.size)
+                        .ok_or(TypeLayoutError::SizeOverflow)?;
+                    align = align.max(layout.align);
+                    out.push(FieldLayout {
+                        name: field.name.clone(),
+                        ty: field.ty,
+                        offset,
+                        layout,
+                        bit_field: None,
+                        flexible_array_member,
+                        anonymous: field.anonymous,
+                    });
+                }
+                size = align_to(size, align)?;
+            }
+            RecordKind::Union => {
+                for field in fields {
+                    if let Some(bit_width) = field.bit_width {
+                        if !matches!(context.def(field.ty), Ok(TypeDef::I32 | TypeDef::Enum(_))) {
+                            return Err(TypeLayoutError::NotObject {
+                                ty: context.display(field.ty).to_string(),
+                            });
+                        }
+                        let layout = ObjectLayout { size: 4, align: 4 };
+                        size = size.max(layout.size);
+                        align = align.max(layout.align);
+                        out.push(FieldLayout {
+                            name: field.name.clone(),
+                            ty: field.ty,
+                            offset: 0,
+                            layout,
+                            bit_field: Some(BitFieldLayout {
+                                bit_offset: 0,
+                                bit_width,
+                            }),
+                            flexible_array_member: false,
+                            anonymous: field.anonymous,
+                        });
+                        continue;
+                    }
+                    if is_flexible_array_member(context, field.ty) {
+                        return Err(TypeLayoutError::IncompleteObject {
+                            ty: context.display(field.ty).to_string(),
+                        });
+                    }
+                    let layout = self.object_layout(context, field.ty)?;
+                    size = size.max(layout.size);
+                    align = align.max(layout.align);
+                    out.push(FieldLayout {
+                        name: field.name.clone(),
+                        ty: field.ty,
+                        offset: 0,
+                        layout,
+                        bit_field: None,
+                        flexible_array_member: false,
+                        anonymous: field.anonymous,
+                    });
+                }
+                size = align_to(size, align)?;
+            }
+        }
+        Ok(RecordLayout {
+            object: ObjectLayout { size, align },
+            fields: out,
+        })
+    }
+}
+
+fn is_flexible_array_member(context: &TypeContext, ty: TypeId) -> bool {
+    matches!(
+        context.def(ty),
+        Ok(TypeDef::Array {
+            len: ArrayLen::Incomplete,
+            ..
+        })
+    )
+}
+
+fn align_to(value: u64, align: u64) -> Result<u64, TypeLayoutError> {
+    if align <= 1 {
+        return Ok(value);
+    }
+    let add = align.checked_sub(1).ok_or(TypeLayoutError::SizeOverflow)?;
+    let rounded = value
+        .checked_add(add)
+        .ok_or(TypeLayoutError::SizeOverflow)?;
+    Ok(rounded / align * align)
 }
 
 impl Default for DataLayout {

@@ -5,8 +5,8 @@ use crate::error::CompileError;
 use crate::hir::symbol::{FunctionSig, Symbol, SymbolId, SymbolKind};
 use crate::hir::tree::{
     HirBinaryOp, HirBlock, HirBlockItem, HirDecl, HirExpr, HirExprKind, HirForInit, HirFunction,
-    HirInit, HirPlace, HirProgram, HirStmt, HirSwitchArm, HirSwitchLabel, HirUnaryOp, HirUpdateOp,
-    PlaceType,
+    HirInit, HirPlace, HirPlaceProjection, HirProgram, HirStmt, HirSwitchArm, HirSwitchLabel,
+    HirUnaryOp, HirUpdateOp, PlaceType,
 };
 use crate::hir::types::{ConstValue, HirType, ScalarType, ValueType, product_or_one};
 use crate::mir::tree::{
@@ -615,6 +615,15 @@ impl<'a> FunctionBuilder<'a> {
         let scalar = ty
             .scalar()
             .ok_or_else(|| CompileError::new("assignment expression must be scalar"))?;
+        if let Some(bit_field) = place_bit_field(target) {
+            let value = self.lower_expr(value)?.operand;
+            let stored = self.materialize_operand(value, scalar)?;
+            self.assign_bit_field(target, stored.clone(), bit_field)?;
+            return Ok(TypedOperand {
+                operand: stored,
+                ty,
+            });
+        }
         let target = self.lower_place(target)?;
         let value = self.lower_expr(value)?.operand;
         let stored = self.materialize_operand(value, scalar)?;
@@ -639,6 +648,11 @@ impl<'a> FunctionBuilder<'a> {
         let target_ty = result_ty
             .scalar()
             .ok_or_else(|| CompileError::new("compound assignment result must be scalar"))?;
+        if place_bit_field(target).is_some() {
+            return Err(CompileError::new(
+                "compound assignment to bit-field is not supported in the current CommonC ABI",
+            ));
+        }
         let target = self.lower_place_for_write(target)?;
         let old = self.materialize_operand(Operand::Copy(Box::new(target.clone())), target_ty)?;
         let old = self.cast_operand(old, target_ty, operation_ty)?;
@@ -676,6 +690,11 @@ impl<'a> FunctionBuilder<'a> {
         let scalar = ty
             .scalar()
             .ok_or_else(|| CompileError::new("update expression must be scalar"))?;
+        if place_bit_field(target).is_some() {
+            return Err(CompileError::new(
+                "increment/decrement of bit-field is not supported in the current CommonC ABI",
+            ));
+        }
         let target = self.lower_place_for_write(target)?;
         let old = self.materialize_operand(Operand::Copy(Box::new(target.clone())), scalar)?;
         let one = match scalar {
@@ -745,6 +764,9 @@ impl<'a> FunctionBuilder<'a> {
         hir_place: &HirPlace,
         ty: ValueType,
     ) -> Result<TypedOperand, CompileError> {
+        if let Some(bit_field) = place_bit_field(hir_place) {
+            return self.lower_bit_field_expr(hir_place, ty, bit_field);
+        }
         let place = self.lower_place(hir_place)?;
         match &hir_place.result {
             PlaceType::Scalar(_) => Ok(TypedOperand {
@@ -761,7 +783,8 @@ impl<'a> FunctionBuilder<'a> {
             }
             PlaceType::Pointer { .. } => {
                 let symbol = self.symbol(hir_place.base)?;
-                if hir_place.indices.is_empty() && matches!(symbol.ty, HirType::Pointer { .. }) {
+                if hir_place.projections.is_empty() && matches!(symbol.ty, HirType::Pointer { .. })
+                {
                     Ok(TypedOperand {
                         operand: Operand::Copy(Box::new(place)),
                         ty,
@@ -775,6 +798,13 @@ impl<'a> FunctionBuilder<'a> {
                     Ok(self.copy_local(local, ty))
                 }
             }
+            PlaceType::CommonCPointer { .. } => Ok(TypedOperand {
+                operand: Operand::Copy(Box::new(place)),
+                ty,
+            }),
+            PlaceType::CommonCObject { .. } => Err(CompileError::new(
+                "CommonC aggregate value use requires psABI lowering and is not supported",
+            )),
         }
     }
 
@@ -931,27 +961,174 @@ impl<'a> FunctionBuilder<'a> {
         stabilize_indices: bool,
     ) -> Result<Place, CompileError> {
         let symbol = self.symbol(place.base)?.clone();
-        let mut out = self.base_place(&symbol, !place.indices.is_empty())?;
-        let strides = index_strides(&symbol, place.indices.len());
-        for (index, stride) in place.indices.iter().zip(strides.iter().copied()) {
-            let value = self.lower_expr(index)?;
-            let operand = value.operand;
-            let value = if stabilize_indices && !matches!(&operand, Operand::Const(_)) {
-                let scalar = value.ty.scalar().ok_or_else(|| {
-                    CompileError::new("internal error: array index must be scalar")
-                })?;
-                self.materialize_operand(operand, scalar)?
-            } else {
-                operand
-            };
-            out = Place::Index {
-                base: Box::new(out),
-                index: value,
-                stride,
-                element: place_element(&symbol)?,
-            };
+        let mut out = self.base_place(&symbol, !place.projections.is_empty())?;
+        for projection in &place.projections {
+            match projection {
+                HirPlaceProjection::Index {
+                    index,
+                    stride,
+                    result,
+                } => {
+                    let value = self.lower_expr(index)?;
+                    let operand = value.operand;
+                    let value = if stabilize_indices && !matches!(&operand, Operand::Const(_)) {
+                        let scalar = value.ty.scalar().ok_or_else(|| {
+                            CompileError::new("internal error: array index must be scalar")
+                        })?;
+                        self.materialize_operand(operand, scalar)?
+                    } else {
+                        operand
+                    };
+                    out = Place::Index {
+                        base: Box::new(out),
+                        index: value,
+                        stride: *stride,
+                        element: place_type_element(result).unwrap_or(ScalarType::I32),
+                    };
+                }
+                HirPlaceProjection::Field { offset, result, .. } => {
+                    let element = place_type_element(result).unwrap_or(ScalarType::I32);
+                    let word_offset = i32::try_from(*offset / 4).map_err(|_| {
+                        CompileError::new("CommonC field offset overflows MIR index")
+                    })?;
+                    if *offset % 4 != 0 {
+                        return Err(CompileError::new(
+                            "CommonC field offset is not representable by scalar MIR places",
+                        ));
+                    }
+                    out = Place::Index {
+                        base: Box::new(out),
+                        index: Operand::Const(ConstValue::I32(word_offset)),
+                        stride: 1,
+                        element,
+                    };
+                }
+                HirPlaceProjection::DerefField { offset, result, .. } => {
+                    let element = place_type_element(result).unwrap_or(ScalarType::I32);
+                    let word_offset = i32::try_from(*offset / 4).map_err(|_| {
+                        CompileError::new("CommonC field offset overflows MIR index")
+                    })?;
+                    if *offset % 4 != 0 {
+                        return Err(CompileError::new(
+                            "CommonC field offset is not representable by scalar MIR places",
+                        ));
+                    }
+                    out = Place::Index {
+                        base: Box::new(out),
+                        index: Operand::Const(ConstValue::I32(word_offset)),
+                        stride: 1,
+                        element,
+                    };
+                }
+            }
         }
         Ok(out)
+    }
+
+    fn lower_bit_field_expr(
+        &mut self,
+        hir_place: &HirPlace,
+        ty: ValueType,
+        bit_field: crate::hir::BitFieldLayout,
+    ) -> Result<TypedOperand, CompileError> {
+        let scalar = ty
+            .scalar()
+            .ok_or_else(|| CompileError::new("bit-field expression must be scalar"))?;
+        if scalar != ScalarType::I32 {
+            return Err(CompileError::new(
+                "bit-field expression must be i32 in the current CommonC ABI",
+            ));
+        }
+        let storage = self.lower_place(hir_place)?;
+        let loaded = self.materialize_operand(Operand::Copy(Box::new(storage)), ScalarType::I32)?;
+        let shifted = self.binary_i32(
+            MirBinaryOp::Shr,
+            loaded,
+            Operand::Const(ConstValue::I32(i32::from(bit_field.bit_offset))),
+        )?;
+        let masked = self.binary_i32(
+            MirBinaryOp::BitAnd,
+            shifted,
+            Operand::Const(ConstValue::I32(bit_mask_i32(bit_field.bit_width))),
+        )?;
+        let masked = self.sign_extend_bit_field(masked, bit_field)?;
+        Ok(TypedOperand {
+            operand: masked,
+            ty,
+        })
+    }
+
+    fn assign_bit_field(
+        &mut self,
+        hir_place: &HirPlace,
+        value: Operand,
+        bit_field: crate::hir::BitFieldLayout,
+    ) -> Result<(), CompileError> {
+        let storage = self.lower_place_for_write(hir_place)?;
+        let old =
+            self.materialize_operand(Operand::Copy(Box::new(storage.clone())), ScalarType::I32)?;
+        let mask = bit_mask_i32(bit_field.bit_width);
+        let shifted_mask = mask.wrapping_shl(u32::from(bit_field.bit_offset));
+        let cleared = self.binary_i32(
+            MirBinaryOp::BitAnd,
+            old,
+            Operand::Const(ConstValue::I32(!shifted_mask)),
+        )?;
+        let narrowed = self.binary_i32(
+            MirBinaryOp::BitAnd,
+            value,
+            Operand::Const(ConstValue::I32(mask)),
+        )?;
+        let shifted = self.binary_i32(
+            MirBinaryOp::Shl,
+            narrowed,
+            Operand::Const(ConstValue::I32(i32::from(bit_field.bit_offset))),
+        )?;
+        let merged = self.binary_i32(MirBinaryOp::BitOr, cleared, shifted)?;
+        self.push_statement(Statement::Assign {
+            place: storage,
+            rvalue: Rvalue::Use(merged),
+        })
+    }
+
+    fn binary_i32(
+        &mut self,
+        op: MirBinaryOp,
+        lhs: Operand,
+        rhs: Operand,
+    ) -> Result<Operand, CompileError> {
+        let local = self.new_temp(MirType::I32);
+        self.push_statement(Statement::Assign {
+            place: Place::Local(local),
+            rvalue: Rvalue::Binary {
+                op,
+                lhs,
+                rhs,
+                ty: ScalarType::I32,
+            },
+        })?;
+        Ok(Operand::Copy(Box::new(Place::Local(local))))
+    }
+
+    fn sign_extend_bit_field(
+        &mut self,
+        value: Operand,
+        bit_field: crate::hir::BitFieldLayout,
+    ) -> Result<Operand, CompileError> {
+        if bit_field.bit_width >= 32 {
+            return Ok(value);
+        }
+        let sign_bit = 1i32.wrapping_shl(u32::from(bit_field.bit_width - 1));
+        let biased = self.binary_i32(
+            MirBinaryOp::BitXor,
+            value,
+            Operand::Const(ConstValue::I32(sign_bit)),
+        )?;
+        self.binary_i32(
+            MirBinaryOp::Sub,
+            biased,
+            Operand::Const(ConstValue::I32(sign_bit)),
+        )
     }
 
     fn base_place(&mut self, symbol: &Symbol, indexed: bool) -> Result<Place, CompileError> {
@@ -1072,47 +1249,31 @@ fn symbol_local_kind(kind: SymbolKind) -> Option<LocalKind> {
     }
 }
 
-fn place_element(symbol: &Symbol) -> Result<ScalarType, CompileError> {
-    if let HirType::Pointer { pointee } = symbol.ty {
-        return Ok(pointee);
+fn place_type_element(place: &PlaceType) -> Option<ScalarType> {
+    match place {
+        PlaceType::Scalar(scalar) => Some(*scalar),
+        PlaceType::Array(array) => Some(array.element),
+        PlaceType::Pointer { pointee, .. } => Some(*pointee),
+        PlaceType::CommonCObject { .. } | PlaceType::CommonCPointer { .. } => None,
     }
-    if let Some(array) = &symbol.array {
-        return Ok(array.element);
-    }
-    symbol
-        .ty
-        .scalar()
-        .ok_or_else(|| CompileError::new("place does not have scalar elements"))
 }
 
-fn index_strides(symbol: &Symbol, count: usize) -> Vec<usize> {
-    match symbol.ty {
-        HirType::Pointer { .. } => {
-            let dims = symbol
-                .array
-                .as_ref()
-                .map(|array| array.dims.as_slice())
-                .unwrap_or(&[]);
-            (0..count)
-                .map(|index| {
-                    if index == 0 {
-                        product_or_one(dims)
-                    } else {
-                        product_or_one(dims.get(index..).unwrap_or(&[]))
-                    }
-                })
-                .collect()
-        }
-        _ => {
-            let dims = symbol
-                .array
-                .as_ref()
-                .map(|array| array.dims.as_slice())
-                .unwrap_or(&[]);
-            (0..count)
-                .map(|index| product_or_one(dims.get(index + 1..).unwrap_or(&[])))
-                .collect()
-        }
+fn place_bit_field(place: &HirPlace) -> Option<crate::hir::BitFieldLayout> {
+    place
+        .projections
+        .last()
+        .and_then(|projection| match projection {
+            HirPlaceProjection::Field { bit_field, .. }
+            | HirPlaceProjection::DerefField { bit_field, .. } => *bit_field,
+            HirPlaceProjection::Index { .. } => None,
+        })
+}
+
+fn bit_mask_i32(width: u8) -> i32 {
+    if width >= 32 {
+        -1
+    } else {
+        ((1u32 << u32::from(width)) - 1) as i32
     }
 }
 

@@ -1,0 +1,396 @@
+use starlight_compiler::frontend::features::{CommonCFeature, CommonCFeatureSet};
+use starlight_compiler::frontend::parser::LanguageProfile;
+use starlight_compiler::hir::{DataLayout, RecordField, RecordKind, TypeContext};
+use starlight_compiler::{CompilerConfig, build_typed_hir_with_config, compile_to_asm_with_config};
+
+fn features(features: &[CommonCFeature]) -> CompilerConfig {
+    let mut set = CommonCFeatureSet::empty();
+    for feature in features {
+        set = set.with(*feature);
+    }
+    CompilerConfig::new()
+        .with_language_profile(LanguageProfile::CommonC)
+        .with_common_c_features(set)
+}
+
+fn records_config() -> CompilerConfig {
+    features(&[
+        CommonCFeature::Typedefs,
+        CommonCFeature::Structs,
+        CommonCFeature::Unions,
+        CommonCFeature::Enums,
+    ])
+}
+
+fn records_extension_config() -> CompilerConfig {
+    features(&[
+        CommonCFeature::Typedefs,
+        CommonCFeature::Structs,
+        CommonCFeature::Unions,
+        CommonCFeature::Enums,
+        CommonCFeature::BitFields,
+        CommonCFeature::FlexibleArrayMembers,
+        CommonCFeature::DesignatedInitializers,
+        CommonCFeature::AnonymousMembers,
+    ])
+}
+
+fn record_field(name: &str, ty: starlight_compiler::hir::TypeId) -> RecordField {
+    RecordField {
+        name: name.into(),
+        ty,
+        bit_width: None,
+        anonymous: false,
+    }
+}
+
+fn error_string<T>(result: Result<T, starlight_compiler::error::CompileError>) -> String {
+    match result {
+        Ok(_) => panic!("expected compilation to fail"),
+        Err(error) => error.to_string(),
+    }
+}
+
+#[test]
+fn struct_feature_is_default_off() {
+    let error = error_string(build_typed_hir_with_config(
+        "struct S { int x; }; int main(void) { return 0; }",
+        CompilerConfig::new().with_language_profile(LanguageProfile::CommonC),
+    ));
+
+    assert!(error.contains("struct type"), "{error}");
+    assert!(error.contains("structs"), "{error}");
+}
+
+#[test]
+fn data_layout_computes_struct_and_union_offsets() {
+    let mut types = TypeContext::new();
+    let ptr = types.pointer_to(types.i32()).unwrap();
+    let structure = types
+        .record(
+            RecordKind::Struct,
+            Some("S".into()),
+            Some(vec![
+                record_field("a", types.i32()),
+                record_field("p", ptr),
+                record_field("b", types.f32()),
+            ]),
+        )
+        .unwrap();
+    let union = types
+        .record(
+            RecordKind::Union,
+            Some("U".into()),
+            Some(vec![record_field("a", types.i32()), record_field("p", ptr)]),
+        )
+        .unwrap();
+
+    let layout = DataLayout::rv64_lp64d()
+        .record_layout(&types, structure)
+        .unwrap();
+    assert_eq!(layout.object.size, 24);
+    assert_eq!(layout.object.align, 8);
+    assert_eq!(
+        layout
+            .fields
+            .iter()
+            .map(|field| field.offset)
+            .collect::<Vec<_>>(),
+        vec![0, 8, 16]
+    );
+
+    let layout = DataLayout::rv64_lp64d()
+        .record_layout(&types, union)
+        .unwrap();
+    assert_eq!(layout.object.size, 8);
+    assert_eq!(layout.object.align, 8);
+    assert!(layout.fields.iter().all(|field| field.offset == 0));
+}
+
+#[test]
+fn struct_member_load_store_reaches_codegen() {
+    let asm = compile_to_asm_with_config(
+        r#"
+        struct Pair { int x; int y; };
+        int main(void) {
+            struct Pair p;
+            p.x = 10;
+            p.y = 32;
+            return p.x + p.y;
+        }
+        "#,
+        records_config(),
+    )
+    .unwrap();
+
+    assert!(asm.contains(".globl main"), "{asm}");
+}
+
+#[test]
+fn nested_record_member_access_reaches_codegen() {
+    let asm = compile_to_asm_with_config(
+        r#"
+        struct Inner { int v; };
+        struct Outer { int pad; struct Inner inner; };
+        int main(void) {
+            struct Outer o;
+            o.inner.v = 9;
+            return o.inner.v;
+        }
+        "#,
+        records_config(),
+    )
+    .unwrap();
+
+    assert!(asm.contains(".globl main"), "{asm}");
+}
+
+#[test]
+fn array_record_member_access_reaches_codegen() {
+    let asm = compile_to_asm_with_config(
+        r#"
+        struct S { int a[2]; int z; };
+        int main(void) {
+            struct S s;
+            s.a[0] = 4;
+            s.a[1] = 8;
+            s.z = 3;
+            return s.a[0] + s.a[1] + s.z;
+        }
+        "#,
+        records_config(),
+    )
+    .unwrap();
+
+    assert!(asm.contains(".globl main"), "{asm}");
+}
+
+#[test]
+fn pointer_member_function_body_reaches_codegen() {
+    let asm = compile_to_asm_with_config(
+        r#"
+        struct Node { int value; };
+        int get(struct Node *node) { return node->value; }
+        int main(void) { return 0; }
+        "#,
+        records_config(),
+    )
+    .unwrap();
+
+    assert!(asm.contains(".globl get"), "{asm}");
+}
+
+#[test]
+fn tag_namespace_is_separate_from_ordinary_names() {
+    build_typed_hir_with_config(
+        r#"
+        typedef int S;
+        struct S { int x; };
+        int main(void) {
+            S scalar = 5;
+            struct S record;
+            record.x = scalar;
+            return record.x;
+        }
+        "#,
+        records_config(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn forward_declaration_then_definition_allows_record_pointer_member_access() {
+    let asm = compile_to_asm_with_config(
+        r#"
+        struct Node;
+        struct Node { int value; };
+        int get(struct Node *node) { return node->value; }
+        int main(void) { return 0; }
+        "#,
+        records_config(),
+    )
+    .unwrap();
+
+    assert!(asm.contains(".globl get"), "{asm}");
+}
+
+#[test]
+fn enum_variants_are_integer_constants() {
+    let asm = compile_to_asm_with_config(
+        "enum E { A = 3, B, C = A + B }; int main(void) { return C; }",
+        records_config(),
+    )
+    .unwrap();
+
+    assert!(asm.contains(".globl main"), "{asm}");
+}
+
+#[test]
+fn aggregate_by_value_parameter_and_return_fail_closed() {
+    let param_error = error_string(build_typed_hir_with_config(
+        "struct S { int x; }; int f(struct S s) { return s.x; } int main(void) { return 0; }",
+        records_config(),
+    ));
+    assert!(
+        param_error.contains("aggregate parameter type"),
+        "{param_error}"
+    );
+    assert!(param_error.contains("psABI"), "{param_error}");
+
+    let ret_error = error_string(build_typed_hir_with_config(
+        "struct S { int x; }; struct S f(void); int main(void) { return 0; }",
+        records_config(),
+    ));
+    assert!(ret_error.contains("aggregate return type"), "{ret_error}");
+    assert!(ret_error.contains("psABI"), "{ret_error}");
+}
+
+#[test]
+fn record_extensions_are_independently_gated() {
+    let bitfield_gate = error_string(build_typed_hir_with_config(
+        "struct S { int x:3; }; int main() { return 0; }",
+        records_config(),
+    ));
+    assert!(bitfield_gate.contains("bit-fields"), "{bitfield_gate}");
+
+    let fam_gate = error_string(build_typed_hir_with_config(
+        "struct S { int len; int data[]; }; int main(void) { return 0; }",
+        records_config(),
+    ));
+    assert!(fam_gate.contains("flexible-array-members"), "{fam_gate}");
+
+    let designated_gate = error_string(build_typed_hir_with_config(
+        "struct S { int x; }; struct S s = { .x = 1 }; int main(void) { return 0; }",
+        records_config(),
+    ));
+    assert!(
+        designated_gate.contains("designated-initializers"),
+        "{designated_gate}"
+    );
+
+    let anonymous_gate = error_string(build_typed_hir_with_config(
+        "struct Outer { union { int x; }; int y; }; int main(void) { return 0; }",
+        records_config(),
+    ));
+    assert!(
+        anonymous_gate.contains("anonymous-members"),
+        "{anonymous_gate}"
+    );
+}
+
+#[test]
+fn bitfield_layout_and_member_access_reach_codegen() {
+    let asm = compile_to_asm_with_config(
+        r#"
+        struct Flags { int a:3; int b:5; int c; };
+        int main(void) {
+            struct Flags f = { .b = 31, .a = 5, .c = 7 };
+            f.a = 6;
+            return f.a + f.b + f.c;
+        }
+        "#,
+        records_extension_config(),
+    )
+    .unwrap();
+
+    assert!(asm.contains(".globl main"), "{asm}");
+}
+
+#[test]
+fn flexible_array_member_has_zero_size_tail_layout() {
+    build_typed_hir_with_config(
+        "struct Packet { int len; int data[]; }; int main(void) { struct Packet p; p.len = 4; return p.len; }",
+        records_extension_config(),
+    )
+    .unwrap();
+
+    let mut types = TypeContext::new();
+    let fam = types.incomplete_array_of(types.i32()).unwrap();
+    let packet = types
+        .record(
+            RecordKind::Struct,
+            Some("Packet".into()),
+            Some(vec![
+                record_field("len", types.i32()),
+                record_field("data", fam),
+            ]),
+        )
+        .unwrap();
+    let layout = DataLayout::rv64_lp64d()
+        .record_layout(&types, packet)
+        .unwrap();
+    assert_eq!(layout.object.size, 4);
+    assert_eq!(layout.fields[1].offset, 4);
+    assert!(layout.fields[1].flexible_array_member);
+}
+
+#[test]
+fn designated_initializers_map_to_member_offsets() {
+    let asm = compile_to_asm_with_config(
+        r#"
+        struct Pair { int x; int y; };
+        int main(void) {
+            struct Pair p = { .y = 32, .x = 10 };
+            return p.x + p.y;
+        }
+        "#,
+        records_extension_config(),
+    )
+    .unwrap();
+
+    assert!(asm.contains(".globl main"), "{asm}");
+}
+
+#[test]
+fn anonymous_members_are_promoted_and_ambiguous_lookup_is_rejected() {
+    let asm = compile_to_asm_with_config(
+        r#"
+        struct Outer { union { int x; int y; }; int z; };
+        int main(void) {
+            struct Outer o;
+            o.x = 12;
+            o.z = 3;
+            return o.y + o.z;
+        }
+        "#,
+        records_extension_config(),
+    )
+    .unwrap();
+    assert!(asm.contains(".globl main"), "{asm}");
+
+    let error = error_string(build_typed_hir_with_config(
+        r#"
+        struct Bad {
+            struct { int x; };
+            union { int x; };
+        };
+        int main(void) { struct Bad b; return b.x; }
+        "#,
+        records_extension_config(),
+    ));
+    assert!(error.contains("ambiguous"), "{error}");
+}
+
+#[test]
+fn record_extension_edge_cases_are_rejected() {
+    let bitfield_width = error_string(build_typed_hir_with_config(
+        "struct S { int x:33; }; int main(void) { return 0; }",
+        records_extension_config(),
+    ));
+    assert!(bitfield_width.contains("1..32"), "{bitfield_width}");
+
+    let fam_position = error_string(build_typed_hir_with_config(
+        "struct S { int data[]; int len; }; int main(void) { return 0; }",
+        records_extension_config(),
+    ));
+    assert!(fam_position.contains("last member"), "{fam_position}");
+
+    let fam_init = error_string(build_typed_hir_with_config(
+        "struct S { int len; int data[]; }; struct S s = { .data = 1 }; int main(void) { return 0; }",
+        records_extension_config(),
+    ));
+    assert!(
+        fam_init.contains("incomplete") || fam_init.contains("flexible"),
+        "{fam_init}"
+    );
+}

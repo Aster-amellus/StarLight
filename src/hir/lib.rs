@@ -14,7 +14,8 @@ pub use tree::{
     HirSwitchLabel, HirUnaryOp, HirUpdateOp, NormalizedInit, PlaceType,
 };
 pub use type_context::{
-    ArrayLen, DataLayout, FunctionParams, ObjectLayout, TypeContext, TypeContextError, TypeDef,
-    TypeId, TypeLayoutError,
+    ArrayLen, BitFieldLayout, DataLayout, FieldLayout, FunctionParams, ObjectLayout, RecordField,
+    RecordKind, RecordLayout, RecordType, TypeContext, TypeContextError, TypeDef, TypeId,
+    TypeLayoutError,
 };
 pub use types::{ArrayType, ConstValue, HirType, ScalarType, TypeOf, ValueType};

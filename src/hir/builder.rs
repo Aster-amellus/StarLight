@@ -10,10 +10,13 @@ use crate::hir::symbol::{
 };
 use crate::hir::tree::{
     GlobalInit, HirBinaryOp, HirBlock, HirBlockItem, HirDecl, HirExpr, HirExprKind, HirForInit,
-    HirFunction, HirGlobal, HirInit, HirParam, HirPlace, HirProgram, HirStmt, HirSwitchArm,
-    HirSwitchLabel, HirUnaryOp, HirUpdateOp, NormalizedInit, PlaceType,
+    HirFunction, HirGlobal, HirInit, HirParam, HirPlace, HirPlaceProjection, HirProgram, HirStmt,
+    HirSwitchArm, HirSwitchLabel, HirUnaryOp, HirUpdateOp, NormalizedInit, PlaceType,
 };
-use crate::hir::type_context::{FunctionParams, TypeContext, TypeContextError, TypeDef, TypeId};
+use crate::hir::type_context::{
+    BitFieldLayout, DataLayout, FunctionParams, RecordField, RecordKind, TypeContext,
+    TypeContextError, TypeDef, TypeId,
+};
 use crate::hir::types::{ArrayType, ConstValue, HirType, ScalarType, ValueType, product_or_one};
 
 pub fn build_typed_hir(ast: &ast::Program) -> Result<HirProgram, CompileError> {
@@ -25,6 +28,8 @@ pub struct HirBuilder {
     type_context: TypeContext,
     symbol_types: BTreeMap<SymbolId, TypeId>,
     typedef_scopes: Vec<BTreeMap<String, TypeId>>,
+    tag_scopes: Vec<BTreeMap<(ast::CommonCRecordKind, String), TypeId>>,
+    enum_tag_scopes: Vec<BTreeMap<String, TypeId>>,
     function_definitions: BTreeSet<String>,
     scopes: ScopeStack,
     globals: Vec<HirGlobal>,
@@ -43,6 +48,8 @@ impl HirBuilder {
             type_context: TypeContext::new(),
             symbol_types: BTreeMap::new(),
             typedef_scopes: vec![BTreeMap::new()],
+            tag_scopes: vec![BTreeMap::new()],
+            enum_tag_scopes: vec![BTreeMap::new()],
             function_definitions: BTreeSet::new(),
             scopes: ScopeStack::new(),
             globals: Vec::new(),
@@ -251,6 +258,7 @@ impl HirBuilder {
                 param_infos.push(CommonCParamInfo {
                     name: name.to_string(),
                     sig,
+                    ty,
                 });
             } else if require_parameter_names {
                 return Err(CompileError::new(
@@ -334,8 +342,12 @@ impl HirBuilder {
                     self.return_ty = HirType::from_ast(function.ret);
                     self.scopes.push();
                     self.typedef_scopes.push(BTreeMap::new());
+                    self.tag_scopes.push(BTreeMap::new());
+                    self.enum_tag_scopes.push(BTreeMap::new());
                     let params = self.build_params(&function.params)?;
                     let body = self.build_block_in_current_scope(&function.body)?;
+                    self.enum_tag_scopes.pop();
+                    self.tag_scopes.pop();
                     self.typedef_scopes.pop();
                     self.scopes.pop();
                     self.functions.push(HirFunction {
@@ -353,8 +365,12 @@ impl HirBuilder {
                     self.return_ty = info.signature.ret;
                     self.scopes.push();
                     self.typedef_scopes.push(BTreeMap::new());
+                    self.tag_scopes.push(BTreeMap::new());
+                    self.enum_tag_scopes.push(BTreeMap::new());
                     let params = self.build_common_c_params(&info.params)?;
                     let body = self.build_block_in_current_scope(&function.body)?;
+                    self.enum_tag_scopes.pop();
+                    self.tag_scopes.pop();
                     self.typedef_scopes.pop();
                     self.scopes.pop();
                     self.functions.push(HirFunction {
@@ -427,6 +443,7 @@ impl HirBuilder {
                 const_value: None,
                 signature: None,
             })?;
+            self.symbol_types.insert(symbol, param.ty);
             out.push(HirParam { symbol });
         }
         Ok(out)
@@ -437,6 +454,11 @@ impl HirBuilder {
             TypeDef::Void => Ok(HirType::Void),
             TypeDef::I32 => Ok(HirType::I32),
             TypeDef::F32 => Ok(HirType::F32),
+            TypeDef::Enum(_) => Ok(HirType::I32),
+            TypeDef::Record(_) => Err(CompileError::new(format!(
+                "CommonC aggregate return type '{}' requires psABI lowering and is not supported",
+                self.type_context.display(ty)
+            ))),
             _ => Err(CompileError::new(format!(
                 "CommonC function return type '{}' cannot be lowered to the legacy HIR",
                 self.type_context.display(ty)
@@ -448,6 +470,11 @@ impl HirBuilder {
         match self.type_context.def(ty).map_err(type_context_error)? {
             TypeDef::I32 => Ok(ParamSig::scalar(HirType::I32)),
             TypeDef::F32 => Ok(ParamSig::scalar(HirType::F32)),
+            TypeDef::Enum(_) => Ok(ParamSig::scalar(HirType::I32)),
+            TypeDef::Record(_) => Err(CompileError::new(format!(
+                "CommonC aggregate parameter type '{}' requires psABI lowering and is not supported",
+                self.type_context.display(ty)
+            ))),
             TypeDef::Pointer(pointee) => match self
                 .type_context
                 .def(*pointee)
@@ -469,6 +496,12 @@ impl HirBuilder {
                     let (scalar, dims) = self.array_scalar_dims(*pointee)?;
                     Ok(ParamSig::array(scalar, dims))
                 }
+                TypeDef::Record(_) | TypeDef::Void => Ok(ParamSig {
+                    ty: HirType::Pointer {
+                        pointee: ScalarType::I32,
+                    },
+                    array: None,
+                }),
                 _ => Err(CompileError::new(format!(
                     "CommonC parameter type '{}' cannot be lowered to the legacy HIR",
                     self.type_context.display(ty)
@@ -578,9 +611,13 @@ impl HirBuilder {
         if scoped {
             self.scopes.push();
             self.typedef_scopes.push(BTreeMap::new());
+            self.tag_scopes.push(BTreeMap::new());
+            self.enum_tag_scopes.push(BTreeMap::new());
         }
         let block = self.build_block_items(&block.items)?;
         if scoped {
+            self.enum_tag_scopes.pop();
+            self.tag_scopes.pop();
             self.typedef_scopes.pop();
             self.scopes.pop();
         }
@@ -661,6 +698,10 @@ impl HirBuilder {
     }
 
     fn build_global_common_c_decl(&mut self, decl: &ast::CommonCDecl) -> Result<(), CompileError> {
+        if decl.declarators.is_empty() {
+            self.common_c_base_type_id_mut(&decl.base)?;
+            return Ok(());
+        }
         for init_decl in &decl.declarators {
             let ty = self.common_c_decl_type(decl, &init_decl.declarator)?;
             if decl.storage == Some(ast::CommonCStorage::Typedef) {
@@ -705,6 +746,7 @@ impl HirBuilder {
                 const_value: None,
                 signature: None,
             })?;
+            self.symbol_types.insert(symbol, ty);
             let init = if dims.is_empty() {
                 match &init_decl.init {
                     Some(init) => GlobalInit::ConstWords(vec![
@@ -714,6 +756,14 @@ impl HirBuilder {
                 }
             } else {
                 match &init_decl.init {
+                    Some(init)
+                        if matches!(
+                            self.type_context.def(ty).map_err(type_context_error)?,
+                            TypeDef::Record(_)
+                        ) =>
+                    {
+                        GlobalInit::ConstWords(self.flatten_const_record_init(init, ty, &dims)?)
+                    }
                     Some(init) => {
                         GlobalInit::ConstWords(self.flatten_const_init(init, &dims, scalar)?)
                     }
@@ -730,6 +780,10 @@ impl HirBuilder {
         decl: &ast::CommonCDecl,
     ) -> Result<Vec<HirDecl>, CompileError> {
         let mut out = Vec::new();
+        if decl.declarators.is_empty() {
+            self.common_c_base_type_id_mut(&decl.base)?;
+            return Ok(out);
+        }
         for init_decl in &decl.declarators {
             let ty = self.common_c_decl_type(decl, &init_decl.declarator)?;
             if decl.storage == Some(ast::CommonCStorage::Typedef) {
@@ -761,8 +815,19 @@ impl HirBuilder {
                 const_value: None,
                 signature: None,
             })?;
+            self.symbol_types.insert(symbol, ty);
             let init = match (&init_decl.init, dims.is_empty()) {
                 (Some(init), true) => Some(HirInit::Scalar(self.build_init_scalar(init, scalar)?)),
+                (Some(init), false)
+                    if matches!(
+                        self.type_context.def(ty).map_err(type_context_error)?,
+                        TypeDef::Record(_)
+                    ) =>
+                {
+                    Some(HirInit::Aggregate(
+                        self.normalize_runtime_record_init(init, ty, &dims)?,
+                    ))
+                }
                 (Some(init), false) => Some(HirInit::Aggregate(
                     self.normalize_runtime_init(init, &dims, scalar)?,
                 )),
@@ -786,7 +851,7 @@ impl HirBuilder {
         base_spec: &ast::CommonCTypeSpec,
         declarator: &ast::CommonCDeclarator,
     ) -> Result<TypeId, CompileError> {
-        let base = self.common_c_base_type_id(base_spec)?;
+        let base = self.common_c_base_type_id_mut(base_spec)?;
         let ty = self.fold_common_c_declarator_type(declarator, base)?;
         if self.type_contains_function_pointer(ty)?
             && !self
@@ -808,7 +873,306 @@ impl HirBuilder {
             ast::CommonCTypeSpec::TypedefName(name) => self
                 .lookup_typedef(name)
                 .ok_or_else(|| CompileError::new(format!("unknown typedef name '{name}'"))),
+            ast::CommonCTypeSpec::Record(_) | ast::CommonCTypeSpec::Enum(_) => Err(
+                CompileError::new("internal error: mutable type spec lowering required"),
+            ),
         }
+    }
+
+    fn common_c_base_type_id_mut(
+        &mut self,
+        base: &ast::CommonCTypeSpec,
+    ) -> Result<TypeId, CompileError> {
+        match base {
+            ast::CommonCTypeSpec::Record(record) => self.common_c_record_type_id(record),
+            ast::CommonCTypeSpec::Enum(enumeration) => self.common_c_enum_type_id(enumeration),
+            _ => self.common_c_base_type_id(base),
+        }
+    }
+
+    fn common_c_record_type_id(
+        &mut self,
+        spec: &ast::CommonCRecordSpec,
+    ) -> Result<TypeId, CompileError> {
+        let kind = match spec.kind {
+            ast::CommonCRecordKind::Struct => RecordKind::Struct,
+            ast::CommonCRecordKind::Union => RecordKind::Union,
+        };
+        let tag_key = spec.tag.as_ref().map(|tag| (spec.kind, tag.clone()));
+        if spec.fields.is_none() {
+            if let Some((tag_kind, tag)) = &tag_key {
+                if let Some(existing) = self.lookup_record_tag(*tag_kind, tag) {
+                    return Ok(existing);
+                }
+                let ty = self
+                    .type_context
+                    .record(kind, Some(tag.clone()), None)
+                    .map_err(type_context_error)?;
+                self.declare_record_tag(*tag_kind, tag.clone(), ty, spec.span)?;
+                return Ok(ty);
+            }
+            return Err(CompileError::at(
+                spec.span,
+                "anonymous record declaration requires a definition",
+            ));
+        }
+
+        if let Some((tag_kind, tag)) = &tag_key {
+            if let Some(existing) = self.lookup_record_tag(*tag_kind, tag) {
+                if self.record_is_complete(existing)? {
+                    return Err(CompileError::at(
+                        spec.span,
+                        format!("redefinition of record tag '{tag}'"),
+                    ));
+                }
+            }
+        }
+
+        let mut fields = Vec::new();
+        let mut names = BTreeSet::new();
+        let ast_fields = spec
+            .fields
+            .as_ref()
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        for (index, field) in ast_fields.iter().enumerate() {
+            let name = field.declarator.required_name();
+            let (field_name, span, anonymous) = match name {
+                Some((name, span)) => (name.to_string(), span, false),
+                None => {
+                    let span = spec.span;
+                    (format!("$anon{index}"), span, true)
+                }
+            };
+            if !anonymous && !names.insert(field_name.clone()) {
+                return Err(CompileError::at(
+                    span,
+                    format!("duplicate record member '{field_name}'"),
+                ));
+            }
+            let base = self.common_c_base_type_id_mut(&field.base)?;
+            let ty = self.fold_common_c_declarator_type(&field.declarator, base)?;
+            let bit_width = field
+                .bit_width
+                .as_ref()
+                .map(|expr| self.common_c_bit_width(expr, ty))
+                .transpose()?;
+            if anonymous {
+                if bit_width.is_some() {
+                    return Err(CompileError::at(
+                        span,
+                        "anonymous bit-field is not supported",
+                    ));
+                }
+                if !matches!(
+                    self.type_context.def(ty).map_err(type_context_error)?,
+                    TypeDef::Record(_)
+                ) {
+                    return Err(CompileError::at(
+                        span,
+                        "anonymous record member must have struct or union type",
+                    ));
+                }
+            }
+            if matches!(
+                self.type_context.def(ty).map_err(type_context_error)?,
+                TypeDef::Void | TypeDef::Function { .. }
+            ) {
+                return Err(CompileError::at(
+                    span,
+                    format!(
+                        "record member '{field_name}' has invalid type '{}'",
+                        self.type_context.display(ty)
+                    ),
+                ));
+            }
+            if matches!(
+                self.type_context.def(ty).map_err(type_context_error)?,
+                TypeDef::Array {
+                    len: crate::hir::type_context::ArrayLen::Incomplete,
+                    ..
+                }
+            ) {
+                if kind != RecordKind::Struct {
+                    return Err(CompileError::at(
+                        span,
+                        "flexible array member requires struct type",
+                    ));
+                }
+                if index + 1 != ast_fields.len() || index == 0 {
+                    return Err(CompileError::at(
+                        span,
+                        "flexible array member must be the last member of a non-empty struct",
+                    ));
+                }
+                if bit_width.is_some() {
+                    return Err(CompileError::at(
+                        span,
+                        "flexible array member cannot be a bit-field",
+                    ));
+                }
+            }
+            fields.push(RecordField {
+                name: field_name,
+                ty,
+                bit_width,
+                anonymous,
+            });
+        }
+        let ty = self
+            .type_context
+            .record(kind, spec.tag.clone(), Some(fields))
+            .map_err(type_context_error)?;
+        if let Some((tag_kind, tag)) = tag_key {
+            self.declare_record_tag(tag_kind, tag, ty, spec.span)?;
+        }
+        Ok(ty)
+    }
+
+    fn common_c_enum_type_id(
+        &mut self,
+        spec: &ast::CommonCEnumSpec,
+    ) -> Result<TypeId, CompileError> {
+        if spec.variants.is_none() {
+            if let Some(tag) = &spec.tag {
+                if let Some(existing) = self.lookup_enum_tag(tag) {
+                    return Ok(existing);
+                }
+                let ty = self
+                    .type_context
+                    .enum_type(Some(tag.clone()))
+                    .map_err(type_context_error)?;
+                self.declare_enum_tag(tag.clone(), ty, spec.span)?;
+                return Ok(ty);
+            }
+            return Err(CompileError::at(
+                spec.span,
+                "anonymous enum declaration requires a definition",
+            ));
+        }
+        if let Some(tag) = &spec.tag {
+            if self.lookup_enum_tag(tag).is_some() {
+                return Err(CompileError::at(
+                    spec.span,
+                    format!("redefinition of enum tag '{tag}'"),
+                ));
+            }
+        }
+        let mut next = 0i32;
+        for variant in spec.variants.as_ref().into_iter().flatten() {
+            let value = if let Some(expr) = &variant.value {
+                self.eval_const_value(expr)?.to_i32()
+            } else {
+                next
+            };
+            next = value.wrapping_add(1);
+            self.declare_symbol(SymbolSpec {
+                name: variant.name.clone(),
+                kind: SymbolKind::ConstScalar,
+                ty: HirType::I32,
+                array: None,
+                is_const: true,
+                const_value: Some(ConstValue::I32(value)),
+                signature: None,
+            })?;
+        }
+        let ty = self
+            .type_context
+            .enum_type(spec.tag.clone())
+            .map_err(type_context_error)?;
+        if let Some(tag) = &spec.tag {
+            self.declare_enum_tag(tag.clone(), ty, spec.span)?;
+        }
+        Ok(ty)
+    }
+
+    fn common_c_bit_width(&self, expr: &ast::Expr, ty: TypeId) -> Result<u8, CompileError> {
+        if !matches!(
+            self.type_context.def(ty).map_err(type_context_error)?,
+            TypeDef::I32 | TypeDef::Enum(_)
+        ) {
+            return Err(CompileError::new(
+                "bit-field member must have integer type in the current CommonC ABI",
+            ));
+        }
+        let width = self.eval_const_value(expr)?.to_i32();
+        if !(1..=32).contains(&width) {
+            return Err(CompileError::new(
+                "bit-field width must be in the current ABI range 1..32",
+            ));
+        }
+        u8::try_from(width).map_err(|_| CompileError::new("bit-field width overflows u8"))
+    }
+
+    fn lookup_record_tag(&self, kind: ast::CommonCRecordKind, tag: &str) -> Option<TypeId> {
+        let key = (kind, tag.to_string());
+        self.tag_scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(&key).copied())
+    }
+
+    fn declare_record_tag(
+        &mut self,
+        kind: ast::CommonCRecordKind,
+        tag: String,
+        ty: TypeId,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        let key = (kind, tag.clone());
+        let existing = self
+            .tag_scopes
+            .last()
+            .and_then(|scope| scope.get(&key).copied());
+        if let Some(existing) = existing {
+            if self.record_is_complete(existing)? && self.record_is_complete(ty)? {
+                return Err(CompileError::at(
+                    span,
+                    format!("redefinition of record tag '{tag}'"),
+                ));
+            }
+        }
+        let Some(scope) = self.tag_scopes.last_mut() else {
+            return Err(CompileError::new(
+                "internal error: missing record tag scope",
+            ));
+        };
+        scope.insert(key, ty);
+        Ok(())
+    }
+
+    fn record_is_complete(&self, ty: TypeId) -> Result<bool, CompileError> {
+        match self.type_context.def(ty).map_err(type_context_error)? {
+            TypeDef::Record(record) => Ok(record.fields.is_some()),
+            _ => Ok(false),
+        }
+    }
+
+    fn lookup_enum_tag(&self, tag: &str) -> Option<TypeId> {
+        self.enum_tag_scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(tag).copied())
+    }
+
+    fn declare_enum_tag(
+        &mut self,
+        tag: String,
+        ty: TypeId,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        let Some(scope) = self.enum_tag_scopes.last_mut() else {
+            return Err(CompileError::new("internal error: missing enum tag scope"));
+        };
+        if scope.contains_key(&tag) {
+            return Err(CompileError::at(
+                span,
+                format!("redefinition of enum tag '{tag}'"),
+            ));
+        }
+        scope.insert(tag, ty);
+        Ok(())
     }
 
     fn fold_common_c_declarator_type(
@@ -881,7 +1245,7 @@ impl HirBuilder {
                     ast::CommonCFunctionParams::Prototype(params) => {
                         let mut param_types = Vec::new();
                         for (index, param) in params.iter().enumerate() {
-                            let base = self.common_c_base_type_id(&param.base)?;
+                            let base = self.common_c_base_type_id_mut(&param.base)?;
                             let is_abstract =
                                 matches!(param.declarator, ast::CommonCDeclarator::Abstract { .. });
                             let ty = self.fold_common_c_declarator_type(&param.declarator, base)?;
@@ -927,6 +1291,25 @@ impl HirBuilder {
         match self.type_context.def(ty).map_err(type_context_error)? {
             TypeDef::I32 => Ok((HirType::I32, None)),
             TypeDef::F32 => Ok((HirType::F32, None)),
+            TypeDef::Enum(_) => Ok((HirType::I32, None)),
+            TypeDef::Record(_) => {
+                let layout = DataLayout::rv64_lp64d()
+                    .object_layout(&self.type_context, ty)
+                    .map_err(|error| CompileError::new(error.to_string()))?;
+                let words = layout.size.div_ceil(4);
+                let len = usize::try_from(words)
+                    .map_err(|_| CompileError::new("record object size overflows usize"))?;
+                Ok((
+                    HirType::I32,
+                    Some(ArrayType::new(ScalarType::I32, vec![len.max(1)])),
+                ))
+            }
+            TypeDef::Pointer(pointee) if self.type_is_record_or_void_pointer(*pointee)? => Ok((
+                HirType::Pointer {
+                    pointee: ScalarType::I32,
+                },
+                None,
+            )),
             TypeDef::Array { .. } => {
                 let (scalar, dims) = self.array_scalar_dims(ty)?;
                 Ok((scalar.as_hir_type(), Some(ArrayType::new(scalar, dims))))
@@ -950,6 +1333,13 @@ impl HirBuilder {
             }
             _ => Ok(ty),
         }
+    }
+
+    fn type_is_record_or_void_pointer(&self, ty: TypeId) -> Result<bool, CompileError> {
+        Ok(matches!(
+            self.type_context.def(ty).map_err(type_context_error)?,
+            TypeDef::Record(_) | TypeDef::Void
+        ))
     }
 
     fn type_contains_function_pointer(&self, ty: TypeId) -> Result<bool, CompileError> {
@@ -982,7 +1372,17 @@ impl HirBuilder {
                     }
                 }
             }
-            TypeDef::Void | TypeDef::I32 | TypeDef::F32 => Ok(false),
+            TypeDef::Record(record) => {
+                if let Some(fields) = &record.fields {
+                    for field in fields {
+                        if self.type_contains_function_pointer(field.ty)? {
+                            return Ok(true);
+                        }
+                    }
+                }
+                Ok(false)
+            }
+            TypeDef::Void | TypeDef::I32 | TypeDef::F32 | TypeDef::Enum(_) => Ok(false),
         }
     }
 
@@ -1005,6 +1405,7 @@ impl HirBuilder {
                 }
                 TypeDef::I32 => return Ok((ScalarType::I32, dims)),
                 TypeDef::F32 => return Ok((ScalarType::F32, dims)),
+                TypeDef::Enum(_) => return Ok((ScalarType::I32, dims)),
                 _ => {
                     return Err(CompileError::new(format!(
                         "CommonC type '{}' cannot be lowered to the legacy scalar/array HIR",
@@ -1148,6 +1549,8 @@ impl HirBuilder {
     ) -> Result<HirStmt, CompileError> {
         self.scopes.push();
         self.typedef_scopes.push(BTreeMap::new());
+        self.tag_scopes.push(BTreeMap::new());
+        self.enum_tag_scopes.push(BTreeMap::new());
         let init = match init {
             Some(ast::ForInit::Decl(decl)) => Some(HirForInit::Decls(self.build_local_decl(decl)?)),
             Some(ast::ForInit::CommonCDecl(decl)) => {
@@ -1163,6 +1566,8 @@ impl HirBuilder {
         let body = self.build_stmt(body)?;
         self.loop_depth -= 1;
         self.break_depth -= 1;
+        self.enum_tag_scopes.pop();
+        self.tag_scopes.pop();
         self.typedef_scopes.pop();
         self.scopes.pop();
         Ok(HirStmt::For {
@@ -1188,6 +1593,8 @@ impl HirBuilder {
 
         self.scopes.push();
         self.typedef_scopes.push(BTreeMap::new());
+        self.tag_scopes.push(BTreeMap::new());
+        self.enum_tag_scopes.push(BTreeMap::new());
         self.break_depth += 1;
         let prologue = self.build_block_items(prologue)?;
         let mut seen_cases = BTreeSet::new();
@@ -1225,6 +1632,8 @@ impl HirBuilder {
             });
         }
         self.break_depth -= 1;
+        self.enum_tag_scopes.pop();
+        self.tag_scopes.pop();
         self.typedef_scopes.pop();
         self.scopes.pop();
         Ok(HirStmt::Switch {
@@ -1625,11 +2034,15 @@ impl HirBuilder {
             }
         };
         match place.result {
-            PlaceType::Array(_) | PlaceType::Pointer { .. } => Ok(HirExpr::new(
-                ValueType::Pointer { pointee },
-                HirExprKind::Place(place),
-            )),
-            PlaceType::Scalar(_) => Err(CompileError::new("array argument must not be scalar")),
+            PlaceType::Array(_) | PlaceType::Pointer { .. } | PlaceType::CommonCPointer { .. } => {
+                Ok(HirExpr::new(
+                    ValueType::Pointer { pointee },
+                    HirExprKind::Place(place),
+                ))
+            }
+            PlaceType::Scalar(_) | PlaceType::CommonCObject { .. } => {
+                Err(CompileError::new("array argument must not be scalar"))
+            }
         }
     }
 
@@ -1656,7 +2069,10 @@ impl HirBuilder {
         let target = self.build_place(lvalue)?;
         let target_ty = match target.result {
             PlaceType::Scalar(ty) => ty,
-            PlaceType::Array(_) | PlaceType::Pointer { .. } => {
+            PlaceType::Array(_)
+            | PlaceType::Pointer { .. }
+            | PlaceType::CommonCObject { .. }
+            | PlaceType::CommonCPointer { .. } => {
                 return Err(CompileError::new("assignment target must be a scalar"));
             }
         };
@@ -1682,16 +2098,245 @@ impl HirBuilder {
                 symbol.name
             )));
         }
-        let mut indices = Vec::new();
-        for index in &lvalue.indices {
-            indices.push(self.build_expr_as(index, ScalarType::I32)?);
+        let mut projections = Vec::new();
+        let mut current_ty = self
+            .symbol_types
+            .get(&id)
+            .copied()
+            .ok_or_else(|| CompileError::new("internal error: missing symbol type id"))?;
+        let ast_projections;
+        let ast_projections = if lvalue.projections.is_empty() && !lvalue.indices.is_empty() {
+            ast_projections = lvalue
+                .indices
+                .iter()
+                .cloned()
+                .map(ast::LValueProjection::Index)
+                .collect::<Vec<_>>();
+            ast_projections.as_slice()
+        } else {
+            lvalue.projections.as_slice()
+        };
+        let mut saw_index = false;
+        for projection in ast_projections {
+            match projection {
+                ast::LValueProjection::Index(index) => {
+                    let index = self.build_expr_as(index, ScalarType::I32)?;
+                    let (next_ty, stride) = self.index_projection_type(current_ty, saw_index)?;
+                    saw_index = true;
+                    current_ty = next_ty;
+                    projections.push(HirPlaceProjection::Index {
+                        index,
+                        stride,
+                        result: self.place_type_from_type(current_ty)?,
+                    });
+                }
+                ast::LValueProjection::Member { name, via_pointer } => {
+                    let (record_ty, offset, field_ty, bit_field) =
+                        self.field_projection_type(current_ty, name, *via_pointer)?;
+                    current_ty = field_ty;
+                    let result = self.place_type_from_type(current_ty)?;
+                    let projection = if *via_pointer {
+                        HirPlaceProjection::DerefField {
+                            name: name.clone(),
+                            offset,
+                            bit_field,
+                            result,
+                        }
+                    } else {
+                        let _ = record_ty;
+                        HirPlaceProjection::Field {
+                            name: name.clone(),
+                            offset,
+                            bit_field,
+                            result,
+                        }
+                    };
+                    projections.push(projection);
+                }
+            }
         }
-        let result = self.place_result_type(&symbol, indices.len())?;
+        let result = if projections.is_empty() {
+            self.place_result_type(&symbol, 0)?
+        } else {
+            self.place_type_from_type(current_ty)?
+        };
         Ok(HirPlace {
             base: id,
-            indices,
+            projections,
             result,
         })
+    }
+
+    fn place_type_from_type(&self, ty: TypeId) -> Result<PlaceType, CompileError> {
+        match self.type_context.def(ty).map_err(type_context_error)? {
+            TypeDef::I32 | TypeDef::Enum(_) => Ok(PlaceType::Scalar(ScalarType::I32)),
+            TypeDef::F32 => Ok(PlaceType::Scalar(ScalarType::F32)),
+            TypeDef::Array { .. } => {
+                let (scalar, dims) = self.array_scalar_dims(ty)?;
+                Ok(PlaceType::Array(ArrayType::new(scalar, dims)))
+            }
+            TypeDef::Pointer(pointee) => match self
+                .type_context
+                .def(*pointee)
+                .map_err(type_context_error)?
+            {
+                TypeDef::I32 | TypeDef::Enum(_) => Ok(PlaceType::Pointer {
+                    pointee: ScalarType::I32,
+                    dims: Vec::new(),
+                }),
+                TypeDef::F32 => Ok(PlaceType::Pointer {
+                    pointee: ScalarType::F32,
+                    dims: Vec::new(),
+                }),
+                TypeDef::Record(_) => Ok(PlaceType::CommonCPointer { pointee: *pointee }),
+                _ => Err(CompileError::new(format!(
+                    "CommonC pointer type '{}' cannot be used as a value",
+                    self.type_context.display(ty)
+                ))),
+            },
+            TypeDef::Record(_) => Ok(PlaceType::CommonCObject { ty }),
+            TypeDef::Void | TypeDef::Function { .. } => Err(CompileError::new(format!(
+                "CommonC type '{}' cannot be used as an object value",
+                self.type_context.display(ty)
+            ))),
+        }
+    }
+
+    fn index_projection_type(
+        &self,
+        ty: TypeId,
+        saw_index: bool,
+    ) -> Result<(TypeId, usize), CompileError> {
+        match self.type_context.def(ty).map_err(type_context_error)? {
+            TypeDef::Array { element, .. } => {
+                let stride = self.index_stride_words(*element)?;
+                Ok((*element, stride))
+            }
+            TypeDef::Pointer(pointee) => {
+                let stride = self.index_stride_words(*pointee)?;
+                Ok((*pointee, stride))
+            }
+            _ if saw_index => Err(CompileError::new("too many array indices")),
+            _ => Err(CompileError::new("scalar value indexed as array")),
+        }
+    }
+
+    fn index_stride_words(&self, ty: TypeId) -> Result<usize, CompileError> {
+        let layout = DataLayout::rv64_lp64d()
+            .object_layout(&self.type_context, ty)
+            .map_err(|error| CompileError::new(error.to_string()))?;
+        usize::try_from(layout.size.div_ceil(4))
+            .map_err(|_| CompileError::new("array stride overflows usize"))
+    }
+
+    fn field_projection_type(
+        &self,
+        ty: TypeId,
+        name: &str,
+        via_pointer: bool,
+    ) -> Result<(TypeId, u64, TypeId, Option<BitFieldLayout>), CompileError> {
+        let record_ty = if via_pointer {
+            match self.type_context.def(ty).map_err(type_context_error)? {
+                TypeDef::Pointer(pointee) => self.latest_complete_record_type(*pointee)?,
+                _ => return Err(CompileError::new("-> requires pointer to record type")),
+            }
+        } else {
+            self.latest_complete_record_type(ty)?
+        };
+        let layout = DataLayout::rv64_lp64d()
+            .record_layout(&self.type_context, record_ty)
+            .map_err(|error| CompileError::new(error.to_string()))?;
+        if let Some(field) = layout
+            .fields
+            .iter()
+            .find(|field| !field.anonymous && field.name == name)
+        {
+            return Ok((record_ty, field.offset, field.ty, field.bit_field));
+        }
+        let mut found = None;
+        for field in &layout.fields {
+            if !field.anonymous {
+                continue;
+            }
+            if let Some((offset, ty, bit_field)) =
+                self.anonymous_field_projection(field.ty, name, field.offset)?
+            {
+                if found.is_some() {
+                    return Err(CompileError::new(format!(
+                        "record member '{name}' is ambiguous through anonymous members"
+                    )));
+                }
+                found = Some((offset, ty, bit_field));
+            }
+        }
+        let Some((offset, ty, bit_field)) = found else {
+            return Err(CompileError::new(format!(
+                "record has no member named '{name}'"
+            )));
+        };
+        Ok((record_ty, offset, ty, bit_field))
+    }
+
+    fn anonymous_field_projection(
+        &self,
+        ty: TypeId,
+        name: &str,
+        base_offset: u64,
+    ) -> Result<Option<(u64, TypeId, Option<BitFieldLayout>)>, CompileError> {
+        let record_ty = self.latest_complete_record_type(ty)?;
+        let layout = DataLayout::rv64_lp64d()
+            .record_layout(&self.type_context, record_ty)
+            .map_err(|error| CompileError::new(error.to_string()))?;
+        if let Some(field) = layout
+            .fields
+            .iter()
+            .find(|field| !field.anonymous && field.name == name)
+        {
+            let offset = base_offset
+                .checked_add(field.offset)
+                .ok_or_else(|| CompileError::new("record member offset overflows u64"))?;
+            return Ok(Some((offset, field.ty, field.bit_field)));
+        }
+        let mut found = None;
+        for field in &layout.fields {
+            if !field.anonymous {
+                continue;
+            }
+            let nested_offset = base_offset
+                .checked_add(field.offset)
+                .ok_or_else(|| CompileError::new("record member offset overflows u64"))?;
+            if let Some(candidate) =
+                self.anonymous_field_projection(field.ty, name, nested_offset)?
+            {
+                if found.is_some() {
+                    return Err(CompileError::new(format!(
+                        "record member '{name}' is ambiguous through anonymous members"
+                    )));
+                }
+                found = Some(candidate);
+            }
+        }
+        Ok(found)
+    }
+
+    fn latest_complete_record_type(&self, ty: TypeId) -> Result<TypeId, CompileError> {
+        let TypeDef::Record(record) = self.type_context.def(ty).map_err(type_context_error)? else {
+            return Err(CompileError::new("member access requires record type"));
+        };
+        if record.fields.is_some() {
+            return Ok(ty);
+        }
+        let Some(tag) = &record.tag else {
+            return Ok(ty);
+        };
+        let ast_kind = match record.kind {
+            RecordKind::Struct => ast::CommonCRecordKind::Struct,
+            RecordKind::Union => ast::CommonCRecordKind::Union,
+        };
+        if let Some(latest) = self.lookup_record_tag(ast_kind, tag) {
+            return Ok(latest);
+        }
+        Ok(ty)
     }
 
     fn place_result_type(
@@ -1747,7 +2392,7 @@ impl HirBuilder {
     }
 
     fn const_scalar_value(&self, lvalue: &ast::LValue) -> Result<Option<ConstValue>, CompileError> {
-        if !lvalue.indices.is_empty() {
+        if !lvalue.indices.is_empty() || !lvalue.projections.is_empty() {
             return Ok(None);
         }
         let Some(id) = self.scopes.resolve(&lvalue.name) else {
@@ -1901,6 +2546,9 @@ impl HirBuilder {
     ) -> Result<ConstValue, CompileError> {
         match init {
             ast::Init::Expr(expr) => Ok(self.eval_const_value(expr)?.cast_to(ty)),
+            ast::Init::Designated { .. } => Err(CompileError::new(
+                "designated initializer requires aggregate object type",
+            )),
             ast::Init::List(values) => {
                 if let Some(first) = values.first() {
                     self.eval_const_init_scalar(first, ty)
@@ -1918,6 +2566,9 @@ impl HirBuilder {
     ) -> Result<HirExpr, CompileError> {
         match init {
             ast::Init::Expr(expr) => self.build_expr_as(expr, ty),
+            ast::Init::Designated { .. } => Err(CompileError::new(
+                "designated initializer requires aggregate object type",
+            )),
             ast::Init::List(values) => {
                 if let Some(first) = values.first() {
                     self.build_init_scalar(first, ty)
@@ -1929,6 +2580,202 @@ impl HirBuilder {
                 }
             }
         }
+    }
+
+    fn normalize_runtime_record_init(
+        &mut self,
+        init: &ast::Init,
+        ty: TypeId,
+        dims: &[usize],
+    ) -> Result<NormalizedInit, CompileError> {
+        let mut elements = vec![None; product_or_one(dims)];
+        let assigns = self.record_init_assignments(init, ty)?;
+        for (offset, field_ty, bit_field, init) in assigns {
+            let word = record_word_index(offset)?;
+            if word >= elements.len() {
+                return Err(CompileError::new(
+                    "record initializer offset exceeds object size",
+                ));
+            }
+            let (TypeDef::I32 | TypeDef::Enum(_)) = self
+                .type_context
+                .def(field_ty)
+                .map_err(type_context_error)?
+            else {
+                return Err(CompileError::new(
+                    "record initializer currently supports integer scalar members",
+                ));
+            };
+            let value = self.build_init_scalar(init, ScalarType::I32)?;
+            let value = if let Some(bit_field) = bit_field {
+                self.bit_field_init_expr(value, bit_field)?
+            } else {
+                value
+            };
+            elements[word] = Some(match (elements[word].take(), bit_field) {
+                (Some(existing), Some(bit_field)) => {
+                    let cleared = self.hir_binary_const(
+                        HirBinaryOp::BitAnd,
+                        existing,
+                        !bit_mask_i32(bit_field.bit_width)
+                            .wrapping_shl(u32::from(bit_field.bit_offset)),
+                    );
+                    self.hir_binary(HirBinaryOp::BitOr, cleared, value)
+                }
+                (Some(_), None) => value,
+                (None, _) => value,
+            });
+        }
+        Ok(NormalizedInit {
+            element: ScalarType::I32,
+            dims: dims.to_vec(),
+            elements,
+        })
+    }
+
+    fn flatten_const_record_init(
+        &self,
+        init: &ast::Init,
+        ty: TypeId,
+        dims: &[usize],
+    ) -> Result<Vec<u32>, CompileError> {
+        let mut words = vec![0u32; product_or_one(dims)];
+        let assigns = self.record_init_assignments(init, ty)?;
+        for (offset, field_ty, bit_field, init) in assigns {
+            let word = record_word_index(offset)?;
+            if word >= words.len() {
+                return Err(CompileError::new(
+                    "record initializer offset exceeds object size",
+                ));
+            }
+            let (TypeDef::I32 | TypeDef::Enum(_)) = self
+                .type_context
+                .def(field_ty)
+                .map_err(type_context_error)?
+            else {
+                return Err(CompileError::new(
+                    "record initializer currently supports integer scalar members",
+                ));
+            };
+            let value = self.eval_const_init_scalar(init, ScalarType::I32)?.to_i32();
+            if let Some(bit_field) = bit_field {
+                let mask = bit_mask_i32(bit_field.bit_width);
+                let shifted_mask = mask.wrapping_shl(u32::from(bit_field.bit_offset));
+                let shifted_value = (value & mask).wrapping_shl(u32::from(bit_field.bit_offset));
+                let current = words[word] as i32;
+                words[word] = ((current & !shifted_mask) | shifted_value) as u32;
+            } else {
+                words[word] = value as u32;
+            }
+        }
+        Ok(words)
+    }
+
+    fn record_init_assignments<'a>(
+        &self,
+        init: &'a ast::Init,
+        ty: TypeId,
+    ) -> Result<Vec<(u64, TypeId, Option<BitFieldLayout>, &'a ast::Init)>, CompileError> {
+        let layout = DataLayout::rv64_lp64d()
+            .record_layout(&self.type_context, ty)
+            .map_err(|error| CompileError::new(error.to_string()))?;
+        match init {
+            ast::Init::Expr(_) | ast::Init::Designated { .. } => Err(CompileError::new(
+                "record initializer must be a brace-enclosed list",
+            )),
+            ast::Init::List(values) => {
+                let mut out = Vec::new();
+                let positional = layout
+                    .fields
+                    .iter()
+                    .filter(|field| !field.flexible_array_member)
+                    .collect::<Vec<_>>();
+                let mut next = 0usize;
+                for value in values {
+                    match value {
+                        ast::Init::Designated {
+                            member,
+                            value,
+                            span,
+                        } => {
+                            if layout.fields.iter().any(|field| {
+                                !field.anonymous
+                                    && field.name == *member
+                                    && field.flexible_array_member
+                            }) {
+                                return Err(CompileError::at(
+                                    *span,
+                                    "flexible array member cannot be initialized",
+                                ));
+                            }
+                            let (_, offset, field_ty, bit_field) = self
+                                .field_projection_type(ty, member, false)
+                                .map_err(|error| CompileError::at(*span, error.to_string()))?;
+                            out.push((offset, field_ty, bit_field, value.as_ref()));
+                        }
+                        _ => {
+                            if next >= positional.len() {
+                                return Err(CompileError::new(
+                                    "too many initializers for record object",
+                                ));
+                            }
+                            let field = positional[next];
+                            if field.anonymous {
+                                return Err(CompileError::new(
+                                    "positional initializer for anonymous member is not supported; use a designator",
+                                ));
+                            }
+                            if field.flexible_array_member {
+                                return Err(CompileError::new(
+                                    "flexible array member cannot be initialized",
+                                ));
+                            }
+                            out.push((field.offset, field.ty, field.bit_field, value));
+                            next += 1;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    fn bit_field_init_expr(
+        &self,
+        value: HirExpr,
+        bit_field: BitFieldLayout,
+    ) -> Result<HirExpr, CompileError> {
+        let masked = self.hir_binary_const(
+            HirBinaryOp::BitAnd,
+            value,
+            bit_mask_i32(bit_field.bit_width),
+        );
+        if bit_field.bit_offset == 0 {
+            return Ok(masked);
+        }
+        Ok(self.hir_binary_const(HirBinaryOp::Shl, masked, i32::from(bit_field.bit_offset)))
+    }
+
+    fn hir_binary_const(&self, op: HirBinaryOp, lhs: HirExpr, rhs: i32) -> HirExpr {
+        self.hir_binary(
+            op,
+            lhs,
+            HirExpr::new(
+                ValueType::Scalar(ScalarType::I32),
+                HirExprKind::Const(ConstValue::I32(rhs)),
+            ),
+        )
+    }
+
+    fn hir_binary(&self, op: HirBinaryOp, lhs: HirExpr, rhs: HirExpr) -> HirExpr {
+        HirExpr::new(
+            ValueType::Scalar(ScalarType::I32),
+            HirExprKind::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            },
+        )
     }
 
     fn normalize_runtime_init(
@@ -1962,6 +2809,9 @@ impl HirBuilder {
                 }
                 Ok(1)
             }
+            ast::Init::Designated { .. } => Err(CompileError::new(
+                "designated initializer requires CommonC aggregate object type",
+            )),
             ast::Init::List(values) => {
                 let mut offset = 0;
                 for value in values {
@@ -1972,6 +2822,11 @@ impl HirBuilder {
                         ast::Init::Expr(_) => {
                             offset +=
                                 self.fill_runtime_init(value, &[], ty, out, start + offset)?;
+                        }
+                        ast::Init::Designated { .. } => {
+                            return Err(CompileError::new(
+                                "designated initializer requires CommonC aggregate object type",
+                            ));
                         }
                         ast::Init::List(_) => {
                             let child_dims = nested_init_dims(dims);
@@ -2013,6 +2868,9 @@ impl HirBuilder {
                 }
                 Ok(1)
             }
+            ast::Init::Designated { .. } => Err(CompileError::new(
+                "designated initializer requires CommonC aggregate object type",
+            )),
             ast::Init::List(values) => {
                 let mut offset = 0;
                 for value in values {
@@ -2022,6 +2880,11 @@ impl HirBuilder {
                     match value {
                         ast::Init::Expr(_) => {
                             offset += self.fill_const_init(value, &[], ty, out, start + offset)?;
+                        }
+                        ast::Init::Designated { .. } => {
+                            return Err(CompileError::new(
+                                "designated initializer requires CommonC aggregate object type",
+                            ));
                         }
                         ast::Init::List(_) => {
                             let child_dims = nested_init_dims(dims);
@@ -2040,7 +2903,9 @@ impl HirBuilder {
         match expr {
             ast::Expr::Int(value) => Ok(ConstValue::I32(*value as i32)),
             ast::Expr::Float(value) => Ok(ConstValue::F32(parse_float_literal(value)?.to_bits())),
-            ast::Expr::LValue(lvalue) if lvalue.indices.is_empty() => {
+            ast::Expr::LValue(lvalue)
+                if lvalue.indices.is_empty() && lvalue.projections.is_empty() =>
+            {
                 let Some(id) = self.scopes.resolve(&lvalue.name) else {
                     return Err(CompileError::new(format!(
                         "'{}' is not a known constant",
@@ -2273,6 +3138,7 @@ struct CommonCFunctionInfo {
 struct CommonCParamInfo {
     name: String,
     sig: ParamSig,
+    ty: TypeId,
 }
 
 fn nested_init_dims(dims: &[usize]) -> &[usize] {
@@ -2443,4 +3309,22 @@ fn parse_hex_float_literal(text: &str) -> Result<f32, CompileError> {
         )));
     }
     Ok((value * 2f64.powi(exponent - frac_digits * 4)) as f32)
+}
+
+fn record_word_index(offset: u64) -> Result<usize, CompileError> {
+    if offset % 4 != 0 {
+        return Err(CompileError::new(
+            "record member initializer is not representable by word storage",
+        ));
+    }
+    usize::try_from(offset / 4)
+        .map_err(|_| CompileError::new("record member offset overflows usize"))
+}
+
+fn bit_mask_i32(width: u8) -> i32 {
+    if width >= 32 {
+        -1
+    } else {
+        ((1u32 << u32::from(width)) - 1) as i32
+    }
 }

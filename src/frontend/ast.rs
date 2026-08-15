@@ -57,6 +57,43 @@ pub struct CommonCDecl {
 pub enum CommonCTypeSpec {
     Builtin(Type),
     TypedefName(String),
+    Record(CommonCRecordSpec),
+    Enum(CommonCEnumSpec),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommonCRecordSpec {
+    pub kind: CommonCRecordKind,
+    pub tag: Option<String>,
+    pub fields: Option<Vec<CommonCRecordField>>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CommonCRecordKind {
+    Struct,
+    Union,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommonCRecordField {
+    pub base: CommonCTypeSpec,
+    pub declarator: CommonCDeclarator,
+    pub bit_width: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommonCEnumSpec {
+    pub tag: Option<String>,
+    pub variants: Option<Vec<CommonCEnumVariant>>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommonCEnumVariant {
+    pub name: String,
+    pub value: Option<Expr>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -153,6 +190,11 @@ pub struct VarDef {
 pub enum Init {
     Expr(Expr),
     List(Vec<Init>),
+    Designated {
+        member: String,
+        value: Box<Init>,
+        span: Span,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -243,6 +285,13 @@ pub enum SwitchLabel {
 pub struct LValue {
     pub name: String,
     pub indices: Vec<Expr>,
+    pub projections: Vec<LValueProjection>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LValueProjection {
+    Index(Expr),
+    Member { name: String, via_pointer: bool },
 }
 
 #[derive(Debug, Clone, PartialEq)]

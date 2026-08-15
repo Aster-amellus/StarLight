@@ -362,10 +362,22 @@ fn expr_text(program: &HirProgram, expr: &HirExpr) -> String {
 
 fn place_text(program: &HirProgram, place: &HirPlace) -> String {
     let mut text = symbol_name(program, place.base);
-    for index in &place.indices {
-        text.push('[');
-        text.push_str(&typed_expr_text(program, index));
-        text.push(']');
+    for projection in &place.projections {
+        match projection {
+            crate::hir::tree::HirPlaceProjection::Index { index, .. } => {
+                text.push('[');
+                text.push_str(&typed_expr_text(program, index));
+                text.push(']');
+            }
+            crate::hir::tree::HirPlaceProjection::Field { name, .. } => {
+                text.push('.');
+                text.push_str(name);
+            }
+            crate::hir::tree::HirPlaceProjection::DerefField { name, .. } => {
+                text.push_str("->");
+                text.push_str(name);
+            }
+        }
     }
     text
 }

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::hir::symbol::SymbolId;
-use crate::hir::type_context::{TypeContext, TypeId};
+use crate::hir::type_context::{BitFieldLayout, TypeContext, TypeId};
 use crate::hir::types::{ArrayType, ConstValue, ScalarType, TypeOf, ValueType};
 
 #[derive(Debug)]
@@ -250,7 +250,7 @@ pub enum HirUpdateOp {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HirPlace {
     pub base: SymbolId,
-    pub indices: Vec<HirExpr>,
+    pub projections: Vec<HirPlaceProjection>,
     pub result: PlaceType,
 }
 
@@ -262,6 +262,33 @@ pub enum PlaceType {
         pointee: ScalarType,
         dims: Vec<usize>,
     },
+    CommonCObject {
+        ty: TypeId,
+    },
+    CommonCPointer {
+        pointee: TypeId,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum HirPlaceProjection {
+    Index {
+        index: HirExpr,
+        stride: usize,
+        result: PlaceType,
+    },
+    Field {
+        name: String,
+        offset: u64,
+        bit_field: Option<BitFieldLayout>,
+        result: PlaceType,
+    },
+    DerefField {
+        name: String,
+        offset: u64,
+        bit_field: Option<BitFieldLayout>,
+        result: PlaceType,
+    },
 }
 
 impl PlaceType {
@@ -272,6 +299,10 @@ impl PlaceType {
                 pointee: array.element,
             },
             Self::Pointer { pointee, .. } => ValueType::Pointer { pointee: *pointee },
+            Self::CommonCObject { .. } => ValueType::Void,
+            Self::CommonCPointer { .. } => ValueType::Pointer {
+                pointee: ScalarType::I32,
+            },
         }
     }
 }

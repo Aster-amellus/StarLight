@@ -1,9 +1,11 @@
 use crate::error::CompileError;
 use crate::frontend::ast::{
-    AssignOp, BinaryOp, Block, BlockItem, CommonCDecl, CommonCDeclarator, CommonCFunction,
-    CommonCFunctionDecl, CommonCFunctionParams, CommonCInitDeclarator, CommonCParam,
-    CommonCStorage, CommonCTypeSpec, Decl, Expr, ForInit, Function, Init, Item, LValue, Param,
-    Program, Stmt, SwitchArm, SwitchLabel, Type, UnaryOp, UpdateOp, VarDef,
+    AssignOp, BinaryOp, Block, BlockItem, CommonCDecl, CommonCDeclarator, CommonCEnumSpec,
+    CommonCEnumVariant, CommonCFunction, CommonCFunctionDecl, CommonCFunctionParams,
+    CommonCInitDeclarator, CommonCParam, CommonCRecordField, CommonCRecordKind, CommonCRecordSpec,
+    CommonCStorage, CommonCTypeSpec, Decl, Expr, ForInit, Function, Init, Item, LValue,
+    LValueProjection, Param, Program, Stmt, SwitchArm, SwitchLabel, Type, UnaryOp, UpdateOp,
+    VarDef,
 };
 use crate::frontend::features::{CommonCFeature, CommonCFeatureSet};
 use crate::frontend::lexer::{Lexer, Token, TokenKind};
@@ -18,6 +20,7 @@ pub struct Parser {
     profile: LanguageProfile,
     common_c_features: CommonCFeatureSet,
     ordinary_scopes: Vec<BTreeMap<String, OrdinaryName>>,
+    tag_scopes: Vec<BTreeMap<String, CommonCTagKind>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +28,13 @@ enum OrdinaryName {
     Object,
     Function,
     Typedef,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommonCTagKind {
+    Struct,
+    Union,
+    Enum,
 }
 
 impl Parser {
@@ -55,6 +65,7 @@ impl Parser {
             profile,
             common_c_features,
             ordinary_scopes: vec![BTreeMap::new()],
+            tag_scopes: vec![BTreeMap::new()],
         })
     }
 
@@ -174,6 +185,16 @@ impl Parser {
             None
         };
         let base = self.parse_common_c_type_spec()?;
+        if storage.is_none()
+            && self.at(&TokenKind::Semi)
+            && matches!(base, CommonCTypeSpec::Record(_) | CommonCTypeSpec::Enum(_))
+        {
+            return Ok(CommonCDecl {
+                storage,
+                base,
+                declarators: Vec::new(),
+            });
+        }
         let mut declarators = Vec::new();
         loop {
             let declarator = self.parse_common_c_declarator()?;
@@ -296,6 +317,19 @@ impl Parser {
         }
     }
 
+    fn common_c_declarator_has_incomplete_array(&self, declarator: &CommonCDeclarator) -> bool {
+        match declarator {
+            CommonCDeclarator::Array {
+                declarator, len, ..
+            } => len.is_none() || self.common_c_declarator_has_incomplete_array(declarator),
+            CommonCDeclarator::Pointer { declarator, .. }
+            | CommonCDeclarator::Function { declarator, .. } => {
+                self.common_c_declarator_has_incomplete_array(declarator)
+            }
+            CommonCDeclarator::Abstract { .. } | CommonCDeclarator::Identifier { .. } => false,
+        }
+    }
+
     fn parse_common_c_type_spec(&mut self) -> Result<CommonCTypeSpec, CompileError> {
         if self.eat(&TokenKind::IntKw) {
             Ok(CommonCTypeSpec::Builtin(Type::Int))
@@ -303,6 +337,10 @@ impl Parser {
             Ok(CommonCTypeSpec::Builtin(Type::Float))
         } else if self.eat(&TokenKind::Void) {
             Ok(CommonCTypeSpec::Builtin(Type::Void))
+        } else if self.at(&TokenKind::Struct) || self.at(&TokenKind::Union) {
+            self.parse_common_c_record_spec()
+        } else if self.at(&TokenKind::Enum) {
+            self.parse_common_c_enum_spec()
         } else if let TokenKind::Ident(name) = self.peek().kind.clone() {
             if self.is_typedef_name(&name) {
                 self.advance();
@@ -313,6 +351,135 @@ impl Parser {
         } else {
             Err(self.error_here("expected CommonC type specifier"))
         }
+    }
+
+    fn parse_common_c_record_spec(&mut self) -> Result<CommonCTypeSpec, CompileError> {
+        let (kind, tag_kind, feature, construct) = if self.eat(&TokenKind::Struct) {
+            (
+                CommonCRecordKind::Struct,
+                CommonCTagKind::Struct,
+                CommonCFeature::Structs,
+                "struct type",
+            )
+        } else {
+            self.expect(&TokenKind::Union)?;
+            (
+                CommonCRecordKind::Union,
+                CommonCTagKind::Union,
+                CommonCFeature::Unions,
+                "union type",
+            )
+        };
+        self.require_common_c_feature(feature, construct)?;
+        let span = self.previous().span;
+        let tag = if matches!(self.peek().kind, TokenKind::Ident(_))
+            && !self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|token| token.kind == TokenKind::Colon)
+        {
+            Some(self.expect_ident()?)
+        } else {
+            None
+        };
+        if let Some(tag) = &tag {
+            self.declare_or_check_tag(tag.clone(), tag_kind, span)?;
+        }
+        let fields = if self.eat(&TokenKind::LBrace) {
+            let mut fields = Vec::new();
+            while !self.at(&TokenKind::RBrace) {
+                let base = self.parse_common_c_type_spec()?;
+                loop {
+                    let declarator = self.parse_common_c_declarator_impl(true)?;
+                    if declarator.required_name().is_none() {
+                        self.require_common_c_feature(
+                            CommonCFeature::AnonymousMembers,
+                            "anonymous record member",
+                        )?;
+                    }
+                    if self.common_c_declarator_has_incomplete_array(&declarator) {
+                        self.require_common_c_feature(
+                            CommonCFeature::FlexibleArrayMembers,
+                            "flexible array member",
+                        )?;
+                    }
+                    let bit_width = if self.eat(&TokenKind::Colon) {
+                        self.require_common_c_feature(CommonCFeature::BitFields, "bit-field")?;
+                        Some(self.parse_expr()?)
+                    } else {
+                        None
+                    };
+                    fields.push(CommonCRecordField {
+                        base: base.clone(),
+                        declarator,
+                        bit_width,
+                    });
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::Semi)?;
+            }
+            self.expect(&TokenKind::RBrace)?;
+            Some(fields)
+        } else {
+            if tag.is_none() {
+                return Err(self.error_here("anonymous record declaration requires a definition"));
+            }
+            None
+        };
+        Ok(CommonCTypeSpec::Record(CommonCRecordSpec {
+            kind,
+            tag,
+            fields,
+            span,
+        }))
+    }
+
+    fn parse_common_c_enum_spec(&mut self) -> Result<CommonCTypeSpec, CompileError> {
+        self.require_common_c_feature(CommonCFeature::Enums, "enum type")?;
+        self.expect(&TokenKind::Enum)?;
+        let span = self.previous().span;
+        let tag = if matches!(self.peek().kind, TokenKind::Ident(_)) {
+            Some(self.expect_ident()?)
+        } else {
+            None
+        };
+        if let Some(tag) = &tag {
+            self.declare_or_check_tag(tag.clone(), CommonCTagKind::Enum, span)?;
+        }
+        let variants = if self.eat(&TokenKind::LBrace) {
+            let mut variants = Vec::new();
+            while !self.at(&TokenKind::RBrace) {
+                let span = self.peek().span;
+                let name = self.expect_ident()?;
+                let value = if self.eat(&TokenKind::Assign) {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                self.insert_ordinary_at(name.clone(), OrdinaryName::Object, span)?;
+                variants.push(CommonCEnumVariant { name, value, span });
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+                if self.at(&TokenKind::RBrace) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RBrace)?;
+            Some(variants)
+        } else {
+            if tag.is_none() {
+                return Err(self.error_here("anonymous enum declaration requires a definition"));
+            }
+            None
+        };
+        Ok(CommonCTypeSpec::Enum(CommonCEnumSpec {
+            tag,
+            variants,
+            span,
+        }))
     }
 
     fn parse_common_c_declarator(&mut self) -> Result<CommonCDeclarator, CompileError> {
@@ -489,7 +656,23 @@ impl Parser {
             let mut values = Vec::new();
             if !self.eat(&TokenKind::RBrace) {
                 loop {
-                    values.push(self.parse_init()?);
+                    if self.at(&TokenKind::Dot) {
+                        self.expect(&TokenKind::Dot)?;
+                        let span = self.previous().span;
+                        self.require_common_c_feature(
+                            CommonCFeature::DesignatedInitializers,
+                            "designated initializer",
+                        )?;
+                        let member = self.expect_ident()?;
+                        self.expect(&TokenKind::Assign)?;
+                        values.push(Init::Designated {
+                            member,
+                            value: Box::new(self.parse_init()?),
+                            span,
+                        });
+                    } else {
+                        values.push(self.parse_init()?);
+                    }
                     if self.eat(&TokenKind::Comma) {
                         if self.eat(&TokenKind::RBrace) {
                             break;
@@ -758,6 +941,9 @@ impl Parser {
 
     fn starts_common_c_decl(&self) -> bool {
         self.at(&TokenKind::Typedef)
+            || self.at(&TokenKind::Struct)
+            || self.at(&TokenKind::Union)
+            || self.at(&TokenKind::Enum)
             || (self.common_c_type_features_enabled()
                 && matches!(
                     self.peek().kind,
@@ -1075,24 +1261,57 @@ impl Parser {
 
     fn parse_postfix(&mut self) -> Result<Expr, CompileError> {
         let mut expr = self.parse_primary()?;
-        while self.at(&TokenKind::PlusPlus) || self.at(&TokenKind::MinusMinus) {
-            self.require_common_c("postfix increment/decrement")?;
-            let op = if self.eat(&TokenKind::PlusPlus) {
-                UpdateOp::Increment
-            } else {
-                self.advance();
-                UpdateOp::Decrement
-            };
-            let Expr::LValue(target) = expr else {
-                return Err(
-                    self.error_at_previous("postfix increment/decrement requires an lvalue")
-                );
-            };
-            expr = Expr::Update {
-                target,
-                op,
-                prefix: false,
-            };
+        loop {
+            if self.eat(&TokenKind::LBracket) {
+                let index = self.parse_expr()?;
+                self.expect(&TokenKind::RBracket)?;
+                let Expr::LValue(mut target) = expr else {
+                    return Err(self.error_at_previous("subscript requires an lvalue"));
+                };
+                target.indices.push(index.clone());
+                target.projections.push(LValueProjection::Index(index));
+                expr = Expr::LValue(target);
+                continue;
+            }
+            if self.at(&TokenKind::Dot) || self.at(&TokenKind::Arrow) {
+                self.require_common_c("record member access")?;
+                let via_pointer = if self.eat(&TokenKind::Arrow) {
+                    true
+                } else {
+                    self.expect(&TokenKind::Dot)?;
+                    false
+                };
+                let name = self.expect_ident()?;
+                let Expr::LValue(mut target) = expr else {
+                    return Err(self.error_at_previous("record member access requires an lvalue"));
+                };
+                target
+                    .projections
+                    .push(LValueProjection::Member { name, via_pointer });
+                expr = Expr::LValue(target);
+                continue;
+            }
+            if self.at(&TokenKind::PlusPlus) || self.at(&TokenKind::MinusMinus) {
+                self.require_common_c("postfix increment/decrement")?;
+                let op = if self.eat(&TokenKind::PlusPlus) {
+                    UpdateOp::Increment
+                } else {
+                    self.advance();
+                    UpdateOp::Decrement
+                };
+                let Expr::LValue(target) = expr else {
+                    return Err(
+                        self.error_at_previous("postfix increment/decrement requires an lvalue")
+                    );
+                };
+                expr = Expr::Update {
+                    target,
+                    op,
+                    prefix: false,
+                };
+                continue;
+            }
+            break;
         }
         Ok(expr)
     }
@@ -1118,12 +1337,11 @@ impl Parser {
                     self.expect(&TokenKind::RParen)?;
                     Ok(Expr::Call { name, args })
                 } else {
-                    let mut indices = Vec::new();
-                    while self.eat(&TokenKind::LBracket) {
-                        indices.push(self.parse_expr()?);
-                        self.expect(&TokenKind::RBracket)?;
-                    }
-                    Ok(Expr::LValue(LValue { name, indices }))
+                    Ok(Expr::LValue(LValue {
+                        name,
+                        indices: Vec::new(),
+                        projections: Vec::new(),
+                    }))
                 }
             }
             other => Err(self.error_at_previous(format!("expected expression, found {other:?}"))),
@@ -1193,11 +1411,15 @@ impl Parser {
 
     fn push_ordinary_scope(&mut self) {
         self.ordinary_scopes.push(BTreeMap::new());
+        self.tag_scopes.push(BTreeMap::new());
     }
 
     fn pop_ordinary_scope(&mut self) {
         if self.ordinary_scopes.len() > 1 {
             self.ordinary_scopes.pop();
+        }
+        if self.tag_scopes.len() > 1 {
+            self.tag_scopes.pop();
         }
     }
 
@@ -1249,6 +1471,28 @@ impl Parser {
             == Some(OrdinaryName::Typedef)
     }
 
+    fn declare_or_check_tag(
+        &mut self,
+        name: String,
+        kind: CommonCTagKind,
+        span: crate::error::Span,
+    ) -> Result<(), CompileError> {
+        let Some(scope) = self.tag_scopes.last_mut() else {
+            return Err(CompileError::new("internal error: missing tag scope"));
+        };
+        if let Some(existing) = scope.get(&name) {
+            if *existing != kind {
+                return Err(CompileError::at(
+                    span,
+                    format!("tag '{name}' redeclared with different kind"),
+                ));
+            }
+            return Ok(());
+        }
+        scope.insert(name, kind);
+        Ok(())
+    }
+
     fn peek_ident(&self) -> Option<&str> {
         match &self.peek().kind {
             TokenKind::Ident(name) => Some(name.as_str()),
@@ -1265,7 +1509,10 @@ impl Parser {
             | TokenKind::DotDotDot
             | TokenKind::IntKw
             | TokenKind::FloatKw
-            | TokenKind::Void => true,
+            | TokenKind::Void
+            | TokenKind::Struct
+            | TokenKind::Union
+            | TokenKind::Enum => true,
             TokenKind::Ident(name) => self.is_typedef_name(name),
             _ => false,
         }

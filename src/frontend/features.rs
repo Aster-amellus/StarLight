@@ -143,6 +143,10 @@ impl CommonCFeatureSet {
         self.require_any(
             CommonCFeature::AnonymousMembers,
             &[CommonCFeature::Structs, CommonCFeature::Unions],
+        )?;
+        self.require_any(
+            CommonCFeature::DesignatedInitializers,
+            &[CommonCFeature::Structs, CommonCFeature::Unions],
         )
     }
 
