@@ -814,9 +814,9 @@ fn rvalue_mentions_local(rvalue: &Rvalue, local: LocalId, allow_copy: bool) -> b
         Rvalue::Binary { lhs, rhs, .. } => {
             operand_mentions_local(lhs, local, false) || operand_mentions_local(rhs, local, false)
         }
-        Rvalue::AddressOf(place)
-        | Rvalue::Load(place)
-        | Rvalue::LoadPointer { place, .. } => place_mentions_local(place, local),
+        Rvalue::AddressOf(place) | Rvalue::Load(place) | Rvalue::LoadPointer { place, .. } => {
+            place_mentions_local(place, local)
+        }
     }
 }
 
