@@ -1180,7 +1180,11 @@ impl HirBuilder {
             ));
         }
         if let Some(tag) = &spec.tag {
-            if self.lookup_enum_tag(tag).is_some() {
+            if self
+                .enum_tag_scopes
+                .last()
+                .is_some_and(|scope| scope.contains_key(tag))
+            {
                 return Err(CompileError::at(
                     spec.span,
                     format!("redefinition of enum tag '{tag}'"),
@@ -1195,7 +1199,7 @@ impl HirBuilder {
         let mut next = 0i32;
         for (index, variant) in variants.iter().enumerate() {
             let value = if let Some(expr) = &variant.value {
-                self.eval_const_value(expr)?.to_i32()
+                self.eval_enum_const_i32(expr, variant.span)?
             } else {
                 next
             };
@@ -2381,6 +2385,17 @@ impl HirBuilder {
         name: &str,
         via_pointer: bool,
     ) -> Result<(TypeId, u64, TypeId, Option<BitFieldLayout>), CompileError> {
+        let (record_ty, offset, field_ty, bit_field, _) =
+            self.field_projection_type_with_top_index(ty, name, via_pointer)?;
+        Ok((record_ty, offset, field_ty, bit_field))
+    }
+
+    fn field_projection_type_with_top_index(
+        &self,
+        ty: TypeId,
+        name: &str,
+        via_pointer: bool,
+    ) -> Result<(TypeId, u64, TypeId, Option<BitFieldLayout>, usize), CompileError> {
         let record_ty = if via_pointer {
             match self.type_context.def(ty).map_err(type_context_error)? {
                 TypeDef::Pointer(pointee) => self.latest_complete_record_type(*pointee)?,
@@ -2392,15 +2407,16 @@ impl HirBuilder {
         let layout = DataLayout::rv64_lp64d()
             .record_layout(&self.type_context, record_ty)
             .map_err(|error| CompileError::new(error.to_string()))?;
-        if let Some(field) = layout
+        if let Some((index, field)) = layout
             .fields
             .iter()
-            .find(|field| !field.anonymous && field.name == name)
+            .enumerate()
+            .find(|(_, field)| !field.anonymous && field.name == name)
         {
-            return Ok((record_ty, field.offset, field.ty, field.bit_field));
+            return Ok((record_ty, field.offset, field.ty, field.bit_field, index));
         }
         let mut found = None;
-        for field in &layout.fields {
+        for (index, field) in layout.fields.iter().enumerate() {
             if !field.anonymous {
                 continue;
             }
@@ -2412,15 +2428,15 @@ impl HirBuilder {
                         "record member '{name}' is ambiguous through anonymous members"
                     )));
                 }
-                found = Some((offset, ty, bit_field));
+                found = Some((offset, ty, bit_field, index));
             }
         }
-        let Some((offset, ty, bit_field)) = found else {
+        let Some((offset, ty, bit_field, top_index)) = found else {
             return Err(CompileError::new(format!(
                 "record has no member named '{name}'"
             )));
         };
-        Ok((record_ty, offset, ty, bit_field))
+        Ok((record_ty, offset, ty, bit_field, top_index))
     }
 
     fn anonymous_field_projection(
@@ -2846,14 +2862,16 @@ impl HirBuilder {
                                     "flexible array member cannot be initialized",
                                 ));
                             }
-                            let (_, offset, field_ty, bit_field) = self
-                                .field_projection_type(ty, member, false)
+                            let (_, offset, field_ty, bit_field, top_index) = self
+                                .field_projection_type_with_top_index(ty, member, false)
                                 .map_err(|error| CompileError::at(*span, error.to_string()))?;
                             out.push((offset, field_ty, bit_field, value.as_ref()));
-                            if let Some(index) = positional
-                                .iter()
-                                .position(|field| !field.anonymous && field.name == *member)
-                            {
+                            let top_field = &layout.fields[top_index];
+                            if let Some(index) = positional.iter().position(|field| {
+                                field.name == top_field.name
+                                    && field.offset == top_field.offset
+                                    && field.anonymous == top_field.anonymous
+                            }) {
                                 next = index.saturating_add(1);
                             }
                         }
@@ -3121,6 +3139,97 @@ impl HirBuilder {
                     self.eval_const_value(then_expr)
                 } else {
                     self.eval_const_value(else_expr)
+                }
+            }
+            ast::Expr::LValue(_)
+            | ast::Expr::Call { .. }
+            | ast::Expr::Assign { .. }
+            | ast::Expr::Update { .. } => Err(CompileError::new("expression is not a constant")),
+        }
+    }
+
+    fn eval_enum_const_i32(&self, expr: &ast::Expr, span: Span) -> Result<i32, CompileError> {
+        let value = self.eval_enum_const_integer(expr)?;
+        i32::try_from(value).map_err(|_| {
+            CompileError::at(span, "enum value exceeds the current signed int ABI range")
+        })
+    }
+
+    fn eval_enum_const_integer(&self, expr: &ast::Expr) -> Result<i128, CompileError> {
+        match expr {
+            ast::Expr::Int(value) => Ok(i128::from(*value)),
+            ast::Expr::Float(_) => Err(CompileError::new(
+                "enum value must be an integer constant expression",
+            )),
+            ast::Expr::LValue(lvalue)
+                if lvalue.indices.is_empty() && lvalue.projections.is_empty() =>
+            {
+                let Some(id) = self.scopes.resolve(&lvalue.name) else {
+                    return Err(CompileError::new(format!(
+                        "'{}' is not a known constant",
+                        lvalue.name
+                    )));
+                };
+                match self.symbol(id)?.const_value {
+                    Some(ConstValue::I32(value)) => Ok(i128::from(value)),
+                    Some(ConstValue::F32(_)) | None => Err(CompileError::new(format!(
+                        "'{}' is not an integer constant",
+                        lvalue.name
+                    ))),
+                }
+            }
+            ast::Expr::Unary { op, expr } => {
+                let value = self.eval_enum_const_integer(expr)?;
+                match op {
+                    ast::UnaryOp::Pos => Ok(value),
+                    ast::UnaryOp::Neg => value.checked_neg().ok_or_else(|| {
+                        CompileError::new("enum constant expression overflows signed integer range")
+                    }),
+                    ast::UnaryOp::Not => Ok(i128::from(value == 0)),
+                    ast::UnaryOp::BitNot => {
+                        let value = i32::try_from(value).map_err(|_| {
+                            CompileError::new("enum value exceeds the current signed int ABI range")
+                        })?;
+                        Ok(i128::from(!value))
+                    }
+                }
+            }
+            ast::Expr::Binary {
+                op: ast::BinaryOp::And,
+                left,
+                right,
+            } => {
+                if self.eval_enum_const_integer(left)? == 0 {
+                    Ok(0)
+                } else {
+                    Ok(i128::from(self.eval_enum_const_integer(right)? != 0))
+                }
+            }
+            ast::Expr::Binary {
+                op: ast::BinaryOp::Or,
+                left,
+                right,
+            } => {
+                if self.eval_enum_const_integer(left)? != 0 {
+                    Ok(1)
+                } else {
+                    Ok(i128::from(self.eval_enum_const_integer(right)? != 0))
+                }
+            }
+            ast::Expr::Binary { op, left, right } => {
+                let lhs = self.eval_enum_const_integer(left)?;
+                let rhs = self.eval_enum_const_integer(right)?;
+                eval_enum_const_binary(*op, lhs, rhs)
+            }
+            ast::Expr::Conditional {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                if self.eval_enum_const_integer(cond)? != 0 {
+                    self.eval_enum_const_integer(then_expr)
+                } else {
+                    self.eval_enum_const_integer(else_expr)
                 }
             }
             ast::Expr::LValue(_)
@@ -3409,6 +3518,78 @@ fn eval_const_binary(
             ConstValue::I32(lhs.to_i32().wrapping_rem(rhs.to_i32()))
         }
     })
+}
+
+fn eval_enum_const_binary(op: ast::BinaryOp, lhs: i128, rhs: i128) -> Result<i128, CompileError> {
+    match op {
+        ast::BinaryOp::Or => Ok(i128::from(lhs != 0 || rhs != 0)),
+        ast::BinaryOp::And => Ok(i128::from(lhs != 0 && rhs != 0)),
+        ast::BinaryOp::Eq => Ok(i128::from(lhs == rhs)),
+        ast::BinaryOp::Ne => Ok(i128::from(lhs != rhs)),
+        ast::BinaryOp::Lt => Ok(i128::from(lhs < rhs)),
+        ast::BinaryOp::Le => Ok(i128::from(lhs <= rhs)),
+        ast::BinaryOp::Gt => Ok(i128::from(lhs > rhs)),
+        ast::BinaryOp::Ge => Ok(i128::from(lhs >= rhs)),
+        ast::BinaryOp::Add => lhs.checked_add(rhs).ok_or_else(enum_const_overflow),
+        ast::BinaryOp::Sub => lhs.checked_sub(rhs).ok_or_else(enum_const_overflow),
+        ast::BinaryOp::Mul => lhs.checked_mul(rhs).ok_or_else(enum_const_overflow),
+        ast::BinaryOp::Div => {
+            if rhs == 0 {
+                return Err(CompileError::new("division by zero in constant expression"));
+            }
+            lhs.checked_div(rhs).ok_or_else(enum_const_overflow)
+        }
+        ast::BinaryOp::Rem => {
+            if rhs == 0 {
+                return Err(CompileError::new(
+                    "remainder by zero in constant expression",
+                ));
+            }
+            lhs.checked_rem(rhs).ok_or_else(enum_const_overflow)
+        }
+        ast::BinaryOp::BitAnd | ast::BinaryOp::BitOr | ast::BinaryOp::BitXor => {
+            let lhs = i32::try_from(lhs).map_err(|_| {
+                CompileError::new("enum value exceeds the current signed int ABI range")
+            })?;
+            let rhs = i32::try_from(rhs).map_err(|_| {
+                CompileError::new("enum value exceeds the current signed int ABI range")
+            })?;
+            let value = match op {
+                ast::BinaryOp::BitAnd => lhs & rhs,
+                ast::BinaryOp::BitOr => lhs | rhs,
+                ast::BinaryOp::BitXor => lhs ^ rhs,
+                _ => {
+                    return Err(CompileError::new(
+                        "internal error: non-bitwise enum operator reached bitwise evaluator",
+                    ));
+                }
+            };
+            Ok(i128::from(value))
+        }
+        ast::BinaryOp::Shl | ast::BinaryOp::Shr => {
+            if !(0..32).contains(&rhs) {
+                return Err(CompileError::new(
+                    "shift count in constant expression must be between 0 and 31",
+                ));
+            }
+            let lhs = i32::try_from(lhs).map_err(|_| {
+                CompileError::new("enum value exceeds the current signed int ABI range")
+            })?;
+            let shift = u32::try_from(rhs).map_err(|_| {
+                CompileError::new("shift count in constant expression must be between 0 and 31")
+            })?;
+            let value = if op == ast::BinaryOp::Shl {
+                lhs.checked_shl(shift).ok_or_else(enum_const_overflow)?
+            } else {
+                lhs.checked_shr(shift).ok_or_else(enum_const_overflow)?
+            };
+            Ok(i128::from(value))
+        }
+    }
+}
+
+fn enum_const_overflow() -> CompileError {
+    CompileError::new("enum constant expression overflows signed integer range")
 }
 
 fn parse_float_literal(text: &str) -> Result<f32, CompileError> {

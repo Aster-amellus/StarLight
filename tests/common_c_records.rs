@@ -367,6 +367,36 @@ fn enum_auto_increment_overflow_is_rejected_without_wrapping() {
 }
 
 #[test]
+fn explicit_enum_values_are_checked_before_storing_current_int_abi() {
+    for source in [
+        "enum E { A = 2147483648 }; int main(void) { return 0; }",
+        "enum E { A = -2147483649 }; int main(void) { return 0; }",
+        "enum E { A = 2147483647 + 1 }; int main(void) { return 0; }",
+    ] {
+        let error = error_string(build_typed_hir_with_config(source, records_config()));
+        assert!(error.contains("signed int ABI range"), "{error}");
+    }
+}
+
+#[test]
+fn enum_tag_definition_shadows_only_in_current_scope() {
+    assert_starlight_matches_gcc(
+        r#"
+        enum E { A = 1 };
+        int main(void) {
+            int value = A;
+            {
+                enum E { A = 2 };
+                value = value + A * 10;
+            }
+            return value;
+        }
+        "#,
+        records_config(),
+    );
+}
+
+#[test]
 fn aggregate_by_value_parameter_and_return_fail_closed() {
     let param_error = error_string(build_typed_hir_with_config(
         "struct S { int x; }; int f(struct S s) { return s.x; } int main(void) { return 0; }",
@@ -484,6 +514,20 @@ fn mixed_designated_then_positional_initializer_advances_after_designator() {
         int main(void) {
             struct Triple t = { .y = 2, 3 };
             return t.x + t.y + t.z * 10;
+        }
+        "#,
+        records_extension_config(),
+    );
+}
+
+#[test]
+fn promoted_anonymous_designator_advances_after_top_level_container() {
+    assert_starlight_matches_gcc(
+        r#"
+        struct Outer { union { int x; int y; }; int z; };
+        int main(void) {
+            struct Outer o = { .x = 2, 3 };
+            return o.y + o.z * 10;
         }
         "#,
         records_extension_config(),
