@@ -5,13 +5,16 @@
 //! only verified and legalized [`VirExecutablePlan`] values derived from a
 //! validated [`crate::codegen::target::ExecutableSpec`].
 
-use crate::codegen::target::{ExecutableSpec, TargetProfile};
+use crate::codegen::target::ExecutableSpec;
 use crate::codegen::vector::{ElementWidth, Lmul, TailPolicy, VectorMemoryMode, VectorOperation};
 use crate::hir::{ConstValue, ScalarType, SymbolId};
 use crate::mir::analysis::{
     ScalarStatementRef, VectorBinaryOp, VectorLoweringNodeKind, VectorLoweringPlan,
 };
-use crate::mir::{BasicBlockId, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Statement};
+use crate::mir::{
+    BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Statement,
+    Terminator,
+};
 
 const MIN_SLP_LANES: u16 = 2;
 
@@ -327,12 +330,6 @@ pub fn legalize_vir_plan(
     plan: &VirFunctionPlan,
 ) -> Result<VirExecutablePlan, VirRejectReason> {
     verify_vir_plan(plan)?;
-    match target.profile() {
-        TargetProfile::Rvv10Fixed | TargetProfile::Rvv10Scalable => {}
-        TargetProfile::ScalarRv64Gc | TargetProfile::CustomPredicated { .. } => {
-            return Err(VirRejectReason::UnsupportedTargetProfile);
-        }
-    }
     if !target.supports_vector_type(ElementWidth::Bits32, Lmul::One) {
         return Err(VirRejectReason::UnsupportedVectorType);
     }
@@ -429,7 +426,8 @@ pub fn build_slp_vir_slices(function: &MirFunction) -> Vec<VirFunctionPlan> {
     for (block_id, block) in function.blocks.iter() {
         let mut index = 0usize;
         while index < block.statements.len() {
-            let Some(seed) = SlpStatement::parse(block_id, index, &block.statements) else {
+            let Some(seed) = SlpStatement::parse(function, block_id, index, &block.statements)
+            else {
                 index += 1;
                 continue;
             };
@@ -441,7 +439,8 @@ pub fn build_slp_vir_slices(function: &MirFunction) -> Vec<VirFunctionPlan> {
                 if next_index >= block.statements.len() {
                     break;
                 }
-                let Some(next) = SlpStatement::parse(block_id, next_index, &block.statements)
+                let Some(next) =
+                    SlpStatement::parse(function, block_id, next_index, &block.statements)
                 else {
                     break;
                 };
@@ -557,9 +556,14 @@ struct SlpStatement {
 }
 
 impl SlpStatement {
-    fn parse(block: BasicBlockId, statement: usize, statements: &[Statement]) -> Option<Self> {
+    fn parse(
+        function: &MirFunction,
+        block: BasicBlockId,
+        statement: usize,
+        statements: &[Statement],
+    ) -> Option<Self> {
         Self::parse_direct(block, statement, statements)
-            .or_else(|| Self::parse_temp_store(block, statement, statements))
+            .or_else(|| Self::parse_temp_store(function, block, statement, statements))
     }
 
     fn parse_direct(
@@ -593,6 +597,7 @@ impl SlpStatement {
     }
 
     fn parse_temp_store(
+        function: &MirFunction,
         block: BasicBlockId,
         statement: usize,
         statements: &[Statement],
@@ -615,6 +620,16 @@ impl SlpStatement {
             return None;
         };
         if temp != stored_temp {
+            return None;
+        }
+        if function
+            .locals
+            .get(*temp)
+            .is_none_or(|decl| decl.kind != LocalKind::Temp)
+        {
+            return None;
+        }
+        if !local_is_private_to_temp_store(function, block, statement, *temp) {
             return None;
         }
         let (output, index) = indexed_global_const_i32(place)?;
@@ -747,6 +762,108 @@ fn push_node(nodes: &mut Vec<VirNode>, kind: VirNodeKind) -> Result<VirValueId, 
     Ok(id)
 }
 
+fn local_is_private_to_temp_store(
+    function: &MirFunction,
+    source_block: BasicBlockId,
+    source_statement: usize,
+    temp: LocalId,
+) -> bool {
+    for (block_id, block) in function.blocks.iter() {
+        for (statement_index, statement) in block.statements.iter().enumerate() {
+            let allowed_definition =
+                block_id == source_block && statement_index == source_statement;
+            let allowed_store = block_id == source_block && statement_index == source_statement + 1;
+            if statement_mentions_local(statement, temp, allowed_definition, allowed_store) {
+                return false;
+            }
+        }
+        if terminator_mentions_local(&block.terminator, temp) {
+            return false;
+        }
+    }
+    true
+}
+
+fn statement_mentions_local(
+    statement: &Statement,
+    local: LocalId,
+    allow_assignment_place: bool,
+    allow_rvalue_copy: bool,
+) -> bool {
+    match statement {
+        Statement::Assign { place, rvalue } => {
+            if !allow_assignment_place && place_mentions_local(place, local) {
+                return true;
+            }
+            rvalue_mentions_local(rvalue, local, allow_rvalue_copy)
+        }
+        Statement::Store { address, value, .. } => {
+            operand_mentions_local(address, local, false)
+                || operand_mentions_local(value, local, false)
+        }
+        Statement::ZeroInit { place, .. } => place_mentions_local(place, local),
+    }
+}
+
+fn rvalue_mentions_local(rvalue: &Rvalue, local: LocalId, allow_copy: bool) -> bool {
+    match rvalue {
+        Rvalue::Use(operand) => operand_mentions_local(operand, local, allow_copy),
+        Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => {
+            operand_mentions_local(arg, local, false)
+        }
+        Rvalue::Binary { lhs, rhs, .. } => {
+            operand_mentions_local(lhs, local, false) || operand_mentions_local(rhs, local, false)
+        }
+        Rvalue::AddressOf(place) | Rvalue::Load(place) => place_mentions_local(place, local),
+    }
+}
+
+fn terminator_mentions_local(terminator: &Terminator, local: LocalId) -> bool {
+    match terminator {
+        Terminator::Goto(_) | Terminator::Unreachable => false,
+        Terminator::SwitchBool { discr, .. } | Terminator::SwitchInt { discr, .. } => {
+            operand_mentions_local(discr, local, false)
+        }
+        Terminator::Call {
+            args, destination, ..
+        } => {
+            args.iter()
+                .any(|arg| operand_mentions_local(arg, local, false))
+                || destination
+                    .as_ref()
+                    .is_some_and(|place| place_mentions_local(place, local))
+        }
+        Terminator::Return(value) => value
+            .as_ref()
+            .is_some_and(|operand| operand_mentions_local(operand, local, false)),
+    }
+}
+
+fn operand_mentions_local(operand: &Operand, local: LocalId, allow_exact_copy: bool) -> bool {
+    match operand {
+        Operand::Const(_) => false,
+        Operand::Copy(place) => {
+            if allow_exact_copy
+                && matches!(place.as_ref(), Place::Local(candidate) if *candidate == local)
+            {
+                return false;
+            }
+            place_mentions_local(place, local)
+        }
+        Operand::Move(place) => place_mentions_local(place, local),
+    }
+}
+
+fn place_mentions_local(place: &Place, local: LocalId) -> bool {
+    match place {
+        Place::Local(candidate) | Place::Deref(candidate) => *candidate == local,
+        Place::Global(_) => false,
+        Place::Index { base, index, .. } => {
+            place_mentions_local(base, local) || operand_mentions_local(index, local, false)
+        }
+    }
+}
+
 fn indexed_global_const_i32(place: &Place) -> Option<(SymbolId, i32)> {
     let Place::Index {
         base,
@@ -863,7 +980,7 @@ mod tests {
             .unwrap_or_else(|error| panic!("target validation failed: {error}"));
         assert_eq!(
             legalize_vir_plan(&target, &plan),
-            Err(VirRejectReason::UnsupportedTargetProfile)
+            Err(VirRejectReason::UnsupportedVectorType)
         );
     }
 }

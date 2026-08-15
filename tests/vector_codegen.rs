@@ -239,11 +239,35 @@ fn source_rvv_target_rejects_slp_with_live_scalar_outputs() {
         .expect_err("SLP live-out source must fail closed under --require-vector");
     let detail = error.to_string();
     assert!(
-        detail.contains("vector lowering required but no candidates were emitted"),
+        detail.contains("vector lowering required but no legal vector plan was produced")
+            || detail.contains("vector lowering required but no candidates were emitted"),
         "{error}"
     );
+}
+
+#[test]
+fn optional_slp_with_cross_block_live_scalar_outputs_falls_back() {
+    let config = CompilerConfig::default()
+        .with_compile_options(CompileOptions { optimize: true })
+        .with_builtin_target(BuiltinProfile::Rvv10Fixed { vector_bits: 128 });
+    let asm = compile_to_asm_with_config(slp_cross_block_liveout_source(), config)
+        .unwrap_or_else(|error| panic!("optional SLP fallback compile failed: {error}"));
+    assert!(!asm.contains("\tvle32.v "), "{asm}");
+    assert!(!asm.contains("\tvse32.v "), "{asm}");
+}
+
+#[test]
+fn require_vector_rejects_slp_with_cross_block_live_scalar_outputs() {
+    let config = CompilerConfig::default()
+        .with_compile_options(CompileOptions { optimize: true })
+        .with_builtin_target(BuiltinProfile::Rvv10Fixed { vector_bits: 128 })
+        .with_require_vector(true);
+    let error = compile_to_asm_with_config(slp_cross_block_liveout_source(), config)
+        .expect_err("cross-block SLP live-out source must fail closed under --require-vector");
+    let detail = error.to_string();
     assert!(
-        detail.contains("SLP scalar machine slice leaves replaced definitions live"),
+        detail.contains("vector lowering required but no legal vector plan was produced")
+            || detail.contains("vector lowering required but no candidates were emitted"),
         "{error}"
     );
 }
@@ -335,6 +359,32 @@ int main() {
   c[2] = a[2] + 3;
   c[3] = a[3] + 3;
   return c[0] + c[1] + c[2] + c[3];
+}
+"#
+}
+
+fn slp_cross_block_liveout_source() -> &'static str {
+    r#"
+int a[4];
+int c[4];
+int flag;
+int main() {
+  int t0;
+  int t1;
+  int t2;
+  int t3;
+  t0 = a[0] + 3;
+  c[0] = t0;
+  t1 = a[1] + 3;
+  c[1] = t1;
+  t2 = a[2] + 3;
+  c[2] = t2;
+  t3 = a[3] + 3;
+  c[3] = t3;
+  if (flag) {
+    return t0 + t1 + t2 + t3;
+  }
+  return 0;
 }
 "#
 }

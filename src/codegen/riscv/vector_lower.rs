@@ -21,7 +21,7 @@ use super::machine::lower_lir_function_to_machine_with_maps;
 use super::machine::target::ZERO;
 use super::machine::{
     MachineBlockId, MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg,
-    MachineVRegId, PseudoOpcode, RegClass, RvOpcode,
+    MachineVRegId, PseudoOpcode, RegClass, RvOpcode, analyze_machine_liveness,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -369,6 +369,18 @@ fn validate_slp_scalar_defs_dead_after_slice(
     }
     if defs.is_empty() {
         return Ok(());
+    }
+    let liveness = analyze_machine_liveness(function);
+    if let Some(block_liveness) = liveness.block_liveness.get(&binding.machine_block.raw()) {
+        for def in &defs {
+            if let MachineReg::Virt(vreg) = def {
+                if block_liveness.live_out.contains(&vreg.raw()) {
+                    return Err(CompileError::new(
+                        "SLP scalar machine slice leaves replaced definitions live",
+                    ));
+                }
+            }
+        }
     }
     for inst in block.insts.iter().skip(binding.end) {
         if machine_inst_uses_any(inst, &defs) {

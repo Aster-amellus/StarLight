@@ -1,4 +1,7 @@
-use starlight_compiler::codegen::target::BuiltinProfile;
+use starlight_compiler::codegen::target::{BuiltinProfile, TargetProfile};
+use starlight_compiler::codegen::vector::{
+    AbiSpec, InactiveLanePolicy, MaskRepresentation, RegisterRef, VectorCallingConvention,
+};
 use starlight_compiler::collection::Arena;
 use starlight_compiler::hir::{ConstValue, FunctionSig, HirType, ScalarType, SymbolId};
 use starlight_compiler::mir::analysis::alias::AliasFacts;
@@ -105,6 +108,43 @@ fn slp_legalization_rejects_lanes_wider_than_fixed_vlen() {
             minimum_bits: 65536
         })
     ));
+}
+
+#[test]
+fn vir_legalization_accepts_custom_predicated_capabilities() {
+    let function = slp_fixture(MirBinaryOp::Add, true);
+    let slices = build_slp_vir_slices(&function);
+    assert_eq!(slices.len(), 1);
+    let mut draft = BuiltinProfile::Rvv10Fixed { vector_bits: 128 }.draft();
+    draft.profile = Some(TargetProfile::CustomPredicated {
+        name: "portable_pred".to_string(),
+        revision: 1,
+    });
+    if let Some(mask) = &mut draft.mask {
+        mask.representation = MaskRepresentation::PredicateRegisters;
+        mask.inactive_lane_policies =
+            vec![InactiveLanePolicy::Merge, InactiveLanePolicy::Undisturbed];
+    }
+    if let Some(registers) = &mut draft.registers {
+        registers.predicate_registers = 8;
+        registers.dedicated_mask = Some(RegisterRef::Predicate(0));
+    }
+    draft.abi = Some(AbiSpec {
+        convention: VectorCallingConvention::CustomPredicated,
+        stack_alignment_bytes: 16,
+        vector_arguments: Vec::new(),
+        vector_returns: Vec::new(),
+        predicate_arguments: Vec::new(),
+        predicate_returns: Vec::new(),
+        callee_saved_vectors: Vec::new(),
+        callee_saved_predicates: Vec::new(),
+        preserves_vector_length_state: false,
+    });
+    let target = draft
+        .validate()
+        .unwrap_or_else(|error| panic!("custom target validation failed: {error}"));
+    legalize_vir_plan(&target, &slices[0])
+        .unwrap_or_else(|reason| panic!("custom VIR legalization failed: {reason:?}"));
 }
 
 #[test]
