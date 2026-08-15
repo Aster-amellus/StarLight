@@ -6,8 +6,9 @@ use starlight_compiler::mir::analysis::memory_ssa::MemorySsaLite;
 use starlight_compiler::mir::analysis::scev::ScevAnalysis;
 use starlight_compiler::mir::analysis::{
     Cfg, DominatorTree, LoopInfo, LoopNestAnalysis, VectorPlanAnalysis, VectorPlanDecision,
-    VirNodeKind, VirProducer, VirStoreKind, admitted_vir_cost, build_slp_vir_slices,
-    build_vector_lowering_plan, estimate_vir_cost, legalize_vir_plan, verify_vir_plan,
+    VirNodeKind, VirProducer, VirRejectReason, VirStoreKind, admitted_vir_cost,
+    build_slp_vir_slices, build_vector_lowering_plan, estimate_vir_cost, legalize_vir_plan,
+    verify_vir_plan,
 };
 use starlight_compiler::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirType,
@@ -48,7 +49,8 @@ fn slp_builder_packs_contiguous_i32_binary_stores() {
         slice.producer(),
         VirProducer::Slp {
             block: BasicBlockId::from_raw(0),
-            first_statement: 0
+            first_statement: 0,
+            statements_per_lane: 1
         }
     );
     assert_eq!(slice.nodes().len(), 3);
@@ -70,6 +72,39 @@ fn slp_builder_packs_contiguous_i32_binary_stores() {
         .unwrap_or_else(|error| panic!("target validation failed: {error}"));
     legalize_vir_plan(&target, slice)
         .unwrap_or_else(|reason| panic!("SLP VIR legalization failed: {reason:?}"));
+}
+
+#[test]
+fn slp_builder_preserves_2048_lanes_without_u8_truncation() {
+    let function = slp_fixture_lanes(MirBinaryOp::Add, 2048, true);
+    let slices = build_slp_vir_slices(&function);
+    assert_eq!(slices.len(), 1);
+    assert!(matches!(
+        slices[0].stores()[0].kind(),
+        VirStoreKind::SlpUnitStrideI32 { lanes: 2048, .. }
+    ));
+    let target = BuiltinProfile::Rvv10Fixed { vector_bits: 65536 }
+        .executable()
+        .unwrap_or_else(|error| panic!("target validation failed: {error}"));
+    legalize_vir_plan(&target, &slices[0])
+        .unwrap_or_else(|reason| panic!("2048-lane SLP legalization failed: {reason:?}"));
+}
+
+#[test]
+fn slp_legalization_rejects_lanes_wider_than_fixed_vlen() {
+    let function = slp_fixture_lanes(MirBinaryOp::Add, 2049, true);
+    let slices = build_slp_vir_slices(&function);
+    assert_eq!(slices.len(), 1);
+    let target = BuiltinProfile::Rvv10Fixed { vector_bits: 65536 }
+        .executable()
+        .unwrap_or_else(|error| panic!("target validation failed: {error}"));
+    assert!(matches!(
+        legalize_vir_plan(&target, &slices[0]),
+        Err(VirRejectReason::FixedLanesExceedTarget {
+            lanes: 2049,
+            minimum_bits: 65536
+        })
+    ));
 }
 
 #[test]
@@ -157,11 +192,15 @@ fn loop_fixture() -> LoopFixture {
 }
 
 fn slp_fixture(op: MirBinaryOp, contiguous: bool) -> MirFunction {
+    slp_fixture_lanes(op, 4, contiguous)
+}
+
+fn slp_fixture_lanes(op: MirBinaryOp, lanes: i32, contiguous: bool) -> MirFunction {
     let locals = Arena::new();
     let input = SymbolId::from_raw(20);
     let output = SymbolId::from_raw(21);
     let mut statements = Vec::new();
-    for lane in 0..4 {
+    for lane in 0..lanes {
         let store_index = if contiguous { lane } else { lane * 2 };
         statements.push(Statement::Assign {
             place: indexed_const(output, store_index),

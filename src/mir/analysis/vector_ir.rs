@@ -13,7 +13,7 @@ use crate::mir::analysis::{
 };
 use crate::mir::{BasicBlockId, MirBinaryOp, MirFunction, Operand, Place, Rvalue, Statement};
 
-const MIN_SLP_LANES: u8 = 2;
+const MIN_SLP_LANES: u16 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VirProducer {
@@ -23,13 +23,14 @@ pub enum VirProducer {
     Slp {
         block: BasicBlockId,
         first_statement: usize,
+        statements_per_lane: u16,
     },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VirVectorLength {
     Scalable,
-    Fixed { lanes: u8 },
+    Fixed { lanes: u16 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +56,7 @@ pub enum VirNodeKind {
     },
     SlpUnitStrideLoadI32 {
         place: Place,
-        lanes: u8,
+        lanes: u16,
     },
     ScalarSplatI32 {
         operand: Operand,
@@ -93,7 +94,7 @@ pub enum VirStoreKind {
     SlpUnitStrideI32 {
         place: Place,
         value: VirValueId,
-        lanes: u8,
+        lanes: u16,
     },
 }
 
@@ -202,15 +203,22 @@ pub enum VirRejectReason {
     EmptyPlan,
     NodeIdMismatch { expected: u32, actual: u32 },
     UnknownValue { value: VirValueId },
-    InvalidLaneCount { lanes: u8 },
+    InvalidLaneCount { lanes: u16 },
     UnsupportedProducer,
+    ProducerShapeMismatch,
     UnsupportedTargetProfile,
+    VectorLengthMismatch,
     UnsupportedVectorType,
     UnsupportedTailPolicy,
     UnsupportedMemoryMode,
     MissingCapability(VectorOperation),
     UnsupportedSlpStatement { site: ScalarStatementRef },
     UnsupportedSlpShape { block: BasicBlockId },
+    UnsupportedStatementSpan { statements_per_lane: u16 },
+    InconsistentLaneCount,
+    FixedLanesExceedTarget { lanes: u16, minimum_bits: u32 },
+    UnsupportedStoreValue,
+    UnsupportedMemoryPlace,
     NodeLimitExceeded,
 }
 
@@ -226,6 +234,31 @@ pub fn verify_vir_plan(plan: &VirFunctionPlan) -> Result<(), VirRejectReason> {
     if plan.nodes.is_empty() || plan.stores.is_empty() {
         return Err(VirRejectReason::EmptyPlan);
     }
+    match plan.producer {
+        VirProducer::Loop { .. } => {
+            if !matches!(plan.vector_length, VirVectorLength::Scalable)
+                || !matches!(plan.tail, VirTail::ActiveMask)
+            {
+                return Err(VirRejectReason::VectorLengthMismatch);
+            }
+        }
+        VirProducer::Slp {
+            statements_per_lane,
+            ..
+        } => {
+            if !(1..=2).contains(&statements_per_lane) {
+                return Err(VirRejectReason::UnsupportedStatementSpan {
+                    statements_per_lane,
+                });
+            }
+            if !matches!(plan.vector_length, VirVectorLength::Fixed { .. })
+                || !matches!(plan.tail, VirTail::Exact)
+            {
+                return Err(VirRejectReason::VectorLengthMismatch);
+            }
+        }
+    }
+    let mut slp_lanes = None;
     for (expected, node) in plan.nodes.iter().enumerate() {
         let expected = u32::try_from(expected).map_err(|_| VirRejectReason::NodeLimitExceeded)?;
         if node.id.raw() != expected {
@@ -239,18 +272,50 @@ pub fn verify_vir_plan(plan: &VirFunctionPlan) -> Result<(), VirRejectReason> {
                 require_defined(*lhs, expected)?;
                 require_defined(*rhs, expected)?;
             }
-            VirNodeKind::SlpUnitStrideLoadI32 { lanes, .. } => require_slp_lanes(*lanes)?,
-            VirNodeKind::UnitStrideLoadI32 { .. } | VirNodeKind::ScalarSplatI32 { .. } => {}
+            VirNodeKind::SlpUnitStrideLoadI32 { place, lanes } => {
+                if !matches!(plan.producer, VirProducer::Slp { .. }) {
+                    return Err(VirRejectReason::ProducerShapeMismatch);
+                }
+                require_slp_lanes(*lanes)?;
+                require_slp_memory_place(place)?;
+                record_slp_lanes(&mut slp_lanes, *lanes)?;
+            }
+            VirNodeKind::UnitStrideLoadI32 { place, .. } => {
+                if !matches!(plan.producer, VirProducer::Loop { .. }) {
+                    return Err(VirRejectReason::ProducerShapeMismatch);
+                }
+                require_loop_memory_place(place)?;
+            }
+            VirNodeKind::ScalarSplatI32 { .. } => {}
         }
     }
     for store in &plan.stores {
         match &store.kind {
-            VirStoreKind::UnitStrideI32 { value, .. } => {
+            VirStoreKind::UnitStrideI32 { place, value, .. } => {
+                if !matches!(plan.producer, VirProducer::Loop { .. }) {
+                    return Err(VirRejectReason::ProducerShapeMismatch);
+                }
+                require_loop_memory_place(place)?;
                 require_defined(*value, plan.nodes.len() as u32)?;
             }
-            VirStoreKind::SlpUnitStrideI32 { value, lanes, .. } => {
+            VirStoreKind::SlpUnitStrideI32 {
+                place,
+                value,
+                lanes,
+            } => {
+                if !matches!(plan.producer, VirProducer::Slp { .. }) {
+                    return Err(VirRejectReason::ProducerShapeMismatch);
+                }
                 require_slp_lanes(*lanes)?;
+                require_slp_memory_place(place)?;
+                record_slp_lanes(&mut slp_lanes, *lanes)?;
                 require_defined(*value, plan.nodes.len() as u32)?;
+                if !matches!(
+                    plan.nodes[value.raw() as usize].kind,
+                    VirNodeKind::BinaryI32 { .. }
+                ) {
+                    return Err(VirRejectReason::UnsupportedStoreValue);
+                }
             }
         }
     }
@@ -270,6 +335,17 @@ pub fn legalize_vir_plan(
     }
     if !target.supports_vector_type(ElementWidth::Bits32, Lmul::One) {
         return Err(VirRejectReason::UnsupportedVectorType);
+    }
+    if let VirVectorLength::Fixed { lanes } = plan.vector_length {
+        let Some(minimum_bits) = target.vector_length().minimum_vector_bits() else {
+            return Err(VirRejectReason::UnsupportedVectorType);
+        };
+        if u32::from(lanes) * u32::from(ElementWidth::Bits32.bits()) > minimum_bits {
+            return Err(VirRejectReason::FixedLanesExceedTarget {
+                lanes,
+                minimum_bits,
+            });
+        }
     }
     if !target
         .memory()
@@ -353,29 +429,36 @@ pub fn build_slp_vir_slices(function: &MirFunction) -> Vec<VirFunctionPlan> {
     for (block_id, block) in function.blocks.iter() {
         let mut index = 0usize;
         while index < block.statements.len() {
-            let Some(seed) = SlpStatement::parse(block_id, index, &block.statements[index]) else {
+            let Some(seed) = SlpStatement::parse(block_id, index, &block.statements) else {
                 index += 1;
                 continue;
             };
-            let mut lanes = 1u8;
-            while index + usize::from(lanes) < block.statements.len() {
-                let next_index = index + usize::from(lanes);
-                let Some(next) =
-                    SlpStatement::parse(block_id, next_index, &block.statements[next_index])
+            let statements_per_lane = seed.statements_per_lane;
+            let mut lanes = 1u16;
+            while let Some(next_index) =
+                index.checked_add(usize::from(lanes) * usize::from(statements_per_lane))
+            {
+                if next_index >= block.statements.len() {
+                    break;
+                }
+                let Some(next) = SlpStatement::parse(block_id, next_index, &block.statements)
                 else {
                     break;
                 };
                 if !seed.extends(&next, lanes) {
                     break;
                 }
-                lanes += 1;
+                let Some(next_lanes) = lanes.checked_add(1) else {
+                    break;
+                };
+                lanes = next_lanes;
             }
             if lanes >= MIN_SLP_LANES {
                 if let Ok(plan) = seed.into_plan(function.symbol, lanes) {
                     slices.push(plan);
                 }
             }
-            index += usize::from(lanes);
+            index += usize::from(lanes) * usize::from(statements_per_lane);
         }
     }
     slices
@@ -389,11 +472,52 @@ fn require_defined(value: VirValueId, limit: u32) -> Result<(), VirRejectReason>
     }
 }
 
-fn require_slp_lanes(lanes: u8) -> Result<(), VirRejectReason> {
+fn require_slp_lanes(lanes: u16) -> Result<(), VirRejectReason> {
     if lanes >= MIN_SLP_LANES {
         Ok(())
     } else {
         Err(VirRejectReason::InvalidLaneCount { lanes })
+    }
+}
+
+fn record_slp_lanes(slot: &mut Option<u16>, lanes: u16) -> Result<(), VirRejectReason> {
+    match *slot {
+        Some(existing) if existing != lanes => Err(VirRejectReason::InconsistentLaneCount),
+        Some(_) => Ok(()),
+        None => {
+            *slot = Some(lanes);
+            Ok(())
+        }
+    }
+}
+
+fn require_loop_memory_place(place: &Place) -> Result<(), VirRejectReason> {
+    let Place::Index {
+        index: Operand::Copy(_),
+        stride: 1,
+        element: ScalarType::I32,
+        ..
+    } = place
+    else {
+        return Err(VirRejectReason::UnsupportedMemoryPlace);
+    };
+    Ok(())
+}
+
+fn require_slp_memory_place(place: &Place) -> Result<(), VirRejectReason> {
+    let Place::Index {
+        base,
+        index: Operand::Const(ConstValue::I32(_)),
+        stride: 1,
+        element: ScalarType::I32,
+    } = place
+    else {
+        return Err(VirRejectReason::UnsupportedMemoryPlace);
+    };
+    if matches!(base.as_ref(), Place::Global(_)) {
+        Ok(())
+    } else {
+        Err(VirRejectReason::UnsupportedMemoryPlace)
     }
 }
 
@@ -423,6 +547,7 @@ fn binary_operation(op: VectorBinaryOp) -> VectorOperation {
 #[derive(Debug, Clone)]
 struct SlpStatement {
     site: ScalarStatementRef,
+    statements_per_lane: u16,
     output: SymbolId,
     index: i32,
     op: VectorBinaryOp,
@@ -432,8 +557,17 @@ struct SlpStatement {
 }
 
 impl SlpStatement {
-    fn parse(block: BasicBlockId, statement: usize, stmt: &Statement) -> Option<Self> {
-        let Statement::Assign { place, rvalue } = stmt else {
+    fn parse(block: BasicBlockId, statement: usize, statements: &[Statement]) -> Option<Self> {
+        Self::parse_direct(block, statement, statements)
+            .or_else(|| Self::parse_temp_store(block, statement, statements))
+    }
+
+    fn parse_direct(
+        block: BasicBlockId,
+        statement: usize,
+        statements: &[Statement],
+    ) -> Option<Self> {
+        let Statement::Assign { place, rvalue } = statements.get(statement)? else {
             return None;
         };
         let (output, index) = indexed_global_const_i32(place)?;
@@ -448,6 +582,7 @@ impl SlpStatement {
         };
         Some(Self {
             site: ScalarStatementRef { block, statement },
+            statements_per_lane: 1,
             output,
             index,
             op: vector_binary_op(*op)?,
@@ -457,15 +592,63 @@ impl SlpStatement {
         })
     }
 
-    fn extends(&self, next: &Self, offset: u8) -> bool {
+    fn parse_temp_store(
+        block: BasicBlockId,
+        statement: usize,
+        statements: &[Statement],
+    ) -> Option<Self> {
+        let Statement::Assign {
+            place: Place::Local(temp),
+            rvalue,
+        } = statements.get(statement)?
+        else {
+            return None;
+        };
+        let Statement::Assign {
+            place,
+            rvalue: Rvalue::Use(Operand::Copy(stored)),
+        } = statements.get(statement + 1)?
+        else {
+            return None;
+        };
+        let Place::Local(stored_temp) = stored.as_ref() else {
+            return None;
+        };
+        if temp != stored_temp {
+            return None;
+        }
+        let (output, index) = indexed_global_const_i32(place)?;
+        let Rvalue::Binary {
+            op,
+            lhs,
+            rhs,
+            ty: ScalarType::I32,
+        } = rvalue
+        else {
+            return None;
+        };
+        Some(Self {
+            site: ScalarStatementRef { block, statement },
+            statements_per_lane: 2,
+            output,
+            index,
+            op: vector_binary_op(*op)?,
+            lhs: SlpOperand::parse(lhs, index)?,
+            rhs: SlpOperand::parse(rhs, index)?,
+            output_place: place.clone(),
+        })
+    }
+
+    fn extends(&self, next: &Self, offset: u16) -> bool {
         self.output == next.output
+            && self.statements_per_lane == next.statements_per_lane
             && self.index + i32::from(offset) == next.index
             && self.op == next.op
             && self.lhs.same_stream(&next.lhs, self.index, next.index)
             && self.rhs.same_stream(&next.rhs, self.index, next.index)
     }
 
-    fn into_plan(self, function: SymbolId, lanes: u8) -> Result<VirFunctionPlan, VirRejectReason> {
+    fn into_plan(self, function: SymbolId, lanes: u16) -> Result<VirFunctionPlan, VirRejectReason> {
         let mut nodes = Vec::new();
         let lhs = push_slp_operand(&mut nodes, self.lhs, lanes)?;
         let rhs = push_slp_operand(&mut nodes, self.rhs, lanes)?;
@@ -482,6 +665,7 @@ impl SlpStatement {
             producer: VirProducer::Slp {
                 block: self.site.block,
                 first_statement: self.site.statement,
+                statements_per_lane: self.statements_per_lane,
             },
             vector_length: VirVectorLength::Fixed { lanes },
             tail: VirTail::Exact,
@@ -536,7 +720,7 @@ impl SlpOperand {
 fn push_slp_operand(
     nodes: &mut Vec<VirNode>,
     operand: SlpOperand,
-    lanes: u8,
+    lanes: u16,
 ) -> Result<VirValueId, VirRejectReason> {
     let kind = match operand {
         SlpOperand::Const(operand) => VirNodeKind::ScalarSplatI32 { operand },
@@ -614,6 +798,7 @@ pub fn admitted_vir_cost(cost: VirCost) -> bool {
 mod tests {
     use super::*;
     use crate::codegen::target::BuiltinProfile;
+    use crate::mir::LocalId;
 
     #[test]
     fn verifier_rejects_forward_value_use() {
@@ -648,6 +833,7 @@ mod tests {
 
     #[test]
     fn legalization_rejects_scalar_target_fail_closed() {
+        let induction = LocalId::from_raw(0);
         let plan = VirFunctionPlan {
             function: SymbolId::from_raw(0),
             producer: VirProducer::Loop { loop_id: 0 },
@@ -661,7 +847,12 @@ mod tests {
             }],
             stores: vec![VirStore {
                 kind: VirStoreKind::UnitStrideI32 {
-                    place: Place::Global(SymbolId::from_raw(1)),
+                    place: Place::Index {
+                        base: Box::new(Place::Global(SymbolId::from_raw(1))),
+                        index: Operand::Copy(Box::new(Place::Local(induction))),
+                        stride: 1,
+                        element: ScalarType::I32,
+                    },
                     value: VirValueId(0),
                     memory_access: 0,
                 },

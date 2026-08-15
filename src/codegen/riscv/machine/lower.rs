@@ -115,6 +115,7 @@ struct LowerContext<'a> {
     vregs: BTreeMap<u32, MachineVRegId>,
     frames: BTreeMap<u32, MachineFrameObjectId>,
     blocks: BTreeMap<u32, MachineBlockId>,
+    statement_inst_ranges: BTreeMap<(u32, usize), MachineStatementInstRange>,
     current_block: MachineBlockId,
     temp_index: usize,
 }
@@ -124,6 +125,14 @@ pub(crate) struct MachineLoweringOutput {
     pub function: MachineFunction,
     pub lir_vregs: BTreeMap<VRegId, MachineVRegId>,
     pub lir_blocks: BTreeMap<LirBlockId, MachineBlockId>,
+    pub statement_inst_ranges: BTreeMap<(LirBlockId, usize), MachineStatementInstRange>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MachineStatementInstRange {
+    pub block: MachineBlockId,
+    pub start: usize,
+    pub end: usize,
 }
 
 pub fn lower_lir_function_to_machine(
@@ -161,7 +170,7 @@ pub(crate) fn lower_lir_function_to_machine_with_maps(
                     if fused.skip_statement_indices.contains(&index) {
                         continue;
                     }
-                    cx.lower_statement(statement)?;
+                    cx.lower_statement_with_source(block_id, index, statement)?;
                 }
                 match fused.kind {
                     FusedBranchKind::Compare { op, lhs, rhs } => {
@@ -183,8 +192,8 @@ pub(crate) fn lower_lir_function_to_machine_with_maps(
                 continue;
             }
         }
-        for statement in &block.statements {
-            cx.lower_statement(statement)?;
+        for (index, statement) in block.statements.iter().enumerate() {
+            cx.lower_statement_with_source(block_id, index, statement)?;
         }
         cx.lower_terminator(&block.terminator)?;
     }
@@ -198,10 +207,16 @@ pub(crate) fn lower_lir_function_to_machine_with_maps(
         .iter()
         .map(|(lir, machine)| (LirBlockId::from_raw(*lir), *machine))
         .collect();
+    let statement_inst_ranges = cx
+        .statement_inst_ranges
+        .iter()
+        .map(|((block, index), range)| ((LirBlockId::from_raw(*block), *index), *range))
+        .collect();
     Ok(MachineLoweringOutput {
         function: cx.machine,
         lir_vregs,
         lir_blocks,
+        statement_inst_ranges,
     })
 }
 
@@ -240,6 +255,7 @@ impl<'a> LowerContext<'a> {
             vregs,
             frames,
             blocks,
+            statement_inst_ranges: BTreeMap::new(),
             current_block,
             temp_index: 0,
         })
@@ -321,6 +337,36 @@ impl<'a> LowerContext<'a> {
                 self.store_to_frame(frame, src, ty);
             }
         }
+        Ok(())
+    }
+
+    fn lower_statement_with_source(
+        &mut self,
+        block: LirBlockId,
+        statement_index: usize,
+        statement: &LirStatement,
+    ) -> Result<(), CompileError> {
+        let start = self
+            .machine
+            .blocks
+            .get(self.current_block)
+            .map(|block| block.insts.len())
+            .ok_or_else(|| CompileError::new("internal error: missing current machine block"))?;
+        self.lower_statement(statement)?;
+        let end = self
+            .machine
+            .blocks
+            .get(self.current_block)
+            .map(|block| block.insts.len())
+            .ok_or_else(|| CompileError::new("internal error: missing current machine block"))?;
+        self.statement_inst_ranges.insert(
+            (block.raw(), statement_index),
+            MachineStatementInstRange {
+                block: self.current_block,
+                start,
+                end,
+            },
+        );
         Ok(())
     }
 

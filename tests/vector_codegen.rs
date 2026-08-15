@@ -46,7 +46,7 @@ int main() {
 
     let scalar = emit_program(&program, options)
         .unwrap_or_else(|error| panic!("scalar emit failed: {error}"));
-    let vector = emit_program_with_vector_plans(&program, options, &target, &[], false)
+    let vector = emit_program_with_vector_plans(&program, options, &target, &[], &[], false)
         .unwrap_or_else(|error| panic!("vector emit failed: {error}"));
 
     assert_eq!(vector.stats.candidates, 0);
@@ -65,7 +65,8 @@ fn require_vector_rejects_zero_successful_vector_plans() {
         .executable()
         .unwrap_or_else(|error| panic!("target validation failed: {error}"));
 
-    let error = emit_program_with_vector_plans(&program, options, &target, &[], true).unwrap_err();
+    let error =
+        emit_program_with_vector_plans(&program, options, &target, &[], &[], true).unwrap_err();
     assert!(
         error.to_string().contains("no vector lowering plans"),
         "{error}"
@@ -191,6 +192,89 @@ int main() {
     assert!(asm.contains("\tvse32.v "), "{asm}");
 }
 
+#[test]
+fn source_rvv_target_auto_patches_straight_line_slp() {
+    let asm = compile_slp_source(
+        BuiltinProfile::Rvv10Fixed { vector_bits: 128 },
+        CompileOptions { optimize: true },
+        true,
+    );
+    assert!(asm.contains("\tvsetivli zero, 4, e32, m1, ta, ma"), "{asm}");
+    assert!(asm.contains("\tvle32.v "), "{asm}");
+    assert!(asm.contains("\tvmv.v.x "), "{asm}");
+    assert!(asm.contains("\tvadd.vv "), "{asm}");
+    assert!(asm.contains("\tvse32.v "), "{asm}");
+}
+
+#[test]
+fn source_rvv_target_without_o1_keeps_straight_line_slp_scalar() {
+    let asm = compile_slp_source(
+        BuiltinProfile::Rvv10Fixed { vector_bits: 128 },
+        CompileOptions { optimize: false },
+        false,
+    );
+    assert!(!asm.contains("\tvle32.v "), "{asm}");
+    assert!(!asm.contains("\tvse32.v "), "{asm}");
+}
+
+#[test]
+fn source_scalar_target_keeps_straight_line_slp_scalar() {
+    let source = slp_source();
+    let config = CompilerConfig::default()
+        .with_compile_options(CompileOptions { optimize: true })
+        .with_builtin_target(BuiltinProfile::ScalarRv64Gc);
+    let asm = compile_to_asm_with_config(source, config)
+        .unwrap_or_else(|error| panic!("scalar source compile failed: {error}"));
+    assert!(!asm.contains("\tvle32.v "), "{asm}");
+    assert!(!asm.contains("\tvse32.v "), "{asm}");
+}
+
+#[test]
+fn source_rvv_target_rejects_slp_with_live_scalar_outputs() {
+    let config = CompilerConfig::default()
+        .with_compile_options(CompileOptions { optimize: true })
+        .with_builtin_target(BuiltinProfile::Rvv10Fixed { vector_bits: 128 })
+        .with_require_vector(true);
+    let error = compile_to_asm_with_config(slp_liveout_source(), config)
+        .expect_err("SLP live-out source must fail closed under --require-vector");
+    let detail = error.to_string();
+    assert!(
+        detail.contains("vector lowering required but no candidates were emitted"),
+        "{error}"
+    );
+    assert!(
+        detail.contains("SLP scalar machine slice leaves replaced definitions live"),
+        "{error}"
+    );
+}
+
+#[test]
+fn non_required_vector_cost_rejection_falls_back_to_scalar() {
+    let config = CompilerConfig::default()
+        .with_compile_options(CompileOptions { optimize: true })
+        .with_builtin_target(BuiltinProfile::Rvv10Scalable {
+            minimum_vector_bits: 128,
+        });
+    let asm = compile_to_asm_with_config(high_pressure_loop_source(), config)
+        .unwrap_or_else(|error| panic!("fallback compile failed: {error}"));
+    assert!(!asm.contains("\tvle32.v "), "{asm}");
+    assert!(!asm.contains("\tvse32.v "), "{asm}");
+}
+
+#[test]
+fn require_vector_reports_per_candidate_cost_rejection() {
+    let config = CompilerConfig::default()
+        .with_compile_options(CompileOptions { optimize: true })
+        .with_builtin_target(BuiltinProfile::Rvv10Scalable {
+            minimum_vector_bits: 128,
+        })
+        .with_require_vector(true);
+    let error = compile_to_asm_with_config(high_pressure_loop_source(), config).unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("no candidates were emitted"), "{message}");
+    assert!(message.contains("cost rejected"), "{message}");
+}
+
 fn compile_vector_source(target: BuiltinProfile) -> String {
     let source = r#"
 int a[37];
@@ -212,6 +296,67 @@ int main() {
         .with_require_vector(true);
     compile_to_asm_with_config(source, config)
         .unwrap_or_else(|error| panic!("vector source compile failed: {error}"))
+}
+
+fn compile_slp_source(
+    target: BuiltinProfile,
+    options: CompileOptions,
+    require_vector: bool,
+) -> String {
+    let config = CompilerConfig::default()
+        .with_compile_options(options)
+        .with_builtin_target(target)
+        .with_require_vector(require_vector);
+    compile_to_asm_with_config(slp_source(), config)
+        .unwrap_or_else(|error| panic!("SLP source compile failed: {error}"))
+}
+
+fn slp_source() -> &'static str {
+    r#"
+int a[4];
+int c[4];
+int main() {
+  c[0] = a[0] + 3;
+  c[1] = a[1] + 3;
+  c[2] = a[2] + 3;
+  c[3] = a[3] + 3;
+  return 0;
+}
+"#
+}
+
+fn slp_liveout_source() -> &'static str {
+    r#"
+int a[4];
+int c[4];
+int main() {
+  c[0] = a[0] + 3;
+  c[1] = a[1] + 3;
+  c[2] = a[2] + 3;
+  c[3] = a[3] + 3;
+  return c[0] + c[1] + c[2] + c[3];
+}
+"#
+}
+
+fn high_pressure_loop_source() -> &'static str {
+    r#"
+int a[8];
+int c[8];
+int main() {
+  int i;
+  i = 0;
+  while (i < 8) {
+    c[i] = a[i] + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1
+         + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1
+         + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1
+         + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1
+         + 1 + 1 + 1 + 1;
+    i = i + 1;
+  }
+  return c[7];
+}
+"#
 }
 
 fn allocate_and_emit(

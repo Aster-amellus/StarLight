@@ -208,7 +208,8 @@ pub fn compile_to_asm_with_config_and_debug(
                 &program,
                 options,
                 &target,
-                &vector_plans,
+                &vector_plans.loops,
+                &vector_plans.slp,
                 require_vector,
             )
             .map(|result| result.asm)
@@ -501,35 +502,42 @@ fn build_lir_from_prepared_mir(
     Ok(program)
 }
 
+struct CollectedVectorPlans {
+    loops: Vec<mir::analysis::VectorLoweringPlan>,
+    slp: Vec<mir::analysis::VirFunctionPlan>,
+}
+
 fn collect_vector_lowering_plans(
     program: &mir::MirProgram,
     require_vector: bool,
-) -> Result<Vec<mir::analysis::VectorLoweringPlan>, CompileError> {
+) -> Result<CollectedVectorPlans, CompileError> {
     use mir::analysis::alias::AliasFacts;
     use mir::analysis::memory_ssa::MemorySsaLite;
     use mir::analysis::scev::ScevAnalysis;
     use mir::analysis::{
         Cfg, DominatorTree, LoopInfo, LoopNestAnalysis, VectorPlanAnalysis, VectorPlanDecision,
-        build_vector_lowering_plan,
+        build_slp_vir_slices, build_vector_lowering_plan,
     };
 
-    let mut plans = Vec::new();
+    let mut loop_plans = Vec::new();
+    let mut slp = Vec::new();
     let mut rejections = Vec::new();
     for function in &program.functions {
+        slp.extend(build_slp_vir_slices(function));
         let cfg = Cfg::new(function);
         let dominators = DominatorTree::new(function, &cfg);
-        let loops = LoopInfo::new(function, &cfg, &dominators);
-        let nest = LoopNestAnalysis::new(&loops);
-        let scev = ScevAnalysis::new_with_loop_info(function, &cfg, &loops);
+        let loop_info = LoopInfo::new(function, &cfg, &dominators);
+        let nest = LoopNestAnalysis::new(&loop_info);
+        let scev = ScevAnalysis::new_with_loop_info(function, &cfg, &loop_info);
         let alias = AliasFacts::new(function);
         let memory = MemorySsaLite::new(function, &alias);
         let analysis =
-            VectorPlanAnalysis::new(function, &cfg, &loops, &nest, &scev, &alias, &memory);
+            VectorPlanAnalysis::new(function, &cfg, &loop_info, &nest, &scev, &alias, &memory);
         for decision in analysis.decisions() {
             match decision {
                 VectorPlanDecision::Planned(plan) => {
                     match build_vector_lowering_plan(function, plan) {
-                        Ok(plan) => plans.push(plan),
+                        Ok(plan) => loop_plans.push(plan),
                         Err(reason) => rejections.push(format!(
                             "function #{} loop {} recipe rejected: {reason:?}",
                             function.symbol.raw(),
@@ -546,7 +554,7 @@ fn collect_vector_lowering_plans(
             }
         }
     }
-    if require_vector && plans.is_empty() {
+    if require_vector && loop_plans.is_empty() && slp.is_empty() {
         let detail = rejections
             .first()
             .map(String::as_str)
@@ -555,7 +563,10 @@ fn collect_vector_lowering_plans(
             "vector lowering required but no legal vector plan was produced: {detail}"
         )));
     }
-    Ok(plans)
+    Ok(CollectedVectorPlans {
+        loops: loop_plans,
+        slp,
+    })
 }
 
 pub fn compile_to_lir_dump(source: &str, options: CompileOptions) -> Result<String, CompileError> {

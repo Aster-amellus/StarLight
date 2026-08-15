@@ -4,13 +4,14 @@ use crate::CompileOptions;
 use crate::codegen::target::{ExecutableSpec, TargetProfile};
 use crate::codegen::vector::{ElementWidth, Lmul, OpcodeEncoding, VectorOperation};
 use crate::error::CompileError;
-use crate::hir::ConstValue;
+use crate::hir::{ConstValue, SymbolId};
 use crate::lir::{
     LirBlockId, LirFunction, LirOperand, LirPlace, LirProgram, LirRvalue, LirStatement, VRegId,
 };
 use crate::mir::analysis::{
     VectorBinaryOp, VectorLoweringNodeId, VectorLoweringNodeKind, VectorLoweringPlan,
-    VirFunctionPlan, admitted_vir_cost, estimate_vir_cost, legalize_vir_plan,
+    VirFunctionPlan, VirNodeKind, VirProducer, VirStoreKind, VirValueId, admitted_vir_cost,
+    estimate_vir_cost, legalize_vir_plan,
 };
 use crate::mir::{BasicBlockId, LocalId, MirBinaryOp, MirType, Operand, Place};
 
@@ -38,7 +39,7 @@ pub struct VectorEmitResult {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RvvKernelVectorLength {
-    FixedLanes(u8),
+    FixedLanes(u16),
     ScalableFromReg(MachineReg),
 }
 
@@ -67,7 +68,7 @@ pub enum RvvKernelLoweringError {
     UnsupportedTargetProfile,
     MissingCapability(VectorOperation),
     UnsupportedVectorType,
-    InvalidFixedLanes { lanes: u8 },
+    InvalidFixedLanes { lanes: u16 },
     MissingMemoryBinding { access: usize },
     MissingScalarBinding { local: LocalId },
     UnsupportedScalarOperand,
@@ -80,15 +81,16 @@ pub fn emit_program_with_vector_plans(
     options: CompileOptions,
     target: &ExecutableSpec,
     plans: &[VectorLoweringPlan],
+    slp_plans: &[VirFunctionPlan],
     require_vector: bool,
 ) -> Result<VectorEmitResult, CompileError> {
     let mut stats = VectorEmitStats {
-        candidates: plans.len(),
+        candidates: plans.len() + slp_plans.len(),
         lowered: 0,
         rejected: 0,
     };
 
-    if plans.is_empty() {
+    if plans.is_empty() && slp_plans.is_empty() {
         if require_vector {
             return Err(CompileError::new(
                 "vector lowering required but no vector lowering plans were provided",
@@ -101,7 +103,6 @@ pub fn emit_program_with_vector_plans(
     }
 
     validate_rvv10_target(target)?;
-    validate_vir_plans(target, plans)?;
     validate_plan_capabilities(target, plans)?;
 
     let mut rejection = None;
@@ -111,7 +112,11 @@ pub fn emit_program_with_vector_plans(
             .iter()
             .filter(|plan| plan.function() == function.symbol)
             .collect::<Vec<_>>();
-        if function_plans.is_empty() {
+        let function_slp_plans = slp_plans
+            .iter()
+            .filter(|plan| plan.function() == function.symbol)
+            .collect::<Vec<_>>();
+        if function_plans.is_empty() && function_slp_plans.is_empty() {
             continue;
         }
         let mut output = lower_lir_function_to_machine_with_maps(&program.symbols, function)?;
@@ -119,6 +124,31 @@ pub fn emit_program_with_vector_plans(
         for plan in function_plans {
             let mut candidate = output.clone();
             match patch_machine_function_with_plan(function, &mut candidate, target, plan) {
+                Ok(()) => {
+                    output = candidate;
+                    stats.lowered += 1;
+                    function_lowered += 1;
+                }
+                Err(error) => {
+                    stats.rejected += 1;
+                    if rejection.is_none() {
+                        rejection = Some(error.to_string());
+                    }
+                }
+            }
+        }
+        let mut function_slp_plans = function_slp_plans;
+        function_slp_plans.sort_by_key(|plan| match plan.producer() {
+            VirProducer::Slp {
+                block,
+                first_statement,
+                ..
+            } => (block.raw(), first_statement),
+            VirProducer::Loop { .. } => (0, 0),
+        });
+        for plan in function_slp_plans.into_iter().rev() {
+            let mut candidate = output.clone();
+            match patch_machine_function_with_slp(function, &mut candidate, target, plan) {
                 Ok(()) => {
                     output = candidate;
                     stats.lowered += 1;
@@ -164,27 +194,41 @@ pub fn emit_program_with_vector_plans(
     })
 }
 
-fn validate_vir_plans(
+fn validate_loop_vir_plan(
     target: &ExecutableSpec,
-    plans: &[VectorLoweringPlan],
+    plan: &VectorLoweringPlan,
 ) -> Result<(), CompileError> {
-    for plan in plans {
-        let vir = VirFunctionPlan::from_loop_lowering_plan(plan);
-        let executable = legalize_vir_plan(target, &vir).map_err(|reason| {
-            CompileError::new(format!(
-                "vector VIR legalization rejected function #{} loop {}: {reason:?}",
-                plan.function().raw(),
-                plan.loop_id()
-            ))
-        })?;
-        let cost = estimate_vir_cost(&executable);
-        if !admitted_vir_cost(cost) {
-            return Err(CompileError::new(format!(
-                "vector VIR cost rejected function #{} loop {}: {cost:?}",
-                plan.function().raw(),
-                plan.loop_id()
-            )));
-        }
+    let vir = VirFunctionPlan::from_loop_lowering_plan(plan);
+    validate_single_vir_plan(target, &vir).map_err(|error| {
+        CompileError::new(format!(
+            "vector VIR rejected function #{} loop {}: {error}",
+            plan.function().raw(),
+            plan.loop_id()
+        ))
+    })
+}
+
+fn validate_single_slp_vir_plan(
+    target: &ExecutableSpec,
+    plan: &VirFunctionPlan,
+) -> Result<(), CompileError> {
+    validate_single_vir_plan(target, plan).map_err(|error| {
+        CompileError::new(format!(
+            "SLP VIR rejected function #{}: {error}",
+            plan.function().raw()
+        ))
+    })
+}
+
+fn validate_single_vir_plan(
+    target: &ExecutableSpec,
+    plan: &VirFunctionPlan,
+) -> Result<(), CompileError> {
+    let executable = legalize_vir_plan(target, plan)
+        .map_err(|reason| CompileError::new(format!("legalization failed: {reason:?}")))?;
+    let cost = estimate_vir_cost(&executable);
+    if !admitted_vir_cost(cost) {
+        return Err(CompileError::new(format!("cost rejected: {cost:?}")));
     }
     Ok(())
 }
@@ -196,6 +240,7 @@ fn patch_machine_function_with_plan(
     plan: &VectorLoweringPlan,
 ) -> Result<(), CompileError> {
     validate_patch_target(target)?;
+    validate_loop_vir_plan(target, plan)?;
     let binding = bind_plan_to_lir_machine(function, output, plan)?;
     let vector_block = output
         .function
@@ -207,6 +252,621 @@ fn patch_machine_function_with_plan(
         vector_block,
     )?;
     emit_vector_loop_body(&mut output.function, vector_block, binding, plan)
+}
+
+fn patch_machine_function_with_slp(
+    function: &LirFunction,
+    output: &mut super::machine::MachineLoweringOutput,
+    target: &ExecutableSpec,
+    plan: &VirFunctionPlan,
+) -> Result<(), CompileError> {
+    validate_patch_target(target)?;
+    validate_single_slp_vir_plan(target, plan)?;
+    let VirProducer::Slp {
+        block,
+        first_statement,
+        statements_per_lane,
+    } = plan.producer()
+    else {
+        return Err(CompileError::new("SLP patch requires an SLP VIR producer"));
+    };
+    let binding = bind_slp_to_lir_machine(
+        function,
+        output,
+        plan,
+        block,
+        first_statement,
+        statements_per_lane,
+    )?;
+    validate_slp_scalar_defs_dead_after_slice(&output.function, binding)?;
+    let mut insts = lower_slp_vir_to_machine_insts(&mut output.function, plan, binding.lanes)?;
+    let Some(machine_block) = output.function.blocks.get_mut(binding.machine_block) else {
+        return Err(CompileError::new("SLP machine block is missing"));
+    };
+    machine_block
+        .insts
+        .splice(binding.start..binding.end, insts.drain(..));
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SlpPatchBinding {
+    machine_block: MachineBlockId,
+    start: usize,
+    end: usize,
+    lanes: u16,
+}
+
+fn bind_slp_to_lir_machine(
+    function: &LirFunction,
+    output: &super::machine::MachineLoweringOutput,
+    plan: &VirFunctionPlan,
+    source_block: BasicBlockId,
+    first_statement: usize,
+    statements_per_lane: u16,
+) -> Result<SlpPatchBinding, CompileError> {
+    let lanes = slp_plan_lanes(plan)?;
+    let lir_block = unique_lir_block(function, source_block, "SLP block")?;
+    validate_lir_slp_statements(
+        function,
+        lir_block,
+        first_statement,
+        lanes,
+        statements_per_lane,
+    )?;
+
+    let mut ranges = Vec::new();
+    let statement_count = usize::from(lanes) * usize::from(statements_per_lane);
+    for offset in 0..statement_count {
+        let index = first_statement + offset;
+        let range = output
+            .statement_inst_ranges
+            .get(&(lir_block, index))
+            .copied()
+            .ok_or_else(|| {
+                CompileError::new(format!(
+                    "SLP statement {} in LIR block {:?} has no machine range",
+                    index, lir_block
+                ))
+            })?;
+        ranges.push(range);
+    }
+    let Some(first) = ranges.first().copied() else {
+        return Err(CompileError::new("SLP patch requires at least one lane"));
+    };
+    let mut end = first.end;
+    for range in ranges.iter().skip(1) {
+        if range.block != first.block || range.start != end {
+            return Err(CompileError::new(
+                "SLP scalar machine ranges must be contiguous in one block",
+            ));
+        }
+        end = range.end;
+    }
+    Ok(SlpPatchBinding {
+        machine_block: first.block,
+        start: first.start,
+        end,
+        lanes,
+    })
+}
+
+fn validate_slp_scalar_defs_dead_after_slice(
+    function: &MachineFunction,
+    binding: SlpPatchBinding,
+) -> Result<(), CompileError> {
+    let Some(block) = function.blocks.get(binding.machine_block) else {
+        return Err(CompileError::new("SLP machine block is missing"));
+    };
+    let Some(slice) = block.insts.get(binding.start..binding.end) else {
+        return Err(CompileError::new(
+            "SLP machine range is outside the target block",
+        ));
+    };
+    let mut defs = Vec::new();
+    for inst in slice {
+        collect_machine_inst_defs(inst, &mut defs);
+    }
+    if defs.is_empty() {
+        return Ok(());
+    }
+    for inst in block.insts.iter().skip(binding.end) {
+        if machine_inst_uses_any(inst, &defs) {
+            return Err(CompileError::new(
+                "SLP scalar machine slice leaves replaced definitions live",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn collect_machine_inst_defs(inst: &MachineInst, defs: &mut Vec<MachineReg>) {
+    match inst.opcode {
+        MachineOpcode::Pseudo(PseudoOpcode::ParallelCopy) => {
+            for pair in inst.operands.chunks(2) {
+                if let Some(MachineOperand::Reg(reg)) = pair.first() {
+                    push_unique_reg(defs, *reg);
+                }
+            }
+        }
+        MachineOpcode::Pseudo(
+            PseudoOpcode::Copy
+            | PseudoOpcode::LoadImm
+            | PseudoOpcode::LoadAddress
+            | PseudoOpcode::FrameAddress
+            | PseudoOpcode::SpillLoad,
+        ) => {
+            if let Some(MachineOperand::Reg(reg)) = inst.operands.first() {
+                push_unique_reg(defs, *reg);
+            }
+        }
+        MachineOpcode::Pseudo(
+            PseudoOpcode::SpillStore
+            | PseudoOpcode::Call
+            | PseudoOpcode::Return
+            | PseudoOpcode::JumpTable,
+        ) => {}
+        MachineOpcode::Rv(opcode) => {
+            if rv_opcode_defines_first_operand(opcode) {
+                if let Some(MachineOperand::Reg(reg)) = inst.operands.first() {
+                    push_unique_reg(defs, *reg);
+                }
+            }
+        }
+    }
+    for reg in &inst.implicit_defs {
+        push_unique_reg(defs, MachineReg::phys(*reg));
+    }
+}
+
+fn machine_inst_uses_any(inst: &MachineInst, defs: &[MachineReg]) -> bool {
+    let mut uses = Vec::new();
+    collect_machine_inst_uses(inst, &mut uses);
+    uses.iter().any(|use_| defs.contains(use_))
+}
+
+fn collect_machine_inst_uses(inst: &MachineInst, uses: &mut Vec<MachineReg>) {
+    match inst.opcode {
+        MachineOpcode::Pseudo(PseudoOpcode::ParallelCopy) => {
+            for pair in inst.operands.chunks(2) {
+                if let Some(MachineOperand::Reg(reg)) = pair.get(1) {
+                    push_unique_reg(uses, *reg);
+                }
+            }
+        }
+        MachineOpcode::Pseudo(PseudoOpcode::Copy) => {
+            if let Some(MachineOperand::Reg(reg)) = inst.operands.get(1) {
+                push_unique_reg(uses, *reg);
+            }
+        }
+        MachineOpcode::Pseudo(PseudoOpcode::SpillStore | PseudoOpcode::JumpTable) => {
+            for operand in &inst.operands {
+                if let MachineOperand::Reg(reg) = operand {
+                    push_unique_reg(uses, *reg);
+                }
+            }
+        }
+        MachineOpcode::Pseudo(PseudoOpcode::Call | PseudoOpcode::Return) => {
+            for operand in &inst.operands {
+                if let MachineOperand::Reg(reg) = operand {
+                    push_unique_reg(uses, *reg);
+                }
+            }
+        }
+        MachineOpcode::Pseudo(
+            PseudoOpcode::LoadImm
+            | PseudoOpcode::LoadAddress
+            | PseudoOpcode::FrameAddress
+            | PseudoOpcode::SpillLoad,
+        ) => {}
+        MachineOpcode::Rv(opcode) => {
+            let first_def = rv_opcode_defines_first_operand(opcode);
+            for (index, operand) in inst.operands.iter().enumerate() {
+                if first_def && index == 0 {
+                    continue;
+                }
+                if let MachineOperand::Reg(reg) = operand {
+                    push_unique_reg(uses, *reg);
+                }
+            }
+        }
+    }
+    for reg in &inst.implicit_uses {
+        push_unique_reg(uses, MachineReg::phys(*reg));
+    }
+}
+
+fn rv_opcode_defines_first_operand(opcode: RvOpcode) -> bool {
+    !matches!(
+        opcode,
+        RvOpcode::Sb
+            | RvOpcode::Sh
+            | RvOpcode::Sw
+            | RvOpcode::Sd
+            | RvOpcode::Fsw
+            | RvOpcode::Fsd
+            | RvOpcode::Beq
+            | RvOpcode::Bne
+            | RvOpcode::Blt
+            | RvOpcode::Bge
+            | RvOpcode::Bltu
+            | RvOpcode::Bgeu
+            | RvOpcode::Fence
+            | RvOpcode::FenceI
+            | RvOpcode::Ecall
+            | RvOpcode::Ebreak
+            | RvOpcode::Vse32V
+            | RvOpcode::Vse32VMasked
+    )
+}
+
+fn push_unique_reg(regs: &mut Vec<MachineReg>, reg: MachineReg) {
+    if !regs.contains(&reg) {
+        regs.push(reg);
+    }
+}
+
+fn validate_lir_slp_statements(
+    function: &LirFunction,
+    block: LirBlockId,
+    first_statement: usize,
+    lanes: u16,
+    statements_per_lane: u16,
+) -> Result<(), CompileError> {
+    let Some(block) = function.blocks.get(block) else {
+        return Err(CompileError::new("SLP LIR block is missing"));
+    };
+    let Some(_) = block.statements.get(first_statement) else {
+        return Err(CompileError::new("SLP first statement is missing"));
+    };
+    let seed = parse_lir_slp_statement(&block.statements, first_statement, statements_per_lane)
+        .ok_or_else(|| CompileError::new("SLP first statement has unsupported LIR shape"))?;
+    for offset in 0..usize::from(lanes) {
+        let statement_index = first_statement + offset * usize::from(statements_per_lane);
+        let Some(_) = block.statements.get(statement_index) else {
+            return Err(CompileError::new(format!(
+                "SLP lane {offset} statement is missing"
+            )));
+        };
+        let current =
+            parse_lir_slp_statement(&block.statements, statement_index, statements_per_lane)
+                .ok_or_else(|| {
+                    CompileError::new(format!(
+                        "SLP lane {offset} statement has unsupported LIR shape"
+                    ))
+                })?;
+        if !seed.lir_lane_matches(&current, offset as i32) {
+            return Err(CompileError::new(format!(
+                "SLP lane {offset} does not match the contiguous source slice"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct LirSlpStatement {
+    output: SymbolId,
+    index: i32,
+    op: VectorBinaryOp,
+    lhs: LirSlpOperand,
+    rhs: LirSlpOperand,
+}
+
+impl LirSlpStatement {
+    fn lir_lane_matches(&self, current: &Self, offset: i32) -> bool {
+        self.output == current.output
+            && self.index + offset == current.index
+            && self.op == current.op
+            && self.lhs.lir_lane_matches(&current.lhs, self.index, offset)
+            && self.rhs.lir_lane_matches(&current.rhs, self.index, offset)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum LirSlpOperand {
+    Const(ConstValue),
+    Load { symbol: SymbolId },
+}
+
+impl LirSlpOperand {
+    fn parse(operand: &LirOperand, lane_index: i32) -> Option<Self> {
+        match operand {
+            LirOperand::Const(value @ ConstValue::I32(_)) => Some(Self::Const(*value)),
+            LirOperand::Copy(place) => {
+                let (symbol, index) = indexed_lir_global_const_i32(place)?;
+                (index == lane_index).then_some(Self::Load { symbol })
+            }
+            LirOperand::Const(ConstValue::F32(_)) | LirOperand::Move(_) => None,
+        }
+    }
+
+    fn lir_lane_matches(&self, current: &Self, base_index: i32, offset: i32) -> bool {
+        match (self, current) {
+            (Self::Const(lhs), Self::Const(rhs)) => lhs == rhs,
+            (Self::Load { symbol: lhs }, Self::Load { symbol: rhs }) => {
+                lhs == rhs && offset >= 0 && base_index.checked_add(offset).is_some()
+            }
+            (Self::Const(_), Self::Load { .. }) | (Self::Load { .. }, Self::Const(_)) => false,
+        }
+    }
+}
+
+fn parse_lir_slp_statement(
+    statements: &[LirStatement],
+    statement_index: usize,
+    statements_per_lane: u16,
+) -> Option<LirSlpStatement> {
+    let (place, rvalue) = match statements_per_lane {
+        1 => {
+            let LirStatement::Assign { place, rvalue } = statements.get(statement_index)? else {
+                return None;
+            };
+            (place, rvalue)
+        }
+        2 => {
+            let LirStatement::Assign {
+                place: LirPlace::VReg(temp),
+                rvalue,
+            } = statements.get(statement_index)?
+            else {
+                return None;
+            };
+            let LirStatement::Assign {
+                place,
+                rvalue: LirRvalue::Use(LirOperand::Copy(stored)),
+            } = statements.get(statement_index + 1)?
+            else {
+                return None;
+            };
+            let LirPlace::VReg(stored_temp) = stored.as_ref() else {
+                return None;
+            };
+            if temp != stored_temp {
+                return None;
+            }
+            (place, rvalue)
+        }
+        _ => return None,
+    };
+    let (output, index) = indexed_lir_global_const_i32(place)?;
+    let LirRvalue::Binary {
+        op,
+        lhs,
+        rhs,
+        ty: crate::hir::ScalarType::I32,
+    } = rvalue
+    else {
+        return None;
+    };
+    let op = match op {
+        MirBinaryOp::Add => VectorBinaryOp::Add,
+        MirBinaryOp::Sub => VectorBinaryOp::Sub,
+        MirBinaryOp::Mul => VectorBinaryOp::Mul,
+        MirBinaryOp::BitAnd => VectorBinaryOp::BitAnd,
+        MirBinaryOp::BitOr => VectorBinaryOp::BitOr,
+        MirBinaryOp::BitXor => VectorBinaryOp::BitXor,
+        MirBinaryOp::Or
+        | MirBinaryOp::And
+        | MirBinaryOp::Eq
+        | MirBinaryOp::Ne
+        | MirBinaryOp::Lt
+        | MirBinaryOp::Le
+        | MirBinaryOp::Gt
+        | MirBinaryOp::Ge
+        | MirBinaryOp::Div
+        | MirBinaryOp::Rem
+        | MirBinaryOp::Shl
+        | MirBinaryOp::Shr => return None,
+    };
+    Some(LirSlpStatement {
+        output,
+        index,
+        op,
+        lhs: LirSlpOperand::parse(lhs, index)?,
+        rhs: LirSlpOperand::parse(rhs, index)?,
+    })
+}
+
+fn indexed_lir_global_const_i32(place: &LirPlace) -> Option<(SymbolId, i32)> {
+    let LirPlace::Index {
+        base,
+        index: LirOperand::Const(ConstValue::I32(index)),
+        stride: 1,
+        element: crate::hir::ScalarType::I32,
+    } = place
+    else {
+        return None;
+    };
+    let LirPlace::Global(symbol) = base.as_ref() else {
+        return None;
+    };
+    Some((*symbol, *index))
+}
+
+fn slp_plan_lanes(plan: &VirFunctionPlan) -> Result<u16, CompileError> {
+    let mut lanes = None;
+    for node in plan.nodes() {
+        if let VirNodeKind::SlpUnitStrideLoadI32 {
+            lanes: node_lanes, ..
+        } = node.kind()
+        {
+            if lanes
+                .replace(*node_lanes)
+                .is_some_and(|old| old != *node_lanes)
+            {
+                return Err(CompileError::new("SLP VIR has inconsistent lane counts"));
+            }
+        }
+    }
+    for store in plan.stores() {
+        if let VirStoreKind::SlpUnitStrideI32 {
+            lanes: store_lanes, ..
+        } = store.kind()
+        {
+            if lanes
+                .replace(*store_lanes)
+                .is_some_and(|old| old != *store_lanes)
+            {
+                return Err(CompileError::new("SLP VIR has inconsistent lane counts"));
+            }
+        }
+    }
+    lanes.ok_or_else(|| CompileError::new("SLP VIR has no lane count"))
+}
+
+fn lower_slp_vir_to_machine_insts(
+    function: &mut MachineFunction,
+    plan: &VirFunctionPlan,
+    lanes: u16,
+) -> Result<Vec<MachineInst>, CompileError> {
+    let mut insts = Vec::new();
+    emit_vset_insts(
+        function,
+        &mut insts,
+        RvvKernelVectorLength::FixedLanes(lanes),
+    );
+    let mut values = vec![None; plan.nodes().len()];
+    for node in plan.nodes() {
+        let value = match node.kind() {
+            VirNodeKind::SlpUnitStrideLoadI32 { place, lanes: _ } => {
+                let addr = emit_slp_address_insts(function, &mut insts, place)?;
+                let dst = function.add_vector_vreg(Some(format!("slp_load{}", node.id().raw())));
+                insts.push(MachineInst::new(
+                    MachineOpcode::Rv(RvOpcode::Vle32V),
+                    vec![vreg(dst), MachineOperand::reg(addr)],
+                ));
+                dst
+            }
+            VirNodeKind::ScalarSplatI32 { operand } => {
+                let scalar = emit_slp_scalar_operand(function, &mut insts, operand)?;
+                let dst = function.add_vector_vreg(Some(format!("slp_splat{}", node.id().raw())));
+                insts.push(MachineInst::new(
+                    MachineOpcode::Rv(RvOpcode::VmvVx),
+                    vec![vreg(dst), MachineOperand::reg(scalar)],
+                ));
+                dst
+            }
+            VirNodeKind::BinaryI32 { op, lhs, rhs } => {
+                let lhs = vir_node_value(*lhs, &values)?;
+                let rhs = vir_node_value(*rhs, &values)?;
+                let dst = function.add_vector_vreg(Some(format!("slp_bin{}", node.id().raw())));
+                insts.push(MachineInst::new(
+                    MachineOpcode::Rv(rvv_binary_opcode(*op)),
+                    vec![vreg(dst), vreg(lhs), vreg(rhs)],
+                ));
+                dst
+            }
+            VirNodeKind::UnitStrideLoadI32 { .. } => {
+                return Err(CompileError::new("SLP lowering requires SLP load nodes"));
+            }
+        };
+        let Some(slot) = values.get_mut(node.id().raw() as usize) else {
+            return Err(CompileError::new("SLP VIR node id is out of range"));
+        };
+        *slot = Some(value);
+    }
+    for store in plan.stores() {
+        let VirStoreKind::SlpUnitStrideI32 { place, value, .. } = store.kind() else {
+            return Err(CompileError::new("SLP lowering requires SLP store nodes"));
+        };
+        let addr = emit_slp_address_insts(function, &mut insts, place)?;
+        let value = vir_node_value(*value, &values)?;
+        insts.push(MachineInst::new(
+            MachineOpcode::Rv(RvOpcode::Vse32V),
+            vec![vreg(value), MachineOperand::reg(addr)],
+        ));
+    }
+    Ok(insts)
+}
+
+fn emit_slp_scalar_operand(
+    function: &mut MachineFunction,
+    insts: &mut Vec<MachineInst>,
+    operand: &Operand,
+) -> Result<MachineReg, CompileError> {
+    let Operand::Const(ConstValue::I32(value)) = operand else {
+        return Err(CompileError::new(
+            "SLP scalar splat supports only i32 constants",
+        ));
+    };
+    let reg = function.add_vreg(
+        RegClass::Int,
+        Some(MirType::I32),
+        Some("slp_splat_scalar".to_string()),
+    );
+    insts.push(MachineInst::new(
+        MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+        vec![
+            MachineOperand::reg(MachineReg::virt(reg)),
+            MachineOperand::imm(i64::from(*value)),
+        ],
+    ));
+    Ok(MachineReg::virt(reg))
+}
+
+fn emit_slp_address_insts(
+    function: &mut MachineFunction,
+    insts: &mut Vec<MachineInst>,
+    place: &Place,
+) -> Result<MachineReg, CompileError> {
+    let Place::Index {
+        base,
+        index: Operand::Const(ConstValue::I32(index)),
+        stride: 1,
+        element: crate::hir::ScalarType::I32,
+    } = place
+    else {
+        return Err(CompileError::new(
+            "SLP memory place must be a direct unit-stride i32 global index",
+        ));
+    };
+    let Place::Global(symbol) = base.as_ref() else {
+        return Err(CompileError::new(
+            "SLP memory place must use a direct global base",
+        ));
+    };
+    let byte_offset = i64::from(*index)
+        .checked_mul(4)
+        .ok_or_else(|| CompileError::new("SLP memory byte offset overflowed"))?;
+    if !(-2048..=2047).contains(&byte_offset) {
+        return Err(CompileError::new(
+            "SLP memory byte offset is outside the current addi range",
+        ));
+    }
+    let base_reg = function.add_vreg(
+        RegClass::Int,
+        Some(MirType::Pointer {
+            pointee: crate::hir::ScalarType::I32,
+        }),
+        Some("slp_base".to_string()),
+    );
+    insts.push(MachineInst::new(
+        MachineOpcode::Pseudo(PseudoOpcode::LoadAddress),
+        vec![
+            MachineOperand::reg(MachineReg::virt(base_reg)),
+            MachineOperand::Symbol(*symbol),
+        ],
+    ));
+    if byte_offset == 0 {
+        return Ok(MachineReg::virt(base_reg));
+    }
+    let addr = function.add_vreg(
+        RegClass::Int,
+        Some(MirType::Pointer {
+            pointee: crate::hir::ScalarType::I32,
+        }),
+        Some("slp_addr".to_string()),
+    );
+    insts.push(MachineInst::new(
+        MachineOpcode::Rv(RvOpcode::Addi),
+        vec![
+            MachineOperand::reg(MachineReg::virt(addr)),
+            MachineOperand::reg(MachineReg::virt(base_reg)),
+            MachineOperand::imm(byte_offset),
+        ],
+    ));
+    Ok(MachineReg::virt(addr))
 }
 
 #[derive(Debug, Clone)]
@@ -997,37 +1657,77 @@ fn validate_rvv10_kernel_target(
     Ok(())
 }
 
-fn fixed_i32_lanes(target: &ExecutableSpec) -> Option<u8> {
+fn fixed_i32_lanes(target: &ExecutableSpec) -> Option<u16> {
     let bits = target.vector_length().minimum_vector_bits()?;
-    u8::try_from(bits / 32).ok()
+    u16::try_from(bits / 32).ok()
 }
 
 fn emit_vset(function: &mut MachineFunction, block: MachineBlockId, vl: RvvKernelVectorLength) {
-    let (opcode, operands) = match vl {
-        RvvKernelVectorLength::FixedLanes(lanes) => (
-            RvOpcode::Vsetivli,
-            vec![
-                MachineOperand::reg(MachineReg::phys(ZERO)),
-                MachineOperand::imm(i64::from(lanes)),
-                MachineOperand::imm(32),
-                MachineOperand::imm(1),
-                MachineOperand::imm(1),
-                MachineOperand::imm(1),
-            ],
-        ),
-        RvvKernelVectorLength::ScalableFromReg(reg) => (
-            RvOpcode::Vsetvli,
-            vec![
-                MachineOperand::reg(MachineReg::phys(ZERO)),
-                MachineOperand::reg(reg),
-                MachineOperand::imm(32),
-                MachineOperand::imm(1),
-                MachineOperand::imm(1),
-                MachineOperand::imm(1),
-            ],
-        ),
-    };
-    function.append_inst(block, MachineInst::new(MachineOpcode::Rv(opcode), operands));
+    let mut insts = Vec::new();
+    emit_vset_insts(function, &mut insts, vl);
+    for inst in insts {
+        function.append_inst(block, inst);
+    }
+}
+
+fn emit_vset_insts(
+    function: &mut MachineFunction,
+    insts: &mut Vec<MachineInst>,
+    vl: RvvKernelVectorLength,
+) {
+    match vl {
+        RvvKernelVectorLength::FixedLanes(lanes) if lanes <= 31 => {
+            insts.push(MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Vsetivli),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(ZERO)),
+                    MachineOperand::imm(i64::from(lanes)),
+                    MachineOperand::imm(32),
+                    MachineOperand::imm(1),
+                    MachineOperand::imm(1),
+                    MachineOperand::imm(1),
+                ],
+            ));
+        }
+        RvvKernelVectorLength::FixedLanes(lanes) => {
+            let avl = function.add_vreg(
+                RegClass::Int,
+                Some(MirType::I32),
+                Some("rvv_fixed_lanes".to_string()),
+            );
+            insts.push(MachineInst::new(
+                MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                vec![
+                    MachineOperand::reg(MachineReg::virt(avl)),
+                    MachineOperand::imm(i64::from(lanes)),
+                ],
+            ));
+            insts.push(MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Vsetvli),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(ZERO)),
+                    MachineOperand::reg(MachineReg::virt(avl)),
+                    MachineOperand::imm(32),
+                    MachineOperand::imm(1),
+                    MachineOperand::imm(1),
+                    MachineOperand::imm(1),
+                ],
+            ));
+        }
+        RvvKernelVectorLength::ScalableFromReg(reg) => {
+            insts.push(MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Vsetvli),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(ZERO)),
+                    MachineOperand::reg(reg),
+                    MachineOperand::imm(32),
+                    MachineOperand::imm(1),
+                    MachineOperand::imm(1),
+                    MachineOperand::imm(1),
+                ],
+            ));
+        }
+    }
 }
 
 fn lower_scalar_operand(
@@ -1088,6 +1788,17 @@ fn node_value(
         .copied()
         .flatten()
         .ok_or(RvvKernelLoweringError::UnknownNode { node })
+}
+
+fn vir_node_value(
+    node: VirValueId,
+    values: &[Option<MachineVRegId>],
+) -> Result<MachineVRegId, CompileError> {
+    values
+        .get(node.raw() as usize)
+        .copied()
+        .flatten()
+        .ok_or_else(|| CompileError::new("SLP VIR node id is unknown"))
 }
 
 fn require_direct_unit_stride_global(place: &Place) -> Result<(), RvvKernelLoweringError> {
