@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    MachineBlockId, MachineFunction, MachineInst, MachineOperand, MachineReg, MachineVRegId,
-    PhysReg, RegClass, SlotIndex,
+    MachineBlockId, MachineFunction, MachineInst, MachineOperand, MachineReg, MachineRegBank,
+    MachineVRegId, PhysReg, RegClass, SlotIndex, VectorLmul,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +77,8 @@ pub struct MachineLiveSegment {
 pub struct MachineLiveInterval {
     pub vreg: MachineVRegId,
     pub class: RegClass,
+    pub bank: MachineRegBank,
+    pub vector_lmul: Option<VectorLmul>,
     pub segments: Vec<MachineLiveSegment>,
     pub uses: Vec<SlotIndex>,
     pub defs: Vec<SlotIndex>,
@@ -119,7 +121,9 @@ pub(super) fn peak_register_pressure(
     let classes = function
         .vregs
         .iter()
-        .map(|(vreg, declaration)| (vreg.raw(), declaration.class))
+        .filter_map(|(vreg, declaration)| {
+            (declaration.bank == MachineRegBank::Scalar).then_some((vreg.raw(), declaration.class))
+        })
         .collect::<BTreeMap<_, _>>();
     let mut peak = MachineRegisterPressure::default();
     let empty_live_out = BTreeSet::new();
@@ -178,6 +182,19 @@ fn register_pressure_of(
 
 fn initial_block_liveness(function: &MachineFunction) -> BTreeMap<u32, MachineBlockLiveness> {
     let mut result = BTreeMap::new();
+    let uses_vector_machine_state = function
+        .vregs
+        .iter()
+        .any(|(_, declaration)| declaration.bank != MachineRegBank::Scalar)
+        || function.blocks.iter().any(|(_, block)| {
+            block.insts.iter().any(|inst| {
+                matches!(
+                    inst.opcode,
+                    super::MachineOpcode::Rv(opcode)
+                        if opcode.extension() == super::RvExtension::V
+                )
+            })
+        });
     for (block_id, block) in function.blocks.iter() {
         let mut uses = BTreeSet::new();
         let mut defs = BTreeSet::new();
@@ -217,7 +234,16 @@ fn initial_block_liveness(function: &MachineFunction) -> BTreeMap<u32, MachineBl
                 defs,
                 live_in: BTreeSet::new(),
                 live_out: BTreeSet::new(),
-                successors: function.block_successors(block),
+                successors: if uses_vector_machine_state {
+                    // Sparse switch and lowered conditional chains can carry
+                    // more than one explicit edge before the final
+                    // terminator. Vector old-vd values must stay live across
+                    // every such edge. Keep the established scalar successor
+                    // model unchanged for byte-stable RV64GC allocation.
+                    block.explicit_successors()
+                } else {
+                    function.block_successors(block)
+                },
             },
         );
     }
@@ -354,6 +380,8 @@ impl<'a> LiveIntervalBuilder<'a> {
                 MachineLiveInterval {
                     vreg,
                     class: decl.class,
+                    bank: decl.bank,
+                    vector_lmul: decl.vector_lmul,
                     segments: Vec::new(),
                     uses: Vec::new(),
                     defs: Vec::new(),

@@ -119,10 +119,24 @@ struct LowerContext<'a> {
     temp_index: usize,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct MachineLoweringOutput {
+    pub function: MachineFunction,
+    pub lir_vregs: BTreeMap<VRegId, MachineVRegId>,
+    pub lir_blocks: BTreeMap<LirBlockId, MachineBlockId>,
+}
+
 pub fn lower_lir_function_to_machine(
     symbols: &SymbolTable,
     function: &LirFunction,
 ) -> Result<MachineFunction, CompileError> {
+    Ok(lower_lir_function_to_machine_with_maps(symbols, function)?.function)
+}
+
+pub(crate) fn lower_lir_function_to_machine_with_maps(
+    symbols: &SymbolTable,
+    function: &LirFunction,
+) -> Result<MachineLoweringOutput, CompileError> {
     let name = symbols
         .get(function.symbol)
         .map(|symbol| symbol.name.clone())
@@ -174,7 +188,21 @@ pub fn lower_lir_function_to_machine(
         }
         cx.lower_terminator(&block.terminator)?;
     }
-    Ok(cx.machine)
+    let lir_vregs = cx
+        .vregs
+        .iter()
+        .map(|(lir, machine)| (VRegId::from_raw(*lir), *machine))
+        .collect();
+    let lir_blocks = cx
+        .blocks
+        .iter()
+        .map(|(lir, machine)| (LirBlockId::from_raw(*lir), *machine))
+        .collect();
+    Ok(MachineLoweringOutput {
+        function: cx.machine,
+        lir_vregs,
+        lir_blocks,
+    })
 }
 
 impl<'a> LowerContext<'a> {

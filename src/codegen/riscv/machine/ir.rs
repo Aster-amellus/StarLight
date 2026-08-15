@@ -5,7 +5,7 @@ use crate::hir::symbol::SymbolId;
 use crate::lir::LirBlockId;
 use crate::mir::MirType;
 
-use super::{MachineOpcode, PhysReg, RegClass, opcode::OperandRole};
+use super::{MachineOpcode, MachineRegBank, PhysReg, RegClass, opcode::OperandRole};
 
 pub type MachineVRegId = Id<MachineVRegDecl>;
 pub type MachineFrameObjectId = Id<MachineFrameObject>;
@@ -30,8 +30,42 @@ impl MachineReg {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachineVRegDecl {
     pub class: RegClass,
+    pub bank: MachineRegBank,
     pub ty: Option<MirType>,
+    pub vector_lmul: Option<VectorLmul>,
     pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VectorLmul {
+    M1,
+    M2,
+    M4,
+    M8,
+}
+
+impl VectorLmul {
+    pub const fn register_count(self) -> usize {
+        match self {
+            Self::M1 => 1,
+            Self::M2 => 2,
+            Self::M4 => 4,
+            Self::M8 => 8,
+        }
+    }
+}
+
+/// Machine-level vector ABI declaration.
+///
+/// RVV machine support currently admits only internal values. Calls are
+/// allowed at caller-saved boundaries, while the verifier rejects vector or
+/// mask parameters, returns, and values that remain live across a call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MachineVectorAbi {
+    pub vector_parameter_count: usize,
+    pub mask_parameter_count: usize,
+    pub returns_vector: bool,
+    pub returns_mask: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +230,7 @@ pub struct MachineFunction {
     pub blocks: Arena<MachineBlock>,
     pub entry: MachineBlockId,
     pub max_outgoing_arg_bytes: i64,
+    pub vector_abi: MachineVectorAbi,
 }
 
 impl MachineFunction {
@@ -210,6 +245,7 @@ impl MachineFunction {
             blocks,
             entry,
             max_outgoing_arg_bytes: 0,
+            vector_abi: MachineVectorAbi::default(),
         }
     }
 
@@ -231,7 +267,37 @@ impl MachineFunction {
     ) -> MachineVRegId {
         self.vregs.push(MachineVRegDecl {
             class,
+            bank: MachineRegBank::Scalar,
             ty,
+            vector_lmul: None,
+            name: name.into(),
+        })
+    }
+
+    pub fn add_vector_vreg(&mut self, name: impl Into<Option<String>>) -> MachineVRegId {
+        self.add_vector_vreg_with_lmul(VectorLmul::M1, name)
+    }
+
+    pub fn add_vector_vreg_with_lmul(
+        &mut self,
+        lmul: VectorLmul,
+        name: impl Into<Option<String>>,
+    ) -> MachineVRegId {
+        self.vregs.push(MachineVRegDecl {
+            class: RegClass::Int,
+            bank: MachineRegBank::Vector,
+            ty: Some(MirType::I32),
+            vector_lmul: Some(lmul),
+            name: name.into(),
+        })
+    }
+
+    pub fn add_mask_vreg(&mut self, name: impl Into<Option<String>>) -> MachineVRegId {
+        self.vregs.push(MachineVRegDecl {
+            class: RegClass::Int,
+            bank: MachineRegBank::Mask,
+            ty: None,
+            vector_lmul: Some(VectorLmul::M1),
             name: name.into(),
         })
     }

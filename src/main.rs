@@ -6,15 +6,17 @@ use std::process::ExitCode;
 use std::thread;
 
 use starlight_compiler::{
-    CompileOptions, CompilerDebugOptions, compile_to_asm_with_debug, compile_to_hir_dump,
-    compile_to_lir_dump_with_debug, compile_to_mir_dump_with_debug, compile_to_ssa_dump_with_debug,
+    BuiltinProfile, CompileOptions, CompilerConfig, CompilerDebugOptions, LanguageProfile,
+    compile_to_asm_with_config_and_debug, compile_to_hir_dump_with_config,
+    compile_to_lir_dump_with_config_and_debug, compile_to_mir_dump_with_config_and_debug,
+    compile_to_ssa_dump_with_config_and_debug,
 };
 
 #[derive(Debug)]
 struct Cli {
     input: String,
     output: String,
-    optimize: bool,
+    config: CompilerConfig,
     mode: OutputMode,
     debug: CompilerDebugOptions,
 }
@@ -56,35 +58,19 @@ fn run() -> Result<(), String> {
     let source = fs::read_to_string(&cli.input)
         .map_err(|err| format!("failed to read '{}': {err}", cli.input))?;
     let output = match cli.mode {
-        OutputMode::Assembly => compile_to_asm_with_debug(
-            &source,
-            CompileOptions {
-                optimize: cli.optimize,
-            },
-            &cli.debug,
-        ),
-        OutputMode::Hir => compile_to_hir_dump(&source),
-        OutputMode::Lir => compile_to_lir_dump_with_debug(
-            &source,
-            CompileOptions {
-                optimize: cli.optimize,
-            },
-            &cli.debug,
-        ),
-        OutputMode::Mir => compile_to_mir_dump_with_debug(
-            &source,
-            CompileOptions {
-                optimize: cli.optimize,
-            },
-            &cli.debug,
-        ),
-        OutputMode::Ssa => compile_to_ssa_dump_with_debug(
-            &source,
-            CompileOptions {
-                optimize: cli.optimize,
-            },
-            &cli.debug,
-        ),
+        OutputMode::Assembly => {
+            compile_to_asm_with_config_and_debug(&source, cli.config, &cli.debug)
+        }
+        OutputMode::Hir => compile_to_hir_dump_with_config(&source, cli.config),
+        OutputMode::Lir => {
+            compile_to_lir_dump_with_config_and_debug(&source, cli.config, &cli.debug)
+        }
+        OutputMode::Mir => {
+            compile_to_mir_dump_with_config_and_debug(&source, cli.config, &cli.debug)
+        }
+        OutputMode::Ssa => {
+            compile_to_ssa_dump_with_config_and_debug(&source, cli.config, &cli.debug)
+        }
     }
     .map_err(|err| err.to_string())?;
     fs::write(&cli.output, output).map_err(|err| format!("failed to write '{}': {err}", cli.output))
@@ -95,6 +81,9 @@ fn parse_cli(args: Vec<String>) -> Result<Cli, String> {
     let mut output = None;
     let mut mode = None;
     let mut optimize = false;
+    let mut language_profile = LanguageProfile::default();
+    let mut target = BuiltinProfile::ScalarRv64Gc;
+    let mut require_vector = false;
     let mut debug = CompilerDebugOptions::default();
     let mut i = 0;
 
@@ -122,6 +111,34 @@ fn parse_cli(args: Vec<String>) -> Result<Cli, String> {
             }
             "-O1" => {
                 optimize = true;
+                i += 1;
+            }
+            "--language-profile" => {
+                let value = args.get(i + 1).ok_or_else(|| {
+                    "--language-profile requires sysy2022 or common-c".to_string()
+                })?;
+                if value.starts_with('-') {
+                    return Err("--language-profile requires sysy2022 or common-c".to_string());
+                }
+                language_profile = parse_language_profile(value)?;
+                i += 2;
+            }
+            "--target" => {
+                let value = args.get(i + 1).ok_or_else(|| {
+                    "--target requires scalar-rv64gc, rvv10-fixed:<bits>, or rvv10-scalable:<minimum-bits>"
+                        .to_string()
+                })?;
+                if value.starts_with('-') {
+                    return Err(
+                        "--target requires scalar-rv64gc, rvv10-fixed:<bits>, or rvv10-scalable:<minimum-bits>"
+                            .to_string(),
+                    );
+                }
+                target = parse_target(value)?;
+                i += 2;
+            }
+            "--require-vector" => {
+                require_vector = true;
                 i += 1;
             }
             "--verify-each" => {
@@ -189,16 +206,73 @@ fn parse_cli(args: Vec<String>) -> Result<Cli, String> {
         }
     }
 
+    let mode = mode.ok_or_else(|| {
+        "missing output mode; pass -S, --emit-hir, --emit-mir, --emit-ssa, or --emit-lir"
+            .to_string()
+    })?;
+    if require_vector && mode != OutputMode::Assembly {
+        return Err("--require-vector is only valid with -S assembly output".to_string());
+    }
+
     Ok(Cli {
         input: input.ok_or_else(|| "missing input file".to_string())?,
         output: output.ok_or_else(|| "missing output path; pass -o <file>".to_string())?,
-        optimize,
-        mode: mode.ok_or_else(|| {
-            "missing output mode; pass -S, --emit-hir, --emit-mir, --emit-ssa, or --emit-lir"
-                .to_string()
-        })?,
+        config: CompilerConfig::new()
+            .with_compile_options(CompileOptions { optimize })
+            .with_language_profile(language_profile)
+            .with_builtin_target(target)
+            .with_require_vector(require_vector),
+        mode,
         debug,
     })
+}
+
+fn parse_target(value: &str) -> Result<BuiltinProfile, String> {
+    if matches!(value, "scalar" | "scalar-rv64gc") {
+        return Ok(BuiltinProfile::ScalarRv64Gc);
+    }
+    if let Some(vector_bits) = value.strip_prefix("rvv10-fixed:") {
+        let vector_bits = parse_vector_bits(value, vector_bits)?;
+        return validate_target(value, BuiltinProfile::Rvv10Fixed { vector_bits });
+    }
+    if let Some(minimum_vector_bits) = value.strip_prefix("rvv10-scalable:") {
+        let minimum_vector_bits = parse_vector_bits(value, minimum_vector_bits)?;
+        return validate_target(
+            value,
+            BuiltinProfile::Rvv10Scalable {
+                minimum_vector_bits,
+            },
+        );
+    }
+    Err(format!(
+        "unsupported target '{value}'; expected scalar-rv64gc, rvv10-fixed:<bits>, or rvv10-scalable:<minimum-bits>"
+    ))
+}
+
+fn validate_target(value: &str, profile: BuiltinProfile) -> Result<BuiltinProfile, String> {
+    profile
+        .executable()
+        .map_err(|error| format!("invalid target '{value}': {error}"))?;
+    Ok(profile)
+}
+
+fn parse_vector_bits(target: &str, value: &str) -> Result<u32, String> {
+    match value.parse::<u32>() {
+        Ok(bits) if bits != 0 => Ok(bits),
+        Ok(_) | Err(_) => Err(format!(
+            "invalid vector width in target '{target}'; expected a positive integer bit width"
+        )),
+    }
+}
+
+fn parse_language_profile(value: &str) -> Result<LanguageProfile, String> {
+    match value {
+        "sysy2022" => Ok(LanguageProfile::SysY2022),
+        "common-c" => Ok(LanguageProfile::CommonC),
+        _ => Err(format!(
+            "unsupported language profile '{value}'; expected sysy2022 or common-c"
+        )),
+    }
 }
 
 fn set_output_mode(mode: &mut Option<OutputMode>, new_mode: OutputMode) -> Result<(), String> {
@@ -213,4 +287,176 @@ fn set_output_mode(mode: &mut Option<OutputMode>, new_mode: OutputMode) -> Resul
         *mode = Some(new_mode);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use starlight_compiler::TargetSelection;
+
+    #[test]
+    fn parse_cli_defaults_to_sysy2022_profile() {
+        let cli = parse_cli(vec![
+            "test.sy".to_string(),
+            "-S".to_string(),
+            "-o".to_string(),
+            "test.s".to_string(),
+        ])
+        .unwrap_or_else(|error| panic!("parse_cli failed: {error}"));
+
+        assert_eq!(cli.config.language_profile(), LanguageProfile::SysY2022);
+        assert!(!cli.config.compile_options().optimize);
+        assert_eq!(
+            cli.config.target(),
+            &TargetSelection::Builtin(BuiltinProfile::ScalarRv64Gc)
+        );
+        assert!(!cli.config.require_vector());
+    }
+
+    #[test]
+    fn parse_cli_accepts_common_c_profile() {
+        let cli = parse_cli(vec![
+            "test.c".to_string(),
+            "--language-profile".to_string(),
+            "common-c".to_string(),
+            "--emit-mir".to_string(),
+            "-O1".to_string(),
+            "-o".to_string(),
+            "test.mir".to_string(),
+        ])
+        .unwrap_or_else(|error| panic!("parse_cli failed: {error}"));
+
+        assert_eq!(cli.config.language_profile(), LanguageProfile::CommonC);
+        assert!(cli.config.compile_options().optimize);
+    }
+
+    #[test]
+    fn parse_cli_rejects_missing_language_profile_value() {
+        let error = parse_cli(vec![
+            "test.c".to_string(),
+            "--language-profile".to_string(),
+            "-S".to_string(),
+            "-o".to_string(),
+            "test.s".to_string(),
+        ])
+        .unwrap_err();
+
+        assert_eq!(error, "--language-profile requires sysy2022 or common-c");
+    }
+
+    #[test]
+    fn parse_cli_rejects_unknown_language_profile() {
+        let error = parse_cli(vec![
+            "test.c".to_string(),
+            "--language-profile".to_string(),
+            "gnu11".to_string(),
+            "-S".to_string(),
+            "-o".to_string(),
+            "test.s".to_string(),
+        ])
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            "unsupported language profile 'gnu11'; expected sysy2022 or common-c"
+        );
+    }
+
+    #[test]
+    fn parse_cli_accepts_fixed_and_scalable_rvv_targets() {
+        let fixed = parse_cli(vec![
+            "test.sy".to_string(),
+            "-S".to_string(),
+            "--target".to_string(),
+            "rvv10-fixed:256".to_string(),
+            "--require-vector".to_string(),
+            "-o".to_string(),
+            "test.s".to_string(),
+        ])
+        .unwrap_or_else(|error| panic!("parse_cli failed: {error}"));
+        assert_eq!(
+            fixed.config.target(),
+            &TargetSelection::Builtin(BuiltinProfile::Rvv10Fixed { vector_bits: 256 })
+        );
+        assert!(fixed.config.require_vector());
+
+        let scalable = parse_cli(vec![
+            "test.sy".to_string(),
+            "-S".to_string(),
+            "--target".to_string(),
+            "rvv10-scalable:128".to_string(),
+            "-o".to_string(),
+            "test.s".to_string(),
+        ])
+        .unwrap_or_else(|error| panic!("parse_cli failed: {error}"));
+        assert_eq!(
+            scalable.config.target(),
+            &TargetSelection::Builtin(BuiltinProfile::Rvv10Scalable {
+                minimum_vector_bits: 128,
+            })
+        );
+        assert!(!scalable.config.require_vector());
+    }
+
+    #[test]
+    fn parse_cli_rejects_invalid_rvv_target_width() {
+        let error = parse_cli(vec![
+            "test.sy".to_string(),
+            "-S".to_string(),
+            "--target".to_string(),
+            "rvv10-fixed:0".to_string(),
+            "-o".to_string(),
+            "test.s".to_string(),
+        ])
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            "invalid vector width in target 'rvv10-fixed:0'; expected a positive integer bit width"
+        );
+    }
+
+    #[test]
+    fn parse_cli_rejects_rvv_widths_outside_the_executable_spec() {
+        for target in [
+            "rvv10-fixed:96",
+            "rvv10-fixed:64",
+            "rvv10-fixed:131072",
+            "rvv10-scalable:96",
+            "rvv10-scalable:64",
+            "rvv10-scalable:131072",
+        ] {
+            let error = parse_cli(vec![
+                "test.sy".to_string(),
+                "--emit-mir".to_string(),
+                "--target".to_string(),
+                target.to_string(),
+                "-o".to_string(),
+                "test.mir".to_string(),
+            ])
+            .unwrap_err();
+
+            assert!(
+                error.starts_with(&format!("invalid target '{target}': vector_length")),
+                "unexpected diagnostic for {target}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_cli_rejects_require_vector_for_ir_dump() {
+        let error = parse_cli(vec![
+            "test.sy".to_string(),
+            "--emit-mir".to_string(),
+            "--require-vector".to_string(),
+            "-o".to_string(),
+            "test.mir".to_string(),
+        ])
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            "--require-vector is only valid with -S assembly output"
+        );
+    }
 }

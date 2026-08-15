@@ -176,6 +176,8 @@ fn is_late_physical_integer_work(inst: &MachineInst) -> bool {
                     MachineOperand::Reg(MachineReg::Phys(source)),
                 ] if destination.class() == super::RegClass::Int
                     && source.class() == super::RegClass::Int
+                    && destination.bank() == super::MachineRegBank::Scalar
+                    && source.bank() == super::MachineRegBank::Scalar
             )))
 }
 
@@ -208,6 +210,7 @@ fn can_be_in_late_filler_region(inst: &MachineInst) -> bool {
     if !inst.implicit_uses.is_empty()
         || !inst.implicit_defs.is_empty()
         || !has_only_physical_registers(inst)
+        || is_vector_effect_barrier(inst)
     {
         return false;
     }
@@ -338,7 +341,7 @@ fn is_simple_reorderable_inst(inst: &MachineInst) -> bool {
         return false;
     }
 
-    if has_pre_ra_fixed_register_boundary(inst) {
+    if has_pre_ra_fixed_register_boundary(inst) || is_vector_effect_barrier(inst) {
         return false;
     }
 
@@ -365,6 +368,13 @@ fn is_simple_reorderable_inst(inst: &MachineInst) -> bool {
                 | PseudoOpcode::LoadAddress
                 | PseudoOpcode::FrameAddress
         )
+    )
+}
+
+fn is_vector_effect_barrier(inst: &MachineInst) -> bool {
+    matches!(
+        inst.opcode,
+        MachineOpcode::Rv(opcode) if opcode.extension() == super::RvExtension::V
     )
 }
 

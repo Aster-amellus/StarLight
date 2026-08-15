@@ -5,8 +5,8 @@ use std::time::Instant;
 use super::cfg::MachineCfgFacts;
 use super::{
     MachineAllocationInterference, MachineAllocationMatrix, MachineBlockId, MachineFunction,
-    MachineLiveInterval, MachineOpcode, MachineOperand, MachineReg, MachineVRegId, PhysReg,
-    PseudoOpcode, RegClass, Rv64GcTarget, SlotIndex, analyze_machine_liveness,
+    MachineLiveInterval, MachineOpcode, MachineOperand, MachineReg, MachineRegBank, MachineVRegId,
+    PhysReg, PseudoOpcode, RegClass, Rv64GcTarget, SlotIndex, analyze_machine_liveness,
     coalesce_machine_copies, rewrite_machine_spills,
 };
 
@@ -52,6 +52,7 @@ pub struct GreedyMachineAllocationStats {
     pub callee_saved_regs_removed: usize,
     pub callee_saved_vregs_recolored: usize,
     pub callee_saved_color_search_nodes: usize,
+    pub nonspillable_spilled: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +66,7 @@ pub enum MachineSplitReason {
     RegisterClassExhausted,
     EvictionCascadeLimit,
     FixedRegisterInterference,
+    NonSpillableRegisterBankExhausted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,7 +181,19 @@ impl<M: MachineSpillCostModel> GreedyMachineAllocator<M> {
     pub fn allocate_in_place(&self, function: &mut MachineFunction) -> GreedyMachineAllocation {
         let trace = std::env::var_os("STARLIGHT_MACHINE_GREEDY_TRACE").is_some();
         let mut stage_start = Instant::now();
-        let coalesce_stats = coalesce_machine_copies(function);
+        let coalesce_stats = if function
+            .vregs
+            .iter()
+            .any(|(_, decl)| decl.bank != MachineRegBank::Scalar)
+        {
+            // Vector copy coalescing needs bank- and LMUL-aware union roots.
+            // Until that proof exists, leave copies explicit and allocate both
+            // intervals instead of allowing the scalar-only coalescer to join
+            // an invalid register group.
+            super::MachineCopyCoalesceStats::default()
+        } else {
+            coalesce_machine_copies(function)
+        };
         if trace {
             trace_greedy_stage(function, "coalesce", stage_start);
         }
@@ -192,6 +206,7 @@ impl<M: MachineSpillCostModel> GreedyMachineAllocator<M> {
         let mut reloads_inserted = 0usize;
         let mut spill_stores_inserted = 0usize;
         while !final_allocation.spilled.is_empty()
+            && final_allocation.stats.nonspillable_spilled == 0
             && rewrite_rounds < self.config.max_spill_rewrite_rounds
         {
             stage_start = Instant::now();
@@ -284,7 +299,7 @@ impl<M: MachineSpillCostModel> GreedyMachineAllocator<M> {
                 spilled.push(item.vreg);
                 split_plans.push(MachineSplitPlan {
                     vreg: item.vreg,
-                    reason: MachineSplitReason::RegisterClassExhausted,
+                    reason: split_reason_for_unallocatable_interval(interval),
                 });
                 continue;
             }
@@ -322,7 +337,11 @@ impl<M: MachineSpillCostModel> GreedyMachineAllocator<M> {
                         spilled.push(item.vreg);
                         split_plans.push(MachineSplitPlan {
                             vreg: item.vreg,
-                            reason: MachineSplitReason::EvictionCascadeLimit,
+                            reason: if interval.bank == MachineRegBank::Scalar {
+                                MachineSplitReason::EvictionCascadeLimit
+                            } else {
+                                MachineSplitReason::NonSpillableRegisterBankExhausted
+                            },
                         });
                         continue;
                     }
@@ -355,6 +374,15 @@ impl<M: MachineSpillCostModel> GreedyMachineAllocator<M> {
 
         stats.allocated = assignments.len();
         stats.spilled = spilled.len();
+        stats.nonspillable_spilled = spilled
+            .iter()
+            .filter(|vreg| {
+                function
+                    .vregs
+                    .get(**vreg)
+                    .is_some_and(|decl| decl.bank != MachineRegBank::Scalar)
+            })
+            .count();
         if spilled.is_empty() {
             let compaction = compact_callee_saved_assignments(
                 self.target,
@@ -387,8 +415,7 @@ impl<M: MachineSpillCostModel> GreedyMachineAllocator<M> {
             return EvictionOutcome::CascadeLimit;
         }
         let mut candidates = self
-            .target
-            .allocatable_regs(interval.class)
+            .allocatable_regs(interval)
             .iter()
             .copied()
             .enumerate()
@@ -435,8 +462,11 @@ impl<M: MachineSpillCostModel> GreedyMachineAllocator<M> {
         interval: &MachineLiveInterval,
         matrix: &MachineAllocationMatrix<'_>,
     ) -> MachineSplitReason {
+        if interval.bank != MachineRegBank::Scalar {
+            return MachineSplitReason::NonSpillableRegisterBankExhausted;
+        }
         let mut saw_fixed = false;
-        for reg in self.target.allocatable_regs(interval.class) {
+        for reg in self.allocatable_regs(interval) {
             let interferences = matrix.interferences(interval, *reg);
             if interferences.iter().any(|interference| {
                 matches!(
@@ -469,13 +499,7 @@ impl<M: MachineSpillCostModel> GreedyMachineAllocator<M> {
         // minimum over the identical total-order key preserves the chosen
         // register while computing each candidate's costs once.
         let mut best = None;
-        for (target_order, reg) in self
-            .target
-            .allocatable_regs(interval.class)
-            .iter()
-            .copied()
-            .enumerate()
-        {
+        for (target_order, reg) in self.allocatable_regs(interval).iter().copied().enumerate() {
             if !matrix.can_assign(interval, reg) {
                 continue;
             }
@@ -502,6 +526,16 @@ impl<M: MachineSpillCostModel> GreedyMachineAllocator<M> {
     ) -> (u8, usize) {
         let caller_penalty = if super::is_callee_saved(reg) { 1 } else { 0 };
         (caller_penalty, target_order)
+    }
+
+    fn allocatable_regs(&self, interval: &MachineLiveInterval) -> &'static [PhysReg] {
+        if interval.bank != MachineRegBank::Scalar
+            && interval.vector_lmul != Some(super::VectorLmul::M1)
+        {
+            return &[];
+        }
+        self.target
+            .allocatable_regs_for_bank(interval.bank, interval.class)
     }
 }
 
@@ -627,7 +661,10 @@ impl MachineCopyAffinity {
         let (Some(dst), Some(src)) = (operand_reg(dst), operand_reg(src)) else {
             return;
         };
-        if dst == src || reg_class(function, dst) != reg_class(function, src) {
+        if dst == src
+            || reg_class(function, dst) != reg_class(function, src)
+            || reg_bank(function, dst) != reg_bank(function, src)
+        {
             return;
         }
         match (dst, src) {
@@ -1100,6 +1137,21 @@ fn reg_class(function: &MachineFunction, reg: MachineReg) -> Option<RegClass> {
     match reg {
         MachineReg::Phys(reg) => Some(reg.class()),
         MachineReg::Virt(vreg) => function.vregs.get(vreg).map(|decl| decl.class),
+    }
+}
+
+fn reg_bank(function: &MachineFunction, reg: MachineReg) -> Option<MachineRegBank> {
+    match reg {
+        MachineReg::Phys(reg) => Some(reg.bank()),
+        MachineReg::Virt(vreg) => function.vregs.get(vreg).map(|decl| decl.bank),
+    }
+}
+
+fn split_reason_for_unallocatable_interval(interval: &MachineLiveInterval) -> MachineSplitReason {
+    if interval.bank == MachineRegBank::Scalar {
+        MachineSplitReason::RegisterClassExhausted
+    } else {
+        MachineSplitReason::NonSpillableRegisterBankExhausted
     }
 }
 

@@ -4,13 +4,15 @@ use crate::collection::Arena;
 use crate::error::CompileError;
 use crate::hir::symbol::{FunctionSig, Symbol, SymbolId, SymbolKind};
 use crate::hir::tree::{
-    HirBinaryOp, HirBlock, HirBlockItem, HirDecl, HirExpr, HirExprKind, HirFunction, HirInit,
-    HirPlace, HirProgram, HirStmt, HirUnaryOp, PlaceType,
+    HirBinaryOp, HirBlock, HirBlockItem, HirDecl, HirExpr, HirExprKind, HirForInit, HirFunction,
+    HirInit, HirPlace, HirProgram, HirStmt, HirSwitchArm, HirSwitchLabel, HirUnaryOp, HirUpdateOp,
+    PlaceType,
 };
 use crate::hir::types::{ConstValue, HirType, ScalarType, ValueType, product_or_one};
 use crate::mir::tree::{
     BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirGlobal,
-    MirObjectType, MirProgram, MirType, MirUnaryOp, Operand, Place, Rvalue, Statement, Terminator,
+    MirObjectType, MirProgram, MirType, MirUnaryOp, Operand, Place, Rvalue, Statement,
+    SwitchIntCase, Terminator,
 };
 
 pub fn build_mir(hir: &HirProgram) -> Result<MirProgram, CompileError> {
@@ -69,13 +71,13 @@ struct FunctionBuilder<'a> {
     blocks: Arena<BasicBlock>,
     current: BasicBlockId,
     local_for_symbol: BTreeMap<u32, LocalId>,
-    loop_stack: Vec<LoopTargets>,
+    control_stack: Vec<ControlTargets>,
 }
 
 #[derive(Clone, Copy)]
-struct LoopTargets {
-    head: BasicBlockId,
-    exit: BasicBlockId,
+struct ControlTargets {
+    break_target: BasicBlockId,
+    continue_target: Option<BasicBlockId>,
 }
 
 #[derive(Clone)]
@@ -98,7 +100,7 @@ impl<'a> FunctionBuilder<'a> {
             blocks,
             current: entry,
             local_for_symbol: BTreeMap::new(),
-            loop_stack: Vec::new(),
+            control_stack: Vec::new(),
         }
     }
 
@@ -202,17 +204,34 @@ impl<'a> FunctionBuilder<'a> {
                 else_branch,
             } => self.lower_if(cond, then_branch, else_branch.as_deref()),
             HirStmt::While { cond, body } => self.lower_while(cond, body),
+            HirStmt::For {
+                init,
+                cond,
+                step,
+                body,
+            } => self.lower_for(init.as_ref(), cond.as_ref(), step.as_ref(), body),
+            HirStmt::DoWhile { body, cond } => self.lower_do_while(body, cond),
+            HirStmt::Switch {
+                discr,
+                prologue,
+                arms,
+            } => self.lower_switch(discr, prologue, arms),
             HirStmt::Break => {
-                let Some(targets) = self.loop_stack.last().copied() else {
-                    return Err(CompileError::new("break used outside loop"));
+                let Some(targets) = self.control_stack.last().copied() else {
+                    return Err(CompileError::new("break used outside loop or switch"));
                 };
-                self.set_terminator(Terminator::Goto(targets.exit))
+                self.set_terminator(Terminator::Goto(targets.break_target))
             }
             HirStmt::Continue => {
-                let Some(targets) = self.loop_stack.last().copied() else {
+                let Some(continue_target) = self
+                    .control_stack
+                    .iter()
+                    .rev()
+                    .find_map(|targets| targets.continue_target)
+                else {
                     return Err(CompileError::new("continue used outside loop"));
                 };
-                self.set_terminator(Terminator::Goto(targets.head))
+                self.set_terminator(Terminator::Goto(continue_target))
             }
             HirStmt::Return(expr) => {
                 let value = expr
@@ -259,14 +278,141 @@ impl<'a> FunctionBuilder<'a> {
         self.lower_condition(cond, body_bb, exit_bb)?;
 
         self.current = body_bb;
-        self.loop_stack.push(LoopTargets {
-            head: head_bb,
-            exit: exit_bb,
+        self.control_stack.push(ControlTargets {
+            break_target: exit_bb,
+            continue_target: Some(head_bb),
         });
         self.lower_stmt(body)?;
-        self.loop_stack.pop();
+        self.control_stack.pop();
         self.goto_if_open(head_bb)?;
 
+        self.current = exit_bb;
+        Ok(())
+    }
+
+    fn lower_for(
+        &mut self,
+        init: Option<&HirForInit>,
+        cond: Option<&HirExpr>,
+        step: Option<&HirExpr>,
+        body: &HirStmt,
+    ) -> Result<(), CompileError> {
+        match init {
+            Some(HirForInit::Decls(decls)) => {
+                for decl in decls {
+                    self.lower_decl(decl)?;
+                }
+            }
+            Some(HirForInit::Expr(expr)) => {
+                self.lower_expr_maybe_void(expr)?;
+            }
+            None => {}
+        }
+
+        let head_bb = self.new_block();
+        let body_bb = self.new_block();
+        let step_bb = self.new_block();
+        let exit_bb = self.new_block();
+        self.goto_if_open(head_bb)?;
+
+        self.current = head_bb;
+        if let Some(cond) = cond {
+            self.lower_condition(cond, body_bb, exit_bb)?;
+        } else {
+            self.set_terminator(Terminator::Goto(body_bb))?;
+        }
+
+        self.current = body_bb;
+        self.control_stack.push(ControlTargets {
+            break_target: exit_bb,
+            continue_target: Some(step_bb),
+        });
+        self.lower_stmt(body)?;
+        self.control_stack.pop();
+        self.goto_if_open(step_bb)?;
+
+        self.current = step_bb;
+        if let Some(step) = step {
+            self.lower_expr_maybe_void(step)?;
+        }
+        self.goto_if_open(head_bb)?;
+
+        self.current = exit_bb;
+        Ok(())
+    }
+
+    fn lower_do_while(&mut self, body: &HirStmt, cond: &HirExpr) -> Result<(), CompileError> {
+        let body_bb = self.new_block();
+        let cond_bb = self.new_block();
+        let exit_bb = self.new_block();
+        self.goto_if_open(body_bb)?;
+
+        self.current = body_bb;
+        self.control_stack.push(ControlTargets {
+            break_target: exit_bb,
+            continue_target: Some(cond_bb),
+        });
+        self.lower_stmt(body)?;
+        self.control_stack.pop();
+        self.goto_if_open(cond_bb)?;
+
+        self.current = cond_bb;
+        self.lower_condition(cond, body_bb, exit_bb)?;
+
+        self.current = exit_bb;
+        Ok(())
+    }
+
+    fn lower_switch(
+        &mut self,
+        discr: &HirExpr,
+        prologue: &HirBlock,
+        arms: &[HirSwitchArm],
+    ) -> Result<(), CompileError> {
+        if discr.ty != ValueType::Scalar(ScalarType::I32) {
+            return Err(CompileError::new(
+                "internal error: switch discriminant must be i32",
+            ));
+        }
+        let discr = self.lower_expr(discr)?;
+        let discr = self.materialize_operand(discr.operand, ScalarType::I32)?;
+        let exit_bb = self.new_block();
+        let arm_blocks = (0..arms.len())
+            .map(|_| self.new_block())
+            .collect::<Vec<_>>();
+        let mut cases = Vec::new();
+        let mut default_target = exit_bb;
+        for (arm, target) in arms.iter().zip(arm_blocks.iter().copied()) {
+            match arm.label {
+                HirSwitchLabel::Case(value) => cases.push(SwitchIntCase { value, target }),
+                HirSwitchLabel::Default => default_target = target,
+            }
+        }
+        self.set_terminator(Terminator::SwitchInt {
+            discr,
+            cases,
+            default_target,
+        })?;
+
+        self.control_stack.push(ControlTargets {
+            break_target: exit_bb,
+            continue_target: None,
+        });
+        if !prologue.items.is_empty() {
+            self.current = self.new_block();
+            self.lower_block(prologue)?;
+        }
+        for (index, arm) in arms.iter().enumerate() {
+            let current = arm_blocks
+                .get(index)
+                .copied()
+                .ok_or_else(|| CompileError::new("internal error: missing switch arm block"))?;
+            self.current = current;
+            self.lower_block(&arm.body)?;
+            let fallthrough = arm_blocks.get(index + 1).copied().unwrap_or(exit_bb);
+            self.goto_if_open(fallthrough)?;
+        }
+        self.control_stack.pop();
         self.current = exit_bb;
         Ok(())
     }
@@ -289,6 +435,27 @@ impl<'a> FunctionBuilder<'a> {
                 self.lower_call(*callee, args, ValueType::Void)?;
                 Ok(())
             }
+            HirExprKind::Conditional {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                let then_bb = self.new_block();
+                let else_bb = self.new_block();
+                let join_bb = self.new_block();
+                self.lower_condition(cond, then_bb, else_bb)?;
+
+                self.current = then_bb;
+                self.lower_expr_maybe_void(then_expr)?;
+                self.goto_if_open(join_bb)?;
+
+                self.current = else_bb;
+                self.lower_expr_maybe_void(else_expr)?;
+                self.goto_if_open(join_bb)?;
+
+                self.current = join_bb;
+                Ok(())
+            }
             _ => Err(CompileError::new(
                 "internal error: non-call void expression in HIR",
             )),
@@ -303,6 +470,28 @@ impl<'a> FunctionBuilder<'a> {
             }),
             HirExprKind::Place(place) => self.lower_place_expr(place, expr.ty),
             HirExprKind::Call { callee, args } => self.lower_call(*callee, args, expr.ty),
+            HirExprKind::Unary {
+                op: HirUnaryOp::BitNot,
+                expr: inner,
+            } => {
+                let value = self.lower_expr(inner)?;
+                if value.ty != ValueType::Scalar(ScalarType::I32) {
+                    return Err(CompileError::new(
+                        "internal error: bitwise not operand must be i32",
+                    ));
+                }
+                let local = self.new_temp(MirType::I32);
+                self.push_statement(Statement::Assign {
+                    place: Place::Local(local),
+                    rvalue: Rvalue::Binary {
+                        op: MirBinaryOp::BitXor,
+                        lhs: value.operand,
+                        rhs: Operand::Const(ConstValue::I32(-1)),
+                        ty: ScalarType::I32,
+                    },
+                })?;
+                Ok(self.copy_local(local, expr.ty))
+            }
             HirExprKind::Unary { op, expr: inner } => {
                 let value = self.lower_expr(inner)?;
                 let scalar = value
@@ -313,7 +502,7 @@ impl<'a> FunctionBuilder<'a> {
                 self.push_statement(Statement::Assign {
                     place: Place::Local(local),
                     rvalue: Rvalue::Unary {
-                        op: map_unary_op(*op),
+                        op: map_unary_op(*op)?,
                         arg: value.operand,
                         ty: scalar,
                     },
@@ -341,6 +530,23 @@ impl<'a> FunctionBuilder<'a> {
                 })?;
                 Ok(self.copy_local(local, expr.ty))
             }
+            HirExprKind::Conditional {
+                cond,
+                then_expr,
+                else_expr,
+            } => self.lower_conditional_value(cond, then_expr, else_expr, expr.ty),
+            HirExprKind::Assign { target, value } => {
+                self.lower_assignment_expr(target, value, expr.ty)
+            }
+            HirExprKind::CompoundAssign {
+                target,
+                op,
+                rhs,
+                operation_ty,
+            } => self.lower_compound_assignment(target, *op, rhs, *operation_ty, expr.ty),
+            HirExprKind::Update { target, op, prefix } => {
+                self.lower_update_expr(target, *op, *prefix, expr.ty)
+            }
             HirExprKind::Cast { expr: inner, to } => {
                 let value = self.lower_expr(inner)?;
                 let from = value
@@ -359,6 +565,179 @@ impl<'a> FunctionBuilder<'a> {
                 Ok(self.copy_local(local, expr.ty))
             }
         }
+    }
+
+    fn lower_conditional_value(
+        &mut self,
+        cond: &HirExpr,
+        then_expr: &HirExpr,
+        else_expr: &HirExpr,
+        ty: ValueType,
+    ) -> Result<TypedOperand, CompileError> {
+        let scalar = ty
+            .scalar()
+            .ok_or_else(|| CompileError::new("conditional value must have scalar type"))?;
+        let result = self.new_temp(MirType::from_value(ty));
+        let then_bb = self.new_block();
+        let else_bb = self.new_block();
+        let join_bb = self.new_block();
+        self.lower_condition(cond, then_bb, else_bb)?;
+
+        self.current = then_bb;
+        let then_value = self.lower_expr(then_expr)?.operand;
+        self.push_statement(Statement::Assign {
+            place: Place::Local(result),
+            rvalue: Rvalue::Use(then_value),
+        })?;
+        self.goto_if_open(join_bb)?;
+
+        self.current = else_bb;
+        let else_value = self.lower_expr(else_expr)?.operand;
+        self.push_statement(Statement::Assign {
+            place: Place::Local(result),
+            rvalue: Rvalue::Use(else_value),
+        })?;
+        self.goto_if_open(join_bb)?;
+
+        self.current = join_bb;
+        Ok(TypedOperand {
+            operand: Operand::Copy(Box::new(Place::Local(result))),
+            ty: ValueType::Scalar(scalar),
+        })
+    }
+
+    fn lower_assignment_expr(
+        &mut self,
+        target: &HirPlace,
+        value: &HirExpr,
+        ty: ValueType,
+    ) -> Result<TypedOperand, CompileError> {
+        let scalar = ty
+            .scalar()
+            .ok_or_else(|| CompileError::new("assignment expression must be scalar"))?;
+        let target = self.lower_place(target)?;
+        let value = self.lower_expr(value)?.operand;
+        let stored = self.materialize_operand(value, scalar)?;
+        self.push_statement(Statement::Assign {
+            place: target,
+            rvalue: Rvalue::Use(stored.clone()),
+        })?;
+        Ok(TypedOperand {
+            operand: stored,
+            ty,
+        })
+    }
+
+    fn lower_compound_assignment(
+        &mut self,
+        target: &HirPlace,
+        op: HirBinaryOp,
+        rhs: &HirExpr,
+        operation_ty: ScalarType,
+        result_ty: ValueType,
+    ) -> Result<TypedOperand, CompileError> {
+        let target_ty = result_ty
+            .scalar()
+            .ok_or_else(|| CompileError::new("compound assignment result must be scalar"))?;
+        let target = self.lower_place_for_write(target)?;
+        let old = self.materialize_operand(Operand::Copy(Box::new(target.clone())), target_ty)?;
+        let old = self.cast_operand(old, target_ty, operation_ty)?;
+        let rhs = self.lower_expr(rhs)?.operand;
+        let computed_local = self.new_temp(MirType::from_hir(operation_ty.as_hir_type()));
+        self.push_statement(Statement::Assign {
+            place: Place::Local(computed_local),
+            rvalue: Rvalue::Binary {
+                op: map_binary_op(op),
+                lhs: old,
+                rhs,
+                ty: operation_ty,
+            },
+        })?;
+        let computed = Operand::Copy(Box::new(Place::Local(computed_local)));
+        let stored = self.cast_operand(computed, operation_ty, target_ty)?;
+        let stored = self.materialize_operand(stored, target_ty)?;
+        self.push_statement(Statement::Assign {
+            place: target,
+            rvalue: Rvalue::Use(stored.clone()),
+        })?;
+        Ok(TypedOperand {
+            operand: stored,
+            ty: result_ty,
+        })
+    }
+
+    fn lower_update_expr(
+        &mut self,
+        target: &HirPlace,
+        op: HirUpdateOp,
+        prefix: bool,
+        ty: ValueType,
+    ) -> Result<TypedOperand, CompileError> {
+        let scalar = ty
+            .scalar()
+            .ok_or_else(|| CompileError::new("update expression must be scalar"))?;
+        let target = self.lower_place_for_write(target)?;
+        let old = self.materialize_operand(Operand::Copy(Box::new(target.clone())), scalar)?;
+        let one = match scalar {
+            ScalarType::I32 => ConstValue::I32(1),
+            ScalarType::F32 => ConstValue::F32(1.0f32.to_bits()),
+        };
+        let updated_local = self.new_temp(MirType::from_hir(scalar.as_hir_type()));
+        self.push_statement(Statement::Assign {
+            place: Place::Local(updated_local),
+            rvalue: Rvalue::Binary {
+                op: match op {
+                    HirUpdateOp::Increment => MirBinaryOp::Add,
+                    HirUpdateOp::Decrement => MirBinaryOp::Sub,
+                },
+                lhs: old.clone(),
+                rhs: Operand::Const(one),
+                ty: scalar,
+            },
+        })?;
+        let updated = Operand::Copy(Box::new(Place::Local(updated_local)));
+        self.push_statement(Statement::Assign {
+            place: target,
+            rvalue: Rvalue::Use(updated.clone()),
+        })?;
+        Ok(TypedOperand {
+            operand: if prefix { updated } else { old },
+            ty,
+        })
+    }
+
+    fn cast_operand(
+        &mut self,
+        operand: Operand,
+        from: ScalarType,
+        to: ScalarType,
+    ) -> Result<Operand, CompileError> {
+        if from == to {
+            return Ok(operand);
+        }
+        let local = self.new_temp(MirType::from_hir(to.as_hir_type()));
+        self.push_statement(Statement::Assign {
+            place: Place::Local(local),
+            rvalue: Rvalue::Cast {
+                arg: operand,
+                from,
+                to,
+            },
+        })?;
+        Ok(Operand::Copy(Box::new(Place::Local(local))))
+    }
+
+    fn materialize_operand(
+        &mut self,
+        operand: Operand,
+        ty: ScalarType,
+    ) -> Result<Operand, CompileError> {
+        let local = self.new_temp(MirType::from_hir(ty.as_hir_type()));
+        self.push_statement(Statement::Assign {
+            place: Place::Local(local),
+            rvalue: Rvalue::Use(operand),
+        })?;
+        Ok(Operand::Copy(Box::new(Place::Local(local))))
     }
 
     fn lower_place_expr(
@@ -539,11 +918,32 @@ impl<'a> FunctionBuilder<'a> {
     }
 
     fn lower_place(&mut self, place: &HirPlace) -> Result<Place, CompileError> {
+        self.lower_place_with_stable_indices(place, false)
+    }
+
+    fn lower_place_for_write(&mut self, place: &HirPlace) -> Result<Place, CompileError> {
+        self.lower_place_with_stable_indices(place, true)
+    }
+
+    fn lower_place_with_stable_indices(
+        &mut self,
+        place: &HirPlace,
+        stabilize_indices: bool,
+    ) -> Result<Place, CompileError> {
         let symbol = self.symbol(place.base)?.clone();
         let mut out = self.base_place(&symbol, !place.indices.is_empty())?;
         let strides = index_strides(&symbol, place.indices.len());
         for (index, stride) in place.indices.iter().zip(strides.iter().copied()) {
-            let value = self.lower_expr(index)?.operand;
+            let value = self.lower_expr(index)?;
+            let operand = value.operand;
+            let value = if stabilize_indices && !matches!(&operand, Operand::Const(_)) {
+                let scalar = value.ty.scalar().ok_or_else(|| {
+                    CompileError::new("internal error: array index must be scalar")
+                })?;
+                self.materialize_operand(operand, scalar)?
+            } else {
+                operand
+            };
             out = Place::Index {
                 base: Box::new(out),
                 index: value,
@@ -737,11 +1137,14 @@ fn binary_operand_ty(
     }
 }
 
-fn map_unary_op(op: HirUnaryOp) -> MirUnaryOp {
+fn map_unary_op(op: HirUnaryOp) -> Result<MirUnaryOp, CompileError> {
     match op {
-        HirUnaryOp::Pos => MirUnaryOp::Pos,
-        HirUnaryOp::Neg => MirUnaryOp::Neg,
-        HirUnaryOp::Not => MirUnaryOp::Not,
+        HirUnaryOp::Pos => Ok(MirUnaryOp::Pos),
+        HirUnaryOp::Neg => Ok(MirUnaryOp::Neg),
+        HirUnaryOp::Not => Ok(MirUnaryOp::Not),
+        HirUnaryOp::BitNot => Err(CompileError::new(
+            "internal error: bitwise not must use dedicated MIR lowering",
+        )),
     }
 }
 
@@ -749,6 +1152,9 @@ fn map_binary_op(op: HirBinaryOp) -> MirBinaryOp {
     match op {
         HirBinaryOp::Or => MirBinaryOp::Or,
         HirBinaryOp::And => MirBinaryOp::And,
+        HirBinaryOp::BitOr => MirBinaryOp::BitOr,
+        HirBinaryOp::BitXor => MirBinaryOp::BitXor,
+        HirBinaryOp::BitAnd => MirBinaryOp::BitAnd,
         HirBinaryOp::Eq => MirBinaryOp::Eq,
         HirBinaryOp::Ne => MirBinaryOp::Ne,
         HirBinaryOp::Lt => MirBinaryOp::Lt,
@@ -757,6 +1163,8 @@ fn map_binary_op(op: HirBinaryOp) -> MirBinaryOp {
         HirBinaryOp::Ge => MirBinaryOp::Ge,
         HirBinaryOp::Add => MirBinaryOp::Add,
         HirBinaryOp::Sub => MirBinaryOp::Sub,
+        HirBinaryOp::Shl => MirBinaryOp::Shl,
+        HirBinaryOp::Shr => MirBinaryOp::Shr,
         HirBinaryOp::Mul => MirBinaryOp::Mul,
         HirBinaryOp::Div => MirBinaryOp::Div,
         HirBinaryOp::Rem => MirBinaryOp::Rem,

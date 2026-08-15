@@ -7,6 +7,20 @@ use crate::mir::passes::{
 };
 
 pub fn o1_pipeline() -> Vec<Box<dyn MirPass>> {
+    o1_pipeline_with(LoopPipelineMode::Scalar)
+}
+
+pub fn o1_vector_pipeline() -> Vec<Box<dyn MirPass>> {
+    o1_pipeline_with(LoopPipelineMode::VectorPreparation)
+}
+
+#[derive(Clone, Copy)]
+enum LoopPipelineMode {
+    Scalar,
+    VectorPreparation,
+}
+
+fn o1_pipeline_with(mode: LoopPipelineMode) -> Vec<Box<dyn MirPass>> {
     let mut passes = Vec::new();
     passes.extend(canonicalization_prelude());
     passes.extend(ipo_cleanup());
@@ -24,7 +38,7 @@ pub fn o1_pipeline() -> Vec<Box<dyn MirPass>> {
     // execution of a multi-trip, must-overwrite region without cloning it.
     passes.push(Box::new(loop_repeat_overwrite::LoopRepeatOverwriteElim));
     passes.extend(memory_cleanup());
-    passes.extend(loop_pipeline());
+    passes.extend(loop_pipeline(mode));
     passes.extend(late_cleanup());
     passes
 }
@@ -67,12 +81,16 @@ fn memory_cleanup() -> Vec<Box<dyn MirPass>> {
     ]
 }
 
-fn loop_pipeline() -> Vec<Box<dyn MirPass>> {
+fn loop_pipeline(mode: LoopPipelineMode) -> Vec<Box<dyn MirPass>> {
     // The loop optimizer owns loop-simplify and loop-local cleanup internally.
     // Keeping it as a single top-level pass preserves the current fixed-point
     // behavior while giving the O1 pipeline a named LLVM-style phase boundary.
+    let loop_optimizer: Box<dyn MirPass> = match mode {
+        LoopPipelineMode::Scalar => Box::new(loop_group::LoopOptimizerPipeline),
+        LoopPipelineMode::VectorPreparation => Box::new(loop_group::VectorLoopOptimizerPipeline),
+    };
     vec![
-        Box::new(loop_group::LoopOptimizerPipeline),
+        loop_optimizer,
         // PERF: The loop fixed point first exposes the exact branchless
         // two-block digit recurrence while its entry values still define the
         // closed form.

@@ -1,4 +1,4 @@
-use super::RegClass;
+use super::{MachineRegBank, RegClass};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RvExtension {
@@ -9,19 +9,29 @@ pub enum RvExtension {
     D,
     Zicsr,
     Zifencei,
+    V,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RegConstraint {
     Int,
     Float,
+    Vector,
+    Mask,
 }
 
 impl RegConstraint {
-    pub fn matches(self, class: RegClass) -> bool {
+    pub fn matches(self, class: RegClass, bank: MachineRegBank) -> bool {
         matches!(
-            (self, class),
-            (RegConstraint::Int, RegClass::Int) | (RegConstraint::Float, RegClass::Float)
+            (self, class, bank),
+            (RegConstraint::Int, RegClass::Int, MachineRegBank::Scalar)
+                | (
+                    RegConstraint::Float,
+                    RegClass::Float,
+                    MachineRegBank::Scalar
+                )
+                | (RegConstraint::Vector, RegClass::Int, MachineRegBank::Vector)
+                | (RegConstraint::Mask, RegClass::Int, MachineRegBank::Mask)
         )
     }
 }
@@ -34,6 +44,9 @@ pub enum ImmConstraint {
     Shamt6,
     Csr,
     UImm5,
+    VectorSew,
+    VectorLmul,
+    VectorPolicy,
 }
 
 impl ImmConstraint {
@@ -45,6 +58,9 @@ impl ImmConstraint {
             ImmConstraint::Shamt6 => (0..=63).contains(&value),
             ImmConstraint::Csr => (0..=4095).contains(&value),
             ImmConstraint::UImm5 => (0..=31).contains(&value),
+            ImmConstraint::VectorSew => value == 32,
+            ImmConstraint::VectorLmul => value == 1,
+            ImmConstraint::VectorPolicy => (0..=1).contains(&value),
         }
     }
 }
@@ -115,6 +131,31 @@ pub enum OperandProfile {
         src: RegConstraint,
         base: RegConstraint,
     },
+    VectorSetVl,
+    VectorSetIvli,
+    VectorLoad {
+        masked: bool,
+    },
+    VectorStore {
+        masked: bool,
+    },
+    VectorAlu {
+        rd: RegConstraint,
+        lhs: RegConstraint,
+        rhs: RegConstraint,
+        masked: bool,
+        /// Whether a synthetic trailing old-vd operand is admitted. The
+        /// operand is a machine-level use for undisturbed vector policies and
+        /// is not part of the encoded RVV instruction.
+        allows_merge: bool,
+    },
+    VectorUnary {
+        rd: RegConstraint,
+        src: RegConstraint,
+        /// Whether a synthetic trailing old-vd operand is admitted. The
+        /// operand is a machine-level use and is not encoded.
+        allows_merge: bool,
+    },
     Fence,
 }
 
@@ -128,6 +169,7 @@ impl OperandProfile {
     pub(super) fn operand_role(self, index: usize) -> Option<OperandRole> {
         use OperandProfile::{
             AtomicLoad, AtomicStore, Branch, Csr, CsrImm, I, J, Jalr, Load, R, R4, Store, U, Unary,
+            VectorAlu, VectorLoad, VectorSetIvli, VectorSetVl, VectorStore, VectorUnary,
         };
         match (self, index) {
             (R { .. }, 0) | (R4 { .. }, 0) => Some(OperandRole::Def),
@@ -144,6 +186,43 @@ impl OperandProfile {
             (Csr { .. }, 2) => Some(OperandRole::Use),
             (AtomicStore { .. }, 0) => Some(OperandRole::Def),
             (AtomicStore { .. }, 1 | 2) => Some(OperandRole::Use),
+            (VectorSetVl, 0) | (VectorSetIvli, 0) | (VectorLoad { .. }, 0) => {
+                Some(OperandRole::Def)
+            }
+            (VectorSetVl, 1) | (VectorLoad { .. }, 1) => Some(OperandRole::Use),
+            (VectorLoad { masked: false }, 2) | (VectorLoad { masked: true }, 2 | 3) => {
+                Some(OperandRole::Use)
+            }
+            (VectorStore { masked: false }, 0 | 1) | (VectorStore { masked: true }, 0..=2) => {
+                Some(OperandRole::Use)
+            }
+            (VectorAlu { .. }, 0) => Some(OperandRole::Def),
+            (VectorAlu { .. }, 1 | 2) => Some(OperandRole::Use),
+            (VectorAlu { masked: true, .. }, 3) => Some(OperandRole::Use),
+            (
+                VectorAlu {
+                    masked: false,
+                    allows_merge: true,
+                    ..
+                },
+                3,
+            )
+            | (
+                VectorAlu {
+                    masked: true,
+                    allows_merge: true,
+                    ..
+                },
+                4,
+            ) => Some(OperandRole::Use),
+            (VectorUnary { .. }, 0) => Some(OperandRole::Def),
+            (VectorUnary { .. }, 1) => Some(OperandRole::Use),
+            (
+                VectorUnary {
+                    allows_merge: true, ..
+                },
+                2,
+            ) => Some(OperandRole::Use),
             _ => None,
         }
     }
@@ -250,7 +329,7 @@ macro_rules! rv_opcodes {
         }
 
         const RV_OPCODE_MNEMONICS: &[&str] = &[$($mnemonic,)*];
-        pub const ALL_RV64GC_OPCODES: &[RvOpcode] = &[$(RvOpcode::$name,)*];
+        const ALL_RV_OPCODES: &[RvOpcode] = &[$(RvOpcode::$name,)*];
     };
 }
 
@@ -411,7 +490,75 @@ rv_opcodes! {
     Csrrsi => "csrrsi",
     Csrrci => "csrrci",
     FenceI => "fence.i",
+    Vsetvli => "vsetvli",
+    Vsetivli => "vsetivli",
+    Vle32V => "vle32.v",
+    Vle32VMasked => "vle32.v",
+    Vse32V => "vse32.v",
+    Vse32VMasked => "vse32.v",
+    VaddVv => "vadd.vv",
+    VaddVvMasked => "vadd.vv",
+    VaddVx => "vadd.vx",
+    VaddVxMasked => "vadd.vx",
+    VsubVv => "vsub.vv",
+    VsubVvMasked => "vsub.vv",
+    VmulVv => "vmul.vv",
+    VmulVvMasked => "vmul.vv",
+    VandVv => "vand.vv",
+    VandVvMasked => "vand.vv",
+    VorVv => "vor.vv",
+    VorVvMasked => "vor.vv",
+    VxorVv => "vxor.vv",
+    VxorVvMasked => "vxor.vv",
+    VmseqVv => "vmseq.vv",
+    VmsltVv => "vmslt.vv",
+    VmseqVvMasked => "vmseq.vv",
+    VmsltVvMasked => "vmslt.vv",
+    VmvVx => "vmv.v.x",
 }
+
+const RV64GC_OPCODE_COUNT: usize = RvOpcode::Vsetvli as usize;
+
+const fn rv64gc_opcodes() -> [RvOpcode; RV64GC_OPCODE_COUNT] {
+    let mut result = [RvOpcode::Lui; RV64GC_OPCODE_COUNT];
+    let mut index = 0usize;
+    while index < RV64GC_OPCODE_COUNT {
+        result[index] = ALL_RV_OPCODES[index];
+        index += 1;
+    }
+    result
+}
+
+const RV64GC_OPCODES: [RvOpcode; RV64GC_OPCODE_COUNT] = rv64gc_opcodes();
+pub const ALL_RV64GC_OPCODES: &[RvOpcode] = &RV64GC_OPCODES;
+
+pub const ALL_RVV10_OPCODES: &[RvOpcode] = &[
+    RvOpcode::Vsetvli,
+    RvOpcode::Vsetivli,
+    RvOpcode::Vle32V,
+    RvOpcode::Vle32VMasked,
+    RvOpcode::Vse32V,
+    RvOpcode::Vse32VMasked,
+    RvOpcode::VaddVv,
+    RvOpcode::VaddVvMasked,
+    RvOpcode::VaddVx,
+    RvOpcode::VaddVxMasked,
+    RvOpcode::VsubVv,
+    RvOpcode::VsubVvMasked,
+    RvOpcode::VmulVv,
+    RvOpcode::VmulVvMasked,
+    RvOpcode::VandVv,
+    RvOpcode::VandVvMasked,
+    RvOpcode::VorVv,
+    RvOpcode::VorVvMasked,
+    RvOpcode::VxorVv,
+    RvOpcode::VxorVvMasked,
+    RvOpcode::VmseqVv,
+    RvOpcode::VmsltVv,
+    RvOpcode::VmseqVvMasked,
+    RvOpcode::VmsltVvMasked,
+    RvOpcode::VmvVx,
+];
 
 impl RvOpcode {
     pub fn extension(self) -> RvExtension {
@@ -432,6 +579,11 @@ impl RvOpcode {
             | FcvtDWu | FcvtDL | FcvtDLu | FmvDX => RvExtension::D,
             Csrrw | Csrrs | Csrrc | Csrrwi | Csrrsi | Csrrci => RvExtension::Zicsr,
             FenceI => RvExtension::Zifencei,
+            Vsetvli | Vsetivli | Vle32V | Vle32VMasked | Vse32V | Vse32VMasked | VaddVv
+            | VaddVvMasked | VaddVx | VaddVxMasked | VsubVv | VsubVvMasked | VmulVv
+            | VmulVvMasked | VandVv | VandVvMasked | VorVv | VorVvMasked | VxorVv
+            | VxorVvMasked | VmseqVv | VmsltVv => RvExtension::V,
+            VmseqVvMasked | VmsltVvMasked | VmvVx => RvExtension::V,
             _ => RvExtension::I,
         }
     }
@@ -566,21 +718,87 @@ impl RvOpcode {
                 rd: RegConstraint::Int,
                 imm: ImmConstraint::UImm5,
             },
+            Vsetvli => OperandProfile::VectorSetVl,
+            Vsetivli => OperandProfile::VectorSetIvli,
+            Vle32V => OperandProfile::VectorLoad { masked: false },
+            Vle32VMasked => OperandProfile::VectorLoad { masked: true },
+            Vse32V => OperandProfile::VectorStore { masked: false },
+            Vse32VMasked => OperandProfile::VectorStore { masked: true },
+            VaddVv | VsubVv | VmulVv | VandVv | VorVv | VxorVv => OperandProfile::VectorAlu {
+                rd: RegConstraint::Vector,
+                lhs: RegConstraint::Vector,
+                rhs: RegConstraint::Vector,
+                masked: false,
+                allows_merge: true,
+            },
+            VaddVvMasked | VsubVvMasked | VmulVvMasked | VandVvMasked | VorVvMasked
+            | VxorVvMasked => OperandProfile::VectorAlu {
+                rd: RegConstraint::Vector,
+                lhs: RegConstraint::Vector,
+                rhs: RegConstraint::Vector,
+                masked: true,
+                allows_merge: true,
+            },
+            VaddVx => OperandProfile::VectorAlu {
+                rd: RegConstraint::Vector,
+                lhs: RegConstraint::Vector,
+                rhs: RegConstraint::Int,
+                masked: false,
+                allows_merge: true,
+            },
+            VaddVxMasked => OperandProfile::VectorAlu {
+                rd: RegConstraint::Vector,
+                lhs: RegConstraint::Vector,
+                rhs: RegConstraint::Int,
+                masked: true,
+                allows_merge: true,
+            },
+            VmseqVv | VmsltVv => OperandProfile::VectorAlu {
+                rd: RegConstraint::Mask,
+                lhs: RegConstraint::Vector,
+                rhs: RegConstraint::Vector,
+                masked: false,
+                allows_merge: false,
+            },
+            VmseqVvMasked | VmsltVvMasked => OperandProfile::VectorAlu {
+                rd: RegConstraint::Mask,
+                lhs: RegConstraint::Vector,
+                rhs: RegConstraint::Vector,
+                masked: true,
+                allows_merge: false,
+            },
+            VmvVx => OperandProfile::VectorUnary {
+                rd: RegConstraint::Vector,
+                src: RegConstraint::Int,
+                allows_merge: true,
+            },
         }
     }
 
     pub fn may_load(self) -> bool {
         matches!(
             self.profile(),
-            OperandProfile::Load { .. } | OperandProfile::AtomicLoad { .. }
+            OperandProfile::Load { .. }
+                | OperandProfile::AtomicLoad { .. }
+                | OperandProfile::VectorLoad { .. }
         )
     }
 
     pub fn may_store(self) -> bool {
         matches!(
             self.profile(),
-            OperandProfile::Store { .. } | OperandProfile::AtomicStore { .. }
+            OperandProfile::Store { .. }
+                | OperandProfile::AtomicStore { .. }
+                | OperandProfile::VectorStore { .. }
         )
+    }
+
+    pub fn writes_vector_state(self) -> bool {
+        matches!(self, RvOpcode::Vsetvli | RvOpcode::Vsetivli)
+    }
+
+    pub fn requires_vector_state(self) -> bool {
+        self.extension() == RvExtension::V && !self.writes_vector_state()
     }
 
     pub fn is_branch(self) -> bool {
@@ -593,7 +811,10 @@ impl RvOpcode {
 
 #[cfg(test)]
 mod tests {
-    use super::{MachineOpcode, OperandRole, PseudoOpcode, RvOpcode};
+    use super::{
+        MachineOpcode, OperandProfile, OperandRole, PseudoOpcode, RegConstraint, RvExtension,
+        RvOpcode,
+    };
 
     #[test]
     fn operand_roles_cover_irregular_machine_forms() {
@@ -610,5 +831,35 @@ mod tests {
         let copies = MachineOpcode::Pseudo(PseudoOpcode::ParallelCopy);
         assert_eq!(copies.operand_role(2), Some(OperandRole::Def));
         assert_eq!(copies.operand_role(3), Some(OperandRole::Use));
+    }
+
+    #[test]
+    fn rvv_profiles_expose_register_state_and_memory_effects() {
+        let masked_add = MachineOpcode::Rv(RvOpcode::VaddVvMasked);
+        assert_eq!(masked_add.operand_role(0), Some(OperandRole::Def));
+        assert_eq!(masked_add.operand_role(3), Some(OperandRole::Use));
+        assert_eq!(masked_add.operand_role(4), Some(OperandRole::Use));
+        assert!(matches!(
+            RvOpcode::VaddVvMasked.profile(),
+            OperandProfile::VectorAlu {
+                rd: RegConstraint::Vector,
+                lhs: RegConstraint::Vector,
+                rhs: RegConstraint::Vector,
+                masked: true,
+                allows_merge: true,
+            }
+        ));
+
+        assert_eq!(RvOpcode::Vsetvli.extension(), RvExtension::V);
+        assert!(RvOpcode::Vsetvli.writes_vector_state());
+        assert!(!RvOpcode::Vsetvli.requires_vector_state());
+        assert!(RvOpcode::VaddVv.requires_vector_state());
+        assert!(RvOpcode::Vle32V.may_load());
+        assert!(RvOpcode::Vse32VMasked.may_store());
+
+        let scalar_broadcast = MachineOpcode::Rv(RvOpcode::VmvVx);
+        assert_eq!(scalar_broadcast.operand_role(0), Some(OperandRole::Def));
+        assert_eq!(scalar_broadcast.operand_role(1), Some(OperandRole::Use));
+        assert_eq!(scalar_broadcast.operand_role(2), Some(OperandRole::Use));
     }
 }

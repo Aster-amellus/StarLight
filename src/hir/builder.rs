@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use crate::error::CompileError;
 use crate::frontend::ast;
 use crate::hir::symbol::{
@@ -5,9 +7,9 @@ use crate::hir::symbol::{
     SymbolLookup, SymbolTable, empty_symbol,
 };
 use crate::hir::tree::{
-    GlobalInit, HirBinaryOp, HirBlock, HirBlockItem, HirDecl, HirExpr, HirExprKind, HirFunction,
-    HirGlobal, HirInit, HirParam, HirPlace, HirProgram, HirStmt, HirUnaryOp, NormalizedInit,
-    PlaceType,
+    GlobalInit, HirBinaryOp, HirBlock, HirBlockItem, HirDecl, HirExpr, HirExprKind, HirForInit,
+    HirFunction, HirGlobal, HirInit, HirParam, HirPlace, HirProgram, HirStmt, HirSwitchArm,
+    HirSwitchLabel, HirUnaryOp, HirUpdateOp, NormalizedInit, PlaceType,
 };
 use crate::hir::types::{ArrayType, ConstValue, HirType, ScalarType, ValueType, product_or_one};
 
@@ -21,7 +23,9 @@ pub struct HirBuilder {
     globals: Vec<HirGlobal>,
     functions: Vec<HirFunction>,
     loop_depth: usize,
+    break_depth: usize,
     return_ty: HirType,
+    profile: ast::LanguageProfile,
 }
 
 impl HirBuilder {
@@ -32,11 +36,14 @@ impl HirBuilder {
             globals: Vec::new(),
             functions: Vec::new(),
             loop_depth: 0,
+            break_depth: 0,
             return_ty: HirType::Void,
+            profile: ast::LanguageProfile::default(),
         }
     }
 
     pub fn build(mut self, program: &ast::Program) -> Result<HirProgram, CompileError> {
+        self.profile = program.profile;
         self.install_runtime_functions()?;
         self.collect_global_decls(program)?;
         self.collect_function_signatures(program)?;
@@ -67,77 +74,18 @@ impl HirBuilder {
             })
         };
 
-        insert(self, "getint", HirType::I32, Vec::new())?;
-        insert(self, "getch", HirType::I32, Vec::new())?;
-        insert(self, "getfloat", HirType::F32, Vec::new())?;
-        let getarray = insert(
-            self,
-            "getarray",
-            HirType::I32,
-            vec![ParamSig::array(ScalarType::I32, Vec::new())],
-        )?;
-        let getfarray = insert(
-            self,
-            "getfarray",
-            HirType::I32,
-            vec![ParamSig::array(ScalarType::F32, Vec::new())],
-        )?;
-        for function in [getarray, getfarray] {
-            self.symbols.set_function_contract(
-                function,
-                FunctionContract {
-                    returns_nonnegative: true,
-                },
-            );
+        for builtin in builtin_catalog(self.profile) {
+            let (name, ret, params, returns_nonnegative) = builtin.signature();
+            let function = insert(self, name, ret, params)?;
+            if returns_nonnegative {
+                self.symbols.set_function_contract(
+                    function,
+                    FunctionContract {
+                        returns_nonnegative: true,
+                    },
+                );
+            }
         }
-        insert(
-            self,
-            "putint",
-            HirType::I32,
-            vec![ParamSig::scalar(HirType::I32)],
-        )?;
-        insert(
-            self,
-            "putch",
-            HirType::I32,
-            vec![ParamSig::scalar(HirType::I32)],
-        )?;
-        insert(
-            self,
-            "putfloat",
-            HirType::I32,
-            vec![ParamSig::scalar(HirType::F32)],
-        )?;
-        insert(
-            self,
-            "putarray",
-            HirType::I32,
-            vec![
-                ParamSig::scalar(HirType::I32),
-                ParamSig::array(ScalarType::I32, Vec::new()),
-            ],
-        )?;
-        insert(
-            self,
-            "putfarray",
-            HirType::I32,
-            vec![
-                ParamSig::scalar(HirType::I32),
-                ParamSig::array(ScalarType::F32, Vec::new()),
-            ],
-        )?;
-        insert(
-            self,
-            "starttime",
-            HirType::Void,
-            vec![ParamSig::scalar(HirType::I32)],
-        )?;
-        insert(
-            self,
-            "stoptime",
-            HirType::Void,
-            vec![ParamSig::scalar(HirType::I32)],
-        )?;
         Ok(())
     }
 
@@ -293,8 +241,17 @@ impl HirBuilder {
 
     fn build_block(&mut self, block: &ast::Block) -> Result<HirBlock, CompileError> {
         self.scopes.push();
+        let block = self.build_block_items(&block.items)?;
+        self.scopes.pop();
+        Ok(block)
+    }
+
+    fn build_block_items(
+        &mut self,
+        block_items: &[ast::BlockItem],
+    ) -> Result<HirBlock, CompileError> {
         let mut items = Vec::new();
-        for item in &block.items {
+        for item in block_items {
             match item {
                 ast::BlockItem::Decl(decl) => {
                     for decl in self.build_local_decl(decl)? {
@@ -306,7 +263,6 @@ impl HirBuilder {
                 }
             }
         }
-        self.scopes.pop();
         Ok(HirBlock { items })
     }
 
@@ -364,20 +320,7 @@ impl HirBuilder {
             ast::Stmt::Empty => Ok(HirStmt::Empty),
             ast::Stmt::Expr(expr) => Ok(HirStmt::Expr(self.build_expr(expr)?)),
             ast::Stmt::Assign { target, value } => {
-                let target = self.build_place(target)?;
-                let target_ty = match target.result {
-                    PlaceType::Scalar(ty) => ty,
-                    PlaceType::Array(_) | PlaceType::Pointer { .. } => {
-                        return Err(CompileError::new("assignment target must be a scalar"));
-                    }
-                };
-                let symbol = self.symbol(target.base)?;
-                if symbol.kind == SymbolKind::ConstScalar || symbol.is_const {
-                    return Err(CompileError::new(format!(
-                        "cannot assign to constant '{}'",
-                        symbol.name
-                    )));
-                }
+                let (target, target_ty) = self.build_assignment_target(target)?;
                 Ok(HirStmt::Assign {
                     target,
                     value: self.build_expr_as(value, target_ty)?,
@@ -397,16 +340,40 @@ impl HirBuilder {
             }),
             ast::Stmt::While { cond, body } => {
                 self.loop_depth += 1;
+                self.break_depth += 1;
                 let body = self.build_stmt(body)?;
                 self.loop_depth -= 1;
+                self.break_depth -= 1;
                 Ok(HirStmt::While {
                     cond: self.build_condition(cond)?,
                     body: Box::new(body),
                 })
             }
+            ast::Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+            } => self.build_for_stmt(init.as_ref(), cond.as_ref(), step.as_ref(), body),
+            ast::Stmt::DoWhile { body, cond } => {
+                self.loop_depth += 1;
+                self.break_depth += 1;
+                let body = self.build_stmt(body)?;
+                self.loop_depth -= 1;
+                self.break_depth -= 1;
+                Ok(HirStmt::DoWhile {
+                    body: Box::new(body),
+                    cond: self.build_condition(cond)?,
+                })
+            }
+            ast::Stmt::Switch {
+                discr,
+                prologue,
+                arms,
+            } => self.build_switch_stmt(discr, prologue, arms),
             ast::Stmt::Break => {
-                if self.loop_depth == 0 {
-                    return Err(CompileError::new("break used outside loop"));
+                if self.break_depth == 0 {
+                    return Err(CompileError::new("break used outside loop or switch"));
                 }
                 Ok(HirStmt::Break)
             }
@@ -418,6 +385,94 @@ impl HirBuilder {
             }
             ast::Stmt::Return(expr) => self.build_return(expr.as_ref()),
         }
+    }
+
+    fn build_for_stmt(
+        &mut self,
+        init: Option<&ast::ForInit>,
+        cond: Option<&ast::Expr>,
+        step: Option<&ast::Expr>,
+        body: &ast::Stmt,
+    ) -> Result<HirStmt, CompileError> {
+        self.scopes.push();
+        let init = match init {
+            Some(ast::ForInit::Decl(decl)) => Some(HirForInit::Decls(self.build_local_decl(decl)?)),
+            Some(ast::ForInit::Expr(expr)) => Some(HirForInit::Expr(self.build_expr(expr)?)),
+            None => None,
+        };
+        let cond = cond.map(|expr| self.build_condition(expr)).transpose()?;
+        let step = step.map(|expr| self.build_expr(expr)).transpose()?;
+        self.loop_depth += 1;
+        self.break_depth += 1;
+        let body = self.build_stmt(body)?;
+        self.loop_depth -= 1;
+        self.break_depth -= 1;
+        self.scopes.pop();
+        Ok(HirStmt::For {
+            init,
+            cond,
+            step,
+            body: Box::new(body),
+        })
+    }
+
+    fn build_switch_stmt(
+        &mut self,
+        discr: &ast::Expr,
+        prologue: &[ast::BlockItem],
+        arms: &[ast::SwitchArm],
+    ) -> Result<HirStmt, CompileError> {
+        let discr = self.build_expr(discr)?;
+        if discr.ty != ValueType::Scalar(ScalarType::I32) {
+            return Err(CompileError::new(
+                "switch discriminant must have integer type",
+            ));
+        }
+
+        self.scopes.push();
+        self.break_depth += 1;
+        let prologue = self.build_block_items(prologue)?;
+        let mut seen_cases = BTreeSet::new();
+        let mut seen_default = false;
+        let mut hir_arms = Vec::with_capacity(arms.len());
+        for arm in arms {
+            let label = match &arm.label {
+                ast::SwitchLabel::Case(expr) => {
+                    let value = self.eval_const_value(expr).map_err(|error| {
+                        CompileError::new(format!(
+                            "case label must be an integer constant expression: {error}"
+                        ))
+                    })?;
+                    let ConstValue::I32(value) = value else {
+                        return Err(CompileError::new(
+                            "case label must be an integer constant expression",
+                        ));
+                    };
+                    if !seen_cases.insert(value) {
+                        return Err(CompileError::new(format!("duplicate case value {value}")));
+                    }
+                    HirSwitchLabel::Case(value)
+                }
+                ast::SwitchLabel::Default => {
+                    if seen_default {
+                        return Err(CompileError::new("duplicate default label"));
+                    }
+                    seen_default = true;
+                    HirSwitchLabel::Default
+                }
+            };
+            hir_arms.push(HirSwitchArm {
+                label,
+                body: self.build_block_items(&arm.items)?,
+            });
+        }
+        self.break_depth -= 1;
+        self.scopes.pop();
+        Ok(HirStmt::Switch {
+            discr,
+            prologue,
+            arms: hir_arms,
+        })
     }
 
     fn build_return(&mut self, expr: Option<&ast::Expr>) -> Result<HirStmt, CompileError> {
@@ -482,6 +537,17 @@ impl HirBuilder {
             ast::Expr::Call { name, args } => self.build_call(name, args),
             ast::Expr::Unary { op, expr } => self.build_unary(*op, expr),
             ast::Expr::Binary { op, left, right } => self.build_binary(*op, left, right),
+            ast::Expr::Conditional {
+                cond,
+                then_expr,
+                else_expr,
+            } => self.build_conditional(cond, then_expr, else_expr),
+            ast::Expr::Assign { target, op, value } => {
+                self.build_assignment_expr(target, *op, value)
+            }
+            ast::Expr::Update { target, op, prefix } => {
+                self.build_update_expr(target, *op, *prefix)
+            }
         }
     }
 
@@ -513,6 +579,18 @@ impl HirBuilder {
                     ValueType::Scalar(ScalarType::I32),
                     HirExprKind::Unary {
                         op: HirUnaryOp::Not,
+                        expr: Box::new(expr),
+                    },
+                ))
+            }
+            ast::UnaryOp::BitNot => {
+                if expr.ty != ValueType::Scalar(ScalarType::I32) {
+                    return Err(CompileError::new("bitwise not requires an integer operand"));
+                }
+                Ok(HirExpr::new(
+                    ValueType::Scalar(ScalarType::I32),
+                    HirExprKind::Unary {
+                        op: HirUnaryOp::BitNot,
                         expr: Box::new(expr),
                     },
                 ))
@@ -554,11 +632,25 @@ impl HirBuilder {
             .ty
             .scalar()
             .ok_or_else(|| CompileError::new("binary operator requires scalar operands"))?;
-        let operand_ty = if lhs_ty == ScalarType::F32 || rhs_ty == ScalarType::F32 {
-            ScalarType::F32
-        } else {
-            ScalarType::I32
-        };
+        let integer_only = matches!(
+            op,
+            ast::BinaryOp::BitAnd
+                | ast::BinaryOp::BitOr
+                | ast::BinaryOp::BitXor
+                | ast::BinaryOp::Shl
+                | ast::BinaryOp::Shr
+        );
+        if integer_only && (lhs_ty != ScalarType::I32 || rhs_ty != ScalarType::I32) {
+            return Err(CompileError::new(
+                "bitwise and shift operators require integer operands",
+            ));
+        }
+        let operand_ty =
+            if !integer_only && (lhs_ty == ScalarType::F32 || rhs_ty == ScalarType::F32) {
+                ScalarType::F32
+            } else {
+                ScalarType::I32
+            };
         if op == ast::BinaryOp::Rem && operand_ty == ScalarType::F32 {
             return Err(CompileError::new("float remainder is not supported"));
         }
@@ -571,7 +663,12 @@ impl HirBuilder {
             | ast::BinaryOp::Le
             | ast::BinaryOp::Gt
             | ast::BinaryOp::Ge
-            | ast::BinaryOp::Rem => ScalarType::I32,
+            | ast::BinaryOp::Rem
+            | ast::BinaryOp::BitAnd
+            | ast::BinaryOp::BitOr
+            | ast::BinaryOp::BitXor
+            | ast::BinaryOp::Shl
+            | ast::BinaryOp::Shr => ScalarType::I32,
             ast::BinaryOp::Add | ast::BinaryOp::Sub | ast::BinaryOp::Mul | ast::BinaryOp::Div => {
                 operand_ty
             }
@@ -584,6 +681,119 @@ impl HirBuilder {
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
             },
+        ))
+    }
+
+    fn build_conditional(
+        &mut self,
+        cond: &ast::Expr,
+        then_expr: &ast::Expr,
+        else_expr: &ast::Expr,
+    ) -> Result<HirExpr, CompileError> {
+        let cond = self.build_condition(cond)?;
+        let then_expr = self.build_expr(then_expr)?;
+        let else_expr = self.build_expr(else_expr)?;
+        match (then_expr.ty, else_expr.ty) {
+            (ValueType::Scalar(lhs), ValueType::Scalar(rhs)) => {
+                let result_ty = if lhs == ScalarType::F32 || rhs == ScalarType::F32 {
+                    ScalarType::F32
+                } else {
+                    ScalarType::I32
+                };
+                let then_expr = self.cast_expr(then_expr, result_ty)?;
+                let else_expr = self.cast_expr(else_expr, result_ty)?;
+                Ok(HirExpr::new(
+                    ValueType::Scalar(result_ty),
+                    HirExprKind::Conditional {
+                        cond: Box::new(cond),
+                        then_expr: Box::new(then_expr),
+                        else_expr: Box::new(else_expr),
+                    },
+                ))
+            }
+            (ValueType::Void, ValueType::Void) => Ok(HirExpr::new(
+                ValueType::Void,
+                HirExprKind::Conditional {
+                    cond: Box::new(cond),
+                    then_expr: Box::new(then_expr),
+                    else_expr: Box::new(else_expr),
+                },
+            )),
+            _ => Err(CompileError::new(
+                "conditional branches must have compatible scalar or void types",
+            )),
+        }
+    }
+
+    fn build_assignment_expr(
+        &mut self,
+        target: &ast::LValue,
+        op: ast::AssignOp,
+        value: &ast::Expr,
+    ) -> Result<HirExpr, CompileError> {
+        let (target, target_ty) = self.build_assignment_target(target)?;
+        if op == ast::AssignOp::Assign {
+            let value = self.build_expr_as(value, target_ty)?;
+            return Ok(HirExpr::new(
+                ValueType::Scalar(target_ty),
+                HirExprKind::Assign {
+                    target,
+                    value: Box::new(value),
+                },
+            ));
+        }
+
+        let rhs = self.build_expr(value)?;
+        let rhs_ty = rhs
+            .ty
+            .scalar()
+            .ok_or_else(|| CompileError::new("compound assignment requires scalar operands"))?;
+        let integer_only = matches!(
+            op,
+            ast::AssignOp::Rem
+                | ast::AssignOp::BitAnd
+                | ast::AssignOp::BitOr
+                | ast::AssignOp::BitXor
+                | ast::AssignOp::Shl
+                | ast::AssignOp::Shr
+        );
+        if integer_only && (target_ty != ScalarType::I32 || rhs_ty != ScalarType::I32) {
+            return Err(CompileError::new(
+                "remainder, bitwise, and shift assignments require integer operands",
+            ));
+        }
+        let operation_ty =
+            if !integer_only && (target_ty == ScalarType::F32 || rhs_ty == ScalarType::F32) {
+                ScalarType::F32
+            } else {
+                ScalarType::I32
+            };
+        let rhs = self.cast_expr(rhs, operation_ty)?;
+        Ok(HirExpr::new(
+            ValueType::Scalar(target_ty),
+            HirExprKind::CompoundAssign {
+                target,
+                op: map_assign_op(op)?,
+                rhs: Box::new(rhs),
+                operation_ty,
+            },
+        ))
+    }
+
+    fn build_update_expr(
+        &mut self,
+        target: &ast::LValue,
+        op: ast::UpdateOp,
+        prefix: bool,
+    ) -> Result<HirExpr, CompileError> {
+        let (target, target_ty) = self.build_assignment_target(target)?;
+        let op = match op {
+            ast::UpdateOp::Increment => HirUpdateOp::Increment,
+            ast::UpdateOp::Decrement => HirUpdateOp::Decrement,
+        };
+        Ok(HirExpr::new(
+            ValueType::Scalar(target_ty),
+            HirExprKind::Update { target, op, prefix },
         ))
     }
 
@@ -678,6 +888,27 @@ impl HirBuilder {
                 to: target,
             },
         ))
+    }
+
+    fn build_assignment_target(
+        &mut self,
+        lvalue: &ast::LValue,
+    ) -> Result<(HirPlace, ScalarType), CompileError> {
+        let target = self.build_place(lvalue)?;
+        let target_ty = match target.result {
+            PlaceType::Scalar(ty) => ty,
+            PlaceType::Array(_) | PlaceType::Pointer { .. } => {
+                return Err(CompileError::new("assignment target must be a scalar"));
+            }
+        };
+        let symbol = self.symbol(target.base)?;
+        if symbol.kind == SymbolKind::ConstScalar || symbol.is_const {
+            return Err(CompileError::new(format!(
+                "cannot assign to constant '{}'",
+                symbol.name
+            )));
+        }
+        Ok((target, target_ty))
     }
 
     fn build_place(&mut self, lvalue: &ast::LValue) -> Result<HirPlace, CompileError> {
@@ -973,21 +1204,69 @@ impl HirBuilder {
                 let value = self.eval_const_value(expr)?;
                 Ok(match (op, value) {
                     (ast::UnaryOp::Pos, value) => value,
-                    (ast::UnaryOp::Neg, ConstValue::I32(value)) => ConstValue::I32(-value),
+                    (ast::UnaryOp::Neg, ConstValue::I32(value)) => {
+                        ConstValue::I32(value.wrapping_neg())
+                    }
                     (ast::UnaryOp::Neg, ConstValue::F32(bits)) => {
                         ConstValue::F32((-f32::from_bits(bits)).to_bits())
                     }
                     (ast::UnaryOp::Not, value) => ConstValue::I32(i32::from(!value.is_true())),
+                    (ast::UnaryOp::BitNot, ConstValue::I32(value)) => ConstValue::I32(!value),
+                    (ast::UnaryOp::BitNot, ConstValue::F32(_)) => {
+                        return Err(CompileError::new(
+                            "bitwise not requires an integer constant",
+                        ));
+                    }
                 })
+            }
+            ast::Expr::Binary {
+                op: ast::BinaryOp::And,
+                left,
+                right,
+            } => {
+                let lhs = self.eval_const_value(left)?;
+                if !lhs.is_true() {
+                    Ok(ConstValue::I32(0))
+                } else {
+                    Ok(ConstValue::I32(i32::from(
+                        self.eval_const_value(right)?.is_true(),
+                    )))
+                }
+            }
+            ast::Expr::Binary {
+                op: ast::BinaryOp::Or,
+                left,
+                right,
+            } => {
+                let lhs = self.eval_const_value(left)?;
+                if lhs.is_true() {
+                    Ok(ConstValue::I32(1))
+                } else {
+                    Ok(ConstValue::I32(i32::from(
+                        self.eval_const_value(right)?.is_true(),
+                    )))
+                }
             }
             ast::Expr::Binary { op, left, right } => {
                 let lhs = self.eval_const_value(left)?;
                 let rhs = self.eval_const_value(right)?;
                 eval_const_binary(*op, lhs, rhs)
             }
-            ast::Expr::LValue(_) | ast::Expr::Call { .. } => {
-                Err(CompileError::new("expression is not a constant"))
+            ast::Expr::Conditional {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                if self.eval_const_value(cond)?.is_true() {
+                    self.eval_const_value(then_expr)
+                } else {
+                    self.eval_const_value(else_expr)
+                }
             }
+            ast::Expr::LValue(_)
+            | ast::Expr::Call { .. }
+            | ast::Expr::Assign { .. }
+            | ast::Expr::Update { .. } => Err(CompileError::new("expression is not a constant")),
         }
     }
 }
@@ -995,6 +1274,132 @@ impl HirBuilder {
 impl Default for HirBuilder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RuntimeBuiltin {
+    GetInt,
+    GetCh,
+    GetFloat,
+    GetArray,
+    GetFArray,
+    PutInt,
+    PutCh,
+    PutFloat,
+    PutArray,
+    PutFArray,
+    StartTime,
+    StopTime,
+}
+
+const SYSY2022_BUILTINS: &[RuntimeBuiltin] = &[
+    RuntimeBuiltin::GetInt,
+    RuntimeBuiltin::GetCh,
+    RuntimeBuiltin::GetFloat,
+    RuntimeBuiltin::GetArray,
+    RuntimeBuiltin::GetFArray,
+    RuntimeBuiltin::PutInt,
+    RuntimeBuiltin::PutCh,
+    RuntimeBuiltin::PutFloat,
+    RuntimeBuiltin::PutArray,
+    RuntimeBuiltin::PutFArray,
+    RuntimeBuiltin::StartTime,
+    RuntimeBuiltin::StopTime,
+];
+
+// CommonC is a source-language profile for the same SysY runtime target. Keep
+// its catalog separate so either profile can evolve without silently changing
+// the other profile's source-visible runtime ABI.
+const COMMON_C_BUILTINS: &[RuntimeBuiltin] = &[
+    RuntimeBuiltin::GetInt,
+    RuntimeBuiltin::GetCh,
+    RuntimeBuiltin::GetFloat,
+    RuntimeBuiltin::GetArray,
+    RuntimeBuiltin::GetFArray,
+    RuntimeBuiltin::PutInt,
+    RuntimeBuiltin::PutCh,
+    RuntimeBuiltin::PutFloat,
+    RuntimeBuiltin::PutArray,
+    RuntimeBuiltin::PutFArray,
+    RuntimeBuiltin::StartTime,
+    RuntimeBuiltin::StopTime,
+];
+
+fn builtin_catalog(profile: ast::LanguageProfile) -> &'static [RuntimeBuiltin] {
+    match profile {
+        ast::LanguageProfile::SysY2022 => SYSY2022_BUILTINS,
+        ast::LanguageProfile::CommonC => COMMON_C_BUILTINS,
+    }
+}
+
+impl RuntimeBuiltin {
+    fn signature(self) -> (&'static str, HirType, Vec<ParamSig>, bool) {
+        match self {
+            Self::GetInt => ("getint", HirType::I32, Vec::new(), false),
+            Self::GetCh => ("getch", HirType::I32, Vec::new(), false),
+            Self::GetFloat => ("getfloat", HirType::F32, Vec::new(), false),
+            Self::GetArray => (
+                "getarray",
+                HirType::I32,
+                vec![ParamSig::array(ScalarType::I32, Vec::new())],
+                true,
+            ),
+            Self::GetFArray => (
+                "getfarray",
+                HirType::I32,
+                vec![ParamSig::array(ScalarType::F32, Vec::new())],
+                true,
+            ),
+            Self::PutInt => (
+                "putint",
+                HirType::I32,
+                vec![ParamSig::scalar(HirType::I32)],
+                false,
+            ),
+            Self::PutCh => (
+                "putch",
+                HirType::I32,
+                vec![ParamSig::scalar(HirType::I32)],
+                false,
+            ),
+            Self::PutFloat => (
+                "putfloat",
+                HirType::I32,
+                vec![ParamSig::scalar(HirType::F32)],
+                false,
+            ),
+            Self::PutArray => (
+                "putarray",
+                HirType::I32,
+                vec![
+                    ParamSig::scalar(HirType::I32),
+                    ParamSig::array(ScalarType::I32, Vec::new()),
+                ],
+                false,
+            ),
+            Self::PutFArray => (
+                "putfarray",
+                HirType::I32,
+                vec![
+                    ParamSig::scalar(HirType::I32),
+                    ParamSig::array(ScalarType::F32, Vec::new()),
+                ],
+                false,
+            ),
+            Self::StartTime => (
+                "starttime",
+                HirType::Void,
+                vec![ParamSig::scalar(HirType::I32)],
+                false,
+            ),
+            Self::StopTime => (
+                "stoptime",
+                HirType::Void,
+                vec![ParamSig::scalar(HirType::I32)],
+                false,
+            ),
+        }
     }
 }
 
@@ -1016,6 +1421,9 @@ fn map_binary_op(op: ast::BinaryOp) -> HirBinaryOp {
     match op {
         ast::BinaryOp::Or => HirBinaryOp::Or,
         ast::BinaryOp::And => HirBinaryOp::And,
+        ast::BinaryOp::BitOr => HirBinaryOp::BitOr,
+        ast::BinaryOp::BitXor => HirBinaryOp::BitXor,
+        ast::BinaryOp::BitAnd => HirBinaryOp::BitAnd,
         ast::BinaryOp::Eq => HirBinaryOp::Eq,
         ast::BinaryOp::Ne => HirBinaryOp::Ne,
         ast::BinaryOp::Lt => HirBinaryOp::Lt,
@@ -1024,9 +1432,29 @@ fn map_binary_op(op: ast::BinaryOp) -> HirBinaryOp {
         ast::BinaryOp::Ge => HirBinaryOp::Ge,
         ast::BinaryOp::Add => HirBinaryOp::Add,
         ast::BinaryOp::Sub => HirBinaryOp::Sub,
+        ast::BinaryOp::Shl => HirBinaryOp::Shl,
+        ast::BinaryOp::Shr => HirBinaryOp::Shr,
         ast::BinaryOp::Mul => HirBinaryOp::Mul,
         ast::BinaryOp::Div => HirBinaryOp::Div,
         ast::BinaryOp::Rem => HirBinaryOp::Rem,
+    }
+}
+
+fn map_assign_op(op: ast::AssignOp) -> Result<HirBinaryOp, CompileError> {
+    match op {
+        ast::AssignOp::Assign => Err(CompileError::new(
+            "internal error: plain assignment has no binary operator",
+        )),
+        ast::AssignOp::Add => Ok(HirBinaryOp::Add),
+        ast::AssignOp::Sub => Ok(HirBinaryOp::Sub),
+        ast::AssignOp::Mul => Ok(HirBinaryOp::Mul),
+        ast::AssignOp::Div => Ok(HirBinaryOp::Div),
+        ast::AssignOp::Rem => Ok(HirBinaryOp::Rem),
+        ast::AssignOp::BitAnd => Ok(HirBinaryOp::BitAnd),
+        ast::AssignOp::BitOr => Ok(HirBinaryOp::BitOr),
+        ast::AssignOp::BitXor => Ok(HirBinaryOp::BitXor),
+        ast::AssignOp::Shl => Ok(HirBinaryOp::Shl),
+        ast::AssignOp::Shr => Ok(HirBinaryOp::Shr),
     }
 }
 
@@ -1039,6 +1467,17 @@ fn eval_const_binary(
     Ok(match op {
         ast::BinaryOp::Or => ConstValue::I32(i32::from(lhs.is_true() || rhs.is_true())),
         ast::BinaryOp::And => ConstValue::I32(i32::from(lhs.is_true() && rhs.is_true())),
+        ast::BinaryOp::BitOr
+        | ast::BinaryOp::BitXor
+        | ast::BinaryOp::BitAnd
+        | ast::BinaryOp::Shl
+        | ast::BinaryOp::Shr
+            if use_float =>
+        {
+            return Err(CompileError::new(
+                "bitwise and shift operators require integer constants",
+            ));
+        }
         ast::BinaryOp::Eq if use_float => ConstValue::I32(i32::from(lhs.to_f32() == rhs.to_f32())),
         ast::BinaryOp::Ne if use_float => ConstValue::I32(i32::from(lhs.to_f32() != rhs.to_f32())),
         ast::BinaryOp::Lt if use_float => ConstValue::I32(i32::from(lhs.to_f32() < rhs.to_f32())),
@@ -1058,11 +1497,27 @@ fn eval_const_binary(
         ast::BinaryOp::Add => ConstValue::I32(lhs.to_i32().wrapping_add(rhs.to_i32())),
         ast::BinaryOp::Sub => ConstValue::I32(lhs.to_i32().wrapping_sub(rhs.to_i32())),
         ast::BinaryOp::Mul => ConstValue::I32(lhs.to_i32().wrapping_mul(rhs.to_i32())),
+        ast::BinaryOp::BitAnd => ConstValue::I32(lhs.to_i32() & rhs.to_i32()),
+        ast::BinaryOp::BitOr => ConstValue::I32(lhs.to_i32() | rhs.to_i32()),
+        ast::BinaryOp::BitXor => ConstValue::I32(lhs.to_i32() ^ rhs.to_i32()),
+        ast::BinaryOp::Shl | ast::BinaryOp::Shr => {
+            let shift = rhs.to_i32();
+            if !(0..32).contains(&shift) {
+                return Err(CompileError::new(
+                    "shift count in constant expression must be between 0 and 31",
+                ));
+            }
+            if op == ast::BinaryOp::Shl {
+                ConstValue::I32(lhs.to_i32().wrapping_shl(shift as u32))
+            } else {
+                ConstValue::I32(lhs.to_i32().wrapping_shr(shift as u32))
+            }
+        }
         ast::BinaryOp::Div => {
             if rhs.to_i32() == 0 {
                 return Err(CompileError::new("division by zero in constant expression"));
             }
-            ConstValue::I32(lhs.to_i32() / rhs.to_i32())
+            ConstValue::I32(lhs.to_i32().wrapping_div(rhs.to_i32()))
         }
         ast::BinaryOp::Rem => {
             if use_float {
@@ -1073,7 +1528,7 @@ fn eval_const_binary(
                     "remainder by zero in constant expression",
                 ));
             }
-            ConstValue::I32(lhs.to_i32() % rhs.to_i32())
+            ConstValue::I32(lhs.to_i32().wrapping_rem(rhs.to_i32()))
         }
     })
 }

@@ -63,7 +63,8 @@ pub(crate) use global_anchor::{
 };
 pub use ir::{
     MachineBlock, MachineBlockId, MachineFrameObject, MachineFrameObjectId, MachineFunction,
-    MachineInst, MachineOperand, MachineReg, MachineVRegDecl, MachineVRegId,
+    MachineInst, MachineOperand, MachineReg, MachineVRegDecl, MachineVRegId, MachineVectorAbi,
+    VectorLmul,
 };
 pub use liveness::{
     MachineBlockLiveness, MachineLiveInterval, MachineLiveIntervals, MachineLiveSegment,
@@ -79,6 +80,7 @@ pub(crate) use loop_invariant::{
     hoist_machine_natural_loop_constants, hoist_machine_simple_loop_constants,
 };
 pub use lower::lower_lir_function_to_machine;
+pub(crate) use lower::{MachineLoweringOutput, lower_lir_function_to_machine_with_maps};
 pub use matrix::{MachineAllocationError, MachineAllocationInterference, MachineAllocationMatrix};
 pub use opcode::{MachineOpcode, OperandProfile, PseudoOpcode, RvExtension, RvOpcode};
 pub use regalloc::{
@@ -115,15 +117,36 @@ pub enum RegClass {
     Float,
 }
 
+/// Architectural register bank, kept orthogonal to scalar value classes.
+///
+/// Vector integer values still have `RegClass::Int`; the bank prevents them
+/// from being allocated to GPRs without making every scalar-only pass handle
+/// vector-specific classes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MachineRegBank {
+    Scalar,
+    Vector,
+    Mask,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PhysReg {
     name: &'static str,
     class: RegClass,
+    bank: MachineRegBank,
 }
 
 impl PhysReg {
     pub const fn new(name: &'static str, class: RegClass) -> Self {
-        Self { name, class }
+        Self {
+            name,
+            class,
+            bank: MachineRegBank::Scalar,
+        }
+    }
+
+    pub const fn new_banked(name: &'static str, class: RegClass, bank: MachineRegBank) -> Self {
+        Self { name, class, bank }
     }
 
     pub fn name(self) -> &'static str {
@@ -132,6 +155,10 @@ impl PhysReg {
 
     pub fn class(self) -> RegClass {
         self.class
+    }
+
+    pub fn bank(self) -> MachineRegBank {
+        self.bank
     }
 }
 
@@ -187,6 +214,9 @@ pub const FLOAT_CALLER_SAVED_ALLOCATABLE: [PhysReg; 8] = [
 ];
 
 pub fn is_callee_saved(reg: PhysReg) -> bool {
+    if reg.bank() != MachineRegBank::Scalar {
+        return false;
+    }
     match reg.class() {
         RegClass::Int => INT_CALLEE_SAVED.contains(&reg),
         RegClass::Float => FLOAT_CALLEE_SAVED.contains(&reg),

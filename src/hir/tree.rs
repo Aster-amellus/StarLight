@@ -81,9 +81,42 @@ pub enum HirStmt {
         cond: HirExpr,
         body: Box<HirStmt>,
     },
+    For {
+        init: Option<HirForInit>,
+        cond: Option<HirExpr>,
+        step: Option<HirExpr>,
+        body: Box<HirStmt>,
+    },
+    DoWhile {
+        body: Box<HirStmt>,
+        cond: HirExpr,
+    },
+    Switch {
+        discr: HirExpr,
+        prologue: HirBlock,
+        arms: Vec<HirSwitchArm>,
+    },
     Break,
     Continue,
     Return(Option<HirExpr>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum HirForInit {
+    Decls(Vec<HirDecl>),
+    Expr(HirExpr),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirSwitchArm {
+    pub label: HirSwitchLabel,
+    pub body: HirBlock,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HirSwitchLabel {
+    Case(i32),
+    Default,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -121,6 +154,26 @@ pub enum HirExprKind {
         lhs: Box<HirExpr>,
         rhs: Box<HirExpr>,
     },
+    Conditional {
+        cond: Box<HirExpr>,
+        then_expr: Box<HirExpr>,
+        else_expr: Box<HirExpr>,
+    },
+    Assign {
+        target: HirPlace,
+        value: Box<HirExpr>,
+    },
+    CompoundAssign {
+        target: HirPlace,
+        op: HirBinaryOp,
+        rhs: Box<HirExpr>,
+        operation_ty: ScalarType,
+    },
+    Update {
+        target: HirPlace,
+        op: HirUpdateOp,
+        prefix: bool,
+    },
     Cast {
         expr: Box<HirExpr>,
         to: ScalarType,
@@ -132,12 +185,16 @@ pub enum HirUnaryOp {
     Pos,
     Neg,
     Not,
+    BitNot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HirBinaryOp {
     Or,
     And,
+    BitOr,
+    BitXor,
+    BitAnd,
     Eq,
     Ne,
     Lt,
@@ -146,9 +203,17 @@ pub enum HirBinaryOp {
     Ge,
     Add,
     Sub,
+    Shl,
+    Shr,
     Mul,
     Div,
     Rem,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HirUpdateOp {
+    Increment,
+    Decrement,
 }
 
 #[derive(Debug, Clone, PartialEq)]

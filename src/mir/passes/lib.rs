@@ -100,6 +100,23 @@ pub fn run_o1_passes_with_debug(
     program: &mut MirProgram,
     debug: MirPassDebugOptions,
 ) -> Result<(), CompileError> {
+    ensure_o1_ready(program)?;
+    let mut passes = pipeline::o1_pipeline();
+    let mut ctx = MirPassContext::new(debug);
+    run_mir_pipeline(program, &mut passes, &mut ctx)
+}
+
+pub fn run_o1_vector_passes_with_debug(
+    program: &mut MirProgram,
+    debug: MirPassDebugOptions,
+) -> Result<(), CompileError> {
+    ensure_o1_ready(program)?;
+    let mut passes = pipeline::o1_vector_pipeline();
+    let mut ctx = MirPassContext::new(debug);
+    run_mir_pipeline(program, &mut passes, &mut ctx)
+}
+
+fn ensure_o1_ready(program: &MirProgram) -> Result<(), CompileError> {
     if let Some(function) = program
         .functions
         .iter()
@@ -110,9 +127,7 @@ pub fn run_o1_passes_with_debug(
             function.symbol.raw()
         )));
     }
-    let mut passes = pipeline::o1_pipeline();
-    let mut ctx = MirPassContext::new(debug);
-    run_mir_pipeline(program, &mut passes, &mut ctx)
+    Ok(())
 }
 
 pub fn run_required_pre_ssa_lowering(program: &mut MirProgram) -> Result<(), CompileError> {
@@ -120,4 +135,10 @@ pub fn run_required_pre_ssa_lowering(program: &mut MirProgram) -> Result<(), Com
     large_zero_init.run(program)?;
     let mut loop_simplify = loop_simplify::LoopSimplify;
     loop_simplify.run(program)
+}
+
+pub fn run_required_pre_vector_lowering(program: &mut MirProgram) -> Result<(), CompileError> {
+    run_required_pre_ssa_lowering(program)?;
+    let mut scalar_cleanup = loop_group::ScalarCleanupPipeline;
+    scalar_cleanup.run(program)
 }

@@ -11,6 +11,7 @@ compiler testcase.sy --emit-hir -o testcase.hir
 compiler testcase.sy --emit-mir -o testcase.mir
 compiler testcase.sy --emit-ssa -o testcase.ssa
 compiler testcase.sy --emit-lir -o testcase.lir
+compiler testcase.c --language-profile common-c -S -o testcase.s
 ```
 
 The implementation focuses on a correct, reviewable baseline:
@@ -29,12 +30,18 @@ Current backend coverage:
   RV64GC emission;
 - `--emit-ssa`: scalar SSA dump after MIR construction and optional O1 passes;
 - `--emit-lir`: backend LIR dump from the same path used by default assembly;
+- `--language-profile sysy2022|common-c`: parse as the selected source
+  language profile. The default is `sysy2022`; `common-c` enables the
+  compatibility syntax implemented by the shared parser, including `for`
+  declarations, `do while`, `switch`, bitwise operators, compound assignments,
+  ternary expressions, and prefix/postfix `++`/`--`;
 - supported: integer and float globals, local variables, constants, arrays,
   functions, calls, control flow, short-circuit logic, `starttime`/`stoptime`
   lowering, SysY runtime I/O calls, and RV64GC assembly accepted by
   `riscv64-linux-gnu-gcc`;
-- not yet supported: SIMD/RVV, full MemorySSA, general live-range splitting in
-  GreedyRA, and advanced loop-nest transformations.
+- not yet supported: general vectorization beyond the documented RVV subset,
+  full MemorySSA, general live-range splitting in GreedyRA, and advanced
+  loop-nest transformations.
 - GreedyRA has a conservative first call-boundary split for single-block
   call-crossing intervals when it avoids a whole-interval spill.
 
@@ -98,6 +105,7 @@ compiler testcase.sy --emit-ssa -O1 -o testcase.ssa --verify-ssa-each
 compiler testcase.sy --emit-lir -O1 -o testcase.lir --verify-lir
 compiler testcase.sy -S -O1 -o testcase.s --dump-before simplify-cfg --dump-after simplify-cfg
 compiler testcase.sy -S -O1 -o testcase.s --print-pass-stats --time-passes
+compiler testcase.c -S -o testcase.s --language-profile common-c
 ```
 
 These flags enable verification or print diagnostics to stderr. They do not change the output file.
@@ -199,3 +207,33 @@ the Machine GreedyRA backend under `src/codegen/riscv/machine/`. CFG MIR can
 still be inspected through `build_mir(source)` and `compile_to_mir_dump(source)`.
 The old direct AST assembly backend, MIR-to-RISC-V emitter, and LIR string
 emitter have been removed.
+
+Library entry points default to the `SysY2022` language profile for source
+compatibility. Use `CompilerConfig::new().with_language_profile(LanguageProfile::CommonC)`
+with the `*_with_config` APIs when compiling the CommonC compatibility profile;
+the same config-aware path is available for HIR, MIR, SSA, LIR, and assembly
+outputs.
+
+RISC-V vector emission is explicit and defaults to the existing scalar
+`RV64GC` path. Library callers select a built-in descriptor with
+`CompilerConfig::with_builtin_target(BuiltinProfile::Rvv10Fixed { ... })` or
+`BuiltinProfile::Rvv10Scalable { ... }`. A pre-validated `ExecutableSpec` can
+instead be supplied with `with_executable_target`; the descriptor fields are
+the source of truth for vector width, operations, register model, tail/mask
+policy, ABI, and cost information. Custom predicated descriptors can be
+validated, but compilation rejects them until a matching executable backend
+adapter exists.
+
+The CLI equivalents are `--target scalar-rv64gc`,
+`--target rvv10-fixed:<bits>`, and
+`--target rvv10-scalable:<minimum-bits>`. Add `--require-vector` with `-S` when
+the build must fail unless at least one loop is emitted with real vector
+instructions. RVV VLEN values must be powers of two from 128 through 65536
+bits. `-O1` uses a vector-aware loop pipeline that retains proven indexed
+accesses for vector planning while the default scalar target keeps the existing
+cursor-strength-reduction pipeline. The current executable RVV subset is
+deliberately narrow and fail-closed: canonical zero-based signed-`<` i32 map
+loops, unit-stride global loads/stores, e32/m1 arithmetic, and active-VL tail
+handling. Unsupported loop shapes, ambiguous bindings, calls or early exits
+inside the loop, aliasing that cannot be disproved, and unsupported target
+capabilities remain scalar unless `--require-vector` requests an error.

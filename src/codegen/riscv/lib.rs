@@ -1,4 +1,5 @@
 pub mod machine;
+pub mod vector_lower;
 
 mod asm;
 
@@ -6,13 +7,13 @@ use std::time::Instant;
 
 use crate::CompileOptions;
 use crate::error::CompileError;
-use crate::lir::LirProgram;
+use crate::lir::{LirFunction, LirProgram};
 
 use self::asm::cleanup_asm_lines;
 use self::machine::{
     GlobalAddressLayout, GlobalAnchorStats, GreedyMachineAllocation, GreedyMachineAllocator,
     GreedyMachineAllocatorConfig, MachineFunction, MachineInvariantDivisorStats,
-    MachineLoopCursorStats, MachineLoopInvariantStats, Rv64GcTarget,
+    MachineLoopCursorStats, MachineLoopInvariantStats, MachineRegBank, Rv64GcTarget,
     apply_machine_register_assignments, combine_machine_producer_copies, dump_machine_function,
     eliminate_machine_loop_control_iv, eliminate_machine_loop_control_iv_preserving_entry_guards,
     emit_machine_function, finalize_machine_frame_operands, fold_physical_producer_copies,
@@ -32,6 +33,19 @@ use self::machine::{
 const MAX_NATURAL_LOOP_GLOBAL_ADDRESS_CANDIDATES: usize = 2;
 
 pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<String, CompileError> {
+    emit_program_with_lowerer(program, options, |program, function| {
+        lower_lir_function_to_machine(&program.symbols, function)
+    })
+}
+
+pub(crate) fn emit_program_with_lowerer<F>(
+    program: &LirProgram,
+    options: CompileOptions,
+    mut lowerer: F,
+) -> Result<String, CompileError>
+where
+    F: FnMut(&LirProgram, &LirFunction) -> Result<MachineFunction, CompileError>,
+{
     let mut out = Vec::new();
     out.push("\t.option norelax".to_string());
     out.push("\t.text".to_string());
@@ -41,9 +55,65 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
         // LIR function -> MachineFunction
         let function_name = function_name(program, function.symbol)?;
         let mut stage_start = Instant::now();
-        let mut machine = lower_lir_function_to_machine(&program.symbols, function)?;
+        let mut machine = lowerer(program, function)?;
         if stage_stats {
             print_machine_stage_stats(&function_name, "lower", stage_start, &machine);
+        }
+        if machine_contains_vector_registers(&machine) {
+            stage_start = Instant::now();
+            verify_machine_function(&machine)?;
+            if stage_stats {
+                print_machine_stage_stats(
+                    &function_name,
+                    "verify-vector-before-ra",
+                    stage_start,
+                    &machine,
+                );
+            }
+            stage_start = Instant::now();
+            let allocator = GreedyMachineAllocator::new(
+                Rv64GcTarget::default().with_vector(true),
+                GreedyMachineAllocatorConfig::default(),
+            );
+            let allocation = allocator.allocate_in_place(&mut machine);
+            if stage_stats {
+                print_machine_stage_stats(
+                    &function_name,
+                    "vector-greedy-ra",
+                    stage_start,
+                    &machine,
+                );
+            }
+            if !allocation.spilled.is_empty() {
+                return Err(CompileError::new(format!(
+                    "machine greedy vector register allocation for {} left {} spilled intervals",
+                    function_name,
+                    allocation.spilled.len()
+                )));
+            }
+            stage_start = Instant::now();
+            apply_machine_register_assignments(&mut machine, &allocation.assignments);
+            finalize_machine_frame_operands(&mut machine);
+            if stage_stats {
+                print_machine_stage_stats(
+                    &function_name,
+                    "vector-apply-registers",
+                    stage_start,
+                    &machine,
+                );
+            }
+            stage_start = Instant::now();
+            verify_machine_function(&machine)?;
+            if stage_stats {
+                print_machine_stage_stats(
+                    &function_name,
+                    "verify-vector-after-ra",
+                    stage_start,
+                    &machine,
+                );
+            }
+            out.extend(emit_machine_function(&machine, &program.symbols)?);
+            continue;
         }
         stage_start = Instant::now();
         let combine_stats = combine_machine_producer_copies(&mut machine);
@@ -796,6 +866,13 @@ fn function_name(
         .get(id)
         .map(|symbol| symbol.name.clone())
         .ok_or_else(|| CompileError::new("internal error: invalid symbol id"))
+}
+
+fn machine_contains_vector_registers(function: &MachineFunction) -> bool {
+    function
+        .vregs
+        .iter()
+        .any(|(_, vreg)| matches!(vreg.bank, MachineRegBank::Vector | MachineRegBank::Mask))
 }
 
 struct GlobalAddressPhaseBaselines {

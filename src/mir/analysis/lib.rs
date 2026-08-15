@@ -14,6 +14,8 @@ mod recursive_region;
 pub mod scev;
 mod small_object_values;
 pub mod value_stability;
+pub mod vector_lowering;
+pub mod vector_plan;
 
 use std::collections::HashSet;
 
@@ -25,6 +27,18 @@ pub(crate) use function_memory_summary::FunctionMemorySummaryAnalysis;
 pub use loop_nest::{LoopId, LoopNestAnalysis, LoopNestNode};
 pub(crate) use recursive_region::{RecursiveCallSite, RecursiveRegionSummary};
 pub(crate) use small_object_values::{SmallObjectValueAnalysis, SmallObjectValueQuery};
+pub use vector_lowering::{
+    VectorBinaryOp, VectorLoweringNode, VectorLoweringNodeId, VectorLoweringNodeKind,
+    VectorLoweringPlan, VectorLoweringRegion, VectorLoweringRejectReason, VectorLoweringStore,
+    build_vector_lowering_plan,
+};
+pub use vector_plan::{
+    ActiveLaneCount, ScalarReferenceRegion, ScalarStatementRef, VectorAccessKind, VectorAliasProof,
+    VectorIterationSpace, VectorLengthContract, VectorMemoryAccess, VectorMemoryEvidence,
+    VectorNoWrapObligation, VectorNoWrapProof, VectorPlan, VectorPlanAnalysis, VectorPlanDecision,
+    VectorPlanRejectReason, VectorPlanRejection, VectorScalarBoundaryProof, VectorScevProof,
+    VectorTailContract, VectorTripCount,
+};
 
 #[derive(Debug, Clone)]
 pub struct Cfg {

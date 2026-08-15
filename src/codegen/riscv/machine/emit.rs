@@ -9,11 +9,12 @@ use crate::hir::symbol::SymbolTable;
 
 pub(crate) use super::frame::used_callee_saved_regs;
 use super::frame::{layout_machine_frame, plan_machine_frame};
+use super::opcode::OperandProfile;
 use super::regalloc::{MachineBlockFrequency, estimate_machine_block_frequency};
 use super::target::{S0, T6, ZERO};
 use super::{
     MachineBlockId, MachineFrameLayout, MachineFramePlan, MachineFunction, MachineInst,
-    MachineOpcode, MachineOperand, MachineReg, PseudoOpcode, RegClass, RvOpcode,
+    MachineOpcode, MachineOperand, MachineReg, MachineRegBank, PseudoOpcode, RegClass, RvOpcode,
 };
 
 const CONDITIONAL_BRANCH_SAFE_BYTES: u64 = 3500;
@@ -373,7 +374,13 @@ fn emit_pseudo(
         PseudoOpcode::Copy => {
             let dst = reg_name(&inst.operands[0])?;
             let src = reg_name(&inst.operands[1])?;
-            emit_move(out, dst, src, reg_class(&inst.operands[0])?);
+            emit_move(
+                out,
+                dst,
+                src,
+                reg_class(&inst.operands[0])?,
+                reg_bank(&inst.operands[0])?,
+            );
             Ok(())
         }
         PseudoOpcode::LoadImm => {
@@ -413,6 +420,11 @@ fn emit_pseudo(
             }
         }
         PseudoOpcode::SpillLoad => {
+            if reg_bank(&inst.operands[0])? != MachineRegBank::Scalar {
+                return Err(CompileError::new(
+                    "internal error: vector and mask registers are non-spillable",
+                ));
+            }
             let dst = reg_name(&inst.operands[0])?;
             let frame_index = frame_index(&inst.operands[1])?;
             let object = function
@@ -430,6 +442,11 @@ fn emit_pseudo(
             Ok(())
         }
         PseudoOpcode::SpillStore => {
+            if reg_bank(&inst.operands[0])? != MachineRegBank::Scalar {
+                return Err(CompileError::new(
+                    "internal error: vector and mask registers are non-spillable",
+                ));
+            }
             let src = reg_name(&inst.operands[0])?;
             let frame_index = frame_index(&inst.operands[1])?;
             let object = function
@@ -561,6 +578,26 @@ fn emit_rv_inst(
     operands: &[MachineOperand],
     out: &mut Vec<String>,
 ) -> Result<(), CompileError> {
+    if let OperandProfile::VectorUnary { .. } = opcode.profile() {
+        let dst = reg_name_at(operands, 0)?;
+        let src = reg_name_at(operands, 1)?;
+        out.push(format!("\t{} {dst}, {src}", opcode.mnemonic()));
+        return Ok(());
+    }
+
+    if let OperandProfile::VectorAlu { masked, .. } = opcode.profile() {
+        let dst = reg_name_at(operands, 0)?;
+        let lhs = reg_name_at(operands, 1)?;
+        let rhs = reg_name_at(operands, 2)?;
+        if masked {
+            expect_v0_mask(operands, 3)?;
+            out.push(format!("\t{} {dst}, {lhs}, {rhs}, v0.t", opcode.mnemonic()));
+        } else {
+            out.push(format!("\t{} {dst}, {lhs}, {rhs}", opcode.mnemonic()));
+        }
+        return Ok(());
+    }
+
     match opcode {
         RvOpcode::Lw | RvOpcode::Ld | RvOpcode::Flw => {
             let dst = reg_name(&operands[0])?;
@@ -626,6 +663,29 @@ fn emit_rv_inst(
                 ));
             }
         }
+        RvOpcode::Vsetvli | RvOpcode::Vsetivli => {
+            emit_vector_set(opcode, operands, out)?;
+        }
+        RvOpcode::Vle32V | RvOpcode::Vle32VMasked => {
+            let dst = reg_name_at(operands, 0)?;
+            let base = reg_name_at(operands, 1)?;
+            if opcode == RvOpcode::Vle32VMasked {
+                expect_v0_mask(operands, 2)?;
+                out.push(format!("\tvle32.v {dst}, ({base}), v0.t"));
+            } else {
+                out.push(format!("\tvle32.v {dst}, ({base})"));
+            }
+        }
+        RvOpcode::Vse32V | RvOpcode::Vse32VMasked => {
+            let src = reg_name_at(operands, 0)?;
+            let base = reg_name_at(operands, 1)?;
+            if opcode == RvOpcode::Vse32VMasked {
+                expect_v0_mask(operands, 2)?;
+                out.push(format!("\tvse32.v {src}, ({base}), v0.t"));
+            } else {
+                out.push(format!("\tvse32.v {src}, ({base})"));
+            }
+        }
         _ => {
             let args = operands
                 .iter()
@@ -640,6 +700,66 @@ fn emit_rv_inst(
         }
     }
     Ok(())
+}
+
+fn emit_vector_set(
+    opcode: RvOpcode,
+    operands: &[MachineOperand],
+    out: &mut Vec<String>,
+) -> Result<(), CompileError> {
+    let rd = reg_name_at(operands, 0)?;
+    let avl = match opcode {
+        RvOpcode::Vsetvli => reg_name_at(operands, 1)?.to_string(),
+        RvOpcode::Vsetivli => imm_at(operands, 1)?.to_string(),
+        _ => {
+            return Err(CompileError::new(
+                "internal error: expected vector-set opcode",
+            ));
+        }
+    };
+    let sew = imm_at(operands, 2)?;
+    let lmul = imm_at(operands, 3)?;
+    if sew != 32 || lmul != 1 {
+        return Err(CompileError::new(
+            "internal error: RVV emitter supports only e32,m1",
+        ));
+    }
+    let tail = vector_policy(imm_at(operands, 4)?, "tu", "ta")?;
+    let mask = vector_policy(imm_at(operands, 5)?, "mu", "ma")?;
+    out.push(format!(
+        "\t{} {rd}, {avl}, e32, m1, {tail}, {mask}",
+        opcode.mnemonic()
+    ));
+    Ok(())
+}
+
+fn vector_policy(
+    value: i64,
+    undisturbed: &'static str,
+    agnostic: &'static str,
+) -> Result<&'static str, CompileError> {
+    match value {
+        0 => Ok(undisturbed),
+        1 => Ok(agnostic),
+        _ => Err(CompileError::new(
+            "internal error: RVV policy operand must be zero or one",
+        )),
+    }
+}
+
+fn expect_v0_mask(operands: &[MachineOperand], index: usize) -> Result<(), CompileError> {
+    let Some(operand) = operands.get(index) else {
+        return Err(CompileError::new(
+            "internal error: missing RVV mask operand",
+        ));
+    };
+    if reg_name(operand)? == "v0" && reg_bank(operand)? == MachineRegBank::Mask {
+        Ok(())
+    } else {
+        Err(CompileError::new(
+            "internal error: masked RVV instruction requires v0.t",
+        ))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -857,6 +977,32 @@ fn reg_class(operand: &MachineOperand) -> Result<RegClass, CompileError> {
     }
 }
 
+fn reg_bank(operand: &MachineOperand) -> Result<MachineRegBank, CompileError> {
+    match operand {
+        MachineOperand::Reg(MachineReg::Phys(reg)) => Ok(reg.bank()),
+        MachineOperand::Reg(MachineReg::Virt(_)) => Err(CompileError::new(
+            "internal error: virtual register reached machine emitter",
+        )),
+        _ => Err(CompileError::new(
+            "internal error: expected register operand",
+        )),
+    }
+}
+
+fn reg_name_at(operands: &[MachineOperand], index: usize) -> Result<&'static str, CompileError> {
+    let operand = operands
+        .get(index)
+        .ok_or_else(|| CompileError::new("internal error: missing register operand"))?;
+    reg_name(operand)
+}
+
+fn imm_at(operands: &[MachineOperand], index: usize) -> Result<i64, CompileError> {
+    let operand = operands
+        .get(index)
+        .ok_or_else(|| CompileError::new("internal error: missing immediate operand"))?;
+    imm_value(operand)
+}
+
 fn imm_value(operand: &MachineOperand) -> Result<i64, CompileError> {
     match operand {
         MachineOperand::Imm(value) => Ok(*value),
@@ -913,13 +1059,18 @@ fn label_operand(operand: &MachineOperand) -> Result<&str, CompileError> {
     }
 }
 
-fn emit_move(out: &mut Vec<String>, dst: &str, src: &str, class: RegClass) {
+fn emit_move(out: &mut Vec<String>, dst: &str, src: &str, class: RegClass, bank: MachineRegBank) {
     if dst == src {
         return;
     }
-    match class {
-        RegClass::Int => out.push(format!("\tmv {dst}, {src}")),
-        RegClass::Float => out.push(format!("\tfsgnj.s {dst}, {src}, {src}")),
+    match bank {
+        MachineRegBank::Scalar => match class {
+            RegClass::Int => out.push(format!("\tmv {dst}, {src}")),
+            RegClass::Float => out.push(format!("\tfsgnj.s {dst}, {src}, {src}")),
+        },
+        MachineRegBank::Vector | MachineRegBank::Mask => {
+            out.push(format!("\tvmv1r.v {dst}, {src}"));
+        }
     }
 }
 
@@ -928,6 +1079,7 @@ struct CopyPair {
     dst: String,
     src: String,
     class: RegClass,
+    bank: MachineRegBank,
 }
 
 fn emit_parallel_copy(
@@ -941,11 +1093,18 @@ fn emit_parallel_copy(
         };
         let dst_name = reg_name(dst)?.to_string();
         let src_name = reg_name(src)?.to_string();
+        let bank = reg_bank(dst)?;
+        if bank != MachineRegBank::Scalar || reg_bank(src)? != MachineRegBank::Scalar {
+            return Err(CompileError::new(
+                "internal error: vector parallel copy has no allocated scratch register",
+            ));
+        }
         if dst_name != src_name {
             pending.push(CopyPair {
                 dst: dst_name,
                 src: src_name,
                 class: reg_class(dst)?,
+                bank,
             });
         }
     }
@@ -955,13 +1114,13 @@ fn emit_parallel_copy(
             .position(|copy| !pending.iter().any(|other| other.src == copy.dst))
         {
             let copy = pending.remove(index);
-            emit_move(out, &copy.dst, &copy.src, copy.class);
+            emit_move(out, &copy.dst, &copy.src, copy.class, copy.bank);
             continue;
         }
 
         let copy = pending[0].clone();
         let scratch = parallel_copy_scratch(copy.class);
-        emit_move(out, scratch, &copy.src, copy.class);
+        emit_move(out, scratch, &copy.src, copy.class, copy.bank);
         for pending_copy in &mut pending {
             if pending_copy.src == copy.src {
                 pending_copy.src = scratch.to_string();

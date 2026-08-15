@@ -1,5 +1,19 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LanguageProfile {
+    #[default]
+    SysY2022,
+    CommonC,
+}
+
+impl LanguageProfile {
+    pub fn supports_common_c(self) -> bool {
+        matches!(self, Self::CommonC)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
+    pub profile: LanguageProfile,
     pub items: Vec<Item>,
 }
 
@@ -80,9 +94,42 @@ pub enum Stmt {
         cond: Expr,
         body: Box<Stmt>,
     },
+    For {
+        init: Option<ForInit>,
+        cond: Option<Expr>,
+        step: Option<Expr>,
+        body: Box<Stmt>,
+    },
+    DoWhile {
+        body: Box<Stmt>,
+        cond: Expr,
+    },
+    Switch {
+        discr: Expr,
+        prologue: Vec<BlockItem>,
+        arms: Vec<SwitchArm>,
+    },
     Break,
     Continue,
     Return(Option<Expr>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ForInit {
+    Decl(Decl),
+    Expr(Expr),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SwitchArm {
+    pub label: SwitchLabel,
+    pub items: Vec<BlockItem>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SwitchLabel {
+    Case(Expr),
+    Default,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -109,6 +156,21 @@ pub enum Expr {
         left: Box<Expr>,
         right: Box<Expr>,
     },
+    Conditional {
+        cond: Box<Expr>,
+        then_expr: Box<Expr>,
+        else_expr: Box<Expr>,
+    },
+    Assign {
+        target: LValue,
+        op: AssignOp,
+        value: Box<Expr>,
+    },
+    Update {
+        target: LValue,
+        op: UpdateOp,
+        prefix: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,12 +178,16 @@ pub enum UnaryOp {
     Pos,
     Neg,
     Not,
+    BitNot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinaryOp {
     Or,
     And,
+    BitOr,
+    BitXor,
+    BitAnd,
     Eq,
     Ne,
     Lt,
@@ -130,7 +196,30 @@ pub enum BinaryOp {
     Ge,
     Add,
     Sub,
+    Shl,
+    Shr,
     Mul,
     Div,
     Rem,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignOp {
+    Assign,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateOp {
+    Increment,
+    Decrement,
 }

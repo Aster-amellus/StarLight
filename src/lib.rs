@@ -14,9 +14,122 @@ pub mod mir;
 use error::CompileError;
 use frontend::parser::Parser;
 
+pub use codegen::target::{BuiltinProfile, ExecutableSpec};
+pub use frontend::parser::LanguageProfile;
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CompileOptions {
     pub optimize: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetSelection {
+    Builtin(BuiltinProfile),
+    // PERF: Executable descriptors are large, cold configuration objects.
+    // Indirection keeps the default built-in target cheap to move through the
+    // public compile APIs without adding allocation to that common path.
+    Executable(Box<ExecutableSpec>),
+}
+
+impl Default for TargetSelection {
+    fn default() -> Self {
+        Self::Builtin(BuiltinProfile::ScalarRv64Gc)
+    }
+}
+
+impl TargetSelection {
+    fn executable(&self) -> Result<ExecutableSpec, CompileError> {
+        match self {
+            Self::Builtin(profile) => profile
+                .executable()
+                .map_err(|error| CompileError::new(format!("invalid target profile: {error}"))),
+            Self::Executable(spec) => Ok(spec.as_ref().clone()),
+        }
+    }
+
+    fn uses_rvv_pipeline(&self) -> Result<bool, CompileError> {
+        match self {
+            Self::Builtin(BuiltinProfile::ScalarRv64Gc) => Ok(false),
+            Self::Builtin(profile @ BuiltinProfile::Rvv10Fixed { .. })
+            | Self::Builtin(profile @ BuiltinProfile::Rvv10Scalable { .. }) => {
+                profile.executable().map_err(|error| {
+                    CompileError::new(format!("invalid target profile: {error}"))
+                })?;
+                Ok(true)
+            }
+            Self::Executable(spec) => Ok(matches!(
+                spec.profile(),
+                codegen::target::TargetProfile::Rvv10Fixed
+                    | codegen::target::TargetProfile::Rvv10Scalable
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CompilerConfig {
+    compile_options: CompileOptions,
+    language_profile: LanguageProfile,
+    target: TargetSelection,
+    require_vector: bool,
+}
+
+impl CompilerConfig {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub const fn compile_options(&self) -> CompileOptions {
+        self.compile_options
+    }
+
+    pub const fn language_profile(&self) -> LanguageProfile {
+        self.language_profile
+    }
+
+    pub const fn target(&self) -> &TargetSelection {
+        &self.target
+    }
+
+    pub const fn require_vector(&self) -> bool {
+        self.require_vector
+    }
+
+    pub fn with_compile_options(mut self, compile_options: CompileOptions) -> Self {
+        self.compile_options = compile_options;
+        self
+    }
+
+    pub fn with_optimize(mut self, optimize: bool) -> Self {
+        self.compile_options.optimize = optimize;
+        self
+    }
+
+    pub fn with_language_profile(mut self, language_profile: LanguageProfile) -> Self {
+        self.language_profile = language_profile;
+        self
+    }
+
+    pub fn with_builtin_target(mut self, target: BuiltinProfile) -> Self {
+        self.target = TargetSelection::Builtin(target);
+        self
+    }
+
+    pub fn with_executable_target(mut self, target: ExecutableSpec) -> Self {
+        self.target = TargetSelection::Executable(Box::new(target));
+        self
+    }
+
+    pub fn with_require_vector(mut self, require_vector: bool) -> Self {
+        self.require_vector = require_vector;
+        self
+    }
+}
+
+impl From<CompileOptions> for CompilerConfig {
+    fn from(compile_options: CompileOptions) -> Self {
+        Self::default().with_compile_options(compile_options)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -31,34 +144,109 @@ pub fn compile_to_asm(source: &str, options: CompileOptions) -> Result<String, C
     compile_to_asm_with_debug(source, options, &debug)
 }
 
+pub fn compile_to_asm_with_config(
+    source: &str,
+    config: CompilerConfig,
+) -> Result<String, CompileError> {
+    let debug = CompilerDebugOptions::default();
+    compile_to_asm_with_config_and_debug(source, config, &debug)
+}
+
 pub fn compile_to_asm_with_debug(
     source: &str,
     options: CompileOptions,
     debug: &CompilerDebugOptions,
 ) -> Result<String, CompileError> {
-    let program = build_lir_with_debug(source, options, debug)?;
-    codegen::riscv::emit_program(&program, options)
+    compile_to_asm_with_config_and_debug(source, options.into(), debug)
+}
+
+pub fn compile_to_asm_with_config_and_debug(
+    source: &str,
+    config: CompilerConfig,
+    debug: &CompilerDebugOptions,
+) -> Result<String, CompileError> {
+    let options = config.compile_options();
+    let target = config.target().executable()?;
+    let require_vector = config.require_vector();
+    match target.profile() {
+        codegen::target::TargetProfile::ScalarRv64Gc => {
+            if require_vector {
+                return Err(CompileError::new(
+                    "vector lowering was required for the scalar RV64GC target",
+                ));
+            }
+            let program = build_lir_with_config_and_debug(source, config, debug)?;
+            codegen::riscv::emit_program(&program, options)
+        }
+        codegen::target::TargetProfile::Rvv10Fixed
+        | codegen::target::TargetProfile::Rvv10Scalable => {
+            let mir_program = prepare_mir_for_ssa(source, config, debug)?;
+            let vector_plans = collect_vector_lowering_plans(&mir_program, require_vector)?;
+            let program = build_lir_from_prepared_mir(&mir_program, options, debug)?;
+            codegen::riscv::vector_lower::emit_program_with_vector_plans(
+                &program,
+                options,
+                &target,
+                &vector_plans,
+                require_vector,
+            )
+            .map(|result| result.asm)
+        }
+        codegen::target::TargetProfile::CustomPredicated { name, revision } => {
+            Err(CompileError::new(format!(
+                "target '{name}' revision {revision} is validated but has no executable backend adapter"
+            )))
+        }
+    }
 }
 
 pub fn build_typed_hir(source: &str) -> Result<hir::HirProgram, CompileError> {
-    let mut parser = Parser::new(source)?;
+    build_typed_hir_with_config(source, CompilerConfig::default())
+}
+
+pub fn build_typed_hir_with_config(
+    source: &str,
+    config: CompilerConfig,
+) -> Result<hir::HirProgram, CompileError> {
+    let mut parser = Parser::new_with_profile(source, config.language_profile())?;
     let program = parser.parse_program()?;
     hir::build_typed_hir(&program)
 }
 
 pub fn compile_to_hir_dump(source: &str) -> Result<String, CompileError> {
-    let program = build_typed_hir(source)?;
+    compile_to_hir_dump_with_config(source, CompilerConfig::default())
+}
+
+pub fn compile_to_hir_dump_with_config(
+    source: &str,
+    config: CompilerConfig,
+) -> Result<String, CompileError> {
+    let program = build_typed_hir_with_config(source, config)?;
     Ok(hir::dump_hir(&program))
 }
 
 pub fn build_mir(source: &str) -> Result<mir::MirProgram, CompileError> {
-    let program = build_typed_hir(source)?;
+    build_mir_with_config(source, CompilerConfig::default())
+}
+
+pub fn build_mir_with_config(
+    source: &str,
+    config: CompilerConfig,
+) -> Result<mir::MirProgram, CompileError> {
+    let program = build_typed_hir_with_config(source, config)?;
     mir::build_mir(&program)
 }
 
 pub fn compile_to_mir_dump(source: &str) -> Result<String, CompileError> {
-    let program = build_mir(source)?;
-    Ok(mir::dump_mir(&program))
+    compile_to_mir_dump_with_config(source, CompilerConfig::default())
+}
+
+pub fn compile_to_mir_dump_with_config(
+    source: &str,
+    config: CompilerConfig,
+) -> Result<String, CompileError> {
+    let debug = CompilerDebugOptions::default();
+    compile_to_mir_dump_with_config_and_debug(source, config, &debug)
 }
 
 pub fn compile_to_mir_dump_with_options(
@@ -74,18 +262,40 @@ pub fn compile_to_mir_dump_with_debug(
     options: CompileOptions,
     debug: &CompilerDebugOptions,
 ) -> Result<String, CompileError> {
-    let mut program = build_mir(source)?;
+    compile_to_mir_dump_with_config_and_debug(source, options.into(), debug)
+}
+
+pub fn compile_to_mir_dump_with_config_and_debug(
+    source: &str,
+    config: CompilerConfig,
+    debug: &CompilerDebugOptions,
+) -> Result<String, CompileError> {
+    let options = config.compile_options();
+    let use_rvv_pipeline = config.target().uses_rvv_pipeline()?;
+    let mut program = build_mir_with_config(source, config)?;
     if debug.mir.verify_each {
         mir::verify_mir_program(&program)?;
     }
     if options.optimize {
-        mir::run_o1_passes_with_debug(&mut program, debug.mir.clone())?;
+        if use_rvv_pipeline {
+            mir::run_o1_vector_passes_with_debug(&mut program, debug.mir.clone())?;
+        } else {
+            mir::run_o1_passes_with_debug(&mut program, debug.mir.clone())?;
+        }
     }
     Ok(mir::dump_mir(&program))
 }
 
 pub fn build_ssa(source: &str) -> Result<mir::ssa::MirSsaProgram, CompileError> {
     build_ssa_with_options(source, CompileOptions::default())
+}
+
+pub fn build_ssa_with_config(
+    source: &str,
+    config: CompilerConfig,
+) -> Result<mir::ssa::MirSsaProgram, CompileError> {
+    let debug = CompilerDebugOptions::default();
+    build_ssa_with_config_and_debug(source, config, &debug)
 }
 
 pub fn build_ssa_with_options(
@@ -101,19 +311,56 @@ pub fn build_ssa_with_debug(
     options: CompileOptions,
     debug: &CompilerDebugOptions,
 ) -> Result<mir::ssa::MirSsaProgram, CompileError> {
-    let mut program = build_mir(source)?;
+    build_ssa_with_config_and_debug(source, options.into(), debug)
+}
+
+pub fn build_ssa_with_config_and_debug(
+    source: &str,
+    config: CompilerConfig,
+    debug: &CompilerDebugOptions,
+) -> Result<mir::ssa::MirSsaProgram, CompileError> {
+    let options = config.compile_options();
+    let program = prepare_mir_for_ssa(source, config, debug)?;
+    build_ssa_from_prepared_mir(&program, options, debug)
+}
+
+fn prepare_mir_for_ssa(
+    source: &str,
+    config: CompilerConfig,
+    debug: &CompilerDebugOptions,
+) -> Result<mir::MirProgram, CompileError> {
+    let options = config.compile_options();
+    let use_rvv_pipeline = config.target().uses_rvv_pipeline()?;
+    let mut program = build_mir_with_config(source, config)?;
     if debug.mir.verify_each {
         mir::verify_mir_program(&program)?;
     }
     if options.optimize {
-        mir::run_o1_passes_with_debug(&mut program, debug.mir.clone())?;
+        if use_rvv_pipeline {
+            mir::run_o1_vector_passes_with_debug(&mut program, debug.mir.clone())?;
+        } else {
+            mir::run_o1_passes_with_debug(&mut program, debug.mir.clone())?;
+        }
+    } else if use_rvv_pipeline {
+        mir::run_required_pre_vector_lowering(&mut program)?;
+        if debug.mir.verify_each {
+            mir::verify_mir_program(&program)?;
+        }
     } else {
         mir::run_required_pre_ssa_lowering(&mut program)?;
         if debug.mir.verify_each {
             mir::verify_mir_program(&program)?;
         }
     }
-    let mut program = mir::ssa::build_ssa(&program)?;
+    Ok(program)
+}
+
+fn build_ssa_from_prepared_mir(
+    program: &mir::MirProgram,
+    options: CompileOptions,
+    debug: &CompilerDebugOptions,
+) -> Result<mir::ssa::MirSsaProgram, CompileError> {
+    let mut program = mir::ssa::build_ssa(program)?;
     if debug.verify_ssa {
         mir::ssa::verify_mir_ssa_lcssa(&program)?;
     }
@@ -137,6 +384,14 @@ pub fn compile_to_ssa_dump(source: &str) -> Result<String, CompileError> {
     compile_to_ssa_dump_with_options(source, CompileOptions::default())
 }
 
+pub fn compile_to_ssa_dump_with_config(
+    source: &str,
+    config: CompilerConfig,
+) -> Result<String, CompileError> {
+    let debug = CompilerDebugOptions::default();
+    compile_to_ssa_dump_with_config_and_debug(source, config, &debug)
+}
+
 pub fn compile_to_ssa_dump_with_options(
     source: &str,
     options: CompileOptions,
@@ -150,7 +405,15 @@ pub fn compile_to_ssa_dump_with_debug(
     options: CompileOptions,
     debug: &CompilerDebugOptions,
 ) -> Result<String, CompileError> {
-    let program = build_ssa_with_debug(source, options, debug)?;
+    compile_to_ssa_dump_with_config_and_debug(source, options.into(), debug)
+}
+
+pub fn compile_to_ssa_dump_with_config_and_debug(
+    source: &str,
+    config: CompilerConfig,
+    debug: &CompilerDebugOptions,
+) -> Result<String, CompileError> {
+    let program = build_ssa_with_config_and_debug(source, config, debug)?;
     Ok(mir::ssa::dump_ssa(&program))
 }
 
@@ -159,12 +422,38 @@ pub fn build_lir(source: &str, options: CompileOptions) -> Result<lir::LirProgra
     build_lir_with_debug(source, options, &debug)
 }
 
+pub fn build_lir_with_config(
+    source: &str,
+    config: CompilerConfig,
+) -> Result<lir::LirProgram, CompileError> {
+    let debug = CompilerDebugOptions::default();
+    build_lir_with_config_and_debug(source, config, &debug)
+}
+
 pub fn build_lir_with_debug(
     source: &str,
     options: CompileOptions,
     debug: &CompilerDebugOptions,
 ) -> Result<lir::LirProgram, CompileError> {
-    let mut ssa_program = build_ssa_with_debug(source, options, debug)?;
+    build_lir_with_config_and_debug(source, options.into(), debug)
+}
+
+pub fn build_lir_with_config_and_debug(
+    source: &str,
+    config: CompilerConfig,
+    debug: &CompilerDebugOptions,
+) -> Result<lir::LirProgram, CompileError> {
+    let options = config.compile_options();
+    let mir_program = prepare_mir_for_ssa(source, config, debug)?;
+    build_lir_from_prepared_mir(&mir_program, options, debug)
+}
+
+fn build_lir_from_prepared_mir(
+    program: &mir::MirProgram,
+    options: CompileOptions,
+    debug: &CompilerDebugOptions,
+) -> Result<lir::LirProgram, CompileError> {
+    let mut ssa_program = build_ssa_from_prepared_mir(program, options, debug)?;
     mir::ssa::deconstruct_lcssa(&mut ssa_program);
     if debug.verify_ssa {
         mir::ssa::verify_mir_ssa_program(&ssa_program)?;
@@ -182,9 +471,74 @@ pub fn build_lir_with_debug(
     Ok(program)
 }
 
+fn collect_vector_lowering_plans(
+    program: &mir::MirProgram,
+    require_vector: bool,
+) -> Result<Vec<mir::analysis::VectorLoweringPlan>, CompileError> {
+    use mir::analysis::alias::AliasFacts;
+    use mir::analysis::memory_ssa::MemorySsaLite;
+    use mir::analysis::scev::ScevAnalysis;
+    use mir::analysis::{
+        Cfg, DominatorTree, LoopInfo, LoopNestAnalysis, VectorPlanAnalysis, VectorPlanDecision,
+        build_vector_lowering_plan,
+    };
+
+    let mut plans = Vec::new();
+    let mut rejections = Vec::new();
+    for function in &program.functions {
+        let cfg = Cfg::new(function);
+        let dominators = DominatorTree::new(function, &cfg);
+        let loops = LoopInfo::new(function, &cfg, &dominators);
+        let nest = LoopNestAnalysis::new(&loops);
+        let scev = ScevAnalysis::new_with_loop_info(function, &cfg, &loops);
+        let alias = AliasFacts::new(function);
+        let memory = MemorySsaLite::new(function, &alias);
+        let analysis =
+            VectorPlanAnalysis::new(function, &cfg, &loops, &nest, &scev, &alias, &memory);
+        for decision in analysis.decisions() {
+            match decision {
+                VectorPlanDecision::Planned(plan) => {
+                    match build_vector_lowering_plan(function, plan) {
+                        Ok(plan) => plans.push(plan),
+                        Err(reason) => rejections.push(format!(
+                            "function #{} loop {} recipe rejected: {reason:?}",
+                            function.symbol.raw(),
+                            plan.loop_id()
+                        )),
+                    }
+                }
+                VectorPlanDecision::Rejected(rejection) => rejections.push(format!(
+                    "function #{} loop {} rejected: {:?}",
+                    function.symbol.raw(),
+                    rejection.loop_id(),
+                    rejection.reason()
+                )),
+            }
+        }
+    }
+    if require_vector && plans.is_empty() {
+        let detail = rejections
+            .first()
+            .map(String::as_str)
+            .unwrap_or("program contains no analyzable loops");
+        return Err(CompileError::new(format!(
+            "vector lowering required but no legal vector plan was produced: {detail}"
+        )));
+    }
+    Ok(plans)
+}
+
 pub fn compile_to_lir_dump(source: &str, options: CompileOptions) -> Result<String, CompileError> {
     let debug = CompilerDebugOptions::default();
     compile_to_lir_dump_with_debug(source, options, &debug)
+}
+
+pub fn compile_to_lir_dump_with_config(
+    source: &str,
+    config: CompilerConfig,
+) -> Result<String, CompileError> {
+    let debug = CompilerDebugOptions::default();
+    compile_to_lir_dump_with_config_and_debug(source, config, &debug)
 }
 
 pub fn compile_to_lir_dump_with_debug(
@@ -192,6 +546,14 @@ pub fn compile_to_lir_dump_with_debug(
     options: CompileOptions,
     debug: &CompilerDebugOptions,
 ) -> Result<String, CompileError> {
-    let program = build_lir_with_debug(source, options, debug)?;
+    compile_to_lir_dump_with_config_and_debug(source, options.into(), debug)
+}
+
+pub fn compile_to_lir_dump_with_config_and_debug(
+    source: &str,
+    config: CompilerConfig,
+    debug: &CompilerDebugOptions,
+) -> Result<String, CompileError> {
+    let program = build_lir_with_config_and_debug(source, config, debug)?;
     Ok(lir::dump_lir(&program))
 }

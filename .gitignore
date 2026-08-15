@@ -1,6 +1,8 @@
 compiler2025-main/
 Test_Cases/
 target/
+!src/codegen/target/
+!src/codegen/target/**
 .worktrees/
 .codex
 .claude/

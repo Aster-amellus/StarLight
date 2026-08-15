@@ -1,4 +1,5 @@
 use crate::error::{CompileError, Span};
+use crate::frontend::ast::LanguageProfile;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Token {
@@ -19,24 +20,49 @@ pub enum TokenKind {
     If,
     Else,
     While,
+    For,
+    Do,
+    Switch,
+    Case,
+    Default,
     Break,
     Continue,
     Return,
     Plus,
+    PlusPlus,
+    PlusAssign,
     Minus,
+    MinusMinus,
+    MinusAssign,
     Star,
+    StarAssign,
     Slash,
+    SlashAssign,
     Percent,
+    PercentAssign,
     Not,
+    Tilde,
+    Amp,
+    AmpAssign,
+    Pipe,
+    PipeAssign,
+    Caret,
+    CaretAssign,
     AndAnd,
     OrOr,
     EqEq,
     NotEq,
     Lt,
     Le,
+    Shl,
+    ShlAssign,
     Gt,
     Ge,
+    Shr,
+    ShrAssign,
     Assign,
+    Question,
+    Colon,
     Comma,
     Semi,
     LParen,
@@ -54,16 +80,22 @@ pub struct Lexer<'a> {
     pos: usize,
     line: usize,
     column: usize,
+    profile: LanguageProfile,
 }
 
 impl<'a> Lexer<'a> {
     pub fn new(input: &'a str) -> Self {
+        Self::new_with_profile(input, LanguageProfile::default())
+    }
+
+    pub fn new_with_profile(input: &'a str, profile: LanguageProfile) -> Self {
         Self {
             input,
             bytes: input.as_bytes(),
             pos: 0,
             line: 1,
             column: 1,
+            profile,
         }
     }
 
@@ -104,6 +136,11 @@ impl<'a> Lexer<'a> {
                 "if" => TokenKind::If,
                 "else" => TokenKind::Else,
                 "while" => TokenKind::While,
+                "for" if self.profile.supports_common_c() => TokenKind::For,
+                "do" if self.profile.supports_common_c() => TokenKind::Do,
+                "switch" if self.profile.supports_common_c() => TokenKind::Switch,
+                "case" if self.profile.supports_common_c() => TokenKind::Case,
+                "default" if self.profile.supports_common_c() => TokenKind::Default,
                 "break" => TokenKind::Break,
                 "continue" => TokenKind::Continue,
                 "return" => TokenKind::Return,
@@ -121,21 +158,51 @@ impl<'a> Lexer<'a> {
         }
 
         let kind = match self.bump_byte() {
+            b'+' if self.eat_byte(b'+') => TokenKind::PlusPlus,
+            b'+' if self.eat_byte(b'=') => TokenKind::PlusAssign,
             b'+' => TokenKind::Plus,
+            b'-' if self.eat_byte(b'-') => TokenKind::MinusMinus,
+            b'-' if self.eat_byte(b'=') => TokenKind::MinusAssign,
             b'-' => TokenKind::Minus,
+            b'*' if self.eat_byte(b'=') => TokenKind::StarAssign,
             b'*' => TokenKind::Star,
+            b'/' if self.eat_byte(b'=') => TokenKind::SlashAssign,
             b'/' => TokenKind::Slash,
+            b'%' if self.eat_byte(b'=') => TokenKind::PercentAssign,
             b'%' => TokenKind::Percent,
             b'!' if self.eat_byte(b'=') => TokenKind::NotEq,
             b'!' => TokenKind::Not,
             b'&' if self.eat_byte(b'&') => TokenKind::AndAnd,
+            b'&' if self.eat_byte(b'=') => TokenKind::AmpAssign,
+            b'&' => TokenKind::Amp,
             b'|' if self.eat_byte(b'|') => TokenKind::OrOr,
+            b'|' if self.eat_byte(b'=') => TokenKind::PipeAssign,
+            b'|' => TokenKind::Pipe,
+            b'^' if self.eat_byte(b'=') => TokenKind::CaretAssign,
+            b'^' => TokenKind::Caret,
+            b'~' => TokenKind::Tilde,
             b'=' if self.eat_byte(b'=') => TokenKind::EqEq,
             b'=' => TokenKind::Assign,
+            b'<' if self.eat_byte(b'<') => {
+                if self.eat_byte(b'=') {
+                    TokenKind::ShlAssign
+                } else {
+                    TokenKind::Shl
+                }
+            }
             b'<' if self.eat_byte(b'=') => TokenKind::Le,
             b'<' => TokenKind::Lt,
+            b'>' if self.eat_byte(b'>') => {
+                if self.eat_byte(b'=') {
+                    TokenKind::ShrAssign
+                } else {
+                    TokenKind::Shr
+                }
+            }
             b'>' if self.eat_byte(b'=') => TokenKind::Ge,
             b'>' => TokenKind::Gt,
+            b'?' => TokenKind::Question,
+            b':' => TokenKind::Colon,
             b',' => TokenKind::Comma,
             b';' => TokenKind::Semi,
             b'(' => TokenKind::LParen,

@@ -1,7 +1,8 @@
 use crate::hir::symbol::{Symbol, SymbolId, SymbolKind};
 use crate::hir::tree::{
-    GlobalInit, HirBinaryOp, HirBlock, HirBlockItem, HirDecl, HirExpr, HirExprKind, HirFunction,
-    HirGlobal, HirInit, HirPlace, HirProgram, HirStmt, HirUnaryOp, NormalizedInit,
+    GlobalInit, HirBinaryOp, HirBlock, HirBlockItem, HirDecl, HirExpr, HirExprKind, HirForInit,
+    HirFunction, HirGlobal, HirInit, HirPlace, HirProgram, HirStmt, HirSwitchLabel, HirUnaryOp,
+    HirUpdateOp, NormalizedInit,
 };
 use crate::hir::types::{ArrayType, ConstValue, ScalarType};
 
@@ -165,6 +166,72 @@ fn dump_stmt(program: &HirProgram, stmt: &HirStmt, indent: usize, out: &mut Stri
             out.push('\n');
             dump_stmt(program, body, indent + 1, out);
         }
+        HirStmt::For {
+            init,
+            cond,
+            step,
+            body,
+        } => {
+            indent_line(indent, out);
+            out.push_str("for (");
+            match init {
+                Some(HirForInit::Decls(decls)) => {
+                    out.push_str("decls ");
+                    for (index, decl) in decls.iter().enumerate() {
+                        if index > 0 {
+                            out.push_str(", ");
+                        }
+                        out.push_str(&symbol_name(program, decl.symbol));
+                    }
+                }
+                Some(HirForInit::Expr(expr)) => out.push_str(&typed_expr_text(program, expr)),
+                None => {}
+            }
+            out.push_str("; ");
+            if let Some(cond) = cond {
+                out.push_str(&typed_expr_text(program, cond));
+            }
+            out.push_str("; ");
+            if let Some(step) = step {
+                out.push_str(&typed_expr_text(program, step));
+            }
+            out.push_str(")\n");
+            dump_stmt(program, body, indent + 1, out);
+        }
+        HirStmt::DoWhile { body, cond } => {
+            indent_line(indent, out);
+            out.push_str("do\n");
+            dump_stmt(program, body, indent + 1, out);
+            indent_line(indent, out);
+            out.push_str("while ");
+            out.push_str(&typed_expr_text(program, cond));
+            out.push('\n');
+        }
+        HirStmt::Switch {
+            discr,
+            prologue,
+            arms,
+        } => {
+            indent_line(indent, out);
+            out.push_str("switch ");
+            out.push_str(&typed_expr_text(program, discr));
+            out.push_str(" {\n");
+            dump_block_items(program, prologue, indent + 1, out);
+            for arm in arms {
+                indent_line(indent + 1, out);
+                match arm.label {
+                    HirSwitchLabel::Case(value) => {
+                        out.push_str("case ");
+                        out.push_str(&value.to_string());
+                        out.push_str(":\n");
+                    }
+                    HirSwitchLabel::Default => out.push_str("default:\n"),
+                }
+                dump_block_items(program, &arm.body, indent + 2, out);
+            }
+            indent_line(indent, out);
+            out.push_str("}\n");
+        }
         HirStmt::Break => {
             indent_line(indent, out);
             out.push_str("break\n");
@@ -247,6 +314,40 @@ fn expr_text(program: &HirProgram, expr: &HirExpr) -> String {
                 typed_expr_text(program, rhs)
             )
         }
+        HirExprKind::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => format!(
+            "({} ? {} : {})",
+            typed_expr_text(program, cond),
+            typed_expr_text(program, then_expr),
+            typed_expr_text(program, else_expr)
+        ),
+        HirExprKind::Assign { target, value } => format!(
+            "({} = {})",
+            place_text(program, target),
+            typed_expr_text(program, value)
+        ),
+        HirExprKind::CompoundAssign {
+            target, op, rhs, ..
+        } => format!(
+            "({} {}= {})",
+            place_text(program, target),
+            binary_op_text(*op),
+            typed_expr_text(program, rhs)
+        ),
+        HirExprKind::Update { target, op, prefix } => {
+            let op = match op {
+                HirUpdateOp::Increment => "++",
+                HirUpdateOp::Decrement => "--",
+            };
+            if *prefix {
+                format!("{op}{}", place_text(program, target))
+            } else {
+                format!("{}{op}", place_text(program, target))
+            }
+        }
         HirExprKind::Cast { expr, to } => {
             let from = expr.ty.name();
             format!(
@@ -312,6 +413,7 @@ fn unary_op_text(op: HirUnaryOp) -> &'static str {
         HirUnaryOp::Pos => "+",
         HirUnaryOp::Neg => "-",
         HirUnaryOp::Not => "!",
+        HirUnaryOp::BitNot => "~",
     }
 }
 
@@ -319,6 +421,9 @@ fn binary_op_text(op: HirBinaryOp) -> &'static str {
     match op {
         HirBinaryOp::Or => "||",
         HirBinaryOp::And => "&&",
+        HirBinaryOp::BitOr => "|",
+        HirBinaryOp::BitXor => "^",
+        HirBinaryOp::BitAnd => "&",
         HirBinaryOp::Eq => "==",
         HirBinaryOp::Ne => "!=",
         HirBinaryOp::Lt => "<",
@@ -327,6 +432,8 @@ fn binary_op_text(op: HirBinaryOp) -> &'static str {
         HirBinaryOp::Ge => ">=",
         HirBinaryOp::Add => "+",
         HirBinaryOp::Sub => "-",
+        HirBinaryOp::Shl => "<<",
+        HirBinaryOp::Shr => ">>",
         HirBinaryOp::Mul => "*",
         HirBinaryOp::Div => "/",
         HirBinaryOp::Rem => "%",

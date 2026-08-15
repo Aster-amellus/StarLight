@@ -1,20 +1,28 @@
 use crate::error::CompileError;
 use crate::frontend::ast::{
-    BinaryOp, Block, BlockItem, Decl, Expr, Function, Init, Item, LValue, Param, Program, Stmt,
-    Type, UnaryOp, VarDef,
+    AssignOp, BinaryOp, Block, BlockItem, Decl, Expr, ForInit, Function, Init, Item, LValue, Param,
+    Program, Stmt, SwitchArm, SwitchLabel, Type, UnaryOp, UpdateOp, VarDef,
 };
 use crate::frontend::lexer::{Lexer, Token, TokenKind};
+
+pub use crate::frontend::ast::LanguageProfile;
 
 pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    profile: LanguageProfile,
 }
 
 impl Parser {
     pub fn new(source: &str) -> Result<Self, CompileError> {
+        Self::new_with_profile(source, LanguageProfile::default())
+    }
+
+    pub fn new_with_profile(source: &str, profile: LanguageProfile) -> Result<Self, CompileError> {
         Ok(Self {
-            tokens: Lexer::new(source).tokenize()?,
+            tokens: Lexer::new_with_profile(source, profile).tokenize()?,
             pos: 0,
+            profile,
         })
     }
 
@@ -23,7 +31,10 @@ impl Parser {
         while !self.at(&TokenKind::Eof) {
             items.push(self.parse_item()?);
         }
-        Ok(Program { items })
+        Ok(Program {
+            profile: self.profile,
+            items,
+        })
     }
 
     fn parse_item(&mut self) -> Result<Item, CompileError> {
@@ -199,6 +210,24 @@ impl Parser {
             let body = Box::new(self.parse_stmt()?);
             return Ok(Stmt::While { cond, body });
         }
+        if self.at(&TokenKind::For) {
+            self.require_common_c("for statement")?;
+            self.advance();
+            return self.parse_for_stmt();
+        }
+        if self.at(&TokenKind::Do) {
+            self.require_common_c("do-while statement")?;
+            self.advance();
+            return self.parse_do_while_stmt();
+        }
+        if self.at(&TokenKind::Switch) {
+            self.require_common_c("switch statement")?;
+            self.advance();
+            return self.parse_switch_stmt();
+        }
+        if self.at(&TokenKind::Case) || self.at(&TokenKind::Default) {
+            return Err(self.error_here("case/default label used outside a switch body"));
+        }
         if self.eat(&TokenKind::Break) {
             self.expect(&TokenKind::Semi)?;
             return Ok(Stmt::Break);
@@ -219,7 +248,7 @@ impl Parser {
         }
 
         let expr = self.parse_expr()?;
-        if self.eat(&TokenKind::Assign) {
+        if !self.profile.supports_common_c() && self.eat(&TokenKind::Assign) {
             let Expr::LValue(target) = expr else {
                 return Err(self.error_here("assignment target must be an lvalue"));
             };
@@ -232,14 +261,180 @@ impl Parser {
         }
     }
 
-    fn parse_expr(&mut self) -> Result<Expr, CompileError> {
-        self.parse_or()
+    fn parse_for_stmt(&mut self) -> Result<Stmt, CompileError> {
+        self.expect(&TokenKind::LParen)?;
+        let init = if self.eat(&TokenKind::Semi) {
+            None
+        } else if self.starts_decl() {
+            Some(ForInit::Decl(self.parse_decl()?))
+        } else {
+            let expr = self.parse_expr()?;
+            self.expect(&TokenKind::Semi)?;
+            Some(ForInit::Expr(expr))
+        };
+        let cond = if self.eat(&TokenKind::Semi) {
+            None
+        } else {
+            let cond = self.parse_expr()?;
+            self.expect(&TokenKind::Semi)?;
+            Some(cond)
+        };
+        let step = if self.at(&TokenKind::RParen) {
+            None
+        } else {
+            Some(self.parse_expr()?)
+        };
+        self.expect(&TokenKind::RParen)?;
+        let body = Box::new(self.parse_stmt()?);
+        Ok(Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+        })
     }
 
-    fn parse_or(&mut self) -> Result<Expr, CompileError> {
-        let mut expr = self.parse_and()?;
+    fn parse_do_while_stmt(&mut self) -> Result<Stmt, CompileError> {
+        let body = Box::new(self.parse_stmt()?);
+        self.expect(&TokenKind::While)?;
+        self.expect(&TokenKind::LParen)?;
+        let cond = self.parse_expr()?;
+        self.expect(&TokenKind::RParen)?;
+        self.expect(&TokenKind::Semi)?;
+        Ok(Stmt::DoWhile { body, cond })
+    }
+
+    fn parse_switch_stmt(&mut self) -> Result<Stmt, CompileError> {
+        self.expect(&TokenKind::LParen)?;
+        let discr = self.parse_expr()?;
+        self.expect(&TokenKind::RParen)?;
+        self.expect(&TokenKind::LBrace)?;
+
+        let mut prologue = Vec::new();
+        let mut arms: Vec<SwitchArm> = Vec::new();
+        while !self.eat(&TokenKind::RBrace) {
+            if self.at(&TokenKind::Eof) {
+                return Err(self.error_here("unterminated switch body"));
+            }
+            if self.eat(&TokenKind::Case) {
+                let value = self.parse_expr()?;
+                self.expect(&TokenKind::Colon)?;
+                arms.push(SwitchArm {
+                    label: SwitchLabel::Case(value),
+                    items: Vec::new(),
+                });
+                continue;
+            }
+            if self.eat(&TokenKind::Default) {
+                self.expect(&TokenKind::Colon)?;
+                arms.push(SwitchArm {
+                    label: SwitchLabel::Default,
+                    items: Vec::new(),
+                });
+                continue;
+            }
+
+            let item = self.parse_block_item()?;
+            if let Some(arm) = arms.last_mut() {
+                arm.items.push(item);
+            } else {
+                prologue.push(item);
+            }
+        }
+        Ok(Stmt::Switch {
+            discr,
+            prologue,
+            arms,
+        })
+    }
+
+    fn parse_block_item(&mut self) -> Result<BlockItem, CompileError> {
+        if self.starts_decl() {
+            Ok(BlockItem::Decl(self.parse_decl()?))
+        } else {
+            Ok(BlockItem::Stmt(self.parse_stmt()?))
+        }
+    }
+
+    fn starts_decl(&self) -> bool {
+        self.at(&TokenKind::Const) || self.at(&TokenKind::IntKw) || self.at(&TokenKind::FloatKw)
+    }
+
+    fn parse_expr(&mut self) -> Result<Expr, CompileError> {
+        self.parse_assignment()
+    }
+
+    fn parse_assignment(&mut self) -> Result<Expr, CompileError> {
+        let expr = self.parse_conditional()?;
+        let Some(op) = self.parse_assignment_op()? else {
+            return Ok(expr);
+        };
+        let Expr::LValue(target) = expr else {
+            return Err(self.error_at_previous("assignment target must be an lvalue"));
+        };
+        let value = self.parse_assignment()?;
+        Ok(Expr::Assign {
+            target,
+            op,
+            value: Box::new(value),
+        })
+    }
+
+    fn parse_assignment_op(&mut self) -> Result<Option<AssignOp>, CompileError> {
+        let op = if self.at(&TokenKind::Assign) {
+            AssignOp::Assign
+        } else if self.at(&TokenKind::PlusAssign) {
+            AssignOp::Add
+        } else if self.at(&TokenKind::MinusAssign) {
+            AssignOp::Sub
+        } else if self.at(&TokenKind::StarAssign) {
+            AssignOp::Mul
+        } else if self.at(&TokenKind::SlashAssign) {
+            AssignOp::Div
+        } else if self.at(&TokenKind::PercentAssign) {
+            AssignOp::Rem
+        } else if self.at(&TokenKind::AmpAssign) {
+            AssignOp::BitAnd
+        } else if self.at(&TokenKind::PipeAssign) {
+            AssignOp::BitOr
+        } else if self.at(&TokenKind::CaretAssign) {
+            AssignOp::BitXor
+        } else if self.at(&TokenKind::ShlAssign) {
+            AssignOp::Shl
+        } else if self.at(&TokenKind::ShrAssign) {
+            AssignOp::Shr
+        } else {
+            return Ok(None);
+        };
+        if !self.profile.supports_common_c() && op == AssignOp::Assign {
+            return Ok(None);
+        }
+        self.require_common_c("compound assignment operator")?;
+        self.advance();
+        Ok(Some(op))
+    }
+
+    fn parse_conditional(&mut self) -> Result<Expr, CompileError> {
+        let cond = self.parse_logical_or()?;
+        if !self.at(&TokenKind::Question) {
+            return Ok(cond);
+        }
+        self.require_common_c("conditional operator")?;
+        self.advance();
+        let then_expr = self.parse_expr()?;
+        self.expect(&TokenKind::Colon)?;
+        let else_expr = self.parse_conditional()?;
+        Ok(Expr::Conditional {
+            cond: Box::new(cond),
+            then_expr: Box::new(then_expr),
+            else_expr: Box::new(else_expr),
+        })
+    }
+
+    fn parse_logical_or(&mut self) -> Result<Expr, CompileError> {
+        let mut expr = self.parse_logical_and()?;
         while self.eat(&TokenKind::OrOr) {
-            let right = self.parse_and()?;
+            let right = self.parse_logical_and()?;
             expr = Expr::Binary {
                 op: BinaryOp::Or,
                 left: Box::new(expr),
@@ -249,12 +444,57 @@ impl Parser {
         Ok(expr)
     }
 
-    fn parse_and(&mut self) -> Result<Expr, CompileError> {
-        let mut expr = self.parse_eq()?;
+    fn parse_logical_and(&mut self) -> Result<Expr, CompileError> {
+        let mut expr = self.parse_bit_or()?;
         while self.eat(&TokenKind::AndAnd) {
-            let right = self.parse_eq()?;
+            let right = self.parse_bit_or()?;
             expr = Expr::Binary {
                 op: BinaryOp::And,
+                left: Box::new(expr),
+                right: Box::new(right),
+            };
+        }
+        Ok(expr)
+    }
+
+    fn parse_bit_or(&mut self) -> Result<Expr, CompileError> {
+        let mut expr = self.parse_bit_xor()?;
+        while self.at(&TokenKind::Pipe) {
+            self.require_common_c("bitwise-or operator")?;
+            self.advance();
+            let right = self.parse_bit_xor()?;
+            expr = Expr::Binary {
+                op: BinaryOp::BitOr,
+                left: Box::new(expr),
+                right: Box::new(right),
+            };
+        }
+        Ok(expr)
+    }
+
+    fn parse_bit_xor(&mut self) -> Result<Expr, CompileError> {
+        let mut expr = self.parse_bit_and()?;
+        while self.at(&TokenKind::Caret) {
+            self.require_common_c("bitwise-xor operator")?;
+            self.advance();
+            let right = self.parse_bit_and()?;
+            expr = Expr::Binary {
+                op: BinaryOp::BitXor,
+                left: Box::new(expr),
+                right: Box::new(right),
+            };
+        }
+        Ok(expr)
+    }
+
+    fn parse_bit_and(&mut self) -> Result<Expr, CompileError> {
+        let mut expr = self.parse_eq()?;
+        while self.at(&TokenKind::Amp) {
+            self.require_common_c("bitwise-and operator")?;
+            self.advance();
+            let right = self.parse_eq()?;
+            expr = Expr::Binary {
+                op: BinaryOp::BitAnd,
                 left: Box::new(expr),
                 right: Box::new(right),
             };
@@ -283,7 +523,7 @@ impl Parser {
     }
 
     fn parse_rel(&mut self) -> Result<Expr, CompileError> {
-        let mut expr = self.parse_add()?;
+        let mut expr = self.parse_shift()?;
         loop {
             let op = if self.eat(&TokenKind::Lt) {
                 BinaryOp::Lt
@@ -293,6 +533,30 @@ impl Parser {
                 BinaryOp::Gt
             } else if self.eat(&TokenKind::Ge) {
                 BinaryOp::Ge
+            } else {
+                break;
+            };
+            let right = self.parse_shift()?;
+            expr = Expr::Binary {
+                op,
+                left: Box::new(expr),
+                right: Box::new(right),
+            };
+        }
+        Ok(expr)
+    }
+
+    fn parse_shift(&mut self) -> Result<Expr, CompileError> {
+        let mut expr = self.parse_add()?;
+        loop {
+            let op = if self.at(&TokenKind::Shl) {
+                self.require_common_c("left-shift operator")?;
+                self.advance();
+                BinaryOp::Shl
+            } else if self.at(&TokenKind::Shr) {
+                self.require_common_c("right-shift operator")?;
+                self.advance();
+                BinaryOp::Shr
             } else {
                 break;
             };
@@ -349,7 +613,24 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, CompileError> {
-        if self.eat(&TokenKind::Plus) {
+        if self.at(&TokenKind::PlusPlus) || self.at(&TokenKind::MinusMinus) {
+            self.require_common_c("prefix increment/decrement")?;
+            let op = if self.eat(&TokenKind::PlusPlus) {
+                UpdateOp::Increment
+            } else {
+                self.advance();
+                UpdateOp::Decrement
+            };
+            let operand = self.parse_unary()?;
+            let Expr::LValue(target) = operand else {
+                return Err(self.error_at_previous("prefix increment/decrement requires an lvalue"));
+            };
+            Ok(Expr::Update {
+                target,
+                op,
+                prefix: true,
+            })
+        } else if self.eat(&TokenKind::Plus) {
             Ok(Expr::Unary {
                 op: UnaryOp::Pos,
                 expr: Box::new(self.parse_unary()?),
@@ -364,9 +645,40 @@ impl Parser {
                 op: UnaryOp::Not,
                 expr: Box::new(self.parse_unary()?),
             })
+        } else if self.at(&TokenKind::Tilde) {
+            self.require_common_c("bitwise-not operator")?;
+            self.advance();
+            Ok(Expr::Unary {
+                op: UnaryOp::BitNot,
+                expr: Box::new(self.parse_unary()?),
+            })
         } else {
-            self.parse_primary()
+            self.parse_postfix()
         }
+    }
+
+    fn parse_postfix(&mut self) -> Result<Expr, CompileError> {
+        let mut expr = self.parse_primary()?;
+        while self.at(&TokenKind::PlusPlus) || self.at(&TokenKind::MinusMinus) {
+            self.require_common_c("postfix increment/decrement")?;
+            let op = if self.eat(&TokenKind::PlusPlus) {
+                UpdateOp::Increment
+            } else {
+                self.advance();
+                UpdateOp::Decrement
+            };
+            let Expr::LValue(target) = expr else {
+                return Err(
+                    self.error_at_previous("postfix increment/decrement requires an lvalue")
+                );
+            };
+            expr = Expr::Update {
+                target,
+                op,
+                prefix: false,
+            };
+        }
+        Ok(expr)
     }
 
     fn parse_primary(&mut self) -> Result<Expr, CompileError> {
@@ -436,6 +748,14 @@ impl Parser {
                 "expected {expected:?}, found {:?}",
                 self.peek().kind
             )))
+        }
+    }
+
+    fn require_common_c(&self, feature: &str) -> Result<(), CompileError> {
+        if self.profile.supports_common_c() {
+            Ok(())
+        } else {
+            Err(self.error_here(format!("{feature} requires the CommonC language profile")))
         }
     }
 
