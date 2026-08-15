@@ -1,0 +1,5 @@
+stage	generator	seed	profile	features	modes	expect	options
+nightly	csmith	101	common-c		run,differential,verify-each	accept	--no-volatiles --no-longlong --no-packed-struct --max-funcs 4
+nightly	csmith	102	common-c		run,differential,verify-each	accept	--no-volatiles --no-longlong --no-packed-struct --max-funcs 4
+nightly	yarpgen	201	common-c		run,differential,verify-each	accept	--std=c
+nightly	yarpgen	202	common-c		run,differential,verify-each	accept	--std=c

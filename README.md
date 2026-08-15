@@ -115,6 +115,18 @@ compiler testcase.c -S -o testcase.s --language-profile common-c --common-c-feat
 
 These flags enable verification or print diagnostics to stderr. They do not change the output file.
 
+Compiler fuzzing uses checked-in PR corpus and manifest-driven nightly/weekly
+generator runs:
+
+```sh
+python3 scripts/fuzz-runner.py run --manifest fuzz/manifests/pr.tsv --out temp_result/fuzz-pr
+scripts/docker-fuzz.sh pr temp_result/docker-fuzz-pr
+```
+
+Nightly Csmith/YARPGen and weekly C-Reduce runs are described in
+`fuzz/README.md`. Missing external generator or reducer tools are recorded as
+explicit `SKIP` rows in `summary.tsv`.
+
 The functional runner writes real comparison artifacts under
 `temp_result/docker-functional-all/`: each case directory contains generated
 HIR (`*.hir`), generated MIR (`*.mir`), generated assembly (`*.s`), linked ELF,

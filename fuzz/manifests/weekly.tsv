@@ -1,0 +1,4 @@
+stage	generator	seed	profile	features	modes	expect	options
+weekly	csmith	101	common-c		run,differential,verify-each,reduce	accept	--no-volatiles --no-longlong --no-packed-struct --max-funcs 4
+weekly	manual	fuzz/corpus/edge/invalid_duplicate_case.c	common-c		hir,reduce	reject
+weekly	manual	fuzz/corpus/reducer-smoke/typedef_gate_failure.c	common-c		hir,reduce,reducer-smoke	accept

@@ -1,0 +1,810 @@
+from __future__ import annotations
+
+import csv
+import os
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "scripts" / "fuzz-runner.py"
+
+
+class FuzzRunnerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        (ROOT / "temp_result").mkdir(exist_ok=True)
+        self.temp = tempfile.TemporaryDirectory(prefix="fuzz-runner-test-", dir=ROOT / "temp_result")
+        self.root = Path(self.temp.name)
+        self.compiler = self.root / "fake-compiler.py"
+        self.compiler.write_text(
+            textwrap.dedent(
+                """\
+                #!/usr/bin/env python3
+                import sys
+                from pathlib import Path
+
+                args = sys.argv[1:]
+                source = Path(args[0])
+                output = Path(args[args.index("-o") + 1])
+                text = source.read_text(encoding="utf-8")
+                if "CRASH" in text:
+                    raise RuntimeError("synthetic compiler crash")
+                if "SLEEP" in text:
+                    import time
+                    time.sleep(10)
+                if "FAIL" in text:
+                    print("synthetic compile failure", file=sys.stderr)
+                    sys.exit(1)
+                if "VERIFY" in text:
+                    print("verifier failed on synthetic input", file=sys.stderr)
+                    sys.exit(1)
+                if "O1_DIFF" in text:
+                    output.write_text("optimized\\n" if "-O1" in args else "baseline\\n", encoding="utf-8")
+                else:
+                    output.write_text(text, encoding="utf-8")
+                sys.exit(0)
+                """
+            ),
+            encoding="utf-8",
+        )
+        self.compiler.chmod(0o755)
+        self.tools = self.root / "tools"
+        self.tools.mkdir()
+        self.write_fake_runtime_tools()
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def run_fuzz(self, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        merged_env = os.environ.copy()
+        if env:
+            merged_env.update(env)
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *args],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+            env=merged_env,
+        )
+
+    def write_case(self, name: str, text: str) -> Path:
+        path = self.root / name
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def write_manifest(self, rows: list[dict[str, str]]) -> Path:
+        path = self.root / "manifest.tsv"
+        fields = ["stage", "generator", "case", "seed", "profile", "features", "modes", "expect", "options"]
+        with path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=fields, delimiter="\t")
+            writer.writeheader()
+            writer.writerows(rows)
+        return path
+
+    def rows(self, out: Path) -> list[dict[str, str]]:
+        with (out / "summary.tsv").open(newline="", encoding="utf-8") as handle:
+            return list(csv.DictReader(handle, delimiter="\t"))
+
+    def tool_env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        env = {
+            "PATH": f"{self.tools}{os.pathsep}{os.environ.get('PATH', '')}",
+            "RISCV_GCC": str(self.tools / "riscv64-linux-gnu-gcc"),
+            "QEMU_RISCV64": str(self.tools / "qemu-riscv64"),
+        }
+        if extra:
+            env.update(extra)
+        return env
+
+    def write_fake_runtime_tools(self) -> None:
+        linker = self.tools / "riscv64-linux-gnu-gcc"
+        linker.write_text(
+            textwrap.dedent(
+                """\
+                #!/usr/bin/env python3
+                import shutil
+                import sys
+                from pathlib import Path
+
+                output = Path(sys.argv[sys.argv.index("-o") + 1])
+                inputs = [Path(arg) for arg in sys.argv[1:] if not arg.startswith("-") and arg != str(output)]
+                if not inputs:
+                    sys.exit(2)
+                shutil.copyfile(inputs[0], output)
+                """
+            ),
+            encoding="utf-8",
+        )
+        linker.chmod(0o755)
+        qemu = self.tools / "qemu-riscv64"
+        qemu.write_text(
+            textwrap.dedent(
+                """\
+                #!/usr/bin/env python3
+                import sys
+                from pathlib import Path
+
+                program = Path(sys.argv[-1]).read_text(encoding="utf-8")
+                if "EXIT7" in program:
+                    sys.exit(7)
+                sys.stdout.write(program)
+                sys.exit(0)
+                """
+            ),
+            encoding="utf-8",
+        )
+        qemu.chmod(0o755)
+
+    def write_fake_host_compilers(self, *, disagree: bool = False) -> None:
+        for name in ["gcc", "clang"]:
+            tool = self.tools / name
+            tool.write_text(
+                textwrap.dedent(
+                    f"""\
+                    #!/usr/bin/env python3
+                    import sys
+                    from pathlib import Path
+
+                    output = Path(sys.argv[sys.argv.index("-o") + 1])
+                    sources = [Path(arg) for arg in sys.argv[1:] if arg.endswith((".c", ".cpp"))]
+                    text = "\\n".join(source.read_text(encoding="utf-8") for source in sources)
+                    if "INVALID" in text:
+                        print("invalid generated program", file=sys.stderr)
+                        sys.exit(1)
+                    payload = "clang-only\\\\n" if "HOST_DISAGREE" in text and {name == "clang"!r} else text.replace("\\\\", "\\\\\\\\").replace('"', '\\\\"').replace("\\n", "\\\\n")
+                    output.write_text("#!/usr/bin/env python3\\nimport sys\\nsys.stdout.write(\\"" + payload + "\\")\\n", encoding="utf-8")
+                    output.chmod(0o755)
+                    """
+                ),
+                encoding="utf-8",
+            )
+            tool.chmod(0o755)
+
+    def test_pr_manifest_records_accept_and_expected_reject_behaviors(self) -> None:
+        accept = self.write_case("accept.c", "int main(void){return 0;}\n")
+        reject = self.write_case("reject.c", "FAIL\n")
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "pr",
+                    "generator": "corpus",
+                    "case": str(accept),
+                    "seed": "",
+                    "profile": "common-c",
+                    "features": "",
+                    "modes": "hir",
+                    "expect": "accept",
+                    "options": "",
+                },
+                {
+                    "stage": "pr",
+                    "generator": "corpus",
+                    "case": str(reject),
+                    "seed": "",
+                    "profile": "common-c",
+                    "features": "",
+                    "modes": "hir",
+                    "expect": "reject",
+                    "options": "",
+                },
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+        )
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        rows = self.rows(out)
+        self.assertEqual(["PASS", "PASS"], [row["status"] for row in rows])
+        self.assertEqual("compile-fail", rows[1]["class"])
+        self.assertTrue((out / "toolchain.txt").is_file())
+
+    def test_result_directory_is_no_clobber(self) -> None:
+        source = self.write_case("accept.c", "int main(void){return 0;}\n")
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "pr",
+                    "generator": "corpus",
+                    "case": str(source),
+                    "seed": "",
+                    "profile": "common-c",
+                    "features": "",
+                    "modes": "hir",
+                    "expect": "accept",
+                    "options": "",
+                }
+            ]
+        )
+        out = self.root / "out"
+        self.assertEqual(
+            0,
+            self.run_fuzz("run", "--manifest", str(manifest), "--out", str(out), "--compiler", str(self.compiler)).returncode,
+        )
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+        )
+
+        self.assertEqual(2, result.returncode)
+        self.assertIn("refusing to overwrite", result.stderr)
+
+    def test_missing_csmith_is_reported_as_skip_without_failure(self) -> None:
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "nightly",
+                    "generator": "csmith",
+                    "case": "",
+                    "seed": "123",
+                    "profile": "common-c",
+                    "features": "",
+                    "modes": "differential",
+                    "expect": "accept",
+                    "options": "",
+                }
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+            env={"CSMITH": "definitely-missing-csmith"},
+        )
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        rows = self.rows(out)
+        self.assertEqual("SKIP", rows[0]["status"])
+        self.assertEqual("missing-tool", rows[0]["class"])
+
+    def test_csmith_missing_runtime_include_is_reported_as_missing_runtime(self) -> None:
+        csmith = self.root / "fake-csmith.py"
+        csmith.write_text(
+            textwrap.dedent(
+                """\
+                #!/usr/bin/env python3
+                import sys
+                from pathlib import Path
+
+                output = Path(sys.argv[sys.argv.index("--output") + 1])
+                output.write_text('#include "csmith.h"\\nint main(void){return 0;}\\n', encoding="utf-8")
+                """
+            ),
+            encoding="utf-8",
+        )
+        csmith.chmod(0o755)
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "nightly",
+                    "generator": "csmith",
+                    "case": "",
+                    "seed": "123",
+                    "profile": "common-c",
+                    "features": "",
+                    "modes": "differential",
+                    "expect": "accept",
+                    "options": "",
+                }
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+            env={"CSMITH": str(csmith), "CSMITH_INCLUDE": str(self.root / "missing-include")},
+        )
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        rows = self.rows(out)
+        self.assertEqual("SKIP", rows[0]["status"])
+        self.assertEqual("missing-runtime", rows[0]["class"])
+
+    def test_yarpgen_adapter_preserves_multi_file_output_model(self) -> None:
+        yarpgen = self.root / "fake-yarpgen.py"
+        yarpgen.write_text(
+            textwrap.dedent(
+                """\
+                #!/usr/bin/env python3
+                import sys
+                from pathlib import Path
+
+                out = Path(sys.argv[sys.argv.index("-o") + 1])
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "shared.h").write_text("int f(void);\\n", encoding="utf-8")
+                (out / "func.c").write_text('#include "shared.h"\\nint f(void){return 7;}\\n', encoding="utf-8")
+                (out / "driver.c").write_text('#include "shared.h"\\nint main(void){return f();}\\n', encoding="utf-8")
+                """
+            ),
+            encoding="utf-8",
+        )
+        yarpgen.chmod(0o755)
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "nightly",
+                    "generator": "yarpgen",
+                    "case": "",
+                    "seed": "77",
+                    "profile": "common-c",
+                    "features": "",
+                    "modes": "hir",
+                    "expect": "accept",
+                    "options": "",
+                }
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+            env={"YARPGEN": str(yarpgen)},
+        )
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        artifact = Path(ROOT, self.rows(out)[0]["artifact_dir"])
+        sources = (artifact / "yarpgen-sources.txt").read_text(encoding="utf-8")
+        self.assertIn("driver.c", sources)
+        self.assertIn("func.c", sources)
+        self.assertEqual(
+            '#include "shared.h"\nint main(void){return f();}\n',
+            (artifact / "input.c").read_text(encoding="utf-8"),
+        )
+
+    def test_yarpgen_differential_skips_helper_required_bundle_before_reference(self) -> None:
+        yarpgen = self.root / "fake-yarpgen.py"
+        yarpgen.write_text(
+            textwrap.dedent(
+                """\
+                #!/usr/bin/env python3
+                import sys
+                from pathlib import Path
+
+                out = Path(sys.argv[sys.argv.index("-o") + 1])
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "shared.h").write_text("int f(void);\\n", encoding="utf-8")
+                (out / "func.c").write_text('#include "shared.h"\\nint f(void){return 7;}\\n', encoding="utf-8")
+                (out / "driver.c").write_text('#include "shared.h"\\nint main(void){return f();}\\n', encoding="utf-8")
+                """
+            ),
+            encoding="utf-8",
+        )
+        yarpgen.chmod(0o755)
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "nightly",
+                    "generator": "yarpgen",
+                    "case": "",
+                    "seed": "77",
+                    "profile": "common-c",
+                    "features": "",
+                    "modes": "differential",
+                    "expect": "accept",
+                    "options": "",
+                }
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+            env={"YARPGEN": str(yarpgen), "PATH": os.environ.get("PATH", "")},
+        )
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        rows = self.rows(out)
+        self.assertEqual("SKIP", rows[0]["status"])
+        self.assertEqual("unsupported-generator-shape", rows[0]["class"])
+        artifact = Path(ROOT, rows[0]["artifact_dir"])
+        self.assertFalse((artifact / "gcc").exists())
+        self.assertTrue((artifact / "unsupported-generator-shape.txt").is_file())
+
+    def test_csmith_with_runtime_include_skips_helper_required_bundle_before_reference(self) -> None:
+        csmith = self.root / "fake-csmith.py"
+        csmith.write_text(
+            textwrap.dedent(
+                """\
+                #!/usr/bin/env python3
+                import sys
+                from pathlib import Path
+
+                output = Path(sys.argv[sys.argv.index("--output") + 1])
+                output.write_text('#include "csmith.h"\\nint main(void){return 0;}\\n', encoding="utf-8")
+                """
+            ),
+            encoding="utf-8",
+        )
+        csmith.chmod(0o755)
+        include = self.root / "include"
+        include.mkdir()
+        (include / "csmith.h").write_text("/* fake csmith runtime */\n", encoding="utf-8")
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "nightly",
+                    "generator": "csmith",
+                    "case": "",
+                    "seed": "123",
+                    "profile": "common-c",
+                    "features": "",
+                    "modes": "differential",
+                    "expect": "accept",
+                    "options": "",
+                }
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+            env={"CSMITH": str(csmith), "CSMITH_INCLUDE": str(include)},
+        )
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        rows = self.rows(out)
+        self.assertEqual("SKIP", rows[0]["status"])
+        self.assertEqual("unsupported-generator-shape", rows[0]["class"])
+        artifact = Path(ROOT, rows[0]["artifact_dir"])
+        self.assertFalse((artifact / "gcc").exists())
+
+    def test_timeout_is_classified_as_timeout(self) -> None:
+        source = self.write_case("sleep.c", "SLEEP\n")
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "pr",
+                    "generator": "corpus",
+                    "case": str(source),
+                    "seed": "",
+                    "profile": "common-c",
+                    "features": "",
+                    "modes": "hir",
+                    "expect": "accept",
+                    "options": "",
+                }
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+            "--timeout",
+            "0.1",
+        )
+
+        self.assertEqual(1, result.returncode)
+        rows = self.rows(out)
+        self.assertEqual("FAIL", rows[0]["status"])
+        self.assertEqual("timeout", rows[0]["class"])
+
+    def test_compiler_crash_is_classified_as_compiler_crash(self) -> None:
+        source = self.write_case("crash.c", "CRASH\n")
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "pr",
+                    "generator": "corpus",
+                    "case": str(source),
+                    "seed": "",
+                    "profile": "common-c",
+                    "features": "",
+                    "modes": "hir",
+                    "expect": "accept",
+                    "options": "",
+                }
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz("run", "--manifest", str(manifest), "--out", str(out), "--compiler", str(self.compiler))
+
+        self.assertEqual(1, result.returncode)
+        self.assertEqual("compiler-crash", self.rows(out)[0]["class"])
+
+    def test_expected_unsupported_syntax_reject_is_stable(self) -> None:
+        source = self.write_case("unsupported.c", "UNSUPPORTED\n")
+        unsupported_compiler = self.root / "unsupported-compiler.py"
+        unsupported_compiler.write_text(
+            textwrap.dedent(
+                """\
+                #!/usr/bin/env python3
+                import sys
+                print("requires --language-profile common-c", file=sys.stderr)
+                sys.exit(1)
+                """
+            ),
+            encoding="utf-8",
+        )
+        unsupported_compiler.chmod(0o755)
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "pr",
+                    "generator": "corpus",
+                    "case": str(source),
+                    "seed": "",
+                    "profile": "sysy2022",
+                    "features": "",
+                    "modes": "hir",
+                    "expect": "reject",
+                    "options": "",
+                }
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz("run", "--manifest", str(manifest), "--out", str(out), "--compiler", str(unsupported_compiler))
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        rows = self.rows(out)
+        self.assertEqual("PASS", rows[0]["status"])
+        self.assertEqual("unsupported-syntax", rows[0]["class"])
+
+    def test_o1_equivalence_compares_stdout_and_exit_status(self) -> None:
+        same_nonzero = self.write_case("same_nonzero.c", "EXIT7\n")
+        mismatch = self.write_case("mismatch.c", "O1_DIFF\n")
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "pr",
+                    "generator": "corpus",
+                    "case": str(same_nonzero),
+                    "seed": "",
+                    "profile": "common-c",
+                    "features": "",
+                    "modes": "o1-equivalence",
+                    "expect": "accept",
+                    "options": "",
+                },
+                {
+                    "stage": "pr",
+                    "generator": "corpus",
+                    "case": str(mismatch),
+                    "seed": "",
+                    "profile": "common-c",
+                    "features": "",
+                    "modes": "o1-equivalence",
+                    "expect": "accept",
+                    "options": "",
+                },
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+            env=self.tool_env(),
+        )
+
+        self.assertEqual(1, result.returncode)
+        rows = self.rows(out)
+        self.assertEqual("PASS", rows[0]["status"])
+        self.assertEqual("FAIL", rows[1]["status"])
+        self.assertEqual("miscompile", rows[1]["class"])
+
+    def test_differential_filters_invalid_or_disagreeing_reference_programs(self) -> None:
+        self.write_fake_host_compilers()
+        invalid = self.write_case("invalid.c", "INVALID\n")
+        disagree = self.write_case("disagree.c", "HOST_DISAGREE\n")
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "nightly",
+                    "generator": "manual",
+                    "case": str(invalid),
+                    "seed": "",
+                    "profile": "common-c",
+                    "features": "",
+                    "modes": "differential",
+                    "expect": "accept",
+                    "options": "",
+                },
+                {
+                    "stage": "nightly",
+                    "generator": "manual",
+                    "case": str(disagree),
+                    "seed": "",
+                    "profile": "common-c",
+                    "features": "",
+                    "modes": "differential",
+                    "expect": "accept",
+                    "options": "",
+                },
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+            env=self.tool_env(),
+        )
+
+        self.assertEqual(1, result.returncode)
+        rows = self.rows(out)
+        self.assertEqual(["invalid-ub-filter", "invalid-ub-filter"], [row["class"] for row in rows])
+
+    def test_predicate_succeeds_only_when_failure_class_reproduces(self) -> None:
+        source = self.write_case("verify.c", "VERIFY\n")
+        artifact = self.root / "predicate-artifacts"
+
+        matched = self.run_fuzz(
+            "predicate",
+            "--input",
+            str(source),
+            "--failure-class",
+            "verifier-fail",
+            "--compiler",
+            str(self.compiler),
+            "--artifact",
+            str(artifact),
+        )
+        missed = self.run_fuzz(
+            "predicate",
+            "--input",
+            str(source),
+            "--failure-class",
+            "miscompile",
+            "--compiler",
+            str(self.compiler),
+        )
+
+        self.assertEqual(0, matched.returncode, matched.stderr)
+        self.assertNotEqual(0, missed.returncode)
+        self.assertIn("wanted=verifier-fail", (artifact / "predicate.txt").read_text(encoding="utf-8"))
+
+    def test_creduce_predicate_records_profile_features_and_compiler(self) -> None:
+        creduce = self.root / "fake-creduce.py"
+        marker = self.root / "creduce-marker.txt"
+        creduce.write_text(
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env python3
+                import shutil
+                import subprocess
+                import sys
+                import tempfile
+                from pathlib import Path
+
+                predicate = Path(sys.argv[1])
+                source = Path(sys.argv[2])
+                text = predicate.read_text(encoding="utf-8")
+                required = [
+                    "--profile common-c",
+                    "--features typedefs",
+                    "--compiler {self.compiler.resolve()}",
+                    "--timeout 20.0",
+                ]
+                if not all(item in text for item in required):
+                    sys.exit(3)
+                Path({str(marker)!r}).write_text(text, encoding="utf-8")
+                with tempfile.TemporaryDirectory(prefix="fake-creduce-") as temp:
+                    copied = Path(temp) / source.name
+                    shutil.copy2(source, copied)
+                    completed = subprocess.run([str(predicate)], cwd=temp, check=False)
+                sys.exit(completed.returncode)
+                """
+            ),
+            encoding="utf-8",
+        )
+        creduce.chmod(0o755)
+        source = self.write_case("failing.c", "FAIL\n")
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "weekly",
+                    "generator": "manual",
+                    "case": str(source),
+                    "seed": "",
+                    "profile": "common-c",
+                    "features": "typedefs",
+                    "modes": "hir,reduce",
+                    "expect": "accept",
+                    "options": "",
+                }
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+            env={"CREDUCE": str(creduce)},
+        )
+
+        self.assertEqual(1, result.returncode)
+        self.assertTrue(marker.is_file())
+        rows = self.rows(out)
+        self.assertEqual("FAIL", rows[0]["status"])
+        self.assertEqual("PASS", rows[1]["status"])
+        self.assertEqual("reduce", rows[1]["mode"])
+
+    def test_weekly_manifest_contains_deterministic_reducer_smoke(self) -> None:
+        manifest = ROOT / "fuzz" / "manifests" / "weekly.tsv"
+        with manifest.open(newline="", encoding="utf-8") as handle:
+            rows = list(csv.DictReader(handle, delimiter="\t"))
+
+        self.assertTrue(
+            any(
+                row["generator"] == "manual"
+                and "reducer-smoke" in row["modes"].split(",")
+                and row["expect"] == "accept"
+                for row in rows
+            ),
+            "weekly manifest must include a deterministic reducer-smoke failure",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
