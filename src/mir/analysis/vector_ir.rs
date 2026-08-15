@@ -814,7 +814,9 @@ fn rvalue_mentions_local(rvalue: &Rvalue, local: LocalId, allow_copy: bool) -> b
         Rvalue::Binary { lhs, rhs, .. } => {
             operand_mentions_local(lhs, local, false) || operand_mentions_local(rhs, local, false)
         }
-        Rvalue::AddressOf(place) | Rvalue::Load(place) => place_mentions_local(place, local),
+        Rvalue::AddressOf(place)
+        | Rvalue::Load(place)
+        | Rvalue::LoadPointer { place, .. } => place_mentions_local(place, local),
     }
 }
 
@@ -982,5 +984,16 @@ mod tests {
             legalize_vir_plan(&target, &plan),
             Err(VirRejectReason::UnsupportedVectorType)
         );
+    }
+
+    #[test]
+    fn pointer_load_counts_as_private_temp_use() {
+        let local = LocalId::from_raw(3);
+        let pointer_load = Rvalue::LoadPointer {
+            place: Place::Deref(local),
+            pointee: ScalarType::I32,
+        };
+
+        assert!(rvalue_mentions_local(&pointer_load, local, false));
     }
 }
