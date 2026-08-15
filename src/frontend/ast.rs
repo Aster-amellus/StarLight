@@ -14,6 +14,7 @@ impl LanguageProfile {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
     pub profile: LanguageProfile,
+    pub common_c_features: crate::frontend::features::CommonCFeatureSet,
     pub items: Vec<Item>,
 }
 
@@ -21,6 +22,9 @@ pub struct Program {
 pub enum Item {
     Decl(Decl),
     Function(Function),
+    CommonCDecl(CommonCDecl),
+    CommonCFunctionDecl(CommonCFunctionDecl),
+    CommonCFunction(CommonCFunction),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +39,107 @@ pub struct Decl {
     pub is_const: bool,
     pub ty: Type,
     pub defs: Vec<VarDef>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommonCStorage {
+    Typedef,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommonCDecl {
+    pub storage: Option<CommonCStorage>,
+    pub base: CommonCTypeSpec,
+    pub declarators: Vec<CommonCInitDeclarator>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CommonCTypeSpec {
+    Builtin(Type),
+    TypedefName(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommonCInitDeclarator {
+    pub declarator: CommonCDeclarator,
+    pub init: Option<Init>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CommonCDeclarator {
+    Abstract {
+        span: Span,
+    },
+    Identifier {
+        name: String,
+        span: Span,
+    },
+    Pointer {
+        span: Span,
+        declarator: Box<CommonCDeclarator>,
+    },
+    Array {
+        span: Span,
+        declarator: Box<CommonCDeclarator>,
+        len: Option<Expr>,
+    },
+    Function {
+        span: Span,
+        declarator: Box<CommonCDeclarator>,
+        params: CommonCFunctionParams,
+        variadic: bool,
+    },
+}
+
+impl CommonCDeclarator {
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::Abstract { .. } => None,
+            Self::Identifier { name, .. } => Some(name.as_str()),
+            Self::Pointer { declarator, .. }
+            | Self::Array { declarator, .. }
+            | Self::Function { declarator, .. } => declarator.name(),
+        }
+    }
+
+    pub fn name_span(&self) -> Option<Span> {
+        match self {
+            Self::Abstract { .. } => None,
+            Self::Identifier { span, .. } => Some(*span),
+            Self::Pointer { declarator, .. }
+            | Self::Array { declarator, .. }
+            | Self::Function { declarator, .. } => declarator.name_span(),
+        }
+    }
+
+    pub fn required_name(&self) -> Option<(&str, Span)> {
+        Some((self.name()?, self.name_span()?))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CommonCFunctionParams {
+    Unspecified,
+    Prototype(Vec<CommonCParam>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommonCParam {
+    pub base: CommonCTypeSpec,
+    pub declarator: CommonCDeclarator,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommonCFunction {
+    pub base: CommonCTypeSpec,
+    pub declarator: CommonCDeclarator,
+    pub body: Block,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommonCFunctionDecl {
+    pub base: CommonCTypeSpec,
+    pub declarator: CommonCDeclarator,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -73,6 +178,7 @@ pub struct Block {
 #[derive(Debug, Clone, PartialEq)]
 pub enum BlockItem {
     Decl(Decl),
+    CommonCDecl(CommonCDecl),
     Stmt(Stmt),
 }
 
@@ -117,6 +223,7 @@ pub enum Stmt {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ForInit {
     Decl(Decl),
+    CommonCDecl(CommonCDecl),
     Expr(Expr),
 }
 
@@ -223,3 +330,4 @@ pub enum UpdateOp {
     Increment,
     Decrement,
 }
+use crate::error::Span;

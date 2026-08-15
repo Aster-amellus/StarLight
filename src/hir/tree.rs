@@ -1,4 +1,7 @@
+use std::collections::BTreeMap;
+
 use crate::hir::symbol::SymbolId;
+use crate::hir::type_context::{TypeContext, TypeId};
 use crate::hir::types::{ArrayType, ConstValue, ScalarType, TypeOf, ValueType};
 
 #[derive(Debug)]
@@ -6,6 +9,34 @@ pub struct HirProgram {
     pub symbols: crate::hir::symbol::SymbolTable,
     pub globals: Vec<HirGlobal>,
     pub functions: Vec<HirFunction>,
+    type_context: TypeContext,
+    symbol_types: BTreeMap<SymbolId, TypeId>,
+}
+
+impl HirProgram {
+    pub(crate) fn new(
+        symbols: crate::hir::symbol::SymbolTable,
+        globals: Vec<HirGlobal>,
+        functions: Vec<HirFunction>,
+        type_context: TypeContext,
+        symbol_types: BTreeMap<SymbolId, TypeId>,
+    ) -> Self {
+        Self {
+            symbols,
+            globals,
+            functions,
+            type_context,
+            symbol_types,
+        }
+    }
+
+    pub const fn type_context(&self) -> &TypeContext {
+        &self.type_context
+    }
+
+    pub fn symbol_type(&self, symbol: SymbolId) -> Option<TypeId> {
+        self.symbol_types.get(&symbol).copied()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

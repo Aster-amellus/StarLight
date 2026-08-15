@@ -6,8 +6,8 @@ use std::process::ExitCode;
 use std::thread;
 
 use starlight_compiler::{
-    BuiltinProfile, CompileOptions, CompilerConfig, CompilerDebugOptions, LanguageProfile,
-    compile_to_asm_with_config_and_debug, compile_to_hir_dump_with_config,
+    BuiltinProfile, CommonCFeatureSet, CompileOptions, CompilerConfig, CompilerDebugOptions,
+    LanguageProfile, compile_to_asm_with_config_and_debug, compile_to_hir_dump_with_config,
     compile_to_lir_dump_with_config_and_debug, compile_to_mir_dump_with_config_and_debug,
     compile_to_ssa_dump_with_config_and_debug,
 };
@@ -82,6 +82,7 @@ fn parse_cli(args: Vec<String>) -> Result<Cli, String> {
     let mut mode = None;
     let mut optimize = false;
     let mut language_profile = LanguageProfile::default();
+    let mut common_c_features = CommonCFeatureSet::default();
     let mut target = BuiltinProfile::ScalarRv64Gc;
     let mut require_vector = false;
     let mut debug = CompilerDebugOptions::default();
@@ -121,6 +122,20 @@ fn parse_cli(args: Vec<String>) -> Result<Cli, String> {
                     return Err("--language-profile requires sysy2022 or common-c".to_string());
                 }
                 language_profile = parse_language_profile(value)?;
+                i += 2;
+            }
+            "--common-c-features" => {
+                let value = args.get(i + 1).ok_or_else(|| {
+                    "--common-c-features requires a CSV list, 'types', or 'all'".to_string()
+                })?;
+                if value.starts_with('-') {
+                    return Err(
+                        "--common-c-features requires a CSV list, 'types', or 'all'".to_string()
+                    );
+                }
+                common_c_features = value
+                    .parse::<CommonCFeatureSet>()
+                    .map_err(|error| error.to_string())?;
                 i += 2;
             }
             "--target" => {
@@ -213,6 +228,14 @@ fn parse_cli(args: Vec<String>) -> Result<Cli, String> {
     if require_vector && mode != OutputMode::Assembly {
         return Err("--require-vector is only valid with -S assembly output".to_string());
     }
+    if require_vector && !optimize {
+        return Err("--require-vector requires -O1".to_string());
+    }
+    if common_c_features != CommonCFeatureSet::empty()
+        && language_profile != LanguageProfile::CommonC
+    {
+        return Err("--common-c-features requires --language-profile common-c".to_string());
+    }
 
     Ok(Cli {
         input: input.ok_or_else(|| "missing input file".to_string())?,
@@ -220,6 +243,7 @@ fn parse_cli(args: Vec<String>) -> Result<Cli, String> {
         config: CompilerConfig::new()
             .with_compile_options(CompileOptions { optimize })
             .with_language_profile(language_profile)
+            .with_common_c_features(common_c_features)
             .with_builtin_target(target)
             .with_require_vector(require_vector),
         mode,
@@ -305,6 +329,7 @@ mod tests {
         .unwrap_or_else(|error| panic!("parse_cli failed: {error}"));
 
         assert_eq!(cli.config.language_profile(), LanguageProfile::SysY2022);
+        assert_eq!(cli.config.common_c_features(), CommonCFeatureSet::empty());
         assert!(!cli.config.compile_options().optimize);
         assert_eq!(
             cli.config.target(),
@@ -328,6 +353,62 @@ mod tests {
 
         assert_eq!(cli.config.language_profile(), LanguageProfile::CommonC);
         assert!(cli.config.compile_options().optimize);
+    }
+
+    #[test]
+    fn parse_cli_accepts_common_c_feature_set() {
+        let cli = parse_cli(vec![
+            "test.c".to_string(),
+            "--language-profile".to_string(),
+            "common-c".to_string(),
+            "--common-c-features".to_string(),
+            "typedefs,structs".to_string(),
+            "--emit-hir".to_string(),
+            "-o".to_string(),
+            "test.hir".to_string(),
+        ])
+        .unwrap_or_else(|error| panic!("parse_cli failed: {error}"));
+
+        assert_eq!(
+            cli.config.common_c_features().to_string(),
+            "typedefs,structs"
+        );
+    }
+
+    #[test]
+    fn parse_cli_rejects_common_c_features_for_sysy() {
+        let error = parse_cli(vec![
+            "test.sy".to_string(),
+            "--common-c-features".to_string(),
+            "typedefs".to_string(),
+            "-S".to_string(),
+            "-o".to_string(),
+            "test.s".to_string(),
+        ])
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            "--common-c-features requires --language-profile common-c"
+        );
+    }
+
+    #[test]
+    fn parse_cli_rejects_invalid_common_c_feature_set() {
+        let error = parse_cli(vec![
+            "test.c".to_string(),
+            "--language-profile".to_string(),
+            "common-c".to_string(),
+            "--common-c-features".to_string(),
+            "bit-fields".to_string(),
+            "-S".to_string(),
+            "-o".to_string(),
+            "test.s".to_string(),
+        ])
+        .unwrap_err();
+
+        assert!(error.contains("bit-fields"), "{error}");
+        assert!(error.contains("structs"), "{error}");
     }
 
     #[test]
@@ -367,6 +448,7 @@ mod tests {
         let fixed = parse_cli(vec![
             "test.sy".to_string(),
             "-S".to_string(),
+            "-O1".to_string(),
             "--target".to_string(),
             "rvv10-fixed:256".to_string(),
             "--require-vector".to_string(),
@@ -458,5 +540,21 @@ mod tests {
             error,
             "--require-vector is only valid with -S assembly output"
         );
+    }
+
+    #[test]
+    fn parse_cli_rejects_require_vector_without_o1() {
+        let error = parse_cli(vec![
+            "test.sy".to_string(),
+            "-S".to_string(),
+            "--target".to_string(),
+            "rvv10-fixed:128".to_string(),
+            "--require-vector".to_string(),
+            "-o".to_string(),
+            "test.s".to_string(),
+        ])
+        .unwrap_err();
+
+        assert_eq!(error, "--require-vector requires -O1");
     }
 }

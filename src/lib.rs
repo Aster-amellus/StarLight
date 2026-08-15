@@ -15,6 +15,7 @@ use error::CompileError;
 use frontend::parser::Parser;
 
 pub use codegen::target::{BuiltinProfile, ExecutableSpec};
+pub use frontend::features::{CommonCFeature, CommonCFeatureSet};
 pub use frontend::parser::LanguageProfile;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -70,6 +71,7 @@ impl TargetSelection {
 pub struct CompilerConfig {
     compile_options: CompileOptions,
     language_profile: LanguageProfile,
+    common_c_features: CommonCFeatureSet,
     target: TargetSelection,
     require_vector: bool,
 }
@@ -85,6 +87,10 @@ impl CompilerConfig {
 
     pub const fn language_profile(&self) -> LanguageProfile {
         self.language_profile
+    }
+
+    pub const fn common_c_features(&self) -> CommonCFeatureSet {
+        self.common_c_features
     }
 
     pub const fn target(&self) -> &TargetSelection {
@@ -107,6 +113,11 @@ impl CompilerConfig {
 
     pub fn with_language_profile(mut self, language_profile: LanguageProfile) -> Self {
         self.language_profile = language_profile;
+        self
+    }
+
+    pub fn with_common_c_features(mut self, common_c_features: CommonCFeatureSet) -> Self {
+        self.common_c_features = common_c_features;
         self
     }
 
@@ -168,6 +179,10 @@ pub fn compile_to_asm_with_config_and_debug(
     let options = config.compile_options();
     let target = config.target().executable()?;
     let require_vector = config.require_vector();
+    if require_vector && !options.optimize {
+        return Err(CompileError::new("require_vector requires -O1"));
+    }
+    let pipeline_config = config.with_require_vector(false);
     match target.profile() {
         codegen::target::TargetProfile::ScalarRv64Gc => {
             if require_vector {
@@ -175,12 +190,18 @@ pub fn compile_to_asm_with_config_and_debug(
                     "vector lowering was required for the scalar RV64GC target",
                 ));
             }
-            let program = build_lir_with_config_and_debug(source, config, debug)?;
+            let program = build_lir_with_config_and_debug(source, pipeline_config, debug)?;
             codegen::riscv::emit_program(&program, options)
         }
         codegen::target::TargetProfile::Rvv10Fixed
         | codegen::target::TargetProfile::Rvv10Scalable => {
-            let mir_program = prepare_mir_for_ssa(source, config, debug)?;
+            if !options.optimize {
+                let scalar_config =
+                    pipeline_config.with_builtin_target(BuiltinProfile::ScalarRv64Gc);
+                let program = build_lir_with_config_and_debug(source, scalar_config, debug)?;
+                return codegen::riscv::emit_program(&program, options);
+            }
+            let mir_program = prepare_mir_for_ssa(source, pipeline_config, debug)?;
             let vector_plans = collect_vector_lowering_plans(&mir_program, require_vector)?;
             let program = build_lir_from_prepared_mir(&mir_program, options, debug)?;
             codegen::riscv::vector_lower::emit_program_with_vector_plans(
@@ -208,7 +229,16 @@ pub fn build_typed_hir_with_config(
     source: &str,
     config: CompilerConfig,
 ) -> Result<hir::HirProgram, CompileError> {
-    let mut parser = Parser::new_with_profile(source, config.language_profile())?;
+    if config.require_vector() {
+        return Err(CompileError::new(
+            "require_vector is only valid for assembly output",
+        ));
+    }
+    let mut parser = Parser::new_with_profile_and_features(
+        source,
+        config.language_profile(),
+        config.common_c_features(),
+    )?;
     let program = parser.parse_program()?;
     hir::build_typed_hir(&program)
 }
@@ -271,7 +301,7 @@ pub fn compile_to_mir_dump_with_config_and_debug(
     debug: &CompilerDebugOptions,
 ) -> Result<String, CompileError> {
     let options = config.compile_options();
-    let use_rvv_pipeline = config.target().uses_rvv_pipeline()?;
+    let use_rvv_pipeline = config.target().uses_rvv_pipeline()? && options.optimize;
     let mut program = build_mir_with_config(source, config)?;
     if debug.mir.verify_each {
         mir::verify_mir_program(&program)?;
@@ -330,7 +360,7 @@ fn prepare_mir_for_ssa(
     debug: &CompilerDebugOptions,
 ) -> Result<mir::MirProgram, CompileError> {
     let options = config.compile_options();
-    let use_rvv_pipeline = config.target().uses_rvv_pipeline()?;
+    let use_rvv_pipeline = config.target().uses_rvv_pipeline()? && options.optimize;
     let mut program = build_mir_with_config(source, config)?;
     if debug.mir.verify_each {
         mir::verify_mir_program(&program)?;

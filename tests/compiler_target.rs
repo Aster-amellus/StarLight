@@ -3,8 +3,9 @@ use starlight_compiler::codegen::vector::{
     AbiSpec, InactiveLanePolicy, MaskRepresentation, RegisterRef, VectorCallingConvention,
 };
 use starlight_compiler::{
-    BuiltinProfile, CompileOptions, CompilerConfig, TargetSelection, compile_to_asm,
-    compile_to_asm_with_config,
+    BuiltinProfile, CompileOptions, CompilerConfig, CompilerDebugOptions, TargetSelection,
+    compile_to_asm, compile_to_asm_with_config, compile_to_lir_dump_with_config_and_debug,
+    compile_to_mir_dump_with_config_and_debug,
 };
 
 const SCALAR_SOURCE: &str = r#"
@@ -48,7 +49,9 @@ fn default_config_keeps_scalar_target_and_byte_identical_assembly() {
 
 #[test]
 fn require_vector_rejects_the_scalar_target() {
-    let config = CompilerConfig::new().with_require_vector(true);
+    let config = CompilerConfig::new()
+        .with_optimize(true)
+        .with_require_vector(true);
     let error = compile_to_asm_with_config(SCALAR_SOURCE, config).unwrap_err();
     assert!(
         error
@@ -56,6 +59,54 @@ fn require_vector_rejects_the_scalar_target() {
             .contains("required for the scalar RV64GC target"),
         "{error}"
     );
+}
+
+#[test]
+fn rvv_target_without_o1_uses_scalar_emission() {
+    let options = CompileOptions { optimize: false };
+    let scalar = compile_to_asm_with_config(
+        VECTOR_SOURCE,
+        CompilerConfig::new()
+            .with_compile_options(options)
+            .with_builtin_target(BuiltinProfile::ScalarRv64Gc),
+    )
+    .unwrap_or_else(|error| panic!("scalar compilation failed: {error}"));
+    let rvv = compile_to_asm_with_config(
+        VECTOR_SOURCE,
+        CompilerConfig::new()
+            .with_compile_options(options)
+            .with_builtin_target(BuiltinProfile::Rvv10Scalable {
+                minimum_vector_bits: 128,
+            }),
+    )
+    .unwrap_or_else(|error| panic!("rvv compilation without -O1 failed: {error}"));
+
+    assert_eq!(rvv, scalar);
+    assert!(!rvv.contains("\tvset"));
+}
+
+#[test]
+fn rvv_target_without_o1_uses_scalar_ir_pipelines() {
+    let scalar_config = CompilerConfig::new().with_builtin_target(BuiltinProfile::ScalarRv64Gc);
+    let rvv_config = CompilerConfig::new().with_builtin_target(BuiltinProfile::Rvv10Scalable {
+        minimum_vector_bits: 128,
+    });
+    let debug = CompilerDebugOptions::default();
+
+    let scalar_mir =
+        compile_to_mir_dump_with_config_and_debug(VECTOR_SOURCE, scalar_config.clone(), &debug)
+            .unwrap_or_else(|error| panic!("scalar MIR compilation failed: {error}"));
+    let rvv_mir =
+        compile_to_mir_dump_with_config_and_debug(VECTOR_SOURCE, rvv_config.clone(), &debug)
+            .unwrap_or_else(|error| panic!("RVV MIR compilation without -O1 failed: {error}"));
+    assert_eq!(rvv_mir, scalar_mir);
+
+    let scalar_lir =
+        compile_to_lir_dump_with_config_and_debug(VECTOR_SOURCE, scalar_config, &debug)
+            .unwrap_or_else(|error| panic!("scalar LIR compilation failed: {error}"));
+    let rvv_lir = compile_to_lir_dump_with_config_and_debug(VECTOR_SOURCE, rvv_config, &debug)
+        .unwrap_or_else(|error| panic!("RVV LIR compilation without -O1 failed: {error}"));
+    assert_eq!(rvv_lir, scalar_lir);
 }
 
 #[test]
@@ -90,6 +141,7 @@ fn optimized_rvv_target_preserves_affine_indices_for_vector_emission() {
 #[test]
 fn require_vector_rejects_a_program_without_a_legal_loop() {
     let config = CompilerConfig::new()
+        .with_optimize(true)
         .with_builtin_target(BuiltinProfile::Rvv10Fixed { vector_bits: 128 })
         .with_require_vector(true);
     let error = compile_to_asm_with_config(SCALAR_SOURCE, config).unwrap_err();
@@ -98,6 +150,43 @@ fn require_vector_rejects_a_program_without_a_legal_loop() {
             .to_string()
             .contains("no legal vector plan was produced"),
         "{error}"
+    );
+}
+
+#[test]
+fn require_vector_without_o1_is_rejected_for_a_valid_rvv_target() {
+    let config = CompilerConfig::new()
+        .with_builtin_target(BuiltinProfile::Rvv10Fixed { vector_bits: 128 })
+        .with_require_vector(true);
+    let error = compile_to_asm_with_config(VECTOR_SOURCE, config).unwrap_err();
+    assert!(error.to_string().contains("requires -O1"), "{error}");
+}
+
+#[test]
+fn require_vector_is_rejected_by_non_assembly_library_apis() {
+    let config = CompilerConfig::new()
+        .with_optimize(true)
+        .with_builtin_target(BuiltinProfile::Rvv10Fixed { vector_bits: 128 })
+        .with_require_vector(true);
+    let debug = CompilerDebugOptions::default();
+
+    let mir_error =
+        compile_to_mir_dump_with_config_and_debug(VECTOR_SOURCE, config.clone(), &debug)
+            .unwrap_err();
+    assert!(
+        mir_error
+            .to_string()
+            .contains("only valid for assembly output"),
+        "{mir_error}"
+    );
+
+    let lir_error =
+        compile_to_lir_dump_with_config_and_debug(VECTOR_SOURCE, config, &debug).unwrap_err();
+    assert!(
+        lir_error
+            .to_string()
+            .contains("only valid for assembly output"),
+        "{lir_error}"
     );
 }
 
@@ -150,6 +239,7 @@ fn compile_vector_source(target: BuiltinProfile) -> String {
     compile_to_asm_with_config(
         VECTOR_SOURCE,
         CompilerConfig::new()
+            .with_optimize(true)
             .with_builtin_target(target)
             .with_require_vector(true),
     )

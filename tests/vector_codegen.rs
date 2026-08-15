@@ -177,7 +177,7 @@ int main() {
 "#;
     let config = CompilerConfig::default()
         .with_language_profile(LanguageProfile::CommonC)
-        .with_compile_options(CompileOptions { optimize: false })
+        .with_compile_options(CompileOptions { optimize: true })
         .with_builtin_target(BuiltinProfile::Rvv10Scalable {
             minimum_vector_bits: 128,
         })
@@ -207,7 +207,7 @@ int main() {
 }
 "#;
     let config = CompilerConfig::default()
-        .with_compile_options(CompileOptions { optimize: false })
+        .with_compile_options(CompileOptions { optimize: true })
         .with_builtin_target(target)
         .with_require_vector(true);
     compile_to_asm_with_config(source, config)

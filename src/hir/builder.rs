@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
-use crate::error::CompileError;
+use crate::error::{CompileError, Span};
 use crate::frontend::ast;
+use crate::frontend::features::{CommonCFeature, CommonCFeatureSet};
 use crate::hir::symbol::{
     FunctionContract, FunctionSig, ParamSig, ScopeStack, Symbol, SymbolId, SymbolKind,
     SymbolLookup, SymbolTable, empty_symbol,
@@ -11,6 +13,7 @@ use crate::hir::tree::{
     HirFunction, HirGlobal, HirInit, HirParam, HirPlace, HirProgram, HirStmt, HirSwitchArm,
     HirSwitchLabel, HirUnaryOp, HirUpdateOp, NormalizedInit, PlaceType,
 };
+use crate::hir::type_context::{FunctionParams, TypeContext, TypeContextError, TypeDef, TypeId};
 use crate::hir::types::{ArrayType, ConstValue, HirType, ScalarType, ValueType, product_or_one};
 
 pub fn build_typed_hir(ast: &ast::Program) -> Result<HirProgram, CompileError> {
@@ -19,6 +22,10 @@ pub fn build_typed_hir(ast: &ast::Program) -> Result<HirProgram, CompileError> {
 
 pub struct HirBuilder {
     symbols: SymbolTable,
+    type_context: TypeContext,
+    symbol_types: BTreeMap<SymbolId, TypeId>,
+    typedef_scopes: Vec<BTreeMap<String, TypeId>>,
+    function_definitions: BTreeSet<String>,
     scopes: ScopeStack,
     globals: Vec<HirGlobal>,
     functions: Vec<HirFunction>,
@@ -26,12 +33,17 @@ pub struct HirBuilder {
     break_depth: usize,
     return_ty: HirType,
     profile: ast::LanguageProfile,
+    common_c_features: CommonCFeatureSet,
 }
 
 impl HirBuilder {
     pub fn new() -> Self {
         Self {
             symbols: SymbolTable::new(),
+            type_context: TypeContext::new(),
+            symbol_types: BTreeMap::new(),
+            typedef_scopes: vec![BTreeMap::new()],
+            function_definitions: BTreeSet::new(),
             scopes: ScopeStack::new(),
             globals: Vec::new(),
             functions: Vec::new(),
@@ -39,20 +51,24 @@ impl HirBuilder {
             break_depth: 0,
             return_ty: HirType::Void,
             profile: ast::LanguageProfile::default(),
+            common_c_features: CommonCFeatureSet::empty(),
         }
     }
 
     pub fn build(mut self, program: &ast::Program) -> Result<HirProgram, CompileError> {
         self.profile = program.profile;
+        self.common_c_features = program.common_c_features;
         self.install_runtime_functions()?;
         self.collect_global_decls(program)?;
         self.collect_function_signatures(program)?;
         self.build_function_bodies(program)?;
-        Ok(HirProgram {
-            symbols: self.symbols,
-            globals: self.globals,
-            functions: self.functions,
-        })
+        Ok(HirProgram::new(
+            self.symbols,
+            self.globals,
+            self.functions,
+            self.type_context,
+            self.symbol_types,
+        ))
     }
 
     fn install_runtime_functions(&mut self) -> Result<(), CompileError> {
@@ -91,35 +107,216 @@ impl HirBuilder {
 
     fn collect_function_signatures(&mut self, program: &ast::Program) -> Result<(), CompileError> {
         for item in &program.items {
-            let ast::Item::Function(function) = item else {
-                continue;
-            };
-            let sig = FunctionSig {
-                ret: HirType::from_ast(function.ret),
-                params: function
-                    .params
-                    .iter()
-                    .map(|param| self.param_sig(param))
-                    .collect::<Result<Vec<_>, _>>()?,
-            };
-            self.declare_symbol(SymbolSpec {
-                name: function.name.clone(),
-                kind: SymbolKind::Function,
-                ty: HirType::Pointer {
-                    pointee: ScalarType::I32,
-                },
-                array: None,
-                is_const: false,
-                const_value: None,
-                signature: Some(sig),
-            })?;
+            match item {
+                ast::Item::Function(function) => {
+                    let sig = FunctionSig {
+                        ret: HirType::from_ast(function.ret),
+                        params: function
+                            .params
+                            .iter()
+                            .map(|param| self.param_sig(param))
+                            .collect::<Result<Vec<_>, _>>()?,
+                    };
+                    self.declare_symbol(SymbolSpec {
+                        name: function.name.clone(),
+                        kind: SymbolKind::Function,
+                        ty: HirType::Pointer {
+                            pointee: ScalarType::I32,
+                        },
+                        array: None,
+                        is_const: false,
+                        const_value: None,
+                        signature: Some(sig),
+                    })?;
+                }
+                ast::Item::CommonCFunctionDecl(function) => {
+                    let info = self.common_c_function_decl_info(function)?;
+                    self.declare_common_c_function_signature(&info.name, info.signature)?;
+                }
+                ast::Item::CommonCFunction(function) => {
+                    let info = self.common_c_function_info(function)?;
+                    self.declare_common_c_function_signature(&info.name, info.signature)?;
+                    if !self.function_definitions.insert(info.name.clone()) {
+                        return Err(CompileError::new(format!(
+                            "duplicate definition of '{}'",
+                            info.name
+                        )));
+                    }
+                }
+                ast::Item::Decl(_) | ast::Item::CommonCDecl(_) => {}
+            }
         }
         Ok(())
+    }
+
+    fn declare_common_c_function_signature(
+        &mut self,
+        name: &str,
+        signature: FunctionSig,
+    ) -> Result<SymbolId, CompileError> {
+        if self
+            .typedef_scopes
+            .last()
+            .is_some_and(|scope| scope.contains_key(name))
+        {
+            return Err(CompileError::new(format!(
+                "duplicate definition of '{name}'"
+            )));
+        }
+        if self.scopes.contains_current(name) {
+            let Some(symbol) = self.scopes.resolve(name) else {
+                return Err(CompileError::new("internal error: missing function symbol"));
+            };
+            let existing = self.symbol(symbol)?;
+            if existing.kind != SymbolKind::Function
+                || existing.signature.as_ref() != Some(&signature)
+            {
+                return Err(CompileError::new(format!(
+                    "incompatible function declaration for '{name}'"
+                )));
+            }
+            return Ok(symbol);
+        }
+        self.declare_symbol(SymbolSpec {
+            name: name.to_string(),
+            kind: SymbolKind::Function,
+            ty: HirType::Pointer {
+                pointee: ScalarType::I32,
+            },
+            array: None,
+            is_const: false,
+            const_value: None,
+            signature: Some(signature),
+        })
+    }
+
+    fn common_c_function_info(
+        &mut self,
+        function: &ast::CommonCFunction,
+    ) -> Result<CommonCFunctionInfo, CompileError> {
+        self.common_c_function_info_from_parts(&function.base, &function.declarator, true)
+    }
+
+    fn common_c_function_decl_info(
+        &mut self,
+        function: &ast::CommonCFunctionDecl,
+    ) -> Result<CommonCFunctionInfo, CompileError> {
+        self.common_c_function_info_from_parts(&function.base, &function.declarator, false)
+    }
+
+    fn common_c_function_info_from_parts(
+        &mut self,
+        base: &ast::CommonCTypeSpec,
+        declarator: &ast::CommonCDeclarator,
+        require_parameter_names: bool,
+    ) -> Result<CommonCFunctionInfo, CompileError> {
+        let Some((name, _)) = declarator.required_name() else {
+            return Err(CompileError::new("function declaration requires a name"));
+        };
+        let function_ty = self.common_c_type_from_parts(base, declarator)?;
+        let TypeDef::Function { ret, params } = self
+            .type_context
+            .def(function_ty)
+            .map_err(type_context_error)?
+            .clone()
+        else {
+            return Err(CompileError::new(
+                "function definition requires function type",
+            ));
+        };
+        let ret = self.legacy_return_type(ret)?;
+        let param_ids = match params {
+            FunctionParams::Unspecified => Vec::new(),
+            FunctionParams::Prototype { params, variadic } => {
+                if variadic {
+                    return Err(CompileError::new(
+                        "variadic function definition is not supported",
+                    ));
+                }
+                params
+            }
+        };
+        let params = self.common_c_function_params(declarator)?;
+        if params.len() != param_ids.len() {
+            return Err(CompileError::new(
+                "function definition parameter type/name count mismatch",
+            ));
+        }
+        let mut param_infos = Vec::new();
+        let mut signature_params = Vec::new();
+        for (param, ty) in params.into_iter().zip(param_ids) {
+            let sig = self.legacy_param_sig(ty)?;
+            signature_params.push(sig.clone());
+            if let Some((name, _)) = param.declarator.required_name() {
+                param_infos.push(CommonCParamInfo {
+                    name: name.to_string(),
+                    sig,
+                });
+            } else if require_parameter_names {
+                return Err(CompileError::new(
+                    "function definition parameter requires a name",
+                ));
+            }
+        }
+        let signature = FunctionSig {
+            ret,
+            params: signature_params,
+        };
+        Ok(CommonCFunctionInfo {
+            name: name.to_string(),
+            signature,
+            params: param_infos,
+        })
+    }
+
+    fn common_c_function_params(
+        &self,
+        declarator: &ast::CommonCDeclarator,
+    ) -> Result<Vec<ast::CommonCParam>, CompileError> {
+        match declarator {
+            ast::CommonCDeclarator::Function {
+                declarator: inner,
+                params,
+                ..
+            } if !self.common_c_name_path_has_object_derived(inner) => match params {
+                ast::CommonCFunctionParams::Unspecified => Ok(Vec::new()),
+                ast::CommonCFunctionParams::Prototype(params) => Ok(params.clone()),
+            },
+            ast::CommonCDeclarator::Pointer {
+                declarator: inner, ..
+            }
+            | ast::CommonCDeclarator::Array {
+                declarator: inner, ..
+            } => self.common_c_function_params(inner),
+            ast::CommonCDeclarator::Function {
+                declarator: inner, ..
+            } => self.common_c_function_params(inner),
+            ast::CommonCDeclarator::Abstract { .. } | ast::CommonCDeclarator::Identifier { .. } => {
+                Err(CompileError::new(
+                    "function declaration requires function declarator",
+                ))
+            }
+        }
+    }
+
+    fn common_c_name_path_has_object_derived(&self, declarator: &ast::CommonCDeclarator) -> bool {
+        match declarator {
+            ast::CommonCDeclarator::Pointer { .. } | ast::CommonCDeclarator::Array { .. } => true,
+            ast::CommonCDeclarator::Function {
+                declarator: inner, ..
+            } => self.common_c_name_path_has_object_derived(inner),
+            ast::CommonCDeclarator::Abstract { .. } | ast::CommonCDeclarator::Identifier { .. } => {
+                false
+            }
+        }
     }
 
     fn collect_global_decls(&mut self, program: &ast::Program) -> Result<(), CompileError> {
         for item in &program.items {
             let ast::Item::Decl(decl) = item else {
+                if let ast::Item::CommonCDecl(decl) = item {
+                    self.build_global_common_c_decl(decl)?;
+                }
                 continue;
             };
             self.build_global_decl(decl)?;
@@ -129,24 +326,48 @@ impl HirBuilder {
 
     fn build_function_bodies(&mut self, program: &ast::Program) -> Result<(), CompileError> {
         for item in &program.items {
-            let ast::Item::Function(function) = item else {
-                continue;
-            };
-            let symbol = self
-                .scopes
-                .resolve(&function.name)
-                .ok_or_else(|| CompileError::new("internal error: missing function symbol"))?;
-            self.return_ty = HirType::from_ast(function.ret);
-            self.scopes.push();
-            let params = self.build_params(&function.params)?;
-            let body = self.build_block(&function.body)?;
-            self.scopes.pop();
-            self.functions.push(HirFunction {
-                symbol,
-                ret: HirType::from_ast(function.ret),
-                params,
-                body,
-            });
+            match item {
+                ast::Item::Function(function) => {
+                    let symbol = self.scopes.resolve(&function.name).ok_or_else(|| {
+                        CompileError::new("internal error: missing function symbol")
+                    })?;
+                    self.return_ty = HirType::from_ast(function.ret);
+                    self.scopes.push();
+                    self.typedef_scopes.push(BTreeMap::new());
+                    let params = self.build_params(&function.params)?;
+                    let body = self.build_block_in_current_scope(&function.body)?;
+                    self.typedef_scopes.pop();
+                    self.scopes.pop();
+                    self.functions.push(HirFunction {
+                        symbol,
+                        ret: HirType::from_ast(function.ret),
+                        params,
+                        body,
+                    });
+                }
+                ast::Item::CommonCFunction(function) => {
+                    let info = self.common_c_function_info(function)?;
+                    let symbol = self.scopes.resolve(&info.name).ok_or_else(|| {
+                        CompileError::new("internal error: missing function symbol")
+                    })?;
+                    self.return_ty = info.signature.ret;
+                    self.scopes.push();
+                    self.typedef_scopes.push(BTreeMap::new());
+                    let params = self.build_common_c_params(&info.params)?;
+                    let body = self.build_block_in_current_scope(&function.body)?;
+                    self.typedef_scopes.pop();
+                    self.scopes.pop();
+                    self.functions.push(HirFunction {
+                        symbol,
+                        ret: info.signature.ret,
+                        params,
+                        body,
+                    });
+                }
+                ast::Item::Decl(_)
+                | ast::Item::CommonCDecl(_)
+                | ast::Item::CommonCFunctionDecl(_) => {}
+            }
         }
         Ok(())
     }
@@ -189,6 +410,105 @@ impl HirBuilder {
             out.push(HirParam { symbol });
         }
         Ok(out)
+    }
+
+    fn build_common_c_params(
+        &mut self,
+        params: &[CommonCParamInfo],
+    ) -> Result<Vec<HirParam>, CompileError> {
+        let mut out = Vec::new();
+        for param in params {
+            let symbol = self.declare_symbol(SymbolSpec {
+                name: param.name.clone(),
+                kind: SymbolKind::Param,
+                ty: param.sig.ty,
+                array: param.sig.array.clone(),
+                is_const: false,
+                const_value: None,
+                signature: None,
+            })?;
+            out.push(HirParam { symbol });
+        }
+        Ok(out)
+    }
+
+    fn legacy_return_type(&self, ty: TypeId) -> Result<HirType, CompileError> {
+        match self.type_context.def(ty).map_err(type_context_error)? {
+            TypeDef::Void => Ok(HirType::Void),
+            TypeDef::I32 => Ok(HirType::I32),
+            TypeDef::F32 => Ok(HirType::F32),
+            _ => Err(CompileError::new(format!(
+                "CommonC function return type '{}' cannot be lowered to the legacy HIR",
+                self.type_context.display(ty)
+            ))),
+        }
+    }
+
+    fn legacy_param_sig(&self, ty: TypeId) -> Result<ParamSig, CompileError> {
+        match self.type_context.def(ty).map_err(type_context_error)? {
+            TypeDef::I32 => Ok(ParamSig::scalar(HirType::I32)),
+            TypeDef::F32 => Ok(ParamSig::scalar(HirType::F32)),
+            TypeDef::Pointer(pointee) => match self
+                .type_context
+                .def(*pointee)
+                .map_err(type_context_error)?
+            {
+                TypeDef::I32 => Ok(ParamSig {
+                    ty: HirType::Pointer {
+                        pointee: ScalarType::I32,
+                    },
+                    array: None,
+                }),
+                TypeDef::F32 => Ok(ParamSig {
+                    ty: HirType::Pointer {
+                        pointee: ScalarType::F32,
+                    },
+                    array: None,
+                }),
+                TypeDef::Array { .. } => {
+                    let (scalar, dims) = self.array_scalar_dims(*pointee)?;
+                    Ok(ParamSig::array(scalar, dims))
+                }
+                _ => Err(CompileError::new(format!(
+                    "CommonC parameter type '{}' cannot be lowered to the legacy HIR",
+                    self.type_context.display(ty)
+                ))),
+            },
+            _ => Err(CompileError::new(format!(
+                "CommonC parameter type '{}' cannot be lowered to the legacy HIR",
+                self.type_context.display(ty)
+            ))),
+        }
+    }
+
+    fn legacy_function_signature_from_type(&self, ty: TypeId) -> Result<FunctionSig, CompileError> {
+        let TypeDef::Function { ret, params } = self
+            .type_context
+            .def(ty)
+            .map_err(type_context_error)?
+            .clone()
+        else {
+            return Err(CompileError::new(format!(
+                "CommonC type '{}' is not a function type",
+                self.type_context.display(ty)
+            )));
+        };
+        let ret = self.legacy_return_type(ret)?;
+        let params = match params {
+            FunctionParams::Unspecified => Vec::new(),
+            FunctionParams::Prototype { params, variadic } => {
+                if variadic {
+                    return Err(CompileError::new(
+                        "variadic function declaration is not supported by the legacy HIR",
+                    ));
+                }
+                params
+                    .into_iter()
+                    .map(|param| self.legacy_param_sig(param))
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+        };
+        Ok(FunctionSig { ret, params })
     }
 
     fn build_global_decl(&mut self, decl: &ast::Decl) -> Result<(), CompileError> {
@@ -240,9 +560,30 @@ impl HirBuilder {
     }
 
     fn build_block(&mut self, block: &ast::Block) -> Result<HirBlock, CompileError> {
-        self.scopes.push();
+        self.build_block_with_scope(block, true)
+    }
+
+    fn build_block_in_current_scope(
+        &mut self,
+        block: &ast::Block,
+    ) -> Result<HirBlock, CompileError> {
+        self.build_block_with_scope(block, false)
+    }
+
+    fn build_block_with_scope(
+        &mut self,
+        block: &ast::Block,
+        scoped: bool,
+    ) -> Result<HirBlock, CompileError> {
+        if scoped {
+            self.scopes.push();
+            self.typedef_scopes.push(BTreeMap::new());
+        }
         let block = self.build_block_items(&block.items)?;
-        self.scopes.pop();
+        if scoped {
+            self.typedef_scopes.pop();
+            self.scopes.pop();
+        }
         Ok(block)
     }
 
@@ -255,6 +596,11 @@ impl HirBuilder {
             match item {
                 ast::BlockItem::Decl(decl) => {
                     for decl in self.build_local_decl(decl)? {
+                        items.push(HirBlockItem::Decl(decl));
+                    }
+                }
+                ast::BlockItem::CommonCDecl(decl) => {
+                    for decl in self.build_local_common_c_decl(decl)? {
                         items.push(HirBlockItem::Decl(decl));
                     }
                 }
@@ -312,6 +658,412 @@ impl HirBuilder {
             out.push(HirDecl { symbol, init });
         }
         Ok(out)
+    }
+
+    fn build_global_common_c_decl(&mut self, decl: &ast::CommonCDecl) -> Result<(), CompileError> {
+        for init_decl in &decl.declarators {
+            let ty = self.common_c_decl_type(decl, &init_decl.declarator)?;
+            if decl.storage == Some(ast::CommonCStorage::Typedef) {
+                let Some((name, span)) = init_decl.declarator.required_name() else {
+                    return Err(CompileError::new(
+                        "typedef declaration requires a declarator name",
+                    ));
+                };
+                self.declare_typedef(name.to_string(), ty, span)?;
+                continue;
+            }
+            let Some((name, _)) = init_decl.declarator.required_name() else {
+                return Err(CompileError::new(
+                    "CommonC object declaration requires a declarator name",
+                ));
+            };
+            if matches!(
+                self.type_context.def(ty).map_err(type_context_error)?,
+                TypeDef::Function { .. }
+            ) {
+                if init_decl.init.is_some() {
+                    return Err(CompileError::new(
+                        "function declaration cannot have initializer",
+                    ));
+                }
+                let signature = self.legacy_function_signature_from_type(ty)?;
+                self.declare_common_c_function_signature(name, signature)?;
+                continue;
+            }
+            let (hir_ty, array) = self.legacy_object_from_type(ty)?;
+            let scalar = self.scalar_from_object(hir_ty, array.as_ref())?;
+            let dims = array
+                .as_ref()
+                .map(|array| array.dims.clone())
+                .unwrap_or_default();
+            let symbol = self.declare_symbol(SymbolSpec {
+                name: name.to_string(),
+                kind: SymbolKind::GlobalObject,
+                ty: hir_ty,
+                array: array.clone(),
+                is_const: false,
+                const_value: None,
+                signature: None,
+            })?;
+            let init = if dims.is_empty() {
+                match &init_decl.init {
+                    Some(init) => GlobalInit::ConstWords(vec![
+                        self.eval_const_init_scalar(init, scalar)?.to_word(scalar),
+                    ]),
+                    None => GlobalInit::Zero,
+                }
+            } else {
+                match &init_decl.init {
+                    Some(init) => {
+                        GlobalInit::ConstWords(self.flatten_const_init(init, &dims, scalar)?)
+                    }
+                    None => GlobalInit::Zero,
+                }
+            };
+            self.globals.push(HirGlobal { symbol, init });
+        }
+        Ok(())
+    }
+
+    fn build_local_common_c_decl(
+        &mut self,
+        decl: &ast::CommonCDecl,
+    ) -> Result<Vec<HirDecl>, CompileError> {
+        let mut out = Vec::new();
+        for init_decl in &decl.declarators {
+            let ty = self.common_c_decl_type(decl, &init_decl.declarator)?;
+            if decl.storage == Some(ast::CommonCStorage::Typedef) {
+                let Some((name, span)) = init_decl.declarator.required_name() else {
+                    return Err(CompileError::new(
+                        "typedef declaration requires a declarator name",
+                    ));
+                };
+                self.declare_typedef(name.to_string(), ty, span)?;
+                continue;
+            }
+            let Some((name, _)) = init_decl.declarator.required_name() else {
+                return Err(CompileError::new(
+                    "CommonC object declaration requires a declarator name",
+                ));
+            };
+            let (hir_ty, array) = self.legacy_object_from_type(ty)?;
+            let scalar = self.scalar_from_object(hir_ty, array.as_ref())?;
+            let dims = array
+                .as_ref()
+                .map(|array| array.dims.clone())
+                .unwrap_or_default();
+            let symbol = self.declare_symbol(SymbolSpec {
+                name: name.to_string(),
+                kind: SymbolKind::LocalObject,
+                ty: hir_ty,
+                array: array.clone(),
+                is_const: false,
+                const_value: None,
+                signature: None,
+            })?;
+            let init = match (&init_decl.init, dims.is_empty()) {
+                (Some(init), true) => Some(HirInit::Scalar(self.build_init_scalar(init, scalar)?)),
+                (Some(init), false) => Some(HirInit::Aggregate(
+                    self.normalize_runtime_init(init, &dims, scalar)?,
+                )),
+                (None, _) => None,
+            };
+            out.push(HirDecl { symbol, init });
+        }
+        Ok(out)
+    }
+
+    fn common_c_decl_type(
+        &mut self,
+        decl: &ast::CommonCDecl,
+        declarator: &ast::CommonCDeclarator,
+    ) -> Result<TypeId, CompileError> {
+        self.common_c_type_from_parts(&decl.base, declarator)
+    }
+
+    fn common_c_type_from_parts(
+        &mut self,
+        base_spec: &ast::CommonCTypeSpec,
+        declarator: &ast::CommonCDeclarator,
+    ) -> Result<TypeId, CompileError> {
+        let base = self.common_c_base_type_id(base_spec)?;
+        let ty = self.fold_common_c_declarator_type(declarator, base)?;
+        if self.type_contains_function_pointer(ty)?
+            && !self
+                .common_c_features
+                .contains(CommonCFeature::FunctionPointers)
+        {
+            return Err(CompileError::new(
+                "function pointer declarator requires CommonC feature 'function-pointers'",
+            ));
+        }
+        Ok(ty)
+    }
+
+    fn common_c_base_type_id(&self, base: &ast::CommonCTypeSpec) -> Result<TypeId, CompileError> {
+        match base {
+            ast::CommonCTypeSpec::Builtin(ast::Type::Void) => Ok(self.type_context.void()),
+            ast::CommonCTypeSpec::Builtin(ast::Type::Int) => Ok(self.type_context.i32()),
+            ast::CommonCTypeSpec::Builtin(ast::Type::Float) => Ok(self.type_context.f32()),
+            ast::CommonCTypeSpec::TypedefName(name) => self
+                .lookup_typedef(name)
+                .ok_or_else(|| CompileError::new(format!("unknown typedef name '{name}'"))),
+        }
+    }
+
+    fn fold_common_c_declarator_type(
+        &mut self,
+        declarator: &ast::CommonCDeclarator,
+        base: TypeId,
+    ) -> Result<TypeId, CompileError> {
+        match declarator {
+            ast::CommonCDeclarator::Abstract { .. } => Ok(base),
+            ast::CommonCDeclarator::Identifier { .. } => Ok(base),
+            ast::CommonCDeclarator::Pointer { declarator, .. } => {
+                let pointee = self
+                    .type_context
+                    .pointer_to(base)
+                    .map_err(type_context_error)?;
+                self.fold_common_c_declarator_type(declarator, pointee)
+            }
+            ast::CommonCDeclarator::Array {
+                declarator, len, ..
+            } => {
+                match self.type_context.def(base).map_err(type_context_error)? {
+                    TypeDef::Void => {
+                        return Err(CompileError::new(
+                            "array cannot have element type void in CommonC",
+                        ));
+                    }
+                    TypeDef::Function { .. } => {
+                        return Err(CompileError::new(
+                            "array cannot have function element type in CommonC",
+                        ));
+                    }
+                    _ => {}
+                }
+                let element = if let Some(len) = len {
+                    let len = self.eval_const_dim(len)?;
+                    self.type_context
+                        .array_of(base, len as u64)
+                        .map_err(type_context_error)?
+                } else {
+                    self.type_context
+                        .incomplete_array_of(base)
+                        .map_err(type_context_error)?
+                };
+                self.fold_common_c_declarator_type(declarator, element)
+            }
+            ast::CommonCDeclarator::Function {
+                declarator,
+                params,
+                variadic,
+                ..
+            } => {
+                match self.type_context.def(base).map_err(type_context_error)? {
+                    TypeDef::Array { .. } => {
+                        return Err(CompileError::new(
+                            "function cannot return array type in CommonC",
+                        ));
+                    }
+                    TypeDef::Function { .. } => {
+                        return Err(CompileError::new(
+                            "function cannot return function type in CommonC",
+                        ));
+                    }
+                    _ => {}
+                }
+                let function = match params {
+                    ast::CommonCFunctionParams::Unspecified => self
+                        .type_context
+                        .function_unspecified(base)
+                        .map_err(type_context_error)?,
+                    ast::CommonCFunctionParams::Prototype(params) => {
+                        let mut param_types = Vec::new();
+                        for (index, param) in params.iter().enumerate() {
+                            let base = self.common_c_base_type_id(&param.base)?;
+                            let is_abstract =
+                                matches!(param.declarator, ast::CommonCDeclarator::Abstract { .. });
+                            let ty = self.fold_common_c_declarator_type(&param.declarator, base)?;
+                            let ty = self.adjust_common_c_parameter_type(ty)?;
+                            if matches!(
+                                self.type_context.def(ty).map_err(type_context_error)?,
+                                TypeDef::Void
+                            ) {
+                                if is_abstract && params.len() == 1 && index == 0 && !*variadic {
+                                    continue;
+                                }
+                                if !is_abstract {
+                                    return Err(CompileError::new(
+                                        "void parameter must not declare an object",
+                                    ));
+                                }
+                                return Err(CompileError::new(
+                                    "void parameter list must contain only void",
+                                ));
+                            }
+                            param_types.push(ty);
+                        }
+                        self.type_context
+                            .intern(TypeDef::Function {
+                                ret: base,
+                                params: FunctionParams::Prototype {
+                                    params: param_types,
+                                    variadic: *variadic,
+                                },
+                            })
+                            .map_err(type_context_error)?
+                    }
+                };
+                self.fold_common_c_declarator_type(declarator, function)
+            }
+        }
+    }
+
+    fn legacy_object_from_type(
+        &self,
+        ty: TypeId,
+    ) -> Result<(HirType, Option<ArrayType>), CompileError> {
+        match self.type_context.def(ty).map_err(type_context_error)? {
+            TypeDef::I32 => Ok((HirType::I32, None)),
+            TypeDef::F32 => Ok((HirType::F32, None)),
+            TypeDef::Array { .. } => {
+                let (scalar, dims) = self.array_scalar_dims(ty)?;
+                Ok((scalar.as_hir_type(), Some(ArrayType::new(scalar, dims))))
+            }
+            TypeDef::Void => Err(CompileError::new("object cannot have type void in CommonC")),
+            TypeDef::Pointer(_) | TypeDef::Function { .. } => Err(CompileError::new(format!(
+                "CommonC type '{}' cannot be lowered to the legacy scalar/array HIR",
+                self.type_context.display(ty)
+            ))),
+        }
+    }
+
+    fn adjust_common_c_parameter_type(&mut self, ty: TypeId) -> Result<TypeId, CompileError> {
+        match self.type_context.def(ty).map_err(type_context_error)? {
+            TypeDef::Array { element, .. } => self
+                .type_context
+                .pointer_to(*element)
+                .map_err(type_context_error),
+            TypeDef::Function { .. } => {
+                self.type_context.pointer_to(ty).map_err(type_context_error)
+            }
+            _ => Ok(ty),
+        }
+    }
+
+    fn type_contains_function_pointer(&self, ty: TypeId) -> Result<bool, CompileError> {
+        match self.type_context.def(ty).map_err(type_context_error)? {
+            TypeDef::Pointer(pointee) => {
+                if matches!(
+                    self.type_context
+                        .def(*pointee)
+                        .map_err(type_context_error)?,
+                    TypeDef::Function { .. }
+                ) {
+                    return Ok(true);
+                }
+                self.type_contains_function_pointer(*pointee)
+            }
+            TypeDef::Array { element, .. } => self.type_contains_function_pointer(*element),
+            TypeDef::Function { ret, params } => {
+                if self.type_contains_function_pointer(*ret)? {
+                    return Ok(true);
+                }
+                match params {
+                    FunctionParams::Unspecified => Ok(false),
+                    FunctionParams::Prototype { params, .. } => {
+                        for param in params {
+                            if self.type_contains_function_pointer(*param)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                }
+            }
+            TypeDef::Void | TypeDef::I32 | TypeDef::F32 => Ok(false),
+        }
+    }
+
+    fn array_scalar_dims(&self, ty: TypeId) -> Result<(ScalarType, Vec<usize>), CompileError> {
+        let mut dims = Vec::new();
+        let mut current = ty;
+        loop {
+            match self.type_context.def(current).map_err(type_context_error)? {
+                TypeDef::Array { element, len } => {
+                    let crate::hir::type_context::ArrayLen::Constant(len) = len else {
+                        return Err(CompileError::new(format!(
+                            "CommonC incomplete array type '{}' cannot be lowered to HIR object",
+                            self.type_context.display(ty)
+                        )));
+                    };
+                    let len = usize::try_from(*len)
+                        .map_err(|_| CompileError::new("array dimension overflows usize"))?;
+                    dims.push(len);
+                    current = *element;
+                }
+                TypeDef::I32 => return Ok((ScalarType::I32, dims)),
+                TypeDef::F32 => return Ok((ScalarType::F32, dims)),
+                _ => {
+                    return Err(CompileError::new(format!(
+                        "CommonC type '{}' cannot be lowered to the legacy scalar/array HIR",
+                        self.type_context.display(ty)
+                    )));
+                }
+            }
+        }
+    }
+
+    fn scalar_from_object(
+        &self,
+        ty: HirType,
+        array: Option<&ArrayType>,
+    ) -> Result<ScalarType, CompileError> {
+        if let Some(array) = array {
+            return Ok(array.element);
+        }
+        ty.scalar()
+            .ok_or_else(|| CompileError::new("CommonC object is not a scalar or scalar array"))
+    }
+
+    fn declare_typedef(
+        &mut self,
+        name: String,
+        ty: TypeId,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        let Some(scope) = self.typedef_scopes.last_mut() else {
+            return Err(CompileError::new("internal error: missing typedef scope"));
+        };
+        if self.scopes.contains_current(&name) {
+            return Err(CompileError::at(
+                span,
+                format!("duplicate definition of '{name}'"),
+            ));
+        }
+        if let Some(existing) = scope.get(&name).copied() {
+            if existing == ty {
+                return Ok(());
+            }
+            return Err(CompileError::at(
+                span,
+                format!(
+                    "incompatible typedef redefinition of '{name}': '{}' vs '{}'",
+                    self.type_context.display(existing),
+                    self.type_context.display(ty)
+                ),
+            ));
+        }
+        scope.insert(name, ty);
+        Ok(())
+    }
+
+    fn lookup_typedef(&self, name: &str) -> Option<TypeId> {
+        self.typedef_scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).copied())
     }
 
     fn build_stmt(&mut self, stmt: &ast::Stmt) -> Result<HirStmt, CompileError> {
@@ -395,8 +1147,12 @@ impl HirBuilder {
         body: &ast::Stmt,
     ) -> Result<HirStmt, CompileError> {
         self.scopes.push();
+        self.typedef_scopes.push(BTreeMap::new());
         let init = match init {
             Some(ast::ForInit::Decl(decl)) => Some(HirForInit::Decls(self.build_local_decl(decl)?)),
+            Some(ast::ForInit::CommonCDecl(decl)) => {
+                Some(HirForInit::Decls(self.build_local_common_c_decl(decl)?))
+            }
             Some(ast::ForInit::Expr(expr)) => Some(HirForInit::Expr(self.build_expr(expr)?)),
             None => None,
         };
@@ -407,6 +1163,7 @@ impl HirBuilder {
         let body = self.build_stmt(body)?;
         self.loop_depth -= 1;
         self.break_depth -= 1;
+        self.typedef_scopes.pop();
         self.scopes.pop();
         Ok(HirStmt::For {
             init,
@@ -430,6 +1187,7 @@ impl HirBuilder {
         }
 
         self.scopes.push();
+        self.typedef_scopes.push(BTreeMap::new());
         self.break_depth += 1;
         let prologue = self.build_block_items(prologue)?;
         let mut seen_cases = BTreeSet::new();
@@ -467,6 +1225,7 @@ impl HirBuilder {
             });
         }
         self.break_depth -= 1;
+        self.typedef_scopes.pop();
         self.scopes.pop();
         Ok(HirStmt::Switch {
             discr,
@@ -998,20 +1757,112 @@ impl HirBuilder {
     }
 
     fn declare_symbol(&mut self, spec: SymbolSpec) -> Result<SymbolId, CompileError> {
-        if self.scopes.contains_current(&spec.name) {
+        if self.scopes.contains_current(&spec.name)
+            || self
+                .typedef_scopes
+                .last()
+                .is_some_and(|scope| scope.contains_key(&spec.name))
+        {
             return Err(CompileError::new(format!(
                 "duplicate definition of '{}'",
                 spec.name
             )));
         }
+        let type_id = self.type_id_for_symbol(&spec)?;
         let mut symbol = empty_symbol(spec.name.clone(), spec.kind, spec.ty);
         symbol.array = spec.array;
         symbol.is_const = spec.is_const;
         symbol.const_value = spec.const_value;
         symbol.signature = spec.signature;
         let id = self.symbols.alloc(symbol);
+        self.symbol_types.insert(id, type_id);
         self.scopes.insert(spec.name, id)?;
         Ok(id)
+    }
+
+    fn type_id_for_symbol(&mut self, spec: &SymbolSpec) -> Result<TypeId, CompileError> {
+        if let Some(signature) = &spec.signature {
+            return self.function_type_id(signature);
+        }
+        if spec.kind == SymbolKind::Param {
+            if let Some(array) = &spec.array {
+                let element = self.scalar_type_id(array.element);
+                let pointee = self.array_type_id(element, &array.dims)?;
+                return self
+                    .type_context
+                    .pointer_to(pointee)
+                    .map_err(type_context_error);
+            }
+        }
+        self.object_type_id(spec.ty, spec.array.as_ref())
+    }
+
+    fn function_type_id(&mut self, signature: &FunctionSig) -> Result<TypeId, CompileError> {
+        let ret = self.hir_type_id(signature.ret)?;
+        let params = signature
+            .params
+            .iter()
+            .map(|param| self.param_type_id(param))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.type_context
+            .function(ret, params)
+            .map_err(type_context_error)
+    }
+
+    fn param_type_id(&mut self, param: &ParamSig) -> Result<TypeId, CompileError> {
+        if let Some(array) = &param.array {
+            let element = self.scalar_type_id(array.element);
+            let pointee = self.array_type_id(element, &array.dims)?;
+            return self
+                .type_context
+                .pointer_to(pointee)
+                .map_err(type_context_error);
+        }
+        self.hir_type_id(param.ty)
+    }
+
+    fn object_type_id(
+        &mut self,
+        ty: HirType,
+        array: Option<&ArrayType>,
+    ) -> Result<TypeId, CompileError> {
+        if let Some(array) = array {
+            let element = self.scalar_type_id(array.element);
+            return self.array_type_id(element, &array.dims);
+        }
+        self.hir_type_id(ty)
+    }
+
+    fn hir_type_id(&mut self, ty: HirType) -> Result<TypeId, CompileError> {
+        match ty {
+            HirType::Void => Ok(self.type_context.void()),
+            HirType::I32 => Ok(self.type_context.i32()),
+            HirType::F32 => Ok(self.type_context.f32()),
+            HirType::Pointer { pointee } => {
+                let pointee = self.scalar_type_id(pointee);
+                self.type_context
+                    .pointer_to(pointee)
+                    .map_err(type_context_error)
+            }
+        }
+    }
+
+    fn scalar_type_id(&self, ty: ScalarType) -> TypeId {
+        match ty {
+            ScalarType::I32 => self.type_context.i32(),
+            ScalarType::F32 => self.type_context.f32(),
+        }
+    }
+
+    fn array_type_id(&mut self, element: TypeId, dims: &[usize]) -> Result<TypeId, CompileError> {
+        let mut ty = element;
+        for len in dims.iter().rev() {
+            ty = self
+                .type_context
+                .array_of(ty, *len as u64)
+                .map_err(type_context_error)?;
+        }
+        Ok(ty)
     }
 
     fn symbol(&self, id: SymbolId) -> Result<&Symbol, CompileError> {
@@ -1413,8 +2264,23 @@ struct SymbolSpec {
     signature: Option<FunctionSig>,
 }
 
+struct CommonCFunctionInfo {
+    name: String,
+    signature: FunctionSig,
+    params: Vec<CommonCParamInfo>,
+}
+
+struct CommonCParamInfo {
+    name: String,
+    sig: ParamSig,
+}
+
 fn nested_init_dims(dims: &[usize]) -> &[usize] {
     if dims.is_empty() { dims } else { &dims[1..] }
+}
+
+fn type_context_error(error: TypeContextError) -> CompileError {
+    CompileError::new(format!("internal error: invalid HIR type context: {error}"))
 }
 
 fn map_binary_op(op: ast::BinaryOp) -> HirBinaryOp {

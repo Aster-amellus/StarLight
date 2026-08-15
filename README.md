@@ -12,6 +12,7 @@ compiler testcase.sy --emit-mir -o testcase.mir
 compiler testcase.sy --emit-ssa -o testcase.ssa
 compiler testcase.sy --emit-lir -o testcase.lir
 compiler testcase.c --language-profile common-c -S -o testcase.s
+compiler testcase.c --language-profile common-c --common-c-features typedefs -S -o testcase.s
 ```
 
 The implementation focuses on a correct, reviewable baseline:
@@ -35,6 +36,9 @@ Current backend coverage:
   compatibility syntax implemented by the shared parser, including `for`
   declarations, `do while`, `switch`, bitwise operators, compound assignments,
   ternary expressions, and prefix/postfix `++`/`--`;
+- `--common-c-features <csv|types|all>`: enable individually gated CommonC
+  type extensions. The set is empty by default and requires
+  `--language-profile common-c`;
 - supported: integer and float globals, local variables, constants, arrays,
   functions, calls, control flow, short-circuit logic, `starttime`/`stoptime`
   lowering, SysY runtime I/O calls, and RV64GC assembly accepted by
@@ -106,6 +110,7 @@ compiler testcase.sy --emit-lir -O1 -o testcase.lir --verify-lir
 compiler testcase.sy -S -O1 -o testcase.s --dump-before simplify-cfg --dump-after simplify-cfg
 compiler testcase.sy -S -O1 -o testcase.s --print-pass-stats --time-passes
 compiler testcase.c -S -o testcase.s --language-profile common-c
+compiler testcase.c -S -o testcase.s --language-profile common-c --common-c-features typedefs
 ```
 
 These flags enable verification or print diagnostics to stderr. They do not change the output file.

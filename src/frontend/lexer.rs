@@ -14,6 +14,7 @@ pub enum TokenKind {
     Float(String),
     String(String),
     Const,
+    Typedef,
     IntKw,
     FloatKw,
     Void,
@@ -63,6 +64,7 @@ pub enum TokenKind {
     Assign,
     Question,
     Colon,
+    DotDotDot,
     Comma,
     Semi,
     LParen,
@@ -130,6 +132,7 @@ impl<'a> Lexer<'a> {
             let text = self.take_while(is_ident_continue);
             let kind = match text {
                 "const" => TokenKind::Const,
+                "typedef" if self.profile.supports_common_c() => TokenKind::Typedef,
                 "int" => TokenKind::IntKw,
                 "float" => TokenKind::FloatKw,
                 "void" => TokenKind::Void,
@@ -149,7 +152,9 @@ impl<'a> Lexer<'a> {
             return Ok(self.token(kind, start, line, column));
         }
 
-        if ch.is_ascii_digit() || ch == b'.' {
+        if ch.is_ascii_digit()
+            || (ch == b'.' && self.peek_n(1).is_some_and(|next| next.is_ascii_digit()))
+        {
             return self.lex_number(start, line, column);
         }
 
@@ -203,6 +208,7 @@ impl<'a> Lexer<'a> {
             b'>' => TokenKind::Gt,
             b'?' => TokenKind::Question,
             b':' => TokenKind::Colon,
+            b'.' if self.eat_byte(b'.') && self.eat_byte(b'.') => TokenKind::DotDotDot,
             b',' => TokenKind::Comma,
             b';' => TokenKind::Semi,
             b'(' => TokenKind::LParen,
