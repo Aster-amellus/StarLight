@@ -3572,18 +3572,18 @@ fn eval_enum_const_binary(op: ast::BinaryOp, lhs: i128, rhs: i128) -> Result<i12
                     "shift count in constant expression must be between 0 and 31",
                 ));
             }
-            let lhs = i32::try_from(lhs).map_err(|_| {
-                CompileError::new("enum value exceeds the current signed int ABI range")
-            })?;
             let shift = u32::try_from(rhs).map_err(|_| {
                 CompileError::new("shift count in constant expression must be between 0 and 31")
             })?;
             let value = if op == ast::BinaryOp::Shl {
                 lhs.checked_shl(shift).ok_or_else(enum_const_overflow)?
             } else {
-                lhs.checked_shr(shift).ok_or_else(enum_const_overflow)?
+                let lhs = i32::try_from(lhs).map_err(|_| {
+                    CompileError::new("enum value exceeds the current signed int ABI range")
+                })?;
+                i128::from(lhs.checked_shr(shift).ok_or_else(enum_const_overflow)?)
             };
-            Ok(i128::from(value))
+            Ok(value)
         }
     }
 }

@@ -372,9 +372,24 @@ fn explicit_enum_values_are_checked_before_storing_current_int_abi() {
         "enum E { A = 2147483648 }; int main(void) { return 0; }",
         "enum E { A = -2147483649 }; int main(void) { return 0; }",
         "enum E { A = 2147483647 + 1 }; int main(void) { return 0; }",
+        "enum E { A = 1 << 31 }; int main(void) { return 0; }",
     ] {
         let error = error_string(build_typed_hir_with_config(source, records_config()));
         assert!(error.contains("signed int ABI range"), "{error}");
+    }
+
+    build_typed_hir_with_config(
+        "enum E { A = 1 << 30 }; int main(void) { return A == 1073741824; }",
+        records_config(),
+    )
+    .unwrap();
+
+    for source in [
+        "enum E { A = 1 << -1 }; int main(void) { return 0; }",
+        "enum E { A = 1 << 32 }; int main(void) { return 0; }",
+    ] {
+        let error = error_string(build_typed_hir_with_config(source, records_config()));
+        assert!(error.contains("between 0 and 31"), "{error}");
     }
 }
 
