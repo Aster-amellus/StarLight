@@ -14,6 +14,7 @@ mod recursive_region;
 pub mod scev;
 mod small_object_values;
 pub mod value_stability;
+pub mod vector_ir;
 pub mod vector_lowering;
 pub mod vector_plan;
 
@@ -27,6 +28,11 @@ pub(crate) use function_memory_summary::FunctionMemorySummaryAnalysis;
 pub use loop_nest::{LoopId, LoopNestAnalysis, LoopNestNode};
 pub(crate) use recursive_region::{RecursiveCallSite, RecursiveRegionSummary};
 pub(crate) use small_object_values::{SmallObjectValueAnalysis, SmallObjectValueQuery};
+pub use vector_ir::{
+    VirCost, VirExecutablePlan, VirFunctionPlan, VirNode, VirNodeKind, VirProducer,
+    VirRejectReason, VirStore, VirStoreKind, VirTail, VirValueId, VirVectorLength,
+    admitted_vir_cost, build_slp_vir_slices, estimate_vir_cost, legalize_vir_plan, verify_vir_plan,
+};
 pub use vector_lowering::{
     VectorBinaryOp, VectorLoweringNode, VectorLoweringNodeId, VectorLoweringNodeKind,
     VectorLoweringPlan, VectorLoweringRegion, VectorLoweringRejectReason, VectorLoweringStore,

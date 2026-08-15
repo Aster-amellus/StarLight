@@ -10,6 +10,7 @@ use crate::lir::{
 };
 use crate::mir::analysis::{
     VectorBinaryOp, VectorLoweringNodeId, VectorLoweringNodeKind, VectorLoweringPlan,
+    VirFunctionPlan, admitted_vir_cost, estimate_vir_cost, legalize_vir_plan,
 };
 use crate::mir::{BasicBlockId, LocalId, MirBinaryOp, MirType, Operand, Place};
 
@@ -100,6 +101,7 @@ pub fn emit_program_with_vector_plans(
     }
 
     validate_rvv10_target(target)?;
+    validate_vir_plans(target, plans)?;
     validate_plan_capabilities(target, plans)?;
 
     let mut rejection = None;
@@ -160,6 +162,31 @@ pub fn emit_program_with_vector_plans(
         })?,
         stats,
     })
+}
+
+fn validate_vir_plans(
+    target: &ExecutableSpec,
+    plans: &[VectorLoweringPlan],
+) -> Result<(), CompileError> {
+    for plan in plans {
+        let vir = VirFunctionPlan::from_loop_lowering_plan(plan);
+        let executable = legalize_vir_plan(target, &vir).map_err(|reason| {
+            CompileError::new(format!(
+                "vector VIR legalization rejected function #{} loop {}: {reason:?}",
+                plan.function().raw(),
+                plan.loop_id()
+            ))
+        })?;
+        let cost = estimate_vir_cost(&executable);
+        if !admitted_vir_cost(cost) {
+            return Err(CompileError::new(format!(
+                "vector VIR cost rejected function #{} loop {}: {cost:?}",
+                plan.function().raw(),
+                plan.loop_id()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn patch_machine_function_with_plan(
