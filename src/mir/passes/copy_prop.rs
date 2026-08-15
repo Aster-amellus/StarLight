@@ -133,7 +133,9 @@ fn rewrite_rvalue_operands(rvalue: &mut Rvalue, copies: &BTreeMap<LocalId, Opera
             rewrite_operand(lhs, copies);
             rewrite_operand(rhs, copies);
         }
-        Rvalue::AddressOf(place) | Rvalue::Load(place) => rewrite_place_operands(place, copies),
+        Rvalue::AddressOf(place) | Rvalue::Load(place) | Rvalue::LoadPointer { place, .. } => {
+            rewrite_place_operands(place, copies)
+        }
     }
 }
 

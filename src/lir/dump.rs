@@ -283,6 +283,9 @@ fn rvalue_text(program: &LirProgram, rvalue: &LirRvalue) -> String {
         }
         LirRvalue::AddressOf(place) => format!("addr {}", place_text(program, place)),
         LirRvalue::Load(place) => format!("load {}", place_text(program, place)),
+        LirRvalue::LoadPointer { place, pointee } => {
+            format!("load_ptr.{} {}", pointee.name(), place_text(program, place))
+        }
     }
 }
 

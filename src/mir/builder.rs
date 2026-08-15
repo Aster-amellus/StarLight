@@ -799,7 +799,7 @@ impl<'a> FunctionBuilder<'a> {
                 }
             }
             PlaceType::CommonCPointer { .. } => Ok(TypedOperand {
-                operand: Operand::Copy(Box::new(place)),
+                operand: self.lower_common_c_pointer_value(hir_place, place)?,
                 ty,
             }),
             PlaceType::CommonCObject { .. } => Err(CompileError::new(
@@ -962,7 +962,7 @@ impl<'a> FunctionBuilder<'a> {
     ) -> Result<Place, CompileError> {
         let symbol = self.symbol(place.base)?.clone();
         let mut out = self.base_place(&symbol, !place.projections.is_empty())?;
-        for projection in &place.projections {
+        for (projection_index, projection) in place.projections.iter().enumerate() {
             match projection {
                 HirPlaceProjection::Index {
                     index,
@@ -1002,6 +1002,11 @@ impl<'a> FunctionBuilder<'a> {
                         stride: 1,
                         element,
                     };
+                    if projection_index + 1 < place.projections.len()
+                        && matches!(result, PlaceType::CommonCPointer { .. })
+                    {
+                        out = self.materialize_common_c_pointer_place(out)?;
+                    }
                 }
                 HirPlaceProjection::DerefField { offset, result, .. } => {
                     let element = place_type_element(result).unwrap_or(ScalarType::I32);
@@ -1019,10 +1024,51 @@ impl<'a> FunctionBuilder<'a> {
                         stride: 1,
                         element,
                     };
+                    if projection_index + 1 < place.projections.len()
+                        && matches!(result, PlaceType::CommonCPointer { .. })
+                    {
+                        out = self.materialize_common_c_pointer_place(out)?;
+                    }
                 }
             }
         }
         Ok(out)
+    }
+
+    fn lower_common_c_pointer_value(
+        &mut self,
+        hir_place: &HirPlace,
+        place: Place,
+    ) -> Result<Operand, CompileError> {
+        let symbol = self.symbol(hir_place.base)?;
+        if hir_place.projections.is_empty() && matches!(symbol.ty, HirType::Pointer { .. }) {
+            return Ok(Operand::Copy(Box::new(place)));
+        }
+        let local = self.new_temp(MirType::Pointer {
+            pointee: ScalarType::I32,
+        });
+        self.push_statement(Statement::Assign {
+            place: Place::Local(local),
+            rvalue: Rvalue::LoadPointer {
+                place,
+                pointee: ScalarType::I32,
+            },
+        })?;
+        Ok(Operand::Copy(Box::new(Place::Local(local))))
+    }
+
+    fn materialize_common_c_pointer_place(&mut self, place: Place) -> Result<Place, CompileError> {
+        let local = self.new_temp(MirType::Pointer {
+            pointee: ScalarType::I32,
+        });
+        self.push_statement(Statement::Assign {
+            place: Place::Local(local),
+            rvalue: Rvalue::LoadPointer {
+                place,
+                pointee: ScalarType::I32,
+            },
+        })?;
+        Ok(Place::Deref(local))
     }
 
     fn lower_bit_field_expr(

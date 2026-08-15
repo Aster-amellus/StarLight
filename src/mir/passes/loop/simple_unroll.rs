@@ -482,7 +482,7 @@ impl<'a> ExpansionFolder<'a> {
                 self.rewrite_operand(lhs, location);
                 self.rewrite_operand(rhs, location);
             }
-            Rvalue::AddressOf(place) | Rvalue::Load(place) => {
+            Rvalue::AddressOf(place) | Rvalue::Load(place) | Rvalue::LoadPointer { place, .. } => {
                 self.rewrite_place(place, location);
             }
         }
@@ -586,7 +586,8 @@ impl<'a> ExpansionFolder<'a> {
             | Rvalue::Unary { .. }
             | Rvalue::Binary { .. }
             | Rvalue::Cast { .. }
-            | Rvalue::Load(_) => None,
+            | Rvalue::Load(_)
+            | Rvalue::LoadPointer { .. } => None,
         }
     }
 
@@ -619,7 +620,7 @@ impl<'a> ExpansionFolder<'a> {
                 .zip(operand_const(rhs))
                 .and_then(|(lhs, rhs)| fold_binary_const(*op, lhs, rhs, *ty)),
             Rvalue::Cast { arg, to, .. } => operand_const(arg).map(|value| value.cast_to(*to)),
-            Rvalue::AddressOf(_) | Rvalue::Load(_) => None,
+            Rvalue::AddressOf(_) | Rvalue::Load(_) | Rvalue::LoadPointer { .. } => None,
         };
         if let Some(value) = value {
             *rvalue = Rvalue::Use(Operand::Const(value));
@@ -789,7 +790,8 @@ fn compute_pointer_origins(function: &MirFunction) -> Vec<Option<PointerOrigin>>
                 | Rvalue::Unary { .. }
                 | Rvalue::Binary { .. }
                 | Rvalue::Cast { .. }
-                | Rvalue::Load(_) => None,
+                | Rvalue::Load(_)
+                | Rvalue::LoadPointer { .. } => None,
             };
             if let Some(origin) = origin {
                 origins[index] = Some(origin);

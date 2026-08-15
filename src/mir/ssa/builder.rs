@@ -412,6 +412,10 @@ impl<'a> FunctionBuilder<'a> {
                 }
                 Ok(MirSsaRvalue::Load(self.rename_place(place)?))
             }
+            Rvalue::LoadPointer { place, pointee } => Ok(MirSsaRvalue::LoadPointer {
+                place: self.rename_place(place)?,
+                pointee,
+            }),
         }
     }
 

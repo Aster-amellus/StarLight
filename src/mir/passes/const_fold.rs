@@ -136,7 +136,9 @@ fn rewrite_rvalue_operands(rvalue: &mut Rvalue, consts: &[Option<ConstValue>]) {
             rewrite_operand(lhs, consts);
             rewrite_operand(rhs, consts);
         }
-        Rvalue::AddressOf(place) | Rvalue::Load(place) => rewrite_place_operands(place, consts),
+        Rvalue::AddressOf(place) | Rvalue::Load(place) | Rvalue::LoadPointer { place, .. } => {
+            rewrite_place_operands(place, consts)
+        }
     }
 }
 
@@ -176,7 +178,7 @@ fn fold_rvalue(rvalue: &Rvalue) -> Option<ConstValue> {
             fold_binary_const(*op, operand_const(lhs)?, operand_const(rhs)?, *ty)
         }
         Rvalue::Cast { arg, to, .. } => Some(operand_const(arg)?.cast_to(*to)),
-        Rvalue::AddressOf(_) | Rvalue::Load(_) => None,
+        Rvalue::AddressOf(_) | Rvalue::Load(_) | Rvalue::LoadPointer { .. } => None,
     }
 }
 
@@ -187,7 +189,8 @@ fn rvalue_const(rvalue: &Rvalue) -> Option<ConstValue> {
         | Rvalue::Binary { .. }
         | Rvalue::Cast { .. }
         | Rvalue::AddressOf(_)
-        | Rvalue::Load(_) => None,
+        | Rvalue::Load(_)
+        | Rvalue::LoadPointer { .. } => None,
     }
 }
 

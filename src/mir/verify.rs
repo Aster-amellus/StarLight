@@ -332,6 +332,10 @@ fn rvalue_type(
         Rvalue::Load(place) => Ok(scalar_mir_type(place_element_type(
             program, function, place,
         )?)),
+        Rvalue::LoadPointer { place, pointee } => {
+            let _ = place_type(program, function, place)?;
+            Ok(MirType::Pointer { pointee: *pointee })
+        }
     }
 }
 

@@ -392,7 +392,11 @@ impl<'a> LoweringBuilder<'a> {
                 let rhs = self.lower_operand(site, rhs)?;
                 self.push_node(VectorLoweringNodeKind::BinaryI32 { op, lhs, rhs })
             }
-            Rvalue::Unary { .. } | Rvalue::Cast { .. } | Rvalue::AddressOf(_) | Rvalue::Load(_) => {
+            Rvalue::Unary { .. }
+            | Rvalue::Cast { .. }
+            | Rvalue::AddressOf(_)
+            | Rvalue::Load(_)
+            | Rvalue::LoadPointer { .. } => {
                 Err(VectorLoweringRejectReason::UnsupportedRvalue { site })
             }
         }

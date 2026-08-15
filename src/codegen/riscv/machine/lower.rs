@@ -866,6 +866,9 @@ impl<'a> LowerContext<'a> {
             LirRvalue::Cast { arg, from, to } => self.lower_cast(arg, *from, *to),
             LirRvalue::AddressOf(place) => self.place_address(place),
             LirRvalue::Load(place) => self.load_place(place, expected),
+            LirRvalue::LoadPointer { place, pointee } => {
+                self.load_place(place, MirType::Pointer { pointee: *pointee })
+            }
         }
     }
 
@@ -2547,7 +2550,9 @@ fn count_rvalue_vreg_uses(rvalue: &LirRvalue, counts: &mut [usize]) {
             count_operand_vreg_uses(lhs, counts);
             count_operand_vreg_uses(rhs, counts);
         }
-        LirRvalue::AddressOf(place) | LirRvalue::Load(place) => {
+        LirRvalue::AddressOf(place)
+        | LirRvalue::Load(place)
+        | LirRvalue::LoadPointer { place, .. } => {
             count_place_address_vreg_uses(place, counts);
         }
     }

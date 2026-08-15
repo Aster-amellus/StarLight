@@ -767,7 +767,9 @@ fn validate_i32_statement(
             require_i32_operand(function, arg)
         }
         Rvalue::Load(place) => require_i32_place(function, place),
-        Rvalue::AddressOf(_) => Err(VectorPlanRejectReason::UnsupportedMemoryEffect),
+        Rvalue::AddressOf(_) | Rvalue::LoadPointer { .. } => {
+            Err(VectorPlanRejectReason::UnsupportedMemoryEffect)
+        }
     }
 }
 

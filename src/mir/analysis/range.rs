@@ -301,7 +301,9 @@ impl RangeState {
                     IntRangeFact::Unknown
                 }
             }
-            Rvalue::AddressOf(_) | Rvalue::Load(_) => IntRangeFact::Unknown,
+            Rvalue::AddressOf(_) | Rvalue::Load(_) | Rvalue::LoadPointer { .. } => {
+                IntRangeFact::Unknown
+            }
         }
     }
 
@@ -325,7 +327,8 @@ impl RangeState {
                     | Rvalue::Binary { .. }
                     | Rvalue::Cast { .. }
                     | Rvalue::AddressOf(_)
-                    | Rvalue::Load(_) => None,
+                    | Rvalue::Load(_)
+                    | Rvalue::LoadPointer { .. } => None,
                 };
                 let low_zero_bits = self.rvalue_guaranteed_low_zero_bits(rvalue);
                 let fact = self.rvalue_fact(rvalue);
@@ -335,7 +338,8 @@ impl RangeState {
                     | Rvalue::Binary { .. }
                     | Rvalue::Cast { .. }
                     | Rvalue::AddressOf(_)
-                    | Rvalue::Load(_) => fact.excludes(0),
+                    | Rvalue::Load(_)
+                    | Rvalue::LoadPointer { .. } => fact.excludes(0),
                 };
                 let boolean = self.rvalue_is_boolean(rvalue, fact);
                 self.update_place(place, fact);
@@ -510,7 +514,8 @@ impl RangeState {
             | Rvalue::Binary { .. }
             | Rvalue::Cast { .. }
             | Rvalue::AddressOf(_)
-            | Rvalue::Load(_) => 0,
+            | Rvalue::Load(_)
+            | Rvalue::LoadPointer { .. } => 0,
         }
     }
 
@@ -546,7 +551,8 @@ impl RangeState {
             | Rvalue::Binary { .. }
             | Rvalue::Cast { .. }
             | Rvalue::AddressOf(_)
-            | Rvalue::Load(_) => false,
+            | Rvalue::Load(_)
+            | Rvalue::LoadPointer { .. } => false,
         }
     }
 

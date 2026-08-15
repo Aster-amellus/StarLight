@@ -112,9 +112,9 @@ fn verify_rvalue(
             verify_operand(program, function, block, lhs)?;
             verify_operand(program, function, block, rhs)
         }
-        LirRvalue::AddressOf(place) | LirRvalue::Load(place) => {
-            verify_place(program, function, block, place)
-        }
+        LirRvalue::AddressOf(place)
+        | LirRvalue::Load(place)
+        | LirRvalue::LoadPointer { place, .. } => verify_place(program, function, block, place),
     }
 }
 

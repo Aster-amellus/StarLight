@@ -49,7 +49,9 @@ pub(crate) fn rvalue_contains_move(rvalue: &Rvalue) -> bool {
         Rvalue::Use(operand) => operand_contains_move(operand),
         Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => operand_contains_move(arg),
         Rvalue::Binary { lhs, rhs, .. } => operand_contains_move(lhs) || operand_contains_move(rhs),
-        Rvalue::AddressOf(place) | Rvalue::Load(place) => place_contains_move(place),
+        Rvalue::AddressOf(place) | Rvalue::Load(place) | Rvalue::LoadPointer { place, .. } => {
+            place_contains_move(place)
+        }
     }
 }
 
@@ -250,7 +252,9 @@ pub fn visit_rvalue_operands_mut(rvalue: &mut Rvalue, f: &mut impl FnMut(&mut Op
             visit_operand_uses_mut(lhs, f);
             visit_operand_uses_mut(rhs, f);
         }
-        Rvalue::AddressOf(place) | Rvalue::Load(place) => visit_place_operands_mut(place, f),
+        Rvalue::AddressOf(place) | Rvalue::Load(place) | Rvalue::LoadPointer { place, .. } => {
+            visit_place_operands_mut(place, f)
+        }
     }
 }
 
@@ -383,6 +387,7 @@ pub fn visit_rvalue_copy_loads(rvalue: &Rvalue, f: &mut impl FnMut(&Place, CopyL
             visit_place_address_copy_loads(place, f)
         }
         Rvalue::Load(_) => {}
+        Rvalue::LoadPointer { place, .. } => visit_place_address_copy_loads(place, f),
     }
 }
 
@@ -468,6 +473,7 @@ pub fn map_rvalue_copy_loads(
                 map_place_address_copy_loads(place, replacement);
             }
         }
+        Rvalue::LoadPointer { place, .. } => map_place_address_copy_loads(place, replacement),
     }
 }
 
@@ -510,7 +516,9 @@ fn visit_rvalue_read_places(rvalue: &Rvalue, f: &mut impl FnMut(&Place)) {
             visit_operand_read_places(rhs, f);
         }
         Rvalue::AddressOf(place) => visit_place_address_reads(place, f),
-        Rvalue::Load(place) => visit_place_value_reads(place, f),
+        Rvalue::Load(place) | Rvalue::LoadPointer { place, .. } => {
+            visit_place_value_reads(place, f)
+        }
     }
 }
 
@@ -598,7 +606,9 @@ fn visit_rvalue_place_roots_mut(rvalue: &mut Rvalue, f: &mut impl FnMut(&mut Pla
             visit_operand_place_root_mut(lhs, f);
             visit_operand_place_root_mut(rhs, f);
         }
-        Rvalue::AddressOf(place) | Rvalue::Load(place) => f(place, PlaceContext::Value),
+        Rvalue::AddressOf(place) | Rvalue::Load(place) | Rvalue::LoadPointer { place, .. } => {
+            f(place, PlaceContext::Value)
+        }
     }
 }
 
@@ -619,7 +629,7 @@ fn visit_rvalue_places(rvalue: &Rvalue, f: &mut impl FnMut(&Place, PlaceContext)
             visit_operand_places(lhs, f);
             visit_operand_places(rhs, f);
         }
-        Rvalue::AddressOf(place) | Rvalue::Load(place) => {
+        Rvalue::AddressOf(place) | Rvalue::Load(place) | Rvalue::LoadPointer { place, .. } => {
             visit_place_tree(place, PlaceContext::Value, f);
         }
     }
@@ -725,7 +735,9 @@ pub fn visit_rvalue_locals(rvalue: &Rvalue, f: &mut impl FnMut(LocalId)) {
             visit_operand_locals(lhs, f);
             visit_operand_locals(rhs, f);
         }
-        Rvalue::AddressOf(place) | Rvalue::Load(place) => visit_place_read_locals(place, f),
+        Rvalue::AddressOf(place) | Rvalue::Load(place) | Rvalue::LoadPointer { place, .. } => {
+            visit_place_read_locals(place, f)
+        }
     }
 }
 
@@ -739,7 +751,7 @@ pub fn rvalue_reads_memory(rvalue: &Rvalue) -> bool {
         Rvalue::Use(operand) => operand_reads_memory(operand),
         Rvalue::Unary { arg, .. } | Rvalue::Cast { arg, .. } => operand_reads_memory(arg),
         Rvalue::Binary { lhs, rhs, .. } => operand_reads_memory(lhs) || operand_reads_memory(rhs),
-        Rvalue::Load(_) => true,
+        Rvalue::Load(_) | Rvalue::LoadPointer { .. } => true,
         Rvalue::AddressOf(place) => place_address_reads_memory(place),
     }
 }
@@ -894,6 +906,8 @@ pub fn rvalue_uses_local(rvalue: &Rvalue, local: LocalId) -> bool {
             operand_value_uses_local(lhs, local) || operand_value_uses_local(rhs, local)
         }
         Rvalue::AddressOf(place) => place_address_uses_local(place, local),
-        Rvalue::Load(place) => place_value_uses_local(place, local),
+        Rvalue::Load(place) | Rvalue::LoadPointer { place, .. } => {
+            place_value_uses_local(place, local)
+        }
     }
 }

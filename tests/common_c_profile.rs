@@ -415,7 +415,7 @@ fn eval_rvalue(rvalue: &Rvalue, slots: &[Slot]) -> Result<i32, String> {
             eval_binary(*op, eval_operand(lhs, slots)?, eval_operand(rhs, slots)?)
         }
         Rvalue::Cast { arg, .. } => eval_operand(arg, slots),
-        Rvalue::AddressOf(_) | Rvalue::Load(_) => {
+        Rvalue::AddressOf(_) | Rvalue::Load(_) | Rvalue::LoadPointer { .. } => {
             Err("test interpreter does not support pointers".to_string())
         }
     }

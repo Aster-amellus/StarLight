@@ -34,7 +34,7 @@ fn cleanup_function(function: &mut LirFunction) {
 
 fn rvalue_reads_memory(rvalue: &LirRvalue) -> bool {
     match rvalue {
-        LirRvalue::Load(_) => true,
+        LirRvalue::Load(_) | LirRvalue::LoadPointer { .. } => true,
         LirRvalue::Use(operand) => operand_reads_memory(operand),
         LirRvalue::Unary { arg, .. } | LirRvalue::Cast { arg, .. } => operand_reads_memory(arg),
         LirRvalue::Binary { lhs, rhs, .. } => {
@@ -87,7 +87,7 @@ fn rvalue_is_total(rvalue: &LirRvalue) -> bool {
         // explicit loads are observable memory evaluation, not total scalar
         // computation. Current callers also reject them through the memory
         // effect gate or an explicit match arm.
-        LirRvalue::Load(_) => false,
+        LirRvalue::Load(_) | LirRvalue::LoadPointer { .. } => false,
     }
 }
 
@@ -102,7 +102,7 @@ fn rvalue_is_reorderable_before_load(rvalue: &LirRvalue) -> bool {
 /// value reads; Move, explicit Load, and memory-valued AddressOf stay live.
 fn rvalue_is_removable(rvalue: &LirRvalue) -> bool {
     match rvalue {
-        LirRvalue::Load(_) => false,
+        LirRvalue::Load(_) | LirRvalue::LoadPointer { .. } => false,
         LirRvalue::AddressOf(place) => {
             !place_address_reads_memory(place) && !place_contains_move(place)
         }
@@ -133,7 +133,9 @@ fn rvalue_contains_move(rvalue: &LirRvalue) -> bool {
         LirRvalue::Binary { lhs, rhs, .. } => {
             operand_contains_move(lhs) || operand_contains_move(rhs)
         }
-        LirRvalue::AddressOf(place) | LirRvalue::Load(place) => place_contains_move(place),
+        LirRvalue::AddressOf(place)
+        | LirRvalue::Load(place)
+        | LirRvalue::LoadPointer { place, .. } => place_contains_move(place),
     }
 }
 

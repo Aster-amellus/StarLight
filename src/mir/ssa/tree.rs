@@ -183,6 +183,10 @@ pub enum MirSsaRvalue {
     },
     AddressOf(MirSsaPlace),
     Load(MirSsaPlace),
+    LoadPointer {
+        place: MirSsaPlace,
+        pointee: ScalarType,
+    },
 }
 
 impl MirSsaStatement {
@@ -272,7 +276,9 @@ impl MirSsaRvalue {
                 lhs.visit_values(visit);
                 rhs.visit_values(visit);
             }
-            Self::AddressOf(place) | Self::Load(place) => place.visit_values(visit),
+            Self::AddressOf(place) | Self::Load(place) | Self::LoadPointer { place, .. } => {
+                place.visit_values(visit);
+            }
         }
     }
 
@@ -285,7 +291,9 @@ impl MirSsaRvalue {
                 lhs.visit_operands_mut(visit);
                 rhs.visit_operands_mut(visit);
             }
-            Self::AddressOf(place) | Self::Load(place) => place.visit_operands_mut(visit),
+            Self::AddressOf(place) | Self::Load(place) | Self::LoadPointer { place, .. } => {
+                place.visit_operands_mut(visit);
+            }
         }
     }
 }

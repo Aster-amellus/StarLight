@@ -428,7 +428,9 @@ fn verify_rvalue(
             verify_operand(program, function, block, lhs, defs)?;
             verify_operand(program, function, block, rhs, defs)
         }
-        MirSsaRvalue::AddressOf(place) | MirSsaRvalue::Load(place) => {
+        MirSsaRvalue::AddressOf(place)
+        | MirSsaRvalue::Load(place)
+        | MirSsaRvalue::LoadPointer { place, .. } => {
             verify_place(program, function, block, place, defs)
         }
     }

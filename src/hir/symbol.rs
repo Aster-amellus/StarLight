@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::collection::{Arena, Id};
 use crate::error::CompileError;
+use crate::hir::type_context::TypeId;
 use crate::hir::types::{ArrayType, ConstValue, HirType};
 
 pub type SymbolId = Id<Symbol>;
@@ -60,6 +61,7 @@ pub struct Symbol {
     pub is_const: bool,
     pub const_value: Option<ConstValue>,
     pub signature: Option<FunctionSig>,
+    pub common_c_signature: Option<TypeId>,
 }
 
 #[derive(Default, Clone)]
@@ -184,5 +186,6 @@ pub fn empty_symbol(name: String, kind: SymbolKind, ty: HirType) -> Symbol {
         is_const: false,
         const_value: None,
         signature: None,
+        common_c_signature: None,
     }
 }

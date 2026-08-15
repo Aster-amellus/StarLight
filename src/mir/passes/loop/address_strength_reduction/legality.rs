@@ -313,7 +313,8 @@ fn guard_affine_offset_at(
         | Rvalue::Unary { .. }
         | Rvalue::Cast { .. }
         | Rvalue::AddressOf(_)
-        | Rvalue::Load(_) => None,
+        | Rvalue::Load(_)
+        | Rvalue::LoadPointer { .. } => None,
     }
 }
 

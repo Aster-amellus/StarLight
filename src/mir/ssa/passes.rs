@@ -504,7 +504,9 @@ impl SsaSccpSolver {
                 self.eval_binary(*op, self.eval_operand(lhs), self.eval_operand(rhs), *ty)
             }
             MirSsaRvalue::Cast { arg, to, .. } => self.eval_cast(self.eval_operand(arg), *to),
-            MirSsaRvalue::AddressOf(_) | MirSsaRvalue::Load(_) => SccpValue::Overdefined,
+            MirSsaRvalue::AddressOf(_)
+            | MirSsaRvalue::Load(_)
+            | MirSsaRvalue::LoadPointer { .. } => SccpValue::Overdefined,
         }
     }
 
@@ -1031,7 +1033,7 @@ fn removable_rvalue(rvalue: &MirSsaRvalue) -> bool {
         MirSsaRvalue::AddressOf(place) => {
             !ssa_place_address_reads_memory(place) && !ssa_place_contains_move(place)
         }
-        MirSsaRvalue::Load(_) => false,
+        MirSsaRvalue::Load(_) | MirSsaRvalue::LoadPointer { .. } => false,
     }
 }
 
@@ -1226,7 +1228,9 @@ fn fold_rvalue(rvalue: &MirSsaRvalue) -> Option<ConstValue> {
             fold_binary_const(*op, operand_const(lhs)?, operand_const(rhs)?, *ty)
         }
         MirSsaRvalue::Cast { arg, to, .. } => Some(operand_const(arg)?.cast_to(*to)),
-        MirSsaRvalue::AddressOf(_) | MirSsaRvalue::Load(_) => None,
+        MirSsaRvalue::AddressOf(_) | MirSsaRvalue::Load(_) | MirSsaRvalue::LoadPointer { .. } => {
+            None
+        }
     }
 }
 
@@ -1340,7 +1344,10 @@ fn global_rvalue_key(
             place: global_place(place)?,
             stamp: memory.read_stamp(place),
         }),
-        MirSsaRvalue::Use(_) | MirSsaRvalue::AddressOf(_) | MirSsaRvalue::Load(_) => None,
+        MirSsaRvalue::Use(_)
+        | MirSsaRvalue::AddressOf(_)
+        | MirSsaRvalue::Load(_)
+        | MirSsaRvalue::LoadPointer { .. } => None,
     }
 }
 
@@ -1374,7 +1381,8 @@ fn scalar_rvalue_key(
         | MirSsaRvalue::Cast { .. }
         | MirSsaRvalue::Use(_)
         | MirSsaRvalue::AddressOf(_)
-        | MirSsaRvalue::Load(_) => None,
+        | MirSsaRvalue::Load(_)
+        | MirSsaRvalue::LoadPointer { .. } => None,
     }
 }
 

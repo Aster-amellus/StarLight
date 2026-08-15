@@ -170,6 +170,10 @@ impl<'a> FunctionLowerer<'a> {
             }),
             MirSsaRvalue::AddressOf(place) => Ok(LirRvalue::AddressOf(self.lower_place(place)?)),
             MirSsaRvalue::Load(place) => Ok(LirRvalue::Load(self.lower_place(place)?)),
+            MirSsaRvalue::LoadPointer { place, pointee } => Ok(LirRvalue::LoadPointer {
+                place: self.lower_place(place)?,
+                pointee: *pointee,
+            }),
         }
     }
 

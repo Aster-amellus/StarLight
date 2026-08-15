@@ -193,7 +193,9 @@ fn rvalue_is_pure(
             operand_is_pure(function, lhs, private_objects)
                 && operand_is_pure(function, rhs, private_objects)
         }
-        Rvalue::Load(place) => private_object_place_is_pure(function, place, private_objects),
+        Rvalue::Load(place) | Rvalue::LoadPointer { place, .. } => {
+            private_object_place_is_pure(function, place, private_objects)
+        }
         Rvalue::AddressOf(_) => false,
     }
 }
@@ -357,7 +359,7 @@ fn rvalue_is_total(rvalue: &Rvalue) -> bool {
                 && binary_operation_is_total(*op, *ty, rhs)
         }
         Rvalue::AddressOf(place) => place_address_is_total(place),
-        Rvalue::Load(_) => false,
+        Rvalue::Load(_) | Rvalue::LoadPointer { .. } => false,
     }
 }
 

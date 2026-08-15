@@ -257,7 +257,9 @@ fn visit_rvalue_places(rvalue: &Rvalue, visit: &mut impl FnMut(&Place)) {
             visit_operand_places(lhs, visit);
             visit_operand_places(rhs, visit);
         }
-        Rvalue::AddressOf(place) | Rvalue::Load(place) => visit_place(place, visit),
+        Rvalue::AddressOf(place) | Rvalue::Load(place) | Rvalue::LoadPointer { place, .. } => {
+            visit_place(place, visit);
+        }
     }
 }
 

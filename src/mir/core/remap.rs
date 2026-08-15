@@ -77,6 +77,10 @@ pub fn try_remap_rvalue<E>(
         }),
         Rvalue::AddressOf(place) => Ok(Rvalue::AddressOf(try_remap_place(place, map_local)?)),
         Rvalue::Load(place) => Ok(Rvalue::Load(try_remap_place(place, map_local)?)),
+        Rvalue::LoadPointer { place, pointee } => Ok(Rvalue::LoadPointer {
+            place: try_remap_place(place, map_local)?,
+            pointee: *pointee,
+        }),
     }
 }
 

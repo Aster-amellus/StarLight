@@ -976,6 +976,7 @@ fn stored_rvalue_snapshot(rvalue: &Rvalue) -> StoredValueFact {
     match rvalue {
         Rvalue::Use(value) => stored_operand_snapshot(value),
         Rvalue::Load(_)
+        | Rvalue::LoadPointer { .. }
         | Rvalue::Unary { .. }
         | Rvalue::Binary { .. }
         | Rvalue::Cast { .. }

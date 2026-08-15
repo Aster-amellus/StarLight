@@ -269,7 +269,9 @@ fn observe_rvalue(rvalue: &Rvalue, candidates: &mut BTreeMap<SymbolId, Candidate
                 }
             }
         }
-        Rvalue::Load(place) => observe_place_value(place, candidates),
+        Rvalue::Load(place) | Rvalue::LoadPointer { place, .. } => {
+            observe_place_value(place, candidates);
+        }
     }
 }
 

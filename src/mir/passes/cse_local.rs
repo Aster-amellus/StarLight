@@ -179,7 +179,7 @@ fn pure_rvalue_key(
         Rvalue::Use(Operand::Copy(place)) if matches!(place.as_ref(), Place::Local(_)) => {
             Some(rvalue.clone())
         }
-        Rvalue::Use(_) | Rvalue::Load(_) => None,
+        Rvalue::Use(_) | Rvalue::Load(_) | Rvalue::LoadPointer { .. } => None,
     }?;
     let mut memory_deps = Vec::new();
     collect_rvalue_memory_deps(rvalue, local_objects, &mut memory_deps);
@@ -273,7 +273,9 @@ fn collect_rvalue_memory_deps(
             collect_operand_memory_deps(rhs, local_objects, out);
         }
         Rvalue::AddressOf(place) => collect_place_address_memory_deps(place, local_objects, out),
-        Rvalue::Load(place) => collect_place_memory_deps(place, local_objects, out),
+        Rvalue::Load(place) | Rvalue::LoadPointer { place, .. } => {
+            collect_place_memory_deps(place, local_objects, out);
+        }
     }
 }
 

@@ -108,6 +108,10 @@ pub enum LirRvalue {
     },
     AddressOf(LirPlace),
     Load(LirPlace),
+    LoadPointer {
+        place: LirPlace,
+        pointee: ScalarType,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]

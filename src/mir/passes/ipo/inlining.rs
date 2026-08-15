@@ -639,7 +639,8 @@ fn guard_rvalue_is_cheap(rvalue: &Rvalue, known_locals: &BTreeSet<u32>) -> bool 
         | Rvalue::Binary { .. }
         | Rvalue::Cast { .. }
         | Rvalue::AddressOf(_)
-        | Rvalue::Load(_) => false,
+        | Rvalue::Load(_)
+        | Rvalue::LoadPointer { .. } => false,
     }
 }
 
@@ -1170,7 +1171,7 @@ fn rvalue_is_tiny_leaf_scalar(rvalue: &Rvalue) -> bool {
         Rvalue::Binary { lhs, rhs, .. } => {
             operand_is_tiny_leaf_scalar(lhs) && operand_is_tiny_leaf_scalar(rhs)
         }
-        Rvalue::AddressOf(_) | Rvalue::Load(_) => false,
+        Rvalue::AddressOf(_) | Rvalue::Load(_) | Rvalue::LoadPointer { .. } => false,
     }
 }
 

@@ -38,7 +38,9 @@ pub(super) fn rewrite_rvalue(rvalue: &mut LirRvalue, copies: &HashMap<u32, VRegI
             rewrite_operand(lhs, copies);
             rewrite_operand(rhs, copies);
         }
-        LirRvalue::AddressOf(place) | LirRvalue::Load(place) => {
+        LirRvalue::AddressOf(place)
+        | LirRvalue::Load(place)
+        | LirRvalue::LoadPointer { place, .. } => {
             rewrite_place_address_operands(place, copies);
         }
     }

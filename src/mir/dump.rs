@@ -265,6 +265,13 @@ fn rvalue_text(program: &MirProgram, function: &MirFunction, rvalue: &Rvalue) ->
         Rvalue::Load(place) => {
             format!("load {}", place_text(program, function, place))
         }
+        Rvalue::LoadPointer { place, pointee } => {
+            format!(
+                "load_ptr.{} {}",
+                pointee.name(),
+                place_text(program, function, place)
+            )
+        }
     }
 }
 

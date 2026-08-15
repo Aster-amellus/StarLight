@@ -247,6 +247,10 @@ pub enum Rvalue {
     },
     AddressOf(Place),
     Load(Place),
+    LoadPointer {
+        place: Place,
+        pointee: ScalarType,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

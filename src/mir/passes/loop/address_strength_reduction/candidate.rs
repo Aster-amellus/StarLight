@@ -840,7 +840,7 @@ fn rvalue_is_loop_invariant(
         Rvalue::AddressOf(place) => {
             place_is_loop_invariant(place, induction, def_counts, address_taken)
         }
-        Rvalue::Load(_) => false,
+        Rvalue::Load(_) | Rvalue::LoadPointer { .. } => false,
     }
 }
 

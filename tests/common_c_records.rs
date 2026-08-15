@@ -1,7 +1,14 @@
 use starlight_compiler::frontend::features::{CommonCFeature, CommonCFeatureSet};
 use starlight_compiler::frontend::parser::LanguageProfile;
 use starlight_compiler::hir::{DataLayout, RecordField, RecordKind, TypeContext};
-use starlight_compiler::{CompilerConfig, build_typed_hir_with_config, compile_to_asm_with_config};
+use starlight_compiler::{
+    CompilerConfig, build_typed_hir_with_config, compile_to_asm_with_config,
+    compile_to_mir_dump_with_config,
+};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 fn features(features: &[CommonCFeature]) -> CompilerConfig {
     let mut set = CommonCFeatureSet::empty();
@@ -49,6 +56,68 @@ fn error_string<T>(result: Result<T, starlight_compiler::error::CompileError>) -
         Ok(_) => panic!("expected compilation to fail"),
         Err(error) => error.to_string(),
     }
+}
+
+fn temp_path(ext: &str) -> std::path::PathBuf {
+    let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "starlight-common-c-records-{}-{id}.{ext}",
+        std::process::id()
+    ))
+}
+
+fn run_starlight(source: &str, config: CompilerConfig) -> i32 {
+    let asm = compile_to_asm_with_config(source, config).unwrap();
+    let asm_path = temp_path("s");
+    let bin_path = temp_path("bin");
+    std::fs::write(&asm_path, asm).unwrap();
+    let status = Command::new("riscv64-linux-gnu-gcc")
+        .arg("-static")
+        .arg(&asm_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to link generated assembly");
+    let status = Command::new("/usr/bin/qemu-riscv64")
+        .arg(&bin_path)
+        .status()
+        .unwrap();
+    let _ = std::fs::remove_file(&asm_path);
+    let _ = std::fs::remove_file(&bin_path);
+    status.code().unwrap_or(-1)
+}
+
+fn run_gcc(source: &str) -> i32 {
+    let source_path = temp_path("c");
+    let bin_path = temp_path("gcc-bin");
+    std::fs::write(&source_path, source).unwrap();
+    let mut gcc = Command::new("riscv64-linux-gnu-gcc");
+    gcc.arg("-std=gnu11")
+        .arg("-static")
+        .arg(&source_path)
+        .arg("-o")
+        .arg(&bin_path);
+    let output = gcc.output().unwrap();
+    assert!(
+        output.status.success(),
+        "GCC failed:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let status = Command::new("/usr/bin/qemu-riscv64")
+        .arg(&bin_path)
+        .status()
+        .unwrap();
+    let _ = std::fs::remove_file(&source_path);
+    let _ = std::fs::remove_file(&bin_path);
+    status.code().unwrap_or(-1)
+}
+
+fn assert_starlight_matches_gcc(source: &str, config: CompilerConfig) {
+    let starlight = run_starlight(source, config);
+    let gcc = run_gcc(source);
+    assert_eq!(starlight, gcc, "source:\n{source}");
 }
 
 #[test]
@@ -109,7 +178,7 @@ fn data_layout_computes_struct_and_union_offsets() {
 
 #[test]
 fn struct_member_load_store_reaches_codegen() {
-    let asm = compile_to_asm_with_config(
+    assert_starlight_matches_gcc(
         r#"
         struct Pair { int x; int y; };
         int main(void) {
@@ -120,15 +189,12 @@ fn struct_member_load_store_reaches_codegen() {
         }
         "#,
         records_config(),
-    )
-    .unwrap();
-
-    assert!(asm.contains(".globl main"), "{asm}");
+    );
 }
 
 #[test]
 fn nested_record_member_access_reaches_codegen() {
-    let asm = compile_to_asm_with_config(
+    assert_starlight_matches_gcc(
         r#"
         struct Inner { int v; };
         struct Outer { int pad; struct Inner inner; };
@@ -139,15 +205,12 @@ fn nested_record_member_access_reaches_codegen() {
         }
         "#,
         records_config(),
-    )
-    .unwrap();
-
-    assert!(asm.contains(".globl main"), "{asm}");
+    );
 }
 
 #[test]
 fn array_record_member_access_reaches_codegen() {
-    let asm = compile_to_asm_with_config(
+    assert_starlight_matches_gcc(
         r#"
         struct S { int a[2]; int z; };
         int main(void) {
@@ -159,10 +222,7 @@ fn array_record_member_access_reaches_codegen() {
         }
         "#,
         records_config(),
-    )
-    .unwrap();
-
-    assert!(asm.contains(".globl main"), "{asm}");
+    );
 }
 
 #[test]
@@ -178,6 +238,26 @@ fn pointer_member_function_body_reaches_codegen() {
     .unwrap();
 
     assert!(asm.contains(".globl get"), "{asm}");
+}
+
+#[test]
+fn pointer_valued_member_chain_loads_pointer_then_pointee() {
+    let source = r#"
+        struct Node { int value; struct Node *next; };
+        int get(struct Node *node) { return node->next->value; }
+        int main(void) { return 0; }
+    "#;
+    let mir = compile_to_mir_dump_with_config(source, records_config()).unwrap();
+    assert!(
+        mir.contains("load_ptr.i32"),
+        "pointer field chain must materialize the intermediate pointer:\n{mir}"
+    );
+
+    let asm = compile_to_asm_with_config(source, records_config()).unwrap();
+    assert!(
+        asm.contains("\tld ") && asm.contains("\tlw "),
+        "pointer field chain must use a pointer-width load before the final int load:\n{asm}"
+    );
 }
 
 #[test]
@@ -215,14 +295,75 @@ fn forward_declaration_then_definition_allows_record_pointer_member_access() {
 }
 
 #[test]
+fn record_pointer_function_compatibility_uses_canonical_common_c_type() {
+    let error = error_string(build_typed_hir_with_config(
+        r#"
+        struct A { int x; };
+        struct B { int x; };
+        int f(struct A *a);
+        int f(struct B *b);
+        int main(void) { return 0; }
+        "#,
+        records_config(),
+    ));
+    assert!(
+        error.contains("incompatible function declaration"),
+        "{error}"
+    );
+
+    build_typed_hir_with_config(
+        r#"
+        struct A;
+        int f(struct A *a);
+        struct A { int x; };
+        int f(struct A *a) { return a->x; }
+        int main(void) { return 0; }
+        "#,
+        records_config(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn completed_record_pointer_binds_original_scoped_tag_not_shadow_name() {
+    build_typed_hir_with_config(
+        r#"
+        struct Node;
+        struct Node { int value; };
+        int get(struct Node *node) {
+            {
+                struct Node { int wrong; };
+                return node->value;
+            }
+        }
+        int main(void) { return 0; }
+        "#,
+        records_config(),
+    )
+    .unwrap();
+}
+
+#[test]
 fn enum_variants_are_integer_constants() {
-    let asm = compile_to_asm_with_config(
+    assert_starlight_matches_gcc(
         "enum E { A = 3, B, C = A + B }; int main(void) { return C; }",
+        records_config(),
+    );
+}
+
+#[test]
+fn enum_auto_increment_overflow_is_rejected_without_wrapping() {
+    build_typed_hir_with_config(
+        "enum E { A = 2147483647 }; int main(void) { return 0; }",
         records_config(),
     )
     .unwrap();
 
-    assert!(asm.contains(".globl main"), "{asm}");
+    let error = error_string(build_typed_hir_with_config(
+        "enum E { A = 2147483647, B }; int main(void) { return 0; }",
+        records_config(),
+    ));
+    assert!(error.contains("signed int ABI range"), "{error}");
 }
 
 #[test]
@@ -280,7 +421,7 @@ fn record_extensions_are_independently_gated() {
 
 #[test]
 fn bitfield_layout_and_member_access_reach_codegen() {
-    let asm = compile_to_asm_with_config(
+    assert_starlight_matches_gcc(
         r#"
         struct Flags { int a:3; int b:5; int c; };
         int main(void) {
@@ -290,10 +431,7 @@ fn bitfield_layout_and_member_access_reach_codegen() {
         }
         "#,
         records_extension_config(),
-    )
-    .unwrap();
-
-    assert!(asm.contains(".globl main"), "{asm}");
+    );
 }
 
 #[test]
@@ -326,7 +464,7 @@ fn flexible_array_member_has_zero_size_tail_layout() {
 
 #[test]
 fn designated_initializers_map_to_member_offsets() {
-    let asm = compile_to_asm_with_config(
+    assert_starlight_matches_gcc(
         r#"
         struct Pair { int x; int y; };
         int main(void) {
@@ -335,15 +473,26 @@ fn designated_initializers_map_to_member_offsets() {
         }
         "#,
         records_extension_config(),
-    )
-    .unwrap();
+    );
+}
 
-    assert!(asm.contains(".globl main"), "{asm}");
+#[test]
+fn mixed_designated_then_positional_initializer_advances_after_designator() {
+    assert_starlight_matches_gcc(
+        r#"
+        struct Triple { int x; int y; int z; };
+        int main(void) {
+            struct Triple t = { .y = 2, 3 };
+            return t.x + t.y + t.z * 10;
+        }
+        "#,
+        records_extension_config(),
+    );
 }
 
 #[test]
 fn anonymous_members_are_promoted_and_ambiguous_lookup_is_rejected() {
-    let asm = compile_to_asm_with_config(
+    assert_starlight_matches_gcc(
         r#"
         struct Outer { union { int x; int y; }; int z; };
         int main(void) {
@@ -354,9 +503,7 @@ fn anonymous_members_are_promoted_and_ambiguous_lookup_is_rejected() {
         }
         "#,
         records_extension_config(),
-    )
-    .unwrap();
-    assert!(asm.contains(".globl main"), "{asm}");
+    );
 
     let error = error_string(build_typed_hir_with_config(
         r#"

@@ -250,7 +250,9 @@ fn rvalue_allows_scalar_alias(rvalue: &Rvalue, pointer: LocalId) -> bool {
             operand_allows_scalar_alias_read(lhs, pointer)
                 && operand_allows_scalar_alias_read(rhs, pointer)
         }
-        Rvalue::Load(place) => place_allows_scalar_alias_read(place, pointer),
+        Rvalue::Load(place) | Rvalue::LoadPointer { place, .. } => {
+            place_allows_scalar_alias_read(place, pointer)
+        }
         Rvalue::AddressOf(place) => !place_value_uses_local(place, pointer),
     }
 }

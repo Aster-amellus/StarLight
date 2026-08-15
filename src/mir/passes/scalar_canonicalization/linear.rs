@@ -124,7 +124,8 @@ fn linear_rvalue(
         | Rvalue::Binary { .. }
         | Rvalue::Cast { .. }
         | Rvalue::AddressOf(_)
-        | Rvalue::Load(_) => None,
+        | Rvalue::Load(_)
+        | Rvalue::LoadPointer { .. } => None,
     }
 }
 

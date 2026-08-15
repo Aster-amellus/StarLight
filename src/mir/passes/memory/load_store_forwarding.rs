@@ -189,6 +189,7 @@ fn record_local_load(
     let place = match rvalue {
         Rvalue::Use(Operand::Copy(place)) => place.as_ref(),
         Rvalue::Load(place) => place,
+        Rvalue::LoadPointer { .. } => return,
         Rvalue::Use(_) | Rvalue::Unary { .. } | Rvalue::Binary { .. } | Rvalue::Cast { .. } => {
             return;
         }

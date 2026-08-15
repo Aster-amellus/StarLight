@@ -94,6 +94,7 @@ impl HirBuilder {
                 is_const: false,
                 const_value: None,
                 signature: Some(FunctionSig { ret, params }),
+                common_c_signature: None,
             })
         };
 
@@ -134,15 +135,24 @@ impl HirBuilder {
                         is_const: false,
                         const_value: None,
                         signature: Some(sig),
+                        common_c_signature: None,
                     })?;
                 }
                 ast::Item::CommonCFunctionDecl(function) => {
                     let info = self.common_c_function_decl_info(function)?;
-                    self.declare_common_c_function_signature(&info.name, info.signature)?;
+                    self.declare_common_c_function_signature(
+                        &info.name,
+                        info.signature,
+                        info.function_ty,
+                    )?;
                 }
                 ast::Item::CommonCFunction(function) => {
                     let info = self.common_c_function_info(function)?;
-                    self.declare_common_c_function_signature(&info.name, info.signature)?;
+                    self.declare_common_c_function_signature(
+                        &info.name,
+                        info.signature,
+                        info.function_ty,
+                    )?;
                     if !self.function_definitions.insert(info.name.clone()) {
                         return Err(CompileError::new(format!(
                             "duplicate definition of '{}'",
@@ -160,6 +170,7 @@ impl HirBuilder {
         &mut self,
         name: &str,
         signature: FunctionSig,
+        function_ty: TypeId,
     ) -> Result<SymbolId, CompileError> {
         if self
             .typedef_scopes
@@ -176,7 +187,10 @@ impl HirBuilder {
             };
             let existing = self.symbol(symbol)?;
             if existing.kind != SymbolKind::Function
-                || existing.signature.as_ref() != Some(&signature)
+                || !self.common_c_function_signature_compatible(
+                    existing.common_c_signature,
+                    function_ty,
+                )?
             {
                 return Err(CompileError::new(format!(
                     "incompatible function declaration for '{name}'"
@@ -194,6 +208,7 @@ impl HirBuilder {
             is_const: false,
             const_value: None,
             signature: Some(signature),
+            common_c_signature: Some(function_ty),
         })
     }
 
@@ -202,6 +217,105 @@ impl HirBuilder {
         function: &ast::CommonCFunction,
     ) -> Result<CommonCFunctionInfo, CompileError> {
         self.common_c_function_info_from_parts(&function.base, &function.declarator, true)
+    }
+
+    fn common_c_function_signature_compatible(
+        &self,
+        existing: Option<TypeId>,
+        incoming: TypeId,
+    ) -> Result<bool, CompileError> {
+        let Some(existing) = existing else {
+            return Ok(false);
+        };
+        self.common_c_types_compatible(existing, incoming, &mut BTreeSet::new())
+    }
+
+    fn common_c_types_compatible(
+        &self,
+        lhs: TypeId,
+        rhs: TypeId,
+        seen: &mut BTreeSet<(TypeId, TypeId)>,
+    ) -> Result<bool, CompileError> {
+        let lhs = self
+            .type_context
+            .completed_record(lhs)
+            .map_err(type_context_error)?;
+        let rhs = self
+            .type_context
+            .completed_record(rhs)
+            .map_err(type_context_error)?;
+        if lhs == rhs {
+            return Ok(true);
+        }
+        if !seen.insert((lhs, rhs)) {
+            return Ok(true);
+        }
+        match (
+            self.type_context.def(lhs).map_err(type_context_error)?,
+            self.type_context.def(rhs).map_err(type_context_error)?,
+        ) {
+            (TypeDef::Pointer(lhs), TypeDef::Pointer(rhs)) => {
+                self.common_c_types_compatible(*lhs, *rhs, seen)
+            }
+            (
+                TypeDef::Array {
+                    element: lhs_element,
+                    len: lhs_len,
+                },
+                TypeDef::Array {
+                    element: rhs_element,
+                    len: rhs_len,
+                },
+            ) if lhs_len == rhs_len => {
+                self.common_c_types_compatible(*lhs_element, *rhs_element, seen)
+            }
+            (
+                TypeDef::Function {
+                    ret: lhs_ret,
+                    params: lhs_params,
+                },
+                TypeDef::Function {
+                    ret: rhs_ret,
+                    params: rhs_params,
+                },
+            ) => {
+                if !self.common_c_types_compatible(*lhs_ret, *rhs_ret, seen)? {
+                    return Ok(false);
+                }
+                self.common_c_function_params_compatible(lhs_params, rhs_params, seen)
+            }
+            (TypeDef::Record(_), TypeDef::Record(_)) => Ok(false),
+            _ => Ok(false),
+        }
+    }
+
+    fn common_c_function_params_compatible(
+        &self,
+        lhs: &FunctionParams,
+        rhs: &FunctionParams,
+        seen: &mut BTreeSet<(TypeId, TypeId)>,
+    ) -> Result<bool, CompileError> {
+        match (lhs, rhs) {
+            (FunctionParams::Unspecified, FunctionParams::Unspecified) => Ok(true),
+            (
+                FunctionParams::Prototype {
+                    params: lhs,
+                    variadic: lhs_variadic,
+                },
+                FunctionParams::Prototype {
+                    params: rhs,
+                    variadic: rhs_variadic,
+                },
+            ) if lhs.len() == rhs.len() && lhs_variadic == rhs_variadic => {
+                for (lhs, rhs) in lhs.iter().zip(rhs) {
+                    if !self.common_c_types_compatible(*lhs, *rhs, seen)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     fn common_c_function_decl_info(
@@ -272,6 +386,7 @@ impl HirBuilder {
         };
         Ok(CommonCFunctionInfo {
             name: name.to_string(),
+            function_ty,
             signature,
             params: param_infos,
         })
@@ -422,6 +537,7 @@ impl HirBuilder {
                 is_const: false,
                 const_value: None,
                 signature: None,
+                common_c_signature: None,
             })?;
             out.push(HirParam { symbol });
         }
@@ -442,6 +558,7 @@ impl HirBuilder {
                 is_const: false,
                 const_value: None,
                 signature: None,
+                common_c_signature: None,
             })?;
             self.symbol_types.insert(symbol, param.ty);
             out.push(HirParam { symbol });
@@ -558,6 +675,7 @@ impl HirBuilder {
                     is_const: true,
                     const_value: Some(value),
                     signature: None,
+                    common_c_signature: None,
                 })?;
                 continue;
             }
@@ -571,6 +689,7 @@ impl HirBuilder {
                 is_const: decl.is_const,
                 const_value: None,
                 signature: None,
+                common_c_signature: None,
             })?;
             let init = if dims.is_empty() {
                 match &def.init {
@@ -664,6 +783,7 @@ impl HirBuilder {
                     is_const: true,
                     const_value: Some(value),
                     signature: None,
+                    common_c_signature: None,
                 })?;
                 out.push(HirDecl {
                     symbol,
@@ -684,6 +804,7 @@ impl HirBuilder {
                 is_const: decl.is_const,
                 const_value: None,
                 signature: None,
+                common_c_signature: None,
             })?;
             let init = match (&def.init, dims.is_empty()) {
                 (Some(init), true) => Some(HirInit::Scalar(self.build_init_scalar(init, scalar)?)),
@@ -728,7 +849,7 @@ impl HirBuilder {
                     ));
                 }
                 let signature = self.legacy_function_signature_from_type(ty)?;
-                self.declare_common_c_function_signature(name, signature)?;
+                self.declare_common_c_function_signature(name, signature, ty)?;
                 continue;
             }
             let (hir_ty, array) = self.legacy_object_from_type(ty)?;
@@ -745,6 +866,7 @@ impl HirBuilder {
                 is_const: false,
                 const_value: None,
                 signature: None,
+                common_c_signature: None,
             })?;
             self.symbol_types.insert(symbol, ty);
             let init = if dims.is_empty() {
@@ -814,6 +936,7 @@ impl HirBuilder {
                 is_const: false,
                 const_value: None,
                 signature: None,
+                common_c_signature: None,
             })?;
             self.symbol_types.insert(symbol, ty);
             let init = match (&init_decl.init, dims.is_empty()) {
@@ -918,7 +1041,12 @@ impl HirBuilder {
         }
 
         if let Some((tag_kind, tag)) = &tag_key {
-            if let Some(existing) = self.lookup_record_tag(*tag_kind, tag) {
+            let key = (*tag_kind, tag.clone());
+            if let Some(existing) = self
+                .tag_scopes
+                .last()
+                .and_then(|scope| scope.get(&key).copied())
+            {
                 if self.record_is_complete(existing)? {
                     return Err(CompileError::at(
                         spec.span,
@@ -1059,14 +1187,26 @@ impl HirBuilder {
                 ));
             }
         }
+        let variants = spec
+            .variants
+            .as_ref()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let mut next = 0i32;
-        for variant in spec.variants.as_ref().into_iter().flatten() {
+        for (index, variant) in variants.iter().enumerate() {
             let value = if let Some(expr) = &variant.value {
                 self.eval_const_value(expr)?.to_i32()
             } else {
                 next
             };
-            next = value.wrapping_add(1);
+            if index + 1 < variants.len() {
+                next = value.checked_add(1).ok_or_else(|| {
+                    CompileError::at(
+                        variant.span,
+                        "enum value exceeds the current signed int ABI range",
+                    )
+                })?;
+            }
             self.declare_symbol(SymbolSpec {
                 name: variant.name.clone(),
                 kind: SymbolKind::ConstScalar,
@@ -1075,6 +1215,7 @@ impl HirBuilder {
                 is_const: true,
                 const_value: Some(ConstValue::I32(value)),
                 signature: None,
+                common_c_signature: None,
             })?;
         }
         let ty = self
@@ -1131,6 +1272,11 @@ impl HirBuilder {
                     span,
                     format!("redefinition of record tag '{tag}'"),
                 ));
+            }
+            if !self.record_is_complete(existing)? && self.record_is_complete(ty)? {
+                self.type_context
+                    .complete_record(existing, ty)
+                    .map_err(type_context_error)?;
             }
         }
         let Some(scope) = self.tag_scopes.last_mut() else {
@@ -2320,22 +2466,13 @@ impl HirBuilder {
     }
 
     fn latest_complete_record_type(&self, ty: TypeId) -> Result<TypeId, CompileError> {
-        let TypeDef::Record(record) = self.type_context.def(ty).map_err(type_context_error)? else {
+        let ty = self
+            .type_context
+            .completed_record(ty)
+            .map_err(type_context_error)?;
+        let TypeDef::Record(_) = self.type_context.def(ty).map_err(type_context_error)? else {
             return Err(CompileError::new("member access requires record type"));
         };
-        if record.fields.is_some() {
-            return Ok(ty);
-        }
-        let Some(tag) = &record.tag else {
-            return Ok(ty);
-        };
-        let ast_kind = match record.kind {
-            RecordKind::Struct => ast::CommonCRecordKind::Struct,
-            RecordKind::Union => ast::CommonCRecordKind::Union,
-        };
-        if let Some(latest) = self.lookup_record_tag(ast_kind, tag) {
-            return Ok(latest);
-        }
         Ok(ty)
     }
 
@@ -2419,6 +2556,7 @@ impl HirBuilder {
         symbol.is_const = spec.is_const;
         symbol.const_value = spec.const_value;
         symbol.signature = spec.signature;
+        symbol.common_c_signature = spec.common_c_signature;
         let id = self.symbols.alloc(symbol);
         self.symbol_types.insert(id, type_id);
         self.scopes.insert(spec.name, id)?;
@@ -2712,6 +2850,12 @@ impl HirBuilder {
                                 .field_projection_type(ty, member, false)
                                 .map_err(|error| CompileError::at(*span, error.to_string()))?;
                             out.push((offset, field_ty, bit_field, value.as_ref()));
+                            if let Some(index) = positional
+                                .iter()
+                                .position(|field| !field.anonymous && field.name == *member)
+                            {
+                                next = index.saturating_add(1);
+                            }
                         }
                         _ => {
                             if next >= positional.len() {
@@ -3127,10 +3271,12 @@ struct SymbolSpec {
     is_const: bool,
     const_value: Option<ConstValue>,
     signature: Option<FunctionSig>,
+    common_c_signature: Option<TypeId>,
 }
 
 struct CommonCFunctionInfo {
     name: String,
+    function_ty: TypeId,
     signature: FunctionSig,
     params: Vec<CommonCParamInfo>,
 }

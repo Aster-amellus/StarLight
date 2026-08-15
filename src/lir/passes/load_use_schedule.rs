@@ -39,7 +39,7 @@ fn is_vreg_load(statement: &LirStatement) -> bool {
         statement,
         LirStatement::Assign {
             place: LirPlace::VReg(_),
-            rvalue: LirRvalue::Load(_),
+            rvalue: LirRvalue::Load(_) | LirRvalue::LoadPointer { .. },
         }
     )
 }
@@ -47,7 +47,11 @@ fn is_vreg_load(statement: &LirStatement) -> bool {
 fn can_swap_load_before(load: &LirStatement, previous: &LirStatement) -> bool {
     let LirStatement::Assign {
         place: LirPlace::VReg(load_dst),
-        rvalue: LirRvalue::Load(load_place),
+        rvalue:
+            LirRvalue::Load(load_place)
+            | LirRvalue::LoadPointer {
+                place: load_place, ..
+            },
     } = load
     else {
         return false;
@@ -98,7 +102,9 @@ fn collect_rvalue_vregs(rvalue: &LirRvalue, out: &mut Vec<VRegId>) {
             collect_operand_vregs(lhs, out);
             collect_operand_vregs(rhs, out);
         }
-        LirRvalue::AddressOf(place) | LirRvalue::Load(place) => {
+        LirRvalue::AddressOf(place)
+        | LirRvalue::Load(place)
+        | LirRvalue::LoadPointer { place, .. } => {
             collect_place_address_vregs(place, out);
         }
     }

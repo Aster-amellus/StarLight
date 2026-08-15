@@ -140,7 +140,7 @@ impl ScalarReplayPolicy {
                 matches!(self, Self::LocalOrAddress | Self::IndexedOrLocal { .. })
                     && place_address_evaluation_is_discardable(place)
             }
-            Rvalue::Load(_) => false,
+            Rvalue::Load(_) | Rvalue::LoadPointer { .. } => false,
         }
     }
 
@@ -787,7 +787,8 @@ impl ScalarBlockTransfer {
             | Rvalue::Binary { .. }
             | Rvalue::Cast { .. }
             | Rvalue::AddressOf(_)
-            | Rvalue::Load(_) => None,
+            | Rvalue::Load(_)
+            | Rvalue::LoadPointer { .. } => None,
         }
     }
 

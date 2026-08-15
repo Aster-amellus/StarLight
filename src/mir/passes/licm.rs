@@ -283,7 +283,7 @@ fn rvalue_is_loop_invariant(
                 && operand_is_loop_invariant(lhs, def_counts, address_taken)
                 && operand_is_loop_invariant(rhs, def_counts, address_taken)
         }
-        Rvalue::Load(_) => false,
+        Rvalue::Load(_) | Rvalue::LoadPointer { .. } => false,
         Rvalue::AddressOf(place) => {
             address_of_place_is_loop_invariant(place, def_counts, address_taken)
         }

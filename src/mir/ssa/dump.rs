@@ -305,6 +305,12 @@ fn dump_rvalue(
             out.push_str("load ");
             dump_place(program, function, place, out);
         }
+        MirSsaRvalue::LoadPointer { place, pointee } => {
+            out.push_str("load_ptr.");
+            out.push_str(&pointee.name());
+            out.push(' ');
+            dump_place(program, function, place, out);
+        }
     }
 }
 

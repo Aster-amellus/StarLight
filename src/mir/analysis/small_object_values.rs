@@ -509,6 +509,7 @@ impl<'a> InitializerInterpreter<'a> {
             Rvalue::Cast { .. } => AbstractValue::Unknown,
             Rvalue::AddressOf(place) => self.place_address(place).unwrap_or(AbstractValue::Unknown),
             Rvalue::Load(place) => self.eval_memory_place(place),
+            Rvalue::LoadPointer { .. } => AbstractValue::Unknown,
         }
     }
 

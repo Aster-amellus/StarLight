@@ -1651,7 +1651,8 @@ impl<'a> AffineResolver<'a> {
             | Rvalue::Unary { .. }
             | Rvalue::Cast { .. }
             | Rvalue::AddressOf(_)
-            | Rvalue::Load(_) => None,
+            | Rvalue::Load(_)
+            | Rvalue::LoadPointer { .. } => None,
         }
     }
 

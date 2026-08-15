@@ -841,7 +841,8 @@ fn assert_repeat_control_shape(function: &MirFunction) {
                 | Rvalue::Unary { .. }
                 | Rvalue::Cast { .. }
                 | Rvalue::AddressOf(_)
-                | Rvalue::Load(_) => {}
+                | Rvalue::Load(_)
+                | Rvalue::LoadPointer { .. } => {}
             }
         }
     }
@@ -924,7 +925,8 @@ fn assert_runtime_bound_guard(function: &MirFunction) {
                 | Rvalue::Unary { .. }
                 | Rvalue::Cast { .. }
                 | Rvalue::AddressOf(_)
-                | Rvalue::Load(_) => {}
+                | Rvalue::Load(_)
+                | Rvalue::LoadPointer { .. } => {}
             }
         }
     }

@@ -74,7 +74,7 @@ impl<'a> EvaluationFacts<'a> {
                 operand_evaluation_is_discardable(lhs) && operand_evaluation_is_discardable(rhs)
             }
             Rvalue::AddressOf(place) => place_address_evaluation_is_discardable(place),
-            Rvalue::Load(_) => false,
+            Rvalue::Load(_) | Rvalue::LoadPointer { .. } => false,
         };
         if !operands_are_total {
             return EvaluationProof::Unknown;
@@ -96,7 +96,7 @@ impl<'a> EvaluationFacts<'a> {
             Rvalue::Use(_) | Rvalue::Unary { .. } | Rvalue::Cast { .. } | Rvalue::AddressOf(_) => {
                 EvaluationProof::Proven
             }
-            Rvalue::Load(_) => EvaluationProof::Unknown,
+            Rvalue::Load(_) | Rvalue::LoadPointer { .. } => EvaluationProof::Unknown,
         }
     }
 }

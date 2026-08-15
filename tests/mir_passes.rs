@@ -3747,6 +3747,7 @@ fn loop_address_strength_does_not_rewrite_address_exposed_prefix_neighbor() {
         is_const: false,
         const_value: None,
         signature: None,
+        common_c_signature: None,
     });
     assert_eq!(global, SymbolId::from_raw(1));
     let mut program = MirProgram {
@@ -4195,6 +4196,7 @@ fn loop_address_strength_rejects_address_taken_runtime_stride_scale() {
         is_const: false,
         const_value: None,
         signature: None,
+        common_c_signature: None,
     });
     program.globals = vec![i32_array_global(SymbolId::from_raw(1), 128)];
 
@@ -10757,6 +10759,7 @@ fn loop_overwrite_elim_keeps_only_final_readonly_call_iteration() {
         is_const: false,
         const_value: None,
         signature: None,
+        common_c_signature: None,
     });
     let main = symbols.alloc(function_symbol(
         "main",
@@ -12690,6 +12693,7 @@ fn inline_self_recursive_once_rejects_memory_writing_seed() {
         is_const: false,
         const_value: None,
         signature: None,
+        common_c_signature: None,
     });
 
     let mut locals = Arena::new();
@@ -18606,6 +18610,7 @@ fn tail_recursion_destination_program(case: TailDestinationCase) -> MirProgram {
         is_const: false,
         const_value: None,
         signature: None,
+        common_c_signature: None,
     });
 
     let mut locals = Arena::new();
@@ -18811,7 +18816,7 @@ fn statement_uses_exact_deref_offset(statement: &Statement, pointer: LocalId, of
                 operand_is_index_from_deref(lhs, pointer, offset)
                     || operand_is_index_from_deref(rhs, pointer, offset)
             }
-            Rvalue::Load(place) => {
+            Rvalue::Load(place) | Rvalue::LoadPointer { place, .. } => {
                 operand_is_index_from_deref(&copy_place(place.clone()), pointer, offset)
             }
             Rvalue::AddressOf(_) => false,
@@ -18831,7 +18836,9 @@ fn rvalue_uses_deref(rvalue: &Rvalue, local: LocalId) -> bool {
         Rvalue::Binary { lhs, rhs, .. } => {
             operand_uses_deref(lhs, local) || operand_uses_deref(rhs, local)
         }
-        Rvalue::AddressOf(place) | Rvalue::Load(place) => place_uses_deref(place, local),
+        Rvalue::AddressOf(place) | Rvalue::Load(place) | Rvalue::LoadPointer { place, .. } => {
+            place_uses_deref(place, local)
+        }
     }
 }
 
@@ -19075,6 +19082,7 @@ fn function_symbol(name: &str, signature: FunctionSig) -> Symbol {
         is_const: false,
         const_value: None,
         signature: Some(signature),
+        common_c_signature: None,
     }
 }
 
@@ -19088,6 +19096,7 @@ fn runtime_function_symbol(name: &str, signature: FunctionSig) -> Symbol {
         is_const: false,
         const_value: None,
         signature: Some(signature),
+        common_c_signature: None,
     }
 }
 

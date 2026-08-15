@@ -69,6 +69,7 @@ pub struct TypeContext {
     context: u64,
     defs: Vec<TypeDef>,
     interned: BTreeMap<TypeDef, TypeId>,
+    record_completions: BTreeMap<TypeId, TypeId>,
     void: TypeId,
     i32: TypeId,
     f32: TypeId,
@@ -87,6 +88,7 @@ impl TypeContext {
             context,
             defs: Vec::new(),
             interned: BTreeMap::new(),
+            record_completions: BTreeMap::new(),
             void: invalid,
             i32: invalid,
             f32: invalid,
@@ -193,6 +195,22 @@ impl TypeContext {
 
     pub fn enum_type(&mut self, tag: Option<String>) -> Result<TypeId, TypeContextError> {
         self.intern(TypeDef::Enum(EnumType { tag }))
+    }
+
+    pub fn complete_record(
+        &mut self,
+        incomplete: TypeId,
+        complete: TypeId,
+    ) -> Result<(), TypeContextError> {
+        self.validate_type_id(incomplete)?;
+        self.validate_type_id(complete)?;
+        self.record_completions.insert(incomplete, complete);
+        Ok(())
+    }
+
+    pub fn completed_record(&self, ty: TypeId) -> Result<TypeId, TypeContextError> {
+        self.validate_type_id(ty)?;
+        Ok(self.record_completions.get(&ty).copied().unwrap_or(ty))
     }
 
     pub fn typedef_alias(&self, aliased: TypeId) -> Result<TypeId, TypeContextError> {

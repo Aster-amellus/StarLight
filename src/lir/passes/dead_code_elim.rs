@@ -92,7 +92,9 @@ pub(super) fn count_rvalue_uses(rvalue: &LirRvalue, counts: &mut [usize]) {
             count_operand_uses(lhs, counts);
             count_operand_uses(rhs, counts);
         }
-        LirRvalue::AddressOf(place) | LirRvalue::Load(place) => {
+        LirRvalue::AddressOf(place)
+        | LirRvalue::Load(place)
+        | LirRvalue::LoadPointer { place, .. } => {
             count_place_address_uses(place, counts);
         }
     }

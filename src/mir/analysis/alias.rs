@@ -566,9 +566,11 @@ fn rvalue_pointer_base(rvalue: &Rvalue, facts: &[PointerBaseFact]) -> PointerBas
     match rvalue {
         Rvalue::Use(operand) => operand_pointer_base(operand, facts),
         Rvalue::AddressOf(place) => address_of_base_fact(place, facts),
-        Rvalue::Unary { .. } | Rvalue::Binary { .. } | Rvalue::Cast { .. } | Rvalue::Load(_) => {
-            PointerBaseFact::Unknown
-        }
+        Rvalue::Unary { .. }
+        | Rvalue::Binary { .. }
+        | Rvalue::Cast { .. }
+        | Rvalue::Load(_)
+        | Rvalue::LoadPointer { .. } => PointerBaseFact::Unknown,
     }
 }
 
