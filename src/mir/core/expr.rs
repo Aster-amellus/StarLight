@@ -230,6 +230,7 @@ pub(crate) fn binary_operation_is_total_for_i32_rhs(
             | MirBinaryOp::Shr,
             ScalarType::F32,
         ) => false,
+        (_, ScalarType::CInteger(_)) => false,
     }
 }
 
@@ -518,6 +519,9 @@ pub fn fold_unary_const(op: MirUnaryOp, value: ConstValue, ty: ScalarType) -> Op
     match (op, ty) {
         (MirUnaryOp::Pos, _) => Some(value),
         (MirUnaryOp::Neg, ScalarType::I32) => Some(ConstValue::I32(value.to_i32().wrapping_neg())),
+        (MirUnaryOp::Neg, ScalarType::CInteger(_)) => {
+            Some(ConstValue::I32(value.to_i32().wrapping_neg()))
+        }
         (MirUnaryOp::Neg, ScalarType::F32) => Some(ConstValue::F32((-value.to_f32()).to_bits())),
         (MirUnaryOp::Not, _) => Some(ConstValue::I32(i32::from(!value.is_true()))),
     }

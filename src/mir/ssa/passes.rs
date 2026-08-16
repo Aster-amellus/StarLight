@@ -567,7 +567,7 @@ impl SsaSccpSolver {
 
 fn initial_zero_sccp_value(ty: &MirType) -> SccpValue {
     match ty {
-        MirType::I32 => SccpValue::Const(ConstValue::I32(0)),
+        MirType::I32 | MirType::CInteger(_) => SccpValue::Const(ConstValue::I32(0)),
         MirType::F32 => SccpValue::Const(ConstValue::F32(0.0f32.to_bits())),
         MirType::Void | MirType::Pointer { .. } => SccpValue::Overdefined,
     }

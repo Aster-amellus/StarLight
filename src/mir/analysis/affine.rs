@@ -788,7 +788,7 @@ impl AffineMemoryAccess {
         let element = element.or_else(|| match root {
             Place::Deref(pointer) => match function.locals.get(pointer)?.ty {
                 MirType::Pointer { pointee } => Some(pointee),
-                MirType::Void | MirType::I32 | MirType::F32 => None,
+                MirType::Void | MirType::I32 | MirType::F32 | MirType::CInteger(_) => None,
             },
             Place::Local(_)
             | Place::Global(_)

@@ -639,7 +639,9 @@ fn match_pointwise_candidate_for_factor(
             .get(*local)
             .map(|declaration| declaration.ty)
         {
-            Some(MirType::I32 | MirType::Pointer { .. }) => private_pressure.integer += 1,
+            Some(MirType::I32 | MirType::CInteger(_) | MirType::Pointer { .. }) => {
+                private_pressure.integer += 1
+            }
             Some(MirType::F32) => private_pressure.float += 1,
             Some(MirType::Void) | None => return Err(Reject::ScalarShape),
         }

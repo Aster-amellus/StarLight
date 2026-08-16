@@ -582,6 +582,8 @@ fn phi_copy_statement(dst: VRegId, src: VRegId) -> LirStatement {
 fn zero_value(ty: MirType) -> ConstValue {
     match ty {
         MirType::F32 => ConstValue::F32(0.0f32.to_bits()),
-        MirType::Void | MirType::I32 | MirType::Pointer { .. } => ConstValue::I32(0),
+        MirType::Void | MirType::I32 | MirType::CInteger(_) | MirType::Pointer { .. } => {
+            ConstValue::I32(0)
+        }
     }
 }

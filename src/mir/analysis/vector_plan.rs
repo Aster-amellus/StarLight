@@ -814,7 +814,7 @@ fn scalar_type_of_place(function: &MirFunction, place: &Place) -> Option<ScalarT
         }
         Place::Deref(local) => match function.locals.get(*local)?.ty {
             MirType::Pointer { pointee } => Some(pointee),
-            MirType::Void | MirType::I32 | MirType::F32 => None,
+            MirType::Void | MirType::I32 | MirType::F32 | MirType::CInteger(_) => None,
         },
         Place::Index { element, .. } => Some(*element),
         Place::PointerIndex { .. } => None,

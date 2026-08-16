@@ -18,4 +18,6 @@ pub use type_context::{
     RecordKind, RecordLayout, RecordType, TypeContext, TypeContextError, TypeDef, TypeId,
     TypeLayoutError,
 };
-pub use types::{ArrayType, ConstValue, HirType, ScalarType, TypeOf, ValueType};
+pub use types::{
+    ArrayType, CIntegerKind, ConstValue, HirType, IntSign, ScalarType, TypeOf, ValueType,
+};

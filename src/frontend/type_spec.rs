@@ -321,20 +321,23 @@ const FIELD_MAPPINGS: &[TypeSpecFieldMapping] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TypeFeature {
     Aliases,
+    ScalarIntegers,
 }
 
 impl TypeFeature {
-    const ALL: [Self; 1] = [Self::Aliases];
+    const ALL: [Self; 2] = [Self::Aliases, Self::ScalarIntegers];
 
     const fn bit(self) -> u8 {
         match self {
             Self::Aliases => 1 << 0,
+            Self::ScalarIntegers => 1 << 1,
         }
     }
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Aliases => "aliases",
+            Self::ScalarIntegers => "scalar-integers",
         }
     }
 }

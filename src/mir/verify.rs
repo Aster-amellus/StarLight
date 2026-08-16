@@ -568,6 +568,7 @@ fn scalar_mir_type(value: ScalarType) -> MirType {
     match value {
         ScalarType::I32 => MirType::I32,
         ScalarType::F32 => MirType::F32,
+        ScalarType::CInteger(kind) => MirType::CInteger(kind),
     }
 }
 

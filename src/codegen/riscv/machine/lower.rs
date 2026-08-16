@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::codegen::riscv::asm::align_to;
 use crate::error::CompileError;
 use crate::hir::symbol::{FunctionSig, ParamSig, SymbolId, SymbolTable};
-use crate::hir::types::{ConstValue, ScalarType};
+use crate::hir::types::{CIntegerKind, ConstValue, ScalarType};
 use crate::lir::{
     FrameObjectId, LirBlockId, LirFunction, LirOperand, LirPlace, LirRvalue, LirStatement,
     LirTerminator, VRegId,
@@ -84,7 +84,9 @@ impl AbiArgState {
                 self.float_index += 1;
                 Some(self.assign_integer_or_stack())
             }
-            MirType::I32 | MirType::Pointer { .. } => Some(self.assign_integer_or_stack()),
+            MirType::I32 | MirType::CInteger(_) | MirType::Pointer { .. } => {
+                Some(self.assign_integer_or_stack())
+            }
             MirType::Void => None,
         }
     }
@@ -295,7 +297,7 @@ impl<'a> LowerContext<'a> {
                     let slot = self.stack_arg_frame(stack_index);
                     let (class, opcode, name) = match ty {
                         MirType::F32 => (RegClass::Float, RvOpcode::Flw, "param_stack_float"),
-                        MirType::I32 | MirType::Pointer { .. } => {
+                        MirType::I32 | MirType::CInteger(_) | MirType::Pointer { .. } => {
                             (RegClass::Int, RvOpcode::Ld, "param_stack_int")
                         }
                         MirType::Void => continue,
@@ -474,7 +476,7 @@ impl<'a> LowerContext<'a> {
                 let reg_value = self.lower_operand(value, ret_ty)?;
                 let ret_reg = match ret_ty {
                     MirType::F32 => FA0,
-                    MirType::I32 | MirType::Pointer { .. } => A0,
+                    MirType::I32 | MirType::CInteger(_) | MirType::Pointer { .. } => A0,
                     MirType::Void => ZERO,
                 };
                 if ret_ty != MirType::Void {
@@ -696,7 +698,9 @@ impl<'a> LowerContext<'a> {
             let ret_ty = MirType::from_hir(sig.ret);
             let src = match ret_ty {
                 MirType::F32 => MachineReg::phys(FA0),
-                MirType::I32 | MirType::Pointer { .. } => MachineReg::phys(A0),
+                MirType::I32 | MirType::CInteger(_) | MirType::Pointer { .. } => {
+                    MachineReg::phys(A0)
+                }
                 MirType::Void => return Ok(()),
             };
             if let Some(dst) = self.place_vreg(destination) {
@@ -786,13 +790,13 @@ impl<'a> LowerContext<'a> {
     fn store_outgoing_stack_arg(&mut self, value: MachineReg, ty: MirType, stack_index: usize) {
         let value = match ty {
             MirType::F32 | MirType::Pointer { .. } => value,
-            MirType::I32 => self.sign_extend_i32_to_i64(value),
+            MirType::I32 | MirType::CInteger(_) => self.sign_extend_i32_to_i64(value),
             MirType::Void => return,
         };
         self.inst(
             MachineOpcode::Rv(match ty {
                 MirType::F32 => RvOpcode::Fsw,
-                MirType::I32 | MirType::Pointer { .. } => RvOpcode::Sd,
+                MirType::I32 | MirType::CInteger(_) | MirType::Pointer { .. } => RvOpcode::Sd,
                 MirType::Void => return,
             }),
             vec![
@@ -835,7 +839,7 @@ impl<'a> LowerContext<'a> {
                         MachineOpcode::Pseudo(PseudoOpcode::Copy),
                         vec![reg(MachineReg::virt(dst)), reg(arg)],
                     ),
-                    (MirUnaryOp::Neg, ScalarType::I32) => self.inst(
+                    (MirUnaryOp::Neg, ScalarType::I32 | ScalarType::CInteger(_)) => self.inst(
                         MachineOpcode::Rv(RvOpcode::Subw),
                         vec![
                             reg(MachineReg::virt(dst)),
@@ -847,7 +851,7 @@ impl<'a> LowerContext<'a> {
                         MachineOpcode::Rv(RvOpcode::FsgnjnS),
                         vec![reg(MachineReg::virt(dst)), reg(arg), reg(arg)],
                     ),
-                    (MirUnaryOp::Not, ScalarType::I32) => self.inst(
+                    (MirUnaryOp::Not, ScalarType::I32 | ScalarType::CInteger(_)) => self.inst(
                         MachineOpcode::Rv(RvOpcode::Sltiu),
                         vec![reg(MachineReg::virt(dst)), reg(arg), MachineOperand::imm(1)],
                     ),
@@ -889,7 +893,7 @@ impl<'a> LowerContext<'a> {
         ty: ScalarType,
     ) -> Result<MachineReg, CompileError> {
         let mir_ty = scalar_mir_type(ty);
-        if ty == ScalarType::I32 {
+        if matches!(ty, ScalarType::I32 | ScalarType::CInteger(_)) {
             if let Some(value) = const_i32(rhs) {
                 if let Some(result) = self.lower_i32_const_rhs_binary(op, lhs, value)? {
                     return Ok(result);
@@ -942,7 +946,7 @@ impl<'a> LowerContext<'a> {
             "bin",
         );
         match (op, ty) {
-            (MirBinaryOp::Eq, ScalarType::I32) => {
+            (MirBinaryOp::Eq, ScalarType::I32 | ScalarType::CInteger(_)) => {
                 let tmp = self.temp(RegClass::Int, Some(MirType::I32), "cmp");
                 self.inst(
                     MachineOpcode::Rv(RvOpcode::Sub),
@@ -957,7 +961,7 @@ impl<'a> LowerContext<'a> {
                     ],
                 );
             }
-            (MirBinaryOp::Ne, ScalarType::I32) => {
+            (MirBinaryOp::Ne, ScalarType::I32 | ScalarType::CInteger(_)) => {
                 let tmp = self.temp(RegClass::Int, Some(MirType::I32), "cmp");
                 self.inst(
                     MachineOpcode::Rv(RvOpcode::Sub),
@@ -972,8 +976,10 @@ impl<'a> LowerContext<'a> {
                     ],
                 );
             }
-            (MirBinaryOp::Lt, ScalarType::I32) => self.rv3(RvOpcode::Slt, dst, lhs, rhs),
-            (MirBinaryOp::Le, ScalarType::I32) => {
+            (MirBinaryOp::Lt, ScalarType::I32 | ScalarType::CInteger(_)) => {
+                self.rv3(RvOpcode::Slt, dst, lhs, rhs)
+            }
+            (MirBinaryOp::Le, ScalarType::I32 | ScalarType::CInteger(_)) => {
                 self.rv3(RvOpcode::Slt, dst, rhs, lhs);
                 self.inst(
                     MachineOpcode::Rv(RvOpcode::Xori),
@@ -984,8 +990,10 @@ impl<'a> LowerContext<'a> {
                     ],
                 );
             }
-            (MirBinaryOp::Gt, ScalarType::I32) => self.rv3(RvOpcode::Slt, dst, rhs, lhs),
-            (MirBinaryOp::Ge, ScalarType::I32) => {
+            (MirBinaryOp::Gt, ScalarType::I32 | ScalarType::CInteger(_)) => {
+                self.rv3(RvOpcode::Slt, dst, rhs, lhs)
+            }
+            (MirBinaryOp::Ge, ScalarType::I32 | ScalarType::CInteger(_)) => {
                 self.rv3(RvOpcode::Slt, dst, lhs, rhs);
                 self.inst(
                     MachineOpcode::Rv(RvOpcode::Xori),
@@ -996,16 +1004,36 @@ impl<'a> LowerContext<'a> {
                     ],
                 );
             }
-            (MirBinaryOp::Add, ScalarType::I32) => self.rv3(RvOpcode::Addw, dst, lhs, rhs),
-            (MirBinaryOp::Sub, ScalarType::I32) => self.rv3(RvOpcode::Subw, dst, lhs, rhs),
-            (MirBinaryOp::Mul, ScalarType::I32) => self.rv3(RvOpcode::Mulw, dst, lhs, rhs),
-            (MirBinaryOp::Div, ScalarType::I32) => self.rv3(RvOpcode::Divw, dst, lhs, rhs),
-            (MirBinaryOp::Rem, ScalarType::I32) => self.rv3(RvOpcode::Remw, dst, lhs, rhs),
-            (MirBinaryOp::BitAnd, ScalarType::I32) => self.rv3(RvOpcode::And, dst, lhs, rhs),
-            (MirBinaryOp::BitOr, ScalarType::I32) => self.rv3(RvOpcode::Or, dst, lhs, rhs),
-            (MirBinaryOp::BitXor, ScalarType::I32) => self.rv3(RvOpcode::Xor, dst, lhs, rhs),
-            (MirBinaryOp::Shl, ScalarType::I32) => self.rv3(RvOpcode::Sllw, dst, lhs, rhs),
-            (MirBinaryOp::Shr, ScalarType::I32) => self.rv3(RvOpcode::Sraw, dst, lhs, rhs),
+            (MirBinaryOp::Add, ScalarType::I32 | ScalarType::CInteger(_)) => {
+                self.rv3(RvOpcode::Addw, dst, lhs, rhs)
+            }
+            (MirBinaryOp::Sub, ScalarType::I32 | ScalarType::CInteger(_)) => {
+                self.rv3(RvOpcode::Subw, dst, lhs, rhs)
+            }
+            (MirBinaryOp::Mul, ScalarType::I32 | ScalarType::CInteger(_)) => {
+                self.rv3(RvOpcode::Mulw, dst, lhs, rhs)
+            }
+            (MirBinaryOp::Div, ScalarType::I32 | ScalarType::CInteger(_)) => {
+                self.rv3(RvOpcode::Divw, dst, lhs, rhs)
+            }
+            (MirBinaryOp::Rem, ScalarType::I32 | ScalarType::CInteger(_)) => {
+                self.rv3(RvOpcode::Remw, dst, lhs, rhs)
+            }
+            (MirBinaryOp::BitAnd, ScalarType::I32 | ScalarType::CInteger(_)) => {
+                self.rv3(RvOpcode::And, dst, lhs, rhs)
+            }
+            (MirBinaryOp::BitOr, ScalarType::I32 | ScalarType::CInteger(_)) => {
+                self.rv3(RvOpcode::Or, dst, lhs, rhs)
+            }
+            (MirBinaryOp::BitXor, ScalarType::I32 | ScalarType::CInteger(_)) => {
+                self.rv3(RvOpcode::Xor, dst, lhs, rhs)
+            }
+            (MirBinaryOp::Shl, ScalarType::I32 | ScalarType::CInteger(_)) => {
+                self.rv3(RvOpcode::Sllw, dst, lhs, rhs)
+            }
+            (MirBinaryOp::Shr, ScalarType::I32 | ScalarType::CInteger(_)) => {
+                self.rv3(RvOpcode::Sraw, dst, lhs, rhs)
+            }
             (MirBinaryOp::Eq, ScalarType::F32) => self.rv3(RvOpcode::FeqS, dst, lhs, rhs),
             (MirBinaryOp::Ne, ScalarType::F32) => {
                 self.rv3(RvOpcode::FeqS, dst, lhs, rhs);
@@ -1677,7 +1705,7 @@ impl<'a> LowerContext<'a> {
                 }
                 MachineReg::virt(dst)
             }
-            MirType::I32 | MirType::Pointer { .. } => {
+            MirType::I32 | MirType::CInteger(_) | MirType::Pointer { .. } => {
                 let dst = self.temp(RegClass::Int, Some(expected), "const");
                 self.inst(
                     MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
@@ -1702,7 +1730,7 @@ impl<'a> LowerContext<'a> {
                 );
                 MachineReg::virt(dst)
             }
-            MirType::I32 | MirType::Pointer { .. } => MachineReg::phys(ZERO),
+            MirType::I32 | MirType::CInteger(_) | MirType::Pointer { .. } => MachineReg::phys(ZERO),
             MirType::Void => MachineReg::phys(ZERO),
         }
     }
@@ -1945,6 +1973,7 @@ impl<'a> LowerContext<'a> {
         let dst = self.temp(class, Some(ty), "load");
         let opcode = match ty {
             MirType::I32 => RvOpcode::Lw,
+            MirType::CInteger(kind) => c_integer_load_opcode(kind),
             MirType::Pointer { .. } => RvOpcode::Ld,
             MirType::F32 => RvOpcode::Flw,
             MirType::Void => return MachineReg::phys(ZERO),
@@ -1967,6 +1996,7 @@ impl<'a> LowerContext<'a> {
     fn store_addr_offset(&mut self, addr: MachineReg, value: MachineReg, ty: MirType, offset: i64) {
         let opcode = match ty {
             MirType::I32 => RvOpcode::Sw,
+            MirType::CInteger(kind) => c_integer_store_opcode(kind),
             MirType::Pointer { .. } => RvOpcode::Sd,
             MirType::F32 => RvOpcode::Fsw,
             MirType::Void => return,
@@ -2178,7 +2208,7 @@ fn caller_clobbered_defs_for_call(sig: &FunctionSig) -> Vec<PhysReg> {
                 defs.push(FA0);
             }
         }
-        MirType::I32 | MirType::Pointer { .. } => {
+        MirType::I32 | MirType::CInteger(_) | MirType::Pointer { .. } => {
             if !defs.contains(&A0) {
                 defs.push(A0);
             }
@@ -2194,7 +2224,7 @@ fn reg(reg_value: MachineReg) -> MachineOperand {
 
 fn reg_class_for_type(ty: MirType) -> Option<RegClass> {
     match ty {
-        MirType::I32 | MirType::Pointer { .. } => Some(RegClass::Int),
+        MirType::I32 | MirType::CInteger(_) | MirType::Pointer { .. } => Some(RegClass::Int),
         MirType::F32 => Some(RegClass::Float),
         MirType::Void => None,
     }
@@ -2202,8 +2232,31 @@ fn reg_class_for_type(ty: MirType) -> Option<RegClass> {
 
 fn reg_class_for_scalar(ty: ScalarType) -> RegClass {
     match ty {
-        ScalarType::I32 => RegClass::Int,
+        ScalarType::I32 | ScalarType::CInteger(_) => RegClass::Int,
         ScalarType::F32 => RegClass::Float,
+    }
+}
+
+fn c_integer_load_opcode(kind: CIntegerKind) -> RvOpcode {
+    match kind {
+        CIntegerKind::Bool
+        | CIntegerKind::PlainChar
+        | CIntegerKind::Char(crate::hir::IntSign::Unsigned) => RvOpcode::Lbu,
+        CIntegerKind::Char(crate::hir::IntSign::Signed) => RvOpcode::Lb,
+        CIntegerKind::Short(crate::hir::IntSign::Signed) => RvOpcode::Lh,
+        CIntegerKind::Short(crate::hir::IntSign::Unsigned) => RvOpcode::Lhu,
+        CIntegerKind::Int(crate::hir::IntSign::Signed) => RvOpcode::Lw,
+        CIntegerKind::Int(crate::hir::IntSign::Unsigned) => RvOpcode::Lwu,
+        CIntegerKind::Long(_) | CIntegerKind::LongLong(_) => RvOpcode::Ld,
+    }
+}
+
+fn c_integer_store_opcode(kind: CIntegerKind) -> RvOpcode {
+    match kind {
+        CIntegerKind::Bool | CIntegerKind::PlainChar | CIntegerKind::Char(_) => RvOpcode::Sb,
+        CIntegerKind::Short(_) => RvOpcode::Sh,
+        CIntegerKind::Int(_) => RvOpcode::Sw,
+        CIntegerKind::Long(_) | CIntegerKind::LongLong(_) => RvOpcode::Sd,
     }
 }
 
@@ -2700,6 +2753,7 @@ fn reverse_compare(op: MirBinaryOp) -> MirBinaryOp {
 fn scalar_mir_type(ty: ScalarType) -> MirType {
     match ty {
         ScalarType::I32 => MirType::I32,
+        ScalarType::CInteger(kind) => MirType::CInteger(kind),
         ScalarType::F32 => MirType::F32,
     }
 }

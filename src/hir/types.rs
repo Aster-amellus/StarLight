@@ -2,12 +2,118 @@ use crate::error::CompileError;
 use crate::frontend::ast;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IntSign {
+    Signed,
+    Unsigned,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CIntegerKind {
+    Bool,
+    PlainChar,
+    Char(IntSign),
+    Short(IntSign),
+    Int(IntSign),
+    Long(IntSign),
+    LongLong(IntSign),
+}
+
+impl CIntegerKind {
+    pub const fn is_signed(self) -> bool {
+        matches!(
+            self,
+            Self::Char(IntSign::Signed)
+                | Self::Short(IntSign::Signed)
+                | Self::Int(IntSign::Signed)
+                | Self::Long(IntSign::Signed)
+                | Self::LongLong(IntSign::Signed)
+        )
+    }
+
+    pub const fn bits(self) -> u8 {
+        match self {
+            Self::Bool | Self::PlainChar | Self::Char(_) => 8,
+            Self::Short(_) => 16,
+            Self::Int(_) => 32,
+            Self::Long(_) | Self::LongLong(_) => 64,
+        }
+    }
+
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Bool => 0,
+            Self::PlainChar | Self::Char(_) => 1,
+            Self::Short(_) => 2,
+            Self::Int(_) => 3,
+            Self::Long(_) => 4,
+            Self::LongLong(_) => 5,
+        }
+    }
+
+    pub const fn promoted(self) -> Self {
+        match self {
+            Self::Bool | Self::PlainChar | Self::Char(_) | Self::Short(_) => {
+                Self::Int(IntSign::Signed)
+            }
+            other => other,
+        }
+    }
+
+    pub const fn unsigned_variant(self) -> Self {
+        match self {
+            Self::Bool => Self::Bool,
+            Self::PlainChar | Self::Char(_) => Self::Char(IntSign::Unsigned),
+            Self::Short(_) => Self::Short(IntSign::Unsigned),
+            Self::Int(_) => Self::Int(IntSign::Unsigned),
+            Self::Long(_) => Self::Long(IntSign::Unsigned),
+            Self::LongLong(_) => Self::LongLong(IntSign::Unsigned),
+        }
+    }
+
+    pub const fn signed_variant(self) -> Self {
+        match self {
+            Self::Bool => Self::Bool,
+            Self::PlainChar | Self::Char(_) => Self::Char(IntSign::Signed),
+            Self::Short(_) => Self::Short(IntSign::Signed),
+            Self::Int(_) => Self::Int(IntSign::Signed),
+            Self::Long(_) => Self::Long(IntSign::Signed),
+            Self::LongLong(_) => Self::LongLong(IntSign::Signed),
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Bool => "_Bool",
+            Self::PlainChar => "char",
+            Self::Char(IntSign::Signed) => "signed char",
+            Self::Char(IntSign::Unsigned) => "unsigned char",
+            Self::Short(IntSign::Signed) => "short",
+            Self::Short(IntSign::Unsigned) => "unsigned short",
+            Self::Int(IntSign::Signed) => "int",
+            Self::Int(IntSign::Unsigned) => "unsigned int",
+            Self::Long(IntSign::Signed) => "long",
+            Self::Long(IntSign::Unsigned) => "unsigned long",
+            Self::LongLong(IntSign::Signed) => "long long",
+            Self::LongLong(IntSign::Unsigned) => "unsigned long long",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ScalarType {
     I32,
     F32,
+    CInteger(CIntegerKind),
 }
 
 impl ScalarType {
+    pub const fn storage_bytes(self) -> u64 {
+        match self {
+            Self::I32 | Self::F32 => 4,
+            Self::CInteger(kind) => (kind.bits() as u64 + 7) / 8,
+        }
+    }
+
     pub fn from_ast(ty: ast::Type) -> Result<Self, CompileError> {
         match ty {
             ast::Type::Int => Ok(Self::I32),
@@ -20,6 +126,7 @@ impl ScalarType {
         match self {
             Self::I32 => HirType::I32,
             Self::F32 => HirType::F32,
+            Self::CInteger(kind) => HirType::CInteger(kind),
         }
     }
 
@@ -27,6 +134,7 @@ impl ScalarType {
         match self {
             Self::I32 => "i32",
             Self::F32 => "f32",
+            Self::CInteger(kind) => kind.name(),
         }
     }
 }
@@ -36,6 +144,7 @@ pub enum HirType {
     Void,
     I32,
     F32,
+    CInteger(CIntegerKind),
     Pointer { pointee: ScalarType },
 }
 
@@ -52,6 +161,7 @@ impl HirType {
         match self {
             Self::I32 => Some(ScalarType::I32),
             Self::F32 => Some(ScalarType::F32),
+            Self::CInteger(kind) => Some(ScalarType::CInteger(kind)),
             Self::Void | Self::Pointer { .. } => None,
         }
     }
@@ -61,6 +171,7 @@ impl HirType {
             Self::Void => ValueType::Void,
             Self::I32 => ValueType::Scalar(ScalarType::I32),
             Self::F32 => ValueType::Scalar(ScalarType::F32),
+            Self::CInteger(kind) => ValueType::Scalar(ScalarType::CInteger(kind)),
             Self::Pointer { pointee } => ValueType::Pointer { pointee },
         }
     }
@@ -70,6 +181,7 @@ impl HirType {
             Self::Void => "void".to_string(),
             Self::I32 => "i32".to_string(),
             Self::F32 => "f32".to_string(),
+            Self::CInteger(kind) => kind.name().to_string(),
             Self::Pointer { pointee } => format!("*{}", pointee.name()),
         }
     }
@@ -135,6 +247,7 @@ impl ConstValue {
     pub fn zero(ty: ScalarType) -> Self {
         match ty {
             ScalarType::I32 => Self::I32(0),
+            ScalarType::CInteger(_) => Self::I32(0),
             ScalarType::F32 => Self::F32(0.0f32.to_bits()),
         }
     }
@@ -170,6 +283,7 @@ impl ConstValue {
     pub fn cast_to(self, ty: ScalarType) -> Self {
         match ty {
             ScalarType::I32 => Self::I32(self.to_i32()),
+            ScalarType::CInteger(_) => Self::I32(self.to_i32()),
             ScalarType::F32 => Self::F32(self.to_f32().to_bits()),
         }
     }

@@ -12,6 +12,7 @@ use crate::frontend::lexer::{Lexer, Token, TokenKind};
 use crate::frontend::type_spec::{
     ExecutableTypeSpec, TypeAliasBinding, TypeFeature, TypeFeatureSet, validate_type_configuration,
 };
+use crate::hir::types::{CIntegerKind, IntSign};
 
 use std::collections::BTreeMap;
 
@@ -378,12 +379,16 @@ impl Parser {
     }
 
     fn parse_common_c_type_spec(&mut self) -> Result<CommonCTypeSpec, CompileError> {
-        if self.eat(&TokenKind::IntKw) {
+        if self.at(&TokenKind::IntKw) && self.next_token_is_c_integer_specifier() {
+            self.parse_common_c_integer_type_spec()
+        } else if self.eat(&TokenKind::IntKw) {
             Ok(CommonCTypeSpec::Builtin(Type::Int))
         } else if self.eat(&TokenKind::FloatKw) {
             Ok(CommonCTypeSpec::Builtin(Type::Float))
         } else if self.eat(&TokenKind::Void) {
             Ok(CommonCTypeSpec::Builtin(Type::Void))
+        } else if self.current_token_is_c_integer_specifier() {
+            self.parse_common_c_integer_type_spec()
         } else if self.at(&TokenKind::Struct) || self.at(&TokenKind::Union) {
             self.parse_common_c_record_spec()
         } else if self.at(&TokenKind::Enum) {
@@ -399,6 +404,101 @@ impl Parser {
         } else {
             Err(self.error_here("expected CommonC type specifier"))
         }
+    }
+
+    fn parse_common_c_integer_type_spec(&mut self) -> Result<CommonCTypeSpec, CompileError> {
+        self.require_type_feature(TypeFeature::ScalarIntegers, "scalar integer type")?;
+        let mut signed = false;
+        let mut unsigned = false;
+        let mut short = false;
+        let mut long_count = 0u8;
+        let mut char_spec = false;
+        let mut bool_spec = false;
+        let mut int_spec = false;
+
+        while self.current_token_is_c_integer_specifier() || self.at(&TokenKind::IntKw) {
+            if self.eat(&TokenKind::Signed) {
+                if signed || unsigned {
+                    return Err(
+                        self.error_at_previous("conflicting or duplicate integer sign specifier")
+                    );
+                }
+                signed = true;
+            } else if self.eat(&TokenKind::Unsigned) {
+                if signed || unsigned {
+                    return Err(
+                        self.error_at_previous("conflicting or duplicate integer sign specifier")
+                    );
+                }
+                unsigned = true;
+            } else if self.eat(&TokenKind::Short) {
+                if short || long_count != 0 || char_spec || bool_spec {
+                    return Err(
+                        self.error_at_previous("invalid short integer specifier combination")
+                    );
+                }
+                short = true;
+            } else if self.eat(&TokenKind::Long) {
+                if short || char_spec || bool_spec || long_count >= 2 {
+                    return Err(
+                        self.error_at_previous("invalid long integer specifier combination")
+                    );
+                }
+                long_count += 1;
+            } else if self.eat(&TokenKind::Char) {
+                if char_spec || bool_spec || int_spec || short || long_count != 0 {
+                    return Err(
+                        self.error_at_previous("invalid char integer specifier combination")
+                    );
+                }
+                char_spec = true;
+            } else if self.eat(&TokenKind::Bool) {
+                if signed
+                    || unsigned
+                    || short
+                    || long_count != 0
+                    || char_spec
+                    || bool_spec
+                    || int_spec
+                {
+                    return Err(
+                        self.error_at_previous("invalid _Bool integer specifier combination")
+                    );
+                }
+                bool_spec = true;
+            } else if self.eat(&TokenKind::IntKw) {
+                if char_spec || bool_spec || int_spec {
+                    return Err(self.error_at_previous("invalid int specifier combination"));
+                }
+                int_spec = true;
+            } else {
+                break;
+            }
+        }
+
+        let sign = if unsigned {
+            IntSign::Unsigned
+        } else {
+            IntSign::Signed
+        };
+        let kind = if bool_spec {
+            CIntegerKind::Bool
+        } else if char_spec {
+            if signed || unsigned {
+                CIntegerKind::Char(sign)
+            } else {
+                CIntegerKind::PlainChar
+            }
+        } else if short {
+            CIntegerKind::Short(sign)
+        } else if long_count == 2 {
+            CIntegerKind::LongLong(sign)
+        } else if long_count == 1 {
+            CIntegerKind::Long(sign)
+        } else {
+            CIntegerKind::Int(sign)
+        };
+        Ok(CommonCTypeSpec::Integer(kind))
     }
 
     fn parse_common_c_record_spec(&mut self) -> Result<CommonCTypeSpec, CompileError> {
@@ -990,6 +1090,7 @@ impl Parser {
             || self.at(&TokenKind::Struct)
             || self.at(&TokenKind::Union)
             || self.at(&TokenKind::Enum)
+            || self.current_token_is_c_integer_specifier()
             || (self.common_c_type_features_enabled()
                 && matches!(
                     self.peek().kind,
@@ -1004,7 +1105,46 @@ impl Parser {
                 || self
                     .common_c_features
                     .contains(CommonCFeature::FunctionPointers)
-                || self.type_features.contains(TypeFeature::Aliases))
+                || self.type_features.contains(TypeFeature::Aliases)
+                || self.type_features.contains(TypeFeature::ScalarIntegers))
+    }
+
+    fn current_token_is_c_integer_specifier(&self) -> bool {
+        matches!(
+            self.peek().kind,
+            TokenKind::Bool
+                | TokenKind::Char
+                | TokenKind::Signed
+                | TokenKind::Unsigned
+                | TokenKind::Short
+                | TokenKind::Long
+        )
+    }
+
+    fn next_token_is_c_integer_specifier(&self) -> bool {
+        let Some(token) = self.tokens.get(self.pos + 1) else {
+            return false;
+        };
+        matches!(
+            token.kind,
+            TokenKind::Bool
+                | TokenKind::Char
+                | TokenKind::Signed
+                | TokenKind::Unsigned
+                | TokenKind::Short
+                | TokenKind::Long
+        )
+    }
+
+    fn require_type_feature(
+        &self,
+        feature: TypeFeature,
+        construct: &str,
+    ) -> Result<(), CompileError> {
+        if self.type_features.contains(feature) {
+            return Ok(());
+        }
+        Err(self.error_here(format!("{construct} requires type feature '{feature}'")))
     }
 
     fn parse_expr(&mut self) -> Result<Expr, CompileError> {
@@ -1591,6 +1731,12 @@ impl Parser {
             | TokenKind::IntKw
             | TokenKind::FloatKw
             | TokenKind::Void
+            | TokenKind::Bool
+            | TokenKind::Char
+            | TokenKind::Signed
+            | TokenKind::Unsigned
+            | TokenKind::Short
+            | TokenKind::Long
             | TokenKind::Struct
             | TokenKind::Union
             | TokenKind::Enum => true,

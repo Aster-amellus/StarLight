@@ -1,7 +1,7 @@
 use crate::collection::{Arena, Id};
 use crate::hir::symbol::{FunctionSig, SymbolId, SymbolTable};
 use crate::hir::tree::GlobalInit;
-use crate::hir::types::{ConstValue, HirType, ScalarType, ValueType, product_or_one};
+use crate::hir::types::{CIntegerKind, ConstValue, HirType, ScalarType, ValueType, product_or_one};
 
 pub type LocalId = Id<LocalDecl>;
 pub type BasicBlockId = Id<BasicBlock>;
@@ -70,6 +70,7 @@ pub enum MirType {
     Void,
     I32,
     F32,
+    CInteger(CIntegerKind),
     Pointer { pointee: ScalarType },
 }
 
@@ -79,6 +80,7 @@ impl MirType {
             HirType::Void => Self::Void,
             HirType::I32 => Self::I32,
             HirType::F32 => Self::F32,
+            HirType::CInteger(kind) => Self::CInteger(kind),
             HirType::Pointer { pointee } => Self::Pointer { pointee },
         }
     }
@@ -88,6 +90,7 @@ impl MirType {
             ValueType::Void => Self::Void,
             ValueType::Scalar(ScalarType::I32) => Self::I32,
             ValueType::Scalar(ScalarType::F32) => Self::F32,
+            ValueType::Scalar(ScalarType::CInteger(kind)) => Self::CInteger(kind),
             ValueType::Pointer { pointee } => Self::Pointer { pointee },
         }
     }
@@ -96,6 +99,7 @@ impl MirType {
         match ty {
             ScalarType::I32 => Self::I32,
             ScalarType::F32 => Self::F32,
+            ScalarType::CInteger(kind) => Self::CInteger(kind),
         }
     }
 
@@ -103,6 +107,7 @@ impl MirType {
         match self {
             Self::I32 => Some(ScalarType::I32),
             Self::F32 => Some(ScalarType::F32),
+            Self::CInteger(kind) => Some(ScalarType::CInteger(kind)),
             Self::Void | Self::Pointer { .. } => None,
         }
     }
@@ -112,6 +117,7 @@ impl MirType {
             Self::Void => "void".to_string(),
             Self::I32 => "i32".to_string(),
             Self::F32 => "f32".to_string(),
+            Self::CInteger(kind) => kind.name().to_string(),
             Self::Pointer { pointee } => format!("*{}", pointee.name()),
         }
     }

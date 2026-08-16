@@ -719,6 +719,7 @@ impl<'a> FunctionBuilder<'a> {
         let one = match scalar {
             ScalarType::I32 => ConstValue::I32(1),
             ScalarType::F32 => ConstValue::F32(1.0f32.to_bits()),
+            ScalarType::CInteger(_) => ConstValue::I32(1),
         };
         let updated_local = self.new_temp(MirType::from_hir(scalar.as_hir_type()));
         self.push_statement(Statement::Assign {

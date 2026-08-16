@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::hir::types::{CIntegerKind, IntSign};
+
 static NEXT_CONTEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Interned HIR type identifier.
@@ -19,6 +21,7 @@ pub enum TypeDef {
     Void,
     I32,
     F32,
+    CInteger(CIntegerKind),
     Pointer(TypeId),
     Array { element: TypeId, len: ArrayLen },
     Function { ret: TypeId, params: FunctionParams },
@@ -73,6 +76,17 @@ pub struct TypeContext {
     void: TypeId,
     i32: TypeId,
     f32: TypeId,
+    c_bool: TypeId,
+    c_plain_char: TypeId,
+    c_signed_char: TypeId,
+    c_unsigned_char: TypeId,
+    c_signed_short: TypeId,
+    c_unsigned_short: TypeId,
+    c_unsigned_int: TypeId,
+    c_signed_long: TypeId,
+    c_unsigned_long: TypeId,
+    c_signed_long_long: TypeId,
+    c_unsigned_long_long: TypeId,
 }
 
 impl TypeContext {
@@ -92,10 +106,41 @@ impl TypeContext {
             void: invalid,
             i32: invalid,
             f32: invalid,
+            c_bool: invalid,
+            c_plain_char: invalid,
+            c_signed_char: invalid,
+            c_unsigned_char: invalid,
+            c_signed_short: invalid,
+            c_unsigned_short: invalid,
+            c_unsigned_int: invalid,
+            c_signed_long: invalid,
+            c_unsigned_long: invalid,
+            c_signed_long_long: invalid,
+            c_unsigned_long_long: invalid,
         };
         context.void = context.intern_unchecked(TypeDef::Void);
         context.i32 = context.intern_unchecked(TypeDef::I32);
         context.f32 = context.intern_unchecked(TypeDef::F32);
+        context.c_bool = context.intern_unchecked(TypeDef::CInteger(CIntegerKind::Bool));
+        context.c_plain_char = context.intern_unchecked(TypeDef::CInteger(CIntegerKind::PlainChar));
+        context.c_signed_char =
+            context.intern_unchecked(TypeDef::CInteger(CIntegerKind::Char(IntSign::Signed)));
+        context.c_unsigned_char =
+            context.intern_unchecked(TypeDef::CInteger(CIntegerKind::Char(IntSign::Unsigned)));
+        context.c_signed_short =
+            context.intern_unchecked(TypeDef::CInteger(CIntegerKind::Short(IntSign::Signed)));
+        context.c_unsigned_short =
+            context.intern_unchecked(TypeDef::CInteger(CIntegerKind::Short(IntSign::Unsigned)));
+        context.c_unsigned_int =
+            context.intern_unchecked(TypeDef::CInteger(CIntegerKind::Int(IntSign::Unsigned)));
+        context.c_signed_long =
+            context.intern_unchecked(TypeDef::CInteger(CIntegerKind::Long(IntSign::Signed)));
+        context.c_unsigned_long =
+            context.intern_unchecked(TypeDef::CInteger(CIntegerKind::Long(IntSign::Unsigned)));
+        context.c_signed_long_long =
+            context.intern_unchecked(TypeDef::CInteger(CIntegerKind::LongLong(IntSign::Signed)));
+        context.c_unsigned_long_long =
+            context.intern_unchecked(TypeDef::CInteger(CIntegerKind::LongLong(IntSign::Unsigned)));
         context
     }
 
@@ -111,7 +156,25 @@ impl TypeContext {
         self.f32
     }
 
+    pub const fn c_integer(&self, kind: CIntegerKind) -> TypeId {
+        match kind {
+            CIntegerKind::Bool => self.c_bool,
+            CIntegerKind::PlainChar => self.c_plain_char,
+            CIntegerKind::Char(IntSign::Signed) => self.c_signed_char,
+            CIntegerKind::Char(IntSign::Unsigned) => self.c_unsigned_char,
+            CIntegerKind::Short(IntSign::Signed) => self.c_signed_short,
+            CIntegerKind::Short(IntSign::Unsigned) => self.c_unsigned_short,
+            CIntegerKind::Int(IntSign::Signed) => self.i32,
+            CIntegerKind::Int(IntSign::Unsigned) => self.c_unsigned_int,
+            CIntegerKind::Long(IntSign::Signed) => self.c_signed_long,
+            CIntegerKind::Long(IntSign::Unsigned) => self.c_unsigned_long,
+            CIntegerKind::LongLong(IntSign::Signed) => self.c_signed_long_long,
+            CIntegerKind::LongLong(IntSign::Unsigned) => self.c_unsigned_long_long,
+        }
+    }
+
     pub fn intern(&mut self, def: TypeDef) -> Result<TypeId, TypeContextError> {
+        let def = canonical_type_def(def);
         self.validate_def(&def)?;
         Ok(self.intern_unchecked(def))
     }
@@ -232,6 +295,7 @@ impl TypeContext {
             Ok(TypeDef::Void) => f.write_str("void"),
             Ok(TypeDef::I32) => f.write_str("i32"),
             Ok(TypeDef::F32) => f.write_str("f32"),
+            Ok(TypeDef::CInteger(kind)) => f.write_str(kind.name()),
             Ok(TypeDef::Pointer(pointee)) => {
                 f.write_str("*")?;
                 self.fmt_type(*pointee, f)
@@ -287,7 +351,7 @@ impl TypeContext {
 
     fn validate_def(&self, def: &TypeDef) -> Result<(), TypeContextError> {
         match def {
-            TypeDef::Void | TypeDef::I32 | TypeDef::F32 => Ok(()),
+            TypeDef::Void | TypeDef::I32 | TypeDef::F32 | TypeDef::CInteger(_) => Ok(()),
             TypeDef::Pointer(pointee) => self.validate_type_id(*pointee),
             TypeDef::Array { element, .. } => self.validate_type_id(*element),
             TypeDef::Function { ret, params } => {
@@ -327,6 +391,13 @@ impl TypeContext {
 impl Default for TypeContext {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn canonical_type_def(def: TypeDef) -> TypeDef {
+    match def {
+        TypeDef::CInteger(CIntegerKind::Int(IntSign::Signed)) => TypeDef::I32,
+        other => other,
     }
 }
 
@@ -431,6 +502,7 @@ impl DataLayout {
                 size: self.scalar_size,
                 align: self.scalar_align,
             }),
+            Ok(TypeDef::CInteger(kind)) => Ok(self.c_integer_layout(*kind)),
             Ok(TypeDef::Pointer(_)) => Ok(ObjectLayout {
                 size: self.pointer_size,
                 align: self.pointer_align,
@@ -617,6 +689,19 @@ impl DataLayout {
             object: ObjectLayout { size, align },
             fields: out,
         })
+    }
+}
+
+impl DataLayout {
+    pub const fn c_integer_layout(self, kind: CIntegerKind) -> ObjectLayout {
+        match kind {
+            CIntegerKind::Bool | CIntegerKind::PlainChar | CIntegerKind::Char(_) => {
+                ObjectLayout { size: 1, align: 1 }
+            }
+            CIntegerKind::Short(_) => ObjectLayout { size: 2, align: 2 },
+            CIntegerKind::Int(_) => ObjectLayout { size: 4, align: 4 },
+            CIntegerKind::Long(_) | CIntegerKind::LongLong(_) => ObjectLayout { size: 8, align: 8 },
+        }
     }
 }
 

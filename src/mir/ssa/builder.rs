@@ -838,11 +838,12 @@ fn local_size(local: &LocalDecl) -> i64 {
         return 8;
     }
     if let Some(object) = &local.object {
-        return (object.element_count() as i64 * 4).max(4);
+        return (object.element_count() as i64 * object.element.storage_bytes() as i64).max(4);
     }
     match local.ty {
         MirType::Void => 0,
         MirType::I32 | MirType::F32 => 4,
+        MirType::CInteger(kind) => (kind.bits() as i64 + 7) / 8,
         MirType::Pointer { .. } => 8,
     }
 }

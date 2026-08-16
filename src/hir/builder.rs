@@ -18,7 +18,9 @@ use crate::hir::type_context::{
     BitFieldLayout, DataLayout, FunctionParams, RecordField, RecordKind, TypeContext,
     TypeContextError, TypeDef, TypeId,
 };
-use crate::hir::types::{ArrayType, ConstValue, HirType, ScalarType, ValueType, product_or_one};
+use crate::hir::types::{
+    ArrayType, CIntegerKind, ConstValue, HirType, IntSign, ScalarType, ValueType, product_or_one,
+};
 
 pub fn build_typed_hir(ast: &ast::Program) -> Result<HirProgram, CompileError> {
     HirBuilder::new().build(ast)
@@ -619,6 +621,7 @@ impl HirBuilder {
             TypeDef::Void => Ok(HirType::Void),
             TypeDef::I32 => Ok(HirType::I32),
             TypeDef::F32 => Ok(HirType::F32),
+            TypeDef::CInteger(kind) => Ok(HirType::CInteger(*kind)),
             TypeDef::Enum(_) => Ok(HirType::I32),
             TypeDef::Record(_) => Err(CompileError::new(format!(
                 "CommonC aggregate return type '{}' requires psABI lowering and is not supported",
@@ -635,6 +638,7 @@ impl HirBuilder {
         match self.type_context.def(ty).map_err(type_context_error)? {
             TypeDef::I32 => Ok(ParamSig::scalar(HirType::I32)),
             TypeDef::F32 => Ok(ParamSig::scalar(HirType::F32)),
+            TypeDef::CInteger(kind) => Ok(ParamSig::scalar(HirType::CInteger(*kind))),
             TypeDef::Enum(_) => Ok(ParamSig::scalar(HirType::I32)),
             TypeDef::Record(_) => Err(CompileError::new(format!(
                 "CommonC aggregate parameter type '{}' requires psABI lowering and is not supported",
@@ -654,6 +658,12 @@ impl HirBuilder {
                 TypeDef::F32 => Ok(ParamSig {
                     ty: HirType::Pointer {
                         pointee: ScalarType::F32,
+                    },
+                    array: None,
+                }),
+                TypeDef::CInteger(kind) => Ok(ParamSig {
+                    ty: HirType::Pointer {
+                        pointee: ScalarType::CInteger(*kind),
                     },
                     array: None,
                 }),
@@ -1041,6 +1051,7 @@ impl HirBuilder {
             ast::CommonCTypeSpec::Builtin(ast::Type::Void) => Ok(self.type_context.void()),
             ast::CommonCTypeSpec::Builtin(ast::Type::Int) => Ok(self.type_context.i32()),
             ast::CommonCTypeSpec::Builtin(ast::Type::Float) => Ok(self.type_context.f32()),
+            ast::CommonCTypeSpec::Integer(kind) => Ok(self.type_context.c_integer(*kind)),
             ast::CommonCTypeSpec::TypedefName(name) => self
                 .lookup_typedef(name)
                 .ok_or_else(|| CompileError::new(format!("unknown typedef name '{name}'"))),
@@ -1495,6 +1506,7 @@ impl HirBuilder {
         match self.type_context.def(ty).map_err(type_context_error)? {
             TypeDef::I32 => Ok((HirType::I32, None)),
             TypeDef::F32 => Ok((HirType::F32, None)),
+            TypeDef::CInteger(kind) => Ok((HirType::CInteger(*kind), None)),
             TypeDef::Enum(_) => Ok((HirType::I32, None)),
             TypeDef::Record(_) => {
                 let layout = DataLayout::rv64_lp64d()
@@ -1586,7 +1598,11 @@ impl HirBuilder {
                 }
                 Ok(false)
             }
-            TypeDef::Void | TypeDef::I32 | TypeDef::F32 | TypeDef::Enum(_) => Ok(false),
+            TypeDef::Void
+            | TypeDef::I32
+            | TypeDef::F32
+            | TypeDef::CInteger(_)
+            | TypeDef::Enum(_) => Ok(false),
         }
     }
 
@@ -1609,6 +1625,7 @@ impl HirBuilder {
                 }
                 TypeDef::I32 => return Ok((ScalarType::I32, dims)),
                 TypeDef::F32 => return Ok((ScalarType::F32, dims)),
+                TypeDef::CInteger(kind) => return Ok((ScalarType::CInteger(*kind), dims)),
                 TypeDef::Enum(_) => return Ok((ScalarType::I32, dims)),
                 _ => {
                     return Err(CompileError::new(format!(
@@ -1870,6 +1887,9 @@ impl HirBuilder {
             (HirType::F32, Some(expr)) => Ok(HirStmt::Return(Some(
                 self.build_expr_as(expr, ScalarType::F32)?,
             ))),
+            (HirType::CInteger(kind), Some(expr)) => Ok(HirStmt::Return(Some(
+                self.build_expr_as(expr, ScalarType::CInteger(kind))?,
+            ))),
             (HirType::Pointer { .. }, Some(_)) => Err(CompileError::new(
                 "function cannot return pointer value in SysY",
             )),
@@ -1944,13 +1964,15 @@ impl HirBuilder {
                 let Some(ty) = expr.ty.scalar() else {
                     return Err(CompileError::new("unary operator requires scalar operand"));
                 };
+                let target = self.integer_promotion(ty);
+                let expr = self.cast_expr(expr, target)?;
                 let op = if op == ast::UnaryOp::Pos {
                     HirUnaryOp::Pos
                 } else {
                     HirUnaryOp::Neg
                 };
                 Ok(HirExpr::new(
-                    ValueType::Scalar(ty),
+                    ValueType::Scalar(target),
                     HirExprKind::Unary {
                         op,
                         expr: Box::new(expr),
@@ -1970,11 +1992,16 @@ impl HirBuilder {
                 ))
             }
             ast::UnaryOp::BitNot => {
-                if expr.ty != ValueType::Scalar(ScalarType::I32) {
+                let Some(ty) = expr.ty.scalar() else {
+                    return Err(CompileError::new("bitwise not requires an integer operand"));
+                };
+                if self.integer_kind(ty).is_none() {
                     return Err(CompileError::new("bitwise not requires an integer operand"));
                 }
+                let target = self.integer_promotion(ty);
+                let expr = self.cast_expr(expr, target)?;
                 Ok(HirExpr::new(
-                    ValueType::Scalar(ScalarType::I32),
+                    ValueType::Scalar(target),
                     HirExprKind::Unary {
                         op: HirUnaryOp::BitNot,
                         expr: Box::new(expr),
@@ -2026,38 +2053,45 @@ impl HirBuilder {
                 | ast::BinaryOp::Shl
                 | ast::BinaryOp::Shr
         );
-        if integer_only && (lhs_ty != ScalarType::I32 || rhs_ty != ScalarType::I32) {
+        if integer_only
+            && (self.integer_kind(lhs_ty).is_none() || self.integer_kind(rhs_ty).is_none())
+        {
             return Err(CompileError::new(
                 "bitwise and shift operators require integer operands",
             ));
         }
-        let operand_ty =
-            if !integer_only && (lhs_ty == ScalarType::F32 || rhs_ty == ScalarType::F32) {
-                ScalarType::F32
-            } else {
-                ScalarType::I32
-            };
+        let operand_ty = if matches!(op, ast::BinaryOp::Shl | ast::BinaryOp::Shr) {
+            self.integer_promotion(lhs_ty)
+        } else {
+            self.usual_arithmetic_type(lhs_ty, rhs_ty)?
+        };
+        let rhs_operand_ty = if matches!(op, ast::BinaryOp::Shl | ast::BinaryOp::Shr) {
+            self.integer_promotion(rhs_ty)
+        } else {
+            operand_ty
+        };
         if op == ast::BinaryOp::Rem && operand_ty == ScalarType::F32 {
             return Err(CompileError::new("float remainder is not supported"));
         }
         let lhs = self.cast_expr(lhs, operand_ty)?;
-        let rhs = self.cast_expr(rhs, operand_ty)?;
+        let rhs = self.cast_expr(rhs, rhs_operand_ty)?;
         let result_ty = match op {
             ast::BinaryOp::Eq
             | ast::BinaryOp::Ne
             | ast::BinaryOp::Lt
             | ast::BinaryOp::Le
             | ast::BinaryOp::Gt
-            | ast::BinaryOp::Ge
+            | ast::BinaryOp::Ge => ScalarType::I32,
+            ast::BinaryOp::Add
+            | ast::BinaryOp::Sub
+            | ast::BinaryOp::Mul
+            | ast::BinaryOp::Div
             | ast::BinaryOp::Rem
             | ast::BinaryOp::BitAnd
             | ast::BinaryOp::BitOr
             | ast::BinaryOp::BitXor
             | ast::BinaryOp::Shl
-            | ast::BinaryOp::Shr => ScalarType::I32,
-            ast::BinaryOp::Add | ast::BinaryOp::Sub | ast::BinaryOp::Mul | ast::BinaryOp::Div => {
-                operand_ty
-            }
+            | ast::BinaryOp::Shr => operand_ty,
             ast::BinaryOp::And | ast::BinaryOp::Or => ScalarType::I32,
         };
         Ok(HirExpr::new(
@@ -2081,11 +2115,7 @@ impl HirBuilder {
         let else_expr = self.build_expr(else_expr)?;
         match (then_expr.ty, else_expr.ty) {
             (ValueType::Scalar(lhs), ValueType::Scalar(rhs)) => {
-                let result_ty = if lhs == ScalarType::F32 || rhs == ScalarType::F32 {
-                    ScalarType::F32
-                } else {
-                    ScalarType::I32
-                };
+                let result_ty = self.usual_arithmetic_type(lhs, rhs)?;
                 let then_expr = self.cast_expr(then_expr, result_ty)?;
                 let else_expr = self.cast_expr(else_expr, result_ty)?;
                 Ok(HirExpr::new(
@@ -2149,18 +2179,24 @@ impl HirBuilder {
                 | ast::AssignOp::Shl
                 | ast::AssignOp::Shr
         );
-        if integer_only && (target_ty != ScalarType::I32 || rhs_ty != ScalarType::I32) {
+        if integer_only
+            && (self.integer_kind(target_ty).is_none() || self.integer_kind(rhs_ty).is_none())
+        {
             return Err(CompileError::new(
                 "remainder, bitwise, and shift assignments require integer operands",
             ));
         }
-        let operation_ty =
-            if !integer_only && (target_ty == ScalarType::F32 || rhs_ty == ScalarType::F32) {
-                ScalarType::F32
-            } else {
-                ScalarType::I32
-            };
-        let rhs = self.cast_expr(rhs, operation_ty)?;
+        let operation_ty = if matches!(op, ast::AssignOp::Shl | ast::AssignOp::Shr) {
+            self.integer_promotion(target_ty)
+        } else {
+            self.usual_arithmetic_type(target_ty, rhs_ty)?
+        };
+        let rhs_ty = if matches!(op, ast::AssignOp::Shl | ast::AssignOp::Shr) {
+            self.integer_promotion(rhs_ty)
+        } else {
+            operation_ty
+        };
+        let rhs = self.cast_expr(rhs, rhs_ty)?;
         Ok(HirExpr::new(
             ValueType::Scalar(target_ty),
             HirExprKind::CompoundAssign {
@@ -2288,6 +2324,68 @@ impl HirBuilder {
                 to: target,
             },
         ))
+    }
+
+    fn integer_kind(&self, ty: ScalarType) -> Option<CIntegerKind> {
+        match ty {
+            ScalarType::I32 => Some(CIntegerKind::Int(IntSign::Signed)),
+            ScalarType::CInteger(kind) => Some(kind),
+            ScalarType::F32 => None,
+        }
+    }
+
+    fn scalar_from_integer_kind(&self, kind: CIntegerKind) -> ScalarType {
+        if kind == CIntegerKind::Int(IntSign::Signed) {
+            ScalarType::I32
+        } else {
+            ScalarType::CInteger(kind)
+        }
+    }
+
+    fn integer_promotion(&self, ty: ScalarType) -> ScalarType {
+        match self.integer_kind(ty) {
+            Some(kind) => self.scalar_from_integer_kind(kind.promoted()),
+            None => ty,
+        }
+    }
+
+    fn usual_arithmetic_type(
+        &self,
+        lhs: ScalarType,
+        rhs: ScalarType,
+    ) -> Result<ScalarType, CompileError> {
+        if lhs == ScalarType::F32 || rhs == ScalarType::F32 {
+            return Ok(ScalarType::F32);
+        }
+        let Some(lhs) = self.integer_kind(self.integer_promotion(lhs)) else {
+            return Err(CompileError::new(
+                "arithmetic operator requires scalar operands",
+            ));
+        };
+        let Some(rhs) = self.integer_kind(self.integer_promotion(rhs)) else {
+            return Err(CompileError::new(
+                "arithmetic operator requires scalar operands",
+            ));
+        };
+        let result = if lhs == rhs {
+            lhs
+        } else if lhs.is_signed() == rhs.is_signed() {
+            if lhs.rank() >= rhs.rank() { lhs } else { rhs }
+        } else {
+            let (signed, unsigned) = if lhs.is_signed() {
+                (lhs, rhs)
+            } else {
+                (rhs, lhs)
+            };
+            if unsigned.rank() >= signed.rank() {
+                unsigned
+            } else if signed.bits() > unsigned.bits() {
+                signed
+            } else {
+                signed.unsigned_variant()
+            }
+        };
+        Ok(self.scalar_from_integer_kind(result))
     }
 
     fn build_assignment_target(
@@ -2487,6 +2585,7 @@ impl HirBuilder {
         match self.type_context.def(ty).map_err(type_context_error)? {
             TypeDef::I32 | TypeDef::Enum(_) => Ok(PlaceType::Scalar(ScalarType::I32)),
             TypeDef::F32 => Ok(PlaceType::Scalar(ScalarType::F32)),
+            TypeDef::CInteger(kind) => Ok(PlaceType::Scalar(ScalarType::CInteger(*kind))),
             TypeDef::Array { .. } => {
                 let (scalar, dims) = self.array_scalar_dims(ty)?;
                 Ok(PlaceType::Array(ArrayType::new(scalar, dims)))
@@ -2502,6 +2601,10 @@ impl HirBuilder {
                 }),
                 TypeDef::F32 => Ok(PlaceType::Pointer {
                     pointee: ScalarType::F32,
+                    dims: Vec::new(),
+                }),
+                TypeDef::CInteger(kind) => Ok(PlaceType::Pointer {
+                    pointee: ScalarType::CInteger(*kind),
                     dims: Vec::new(),
                 }),
                 TypeDef::Record(_) => Ok(PlaceType::CommonCPointer { pointee: *pointee }),
@@ -2804,6 +2907,7 @@ impl HirBuilder {
             HirType::Void => Ok(self.type_context.void()),
             HirType::I32 => Ok(self.type_context.i32()),
             HirType::F32 => Ok(self.type_context.f32()),
+            HirType::CInteger(kind) => Ok(self.type_context.c_integer(kind)),
             HirType::Pointer { pointee } => {
                 let pointee = self.scalar_type_id(pointee);
                 self.type_context
@@ -2817,6 +2921,7 @@ impl HirBuilder {
         match ty {
             ScalarType::I32 => self.type_context.i32(),
             ScalarType::F32 => self.type_context.f32(),
+            ScalarType::CInteger(kind) => self.type_context.c_integer(kind),
         }
     }
 

@@ -245,7 +245,7 @@ impl LoopTransformBudget {
             float: extra_lanes * private_pressure.float,
         };
         match value_type {
-            ScalarType::I32 => additional.integer += width + 1,
+            ScalarType::I32 | ScalarType::CInteger(_) => additional.integer += width + 1,
             ScalarType::F32 => additional.float += width + 1,
         }
         Self {
@@ -614,7 +614,9 @@ fn live_pressure(function: &MirFunction, live: &HashSet<LocalId>) -> RegisterPre
     let mut pressure = RegisterPressure::default();
     for local in live {
         match function.locals.get(*local).map(|decl| decl.ty) {
-            Some(MirType::I32 | MirType::Pointer { .. }) => pressure.integer += 1,
+            Some(MirType::I32 | MirType::CInteger(_) | MirType::Pointer { .. }) => {
+                pressure.integer += 1
+            }
             Some(MirType::F32) => pressure.float += 1,
             Some(MirType::Void) | None => {}
         }
