@@ -1119,6 +1119,9 @@ impl HirBuilder {
                     (format!("$anon{index}"), span, true)
                 }
             };
+            if !anonymous {
+                self.reject_reserved_type_alias_name(&field_name, Some(span))?;
+            }
             if !anonymous && !names.insert(field_name.clone()) {
                 return Err(CompileError::at(
                     span,
@@ -1244,6 +1247,7 @@ impl HirBuilder {
             .unwrap_or_default();
         let mut next = 0i32;
         for (index, variant) in variants.iter().enumerate() {
+            self.reject_reserved_type_alias_name(&variant.name, Some(variant.span))?;
             let value = if let Some(expr) = &variant.value {
                 self.eval_enum_const_i32(expr, variant.span)?
             } else {
@@ -1311,6 +1315,7 @@ impl HirBuilder {
         ty: TypeId,
         span: Span,
     ) -> Result<(), CompileError> {
+        self.reject_reserved_type_alias_name(&tag, Some(span))?;
         let key = (kind, tag.clone());
         let existing = self
             .tag_scopes
@@ -1358,6 +1363,7 @@ impl HirBuilder {
         ty: TypeId,
         span: Span,
     ) -> Result<(), CompileError> {
+        self.reject_reserved_type_alias_name(&tag, Some(span))?;
         let Some(scope) = self.enum_tag_scopes.last_mut() else {
             return Err(CompileError::new("internal error: missing enum tag scope"));
         };
@@ -1624,18 +1630,28 @@ impl HirBuilder {
             .ok_or_else(|| CompileError::new("CommonC object is not a scalar or scalar array"))
     }
 
+    fn reject_reserved_type_alias_name(
+        &self,
+        name: &str,
+        span: Option<Span>,
+    ) -> Result<(), CompileError> {
+        if !self.reserved_type_aliases.contains(name) {
+            return Ok(());
+        }
+        let message = format!("reserved type alias '{name}'");
+        match span {
+            Some(span) => Err(CompileError::at(span, message)),
+            None => Err(CompileError::new(message)),
+        }
+    }
+
     fn declare_typedef(
         &mut self,
         name: String,
         ty: TypeId,
         span: Span,
     ) -> Result<(), CompileError> {
-        if self.reserved_type_aliases.contains(&name) {
-            return Err(CompileError::at(
-                span,
-                format!("reserved type alias '{name}'"),
-            ));
-        }
+        self.reject_reserved_type_alias_name(&name, Some(span))?;
         let Some(scope) = self.typedef_scopes.last_mut() else {
             return Err(CompileError::new("internal error: missing typedef scope"));
         };
@@ -2175,6 +2191,7 @@ impl HirBuilder {
     }
 
     fn build_call(&mut self, name: &str, args: &[ast::Expr]) -> Result<HirExpr, CompileError> {
+        self.reject_reserved_type_alias_name(name, None)?;
         let callee = self
             .scopes
             .resolve(name)
@@ -2382,6 +2399,7 @@ impl HirBuilder {
     }
 
     fn build_place(&mut self, lvalue: &ast::LValue) -> Result<HirPlace, CompileError> {
+        self.reject_reserved_type_alias_name(&lvalue.name, None)?;
         let id = self
             .scopes
             .resolve(&lvalue.name)
@@ -2426,6 +2444,7 @@ impl HirBuilder {
                     });
                 }
                 ast::LValueProjection::Member { name, via_pointer } => {
+                    self.reject_reserved_type_alias_name(name, None)?;
                     let (record_ty, offset, field_ty, bit_field) =
                         self.field_projection_type(current_ty, name, *via_pointer)?;
                     current_ty = field_ty;
@@ -2700,12 +2719,7 @@ impl HirBuilder {
     }
 
     fn declare_symbol(&mut self, spec: SymbolSpec) -> Result<SymbolId, CompileError> {
-        if self.reserved_type_aliases.contains(&spec.name) {
-            return Err(CompileError::new(format!(
-                "reserved type alias '{}'",
-                spec.name
-            )));
-        }
+        self.reject_reserved_type_alias_name(&spec.name, None)?;
         if self.scopes.contains_current(&spec.name)
             || self
                 .typedef_scopes
@@ -3003,6 +3017,7 @@ impl HirBuilder {
                             value,
                             span,
                         } => {
+                            self.reject_reserved_type_alias_name(member, Some(*span))?;
                             if layout.fields.iter().any(|field| {
                                 !field.anonymous
                                     && field.name == *member

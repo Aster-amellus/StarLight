@@ -52,6 +52,13 @@ fn config_with_aliases_and_typedefs(json: &str) -> CompilerConfig {
         .with_common_c_features(CommonCFeatureSet::empty().with(CommonCFeature::Typedefs))
 }
 
+fn config_with_aliases_and_common_c_features(
+    json: &str,
+    common_c_features: CommonCFeatureSet,
+) -> CompilerConfig {
+    config_with_aliases(json).with_common_c_features(common_c_features)
+}
+
 fn config_with_type_spec_but_no_alias_feature(json: &str) -> CompilerConfig {
     let type_spec = DraftTypeSpec::from_json(json)
         .expect("valid draft type spec JSON was rejected")
@@ -191,6 +198,116 @@ fn reserved_alias_cannot_be_shadowed_by_parameter_declaration() {
     let error = error_string(build_typed_hir_with_config(
         source,
         config_with_aliases(RESERVED_INT_ALIAS),
+    ));
+
+    assert!(error.contains("reserved type alias 'INT'"), "{error}");
+}
+
+#[test]
+fn reserved_alias_can_still_be_used_as_a_type_name() {
+    let source = r#"
+        INT counter = 7;
+        int main(void) {
+            INT local = counter;
+            return local;
+        }
+    "#;
+
+    if let Err(error) = build_typed_hir_with_config(source, config_with_aliases(RESERVED_INT_ALIAS))
+    {
+        panic!("{error}");
+    }
+}
+
+#[test]
+fn reserved_alias_cannot_be_used_as_struct_tag() {
+    let source = "struct INT { int value; }; int main(void) { return 0; }";
+    let error = error_string(build_typed_hir_with_config(
+        source,
+        config_with_aliases_and_common_c_features(
+            RESERVED_INT_ALIAS,
+            CommonCFeatureSet::empty().with(CommonCFeature::Structs),
+        ),
+    ));
+
+    assert!(error.contains("reserved type alias 'INT'"), "{error}");
+}
+
+#[test]
+fn reserved_alias_cannot_be_used_as_record_member() {
+    let source = "struct Box { int INT; }; int main(void) { return 0; }";
+    let error = error_string(build_typed_hir_with_config(
+        source,
+        config_with_aliases_and_common_c_features(
+            RESERVED_INT_ALIAS,
+            CommonCFeatureSet::empty().with(CommonCFeature::Structs),
+        ),
+    ));
+
+    assert!(error.contains("reserved type alias 'INT'"), "{error}");
+}
+
+#[test]
+fn reserved_alias_cannot_be_used_as_enum_tag() {
+    let source = "enum INT { VALUE }; int main(void) { return 0; }";
+    let error = error_string(build_typed_hir_with_config(
+        source,
+        config_with_aliases_and_common_c_features(
+            RESERVED_INT_ALIAS,
+            CommonCFeatureSet::empty().with(CommonCFeature::Enums),
+        ),
+    ));
+
+    assert!(error.contains("reserved type alias 'INT'"), "{error}");
+}
+
+#[test]
+fn reserved_alias_cannot_be_used_as_enum_constant() {
+    let source = "enum Color { INT }; int main(void) { return 0; }";
+    let error = error_string(build_typed_hir_with_config(
+        source,
+        config_with_aliases_and_common_c_features(
+            RESERVED_INT_ALIAS,
+            CommonCFeatureSet::empty().with(CommonCFeature::Enums),
+        ),
+    ));
+
+    assert!(error.contains("reserved type alias 'INT'"), "{error}");
+}
+
+#[test]
+fn reserved_alias_cannot_be_used_in_member_access() {
+    let source = r#"
+        int main(void) {
+            struct Box { int value; } box;
+            return box.INT;
+        }
+    "#;
+    let error = error_string(build_typed_hir_with_config(
+        source,
+        config_with_aliases_and_common_c_features(
+            RESERVED_INT_ALIAS,
+            CommonCFeatureSet::empty().with(CommonCFeature::Structs),
+        ),
+    ));
+
+    assert!(error.contains("reserved type alias 'INT'"), "{error}");
+}
+
+#[test]
+fn reserved_alias_cannot_be_used_as_designated_initializer_member() {
+    let source = r#"
+        struct Box { int value; } box = { .INT = 1 };
+        int main(void) { return 0; }
+    "#;
+    let error = error_string(build_typed_hir_with_config(
+        source,
+        config_with_aliases_and_common_c_features(
+            RESERVED_INT_ALIAS,
+            CommonCFeatureSet::empty()
+                .with(CommonCFeature::Structs)
+                .with(CommonCFeature::DesignatedInitializers),
+        ),
     ));
 
     assert!(error.contains("reserved type alias 'INT'"), "{error}");

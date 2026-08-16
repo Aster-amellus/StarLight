@@ -42,6 +42,20 @@ enum CommonCTagKind {
     Enum,
 }
 
+fn mark_reserved_type_alias_tokens(tokens: &mut [Token], type_spec: &ExecutableTypeSpec) {
+    for token in tokens {
+        let TokenKind::Ident(name) = &token.kind else {
+            continue;
+        };
+        if type_spec
+            .alias(name)
+            .is_some_and(|alias| alias.binding() == TypeAliasBinding::Reserved)
+        {
+            token.kind = TokenKind::ReservedTypeAlias(name.clone());
+        }
+    }
+}
+
 impl Parser {
     pub fn new(source: &str) -> Result<Self, CompileError> {
         Self::new_with_profile(source, LanguageProfile::default())
@@ -86,8 +100,10 @@ impl Parser {
         for alias in type_spec.aliases() {
             ordinary_scopes[0].insert(alias.name().to_string(), OrdinaryName::Typedef);
         }
+        let mut tokens = Lexer::new_with_profile(source, profile).tokenize()?;
+        mark_reserved_type_alias_tokens(&mut tokens, &type_spec);
         Ok(Self {
-            tokens: Lexer::new_with_profile(source, profile).tokenize()?,
+            tokens,
             pos: 0,
             profile,
             common_c_features,
@@ -372,7 +388,8 @@ impl Parser {
             self.parse_common_c_record_spec()
         } else if self.at(&TokenKind::Enum) {
             self.parse_common_c_enum_spec()
-        } else if let TokenKind::Ident(name) = self.peek().kind.clone() {
+        } else if let Some(name) = self.current_typedef_name() {
+            let name = name.to_string();
             if self.is_typedef_name(&name) {
                 self.advance();
                 Ok(CommonCTypeSpec::TypedefName(name))
@@ -403,12 +420,7 @@ impl Parser {
         };
         self.require_common_c_feature(feature, construct)?;
         let span = self.previous().span;
-        let tag = if matches!(self.peek().kind, TokenKind::Ident(_))
-            && !self
-                .tokens
-                .get(self.pos + 1)
-                .is_some_and(|token| token.kind == TokenKind::Colon)
-        {
+        let tag = if self.current_token_is_identifier() && !self.next_token_is(&TokenKind::Colon) {
             Some(self.expect_ident()?)
         } else {
             None
@@ -471,7 +483,7 @@ impl Parser {
         self.require_common_c_feature(CommonCFeature::Enums, "enum type")?;
         self.expect(&TokenKind::Enum)?;
         let span = self.previous().span;
-        let tag = if matches!(self.peek().kind, TokenKind::Ident(_)) {
+        let tag = if self.current_token_is_identifier() {
             Some(self.expect_ident()?)
         } else {
             None
@@ -559,6 +571,9 @@ impl Parser {
                 TokenKind::Ident(name) => {
                     let span = self.advance().span;
                     CommonCDeclarator::Identifier { name, span }
+                }
+                TokenKind::ReservedTypeAlias(name) => {
+                    return Err(self.error_here(format!("reserved type alias '{name}'")));
                 }
                 _ if allow_abstract => CommonCDeclarator::Abstract {
                     span: self.peek().span,
@@ -980,9 +995,7 @@ impl Parser {
                     self.peek().kind,
                     TokenKind::IntKw | TokenKind::FloatKw | TokenKind::Void
                 ))
-            || self
-                .peek_ident()
-                .is_some_and(|name| self.is_typedef_name(name))
+            || self.current_typedef_name().is_some()
     }
 
     fn common_c_type_features_enabled(&self) -> bool {
@@ -1357,6 +1370,9 @@ impl Parser {
         match self.advance().kind.clone() {
             TokenKind::Int(value) => Ok(Expr::Int(value)),
             TokenKind::Float(value) => Ok(Expr::Float(value)),
+            TokenKind::ReservedTypeAlias(name) => {
+                Err(self.error_at_previous(format!("reserved type alias '{name}'")))
+            }
             TokenKind::Ident(name) => {
                 if self.eat(&TokenKind::LParen) {
                     let mut args = Vec::new();
@@ -1401,6 +1417,9 @@ impl Parser {
 
     fn expect_ident(&mut self) -> Result<String, CompileError> {
         match self.advance().kind.clone() {
+            TokenKind::ReservedTypeAlias(name) => {
+                Err(self.error_at_previous(format!("reserved type alias '{name}'")))
+            }
             TokenKind::Ident(name) => Ok(name),
             other => Err(self.error_at_previous(format!("expected identifier, found {other:?}"))),
         }
@@ -1540,11 +1559,26 @@ impl Parser {
         Ok(())
     }
 
-    fn peek_ident(&self) -> Option<&str> {
+    fn current_token_is_identifier(&self) -> bool {
+        matches!(
+            self.peek().kind,
+            TokenKind::Ident(_) | TokenKind::ReservedTypeAlias(_)
+        )
+    }
+
+    fn current_typedef_name(&self) -> Option<&str> {
         match &self.peek().kind {
-            TokenKind::Ident(name) => Some(name.as_str()),
+            TokenKind::Ident(name) | TokenKind::ReservedTypeAlias(name) => {
+                self.is_typedef_name(name).then_some(name.as_str())
+            }
             _ => None,
         }
+    }
+
+    fn next_token_is(&self, expected: &TokenKind) -> bool {
+        self.tokens.get(self.pos + 1).is_some_and(|token| {
+            std::mem::discriminant(&token.kind) == std::mem::discriminant(expected)
+        })
     }
 
     fn next_token_starts_parameter_list(&self) -> bool {
@@ -1560,7 +1594,9 @@ impl Parser {
             | TokenKind::Struct
             | TokenKind::Union
             | TokenKind::Enum => true,
-            TokenKind::Ident(name) => self.is_typedef_name(name),
+            TokenKind::Ident(name) | TokenKind::ReservedTypeAlias(name) => {
+                self.is_typedef_name(name)
+            }
             _ => false,
         }
     }

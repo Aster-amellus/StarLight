@@ -10,6 +10,7 @@ pub struct Token {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
     Ident(String),
+    ReservedTypeAlias(String),
     Int(i64),
     Float(String),
     String(String),
