@@ -209,6 +209,10 @@ class FuzzRunnerTests(unittest.TestCase):
             str(out),
             "--compiler",
             str(self.compiler),
+            env={
+                "STARLIGHT_GIT_HEAD": "0123456789abcdef0123456789abcdef01234567",
+                "STARLIGHT_GIT_STATUS_SHORT": "dirty",
+            },
         )
 
         self.assertEqual(0, result.returncode, result.stderr)
@@ -216,6 +220,9 @@ class FuzzRunnerTests(unittest.TestCase):
         self.assertEqual(["PASS", "PASS"], [row["status"] for row in rows])
         self.assertEqual("compile-fail", rows[1]["class"])
         self.assertTrue((out / "toolchain.txt").is_file())
+        toolchain = (out / "toolchain.txt").read_text(encoding="utf-8")
+        self.assertIn("git_head=0123456789abcdef0123456789abcdef01234567\n", toolchain)
+        self.assertIn("git_status_short=dirty\n", toolchain)
 
     def test_result_directory_is_no_clobber(self) -> None:
         source = self.write_case("accept.c", "int main(void){return 0;}\n")

@@ -711,15 +711,34 @@ def write_toolchain(out_root: Path, compiler: Path, manifest: Path) -> None:
 
 
 def git_value(args: Sequence[str]) -> str:
-    completed = subprocess.run(["git", *args], cwd=ROOT, text=True, capture_output=True, check=False)
+    if args == ["rev-parse", "HEAD"]:
+        override = os.environ.get("STARLIGHT_GIT_HEAD")
+        if override is not None:
+            if len(override) == 40 and all(character in "0123456789abcdef" for character in override):
+                return override
+            return "unknown"
+    completed = run_git(args)
+    if completed is None:
+        return "unknown"
     return completed.stdout.strip() if completed.returncode == 0 else "unknown"
 
 
 def git_status_short() -> str:
-    completed = subprocess.run(["git", "status", "--short"], cwd=ROOT, text=True, capture_output=True, check=False)
-    if completed.returncode != 0:
+    override = os.environ.get("STARLIGHT_GIT_STATUS_SHORT")
+    if override is not None:
+        return override if override in {"clean", "dirty"} else "unknown"
+    completed = run_git(["status", "--short"])
+    if completed is None or completed.returncode != 0:
         return "unknown"
     return "dirty" if completed.stdout.strip() else "clean"
+
+
+def run_git(args: Sequence[str]) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run(["git", *args], cwd=ROOT, text=True, capture_output=True, check=False)
+    except OSError as error:
+        print(f"warning: unable to execute Git for fuzz metadata: {error}", file=sys.stderr)
+        return None
 
 
 def ensure_compiler(compiler_arg: str | None) -> Path:

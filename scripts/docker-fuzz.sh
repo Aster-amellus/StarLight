@@ -60,6 +60,17 @@ run_args=(
   -e CARGO_HOME=/cargo-home
 )
 
+git_head="$(git -C "$ROOT" rev-parse HEAD)"
+if [[ -n "$(git -C "$ROOT" status --short)" ]]; then
+  git_status_short="dirty"
+else
+  git_status_short="clean"
+fi
+run_args+=(
+  -e "STARLIGHT_GIT_HEAD=$git_head"
+  -e "STARLIGHT_GIT_STATUS_SHORT=$git_status_short"
+)
+
 for var in CSMITH YARPGEN CREDUCE CSMITH_INCLUDE RISCV_SYSROOT RISCV_GCC QEMU_RISCV64; do
   if [[ -n "${!var+x}" ]]; then
     run_args+=(-e "$var=${!var}")

@@ -22,6 +22,7 @@ RUN apt-get update && \
       libc6-dev-riscv64-cross \
       libc6-riscv64-cross \
       libgcc-s1-riscv64-cross \
+      python3 \
       qemu-user \
     && rm -rf /var/lib/apt/lists/*
 
