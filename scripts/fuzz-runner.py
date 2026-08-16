@@ -612,6 +612,15 @@ def run_nightly_or_weekly(
     else:
         result = compile_mode(compiler, case, bundle.primary, artifact, "hir", optimize=False, timeout=timeout)
         mode = "hir"
+    if (
+        mode == "differential"
+        and result.status == "SKIP"
+        and result.failure_class == "unsupported-generator-shape"
+        and case.expect == "accept"
+        and case.generator in {"csmith", "yarpgen"}
+    ):
+        append_summary(summary, row_for(case, mode, "FAIL", result.failure_class, artifact))
+        return False
     if is_reducer_smoke:
         if result.status != "FAIL":
             append_summary(summary, row_for(case, "reducer-smoke", "FAIL", "missing-trigger", artifact))

@@ -5,7 +5,7 @@ This directory contains the reproducible fuzzing protocol for the compiler.
 ## Layers
 
 - PR: `fuzz/manifests/pr.tsv` uses only checked-in corpus files. It is offline and deterministic.
-- Nightly: `fuzz/manifests/nightly.tsv` invokes Csmith and YARPGen when installed. Missing tools are recorded as `SKIP`.
+- Nightly: `fuzz/manifests/nightly.tsv` invokes Csmith and YARPGen when installed. Missing tools are recorded as `SKIP`. If an installed generator successfully produces an `expect=accept` differential case whose helper/header/multi-translation-unit shape cannot be passed to StarLight without changing semantics, the row is `FAIL unsupported-generator-shape` so nightly cannot go green with zero differential coverage.
 - Weekly: `fuzz/manifests/weekly.tsv` enables the C-Reduce wrapper for failing cases. Missing `creduce` is recorded as `SKIP`.
 
 C-Reduce predicates use absolute paths for the runner and compiler, carry the
@@ -36,5 +36,6 @@ Result directories are no-clobber. Each run writes:
 - `timeout`: command exceeded the configured timeout.
 - `miscompile`: references agreed but StarLight output differed.
 - `missing-tool`: an optional fuzz/reduction/runtime tool was unavailable.
+- `unsupported-generator-shape`: an installed generator produced a helper/header/multi-translation-unit program that the current StarLight one-file CLI adapter cannot preserve.
 
 Generated programs are not silently discarded. Every skip or failure is reflected in `summary.tsv`.
