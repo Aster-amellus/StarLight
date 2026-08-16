@@ -244,13 +244,15 @@ adapter exists.
 The CLI equivalents are `--target scalar-rv64gc`,
 `--target rvv10-fixed:<bits>`, and
 `--target rvv10-scalable:<minimum-bits>`. Add `--require-vector` with `-S` when
-the build must fail unless at least one loop is emitted with real vector
-instructions. RVV VLEN values must be powers of two from 128 through 65536
-bits. `-O1` uses a vector-aware loop pipeline that retains proven indexed
-accesses for vector planning while the default scalar target keeps the existing
-cursor-strength-reduction pipeline. The current executable RVV subset is
-deliberately narrow and fail-closed: canonical zero-based signed-`<` i32 map
-loops, unit-stride global loads/stores, e32/m1 arithmetic, and active-VL tail
-handling. Unsupported loop shapes, ambiguous bindings, calls or early exits
-inside the loop, aliasing that cannot be disproved, and unsupported target
-capabilities remain scalar unless `--require-vector` requests an error.
+the build must fail unless at least one loop or straight-line SLP region is
+emitted with real vector instructions. RVV VLEN values must be powers of two
+from 128 through 65536 bits. `-O1` uses a vector-aware loop pipeline that
+retains proven indexed accesses for vector planning while the default scalar
+target keeps the existing cursor-strength-reduction pipeline. The current
+executable RVV subset is deliberately narrow and fail-closed: canonical
+zero-based signed-`<` i32 map
+loops and independent straight-line i32 SLP packs, unit-stride global
+loads/stores, e32/m1 arithmetic, and active-VL tail handling. Unsupported loop
+or SLP shapes, ambiguous bindings, calls or early exits inside a loop, aliasing
+that cannot be disproved, and unsupported target capabilities remain scalar
+unless `--require-vector` requests an error.
