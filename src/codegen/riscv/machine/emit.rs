@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
 use crate::codegen::riscv::asm::{
-    emit_addi_or_li_add, emit_adjust_sp, emit_load_double, emit_load_float, emit_load_reg,
-    emit_load_word, emit_store_double, emit_store_float, emit_store_reg, emit_store_word,
+    emit_addi_or_li_add, emit_adjust_sp, emit_load_double, emit_load_float, emit_load_mnemonic,
+    emit_load_reg, emit_load_word, emit_store_double, emit_store_float, emit_store_mnemonic,
+    emit_store_reg, emit_store_word,
 };
 use crate::error::CompileError;
 use crate::hir::symbol::SymbolTable;
@@ -599,32 +600,52 @@ fn emit_rv_inst(
     }
 
     match opcode {
-        RvOpcode::Lw | RvOpcode::Ld | RvOpcode::Flw => {
+        RvOpcode::Lb
+        | RvOpcode::Lh
+        | RvOpcode::Lw
+        | RvOpcode::Ld
+        | RvOpcode::Lbu
+        | RvOpcode::Lhu
+        | RvOpcode::Lwu
+        | RvOpcode::Flw => {
             let dst = reg_name(&operands[0])?;
             let base = reg_name(&operands[1])?;
             let offset = load_store_offset(frame, &operands[2])?;
             match opcode {
+                RvOpcode::Lb | RvOpcode::Lh | RvOpcode::Lbu | RvOpcode::Lhu | RvOpcode::Lwu => {
+                    emit_load_mnemonic(out, opcode.mnemonic(), dst, base, offset, "t6")
+                }
                 RvOpcode::Lw => emit_load_word(out, dst, base, offset, "t6"),
                 RvOpcode::Ld => emit_load_reg(out, dst, base, offset, "t6"),
                 RvOpcode::Flw => emit_load_float(out, dst, base, offset, "t6"),
                 _ => unreachable!(),
             }
         }
-        RvOpcode::Sw | RvOpcode::Sd | RvOpcode::Fsw => {
+        RvOpcode::Sb | RvOpcode::Sh | RvOpcode::Sw | RvOpcode::Sd | RvOpcode::Fsw => {
             let src = reg_name(&operands[0])?;
             let base = reg_name(&operands[1])?;
             let offset = load_store_offset(frame, &operands[2])?;
             match opcode {
+                RvOpcode::Sb | RvOpcode::Sh => {
+                    emit_store_mnemonic(out, opcode.mnemonic(), src, base, offset, "t6")
+                }
                 RvOpcode::Sw => emit_store_word(out, src, base, offset, "t6"),
                 RvOpcode::Sd => emit_store_reg(out, src, base, offset, "t6"),
                 RvOpcode::Fsw => emit_store_float(out, src, base, offset, "t6"),
                 _ => unreachable!(),
             }
         }
-        RvOpcode::FcvtWS => {
+        RvOpcode::FcvtWS
+        | RvOpcode::FcvtWuS
+        | RvOpcode::FcvtLS
+        | RvOpcode::FcvtLuS
+        | RvOpcode::FcvtWD
+        | RvOpcode::FcvtWuD
+        | RvOpcode::FcvtLD
+        | RvOpcode::FcvtLuD => {
             let dst = reg_name(&operands[0])?;
             let src = reg_name(&operands[1])?;
-            out.push(format!("\tfcvt.w.s {dst}, {src}, rtz"));
+            out.push(format!("\t{} {dst}, {src}, rtz", opcode.mnemonic()));
         }
         RvOpcode::Jal => {
             let rd = reg_name(&operands[0])?;

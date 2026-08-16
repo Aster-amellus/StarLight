@@ -109,6 +109,21 @@ enum ParamTarget {
     Frame(MachineFrameObjectId),
 }
 
+#[derive(Debug, Clone, Copy)]
+enum CapturedParam {
+    Reg {
+        target: ParamTarget,
+        ty: MirType,
+        value: MachineReg,
+        int_bits_to_float: bool,
+    },
+    Stack {
+        target: ParamTarget,
+        ty: MirType,
+        stack_index: usize,
+    },
+}
+
 #[derive(Debug)]
 struct LowerContext<'a> {
     symbols: &'a SymbolTable,
@@ -266,6 +281,8 @@ impl<'a> LowerContext<'a> {
     fn lower_params(&mut self) -> Result<(), CompileError> {
         let params = self.param_targets();
         let mut abi_args = AbiArgState::default();
+        let mut captured = Vec::new();
+        let mut parallel_copies = Vec::new();
         for (index, param) in self.lir.sig.params.iter().enumerate() {
             let target = params.get(index).copied().flatten();
             let ty = param_mir_type(param);
@@ -277,24 +294,82 @@ impl<'a> LowerContext<'a> {
             };
             match location {
                 AbiArgLocation::FloatReg(src) => {
-                    self.store_param(target, MachineReg::phys(src), ty)?;
+                    let tmp = self.temp(RegClass::Float, Some(ty), "param_float_capture");
+                    parallel_copies.push(reg(MachineReg::virt(tmp)));
+                    parallel_copies.push(reg(MachineReg::phys(src)));
+                    captured.push(CapturedParam::Reg {
+                        target,
+                        ty,
+                        value: MachineReg::virt(tmp),
+                        int_bits_to_float: false,
+                    });
                 }
                 AbiArgLocation::IntReg(src) if ty == MirType::F32 => {
-                    let tmp = self.temp(RegClass::Float, Some(MirType::F32), "param_int_bits");
-                    // The integer fallback carries the IEEE-754 payload, not a
-                    // numerically converted integer. `fmv.w.x` restores its low
-                    // 32 bits in the callee's floating-point register class.
-                    self.inst(
-                        MachineOpcode::Rv(RvOpcode::FmvWX),
-                        vec![reg(MachineReg::virt(tmp)), reg(MachineReg::phys(src))],
-                    );
-                    self.store_param(target, MachineReg::virt(tmp), ty)?;
+                    let tmp = self.temp(RegClass::Int, Some(MirType::I32), "param_int_bits");
+                    parallel_copies.push(reg(MachineReg::virt(tmp)));
+                    parallel_copies.push(reg(MachineReg::phys(src)));
+                    captured.push(CapturedParam::Reg {
+                        target,
+                        ty,
+                        value: MachineReg::virt(tmp),
+                        int_bits_to_float: true,
+                    });
                 }
                 AbiArgLocation::IntReg(src) => {
-                    let value = self.normalize_abi_input(MachineReg::phys(src), ty);
-                    self.store_param(target, value, ty)?;
+                    let tmp = self.temp(RegClass::Int, Some(ty), "param_int_capture");
+                    parallel_copies.push(reg(MachineReg::virt(tmp)));
+                    parallel_copies.push(reg(MachineReg::phys(src)));
+                    captured.push(CapturedParam::Reg {
+                        target,
+                        ty,
+                        value: MachineReg::virt(tmp),
+                        int_bits_to_float: false,
+                    });
                 }
                 AbiArgLocation::Stack(stack_index) => {
+                    captured.push(CapturedParam::Stack {
+                        target,
+                        ty,
+                        stack_index,
+                    });
+                }
+            }
+        }
+        if !parallel_copies.is_empty() {
+            self.inst(
+                MachineOpcode::Pseudo(PseudoOpcode::ParallelCopy),
+                parallel_copies,
+            );
+        }
+        for param in captured {
+            match param {
+                CapturedParam::Reg {
+                    target,
+                    ty,
+                    value,
+                    int_bits_to_float,
+                } => {
+                    let value = if int_bits_to_float {
+                        let tmp =
+                            self.temp(RegClass::Float, Some(MirType::F32), "param_float_bits");
+                        // The integer fallback carries the IEEE-754 payload, not a
+                        // numerically converted integer. `fmv.w.x` restores its low
+                        // 32 bits in the callee's floating-point register class.
+                        self.inst(
+                            MachineOpcode::Rv(RvOpcode::FmvWX),
+                            vec![reg(MachineReg::virt(tmp)), reg(value)],
+                        );
+                        MachineReg::virt(tmp)
+                    } else {
+                        self.normalize_abi_input(value, ty)
+                    };
+                    self.store_param(target, value, ty)?;
+                }
+                CapturedParam::Stack {
+                    target,
+                    ty,
+                    stack_index,
+                } => {
                     let slot = self.stack_arg_frame(stack_index);
                     let (class, opcode, name) = match ty {
                         MirType::F32 => (RegClass::Float, RvOpcode::Flw, "param_stack_float"),

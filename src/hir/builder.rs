@@ -3490,12 +3490,21 @@ impl HirBuilder {
                         value.cast_to(const_integer_promotion(value.ty()))
                     }
                     (ast::UnaryOp::Neg, ConstValue::I32(value)) => {
+                        if self.type_features.contains(TypeFeature::ScalarIntegers)
+                            && value == i32::MIN
+                        {
+                            return Err(CompileError::new(
+                                "signed integer constant expression overflows",
+                            ));
+                        }
                         ConstValue::I32(value.wrapping_neg())
                     }
                     (ast::UnaryOp::Neg, value @ ConstValue::Integer { ty, .. }) => {
                         let ty = const_integer_promotion(ty);
-                        if const_c_integer_signed(ty)
-                            && value.cast_to(ty).to_i128() == signed_min(ty)
+                        if const_checked_signed_integer(
+                            ty,
+                            self.type_features.contains(TypeFeature::ScalarIntegers),
+                        ) && value.cast_to(ty).to_i128() == signed_min(ty)
                         {
                             return Err(CompileError::new(
                                 "signed integer constant expression overflows",
@@ -3568,10 +3577,13 @@ impl HirBuilder {
                 then_expr,
                 else_expr,
             } => {
+                let then_ty = self.eval_const_expr_type(then_expr)?;
+                let else_ty = self.eval_const_expr_type(else_expr)?;
+                let result_ty = const_conditional_arithmetic_type(then_ty, else_ty);
                 if self.eval_const_value(cond)?.is_true() {
-                    self.eval_const_value(then_expr)
+                    Ok(self.eval_const_value(then_expr)?.cast_to(result_ty))
                 } else {
-                    self.eval_const_value(else_expr)
+                    Ok(self.eval_const_value(else_expr)?.cast_to(result_ty))
                 }
             }
             ast::Expr::LValue(_)
@@ -3581,7 +3593,108 @@ impl HirBuilder {
         }
     }
 
+    fn eval_const_expr_type(&self, expr: &ast::Expr) -> Result<ScalarType, CompileError> {
+        match expr {
+            ast::Expr::Int(value) => Ok(self.parse_integer_literal(value)?.0),
+            ast::Expr::Float(_) => Ok(ScalarType::F32),
+            ast::Expr::LValue(lvalue)
+                if lvalue.indices.is_empty() && lvalue.projections.is_empty() =>
+            {
+                let Some(id) = self.scopes.resolve(&lvalue.name) else {
+                    return Err(CompileError::new(format!(
+                        "'{}' is not a known constant",
+                        lvalue.name
+                    )));
+                };
+                self.symbol(id)?
+                    .const_value
+                    .map(ConstValue::ty)
+                    .ok_or_else(|| {
+                        CompileError::new(format!("'{}' is not a known constant", lvalue.name))
+                    })
+            }
+            ast::Expr::Unary { op, expr } => match op {
+                ast::UnaryOp::Not => {
+                    self.eval_const_expr_type(expr)?;
+                    Ok(ScalarType::I32)
+                }
+                ast::UnaryOp::Pos => {
+                    let ty = self.eval_const_expr_type(expr)?;
+                    if ty == ScalarType::F32 {
+                        Ok(ScalarType::F32)
+                    } else {
+                        Ok(const_integer_promotion(ty))
+                    }
+                }
+                ast::UnaryOp::BitNot => {
+                    let ty = self.eval_const_expr_type(expr)?;
+                    if ty == ScalarType::F32 {
+                        return Err(CompileError::new(
+                            "bitwise not requires an integer constant",
+                        ));
+                    }
+                    Ok(const_integer_promotion(ty))
+                }
+                ast::UnaryOp::Neg => {
+                    let ty = self.eval_const_expr_type(expr)?;
+                    if ty == ScalarType::F32 {
+                        Ok(ScalarType::F32)
+                    } else {
+                        Ok(const_integer_promotion(ty))
+                    }
+                }
+            },
+            ast::Expr::Binary {
+                op: ast::BinaryOp::And | ast::BinaryOp::Or,
+                left,
+                right,
+            } => {
+                self.eval_const_expr_type(left)?;
+                self.eval_const_expr_type(right)?;
+                Ok(ScalarType::I32)
+            }
+            ast::Expr::Binary { op, left, right } => {
+                let lhs = self.eval_const_expr_type(left)?;
+                let rhs = self.eval_const_expr_type(right)?;
+                const_binary_arithmetic_type(*op, lhs, rhs)
+            }
+            ast::Expr::Conditional {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.eval_const_expr_type(cond)?;
+                let then_ty = self.eval_const_expr_type(then_expr)?;
+                let else_ty = self.eval_const_expr_type(else_expr)?;
+                Ok(const_conditional_arithmetic_type(then_ty, else_ty))
+            }
+            ast::Expr::LValue(_)
+            | ast::Expr::Call { .. }
+            | ast::Expr::Assign { .. }
+            | ast::Expr::Update { .. } => Err(CompileError::new("expression is not a constant")),
+        }
+    }
+
     fn eval_enum_const_i32(&self, expr: &ast::Expr, span: Span) -> Result<i32, CompileError> {
+        if self.type_features.contains(TypeFeature::ScalarIntegers) {
+            if self.enum_const_expr_contains_float(expr)? {
+                return Err(CompileError::at(
+                    span,
+                    "enum value must be an integer constant expression",
+                ));
+            }
+            let value = self.eval_const_value(expr)?;
+            return match value {
+                ConstValue::I32(value) => Ok(value),
+                ConstValue::Integer { .. } => i32::try_from(value.to_i128()).map_err(|_| {
+                    CompileError::at(span, "enum value exceeds the current signed int ABI range")
+                }),
+                ConstValue::F32(_) => Err(CompileError::at(
+                    span,
+                    "enum value must be an integer constant expression",
+                )),
+            };
+        }
         let value = self.eval_enum_const_integer(expr)?;
         i32::try_from(value).map_err(|_| {
             CompileError::at(span, "enum value exceeds the current signed int ABI range")
@@ -3688,6 +3801,42 @@ impl HirBuilder {
                 "integer literal '{text}' exceeds signed integer range"
             ))
         })
+    }
+
+    fn enum_const_expr_contains_float(&self, expr: &ast::Expr) -> Result<bool, CompileError> {
+        match expr {
+            ast::Expr::Float(_) => Ok(true),
+            ast::Expr::LValue(lvalue)
+                if lvalue.indices.is_empty() && lvalue.projections.is_empty() =>
+            {
+                let Some(id) = self.scopes.resolve(&lvalue.name) else {
+                    return Err(CompileError::new(format!(
+                        "'{}' is not a known constant",
+                        lvalue.name
+                    )));
+                };
+                Ok(self
+                    .symbol(id)?
+                    .const_value
+                    .is_some_and(|value| value.ty() == ScalarType::F32))
+            }
+            ast::Expr::Unary { expr, .. } => self.enum_const_expr_contains_float(expr),
+            ast::Expr::Binary { left, right, .. } => Ok(self
+                .enum_const_expr_contains_float(left)?
+                || self.enum_const_expr_contains_float(right)?),
+            ast::Expr::Conditional {
+                cond,
+                then_expr,
+                else_expr,
+            } => Ok(self.enum_const_expr_contains_float(cond)?
+                || self.enum_const_expr_contains_float(then_expr)?
+                || self.enum_const_expr_contains_float(else_expr)?),
+            ast::Expr::Int(_)
+            | ast::Expr::LValue(_)
+            | ast::Expr::Call { .. }
+            | ast::Expr::Assign { .. }
+            | ast::Expr::Update { .. } => Ok(false),
+        }
     }
 }
 
@@ -4362,6 +4511,62 @@ fn const_usual_arithmetic_type(lhs: ScalarType, rhs: ScalarType) -> ScalarType {
         }
     };
     scalar_from_const_integer_kind(result)
+}
+
+fn const_binary_arithmetic_type(
+    op: ast::BinaryOp,
+    lhs: ScalarType,
+    rhs: ScalarType,
+) -> Result<ScalarType, CompileError> {
+    let has_float = lhs == ScalarType::F32 || rhs == ScalarType::F32;
+    Ok(match op {
+        ast::BinaryOp::Or
+        | ast::BinaryOp::And
+        | ast::BinaryOp::Eq
+        | ast::BinaryOp::Ne
+        | ast::BinaryOp::Lt
+        | ast::BinaryOp::Le
+        | ast::BinaryOp::Gt
+        | ast::BinaryOp::Ge => ScalarType::I32,
+        ast::BinaryOp::Shl | ast::BinaryOp::Shr if has_float => {
+            return Err(CompileError::new(
+                "shift operators require integer constants",
+            ));
+        }
+        ast::BinaryOp::Shl | ast::BinaryOp::Shr => const_integer_promotion(lhs),
+        ast::BinaryOp::Rem if has_float => {
+            return Err(CompileError::new(
+                "remainder operator requires integer constants",
+            ));
+        }
+        ast::BinaryOp::BitAnd | ast::BinaryOp::BitOr | ast::BinaryOp::BitXor if has_float => {
+            return Err(CompileError::new(
+                "bitwise operators require integer constants",
+            ));
+        }
+        ast::BinaryOp::Add
+        | ast::BinaryOp::Sub
+        | ast::BinaryOp::Mul
+        | ast::BinaryOp::Div
+        | ast::BinaryOp::Rem
+        | ast::BinaryOp::BitAnd
+        | ast::BinaryOp::BitOr
+        | ast::BinaryOp::BitXor => {
+            if has_float {
+                ScalarType::F32
+            } else {
+                const_usual_arithmetic_type(lhs, rhs)
+            }
+        }
+    })
+}
+
+fn const_conditional_arithmetic_type(lhs: ScalarType, rhs: ScalarType) -> ScalarType {
+    if lhs == ScalarType::F32 || rhs == ScalarType::F32 {
+        ScalarType::F32
+    } else {
+        const_usual_arithmetic_type(lhs, rhs)
+    }
 }
 
 fn const_integer_promotion(ty: ScalarType) -> ScalarType {

@@ -1,11 +1,20 @@
 use starlight_compiler::hir::{
     CIntegerKind, ConstValue, DataLayout, GlobalInit, HirBlockItem, HirExpr, HirExprKind, HirStmt,
-    IntSign, ScalarType, TypeContext, ValueType,
+    IntSign, ScalarType, TypeContext, ValueType, symbol::SymbolId,
+};
+use starlight_compiler::lir::LirGlobal;
+use starlight_compiler::mir::{
+    MirObjectType, MirType, Operand, Rvalue, Statement, verify_mir_program,
 };
 use starlight_compiler::{
-    CompileOptions, CompilerConfig, LanguageProfile, TypeFeature, TypeFeatureSet,
-    build_typed_hir_with_config, compile_to_asm_with_config,
+    CommonCFeature, CommonCFeatureSet, CompileOptions, CompilerConfig, LanguageProfile,
+    TypeFeature, TypeFeatureSet, build_mir_with_config, build_typed_hir_with_config,
+    codegen::riscv::machine::global_bytes as lir_global_bytes, compile_to_asm_with_config,
 };
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 fn scalar_integer_config() -> CompilerConfig {
     CompilerConfig::new()
@@ -17,11 +26,92 @@ fn scalar_integer_o1_config() -> CompilerConfig {
     scalar_integer_config().with_compile_options(CompileOptions { optimize: true })
 }
 
+fn scalar_integer_enum_config() -> CompilerConfig {
+    scalar_integer_config()
+        .with_common_c_features(CommonCFeatureSet::empty().with(CommonCFeature::Enums))
+}
+
 fn error_string<T>(result: Result<T, starlight_compiler::error::CompileError>) -> String {
     match result {
         Ok(_) => panic!("expected compilation to fail"),
         Err(error) => error.to_string(),
     }
+}
+
+fn temp_path(ext: &str) -> std::path::PathBuf {
+    let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "starlight-common-c-scalars-{}-{id}.{ext}",
+        std::process::id()
+    ))
+}
+
+fn run_starlight(source: &str, config: CompilerConfig) -> i32 {
+    let asm = match compile_to_asm_with_config(source, config) {
+        Ok(asm) => asm,
+        Err(error) => panic!("{error}"),
+    };
+    let asm_path = temp_path("s");
+    let bin_path = temp_path("bin");
+    std::fs::write(&asm_path, asm).unwrap();
+    let status = Command::new("riscv64-linux-gnu-gcc")
+        .arg("-march=rv64gc")
+        .arg("-mabi=lp64d")
+        .arg("-static")
+        .arg(&asm_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to link generated assembly");
+    let status = Command::new("/usr/bin/qemu-riscv64")
+        .arg(&bin_path)
+        .status()
+        .unwrap();
+    let _ = std::fs::remove_file(&asm_path);
+    let _ = std::fs::remove_file(&bin_path);
+    status.code().unwrap_or(-1)
+}
+
+fn run_starlight_with_c_harness(
+    starlight_source: &str,
+    harness_source: &str,
+    config: CompilerConfig,
+) -> i32 {
+    let asm = match compile_to_asm_with_config(starlight_source, config) {
+        Ok(asm) => asm,
+        Err(error) => panic!("{error}"),
+    };
+    let asm_path = temp_path("s");
+    let harness_path = temp_path("c");
+    let bin_path = temp_path("harness-bin");
+    std::fs::write(&asm_path, asm).unwrap();
+    std::fs::write(&harness_path, harness_source).unwrap();
+    let output = Command::new("riscv64-linux-gnu-gcc")
+        .arg("-std=gnu11")
+        .arg("-march=rv64gc")
+        .arg("-mabi=lp64d")
+        .arg("-static")
+        .arg(&asm_path)
+        .arg(&harness_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "failed to link generated assembly with C harness:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let status = Command::new("/usr/bin/qemu-riscv64")
+        .arg(&bin_path)
+        .status()
+        .unwrap();
+    let _ = std::fs::remove_file(&asm_path);
+    let _ = std::fs::remove_file(&harness_path);
+    let _ = std::fs::remove_file(&bin_path);
+    status.code().unwrap_or(-1)
 }
 
 fn main_return_expr(source: &str) -> HirExpr {
@@ -68,6 +158,28 @@ fn global_bytes(source: &str, name: &str) -> Vec<u8> {
         panic!("expected byte global initializer");
     };
     bytes.clone()
+}
+
+fn global_i32_with_config(source: &str, name: &str, config: CompilerConfig) -> i32 {
+    let program = match build_typed_hir_with_config(source, config) {
+        Ok(program) => program,
+        Err(error) => panic!("{error}"),
+    };
+    let Some(global) = program.globals.iter().find(|global| {
+        matches!(
+            program.symbols.get(global.symbol),
+            Some(symbol) if symbol.name == name
+        )
+    }) else {
+        panic!("expected global {name}");
+    };
+    let GlobalInit::ConstWords(words) = &global.init else {
+        panic!("expected word global initializer");
+    };
+    let [word] = words.as_slice() else {
+        panic!("expected one word initializer");
+    };
+    *word as i32
 }
 
 #[test]
@@ -149,6 +261,44 @@ fn rv64_lp64d_integer_layouts_are_fixed() {
         layout.object_layout(&types, types.c_integer(CIntegerKind::Long(IntSign::Signed)),),
         Ok((8_u64, 8_u64).into())
     );
+}
+
+#[test]
+fn legacy_non_c_integer_global_bytes_keep_four_byte_units() {
+    let pointer = LirGlobal {
+        symbol: SymbolId::from_raw(1),
+        ty: MirType::Pointer {
+            pointee: ScalarType::I32,
+        },
+        object: None,
+        init: GlobalInit::Zero,
+        compiler_internal: false,
+    };
+    assert_eq!(lir_global_bytes(&pointer), 4);
+
+    let legacy_array = LirGlobal {
+        symbol: SymbolId::from_raw(2),
+        ty: MirType::I32,
+        object: Some(MirObjectType {
+            element: ScalarType::I32,
+            dims: vec![3],
+        }),
+        init: GlobalInit::Zero,
+        compiler_internal: false,
+    };
+    assert_eq!(lir_global_bytes(&legacy_array), 12);
+
+    let scalar_integer_array = LirGlobal {
+        symbol: SymbolId::from_raw(3),
+        ty: MirType::CInteger(CIntegerKind::LongLong(IntSign::Unsigned)),
+        object: Some(MirObjectType {
+            element: ScalarType::CInteger(CIntegerKind::LongLong(IntSign::Unsigned)),
+            dims: vec![2],
+        }),
+        init: GlobalInit::Zero,
+        compiler_internal: false,
+    };
+    assert_eq!(lir_global_bytes(&scalar_integer_array), 16);
 }
 
 #[test]
@@ -411,6 +561,328 @@ fn scalar_integer_gate_controls_signed_int_constant_overflow_policy() {
     ));
 
     assert!(error.contains("overflows"), "{error}");
+}
+
+#[test]
+fn scalar_integer_gate_controls_signed_int_unary_neg_overflow_policy() {
+    build_typed_hir_with_config(
+        "int g = -(-2147483647 - 1); int main() { return 0; }",
+        CompilerConfig::new(),
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+
+    let error = error_string(build_typed_hir_with_config(
+        "int g = -(-2147483647 - 1); int main(void) { return 0; }",
+        scalar_integer_config(),
+    ));
+
+    assert!(error.contains("overflows"), "{error}");
+}
+
+#[test]
+fn scalar_integer_enum_ice_uses_unsigned_uac_for_compare_arithmetic_and_shift() {
+    let source = r#"
+        enum E {
+            A = 0xffffffffU > -1,
+            B = 1U << 31 > 0,
+            C = 0xffffffffU / 2U == 2147483647U
+        };
+        int a = A;
+        int b = B;
+        int c = C;
+        int main(void) { return 0; }
+    "#;
+    let config = scalar_integer_enum_config();
+
+    assert_eq!(global_i32_with_config(source, "a", config.clone()), 0);
+    assert_eq!(global_i32_with_config(source, "b", config.clone()), 1);
+    assert_eq!(global_i32_with_config(source, "c", config), 1);
+}
+
+#[test]
+fn scalar_integer_enum_ice_rejects_float_subexpressions() {
+    let error = error_string(build_typed_hir_with_config(
+        "enum E { A = 1.0 == 1.0 }; int g = A; int main(void) { return 0; }",
+        scalar_integer_enum_config(),
+    ));
+
+    assert!(error.contains("integer constant expression"), "{error}");
+
+    let error = error_string(build_typed_hir_with_config(
+        "const float f = 1.0; enum E { A = !f }; int g = A; int main(void) { return 0; }",
+        scalar_integer_enum_config(),
+    ));
+
+    assert!(error.contains("integer constant expression"), "{error}");
+}
+
+#[test]
+fn conditional_constant_expression_uses_branch_common_type_without_evaluating_unselected_branch() {
+    let source = r#"
+        long g = (1 ? 0U : -1L) - 1;
+        long h = (1 ? 0L : 1 / 0);
+        int main(void) { return 0; }
+    "#;
+
+    assert_eq!(global_bytes(source, "g"), (-1i64).to_le_bytes());
+    assert_eq!(global_bytes(source, "h"), 0i64.to_le_bytes());
+}
+
+#[test]
+fn conditional_constant_expression_rejects_invalid_unselected_branch_types() {
+    let error = error_string(build_typed_hir_with_config(
+        "int g = 1 ? 1 : ~1.0; int main(void) { return 0; }",
+        scalar_integer_config(),
+    ));
+
+    assert!(error.contains("integer constant"), "{error}");
+
+    let error = error_string(build_typed_hir_with_config(
+        "int foo(void); int g = 1 ? 1 : !foo(); int main(void) { return 0; }",
+        scalar_integer_config(),
+    ));
+
+    assert!(error.contains("constant"), "{error}");
+
+    let error = error_string(build_typed_hir_with_config(
+        "int foo(void); int g = 1 ? 1 : (1 || foo()); int main(void) { return 0; }",
+        scalar_integer_config(),
+    ));
+
+    assert!(error.contains("constant"), "{error}");
+}
+
+#[test]
+fn conditional_constant_expression_preserves_float_unary_plus_type() {
+    let program = match build_typed_hir_with_config(
+        "float g = 1 ? +1.5 : +2.5; int main(void) { return 0; }",
+        scalar_integer_config(),
+    ) {
+        Ok(program) => program,
+        Err(error) => panic!("{error}"),
+    };
+    let Some(global) = program.globals.iter().find(|global| {
+        matches!(
+            program.symbols.get(global.symbol),
+            Some(symbol) if symbol.name == "g"
+        )
+    }) else {
+        panic!("expected global g");
+    };
+    let GlobalInit::ConstWords(words) = &global.init else {
+        panic!("expected word global initializer");
+    };
+
+    assert_eq!(words.as_slice(), &[1.5f32.to_bits()]);
+}
+
+#[test]
+fn mir_verifier_rejects_scalar_integer_i32_const_operand_mismatch() {
+    let mut program = match build_mir_with_config(
+        "unsigned int f(unsigned int x) { return x + 1U; } int main(void) { return 0; }",
+        scalar_integer_config(),
+    ) {
+        Ok(program) => program,
+        Err(error) => panic!("{error}"),
+    };
+    let mut changed = false;
+    for function in &mut program.functions {
+        for (_, block) in function.blocks.iter_mut() {
+            for statement in &mut block.statements {
+                let Statement::Assign {
+                    rvalue:
+                        Rvalue::Binary {
+                            rhs,
+                            ty: ScalarType::CInteger(CIntegerKind::Int(IntSign::Unsigned)),
+                            ..
+                        },
+                    ..
+                } = statement
+                else {
+                    continue;
+                };
+                *rhs = Operand::Const(ConstValue::I32(1));
+                changed = true;
+                break;
+            }
+            if changed {
+                break;
+            }
+        }
+        if changed {
+            break;
+        }
+    }
+    assert!(changed, "expected to find unsigned int binary assignment");
+
+    let error = match verify_mir_program(&program) {
+        Ok(()) => panic!("expected verifier to reject mismatched typed constant"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("binary rhs type mismatch"), "{error}");
+}
+
+#[test]
+fn runtime_scalar_integer_abi_globals_and_conversions_match_gcc_o0_o1() {
+    let starlight_source = r#"
+        unsigned char bytes[3] = {1, 255, 2};
+        unsigned short halves[2] = {0x1234U, 0xabcdU};
+        unsigned long long words[2] = {
+            0x1122334455667788ULL,
+            0xfedcba9876543210ULL
+        };
+
+        unsigned int check_stack(
+            int a0, int a1, int a2, int a3,
+            int a4, int a5, int a6, int a7,
+            unsigned char c8, unsigned int u9, unsigned long long x10
+        ) {
+            return a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + c8 + u9 + x10;
+        }
+
+        unsigned int ret_u32(void) { return 4294967295U; }
+        unsigned long long ret_u64(void) { return 18446744073709551615ULL; }
+        long ret_s64(void) { return -9223372036854775807L - 1L; }
+        long add_two_long(long a, long b) { return a + b; }
+        _Bool bool_from_float(float x) { return x; }
+        unsigned int to_uint(float x) { return x; }
+        unsigned long long to_ull(float x) { return x; }
+        long to_long(float x) { return x; }
+        float from_uint(unsigned int x) { return x; }
+        float from_ull(unsigned long long x) { return x; }
+    "#;
+    let harness_source = r#"
+        extern unsigned char bytes[3];
+        extern unsigned short halves[2];
+        extern unsigned long long words[2];
+        extern unsigned int check_stack(
+            int, int, int, int, int, int, int, int,
+            unsigned char, unsigned int, unsigned long long
+        );
+        extern unsigned int ret_u32(void);
+        extern unsigned long long ret_u64(void);
+        extern long ret_s64(void);
+        extern long add_two_long(long, long);
+        extern _Bool bool_from_float(float);
+        extern unsigned int to_uint(float);
+        extern unsigned long long to_ull(float);
+        extern long to_long(float);
+        extern float from_uint(unsigned int);
+        extern float from_ull(unsigned long long);
+
+        int main(void) {
+            if (bytes[0] != 1 || bytes[1] != 255 || bytes[2] != 2) return 1;
+            if (halves[0] != 0x1234U || halves[1] != 0xabcdU) return 2;
+            if (words[0] != 0x1122334455667788ULL) return 3;
+            if (words[1] != 0xfedcba9876543210ULL) return 4;
+            if (check_stack(1,2,3,4,5,6,7,8,255,4294967295U,1ULL) != 291U) return 5;
+            if (ret_u32() != 4294967295U) return 6;
+            if (ret_u64() != 18446744073709551615ULL) return 7;
+            if (ret_s64() >= 0) return 8;
+            if (add_two_long(1L, 2L) != 3L) return 16;
+            if (bool_from_float(0.0f)) return 9;
+            if (!bool_from_float(0.5f)) return 10;
+            if (to_uint(42.75f) != 42U) return 11;
+            if (to_ull(42.75f) != 42ULL) return 12;
+            if (to_long(-42.75f) != -42L) return 13;
+            if (from_uint(16777216U) != 16777216.0f) return 14;
+            if (from_ull(16777216ULL) != 16777216.0f) return 15;
+            return 0;
+        }
+    "#;
+
+    assert_eq!(
+        run_starlight_with_c_harness(starlight_source, harness_source, scalar_integer_config()),
+        0
+    );
+    assert_eq!(
+        run_starlight_with_c_harness(starlight_source, harness_source, scalar_integer_o1_config()),
+        0
+    );
+
+    let caller_source = format!(
+        r#"
+        {starlight_source}
+        int main(void) {{
+            if (check_stack(1,2,3,4,5,6,7,8,255,4294967295U,1ULL) != 291U) return 1;
+            if (ret_u32() != 4294967295U) return 2;
+            if (ret_u64() != 18446744073709551615ULL) return 3;
+            if (ret_s64() >= 0) return 4;
+            if (add_two_long(1L, 2L) != 3L) return 5;
+            return 0;
+        }}
+        "#
+    );
+    assert_eq!(run_starlight(&caller_source, scalar_integer_config()), 0);
+
+    let starlight_caller_source = r#"
+        unsigned int gcc_check_stack(
+            int a0, int a1, int a2, int a3,
+            int a4, int a5, int a6, int a7,
+            unsigned char c8, unsigned int u9, unsigned long long x10
+        );
+        unsigned int gcc_ret_u32(void);
+        unsigned long long gcc_ret_u64(void);
+        long gcc_ret_s64(void);
+        long gcc_add_two_long(long a, long b);
+        _Bool gcc_bool_from_float(float x);
+        unsigned int gcc_to_uint(float x);
+        unsigned long long gcc_to_ull(float x);
+        long gcc_to_long(float x);
+        float gcc_from_uint(unsigned int x);
+        float gcc_from_ull(unsigned long long x);
+
+        int main(void) {
+            if (gcc_check_stack(1,2,3,4,5,6,7,8,255,4294967295U,1ULL) != 291U) return 1;
+            if (gcc_ret_u32() != 4294967295U) return 2;
+            if (gcc_ret_u64() != 18446744073709551615ULL) return 3;
+            if (gcc_ret_s64() >= 0) return 4;
+            if (gcc_add_two_long(1L, 2L) != 3L) return 5;
+            if (gcc_bool_from_float(0.0)) return 6;
+            if (!gcc_bool_from_float(0.5)) return 7;
+            if (gcc_to_uint(42.75) != 42U) return 8;
+            if (gcc_to_ull(42.75) != 42ULL) return 9;
+            if (gcc_to_long(-42.75) != -42L) return 10;
+            if (gcc_from_uint(16777216U) != 16777216.0) return 11;
+            if (gcc_from_ull(16777216ULL) != 16777216.0) return 12;
+            return 0;
+        }
+    "#;
+    let gcc_callee_source = r#"
+        unsigned int gcc_check_stack(
+            int a0, int a1, int a2, int a3,
+            int a4, int a5, int a6, int a7,
+            unsigned char c8, unsigned int u9, unsigned long long x10
+        ) {
+            return a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + c8 + u9 + x10;
+        }
+        unsigned int gcc_ret_u32(void) { return 4294967295U; }
+        unsigned long long gcc_ret_u64(void) { return 18446744073709551615ULL; }
+        long gcc_ret_s64(void) { return -9223372036854775807L - 1L; }
+        long gcc_add_two_long(long a, long b) { return a + b; }
+        _Bool gcc_bool_from_float(float x) { return x; }
+        unsigned int gcc_to_uint(float x) { return x; }
+        unsigned long long gcc_to_ull(float x) { return x; }
+        long gcc_to_long(float x) { return x; }
+        float gcc_from_uint(unsigned int x) { return x; }
+        float gcc_from_ull(unsigned long long x) { return x; }
+    "#;
+    assert_eq!(
+        run_starlight_with_c_harness(
+            starlight_caller_source,
+            gcc_callee_source,
+            scalar_integer_config()
+        ),
+        0
+    );
+    assert_eq!(
+        run_starlight_with_c_harness(
+            starlight_caller_source,
+            gcc_callee_source,
+            scalar_integer_o1_config()
+        ),
+        0
+    );
 }
 
 #[test]

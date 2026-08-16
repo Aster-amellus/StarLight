@@ -56,6 +56,23 @@ pub(crate) fn emit_store_word(
     }
 }
 
+pub(crate) fn emit_store_mnemonic(
+    out: &mut Vec<String>,
+    mnemonic: &str,
+    src: &str,
+    base: &str,
+    offset: i64,
+    tmp: &str,
+) {
+    if is_imm12(offset) {
+        out.push(format!("\t{mnemonic} {src}, {offset}({base})"));
+    } else {
+        out.push(format!("\tli {tmp}, {offset}"));
+        out.push(format!("\tadd {tmp}, {base}, {tmp}"));
+        out.push(format!("\t{mnemonic} {src}, 0({tmp})"));
+    }
+}
+
 pub(crate) fn emit_load_reg(out: &mut Vec<String>, dst: &str, base: &str, offset: i64, tmp: &str) {
     if is_imm12(offset) {
         out.push(format!("\tld {dst}, {offset}({base})"));
@@ -73,6 +90,23 @@ pub(crate) fn emit_load_word(out: &mut Vec<String>, dst: &str, base: &str, offse
         out.push(format!("\tli {tmp}, {offset}"));
         out.push(format!("\tadd {tmp}, {base}, {tmp}"));
         out.push(format!("\tlw {dst}, 0({tmp})"));
+    }
+}
+
+pub(crate) fn emit_load_mnemonic(
+    out: &mut Vec<String>,
+    mnemonic: &str,
+    dst: &str,
+    base: &str,
+    offset: i64,
+    tmp: &str,
+) {
+    if is_imm12(offset) {
+        out.push(format!("\t{mnemonic} {dst}, {offset}({base})"));
+    } else {
+        out.push(format!("\tli {tmp}, {offset}"));
+        out.push(format!("\tadd {tmp}, {base}, {tmp}"));
+        out.push(format!("\t{mnemonic} {dst}, 0({tmp})"));
     }
 }
 

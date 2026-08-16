@@ -5483,13 +5483,31 @@ fn passes_overflow_float_args_through_remaining_integer_arg_regs() {
     );
 
     let callee = lower_named("sum9");
+    let captured_float_bits = callee.blocks.iter().find_map(|(_, block)| {
+        block.insts.iter().find_map(|inst| {
+            if inst.opcode != MachineOpcode::Pseudo(PseudoOpcode::ParallelCopy) {
+                return None;
+            }
+            inst.operands.chunks_exact(2).find_map(|pair| match pair {
+                [MachineOperand::Reg(dst), MachineOperand::Reg(src)]
+                    if *src == MachineReg::phys(A1) =>
+                {
+                    Some(*dst)
+                }
+                _ => None,
+            })
+        })
+    });
+    let Some(captured_float_bits) = captured_float_bits else {
+        panic!("missing integer-register float parameter capture");
+    };
     assert!(
         callee
             .blocks
             .iter()
             .any(|(_, block)| block.insts.iter().any(|inst| {
                 inst.opcode == MachineOpcode::Rv(RvOpcode::FmvWX)
-                    && inst.operands.get(1) == Some(&MachineOperand::reg(MachineReg::phys(A1)))
+                    && inst.operands.get(1) == Some(&MachineOperand::reg(captured_float_bits))
             }))
     );
 }

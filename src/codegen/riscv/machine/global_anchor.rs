@@ -101,16 +101,17 @@ impl GlobalAddressLayout {
 }
 
 pub fn global_bytes(global: &LirGlobal) -> i64 {
-    let element_bytes = global
-        .object
-        .as_ref()
-        .map(|object| object.element.storage_bytes() as i64)
-        .unwrap_or_else(|| mir_type_storage_bytes(global.ty));
-    global
-        .object
-        .as_ref()
-        .map(|object| object.element_count() as i64 * element_bytes)
-        .unwrap_or(element_bytes)
+    match &global.object {
+        Some(object) if matches!(object.element, ScalarType::CInteger(_)) => {
+            object.element_count() as i64 * object.element.storage_bytes() as i64
+        }
+        Some(object) => object.element_count() as i64 * 4,
+        None => match global.ty {
+            MirType::CInteger(kind) => i64::from((kind.bits() + 7) / 8),
+            MirType::Void => 0,
+            MirType::I32 | MirType::F32 | MirType::Pointer { .. } => 4,
+        },
+    }
 }
 
 pub fn global_align(global: &LirGlobal) -> i64 {
@@ -145,15 +146,6 @@ fn scalar_align(ty: ScalarType) -> i64 {
 
 fn legacy_global_align(bytes: i64) -> i64 {
     if bytes >= 8 { 8 } else { 4 }
-}
-
-fn mir_type_storage_bytes(ty: MirType) -> i64 {
-    match ty {
-        MirType::I32 | MirType::F32 => 4,
-        MirType::CInteger(kind) => i64::from((kind.bits() + 7) / 8),
-        MirType::Pointer { .. } => 8,
-        MirType::Void => 0,
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
