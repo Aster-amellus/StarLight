@@ -385,6 +385,10 @@ impl TypeFeatureSet {
         self.bits & feature.bit() != 0
     }
 
+    pub const fn is_empty(self) -> bool {
+        self.bits == 0
+    }
+
     pub fn list(self) -> Vec<TypeFeature> {
         let mut features = Vec::new();
         for feature in TypeFeature::ALL {
@@ -401,7 +405,7 @@ pub(crate) fn validate_type_configuration(
     type_features: TypeFeatureSet,
     type_spec: &ExecutableTypeSpec,
 ) -> Result<(), TypeConfigurationError> {
-    if !type_features.list().is_empty() && !profile.supports_common_c() {
+    if !type_features.is_empty() && !profile.supports_common_c() {
         return Err(TypeConfigurationError::TypeFeaturesRequireCommonC {
             features: type_features,
         });
@@ -963,11 +967,13 @@ mod tests {
     #[test]
     fn parses_displays_and_lists_type_features() {
         assert_eq!("aliases".parse::<TypeFeature>(), Ok(TypeFeature::Aliases));
+        assert!(TypeFeatureSet::empty().is_empty());
         assert_eq!(
             "aliases".parse::<TypeFeatureSet>(),
             Ok(TypeFeatureSet::all_supported())
         );
         assert_eq!(TypeFeatureSet::all_supported().to_string(), "aliases");
+        assert!(!TypeFeatureSet::all_supported().is_empty());
         assert_eq!(
             TypeFeatureSet::all_supported().list(),
             vec![TypeFeature::Aliases]

@@ -14,16 +14,15 @@ pub mod mir;
 
 use error::CompileError;
 use frontend::parser::Parser;
-use frontend::type_spec::ExecutableTypeSpec;
 
 pub use codegen::target::{BuiltinProfile, ExecutableSpec};
 pub use frontend::features::{CommonCFeature, CommonCFeatureSet};
 pub use frontend::parser::LanguageProfile;
 pub use frontend::type_spec::{
-    DraftTypeAlias, DraftTypeSpec, ExecutableTypeSpec as TypeSpec, TypeAlias, TypeAliasBinding,
-    TypeFeature, TypeFeatureParseError, TypeFeatureSet, TypeFeatureSet as TypeFeatures,
-    TypeSpecBuiltin, TypeSpecFieldMapping, TypeSpecHash, TypeSpecJsonError,
-    TypeSpecValidationErrors, TypeSpecValidationIssue, TypeSpecValidationIssueKind,
+    DraftTypeAlias, DraftTypeSpec, ExecutableTypeSpec, TypeAlias, TypeAliasBinding, TypeFeature,
+    TypeFeatureParseError, TypeFeatureSet, TypeSpecBuiltin, TypeSpecFieldMapping, TypeSpecHash,
+    TypeSpecJsonError, TypeSpecValidationErrors, TypeSpecValidationIssue,
+    TypeSpecValidationIssueKind,
 };
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -258,20 +257,28 @@ pub fn build_typed_hir_with_config(
     source: &str,
     config: CompilerConfig,
 ) -> Result<hir::HirProgram, CompileError> {
-    if config.require_vector() {
+    let CompilerConfig {
+        language_profile,
+        common_c_features,
+        type_features,
+        type_spec,
+        require_vector,
+        ..
+    } = config;
+    if require_vector {
         return Err(CompileError::new(
             "require_vector is only valid for assembly output",
         ));
     }
+    let type_spec = type_spec
+        .map(|type_spec| *type_spec)
+        .unwrap_or_else(ExecutableTypeSpec::builtin);
     let mut parser = Parser::new_with_profile_features_and_type_spec(
         source,
-        config.language_profile(),
-        config.common_c_features(),
-        config.type_features(),
-        config
-            .type_spec()
-            .cloned()
-            .unwrap_or_else(ExecutableTypeSpec::builtin),
+        language_profile,
+        common_c_features,
+        type_features,
+        type_spec,
     )?;
     let program = parser.parse_program()?;
     hir::build_typed_hir(&program)
