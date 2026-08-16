@@ -10,6 +10,7 @@ use crate::fingerprint::{CanonicalWriter, sha256};
 pub const TYPE_SPEC_SCHEMA_VERSION: u32 = 1;
 const MAX_ALIASES: usize = 4096;
 const MAX_ALIAS_NAME_BYTES: usize = 1024;
+const MAX_TYPE_SPEC_JSON_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,8 +20,14 @@ pub struct DraftTypeSpec {
 }
 
 impl DraftTypeSpec {
-    pub fn from_json(input: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(input)
+    pub fn from_json(input: &str) -> Result<Self, TypeSpecJsonError> {
+        if input.len() > MAX_TYPE_SPEC_JSON_BYTES {
+            return Err(TypeSpecJsonError::ResourceLimit {
+                bytes: input.len(),
+                limit: MAX_TYPE_SPEC_JSON_BYTES,
+            });
+        }
+        serde_json::from_str(input).map_err(TypeSpecJsonError::Syntax)
     }
 
     pub fn validate(self) -> Result<ExecutableTypeSpec, TypeSpecValidationErrors> {
@@ -37,6 +44,7 @@ pub struct DraftTypeAlias {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum TypeSpecBuiltin {
     Void,
     Int,
@@ -60,6 +68,7 @@ impl fmt::Display for TypeSpecBuiltin {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum TypeAliasBinding {
     Contextual,
     Reserved,
@@ -98,12 +107,18 @@ impl fmt::Debug for ExecutableTypeSpec {
 }
 
 impl ExecutableTypeSpec {
-    pub const fn schema_version(&self) -> u32 {
-        self.schema_version
+    pub fn builtin() -> Self {
+        let mut executable = Self {
+            schema_version: TYPE_SPEC_SCHEMA_VERSION,
+            aliases: Vec::new(),
+            normalized_hash: TypeSpecHash::ZERO,
+        };
+        executable.normalized_hash = fingerprint(&executable);
+        executable
     }
 
-    pub const fn builtin(&self, builtin: TypeSpecBuiltin) -> TypeSpecBuiltin {
-        builtin
+    pub const fn schema_version(&self) -> u32 {
+        self.schema_version
     }
 
     pub fn aliases(&self) -> &[TypeAlias] {
@@ -111,7 +126,10 @@ impl ExecutableTypeSpec {
     }
 
     pub fn alias(&self, name: &str) -> Option<&TypeAlias> {
-        self.aliases.iter().find(|alias| alias.name == name)
+        self.aliases
+            .binary_search_by(|alias| alias.name.as_str().cmp(name))
+            .ok()
+            .map(|index| &self.aliases[index])
     }
 
     pub const fn normalized_hash(&self) -> TypeSpecHash {
@@ -241,6 +259,32 @@ impl fmt::Display for TypeSpecValidationErrors {
 }
 
 impl Error for TypeSpecValidationErrors {}
+
+#[derive(Debug)]
+pub enum TypeSpecJsonError {
+    Syntax(serde_json::Error),
+    ResourceLimit { bytes: usize, limit: usize },
+}
+
+impl fmt::Display for TypeSpecJsonError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Syntax(error) => write!(f, "invalid type spec JSON: {error}"),
+            Self::ResourceLimit { bytes, limit } => {
+                write!(f, "type spec JSON is {bytes} bytes; limit is {limit} bytes")
+            }
+        }
+    }
+}
+
+impl Error for TypeSpecJsonError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Syntax(error) => Some(error),
+            Self::ResourceLimit { .. } => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TypeSpecFieldMapping {
@@ -455,6 +499,7 @@ fn validate(draft: DraftTypeSpec) -> Result<ExecutableTypeSpec, TypeSpecValidati
             TypeSpecValidationIssueKind::ResourceLimit,
             format!("type spec aliases exceed limit {MAX_ALIASES}"),
         );
+        return Err(validator.finish());
     }
 
     let mut seen = BTreeSet::new();
@@ -666,16 +711,16 @@ impl Validator {
 #[cfg(test)]
 mod tests {
     use super::{
-        DraftTypeSpec, TypeAliasBinding, TypeFeature, TypeFeatureParseError, TypeFeatureSet,
-        TypeSpecBuiltin, TypeSpecValidationIssueKind,
+        DraftTypeSpec, ExecutableTypeSpec, TypeAliasBinding, TypeFeature, TypeFeatureParseError,
+        TypeFeatureSet, TypeSpecBuiltin, TypeSpecValidationIssueKind,
     };
 
     fn valid_json() -> &'static str {
         r#"{
             "schema_version": 1,
             "aliases": [
-                { "name": "size_t", "target": "Int", "binding": "Contextual" },
-                { "name": "real32", "target": "Float", "binding": "Reserved" }
+                { "name": "size_t", "target": "int", "binding": "contextual" },
+                { "name": "real32", "target": "float", "binding": "reserved" }
             ]
         }"#
     }
@@ -688,10 +733,6 @@ mod tests {
             .expect("valid type spec must validate");
 
         assert_eq!(executable.schema_version(), 1);
-        assert_eq!(
-            executable.builtin(TypeSpecBuiltin::Int),
-            TypeSpecBuiltin::Int
-        );
         assert_eq!(executable.aliases()[0].name(), "real32");
         assert_eq!(executable.aliases()[0].target(), TypeSpecBuiltin::Float);
         assert_eq!(
@@ -703,6 +744,23 @@ mod tests {
             Some(TypeSpecBuiltin::Int)
         );
         assert_eq!(super::ExecutableTypeSpec::field_mappings().len(), 3);
+    }
+
+    #[test]
+    fn builtin_type_spec_is_empty_and_hash_stable() {
+        let left = ExecutableTypeSpec::builtin();
+        let right = DraftTypeSpec::from_json(r#"{"schema_version":1,"aliases":[]}"#)
+            .expect("builtin JSON must parse")
+            .validate()
+            .expect("builtin JSON must validate");
+
+        assert_eq!(left.schema_version(), 1);
+        assert!(left.aliases().is_empty());
+        assert_eq!(left.normalized_hash(), right.normalized_hash());
+        assert_eq!(
+            left.normalized_hash().to_hex(),
+            "33015bcf21be5551629806f94fd979516d72a6443c644dae4262582526e4e0b5"
+        );
     }
 
     #[test]
@@ -720,6 +778,15 @@ mod tests {
                 .expect_err("duplicate field must fail closed");
 
         assert!(error.to_string().contains("duplicate field"));
+    }
+
+    #[test]
+    fn rejects_oversized_json_input_before_parsing() {
+        let oversized = " ".repeat(super::MAX_TYPE_SPEC_JSON_BYTES + 1);
+        let error = DraftTypeSpec::from_json(&oversized).expect_err("oversized JSON must fail");
+
+        assert!(error.to_string().contains("limit"));
+        assert!(std::error::Error::source(&error).is_none());
     }
 
     #[test]
@@ -759,10 +826,10 @@ mod tests {
             r#"{
                 "schema_version": 1,
                 "aliases": [
-                    { "name": "9bad", "target": "Int", "binding": "Contextual" },
-                    { "name": "int", "target": "Int", "binding": "Contextual" },
-                    { "name": "word", "target": "Int", "binding": "Contextual" },
-                    { "name": "word", "target": "Float", "binding": "Reserved" }
+                    { "name": "9bad", "target": "int", "binding": "contextual" },
+                    { "name": "int", "target": "int", "binding": "contextual" },
+                    { "name": "word", "target": "int", "binding": "contextual" },
+                    { "name": "word", "target": "float", "binding": "reserved" }
                 ]
             }"#,
         )
@@ -790,8 +857,8 @@ mod tests {
             r#"{
                 "schema_version": 1,
                 "aliases": [
-                    { "name": "b_type", "target": "Float", "binding": "Reserved" },
-                    { "name": "a_type", "target": "Int", "binding": "Contextual" }
+                    { "name": "b_type", "target": "float", "binding": "reserved" },
+                    { "name": "a_type", "target": "int", "binding": "contextual" }
                 ]
             }"#,
         )
@@ -801,8 +868,8 @@ mod tests {
         let right = DraftTypeSpec::from_json(
             r#"{
                 "aliases": [
-                    { "binding": "Contextual", "target": "Int", "name": "a_type" },
-                    { "binding": "Reserved", "target": "Float", "name": "b_type" }
+                    { "binding": "contextual", "target": "int", "name": "a_type" },
+                    { "binding": "reserved", "target": "float", "name": "b_type" }
                 ],
                 "schema_version": 1
             }"#,
