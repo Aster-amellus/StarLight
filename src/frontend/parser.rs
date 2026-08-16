@@ -9,6 +9,9 @@ use crate::frontend::ast::{
 };
 use crate::frontend::features::{CommonCFeature, CommonCFeatureSet};
 use crate::frontend::lexer::{Lexer, Token, TokenKind};
+use crate::frontend::type_spec::{
+    ExecutableTypeSpec, TypeAliasBinding, TypeFeature, TypeFeatureSet, validate_type_configuration,
+};
 
 use std::collections::BTreeMap;
 
@@ -19,6 +22,8 @@ pub struct Parser {
     pos: usize,
     profile: LanguageProfile,
     common_c_features: CommonCFeatureSet,
+    type_features: TypeFeatureSet,
+    type_spec: Box<ExecutableTypeSpec>,
     ordinary_scopes: Vec<BTreeMap<String, OrdinaryName>>,
     tag_scopes: Vec<BTreeMap<String, CommonCTagKind>>,
 }
@@ -51,6 +56,22 @@ impl Parser {
         profile: LanguageProfile,
         common_c_features: CommonCFeatureSet,
     ) -> Result<Self, CompileError> {
+        Self::new_with_profile_features_and_type_spec(
+            source,
+            profile,
+            common_c_features,
+            TypeFeatureSet::empty(),
+            ExecutableTypeSpec::builtin(),
+        )
+    }
+
+    pub fn new_with_profile_features_and_type_spec(
+        source: &str,
+        profile: LanguageProfile,
+        common_c_features: CommonCFeatureSet,
+        type_features: TypeFeatureSet,
+        type_spec: ExecutableTypeSpec,
+    ) -> Result<Self, CompileError> {
         common_c_features
             .validate_dependencies()
             .map_err(|error| CompileError::new(error.to_string()))?;
@@ -59,12 +80,20 @@ impl Parser {
                 "CommonC features require the CommonC language profile",
             ));
         }
+        validate_type_configuration(profile, type_features, &type_spec)
+            .map_err(|error| CompileError::new(error.to_string()))?;
+        let mut ordinary_scopes = vec![BTreeMap::new()];
+        for alias in type_spec.aliases() {
+            ordinary_scopes[0].insert(alias.name().to_string(), OrdinaryName::Typedef);
+        }
         Ok(Self {
             tokens: Lexer::new_with_profile(source, profile).tokenize()?,
             pos: 0,
             profile,
             common_c_features,
-            ordinary_scopes: vec![BTreeMap::new()],
+            type_features,
+            type_spec: Box::new(type_spec),
+            ordinary_scopes,
             tag_scopes: vec![BTreeMap::new()],
         })
     }
@@ -77,6 +106,8 @@ impl Parser {
         Ok(Program {
             profile: self.profile,
             common_c_features: self.common_c_features,
+            type_features: self.type_features,
+            type_spec: self.type_spec.clone(),
             items,
         })
     }
@@ -959,7 +990,8 @@ impl Parser {
             && (self.common_c_features.contains(CommonCFeature::Typedefs)
                 || self
                     .common_c_features
-                    .contains(CommonCFeature::FunctionPointers))
+                    .contains(CommonCFeature::FunctionPointers)
+                || self.type_features.contains(TypeFeature::Aliases))
     }
 
     fn parse_expr(&mut self) -> Result<Expr, CompileError> {
@@ -1424,6 +1456,9 @@ impl Parser {
     }
 
     fn insert_ordinary(&mut self, name: String, kind: OrdinaryName) -> Result<(), CompileError> {
+        if self.reserved_type_alias(&name) {
+            return Err(CompileError::new(format!("reserved type alias '{name}'")));
+        }
         let Some(scope) = self.ordinary_scopes.last_mut() else {
             return Err(CompileError::new("internal error: missing parser scope"));
         };
@@ -1442,6 +1477,12 @@ impl Parser {
         kind: OrdinaryName,
         span: crate::error::Span,
     ) -> Result<(), CompileError> {
+        if self.reserved_type_alias(&name) {
+            return Err(CompileError::at(
+                span,
+                format!("reserved type alias '{name}'"),
+            ));
+        }
         let Some(scope) = self.ordinary_scopes.last_mut() else {
             return Err(CompileError::new("internal error: missing parser scope"));
         };
@@ -1461,6 +1502,12 @@ impl Parser {
         }
         scope.insert(name, kind);
         Ok(())
+    }
+
+    fn reserved_type_alias(&self, name: &str) -> bool {
+        self.type_spec
+            .alias(name)
+            .is_some_and(|alias| alias.binding() == TypeAliasBinding::Reserved)
     }
 
     fn is_typedef_name(&self, name: &str) -> bool {

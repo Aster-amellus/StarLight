@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use crate::error::{CompileError, Span};
 use crate::frontend::ast;
 use crate::frontend::features::{CommonCFeature, CommonCFeatureSet};
+use crate::frontend::type_spec::{TypeAliasBinding, TypeSpecBuiltin, validate_type_configuration};
 use crate::hir::symbol::{
     FunctionContract, FunctionSig, ParamSig, ScopeStack, Symbol, SymbolId, SymbolKind,
     SymbolLookup, SymbolTable, empty_symbol,
@@ -56,6 +57,7 @@ pub struct HirBuilder {
     return_ty: HirType,
     profile: ast::LanguageProfile,
     common_c_features: CommonCFeatureSet,
+    reserved_type_aliases: BTreeSet<String>,
 }
 
 impl HirBuilder {
@@ -76,12 +78,16 @@ impl HirBuilder {
             return_ty: HirType::Void,
             profile: ast::LanguageProfile::default(),
             common_c_features: CommonCFeatureSet::empty(),
+            reserved_type_aliases: BTreeSet::new(),
         }
     }
 
     pub fn build(mut self, program: &ast::Program) -> Result<HirProgram, CompileError> {
         self.profile = program.profile;
         self.common_c_features = program.common_c_features;
+        validate_type_configuration(program.profile, program.type_features, &program.type_spec)
+            .map_err(|error| CompileError::new(error.to_string()))?;
+        self.install_configured_type_aliases(program)?;
         self.install_runtime_functions()?;
         self.collect_global_decls(program)?;
         self.collect_function_signatures(program)?;
@@ -93,6 +99,29 @@ impl HirBuilder {
             self.type_context,
             self.symbol_types,
         ))
+    }
+
+    fn install_configured_type_aliases(
+        &mut self,
+        program: &ast::Program,
+    ) -> Result<(), CompileError> {
+        for alias in program.type_spec.aliases() {
+            let ty = match alias.target() {
+                TypeSpecBuiltin::Void => self.type_context.void(),
+                TypeSpecBuiltin::Int => self.type_context.i32(),
+                TypeSpecBuiltin::Float => self.type_context.f32(),
+            };
+            if alias.binding() == TypeAliasBinding::Reserved {
+                self.reserved_type_aliases.insert(alias.name().to_string());
+            }
+            let Some(scope) = self.typedef_scopes.first_mut() else {
+                return Err(CompileError::new(
+                    "internal error: missing root typedef scope",
+                ));
+            };
+            scope.insert(alias.name().to_string(), ty);
+        }
+        Ok(())
     }
 
     fn install_runtime_functions(&mut self) -> Result<(), CompileError> {
@@ -1601,6 +1630,12 @@ impl HirBuilder {
         ty: TypeId,
         span: Span,
     ) -> Result<(), CompileError> {
+        if self.reserved_type_aliases.contains(&name) {
+            return Err(CompileError::at(
+                span,
+                format!("reserved type alias '{name}'"),
+            ));
+        }
         let Some(scope) = self.typedef_scopes.last_mut() else {
             return Err(CompileError::new("internal error: missing typedef scope"));
         };
@@ -2665,6 +2700,12 @@ impl HirBuilder {
     }
 
     fn declare_symbol(&mut self, spec: SymbolSpec) -> Result<SymbolId, CompileError> {
+        if self.reserved_type_aliases.contains(&spec.name) {
+            return Err(CompileError::new(format!(
+                "reserved type alias '{}'",
+                spec.name
+            )));
+        }
         if self.scopes.contains_current(&spec.name)
             || self
                 .typedef_scopes

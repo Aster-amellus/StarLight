@@ -15,6 +15,8 @@ impl LanguageProfile {
 pub struct Program {
     pub profile: LanguageProfile,
     pub common_c_features: crate::frontend::features::CommonCFeatureSet,
+    pub type_features: crate::frontend::type_spec::TypeFeatureSet,
+    pub type_spec: Box<crate::frontend::type_spec::ExecutableTypeSpec>,
     pub items: Vec<Item>,
 }
 

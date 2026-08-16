@@ -6,6 +6,7 @@ use std::str::FromStr;
 use serde::Deserialize;
 
 use crate::fingerprint::{CanonicalWriter, sha256};
+use crate::frontend::ast::LanguageProfile;
 
 pub const TYPE_SPEC_SCHEMA_VERSION: u32 = 1;
 const MAX_ALIASES: usize = 4096;
@@ -394,6 +395,45 @@ impl TypeFeatureSet {
         features
     }
 }
+
+pub(crate) fn validate_type_configuration(
+    profile: LanguageProfile,
+    type_features: TypeFeatureSet,
+    type_spec: &ExecutableTypeSpec,
+) -> Result<(), TypeConfigurationError> {
+    if !type_features.list().is_empty() && !profile.supports_common_c() {
+        return Err(TypeConfigurationError::TypeFeaturesRequireCommonC {
+            features: type_features,
+        });
+    }
+    if !type_spec.aliases().is_empty() && !type_features.contains(TypeFeature::Aliases) {
+        return Err(TypeConfigurationError::AliasesRequireFeature);
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TypeConfigurationError {
+    TypeFeaturesRequireCommonC { features: TypeFeatureSet },
+    AliasesRequireFeature,
+}
+
+impl fmt::Display for TypeConfigurationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TypeFeaturesRequireCommonC { features } => write!(
+                f,
+                "type features '{features}' require the CommonC language profile; aliases are only available under CommonC"
+            ),
+            Self::AliasesRequireFeature => write!(
+                f,
+                "type aliases in configured aliases require type feature 'aliases'"
+            ),
+        }
+    }
+}
+
+impl Error for TypeConfigurationError {}
 
 impl fmt::Display for TypeFeatureSet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

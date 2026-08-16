@@ -14,10 +14,17 @@ pub mod mir;
 
 use error::CompileError;
 use frontend::parser::Parser;
+use frontend::type_spec::ExecutableTypeSpec;
 
 pub use codegen::target::{BuiltinProfile, ExecutableSpec};
 pub use frontend::features::{CommonCFeature, CommonCFeatureSet};
 pub use frontend::parser::LanguageProfile;
+pub use frontend::type_spec::{
+    DraftTypeAlias, DraftTypeSpec, ExecutableTypeSpec as TypeSpec, TypeAlias, TypeAliasBinding,
+    TypeFeature, TypeFeatureParseError, TypeFeatureSet, TypeFeatureSet as TypeFeatures,
+    TypeSpecBuiltin, TypeSpecFieldMapping, TypeSpecHash, TypeSpecJsonError,
+    TypeSpecValidationErrors, TypeSpecValidationIssue, TypeSpecValidationIssueKind,
+};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CompileOptions {
@@ -73,6 +80,8 @@ pub struct CompilerConfig {
     compile_options: CompileOptions,
     language_profile: LanguageProfile,
     common_c_features: CommonCFeatureSet,
+    type_features: TypeFeatureSet,
+    type_spec: Option<Box<ExecutableTypeSpec>>,
     target: TargetSelection,
     require_vector: bool,
 }
@@ -92,6 +101,14 @@ impl CompilerConfig {
 
     pub const fn common_c_features(&self) -> CommonCFeatureSet {
         self.common_c_features
+    }
+
+    pub const fn type_features(&self) -> TypeFeatureSet {
+        self.type_features
+    }
+
+    pub fn type_spec(&self) -> Option<&ExecutableTypeSpec> {
+        self.type_spec.as_deref()
     }
 
     pub const fn target(&self) -> &TargetSelection {
@@ -119,6 +136,16 @@ impl CompilerConfig {
 
     pub fn with_common_c_features(mut self, common_c_features: CommonCFeatureSet) -> Self {
         self.common_c_features = common_c_features;
+        self
+    }
+
+    pub fn with_type_features(mut self, type_features: TypeFeatureSet) -> Self {
+        self.type_features = type_features;
+        self
+    }
+
+    pub fn with_type_spec(mut self, type_spec: ExecutableTypeSpec) -> Self {
+        self.type_spec = Some(Box::new(type_spec));
         self
     }
 
@@ -236,10 +263,15 @@ pub fn build_typed_hir_with_config(
             "require_vector is only valid for assembly output",
         ));
     }
-    let mut parser = Parser::new_with_profile_and_features(
+    let mut parser = Parser::new_with_profile_features_and_type_spec(
         source,
         config.language_profile(),
         config.common_c_features(),
+        config.type_features(),
+        config
+            .type_spec()
+            .cloned()
+            .unwrap_or_else(ExecutableTypeSpec::builtin),
     )?;
     let program = parser.parse_program()?;
     hir::build_typed_hir(&program)
