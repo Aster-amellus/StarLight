@@ -263,6 +263,6 @@ fn rewrite_rvalue_place_load(rvalue: Rvalue, place: &Place, addr: LocalId) -> Rv
 fn indexed_place_element(place: &Place) -> Option<ScalarType> {
     match place {
         Place::Index { element, .. } => Some(*element),
-        Place::Local(_) | Place::Global(_) | Place::Deref(_) => None,
+        Place::Local(_) | Place::Global(_) | Place::Deref(_) | Place::PointerIndex { .. } => None,
     }
 }

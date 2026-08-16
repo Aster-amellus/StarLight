@@ -386,7 +386,9 @@ fn operand_local(operand: &Operand) -> Option<LocalId> {
     };
     match place.as_ref() {
         Place::Local(local) => Some(*local),
-        Place::Global(_) | Place::Deref(_) | Place::Index { .. } => None,
+        Place::Global(_) | Place::Deref(_) | Place::Index { .. } | Place::PointerIndex { .. } => {
+            None
+        }
     }
 }
 

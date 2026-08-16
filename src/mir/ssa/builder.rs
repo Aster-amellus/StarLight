@@ -488,6 +488,17 @@ impl<'a> FunctionBuilder<'a> {
                 stride,
                 element,
             }),
+            Place::PointerIndex {
+                base,
+                index,
+                stride,
+                pointee,
+            } => Ok(MirSsaPlace::PointerIndex {
+                base: Box::new(self.rename_place(*base)?),
+                index: self.rename_operand(index)?,
+                stride,
+                pointee,
+            }),
         }
     }
 
@@ -504,7 +515,10 @@ impl<'a> FunctionBuilder<'a> {
     fn scalar_alias_for_place(&self, place: &Place) -> Option<LocalId> {
         match place {
             Place::Deref(pointer) => self.scalar_address_aliases.get(&pointer.raw()).copied(),
-            Place::Local(_) | Place::Global(_) | Place::Index { .. } => None,
+            Place::Local(_)
+            | Place::Global(_)
+            | Place::Index { .. }
+            | Place::PointerIndex { .. } => None,
         }
     }
 
@@ -512,7 +526,10 @@ impl<'a> FunctionBuilder<'a> {
         match operand {
             Operand::Copy(place) | Operand::Move(place) => match place.as_ref() {
                 Place::Local(pointer) => self.scalar_address_aliases.get(&pointer.raw()).copied(),
-                Place::Global(_) | Place::Deref(_) | Place::Index { .. } => None,
+                Place::Global(_)
+                | Place::Deref(_)
+                | Place::Index { .. }
+                | Place::PointerIndex { .. } => None,
             },
             Operand::Const(_) => None,
         }
@@ -743,7 +760,9 @@ fn place_defines_promotable_scalar(
             .get(pointer)
             .copied()
             .filter(|local| promotable.contains(local)),
-        Place::Local(_) | Place::Global(_) | Place::Index { .. } => None,
+        Place::Local(_) | Place::Global(_) | Place::Index { .. } | Place::PointerIndex { .. } => {
+            None
+        }
     }
 }
 

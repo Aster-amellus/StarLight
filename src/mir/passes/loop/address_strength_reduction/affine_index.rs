@@ -137,7 +137,7 @@ pub(super) fn base_is_loop_invariant(
         Place::Local(local) => {
             *local != induction && !def_counts.contains_key(local) && !address_taken.contains(local)
         }
-        Place::Index { base, index, .. } => {
+        Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } => {
             base_is_loop_invariant(base, induction, def_counts, address_taken)
                 && operand_is_loop_invariant_for_base(index, induction, def_counts, address_taken)
         }
@@ -167,7 +167,10 @@ fn operand_is_loop_invariant_for_base(
             // A global place has a stable address, but copying it obtains a
             // memory value. Without a loop memory-version proof that value is
             // not an invariant address input.
-            Place::Global(_) | Place::Deref(_) | Place::Index { .. } => false,
+            Place::Global(_)
+            | Place::Deref(_)
+            | Place::Index { .. }
+            | Place::PointerIndex { .. } => false,
         },
         // Replacing an indexed place by a cursor removes evaluation of this
         // operand on every use. Stable value is insufficient for `Move`, whose
@@ -190,7 +193,10 @@ pub(super) fn affine_operand(
                 definition: None,
             }),
             Place::Local(local) => defs.get(local).cloned(),
-            Place::Global(_) | Place::Deref(_) | Place::Index { .. } => None,
+            Place::Global(_)
+            | Place::Deref(_)
+            | Place::Index { .. }
+            | Place::PointerIndex { .. } => None,
         },
         Operand::Const(_) | Operand::Move(_) => None,
     }

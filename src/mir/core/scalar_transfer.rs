@@ -157,7 +157,7 @@ impl ScalarReplayPolicy {
                         matches!(place.as_ref(), Place::Local(_) | Place::Global(_))
                     }
                     Self::IndexedOrLocal { address } => match place.as_ref() {
-                        Place::Local(_) | Place::Index { .. } => true,
+                        Place::Local(_) | Place::Index { .. } | Place::PointerIndex { .. } => true,
                         Place::Deref(local) => *local == address,
                         Place::Global(_) => false,
                     },

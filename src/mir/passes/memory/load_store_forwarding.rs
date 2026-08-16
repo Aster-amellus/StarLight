@@ -134,7 +134,10 @@ fn forward_block(
                         kill_local(*local, cache);
                         record_local_load(*local, rvalue, location, cache, alias, memory);
                     }
-                    Place::Global(_) | Place::Deref(_) | Place::Index { .. } => {
+                    Place::Global(_)
+                    | Place::Deref(_)
+                    | Place::Index { .. }
+                    | Place::PointerIndex { .. } => {
                         kill_may_alias_place(place, stored_value(rvalue), cache, alias);
                         record_memory_write(place, rvalue, location, cache, alias, memory);
                     }

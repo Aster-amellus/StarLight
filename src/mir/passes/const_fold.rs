@@ -129,7 +129,7 @@ fn update_assigned_place(
             consts[local.raw() as usize] = rvalue_const(rvalue);
         }
         Place::Local(_) | Place::Global(_) => {}
-        Place::Deref(_) | Place::Index { .. } => consts.fill(None),
+        Place::Deref(_) | Place::Index { .. } | Place::PointerIndex { .. } => consts.fill(None),
     }
 }
 
@@ -168,7 +168,7 @@ fn rewrite_operand(operand: &mut Operand, consts: &[Option<ConstValue>]) {
 fn rewrite_place_operands(place: &mut Place, consts: &[Option<ConstValue>]) {
     match place {
         Place::Local(_) | Place::Global(_) | Place::Deref(_) => {}
-        Place::Index { base, index, .. } => {
+        Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } => {
             rewrite_place_operands(base, consts);
             rewrite_operand(index, consts);
         }

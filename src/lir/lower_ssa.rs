@@ -286,6 +286,17 @@ impl<'a> FunctionLowerer<'a> {
                 stride: *stride,
                 element: *element,
             }),
+            MirSsaPlace::PointerIndex {
+                base,
+                index,
+                stride,
+                pointee,
+            } => Ok(LirPlace::PointerIndex {
+                base: Box::new(self.lower_place(base)?),
+                index: self.lower_operand(index)?,
+                stride: *stride,
+                pointee: *pointee,
+            }),
         }
     }
 

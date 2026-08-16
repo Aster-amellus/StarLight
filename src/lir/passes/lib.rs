@@ -55,14 +55,17 @@ fn operand_reads_memory(operand: &LirOperand) -> bool {
 }
 
 fn place_value_reads_memory(place: &LirPlace) -> bool {
-    matches!(place, LirPlace::Deref(_) | LirPlace::Index { .. })
+    matches!(
+        place,
+        LirPlace::Deref(_) | LirPlace::Index { .. } | LirPlace::PointerIndex { .. }
+    )
 }
 
 fn place_address_reads_memory(place: &LirPlace) -> bool {
     match place {
         LirPlace::VReg(_) | LirPlace::FrameObject(_) | LirPlace::Global(_) => false,
         LirPlace::Deref(address) => operand_reads_memory(address),
-        LirPlace::Index { base, index, .. } => {
+        LirPlace::Index { base, index, .. } | LirPlace::PointerIndex { base, index, .. } => {
             place_address_reads_memory(base) || operand_reads_memory(index)
         }
     }
@@ -150,7 +153,7 @@ fn operand_contains_move(operand: &LirOperand) -> bool {
 fn place_contains_move(place: &LirPlace) -> bool {
     match place {
         LirPlace::Deref(address) => operand_contains_move(address),
-        LirPlace::Index { base, index, .. } => {
+        LirPlace::Index { base, index, .. } | LirPlace::PointerIndex { base, index, .. } => {
             place_contains_move(base) || operand_contains_move(index)
         }
         LirPlace::VReg(_) | LirPlace::FrameObject(_) | LirPlace::Global(_) => false,

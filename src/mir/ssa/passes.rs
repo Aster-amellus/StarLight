@@ -1072,7 +1072,7 @@ fn ssa_operand_evaluation_is_discardable(operand: &MirSsaOperand) -> bool {
 fn ssa_place_contains_move(place: &MirSsaPlace) -> bool {
     match place {
         MirSsaPlace::Deref(address) => !ssa_operand_evaluation_is_discardable(address),
-        MirSsaPlace::Index { base, index, .. } => {
+        MirSsaPlace::Index { base, index, .. } | MirSsaPlace::PointerIndex { base, index, .. } => {
             ssa_place_contains_move(base) || !ssa_operand_evaluation_is_discardable(index)
         }
         MirSsaPlace::Memory(_) | MirSsaPlace::Global(_) => false,
@@ -1090,7 +1090,7 @@ fn ssa_place_address_reads_memory(place: &MirSsaPlace) -> bool {
     match place {
         MirSsaPlace::Memory(_) | MirSsaPlace::Global(_) => false,
         MirSsaPlace::Deref(address) => ssa_operand_reads_memory(address),
-        MirSsaPlace::Index { base, index, .. } => {
+        MirSsaPlace::Index { base, index, .. } | MirSsaPlace::PointerIndex { base, index, .. } => {
             ssa_place_address_reads_memory(base) || ssa_operand_reads_memory(index)
         }
     }
@@ -1347,7 +1347,9 @@ fn memory_class(place: &MirSsaPlace) -> MemoryClass {
     match place {
         MirSsaPlace::Global(symbol) => MemoryClass::Global(symbol.raw()),
         MirSsaPlace::Memory(local) => MemoryClass::Memory(local.raw()),
-        MirSsaPlace::Index { base, .. } => memory_class(base),
+        MirSsaPlace::Index { base, .. } | MirSsaPlace::PointerIndex { base, .. } => {
+            memory_class(base)
+        }
         MirSsaPlace::Deref(_) => MemoryClass::Unknown,
     }
 }
@@ -1446,7 +1448,7 @@ fn global_place_keyable(place: &MirSsaPlace) -> bool {
     match place {
         MirSsaPlace::Memory(_) | MirSsaPlace::Global(_) => true,
         MirSsaPlace::Deref(address) => global_operand_keyable(address),
-        MirSsaPlace::Index { base, index, .. } => {
+        MirSsaPlace::Index { base, index, .. } | MirSsaPlace::PointerIndex { base, index, .. } => {
             global_place_keyable(base) && global_operand_keyable(index)
         }
     }

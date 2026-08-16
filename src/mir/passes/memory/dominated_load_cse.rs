@@ -462,7 +462,9 @@ fn exact_load(
             .copied()
             .flatten()?,
         Place::Index { element, .. } if kind == CopyLoadKind::OperandCopy => *element,
-        Place::Local(_) | Place::Deref(_) | Place::Index { .. } => return None,
+        Place::Local(_) | Place::Deref(_) | Place::Index { .. } | Place::PointerIndex { .. } => {
+            return None;
+        }
     };
     // PERF: Address-strength reduction turns hot affine accesses into direct
     // pointer dereferences. Admit those values only when the pointer local is

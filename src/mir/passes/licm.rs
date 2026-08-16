@@ -326,7 +326,9 @@ fn place_is_loop_invariant(
 ) -> bool {
     match place {
         Place::Local(local) => !def_counts.contains_key(local) && !address_taken.contains(local),
-        Place::Global(_) | Place::Deref(_) | Place::Index { .. } => false,
+        Place::Global(_) | Place::Deref(_) | Place::Index { .. } | Place::PointerIndex { .. } => {
+            false
+        }
     }
 }
 
@@ -339,7 +341,7 @@ fn address_of_place_is_loop_invariant(
         Place::Local(local) => !def_counts.contains_key(local) && !address_taken.contains(local),
         Place::Global(_) => true,
         Place::Deref(local) => !def_counts.contains_key(local) && !address_taken.contains(local),
-        Place::Index { base, index, .. } => {
+        Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } => {
             address_of_place_is_loop_invariant(base, def_counts, address_taken)
                 && operand_is_loop_invariant(index, def_counts, address_taken)
         }
@@ -374,7 +376,7 @@ fn load_place_not_aliased(
             !def_counts.contains_key(local) && !address_taken.contains(local)
         }
         Place::Global(_) => true,
-        Place::Index { base, index, .. } => {
+        Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } => {
             load_place_not_aliased(base, def_counts, alias, memory_effects, address_taken)
                 && operand_is_loop_invariant(index, def_counts, address_taken)
         }

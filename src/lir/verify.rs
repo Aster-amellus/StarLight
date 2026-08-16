@@ -1,8 +1,10 @@
 use crate::error::CompileError;
+use crate::hir::ConstValue;
 use crate::lir::{
     LirBlockId, LirFunction, LirOperand, LirPlace, LirProgram, LirRvalue, LirStatement,
     LirTerminator,
 };
+use crate::mir::MirType;
 
 pub fn verify_lir_program(program: &LirProgram) -> Result<(), CompileError> {
     for function in &program.functions {
@@ -39,9 +41,39 @@ fn verify_statement(
             verify_operand(program, function, block, address)?;
             verify_operand(program, function, block, value)
         }
-        LirStatement::StorePointer { place, value, .. } => {
+        LirStatement::StorePointer {
+            place,
+            value,
+            pointee,
+        } => {
             verify_place(program, function, block, place)?;
-            verify_operand(program, function, block, value)
+            verify_operand(program, function, block, value)?;
+            let pointer_ty = MirType::Pointer { pointee: *pointee };
+            let place_ty = place_type(program, function, block, place)?;
+            if place_ty != pointer_ty {
+                return Err(block_error(
+                    function,
+                    block,
+                    format!(
+                        "pointer store destination type mismatch: place is {}, expected {}",
+                        place_ty.name(),
+                        pointer_ty.name()
+                    ),
+                ));
+            }
+            let value_ty = operand_type(program, function, block, value)?;
+            if value_ty != pointer_ty {
+                return Err(block_error(
+                    function,
+                    block,
+                    format!(
+                        "pointer store value type mismatch: value is {}, expected {}",
+                        value_ty.name(),
+                        pointer_ty.name()
+                    ),
+                ));
+            }
+            Ok(())
         }
         LirStatement::ZeroInit { place, .. } => verify_place(program, function, block, place),
     }
@@ -116,9 +148,91 @@ fn verify_rvalue(
             verify_operand(program, function, block, lhs)?;
             verify_operand(program, function, block, rhs)
         }
-        LirRvalue::AddressOf(place)
-        | LirRvalue::Load(place)
-        | LirRvalue::LoadPointer { place, .. } => verify_place(program, function, block, place),
+        LirRvalue::AddressOf(place) | LirRvalue::Load(place) => {
+            verify_place(program, function, block, place)
+        }
+        LirRvalue::LoadPointer { place, pointee } => {
+            verify_place(program, function, block, place)?;
+            let pointer_ty = MirType::Pointer { pointee: *pointee };
+            let place_ty = place_type(program, function, block, place)?;
+            if place_ty != pointer_ty {
+                return Err(block_error(
+                    function,
+                    block,
+                    format!(
+                        "pointer load source type mismatch: place is {}, expected {}",
+                        place_ty.name(),
+                        pointer_ty.name()
+                    ),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn operand_type(
+    program: &LirProgram,
+    function: &LirFunction,
+    block: LirBlockId,
+    operand: &LirOperand,
+) -> Result<MirType, CompileError> {
+    match operand {
+        LirOperand::Const(ConstValue::I32(_)) => Ok(MirType::I32),
+        LirOperand::Const(ConstValue::F32(_)) => Ok(MirType::F32),
+        LirOperand::Copy(place) | LirOperand::Move(place) => {
+            place_type(program, function, block, place)
+        }
+    }
+}
+
+fn place_type(
+    program: &LirProgram,
+    function: &LirFunction,
+    block: LirBlockId,
+    place: &LirPlace,
+) -> Result<MirType, CompileError> {
+    match place {
+        LirPlace::VReg(vreg) => function
+            .vregs
+            .get(*vreg)
+            .map(|decl| decl.ty)
+            .ok_or_else(|| {
+                block_error(function, block, format!("vreg %{} is invalid", vreg.raw()))
+            }),
+        LirPlace::FrameObject(object) => function
+            .frame_objects
+            .get(*object)
+            .map(|decl| decl.ty)
+            .ok_or_else(|| {
+                block_error(
+                    function,
+                    block,
+                    format!("frame object %{} is invalid", object.raw()),
+                )
+            }),
+        LirPlace::Global(symbol) => program
+            .globals
+            .iter()
+            .find(|global| global.symbol == *symbol)
+            .map(|global| global.ty)
+            .ok_or_else(|| {
+                block_error(
+                    function,
+                    block,
+                    format!("global symbol #{} is invalid", symbol.raw()),
+                )
+            }),
+        LirPlace::Deref(address) => match operand_type(program, function, block, address)? {
+            MirType::Pointer { pointee } => Ok(MirType::from_scalar(pointee)),
+            ty => Err(block_error(
+                function,
+                block,
+                format!("deref address is {}, expected pointer", ty.name()),
+            )),
+        },
+        LirPlace::Index { element, .. } => Ok(MirType::from_scalar(*element)),
+        LirPlace::PointerIndex { pointee, .. } => Ok(MirType::Pointer { pointee: *pointee }),
     }
 }
 
@@ -170,7 +284,7 @@ fn verify_place(
                 )
             }),
         LirPlace::Deref(address) => verify_operand(program, function, block, address),
-        LirPlace::Index { base, index, .. } => {
+        LirPlace::Index { base, index, .. } | LirPlace::PointerIndex { base, index, .. } => {
             verify_place(program, function, block, base)?;
             verify_operand(program, function, block, index)
         }

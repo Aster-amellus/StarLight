@@ -1006,7 +1006,6 @@ impl<'a> FunctionBuilder<'a> {
                     };
                 }
                 HirPlaceProjection::Field { offset, result, .. } => {
-                    let element = place_type_element(result).unwrap_or(ScalarType::I32);
                     let word_offset = i32::try_from(*offset / 4).map_err(|_| {
                         CompileError::new("CommonC field offset overflows MIR index")
                     })?;
@@ -1015,12 +1014,7 @@ impl<'a> FunctionBuilder<'a> {
                             "CommonC field offset is not representable by scalar MIR places",
                         ));
                     }
-                    out = Place::Index {
-                        base: Box::new(out),
-                        index: Operand::Const(ConstValue::I32(word_offset)),
-                        stride: 1,
-                        element,
-                    };
+                    out = place_index_for_projection(out, word_offset, result);
                     if projection_index + 1 < place.projections.len()
                         && matches!(result, PlaceType::CommonCPointer { .. })
                     {
@@ -1028,7 +1022,6 @@ impl<'a> FunctionBuilder<'a> {
                     }
                 }
                 HirPlaceProjection::DerefField { offset, result, .. } => {
-                    let element = place_type_element(result).unwrap_or(ScalarType::I32);
                     let word_offset = i32::try_from(*offset / 4).map_err(|_| {
                         CompileError::new("CommonC field offset overflows MIR index")
                     })?;
@@ -1037,12 +1030,7 @@ impl<'a> FunctionBuilder<'a> {
                             "CommonC field offset is not representable by scalar MIR places",
                         ));
                     }
-                    out = Place::Index {
-                        base: Box::new(out),
-                        index: Operand::Const(ConstValue::I32(word_offset)),
-                        stride: 1,
-                        element,
-                    };
+                    out = place_index_for_projection(out, word_offset, result);
                     if projection_index + 1 < place.projections.len()
                         && matches!(result, PlaceType::CommonCPointer { .. })
                     {
@@ -1320,6 +1308,23 @@ fn place_type_element(place: &PlaceType) -> Option<ScalarType> {
         PlaceType::Array(array) => Some(array.element),
         PlaceType::Pointer { pointee, .. } => Some(*pointee),
         PlaceType::CommonCObject { .. } | PlaceType::CommonCPointer { .. } => None,
+    }
+}
+
+fn place_index_for_projection(base: Place, word_offset: i32, result: &PlaceType) -> Place {
+    match result {
+        PlaceType::CommonCPointer { .. } => Place::PointerIndex {
+            base: Box::new(base),
+            index: Operand::Const(ConstValue::I32(word_offset)),
+            stride: 1,
+            pointee: ScalarType::I32,
+        },
+        _ => Place::Index {
+            base: Box::new(base),
+            index: Operand::Const(ConstValue::I32(word_offset)),
+            stride: 1,
+            element: place_type_element(result).unwrap_or(ScalarType::I32),
+        },
     }
 }
 

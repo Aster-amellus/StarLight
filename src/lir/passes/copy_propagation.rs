@@ -68,7 +68,7 @@ pub(super) fn rewrite_operand(operand: &mut LirOperand, copies: &HashMap<u32, VR
 pub(super) fn rewrite_place_address_operands(place: &mut LirPlace, copies: &HashMap<u32, VRegId>) {
     match place {
         LirPlace::Deref(address) => rewrite_operand(address, copies),
-        LirPlace::Index { base, index, .. } => {
+        LirPlace::Index { base, index, .. } | LirPlace::PointerIndex { base, index, .. } => {
             rewrite_place_address_operands(base, copies);
             rewrite_operand(index, copies);
         }

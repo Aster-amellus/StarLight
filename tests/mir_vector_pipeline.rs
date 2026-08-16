@@ -200,7 +200,7 @@ fn global_dynamic_index(place: &Place) -> bool {
         Place::Index { base, index, .. } => {
             matches!(base.as_ref(), Place::Global(_)) && !matches!(index, Operand::Const(_))
         }
-        Place::Local(_) | Place::Global(_) | Place::Deref(_) => false,
+        Place::Local(_) | Place::Global(_) | Place::Deref(_) | Place::PointerIndex { .. } => false,
     }
 }
 

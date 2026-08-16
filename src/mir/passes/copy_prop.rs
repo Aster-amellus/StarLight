@@ -187,7 +187,7 @@ fn rewrite_place_operands(place: &mut Place, copies: &BTreeMap<LocalId, Operand>
             };
             *pointer = *replacement;
         }
-        Place::Index { base, index, .. } => {
+        Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } => {
             rewrite_place_operands(base, copies);
             rewrite_operand(index, copies);
         }

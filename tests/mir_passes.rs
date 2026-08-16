@@ -18711,7 +18711,10 @@ fn operand_local(operand: &Operand) -> Option<LocalId> {
     match operand {
         Operand::Copy(place) | Operand::Move(place) => match place.as_ref() {
             Place::Local(local) => Some(*local),
-            Place::Global(_) | Place::Deref(_) | Place::Index { .. } => None,
+            Place::Global(_)
+            | Place::Deref(_)
+            | Place::Index { .. }
+            | Place::PointerIndex { .. } => None,
         },
         Operand::Const(_) => None,
     }
@@ -18859,7 +18862,7 @@ fn operand_uses_deref(operand: &Operand, local: LocalId) -> bool {
 fn place_uses_deref(place: &Place, local: LocalId) -> bool {
     match place {
         Place::Deref(actual) => *actual == local,
-        Place::Index { base, index, .. } => {
+        Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } => {
             place_uses_deref(base, local) || operand_uses_deref(index, local)
         }
         Place::Local(_) | Place::Global(_) => false,
@@ -18888,7 +18891,9 @@ fn direct_global_write_count(program: &MirProgram, symbol: SymbolId) -> usize {
 fn place_is_rooted_at_global(place: &Place, symbol: SymbolId) -> bool {
     match place {
         Place::Global(current) => *current == symbol,
-        Place::Index { base, .. } => place_is_rooted_at_global(base, symbol),
+        Place::Index { base, .. } | Place::PointerIndex { base, .. } => {
+            place_is_rooted_at_global(base, symbol)
+        }
         Place::Local(_) | Place::Deref(_) => false,
     }
 }

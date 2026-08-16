@@ -565,6 +565,12 @@ impl<'a> ExpansionFolder<'a> {
                 index,
                 stride,
                 ..
+            }
+            | Place::PointerIndex {
+                base,
+                index,
+                stride,
+                ..
             } => {
                 let mut origin = self.exact_place_origin(base)?;
                 let index = self.exact_i32(index)?;
@@ -608,7 +614,10 @@ impl<'a> ExpansionFolder<'a> {
                         ConstValue::I32(value) => Some(value),
                         ConstValue::F32(_) => None,
                     }),
-                Place::Global(_) | Place::Deref(_) | Place::Index { .. } => None,
+                Place::Global(_)
+                | Place::Deref(_)
+                | Place::Index { .. }
+                | Place::PointerIndex { .. } => None,
             },
             Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => None,
         }
@@ -704,6 +713,12 @@ impl<'a> ExpansionFolder<'a> {
                     base.is_precise().then_some((base, 0, 0))
                 }),
             Place::Index {
+                base,
+                index,
+                stride,
+                ..
+            }
+            | Place::PointerIndex {
                 base,
                 index,
                 stride,
@@ -825,13 +840,19 @@ fn static_place_origin(place: &Place, origins: &[Option<PointerOrigin>]) -> Opti
             index: Operand::Const(ConstValue::I32(index)),
             stride,
             ..
+        }
+        | Place::PointerIndex {
+            base,
+            index: Operand::Const(ConstValue::I32(index)),
+            stride,
+            ..
         } => {
             let mut origin = static_place_origin(base, origins)?;
             let index = usize::try_from(*index).ok()?;
             origin.offset = origin.offset.checked_add(index.checked_mul(*stride)?)?;
             Some(origin)
         }
-        Place::Index { .. } => None,
+        Place::Index { .. } | Place::PointerIndex { .. } => None,
     }
 }
 

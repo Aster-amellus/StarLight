@@ -572,7 +572,9 @@ pub fn count_place_definition(place: &Place, counts: &mut HashMap<LocalId, usize
         Place::Local(local) => {
             *counts.entry(*local).or_insert(0) += 1;
         }
-        Place::Index { base, .. } => count_place_definition(base, counts),
+        Place::Index { base, .. } | Place::PointerIndex { base, .. } => {
+            count_place_definition(base, counts)
+        }
         Place::Global(_) | Place::Deref(_) => {}
     }
 }

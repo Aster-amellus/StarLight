@@ -121,7 +121,7 @@ pub(super) fn count_place_value_uses(place: &LirPlace, counts: &mut [usize]) {
             }
         }
         LirPlace::Deref(address) => count_operand_uses(address, counts),
-        LirPlace::Index { base, index, .. } => {
+        LirPlace::Index { base, index, .. } | LirPlace::PointerIndex { base, index, .. } => {
             count_place_address_uses(base, counts);
             count_operand_uses(index, counts);
         }
@@ -132,7 +132,7 @@ pub(super) fn count_place_value_uses(place: &LirPlace, counts: &mut [usize]) {
 pub(super) fn count_place_address_uses(place: &LirPlace, counts: &mut [usize]) {
     match place {
         LirPlace::Deref(address) => count_operand_uses(address, counts),
-        LirPlace::Index { base, index, .. } => {
+        LirPlace::Index { base, index, .. } | LirPlace::PointerIndex { base, index, .. } => {
             count_place_address_uses(base, counts);
             count_operand_uses(index, counts);
         }

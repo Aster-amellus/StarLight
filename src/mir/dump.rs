@@ -314,6 +314,20 @@ fn place_text(program: &MirProgram, function: &MirFunction, place: &Place) -> St
                 element.name()
             )
         }
+        Place::PointerIndex {
+            base,
+            index,
+            stride,
+            pointee,
+        } => {
+            format!(
+                "{}[{} * {}].ptr.{}",
+                place_text(program, function, base),
+                operand_text(program, function, index),
+                stride,
+                pointee.name()
+            )
+        }
     }
 }
 

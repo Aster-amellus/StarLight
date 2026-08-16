@@ -216,7 +216,9 @@ fn summary_base(place: &Place, parameters: &BTreeMap<LocalId, usize>) -> Option<
             .get(local)
             .copied()
             .map(MemorySummaryBase::Parameter),
-        Place::Index { base, .. } => summary_base(base, parameters),
+        Place::Index { base, .. } | Place::PointerIndex { base, .. } => {
+            summary_base(base, parameters)
+        }
         Place::Local(_) => None,
     }
 }

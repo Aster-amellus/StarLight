@@ -233,7 +233,9 @@ fn place_is_private(
 ) -> bool {
     match place {
         Place::Local(local) => local_is_scalar(function, *local),
-        Place::Index { .. } => private_object_place_is_pure(function, place, private_objects),
+        Place::Index { .. } | Place::PointerIndex { .. } => {
+            private_object_place_is_pure(function, place, private_objects)
+        }
         Place::Global(_) | Place::Deref(_) => false,
     }
 }
@@ -245,7 +247,7 @@ fn private_object_place_is_pure(
 ) -> bool {
     match place {
         Place::Local(local) => private_objects.contains(local),
-        Place::Index { base, index, .. } => {
+        Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } => {
             private_object_place_is_pure(function, base, private_objects)
                 && operand_is_pure(function, index, private_objects)
         }

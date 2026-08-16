@@ -516,6 +516,10 @@ fn rewrite_place(place: &mut Place, ctx: &RewriteContext<'_>) {
                 }
             }
         }
+        Place::PointerIndex { base, index, .. } => {
+            rewrite_place(base, ctx);
+            rewrite_operand(index, ctx);
+        }
         Place::Local(_) | Place::Global(_) | Place::Deref(_) => {}
     }
 }

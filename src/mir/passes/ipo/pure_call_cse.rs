@@ -340,7 +340,9 @@ fn operand_is_keyable(operand: &Operand) -> bool {
 fn place_is_keyable(place: &Place) -> bool {
     match place {
         Place::Local(_) | Place::Global(_) | Place::Deref(_) => true,
-        Place::Index { base, index, .. } => place_is_keyable(base) && operand_is_keyable(index),
+        Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } => {
+            place_is_keyable(base) && operand_is_keyable(index)
+        }
     }
 }
 
@@ -396,7 +398,9 @@ fn kill_memory(calls: &mut BTreeMap<CallKey, CachedCall>) {
 fn local_place(place: &Place) -> Option<LocalId> {
     match place {
         Place::Local(local) => Some(*local),
-        Place::Global(_) | Place::Deref(_) | Place::Index { .. } => None,
+        Place::Global(_) | Place::Deref(_) | Place::Index { .. } | Place::PointerIndex { .. } => {
+            None
+        }
     }
 }
 

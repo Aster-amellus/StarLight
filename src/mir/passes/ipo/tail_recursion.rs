@@ -159,7 +159,9 @@ fn tail_destination_is_discardable(function: &MirFunction, destination: &Option<
                 )
                 && !local_address_is_taken(function, *local)
         }),
-        Some(Place::Global(_) | Place::Deref(_) | Place::Index { .. }) => false,
+        Some(
+            Place::Global(_) | Place::Deref(_) | Place::Index { .. } | Place::PointerIndex { .. },
+        ) => false,
     }
 }
 

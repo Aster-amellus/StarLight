@@ -965,7 +965,10 @@ fn operand_local(operand: &Operand) -> Option<LocalId> {
     match operand {
         Operand::Copy(place) | Operand::Move(place) => match place.as_ref() {
             Place::Local(local) => Some(*local),
-            Place::Global(_) | Place::Deref(_) | Place::Index { .. } => None,
+            Place::Global(_)
+            | Place::Deref(_)
+            | Place::Index { .. }
+            | Place::PointerIndex { .. } => None,
         },
         Operand::Const(_) => None,
     }

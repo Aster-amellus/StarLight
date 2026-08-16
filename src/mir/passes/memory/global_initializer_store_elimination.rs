@@ -297,7 +297,7 @@ fn observe_place_value(place: &Place, candidates: &mut BTreeMap<SymbolId, Candid
 }
 
 fn observe_place_address(place: &Place, candidates: &mut BTreeMap<SymbolId, Candidate>) {
-    if let Place::Index { base, index, .. } = place {
+    if let Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } = place {
         observe_place_address(base, candidates);
         observe_operand_value(index, candidates);
     }
@@ -308,7 +308,7 @@ fn place_root(place: &Place) -> PlaceRoot {
         Place::Local(_) => PlaceRoot::Local,
         Place::Global(symbol) => PlaceRoot::Global(*symbol),
         Place::Deref(_) => PlaceRoot::Deref,
-        Place::Index { base, .. } => place_root(base),
+        Place::Index { base, .. } | Place::PointerIndex { base, .. } => place_root(base),
     }
 }
 

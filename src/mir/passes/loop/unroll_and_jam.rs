@@ -1196,7 +1196,7 @@ fn access_root_is_region_invariant(
     match access.root() {
         Place::Local(local) | Place::Deref(local) => !region_defs.contains(local),
         Place::Global(_) => true,
-        Place::Index { .. } => false,
+        Place::Index { .. } | Place::PointerIndex { .. } => false,
     }
 }
 

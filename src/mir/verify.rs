@@ -93,9 +93,20 @@ fn verify_statement(
             value,
             pointee,
         } => {
-            let _ = place_type(program, function, place)?;
+            let place_ty = place_type(program, function, place)?;
             let value_ty = operand_type(program, function, value)?;
             let store_ty = MirType::Pointer { pointee: *pointee };
+            if place_ty != store_ty {
+                return Err(block_error(
+                    function,
+                    block_id,
+                    format!(
+                        "pointer store destination type mismatch: place is {}, store is {}",
+                        place_ty.name(),
+                        store_ty.name()
+                    ),
+                ));
+            }
             if value_ty != store_ty {
                 return Err(block_error(
                     function,
@@ -353,8 +364,19 @@ fn rvalue_type(
             program, function, place,
         )?)),
         Rvalue::LoadPointer { place, pointee } => {
-            let _ = place_type(program, function, place)?;
-            Ok(MirType::Pointer { pointee: *pointee })
+            let place_ty = place_type(program, function, place)?;
+            let load_ty = MirType::Pointer { pointee: *pointee };
+            if place_ty != load_ty {
+                return Err(verify_error(
+                    function,
+                    format!(
+                        "pointer load source type mismatch: place is {}, load is {}",
+                        place_ty.name(),
+                        load_ty.name()
+                    ),
+                ));
+            }
+            Ok(load_ty)
         }
     }
 }
@@ -409,6 +431,22 @@ fn place_type(
                 ));
             }
             Ok(scalar_mir_type(*element))
+        }
+        Place::PointerIndex {
+            base,
+            index,
+            pointee,
+            ..
+        } => {
+            let _ = place_type(program, function, base)?;
+            let index_ty = operand_type(program, function, index)?;
+            if index_ty != MirType::I32 {
+                return Err(verify_error(
+                    function,
+                    format!("index operand is {}, expected i32", index_ty.name()),
+                ));
+            }
+            Ok(MirType::Pointer { pointee: *pointee })
         }
     }
 }
@@ -468,6 +506,20 @@ fn place_element_type(
                 ));
             }
             Ok(*element)
+        }
+        Place::PointerIndex { base, index, .. } => {
+            let _ = place_type(program, function, base)?;
+            let index_ty = operand_type(program, function, index)?;
+            if index_ty != MirType::I32 {
+                return Err(verify_error(
+                    function,
+                    format!("index operand is {}, expected i32", index_ty.name()),
+                ));
+            }
+            Err(verify_error(
+                function,
+                "pointer slot place has no scalar element type",
+            ))
         }
     }
 }

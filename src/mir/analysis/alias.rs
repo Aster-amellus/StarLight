@@ -235,13 +235,18 @@ impl AliasFacts {
                 Some(MemoryKey::Local(local.raw()))
             }
             Place::Global(symbol) => Some(MemoryKey::Global(symbol.raw())),
-            Place::Index { .. } if place_has_const_index_path(place) => {
+            Place::Index { .. } | Place::PointerIndex { .. }
+                if place_has_const_index_path(place) =>
+            {
                 Some(MemoryKey::ConstIndex {
                     base: self.index_root_base(place),
                     place: place_key(place),
                 })
             }
-            Place::Local(_) | Place::Deref(_) | Place::Index { .. } => None,
+            Place::Local(_)
+            | Place::Deref(_)
+            | Place::Index { .. }
+            | Place::PointerIndex { .. } => None,
         }
     }
 
@@ -258,12 +263,13 @@ impl AliasFacts {
     pub fn exact_place_key(&self, place: &Place) -> Option<MemoryKey> {
         match place {
             Place::Local(_) => None,
-            Place::Global(_) | Place::Deref(_) | Place::Index { .. } => {
-                Some(MemoryKey::ExactPlace {
-                    base: self.place_base(place),
-                    place: place_key(place),
-                })
-            }
+            Place::Global(_)
+            | Place::Deref(_)
+            | Place::Index { .. }
+            | Place::PointerIndex { .. } => Some(MemoryKey::ExactPlace {
+                base: self.place_base(place),
+                place: place_key(place),
+            }),
         }
     }
 
@@ -294,7 +300,7 @@ impl AliasFacts {
             Place::Deref(local) => self
                 .pointer_base(*local)
                 .unwrap_or(MemoryBase::DerefLocal(local.raw())),
-            Place::Index { base, .. } => self.place_base(base),
+            Place::Index { base, .. } | Place::PointerIndex { base, .. } => self.place_base(base),
         }
     }
 
@@ -438,7 +444,9 @@ impl AliasFacts {
 
     fn index_root_base(&self, place: &Place) -> MemoryBase {
         match place {
-            Place::Index { base, .. } => self.index_root_base(base),
+            Place::Index { base, .. } | Place::PointerIndex { base, .. } => {
+                self.index_root_base(base)
+            }
             _ => self.place_base(place),
         }
     }
@@ -448,7 +456,7 @@ fn stable_address_expression(place: &Place, alias: &AliasFacts) -> bool {
     match place {
         Place::Local(_) | Place::Global(_) => true,
         Place::Deref(local) => alias.precise_place_key(&Place::Local(*local)).is_some(),
-        Place::Index { base, index, .. } => {
+        Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } => {
             stable_address_expression(base, alias) && stable_index_operand(index, alias)
         }
     }
@@ -590,7 +598,9 @@ fn place_pointer_base(place: &Place, facts: &[PointerBaseFact]) -> PointerBaseFa
         // A non-local place used as a value loads pointer bits from memory.
         // The storage object's base does not describe the loaded pointer's
         // pointee, so only AddressOf (handled separately) may establish it.
-        Place::Global(_) | Place::Deref(_) | Place::Index { .. } => PointerBaseFact::Unknown,
+        Place::Global(_) | Place::Deref(_) | Place::Index { .. } | Place::PointerIndex { .. } => {
+            PointerBaseFact::Unknown
+        }
     }
 }
 
@@ -602,7 +612,9 @@ fn address_of_base_fact(place: &Place, facts: &[PointerBaseFact]) -> PointerBase
             .get(local.raw() as usize)
             .copied()
             .unwrap_or(PointerBaseFact::Unknown),
-        Place::Index { base, .. } => address_of_base_fact(base, facts),
+        Place::Index { base, .. } | Place::PointerIndex { base, .. } => {
+            address_of_base_fact(base, facts)
+        }
     }
 }
 
@@ -683,6 +695,12 @@ fn place_key(place: &Place) -> PlaceKey {
             index,
             stride,
             ..
+        }
+        | Place::PointerIndex {
+            base,
+            index,
+            stride,
+            ..
         } => PlaceKey::Index {
             base: Box::new(place_key(base)),
             index: operand_key(index),
@@ -703,7 +721,7 @@ fn place_has_const_index_path(place: &Place) -> bool {
     match place {
         Place::Global(_) => true,
         Place::Local(_) => true,
-        Place::Index { base, index, .. } => {
+        Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } => {
             matches!(index, Operand::Const(_)) && place_has_const_index_path(base)
         }
         Place::Deref(_) => false,
@@ -759,7 +777,9 @@ fn collect_terminator_address_taken(terminator: &Terminator, out: &mut HashSet<L
             // A scalar call result is defined from the ABI return register;
             // its address is never exposed to the callee. Indexed destinations
             // still evaluate an aggregate base address after the call.
-            Place::Index { base, .. } => collect_address_taken_place(base, out),
+            Place::Index { base, .. } | Place::PointerIndex { base, .. } => {
+                collect_address_taken_place(base, out)
+            }
             Place::Local(_) | Place::Global(_) | Place::Deref(_) => {}
         }
     }
@@ -770,7 +790,9 @@ fn collect_address_taken_place(place: &Place, out: &mut HashSet<LocalId>) {
         Place::Local(local) => {
             out.insert(*local);
         }
-        Place::Index { base, .. } => collect_address_taken_place(base, out),
+        Place::Index { base, .. } | Place::PointerIndex { base, .. } => {
+            collect_address_taken_place(base, out)
+        }
         Place::Global(_) | Place::Deref(_) => {}
     }
 }

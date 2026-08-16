@@ -317,7 +317,7 @@ fn syntactic_object_base(place: &Place) -> Option<MemoryBase> {
     match place {
         Place::Local(local) => Some(MemoryBase::Local(local.raw())),
         Place::Global(symbol) => Some(MemoryBase::Global(symbol.raw())),
-        Place::Index { base, .. } => syntactic_object_base(base),
+        Place::Index { base, .. } | Place::PointerIndex { base, .. } => syntactic_object_base(base),
         Place::Deref(_) => None,
     }
 }
@@ -562,6 +562,12 @@ impl<'a> InitializerInterpreter<'a> {
                 index,
                 stride,
                 ..
+            }
+            | Place::PointerIndex {
+                base,
+                index,
+                stride,
+                ..
             } => {
                 let AbstractValue::Pointer { base, offset } = self.place_address(base)? else {
                     return None;
@@ -656,6 +662,12 @@ fn flat_index_range(
         Place::Local(_) | Place::Global(_) => Some((0, 0)),
         Place::Deref(_) => None,
         Place::Index {
+            base,
+            index,
+            stride,
+            ..
+        }
+        | Place::PointerIndex {
             base,
             index,
             stride,

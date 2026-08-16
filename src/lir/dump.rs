@@ -329,6 +329,20 @@ fn place_text(program: &LirProgram, place: &LirPlace) -> String {
                 element.name()
             )
         }
+        LirPlace::PointerIndex {
+            base,
+            index,
+            stride,
+            pointee,
+        } => {
+            format!(
+                "{}[{} * {}].ptr.{}",
+                place_text(program, base),
+                operand_text(program, index),
+                stride,
+                pointee.name()
+            )
+        }
     }
 }
 

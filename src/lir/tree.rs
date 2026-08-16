@@ -77,6 +77,12 @@ pub enum LirPlace {
         stride: usize,
         element: ScalarType,
     },
+    PointerIndex {
+        base: Box<LirPlace>,
+        index: LirOperand,
+        stride: usize,
+        pointee: ScalarType,
+    },
 }
 
 /// values that can be comsume

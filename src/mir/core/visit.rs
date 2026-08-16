@@ -68,7 +68,7 @@ fn operand_contains_move(operand: &Operand) -> bool {
 
 fn place_contains_move(place: &Place) -> bool {
     match place {
-        Place::Index { base, index, .. } => {
+        Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } => {
             place_contains_move(base) || operand_contains_move(index)
         }
         Place::Local(_) | Place::Global(_) | Place::Deref(_) => false,
@@ -225,13 +225,13 @@ fn rewrite_direct_global_operand_read(
                 **place = Place::Local(local);
             }
         }
-        Place::Local(_) | Place::Deref(_) | Place::Index { .. } => {}
+        Place::Local(_) | Place::Deref(_) | Place::Index { .. } | Place::PointerIndex { .. } => {}
     }
 }
 
 pub fn visit_place_operands_mut(place: &mut Place, f: &mut impl FnMut(&mut Operand)) {
     match place {
-        Place::Index { base, index, .. } => {
+        Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } => {
             visit_place_operands_mut(base, f);
             f(index);
         }
@@ -417,7 +417,7 @@ fn visit_operand_copy_loads(operand: &Operand, f: &mut impl FnMut(&Place, CopyLo
 }
 
 fn visit_place_address_copy_loads(place: &Place, f: &mut impl FnMut(&Place, CopyLoadKind) -> bool) {
-    if let Place::Index { base, index, .. } = place {
+    if let Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } = place {
         visit_place_address_copy_loads(base, f);
         visit_operand_copy_loads(index, f);
     }
@@ -518,7 +518,7 @@ fn map_place_address_copy_loads(
     place: &mut Place,
     replacement: &mut impl FnMut(&Place, CopyLoadKind) -> Option<LocalId>,
 ) {
-    if let Place::Index { base, index, .. } = place {
+    if let Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } = place {
         map_place_address_copy_loads(base, replacement);
         map_operand_copy_loads(index, replacement);
     }
@@ -555,7 +555,7 @@ fn visit_place_value_reads(place: &Place, f: &mut impl FnMut(&Place)) {
 fn visit_place_address_reads(place: &Place, f: &mut impl FnMut(&Place)) {
     match place {
         Place::Deref(local) => f(&Place::Local(*local)),
-        Place::Index { base, index, .. } => {
+        Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } => {
             visit_place_address_reads(base, f);
             visit_operand_read_places(index, f);
         }
@@ -674,7 +674,7 @@ fn visit_place_tree(
     f: &mut impl FnMut(&Place, PlaceContext),
 ) {
     f(place, context);
-    if let Place::Index { base, index, .. } = place {
+    if let Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } = place {
         visit_place_tree(base, PlaceContext::Value, f);
         visit_operand_places(index, f);
     }
@@ -706,7 +706,7 @@ pub fn visit_place_read_locals(place: &Place, f: &mut impl FnMut(LocalId)) {
     match place {
         Place::Local(local) | Place::Deref(local) => f(*local),
         Place::Global(_) => {}
-        Place::Index { base, index, .. } => {
+        Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } => {
             visit_place_read_locals(base, f);
             visit_operand_locals(index, f);
         }
@@ -717,7 +717,7 @@ pub fn visit_place_write_locals(place: &Place, f: &mut impl FnMut(LocalId)) {
     match place {
         Place::Local(_) | Place::Global(_) => {}
         Place::Deref(local) => f(*local),
-        Place::Index { base, index, .. } => {
+        Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } => {
             visit_place_read_locals(base, f);
             visit_operand_locals(index, f);
         }
@@ -748,7 +748,7 @@ pub fn operand_reads_memory(operand: &Operand) -> bool {
 pub fn place_address_reads_memory(place: &Place) -> bool {
     match place {
         Place::Local(_) | Place::Global(_) | Place::Deref(_) => false,
-        Place::Index { base, index, .. } => {
+        Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } => {
             place_address_reads_memory(base) || operand_reads_memory(index)
         }
     }
@@ -913,7 +913,7 @@ pub fn place_address_uses_local(place: &Place, local: LocalId) -> bool {
     match place {
         Place::Local(_) | Place::Global(_) => false,
         Place::Deref(pointer) => *pointer == local,
-        Place::Index { base, index, .. } => {
+        Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } => {
             place_value_uses_local(base, local) || operand_value_uses_local(index, local)
         }
     }
@@ -923,7 +923,7 @@ pub fn place_value_uses_local(place: &Place, local: LocalId) -> bool {
     match place {
         Place::Local(current) | Place::Deref(current) => *current == local,
         Place::Global(_) => false,
-        Place::Index { base, index, .. } => {
+        Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } => {
             place_value_uses_local(base, local) || operand_value_uses_local(index, local)
         }
     }

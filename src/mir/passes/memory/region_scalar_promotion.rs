@@ -398,7 +398,9 @@ fn collect_global_roots(
                 exposed.insert(*symbol);
             }
         }
-        Place::Index { base, .. } => collect_global_roots(base, candidates, exposed),
+        Place::Index { base, .. } | Place::PointerIndex { base, .. } => {
+            collect_global_roots(base, candidates, exposed)
+        }
         Place::Local(_) | Place::Deref(_) => {}
     }
 }

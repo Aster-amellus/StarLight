@@ -817,6 +817,7 @@ fn scalar_type_of_place(function: &MirFunction, place: &Place) -> Option<ScalarT
             MirType::Void | MirType::I32 | MirType::F32 => None,
         },
         Place::Index { element, .. } => Some(*element),
+        Place::PointerIndex { .. } => None,
         Place::Global(_) => None,
     }
 }

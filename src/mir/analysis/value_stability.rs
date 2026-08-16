@@ -396,7 +396,7 @@ fn collect_place_address_dependencies(place: &Place, locals: &mut BTreeSet<Local
             locals.insert(*local);
             Some(())
         }
-        Place::Index { base, index, .. } => {
+        Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } => {
             collect_place_address_dependencies(base, locals)?;
             collect_index_address_dependencies(index, locals)
         }

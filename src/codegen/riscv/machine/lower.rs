@@ -1770,14 +1770,20 @@ impl<'a> LowerContext<'a> {
         &mut self,
         place: &LirPlace,
     ) -> Result<Option<(MachineReg, i64)>, CompileError> {
-        let LirPlace::Index {
-            base,
-            index: LirOperand::Const(ConstValue::I32(index)),
-            stride,
-            ..
-        } = place
-        else {
-            return Ok(None);
+        let (base, index, stride) = match place {
+            LirPlace::Index {
+                base,
+                index: LirOperand::Const(ConstValue::I32(index)),
+                stride,
+                ..
+            }
+            | LirPlace::PointerIndex {
+                base,
+                index: LirOperand::Const(ConstValue::I32(index)),
+                stride,
+                ..
+            } => (base, index, stride),
+            _ => return Ok(None),
         };
         let offset = i64::from(*index) * (*stride as i64) * 4;
         if !is_imm12(offset) {
@@ -1829,6 +1835,12 @@ impl<'a> LowerContext<'a> {
                 },
             ),
             LirPlace::Index {
+                base,
+                index,
+                stride,
+                ..
+            }
+            | LirPlace::PointerIndex {
                 base,
                 index,
                 stride,
@@ -2094,6 +2106,7 @@ impl<'a> LowerContext<'a> {
                 _ => MirType::I32,
             }),
             LirPlace::Index { element, .. } => Ok(scalar_mir_type(*element)),
+            LirPlace::PointerIndex { pointee, .. } => Ok(MirType::Pointer { pointee: *pointee }),
         }
     }
 
@@ -2118,7 +2131,10 @@ impl<'a> LowerContext<'a> {
                 .symbols
                 .get(*symbol)
                 .is_some_and(|symbol| symbol.array.is_some()),
-            LirPlace::VReg(_) | LirPlace::Deref(_) | LirPlace::Index { .. } => false,
+            LirPlace::VReg(_)
+            | LirPlace::Deref(_)
+            | LirPlace::Index { .. }
+            | LirPlace::PointerIndex { .. } => false,
         }
     }
 
@@ -2588,7 +2604,7 @@ fn count_place_value_vreg_uses(place: &LirPlace, counts: &mut [usize]) {
             }
         }
         LirPlace::Deref(address) => count_operand_vreg_uses(address, counts),
-        LirPlace::Index { base, index, .. } => {
+        LirPlace::Index { base, index, .. } | LirPlace::PointerIndex { base, index, .. } => {
             count_place_value_vreg_uses(base, counts);
             count_operand_vreg_uses(index, counts);
         }
@@ -2599,7 +2615,7 @@ fn count_place_value_vreg_uses(place: &LirPlace, counts: &mut [usize]) {
 fn count_place_address_vreg_uses(place: &LirPlace, counts: &mut [usize]) {
     match place {
         LirPlace::Deref(address) => count_operand_vreg_uses(address, counts),
-        LirPlace::Index { base, index, .. } => {
+        LirPlace::Index { base, index, .. } | LirPlace::PointerIndex { base, index, .. } => {
             count_place_address_vreg_uses(base, counts);
             count_operand_vreg_uses(index, counts);
         }

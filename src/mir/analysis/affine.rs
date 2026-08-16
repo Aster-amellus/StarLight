@@ -790,7 +790,10 @@ impl AffineMemoryAccess {
                 MirType::Pointer { pointee } => Some(pointee),
                 MirType::Void | MirType::I32 | MirType::F32 => None,
             },
-            Place::Local(_) | Place::Global(_) | Place::Index { .. } => None,
+            Place::Local(_)
+            | Place::Global(_)
+            | Place::Index { .. }
+            | Place::PointerIndex { .. } => None,
         })?;
         Some(Self {
             root,
@@ -901,7 +904,7 @@ fn static_object_dimensions<'a>(
 ) -> Option<&'a [usize]> {
     let base = match access.root() {
         Place::Global(_) | Place::Local(_) => alias.place_base(access.root()),
-        Place::Deref(_) | Place::Index { .. } => return None,
+        Place::Deref(_) | Place::Index { .. } | Place::PointerIndex { .. } => return None,
     };
     let object = objects.object(function, base)?;
     (object.element == access.element()).then_some(object.dims.as_slice())
@@ -1098,6 +1101,9 @@ fn flatten_place(
         element: index_element,
     } = place
     else {
+        if matches!(place, Place::PointerIndex { .. }) {
+            return None;
+        }
         return Some((place.clone(), AffineExpr::zero()));
     };
     if element.is_some_and(|element| element != *index_element) {
@@ -1109,7 +1115,12 @@ fn flatten_place(
         Operand::Const(ConstValue::I32(value)) => AffineExpr::constant(i64::from(*value)),
         Operand::Copy(place) => match place.as_ref() {
             Place::Local(local) => AffineExpr::term(*local, 1),
-            Place::Global(_) | Place::Deref(_) | Place::Index { .. } => return None,
+            Place::Global(_)
+            | Place::Deref(_)
+            | Place::Index { .. }
+            | Place::PointerIndex { .. } => {
+                return None;
+            }
         },
         Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => return None,
     };
@@ -1552,7 +1563,10 @@ impl<'a> AffineResolver<'a> {
             }),
             Operand::Copy(place) => match place.as_ref() {
                 Place::Local(local) => self.local(*local, state),
-                Place::Global(_) | Place::Deref(_) | Place::Index { .. } => None,
+                Place::Global(_)
+                | Place::Deref(_)
+                | Place::Index { .. }
+                | Place::PointerIndex { .. } => None,
             },
             Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => None,
         }
@@ -1667,7 +1681,10 @@ impl<'a> AffineResolver<'a> {
             )),
             Operand::Copy(place) => match place.as_ref() {
                 Place::Local(local) => self.runtime_local(*local, state),
-                Place::Global(_) | Place::Deref(_) | Place::Index { .. } => None,
+                Place::Global(_)
+                | Place::Deref(_)
+                | Place::Index { .. }
+                | Place::PointerIndex { .. } => None,
             },
             Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => None,
         }

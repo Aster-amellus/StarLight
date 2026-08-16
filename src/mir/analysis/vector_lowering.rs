@@ -505,7 +505,9 @@ impl<'a> LoweringBuilder<'a> {
 fn local_place(place: &Place) -> Option<LocalId> {
     match place {
         Place::Local(local) => Some(*local),
-        Place::Global(_) | Place::Deref(_) | Place::Index { .. } => None,
+        Place::Global(_) | Place::Deref(_) | Place::Index { .. } | Place::PointerIndex { .. } => {
+            None
+        }
     }
 }
 

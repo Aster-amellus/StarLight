@@ -373,6 +373,17 @@ fn dump_place(
             dump_operand(program, function, index, out);
             let _ = write!(out, " * {stride}].{}", element.name());
         }
+        MirSsaPlace::PointerIndex {
+            base,
+            index,
+            stride,
+            pointee,
+        } => {
+            dump_place(program, function, base, out);
+            out.push('[');
+            dump_operand(program, function, index, out);
+            let _ = write!(out, " * {stride}].ptr.{}", pointee.name());
+        }
     }
 }
 

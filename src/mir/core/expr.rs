@@ -103,7 +103,9 @@ pub(crate) fn address_taken_plain_locals(function: &MirFunction) -> HashSet<Loca
 fn explicitly_addressed_root_local(place: &Place) -> Option<LocalId> {
     match place {
         Place::Local(local) => Some(*local),
-        Place::Index { base, .. } => explicitly_addressed_root_local(base),
+        Place::Index { base, .. } | Place::PointerIndex { base, .. } => {
+            explicitly_addressed_root_local(base)
+        }
         Place::Global(_) | Place::Deref(_) => None,
     }
 }
@@ -161,7 +163,7 @@ pub(crate) fn place_address_evaluation_is_discardable(place: &Place) -> bool {
 
 fn place_address_contains_move(place: &Place) -> bool {
     match place {
-        Place::Index { base, index, .. } => {
+        Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } => {
             place_address_contains_move(base)
                 || matches!(index, Operand::Move(_))
                 || matches!(index, Operand::Copy(place) if place_address_contains_move(place))
@@ -592,7 +594,7 @@ fn fold_i32_shift(value: i32, shift: i32, op: impl FnOnce(i32, u32) -> i32) -> O
 pub fn place_root_local(place: &Place) -> Option<LocalId> {
     match place {
         Place::Local(local) | Place::Deref(local) => Some(*local),
-        Place::Index { base, .. } => place_root_local(base),
+        Place::Index { base, .. } | Place::PointerIndex { base, .. } => place_root_local(base),
         Place::Global(_) => None,
     }
 }
@@ -600,7 +602,7 @@ pub fn place_root_local(place: &Place) -> Option<LocalId> {
 pub fn place_contains_deref(place: &Place) -> bool {
     match place {
         Place::Deref(_) => true,
-        Place::Index { base, .. } => place_contains_deref(base),
+        Place::Index { base, .. } | Place::PointerIndex { base, .. } => place_contains_deref(base),
         Place::Local(_) | Place::Global(_) => false,
     }
 }
@@ -608,7 +610,7 @@ pub fn place_contains_deref(place: &Place) -> bool {
 pub fn place_contains_local(place: &Place, local: LocalId) -> bool {
     match place {
         Place::Local(current) | Place::Deref(current) => *current == local,
-        Place::Index { base, index, .. } => {
+        Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } => {
             place_contains_local(base, local) || operand_local(index) == Some(local)
         }
         Place::Global(_) => false,

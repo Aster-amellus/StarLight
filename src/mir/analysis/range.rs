@@ -150,7 +150,10 @@ impl RangeState {
             Operand::Const(ConstValue::F32(_)) => IntRangeFact::Unknown,
             Operand::Copy(place) | Operand::Move(place) => match place.as_ref() {
                 Place::Local(local) if self.local_is_trackable(*local) => self.local_fact(*local),
-                Place::Global(_) | Place::Deref(_) | Place::Index { .. } => IntRangeFact::Unknown,
+                Place::Global(_)
+                | Place::Deref(_)
+                | Place::Index { .. }
+                | Place::PointerIndex { .. } => IntRangeFact::Unknown,
                 Place::Local(_) => IntRangeFact::Unknown,
             },
         }
@@ -176,7 +179,11 @@ impl RangeState {
                         .unwrap_or(false)
                         || self.local_fact(*local).is_boolean()
                 }
-                Place::Local(_) | Place::Global(_) | Place::Deref(_) | Place::Index { .. } => false,
+                Place::Local(_)
+                | Place::Global(_)
+                | Place::Deref(_)
+                | Place::Index { .. }
+                | Place::PointerIndex { .. } => false,
             },
             Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => false,
         }
@@ -197,7 +204,11 @@ impl RangeState {
                         .unwrap_or(false)
                         || self.local_fact(*local).excludes(0)
                 }
-                Place::Local(_) | Place::Global(_) | Place::Deref(_) | Place::Index { .. } => false,
+                Place::Local(_)
+                | Place::Global(_)
+                | Place::Deref(_)
+                | Place::Index { .. }
+                | Place::PointerIndex { .. } => false,
             },
             Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => false,
         }
@@ -320,7 +331,8 @@ impl RangeState {
                         Place::Local(_)
                         | Place::Global(_)
                         | Place::Deref(_)
-                        | Place::Index { .. } => None,
+                        | Place::Index { .. }
+                        | Place::PointerIndex { .. } => None,
                     },
                     Rvalue::Use(Operand::Const(_) | Operand::Move(_))
                     | Rvalue::Unary { .. }
@@ -495,7 +507,10 @@ impl RangeState {
                     .get(local.raw() as usize)
                     .copied()
                     .unwrap_or(0),
-                Place::Global(_) | Place::Deref(_) | Place::Index { .. } => 0,
+                Place::Global(_)
+                | Place::Deref(_)
+                | Place::Index { .. }
+                | Place::PointerIndex { .. } => 0,
             },
             Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => 0,
         }
@@ -654,13 +669,15 @@ impl RangeState {
     fn retire_address_taken_place(&mut self, place: &Place) {
         match place {
             Place::Local(local) => self.retire_local(*local),
-            Place::Index { base, .. } => self.retire_address_taken_place(base),
+            Place::Index { base, .. } | Place::PointerIndex { base, .. } => {
+                self.retire_address_taken_place(base)
+            }
             Place::Global(_) | Place::Deref(_) => {}
         }
     }
 
     fn retire_projected_write_base(&mut self, place: &Place) {
-        if let Place::Index { base, .. } = place {
+        if let Place::Index { base, .. } | Place::PointerIndex { base, .. } = place {
             self.retire_address_taken_place(base);
         }
     }
@@ -959,13 +976,15 @@ fn mark_address_taken_place(place: &Place, trackable: &mut [bool]) {
                 *slot = false;
             }
         }
-        Place::Index { base, .. } => mark_address_taken_place(base, trackable),
+        Place::Index { base, .. } | Place::PointerIndex { base, .. } => {
+            mark_address_taken_place(base, trackable)
+        }
         Place::Global(_) | Place::Deref(_) => {}
     }
 }
 
 fn mark_projected_write_base(place: &Place, trackable: &mut [bool]) {
-    if let Place::Index { base, .. } = place {
+    if let Place::Index { base, .. } | Place::PointerIndex { base, .. } = place {
         mark_address_taken_place(base, trackable);
     }
 }

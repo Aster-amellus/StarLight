@@ -1,8 +1,9 @@
 use starlight_compiler::frontend::features::{CommonCFeature, CommonCFeatureSet};
 use starlight_compiler::frontend::parser::LanguageProfile;
 use starlight_compiler::hir::{DataLayout, RecordField, RecordKind, TypeContext};
+use starlight_compiler::mir::{MirType, Place, Rvalue, Statement, verify_mir_program};
 use starlight_compiler::{
-    CompilerConfig, build_typed_hir_with_config, compile_to_asm_with_config,
+    CompilerConfig, build_mir_with_config, build_typed_hir_with_config, compile_to_asm_with_config,
     compile_to_mir_dump_with_config,
 };
 use std::process::Command;
@@ -311,6 +312,10 @@ fn pointer_valued_member_assignment_stores_pointer_width_and_reads_through() {
         mir.contains("store_ptr.i32"),
         "pointer field assignment must use the explicit pointer store path:\n{mir}"
     );
+    assert!(
+        mir.contains(".ptr.i32"),
+        "pointer field assignment destination must preserve pointer-slot type:\n{mir}"
+    );
 
     let asm = compile_to_asm_with_config(starlight_source, records_config()).unwrap();
     assert!(
@@ -331,6 +336,254 @@ fn pointer_valued_member_assignment_stores_pointer_width_and_reads_through() {
     assert_eq!(
         run_starlight_with_c_harness(starlight_source, harness, records_config()),
         74
+    );
+}
+
+#[test]
+fn pointer_load_store_verifier_rejects_i32_slots() {
+    let source = r#"
+        struct Node { int value; struct Node *next; };
+        int link_nodes(struct Node *a, struct Node *b) {
+            int bias = 1;
+            a->next = b;
+            return bias + a->next->value;
+        }
+    "#;
+    let program = build_mir_with_config(source, records_config()).unwrap();
+    verify_mir_program(&program).unwrap();
+
+    let function = program.functions.iter().next().unwrap();
+    let i32_local = function
+        .locals
+        .iter()
+        .find_map(|(local, decl)| (decl.ty == MirType::I32).then_some(local))
+        .unwrap();
+
+    let mut store_program = program.clone();
+    let mut patched = false;
+    for function in &mut store_program.functions {
+        for (_, block) in function.blocks.iter_mut() {
+            for statement in &mut block.statements {
+                if let Statement::StorePointer { place, .. } = statement {
+                    *place = Place::Local(i32_local);
+                    patched = true;
+                    break;
+                }
+            }
+            if patched {
+                break;
+            }
+        }
+        if patched {
+            break;
+        }
+    }
+    assert!(patched, "test fixture must contain a pointer store");
+    let store_error = verify_mir_program(&store_program)
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    assert!(
+        store_error.contains("pointer store destination type mismatch"),
+        "{store_error}"
+    );
+
+    let mut load_program = program.clone();
+    let mut patched = false;
+    for function in &mut load_program.functions {
+        for (_, block) in function.blocks.iter_mut() {
+            for statement in &mut block.statements {
+                if let Statement::Assign {
+                    rvalue: Rvalue::LoadPointer { place, .. },
+                    ..
+                } = statement
+                {
+                    *place = Place::Local(i32_local);
+                    patched = true;
+                    break;
+                }
+            }
+            if patched {
+                break;
+            }
+        }
+        if patched {
+            break;
+        }
+    }
+    assert!(patched, "test fixture must contain a pointer load");
+    let load_error = verify_mir_program(&load_program)
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    assert!(
+        load_error.contains("pointer load source type mismatch"),
+        "{load_error}"
+    );
+
+    let ssa = starlight_compiler::mir::ssa::build_ssa(&program).unwrap();
+    starlight_compiler::mir::ssa::verify_mir_ssa_program(&ssa).unwrap();
+    let i32_memory = ssa
+        .functions
+        .iter()
+        .next()
+        .and_then(|function| {
+            function
+                .memory_objects
+                .iter()
+                .find_map(|(object, decl)| (decl.ty == MirType::I32).then_some(object))
+        })
+        .unwrap();
+
+    let mut ssa_store = ssa.clone();
+    let mut patched = false;
+    for function in &mut ssa_store.functions {
+        for (_, block) in function.blocks.iter_mut() {
+            for statement in &mut block.statements {
+                if let starlight_compiler::mir::ssa::MirSsaStatement::StorePointer {
+                    place, ..
+                } = statement
+                {
+                    *place = starlight_compiler::mir::ssa::MirSsaPlace::Memory(i32_memory);
+                    patched = true;
+                    break;
+                }
+            }
+            if patched {
+                break;
+            }
+        }
+        if patched {
+            break;
+        }
+    }
+    assert!(patched, "SSA fixture must contain a pointer store");
+    let ssa_store_error = starlight_compiler::mir::ssa::verify_mir_ssa_program(&ssa_store)
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    assert!(
+        ssa_store_error.contains("pointer store destination type mismatch"),
+        "{ssa_store_error}"
+    );
+
+    let mut ssa_load = ssa.clone();
+    let mut patched = false;
+    for function in &mut ssa_load.functions {
+        for (_, block) in function.blocks.iter_mut() {
+            for statement in &mut block.statements {
+                if let starlight_compiler::mir::ssa::MirSsaStatement::Assign {
+                    rvalue: starlight_compiler::mir::ssa::MirSsaRvalue::LoadPointer { place, .. },
+                    ..
+                } = statement
+                {
+                    *place = starlight_compiler::mir::ssa::MirSsaPlace::Memory(i32_memory);
+                    patched = true;
+                    break;
+                }
+            }
+            if patched {
+                break;
+            }
+        }
+        if patched {
+            break;
+        }
+    }
+    assert!(patched, "SSA fixture must contain a pointer load");
+    let ssa_load_error = starlight_compiler::mir::ssa::verify_mir_ssa_program(&ssa_load)
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    assert!(
+        ssa_load_error.contains("pointer load source type mismatch"),
+        "{ssa_load_error}"
+    );
+
+    let lir = starlight_compiler::lir::lower_mir_ssa_to_lir(&ssa).unwrap();
+    starlight_compiler::lir::verify_lir_program(&lir).unwrap();
+    let i32_lir_place = lir
+        .functions
+        .iter()
+        .next()
+        .and_then(|function| {
+            function
+                .vregs
+                .iter()
+                .find_map(|(vreg, decl)| {
+                    (decl.ty == MirType::I32)
+                        .then_some(starlight_compiler::lir::LirPlace::VReg(vreg))
+                })
+                .or_else(|| {
+                    function.frame_objects.iter().find_map(|(object, decl)| {
+                        (decl.ty == MirType::I32)
+                            .then_some(starlight_compiler::lir::LirPlace::FrameObject(object))
+                    })
+                })
+        })
+        .unwrap();
+
+    let mut lir_store = lir.clone();
+    let mut patched = false;
+    for function in &mut lir_store.functions {
+        for (_, block) in function.blocks.iter_mut() {
+            for statement in &mut block.statements {
+                if let starlight_compiler::lir::LirStatement::StorePointer { place, .. } = statement
+                {
+                    *place = i32_lir_place.clone();
+                    patched = true;
+                    break;
+                }
+            }
+            if patched {
+                break;
+            }
+        }
+        if patched {
+            break;
+        }
+    }
+    assert!(patched, "LIR fixture must contain a pointer store");
+    let lir_store_error = starlight_compiler::lir::verify_lir_program(&lir_store)
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    assert!(
+        lir_store_error.contains("pointer store destination type mismatch"),
+        "{lir_store_error}"
+    );
+
+    let mut lir_load = lir;
+    let mut patched = false;
+    for function in &mut lir_load.functions {
+        for (_, block) in function.blocks.iter_mut() {
+            for statement in &mut block.statements {
+                if let starlight_compiler::lir::LirStatement::Assign {
+                    rvalue: starlight_compiler::lir::LirRvalue::LoadPointer { place, .. },
+                    ..
+                } = statement
+                {
+                    *place = i32_lir_place.clone();
+                    patched = true;
+                    break;
+                }
+            }
+            if patched {
+                break;
+            }
+        }
+        if patched {
+            break;
+        }
+    }
+    assert!(patched, "LIR fixture must contain a pointer load");
+    let lir_load_error = starlight_compiler::lir::verify_lir_program(&lir_load)
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    assert!(
+        lir_load_error.contains("pointer load source type mismatch"),
+        "{lir_load_error}"
     );
 }
 

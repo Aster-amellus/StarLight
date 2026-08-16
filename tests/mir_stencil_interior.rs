@@ -697,7 +697,10 @@ fn move_rr_dependency_after_rr_assignment(program: &mut MirProgram) {
                 ..
             } => match place.as_ref() {
                 Place::Local(local) => *local,
-                Place::Global(_) | Place::Deref(_) | Place::Index { .. } => continue,
+                Place::Global(_)
+                | Place::Deref(_)
+                | Place::Index { .. }
+                | Place::PointerIndex { .. } => continue,
             },
             Statement::Assign { .. }
             | Statement::Store { .. }

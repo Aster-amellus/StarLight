@@ -121,7 +121,7 @@ fn collect_place_value_vregs(place: &LirPlace, out: &mut Vec<VRegId>) {
     match place {
         LirPlace::VReg(vreg) => push_unique_vreg(out, *vreg),
         LirPlace::Deref(address) => collect_operand_vregs(address, out),
-        LirPlace::Index { base, index, .. } => {
+        LirPlace::Index { base, index, .. } | LirPlace::PointerIndex { base, index, .. } => {
             collect_place_address_vregs(base, out);
             collect_operand_vregs(index, out);
         }
@@ -132,7 +132,7 @@ fn collect_place_value_vregs(place: &LirPlace, out: &mut Vec<VRegId>) {
 fn collect_place_address_vregs(place: &LirPlace, out: &mut Vec<VRegId>) {
     match place {
         LirPlace::Deref(address) => collect_operand_vregs(address, out),
-        LirPlace::Index { base, index, .. } => {
+        LirPlace::Index { base, index, .. } | LirPlace::PointerIndex { base, index, .. } => {
             collect_place_address_vregs(base, out);
             collect_operand_vregs(index, out);
         }

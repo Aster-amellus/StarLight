@@ -217,6 +217,12 @@ pub enum Place {
         stride: usize,
         element: ScalarType,
     },
+    PointerIndex {
+        base: Box<Place>,
+        index: Operand,
+        stride: usize,
+        pointee: ScalarType,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]

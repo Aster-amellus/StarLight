@@ -500,6 +500,12 @@ fn place_location(place: &Place, slots: &[Slot]) -> Result<(usize, usize), Strin
             index,
             stride,
             ..
+        }
+        | Place::PointerIndex {
+            base,
+            index,
+            stride,
+            ..
         } => {
             let (local, offset) = place_location(base, slots)?;
             let index = eval_operand(index, slots)?;

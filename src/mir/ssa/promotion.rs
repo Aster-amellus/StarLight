@@ -280,7 +280,9 @@ fn collect_address_taken_place(place: &Place, out: &mut HashSet<LocalId>) {
         Place::Local(local) => {
             out.insert(*local);
         }
-        Place::Index { base, .. } => collect_address_taken_place(base, out),
+        Place::Index { base, .. } | Place::PointerIndex { base, .. } => {
+            collect_address_taken_place(base, out)
+        }
         Place::Global(_) | Place::Deref(_) => {}
     }
 }

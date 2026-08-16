@@ -372,7 +372,7 @@ fn call_arg_is_loop_invariant(
                     )
             }
             Place::Global(_) => !memory_effects.may_clobber_place(alias, place),
-            Place::Deref(_) | Place::Index { .. } => false,
+            Place::Deref(_) | Place::Index { .. } | Place::PointerIndex { .. } => false,
         },
         Operand::Move(_) => false,
     }

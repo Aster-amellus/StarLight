@@ -31,6 +31,17 @@ pub fn try_remap_place<E>(
             stride: *stride,
             element: *element,
         }),
+        Place::PointerIndex {
+            base,
+            index,
+            stride,
+            pointee,
+        } => Ok(Place::PointerIndex {
+            base: Box::new(try_remap_place(base, map_local)?),
+            index: try_remap_operand(index, map_local)?,
+            stride: *stride,
+            pointee: *pointee,
+        }),
     }
 }
 

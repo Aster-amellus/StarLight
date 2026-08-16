@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 
 use crate::error::CompileError;
+use crate::hir::ConstValue;
+use crate::mir::MirType;
 use crate::mir::ssa::analysis::{SsaCfg, SsaDominatorTree, natural_loops};
 use crate::mir::ssa::{
     MirSsaBlockId, MirSsaCallDestination, MirSsaFunction, MirSsaOperand, MirSsaPhi, MirSsaPhiKind,
@@ -329,9 +331,39 @@ fn verify_statement(
             verify_operand(program, function, block, address, defs)?;
             verify_operand(program, function, block, value, defs)
         }
-        MirSsaStatement::StorePointer { place, value, .. } => {
+        MirSsaStatement::StorePointer {
+            place,
+            value,
+            pointee,
+        } => {
             verify_place(program, function, block, place, defs)?;
-            verify_operand(program, function, block, value, defs)
+            verify_operand(program, function, block, value, defs)?;
+            let pointer_ty = MirType::Pointer { pointee: *pointee };
+            let place_ty = place_type(program, function, block, place, defs)?;
+            if place_ty != pointer_ty {
+                return Err(block_error(
+                    function,
+                    block,
+                    format!(
+                        "pointer store destination type mismatch: place is {}, expected {}",
+                        place_ty.name(),
+                        pointer_ty.name()
+                    ),
+                ));
+            }
+            let value_ty = operand_type(program, function, block, value, defs)?;
+            if value_ty != pointer_ty {
+                return Err(block_error(
+                    function,
+                    block,
+                    format!(
+                        "pointer store value type mismatch: value is {}, expected {}",
+                        value_ty.name(),
+                        pointer_ty.name()
+                    ),
+                ));
+            }
+            Ok(())
         }
         MirSsaStatement::ZeroInit { place, .. } => {
             verify_place(program, function, block, place, defs)
@@ -432,11 +464,101 @@ fn verify_rvalue(
             verify_operand(program, function, block, lhs, defs)?;
             verify_operand(program, function, block, rhs, defs)
         }
-        MirSsaRvalue::AddressOf(place)
-        | MirSsaRvalue::Load(place)
-        | MirSsaRvalue::LoadPointer { place, .. } => {
+        MirSsaRvalue::AddressOf(place) | MirSsaRvalue::Load(place) => {
             verify_place(program, function, block, place, defs)
         }
+        MirSsaRvalue::LoadPointer { place, pointee } => {
+            verify_place(program, function, block, place, defs)?;
+            let pointer_ty = MirType::Pointer { pointee: *pointee };
+            let place_ty = place_type(program, function, block, place, defs)?;
+            if place_ty != pointer_ty {
+                return Err(block_error(
+                    function,
+                    block,
+                    format!(
+                        "pointer load source type mismatch: place is {}, expected {}",
+                        place_ty.name(),
+                        pointer_ty.name()
+                    ),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn operand_type(
+    program: &MirSsaProgram,
+    function: &MirSsaFunction,
+    block: MirSsaBlockId,
+    operand: &MirSsaOperand,
+    defs: &[Option<ValueDefinition>],
+) -> Result<MirType, CompileError> {
+    match operand {
+        MirSsaOperand::Const(ConstValue::I32(_)) => Ok(MirType::I32),
+        MirSsaOperand::Const(ConstValue::F32(_)) => Ok(MirType::F32),
+        MirSsaOperand::Value(value) => {
+            verify_value(function, block, *value, defs)?;
+            function
+                .values
+                .get(*value)
+                .map(|decl| decl.ty)
+                .ok_or_else(|| {
+                    block_error(
+                        function,
+                        block,
+                        format!("value ${} is invalid", value.raw()),
+                    )
+                })
+        }
+        MirSsaOperand::CopyPlace(place) | MirSsaOperand::MovePlace(place) => {
+            place_type(program, function, block, place, defs)
+        }
+    }
+}
+
+fn place_type(
+    program: &MirSsaProgram,
+    function: &MirSsaFunction,
+    block: MirSsaBlockId,
+    place: &MirSsaPlace,
+    defs: &[Option<ValueDefinition>],
+) -> Result<MirType, CompileError> {
+    match place {
+        MirSsaPlace::Memory(object) => function
+            .memory_objects
+            .get(*object)
+            .map(|decl| decl.ty)
+            .ok_or_else(|| {
+                block_error(
+                    function,
+                    block,
+                    format!("memory object %{} is invalid", object.raw()),
+                )
+            }),
+        MirSsaPlace::Global(symbol) => program
+            .globals
+            .iter()
+            .find(|global| global.symbol == *symbol)
+            .map(|global| global.ty)
+            .ok_or_else(|| {
+                block_error(
+                    function,
+                    block,
+                    format!("global symbol #{} is invalid", symbol.raw()),
+                )
+            }),
+        MirSsaPlace::Deref(address) => match operand_type(program, function, block, address, defs)?
+        {
+            MirType::Pointer { pointee } => Ok(MirType::from_scalar(pointee)),
+            ty => Err(block_error(
+                function,
+                block,
+                format!("deref address is {}, expected pointer", ty.name()),
+            )),
+        },
+        MirSsaPlace::Index { element, .. } => Ok(MirType::from_scalar(*element)),
+        MirSsaPlace::PointerIndex { pointee, .. } => Ok(MirType::Pointer { pointee: *pointee }),
     }
 }
 
@@ -491,6 +613,10 @@ fn verify_place(
             }),
         MirSsaPlace::Deref(address) => verify_operand(program, function, block, address, defs),
         MirSsaPlace::Index { base, index, .. } => {
+            verify_place(program, function, block, base, defs)?;
+            verify_operand(program, function, block, index, defs)
+        }
+        MirSsaPlace::PointerIndex { base, index, .. } => {
             verify_place(program, function, block, base, defs)?;
             verify_operand(program, function, block, index, defs)
         }

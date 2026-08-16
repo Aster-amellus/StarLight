@@ -210,7 +210,7 @@ fn kill_place_write(
 ) {
     match place {
         Place::Local(local) => kill_local(*local, exprs),
-        Place::Global(_) | Place::Deref(_) | Place::Index { .. } => {
+        Place::Global(_) | Place::Deref(_) | Place::Index { .. } | Place::PointerIndex { .. } => {
             match memory_write_dep(place, local_objects) {
                 Some(dep) => kill_exact_memory_write(dep, exprs),
                 None => kill_unknown_memory_write(address_taken, exprs),
@@ -243,7 +243,9 @@ fn memory_write_dep(place: &Place, local_objects: &HashSet<LocalId>) -> Option<M
     match place {
         Place::Local(local) if local_objects.contains(local) => Some(MemoryDep::Local(local.raw())),
         Place::Global(symbol) => Some(MemoryDep::Global(symbol.raw())),
-        Place::Index { base, .. } => memory_write_dep(base, local_objects),
+        Place::Index { base, .. } | Place::PointerIndex { base, .. } => {
+            memory_write_dep(base, local_objects)
+        }
         Place::Deref(_) => None,
         Place::Local(_) => None,
     }
@@ -300,7 +302,7 @@ fn collect_place_address_memory_deps(
     local_objects: &HashSet<LocalId>,
     out: &mut Vec<MemoryDep>,
 ) {
-    let Place::Index { base, index, .. } = place else {
+    let (Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. }) = place else {
         return;
     };
     collect_place_address_memory_deps(base, local_objects, out);
@@ -322,7 +324,7 @@ fn collect_place_memory_deps(
         Place::Local(_) => {}
         Place::Global(symbol) => push_memory_dep(out, MemoryDep::Global(symbol.raw())),
         Place::Deref(_) => push_memory_dep(out, MemoryDep::Unknown),
-        Place::Index { base, index, .. } => {
+        Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } => {
             collect_place_memory_deps(base, local_objects, out);
             collect_operand_memory_deps(index, local_objects, out);
         }

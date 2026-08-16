@@ -295,7 +295,10 @@ fn scev_value_from_operand(operand: &Operand) -> Option<ScevValue> {
         Operand::Const(ConstValue::I32(value)) => Some(ScevValue::ConstI32(*value)),
         Operand::Copy(place) | Operand::Move(place) => match place.as_ref() {
             Place::Local(local) => Some(ScevValue::Local(*local)),
-            Place::Global(_) | Place::Deref(_) | Place::Index { .. } => None,
+            Place::Global(_)
+            | Place::Deref(_)
+            | Place::Index { .. }
+            | Place::PointerIndex { .. } => None,
         },
         Operand::Const(ConstValue::F32(_)) => None,
     }

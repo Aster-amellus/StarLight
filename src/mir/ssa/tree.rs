@@ -157,6 +157,12 @@ pub enum MirSsaPlace {
         stride: usize,
         element: ScalarType,
     },
+    PointerIndex {
+        base: Box<MirSsaPlace>,
+        index: MirSsaOperand,
+        stride: usize,
+        pointee: ScalarType,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -336,6 +342,10 @@ impl MirSsaPlace {
                 base.visit_values(visit);
                 index.visit_values(visit);
             }
+            Self::PointerIndex { base, index, .. } => {
+                base.visit_values(visit);
+                index.visit_values(visit);
+            }
             Self::Memory(_) | Self::Global(_) => {}
         }
     }
@@ -344,6 +354,10 @@ impl MirSsaPlace {
         match self {
             Self::Deref(address) => address.visit_operands_mut(visit),
             Self::Index { base, index, .. } => {
+                base.visit_operands_mut(visit);
+                index.visit_operands_mut(visit);
+            }
+            Self::PointerIndex { base, index, .. } => {
                 base.visit_operands_mut(visit);
                 index.visit_operands_mut(visit);
             }

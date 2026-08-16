@@ -555,7 +555,7 @@ fn place_avoids_address_unstable_values(place: &Place, address_taken: &HashSet<L
     match place {
         Place::Local(local) | Place::Deref(local) => !address_taken.contains(local),
         Place::Global(_) => true,
-        Place::Index { base, index, .. } => {
+        Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } => {
             place_avoids_address_unstable_values(base, address_taken)
                 && operand_avoids_address_unstable_values(index, address_taken)
         }
@@ -872,7 +872,9 @@ fn place_is_loop_invariant(
         // This predicate classifies a copied value, not the identity of a
         // base address. A global copy is a memory read and has no stable value
         // without a RegionMemoryEffects/MemorySSA proof.
-        Place::Global(_) | Place::Deref(_) | Place::Index { .. } => false,
+        Place::Global(_) | Place::Deref(_) | Place::Index { .. } | Place::PointerIndex { .. } => {
+            false
+        }
     }
 }
 
