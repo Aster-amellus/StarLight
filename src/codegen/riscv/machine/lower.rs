@@ -1684,6 +1684,7 @@ impl<'a> LowerContext<'a> {
                 let bits = match value {
                     ConstValue::F32(bits) => bits as i32,
                     ConstValue::I32(value) => value,
+                    ConstValue::Integer { .. } => value.to_i32(),
                 };
                 let int_tmp = self.temp(RegClass::Int, Some(MirType::I32), "fconst_bits");
                 self.inst(
@@ -1698,7 +1699,7 @@ impl<'a> LowerContext<'a> {
                         MachineOpcode::Rv(RvOpcode::FmvWX),
                         vec![reg(MachineReg::virt(dst)), reg(MachineReg::virt(int_tmp))],
                     ),
-                    ConstValue::I32(_) => self.inst(
+                    ConstValue::I32(_) | ConstValue::Integer { .. } => self.inst(
                         MachineOpcode::Rv(RvOpcode::FcvtSW),
                         vec![reg(MachineReg::virt(dst)), reg(MachineReg::virt(int_tmp))],
                     ),
@@ -1711,7 +1712,7 @@ impl<'a> LowerContext<'a> {
                     MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
                     vec![
                         reg(MachineReg::virt(dst)),
-                        MachineOperand::imm(i64::from(value.to_i32())),
+                        MachineOperand::imm(value.to_u64_bits() as i64),
                     ],
                 );
                 MachineReg::virt(dst)
@@ -2144,6 +2145,7 @@ impl<'a> LowerContext<'a> {
         match operand {
             LirOperand::Const(value) => Ok(match value {
                 ConstValue::I32(_) => MirType::I32,
+                ConstValue::Integer { ty, .. } => scalar_mir_type(*ty),
                 ConstValue::F32(_) => MirType::F32,
             }),
             LirOperand::Copy(place) | LirOperand::Move(place) => self.place_type(place),

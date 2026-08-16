@@ -496,6 +496,7 @@ fn operand_type(
 ) -> Result<MirType, CompileError> {
     match operand {
         MirSsaOperand::Const(ConstValue::I32(_)) => Ok(MirType::I32),
+        MirSsaOperand::Const(ConstValue::Integer { ty, .. }) => Ok(MirType::from_scalar(*ty)),
         MirSsaOperand::Const(ConstValue::F32(_)) => Ok(MirType::F32),
         MirSsaOperand::Value(value) => {
             verify_value(function, block, *value, defs)?;

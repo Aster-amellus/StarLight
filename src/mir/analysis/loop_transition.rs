@@ -730,7 +730,9 @@ fn is_constant_stream_access(
 fn plain_scalar_operand(function: &MirFunction, value: &Operand, element: ScalarType) -> bool {
     match value {
         Operand::Const(ConstValue::I32(_)) => element == ScalarType::I32,
-        Operand::Const(ConstValue::F32(_)) => element == ScalarType::F32,
+        Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) => {
+            element == ScalarType::F32
+        }
         Operand::Copy(place) => matches!(
             place.as_ref(),
             Place::Local(local) if local_is_plain_scalar(function, *local, element)

@@ -240,6 +240,7 @@ impl ArrayType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ConstValue {
     I32(i32),
+    Integer { bits: u64, ty: ScalarType },
     F32(u32),
 }
 
@@ -247,7 +248,7 @@ impl ConstValue {
     pub fn zero(ty: ScalarType) -> Self {
         match ty {
             ScalarType::I32 => Self::I32(0),
-            ScalarType::CInteger(_) => Self::I32(0),
+            ScalarType::CInteger(_) => Self::Integer { bits: 0, ty },
             ScalarType::F32 => Self::F32(0.0f32.to_bits()),
         }
     }
@@ -255,13 +256,39 @@ impl ConstValue {
     pub fn ty(self) -> ScalarType {
         match self {
             Self::I32(_) => ScalarType::I32,
+            Self::Integer { ty, .. } => ty,
             Self::F32(_) => ScalarType::F32,
+        }
+    }
+
+    pub fn to_u64_bits(self) -> u64 {
+        match self {
+            Self::I32(value) => value as u32 as u64,
+            Self::Integer { bits, .. } => bits,
+            Self::F32(bits) => u64::from(bits),
+        }
+    }
+
+    pub fn to_i128(self) -> i128 {
+        match self {
+            Self::I32(value) => i128::from(value),
+            Self::Integer { bits, ty } => integer_bits_to_i128(bits, ty),
+            Self::F32(bits) => f32::from_bits(bits) as i128,
+        }
+    }
+
+    pub fn to_u128(self) -> u128 {
+        match self {
+            Self::I32(value) => value as u32 as u128,
+            Self::Integer { bits, .. } => u128::from(bits),
+            Self::F32(bits) => f32::from_bits(bits) as u128,
         }
     }
 
     pub fn to_i32(self) -> i32 {
         match self {
             Self::I32(value) => value,
+            Self::Integer { bits, .. } => bits as u32 as i32,
             Self::F32(bits) => f32::from_bits(bits) as i32,
         }
     }
@@ -269,6 +296,7 @@ impl ConstValue {
     pub fn to_f32(self) -> f32 {
         match self {
             Self::I32(value) => value as f32,
+            Self::Integer { .. } => self.to_i128() as f32,
             Self::F32(bits) => f32::from_bits(bits),
         }
     }
@@ -276,6 +304,7 @@ impl ConstValue {
     pub fn is_true(self) -> bool {
         match self {
             Self::I32(value) => value != 0,
+            Self::Integer { bits, .. } => bits != 0,
             Self::F32(bits) => f32::from_bits(bits) != 0.0,
         }
     }
@@ -283,7 +312,10 @@ impl ConstValue {
     pub fn cast_to(self, ty: ScalarType) -> Self {
         match ty {
             ScalarType::I32 => Self::I32(self.to_i32()),
-            ScalarType::CInteger(_) => Self::I32(self.to_i32()),
+            ScalarType::CInteger(_) => Self::Integer {
+                bits: cast_integer_bits(self, ty),
+                ty,
+            },
             ScalarType::F32 => Self::F32(self.to_f32().to_bits()),
         }
     }
@@ -291,14 +323,98 @@ impl ConstValue {
     pub fn to_word(self, ty: ScalarType) -> u32 {
         match self.cast_to(ty) {
             Self::I32(value) => value as u32,
+            Self::Integer { bits, .. } => bits as u32,
             Self::F32(bits) => bits,
+        }
+    }
+
+    pub fn to_words(self, ty: ScalarType) -> Vec<u32> {
+        let value = self.cast_to(ty);
+        let bytes = ty.storage_bytes();
+        let bits = match value {
+            Self::I32(value) => value as u32 as u64,
+            Self::Integer { bits, .. } => bits,
+            Self::F32(bits) => u64::from(bits),
+        };
+        if bytes <= 4 {
+            vec![bits as u32]
+        } else {
+            vec![bits as u32, (bits >> 32) as u32]
         }
     }
 
     pub fn dump(self) -> String {
         match self {
             Self::I32(value) => format!("i32:{value}"),
+            Self::Integer { bits, ty } => format!("{}:0x{bits:x}", ty.name()),
             Self::F32(bits) => format!("f32:0x{bits:08x}"),
+        }
+    }
+}
+
+fn cast_integer_bits(value: ConstValue, target: ScalarType) -> u64 {
+    if target == ScalarType::CInteger(CIntegerKind::Bool) {
+        return u64::from(value.is_true());
+    }
+    match value {
+        ConstValue::I32(value) => truncate_signed_integer(value.into(), target),
+        ConstValue::Integer { ty, .. } if const_value_is_signed_integer(ty) => {
+            truncate_signed_integer(value.to_i128(), target)
+        }
+        ConstValue::Integer { .. } => truncate_integer_bits(value.to_u128(), target),
+        ConstValue::F32(bits) => truncate_signed_integer(f32::from_bits(bits) as i128, target),
+    }
+}
+
+fn const_value_is_signed_integer(ty: ScalarType) -> bool {
+    match ty {
+        ScalarType::I32 => true,
+        ScalarType::CInteger(kind) => kind.is_signed(),
+        ScalarType::F32 => false,
+    }
+}
+
+fn truncate_signed_integer(value: i128, ty: ScalarType) -> u64 {
+    truncate_integer_bits(value as u128, ty)
+}
+
+fn truncate_integer_bits(value: u128, ty: ScalarType) -> u64 {
+    let bits = match ty {
+        ScalarType::I32 | ScalarType::F32 => 32,
+        ScalarType::CInteger(kind) => kind.bits(),
+    };
+    if bits >= 64 {
+        value as u64
+    } else {
+        (value & ((1u128 << bits) - 1)) as u64
+    }
+}
+
+fn integer_bits_to_i128(bits: u64, ty: ScalarType) -> i128 {
+    let Some(kind) = (match ty {
+        ScalarType::I32 => Some(CIntegerKind::Int(IntSign::Signed)),
+        ScalarType::CInteger(kind) => Some(kind),
+        ScalarType::F32 => None,
+    }) else {
+        return i128::from(bits);
+    };
+    let width = kind.bits();
+    let masked = if width >= 64 {
+        bits
+    } else {
+        bits & ((1u64 << width) - 1)
+    };
+    if !kind.is_signed() {
+        return i128::from(masked);
+    }
+    if width == 64 {
+        i128::from(masked as i64)
+    } else {
+        let sign_bit = 1u64 << (width - 1);
+        if masked & sign_bit == 0 {
+            i128::from(masked)
+        } else {
+            i128::from(masked) - (1i128 << width)
         }
     }
 }

@@ -787,9 +787,11 @@ fn require_i32_operand(
 ) -> Result<(), VectorPlanRejectReason> {
     match operand {
         Operand::Const(ConstValue::I32(_)) => Ok(()),
-        Operand::Const(ConstValue::F32(_)) => Err(VectorPlanRejectReason::UnsupportedElementType {
-            element: ScalarType::F32,
-        }),
+        Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) => {
+            Err(VectorPlanRejectReason::UnsupportedElementType {
+                element: ScalarType::F32,
+            })
+        }
         Operand::Copy(place) => require_i32_place(function, place),
         Operand::Move(_) => Err(VectorPlanRejectReason::UnsupportedMemoryEffect),
     }
@@ -826,7 +828,7 @@ fn operand_is_i32(function: &MirFunction, operand: &Operand) -> bool {
     match operand {
         Operand::Const(ConstValue::I32(_)) => true,
         Operand::Copy(place) => scalar_type_of_place(function, place) == Some(ScalarType::I32),
-        Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => false,
+        Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) | Operand::Move(_) => false,
     }
 }
 

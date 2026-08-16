@@ -480,7 +480,7 @@ impl SsaSccpSolver {
                         .unwrap_or(*default_target);
                     self.mark_executable(target)
                 }
-                SccpValue::Const(ConstValue::F32(_)) => false,
+                SccpValue::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) => false,
                 SccpValue::Overdefined => {
                     let mut changed = self.mark_executable(*default_target);
                     for case in cases {
@@ -1043,7 +1043,7 @@ fn removable_rvalue(rvalue: &MirSsaRvalue) -> bool {
         } => {
             let rhs_i32 = match rhs {
                 MirSsaOperand::Const(ConstValue::I32(value)) => Some(*value),
-                MirSsaOperand::Const(ConstValue::F32(_))
+                MirSsaOperand::Const(ConstValue::F32(_) | ConstValue::Integer { .. })
                 | MirSsaOperand::Value(_)
                 | MirSsaOperand::CopyPlace(_)
                 | MirSsaOperand::MovePlace(_) => None,

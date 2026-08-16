@@ -1122,7 +1122,9 @@ fn flatten_place(
                 return None;
             }
         },
-        Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => return None,
+        Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) | Operand::Move(_) => {
+            return None;
+        }
     };
     indices.push(AffineIndex {
         expr: affine_index.clone(),
@@ -1568,7 +1570,9 @@ impl<'a> AffineResolver<'a> {
                 | Place::Index { .. }
                 | Place::PointerIndex { .. } => None,
             },
-            Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => None,
+            Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) | Operand::Move(_) => {
+                None
+            }
         }
     }
 
@@ -1686,7 +1690,9 @@ impl<'a> AffineResolver<'a> {
                 | Place::Index { .. }
                 | Place::PointerIndex { .. } => None,
             },
-            Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => None,
+            Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) | Operand::Move(_) => {
+                None
+            }
         }
     }
 }

@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 use crate::error::{CompileError, Span};
 use crate::frontend::ast;
 use crate::frontend::features::{CommonCFeature, CommonCFeatureSet};
-use crate::frontend::type_spec::{TypeAliasBinding, TypeSpecBuiltin, validate_type_configuration};
+use crate::frontend::type_spec::{
+    TypeAliasBinding, TypeFeature, TypeFeatureSet, TypeSpecBuiltin, validate_type_configuration,
+};
 use crate::hir::symbol::{
     FunctionContract, FunctionSig, ParamSig, ScopeStack, Symbol, SymbolId, SymbolKind,
     SymbolLookup, SymbolTable, empty_symbol,
@@ -59,6 +61,7 @@ pub struct HirBuilder {
     return_ty: HirType,
     profile: ast::LanguageProfile,
     common_c_features: CommonCFeatureSet,
+    type_features: TypeFeatureSet,
     reserved_type_aliases: BTreeSet<String>,
 }
 
@@ -80,6 +83,7 @@ impl HirBuilder {
             return_ty: HirType::Void,
             profile: ast::LanguageProfile::default(),
             common_c_features: CommonCFeatureSet::empty(),
+            type_features: TypeFeatureSet::empty(),
             reserved_type_aliases: BTreeSet::new(),
         }
     }
@@ -87,6 +91,7 @@ impl HirBuilder {
     pub fn build(mut self, program: &ast::Program) -> Result<HirProgram, CompileError> {
         self.profile = program.profile;
         self.common_c_features = program.common_c_features;
+        self.type_features = program.type_features;
         validate_type_configuration(program.profile, program.type_features, &program.type_spec)
             .map_err(|error| CompileError::new(error.to_string()))?;
         self.install_configured_type_aliases(program)?;
@@ -751,9 +756,9 @@ impl HirBuilder {
             })?;
             let init = if dims.is_empty() {
                 match &def.init {
-                    Some(init) => GlobalInit::ConstWords(vec![
-                        self.eval_const_init_scalar(init, scalar)?.to_word(scalar),
-                    ]),
+                    Some(init) => GlobalInit::ConstWords(
+                        self.eval_const_init_scalar(init, scalar)?.to_words(scalar),
+                    ),
                     None => GlobalInit::Zero,
                 }
             } else {
@@ -929,9 +934,9 @@ impl HirBuilder {
             self.symbol_types.insert(symbol, ty);
             let init = if dims.is_empty() {
                 match &init_decl.init {
-                    Some(init) => GlobalInit::ConstWords(vec![
-                        self.eval_const_init_scalar(init, scalar)?.to_word(scalar),
-                    ]),
+                    Some(init) => GlobalInit::ConstWords(
+                        self.eval_const_init_scalar(init, scalar)?.to_words(scalar),
+                    ),
                     None => GlobalInit::Zero,
                 }
             } else {
@@ -1919,10 +1924,13 @@ impl HirBuilder {
 
     fn build_expr(&mut self, expr: &ast::Expr) -> Result<HirExpr, CompileError> {
         match expr {
-            ast::Expr::Int(value) => Ok(HirExpr::new(
-                ValueType::Scalar(ScalarType::I32),
-                HirExprKind::Const(ConstValue::I32(*value as i32)),
-            )),
+            ast::Expr::Int(value) => {
+                let (ty, value) = self.parse_integer_literal(value)?;
+                Ok(HirExpr::new(
+                    ValueType::Scalar(ty),
+                    HirExprKind::Const(value),
+                ))
+            }
             ast::Expr::Float(value) => Ok(HirExpr::new(
                 ValueType::Scalar(ScalarType::F32),
                 HirExprKind::Const(ConstValue::F32(parse_float_literal(value)?.to_bits())),
@@ -2246,7 +2254,7 @@ impl HirBuilder {
                     "{name} takes no source arguments"
                 )));
             }
-            actual_args = vec![ast::Expr::Int(0)];
+            actual_args = vec![ast::Expr::Int("0".to_string())];
             actual_args.as_slice()
         } else {
             args
@@ -2324,6 +2332,41 @@ impl HirBuilder {
                 to: target,
             },
         ))
+    }
+
+    fn parse_integer_literal(&self, text: &str) -> Result<(ScalarType, ConstValue), CompileError> {
+        let literal = parse_c_integer_literal(text)?;
+        if !self.type_features.contains(TypeFeature::ScalarIntegers) {
+            if literal.suffix.has_suffix() {
+                return Err(CompileError::new(
+                    "integer literal suffix requires type feature 'scalar-integers'",
+                ));
+            }
+            let value = i64::try_from(literal.value).map_err(|_| {
+                CompileError::new(format!("integer literal '{text}' exceeds legacy i64 range"))
+            })?;
+            return Ok((ScalarType::I32, ConstValue::I32(value as i32)));
+        }
+        let ty = choose_integer_literal_type(&literal).ok_or_else(|| {
+            CompileError::new(format!(
+                "integer literal '{text}' is too large for 64-bit C integer types"
+            ))
+        })?;
+        let value = match ty {
+            ScalarType::I32 => ConstValue::I32(i32::try_from(literal.value).map_err(|_| {
+                CompileError::new(format!("integer literal '{text}' exceeds signed int range"))
+            })?),
+            ScalarType::CInteger(_) => ConstValue::Integer {
+                bits: literal.value as u64,
+                ty,
+            },
+            ScalarType::F32 => {
+                return Err(CompileError::new(
+                    "internal error: integer literal selected float type",
+                ));
+            }
+        };
+        Ok((ty, value))
     }
 
     fn integer_kind(&self, ty: ScalarType) -> Option<CIntegerKind> {
@@ -3336,7 +3379,7 @@ impl HirBuilder {
 
     fn eval_const_value(&self, expr: &ast::Expr) -> Result<ConstValue, CompileError> {
         match expr {
-            ast::Expr::Int(value) => Ok(ConstValue::I32(*value as i32)),
+            ast::Expr::Int(value) => Ok(self.parse_integer_literal(value)?.1),
             ast::Expr::Float(value) => Ok(ConstValue::F32(parse_float_literal(value)?.to_bits())),
             ast::Expr::LValue(lvalue)
                 if lvalue.indices.is_empty() && lvalue.projections.is_empty() =>
@@ -3354,15 +3397,32 @@ impl HirBuilder {
             ast::Expr::Unary { op, expr } => {
                 let value = self.eval_const_value(expr)?;
                 Ok(match (op, value) {
-                    (ast::UnaryOp::Pos, value) => value,
+                    (ast::UnaryOp::Pos, ConstValue::F32(bits)) => ConstValue::F32(bits),
+                    (ast::UnaryOp::Pos, value) => {
+                        value.cast_to(const_integer_promotion(value.ty()))
+                    }
                     (ast::UnaryOp::Neg, ConstValue::I32(value)) => {
                         ConstValue::I32(value.wrapping_neg())
+                    }
+                    (ast::UnaryOp::Neg, value @ ConstValue::Integer { ty, .. }) => {
+                        let ty = const_integer_promotion(ty);
+                        let bits = value.cast_to(ty).to_u64_bits();
+                        ConstValue::Integer {
+                            bits: 0u64.wrapping_sub(bits),
+                            ty,
+                        }
+                        .cast_to(ty)
                     }
                     (ast::UnaryOp::Neg, ConstValue::F32(bits)) => {
                         ConstValue::F32((-f32::from_bits(bits)).to_bits())
                     }
                     (ast::UnaryOp::Not, value) => ConstValue::I32(i32::from(!value.is_true())),
                     (ast::UnaryOp::BitNot, ConstValue::I32(value)) => ConstValue::I32(!value),
+                    (ast::UnaryOp::BitNot, value @ ConstValue::Integer { ty, .. }) => {
+                        let ty = const_integer_promotion(ty);
+                        let bits = value.cast_to(ty).to_u64_bits();
+                        ConstValue::Integer { bits: !bits, ty }.cast_to(ty)
+                    }
                     (ast::UnaryOp::BitNot, ConstValue::F32(_)) => {
                         return Err(CompileError::new(
                             "bitwise not requires an integer constant",
@@ -3430,7 +3490,7 @@ impl HirBuilder {
 
     fn eval_enum_const_integer(&self, expr: &ast::Expr) -> Result<i128, CompileError> {
         match expr {
-            ast::Expr::Int(value) => Ok(i128::from(*value)),
+            ast::Expr::Int(value) => Ok(self.parse_integer_literal(value)?.1.to_i128()),
             ast::Expr::Float(_) => Err(CompileError::new(
                 "enum value must be an integer constant expression",
             )),
@@ -3445,6 +3505,7 @@ impl HirBuilder {
                 };
                 match self.symbol(id)?.const_value {
                     Some(ConstValue::I32(value)) => Ok(i128::from(value)),
+                    Some(value @ ConstValue::Integer { .. }) => Ok(value.to_i128()),
                     Some(ConstValue::F32(_)) | None => Err(CompileError::new(format!(
                         "'{}' is not an integer constant",
                         lvalue.name
@@ -3718,6 +3779,169 @@ fn map_assign_op(op: ast::AssignOp) -> Result<HirBinaryOp, CompileError> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IntegerLiteralBase {
+    Decimal,
+    Octal,
+    Hex,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IntegerLiteralSuffix {
+    unsigned: bool,
+    long_count: u8,
+}
+
+impl IntegerLiteralSuffix {
+    const fn has_suffix(self) -> bool {
+        self.unsigned || self.long_count != 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedIntegerLiteral {
+    value: u128,
+    base: IntegerLiteralBase,
+    suffix: IntegerLiteralSuffix,
+}
+
+fn parse_c_integer_literal(text: &str) -> Result<ParsedIntegerLiteral, CompileError> {
+    let (base, digits_start, radix) = if text.starts_with("0x") || text.starts_with("0X") {
+        (IntegerLiteralBase::Hex, 2usize, 16u32)
+    } else if text.len() > 1 && text.starts_with('0') {
+        (IntegerLiteralBase::Octal, 0usize, 8u32)
+    } else {
+        (IntegerLiteralBase::Decimal, 0usize, 10u32)
+    };
+    let bytes = text.as_bytes();
+    let mut digits_end = digits_start;
+    while digits_end < bytes.len() && digit_value(bytes[digits_end]).is_some_and(|d| d < radix) {
+        digits_end += 1;
+    }
+    if digits_end == digits_start {
+        return Err(CompileError::new(format!(
+            "invalid integer literal '{text}'"
+        )));
+    }
+    if digits_end < bytes.len() {
+        let ch = bytes[digits_end];
+        if !matches!(ch, b'u' | b'U' | b'l' | b'L') {
+            return Err(CompileError::new(format!(
+                "invalid integer literal '{text}'"
+            )));
+        }
+    }
+    let digits = &text[digits_start..digits_end];
+    let value = u128::from_str_radix(digits, radix)
+        .map_err(|_| CompileError::new(format!("integer literal '{text}' is too large")))?;
+    let suffix = parse_integer_suffix(&text[digits_end..])?;
+    Ok(ParsedIntegerLiteral {
+        value,
+        base,
+        suffix,
+    })
+}
+
+fn parse_integer_suffix(suffix: &str) -> Result<IntegerLiteralSuffix, CompileError> {
+    let mut rest = suffix;
+    let mut unsigned = false;
+    let mut long_count = 0u8;
+    while !rest.is_empty() {
+        if let Some(next) = rest.strip_prefix('u').or_else(|| rest.strip_prefix('U')) {
+            if unsigned {
+                return Err(CompileError::new(
+                    "duplicate unsigned integer literal suffix",
+                ));
+            }
+            unsigned = true;
+            rest = next;
+            continue;
+        }
+        if rest.starts_with("ll") || rest.starts_with("LL") {
+            if long_count != 0 {
+                return Err(CompileError::new("duplicate long integer literal suffix"));
+            }
+            long_count = 2;
+            rest = &rest[2..];
+            continue;
+        }
+        if let Some(next) = rest.strip_prefix('l').or_else(|| rest.strip_prefix('L')) {
+            if long_count != 0 {
+                return Err(CompileError::new("duplicate long integer literal suffix"));
+            }
+            long_count = 1;
+            rest = next;
+            continue;
+        }
+        return Err(CompileError::new("invalid integer literal suffix"));
+    }
+    Ok(IntegerLiteralSuffix {
+        unsigned,
+        long_count,
+    })
+}
+
+fn digit_value(ch: u8) -> Option<u32> {
+    match ch {
+        b'0'..=b'9' => Some(u32::from(ch - b'0')),
+        b'a'..=b'f' => Some(u32::from(ch - b'a') + 10),
+        b'A'..=b'F' => Some(u32::from(ch - b'A') + 10),
+        _ => None,
+    }
+}
+
+fn choose_integer_literal_type(literal: &ParsedIntegerLiteral) -> Option<ScalarType> {
+    integer_literal_candidates(literal)
+        .into_iter()
+        .find(|ty| integer_literal_fits(literal.value, *ty))
+}
+
+fn integer_literal_candidates(literal: &ParsedIntegerLiteral) -> Vec<ScalarType> {
+    let int = ScalarType::I32;
+    let uint = ScalarType::CInteger(CIntegerKind::Int(IntSign::Unsigned));
+    let long = ScalarType::CInteger(CIntegerKind::Long(IntSign::Signed));
+    let ulong = ScalarType::CInteger(CIntegerKind::Long(IntSign::Unsigned));
+    let long_long = ScalarType::CInteger(CIntegerKind::LongLong(IntSign::Signed));
+    let ulong_long = ScalarType::CInteger(CIntegerKind::LongLong(IntSign::Unsigned));
+    match (
+        literal.suffix.unsigned,
+        literal.suffix.long_count,
+        literal.base,
+    ) {
+        (false, 0, IntegerLiteralBase::Decimal) => vec![int, long, long_long],
+        (false, 0, _) => vec![int, uint, long, ulong, long_long, ulong_long],
+        (true, 0, _) => vec![uint, ulong, ulong_long],
+        (false, 1, IntegerLiteralBase::Decimal) => vec![long, long_long],
+        (false, 1, _) => vec![long, ulong, long_long, ulong_long],
+        (true, 1, _) => vec![ulong, ulong_long],
+        (false, 2, IntegerLiteralBase::Decimal) => vec![long_long],
+        (false, 2, _) => vec![long_long, ulong_long],
+        (true, 2, _) => vec![ulong_long],
+        (_, _, _) => Vec::new(),
+    }
+}
+
+fn integer_literal_fits(value: u128, ty: ScalarType) -> bool {
+    match ty {
+        ScalarType::I32 => value <= i32::MAX as u128,
+        ScalarType::F32 => false,
+        ScalarType::CInteger(kind) if kind.is_signed() => value <= signed_integer_max(kind),
+        ScalarType::CInteger(kind) => value <= unsigned_integer_max(kind),
+    }
+}
+
+fn signed_integer_max(kind: CIntegerKind) -> u128 {
+    (1u128 << (kind.bits() - 1)) - 1
+}
+
+fn unsigned_integer_max(kind: CIntegerKind) -> u128 {
+    if kind.bits() == 64 {
+        u128::from(u64::MAX)
+    } else {
+        (1u128 << kind.bits()) - 1
+    }
+}
+
 fn eval_const_binary(
     op: ast::BinaryOp,
     lhs: ConstValue,
@@ -3748,49 +3972,221 @@ fn eval_const_binary(
         ast::BinaryOp::Sub if use_float => ConstValue::F32((lhs.to_f32() - rhs.to_f32()).to_bits()),
         ast::BinaryOp::Mul if use_float => ConstValue::F32((lhs.to_f32() * rhs.to_f32()).to_bits()),
         ast::BinaryOp::Div if use_float => ConstValue::F32((lhs.to_f32() / rhs.to_f32()).to_bits()),
-        ast::BinaryOp::Eq => ConstValue::I32(i32::from(lhs.to_i32() == rhs.to_i32())),
-        ast::BinaryOp::Ne => ConstValue::I32(i32::from(lhs.to_i32() != rhs.to_i32())),
-        ast::BinaryOp::Lt => ConstValue::I32(i32::from(lhs.to_i32() < rhs.to_i32())),
-        ast::BinaryOp::Le => ConstValue::I32(i32::from(lhs.to_i32() <= rhs.to_i32())),
-        ast::BinaryOp::Gt => ConstValue::I32(i32::from(lhs.to_i32() > rhs.to_i32())),
-        ast::BinaryOp::Ge => ConstValue::I32(i32::from(lhs.to_i32() >= rhs.to_i32())),
-        ast::BinaryOp::Add => ConstValue::I32(lhs.to_i32().wrapping_add(rhs.to_i32())),
-        ast::BinaryOp::Sub => ConstValue::I32(lhs.to_i32().wrapping_sub(rhs.to_i32())),
-        ast::BinaryOp::Mul => ConstValue::I32(lhs.to_i32().wrapping_mul(rhs.to_i32())),
-        ast::BinaryOp::BitAnd => ConstValue::I32(lhs.to_i32() & rhs.to_i32()),
-        ast::BinaryOp::BitOr => ConstValue::I32(lhs.to_i32() | rhs.to_i32()),
-        ast::BinaryOp::BitXor => ConstValue::I32(lhs.to_i32() ^ rhs.to_i32()),
-        ast::BinaryOp::Shl | ast::BinaryOp::Shr => {
-            let shift = rhs.to_i32();
-            if !(0..32).contains(&shift) {
-                return Err(CompileError::new(
-                    "shift count in constant expression must be between 0 and 31",
-                ));
-            }
-            if op == ast::BinaryOp::Shl {
-                ConstValue::I32(lhs.to_i32().wrapping_shl(shift as u32))
-            } else {
-                ConstValue::I32(lhs.to_i32().wrapping_shr(shift as u32))
-            }
+        ast::BinaryOp::Eq
+        | ast::BinaryOp::Ne
+        | ast::BinaryOp::Lt
+        | ast::BinaryOp::Le
+        | ast::BinaryOp::Gt
+        | ast::BinaryOp::Ge
+        | ast::BinaryOp::Add
+        | ast::BinaryOp::Sub
+        | ast::BinaryOp::Mul
+        | ast::BinaryOp::Div
+        | ast::BinaryOp::Rem
+        | ast::BinaryOp::BitAnd
+        | ast::BinaryOp::BitOr
+        | ast::BinaryOp::BitXor
+        | ast::BinaryOp::Shl
+        | ast::BinaryOp::Shr => eval_integer_const_binary(op, lhs, rhs)?,
+    })
+}
+
+fn eval_integer_const_binary(
+    op: ast::BinaryOp,
+    lhs: ConstValue,
+    rhs: ConstValue,
+) -> Result<ConstValue, CompileError> {
+    if matches!(op, ast::BinaryOp::Shl | ast::BinaryOp::Shr) {
+        let lhs_ty = const_integer_promotion(lhs.ty());
+        let rhs_ty = const_integer_promotion(rhs.ty());
+        return eval_integer_shift_const(op, lhs.cast_to(lhs_ty), rhs.cast_to(rhs_ty));
+    }
+    let result_ty = const_usual_arithmetic_type(lhs.ty(), rhs.ty());
+    let lhs = lhs.cast_to(result_ty);
+    let rhs = rhs.cast_to(result_ty);
+    let signed = const_integer_signed(result_ty);
+    let result = if signed {
+        eval_signed_integer_const_binary(op, lhs.to_i128(), rhs.to_i128(), result_ty)?
+    } else {
+        eval_unsigned_integer_const_binary(op, lhs.to_u128(), rhs.to_u128(), result_ty)?
+    };
+    Ok(result)
+}
+
+fn eval_integer_shift_const(
+    op: ast::BinaryOp,
+    lhs: ConstValue,
+    rhs: ConstValue,
+) -> Result<ConstValue, CompileError> {
+    let ty = lhs.ty();
+    let width = const_integer_bits(ty);
+    let shift = rhs.to_u128();
+    if shift >= u128::from(width) {
+        return Err(CompileError::new(
+            "shift count in constant expression exceeds operand width",
+        ));
+    }
+    let shift = shift as u32;
+    if op == ast::BinaryOp::Shl {
+        return Ok(ConstValue::Integer {
+            bits: lhs.to_u64_bits().wrapping_shl(shift),
+            ty,
         }
-        ast::BinaryOp::Div => {
-            if rhs.to_i32() == 0 {
-                return Err(CompileError::new("division by zero in constant expression"));
-            }
-            ConstValue::I32(lhs.to_i32().wrapping_div(rhs.to_i32()))
+        .cast_to(ty));
+    }
+    if const_integer_signed(ty) {
+        Ok(integer_const_from_i128(lhs.to_i128() >> shift, ty))
+    } else {
+        Ok(ConstValue::Integer {
+            bits: lhs.to_u64_bits().wrapping_shr(shift),
+            ty,
         }
-        ast::BinaryOp::Rem => {
-            if use_float {
-                return Err(CompileError::new("float remainder is not supported"));
-            }
-            if rhs.to_i32() == 0 {
-                return Err(CompileError::new(
-                    "remainder by zero in constant expression",
-                ));
-            }
-            ConstValue::I32(lhs.to_i32().wrapping_rem(rhs.to_i32()))
+        .cast_to(ty))
+    }
+}
+
+fn eval_signed_integer_const_binary(
+    op: ast::BinaryOp,
+    lhs: i128,
+    rhs: i128,
+    ty: ScalarType,
+) -> Result<ConstValue, CompileError> {
+    Ok(match op {
+        ast::BinaryOp::Eq => ConstValue::I32(i32::from(lhs == rhs)),
+        ast::BinaryOp::Ne => ConstValue::I32(i32::from(lhs != rhs)),
+        ast::BinaryOp::Lt => ConstValue::I32(i32::from(lhs < rhs)),
+        ast::BinaryOp::Le => ConstValue::I32(i32::from(lhs <= rhs)),
+        ast::BinaryOp::Gt => ConstValue::I32(i32::from(lhs > rhs)),
+        ast::BinaryOp::Ge => ConstValue::I32(i32::from(lhs >= rhs)),
+        ast::BinaryOp::Div | ast::BinaryOp::Rem if rhs == 0 => {
+            return Err(CompileError::new("division by zero in constant expression"));
+        }
+        ast::BinaryOp::Add => integer_const_from_i128(lhs.wrapping_add(rhs), ty),
+        ast::BinaryOp::Sub => integer_const_from_i128(lhs.wrapping_sub(rhs), ty),
+        ast::BinaryOp::Mul => integer_const_from_i128(lhs.wrapping_mul(rhs), ty),
+        ast::BinaryOp::Div => integer_const_from_i128(lhs.wrapping_div(rhs), ty),
+        ast::BinaryOp::Rem => integer_const_from_i128(lhs.wrapping_rem(rhs), ty),
+        ast::BinaryOp::BitAnd => integer_const_from_u128(lhs as u128 & rhs as u128, ty),
+        ast::BinaryOp::BitOr => integer_const_from_u128(lhs as u128 | rhs as u128, ty),
+        ast::BinaryOp::BitXor => integer_const_from_u128(lhs as u128 ^ rhs as u128, ty),
+        _ => {
+            return Err(CompileError::new(
+                "invalid integer constant binary operator",
+            ));
         }
     })
+}
+
+fn eval_unsigned_integer_const_binary(
+    op: ast::BinaryOp,
+    lhs: u128,
+    rhs: u128,
+    ty: ScalarType,
+) -> Result<ConstValue, CompileError> {
+    Ok(match op {
+        ast::BinaryOp::Eq => ConstValue::I32(i32::from(lhs == rhs)),
+        ast::BinaryOp::Ne => ConstValue::I32(i32::from(lhs != rhs)),
+        ast::BinaryOp::Lt => ConstValue::I32(i32::from(lhs < rhs)),
+        ast::BinaryOp::Le => ConstValue::I32(i32::from(lhs <= rhs)),
+        ast::BinaryOp::Gt => ConstValue::I32(i32::from(lhs > rhs)),
+        ast::BinaryOp::Ge => ConstValue::I32(i32::from(lhs >= rhs)),
+        ast::BinaryOp::Div | ast::BinaryOp::Rem if rhs == 0 => {
+            return Err(CompileError::new("division by zero in constant expression"));
+        }
+        ast::BinaryOp::Add => integer_const_from_u128(lhs.wrapping_add(rhs), ty),
+        ast::BinaryOp::Sub => integer_const_from_u128(lhs.wrapping_sub(rhs), ty),
+        ast::BinaryOp::Mul => integer_const_from_u128(lhs.wrapping_mul(rhs), ty),
+        ast::BinaryOp::Div => integer_const_from_u128(lhs / rhs, ty),
+        ast::BinaryOp::Rem => integer_const_from_u128(lhs % rhs, ty),
+        ast::BinaryOp::BitAnd => integer_const_from_u128(lhs & rhs, ty),
+        ast::BinaryOp::BitOr => integer_const_from_u128(lhs | rhs, ty),
+        ast::BinaryOp::BitXor => integer_const_from_u128(lhs ^ rhs, ty),
+        _ => {
+            return Err(CompileError::new(
+                "invalid integer constant binary operator",
+            ));
+        }
+    })
+}
+
+fn integer_const_from_i128(value: i128, ty: ScalarType) -> ConstValue {
+    integer_const_from_u128(value as u128, ty)
+}
+
+fn integer_const_from_u128(value: u128, ty: ScalarType) -> ConstValue {
+    ConstValue::Integer {
+        bits: value as u64,
+        ty,
+    }
+    .cast_to(ty)
+}
+
+fn const_usual_arithmetic_type(lhs: ScalarType, rhs: ScalarType) -> ScalarType {
+    let lhs = const_integer_promotion(lhs);
+    let rhs = const_integer_promotion(rhs);
+    if lhs == rhs {
+        return lhs;
+    }
+    let Some(lhs_kind) = scalar_integer_kind(lhs) else {
+        return ScalarType::I32;
+    };
+    let Some(rhs_kind) = scalar_integer_kind(rhs) else {
+        return ScalarType::I32;
+    };
+    let result = if lhs_kind.is_signed() == rhs_kind.is_signed() {
+        if lhs_kind.rank() >= rhs_kind.rank() {
+            lhs_kind
+        } else {
+            rhs_kind
+        }
+    } else {
+        let (signed, unsigned) = if lhs_kind.is_signed() {
+            (lhs_kind, rhs_kind)
+        } else {
+            (rhs_kind, lhs_kind)
+        };
+        if unsigned.rank() >= signed.rank() {
+            unsigned
+        } else if signed.bits() > unsigned.bits() {
+            signed
+        } else {
+            signed.unsigned_variant()
+        }
+    };
+    scalar_from_const_integer_kind(result)
+}
+
+fn const_integer_promotion(ty: ScalarType) -> ScalarType {
+    match scalar_integer_kind(ty) {
+        Some(kind) => scalar_from_const_integer_kind(kind.promoted()),
+        None => ty,
+    }
+}
+
+fn scalar_integer_kind(ty: ScalarType) -> Option<CIntegerKind> {
+    match ty {
+        ScalarType::I32 => Some(CIntegerKind::Int(IntSign::Signed)),
+        ScalarType::CInteger(kind) => Some(kind),
+        ScalarType::F32 => None,
+    }
+}
+
+fn scalar_from_const_integer_kind(kind: CIntegerKind) -> ScalarType {
+    if kind == CIntegerKind::Int(IntSign::Signed) {
+        ScalarType::I32
+    } else {
+        ScalarType::CInteger(kind)
+    }
+}
+
+fn const_integer_signed(ty: ScalarType) -> bool {
+    scalar_integer_kind(ty).is_none_or(CIntegerKind::is_signed)
+}
+
+fn const_integer_bits(ty: ScalarType) -> u8 {
+    scalar_integer_kind(ty)
+        .map(CIntegerKind::bits)
+        .unwrap_or(32)
 }
 
 fn eval_enum_const_binary(op: ast::BinaryOp, lhs: i128, rhs: i128) -> Result<i128, CompileError> {

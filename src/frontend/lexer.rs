@@ -11,7 +11,7 @@ pub struct Token {
 pub enum TokenKind {
     Ident(String),
     ReservedTypeAlias(String),
-    Int(i64),
+    Int(String),
     Float(String),
     String(String),
     Const,
@@ -303,16 +303,17 @@ impl<'a> Lexer<'a> {
             }
         }
 
-        let text = &self.input[start..self.pos];
-        let kind = if is_float || text.contains('.') {
+        let kind = if is_float {
+            let text = &self.input[start..self.pos];
             TokenKind::Float(text.to_string())
         } else {
-            TokenKind::Int(parse_int(text).ok_or_else(|| {
-                CompileError::at(
-                    Span::new(start, self.pos, line, column),
-                    format!("invalid integer literal '{text}'"),
-                )
-            })?)
+            while self.pos < self.bytes.len()
+                && matches!(self.peek_byte(), b'u' | b'U' | b'l' | b'L')
+            {
+                self.bump_byte();
+            }
+            let text = &self.input[start..self.pos];
+            TokenKind::Int(text.to_string())
         };
         Ok(self.token(kind, start, line, column))
     }
@@ -441,14 +442,4 @@ fn is_ident_start(ch: u8) -> bool {
 
 fn is_ident_continue(ch: u8) -> bool {
     is_ident_start(ch) || ch.is_ascii_digit()
-}
-
-fn parse_int(text: &str) -> Option<i64> {
-    if let Some(rest) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-        i64::from_str_radix(rest, 16).ok()
-    } else if text.len() > 1 && text.starts_with('0') {
-        i64::from_str_radix(text, 8).ok()
-    } else {
-        text.parse().ok()
-    }
 }

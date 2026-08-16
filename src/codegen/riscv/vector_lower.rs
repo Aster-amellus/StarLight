@@ -589,7 +589,8 @@ impl LirSlpOperand {
                 let (symbol, index) = indexed_lir_global_const_i32(place)?;
                 (index == lane_index).then_some(Self::Load { symbol })
             }
-            LirOperand::Const(ConstValue::F32(_)) | LirOperand::Move(_) => None,
+            LirOperand::Const(ConstValue::F32(_) | ConstValue::Integer { .. })
+            | LirOperand::Move(_) => None,
         }
     }
 
@@ -1054,9 +1055,9 @@ fn bind_trip_bound(
                 })?;
             Ok(BoundBinding::Reg(machine_vreg(output, lir, "trip-bound")?))
         }
-        Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => Err(CompileError::new(
-            "vector trip bound must be an i32 local or constant",
-        )),
+        Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) | Operand::Move(_) => Err(
+            CompileError::new("vector trip bound must be an i32 local or constant"),
+        ),
     }
 }
 
@@ -1279,9 +1280,9 @@ fn emit_scalar_operand(
                     ))
                 })
         }
-        Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => Err(CompileError::new(
-            "vector scalar splat supports only i32 constants and locals",
-        )),
+        Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) | Operand::Move(_) => Err(
+            CompileError::new("vector scalar splat supports only i32 constants and locals"),
+        ),
     }
 }
 
@@ -1774,7 +1775,7 @@ fn lower_scalar_operand(
                 .copied()
                 .ok_or(RvvKernelLoweringError::MissingScalarBinding { local: *local })
         }
-        Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => {
+        Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) | Operand::Move(_) => {
             Err(RvvKernelLoweringError::UnsupportedScalarOperand)
         }
     }

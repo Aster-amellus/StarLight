@@ -1,6 +1,6 @@
 use starlight_compiler::hir::{
-    CIntegerKind, DataLayout, HirBlockItem, HirExpr, HirExprKind, HirStmt, IntSign, ScalarType,
-    TypeContext, ValueType,
+    CIntegerKind, ConstValue, DataLayout, GlobalInit, HirBlockItem, HirExpr, HirExprKind, HirStmt,
+    IntSign, ScalarType, TypeContext, ValueType,
 };
 use starlight_compiler::{
     CompilerConfig, LanguageProfile, TypeFeature, TypeFeatureSet, build_typed_hir_with_config,
@@ -21,22 +21,49 @@ fn error_string<T>(result: Result<T, starlight_compiler::error::CompileError>) -
 }
 
 fn main_return_expr(source: &str) -> HirExpr {
-    let program = match build_typed_hir_with_config(source, scalar_integer_config()) {
+    function_return_expr(source, "main")
+}
+
+fn function_return_expr(source: &str, name: &str) -> HirExpr {
+    function_return_expr_with_config(source, name, scalar_integer_config())
+}
+
+fn function_return_expr_with_config(source: &str, name: &str, config: CompilerConfig) -> HirExpr {
+    let program = match build_typed_hir_with_config(source, config) {
         Ok(program) => program,
         Err(error) => panic!("{error}"),
     };
     let Some(function) = program.functions.iter().find(|function| {
         matches!(
             program.symbols.get(function.symbol),
-            Some(symbol) if symbol.name == "main"
+            Some(symbol) if symbol.name == name
         )
     }) else {
-        panic!("expected main function");
+        panic!("expected function {name}");
     };
     let Some(HirBlockItem::Stmt(HirStmt::Return(Some(expr)))) = function.body.items.last() else {
         panic!("expected scalar return expression");
     };
     expr.clone()
+}
+
+fn global_words(source: &str, name: &str) -> Vec<u32> {
+    let program = match build_typed_hir_with_config(source, scalar_integer_config()) {
+        Ok(program) => program,
+        Err(error) => panic!("{error}"),
+    };
+    let Some(global) = program.globals.iter().find(|global| {
+        matches!(
+            program.symbols.get(global.symbol),
+            Some(symbol) if symbol.name == name
+        )
+    }) else {
+        panic!("expected global {name}");
+    };
+    let GlobalInit::ConstWords(words) = &global.init else {
+        panic!("expected const global initializer");
+    };
+    words.clone()
 }
 
 #[test]
@@ -183,6 +210,97 @@ fn mixed_signed_unsigned_uses_usual_arithmetic_conversions() {
     assert_eq!(
         expr.ty,
         ValueType::Scalar(ScalarType::CInteger(CIntegerKind::Long(IntSign::Signed)))
+    );
+}
+
+#[test]
+fn integer_literals_select_64_bit_suffix_types_without_truncation() {
+    let expr = function_return_expr(
+        r#"
+        unsigned long long f(void) {
+            return 18446744073709551615ULL;
+        }
+        int main(void) { return 0; }
+    "#,
+        "f",
+    );
+
+    assert_eq!(
+        expr.ty,
+        ValueType::Scalar(ScalarType::CInteger(CIntegerKind::LongLong(
+            IntSign::Unsigned
+        )))
+    );
+    let HirExprKind::Const(ConstValue::Integer { bits, ty }) = expr.kind else {
+        panic!("expected typed integer literal");
+    };
+    assert_eq!(bits, u64::MAX);
+    assert_eq!(
+        ty,
+        ScalarType::CInteger(CIntegerKind::LongLong(IntSign::Unsigned))
+    );
+}
+
+#[test]
+fn oversized_integer_literal_is_rejected() {
+    let error = error_string(build_typed_hir_with_config(
+        "unsigned long long g = 18446744073709551616ULL; int main(void) { return 0; }",
+        scalar_integer_config(),
+    ));
+
+    assert!(error.contains("too large"), "{error}");
+}
+
+#[test]
+fn legacy_integer_literals_keep_old_i64_then_i32_truncation() {
+    let expr = function_return_expr_with_config(
+        "int main() { return 4294967295; }",
+        "main",
+        CompilerConfig::new(),
+    );
+
+    let HirExprKind::Const(ConstValue::I32(value)) = expr.kind else {
+        panic!("expected legacy i32 literal");
+    };
+    assert_eq!(value, -1);
+}
+
+#[test]
+fn signed_negative_constant_extends_when_initialized_as_long() {
+    let words = global_words("long g = -1; int main(void) { return 0; }", "g");
+
+    assert_eq!(words, vec![0xffff_ffff, 0xffff_ffff]);
+}
+
+#[test]
+fn bool_constant_initialization_canonicalizes_nonzero_to_one() {
+    let words = global_words("_Bool g = 256; int main(void) { return 0; }", "g");
+
+    assert_eq!(words, vec![1]);
+}
+
+#[test]
+fn constant_shift_uses_promoted_lhs_type_not_uac() {
+    let expr = function_return_expr(
+        r#"
+        unsigned long f(void) {
+            return 1U << 1L;
+        }
+        int main(void) { return 0; }
+    "#,
+        "f",
+    );
+
+    let HirExprKind::Cast { expr, to } = expr.kind else {
+        panic!("expected cast from shifted unsigned int to unsigned long");
+    };
+    assert_eq!(
+        to,
+        ScalarType::CInteger(CIntegerKind::Long(IntSign::Unsigned))
+    );
+    assert_eq!(
+        expr.ty,
+        ValueType::Scalar(ScalarType::CInteger(CIntegerKind::Int(IntSign::Unsigned)))
     );
 }
 

@@ -299,7 +299,7 @@ pub enum LValueProjection {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
-    Int(i64),
+    Int(String),
     Float(String),
     LValue(LValue),
     Call {

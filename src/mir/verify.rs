@@ -388,6 +388,7 @@ fn operand_type(
 ) -> Result<MirType, CompileError> {
     match operand {
         Operand::Const(ConstValue::I32(_)) => Ok(MirType::I32),
+        Operand::Const(ConstValue::Integer { ty, .. }) => Ok(MirType::from_scalar(*ty)),
         Operand::Const(ConstValue::F32(_)) => Ok(MirType::F32),
         Operand::Copy(place) | Operand::Move(place) => place_type(program, function, place),
     }

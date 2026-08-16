@@ -484,19 +484,18 @@ impl<'a> FunctionBuilder<'a> {
                 expr: inner,
             } => {
                 let value = self.lower_expr(inner)?;
-                if value.ty != ValueType::Scalar(ScalarType::I32) {
-                    return Err(CompileError::new(
-                        "internal error: bitwise not operand must be i32",
-                    ));
-                }
-                let local = self.new_temp(MirType::I32);
+                let Some(ty) = value.ty.scalar() else {
+                    return Err(CompileError::new("bitwise not operand must be scalar"));
+                };
+                let local = self.new_temp(MirType::from_value(value.ty));
+                let mask = ConstValue::Integer { bits: u64::MAX, ty }.cast_to(ty);
                 self.push_statement(Statement::Assign {
                     place: Place::Local(local),
                     rvalue: Rvalue::Binary {
                         op: MirBinaryOp::BitXor,
                         lhs: value.operand,
-                        rhs: Operand::Const(ConstValue::I32(-1)),
-                        ty: ScalarType::I32,
+                        rhs: Operand::Const(mask),
+                        ty,
                     },
                 })?;
                 Ok(self.copy_local(local, expr.ty))
@@ -1349,13 +1348,10 @@ fn bit_mask_i32(width: u8) -> i32 {
 }
 
 fn binary_operand_ty(
-    op: HirBinaryOp,
+    _op: HirBinaryOp,
     lhs: ValueType,
     rhs: ValueType,
 ) -> Result<ScalarType, CompileError> {
-    if op == HirBinaryOp::Rem {
-        return Ok(ScalarType::I32);
-    }
     let lhs = lhs
         .scalar()
         .ok_or_else(|| CompileError::new("binary MIR operand must be scalar"))?;
@@ -1364,8 +1360,12 @@ fn binary_operand_ty(
         .ok_or_else(|| CompileError::new("binary MIR operand must be scalar"))?;
     if lhs == ScalarType::F32 || rhs == ScalarType::F32 {
         Ok(ScalarType::F32)
+    } else if lhs == rhs {
+        Ok(lhs)
     } else {
-        Ok(ScalarType::I32)
+        Err(CompileError::new(
+            "internal error: binary MIR operands were not normalized",
+        ))
     }
 }
 

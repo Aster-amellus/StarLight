@@ -415,7 +415,7 @@ impl<'a> LoweringBuilder<'a> {
                     operand: operand.clone(),
                 })
             }
-            Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => {
+            Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) | Operand::Move(_) => {
                 Err(VectorLoweringRejectReason::UnsupportedOperand { site })
             }
             Operand::Copy(place) => self.lower_copy_operand(site, place, operand),

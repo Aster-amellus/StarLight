@@ -147,7 +147,9 @@ impl RangeState {
     pub fn operand_fact(&self, operand: &Operand) -> IntRangeFact {
         match operand {
             Operand::Const(ConstValue::I32(value)) => IntRangeFact::exact(*value),
-            Operand::Const(ConstValue::F32(_)) => IntRangeFact::Unknown,
+            Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) => {
+                IntRangeFact::Unknown
+            }
             Operand::Copy(place) | Operand::Move(place) => match place.as_ref() {
                 Place::Local(local) if self.local_is_trackable(*local) => self.local_fact(*local),
                 Place::Global(_)
@@ -185,7 +187,9 @@ impl RangeState {
                 | Place::Index { .. }
                 | Place::PointerIndex { .. } => false,
             },
-            Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => false,
+            Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) | Operand::Move(_) => {
+                false
+            }
         }
     }
 
@@ -210,7 +214,9 @@ impl RangeState {
                 | Place::Index { .. }
                 | Place::PointerIndex { .. } => false,
             },
-            Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => false,
+            Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) | Operand::Move(_) => {
+                false
+            }
         }
     }
 
@@ -512,7 +518,7 @@ impl RangeState {
                 | Place::Index { .. }
                 | Place::PointerIndex { .. } => 0,
             },
-            Operand::Const(ConstValue::F32(_)) | Operand::Move(_) => 0,
+            Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) | Operand::Move(_) => 0,
         }
     }
 
@@ -524,7 +530,9 @@ impl RangeState {
             Rvalue::Use(operand @ (Operand::Const(ConstValue::I32(_)) | Operand::Copy(_))) => {
                 self.operand_guaranteed_low_zero_bits(operand)
             }
-            Rvalue::Use(Operand::Const(ConstValue::F32(_)) | Operand::Move(_))
+            Rvalue::Use(
+                Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) | Operand::Move(_),
+            )
             | Rvalue::Unary { .. }
             | Rvalue::Binary { .. }
             | Rvalue::Cast { .. }
