@@ -12,4 +12,16 @@ fi
 elf="$1"
 shift
 
-exec "$QEMU_RISCV64" -L "$RISCV_SYSROOT" "$elf" "$@"
+qemu_args=()
+if [[ -n "${QEMU_RISCV64_CPU:-}" ]]; then
+  qemu_args+=("-cpu" "$QEMU_RISCV64_CPU")
+fi
+if [[ -n "${QEMU_RISCV64_ARGS:-}" ]]; then
+  while IFS= read -r arg; do
+    if [[ -n "$arg" ]]; then
+      qemu_args+=("$arg")
+    fi
+  done <<<"$QEMU_RISCV64_ARGS"
+fi
+
+exec "$QEMU_RISCV64" "${qemu_args[@]}" -L "$RISCV_SYSROOT" "$elf" "$@"

@@ -103,9 +103,9 @@ pub fn emit_program_with_vector_plans(
     }
 
     validate_rvv10_target(target)?;
-    validate_plan_capabilities(target, plans)?;
 
     let mut rejection = None;
+    let mut staged_lowered = 0;
     let mut patched_functions = BTreeMap::new();
     for function in &program.functions {
         let function_plans = plans
@@ -126,7 +126,7 @@ pub fn emit_program_with_vector_plans(
             match patch_machine_function_with_plan(function, &mut candidate, target, plan) {
                 Ok(()) => {
                     output = candidate;
-                    stats.lowered += 1;
+                    staged_lowered += 1;
                     function_lowered += 1;
                 }
                 Err(error) => {
@@ -151,7 +151,7 @@ pub fn emit_program_with_vector_plans(
             match patch_machine_function_with_slp(function, &mut candidate, target, plan) {
                 Ok(()) => {
                     output = candidate;
-                    stats.lowered += 1;
+                    staged_lowered += 1;
                     function_lowered += 1;
                 }
                 Err(error) => {
@@ -167,31 +167,42 @@ pub fn emit_program_with_vector_plans(
         }
     }
 
-    if require_vector && stats.lowered == 0 {
+    if require_vector && staged_lowered == 0 {
         return Err(CompileError::new(format!(
             "vector lowering required but no candidates were emitted: {}",
             rejection.unwrap_or_else(|| "all candidates rejected".to_string())
         )));
     }
 
-    if stats.lowered == 0 {
+    if staged_lowered == 0 {
         return Ok(VectorEmitResult {
             asm: emit_program(program, options)?,
             stats,
         });
     }
 
-    Ok(VectorEmitResult {
-        asm: emit_program_with_lowerer(program, options, |program, function| {
-            if let Some(machine) = patched_functions.remove(&function.symbol.raw()) {
-                Ok(machine)
-            } else {
-                lower_lir_function_to_machine_with_maps(&program.symbols, function)
-                    .map(|output| output.function)
-            }
-        })?,
-        stats,
-    })
+    let vector_asm = emit_program_with_lowerer(program, options, |program, function| {
+        if let Some(machine) = patched_functions.remove(&function.symbol.raw()) {
+            Ok(machine)
+        } else {
+            lower_lir_function_to_machine_with_maps(&program.symbols, function)
+                .map(|output| output.function)
+        }
+    });
+    match vector_asm {
+        Ok(asm) => {
+            stats.lowered = staged_lowered;
+            Ok(VectorEmitResult { asm, stats })
+        }
+        Err(_error) if !require_vector => {
+            stats.rejected += staged_lowered;
+            Ok(VectorEmitResult {
+                asm: emit_program(program, options)?,
+                stats,
+            })
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn validate_loop_vir_plan(
@@ -241,6 +252,7 @@ fn patch_machine_function_with_plan(
 ) -> Result<(), CompileError> {
     validate_patch_target(target)?;
     validate_loop_vir_plan(target, plan)?;
+    validate_loop_plan_capabilities(target, plan)?;
     let binding = bind_plan_to_lir_machine(function, output, plan)?;
     let vector_block = output
         .function
@@ -262,6 +274,7 @@ fn patch_machine_function_with_slp(
 ) -> Result<(), CompileError> {
     validate_patch_target(target)?;
     validate_single_slp_vir_plan(target, plan)?;
+    validate_slp_plan_capabilities(target, plan)?;
     let VirProducer::Slp {
         block,
         first_statement,
@@ -1516,7 +1529,7 @@ pub fn lower_rvv10_kernel_chunk(
     vl: RvvKernelVectorLength,
     name: impl Into<String>,
 ) -> Result<MachineFunction, RvvKernelLoweringError> {
-    validate_rvv10_kernel_target(target, vl)?;
+    validate_rvv10_kernel_target(target, plan, vl)?;
 
     let mut function = MachineFunction::new(plan.function(), name);
     let entry = function.entry;
@@ -1613,14 +1626,12 @@ fn validate_rvv10_target(target: &ExecutableSpec) -> Result<(), CompileError> {
         ));
     }
 
-    for (operation, width, mnemonic) in REQUIRED_RVV_MNEMONICS {
-        require_mnemonic(target, *operation, *width, mnemonic)?;
-    }
     Ok(())
 }
 
 fn validate_rvv10_kernel_target(
     target: &ExecutableSpec,
+    plan: &VectorLoweringPlan,
     vl: RvvKernelVectorLength,
 ) -> Result<(), RvvKernelLoweringError> {
     match target.profile() {
@@ -1647,25 +1658,12 @@ fn validate_rvv10_kernel_target(
     if !target.supports_vector_type(ElementWidth::Bits32, Lmul::One) {
         return Err(RvvKernelLoweringError::UnsupportedVectorType);
     }
-    for (operation, width, _) in REQUIRED_RVV_MNEMONICS {
-        if target.opcode_for(*operation, *width, false).is_none() {
-            return Err(RvvKernelLoweringError::MissingCapability(*operation));
-        }
-    }
-    for operation in [
-        VectorOperation::IntegerAdd,
-        VectorOperation::IntegerSubtract,
-        VectorOperation::IntegerMultiply,
-        VectorOperation::BitwiseAnd,
-        VectorOperation::BitwiseOr,
-        VectorOperation::BitwiseXor,
-    ] {
-        if target
-            .opcode_for(operation, Some(ElementWidth::Bits32), false)
-            .is_none()
-        {
-            return Err(RvvKernelLoweringError::MissingCapability(operation));
-        }
+    let mut requirements = Vec::new();
+    push_vl_requirement(&mut requirements, vl);
+    collect_loop_plan_requirements(plan, &mut requirements);
+    for requirement in requirements {
+        require_rvv_backend_capability(target, requirement)
+            .map_err(|_| RvvKernelLoweringError::MissingCapability(requirement.operation))?;
     }
     Ok(())
 }
@@ -1846,75 +1844,193 @@ fn vreg(reg: MachineVRegId) -> MachineOperand {
     MachineOperand::reg(MachineReg::virt(reg))
 }
 
-fn validate_plan_capabilities(
+fn validate_loop_plan_capabilities(
     target: &ExecutableSpec,
-    plans: &[VectorLoweringPlan],
+    plan: &VectorLoweringPlan,
 ) -> Result<(), CompileError> {
-    for plan in plans {
-        require_mnemonic(
-            target,
-            VectorOperation::ConfigureVectorLength,
-            None,
-            "vsetvli",
-        )?;
-        require_mnemonic(
-            target,
+    let mut requirements = Vec::new();
+    push_requirement(
+        &mut requirements,
+        VectorOperation::ConfigureVectorLength,
+        None,
+        "vsetvli",
+    );
+    collect_loop_plan_requirements(plan, &mut requirements);
+    validate_rvv_backend_requirements(target, &requirements)
+}
+
+fn validate_slp_plan_capabilities(
+    target: &ExecutableSpec,
+    plan: &VirFunctionPlan,
+) -> Result<(), CompileError> {
+    let mut requirements = Vec::new();
+    let lanes = slp_plan_lanes(plan)?;
+    push_vl_requirement(&mut requirements, RvvKernelVectorLength::FixedLanes(lanes));
+    for node in plan.nodes() {
+        match node.kind() {
+            VirNodeKind::SlpUnitStrideLoadI32 { .. } => {
+                push_requirement(
+                    &mut requirements,
+                    VectorOperation::UnitStrideLoad,
+                    Some(ElementWidth::Bits32),
+                    "vle32.v",
+                );
+            }
+            VirNodeKind::ScalarSplatI32 { .. } => {
+                push_requirement(
+                    &mut requirements,
+                    VectorOperation::BroadcastScalar,
+                    Some(ElementWidth::Bits32),
+                    "vmv.v.x",
+                );
+            }
+            VirNodeKind::BinaryI32 { op, .. } => {
+                push_requirement(
+                    &mut requirements,
+                    binary_operation(*op),
+                    Some(ElementWidth::Bits32),
+                    binary_mnemonic(*op),
+                );
+            }
+            VirNodeKind::UnitStrideLoadI32 { .. } => {
+                return Err(CompileError::new(
+                    "SLP capability validation requires SLP load nodes",
+                ));
+            }
+        }
+    }
+    for store in plan.stores() {
+        let VirStoreKind::SlpUnitStrideI32 { .. } = store.kind() else {
+            return Err(CompileError::new(
+                "SLP capability validation requires SLP store nodes",
+            ));
+        };
+        push_requirement(
+            &mut requirements,
             VectorOperation::UnitStrideStore,
             Some(ElementWidth::Bits32),
             "vse32.v",
-        )?;
-        for node in plan.nodes() {
-            match node.kind() {
-                VectorLoweringNodeKind::UnitStrideLoadI32 { .. } => {
-                    require_mnemonic(
-                        target,
-                        VectorOperation::UnitStrideLoad,
-                        Some(ElementWidth::Bits32),
-                        "vle32.v",
-                    )?;
-                }
-                VectorLoweringNodeKind::ScalarSplatI32 { .. } => {
-                    require_mnemonic(
-                        target,
-                        VectorOperation::BroadcastScalar,
-                        Some(ElementWidth::Bits32),
-                        "vmv.v.x",
-                    )?;
-                }
-                VectorLoweringNodeKind::BinaryI32 { op, .. } => {
-                    require_mnemonic(
-                        target,
-                        binary_operation(*op),
-                        Some(ElementWidth::Bits32),
-                        binary_mnemonic(*op),
-                    )?;
-                }
+        );
+    }
+    validate_rvv_backend_requirements(target, &requirements)
+}
+
+fn collect_loop_plan_requirements(
+    plan: &VectorLoweringPlan,
+    requirements: &mut Vec<RvvBackendRequirement>,
+) {
+    for node in plan.nodes() {
+        match node.kind() {
+            VectorLoweringNodeKind::UnitStrideLoadI32 { .. } => {
+                push_requirement(
+                    requirements,
+                    VectorOperation::UnitStrideLoad,
+                    Some(ElementWidth::Bits32),
+                    "vle32.v",
+                );
+            }
+            VectorLoweringNodeKind::ScalarSplatI32 { .. } => {
+                push_requirement(
+                    requirements,
+                    VectorOperation::BroadcastScalar,
+                    Some(ElementWidth::Bits32),
+                    "vmv.v.x",
+                );
+            }
+            VectorLoweringNodeKind::BinaryI32 { op, .. } => {
+                push_requirement(
+                    requirements,
+                    binary_operation(*op),
+                    Some(ElementWidth::Bits32),
+                    binary_mnemonic(*op),
+                );
             }
         }
+    }
+    for _ in plan.stores() {
+        push_requirement(
+            requirements,
+            VectorOperation::UnitStrideStore,
+            Some(ElementWidth::Bits32),
+            "vse32.v",
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RvvBackendRequirement {
+    operation: VectorOperation,
+    width: Option<ElementWidth>,
+    mnemonic: &'static str,
+}
+
+fn push_vl_requirement(requirements: &mut Vec<RvvBackendRequirement>, vl: RvvKernelVectorLength) {
+    match vl {
+        RvvKernelVectorLength::FixedLanes(lanes) if lanes <= 31 => {
+            push_requirement(
+                requirements,
+                VectorOperation::ConfigureVectorLengthImmediate,
+                None,
+                "vsetivli",
+            );
+        }
+        RvvKernelVectorLength::FixedLanes(_) | RvvKernelVectorLength::ScalableFromReg(_) => {
+            push_requirement(
+                requirements,
+                VectorOperation::ConfigureVectorLength,
+                None,
+                "vsetvli",
+            );
+        }
+    }
+}
+
+fn push_requirement(
+    requirements: &mut Vec<RvvBackendRequirement>,
+    operation: VectorOperation,
+    width: Option<ElementWidth>,
+    mnemonic: &'static str,
+) {
+    let requirement = RvvBackendRequirement {
+        operation,
+        width,
+        mnemonic,
+    };
+    if !requirements.contains(&requirement) {
+        requirements.push(requirement);
+    }
+}
+
+fn validate_rvv_backend_requirements(
+    target: &ExecutableSpec,
+    requirements: &[RvvBackendRequirement],
+) -> Result<(), CompileError> {
+    for requirement in requirements {
+        require_rvv_backend_capability(target, *requirement)?;
     }
     Ok(())
 }
 
-fn require_mnemonic(
+fn require_rvv_backend_capability(
     target: &ExecutableSpec,
-    operation: VectorOperation,
-    width: Option<ElementWidth>,
-    expected: &str,
+    requirement: RvvBackendRequirement,
 ) -> Result<(), CompileError> {
-    let Some(opcode) = target.opcode_for(operation, width, false) else {
+    let Some(opcode) = target.opcode_for(requirement.operation, requirement.width, false) else {
         return Err(CompileError::new(format!(
-            "target lacks required vector operation {operation:?}"
+            "target lacks required vector operation {:?}",
+            requirement.operation
         )));
     };
     let OpcodeEncoding::Mnemonic(encoding) = &opcode.encoding else {
         return Err(CompileError::new(format!(
-            "target operation {operation:?} is not a mnemonic encoding"
+            "RVV backend adapter requires mnemonic encoding for {:?}",
+            requirement.operation
         )));
     };
-    if encoding.mnemonic != expected {
+    if encoding.mnemonic != requirement.mnemonic {
         return Err(CompileError::new(format!(
-            "target operation {operation:?} maps to '{}', expected '{expected}'",
-            encoding.mnemonic
+            "RVV backend adapter maps {:?} to '{}', expected '{}'",
+            requirement.operation, encoding.mnemonic, requirement.mnemonic
         )));
     }
     Ok(())
@@ -1941,27 +2057,3 @@ fn binary_mnemonic(op: VectorBinaryOp) -> &'static str {
         VectorBinaryOp::BitXor => "vxor.vv",
     }
 }
-
-const REQUIRED_RVV_MNEMONICS: &[(VectorOperation, Option<ElementWidth>, &str)] = &[
-    (VectorOperation::ConfigureVectorLength, None, "vsetvli"),
-    (
-        VectorOperation::ConfigureVectorLengthImmediate,
-        None,
-        "vsetivli",
-    ),
-    (
-        VectorOperation::BroadcastScalar,
-        Some(ElementWidth::Bits32),
-        "vmv.v.x",
-    ),
-    (
-        VectorOperation::UnitStrideLoad,
-        Some(ElementWidth::Bits32),
-        "vle32.v",
-    ),
-    (
-        VectorOperation::UnitStrideStore,
-        Some(ElementWidth::Bits32),
-        "vse32.v",
-    ),
-];

@@ -12,6 +12,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from decimal import Decimal
 from pathlib import Path
 
 
@@ -511,7 +512,9 @@ class RunnerMeasurementTests(unittest.TestCase):
         self._tool(
             self.compiler,
             """
-            import pathlib, sys
+            import os, pathlib, sys
+            if 'FAKE_COMPILER_ARGV' in os.environ:
+                pathlib.Path(os.environ['FAKE_COMPILER_ARGV']).write_text('\\0'.join(sys.argv))
             output = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
             output.write_text('.text\\n.globl main\\nmain:\\n  li a0, 0\\n  ret\\n')
             """,
@@ -533,9 +536,12 @@ class RunnerMeasurementTests(unittest.TestCase):
         self._tool(
             self.qemu,
             """
-            import sys
+            import os, pathlib, sys
             if '--version' in sys.argv:
                 print('fake qemu 8.2')
+                raise SystemExit(0)
+            if 'FAKE_QEMU_ARGV' in os.environ:
+                pathlib.Path(os.environ['FAKE_QEMU_ARGV']).write_text('\\0'.join(sys.argv))
             """,
         )
         for name in ("size", "nm", "objdump"):
@@ -600,6 +606,8 @@ class RunnerMeasurementTests(unittest.TestCase):
         compile_lines = (output / "compile-times.tsv").read_text(encoding="utf-8").splitlines()
         self.assertEqual("case\tstatus\telapsed_ns\telapsed_sec", compile_lines[0])
         self.assertRegex(compile_lines[1], r"^00_main\tPASS\t[1-9][0-9]*\t0\.[0-9]{9}$")
+        _, _, elapsed_ns, elapsed_sec = compile_lines[1].split("\t")
+        self.assertEqual(Decimal(elapsed_ns) / Decimal("1000000000"), Decimal(elapsed_sec))
         toolchain = (output / "toolchain.txt").read_text(encoding="utf-8")
         for field in (
             "git_head=", "git_status_short=", "compiler_sha256=", "riscv_gcc_sha256=",
@@ -625,6 +633,55 @@ class RunnerMeasurementTests(unittest.TestCase):
         self.assertEqual(2, second.returncode)
         self.assertIn("refusing to overwrite", second.stderr)
         self.assertEqual(original, (output / "summary.tsv").read_bytes())
+
+    def test_bench_uses_structured_compiler_and_qemu_args(self) -> None:
+        output = self.root / "rvv-result"
+        compiler_argv = self.root / "compiler.argv"
+        qemu_argv = self.root / "qemu.argv"
+        env = self.runner_env()
+        env.update(
+            {
+                "FAKE_COMPILER_ARGV": str(compiler_argv),
+                "FAKE_QEMU_ARGV": str(qemu_argv),
+                "STARLIGHT_OPT": "",
+                "STARLIGHT_COMPILER_ARGS": "-O1\n--target\nrvv10-scalable:128\n--require-vector",
+                "RISCV_MARCH": "rv64gcv",
+                "QEMU_RISCV64_CPU": "rv64,v=true,vlen=128,elen=64",
+                "QEMU_RISCV64_ARGS": "-singlestep",
+            }
+        )
+        result = subprocess.run(
+            ["bash", str(ROOT / "scripts" / "docker-runner.sh"), "bench", str(self.cases), str(output)],
+            cwd=ROOT,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+
+        compiler_args = compiler_argv.read_text(encoding="utf-8").split("\0")
+        self.assertIn("-O1", compiler_args)
+        self.assertIn("--target", compiler_args)
+        self.assertIn("rvv10-scalable:128", compiler_args)
+        self.assertIn("--require-vector", compiler_args)
+        self.assertNotIn("-O1 --target rvv10-scalable:128 --require-vector", compiler_args)
+
+        qemu_args = qemu_argv.read_text(encoding="utf-8").split("\0")
+        self.assertIn("-cpu", qemu_args)
+        self.assertIn("rv64,v=true,vlen=128,elen=64", qemu_args)
+        self.assertIn("-singlestep", qemu_args)
+        self.assertLess(qemu_args.index("-cpu"), qemu_args.index("-L"))
+        self.assertLess(qemu_args.index("-singlestep"), qemu_args.index("-L"))
+
+        toolchain = (output / "toolchain.txt").read_text(encoding="utf-8")
+        self.assertIn("march=rv64gcv\n", toolchain)
+        self.assertIn("qemu_cpu=rv64,v=true,vlen=128,elen=64\n", toolchain)
+        self.assertIn("qemu_args=-singlestep\n", toolchain)
+        self.assertIn(
+            "starlight_compiler_args=-O1 --target rvv10-scalable:128 --require-vector\n",
+            toolchain,
+        )
 
     def test_compile_failure_is_still_recorded_as_compiler_process_time(self) -> None:
         failing = self.tools / "failing-compiler"

@@ -18,6 +18,11 @@ sha256_file() {
   sha256sum "$1" | awk '{print $1}'
 }
 
+seconds_from_ns() {
+  local elapsed_ns="$1"
+  awk -v ns="$elapsed_ns" 'BEGIN { printf "%.9f", ns / 1000000000 }'
+}
+
 repo_relative_path() {
   local path="$1"
   if [[ "$path" == "$ROOT"/* ]]; then
@@ -53,9 +58,9 @@ run_all_suite() {
   elapsed_ns=$((end_ns - start_ns))
 
   if [[ "$status" -eq 0 ]]; then
-    printf 'PASS\t%s\t%s\t%.3f\tstatus=0\n' "$name" "$out_path" "$(awk -v ns="$elapsed_ns" 'BEGIN { print ns / 1000000000 }')" | tee -a "$summary"
+    printf 'PASS\t%s\t%s\t%s\tstatus=0\n' "$name" "$out_path" "$(seconds_from_ns "$elapsed_ns")" | tee -a "$summary"
   else
-    printf 'FAIL\t%s\t%s\t%.3f\tstatus=%s\n' "$name" "$out_path" "$(awk -v ns="$elapsed_ns" 'BEGIN { print ns / 1000000000 }')" "$status" | tee -a "$summary"
+    printf 'FAIL\t%s\t%s\t%s\tstatus=%s\n' "$name" "$out_path" "$(seconds_from_ns "$elapsed_ns")" "$status" | tee -a "$summary"
   fi
 
   return "$status"
@@ -96,6 +101,9 @@ compiler_opt_args() {
   local default_opt="${1:-}"
   local opt="${STARLIGHT_OPT-$default_opt}"
 
+  if [[ -n "${STARLIGHT_COMPILER_ARGS:-}" ]]; then
+    printf '%s\n' "$STARLIGHT_COMPILER_ARGS" | sed '/^$/d'
+  fi
   if [[ -n "$opt" ]]; then
     printf '%s\n' "$opt"
   fi
@@ -104,8 +112,13 @@ compiler_opt_args() {
 compiler_opt_label() {
   local default_opt="${1:-}"
   local opt="${STARLIGHT_OPT-$default_opt}"
+  local structured="${STARLIGHT_COMPILER_ARGS:-}"
 
-  if [[ -n "$opt" ]]; then
+  if [[ -n "$structured" && -n "$opt" ]]; then
+    printf '%s+%s\n' "$(printf '%s' "$structured" | tr '\n' ' ' | sed 's/[[:space:]]*$//')" "$opt"
+  elif [[ -n "$structured" ]]; then
+    printf '%s\n' "$(printf '%s' "$structured" | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+  elif [[ -n "$opt" ]]; then
     printf '%s\n' "$opt"
   else
     printf 'none\n'
@@ -279,12 +292,15 @@ write_toolchain_report() {
     printf 'riscv_gcc_version=%s\n' "$("$RISCV_GCC" --version | sed -n '1p')"
     printf 'riscv_gcc_sha256=%s\n' "$(sha256_file "$RISCV_GCC")"
     printf 'qemu_path=%s\n' "$QEMU_RISCV64"
+    printf 'qemu_cpu=%s\n' "${QEMU_RISCV64_CPU:-}"
+    printf 'qemu_args=%s\n' "$(printf '%s' "${QEMU_RISCV64_ARGS:-}" | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
     printf 'qemu_version=%s\n' "$("$QEMU_RISCV64" --version | sed -n '1p')"
     printf 'qemu_sha256=%s\n' "$(sha256_file "$QEMU_RISCV64")"
     printf 'runtime_archive_path=%s\n' "$runtime_archive"
     printf 'runtime_archive_sha256=%s\n' "$(sha256_file "$runtime_archive")"
     printf 'docker_image_id=%s\n' "${STARLIGHT_DOCKER_IMAGE_ID:-host}"
     printf 'starlight_opt=%s\n' "$(compiler_opt_label "$default_opt")"
+    printf 'starlight_compiler_args=%s\n' "$(printf '%s' "${STARLIGHT_COMPILER_ARGS:-}" | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
     printf 'march=%s\n' "$RISCV_MARCH"
     printf 'mabi=%s\n' "$RISCV_MABI"
   } >"$out_root/toolchain.txt"
@@ -826,11 +842,11 @@ run_compiler_timed() {
   fi
   if [[ "$status" -eq 0 ]]; then
     printf '%s\tPASS\t%s\t%.9f\n' \
-      "$case_name" "$elapsed_ns" "$(awk -v ns="$elapsed_ns" 'BEGIN { print ns / 1000000000 }')" \
+      "$case_name" "$elapsed_ns" "$(seconds_from_ns "$elapsed_ns")" \
       >>"$report"
   else
     printf '%s\tFAIL\t%s\t%.9f\n' \
-      "$case_name" "$elapsed_ns" "$(awk -v ns="$elapsed_ns" 'BEGIN { print ns / 1000000000 }')" \
+      "$case_name" "$elapsed_ns" "$(seconds_from_ns "$elapsed_ns")" \
       >>"$report"
   fi
   return "$status"

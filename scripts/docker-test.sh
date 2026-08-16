@@ -117,8 +117,14 @@ for var in \
   BENCH_CASES \
   BENCH_SKIP_CASES \
   TIMEOUT \
+  STARLIGHT_OPT \
+  STARLIGHT_COMPILER_ARGS \
   GCC_OPT \
-  GCC_OPTS
+  GCC_OPTS \
+  RISCV_MARCH \
+  RISCV_MABI \
+  QEMU_RISCV64_CPU \
+  QEMU_RISCV64_ARGS
 do
   if [[ -n "${!var+x}" ]]; then
     run_args+=(-e "$var=${!var}")

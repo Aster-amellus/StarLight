@@ -10,6 +10,7 @@ use starlight_compiler::codegen::riscv::vector_lower::{
     emit_program_with_vector_plans, lower_rvv10_kernel_chunk,
 };
 use starlight_compiler::codegen::target::BuiltinProfile;
+use starlight_compiler::codegen::vector::{OpcodeEncoding, VectorOperation};
 use starlight_compiler::collection::Arena;
 use starlight_compiler::hir::symbol::SymbolTable;
 use starlight_compiler::hir::{ConstValue, FunctionSig, HirType, ParamSig, ScalarType, SymbolId};
@@ -193,6 +194,80 @@ int main() {
 }
 
 #[test]
+fn partial_rvv_target_without_unused_vsetivli_still_patches_loop() {
+    let target = executable_without_vector_operations(
+        BuiltinProfile::Rvv10Scalable {
+            minimum_vector_bits: 128,
+        },
+        &[VectorOperation::ConfigureVectorLengthImmediate],
+    );
+    let asm = compile_vector_source_with_executable_target(target, true);
+    assert!(asm.contains("\tvsetvli "), "{asm}");
+    assert!(asm.contains("\tvle32.v "), "{asm}");
+    assert!(asm.contains("\tvmv.v.x "), "{asm}");
+    assert!(asm.contains("\tvadd.vv "), "{asm}");
+    assert!(asm.contains("\tvse32.v "), "{asm}");
+}
+
+#[test]
+fn partial_rvv_target_missing_required_broadcast_fails_closed() {
+    let target = executable_without_vector_operations(
+        BuiltinProfile::Rvv10Scalable {
+            minimum_vector_bits: 128,
+        },
+        &[VectorOperation::BroadcastScalar],
+    );
+    let config = CompilerConfig::default()
+        .with_compile_options(CompileOptions { optimize: true })
+        .with_executable_target(target)
+        .with_require_vector(true);
+    let error = compile_to_asm_with_config(vector_source(), config)
+        .expect_err("missing required RVV broadcast must fail under --require-vector");
+    let message = error.to_string();
+    assert!(message.contains("no candidates were emitted"), "{message}");
+    assert!(
+        message.contains("MissingCapability(BroadcastScalar)"),
+        "{message}"
+    );
+}
+
+#[test]
+fn partial_rvv_target_with_unsupported_backend_mnemonic_fails_closed() {
+    let target = executable_with_vector_operation_mnemonic(
+        BuiltinProfile::Rvv10Scalable {
+            minimum_vector_bits: 128,
+        },
+        VectorOperation::BroadcastScalar,
+        "custom.vmv",
+    );
+    let config = CompilerConfig::default()
+        .with_compile_options(CompileOptions { optimize: true })
+        .with_executable_target(target)
+        .with_require_vector(true);
+    let error = compile_to_asm_with_config(vector_source(), config)
+        .expect_err("unsupported RVV backend mnemonic must fail under --require-vector");
+    let message = error.to_string();
+    assert!(message.contains("no candidates were emitted"), "{message}");
+    assert!(
+        message.contains("RVV backend adapter maps BroadcastScalar to 'custom.vmv'"),
+        "{message}"
+    );
+}
+
+#[test]
+fn optional_partial_rvv_target_missing_required_opcode_falls_back_to_scalar() {
+    let target = executable_without_vector_operations(
+        BuiltinProfile::Rvv10Scalable {
+            minimum_vector_bits: 128,
+        },
+        &[VectorOperation::BroadcastScalar],
+    );
+    let asm = compile_vector_source_with_executable_target(target, false);
+    assert!(!asm.contains("\tvle32.v "), "{asm}");
+    assert!(!asm.contains("\tvse32.v "), "{asm}");
+}
+
+#[test]
 fn source_rvv_target_auto_patches_straight_line_slp() {
     let asm = compile_slp_source(
         BuiltinProfile::Rvv10Fixed { vector_bits: 128 },
@@ -300,7 +375,28 @@ fn require_vector_reports_per_candidate_cost_rejection() {
 }
 
 fn compile_vector_source(target: BuiltinProfile) -> String {
-    let source = r#"
+    let config = CompilerConfig::default()
+        .with_compile_options(CompileOptions { optimize: true })
+        .with_builtin_target(target)
+        .with_require_vector(true);
+    compile_to_asm_with_config(vector_source(), config)
+        .unwrap_or_else(|error| panic!("vector source compile failed: {error}"))
+}
+
+fn compile_vector_source_with_executable_target(
+    target: starlight_compiler::ExecutableSpec,
+    require_vector: bool,
+) -> String {
+    let config = CompilerConfig::default()
+        .with_compile_options(CompileOptions { optimize: true })
+        .with_executable_target(target)
+        .with_require_vector(require_vector);
+    compile_to_asm_with_config(vector_source(), config)
+        .unwrap_or_else(|error| panic!("vector source compile failed: {error}"))
+}
+
+fn vector_source() -> &'static str {
+    r#"
 int a[37];
 int b[37];
 int c[37];
@@ -313,13 +409,50 @@ int main() {
   }
   return c[36];
 }
-"#;
-    let config = CompilerConfig::default()
-        .with_compile_options(CompileOptions { optimize: true })
-        .with_builtin_target(target)
-        .with_require_vector(true);
-    compile_to_asm_with_config(source, config)
-        .unwrap_or_else(|error| panic!("vector source compile failed: {error}"))
+"#
+}
+
+fn executable_without_vector_operations(
+    profile: BuiltinProfile,
+    excluded: &[VectorOperation],
+) -> starlight_compiler::ExecutableSpec {
+    let mut draft = profile.draft();
+    let opcodes = draft
+        .opcodes
+        .take()
+        .unwrap_or_else(|| panic!("built-in vector profile must define opcodes"));
+    draft.opcodes = Some(
+        opcodes
+            .into_iter()
+            .filter(|opcode| !excluded.contains(&opcode.operation))
+            .collect(),
+    );
+    draft
+        .validate()
+        .unwrap_or_else(|error| panic!("partial RVV target validation failed: {error}"))
+}
+
+fn executable_with_vector_operation_mnemonic(
+    profile: BuiltinProfile,
+    operation: VectorOperation,
+    mnemonic: &str,
+) -> starlight_compiler::ExecutableSpec {
+    let mut draft = profile.draft();
+    let Some(opcodes) = &mut draft.opcodes else {
+        panic!("built-in vector profile must define opcodes");
+    };
+    for opcode in opcodes
+        .iter_mut()
+        .filter(|opcode| opcode.operation == operation)
+    {
+        let OpcodeEncoding::Mnemonic(encoding) = &mut opcode.encoding else {
+            panic!("built-in RVV opcode must use mnemonic encoding");
+        };
+        encoding.mnemonic = mnemonic.to_string();
+    }
+    draft
+        .validate()
+        .unwrap_or_else(|error| panic!("custom RVV mnemonic target validation failed: {error}"))
 }
 
 fn compile_slp_source(
