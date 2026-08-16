@@ -42,6 +42,12 @@ class FuzzRunnerTests(unittest.TestCase):
                 if "VERIFY" in text:
                     print("verifier failed on synthetic input", file=sys.stderr)
                     sys.exit(1)
+                if "typedef int I" in text and "--common-c-features" not in args:
+                    print("typedef declaration requires CommonC feature 'typedefs'", file=sys.stderr)
+                    sys.exit(1)
+                if text.count("case 1:") > 1:
+                    print("duplicate case value 1", file=sys.stderr)
+                    sys.exit(1)
                 if "O1_DIFF" in text:
                     output.write_text("optimized\\n" if "-O1" in args else "baseline\\n", encoding="utf-8")
                 else:
@@ -844,6 +850,71 @@ class FuzzRunnerTests(unittest.TestCase):
         self.assertEqual("PASS", rows[1]["status"])
         self.assertEqual("reduce", rows[1]["mode"])
 
+    def test_reducer_smoke_passes_only_after_real_predicate_backed_reduction(self) -> None:
+        creduce = self.root / "fake-creduce.py"
+        marker = self.root / "reducer-smoke-marker.txt"
+        creduce.write_text(
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env python3
+                import shutil
+                import subprocess
+                import sys
+                import tempfile
+                from pathlib import Path
+
+                predicate = Path(sys.argv[1]).resolve()
+                source = Path(sys.argv[2]).resolve()
+                with tempfile.TemporaryDirectory(dir=source.parent) as temp:
+                    temp_source = Path(temp) / source.name
+                    shutil.copy2(source, temp_source)
+                    completed = subprocess.run([str(predicate)], cwd=temp, check=False)
+                if completed.returncode != 0:
+                    sys.exit(completed.returncode)
+                Path({str(marker)!r}).write_text("predicate preserved failure\\n", encoding="utf-8")
+                sys.exit(0)
+                """
+            ),
+            encoding="utf-8",
+        )
+        creduce.chmod(0o755)
+        source = self.write_case("reducer_smoke.c", "typedef int I;\nint main(){ I value = 1; return value; }\n")
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "weekly",
+                    "generator": "manual",
+                    "case": str(source),
+                    "seed": "",
+                    "profile": "common-c",
+                    "features": "",
+                    "modes": "hir,reduce,reducer-smoke",
+                    "expect": "accept",
+                    "options": "",
+                }
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+            env={"CREDUCE": str(creduce)},
+        )
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertTrue(marker.is_file())
+        rows = self.rows(out)
+        self.assertEqual(1, len(rows))
+        self.assertEqual("reducer-smoke", rows[0]["mode"])
+        self.assertEqual("PASS", rows[0]["status"])
+        self.assertEqual("unsupported-syntax", rows[0]["class"])
+
     def test_weekly_manifest_contains_deterministic_reducer_smoke(self) -> None:
         manifest = ROOT / "fuzz" / "manifests" / "weekly.tsv"
         with manifest.open(newline="", encoding="utf-8") as handle:
@@ -858,6 +929,27 @@ class FuzzRunnerTests(unittest.TestCase):
             ),
             "weekly manifest must include a deterministic reducer-smoke failure",
         )
+
+    def test_checked_in_weekly_manifest_succeeds_when_reducer_smoke_creduce_is_missing(self) -> None:
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(ROOT / "fuzz" / "manifests" / "weekly.tsv"),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+            env={"CSMITH": "definitely-missing-csmith", "CREDUCE": "definitely-missing-creduce"},
+        )
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        rows = self.rows(out)
+        reducer_rows = [row for row in rows if row["mode"] == "reducer-smoke"]
+        self.assertEqual(1, len(reducer_rows))
+        self.assertEqual("SKIP", reducer_rows[0]["status"])
+        self.assertEqual("missing-tool", reducer_rows[0]["class"])
 
     def test_checked_in_weekly_manifest_parses_missing_optional_cells(self) -> None:
         compiler = self.root / "weekly-compiler.py"
@@ -896,10 +988,10 @@ class FuzzRunnerTests(unittest.TestCase):
             env={"CSMITH": "definitely-missing-csmith", "CREDUCE": str(creduce)},
         )
 
-        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertEqual(0, result.returncode, result.stderr)
         self.assertNotIn("Traceback", result.stderr)
         rows = self.rows(out)
-        self.assertEqual(["generate", "hir", "hir", "reduce"], [row["mode"] for row in rows])
+        self.assertEqual(["generate", "hir", "reducer-smoke"], [row["mode"] for row in rows])
         self.assertEqual("PASS", rows[-1]["status"])
 
 

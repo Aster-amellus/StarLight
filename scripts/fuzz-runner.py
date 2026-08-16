@@ -604,12 +604,35 @@ def run_nightly_or_weekly(
         return False
     shutil.copy2(bundle.primary, artifact / "input.c")
 
+    is_reducer_smoke = "reducer-smoke" in case.modes
+
     if "differential" in case.modes:
         result = run_differential(compiler, case, bundle, artifact, timeout)
         mode = "differential"
     else:
         result = compile_mode(compiler, case, bundle.primary, artifact, "hir", optimize=False, timeout=timeout)
         mode = "hir"
+    if is_reducer_smoke:
+        if result.status != "FAIL":
+            append_summary(summary, row_for(case, "reducer-smoke", "FAIL", "missing-trigger", artifact))
+            return False
+        write_text(
+            artifact / "reducer-smoke-trigger.txt",
+            f"mode={mode}\nclass={result.failure_class}\n",
+        )
+        if reduce_failures and "reduce" in case.modes:
+            reduce_result = run_reducer(compiler, case, bundle.primary, artifact, result.failure_class, timeout)
+            if reduce_result.status == "PASS":
+                append_summary(summary, row_for(case, "reducer-smoke", "PASS", result.failure_class, artifact))
+                return True
+            append_summary(
+                summary,
+                row_for(case, "reducer-smoke", reduce_result.status, reduce_result.failure_class, artifact),
+            )
+            return reduce_result.status == "SKIP"
+        append_summary(summary, row_for(case, "reducer-smoke", "FAIL", "reducer-disabled", artifact))
+        return False
+
     status, failure_class = expected_result(case, result)
     append_summary(summary, row_for(case, mode, status, failure_class, artifact))
     if status == "FAIL" and reduce_failures and "reduce" in case.modes:
