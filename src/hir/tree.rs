@@ -49,6 +49,7 @@ pub struct HirGlobal {
 pub enum GlobalInit {
     Zero,
     ConstWords(Vec<u32>),
+    ConstBytes(Vec<u8>),
 }
 
 #[derive(Debug, Clone, PartialEq)]

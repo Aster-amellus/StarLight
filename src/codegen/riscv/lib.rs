@@ -790,7 +790,12 @@ fn emit_globals(
             out.push(format!("\t.globl {name}"));
             out.push(format!(
                 "\t.p2align {}",
-                if global_align(bytes) == 8 { 3 } else { 2 }
+                match global_align(global) {
+                    8 => 3,
+                    4 => 2,
+                    2 => 1,
+                    _ => 0,
+                }
             ));
             if emit_local_aliases {
                 let address = layout.get(global.symbol).ok_or_else(|| {
@@ -817,26 +822,35 @@ fn emit_const_globals(
 
     if !program.globals.iter().any(|global| {
         global.compiler_internal == compiler_internal
-            && matches!(global.init, GlobalInit::ConstWords(_))
+            && matches!(
+                global.init,
+                GlobalInit::ConstWords(_) | GlobalInit::ConstBytes(_)
+            )
     }) {
         return Ok(());
     }
     out.push(section.to_string());
     for global in &program.globals {
-        let GlobalInit::ConstWords(words) = &global.init else {
-            continue;
+        let init = match &global.init {
+            GlobalInit::ConstWords(words) => EitherConstInit::Words(words),
+            GlobalInit::ConstBytes(bytes) => EitherConstInit::Bytes(bytes),
+            GlobalInit::Zero => continue,
         };
         if global.compiler_internal != compiler_internal {
             continue;
-        }
+        };
         let name = symbol_name(program, global.symbol)?;
-        let bytes = global_bytes(global);
         if !compiler_internal {
             out.push(format!("\t.globl {name}"));
         }
         out.push(format!(
             "\t.p2align {}",
-            if global_align(bytes) == 8 { 3 } else { 2 }
+            match global_align(global) {
+                8 => 3,
+                4 => 2,
+                2 => 1,
+                _ => 0,
+            }
         ));
         if emit_local_aliases {
             let address = layout.get(global.symbol).ok_or_else(|| {
@@ -845,9 +859,17 @@ fn emit_const_globals(
             out.push(format!("{}:", address.local_label));
         }
         out.push(format!("{name}:"));
-        asm::emit_const_words(out, words);
+        match init {
+            EitherConstInit::Words(words) => asm::emit_const_words(out, words),
+            EitherConstInit::Bytes(bytes) => asm::emit_const_bytes(out, bytes),
+        }
     }
     Ok(())
+}
+
+enum EitherConstInit<'a> {
+    Words(&'a [u32]),
+    Bytes(&'a [u8]),
 }
 
 fn symbol_name(

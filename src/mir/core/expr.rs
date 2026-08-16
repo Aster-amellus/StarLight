@@ -519,9 +519,7 @@ pub fn fold_unary_const(op: MirUnaryOp, value: ConstValue, ty: ScalarType) -> Op
     match (op, ty) {
         (MirUnaryOp::Pos, _) => Some(value),
         (MirUnaryOp::Neg, ScalarType::I32) => Some(ConstValue::I32(value.to_i32().wrapping_neg())),
-        (MirUnaryOp::Neg, ScalarType::CInteger(_)) => {
-            Some(ConstValue::I32(value.to_i32().wrapping_neg()))
-        }
+        (MirUnaryOp::Neg, ScalarType::CInteger(_)) => None,
         (MirUnaryOp::Neg, ScalarType::F32) => Some(ConstValue::F32((-value.to_f32()).to_bits())),
         (MirUnaryOp::Not, _) => Some(ConstValue::I32(i32::from(!value.is_true()))),
     }
@@ -533,6 +531,9 @@ pub fn fold_binary_const(
     rhs: ConstValue,
     ty: ScalarType,
 ) -> Option<ConstValue> {
+    if matches!(ty, ScalarType::CInteger(_)) {
+        return None;
+    }
     let use_float = ty == ScalarType::F32;
     match op {
         MirBinaryOp::Or => Some(ConstValue::I32(i32::from(lhs.is_true() || rhs.is_true()))),

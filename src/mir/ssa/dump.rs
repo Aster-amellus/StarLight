@@ -2,7 +2,9 @@ use std::fmt::Write;
 
 use crate::hir::symbol::SymbolId;
 use crate::hir::tree::GlobalInit;
-use crate::mir::core::text::{binary_op_text, dump_words, local_kind_text, unary_op_text};
+use crate::mir::core::text::{
+    binary_op_text, dump_bytes, dump_words, local_kind_text, unary_op_text,
+};
 use crate::mir::{LocalId, MirGlobal};
 
 use super::tree::{
@@ -54,6 +56,10 @@ fn dump_global(program: &MirSsaProgram, global: &MirGlobal, out: &mut String) {
         GlobalInit::ConstWords(words) => {
             out.push_str(" = ");
             dump_words(symbol, words, out);
+        }
+        GlobalInit::ConstBytes(bytes) => {
+            out.push_str(" = ");
+            dump_bytes(bytes, out);
         }
     }
     out.push('\n');

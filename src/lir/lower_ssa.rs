@@ -29,6 +29,7 @@ pub fn lower_mir_ssa_to_lir(program: &MirSsaProgram) -> Result<LirProgram, Compi
                 init: match &global.init {
                     GlobalInit::Zero => GlobalInit::Zero,
                     GlobalInit::ConstWords(words) => GlobalInit::ConstWords(words.clone()),
+                    GlobalInit::ConstBytes(bytes) => GlobalInit::ConstBytes(bytes.clone()),
                 },
                 compiler_internal: global.compiler_internal,
             })
@@ -582,8 +583,7 @@ fn phi_copy_statement(dst: VRegId, src: VRegId) -> LirStatement {
 fn zero_value(ty: MirType) -> ConstValue {
     match ty {
         MirType::F32 => ConstValue::F32(0.0f32.to_bits()),
-        MirType::Void | MirType::I32 | MirType::CInteger(_) | MirType::Pointer { .. } => {
-            ConstValue::I32(0)
-        }
+        MirType::CInteger(kind) => ConstValue::zero(crate::hir::ScalarType::CInteger(kind)),
+        MirType::Void | MirType::I32 | MirType::Pointer { .. } => ConstValue::I32(0),
     }
 }

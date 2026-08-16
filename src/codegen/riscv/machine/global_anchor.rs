@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::codegen::riscv::asm::align_to;
 use crate::hir::symbol::SymbolId;
 use crate::hir::tree::GlobalInit;
+use crate::hir::types::ScalarType;
 use crate::lir::LirGlobal;
+use crate::mir::MirType;
 
 use super::cfg::MachineCfgFacts;
 use super::loop_info::MachineLoopInfo;
@@ -81,7 +83,7 @@ impl GlobalAddressLayout {
                 continue;
             }
             let bytes = global_bytes(global);
-            let align = global_align(bytes);
+            let align = global_align(global);
             let offset = align_to(next_offset, align);
             self.entries.insert(
                 global.symbol.raw(),
@@ -99,22 +101,58 @@ impl GlobalAddressLayout {
 }
 
 pub fn global_bytes(global: &LirGlobal) -> i64 {
+    let element_bytes = global
+        .object
+        .as_ref()
+        .map(|object| object.element.storage_bytes() as i64)
+        .unwrap_or_else(|| mir_type_storage_bytes(global.ty));
     global
         .object
         .as_ref()
-        .map(|object| object.element_count() as i64 * 4)
-        .unwrap_or(4)
+        .map(|object| object.element_count() as i64 * element_bytes)
+        .unwrap_or(element_bytes)
 }
 
-pub fn global_align(bytes: i64) -> i64 {
-    if bytes >= 8 { 8 } else { 4 }
+pub fn global_align(global: &LirGlobal) -> i64 {
+    if let Some(object) = &global.object {
+        if matches!(object.element, ScalarType::CInteger(_)) {
+            return scalar_align(object.element);
+        }
+        return legacy_global_align(global_bytes(global));
+    }
+    match global.ty {
+        MirType::CInteger(kind) => scalar_align(ScalarType::CInteger(kind)),
+        _ => legacy_global_align(global_bytes(global)),
+    }
 }
 
 fn global_section(global: &LirGlobal) -> GlobalSection {
     match (&global.init, global.compiler_internal) {
-        (GlobalInit::ConstWords(_), true) => GlobalSection::Rodata,
-        (GlobalInit::ConstWords(_), false) => GlobalSection::Data,
+        (GlobalInit::ConstWords(_) | GlobalInit::ConstBytes(_), true) => GlobalSection::Rodata,
+        (GlobalInit::ConstWords(_) | GlobalInit::ConstBytes(_), false) => GlobalSection::Data,
         (GlobalInit::Zero, _) => GlobalSection::Bss,
+    }
+}
+
+fn scalar_align(ty: ScalarType) -> i64 {
+    match ty.storage_bytes() {
+        0 | 1 => 1,
+        2 => 2,
+        3 | 4 => 4,
+        _ => 8,
+    }
+}
+
+fn legacy_global_align(bytes: i64) -> i64 {
+    if bytes >= 8 { 8 } else { 4 }
+}
+
+fn mir_type_storage_bytes(ty: MirType) -> i64 {
+    match ty {
+        MirType::I32 | MirType::F32 => 4,
+        MirType::CInteger(kind) => i64::from((kind.bits() + 7) / 8),
+        MirType::Pointer { .. } => 8,
+        MirType::Void => 0,
     }
 }
 

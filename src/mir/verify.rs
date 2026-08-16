@@ -342,15 +342,34 @@ fn rvalue_type(
 ) -> Result<MirType, CompileError> {
     match rvalue {
         Rvalue::Use(operand) => operand_type(program, function, operand),
-        Rvalue::Unary { op, ty, .. } => {
+        Rvalue::Unary { op, arg, ty } => {
+            verify_operand_type(
+                program,
+                function,
+                arg,
+                scalar_mir_type(*ty),
+                "unary operand",
+            )?;
             if matches!(op, crate::mir::MirUnaryOp::Not) {
                 Ok(MirType::I32)
             } else {
                 Ok(scalar_mir_type(*ty))
             }
         }
-        Rvalue::Cast { to: ty, .. } => Ok(scalar_mir_type(*ty)),
-        Rvalue::Binary { op, ty, .. } => {
+        Rvalue::Cast { arg, from, to } => {
+            verify_operand_type(
+                program,
+                function,
+                arg,
+                scalar_mir_type(*from),
+                "cast operand",
+            )?;
+            Ok(scalar_mir_type(*to))
+        }
+        Rvalue::Binary { op, lhs, rhs, ty } => {
+            let expected = scalar_mir_type(*ty);
+            verify_operand_type(program, function, lhs, expected, "binary lhs")?;
+            verify_operand_type(program, function, rhs, expected, "binary rhs")?;
             if op.is_comparison() {
                 Ok(MirType::I32)
             } else {
@@ -392,6 +411,27 @@ fn operand_type(
         Operand::Const(ConstValue::F32(_)) => Ok(MirType::F32),
         Operand::Copy(place) | Operand::Move(place) => place_type(program, function, place),
     }
+}
+
+fn verify_operand_type(
+    program: &MirProgram,
+    function: &MirFunction,
+    operand: &Operand,
+    expected: MirType,
+    context: &str,
+) -> Result<(), CompileError> {
+    let actual = operand_type(program, function, operand)?;
+    if actual != expected {
+        return Err(verify_error(
+            function,
+            format!(
+                "{context} type mismatch: got {}, expected {}",
+                actual.name(),
+                expected.name()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn place_type(

@@ -65,6 +65,17 @@ pub fn dump_words(symbol: &Symbol, words: &[u32], out: &mut String) {
     out.push(']');
 }
 
+pub fn dump_bytes(bytes: &[u8], out: &mut String) {
+    out.push('[');
+    for (index, byte) in bytes.iter().copied().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&format!("0x{byte:02x}"));
+    }
+    out.push(']');
+}
+
 pub fn object_text(object: &MirObjectType, fallback: String) -> String {
     if object.dims.is_empty() {
         fallback

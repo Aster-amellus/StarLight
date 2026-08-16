@@ -1,7 +1,7 @@
 use crate::hir::symbol::SymbolId;
 use crate::hir::tree::GlobalInit;
 use crate::mir::core::text::{
-    binary_op_text, dump_words, local_kind_text, object_text, unary_op_text,
+    binary_op_text, dump_bytes, dump_words, local_kind_text, object_text, unary_op_text,
 };
 use crate::mir::tree::{
     BasicBlockId, LocalDecl, LocalId, MirFunction, MirGlobal, MirProgram, Operand, Place, Rvalue,
@@ -57,6 +57,10 @@ fn dump_global(program: &MirProgram, global: &MirGlobal, out: &mut String) {
         GlobalInit::ConstWords(words) => {
             out.push_str(" = ");
             dump_words(symbol, words, out);
+        }
+        GlobalInit::ConstBytes(bytes) => {
+            out.push_str(" = ");
+            dump_bytes(bytes, out);
         }
     }
     out.push('\n');

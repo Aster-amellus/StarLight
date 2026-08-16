@@ -3,14 +3,18 @@ use starlight_compiler::hir::{
     IntSign, ScalarType, TypeContext, ValueType,
 };
 use starlight_compiler::{
-    CompilerConfig, LanguageProfile, TypeFeature, TypeFeatureSet, build_typed_hir_with_config,
-    compile_to_asm_with_config,
+    CompileOptions, CompilerConfig, LanguageProfile, TypeFeature, TypeFeatureSet,
+    build_typed_hir_with_config, compile_to_asm_with_config,
 };
 
 fn scalar_integer_config() -> CompilerConfig {
     CompilerConfig::new()
         .with_language_profile(LanguageProfile::CommonC)
         .with_type_features(TypeFeatureSet::empty().with(TypeFeature::ScalarIntegers))
+}
+
+fn scalar_integer_o1_config() -> CompilerConfig {
+    scalar_integer_config().with_compile_options(CompileOptions { optimize: true })
 }
 
 fn error_string<T>(result: Result<T, starlight_compiler::error::CompileError>) -> String {
@@ -47,7 +51,7 @@ fn function_return_expr_with_config(source: &str, name: &str, config: CompilerCo
     expr.clone()
 }
 
-fn global_words(source: &str, name: &str) -> Vec<u32> {
+fn global_bytes(source: &str, name: &str) -> Vec<u8> {
     let program = match build_typed_hir_with_config(source, scalar_integer_config()) {
         Ok(program) => program,
         Err(error) => panic!("{error}"),
@@ -60,10 +64,10 @@ fn global_words(source: &str, name: &str) -> Vec<u32> {
     }) else {
         panic!("expected global {name}");
     };
-    let GlobalInit::ConstWords(words) = &global.init else {
-        panic!("expected const global initializer");
+    let GlobalInit::ConstBytes(bytes) = &global.init else {
+        panic!("expected byte global initializer");
     };
-    words.clone()
+    bytes.clone()
 }
 
 #[test]
@@ -267,16 +271,16 @@ fn legacy_integer_literals_keep_old_i64_then_i32_truncation() {
 
 #[test]
 fn signed_negative_constant_extends_when_initialized_as_long() {
-    let words = global_words("long g = -1; int main(void) { return 0; }", "g");
+    let bytes = global_bytes("long g = -1; int main(void) { return 0; }", "g");
 
-    assert_eq!(words, vec![0xffff_ffff, 0xffff_ffff]);
+    assert_eq!(bytes, vec![0xff; 8]);
 }
 
 #[test]
 fn bool_constant_initialization_canonicalizes_nonzero_to_one() {
-    let words = global_words("_Bool g = 256; int main(void) { return 0; }", "g");
+    let bytes = global_bytes("_Bool g = 256; int main(void) { return 0; }", "g");
 
-    assert_eq!(words, vec![1]);
+    assert_eq!(bytes, vec![1]);
 }
 
 #[test]
@@ -340,4 +344,123 @@ fn plain_char_uses_unsigned_load_opcode_on_rv64_lp64d() {
     };
 
     assert!(asm.contains("\tlbu "), "{asm}");
+}
+
+#[test]
+fn scalar_integer_global_arrays_use_exact_little_endian_object_bytes() {
+    let long_bytes = global_bytes(
+        "long g[2] = {0x1122334455667788L, -1L}; int main(void) { return 0; }",
+        "g",
+    );
+    assert_eq!(
+        long_bytes,
+        vec![
+            0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff,
+        ]
+    );
+
+    let short_bytes = global_bytes(
+        "unsigned short h[3] = {1, 0x0203}; int main(void) { return 0; }",
+        "h",
+    );
+    assert_eq!(short_bytes, vec![1, 0, 3, 2, 0, 0]);
+}
+
+#[test]
+fn mixed_case_long_long_literal_suffix_is_accepted() {
+    let expr = function_return_expr(
+        r#"
+        unsigned long long f(void) {
+            return 1uLl;
+        }
+        int main(void) { return 0; }
+    "#,
+        "f",
+    );
+
+    assert_eq!(
+        expr.ty,
+        ValueType::Scalar(ScalarType::CInteger(CIntegerKind::LongLong(
+            IntSign::Unsigned
+        )))
+    );
+}
+
+#[test]
+fn signed_long_constant_overflow_is_rejected() {
+    let error = error_string(build_typed_hir_with_config(
+        "long g = 9223372036854775807L + 1L; int main(void) { return 0; }",
+        scalar_integer_config(),
+    ));
+
+    assert!(error.contains("overflows"), "{error}");
+}
+
+#[test]
+fn scalar_integer_gate_controls_signed_int_constant_overflow_policy() {
+    build_typed_hir_with_config(
+        "int g = 2147483647 + 1; int main() { return 0; }",
+        CompilerConfig::new(),
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+
+    let error = error_string(build_typed_hir_with_config(
+        "int g = 2147483647 + 1; int main(void) { return 0; }",
+        scalar_integer_config(),
+    ));
+
+    assert!(error.contains("overflows"), "{error}");
+}
+
+#[test]
+fn o1_scalar_integer_program_lowers_without_i32_constant_fallbacks() {
+    let source = r#"
+        unsigned int bump(unsigned int x) {
+            return x + 1U;
+        }
+        unsigned long long f(unsigned char a, unsigned int b, unsigned long long c) {
+            unsigned int y = bump(b);
+            return c + y + a;
+        }
+        int main(void) {
+            return f(255, 4294967295U, 1ULL) == 4294967551ULL;
+        }
+    "#;
+
+    let asm = match compile_to_asm_with_config(source, scalar_integer_o1_config()) {
+        Ok(asm) => asm,
+        Err(error) => panic!("{error}"),
+    };
+    assert!(asm.contains("\t.globl main"), "{asm}");
+}
+
+#[test]
+fn float_integer_casts_select_width_and_signedness_opcodes() {
+    let source = r#"
+        float from_uint(unsigned int x) { return x; }
+        float from_ull(unsigned long long x) { return x; }
+        unsigned int to_uint(float x) { return x; }
+        unsigned long long to_ull(float x) { return x; }
+        long to_long(float x) { return x; }
+        _Bool to_bool(float x) { return x; }
+        int main(void) { return 0; }
+    "#;
+
+    let asm = match compile_to_asm_with_config(source, scalar_integer_config()) {
+        Ok(asm) => asm,
+        Err(error) => panic!("{error}"),
+    };
+
+    for opcode in [
+        "\tfcvt.s.wu ",
+        "\tfcvt.s.lu ",
+        "\tfcvt.wu.s ",
+        "\tfcvt.lu.s ",
+        "\tfcvt.l.s ",
+        "\tfeq.s ",
+        "\txori ",
+    ] {
+        assert!(asm.contains(opcode), "missing {opcode} in:\n{asm}");
+    }
 }

@@ -787,10 +787,11 @@ fn require_i32_operand(
 ) -> Result<(), VectorPlanRejectReason> {
     match operand {
         Operand::Const(ConstValue::I32(_)) => Ok(()),
-        Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) => {
-            Err(VectorPlanRejectReason::UnsupportedElementType {
-                element: ScalarType::F32,
-            })
+        Operand::Const(ConstValue::F32(_)) => Err(VectorPlanRejectReason::UnsupportedElementType {
+            element: ScalarType::F32,
+        }),
+        Operand::Const(ConstValue::Integer { ty, .. }) => {
+            Err(VectorPlanRejectReason::UnsupportedElementType { element: *ty })
         }
         Operand::Copy(place) => require_i32_place(function, place),
         Operand::Move(_) => Err(VectorPlanRejectReason::UnsupportedMemoryEffect),

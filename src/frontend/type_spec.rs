@@ -970,18 +970,26 @@ mod tests {
     #[test]
     fn parses_displays_and_lists_type_features() {
         assert_eq!("aliases".parse::<TypeFeature>(), Ok(TypeFeature::Aliases));
+        assert_eq!(
+            "scalar-integers".parse::<TypeFeature>(),
+            Ok(TypeFeature::ScalarIntegers)
+        );
         assert!(TypeFeatureSet::empty().is_empty());
         assert_eq!(
-            "aliases".parse::<TypeFeatureSet>(),
+            "aliases,scalar-integers".parse::<TypeFeatureSet>(),
             Ok(TypeFeatureSet::all_supported())
         );
-        assert_eq!(TypeFeatureSet::all_supported().to_string(), "aliases");
+        assert_eq!(
+            TypeFeatureSet::all_supported().to_string(),
+            "aliases,scalar-integers"
+        );
         assert!(!TypeFeatureSet::all_supported().is_empty());
         assert_eq!(
             TypeFeatureSet::all_supported().list(),
-            vec![TypeFeature::Aliases]
+            vec![TypeFeature::Aliases, TypeFeature::ScalarIntegers]
         );
         assert!(TypeFeatureSet::all_supported().contains(TypeFeature::Aliases));
+        assert!(TypeFeatureSet::all_supported().contains(TypeFeature::ScalarIntegers));
         assert_eq!(
             "aliases,aliases".parse::<TypeFeatureSet>(),
             Err(TypeFeatureParseError::DuplicateFeature {

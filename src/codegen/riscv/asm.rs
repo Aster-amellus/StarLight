@@ -171,3 +171,20 @@ pub(crate) fn emit_const_words(out: &mut Vec<String>, words: &[u32]) {
         out.push(format!("\t.zero {}", (index - start) * 4));
     }
 }
+
+pub(crate) fn emit_const_bytes(out: &mut Vec<String>, bytes: &[u8]) {
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] != 0 {
+            out.push(format!("\t.byte 0x{:02x}", bytes[index]));
+            index += 1;
+            continue;
+        }
+
+        let start = index;
+        while index < bytes.len() && bytes[index] == 0 {
+            index += 1;
+        }
+        out.push(format!("\t.zero {}", index - start));
+    }
+}

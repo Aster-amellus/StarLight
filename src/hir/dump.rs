@@ -56,6 +56,10 @@ fn dump_global(program: &HirProgram, global: &HirGlobal, out: &mut String) {
             out.push_str(" = ");
             dump_words(symbol, words, out);
         }
+        GlobalInit::ConstBytes(bytes) => {
+            out.push_str(" = ");
+            dump_bytes(bytes, out);
+        }
     }
     out.push('\n');
 }
@@ -283,6 +287,17 @@ fn dump_words(symbol: &Symbol, words: &[u32], out: &mut String) {
             out.push_str(", ");
         }
         out.push_str(&word_text(word, scalar));
+    }
+    out.push(']');
+}
+
+fn dump_bytes(bytes: &[u8], out: &mut String) {
+    out.push('[');
+    for (index, byte) in bytes.iter().copied().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&format!("0x{byte:02x}"));
     }
     out.push(']');
 }
