@@ -377,9 +377,10 @@ impl HirBuilder {
         declarator: &ast::CommonCDeclarator,
         require_parameter_names: bool,
     ) -> Result<CommonCFunctionInfo, CompileError> {
-        let Some((name, _)) = declarator.required_name() else {
+        let Some((name, span)) = declarator.required_name() else {
             return Err(CompileError::new("function declaration requires a name"));
         };
+        self.reject_reserved_type_alias_name(name, Some(span))?;
         let function_ty = self.common_c_type_from_parts(base, declarator)?;
         let TypeDef::Function { ret, params } = self
             .type_context
@@ -414,7 +415,8 @@ impl HirBuilder {
         for (param, ty) in params.into_iter().zip(param_ids) {
             let sig = self.legacy_param_sig(ty)?;
             signature_params.push(sig.clone());
-            if let Some((name, _)) = param.declarator.required_name() {
+            if let Some((name, span)) = param.declarator.required_name() {
+                self.reject_reserved_type_alias_name(name, Some(span))?;
                 param_infos.push(CommonCParamInfo {
                     name: name.to_string(),
                     sig,

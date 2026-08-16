@@ -1,7 +1,12 @@
+use starlight_compiler::error::Span;
+use starlight_compiler::frontend::ast::{
+    CommonCDeclarator, CommonCFunctionDecl, CommonCFunctionParams, CommonCParam, CommonCTypeSpec,
+    Item, Program, Type,
+};
 use starlight_compiler::frontend::features::{CommonCFeature, CommonCFeatureSet};
 use starlight_compiler::{
     CompilerConfig, DraftTypeSpec, LanguageProfile, TypeFeature, TypeFeatureSet,
-    build_typed_hir_with_config, compile_to_asm_with_config,
+    build_typed_hir_with_config, compile_to_asm_with_config, hir,
 };
 
 const CONTEXTUAL_ALIASES: &str = r#"
@@ -199,6 +204,43 @@ fn reserved_alias_cannot_be_shadowed_by_parameter_declaration() {
         source,
         config_with_aliases(RESERVED_INT_ALIAS),
     ));
+
+    assert!(error.contains("reserved type alias 'INT'"), "{error}");
+}
+
+#[test]
+fn hir_rejects_reserved_alias_in_hand_built_function_prototype_parameter() {
+    let type_spec = DraftTypeSpec::from_json(RESERVED_INT_ALIAS)
+        .expect("valid draft type spec JSON was rejected")
+        .validate()
+        .expect("valid draft type spec did not validate");
+    let span = Span::new(0, 0, 1, 1);
+    let program = Program {
+        profile: LanguageProfile::CommonC,
+        common_c_features: CommonCFeatureSet::empty(),
+        type_features: TypeFeatureSet::empty().with(TypeFeature::Aliases),
+        type_spec: Box::new(type_spec),
+        items: vec![Item::CommonCFunctionDecl(CommonCFunctionDecl {
+            base: CommonCTypeSpec::Builtin(Type::Int),
+            declarator: CommonCDeclarator::Function {
+                span,
+                declarator: Box::new(CommonCDeclarator::Identifier {
+                    name: "prototype".to_string(),
+                    span,
+                }),
+                params: CommonCFunctionParams::Prototype(vec![CommonCParam {
+                    base: CommonCTypeSpec::Builtin(Type::Int),
+                    declarator: CommonCDeclarator::Identifier {
+                        name: "INT".to_string(),
+                        span,
+                    },
+                }]),
+                variadic: false,
+            },
+        })],
+    };
+
+    let error = error_string(hir::build_typed_hir(&program));
 
     assert!(error.contains("reserved type alias 'INT'"), "{error}");
 }
