@@ -3,6 +3,7 @@
 pub mod codegen;
 pub mod collection;
 pub mod error;
+mod fingerprint;
 pub mod frontend;
 #[path = "hir/lib.rs"]
 pub mod hir;
