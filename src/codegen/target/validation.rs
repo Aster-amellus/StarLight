@@ -11,6 +11,7 @@ use crate::codegen::vector::{
     TailSpec, VectorCallingConvention, VectorCostScale, VectorLength, VectorMemoryMode,
     VectorOperation,
 };
+use crate::hir::TargetDataModel;
 
 pub(super) fn validate(draft: DraftSpec) -> Result<ExecutableSpec, SpecValidationErrors> {
     let mut validator = Validator::default();
@@ -106,7 +107,7 @@ pub(super) fn validate(draft: DraftSpec) -> Result<ExecutableSpec, SpecValidatio
 
     let mut executable = ExecutableSpec {
         schema_version,
-        profile,
+        profile: profile.clone(),
         element_widths,
         vector_length,
         lmuls,
@@ -116,11 +117,21 @@ pub(super) fn validate(draft: DraftSpec) -> Result<ExecutableSpec, SpecValidatio
         registers,
         opcodes,
         abi,
+        data_model: data_model_for_profile(&profile),
         cost,
         normalized_hash: SpecHash::ZERO,
     };
     executable.normalized_hash = canonical::fingerprint(&executable);
     Ok(executable)
+}
+
+fn data_model_for_profile(profile: &TargetProfile) -> Option<TargetDataModel> {
+    match profile {
+        TargetProfile::ScalarRv64Gc | TargetProfile::Rvv10Fixed | TargetProfile::Rvv10Scalable => {
+            Some(TargetDataModel::rv64_lp64d())
+        }
+        TargetProfile::CustomPredicated { .. } => None,
+    }
 }
 
 fn normalize_values(

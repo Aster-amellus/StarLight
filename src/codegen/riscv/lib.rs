@@ -50,7 +50,7 @@ where
     out.push("\t.option norelax".to_string());
     out.push("\t.text".to_string());
     let stage_stats = std::env::var_os("STARLIGHT_MACHINE_STAGE_STATS").is_some();
-    let global_layout = GlobalAddressLayout::new(&program.globals);
+    let global_layout = GlobalAddressLayout::new(&program.globals)?;
     for function in &program.functions {
         // LIR function -> MachineFunction
         let function_name = function_name(program, function.symbol)?;
@@ -786,11 +786,11 @@ fn emit_globals(
                 continue;
             }
             let name = symbol_name(program, global.symbol)?;
-            let bytes = global_bytes(global);
+            let bytes = global_bytes(global)?;
             out.push(format!("\t.globl {name}"));
             out.push(format!(
                 "\t.p2align {}",
-                match global_align(global) {
+                match global_align(global)? {
                     8 => 3,
                     4 => 2,
                     2 => 1,
@@ -845,7 +845,7 @@ fn emit_const_globals(
         }
         out.push(format!(
             "\t.p2align {}",
-            match global_align(global) {
+            match global_align(global)? {
                 8 => 3,
                 4 => 2,
                 2 => 1,

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::codegen::riscv::asm::align_to;
+use crate::error::CompileError;
 use crate::hir::symbol::SymbolId;
 use crate::hir::tree::GlobalInit;
 use crate::hir::types::ScalarType;
@@ -54,12 +54,12 @@ pub struct GlobalAddressLayout {
 }
 
 impl GlobalAddressLayout {
-    pub fn new(globals: &[LirGlobal]) -> Self {
+    pub fn new(globals: &[LirGlobal]) -> Result<Self, CompileError> {
         let mut layout = Self::default();
-        layout.add_section(globals, GlobalSection::Data);
-        layout.add_section(globals, GlobalSection::Rodata);
-        layout.add_section(globals, GlobalSection::Bss);
-        layout
+        layout.add_section(globals, GlobalSection::Data)?;
+        layout.add_section(globals, GlobalSection::Rodata)?;
+        layout.add_section(globals, GlobalSection::Bss)?;
+        Ok(layout)
     }
 
     pub fn get(&self, symbol: SymbolId) -> Option<&GlobalAddress> {
@@ -76,15 +76,19 @@ impl GlobalAddressLayout {
         }
     }
 
-    fn add_section(&mut self, globals: &[LirGlobal], section: GlobalSection) {
+    fn add_section(
+        &mut self,
+        globals: &[LirGlobal],
+        section: GlobalSection,
+    ) -> Result<(), CompileError> {
         let mut next_offset = 0i64;
         for global in globals {
             if global_section(global) != section {
                 continue;
             }
-            let bytes = global_bytes(global);
-            let align = global_align(global);
-            let offset = align_to(next_offset, align);
+            let bytes = global_bytes(global)?;
+            let align = global_align(global)?;
+            let offset = checked_align_to(next_offset, align)?;
             self.entries.insert(
                 global.symbol.raw(),
                 GlobalAddress {
@@ -95,36 +99,49 @@ impl GlobalAddressLayout {
                     local_label: format!(".L_starlight_global_{}", global.symbol.raw()),
                 },
             );
-            next_offset = offset.saturating_add(bytes);
+            next_offset = offset
+                .checked_add(bytes)
+                .ok_or_else(|| CompileError::new("global address layout overflows i64"))?;
         }
+        Ok(())
     }
 }
 
-pub fn global_bytes(global: &LirGlobal) -> i64 {
+pub fn global_bytes(global: &LirGlobal) -> Result<i64, CompileError> {
+    if let Some(layout) = global.layout {
+        return i64::try_from(layout.size)
+            .map_err(|_| CompileError::new("global exact layout size overflows i64"));
+    }
     match &global.object {
-        Some(object) if matches!(object.element, ScalarType::CInteger(_)) => {
-            object.element_count() as i64 * object.element.storage_bytes() as i64
-        }
-        Some(object) => object.element_count() as i64 * 4,
-        None => match global.ty {
+        Some(object) if matches!(object.element, ScalarType::CInteger(_)) => legacy_object_bytes(
+            object.element_count(),
+            i64::try_from(object.element.storage_bytes())
+                .map_err(|_| CompileError::new("global scalar size overflows i64"))?,
+        ),
+        Some(object) => legacy_object_bytes(object.element_count(), 4),
+        None => Ok(match global.ty {
             MirType::CInteger(kind) => i64::from((kind.bits() + 7) / 8),
             MirType::Void => 0,
             MirType::I32 | MirType::F32 | MirType::Pointer { .. } => 4,
-        },
+        }),
     }
 }
 
-pub fn global_align(global: &LirGlobal) -> i64 {
+pub fn global_align(global: &LirGlobal) -> Result<i64, CompileError> {
+    if let Some(layout) = global.layout {
+        return i64::try_from(layout.align)
+            .map_err(|_| CompileError::new("global exact layout alignment overflows i64"));
+    }
     if let Some(object) = &global.object {
         if matches!(object.element, ScalarType::CInteger(_)) {
-            return scalar_align(object.element);
+            return Ok(scalar_align(object.element));
         }
-        return legacy_global_align(global_bytes(global));
+        return Ok(legacy_global_align(global_bytes(global)?));
     }
-    match global.ty {
+    Ok(match global.ty {
         MirType::CInteger(kind) => scalar_align(ScalarType::CInteger(kind)),
-        _ => legacy_global_align(global_bytes(global)),
-    }
+        _ => legacy_global_align(global_bytes(global)?),
+    })
 }
 
 fn global_section(global: &LirGlobal) -> GlobalSection {
@@ -146,6 +163,26 @@ fn scalar_align(ty: ScalarType) -> i64 {
 
 fn legacy_global_align(bytes: i64) -> i64 {
     if bytes >= 8 { 8 } else { 4 }
+}
+
+fn legacy_object_bytes(count: usize, element_bytes: i64) -> Result<i64, CompileError> {
+    i64::try_from(count)
+        .map_err(|_| CompileError::new("legacy global object element count overflows i64"))?
+        .checked_mul(element_bytes)
+        .ok_or_else(|| CompileError::new("legacy global object size overflows i64"))
+}
+
+fn checked_align_to(value: i64, align: i64) -> Result<i64, CompileError> {
+    if align <= 0 {
+        return Err(CompileError::new("global alignment must be positive"));
+    }
+    let biased = value
+        .checked_add(align - 1)
+        .ok_or_else(|| CompileError::new("global address alignment overflows i64"))?;
+    biased
+        .checked_div(align)
+        .and_then(|quotient| quotient.checked_mul(align))
+        .ok_or_else(|| CompileError::new("global address alignment overflows i64"))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1163,8 +1200,19 @@ mod tests {
             symbol: SymbolId::from_raw(symbol),
             ty: MirType::I32,
             object: None,
+            layout: None,
             init,
             compiler_internal: false,
+        }
+    }
+
+    fn test_layout(globals: &[LirGlobal]) -> GlobalAddressLayout {
+        match GlobalAddressLayout::new(globals) {
+            Ok(layout) => layout,
+            Err(error) => {
+                assert!(false, "global address layout failed: {error}");
+                GlobalAddressLayout::default()
+            }
         }
     }
 
@@ -1315,8 +1363,7 @@ mod tests {
 
     #[test]
     fn shares_profitable_nearby_globals_at_the_common_dominator() {
-        let layout =
-            GlobalAddressLayout::new(&[global(1, GlobalInit::Zero), global(2, GlobalInit::Zero)]);
+        let layout = test_layout(&[global(1, GlobalInit::Zero), global(2, GlobalInit::Zero)]);
         let mut function = MachineFunction::new(SymbolId::from_raw(0), "nearby");
         for _ in 0..3 {
             append_global_load(&mut function, 1);
@@ -1361,7 +1408,7 @@ mod tests {
 
     #[test]
     fn reuses_same_global_address_within_one_call_free_block() {
-        let layout = GlobalAddressLayout::new(&[global(1, GlobalInit::Zero)]);
+        let layout = test_layout(&[global(1, GlobalInit::Zero)]);
         let mut function = MachineFunction::new(SymbolId::from_raw(0), "local");
         for _ in 0..3 {
             append_global_address(&mut function, 1);
@@ -1395,7 +1442,7 @@ mod tests {
 
     #[test]
     fn block_local_address_reuse_stops_at_calls() {
-        let layout = GlobalAddressLayout::new(&[global(1, GlobalInit::Zero)]);
+        let layout = test_layout(&[global(1, GlobalInit::Zero)]);
         let mut function = MachineFunction::new(SymbolId::from_raw(0), "call_barrier");
         append_global_address(&mut function, 1);
         let entry = function.entry;
@@ -1432,7 +1479,7 @@ mod tests {
 
     #[test]
     fn block_local_address_reuse_leaves_direct_memory_folds_available() {
-        let layout = GlobalAddressLayout::new(&[global(1, GlobalInit::Zero)]);
+        let layout = test_layout(&[global(1, GlobalInit::Zero)]);
         let mut function = MachineFunction::new(SymbolId::from_raw(0), "direct");
         append_global_load(&mut function, 1);
         append_global_load(&mut function, 1);
@@ -1445,7 +1492,7 @@ mod tests {
 
     #[test]
     fn rejects_small_or_cross_section_cohorts_without_mutation() {
-        let layout = GlobalAddressLayout::new(&[
+        let layout = test_layout(&[
             global(1, GlobalInit::Zero),
             global(2, GlobalInit::ConstWords(vec![1])),
         ]);
@@ -1476,7 +1523,7 @@ mod tests {
 
     #[test]
     fn shares_localized_same_symbol_addresses_inside_a_guarded_natural_loop() {
-        let layout = GlobalAddressLayout::new(&[global(1, GlobalInit::Zero)]);
+        let layout = test_layout(&[global(1, GlobalInit::Zero)]);
         let (mut function, header, exit) = guarded_self_loop("natural_direct");
         append_global_load_in_block(&mut function, header, 1);
         append_global_load_in_block(&mut function, header, 1);
@@ -1523,7 +1570,7 @@ mod tests {
 
     #[test]
     fn rewrites_non_direct_loop_address_uses_to_the_anchor() {
-        let layout = GlobalAddressLayout::new(&[global(1, GlobalInit::Zero)]);
+        let layout = test_layout(&[global(1, GlobalInit::Zero)]);
         let (mut function, header, exit) = guarded_self_loop("natural_copy");
         for _ in 0..4 {
             append_global_address_use_in_block(&mut function, header, 1);
@@ -1554,7 +1601,7 @@ mod tests {
 
     #[test]
     fn rejects_same_symbol_loop_reuse_across_a_call() {
-        let layout = GlobalAddressLayout::new(&[global(1, GlobalInit::Zero)]);
+        let layout = test_layout(&[global(1, GlobalInit::Zero)]);
         let (mut function, header, exit) = guarded_self_loop("natural_call");
         append_global_load_in_block(&mut function, header, 1);
         function.append_inst(
@@ -1589,7 +1636,7 @@ mod tests {
 
     #[test]
     fn hoists_a_single_backedge_dominating_loop_address() {
-        let layout = GlobalAddressLayout::new(&[global(1, GlobalInit::Zero)]);
+        let layout = test_layout(&[global(1, GlobalInit::Zero)]);
         let (mut function, header, exit) = guarded_self_loop("natural_single");
         append_global_load_in_block(&mut function, header, 1);
         finish_self_loop(&mut function, header, exit);
@@ -1636,7 +1683,7 @@ mod tests {
 
     #[test]
     fn rejects_a_single_conditional_address_that_does_not_dominate_the_latch() {
-        let layout = GlobalAddressLayout::new(&[global(1, GlobalInit::Zero)]);
+        let layout = test_layout(&[global(1, GlobalInit::Zero)]);
         let mut function = MachineFunction::new(SymbolId::from_raw(0), "conditional_single");
         let header = function.append_block(Some("loop.header".to_string()));
         let with_address = function.append_block(Some("loop.with_address".to_string()));
@@ -1677,7 +1724,7 @@ mod tests {
 
     #[test]
     fn bounded_loop_address_batch_rejects_overlapping_nested_candidates() {
-        let layout = GlobalAddressLayout::new(&[global(1, GlobalInit::Zero)]);
+        let layout = test_layout(&[global(1, GlobalInit::Zero)]);
         let mut function = MachineFunction::new(SymbolId::from_raw(0), "nested_overlap");
         let outer_header = function.append_block(Some("outer.header".to_string()));
         let inner_preheader = function.append_block(Some("inner.preheader".to_string()));
@@ -1718,7 +1765,7 @@ mod tests {
 
     #[test]
     fn rejects_natural_loop_without_an_outside_preheader() {
-        let layout = GlobalAddressLayout::new(&[global(1, GlobalInit::Zero)]);
+        let layout = test_layout(&[global(1, GlobalInit::Zero)]);
         let mut function = MachineFunction::new(SymbolId::from_raw(0), "natural_two_entries");
         let entry = function.entry;
         let left = function.append_block(Some("left".to_string()));
@@ -1759,7 +1806,7 @@ mod tests {
 
     #[test]
     fn rejects_unowned_loop_address_without_mutation() {
-        let layout = GlobalAddressLayout::new(&[global(1, GlobalInit::Zero)]);
+        let layout = test_layout(&[global(1, GlobalInit::Zero)]);
         let (mut function, header, exit) = guarded_self_loop("natural_unowned");
         append_global_load_in_block(&mut function, header, 9);
         append_global_load_in_block(&mut function, header, 9);

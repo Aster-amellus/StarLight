@@ -7,6 +7,7 @@ use crate::frontend::features::{CommonCFeature, CommonCFeatureSet};
 use crate::frontend::type_spec::{
     TypeAliasBinding, TypeFeature, TypeFeatureSet, TypeSpecBuiltin, validate_type_configuration,
 };
+use crate::hir::TargetDataModel;
 use crate::hir::symbol::{
     FunctionContract, FunctionSig, ParamSig, ScopeStack, Symbol, SymbolId, SymbolKind,
     SymbolLookup, SymbolTable, empty_symbol,
@@ -17,15 +18,22 @@ use crate::hir::tree::{
     HirSwitchArm, HirSwitchLabel, HirUnaryOp, HirUpdateOp, NormalizedInit, PlaceType,
 };
 use crate::hir::type_context::{
-    BitFieldLayout, DataLayout, FunctionParams, RecordField, RecordKind, TypeContext,
-    TypeContextError, TypeDef, TypeId,
+    BitFieldLayout, FunctionParams, RecordField, RecordKind, TypeContext, TypeContextError,
+    TypeDef, TypeId,
 };
 use crate::hir::types::{
     ArrayType, CIntegerKind, ConstValue, HirType, IntSign, ScalarType, ValueType, product_or_one,
 };
 
 pub fn build_typed_hir(ast: &ast::Program) -> Result<HirProgram, CompileError> {
-    HirBuilder::new().build(ast)
+    build_typed_hir_with_data_model(ast, TargetDataModel::rv64_lp64d())
+}
+
+pub fn build_typed_hir_with_data_model(
+    ast: &ast::Program,
+    data_model: TargetDataModel,
+) -> Result<HirProgram, CompileError> {
+    HirBuilder::with_data_model(data_model).build(ast)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +55,7 @@ impl AssignmentTargetType {
 
 pub struct HirBuilder {
     symbols: SymbolTable,
+    data_model: TargetDataModel,
     type_context: TypeContext,
     symbol_types: BTreeMap<SymbolId, TypeId>,
     typedef_scopes: Vec<BTreeMap<String, TypeId>>,
@@ -67,8 +76,13 @@ pub struct HirBuilder {
 
 impl HirBuilder {
     pub fn new() -> Self {
+        Self::with_data_model(TargetDataModel::rv64_lp64d())
+    }
+
+    pub fn with_data_model(data_model: TargetDataModel) -> Self {
         Self {
             symbols: SymbolTable::new(),
+            data_model,
             type_context: TypeContext::new(),
             symbol_types: BTreeMap::new(),
             typedef_scopes: vec![BTreeMap::new()],
@@ -103,6 +117,7 @@ impl HirBuilder {
             self.symbols,
             self.globals,
             self.functions,
+            self.data_model,
             self.type_context,
             self.symbol_types,
         ))
@@ -1510,7 +1525,9 @@ impl HirBuilder {
             TypeDef::CInteger(kind) => Ok((HirType::CInteger(*kind), None)),
             TypeDef::Enum(_) => Ok((HirType::I32, None)),
             TypeDef::Record(_) => {
-                let layout = DataLayout::rv64_lp64d()
+                let layout = self
+                    .data_model
+                    .data_layout()
                     .object_layout(&self.type_context, ty)
                     .map_err(|error| CompileError::new(error.to_string()))?;
                 let words = layout.size.div_ceil(4);
@@ -2680,11 +2697,37 @@ impl HirBuilder {
     }
 
     fn index_stride_words(&self, ty: TypeId) -> Result<usize, CompileError> {
-        let layout = DataLayout::rv64_lp64d()
+        let layout = self
+            .data_model
+            .data_layout()
             .object_layout(&self.type_context, ty)
             .map_err(|error| CompileError::new(error.to_string()))?;
-        usize::try_from(layout.size.div_ceil(4))
+        let unit = self.projection_unit_bytes(ty)?.max(1);
+        if layout.size % unit != 0 {
+            return Err(CompileError::new(
+                "CommonC array stride is not representable by scalar MIR places",
+            ));
+        }
+        usize::try_from(layout.size / unit)
             .map_err(|_| CompileError::new("array stride overflows usize"))
+    }
+
+    fn projection_unit_bytes(&self, ty: TypeId) -> Result<u64, CompileError> {
+        match self.type_context.def(ty).map_err(type_context_error)? {
+            TypeDef::I32 | TypeDef::F32 | TypeDef::Enum(_) => {
+                Ok(self.data_model.data_layout().scalar_layout().size)
+            }
+            TypeDef::CInteger(kind) => {
+                Ok(self.data_model.data_layout().c_integer_layout(*kind).size)
+            }
+            TypeDef::Pointer(_) => Ok(self.data_model.data_layout().pointer_layout().size),
+            TypeDef::Array { element, .. } => self.projection_unit_bytes(*element),
+            TypeDef::Record(_) => Ok(1),
+            TypeDef::Void | TypeDef::Function { .. } => Err(CompileError::new(format!(
+                "CommonC type '{}' cannot be projected as an object",
+                self.type_context.display(ty)
+            ))),
+        }
     }
 
     fn field_projection_type(
@@ -2712,7 +2755,9 @@ impl HirBuilder {
         } else {
             self.latest_complete_record_type(ty)?
         };
-        let layout = DataLayout::rv64_lp64d()
+        let layout = self
+            .data_model
+            .data_layout()
             .record_layout(&self.type_context, record_ty)
             .map_err(|error| CompileError::new(error.to_string()))?;
         if let Some((index, field)) = layout
@@ -2754,7 +2799,9 @@ impl HirBuilder {
         base_offset: u64,
     ) -> Result<Option<(u64, TypeId, Option<BitFieldLayout>)>, CompileError> {
         let record_ty = self.latest_complete_record_type(ty)?;
-        let layout = DataLayout::rv64_lp64d()
+        let layout = self
+            .data_model
+            .data_layout()
             .record_layout(&self.type_context, record_ty)
             .map_err(|error| CompileError::new(error.to_string()))?;
         if let Some(field) = layout
@@ -3141,7 +3188,9 @@ impl HirBuilder {
         init: &'a ast::Init,
         ty: TypeId,
     ) -> Result<Vec<(u64, TypeId, Option<BitFieldLayout>, &'a ast::Init)>, CompileError> {
-        let layout = DataLayout::rv64_lp64d()
+        let layout = self
+            .data_model
+            .data_layout()
             .record_layout(&self.type_context, ty)
             .map_err(|error| CompileError::new(error.to_string()))?;
         match init {

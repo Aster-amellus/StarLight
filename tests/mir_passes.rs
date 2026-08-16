@@ -1885,6 +1885,7 @@ fn loop_global_value_hoist_tracks_known_local_indirect_store_base() {
         object: Some(MirObjectType {
             element: ScalarType::I32,
             dims: vec![8],
+            layout: None,
         }),
         kind: LocalKind::Source,
     });
@@ -2021,6 +2022,7 @@ fn loop_global_value_hoist_rejects_pointer_loaded_from_global_memory() {
             pointee: ScalarType::I32,
         },
         object: None,
+        layout: None,
         init: GlobalInit::Zero,
         compiler_internal: false,
     });
@@ -11550,6 +11552,7 @@ fn inline_small_inlines_leaf_function_with_array_local() {
         object: Some(starlight_compiler::mir::MirObjectType {
             element: ScalarType::I32,
             dims: vec![4],
+            layout: None,
         }),
         kind: LocalKind::Source,
     });
@@ -14229,6 +14232,7 @@ fn dead_store_elim_removes_overwritten_scalar_and_const_index_writes() {
         object: Some(starlight_compiler::mir::MirObjectType {
             element: ScalarType::I32,
             dims: vec![2],
+            layout: None,
         }),
         kind: LocalKind::Source,
     });
@@ -14653,6 +14657,7 @@ fn dead_store_elim_keeps_const_index_write_across_unrelated_const_index_read() {
         object: Some(starlight_compiler::mir::MirObjectType {
             element: ScalarType::I32,
             dims: vec![2],
+            layout: None,
         }),
         kind: LocalKind::Source,
     });
@@ -18516,6 +18521,7 @@ fn i32_global(symbol: SymbolId) -> MirGlobal {
         symbol,
         ty: MirType::I32,
         object: None,
+        layout: None,
         init: GlobalInit::Zero,
         compiler_internal: false,
     }
@@ -18528,7 +18534,9 @@ fn i32_array_global(symbol: SymbolId, elements: usize) -> MirGlobal {
         object: Some(MirObjectType {
             element: ScalarType::I32,
             dims: vec![elements],
+            layout: None,
         }),
+        layout: None,
         init: GlobalInit::Zero,
         compiler_internal: false,
     }
@@ -18550,6 +18558,7 @@ fn push_i32_array_local(locals: &mut Arena<LocalDecl>, name: &str, elements: usi
         object: Some(MirObjectType {
             element: ScalarType::I32,
             dims: vec![elements],
+            layout: None,
         }),
         kind: LocalKind::Source,
     })

@@ -514,6 +514,7 @@ fn rewrite_function(
                 object: Some(MirObjectType {
                     element: ScalarType::I32,
                     dims: vec![MAX_RECURSION_DEPTH],
+                    layout: None,
                 }),
                 kind: LocalKind::CompilerFrame,
             })

@@ -241,6 +241,8 @@ fn complete_custom_raw_encoding_reaches_executable_query() -> Result<(), Box<dyn
             revision: 1,
         }
     );
+    assert!(executable.data_model().is_none());
+    assert!(executable.abi_hash().is_none());
     assert_eq!(
         executable.mask().representation,
         MaskRepresentation::PredicateRegisters

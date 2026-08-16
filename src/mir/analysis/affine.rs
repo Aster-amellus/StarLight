@@ -2029,6 +2029,7 @@ mod schedule_tests {
             Some(MirObjectType {
                 element: ScalarType::I32,
                 dims: vec![32],
+                layout: None,
             }),
         );
         let second = push_local(
@@ -2038,6 +2039,7 @@ mod schedule_tests {
             Some(MirObjectType {
                 element: ScalarType::I32,
                 dims: vec![32],
+                layout: None,
             }),
         );
         push_local(

@@ -2754,6 +2754,7 @@ fn ssa_lite_plan_promotes_only_non_address_taken_scalars() {
         Some(MirObjectType {
             element: ScalarType::I32,
             dims: vec![4],
+            layout: None,
         }),
     );
 

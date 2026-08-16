@@ -433,7 +433,9 @@ fn install_linear_transition_table(
         object: Some(MirObjectType {
             element: ScalarType::I32,
             dims: vec![word_count],
+            layout: None,
         }),
+        layout: None,
         init: GlobalInit::ConstWords(words),
         compiler_internal: true,
     });

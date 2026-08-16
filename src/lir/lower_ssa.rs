@@ -26,6 +26,7 @@ pub fn lower_mir_ssa_to_lir(program: &MirSsaProgram) -> Result<LirProgram, Compi
                 symbol: global.symbol,
                 ty: global.ty,
                 object: global.object.clone(),
+                layout: global.layout,
                 init: match &global.init {
                     GlobalInit::Zero => GlobalInit::Zero,
                     GlobalInit::ConstWords(words) => GlobalInit::ConstWords(words.clone()),

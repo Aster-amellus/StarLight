@@ -1,6 +1,7 @@
 use crate::collection::{Arena, Id};
 use crate::hir::symbol::{FunctionSig, SymbolId, SymbolTable};
 use crate::hir::tree::GlobalInit;
+use crate::hir::type_context::ObjectLayout;
 use crate::hir::types::ScalarType;
 use crate::mir::{
     BasicBlockId, LocalId, LocalKind, MirBinaryOp, MirObjectType, MirType, MirUnaryOp,
@@ -22,6 +23,7 @@ pub struct LirGlobal {
     pub symbol: SymbolId,
     pub ty: MirType,
     pub object: Option<MirObjectType>,
+    pub layout: Option<ObjectLayout>,
     pub init: GlobalInit,
     pub compiler_internal: bool,
 }

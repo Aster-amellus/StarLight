@@ -16,6 +16,7 @@ use crate::codegen::vector::{
     AbiSpec, CostSpec, ElementWidth, Lmul, MaskSpec, MemorySpec, OpcodeSpec, RegisterSpec,
     TailSpec, VectorLength, VectorOperation,
 };
+use crate::hir::{AbiHash, TargetDataModel};
 
 pub use profiles::BuiltinProfile;
 
@@ -104,6 +105,9 @@ pub struct ExecutableSpec {
     registers: RegisterSpec,
     opcodes: Vec<OpcodeSpec>,
     abi: AbiSpec,
+    /// Derived from the validated profile. This is ABI metadata, not part of
+    /// the version-one target descriptor or its canonical target hash.
+    data_model: Option<TargetDataModel>,
     cost: CostSpec,
     normalized_hash: SpecHash,
 }
@@ -122,6 +126,7 @@ impl fmt::Debug for ExecutableSpec {
             .field("registers", &self.registers)
             .field("opcodes", &self.opcodes)
             .field("abi", &self.abi)
+            .field("data_model", &self.data_model)
             .field("cost", &self.cost)
             .field("normalized_hash", &self.normalized_hash)
             .finish()
@@ -171,6 +176,17 @@ impl ExecutableSpec {
 
     pub const fn abi(&self) -> &AbiSpec {
         &self.abi
+    }
+
+    pub const fn data_model(&self) -> Option<&TargetDataModel> {
+        self.data_model.as_ref()
+    }
+
+    pub const fn abi_hash(&self) -> Option<AbiHash> {
+        match self.data_model {
+            Some(model) => Some(model.abi_hash()),
+            None => None,
+        }
     }
 
     pub const fn cost(&self) -> &CostSpec {

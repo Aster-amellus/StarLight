@@ -8,6 +8,7 @@ use crate::hir::tree::{
     HirInit, HirPlace, HirPlaceProjection, HirProgram, HirStmt, HirSwitchArm, HirSwitchLabel,
     HirUnaryOp, HirUpdateOp, PlaceType,
 };
+use crate::hir::type_context::ObjectLayout;
 use crate::hir::types::{ConstValue, HirType, ScalarType, ValueType, product_or_one};
 use crate::mir::tree::{
     BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirGlobal,
@@ -37,7 +38,8 @@ impl MirBuilder {
                     Ok(MirGlobal {
                         symbol: global.symbol,
                         ty: MirType::from_hir(symbol.ty),
-                        object: object_type(symbol),
+                        object: object_type(hir, symbol)?,
+                        layout: object_layout(hir, symbol.id)?,
                         init: global.init.clone(),
                         compiler_internal: false,
                     })
@@ -984,6 +986,7 @@ impl<'a> FunctionBuilder<'a> {
     ) -> Result<Place, CompileError> {
         let symbol = self.symbol(place.base)?.clone();
         let mut out = self.base_place(&symbol, !place.projections.is_empty())?;
+        let mut pending_byte_offset = 0u64;
         for (projection_index, projection) in place.projections.iter().enumerate() {
             match projection {
                 HirPlaceProjection::Index {
@@ -1001,6 +1004,15 @@ impl<'a> FunctionBuilder<'a> {
                     } else {
                         operand
                     };
+                    if matches!(result, PlaceType::CommonCObject { .. }) {
+                        return Err(CompileError::new(
+                            "CommonC record array indexing requires byte-address MIR places",
+                        ));
+                    }
+                    if pending_byte_offset != 0 {
+                        out = place_index_for_byte_offset(out, pending_byte_offset, result)?;
+                        pending_byte_offset = 0;
+                    }
                     out = Place::Index {
                         base: Box::new(out),
                         index: value,
@@ -1009,15 +1021,14 @@ impl<'a> FunctionBuilder<'a> {
                     };
                 }
                 HirPlaceProjection::Field { offset, result, .. } => {
-                    let word_offset = i32::try_from(*offset / 4).map_err(|_| {
-                        CompileError::new("CommonC field offset overflows MIR index")
-                    })?;
-                    if *offset % 4 != 0 {
-                        return Err(CompileError::new(
-                            "CommonC field offset is not representable by scalar MIR places",
-                        ));
+                    pending_byte_offset = pending_byte_offset
+                        .checked_add(*offset)
+                        .ok_or_else(|| CompileError::new("CommonC field offset overflows u64"))?;
+                    if matches!(result, PlaceType::CommonCObject { .. }) {
+                        continue;
                     }
-                    out = place_index_for_projection(out, word_offset, result);
+                    out = place_index_for_byte_offset(out, pending_byte_offset, result)?;
+                    pending_byte_offset = 0;
                     if projection_index + 1 < place.projections.len()
                         && matches!(result, PlaceType::CommonCPointer { .. })
                     {
@@ -1025,15 +1036,14 @@ impl<'a> FunctionBuilder<'a> {
                     }
                 }
                 HirPlaceProjection::DerefField { offset, result, .. } => {
-                    let word_offset = i32::try_from(*offset / 4).map_err(|_| {
-                        CompileError::new("CommonC field offset overflows MIR index")
-                    })?;
-                    if *offset % 4 != 0 {
-                        return Err(CompileError::new(
-                            "CommonC field offset is not representable by scalar MIR places",
-                        ));
+                    pending_byte_offset = pending_byte_offset
+                        .checked_add(*offset)
+                        .ok_or_else(|| CompileError::new("CommonC field offset overflows u64"))?;
+                    if matches!(result, PlaceType::CommonCObject { .. }) {
+                        continue;
                     }
-                    out = place_index_for_projection(out, word_offset, result);
+                    out = place_index_for_byte_offset(out, pending_byte_offset, result)?;
+                    pending_byte_offset = 0;
                     if projection_index + 1 < place.projections.len()
                         && matches!(result, PlaceType::CommonCPointer { .. })
                     {
@@ -1041,6 +1051,11 @@ impl<'a> FunctionBuilder<'a> {
                     }
                 }
             }
+        }
+        if pending_byte_offset != 0 {
+            return Err(CompileError::new(
+                "CommonC aggregate place requires byte-address MIR places",
+            ));
         }
         Ok(out)
     }
@@ -1219,7 +1234,7 @@ impl<'a> FunctionBuilder<'a> {
         let local = self.locals.push(LocalDecl {
             name: Some(symbol.name.clone()),
             ty: MirType::from_hir(symbol.ty),
-            object: object_type(&symbol),
+            object: object_type(self.hir, &symbol)?,
             kind: symbol_local_kind(symbol.kind).unwrap_or(fallback_kind),
         });
         self.local_for_symbol.insert(symbol_id.raw(), local);
@@ -1290,11 +1305,37 @@ impl<'a> FunctionBuilder<'a> {
     }
 }
 
-fn object_type(symbol: &Symbol) -> Option<MirObjectType> {
-    symbol.array.as_ref().map(|array| MirObjectType {
+fn object_type(hir: &HirProgram, symbol: &Symbol) -> Result<Option<MirObjectType>, CompileError> {
+    let Some(array) = &symbol.array else {
+        return Ok(None);
+    };
+    Ok(Some(MirObjectType {
         element: array.element,
         dims: array.dims.clone(),
-    })
+        layout: object_layout(hir, symbol.id)?,
+    }))
+}
+
+fn object_layout(hir: &HirProgram, symbol: SymbolId) -> Result<Option<ObjectLayout>, CompileError> {
+    let Some(ty) = hir.symbol_type(symbol) else {
+        return Ok(None);
+    };
+    let layout = hir
+        .data_model()
+        .data_layout()
+        .object_layout(hir.type_context(), ty)
+        .map_err(|error| CompileError::new(error.to_string()))?;
+    if layout.size > i64::MAX as u64 {
+        return Err(CompileError::new(
+            "object exact layout size overflows codegen address range",
+        ));
+    }
+    if layout.align > i64::MAX as u64 {
+        return Err(CompileError::new(
+            "object exact layout alignment overflows codegen address range",
+        ));
+    }
+    Ok(Some(layout))
 }
 
 fn symbol_local_kind(kind: SymbolKind) -> Option<LocalKind> {
@@ -1314,20 +1355,50 @@ fn place_type_element(place: &PlaceType) -> Option<ScalarType> {
     }
 }
 
-fn place_index_for_projection(base: Place, word_offset: i32, result: &PlaceType) -> Place {
+fn place_index_for_byte_offset(
+    base: Place,
+    byte_offset: u64,
+    result: &PlaceType,
+) -> Result<Place, CompileError> {
+    if matches!(result, PlaceType::Pointer { .. }) {
+        return Err(CompileError::new(
+            "CommonC scalar pointer-valued record fields require pointer-slot MIR lowering",
+        ));
+    }
+    let unit = place_projection_unit_bytes(result);
+    if byte_offset % unit != 0 {
+        return Err(CompileError::new(
+            "CommonC field offset is not representable by scalar MIR places",
+        ));
+    }
+    let offset = i32::try_from(byte_offset / unit)
+        .map_err(|_| CompileError::new("CommonC field offset overflows MIR index"))?;
+    Ok(place_index_for_projection(base, offset, result))
+}
+
+fn place_index_for_projection(base: Place, offset: i32, result: &PlaceType) -> Place {
     match result {
         PlaceType::CommonCPointer { .. } => Place::PointerIndex {
             base: Box::new(base),
-            index: Operand::Const(ConstValue::I32(word_offset)),
+            index: Operand::Const(ConstValue::I32(offset)),
             stride: 1,
             pointee: ScalarType::I32,
         },
         _ => Place::Index {
             base: Box::new(base),
-            index: Operand::Const(ConstValue::I32(word_offset)),
+            index: Operand::Const(ConstValue::I32(offset)),
             stride: 1,
             element: place_type_element(result).unwrap_or(ScalarType::I32),
         },
+    }
+}
+
+fn place_projection_unit_bytes(result: &PlaceType) -> u64 {
+    match result {
+        PlaceType::Scalar(scalar) => scalar.storage_bytes(),
+        PlaceType::Array(array) => array.element.storage_bytes(),
+        PlaceType::Pointer { .. } | PlaceType::CommonCPointer { .. } => 8,
+        PlaceType::CommonCObject { .. } => 1,
     }
 }
 

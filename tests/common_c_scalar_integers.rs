@@ -271,10 +271,11 @@ fn legacy_non_c_integer_global_bytes_keep_four_byte_units() {
             pointee: ScalarType::I32,
         },
         object: None,
+        layout: None,
         init: GlobalInit::Zero,
         compiler_internal: false,
     };
-    assert_eq!(lir_global_bytes(&pointer), 4);
+    assert_eq!(lir_global_bytes(&pointer).expect("global bytes"), 4);
 
     let legacy_array = LirGlobal {
         symbol: SymbolId::from_raw(2),
@@ -282,11 +283,13 @@ fn legacy_non_c_integer_global_bytes_keep_four_byte_units() {
         object: Some(MirObjectType {
             element: ScalarType::I32,
             dims: vec![3],
+            layout: None,
         }),
+        layout: None,
         init: GlobalInit::Zero,
         compiler_internal: false,
     };
-    assert_eq!(lir_global_bytes(&legacy_array), 12);
+    assert_eq!(lir_global_bytes(&legacy_array).expect("global bytes"), 12);
 
     let scalar_integer_array = LirGlobal {
         symbol: SymbolId::from_raw(3),
@@ -294,11 +297,16 @@ fn legacy_non_c_integer_global_bytes_keep_four_byte_units() {
         object: Some(MirObjectType {
             element: ScalarType::CInteger(CIntegerKind::LongLong(IntSign::Unsigned)),
             dims: vec![2],
+            layout: None,
         }),
+        layout: None,
         init: GlobalInit::Zero,
         compiler_internal: false,
     };
-    assert_eq!(lir_global_bytes(&scalar_integer_array), 16);
+    assert_eq!(
+        lir_global_bytes(&scalar_integer_array).expect("global bytes"),
+        16
+    );
 }
 
 #[test]

@@ -1,6 +1,7 @@
 use crate::collection::{Arena, Id};
 use crate::hir::symbol::{FunctionSig, SymbolId, SymbolTable};
 use crate::hir::tree::GlobalInit;
+use crate::hir::type_context::ObjectLayout;
 use crate::hir::types::{CIntegerKind, ConstValue, HirType, ScalarType, ValueType, product_or_one};
 
 pub type LocalId = Id<LocalDecl>;
@@ -18,6 +19,7 @@ pub struct MirGlobal {
     pub symbol: SymbolId,
     pub ty: MirType,
     pub object: Option<MirObjectType>,
+    pub layout: Option<ObjectLayout>,
     pub init: GlobalInit,
     /// Compiler-owned storage has no source-level linkage and may be emitted
     /// under a local, read-only assembly label.
@@ -127,6 +129,7 @@ impl MirType {
 pub struct MirObjectType {
     pub element: ScalarType,
     pub dims: Vec<usize>,
+    pub layout: Option<ObjectLayout>,
 }
 
 impl MirObjectType {

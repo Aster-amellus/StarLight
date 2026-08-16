@@ -422,6 +422,22 @@ pub struct ObjectLayout {
     pub align: u64,
 }
 
+impl ObjectLayout {
+    pub const fn new(size: u64, align: u64) -> Self {
+        Self { size, align }
+    }
+}
+
+impl DataLayout {
+    pub const fn pointer_layout(self) -> ObjectLayout {
+        ObjectLayout::new(self.pointer_size, self.pointer_align)
+    }
+
+    pub const fn scalar_layout(self) -> ObjectLayout {
+        ObjectLayout::new(self.scalar_size, self.scalar_align)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldLayout {
     pub name: String,

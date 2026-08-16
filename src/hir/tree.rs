@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::hir::TargetDataModel;
 use crate::hir::symbol::SymbolId;
 use crate::hir::type_context::{BitFieldLayout, TypeContext, TypeId};
 use crate::hir::types::{ArrayType, ConstValue, ScalarType, TypeOf, ValueType};
@@ -9,6 +10,7 @@ pub struct HirProgram {
     pub symbols: crate::hir::symbol::SymbolTable,
     pub globals: Vec<HirGlobal>,
     pub functions: Vec<HirFunction>,
+    data_model: TargetDataModel,
     type_context: TypeContext,
     symbol_types: BTreeMap<SymbolId, TypeId>,
 }
@@ -18,6 +20,7 @@ impl HirProgram {
         symbols: crate::hir::symbol::SymbolTable,
         globals: Vec<HirGlobal>,
         functions: Vec<HirFunction>,
+        data_model: TargetDataModel,
         type_context: TypeContext,
         symbol_types: BTreeMap<SymbolId, TypeId>,
     ) -> Self {
@@ -25,6 +28,7 @@ impl HirProgram {
             symbols,
             globals,
             functions,
+            data_model,
             type_context,
             symbol_types,
         }
@@ -32,6 +36,10 @@ impl HirProgram {
 
     pub const fn type_context(&self) -> &TypeContext {
         &self.type_context
+    }
+
+    pub const fn data_model(&self) -> &TargetDataModel {
+        &self.data_model
     }
 
     pub fn symbol_type(&self, symbol: SymbolId) -> Option<TypeId> {

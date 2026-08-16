@@ -240,7 +240,7 @@ impl AliasFacts {
             {
                 Some(MemoryKey::ConstIndex {
                     base: self.index_root_base(place),
-                    place: place_key(place),
+                    place: place_key(place)?,
                 })
             }
             Place::Local(_)
@@ -268,7 +268,7 @@ impl AliasFacts {
             | Place::Index { .. }
             | Place::PointerIndex { .. } => Some(MemoryKey::ExactPlace {
                 base: self.place_base(place),
-                place: place_key(place),
+                place: place_key(place)?,
             }),
         }
     }
@@ -685,36 +685,45 @@ fn const_index_path(place: &PlaceKey) -> Option<ConstIndexPath<'_>> {
     }
 }
 
-fn place_key(place: &Place) -> PlaceKey {
+fn place_key(place: &Place) -> Option<PlaceKey> {
     match place {
-        Place::Local(local) => PlaceKey::Local(local.raw()),
-        Place::Global(symbol) => PlaceKey::Global(symbol.raw()),
-        Place::Deref(local) => PlaceKey::DerefLocal(local.raw()),
+        Place::Local(local) => Some(PlaceKey::Local(local.raw())),
+        Place::Global(symbol) => Some(PlaceKey::Global(symbol.raw())),
+        Place::Deref(local) => Some(PlaceKey::DerefLocal(local.raw())),
         Place::Index {
             base,
             index,
             stride,
-            ..
-        }
-        | Place::PointerIndex {
+            element,
+        } => Some(PlaceKey::Index {
+            base: Box::new(place_key(base)?),
+            index: operand_key(index)?,
+            stride: place_byte_stride(*stride, element.storage_bytes())?,
+        }),
+        Place::PointerIndex {
             base,
             index,
             stride,
             ..
-        } => PlaceKey::Index {
-            base: Box::new(place_key(base)),
-            index: operand_key(index),
-            stride: *stride,
-        },
+        } => Some(PlaceKey::Index {
+            base: Box::new(place_key(base)?),
+            index: operand_key(index)?,
+            stride: place_byte_stride(*stride, 8)?,
+        }),
     }
 }
 
-fn operand_key(operand: &Operand) -> OperandKey {
+fn operand_key(operand: &Operand) -> Option<OperandKey> {
     match operand {
-        Operand::Const(value) => OperandKey::Const(*value),
-        Operand::Copy(place) => OperandKey::Copy(Box::new(place_key(place))),
-        Operand::Move(place) => OperandKey::Move(Box::new(place_key(place))),
+        Operand::Const(value) => Some(OperandKey::Const(*value)),
+        Operand::Copy(place) => Some(OperandKey::Copy(Box::new(place_key(place)?))),
+        Operand::Move(place) => Some(OperandKey::Move(Box::new(place_key(place)?))),
     }
+}
+
+fn place_byte_stride(stride: usize, element_bytes: u64) -> Option<usize> {
+    let bytes = usize::try_from(element_bytes).ok()?;
+    stride.checked_mul(bytes)
 }
 
 fn place_has_const_index_path(place: &Place) -> bool {

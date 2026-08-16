@@ -263,6 +263,7 @@ pub fn build_typed_hir_with_config(
         type_features,
         type_spec,
         require_vector,
+        target,
         ..
     } = config;
     if require_vector {
@@ -281,7 +282,11 @@ pub fn build_typed_hir_with_config(
         type_spec,
     )?;
     let program = parser.parse_program()?;
-    hir::build_typed_hir(&program)
+    let target = target.executable()?;
+    let data_model = target.data_model().copied().ok_or_else(|| {
+        CompileError::new("selected target does not define a scalar data model for HIR lowering")
+    })?;
+    hir::builder::build_typed_hir_with_data_model(&program, data_model)
 }
 
 pub fn compile_to_hir_dump(source: &str) -> Result<String, CompileError> {

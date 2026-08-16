@@ -57,7 +57,7 @@ impl<'a> FunctionBuilder<'a> {
         let doms = DominatorTree::new(function, &cfg);
         let ssa_plan = SsaLitePlan::new(function);
         let promotable = ssa_plan.promotable_scalars().clone();
-        let (memory_objects, local_memory_objects) = memory_objects(function);
+        let (memory_objects, local_memory_objects) = memory_objects(function)?;
         let scalar_address_aliases = ssa_plan
             .scalar_address_aliases()
             .iter()
@@ -815,7 +815,7 @@ fn ssa_block(block: BasicBlockId) -> MirSsaBlockId {
 
 fn memory_objects(
     function: &MirFunction,
-) -> (Arena<MemoryObjectDecl>, HashMap<u32, MemoryObjectId>) {
+) -> Result<(Arena<MemoryObjectDecl>, HashMap<u32, MemoryObjectId>), CompileError> {
     let mut objects = Arena::new();
     let mut local_objects = HashMap::new();
     for (local_id, local) in function.locals.iter() {
@@ -825,25 +825,44 @@ fn memory_objects(
             object: local.object.clone(),
             kind: local.kind,
             source: Some(local_id),
-            bytes: local_size(local),
-            align: 8,
+            bytes: local_size(local)?,
+            align: local_align(local)?,
         });
         local_objects.insert(local_id.raw(), object);
     }
-    (objects, local_objects)
+    Ok((objects, local_objects))
 }
 
-fn local_size(local: &LocalDecl) -> i64 {
+fn local_size(local: &LocalDecl) -> Result<i64, CompileError> {
     if matches!(local.ty, MirType::Pointer { .. }) {
-        return 8;
+        return Ok(8);
+    }
+    if let Some(layout) = local.object.as_ref().and_then(|object| object.layout) {
+        return i64::try_from(layout.size)
+            .map_err(|_| CompileError::new("MIR object layout size overflows i64"));
     }
     if let Some(object) = &local.object {
-        return (object.element_count() as i64 * object.element.storage_bytes() as i64).max(4);
+        let elements = i64::try_from(object.element_count())
+            .map_err(|_| CompileError::new("MIR object element count overflows i64"))?;
+        let bytes = i64::try_from(object.element.storage_bytes())
+            .map_err(|_| CompileError::new("MIR object element size overflows i64"))?;
+        return elements
+            .checked_mul(bytes)
+            .map(|size| size.max(4))
+            .ok_or_else(|| CompileError::new("MIR object size overflows i64"));
     }
-    match local.ty {
+    Ok(match local.ty {
         MirType::Void => 0,
         MirType::I32 | MirType::F32 => 4,
         MirType::CInteger(kind) => (kind.bits() as i64 + 7) / 8,
         MirType::Pointer { .. } => 8,
+    })
+}
+
+fn local_align(local: &LocalDecl) -> Result<i64, CompileError> {
+    if let Some(layout) = local.object.as_ref().and_then(|object| object.layout) {
+        return i64::try_from(layout.align)
+            .map_err(|_| CompileError::new("MIR object layout alignment overflows i64"));
     }
+    Ok(8)
 }

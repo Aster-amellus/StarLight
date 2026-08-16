@@ -497,13 +497,14 @@ impl<'a> LowerContext<'a> {
             } => {
                 let base = self.place_address(place)?;
                 let zero = self.zero_value(scalar_mir_type(*element));
+                let bytes = i64::try_from(element.storage_bytes())
+                    .map_err(|_| CompileError::new("zero-init element size overflows i64"))?;
                 for index in 0..*elements {
-                    self.store_addr_offset(
-                        base,
-                        zero,
-                        scalar_mir_type(*element),
-                        (index as i64) * 4,
-                    );
+                    let offset = i64::try_from(index)
+                        .map_err(|_| CompileError::new("zero-init index overflows i64"))?
+                        .checked_mul(bytes)
+                        .ok_or_else(|| CompileError::new("zero-init byte offset overflows i64"))?;
+                    self.store_addr_offset(base, zero, scalar_mir_type(*element), offset);
                 }
                 Ok(())
             }
@@ -2017,22 +2018,28 @@ impl<'a> LowerContext<'a> {
         &mut self,
         place: &LirPlace,
     ) -> Result<Option<(MachineReg, i64)>, CompileError> {
-        let (base, index, stride) = match place {
+        let (base, index, scale) = match place {
             LirPlace::Index {
                 base,
                 index: LirOperand::Const(ConstValue::I32(index)),
                 stride,
-                ..
-            }
-            | LirPlace::PointerIndex {
+                element,
+            } => (
+                base,
+                index,
+                address_scale(*stride, element.storage_bytes(), "LIR index")?,
+            ),
+            LirPlace::PointerIndex {
                 base,
                 index: LirOperand::Const(ConstValue::I32(index)),
                 stride,
                 ..
-            } => (base, index, stride),
+            } => (base, index, address_scale(*stride, 8, "LIR pointer index")?),
             _ => return Ok(None),
         };
-        let offset = i64::from(*index) * (*stride as i64) * 4;
+        let offset = i64::from(*index)
+            .checked_mul(scale)
+            .ok_or_else(|| CompileError::new("constant LIR index byte offset overflows i64"))?;
         if !is_imm12(offset) {
             return Ok(None);
         }
@@ -2085,83 +2092,37 @@ impl<'a> LowerContext<'a> {
                 base,
                 index,
                 stride,
-                ..
+                element,
+            } => {
+                let scale = address_scale(*stride, element.storage_bytes(), "LIR index")?;
+                self.place_index_address(base, index, scale)
             }
-            | LirPlace::PointerIndex {
+            LirPlace::PointerIndex {
                 base,
                 index,
                 stride,
                 ..
             } => {
-                if let LirOperand::Const(ConstValue::I32(index)) = index {
-                    let offset = i64::from(*index) * (*stride as i64) * 4;
-                    if is_imm12(offset) {
-                        let base = self.place_address(base)?;
-                        if offset == 0 {
-                            return Ok(base);
-                        }
-                        let dst = self.temp(
-                            RegClass::Int,
-                            Some(MirType::Pointer {
-                                pointee: ScalarType::I32,
-                            }),
-                            "idxaddr",
-                        );
-                        self.inst(
-                            MachineOpcode::Rv(RvOpcode::Addi),
-                            vec![
-                                reg(MachineReg::virt(dst)),
-                                reg(base),
-                                MachineOperand::imm(offset),
-                            ],
-                        );
-                        return Ok(MachineReg::virt(dst));
-                    }
-                    if let Ok(offset) = i32::try_from(offset) {
-                        let base = self.place_address(base)?;
-                        let byte_offset = self.const_reg(ConstValue::I32(offset), MirType::I32);
-                        let dst = self.temp(
-                            RegClass::Int,
-                            Some(MirType::Pointer {
-                                pointee: ScalarType::I32,
-                            }),
-                            "idxaddr",
-                        );
-                        // PERF: Loop strength reduction represents a constant cursor step as
-                        // Index(base, 1, stride). Materializing the final byte displacement
-                        // turns a 4096-byte step from `li 1; slli 12; add` into `li 4096; add`;
-                        // many_mat_cal-2 executes this path once per innermost iteration.
-                        self.inst(
-                            MachineOpcode::Rv(RvOpcode::Add),
-                            vec![reg(MachineReg::virt(dst)), reg(base), reg(byte_offset)],
-                        );
-                        return Ok(MachineReg::virt(dst));
-                    }
-                }
+                let scale = address_scale(*stride, 8, "LIR pointer index")?;
+                self.place_index_address(base, index, scale)
+            }
+        }
+    }
+
+    fn place_index_address(
+        &mut self,
+        base: &LirPlace,
+        index: &LirOperand,
+        scale: i64,
+    ) -> Result<MachineReg, CompileError> {
+        if let LirOperand::Const(ConstValue::I32(index)) = index {
+            let offset = i64::from(*index)
+                .checked_mul(scale)
+                .ok_or_else(|| CompileError::new("constant LIR index byte offset overflows i64"))?;
+            if is_imm12(offset) {
                 let base = self.place_address(base)?;
-                let index = self.lower_operand(index, MirType::I32)?;
-                let scaled = self.temp(RegClass::Int, Some(MirType::I32), "idxscale");
-                let scale = (*stride as i64) * 4;
-                if scale > 0 && (scale & (scale - 1)) == 0 {
-                    self.inst(
-                        MachineOpcode::Rv(RvOpcode::Slli),
-                        vec![
-                            reg(MachineReg::virt(scaled)),
-                            reg(index),
-                            MachineOperand::imm(i64::from(scale.trailing_zeros())),
-                        ],
-                    );
-                } else {
-                    let lowered = i32::try_from(scale)
-                        .ok()
-                        .is_some_and(|scale| self.lower_i32_mul_const(index, scaled, scale));
-                    if !lowered {
-                        let scale_reg = self.const_reg(ConstValue::I32(scale as i32), MirType::I32);
-                        self.inst(
-                            MachineOpcode::Rv(RvOpcode::Mulw),
-                            vec![reg(MachineReg::virt(scaled)), reg(index), reg(scale_reg)],
-                        );
-                    }
+                if offset == 0 {
+                    return Ok(base);
                 }
                 let dst = self.temp(
                     RegClass::Int,
@@ -2171,16 +2132,79 @@ impl<'a> LowerContext<'a> {
                     "idxaddr",
                 );
                 self.inst(
-                    MachineOpcode::Rv(RvOpcode::Add),
+                    MachineOpcode::Rv(RvOpcode::Addi),
                     vec![
                         reg(MachineReg::virt(dst)),
                         reg(base),
-                        reg(MachineReg::virt(scaled)),
+                        MachineOperand::imm(offset),
                     ],
                 );
-                Ok(MachineReg::virt(dst))
+                return Ok(MachineReg::virt(dst));
+            }
+            if let Ok(offset) = i32::try_from(offset) {
+                let base = self.place_address(base)?;
+                let byte_offset = self.const_reg(ConstValue::I32(offset), MirType::I32);
+                let dst = self.temp(
+                    RegClass::Int,
+                    Some(MirType::Pointer {
+                        pointee: ScalarType::I32,
+                    }),
+                    "idxaddr",
+                );
+                // PERF: Loop strength reduction represents a constant cursor step as
+                // Index(base, 1, stride). Materializing the final byte displacement
+                // turns a 4096-byte step from `li 1; slli 12; add` into `li 4096; add`;
+                // many_mat-cal-2 executes this path once per innermost iteration.
+                self.inst(
+                    MachineOpcode::Rv(RvOpcode::Add),
+                    vec![reg(MachineReg::virt(dst)), reg(base), reg(byte_offset)],
+                );
+                return Ok(MachineReg::virt(dst));
             }
         }
+
+        let base = self.place_address(base)?;
+        let index = self.lower_operand(index, MirType::I32)?;
+        let scaled = self.temp(RegClass::Int, Some(MirType::I32), "idxscale");
+        if scale > 0 && (scale & (scale - 1)) == 0 {
+            self.inst(
+                MachineOpcode::Rv(RvOpcode::Slli),
+                vec![
+                    reg(MachineReg::virt(scaled)),
+                    reg(index),
+                    MachineOperand::imm(i64::from(scale.trailing_zeros())),
+                ],
+            );
+        } else {
+            let lowered = i32::try_from(scale)
+                .ok()
+                .is_some_and(|scale| self.lower_i32_mul_const(index, scaled, scale));
+            if !lowered {
+                let scale = i32::try_from(scale)
+                    .map_err(|_| CompileError::new("dynamic LIR index scale overflows i32"))?;
+                let scale_reg = self.const_reg(ConstValue::I32(scale), MirType::I32);
+                self.inst(
+                    MachineOpcode::Rv(RvOpcode::Mulw),
+                    vec![reg(MachineReg::virt(scaled)), reg(index), reg(scale_reg)],
+                );
+            }
+        }
+        let dst = self.temp(
+            RegClass::Int,
+            Some(MirType::Pointer {
+                pointee: ScalarType::I32,
+            }),
+            "idxaddr",
+        );
+        self.inst(
+            MachineOpcode::Rv(RvOpcode::Add),
+            vec![
+                reg(MachineReg::virt(dst)),
+                reg(base),
+                reg(MachineReg::virt(scaled)),
+            ],
+        );
+        Ok(MachineReg::virt(dst))
     }
 
     fn load_addr(&mut self, addr: MachineReg, ty: MirType) -> MachineReg {
@@ -3092,6 +3116,16 @@ fn const_i32(operand: &LirOperand) -> Option<i32> {
         return None;
     };
     Some(value.to_i32())
+}
+
+fn address_scale(stride: usize, element_bytes: u64, context: &str) -> Result<i64, CompileError> {
+    let stride = u64::try_from(stride)
+        .map_err(|_| CompileError::new(format!("{context} stride overflows u64")))?;
+    let scale = stride
+        .checked_mul(element_bytes)
+        .ok_or_else(|| CompileError::new(format!("{context} byte scale overflows u64")))?;
+    i64::try_from(scale)
+        .map_err(|_| CompileError::new(format!("{context} byte scale overflows i64")))
 }
 
 fn is_imm12(value: i64) -> bool {
