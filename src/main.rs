@@ -7,7 +7,8 @@ use std::thread;
 
 use starlight_compiler::{
     BuiltinProfile, CommonCFeatureSet, CompileOptions, CompilerConfig, CompilerDebugOptions,
-    LanguageProfile, compile_to_asm_with_config_and_debug, compile_to_hir_dump_with_config,
+    DraftTypeSpec, ExecutableTypeSpec, LanguageProfile, TypeFeatureSet,
+    compile_to_asm_with_config_and_debug, compile_to_hir_dump_with_config,
     compile_to_lir_dump_with_config_and_debug, compile_to_mir_dump_with_config_and_debug,
     compile_to_ssa_dump_with_config_and_debug,
 };
@@ -83,6 +84,8 @@ fn parse_cli(args: Vec<String>) -> Result<Cli, String> {
     let mut optimize = false;
     let mut language_profile = LanguageProfile::default();
     let mut common_c_features = CommonCFeatureSet::default();
+    let mut type_features = TypeFeatureSet::default();
+    let mut type_spec_path = None;
     let mut target = BuiltinProfile::ScalarRv64Gc;
     let mut require_vector = false;
     let mut debug = CompilerDebugOptions::default();
@@ -136,6 +139,28 @@ fn parse_cli(args: Vec<String>) -> Result<Cli, String> {
                 common_c_features = value
                     .parse::<CommonCFeatureSet>()
                     .map_err(|error| error.to_string())?;
+                i += 2;
+            }
+            "--type-features" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--type-features requires a CSV list or 'all'".to_string())?;
+                if value.starts_with('-') {
+                    return Err("--type-features requires a CSV list or 'all'".to_string());
+                }
+                type_features = value
+                    .parse::<TypeFeatureSet>()
+                    .map_err(|error| error.to_string())?;
+                i += 2;
+            }
+            "--type-spec" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--type-spec requires a JSON file path".to_string())?;
+                if value.starts_with('-') {
+                    return Err("--type-spec requires a JSON file path".to_string());
+                }
+                type_spec_path = Some(value.clone());
                 i += 2;
             }
             "--target" => {
@@ -236,19 +261,39 @@ fn parse_cli(args: Vec<String>) -> Result<Cli, String> {
     {
         return Err("--common-c-features requires --language-profile common-c".to_string());
     }
+    if !type_features.is_empty() && language_profile != LanguageProfile::CommonC {
+        return Err("--type-features requires --language-profile common-c".to_string());
+    }
+    let type_spec = type_spec_path.as_deref().map(load_type_spec).transpose()?;
+
+    let mut config = CompilerConfig::new()
+        .with_compile_options(CompileOptions { optimize })
+        .with_language_profile(language_profile)
+        .with_common_c_features(common_c_features)
+        .with_type_features(type_features)
+        .with_builtin_target(target)
+        .with_require_vector(require_vector);
+    if let Some(type_spec) = type_spec {
+        config = config.with_type_spec(type_spec);
+    }
 
     Ok(Cli {
         input: input.ok_or_else(|| "missing input file".to_string())?,
         output: output.ok_or_else(|| "missing output path; pass -o <file>".to_string())?,
-        config: CompilerConfig::new()
-            .with_compile_options(CompileOptions { optimize })
-            .with_language_profile(language_profile)
-            .with_common_c_features(common_c_features)
-            .with_builtin_target(target)
-            .with_require_vector(require_vector),
+        config,
         mode,
         debug,
     })
+}
+
+fn load_type_spec(path: &str) -> Result<ExecutableTypeSpec, String> {
+    let json = fs::read_to_string(path)
+        .map_err(|error| format!("failed to read type spec '{path}': {error}"))?;
+    let draft = DraftTypeSpec::from_json(&json)
+        .map_err(|error| format!("failed to parse type spec '{path}': {error}"))?;
+    draft
+        .validate()
+        .map_err(|error| format!("failed to validate type spec '{path}': {error}"))
 }
 
 fn parse_target(value: &str) -> Result<BuiltinProfile, String> {
@@ -316,7 +361,43 @@ fn set_output_mode(mode: &mut Option<OutputMode>, new_mode: OutputMode) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use starlight_compiler::TargetSelection;
+    use starlight_compiler::{TargetSelection, build_typed_hir_with_config};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+
+    struct TempFile {
+        path: PathBuf,
+    }
+
+    impl TempFile {
+        fn new(contents: &str) -> Result<Self, String> {
+            let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!(
+                "starlight-type-spec-{}-{id}.json",
+                std::process::id()
+            ));
+            fs::write(&path, contents).map_err(|error| {
+                format!("failed to write temp file '{}': {error}", path.display())
+            })?;
+            Ok(Self { path })
+        }
+
+        fn path_string(&self) -> String {
+            self.path.display().to_string()
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+
+    fn contextual_alias_spec_json() -> &'static str {
+        r#"{"schema_version":1,"aliases":[{"name":"INT","target":"int","binding":"contextual"}]}"#
+    }
 
     #[test]
     fn parse_cli_defaults_to_sysy2022_profile() {
@@ -330,6 +411,8 @@ mod tests {
 
         assert_eq!(cli.config.language_profile(), LanguageProfile::SysY2022);
         assert_eq!(cli.config.common_c_features(), CommonCFeatureSet::empty());
+        assert!(cli.config.type_features().is_empty());
+        assert!(cli.config.type_spec().is_none());
         assert!(!cli.config.compile_options().optimize);
         assert_eq!(
             cli.config.target(),
@@ -390,6 +473,227 @@ mod tests {
         assert_eq!(
             error,
             "--common-c-features requires --language-profile common-c"
+        );
+    }
+
+    #[test]
+    fn parse_cli_accepts_type_features_and_type_spec_file() {
+        let spec = TempFile::new(contextual_alias_spec_json())
+            .unwrap_or_else(|error| panic!("temp file setup failed: {error}"));
+        let cli = parse_cli(vec![
+            "test.c".to_string(),
+            "--language-profile".to_string(),
+            "common-c".to_string(),
+            "--type-features".to_string(),
+            "aliases".to_string(),
+            "--type-spec".to_string(),
+            spec.path_string(),
+            "--emit-hir".to_string(),
+            "-o".to_string(),
+            "test.hir".to_string(),
+        ])
+        .unwrap_or_else(|error| panic!("parse_cli failed: {error}"));
+
+        assert_eq!(cli.config.type_features().to_string(), "aliases");
+        assert_eq!(
+            cli.config
+                .type_spec()
+                .and_then(|spec| spec.alias("INT"))
+                .map(|alias| alias.name()),
+            Some("INT")
+        );
+    }
+
+    #[test]
+    fn parse_cli_rejects_missing_type_feature_value() {
+        let error = parse_cli(vec![
+            "test.c".to_string(),
+            "--language-profile".to_string(),
+            "common-c".to_string(),
+            "--type-features".to_string(),
+            "-S".to_string(),
+            "-o".to_string(),
+            "test.s".to_string(),
+        ])
+        .unwrap_err();
+
+        assert_eq!(error, "--type-features requires a CSV list or 'all'");
+    }
+
+    #[test]
+    fn parse_cli_rejects_missing_type_spec_value() {
+        let error = parse_cli(vec![
+            "test.c".to_string(),
+            "--language-profile".to_string(),
+            "common-c".to_string(),
+            "--type-spec".to_string(),
+            "-S".to_string(),
+            "-o".to_string(),
+            "test.s".to_string(),
+        ])
+        .unwrap_err();
+
+        assert_eq!(error, "--type-spec requires a JSON file path");
+    }
+
+    #[test]
+    fn parse_cli_rejects_missing_type_spec_file_with_path_context() {
+        let missing = env::temp_dir()
+            .join(format!(
+                "starlight-missing-type-spec-{}-{}.json",
+                std::process::id(),
+                NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+            ))
+            .display()
+            .to_string();
+        let error = parse_cli(vec![
+            "test.c".to_string(),
+            "--language-profile".to_string(),
+            "common-c".to_string(),
+            "--type-spec".to_string(),
+            missing.clone(),
+            "-S".to_string(),
+            "-o".to_string(),
+            "test.s".to_string(),
+        ])
+        .unwrap_err();
+
+        assert!(
+            error.contains(&format!("failed to read type spec '{missing}'")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn parse_cli_rejects_malformed_type_spec_with_path_context() {
+        let spec =
+            TempFile::new("{").unwrap_or_else(|error| panic!("temp file setup failed: {error}"));
+        let path = spec.path_string();
+        let error = parse_cli(vec![
+            "test.c".to_string(),
+            "--language-profile".to_string(),
+            "common-c".to_string(),
+            "--type-spec".to_string(),
+            path.clone(),
+            "-S".to_string(),
+            "-o".to_string(),
+            "test.s".to_string(),
+        ])
+        .unwrap_err();
+
+        assert!(
+            error.contains(&format!("failed to parse type spec '{path}'")),
+            "{error}"
+        );
+        assert!(error.contains("invalid type spec JSON"), "{error}");
+    }
+
+    #[test]
+    fn parse_cli_rejects_unknown_type_spec_field_with_path_context() {
+        let spec = TempFile::new(r#"{"schema_version":1,"aliases":[],"extra":0}"#)
+            .unwrap_or_else(|error| panic!("temp file setup failed: {error}"));
+        let path = spec.path_string();
+        let error = parse_cli(vec![
+            "test.c".to_string(),
+            "--language-profile".to_string(),
+            "common-c".to_string(),
+            "--type-spec".to_string(),
+            path.clone(),
+            "-S".to_string(),
+            "-o".to_string(),
+            "test.s".to_string(),
+        ])
+        .unwrap_err();
+
+        assert!(
+            error.contains(&format!("failed to parse type spec '{path}'")),
+            "{error}"
+        );
+        assert!(error.contains("unknown field"), "{error}");
+    }
+
+    #[test]
+    fn parse_cli_rejects_type_spec_validation_error_with_path_context() {
+        let spec = TempFile::new(r#"{"schema_version":1,"aliases":[{"name":"INT"}]}"#)
+            .unwrap_or_else(|error| panic!("temp file setup failed: {error}"));
+        let path = spec.path_string();
+        let error = parse_cli(vec![
+            "test.c".to_string(),
+            "--language-profile".to_string(),
+            "common-c".to_string(),
+            "--type-spec".to_string(),
+            path.clone(),
+            "-S".to_string(),
+            "-o".to_string(),
+            "test.s".to_string(),
+        ])
+        .unwrap_err();
+
+        assert!(
+            error.contains(&format!("failed to validate type spec '{path}'")),
+            "{error}"
+        );
+        assert!(error.contains("aliases[0].target"), "{error}");
+    }
+
+    #[test]
+    fn parse_cli_keeps_spec_without_alias_feature_for_compiler_validation() {
+        let spec = TempFile::new(contextual_alias_spec_json())
+            .unwrap_or_else(|error| panic!("temp file setup failed: {error}"));
+        let cli = parse_cli(vec![
+            "test.c".to_string(),
+            "--language-profile".to_string(),
+            "common-c".to_string(),
+            "--type-spec".to_string(),
+            spec.path_string(),
+            "--emit-hir".to_string(),
+            "-o".to_string(),
+            "test.hir".to_string(),
+        ])
+        .unwrap_or_else(|error| panic!("parse_cli failed: {error}"));
+
+        let error = build_typed_hir_with_config("INT x; int main(void) { return 0; }", cli.config)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("type aliases"), "{error}");
+        assert!(error.contains("aliases"), "{error}");
+    }
+
+    #[test]
+    fn parse_cli_rejects_type_features_for_sysy() {
+        let error = parse_cli(vec![
+            "test.sy".to_string(),
+            "--type-features".to_string(),
+            "aliases".to_string(),
+            "-S".to_string(),
+            "-o".to_string(),
+            "test.s".to_string(),
+        ])
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            "--type-features requires --language-profile common-c"
+        );
+    }
+
+    #[test]
+    fn parse_cli_rejects_type_features_for_sysy_before_loading_type_spec() {
+        let error = parse_cli(vec![
+            "test.sy".to_string(),
+            "--type-features".to_string(),
+            "aliases".to_string(),
+            "--type-spec".to_string(),
+            "missing-type-spec.json".to_string(),
+            "-S".to_string(),
+            "-o".to_string(),
+            "test.s".to_string(),
+        ])
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            "--type-features requires --language-profile common-c"
         );
     }
 

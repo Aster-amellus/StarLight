@@ -13,6 +13,7 @@ compiler testcase.sy --emit-ssa -o testcase.ssa
 compiler testcase.sy --emit-lir -o testcase.lir
 compiler testcase.c --language-profile common-c -S -o testcase.s
 compiler testcase.c --language-profile common-c --common-c-features typedefs -S -o testcase.s
+compiler testcase.c --language-profile common-c --type-features aliases --type-spec types.json -S -o testcase.s
 ```
 
 The implementation focuses on a correct, reviewable baseline:
@@ -39,6 +40,12 @@ Current backend coverage:
 - `--common-c-features <csv|types|all>`: enable individually gated CommonC
   type extensions. The set is empty by default and requires
   `--language-profile common-c`;
+- `--type-features <csv|all>` and `--type-spec <json-path>`: enable
+  source type features and load an executable type specification. The only
+  source type feature in schema v1 is `aliases`; non-empty type features
+  require `--language-profile common-c`, and a spec containing aliases requires
+  `--type-features aliases`. The compiler validates the feature/spec
+  combination even when the config is built programmatically;
 - supported: integer and float globals, local variables, constants, arrays,
   functions, calls, control flow, short-circuit logic, `starttime`/`stoptime`
   lowering, SysY runtime I/O calls, and RV64GC assembly accepted by
@@ -111,9 +118,32 @@ compiler testcase.sy -S -O1 -o testcase.s --dump-before simplify-cfg --dump-afte
 compiler testcase.sy -S -O1 -o testcase.s --print-pass-stats --time-passes
 compiler testcase.c -S -o testcase.s --language-profile common-c
 compiler testcase.c -S -o testcase.s --language-profile common-c --common-c-features typedefs
+compiler testcase.c -S -o testcase.s --language-profile common-c --type-features aliases --type-spec types.json
 ```
 
 These flags enable verification or print diagnostics to stderr. They do not change the output file.
+
+Source type spec schema v1 is JSON. `aliases` maps explicit source spellings to
+trusted built-in source types and chooses whether the spelling behaves like a
+contextual typedef name or like a reserved profile keyword:
+
+```json
+{
+  "schema_version": 1,
+  "aliases": [
+    { "name": "INT", "target": "int", "binding": "contextual" },
+    { "name": "REAL", "target": "float", "binding": "contextual" },
+    { "name": "VOID", "target": "void", "binding": "reserved" }
+  ]
+}
+```
+
+Valid alias targets are `void`, `int`, and `float`. Valid bindings are
+`contextual` and `reserved`. Contextual aliases enter the ordinary typedef
+namespace and may be shadowed by inner ordinary declarations. Reserved aliases
+may be used as type specifiers but may not be redeclared or reused in other
+identifier positions such as tags, members, enum constants, variables,
+parameters, function names, member access, or designators.
 
 Compiler fuzzing uses checked-in PR corpus and manifest-driven nightly/weekly
 generator runs:
