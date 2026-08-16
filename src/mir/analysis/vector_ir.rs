@@ -863,7 +863,7 @@ fn place_mentions_local(place: &Place, local: LocalId) -> bool {
     match place {
         Place::Local(candidate) | Place::Deref(candidate) => *candidate == local,
         Place::Global(_) => false,
-        Place::Index { base, index, .. } => {
+        Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } => {
             place_mentions_local(base, local) || operand_mentions_local(index, local, false)
         }
     }
@@ -1004,8 +1004,14 @@ mod tests {
     fn pointer_store_counts_address_and_value_temp_uses() {
         let address = LocalId::from_raw(3);
         let value = LocalId::from_raw(4);
+        let index = LocalId::from_raw(5);
         let pointer_store = Statement::StorePointer {
-            place: Place::Deref(address),
+            place: Place::PointerIndex {
+                base: Box::new(Place::Deref(address)),
+                index: Operand::Copy(Box::new(Place::Local(index))),
+                stride: 1,
+                pointee: ScalarType::I32,
+            },
             value: Operand::Copy(Box::new(Place::Local(value))),
             pointee: ScalarType::I32,
         };
@@ -1022,9 +1028,15 @@ mod tests {
             false,
             false
         ));
+        assert!(statement_mentions_local(
+            &pointer_store,
+            index,
+            false,
+            false
+        ));
         assert!(!statement_mentions_local(
             &pointer_store,
-            LocalId::from_raw(5),
+            LocalId::from_raw(6),
             false,
             false
         ));
