@@ -801,6 +801,9 @@ fn statement_mentions_local(
             operand_mentions_local(address, local, false)
                 || operand_mentions_local(value, local, false)
         }
+        Statement::StorePointer { place, value, .. } => {
+            place_mentions_local(place, local) || operand_mentions_local(value, local, false)
+        }
         Statement::ZeroInit { place, .. } => place_mentions_local(place, local),
     }
 }
@@ -995,5 +998,35 @@ mod tests {
         };
 
         assert!(rvalue_mentions_local(&pointer_load, local, false));
+    }
+
+    #[test]
+    fn pointer_store_counts_address_and_value_temp_uses() {
+        let address = LocalId::from_raw(3);
+        let value = LocalId::from_raw(4);
+        let pointer_store = Statement::StorePointer {
+            place: Place::Deref(address),
+            value: Operand::Copy(Box::new(Place::Local(value))),
+            pointee: ScalarType::I32,
+        };
+
+        assert!(statement_mentions_local(
+            &pointer_store,
+            address,
+            false,
+            false
+        ));
+        assert!(statement_mentions_local(
+            &pointer_store,
+            value,
+            false,
+            false
+        ));
+        assert!(!statement_mentions_local(
+            &pointer_store,
+            LocalId::from_raw(5),
+            false,
+            false
+        ));
     }
 }
