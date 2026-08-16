@@ -120,6 +120,57 @@ fn scalable_profile_keeps_vscale_costs_and_no_fixed_width_claim() -> Result<(), 
 }
 
 #[test]
+fn rvv_profile_accepts_partial_opcode_capabilities() -> Result<(), Box<dyn Error>> {
+    let mut partial = BuiltinProfile::Rvv10Scalable {
+        minimum_vector_bits: 128,
+    }
+    .draft();
+    if let Some(opcodes) = &mut partial.opcodes {
+        opcodes.retain(|opcode| {
+            opcode.operation != VectorOperation::ConfigureVectorLengthImmediate
+                && opcode.operation != VectorOperation::BroadcastScalar
+        });
+    }
+    let executable = partial.validate()?;
+    assert!(
+        executable
+            .opcode_for(VectorOperation::ConfigureVectorLength, None, false)
+            .is_some()
+    );
+    assert!(
+        executable
+            .opcode_for(VectorOperation::ConfigureVectorLengthImmediate, None, false)
+            .is_none()
+    );
+    assert!(
+        executable
+            .opcode_for(
+                VectorOperation::BroadcastScalar,
+                Some(ElementWidth::Bits32),
+                false,
+            )
+            .is_none()
+    );
+
+    let mut no_vset = BuiltinProfile::Rvv10Scalable {
+        minimum_vector_bits: 128,
+    }
+    .draft();
+    if let Some(opcodes) = &mut no_vset.opcodes {
+        opcodes.retain(|opcode| {
+            !matches!(
+                opcode.operation,
+                VectorOperation::ConfigureVectorLength
+                    | VectorOperation::ConfigureVectorLengthImmediate
+            )
+        });
+    }
+    let errors = rejected(no_vset.validate())?;
+    assert!(errors.has("opcodes", ValidationIssueKind::CrossConstraint));
+    Ok(())
+}
+
+#[test]
 fn incomplete_and_unknown_drafts_fail_closed_with_field_diagnostics() -> Result<(), Box<dyn Error>>
 {
     let errors = rejected(DraftSpec::empty().validate())?;

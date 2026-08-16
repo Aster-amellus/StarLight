@@ -1104,45 +1104,22 @@ fn validate_rvv_profile(
 
 fn require_rvv_operations(
     opcodes: &[OpcodeSpec],
-    element_widths: &[ElementWidth],
+    _element_widths: &[ElementWidth],
     validator: &mut Validator,
 ) {
-    for operation in [
-        VectorOperation::ConfigureVectorLength,
-        VectorOperation::ConfigureVectorLengthImmediate,
-    ] {
-        require_opcode(opcodes, operation, None, false, "opcodes", validator);
-    }
-    for width in element_widths {
-        require_opcode(
+    if !supports_opcode(opcodes, VectorOperation::ConfigureVectorLength, None, false)
+        && !supports_opcode(
             opcodes,
-            VectorOperation::BroadcastScalar,
-            Some(*width),
+            VectorOperation::ConfigureVectorLengthImmediate,
+            None,
             false,
+        )
+    {
+        validator.push(
             "opcodes",
-            validator,
+            ValidationIssueKind::CrossConstraint,
+            "RVV profile requires at least one vector-length configuration opcode",
         );
-        for operation in [
-            VectorOperation::UnitStrideLoad,
-            VectorOperation::UnitStrideStore,
-            VectorOperation::IntegerAdd,
-            VectorOperation::IntegerSubtract,
-            VectorOperation::IntegerMultiply,
-            VectorOperation::BitwiseAnd,
-            VectorOperation::BitwiseOr,
-            VectorOperation::BitwiseXor,
-            VectorOperation::CompareEqualMask,
-        ] {
-            require_opcode(
-                opcodes,
-                operation,
-                Some(*width),
-                false,
-                "opcodes",
-                validator,
-            );
-            require_opcode(opcodes, operation, Some(*width), true, "opcodes", validator);
-        }
     }
 }
 
