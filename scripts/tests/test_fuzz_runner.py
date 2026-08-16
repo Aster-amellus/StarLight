@@ -556,7 +556,7 @@ class FuzzRunnerTests(unittest.TestCase):
         self.assertTrue((artifact / "gcc").is_dir())
         self.assertTrue((artifact / "starlight").is_dir())
 
-    def test_csmith_with_runtime_include_skips_helper_required_bundle_before_reference(self) -> None:
+    def test_csmith_with_runtime_include_fails_helper_required_bundle_before_reference(self) -> None:
         csmith = self.root / "fake-csmith.py"
         csmith.write_text(
             textwrap.dedent(
