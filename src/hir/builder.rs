@@ -8,6 +8,7 @@ use crate::frontend::type_spec::{
     TypeAliasBinding, TypeFeature, TypeFeatureSet, TypeSpecBuiltin, validate_type_configuration,
 };
 use crate::hir::TargetDataModel;
+use crate::hir::abi::FunctionAbiPlan;
 use crate::hir::symbol::{
     FunctionContract, FunctionSig, ParamSig, ScopeStack, Symbol, SymbolId, SymbolKind,
     SymbolLookup, SymbolTable, empty_symbol,
@@ -81,7 +82,7 @@ impl HirBuilder {
 
     pub fn with_data_model(data_model: TargetDataModel) -> Self {
         Self {
-            symbols: SymbolTable::new(),
+            symbols: SymbolTable::new_for_abi(&data_model),
             data_model,
             type_context: TypeContext::new(),
             symbol_types: BTreeMap::new(),
@@ -112,6 +113,7 @@ impl HirBuilder {
         self.install_runtime_functions()?;
         self.collect_global_decls(program)?;
         self.collect_function_signatures(program)?;
+        self.install_function_abi_plans()?;
         self.build_function_bodies(program)?;
         Ok(HirProgram::new(
             self.symbols,
@@ -212,6 +214,7 @@ impl HirBuilder {
                         &info.name,
                         info.signature,
                         info.function_ty,
+                        false,
                     )?;
                 }
                 ast::Item::CommonCFunction(function) => {
@@ -220,6 +223,7 @@ impl HirBuilder {
                         &info.name,
                         info.signature,
                         info.function_ty,
+                        true,
                     )?;
                     if !self.function_definitions.insert(info.name.clone()) {
                         return Err(CompileError::new(format!(
@@ -234,11 +238,50 @@ impl HirBuilder {
         Ok(())
     }
 
+    fn install_function_abi_plans(&mut self) -> Result<(), CompileError> {
+        let function_symbols = self
+            .symbols
+            .iter()
+            .filter_map(|(id, symbol)| {
+                matches!(
+                    symbol.kind,
+                    SymbolKind::Function | SymbolKind::RuntimeFunction
+                )
+                .then_some(id)
+            })
+            .collect::<Vec<_>>();
+        for id in function_symbols {
+            let name = self
+                .symbols
+                .get(id)
+                .map(|symbol| symbol.name.clone())
+                .ok_or_else(|| CompileError::new("internal error: missing function symbol"))?;
+            let function_ty = self
+                .symbols
+                .get(id)
+                .and_then(|symbol| symbol.common_c_signature)
+                .or_else(|| self.symbol_types.get(&id).copied())
+                .ok_or_else(|| {
+                    CompileError::new(format!("function '{name}' has no canonical ABI type"))
+                })?;
+            let plan = FunctionAbiPlan::classify_type_id(
+                id,
+                function_ty,
+                &self.type_context,
+                &self.data_model,
+            )
+            .map_err(|error| CompileError::new(format!("ABI plan for '{name}': {error}")))?;
+            self.symbols.install_function_abi_plan(id, plan)?;
+        }
+        Ok(())
+    }
+
     fn declare_common_c_function_signature(
         &mut self,
         name: &str,
         signature: FunctionSig,
         function_ty: TypeId,
+        is_definition: bool,
     ) -> Result<SymbolId, CompileError> {
         if self
             .typedef_scopes
@@ -263,6 +306,18 @@ impl HirBuilder {
                 return Err(CompileError::new(format!(
                     "incompatible function declaration for '{name}'"
                 )));
+            }
+            let canonicalize_empty = is_definition
+                && existing
+                    .common_c_signature
+                    .is_some_and(|ty| self.common_c_function_has_unspecified_params(ty))
+                && self.common_c_function_has_empty_prototype(function_ty);
+            if canonicalize_empty {
+                if let Some(existing) = self.symbols.get_mut(symbol) {
+                    existing.signature = Some(signature);
+                    existing.common_c_signature = Some(function_ty);
+                }
+                self.symbol_types.insert(symbol, function_ty);
             }
             return Ok(symbol);
         }
@@ -366,6 +421,20 @@ impl HirBuilder {
         match (lhs, rhs) {
             (FunctionParams::Unspecified, FunctionParams::Unspecified) => Ok(true),
             (
+                FunctionParams::Unspecified,
+                FunctionParams::Prototype {
+                    params,
+                    variadic: false,
+                },
+            )
+            | (
+                FunctionParams::Prototype {
+                    params,
+                    variadic: false,
+                },
+                FunctionParams::Unspecified,
+            ) if params.is_empty() => Ok(true),
+            (
                 FunctionParams::Prototype {
                     params: lhs,
                     variadic: lhs_variadic,
@@ -386,6 +455,30 @@ impl HirBuilder {
         }
     }
 
+    fn common_c_function_has_unspecified_params(&self, ty: TypeId) -> bool {
+        matches!(
+            self.type_context.def(ty),
+            Ok(TypeDef::Function {
+                params: FunctionParams::Unspecified,
+                ..
+            })
+        )
+    }
+
+    fn common_c_function_has_empty_prototype(&self, ty: TypeId) -> bool {
+        matches!(
+            self.type_context.def(ty),
+            Ok(TypeDef::Function {
+                params:
+                    FunctionParams::Prototype {
+                        params,
+                        variadic: false
+                    },
+                ..
+            }) if params.is_empty()
+        )
+    }
+
     fn common_c_function_decl_info(
         &mut self,
         function: &ast::CommonCFunctionDecl,
@@ -403,7 +496,7 @@ impl HirBuilder {
             return Err(CompileError::new("function declaration requires a name"));
         };
         self.reject_reserved_type_alias_name(name, Some(span))?;
-        let function_ty = self.common_c_type_from_parts(base, declarator)?;
+        let mut function_ty = self.common_c_type_from_parts(base, declarator)?;
         let TypeDef::Function { ret, params } = self
             .type_context
             .def(function_ty)
@@ -414,8 +507,16 @@ impl HirBuilder {
                 "function definition requires function type",
             ));
         };
+        let ret_ty = ret;
         let ret = self.legacy_return_type(ret)?;
         let param_ids = match params {
+            FunctionParams::Unspecified if require_parameter_names => {
+                function_ty = self
+                    .type_context
+                    .function(ret_ty, Vec::<TypeId>::new())
+                    .map_err(type_context_error)?;
+                Vec::new()
+            }
             FunctionParams::Unspecified => Vec::new(),
             FunctionParams::Prototype { params, variadic } => {
                 if variadic {
@@ -925,7 +1026,7 @@ impl HirBuilder {
                     ));
                 }
                 let signature = self.legacy_function_signature_from_type(ty)?;
-                self.declare_common_c_function_signature(name, signature, ty)?;
+                self.declare_common_c_function_signature(name, signature, ty, false)?;
                 continue;
             }
             let (hir_ty, array) = self.legacy_object_from_type(ty)?;

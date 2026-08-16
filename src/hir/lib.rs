@@ -1,3 +1,4 @@
+pub mod abi;
 pub mod builder;
 pub mod data_model;
 pub mod dump;
@@ -6,6 +7,9 @@ pub mod tree;
 pub mod type_context;
 pub mod types;
 
+pub use abi::{
+    AbiExtension, FunctionAbiPlan, ReturnAbi, ScalarAbi, ScalarAbiClass, TargetAbiModel,
+};
 pub use builder::{HirBuilder, build_typed_hir};
 pub use data_model::{ABI_SPEC_SCHEMA_VERSION, AbiHash, ScalarCallingConvention, TargetDataModel};
 pub use dump::{HirDump, dump_hir};

@@ -1,107 +1,29 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::codegen::riscv::asm::align_to;
+use crate::codegen::riscv::abi::{
+    BoundReturn, Rv64ArgLocation, Rv64CallLayout, Rv64ReturnLocation, bind_rv64_call_layout,
+    scalar_abi_mir_type,
+};
 use crate::error::CompileError;
-use crate::hir::symbol::{FunctionSig, ParamSig, SymbolId, SymbolTable};
-use crate::hir::types::{CIntegerKind, ConstValue, ScalarType};
+use crate::hir::abi::{AbiExtension, ScalarAbi};
+use crate::hir::symbol::{FunctionSig, SymbolId, SymbolTable};
+use crate::hir::types::{CIntegerKind, ConstValue, HirType, ScalarType};
 use crate::lir::{
     FrameObjectId, LirBlockId, LirFunction, LirOperand, LirPlace, LirRvalue, LirStatement,
     LirTerminator, VRegId,
 };
 use crate::mir::{LocalKind, MirBinaryOp, MirType, MirUnaryOp};
 
-use super::target::{
-    A0, A1, A2, A3, A4, A5, A6, A7, FA0, FA1, FA2, FA3, FA4, FA5, FA6, FA7, FT0, FT1, RA, T0, T1,
-    T2, T3, T4, T5, T6, ZERO,
-};
+use super::target::{T4, T5, ZERO};
 use super::{
     MachineBlockId, MachineFrameObjectId, MachineFunction, MachineInst, MachineOpcode,
     MachineOperand, MachineReg, MachineVRegId, PhysReg, PseudoOpcode, RegClass, RvOpcode,
 };
 
-const INT_ARG_REGS: [PhysReg; 8] = [A0, A1, A2, A3, A4, A5, A6, A7];
-const FLOAT_ARG_REGS: [PhysReg; 8] = [FA0, FA1, FA2, FA3, FA4, FA5, FA6, FA7];
-const CALLER_CLOBBERED_INT: [PhysReg; 16] = [
-    RA, T0, T1, T2, T3, T4, T5, T6, A0, A1, A2, A3, A4, A5, A6, A7,
-];
-const CALLER_CLOBBERED_FLOAT: [PhysReg; 20] = [
-    FT0,
-    FT1,
-    FA0,
-    FA1,
-    FA2,
-    FA3,
-    FA4,
-    FA5,
-    FA6,
-    FA7,
-    super::target::FT2,
-    super::target::FT3,
-    super::target::FT4,
-    super::target::FT5,
-    super::target::FT6,
-    super::target::FT7,
-    super::target::FT8,
-    super::target::FT9,
-    super::target::FT10,
-    super::target::FT11,
-];
 const MIN_JUMP_TABLE_CASES: usize = 4;
 const MAX_JUMP_TABLE_SPAN: usize = 256;
 const JUMP_TABLE_MIN_DENSITY_NUM: usize = 2;
 const JUMP_TABLE_MIN_DENSITY_DEN: usize = 5;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AbiArgLocation {
-    IntReg(PhysReg),
-    FloatReg(PhysReg),
-    Stack(usize),
-}
-
-#[derive(Debug, Default)]
-struct AbiArgState {
-    int_index: usize,
-    float_index: usize,
-    stack_index: usize,
-}
-
-impl AbiArgState {
-    /// Assigns one scalar argument according to the RV64 hard-float psABI.
-    ///
-    /// Named floats prefer `fa0`-`fa7`, but once those registers are full they
-    /// enter the integer calling convention and consume the next available
-    /// `a` register before spilling to the stack. Keeping that transition in
-    /// one state machine prevents caller, callee, and call liveness metadata
-    /// from disagreeing about later arguments.
-    fn assign(&mut self, ty: MirType) -> Option<AbiArgLocation> {
-        match ty {
-            MirType::F32 if self.float_index < FLOAT_ARG_REGS.len() => {
-                let location = AbiArgLocation::FloatReg(FLOAT_ARG_REGS[self.float_index]);
-                self.float_index += 1;
-                Some(location)
-            }
-            MirType::F32 => {
-                self.float_index += 1;
-                Some(self.assign_integer_or_stack())
-            }
-            MirType::I32 | MirType::CInteger(_) | MirType::Pointer { .. } => {
-                Some(self.assign_integer_or_stack())
-            }
-            MirType::Void => None,
-        }
-    }
-
-    fn assign_integer_or_stack(&mut self) -> AbiArgLocation {
-        if self.int_index < INT_ARG_REGS.len() {
-            let location = AbiArgLocation::IntReg(INT_ARG_REGS[self.int_index]);
-            self.int_index += 1;
-            return location;
-        }
-        let location = AbiArgLocation::Stack(self.stack_index);
-        self.stack_index += 1;
-        location
-    }
-}
 
 #[derive(Debug, Clone, Copy)]
 enum ParamTarget {
@@ -120,7 +42,7 @@ enum CapturedParam {
     Stack {
         target: ParamTarget,
         ty: MirType,
-        stack_index: usize,
+        offset: i64,
     },
 }
 
@@ -135,6 +57,7 @@ struct LowerContext<'a> {
     statement_inst_ranges: BTreeMap<(u32, usize), MachineStatementInstRange>,
     current_block: MachineBlockId,
     temp_index: usize,
+    abi_layout: Rv64CallLayout,
 }
 
 #[derive(Debug, Clone)]
@@ -243,7 +166,7 @@ impl<'a> LowerContext<'a> {
         lir: &'a LirFunction,
         name: String,
     ) -> Result<Self, CompileError> {
-        let mut machine = MachineFunction::new(lir.symbol, name);
+        let mut machine = MachineFunction::new(lir.symbol, name.clone());
         let mut vregs = BTreeMap::new();
         for (id, vreg) in lir.vregs.iter() {
             if let Some(class) = reg_class_for_type(vreg.ty) {
@@ -265,6 +188,9 @@ impl<'a> LowerContext<'a> {
             blocks.insert(id.raw(), block);
         }
         let current_block = machine.entry;
+        let abi_plan = symbols.resolve_function_abi_plan(lir.symbol)?;
+        verify_function_abi_matches_lir_sig(&abi_plan, &lir.sig, &name)?;
+        let abi_layout = bind_rv64_call_layout(&abi_plan)?;
         Ok(Self {
             symbols,
             lir,
@@ -275,25 +201,38 @@ impl<'a> LowerContext<'a> {
             statement_inst_ranges: BTreeMap::new(),
             current_block,
             temp_index: 0,
+            abi_layout,
         })
     }
 
     fn lower_params(&mut self) -> Result<(), CompileError> {
         let params = self.param_targets();
-        let mut abi_args = AbiArgState::default();
+        if self.lir.sig.params.len() != self.abi_layout.args.len() {
+            return Err(CompileError::new(format!(
+                "ABI plan arity mismatch for callee '{}': LIR has {} params, plan has {}",
+                self.machine.name,
+                self.lir.sig.params.len(),
+                self.abi_layout.args.len()
+            )));
+        }
         let mut captured = Vec::new();
         let mut parallel_copies = Vec::new();
-        for (index, param) in self.lir.sig.params.iter().enumerate() {
+        for index in 0..self.abi_layout.args.len() {
+            let bound = self.abi_layout.args[index];
             let target = params.get(index).copied().flatten();
-            let ty = param_mir_type(param);
-            let Some(location) = abi_args.assign(ty) else {
-                continue;
-            };
+            let ty = scalar_abi_mir_type(bound.abi);
             let Some(target) = target else {
                 continue;
             };
-            match location {
-                AbiArgLocation::FloatReg(src) => {
+            let target_ty = self.param_target_type(target)?;
+            if !abi_types_compatible(ty, target_ty) {
+                return Err(CompileError::new(format!(
+                    "function '{}' ABI param {index} has type {:?} but LIR storage has {:?}",
+                    self.machine.name, ty, target_ty
+                )));
+            }
+            match bound.location {
+                Rv64ArgLocation::FloatReg(src) => {
                     let tmp = self.temp(RegClass::Float, Some(ty), "param_float_capture");
                     parallel_copies.push(reg(MachineReg::virt(tmp)));
                     parallel_copies.push(reg(MachineReg::phys(src)));
@@ -304,7 +243,7 @@ impl<'a> LowerContext<'a> {
                         int_bits_to_float: false,
                     });
                 }
-                AbiArgLocation::IntReg(src) if ty == MirType::F32 => {
+                Rv64ArgLocation::IntReg(src) if ty == MirType::F32 => {
                     let tmp = self.temp(RegClass::Int, Some(MirType::I32), "param_int_bits");
                     parallel_copies.push(reg(MachineReg::virt(tmp)));
                     parallel_copies.push(reg(MachineReg::phys(src)));
@@ -315,7 +254,7 @@ impl<'a> LowerContext<'a> {
                         int_bits_to_float: true,
                     });
                 }
-                AbiArgLocation::IntReg(src) => {
+                Rv64ArgLocation::IntReg(src) => {
                     let tmp = self.temp(RegClass::Int, Some(ty), "param_int_capture");
                     parallel_copies.push(reg(MachineReg::virt(tmp)));
                     parallel_copies.push(reg(MachineReg::phys(src)));
@@ -326,11 +265,11 @@ impl<'a> LowerContext<'a> {
                         int_bits_to_float: false,
                     });
                 }
-                AbiArgLocation::Stack(stack_index) => {
+                Rv64ArgLocation::Stack { byte_offset } => {
                     captured.push(CapturedParam::Stack {
                         target,
                         ty,
-                        stack_index,
+                        offset: byte_offset,
                     });
                 }
             }
@@ -365,12 +304,7 @@ impl<'a> LowerContext<'a> {
                     };
                     self.store_param(target, value, ty)?;
                 }
-                CapturedParam::Stack {
-                    target,
-                    ty,
-                    stack_index,
-                } => {
-                    let slot = self.stack_arg_frame(stack_index);
+                CapturedParam::Stack { target, ty, offset } => {
                     let (class, opcode, name) = match ty {
                         MirType::F32 => (RegClass::Float, RvOpcode::Flw, "param_stack_float"),
                         MirType::I32 | MirType::CInteger(_) | MirType::Pointer { .. } => {
@@ -384,7 +318,7 @@ impl<'a> LowerContext<'a> {
                         vec![
                             reg(MachineReg::virt(tmp)),
                             reg(MachineReg::phys(super::target::S0)),
-                            MachineOperand::imm(slot),
+                            MachineOperand::imm(offset),
                         ],
                     );
                     let value = self.normalize_abi_input(MachineReg::virt(tmp), ty);
@@ -394,10 +328,6 @@ impl<'a> LowerContext<'a> {
         }
         self.jump(self.lir.entry)?;
         Ok(())
-    }
-
-    fn stack_arg_frame(&self, stack_index: usize) -> i64 {
-        (stack_index * 8) as i64
     }
 
     fn store_param(
@@ -561,24 +491,52 @@ impl<'a> LowerContext<'a> {
                 self.jump(*target)?;
             }
             LirTerminator::Return(Some(value)) => {
-                let ret_ty = MirType::from_hir(self.lir.sig.ret);
-                let mut reg_value = self.lower_operand(value, ret_ty)?;
-                let ret_reg = match ret_ty {
-                    MirType::F32 => FA0,
-                    MirType::I32 | MirType::CInteger(_) | MirType::Pointer { .. } => A0,
-                    MirType::Void => ZERO,
+                let BoundReturn::Direct {
+                    abi: ret_abi,
+                    location: Rv64ReturnLocation::Reg { reg: ret_reg, .. },
+                } = self.abi_layout.ret
+                else {
+                    return Err(CompileError::new(format!(
+                        "function '{}' returns a value but ABI plan returns void",
+                        self.machine.name
+                    )));
                 };
-                if ret_ty != MirType::Void {
-                    reg_value = self.extend_integer_for_abi(reg_value, ret_ty);
-                    self.inst(
-                        MachineOpcode::Pseudo(PseudoOpcode::Copy),
-                        vec![reg(MachineReg::phys(ret_reg)), reg(reg_value)],
-                    );
+                let ret_ty = scalar_abi_mir_type(ret_abi);
+                let actual_ty = self.operand_type(value)?;
+                if !abi_types_compatible(ret_ty, actual_ty) {
+                    return Err(CompileError::new(format!(
+                        "function '{}' ABI return has type {:?} but LIR operand has {:?}",
+                        self.machine.name, ret_ty, actual_ty
+                    )));
                 }
-                self.inst(MachineOpcode::Pseudo(PseudoOpcode::Return), Vec::new());
+                let mut reg_value = self.lower_operand(value, ret_ty)?;
+                if ret_abi.class == crate::hir::abi::ScalarAbiClass::Integer {
+                    reg_value = self.extend_scalar_for_abi(reg_value, ret_ty, ret_abi);
+                }
+                self.inst(
+                    MachineOpcode::Pseudo(PseudoOpcode::Copy),
+                    vec![reg(MachineReg::phys(ret_reg)), reg(reg_value)],
+                );
+                self.inst_with_implicits(
+                    MachineOpcode::Pseudo(PseudoOpcode::Return),
+                    Vec::new(),
+                    self.abi_layout.return_implicit_uses(),
+                    Vec::new(),
+                );
             }
             LirTerminator::Return(None) => {
-                self.inst(MachineOpcode::Pseudo(PseudoOpcode::Return), Vec::new());
+                if !matches!(self.abi_layout.ret, BoundReturn::Void) {
+                    return Err(CompileError::new(format!(
+                        "function '{}' returns no value but ABI plan requires a return value",
+                        self.machine.name
+                    )));
+                }
+                self.inst_with_implicits(
+                    MachineOpcode::Pseudo(PseudoOpcode::Return),
+                    Vec::new(),
+                    self.abi_layout.return_implicit_uses(),
+                    Vec::new(),
+                );
             }
             LirTerminator::Unreachable => {}
         }
@@ -771,28 +729,61 @@ impl<'a> LowerContext<'a> {
         args: &[LirOperand],
         destination: Option<&LirPlace>,
     ) -> Result<(), CompileError> {
-        let sig = self
-            .symbols
-            .get(callee)
-            .and_then(|symbol| symbol.signature.as_ref())
-            .cloned()
-            .ok_or_else(|| CompileError::new("internal error: missing call signature"))?;
-        self.stage_call_args(args, &sig)?;
+        let plan = self.symbols.resolve_function_abi_plan(callee)?;
+        let callee_name = {
+            let symbol = self
+                .symbols
+                .get(callee)
+                .ok_or_else(|| CompileError::new("internal error: invalid call target symbol"))?;
+            let sig = symbol.signature.as_ref().ok_or_else(|| {
+                CompileError::new(format!(
+                    "function '{}' has no ABI-checkable call signature",
+                    symbol.name
+                ))
+            })?;
+            verify_function_abi_matches_lir_sig(&plan, sig, &symbol.name)?;
+            symbol.name.clone()
+        };
+        let layout = bind_rv64_call_layout(&plan)?;
+        if args.len() != layout.args.len() {
+            return Err(CompileError::new(format!(
+                "ABI call arity mismatch for '{callee_name}': call has {} args, plan has {}",
+                args.len(),
+                layout.args.len()
+            )));
+        }
+        self.stage_call_args(args, &layout)?;
         self.inst_with_implicits(
             MachineOpcode::Pseudo(PseudoOpcode::Call),
             vec![MachineOperand::Symbol(callee)],
-            caller_clobbered_uses_for_call(args, &sig),
-            caller_clobbered_defs_for_call(&sig),
+            layout.implicit_arg_uses(),
+            layout.call_clobber_defs(),
         );
         if let Some(destination) = destination {
-            let ret_ty = MirType::from_hir(sig.ret);
-            let src = match ret_ty {
-                MirType::F32 => MachineReg::phys(FA0),
-                MirType::CInteger(_) => self.normalize_abi_input(MachineReg::phys(A0), ret_ty),
-                MirType::I32 => MachineReg::phys(A0),
-                MirType::Pointer { .. } => MachineReg::phys(A0),
-                MirType::Void => return Ok(()),
+            let (ret_ty, src) = match layout.ret {
+                BoundReturn::Direct {
+                    abi,
+                    location: Rv64ReturnLocation::Reg { reg, .. },
+                } => {
+                    let ret_ty = scalar_abi_mir_type(abi);
+                    (
+                        ret_ty,
+                        self.normalize_abi_input(MachineReg::phys(reg), ret_ty),
+                    )
+                }
+                BoundReturn::Void => {
+                    return Err(CompileError::new(format!(
+                        "call to '{callee_name}' has a destination but ABI plan returns void"
+                    )));
+                }
             };
+            let destination_ty = self.place_type(destination)?;
+            if !abi_types_compatible(ret_ty, destination_ty) {
+                return Err(CompileError::new(format!(
+                    "call to '{callee_name}' ABI return has type {:?} but destination has {:?}",
+                    ret_ty, destination_ty
+                )));
+            }
             if let Some(dst) = self.place_vreg(destination) {
                 self.inst(
                     MachineOpcode::Pseudo(PseudoOpcode::Copy),
@@ -808,53 +799,53 @@ impl<'a> LowerContext<'a> {
     fn stage_call_args(
         &mut self,
         args: &[LirOperand],
-        sig: &FunctionSig,
+        layout: &Rv64CallLayout,
     ) -> Result<(), CompileError> {
-        let arg_tys = args
-            .iter()
-            .enumerate()
-            .map(|(index, _)| {
-                sig.params
-                    .get(index)
-                    .map(param_mir_type)
-                    .unwrap_or(MirType::I32)
-            })
-            .collect::<Vec<_>>();
-        let mut abi_args = AbiArgState::default();
-        let arg_locations = arg_tys
-            .iter()
-            .copied()
-            .map(|ty| abi_args.assign(ty))
-            .collect::<Vec<_>>();
-        let stack_arg_count = arg_locations
-            .iter()
-            .filter(|location| matches!(location, Some(AbiArgLocation::Stack(_))))
-            .count();
-        let call_area = align_to((stack_arg_count * 8) as i64, 16);
-        if call_area > self.machine.max_outgoing_arg_bytes {
-            self.machine.max_outgoing_arg_bytes = call_area;
+        if args.len() != layout.args.len() {
+            return Err(CompileError::new(format!(
+                "ABI argument layout mismatch: {} args, {} locations",
+                args.len(),
+                layout.args.len()
+            )));
+        }
+        if layout.outgoing_stack_bytes > self.machine.max_outgoing_arg_bytes {
+            self.machine.max_outgoing_arg_bytes = layout.outgoing_stack_bytes;
+        }
+
+        for (index, (arg, bound)) in args.iter().zip(layout.args.iter().copied()).enumerate() {
+            let expected = scalar_abi_mir_type(bound.abi);
+            let actual = self.operand_type(arg)?;
+            if !abi_types_compatible(expected, actual) {
+                return Err(CompileError::new(format!(
+                    "ABI call argument {index} has type {:?} but plan requires {:?}",
+                    actual, expected
+                )));
+            }
         }
 
         let values = args
             .iter()
-            .zip(arg_tys.iter().copied())
-            .map(|(arg, ty)| self.lower_operand(arg, ty).map(|value| (value, ty)))
+            .zip(layout.args.iter().copied())
+            .map(|(arg, bound)| {
+                let ty = scalar_abi_mir_type(bound.abi);
+                self.lower_operand(arg, ty).map(|value| (value, ty))
+            })
             .collect::<Result<Vec<_>, _>>()?;
 
-        for ((value, ty), location) in values.iter().copied().zip(arg_locations.iter().copied()) {
-            if let Some(AbiArgLocation::Stack(stack_index)) = location {
-                self.store_outgoing_stack_arg(value, ty, stack_index);
+        for ((value, ty), bound) in values.iter().copied().zip(layout.args.iter().copied()) {
+            if let Rv64ArgLocation::Stack { byte_offset } = bound.location {
+                self.store_outgoing_stack_arg(value, ty, bound.abi, byte_offset);
             }
         }
 
         let mut copies = Vec::new();
-        for ((value, ty), location) in values.into_iter().zip(arg_locations) {
-            match location {
-                Some(AbiArgLocation::FloatReg(dst)) => {
+        for ((value, ty), bound) in values.into_iter().zip(layout.args.iter().copied()) {
+            match bound.location {
+                Rv64ArgLocation::FloatReg(dst) => {
                     copies.push(reg(MachineReg::phys(dst)));
                     copies.push(reg(value));
                 }
-                Some(AbiArgLocation::IntReg(dst)) => {
+                Rv64ArgLocation::IntReg(dst) => {
                     let value = if ty == MirType::F32 {
                         let bits = self.temp(RegClass::Int, Some(MirType::I32), "float_arg_bits");
                         // Preserve the float bit pattern while changing only
@@ -864,26 +855,29 @@ impl<'a> LowerContext<'a> {
                             vec![reg(MachineReg::virt(bits)), reg(value)],
                         );
                         MachineReg::virt(bits)
-                    } else if matches!(ty, MirType::CInteger(_)) {
-                        self.extend_integer_for_abi(value, ty)
                     } else {
-                        value
+                        self.extend_scalar_for_abi(value, ty, bound.abi)
                     };
                     copies.push(reg(MachineReg::phys(dst)));
                     copies.push(reg(value));
                 }
-                Some(AbiArgLocation::Stack(_)) | None => {}
+                Rv64ArgLocation::Stack { .. } => {}
             }
         }
         self.inst(MachineOpcode::Pseudo(PseudoOpcode::ParallelCopy), copies);
         Ok(())
     }
 
-    fn store_outgoing_stack_arg(&mut self, value: MachineReg, ty: MirType, stack_index: usize) {
+    fn store_outgoing_stack_arg(
+        &mut self,
+        value: MachineReg,
+        ty: MirType,
+        abi: ScalarAbi,
+        offset: i64,
+    ) {
         let value = match ty {
             MirType::F32 | MirType::Pointer { .. } => value,
-            MirType::I32 => self.sign_extend_i32_to_i64(value),
-            MirType::CInteger(_) => self.extend_integer_for_abi(value, ty),
+            MirType::I32 | MirType::CInteger(_) => self.extend_scalar_for_abi(value, ty, abi),
             MirType::Void => return,
         };
         self.inst(
@@ -895,9 +889,34 @@ impl<'a> LowerContext<'a> {
             vec![
                 reg(value),
                 reg(MachineReg::phys(super::target::SP)),
-                MachineOperand::imm((stack_index * 8) as i64),
+                MachineOperand::imm(offset),
             ],
         );
+    }
+
+    fn extend_scalar_for_abi(
+        &mut self,
+        value: MachineReg,
+        ty: MirType,
+        abi: ScalarAbi,
+    ) -> MachineReg {
+        if abi.class != crate::hir::abi::ScalarAbiClass::Integer {
+            return value;
+        }
+        match abi.extension {
+            AbiExtension::None => value,
+            // PERF: RV64 I32 producers already maintain the psABI-required sign-extended
+            // representation (word arithmetic, `lw`, constants, and ABI inputs). Avoiding
+            // a redundant `addiw rd, rs, 0` removes one instruction at every legacy I32
+            // call/return boundary; `mir_riscv` locks the producer and ABI paths.
+            AbiExtension::SignExtend32To64 if ty == MirType::I32 => value,
+            AbiExtension::SignExtend32To64 => self.sign_extend_i32_to_i64(value),
+            AbiExtension::SignExtendTo32ThenSignExtend64
+            | AbiExtension::ZeroExtendTo32ThenSignExtend64 => {
+                let normalized = self.normalize_abi_input(value, ty);
+                self.sign_extend_i32_to_i64(normalized)
+            }
+        }
     }
 
     fn sign_extend_i32_to_i64(&mut self, value: MachineReg) -> MachineReg {
@@ -965,18 +984,6 @@ impl<'a> LowerContext<'a> {
                 self.normalize_integer_value(value, ScalarType::CInteger(kind))
             }
             MirType::Void | MirType::I32 | MirType::F32 | MirType::Pointer { .. } => value,
-        }
-    }
-
-    fn extend_integer_for_abi(&mut self, value: MachineReg, ty: MirType) -> MachineReg {
-        let normalized = self.normalize_abi_input(value, ty);
-        match ty {
-            MirType::CInteger(kind) if kind.bits() < 64 => self.sign_extend_i32_to_i64(normalized),
-            MirType::CInteger(_)
-            | MirType::I32
-            | MirType::F32
-            | MirType::Pointer { .. }
-            | MirType::Void => normalized,
         }
     }
 
@@ -2355,6 +2362,21 @@ impl<'a> LowerContext<'a> {
         params
     }
 
+    fn param_target_type(&self, target: ParamTarget) -> Result<MirType, CompileError> {
+        match target {
+            ParamTarget::VReg(vreg) => self
+                .machine
+                .vregs
+                .get(vreg)
+                .and_then(|decl| decl.ty)
+                .ok_or_else(|| CompileError::new("internal error: invalid ABI parameter vreg")),
+            ParamTarget::Frame(frame) => self
+                .lir_frame_by_machine(frame)
+                .map(|(_, object)| object.ty)
+                .ok_or_else(|| CompileError::new("internal error: invalid ABI parameter frame")),
+        }
+    }
+
     fn place_type(&self, place: &LirPlace) -> Result<MirType, CompileError> {
         match place {
             LirPlace::VReg(vreg) => self
@@ -2425,41 +2447,54 @@ impl<'a> LowerContext<'a> {
     }
 }
 
-fn caller_clobbered_uses_for_call(args: &[LirOperand], sig: &FunctionSig) -> Vec<PhysReg> {
-    let mut regs = Vec::new();
-    let mut abi_args = AbiArgState::default();
-    for (index, _) in args.iter().enumerate() {
-        let ty = sig
-            .params
-            .get(index)
-            .map(param_mir_type)
-            .unwrap_or(MirType::I32);
-        match abi_args.assign(ty) {
-            Some(AbiArgLocation::IntReg(reg) | AbiArgLocation::FloatReg(reg)) => regs.push(reg),
-            Some(AbiArgLocation::Stack(_)) | None => {}
+fn verify_function_abi_matches_lir_sig(
+    plan: &crate::hir::abi::FunctionAbiPlan,
+    sig: &FunctionSig,
+    name: &str,
+) -> Result<(), CompileError> {
+    if plan.params.len() != sig.params.len() {
+        return Err(CompileError::new(format!(
+            "ABI plan for '{name}' has {} params but LIR signature has {}",
+            plan.params.len(),
+            sig.params.len()
+        )));
+    }
+    for (index, (abi, param)) in plan.params.iter().zip(&sig.params).enumerate() {
+        let actual = scalar_abi_mir_type(*abi);
+        let expected = MirType::from_hir(param.ty);
+        if !abi_types_compatible(actual, expected) {
+            return Err(CompileError::new(format!(
+                "ABI plan for '{name}' param {index} has type {:?} but LIR signature has {:?}",
+                actual, expected
+            )));
         }
     }
-    regs
+    match (&plan.ret, sig.ret) {
+        (crate::hir::abi::ReturnAbi::Void, HirType::Void) => Ok(()),
+        (crate::hir::abi::ReturnAbi::Direct(abi), ret) => {
+            let actual = scalar_abi_mir_type(*abi);
+            let expected = MirType::from_hir(ret);
+            if abi_types_compatible(actual, expected) {
+                Ok(())
+            } else {
+                Err(CompileError::new(format!(
+                    "ABI plan for '{name}' returns {:?} but LIR signature returns {:?}",
+                    actual, expected
+                )))
+            }
+        }
+        (crate::hir::abi::ReturnAbi::Void, ret) => Err(CompileError::new(format!(
+            "ABI plan for '{name}' returns void but LIR signature returns {:?}",
+            MirType::from_hir(ret)
+        ))),
+    }
 }
 
-fn caller_clobbered_defs_for_call(sig: &FunctionSig) -> Vec<PhysReg> {
-    let mut defs = Vec::new();
-    defs.extend(CALLER_CLOBBERED_INT);
-    defs.extend(CALLER_CLOBBERED_FLOAT);
-    match MirType::from_hir(sig.ret) {
-        MirType::F32 => {
-            if !defs.contains(&FA0) {
-                defs.push(FA0);
-            }
-        }
-        MirType::I32 | MirType::CInteger(_) | MirType::Pointer { .. } => {
-            if !defs.contains(&A0) {
-                defs.push(A0);
-            }
-        }
-        MirType::Void => {}
+fn abi_types_compatible(actual: MirType, expected: MirType) -> bool {
+    match (actual, expected) {
+        (MirType::Pointer { .. }, MirType::Pointer { .. }) => true,
+        _ => actual == expected,
     }
-    defs
 }
 
 fn reg(reg_value: MachineReg) -> MachineOperand {
@@ -3105,10 +3140,6 @@ fn scalar_mir_type(ty: ScalarType) -> MirType {
         ScalarType::CInteger(kind) => MirType::CInteger(kind),
         ScalarType::F32 => MirType::F32,
     }
-}
-
-fn param_mir_type(param: &ParamSig) -> MirType {
-    MirType::from_hir(param.ty)
 }
 
 fn const_i32(operand: &LirOperand) -> Option<i32> {

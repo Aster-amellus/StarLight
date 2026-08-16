@@ -421,6 +421,22 @@ fn function_prototype_then_definition_is_accepted() {
 }
 
 #[test]
+fn unspecified_declaration_then_empty_definition_is_exact_prototype() {
+    for source in [
+        "int f(); int f() { return 7; } int main(void) { return f(); }",
+        "int f(); int f(void) { return 7; } int main(void) { return f(); }",
+    ] {
+        let asm = match compile_to_asm_with_config(source, typedef_config()) {
+            Ok(asm) => asm,
+            Err(error) => panic!("{error}"),
+        };
+
+        assert!(asm.contains(".globl f"), "{asm}");
+        assert!(asm.contains(".globl main"), "{asm}");
+    }
+}
+
+#[test]
 fn function_typedef_prototype_then_definition_is_accepted() {
     let asm = match compile_to_asm_with_config(
         "typedef int F(int); F f; int f(int x) { return x; } int main(void) { return f(7); }",
@@ -439,6 +455,10 @@ fn function_prototype_mismatch_and_duplicate_definition_are_rejected() {
     for (source, expected) in [
         (
             "int f(int); int f(float x) { return 0; } int main(void) { return 0; }",
+            "incompatible function declaration for 'f'",
+        ),
+        (
+            "int f(int); int f() { return 0; } int main(void) { return 0; }",
             "incompatible function declaration for 'f'",
         ),
         (
@@ -462,6 +482,20 @@ fn real_object_then_function_definition_conflict_is_rejected_by_hir() {
         error.contains("incompatible function declaration for 'f'"),
         "{error}"
     );
+}
+
+#[test]
+fn standalone_unspecified_function_declaration_fails_abi_planning() {
+    for source in [
+        "int f(); int main(void) { return 0; }",
+        "int f(); int f(void); int main(void) { return 0; }",
+    ] {
+        let error = error_string(build_typed_hir_with_config(source, typedef_config()));
+        assert!(
+            error.contains("unspecified function parameter ABI classification is not supported"),
+            "{error}"
+        );
+    }
 }
 
 #[test]
