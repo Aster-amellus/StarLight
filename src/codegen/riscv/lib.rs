@@ -1,5 +1,6 @@
 pub mod abi;
 pub mod machine;
+pub mod vector_adapter;
 pub mod vector_lower;
 
 mod asm;
@@ -42,8 +43,49 @@ pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<Str
 pub(crate) fn emit_program_with_lowerer<F>(
     program: &LirProgram,
     options: CompileOptions,
-    mut lowerer: F,
+    lowerer: F,
 ) -> Result<String, CompileError>
+where
+    F: FnMut(&LirProgram, &LirFunction) -> Result<MachineFunction, CompileError>,
+{
+    emit_program_with_classified_lowerer(program, options, lowerer)
+        .map_err(ProgramEmitError::into_compile_error)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProgramEmitError {
+    VectorResourceRejected {
+        function: String,
+        nonspillable_intervals: usize,
+    },
+    Internal(CompileError),
+}
+
+impl ProgramEmitError {
+    pub(crate) fn into_compile_error(self) -> CompileError {
+        match self {
+            ProgramEmitError::VectorResourceRejected {
+                function,
+                nonspillable_intervals,
+            } => CompileError::new(format!(
+                "machine greedy vector register allocation for {function} left {nonspillable_intervals} nonspillable vector or mask intervals",
+            )),
+            ProgramEmitError::Internal(error) => error,
+        }
+    }
+}
+
+impl From<CompileError> for ProgramEmitError {
+    fn from(error: CompileError) -> Self {
+        ProgramEmitError::Internal(error)
+    }
+}
+
+pub(crate) fn emit_program_with_classified_lowerer<F>(
+    program: &LirProgram,
+    options: CompileOptions,
+    mut lowerer: F,
+) -> Result<String, ProgramEmitError>
 where
     F: FnMut(&LirProgram, &LirFunction) -> Result<MachineFunction, CompileError>,
 {
@@ -86,11 +128,10 @@ where
                 );
             }
             if !allocation.spilled.is_empty() {
-                return Err(CompileError::new(format!(
-                    "machine greedy vector register allocation for {} left {} spilled intervals",
-                    function_name,
-                    allocation.spilled.len()
-                )));
+                return Err(classify_vector_allocation_failure(
+                    &function_name,
+                    &allocation,
+                ));
             }
             stage_start = Instant::now();
             apply_machine_register_assignments(&mut machine, &allocation.assignments);
@@ -526,7 +567,8 @@ where
                 "machine greedy register allocation for {} left {} spilled intervals",
                 function_name,
                 allocation.spilled.len()
-            )));
+            ))
+            .into());
         }
         stage_start = Instant::now();
         apply_machine_register_assignments(&mut machine, &allocation.assignments);
@@ -898,6 +940,23 @@ fn machine_contains_vector_registers(function: &MachineFunction) -> bool {
         .any(|(_, vreg)| matches!(vreg.bank, MachineRegBank::Vector | MachineRegBank::Mask))
 }
 
+fn classify_vector_allocation_failure(
+    function: &str,
+    allocation: &GreedyMachineAllocation,
+) -> ProgramEmitError {
+    if allocation.stats.nonspillable_spilled != 0 {
+        ProgramEmitError::VectorResourceRejected {
+            function: function.to_string(),
+            nonspillable_intervals: allocation.stats.nonspillable_spilled,
+        }
+    } else {
+        ProgramEmitError::Internal(CompileError::new(format!(
+            "machine greedy register allocation for {function} left {} spilled intervals",
+            allocation.spilled.len(),
+        )))
+    }
+}
+
 struct GlobalAddressPhaseBaselines {
     dominating: Option<MachineFunction>,
     block_local: Option<MachineFunction>,
@@ -1018,13 +1077,77 @@ fn allocated_post_ra_weighted_instruction_cost(
 
 #[cfg(test)]
 mod tests {
-    use crate::codegen::riscv::machine::target::{A0, A1, A2, INT_ALLOCATABLE_GREEDY, T6, ZERO};
+    use crate::build_lir;
+    use crate::codegen::riscv::machine::target::{
+        A0, A1, A2, INT_ALLOCATABLE_GREEDY, T6, V1, ZERO,
+    };
     use crate::codegen::riscv::machine::{
         MachineInst, MachineOpcode, MachineOperand, MachineReg, PseudoOpcode, RegClass, RvOpcode,
     };
     use crate::hir::symbol::SymbolId;
 
     use super::*;
+
+    #[test]
+    fn classified_vector_emitter_keeps_verifier_errors_internal() {
+        let options = CompileOptions::default();
+        let program = build_lir("int main(){ return 0; }", options)
+            .unwrap_or_else(|error| panic!("build_lir failed: {error}"));
+        let error =
+            emit_program_with_classified_lowerer(&program, options, |_program, function| {
+                let mut machine = MachineFunction::new(function.symbol, "bad_vector");
+                let entry = machine.entry;
+                machine.append_inst(
+                    entry,
+                    MachineInst::new(
+                        MachineOpcode::Rv(RvOpcode::Vle32V),
+                        vec![
+                            MachineOperand::reg(MachineReg::phys(V1)),
+                            MachineOperand::reg(MachineReg::phys(A0)),
+                        ],
+                    ),
+                );
+                machine.append_inst(
+                    entry,
+                    MachineInst::new(MachineOpcode::Pseudo(PseudoOpcode::Return), Vec::new()),
+                );
+                Ok(machine)
+            })
+            .err();
+
+        let Some(ProgramEmitError::Internal(error)) = error else {
+            panic!("vector verifier error must remain internal");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("requires a dominating e32,m1 vset"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn vector_allocation_fallback_requires_a_nonspillable_bank_failure() {
+        let mut allocation = GreedyMachineAllocation {
+            assignments: std::collections::BTreeMap::new(),
+            spilled: vec![crate::codegen::riscv::machine::MachineVRegId::from_raw(0)],
+            split_plans: Vec::new(),
+            stats: crate::codegen::riscv::machine::GreedyMachineAllocationStats::default(),
+        };
+
+        let scalar_failure = classify_vector_allocation_failure("candidate", &allocation);
+        assert!(matches!(scalar_failure, ProgramEmitError::Internal(_)));
+
+        allocation.stats.nonspillable_spilled = 1;
+        let vector_failure = classify_vector_allocation_failure("candidate", &allocation);
+        assert!(matches!(
+            vector_failure,
+            ProgramEmitError::VectorResourceRejected {
+                nonspillable_intervals: 1,
+                ..
+            }
+        ));
+    }
 
     fn fixed_register_pressure_function(live_values: usize) -> MachineFunction {
         let mut function = MachineFunction::new(SymbolId::from_raw(0), "pressure");

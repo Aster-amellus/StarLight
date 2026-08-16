@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::CompileOptions;
 use crate::codegen::target::{ExecutableSpec, TargetProfile};
-use crate::codegen::vector::{ElementWidth, Lmul, OpcodeEncoding, VectorOperation};
+use crate::codegen::vector::{ElementWidth, Lmul, VectorOperation};
 use crate::error::CompileError;
 use crate::hir::{ConstValue, SymbolId};
 use crate::lir::{
@@ -16,13 +16,14 @@ use crate::mir::analysis::{
 use crate::mir::{BasicBlockId, LocalId, MirBinaryOp, MirType, Operand, Place};
 
 use super::emit_program;
-use super::emit_program_with_lowerer;
 use super::machine::lower_lir_function_to_machine_with_maps;
 use super::machine::target::ZERO;
 use super::machine::{
     MachineBlockId, MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg,
     MachineVRegId, PseudoOpcode, RegClass, RvOpcode, analyze_machine_liveness,
 };
+use super::vector_adapter::{Rvv10BackendAdapter, RvvBackendCapabilities, RvvBackendCapability};
+use super::{ProgramEmitError, emit_program_with_classified_lowerer};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VectorEmitStats {
@@ -35,6 +36,16 @@ pub struct VectorEmitStats {
 pub struct VectorEmitResult {
     pub asm: String,
     pub stats: VectorEmitStats,
+}
+
+pub(crate) enum VectorEmitAttempt {
+    Emitted(VectorEmitResult),
+    Rejected(VectorEmitStats),
+}
+
+enum VectorPatchError {
+    Rejected(CompileError),
+    Internal(CompileError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +95,53 @@ pub fn emit_program_with_vector_plans(
     slp_plans: &[VirFunctionPlan],
     require_vector: bool,
 ) -> Result<VectorEmitResult, CompileError> {
+    let capabilities = RvvBackendCapabilities::current();
+    emit_program_with_vector_plans_and_capabilities(
+        program,
+        options,
+        target,
+        &capabilities,
+        plans,
+        slp_plans,
+        require_vector,
+    )
+}
+
+pub fn emit_program_with_vector_plans_and_capabilities(
+    program: &LirProgram,
+    options: CompileOptions,
+    target: &ExecutableSpec,
+    capabilities: &RvvBackendCapabilities,
+    plans: &[VectorLoweringPlan],
+    slp_plans: &[VirFunctionPlan],
+    require_vector: bool,
+) -> Result<VectorEmitResult, CompileError> {
+    match try_emit_program_with_vector_plans_and_capabilities(
+        program,
+        options,
+        target,
+        capabilities,
+        plans,
+        slp_plans,
+        require_vector,
+    )? {
+        VectorEmitAttempt::Emitted(result) => Ok(result),
+        VectorEmitAttempt::Rejected(stats) => Ok(VectorEmitResult {
+            asm: emit_program(program, options)?,
+            stats,
+        }),
+    }
+}
+
+pub(crate) fn try_emit_program_with_vector_plans_and_capabilities(
+    program: &LirProgram,
+    options: CompileOptions,
+    target: &ExecutableSpec,
+    capabilities: &RvvBackendCapabilities,
+    plans: &[VectorLoweringPlan],
+    slp_plans: &[VirFunctionPlan],
+    require_vector: bool,
+) -> Result<VectorEmitAttempt, CompileError> {
     let mut stats = VectorEmitStats {
         candidates: plans.len() + slp_plans.len(),
         lowered: 0,
@@ -96,13 +154,12 @@ pub fn emit_program_with_vector_plans(
                 "vector lowering required but no vector lowering plans were provided",
             ));
         }
-        return Ok(VectorEmitResult {
-            asm: emit_program(program, options)?,
-            stats,
-        });
+        return Ok(VectorEmitAttempt::Rejected(stats));
     }
 
     validate_rvv10_target(target)?;
+    let adapter = Rvv10BackendAdapter::new(target, capabilities)
+        .map_err(|error| CompileError::new(error.to_string()))?;
 
     let mut rejection = None;
     let mut staged_lowered = 0;
@@ -123,18 +180,20 @@ pub fn emit_program_with_vector_plans(
         let mut function_lowered = 0;
         for plan in function_plans {
             let mut candidate = output.clone();
-            match patch_machine_function_with_plan(function, &mut candidate, target, plan) {
+            match patch_machine_function_with_plan(function, &mut candidate, target, &adapter, plan)
+            {
                 Ok(()) => {
                     output = candidate;
                     staged_lowered += 1;
                     function_lowered += 1;
                 }
-                Err(error) => {
+                Err(VectorPatchError::Rejected(error)) => {
                     stats.rejected += 1;
                     if rejection.is_none() {
                         rejection = Some(error.to_string());
                     }
                 }
+                Err(VectorPatchError::Internal(error)) => return Err(error),
             }
         }
         let mut function_slp_plans = function_slp_plans;
@@ -148,18 +207,20 @@ pub fn emit_program_with_vector_plans(
         });
         for plan in function_slp_plans.into_iter().rev() {
             let mut candidate = output.clone();
-            match patch_machine_function_with_slp(function, &mut candidate, target, plan) {
+            match patch_machine_function_with_slp(function, &mut candidate, target, &adapter, plan)
+            {
                 Ok(()) => {
                     output = candidate;
                     staged_lowered += 1;
                     function_lowered += 1;
                 }
-                Err(error) => {
+                Err(VectorPatchError::Rejected(error)) => {
                     stats.rejected += 1;
                     if rejection.is_none() {
                         rejection = Some(error.to_string());
                     }
                 }
+                Err(VectorPatchError::Internal(error)) => return Err(error),
             }
         }
         if function_lowered != 0 {
@@ -175,13 +236,10 @@ pub fn emit_program_with_vector_plans(
     }
 
     if staged_lowered == 0 {
-        return Ok(VectorEmitResult {
-            asm: emit_program(program, options)?,
-            stats,
-        });
+        return Ok(VectorEmitAttempt::Rejected(stats));
     }
 
-    let vector_asm = emit_program_with_lowerer(program, options, |program, function| {
+    let vector_asm = emit_program_with_classified_lowerer(program, options, |program, function| {
         if let Some(machine) = patched_functions.remove(&function.symbol.raw()) {
             Ok(machine)
         } else {
@@ -192,16 +250,13 @@ pub fn emit_program_with_vector_plans(
     match vector_asm {
         Ok(asm) => {
             stats.lowered = staged_lowered;
-            Ok(VectorEmitResult { asm, stats })
+            Ok(VectorEmitAttempt::Emitted(VectorEmitResult { asm, stats }))
         }
-        Err(_error) if !require_vector => {
+        Err(ProgramEmitError::VectorResourceRejected { .. }) if !require_vector => {
             stats.rejected += staged_lowered;
-            Ok(VectorEmitResult {
-                asm: emit_program(program, options)?,
-                stats,
-            })
+            Ok(VectorEmitAttempt::Rejected(stats))
         }
-        Err(error) => Err(error),
+        Err(error) => Err(error.into_compile_error()),
     }
 }
 
@@ -248,12 +303,14 @@ fn patch_machine_function_with_plan(
     function: &LirFunction,
     output: &mut super::machine::MachineLoweringOutput,
     target: &ExecutableSpec,
+    adapter: &Rvv10BackendAdapter<'_>,
     plan: &VectorLoweringPlan,
-) -> Result<(), CompileError> {
-    validate_patch_target(target)?;
-    validate_loop_vir_plan(target, plan)?;
-    validate_loop_plan_capabilities(target, plan)?;
-    let binding = bind_plan_to_lir_machine(function, output, plan)?;
+) -> Result<(), VectorPatchError> {
+    validate_patch_target(target).map_err(VectorPatchError::Internal)?;
+    validate_loop_vir_plan(target, plan).map_err(VectorPatchError::Rejected)?;
+    validate_loop_plan_capabilities(adapter, plan).map_err(VectorPatchError::Rejected)?;
+    let binding =
+        bind_plan_to_lir_machine(function, output, plan).map_err(VectorPatchError::Internal)?;
     let vector_block = output
         .function
         .append_block(Some(format!("rvv_loop{}_body", plan.loop_id())));
@@ -262,26 +319,31 @@ fn patch_machine_function_with_plan(
         binding.machine_header,
         binding.machine_body,
         vector_block,
-    )?;
+    )
+    .map_err(VectorPatchError::Internal)?;
     emit_vector_loop_body(&mut output.function, vector_block, binding, plan)
+        .map_err(VectorPatchError::Internal)
 }
 
 fn patch_machine_function_with_slp(
     function: &LirFunction,
     output: &mut super::machine::MachineLoweringOutput,
     target: &ExecutableSpec,
+    adapter: &Rvv10BackendAdapter<'_>,
     plan: &VirFunctionPlan,
-) -> Result<(), CompileError> {
-    validate_patch_target(target)?;
-    validate_single_slp_vir_plan(target, plan)?;
-    validate_slp_plan_capabilities(target, plan)?;
+) -> Result<(), VectorPatchError> {
+    validate_patch_target(target).map_err(VectorPatchError::Internal)?;
+    validate_single_slp_vir_plan(target, plan).map_err(VectorPatchError::Rejected)?;
+    validate_slp_plan_capabilities(adapter, plan).map_err(VectorPatchError::Rejected)?;
     let VirProducer::Slp {
         block,
         first_statement,
         statements_per_lane,
     } = plan.producer()
     else {
-        return Err(CompileError::new("SLP patch requires an SLP VIR producer"));
+        return Err(VectorPatchError::Internal(CompileError::new(
+            "SLP patch requires an SLP VIR producer",
+        )));
     };
     let binding = bind_slp_to_lir_machine(
         function,
@@ -290,11 +352,16 @@ fn patch_machine_function_with_slp(
         block,
         first_statement,
         statements_per_lane,
-    )?;
-    validate_slp_scalar_defs_dead_after_slice(&output.function, binding)?;
-    let mut insts = lower_slp_vir_to_machine_insts(&mut output.function, plan, binding.lanes)?;
+    )
+    .map_err(VectorPatchError::Internal)?;
+    validate_slp_scalar_defs_dead_after_slice(&output.function, binding)
+        .map_err(VectorPatchError::Rejected)?;
+    let mut insts = lower_slp_vir_to_machine_insts(&mut output.function, plan, binding.lanes)
+        .map_err(VectorPatchError::Internal)?;
     let Some(machine_block) = output.function.blocks.get_mut(binding.machine_block) else {
-        return Err(CompileError::new("SLP machine block is missing"));
+        return Err(VectorPatchError::Internal(CompileError::new(
+            "SLP machine block is missing",
+        )));
     };
     machine_block
         .insts
@@ -1529,7 +1596,19 @@ pub fn lower_rvv10_kernel_chunk(
     vl: RvvKernelVectorLength,
     name: impl Into<String>,
 ) -> Result<MachineFunction, RvvKernelLoweringError> {
-    validate_rvv10_kernel_target(target, plan, vl)?;
+    let capabilities = RvvBackendCapabilities::current();
+    lower_rvv10_kernel_chunk_with_capabilities(target, &capabilities, plan, bindings, vl, name)
+}
+
+pub fn lower_rvv10_kernel_chunk_with_capabilities(
+    target: &ExecutableSpec,
+    capabilities: &RvvBackendCapabilities,
+    plan: &VectorLoweringPlan,
+    bindings: &RvvKernelBindings,
+    vl: RvvKernelVectorLength,
+    name: impl Into<String>,
+) -> Result<MachineFunction, RvvKernelLoweringError> {
+    validate_rvv10_kernel_target(target, capabilities, plan, vl)?;
 
     let mut function = MachineFunction::new(plan.function(), name);
     let entry = function.entry;
@@ -1631,6 +1710,7 @@ fn validate_rvv10_target(target: &ExecutableSpec) -> Result<(), CompileError> {
 
 fn validate_rvv10_kernel_target(
     target: &ExecutableSpec,
+    capabilities: &RvvBackendCapabilities,
     plan: &VectorLoweringPlan,
     vl: RvvKernelVectorLength,
 ) -> Result<(), RvvKernelLoweringError> {
@@ -1658,12 +1738,15 @@ fn validate_rvv10_kernel_target(
     if !target.supports_vector_type(ElementWidth::Bits32, Lmul::One) {
         return Err(RvvKernelLoweringError::UnsupportedVectorType);
     }
+    let adapter = Rvv10BackendAdapter::new(target, capabilities)
+        .map_err(|_| RvvKernelLoweringError::UnsupportedVectorType)?;
     let mut requirements = Vec::new();
     push_vl_requirement(&mut requirements, vl);
     collect_loop_plan_requirements(plan, &mut requirements);
     for requirement in requirements {
-        require_rvv_backend_capability(target, requirement)
-            .map_err(|_| RvvKernelLoweringError::MissingCapability(requirement.operation))?;
+        adapter
+            .opcode(requirement)
+            .map_err(|_| RvvKernelLoweringError::MissingCapability(requirement.operation()))?;
     }
     Ok(())
 }
@@ -1845,22 +1928,20 @@ fn vreg(reg: MachineVRegId) -> MachineOperand {
 }
 
 fn validate_loop_plan_capabilities(
-    target: &ExecutableSpec,
+    adapter: &Rvv10BackendAdapter<'_>,
     plan: &VectorLoweringPlan,
 ) -> Result<(), CompileError> {
     let mut requirements = Vec::new();
     push_requirement(
         &mut requirements,
-        VectorOperation::ConfigureVectorLength,
-        None,
-        "vsetvli",
+        e32m1_capability(VectorOperation::ConfigureVectorLength),
     );
     collect_loop_plan_requirements(plan, &mut requirements);
-    validate_rvv_backend_requirements(target, &requirements)
+    validate_rvv_backend_requirements(adapter, &requirements)
 }
 
 fn validate_slp_plan_capabilities(
-    target: &ExecutableSpec,
+    adapter: &Rvv10BackendAdapter<'_>,
     plan: &VirFunctionPlan,
 ) -> Result<(), CompileError> {
     let mut requirements = Vec::new();
@@ -1871,26 +1952,17 @@ fn validate_slp_plan_capabilities(
             VirNodeKind::SlpUnitStrideLoadI32 { .. } => {
                 push_requirement(
                     &mut requirements,
-                    VectorOperation::UnitStrideLoad,
-                    Some(ElementWidth::Bits32),
-                    "vle32.v",
+                    e32m1_capability(VectorOperation::UnitStrideLoad),
                 );
             }
             VirNodeKind::ScalarSplatI32 { .. } => {
                 push_requirement(
                     &mut requirements,
-                    VectorOperation::BroadcastScalar,
-                    Some(ElementWidth::Bits32),
-                    "vmv.v.x",
+                    e32m1_capability(VectorOperation::BroadcastScalar),
                 );
             }
             VirNodeKind::BinaryI32 { op, .. } => {
-                push_requirement(
-                    &mut requirements,
-                    binary_operation(*op),
-                    Some(ElementWidth::Bits32),
-                    binary_mnemonic(*op),
-                );
+                push_requirement(&mut requirements, e32m1_capability(binary_operation(*op)));
             }
             VirNodeKind::UnitStrideLoadI32 { .. } => {
                 return Err(CompileError::new(
@@ -1907,133 +1979,83 @@ fn validate_slp_plan_capabilities(
         };
         push_requirement(
             &mut requirements,
-            VectorOperation::UnitStrideStore,
-            Some(ElementWidth::Bits32),
-            "vse32.v",
+            e32m1_capability(VectorOperation::UnitStrideStore),
         );
     }
-    validate_rvv_backend_requirements(target, &requirements)
+    validate_rvv_backend_requirements(adapter, &requirements)
 }
 
 fn collect_loop_plan_requirements(
     plan: &VectorLoweringPlan,
-    requirements: &mut Vec<RvvBackendRequirement>,
+    requirements: &mut Vec<RvvBackendCapability>,
 ) {
     for node in plan.nodes() {
         match node.kind() {
             VectorLoweringNodeKind::UnitStrideLoadI32 { .. } => {
                 push_requirement(
                     requirements,
-                    VectorOperation::UnitStrideLoad,
-                    Some(ElementWidth::Bits32),
-                    "vle32.v",
+                    e32m1_capability(VectorOperation::UnitStrideLoad),
                 );
             }
             VectorLoweringNodeKind::ScalarSplatI32 { .. } => {
                 push_requirement(
                     requirements,
-                    VectorOperation::BroadcastScalar,
-                    Some(ElementWidth::Bits32),
-                    "vmv.v.x",
+                    e32m1_capability(VectorOperation::BroadcastScalar),
                 );
             }
             VectorLoweringNodeKind::BinaryI32 { op, .. } => {
-                push_requirement(
-                    requirements,
-                    binary_operation(*op),
-                    Some(ElementWidth::Bits32),
-                    binary_mnemonic(*op),
-                );
+                push_requirement(requirements, e32m1_capability(binary_operation(*op)));
             }
         }
     }
     for _ in plan.stores() {
         push_requirement(
             requirements,
-            VectorOperation::UnitStrideStore,
-            Some(ElementWidth::Bits32),
-            "vse32.v",
+            e32m1_capability(VectorOperation::UnitStrideStore),
         );
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RvvBackendRequirement {
-    operation: VectorOperation,
-    width: Option<ElementWidth>,
-    mnemonic: &'static str,
-}
-
-fn push_vl_requirement(requirements: &mut Vec<RvvBackendRequirement>, vl: RvvKernelVectorLength) {
+fn push_vl_requirement(requirements: &mut Vec<RvvBackendCapability>, vl: RvvKernelVectorLength) {
     match vl {
         RvvKernelVectorLength::FixedLanes(lanes) if lanes <= 31 => {
             push_requirement(
                 requirements,
-                VectorOperation::ConfigureVectorLengthImmediate,
-                None,
-                "vsetivli",
+                e32m1_capability(VectorOperation::ConfigureVectorLengthImmediate),
             );
         }
         RvvKernelVectorLength::FixedLanes(_) | RvvKernelVectorLength::ScalableFromReg(_) => {
             push_requirement(
                 requirements,
-                VectorOperation::ConfigureVectorLength,
-                None,
-                "vsetvli",
+                e32m1_capability(VectorOperation::ConfigureVectorLength),
             );
         }
     }
 }
 
 fn push_requirement(
-    requirements: &mut Vec<RvvBackendRequirement>,
-    operation: VectorOperation,
-    width: Option<ElementWidth>,
-    mnemonic: &'static str,
+    requirements: &mut Vec<RvvBackendCapability>,
+    requirement: RvvBackendCapability,
 ) {
-    let requirement = RvvBackendRequirement {
-        operation,
-        width,
-        mnemonic,
-    };
     if !requirements.contains(&requirement) {
         requirements.push(requirement);
     }
 }
 
 fn validate_rvv_backend_requirements(
-    target: &ExecutableSpec,
-    requirements: &[RvvBackendRequirement],
+    adapter: &Rvv10BackendAdapter<'_>,
+    requirements: &[RvvBackendCapability],
 ) -> Result<(), CompileError> {
     for requirement in requirements {
-        require_rvv_backend_capability(target, *requirement)?;
+        adapter
+            .opcode(*requirement)
+            .map_err(|error| CompileError::new(error.to_string()))?;
     }
     Ok(())
 }
 
-fn require_rvv_backend_capability(
-    target: &ExecutableSpec,
-    requirement: RvvBackendRequirement,
-) -> Result<(), CompileError> {
-    let Some(opcode) = target.opcode_for(requirement.operation, requirement.width, false) else {
-        return Err(CompileError::new(format!(
-            "target lacks required vector operation {:?}",
-            requirement.operation
-        )));
-    };
-    let OpcodeEncoding::Mnemonic(encoding) = &opcode.encoding else {
-        return Err(CompileError::new(format!(
-            "RVV backend adapter requires mnemonic encoding for {:?}",
-            requirement.operation
-        )));
-    };
-    if encoding.mnemonic != requirement.mnemonic {
-        return Err(CompileError::new(format!(
-            "RVV backend adapter maps {:?} to '{}', expected '{}'",
-            requirement.operation, encoding.mnemonic, requirement.mnemonic
-        )));
-    }
-    Ok(())
+const fn e32m1_capability(operation: VectorOperation) -> RvvBackendCapability {
+    RvvBackendCapability::new(operation, ElementWidth::Bits32, Lmul::One, false)
 }
 
 fn binary_operation(op: VectorBinaryOp) -> VectorOperation {
@@ -2044,16 +2066,5 @@ fn binary_operation(op: VectorBinaryOp) -> VectorOperation {
         VectorBinaryOp::BitAnd => VectorOperation::BitwiseAnd,
         VectorBinaryOp::BitOr => VectorOperation::BitwiseOr,
         VectorBinaryOp::BitXor => VectorOperation::BitwiseXor,
-    }
-}
-
-fn binary_mnemonic(op: VectorBinaryOp) -> &'static str {
-    match op {
-        VectorBinaryOp::Add => "vadd.vv",
-        VectorBinaryOp::Sub => "vsub.vv",
-        VectorBinaryOp::Mul => "vmul.vv",
-        VectorBinaryOp::BitAnd => "vand.vv",
-        VectorBinaryOp::BitOr => "vor.vv",
-        VectorBinaryOp::BitXor => "vxor.vv",
     }
 }

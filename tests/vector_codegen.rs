@@ -10,7 +10,7 @@ use starlight_compiler::codegen::riscv::vector_lower::{
     emit_program_with_vector_plans, lower_rvv10_kernel_chunk,
 };
 use starlight_compiler::codegen::target::BuiltinProfile;
-use starlight_compiler::codegen::vector::{OpcodeEncoding, VectorOperation};
+use starlight_compiler::codegen::vector::{ElementWidth, Lmul, OpcodeEncoding, VectorOperation};
 use starlight_compiler::collection::Arena;
 use starlight_compiler::hir::symbol::SymbolTable;
 use starlight_compiler::hir::{ConstValue, FunctionSig, HirType, ParamSig, ScalarType, SymbolId};
@@ -25,7 +25,11 @@ use starlight_compiler::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalId, LocalKind, MirBinaryOp, MirFunction, MirType,
     Operand, Place, Rvalue, Statement, Terminator,
 };
-use starlight_compiler::{CompileOptions, CompilerConfig, build_lir, compile_to_asm_with_config};
+use starlight_compiler::{
+    CompileOptions, CompilerConfig, build_lir, build_lir_with_config, build_mir_with_config,
+    compile_to_asm_with_config,
+};
+use starlight_compiler::{RvvBackendCapabilities, RvvBackendCapability};
 
 #[test]
 fn vector_emit_without_plans_is_byte_equivalent_to_scalar_emit() {
@@ -54,6 +58,33 @@ int main() {
     assert_eq!(vector.stats.lowered, 0);
     assert_eq!(vector.stats.rejected, 0);
     assert_eq!(vector.asm, scalar);
+}
+
+#[test]
+fn top_level_rvv_without_plans_uses_exact_scalar_o1_pipeline() {
+    let source = r#"
+int main() {
+  int x;
+  x = 3;
+  return x * 9;
+}
+"#;
+    let options = CompileOptions { optimize: true };
+    let scalar = compile_to_asm_with_config(
+        source,
+        CompilerConfig::default().with_compile_options(options),
+    )
+    .unwrap_or_else(|error| panic!("scalar source compile failed: {error}"));
+    let rvv = compile_to_asm_with_config(
+        source,
+        CompilerConfig::default()
+            .with_compile_options(options)
+            .with_builtin_target(BuiltinProfile::Rvv10Scalable {
+                minimum_vector_bits: 128,
+            }),
+    )
+    .unwrap_or_else(|error| panic!("optional RVV source compile failed: {error}"));
+    assert_eq!(rvv, scalar);
 }
 
 #[test]
@@ -194,14 +225,18 @@ int main() {
 }
 
 #[test]
-fn partial_rvv_target_without_unused_vsetivli_still_patches_loop() {
-    let target = executable_without_vector_operations(
-        BuiltinProfile::Rvv10Scalable {
+fn partial_rvv_backend_without_unused_vsetivli_still_patches_loop() {
+    let config = CompilerConfig::default()
+        .with_compile_options(CompileOptions { optimize: true })
+        .with_builtin_target(BuiltinProfile::Rvv10Scalable {
             minimum_vector_bits: 128,
-        },
-        &[VectorOperation::ConfigureVectorLengthImmediate],
-    );
-    let asm = compile_vector_source_with_executable_target(target, true);
+        })
+        .with_rvv_backend_capabilities(capabilities_without(
+            VectorOperation::ConfigureVectorLengthImmediate,
+        ))
+        .with_require_vector(true);
+    let asm = compile_to_asm_with_config(vector_source(), config)
+        .unwrap_or_else(|error| panic!("vector source compile failed: {error}"));
     assert!(asm.contains("\tvsetvli "), "{asm}");
     assert!(asm.contains("\tvle32.v "), "{asm}");
     assert!(asm.contains("\tvmv.v.x "), "{asm}");
@@ -210,25 +245,20 @@ fn partial_rvv_target_without_unused_vsetivli_still_patches_loop() {
 }
 
 #[test]
-fn partial_rvv_target_missing_required_broadcast_fails_closed() {
-    let target = executable_without_vector_operations(
-        BuiltinProfile::Rvv10Scalable {
-            minimum_vector_bits: 128,
-        },
-        &[VectorOperation::BroadcastScalar],
-    );
+fn partial_rvv_backend_missing_required_broadcast_fails_closed() {
     let config = CompilerConfig::default()
         .with_compile_options(CompileOptions { optimize: true })
-        .with_executable_target(target)
+        .with_builtin_target(BuiltinProfile::Rvv10Scalable {
+            minimum_vector_bits: 128,
+        })
+        .with_rvv_backend_capabilities(capabilities_without(VectorOperation::BroadcastScalar))
         .with_require_vector(true);
     let error = compile_to_asm_with_config(vector_source(), config)
         .expect_err("missing required RVV broadcast must fail under --require-vector");
     let message = error.to_string();
     assert!(message.contains("no candidates were emitted"), "{message}");
-    assert!(
-        message.contains("MissingCapability(BroadcastScalar)"),
-        "{message}"
-    );
+    assert!(message.contains("BroadcastScalar"), "{message}");
+    assert!(message.contains("disabled"), "{message}");
 }
 
 #[test]
@@ -248,23 +278,85 @@ fn partial_rvv_target_with_unsupported_backend_mnemonic_fails_closed() {
         .expect_err("unsupported RVV backend mnemonic must fail under --require-vector");
     let message = error.to_string();
     assert!(message.contains("no candidates were emitted"), "{message}");
-    assert!(
-        message.contains("RVV backend adapter maps BroadcastScalar to 'custom.vmv'"),
-        "{message}"
-    );
+    assert!(message.contains("RVV backend maps"), "{message}");
+    assert!(message.contains("BroadcastScalar"), "{message}");
+    assert!(message.contains("custom.vmv"), "{message}");
+    assert!(message.contains("expected 'vmv.v.x'"), "{message}");
 }
 
 #[test]
-fn optional_partial_rvv_target_missing_required_opcode_falls_back_to_scalar() {
-    let target = executable_without_vector_operations(
-        BuiltinProfile::Rvv10Scalable {
+fn optional_missing_backend_capability_uses_exact_scalar_o1_pipeline() {
+    let config = CompilerConfig::default()
+        .with_compile_options(CompileOptions { optimize: true })
+        .with_builtin_target(BuiltinProfile::Rvv10Scalable {
             minimum_vector_bits: 128,
-        },
-        &[VectorOperation::BroadcastScalar],
+        })
+        .with_rvv_backend_capabilities(capabilities_without(VectorOperation::BroadcastScalar));
+    let fallback = compile_to_asm_with_config(vector_source(), config)
+        .unwrap_or_else(|error| panic!("optional vector fallback failed: {error}"));
+    let scalar = compile_to_asm_with_config(
+        vector_source(),
+        CompilerConfig::default().with_compile_options(CompileOptions { optimize: true }),
+    )
+    .unwrap_or_else(|error| panic!("scalar source compile failed: {error}"));
+    assert_eq!(fallback, scalar);
+}
+
+#[test]
+fn optional_vector_does_not_hide_a_stale_loop_plan_binding() {
+    let options = CompileOptions { optimize: true };
+    let config = CompilerConfig::default()
+        .with_compile_options(options)
+        .with_builtin_target(BuiltinProfile::Rvv10Scalable {
+            minimum_vector_bits: 128,
+        });
+    let mut mir = build_mir_with_config(vector_source(), config.clone())
+        .unwrap_or_else(|error| panic!("MIR build failed: {error}"));
+    starlight_compiler::mir::run_o1_vector_passes_with_debug(
+        &mut mir,
+        starlight_compiler::mir::MirPassDebugOptions::default(),
+    )
+    .unwrap_or_else(|error| panic!("vector MIR preparation failed: {error}"));
+    let mut plan = None;
+    for function in &mir.functions {
+        let analysis = analyze(function);
+        let Some(candidate) = analysis.plans().next() else {
+            continue;
+        };
+        plan = Some(
+            build_vector_lowering_plan(function, candidate)
+                .unwrap_or_else(|error| panic!("vector lowering plan failed: {error:?}")),
+        );
+        break;
+    }
+    let Some(plan) = plan else {
+        panic!("expected a legal loop vector plan");
+    };
+
+    let mut lir = build_lir_with_config(vector_source(), config)
+        .unwrap_or_else(|error| panic!("LIR build failed: {error}"));
+    let Some(function) = lir
+        .functions
+        .iter_mut()
+        .find(|function| function.symbol == plan.function())
+    else {
+        panic!("planned function must exist in LIR");
+    };
+    for (_, block) in function.blocks.iter_mut() {
+        block.source = BasicBlockId::from_raw(u32::MAX);
+    }
+    let target = BuiltinProfile::Rvv10Scalable {
+        minimum_vector_bits: 128,
+    }
+    .executable()
+    .unwrap_or_else(|error| panic!("target validation failed: {error}"));
+
+    let error = emit_program_with_vector_plans(&lir, options, &target, &[plan], &[], false)
+        .expect_err("a stale LIR/Machine binding must remain an internal error");
+    assert!(
+        error.to_string().contains("0 LIR header bindings"),
+        "{error}"
     );
-    let asm = compile_vector_source_with_executable_target(target, false);
-    assert!(!asm.contains("\tvle32.v "), "{asm}");
-    assert!(!asm.contains("\tvse32.v "), "{asm}");
 }
 
 #[test]
@@ -383,18 +475,6 @@ fn compile_vector_source(target: BuiltinProfile) -> String {
         .unwrap_or_else(|error| panic!("vector source compile failed: {error}"))
 }
 
-fn compile_vector_source_with_executable_target(
-    target: starlight_compiler::ExecutableSpec,
-    require_vector: bool,
-) -> String {
-    let config = CompilerConfig::default()
-        .with_compile_options(CompileOptions { optimize: true })
-        .with_executable_target(target)
-        .with_require_vector(require_vector);
-    compile_to_asm_with_config(vector_source(), config)
-        .unwrap_or_else(|error| panic!("vector source compile failed: {error}"))
-}
-
 fn vector_source() -> &'static str {
     r#"
 int a[37];
@@ -412,24 +492,13 @@ int main() {
 "#
 }
 
-fn executable_without_vector_operations(
-    profile: BuiltinProfile,
-    excluded: &[VectorOperation],
-) -> starlight_compiler::ExecutableSpec {
-    let mut draft = profile.draft();
-    let opcodes = draft
-        .opcodes
-        .take()
-        .unwrap_or_else(|| panic!("built-in vector profile must define opcodes"));
-    draft.opcodes = Some(
-        opcodes
-            .into_iter()
-            .filter(|opcode| !excluded.contains(&opcode.operation))
-            .collect(),
-    );
-    draft
-        .validate()
-        .unwrap_or_else(|error| panic!("partial RVV target validation failed: {error}"))
+fn capabilities_without(operation: VectorOperation) -> RvvBackendCapabilities {
+    RvvBackendCapabilities::current().without(RvvBackendCapability::new(
+        operation,
+        ElementWidth::Bits32,
+        Lmul::One,
+        false,
+    ))
 }
 
 fn executable_with_vector_operation_mnemonic(

@@ -15,6 +15,7 @@ pub mod mir;
 use error::CompileError;
 use frontend::parser::Parser;
 
+pub use codegen::riscv::vector_adapter::{RvvBackendCapabilities, RvvBackendCapability};
 pub use codegen::target::{BuiltinProfile, ExecutableSpec};
 pub use frontend::features::{CommonCFeature, CommonCFeatureSet};
 pub use frontend::parser::LanguageProfile;
@@ -82,6 +83,7 @@ pub struct CompilerConfig {
     type_features: TypeFeatureSet,
     type_spec: Option<Box<ExecutableTypeSpec>>,
     target: TargetSelection,
+    rvv_backend_capabilities: RvvBackendCapabilities,
     require_vector: bool,
 }
 
@@ -112,6 +114,10 @@ impl CompilerConfig {
 
     pub const fn target(&self) -> &TargetSelection {
         &self.target
+    }
+
+    pub const fn rvv_backend_capabilities(&self) -> &RvvBackendCapabilities {
+        &self.rvv_backend_capabilities
     }
 
     pub const fn require_vector(&self) -> bool {
@@ -155,6 +161,11 @@ impl CompilerConfig {
 
     pub fn with_executable_target(mut self, target: ExecutableSpec) -> Self {
         self.target = TargetSelection::Executable(Box::new(target));
+        self
+    }
+
+    pub fn with_rvv_backend_capabilities(mut self, capabilities: RvvBackendCapabilities) -> Self {
+        self.rvv_backend_capabilities = capabilities;
         self
     }
 
@@ -206,6 +217,7 @@ pub fn compile_to_asm_with_config_and_debug(
     let options = config.compile_options();
     let target = config.target().executable()?;
     let require_vector = config.require_vector();
+    let rvv_backend_capabilities = config.rvv_backend_capabilities().clone();
     if require_vector && !options.optimize {
         return Err(CompileError::new("require_vector requires -O1"));
     }
@@ -228,18 +240,32 @@ pub fn compile_to_asm_with_config_and_debug(
                 let program = build_lir_with_config_and_debug(source, scalar_config, debug)?;
                 return codegen::riscv::emit_program(&program, options);
             }
-            let mir_program = prepare_mir_for_ssa(source, pipeline_config, debug)?;
-            let vector_plans = collect_vector_lowering_plans(&mir_program, require_vector)?;
-            let program = build_lir_from_prepared_mir(&mir_program, options, debug)?;
-            codegen::riscv::vector_lower::emit_program_with_vector_plans(
-                &program,
+            let mut scalar_mir = build_unprepared_mir(source, pipeline_config, debug)?;
+            let mut vector_mir = scalar_mir.clone();
+            prepare_mir_program_for_ssa(&mut vector_mir, options, true, debug)?;
+            let vector_plans = collect_vector_lowering_plans(&vector_mir, require_vector)?;
+            if vector_plans.loops.is_empty() && vector_plans.slp.is_empty() {
+                prepare_mir_program_for_ssa(&mut scalar_mir, options, false, debug)?;
+                let scalar_lir = build_lir_from_prepared_mir(&scalar_mir, options, debug)?;
+                return codegen::riscv::emit_program(&scalar_lir, options);
+            }
+            let vector_lir = build_lir_from_prepared_mir(&vector_mir, options, debug)?;
+            match codegen::riscv::vector_lower::try_emit_program_with_vector_plans_and_capabilities(
+                &vector_lir,
                 options,
                 &target,
+                &rvv_backend_capabilities,
                 &vector_plans.loops,
                 &vector_plans.slp,
                 require_vector,
-            )
-            .map(|result| result.asm)
+            )? {
+                codegen::riscv::vector_lower::VectorEmitAttempt::Emitted(result) => Ok(result.asm),
+                codegen::riscv::vector_lower::VectorEmitAttempt::Rejected(_) => {
+                    prepare_mir_program_for_ssa(&mut scalar_mir, options, false, debug)?;
+                    let scalar_lir = build_lir_from_prepared_mir(&scalar_mir, options, debug)?;
+                    codegen::riscv::emit_program(&scalar_lir, options)
+                }
+            }
         }
         codegen::target::TargetProfile::CustomPredicated { name, revision } => {
             Err(CompileError::new(format!(
@@ -407,28 +433,47 @@ fn prepare_mir_for_ssa(
 ) -> Result<mir::MirProgram, CompileError> {
     let options = config.compile_options();
     let use_rvv_pipeline = config.target().uses_rvv_pipeline()? && options.optimize;
-    let mut program = build_mir_with_config(source, config)?;
+    let mut program = build_unprepared_mir(source, config, debug)?;
+    prepare_mir_program_for_ssa(&mut program, options, use_rvv_pipeline, debug)?;
+    Ok(program)
+}
+
+fn build_unprepared_mir(
+    source: &str,
+    config: CompilerConfig,
+    debug: &CompilerDebugOptions,
+) -> Result<mir::MirProgram, CompileError> {
+    let program = build_mir_with_config(source, config)?;
     if debug.mir.verify_each {
         mir::verify_mir_program(&program)?;
     }
+    Ok(program)
+}
+
+fn prepare_mir_program_for_ssa(
+    program: &mut mir::MirProgram,
+    options: CompileOptions,
+    use_rvv_pipeline: bool,
+    debug: &CompilerDebugOptions,
+) -> Result<(), CompileError> {
     if options.optimize {
         if use_rvv_pipeline {
-            mir::run_o1_vector_passes_with_debug(&mut program, debug.mir.clone())?;
+            mir::run_o1_vector_passes_with_debug(program, debug.mir.clone())?;
         } else {
-            mir::run_o1_passes_with_debug(&mut program, debug.mir.clone())?;
+            mir::run_o1_passes_with_debug(program, debug.mir.clone())?;
         }
     } else if use_rvv_pipeline {
-        mir::run_required_pre_vector_lowering(&mut program)?;
+        mir::run_required_pre_vector_lowering(program)?;
         if debug.mir.verify_each {
-            mir::verify_mir_program(&program)?;
+            mir::verify_mir_program(program)?;
         }
     } else {
-        mir::run_required_pre_ssa_lowering(&mut program)?;
+        mir::run_required_pre_ssa_lowering(program)?;
         if debug.mir.verify_each {
-            mir::verify_mir_program(&program)?;
+            mir::verify_mir_program(program)?;
         }
     }
-    Ok(program)
+    Ok(())
 }
 
 fn build_ssa_from_prepared_mir(

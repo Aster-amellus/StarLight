@@ -643,7 +643,6 @@ class RunnerMeasurementTests(unittest.TestCase):
             {
                 "FAKE_COMPILER_ARGV": str(compiler_argv),
                 "FAKE_QEMU_ARGV": str(qemu_argv),
-                "STARLIGHT_OPT": "",
                 "STARLIGHT_COMPILER_ARGS": "-O1\n--target\nrvv10-scalable:128\n--require-vector",
                 "RISCV_MARCH": "rv64gcv",
                 "QEMU_RISCV64_CPU": "rv64,v=true,vlen=128,elen=64",
@@ -661,7 +660,7 @@ class RunnerMeasurementTests(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stderr)
 
         compiler_args = compiler_argv.read_text(encoding="utf-8").split("\0")
-        self.assertIn("-O1", compiler_args)
+        self.assertEqual(1, compiler_args.count("-O1"))
         self.assertIn("--target", compiler_args)
         self.assertIn("rvv10-scalable:128", compiler_args)
         self.assertIn("--require-vector", compiler_args)

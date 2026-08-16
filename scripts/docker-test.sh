@@ -32,6 +32,7 @@ environment:
   STARLIGHT_DOCKER_PROXY    proxy host:port or URL, e.g. 127.0.0.1:7890
   STARLIGHT_DOCKER_BUILD    set to 0 to skip docker build
   STARLIGHT_OPT             compiler optimization flag override; functional/case default none, bench default -O1
+  STARLIGHT_COMPILER_ARGS   newline-delimited complete compiler argument list; overrides STARLIGHT_OPT and defaults
   STARLIGHT_MIR_MAX_PASSES  run only the first N MIR O1 passes, for bisection
   STARLIGHT_SKIP_BENCH      set to 1 to skip all GCC bench suites in all mode
   STARLIGHT_SKIP_NEO        set to 1 to skip neo functional in all mode
@@ -49,6 +50,10 @@ environment:
   BENCH_SKIP_CASES          whitespace/comma separated benchmark case names or .sy paths to skip
   GCC_OPT                   single GCC baseline optimization flag, e.g. -O2 or -O3
   GCC_OPTS                  multi-baseline GCC flags, default "-O2 -O3"
+  RISCV_MARCH               GCC architecture string, e.g. rv64gcv
+  RISCV_MABI                GCC ABI string, default lp64d
+  QEMU_RISCV64_CPU          value passed as qemu-riscv64 -cpu
+  QEMU_RISCV64_ARGS         newline-delimited additional qemu-riscv64 arguments
 USAGE
 }
 
@@ -68,10 +73,6 @@ run_args=(
   -e HOME=/tmp
   -e CARGO_HOME=/cargo-home
 )
-
-if [[ -n "${STARLIGHT_OPT+x}" ]]; then
-  run_args+=(-e STARLIGHT_OPT="$STARLIGHT_OPT")
-fi
 
 if [[ -n "${COMPILER_BIN+x}" ]]; then
   if [[ "$COMPILER_BIN" != /w/* ]]; then

@@ -103,8 +103,7 @@ compiler_opt_args() {
 
   if [[ -n "${STARLIGHT_COMPILER_ARGS:-}" ]]; then
     printf '%s\n' "$STARLIGHT_COMPILER_ARGS" | sed '/^$/d'
-  fi
-  if [[ -n "$opt" ]]; then
+  elif [[ -n "$opt" ]]; then
     printf '%s\n' "$opt"
   fi
 }
@@ -114,9 +113,7 @@ compiler_opt_label() {
   local opt="${STARLIGHT_OPT-$default_opt}"
   local structured="${STARLIGHT_COMPILER_ARGS:-}"
 
-  if [[ -n "$structured" && -n "$opt" ]]; then
-    printf '%s+%s\n' "$(printf '%s' "$structured" | tr '\n' ' ' | sed 's/[[:space:]]*$//')" "$opt"
-  elif [[ -n "$structured" ]]; then
+  if [[ -n "$structured" ]]; then
     printf '%s\n' "$(printf '%s' "$structured" | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
   elif [[ -n "$opt" ]]; then
     printf '%s\n' "$opt"

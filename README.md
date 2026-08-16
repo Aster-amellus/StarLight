@@ -172,6 +172,20 @@ Inside Docker, the RISC-V toolchain is fixed to:
 
 GCC baseline comparison:
 
+- A multi-argument compiler configuration is passed as one argument per line
+  in `STARLIGHT_COMPILER_ARGS`; when present it replaces both
+  `STARLIGHT_OPT` and the runner's default optimization flag. `RISCV_MARCH` and
+  `RISCV_MABI` select the linker target. `QEMU_RISCV64_CPU` is passed through
+  `qemu-riscv64 -cpu`, and `QEMU_RISCV64_ARGS` accepts one additional QEMU
+  argument per line. For example, an RVV capability check can be run with:
+
+  ```sh
+  STARLIGHT_COMPILER_ARGS=$'-O1\n--target\nrvv10-scalable:128\n--require-vector' \
+  RISCV_MARCH=rv64gcv \
+  QEMU_RISCV64_CPU='rv64,v=true,vlen=128,elen=64' \
+  scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-rvv
+  ```
+
 - `scripts/docker-test.sh bench` compares StarLight runtime against GCC `-O2`
   and `-O3` under QEMU and writes per-case GCC/StarLight assembly, output,
   diffs, and timing into `temp_result/docker-bench-vs-gcc/`.
@@ -270,6 +284,17 @@ the source of truth for vector width, operations, register model, tail/mask
 policy, ABI, and cost information. Custom predicated descriptors can be
 validated, but compilation rejects them until a matching executable backend
 adapter exists.
+
+The target descriptor remains a complete ISA contract even when a contest
+machine exposes only part of the currently usable SIMD surface. Library users
+restrict emission independently with `RvvBackendCapabilities` and
+`CompilerConfig::with_rvv_backend_capabilities`; a restriction may remove an
+implemented e32/m1 operation but cannot claim a shape or instruction absent
+from the compiled backend adapter. A missing capability rejects only a plan
+that actually needs it. In optional-vector mode the top-level assembly path
+then reruns the untouched scalar O1 pipeline; with `--require-vector` it is an
+error. Machine verification, register-allocation invariants, and emitter
+failures are internal errors and are never converted into scalar fallback.
 
 The CLI equivalents are `--target scalar-rv64gc`,
 `--target rvv10-fixed:<bits>`, and
