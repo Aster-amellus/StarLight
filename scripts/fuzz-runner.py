@@ -18,6 +18,14 @@ from typing import Sequence
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TIMEOUT = 20.0
+EXPECTED_COMPILE_REJECT_CLASSES = frozenset(
+    {
+        "compile-fail",
+        "invalid-source",
+        "invalid-type-spec",
+        "unsupported-syntax",
+    }
+)
 SUMMARY_FIELDS = [
     "seed",
     "generator",
@@ -422,8 +430,10 @@ def compile_mode(
 
 def expected_result(case: ManifestCase, result: CommandResult) -> tuple[str, str, str]:
     if case.expect == "reject":
-        if result.status == "FAIL":
+        if result.status == "FAIL" and result.failure_class in EXPECTED_COMPILE_REJECT_CLASSES:
             return "PASS", result.failure_class, "expected-reject"
+        if result.status == "FAIL":
+            return "FAIL", result.failure_class, "unexpected-failure"
         if result.status == "SKIP":
             return "SKIP", result.failure_class, "skip"
         return "FAIL", "unexpected-accept", "unexpected-accept"

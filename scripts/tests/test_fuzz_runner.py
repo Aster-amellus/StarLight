@@ -964,6 +964,82 @@ class FuzzRunnerTests(unittest.TestCase):
         self.assertEqual(1, result.returncode)
         self.assertEqual("compiler-crash", self.rows(out)[0]["class"])
 
+    def test_expected_reject_does_not_mask_crash_verifier_or_timeout(self) -> None:
+        cases = [
+            (self.write_case("crash.c", "CRASH\n"), "compiler-crash"),
+            (self.write_case("verify.c", "VERIFY\n"), "verifier-fail"),
+            (self.write_case("sleep.c", "SLEEP\n"), "timeout"),
+        ]
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "pr",
+                    "generator": "corpus",
+                    "case": str(source),
+                    "profile": "common-c",
+                    "modes": "hir",
+                    "expect": "reject",
+                }
+                for source, _ in cases
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+            "--timeout",
+            "0.1",
+        )
+
+        self.assertEqual(1, result.returncode)
+        rows = self.rows(out)
+        self.assertEqual([failure_class for _, failure_class in cases], [row["class"] for row in rows])
+        self.assertEqual(["FAIL", "FAIL", "FAIL"], [row["status"] for row in rows])
+        self.assertEqual(
+            ["unexpected-failure", "unexpected-failure", "unexpected-failure"],
+            [row["expectation"] for row in rows],
+        )
+
+    def test_expected_reject_does_not_mask_differential_miscompile(self) -> None:
+        self.write_fake_host_compilers()
+        source = self.write_case("miscompile.c", "O1_DIFF\n")
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "pr",
+                    "generator": "corpus",
+                    "case": str(source),
+                    "profile": "common-c",
+                    "modes": "differential",
+                    "expect": "reject",
+                }
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+            env=self.tool_env(),
+        )
+
+        self.assertEqual(1, result.returncode)
+        row = self.rows(out)[0]
+        self.assertEqual("FAIL", row["status"])
+        self.assertEqual("miscompile", row["class"])
+        self.assertEqual("unexpected-failure", row["expectation"])
+
     def test_expected_unsupported_syntax_reject_is_stable(self) -> None:
         source = self.write_case("unsupported.c", "UNSUPPORTED\n")
         unsupported_compiler = self.root / "unsupported-compiler.py"
