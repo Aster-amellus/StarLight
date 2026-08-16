@@ -39,6 +39,10 @@ fn verify_statement(
             verify_operand(program, function, block, address)?;
             verify_operand(program, function, block, value)
         }
+        LirStatement::StorePointer { place, value, .. } => {
+            verify_place(program, function, block, place)?;
+            verify_operand(program, function, block, value)
+        }
         LirStatement::ZeroInit { place, .. } => verify_place(program, function, block, place),
     }
 }

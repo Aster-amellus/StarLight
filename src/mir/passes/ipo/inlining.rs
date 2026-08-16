@@ -1107,7 +1107,9 @@ fn function_has_memory_write(function: &MirFunction) -> bool {
     function.blocks.iter().any(|(_, block)| {
         block.statements.iter().any(|statement| match statement {
             Statement::Assign { place, .. } => !matches!(place, Place::Local(_)),
-            Statement::Store { .. } | Statement::ZeroInit { .. } => true,
+            Statement::Store { .. }
+            | Statement::StorePointer { .. }
+            | Statement::ZeroInit { .. } => true,
         })
     })
 }
@@ -1160,7 +1162,9 @@ fn statement_is_tiny_leaf_scalar(statement: &Statement) -> bool {
         Statement::Assign { place, rvalue } => {
             matches!(place, Place::Local(_)) && rvalue_is_tiny_leaf_scalar(rvalue)
         }
-        Statement::Store { .. } | Statement::ZeroInit { .. } => false,
+        Statement::Store { .. } | Statement::StorePointer { .. } | Statement::ZeroInit { .. } => {
+            false
+        }
     }
 }
 

@@ -352,7 +352,7 @@ impl RangeState {
                     }
                 }
             }
-            Statement::Store { .. } => {}
+            Statement::Store { .. } | Statement::StorePointer { .. } => {}
             Statement::ZeroInit { place, .. } => {
                 self.retire_projected_write_base(place);
                 self.update_place(place, IntRangeFact::exact(0));
@@ -936,6 +936,9 @@ fn function_trackable_locals(function: &MirFunction) -> Vec<bool> {
                     mark_projected_write_base(place, &mut trackable);
                 }
                 Statement::Store { .. } => {}
+                Statement::StorePointer { place, .. } => {
+                    mark_projected_write_base(place, &mut trackable);
+                }
             }
         }
         if let Terminator::Call {

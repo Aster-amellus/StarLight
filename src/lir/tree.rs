@@ -125,6 +125,11 @@ pub enum LirStatement {
         value: LirOperand,
         ty: ScalarType,
     },
+    StorePointer {
+        place: LirPlace,
+        value: LirOperand,
+        pointee: ScalarType,
+    },
     ZeroInit {
         place: LirPlace,
         elements: usize,

@@ -172,7 +172,10 @@ fn guard_statements_are_safe(statements: &[Statement], zero_locals: &HashSet<Loc
             place: Place::Local(local),
             rvalue,
         } => !zero_locals.contains(local) && !rvalue_uses_any(rvalue, zero_locals),
-        Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => false,
+        Statement::Assign { .. }
+        | Statement::Store { .. }
+        | Statement::StorePointer { .. }
+        | Statement::ZeroInit { .. } => false,
     })
 }
 

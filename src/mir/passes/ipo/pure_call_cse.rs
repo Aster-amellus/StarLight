@@ -206,9 +206,10 @@ fn process_statements(
                     state.scalar_values.assign_fresh(*local)?;
                 }
             }
-            Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => {
-                kill_memory(&mut state.calls);
-            }
+            Statement::Assign { .. }
+            | Statement::Store { .. }
+            | Statement::StorePointer { .. }
+            | Statement::ZeroInit { .. } => kill_memory(&mut state.calls),
         }
     }
     Ok(())

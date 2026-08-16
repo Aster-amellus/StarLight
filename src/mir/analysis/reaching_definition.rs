@@ -444,7 +444,9 @@ impl ReachingDefinitionAnalysis {
 
     fn statement_may_define_local(&self, statement: &Statement, local: LocalId) -> bool {
         match statement {
-            Statement::Assign { place, .. } | Statement::ZeroInit { place, .. } => {
+            Statement::Assign { place, .. }
+            | Statement::StorePointer { place, .. }
+            | Statement::ZeroInit { place, .. } => {
                 matches!(place, Place::Local(defined) if *defined == local)
                     || (!matches!(place, Place::Local(_))
                         && self.exposed.contains(&local)
@@ -607,7 +609,9 @@ fn transfer_statement_at(
     exposed: &HashSet<LocalId>,
 ) {
     match statement {
-        Statement::Assign { place, .. } | Statement::ZeroInit { place, .. } => {
+        Statement::Assign { place, .. }
+        | Statement::StorePointer { place, .. }
+        | Statement::ZeroInit { place, .. } => {
             if !matches!(place, Place::Local(_)) {
                 clobber_exposed(alias.place_clobber(place), alias, exposed, state);
             }

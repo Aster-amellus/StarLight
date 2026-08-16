@@ -159,6 +159,18 @@ fn dump_statement(
             out.push_str(", ");
             dump_operand(program, function, value, out);
         }
+        MirSsaStatement::StorePointer {
+            place,
+            value,
+            pointee,
+        } => {
+            out.push_str("store_ptr.");
+            out.push_str(pointee.name());
+            out.push(' ');
+            dump_place(program, function, place, out);
+            out.push_str(", ");
+            dump_operand(program, function, value, out);
+        }
         MirSsaStatement::ZeroInit {
             place,
             elements,

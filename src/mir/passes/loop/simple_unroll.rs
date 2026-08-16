@@ -455,6 +455,10 @@ impl<'a> ExpansionFolder<'a> {
                 self.rewrite_operand(address, location);
                 self.rewrite_operand(value, location);
             }
+            Statement::StorePointer { place, value, .. } => {
+                self.rewrite_place(place, location);
+                self.rewrite_operand(value, location);
+            }
             Statement::ZeroInit { place, .. } => self.rewrite_place(place, location),
         }
         // Preserve the original statement order in the abstract state. This
@@ -897,7 +901,10 @@ fn prune_dead_scalar_assignments(statements: &mut Vec<Statement>, values: &LoopV
                 place: Place::Local(local),
                 ..
             } => Some(*local),
-            Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => None,
+            Statement::Assign { .. }
+            | Statement::Store { .. }
+            | Statement::StorePointer { .. }
+            | Statement::ZeroInit { .. } => None,
         };
         let removable = match (destination, statement) {
             (
@@ -970,7 +977,9 @@ fn hot_cost(statements: &[Statement]) -> HotCost {
             Statement::Assign { place, .. } => {
                 cost.stores += !matches!(place, Place::Local(_)) as usize;
             }
-            Statement::Store { .. } | Statement::ZeroInit { .. } => cost.stores += 1,
+            Statement::Store { .. }
+            | Statement::StorePointer { .. }
+            | Statement::ZeroInit { .. } => cost.stores += 1,
         }
     }
     cost

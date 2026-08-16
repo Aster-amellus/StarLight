@@ -450,6 +450,13 @@ impl<'a> InitializerInterpreter<'a> {
                 };
                 self.write_pointer(pointer, value)
             }
+            Statement::StorePointer { .. } => {
+                if self.record_writes {
+                    None
+                } else {
+                    Some(())
+                }
+            }
             Statement::ZeroInit {
                 place,
                 elements,

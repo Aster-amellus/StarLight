@@ -329,6 +329,10 @@ fn verify_statement(
             verify_operand(program, function, block, address, defs)?;
             verify_operand(program, function, block, value, defs)
         }
+        MirSsaStatement::StorePointer { place, value, .. } => {
+            verify_place(program, function, block, place, defs)?;
+            verify_operand(program, function, block, value, defs)
+        }
         MirSsaStatement::ZeroInit { place, .. } => {
             verify_place(program, function, block, place, defs)
         }

@@ -99,6 +99,11 @@ pub enum MirSsaStatement {
         value: MirSsaOperand,
         ty: ScalarType,
     },
+    StorePointer {
+        place: MirSsaPlace,
+        value: MirSsaOperand,
+        pointee: ScalarType,
+    },
     ZeroInit {
         place: MirSsaPlace,
         elements: usize,
@@ -202,6 +207,10 @@ impl MirSsaStatement {
                 address.visit_values(visit);
                 value.visit_values(visit);
             }
+            Self::StorePointer { place, value, .. } => {
+                place.visit_values(visit);
+                value.visit_values(visit);
+            }
             Self::ZeroInit { place, .. } => place.visit_values(visit),
         }
     }
@@ -216,6 +225,10 @@ impl MirSsaStatement {
             }
             Self::Store { address, value, .. } => {
                 address.visit_operands_mut(visit);
+                value.visit_operands_mut(visit);
+            }
+            Self::StorePointer { place, value, .. } => {
+                place.visit_operands_mut(visit);
                 value.visit_operands_mut(visit);
             }
             Self::ZeroInit { place, .. } => place.visit_operands_mut(visit),

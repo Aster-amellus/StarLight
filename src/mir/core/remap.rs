@@ -112,6 +112,15 @@ pub fn try_remap_statement<E>(
             value: try_remap_operand(value, map_local)?,
             ty: *ty,
         }),
+        Statement::StorePointer {
+            place,
+            value,
+            pointee,
+        } => Ok(Statement::StorePointer {
+            place: try_remap_place(place, map_local)?,
+            value: try_remap_operand(value, map_local)?,
+            pointee: *pointee,
+        }),
         Statement::ZeroInit {
             place,
             elements,

@@ -253,7 +253,10 @@ fn block_statements_are_local_and_side_effect_free(
                     EvaluationProof::Proven
                 )
         }
-        Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => false,
+        Statement::Assign { .. }
+        | Statement::Store { .. }
+        | Statement::StorePointer { .. }
+        | Statement::ZeroInit { .. } => false,
     })
 }
 

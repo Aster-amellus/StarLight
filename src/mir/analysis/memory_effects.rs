@@ -136,7 +136,9 @@ impl RegionMemoryEffects {
     fn record_statements(&mut self, alias: &AliasFacts, block: &crate::mir::BasicBlock) {
         for statement in &block.statements {
             match statement {
-                Statement::Assign { place, .. } | Statement::ZeroInit { place, .. } => {
+                Statement::Assign { place, .. }
+                | Statement::StorePointer { place, .. }
+                | Statement::ZeroInit { place, .. } => {
                     self.record(alias.place_clobber(place));
                 }
                 Statement::Store { address, .. } => {

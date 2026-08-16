@@ -72,7 +72,10 @@ pub(crate) fn address_taken_locals(function: &MirFunction) -> HashSet<LocalId> {
                 rvalue: Rvalue::AddressOf(place),
                 ..
             } => explicitly_addressed_root_local(place),
-            Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => None,
+            Statement::Assign { .. }
+            | Statement::Store { .. }
+            | Statement::StorePointer { .. }
+            | Statement::ZeroInit { .. } => None,
         })
         .collect()
 }

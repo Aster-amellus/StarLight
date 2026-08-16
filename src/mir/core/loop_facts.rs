@@ -442,7 +442,9 @@ pub fn loop_local_def_counts(
             .ok_or_else(|| CompileError::new("internal error: invalid MIR loop block"))?;
         for statement in &block.statements {
             match statement {
-                Statement::Assign { place, .. } | Statement::ZeroInit { place, .. } => {
+                Statement::Assign { place, .. }
+                | Statement::StorePointer { place, .. }
+                | Statement::ZeroInit { place, .. } => {
                     count_place_definition(place, &mut counts);
                 }
                 Statement::Store { .. } => {}

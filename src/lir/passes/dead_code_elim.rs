@@ -59,6 +59,10 @@ pub(super) fn count_statement_uses(statement: &LirStatement, counts: &mut [usize
             count_operand_uses(address, counts);
             count_operand_uses(value, counts);
         }
+        LirStatement::StorePointer { place, value, .. } => {
+            count_place_address_uses(place, counts);
+            count_operand_uses(value, counts);
+        }
         LirStatement::ZeroInit { place, .. } => count_place_address_uses(place, counts),
     }
 }

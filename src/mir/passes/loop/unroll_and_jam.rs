@@ -932,7 +932,9 @@ fn match_pointwise_body(function: &MirFunction, counted: &CountedLoop) -> Option
                 value_type = Some(*ty);
                 store_count += 1;
             }
-            Statement::Assign { .. } | Statement::ZeroInit { .. } => {
+            Statement::Assign { .. }
+            | Statement::StorePointer { .. }
+            | Statement::ZeroInit { .. } => {
                 return None;
             }
         }
@@ -1022,7 +1024,9 @@ fn pointwise_statement_is_replayable(
                 && copied_local(store_address) == Some(address)
                 && matches!(value, Operand::Copy(place) if matches!(place.as_ref(), Place::Local(_)))
         }
-        Statement::Assign { .. } | Statement::ZeroInit { .. } => false,
+        Statement::Assign { .. } | Statement::StorePointer { .. } | Statement::ZeroInit { .. } => {
+            false
+        }
     }
 }
 
@@ -1043,8 +1047,15 @@ fn successor_start_source(
             | Statement::ZeroInit {
                 place: Place::Local(local),
                 ..
+            }
+            | Statement::StorePointer {
+                place: Place::Local(local),
+                ..
             } => Some(*local),
-            Statement::Assign { .. } | Statement::ZeroInit { .. } | Statement::Store { .. } => None,
+            Statement::Assign { .. }
+            | Statement::ZeroInit { .. }
+            | Statement::Store { .. }
+            | Statement::StorePointer { .. } => None,
         })
         .collect::<HashSet<_>>();
     let variables = function

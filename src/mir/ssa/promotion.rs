@@ -218,6 +218,10 @@ fn statement_allows_scalar_alias(statement: &Statement, pointer: LocalId, target
             (!operand_value_uses_local(address, pointer) || allowed_pointer_access)
                 && operand_allows_scalar_alias_read(value, pointer)
         }
+        Statement::StorePointer { place, value, .. } => {
+            !place_value_uses_local(place, pointer)
+                && operand_allows_scalar_alias_read(value, pointer)
+        }
         Statement::ZeroInit { place, .. } => !place_value_uses_local(place, pointer),
     }
 }

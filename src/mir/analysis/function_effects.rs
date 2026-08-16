@@ -127,9 +127,10 @@ fn statement_effect(
         {
             Effect::Pure
         }
-        Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => {
-            Effect::Observable
-        }
+        Statement::Assign { .. }
+        | Statement::Store { .. }
+        | Statement::StorePointer { .. }
+        | Statement::ZeroInit { .. } => Effect::Observable,
     }
 }
 
@@ -321,6 +322,9 @@ fn statement_is_total(statement: &Statement) -> bool {
         }
         Statement::Store { address, value, .. } => {
             operand_is_total(address) && operand_is_total(value)
+        }
+        Statement::StorePointer { place, value, .. } => {
+            place_address_is_total(place) && operand_is_total(value)
         }
         Statement::ZeroInit { place, .. } => place_address_is_total(place),
     }

@@ -163,6 +163,11 @@ fn observe_statement(statement: &Statement, candidates: &mut BTreeMap<SymbolId, 
             // invalidating the all-writes-equal-to-initializer proof.
             reject_unknown_write(candidates);
         }
+        Statement::StorePointer { place, value, .. } => {
+            observe_place_address(place, candidates);
+            observe_operand_value(value, candidates);
+            reject_unknown_write(candidates);
+        }
     }
 }
 
@@ -344,7 +349,7 @@ fn remove_zero_writes(
                         place_address_evaluation_is_discardable(place)
                             && matches!(place_root(place), PlaceRoot::Global(symbol) if eligible.contains(&symbol))
                     }
-                    Statement::Store { .. } => false,
+                    Statement::Store { .. } | Statement::StorePointer { .. } => false,
                 };
                 removed += usize::from(remove);
                 !remove

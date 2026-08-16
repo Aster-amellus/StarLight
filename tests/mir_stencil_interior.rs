@@ -699,9 +699,10 @@ fn move_rr_dependency_after_rr_assignment(program: &mut MirProgram) {
                 Place::Local(local) => *local,
                 Place::Global(_) | Place::Deref(_) | Place::Index { .. } => continue,
             },
-            Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => {
-                continue;
-            }
+            Statement::Assign { .. }
+            | Statement::Store { .. }
+            | Statement::StorePointer { .. }
+            | Statement::ZeroInit { .. } => continue,
         };
         let Some(source_index) = block.statements[..rr_index].iter().position(|statement| {
             matches!(

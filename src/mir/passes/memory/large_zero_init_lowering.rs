@@ -157,7 +157,10 @@ fn first_large_zero_init(
             } if *elements > LARGE_ZERO_INIT_THRESHOLD => {
                 Some((index, place.clone(), *elements, *element))
             }
-            Statement::ZeroInit { .. } | Statement::Assign { .. } | Statement::Store { .. } => None,
+            Statement::ZeroInit { .. }
+            | Statement::Assign { .. }
+            | Statement::Store { .. }
+            | Statement::StorePointer { .. } => None,
         })
 }
 

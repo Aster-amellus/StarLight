@@ -191,6 +191,15 @@ impl<'a> FunctionBuilder<'a> {
                 Ok(())
             }
             HirStmt::Assign { target, value } => {
+                if matches!(target.result, PlaceType::CommonCPointer { .. }) {
+                    let target = self.lower_place(target)?;
+                    let value = self.lower_expr(value)?.operand;
+                    return self.push_statement(Statement::StorePointer {
+                        place: target,
+                        value,
+                        pointee: ScalarType::I32,
+                    });
+                }
                 let target = self.lower_place(target)?;
                 let value = self.lower_expr(value)?.operand;
                 self.push_statement(Statement::Assign {
@@ -612,6 +621,16 @@ impl<'a> FunctionBuilder<'a> {
         value: &HirExpr,
         ty: ValueType,
     ) -> Result<TypedOperand, CompileError> {
+        if matches!(target.result, PlaceType::CommonCPointer { .. }) {
+            let target = self.lower_place(target)?;
+            let value = self.lower_expr(value)?.operand;
+            self.push_statement(Statement::StorePointer {
+                place: target,
+                value: value.clone(),
+                pointee: ScalarType::I32,
+            })?;
+            return Ok(TypedOperand { operand: value, ty });
+        }
         let scalar = ty
             .scalar()
             .ok_or_else(|| CompileError::new("assignment expression must be scalar"))?;

@@ -479,7 +479,7 @@ fn collect_statement_candidates(
             rvalue_is_loop_invariant(rvalue, induction, def_counts, address_taken)
         }
         Statement::ZeroInit { .. } => true,
-        Statement::Store { .. } => false,
+        Statement::Store { .. } | Statement::StorePointer { .. } => false,
     };
     visit_statement_places(statement, &mut |place, context| {
         let Some(stream) =

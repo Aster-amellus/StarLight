@@ -88,6 +88,26 @@ fn verify_statement(
                 ));
             }
         }
+        Statement::StorePointer {
+            place,
+            value,
+            pointee,
+        } => {
+            let _ = place_type(program, function, place)?;
+            let value_ty = operand_type(program, function, value)?;
+            let store_ty = MirType::Pointer { pointee: *pointee };
+            if value_ty != store_ty {
+                return Err(block_error(
+                    function,
+                    block_id,
+                    format!(
+                        "pointer store value type mismatch: value is {}, store is {}",
+                        value_ty.name(),
+                        store_ty.name()
+                    ),
+                ));
+            }
+        }
         Statement::ZeroInit { place, element, .. } => {
             let place_element = place_element_type(program, function, place)?;
             if place_element != *element {

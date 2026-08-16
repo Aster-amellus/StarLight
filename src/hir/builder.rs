@@ -23,6 +23,23 @@ pub fn build_typed_hir(ast: &ast::Program) -> Result<HirProgram, CompileError> {
     HirBuilder::new().build(ast)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AssignmentTargetType {
+    Scalar(ScalarType),
+    CommonCPointer { pointee: TypeId },
+}
+
+impl AssignmentTargetType {
+    fn value_type(self) -> ValueType {
+        match self {
+            Self::Scalar(ty) => ValueType::Scalar(ty),
+            Self::CommonCPointer { .. } => ValueType::Pointer {
+                pointee: ScalarType::I32,
+            },
+        }
+    }
+}
+
 pub struct HirBuilder {
     symbols: SymbolTable,
     type_context: TypeContext,
@@ -1624,10 +1641,8 @@ impl HirBuilder {
             ast::Stmt::Expr(expr) => Ok(HirStmt::Expr(self.build_expr(expr)?)),
             ast::Stmt::Assign { target, value } => {
                 let (target, target_ty) = self.build_assignment_target(target)?;
-                Ok(HirStmt::Assign {
-                    target,
-                    value: self.build_expr_as(value, target_ty)?,
-                })
+                let value = self.build_assignment_value(value, target_ty)?;
+                Ok(HirStmt::Assign { target, value })
             }
             ast::Stmt::If {
                 cond,
@@ -2051,15 +2066,21 @@ impl HirBuilder {
     ) -> Result<HirExpr, CompileError> {
         let (target, target_ty) = self.build_assignment_target(target)?;
         if op == ast::AssignOp::Assign {
-            let value = self.build_expr_as(value, target_ty)?;
+            let value = self.build_assignment_value(value, target_ty)?;
             return Ok(HirExpr::new(
-                ValueType::Scalar(target_ty),
+                target_ty.value_type(),
                 HirExprKind::Assign {
                     target,
                     value: Box::new(value),
                 },
             ));
         }
+
+        let AssignmentTargetType::Scalar(target_ty) = target_ty else {
+            return Err(CompileError::new(
+                "compound assignment requires scalar operands",
+            ));
+        };
 
         let rhs = self.build_expr(value)?;
         let rhs_ty = rhs
@@ -2105,6 +2126,9 @@ impl HirBuilder {
         prefix: bool,
     ) -> Result<HirExpr, CompileError> {
         let (target, target_ty) = self.build_assignment_target(target)?;
+        let AssignmentTargetType::Scalar(target_ty) = target_ty else {
+            return Err(CompileError::new("update operator requires scalar operand"));
+        };
         let op = match op {
             ast::UpdateOp::Increment => HirUpdateOp::Increment,
             ast::UpdateOp::Decrement => HirUpdateOp::Decrement,
@@ -2215,15 +2239,26 @@ impl HirBuilder {
     fn build_assignment_target(
         &mut self,
         lvalue: &ast::LValue,
-    ) -> Result<(HirPlace, ScalarType), CompileError> {
+    ) -> Result<(HirPlace, AssignmentTargetType), CompileError> {
         let target = self.build_place(lvalue)?;
         let target_ty = match target.result {
-            PlaceType::Scalar(ty) => ty,
-            PlaceType::Array(_)
-            | PlaceType::Pointer { .. }
-            | PlaceType::CommonCObject { .. }
-            | PlaceType::CommonCPointer { .. } => {
-                return Err(CompileError::new("assignment target must be a scalar"));
+            PlaceType::Scalar(ty) => AssignmentTargetType::Scalar(ty),
+            PlaceType::CommonCPointer { pointee } => {
+                AssignmentTargetType::CommonCPointer { pointee }
+            }
+            PlaceType::Pointer { .. } => {
+                if let Some(pointee) = self.common_c_pointer_pointee_for_place(&target)? {
+                    AssignmentTargetType::CommonCPointer { pointee }
+                } else {
+                    return Err(CompileError::new(
+                        "assignment target must be a scalar or CommonC record pointer",
+                    ));
+                }
+            }
+            PlaceType::Array(_) | PlaceType::CommonCObject { .. } => {
+                return Err(CompileError::new(
+                    "assignment target must be a scalar or CommonC record pointer",
+                ));
             }
         };
         let symbol = self.symbol(target.base)?;
@@ -2234,6 +2269,81 @@ impl HirBuilder {
             )));
         }
         Ok((target, target_ty))
+    }
+
+    fn build_assignment_value(
+        &mut self,
+        value: &ast::Expr,
+        target: AssignmentTargetType,
+    ) -> Result<HirExpr, CompileError> {
+        match target {
+            AssignmentTargetType::Scalar(ty) => self.build_expr_as(value, ty),
+            AssignmentTargetType::CommonCPointer { pointee } => {
+                self.build_common_c_pointer_assignment_value(value, pointee)
+            }
+        }
+    }
+
+    fn build_common_c_pointer_assignment_value(
+        &mut self,
+        value: &ast::Expr,
+        target_pointee: TypeId,
+    ) -> Result<HirExpr, CompileError> {
+        let ast::Expr::LValue(lvalue) = value else {
+            return Err(CompileError::new(
+                "CommonC record pointer assignment requires a typed record pointer value",
+            ));
+        };
+        let place = self.build_place(lvalue)?;
+        let Some(pointee) = self.common_c_pointer_pointee_for_place(&place)? else {
+            return Err(CompileError::new(
+                "CommonC record pointer assignment requires a compatible record pointer",
+            ));
+        };
+        if !self.common_c_types_compatible(pointee, target_pointee, &mut BTreeSet::new())? {
+            return Err(CompileError::new(format!(
+                "incompatible CommonC record pointer assignment: '{}' to '{}'",
+                self.type_context.display(pointee),
+                self.type_context.display(target_pointee)
+            )));
+        }
+        Ok(HirExpr::new(
+            place.result.value_type(),
+            HirExprKind::Place(place),
+        ))
+    }
+
+    fn common_c_pointer_pointee_for_place(
+        &self,
+        place: &HirPlace,
+    ) -> Result<Option<TypeId>, CompileError> {
+        if let PlaceType::CommonCPointer { pointee } = place.result {
+            return Ok(Some(pointee));
+        }
+        if !matches!(place.result, PlaceType::Pointer { .. }) || !place.projections.is_empty() {
+            return Ok(None);
+        }
+        let Some(ty) = self.symbol_types.get(&place.base).copied() else {
+            return Ok(None);
+        };
+        let TypeDef::Pointer(pointee) = self.type_context.def(ty).map_err(type_context_error)?
+        else {
+            return Ok(None);
+        };
+        let complete_pointee = self
+            .type_context
+            .completed_record(*pointee)
+            .map_err(type_context_error)?;
+        if matches!(
+            self.type_context
+                .def(complete_pointee)
+                .map_err(type_context_error)?,
+            TypeDef::Record(_)
+        ) {
+            Ok(Some(complete_pointee))
+        } else {
+            Ok(None)
+        }
     }
 
     fn build_place(&mut self, lvalue: &ast::LValue) -> Result<HirPlace, CompileError> {

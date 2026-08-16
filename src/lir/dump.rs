@@ -164,6 +164,18 @@ fn dump_statement(program: &LirProgram, statement: &LirStatement, out: &mut Stri
             out.push_str(", ");
             out.push_str(&operand_text(program, value));
         }
+        LirStatement::StorePointer {
+            place,
+            value,
+            pointee,
+        } => {
+            out.push_str("store_ptr.");
+            out.push_str(pointee.name());
+            out.push(' ');
+            out.push_str(&place_text(program, place));
+            out.push_str(", ");
+            out.push_str(&operand_text(program, value));
+        }
         LirStatement::ZeroInit {
             place,
             elements,

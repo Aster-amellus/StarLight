@@ -18800,6 +18800,9 @@ fn statement_uses_deref(statement: &Statement, local: LocalId) -> bool {
         Statement::Store { address, value, .. } => {
             operand_uses_deref(address, local) || operand_uses_deref(value, local)
         }
+        Statement::StorePointer { place, value, .. } => {
+            place_uses_deref(place, local) || operand_uses_deref(value, local)
+        }
         Statement::ZeroInit { place, .. } => place_uses_deref(place, local),
     }
 }
@@ -18823,6 +18826,10 @@ fn statement_uses_exact_deref_offset(statement: &Statement, pointer: LocalId, of
         },
         Statement::Store { address, value, .. } => {
             operand_is_index_from_deref(address, pointer, offset)
+                || operand_is_index_from_deref(value, pointer, offset)
+        }
+        Statement::StorePointer { place, value, .. } => {
+            operand_is_index_from_deref(&copy_place(place.clone()), pointer, offset)
                 || operand_is_index_from_deref(value, pointer, offset)
         }
         Statement::ZeroInit { .. } => false,
@@ -18870,9 +18877,9 @@ fn direct_global_write_count(program: &MirProgram, symbol: SymbolId) -> usize {
         .flat_map(|function| function.blocks.iter().map(|(_, block)| block))
         .flat_map(|block| &block.statements)
         .filter(|statement| match statement {
-            Statement::Assign { place, .. } | Statement::ZeroInit { place, .. } => {
-                place_is_rooted_at_global(place, symbol)
-            }
+            Statement::Assign { place, .. }
+            | Statement::StorePointer { place, .. }
+            | Statement::ZeroInit { place, .. } => place_is_rooted_at_global(place, symbol),
             Statement::Store { .. } => false,
         })
         .count()

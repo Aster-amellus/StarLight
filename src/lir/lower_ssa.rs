@@ -137,6 +137,15 @@ impl<'a> FunctionLowerer<'a> {
                 value: self.lower_operand(value)?,
                 ty: *ty,
             }),
+            MirSsaStatement::StorePointer {
+                place,
+                value,
+                pointee,
+            } => Ok(LirStatement::StorePointer {
+                place: self.lower_place(place)?,
+                value: self.lower_operand(value)?,
+                pointee: *pointee,
+            }),
             MirSsaStatement::ZeroInit {
                 place,
                 elements,

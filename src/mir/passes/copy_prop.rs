@@ -85,6 +85,11 @@ fn propagate_block(
                 rewrite_operand(value, &copies);
                 retain_safe_across_memory_write(&mut copies, address_taken);
             }
+            Statement::StorePointer { place, value, .. } => {
+                rewrite_place_operands(place, &copies);
+                rewrite_operand(value, &copies);
+                retain_safe_across_memory_write(&mut copies, address_taken);
+            }
             Statement::ZeroInit { place, .. } => {
                 rewrite_place_operands(place, &copies);
                 retain_safe_across_memory_write(&mut copies, address_taken);

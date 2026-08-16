@@ -156,7 +156,9 @@ fn eliminate_block(
                 EvaluationFacts::new(range_state.as_ref()).can_discard(rvalue),
                 EvaluationProof::Proven
             ),
-            Statement::Store { .. } | Statement::ZeroInit { .. } => false,
+            Statement::Store { .. }
+            | Statement::StorePointer { .. }
+            | Statement::ZeroInit { .. } => false,
         };
         match statement {
             Statement::Assign { place, rvalue } => {
@@ -182,6 +184,9 @@ fn eliminate_block(
                     alias,
                     stores_removed,
                 );
+            }
+            Statement::StorePointer { place, .. } => {
+                kill_may_alias_place(place, last_write, alias);
             }
             Statement::ZeroInit {
                 place,

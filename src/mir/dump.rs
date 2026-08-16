@@ -137,6 +137,18 @@ fn dump_statement(
             out.push_str(", ");
             out.push_str(&operand_text(program, function, value));
         }
+        Statement::StorePointer {
+            place,
+            value,
+            pointee,
+        } => {
+            out.push_str("store_ptr.");
+            out.push_str(pointee.name());
+            out.push(' ');
+            out.push_str(&place_text(program, function, place));
+            out.push_str(", ");
+            out.push_str(&operand_text(program, function, value));
+        }
         Statement::ZeroInit {
             place,
             elements,

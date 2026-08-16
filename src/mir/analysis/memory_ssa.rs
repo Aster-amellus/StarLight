@@ -604,6 +604,13 @@ impl<'a> MemoryEventBuilder<'a> {
                     stored_operand_snapshot(value),
                 );
             }
+            Statement::StorePointer { place, value, .. } => {
+                self.push_def(
+                    location,
+                    self.alias.place_clobber(place),
+                    stored_operand_snapshot(value),
+                );
+            }
         }
     }
 

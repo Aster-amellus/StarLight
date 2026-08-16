@@ -29,6 +29,10 @@ pub(super) fn cleanup_block(block: &mut crate::lir::LirBlock) -> bool {
                 rewrite_operand(address, &copies);
                 rewrite_operand(value, &copies);
             }
+            LirStatement::StorePointer { place, value, .. } => {
+                rewrite_place_address_operands(place, &copies);
+                rewrite_operand(value, &copies);
+            }
             LirStatement::ZeroInit { place, .. } => {
                 rewrite_place_address_operands(place, &copies);
             }

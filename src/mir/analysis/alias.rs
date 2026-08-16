@@ -718,7 +718,9 @@ fn address_taken_locals(function: &MirFunction) -> HashSet<LocalId> {
                 Statement::ZeroInit { place, .. } => {
                     collect_address_taken_place(place, &mut out);
                 }
-                Statement::Assign { .. } | Statement::Store { .. } => {}
+                Statement::Assign { .. }
+                | Statement::Store { .. }
+                | Statement::StorePointer { .. } => {}
             }
         }
         collect_terminator_address_taken(&block.terminator, &mut out);

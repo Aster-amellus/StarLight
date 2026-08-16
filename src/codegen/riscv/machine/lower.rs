@@ -391,6 +391,15 @@ impl<'a> LowerContext<'a> {
                 self.store_addr(addr, val, scalar_mir_type(*ty));
                 Ok(())
             }
+            LirStatement::StorePointer {
+                place,
+                value,
+                pointee,
+            } => {
+                let ty = MirType::Pointer { pointee: *pointee };
+                let val = self.lower_operand(value, ty)?;
+                self.store_place(place, val, ty)
+            }
             LirStatement::ZeroInit {
                 place,
                 elements,
@@ -2515,6 +2524,10 @@ fn count_statement_vreg_uses(statement: &LirStatement, counts: &mut [usize]) {
         }
         LirStatement::Store { address, value, .. } => {
             count_operand_vreg_uses(address, counts);
+            count_operand_vreg_uses(value, counts);
+        }
+        LirStatement::StorePointer { place, value, .. } => {
+            count_place_address_vreg_uses(place, counts);
             count_operand_vreg_uses(value, counts);
         }
         LirStatement::ZeroInit { place, .. } => count_place_address_vreg_uses(place, counts),

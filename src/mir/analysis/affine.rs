@@ -1814,7 +1814,10 @@ fn unique_local_definition(
                 place: Place::Local(destination),
                 ..
             } if *destination == local => return Err(()),
-            Statement::Assign { .. } | Statement::ZeroInit { .. } | Statement::Store { .. } => {}
+            Statement::Assign { .. }
+            | Statement::ZeroInit { .. }
+            | Statement::Store { .. }
+            | Statement::StorePointer { .. } => {}
         }
     }
     Ok(definition)
@@ -1852,8 +1855,10 @@ fn unique_function_definition(
                     place: Place::Local(destination),
                     ..
                 } if *destination == local => return Err(()),
-                Statement::Assign { .. } | Statement::ZeroInit { .. } | Statement::Store { .. } => {
-                }
+                Statement::Assign { .. }
+                | Statement::ZeroInit { .. }
+                | Statement::Store { .. }
+                | Statement::StorePointer { .. } => {}
             }
         }
         if matches!(

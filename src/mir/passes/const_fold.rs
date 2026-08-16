@@ -78,6 +78,11 @@ fn fold_statement(
             rewrite_operand(value, consts);
             consts.fill(None);
         }
+        Statement::StorePointer { place, value, .. } => {
+            rewrite_place_operands(place, consts);
+            rewrite_operand(value, consts);
+            consts.fill(None);
+        }
         Statement::ZeroInit { place, .. } => {
             rewrite_place_operands(place, consts);
             consts.fill(None);

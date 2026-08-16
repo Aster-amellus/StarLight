@@ -88,6 +88,42 @@ fn run_starlight(source: &str, config: CompilerConfig) -> i32 {
     status.code().unwrap_or(-1)
 }
 
+fn run_starlight_with_c_harness(
+    starlight_source: &str,
+    harness_source: &str,
+    config: CompilerConfig,
+) -> i32 {
+    let asm = compile_to_asm_with_config(starlight_source, config).unwrap();
+    let asm_path = temp_path("s");
+    let harness_path = temp_path("c");
+    let bin_path = temp_path("harness-bin");
+    std::fs::write(&asm_path, asm).unwrap();
+    std::fs::write(&harness_path, harness_source).unwrap();
+    let output = Command::new("riscv64-linux-gnu-gcc")
+        .arg("-std=gnu11")
+        .arg("-static")
+        .arg(&asm_path)
+        .arg(&harness_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "failed to link generated assembly with C harness:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let status = Command::new("/usr/bin/qemu-riscv64")
+        .arg(&bin_path)
+        .status()
+        .unwrap();
+    let _ = std::fs::remove_file(&asm_path);
+    let _ = std::fs::remove_file(&harness_path);
+    let _ = std::fs::remove_file(&bin_path);
+    status.code().unwrap_or(-1)
+}
+
 fn run_gcc(source: &str) -> i32 {
     let source_path = temp_path("c");
     let bin_path = temp_path("gcc-bin");
@@ -257,6 +293,92 @@ fn pointer_valued_member_chain_loads_pointer_then_pointee() {
     assert!(
         asm.contains("\tld ") && asm.contains("\tlw "),
         "pointer field chain must use a pointer-width load before the final int load:\n{asm}"
+    );
+}
+
+#[test]
+fn pointer_valued_member_assignment_stores_pointer_width_and_reads_through() {
+    let starlight_source = r#"
+        struct Node { int value; struct Node *next; };
+        int link_nodes(struct Node *a, struct Node *b) {
+            a->next = b;
+            return a->next->value;
+        }
+    "#;
+
+    let mir = compile_to_mir_dump_with_config(starlight_source, records_config()).unwrap();
+    assert!(
+        mir.contains("store_ptr.i32"),
+        "pointer field assignment must use the explicit pointer store path:\n{mir}"
+    );
+
+    let asm = compile_to_asm_with_config(starlight_source, records_config()).unwrap();
+    assert!(
+        asm.contains("\tsd "),
+        "pointer field assignment must lower to an RV64 pointer-width store:\n{asm}"
+    );
+
+    let harness = r#"
+        struct Node { int value; struct Node *next; };
+        int link_nodes(struct Node *a, struct Node *b);
+        int main(void) {
+            struct Node a = { 5, 0 };
+            struct Node b = { 37, 0 };
+            int got = link_nodes(&a, &b);
+            return got + a.next->value;
+        }
+    "#;
+    assert_eq!(
+        run_starlight_with_c_harness(starlight_source, harness, records_config()),
+        74
+    );
+}
+
+#[test]
+fn pointer_valued_member_assignment_rejects_untyped_and_incompatible_rhs() {
+    let integer_error = error_string(build_typed_hir_with_config(
+        r#"
+        struct Node { int value; struct Node *next; };
+        int bad(struct Node *a) {
+            a->next = 1;
+            return 0;
+        }
+        "#,
+        records_config(),
+    ));
+    assert!(
+        integer_error.contains("typed record pointer value"),
+        "{integer_error}"
+    );
+    let null_error = error_string(build_typed_hir_with_config(
+        r#"
+        struct Node { int value; struct Node *next; };
+        int bad(struct Node *a) {
+            a->next = 0;
+            return 0;
+        }
+        "#,
+        records_config(),
+    ));
+    assert!(
+        null_error.contains("typed record pointer value"),
+        "{null_error}"
+    );
+
+    let mismatch_error = error_string(build_typed_hir_with_config(
+        r#"
+        struct A { int x; struct A *next; };
+        struct B { int x; };
+        int bad(struct A *a, struct B *b) {
+            a->next = b;
+            return 0;
+        }
+        "#,
+        records_config(),
+    ));
+    assert!(
+        mismatch_error.contains("incompatible CommonC record pointer assignment"),
+        "{mismatch_error}"
     );
 }
 

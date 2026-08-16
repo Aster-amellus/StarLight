@@ -247,6 +247,18 @@ fn simplify_statements(function: &mut MirSsaFunction) -> bool {
                     rewritten.push(MirSsaStatement::Store { address, value, ty });
                     exprs.clear();
                 }
+                MirSsaStatement::StorePointer {
+                    place,
+                    value,
+                    pointee,
+                } => {
+                    rewritten.push(MirSsaStatement::StorePointer {
+                        place,
+                        value,
+                        pointee,
+                    });
+                    exprs.clear();
+                }
                 MirSsaStatement::ZeroInit {
                     place,
                     elements,
@@ -798,6 +810,18 @@ fn global_cse_block(
             MirSsaStatement::Store { address, value, ty } => {
                 memory.bump_unknown();
                 rewritten.push(MirSsaStatement::Store { address, value, ty });
+            }
+            MirSsaStatement::StorePointer {
+                place,
+                value,
+                pointee,
+            } => {
+                memory.bump_place_write(&place);
+                rewritten.push(MirSsaStatement::StorePointer {
+                    place,
+                    value,
+                    pointee,
+                });
             }
             MirSsaStatement::ZeroInit {
                 place,

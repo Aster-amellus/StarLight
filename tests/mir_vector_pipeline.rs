@@ -225,6 +225,10 @@ fn visit_statement_places(statement: &Statement, visit: &mut impl FnMut(&Place))
             visit_operand_places(address, visit);
             visit_operand_places(value, visit);
         }
+        Statement::StorePointer { place, value, .. } => {
+            visit_place(place, visit);
+            visit_operand_places(value, visit);
+        }
         Statement::ZeroInit { place, .. } => visit_place(place, visit),
     }
 }

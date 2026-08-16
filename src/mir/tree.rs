@@ -293,6 +293,11 @@ pub enum Statement {
         value: Operand,
         ty: ScalarType,
     },
+    StorePointer {
+        place: Place,
+        value: Operand,
+        pointee: ScalarType,
+    },
     ZeroInit {
         place: Place,
         elements: usize,

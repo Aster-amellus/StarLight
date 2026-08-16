@@ -580,11 +580,18 @@ fn statement_defined_local(statement: &Statement) -> Option<LocalId> {
             place: Place::Local(local),
             ..
         }
+        | Statement::StorePointer {
+            place: Place::Local(local),
+            ..
+        }
         | Statement::ZeroInit {
             place: Place::Local(local),
             ..
         } => Some(*local),
-        Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => None,
+        Statement::Assign { .. }
+        | Statement::Store { .. }
+        | Statement::StorePointer { .. }
+        | Statement::ZeroInit { .. } => None,
     }
 }
 

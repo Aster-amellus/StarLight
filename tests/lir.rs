@@ -1788,6 +1788,7 @@ fn assign_destination(statement: &LirStatement) -> Option<starlight_compiler::li
         } => Some(*vreg),
         LirStatement::Assign { .. }
         | LirStatement::Store { .. }
+        | LirStatement::StorePointer { .. }
         | LirStatement::ZeroInit { .. } => None,
     }
 }
@@ -1800,6 +1801,7 @@ fn load_destination(statement: &LirStatement) -> Option<starlight_compiler::lir:
         } => Some(*vreg),
         LirStatement::Assign { .. }
         | LirStatement::Store { .. }
+        | LirStatement::StorePointer { .. }
         | LirStatement::ZeroInit { .. } => None,
     }
 }

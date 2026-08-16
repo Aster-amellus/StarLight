@@ -291,7 +291,9 @@ impl<'a> LoweringBuilder<'a> {
                 Statement::Assign { place, rvalue } => {
                     self.lower_assign(*site, place, rvalue)?;
                 }
-                Statement::Store { .. } | Statement::ZeroInit { .. } => {
+                Statement::Store { .. }
+                | Statement::StorePointer { .. }
+                | Statement::ZeroInit { .. } => {
                     return Err(VectorLoweringRejectReason::UnsupportedStatement { site: *site });
                 }
             }

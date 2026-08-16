@@ -149,6 +149,15 @@ fn forward_block(
                 });
                 kill_may_alias_address(address, Some(value), cache, alias);
             }
+            Statement::StorePointer { place, value, .. } => {
+                visit_place_operands_mut(place, &mut |operand| {
+                    rewrite_operand(operand, location, cache, alias, memory);
+                });
+                visit_operand_uses_mut(value, &mut |operand| {
+                    rewrite_operand(operand, location, cache, alias, memory);
+                });
+                kill_may_alias_place(place, None, cache, alias);
+            }
             Statement::ZeroInit { place, .. } => {
                 visit_place_operands_mut(place, &mut |operand| {
                     rewrite_operand(operand, location, cache, alias, memory);

@@ -21,6 +21,9 @@ fn statement_contains_move(statement: &Statement) -> bool {
         Statement::Store { address, value, .. } => {
             operand_contains_move(address) || operand_contains_move(value)
         }
+        Statement::StorePointer { place, value, .. } => {
+            place_contains_move(place) || operand_contains_move(value)
+        }
         Statement::ZeroInit { place, .. } => place_contains_move(place),
     }
 }
@@ -268,6 +271,10 @@ pub fn visit_statement_operands_mut(statement: &mut Statement, f: &mut impl FnMu
             visit_operand_uses_mut(address, f);
             visit_operand_uses_mut(value, f);
         }
+        Statement::StorePointer { place, value, .. } => {
+            visit_place_operands_mut(place, f);
+            visit_operand_uses_mut(value, f);
+        }
         Statement::ZeroInit { place, .. } => visit_place_operands_mut(place, f),
     }
 }
@@ -286,6 +293,10 @@ pub fn visit_statement_read_places(statement: &Statement, f: &mut impl FnMut(&Pl
         }
         Statement::Store { address, value, .. } => {
             visit_operand_read_places(address, f);
+            visit_operand_read_places(value, f);
+        }
+        Statement::StorePointer { place, value, .. } => {
+            visit_place_address_reads(place, f);
             visit_operand_read_places(value, f);
         }
         Statement::ZeroInit { place, .. } => visit_place_address_reads(place, f),
@@ -342,6 +353,10 @@ pub fn visit_statement_copy_loads(
         }
         Statement::Store { address, value, .. } => {
             visit_operand_copy_loads(address, f);
+            visit_operand_copy_loads(value, f);
+        }
+        Statement::StorePointer { place, value, .. } => {
+            visit_place_address_copy_loads(place, f);
             visit_operand_copy_loads(value, f);
         }
         Statement::ZeroInit { place, .. } => visit_place_address_copy_loads(place, f),
@@ -421,6 +436,10 @@ pub fn map_statement_copy_loads(
         }
         Statement::Store { address, value, .. } => {
             map_operand_copy_loads(address, replacement);
+            map_operand_copy_loads(value, replacement);
+        }
+        Statement::StorePointer { place, value, .. } => {
+            map_place_address_copy_loads(place, replacement);
             map_operand_copy_loads(value, replacement);
         }
         Statement::ZeroInit { place, .. } => map_place_address_copy_loads(place, replacement),
@@ -568,6 +587,10 @@ pub fn visit_statement_places(statement: &Statement, f: &mut impl FnMut(&Place, 
             visit_operand_places(address, f);
             visit_operand_places(value, f);
         }
+        Statement::StorePointer { place, value, .. } => {
+            visit_place_tree(place, PlaceContext::WriteTarget, f);
+            visit_operand_places(value, f);
+        }
         Statement::ZeroInit { place, .. } => {
             visit_place_tree(place, PlaceContext::WriteTarget, f);
         }
@@ -590,6 +613,10 @@ pub fn visit_statement_place_roots_mut(
         }
         Statement::Store { address, value, .. } => {
             visit_operand_place_root_mut(address, f);
+            visit_operand_place_root_mut(value, f);
+        }
+        Statement::StorePointer { place, value, .. } => {
+            f(place, PlaceContext::WriteTarget);
             visit_operand_place_root_mut(value, f);
         }
         Statement::ZeroInit { place, .. } => f(place, PlaceContext::WriteTarget),
@@ -764,6 +791,7 @@ pub fn statement_reads_memory(statement: &Statement) -> bool {
     match statement {
         Statement::Assign { rvalue, .. } => rvalue_reads_memory(rvalue),
         Statement::Store { value, .. } => operand_reads_memory(value),
+        Statement::StorePointer { value, .. } => operand_reads_memory(value),
         Statement::ZeroInit { .. } => false,
     }
 }
@@ -776,6 +804,10 @@ pub fn visit_statement_use_locals(statement: &Statement, f: &mut impl FnMut(Loca
         }
         Statement::Store { address, value, .. } => {
             visit_operand_locals(address, f);
+            visit_operand_locals(value, f);
+        }
+        Statement::StorePointer { place, value, .. } => {
+            visit_place_write_locals(place, f);
             visit_operand_locals(value, f);
         }
         Statement::ZeroInit { place, .. } => visit_place_write_locals(place, f),
@@ -804,7 +836,9 @@ pub fn visit_terminator_use_locals(terminator: &Terminator, f: &mut impl FnMut(L
 
 pub fn statement_def_place(statement: &Statement) -> Option<&Place> {
     match statement {
-        Statement::Assign { place, .. } | Statement::ZeroInit { place, .. } => Some(place),
+        Statement::Assign { place, .. }
+        | Statement::StorePointer { place, .. }
+        | Statement::ZeroInit { place, .. } => Some(place),
         Statement::Store { .. } => None,
     }
 }
@@ -827,7 +861,10 @@ pub(crate) fn reaching_local_rvalue(
                 place: Place::Local(destination),
                 ..
             } if *destination == local => return None,
-            Statement::Assign { .. } | Statement::Store { .. } | Statement::ZeroInit { .. } => {}
+            Statement::Assign { .. }
+            | Statement::Store { .. }
+            | Statement::StorePointer { .. }
+            | Statement::ZeroInit { .. } => {}
         }
     }
     None
@@ -847,6 +884,9 @@ pub fn statement_reads_local(statement: &Statement, local: LocalId) -> bool {
         }
         Statement::Store { address, value, .. } => {
             operand_value_uses_local(address, local) || operand_value_uses_local(value, local)
+        }
+        Statement::StorePointer { place, value, .. } => {
+            place_address_uses_local(place, local) || operand_value_uses_local(value, local)
         }
         Statement::ZeroInit { place, .. } => place_address_uses_local(place, local),
     }

@@ -265,6 +265,19 @@ impl<'a> FunctionBuilder<'a> {
                 let value = self.rename_operand(value)?;
                 out.push(MirSsaStatement::Store { address, value, ty });
             }
+            Statement::StorePointer {
+                place,
+                value,
+                pointee,
+            } => {
+                let place = self.rename_place(place)?;
+                let value = self.rename_operand(value)?;
+                out.push(MirSsaStatement::StorePointer {
+                    place,
+                    value,
+                    pointee,
+                });
+            }
             Statement::ZeroInit {
                 place,
                 elements,
@@ -701,7 +714,7 @@ fn definition_blocks(
                         defs.entry(local).or_default().insert(block_id);
                     }
                 }
-                Statement::ZeroInit { .. } => {}
+                Statement::StorePointer { .. } | Statement::ZeroInit { .. } => {}
             }
         }
         if let Terminator::Call {

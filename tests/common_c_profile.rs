@@ -397,6 +397,9 @@ fn execute_statement(statement: &Statement, slots: &mut [Slot]) -> Result<(), St
             }
         }
         Statement::Store { .. } => Err("test interpreter does not support Store".to_string()),
+        Statement::StorePointer { .. } => {
+            Err("test interpreter does not support StorePointer".to_string())
+        }
     }
 }
 

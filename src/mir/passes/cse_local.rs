@@ -138,6 +138,9 @@ fn eliminate_block(
             Statement::Store { .. } => {
                 kill_unknown_memory_write(address_taken, exprs);
             }
+            Statement::StorePointer { place, .. } => {
+                kill_place_write(place, local_objects, address_taken, exprs);
+            }
             Statement::ZeroInit { place, .. } => {
                 kill_place_write(place, local_objects, address_taken, exprs);
             }
