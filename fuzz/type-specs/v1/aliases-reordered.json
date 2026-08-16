@@ -1,0 +1,15 @@
+{
+  "aliases": [
+    {
+      "binding": "reserved",
+      "target": "int",
+      "name": "RWORD"
+    },
+    {
+      "binding": "contextual",
+      "target": "int",
+      "name": "WORD"
+    }
+  ],
+  "schema_version": 1
+}

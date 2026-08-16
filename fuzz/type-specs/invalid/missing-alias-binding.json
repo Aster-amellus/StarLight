@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "aliases": [
+    {
+      "name": "WORD",
+      "target": "int"
+    }
+  ]
+}

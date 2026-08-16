@@ -1,10 +1,31 @@
-stage	generator	case	profile	features	modes	expect
-pr	corpus	fuzz/corpus/common-c/accept/typedef_array.c	common-c	typedefs	hir,mir,ssa,lir,asm,run	accept
-pr	corpus	fuzz/corpus/common-c/accept/control_mix.c	common-c		hir,mir,ssa,lir,asm,run	accept
-pr	corpus	fuzz/corpus/common-c/reject/typedef_gate_off.c	common-c		hir	reject
-pr	corpus	fuzz/corpus/common-c/reject/function_pointer_lowering.c	common-c	typedefs,function-pointers	hir	reject
-pr	corpus	fuzz/corpus/sysy/functional/basic_loop.sy	sysy2022		hir,mir,ssa,lir,asm,run	accept
-pr	corpus	fuzz/corpus/o1-equivalence/branch_reduction.c	common-c		run,o1-equivalence,verify-each	accept
-pr	corpus	fuzz/corpus/o1-equivalence/array_updates.c	common-c		run,o1-equivalence,verify-each	accept
-pr	corpus	fuzz/corpus/edge/common_c_gated_types.c	common-c	typedefs	hir,mir,asm,run	accept
-pr	corpus	fuzz/corpus/edge/invalid_duplicate_case.c	common-c		hir	reject
+stage	generator	case	profile	features	type_features	type_spec	reference_case	modes	expect
+pr	corpus	fuzz/corpus/common-c/accept/typedef_array.c	common-c	typedefs				hir,mir,ssa,lir,asm,run	accept
+pr	corpus	fuzz/corpus/common-c/accept/control_mix.c	common-c					hir,mir,ssa,lir,asm,run	accept
+pr	corpus	fuzz/corpus/common-c/reject/typedef_gate_off.c	common-c					hir	reject
+pr	corpus	fuzz/corpus/common-c/reject/function_pointer_lowering.c	common-c	typedefs,function-pointers				hir	reject
+pr	corpus	fuzz/corpus/sysy/functional/basic_loop.sy	sysy2022					hir,mir,ssa,lir,asm,run	accept
+pr	corpus	fuzz/corpus/o1-equivalence/branch_reduction.c	common-c					run,o1-equivalence,verify-each	accept
+pr	corpus	fuzz/corpus/o1-equivalence/array_updates.c	common-c					run,o1-equivalence,verify-each	accept
+pr	corpus	fuzz/corpus/edge/common_c_gated_types.c	common-c	typedefs				hir,mir,asm,run	accept
+pr	corpus	fuzz/corpus/edge/invalid_duplicate_case.c	common-c					hir	reject
+pr	type-spec	fuzz/corpus/type-spec/functional/aliases.c	common-c		aliases	../type-specs/v1/aliases.json	fuzz/corpus/type-spec/reference/aliases.c	hir,mir,ssa,lir,asm,run,differential,verify-each	accept
+pr	type-spec	fuzz/corpus/type-spec/functional/aliases.c	common-c		aliases	../type-specs/v1/aliases-reordered.json	fuzz/corpus/type-spec/reference/aliases.c	hir,run,differential	accept
+pr	type-spec	fuzz/corpus/type-spec/functional/contextual-namespaces.c	common-c	structs	aliases	../type-specs/v1/aliases.json	fuzz/corpus/type-spec/reference/contextual-namespaces.c	hir,mir,asm,run,differential	accept
+pr	type-spec	fuzz/corpus/type-spec/reject/contextual-shadow-is-not-a-type.c	common-c		aliases	../type-specs/v1/aliases.json		hir	reject
+pr	type-spec	fuzz/corpus/type-spec/reject/reserved-shadow.c	common-c		aliases	../type-specs/v1/aliases.json		hir	reject
+pr	type-spec	fuzz/corpus/type-spec/reject/reserved-parameter.c	common-c		aliases	../type-specs/v1/aliases.json		hir	reject
+pr	type-spec	fuzz/corpus/type-spec/reject/reserved-tag.c	common-c	structs	aliases	../type-specs/v1/aliases.json		hir	reject
+pr	type-spec	fuzz/corpus/type-spec/reject/reserved-member.c	common-c	structs	aliases	../type-specs/v1/aliases.json		hir	reject
+pr	type-spec	fuzz/corpus/type-spec/validation/probe.c	common-c		aliases	../type-specs/invalid/unknown-version.json		hir	reject
+pr	type-spec	fuzz/corpus/type-spec/validation/probe.c	common-c		aliases	../type-specs/invalid/unknown-field.json		hir	reject
+pr	type-spec	fuzz/corpus/type-spec/validation/probe.c	common-c		aliases	../type-specs/invalid/duplicate-json-field.json		hir	reject
+pr	type-spec	fuzz/corpus/type-spec/validation/probe.c	common-c		aliases	../type-specs/invalid/missing-schema-version.json		hir	reject
+pr	type-spec	fuzz/corpus/type-spec/validation/probe.c	common-c		aliases	../type-specs/invalid/missing-alias-binding.json		hir	reject
+pr	type-spec	fuzz/corpus/type-spec/validation/probe.c	common-c		aliases	../type-specs/invalid/invalid-identifier.json		hir	reject
+pr	type-spec	fuzz/corpus/type-spec/validation/probe.c	common-c		aliases	../type-specs/invalid/keyword-alias.json		hir	reject
+pr	type-spec	fuzz/corpus/type-spec/validation/probe.c	common-c		aliases	../type-specs/invalid/duplicate-alias.json		hir	reject
+pr	type-spec	fuzz/corpus/type-spec/validation/probe.c	common-c			../type-specs/v1/aliases.json		hir	reject
+pr	type-spec	fuzz/corpus/type-spec/validation/probe.c	sysy2022		aliases	../type-specs/v1/aliases.json		hir	reject
+pr	type-spec	fuzz/corpus/type-spec/validation/probe.c	sysy2022			../type-specs/v1/aliases.json		hir	reject
+pr	type-spec	fuzz/corpus/type-spec/validation/probe.c	common-c		aliases			hir	accept
+pr	type-spec	fuzz/corpus/type-spec/validation/probe.c	sysy2022		aliases			hir	reject

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -31,6 +33,15 @@ class FuzzRunnerTests(unittest.TestCase):
                 source = Path(args[0])
                 output = Path(args[args.index("-o") + 1])
                 text = source.read_text(encoding="utf-8")
+                if "--type-spec" in args:
+                    type_spec = Path(args[args.index("--type-spec") + 1])
+                    spec_text = type_spec.read_text(encoding="utf-8")
+                    if "SIMULATED_INVALID_TYPE_SPEC" in spec_text:
+                        print("failed to validate type spec: synthetic invalid descriptor", file=sys.stderr)
+                        sys.exit(1)
+                    if "SIMULATED_OVERSIZE" in spec_text:
+                        print("failed to parse type spec: input exceeds maximum size", file=sys.stderr)
+                        sys.exit(1)
                 if "CRASH" in text:
                     raise RuntimeError("synthetic compiler crash")
                 if "SLEEP" in text:
@@ -85,7 +96,20 @@ class FuzzRunnerTests(unittest.TestCase):
 
     def write_manifest(self, rows: list[dict[str, str]]) -> Path:
         path = self.root / "manifest.tsv"
-        fields = ["stage", "generator", "case", "seed", "profile", "features", "modes", "expect", "options"]
+        fields = [
+            "stage",
+            "generator",
+            "case",
+            "seed",
+            "profile",
+            "features",
+            "type_features",
+            "type_spec",
+            "reference_case",
+            "modes",
+            "expect",
+            "options",
+        ]
         with path.open("w", newline="", encoding="utf-8") as handle:
             writer = csv.DictWriter(handle, fieldnames=fields, delimiter="\t")
             writer.writeheader()
@@ -219,10 +243,273 @@ class FuzzRunnerTests(unittest.TestCase):
         rows = self.rows(out)
         self.assertEqual(["PASS", "PASS"], [row["status"] for row in rows])
         self.assertEqual("compile-fail", rows[1]["class"])
+        self.assertEqual(["", ""], [row["type_features"] for row in rows])
+        self.assertEqual(["", ""], [row["type_spec"] for row in rows])
+        first_artifact = ROOT / rows[0]["artifact_dir"]
+        command = (first_artifact / "hir.o0.cmd").read_text(encoding="utf-8")
+        self.assertNotIn("--type-features", command)
+        self.assertNotIn("--type-spec", command)
         self.assertTrue((out / "toolchain.txt").is_file())
         toolchain = (out / "toolchain.txt").read_text(encoding="utf-8")
         self.assertIn("git_head=0123456789abcdef0123456789abcdef01234567\n", toolchain)
         self.assertIn("git_status_short=dirty\n", toolchain)
+
+    def test_type_spec_path_command_and_metadata_are_reproducible(self) -> None:
+        source = self.write_case("configured.c", "int main(void){return 0;}\n")
+        specs = self.root / "specs"
+        specs.mkdir()
+        spec = specs / "aliases.json"
+        spec.write_text(
+            '{"schema_version":1,"aliases":[{"name":"WORD","target":"int","binding":"contextual"}]}\n',
+            encoding="utf-8",
+        )
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "pr",
+                    "generator": "type-spec",
+                    "case": str(source),
+                    "seed": "",
+                    "profile": "common-c",
+                    "features": "typedefs",
+                    "type_features": "aliases",
+                    "type_spec": "specs/aliases.json",
+                    "modes": "hir",
+                    "expect": "accept",
+                    "options": "",
+                }
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+        )
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        row = self.rows(out)[0]
+        artifact = ROOT / row["artifact_dir"]
+        snapshot = artifact / "type-spec.json"
+        digest = hashlib.sha256(spec.read_bytes()).hexdigest()
+        self.assertEqual(spec.read_bytes(), snapshot.read_bytes())
+        self.assertEqual("aliases", row["type_features"])
+        self.assertEqual(digest, row["type_spec_sha256"])
+        self.assertEqual("expected-accept", row["expectation"])
+        argv = shlex.split((artifact / "hir.o0.cmd").read_text(encoding="utf-8"))
+        self.assertEqual("common-c", argv[argv.index("--language-profile") + 1])
+        self.assertEqual("typedefs", argv[argv.index("--common-c-features") + 1])
+        self.assertEqual("aliases", argv[argv.index("--type-features") + 1])
+        self.assertEqual(str(snapshot.resolve()), argv[argv.index("--type-spec") + 1])
+        metadata = (artifact / "case-metadata.txt").read_text(encoding="utf-8")
+        self.assertIn(f"type_spec_sha256={digest}\n", metadata)
+        toolchain = (out / "toolchain.txt").read_text(encoding="utf-8")
+        self.assertIn("type_spec_count=1\n", toolchain)
+        self.assertIn(f"type_spec_0_sha256={digest}\n", toolchain)
+
+    def test_missing_type_spec_is_a_stable_harness_failure(self) -> None:
+        source = self.write_case("configured.c", "int main(void){return 0;}\n")
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "pr",
+                    "generator": "type-spec",
+                    "case": str(source),
+                    "profile": "common-c",
+                    "type_features": "aliases",
+                    "type_spec": "missing.json",
+                    "modes": "hir",
+                    "expect": "accept",
+                }
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+        )
+
+        self.assertEqual(1, result.returncode, result.stderr)
+        row = self.rows(out)[0]
+        self.assertEqual("missing-type-spec", row["class"])
+        self.assertEqual("not-evaluated", row["expectation"])
+        artifact = ROOT / row["artifact_dir"]
+        self.assertIn(
+            "type_spec_sha256=missing\n",
+            (artifact / "case-metadata.txt").read_text(encoding="utf-8"),
+        )
+        self.assertIn("type spec does not exist", (artifact / "stderr.txt").read_text(encoding="utf-8"))
+
+    def test_type_spec_expectations_distinguish_all_four_outcomes(self) -> None:
+        accept = self.write_case("accept.c", "int main(void){return 0;}\n")
+        valid = self.write_case("valid.json", '{"schema_version":1,"aliases":[]}\n')
+        invalid = self.write_case("invalid.json", "SIMULATED_INVALID_TYPE_SPEC\n")
+        rows = []
+        for name, source, spec, expect in [
+            ("expected-accept", accept, valid, "accept"),
+            ("expected-reject", accept, invalid, "reject"),
+            ("unexpected-accept", accept, valid, "reject"),
+            ("unexpected-reject", accept, invalid, "accept"),
+        ]:
+            rows.append(
+                {
+                    "stage": "pr",
+                    "generator": "type-spec",
+                    "case": str(source),
+                    "seed": name,
+                    "profile": "common-c",
+                    "type_features": "aliases",
+                    "type_spec": spec.name,
+                    "modes": "hir",
+                    "expect": expect,
+                }
+            )
+        manifest = self.write_manifest(rows)
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+        )
+
+        self.assertEqual(1, result.returncode, result.stderr)
+        results = self.rows(out)
+        self.assertEqual(
+            ["expected-accept", "expected-reject", "unexpected-accept", "unexpected-reject"],
+            [row["expectation"] for row in results],
+        )
+        self.assertEqual(
+            ["none", "invalid-type-spec", "unexpected-accept", "invalid-type-spec"],
+            [row["class"] for row in results],
+        )
+
+    def test_type_spec_oversize_classification_uses_small_simulation(self) -> None:
+        source = self.write_case("accept.c", "int main(void){return 0;}\n")
+        self.write_case("oversize.json", "SIMULATED_OVERSIZE\n")
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "pr",
+                    "generator": "type-spec",
+                    "case": str(source),
+                    "profile": "common-c",
+                    "type_features": "aliases",
+                    "type_spec": "oversize.json",
+                    "modes": "hir",
+                    "expect": "reject",
+                }
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+        )
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        row = self.rows(out)[0]
+        self.assertEqual("expected-reject", row["expectation"])
+        self.assertEqual("invalid-type-spec", row["class"])
+
+    def test_type_spec_differential_without_plain_c_reference_is_skipped(self) -> None:
+        source = self.write_case("configured.c", "WORD main(void){return 0;}\n")
+        self.write_case("aliases.json", '{"schema_version":1,"aliases":[]}\n')
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "pr",
+                    "generator": "type-spec",
+                    "case": str(source),
+                    "profile": "common-c",
+                    "type_features": "aliases",
+                    "type_spec": "aliases.json",
+                    "modes": "differential",
+                    "expect": "accept",
+                }
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+        )
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        row = self.rows(out)[0]
+        self.assertEqual("SKIP", row["status"])
+        self.assertEqual("configured-source-no-reference", row["class"])
+        artifact = ROOT / row["artifact_dir"]
+        self.assertFalse((artifact / "gcc").exists())
+        self.assertIn("no equivalent ordinary-C", (artifact / "reference-policy.txt").read_text(encoding="utf-8"))
+
+    def test_type_spec_differential_uses_explicit_plain_c_reference(self) -> None:
+        self.write_fake_host_compilers()
+        text = "int main(void){return 0;}\n"
+        source = self.write_case("configured.c", text)
+        reference = self.write_case("reference.c", text)
+        self.write_case("aliases.json", '{"schema_version":1,"aliases":[]}\n')
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "pr",
+                    "generator": "type-spec",
+                    "case": str(source),
+                    "profile": "common-c",
+                    "type_features": "aliases",
+                    "type_spec": "aliases.json",
+                    "reference_case": str(reference),
+                    "modes": "differential",
+                    "expect": "accept",
+                }
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+            env=self.tool_env(),
+        )
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        row = self.rows(out)[0]
+        self.assertEqual("PASS", row["status"])
+        artifact = ROOT / row["artifact_dir"]
+        self.assertEqual(reference.read_bytes(), (artifact / "reference.c").read_bytes())
+        self.assertIn("ordinary-C equivalent", (artifact / "reference-policy.txt").read_text(encoding="utf-8"))
 
     def test_result_directory_is_no_clobber(self) -> None:
         source = self.write_case("accept.c", "int main(void){return 0;}\n")
@@ -859,6 +1146,8 @@ class FuzzRunnerTests(unittest.TestCase):
                 required = [
                     "--profile common-c",
                     "--features typedefs",
+                    "--type-features aliases",
+                    '--type-spec "$script_dir/type-spec.json"',
                     "--compiler {self.compiler.resolve()}",
                     "--timeout 20.0",
                 ]
@@ -876,6 +1165,10 @@ class FuzzRunnerTests(unittest.TestCase):
         )
         creduce.chmod(0o755)
         source = self.write_case("failing.c", "FAIL\n")
+        type_spec = self.write_case(
+            "reducer-types.json",
+            '{"schema_version":1,"aliases":[{"name":"WORD","target":"int","binding":"contextual"}]}\n',
+        )
         manifest = self.write_manifest(
             [
                 {
@@ -885,6 +1178,8 @@ class FuzzRunnerTests(unittest.TestCase):
                     "seed": "",
                     "profile": "common-c",
                     "features": "typedefs",
+                    "type_features": "aliases",
+                    "type_spec": type_spec.name,
                     "modes": "hir,reduce",
                     "expect": "accept",
                     "options": "",
@@ -910,6 +1205,10 @@ class FuzzRunnerTests(unittest.TestCase):
         self.assertEqual("FAIL", rows[0]["status"])
         self.assertEqual("PASS", rows[1]["status"])
         self.assertEqual("reduce", rows[1]["mode"])
+        artifact = ROOT / rows[0]["artifact_dir"]
+        self.assertEqual(type_spec.read_bytes(), (artifact / "type-spec.json").read_bytes())
+        predicate_text = marker.read_text(encoding="utf-8")
+        self.assertNotIn(str(type_spec.resolve()), predicate_text)
 
     def test_reducer_smoke_passes_only_after_real_predicate_backed_reduction(self) -> None:
         creduce = self.root / "fake-creduce.py"
@@ -990,6 +1289,59 @@ class FuzzRunnerTests(unittest.TestCase):
             ),
             "weekly manifest must include a deterministic reducer-smoke failure",
         )
+
+    def test_pr_manifest_covers_type_spec_validation_gates_and_namespaces(self) -> None:
+        manifest = ROOT / "fuzz" / "manifests" / "pr.tsv"
+        with manifest.open(newline="", encoding="utf-8") as handle:
+            rows = list(csv.DictReader(handle, delimiter="\t"))
+
+        type_spec_rows = [row for row in rows if row["generator"] == "type-spec"]
+        invalid_specs = {
+            Path(row["type_spec"]).name
+            for row in type_spec_rows
+            if "/invalid/" in row["type_spec"]
+        }
+        self.assertEqual(
+            {
+                "unknown-version.json",
+                "unknown-field.json",
+                "duplicate-json-field.json",
+                "missing-schema-version.json",
+                "missing-alias-binding.json",
+                "invalid-identifier.json",
+                "keyword-alias.json",
+                "duplicate-alias.json",
+            },
+            invalid_specs,
+        )
+        cases = {Path(row["case"]).name for row in type_spec_rows}
+        self.assertTrue(
+            {
+                "contextual-namespaces.c",
+                "contextual-shadow-is-not-a-type.c",
+                "reserved-shadow.c",
+                "reserved-parameter.c",
+                "reserved-tag.c",
+                "reserved-member.c",
+            }.issubset(cases)
+        )
+        gate_shapes = {
+            (row["profile"], row["type_features"], bool(row["type_spec"]), row["expect"])
+            for row in type_spec_rows
+            if Path(row["case"]).name == "probe.c"
+        }
+        self.assertTrue(
+            {
+                ("common-c", "", True, "reject"),
+                ("sysy2022", "aliases", True, "reject"),
+                ("sysy2022", "", True, "reject"),
+                ("common-c", "aliases", False, "accept"),
+                ("sysy2022", "aliases", False, "reject"),
+            }.issubset(gate_shapes)
+        )
+        differential_rows = [row for row in type_spec_rows if "differential" in row["modes"].split(",")]
+        self.assertTrue(differential_rows)
+        self.assertTrue(all(row["reference_case"] for row in differential_rows))
 
     def test_checked_in_weekly_manifest_succeeds_when_reducer_smoke_creduce_is_missing(self) -> None:
         out = self.root / "out"

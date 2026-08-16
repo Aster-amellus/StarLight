@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Sequence
 
@@ -23,6 +23,11 @@ SUMMARY_FIELDS = [
     "generator",
     "profile",
     "features",
+    "type_features",
+    "type_spec",
+    "type_spec_sha256",
+    "expect",
+    "expectation",
     "mode",
     "status",
     "class",
@@ -31,7 +36,9 @@ SUMMARY_FIELDS = [
 
 
 class FuzzError(Exception):
-    pass
+    def __init__(self, message: str, failure_class: str = "harness-error") -> None:
+        super().__init__(message)
+        self.failure_class = failure_class
 
 
 @dataclass(frozen=True)
@@ -42,6 +49,10 @@ class ManifestCase:
     seed: str
     profile: str
     features: str
+    type_features: str
+    type_spec: Path | None
+    type_spec_sha256: str
+    reference_case: str
     modes: tuple[str, ...]
     expect: str
     options: tuple[str, ...]
@@ -78,6 +89,25 @@ def repo_path(value: str) -> Path:
     return path
 
 
+def manifest_relative_path(manifest: Path, value: str) -> Path:
+    path = Path(value)
+    if not path.is_absolute():
+        path = manifest.parent / path
+    resolved = path.resolve()
+    try:
+        resolved.relative_to(ROOT.resolve())
+    except ValueError as error:
+        raise FuzzError(f"path escapes repository root: {value}") from error
+    return resolved
+
+
+def display_path(path: Path) -> str:
+    resolved = path.resolve()
+    if resolved.is_relative_to(ROOT.resolve()):
+        return resolved.relative_to(ROOT.resolve()).as_posix()
+    return str(resolved)
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -108,6 +138,12 @@ def read_manifest(path: Path) -> list[ManifestCase]:
             )
             if not modes:
                 raise FuzzError(f"invalid manifest row {index}: modes are required")
+            expect = (row.get("expect") or "accept").strip()
+            if expect not in {"accept", "reject"}:
+                raise FuzzError(
+                    f"invalid manifest row {index}: expect must be 'accept' or 'reject'"
+                )
+            type_spec_value = (row.get("type_spec") or "").strip()
             options = tuple(shlex.split(row.get("options") or ""))
             rows.append(
                 ManifestCase(
@@ -117,8 +153,14 @@ def read_manifest(path: Path) -> list[ManifestCase]:
                     seed=row.get("seed", "").strip(),
                     profile=row.get("profile", "sysy2022").strip() or "sysy2022",
                     features=row.get("features", "").strip(),
+                    type_features=(row.get("type_features") or "").strip(),
+                    type_spec=manifest_relative_path(path, type_spec_value)
+                    if type_spec_value
+                    else None,
+                    type_spec_sha256="",
+                    reference_case=(row.get("reference_case") or "").strip(),
                     modes=modes,
-                    expect=row.get("expect", "accept").strip() or "accept",
+                    expect=expect,
                     options=options,
                 )
             )
@@ -156,6 +198,7 @@ def run_command(
     if completed.returncode == 0:
         return CommandResult("PASS", "none", completed.returncode, False)
     stderr_text = stderr.read_text(encoding="utf-8", errors="replace")
+    stderr_lower = stderr_text.lower()
     if (
         completed.returncode < 0
         or "panicked" in stderr_text
@@ -163,12 +206,24 @@ def run_command(
         or "Traceback (most recent call last)" in stderr_text
     ):
         failure_class = "compiler-crash"
-    elif "verification failed" in stderr_text.lower() or "verifier" in stderr_text.lower():
+    elif "verification failed" in stderr_lower or "verifier" in stderr_lower:
         failure_class = "verifier-fail"
+    elif any(
+        marker in stderr_lower
+        for marker in (
+            "failed to read type spec",
+            "failed to parse type spec",
+            "failed to validate type spec",
+        )
+    ):
+        failure_class = "invalid-type-spec"
     elif (
         "CommonC language profile" in stderr_text
         or "requires --language-profile" in stderr_text
         or "requires CommonC feature" in stderr_text
+        or "requires --language-profile common-c" in stderr_text
+        or "require the CommonC language profile" in stderr_text
+        or "require type feature" in stderr_text
         or "cannot be lowered to the legacy scalar/array HIR" in stderr_text
     ):
         failure_class = "unsupported-syntax"
@@ -216,6 +271,10 @@ def compiler_args_for(case: ManifestCase, mode: str, source: Path, output: Path,
         raise FuzzError(f"unsupported profile in manifest: {case.profile}")
     if case.features:
         args.extend(["--common-c-features", case.features])
+    if case.type_features:
+        args.extend(["--type-features", case.type_features])
+    if case.type_spec is not None:
+        args.extend(["--type-spec", str(case.type_spec)])
     if "verify-each" in case.modes:
         args.append("--verify-each")
     return args
@@ -361,16 +420,18 @@ def compile_mode(
     return result
 
 
-def expected_result(case: ManifestCase, result: CommandResult) -> tuple[str, str]:
+def expected_result(case: ManifestCase, result: CommandResult) -> tuple[str, str, str]:
     if case.expect == "reject":
         if result.status == "FAIL":
-            return "PASS", result.failure_class
+            return "PASS", result.failure_class, "expected-reject"
         if result.status == "SKIP":
-            return "SKIP", result.failure_class
-        return "FAIL", "unexpected-accept"
+            return "SKIP", result.failure_class, "skip"
+        return "FAIL", "unexpected-accept", "unexpected-accept"
     if result.status == "FAIL":
-        return "FAIL", result.failure_class
-    return result.status, result.failure_class
+        return "FAIL", result.failure_class, "unexpected-reject"
+    if result.status == "SKIP":
+        return "SKIP", result.failure_class, "skip"
+    return result.status, result.failure_class, "expected-accept"
 
 
 def run_pr_case(
@@ -386,10 +447,21 @@ def run_pr_case(
     runnable = [mode for mode in case.modes if mode in {"hir", "mir", "ssa", "lir", "asm", "run"}]
     for mode in runnable:
         result = compile_mode(compiler, case, source, artifact, mode, optimize=False, timeout=timeout)
-        status, failure_class = expected_result(case, result)
+        status, failure_class, expectation = expected_result(case, result)
         append_summary(
             summary,
-            row_for(case, mode, status, failure_class, artifact),
+            row_for(case, mode, status, failure_class, artifact, expectation),
+        )
+        if status == "FAIL":
+            passed = False
+
+    if "differential" in case.modes:
+        bundle = SourceBundle(primary=source, sources=(source,), include_dirs=())
+        result = run_differential(compiler, case, bundle, artifact, timeout)
+        status, failure_class, expectation = expected_result(case, result)
+        append_summary(
+            summary,
+            row_for(case, "differential", status, failure_class, artifact, expectation),
         )
         if status == "FAIL":
             passed = False
@@ -411,18 +483,34 @@ def run_pr_case(
         else:
             status = "FAIL"
             failure_class = o0.failure_class if o0.status == "FAIL" else o1.failure_class
-        append_summary(summary, row_for(case, "o1-equivalence", status, failure_class, artifact))
+        expectation = "expected-accept" if status == "PASS" else "skip" if status == "SKIP" else "unexpected-reject"
+        append_summary(
+            summary,
+            row_for(case, "o1-equivalence", status, failure_class, artifact, expectation),
+        )
         if status == "FAIL":
             passed = False
     return passed
 
 
-def row_for(case: ManifestCase, mode: str, status: str, failure_class: str, artifact: Path) -> dict[str, str]:
+def row_for(
+    case: ManifestCase,
+    mode: str,
+    status: str,
+    failure_class: str,
+    artifact: Path,
+    expectation: str = "not-evaluated",
+) -> dict[str, str]:
     return {
         "seed": case.seed,
         "generator": case.generator,
         "profile": case.profile,
         "features": case.features,
+        "type_features": case.type_features,
+        "type_spec": display_path(case.type_spec) if case.type_spec is not None else "",
+        "type_spec_sha256": case.type_spec_sha256,
+        "expect": case.expect,
+        "expectation": expectation,
         "mode": mode,
         "status": status,
         "class": failure_class,
@@ -430,6 +518,44 @@ def row_for(case: ManifestCase, mode: str, status: str, failure_class: str, arti
         if artifact.is_relative_to(ROOT)
         else str(artifact),
     }
+
+
+def snapshot_case_configuration(case: ManifestCase, artifact: Path) -> ManifestCase:
+    source_spec = case.type_spec
+    metadata = [
+        f"profile={case.profile}",
+        f"common_c_features={case.features}",
+        f"type_features={case.type_features}",
+        f"expect={case.expect}",
+        f"modes={','.join(case.modes)}",
+        f"reference_case={case.reference_case}",
+    ]
+    if source_spec is None:
+        metadata.extend(["type_spec_source=", "type_spec_artifact=", "type_spec_sha256="])
+        write_text(artifact / "case-metadata.txt", "\n".join(metadata) + "\n")
+        return case
+
+    metadata.append(f"type_spec_source={display_path(source_spec)}")
+    if not source_spec.is_file():
+        metadata.extend(["type_spec_artifact=", "type_spec_sha256=missing"])
+        write_text(artifact / "case-metadata.txt", "\n".join(metadata) + "\n")
+        raise FuzzError(
+            f"type spec does not exist: {source_spec}",
+            failure_class="missing-type-spec",
+        )
+
+    snapshot = artifact / "type-spec.json"
+    if source_spec.resolve() != snapshot.resolve():
+        shutil.copy2(source_spec, snapshot)
+    digest = sha256_file(snapshot)
+    metadata.extend(
+        [
+            f"type_spec_artifact={display_path(snapshot)}",
+            f"type_spec_sha256={digest}",
+        ]
+    )
+    write_text(artifact / "case-metadata.txt", "\n".join(metadata) + "\n")
+    return replace(case, type_spec=snapshot.resolve(), type_spec_sha256=digest)
 
 
 def csmith_include_dir() -> Path | None:
@@ -559,14 +685,41 @@ def run_differential(
             "StarLight CLI accepts one self-contained source file; generated bundle requires helper files or include paths\n",
         )
         return CommandResult("SKIP", "unsupported-generator-shape", None, False)
+    reference_bundle = bundle
+    if case.reference_case:
+        reference_source = repo_path(case.reference_case)
+        if not reference_source.is_file():
+            raise FuzzError(
+                f"reference source does not exist: {reference_source}",
+                failure_class="missing-reference-source",
+            )
+        reference_snapshot = artifact / "reference.c"
+        shutil.copy2(reference_source, reference_snapshot)
+        reference_bundle = SourceBundle(
+            primary=reference_snapshot,
+            sources=(reference_snapshot,),
+            include_dirs=(),
+        )
+        write_text(
+            artifact / "reference-policy.txt",
+            "host compilers use the explicitly supplied, ordinary-C equivalent source\n"
+            f"source={display_path(reference_source)}\n"
+            f"sha256={sha256_file(reference_snapshot)}\n",
+        )
+    elif case.type_spec is not None:
+        write_text(
+            artifact / "reference-policy.txt",
+            "skipped: configured aliases are not C declarations; no equivalent ordinary-C reference_case was supplied\n",
+        )
+        return CommandResult("SKIP", "configured-source-no-reference", None, False)
     gcc_dir = artifact / "gcc"
     clang_dir = artifact / "clang"
     star_dir = artifact / "starlight"
     gcc_dir.mkdir()
     clang_dir.mkdir()
     star_dir.mkdir()
-    gcc = host_reference(bundle, gcc_dir, "gcc", timeout)
-    clang = host_reference(bundle, clang_dir, "clang", timeout)
+    gcc = host_reference(reference_bundle, gcc_dir, "gcc", timeout)
+    clang = host_reference(reference_bundle, clang_dir, "clang", timeout)
     if gcc.status == "SKIP" and clang.status == "SKIP":
         failure_class = "missing-runtime" if "missing-runtime" in {gcc.failure_class, clang.failure_class} else "missing-tool"
         return CommandResult("SKIP", failure_class, None, False)
@@ -642,8 +795,11 @@ def run_nightly_or_weekly(
         append_summary(summary, row_for(case, "reducer-smoke", "FAIL", "reducer-disabled", artifact))
         return False
 
-    status, failure_class = expected_result(case, result)
-    append_summary(summary, row_for(case, mode, status, failure_class, artifact))
+    status, failure_class, expectation = expected_result(case, result)
+    append_summary(
+        summary,
+        row_for(case, mode, status, failure_class, artifact, expectation),
+    )
     if status == "FAIL" and reduce_failures and "reduce" in case.modes:
         reduce_result = run_reducer(compiler, case, bundle.primary, artifact, failure_class, timeout)
         append_summary(summary, row_for(case, "reduce", reduce_result.status, reduce_result.failure_class, artifact))
@@ -665,14 +821,24 @@ def run_reducer(
     reduced = artifact / "reduced.c"
     shutil.copy2(source, reduced)
     predicate = artifact / "predicate.sh"
+    type_spec_argument = (
+        '--type-spec "$script_dir/type-spec.json" ' if case.type_spec is not None else ""
+    )
+    reference_argument = (
+        '--reference-case "$script_dir/reference.c" ' if case.reference_case else ""
+    )
     predicate.write_text(
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
+        "script_dir=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n"
         f"input=${{1:-{shlex.quote(reduced.name)}}}\n"
         f"exec {shlex.quote(sys.executable)} {shlex.quote(str(ROOT / 'scripts' / 'fuzz-runner.py'))} "
         f"predicate --failure-class {shlex.quote(failure_class)} "
         f"--profile {shlex.quote(case.profile)} "
         f"--features {shlex.quote(case.features)} "
+        f"--type-features {shlex.quote(case.type_features)} "
+        f"{type_spec_argument}"
+        f"{reference_argument}"
         f"--compiler {shlex.quote(str(compiler.resolve()))} "
         f"--timeout {timeout} "
         "--input \"$input\"\n",
@@ -692,7 +858,12 @@ def run_reducer(
     return result
 
 
-def write_toolchain(out_root: Path, compiler: Path, manifest: Path) -> None:
+def write_toolchain(
+    out_root: Path,
+    compiler: Path,
+    manifest: Path,
+    cases: Sequence[ManifestCase],
+) -> None:
     lines = [
         f"git_head={git_value(['rev-parse', 'HEAD'])}",
         f"git_status_short={git_status_short()}",
@@ -702,6 +873,16 @@ def write_toolchain(out_root: Path, compiler: Path, manifest: Path) -> None:
         f"compiler_sha256={sha256_file(compiler) if compiler.exists() else 'missing'}",
         f"python_version={sys.version.split()[0]}",
     ]
+    type_specs = sorted(
+        {case.type_spec for case in cases if case.type_spec is not None},
+        key=lambda path: str(path),
+    )
+    lines.append(f"type_spec_count={len(type_specs)}")
+    for index, type_spec in enumerate(type_specs):
+        lines.append(f"type_spec_{index}_path={display_path(type_spec)}")
+        lines.append(
+            f"type_spec_{index}_sha256={sha256_file(type_spec) if type_spec.is_file() else 'missing'}"
+        )
     for name in ["gcc", "clang", "riscv64-linux-gnu-gcc", "qemu-riscv64", "csmith", "yarpgen", "creduce"]:
         path = shutil.which(name)
         lines.append(f"{name}_path={path or 'missing'}")
@@ -766,19 +947,20 @@ def run_manifest(args: argparse.Namespace) -> int:
     manifest = repo_path(args.manifest)
     out_root = repo_path(args.out)
     refuse_existing_output(out_root)
+    cases = read_manifest(manifest)
     compiler = ensure_compiler(args.compiler)
-    write_toolchain(out_root, compiler, manifest)
+    write_toolchain(out_root, compiler, manifest, cases)
     summary = out_root / "summary.tsv"
     with summary.open("w", newline="", encoding="utf-8") as handle:
         csv.DictWriter(handle, fieldnames=SUMMARY_FIELDS, delimiter="\t").writeheader()
-    cases = read_manifest(manifest)
     failed = 0
     for index, case in enumerate(cases, start=1):
         case_name = Path(case.case or case.seed or f"case-{index}").stem
         artifact = out_root / f"{index:04d}-{case.generator}-{case_name}"
         artifact.mkdir()
         try:
-            if case.stage == "pr" and case.generator == "corpus":
+            case = snapshot_case_configuration(case, artifact)
+            if case.stage == "pr" and case.generator in {"corpus", "type-spec"}:
                 source = repo_path(case.case)
                 ok = run_pr_case(compiler, case, source, artifact, summary, args.timeout)
             elif case.stage in {"nightly", "weekly"}:
@@ -794,7 +976,10 @@ def run_manifest(args: argparse.Namespace) -> int:
                 raise FuzzError(f"unsupported manifest case: stage={case.stage} generator={case.generator}")
         except FuzzError as error:
             write_text(artifact / "stderr.txt", f"{error}\n")
-            append_summary(summary, row_for(case, "harness", "FAIL", "harness-error", artifact))
+            append_summary(
+                summary,
+                row_for(case, "harness", "FAIL", error.failure_class, artifact),
+            )
             ok = False
         if not ok:
             failed += 1
@@ -803,8 +988,11 @@ def run_manifest(args: argparse.Namespace) -> int:
 
 def predicate(args: argparse.Namespace) -> int:
     source = Path(args.input).resolve()
+    if not source.is_file():
+        raise FuzzError(f"predicate input does not exist: {source}")
     artifact = Path(args.artifact) if args.artifact else Path(os.environ.get("TMPDIR", "/tmp")) / f"starlight-predicate-{os.getpid()}-{time.time_ns()}"
     artifact.mkdir(parents=True, exist_ok=True)
+    type_spec = Path(args.type_spec).resolve() if args.type_spec else None
     case = ManifestCase(
         stage="predicate",
         generator="manual",
@@ -812,10 +1000,15 @@ def predicate(args: argparse.Namespace) -> int:
         seed="",
         profile=args.profile,
         features=args.features,
+        type_features=args.type_features,
+        type_spec=type_spec,
+        type_spec_sha256="",
+        reference_case=args.reference_case,
         modes=("run", "verify-each"),
         expect="accept",
         options=(),
     )
+    case = snapshot_case_configuration(case, artifact)
     compiler = ensure_compiler(args.compiler)
     shutil.copy2(source, artifact / "input.c")
     bundle = SourceBundle(primary=source, sources=(source,), include_dirs=())
@@ -823,7 +1016,18 @@ def predicate(args: argparse.Namespace) -> int:
         result = run_differential(compiler, case, bundle, artifact, args.timeout)
     else:
         result = compile_mode(compiler, case, source, artifact, "run", optimize=True, timeout=args.timeout)
-    write_text(artifact / "predicate.txt", f"wanted={args.failure_class}\nobserved={result.failure_class}\nstatus={result.status}\n")
+    write_text(
+        artifact / "predicate.txt",
+        f"wanted={args.failure_class}\n"
+        f"observed={result.failure_class}\n"
+        f"status={result.status}\n"
+        f"profile={case.profile}\n"
+        f"common_c_features={case.features}\n"
+        f"type_features={case.type_features}\n"
+        f"type_spec={display_path(case.type_spec) if case.type_spec is not None else ''}\n"
+        f"type_spec_sha256={case.type_spec_sha256}\n"
+        f"reference_case={case.reference_case}\n",
+    )
     return 0 if result.failure_class == args.failure_class else 1
 
 
@@ -840,6 +1044,9 @@ def build_parser() -> argparse.ArgumentParser:
     pred.add_argument("--failure-class", required=True)
     pred.add_argument("--profile", default="common-c")
     pred.add_argument("--features", default="")
+    pred.add_argument("--type-features", default="")
+    pred.add_argument("--type-spec")
+    pred.add_argument("--reference-case", default="")
     pred.add_argument("--compiler")
     pred.add_argument("--artifact")
     pred.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
