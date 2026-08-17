@@ -283,10 +283,19 @@ impl MachineFunction {
         lmul: VectorLmul,
         name: impl Into<Option<String>>,
     ) -> MachineVRegId {
+        self.add_typed_vector_vreg(MirType::I32, lmul, name)
+    }
+
+    pub fn add_typed_vector_vreg(
+        &mut self,
+        ty: MirType,
+        lmul: VectorLmul,
+        name: impl Into<Option<String>>,
+    ) -> MachineVRegId {
         self.vregs.push(MachineVRegDecl {
             class: RegClass::Int,
             bank: MachineRegBank::Vector,
-            ty: Some(MirType::I32),
+            ty: Some(ty),
             vector_lmul: Some(lmul),
             name: name.into(),
         })

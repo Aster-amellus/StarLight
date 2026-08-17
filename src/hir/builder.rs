@@ -17,13 +17,17 @@ use crate::hir::tree::{
     GlobalInit, HirBinaryOp, HirBlock, HirBlockItem, HirDecl, HirExpr, HirExprKind, HirForInit,
     HirFunction, HirGlobal, HirInit, HirParam, HirPlace, HirPlaceProjection, HirProgram, HirStmt,
     HirSwitchArm, HirSwitchLabel, HirUnaryOp, HirUpdateOp, NormalizedInit, PlaceType,
+    VectorIntrinsic,
 };
 use crate::hir::type_context::{
     BitFieldLayout, FunctionParams, RecordField, RecordKind, TypeContext, TypeContextError,
     TypeDef, TypeId,
 };
 use crate::hir::types::{
-    ArrayType, CIntegerKind, ConstValue, HirType, IntSign, ScalarType, ValueType, product_or_one,
+    ArrayType, CIntegerKind, ConstValue, HirType, IntSign, MaskType, RVV_B8_TYPE_NAME,
+    RVV_B16_TYPE_NAME, RVV_B32_TYPE_NAME, RVV_B64_TYPE_NAME, RVV_I8M1_TYPE_NAME,
+    RVV_I16M1_TYPE_NAME, RVV_I32M1_TYPE_NAME, RVV_I64M1_TYPE_NAME, ScalarType, ValueType,
+    VectorElementType, VectorType, product_or_one,
 };
 
 pub fn build_typed_hir(ast: &ast::Program) -> Result<HirProgram, CompileError> {
@@ -41,6 +45,8 @@ pub fn build_typed_hir_with_data_model(
 enum AssignmentTargetType {
     Scalar(ScalarType),
     CommonCPointer { pointee: TypeId },
+    Vector(VectorType),
+    Mask(MaskType),
 }
 
 impl AssignmentTargetType {
@@ -50,6 +56,8 @@ impl AssignmentTargetType {
             Self::CommonCPointer { .. } => ValueType::Pointer {
                 pointee: ScalarType::I32,
             },
+            Self::Vector(ty) => ValueType::Vector(ty),
+            Self::Mask(ty) => ValueType::Mask(ty),
         }
     }
 }
@@ -145,6 +153,70 @@ impl HirBuilder {
             };
             scope.insert(alias.name().to_string(), ty);
         }
+        if self
+            .type_features
+            .contains(TypeFeature::RvvVectorIntrinsics)
+        {
+            let aliases = [
+                (
+                    RVV_I8M1_TYPE_NAME,
+                    self.type_context
+                        .vector(VectorType::rvv_i8m1())
+                        .map_err(type_context_error)?,
+                ),
+                (
+                    RVV_I16M1_TYPE_NAME,
+                    self.type_context
+                        .vector(VectorType::rvv_i16m1())
+                        .map_err(type_context_error)?,
+                ),
+                (
+                    RVV_I32M1_TYPE_NAME,
+                    self.type_context
+                        .vector(VectorType::rvv_i32m1())
+                        .map_err(type_context_error)?,
+                ),
+                (
+                    RVV_I64M1_TYPE_NAME,
+                    self.type_context
+                        .vector(VectorType::rvv_i64m1())
+                        .map_err(type_context_error)?,
+                ),
+                (
+                    RVV_B8_TYPE_NAME,
+                    self.type_context
+                        .mask(MaskType::rvv_b8())
+                        .map_err(type_context_error)?,
+                ),
+                (
+                    RVV_B16_TYPE_NAME,
+                    self.type_context
+                        .mask(MaskType::rvv_b16())
+                        .map_err(type_context_error)?,
+                ),
+                (
+                    RVV_B32_TYPE_NAME,
+                    self.type_context
+                        .mask(MaskType::rvv_b32())
+                        .map_err(type_context_error)?,
+                ),
+                (
+                    RVV_B64_TYPE_NAME,
+                    self.type_context
+                        .mask(MaskType::rvv_b64())
+                        .map_err(type_context_error)?,
+                ),
+            ];
+            let Some(scope) = self.typedef_scopes.first_mut() else {
+                return Err(CompileError::new(
+                    "internal error: missing root typedef scope",
+                ));
+            };
+            for (name, ty) in aliases {
+                self.reserved_type_aliases.insert(name.to_string());
+                scope.insert(name.to_string(), ty);
+            }
+        }
         Ok(())
     }
 
@@ -178,6 +250,54 @@ impl HirBuilder {
                         returns_nonnegative: true,
                     },
                 );
+            }
+        }
+        if self
+            .type_features
+            .contains(TypeFeature::RvvVectorIntrinsics)
+        {
+            let vl = HirType::CInteger(CIntegerKind::Long(IntSign::Unsigned));
+            let vl_param = ParamSig::scalar(vl);
+            for intrinsic in VectorIntrinsic::supported() {
+                let vector = intrinsic.vector_type();
+                let mask = intrinsic.mask_type();
+                let vector_param = ParamSig::scalar(HirType::Vector(vector));
+                let mask_param = ParamSig::scalar(HirType::Mask(mask));
+                let pointer = ParamSig {
+                    ty: HirType::Pointer {
+                        pointee: rvv_element_scalar(vector.element()),
+                    },
+                    array: None,
+                };
+                let (ret, params) = match intrinsic {
+                    VectorIntrinsic::SetVl { .. } => (vl, vec![vl_param.clone()]),
+                    VectorIntrinsic::Load { .. } => {
+                        (HirType::Vector(vector), vec![pointer, vl_param.clone()])
+                    }
+                    VectorIntrinsic::Store { .. } => {
+                        (HirType::Void, vec![pointer, vector_param, vl_param.clone()])
+                    }
+                    VectorIntrinsic::MaskedStore { .. } => (
+                        HirType::Void,
+                        vec![mask_param, pointer, vector_param, vl_param.clone()],
+                    ),
+                    VectorIntrinsic::Splat { .. } => (
+                        HirType::Vector(vector),
+                        vec![
+                            ParamSig::scalar(rvv_element_scalar(vector.element()).as_hir_type()),
+                            vl_param.clone(),
+                        ],
+                    ),
+                    VectorIntrinsic::Binary { .. } => (
+                        HirType::Vector(vector),
+                        vec![vector_param.clone(), vector_param, vl_param.clone()],
+                    ),
+                    VectorIntrinsic::Compare { .. } => (
+                        HirType::Mask(mask),
+                        vec![vector_param.clone(), vector_param, vl_param.clone()],
+                    ),
+                };
+                insert(self, &intrinsic.source_name(), ret, params)?;
             }
         }
         Ok(())
@@ -256,6 +376,9 @@ impl HirBuilder {
                 .get(id)
                 .map(|symbol| symbol.name.clone())
                 .ok_or_else(|| CompileError::new("internal error: missing function symbol"))?;
+            if name.starts_with("__riscv_") {
+                continue;
+            }
             let function_ty = self
                 .symbols
                 .get(id)
@@ -748,6 +871,9 @@ impl HirBuilder {
                 "CommonC aggregate return type '{}' requires psABI lowering and is not supported",
                 self.type_context.display(ty)
             ))),
+            TypeDef::Vector(_) | TypeDef::Mask(_) => Err(CompileError::new(
+                "vector and predicate values are not supported in the function ABI",
+            )),
             _ => Err(CompileError::new(format!(
                 "CommonC function return type '{}' cannot be lowered to the legacy HIR",
                 self.type_context.display(ty)
@@ -765,6 +891,9 @@ impl HirBuilder {
                 "CommonC aggregate parameter type '{}' requires psABI lowering and is not supported",
                 self.type_context.display(ty)
             ))),
+            TypeDef::Vector(_) | TypeDef::Mask(_) => Err(CompileError::new(
+                "vector and predicate values are not supported in the function ABI",
+            )),
             TypeDef::Pointer(pointee) => match self
                 .type_context
                 .def(*pointee)
@@ -798,6 +927,9 @@ impl HirBuilder {
                     },
                     array: None,
                 }),
+                TypeDef::Vector(_) | TypeDef::Mask(_) => Err(CompileError::new(
+                    "pointers to vector and predicate values are not supported by the enabled RVV intrinsic subset",
+                )),
                 _ => Err(CompileError::new(format!(
                     "CommonC parameter type '{}' cannot be lowered to the legacy HIR",
                     self.type_context.display(ty)
@@ -1029,6 +1161,11 @@ impl HirBuilder {
                 self.declare_common_c_function_signature(name, signature, ty, false)?;
                 continue;
             }
+            if self.type_contains_sizeless_value(ty)? {
+                return Err(CompileError::new(
+                    "scalable vector and predicate types cannot have static storage duration",
+                ));
+            }
             let (hir_ty, array) = self.legacy_object_from_type(ty)?;
             let scalar = self.scalar_from_object(hir_ty, array.as_ref())?;
             let dims = array
@@ -1097,8 +1234,27 @@ impl HirBuilder {
                     "CommonC object declaration requires a declarator name",
                 ));
             };
+            if self.type_contains_sizeless_value(ty)?
+                && !matches!(
+                    self.type_context.def(ty).map_err(type_context_error)?,
+                    TypeDef::Vector(_) | TypeDef::Mask(_)
+                )
+            {
+                return Err(CompileError::new(
+                    "arrays and aggregate objects cannot contain scalable vector or predicate values",
+                ));
+            }
             let (hir_ty, array) = self.legacy_object_from_type(ty)?;
-            let scalar = self.scalar_from_object(hir_ty, array.as_ref())?;
+            let sizeless_value = match hir_ty {
+                HirType::Vector(vector) => Some(ValueType::Vector(vector)),
+                HirType::Mask(mask) => Some(ValueType::Mask(mask)),
+                _ => None,
+            };
+            let scalar = if sizeless_value.is_none() {
+                Some(self.scalar_from_object(hir_ty, array.as_ref())?)
+            } else {
+                None
+            };
             let dims = array
                 .as_ref()
                 .map(|array| array.dims.clone())
@@ -1114,9 +1270,35 @@ impl HirBuilder {
                 common_c_signature: None,
             })?;
             self.symbol_types.insert(symbol, ty);
-            let init = match (&init_decl.init, dims.is_empty()) {
-                (Some(init), true) => Some(HirInit::Scalar(self.build_init_scalar(init, scalar)?)),
-                (Some(init), false)
+            let init = match (&init_decl.init, dims.is_empty(), sizeless_value) {
+                (Some(ast::Init::Expr(expr)), true, Some(expected)) => {
+                    let value = self.build_expr(expr)?;
+                    if value.ty != expected {
+                        return Err(CompileError::new(format!(
+                            "initializer for '{}' must have type {}",
+                            name,
+                            expected.name()
+                        )));
+                    }
+                    Some(HirInit::Scalar(value))
+                }
+                (Some(_), true, Some(_)) => {
+                    return Err(CompileError::new(
+                        "vector or predicate initializer must be a single intrinsic expression",
+                    ));
+                }
+                (None, true, Some(_)) => {
+                    return Err(CompileError::new(
+                        "vector or predicate local must be initialized by an RVV intrinsic",
+                    ));
+                }
+                (Some(init), true, None) => Some(HirInit::Scalar(self.build_init_scalar(
+                    init,
+                    scalar.ok_or_else(|| {
+                        CompileError::new("internal error: missing scalar initializer type")
+                    })?,
+                )?)),
+                (Some(init), false, None)
                     if matches!(
                         self.type_context.def(ty).map_err(type_context_error)?,
                         TypeDef::Record(_)
@@ -1126,10 +1308,21 @@ impl HirBuilder {
                         self.normalize_runtime_record_init(init, ty, &dims)?,
                     ))
                 }
-                (Some(init), false) => Some(HirInit::Aggregate(
-                    self.normalize_runtime_init(init, &dims, scalar)?,
-                )),
-                (None, _) => None,
+                (Some(init), false, None) => {
+                    Some(HirInit::Aggregate(self.normalize_runtime_init(
+                        init,
+                        &dims,
+                        scalar.ok_or_else(|| {
+                            CompileError::new("internal error: missing aggregate element type")
+                        })?,
+                    )?))
+                }
+                (Some(_), false, Some(_)) => {
+                    return Err(CompileError::new(
+                        "arrays of scalable vector or predicate types are not supported",
+                    ));
+                }
+                (None, _, _) => None,
             };
             out.push(HirDecl { symbol, init });
         }
@@ -1260,6 +1453,14 @@ impl HirBuilder {
             }
             let base = self.common_c_base_type_id_mut(&field.base)?;
             let ty = self.fold_common_c_declarator_type(&field.declarator, base)?;
+            if self.type_contains_sizeless_value(ty)? {
+                return Err(CompileError::at(
+                    span,
+                    format!(
+                        "record member '{field_name}' cannot contain a scalable vector or predicate value"
+                    ),
+                ));
+            }
             let bit_width = field
                 .bit_width
                 .as_ref()
@@ -1625,6 +1826,8 @@ impl HirBuilder {
             TypeDef::F32 => Ok((HirType::F32, None)),
             TypeDef::CInteger(kind) => Ok((HirType::CInteger(*kind), None)),
             TypeDef::Enum(_) => Ok((HirType::I32, None)),
+            TypeDef::Vector(vector) => Ok((HirType::Vector(*vector), None)),
+            TypeDef::Mask(mask) => Ok((HirType::Mask(*mask), None)),
             TypeDef::Record(_) => {
                 let layout = self
                     .data_model
@@ -1721,6 +1924,34 @@ impl HirBuilder {
             | TypeDef::I32
             | TypeDef::F32
             | TypeDef::CInteger(_)
+            | TypeDef::Enum(_)
+            | TypeDef::Vector(_)
+            | TypeDef::Mask(_) => Ok(false),
+        }
+    }
+
+    fn type_contains_sizeless_value(&self, ty: TypeId) -> Result<bool, CompileError> {
+        match self.type_context.def(ty).map_err(type_context_error)? {
+            TypeDef::Vector(vector) => Ok(vector.shape().is_scalable()),
+            TypeDef::Mask(_) => Ok(true),
+            TypeDef::Array { element, .. } => self.type_contains_sizeless_value(*element),
+            TypeDef::Record(record) => {
+                let Some(fields) = &record.fields else {
+                    return Ok(false);
+                };
+                for field in fields {
+                    if self.type_contains_sizeless_value(field.ty)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            TypeDef::Void
+            | TypeDef::I32
+            | TypeDef::F32
+            | TypeDef::CInteger(_)
+            | TypeDef::Pointer(_)
+            | TypeDef::Function { .. }
             | TypeDef::Enum(_) => Ok(false),
         }
     }
@@ -2012,6 +2243,9 @@ impl HirBuilder {
             (HirType::Pointer { .. }, Some(_)) => Err(CompileError::new(
                 "function cannot return pointer value in SysY",
             )),
+            (HirType::Vector(_) | HirType::Mask(_), Some(_)) => Err(CompileError::new(
+                "vector and predicate function returns are not supported",
+            )),
             (_, None) => Ok(HirStmt::Return(None)),
         }
     }
@@ -2023,6 +2257,9 @@ impl HirBuilder {
             ValueType::Void => Err(CompileError::new("void expression used as condition")),
             ValueType::Pointer { .. } => Err(CompileError::new(
                 "array or pointer expression used as condition",
+            )),
+            ValueType::Vector(_) | ValueType::Mask(_) => Err(CompileError::new(
+                "vector or predicate expression used as scalar condition",
             )),
         }
     }
@@ -2356,6 +2593,9 @@ impl HirBuilder {
     }
 
     fn build_call(&mut self, name: &str, args: &[ast::Expr]) -> Result<HirExpr, CompileError> {
+        if name.starts_with("__riscv_") {
+            return self.build_rvv_intrinsic(name, args);
+        }
         self.reject_reserved_type_alias_name(name, None)?;
         let callee = self
             .scopes
@@ -2407,6 +2647,166 @@ impl HirBuilder {
         ))
     }
 
+    fn build_rvv_intrinsic(
+        &mut self,
+        name: &str,
+        args: &[ast::Expr],
+    ) -> Result<HirExpr, CompileError> {
+        if !self
+            .type_features
+            .contains(TypeFeature::RvvVectorIntrinsics)
+        {
+            return Err(CompileError::new(format!(
+                "RVV intrinsic '{name}' requires type feature 'rvv-vector-intrinsics'"
+            )));
+        }
+
+        let Some(intrinsic) = VectorIntrinsic::from_source_name(name) else {
+            return Err(CompileError::new(format!(
+                "RVV intrinsic '{name}' is not supported by the enabled integer m1 subset"
+            )));
+        };
+        let vector = intrinsic.vector_type();
+        let mask = intrinsic.mask_type();
+        let (result_ty, expected_args) = match intrinsic {
+            VectorIntrinsic::SetVl { .. } => (
+                ValueType::Scalar(ScalarType::CInteger(CIntegerKind::Long(IntSign::Unsigned))),
+                1,
+            ),
+            VectorIntrinsic::Load { .. } | VectorIntrinsic::Splat { .. } => {
+                (ValueType::Vector(vector), 2)
+            }
+            VectorIntrinsic::Binary { .. } => (ValueType::Vector(vector), 3),
+            VectorIntrinsic::Store { .. } => (ValueType::Void, 3),
+            VectorIntrinsic::MaskedStore { .. } => (ValueType::Void, 4),
+            VectorIntrinsic::Compare { .. } => (ValueType::Mask(mask), 3),
+        };
+        if args.len() != expected_args {
+            return Err(CompileError::new(format!(
+                "RVV intrinsic '{name}' expects {expected_args} arguments, got {}",
+                args.len()
+            )));
+        }
+
+        let hir_args = match intrinsic {
+            VectorIntrinsic::SetVl { .. } => vec![self.build_rvv_vl_arg(&args[0])?],
+            VectorIntrinsic::Load { .. } => vec![
+                self.build_rvv_address_arg(&args[0], vector.element())?,
+                self.build_rvv_vl_arg(&args[1])?,
+            ],
+            VectorIntrinsic::Store { .. } => vec![
+                self.build_rvv_address_arg(&args[0], vector.element())?,
+                self.build_rvv_vector_arg(&args[1], vector)?,
+                self.build_rvv_vl_arg(&args[2])?,
+            ],
+            VectorIntrinsic::MaskedStore { .. } => vec![
+                self.build_rvv_mask_arg(&args[0], mask)?,
+                self.build_rvv_address_arg(&args[1], vector.element())?,
+                self.build_rvv_vector_arg(&args[2], vector)?,
+                self.build_rvv_vl_arg(&args[3])?,
+            ],
+            VectorIntrinsic::Splat { .. } => vec![
+                self.build_expr_as(&args[0], rvv_element_scalar(vector.element()))?,
+                self.build_rvv_vl_arg(&args[1])?,
+            ],
+            VectorIntrinsic::Binary { .. } => vec![
+                self.build_rvv_vector_arg(&args[0], vector)?,
+                self.build_rvv_vector_arg(&args[1], vector)?,
+                self.build_rvv_vl_arg(&args[2])?,
+            ],
+            VectorIntrinsic::Compare { .. } => vec![
+                self.build_rvv_vector_arg(&args[0], vector)?,
+                self.build_rvv_vector_arg(&args[1], vector)?,
+                self.build_rvv_vl_arg(&args[2])?,
+            ],
+        };
+        Ok(HirExpr::new(
+            result_ty,
+            HirExprKind::VectorIntrinsic {
+                intrinsic,
+                args: hir_args,
+            },
+        ))
+    }
+
+    fn build_rvv_vl_arg(&mut self, arg: &ast::Expr) -> Result<HirExpr, CompileError> {
+        let arg = self.build_expr(arg)?;
+        let Some(scalar) = arg.ty.scalar() else {
+            return Err(CompileError::new(
+                "RVV active vector length must be an integer scalar",
+            ));
+        };
+        if self.integer_kind(scalar).is_none() {
+            return Err(CompileError::new(
+                "RVV active vector length must be an integer scalar",
+            ));
+        }
+        Ok(arg)
+    }
+
+    fn build_rvv_vector_arg(
+        &mut self,
+        arg: &ast::Expr,
+        expected: VectorType,
+    ) -> Result<HirExpr, CompileError> {
+        let arg = self.build_expr(arg)?;
+        if arg.ty != ValueType::Vector(expected) {
+            return Err(CompileError::new(format!(
+                "RVV vector argument must have type {}",
+                expected.name()
+            )));
+        }
+        Ok(arg)
+    }
+
+    fn build_rvv_mask_arg(
+        &mut self,
+        arg: &ast::Expr,
+        expected: MaskType,
+    ) -> Result<HirExpr, CompileError> {
+        let arg = self.build_expr(arg)?;
+        if arg.ty != ValueType::Mask(expected) {
+            return Err(CompileError::new(format!(
+                "RVV mask argument must have type {}",
+                expected.name()
+            )));
+        }
+        Ok(arg)
+    }
+
+    fn build_rvv_address_arg(
+        &mut self,
+        arg: &ast::Expr,
+        element: VectorElementType,
+    ) -> Result<HirExpr, CompileError> {
+        let ast::Expr::LValue(lvalue) = arg else {
+            return Err(CompileError::new(
+                "RVV load/store address must be a matching pointer, array, or indexed lvalue",
+            ));
+        };
+        let place = self.build_place(lvalue)?;
+        let expected = rvv_element_scalar(element);
+        match &place.result {
+            PlaceType::Scalar(actual) if *actual == expected => Ok(HirExpr::new(
+                ValueType::Pointer { pointee: expected },
+                HirExprKind::AddressOf(place),
+            )),
+            PlaceType::Array(array) if array.element == expected => Ok(HirExpr::new(
+                ValueType::Pointer { pointee: expected },
+                HirExprKind::Place(place),
+            )),
+            PlaceType::Pointer { pointee, .. } if *pointee == expected => Ok(HirExpr::new(
+                ValueType::Pointer { pointee: expected },
+                HirExprKind::Place(place),
+            )),
+            _ => Err(CompileError::new(format!(
+                "RVV e{}/m1 load/store address must point to {} elements",
+                element.bits(),
+                element.name()
+            ))),
+        }
+    }
+
     fn build_pointer_arg(
         &mut self,
         arg: &ast::Expr,
@@ -2431,9 +2831,10 @@ impl HirBuilder {
                     HirExprKind::Place(place),
                 ))
             }
-            PlaceType::Scalar(_) | PlaceType::CommonCObject { .. } => {
-                Err(CompileError::new("array argument must not be scalar"))
-            }
+            PlaceType::Scalar(_)
+            | PlaceType::CommonCObject { .. }
+            | PlaceType::Vector(_)
+            | PlaceType::Mask(_) => Err(CompileError::new("array argument must not be scalar")),
         }
     }
 
@@ -2466,7 +2867,9 @@ impl HirBuilder {
             | TypeDef::Pointer(_)
             | TypeDef::Array { .. }
             | TypeDef::Function { .. }
-            | TypeDef::Record(_) => Err(CompileError::new(format!(
+            | TypeDef::Record(_)
+            | TypeDef::Vector(_)
+            | TypeDef::Mask(_) => Err(CompileError::new(format!(
                 "explicit cast target '{}' is not an arithmetic scalar type",
                 self.type_context.display(ty)
             ))),
@@ -2580,6 +2983,8 @@ impl HirBuilder {
             PlaceType::CommonCPointer { pointee } => {
                 AssignmentTargetType::CommonCPointer { pointee }
             }
+            PlaceType::Vector(vector) => AssignmentTargetType::Vector(vector),
+            PlaceType::Mask(mask) => AssignmentTargetType::Mask(mask),
             PlaceType::Pointer { .. } => {
                 if let Some(pointee) = self.common_c_pointer_pointee_for_place(&target)? {
                     AssignmentTargetType::CommonCPointer { pointee }
@@ -2614,6 +3019,26 @@ impl HirBuilder {
             AssignmentTargetType::Scalar(ty) => self.build_expr_as(value, ty),
             AssignmentTargetType::CommonCPointer { pointee } => {
                 self.build_common_c_pointer_assignment_value(value, pointee)
+            }
+            AssignmentTargetType::Vector(vector) => {
+                let value = self.build_expr(value)?;
+                if value.ty != ValueType::Vector(vector) {
+                    return Err(CompileError::new(format!(
+                        "vector assignment requires value of type {}",
+                        vector.name()
+                    )));
+                }
+                Ok(value)
+            }
+            AssignmentTargetType::Mask(mask) => {
+                let value = self.build_expr(value)?;
+                if value.ty != ValueType::Mask(mask) {
+                    return Err(CompileError::new(format!(
+                        "predicate assignment requires value of type {}",
+                        mask.name()
+                    )));
+                }
+                Ok(value)
             }
         }
     }
@@ -2768,6 +3193,8 @@ impl HirBuilder {
             TypeDef::I32 | TypeDef::Enum(_) => Ok(PlaceType::Scalar(ScalarType::I32)),
             TypeDef::F32 => Ok(PlaceType::Scalar(ScalarType::F32)),
             TypeDef::CInteger(kind) => Ok(PlaceType::Scalar(ScalarType::CInteger(*kind))),
+            TypeDef::Vector(vector) => Ok(PlaceType::Vector(*vector)),
+            TypeDef::Mask(mask) => Ok(PlaceType::Mask(*mask)),
             TypeDef::Array { .. } => {
                 let (scalar, dims) = self.array_scalar_dims(ty)?;
                 Ok(PlaceType::Array(ArrayType::new(scalar, dims)))
@@ -2849,6 +3276,10 @@ impl HirBuilder {
             TypeDef::Pointer(_) => Ok(self.data_model.data_layout().pointer_layout().size),
             TypeDef::Array { element, .. } => self.projection_unit_bytes(*element),
             TypeDef::Record(_) => Ok(1),
+            TypeDef::Vector(_) | TypeDef::Mask(_) => Err(CompileError::new(format!(
+                "CommonC type '{}' is sizeless and cannot be projected as an object",
+                self.type_context.display(ty)
+            ))),
             TypeDef::Void | TypeDef::Function { .. } => Err(CompileError::new(format!(
                 "CommonC type '{}' cannot be projected as an object",
                 self.type_context.display(ty)
@@ -3019,6 +3450,11 @@ impl HirBuilder {
         if index_count > 0 {
             return Err(CompileError::new("scalar value indexed as array"));
         }
+        match symbol.ty {
+            HirType::Vector(vector) => return Ok(PlaceType::Vector(vector)),
+            HirType::Mask(mask) => return Ok(PlaceType::Mask(mask)),
+            _ => {}
+        }
         let Some(scalar) = symbol.ty.scalar() else {
             return Err(CompileError::new("symbol does not name a scalar value"));
         };
@@ -3126,6 +3562,8 @@ impl HirBuilder {
                     .pointer_to(pointee)
                     .map_err(type_context_error)
             }
+            HirType::Vector(vector) => self.type_context.vector(vector).map_err(type_context_error),
+            HirType::Mask(mask) => self.type_context.mask(mask).map_err(type_context_error),
         }
     }
 
@@ -4195,6 +4633,15 @@ fn nested_init_dims(dims: &[usize]) -> &[usize] {
 
 fn type_context_error(error: TypeContextError) -> CompileError {
     CompileError::new(format!("internal error: invalid HIR type context: {error}"))
+}
+
+const fn rvv_element_scalar(element: VectorElementType) -> ScalarType {
+    match element {
+        VectorElementType::I8 => ScalarType::CInteger(CIntegerKind::Char(IntSign::Signed)),
+        VectorElementType::I16 => ScalarType::CInteger(CIntegerKind::Short(IntSign::Signed)),
+        VectorElementType::I32 => ScalarType::I32,
+        VectorElementType::I64 => ScalarType::CInteger(CIntegerKind::Long(IntSign::Signed)),
+    }
 }
 
 fn map_binary_op(op: ast::BinaryOp) -> HirBinaryOp {

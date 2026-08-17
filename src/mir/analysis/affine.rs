@@ -789,6 +789,7 @@ impl AffineMemoryAccess {
             Place::Deref(pointer) => match function.locals.get(pointer)?.ty {
                 MirType::Pointer { pointee } => Some(pointee),
                 MirType::Void | MirType::I32 | MirType::F32 | MirType::CInteger(_) => None,
+                MirType::Vector(_) | MirType::Mask(_) => None,
             },
             Place::Local(_)
             | Place::Global(_)

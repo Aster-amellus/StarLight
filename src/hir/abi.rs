@@ -188,6 +188,9 @@ fn classify_scalar(ty: HirType, data_model: &TargetDataModel) -> Result<ScalarAb
         HirType::Void => Err(CompileError::new(
             "void is not a scalar ABI argument or direct return",
         )),
+        HirType::Vector(_) | HirType::Mask(_) => Err(CompileError::new(
+            "vector and predicate values are not supported in the function ABI",
+        )),
     }
 }
 
@@ -216,6 +219,9 @@ fn classify_type_id_scalar(
         TypeDef::Function { .. } => Err(CompileError::new(
             "function by-value ABI classification is not supported",
         )),
+        TypeDef::Vector(_) | TypeDef::Mask(_) => Err(CompileError::new(
+            "vector and predicate values are not supported in the function ABI",
+        )),
     }
 }
 
@@ -225,6 +231,9 @@ fn scalar_layout(ty: HirType, data_model: &TargetDataModel) -> Result<ObjectLayo
         HirType::CInteger(kind) => Ok(data_model.data_layout().c_integer_layout(kind)),
         HirType::Pointer { .. } => Ok(data_model.data_layout().pointer_layout()),
         HirType::Void => Err(CompileError::new("void has no ABI object layout")),
+        HirType::Vector(_) | HirType::Mask(_) => Err(CompileError::new(
+            "vector and predicate values have no supported ABI object layout",
+        )),
     }
 }
 

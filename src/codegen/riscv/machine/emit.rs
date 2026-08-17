@@ -687,24 +687,41 @@ fn emit_rv_inst(
         RvOpcode::Vsetvli | RvOpcode::Vsetivli => {
             emit_vector_set(opcode, operands, out)?;
         }
-        RvOpcode::Vle32V | RvOpcode::Vle32VMasked => {
+        RvOpcode::Vle8V
+        | RvOpcode::Vle16V
+        | RvOpcode::Vle32V
+        | RvOpcode::Vle32VMasked
+        | RvOpcode::Vle64V => {
             let dst = reg_name_at(operands, 0)?;
             let base = reg_name_at(operands, 1)?;
             if opcode == RvOpcode::Vle32VMasked {
                 expect_v0_mask(operands, 2)?;
                 out.push(format!("\tvle32.v {dst}, ({base}), v0.t"));
             } else {
-                out.push(format!("\tvle32.v {dst}, ({base})"));
+                out.push(format!("\t{} {dst}, ({base})", opcode.mnemonic()));
             }
         }
-        RvOpcode::Vse32V | RvOpcode::Vse32VMasked => {
+        RvOpcode::Vse8V
+        | RvOpcode::Vse8VMasked
+        | RvOpcode::Vse16V
+        | RvOpcode::Vse16VMasked
+        | RvOpcode::Vse32V
+        | RvOpcode::Vse32VMasked
+        | RvOpcode::Vse64V
+        | RvOpcode::Vse64VMasked => {
             let src = reg_name_at(operands, 0)?;
             let base = reg_name_at(operands, 1)?;
-            if opcode == RvOpcode::Vse32VMasked {
+            if matches!(
+                opcode,
+                RvOpcode::Vse8VMasked
+                    | RvOpcode::Vse16VMasked
+                    | RvOpcode::Vse32VMasked
+                    | RvOpcode::Vse64VMasked
+            ) {
                 expect_v0_mask(operands, 2)?;
-                out.push(format!("\tvse32.v {src}, ({base}), v0.t"));
+                out.push(format!("\t{} {src}, ({base}), v0.t", opcode.mnemonic()));
             } else {
-                out.push(format!("\tvse32.v {src}, ({base})"));
+                out.push(format!("\t{} {src}, ({base})", opcode.mnemonic()));
             }
         }
         _ => {
@@ -740,16 +757,16 @@ fn emit_vector_set(
     };
     let sew = imm_at(operands, 2)?;
     let lmul = imm_at(operands, 3)?;
-    if sew != 32 || lmul != 1 {
+    if !matches!(sew, 8 | 16 | 32 | 64) || lmul != 1 {
         return Err(CompileError::new(
-            "internal error: RVV emitter supports only e32,m1",
+            "internal error: RVV emitter supports only integer SEW 8/16/32/64 with LMUL=1",
         ));
     }
     let tail = vector_policy(imm_at(operands, 4)?, "tu", "ta")?;
     let mask = vector_policy(imm_at(operands, 5)?, "mu", "ma")?;
     out.push(format!(
-        "\t{} {rd}, {avl}, e32, m1, {tail}, {mask}",
-        opcode.mnemonic()
+        "\t{} {rd}, {avl}, e{sew}, m1, {tail}, {mask}",
+        opcode.mnemonic(),
     ));
     Ok(())
 }

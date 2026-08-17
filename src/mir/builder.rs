@@ -6,7 +6,7 @@ use crate::hir::symbol::{FunctionSig, Symbol, SymbolId, SymbolKind};
 use crate::hir::tree::{
     HirBinaryOp, HirBlock, HirBlockItem, HirDecl, HirExpr, HirExprKind, HirForInit, HirFunction,
     HirInit, HirPlace, HirPlaceProjection, HirProgram, HirStmt, HirSwitchArm, HirSwitchLabel,
-    HirUnaryOp, HirUpdateOp, PlaceType,
+    HirUnaryOp, HirUpdateOp, PlaceType, VectorIntrinsic,
 };
 use crate::hir::type_context::ObjectLayout;
 use crate::hir::types::{ConstValue, HirType, ScalarType, ValueType, product_or_one};
@@ -478,6 +478,11 @@ impl<'a> FunctionBuilder<'a> {
                 self.current = join_bb;
                 Ok(())
             }
+            HirExprKind::VectorIntrinsic { intrinsic, args } if intrinsic.is_void() => {
+                let callee = self.vector_intrinsic_symbol(*intrinsic)?;
+                self.lower_call(callee, args, ValueType::Void)?;
+                Ok(())
+            }
             _ => Err(CompileError::new(
                 "internal error: non-call void expression in HIR",
             )),
@@ -491,6 +496,15 @@ impl<'a> FunctionBuilder<'a> {
                 ty: expr.ty,
             }),
             HirExprKind::Place(place) => self.lower_place_expr(place, expr.ty),
+            HirExprKind::AddressOf(place) => {
+                let place = self.lower_place(place)?;
+                let local = self.new_temp(MirType::from_value(expr.ty));
+                self.push_statement(Statement::Assign {
+                    place: Place::Local(local),
+                    rvalue: Rvalue::AddressOf(place),
+                })?;
+                Ok(self.copy_local(local, expr.ty))
+            }
             HirExprKind::Call { callee, args } => self.lower_call(*callee, args, expr.ty),
             HirExprKind::Unary {
                 op: HirUnaryOp::BitNot,
@@ -597,7 +611,41 @@ impl<'a> FunctionBuilder<'a> {
                 })?;
                 Ok(self.copy_local(local, expr.ty))
             }
+            HirExprKind::VectorIntrinsic { intrinsic, args } => {
+                self.lower_vector_intrinsic(*intrinsic, args, expr.ty)
+            }
         }
+    }
+
+    fn lower_vector_intrinsic(
+        &mut self,
+        intrinsic: VectorIntrinsic,
+        args: &[HirExpr],
+        result_ty: ValueType,
+    ) -> Result<TypedOperand, CompileError> {
+        if intrinsic.is_void() {
+            return Err(CompileError::new(
+                "internal error: RVV store used as a value",
+            ));
+        }
+        let callee = self.vector_intrinsic_symbol(intrinsic)?;
+        self.lower_call(callee, args, result_ty)
+    }
+
+    fn vector_intrinsic_symbol(
+        &self,
+        intrinsic: VectorIntrinsic,
+    ) -> Result<SymbolId, CompileError> {
+        self.hir
+            .symbols
+            .iter()
+            .find_map(|(id, symbol)| (symbol.name == intrinsic.source_name()).then_some(id))
+            .ok_or_else(|| {
+                CompileError::new(format!(
+                    "internal error: missing symbol for RVV intrinsic '{}'",
+                    intrinsic.source_name()
+                ))
+            })
     }
 
     fn lower_conditional_value(
@@ -852,6 +900,14 @@ impl<'a> FunctionBuilder<'a> {
             PlaceType::CommonCObject { .. } => Err(CompileError::new(
                 "CommonC aggregate value use requires psABI lowering and is not supported",
             )),
+            PlaceType::Vector(_) => Ok(TypedOperand {
+                operand: Operand::Copy(Box::new(place)),
+                ty,
+            }),
+            PlaceType::Mask(_) => Ok(TypedOperand {
+                operand: Operand::Copy(Box::new(place)),
+                ty,
+            }),
         }
     }
 
@@ -1375,6 +1431,7 @@ fn place_type_element(place: &PlaceType) -> Option<ScalarType> {
         PlaceType::Array(array) => Some(array.element),
         PlaceType::Pointer { pointee, .. } => Some(*pointee),
         PlaceType::CommonCObject { .. } | PlaceType::CommonCPointer { .. } => None,
+        PlaceType::Vector(_) | PlaceType::Mask(_) => None,
     }
 }
 
@@ -1422,6 +1479,7 @@ fn place_projection_unit_bytes(result: &PlaceType) -> u64 {
         PlaceType::Array(array) => array.element.storage_bytes(),
         PlaceType::Pointer { .. } | PlaceType::CommonCPointer { .. } => 8,
         PlaceType::CommonCObject { .. } => 1,
+        PlaceType::Vector(_) | PlaceType::Mask(_) => 1,
     }
 }
 

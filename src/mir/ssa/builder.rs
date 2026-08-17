@@ -57,6 +57,13 @@ impl<'a> FunctionBuilder<'a> {
         let doms = DominatorTree::new(function, &cfg);
         let ssa_plan = SsaLitePlan::new(function);
         let promotable = ssa_plan.promotable_scalars().clone();
+        if function.locals.iter().any(|(id, local)| {
+            matches!(local.ty, MirType::Vector(_) | MirType::Mask(_)) && !promotable.contains(&id)
+        }) {
+            return Err(CompileError::new(
+                "vector and predicate locals must remain promotable SSA values; address-taking and frame storage are unsupported",
+            ));
+        }
         let (memory_objects, local_memory_objects) = memory_objects(function)?;
         let scalar_address_aliases = ssa_plan
             .scalar_address_aliases()
@@ -856,6 +863,12 @@ fn local_size(local: &LocalDecl) -> Result<i64, CompileError> {
         MirType::I32 | MirType::F32 => 4,
         MirType::CInteger(kind) => (kind.bits() as i64 + 7) / 8,
         MirType::Pointer { .. } => 8,
+        MirType::Vector(_) | MirType::Mask(_) => {
+            // Sizeless values are admitted only when SSA promotion removes
+            // their memory object.  A surviving reference never reaches LIR:
+            // `memory_binding` is created lazily from actual place uses.
+            0
+        }
     })
 }
 

@@ -81,8 +81,18 @@ impl MachineVerifier<'_> {
             let valid = match decl.bank {
                 MachineRegBank::Scalar => decl.vector_lmul.is_none(),
                 MachineRegBank::Vector => {
+                    let supported_ty = match decl.ty {
+                        Some(crate::mir::MirType::I32) => true,
+                        Some(crate::mir::MirType::Vector(vector)) => {
+                            vector == crate::hir::types::VectorType::rvv_i8m1()
+                                || vector == crate::hir::types::VectorType::rvv_i16m1()
+                                || vector == crate::hir::types::VectorType::rvv_i32m1()
+                                || vector == crate::hir::types::VectorType::rvv_i64m1()
+                        }
+                        _ => false,
+                    };
                     decl.class == RegClass::Int
-                        && decl.ty == Some(crate::mir::MirType::I32)
+                        && supported_ty
                         && decl.vector_lmul == Some(VectorLmul::M1)
                 }
                 MachineRegBank::Mask => {
@@ -93,7 +103,7 @@ impl MachineVerifier<'_> {
             };
             if !valid {
                 return Err(self.error(format!(
-                    "vreg {} has invalid {:?} declaration; RVV machine values require e32/LMUL=1 and scalar values must not carry LMUL",
+                    "vreg {} has invalid {:?} declaration; RVV machine values require integer SEW 8/16/32/64 with LMUL=1 and scalar values must not carry LMUL",
                     vreg.raw(), decl.bank
                 )));
             }

@@ -14,6 +14,7 @@ compiler testcase.sy --emit-lir -o testcase.lir
 compiler testcase.c --language-profile common-c -S -o testcase.s
 compiler testcase.c --language-profile common-c --common-c-features typedefs -S -o testcase.s
 compiler testcase.c --language-profile common-c --type-features aliases --type-spec types.json -S -o testcase.s
+compiler vector.c --language-profile common-c --type-features scalar-integers,rvv-vector-intrinsics --target rvv10-scalable:128 -S -o vector.s
 ```
 
 The implementation focuses on a correct, reviewable baseline:
@@ -41,11 +42,12 @@ Current backend coverage:
   type extensions. The set is empty by default and requires
   `--language-profile common-c`;
 - `--type-features <csv|all>` and `--type-spec <json-path>`: enable
-  source type features and load an executable type specification. The only
-  source type feature in schema v1 is `aliases`; non-empty type features
-  require `--language-profile common-c`, and a spec containing aliases requires
-  `--type-features aliases`. The compiler validates the feature/spec
-  combination even when the config is built programmatically;
+  source type features and load an executable type specification. The supported
+  gates are `aliases`, `scalar-integers`, and `rvv-vector-intrinsics`; schema v1
+  JSON descriptors configure aliases only. Non-empty type features require
+  `--language-profile common-c`, and a spec containing aliases requires
+  `--type-features aliases`. The compiler validates the feature/spec combination
+  even when the config is built programmatically;
 - supported: integer and float globals, local variables, constants, arrays,
   functions, calls, control flow, short-circuit logic, `starttime`/`stoptime`
   lowering, SysY runtime I/O calls, and RV64GC assembly accepted by
@@ -306,11 +308,53 @@ policy, ABI, and cost information. Custom predicated descriptors can be
 validated, but compilation rejects them until a matching executable backend
 adapter exists.
 
+### Explicit RVV source subset
+
+`--type-features scalar-integers,rvv-vector-intrinsics` enables a correctness-
+first source subset for RVV 1.0 integer e8/e16/e32/e64 with LMUL 1. It works at both O0 and O1.
+Explicit intrinsics never fall back to scalar code: a scalar target or a
+disabled backend capability is an error.
+
+```c
+unsigned long i = 0;
+while (i < n) {
+    unsigned long vl = __riscv_vsetvl_e32m1(n - i);
+    vint32m1_t a = __riscv_vle32_v_i32m1(lhs[i], vl);
+    vint32m1_t b = __riscv_vle32_v_i32m1(rhs[i], vl);
+    vint32m1_t c = __riscv_vadd_vv_i32m1(a, b, vl);
+    __riscv_vse32_v_i32m1(dst[i], c, vl);
+    i += vl;
+}
+```
+
+The same spelling pattern applies to the other widths. Predication is explicit:
+
+```c
+vbool32_t equal = __riscv_vmseq_vv_i32m1_b32(a, b, vl);
+__riscv_vse32_v_i32m1_m(equal, dst[i], result, vl);
+```
+
+`vl` means the active element count selected at runtime. It must be passed to
+every vector operation, so the same binary is correct for unknown hardware VLEN
+and for the final partial iteration. In load/store calls, a bare `int *` or
+`int[]` names its start address; an indexed `int` lvalue such as `lhs[i]` means
+the address of that element.
+
+The value types are `vint8m1_t`, `vint16m1_t`, `vint32m1_t`, and `vint64m1_t`.
+They have signed integer elements, LMUL 1, and scalable minimum lane counts of
+16, 8, 4, and 2. All four support set-VL, unit-stride load/store, scalar
+broadcast, and vector-vector add, subtract, multiply, bitwise AND, OR, and XOR.
+Equality comparison produces the corresponding `vbool8_t`, `vbool16_t`,
+`vbool32_t`, or `vbool64_t` predicate, which can control a masked store.
+Scalable vector and predicate values must remain local SSA values; globals,
+arrays, record fields, address-taking, function parameters/returns, and register
+spills are rejected precisely.
+
 The target descriptor remains a complete ISA contract even when a contest
 machine exposes only part of the currently usable SIMD surface. Library users
 restrict emission independently with `RvvBackendCapabilities` and
 `CompilerConfig::with_rvv_backend_capabilities`; a restriction may remove an
-implemented e32/m1 operation but cannot claim a shape or instruction absent
+implemented integer m1 operation but cannot claim a shape or instruction absent
 from the compiled backend adapter. A missing capability rejects only a plan
 that actually needs it. In optional-vector mode the top-level assembly path
 then reruns the untouched scalar O1 pipeline; with `--require-vector` it is an

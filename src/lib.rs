@@ -230,14 +230,22 @@ pub fn compile_to_asm_with_config_and_debug(
                 ));
             }
             let program = build_lir_with_config_and_debug(source, pipeline_config, debug)?;
+            codegen::riscv::vector_adapter::validate_explicit_rvv_intrinsics(
+                &program,
+                &target,
+                &rvv_backend_capabilities,
+            )?;
             codegen::riscv::emit_program(&program, options)
         }
         codegen::target::TargetProfile::Rvv10Fixed
         | codegen::target::TargetProfile::Rvv10Scalable => {
             if !options.optimize {
-                let scalar_config =
-                    pipeline_config.with_builtin_target(BuiltinProfile::ScalarRv64Gc);
-                let program = build_lir_with_config_and_debug(source, scalar_config, debug)?;
+                let program = build_lir_with_config_and_debug(source, pipeline_config, debug)?;
+                codegen::riscv::vector_adapter::validate_explicit_rvv_intrinsics(
+                    &program,
+                    &target,
+                    &rvv_backend_capabilities,
+                )?;
                 return codegen::riscv::emit_program(&program, options);
             }
             let mut scalar_mir = build_unprepared_mir(source, pipeline_config, debug)?;
@@ -247,9 +255,19 @@ pub fn compile_to_asm_with_config_and_debug(
             if vector_plans.loops.is_empty() && vector_plans.slp.is_empty() {
                 prepare_mir_program_for_ssa(&mut scalar_mir, options, false, debug)?;
                 let scalar_lir = build_lir_from_prepared_mir(&scalar_mir, options, debug)?;
+                codegen::riscv::vector_adapter::validate_explicit_rvv_intrinsics(
+                    &scalar_lir,
+                    &target,
+                    &rvv_backend_capabilities,
+                )?;
                 return codegen::riscv::emit_program(&scalar_lir, options);
             }
             let vector_lir = build_lir_from_prepared_mir(&vector_mir, options, debug)?;
+            codegen::riscv::vector_adapter::validate_explicit_rvv_intrinsics(
+                &vector_lir,
+                &target,
+                &rvv_backend_capabilities,
+            )?;
             match codegen::riscv::vector_lower::try_emit_program_with_vector_plans_and_capabilities(
                 &vector_lir,
                 options,
@@ -263,6 +281,11 @@ pub fn compile_to_asm_with_config_and_debug(
                 codegen::riscv::vector_lower::VectorEmitAttempt::Rejected(_) => {
                     prepare_mir_program_for_ssa(&mut scalar_mir, options, false, debug)?;
                     let scalar_lir = build_lir_from_prepared_mir(&scalar_mir, options, debug)?;
+                    codegen::riscv::vector_adapter::validate_explicit_rvv_intrinsics(
+                        &scalar_lir,
+                        &target,
+                        &rvv_backend_capabilities,
+                    )?;
                     codegen::riscv::emit_program(&scalar_lir, options)
                 }
             }

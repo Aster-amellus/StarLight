@@ -1,6 +1,25 @@
 use crate::error::CompileError;
 use crate::frontend::ast;
 
+pub const RVV_I8M1_TYPE_NAME: &str = "vint8m1_t";
+pub const RVV_I16M1_TYPE_NAME: &str = "vint16m1_t";
+pub const RVV_I32M1_TYPE_NAME: &str = "vint32m1_t";
+pub const RVV_I64M1_TYPE_NAME: &str = "vint64m1_t";
+pub const RVV_B8_TYPE_NAME: &str = "vbool8_t";
+pub const RVV_B16_TYPE_NAME: &str = "vbool16_t";
+pub const RVV_B32_TYPE_NAME: &str = "vbool32_t";
+pub const RVV_B64_TYPE_NAME: &str = "vbool64_t";
+pub const RVV_BUILTIN_TYPE_NAMES: &[&str] = &[
+    RVV_I8M1_TYPE_NAME,
+    RVV_I16M1_TYPE_NAME,
+    RVV_I32M1_TYPE_NAME,
+    RVV_I64M1_TYPE_NAME,
+    RVV_B8_TYPE_NAME,
+    RVV_B16_TYPE_NAME,
+    RVV_B32_TYPE_NAME,
+    RVV_B64_TYPE_NAME,
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IntSign {
     Signed,
@@ -106,6 +125,197 @@ pub enum ScalarType {
     CInteger(CIntegerKind),
 }
 
+/// Element kinds accepted by the target-independent vector type system.
+///
+/// Keeping the element in the canonical type prevents source spellings from
+/// leaking into HIR and leaves later element families as additive changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum VectorElementType {
+    I8,
+    I16,
+    I32,
+    I64,
+}
+
+impl VectorElementType {
+    pub const fn bits(self) -> u16 {
+        match self {
+            Self::I8 => 8,
+            Self::I16 => 16,
+            Self::I32 => 32,
+            Self::I64 => 64,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::I8 => "i8",
+            Self::I16 => "i16",
+            Self::I32 => "i32",
+            Self::I64 => "i64",
+        }
+    }
+}
+
+/// Target-independent vector shape.
+///
+/// A scalable shape describes a positive minimum lane count, never the
+/// runtime lane count.  For RVV the latter remains a function of VLEN and the
+/// explicit active vector length selected by `vsetvl`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum VectorShape {
+    Fixed { lanes: u16 },
+    Scalable { minimum_lanes: u16 },
+}
+
+impl VectorShape {
+    pub fn fixed(lanes: u16) -> Result<Self, CompileError> {
+        if lanes == 0 {
+            return Err(CompileError::new(
+                "fixed vector type requires at least one lane",
+            ));
+        }
+        Ok(Self::Fixed { lanes })
+    }
+
+    pub fn scalable(minimum_lanes: u16) -> Result<Self, CompileError> {
+        if minimum_lanes == 0 {
+            return Err(CompileError::new(
+                "scalable vector type requires at least one minimum lane",
+            ));
+        }
+        Ok(Self::Scalable { minimum_lanes })
+    }
+
+    pub const fn minimum_lanes(self) -> u16 {
+        match self {
+            Self::Fixed { lanes } => lanes,
+            Self::Scalable { minimum_lanes } => minimum_lanes,
+        }
+    }
+
+    pub const fn is_scalable(self) -> bool {
+        matches!(self, Self::Scalable { .. })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VectorType {
+    element: VectorElementType,
+    shape: VectorShape,
+}
+
+impl VectorType {
+    pub fn new(element: VectorElementType, shape: VectorShape) -> Result<Self, CompileError> {
+        if shape.minimum_lanes() == 0 {
+            return Err(CompileError::new("vector type requires at least one lane"));
+        }
+        Ok(Self { element, shape })
+    }
+
+    /// Canonical type behind the public `vint8m1_t` spelling.
+    pub const fn rvv_i8m1() -> Self {
+        Self {
+            element: VectorElementType::I8,
+            shape: VectorShape::Scalable { minimum_lanes: 16 },
+        }
+    }
+
+    /// Canonical type behind the public `vint16m1_t` spelling.
+    pub const fn rvv_i16m1() -> Self {
+        Self {
+            element: VectorElementType::I16,
+            shape: VectorShape::Scalable { minimum_lanes: 8 },
+        }
+    }
+
+    /// Canonical type behind the public `vint32m1_t` spelling.
+    pub const fn rvv_i32m1() -> Self {
+        Self {
+            element: VectorElementType::I32,
+            shape: VectorShape::Scalable { minimum_lanes: 4 },
+        }
+    }
+
+    /// Canonical type behind the public `vint64m1_t` spelling.
+    pub const fn rvv_i64m1() -> Self {
+        Self {
+            element: VectorElementType::I64,
+            shape: VectorShape::Scalable { minimum_lanes: 2 },
+        }
+    }
+
+    pub const fn element(self) -> VectorElementType {
+        self.element
+    }
+
+    pub const fn shape(self) -> VectorShape {
+        self.shape
+    }
+
+    pub fn name(self) -> String {
+        match self.shape {
+            VectorShape::Fixed { lanes } => {
+                format!("<{} x {}>", lanes, self.element.name())
+            }
+            VectorShape::Scalable { minimum_lanes } => {
+                format!("<vscale x {} x {}>", minimum_lanes, self.element.name())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MaskType {
+    shape: VectorShape,
+}
+
+impl MaskType {
+    pub fn new(shape: VectorShape) -> Result<Self, CompileError> {
+        if shape.minimum_lanes() == 0 {
+            return Err(CompileError::new("mask type requires at least one lane"));
+        }
+        Ok(Self { shape })
+    }
+
+    pub const fn shape(self) -> VectorShape {
+        self.shape
+    }
+
+    pub const fn rvv_b8() -> Self {
+        Self {
+            shape: VectorShape::Scalable { minimum_lanes: 16 },
+        }
+    }
+
+    pub const fn rvv_b16() -> Self {
+        Self {
+            shape: VectorShape::Scalable { minimum_lanes: 8 },
+        }
+    }
+
+    pub const fn rvv_b32() -> Self {
+        Self {
+            shape: VectorShape::Scalable { minimum_lanes: 4 },
+        }
+    }
+
+    pub const fn rvv_b64() -> Self {
+        Self {
+            shape: VectorShape::Scalable { minimum_lanes: 2 },
+        }
+    }
+
+    pub fn name(self) -> String {
+        match self.shape {
+            VectorShape::Fixed { lanes } => format!("<{} x mask>", lanes),
+            VectorShape::Scalable { minimum_lanes } => {
+                format!("<vscale x {} x mask>", minimum_lanes)
+            }
+        }
+    }
+}
+
 impl ScalarType {
     pub const fn storage_bytes(self) -> u64 {
         match self {
@@ -146,6 +356,8 @@ pub enum HirType {
     F32,
     CInteger(CIntegerKind),
     Pointer { pointee: ScalarType },
+    Vector(VectorType),
+    Mask(MaskType),
 }
 
 impl HirType {
@@ -162,7 +374,7 @@ impl HirType {
             Self::I32 => Some(ScalarType::I32),
             Self::F32 => Some(ScalarType::F32),
             Self::CInteger(kind) => Some(ScalarType::CInteger(kind)),
-            Self::Void | Self::Pointer { .. } => None,
+            Self::Void | Self::Pointer { .. } | Self::Vector(_) | Self::Mask(_) => None,
         }
     }
 
@@ -173,6 +385,8 @@ impl HirType {
             Self::F32 => ValueType::Scalar(ScalarType::F32),
             Self::CInteger(kind) => ValueType::Scalar(ScalarType::CInteger(kind)),
             Self::Pointer { pointee } => ValueType::Pointer { pointee },
+            Self::Vector(ty) => ValueType::Vector(ty),
+            Self::Mask(ty) => ValueType::Mask(ty),
         }
     }
 
@@ -183,6 +397,8 @@ impl HirType {
             Self::F32 => "f32".to_string(),
             Self::CInteger(kind) => kind.name().to_string(),
             Self::Pointer { pointee } => format!("*{}", pointee.name()),
+            Self::Vector(ty) => ty.name(),
+            Self::Mask(ty) => ty.name(),
         }
     }
 }
@@ -192,13 +408,15 @@ pub enum ValueType {
     Void,
     Scalar(ScalarType),
     Pointer { pointee: ScalarType },
+    Vector(VectorType),
+    Mask(MaskType),
 }
 
 impl ValueType {
     pub fn scalar(self) -> Option<ScalarType> {
         match self {
             Self::Scalar(ty) => Some(ty),
-            Self::Void | Self::Pointer { .. } => None,
+            Self::Void | Self::Pointer { .. } | Self::Vector(_) | Self::Mask(_) => None,
         }
     }
 
@@ -207,6 +425,8 @@ impl ValueType {
             Self::Void => "void".to_string(),
             Self::Scalar(ty) => ty.name().to_string(),
             Self::Pointer { pointee } => format!("*{}", pointee.name()),
+            Self::Vector(ty) => ty.name(),
+            Self::Mask(ty) => ty.name(),
         }
     }
 }

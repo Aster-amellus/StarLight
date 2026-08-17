@@ -123,6 +123,11 @@ pub fn global_bytes(global: &LirGlobal) -> Result<i64, CompileError> {
             MirType::CInteger(kind) => i64::from((kind.bits() + 7) / 8),
             MirType::Void => 0,
             MirType::I32 | MirType::F32 | MirType::Pointer { .. } => 4,
+            MirType::Vector(_) | MirType::Mask(_) => {
+                return Err(CompileError::new(
+                    "vector and predicate globals are not supported",
+                ));
+            }
         }),
     }
 }

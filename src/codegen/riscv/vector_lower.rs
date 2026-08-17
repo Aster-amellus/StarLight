@@ -587,8 +587,14 @@ fn rv_opcode_defines_first_operand(opcode: RvOpcode) -> bool {
             | RvOpcode::FenceI
             | RvOpcode::Ecall
             | RvOpcode::Ebreak
+            | RvOpcode::Vse8V
+            | RvOpcode::Vse8VMasked
+            | RvOpcode::Vse16V
+            | RvOpcode::Vse16VMasked
             | RvOpcode::Vse32V
             | RvOpcode::Vse32VMasked
+            | RvOpcode::Vse64V
+            | RvOpcode::Vse64VMasked
     )
 }
 

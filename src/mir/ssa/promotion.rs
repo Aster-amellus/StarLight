@@ -28,7 +28,11 @@ impl SsaLitePlan {
             if (local.object.is_none() || matches!(local.ty, MirType::Pointer { .. }))
                 && matches!(
                     local.ty,
-                    MirType::I32 | MirType::F32 | MirType::Pointer { .. }
+                    MirType::I32
+                        | MirType::F32
+                        | MirType::Pointer { .. }
+                        | MirType::Vector(_)
+                        | MirType::Mask(_)
                 )
                 && (!address_taken.contains(&local_id)
                     || scalar_address_targets.contains(&local_id))

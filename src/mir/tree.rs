@@ -2,7 +2,9 @@ use crate::collection::{Arena, Id};
 use crate::hir::symbol::{FunctionSig, SymbolId, SymbolTable};
 use crate::hir::tree::GlobalInit;
 use crate::hir::type_context::ObjectLayout;
-use crate::hir::types::{CIntegerKind, ConstValue, HirType, ScalarType, ValueType, product_or_one};
+use crate::hir::types::{
+    CIntegerKind, ConstValue, HirType, MaskType, ScalarType, ValueType, VectorType, product_or_one,
+};
 
 pub type LocalId = Id<LocalDecl>;
 pub type BasicBlockId = Id<BasicBlock>;
@@ -74,6 +76,8 @@ pub enum MirType {
     F32,
     CInteger(CIntegerKind),
     Pointer { pointee: ScalarType },
+    Vector(VectorType),
+    Mask(MaskType),
 }
 
 impl MirType {
@@ -84,6 +88,8 @@ impl MirType {
             HirType::F32 => Self::F32,
             HirType::CInteger(kind) => Self::CInteger(kind),
             HirType::Pointer { pointee } => Self::Pointer { pointee },
+            HirType::Vector(vector) => Self::Vector(vector),
+            HirType::Mask(mask) => Self::Mask(mask),
         }
     }
 
@@ -94,6 +100,8 @@ impl MirType {
             ValueType::Scalar(ScalarType::F32) => Self::F32,
             ValueType::Scalar(ScalarType::CInteger(kind)) => Self::CInteger(kind),
             ValueType::Pointer { pointee } => Self::Pointer { pointee },
+            ValueType::Vector(vector) => Self::Vector(vector),
+            ValueType::Mask(mask) => Self::Mask(mask),
         }
     }
 
@@ -110,7 +118,7 @@ impl MirType {
             Self::I32 => Some(ScalarType::I32),
             Self::F32 => Some(ScalarType::F32),
             Self::CInteger(kind) => Some(ScalarType::CInteger(kind)),
-            Self::Void | Self::Pointer { .. } => None,
+            Self::Void | Self::Pointer { .. } | Self::Vector(_) | Self::Mask(_) => None,
         }
     }
 
@@ -121,6 +129,8 @@ impl MirType {
             Self::F32 => "f32".to_string(),
             Self::CInteger(kind) => kind.name().to_string(),
             Self::Pointer { pointee } => format!("*{}", pointee.name()),
+            Self::Vector(vector) => vector.name(),
+            Self::Mask(mask) => mask.name(),
         }
     }
 }

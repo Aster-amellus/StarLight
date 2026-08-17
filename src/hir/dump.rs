@@ -310,6 +310,7 @@ fn expr_text(program: &HirProgram, expr: &HirExpr) -> String {
     match &expr.kind {
         HirExprKind::Const(value) => value.dump(),
         HirExprKind::Place(place) => place_text(program, place),
+        HirExprKind::AddressOf(place) => format!("&{}", place_text(program, place)),
         HirExprKind::Call { callee, args } => {
             let args = args
                 .iter()
@@ -372,7 +373,19 @@ fn expr_text(program: &HirProgram, expr: &HirExpr) -> String {
                 typed_expr_text(program, expr)
             )
         }
+        HirExprKind::VectorIntrinsic { intrinsic, args } => {
+            let args = args
+                .iter()
+                .map(|arg| typed_expr_text(program, arg))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{}({args})", vector_intrinsic_text(*intrinsic))
+        }
     }
+}
+
+fn vector_intrinsic_text(intrinsic: crate::hir::tree::VectorIntrinsic) -> String {
+    intrinsic.source_name()
 }
 
 fn place_text(program: &HirProgram, place: &HirPlace) -> String {

@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::hir::types::{CIntegerKind, IntSign};
+use crate::hir::types::{
+    CIntegerKind, IntSign, MaskType, VectorElementType, VectorShape, VectorType,
+};
 
 static NEXT_CONTEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -27,6 +29,8 @@ pub enum TypeDef {
     Function { ret: TypeId, params: FunctionParams },
     Record(RecordType),
     Enum(EnumType),
+    Vector(VectorType),
+    Mask(MaskType),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -260,6 +264,14 @@ impl TypeContext {
         self.intern(TypeDef::Enum(EnumType { tag }))
     }
 
+    pub fn vector(&mut self, ty: VectorType) -> Result<TypeId, TypeContextError> {
+        self.intern(TypeDef::Vector(ty))
+    }
+
+    pub fn mask(&mut self, ty: MaskType) -> Result<TypeId, TypeContextError> {
+        self.intern(TypeDef::Mask(ty))
+    }
+
     pub fn complete_record(
         &mut self,
         incomplete: TypeId,
@@ -345,13 +357,20 @@ impl TypeContext {
                 Some(tag) => write!(f, "enum {tag}"),
                 None => f.write_str("enum <anonymous>"),
             },
+            Ok(TypeDef::Vector(ty)) => f.write_str(&ty.name()),
+            Ok(TypeDef::Mask(ty)) => f.write_str(&ty.name()),
             Err(_) => f.write_str("<invalid-type>"),
         }
     }
 
     fn validate_def(&self, def: &TypeDef) -> Result<(), TypeContextError> {
         match def {
-            TypeDef::Void | TypeDef::I32 | TypeDef::F32 | TypeDef::CInteger(_) => Ok(()),
+            TypeDef::Void
+            | TypeDef::I32
+            | TypeDef::F32
+            | TypeDef::CInteger(_)
+            | TypeDef::Vector(_)
+            | TypeDef::Mask(_) => Ok(()),
             TypeDef::Pointer(pointee) => self.validate_type_id(*pointee),
             TypeDef::Array { element, .. } => self.validate_type_id(*element),
             TypeDef::Function { ret, params } => {
@@ -473,6 +492,7 @@ pub enum TypeLayoutError {
     IncompleteObject { ty: String },
     NotObject { ty: String },
     SizeOverflow,
+    Sizeless { ty: String },
 }
 
 impl fmt::Display for TypeLayoutError {
@@ -484,6 +504,7 @@ impl fmt::Display for TypeLayoutError {
             }
             Self::NotObject { ty } => write!(f, "type '{ty}' has no object layout"),
             Self::SizeOverflow => f.write_str("type object size overflows u64"),
+            Self::Sizeless { ty } => write!(f, "type '{ty}' is sizeless"),
         }
     }
 }
@@ -544,6 +565,27 @@ impl DataLayout {
                 align: self.scalar_align,
             }),
             Ok(TypeDef::Record(_)) => Ok(self.record_layout(context, id)?.object),
+            Ok(TypeDef::Vector(vector)) => match vector.shape() {
+                VectorShape::Fixed { lanes } => {
+                    let element = match vector.element() {
+                        VectorElementType::I8 => ObjectLayout::new(1, 1),
+                        VectorElementType::I16 => ObjectLayout::new(2, 2),
+                        VectorElementType::I32 => ObjectLayout::new(4, 4),
+                        VectorElementType::I64 => ObjectLayout::new(8, 8),
+                    };
+                    let size = element
+                        .size
+                        .checked_mul(u64::from(lanes))
+                        .ok_or(TypeLayoutError::SizeOverflow)?;
+                    Ok(ObjectLayout::new(size, element.align))
+                }
+                VectorShape::Scalable { .. } => Err(TypeLayoutError::Sizeless {
+                    ty: context.display(id).to_string(),
+                }),
+            },
+            Ok(TypeDef::Mask(_)) => Err(TypeLayoutError::Sizeless {
+                ty: context.display(id).to_string(),
+            }),
             Ok(TypeDef::Void | TypeDef::Function { .. }) => Err(TypeLayoutError::NotObject {
                 ty: context.display(id).to_string(),
             }),

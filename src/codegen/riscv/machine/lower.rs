@@ -7,6 +7,7 @@ use crate::codegen::riscv::abi::{
 use crate::error::CompileError;
 use crate::hir::abi::{AbiExtension, ScalarAbi};
 use crate::hir::symbol::{FunctionSig, SymbolId, SymbolTable};
+use crate::hir::tree::{VectorBinaryOp, VectorCompareOp, VectorIntrinsic};
 use crate::hir::types::{CIntegerKind, ConstValue, HirType, ScalarType};
 use crate::lir::{
     FrameObjectId, LirBlockId, LirFunction, LirOperand, LirPlace, LirRvalue, LirStatement,
@@ -18,6 +19,7 @@ use super::target::{T4, T5, ZERO};
 use super::{
     MachineBlockId, MachineFrameObjectId, MachineFunction, MachineInst, MachineOpcode,
     MachineOperand, MachineReg, MachineVRegId, PhysReg, PseudoOpcode, RegClass, RvOpcode,
+    VectorLmul,
 };
 
 const MIN_JUMP_TABLE_CASES: usize = 4;
@@ -169,10 +171,21 @@ impl<'a> LowerContext<'a> {
         let mut machine = MachineFunction::new(lir.symbol, name.clone());
         let mut vregs = BTreeMap::new();
         for (id, vreg) in lir.vregs.iter() {
-            if let Some(class) = reg_class_for_type(vreg.ty) {
-                let machine_id = machine.add_vreg(class, Some(vreg.ty), vreg.name.clone());
-                vregs.insert(id.raw(), machine_id);
-            }
+            let machine_id = match vreg.ty {
+                MirType::Vector(vector) => machine.add_typed_vector_vreg(
+                    MirType::Vector(vector),
+                    VectorLmul::M1,
+                    vreg.name.clone(),
+                ),
+                MirType::Mask(_) => machine.add_mask_vreg(vreg.name.clone()),
+                _ => {
+                    let Some(class) = reg_class_for_type(vreg.ty) else {
+                        continue;
+                    };
+                    machine.add_vreg(class, Some(vreg.ty), vreg.name.clone())
+                }
+            };
+            vregs.insert(id.raw(), machine_id);
         }
         let mut frames = BTreeMap::new();
         for (id, object) in lir.frame_objects.iter() {
@@ -311,6 +324,11 @@ impl<'a> LowerContext<'a> {
                             (RegClass::Int, RvOpcode::Ld, "param_stack_int")
                         }
                         MirType::Void => continue,
+                        MirType::Vector(_) | MirType::Mask(_) => {
+                            return Err(CompileError::new(
+                                "vector and predicate parameters are not supported by the ABI",
+                            ));
+                        }
                     };
                     let tmp = self.temp(class, Some(ty), name);
                     self.inst(
@@ -487,7 +505,9 @@ impl<'a> LowerContext<'a> {
                 destination,
                 target,
             } => {
-                self.lower_call(*callee, args, destination.as_ref())?;
+                if !self.lower_rvv_intrinsic_call(*callee, args, destination.as_ref())? {
+                    self.lower_call(*callee, args, destination.as_ref())?;
+                }
                 self.jump(*target)?;
             }
             LirTerminator::Return(Some(value)) => {
@@ -796,6 +816,209 @@ impl<'a> LowerContext<'a> {
         Ok(())
     }
 
+    fn lower_rvv_intrinsic_call(
+        &mut self,
+        callee: SymbolId,
+        args: &[LirOperand],
+        destination: Option<&LirPlace>,
+    ) -> Result<bool, CompileError> {
+        let Some(name) = self.symbols.get(callee).map(|symbol| symbol.name.as_str()) else {
+            return Err(CompileError::new(
+                "internal error: invalid call target symbol",
+            ));
+        };
+        if !name.starts_with("__riscv_") {
+            return Ok(false);
+        }
+
+        let Some(intrinsic) = VectorIntrinsic::from_source_name(name) else {
+            return Err(CompileError::new(format!(
+                "RVV intrinsic '{name}' reached code generation without an implementation"
+            )));
+        };
+        let vector_ty = MirType::Vector(intrinsic.vector_type());
+        let mask_ty = MirType::Mask(intrinsic.mask_type());
+        let sew = i64::from(intrinsic.rvv_type().sew());
+        let require_arity = |expected: usize| -> Result<(), CompileError> {
+            if args.len() == expected {
+                Ok(())
+            } else {
+                Err(CompileError::new(format!(
+                    "malformed RVV intrinsic '{name}': expected {expected} arguments, got {}",
+                    args.len()
+                )))
+            }
+        };
+        let destination_vreg =
+            |cx: &Self, expected: MirType| -> Result<MachineVRegId, CompileError> {
+                let destination = destination.ok_or_else(|| {
+                    CompileError::new(format!("RVV intrinsic '{name}' requires a destination"))
+                })?;
+                let ty = cx.place_type(destination)?;
+                if ty != expected {
+                    return Err(CompileError::new(format!(
+                        "RVV intrinsic '{name}' destination has type {}, expected {}",
+                        ty.name(),
+                        expected.name()
+                    )));
+                }
+                cx.place_vreg(destination).ok_or_else(|| {
+                    CompileError::new(
+                        "RVV values must remain in virtual registers; frame spills are unsupported",
+                    )
+                })
+            };
+        let operand = |cx: &mut Self, index: usize| -> Result<MachineReg, CompileError> {
+            let argument = args.get(index).ok_or_else(|| {
+                CompileError::new(format!("malformed RVV intrinsic '{name}' argument list"))
+            })?;
+            let ty = cx.operand_type(argument)?;
+            cx.lower_operand(argument, ty)
+        };
+        let configure_vl = |cx: &mut Self, vl: MachineReg, dst: MachineReg| {
+            cx.inst(
+                MachineOpcode::Rv(RvOpcode::Vsetvli),
+                vec![
+                    reg(dst),
+                    reg(vl),
+                    MachineOperand::imm(sew),
+                    MachineOperand::imm(1),
+                    MachineOperand::imm(1),
+                    MachineOperand::imm(1),
+                ],
+            );
+        };
+
+        match intrinsic {
+            VectorIntrinsic::SetVl { .. } => {
+                require_arity(1)?;
+                let destination = destination.ok_or_else(|| {
+                    CompileError::new("RVV vsetvl intrinsic requires a scalar destination")
+                })?;
+                let destination_ty = self.place_type(destination)?;
+                if !matches!(destination_ty, MirType::I32 | MirType::CInteger(_)) {
+                    return Err(CompileError::new(
+                        "RVV vsetvl destination must be an integer scalar",
+                    ));
+                }
+                let dst = self.place_vreg(destination).unwrap_or_else(|| {
+                    self.temp(RegClass::Int, Some(destination_ty), "rvv_vl_result")
+                });
+                let avl = operand(self, 0)?;
+                configure_vl(self, avl, MachineReg::virt(dst));
+                if self.place_vreg(destination).is_none() {
+                    self.store_place(destination, MachineReg::virt(dst), destination_ty)?;
+                }
+            }
+            VectorIntrinsic::Load { ty } => {
+                require_arity(2)?;
+                let dst = destination_vreg(self, vector_ty)?;
+                let address = operand(self, 0)?;
+                let vl = operand(self, 1)?;
+                configure_vl(self, vl, MachineReg::phys(ZERO));
+                let opcode = match ty {
+                    crate::hir::tree::RvvVectorType::I8M1 => RvOpcode::Vle8V,
+                    crate::hir::tree::RvvVectorType::I16M1 => RvOpcode::Vle16V,
+                    crate::hir::tree::RvvVectorType::I32M1 => RvOpcode::Vle32V,
+                    crate::hir::tree::RvvVectorType::I64M1 => RvOpcode::Vle64V,
+                };
+                self.inst(
+                    MachineOpcode::Rv(opcode),
+                    vec![reg(MachineReg::virt(dst)), reg(address)],
+                );
+            }
+            VectorIntrinsic::Store { ty } => {
+                require_arity(3)?;
+                if destination.is_some() {
+                    return Err(CompileError::new(
+                        "RVV store intrinsic must not have a destination",
+                    ));
+                }
+                let address = operand(self, 0)?;
+                let value = operand(self, 1)?;
+                let vl = operand(self, 2)?;
+                configure_vl(self, vl, MachineReg::phys(ZERO));
+                let opcode = match ty {
+                    crate::hir::tree::RvvVectorType::I8M1 => RvOpcode::Vse8V,
+                    crate::hir::tree::RvvVectorType::I16M1 => RvOpcode::Vse16V,
+                    crate::hir::tree::RvvVectorType::I32M1 => RvOpcode::Vse32V,
+                    crate::hir::tree::RvvVectorType::I64M1 => RvOpcode::Vse64V,
+                };
+                self.inst(MachineOpcode::Rv(opcode), vec![reg(value), reg(address)]);
+            }
+            VectorIntrinsic::MaskedStore { ty } => {
+                require_arity(4)?;
+                if destination.is_some() {
+                    return Err(CompileError::new(
+                        "RVV masked store intrinsic must not have a destination",
+                    ));
+                }
+                let mask = operand(self, 0)?;
+                let address = operand(self, 1)?;
+                let value = operand(self, 2)?;
+                let vl = operand(self, 3)?;
+                configure_vl(self, vl, MachineReg::phys(ZERO));
+                let opcode = match ty {
+                    crate::hir::tree::RvvVectorType::I8M1 => RvOpcode::Vse8VMasked,
+                    crate::hir::tree::RvvVectorType::I16M1 => RvOpcode::Vse16VMasked,
+                    crate::hir::tree::RvvVectorType::I32M1 => RvOpcode::Vse32VMasked,
+                    crate::hir::tree::RvvVectorType::I64M1 => RvOpcode::Vse64VMasked,
+                };
+                self.inst(
+                    MachineOpcode::Rv(opcode),
+                    vec![reg(value), reg(address), reg(mask)],
+                );
+            }
+            VectorIntrinsic::Splat { .. } => {
+                require_arity(2)?;
+                let dst = destination_vreg(self, vector_ty)?;
+                let scalar = operand(self, 0)?;
+                let vl = operand(self, 1)?;
+                configure_vl(self, vl, MachineReg::phys(ZERO));
+                self.inst(
+                    MachineOpcode::Rv(RvOpcode::VmvVx),
+                    vec![reg(MachineReg::virt(dst)), reg(scalar)],
+                );
+            }
+            VectorIntrinsic::Binary { op, .. } => {
+                require_arity(3)?;
+                let dst = destination_vreg(self, vector_ty)?;
+                let lhs = operand(self, 0)?;
+                let rhs = operand(self, 1)?;
+                let vl = operand(self, 2)?;
+                configure_vl(self, vl, MachineReg::phys(ZERO));
+                let opcode = match op {
+                    VectorBinaryOp::Add => RvOpcode::VaddVv,
+                    VectorBinaryOp::Sub => RvOpcode::VsubVv,
+                    VectorBinaryOp::Mul => RvOpcode::VmulVv,
+                    VectorBinaryOp::BitAnd => RvOpcode::VandVv,
+                    VectorBinaryOp::BitOr => RvOpcode::VorVv,
+                    VectorBinaryOp::BitXor => RvOpcode::VxorVv,
+                };
+                self.inst(
+                    MachineOpcode::Rv(opcode),
+                    vec![reg(MachineReg::virt(dst)), reg(lhs), reg(rhs)],
+                );
+            }
+            VectorIntrinsic::Compare { op, .. } => {
+                require_arity(3)?;
+                let dst = destination_vreg(self, mask_ty)?;
+                let lhs = operand(self, 0)?;
+                let rhs = operand(self, 1)?;
+                let vl = operand(self, 2)?;
+                configure_vl(self, vl, MachineReg::phys(ZERO));
+                let opcode = match op {
+                    VectorCompareOp::Equal => RvOpcode::VmseqVv,
+                };
+                self.inst(
+                    MachineOpcode::Rv(opcode),
+                    vec![reg(MachineReg::virt(dst)), reg(lhs), reg(rhs)],
+                );
+            }
+        }
+        Ok(true)
+    }
+
     fn stage_call_args(
         &mut self,
         args: &[LirOperand],
@@ -879,12 +1102,14 @@ impl<'a> LowerContext<'a> {
             MirType::F32 | MirType::Pointer { .. } => value,
             MirType::I32 | MirType::CInteger(_) => self.extend_scalar_for_abi(value, ty, abi),
             MirType::Void => return,
+            MirType::Vector(_) | MirType::Mask(_) => return,
         };
         self.inst(
             MachineOpcode::Rv(match ty {
                 MirType::F32 => RvOpcode::Fsw,
                 MirType::I32 | MirType::CInteger(_) | MirType::Pointer { .. } => RvOpcode::Sd,
                 MirType::Void => return,
+                MirType::Vector(_) | MirType::Mask(_) => return,
             }),
             vec![
                 reg(value),
@@ -983,7 +1208,12 @@ impl<'a> LowerContext<'a> {
             MirType::CInteger(kind) => {
                 self.normalize_integer_value(value, ScalarType::CInteger(kind))
             }
-            MirType::Void | MirType::I32 | MirType::F32 | MirType::Pointer { .. } => value,
+            MirType::Void
+            | MirType::I32
+            | MirType::F32
+            | MirType::Pointer { .. }
+            | MirType::Vector(_)
+            | MirType::Mask(_) => value,
         }
     }
 
@@ -1946,6 +2176,7 @@ impl<'a> LowerContext<'a> {
                 MachineReg::virt(dst)
             }
             MirType::Void => MachineReg::phys(ZERO),
+            MirType::Vector(_) | MirType::Mask(_) => MachineReg::phys(ZERO),
         }
     }
 
@@ -1961,6 +2192,7 @@ impl<'a> LowerContext<'a> {
             }
             MirType::I32 | MirType::CInteger(_) | MirType::Pointer { .. } => MachineReg::phys(ZERO),
             MirType::Void => MachineReg::phys(ZERO),
+            MirType::Vector(_) | MirType::Mask(_) => MachineReg::phys(ZERO),
         }
     }
 
@@ -2229,6 +2461,7 @@ impl<'a> LowerContext<'a> {
             MirType::Pointer { .. } => RvOpcode::Ld,
             MirType::F32 => RvOpcode::Flw,
             MirType::Void => return MachineReg::phys(ZERO),
+            MirType::Vector(_) | MirType::Mask(_) => return MachineReg::phys(ZERO),
         };
         self.inst(
             MachineOpcode::Rv(opcode),
@@ -2252,6 +2485,7 @@ impl<'a> LowerContext<'a> {
             MirType::Pointer { .. } => RvOpcode::Sd,
             MirType::F32 => RvOpcode::Fsw,
             MirType::Void => return,
+            MirType::Vector(_) | MirType::Mask(_) => return,
         };
         self.inst(
             MachineOpcode::Rv(opcode),
@@ -2508,6 +2742,7 @@ fn reg_class_for_type(ty: MirType) -> Option<RegClass> {
         MirType::I32 | MirType::CInteger(_) | MirType::Pointer { .. } => Some(RegClass::Int),
         MirType::F32 => Some(RegClass::Float),
         MirType::Void => None,
+        MirType::Vector(_) | MirType::Mask(_) => Some(RegClass::Int),
     }
 }
 

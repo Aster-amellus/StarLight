@@ -401,7 +401,7 @@ impl<'a> FunctionLowerer<'a> {
             let decl = self.ssa_value(value)?;
             statements.push(LirStatement::Assign {
                 place: LirPlace::VReg(vreg),
-                rvalue: LirRvalue::Use(LirOperand::Const(zero_value(decl.ty))),
+                rvalue: LirRvalue::Use(LirOperand::Const(zero_value(decl.ty)?)),
             });
         }
         let entry = self.map_block(self.ssa_function.entry)?;
@@ -581,10 +581,13 @@ fn phi_copy_statement(dst: VRegId, src: VRegId) -> LirStatement {
     }
 }
 
-fn zero_value(ty: MirType) -> ConstValue {
+fn zero_value(ty: MirType) -> Result<ConstValue, CompileError> {
     match ty {
-        MirType::F32 => ConstValue::F32(0.0f32.to_bits()),
-        MirType::CInteger(kind) => ConstValue::zero(crate::hir::ScalarType::CInteger(kind)),
-        MirType::Void | MirType::I32 | MirType::Pointer { .. } => ConstValue::I32(0),
+        MirType::F32 => Ok(ConstValue::F32(0.0f32.to_bits())),
+        MirType::CInteger(kind) => Ok(ConstValue::zero(crate::hir::ScalarType::CInteger(kind))),
+        MirType::Void | MirType::I32 | MirType::Pointer { .. } => Ok(ConstValue::I32(0)),
+        MirType::Vector(_) | MirType::Mask(_) => Err(CompileError::new(
+            "vector and predicate values must be defined before use",
+        )),
     }
 }

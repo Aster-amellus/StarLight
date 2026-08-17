@@ -12,7 +12,7 @@ use crate::frontend::lexer::{Lexer, Token, TokenKind};
 use crate::frontend::type_spec::{
     ExecutableTypeSpec, TypeAliasBinding, TypeFeature, TypeFeatureSet, validate_type_configuration,
 };
-use crate::hir::types::{CIntegerKind, IntSign};
+use crate::hir::types::{CIntegerKind, IntSign, RVV_BUILTIN_TYPE_NAMES};
 
 use std::collections::BTreeMap;
 
@@ -43,7 +43,11 @@ enum CommonCTagKind {
     Enum,
 }
 
-fn mark_reserved_type_alias_tokens(tokens: &mut [Token], type_spec: &ExecutableTypeSpec) {
+fn mark_reserved_type_alias_tokens(
+    tokens: &mut [Token],
+    type_spec: &ExecutableTypeSpec,
+    type_features: TypeFeatureSet,
+) {
     for token in tokens {
         let TokenKind::Ident(name) = &token.kind else {
             continue;
@@ -51,6 +55,8 @@ fn mark_reserved_type_alias_tokens(tokens: &mut [Token], type_spec: &ExecutableT
         if type_spec
             .alias(name)
             .is_some_and(|alias| alias.binding() == TypeAliasBinding::Reserved)
+            || (type_features.contains(TypeFeature::RvvVectorIntrinsics)
+                && RVV_BUILTIN_TYPE_NAMES.contains(&name.as_str()))
         {
             token.kind = TokenKind::ReservedTypeAlias(name.clone());
         }
@@ -101,8 +107,13 @@ impl Parser {
         for alias in type_spec.aliases() {
             ordinary_scopes[0].insert(alias.name().to_string(), OrdinaryName::Typedef);
         }
+        if type_features.contains(TypeFeature::RvvVectorIntrinsics) {
+            for name in RVV_BUILTIN_TYPE_NAMES {
+                ordinary_scopes[0].insert((*name).to_string(), OrdinaryName::Typedef);
+            }
+        }
         let mut tokens = Lexer::new_with_profile(source, profile).tokenize()?;
-        mark_reserved_type_alias_tokens(&mut tokens, &type_spec);
+        mark_reserved_type_alias_tokens(&mut tokens, &type_spec, type_features);
         Ok(Self {
             tokens,
             pos: 0,
@@ -1106,7 +1117,10 @@ impl Parser {
                     .common_c_features
                     .contains(CommonCFeature::FunctionPointers)
                 || self.type_features.contains(TypeFeature::Aliases)
-                || self.type_features.contains(TypeFeature::ScalarIntegers))
+                || self.type_features.contains(TypeFeature::ScalarIntegers)
+                || self
+                    .type_features
+                    .contains(TypeFeature::RvvVectorIntrinsics))
     }
 
     fn current_token_is_c_integer_specifier(&self) -> bool {
@@ -1700,6 +1714,10 @@ impl Parser {
         self.type_spec
             .alias(name)
             .is_some_and(|alias| alias.binding() == TypeAliasBinding::Reserved)
+            || (self
+                .type_features
+                .contains(TypeFeature::RvvVectorIntrinsics)
+                && RVV_BUILTIN_TYPE_NAMES.contains(&name))
     }
 
     fn is_typedef_name(&self, name: &str) -> bool {

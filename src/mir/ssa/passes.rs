@@ -572,7 +572,9 @@ fn initial_zero_sccp_value(ty: &MirType) -> SccpValue {
             SccpValue::Const(ConstValue::zero(crate::hir::ScalarType::CInteger(*kind)))
         }
         MirType::F32 => SccpValue::Const(ConstValue::F32(0.0f32.to_bits())),
-        MirType::Void | MirType::Pointer { .. } => SccpValue::Overdefined,
+        MirType::Void | MirType::Pointer { .. } | MirType::Vector(_) | MirType::Mask(_) => {
+            SccpValue::Overdefined
+        }
     }
 }
 

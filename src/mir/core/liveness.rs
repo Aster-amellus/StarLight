@@ -618,6 +618,7 @@ fn live_pressure(function: &MirFunction, live: &HashSet<LocalId>) -> RegisterPre
                 pressure.integer += 1
             }
             Some(MirType::F32) => pressure.float += 1,
+            Some(MirType::Vector(_) | MirType::Mask(_)) => pressure.integer += 1,
             Some(MirType::Void) | None => {}
         }
     }

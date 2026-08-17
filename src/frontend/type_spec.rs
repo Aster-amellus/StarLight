@@ -322,15 +322,21 @@ const FIELD_MAPPINGS: &[TypeSpecFieldMapping] = &[
 pub enum TypeFeature {
     Aliases,
     ScalarIntegers,
+    RvvVectorIntrinsics,
 }
 
 impl TypeFeature {
-    const ALL: [Self; 2] = [Self::Aliases, Self::ScalarIntegers];
+    const ALL: [Self; 3] = [
+        Self::Aliases,
+        Self::ScalarIntegers,
+        Self::RvvVectorIntrinsics,
+    ];
 
     const fn bit(self) -> u8 {
         match self {
             Self::Aliases => 1 << 0,
             Self::ScalarIntegers => 1 << 1,
+            Self::RvvVectorIntrinsics => 1 << 2,
         }
     }
 
@@ -338,6 +344,7 @@ impl TypeFeature {
         match self {
             Self::Aliases => "aliases",
             Self::ScalarIntegers => "scalar-integers",
+            Self::RvvVectorIntrinsics => "rvv-vector-intrinsics",
         }
     }
 }
@@ -976,20 +983,25 @@ mod tests {
         );
         assert!(TypeFeatureSet::empty().is_empty());
         assert_eq!(
-            "aliases,scalar-integers".parse::<TypeFeatureSet>(),
+            "aliases,scalar-integers,rvv-vector-intrinsics".parse::<TypeFeatureSet>(),
             Ok(TypeFeatureSet::all_supported())
         );
         assert_eq!(
             TypeFeatureSet::all_supported().to_string(),
-            "aliases,scalar-integers"
+            "aliases,scalar-integers,rvv-vector-intrinsics"
         );
         assert!(!TypeFeatureSet::all_supported().is_empty());
         assert_eq!(
             TypeFeatureSet::all_supported().list(),
-            vec![TypeFeature::Aliases, TypeFeature::ScalarIntegers]
+            vec![
+                TypeFeature::Aliases,
+                TypeFeature::ScalarIntegers,
+                TypeFeature::RvvVectorIntrinsics
+            ]
         );
         assert!(TypeFeatureSet::all_supported().contains(TypeFeature::Aliases));
         assert!(TypeFeatureSet::all_supported().contains(TypeFeature::ScalarIntegers));
+        assert!(TypeFeatureSet::all_supported().contains(TypeFeature::RvvVectorIntrinsics));
         assert_eq!(
             "aliases,aliases".parse::<TypeFeatureSet>(),
             Err(TypeFeatureParseError::DuplicateFeature {

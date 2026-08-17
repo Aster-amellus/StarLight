@@ -643,6 +643,7 @@ fn match_pointwise_candidate_for_factor(
                 private_pressure.integer += 1
             }
             Some(MirType::F32) => private_pressure.float += 1,
+            Some(MirType::Vector(_) | MirType::Mask(_)) => return Err(Reject::ScalarShape),
             Some(MirType::Void) | None => return Err(Reject::ScalarShape),
         }
     }

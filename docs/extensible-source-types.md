@@ -34,9 +34,10 @@ cannot install parser code or an arbitrary grammar.
 ## Configuration gates
 
 Language profile, existing CommonC features, and extensible type features are
-independent gates. Enabling one never implicitly enables another. The initial
-type feature is configured aliases. Later scalar-format, vector-syntax, and
-scalable-vector gates are added only with their complete semantic path.
+independent gates. Enabling one never implicitly enables another. Configured
+aliases, scalar integers, and the explicit RVV intrinsic subset have separate
+gates. Later scalar formats and vector families are added only with their
+complete semantic path.
 
 The default configuration remains SysY2022 with no CommonC or extensible type
 features. A non-empty type descriptor under that default must fail before
@@ -105,3 +106,36 @@ unknown JSON fields are validation errors.
 Each milestone keeps all earlier defaults and regressions green. A gate is not
 enabled publicly until its positive execution cases and unsupported-target
 negative cases both pass.
+
+## Executable T4 subset
+
+The public T4 slice intentionally fixes only the source surface, not the runtime
+vector width:
+
+- source spelling: `vint8m1_t`, `vint16m1_t`, `vint32m1_t`, `vint64m1_t`, the
+  corresponding `vbool8_t` through `vbool64_t` predicates, and their typed
+  `__riscv_*` intrinsics;
+- canonical identity: scalable `<vscale x 16 x i8>`, `<vscale x 8 x i16>`,
+  `<vscale x 4 x i32>`, and `<vscale x 2 x i64>`, with matching scalable
+  predicates;
+- target contract: RVV 1.0, SEW 8, 16, 32, or 64, LMUL 1, explicit active VL;
+- operations: set-VL, unit-stride load/store, broadcast, add/subtract/multiply,
+  bitwise AND/OR/XOR, equality comparison, and masked store;
+- execution: the same O0 or O1 output must run with any target VLEN admitted by
+  the selected executable target;
+- failure policy: unsupported explicit operations are compile errors and never
+  use automatic-vectorization scalar fallback.
+
+HIR owns the target-independent vector element and scalable shape. Intrinsic
+names are resolved into typed HIR nodes, lowered through MIR/SSA/LIR as
+side-effecting intrinsic calls, checked by the same RVV capability adapter used
+by automatic vectorization, and selected into Machine RVV instructions. This
+keeps a later syntax change local to parsing and HIR construction: the backend
+continues to consume the canonical type and intrinsic identity.
+
+Scalable vectors and predicates are sizeless objects. The current subset
+therefore permits them only as initialized, promotable local SSA values. Static
+storage, arrays, record members, taking their address, function ABI
+parameters/returns, and spilling are rejected before emission. A comparison
+result remains in the predicate register class and may be consumed by a masked
+store; it is not implicitly convertible to an integer or vector value.
