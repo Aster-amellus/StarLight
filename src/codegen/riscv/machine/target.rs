@@ -125,7 +125,10 @@ pub const INT_ALLOCATABLE_GREEDY: [PhysReg; 25] = [
     T4, T5,
 ];
 
-pub const FLOAT_ALLOCATABLE_GREEDY: [PhysReg; 32] = ALL_FLOAT_REGS;
+pub const FLOAT_ALLOCATABLE_GREEDY: [PhysReg; 31] = [
+    FT0, FT1, FT2, FT3, FT4, FT5, FT6, FT7, FS0, FS1, FA0, FA1, FA2, FA3, FA4, FA5, FA6, FA7, FS2,
+    FS3, FS4, FS5, FS6, FS7, FS8, FS9, FS10, FS11, FT8, FT9, FT10,
+];
 
 pub const ALL_VECTOR_REGS: [PhysReg; 32] = [
     V0, V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20,
@@ -185,6 +188,7 @@ impl Rv64GcTarget {
         match reg.bank() {
             MachineRegBank::Scalar => {
                 matches!(reg.name(), "zero" | "sp" | "gp" | "tp" | "t6")
+                    || reg == FT11
                     || (self.use_frame_pointer && reg == S0)
             }
             MachineRegBank::Vector | MachineRegBank::Mask => !self.enable_vector,

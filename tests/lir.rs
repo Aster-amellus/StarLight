@@ -1743,6 +1743,7 @@ fn vreg_ty(name: &str, ty: MirType) -> VRegDecl {
         ty,
         kind: LocalKind::Temp,
         source: None,
+        memory_object: None,
     }
 }
 

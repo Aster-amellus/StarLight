@@ -298,6 +298,62 @@ with the `*_with_config` APIs when compiling the CommonC compatibility profile;
 the same config-aware path is available for HIR, MIR, SSA, LIR, and assembly
 outputs.
 
+Machine modulo scheduling is also opt-in and requires `-O1`/`optimize: true`.
+The default configuration emits the
+existing scalar loop because RV64GC ISA support alone does not determine a
+processor's latency, issue width, or execution-unit capacity. A calibrated
+caller can enable the correctness-first scheduler through
+`CompilerConfig::with_modulo_scheduler`:
+
+```rust
+use starlight_compiler::{
+    CompilerConfig, RiscvInstructionTiming, RiscvModuloSchedulerConfig,
+    RiscvSchedResource,
+};
+use starlight_compiler::codegen::riscv::machine::{MachineOpcode, RvOpcode};
+
+let config = CompilerConfig::new()
+    .with_optimize(true)
+    .with_modulo_scheduler(
+        RiscvModuloSchedulerConfig::enabled(2, 2, 1)
+            .with_max_search_states(100_000)
+            .with_opcode_timing(
+                MachineOpcode::Rv(RvOpcode::Lw),
+                RiscvInstructionTiming::single_resource(
+                    3,
+                    1,
+                    RiscvSchedResource::LoadStore,
+                    1,
+                ),
+            ),
+    );
+```
+
+The pass accepts only strictly proven zero-based, unit-step signed-i32 counted
+natural loops. A loop body may span a single-entry chain of basic blocks;
+unconditional block boundaries are linearized into one iteration DAG. Pure,
+total integer conditional reductions may enter that DAG after MIR
+if-conversion. A condition that still needs two machine CFG successors remains
+on the scalar path because scalar RV64GC has no general predication.
+
+An entry-tested `if (iv == constant) break` whose break edge reaches the same
+final loop exit is normalized to the exact effective bound
+`min(original_bound, constant)` before scheduling. Other data-dependent breaks,
+distinct cleanup exits, calls, volatile/atomic effects, unmodeled opcodes, and
+unproved CFG shapes fail closed. The generated CFG keeps a short-trip scalar
+path and restores scalar live-outs from the final drained register bank.
+
+SSA pointer provenance is carried through LIR and Machine instructions as a
+known frame/global object or unknown. Accesses to two different known objects
+are no-alias; unknown or same-object accesses retain conservative dependence
+edges. Placement uses recurrence-aware Swing ordering (SCC, ASAP/ALAP,
+mobility, and forward/backward placement), with the bounded exact search kept
+as a small-DAG fallback. Up to four verified schedules are expanded on
+isolated clones, passed through the real GreedyRA/frame pipeline, and selected
+by a stable spill/reload/split/save/frame/post-RA score. If no candidate is no
+worse than the scalar allocation boundary, the pass rolls back. SIMD/RVV
+instructions remain scheduling boundaries in this version.
+
 RISC-V vector emission is explicit and defaults to the existing scalar
 `RV64GC` path. Library callers select a built-in descriptor with
 `CompilerConfig::with_builtin_target(BuiltinProfile::Rvv10Fixed { ... })` or

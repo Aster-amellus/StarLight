@@ -56,17 +56,25 @@ struct ControlRecurrence {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CountedMachineLoop {
+    pub(super) header: MachineBlockId,
+    pub(super) loop_block: MachineBlockId,
+    pub(super) latch_block: MachineBlockId,
+    pub(super) preheader: MachineBlockId,
+    pub(super) exit: MachineBlockId,
+    pub(super) preheader_guard: InstLocation,
+    pub(super) bottom_branch: InstLocation,
+    pub(super) iv_init: InstLocation,
+    pub(super) iv_update: InstLocation,
+    pub(super) iv_latch: InstLocation,
+    pub(super) iv: MachineVRegId,
+    pub(super) bound: MachineVRegId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LoopCursorCandidate {
-    loop_block: MachineBlockId,
-    preheader: MachineBlockId,
-    preheader_guard: InstLocation,
-    bottom_branch: InstLocation,
-    iv_init: InstLocation,
-    iv_update: InstLocation,
-    iv_latch: InstLocation,
-    iv: MachineVRegId,
+    counted: CountedMachineLoop,
     cursor: CursorRecurrence,
-    bound: MachineVRegId,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,7 +144,7 @@ fn eliminate_machine_loop_control_iv_impl(
                 candidate,
             );
 
-        let pressure_blocks = [candidate.preheader, candidate.loop_block];
+        let pressure_blocks = [candidate.counted.preheader, candidate.counted.loop_block];
         if !rewrite_under_pressure_limit(
             function,
             &pressure_blocks,
@@ -165,17 +173,17 @@ fn same_positive_outer_domain(
     candidate: LoopCursorCandidate,
 ) -> bool {
     loop_info.loops().iter().any(|outer| {
-        outer.header != candidate.loop_block
-            && outer.blocks.contains(&candidate.preheader)
-            && outer.blocks.contains(&candidate.loop_block)
+        outer.header != candidate.counted.loop_block
+            && outer.blocks.contains(&candidate.counted.preheader)
+            && outer.blocks.contains(&candidate.counted.loop_block)
             && entered_zero_based_domain_proves_positive_bound(
                 function,
                 loop_info,
                 predecessors,
                 summaries,
                 outer,
-                candidate.preheader,
-                candidate.bound,
+                candidate.counted.preheader,
+                candidate.counted.bound,
             )
     })
 }
@@ -355,86 +363,7 @@ fn find_candidate(
     summaries: &BTreeMap<u32, VRegSummary>,
     loop_block: MachineBlockId,
 ) -> Result<LoopCursorCandidate, Reject> {
-    let loop_data = function.blocks.get(loop_block).ok_or(Reject::Cfg)?;
-    if loop_data.insts.iter().any(MachineInst::is_call) {
-        return Err(Reject::Call);
-    }
-    let [bottom_branch_index, exit_jump_index] = tail_indices(loop_data).ok_or(Reject::Cfg)?;
-    let (iv, bound, branch_target) =
-        parse_signed_less_branch(&loop_data.insts[bottom_branch_index]).ok_or(Reject::Control)?;
-    if branch_target != loop_block {
-        return Err(Reject::Control);
-    }
-    let exit = parse_zero_jump(&loop_data.insts[exit_jump_index]).ok_or(Reject::Cfg)?;
-    if loop_data
-        .insts
-        .iter()
-        .filter(|inst| inst.is_branch())
-        .count()
-        != 2
-        || !loop_data.has_explicit_successors(&[loop_block, exit])
-    {
-        return Err(Reject::Cfg);
-    }
-
-    let preheader = exactly_one(
-        predecessors
-            .get(&loop_block)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(|predecessor| *predecessor != loop_block),
-    )
-    .ok_or(Reject::Cfg)?;
-    let preheader_data = function.blocks.get(preheader).ok_or(Reject::Cfg)?;
-    if preheader_data.insts.iter().any(MachineInst::is_call) {
-        return Err(Reject::Call);
-    }
-    let [guard_index, preheader_jump_index] = tail_indices(preheader_data).ok_or(Reject::Cfg)?;
-    let (guard_iv, guard_bound, guard_exit) =
-        parse_signed_greater_equal_branch(&preheader_data.insts[guard_index])
-            .ok_or(Reject::Control)?;
-    if guard_iv != iv
-        || guard_bound != bound
-        || guard_exit != exit
-        || parse_zero_jump(&preheader_data.insts[preheader_jump_index]) != Some(loop_block)
-        || preheader_data
-            .insts
-            .iter()
-            .filter(|inst| inst.is_branch())
-            .count()
-            != 2
-    {
-        return Err(Reject::Control);
-    }
-    let preheader_guard = InstLocation {
-        block: preheader,
-        index: guard_index,
-    };
-    let bottom_branch = InstLocation {
-        block: loop_block,
-        index: bottom_branch_index,
-    };
-
-    if vreg_type(function, iv) != Some(MirType::I32)
-        || vreg_type(function, bound) != Some(MirType::I32)
-        || summaries
-            .get(&bound.raw())
-            .is_some_and(|summary| summary.defs.iter().any(|def| def.block == loop_block))
-    {
-        return Err(Reject::Control);
-    }
-
-    let control = find_control_recurrence(
-        function,
-        predecessors,
-        summaries,
-        loop_block,
-        loop_block,
-        preheader_guard,
-        bottom_branch,
-        iv,
-    )?;
+    let counted = find_counted_machine_loop(function, predecessors, summaries, loop_block)?;
 
     let mut cursors_by_step = BTreeMap::<i64, Vec<CursorRecurrence>>::new();
     for (cursor, _) in function.vregs.iter() {
@@ -445,10 +374,10 @@ fn find_candidate(
             function,
             predecessors,
             summaries,
-            loop_block,
-            loop_block,
-            preheader_guard,
-            bottom_branch,
+            counted.header,
+            counted.loop_block,
+            counted.preheader_guard,
+            counted.bottom_branch,
             cursor,
         ) else {
             continue;
@@ -475,20 +404,193 @@ fn find_candidate(
     let max_displacement = (i32::MAX as u64)
         .checked_mul(cursor.step as u64)
         .ok_or(Reject::AddressSafety)?;
-    if max_displacement >= u64::MAX {
+    if max_displacement == u64::MAX {
         return Err(Reject::AddressSafety);
     }
 
-    Ok(LoopCursorCandidate {
-        loop_block,
+    Ok(LoopCursorCandidate { counted, cursor })
+}
+
+pub(super) fn analyze_counted_machine_loop_region(
+    function: &MachineFunction,
+    natural: &MachineNaturalLoop,
+    allowed_extra_iv_uses: &[InstLocation],
+) -> Option<CountedMachineLoop> {
+    let predecessors = function.explicit_predecessors();
+    let summaries = summarize_vregs(function);
+    find_counted_machine_loop_region(
+        function,
+        &predecessors,
+        &summaries,
+        natural,
+        allowed_extra_iv_uses,
+    )
+    .ok()
+}
+
+fn find_counted_machine_loop(
+    function: &MachineFunction,
+    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
+    summaries: &BTreeMap<u32, VRegSummary>,
+    loop_block: MachineBlockId,
+) -> Result<CountedMachineLoop, Reject> {
+    let preheader = exactly_one(
+        predecessors
+            .get(&loop_block)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|predecessor| *predecessor != loop_block),
+    )
+    .ok_or(Reject::Cfg)?;
+    let natural = MachineNaturalLoop {
+        header: loop_block,
+        latches: vec![loop_block],
+        blocks: BTreeSet::from([loop_block]),
+        preheader: Some(preheader),
+        nesting_depth: 1,
+    };
+    find_counted_machine_loop_region(function, predecessors, summaries, &natural, &[])
+}
+
+fn find_counted_machine_loop_region(
+    function: &MachineFunction,
+    predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
+    summaries: &BTreeMap<u32, VRegSummary>,
+    natural: &MachineNaturalLoop,
+    allowed_extra_iv_uses: &[InstLocation],
+) -> Result<CountedMachineLoop, Reject> {
+    let [latch_block] = natural.latches.as_slice() else {
+        return Err(Reject::Cfg);
+    };
+    let preheader = natural.preheader.ok_or(Reject::Cfg)?;
+    if !natural.blocks.contains(&natural.header) || !natural.blocks.contains(latch_block) {
+        return Err(Reject::Cfg);
+    }
+    let actual_preheader = exactly_one(
+        predecessors
+            .get(&natural.header)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|predecessor| !natural.blocks.contains(predecessor)),
+    )
+    .ok_or(Reject::Cfg)?;
+    if actual_preheader != preheader {
+        return Err(Reject::Cfg);
+    }
+    if natural
+        .blocks
+        .iter()
+        .any(|block| function.blocks.get(*block).is_none())
+    {
+        return Err(Reject::Cfg);
+    }
+    function.blocks.get(natural.header).ok_or(Reject::Cfg)?;
+    let latch_data = function.blocks.get(*latch_block).ok_or(Reject::Cfg)?;
+    let preheader_data = function.blocks.get(preheader).ok_or(Reject::Cfg)?;
+    if preheader_data.insts.iter().any(MachineInst::is_call)
+        || natural.blocks.iter().any(|block| {
+            function
+                .blocks
+                .get(*block)
+                .is_none_or(|data| data.insts.iter().any(MachineInst::is_call))
+        })
+    {
+        return Err(Reject::Call);
+    }
+    let [guard_index, preheader_jump_index] = tail_indices(preheader_data).ok_or(Reject::Cfg)?;
+    let (guard_iv, guard_bound, guard_exit) =
+        parse_signed_greater_equal_branch(&preheader_data.insts[guard_index])
+            .ok_or(Reject::Control)?;
+    let [bottom_branch_index, exit_jump_index] = tail_indices(latch_data).ok_or(Reject::Cfg)?;
+    let (iv, bound, branch_target) =
+        parse_signed_less_branch(&latch_data.insts[bottom_branch_index]).ok_or(Reject::Control)?;
+    if branch_target != natural.header {
+        return Err(Reject::Control);
+    }
+    let exit = parse_zero_jump(&latch_data.insts[exit_jump_index]).ok_or(Reject::Cfg)?;
+    if natural.blocks.contains(&exit)
+        || natural.blocks.iter().any(|block| {
+            function.blocks.get(*block).is_some_and(|data| {
+                data.explicit_successors()
+                    .into_iter()
+                    .any(|successor| !natural.blocks.contains(&successor) && successor != exit)
+            })
+        })
+    {
+        return Err(Reject::Cfg);
+    }
+    if guard_iv != iv
+        || guard_bound != bound
+        || guard_exit != exit
+        || parse_zero_jump(&preheader_data.insts[preheader_jump_index]) != Some(natural.header)
+        || preheader_data
+            .insts
+            .iter()
+            .filter(|inst| inst.is_branch())
+            .count()
+            != 2
+        || latch_data
+            .insts
+            .iter()
+            .filter(|inst| inst.is_branch())
+            .count()
+            != 2
+        || !preheader_data.has_explicit_successors(&[natural.header, exit])
+        || !latch_data.has_explicit_successors(&[natural.header, exit])
+    {
+        return Err(Reject::Control);
+    }
+    let preheader_guard = InstLocation {
+        block: preheader,
+        index: guard_index,
+    };
+    let bottom_branch = InstLocation {
+        block: *latch_block,
+        index: bottom_branch_index,
+    };
+
+    if vreg_type(function, iv) != Some(MirType::I32)
+        || vreg_type(function, bound) != Some(MirType::I32)
+        || summaries.get(&bound.raw()).is_some_and(|summary| {
+            summary
+                .defs
+                .iter()
+                .any(|def| natural.blocks.contains(&def.block))
+        })
+        || allowed_extra_iv_uses
+            .iter()
+            .any(|location| inst_at(function, *location).is_none())
+    {
+        return Err(Reject::Control);
+    }
+
+    let update_blocks = natural.blocks.iter().copied().collect::<BTreeSet<_>>();
+    let control = find_control_recurrence(
+        function,
+        predecessors,
+        summaries,
+        &update_blocks,
+        *latch_block,
+        preheader_guard,
+        bottom_branch,
+        iv,
+        allowed_extra_iv_uses,
+    )?;
+
+    Ok(CountedMachineLoop {
+        header: natural.header,
+        loop_block: natural.header,
+        latch_block: *latch_block,
         preheader,
+        exit,
         preheader_guard,
         bottom_branch,
         iv_init: control.init,
         iv_update: control.update,
         iv_latch: control.latch,
         iv: control.current,
-        cursor,
         bound,
     })
 }
@@ -526,11 +628,12 @@ fn find_control_recurrence(
     function: &MachineFunction,
     predecessors: &BTreeMap<MachineBlockId, Vec<MachineBlockId>>,
     summaries: &BTreeMap<u32, VRegSummary>,
-    update_block: MachineBlockId,
+    update_blocks: &BTreeSet<MachineBlockId>,
     latch_block: MachineBlockId,
     preheader_anchor: InstLocation,
     bottom_branch: InstLocation,
     iv: MachineVRegId,
+    allowed_extra_uses: &[InstLocation],
 ) -> Result<ControlRecurrence, Reject> {
     let iv_summary = summaries.get(&iv.raw()).ok_or(Reject::Init)?;
     let iv_latch = exactly_one(
@@ -550,7 +653,14 @@ fn find_control_recurrence(
         return Err(Reject::Control);
     };
     let iv_update = *iv_update;
-    let expected_iv_uses = BTreeSet::from([iv_update, preheader_anchor, bottom_branch]);
+    if allowed_extra_uses
+        .iter()
+        .any(|location| inst_at(function, *location).is_none())
+    {
+        return Err(Reject::Control);
+    }
+    let mut expected_iv_uses = BTreeSet::from([iv_update, preheader_anchor, bottom_branch]);
+    expected_iv_uses.extend(allowed_extra_uses.iter().copied());
     let expected_next_uses = BTreeSet::from([iv_latch]);
     let latch_defs = iv_summary
         .defs
@@ -560,7 +670,7 @@ fn find_control_recurrence(
         .collect::<Vec<_>>();
     if vreg_type(function, iv) != Some(MirType::I32)
         || vreg_type(function, next) != Some(MirType::I32)
-        || iv_update.block != update_block
+        || !update_blocks.contains(&iv_update.block)
         || (iv_update.block == bottom_branch.block && iv_update.index >= bottom_branch.index)
         || (iv_update.block == iv_latch.block && iv_update.index >= iv_latch.index)
         || parse_unit_i32_update_source(inst_at(function, iv_update).ok_or(Reject::Cfg)?, next)
@@ -666,14 +776,14 @@ fn rewrite_candidate(
     candidate: LoopCursorCandidate,
     entry_guard_redundant: bool,
 ) -> bool {
-    let dead_zero_source = inst_at(function, candidate.iv_init)
+    let dead_zero_source = inst_at(function, candidate.counted.iv_init)
         .and_then(parse_copy_destination_source)
-        .filter(|(destination, _)| *destination == candidate.iv)
+        .filter(|(destination, _)| *destination == candidate.counted.iv)
         .map(|(_, source)| source);
     let Some((end, end_setup)) = build_end_pointer(
         function,
         candidate.cursor.cursor,
-        candidate.bound,
+        candidate.counted.bound,
         candidate.cursor.step,
         "loop.end",
     ) else {
@@ -681,10 +791,13 @@ fn rewrite_candidate(
     };
 
     if !entry_guard_redundant {
-        let Some(preheader) = function.blocks.get_mut(candidate.preheader) else {
+        let Some(preheader) = function.blocks.get_mut(candidate.counted.preheader) else {
             return false;
         };
-        let Some(guard) = preheader.insts.get_mut(candidate.preheader_guard.index) else {
+        let Some(guard) = preheader
+            .insts
+            .get_mut(candidate.counted.preheader_guard.index)
+        else {
             return false;
         };
         let Some(lhs) = guard.operands.first_mut() else {
@@ -693,10 +806,13 @@ fn rewrite_candidate(
         *lhs = MachineOperand::reg(MachineReg::phys(ZERO));
     }
 
-    let Some(loop_data) = function.blocks.get_mut(candidate.loop_block) else {
+    let Some(loop_data) = function.blocks.get_mut(candidate.counted.loop_block) else {
         return false;
     };
-    let Some(branch) = loop_data.insts.get_mut(candidate.bottom_branch.index) else {
+    let Some(branch) = loop_data
+        .insts
+        .get_mut(candidate.counted.bottom_branch.index)
+    else {
         return false;
     };
     *branch = MachineInst::new(
@@ -704,12 +820,16 @@ fn rewrite_candidate(
         vec![
             MachineOperand::reg(MachineReg::virt(candidate.cursor.cursor)),
             MachineOperand::reg(MachineReg::virt(end)),
-            MachineOperand::block(candidate.loop_block),
+            MachineOperand::block(candidate.counted.loop_block),
         ],
     );
-    let mut dead_locations = vec![candidate.iv_update, candidate.iv_latch, candidate.iv_init];
+    let mut dead_locations = vec![
+        candidate.counted.iv_update,
+        candidate.counted.iv_latch,
+        candidate.counted.iv_init,
+    ];
     if entry_guard_redundant {
-        dead_locations.push(candidate.preheader_guard);
+        dead_locations.push(candidate.counted.preheader_guard);
     }
     if !remove_instruction_locations(function, &dead_locations) {
         return false;
@@ -722,7 +842,7 @@ fn rewrite_candidate(
     // replace one scalar `addiw` on every steady-state iteration. When an
     // enclosing exact counted domain proves the common bound positive, the
     // now-constant zero-trip branch is removed as well.
-    insert_before_first_branch(function, candidate.preheader, end_setup)
+    insert_before_first_branch(function, candidate.counted.preheader, end_setup)
 }
 
 fn build_end_pointer(

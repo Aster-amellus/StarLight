@@ -20,10 +20,11 @@ use super::machine::lower_lir_function_to_machine_with_maps;
 use super::machine::target::ZERO;
 use super::machine::{
     MachineBlockId, MachineFunction, MachineInst, MachineOpcode, MachineOperand, MachineReg,
-    MachineVRegId, PseudoOpcode, RegClass, RvOpcode, analyze_machine_liveness,
+    MachineVRegId, PseudoOpcode, RegClass, RiscvModuloSchedulerConfig, RvOpcode,
+    analyze_machine_liveness,
 };
 use super::vector_adapter::{Rvv10BackendAdapter, RvvBackendCapabilities, RvvBackendCapability};
-use super::{ProgramEmitError, emit_program_with_classified_lowerer};
+use super::{ProgramEmitError, emit_program_with_classified_lowerer_and_modulo_scheduler};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VectorEmitStats {
@@ -41,6 +42,11 @@ pub struct VectorEmitResult {
 pub(crate) enum VectorEmitAttempt {
     Emitted(VectorEmitResult),
     Rejected(VectorEmitStats),
+}
+
+pub(crate) struct VectorEmitOptions<'a> {
+    pub(crate) require_vector: bool,
+    pub(crate) modulo_scheduler: &'a RiscvModuloSchedulerConfig,
 }
 
 enum VectorPatchError {
@@ -116,6 +122,7 @@ pub fn emit_program_with_vector_plans_and_capabilities(
     slp_plans: &[VirFunctionPlan],
     require_vector: bool,
 ) -> Result<VectorEmitResult, CompileError> {
+    let modulo_scheduler = RiscvModuloSchedulerConfig::default();
     match try_emit_program_with_vector_plans_and_capabilities(
         program,
         options,
@@ -123,7 +130,10 @@ pub fn emit_program_with_vector_plans_and_capabilities(
         capabilities,
         plans,
         slp_plans,
-        require_vector,
+        VectorEmitOptions {
+            require_vector,
+            modulo_scheduler: &modulo_scheduler,
+        },
     )? {
         VectorEmitAttempt::Emitted(result) => Ok(result),
         VectorEmitAttempt::Rejected(stats) => Ok(VectorEmitResult {
@@ -140,7 +150,7 @@ pub(crate) fn try_emit_program_with_vector_plans_and_capabilities(
     capabilities: &RvvBackendCapabilities,
     plans: &[VectorLoweringPlan],
     slp_plans: &[VirFunctionPlan],
-    require_vector: bool,
+    emit_options: VectorEmitOptions<'_>,
 ) -> Result<VectorEmitAttempt, CompileError> {
     let mut stats = VectorEmitStats {
         candidates: plans.len() + slp_plans.len(),
@@ -149,7 +159,7 @@ pub(crate) fn try_emit_program_with_vector_plans_and_capabilities(
     };
 
     if plans.is_empty() && slp_plans.is_empty() {
-        if require_vector {
+        if emit_options.require_vector {
             return Err(CompileError::new(
                 "vector lowering required but no vector lowering plans were provided",
             ));
@@ -228,7 +238,7 @@ pub(crate) fn try_emit_program_with_vector_plans_and_capabilities(
         }
     }
 
-    if require_vector && staged_lowered == 0 {
+    if emit_options.require_vector && staged_lowered == 0 {
         return Err(CompileError::new(format!(
             "vector lowering required but no candidates were emitted: {}",
             rejection.unwrap_or_else(|| "all candidates rejected".to_string())
@@ -239,20 +249,25 @@ pub(crate) fn try_emit_program_with_vector_plans_and_capabilities(
         return Ok(VectorEmitAttempt::Rejected(stats));
     }
 
-    let vector_asm = emit_program_with_classified_lowerer(program, options, |program, function| {
-        if let Some(machine) = patched_functions.remove(&function.symbol.raw()) {
-            Ok(machine)
-        } else {
-            lower_lir_function_to_machine_with_maps(&program.symbols, function)
-                .map(|output| output.function)
-        }
-    });
+    let vector_asm = emit_program_with_classified_lowerer_and_modulo_scheduler(
+        program,
+        options,
+        emit_options.modulo_scheduler,
+        |program, function| {
+            if let Some(machine) = patched_functions.remove(&function.symbol.raw()) {
+                Ok(machine)
+            } else {
+                lower_lir_function_to_machine_with_maps(&program.symbols, function)
+                    .map(|output| output.function)
+            }
+        },
+    );
     match vector_asm {
         Ok(asm) => {
             stats.lowered = staged_lowered;
             Ok(VectorEmitAttempt::Emitted(VectorEmitResult { asm, stats }))
         }
-        Err(ProgramEmitError::VectorResourceRejected { .. }) if !require_vector => {
+        Err(ProgramEmitError::VectorResourceRejected { .. }) if !emit_options.require_vector => {
             stats.rejected += staged_lowered;
             Ok(VectorEmitAttempt::Rejected(stats))
         }

@@ -15,17 +15,18 @@ use self::asm::cleanup_asm_lines;
 use self::machine::{
     GlobalAddressLayout, GlobalAnchorStats, GreedyMachineAllocation, GreedyMachineAllocator,
     GreedyMachineAllocatorConfig, MachineFunction, MachineInvariantDivisorStats,
-    MachineLoopCursorStats, MachineLoopInvariantStats, MachineRegBank, Rv64GcTarget,
+    MachineLoopCursorStats, MachineLoopInvariantStats, MachineRegBank, MachineSchedModel,
+    ModuloPipelineStats, ModuloSearchBudget, RiscvModuloSchedulerConfig, Rv64GcTarget,
     apply_machine_register_assignments, combine_machine_producer_copies, dump_machine_function,
     eliminate_machine_loop_control_iv, eliminate_machine_loop_control_iv_preserving_entry_guards,
     emit_machine_function, finalize_machine_frame_operands, fold_physical_producer_copies,
     fold_post_schedule_physical_identities, global_align, global_bytes,
     hoist_machine_natural_loop_constants, hoist_machine_simple_loop_constants,
     layout_machine_frame, localize_owned_global_addresses, lower_lir_function_to_machine,
-    rotate_machine_loop_branches, schedule_machine_function, share_block_local_global_addresses,
-    share_bounded_natural_loop_global_addresses, share_dominating_global_anchor,
-    share_natural_loop_global_addresses, strength_reduce_machine_loop_divisors,
-    verify_machine_function,
+    pipeline_modulo_loop_candidates, rotate_machine_loop_branches, schedule_machine_function,
+    share_block_local_global_addresses, share_bounded_natural_loop_global_addresses,
+    share_dominating_global_anchor, share_natural_loop_global_addresses,
+    strength_reduce_machine_loop_divisors, verify_machine_function,
 };
 
 // PERF: A second candidate covers independent hot loops without turning
@@ -33,24 +34,6 @@ use self::machine::{
 // share one GreedyRA gate; if their combined pressure loses, the first proven
 // candidate is retried alone instead of discarding its dynamic saving.
 const MAX_NATURAL_LOOP_GLOBAL_ADDRESS_CANDIDATES: usize = 2;
-
-pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<String, CompileError> {
-    emit_program_with_lowerer(program, options, |program, function| {
-        lower_lir_function_to_machine(&program.symbols, function)
-    })
-}
-
-pub(crate) fn emit_program_with_lowerer<F>(
-    program: &LirProgram,
-    options: CompileOptions,
-    lowerer: F,
-) -> Result<String, CompileError>
-where
-    F: FnMut(&LirProgram, &LirFunction) -> Result<MachineFunction, CompileError>,
-{
-    emit_program_with_classified_lowerer(program, options, lowerer)
-        .map_err(ProgramEmitError::into_compile_error)
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ProgramEmitError {
@@ -81,9 +64,85 @@ impl From<CompileError> for ProgramEmitError {
     }
 }
 
+pub fn emit_program(program: &LirProgram, options: CompileOptions) -> Result<String, CompileError> {
+    let modulo_scheduler = RiscvModuloSchedulerConfig::default();
+    emit_program_with_modulo_scheduler(program, options, &modulo_scheduler)
+}
+
+pub(crate) fn emit_program_with_modulo_scheduler(
+    program: &LirProgram,
+    options: CompileOptions,
+    modulo_scheduler: &RiscvModuloSchedulerConfig,
+) -> Result<String, CompileError> {
+    emit_program_with_lowerer_and_modulo_scheduler(
+        program,
+        options,
+        modulo_scheduler,
+        |program, function| lower_lir_function_to_machine(&program.symbols, function),
+    )
+}
+
+fn emit_program_with_lowerer_and_modulo_scheduler<F>(
+    program: &LirProgram,
+    options: CompileOptions,
+    modulo_scheduler: &RiscvModuloSchedulerConfig,
+    lowerer: F,
+) -> Result<String, CompileError>
+where
+    F: FnMut(&LirProgram, &LirFunction) -> Result<MachineFunction, CompileError>,
+{
+    emit_program_with_classified_lowerer_and_modulo_scheduler(
+        program,
+        options,
+        modulo_scheduler,
+        lowerer,
+    )
+    .map_err(ProgramEmitError::into_compile_error)
+}
+
+#[cfg(test)]
 pub(crate) fn emit_program_with_classified_lowerer<F>(
     program: &LirProgram,
     options: CompileOptions,
+    lowerer: F,
+) -> Result<String, ProgramEmitError>
+where
+    F: FnMut(&LirProgram, &LirFunction) -> Result<MachineFunction, CompileError>,
+{
+    let modulo_scheduler = RiscvModuloSchedulerConfig::default();
+    emit_program_with_classified_lowerer_and_modulo_scheduler(
+        program,
+        options,
+        &modulo_scheduler,
+        lowerer,
+    )
+}
+
+pub(crate) fn emit_program_with_classified_lowerer_and_modulo_scheduler<F>(
+    program: &LirProgram,
+    options: CompileOptions,
+    modulo_scheduler: &RiscvModuloSchedulerConfig,
+    mut lowerer: F,
+) -> Result<String, ProgramEmitError>
+where
+    F: FnMut(&LirProgram, &LirFunction) -> Result<MachineFunction, CompileError>,
+{
+    let modulo_model = MachineSchedModel::from_config(modulo_scheduler).map_err(|error| {
+        CompileError::new(format!(
+            "invalid RISC-V modulo scheduler configuration: {error}"
+        ))
+    })?;
+    let modulo_budget = ModuloSearchBudget {
+        max_states: modulo_scheduler.max_search_states(),
+    };
+    emit_program_with_model(program, options, &modulo_model, modulo_budget, &mut lowerer)
+}
+
+fn emit_program_with_model<F>(
+    program: &LirProgram,
+    options: CompileOptions,
+    modulo_model: &MachineSchedModel,
+    modulo_budget: ModuloSearchBudget,
     mut lowerer: F,
 ) -> Result<String, ProgramEmitError>
 where
@@ -312,10 +371,64 @@ where
                 loop_constant_stats.rejected_unprofitable,
             );
         }
+        let mut modulo_stats = ModuloPipelineStats::default();
+        let mut modulo_rolled_back = false;
+        let mut modulo_candidates_considered = 0usize;
+        let mut modulo_candidates_admissible = 0usize;
+        let mut modulo_winner: Option<usize> = None;
+        if options.optimize && modulo_model.permits_codegen() {
+            stage_start = Instant::now();
+            let baseline = machine.clone();
+            let (candidates, stats) =
+                pipeline_modulo_loop_candidates(&machine, modulo_model, modulo_budget)?;
+            modulo_stats = stats;
+            if !candidates.is_empty() {
+                let mut scheduled_baseline = baseline.clone();
+                schedule_machine_function(&mut scheduled_baseline);
+                verify_machine_function(&scheduled_baseline)?;
+                let selection = select_modulo_schedule_candidate(candidates, &scheduled_baseline)?;
+                modulo_candidates_considered = selection.considered;
+                modulo_candidates_admissible = selection.admissible;
+                modulo_winner = selection.winner_index;
+                if let Some(winner) = selection.machine {
+                    machine = winner;
+                } else {
+                    machine = baseline;
+                    modulo_rolled_back = true;
+                }
+            }
+            if stage_stats {
+                print_machine_stage_stats(&function_name, "modulo-schedule", stage_start, &machine);
+            }
+        }
+        if std::env::var_os("STARLIGHT_MACHINE_LOOP_STATS").is_some() {
+            let eligibility = modulo_stats.eligibility;
+            eprintln!(
+                "machine-modulo\t{}\tloops_seen={}\tcandidates={}\tschedules_found={}\tloops_pipelined={}\trolled_back={}\tschedule_candidates={}\tra_admissible={}\twinner={}\tnormalized_constant_breaks={}\treject_cfg={}\treject_control={}\treject_opcode={}\treject_register={}\treject_live_out={}\treject_dependence={}\treject_unprofitable={}\treject_budget={}",
+                function_name,
+                eligibility.loops_seen,
+                eligibility.candidates,
+                eligibility.schedules_found,
+                modulo_stats.loops_pipelined,
+                usize::from(modulo_rolled_back),
+                modulo_candidates_considered,
+                modulo_candidates_admissible,
+                modulo_winner.map_or_else(|| "none".to_string(), |index| index.to_string()),
+                eligibility.normalized_constant_breaks,
+                eligibility.rejected_cfg,
+                eligibility.rejected_control,
+                eligibility.rejected_opcode,
+                eligibility.rejected_register,
+                eligibility.rejected_live_out,
+                eligibility.rejected_dependence,
+                eligibility.rejected_unprofitable,
+                eligibility.rejected_budget,
+            );
+        }
         let mut loop_cursor_stats = MachineLoopCursorStats::default();
         let mut loop_cursor_baseline = None;
         let mut loop_cursor_raw_baseline = None;
-        if options.optimize {
+        if options.optimize && !has_locked_schedule_blocks(&machine) {
             stage_start = Instant::now();
             let baseline = machine.clone();
             loop_cursor_stats = eliminate_machine_loop_control_iv(&mut machine);
@@ -420,7 +533,7 @@ where
         let mut block_local_address_rolled_back = false;
         let mut natural_loop_address_rolled_back = false;
         let mut prepared_baselines = None;
-        if options.optimize {
+        if options.optimize && !has_locked_schedule_blocks(&machine) {
             stage_start = Instant::now();
             let (downstream_stats, downstream_baselines) =
                 prepare_global_address_phase(&mut machine, &global_layout);
@@ -454,7 +567,7 @@ where
         if stage_stats {
             print_machine_stage_stats(&function_name, "greedy-ra", stage_start, &machine);
         }
-        if options.optimize {
+        if options.optimize && !has_locked_schedule_blocks(&machine) {
             stage_start = Instant::now();
             let (batch_stats, loop_baseline) = share_bounded_natural_loop_global_addresses(
                 &mut machine,
@@ -638,6 +751,130 @@ where
     }
     emit_globals(program, &global_layout, options.optimize, &mut out)?;
     Ok(cleanup_asm_lines(out).join("\n") + "\n")
+}
+
+#[derive(Debug)]
+struct ModuloCandidateSelection {
+    machine: Option<MachineFunction>,
+    considered: usize,
+    admissible: usize,
+    winner_index: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ModuloAllocationScore {
+    remaining_spills: usize,
+    spills: usize,
+    rewrite_rounds: usize,
+    reloads: usize,
+    spill_stores: usize,
+    splits: usize,
+    saved_registers: usize,
+    frame_bytes: i64,
+    post_ra_instructions: usize,
+    candidate_index: usize,
+}
+
+struct EvaluatedModuloMachine {
+    allocation: GreedyMachineAllocation,
+    locked_blocks_unchanged: bool,
+    saved_registers: usize,
+    frame_bytes: i64,
+    post_ra_instructions: usize,
+}
+
+fn select_modulo_schedule_candidate(
+    candidates: Vec<MachineFunction>,
+    scheduled_baseline: &MachineFunction,
+) -> Result<ModuloCandidateSelection, CompileError> {
+    let allocator = GreedyMachineAllocator::new(
+        Rv64GcTarget::default(),
+        GreedyMachineAllocatorConfig::default(),
+    );
+    let baseline = evaluate_modulo_machine(scheduled_baseline, &allocator);
+    let considered = candidates.len();
+    let mut admissible = 0usize;
+    let mut winner = None::<(ModuloAllocationScore, usize, MachineFunction)>;
+
+    for (candidate_index, mut candidate) in candidates.into_iter().enumerate() {
+        schedule_machine_function(&mut candidate);
+        verify_machine_function(&candidate)?;
+        let evaluated = evaluate_modulo_machine(&candidate, &allocator);
+        // PERF: Stage renaming is accepted only when the exact GreedyRA and
+        // frame result is no worse than the scheduled scalar fallback in any
+        // spill/split/save/frame category.  The final instruction count is a
+        // tie-break among already admissible schedules, not a correctness or
+        // pressure estimate.
+        if allocation_cost_is_higher(&evaluated.allocation, &baseline.allocation)
+            || !evaluated.locked_blocks_unchanged
+            || evaluated.saved_registers > baseline.saved_registers
+            || evaluated.frame_bytes > baseline.frame_bytes
+        {
+            continue;
+        }
+        admissible += 1;
+        let score = ModuloAllocationScore {
+            remaining_spills: evaluated.allocation.spilled.len(),
+            spills: evaluated.allocation.stats.spilled,
+            rewrite_rounds: evaluated.allocation.stats.rewrite_rounds,
+            reloads: evaluated.allocation.stats.reloads_inserted,
+            spill_stores: evaluated.allocation.stats.spill_stores_inserted,
+            splits: evaluated.allocation.split_plans.len(),
+            saved_registers: evaluated.saved_registers,
+            frame_bytes: evaluated.frame_bytes,
+            post_ra_instructions: evaluated.post_ra_instructions,
+            candidate_index,
+        };
+        if winner.as_ref().is_none_or(|(best, _, _)| score < *best) {
+            winner = Some((score, candidate_index, candidate));
+        }
+    }
+
+    let (winner_index, machine) = match winner {
+        Some((_, index, machine)) => (Some(index), Some(machine)),
+        None => (None, None),
+    };
+    Ok(ModuloCandidateSelection {
+        machine,
+        considered,
+        admissible,
+        winner_index,
+    })
+}
+
+fn evaluate_modulo_machine(
+    function: &MachineFunction,
+    allocator: &GreedyMachineAllocator,
+) -> EvaluatedModuloMachine {
+    let mut allocated = function.clone();
+    let allocation = allocator.allocate_in_place(&mut allocated);
+    let locked_blocks_unchanged = locked_schedule_blocks_unchanged(function, &allocated);
+    apply_machine_register_assignments(&mut allocated, &allocation.assignments);
+    let saved = machine::emit::used_callee_saved_regs(&allocated);
+    let frame = layout_machine_frame(&allocated, &saved);
+    let post_ra_instructions = post_ra_weighted_instruction_cost(&allocated);
+    EvaluatedModuloMachine {
+        allocation,
+        locked_blocks_unchanged,
+        saved_registers: saved.len(),
+        frame_bytes: frame.frame_size,
+        post_ra_instructions,
+    }
+}
+
+fn locked_schedule_blocks_unchanged(before: &MachineFunction, after: &MachineFunction) -> bool {
+    before
+        .blocks
+        .iter()
+        .filter(|(block, _)| before.block_schedule_is_locked(*block))
+        .all(|(block, data)| after.blocks.get(block) == Some(data))
+}
+
+fn has_locked_schedule_blocks(function: &MachineFunction) -> bool {
+    function
+        .blocks
+        .iter()
+        .any(|(block, _)| function.block_schedule_is_locked(block))
 }
 
 fn global_anchor_allocation_is_admissible(
@@ -1147,6 +1384,39 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn modulo_ra_gate_rejects_rewrites_inside_a_locked_schedule() {
+        let mut before = MachineFunction::new(SymbolId::from_raw(0), "locked_modulo");
+        let entry = before.entry;
+        before.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Addi),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(A0)),
+                    MachineOperand::reg(MachineReg::phys(A0)),
+                    MachineOperand::imm(1),
+                ],
+            ),
+        );
+        assert!(before.lock_block_schedule(entry));
+
+        let mut rewritten = before.clone();
+        rewritten.append_inst(
+            entry,
+            MachineInst::new(
+                MachineOpcode::Rv(RvOpcode::Addi),
+                vec![
+                    MachineOperand::reg(MachineReg::phys(A1)),
+                    MachineOperand::reg(MachineReg::phys(A1)),
+                    MachineOperand::imm(1),
+                ],
+            ),
+        );
+        assert!(!locked_schedule_blocks_unchanged(&before, &rewritten));
+        assert!(locked_schedule_blocks_unchanged(&before, &before));
     }
 
     fn fixed_register_pressure_function(live_values: usize) -> MachineFunction {

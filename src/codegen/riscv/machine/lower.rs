@@ -9,12 +9,14 @@ use crate::hir::abi::{AbiExtension, ScalarAbi};
 use crate::hir::symbol::{FunctionSig, SymbolId, SymbolTable};
 use crate::hir::tree::{VectorBinaryOp, VectorCompareOp, VectorIntrinsic};
 use crate::hir::types::{CIntegerKind, ConstValue, HirType, ScalarType};
+use crate::lir::tree::LirMemoryObject;
 use crate::lir::{
     FrameObjectId, LirBlockId, LirFunction, LirOperand, LirPlace, LirRvalue, LirStatement,
     LirTerminator, VRegId,
 };
 use crate::mir::{LocalKind, MirBinaryOp, MirType, MirUnaryOp};
 
+use super::ir::MachineMemoryObject;
 use super::target::{T4, T5, ZERO};
 use super::{
     MachineBlockId, MachineFrameObjectId, MachineFunction, MachineInst, MachineOpcode,
@@ -372,7 +374,7 @@ impl<'a> LowerContext<'a> {
                             param_ty.name()
                         ))
                     })?;
-                self.store_to_frame(frame, src, ty);
+                self.store_to_frame(frame, src, ty, Some(MachineMemoryObject::Frame(frame)));
             }
         }
         Ok(())
@@ -421,12 +423,14 @@ impl<'a> LowerContext<'a> {
                     return Ok(());
                 }
                 let value = self.lower_rvalue(rvalue, ty)?;
-                self.store_place(place, value, ty)
+                let object = self.memory_object_for_place(place);
+                self.store_place(place, value, ty, object)
             }
             LirStatement::Store { address, value, ty } => {
                 let addr = self.lower_operand(address, MirType::Pointer { pointee: *ty })?;
+                let memory_object = self.memory_object_for_operand(address);
                 let val = self.lower_operand(value, scalar_mir_type(*ty))?;
-                self.store_addr(addr, val, scalar_mir_type(*ty));
+                self.store_addr(addr, val, scalar_mir_type(*ty), memory_object);
                 Ok(())
             }
             LirStatement::StorePointer {
@@ -436,7 +440,8 @@ impl<'a> LowerContext<'a> {
             } => {
                 let ty = MirType::Pointer { pointee: *pointee };
                 let val = self.lower_operand(value, ty)?;
-                self.store_place(place, val, ty)
+                let memory_object = self.memory_object_for_place(place);
+                self.store_place(place, val, ty, memory_object)
             }
             LirStatement::ZeroInit {
                 place,
@@ -452,7 +457,13 @@ impl<'a> LowerContext<'a> {
                         .map_err(|_| CompileError::new("zero-init index overflows i64"))?
                         .checked_mul(bytes)
                         .ok_or_else(|| CompileError::new("zero-init byte offset overflows i64"))?;
-                    self.store_addr_offset(base, zero, scalar_mir_type(*element), offset);
+                    self.store_addr_offset(
+                        base,
+                        zero,
+                        scalar_mir_type(*element),
+                        offset,
+                        self.memory_object_for_place(place),
+                    );
                 }
                 Ok(())
             }
@@ -810,7 +821,12 @@ impl<'a> LowerContext<'a> {
                     vec![reg(MachineReg::virt(dst)), reg(src)],
                 );
             } else {
-                self.store_place(destination, src, ret_ty)?;
+                self.store_place(
+                    destination,
+                    src,
+                    ret_ty,
+                    self.memory_object_for_place(destination),
+                )?;
             }
         }
         Ok(())
@@ -907,7 +923,12 @@ impl<'a> LowerContext<'a> {
                 let avl = operand(self, 0)?;
                 configure_vl(self, avl, MachineReg::virt(dst));
                 if self.place_vreg(destination).is_none() {
-                    self.store_place(destination, MachineReg::virt(dst), destination_ty)?;
+                    self.store_place(
+                        destination,
+                        MachineReg::virt(dst),
+                        destination_ty,
+                        self.memory_object_for_place(destination),
+                    )?;
                 }
             }
             VectorIntrinsic::Load { ty } => {
@@ -2216,10 +2237,16 @@ impl<'a> LowerContext<'a> {
         expected: MirType,
     ) -> Result<MachineReg, CompileError> {
         if let Some((base, offset)) = self.const_index_base_offset(place)? {
-            return Ok(self.load_addr_offset(base, expected, offset));
+            return Ok(self.load_addr_offset(
+                base,
+                expected,
+                offset,
+                self.memory_object_for_place(place),
+            ));
         }
         let addr = self.place_address(place)?;
-        Ok(self.load_addr(addr, expected))
+        let object = self.memory_object_for_place(place);
+        Ok(self.load_addr(addr, expected, object))
     }
 
     fn store_place(
@@ -2227,6 +2254,7 @@ impl<'a> LowerContext<'a> {
         place: &LirPlace,
         value: MachineReg,
         ty: MirType,
+        object: Option<MachineMemoryObject>,
     ) -> Result<(), CompileError> {
         if let Some(vreg) = self.place_vreg(place) {
             self.inst(
@@ -2242,16 +2270,16 @@ impl<'a> LowerContext<'a> {
                 .get(*frame)
                 .is_some_and(|object| object.object.is_none())
             {
-                self.store_to_frame(self.frame(*frame)?, value, ty);
+                self.store_to_frame(self.frame(*frame)?, value, ty, object);
                 return Ok(());
             }
         }
         if let Some((base, offset)) = self.const_index_base_offset(place)? {
-            self.store_addr_offset(base, value, ty, offset);
+            self.store_addr_offset(base, value, ty, offset, object);
             return Ok(());
         }
         let addr = self.place_address(place)?;
-        self.store_addr(addr, value, ty);
+        self.store_addr(addr, value, ty, object);
         Ok(())
     }
 
@@ -2448,11 +2476,22 @@ impl<'a> LowerContext<'a> {
         Ok(MachineReg::virt(dst))
     }
 
-    fn load_addr(&mut self, addr: MachineReg, ty: MirType) -> MachineReg {
-        self.load_addr_offset(addr, ty, 0)
+    fn load_addr(
+        &mut self,
+        addr: MachineReg,
+        ty: MirType,
+        memory_object: Option<MachineMemoryObject>,
+    ) -> MachineReg {
+        self.load_addr_offset(addr, ty, 0, memory_object)
     }
 
-    fn load_addr_offset(&mut self, addr: MachineReg, ty: MirType, offset: i64) -> MachineReg {
+    fn load_addr_offset(
+        &mut self,
+        addr: MachineReg,
+        ty: MirType,
+        offset: i64,
+        memory_object: Option<MachineMemoryObject>,
+    ) -> MachineReg {
         let class = reg_class_for_type(ty).unwrap_or(RegClass::Int);
         let dst = self.temp(class, Some(ty), "load");
         let opcode = match ty {
@@ -2463,22 +2502,39 @@ impl<'a> LowerContext<'a> {
             MirType::Void => return MachineReg::phys(ZERO),
             MirType::Vector(_) | MirType::Mask(_) => return MachineReg::phys(ZERO),
         };
-        self.inst(
-            MachineOpcode::Rv(opcode),
-            vec![
-                reg(MachineReg::virt(dst)),
-                reg(addr),
-                MachineOperand::imm(offset),
-            ],
+        self.machine.append_inst(
+            self.current_block,
+            MachineInst::new(
+                MachineOpcode::Rv(opcode),
+                vec![
+                    reg(MachineReg::virt(dst)),
+                    reg(addr),
+                    MachineOperand::imm(offset),
+                ],
+            )
+            .with_memory_object(memory_object),
         );
         MachineReg::virt(dst)
     }
 
-    fn store_addr(&mut self, addr: MachineReg, value: MachineReg, ty: MirType) {
-        self.store_addr_offset(addr, value, ty, 0);
+    fn store_addr(
+        &mut self,
+        addr: MachineReg,
+        value: MachineReg,
+        ty: MirType,
+        memory_object: Option<MachineMemoryObject>,
+    ) {
+        self.store_addr_offset(addr, value, ty, 0, memory_object);
     }
 
-    fn store_addr_offset(&mut self, addr: MachineReg, value: MachineReg, ty: MirType, offset: i64) {
+    fn store_addr_offset(
+        &mut self,
+        addr: MachineReg,
+        value: MachineReg,
+        ty: MirType,
+        offset: i64,
+        memory_object: Option<MachineMemoryObject>,
+    ) {
         let opcode = match ty {
             MirType::I32 => RvOpcode::Sw,
             MirType::CInteger(kind) => c_integer_store_opcode(kind),
@@ -2487,13 +2543,23 @@ impl<'a> LowerContext<'a> {
             MirType::Void => return,
             MirType::Vector(_) | MirType::Mask(_) => return,
         };
-        self.inst(
-            MachineOpcode::Rv(opcode),
-            vec![reg(value), reg(addr), MachineOperand::imm(offset)],
+        self.machine.append_inst(
+            self.current_block,
+            MachineInst::new(
+                MachineOpcode::Rv(opcode),
+                vec![reg(value), reg(addr), MachineOperand::imm(offset)],
+            )
+            .with_memory_object(memory_object),
         );
     }
 
-    fn store_to_frame(&mut self, frame: MachineFrameObjectId, value: MachineReg, ty: MirType) {
+    fn store_to_frame(
+        &mut self,
+        frame: MachineFrameObjectId,
+        value: MachineReg,
+        ty: MirType,
+        memory_object: Option<MachineMemoryObject>,
+    ) {
         let addr = self.temp(
             RegClass::Int,
             Some(MirType::Pointer {
@@ -2508,7 +2574,43 @@ impl<'a> LowerContext<'a> {
                 MachineOperand::FrameIndex(frame),
             ],
         );
-        self.store_addr(MachineReg::virt(addr), value, ty);
+        self.store_addr(MachineReg::virt(addr), value, ty, memory_object);
+    }
+
+    fn memory_object_for_operand(&self, operand: &LirOperand) -> Option<MachineMemoryObject> {
+        match operand {
+            LirOperand::Const(_) => None,
+            // Only an SSA value carries pointee provenance. Copying from a
+            // frame/global/dereference is a pointer load and needs an exact
+            // MemorySSA store-to-load proof before it can be refined.
+            LirOperand::Copy(place) | LirOperand::Move(place) => match place.as_ref() {
+                LirPlace::VReg(_) => self.memory_object_for_place(place),
+                _ => None,
+            },
+        }
+    }
+
+    fn memory_object_for_place(&self, place: &LirPlace) -> Option<MachineMemoryObject> {
+        match place {
+            LirPlace::VReg(vreg) => self.lir.vregs.get(*vreg).and_then(|vreg| {
+                vreg.memory_object
+                    .and_then(|object| self.machine_memory_object(object))
+            }),
+            LirPlace::FrameObject(frame) => self.frame(*frame).ok().map(MachineMemoryObject::Frame),
+            LirPlace::Global(symbol) => Some(MachineMemoryObject::Global(*symbol)),
+            LirPlace::Deref(address) => self.memory_object_for_operand(address),
+            LirPlace::Index { base, .. } => self.memory_object_for_place(base),
+            LirPlace::PointerIndex { base, .. } => self.memory_object_for_place(base),
+        }
+    }
+
+    fn machine_memory_object(&self, object: LirMemoryObject) -> Option<MachineMemoryObject> {
+        match object {
+            LirMemoryObject::FrameObject(frame) => {
+                Some(MachineMemoryObject::Frame(self.frame(frame).ok()?))
+            }
+            LirMemoryObject::Global(symbol) => Some(MachineMemoryObject::Global(symbol)),
+        }
     }
 
     fn jump(&mut self, target: LirBlockId) -> Result<(), CompileError> {

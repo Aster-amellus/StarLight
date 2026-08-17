@@ -5,16 +5,24 @@ use crate::error::CompileError;
 use crate::hir::tree::GlobalInit;
 use crate::hir::types::ConstValue;
 use crate::mir::ssa::{
-    MemoryObjectId, MirSsaBlockId, MirSsaCallDestination, MirSsaFunction, MirSsaOperand,
+    MemoryObjectId, MirSsaBlockId, MirSsaCallDestination, MirSsaFunction, MirSsaOperand, MirSsaPhi,
     MirSsaPlace, MirSsaProgram, MirSsaRvalue, MirSsaStatement, MirSsaTerminator, MirSsaValueDecl,
     MirSsaValueId, MirSsaValueOrigin,
 };
 use crate::mir::{LocalKind, MirType};
 
 use super::tree::{
-    FrameObject, FrameObjectId, LirBlock, LirBlockId, LirFunction, LirGlobal, LirOperand, LirPlace,
-    LirProgram, LirRvalue, LirStatement, LirSwitchIntCase, LirTerminator, VRegDecl, VRegId,
+    FrameObject, FrameObjectId, LirBlock, LirBlockId, LirFunction, LirGlobal, LirMemoryObject,
+    LirOperand, LirPlace, LirProgram, LirRvalue, LirStatement, LirSwitchIntCase, LirTerminator,
+    VRegDecl, VRegId,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PointerMemoryObject {
+    Uninitialized,
+    Unknown,
+    Known(LirMemoryObject),
+}
 
 pub fn lower_mir_ssa_to_lir(program: &MirSsaProgram) -> Result<LirProgram, CompileError> {
     Ok(LirProgram {
@@ -58,6 +66,7 @@ struct FunctionLowerer<'a> {
     memory_bindings: HashMap<u32, FrameObjectId>,
     block_map: HashMap<u32, LirBlockId>,
     initial_zero_values: HashSet<u32>,
+    value_memory_objects: HashMap<u32, PointerMemoryObject>,
 }
 
 impl<'a> FunctionLowerer<'a> {
@@ -71,11 +80,13 @@ impl<'a> FunctionLowerer<'a> {
             memory_bindings: HashMap::new(),
             block_map: HashMap::new(),
             initial_zero_values: HashSet::new(),
+            value_memory_objects: HashMap::new(),
         }
     }
 
     fn lower(mut self) -> Result<LirFunction, CompileError> {
         self.seed_blocks();
+        self.infer_pointer_memory_objects();
         self.lower_blocks()?;
         self.insert_phi_copies()?;
         self.insert_initial_zero_defs()?;
@@ -385,6 +396,7 @@ impl<'a> FunctionLowerer<'a> {
             ty: src.ty,
             kind: LocalKind::Temp,
             source: None,
+            memory_object: src.memory_object,
         }))
     }
 
@@ -451,17 +463,150 @@ impl<'a> FunctionLowerer<'a> {
             | MirSsaValueOrigin::Statement
             | MirSsaValueOrigin::Call => LocalKind::Temp,
         };
+        let memory_object = self
+            .value_memory_objects
+            .get(&value.raw())
+            .and_then(|object| match object {
+                PointerMemoryObject::Known(object) => Some(*object),
+                PointerMemoryObject::Uninitialized | PointerMemoryObject::Unknown => None,
+            });
         let vreg = self.vregs.push(VRegDecl {
             name: decl.name.clone(),
             ty,
             kind,
             source,
+            memory_object,
         });
         if matches!(origin, MirSsaValueOrigin::InitialZero) {
             self.initial_zero_values.insert(value.raw());
         }
         self.value_bindings.insert(value.raw(), vreg);
         Ok(vreg)
+    }
+
+    fn infer_pointer_memory_objects(&mut self) {
+        for (value, decl) in self.ssa_function.values.iter() {
+            if matches!(decl.ty, MirType::Pointer { .. }) {
+                let initial = match decl.origin {
+                    MirSsaValueOrigin::Statement | MirSsaValueOrigin::Phi { .. } => {
+                        PointerMemoryObject::Uninitialized
+                    }
+                    MirSsaValueOrigin::Param(_)
+                    | MirSsaValueOrigin::InitialZero
+                    | MirSsaValueOrigin::Call => PointerMemoryObject::Unknown,
+                };
+                self.value_memory_objects.insert(value.raw(), initial);
+            }
+        }
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (_block_id, block) in self.ssa_function.blocks.iter() {
+                for statement in &block.statements {
+                    if let MirSsaStatement::Assign { dst, rvalue } = statement {
+                        let fact = self.pointer_memory_object_from_rvalue(rvalue);
+                        changed = self.set_value_memory_object(dst.raw(), fact) || changed;
+                    }
+                }
+                for phi in &block.phis {
+                    let fact = self.pointer_object_of_phi_incomings(phi);
+                    changed = self.set_value_memory_object(phi.dst.raw(), fact) || changed;
+                }
+            }
+        }
+    }
+
+    fn pointer_memory_object_from_rvalue(&mut self, rvalue: &MirSsaRvalue) -> PointerMemoryObject {
+        match rvalue {
+            MirSsaRvalue::AddressOf(place) => self.pointer_object_of_place(place),
+            MirSsaRvalue::Use(operand) => self.pointer_object_of_operand(operand),
+            _ => PointerMemoryObject::Unknown,
+        }
+    }
+
+    fn pointer_object_of_phi_incomings(&self, phi: &MirSsaPhi) -> PointerMemoryObject {
+        let mut object = None;
+        let mut saw_incoming = false;
+        for incoming in &phi.incomings {
+            saw_incoming = true;
+            let incoming_fact = self
+                .value_memory_objects
+                .get(&incoming.value.raw())
+                .copied()
+                .unwrap_or(PointerMemoryObject::Unknown);
+            match incoming_fact {
+                PointerMemoryObject::Uninitialized => {}
+                PointerMemoryObject::Unknown => return PointerMemoryObject::Unknown,
+                PointerMemoryObject::Known(incoming) => {
+                    if object.is_some_and(|current| current != incoming) {
+                        return PointerMemoryObject::Unknown;
+                    }
+                    object = Some(incoming);
+                }
+            }
+        }
+        match object {
+            Some(object) => PointerMemoryObject::Known(object),
+            None if saw_incoming => PointerMemoryObject::Uninitialized,
+            None => PointerMemoryObject::Unknown,
+        }
+    }
+
+    fn pointer_object_of_operand(&mut self, operand: &MirSsaOperand) -> PointerMemoryObject {
+        match operand {
+            MirSsaOperand::Const(_) => PointerMemoryObject::Unknown,
+            MirSsaOperand::Value(value) => self
+                .value_memory_objects
+                .get(&value.raw())
+                .copied()
+                .unwrap_or(PointerMemoryObject::Unknown),
+            // Reading a pointer from an object does not make the loaded
+            // pointer alias that storage object.  Without an exact MemorySSA
+            // store-to-load proof, its pointee identity is unknown.
+            MirSsaOperand::CopyPlace(_) | MirSsaOperand::MovePlace(_) => {
+                PointerMemoryObject::Unknown
+            }
+        }
+    }
+
+    fn pointer_object_of_place(&mut self, place: &MirSsaPlace) -> PointerMemoryObject {
+        match place {
+            MirSsaPlace::Memory(object) => {
+                let frame = self.memory_binding(*object);
+                match frame {
+                    Ok(frame) => PointerMemoryObject::Known(LirMemoryObject::FrameObject(frame)),
+                    Err(_) => PointerMemoryObject::Unknown,
+                }
+            }
+            MirSsaPlace::Global(symbol) => {
+                PointerMemoryObject::Known(LirMemoryObject::Global(*symbol))
+            }
+            _ => PointerMemoryObject::Unknown,
+        }
+    }
+
+    fn set_value_memory_object(&mut self, value: u32, object: PointerMemoryObject) -> bool {
+        let Some(existing) = self.value_memory_objects.get(&value).copied() else {
+            return false;
+        };
+        let joined = match (existing, object) {
+            (PointerMemoryObject::Unknown, _)
+            | (PointerMemoryObject::Known(_), PointerMemoryObject::Uninitialized) => existing,
+            (PointerMemoryObject::Uninitialized, incoming) => incoming,
+            (PointerMemoryObject::Known(current), PointerMemoryObject::Known(incoming))
+                if current != incoming =>
+            {
+                PointerMemoryObject::Unknown
+            }
+            (_, incoming) => incoming,
+        };
+        if joined == existing {
+            false
+        } else {
+            self.value_memory_objects.insert(value, joined);
+            true
+        }
     }
 
     fn ssa_value(&self, value: MirSsaValueId) -> Result<&MirSsaValueDecl, CompileError> {
@@ -589,5 +734,404 @@ fn zero_value(ty: MirType) -> Result<ConstValue, CompileError> {
         MirType::Vector(_) | MirType::Mask(_) => Err(CompileError::new(
             "vector and predicate values must be defined before use",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        collection::Arena,
+        hir::{
+            symbol::{FunctionSig, SymbolId, SymbolTable},
+            types::{HirType, ScalarType},
+        },
+        mir::{
+            BasicBlockId, LocalId,
+            ssa::{
+                MemoryObjectDecl, MirSsaBlock, MirSsaFunction, MirSsaIncoming, MirSsaOperand,
+                MirSsaPhi, MirSsaPhiKind, MirSsaPlace, MirSsaProgram, MirSsaRvalue,
+                MirSsaStatement, MirSsaTerminator, MirSsaValueDecl,
+            },
+        },
+    };
+
+    fn pointer_value(name: &str) -> MirSsaValueDecl {
+        MirSsaValueDecl {
+            name: Some(name.to_string()),
+            source: Some(LocalId::from_raw(0)),
+            ty: MirType::Pointer {
+                pointee: ScalarType::I32,
+            },
+            kind: LocalKind::Temp,
+            origin: crate::mir::ssa::MirSsaValueOrigin::Statement,
+        }
+    }
+
+    fn lookup_memory_object(function: &LirFunction, name: &str) -> Option<LirMemoryObject> {
+        function.vregs.iter().find_map(|(_, vreg)| {
+            if vreg.name.as_deref() == Some(name) {
+                vreg.memory_object
+            } else {
+                None
+            }
+        })
+    }
+
+    #[test]
+    fn pointer_memory_object_is_propagated_from_copy() {
+        let mut memory_objects = Arena::new();
+        let memory = memory_objects.push(MemoryObjectDecl {
+            name: Some("memory".to_string()),
+            ty: MirType::I32,
+            object: None,
+            kind: LocalKind::Temp,
+            source: Some(LocalId::from_raw(0)),
+            bytes: 8,
+            align: 8,
+        });
+        let mut values = Arena::new();
+        let source = values.push(pointer_value("source"));
+        let copy = values.push(pointer_value("copy"));
+        let mut blocks = Arena::new();
+        let source_block = blocks.push(MirSsaBlock {
+            source: BasicBlockId::from_raw(0),
+            phis: Vec::new(),
+            statements: vec![MirSsaStatement::Assign {
+                dst: source,
+                rvalue: MirSsaRvalue::AddressOf(MirSsaPlace::Memory(memory)),
+            }],
+            terminator: MirSsaTerminator::Unreachable,
+        });
+        blocks.push(MirSsaBlock {
+            source: BasicBlockId::from_raw(1),
+            phis: Vec::new(),
+            statements: vec![MirSsaStatement::Assign {
+                dst: copy,
+                rvalue: MirSsaRvalue::Use(MirSsaOperand::Value(source)),
+            }],
+            terminator: MirSsaTerminator::Unreachable,
+        });
+        let function = MirSsaFunction {
+            symbol: SymbolId::from_raw(0),
+            sig: FunctionSig {
+                ret: HirType::Void,
+                params: Vec::new(),
+            },
+            memory_objects,
+            values,
+            blocks,
+            entry: source_block,
+        };
+        let result = lower_mir_ssa_to_lir(&MirSsaProgram {
+            symbols: SymbolTable::new(),
+            globals: Vec::new(),
+            functions: vec![function],
+        });
+        assert!(result.is_ok());
+        let program = result.expect("expected lowered program");
+        let function = &program.functions[0];
+        let source_object =
+            lookup_memory_object(function, "source").expect("expected source memory object");
+        let copy_object =
+            lookup_memory_object(function, "copy").expect("expected copy memory object");
+        assert_eq!(source_object, copy_object);
+    }
+
+    #[test]
+    fn pointer_loaded_from_storage_has_unknown_pointee_object() {
+        let mut memory_objects = Arena::new();
+        let pointer_slot = memory_objects.push(MemoryObjectDecl {
+            name: Some("pointer_slot".to_string()),
+            ty: MirType::Pointer {
+                pointee: ScalarType::I32,
+            },
+            object: None,
+            kind: LocalKind::Temp,
+            source: Some(LocalId::from_raw(0)),
+            bytes: 8,
+            align: 8,
+        });
+        let mut values = Arena::new();
+        let loaded = values.push(pointer_value("loaded"));
+        let mut blocks = Arena::new();
+        let entry = blocks.push(MirSsaBlock {
+            source: BasicBlockId::from_raw(0),
+            phis: Vec::new(),
+            statements: vec![MirSsaStatement::Assign {
+                dst: loaded,
+                rvalue: MirSsaRvalue::Use(MirSsaOperand::CopyPlace(Box::new(MirSsaPlace::Memory(
+                    pointer_slot,
+                )))),
+            }],
+            terminator: MirSsaTerminator::Unreachable,
+        });
+        let program = lower_mir_ssa_to_lir(&MirSsaProgram {
+            symbols: SymbolTable::new(),
+            globals: Vec::new(),
+            functions: vec![MirSsaFunction {
+                symbol: SymbolId::from_raw(0),
+                sig: FunctionSig {
+                    ret: HirType::Void,
+                    params: Vec::new(),
+                },
+                memory_objects,
+                values,
+                blocks,
+                entry,
+            }],
+        })
+        .expect("expected pointer load lowering to succeed");
+
+        assert!(lookup_memory_object(&program.functions[0], "loaded").is_none());
+    }
+
+    #[test]
+    fn pointer_memory_object_from_phi_incomings_is_noalias_unknown_when_objects_conflict() {
+        let mut memory_objects = Arena::new();
+        let first = memory_objects.push(MemoryObjectDecl {
+            name: Some("first".to_string()),
+            ty: MirType::I32,
+            object: None,
+            kind: LocalKind::Temp,
+            source: Some(LocalId::from_raw(0)),
+            bytes: 8,
+            align: 8,
+        });
+        let second = memory_objects.push(MemoryObjectDecl {
+            name: Some("second".to_string()),
+            ty: MirType::I32,
+            object: None,
+            kind: LocalKind::Temp,
+            source: Some(LocalId::from_raw(0)),
+            bytes: 8,
+            align: 8,
+        });
+        let mut values = Arena::new();
+        let first_ptr = values.push(pointer_value("first_ptr"));
+        let second_ptr = values.push(pointer_value("second_ptr"));
+        let merged_ptr = values.push(pointer_value("merged_ptr"));
+        let mut blocks = Arena::new();
+        let first_block = blocks.push(MirSsaBlock {
+            source: BasicBlockId::from_raw(0),
+            phis: Vec::new(),
+            statements: vec![MirSsaStatement::Assign {
+                dst: first_ptr,
+                rvalue: MirSsaRvalue::AddressOf(MirSsaPlace::Memory(first)),
+            }],
+            terminator: MirSsaTerminator::Unreachable,
+        });
+        blocks.push(MirSsaBlock {
+            source: BasicBlockId::from_raw(1),
+            phis: Vec::new(),
+            statements: vec![MirSsaStatement::Assign {
+                dst: second_ptr,
+                rvalue: MirSsaRvalue::AddressOf(MirSsaPlace::Memory(second)),
+            }],
+            terminator: MirSsaTerminator::Unreachable,
+        });
+        let _third_block = blocks.push(MirSsaBlock {
+            source: BasicBlockId::from_raw(2),
+            phis: vec![MirSsaPhi {
+                dst: merged_ptr,
+                source: LocalId::from_raw(0),
+                kind: MirSsaPhiKind::Merge,
+                incomings: vec![
+                    MirSsaIncoming {
+                        block: first_block,
+                        value: first_ptr,
+                    },
+                    MirSsaIncoming {
+                        block: first_block,
+                        value: second_ptr,
+                    },
+                ],
+            }],
+            statements: Vec::new(),
+            terminator: MirSsaTerminator::Unreachable,
+        });
+        let function = MirSsaFunction {
+            symbol: SymbolId::from_raw(0),
+            sig: FunctionSig {
+                ret: HirType::Void,
+                params: Vec::new(),
+            },
+            memory_objects,
+            values,
+            blocks,
+            entry: first_block,
+        };
+        let result = lower_mir_ssa_to_lir(&MirSsaProgram {
+            symbols: SymbolTable::new(),
+            globals: Vec::new(),
+            functions: vec![function],
+        });
+        assert!(result.is_ok());
+        let program = result.expect("expected lowered program");
+        let function = &program.functions[0];
+        assert!(lookup_memory_object(function, "merged_ptr").is_none());
+    }
+
+    #[test]
+    fn pointer_memory_object_from_phi_incomings_is_known_when_objects_are_same() {
+        let mut memory_objects = Arena::new();
+        let shared = memory_objects.push(MemoryObjectDecl {
+            name: Some("shared".to_string()),
+            ty: MirType::I32,
+            object: None,
+            kind: LocalKind::Temp,
+            source: Some(LocalId::from_raw(0)),
+            bytes: 8,
+            align: 8,
+        });
+        let mut values = Arena::new();
+        let first_ptr = values.push(pointer_value("first_ptr"));
+        let second_ptr = values.push(pointer_value("second_ptr"));
+        let merged_ptr = values.push(pointer_value("merged_ptr"));
+        let mut blocks = Arena::new();
+        let first_block = blocks.push(MirSsaBlock {
+            source: BasicBlockId::from_raw(0),
+            phis: Vec::new(),
+            statements: vec![MirSsaStatement::Assign {
+                dst: first_ptr,
+                rvalue: MirSsaRvalue::AddressOf(MirSsaPlace::Memory(shared)),
+            }],
+            terminator: MirSsaTerminator::Unreachable,
+        });
+        let _second_block = blocks.push(MirSsaBlock {
+            source: BasicBlockId::from_raw(1),
+            phis: Vec::new(),
+            statements: vec![MirSsaStatement::Assign {
+                dst: second_ptr,
+                rvalue: MirSsaRvalue::AddressOf(MirSsaPlace::Memory(shared)),
+            }],
+            terminator: MirSsaTerminator::Unreachable,
+        });
+        let _third_block = blocks.push(MirSsaBlock {
+            source: BasicBlockId::from_raw(2),
+            phis: vec![MirSsaPhi {
+                dst: merged_ptr,
+                source: LocalId::from_raw(0),
+                kind: MirSsaPhiKind::Merge,
+                incomings: vec![
+                    MirSsaIncoming {
+                        block: first_block,
+                        value: first_ptr,
+                    },
+                    MirSsaIncoming {
+                        block: first_block,
+                        value: second_ptr,
+                    },
+                ],
+            }],
+            statements: Vec::new(),
+            terminator: MirSsaTerminator::Unreachable,
+        });
+        let function = MirSsaFunction {
+            symbol: SymbolId::from_raw(0),
+            sig: FunctionSig {
+                ret: HirType::Void,
+                params: Vec::new(),
+            },
+            memory_objects,
+            values,
+            blocks,
+            entry: first_block,
+        };
+        let result = lower_mir_ssa_to_lir(&MirSsaProgram {
+            symbols: SymbolTable::new(),
+            globals: Vec::new(),
+            functions: vec![function],
+        });
+        assert!(result.is_ok());
+        let program = result.expect("expected lowered program");
+        let function = &program.functions[0];
+        let merged = lookup_memory_object(function, "merged_ptr")
+            .expect("expected merged_ptr to keep known memory object");
+        let first =
+            lookup_memory_object(function, "first_ptr").expect("expected first_ptr memory object");
+        let second = lookup_memory_object(function, "second_ptr")
+            .expect("expected second_ptr memory object");
+        assert_eq!(first, merged);
+        assert_eq!(second, merged);
+    }
+
+    #[test]
+    fn pointer_memory_object_survives_a_same_object_loop_phi() {
+        let mut memory_objects = Arena::new();
+        let shared = memory_objects.push(MemoryObjectDecl {
+            name: Some("shared".to_string()),
+            ty: MirType::I32,
+            object: None,
+            kind: LocalKind::Temp,
+            source: Some(LocalId::from_raw(0)),
+            bytes: 8,
+            align: 8,
+        });
+        let loop_block = MirSsaBlockId::from_raw(1);
+        let mut values = Arena::new();
+        let source = values.push(pointer_value("source"));
+        let mut merged_decl = pointer_value("merged");
+        merged_decl.origin = MirSsaValueOrigin::Phi { block: loop_block };
+        let merged = values.push(merged_decl);
+        let back = values.push(pointer_value("back"));
+        let mut blocks = Arena::new();
+        let entry = blocks.push(MirSsaBlock {
+            source: BasicBlockId::from_raw(0),
+            phis: Vec::new(),
+            statements: vec![MirSsaStatement::Assign {
+                dst: source,
+                rvalue: MirSsaRvalue::AddressOf(MirSsaPlace::Memory(shared)),
+            }],
+            terminator: MirSsaTerminator::Goto(loop_block),
+        });
+        let actual_loop = blocks.push(MirSsaBlock {
+            source: BasicBlockId::from_raw(1),
+            phis: vec![MirSsaPhi {
+                dst: merged,
+                source: LocalId::from_raw(0),
+                kind: MirSsaPhiKind::Merge,
+                incomings: vec![
+                    MirSsaIncoming {
+                        block: entry,
+                        value: source,
+                    },
+                    MirSsaIncoming {
+                        block: loop_block,
+                        value: back,
+                    },
+                ],
+            }],
+            statements: vec![MirSsaStatement::Assign {
+                dst: back,
+                rvalue: MirSsaRvalue::Use(MirSsaOperand::Value(merged)),
+            }],
+            terminator: MirSsaTerminator::Goto(loop_block),
+        });
+        assert_eq!(actual_loop, loop_block);
+        let program = lower_mir_ssa_to_lir(&MirSsaProgram {
+            symbols: SymbolTable::new(),
+            globals: Vec::new(),
+            functions: vec![MirSsaFunction {
+                symbol: SymbolId::from_raw(0),
+                sig: FunctionSig {
+                    ret: HirType::Void,
+                    params: Vec::new(),
+                },
+                memory_objects,
+                values,
+                blocks,
+                entry,
+            }],
+        })
+        .expect("expected loop phi lowering to succeed");
+        let function = &program.functions[0];
+        let source_object =
+            lookup_memory_object(function, "source").expect("expected source object");
+        assert_eq!(
+            lookup_memory_object(function, "merged"),
+            Some(source_object)
+        );
+        assert_eq!(lookup_memory_object(function, "back"), Some(source_object));
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::collection::{Arena, Id};
 use crate::hir::symbol::SymbolId;
@@ -75,6 +75,12 @@ pub struct MachineFrameObject {
     pub name: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MachineMemoryObject {
+    Frame(MachineFrameObjectId),
+    Global(SymbolId),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MachineOperand {
     Reg(MachineReg),
@@ -103,6 +109,7 @@ impl MachineOperand {
 pub struct MachineInst {
     pub opcode: MachineOpcode,
     pub operands: Vec<MachineOperand>,
+    pub memory_object: Option<MachineMemoryObject>,
     pub implicit_uses: Vec<PhysReg>,
     pub implicit_defs: Vec<PhysReg>,
 }
@@ -112,6 +119,7 @@ impl MachineInst {
         Self {
             opcode,
             operands,
+            memory_object: None,
             implicit_uses: Vec::new(),
             implicit_defs: Vec::new(),
         }
@@ -124,6 +132,11 @@ impl MachineInst {
     ) -> Self {
         self.implicit_uses = implicit_uses;
         self.implicit_defs = implicit_defs;
+        self
+    }
+
+    pub fn with_memory_object(mut self, memory_object: Option<MachineMemoryObject>) -> Self {
+        self.memory_object = memory_object;
         self
     }
 
@@ -231,6 +244,7 @@ pub struct MachineFunction {
     pub entry: MachineBlockId,
     pub max_outgoing_arg_bytes: i64,
     pub vector_abi: MachineVectorAbi,
+    schedule_locks: BTreeSet<MachineBlockId>,
 }
 
 impl MachineFunction {
@@ -246,6 +260,7 @@ impl MachineFunction {
             entry,
             max_outgoing_arg_bytes: 0,
             vector_abi: MachineVectorAbi::default(),
+            schedule_locks: BTreeSet::new(),
         }
     }
 
@@ -257,6 +272,18 @@ impl MachineFunction {
         if let Some(block) = self.blocks.get_mut(block) {
             block.insts.push(inst);
         }
+    }
+
+    pub(crate) fn lock_block_schedule(&mut self, block: MachineBlockId) -> bool {
+        if self.blocks.get(block).is_none() {
+            return false;
+        }
+        self.schedule_locks.insert(block);
+        true
+    }
+
+    pub(crate) fn block_schedule_is_locked(&self, block: MachineBlockId) -> bool {
+        self.schedule_locks.contains(&block)
     }
 
     pub fn add_vreg(

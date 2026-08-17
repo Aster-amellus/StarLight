@@ -22,7 +22,15 @@ const MAX_LATE_FILLER_LOOKAHEAD: usize = 24;
 
 pub fn schedule_machine_function(function: &mut MachineFunction) -> MachineScheduleStats {
     let mut stats = MachineScheduleStats::default();
-    for (_, block) in function.blocks.iter_mut() {
+    let locked = function
+        .blocks
+        .ids()
+        .filter(|block| function.block_schedule_is_locked(*block))
+        .collect::<Vec<_>>();
+    for (block_id, block) in function.blocks.iter_mut() {
+        if locked.contains(&block_id) {
+            continue;
+        }
         let mut index = 0usize;
         while index < block.insts.len() {
             if !is_schedulable_load(&block.insts[index]) {

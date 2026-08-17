@@ -15,6 +15,9 @@ pub mod mir;
 use error::CompileError;
 use frontend::parser::Parser;
 
+pub use codegen::riscv::machine::{
+    RiscvInstructionTiming, RiscvModuloSchedulerConfig, RiscvResourceUsage, RiscvSchedResource,
+};
 pub use codegen::riscv::vector_adapter::{RvvBackendCapabilities, RvvBackendCapability};
 pub use codegen::target::{BuiltinProfile, ExecutableSpec};
 pub use frontend::features::{CommonCFeature, CommonCFeatureSet};
@@ -84,6 +87,7 @@ pub struct CompilerConfig {
     type_spec: Option<Box<ExecutableTypeSpec>>,
     target: TargetSelection,
     rvv_backend_capabilities: RvvBackendCapabilities,
+    modulo_scheduler: RiscvModuloSchedulerConfig,
     require_vector: bool,
 }
 
@@ -118,6 +122,10 @@ impl CompilerConfig {
 
     pub const fn rvv_backend_capabilities(&self) -> &RvvBackendCapabilities {
         &self.rvv_backend_capabilities
+    }
+
+    pub const fn modulo_scheduler(&self) -> &RiscvModuloSchedulerConfig {
+        &self.modulo_scheduler
     }
 
     pub const fn require_vector(&self) -> bool {
@@ -166,6 +174,12 @@ impl CompilerConfig {
 
     pub fn with_rvv_backend_capabilities(mut self, capabilities: RvvBackendCapabilities) -> Self {
         self.rvv_backend_capabilities = capabilities;
+        self
+    }
+
+    /// Configure the optional RV64 machine modulo scheduler.
+    pub fn with_modulo_scheduler(mut self, config: RiscvModuloSchedulerConfig) -> Self {
+        self.modulo_scheduler = config;
         self
     }
 
@@ -218,8 +232,12 @@ pub fn compile_to_asm_with_config_and_debug(
     let target = config.target().executable()?;
     let require_vector = config.require_vector();
     let rvv_backend_capabilities = config.rvv_backend_capabilities().clone();
+    let modulo_scheduler = config.modulo_scheduler().clone();
     if require_vector && !options.optimize {
         return Err(CompileError::new("require_vector requires -O1"));
+    }
+    if modulo_scheduler.is_enabled() && !options.optimize {
+        return Err(CompileError::new("modulo scheduling requires -O1"));
     }
     let pipeline_config = config.with_require_vector(false);
     match target.profile() {
@@ -235,7 +253,7 @@ pub fn compile_to_asm_with_config_and_debug(
                 &target,
                 &rvv_backend_capabilities,
             )?;
-            codegen::riscv::emit_program(&program, options)
+            codegen::riscv::emit_program_with_modulo_scheduler(&program, options, &modulo_scheduler)
         }
         codegen::target::TargetProfile::Rvv10Fixed
         | codegen::target::TargetProfile::Rvv10Scalable => {
@@ -246,7 +264,11 @@ pub fn compile_to_asm_with_config_and_debug(
                     &target,
                     &rvv_backend_capabilities,
                 )?;
-                return codegen::riscv::emit_program(&program, options);
+                return codegen::riscv::emit_program_with_modulo_scheduler(
+                    &program,
+                    options,
+                    &modulo_scheduler,
+                );
             }
             let mut scalar_mir = build_unprepared_mir(source, pipeline_config, debug)?;
             let mut vector_mir = scalar_mir.clone();
@@ -260,7 +282,11 @@ pub fn compile_to_asm_with_config_and_debug(
                     &target,
                     &rvv_backend_capabilities,
                 )?;
-                return codegen::riscv::emit_program(&scalar_lir, options);
+                return codegen::riscv::emit_program_with_modulo_scheduler(
+                    &scalar_lir,
+                    options,
+                    &modulo_scheduler,
+                );
             }
             let vector_lir = build_lir_from_prepared_mir(&vector_mir, options, debug)?;
             codegen::riscv::vector_adapter::validate_explicit_rvv_intrinsics(
@@ -275,7 +301,10 @@ pub fn compile_to_asm_with_config_and_debug(
                 &rvv_backend_capabilities,
                 &vector_plans.loops,
                 &vector_plans.slp,
-                require_vector,
+                codegen::riscv::vector_lower::VectorEmitOptions {
+                    require_vector,
+                    modulo_scheduler: &modulo_scheduler,
+                },
             )? {
                 codegen::riscv::vector_lower::VectorEmitAttempt::Emitted(result) => Ok(result.asm),
                 codegen::riscv::vector_lower::VectorEmitAttempt::Rejected(_) => {
@@ -286,7 +315,11 @@ pub fn compile_to_asm_with_config_and_debug(
                         &target,
                         &rvv_backend_capabilities,
                     )?;
-                    codegen::riscv::emit_program(&scalar_lir, options)
+                    codegen::riscv::emit_program_with_modulo_scheduler(
+                        &scalar_lir,
+                        options,
+                        &modulo_scheduler,
+                    )
                 }
             }
         }

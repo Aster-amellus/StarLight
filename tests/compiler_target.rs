@@ -1,10 +1,12 @@
+use starlight_compiler::codegen::riscv::machine::{MachineOpcode, RvOpcode};
 use starlight_compiler::codegen::target::TargetProfile;
 use starlight_compiler::codegen::vector::{
     AbiSpec, InactiveLanePolicy, MaskRepresentation, RegisterRef, VectorCallingConvention,
 };
 use starlight_compiler::{
-    BuiltinProfile, CompileOptions, CompilerConfig, CompilerDebugOptions, TargetSelection,
-    compile_to_asm, compile_to_asm_with_config, compile_to_lir_dump_with_config_and_debug,
+    BuiltinProfile, CompileOptions, CompilerConfig, CompilerDebugOptions, RiscvInstructionTiming,
+    RiscvModuloSchedulerConfig, RiscvSchedResource, TargetSelection, compile_to_asm,
+    compile_to_asm_with_config, compile_to_lir_dump_with_config_and_debug,
     compile_to_mir_dump_with_config_and_debug,
 };
 
@@ -29,6 +31,37 @@ int main() {
   return output[36];
 }
 "#;
+
+#[test]
+fn invalid_modulo_scheduler_configuration_is_rejected_at_codegen_entry() {
+    let config = CompilerConfig::new()
+        .with_optimize(true)
+        .with_modulo_scheduler(
+            RiscvModuloSchedulerConfig::enabled(2, 2, 1).with_max_search_states(0),
+        );
+    let error = compile_to_asm_with_config(SCALAR_SOURCE, config)
+        .expect_err("zero modulo search budget must be rejected");
+    assert!(
+        error
+            .to_string()
+            .contains("modulo schedule search budget must be non-zero")
+    );
+}
+
+#[test]
+fn configured_modulo_scheduler_runs_through_the_scalar_codegen_pipeline() {
+    let config = CompilerConfig::new()
+        .with_optimize(true)
+        .with_modulo_scheduler(
+            RiscvModuloSchedulerConfig::enabled(2, 2, 1).with_opcode_timing(
+                MachineOpcode::Rv(RvOpcode::Lw),
+                RiscvInstructionTiming::single_resource(3, 1, RiscvSchedResource::LoadStore, 1),
+            ),
+        );
+    let assembly = compile_to_asm_with_config(VECTOR_SOURCE, config)
+        .expect("configured scalar codegen must remain valid");
+    assert!(assembly.contains("main:"));
+}
 
 #[test]
 fn default_config_keeps_scalar_target_and_byte_identical_assembly() {

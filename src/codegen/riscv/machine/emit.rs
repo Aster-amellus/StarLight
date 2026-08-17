@@ -1146,6 +1146,14 @@ fn emit_parallel_copy(
             });
         }
     }
+    let int_scratch = parallel_copy_scratch(RegClass::Int);
+    let float_scratch = parallel_copy_scratch(RegClass::Float);
+    let int_scratch_used = pending
+        .iter()
+        .any(|copy| copy.dst == int_scratch || copy.src == int_scratch);
+    let float_scratch_used = pending
+        .iter()
+        .any(|copy| copy.dst == float_scratch || copy.src == float_scratch);
     while !pending.is_empty() {
         if let Some(index) = pending
             .iter()
@@ -1158,6 +1166,15 @@ fn emit_parallel_copy(
 
         let copy = pending[0].clone();
         let scratch = parallel_copy_scratch(copy.class);
+        let scratch_used = match copy.class {
+            RegClass::Int => int_scratch_used,
+            RegClass::Float => float_scratch_used,
+        };
+        if scratch_used {
+            return Err(CompileError::new(format!(
+                "internal error: parallel copy uses reserved scratch register '{scratch}'"
+            )));
+        }
         emit_move(out, scratch, &copy.src, copy.class, copy.bank);
         for pending_copy in &mut pending {
             if pending_copy.src == copy.src {
@@ -1196,7 +1213,9 @@ mod tests {
     use crate::hir::symbol::SymbolId;
 
     use super::*;
-    use crate::codegen::riscv::machine::target::{A0, A1, A2, A3};
+    use crate::codegen::riscv::machine::target::{
+        A0, A1, A2, A3, FA0, FA1, FA2, FT11, Rv64GcTarget,
+    };
 
     #[test]
     fn parallel_copy_size_bound_covers_multiple_cycles() {
@@ -1222,6 +1241,28 @@ mod tests {
         assert!(
             emitted.len() as u64 * 4 <= estimated_inst_size_upper_bound(&inst),
             "emitted={emitted:?}"
+        );
+    }
+
+    #[test]
+    fn parallel_copy_rejects_reserved_float_scratch_conflict() {
+        let target = Rv64GcTarget::default();
+        assert!(target.is_reserved(FT11));
+        assert!(!target.allocatable_regs(RegClass::Float).contains(&FT11));
+        let operands = vec![
+            MachineOperand::reg(MachineReg::phys(FA0)),
+            MachineOperand::reg(MachineReg::phys(FA1)),
+            MachineOperand::reg(MachineReg::phys(FA1)),
+            MachineOperand::reg(MachineReg::phys(FA0)),
+            MachineOperand::reg(MachineReg::phys(FT11)),
+            MachineOperand::reg(MachineReg::phys(FA2)),
+        ];
+        let error = emit_parallel_copy(&operands, &mut Vec::new())
+            .expect_err("reserved scratch conflict must not emit incorrect moves");
+        assert!(
+            error
+                .to_string()
+                .contains("reserved scratch register 'ft11'")
         );
     }
 

@@ -26,16 +26,24 @@ pub mod loop_invariant;
 pub mod lower;
 #[path = "machine/matrix.rs"]
 pub mod matrix;
+#[path = "machine/modulo_schedule.rs"]
+mod modulo_schedule;
 #[path = "machine/opcode.rs"]
 pub mod opcode;
 #[path = "machine/regalloc.rs"]
 pub mod regalloc;
+#[path = "machine/sched_model.rs"]
+mod sched_model;
 #[path = "machine/schedule.rs"]
 pub mod schedule;
+#[path = "machine/schedule_dag.rs"]
+mod schedule_dag;
 #[path = "machine/slot.rs"]
 pub mod slot;
 #[path = "machine/spill.rs"]
 pub mod spill;
+#[path = "machine/swing_modulo.rs"]
+pub(crate) mod swing_modulo;
 #[path = "machine/target.rs"]
 pub mod target;
 #[path = "machine/verify.rs"]
@@ -82,10 +90,17 @@ pub(crate) use loop_invariant::{
 pub use lower::lower_lir_function_to_machine;
 pub(crate) use lower::{MachineLoweringOutput, lower_lir_function_to_machine_with_maps};
 pub use matrix::{MachineAllocationError, MachineAllocationInterference, MachineAllocationMatrix};
+pub(crate) use modulo_schedule::{
+    ModuloPipelineStats, ModuloSearchBudget, pipeline_modulo_loop_candidates,
+};
 pub use opcode::{MachineOpcode, OperandProfile, PseudoOpcode, RvExtension, RvOpcode};
 pub use regalloc::{
     GreedyMachineAllocation, GreedyMachineAllocationStats, GreedyMachineAllocator,
     GreedyMachineAllocatorConfig, MachineSplitPlan, MachineSplitReason,
+};
+pub(crate) use sched_model::MachineSchedModel;
+pub use sched_model::{
+    RiscvInstructionTiming, RiscvModuloSchedulerConfig, RiscvResourceUsage, RiscvSchedResource,
 };
 pub use schedule::{MachineScheduleStats, schedule_machine_function};
 pub use slot::{SlotIndex, SlotPhase};

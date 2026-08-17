@@ -297,6 +297,7 @@ fn production_param_storage_type_mismatch_rejects() {
         ty: MirType::F32,
         kind: LocalKind::Param,
         source: Some(LocalId::from_raw(0)),
+        memory_object: None,
     });
 
     let error = lower_lir_function_to_machine(&symbols, &lir).unwrap_err();
@@ -455,6 +456,7 @@ fn production_call_destination_type_mismatch_rejects() {
         ty: MirType::F32,
         kind: LocalKind::Temp,
         source: None,
+        memory_object: None,
     });
     let block = lir.blocks.get_mut(lir.entry).unwrap();
     let LirTerminator::Call {

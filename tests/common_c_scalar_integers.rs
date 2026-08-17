@@ -8,8 +8,10 @@ use starlight_compiler::mir::{
 };
 use starlight_compiler::{
     CommonCFeature, CommonCFeatureSet, CompileOptions, CompilerConfig, LanguageProfile,
-    TypeFeature, TypeFeatureSet, build_mir_with_config, build_typed_hir_with_config,
-    codegen::riscv::machine::global_bytes as lir_global_bytes, compile_to_asm_with_config,
+    RiscvInstructionTiming, RiscvModuloSchedulerConfig, RiscvSchedResource, TypeFeature,
+    TypeFeatureSet, build_mir_with_config, build_typed_hir_with_config,
+    codegen::riscv::machine::{MachineOpcode, RvOpcode, global_bytes as lir_global_bytes},
+    compile_to_asm_with_config,
 };
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +26,15 @@ fn scalar_integer_config() -> CompilerConfig {
 
 fn scalar_integer_o1_config() -> CompilerConfig {
     scalar_integer_config().with_compile_options(CompileOptions { optimize: true })
+}
+
+fn modulo_scheduler_config() -> CompilerConfig {
+    scalar_integer_o1_config().with_modulo_scheduler(
+        RiscvModuloSchedulerConfig::enabled(2, 2, 1).with_opcode_timing(
+            MachineOpcode::Rv(RvOpcode::Lw),
+            RiscvInstructionTiming::single_resource(3, 1, RiscvSchedResource::LoadStore, 1),
+        ),
+    )
 }
 
 fn scalar_integer_enum_config() -> CompilerConfig {
@@ -56,6 +67,10 @@ fn run_starlight(source: &str, config: CompilerConfig) -> i32 {
         Ok(asm) => asm,
         Err(error) => panic!("{error}"),
     };
+    run_starlight_assembly(&asm)
+}
+
+fn run_starlight_assembly(asm: &str) -> i32 {
     let asm_path = temp_path("s");
     let bin_path = temp_path("bin");
     std::fs::write(&asm_path, asm).unwrap();
@@ -117,6 +132,102 @@ fn run_starlight_with_c_harness(
     let _ = std::fs::remove_file(&harness_path);
     let _ = std::fs::remove_file(&bin_path);
     status.code().unwrap_or(-1)
+}
+
+#[test]
+fn modulo_scheduler_executes_a_long_counted_memory_loop() {
+    let source = r#"
+        int input[37];
+        int output[37];
+        int main() {
+            int i = 0;
+            while (i < 37) {
+                output[i] = input[i] + 7;
+                i = i + 1;
+            }
+            return output[36];
+        }
+    "#;
+    assert_eq!(run_starlight(source, modulo_scheduler_config()), 7);
+}
+
+#[test]
+fn modulo_scheduler_executes_a_reduction_live_out() {
+    let source = r#"
+        int input[37];
+        int main() {
+            int i = 0;
+            int sum = 0;
+            while (i < 37) {
+                sum = sum + input[i] + 3;
+                i = i + 1;
+            }
+            return sum;
+        }
+    "#;
+    let baseline = compile_to_asm_with_config(source, scalar_integer_o1_config())
+        .unwrap_or_else(|error| panic!("baseline reduction compile failed: {error}"));
+    let scheduled = compile_to_asm_with_config(source, modulo_scheduler_config())
+        .unwrap_or_else(|error| panic!("scheduled reduction compile failed: {error}"));
+    assert_ne!(
+        scheduled, baseline,
+        "the reduction must reach modulo code generation"
+    );
+    assert_eq!(run_starlight_assembly(&scheduled), 111);
+}
+
+#[test]
+fn modulo_scheduler_executes_an_if_converted_conditional_loop() {
+    let source = r#"
+        int main() {
+            int i = 0;
+            int sum = 0;
+            while (i < 8) {
+                if (i < 4) {
+                    sum = sum + i;
+                }
+                i = i + 1;
+            }
+            return sum;
+        }
+    "#;
+    let baseline = compile_to_asm_with_config(source, scalar_integer_o1_config())
+        .unwrap_or_else(|error| panic!("baseline conditional compile failed: {error}"));
+    let scheduled = compile_to_asm_with_config(source, modulo_scheduler_config())
+        .unwrap_or_else(|error| panic!("scheduled conditional compile failed: {error}"));
+    assert_ne!(
+        scheduled, baseline,
+        "the safely if-converted loop must reach modulo code generation"
+    );
+    assert_eq!(run_starlight_assembly(&scheduled), 6);
+}
+
+#[test]
+fn modulo_scheduler_executes_a_constant_induction_break() {
+    let source = r#"
+        int input[37];
+        int main() {
+            int i = 0;
+            int sum = 0;
+            while (i < 37) {
+                if (i == 5) {
+                    break;
+                }
+                sum = sum + input[i] + 1;
+                i = i + 1;
+            }
+            return sum;
+        }
+    "#;
+    let baseline = compile_to_asm_with_config(source, scalar_integer_o1_config())
+        .unwrap_or_else(|error| panic!("baseline break compile failed: {error}"));
+    let scheduled = compile_to_asm_with_config(source, modulo_scheduler_config())
+        .unwrap_or_else(|error| panic!("scheduled break compile failed: {error}"));
+    assert_ne!(
+        scheduled, baseline,
+        "the proven constant-IV break must reach modulo code generation"
+    );
+    assert_eq!(run_starlight_assembly(&scheduled), 5);
 }
 
 fn main_return_expr(source: &str) -> HirExpr {

@@ -1,9 +1,38 @@
 # StarLight 后端 Lowering 与 Scheduling 完整实施计划
 
-- 状态：设计完成，尚未准入任何行为变更
-- 工作分支：`plan/backend-scheduling-architecture`
-- 基线：`7187a9d`，计划创建时工作区已有用户改动，因此后续每个实现补丁都必须重新冻结基线
-- 日期：2026-08-13
+- 状态：传统 SMS 的 correctness-first 子集已在显式 tune model 下实现；默认代码生成保持关闭
+- 工作分支：`feature/modulo-scheduler`
+- 实现基线：`09a9486`
+- 更新日期：2026-08-18
+
+## 0. 当前已实现边界
+
+当前实现不是“对任意循环都尝试发射”的宽松版本。它接受经过证明的单 preheader、
+单 latch、零起点 i32 单位步长 counted natural loop；一次语义迭代可以跨越由无条件边
+连接的多个 basic block。控制 IV 若被纯整数条件或数据计算读取，会作为正式的
+loop-carried recurrence 进入 DDG，而不是在 expansion 时错误丢弃。MIR 已证明安全的
+条件 reduction 先 if-convert 为掩码计算；Machine 层仍保留双后继的条件不猜测执行，
+直接回退标量。循环定义的标量 live-out 会在 epilogue 完全排空后，从最后逻辑迭代
+对应的旋转寄存器 bank 恢复。
+
+多出口只在能消除控制语义时进入 SMS：循环入口的 `iv == 常量` break 必须和正常退出边
+汇合到同一个最终出口，并被严格证明为 `min(原 bound, 常量)`，因此不投机任何循环体
+副作用。任意 data-dependent break、带独立 cleanup 的出口、call、fixed/implicit register、
+vector/mask bank、未知 opcode 和不能证明的 CFG 都 fail closed。
+
+已实现的闭环包括：跨迭代 RAW DDG、阶段重命名后的 register anti/output dependence
+消除、保守 unknown-memory 顺序、同一正步长指针递推的精确 byte-range dependence、
+RecMII/ResMII、有限搜索预算的 modulo reservation table、schedule verifier、短循环
+标量 guard、prologue/kernel/epilogue、旋转寄存器的 parallel copy、生成块 schedule lock，
+live-out 最终值恢复，以及与标量 baseline 对称的 pre-RA scheduling 和 GreedyRA/frame
+回退门。SSA→LIR→Machine 保留 frame/global/unknown memory-object 合同；只有两个已知且
+不同的对象能消除 alias edge，unknown 始终保守。Swing placement 使用 SCC、ASAP/ALAP、
+mobility、recurrence score 和双向放置；最多四个 verified schedule 在真实 GreedyRA/frame
+之后按稳定代价元组选优，小 DAG 的 exact search 只作为 completeness fallback。
+
+微架构参数与 ISA 分离。`RiscvModuloSchedulerConfig` 默认关闭；只有调用者显式给出
+issue width、整数单元容量、load/store 单元容量和必要的 opcode timing 后才允许发射。
+未校准 BOOM v3 参数前，不存在冒充真实硬件的内建 tune。
 
 ## 1. 结论先行
 
@@ -516,14 +545,16 @@ schedule_post_ra(function, target)
 
 - innermost natural loop；
 - unique preheader、single latch、single normal exit；
-- 第一版只接收单 block kernel 或已证明可 if-convert 的 straight-line body；
+- 接收单 block kernel，或可沿唯一内部后继线性化的多 block body；仍有双后继的条件
+  必须先由 MIR 证明可 if-convert，否则回退标量；
 - canonical induction 与可恢复 trip count/min-trip proof；
 - 无 call、unknown side effect、volatile、atomic、fence、CSR/system、indirect branch；
 - 所有 memory dependence 都有 `NoAlias` 或已知非负 iteration distance；
 - 无不可展开 pseudo、不可复制 control operand 或异常边；
 - 代码增长与估算 modulo pressure 在 target budget 内。
 
-`Unknown` 一律拒绝，不做 optimistic fallback。
+`Unknown` 不做 optimistic no-alias：必须保留同迭代和跨迭代保守 memory edge；若这些
+edge 使 MII/placement 无收益，候选自然被拒绝。
 
 ### 9.3 Loop DDG
 
@@ -903,7 +934,8 @@ sms_rejected_after_ra_spill / code_growth / verifier
 
 - 不实现 SelectionDAG 克隆；
 - 不同时维护 List、Bidirectional、IMS、SMS 四条生产算法；
-- 不在第一版做跨 basic-block/trace scheduling；
+- 不做任意跨 basic-block/trace scheduling；只线性化已证明单入口、唯一内部后继的
+  counted-loop 迭代区域；
 - 不因为 RVWMO 放松语言 alias 或 atomic/fence 语义；
 - 不在没有目标数据时猜 BOOM pipeline 参数；
 - 不复活已退役的通用 polyhedral scheduler；

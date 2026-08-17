@@ -44,6 +44,13 @@ pub struct VRegDecl {
     pub ty: MirType,
     pub kind: LocalKind,
     pub source: Option<LocalId>,
+    pub memory_object: Option<LirMemoryObject>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LirMemoryObject {
+    FrameObject(FrameObjectId),
+    Global(SymbolId),
 }
 
 /// Object that will be allocated to stack frame
