@@ -170,8 +170,25 @@ class FuzzRunnerTests(unittest.TestCase):
                 import sys
                 from pathlib import Path
 
+                args = sys.argv[1:]
                 output = Path(sys.argv[sys.argv.index("-o") + 1])
-                inputs = [Path(arg) for arg in sys.argv[1:] if not arg.startswith("-") and arg != str(output)]
+                if "-S" in args:
+                    sources = [Path(arg) for arg in args if arg.endswith((".c", ".cpp"))]
+                    if len(sources) != 1:
+                        sys.exit(2)
+                    text = sources[0].read_text(encoding="utf-8")
+                    if "INVALID" in text:
+                        print("invalid generated program", file=sys.stderr)
+                        sys.exit(1)
+                    if "RAW_REFERENCE" in text:
+                        text = "RAW_FF\\n"
+                    output.write_text(text, encoding="utf-8")
+                    sys.exit(0)
+                inputs = [
+                    Path(arg)
+                    for arg in args
+                    if arg.endswith((".s", ".S")) and Path(arg).name != "rv64-completion.S"
+                ]
                 if not inputs:
                     sys.exit(2)
                 shutil.copyfile(inputs[0], output)
@@ -185,13 +202,55 @@ class FuzzRunnerTests(unittest.TestCase):
             textwrap.dedent(
                 """\
                 #!/usr/bin/env python3
+                import os
+                import signal
+                import struct
                 import sys
+                import zlib
                 from pathlib import Path
 
-                program = Path(sys.argv[-1]).read_text(encoding="utf-8")
-                if "EXIT7" in program:
-                    sys.exit(7)
-                sys.stdout.write(program)
+                program = Path(sys.argv[-1]).read_bytes()
+                if b"RUNTIME_NONZERO" in program:
+                    sys.exit(9)
+                if b"RUNTIME_SIGNAL" in program:
+                    os.kill(os.getpid(), signal.SIGSEGV)
+                if b"RESULT_ZERO" in program:
+                    result = 0
+                elif b"RESULT_NEGATIVE" in program:
+                    result = 0xffffffff
+                elif b"EXIT7" in program:
+                    result = 7
+                elif b"RAW_FF" in program:
+                    result = 0xffffffff
+                elif b"RAW_FE" in program:
+                    result = 0xfefefefe
+                else:
+                    result = zlib.crc32(program)
+                checksum = result ^ 0x9e3779b97f4a7c15
+                record = bytearray(
+                    b"STLRUN1\\0"
+                    + struct.pack("<IIQQ", 1, 0, result, checksum)
+                    + b"COMPLETE"
+                )
+                if b"BAD_MAGIC" in program:
+                    record[0] ^= 1
+                if b"BAD_VERSION" in program:
+                    record[8] = 2
+                if b"BAD_FLAGS" in program:
+                    record[12] = 1
+                if b"BAD_PADDING" in program:
+                    record[20] = 1
+                if b"BAD_CHECKSUM" in program:
+                    record[24] ^= 1
+                if b"BAD_MARKER" in program:
+                    record[32] ^= 1
+                if b"TRUNCATED_RECORD" in program:
+                    record = record[:-1]
+                if b"EXTRA_RECORD" in program:
+                    record += b"x"
+                if b"RUNTIME_STDERR" in program:
+                    sys.stderr.buffer.write(b"unexpected runtime output")
+                sys.stdout.buffer.write(record)
                 sys.exit(0)
                 """
             ),
@@ -215,9 +274,11 @@ class FuzzRunnerTests(unittest.TestCase):
                     if "INVALID" in text:
                         print("invalid generated program", file=sys.stderr)
                         sys.exit(1)
-                    payload = "clang-only\\\\n" if "HOST_DISAGREE" in text and {name == "clang"!r} else text.replace("\\\\", "\\\\\\\\").replace('"', '\\\\"').replace("\\n", "\\\\n")
-                    output.write_text("#!/usr/bin/env python3\\nimport sys\\nsys.stdout.write(\\"" + payload + "\\")\\n", encoding="utf-8")
-                    output.chmod(0o755)
+                    if "HOST_DISAGREE" in text and {name == "clang"!r}:
+                        text = "clang-only\\n"
+                    if "RAW_REFERENCE" in text and {name == "clang"!r}:
+                        text = "RAW_FE\\n"
+                    output.write_text(text, encoding="utf-8")
                     """
                 ),
                 encoding="utf-8",
@@ -644,7 +705,7 @@ class FuzzRunnerTests(unittest.TestCase):
         self.assertEqual("SKIP", row["status"])
         self.assertEqual("configured-source-no-reference", row["class"])
         artifact = ROOT / row["artifact_dir"]
-        self.assertFalse((artifact / "gcc").exists())
+        self.assertFalse((artifact / "gcc-o0").exists())
         self.assertIn("no equivalent ordinary-C", (artifact / "reference-policy.txt").read_text(encoding="utf-8"))
 
     def test_type_spec_differential_uses_explicit_plain_c_reference(self) -> None:
@@ -941,7 +1002,7 @@ class FuzzRunnerTests(unittest.TestCase):
         self.assertEqual("FAIL", rows[0]["status"])
         self.assertEqual("unsupported-generator-shape", rows[0]["class"])
         artifact = Path(ROOT, rows[0]["artifact_dir"])
-        self.assertFalse((artifact / "gcc").exists())
+        self.assertFalse((artifact / "gcc-o0").exists())
         self.assertTrue((artifact / "unsupported-generator-shape.txt").is_file())
 
     def test_yarpgen_differential_passes_self_contained_single_source(self) -> None:
@@ -995,8 +1056,12 @@ class FuzzRunnerTests(unittest.TestCase):
         self.assertEqual("PASS", rows[0]["status"])
         self.assertEqual("none", rows[0]["class"])
         artifact = Path(ROOT, rows[0]["artifact_dir"])
-        self.assertTrue((artifact / "gcc" / "gcc.stdout").is_file())
-        self.assertTrue((artifact / "starlight" / "run.o1" / "stdout.txt").is_file())
+        self.assertTrue((artifact / "gcc-o0" / "completion.json").is_file())
+        self.assertTrue((artifact / "gcc-o2" / "completion.json").is_file())
+        self.assertTrue((artifact / "clang-o0" / "completion.json").is_file())
+        self.assertTrue((artifact / "clang-o2" / "completion.json").is_file())
+        self.assertTrue((artifact / "starlight-o0" / "run.o0" / "completion.json").is_file())
+        self.assertTrue((artifact / "starlight-o1" / "run.o1" / "completion.json").is_file())
 
     def test_yarpgen_single_self_contained_source_runs_differential(self) -> None:
         self.write_fake_host_compilers()
@@ -1049,8 +1114,12 @@ class FuzzRunnerTests(unittest.TestCase):
         self.assertEqual("PASS", rows[0]["status"])
         self.assertEqual("none", rows[0]["class"])
         artifact = Path(ROOT, rows[0]["artifact_dir"])
-        self.assertTrue((artifact / "gcc").is_dir())
-        self.assertTrue((artifact / "starlight").is_dir())
+        self.assertTrue((artifact / "gcc-o0").is_dir())
+        self.assertTrue((artifact / "gcc-o2").is_dir())
+        self.assertTrue((artifact / "clang-o0").is_dir())
+        self.assertTrue((artifact / "clang-o2").is_dir())
+        self.assertTrue((artifact / "starlight-o0").is_dir())
+        self.assertTrue((artifact / "starlight-o1").is_dir())
 
     def test_csmith_with_runtime_include_fails_helper_required_bundle_before_reference(self) -> None:
         csmith = self.root / "fake-csmith.py"
@@ -1104,7 +1173,7 @@ class FuzzRunnerTests(unittest.TestCase):
         self.assertEqual("FAIL", rows[0]["status"])
         self.assertEqual("unsupported-generator-shape", rows[0]["class"])
         artifact = Path(ROOT, rows[0]["artifact_dir"])
-        self.assertFalse((artifact / "gcc").exists())
+        self.assertFalse((artifact / "gcc-o0").exists())
 
     def test_timeout_is_classified_as_timeout(self) -> None:
         source = self.write_case("sleep.c", "SLEEP\n")
@@ -1282,7 +1351,7 @@ class FuzzRunnerTests(unittest.TestCase):
         self.assertEqual("PASS", rows[0]["status"])
         self.assertEqual("unsupported-syntax", rows[0]["class"])
 
-    def test_o1_equivalence_compares_stdout_and_exit_status(self) -> None:
+    def test_o1_equivalence_compares_completion_records(self) -> None:
         same_nonzero = self.write_case("same_nonzero.c", "EXIT7\n")
         mismatch = self.write_case("mismatch.c", "O1_DIFF\n")
         manifest = self.write_manifest(
@@ -1330,6 +1399,79 @@ class FuzzRunnerTests(unittest.TestCase):
         self.assertEqual("FAIL", rows[1]["status"])
         self.assertEqual("miscompile", rows[1]["class"])
 
+    def test_run_requires_a_complete_valid_runtime_record(self) -> None:
+        cases = [
+            ("result-zero", "RESULT_ZERO", "PASS", "none"),
+            ("result-negative", "RESULT_NEGATIVE", "PASS", "none"),
+            ("bad-magic", "BAD_MAGIC", "FAIL", "invalid-completion"),
+            ("bad-version", "BAD_VERSION", "FAIL", "invalid-completion"),
+            ("bad-flags", "BAD_FLAGS", "FAIL", "invalid-completion"),
+            ("bad-padding", "BAD_PADDING", "FAIL", "invalid-completion"),
+            ("bad-checksum", "BAD_CHECKSUM", "FAIL", "invalid-completion"),
+            ("bad-marker", "BAD_MARKER", "FAIL", "invalid-completion"),
+            ("truncated", "TRUNCATED_RECORD", "FAIL", "invalid-completion"),
+            ("extra", "EXTRA_RECORD", "FAIL", "invalid-completion"),
+            ("stderr", "RUNTIME_STDERR", "FAIL", "invalid-completion"),
+            ("nonzero", "RUNTIME_NONZERO", "FAIL", "runtime-nonzero"),
+            ("crash", "RUNTIME_SIGNAL", "FAIL", "runtime-crash"),
+        ]
+        manifest_rows = []
+        for case_id, marker, _, _ in cases:
+            source = self.write_case(f"{case_id}.c", marker + "\n")
+            manifest_rows.append(
+                {
+                    "id": case_id,
+                    "stage": "pr",
+                    "generator": "corpus",
+                    "case": str(source),
+                    "profile": "common-c",
+                    "modes": "run",
+                    "expect": "accept",
+                }
+            )
+        manifest = self.write_manifest(manifest_rows)
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+            env=self.tool_env(),
+        )
+
+        self.assertEqual(1, result.returncode, result.stderr)
+        rows = {row["case_id"]: row for row in self.rows(out)}
+        self.assertEqual(len(cases), len(rows))
+        for case_id, _, status, failure_class in cases:
+            with self.subTest(case_id=case_id):
+                self.assertEqual(status, rows[case_id]["status"])
+                self.assertEqual(failure_class, rows[case_id]["class"])
+
+        zero_artifact = ROOT / rows["result-zero"]["artifact_dir"] / "run.o0"
+        negative_artifact = ROOT / rows["result-negative"]["artifact_dir"] / "run.o0"
+        self.assertEqual(40, len((zero_artifact / "stdout.txt").read_bytes()))
+        self.assertEqual(
+            0,
+            json.loads((zero_artifact / "completion.json").read_text(encoding="utf-8"))[
+                "result_i32"
+            ],
+        )
+        self.assertEqual(
+            -1,
+            json.loads((negative_artifact / "completion.json").read_text(encoding="utf-8"))[
+                "result_i32"
+            ],
+        )
+        invalid_artifact = ROOT / rows["bad-checksum"]["artifact_dir"] / "run.o0"
+        self.assertIn(
+            "completion checksum mismatch",
+            (invalid_artifact / "completion-error.txt").read_text(encoding="utf-8"),
+        )
+
     def test_differential_filters_invalid_or_disagreeing_reference_programs(self) -> None:
         self.write_fake_host_compilers()
         invalid = self.write_case("invalid.c", "INVALID\n")
@@ -1375,7 +1517,8 @@ class FuzzRunnerTests(unittest.TestCase):
 
         self.assertEqual(1, result.returncode)
         rows = self.rows(out)
-        self.assertEqual(["invalid-ub-filter", "invalid-ub-filter"], [row["class"] for row in rows])
+        self.assertEqual(["SKIP", "SKIP"], [row["status"] for row in rows])
+        self.assertEqual(["oracle-reject", "oracle-inconclusive"], [row["class"] for row in rows])
 
     def test_differential_requires_both_reference_compilers(self) -> None:
         self.write_fake_host_compilers()
@@ -1411,27 +1554,8 @@ class FuzzRunnerTests(unittest.TestCase):
         self.assertEqual("missing-tool", row["class"])
 
     def test_reference_comparison_preserves_non_utf8_bytes(self) -> None:
-        for name, byte in [("gcc", "ff"), ("clang", "fe")]:
-            tool = self.tools / name
-            tool.write_text(
-                textwrap.dedent(
-                    f"""\
-                    #!/usr/bin/env python3
-                    import sys
-                    from pathlib import Path
-
-                    output = Path(sys.argv[sys.argv.index("-o") + 1])
-                    output.write_text(
-                        "#!/usr/bin/env python3\\nimport sys\\nsys.stdout.buffer.write(bytes.fromhex('{byte}'))\\n",
-                        encoding="utf-8",
-                    )
-                    output.chmod(0o755)
-                    """
-                ),
-                encoding="utf-8",
-            )
-            tool.chmod(0o755)
-        source = self.write_case("raw-output.c", "int main(void){return 0;}\n")
+        self.write_fake_host_compilers()
+        source = self.write_case("raw-output.c", "RAW_REFERENCE\n")
         manifest = self.write_manifest(
             [
                 {
@@ -1459,12 +1583,16 @@ class FuzzRunnerTests(unittest.TestCase):
 
         self.assertEqual(1, result.returncode, result.stderr)
         row = self.rows(out)[0]
-        self.assertEqual("invalid-ub-filter", row["class"])
+        self.assertEqual("SKIP", row["status"])
+        self.assertEqual("oracle-inconclusive", row["class"])
         artifact = ROOT / row["artifact_dir"]
-        diagnostic = (artifact / "reference.diff").read_text(encoding="utf-8")
-        self.assertIn("first_difference=0\n", diagnostic)
-        self.assertIn("left_hex=ff\n", diagnostic)
-        self.assertIn("right_hex=fe\n", diagnostic)
+        diagnostic = (artifact / "reference-gcc-o0-vs-clang-o0.diff").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("binary output mismatch\n", diagnostic)
+        self.assertIn("first_difference=16\n", diagnostic)
+        self.assertIn("left_hex=0100000000000000ffffffff00000000", diagnostic)
+        self.assertIn("right_hex=0100000000000000fefefefe00000000", diagnostic)
 
     def test_predicate_succeeds_only_when_failure_class_reproduces(self) -> None:
         source = self.write_case("verify.c", "VERIFY\n")

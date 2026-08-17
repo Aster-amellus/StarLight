@@ -24,6 +24,12 @@ MANIFEST_SCHEMA_VERSION = 1
 MAX_MANIFEST_BYTES = 1024 * 1024
 PREFERRED_QEMU = Path("/usr/bin/qemu-riscv64")
 PREFERRED_YARPGEN = Path("/home/aster/yarpgen/build/yarpgen")
+RV64_COMPLETION_HARNESS = ROOT / "fuzz" / "runtime" / "rv64-completion.S"
+COMPLETION_MAGIC = b"STLRUN1\0"
+COMPLETION_MARKER = b"COMPLETE"
+COMPLETION_VERSION = 1
+COMPLETION_BYTES = 40
+COMPLETION_CHECKSUM_XOR = 0x9E3779B97F4A7C15
 EXPECTED_COMPILE_REJECT_CLASSES = frozenset(
     {
         "compile-fail",
@@ -664,7 +670,51 @@ def runtime_tools() -> tuple[str | None, str | None]:
     return resolve_tool("riscv64-linux-gnu-gcc"), resolve_tool("qemu-riscv64")
 
 
+def validate_completion_record(artifact: Path, name: str) -> CommandResult:
+    stdout = artifact / f"{name}.stdout"
+    stderr = artifact / f"{name}.stderr"
+    record = stdout.read_bytes()
+    stderr_bytes = stderr.read_bytes()
+    reason = ""
+    if len(record) != COMPLETION_BYTES:
+        reason = f"record length is {len(record)}, expected {COMPLETION_BYTES}"
+    elif record[:8] != COMPLETION_MAGIC:
+        reason = "completion magic mismatch"
+    elif int.from_bytes(record[8:12], "little") != COMPLETION_VERSION:
+        reason = "completion version mismatch"
+    elif int.from_bytes(record[12:16], "little") != 0:
+        reason = "completion flags are nonzero"
+    elif record[32:40] != COMPLETION_MARKER:
+        reason = "completion marker mismatch"
+    else:
+        value = int.from_bytes(record[16:24], "little")
+        checksum = int.from_bytes(record[24:32], "little")
+        if value >> 32:
+            reason = "completion result padding is nonzero"
+        elif checksum != value ^ COMPLETION_CHECKSUM_XOR:
+            reason = "completion checksum mismatch"
+    if not reason and stderr_bytes:
+        reason = f"runtime wrote {len(stderr_bytes)} unexpected stderr byte(s)"
+    if reason:
+        write_text(artifact / f"{name}.completion-error.txt", reason + "\n")
+        return CommandResult("FAIL", "invalid-completion", 0, False)
+    unsigned_result = int.from_bytes(record[16:20], "little")
+    signed_result = unsigned_result if unsigned_result < (1 << 31) else unsigned_result - (1 << 32)
+    completion = {
+        "schema_version": COMPLETION_VERSION,
+        "result_i32": signed_result,
+        "result_u32": unsigned_result,
+        "record_sha256": hashlib.sha256(record).hexdigest(),
+    }
+    write_text(
+        artifact / f"{name}.completion.json",
+        json.dumps(completion, indent=2, sort_keys=True) + "\n",
+    )
+    return CommandResult("PASS", "none", 0, False)
+
+
 def run_executable(argv: Sequence[str], artifact: Path, name: str, timeout: float) -> CommandResult:
+    write_text(artifact / f"{name}.cmd", shlex.join(argv) + "\n")
     result = run_command(
         argv,
         cwd=artifact,
@@ -674,13 +724,13 @@ def run_executable(argv: Sequence[str], artifact: Path, name: str, timeout: floa
     )
     if result.status == "PASS":
         write_text(artifact / f"{name}.exit-status.txt", "0\n")
-        return result
+        return validate_completion_record(artifact, name)
     if result.timed_out:
         return result
     write_text(artifact / f"{name}.exit-status.txt", f"{result.returncode}\n")
     if result.failure_class == "compiler-crash":
         return CommandResult("FAIL", "runtime-crash", result.returncode, False)
-    return CommandResult("PASS", "none", result.returncode, False)
+    return CommandResult("FAIL", "runtime-nonzero", result.returncode, False)
 
 
 def link_and_run(asm: Path, artifact: Path, timeout: float) -> CommandResult:
@@ -690,15 +740,35 @@ def link_and_run(asm: Path, artifact: Path, timeout: float) -> CommandResult:
         write_text(artifact / "stderr.txt", f"missing runtime tool: {missing}\n")
         return CommandResult("SKIP", "missing-tool", None, False)
     elf = artifact / "program.elf"
+    march = os.environ.get("RISCV_MARCH", "rv64gc")
+    mabi = os.environ.get("RISCV_MABI", "lp64d")
+    link_argv = [
+        riscv_gcc,
+        f"-march={march}",
+        f"-mabi={mabi}",
+        "-nostdlib",
+        "-nostartfiles",
+        "-static",
+        "-no-pie",
+        "-Wl,-e,_start",
+        "-Wl,--build-id=none",
+        "-Wl,--no-relax",
+        str(asm),
+        str(RV64_COMPLETION_HARNESS),
+        "-o",
+        str(elf),
+    ]
+    write_text(artifact / "link.cmd", shlex.join(link_argv) + "\n")
     link = run_command(
-        [riscv_gcc, str(asm), "-o", str(elf)],
+        link_argv,
         cwd=ROOT,
         stdout=artifact / "link.stdout",
         stderr=artifact / "link.stderr",
         timeout=timeout,
     )
     if link.status != "PASS":
-        return CommandResult("FAIL", "link-fail", link.returncode, link.timed_out)
+        failure_class = "timeout" if link.timed_out else "link-fail"
+        return CommandResult("FAIL", failure_class, link.returncode, link.timed_out)
     run = run_executable(
         [qemu, "-L", os.environ.get("RISCV_SYSROOT", "/usr/riscv64-linux-gnu"), str(elf)],
         artifact,
@@ -709,6 +779,9 @@ def link_and_run(asm: Path, artifact: Path, timeout: float) -> CommandResult:
         ("program.stdout", "stdout.txt"),
         ("program.stderr", "stderr.txt"),
         ("program.exit-status.txt", "exit-status.txt"),
+        ("program.completion.json", "completion.json"),
+        ("program.completion-error.txt", "completion-error.txt"),
+        ("program.cmd", "run.cmd"),
     ]:
         source = artifact / source_name
         if source.exists():
@@ -752,34 +825,6 @@ def compare_runtime_outputs(left_dir: Path, right_dir: Path, diff: Path) -> bool
             f"\nexit status mismatch:\n--- {left_dir / 'exit-status.txt'}\n"
             f"+++ {right_dir / 'exit-status.txt'}\n-{left_status}+{right_status}"
         )
-    return False
-
-
-def compare_host_outputs(
-    left_dir: Path,
-    left_name: str,
-    right_dir: Path,
-    right_name: str,
-    diff: Path,
-) -> bool:
-    stdout_same = compare_files(left_dir / f"{left_name}.stdout", right_dir / f"{right_name}.stdout", diff)
-    left_status = (left_dir / f"{left_name}.exit-status.txt").read_text(encoding="utf-8")
-    right_status = (right_dir / f"{right_name}.exit-status.txt").read_text(encoding="utf-8")
-    if left_status == right_status:
-        return stdout_same
-    with diff.open("a", encoding="utf-8") as handle:
-        handle.write(f"\nexit status mismatch:\n--- {left_name}\n+++ {right_name}\n-{left_status}+{right_status}")
-    return False
-
-
-def compare_host_to_starlight(host_dir: Path, host_name: str, starlight_dir: Path, diff: Path) -> bool:
-    stdout_same = compare_files(host_dir / f"{host_name}.stdout", starlight_dir / "stdout.txt", diff)
-    host_status = (host_dir / f"{host_name}.exit-status.txt").read_text(encoding="utf-8")
-    starlight_status = (starlight_dir / "exit-status.txt").read_text(encoding="utf-8")
-    if host_status == starlight_status:
-        return stdout_same
-    with diff.open("a", encoding="utf-8") as handle:
-        handle.write(f"\nexit status mismatch:\n--- {host_name}\n+++ starlight\n-{host_status}+{starlight_status}")
     return False
 
 
@@ -1062,28 +1107,70 @@ def generate_case(case: ManifestCase, artifact: Path, timeout: float) -> tuple[S
     raise FuzzError(f"unsupported generator: {case.generator}")
 
 
-def host_reference(bundle: SourceBundle, artifact: Path, compiler_name: str, timeout: float) -> CommandResult:
-    tool = resolve_tool(compiler_name)
+def target_reference(
+    bundle: SourceBundle,
+    artifact: Path,
+    compiler_name: str,
+    *,
+    optimize: bool,
+    timeout: float,
+) -> CommandResult:
+    tool_name = "riscv64-linux-gnu-gcc" if compiler_name == "gcc" else "clang"
+    tool = resolve_tool(tool_name)
     if tool is None:
         return CommandResult("SKIP", "missing-tool", None, False)
-    exe = artifact / f"{compiler_name}.exe"
+    asm = artifact / "reference.s"
     include_args = []
     for include_dir in bundle.include_dirs:
         include_args.extend(["-I", str(include_dir)])
     if bundle.runtime_include_required and not any((path / "csmith.h").is_file() for path in bundle.include_dirs):
-        write_text(artifact / f"{compiler_name}.compile.stderr", "missing Csmith runtime include csmith.h\n")
+        write_text(artifact / "compile.stderr", "missing Csmith runtime include csmith.h\n")
         return CommandResult("SKIP", "missing-runtime", None, False)
     source_args = [str(source) for source in bundle.sources]
+    march = os.environ.get("RISCV_MARCH", "rv64gc")
+    mabi = os.environ.get("RISCV_MABI", "lp64d")
+    target_args = []
+    if compiler_name == "clang":
+        target_args = [
+            "--target=riscv64-linux-gnu",
+            f"--sysroot={os.environ.get('RISCV_SYSROOT', '/usr/riscv64-linux-gnu')}",
+            "--gcc-toolchain=/usr",
+            "-fno-addrsig",
+        ]
+    argv = [
+        tool,
+        *target_args,
+        "-std=c11",
+        "-w",
+        "-S",
+        "-O2" if optimize else "-O0",
+        f"-march={march}",
+        f"-mabi={mabi}",
+        "-mno-relax",
+        "-msmall-data-limit=0",
+        "-fno-pic",
+        "-fno-pie",
+        *include_args,
+        *source_args,
+        "-o",
+        str(asm),
+    ]
+    write_text(artifact / "compile.cmd", shlex.join(argv) + "\n")
     compile_result = run_command(
-        [tool, "-std=c11", "-w", *include_args, *source_args, "-o", str(exe)],
+        argv,
         cwd=artifact,
-        stdout=artifact / f"{compiler_name}.compile.stdout",
-        stderr=artifact / f"{compiler_name}.compile.stderr",
+        stdout=artifact / "compile.stdout",
+        stderr=artifact / "compile.stderr",
         timeout=timeout,
     )
     if compile_result.status != "PASS":
-        return CommandResult("FAIL", "invalid-ub-filter", compile_result.returncode, compile_result.timed_out)
-    return run_executable([str(exe)], artifact, compiler_name, timeout)
+        failure_class = "oracle-timeout" if compile_result.timed_out else "oracle-reject"
+        return CommandResult("SKIP", failure_class, compile_result.returncode, compile_result.timed_out)
+    result = link_and_run(asm, artifact, timeout)
+    if result.status == "FAIL":
+        failure_class = "oracle-timeout" if result.timed_out else "oracle-runtime-fail"
+        return CommandResult("SKIP", failure_class, result.returncode, result.timed_out)
+    return result
 
 
 def run_differential(
@@ -1116,7 +1203,7 @@ def run_differential(
         )
         write_text(
             artifact / "reference-policy.txt",
-            "host compilers use the explicitly supplied, ordinary-C equivalent source\n"
+            "target compilers use the explicitly supplied, ordinary-C equivalent source\n"
             f"source={display_path(reference_source)}\n"
             f"sha256={sha256_file(reference_snapshot)}\n",
         )
@@ -1126,30 +1213,65 @@ def run_differential(
             "skipped: configured aliases are not C declarations; no equivalent ordinary-C reference_case was supplied\n",
         )
         return CommandResult("SKIP", "configured-source-no-reference", None, False)
-    gcc_dir = artifact / "gcc"
-    clang_dir = artifact / "clang"
-    star_dir = artifact / "starlight"
-    gcc_dir.mkdir()
-    clang_dir.mkdir()
-    star_dir.mkdir()
-    gcc = host_reference(reference_bundle, gcc_dir, "gcc", timeout)
-    clang = host_reference(reference_bundle, clang_dir, "clang", timeout)
-    if gcc.status == "SKIP" or clang.status == "SKIP":
-        failure_class = "missing-runtime" if "missing-runtime" in {gcc.failure_class, clang.failure_class} else "missing-tool"
-        return CommandResult("SKIP", failure_class, None, False)
-    if gcc.status == "FAIL" or clang.status == "FAIL":
-        return CommandResult("FAIL", "invalid-ub-filter", None, False)
-    if gcc.status == "PASS" and clang.status == "PASS":
-        if not compare_host_outputs(gcc_dir, "gcc", clang_dir, "clang", artifact / "reference.diff"):
-            return CommandResult("FAIL", "invalid-ub-filter", None, False)
+    if not case.reference_case:
+        write_text(
+            artifact / "reference-policy.txt",
+            "RISC-V GCC and Clang compile the same source at O0 and O2 under RV64GC LP64D\n",
+        )
+    references = []
+    for compiler_name, optimize in [("gcc", False), ("gcc", True), ("clang", False), ("clang", True)]:
+        label = f"{compiler_name}-{'o2' if optimize else 'o0'}"
+        reference_dir = artifact / label
+        reference_dir.mkdir()
+        result = target_reference(
+            reference_bundle,
+            reference_dir,
+            compiler_name,
+            optimize=optimize,
+            timeout=timeout,
+        )
+        if result.status != "PASS":
+            return result
+        references.append((label, reference_dir))
+    baseline_label, baseline_dir = references[0]
+    for label, reference_dir in references[1:]:
+        if not compare_runtime_outputs(
+            baseline_dir,
+            reference_dir,
+            artifact / f"reference-{baseline_label}-vs-{label}.diff",
+        ):
+            return CommandResult("SKIP", "oracle-inconclusive", None, False)
 
-    starlight = compile_mode(compiler, case, bundle.primary, star_dir, "run", optimize=True, timeout=timeout)
-    if starlight.status != "PASS":
-        return starlight
-    reference_dir = gcc_dir if gcc.status == "PASS" else clang_dir
-    reference_name = "gcc" if gcc.status == "PASS" else "clang"
-    if not compare_host_to_starlight(reference_dir, reference_name, star_dir / "run.o1", artifact / "diff.txt"):
+    starlight_runs = []
+    for optimize in [False, True]:
+        label = "starlight-o1" if optimize else "starlight-o0"
+        starlight_dir = artifact / label
+        starlight_dir.mkdir()
+        result = compile_mode(
+            compiler,
+            case,
+            bundle.primary,
+            starlight_dir,
+            "run",
+            optimize=optimize,
+            timeout=timeout,
+        )
+        if result.status != "PASS":
+            return result
+        starlight_runs.append((label, starlight_dir / ("run.o1" if optimize else "run.o0")))
+    if not compare_runtime_outputs(
+        starlight_runs[0][1],
+        starlight_runs[1][1],
+        artifact / "starlight-o0-vs-o1.diff",
+    ):
         return CommandResult("FAIL", "miscompile", 1, False)
+    for label, starlight_dir in starlight_runs:
+        if not compare_runtime_outputs(
+            baseline_dir,
+            starlight_dir,
+            artifact / f"reference-{baseline_label}-vs-{label}.diff",
+        ):
+            return CommandResult("FAIL", "miscompile", 1, False)
     return CommandResult("PASS", "none", 0, False)
 
 

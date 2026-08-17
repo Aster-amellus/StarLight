@@ -39,8 +39,8 @@ their repository-root-relative meaning. A relative `type_spec` is resolved
 against the directory containing the manifest. Absolute paths must remain
 inside the repository for the run to be reproducible.
 
-Host compilers never receive source whose configured aliases only exist in a
-Type Spec. A differential Type Spec row must provide `reference_case`, an
+Reference compilers never receive source whose configured aliases only exist
+in a Type Spec. A differential Type Spec row must provide `reference_case`, an
 equivalent expansion written as ordinary C. Without one, the row is explicitly
 `SKIP configured-source-no-reference` and `reference-policy.txt` records why.
 
@@ -66,6 +66,36 @@ any other `SKIP` row makes the command fail. For an explicitly optional local
 capability probe, add `--allow-skip`; the `SKIP` rows remain visible in
 `summary.tsv`. CI and release gates must not use this option.
 
+## Runtime oracle
+
+Differential rows use a target-matched matrix, not native host executables.
+RISC-V GCC and Clang each compile the ordinary-C reference at `-O0` and `-O2`
+for RV64GC/LP64D. StarLight compiles the test source at O0 and O1. All six
+assemblies are linked with `fuzz/runtime/rv64-completion.S` and executed by the
+same QEMU RISC-V process model. The four reference results must agree before
+they can judge StarLight; a reference rejection is `oracle-reject`, and a
+reference disagreement is `oracle-inconclusive`. Both are visible `SKIP` rows
+and therefore fail a required run.
+
+The runtime harness writes exactly one 40-byte little-endian completion record
+and then exits zero:
+
+| Offset | Size | Meaning |
+| ---: | ---: | --- |
+| 0 | 8 | magic `STLRUN1\\0` |
+| 8 | 4 | schema version `1` |
+| 12 | 4 | flags, currently zero |
+| 16 | 8 | zero-extended low 32 bits of `main`'s result |
+| 24 | 8 | result XOR `0x9e3779b97f4a7c15` |
+| 32 | 8 | terminal marker `COMPLETE` |
+
+The runner requires the exact length, all sentinels, zero result padding, the
+checksum, an empty stderr stream, and a zero QEMU exit status. Truncation,
+trailing output, or a corrupt field is `invalid-completion`; a nonzero runtime
+exit is `runtime-nonzero`; termination by signal is `runtime-crash`. This keeps
+the program result separate from the harness/process status and prevents a
+crash, partial write, or coincidentally matching prefix from becoming a pass.
+
 Result directories are no-clobber. Each run writes:
 
 - `summary.tsv`: source/configuration identity, raw Type Spec hash, expected
@@ -84,7 +114,13 @@ Result directories are no-clobber. Each run writes:
 - `invalid-type-spec`: strict JSON parsing or Type Spec validation rejected the descriptor.
 - `missing-type-spec`: a manifest referenced a Type Spec that could not be snapshotted.
 - `configured-source-no-reference`: differential comparison was skipped because no ordinary-C equivalent source was supplied.
-- `invalid-ub-filter`: host reference compilers rejected or disagreed on a generated program.
+- `oracle-reject`: GCC or Clang rejected a candidate, so it has no usable differential oracle.
+- `oracle-inconclusive`: the GCC/Clang O0/O2 target results disagreed.
+- `oracle-timeout`: a reference compilation or execution exceeded its timeout.
+- `oracle-runtime-fail`: a reference executable failed its completion protocol.
+- `invalid-completion`: a StarLight executable emitted an incomplete, corrupt, or noisy completion record.
+- `runtime-nonzero`: the StarLight executable or runtime harness exited nonzero.
+- `runtime-crash`: the StarLight executable terminated by signal.
 - `compiler-crash`: StarLight process crashed or panicked.
 - `verifier-fail`: `--verify-each` reported verifier failure.
 - `timeout`: command exceeded the configured timeout.
