@@ -125,7 +125,14 @@ class FuzzRunnerTests(unittest.TestCase):
         path.write_text(text, encoding="utf-8")
         return path
 
-    def write_manifest(self, rows: list[dict[str, str]]) -> Path:
+    def write_manifest(
+        self,
+        rows: list[dict[str, object]],
+        *,
+        minimum_executed: int | None = None,
+        maximum_inconclusive: int = 0,
+        bucket_minimum_executed: dict[str, int] | None = None,
+    ) -> Path:
         path = self.root / "manifest.json"
         lane = rows[0].get("stage", "pr") if rows else "pr"
         cases = []
@@ -134,19 +141,24 @@ class FuzzRunnerTests(unittest.TestCase):
             self.assertEqual(lane, row.get("stage", lane))
             generator = row["generator"]
             bucket = row.get("bucket", generator)
-            bucket_populations[bucket] = bucket_populations.get(bucket, 0) + 1
-            modes = [item for item in row.get("modes", "").split(",") if item]
+            seed_range = row.get("seed_range")
+            population = seed_range["count"] if isinstance(seed_range, dict) else 1
+            bucket_populations[bucket] = bucket_populations.get(bucket, 0) + population
+            modes_value = row.get("modes", "")
+            self.assertIsInstance(modes_value, str)
+            modes = [item for item in modes_value.split(",") if item]
             expect = row.get("expect", "accept")
             case = {
                 "id": row.get("id", f"case-{index}-{generator}"),
                 "bucket": bucket,
                 "generator": generator,
                 "case": row.get("case", ""),
-                "seed": row.get("seed", ""),
                 "profile": row.get("profile", "sysy2022"),
-                "features": [item for item in row.get("features", "").split(",") if item],
+                "features": [
+                    item for item in str(row.get("features", "")).split(",") if item
+                ],
                 "type_features": [
-                    item for item in row.get("type_features", "").split(",") if item
+                    item for item in str(row.get("type_features", "")).split(",") if item
                 ],
                 "type_spec": row.get("type_spec", ""),
                 "reference_case": row.get("reference_case", ""),
@@ -154,8 +166,12 @@ class FuzzRunnerTests(unittest.TestCase):
                 "vector_policy": row.get("vector_policy", "none"),
                 "modes": modes,
                 "expect": expect,
-                "options": shlex.split(row.get("options", "")),
+                "options": shlex.split(str(row.get("options", ""))),
             }
+            if isinstance(seed_range, dict):
+                case["seed_range"] = seed_range
+            else:
+                case["seed"] = row.get("seed", "")
             if row.get("qemu_vlen"):
                 case["qemu_vlen"] = int(row["qemu_vlen"])
             if expect == "reject":
@@ -165,13 +181,25 @@ class FuzzRunnerTests(unittest.TestCase):
         if not bucket_populations:
             bucket_populations["empty"] = 1
         document = {
-            "schema_version": 1,
+            "schema_version": 2,
             "lane": lane,
             "requirements": {
-                "minimum_cases": max(1, len(cases)),
-                "minimum_executed": max(1, len(cases)),
+                "minimum_cases": max(1, sum(bucket_populations.values())),
+                "minimum_executed": (
+                    max(1, sum(bucket_populations.values()))
+                    if minimum_executed is None
+                    else minimum_executed
+                ),
+                "maximum_inconclusive": maximum_inconclusive,
                 "buckets": [
-                    {"name": name, "minimum_executed": population}
+                    {
+                        "name": name,
+                        "minimum_executed": (
+                            bucket_minimum_executed.get(name, population)
+                            if bucket_minimum_executed is not None
+                            else population
+                        ),
+                    }
                     for name, population in sorted(bucket_populations.items())
                 ],
             },
@@ -183,6 +211,28 @@ class FuzzRunnerTests(unittest.TestCase):
     def rows(self, out: Path) -> list[dict[str, str]]:
         with (out / "summary.tsv").open(newline="", encoding="utf-8") as handle:
             return list(csv.DictReader(handle, delimiter="\t"))
+
+    def write_checked_weekly_smoke_manifest(self) -> Path:
+        checked = json.loads(
+            (ROOT / "fuzz" / "manifests" / "weekly.json").read_text(encoding="utf-8")
+        )
+        checked["cases"] = [
+            row for row in checked["cases"] if row["generator"] != "yarpgen"
+        ]
+        generated = next(row for row in checked["cases"] if row["generator"] == "csmith")
+        generated["seed_range"]["count"] = 1
+        checked["requirements"] = {
+            "minimum_cases": 3,
+            "minimum_executed": 3,
+            "maximum_inconclusive": 0,
+            "buckets": [
+                {"name": "csmith", "minimum_executed": 1},
+                {"name": "reducer", "minimum_executed": 2},
+            ],
+        }
+        path = self.root / "weekly-smoke.json"
+        path.write_text(json.dumps(checked, indent=2) + "\n", encoding="utf-8")
+        return path
 
     def tool_env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         env = {
@@ -200,7 +250,6 @@ class FuzzRunnerTests(unittest.TestCase):
             textwrap.dedent(
                 """\
                 #!/usr/bin/env python3
-                import shutil
                 import sys
                 from pathlib import Path
 
@@ -220,16 +269,30 @@ class FuzzRunnerTests(unittest.TestCase):
                         text = "RUNTIME_SIGNAL\\n"
                     if "RAW_REFERENCE" in text:
                         text = "RAW_FF\\n"
+                    if "ORACLE_TIMEOUT" in text:
+                        import time
+                        time.sleep(10)
                     output.write_text(text, encoding="utf-8")
                     sys.exit(0)
                 inputs = [
                     Path(arg)
                     for arg in args
-                    if arg.endswith((".s", ".S")) and Path(arg).name != "rv64-completion.S"
+                    if arg.endswith((".s", ".S"))
+                    and Path(arg).name
+                    not in {
+                        "rv64-completion.S",
+                        "rv64-csmith-completion.S",
+                        "rv64-yarpgen-completion.S",
+                    }
                 ]
                 if not inputs:
                     sys.exit(2)
-                shutil.copyfile(inputs[0], output)
+                linked = inputs[0].read_bytes()
+                for arg in args:
+                    source = Path(arg)
+                    if source.name == "csmith-2.3.0.c":
+                        linked += b"\\n" + source.read_bytes()
+                output.write_bytes(linked)
                 """
             ),
             encoding="utf-8",
@@ -252,7 +315,11 @@ class FuzzRunnerTests(unittest.TestCase):
                     sys.exit(9)
                 if b"RUNTIME_SIGNAL" in program:
                     os.kill(os.getpid(), signal.SIGSEGV)
-                if b"RESULT_ZERO" in program:
+                flags = 0
+                if b"RESULT_U64" in program:
+                    result = 0xfedcba9876543210
+                    flags = 1
+                elif b"RESULT_ZERO" in program:
                     result = 0
                 elif b"RESULT_NEGATIVE" in program:
                     result = 0xffffffff
@@ -267,7 +334,7 @@ class FuzzRunnerTests(unittest.TestCase):
                 checksum = result ^ 0x9e3779b97f4a7c15
                 record = bytearray(
                     b"STLRUN1\\0"
-                    + struct.pack("<IIQQ", 1, 0, result, checksum)
+                    + struct.pack("<IIQQ", 1, flags, result, checksum)
                     + b"COMPLETE"
                 )
                 if b"BAD_MAGIC" in program:
@@ -275,7 +342,7 @@ class FuzzRunnerTests(unittest.TestCase):
                 if b"BAD_VERSION" in program:
                     record[8] = 2
                 if b"BAD_FLAGS" in program:
-                    record[12] = 1
+                    record[12] = 2
                 if b"BAD_PADDING" in program:
                     record[20] = 1
                 if b"BAD_CHECKSUM" in program:
@@ -320,12 +387,130 @@ class FuzzRunnerTests(unittest.TestCase):
                         text = "clang-only\\n"
                     if "RAW_REFERENCE" in text and {name == "clang"!r}:
                         text = "RAW_FE\\n"
+                    if "ORACLE_TIMEOUT" in text:
+                        import time
+                        time.sleep(10)
                     output.write_text(text, encoding="utf-8")
                     """
                 ),
                 encoding="utf-8",
             )
             tool.chmod(0o755)
+
+    def write_fake_csmith(self, generated_source: str) -> Path:
+        csmith = self.root / "fake-csmith.py"
+        csmith.write_text(
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env python3
+                import sys
+                from pathlib import Path
+
+                output = Path(sys.argv[sys.argv.index("--output") + 1])
+                Path("platform.info").write_text("isolated\\n", encoding="utf-8")
+                output.write_text({generated_source!r}, encoding="utf-8")
+                """
+            ),
+            encoding="utf-8",
+        )
+        csmith.chmod(0o755)
+        return csmith
+
+    def write_seeded_fake_yarpgen(self, markers: dict[str, str] | None = None) -> Path:
+        yarpgen = self.root / "fake-seeded-yarpgen.py"
+        yarpgen.write_text(
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env python3
+                import sys
+                from pathlib import Path
+
+                markers = {markers or {}!r}
+                out = Path(sys.argv[sys.argv.index("-o") + 1])
+                seed = sys.argv[sys.argv.index("-s") + 1]
+                out.mkdir(parents=True, exist_ok=True)
+                marker = markers.get(seed, "")
+                (out / "driver.c").write_text(
+                    "/* seed=%s %s */\\nint main(void){{return 0;}}\\n" % (seed, marker),
+                    encoding="utf-8",
+                )
+                """
+            ),
+            encoding="utf-8",
+        )
+        yarpgen.chmod(0o755)
+        return yarpgen
+
+    def write_adaptable_fake_yarpgen(self, expression: str) -> Path:
+        continuation = chr(92)
+        function_template = "\n".join(
+            [
+                "/*",
+                "yarpgen version 2.0 (build 2d09a39 on 2026:08:17)",
+                "Seed: @SEED@",
+                "Invocation: synthetic",
+                "*/",
+                '#include "init.h"',
+                f"#define max(a,b) {continuation}",
+                f"    ({{ __typeof__ (a) _a = (a); {continuation}",
+                f"       __typeof__ (b) _b = (b); {continuation}",
+                "       _a > _b ? _a : _b; })",
+                f"#define min(a,b) {continuation}",
+                f"    ({{ __typeof__ (a) _a = (a); {continuation}",
+                f"       __typeof__ (b) _b = (b); {continuation}",
+                "       _a < _b ? _a : _b; })",
+                "void test() {",
+                f"    var_1 = (unsigned int) {expression};",
+                "}",
+                "",
+            ]
+        )
+        driver = textwrap.dedent(
+            """\
+            #include <stdio.h>
+
+            unsigned long long int seed = 0;
+            void hash(unsigned long long int *seed, unsigned long long int const v) {
+                *seed ^= v + 0x9e3779b9 + ((*seed)<<6) + ((*seed)>>2);
+            }
+
+            unsigned int var_1 = 7U;
+            void init() {
+            }
+
+            void checksum() {
+                hash(&seed, var_1);
+            }
+            void test();
+
+            int main() {
+                init();
+                test();
+                checksum();
+                printf("%llu\\n", seed);
+            }
+            """
+        )
+        yarpgen = self.root / "fake-adaptable-yarpgen.py"
+        yarpgen.write_text(
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env python3
+                import sys
+                from pathlib import Path
+
+                out = Path(sys.argv[sys.argv.index("-o") + 1])
+                seed = sys.argv[sys.argv.index("-s") + 1]
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "func.c").write_text({function_template!r}.replace("@SEED@", seed), encoding="utf-8")
+                (out / "driver.c").write_text({driver!r}, encoding="utf-8")
+                (out / "init.h").write_text("extern unsigned int var_1;\\n", encoding="utf-8")
+                """
+            ),
+            encoding="utf-8",
+        )
+        yarpgen.chmod(0o755)
+        return yarpgen
 
     def test_pr_manifest_records_accept_and_expected_reject_behaviors(self) -> None:
         accept = self.write_case("accept.c", "int main(void){return 0;}\n")
@@ -408,6 +593,17 @@ class FuzzRunnerTests(unittest.TestCase):
             (ROOT / "fuzz" / "runtime" / "rv64-completion.S").read_bytes()
         ).hexdigest()
         self.assertIn(f"completion_harness_sha256={completion_digest}\n", toolchain)
+        yarpgen_completion_digest = hashlib.sha256(
+            (ROOT / "fuzz" / "runtime" / "rv64-yarpgen-completion.S").read_bytes()
+        ).hexdigest()
+        self.assertIn(
+            f"yarpgen_completion_harness_sha256={yarpgen_completion_digest}\n",
+            toolchain,
+        )
+        yarpgen_runtime_digest = hashlib.sha256(
+            (ROOT / "fuzz" / "runtime" / "yarpgen-result.c").read_bytes()
+        ).hexdigest()
+        self.assertIn(f"yarpgen_runtime_sha256={yarpgen_runtime_digest}\n", toolchain)
         validation = json.loads((out / "toolchain-validation.json").read_text(encoding="utf-8"))
         self.assertEqual("pass", validation["status"])
         coverage = json.loads((out / "coverage.json").read_text(encoding="utf-8"))
@@ -448,7 +644,7 @@ class FuzzRunnerTests(unittest.TestCase):
         document = json.loads(base.read_text(encoding="utf-8"))
         mutations = [
             ({**document, "unknown": True}, "unknown field(s): unknown"),
-            ({**document, "schema_version": 2}, "schema_version must be 1"),
+            ({**document, "schema_version": 1}, "schema_version must be 2"),
             (
                 {
                     **document,
@@ -474,7 +670,7 @@ class FuzzRunnerTests(unittest.TestCase):
                 self.assertIn(message, result.stderr)
 
         duplicate = self.root / "duplicate.json"
-        duplicate.write_text('{"schema_version":1,"schema_version":1}\n', encoding="utf-8")
+        duplicate.write_text('{"schema_version":2,"schema_version":2}\n', encoding="utf-8")
         result = self.run_fuzz(
             "run",
             "--manifest",
@@ -486,6 +682,120 @@ class FuzzRunnerTests(unittest.TestCase):
         )
         self.assertEqual(2, result.returncode)
         self.assertIn("duplicate JSON field: schema_version", result.stderr)
+
+    def test_generator_seed_range_expands_to_stable_cases_and_commands(self) -> None:
+        self.write_fake_host_compilers()
+        yarpgen = self.write_seeded_fake_yarpgen()
+        manifest = self.write_manifest(
+            [
+                {
+                    "id": "generated",
+                    "stage": "nightly",
+                    "generator": "yarpgen",
+                    "seed_range": {"start": 41, "count": 3},
+                    "profile": "common-c",
+                    "modes": "differential",
+                    "expect": "accept",
+                }
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+            env=self.tool_env({"YARPGEN": str(yarpgen)}),
+        )
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        rows = self.rows(out)
+        self.assertEqual(["generated-41", "generated-42", "generated-43"], [row["case_id"] for row in rows])
+        self.assertEqual(["41", "42", "43"], [row["seed"] for row in rows])
+        for row in rows:
+            artifact = ROOT / row["artifact_dir"]
+            command = shlex.split((artifact / "generator.cmd").read_text(encoding="utf-8"))
+            self.assertEqual(row["seed"], command[command.index("-s") + 1])
+            self.assertIn(f"seed={row['seed']}", (artifact / "input.c").read_text(encoding="utf-8"))
+        coverage = json.loads((out / "coverage.json").read_text(encoding="utf-8"))
+        self.assertEqual(2, coverage["schema_version"])
+        self.assertEqual(3, coverage["population"])
+        self.assertEqual(3, coverage["executed"])
+        self.assertEqual(0, coverage["inconclusive"])
+        self.assertTrue(coverage["requirements_met"])
+
+    def test_generator_seed_range_and_reserved_options_are_strict(self) -> None:
+        manifest = self.write_manifest(
+            [
+                {
+                    "id": "generated",
+                    "stage": "nightly",
+                    "generator": "yarpgen",
+                    "seed_range": {"start": 41, "count": 2},
+                    "profile": "common-c",
+                    "modes": "differential",
+                    "expect": "accept",
+                }
+            ]
+        )
+        document = json.loads(manifest.read_text(encoding="utf-8"))
+        mutations = []
+
+        both = json.loads(json.dumps(document))
+        both["cases"][0]["seed"] = "99"
+        mutations.append((both, "cannot declare both seed and seed_range"))
+
+        wrong_generator = json.loads(json.dumps(document))
+        wrong_generator["cases"][0]["generator"] = "manual"
+        mutations.append((wrong_generator, "seed_range is only valid for csmith or yarpgen"))
+
+        zero_count = json.loads(json.dumps(document))
+        zero_count["cases"][0]["seed_range"]["count"] = 0
+        mutations.append((zero_count, "seed_range.count must be a positive integer"))
+
+        unknown_range_field = json.loads(json.dumps(document))
+        unknown_range_field["cases"][0]["seed_range"]["end"] = 42
+        mutations.append((unknown_range_field, "seed_range has unknown field(s): end"))
+
+        too_many = json.loads(json.dumps(document))
+        too_many["cases"][0]["seed_range"]["count"] = 10_001
+        mutations.append((too_many, "seed_range.count exceeds 10000"))
+
+        long_id = json.loads(json.dumps(document))
+        long_id["cases"][0]["id"] = "x" * 79
+        mutations.append((long_id, "produces an id that is not a stable identifier"))
+
+        reserved = json.loads(json.dumps(document))
+        reserved["cases"][0]["options"] = ["-s", "99"]
+        mutations.append((reserved, "options cannot override the generator seed or output path"))
+
+        adapter_policy = json.loads(json.dumps(document))
+        adapter_policy["cases"][0]["options"] = ["--inp-as-args=all"]
+        mutations.append((adapter_policy, "options cannot override the YARPGen adapter policy"))
+
+        bad_budget = json.loads(json.dumps(document))
+        bad_budget["requirements"]["maximum_inconclusive"] = 3
+        mutations.append((bad_budget, "maximum_inconclusive exceeds its case population"))
+
+        for index, (mutation, message) in enumerate(mutations):
+            with self.subTest(message=message):
+                invalid = self.root / f"invalid-range-{index}.json"
+                invalid.write_text(json.dumps(mutation), encoding="utf-8")
+                result = self.run_fuzz(
+                    "run",
+                    "--manifest",
+                    str(invalid),
+                    "--out",
+                    str(self.root / f"invalid-range-out-{index}"),
+                    "--compiler",
+                    str(self.compiler),
+                )
+                self.assertEqual(2, result.returncode)
+                self.assertIn(message, result.stderr)
 
     def test_manifest_rejects_incoherent_vector_execution_targets(self) -> None:
         source = self.write_case("accept.c", "int main(void){return 0;}\n")
@@ -614,7 +924,7 @@ class FuzzRunnerTests(unittest.TestCase):
         self.assertIn("--require-vector", o1_command)
         self.assertIn("-march=rv64gcv", (artifact / "equiv.o1/run.o1/link.cmd").read_text())
         self.assertIn(
-            "-cpu rv64,v=true,vlen=256,elen=64",
+            "-cpu rv64,v=true,vlen=256,elen=64,vext_spec=v1.0",
             (artifact / "equiv.o1/run.o1/run.cmd").read_text(),
         )
         toolchain = (out / "toolchain.txt").read_text(encoding="utf-8")
@@ -1199,23 +1509,10 @@ class FuzzRunnerTests(unittest.TestCase):
         optional_coverage = json.loads((optional_out / "coverage.json").read_text(encoding="utf-8"))
         self.assertFalse(optional_coverage["requirements_met"])
 
-    def test_csmith_missing_runtime_include_is_reported_as_missing_runtime(self) -> None:
-        csmith = self.root / "fake-csmith.py"
-        csmith.write_text(
-            textwrap.dedent(
-                """\
-                #!/usr/bin/env python3
-                import sys
-                from pathlib import Path
-
-                output = Path(sys.argv[sys.argv.index("--output") + 1])
-                Path("platform.info").write_text("isolated\\n", encoding="utf-8")
-                output.write_text('#include "csmith.h"\\nint main(void){return 0;}\\n', encoding="utf-8")
-                """
-            ),
-            encoding="utf-8",
+    def test_csmith_adapter_rejects_unrecognized_generator_shape(self) -> None:
+        csmith = self.write_fake_csmith(
+            '#define NO_LONGLONG\n#include "csmith.h"\nint main(void){return 0;}\n'
         )
-        csmith.chmod(0o755)
         manifest = self.write_manifest(
             [
                 {
@@ -1241,15 +1538,16 @@ class FuzzRunnerTests(unittest.TestCase):
             str(out),
             "--compiler",
             str(self.compiler),
-            env={"CSMITH": str(csmith), "CSMITH_INCLUDE": str(self.root / "missing-include")},
+            env={"CSMITH": str(csmith)},
         )
 
         self.assertEqual(1, result.returncode, result.stderr)
         rows = self.rows(out)
-        self.assertEqual("SKIP", rows[0]["status"])
-        self.assertEqual("missing-runtime", rows[0]["class"])
+        self.assertEqual("FAIL", rows[0]["status"])
+        self.assertEqual("unsupported-generator-shape", rows[0]["class"])
         artifact = ROOT / rows[0]["artifact_dir"]
         self.assertEqual("isolated\n", (artifact / "platform.info").read_text(encoding="utf-8"))
+        self.assertFalse((artifact / "gcc-o0").exists())
         self.assertFalse((ROOT / "platform.info").exists())
 
     def test_yarpgen_adapter_preserves_multi_file_output_model(self) -> None:
@@ -1308,6 +1606,102 @@ class FuzzRunnerTests(unittest.TestCase):
             '#include "shared.h"\nint main(void){return f();}\n',
             (artifact / "input.c").read_text(encoding="utf-8"),
         )
+
+    def test_yarpgen_adapter_builds_auditable_self_contained_kernel(self) -> None:
+        yarpgen = self.write_adaptable_fake_yarpgen("max((var_1), (1U))")
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "nightly",
+                    "generator": "yarpgen",
+                    "seed": "201",
+                    "profile": "common-c",
+                    "features": "typedefs",
+                    "type_features": "scalar-integers",
+                    "modes": "hir",
+                    "expect": "accept",
+                    "options": "--std=c",
+                }
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+            env={"YARPGEN": str(yarpgen)},
+        )
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        row = self.rows(out)[0]
+        self.assertEqual("PASS", row["status"])
+        artifact = ROOT / row["artifact_dir"]
+        adapted = (artifact / "input.c").read_text(encoding="utf-8")
+        self.assertIn("void test(void)", adapted)
+        self.assertIn("starlight_yarpgen_hash(var_1);", adapted)
+        self.assertIn("?", adapted)
+        for forbidden in ["#include", "#define", "__typeof__", "printf", "&seed"]:
+            self.assertNotIn(forbidden, adapted)
+        adapter = json.loads((artifact / "adapter.json").read_text(encoding="utf-8"))
+        self.assertEqual(1, adapter["checksum_calls_rewritten"])
+        self.assertEqual(1, adapter["minmax_calls_rewritten"])
+        generator_command = shlex.split(
+            (artifact / "generator.cmd").read_text(encoding="utf-8")
+        )
+        for option in [
+            "--inp-as-args=none",
+            "--emit-align-attr=none",
+            "--emit-pragmas=none",
+            "--param-shuffle=false",
+            "--max-array-dims=1",
+        ]:
+            self.assertIn(option, generator_command)
+
+    def test_yarpgen_adapter_rejects_side_effecting_minmax_argument(self) -> None:
+        yarpgen = self.write_adaptable_fake_yarpgen("max((var_1++), (1U))")
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "nightly",
+                    "generator": "yarpgen",
+                    "seed": "201",
+                    "profile": "common-c",
+                    "features": "typedefs",
+                    "type_features": "scalar-integers",
+                    "modes": "differential",
+                    "expect": "accept",
+                    "options": "--std=c",
+                }
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+            env={"YARPGEN": str(yarpgen)},
+        )
+
+        self.assertEqual(1, result.returncode, result.stderr)
+        row = self.rows(out)[0]
+        self.assertEqual("FAIL", row["status"])
+        self.assertEqual("unsupported-generator-shape", row["class"])
+        artifact = ROOT / row["artifact_dir"]
+        self.assertIn(
+            "may have side effects",
+            (artifact / "stderr.txt").read_text(encoding="utf-8"),
+        )
+        self.assertFalse((artifact / "gcc-o0").exists())
 
     def test_yarpgen_differential_fails_helper_required_bundle_before_reference(self) -> None:
         yarpgen = self.root / "fake-yarpgen.py"
@@ -1482,25 +1876,162 @@ class FuzzRunnerTests(unittest.TestCase):
         self.assertTrue((artifact / "starlight-o0").is_dir())
         self.assertTrue((artifact / "starlight-o1").is_dir())
 
-    def test_csmith_with_runtime_include_fails_helper_required_bundle_before_reference(self) -> None:
-        csmith = self.root / "fake-csmith.py"
-        csmith.write_text(
+    def test_generated_oracle_inconclusive_budget_is_bounded_by_execution_quota(self) -> None:
+        self.write_fake_host_compilers()
+        yarpgen = self.write_seeded_fake_yarpgen(
+            {
+                "1": "ORACLE_TIMEOUT",
+                "2": "UB_SANITIZER",
+                "3": "HOST_DISAGREE",
+            }
+        )
+        manifest = self.write_manifest(
+            [
+                {
+                    "id": "oracle-budget",
+                    "stage": "nightly",
+                    "generator": "yarpgen",
+                    "seed_range": {"start": 1, "count": 4},
+                    "profile": "common-c",
+                    "modes": "differential",
+                    "expect": "accept",
+                }
+            ],
+            minimum_executed=1,
+            maximum_inconclusive=3,
+            bucket_minimum_executed={"yarpgen": 1},
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+            "--timeout",
+            "1",
+            env=self.tool_env({"YARPGEN": str(yarpgen)}),
+        )
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        rows = self.rows(out)
+        self.assertEqual(
+            ["oracle-timeout", "oracle-undefined-behavior", "oracle-inconclusive", "none"],
+            [row["class"] for row in rows],
+        )
+        self.assertEqual(["SKIP", "SKIP", "SKIP", "PASS"], [row["status"] for row in rows])
+        self.assertEqual(
+            ["oracle-inconclusive", "oracle-inconclusive", "oracle-inconclusive", "expected-accept"],
+            [row["expectation"] for row in rows],
+        )
+        coverage = json.loads((out / "coverage.json").read_text(encoding="utf-8"))
+        self.assertEqual(1, coverage["executed"])
+        self.assertEqual(3, coverage["inconclusive"])
+        self.assertEqual(3, coverage["maximum_inconclusive"])
+        self.assertEqual(1, coverage["passed"])
+        self.assertEqual(0, coverage["failed"])
+        self.assertTrue(coverage["requirements_met"])
+        self.assertEqual(3, coverage["buckets"][0]["inconclusive"])
+
+        over_budget_manifest = self.root / "over-budget.json"
+        over_budget = json.loads(manifest.read_text(encoding="utf-8"))
+        over_budget["requirements"]["maximum_inconclusive"] = 2
+        over_budget_manifest.write_text(json.dumps(over_budget), encoding="utf-8")
+        over_budget_out = self.root / "over-budget-out"
+        over_budget_result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(over_budget_manifest),
+            "--out",
+            str(over_budget_out),
+            "--compiler",
+            str(self.compiler),
+            "--timeout",
+            "1",
+            env=self.tool_env({"YARPGEN": str(yarpgen)}),
+        )
+
+        self.assertEqual(1, over_budget_result.returncode, over_budget_result.stderr)
+        over_budget_coverage = json.loads(
+            (over_budget_out / "coverage.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(3, over_budget_coverage["inconclusive"])
+        self.assertEqual(0, over_budget_coverage["failed"])
+        self.assertFalse(over_budget_coverage["requirements_met"])
+
+    def test_candidate_timeout_cannot_consume_oracle_inconclusive_budget(self) -> None:
+        self.write_fake_host_compilers()
+        yarpgen = self.write_seeded_fake_yarpgen({"1": "SLEEP"})
+        manifest = self.write_manifest(
+            [
+                {
+                    "id": "candidate-timeout",
+                    "stage": "nightly",
+                    "generator": "yarpgen",
+                    "seed_range": {"start": 1, "count": 2},
+                    "profile": "common-c",
+                    "modes": "differential",
+                    "expect": "accept",
+                }
+            ],
+            minimum_executed=1,
+            maximum_inconclusive=1,
+            bucket_minimum_executed={"yarpgen": 1},
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+            "--timeout",
+            "1",
+            env=self.tool_env({"YARPGEN": str(yarpgen)}),
+        )
+
+        self.assertEqual(1, result.returncode, result.stderr)
+        rows = self.rows(out)
+        self.assertEqual(["FAIL", "PASS"], [row["status"] for row in rows])
+        self.assertEqual(["timeout", "none"], [row["class"] for row in rows])
+        coverage = json.loads((out / "coverage.json").read_text(encoding="utf-8"))
+        self.assertEqual(2, coverage["executed"])
+        self.assertEqual(0, coverage["inconclusive"])
+        self.assertEqual(1, coverage["failed"])
+        self.assertTrue(coverage["requirements_met"])
+
+    def test_csmith_adapter_runs_same_kernel_and_runtime_across_oracles(self) -> None:
+        self.write_fake_host_compilers()
+        csmith = self.write_fake_csmith(
             textwrap.dedent(
                 """\
-                #!/usr/bin/env python3
-                import sys
-                from pathlib import Path
-
-                output = Path(sys.argv[sys.argv.index("--output") + 1])
-                output.write_text('#include "csmith.h"\\nint main(void){return 0;}\\n', encoding="utf-8")
+                /*
+                 * Options: --seed 123 --no-argc
+                 */
+                #define NO_LONGLONG
+                #include "csmith.h"
+                static uint32_t g_1 = 1U;
+                static uint32_t func_1(void) {
+                    return safe_add_func_uint32_t_u_u(g_1, 2U);
+                }
+                int main(void) {
+                    int print_hash_value = 0;
+                    platform_main_begin();
+                    crc32_gentab();
+                    g_1 = func_1();
+                    transparent_crc(g_1, "g_1", print_hash_value);
+                    platform_main_end(crc32_context ^ 0xFFFFFFFFUL, print_hash_value);
+                    return 0;
+                }
                 """
-            ),
-            encoding="utf-8",
+            )
         )
-        csmith.chmod(0o755)
-        include = self.root / "include"
-        include.mkdir()
-        (include / "csmith.h").write_text("/* fake csmith runtime */\n", encoding="utf-8")
         manifest = self.write_manifest(
             [
                 {
@@ -1509,7 +2040,8 @@ class FuzzRunnerTests(unittest.TestCase):
                     "case": "",
                     "seed": "123",
                     "profile": "common-c",
-                    "features": "",
+                    "features": "typedefs",
+                    "type_features": "scalar-integers",
                     "modes": "differential",
                     "expect": "accept",
                     "options": "",
@@ -1526,15 +2058,196 @@ class FuzzRunnerTests(unittest.TestCase):
             str(out),
             "--compiler",
             str(self.compiler),
-            env={"CSMITH": str(csmith), "CSMITH_INCLUDE": str(include)},
+            env=self.tool_env({"CSMITH": str(csmith)}),
         )
 
-        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertEqual(0, result.returncode, result.stderr)
         rows = self.rows(out)
-        self.assertEqual("FAIL", rows[0]["status"])
-        self.assertEqual("unsupported-generator-shape", rows[0]["class"])
+        self.assertEqual("PASS", rows[0]["status"])
+        self.assertEqual("none", rows[0]["class"])
         artifact = Path(ROOT, rows[0]["artifact_dir"])
-        self.assertFalse((artifact / "gcc-o0").exists())
+        adapted = (artifact / "adapted.c").read_text(encoding="utf-8")
+        self.assertIn("typedef signed char int8_t;", adapted)
+        self.assertIn("uint32_t safe_add_func_uint32_t_u_u", adapted)
+        self.assertNotIn("#include", adapted)
+        self.assertNotIn("platform_main_", adapted)
+        self.assertNotIn("transparent_crc", adapted)
+        self.assertNotIn("static uint32_t g_1", adapted)
+        report = json.loads((artifact / "adapter.json").read_text(encoding="utf-8"))
+        self.assertEqual("csmith-2.3.0-scalar-v1", report["adapter"])
+        self.assertEqual(2, report["top_level_static_removed"])
+        self.assertEqual(1, report["checksum_calls_rewritten"])
+        self.assertEqual(
+            ["safe_add_func_uint32_t_u_u"],
+            report["safe_math_wrappers"],
+        )
+        generator_command = shlex.split(
+            (artifact / "generator.cmd").read_text(encoding="utf-8")
+        )
+        self.assertEqual("123", generator_command[generator_command.index("--seed") + 1])
+        self.assertIn("--no-pointers", generator_command)
+        self.assertIn("--no-consts", generator_command)
+        self.assertIn("--concise", generator_command)
+        for directory in [
+            "gcc-o0",
+            "gcc-o2",
+            "clang-o0",
+            "clang-o2",
+            "sanitizer-gcc-o0",
+            "sanitizer-gcc-o2",
+            "sanitizer-clang-o0",
+            "sanitizer-clang-o2",
+        ]:
+            self.assertTrue((artifact / directory / "completion.json").is_file())
+            link_command = (artifact / directory / "link.cmd").read_text(encoding="utf-8")
+            self.assertIn("csmith-2.3.0.c", link_command)
+            self.assertIn("rv64-csmith-completion.S", link_command)
+        toolchain = (out / "toolchain.txt").read_text(encoding="utf-8")
+        self.assertIn("csmith_runtime_sha256=", toolchain)
+        self.assertIn("csmith_completion_harness_sha256=", toolchain)
+
+    def test_csmith_adapter_accepts_a_program_without_checksum_variables(self) -> None:
+        self.write_fake_host_compilers()
+        csmith = self.write_fake_csmith(
+            textwrap.dedent(
+                """\
+                // Options: --seed 130 --no-argc
+                #define NO_LONGLONG
+                #include "csmith.h"
+                static uint8_t func_1(void) {
+                    uint32_t local = 0x85F70AD6U;
+                    return local;
+                }
+                int main(void) {
+                    int print_hash_value = 0;
+                    platform_main_begin();
+                    crc32_gentab();
+                    func_1();
+                    platform_main_end(crc32_context ^ 0xFFFFFFFFUL, print_hash_value);
+                    return 0;
+                }
+                """
+            )
+        )
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "nightly",
+                    "generator": "csmith",
+                    "seed": "130",
+                    "profile": "common-c",
+                    "features": "typedefs",
+                    "type_features": "scalar-integers",
+                    "modes": "differential",
+                    "expect": "accept",
+                }
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+            env=self.tool_env({"CSMITH": str(csmith)}),
+        )
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        row = self.rows(out)[0]
+        self.assertEqual("PASS", row["status"])
+        artifact = ROOT / row["artifact_dir"]
+        report = json.loads((artifact / "adapter.json").read_text(encoding="utf-8"))
+        self.assertEqual(0, report["checksum_calls_rewritten"])
+        adapted = (artifact / "adapted.c").read_text(encoding="utf-8")
+        self.assertIn("starlight_csmith_begin();", adapted)
+        self.assertNotIn("platform_main_end", adapted)
+
+    def test_csmith_adapter_fails_closed_on_unsupported_constructs(self) -> None:
+        base = textwrap.dedent(
+            """\
+            /*
+             * Options: --seed 123 --no-argc
+             */
+            #define NO_LONGLONG
+            #include "csmith.h"
+            static uint32_t g_1 = 1U;
+            REPLACEMENT
+            int main(void) {
+                int print_hash_value = 0;
+                platform_main_begin();
+                crc32_gentab();
+                transparent_crc(g_1, "g_1", print_hash_value);
+                platform_main_end(crc32_context ^ 0xFFFFFFFFUL, print_hash_value);
+                return 0;
+            }
+            """
+        )
+        mutations = [
+            (
+                base.replace("#define NO_LONGLONG", "#define NO_LONGLONG\n#define EXTRA 1").replace(
+                    "REPLACEMENT", ""
+                ),
+                "directive",
+            ),
+            (
+                base.replace(
+                    "REPLACEMENT",
+                    "uint32_t func_1(void) { static uint32_t local = 1U; return local; }",
+                ),
+                "block-static",
+            ),
+            (
+                base.replace(
+                    "REPLACEMENT",
+                    "uint32_t func_1(void) { return safe_unknown_func_uint32_t_u(g_1); }",
+                ),
+                "safe-wrapper",
+            ),
+            (
+                base.replace("static uint32_t g_1", "static const uint32_t g_1").replace(
+                    "REPLACEMENT", ""
+                ),
+                "const-qualifier",
+            ),
+        ]
+        for index, (source, label) in enumerate(mutations):
+            with self.subTest(label=label):
+                csmith = self.write_fake_csmith(source)
+                manifest = self.write_manifest(
+                    [
+                        {
+                            "stage": "nightly",
+                            "generator": "csmith",
+                            "seed": "123",
+                            "profile": "common-c",
+                            "features": "typedefs",
+                            "type_features": "scalar-integers",
+                            "modes": "differential",
+                            "expect": "accept",
+                        }
+                    ]
+                )
+                out = self.root / f"unsupported-csmith-{index}"
+                result = self.run_fuzz(
+                    "run",
+                    "--manifest",
+                    str(manifest),
+                    "--out",
+                    str(out),
+                    "--compiler",
+                    str(self.compiler),
+                    env={"CSMITH": str(csmith)},
+                )
+                self.assertEqual(1, result.returncode, result.stderr)
+                row = self.rows(out)[0]
+                self.assertEqual("FAIL", row["status"])
+                self.assertEqual("unsupported-generator-shape", row["class"])
+                artifact = ROOT / row["artifact_dir"]
+                self.assertFalse((artifact / "gcc-o0").exists())
 
     def test_timeout_is_classified_as_timeout(self) -> None:
         source = self.write_case("sleep.c", "SLEEP\n")
@@ -1764,6 +2477,7 @@ class FuzzRunnerTests(unittest.TestCase):
         cases = [
             ("result-zero", "RESULT_ZERO", "PASS", "none"),
             ("result-negative", "RESULT_NEGATIVE", "PASS", "none"),
+            ("result-u64", "RESULT_U64", "PASS", "none"),
             ("bad-magic", "BAD_MAGIC", "FAIL", "invalid-completion"),
             ("bad-version", "BAD_VERSION", "FAIL", "invalid-completion"),
             ("bad-flags", "BAD_FLAGS", "FAIL", "invalid-completion"),
@@ -1814,6 +2528,7 @@ class FuzzRunnerTests(unittest.TestCase):
 
         zero_artifact = ROOT / rows["result-zero"]["artifact_dir"] / "run.o0"
         negative_artifact = ROOT / rows["result-negative"]["artifact_dir"] / "run.o0"
+        u64_artifact = ROOT / rows["result-u64"]["artifact_dir"] / "run.o0"
         self.assertEqual(40, len((zero_artifact / "stdout.txt").read_bytes()))
         self.assertEqual(
             0,
@@ -1825,6 +2540,12 @@ class FuzzRunnerTests(unittest.TestCase):
             -1,
             json.loads((negative_artifact / "completion.json").read_text(encoding="utf-8"))[
                 "result_i32"
+            ],
+        )
+        self.assertEqual(
+            0xFEDCBA9876543210,
+            json.loads((u64_artifact / "completion.json").read_text(encoding="utf-8"))[
+                "result_u64"
             ],
         )
         invalid_artifact = ROOT / rows["bad-checksum"]["artifact_dir"] / "run.o0"
@@ -1919,6 +2640,7 @@ class FuzzRunnerTests(unittest.TestCase):
         )
         self.assertIn("-fsanitize=undefined", command)
         self.assertIn("-fsanitize-undefined-trap-on-error", command)
+        self.assertIn("-ffreestanding", command)
         self.assertIn("-fno-stack-protector", command)
         self.assertFalse((artifact / "gcc-o0").exists())
 
@@ -2187,6 +2909,56 @@ class FuzzRunnerTests(unittest.TestCase):
             "weekly manifest must include a deterministic reducer-smoke failure",
         )
 
+    def test_checked_in_generated_lanes_lock_seed_volume_and_execution_quotas(self) -> None:
+        nightly = json.loads(
+            (ROOT / "fuzz" / "manifests" / "nightly.json").read_text(encoding="utf-8")
+        )
+        weekly = json.loads(
+            (ROOT / "fuzz" / "manifests" / "weekly.json").read_text(encoding="utf-8")
+        )
+
+        self.assertEqual(2, nightly["schema_version"])
+        self.assertEqual(220, nightly["requirements"]["minimum_cases"])
+        self.assertEqual(200, nightly["requirements"]["minimum_executed"])
+        self.assertEqual(20, nightly["requirements"]["maximum_inconclusive"])
+        nightly_by_generator = {row["generator"]: row for row in nightly["cases"]}
+        self.assertEqual({"start": 101, "count": 120}, nightly_by_generator["csmith"]["seed_range"])
+        self.assertEqual(
+            {"start": 201, "count": 100}, nightly_by_generator["yarpgen"]["seed_range"]
+        )
+        self.assertEqual(["typedefs"], nightly_by_generator["yarpgen"]["features"])
+        self.assertEqual(
+            ["scalar-integers"], nightly_by_generator["yarpgen"]["type_features"]
+        )
+        self.assertEqual(
+            {"csmith": 100, "yarpgen": 100},
+            {
+                row["name"]: row["minimum_executed"]
+                for row in nightly["requirements"]["buckets"]
+            },
+        )
+
+        self.assertEqual(2, weekly["schema_version"])
+        self.assertEqual(2402, weekly["requirements"]["minimum_cases"])
+        self.assertEqual(2002, weekly["requirements"]["minimum_executed"])
+        self.assertEqual(400, weekly["requirements"]["maximum_inconclusive"])
+        weekly_by_generator = {row["generator"]: row for row in weekly["cases"]}
+        self.assertEqual(
+            {"start": 1001, "count": 1200}, weekly_by_generator["csmith"]["seed_range"]
+        )
+        self.assertEqual(
+            {"start": 1001, "count": 1200}, weekly_by_generator["yarpgen"]["seed_range"]
+        )
+        self.assertIn("reduce", weekly_by_generator["csmith"]["modes"])
+        self.assertIn("reduce", weekly_by_generator["yarpgen"]["modes"])
+        self.assertEqual(
+            {"csmith": 1000, "yarpgen": 1000, "reducer": 2},
+            {
+                row["name"]: row["minimum_executed"]
+                for row in weekly["requirements"]["buckets"]
+            },
+        )
+
     def test_pr_manifest_covers_type_spec_validation_gates_and_namespaces(self) -> None:
         manifest = ROOT / "fuzz" / "manifests" / "pr.json"
         rows = json.loads(manifest.read_text(encoding="utf-8"))["cases"]
@@ -2273,12 +3045,13 @@ class FuzzRunnerTests(unittest.TestCase):
         )
 
     def test_checked_in_weekly_manifest_fails_when_required_tools_are_missing(self) -> None:
+        manifest = self.write_checked_weekly_smoke_manifest()
         out = self.root / "out"
 
         result = self.run_fuzz(
             "run",
             "--manifest",
-            str(ROOT / "fuzz" / "manifests" / "weekly.json"),
+            str(manifest),
             "--out",
             str(out),
             "--compiler",
@@ -2294,6 +3067,7 @@ class FuzzRunnerTests(unittest.TestCase):
         self.assertEqual("missing-tool", reducer_rows[0]["class"])
 
     def test_checked_in_weekly_manifest_parses_missing_optional_cells(self) -> None:
+        manifest = self.write_checked_weekly_smoke_manifest()
         compiler = self.root / "weekly-compiler.py"
         compiler.write_text(
             textwrap.dedent(
@@ -2325,7 +3099,7 @@ class FuzzRunnerTests(unittest.TestCase):
         result = self.run_fuzz(
             "run",
             "--manifest",
-            str(ROOT / "fuzz" / "manifests" / "weekly.json"),
+            str(manifest),
             "--out",
             str(out),
             "--compiler",

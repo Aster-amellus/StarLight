@@ -1,9 +1,10 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "lane": "pr",
   "requirements": {
     "minimum_cases": 70,
     "minimum_executed": 70,
+    "maximum_inconclusive": 0,
     "buckets": [
       { "name": "corpus", "minimum_executed": 9 },
       { "name": "type-spec", "minimum_executed": 21 },

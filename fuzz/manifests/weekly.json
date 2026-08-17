@@ -1,24 +1,40 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "lane": "weekly",
   "requirements": {
-    "minimum_cases": 3,
-    "minimum_executed": 3,
+    "minimum_cases": 2402,
+    "minimum_executed": 2002,
+    "maximum_inconclusive": 400,
     "buckets": [
-      { "name": "generated", "minimum_executed": 1 },
+      { "name": "csmith", "minimum_executed": 1000 },
+      { "name": "yarpgen", "minimum_executed": 1000 },
       { "name": "reducer", "minimum_executed": 2 }
     ]
   },
   "cases": [
     {
-      "id": "csmith-101-reduce",
-      "bucket": "generated",
+      "id": "csmith-reduce",
+      "bucket": "csmith",
       "generator": "csmith",
-      "seed": "101",
+      "seed_range": { "start": 1001, "count": 1200 },
       "profile": "common-c",
+      "features": ["typedefs"],
+      "type_features": ["scalar-integers"],
       "modes": ["run", "differential", "verify-each", "reduce"],
       "expect": "accept",
-      "options": ["--no-volatiles", "--no-longlong", "--no-packed-struct", "--max-funcs", "4"]
+      "options": []
+    },
+    {
+      "id": "yarpgen-reduce",
+      "bucket": "yarpgen",
+      "generator": "yarpgen",
+      "seed_range": { "start": 1001, "count": 1200 },
+      "profile": "common-c",
+      "features": ["typedefs"],
+      "type_features": ["scalar-integers"],
+      "modes": ["run", "differential", "verify-each", "reduce"],
+      "expect": "accept",
+      "options": ["--std=c"]
     },
     {
       "id": "duplicate-case-reject",

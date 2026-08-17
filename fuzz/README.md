@@ -20,12 +20,30 @@ so reproductions do not depend on the manifest's original Type Spec path.
 
 ## Manifest paths and Type Specs
 
-Manifests use strict JSON schema version 1. The only top-level fields are
+Manifests use strict JSON schema version 2. The only top-level fields are
 `schema_version`, `lane`, `requirements`, and `cases`; duplicate or unknown
-JSON fields are rejected. `requirements` fixes both a whole-lane minimum and
-named per-bucket `minimum_executed` values. Every case has a stable `id` and
-declared `bucket`. Feature sets, modes, and generator options are JSON arrays,
-so shell tokenization is never part of the manifest format.
+JSON fields are rejected. `requirements` fixes a whole-lane minimum, named
+per-bucket `minimum_executed` values, and a global `maximum_inconclusive`.
+Every case has a stable `id` and declared `bucket`. Feature sets, modes, and
+generator options are JSON arrays, so shell tokenization is never part of the
+manifest format.
+
+Csmith and YARPGen cases may declare either one decimal `seed` or a
+`seed_range` object containing positive `start` and `count` integers. A range
+expands deterministically in ascending order; the concrete ID is
+`<template-id>-<seed>`. A range contains at most 10,000 seeds, the expanded
+manifest contains at most 10,000 cases, and seeds are limited to positive
+63-bit values. Generator options cannot override the recorded seed or output
+path. Execution minima are checked after expansion, so a compact manifest
+cannot claim coverage merely because a generator was invoked once.
+
+For generated accept differentials only, `oracle-timeout`,
+`oracle-inconclusive`, and `oracle-undefined-behavior` consume the explicit
+inconclusive budget instead of blaming StarLight. They do not count as
+executed. Both the lane and bucket execution minima must still be met, and a
+run fails if the budget is exceeded. Missing tools, generator/adapter rejects,
+reference compile rejects, completion failures, and every candidate-side
+failure remain hard failures and cannot consume this budget.
 
 Accept cases must not declare a rejection. Reject cases must declare exactly
 one executable mode plus the precise `expected_mode` and `expected_class`.
@@ -63,6 +81,14 @@ and scalable targets, QEMU VLEN 128 and 256, loop tails, SLP, add/sub/mul,
 bitwise DAGs, and rejection for division, reduction, non-unit induction, and
 calls. Every semantic differential also enables per-stage verification.
 
+The nightly lane expands 120 Csmith seeds and 100 YARPGen seeds, and requires
+at least 100 completed differentials from each generator, with at most 20
+inconclusive generated programs in total. The weekly lane expands 1,200 fresh
+seeds from each generator, requires at least 1,000 completed differentials in
+each generator bucket, and retains the two deterministic reducer checks. The
+per-generator buckets prevent success in one generator from hiding zero or
+insufficient execution in the other.
+
 Reference compilers never receive source whose configured aliases only exist
 in a Type Spec. A differential Type Spec row must provide `reference_case`, an
 equivalent expansion written as ordinary C. Without one, the row is explicitly
@@ -86,9 +112,10 @@ scripts/docker-fuzz.sh pr temp_result/docker-fuzz-pr
 ```
 
 Runs are fail-closed by default: an empty manifest, a missing required tool, or
-any other `SKIP` row makes the command fail. For an explicitly optional local
-capability probe, add `--allow-skip`; the `SKIP` rows remain visible in
-`summary.tsv`. CI and release gates must not use this option.
+any `SKIP` outside the bounded generated-oracle policy makes the command fail.
+For an explicitly optional local capability probe, add `--allow-skip`; the
+`SKIP` rows remain visible in `summary.tsv`. CI and release gates must not use
+this option.
 
 Every run loads the strict, repository-local
 `fuzz/toolchains/rv64gc-v1.json` policy unless `--toolchain-policy` names a
@@ -119,8 +146,10 @@ explicit QEMU VLEN, while their reference assembly remains scalar RV64GC. All
 six assemblies are linked with `fuzz/runtime/rv64-completion.S` and executed by
 the same case-specific QEMU process model. The four reference results must
 agree before they can judge StarLight; a reference rejection is
-`oracle-reject`, and a reference disagreement is `oracle-inconclusive`. Both
-are visible `SKIP` rows and therefore fail a required run.
+`oracle-reject`, and a reference disagreement is `oracle-inconclusive`. All are
+visible rows. Only the generated-program classes admitted by the bounded
+policy above may be non-blocking; deterministic corpus rows and every
+`oracle-reject` remain blocking.
 
 Before those four reference results are admitted, the same GCC/Clang O0/O2
 matrix is compiled with non-recovering UndefinedBehaviorSanitizer trap mode and
@@ -128,6 +157,15 @@ executed through the completion protocol. A trap or nonzero runtime result is
 `oracle-undefined-behavior`; it excludes the candidate instead of blaming
 StarLight. Sanitizer compilation, execution, and command artifacts are retained
 under the `sanitizer-{gcc,clang}-{o0,o2}` directories.
+
+Csmith is invoked with a fixed scalar, no-pointer, no-aggregate, no-qualifier
+profile. Its generated kernel is adapted only at the external harness boundary:
+the checked checksum calls are redirected to
+`fuzz/runtime/csmith-2.3.0.c`, while GCC, Clang, StarLight O0, and StarLight O1
+all compile the same adapted kernel and link the same runtime. The adapter
+records input/output/runtime hashes and rejects any unrecognized directive,
+wrapper signature, qualifier, literal, or block-static shape instead of
+rewriting it speculatively.
 
 The runtime harness writes exactly one 40-byte little-endian completion record
 and then exits zero:
@@ -152,8 +190,9 @@ Result directories are no-clobber. Each run writes:
 
 - `summary.tsv`: source/configuration identity, raw Type Spec hash, expected
   outcome, stable expectation match, mode, status, class, and artifact path.
-- `coverage.json`: actual case and per-bucket execution counts checked against
-  the immutable minima declared by the manifest.
+- `coverage.json`: actual pass, failure, execution, and inconclusive counts,
+  checked against immutable lane/bucket minima and the maximum inconclusive
+  budget declared by the manifest.
 - `toolchain.txt`: git, compiler, manifest, referenced Type Spec hashes, and
   the exact resolved path, binary hash, and reported version of every tool.
 - `toolchain-validation.json`: policy identity, the tools required by this

@@ -20,24 +20,82 @@ from typing import Sequence
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TIMEOUT = 20.0
-MANIFEST_SCHEMA_VERSION = 1
+MANIFEST_SCHEMA_VERSION = 2
 MAX_MANIFEST_BYTES = 1024 * 1024
+MAX_EXPANDED_MANIFEST_CASES = 10_000
+MAX_SEED_RANGE_COUNT = 10_000
+MAX_GENERATOR_SEED = (1 << 63) - 1
 MAX_TOOLCHAIN_POLICY_BYTES = 64 * 1024
 TOOLCHAIN_POLICY_SCHEMA_VERSION = 1
 PREFERRED_QEMU = Path("/usr/bin/qemu-riscv64")
 PREFERRED_YARPGEN = Path("/home/aster/yarpgen/build/yarpgen")
 DEFAULT_TOOLCHAIN_POLICY = ROOT / "fuzz" / "toolchains" / "rv64gc-v1.json"
 RV64_COMPLETION_HARNESS = ROOT / "fuzz" / "runtime" / "rv64-completion.S"
+CSMITH_COMPLETION_HARNESS = ROOT / "fuzz" / "runtime" / "rv64-csmith-completion.S"
+YARPGEN_COMPLETION_HARNESS = ROOT / "fuzz" / "runtime" / "rv64-yarpgen-completion.S"
+CSMITH_RUNTIME = ROOT / "fuzz" / "runtime" / "csmith-2.3.0.c"
+YARPGEN_RUNTIME = ROOT / "fuzz" / "runtime" / "yarpgen-result.c"
 COMPLETION_MAGIC = b"STLRUN1\0"
 COMPLETION_MARKER = b"COMPLETE"
 COMPLETION_VERSION = 1
 COMPLETION_BYTES = 40
+COMPLETION_FLAG_U64 = 1
 COMPLETION_CHECKSUM_XOR = 0x9E3779B97F4A7C15
 REFERENCE_MATRIX = (("gcc", False), ("gcc", True), ("clang", False), ("clang", True))
 REFERENCE_SANITIZER_FLAGS = {
     "gcc": ("-fsanitize=undefined", "-fsanitize-undefined-trap-on-error"),
     "clang": ("-fsanitize=undefined", "-fsanitize-trap=undefined"),
 }
+CSMITH_REQUIRED_OPTIONS = (
+    "--no-argc",
+    "--no-pointers",
+    "--no-consts",
+    "--no-structs",
+    "--no-unions",
+    "--no-bitfields",
+    "--no-packed-struct",
+    "--no-volatiles",
+    "--no-jumps",
+    "--no-longlong",
+    "--no-math64",
+    "--no-float",
+    "--no-builtins",
+    "--no-inline-function",
+    "--no-comma-operators",
+    "--no-embedded-assigns",
+    "--max-array-dim",
+    "1",
+    "--max-array-len-per-dim",
+    "8",
+    "--max-block-depth",
+    "3",
+    "--max-block-size",
+    "4",
+    "--max-expr-complexity",
+    "4",
+    "--max-funcs",
+    "4",
+    "--concise",
+)
+YARPGEN_REQUIRED_OPTIONS = (
+    "--inp-as-args=none",
+    "--emit-align-attr=none",
+    "--emit-pragmas=none",
+    "--param-shuffle=false",
+    "--max-array-dims=1",
+)
+CSMITH_PREAMBLE = """\
+typedef signed char int8_t;
+typedef unsigned char uint8_t;
+typedef signed short int16_t;
+typedef unsigned short uint16_t;
+typedef signed int int32_t;
+typedef unsigned int uint32_t;
+
+void starlight_csmith_begin(void);
+void starlight_csmith_crc(uint32_t value);
+uint32_t starlight_csmith_result(void);
+"""
 EXPECTED_COMPILE_REJECT_CLASSES = frozenset(
     {
         "compile-fail",
@@ -110,6 +168,7 @@ class BucketRequirement:
 class ManifestRequirements:
     minimum_cases: int
     minimum_executed: int
+    maximum_inconclusive: int
     buckets: tuple[BucketRequirement, ...]
 
 
@@ -125,6 +184,7 @@ class FuzzManifest:
 class CaseOutcome:
     passed: bool
     executed: bool
+    inconclusive: bool = False
 
 
 @dataclass(frozen=True)
@@ -141,6 +201,8 @@ class SourceBundle:
     sources: tuple[Path, ...]
     include_dirs: tuple[Path, ...]
     runtime_include_required: bool = False
+    link_sources: tuple[Path, ...] = ()
+    completion_harness: Path = RV64_COMPLETION_HARNESS
 
 
 @dataclass(frozen=True)
@@ -169,8 +231,11 @@ TOOL_CONFIGURATION = {
 TOOLCHAIN_POLICY_FIELDS = frozenset({"schema_version", "tools"})
 TOOL_POLICY_FIELDS = frozenset({"version_regex"})
 TOP_LEVEL_MANIFEST_FIELDS = frozenset({"schema_version", "lane", "requirements", "cases"})
-REQUIREMENT_FIELDS = frozenset({"minimum_cases", "minimum_executed", "buckets"})
+REQUIREMENT_FIELDS = frozenset(
+    {"minimum_cases", "minimum_executed", "maximum_inconclusive", "buckets"}
+)
 BUCKET_REQUIREMENT_FIELDS = frozenset({"name", "minimum_executed"})
+SEED_RANGE_FIELDS = frozenset({"start", "count"})
 CASE_FIELDS = frozenset(
     {
         "id",
@@ -178,6 +243,7 @@ CASE_FIELDS = frozenset(
         "generator",
         "case",
         "seed",
+        "seed_range",
         "profile",
         "features",
         "type_features",
@@ -339,6 +405,13 @@ def require_positive_integer(value: dict[str, object], field: str, context: str)
     return candidate
 
 
+def require_nonnegative_integer(value: dict[str, object], field: str, context: str) -> int:
+    candidate = value.get(field)
+    if isinstance(candidate, bool) or not isinstance(candidate, int) or candidate < 0:
+        raise FuzzError(f"{context}.{field} must be a non-negative integer", "invalid-manifest")
+    return candidate
+
+
 def optional_positive_integer(
     value: dict[str, object],
     field: str,
@@ -450,6 +523,11 @@ def parse_manifest_requirements(value: object) -> ManifestRequirements:
         "minimum_executed",
         "manifest.requirements",
     )
+    maximum_inconclusive = require_nonnegative_integer(
+        requirements,
+        "maximum_inconclusive",
+        "manifest.requirements",
+    )
     raw_buckets = requirements.get("buckets")
     if not isinstance(raw_buckets, list) or not raw_buckets:
         raise FuzzError(
@@ -477,8 +555,73 @@ def parse_manifest_requirements(value: object) -> ManifestRequirements:
     return ManifestRequirements(
         minimum_cases=minimum_cases,
         minimum_executed=minimum_executed,
+        maximum_inconclusive=maximum_inconclusive,
         buckets=tuple(buckets),
     )
+
+
+def expand_manifest_cases(raw_cases: list[object]) -> tuple[tuple[object, str], ...]:
+    expanded: list[tuple[object, str]] = []
+    for index, value in enumerate(raw_cases):
+        context = f"manifest.cases[{index}]"
+        raw = require_object(value, context)
+        reject_unknown_fields(raw, CASE_FIELDS, context)
+        if "seed_range" not in raw:
+            expanded.append((raw, context))
+            if len(expanded) > MAX_EXPANDED_MANIFEST_CASES:
+                raise FuzzError(
+                    f"manifest expands beyond {MAX_EXPANDED_MANIFEST_CASES} cases",
+                    "invalid-manifest",
+                )
+            continue
+        seed_range_value = raw["seed_range"]
+        if "seed" in raw:
+            raise FuzzError(
+                f"{context} cannot declare both seed and seed_range",
+                "invalid-manifest",
+            )
+        generator = require_string(raw, "generator", context)
+        if generator not in {"csmith", "yarpgen"}:
+            raise FuzzError(
+                f"{context}.seed_range is only valid for csmith or yarpgen",
+                "invalid-manifest",
+            )
+        seed_range = require_object(seed_range_value, f"{context}.seed_range")
+        reject_unknown_fields(seed_range, SEED_RANGE_FIELDS, f"{context}.seed_range")
+        start = require_positive_integer(seed_range, "start", f"{context}.seed_range")
+        count = require_positive_integer(seed_range, "count", f"{context}.seed_range")
+        if count > MAX_SEED_RANGE_COUNT:
+            raise FuzzError(
+                f"{context}.seed_range.count exceeds {MAX_SEED_RANGE_COUNT}",
+                "invalid-manifest",
+            )
+        end = start + count - 1
+        if end > MAX_GENERATOR_SEED:
+            raise FuzzError(
+                f"{context}.seed_range exceeds the supported generator seed range",
+                "invalid-manifest",
+            )
+        base_id = require_string(raw, "id", context)
+        if not MANIFEST_ID_PATTERN.fullmatch(base_id):
+            raise FuzzError(f"{context}.id is not a stable identifier", "invalid-manifest")
+        template = dict(raw)
+        del template["seed_range"]
+        for seed in range(start, end + 1):
+            concrete = dict(template)
+            concrete["id"] = f"{base_id}-{seed}"
+            if not MANIFEST_ID_PATTERN.fullmatch(concrete["id"]):
+                raise FuzzError(
+                    f"{context}.seed_range produces an id that is not a stable identifier",
+                    "invalid-manifest",
+                )
+            concrete["seed"] = str(seed)
+            expanded.append((concrete, f"{context}.seed_range[{seed}]"))
+            if len(expanded) > MAX_EXPANDED_MANIFEST_CASES:
+                raise FuzzError(
+                    f"manifest expands beyond {MAX_EXPANDED_MANIFEST_CASES} cases",
+                    "invalid-manifest",
+                )
+    return tuple(expanded)
 
 
 def parse_manifest_case(
@@ -486,10 +629,9 @@ def parse_manifest_case(
     *,
     manifest: Path,
     lane: str,
-    index: int,
+    context: str,
     declared_buckets: frozenset[str],
 ) -> ManifestCase:
-    context = f"manifest.cases[{index}]"
     raw = require_object(value, context)
     reject_unknown_fields(raw, CASE_FIELDS, context)
     case_id = require_string(raw, "id", context)
@@ -515,6 +657,12 @@ def parse_manifest_case(
         raise FuzzError(f"{context}.case is required for {generator}", "invalid-manifest")
     if generator in {"csmith", "yarpgen"} and not seed:
         raise FuzzError(f"{context}.seed is required for {generator}", "invalid-manifest")
+    if generator in {"csmith", "yarpgen"}:
+        if not re.fullmatch(r"[1-9][0-9]*", seed) or int(seed) > MAX_GENERATOR_SEED:
+            raise FuzzError(
+                f"{context}.seed must be a positive 63-bit decimal integer",
+                "invalid-manifest",
+            )
     profile = optional_string(raw, "profile", context) or "sysy2022"
     if profile not in {"sysy2022", "common-c"}:
         raise FuzzError(f"{context}.profile is unsupported: {profile}", "invalid-manifest")
@@ -571,6 +719,36 @@ def parse_manifest_case(
     qemu_vlen = optional_positive_integer(raw, "qemu_vlen", context)
     vector_policy = optional_string(raw, "vector_policy", context) or "none"
     validate_execution_target(target, qemu_vlen, vector_policy, modes, context)
+    options = string_array(raw, "options", context, unique=False)
+    reserved_options = {
+        "csmith": {"-s", "--seed", "-o", "--output"},
+        "yarpgen": {"-s", "--seed", "-o", "--out-dir"},
+    }
+    if generator in reserved_options and any(
+        option in reserved_options[generator]
+        or any(option.startswith(f"{reserved}=") for reserved in reserved_options[generator])
+        for option in options
+    ):
+        raise FuzzError(
+            f"{context}.options cannot override the generator seed or output path",
+            "invalid-manifest",
+        )
+    yarpgen_policy_options = {
+        "--inp-as-args",
+        "--emit-align-attr",
+        "--emit-pragmas",
+        "--param-shuffle",
+        "--max-array-dims",
+    }
+    if generator == "yarpgen" and any(
+        option in yarpgen_policy_options
+        or any(option.startswith(f"{reserved}=") for reserved in yarpgen_policy_options)
+        for option in options
+    ):
+        raise FuzzError(
+            f"{context}.options cannot override the YARPGen adapter policy",
+            "invalid-manifest",
+        )
     return ManifestCase(
         case_id=case_id,
         bucket=bucket,
@@ -591,7 +769,7 @@ def parse_manifest_case(
         expect=expect,
         expected_mode=expected_mode,
         expected_class=expected_class,
-        options=string_array(raw, "options", context, unique=False),
+        options=options,
     )
 
 
@@ -630,15 +808,16 @@ def read_manifest(path: Path) -> FuzzManifest:
     if not isinstance(raw_cases, list) or not raw_cases:
         raise FuzzError("manifest.cases must be a non-empty array", "invalid-manifest")
     declared_buckets = frozenset(bucket.name for bucket in requirements.buckets)
+    expanded_cases = expand_manifest_cases(raw_cases)
     cases = tuple(
         parse_manifest_case(
             raw_case,
             manifest=path,
             lane=lane,
-            index=index,
+            context=context,
             declared_buckets=declared_buckets,
         )
-        for index, raw_case in enumerate(raw_cases)
+        for raw_case, context in expanded_cases
     )
     case_ids = [case.case_id for case in cases]
     if len(set(case_ids)) != len(case_ids):
@@ -651,6 +830,11 @@ def read_manifest(path: Path) -> FuzzManifest:
     if requirements.minimum_executed > len(cases):
         raise FuzzError(
             "manifest requirements.minimum_executed exceeds its case population",
+            "invalid-manifest",
+        )
+    if requirements.maximum_inconclusive > len(cases):
+        raise FuzzError(
+            "manifest requirements.maximum_inconclusive exceeds its case population",
             "invalid-manifest",
         )
     for requirement in requirements.buckets:
@@ -952,7 +1136,9 @@ def execution_march(case: ManifestCase) -> str:
 def execution_qemu_args(case: ManifestCase, qemu: str, elf: Path) -> list[str]:
     args = [qemu]
     if case.qemu_vlen is not None:
-        args.extend(["-cpu", f"rv64,v=true,vlen={case.qemu_vlen},elen=64"])
+        args.extend(
+            ["-cpu", f"rv64,v=true,vlen={case.qemu_vlen},elen=64,vext_spec=v1.0"]
+        )
     args.extend(["-L", os.environ.get("RISCV_SYSROOT", "/usr/riscv64-linux-gnu"), str(elf)])
     return args
 
@@ -973,30 +1159,47 @@ def validate_completion_record(artifact: Path, name: str) -> CommandResult:
         reason = "completion magic mismatch"
     elif int.from_bytes(record[8:12], "little") != COMPLETION_VERSION:
         reason = "completion version mismatch"
-    elif int.from_bytes(record[12:16], "little") != 0:
-        reason = "completion flags are nonzero"
-    elif record[32:40] != COMPLETION_MARKER:
-        reason = "completion marker mismatch"
-    else:
-        value = int.from_bytes(record[16:24], "little")
-        checksum = int.from_bytes(record[24:32], "little")
-        if value >> 32:
-            reason = "completion result padding is nonzero"
-        elif checksum != value ^ COMPLETION_CHECKSUM_XOR:
-            reason = "completion checksum mismatch"
+    flags = int.from_bytes(record[12:16], "little") if len(record) >= 16 else 0
+    if not reason:
+        if flags not in {0, COMPLETION_FLAG_U64}:
+            reason = f"unsupported completion flags: {flags}"
+        elif record[32:40] != COMPLETION_MARKER:
+            reason = "completion marker mismatch"
+        else:
+            value = int.from_bytes(record[16:24], "little")
+            checksum = int.from_bytes(record[24:32], "little")
+            if flags == 0 and value >> 32:
+                reason = "completion result padding is nonzero"
+            elif checksum != value ^ COMPLETION_CHECKSUM_XOR:
+                reason = "completion checksum mismatch"
     if not reason and stderr_bytes:
         reason = f"runtime wrote {len(stderr_bytes)} unexpected stderr byte(s)"
     if reason:
         write_text(artifact / f"{name}.completion-error.txt", reason + "\n")
         return CommandResult("FAIL", "invalid-completion", 0, False)
-    unsigned_result = int.from_bytes(record[16:20], "little")
-    signed_result = unsigned_result if unsigned_result < (1 << 31) else unsigned_result - (1 << 32)
-    completion = {
-        "schema_version": COMPLETION_VERSION,
-        "result_i32": signed_result,
-        "result_u32": unsigned_result,
-        "record_sha256": hashlib.sha256(record).hexdigest(),
-    }
+    if flags == COMPLETION_FLAG_U64:
+        unsigned_result = int.from_bytes(record[16:24], "little")
+        signed_result = (
+            unsigned_result if unsigned_result < (1 << 63) else unsigned_result - (1 << 64)
+        )
+        completion = {
+            "schema_version": COMPLETION_VERSION,
+            "flags": flags,
+            "result_i64": signed_result,
+            "result_u64": unsigned_result,
+            "record_sha256": hashlib.sha256(record).hexdigest(),
+        }
+    else:
+        unsigned_result = int.from_bytes(record[16:20], "little")
+        signed_result = (
+            unsigned_result if unsigned_result < (1 << 31) else unsigned_result - (1 << 32)
+        )
+        completion = {
+            "schema_version": COMPLETION_VERSION,
+            "result_i32": signed_result,
+            "result_u32": unsigned_result,
+            "record_sha256": hashlib.sha256(record).hexdigest(),
+        }
     write_text(
         artifact / f"{name}.completion.json",
         json.dumps(completion, indent=2, sort_keys=True) + "\n",
@@ -1029,6 +1232,9 @@ def link_and_run(
     asm: Path,
     artifact: Path,
     timeout: float,
+    *,
+    link_sources: Sequence[Path] = (),
+    completion_harness: Path = RV64_COMPLETION_HARNESS,
 ) -> CommandResult:
     riscv_gcc, qemu = runtime_tools()
     if riscv_gcc is None or qemu is None:
@@ -1049,8 +1255,15 @@ def link_and_run(
         "-Wl,-e,_start",
         "-Wl,--build-id=none",
         "-Wl,--no-relax",
+        "-std=c11",
+        "-w",
+        "-ffreestanding",
+        "-fno-stack-protector",
+        "-fno-pic",
+        "-fno-pie",
         str(asm),
-        str(RV64_COMPLETION_HARNESS),
+        str(completion_harness),
+        *(str(source) for source in link_sources),
         "-o",
         str(elf),
     ]
@@ -1134,6 +1347,8 @@ def compile_mode(
     optimize: bool,
     timeout: float,
     force_require_vector: bool = False,
+    link_sources: Sequence[Path] = (),
+    completion_harness: Path = RV64_COMPLETION_HARNESS,
 ) -> CommandResult:
     suffix = "o1" if optimize else "o0"
     output_ext = "s" if mode in {"asm", "run"} else "out"
@@ -1157,7 +1372,14 @@ def compile_mode(
         run_artifact = artifact / f"run.{suffix}"
         run_artifact.mkdir()
         shutil.copy2(output, run_artifact / "program.s")
-        result = link_and_run(case, output, run_artifact, timeout)
+        result = link_and_run(
+            case,
+            output,
+            run_artifact,
+            timeout,
+            link_sources=link_sources,
+            completion_harness=completion_harness,
+        )
     return result
 
 
@@ -1374,21 +1596,602 @@ def snapshot_case_configuration(case: ManifestCase, artifact: Path) -> ManifestC
     return replace(case, type_spec=snapshot.resolve(), type_spec_sha256=digest)
 
 
-def csmith_include_dir() -> Path | None:
-    if "CSMITH_INCLUDE" in os.environ:
-        candidates = [Path(os.environ["CSMITH_INCLUDE"])]
-    elif "CSMITH_HOME" in os.environ:
-        candidates = [Path(os.environ["CSMITH_HOME"]) / "include"]
+def mask_c_non_code(source: str, adapter: str = "Csmith") -> tuple[str, int]:
+    masked = list(source)
+    literal_count = 0
+    index = 0
+    while index < len(source):
+        if source.startswith("//", index):
+            end = source.find("\n", index + 2)
+            end = len(source) if end < 0 else end
+            masked[index:end] = " " * (end - index)
+            index = end
+            continue
+        if source.startswith("/*", index):
+            end = source.find("*/", index + 2)
+            if end < 0:
+                raise FuzzError(
+                    f"{adapter} adapter found an unterminated block comment",
+                    "unsupported-generator-shape",
+                )
+            end += 2
+            for position in range(index, end):
+                if source[position] != "\n":
+                    masked[position] = " "
+            index = end
+            continue
+        if source[index] in {'"', "'"}:
+            quote = source[index]
+            literal_count += 1
+            end = index + 1
+            escaped = False
+            while end < len(source):
+                character = source[end]
+                if character == "\n" and not escaped:
+                    raise FuzzError(
+                        f"{adapter} adapter found a newline in a literal",
+                        "unsupported-generator-shape",
+                    )
+                if character == quote and not escaped:
+                    end += 1
+                    break
+                if character == "\\" and not escaped:
+                    escaped = True
+                else:
+                    escaped = False
+                end += 1
+            else:
+                raise FuzzError(
+                    f"{adapter} adapter found an unterminated literal",
+                    "unsupported-generator-shape",
+                )
+            for position in range(index, end):
+                if source[position] != "\n":
+                    masked[position] = " "
+            index = end
+            continue
+        index += 1
+    return "".join(masked), literal_count
+
+
+def remove_top_level_csmith_static(source: str) -> tuple[str, int]:
+    masked, _ = mask_c_non_code(source)
+    static_spans = {
+        match.span() for match in re.finditer(r"\bstatic\b", masked)
+    }
+    depth = 0
+    replacements: list[tuple[int, int]] = []
+    span_by_start = {start: end for start, end in static_spans}
+    index = 0
+    while index < len(masked):
+        if index in span_by_start:
+            end = span_by_start[index]
+            if depth != 0:
+                raise FuzzError(
+                    "Csmith adapter refuses a block-scope static declaration",
+                    "unsupported-generator-shape",
+                )
+            replacements.append((index, end))
+            index = end
+            continue
+        if masked[index] == "{":
+            depth += 1
+        elif masked[index] == "}":
+            depth -= 1
+            if depth < 0:
+                raise FuzzError(
+                    "Csmith adapter found an unmatched closing brace",
+                    "unsupported-generator-shape",
+                )
+        index += 1
+    if depth != 0:
+        raise FuzzError(
+            "Csmith adapter found unmatched braces",
+            "unsupported-generator-shape",
+        )
+    output = list(source)
+    for start, end in replacements:
+        output[start:end] = " " * (end - start)
+    return "".join(output), len(replacements)
+
+
+def csmith_safe_prototype(name: str) -> str:
+    signed = re.fullmatch(
+        r"safe_(unary_minus|add|sub|mul|mod|div|lshift|rshift)_func_"
+        r"(int(?:8|16|32)_t)_(s|s_s|s_u)",
+        name,
+    )
+    unsigned = re.fullmatch(
+        r"safe_(unary_minus|add|sub|mul|mod|div|lshift|rshift)_func_"
+        r"(uint(?:8|16|32)_t)_(u|u_s|u_u)",
+        name,
+    )
+    match = signed or unsigned
+    if match is None:
+        raise FuzzError(
+            f"Csmith adapter found an unknown safe-math wrapper: {name}",
+            "unsupported-generator-shape",
+        )
+    operation, value_type, suffix = match.groups()
+    if operation == "unary_minus" and suffix in {"s", "u"}:
+        parameters = f"{value_type} value"
+    elif operation in {"add", "sub", "mul", "mod", "div"} and suffix in {
+        "s_s",
+        "u_u",
+    }:
+        parameters = f"{value_type} left, {value_type} right"
+    elif operation in {"lshift", "rshift"} and suffix in {"s_s", "u_s"}:
+        parameters = f"{value_type} left, int right"
+    elif operation in {"lshift", "rshift"} and suffix in {"s_u", "u_u"}:
+        parameters = f"{value_type} left, unsigned int right"
     else:
-        candidates = [
-            Path("/usr/include/csmith"),
-            Path("/usr/local/include/csmith"),
-            Path("/usr/local/include"),
-        ]
-    for candidate in candidates:
-        if (candidate / "csmith.h").is_file():
-            return candidate
-    return None
+        raise FuzzError(
+            f"Csmith adapter found an invalid safe-math signature: {name}",
+            "unsupported-generator-shape",
+        )
+    return f"{value_type} {name}({parameters});"
+
+
+def find_c_function(
+    source: str,
+    signature_pattern: str,
+    *,
+    adapter: str = "Csmith",
+    function_name: str = "main",
+) -> tuple[int, int, int]:
+    masked, _ = mask_c_non_code(source, adapter)
+    matches = list(re.finditer(signature_pattern, masked))
+    if len(matches) != 1:
+        raise FuzzError(
+            f"{adapter} adapter expected one {function_name} definition, found {len(matches)}",
+            "unsupported-generator-shape",
+        )
+    signature = matches[0]
+    open_brace = masked.find("{", signature.end())
+    if open_brace < 0:
+        raise FuzzError(
+            f"{adapter} adapter found {function_name} without a body",
+            "unsupported-generator-shape",
+        )
+    depth = 0
+    for index in range(open_brace, len(masked)):
+        if masked[index] == "{":
+            depth += 1
+        elif masked[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return signature.start(), open_brace, index + 1
+    raise FuzzError(
+        f"{adapter} adapter found an unterminated {function_name} body",
+        "unsupported-generator-shape",
+    )
+
+
+def adapt_csmith_source(source: Path, output: Path, report: Path) -> None:
+    original = source.read_text(encoding="utf-8")
+    if not re.search(r"(?m)^(?://| \*) Options:[ \t]+--seed[ \t]", original):
+        raise FuzzError(
+            "Csmith adapter did not find the expected generated options record",
+            "unsupported-generator-shape",
+        )
+    directives = [
+        line.strip()
+        for line in original.splitlines()
+        if re.match(r"^[ \t]*#", line)
+    ]
+    if directives != ['#define NO_LONGLONG', '#include "csmith.h"']:
+        raise FuzzError(
+            f"Csmith adapter found unsupported preprocessor directives: {directives}",
+            "unsupported-generator-shape",
+        )
+    transformed = re.sub(
+        r"(?m)^[ \t]*#(?:define[ \t]+NO_LONGLONG|include[ \t]+\"csmith\.h\")[ \t]*$",
+        "",
+        original,
+    )
+    signature_start, _body_start, body_end = find_c_function(
+        transformed,
+        r"\bint\s+main\s*\(\s*void\s*\)",
+    )
+    main = transformed[signature_start:body_end]
+    main, print_declarations = re.subn(
+        r"(?m)^[ \t]*int[ \t]+print_hash_value[ \t]*=[ \t]*0[ \t]*;[ \t]*\n",
+        "",
+        main,
+    )
+    main, begin_calls = re.subn(
+        r"(?m)^([ \t]*)platform_main_begin\(\);[ \t]*$",
+        r"\1starlight_csmith_begin();",
+        main,
+    )
+    main, table_calls = re.subn(
+        r"(?m)^[ \t]*crc32_gentab\(\);[ \t]*\n",
+        "",
+        main,
+    )
+    main, checksum_calls = re.subn(
+        r'(?m)^([ \t]*)transparent_crc\(([^,\n]+),[ \t]*"[^"]*",[ \t]*print_hash_value\);[ \t]*$',
+        r"\1starlight_csmith_crc(\2);",
+        main,
+    )
+    main, print_calls = re.subn(
+        r'(?m)^[ \t]*if[ \t]*\(print_hash_value\)[ \t]*printf\("index = \[%d\]\\n",[ \t]*i\);[ \t]*\n',
+        "",
+        main,
+    )
+    main, end_calls = re.subn(
+        r"(?m)^[ \t]*platform_main_end\(crc32_context[ \t]*\^[ \t]*0xFFFFFFFFUL,[ \t]*print_hash_value\);[ \t]*\n",
+        "",
+        main,
+    )
+    return_calls = len(re.findall(r"(?m)^[ \t]*return[ \t]+0[ \t]*;[ \t]*$", main))
+    if (
+        print_declarations != 1
+        or begin_calls != 1
+        or table_calls != 1
+        or end_calls != 1
+        or return_calls != 1
+    ):
+        raise FuzzError(
+            "Csmith adapter found an unsupported checksum harness shape",
+            "unsupported-generator-shape",
+        )
+    transformed = transformed[:signature_start] + main + transformed[body_end:]
+    transformed, static_count = remove_top_level_csmith_static(transformed)
+    masked, literal_count = mask_c_non_code(transformed)
+    if (
+        literal_count != 0
+        or "print_hash_value" in masked
+        or "printf" in masked
+        or re.search(r"\bconst\b", masked)
+    ):
+        raise FuzzError(
+            "Csmith adapter left an unsupported qualifier, string, or print operation",
+            "unsupported-generator-shape",
+        )
+    safe_names = sorted(set(re.findall(r"\bsafe_[A-Za-z0-9_]+\b", masked)))
+    prototypes = "\n".join(csmith_safe_prototype(name) for name in safe_names)
+    adapted = CSMITH_PREAMBLE + (prototypes + "\n\n" if prototypes else "\n") + transformed
+    write_text(output, adapted)
+    write_text(
+        report,
+        json.dumps(
+            {
+                "schema_version": 1,
+                "adapter": "csmith-2.3.0-scalar-v1",
+                "input_sha256": hashlib.sha256(original.encode()).hexdigest(),
+                "output_sha256": hashlib.sha256(adapted.encode()).hexdigest(),
+                "top_level_static_removed": static_count,
+                "checksum_calls_rewritten": checksum_calls,
+                "dead_print_calls_removed": print_calls,
+                "safe_math_wrappers": safe_names,
+                "runtime": display_path(CSMITH_RUNTIME),
+                "runtime_sha256": sha256_file(CSMITH_RUNTIME),
+                "completion_harness": display_path(CSMITH_COMPLETION_HARNESS),
+                "completion_harness_sha256": sha256_file(CSMITH_COMPLETION_HARNESS),
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+    )
+
+
+def strip_yarpgen_macro_preamble(source: str) -> str:
+    lines = source.splitlines(keepends=True)
+    start = next(
+        (index for index, line in enumerate(lines) if line.strip() == '#include "init.h"'),
+        None,
+    )
+    if start is None:
+        raise FuzzError(
+            "YARPGen adapter did not find the init.h include",
+            "unsupported-generator-shape",
+        )
+    expected = (
+        ('#include "init.h"', False),
+        ("#define max(a,b)", True),
+        ("({ __typeof__ (a) _a = (a);", True),
+        ("__typeof__ (b) _b = (b);", True),
+        ("_a > _b ? _a : _b; })", False),
+        ("#define min(a,b)", True),
+        ("({ __typeof__ (a) _a = (a);", True),
+        ("__typeof__ (b) _b = (b);", True),
+        ("_a < _b ? _a : _b; })", False),
+    )
+    actual = []
+    for line in lines[start : start + len(expected)]:
+        stripped = line.strip()
+        continued = stripped.endswith("\\")
+        if continued:
+            stripped = stripped[:-1].rstrip()
+        actual.append((" ".join(stripped.split()), continued))
+    if tuple(actual) != expected:
+        raise FuzzError(
+            "YARPGen adapter found an unknown min/max macro preamble",
+            "unsupported-generator-shape",
+        )
+    replacement = ["\n"] * len(expected)
+    return "".join(lines[:start] + replacement + lines[start + len(expected) :])
+
+
+def yarpgen_call_bounds(masked: str, open_paren: int) -> tuple[int, int]:
+    depth = 0
+    commas: list[int] = []
+    for index in range(open_paren, len(masked)):
+        character = masked[index]
+        if character == "(":
+            depth += 1
+        elif character == ")":
+            depth -= 1
+            if depth == 0:
+                if len(commas) != 1:
+                    raise FuzzError(
+                        "YARPGen min/max call does not have exactly two arguments",
+                        "unsupported-generator-shape",
+                    )
+                return commas[0], index
+            if depth < 0:
+                break
+        elif character == "," and depth == 1:
+            commas.append(index)
+    raise FuzzError(
+        "YARPGen adapter found an unterminated min/max call",
+        "unsupported-generator-shape",
+    )
+
+
+def require_side_effect_free_yarpgen_argument(argument: str) -> None:
+    masked, literal_count = mask_c_non_code(argument, "YARPGen")
+    if literal_count != 0 or re.search(
+        r"\+\+|--|(?:<<|>>|[+\-*/%&|^])=|(?<![=!<>])=(?!=)",
+        masked,
+    ):
+        raise FuzzError(
+            "YARPGen min/max argument may have side effects",
+            "unsupported-generator-shape",
+        )
+    calls = re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", masked)
+    unsupported = sorted({name for name in calls if name not in {"min", "max"}})
+    if unsupported:
+        raise FuzzError(
+            "YARPGen min/max argument calls unsupported function(s): "
+            + ", ".join(unsupported),
+            "unsupported-generator-shape",
+        )
+
+
+def rewrite_yarpgen_minmax(source: str) -> tuple[str, int]:
+    masked, _ = mask_c_non_code(source, "YARPGen")
+    output: list[str] = []
+    index = 0
+    rewritten = 0
+    while index < len(source):
+        name = next(
+            (
+                candidate
+                for candidate in ("min", "max")
+                if masked.startswith(candidate, index)
+                and (index == 0 or not (masked[index - 1].isalnum() or masked[index - 1] == "_"))
+                and (
+                    index + len(candidate) == len(masked)
+                    or not (
+                        masked[index + len(candidate)].isalnum()
+                        or masked[index + len(candidate)] == "_"
+                    )
+                )
+            ),
+            None,
+        )
+        if name is None:
+            output.append(source[index])
+            index += 1
+            continue
+        open_paren = index + len(name)
+        while open_paren < len(masked) and masked[open_paren].isspace():
+            open_paren += 1
+        if open_paren >= len(masked) or masked[open_paren] != "(":
+            output.append(source[index])
+            index += 1
+            continue
+        comma, close_paren = yarpgen_call_bounds(masked, open_paren)
+        left = source[open_paren + 1 : comma]
+        right = source[comma + 1 : close_paren]
+        require_side_effect_free_yarpgen_argument(left)
+        require_side_effect_free_yarpgen_argument(right)
+        left, left_count = rewrite_yarpgen_minmax(left)
+        right, right_count = rewrite_yarpgen_minmax(right)
+        comparison = ">" if name == "max" else "<"
+        output.append(f"((({left}) {comparison} ({right})) ? ({left}) : ({right}))")
+        rewritten += 1 + left_count + right_count
+        index = close_paren + 1
+    return "".join(output), rewritten
+
+
+def validate_yarpgen_init_header(source: str) -> None:
+    masked, literal_count = mask_c_non_code(source, "YARPGen")
+    if literal_count != 0 or "#" in masked:
+        raise FuzzError(
+            "YARPGen init header contains unsupported literals or directives",
+            "unsupported-generator-shape",
+        )
+    declarations = [line.strip() for line in masked.splitlines() if line.strip()]
+    if not declarations or any(
+        re.fullmatch(r"extern\s+[^;{}]+;", declaration) is None
+        for declaration in declarations
+    ):
+        raise FuzzError(
+            "YARPGen init header is not a declaration-only extern interface",
+            "unsupported-generator-shape",
+        )
+
+
+def adapt_yarpgen_sources(
+    gen_dir: Path,
+    output: Path,
+    report: Path,
+    expected_seed: str,
+) -> None:
+    expected_files = {"driver.c", "func.c", "init.h"}
+    actual_files = {path.name for path in gen_dir.iterdir() if path.is_file()}
+    if actual_files != expected_files:
+        raise FuzzError(
+            f"YARPGen adapter expected files {sorted(expected_files)}, found {sorted(actual_files)}",
+            "unsupported-generator-shape",
+        )
+    driver_path = gen_dir / "driver.c"
+    function_path = gen_dir / "func.c"
+    init_path = gen_dir / "init.h"
+    driver = driver_path.read_text(encoding="utf-8")
+    function = function_path.read_text(encoding="utf-8")
+    init = init_path.read_text(encoding="utf-8")
+    if not re.search(r"(?m)^yarpgen version 2\.0 \(build 2d09a39 on ", function):
+        raise FuzzError(
+            "YARPGen adapter found an unsupported generator version",
+            "unsupported-generator-version",
+        )
+    if not re.search(rf"(?m)^Seed: {re.escape(expected_seed)}$", function):
+        raise FuzzError(
+            "YARPGen adapter seed record does not match the requested seed",
+            "unsupported-generator-shape",
+        )
+    validate_yarpgen_init_header(init)
+    function = strip_yarpgen_macro_preamble(function)
+
+    directives = [line.strip() for line in driver.splitlines() if line.lstrip().startswith("#")]
+    if directives != ["#include <stdio.h>"]:
+        raise FuzzError(
+            f"YARPGen driver contains unsupported directives: {directives}",
+            "unsupported-generator-shape",
+        )
+    driver, include_count = re.subn(r"(?m)^\s*#include\s+<stdio\.h>\s*$", "", driver)
+    if include_count != 1:
+        raise FuzzError(
+            "YARPGen adapter did not remove exactly one stdio include",
+            "unsupported-generator-shape",
+        )
+
+    hash_start, _hash_body, hash_end = find_c_function(
+        driver,
+        r"\bvoid\s+hash\s*\(\s*unsigned\s+long\s+long\s+int\s*\*\s*seed\s*,\s*"
+        r"unsigned\s+long\s+long\s+int\s+const\s+v\s*\)",
+        adapter="YARPGen",
+        function_name="hash",
+    )
+    hash_function = driver[hash_start:hash_end]
+    hash_shape = re.sub(r"\s+", "", mask_c_non_code(hash_function, "YARPGen")[0])
+    expected_hash_shape = (
+        "voidhash(unsignedlonglongint*seed,unsignedlonglongintconstv)"
+        "{*seed^=v+0x9e3779b9+((*seed)<<6)+((*seed)>>2);}"
+    )
+    if hash_shape != expected_hash_shape:
+        raise FuzzError(
+            "YARPGen adapter found an unknown hash implementation",
+            "unsupported-generator-shape",
+        )
+    hash_replacement = """\
+void starlight_yarpgen_hash(unsigned long long int value) {
+    seed ^= value + 0x9e3779b9U + (seed << 6) + (seed >> 2);
+}
+"""
+    driver = driver[:hash_start] + hash_replacement + driver[hash_end:]
+    driver, hash_calls = re.subn(
+        r"\bhash\s*\(\s*&\s*seed\s*,\s*([^;]+?)\s*\)\s*;",
+        r"starlight_yarpgen_hash(\1);",
+        driver,
+    )
+    if hash_calls == 0 or re.search(r"\bhash\s*\(", mask_c_non_code(driver, "YARPGen")[0]):
+        raise FuzzError(
+            "YARPGen adapter did not rewrite the complete checksum call set",
+            "unsupported-generator-shape",
+        )
+
+    main_start, _main_body, main_end = find_c_function(
+        driver,
+        r"\bint\s+main\s*\(\s*\)",
+        adapter="YARPGen",
+        function_name="main",
+    )
+    main_shape = re.sub(
+        r"\s+", "", mask_c_non_code(driver[main_start:main_end], "YARPGen")[0]
+    )
+    if main_shape != "intmain(){init();test();checksum();printf(,seed);}":
+        raise FuzzError(
+            "YARPGen adapter found an unsupported driver main function",
+            "unsupported-generator-shape",
+        )
+    main_replacement = """\
+int main(void) {
+    init();
+    test();
+    checksum();
+    return 0;
+}
+"""
+    driver = driver[:main_start] + main_replacement + driver[main_end:]
+
+    for name, expected_count in (("init", 1), ("checksum", 1), ("test", 1)):
+        driver, count = re.subn(
+            rf"\bvoid\s+{name}\s*\(\s*\)",
+            f"void {name}(void)",
+            driver,
+        )
+        if count != expected_count:
+            raise FuzzError(
+                f"YARPGen adapter expected {expected_count} empty {name} declaration(s), found {count}",
+                "unsupported-generator-shape",
+            )
+    function, test_definitions = re.subn(
+        r"\bvoid\s+test\s*\(\s*\)",
+        "void test(void)",
+        function,
+    )
+    if test_definitions != 1:
+        raise FuzzError(
+            f"YARPGen adapter expected one empty test definition, found {test_definitions}",
+            "unsupported-generator-shape",
+        )
+    function, minmax_calls = rewrite_yarpgen_minmax(function)
+    adapted = driver.rstrip() + "\n\n" + function.lstrip()
+    uses_size_t = re.search(r"\bsize_t\b", mask_c_non_code(adapted, "YARPGen")[0]) is not None
+    if uses_size_t:
+        adapted = "typedef unsigned long size_t;\n\n" + adapted
+    masked, literal_count = mask_c_non_code(adapted, "YARPGen")
+    forbidden = [
+        token
+        for token in ("#", "__typeof__", "printf", "volatile", "const", "extern")
+        if token in masked
+    ]
+    if literal_count != 0 or forbidden or re.search(r"\(\s*\{", masked):
+        raise FuzzError(
+            "YARPGen adapter left unsupported syntax: " + ", ".join(forbidden),
+            "unsupported-generator-shape",
+        )
+    write_text(output, adapted)
+    write_text(
+        report,
+        json.dumps(
+            {
+                "schema_version": 1,
+                "adapter": "yarpgen-2.0-c-scalar-v1",
+                "seed": expected_seed,
+                "driver_sha256": hashlib.sha256(driver_path.read_bytes()).hexdigest(),
+                "function_sha256": hashlib.sha256(function_path.read_bytes()).hexdigest(),
+                "init_sha256": hashlib.sha256(init_path.read_bytes()).hexdigest(),
+                "output_sha256": hashlib.sha256(adapted.encode()).hexdigest(),
+                "checksum_calls_rewritten": hash_calls,
+                "minmax_calls_rewritten": minmax_calls,
+                "size_t_typedef_injected": uses_size_t,
+                "completion_harness": display_path(YARPGEN_COMPLETION_HARNESS),
+                "completion_harness_sha256": sha256_file(YARPGEN_COMPLETION_HARNESS),
+                "runtime": display_path(YARPGEN_RUNTIME),
+                "runtime_sha256": sha256_file(YARPGEN_RUNTIME),
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+    )
 
 
 def yarpgen_bundle(gen_dir: Path) -> SourceBundle | None:
@@ -1408,8 +2211,17 @@ def generate_case(case: ManifestCase, artifact: Path, timeout: float) -> tuple[S
         tool = resolve_tool("csmith")
         if tool is None:
             return None, CommandResult("SKIP", "missing-tool", None, False)
-        output = artifact / "generated.c"
-        argv = [tool, "--seed", case.seed, "--output", str(output), *case.options]
+        generated = artifact / "generated.c"
+        output = artifact / "adapted.c"
+        argv = [
+            tool,
+            "--seed",
+            case.seed,
+            "--output",
+            str(generated),
+            *case.options,
+            *CSMITH_REQUIRED_OPTIONS,
+        ]
         write_text(artifact / "generator.cmd", shlex.join(argv) + "\n")
         result = run_command(
             argv,
@@ -1420,15 +2232,13 @@ def generate_case(case: ManifestCase, artifact: Path, timeout: float) -> tuple[S
         )
         if result.status != "PASS":
             return None, result
-        include_dir = csmith_include_dir()
-        if include_dir is None:
-            write_text(artifact / "generator.stderr", "missing Csmith runtime include csmith.h\n")
-            return None, CommandResult("SKIP", "missing-runtime", None, False)
+        adapt_csmith_source(generated, output, artifact / "adapter.json")
         return SourceBundle(
             primary=output,
             sources=(output,),
-            include_dirs=(include_dir,),
-            runtime_include_required=True,
+            include_dirs=(),
+            link_sources=(CSMITH_RUNTIME,),
+            completion_harness=CSMITH_COMPLETION_HARNESS,
         ), result
     if case.generator == "yarpgen":
         tool = resolve_tool("yarpgen")
@@ -1436,7 +2246,15 @@ def generate_case(case: ManifestCase, artifact: Path, timeout: float) -> tuple[S
             return None, CommandResult("SKIP", "missing-tool", None, False)
         gen_dir = artifact / "yarpgen"
         gen_dir.mkdir()
-        argv = [tool, "-o", str(gen_dir), "--seed", case.seed, *case.options]
+        argv = [
+            tool,
+            "-o",
+            str(gen_dir),
+            "-s",
+            case.seed,
+            *case.options,
+            *YARPGEN_REQUIRED_OPTIONS,
+        ]
         write_text(artifact / "generator.cmd", shlex.join(argv) + "\n")
         result = run_command(
             argv,
@@ -1455,6 +2273,22 @@ def generate_case(case: ManifestCase, artifact: Path, timeout: float) -> tuple[S
             artifact / "yarpgen-sources.txt",
             "\n".join(str(source) for source in bundle.sources) + "\n",
         )
+        generated_names = {path.name for path in gen_dir.iterdir() if path.is_file()}
+        if generated_names == {"driver.c", "func.c", "init.h"}:
+            output = artifact / "adapted.c"
+            adapt_yarpgen_sources(
+                gen_dir,
+                output,
+                artifact / "adapter.json",
+                case.seed,
+            )
+            return SourceBundle(
+                primary=output,
+                sources=(output,),
+                include_dirs=(),
+                link_sources=(YARPGEN_RUNTIME,),
+                completion_harness=YARPGEN_COMPLETION_HARNESS,
+            ), result
         return bundle, CommandResult("PASS", "none", 0, False)
     if case.generator in {"corpus", "manual"}:
         source = repo_source_path(case.case or case.seed)
@@ -1506,6 +2340,7 @@ def target_reference(
         f"-mabi={mabi}",
         "-mno-relax",
         "-msmall-data-limit=0",
+        "-ffreestanding",
         "-fno-stack-protector",
         "-fno-pic",
         "-fno-pie",
@@ -1526,7 +2361,14 @@ def target_reference(
     if compile_result.status != "PASS":
         failure_class = "oracle-timeout" if compile_result.timed_out else "oracle-reject"
         return CommandResult("SKIP", failure_class, compile_result.returncode, compile_result.timed_out)
-    result = link_and_run(case, asm, artifact, timeout)
+    result = link_and_run(
+        case,
+        asm,
+        artifact,
+        timeout,
+        link_sources=bundle.link_sources,
+        completion_harness=bundle.completion_harness,
+    )
     if result.status == "FAIL":
         if result.timed_out:
             failure_class = "oracle-timeout"
@@ -1637,6 +2479,8 @@ def run_differential(
             "run",
             optimize=optimize,
             timeout=timeout,
+            link_sources=bundle.link_sources,
+            completion_harness=bundle.completion_harness,
         )
         if result.status != "PASS":
             return result
@@ -1693,6 +2537,19 @@ def run_nightly_or_weekly(
     ):
         append_summary(summary, row_for(case, mode, "FAIL", result.failure_class, artifact))
         return CaseOutcome(passed=False, executed=False)
+    if (
+        mode == "differential"
+        and result.status == "SKIP"
+        and result.failure_class
+        in {"oracle-timeout", "oracle-inconclusive", "oracle-undefined-behavior"}
+        and case.expect == "accept"
+        and case.generator in {"csmith", "yarpgen"}
+    ):
+        append_summary(
+            summary,
+            row_for(case, mode, "SKIP", result.failure_class, artifact, "oracle-inconclusive"),
+        )
+        return CaseOutcome(passed=True, executed=False, inconclusive=True)
     if is_reducer_smoke:
         if result.status != "FAIL":
             append_summary(summary, row_for(case, "reducer-smoke", "FAIL", "missing-trigger", artifact))
@@ -1795,8 +2652,12 @@ def write_coverage(
     outcomes: Sequence[CaseOutcome],
 ) -> bool:
     executed_total = sum(outcome.executed for outcome in outcomes)
+    inconclusive_total = sum(outcome.inconclusive for outcome in outcomes)
     bucket_rows = []
-    requirements_met = executed_total >= manifest.requirements.minimum_executed
+    requirements_met = (
+        executed_total >= manifest.requirements.minimum_executed
+        and inconclusive_total <= manifest.requirements.maximum_inconclusive
+    )
     for requirement in manifest.requirements.buckets:
         matching = [
             outcome
@@ -1804,6 +2665,7 @@ def write_coverage(
             if case.bucket == requirement.name
         ]
         executed = sum(outcome.executed for outcome in matching)
+        inconclusive = sum(outcome.inconclusive for outcome in matching)
         met = executed >= requirement.minimum_executed
         requirements_met = requirements_met and met
         bucket_rows.append(
@@ -1811,6 +2673,7 @@ def write_coverage(
                 "name": requirement.name,
                 "population": len(matching),
                 "executed": executed,
+                "inconclusive": inconclusive,
                 "minimum_executed": requirement.minimum_executed,
                 "requirement_met": met,
             }
@@ -1822,7 +2685,10 @@ def write_coverage(
         "minimum_cases": manifest.requirements.minimum_cases,
         "executed": executed_total,
         "minimum_executed": manifest.requirements.minimum_executed,
-        "passed": sum(outcome.passed for outcome in outcomes),
+        "inconclusive": inconclusive_total,
+        "maximum_inconclusive": manifest.requirements.maximum_inconclusive,
+        "passed": sum(outcome.passed and not outcome.inconclusive for outcome in outcomes),
+        "failed": sum(not outcome.passed for outcome in outcomes),
         "requirements_met": requirements_met,
         "buckets": bucket_rows,
     }
@@ -1859,6 +2725,14 @@ def write_toolchain(
         "oracle_sanitizer_matrix=gcc:o0:ubsan-trap,gcc:o2:ubsan-trap,clang:o0:ubsan-trap,clang:o2:ubsan-trap",
         f"completion_harness={display_path(RV64_COMPLETION_HARNESS)}",
         f"completion_harness_sha256={sha256_file(RV64_COMPLETION_HARNESS)}",
+        f"csmith_completion_harness={display_path(CSMITH_COMPLETION_HARNESS)}",
+        f"csmith_completion_harness_sha256={sha256_file(CSMITH_COMPLETION_HARNESS)}",
+        f"yarpgen_completion_harness={display_path(YARPGEN_COMPLETION_HARNESS)}",
+        f"yarpgen_completion_harness_sha256={sha256_file(YARPGEN_COMPLETION_HARNESS)}",
+        f"csmith_runtime={display_path(CSMITH_RUNTIME)}",
+        f"csmith_runtime_sha256={sha256_file(CSMITH_RUNTIME)}",
+        f"yarpgen_runtime={display_path(YARPGEN_RUNTIME)}",
+        f"yarpgen_runtime_sha256={sha256_file(YARPGEN_RUNTIME)}",
     ]
     lines.append(
         "candidate_targets=" + ",".join(sorted({case.target for case in fuzz_manifest.cases}))
