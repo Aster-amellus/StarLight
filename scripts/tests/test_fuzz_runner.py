@@ -180,6 +180,10 @@ class FuzzRunnerTests(unittest.TestCase):
                     if "INVALID" in text:
                         print("invalid generated program", file=sys.stderr)
                         sys.exit(1)
+                    if "UB_SANITIZER" in text and any(
+                        arg.startswith("-fsanitize=undefined") for arg in args
+                    ):
+                        text = "RUNTIME_SIGNAL\\n"
                     if "RAW_REFERENCE" in text:
                         text = "RAW_FF\\n"
                     output.write_text(text, encoding="utf-8")
@@ -274,6 +278,10 @@ class FuzzRunnerTests(unittest.TestCase):
                     if "INVALID" in text:
                         print("invalid generated program", file=sys.stderr)
                         sys.exit(1)
+                    if "UB_SANITIZER" in text and any(
+                        arg.startswith("-fsanitize=undefined") for arg in sys.argv[1:]
+                    ):
+                        text = "RUNTIME_SIGNAL\\n"
                     if "HOST_DISAGREE" in text and {name == "clang"!r}:
                         text = "clang-only\\n"
                     if "RAW_REFERENCE" in text and {name == "clang"!r}:
@@ -348,6 +356,16 @@ class FuzzRunnerTests(unittest.TestCase):
         self.assertIn("git_status_short=dirty\n", toolchain)
         self.assertIn(f"riscv64-linux-gnu-gcc_path={(self.tools / 'riscv64-linux-gnu-gcc').resolve()}\n", toolchain)
         self.assertIn(f"qemu-riscv64_path={(self.tools / 'qemu-riscv64').resolve()}\n", toolchain)
+        self.assertIn("oracle_target=riscv64-linux-gnu\n", toolchain)
+        self.assertIn(
+            "oracle_reference_matrix=gcc:o0,gcc:o2,clang:o0,clang:o2\n",
+            toolchain,
+        )
+        self.assertIn("oracle_sanitizer_matrix=", toolchain)
+        completion_digest = hashlib.sha256(
+            (ROOT / "fuzz" / "runtime" / "rv64-completion.S").read_bytes()
+        ).hexdigest()
+        self.assertIn(f"completion_harness_sha256={completion_digest}\n", toolchain)
         coverage = json.loads((out / "coverage.json").read_text(encoding="utf-8"))
         self.assertEqual(2, coverage["executed"])
         self.assertTrue(coverage["requirements_met"])
@@ -1062,6 +1080,8 @@ class FuzzRunnerTests(unittest.TestCase):
         self.assertTrue((artifact / "clang-o2" / "completion.json").is_file())
         self.assertTrue((artifact / "starlight-o0" / "run.o0" / "completion.json").is_file())
         self.assertTrue((artifact / "starlight-o1" / "run.o1" / "completion.json").is_file())
+        self.assertTrue((artifact / "sanitizer-gcc-o0" / "completion.json").is_file())
+        self.assertTrue((artifact / "sanitizer-clang-o2" / "completion.json").is_file())
 
     def test_yarpgen_single_self_contained_source_runs_differential(self) -> None:
         self.write_fake_host_compilers()
@@ -1519,6 +1539,46 @@ class FuzzRunnerTests(unittest.TestCase):
         rows = self.rows(out)
         self.assertEqual(["SKIP", "SKIP"], [row["status"] for row in rows])
         self.assertEqual(["oracle-reject", "oracle-inconclusive"], [row["class"] for row in rows])
+
+    def test_differential_filters_sanitizer_traps_before_using_an_oracle(self) -> None:
+        self.write_fake_host_compilers()
+        source = self.write_case("undefined.c", "UB_SANITIZER\n")
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "nightly",
+                    "generator": "manual",
+                    "case": str(source),
+                    "profile": "common-c",
+                    "modes": "differential",
+                    "expect": "accept",
+                }
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+            env=self.tool_env(),
+        )
+
+        self.assertEqual(1, result.returncode, result.stderr)
+        row = self.rows(out)[0]
+        self.assertEqual("SKIP", row["status"])
+        self.assertEqual("oracle-undefined-behavior", row["class"])
+        artifact = ROOT / row["artifact_dir"]
+        command = (artifact / "sanitizer-gcc-o0" / "compile.cmd").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("-fsanitize=undefined", command)
+        self.assertIn("-fsanitize-undefined-trap-on-error", command)
+        self.assertFalse((artifact / "gcc-o0").exists())
 
     def test_differential_requires_both_reference_compilers(self) -> None:
         self.write_fake_host_compilers()

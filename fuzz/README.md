@@ -77,6 +77,13 @@ they can judge StarLight; a reference rejection is `oracle-reject`, and a
 reference disagreement is `oracle-inconclusive`. Both are visible `SKIP` rows
 and therefore fail a required run.
 
+Before those four reference results are admitted, the same GCC/Clang O0/O2
+matrix is compiled with non-recovering UndefinedBehaviorSanitizer trap mode and
+executed through the completion protocol. A trap or nonzero runtime result is
+`oracle-undefined-behavior`; it excludes the candidate instead of blaming
+StarLight. Sanitizer compilation, execution, and command artifacts are retained
+under the `sanitizer-{gcc,clang}-{o0,o2}` directories.
+
 The runtime harness writes exactly one 40-byte little-endian completion record
 and then exits zero:
 
@@ -116,6 +123,7 @@ Result directories are no-clobber. Each run writes:
 - `configured-source-no-reference`: differential comparison was skipped because no ordinary-C equivalent source was supplied.
 - `oracle-reject`: GCC or Clang rejected a candidate, so it has no usable differential oracle.
 - `oracle-inconclusive`: the GCC/Clang O0/O2 target results disagreed.
+- `oracle-undefined-behavior`: a non-recovering target UBSan run trapped or exited nonzero.
 - `oracle-timeout`: a reference compilation or execution exceeded its timeout.
 - `oracle-runtime-fail`: a reference executable failed its completion protocol.
 - `invalid-completion`: a StarLight executable emitted an incomplete, corrupt, or noisy completion record.

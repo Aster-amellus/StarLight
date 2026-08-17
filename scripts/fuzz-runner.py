@@ -30,6 +30,11 @@ COMPLETION_MARKER = b"COMPLETE"
 COMPLETION_VERSION = 1
 COMPLETION_BYTES = 40
 COMPLETION_CHECKSUM_XOR = 0x9E3779B97F4A7C15
+REFERENCE_MATRIX = (("gcc", False), ("gcc", True), ("clang", False), ("clang", True))
+REFERENCE_SANITIZER_FLAGS = {
+    "gcc": ("-fsanitize=undefined", "-fsanitize-undefined-trap-on-error"),
+    "clang": ("-fsanitize=undefined", "-fsanitize-trap=undefined"),
+}
 EXPECTED_COMPILE_REJECT_CLASSES = frozenset(
     {
         "compile-fail",
@@ -1113,6 +1118,7 @@ def target_reference(
     compiler_name: str,
     *,
     optimize: bool,
+    sanitize: bool,
     timeout: float,
 ) -> CommandResult:
     tool_name = "riscv64-linux-gnu-gcc" if compiler_name == "gcc" else "clang"
@@ -1137,6 +1143,7 @@ def target_reference(
             "--gcc-toolchain=/usr",
             "-fno-addrsig",
         ]
+    sanitizer_args = list(REFERENCE_SANITIZER_FLAGS[compiler_name]) if sanitize else []
     argv = [
         tool,
         *target_args,
@@ -1150,6 +1157,7 @@ def target_reference(
         "-msmall-data-limit=0",
         "-fno-pic",
         "-fno-pie",
+        *sanitizer_args,
         *include_args,
         *source_args,
         "-o",
@@ -1168,7 +1176,12 @@ def target_reference(
         return CommandResult("SKIP", failure_class, compile_result.returncode, compile_result.timed_out)
     result = link_and_run(asm, artifact, timeout)
     if result.status == "FAIL":
-        failure_class = "oracle-timeout" if result.timed_out else "oracle-runtime-fail"
+        if result.timed_out:
+            failure_class = "oracle-timeout"
+        elif sanitize and result.failure_class in {"runtime-crash", "runtime-nonzero"}:
+            failure_class = "oracle-undefined-behavior"
+        else:
+            failure_class = "oracle-runtime-fail"
         return CommandResult("SKIP", failure_class, result.returncode, result.timed_out)
     return result
 
@@ -1218,8 +1231,22 @@ def run_differential(
             artifact / "reference-policy.txt",
             "RISC-V GCC and Clang compile the same source at O0 and O2 under RV64GC LP64D\n",
         )
+    for compiler_name, optimize in REFERENCE_MATRIX:
+        label = f"sanitizer-{compiler_name}-{'o2' if optimize else 'o0'}"
+        sanitizer_dir = artifact / label
+        sanitizer_dir.mkdir()
+        result = target_reference(
+            reference_bundle,
+            sanitizer_dir,
+            compiler_name,
+            optimize=optimize,
+            sanitize=True,
+            timeout=timeout,
+        )
+        if result.status != "PASS":
+            return result
     references = []
-    for compiler_name, optimize in [("gcc", False), ("gcc", True), ("clang", False), ("clang", True)]:
+    for compiler_name, optimize in REFERENCE_MATRIX:
         label = f"{compiler_name}-{'o2' if optimize else 'o0'}"
         reference_dir = artifact / label
         reference_dir.mkdir()
@@ -1228,6 +1255,7 @@ def run_differential(
             reference_dir,
             compiler_name,
             optimize=optimize,
+            sanitize=False,
             timeout=timeout,
         )
         if result.status != "PASS":
@@ -1458,6 +1486,14 @@ def write_toolchain(
         f"compiler_path={compiler}",
         f"compiler_sha256={sha256_file(compiler) if compiler.exists() else 'missing'}",
         f"python_version={sys.version.split()[0]}",
+        "oracle_target=riscv64-linux-gnu",
+        f"oracle_march={os.environ.get('RISCV_MARCH', 'rv64gc')}",
+        f"oracle_mabi={os.environ.get('RISCV_MABI', 'lp64d')}",
+        f"oracle_sysroot={os.environ.get('RISCV_SYSROOT', '/usr/riscv64-linux-gnu')}",
+        "oracle_reference_matrix=gcc:o0,gcc:o2,clang:o0,clang:o2",
+        "oracle_sanitizer_matrix=gcc:o0:ubsan-trap,gcc:o2:ubsan-trap,clang:o0:ubsan-trap,clang:o2:ubsan-trap",
+        f"completion_harness={display_path(RV64_COMPLETION_HARNESS)}",
+        f"completion_harness_sha256={sha256_file(RV64_COMPLETION_HARNESS)}",
     ]
     type_specs = sorted(
         {case.type_spec for case in fuzz_manifest.cases if case.type_spec is not None},
