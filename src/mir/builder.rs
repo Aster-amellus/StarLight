@@ -114,7 +114,18 @@ impl<'a> FunctionBuilder<'a> {
         }
         self.lower_block(&self.function.body)?;
         if !self.current_is_terminated() {
-            self.set_terminator(Terminator::Return(None))?;
+            if sig.ret == HirType::Void {
+                self.set_terminator(Terminator::Return(None))?;
+            } else if self.symbol(self.function.symbol)?.name == "main" {
+                let Some(ret_ty) = sig.ret.scalar() else {
+                    return Err(CompileError::new(
+                        "entry function has a non-scalar return type",
+                    ));
+                };
+                self.set_terminator(Terminator::Return(Some(Operand::Const(ConstValue::zero(
+                    ret_ty,
+                )))))?;
+            }
         }
         Ok(MirFunction {
             symbol: self.function.symbol,

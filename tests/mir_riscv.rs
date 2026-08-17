@@ -6055,6 +6055,24 @@ fn strength_reduces_signed_div_rem_by_positive_constants() {
 }
 
 #[test]
+fn sign_extends_negative_i32_magic_multiplier() {
+    let asm = lir_asm(
+        r#"
+        int main() {
+            int x = getint();
+            return x % 3724;
+        }
+        "#,
+    );
+    assert!(
+        asm.lines().any(|line| line.trim_start().starts_with("li ")
+            && line.trim_end().ends_with(", -1932965947")),
+        "{asm}"
+    );
+    assert!(!asm.contains(", 2362001349"), "{asm}");
+}
+
+#[test]
 fn keeps_uncovered_signed_divisors_on_the_hardware_path() {
     let asm = lir_asm(
         r#"

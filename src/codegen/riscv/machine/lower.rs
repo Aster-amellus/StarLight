@@ -1934,12 +1934,14 @@ impl<'a> LowerContext<'a> {
             }
             MirType::I32 | MirType::CInteger(_) | MirType::Pointer { .. } => {
                 let dst = self.temp(RegClass::Int, Some(expected), "const");
+                let immediate = if expected == MirType::I32 {
+                    i64::from(value.to_i32())
+                } else {
+                    value.to_u64_bits() as i64
+                };
                 self.inst(
                     MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
-                    vec![
-                        reg(MachineReg::virt(dst)),
-                        MachineOperand::imm(value.to_u64_bits() as i64),
-                    ],
+                    vec![reg(MachineReg::virt(dst)), MachineOperand::imm(immediate)],
                 );
                 MachineReg::virt(dst)
             }

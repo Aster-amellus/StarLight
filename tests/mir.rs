@@ -35,6 +35,65 @@ fn dumps_minimal_main_mir() {
 }
 
 #[test]
+fn lowers_nonvoid_fallthrough_to_unreachable_and_main_fallthrough_to_zero() {
+    let program = checked_mir(
+        r#"
+        int search(int limit) {
+            while (1) {
+                if (limit == 0) {
+                    return 7;
+                }
+                limit = limit - 1;
+            }
+        }
+
+        int main() {}
+        "#,
+    );
+    let search = program
+        .functions
+        .iter()
+        .find(|function| {
+            program
+                .symbols
+                .get(function.symbol)
+                .is_some_and(|symbol| symbol.name == "search")
+        })
+        .unwrap_or_else(|| panic!("missing search function"));
+    assert!(
+        search
+            .blocks
+            .iter()
+            .any(|(_, block)| matches!(block.terminator, Terminator::Unreachable))
+    );
+    assert!(
+        !search
+            .blocks
+            .iter()
+            .any(|(_, block)| matches!(block.terminator, Terminator::Return(None)))
+    );
+
+    let main = program
+        .functions
+        .iter()
+        .find(|function| {
+            program
+                .symbols
+                .get(function.symbol)
+                .is_some_and(|symbol| symbol.name == "main")
+        })
+        .unwrap_or_else(|| panic!("missing main function"));
+    assert!(main.blocks.iter().any(|(_, block)| {
+        matches!(
+            block.terminator,
+            Terminator::Return(Some(starlight_compiler::mir::Operand::Const(
+                starlight_compiler::hir::ConstValue::I32(0)
+            )))
+        )
+    }));
+}
+
+#[test]
 fn lowers_control_flow_to_blocks() {
     let dump = mir_dump(
         r#"
