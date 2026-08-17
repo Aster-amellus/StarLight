@@ -72,6 +72,27 @@ class FuzzRunnerTests(unittest.TestCase):
         self.compiler.chmod(0o755)
         self.tools = self.root / "tools"
         self.tools.mkdir()
+        self.toolchain_policy = self.root / "toolchain-policy.json"
+        self.toolchain_policy.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "tools": {
+                        name: {"version_regex": "^.*$"}
+                        for name in [
+                            "clang",
+                            "riscv64-linux-gnu-gcc",
+                            "qemu-riscv64",
+                            "csmith",
+                            "yarpgen",
+                            "creduce",
+                        ]
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
         self.write_fake_runtime_tools()
 
     def tearDown(self) -> None:
@@ -81,8 +102,11 @@ class FuzzRunnerTests(unittest.TestCase):
         merged_env = os.environ.copy()
         if env:
             merged_env.update(env)
+        command = [sys.executable, str(SCRIPT), *args]
+        if args and args[0] == "run" and "--toolchain-policy" not in args:
+            command.extend(["--toolchain-policy", str(self.toolchain_policy)])
         return subprocess.run(
-            [sys.executable, str(SCRIPT), *args],
+            command,
             cwd=ROOT,
             text=True,
             capture_output=True,
@@ -356,6 +380,14 @@ class FuzzRunnerTests(unittest.TestCase):
         self.assertIn("git_status_short=dirty\n", toolchain)
         self.assertIn(f"riscv64-linux-gnu-gcc_path={(self.tools / 'riscv64-linux-gnu-gcc').resolve()}\n", toolchain)
         self.assertIn(f"qemu-riscv64_path={(self.tools / 'qemu-riscv64').resolve()}\n", toolchain)
+        self.assertIn(
+            f"toolchain_policy={self.toolchain_policy.relative_to(ROOT).as_posix()}\n",
+            toolchain,
+        )
+        self.assertIn(
+            f"toolchain_policy_sha256={hashlib.sha256(self.toolchain_policy.read_bytes()).hexdigest()}\n",
+            toolchain,
+        )
         self.assertIn("oracle_target=riscv64-linux-gnu\n", toolchain)
         self.assertIn(
             "oracle_reference_matrix=gcc:o0,gcc:o2,clang:o0,clang:o2\n",
@@ -366,6 +398,8 @@ class FuzzRunnerTests(unittest.TestCase):
             (ROOT / "fuzz" / "runtime" / "rv64-completion.S").read_bytes()
         ).hexdigest()
         self.assertIn(f"completion_harness_sha256={completion_digest}\n", toolchain)
+        validation = json.loads((out / "toolchain-validation.json").read_text(encoding="utf-8"))
+        self.assertEqual("pass", validation["status"])
         coverage = json.loads((out / "coverage.json").read_text(encoding="utf-8"))
         self.assertEqual(2, coverage["executed"])
         self.assertTrue(coverage["requirements_met"])
@@ -442,6 +476,89 @@ class FuzzRunnerTests(unittest.TestCase):
         )
         self.assertEqual(2, result.returncode)
         self.assertIn("duplicate JSON field: schema_version", result.stderr)
+
+    def test_toolchain_policy_rejects_invalid_schema_and_required_version_mismatch(self) -> None:
+        source = self.write_case("accept.c", "int main(void){return 0;}\n")
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "pr",
+                    "generator": "corpus",
+                    "case": str(source),
+                    "modes": "run",
+                    "expect": "accept",
+                }
+            ]
+        )
+        base = json.loads(self.toolchain_policy.read_text(encoding="utf-8"))
+        invalid_policies = [
+            ({**base, "unknown": True}, "unknown field(s): unknown"),
+            (
+                {**base, "tools": {name: value for name, value in base["tools"].items() if name != "creduce"}},
+                "tool set mismatch: missing creduce",
+            ),
+            (
+                {
+                    **base,
+                    "tools": {
+                        **base["tools"],
+                        "clang": {"version_regex": "["},
+                    },
+                },
+                "version_regex is invalid",
+            ),
+        ]
+        for index, (document, message) in enumerate(invalid_policies):
+            with self.subTest(message=message):
+                policy = self.root / f"invalid-policy-{index}.json"
+                policy.write_text(json.dumps(document), encoding="utf-8")
+                out = self.root / f"invalid-policy-out-{index}"
+                result = self.run_fuzz(
+                    "run",
+                    "--manifest",
+                    str(manifest),
+                    "--out",
+                    str(out),
+                    "--compiler",
+                    str(self.compiler),
+                    "--toolchain-policy",
+                    str(policy),
+                )
+                self.assertEqual(2, result.returncode)
+                self.assertIn(message, result.stderr)
+                self.assertFalse(out.exists())
+
+        mismatch = {
+            **base,
+            "tools": {
+                **base["tools"],
+                "riscv64-linux-gnu-gcc": {"version_regex": "^impossible-version$"},
+            },
+        }
+        mismatch_policy = self.root / "mismatch-policy.json"
+        mismatch_policy.write_text(json.dumps(mismatch), encoding="utf-8")
+        mismatch_out = self.root / "mismatch-out"
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(mismatch_out),
+            "--compiler",
+            str(self.compiler),
+            "--toolchain-policy",
+            str(mismatch_policy),
+        )
+
+        self.assertEqual(2, result.returncode)
+        self.assertIn("toolchain policy mismatch", result.stderr)
+        validation = json.loads(
+            (mismatch_out / "toolchain-validation.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual("version-mismatch", validation["status"])
+        self.assertTrue(validation["tools"]["riscv64-linux-gnu-gcc"]["required"])
+        self.assertFalse(validation["tools"]["riscv64-linux-gnu-gcc"]["version_matches"])
+        self.assertFalse((mismatch_out / "summary.tsv").exists())
 
     def test_expected_reject_requires_exact_mode_and_class(self) -> None:
         source = self.write_case("generic-reject.c", "FAIL\n")
@@ -837,6 +954,9 @@ class FuzzRunnerTests(unittest.TestCase):
         self.assertEqual("SKIP", rows[0]["status"])
         self.assertEqual("missing-tool", rows[0]["class"])
         self.assertIn("csmith_path=missing\n", (out / "toolchain.txt").read_text(encoding="utf-8"))
+        validation = json.loads((out / "toolchain-validation.json").read_text(encoding="utf-8"))
+        self.assertEqual("required-tool-missing", validation["status"])
+        self.assertEqual(["csmith"], validation["missing_required_tools"])
         coverage = json.loads((out / "coverage.json").read_text(encoding="utf-8"))
         self.assertEqual(0, coverage["executed"])
         self.assertFalse(coverage["requirements_met"])

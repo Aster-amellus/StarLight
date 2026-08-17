@@ -22,8 +22,11 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TIMEOUT = 20.0
 MANIFEST_SCHEMA_VERSION = 1
 MAX_MANIFEST_BYTES = 1024 * 1024
+MAX_TOOLCHAIN_POLICY_BYTES = 64 * 1024
+TOOLCHAIN_POLICY_SCHEMA_VERSION = 1
 PREFERRED_QEMU = Path("/usr/bin/qemu-riscv64")
 PREFERRED_YARPGEN = Path("/home/aster/yarpgen/build/yarpgen")
+DEFAULT_TOOLCHAIN_POLICY = ROOT / "fuzz" / "toolchains" / "rv64gc-v1.json"
 RV64_COMPLETION_HARNESS = ROOT / "fuzz" / "runtime" / "rv64-completion.S"
 COMPLETION_MAGIC = b"STLRUN1\0"
 COMPLETION_MARKER = b"COMPLETE"
@@ -134,8 +137,21 @@ class SourceBundle:
     runtime_include_required: bool = False
 
 
+@dataclass(frozen=True)
+class ToolchainPolicy:
+    path: Path
+    schema_version: int
+    version_patterns: dict[str, str]
+
+
+@dataclass(frozen=True)
+class ToolIdentity:
+    path: str | None
+    version: str
+    sha256: str
+
+
 TOOL_CONFIGURATION = {
-    "gcc": ("HOST_GCC", None),
     "clang": ("HOST_CLANG", None),
     "riscv64-linux-gnu-gcc": ("RISCV_GCC", None),
     "qemu-riscv64": ("QEMU_RISCV64", PREFERRED_QEMU),
@@ -144,6 +160,8 @@ TOOL_CONFIGURATION = {
     "creduce": ("CREDUCE", None),
 }
 
+TOOLCHAIN_POLICY_FIELDS = frozenset({"schema_version", "tools"})
+TOOL_POLICY_FIELDS = frozenset({"version_regex"})
 TOP_LEVEL_MANIFEST_FIELDS = frozenset({"schema_version", "lane", "requirements", "cases"})
 REQUIREMENT_FIELDS = frozenset({"minimum_cases", "minimum_executed", "buckets"})
 BUCKET_REQUIREMENT_FIELDS = frozenset({"name", "minimum_executed"})
@@ -556,6 +574,153 @@ def read_manifest(path: Path) -> FuzzManifest:
         requirements=requirements,
         cases=cases,
     )
+
+
+def read_toolchain_policy(path: Path) -> ToolchainPolicy:
+    failure_class = "invalid-toolchain-policy"
+    try:
+        raw_bytes = path.read_bytes()
+    except OSError as error:
+        raise FuzzError(f"failed to read toolchain policy {path}: {error}", failure_class) from error
+    if len(raw_bytes) > MAX_TOOLCHAIN_POLICY_BYTES:
+        raise FuzzError("toolchain policy exceeds the 64 KiB input limit", failure_class)
+    try:
+        document = json.loads(raw_bytes.decode("utf-8"), object_pairs_hook=json_object)
+    except UnicodeDecodeError as error:
+        raise FuzzError("toolchain policy is not valid UTF-8", failure_class) from error
+    except DuplicateJsonField as error:
+        raise FuzzError(f"toolchain policy has duplicate JSON field: {error}", failure_class) from error
+    except json.JSONDecodeError as error:
+        raise FuzzError(f"failed to parse toolchain policy JSON: {error}", failure_class) from error
+    if not isinstance(document, dict):
+        raise FuzzError("toolchain policy must be a JSON object", failure_class)
+    unknown = sorted(set(document) - TOOLCHAIN_POLICY_FIELDS)
+    if unknown:
+        raise FuzzError(
+            f"toolchain policy has unknown field(s): {', '.join(unknown)}",
+            failure_class,
+        )
+    schema_version = document.get("schema_version")
+    if (
+        isinstance(schema_version, bool)
+        or not isinstance(schema_version, int)
+        or schema_version != TOOLCHAIN_POLICY_SCHEMA_VERSION
+    ):
+        raise FuzzError(
+            f"toolchain policy schema_version must be {TOOLCHAIN_POLICY_SCHEMA_VERSION}",
+            failure_class,
+        )
+    tools = document.get("tools")
+    if not isinstance(tools, dict):
+        raise FuzzError("toolchain policy tools must be a JSON object", failure_class)
+    missing_tools = sorted(set(TOOL_CONFIGURATION) - set(tools))
+    unknown_tools = sorted(set(tools) - set(TOOL_CONFIGURATION))
+    if missing_tools or unknown_tools:
+        details = []
+        if missing_tools:
+            details.append(f"missing {', '.join(missing_tools)}")
+        if unknown_tools:
+            details.append(f"unknown {', '.join(unknown_tools)}")
+        raise FuzzError(f"toolchain policy tool set mismatch: {'; '.join(details)}", failure_class)
+    patterns = {}
+    for name in sorted(tools):
+        context = f"toolchain policy tools.{name}"
+        tool = tools[name]
+        if not isinstance(tool, dict):
+            raise FuzzError(f"{context} must be a JSON object", failure_class)
+        unknown_fields = sorted(set(tool) - TOOL_POLICY_FIELDS)
+        if unknown_fields:
+            raise FuzzError(
+                f"{context} has unknown field(s): {', '.join(unknown_fields)}",
+                failure_class,
+            )
+        pattern = tool.get("version_regex")
+        if not isinstance(pattern, str) or not pattern or len(pattern) > 512:
+            raise FuzzError(f"{context}.version_regex must be 1..512 characters", failure_class)
+        try:
+            re.compile(pattern)
+        except re.error as error:
+            raise FuzzError(f"{context}.version_regex is invalid: {error}", failure_class) from error
+        patterns[name] = pattern
+    return ToolchainPolicy(
+        path=path,
+        schema_version=TOOLCHAIN_POLICY_SCHEMA_VERSION,
+        version_patterns=patterns,
+    )
+
+
+def required_tools_for(manifest: FuzzManifest) -> frozenset[str]:
+    required = set()
+    for case in manifest.cases:
+        if set(case.modes) & {"run", "o1-equivalence", "differential"}:
+            required.update({"riscv64-linux-gnu-gcc", "qemu-riscv64"})
+        if "differential" in case.modes:
+            required.add("clang")
+        if case.generator in {"csmith", "yarpgen"}:
+            required.add(case.generator)
+        if "reduce" in case.modes:
+            required.add("creduce")
+    return frozenset(required)
+
+
+def collect_tool_identities() -> dict[str, ToolIdentity]:
+    identities = {}
+    for name in TOOL_CONFIGURATION:
+        path = resolve_tool(name)
+        identities[name] = ToolIdentity(
+            path=path,
+            version=tool_version(path) if path else "missing",
+            sha256=sha256_file(Path(path)) if path else "missing",
+        )
+    return identities
+
+
+def validate_toolchain_policy(
+    policy: ToolchainPolicy,
+    required: frozenset[str],
+    identities: dict[str, ToolIdentity],
+) -> tuple[dict[str, object], tuple[str, ...]]:
+    checks = {}
+    errors = []
+    missing = []
+    for name in sorted(TOOL_CONFIGURATION):
+        identity = identities[name]
+        version_matches = (
+            bool(re.fullmatch(policy.version_patterns[name], identity.version))
+            if identity.path is not None
+            else None
+        )
+        is_required = name in required
+        if is_required and identity.path is None:
+            missing.append(name)
+        elif is_required and not version_matches:
+            errors.append(
+                f"{name} version {identity.version!r} does not match "
+                f"{policy.version_patterns[name]!r}"
+            )
+        checks[name] = {
+            "required": is_required,
+            "path": identity.path or "missing",
+            "version": identity.version,
+            "sha256": identity.sha256,
+            "version_matches": version_matches,
+        }
+    if errors:
+        status = "version-mismatch"
+    elif missing:
+        status = "required-tool-missing"
+    else:
+        status = "pass"
+    document = {
+        "schema_version": TOOLCHAIN_POLICY_SCHEMA_VERSION,
+        "status": status,
+        "policy": display_path(policy.path),
+        "policy_sha256": sha256_file(policy.path),
+        "required_tools": sorted(required),
+        "missing_required_tools": missing,
+        "tools": checks,
+    }
+    return document, tuple(errors)
 
 
 def run_command(
@@ -1475,6 +1640,8 @@ def write_toolchain(
     compiler: Path,
     manifest: Path,
     fuzz_manifest: FuzzManifest,
+    policy: ToolchainPolicy,
+    identities: dict[str, ToolIdentity],
 ) -> None:
     lines = [
         f"git_head={git_value(['rev-parse', 'HEAD'])}",
@@ -1486,6 +1653,9 @@ def write_toolchain(
         f"compiler_path={compiler}",
         f"compiler_sha256={sha256_file(compiler) if compiler.exists() else 'missing'}",
         f"python_version={sys.version.split()[0]}",
+        f"toolchain_policy={display_path(policy.path)}",
+        f"toolchain_policy_sha256={sha256_file(policy.path)}",
+        f"toolchain_policy_schema_version={policy.schema_version}",
         "oracle_target=riscv64-linux-gnu",
         f"oracle_march={os.environ.get('RISCV_MARCH', 'rv64gc')}",
         f"oracle_mabi={os.environ.get('RISCV_MABI', 'lp64d')}",
@@ -1506,13 +1676,10 @@ def write_toolchain(
             f"type_spec_{index}_sha256={sha256_file(type_spec) if type_spec.is_file() else 'missing'}"
         )
     for name in TOOL_CONFIGURATION:
-        path = resolve_tool(name)
-        lines.append(f"{name}_path={path or 'missing'}")
-        if path:
-            lines.append(f"{name}_sha256={sha256_file(Path(path))}")
-            lines.append(f"{name}_version={tool_version(path)}")
-        else:
-            lines.append(f"{name}_version=missing")
+        identity = identities[name]
+        lines.append(f"{name}_path={identity.path or 'missing'}")
+        lines.append(f"{name}_sha256={identity.sha256}")
+        lines.append(f"{name}_version={identity.version}")
     write_text(out_root / "toolchain.txt", "\n".join(lines) + "\n")
 
 
@@ -1571,10 +1738,26 @@ def ensure_compiler(compiler_arg: str | None) -> Path:
 def run_manifest(args: argparse.Namespace) -> int:
     manifest = repo_path(args.manifest)
     fuzz_manifest = read_manifest(manifest)
+    policy = read_toolchain_policy(repo_path(args.toolchain_policy))
     out_root = repo_path(args.out)
     refuse_existing_output(out_root)
     compiler = ensure_compiler(args.compiler)
-    write_toolchain(out_root, compiler, manifest, fuzz_manifest)
+    identities = collect_tool_identities()
+    validation, policy_errors = validate_toolchain_policy(
+        policy,
+        required_tools_for(fuzz_manifest),
+        identities,
+    )
+    write_toolchain(out_root, compiler, manifest, fuzz_manifest, policy, identities)
+    write_text(
+        out_root / "toolchain-validation.json",
+        json.dumps(validation, indent=2, sort_keys=True) + "\n",
+    )
+    if policy_errors:
+        raise FuzzError(
+            "toolchain policy mismatch: " + "; ".join(policy_errors),
+            "toolchain-version-mismatch",
+        )
     summary = out_root / "summary.tsv"
     with summary.open("w", newline="", encoding="utf-8") as handle:
         csv.DictWriter(handle, fieldnames=SUMMARY_FIELDS, delimiter="\t").writeheader()
@@ -1679,6 +1862,11 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--out", required=True)
     run.add_argument("--compiler")
     run.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
+    run.add_argument(
+        "--toolchain-policy",
+        default=str(DEFAULT_TOOLCHAIN_POLICY),
+        help="strict repository-local tool version policy",
+    )
     run.add_argument(
         "--allow-skip",
         action="store_true",

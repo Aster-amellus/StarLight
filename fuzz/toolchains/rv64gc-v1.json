@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "tools": {
+    "clang": {
+      "version_regex": "^(?:Ubuntu )?clang version (?:18\\.1\\.[0-9]+|21\\.1\\.[0-9]+)(?: .*)?$"
+    },
+    "riscv64-linux-gnu-gcc": {
+      "version_regex": "^riscv64-linux-gnu-gcc(?:-[0-9]+)? .* (?:13\\.2\\.0|13\\.3\\.0|15\\.2\\.0)(?: .*)?$"
+    },
+    "qemu-riscv64": {
+      "version_regex": "^qemu-riscv64 version (?:8\\.2\\.[0-9]+|10\\.2\\.[0-9]+)(?: .*)?$"
+    },
+    "csmith": {
+      "version_regex": "^csmith 2\\.3\\.0$"
+    },
+    "yarpgen": {
+      "version_regex": "^yarpgen version 2\\.0 \\(build 2d09a39 on [0-9]{4}:[0-9]{2}:[0-9]{2}\\)$"
+    },
+    "creduce": {
+      "version_regex": "^creduce 2\\.11\\.0(?: .*)?$"
+    }
+  }
+}

@@ -66,6 +66,24 @@ any other `SKIP` row makes the command fail. For an explicitly optional local
 capability probe, add `--allow-skip`; the `SKIP` rows remain visible in
 `summary.tsv`. CI and release gates must not use this option.
 
+Every run loads the strict, repository-local
+`fuzz/toolchains/rv64gc-v1.json` policy unless `--toolchain-policy` names a
+different repository-local policy. The policy admits only the listed compiler,
+emulator, generator, and reducer version families. A used tool whose reported
+version does not match is a pre-execution `toolchain-version-mismatch`; a
+missing tool remains an explicit per-case `SKIP missing-tool`, so coverage and
+bucket accounting still expose the missing work. `toolchain-validation.json`
+records the required-tool set and every match decision, while `toolchain.txt`
+binds the exact resolved executable path, full first version line, and binary
+SHA-256. Changing the policy is therefore visible and changing a binary within
+an allowed package family is still distinguishable in artifacts.
+
+The Docker image pins its Ubuntu base digest, installs Clang, Csmith, C-Reduce,
+the RISC-V GNU toolchain, and QEMU, and builds YARPGen from commit
+`2d09a39bd13903b6163753e31180099312328afa` with a fixed build timestamp.
+`scripts/docker-fuzz.sh` deliberately uses those container tools rather than
+forwarding host tool paths.
+
 ## Runtime oracle
 
 Differential rows use a target-matched matrix, not native host executables.
@@ -111,6 +129,8 @@ Result directories are no-clobber. Each run writes:
   the immutable minima declared by the manifest.
 - `toolchain.txt`: git, compiler, manifest, referenced Type Spec hashes, and
   the exact resolved path, binary hash, and reported version of every tool.
+- `toolchain-validation.json`: policy identity, the tools required by this
+  manifest, missing tools, version match results, and exact binary identities.
 - per-case artifacts: input, `case-metadata.txt`, snapshotted Type Spec,
   command lines, stdout, stderr, diffs, reference policy, and reducer
   predicates when applicable.
@@ -129,6 +149,7 @@ Result directories are no-clobber. Each run writes:
 - `invalid-completion`: a StarLight executable emitted an incomplete, corrupt, or noisy completion record.
 - `runtime-nonzero`: the StarLight executable or runtime harness exited nonzero.
 - `runtime-crash`: the StarLight executable terminated by signal.
+- `toolchain-version-mismatch`: a required tool exists but is outside the checked-in version policy.
 - `compiler-crash`: StarLight process crashed or panicked.
 - `verifier-fail`: `--verify-each` reported verifier failure.
 - `timeout`: command exceeded the configured timeout.
