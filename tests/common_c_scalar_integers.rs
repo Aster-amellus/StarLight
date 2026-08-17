@@ -351,6 +351,17 @@ fn narrow_integer_arithmetic_uses_integer_promotions() {
 }
 
 #[test]
+fn signed_narrow_constant_cast_sign_extends_to_i32() {
+    let signed_char = ScalarType::CInteger(CIntegerKind::Char(IntSign::Signed));
+    let value = ConstValue::Integer {
+        bits: 0xf9,
+        ty: signed_char,
+    };
+
+    assert_eq!(value.cast_to(ScalarType::I32), ConstValue::I32(-7));
+}
+
+#[test]
 fn mixed_signed_unsigned_uses_usual_arithmetic_conversions() {
     let expr = main_return_expr(
         r#"
@@ -464,6 +475,26 @@ fn constant_shift_uses_promoted_lhs_type_not_uac() {
         expr.ty,
         ValueType::Scalar(ScalarType::CInteger(CIntegerKind::Int(IntSign::Unsigned)))
     );
+}
+
+#[test]
+fn runtime_scalar_integer_shifts_normalize_the_count_for_mir() {
+    let source = r#"
+        int main(void) {
+            unsigned int narrow = 0x80000000U;
+            unsigned long long wide = 0x0123456789abcdefULL;
+            if ((narrow >> 31) != 1U) {
+                return 1;
+            }
+            if ((wide << 13) != 0x68acf13579bde000ULL) {
+                return 2;
+            }
+            return 0;
+        }
+    "#;
+
+    assert_eq!(run_starlight(source, scalar_integer_config()), 0);
+    assert_eq!(run_starlight(source, scalar_integer_o1_config()), 0);
 }
 
 #[test]

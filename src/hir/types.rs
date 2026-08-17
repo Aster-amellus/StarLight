@@ -288,7 +288,7 @@ impl ConstValue {
     pub fn to_i32(self) -> i32 {
         match self {
             Self::I32(value) => value,
-            Self::Integer { bits, .. } => bits as u32 as i32,
+            Self::Integer { .. } => self.to_i128() as i32,
             Self::F32(bits) => f32::from_bits(bits) as i32,
         }
     }

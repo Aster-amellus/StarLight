@@ -537,7 +537,19 @@ impl<'a> FunctionBuilder<'a> {
             }
             HirExprKind::Binary { op, lhs, rhs } => {
                 let lhs = self.lower_expr(lhs)?;
-                let rhs = self.lower_expr(rhs)?;
+                let mut rhs = self.lower_expr(rhs)?;
+                if matches!(op, HirBinaryOp::Shl | HirBinaryOp::Shr) {
+                    let lhs_ty = lhs
+                        .ty
+                        .scalar()
+                        .ok_or_else(|| CompileError::new("shift lhs must be scalar"))?;
+                    let rhs_ty = rhs
+                        .ty
+                        .scalar()
+                        .ok_or_else(|| CompileError::new("shift rhs must be scalar"))?;
+                    rhs.operand = self.cast_operand(rhs.operand, rhs_ty, lhs_ty)?;
+                    rhs.ty = ValueType::Scalar(lhs_ty);
+                }
                 let ty = binary_operand_ty(*op, lhs.ty, rhs.ty)?;
                 let local = self.new_temp(MirType::from_value(expr.ty));
                 self.push_statement(Statement::Assign {

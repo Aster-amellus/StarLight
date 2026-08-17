@@ -12,7 +12,8 @@ This directory contains the reproducible fuzzing protocol for the compiler.
   every other source case. It does not run a second descriptor-only harness.
 
 C-Reduce predicates use absolute paths for the runner and compiler, carry the
-selected profile, CommonC feature set, extensible type feature set, and timeout.
+selected profile, CommonC feature set, extensible type feature set, target,
+QEMU VLEN, vector policy, and timeout.
 The runner snapshots a configured Type Spec as `type-spec.json` in the case
 artifact. Reducer predicates locate that snapshot relative to `predicate.sh`,
 so reproductions do not depend on the manifest's original Type Spec path.
@@ -38,6 +39,29 @@ class fails instead of being accepted by a broad diagnostic allowlist.
 their repository-root-relative meaning. A relative `type_spec` is resolved
 against the directory containing the manifest. Absolute paths must remain
 inside the repository for the run to be reproducible.
+
+Execution target fields are strict and default to the scalar configuration:
+
+| Field | Scalar case | RVV case |
+| --- | --- | --- |
+| `target` | `scalar-rv64gc` | `rvv10-fixed:<bits>` or `rvv10-scalable:<minimum-bits>` |
+| `qemu_vlen` | omitted | required power of two from 128 through 65536 |
+| `vector_policy` | `none` | `optional`, `required`, or `fallback` |
+
+A fixed target requires an equal QEMU VLEN; a scalable target allows any QEMU
+VLEN at least as large as its declared minimum. `required` adds
+`--require-vector` to the O1 candidate and therefore fails unless a real vector
+candidate is emitted. `fallback` first performs a forced-vector probe that must
+fail with the precise no-plan diagnostic, then compiles and executes the normal
+optional O1 path. Unexpectedly vectorizing a fallback case is a failure because
+it invalidates the case's intended legality boundary.
+
+The deterministic PR lane contains exactly 70 cases: 9 legacy corpus cases,
+21 Type Spec cases, 28 scalar semantic differentials, 8 required RVV
+differentials, and 4 RVV fallback differentials. The vector cases cover fixed
+and scalable targets, QEMU VLEN 128 and 256, loop tails, SLP, add/sub/mul,
+bitwise DAGs, and rejection for division, reduction, non-unit induction, and
+calls. Every semantic differential also enables per-stage verification.
 
 Reference compilers never receive source whose configured aliases only exist
 in a Type Spec. A differential Type Spec row must provide `reference_case`, an
@@ -88,12 +112,15 @@ forwarding host tool paths.
 
 Differential rows use a target-matched matrix, not native host executables.
 RISC-V GCC and Clang each compile the ordinary-C reference at `-O0` and `-O2`
-for RV64GC/LP64D. StarLight compiles the test source at O0 and O1. All six
-assemblies are linked with `fuzz/runtime/rv64-completion.S` and executed by the
-same QEMU RISC-V process model. The four reference results must agree before
-they can judge StarLight; a reference rejection is `oracle-reject`, and a
-reference disagreement is `oracle-inconclusive`. Both are visible `SKIP` rows
-and therefore fail a required run.
+for RV64GC/LP64D with stack protection disabled because the completion binary
+is intentionally linked without libc. StarLight compiles the test source at O0
+and O1. Scalar cases use RV64GC; RVV candidates use RV64GCV and the manifest's
+explicit QEMU VLEN, while their reference assembly remains scalar RV64GC. All
+six assemblies are linked with `fuzz/runtime/rv64-completion.S` and executed by
+the same case-specific QEMU process model. The four reference results must
+agree before they can judge StarLight; a reference rejection is
+`oracle-reject`, and a reference disagreement is `oracle-inconclusive`. Both
+are visible `SKIP` rows and therefore fail a required run.
 
 Before those four reference results are admitted, the same GCC/Clang O0/O2
 matrix is compiled with non-recovering UndefinedBehaviorSanitizer trap mode and
@@ -152,6 +179,10 @@ Result directories are no-clobber. Each run writes:
 - `toolchain-version-mismatch`: a required tool exists but is outside the checked-in version policy.
 - `compiler-crash`: StarLight process crashed or panicked.
 - `verifier-fail`: `--verify-each` reported verifier failure.
+- `no-vector-plan`: a forced RVV admission probe found no legal or lowerable
+  vector candidate; this is accepted only for a declared `fallback` case.
+- `unexpected-vectorization`: a declared fallback case unexpectedly produced a
+  vector candidate and must be reviewed or reclassified.
 - `timeout`: command exceeded the configured timeout.
 - `miscompile`: references agreed but StarLight output differed.
 - `missing-tool`: a fuzz/reduction/runtime tool was unavailable. This fails a

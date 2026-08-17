@@ -54,6 +54,12 @@ class FuzzRunnerTests(unittest.TestCase):
                 if "VERIFY" in text:
                     print("verifier failed on synthetic input", file=sys.stderr)
                     sys.exit(1)
+                if "--require-vector" in args and "NO_VECTOR_PLAN" in text:
+                    print(
+                        "vector lowering required but no legal vector plan was produced",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
                 if "typedef int I" in text and "--common-c-features" not in args:
                     print("typedef declaration requires CommonC feature 'typedefs'", file=sys.stderr)
                     sys.exit(1)
@@ -144,10 +150,14 @@ class FuzzRunnerTests(unittest.TestCase):
                 ],
                 "type_spec": row.get("type_spec", ""),
                 "reference_case": row.get("reference_case", ""),
+                "target": row.get("target", "scalar-rv64gc"),
+                "vector_policy": row.get("vector_policy", "none"),
                 "modes": modes,
                 "expect": expect,
                 "options": shlex.split(row.get("options", "")),
             }
+            if row.get("qemu_vlen"):
+                case["qemu_vlen"] = int(row["qemu_vlen"])
             if expect == "reject":
                 case["expected_mode"] = row.get("expected_mode", modes[0] if modes else "hir")
                 case["expected_class"] = row.get("expected_class", "compile-fail")
@@ -476,6 +486,217 @@ class FuzzRunnerTests(unittest.TestCase):
         )
         self.assertEqual(2, result.returncode)
         self.assertIn("duplicate JSON field: schema_version", result.stderr)
+
+    def test_manifest_rejects_incoherent_vector_execution_targets(self) -> None:
+        source = self.write_case("accept.c", "int main(void){return 0;}\n")
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "pr",
+                    "generator": "corpus",
+                    "case": str(source),
+                    "modes": "o1-equivalence",
+                    "expect": "accept",
+                }
+            ]
+        )
+        document = json.loads(manifest.read_text(encoding="utf-8"))
+        base_case = document["cases"][0]
+        mutations = [
+            ({**base_case, "target": "rvv11-scalable:128"}, "target is unsupported"),
+            (
+                {
+                    **base_case,
+                    "target": "rvv10-scalable:128",
+                    "vector_policy": "required",
+                },
+                "qemu_vlen is required",
+            ),
+            (
+                {
+                    **base_case,
+                    "target": "rvv10-fixed:128",
+                    "qemu_vlen": 256,
+                    "vector_policy": "required",
+                },
+                "must equal the fixed target width",
+            ),
+            (
+                {
+                    **base_case,
+                    "target": "rvv10-scalable:256",
+                    "qemu_vlen": 128,
+                    "vector_policy": "required",
+                },
+                "must be at least the scalable minimum",
+            ),
+            ({**base_case, "qemu_vlen": 128}, "only valid for an RVV target"),
+            (
+                {**base_case, "vector_policy": "required"},
+                "must be 'none' for scalar-rv64gc",
+            ),
+            (
+                {
+                    **base_case,
+                    "target": "rvv10-scalable:128",
+                    "qemu_vlen": 128,
+                    "vector_policy": "none",
+                },
+                "must be 'optional', 'required', or 'fallback'",
+            ),
+            (
+                {
+                    **base_case,
+                    "target": "rvv10-scalable:128",
+                    "qemu_vlen": 128,
+                    "vector_policy": "required",
+                    "modes": ["hir"],
+                },
+                "requires an O1 execution mode",
+            ),
+        ]
+        for index, (case, message) in enumerate(mutations):
+            with self.subTest(message=message):
+                invalid = self.root / f"invalid-vector-target-{index}.json"
+                invalid.write_text(
+                    json.dumps({**document, "cases": [case]}),
+                    encoding="utf-8",
+                )
+                result = self.run_fuzz(
+                    "run",
+                    "--manifest",
+                    str(invalid),
+                    "--out",
+                    str(self.root / f"invalid-vector-target-out-{index}"),
+                    "--compiler",
+                    str(self.compiler),
+                )
+                self.assertEqual(2, result.returncode)
+                self.assertIn(message, result.stderr)
+
+    def test_required_vector_target_reaches_compiler_linker_and_qemu(self) -> None:
+        source = self.write_case("vector.c", "RESULT_ZERO\n")
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "pr",
+                    "generator": "corpus",
+                    "case": str(source),
+                    "target": "rvv10-scalable:128",
+                    "qemu_vlen": "256",
+                    "vector_policy": "required",
+                    "modes": "o1-equivalence",
+                    "expect": "accept",
+                }
+            ]
+        )
+        out = self.root / "vector-required"
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+            env=self.tool_env(),
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        row = self.rows(out)[0]
+        self.assertEqual("rvv10-scalable:128", row["target"])
+        self.assertEqual("256", row["qemu_vlen"])
+        self.assertEqual("required", row["vector_policy"])
+        artifact = ROOT / row["artifact_dir"]
+        o0_command = (artifact / "equiv.o0/run.o0.cmd").read_text(encoding="utf-8")
+        o1_command = (artifact / "equiv.o1/run.o1.cmd").read_text(encoding="utf-8")
+        self.assertIn("--target rvv10-scalable:128", o0_command)
+        self.assertNotIn("--require-vector", o0_command)
+        self.assertIn("--require-vector", o1_command)
+        self.assertIn("-march=rv64gcv", (artifact / "equiv.o1/run.o1/link.cmd").read_text())
+        self.assertIn(
+            "-cpu rv64,v=true,vlen=256,elen=64",
+            (artifact / "equiv.o1/run.o1/run.cmd").read_text(),
+        )
+        toolchain = (out / "toolchain.txt").read_text(encoding="utf-8")
+        self.assertIn("candidate_targets=rvv10-scalable:128\n", toolchain)
+        self.assertIn("candidate_qemu_vlens=256\n", toolchain)
+
+    def test_expected_vector_fallback_is_probed_without_weakening_o1(self) -> None:
+        source = self.write_case("fallback.c", "/* NO_VECTOR_PLAN */\nRESULT_ZERO\n")
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "pr",
+                    "generator": "corpus",
+                    "case": str(source),
+                    "target": "rvv10-fixed:128",
+                    "qemu_vlen": "128",
+                    "vector_policy": "fallback",
+                    "modes": "o1-equivalence",
+                    "expect": "accept",
+                }
+            ]
+        )
+        out = self.root / "vector-fallback"
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+            env=self.tool_env(),
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        rows = self.rows(out)
+        self.assertEqual(
+            [("vector-admission", "PASS", "none"), ("o1-equivalence", "PASS", "none")],
+            [(row["mode"], row["status"], row["class"]) for row in rows],
+        )
+        self.assertEqual("expected-accept", rows[0]["expectation"])
+        artifact = ROOT / rows[0]["artifact_dir"]
+        self.assertIn(
+            "--require-vector",
+            (artifact / "vector-admission/asm.o1.cmd").read_text(),
+        )
+        self.assertNotIn(
+            "--require-vector",
+            (artifact / "equiv.o1/run.o1.cmd").read_text(),
+        )
+
+    def test_expected_vector_fallback_rejects_new_vectorization(self) -> None:
+        source = self.write_case("not-fallback.c", "RESULT_ZERO\n")
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "pr",
+                    "generator": "corpus",
+                    "case": str(source),
+                    "target": "rvv10-fixed:128",
+                    "qemu_vlen": "128",
+                    "vector_policy": "fallback",
+                    "modes": "o1-equivalence",
+                    "expect": "accept",
+                }
+            ]
+        )
+        out = self.root / "unexpected-vectorization"
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+            env=self.tool_env(),
+        )
+        self.assertEqual(1, result.returncode)
+        first = self.rows(out)[0]
+        self.assertEqual("vector-admission", first["mode"])
+        self.assertEqual("FAIL", first["status"])
+        self.assertEqual("unexpected-vectorization", first["class"])
 
     def test_toolchain_policy_rejects_invalid_schema_and_required_version_mismatch(self) -> None:
         source = self.write_case("accept.c", "int main(void){return 0;}\n")
@@ -1698,6 +1919,7 @@ class FuzzRunnerTests(unittest.TestCase):
         )
         self.assertIn("-fsanitize=undefined", command)
         self.assertIn("-fsanitize-undefined-trap-on-error", command)
+        self.assertIn("-fno-stack-protector", command)
         self.assertFalse((artifact / "gcc-o0").exists())
 
     def test_differential_requires_both_reference_compilers(self) -> None:
@@ -2021,6 +2243,34 @@ class FuzzRunnerTests(unittest.TestCase):
         differential_rows = [row for row in type_spec_rows if "differential" in row["modes"]]
         self.assertTrue(differential_rows)
         self.assertTrue(all(row.get("reference_case") for row in differential_rows))
+
+    def test_pr_manifest_locks_scalar_and_rvv_semantic_coverage(self) -> None:
+        manifest = json.loads(
+            (ROOT / "fuzz" / "manifests" / "pr.json").read_text(encoding="utf-8")
+        )
+        rows = manifest["cases"]
+        by_bucket = {
+            name: [row for row in rows if row["bucket"] == name]
+            for name in {row["bucket"] for row in rows}
+        }
+
+        self.assertEqual(70, manifest["requirements"]["minimum_cases"])
+        self.assertEqual(28, len(by_bucket["scalar-semantics"]))
+        self.assertEqual(8, len(by_bucket["rvv-required"]))
+        self.assertEqual(4, len(by_bucket["rvv-fallback"]))
+        self.assertTrue(
+            all("differential" in row["modes"] for row in by_bucket["scalar-semantics"])
+        )
+        self.assertTrue(
+            all(row["vector_policy"] == "required" for row in by_bucket["rvv-required"])
+        )
+        self.assertTrue(
+            all(row["vector_policy"] == "fallback" for row in by_bucket["rvv-fallback"])
+        )
+        self.assertEqual(
+            {128, 256},
+            {row["qemu_vlen"] for row in by_bucket["rvv-required"]},
+        )
 
     def test_checked_in_weekly_manifest_fails_when_required_tools_are_missing(self) -> None:
         out = self.root / "out"

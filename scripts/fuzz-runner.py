@@ -56,6 +56,9 @@ SUMMARY_FIELDS = [
     "type_features",
     "type_spec",
     "type_spec_sha256",
+    "target",
+    "qemu_vlen",
+    "vector_policy",
     "expect",
     "expected_mode",
     "expected_class",
@@ -87,6 +90,9 @@ class ManifestCase:
     type_spec: Path | None
     type_spec_sha256: str
     reference_case: str
+    target: str
+    qemu_vlen: int | None
+    vector_policy: str
     modes: tuple[str, ...]
     expect: str
     expected_mode: str
@@ -177,6 +183,9 @@ CASE_FIELDS = frozenset(
         "type_features",
         "type_spec",
         "reference_case",
+        "target",
+        "qemu_vlen",
+        "vector_policy",
         "modes",
         "expect",
         "expected_mode",
@@ -187,6 +196,7 @@ CASE_FIELDS = frozenset(
 ACTION_MODES = frozenset({"hir", "mir", "ssa", "lir", "asm", "run", "differential", "o1-equivalence"})
 MODIFIER_MODES = frozenset({"verify-each", "reduce", "reducer-smoke"})
 MANIFEST_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}\Z")
+RVV_TARGET_PATTERN = re.compile(r"rvv10-(fixed|scalable):([1-9][0-9]*)\Z")
 
 
 class DuplicateJsonField(ValueError):
@@ -327,6 +337,81 @@ def require_positive_integer(value: dict[str, object], field: str, context: str)
     if isinstance(candidate, bool) or not isinstance(candidate, int) or candidate < 1:
         raise FuzzError(f"{context}.{field} must be a positive integer", "invalid-manifest")
     return candidate
+
+
+def optional_positive_integer(
+    value: dict[str, object],
+    field: str,
+    context: str,
+) -> int | None:
+    candidate = value.get(field)
+    if candidate is None:
+        return None
+    if isinstance(candidate, bool) or not isinstance(candidate, int) or candidate < 1:
+        raise FuzzError(f"{context}.{field} must be a positive integer", "invalid-manifest")
+    return candidate
+
+
+def validate_execution_target(
+    target: str,
+    qemu_vlen: int | None,
+    vector_policy: str,
+    modes: tuple[str, ...],
+    context: str,
+) -> None:
+    if target == "scalar-rv64gc":
+        if qemu_vlen is not None:
+            raise FuzzError(
+                f"{context}.qemu_vlen is only valid for an RVV target",
+                "invalid-manifest",
+            )
+        if vector_policy != "none":
+            raise FuzzError(
+                f"{context}.vector_policy must be 'none' for scalar-rv64gc",
+                "invalid-manifest",
+            )
+        return
+
+    matched = RVV_TARGET_PATTERN.fullmatch(target)
+    if matched is None:
+        raise FuzzError(f"{context}.target is unsupported: {target}", "invalid-manifest")
+    target_kind, raw_bits = matched.groups()
+    target_bits = int(raw_bits)
+    if not 128 <= target_bits <= 65_536 or target_bits & (target_bits - 1):
+        raise FuzzError(
+            f"{context}.target vector width must be a power of two from 128 through 65536",
+            "invalid-manifest",
+        )
+    if qemu_vlen is None:
+        raise FuzzError(f"{context}.qemu_vlen is required for an RVV target", "invalid-manifest")
+    if not 128 <= qemu_vlen <= 65_536 or qemu_vlen & (qemu_vlen - 1):
+        raise FuzzError(
+            f"{context}.qemu_vlen must be a power of two from 128 through 65536",
+            "invalid-manifest",
+        )
+    if target_kind == "fixed" and qemu_vlen != target_bits:
+        raise FuzzError(
+            f"{context}.qemu_vlen must equal the fixed target width {target_bits}",
+            "invalid-manifest",
+        )
+    if target_kind == "scalable" and qemu_vlen < target_bits:
+        raise FuzzError(
+            f"{context}.qemu_vlen must be at least the scalable minimum {target_bits}",
+            "invalid-manifest",
+        )
+    if vector_policy not in {"optional", "required", "fallback"}:
+        raise FuzzError(
+            f"{context}.vector_policy must be 'optional', 'required', or 'fallback' for RVV",
+            "invalid-manifest",
+        )
+    if vector_policy in {"required", "fallback"} and not {
+        "differential",
+        "o1-equivalence",
+    }.intersection(modes):
+        raise FuzzError(
+            f"{context}.vector_policy {vector_policy!r} requires an O1 execution mode",
+            "invalid-manifest",
+        )
 
 
 def string_array(
@@ -482,6 +567,10 @@ def parse_manifest_case(
             )
     type_spec_value = optional_string(raw, "type_spec", context)
     reference_case = optional_string(raw, "reference_case", context)
+    target = optional_string(raw, "target", context) or "scalar-rv64gc"
+    qemu_vlen = optional_positive_integer(raw, "qemu_vlen", context)
+    vector_policy = optional_string(raw, "vector_policy", context) or "none"
+    validate_execution_target(target, qemu_vlen, vector_policy, modes, context)
     return ManifestCase(
         case_id=case_id,
         bucket=bucket,
@@ -495,6 +584,9 @@ def parse_manifest_case(
         type_spec=manifest_relative_path(manifest, type_spec_value) if type_spec_value else None,
         type_spec_sha256="",
         reference_case=reference_case,
+        target=target,
+        qemu_vlen=qemu_vlen,
+        vector_policy=vector_policy,
         modes=modes,
         expect=expect,
         expected_mode=expected_mode,
@@ -774,6 +866,11 @@ def run_command(
     ):
         failure_class = "invalid-type-spec"
     elif (
+        "vector lowering required but no legal vector plan was produced" in stderr_lower
+        or "vector lowering required but no candidates were emitted" in stderr_lower
+    ):
+        failure_class = "no-vector-plan"
+    elif (
         "CommonC language profile" in stderr_text
         or "requires --language-profile" in stderr_text
         or "requires CommonC feature" in stderr_text
@@ -805,7 +902,15 @@ def append_summary(summary: Path, row: dict[str, str]) -> None:
         writer.writerow(row)
 
 
-def compiler_args_for(case: ManifestCase, mode: str, source: Path, output: Path, optimize: bool) -> list[str]:
+def compiler_args_for(
+    case: ManifestCase,
+    mode: str,
+    source: Path,
+    output: Path,
+    optimize: bool,
+    *,
+    force_require_vector: bool = False,
+) -> list[str]:
     if mode == "hir":
         emit = "--emit-hir"
     elif mode == "mir":
@@ -831,8 +936,24 @@ def compiler_args_for(case: ManifestCase, mode: str, source: Path, output: Path,
         args.extend(["--type-features", case.type_features])
     if case.type_spec is not None:
         args.extend(["--type-spec", str(case.type_spec)])
+    if case.target != "scalar-rv64gc":
+        args.extend(["--target", case.target])
+    if optimize and (case.vector_policy == "required" or force_require_vector):
+        args.append("--require-vector")
     if "verify-each" in case.modes:
         args.append("--verify-each")
+    return args
+
+
+def execution_march(case: ManifestCase) -> str:
+    return "rv64gc" if case.target == "scalar-rv64gc" else "rv64gcv"
+
+
+def execution_qemu_args(case: ManifestCase, qemu: str, elf: Path) -> list[str]:
+    args = [qemu]
+    if case.qemu_vlen is not None:
+        args.extend(["-cpu", f"rv64,v=true,vlen={case.qemu_vlen},elen=64"])
+    args.extend(["-L", os.environ.get("RISCV_SYSROOT", "/usr/riscv64-linux-gnu"), str(elf)])
     return args
 
 
@@ -903,15 +1024,20 @@ def run_executable(argv: Sequence[str], artifact: Path, name: str, timeout: floa
     return CommandResult("FAIL", "runtime-nonzero", result.returncode, False)
 
 
-def link_and_run(asm: Path, artifact: Path, timeout: float) -> CommandResult:
+def link_and_run(
+    case: ManifestCase,
+    asm: Path,
+    artifact: Path,
+    timeout: float,
+) -> CommandResult:
     riscv_gcc, qemu = runtime_tools()
     if riscv_gcc is None or qemu is None:
         missing = "riscv64-linux-gnu-gcc" if riscv_gcc is None else "qemu-riscv64"
         write_text(artifact / "stderr.txt", f"missing runtime tool: {missing}\n")
         return CommandResult("SKIP", "missing-tool", None, False)
     elf = artifact / "program.elf"
-    march = os.environ.get("RISCV_MARCH", "rv64gc")
-    mabi = os.environ.get("RISCV_MABI", "lp64d")
+    march = execution_march(case)
+    mabi = "lp64d"
     link_argv = [
         riscv_gcc,
         f"-march={march}",
@@ -940,7 +1066,7 @@ def link_and_run(asm: Path, artifact: Path, timeout: float) -> CommandResult:
         failure_class = "timeout" if link.timed_out else "link-fail"
         return CommandResult("FAIL", failure_class, link.returncode, link.timed_out)
     run = run_executable(
-        [qemu, "-L", os.environ.get("RISCV_SYSROOT", "/usr/riscv64-linux-gnu"), str(elf)],
+        execution_qemu_args(case, qemu, elf),
         artifact,
         "program",
         timeout,
@@ -1007,20 +1133,57 @@ def compile_mode(
     *,
     optimize: bool,
     timeout: float,
+    force_require_vector: bool = False,
 ) -> CommandResult:
     suffix = "o1" if optimize else "o0"
     output_ext = "s" if mode in {"asm", "run"} else "out"
     output = artifact / f"{mode}.{suffix}.{output_ext}"
     stdout = artifact / f"{mode}.{suffix}.stdout"
     stderr = artifact / f"{mode}.{suffix}.stderr"
-    argv = [str(compiler), *compiler_args_for(case, mode, source, output, optimize)]
+    argv = [
+        str(compiler),
+        *compiler_args_for(
+            case,
+            mode,
+            source,
+            output,
+            optimize,
+            force_require_vector=force_require_vector,
+        ),
+    ]
     write_text(artifact / f"{mode}.{suffix}.cmd", shlex.join(argv) + "\n")
     result = run_command(argv, cwd=ROOT, stdout=stdout, stderr=stderr, timeout=timeout)
     if mode == "run" and result.status == "PASS":
         run_artifact = artifact / f"run.{suffix}"
         run_artifact.mkdir()
         shutil.copy2(output, run_artifact / "program.s")
-        result = link_and_run(output, run_artifact, timeout)
+        result = link_and_run(case, output, run_artifact, timeout)
+    return result
+
+
+def verify_expected_vector_fallback(
+    compiler: Path,
+    case: ManifestCase,
+    source: Path,
+    artifact: Path,
+    timeout: float,
+) -> CommandResult:
+    probe = artifact / "vector-admission"
+    probe.mkdir()
+    result = compile_mode(
+        compiler,
+        case,
+        source,
+        probe,
+        "asm",
+        optimize=True,
+        timeout=timeout,
+        force_require_vector=True,
+    )
+    if result.status == "PASS":
+        return CommandResult("FAIL", "unexpected-vectorization", result.returncode, False)
+    if result.failure_class == "no-vector-plan":
+        return CommandResult("PASS", "none", result.returncode, False)
     return result
 
 
@@ -1058,6 +1221,22 @@ def run_pr_case(
     passed = True
     executed = True
     ran_mode = False
+    if case.vector_policy == "fallback":
+        ran_mode = True
+        result = verify_expected_vector_fallback(compiler, case, source, artifact, timeout)
+        append_summary(
+            summary,
+            row_for(
+                case,
+                "vector-admission",
+                result.status,
+                result.failure_class,
+                artifact,
+                "expected-accept" if result.status == "PASS" else "unexpected-reject",
+            ),
+        )
+        if result.status != "PASS":
+            passed = False
     runnable = [mode for mode in case.modes if mode in {"hir", "mir", "ssa", "lir", "asm", "run"}]
     for mode in runnable:
         ran_mode = True
@@ -1134,6 +1313,9 @@ def row_for(
         "type_features": case.type_features,
         "type_spec": display_path(case.type_spec) if case.type_spec is not None else "",
         "type_spec_sha256": case.type_spec_sha256,
+        "target": case.target,
+        "qemu_vlen": str(case.qemu_vlen) if case.qemu_vlen is not None else "",
+        "vector_policy": case.vector_policy,
         "expect": case.expect,
         "expected_mode": case.expected_mode,
         "expected_class": case.expected_class,
@@ -1155,6 +1337,9 @@ def snapshot_case_configuration(case: ManifestCase, artifact: Path) -> ManifestC
         f"profile={case.profile}",
         f"common_c_features={case.features}",
         f"type_features={case.type_features}",
+        f"target={case.target}",
+        f"qemu_vlen={case.qemu_vlen if case.qemu_vlen is not None else ''}",
+        f"vector_policy={case.vector_policy}",
         f"expect={case.expect}",
         f"expected_mode={case.expected_mode}",
         f"expected_class={case.expected_class}",
@@ -1278,6 +1463,7 @@ def generate_case(case: ManifestCase, artifact: Path, timeout: float) -> tuple[S
 
 
 def target_reference(
+    case: ManifestCase,
     bundle: SourceBundle,
     artifact: Path,
     compiler_name: str,
@@ -1298,8 +1484,8 @@ def target_reference(
         write_text(artifact / "compile.stderr", "missing Csmith runtime include csmith.h\n")
         return CommandResult("SKIP", "missing-runtime", None, False)
     source_args = [str(source) for source in bundle.sources]
-    march = os.environ.get("RISCV_MARCH", "rv64gc")
-    mabi = os.environ.get("RISCV_MABI", "lp64d")
+    march = "rv64gc"
+    mabi = "lp64d"
     target_args = []
     if compiler_name == "clang":
         target_args = [
@@ -1320,6 +1506,7 @@ def target_reference(
         f"-mabi={mabi}",
         "-mno-relax",
         "-msmall-data-limit=0",
+        "-fno-stack-protector",
         "-fno-pic",
         "-fno-pie",
         *sanitizer_args,
@@ -1339,7 +1526,7 @@ def target_reference(
     if compile_result.status != "PASS":
         failure_class = "oracle-timeout" if compile_result.timed_out else "oracle-reject"
         return CommandResult("SKIP", failure_class, compile_result.returncode, compile_result.timed_out)
-    result = link_and_run(asm, artifact, timeout)
+    result = link_and_run(case, asm, artifact, timeout)
     if result.status == "FAIL":
         if result.timed_out:
             failure_class = "oracle-timeout"
@@ -1401,6 +1588,7 @@ def run_differential(
         sanitizer_dir = artifact / label
         sanitizer_dir.mkdir()
         result = target_reference(
+            case,
             reference_bundle,
             sanitizer_dir,
             compiler_name,
@@ -1416,6 +1604,7 @@ def run_differential(
         reference_dir = artifact / label
         reference_dir.mkdir()
         result = target_reference(
+            case,
             reference_bundle,
             reference_dir,
             compiler_name,
@@ -1563,6 +1752,9 @@ def run_reducer(
     reference_argument = (
         '--reference-case "$script_dir/reference.c" ' if case.reference_case else ""
     )
+    qemu_vlen_argument = (
+        f"--qemu-vlen {case.qemu_vlen} " if case.qemu_vlen is not None else ""
+    )
     predicate.write_text(
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
@@ -1573,6 +1765,9 @@ def run_reducer(
         f"--profile {shlex.quote(case.profile)} "
         f"--features {shlex.quote(case.features)} "
         f"--type-features {shlex.quote(case.type_features)} "
+        f"--target {shlex.quote(case.target)} "
+        f"--vector-policy {shlex.quote(case.vector_policy)} "
+        f"{qemu_vlen_argument}"
         f"{type_spec_argument}"
         f"{reference_argument}"
         f"--compiler {shlex.quote(str(compiler.resolve()))} "
@@ -1657,14 +1852,26 @@ def write_toolchain(
         f"toolchain_policy_sha256={sha256_file(policy.path)}",
         f"toolchain_policy_schema_version={policy.schema_version}",
         "oracle_target=riscv64-linux-gnu",
-        f"oracle_march={os.environ.get('RISCV_MARCH', 'rv64gc')}",
-        f"oracle_mabi={os.environ.get('RISCV_MABI', 'lp64d')}",
+        "oracle_march=rv64gc",
+        "oracle_mabi=lp64d",
         f"oracle_sysroot={os.environ.get('RISCV_SYSROOT', '/usr/riscv64-linux-gnu')}",
         "oracle_reference_matrix=gcc:o0,gcc:o2,clang:o0,clang:o2",
         "oracle_sanitizer_matrix=gcc:o0:ubsan-trap,gcc:o2:ubsan-trap,clang:o0:ubsan-trap,clang:o2:ubsan-trap",
         f"completion_harness={display_path(RV64_COMPLETION_HARNESS)}",
         f"completion_harness_sha256={sha256_file(RV64_COMPLETION_HARNESS)}",
     ]
+    lines.append(
+        "candidate_targets=" + ",".join(sorted({case.target for case in fuzz_manifest.cases}))
+    )
+    lines.append(
+        "candidate_qemu_vlens="
+        + ",".join(
+            str(vlen)
+            for vlen in sorted(
+                {case.qemu_vlen for case in fuzz_manifest.cases if case.qemu_vlen is not None}
+            )
+        )
+    )
     type_specs = sorted(
         {case.type_spec for case in fuzz_manifest.cases if case.type_spec is not None},
         key=lambda path: str(path),
@@ -1721,8 +1928,6 @@ def ensure_compiler(compiler_arg: str | None) -> Path:
             raise FuzzError(f"compiler does not exist: {compiler}")
         return compiler
     compiler = ROOT / "target" / "release" / "compiler"
-    if compiler.is_file():
-        return compiler
     result = subprocess.run(
         ["cargo", "build", "--release", "--locked", "--offline", "--quiet"],
         cwd=ROOT,
@@ -1825,6 +2030,9 @@ def predicate(args: argparse.Namespace) -> int:
         type_spec=type_spec,
         type_spec_sha256="",
         reference_case=args.reference_case,
+        target=args.target,
+        qemu_vlen=args.qemu_vlen,
+        vector_policy=args.vector_policy,
         modes=("run", "verify-each"),
         expect="accept",
         expected_mode="",
@@ -1849,7 +2057,10 @@ def predicate(args: argparse.Namespace) -> int:
         f"type_features={case.type_features}\n"
         f"type_spec={display_path(case.type_spec) if case.type_spec is not None else ''}\n"
         f"type_spec_sha256={case.type_spec_sha256}\n"
-        f"reference_case={case.reference_case}\n",
+        f"reference_case={case.reference_case}\n"
+        f"target={case.target}\n"
+        f"qemu_vlen={case.qemu_vlen if case.qemu_vlen is not None else ''}\n"
+        f"vector_policy={case.vector_policy}\n",
     )
     return 0 if result.failure_class == args.failure_class else 1
 
@@ -1880,6 +2091,9 @@ def build_parser() -> argparse.ArgumentParser:
     pred.add_argument("--type-features", default="")
     pred.add_argument("--type-spec")
     pred.add_argument("--reference-case", default="")
+    pred.add_argument("--target", default="scalar-rv64gc")
+    pred.add_argument("--qemu-vlen", type=int)
+    pred.add_argument("--vector-policy", default="none")
     pred.add_argument("--compiler")
     pred.add_argument("--artifact")
     pred.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
