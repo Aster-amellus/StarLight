@@ -310,6 +310,10 @@ pub enum Expr {
         op: UnaryOp,
         expr: Box<Expr>,
     },
+    Cast {
+        target: CommonCTypeSpec,
+        expr: Box<Expr>,
+    },
     Binary {
         op: BinaryOp,
         left: Box<Expr>,

@@ -31,6 +31,11 @@ fn scalar_integer_enum_config() -> CompilerConfig {
         .with_common_c_features(CommonCFeatureSet::empty().with(CommonCFeature::Enums))
 }
 
+fn scalar_integer_typedef_config() -> CompilerConfig {
+    scalar_integer_config()
+        .with_common_c_features(CommonCFeatureSet::empty().with(CommonCFeature::Typedefs))
+}
+
 fn error_string<T>(result: Result<T, starlight_compiler::error::CompileError>) -> String {
     match result {
         Ok(_) => panic!("expected compilation to fail"),
@@ -239,6 +244,70 @@ fn parser_rejects_conflicting_integer_specifiers() {
         error.contains("conflicting") || error.contains("duplicate"),
         "{error}"
     );
+}
+
+#[test]
+fn explicit_scalar_casts_preserve_width_signedness_and_bool_semantics() {
+    let source = r#"
+        int main(void) {
+            unsigned long long wide = 0x123456789abcdef0ULL;
+            if ((unsigned char)wide != 0xf0U) {
+                return 1;
+            }
+            if ((signed char)255 != -1) {
+                return 2;
+            }
+            if ((_Bool)256 != 1) {
+                return 3;
+            }
+            return (int)(unsigned long long)0;
+        }
+    "#;
+
+    assert_eq!(run_starlight(source, scalar_integer_config()), 0);
+    assert_eq!(run_starlight(source, scalar_integer_o1_config()), 0);
+}
+
+#[test]
+fn explicit_casts_fold_in_constant_initializers() {
+    assert_eq!(
+        global_bytes(
+            "unsigned char value = (unsigned char)0x1234U; int main(void) { return 0; }",
+            "value",
+        ),
+        vec![0x34]
+    );
+}
+
+#[test]
+fn parenthesized_shadowing_object_is_not_parsed_as_a_typedef_cast() {
+    let source = r#"
+        typedef unsigned char byte;
+        int main(void) {
+            byte outer = (byte)255;
+            {
+                int byte = 7;
+                return (byte) == 7 && outer == 255;
+            }
+        }
+    "#;
+
+    assert_eq!(run_starlight(source, scalar_integer_typedef_config()), 1);
+}
+
+#[test]
+fn explicit_casts_remain_profile_and_type_feature_gated() {
+    let profile_error = error_string(build_typed_hir_with_config(
+        "int main() { return (int)1; }",
+        CompilerConfig::new(),
+    ));
+    assert!(profile_error.contains("CommonC"), "{profile_error}");
+
+    let feature_error = error_string(build_typed_hir_with_config(
+        "int main() { return (unsigned char)1; }",
+        CompilerConfig::new().with_language_profile(LanguageProfile::CommonC),
+    ));
+    assert!(feature_error.contains("scalar-integers"), "{feature_error}");
 }
 
 #[test]

@@ -1400,7 +1400,16 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, CompileError> {
-        if self.at(&TokenKind::PlusPlus) || self.at(&TokenKind::MinusMinus) {
+        if self.starts_explicit_cast() {
+            self.require_common_c("explicit cast")?;
+            self.expect(&TokenKind::LParen)?;
+            let target = self.parse_common_c_type_spec()?;
+            self.expect(&TokenKind::RParen)?;
+            Ok(Expr::Cast {
+                target,
+                expr: Box::new(self.parse_unary()?),
+            })
+        } else if self.at(&TokenKind::PlusPlus) || self.at(&TokenKind::MinusMinus) {
             self.require_common_c("prefix increment/decrement")?;
             let op = if self.eat(&TokenKind::PlusPlus) {
                 UpdateOp::Increment
@@ -1441,6 +1450,30 @@ impl Parser {
             })
         } else {
             self.parse_postfix()
+        }
+    }
+
+    fn starts_explicit_cast(&self) -> bool {
+        if !self.at(&TokenKind::LParen) {
+            return false;
+        }
+        let Some(token) = self.tokens.get(self.pos + 1) else {
+            return false;
+        };
+        match &token.kind {
+            TokenKind::IntKw
+            | TokenKind::FloatKw
+            | TokenKind::Void
+            | TokenKind::Bool
+            | TokenKind::Char
+            | TokenKind::Signed
+            | TokenKind::Unsigned
+            | TokenKind::Short
+            | TokenKind::Long => true,
+            TokenKind::Ident(name) | TokenKind::ReservedTypeAlias(name) => {
+                self.is_typedef_name(name)
+            }
+            _ => false,
         }
     }
 

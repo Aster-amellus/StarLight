@@ -2064,6 +2064,11 @@ impl HirBuilder {
             }
             ast::Expr::Call { name, args } => self.build_call(name, args),
             ast::Expr::Unary { op, expr } => self.build_unary(*op, expr),
+            ast::Expr::Cast { target, expr } => {
+                let target = self.explicit_cast_target(target)?;
+                let expr = self.build_expr(expr)?;
+                self.cast_expr(expr, target)
+            }
             ast::Expr::Binary { op, left, right } => self.build_binary(*op, left, right),
             ast::Expr::Conditional {
                 cond,
@@ -2446,6 +2451,26 @@ impl HirBuilder {
                 to: target,
             },
         ))
+    }
+
+    fn explicit_cast_target(
+        &self,
+        target: &ast::CommonCTypeSpec,
+    ) -> Result<ScalarType, CompileError> {
+        let ty = self.common_c_base_type_id(target)?;
+        match self.type_context.def(ty).map_err(type_context_error)? {
+            TypeDef::I32 | TypeDef::Enum(_) => Ok(ScalarType::I32),
+            TypeDef::F32 => Ok(ScalarType::F32),
+            TypeDef::CInteger(kind) => Ok(ScalarType::CInteger(*kind)),
+            TypeDef::Void
+            | TypeDef::Pointer(_)
+            | TypeDef::Array { .. }
+            | TypeDef::Function { .. }
+            | TypeDef::Record(_) => Err(CompileError::new(format!(
+                "explicit cast target '{}' is not an arithmetic scalar type",
+                self.type_context.display(ty)
+            ))),
+        }
     }
 
     fn parse_integer_literal(&self, text: &str) -> Result<(ScalarType, ConstValue), CompileError> {
@@ -3684,6 +3709,10 @@ impl HirBuilder {
                     }
                 })
             }
+            ast::Expr::Cast { target, expr } => {
+                let target = self.explicit_cast_target(target)?;
+                Ok(self.eval_const_value(expr)?.cast_to(target))
+            }
             ast::Expr::Binary {
                 op: ast::BinaryOp::And,
                 left,
@@ -3794,6 +3823,7 @@ impl HirBuilder {
                     }
                 }
             },
+            ast::Expr::Cast { target, .. } => self.explicit_cast_target(target),
             ast::Expr::Binary {
                 op: ast::BinaryOp::And | ast::BinaryOp::Or,
                 left,
@@ -3891,6 +3921,16 @@ impl HirBuilder {
                     }
                 }
             }
+            ast::Expr::Cast { target, expr } => {
+                let target = self.explicit_cast_target(target)?;
+                if target == ScalarType::F32 {
+                    return Err(CompileError::new(
+                        "enum value must be an integer constant expression",
+                    ));
+                }
+                let value = self.eval_enum_const_integer(expr)? as i32;
+                Ok(ConstValue::I32(value).cast_to(target).to_i128())
+            }
             ast::Expr::Binary {
                 op: ast::BinaryOp::And,
                 left,
@@ -3971,6 +4011,9 @@ impl HirBuilder {
                     .is_some_and(|value| value.ty() == ScalarType::F32))
             }
             ast::Expr::Unary { expr, .. } => self.enum_const_expr_contains_float(expr),
+            ast::Expr::Cast { target, expr } => Ok(self.explicit_cast_target(target)?
+                == ScalarType::F32
+                || self.enum_const_expr_contains_float(expr)?),
             ast::Expr::Binary { left, right, .. } => Ok(self
                 .enum_const_expr_contains_float(left)?
                 || self.enum_const_expr_contains_float(right)?),
