@@ -26,15 +26,15 @@ manifest=""
 default_out=""
 case "$COMMAND" in
   pr)
-    manifest="fuzz/manifests/pr.tsv"
+    manifest="fuzz/manifests/pr.json"
     default_out="temp_result/fuzz-pr"
     ;;
   nightly)
-    manifest="fuzz/manifests/nightly.tsv"
+    manifest="fuzz/manifests/nightly.json"
     default_out="temp_result/fuzz-nightly"
     ;;
   weekly)
-    manifest="fuzz/manifests/weekly.tsv"
+    manifest="fuzz/manifests/weekly.json"
     default_out="temp_result/fuzz-weekly"
     ;;
   shell)

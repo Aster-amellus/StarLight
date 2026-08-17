@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "lane": "nightly",
+  "requirements": {
+    "minimum_cases": 4,
+    "minimum_executed": 4,
+    "buckets": [
+      { "name": "csmith", "minimum_executed": 2 },
+      { "name": "yarpgen", "minimum_executed": 2 }
+    ]
+  },
+  "cases": [
+    {
+      "id": "csmith-101",
+      "bucket": "csmith",
+      "generator": "csmith",
+      "seed": "101",
+      "profile": "common-c",
+      "modes": ["run", "differential", "verify-each"],
+      "expect": "accept",
+      "options": ["--no-volatiles", "--no-longlong", "--no-packed-struct", "--max-funcs", "4"]
+    },
+    {
+      "id": "csmith-102",
+      "bucket": "csmith",
+      "generator": "csmith",
+      "seed": "102",
+      "profile": "common-c",
+      "modes": ["run", "differential", "verify-each"],
+      "expect": "accept",
+      "options": ["--no-volatiles", "--no-longlong", "--no-packed-struct", "--max-funcs", "4"]
+    },
+    {
+      "id": "yarpgen-201",
+      "bucket": "yarpgen",
+      "generator": "yarpgen",
+      "seed": "201",
+      "profile": "common-c",
+      "modes": ["run", "differential", "verify-each"],
+      "expect": "accept",
+      "options": ["--std=c"]
+    },
+    {
+      "id": "yarpgen-202",
+      "bucket": "yarpgen",
+      "generator": "yarpgen",
+      "seed": "202",
+      "profile": "common-c",
+      "modes": ["run", "differential", "verify-each"],
+      "expect": "accept",
+      "options": ["--std=c"]
+    }
+  ]
+}

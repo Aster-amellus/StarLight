@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import json
 import os
 import shlex
 import subprocess
@@ -95,25 +96,54 @@ class FuzzRunnerTests(unittest.TestCase):
         return path
 
     def write_manifest(self, rows: list[dict[str, str]]) -> Path:
-        path = self.root / "manifest.tsv"
-        fields = [
-            "stage",
-            "generator",
-            "case",
-            "seed",
-            "profile",
-            "features",
-            "type_features",
-            "type_spec",
-            "reference_case",
-            "modes",
-            "expect",
-            "options",
-        ]
-        with path.open("w", newline="", encoding="utf-8") as handle:
-            writer = csv.DictWriter(handle, fieldnames=fields, delimiter="\t")
-            writer.writeheader()
-            writer.writerows(rows)
+        path = self.root / "manifest.json"
+        lane = rows[0].get("stage", "pr") if rows else "pr"
+        cases = []
+        bucket_populations: dict[str, int] = {}
+        for index, row in enumerate(rows, start=1):
+            self.assertEqual(lane, row.get("stage", lane))
+            generator = row["generator"]
+            bucket = row.get("bucket", generator)
+            bucket_populations[bucket] = bucket_populations.get(bucket, 0) + 1
+            modes = [item for item in row.get("modes", "").split(",") if item]
+            expect = row.get("expect", "accept")
+            case = {
+                "id": row.get("id", f"case-{index}-{generator}"),
+                "bucket": bucket,
+                "generator": generator,
+                "case": row.get("case", ""),
+                "seed": row.get("seed", ""),
+                "profile": row.get("profile", "sysy2022"),
+                "features": [item for item in row.get("features", "").split(",") if item],
+                "type_features": [
+                    item for item in row.get("type_features", "").split(",") if item
+                ],
+                "type_spec": row.get("type_spec", ""),
+                "reference_case": row.get("reference_case", ""),
+                "modes": modes,
+                "expect": expect,
+                "options": shlex.split(row.get("options", "")),
+            }
+            if expect == "reject":
+                case["expected_mode"] = row.get("expected_mode", modes[0] if modes else "hir")
+                case["expected_class"] = row.get("expected_class", "compile-fail")
+            cases.append(case)
+        if not bucket_populations:
+            bucket_populations["empty"] = 1
+        document = {
+            "schema_version": 1,
+            "lane": lane,
+            "requirements": {
+                "minimum_cases": max(1, len(cases)),
+                "minimum_executed": max(1, len(cases)),
+                "buckets": [
+                    {"name": name, "minimum_executed": population}
+                    for name, population in sorted(bucket_populations.items())
+                ],
+            },
+            "cases": cases,
+        }
+        path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
         return path
 
     def rows(self, out: Path) -> list[dict[str, str]]:
@@ -257,6 +287,10 @@ class FuzzRunnerTests(unittest.TestCase):
         self.assertIn("git_status_short=dirty\n", toolchain)
         self.assertIn(f"riscv64-linux-gnu-gcc_path={(self.tools / 'riscv64-linux-gnu-gcc').resolve()}\n", toolchain)
         self.assertIn(f"qemu-riscv64_path={(self.tools / 'qemu-riscv64').resolve()}\n", toolchain)
+        coverage = json.loads((out / "coverage.json").read_text(encoding="utf-8"))
+        self.assertEqual(2, coverage["executed"])
+        self.assertTrue(coverage["requirements_met"])
+        self.assertEqual({"corpus": 2}, {row["name"]: row["executed"] for row in coverage["buckets"]})
 
     def test_empty_manifest_is_never_a_successful_run(self) -> None:
         manifest = self.write_manifest([])
@@ -273,7 +307,127 @@ class FuzzRunnerTests(unittest.TestCase):
         )
 
         self.assertEqual(2, result.returncode)
-        self.assertIn("manifest contains no cases", result.stderr)
+        self.assertIn("manifest.cases must be a non-empty array", result.stderr)
+
+    def test_manifest_rejects_unknown_duplicate_and_wrong_version_fields(self) -> None:
+        source = self.write_case("accept.c", "int main(void){return 0;}\n")
+        base = self.write_manifest(
+            [
+                {
+                    "stage": "pr",
+                    "generator": "corpus",
+                    "case": str(source),
+                    "modes": "hir",
+                    "expect": "accept",
+                }
+            ]
+        )
+        document = json.loads(base.read_text(encoding="utf-8"))
+        mutations = [
+            ({**document, "unknown": True}, "unknown field(s): unknown"),
+            ({**document, "schema_version": 2}, "schema_version must be 1"),
+            (
+                {
+                    **document,
+                    "cases": [{**document["cases"][0], "unknown": True}],
+                },
+                "cases[0] has unknown field(s): unknown",
+            ),
+        ]
+        for index, (mutation, message) in enumerate(mutations):
+            with self.subTest(message=message):
+                manifest = self.root / f"invalid-{index}.json"
+                manifest.write_text(json.dumps(mutation), encoding="utf-8")
+                result = self.run_fuzz(
+                    "run",
+                    "--manifest",
+                    str(manifest),
+                    "--out",
+                    str(self.root / f"invalid-out-{index}"),
+                    "--compiler",
+                    str(self.compiler),
+                )
+                self.assertEqual(2, result.returncode)
+                self.assertIn(message, result.stderr)
+
+        duplicate = self.root / "duplicate.json"
+        duplicate.write_text('{"schema_version":1,"schema_version":1}\n', encoding="utf-8")
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(duplicate),
+            "--out",
+            str(self.root / "duplicate-out"),
+            "--compiler",
+            str(self.compiler),
+        )
+        self.assertEqual(2, result.returncode)
+        self.assertIn("duplicate JSON field: schema_version", result.stderr)
+
+    def test_expected_reject_requires_exact_mode_and_class(self) -> None:
+        source = self.write_case("generic-reject.c", "FAIL\n")
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "pr",
+                    "generator": "corpus",
+                    "case": str(source),
+                    "modes": "hir",
+                    "expect": "reject",
+                    "expected_class": "invalid-source",
+                }
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+        )
+
+        self.assertEqual(1, result.returncode)
+        row = self.rows(out)[0]
+        self.assertEqual("FAIL", row["status"])
+        self.assertEqual("compile-fail", row["class"])
+        self.assertEqual("invalid-source", row["expected_class"])
+        self.assertEqual("unexpected-failure", row["expectation"])
+
+    def test_missing_source_is_a_stable_harness_failure(self) -> None:
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "pr",
+                    "generator": "corpus",
+                    "case": "fuzz/corpus/does-not-exist.c",
+                    "modes": "hir",
+                    "expect": "accept",
+                }
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+        )
+
+        self.assertEqual(1, result.returncode)
+        row = self.rows(out)[0]
+        self.assertEqual("harness", row["mode"])
+        self.assertEqual("missing-source", row["class"])
+        coverage = json.loads((out / "coverage.json").read_text(encoding="utf-8"))
+        self.assertEqual(0, coverage["executed"])
+        self.assertFalse(coverage["requirements_met"])
 
     def test_type_spec_path_command_and_metadata_are_reproducible(self) -> None:
         source = self.write_case("configured.c", "int main(void){return 0;}\n")
@@ -394,6 +548,7 @@ class FuzzRunnerTests(unittest.TestCase):
                     "type_spec": spec.name,
                     "modes": "hir",
                     "expect": expect,
+                    **({"expected_class": "invalid-type-spec"} if expect == "reject" else {}),
                 }
             )
         manifest = self.write_manifest(rows)
@@ -434,6 +589,7 @@ class FuzzRunnerTests(unittest.TestCase):
                     "type_spec": "oversize.json",
                     "modes": "hir",
                     "expect": "reject",
+                    "expected_class": "invalid-type-spec",
                 }
             ]
         )
@@ -602,6 +758,9 @@ class FuzzRunnerTests(unittest.TestCase):
         self.assertEqual("SKIP", rows[0]["status"])
         self.assertEqual("missing-tool", rows[0]["class"])
         self.assertIn("csmith_path=missing\n", (out / "toolchain.txt").read_text(encoding="utf-8"))
+        coverage = json.loads((out / "coverage.json").read_text(encoding="utf-8"))
+        self.assertEqual(0, coverage["executed"])
+        self.assertFalse(coverage["requirements_met"])
 
         optional_out = self.root / "optional-out"
         optional = self.run_fuzz(
@@ -617,6 +776,8 @@ class FuzzRunnerTests(unittest.TestCase):
         )
         self.assertEqual(0, optional.returncode, optional.stderr)
         self.assertEqual("SKIP", self.rows(optional_out)[0]["status"])
+        optional_coverage = json.loads((optional_out / "coverage.json").read_text(encoding="utf-8"))
+        self.assertFalse(optional_coverage["requirements_met"])
 
     def test_csmith_missing_runtime_include_is_reported_as_missing_runtime(self) -> None:
         csmith = self.root / "fake-csmith.py"
@@ -1107,6 +1268,7 @@ class FuzzRunnerTests(unittest.TestCase):
                     "features": "",
                     "modes": "hir",
                     "expect": "reject",
+                    "expected_class": "unsupported-syntax",
                     "options": "",
                 }
             ]
@@ -1482,14 +1644,13 @@ class FuzzRunnerTests(unittest.TestCase):
         self.assertEqual("unsupported-syntax", rows[0]["class"])
 
     def test_weekly_manifest_contains_deterministic_reducer_smoke(self) -> None:
-        manifest = ROOT / "fuzz" / "manifests" / "weekly.tsv"
-        with manifest.open(newline="", encoding="utf-8") as handle:
-            rows = list(csv.DictReader(handle, delimiter="\t"))
+        manifest = ROOT / "fuzz" / "manifests" / "weekly.json"
+        rows = json.loads(manifest.read_text(encoding="utf-8"))["cases"]
 
         self.assertTrue(
             any(
                 row["generator"] == "manual"
-                and "reducer-smoke" in row["modes"].split(",")
+                and "reducer-smoke" in row["modes"]
                 and row["expect"] == "accept"
                 for row in rows
             ),
@@ -1497,15 +1658,14 @@ class FuzzRunnerTests(unittest.TestCase):
         )
 
     def test_pr_manifest_covers_type_spec_validation_gates_and_namespaces(self) -> None:
-        manifest = ROOT / "fuzz" / "manifests" / "pr.tsv"
-        with manifest.open(newline="", encoding="utf-8") as handle:
-            rows = list(csv.DictReader(handle, delimiter="\t"))
+        manifest = ROOT / "fuzz" / "manifests" / "pr.json"
+        rows = json.loads(manifest.read_text(encoding="utf-8"))["cases"]
 
         type_spec_rows = [row for row in rows if row["generator"] == "type-spec"]
         invalid_specs = {
-            Path(row["type_spec"]).name
+            Path(row.get("type_spec", "")).name
             for row in type_spec_rows
-            if "/invalid/" in row["type_spec"]
+            if "/invalid/" in row.get("type_spec", "")
         }
         self.assertEqual(
             {
@@ -1532,7 +1692,12 @@ class FuzzRunnerTests(unittest.TestCase):
             }.issubset(cases)
         )
         gate_shapes = {
-            (row["profile"], row["type_features"], bool(row["type_spec"]), row["expect"])
+            (
+                row["profile"],
+                ",".join(row.get("type_features", [])),
+                bool(row.get("type_spec")),
+                row["expect"],
+            )
             for row in type_spec_rows
             if Path(row["case"]).name == "probe.c"
         }
@@ -1545,9 +1710,9 @@ class FuzzRunnerTests(unittest.TestCase):
                 ("sysy2022", "aliases", False, "reject"),
             }.issubset(gate_shapes)
         )
-        differential_rows = [row for row in type_spec_rows if "differential" in row["modes"].split(",")]
+        differential_rows = [row for row in type_spec_rows if "differential" in row["modes"]]
         self.assertTrue(differential_rows)
-        self.assertTrue(all(row["reference_case"] for row in differential_rows))
+        self.assertTrue(all(row.get("reference_case") for row in differential_rows))
 
     def test_checked_in_weekly_manifest_fails_when_required_tools_are_missing(self) -> None:
         out = self.root / "out"
@@ -1555,7 +1720,7 @@ class FuzzRunnerTests(unittest.TestCase):
         result = self.run_fuzz(
             "run",
             "--manifest",
-            str(ROOT / "fuzz" / "manifests" / "weekly.tsv"),
+            str(ROOT / "fuzz" / "manifests" / "weekly.json"),
             "--out",
             str(out),
             "--compiler",
@@ -1582,7 +1747,10 @@ class FuzzRunnerTests(unittest.TestCase):
                 source = Path(sys.argv[1])
                 output = Path(sys.argv[sys.argv.index("-o") + 1])
                 text = source.read_text(encoding="utf-8")
-                if "case 1:" in text or "typedef int I" in text:
+                if "case 1:" in text:
+                    print("duplicate case value 1", file=sys.stderr)
+                    sys.exit(1)
+                if "typedef int I" in text:
                     print("synthetic compile failure", file=sys.stderr)
                     sys.exit(1)
                 output.write_text(text, encoding="utf-8")
@@ -1599,7 +1767,7 @@ class FuzzRunnerTests(unittest.TestCase):
         result = self.run_fuzz(
             "run",
             "--manifest",
-            str(ROOT / "fuzz" / "manifests" / "weekly.tsv"),
+            str(ROOT / "fuzz" / "manifests" / "weekly.json"),
             "--out",
             str(out),
             "--compiler",

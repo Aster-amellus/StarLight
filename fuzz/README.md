@@ -4,9 +4,9 @@ This directory contains the reproducible fuzzing protocol for the compiler.
 
 ## Layers
 
-- PR: `fuzz/manifests/pr.tsv` uses only checked-in corpus files. It is offline and deterministic.
-- Nightly: `fuzz/manifests/nightly.tsv` invokes Csmith and YARPGen. Missing tools are recorded as `SKIP`, and a required run fails. If an installed generator successfully produces an `expect=accept` differential case whose helper/header/multi-translation-unit shape cannot be passed to StarLight without changing semantics, the row is `FAIL unsupported-generator-shape`.
-- Weekly: `fuzz/manifests/weekly.tsv` enables the C-Reduce wrapper for failing cases. Missing `creduce` is recorded as `SKIP`, and a required run fails.
+- PR: `fuzz/manifests/pr.json` uses only checked-in corpus files. It is offline and deterministic.
+- Nightly: `fuzz/manifests/nightly.json` invokes Csmith and YARPGen. Missing tools are recorded as `SKIP`, and a required run fails. If an installed generator successfully produces an `expect=accept` differential case whose helper/header/multi-translation-unit shape cannot be passed to StarLight without changing semantics, the row is `FAIL unsupported-generator-shape`.
+- Weekly: `fuzz/manifests/weekly.json` enables the C-Reduce wrapper for failing cases. Missing `creduce` is recorded as `SKIP`, and a required run fails.
 - Type Spec: `generator=type-spec` is a deterministic corpus lane that uses the
   same compiler invocation, classification, artifact, and reducer machinery as
   every other source case. It does not run a second descriptor-only harness.
@@ -19,7 +19,20 @@ so reproductions do not depend on the manifest's original Type Spec path.
 
 ## Manifest paths and Type Specs
 
-`type_features`, `type_spec`, and `reference_case` are optional TSV columns.
+Manifests use strict JSON schema version 1. The only top-level fields are
+`schema_version`, `lane`, `requirements`, and `cases`; duplicate or unknown
+JSON fields are rejected. `requirements` fixes both a whole-lane minimum and
+named per-bucket `minimum_executed` values. Every case has a stable `id` and
+declared `bucket`. Feature sets, modes, and generator options are JSON arrays,
+so shell tokenization is never part of the manifest format.
+
+Accept cases must not declare a rejection. Reject cases must declare exactly
+one executable mode plus the precise `expected_mode` and `expected_class`.
+Crashes, verifier failures, timeouts, link/runtime failures, and miscompiles
+cannot be listed as expected rejections. An executed rejection with a different
+class fails instead of being accepted by a broad diagnostic allowlist.
+
+`type_features`, `type_spec`, and `reference_case` are optional case fields.
 `type_features` is passed as `--type-features`; `type_spec` is passed as
 `--type-spec`. Existing `case` and optional `reference_case` source paths keep
 their repository-root-relative meaning. A relative `type_spec` is resolved
@@ -42,9 +55,9 @@ checking a multi-megabyte fixture into the repository.
 ## Commands
 
 ```sh
-python3 scripts/fuzz-runner.py run --manifest fuzz/manifests/pr.tsv --out temp_result/fuzz-pr
-python3 scripts/fuzz-runner.py run --manifest fuzz/manifests/nightly.tsv --out temp_result/fuzz-nightly
-python3 scripts/fuzz-runner.py run --manifest fuzz/manifests/weekly.tsv --out temp_result/fuzz-weekly
+python3 scripts/fuzz-runner.py run --manifest fuzz/manifests/pr.json --out temp_result/fuzz-pr
+python3 scripts/fuzz-runner.py run --manifest fuzz/manifests/nightly.json --out temp_result/fuzz-nightly
+python3 scripts/fuzz-runner.py run --manifest fuzz/manifests/weekly.json --out temp_result/fuzz-weekly
 scripts/docker-fuzz.sh pr temp_result/docker-fuzz-pr
 ```
 
@@ -57,8 +70,10 @@ Result directories are no-clobber. Each run writes:
 
 - `summary.tsv`: source/configuration identity, raw Type Spec hash, expected
   outcome, stable expectation match, mode, status, class, and artifact path.
+- `coverage.json`: actual case and per-bucket execution counts checked against
+  the immutable minima declared by the manifest.
 - `toolchain.txt`: git, compiler, manifest, referenced Type Spec hashes, and
-  tool metadata.
+  the exact resolved path, binary hash, and reported version of every tool.
 - per-case artifacts: input, `case-metadata.txt`, snapshotted Type Spec,
   command lines, stdout, stderr, diffs, reference policy, and reducer
   predicates when applicable.

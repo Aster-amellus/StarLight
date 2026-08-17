@@ -4,11 +4,14 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -17,6 +20,8 @@ from typing import Sequence
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TIMEOUT = 20.0
+MANIFEST_SCHEMA_VERSION = 1
+MAX_MANIFEST_BYTES = 1024 * 1024
 PREFERRED_QEMU = Path("/usr/bin/qemu-riscv64")
 PREFERRED_YARPGEN = Path("/home/aster/yarpgen/build/yarpgen")
 EXPECTED_COMPILE_REJECT_CLASSES = frozenset(
@@ -28,6 +33,8 @@ EXPECTED_COMPILE_REJECT_CLASSES = frozenset(
     }
 )
 SUMMARY_FIELDS = [
+    "case_id",
+    "bucket",
     "seed",
     "generator",
     "profile",
@@ -36,6 +43,8 @@ SUMMARY_FIELDS = [
     "type_spec",
     "type_spec_sha256",
     "expect",
+    "expected_mode",
+    "expected_class",
     "expectation",
     "mode",
     "status",
@@ -52,6 +61,8 @@ class FuzzError(Exception):
 
 @dataclass(frozen=True)
 class ManifestCase:
+    case_id: str
+    bucket: str
     stage: str
     generator: str
     case: str
@@ -64,7 +75,36 @@ class ManifestCase:
     reference_case: str
     modes: tuple[str, ...]
     expect: str
+    expected_mode: str
+    expected_class: str
     options: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class BucketRequirement:
+    name: str
+    minimum_executed: int
+
+
+@dataclass(frozen=True)
+class ManifestRequirements:
+    minimum_cases: int
+    minimum_executed: int
+    buckets: tuple[BucketRequirement, ...]
+
+
+@dataclass(frozen=True)
+class FuzzManifest:
+    schema_version: int
+    lane: str
+    requirements: ManifestRequirements
+    cases: tuple[ManifestCase, ...]
+
+
+@dataclass(frozen=True)
+class CaseOutcome:
+    passed: bool
+    executed: bool
 
 
 @dataclass(frozen=True)
@@ -92,6 +132,36 @@ TOOL_CONFIGURATION = {
     "yarpgen": ("YARPGEN", PREFERRED_YARPGEN),
     "creduce": ("CREDUCE", None),
 }
+
+TOP_LEVEL_MANIFEST_FIELDS = frozenset({"schema_version", "lane", "requirements", "cases"})
+REQUIREMENT_FIELDS = frozenset({"minimum_cases", "minimum_executed", "buckets"})
+BUCKET_REQUIREMENT_FIELDS = frozenset({"name", "minimum_executed"})
+CASE_FIELDS = frozenset(
+    {
+        "id",
+        "bucket",
+        "generator",
+        "case",
+        "seed",
+        "profile",
+        "features",
+        "type_features",
+        "type_spec",
+        "reference_case",
+        "modes",
+        "expect",
+        "expected_mode",
+        "expected_class",
+        "options",
+    }
+)
+ACTION_MODES = frozenset({"hir", "mir", "ssa", "lir", "asm", "run", "differential", "o1-equivalence"})
+MODIFIER_MODES = frozenset({"verify-each", "reduce", "reducer-smoke"})
+MANIFEST_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}\Z")
+
+
+class DuplicateJsonField(ValueError):
+    pass
 
 
 def starlight_accepts_bundle(bundle: SourceBundle) -> bool:
@@ -123,6 +193,13 @@ def repo_path(value: str) -> Path:
     return path
 
 
+def repo_source_path(value: str) -> Path:
+    path = repo_path(value)
+    if not path.is_file():
+        raise FuzzError(f"source does not exist: {path}", "missing-source")
+    return path
+
+
 def manifest_relative_path(manifest: Path, value: str) -> Path:
     path = Path(value)
     if not path.is_absolute():
@@ -150,57 +227,324 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def tool_version(path: str) -> str:
+    try:
+        with tempfile.TemporaryDirectory(prefix="starlight-tool-version-") as temp:
+            completed = subprocess.run(
+                [path, "--version"],
+                cwd=temp,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=5.0,
+                check=False,
+            )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return f"unavailable:{type(error).__name__}"
+    lines = completed.stdout.decode("utf-8", errors="replace").splitlines()
+    first_line = next((line.strip() for line in lines if line.strip()), "")
+    normalized = first_line.replace("\t", " ")[:4096]
+    if completed.returncode != 0:
+        return f"exit-{completed.returncode}:{normalized}"
+    return normalized or "unknown"
+
+
 def refuse_existing_output(path: Path) -> None:
     if path.exists():
         raise FuzzError(f"refusing to overwrite existing result directory: {path}")
     path.mkdir(parents=True)
 
 
-def read_manifest(path: Path) -> list[ManifestCase]:
-    with path.open(newline="", encoding="utf-8") as handle:
-        reader = csv.DictReader(handle, delimiter="\t")
-        rows = []
-        for index, row in enumerate(reader, start=2):
-            stage = row.get("stage", "").strip()
-            generator = row.get("generator", "").strip()
-            if not stage or not generator:
-                raise FuzzError(f"invalid manifest row {index}: stage and generator are required")
-            modes = tuple(
-                item.strip()
-                for item in row.get("modes", "").split(",")
-                if item.strip()
+def json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise DuplicateJsonField(key)
+        result[key] = value
+    return result
+
+
+def require_object(value: object, context: str) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise FuzzError(f"{context} must be a JSON object", "invalid-manifest")
+    return value
+
+
+def reject_unknown_fields(value: dict[str, object], allowed: frozenset[str], context: str) -> None:
+    unknown = sorted(set(value) - allowed)
+    if unknown:
+        raise FuzzError(
+            f"{context} has unknown field(s): {', '.join(unknown)}",
+            "invalid-manifest",
+        )
+
+
+def require_string(value: dict[str, object], field: str, context: str, *, allow_empty: bool = False) -> str:
+    candidate = value.get(field)
+    if not isinstance(candidate, str) or (not allow_empty and not candidate):
+        suffix = "a string" if allow_empty else "a non-empty string"
+        raise FuzzError(f"{context}.{field} must be {suffix}", "invalid-manifest")
+    return candidate
+
+
+def optional_string(value: dict[str, object], field: str, context: str) -> str:
+    candidate = value.get(field, "")
+    if not isinstance(candidate, str):
+        raise FuzzError(f"{context}.{field} must be a string", "invalid-manifest")
+    return candidate
+
+
+def require_positive_integer(value: dict[str, object], field: str, context: str) -> int:
+    candidate = value.get(field)
+    if isinstance(candidate, bool) or not isinstance(candidate, int) or candidate < 1:
+        raise FuzzError(f"{context}.{field} must be a positive integer", "invalid-manifest")
+    return candidate
+
+
+def string_array(
+    value: dict[str, object],
+    field: str,
+    context: str,
+    *,
+    required: bool = False,
+    unique: bool = True,
+) -> tuple[str, ...]:
+    candidate = value.get(field)
+    if candidate is None and not required:
+        return ()
+    if not isinstance(candidate, list) or (required and not candidate):
+        suffix = "a non-empty array" if required else "an array"
+        raise FuzzError(f"{context}.{field} must be {suffix} of strings", "invalid-manifest")
+    result = []
+    for item in candidate:
+        if not isinstance(item, str) or not item:
+            raise FuzzError(
+                f"{context}.{field} must contain non-empty strings",
+                "invalid-manifest",
             )
-            if not modes:
-                raise FuzzError(f"invalid manifest row {index}: modes are required")
-            expect = (row.get("expect") or "accept").strip()
-            if expect not in {"accept", "reject"}:
-                raise FuzzError(
-                    f"invalid manifest row {index}: expect must be 'accept' or 'reject'"
-                )
-            type_spec_value = (row.get("type_spec") or "").strip()
-            options = tuple(shlex.split(row.get("options") or ""))
-            rows.append(
-                ManifestCase(
-                    stage=stage,
-                    generator=generator,
-                    case=row.get("case", "").strip(),
-                    seed=row.get("seed", "").strip(),
-                    profile=row.get("profile", "sysy2022").strip() or "sysy2022",
-                    features=row.get("features", "").strip(),
-                    type_features=(row.get("type_features") or "").strip(),
-                    type_spec=manifest_relative_path(path, type_spec_value)
-                    if type_spec_value
-                    else None,
-                    type_spec_sha256="",
-                    reference_case=(row.get("reference_case") or "").strip(),
-                    modes=modes,
-                    expect=expect,
-                    options=options,
-                )
+        result.append(item)
+    if unique and len(set(result)) != len(result):
+        raise FuzzError(f"{context}.{field} contains duplicates", "invalid-manifest")
+    return tuple(result)
+
+
+def parse_manifest_requirements(value: object) -> ManifestRequirements:
+    requirements = require_object(value, "manifest.requirements")
+    reject_unknown_fields(requirements, REQUIREMENT_FIELDS, "manifest.requirements")
+    minimum_cases = require_positive_integer(requirements, "minimum_cases", "manifest.requirements")
+    minimum_executed = require_positive_integer(
+        requirements,
+        "minimum_executed",
+        "manifest.requirements",
+    )
+    raw_buckets = requirements.get("buckets")
+    if not isinstance(raw_buckets, list) or not raw_buckets:
+        raise FuzzError(
+            "manifest.requirements.buckets must be a non-empty array",
+            "invalid-manifest",
+        )
+    buckets = []
+    names = set()
+    for index, raw_bucket in enumerate(raw_buckets):
+        context = f"manifest.requirements.buckets[{index}]"
+        bucket = require_object(raw_bucket, context)
+        reject_unknown_fields(bucket, BUCKET_REQUIREMENT_FIELDS, context)
+        name = require_string(bucket, "name", context)
+        if not MANIFEST_ID_PATTERN.fullmatch(name):
+            raise FuzzError(f"{context}.name is not a stable identifier", "invalid-manifest")
+        if name in names:
+            raise FuzzError(f"duplicate bucket requirement: {name}", "invalid-manifest")
+        names.add(name)
+        buckets.append(
+            BucketRequirement(
+                name=name,
+                minimum_executed=require_positive_integer(bucket, "minimum_executed", context),
             )
-    if not rows:
-        raise FuzzError("manifest contains no cases")
-    return rows
+        )
+    return ManifestRequirements(
+        minimum_cases=minimum_cases,
+        minimum_executed=minimum_executed,
+        buckets=tuple(buckets),
+    )
+
+
+def parse_manifest_case(
+    value: object,
+    *,
+    manifest: Path,
+    lane: str,
+    index: int,
+    declared_buckets: frozenset[str],
+) -> ManifestCase:
+    context = f"manifest.cases[{index}]"
+    raw = require_object(value, context)
+    reject_unknown_fields(raw, CASE_FIELDS, context)
+    case_id = require_string(raw, "id", context)
+    bucket = require_string(raw, "bucket", context)
+    generator = require_string(raw, "generator", context)
+    if not MANIFEST_ID_PATTERN.fullmatch(case_id):
+        raise FuzzError(f"{context}.id is not a stable identifier", "invalid-manifest")
+    if bucket not in declared_buckets:
+        raise FuzzError(f"{context}.bucket is not declared: {bucket}", "invalid-manifest")
+    generators = {
+        "pr": frozenset({"corpus", "type-spec"}),
+        "nightly": frozenset({"corpus", "manual", "csmith", "yarpgen"}),
+        "weekly": frozenset({"corpus", "manual", "csmith", "yarpgen"}),
+    }
+    if generator not in generators[lane]:
+        raise FuzzError(
+            f"{context}.generator {generator!r} is not valid for lane {lane!r}",
+            "invalid-manifest",
+        )
+    case_path = optional_string(raw, "case", context)
+    seed = optional_string(raw, "seed", context)
+    if generator in {"corpus", "manual", "type-spec"} and not case_path:
+        raise FuzzError(f"{context}.case is required for {generator}", "invalid-manifest")
+    if generator in {"csmith", "yarpgen"} and not seed:
+        raise FuzzError(f"{context}.seed is required for {generator}", "invalid-manifest")
+    profile = optional_string(raw, "profile", context) or "sysy2022"
+    if profile not in {"sysy2022", "common-c"}:
+        raise FuzzError(f"{context}.profile is unsupported: {profile}", "invalid-manifest")
+    features = string_array(raw, "features", context)
+    type_features = string_array(raw, "type_features", context)
+    modes = string_array(raw, "modes", context, required=True)
+    unknown_modes = sorted(set(modes) - ACTION_MODES - MODIFIER_MODES)
+    if unknown_modes:
+        raise FuzzError(
+            f"{context}.modes has unknown value(s): {', '.join(unknown_modes)}",
+            "invalid-manifest",
+        )
+    actionable = tuple(mode for mode in modes if mode in ACTION_MODES)
+    if not actionable:
+        raise FuzzError(f"{context}.modes has no executable mode", "invalid-manifest")
+    if "reduce" in modes and lane != "weekly":
+        raise FuzzError(f"{context}.modes can only reduce in the weekly lane", "invalid-manifest")
+    if "reducer-smoke" in modes and (lane != "weekly" or "reduce" not in modes):
+        raise FuzzError(
+            f"{context}.modes reducer-smoke requires weekly reduce",
+            "invalid-manifest",
+        )
+    expect = require_string(raw, "expect", context)
+    if expect not in {"accept", "reject"}:
+        raise FuzzError(f"{context}.expect must be 'accept' or 'reject'", "invalid-manifest")
+    expected_mode = optional_string(raw, "expected_mode", context)
+    expected_class = optional_string(raw, "expected_class", context)
+    if expect == "accept" and (expected_mode or expected_class):
+        raise FuzzError(
+            f"{context} accept case cannot declare expected_mode/expected_class",
+            "invalid-manifest",
+        )
+    if expect == "reject":
+        if not expected_mode or not expected_class:
+            raise FuzzError(
+                f"{context} reject case requires expected_mode and expected_class",
+                "invalid-manifest",
+            )
+        if expected_mode not in actionable:
+            raise FuzzError(f"{context}.expected_mode is not executable by the case", "invalid-manifest")
+        if len(actionable) != 1:
+            raise FuzzError(
+                f"{context} reject case must have exactly one executable mode",
+                "invalid-manifest",
+            )
+        if expected_class not in EXPECTED_COMPILE_REJECT_CLASSES:
+            raise FuzzError(
+                f"{context}.expected_class is not an admissible compile rejection",
+                "invalid-manifest",
+            )
+    type_spec_value = optional_string(raw, "type_spec", context)
+    reference_case = optional_string(raw, "reference_case", context)
+    return ManifestCase(
+        case_id=case_id,
+        bucket=bucket,
+        stage=lane,
+        generator=generator,
+        case=case_path,
+        seed=seed,
+        profile=profile,
+        features=",".join(features),
+        type_features=",".join(type_features),
+        type_spec=manifest_relative_path(manifest, type_spec_value) if type_spec_value else None,
+        type_spec_sha256="",
+        reference_case=reference_case,
+        modes=modes,
+        expect=expect,
+        expected_mode=expected_mode,
+        expected_class=expected_class,
+        options=string_array(raw, "options", context, unique=False),
+    )
+
+
+def read_manifest(path: Path) -> FuzzManifest:
+    try:
+        raw_bytes = path.read_bytes()
+    except OSError as error:
+        raise FuzzError(f"failed to read manifest {path}: {error}", "invalid-manifest") from error
+    if len(raw_bytes) > MAX_MANIFEST_BYTES:
+        raise FuzzError("manifest exceeds the 1 MiB input limit", "invalid-manifest")
+    try:
+        document = json.loads(raw_bytes.decode("utf-8"), object_pairs_hook=json_object)
+    except UnicodeDecodeError as error:
+        raise FuzzError("manifest is not valid UTF-8", "invalid-manifest") from error
+    except DuplicateJsonField as error:
+        raise FuzzError(f"manifest has duplicate JSON field: {error}", "invalid-manifest") from error
+    except json.JSONDecodeError as error:
+        raise FuzzError(f"failed to parse manifest JSON: {error}", "invalid-manifest") from error
+    root = require_object(document, "manifest")
+    reject_unknown_fields(root, TOP_LEVEL_MANIFEST_FIELDS, "manifest")
+    schema_version = root.get("schema_version")
+    if (
+        isinstance(schema_version, bool)
+        or not isinstance(schema_version, int)
+        or schema_version != MANIFEST_SCHEMA_VERSION
+    ):
+        raise FuzzError(
+            f"manifest.schema_version must be {MANIFEST_SCHEMA_VERSION}",
+            "invalid-manifest",
+        )
+    lane = require_string(root, "lane", "manifest")
+    if lane not in {"pr", "nightly", "weekly"}:
+        raise FuzzError(f"manifest.lane is unsupported: {lane}", "invalid-manifest")
+    requirements = parse_manifest_requirements(root.get("requirements"))
+    raw_cases = root.get("cases")
+    if not isinstance(raw_cases, list) or not raw_cases:
+        raise FuzzError("manifest.cases must be a non-empty array", "invalid-manifest")
+    declared_buckets = frozenset(bucket.name for bucket in requirements.buckets)
+    cases = tuple(
+        parse_manifest_case(
+            raw_case,
+            manifest=path,
+            lane=lane,
+            index=index,
+            declared_buckets=declared_buckets,
+        )
+        for index, raw_case in enumerate(raw_cases)
+    )
+    case_ids = [case.case_id for case in cases]
+    if len(set(case_ids)) != len(case_ids):
+        raise FuzzError("manifest case ids must be unique", "invalid-manifest")
+    if len(cases) < requirements.minimum_cases:
+        raise FuzzError(
+            "manifest case population is below requirements.minimum_cases",
+            "invalid-manifest",
+        )
+    if requirements.minimum_executed > len(cases):
+        raise FuzzError(
+            "manifest requirements.minimum_executed exceeds its case population",
+            "invalid-manifest",
+        )
+    for requirement in requirements.buckets:
+        population = sum(case.bucket == requirement.name for case in cases)
+        if requirement.minimum_executed > population:
+            raise FuzzError(
+                f"bucket {requirement.name} minimum exceeds its case population",
+                "invalid-manifest",
+            )
+    return FuzzManifest(
+        schema_version=MANIFEST_SCHEMA_VERSION,
+        lane=lane,
+        requirements=requirements,
+        cases=cases,
+    )
 
 
 def run_command(
@@ -465,9 +809,13 @@ def compile_mode(
     return result
 
 
-def expected_result(case: ManifestCase, result: CommandResult) -> tuple[str, str, str]:
+def expected_result(case: ManifestCase, mode: str, result: CommandResult) -> tuple[str, str, str]:
     if case.expect == "reject":
-        if result.status == "FAIL" and result.failure_class in EXPECTED_COMPILE_REJECT_CLASSES:
+        if (
+            mode == case.expected_mode
+            and result.status == "FAIL"
+            and result.failure_class == case.expected_class
+        ):
             return "PASS", result.failure_class, "expected-reject"
         if result.status == "FAIL":
             return "FAIL", result.failure_class, "unexpected-failure"
@@ -490,32 +838,41 @@ def run_pr_case(
     timeout: float,
     *,
     allow_skip: bool,
-) -> bool:
+) -> CaseOutcome:
     shutil.copy2(source, artifact / "input.c")
     passed = True
+    executed = True
+    ran_mode = False
     runnable = [mode for mode in case.modes if mode in {"hir", "mir", "ssa", "lir", "asm", "run"}]
     for mode in runnable:
+        ran_mode = True
         result = compile_mode(compiler, case, source, artifact, mode, optimize=False, timeout=timeout)
-        status, failure_class, expectation = expected_result(case, result)
+        status, failure_class, expectation = expected_result(case, mode, result)
         append_summary(
             summary,
             row_for(case, mode, status, failure_class, artifact, expectation),
         )
         if status == "FAIL" or (status == "SKIP" and not allow_skip):
             passed = False
+        if status == "SKIP":
+            executed = False
 
     if "differential" in case.modes:
+        ran_mode = True
         bundle = SourceBundle(primary=source, sources=(source,), include_dirs=())
         result = run_differential(compiler, case, bundle, artifact, timeout)
-        status, failure_class, expectation = expected_result(case, result)
+        status, failure_class, expectation = expected_result(case, "differential", result)
         append_summary(
             summary,
             row_for(case, "differential", status, failure_class, artifact, expectation),
         )
         if status == "FAIL" or (status == "SKIP" and not allow_skip):
             passed = False
+        if status == "SKIP":
+            executed = False
 
     if "o1-equivalence" in case.modes:
+        ran_mode = True
         o0_dir = artifact / "equiv.o0"
         o1_dir = artifact / "equiv.o1"
         o0_dir.mkdir()
@@ -539,7 +896,9 @@ def run_pr_case(
         )
         if status == "FAIL" or (status == "SKIP" and not allow_skip):
             passed = False
-    return passed
+        if status == "SKIP":
+            executed = False
+    return CaseOutcome(passed=passed, executed=executed and ran_mode)
 
 
 def row_for(
@@ -551,6 +910,8 @@ def row_for(
     expectation: str = "not-evaluated",
 ) -> dict[str, str]:
     return {
+        "case_id": case.case_id,
+        "bucket": case.bucket,
         "seed": case.seed,
         "generator": case.generator,
         "profile": case.profile,
@@ -559,6 +920,8 @@ def row_for(
         "type_spec": display_path(case.type_spec) if case.type_spec is not None else "",
         "type_spec_sha256": case.type_spec_sha256,
         "expect": case.expect,
+        "expected_mode": case.expected_mode,
+        "expected_class": case.expected_class,
         "expectation": expectation,
         "mode": mode,
         "status": status,
@@ -572,10 +935,14 @@ def row_for(
 def snapshot_case_configuration(case: ManifestCase, artifact: Path) -> ManifestCase:
     source_spec = case.type_spec
     metadata = [
+        f"case_id={case.case_id}",
+        f"bucket={case.bucket}",
         f"profile={case.profile}",
         f"common_c_features={case.features}",
         f"type_features={case.type_features}",
         f"expect={case.expect}",
+        f"expected_mode={case.expected_mode}",
+        f"expected_class={case.expected_class}",
         f"modes={','.join(case.modes)}",
         f"reference_case={case.reference_case}",
     ]
@@ -690,7 +1057,7 @@ def generate_case(case: ManifestCase, artifact: Path, timeout: float) -> tuple[S
         )
         return bundle, CommandResult("PASS", "none", 0, False)
     if case.generator in {"corpus", "manual"}:
-        source = repo_path(case.case or case.seed)
+        source = repo_source_path(case.case or case.seed)
         return SourceBundle(primary=source, sources=(source,), include_dirs=()), CommandResult("PASS", "none", 0, False)
     raise FuzzError(f"unsupported generator: {case.generator}")
 
@@ -795,14 +1162,14 @@ def run_nightly_or_weekly(
     *,
     reduce_failures: bool,
     allow_skip: bool,
-) -> bool:
+) -> CaseOutcome:
     bundle, generation = generate_case(case, artifact, timeout)
     if generation.status == "SKIP":
         append_summary(summary, row_for(case, "generate", "SKIP", generation.failure_class, artifact))
-        return allow_skip
+        return CaseOutcome(passed=allow_skip, executed=False)
     if generation.status != "PASS" or bundle is None:
         append_summary(summary, row_for(case, "generate", "FAIL", generation.failure_class, artifact))
-        return False
+        return CaseOutcome(passed=False, executed=False)
     shutil.copy2(bundle.primary, artifact / "input.c")
 
     is_reducer_smoke = "reducer-smoke" in case.modes
@@ -821,11 +1188,11 @@ def run_nightly_or_weekly(
         and case.generator in {"csmith", "yarpgen"}
     ):
         append_summary(summary, row_for(case, mode, "FAIL", result.failure_class, artifact))
-        return False
+        return CaseOutcome(passed=False, executed=False)
     if is_reducer_smoke:
         if result.status != "FAIL":
             append_summary(summary, row_for(case, "reducer-smoke", "FAIL", "missing-trigger", artifact))
-            return False
+            return CaseOutcome(passed=False, executed=False)
         write_text(
             artifact / "reducer-smoke-trigger.txt",
             f"mode={mode}\nclass={result.failure_class}\n",
@@ -834,16 +1201,19 @@ def run_nightly_or_weekly(
             reduce_result = run_reducer(compiler, case, bundle.primary, artifact, result.failure_class, timeout)
             if reduce_result.status == "PASS":
                 append_summary(summary, row_for(case, "reducer-smoke", "PASS", result.failure_class, artifact))
-                return True
+                return CaseOutcome(passed=True, executed=True)
             append_summary(
                 summary,
                 row_for(case, "reducer-smoke", reduce_result.status, reduce_result.failure_class, artifact),
             )
-            return reduce_result.status == "SKIP" and allow_skip
+            return CaseOutcome(
+                passed=reduce_result.status == "SKIP" and allow_skip,
+                executed=False,
+            )
         append_summary(summary, row_for(case, "reducer-smoke", "FAIL", "reducer-disabled", artifact))
-        return False
+        return CaseOutcome(passed=False, executed=False)
 
-    status, failure_class, expectation = expected_result(case, result)
+    status, failure_class, expectation = expected_result(case, mode, result)
     append_summary(
         summary,
         row_for(case, mode, status, failure_class, artifact, expectation),
@@ -851,7 +1221,10 @@ def run_nightly_or_weekly(
     if status == "FAIL" and reduce_failures and "reduce" in case.modes:
         reduce_result = run_reducer(compiler, case, bundle.primary, artifact, failure_class, timeout)
         append_summary(summary, row_for(case, "reduce", reduce_result.status, reduce_result.failure_class, artifact))
-    return status == "PASS" or (status == "SKIP" and allow_skip)
+    return CaseOutcome(
+        passed=status == "PASS" or (status == "SKIP" and allow_skip),
+        executed=status != "SKIP",
+    )
 
 
 def run_reducer(
@@ -906,23 +1279,66 @@ def run_reducer(
     return result
 
 
+def write_coverage(
+    out_root: Path,
+    manifest: FuzzManifest,
+    outcomes: Sequence[CaseOutcome],
+) -> bool:
+    executed_total = sum(outcome.executed for outcome in outcomes)
+    bucket_rows = []
+    requirements_met = executed_total >= manifest.requirements.minimum_executed
+    for requirement in manifest.requirements.buckets:
+        matching = [
+            outcome
+            for case, outcome in zip(manifest.cases, outcomes, strict=True)
+            if case.bucket == requirement.name
+        ]
+        executed = sum(outcome.executed for outcome in matching)
+        met = executed >= requirement.minimum_executed
+        requirements_met = requirements_met and met
+        bucket_rows.append(
+            {
+                "name": requirement.name,
+                "population": len(matching),
+                "executed": executed,
+                "minimum_executed": requirement.minimum_executed,
+                "requirement_met": met,
+            }
+        )
+    document = {
+        "schema_version": MANIFEST_SCHEMA_VERSION,
+        "lane": manifest.lane,
+        "population": len(manifest.cases),
+        "minimum_cases": manifest.requirements.minimum_cases,
+        "executed": executed_total,
+        "minimum_executed": manifest.requirements.minimum_executed,
+        "passed": sum(outcome.passed for outcome in outcomes),
+        "requirements_met": requirements_met,
+        "buckets": bucket_rows,
+    }
+    write_text(out_root / "coverage.json", json.dumps(document, indent=2, sort_keys=True) + "\n")
+    return requirements_met
+
+
 def write_toolchain(
     out_root: Path,
     compiler: Path,
     manifest: Path,
-    cases: Sequence[ManifestCase],
+    fuzz_manifest: FuzzManifest,
 ) -> None:
     lines = [
         f"git_head={git_value(['rev-parse', 'HEAD'])}",
         f"git_status_short={git_status_short()}",
         f"manifest={manifest.relative_to(ROOT).as_posix() if manifest.is_relative_to(ROOT) else manifest}",
         f"manifest_sha256={sha256_file(manifest)}",
+        f"manifest_schema_version={fuzz_manifest.schema_version}",
+        f"manifest_lane={fuzz_manifest.lane}",
         f"compiler_path={compiler}",
         f"compiler_sha256={sha256_file(compiler) if compiler.exists() else 'missing'}",
         f"python_version={sys.version.split()[0]}",
     ]
     type_specs = sorted(
-        {case.type_spec for case in cases if case.type_spec is not None},
+        {case.type_spec for case in fuzz_manifest.cases if case.type_spec is not None},
         key=lambda path: str(path),
     )
     lines.append(f"type_spec_count={len(type_specs)}")
@@ -936,6 +1352,9 @@ def write_toolchain(
         lines.append(f"{name}_path={path or 'missing'}")
         if path:
             lines.append(f"{name}_sha256={sha256_file(Path(path))}")
+            lines.append(f"{name}_version={tool_version(path)}")
+        else:
+            lines.append(f"{name}_version=missing")
     write_text(out_root / "toolchain.txt", "\n".join(lines) + "\n")
 
 
@@ -993,24 +1412,24 @@ def ensure_compiler(compiler_arg: str | None) -> Path:
 
 def run_manifest(args: argparse.Namespace) -> int:
     manifest = repo_path(args.manifest)
+    fuzz_manifest = read_manifest(manifest)
     out_root = repo_path(args.out)
     refuse_existing_output(out_root)
-    cases = read_manifest(manifest)
     compiler = ensure_compiler(args.compiler)
-    write_toolchain(out_root, compiler, manifest, cases)
+    write_toolchain(out_root, compiler, manifest, fuzz_manifest)
     summary = out_root / "summary.tsv"
     with summary.open("w", newline="", encoding="utf-8") as handle:
         csv.DictWriter(handle, fieldnames=SUMMARY_FIELDS, delimiter="\t").writeheader()
     failed = 0
-    for index, case in enumerate(cases, start=1):
-        case_name = Path(case.case or case.seed or f"case-{index}").stem
-        artifact = out_root / f"{index:04d}-{case.generator}-{case_name}"
+    outcomes = []
+    for index, case in enumerate(fuzz_manifest.cases, start=1):
+        artifact = out_root / f"{index:04d}-{case.generator}-{case.case_id}"
         artifact.mkdir()
         try:
             case = snapshot_case_configuration(case, artifact)
             if case.stage == "pr" and case.generator in {"corpus", "type-spec"}:
-                source = repo_path(case.case)
-                ok = run_pr_case(
+                source = repo_source_path(case.case)
+                outcome = run_pr_case(
                     compiler,
                     case,
                     source,
@@ -1020,7 +1439,7 @@ def run_manifest(args: argparse.Namespace) -> int:
                     allow_skip=args.allow_skip,
                 )
             elif case.stage in {"nightly", "weekly"}:
-                ok = run_nightly_or_weekly(
+                outcome = run_nightly_or_weekly(
                     compiler,
                     case,
                     artifact,
@@ -1037,10 +1456,12 @@ def run_manifest(args: argparse.Namespace) -> int:
                 summary,
                 row_for(case, "harness", "FAIL", error.failure_class, artifact),
             )
-            ok = False
-        if not ok:
+            outcome = CaseOutcome(passed=False, executed=False)
+        outcomes.append(outcome)
+        if not outcome.passed:
             failed += 1
-    return 1 if failed else 0
+    requirements_met = write_coverage(out_root, fuzz_manifest, outcomes)
+    return 1 if failed or (not requirements_met and not args.allow_skip) else 0
 
 
 def predicate(args: argparse.Namespace) -> int:
@@ -1051,6 +1472,8 @@ def predicate(args: argparse.Namespace) -> int:
     artifact.mkdir(parents=True, exist_ok=True)
     type_spec = Path(args.type_spec).resolve() if args.type_spec else None
     case = ManifestCase(
+        case_id="predicate",
+        bucket="predicate",
         stage="predicate",
         generator="manual",
         case=str(source),
@@ -1063,6 +1486,8 @@ def predicate(args: argparse.Namespace) -> int:
         reference_case=args.reference_case,
         modes=("run", "verify-each"),
         expect="accept",
+        expected_mode="",
+        expected_class="",
         options=(),
     )
     case = snapshot_case_configuration(case, artifact)

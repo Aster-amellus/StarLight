@@ -149,7 +149,7 @@ Compiler fuzzing uses checked-in PR corpus and manifest-driven nightly/weekly
 generator runs:
 
 ```sh
-python3 scripts/fuzz-runner.py run --manifest fuzz/manifests/pr.tsv --out temp_result/fuzz-pr
+python3 scripts/fuzz-runner.py run --manifest fuzz/manifests/pr.json --out temp_result/fuzz-pr
 scripts/docker-fuzz.sh pr temp_result/docker-fuzz-pr
 ```
 

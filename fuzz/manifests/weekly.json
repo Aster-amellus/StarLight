@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "lane": "weekly",
+  "requirements": {
+    "minimum_cases": 3,
+    "minimum_executed": 3,
+    "buckets": [
+      { "name": "generated", "minimum_executed": 1 },
+      { "name": "reducer", "minimum_executed": 2 }
+    ]
+  },
+  "cases": [
+    {
+      "id": "csmith-101-reduce",
+      "bucket": "generated",
+      "generator": "csmith",
+      "seed": "101",
+      "profile": "common-c",
+      "modes": ["run", "differential", "verify-each", "reduce"],
+      "expect": "accept",
+      "options": ["--no-volatiles", "--no-longlong", "--no-packed-struct", "--max-funcs", "4"]
+    },
+    {
+      "id": "duplicate-case-reject",
+      "bucket": "reducer",
+      "generator": "manual",
+      "case": "fuzz/corpus/edge/invalid_duplicate_case.c",
+      "profile": "common-c",
+      "modes": ["hir", "reduce"],
+      "expect": "reject",
+      "expected_mode": "hir",
+      "expected_class": "invalid-source"
+    },
+    {
+      "id": "deterministic-reducer-smoke",
+      "bucket": "reducer",
+      "generator": "manual",
+      "case": "fuzz/corpus/reducer-smoke/typedef_gate_failure.c",
+      "profile": "common-c",
+      "modes": ["hir", "reduce", "reducer-smoke"],
+      "expect": "accept"
+    }
+  ]
+}
