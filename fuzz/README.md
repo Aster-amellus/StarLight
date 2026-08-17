@@ -5,8 +5,8 @@ This directory contains the reproducible fuzzing protocol for the compiler.
 ## Layers
 
 - PR: `fuzz/manifests/pr.tsv` uses only checked-in corpus files. It is offline and deterministic.
-- Nightly: `fuzz/manifests/nightly.tsv` invokes Csmith and YARPGen when installed. Missing tools are recorded as `SKIP`. If an installed generator successfully produces an `expect=accept` differential case whose helper/header/multi-translation-unit shape cannot be passed to StarLight without changing semantics, the row is `FAIL unsupported-generator-shape` so nightly cannot go green with zero differential coverage.
-- Weekly: `fuzz/manifests/weekly.tsv` enables the C-Reduce wrapper for failing cases. Missing `creduce` is recorded as `SKIP`.
+- Nightly: `fuzz/manifests/nightly.tsv` invokes Csmith and YARPGen. Missing tools are recorded as `SKIP`, and a required run fails. If an installed generator successfully produces an `expect=accept` differential case whose helper/header/multi-translation-unit shape cannot be passed to StarLight without changing semantics, the row is `FAIL unsupported-generator-shape`.
+- Weekly: `fuzz/manifests/weekly.tsv` enables the C-Reduce wrapper for failing cases. Missing `creduce` is recorded as `SKIP`, and a required run fails.
 - Type Spec: `generator=type-spec` is a deterministic corpus lane that uses the
   same compiler invocation, classification, artifact, and reducer machinery as
   every other source case. It does not run a second descriptor-only harness.
@@ -48,6 +48,11 @@ python3 scripts/fuzz-runner.py run --manifest fuzz/manifests/weekly.tsv --out te
 scripts/docker-fuzz.sh pr temp_result/docker-fuzz-pr
 ```
 
+Runs are fail-closed by default: an empty manifest, a missing required tool, or
+any other `SKIP` row makes the command fail. For an explicitly optional local
+capability probe, add `--allow-skip`; the `SKIP` rows remain visible in
+`summary.tsv`. CI and release gates must not use this option.
+
 Result directories are no-clobber. Each run writes:
 
 - `summary.tsv`: source/configuration identity, raw Type Spec hash, expected
@@ -69,7 +74,9 @@ Result directories are no-clobber. Each run writes:
 - `verifier-fail`: `--verify-each` reported verifier failure.
 - `timeout`: command exceeded the configured timeout.
 - `miscompile`: references agreed but StarLight output differed.
-- `missing-tool`: an optional fuzz/reduction/runtime tool was unavailable.
+- `missing-tool`: a fuzz/reduction/runtime tool was unavailable. This fails a
+  required run; it is only non-blocking under the explicit local
+  `--allow-skip` mode.
 - `unsupported-generator-shape`: an installed generator produced a helper/header/multi-translation-unit program that the current StarLight one-file CLI adapter cannot preserve.
 
-Generated programs are not silently discarded. Every skip or failure is reflected in `summary.tsv`.
+Generated programs are not silently discarded. Every skip or failure is reflected in `summary.tsv`; default runs cannot succeed with skipped or zero cases.

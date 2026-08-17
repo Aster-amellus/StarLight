@@ -236,6 +236,8 @@ class FuzzRunnerTests(unittest.TestCase):
             env={
                 "STARLIGHT_GIT_HEAD": "0123456789abcdef0123456789abcdef01234567",
                 "STARLIGHT_GIT_STATUS_SHORT": "dirty",
+                "RISCV_GCC": str(self.tools / "riscv64-linux-gnu-gcc"),
+                "QEMU_RISCV64": str(self.tools / "qemu-riscv64"),
             },
         )
 
@@ -253,6 +255,25 @@ class FuzzRunnerTests(unittest.TestCase):
         toolchain = (out / "toolchain.txt").read_text(encoding="utf-8")
         self.assertIn("git_head=0123456789abcdef0123456789abcdef01234567\n", toolchain)
         self.assertIn("git_status_short=dirty\n", toolchain)
+        self.assertIn(f"riscv64-linux-gnu-gcc_path={(self.tools / 'riscv64-linux-gnu-gcc').resolve()}\n", toolchain)
+        self.assertIn(f"qemu-riscv64_path={(self.tools / 'qemu-riscv64').resolve()}\n", toolchain)
+
+    def test_empty_manifest_is_never_a_successful_run(self) -> None:
+        manifest = self.write_manifest([])
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+        )
+
+        self.assertEqual(2, result.returncode)
+        self.assertIn("manifest contains no cases", result.stderr)
 
     def test_type_spec_path_command_and_metadata_are_reproducible(self) -> None:
         source = self.write_case("configured.c", "int main(void){return 0;}\n")
@@ -433,7 +454,7 @@ class FuzzRunnerTests(unittest.TestCase):
         self.assertEqual("expected-reject", row["expectation"])
         self.assertEqual("invalid-type-spec", row["class"])
 
-    def test_type_spec_differential_without_plain_c_reference_is_skipped(self) -> None:
+    def test_type_spec_differential_without_plain_c_reference_fails_required_run(self) -> None:
         source = self.write_case("configured.c", "WORD main(void){return 0;}\n")
         self.write_case("aliases.json", '{"schema_version":1,"aliases":[]}\n')
         manifest = self.write_manifest(
@@ -462,7 +483,7 @@ class FuzzRunnerTests(unittest.TestCase):
             str(self.compiler),
         )
 
-        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(1, result.returncode, result.stderr)
         row = self.rows(out)[0]
         self.assertEqual("SKIP", row["status"])
         self.assertEqual("configured-source-no-reference", row["class"])
@@ -547,7 +568,7 @@ class FuzzRunnerTests(unittest.TestCase):
         self.assertEqual(2, result.returncode)
         self.assertIn("refusing to overwrite", result.stderr)
 
-    def test_missing_csmith_is_reported_as_skip_without_failure(self) -> None:
+    def test_missing_csmith_fails_required_run_and_can_be_explicitly_skipped(self) -> None:
         manifest = self.write_manifest(
             [
                 {
@@ -576,10 +597,26 @@ class FuzzRunnerTests(unittest.TestCase):
             env={"CSMITH": "definitely-missing-csmith"},
         )
 
-        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(1, result.returncode, result.stderr)
         rows = self.rows(out)
         self.assertEqual("SKIP", rows[0]["status"])
         self.assertEqual("missing-tool", rows[0]["class"])
+        self.assertIn("csmith_path=missing\n", (out / "toolchain.txt").read_text(encoding="utf-8"))
+
+        optional_out = self.root / "optional-out"
+        optional = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(optional_out),
+            "--compiler",
+            str(self.compiler),
+            "--allow-skip",
+            env={"CSMITH": "definitely-missing-csmith"},
+        )
+        self.assertEqual(0, optional.returncode, optional.stderr)
+        self.assertEqual("SKIP", self.rows(optional_out)[0]["status"])
 
     def test_csmith_missing_runtime_include_is_reported_as_missing_runtime(self) -> None:
         csmith = self.root / "fake-csmith.py"
@@ -591,6 +628,7 @@ class FuzzRunnerTests(unittest.TestCase):
                 from pathlib import Path
 
                 output = Path(sys.argv[sys.argv.index("--output") + 1])
+                Path("platform.info").write_text("isolated\\n", encoding="utf-8")
                 output.write_text('#include "csmith.h"\\nint main(void){return 0;}\\n', encoding="utf-8")
                 """
             ),
@@ -625,10 +663,13 @@ class FuzzRunnerTests(unittest.TestCase):
             env={"CSMITH": str(csmith), "CSMITH_INCLUDE": str(self.root / "missing-include")},
         )
 
-        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(1, result.returncode, result.stderr)
         rows = self.rows(out)
         self.assertEqual("SKIP", rows[0]["status"])
         self.assertEqual("missing-runtime", rows[0]["class"])
+        artifact = ROOT / rows[0]["artifact_dir"]
+        self.assertEqual("isolated\n", (artifact / "platform.info").read_text(encoding="utf-8"))
+        self.assertFalse((ROOT / "platform.info").exists())
 
     def test_yarpgen_adapter_preserves_multi_file_output_model(self) -> None:
         yarpgen = self.root / "fake-yarpgen.py"
@@ -1174,6 +1215,95 @@ class FuzzRunnerTests(unittest.TestCase):
         rows = self.rows(out)
         self.assertEqual(["invalid-ub-filter", "invalid-ub-filter"], [row["class"] for row in rows])
 
+    def test_differential_requires_both_reference_compilers(self) -> None:
+        self.write_fake_host_compilers()
+        source = self.write_case("requires-both.c", "int main(void){return 0;}\n")
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "nightly",
+                    "generator": "manual",
+                    "case": str(source),
+                    "profile": "common-c",
+                    "modes": "differential",
+                    "expect": "accept",
+                }
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+            env=self.tool_env({"HOST_CLANG": "definitely-missing-clang"}),
+        )
+
+        self.assertEqual(1, result.returncode, result.stderr)
+        row = self.rows(out)[0]
+        self.assertEqual("SKIP", row["status"])
+        self.assertEqual("missing-tool", row["class"])
+
+    def test_reference_comparison_preserves_non_utf8_bytes(self) -> None:
+        for name, byte in [("gcc", "ff"), ("clang", "fe")]:
+            tool = self.tools / name
+            tool.write_text(
+                textwrap.dedent(
+                    f"""\
+                    #!/usr/bin/env python3
+                    import sys
+                    from pathlib import Path
+
+                    output = Path(sys.argv[sys.argv.index("-o") + 1])
+                    output.write_text(
+                        "#!/usr/bin/env python3\\nimport sys\\nsys.stdout.buffer.write(bytes.fromhex('{byte}'))\\n",
+                        encoding="utf-8",
+                    )
+                    output.chmod(0o755)
+                    """
+                ),
+                encoding="utf-8",
+            )
+            tool.chmod(0o755)
+        source = self.write_case("raw-output.c", "int main(void){return 0;}\n")
+        manifest = self.write_manifest(
+            [
+                {
+                    "stage": "nightly",
+                    "generator": "manual",
+                    "case": str(source),
+                    "profile": "common-c",
+                    "modes": "differential",
+                    "expect": "accept",
+                }
+            ]
+        )
+        out = self.root / "out"
+
+        result = self.run_fuzz(
+            "run",
+            "--manifest",
+            str(manifest),
+            "--out",
+            str(out),
+            "--compiler",
+            str(self.compiler),
+            env=self.tool_env(),
+        )
+
+        self.assertEqual(1, result.returncode, result.stderr)
+        row = self.rows(out)[0]
+        self.assertEqual("invalid-ub-filter", row["class"])
+        artifact = ROOT / row["artifact_dir"]
+        diagnostic = (artifact / "reference.diff").read_text(encoding="utf-8")
+        self.assertIn("first_difference=0\n", diagnostic)
+        self.assertIn("left_hex=ff\n", diagnostic)
+        self.assertIn("right_hex=fe\n", diagnostic)
+
     def test_predicate_succeeds_only_when_failure_class_reproduces(self) -> None:
         source = self.write_case("verify.c", "VERIFY\n")
         artifact = self.root / "predicate-artifacts"
@@ -1419,7 +1549,7 @@ class FuzzRunnerTests(unittest.TestCase):
         self.assertTrue(differential_rows)
         self.assertTrue(all(row["reference_case"] for row in differential_rows))
 
-    def test_checked_in_weekly_manifest_succeeds_when_reducer_smoke_creduce_is_missing(self) -> None:
+    def test_checked_in_weekly_manifest_fails_when_required_tools_are_missing(self) -> None:
         out = self.root / "out"
 
         result = self.run_fuzz(
@@ -1433,7 +1563,7 @@ class FuzzRunnerTests(unittest.TestCase):
             env={"CSMITH": "definitely-missing-csmith", "CREDUCE": "definitely-missing-creduce"},
         )
 
-        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(1, result.returncode, result.stderr)
         rows = self.rows(out)
         reducer_rows = [row for row in rows if row["mode"] == "reducer-smoke"]
         self.assertEqual(1, len(reducer_rows))
@@ -1474,6 +1604,7 @@ class FuzzRunnerTests(unittest.TestCase):
             str(out),
             "--compiler",
             str(compiler),
+            "--allow-skip",
             env={"CSMITH": "definitely-missing-csmith", "CREDUCE": str(creduce)},
         )
 

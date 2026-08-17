@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import difflib
 import hashlib
 import os
 import shlex
@@ -18,6 +17,8 @@ from typing import Sequence
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TIMEOUT = 20.0
+PREFERRED_QEMU = Path("/usr/bin/qemu-riscv64")
+PREFERRED_YARPGEN = Path("/home/aster/yarpgen/build/yarpgen")
 EXPECTED_COMPILE_REJECT_CLASSES = frozenset(
     {
         "compile-fail",
@@ -82,8 +83,33 @@ class SourceBundle:
     runtime_include_required: bool = False
 
 
+TOOL_CONFIGURATION = {
+    "gcc": ("HOST_GCC", None),
+    "clang": ("HOST_CLANG", None),
+    "riscv64-linux-gnu-gcc": ("RISCV_GCC", None),
+    "qemu-riscv64": ("QEMU_RISCV64", PREFERRED_QEMU),
+    "csmith": ("CSMITH", None),
+    "yarpgen": ("YARPGEN", PREFERRED_YARPGEN),
+    "creduce": ("CREDUCE", None),
+}
+
+
 def starlight_accepts_bundle(bundle: SourceBundle) -> bool:
     return len(bundle.sources) == 1 and not bundle.include_dirs and not bundle.runtime_include_required
+
+
+def resolve_tool(name: str) -> str | None:
+    try:
+        environment, preferred = TOOL_CONFIGURATION[name]
+    except KeyError as error:
+        raise FuzzError(f"internal error: unknown tool {name}") from error
+    if environment in os.environ:
+        resolved = shutil.which(os.environ[environment])
+    elif preferred is not None and preferred.is_file():
+        resolved = shutil.which(str(preferred))
+    else:
+        resolved = shutil.which(name)
+    return str(Path(resolved).resolve()) if resolved is not None else None
 
 
 def repo_path(value: str) -> Path:
@@ -172,6 +198,8 @@ def read_manifest(path: Path) -> list[ManifestCase]:
                     options=options,
                 )
             )
+    if not rows:
+        raise FuzzError("manifest contains no cases")
     return rows
 
 
@@ -289,16 +317,13 @@ def compiler_args_for(case: ManifestCase, mode: str, source: Path, output: Path,
 
 
 def runtime_tools() -> tuple[str | None, str | None]:
-    qemu_default = "/usr/bin/qemu-riscv64" if Path("/usr/bin/qemu-riscv64").is_file() else "qemu-riscv64"
-    return shutil.which(os.environ.get("RISCV_GCC", "riscv64-linux-gnu-gcc")), shutil.which(
-        os.environ.get("QEMU_RISCV64", qemu_default)
-    )
+    return resolve_tool("riscv64-linux-gnu-gcc"), resolve_tool("qemu-riscv64")
 
 
 def run_executable(argv: Sequence[str], artifact: Path, name: str, timeout: float) -> CommandResult:
     result = run_command(
         argv,
-        cwd=ROOT,
+        cwd=artifact,
         stdout=artifact / f"{name}.stdout",
         stderr=artifact / f"{name}.stderr",
         timeout=timeout,
@@ -348,14 +373,26 @@ def link_and_run(asm: Path, artifact: Path, timeout: float) -> CommandResult:
 
 
 def compare_files(left: Path, right: Path, diff: Path) -> bool:
-    left_text = left.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
-    right_text = right.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
-    if left_text == right_text:
+    left_bytes = left.read_bytes()
+    right_bytes = right.read_bytes()
+    if left_bytes == right_bytes:
         write_text(diff, "")
         return True
-    diff.write_text(
-        "".join(difflib.unified_diff(left_text, right_text, fromfile=str(left), tofile=str(right))),
-        encoding="utf-8",
+    common_length = min(len(left_bytes), len(right_bytes))
+    first_difference = next(
+        (index for index in range(common_length) if left_bytes[index] != right_bytes[index]),
+        common_length,
+    )
+    window_start = max(0, first_difference - 8)
+    window_end = first_difference + 9
+    write_text(
+        diff,
+        "binary output mismatch\n"
+        f"left={left} bytes={len(left_bytes)} sha256={hashlib.sha256(left_bytes).hexdigest()}\n"
+        f"right={right} bytes={len(right_bytes)} sha256={hashlib.sha256(right_bytes).hexdigest()}\n"
+        f"first_difference={first_difference}\n"
+        f"left_hex={left_bytes[window_start:window_end].hex()}\n"
+        f"right_hex={right_bytes[window_start:window_end].hex()}\n",
     )
     return False
 
@@ -451,6 +488,8 @@ def run_pr_case(
     artifact: Path,
     summary: Path,
     timeout: float,
+    *,
+    allow_skip: bool,
 ) -> bool:
     shutil.copy2(source, artifact / "input.c")
     passed = True
@@ -462,7 +501,7 @@ def run_pr_case(
             summary,
             row_for(case, mode, status, failure_class, artifact, expectation),
         )
-        if status == "FAIL":
+        if status == "FAIL" or (status == "SKIP" and not allow_skip):
             passed = False
 
     if "differential" in case.modes:
@@ -473,7 +512,7 @@ def run_pr_case(
             summary,
             row_for(case, "differential", status, failure_class, artifact, expectation),
         )
-        if status == "FAIL":
+        if status == "FAIL" or (status == "SKIP" and not allow_skip):
             passed = False
 
     if "o1-equivalence" in case.modes:
@@ -498,7 +537,7 @@ def run_pr_case(
             summary,
             row_for(case, "o1-equivalence", status, failure_class, artifact, expectation),
         )
-        if status == "FAIL":
+        if status == "FAIL" or (status == "SKIP" and not allow_skip):
             passed = False
     return passed
 
@@ -569,18 +608,16 @@ def snapshot_case_configuration(case: ManifestCase, artifact: Path) -> ManifestC
 
 
 def csmith_include_dir() -> Path | None:
-    candidates = []
-    if os.environ.get("CSMITH_INCLUDE"):
-        candidates.append(Path(os.environ["CSMITH_INCLUDE"]))
-    if os.environ.get("CSMITH_HOME"):
-        candidates.append(Path(os.environ["CSMITH_HOME"]) / "include")
-    candidates.extend(
-        [
+    if "CSMITH_INCLUDE" in os.environ:
+        candidates = [Path(os.environ["CSMITH_INCLUDE"])]
+    elif "CSMITH_HOME" in os.environ:
+        candidates = [Path(os.environ["CSMITH_HOME"]) / "include"]
+    else:
+        candidates = [
             Path("/usr/include/csmith"),
             Path("/usr/local/include/csmith"),
             Path("/usr/local/include"),
         ]
-    )
     for candidate in candidates:
         if (candidate / "csmith.h").is_file():
             return candidate
@@ -601,7 +638,7 @@ def yarpgen_bundle(gen_dir: Path) -> SourceBundle | None:
 
 def generate_case(case: ManifestCase, artifact: Path, timeout: float) -> tuple[SourceBundle | None, CommandResult]:
     if case.generator == "csmith":
-        tool = shutil.which(os.environ.get("CSMITH", "csmith"))
+        tool = resolve_tool("csmith")
         if tool is None:
             return None, CommandResult("SKIP", "missing-tool", None, False)
         output = artifact / "generated.c"
@@ -609,7 +646,7 @@ def generate_case(case: ManifestCase, artifact: Path, timeout: float) -> tuple[S
         write_text(artifact / "generator.cmd", shlex.join(argv) + "\n")
         result = run_command(
             argv,
-            cwd=ROOT,
+            cwd=artifact,
             stdout=artifact / "generator.stdout",
             stderr=artifact / "generator.stderr",
             timeout=timeout,
@@ -627,7 +664,7 @@ def generate_case(case: ManifestCase, artifact: Path, timeout: float) -> tuple[S
             runtime_include_required=True,
         ), result
     if case.generator == "yarpgen":
-        tool = shutil.which(os.environ.get("YARPGEN", "yarpgen"))
+        tool = resolve_tool("yarpgen")
         if tool is None:
             return None, CommandResult("SKIP", "missing-tool", None, False)
         gen_dir = artifact / "yarpgen"
@@ -636,7 +673,7 @@ def generate_case(case: ManifestCase, artifact: Path, timeout: float) -> tuple[S
         write_text(artifact / "generator.cmd", shlex.join(argv) + "\n")
         result = run_command(
             argv,
-            cwd=ROOT,
+            cwd=artifact,
             stdout=artifact / "generator.stdout",
             stderr=artifact / "generator.stderr",
             timeout=timeout,
@@ -659,7 +696,7 @@ def generate_case(case: ManifestCase, artifact: Path, timeout: float) -> tuple[S
 
 
 def host_reference(bundle: SourceBundle, artifact: Path, compiler_name: str, timeout: float) -> CommandResult:
-    tool = shutil.which(compiler_name)
+    tool = resolve_tool(compiler_name)
     if tool is None:
         return CommandResult("SKIP", "missing-tool", None, False)
     exe = artifact / f"{compiler_name}.exe"
@@ -672,7 +709,7 @@ def host_reference(bundle: SourceBundle, artifact: Path, compiler_name: str, tim
     source_args = [str(source) for source in bundle.sources]
     compile_result = run_command(
         [tool, "-std=c11", "-w", *include_args, *source_args, "-o", str(exe)],
-        cwd=ROOT,
+        cwd=artifact,
         stdout=artifact / f"{compiler_name}.compile.stdout",
         stderr=artifact / f"{compiler_name}.compile.stderr",
         timeout=timeout,
@@ -730,7 +767,7 @@ def run_differential(
     star_dir.mkdir()
     gcc = host_reference(reference_bundle, gcc_dir, "gcc", timeout)
     clang = host_reference(reference_bundle, clang_dir, "clang", timeout)
-    if gcc.status == "SKIP" and clang.status == "SKIP":
+    if gcc.status == "SKIP" or clang.status == "SKIP":
         failure_class = "missing-runtime" if "missing-runtime" in {gcc.failure_class, clang.failure_class} else "missing-tool"
         return CommandResult("SKIP", failure_class, None, False)
     if gcc.status == "FAIL" or clang.status == "FAIL":
@@ -757,11 +794,12 @@ def run_nightly_or_weekly(
     timeout: float,
     *,
     reduce_failures: bool,
+    allow_skip: bool,
 ) -> bool:
     bundle, generation = generate_case(case, artifact, timeout)
     if generation.status == "SKIP":
         append_summary(summary, row_for(case, "generate", "SKIP", generation.failure_class, artifact))
-        return True
+        return allow_skip
     if generation.status != "PASS" or bundle is None:
         append_summary(summary, row_for(case, "generate", "FAIL", generation.failure_class, artifact))
         return False
@@ -801,7 +839,7 @@ def run_nightly_or_weekly(
                 summary,
                 row_for(case, "reducer-smoke", reduce_result.status, reduce_result.failure_class, artifact),
             )
-            return reduce_result.status == "SKIP"
+            return reduce_result.status == "SKIP" and allow_skip
         append_summary(summary, row_for(case, "reducer-smoke", "FAIL", "reducer-disabled", artifact))
         return False
 
@@ -813,7 +851,7 @@ def run_nightly_or_weekly(
     if status == "FAIL" and reduce_failures and "reduce" in case.modes:
         reduce_result = run_reducer(compiler, case, bundle.primary, artifact, failure_class, timeout)
         append_summary(summary, row_for(case, "reduce", reduce_result.status, reduce_result.failure_class, artifact))
-    return status != "FAIL"
+    return status == "PASS" or (status == "SKIP" and allow_skip)
 
 
 def run_reducer(
@@ -824,7 +862,7 @@ def run_reducer(
     failure_class: str,
     timeout: float,
 ) -> CommandResult:
-    creduce = shutil.which(os.environ.get("CREDUCE", "creduce"))
+    creduce = resolve_tool("creduce")
     if creduce is None:
         write_text(artifact / "creduce.stderr", "missing C-Reduce executable\n")
         return CommandResult("SKIP", "missing-tool", None, False)
@@ -858,7 +896,7 @@ def run_reducer(
     write_text(artifact / "predicate.txt", predicate.read_text(encoding="utf-8"))
     result = run_command(
         [creduce, str(predicate), str(reduced)],
-        cwd=ROOT,
+        cwd=artifact,
         stdout=artifact / "creduce.stdout",
         stderr=artifact / "creduce.stderr",
         timeout=timeout * 30,
@@ -893,8 +931,8 @@ def write_toolchain(
         lines.append(
             f"type_spec_{index}_sha256={sha256_file(type_spec) if type_spec.is_file() else 'missing'}"
         )
-    for name in ["gcc", "clang", "riscv64-linux-gnu-gcc", "qemu-riscv64", "csmith", "yarpgen", "creduce"]:
-        path = shutil.which(name)
+    for name in TOOL_CONFIGURATION:
+        path = resolve_tool(name)
         lines.append(f"{name}_path={path or 'missing'}")
         if path:
             lines.append(f"{name}_sha256={sha256_file(Path(path))}")
@@ -972,7 +1010,15 @@ def run_manifest(args: argparse.Namespace) -> int:
             case = snapshot_case_configuration(case, artifact)
             if case.stage == "pr" and case.generator in {"corpus", "type-spec"}:
                 source = repo_path(case.case)
-                ok = run_pr_case(compiler, case, source, artifact, summary, args.timeout)
+                ok = run_pr_case(
+                    compiler,
+                    case,
+                    source,
+                    artifact,
+                    summary,
+                    args.timeout,
+                    allow_skip=args.allow_skip,
+                )
             elif case.stage in {"nightly", "weekly"}:
                 ok = run_nightly_or_weekly(
                     compiler,
@@ -981,6 +1027,7 @@ def run_manifest(args: argparse.Namespace) -> int:
                     summary,
                     args.timeout,
                     reduce_failures=case.stage == "weekly",
+                    allow_skip=args.allow_skip,
                 )
             else:
                 raise FuzzError(f"unsupported manifest case: stage={case.stage} generator={case.generator}")
@@ -1049,6 +1096,11 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--out", required=True)
     run.add_argument("--compiler")
     run.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
+    run.add_argument(
+        "--allow-skip",
+        action="store_true",
+        help="allow explicitly reported SKIP rows for local capability probing",
+    )
     pred = sub.add_parser("predicate", help="run a stable reducer predicate")
     pred.add_argument("--input", required=True)
     pred.add_argument("--failure-class", required=True)
