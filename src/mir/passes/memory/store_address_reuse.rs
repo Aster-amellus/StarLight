@@ -1,9 +1,13 @@
+use std::collections::{BTreeSet, HashSet};
+
 use crate::error::CompileError;
 use crate::hir::ScalarType;
-use crate::mir::analysis::reaching_definition::ProgramPoint;
-use crate::mir::analysis::value_stability::{ValueStability, ValueStabilityAnalysis};
+use crate::mir::analysis::Cfg;
 use crate::mir::core::expr::{copy_local, operand_local};
-use crate::mir::core::visit::{CopyLoadKind, visit_rvalue_copy_loads, visit_rvalue_operands_mut};
+use crate::mir::core::visit::{
+    CopyLoadKind, function_contains_move, statement_defines_local, visit_rvalue_copy_loads,
+    visit_rvalue_operands_mut,
+};
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
 use crate::mir::passes::counters::PassCounters;
@@ -45,11 +49,14 @@ impl MirPass for ReuseUpdateStoreAddress {
         program: &mut MirProgram,
         ctx: &mut MirPassContext,
     ) -> Result<PreservedAnalyses, CompileError> {
-        FunctionPassDriver::new(self.info(), AnalysisUsage::value_stability()).run(
-            program,
-            ctx,
-            rewrite_function,
+        FunctionPassDriver::new(
+            self.info(),
+            AnalysisUsage {
+                cfg: true,
+                ..AnalysisUsage::none()
+            },
         )
+        .run(program, ctx, rewrite_function)
     }
 }
 
@@ -58,9 +65,10 @@ fn rewrite_function(
     analyses: &AnalysisSnapshot,
     counters: &mut PassCounters,
 ) -> Result<ChangeSet, CompileError> {
-    let stability = analyses.try_value_stability().ok_or_else(|| {
-        CompileError::new("internal error: store-address-reuse requires value stability")
-    })?;
+    if function_contains_move(function) {
+        return Ok(ChangeSet::none());
+    }
+    let reachable = reachable_blocks(function, analyses.cfg());
 
     // Discover every rewrite before mutating MIR so each query observes the
     // same function version as the cached analysis.
@@ -68,7 +76,11 @@ fn rewrite_function(
         .blocks
         .iter()
         .filter_map(|(block_id, block)| {
-            let updates = collect_block_candidates(function, block_id, block, stability);
+            let updates = if reachable.contains(&block_id) {
+                collect_block_candidates(block)
+            } else {
+                Vec::new()
+            };
             (!updates.is_empty()).then_some((block_id, updates))
         })
         .collect::<Vec<_>>();
@@ -91,19 +103,12 @@ fn rewrite_function(
     })
 }
 
-fn collect_block_candidates(
-    function: &MirFunction,
-    block_id: BasicBlockId,
-    block: &BasicBlock,
-    stability: &ValueStabilityAnalysis,
-) -> Vec<UpdateStore> {
+fn collect_block_candidates(block: &BasicBlock) -> Vec<UpdateStore> {
     let mut index = 0;
     let mut candidates = Vec::new();
 
     while index + 1 < block.statements.len() {
-        if let Some(update) =
-            update_store_pattern(function, block_id, &block.statements, index, stability)
-        {
+        if let Some(update) = update_store_pattern(&block.statements, index) {
             index = update.end.saturating_add(1);
             candidates.push(update);
             continue;
@@ -162,13 +167,7 @@ fn rewrite_block(
     Ok(())
 }
 
-fn update_store_pattern(
-    function: &MirFunction,
-    block_id: BasicBlockId,
-    statements: &[Statement],
-    start: usize,
-    stability: &ValueStabilityAnalysis,
-) -> Option<UpdateStore> {
+fn update_store_pattern(statements: &[Statement], start: usize) -> Option<UpdateStore> {
     let Statement::Assign {
         place: Place::Local(loaded_value),
         rvalue,
@@ -195,21 +194,8 @@ fn update_store_pattern(
                             usize::from(kind == CopyLoadKind::OperandCopy && candidate == place);
                         candidate == place
                     });
-                    let address = Operand::Copy(Box::new(place.clone()));
-                    let snapshot_point = ProgramPoint::before_statement(block_id, start);
                     if exact_copies == 1
-                        && stability
-                            .try_address_snapshot(function, &address, snapshot_point)
-                            .is_some_and(|snapshot| {
-                                matches!(
-                                    stability.address_unchanged_between(
-                                        function,
-                                        &snapshot,
-                                        ProgramPoint::before_statement(block_id, end),
-                                    ),
-                                    ValueStability::Stable(_)
-                                )
-                            })
+                        && address_is_unchanged_between(statements, place, start, end)
                     {
                         return Some(UpdateStore {
                             start,
@@ -239,6 +225,74 @@ fn update_store_pattern(
         current_value = *next_value;
     }
     None
+}
+
+fn reachable_blocks(function: &MirFunction, cfg: &Cfg) -> HashSet<BasicBlockId> {
+    let mut reachable = HashSet::new();
+    let mut worklist = vec![function.entry];
+    while let Some(block) = worklist.pop() {
+        if !reachable.insert(block) {
+            continue;
+        }
+        worklist.extend(cfg.successors(block).iter().copied());
+    }
+    reachable
+}
+
+fn address_is_unchanged_between(
+    statements: &[Statement],
+    place: &Place,
+    start: usize,
+    end: usize,
+) -> bool {
+    let Some(dependencies) = address_dependencies(place) else {
+        return false;
+    };
+    // PERF: The recognized update chain contains only local, side-effect-free
+    // assignments and is bounded to eight statements. Proving its address
+    // dependencies directly avoids building whole-function reaching-def,
+    // MemorySSA, and value-stability for a local fact (YARPGen seed 284:
+    // 3.0 s for one rewrite). Any memory-valued dependency remains rejected.
+    statements.get(start..end).is_some_and(|range| {
+        range.iter().all(|statement| {
+            dependencies
+                .iter()
+                .all(|local| !statement_defines_local(statement, *local))
+        })
+    })
+}
+
+fn address_dependencies(place: &Place) -> Option<BTreeSet<LocalId>> {
+    let mut dependencies = BTreeSet::new();
+    collect_place_address_dependencies(place, &mut dependencies)?;
+    Some(dependencies)
+}
+
+fn collect_place_address_dependencies(
+    place: &Place,
+    dependencies: &mut BTreeSet<LocalId>,
+) -> Option<()> {
+    match place {
+        Place::Local(_) | Place::Global(_) => Some(()),
+        Place::Deref(local) => {
+            dependencies.insert(*local);
+            Some(())
+        }
+        Place::Index { base, index, .. } | Place::PointerIndex { base, index, .. } => {
+            collect_place_address_dependencies(base, dependencies)?;
+            match index {
+                Operand::Const(_) => Some(()),
+                Operand::Copy(place) => {
+                    let Place::Local(local) = place.as_ref() else {
+                        return None;
+                    };
+                    dependencies.insert(*local);
+                    Some(())
+                }
+                Operand::Move(_) => None,
+            }
+        }
+    }
 }
 
 fn rvalue_local_use_count(rvalue: &Rvalue, local: LocalId) -> usize {

@@ -43,7 +43,7 @@ pub fn optimize_ssa_with_debug(
 pub(crate) fn deconstruct_lcssa(program: &mut MirSsaProgram) {
     for function in &mut program.functions {
         eliminate_trivial_phis_matching(function, |phi| phi.kind == MirSsaPhiKind::LoopExit);
-        simplify_cfg(function);
+        simplify_cfg_after_lcssa_deconstruction(function);
     }
 }
 
@@ -97,7 +97,7 @@ fn ssa_fixed_point_passes() -> Vec<Box<dyn MirSsaPass>> {
         ssa_function_pass("ssa-trivial-phi-elim", eliminate_trivial_phis),
         ssa_function_pass("ssa-sccp", sparse_conditional_constant_propagation),
         ssa_function_pass("ssa-inst-simplify", simplify_statements),
-        ssa_function_pass("ssa-simplify-cfg", simplify_cfg),
+        ssa_function_pass("ssa-simplify-cfg", simplify_cfg_preserving_lcssa),
         ssa_function_pass("ssa-global-cse", global_cse),
         ssa_function_pass("ssa-dce", eliminate_dead_code),
     ]
@@ -615,16 +615,54 @@ fn global_cse(function: &mut MirSsaFunction) -> bool {
     changed
 }
 
-fn simplify_cfg(function: &mut MirSsaFunction) -> bool {
-    let mut changed = fold_constant_branches(function);
+fn simplify_cfg_preserving_lcssa(function: &mut MirSsaFunction) -> bool {
+    simplify_cfg(function, true)
+}
+
+fn simplify_cfg_after_lcssa_deconstruction(function: &mut MirSsaFunction) -> bool {
+    simplify_cfg(function, false)
+}
+
+fn simplify_cfg(function: &mut MirSsaFunction, preserve_lcssa: bool) -> bool {
+    let mut changed = fold_constant_branches(function, preserve_lcssa);
     changed |= remove_unreachable_blocks(function);
+    if changed {
+        changed |= prune_phi_incomings_to_cfg(function);
+    }
     changed
 }
 
-fn fold_constant_branches(function: &mut MirSsaFunction) -> bool {
+fn prune_phi_incomings_to_cfg(function: &mut MirSsaFunction) -> bool {
+    let cfg = SsaCfg::new(function);
     let mut changed = false;
-    for (_, block) in function.blocks.iter_mut() {
-        let target = match &block.terminator {
+    for (block_id, block) in function.blocks.iter_mut() {
+        let predecessors = &cfg.predecessors()[block_id.raw() as usize];
+        for phi in &mut block.phis {
+            let old_len = phi.incomings.len();
+            phi.incomings
+                .retain(|incoming| predecessors.contains(&incoming.block));
+            changed |= phi.incomings.len() != old_len;
+        }
+    }
+    changed
+}
+
+fn fold_constant_branches(function: &mut MirSsaFunction, preserve_lcssa: bool) -> bool {
+    let mut changed = false;
+    // PERF: Keep the current loop memberships across accepted folds and rebuild
+    // them only after a candidate removes a real CFG successor. This bounds the
+    // guard to one dominator/loop analysis per structural branch fold.
+    let mut loop_memberships = preserve_lcssa.then(|| current_natural_loop_memberships(function));
+    let block_ids = function.blocks.ids().collect::<Vec<_>>();
+    for block_id in block_ids {
+        let Some(terminator) = function
+            .blocks
+            .get(block_id)
+            .map(|block| block.terminator.clone())
+        else {
+            continue;
+        };
+        let target = match &terminator {
             MirSsaTerminator::SwitchBool {
                 discr,
                 false_target,
@@ -668,11 +706,83 @@ fn fold_constant_branches(function: &mut MirSsaFunction) -> bool {
         };
 
         if let Some(target) = target {
-            block.terminator = MirSsaTerminator::Goto(target);
+            let removed_successors = removed_constant_branch_successors(&terminator, target);
+            if let Some(block) = function.blocks.get_mut(block_id) {
+                block.terminator = MirSsaTerminator::Goto(target);
+            }
+            if !removed_successors.is_empty() {
+                if let Some(before) = &mut loop_memberships {
+                    let after = current_natural_loop_memberships(function);
+                    // LCSSA was built and verified for every existing loop
+                    // membership. Edge deletion may remove such loops, but it must
+                    // not create a new membership by shrinking a natural loop or by
+                    // turning a multi-entry cycle into a natural loop. Either case
+                    // introduces exit-phi obligations that this CFG fold cannot
+                    // repair.
+                    if after
+                        .iter()
+                        .any(|next| !before.iter().any(|current| current == next))
+                    {
+                        if let Some(block) = function.blocks.get_mut(block_id) {
+                            block.terminator = terminator;
+                        }
+                        continue;
+                    }
+                    *before = after;
+                }
+            }
             changed = true;
         }
     }
     changed
+}
+
+fn current_natural_loop_memberships(function: &MirSsaFunction) -> Vec<SsaNaturalLoop> {
+    let cfg = SsaCfg::new(function);
+    let doms = SsaDominatorTree::new(function);
+    natural_loops(&cfg, &doms)
+}
+
+fn removed_constant_branch_successors(
+    terminator: &MirSsaTerminator,
+    target: MirSsaBlockId,
+) -> Vec<MirSsaBlockId> {
+    let mut successors = Vec::new();
+    match terminator {
+        MirSsaTerminator::SwitchBool {
+            false_target,
+            true_target,
+            ..
+        } => {
+            push_removed_successor(&mut successors, *false_target, target);
+            push_removed_successor(&mut successors, *true_target, target);
+        }
+        MirSsaTerminator::SwitchInt {
+            cases,
+            default_target,
+            ..
+        } => {
+            push_removed_successor(&mut successors, *default_target, target);
+            for case in cases {
+                push_removed_successor(&mut successors, case.target, target);
+            }
+        }
+        MirSsaTerminator::Goto(_)
+        | MirSsaTerminator::Call { .. }
+        | MirSsaTerminator::Return(_)
+        | MirSsaTerminator::Unreachable => {}
+    }
+    successors
+}
+
+fn push_removed_successor(
+    successors: &mut Vec<MirSsaBlockId>,
+    successor: MirSsaBlockId,
+    retained: MirSsaBlockId,
+) {
+    if successor != retained && !successors.contains(&successor) {
+        successors.push(successor);
+    }
 }
 
 fn remove_unreachable_blocks(function: &mut MirSsaFunction) -> bool {

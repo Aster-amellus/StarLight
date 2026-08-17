@@ -41,11 +41,9 @@ pub enum MachineAllocationError {
 }
 
 #[derive(Debug, Clone)]
-struct AssignedInterval {
+struct AssignedSegment {
     vreg: MachineVRegId,
-    start: SlotIndex,
     end: SlotIndex,
-    segments: Vec<MachineLiveSegment>,
 }
 
 #[derive(Debug, Clone)]
@@ -53,7 +51,7 @@ pub struct MachineAllocationMatrix<'a> {
     target: Rv64GcTarget,
     liveness: &'a MachineLiveIntervals,
     assigned_by_vreg: BTreeMap<u32, PhysReg>,
-    assigned_by_reg: BTreeMap<&'static str, Vec<AssignedInterval>>,
+    assigned_by_reg: BTreeMap<&'static str, BTreeMap<SlotIndex, AssignedSegment>>,
 }
 
 impl<'a> MachineAllocationMatrix<'a> {
@@ -84,30 +82,31 @@ impl<'a> MachineAllocationMatrix<'a> {
             .intervals
             .get(&vreg.raw())
             .ok_or(MachineAllocationError::MissingInterval(vreg))?;
+        if interval.segments.is_empty() {
+            return Err(MachineAllocationError::MissingInterval(vreg));
+        }
         if let Some(interference) = self.check_interval(interval, reg) {
             return Err(MachineAllocationError::Interference(interference));
         }
         self.unassign(vreg);
         self.assigned_by_vreg.insert(vreg.raw(), reg);
-        let Some((start, end)) = interval_span(&interval.segments) else {
-            return Err(MachineAllocationError::MissingInterval(vreg));
-        };
         let assigned = self.assigned_by_reg.entry(reg.name()).or_default();
-        let entry = AssignedInterval {
-            vreg,
-            start,
-            end,
-            segments: interval.segments.clone(),
-        };
-        let insert_at = assigned.partition_point(|assigned| assigned.start <= start);
-        assigned.insert(insert_at, entry);
+        for segment in &interval.segments {
+            assigned.insert(
+                segment.start,
+                AssignedSegment {
+                    vreg,
+                    end: segment.end,
+                },
+            );
+        }
         Ok(())
     }
 
     pub fn unassign(&mut self, vreg: MachineVRegId) -> Option<PhysReg> {
         let reg = self.assigned_by_vreg.remove(&vreg.raw())?;
         if let Some(assigned) = self.assigned_by_reg.get_mut(reg.name()) {
-            assigned.retain(|entry| entry.vreg != vreg);
+            assigned.retain(|_, entry| entry.vreg != vreg);
             if assigned.is_empty() {
                 self.assigned_by_reg.remove(reg.name());
             }
@@ -116,7 +115,7 @@ impl<'a> MachineAllocationMatrix<'a> {
     }
 
     pub fn can_assign(&self, interval: &MachineLiveInterval, reg: PhysReg) -> bool {
-        self.check_interval(interval, reg).is_none()
+        !interval.segments.is_empty() && self.check_interval(interval, reg).is_none()
     }
 
     pub fn check_interval(
@@ -182,27 +181,29 @@ impl<'a> MachineAllocationMatrix<'a> {
             if let Some(interference) = self.check_fixed_interference(*segment, reg) {
                 result.push(interference);
             }
-            for assigned in self
-                .assigned_by_reg
-                .get(reg.name())
-                .into_iter()
-                .flatten()
-                .filter(|assigned| assigned.vreg != interval.vreg)
-            {
-                if assigned.start > segment.end {
-                    break;
-                }
-                if assigned.end < segment.start || segment.end < assigned.start {
-                    continue;
-                }
-                for assigned_segment in &assigned.segments {
-                    if segments_overlap(*segment, *assigned_segment) {
-                        result.push(MachineAllocationInterference::AssignedVReg {
-                            reg,
-                            vreg: assigned.vreg,
-                            segment: *assigned_segment,
-                        });
-                    }
+            let Some(assigned) = self.assigned_by_reg.get(reg.name()) else {
+                continue;
+            };
+            // PERF: Segments assigned to one physical register never overlap.
+            // Start at the sole predecessor that can cross the query start,
+            // then visit only segments beginning inside the query. This keeps
+            // GreedyRA queries proportional to real interference instead of
+            // rescanning every earlier interval (YARPGen seed 284: 18k vregs).
+            let first = assigned
+                .range(..=segment.start)
+                .next_back()
+                .map_or(segment.start, |(start, _)| *start);
+            for (start, assigned) in assigned.range(first..=segment.end) {
+                let assigned_segment = MachineLiveSegment {
+                    start: *start,
+                    end: assigned.end,
+                };
+                if assigned.vreg != interval.vreg && segments_overlap(*segment, assigned_segment) {
+                    result.push(MachineAllocationInterference::AssignedVReg {
+                        reg,
+                        vreg: assigned.vreg,
+                        segment: assigned_segment,
+                    });
                 }
             }
         }
@@ -233,36 +234,137 @@ impl<'a> MachineAllocationMatrix<'a> {
         segment: MachineLiveSegment,
         reg: PhysReg,
     ) -> Option<MachineAllocationInterference> {
-        for assigned in self.assigned_by_reg.get(reg.name()).into_iter().flatten() {
-            if assigned.vreg == vreg {
-                continue;
-            }
-            if assigned.start > segment.end {
-                break;
-            }
-            if assigned.end < segment.start || segment.end < assigned.start {
-                continue;
-            }
-            for assigned_segment in &assigned.segments {
-                if segments_overlap(segment, *assigned_segment) {
-                    return Some(MachineAllocationInterference::AssignedVReg {
-                        reg,
-                        vreg: assigned.vreg,
-                        segment: *assigned_segment,
-                    });
-                }
+        let assigned = self.assigned_by_reg.get(reg.name())?;
+        let first = assigned
+            .range(..=segment.start)
+            .next_back()
+            .map_or(segment.start, |(start, _)| *start);
+        for (start, assigned) in assigned.range(first..=segment.end) {
+            let assigned_segment = MachineLiveSegment {
+                start: *start,
+                end: assigned.end,
+            };
+            if assigned.vreg != vreg && segments_overlap(segment, assigned_segment) {
+                return Some(MachineAllocationInterference::AssignedVReg {
+                    reg,
+                    vreg: assigned.vreg,
+                    segment: assigned_segment,
+                });
             }
         }
         None
     }
 }
 
-fn interval_span(segments: &[MachineLiveSegment]) -> Option<(SlotIndex, SlotIndex)> {
-    let first = segments.first()?;
-    let last = segments.last()?;
-    Some((first.start, last.end))
-}
-
 fn segments_overlap(lhs: MachineLiveSegment, rhs: MachineLiveSegment) -> bool {
     lhs.start <= rhs.end && rhs.start <= lhs.end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codegen::riscv::machine::target::{A0, A1};
+    use crate::codegen::riscv::machine::{MachineRegBank, VectorLmul};
+
+    fn segment(start: usize, end: usize) -> MachineLiveSegment {
+        let block = super::super::MachineBlockId::from_raw(0);
+        MachineLiveSegment {
+            start: SlotIndex::early(block, start),
+            end: SlotIndex::late(block, end),
+        }
+    }
+
+    fn interval(raw: u32, segments: Vec<MachineLiveSegment>) -> MachineLiveInterval {
+        MachineLiveInterval {
+            vreg: MachineVRegId::from_raw(raw),
+            class: RegClass::Int,
+            bank: MachineRegBank::Scalar,
+            vector_lmul: None::<VectorLmul>,
+            segments,
+            uses: Vec::new(),
+            defs: Vec::new(),
+            crosses_call: false,
+        }
+    }
+
+    fn liveness(intervals: Vec<MachineLiveInterval>) -> MachineLiveIntervals {
+        MachineLiveIntervals {
+            block_liveness: BTreeMap::new(),
+            intervals: intervals
+                .into_iter()
+                .map(|interval| (interval.vreg.raw(), interval))
+                .collect(),
+            fixed_uses: BTreeMap::new(),
+            fixed_defs: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn segment_index_finds_predecessor_and_in_range_interferences() {
+        let assigned0 = interval(0, vec![segment(0, 2)]);
+        let assigned1 = interval(1, vec![segment(4, 6)]);
+        let assigned2 = interval(2, vec![segment(8, 10)]);
+        let query = interval(3, vec![segment(1, 9)]);
+        let liveness = liveness(vec![
+            assigned0.clone(),
+            assigned1.clone(),
+            assigned2.clone(),
+            query.clone(),
+        ]);
+        let mut matrix = MachineAllocationMatrix::new(Rv64GcTarget::default(), &liveness);
+
+        assert!(matrix.assign(assigned0.vreg, A0).is_ok());
+        assert!(matrix.assign(assigned1.vreg, A0).is_ok());
+        assert!(matrix.assign(assigned2.vreg, A0).is_ok());
+        let interfering = matrix
+            .interferences(&query, A0)
+            .into_iter()
+            .filter_map(|interference| match interference {
+                MachineAllocationInterference::AssignedVReg { vreg, .. } => Some(vreg.raw()),
+                MachineAllocationInterference::FixedUse { .. }
+                | MachineAllocationInterference::FixedDef { .. }
+                | MachineAllocationInterference::ReservedReg { .. }
+                | MachineAllocationInterference::WrongClass { .. }
+                | MachineAllocationInterference::CallerSavedAcrossCall { .. } => None,
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(interfering, vec![0, 1, 2]);
+        assert!(!matrix.can_assign(&query, A0));
+    }
+
+    #[test]
+    fn segment_index_preserves_holes_and_reassignment() {
+        let gapped = interval(0, vec![segment(0, 2), segment(8, 10)]);
+        let in_hole = interval(1, vec![segment(3, 7)]);
+        let overlaps_tail = interval(2, vec![segment(7, 8)]);
+        let liveness = liveness(vec![gapped.clone(), in_hole.clone(), overlaps_tail.clone()]);
+        let mut matrix = MachineAllocationMatrix::new(Rv64GcTarget::default(), &liveness);
+
+        assert!(matrix.assign(gapped.vreg, A0).is_ok());
+        assert!(matrix.can_assign(&in_hole, A0));
+        assert!(!matrix.can_assign(&overlaps_tail, A0));
+        assert_eq!(matrix.unassign(gapped.vreg), Some(A0));
+        assert!(matrix.can_assign(&overlaps_tail, A0));
+
+        assert!(matrix.assign(gapped.vreg, A0).is_ok());
+        assert!(matrix.assign(gapped.vreg, A1).is_ok());
+        assert!(matrix.can_assign(&overlaps_tail, A0));
+        assert!(!matrix.can_assign(&overlaps_tail, A1));
+    }
+
+    #[test]
+    fn segment_index_rejects_empty_intervals_without_mutating_assignments() {
+        let empty = interval(0, Vec::new());
+        let liveness = liveness(vec![empty.clone()]);
+        let mut matrix = MachineAllocationMatrix::new(Rv64GcTarget::default(), &liveness);
+
+        assert!(!matrix.can_assign(&empty, A0));
+        assert_eq!(
+            matrix.assign(empty.vreg, A0),
+            Err(MachineAllocationError::MissingInterval(empty.vreg))
+        );
+        assert_eq!(matrix.assignment_count(), 0);
+        assert_eq!(matrix.assigned_reg(empty.vreg), None);
+    }
 }

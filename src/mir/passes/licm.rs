@@ -6,10 +6,10 @@ use crate::mir::analysis::alias::AliasFacts;
 use crate::mir::analysis::memory_effects::RegionMemoryEffects;
 use crate::mir::analysis::{Cfg, DominatorTree, NaturalLoop};
 use crate::mir::core::expr::{address_taken_plain_locals, binary_operation_is_total};
-use crate::mir::core::loop_facts::{LoopValueContract, loop_local_def_counts};
+use crate::mir::core::loop_facts::loop_local_def_counts;
 use crate::mir::core::loop_shape::LoopSimplifyForm;
 use crate::mir::core::visit::{
-    rvalue_contains_move, statement_reads_local, terminator_reads_local,
+    rvalue_contains_move, visit_statement_use_locals, visit_terminator_use_locals,
 };
 use crate::mir::pass_manager::{MirPassContext, PreservedAnalyses};
 use crate::mir::passes::MirPass;
@@ -26,14 +26,67 @@ pub struct LoopInvariantCodeMotion;
 
 struct HoistContext<'a> {
     def_counts: &'a HashMap<LocalId, usize>,
-    loop_blocks: &'a HashSet<BasicBlockId>,
-    values: &'a LoopValueContract,
+    uses: &'a LoopUseIndex,
     doms: &'a DominatorTree,
     exit_successors: &'a [BasicBlockId],
     latch: BasicBlockId,
     alias: &'a AliasFacts,
     memory_effects: &'a RegionMemoryEffects,
     address_taken: &'a HashSet<LocalId>,
+}
+
+#[derive(Clone, Copy)]
+struct LoopUse {
+    block: BasicBlockId,
+    statement_index: Option<usize>,
+}
+
+struct LoopUseIndex {
+    inside: HashMap<LocalId, Vec<LoopUse>>,
+    outside: HashSet<LocalId>,
+}
+
+impl LoopUseIndex {
+    fn new(function: &MirFunction, loop_blocks: &HashSet<BasicBlockId>) -> Self {
+        let mut inside = HashMap::<LocalId, Vec<LoopUse>>::new();
+        let mut outside = HashSet::new();
+        for (block_id, block) in function.blocks.iter() {
+            if loop_blocks.contains(&block_id) {
+                for (statement_index, statement) in block.statements.iter().enumerate() {
+                    visit_statement_use_locals(statement, &mut |local| {
+                        inside.entry(local).or_default().push(LoopUse {
+                            block: block_id,
+                            statement_index: Some(statement_index),
+                        });
+                    });
+                }
+                visit_terminator_use_locals(&block.terminator, &mut |local| {
+                    inside.entry(local).or_default().push(LoopUse {
+                        block: block_id,
+                        statement_index: None,
+                    });
+                });
+            } else {
+                for statement in &block.statements {
+                    visit_statement_use_locals(statement, &mut |local| {
+                        outside.insert(local);
+                    });
+                }
+                visit_terminator_use_locals(&block.terminator, &mut |local| {
+                    outside.insert(local);
+                });
+            }
+        }
+        Self { inside, outside }
+    }
+
+    fn uses_inside(&self, local: LocalId) -> &[LoopUse] {
+        self.inside.get(&local).map_or(&[], Vec::as_slice)
+    }
+
+    fn is_used_outside(&self, local: LocalId) -> bool {
+        self.outside.contains(&local)
+    }
 }
 
 impl MirPass for LoopInvariantCodeMotion {
@@ -66,6 +119,7 @@ fn optimize_function(
     counters: &mut PassCounters,
 ) -> Result<ChangeSet, CompileError> {
     let mut hoisted = 0usize;
+    let address_taken = address_taken_plain_locals(function);
     for natural_loop in &analyses.loops().loops {
         hoisted += hoist_loop(
             function,
@@ -73,6 +127,7 @@ fn optimize_function(
             analyses.dom(),
             natural_loop,
             analyses.alias(),
+            &address_taken,
         )?;
     }
     counters.add("hoisted_statements", hoisted);
@@ -89,6 +144,7 @@ fn hoist_loop(
     doms: &DominatorTree,
     natural_loop: &NaturalLoop,
     alias: &AliasFacts,
+    address_taken: &HashSet<LocalId>,
 ) -> Result<usize, CompileError> {
     let Some(form) = LoopSimplifyForm::analyze(function, cfg, natural_loop) else {
         return Ok(0);
@@ -96,20 +152,24 @@ fn hoist_loop(
 
     let loop_blocks = form.region().blocks();
     let def_counts = loop_local_def_counts(function, loop_blocks)?;
-    let values = LoopValueContract::analyze(function, cfg, &form)?;
+    // PERF: Index each use once per loop. The previous candidate-by-candidate
+    // scan and whole-function liveness rebuild made LICM
+    // O(loops * function + candidates * loop), reaching 15.9 s on YARPGen
+    // seed 284. Rebuilding this index per loop preserves the freshness needed
+    // after an earlier loop moves statements while making candidate queries
+    // proportional only to that local's uses.
+    let uses = LoopUseIndex::new(function, loop_blocks);
     let memory_effects = RegionMemoryEffects::analyze(function, alias, loop_blocks.iter().copied())
         .ok_or_else(|| CompileError::new("internal error: invalid LICM loop block"))?;
-    let address_unstable = address_taken_plain_locals(function);
     let hoist_context = HoistContext {
         def_counts: &def_counts,
-        loop_blocks,
-        values: &values,
+        uses: &uses,
         doms,
         exit_successors: form.dedicated_exits(),
         latch: form.latch(),
         alias,
         memory_effects: &memory_effects,
-        address_taken: &address_unstable,
+        address_taken,
     };
     let mut by_block = HashMap::<BasicBlockId, Vec<usize>>::new();
     let mut hoisted = Vec::new();
@@ -181,19 +241,18 @@ fn is_hoistable_statement(
     if context.def_counts.get(dst).copied().unwrap_or(0) != 1 {
         return false;
     }
-    if !definition_dominates_loop_uses(function, *dst, block_id, statement_index, context) {
+    if !definition_dominates_loop_uses(*dst, block_id, statement_index, context) {
         return false;
     }
     let block_dominates_exits = context
         .exit_successors
         .iter()
         .all(|exit| context.doms.dominates(block_id, *exit));
-    let crosses_boundary = context.values.is_address_exposed(*dst)
-        || context
-            .values
-            .outputs()
-            .iter()
-            .any(|output| output.local() == *dst);
+    // Any use outside the loop is a conservative live-out proof. It may reject
+    // a value that is redefined before that use, but never turns a non-dominating
+    // definition into a legal speculative hoist.
+    let crosses_boundary =
+        context.address_taken.contains(dst) || context.uses.is_used_outside(*dst);
     if crosses_boundary && !block_dominates_exits {
         return false;
     }
@@ -215,40 +274,19 @@ fn is_hoistable_statement(
 }
 
 fn definition_dominates_loop_uses(
-    function: &MirFunction,
     dst: LocalId,
     block_id: BasicBlockId,
     statement_index: usize,
     context: &HoistContext<'_>,
 ) -> bool {
-    context.loop_blocks.iter().all(|use_block_id| {
-        let Some(block) = function.blocks.get(*use_block_id) else {
-            return true;
-        };
-        let statements_are_dominated =
-            block
-                .statements
-                .iter()
-                .enumerate()
-                .all(|(use_statement_index, statement)| {
-                    !statement_reads_local(statement, dst)
-                        || definition_dominates_use(
-                            block_id,
-                            statement_index,
-                            *use_block_id,
-                            Some(use_statement_index),
-                            context.doms,
-                        )
-                });
-        statements_are_dominated
-            && (!terminator_reads_local(&block.terminator, dst)
-                || definition_dominates_use(
-                    block_id,
-                    statement_index,
-                    *use_block_id,
-                    None,
-                    context.doms,
-                ))
+    context.uses.uses_inside(dst).iter().all(|use_site| {
+        definition_dominates_use(
+            block_id,
+            statement_index,
+            use_site.block,
+            use_site.statement_index,
+            context.doms,
+        )
     })
 }
 

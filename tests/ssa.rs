@@ -4,12 +4,12 @@ use starlight_compiler::hir::{
 };
 use starlight_compiler::mir::ssa::{
     MAX_SSA_OPT_ROUNDS, MirSsaBlockId, MirSsaOperand, MirSsaPassDebugOptions, MirSsaPhiKind,
-    MirSsaRvalue, MirSsaStatement, MirSsaTerminator, build_ssa as build_ssa_program, dump_ssa,
-    optimize_ssa, optimize_ssa_with_debug, verify_mir_ssa_lcssa, verify_mir_ssa_program,
+    MirSsaProgram, MirSsaRvalue, MirSsaStatement, MirSsaTerminator, build_ssa as build_ssa_program,
+    dump_ssa, optimize_ssa, optimize_ssa_with_debug, verify_mir_ssa_lcssa, verify_mir_ssa_program,
 };
 use starlight_compiler::mir::{
     BasicBlock, BasicBlockId, LocalDecl, LocalKind, MirFunction, MirGlobal, MirProgram, MirType,
-    Operand, Place, Rvalue, Statement, Terminator,
+    Operand, Place, Rvalue, Statement, SwitchIntCase, Terminator,
 };
 use starlight_compiler::{
     CompileOptions, CompilerDebugOptions, build_ssa, build_ssa_with_debug,
@@ -630,6 +630,329 @@ fn optimized_ssa_sccp_preserves_phi_incoming_definition() {
     ) {
         panic!("{err}");
     }
+}
+
+#[test]
+fn optimized_ssa_prunes_phi_incoming_when_constant_fold_removes_live_edge() {
+    let mut locals = Arena::new();
+    let first = locals.push(LocalDecl {
+        name: Some("first".to_string()),
+        ty: MirType::I32,
+        object: None,
+        kind: LocalKind::Param,
+    });
+    let second = locals.push(LocalDecl {
+        name: Some("second".to_string()),
+        ty: MirType::I32,
+        object: None,
+        kind: LocalKind::Param,
+    });
+    let merged = locals.push(LocalDecl {
+        name: Some("merged".to_string()),
+        ty: MirType::I32,
+        object: None,
+        kind: LocalKind::Source,
+    });
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(merged),
+            rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(first)))),
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Const(ConstValue::I32(1)),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(merged),
+            rvalue: Rvalue::Use(Operand::Copy(Box::new(Place::Local(second)))),
+        }],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(merged))))),
+    });
+    let mut program = match build_ssa_program(&MirProgram {
+        symbols: SymbolTable::new(),
+        globals: Vec::new(),
+        functions: vec![MirFunction {
+            symbol: SymbolId::from_raw(0),
+            sig: FunctionSig {
+                params: vec![
+                    ParamSig::scalar(HirType::I32),
+                    ParamSig::scalar(HirType::I32),
+                ],
+                ret: HirType::I32,
+            },
+            locals,
+            blocks,
+            entry: BasicBlockId::from_raw(0),
+        }],
+    }) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+
+    if let Err(err) = optimize_ssa_with_debug(
+        &mut program,
+        MirSsaPassDebugOptions {
+            verify_each: true,
+            ..MirSsaPassDebugOptions::default()
+        },
+    ) {
+        panic!("{err}");
+    }
+    if let Err(err) = verify_mir_ssa_lcssa(&program) {
+        panic!("{err}");
+    }
+    let dump = dump_ssa(&program);
+    assert!(!dump.contains("switch"), "{dump}");
+    assert!(!dump.contains(" = phi "), "{dump}");
+}
+
+fn build_loop_shrink_ssa(exit_terminator: Terminator) -> MirSsaProgram {
+    let mut locals = Arena::new();
+    let take_alternate = locals.push(LocalDecl {
+        name: Some("take_alternate".to_string()),
+        ty: MirType::I32,
+        object: None,
+        kind: LocalKind::Param,
+    });
+    let result = locals.push(LocalDecl {
+        name: Some("result".to_string()),
+        ty: MirType::I32,
+        object: None,
+        kind: LocalKind::Param,
+    });
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Const(ConstValue::I32(1)),
+            false_target: BasicBlockId::from_raw(8),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(result),
+            rvalue: Rvalue::Binary {
+                op: starlight_compiler::mir::MirBinaryOp::Add,
+                lhs: Operand::Copy(Box::new(Place::Local(result))),
+                rhs: Operand::Const(ConstValue::I32(1)),
+                ty: ScalarType::I32,
+            },
+        }],
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(take_alternate))),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(5),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: exit_terminator,
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(6)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(6)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Goto(BasicBlockId::from_raw(2)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(result))))),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(Operand::Const(ConstValue::I32(0)))),
+    });
+    match build_ssa_program(&MirProgram {
+        symbols: SymbolTable::new(),
+        globals: Vec::new(),
+        functions: vec![MirFunction {
+            symbol: SymbolId::from_raw(0),
+            sig: FunctionSig {
+                params: vec![
+                    ParamSig::scalar(HirType::I32),
+                    ParamSig::scalar(HirType::I32),
+                ],
+                ret: HirType::I32,
+            },
+            locals,
+            blocks,
+            entry: BasicBlockId::from_raw(0),
+        }],
+    }) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    }
+}
+
+#[test]
+fn optimized_ssa_does_not_fold_branch_that_shrinks_live_loop() {
+    let cases = [
+        (
+            "bool",
+            Terminator::SwitchBool {
+                discr: Operand::Const(ConstValue::I32(1)),
+                false_target: BasicBlockId::from_raw(4),
+                true_target: BasicBlockId::from_raw(7),
+            },
+        ),
+        (
+            "int",
+            Terminator::SwitchInt {
+                discr: Operand::Const(ConstValue::I32(7)),
+                cases: vec![SwitchIntCase {
+                    value: 7,
+                    target: BasicBlockId::from_raw(7),
+                }],
+                default_target: BasicBlockId::from_raw(4),
+            },
+        ),
+    ];
+
+    for (kind, exit_terminator) in cases {
+        let mut program = build_loop_shrink_ssa(exit_terminator);
+        if let Err(err) = optimize_ssa_with_debug(
+            &mut program,
+            MirSsaPassDebugOptions {
+                verify_each: true,
+                ..MirSsaPassDebugOptions::default()
+            },
+        ) {
+            panic!("{kind}: {err}");
+        }
+        if let Err(err) = verify_mir_ssa_lcssa(&program) {
+            panic!("{kind}: {err}");
+        }
+        let dump = dump_ssa(&program);
+        let constant_switches = program.functions[0]
+            .blocks
+            .iter()
+            .filter(|(_, block)| {
+                matches!(
+                    block.terminator,
+                    MirSsaTerminator::SwitchBool {
+                        discr: MirSsaOperand::Const(_),
+                        ..
+                    } | MirSsaTerminator::SwitchInt {
+                        discr: MirSsaOperand::Const(_),
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(constant_switches, 1, "{kind}: {dump}");
+        assert!(
+            program.functions[0]
+                .blocks
+                .iter()
+                .flat_map(|(_, block)| &block.phis)
+                .any(|phi| phi.kind == MirSsaPhiKind::LoopExit),
+            "{kind}: {dump}"
+        );
+    }
+}
+
+#[test]
+fn optimized_ssa_does_not_create_natural_loop_without_exit_phi() {
+    let mut locals = Arena::new();
+    let keep_looping = locals.push(LocalDecl {
+        name: Some("keep_looping".to_string()),
+        ty: MirType::I32,
+        object: None,
+        kind: LocalKind::Param,
+    });
+    let result = locals.push(LocalDecl {
+        name: Some("result".to_string()),
+        ty: MirType::I32,
+        object: None,
+        kind: LocalKind::Param,
+    });
+    let mut blocks = Arena::new();
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Const(ConstValue::I32(1)),
+            false_target: BasicBlockId::from_raw(2),
+            true_target: BasicBlockId::from_raw(1),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::SwitchBool {
+            discr: Operand::Copy(Box::new(Place::Local(keep_looping))),
+            false_target: BasicBlockId::from_raw(3),
+            true_target: BasicBlockId::from_raw(2),
+        },
+    });
+    blocks.push(BasicBlock {
+        statements: vec![Statement::Assign {
+            place: Place::Local(result),
+            rvalue: Rvalue::Binary {
+                op: starlight_compiler::mir::MirBinaryOp::Add,
+                lhs: Operand::Copy(Box::new(Place::Local(result))),
+                rhs: Operand::Const(ConstValue::I32(1)),
+                ty: ScalarType::I32,
+            },
+        }],
+        terminator: Terminator::Goto(BasicBlockId::from_raw(1)),
+    });
+    blocks.push(BasicBlock {
+        statements: Vec::new(),
+        terminator: Terminator::Return(Some(Operand::Copy(Box::new(Place::Local(result))))),
+    });
+    let mut program = match build_ssa_program(&MirProgram {
+        symbols: SymbolTable::new(),
+        globals: Vec::new(),
+        functions: vec![MirFunction {
+            symbol: SymbolId::from_raw(0),
+            sig: FunctionSig {
+                params: vec![
+                    ParamSig::scalar(HirType::I32),
+                    ParamSig::scalar(HirType::I32),
+                ],
+                ret: HirType::I32,
+            },
+            locals,
+            blocks,
+            entry: BasicBlockId::from_raw(0),
+        }],
+    }) {
+        Ok(program) => program,
+        Err(err) => panic!("{err}"),
+    };
+
+    if let Err(err) = optimize_ssa_with_debug(
+        &mut program,
+        MirSsaPassDebugOptions {
+            verify_each: true,
+            ..MirSsaPassDebugOptions::default()
+        },
+    ) {
+        panic!("{err}");
+    }
+    if let Err(err) = verify_mir_ssa_lcssa(&program) {
+        panic!("{err}");
+    }
+    let dump = dump_ssa(&program);
+    assert!(dump.contains("switch i32:1"), "{dump}");
 }
 
 #[test]

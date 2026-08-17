@@ -1,12 +1,12 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::mir::MirType;
 
 use super::cfg::MachineCfgFacts;
 use super::liveness::{
-    MachineInstLocation as InstLocation, MachineRegisterPressure,
+    MachineInstLocation as InstLocation, MachineLiveIntervals, MachineRegisterPressure,
     MachineVRegSummary as VRegSummary, analyze_machine_liveness, block_register_pressure,
-    peak_register_pressure, summarize_machine_vregs as summarize_vregs,
+    summarize_machine_vregs as summarize_vregs,
 };
 use super::loop_info::{MachineLoopInfo, MachineNaturalLoop};
 use super::opcode::OperandRole;
@@ -772,7 +772,7 @@ pub(crate) fn hoist_machine_simple_loop_constants(
     stats
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ConstantMaterializationClass {
     immediate: i64,
     ty: Option<MirType>,
@@ -783,6 +783,17 @@ struct NaturalLoopConstantCandidate {
     location: InstLocation,
     destination: MachineVRegId,
     instruction: MachineInst,
+}
+
+struct NaturalLoopConstantClass {
+    candidates: Vec<NaturalLoopConstantCandidate>,
+}
+
+struct NaturalLoopConstantPlan {
+    score: (usize, u32),
+    preheader: MachineBlockId,
+    natural: MachineNaturalLoop,
+    candidates: Vec<NaturalLoopConstantCandidate>,
 }
 
 /// Extends constant LICM to natural loops whose CFG is not the legacy
@@ -808,7 +819,7 @@ pub(crate) fn hoist_machine_natural_loop_constants(
     };
     let natural_loops = loop_info.loops().to_vec();
     let mut summaries = None::<BTreeMap<u32, VRegSummary>>;
-    let mut best_candidate = None::<((usize, u32), MachineFunction, usize)>;
+    let mut plans = Vec::<NaturalLoopConstantPlan>::new();
 
     for natural in natural_loops {
         if natural_loop_uses_legacy_shape(function, loop_info.cfg(), &natural) {
@@ -826,14 +837,11 @@ pub(crate) fn hoist_machine_natural_loop_constants(
             stats.rejected_preheader += count_natural_loop_constants(function, &natural);
             continue;
         };
-        let classes = natural_loop_constant_classes(function, &natural)
-            .into_iter()
-            .map(|class| {
-                let count = count_constant_class(function, &natural, class);
-                (class, count)
-            })
-            .collect::<Vec<_>>();
-        let candidate_count = classes.iter().map(|(_, count)| *count).sum::<usize>();
+        let classes = natural_loop_constant_classes(function, &natural);
+        let candidate_count = classes
+            .iter()
+            .map(|class| class.candidates.len())
+            .sum::<usize>();
         stats.candidates_seen += candidate_count;
         if candidate_count == 0 {
             continue;
@@ -856,19 +864,18 @@ pub(crate) fn hoist_machine_natural_loop_constants(
             stats.rejected_preheader += candidate_count;
             continue;
         }
-        let mut original_pressure = None;
-        for (class, class_count) in classes {
+        for class in classes {
+            let class_count = class.candidates.len();
             if class_count < 2 {
                 stats.rejected_unprofitable += class_count;
                 continue;
             }
             let summaries = summaries.get_or_insert_with(|| summarize_vregs(function));
             let candidates = legal_natural_loop_constants(
-                function,
                 loop_info.cfg(),
                 &natural,
-                class,
-                &summaries,
+                class.candidates,
+                summaries,
                 &mut stats,
             );
             if candidates.is_empty() {
@@ -883,57 +890,86 @@ pub(crate) fn hoist_machine_natural_loop_constants(
                 stats.rejected_unprofitable += candidates.len();
                 continue;
             }
-            let original_pressure = *original_pressure
-                .get_or_insert_with(|| natural_loop_pressure(function, preheader, &natural));
-            let mut candidate_function = function.clone();
-            if !apply_natural_loop_constant_class(
-                &mut candidate_function,
-                preheader,
-                &natural,
-                &candidates,
-            ) {
-                stats.rejected_preheader += candidates.len();
-                continue;
-            }
-            let candidate_pressure =
-                natural_loop_pressure(&candidate_function, preheader, &natural);
-            let pressure_limit = INT_ALLOCATABLE_GREEDY
-                .len()
-                .saturating_sub(INT_PRESSURE_RESERVE);
-            let raises_unreserved_integer_pressure = candidate_pressure.int > original_pressure.int
-                && candidate_pressure.int > pressure_limit;
-            if raises_unreserved_integer_pressure
-                || candidate_pressure.float > original_pressure.float
-            {
-                stats.rejected_pressure += candidates.len();
-                continue;
-            }
-
-            // PERF: One canonical preheader materialization replaces every
-            // same-typed copy in the loop. The local pressure check bounds the
-            // extended range. Admit at most one such range per function and
-            // prefer the class with the most loop-local copies; this bounds
-            // global interference while retaining the largest dynamic CSE
-            // opportunity. The pipeline's scheduled GreedyRA A/B gate remains
-            // authoritative for spills, saves, and frame growth.
             let score = (candidates.len(), natural.nesting_depth);
-            if best_candidate
-                .as_ref()
-                .is_none_or(|(best_score, _, _)| score > *best_score)
-            {
-                best_candidate = Some((
-                    score,
-                    candidate_function,
-                    candidates.len().saturating_sub(1),
-                ));
-            }
+            plans.push(NaturalLoopConstantPlan {
+                score,
+                preheader,
+                natural: natural.clone(),
+                candidates,
+            });
         }
     }
 
-    if let Some((_, candidate_function, eliminated)) = best_candidate {
+    // PERF: At most one class can be committed, so pressure-testing every
+    // legal class cloned the whole function and rebuilt global liveness for no
+    // effect. YARPGen seed 284 spent 14.1 s here for 1,069 materializations.
+    // Stable score order is equivalent to the previous max-selection rule:
+    // test the most profitable class first and stop at the first admissible
+    // plan, retaining encounter order for equal scores.
+    plans.sort_by_key(|plan| std::cmp::Reverse(plan.score));
+    let original_liveness = (!plans.is_empty()).then(|| analyze_machine_liveness(function));
+    let vreg_classes = (!plans.is_empty()).then(|| scalar_vreg_classes(function));
+    let mut original_pressures = BTreeMap::<u32, MachineRegisterPressure>::new();
+    for (plan_index, plan) in plans.iter().enumerate() {
+        let Some(liveness) = original_liveness.as_ref() else {
+            break;
+        };
+        let Some(classes) = vreg_classes.as_ref() else {
+            break;
+        };
+        let original_pressure = *original_pressures
+            .entry(plan.natural.header.raw())
+            .or_insert_with(|| {
+                natural_loop_pressure_with_liveness(
+                    function,
+                    plan.preheader,
+                    &plan.natural,
+                    liveness,
+                    classes,
+                )
+            });
+        let mut candidate_function = function.clone();
+        if !apply_natural_loop_constant_class(
+            &mut candidate_function,
+            plan.preheader,
+            &plan.natural,
+            &plan.candidates,
+        ) {
+            stats.rejected_preheader += plan.candidates.len();
+            continue;
+        }
+        let candidate_liveness = analyze_machine_liveness(&candidate_function);
+        let candidate_pressure = natural_loop_pressure_with_liveness(
+            &candidate_function,
+            plan.preheader,
+            &plan.natural,
+            &candidate_liveness,
+            classes,
+        );
+        let pressure_limit = INT_ALLOCATABLE_GREEDY
+            .len()
+            .saturating_sub(INT_PRESSURE_RESERVE);
+        let raises_unreserved_integer_pressure = candidate_pressure.int > original_pressure.int
+            && candidate_pressure.int > pressure_limit;
+        if raises_unreserved_integer_pressure || candidate_pressure.float > original_pressure.float
+        {
+            stats.rejected_pressure += plan.candidates.len();
+            continue;
+        }
+
+        // One canonical preheader materialization replaces every same-typed
+        // copy in the loop. Lower-ranked legal plans are intentionally left in
+        // place because the one-range-per-function profitability bound has
+        // already selected a strictly better or earlier-equal opportunity.
+        stats.rejected_unprofitable += plans[plan_index + 1..]
+            .iter()
+            .map(|remaining| remaining.candidates.len())
+            .sum::<usize>();
+        let eliminated = plan.candidates.len().saturating_sub(1);
         *function = candidate_function;
         stats.constants_hoisted = 1;
         stats.constant_materializations_eliminated = eliminated;
+        break;
     }
 
     stats
@@ -988,13 +1024,14 @@ fn count_natural_loop_constants(function: &MachineFunction, natural: &MachineNat
 fn natural_loop_constant_classes(
     function: &MachineFunction,
     natural: &MachineNaturalLoop,
-) -> Vec<ConstantMaterializationClass> {
-    let mut classes = Vec::new();
+) -> Vec<NaturalLoopConstantClass> {
+    let mut class_indices = HashMap::<ConstantMaterializationClass, usize>::new();
+    let mut classes = Vec::<NaturalLoopConstantClass>::new();
     for block in &natural.blocks {
         let Some(data) = function.blocks.get(*block) else {
             continue;
         };
-        for inst in &data.insts {
+        for (index, inst) in data.insts.iter().enumerate() {
             let Some((destination, immediate)) =
                 large_integer_materialization_value(function, inst)
             else {
@@ -1007,99 +1044,71 @@ fn natural_loop_constant_classes(
                 immediate,
                 ty: declaration.ty,
             };
-            if !classes.contains(&class) {
-                classes.push(class);
-            }
+            let class_index = match class_indices.get(&class).copied() {
+                Some(index) => index,
+                None => {
+                    let index = classes.len();
+                    classes.push(NaturalLoopConstantClass {
+                        candidates: Vec::new(),
+                    });
+                    class_indices.insert(class, index);
+                    index
+                }
+            };
+            classes[class_index]
+                .candidates
+                .push(NaturalLoopConstantCandidate {
+                    location: InstLocation {
+                        block: *block,
+                        index,
+                    },
+                    destination,
+                    instruction: inst.clone(),
+                });
         }
     }
     classes
 }
 
-fn count_constant_class(
-    function: &MachineFunction,
-    natural: &MachineNaturalLoop,
-    class: ConstantMaterializationClass,
-) -> usize {
-    natural
-        .blocks
-        .iter()
-        .filter_map(|block| function.blocks.get(*block))
-        .flat_map(|block| &block.insts)
-        .filter(|inst| constant_materialization_has_class(function, inst, class))
-        .count()
-}
-
 fn legal_natural_loop_constants(
-    function: &MachineFunction,
     cfg: &MachineCfgFacts,
     natural: &MachineNaturalLoop,
-    class: ConstantMaterializationClass,
+    raw_candidates: Vec<NaturalLoopConstantCandidate>,
     summaries: &BTreeMap<u32, VRegSummary>,
     stats: &mut MachineLoopInvariantStats,
 ) -> Vec<NaturalLoopConstantCandidate> {
     let mut candidates = Vec::new();
-    for block in &natural.blocks {
-        let Some(data) = function.blocks.get(*block) else {
+    for candidate in raw_candidates {
+        let Some(summary) = summaries.get(&candidate.destination.raw()) else {
+            stats.rejected_non_unique_def += 1;
             continue;
         };
-        for (index, inst) in data.insts.iter().enumerate() {
-            if !constant_materialization_has_class(function, inst, class) {
-                continue;
-            }
-            let Some(destination) = large_integer_materialization(function, inst) else {
-                continue;
-            };
-            let location = InstLocation {
-                block: *block,
-                index,
-            };
-            let Some(summary) = summaries.get(&destination.raw()) else {
-                stats.rejected_non_unique_def += 1;
-                continue;
-            };
-            if summary.defs.as_slice() != [location] {
-                stats.rejected_non_unique_def += 1;
-                continue;
-            }
-            if summary.uses.is_empty()
-                || summary
-                    .uses
-                    .iter()
-                    .any(|use_location| !natural.blocks.contains(&use_location.block))
-            {
-                stats.rejected_external_use += 1;
-                continue;
-            }
-            if summary.uses.iter().any(|use_location| {
-                if use_location.block == location.block {
-                    use_location.index <= location.index
-                } else {
-                    !cfg.dominates(location.block, use_location.block)
-                }
-            }) {
-                stats.rejected_use_order += 1;
-                continue;
-            }
-            candidates.push(NaturalLoopConstantCandidate {
-                location,
-                destination,
-                instruction: inst.clone(),
-            });
+        if summary.defs.as_slice() != [candidate.location] {
+            stats.rejected_non_unique_def += 1;
+            continue;
         }
+        if summary.uses.is_empty()
+            || summary
+                .uses
+                .iter()
+                .any(|use_location| !natural.blocks.contains(&use_location.block))
+        {
+            stats.rejected_external_use += 1;
+            continue;
+        }
+        if summary.uses.iter().any(|use_location| {
+            if use_location.block == candidate.location.block {
+                use_location.index <= candidate.location.index
+            } else {
+                !cfg.dominates(candidate.location.block, use_location.block)
+            }
+        }) {
+            stats.rejected_use_order += 1;
+            continue;
+        }
+        candidates.push(candidate);
     }
     candidates
-}
-
-fn constant_materialization_has_class(
-    function: &MachineFunction,
-    inst: &MachineInst,
-    class: ConstantMaterializationClass,
-) -> bool {
-    let Some((destination, immediate)) = large_integer_materialization_value(function, inst) else {
-        return false;
-    };
-    immediate == class.immediate
-        && function.vregs.get(destination).map(|decl| decl.ty) == Some(class.ty)
 }
 
 fn apply_natural_loop_constant_class(
@@ -1177,14 +1186,44 @@ fn replace_vreg_uses_in_blocks(
     }
 }
 
-fn natural_loop_pressure(
+fn scalar_vreg_classes(function: &MachineFunction) -> BTreeMap<u32, RegClass> {
+    function
+        .vregs
+        .iter()
+        .filter_map(|(vreg, declaration)| {
+            (declaration.bank == super::MachineRegBank::Scalar)
+                .then_some((vreg.raw(), declaration.class))
+        })
+        .collect()
+}
+
+fn natural_loop_pressure_with_liveness(
     function: &MachineFunction,
     preheader: MachineBlockId,
     natural: &MachineNaturalLoop,
+    liveness: &MachineLiveIntervals,
+    vreg_classes: &BTreeMap<u32, RegClass>,
 ) -> MachineRegisterPressure {
-    let mut selected = natural.blocks.iter().copied().collect::<Vec<_>>();
-    selected.push(preheader);
-    peak_register_pressure(function, &selected)
+    let mut peak = MachineRegisterPressure::default();
+    for block in natural
+        .blocks
+        .iter()
+        .copied()
+        .chain(std::iter::once(preheader))
+    {
+        let Some(data) = function.blocks.get(block) else {
+            continue;
+        };
+        let Some(block_liveness) = liveness.block_liveness.get(&block.raw()) else {
+            continue;
+        };
+        peak.raise_to(block_register_pressure(
+            &data.insts,
+            &block_liveness.live_out,
+            vreg_classes,
+        ));
+    }
+    peak
 }
 
 fn count_divrem(function: &MachineFunction, natural: &MachineNaturalLoop) -> usize {
