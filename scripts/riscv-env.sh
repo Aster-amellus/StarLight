@@ -20,6 +20,7 @@ else
   export RISCV_GCC="${RISCV_GCC:-/usr/bin/riscv64-linux-gnu-gcc}"
 fi
 export RISCV_BINUTILS_DIR="${RISCV_BINUTILS_DIR:-/usr/riscv64-linux-gnu/bin}"
+export RISCV_AR="${RISCV_AR:-$RISCV_BINUTILS_DIR/ar}"
 export RISCV_MARCH="${RISCV_MARCH:-rv64gc}"
 export RISCV_MABI="${RISCV_MABI:-lp64d}"
 

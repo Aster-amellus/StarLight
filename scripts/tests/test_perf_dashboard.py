@@ -553,6 +553,8 @@ class RunnerMeasurementTests(unittest.TestCase):
                     print('fake {name} 2.41')
                 """,
             )
+        self.runtime_archive = self.root / "libsysy_riscv.a"
+        self.runtime_archive.write_bytes(b"test runtime archive\n")
         self.cases = self.root / "cases"
         self.cases.mkdir()
         (self.cases / "00_main.sy").write_text("int main() { return 0; }\n", encoding="utf-8")
@@ -579,6 +581,7 @@ class RunnerMeasurementTests(unittest.TestCase):
                 "RISCV_SYSROOT": str(self.sysroot),
                 "RISCV_MARCH": "rv64gc",
                 "RISCV_MABI": "lp64d",
+                "STARLIGHT_SYSY_RUNTIME": str(self.runtime_archive),
                 "RUNS": "1",
                 "BENCH_ITERATIONS": "1",
                 "BENCH_WARMUP_RUNS": "0",
@@ -612,6 +615,7 @@ class RunnerMeasurementTests(unittest.TestCase):
         for field in (
             "git_head=", "git_status_short=", "compiler_sha256=", "riscv_gcc_sha256=",
             "qemu_sha256=", "runtime_archive_sha256=", "docker_image_id=sha256:test-image",
+            "compile_timeout=300s", "runtime_timeout=60s",
             "toolchain_protocol_sha256=",
         ):
             self.assertIn(field, toolchain)
@@ -759,6 +763,38 @@ class RunnerMeasurementTests(unittest.TestCase):
                 ],
                 (output / "summary.tsv").read_text(encoding="utf-8").splitlines(),
             )
+
+    def test_functional_does_not_treat_qemu_failure_as_guest_exit_status(self) -> None:
+        self._tool(
+            self.qemu,
+            """
+            import sys
+            if '--version' in sys.argv:
+                print('fake qemu 8.2')
+                raise SystemExit(0)
+            print('qemu: could not load guest executable', file=sys.stderr)
+            raise SystemExit(1)
+            """,
+        )
+        (self.cases / "00_main.out").write_text("1\n", encoding="utf-8")
+        output = self.root / "functional-qemu-failure"
+        result = subprocess.run(
+            [
+                "bash",
+                str(ROOT / "scripts" / "docker-runner.sh"),
+                "functional",
+                str(self.cases),
+                str(output),
+            ],
+            cwd=ROOT,
+            env=self.runner_env(),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(1, result.returncode)
+        self.assertIn("compile-link-run-error", (output / "summary.tsv").read_text())
+        self.assertIn("unexpected RISC-V runtime diagnostic", (output / "00_main/run.err").read_text())
 
     def test_docker_wrapper_forwards_only_workspace_compiler(self) -> None:
         docker = self.tools / "docker"

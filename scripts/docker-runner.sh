@@ -3,6 +3,8 @@ set -euo pipefail
 shopt -s nullglob
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TEST_CASES_ROOT="${STARLIGHT_TEST_CASES_ROOT:-$ROOT/Test_Cases}"
+SYSY_CORPUS_MANIFEST="$ROOT/fuzz/corpora/sysy-contest-200-v1.json"
 RISCV_ENV_LOADED=0
 
 refuse_existing_output() {
@@ -23,6 +25,20 @@ seconds_from_ns() {
   awk -v ns="$elapsed_ns" 'BEGIN { printf "%.9f", ns / 1000000000 }'
 }
 
+validate_timeout_limit() {
+  local value="$1"
+  local label="$2"
+  if [[ ! "$value" =~ ^[0-9]+([.][0-9]+)?[smhd]?$ ]]; then
+    echo "$label must be a positive GNU timeout duration using s, m, h, or d: $value" >&2
+    return 2
+  fi
+  local numeric="${value%[smhd]}"
+  if ! awk -v value="$numeric" 'BEGIN { exit !(value > 0) }'; then
+    echo "$label must be greater than zero: $value" >&2
+    return 2
+  fi
+}
+
 repo_relative_path() {
   local path="$1"
   if [[ "$path" == "$ROOT"/* ]]; then
@@ -34,7 +50,7 @@ repo_relative_path() {
 
 usage() {
   cat <<'USAGE'
-usage: scripts/docker-runner.sh <all|check|functional|functional-nonfloat|neo-functional|bench|case> [args...]
+usage: scripts/docker-runner.sh <all|check|correctness|functional|functional-nonfloat|neo-functional|bench|case> [args...]
 USAGE
 }
 
@@ -82,11 +98,13 @@ ensure_riscv_env() {
 }
 
 ensure_runtime_lib() {
-  if [[ ! -f "$ROOT/compiler2025-main/libsysy_riscv.a" ]]; then
-    echo "missing $ROOT/compiler2025-main/libsysy_riscv.a" >&2
-    echo "mount or restore compiler2025-main before running RISC-V tests" >&2
+  ensure_riscv_env
+  STARLIGHT_SYSY_RUNTIME="${STARLIGHT_SYSY_RUNTIME:-$("$ROOT/scripts/build-sysy-runtime.sh")}"
+  if [[ ! -f "$STARLIGHT_SYSY_RUNTIME" ]]; then
+    echo "missing generated SysY runtime archive: $STARLIGHT_SYSY_RUNTIME" >&2
     exit 127
   fi
+  export STARLIGHT_SYSY_RUNTIME
 }
 
 ensure_compiler() {
@@ -134,6 +152,17 @@ normalize_sysy_output() {
     fi
   fi
   printf '%s\n' "$status" >>"$stdout_file"
+}
+
+has_unexpected_runtime_stderr() {
+  local stderr_file="$1"
+  [[ -s "$stderr_file" ]] || return 1
+  awk '
+    /^Timer@[0-9]+-[0-9]+: [0-9]+H-[0-9]+M-[0-9]+S-[0-9]+us$/ { next }
+    /^TOTAL: [0-9]+H-[0-9]+M-[0-9]+S-[0-9]+us$/ { next }
+    { unexpected = 1 }
+    END { exit unexpected ? 0 : 1 }
+  ' "$stderr_file"
 }
 
 select_case_paths() {
@@ -269,7 +298,7 @@ write_toolchain_report() {
   local default_opt="${2:-}"
   ensure_riscv_env
   local compiler_path="${COMPILER_BIN:-}"
-  local runtime_archive="$ROOT/compiler2025-main/libsysy_riscv.a"
+  local runtime_archive="${STARLIGHT_SYSY_RUNTIME:-$("$ROOT/scripts/build-sysy-runtime.sh")}"
   local git_head="${STARLIGHT_GIT_HEAD:-$(git -C "$ROOT" rev-parse HEAD)}"
   local git_status="${STARLIGHT_GIT_STATUS_SHORT:-}"
   if [[ -z "${STARLIGHT_GIT_STATUS_SHORT+x}" ]]; then
@@ -298,6 +327,8 @@ write_toolchain_report() {
     printf 'docker_image_id=%s\n' "${STARLIGHT_DOCKER_IMAGE_ID:-host}"
     printf 'starlight_opt=%s\n' "$(compiler_opt_label "$default_opt")"
     printf 'starlight_compiler_args=%s\n' "$(printf '%s' "${STARLIGHT_COMPILER_ARGS:-}" | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+    printf 'compile_timeout=%s\n' "${COMPILE_TIMEOUT:-300s}"
+    printf 'runtime_timeout=%s\n' "${TIMEOUT:-60s}"
     printf 'march=%s\n' "$RISCV_MARCH"
     printf 'mabi=%s\n' "$RISCV_MABI"
   } >"$out_root/toolchain.txt"
@@ -336,8 +367,12 @@ run_case() {
   local elf
   local stdout_file
   local stderr_file
+  local timeout_limit="${TIMEOUT:-60s}"
+  local compile_timeout="${COMPILE_TIMEOUT:-300s}"
   local opt_args=()
 
+  validate_timeout_limit "$compile_timeout" COMPILE_TIMEOUT || return $?
+  validate_timeout_limit "$timeout_limit" TIMEOUT || return $?
   ensure_compiler
   ensure_riscv_env
   ensure_runtime_lib
@@ -355,31 +390,47 @@ run_case() {
     opt_args+=("$opt")
   done < <(compiler_opt_args)
 
-  "$COMPILER_BIN" "$case_path" "${opt_args[@]}" --emit-hir -o "$hir" || return $?
-  "$COMPILER_BIN" "$case_path" "${opt_args[@]}" --emit-mir -o "$mir" || return $?
-  "$COMPILER_BIN" "$case_path" "${opt_args[@]}" -S -o "$asm" || return $?
+  timeout --kill-after=5s "$compile_timeout" \
+    "$COMPILER_BIN" "$case_path" "${opt_args[@]}" --emit-hir -o "$hir" || return $?
+  timeout --kill-after=5s "$compile_timeout" \
+    "$COMPILER_BIN" "$case_path" "${opt_args[@]}" --emit-mir -o "$mir" || return $?
+  timeout --kill-after=5s "$compile_timeout" \
+    "$COMPILER_BIN" "$case_path" "${opt_args[@]}" -S -o "$asm" || return $?
 
-  "$ROOT/scripts/riscv-link.sh" "$asm" "$elf" || return $?
+  timeout --kill-after=5s "$compile_timeout" \
+    "$ROOT/scripts/riscv-link.sh" "$asm" "$elf" || return $?
 
   set +e
   if [[ -n "$input_file" && -f "$input_file" ]]; then
-    "$ROOT/scripts/riscv-run.sh" "$elf" <"$input_file" >"$stdout_file" 2>"$stderr_file"
+    LC_ALL=C timeout --verbose --kill-after=5s "$timeout_limit" \
+      "$ROOT/scripts/riscv-run.sh" "$elf" <"$input_file" >"$stdout_file" 2>"$stderr_file"
   else
-    "$ROOT/scripts/riscv-run.sh" "$elf" >"$stdout_file" 2>"$stderr_file"
+    LC_ALL=C timeout --verbose --kill-after=5s "$timeout_limit" \
+      "$ROOT/scripts/riscv-run.sh" "$elf" >"$stdout_file" 2>"$stderr_file"
   fi
   local status=$?
   set -e
 
   normalize_sysy_output "$stdout_file" "$status"
   cat "$stdout_file"
-  if [[ "$status" == "124" ]] || is_runtime_signal_status "$status" "$stderr_file"; then
+  if grep -Eq '^timeout: (sending signal|failed to run command)' "$stderr_file" || \
+    is_runtime_signal_status "$status" "$stderr_file"; then
+    cat "$stderr_file" >&2
+    return "$status"
+  fi
+  if has_unexpected_runtime_stderr "$stderr_file"; then
+    echo "unexpected RISC-V runtime diagnostic:" >&2
+    cat "$stderr_file" >&2
+    if [[ "$status" -eq 0 ]]; then
+      return 1
+    fi
     return "$status"
   fi
   return 0
 }
 
 run_functional() {
-  local cases_dir="${1:-$ROOT/Test_Cases/functional}"
+  local cases_dir="${1:-$TEST_CASES_ROOT/functional}"
   local out_root="${2:-$ROOT/temp_result/docker-functional-all}"
   local summary="$out_root/summary.tsv"
   local skip_float="${STARLIGHT_SKIP_FLOAT:-0}"
@@ -470,9 +521,61 @@ run_functional() {
   done
 
   printf 'SUMMARY\tpassed=%s\tfailed=%s\tskipped=%s\twork=%s\n' "$passed" "$failed" "$skipped" "$out_root" | tee -a "$summary"
-  if [[ "$failed" -gt 0 ]]; then
+  if [[ "$failed" -gt 0 || ( "${STARLIGHT_REQUIRE_NO_SKIP:-0}" != "0" && "$skipped" -gt 0 ) ]]; then
     return 1
   fi
+}
+
+run_official_correctness_suite() {
+  local suite="$1"
+  local opt="$2"
+  local out_root="$3"
+
+  STARLIGHT_OPT="$opt" \
+    STARLIGHT_COMPILER_ARGS= \
+    STARLIGHT_SKIP_FLOAT=0 \
+    STARLIGHT_REQUIRE_NO_SKIP=1 \
+    FUNCTIONAL_CASES= \
+    CASES= \
+    TIMEOUT="${TIMEOUT:-120s}" \
+    COMPILE_TIMEOUT="${COMPILE_TIMEOUT:-300s}" \
+    run_functional "$TEST_CASES_ROOT/$suite" "$out_root"
+}
+
+run_correctness() {
+  local out_root="${1:-$ROOT/temp_result/docker-correctness-200}"
+  local summary="$out_root/summary.tsv"
+  local failed=0
+
+  refuse_existing_output "$out_root" || return $?
+  python3 "$ROOT/scripts/verify-sysy-corpus.py" \
+    --root "$TEST_CASES_ROOT" \
+    --manifest "$SYSY_CORPUS_MANIFEST" \
+    --profile official-200 \
+    >"$out_root/corpus.json"
+  printf 'event\tname\tpath\tseconds\tstatus_or_reason\n' >"$summary"
+
+  local opt
+  local opt_label
+  local suite
+  for opt in "" "-O1"; do
+    if [[ -n "$opt" ]]; then
+      opt_label="o1"
+    else
+      opt_label="o0"
+    fi
+    for suite in functional h_functional performance; do
+      local suite_out="$out_root/$opt_label/$suite"
+      run_all_suite "$summary" "$opt_label-$suite" "$suite_out" \
+        run_official_correctness_suite "$suite" "$opt" "$suite_out" || failed=$((failed + 1))
+    done
+  done
+
+  if [[ "$failed" -gt 0 ]]; then
+    printf 'SUMMARY\tfailed=%s\twork=%s\n' "$failed" "$out_root" | tee -a "$summary"
+    return 1
+  fi
+  printf 'SUMMARY\tfailed=0\twork=%s\n' "$out_root" | tee -a "$summary"
 }
 
 run_neo_functional() {
@@ -779,7 +882,7 @@ collect_gcc_opts() {
 }
 
 run_bench() {
-  local cases_dir="${1:-$ROOT/Test_Cases/h_functional}"
+  local cases_dir="${1:-$TEST_CASES_ROOT/h_functional}"
   local out_root="${2:-$ROOT/temp_result/docker-bench-vs-gcc}"
   local gcc_opts=()
 
@@ -850,7 +953,7 @@ run_compiler_timed() {
 }
 
 run_bench_once() {
-  local cases_dir="${1:-$ROOT/Test_Cases/h_functional}"
+  local cases_dir="${1:-$TEST_CASES_ROOT/h_functional}"
   local out_root="${2:-$ROOT/temp_result/docker-bench-vs-gcc}"
   local gcc_opt="${3:-${GCC_OPT:--O2}}"
   local summary="$out_root/summary.tsv"
@@ -1094,7 +1197,7 @@ run_all() {
 
   run_all_suite "$summary" "rust-checks" "$ROOT/target" run_checks || failed=$((failed + 1))
   run_all_suite "$summary" "functional" "$ROOT/temp_result/docker-functional-all" \
-    run_functional "$ROOT/Test_Cases/functional" "$ROOT/temp_result/docker-functional-all" || failed=$((failed + 1))
+    run_functional "$TEST_CASES_ROOT/functional" "$ROOT/temp_result/docker-functional-all" || failed=$((failed + 1))
 
   if [[ "${STARLIGHT_SKIP_NEO:-0}" == "1" ]]; then
     skip_all_suite "$summary" "neo-functional" "STARLIGHT_SKIP_NEO=1"
@@ -1111,11 +1214,11 @@ run_all() {
     skip_all_suite "$summary" "bench-riscv-2" "STARLIGHT_SKIP_BENCH=1"
   else
     run_all_suite "$summary" "bench-h-functional" "$ROOT/temp_result/docker-bench-vs-gcc/h_functional" \
-      run_bench "$ROOT/Test_Cases/h_functional" "$ROOT/temp_result/docker-bench-vs-gcc/h_functional" || failed=$((failed + 1))
+      run_bench "$TEST_CASES_ROOT/h_functional" "$ROOT/temp_result/docker-bench-vs-gcc/h_functional" || failed=$((failed + 1))
     run_all_suite "$summary" "bench-riscv-1" "$ROOT/temp_result/docker-bench-vs-gcc/riscv-1" \
-      run_bench "$ROOT/Test_Cases/RISCV-1" "$ROOT/temp_result/docker-bench-vs-gcc/riscv-1" || failed=$((failed + 1))
+      run_bench "$TEST_CASES_ROOT/RISCV-1" "$ROOT/temp_result/docker-bench-vs-gcc/riscv-1" || failed=$((failed + 1))
     run_all_suite "$summary" "bench-riscv-2" "$ROOT/temp_result/docker-bench-vs-gcc/riscv-2" \
-      run_bench "$ROOT/Test_Cases/RISCV-2" "$ROOT/temp_result/docker-bench-vs-gcc/riscv-2" || failed=$((failed + 1))
+      run_bench "$TEST_CASES_ROOT/RISCV-2" "$ROOT/temp_result/docker-bench-vs-gcc/riscv-2" || failed=$((failed + 1))
   fi
 
   if [[ "$failed" -gt 0 ]]; then
@@ -1137,17 +1240,20 @@ main() {
     check)
       run_checks
       ;;
+    correctness)
+      run_correctness "${1:-$ROOT/temp_result/docker-correctness-200}"
+      ;;
     functional)
-      run_functional "${1:-$ROOT/Test_Cases/functional}" "${2:-$ROOT/temp_result/docker-functional-all}"
+      run_functional "${1:-$TEST_CASES_ROOT/functional}" "${2:-$ROOT/temp_result/docker-functional-all}"
       ;;
     functional-nonfloat)
-      STARLIGHT_SKIP_FLOAT=1 run_functional "${1:-$ROOT/Test_Cases/functional}" "${2:-$ROOT/temp_result/docker-functional-nonfloat}"
+      STARLIGHT_SKIP_FLOAT=1 run_functional "${1:-$TEST_CASES_ROOT/functional}" "${2:-$ROOT/temp_result/docker-functional-nonfloat}"
       ;;
     neo-functional)
       run_neo_functional "${1:-}" "${2:-}"
       ;;
     bench)
-      run_bench "${1:-$ROOT/Test_Cases/h_functional}" "${2:-$ROOT/temp_result/docker-bench-vs-gcc}"
+      run_bench "${1:-$TEST_CASES_ROOT/h_functional}" "${2:-$ROOT/temp_result/docker-bench-vs-gcc}"
       ;;
     case)
       if [[ $# -lt 1 ]]; then

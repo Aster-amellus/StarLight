@@ -12,12 +12,18 @@ fi
 input="$1"
 output="$2"
 shift 2
+runtime_archive="${STARLIGHT_SYSY_RUNTIME:-$("$ROOT/scripts/build-sysy-runtime.sh")}"
+
+if [[ ! -f "$runtime_archive" ]]; then
+  echo "missing SysY runtime archive: $runtime_archive" >&2
+  exit 127
+fi
 
 "$RISCV_GCC" \
   -B "$RISCV_BINUTILS_DIR/" \
   -march="$RISCV_MARCH" \
   -mabi="$RISCV_MABI" \
   "$input" \
-  "$ROOT/compiler2025-main/libsysy_riscv.a" \
+  "$runtime_archive" \
   -o "$output" \
   "$@"

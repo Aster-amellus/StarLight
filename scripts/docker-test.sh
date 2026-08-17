@@ -7,7 +7,7 @@ COMMAND="${1:-all}"
 
 usage() {
   cat <<'USAGE'
-usage: scripts/docker-test.sh [all|check|functional|functional-nonfloat|neo-functional|bench|case|shell] [args...]
+usage: scripts/docker-test.sh [all|check|correctness|functional|functional-nonfloat|neo-functional|bench|case|shell] [args...]
 
 default:
   all (Rust checks, functional tests, neo functional if mounted, and all local GCC -O2/-O3 benchmark suites)
@@ -16,6 +16,7 @@ common examples:
   scripts/docker-test.sh
   STARLIGHT_DOCKER_PROXY=127.0.0.1:7890 scripts/docker-test.sh
   scripts/docker-test.sh functional Test_Cases/functional temp_result/docker-functional-all
+  STARLIGHT_TEST_CASES_HOST_ROOT=/path/to/Test_Cases scripts/docker-test.sh correctness
   scripts/docker-test.sh neo-functional
   RUNS=5 BENCH_ITERATIONS=5 TIMEOUT=60s scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-vs-gcc
   BENCH_CASES="crypto-1 crypto-2 crypto-3" scripts/docker-test.sh bench Test_Cases/RISCV-1 temp_result/docker-bench-hotspots/crypto
@@ -31,6 +32,8 @@ environment:
   STARLIGHT_DOCKER_IMAGE    Docker image tag, default starlight-rv64gc-test
   STARLIGHT_DOCKER_PROXY    proxy host:port or URL, e.g. 127.0.0.1:7890
   STARLIGHT_DOCKER_BUILD    set to 0 to skip docker build
+  STARLIGHT_TEST_CASES_HOST_ROOT
+                            host path to the locked 200-case SysY corpus
   STARLIGHT_OPT             compiler optimization flag override; functional/case default none, bench default -O1
   STARLIGHT_COMPILER_ARGS   newline-delimited complete compiler argument list; overrides STARLIGHT_OPT and defaults
   STARLIGHT_MIR_MAX_PASSES  run only the first N MIR O1 passes, for bisection
@@ -54,6 +57,7 @@ environment:
   RISCV_MABI                GCC ABI string, default lp64d
   QEMU_RISCV64_CPU          value passed as qemu-riscv64 -cpu
   QEMU_RISCV64_ARGS         newline-delimited additional qemu-riscv64 arguments
+  COMPILE_TIMEOUT           timeout for each compiler invocation, default 300s
 USAGE
 }
 
@@ -73,6 +77,19 @@ run_args=(
   -e HOME=/tmp
   -e CARGO_HOME=/cargo-home
 )
+
+test_cases_host="${STARLIGHT_TEST_CASES_HOST_ROOT:-$ROOT/Test_Cases}"
+if [[ -d "$test_cases_host" ]]; then
+  test_cases_host="$(cd "$test_cases_host" && pwd)"
+  run_args+=(
+    -v "$test_cases_host:/w/Test_Cases:ro"
+    -e STARLIGHT_TEST_CASES_ROOT=/w/Test_Cases
+  )
+elif [[ "$COMMAND" == "correctness" || "$COMMAND" == "all" || "$COMMAND" == "check" ]]; then
+  echo "missing locked SysY corpus directory: $test_cases_host" >&2
+  echo "set STARLIGHT_TEST_CASES_HOST_ROOT to the directory containing functional, h_functional, and performance" >&2
+  exit 2
+fi
 
 if [[ -n "${COMPILER_BIN+x}" ]]; then
   if [[ "$COMPILER_BIN" != /w/* ]]; then
@@ -118,6 +135,7 @@ for var in \
   BENCH_CASES \
   BENCH_SKIP_CASES \
   TIMEOUT \
+  COMPILE_TIMEOUT \
   STARLIGHT_OPT \
   STARLIGHT_COMPILER_ARGS \
   GCC_OPT \

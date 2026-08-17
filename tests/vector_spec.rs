@@ -184,12 +184,13 @@ fn duplicate_capabilities_are_diagnosed_before_normalization() -> Result<(), Box
     if let Some(lmuls) = &mut draft.lmuls {
         lmuls.push(Lmul::One);
     }
-    if let Some(opcodes) = &mut draft.opcodes
-        && let Some(opcode) = opcodes
+    if let Some(opcodes) = &mut draft.opcodes {
+        if let Some(opcode) = opcodes
             .iter_mut()
             .find(|opcode| opcode.operation == VectorOperation::IntegerAdd)
-    {
-        opcode.element_widths.push(ElementWidth::Bits32);
+        {
+            opcode.element_widths.push(ElementWidth::Bits32);
+        }
     }
     if let Some(abi) = &mut draft.abi {
         let range = RegisterRange { first: 8, count: 1 };

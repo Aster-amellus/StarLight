@@ -95,6 +95,7 @@ artifacts, then exits non-zero if any required suite failed.
 Useful Docker subcommands:
 
 ```sh
+STARLIGHT_TEST_CASES_HOST_ROOT=/absolute/path/to/Test_Cases scripts/docker-test.sh correctness temp_result/docker-correctness-200
 scripts/docker-test.sh functional Test_Cases/functional temp_result/docker-functional-all
 scripts/docker-test.sh neo-functional
 scripts/docker-test.sh case Test_Cases/functional/00_main.sy temp_result/docker-case/00_main
@@ -106,6 +107,26 @@ scripts/bench-hotspots.sh temp_result/docker-bench-vs-gcc/riscv-1/gcc-O3/summary
 STARLIGHT_SKIP_BENCH=1 scripts/docker-test.sh
 STARLIGHT_SKIP_NEO=1 scripts/docker-test.sh
 ```
+
+The `correctness` subcommand is the fail-closed contest-corpus gate. The corpus
+is about 59 MiB and remains an external read-only input, while
+`fuzz/corpora/sysy-contest-200-v1.json` locks every byte of its 510 files. The
+mounted directory must contain the exact `functional` (100 sources),
+`h_functional` (40), and `performance` (60) snapshot; missing inputs, changed
+outputs, extra files, symlinks, and partial populations are rejected before
+compilation. In particular, the locked performance snapshot includes
+`performance/crc1.in`.
+
+The gate runs every one of the 200 sources at both O0 and O1, for 400 complete
+source-to-QEMU comparisons. A skipped case is a failure. Each compiler
+invocation is limited by `COMPILE_TIMEOUT` (default `300s`) and each execution
+by `TIMEOUT` (the formal gate defaults to `120s`). `corpus.json` records the
+corpus identity and byte counts; the six bucket summaries and all HIR, MIR,
+assembly, ELF, output, and diff artifacts are kept below the chosen result
+directory. If `Test_Cases` is not inside the checkout, set
+`STARLIGHT_TEST_CASES_HOST_ROOT` to its absolute host path. The SysY runtime is
+built deterministically from `runtime/sysy/` with the selected RISC-V compiler,
+so the gate does not depend on an ignored prebuilt archive.
 
 Pipeline debugging flags:
 
