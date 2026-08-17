@@ -74,6 +74,7 @@ pub enum MirType {
     Void,
     I32,
     F32,
+    F64,
     CInteger(CIntegerKind),
     Pointer { pointee: ScalarType },
     Vector(VectorType),
@@ -86,6 +87,7 @@ impl MirType {
             HirType::Void => Self::Void,
             HirType::I32 => Self::I32,
             HirType::F32 => Self::F32,
+            HirType::F64 => Self::F64,
             HirType::CInteger(kind) => Self::CInteger(kind),
             HirType::Pointer { pointee } => Self::Pointer { pointee },
             HirType::Vector(vector) => Self::Vector(vector),
@@ -98,6 +100,7 @@ impl MirType {
             ValueType::Void => Self::Void,
             ValueType::Scalar(ScalarType::I32) => Self::I32,
             ValueType::Scalar(ScalarType::F32) => Self::F32,
+            ValueType::Scalar(ScalarType::F64) => Self::F64,
             ValueType::Scalar(ScalarType::CInteger(kind)) => Self::CInteger(kind),
             ValueType::Pointer { pointee } => Self::Pointer { pointee },
             ValueType::Vector(vector) => Self::Vector(vector),
@@ -109,6 +112,7 @@ impl MirType {
         match ty {
             ScalarType::I32 => Self::I32,
             ScalarType::F32 => Self::F32,
+            ScalarType::F64 => Self::F64,
             ScalarType::CInteger(kind) => Self::CInteger(kind),
         }
     }
@@ -117,6 +121,7 @@ impl MirType {
         match self {
             Self::I32 => Some(ScalarType::I32),
             Self::F32 => Some(ScalarType::F32),
+            Self::F64 => Some(ScalarType::F64),
             Self::CInteger(kind) => Some(ScalarType::CInteger(kind)),
             Self::Void | Self::Pointer { .. } | Self::Vector(_) | Self::Mask(_) => None,
         }
@@ -127,6 +132,7 @@ impl MirType {
             Self::Void => "void".to_string(),
             Self::I32 => "i32".to_string(),
             Self::F32 => "f32".to_string(),
+            Self::F64 => "f64".to_string(),
             Self::CInteger(kind) => kind.name().to_string(),
             Self::Pointer { pointee } => format!("*{}", pointee.name()),
             Self::Vector(vector) => vector.name(),

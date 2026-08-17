@@ -181,6 +181,7 @@ fn operand_type(
         LirOperand::Const(ConstValue::I32(_)) => Ok(MirType::I32),
         LirOperand::Const(ConstValue::Integer { ty, .. }) => Ok(MirType::from_scalar(*ty)),
         LirOperand::Const(ConstValue::F32(_)) => Ok(MirType::F32),
+        LirOperand::Const(ConstValue::F64(_)) => Ok(MirType::F64),
         LirOperand::Copy(place) | LirOperand::Move(place) => {
             place_type(program, function, block, place)
         }

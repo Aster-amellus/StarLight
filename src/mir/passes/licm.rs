@@ -339,7 +339,7 @@ fn is_safe_hoist_binary(op: MirBinaryOp, ty: ScalarType, rhs: &Operand) -> bool 
         (MirBinaryOp::Div | MirBinaryOp::Rem, ScalarType::I32) => {
             matches!(rhs, Operand::Const(ConstValue::I32(divisor)) if *divisor > 0)
         }
-        (MirBinaryOp::Div | MirBinaryOp::Rem, ScalarType::F32) => false,
+        (MirBinaryOp::Div | MirBinaryOp::Rem, ScalarType::F32 | ScalarType::F64) => false,
         _ => true,
     }
 }

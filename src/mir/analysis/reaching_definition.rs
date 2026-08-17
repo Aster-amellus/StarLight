@@ -302,7 +302,9 @@ impl ReachingDefinitionAnalysis {
                     return I32ConstantFact::Constant(*value);
                 }
                 Operand::Copy(_) => {}
-                Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. })
+                Operand::Const(
+                    ConstValue::F32(_) | ConstValue::F64(_) | ConstValue::Integer { .. },
+                )
                 | Operand::Move(_) => {
                     return I32ConstantFact::Unknown;
                 }

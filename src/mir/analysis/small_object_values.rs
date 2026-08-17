@@ -494,9 +494,8 @@ impl<'a> InitializerInterpreter<'a> {
                 };
                 match fold_unary_const(*op, ConstValue::I32(value), *ty) {
                     Some(ConstValue::I32(value)) => AbstractValue::I32(value),
-                    Some(ConstValue::F32(_) | ConstValue::Integer { .. }) | None => {
-                        AbstractValue::Unknown
-                    }
+                    Some(ConstValue::F32(_) | ConstValue::F64(_) | ConstValue::Integer { .. })
+                    | None => AbstractValue::Unknown,
                 }
             }
             Rvalue::Binary { op, lhs, rhs, ty } => {
@@ -507,9 +506,8 @@ impl<'a> InitializerInterpreter<'a> {
                 };
                 match fold_binary_const(*op, ConstValue::I32(lhs), ConstValue::I32(rhs), *ty) {
                     Some(ConstValue::I32(value)) => AbstractValue::I32(value),
-                    Some(ConstValue::F32(_) | ConstValue::Integer { .. }) | None => {
-                        AbstractValue::Unknown
-                    }
+                    Some(ConstValue::F32(_) | ConstValue::F64(_) | ConstValue::Integer { .. })
+                    | None => AbstractValue::Unknown,
                 }
             }
             Rvalue::Cast { arg, from, to }
@@ -527,9 +525,9 @@ impl<'a> InitializerInterpreter<'a> {
     fn eval_operand(&self, operand: &Operand) -> AbstractValue {
         match operand {
             Operand::Const(ConstValue::I32(value)) => AbstractValue::I32(*value),
-            Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) => {
-                AbstractValue::Unknown
-            }
+            Operand::Const(
+                ConstValue::F32(_) | ConstValue::F64(_) | ConstValue::Integer { .. },
+            ) => AbstractValue::Unknown,
             Operand::Copy(place) | Operand::Move(place) => match place.as_ref() {
                 Place::Local(local) if local_holds_abstract_value(self.function, *local) => self
                     .locals

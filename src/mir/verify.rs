@@ -409,6 +409,7 @@ fn operand_type(
         Operand::Const(ConstValue::I32(_)) => Ok(MirType::I32),
         Operand::Const(ConstValue::Integer { ty, .. }) => Ok(MirType::from_scalar(*ty)),
         Operand::Const(ConstValue::F32(_)) => Ok(MirType::F32),
+        Operand::Const(ConstValue::F64(_)) => Ok(MirType::F64),
         Operand::Copy(place) | Operand::Move(place) => place_type(program, function, place),
     }
 }
@@ -609,6 +610,7 @@ fn scalar_mir_type(value: ScalarType) -> MirType {
     match value {
         ScalarType::I32 => MirType::I32,
         ScalarType::F32 => MirType::F32,
+        ScalarType::F64 => MirType::F64,
         ScalarType::CInteger(kind) => MirType::CInteger(kind),
     }
 }

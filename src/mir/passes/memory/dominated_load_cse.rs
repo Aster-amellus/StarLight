@@ -104,7 +104,9 @@ fn cse_function(
         .iter()
         .map(|(_, declaration)| match declaration.ty {
             MirType::Pointer { pointee } => Some(pointee),
-            MirType::Void | MirType::I32 | MirType::F32 | MirType::CInteger(_) => None,
+            MirType::Void | MirType::I32 | MirType::F32 | MirType::F64 | MirType::CInteger(_) => {
+                None
+            }
             MirType::Vector(_) | MirType::Mask(_) => None,
         })
         .collect::<Vec<_>>();

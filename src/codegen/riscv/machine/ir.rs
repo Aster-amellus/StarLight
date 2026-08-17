@@ -112,6 +112,9 @@ pub struct MachineInst {
     pub memory_object: Option<MachineMemoryObject>,
     pub implicit_uses: Vec<PhysReg>,
     pub implicit_defs: Vec<PhysReg>,
+    /// Scalar widths for copy pairs, in bits. Empty means the legacy 32-bit
+    /// scalar-float behavior; integer and vector moves ignore the width.
+    pub copy_widths: Vec<u8>,
 }
 
 impl MachineInst {
@@ -122,6 +125,7 @@ impl MachineInst {
             memory_object: None,
             implicit_uses: Vec::new(),
             implicit_defs: Vec::new(),
+            copy_widths: Vec::new(),
         }
     }
 
@@ -137,6 +141,11 @@ impl MachineInst {
 
     pub fn with_memory_object(mut self, memory_object: Option<MachineMemoryObject>) -> Self {
         self.memory_object = memory_object;
+        self
+    }
+
+    pub fn with_copy_widths(mut self, copy_widths: Vec<u8>) -> Self {
+        self.copy_widths = copy_widths;
         self
     }
 

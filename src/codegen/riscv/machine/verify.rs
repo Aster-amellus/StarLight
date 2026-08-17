@@ -524,6 +524,18 @@ impl MachineVerifier<'_> {
         match opcode {
             PseudoOpcode::Copy => {
                 self.expect_len(block_raw, inst_index, opcode.mnemonic(), operands, 2)?;
+                if inst.copy_widths.len() > 1
+                    || inst
+                        .copy_widths
+                        .iter()
+                        .any(|width| !matches!(width, 32 | 64))
+                {
+                    return Err(self.error_at(
+                        block_raw,
+                        inst_index,
+                        "copy width metadata must contain at most one 32- or 64-bit width",
+                    ));
+                }
                 let dst =
                     self.reg_operand(block_raw, inst_index, opcode.mnemonic(), operands, 0)?;
                 let src =
@@ -648,6 +660,18 @@ impl MachineVerifier<'_> {
                         block_raw,
                         inst_index,
                         "parallel copy expects destination/source pairs",
+                    ));
+                }
+                if (!inst.copy_widths.is_empty() && inst.copy_widths.len() != operands.len() / 2)
+                    || inst
+                        .copy_widths
+                        .iter()
+                        .any(|width| !matches!(width, 32 | 64))
+                {
+                    return Err(self.error_at(
+                        block_raw,
+                        inst_index,
+                        "parallel copy width metadata must contain one 32- or 64-bit width per pair",
                     ));
                 }
                 for pair in operands.chunks(2) {

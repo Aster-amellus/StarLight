@@ -246,7 +246,7 @@ impl LoopTransformBudget {
         };
         match value_type {
             ScalarType::I32 | ScalarType::CInteger(_) => additional.integer += width + 1,
-            ScalarType::F32 => additional.float += width + 1,
+            ScalarType::F32 | ScalarType::F64 => additional.float += width + 1,
         }
         Self {
             additional,
@@ -617,7 +617,7 @@ fn live_pressure(function: &MirFunction, live: &HashSet<LocalId>) -> RegisterPre
             Some(MirType::I32 | MirType::CInteger(_) | MirType::Pointer { .. }) => {
                 pressure.integer += 1
             }
-            Some(MirType::F32) => pressure.float += 1,
+            Some(MirType::F32 | MirType::F64) => pressure.float += 1,
             Some(MirType::Vector(_) | MirType::Mask(_)) => pressure.integer += 1,
             Some(MirType::Void) | None => {}
         }

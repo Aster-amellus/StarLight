@@ -217,7 +217,7 @@ pub(crate) fn binary_operation_is_total_for_i32_rhs(
             | MirBinaryOp::Sub
             | MirBinaryOp::Mul
             | MirBinaryOp::Div,
-            ScalarType::F32,
+            ScalarType::F32 | ScalarType::F64,
         ) => true,
         // These op/type combinations are not produced by typed HIR. Treat
         // malformed IR as Unknown instead of granting a speculative proof.
@@ -228,7 +228,7 @@ pub(crate) fn binary_operation_is_total_for_i32_rhs(
             | MirBinaryOp::BitXor
             | MirBinaryOp::Shl
             | MirBinaryOp::Shr,
-            ScalarType::F32,
+            ScalarType::F32 | ScalarType::F64,
         ) => false,
         (_, ScalarType::CInteger(_)) => false,
     }
@@ -521,6 +521,7 @@ pub fn fold_unary_const(op: MirUnaryOp, value: ConstValue, ty: ScalarType) -> Op
         (MirUnaryOp::Neg, ScalarType::I32) => Some(ConstValue::I32(value.to_i32().wrapping_neg())),
         (MirUnaryOp::Neg, ScalarType::CInteger(_)) => None,
         (MirUnaryOp::Neg, ScalarType::F32) => Some(ConstValue::F32((-value.to_f32()).to_bits())),
+        (MirUnaryOp::Neg, ScalarType::F64) => Some(ConstValue::F64((-value.to_f64()).to_bits())),
         (MirUnaryOp::Not, _) => Some(ConstValue::I32(i32::from(!value.is_true()))),
     }
 }
@@ -534,27 +535,40 @@ pub fn fold_binary_const(
     if matches!(ty, ScalarType::CInteger(_)) {
         return None;
     }
-    let use_float = ty == ScalarType::F32;
+    let use_float = matches!(ty, ScalarType::F32 | ScalarType::F64);
+    let use_f64 = ty == ScalarType::F64;
     match op {
         MirBinaryOp::Or => Some(ConstValue::I32(i32::from(lhs.is_true() || rhs.is_true()))),
         MirBinaryOp::And => Some(ConstValue::I32(i32::from(lhs.is_true() && rhs.is_true()))),
         MirBinaryOp::Eq if use_float => {
-            Some(ConstValue::I32(i32::from(lhs.to_f32() == rhs.to_f32())))
+            Some(ConstValue::I32(i32::from(lhs.to_f64() == rhs.to_f64())))
         }
         MirBinaryOp::Ne if use_float => {
-            Some(ConstValue::I32(i32::from(lhs.to_f32() != rhs.to_f32())))
+            Some(ConstValue::I32(i32::from(lhs.to_f64() != rhs.to_f64())))
         }
         MirBinaryOp::Lt if use_float => {
-            Some(ConstValue::I32(i32::from(lhs.to_f32() < rhs.to_f32())))
+            Some(ConstValue::I32(i32::from(lhs.to_f64() < rhs.to_f64())))
         }
         MirBinaryOp::Le if use_float => {
-            Some(ConstValue::I32(i32::from(lhs.to_f32() <= rhs.to_f32())))
+            Some(ConstValue::I32(i32::from(lhs.to_f64() <= rhs.to_f64())))
         }
         MirBinaryOp::Gt if use_float => {
-            Some(ConstValue::I32(i32::from(lhs.to_f32() > rhs.to_f32())))
+            Some(ConstValue::I32(i32::from(lhs.to_f64() > rhs.to_f64())))
         }
         MirBinaryOp::Ge if use_float => {
-            Some(ConstValue::I32(i32::from(lhs.to_f32() >= rhs.to_f32())))
+            Some(ConstValue::I32(i32::from(lhs.to_f64() >= rhs.to_f64())))
+        }
+        MirBinaryOp::Add if use_f64 => {
+            Some(ConstValue::F64((lhs.to_f64() + rhs.to_f64()).to_bits()))
+        }
+        MirBinaryOp::Sub if use_f64 => {
+            Some(ConstValue::F64((lhs.to_f64() - rhs.to_f64()).to_bits()))
+        }
+        MirBinaryOp::Mul if use_f64 => {
+            Some(ConstValue::F64((lhs.to_f64() * rhs.to_f64()).to_bits()))
+        }
+        MirBinaryOp::Div if use_f64 => {
+            Some(ConstValue::F64((lhs.to_f64() / rhs.to_f64()).to_bits()))
         }
         MirBinaryOp::Add if use_float => {
             Some(ConstValue::F32((lhs.to_f32() + rhs.to_f32()).to_bits()))

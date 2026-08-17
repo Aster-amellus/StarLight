@@ -162,7 +162,7 @@ fn prove_rewrite(
         .ok_or(CallCseReject::ResultShape)?;
     if result_decl.kind != LocalKind::Temp
         || result_decl.object.is_some()
-        || !matches!(result_decl.ty, MirType::I32 | MirType::F32)
+        || !matches!(result_decl.ty, MirType::I32 | MirType::F32 | MirType::F64)
     {
         return Err(CallCseReject::ResultShape.into());
     }
@@ -275,7 +275,7 @@ fn header_statements_are_scalar(function: &MirFunction, header: &BasicBlock) -> 
             return false;
         };
         function.locals.get(*local).is_some_and(|decl| {
-            decl.object.is_none() && matches!(decl.ty, MirType::I32 | MirType::F32)
+            decl.object.is_none() && matches!(decl.ty, MirType::I32 | MirType::F32 | MirType::F64)
         }) && cloned_header_rvalue_is_bounded(rvalue)
     })
 }
@@ -321,7 +321,8 @@ fn loop_calls_are_pure_scalar(
                     return false;
                 };
                 function.locals.get(*local).is_some_and(|decl| {
-                    decl.object.is_none() && matches!(decl.ty, MirType::I32 | MirType::F32)
+                    decl.object.is_none()
+                        && matches!(decl.ty, MirType::I32 | MirType::F32 | MirType::F64)
                 })
             })
     })
@@ -364,7 +365,8 @@ fn call_arg_is_loop_invariant(
             Place::Local(local) => {
                 !def_counts.contains_key(local)
                     && function.locals.get(*local).is_some_and(|decl| {
-                        decl.object.is_none() && matches!(decl.ty, MirType::I32 | MirType::F32)
+                        decl.object.is_none()
+                            && matches!(decl.ty, MirType::I32 | MirType::F32 | MirType::F64)
                     })
                     && matches!(
                         alias.precise_place_key(place),

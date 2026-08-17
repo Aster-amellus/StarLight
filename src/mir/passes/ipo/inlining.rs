@@ -649,7 +649,9 @@ fn guard_operand_is_known(operand: &Operand, known_locals: &BTreeSet<u32>) -> bo
         // Keep the one-MIR-op/one-machine-op profitability charge valid.
         // Larger immediates and all FP constants may require materialization.
         Operand::Const(ConstValue::I32(value)) => (-2048..=2047).contains(value),
-        Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) => false,
+        Operand::Const(ConstValue::F32(_) | ConstValue::F64(_) | ConstValue::Integer { .. }) => {
+            false
+        }
         Operand::Copy(place) => {
             matches!(place.as_ref(), Place::Local(local) if known_locals.contains(&local.raw()))
         }

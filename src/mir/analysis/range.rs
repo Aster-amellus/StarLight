@@ -147,9 +147,9 @@ impl RangeState {
     pub fn operand_fact(&self, operand: &Operand) -> IntRangeFact {
         match operand {
             Operand::Const(ConstValue::I32(value)) => IntRangeFact::exact(*value),
-            Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) => {
-                IntRangeFact::Unknown
-            }
+            Operand::Const(
+                ConstValue::F32(_) | ConstValue::F64(_) | ConstValue::Integer { .. },
+            ) => IntRangeFact::Unknown,
             Operand::Copy(place) | Operand::Move(place) => match place.as_ref() {
                 Place::Local(local) if self.local_is_trackable(*local) => self.local_fact(*local),
                 Place::Global(_)
@@ -187,9 +187,10 @@ impl RangeState {
                 | Place::Index { .. }
                 | Place::PointerIndex { .. } => false,
             },
-            Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) | Operand::Move(_) => {
-                false
-            }
+            Operand::Const(
+                ConstValue::F32(_) | ConstValue::F64(_) | ConstValue::Integer { .. },
+            )
+            | Operand::Move(_) => false,
         }
     }
 
@@ -214,9 +215,10 @@ impl RangeState {
                 | Place::Index { .. }
                 | Place::PointerIndex { .. } => false,
             },
-            Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) | Operand::Move(_) => {
-                false
-            }
+            Operand::Const(
+                ConstValue::F32(_) | ConstValue::F64(_) | ConstValue::Integer { .. },
+            )
+            | Operand::Move(_) => false,
         }
     }
 
@@ -518,7 +520,10 @@ impl RangeState {
                 | Place::Index { .. }
                 | Place::PointerIndex { .. } => 0,
             },
-            Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) | Operand::Move(_) => 0,
+            Operand::Const(
+                ConstValue::F32(_) | ConstValue::F64(_) | ConstValue::Integer { .. },
+            )
+            | Operand::Move(_) => 0,
         }
     }
 
@@ -531,7 +536,10 @@ impl RangeState {
                 self.operand_guaranteed_low_zero_bits(operand)
             }
             Rvalue::Use(
-                Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) | Operand::Move(_),
+                Operand::Const(
+                    ConstValue::F32(_) | ConstValue::F64(_) | ConstValue::Integer { .. },
+                )
+                | Operand::Move(_),
             )
             | Rvalue::Unary { .. }
             | Rvalue::Binary { .. }

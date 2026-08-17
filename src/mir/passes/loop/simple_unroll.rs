@@ -612,16 +612,19 @@ impl<'a> ExpansionFolder<'a> {
                     .flatten()
                     .and_then(|value| match value {
                         ConstValue::I32(value) => Some(value),
-                        ConstValue::F32(_) | ConstValue::Integer { .. } => None,
+                        ConstValue::F32(_) | ConstValue::F64(_) | ConstValue::Integer { .. } => {
+                            None
+                        }
                     }),
                 Place::Global(_)
                 | Place::Deref(_)
                 | Place::Index { .. }
                 | Place::PointerIndex { .. } => None,
             },
-            Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) | Operand::Move(_) => {
-                None
-            }
+            Operand::Const(
+                ConstValue::F32(_) | ConstValue::F64(_) | ConstValue::Integer { .. },
+            )
+            | Operand::Move(_) => None,
         }
     }
 
@@ -759,7 +762,7 @@ impl<'a> ExpansionFolder<'a> {
 fn operand_i32(operand: &Operand) -> Option<i32> {
     match operand {
         Operand::Const(ConstValue::I32(value)) => Some(*value),
-        Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. })
+        Operand::Const(ConstValue::F32(_) | ConstValue::F64(_) | ConstValue::Integer { .. })
         | Operand::Copy(_)
         | Operand::Move(_) => None,
     }

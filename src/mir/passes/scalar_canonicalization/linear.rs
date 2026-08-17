@@ -150,6 +150,7 @@ fn linear_operand(
             visiting.remove(local);
             Some(expr)
         }
-        Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) | Operand::Move(_) => None,
+        Operand::Const(ConstValue::F32(_) | ConstValue::F64(_) | ConstValue::Integer { .. })
+        | Operand::Move(_) => None,
     }
 }

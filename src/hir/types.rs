@@ -122,6 +122,7 @@ impl CIntegerKind {
 pub enum ScalarType {
     I32,
     F32,
+    F64,
     CInteger(CIntegerKind),
 }
 
@@ -320,6 +321,7 @@ impl ScalarType {
     pub const fn storage_bytes(self) -> u64 {
         match self {
             Self::I32 | Self::F32 => 4,
+            Self::F64 => 8,
             Self::CInteger(kind) => (kind.bits() as u64 + 7) / 8,
         }
     }
@@ -336,6 +338,7 @@ impl ScalarType {
         match self {
             Self::I32 => HirType::I32,
             Self::F32 => HirType::F32,
+            Self::F64 => HirType::F64,
             Self::CInteger(kind) => HirType::CInteger(kind),
         }
     }
@@ -344,6 +347,7 @@ impl ScalarType {
         match self {
             Self::I32 => "i32",
             Self::F32 => "f32",
+            Self::F64 => "f64",
             Self::CInteger(kind) => kind.name(),
         }
     }
@@ -354,6 +358,7 @@ pub enum HirType {
     Void,
     I32,
     F32,
+    F64,
     CInteger(CIntegerKind),
     Pointer { pointee: ScalarType },
     Vector(VectorType),
@@ -373,6 +378,7 @@ impl HirType {
         match self {
             Self::I32 => Some(ScalarType::I32),
             Self::F32 => Some(ScalarType::F32),
+            Self::F64 => Some(ScalarType::F64),
             Self::CInteger(kind) => Some(ScalarType::CInteger(kind)),
             Self::Void | Self::Pointer { .. } | Self::Vector(_) | Self::Mask(_) => None,
         }
@@ -383,6 +389,7 @@ impl HirType {
             Self::Void => ValueType::Void,
             Self::I32 => ValueType::Scalar(ScalarType::I32),
             Self::F32 => ValueType::Scalar(ScalarType::F32),
+            Self::F64 => ValueType::Scalar(ScalarType::F64),
             Self::CInteger(kind) => ValueType::Scalar(ScalarType::CInteger(kind)),
             Self::Pointer { pointee } => ValueType::Pointer { pointee },
             Self::Vector(ty) => ValueType::Vector(ty),
@@ -395,6 +402,7 @@ impl HirType {
             Self::Void => "void".to_string(),
             Self::I32 => "i32".to_string(),
             Self::F32 => "f32".to_string(),
+            Self::F64 => "f64".to_string(),
             Self::CInteger(kind) => kind.name().to_string(),
             Self::Pointer { pointee } => format!("*{}", pointee.name()),
             Self::Vector(ty) => ty.name(),
@@ -462,6 +470,7 @@ pub enum ConstValue {
     I32(i32),
     Integer { bits: u64, ty: ScalarType },
     F32(u32),
+    F64(u64),
 }
 
 impl ConstValue {
@@ -470,6 +479,7 @@ impl ConstValue {
             ScalarType::I32 => Self::I32(0),
             ScalarType::CInteger(_) => Self::Integer { bits: 0, ty },
             ScalarType::F32 => Self::F32(0.0f32.to_bits()),
+            ScalarType::F64 => Self::F64(0.0f64.to_bits()),
         }
     }
 
@@ -478,6 +488,7 @@ impl ConstValue {
             Self::I32(_) => ScalarType::I32,
             Self::Integer { ty, .. } => ty,
             Self::F32(_) => ScalarType::F32,
+            Self::F64(_) => ScalarType::F64,
         }
     }
 
@@ -486,6 +497,7 @@ impl ConstValue {
             Self::I32(value) => value as u32 as u64,
             Self::Integer { bits, .. } => bits,
             Self::F32(bits) => u64::from(bits),
+            Self::F64(bits) => bits,
         }
     }
 
@@ -494,6 +506,7 @@ impl ConstValue {
             Self::I32(value) => i128::from(value),
             Self::Integer { bits, ty } => integer_bits_to_i128(bits, ty),
             Self::F32(bits) => f32::from_bits(bits) as i128,
+            Self::F64(bits) => f64::from_bits(bits) as i128,
         }
     }
 
@@ -502,6 +515,7 @@ impl ConstValue {
             Self::I32(value) => value as u32 as u128,
             Self::Integer { bits, .. } => u128::from(bits),
             Self::F32(bits) => f32::from_bits(bits) as u128,
+            Self::F64(bits) => f64::from_bits(bits) as u128,
         }
     }
 
@@ -510,6 +524,7 @@ impl ConstValue {
             Self::I32(value) => value,
             Self::Integer { .. } => self.to_i128() as i32,
             Self::F32(bits) => f32::from_bits(bits) as i32,
+            Self::F64(bits) => f64::from_bits(bits) as i32,
         }
     }
 
@@ -518,6 +533,16 @@ impl ConstValue {
             Self::I32(value) => value as f32,
             Self::Integer { .. } => self.to_i128() as f32,
             Self::F32(bits) => f32::from_bits(bits),
+            Self::F64(bits) => f64::from_bits(bits) as f32,
+        }
+    }
+
+    pub fn to_f64(self) -> f64 {
+        match self {
+            Self::I32(value) => f64::from(value),
+            Self::Integer { .. } => self.to_i128() as f64,
+            Self::F32(bits) => f64::from(f32::from_bits(bits)),
+            Self::F64(bits) => f64::from_bits(bits),
         }
     }
 
@@ -526,6 +551,7 @@ impl ConstValue {
             Self::I32(value) => value != 0,
             Self::Integer { bits, .. } => bits != 0,
             Self::F32(bits) => f32::from_bits(bits) != 0.0,
+            Self::F64(bits) => f64::from_bits(bits) != 0.0,
         }
     }
 
@@ -537,6 +563,7 @@ impl ConstValue {
                 ty,
             },
             ScalarType::F32 => Self::F32(self.to_f32().to_bits()),
+            ScalarType::F64 => Self::F64(self.to_f64().to_bits()),
         }
     }
 
@@ -545,6 +572,7 @@ impl ConstValue {
             Self::I32(value) => value as u32,
             Self::Integer { bits, .. } => bits as u32,
             Self::F32(bits) => bits,
+            Self::F64(bits) => bits as u32,
         }
     }
 
@@ -555,6 +583,7 @@ impl ConstValue {
             Self::I32(value) => value as u32 as u64,
             Self::Integer { bits, .. } => bits,
             Self::F32(bits) => u64::from(bits),
+            Self::F64(bits) => bits,
         };
         if bytes <= 4 {
             vec![bits as u32]
@@ -568,6 +597,7 @@ impl ConstValue {
             Self::I32(value) => format!("i32:{value}"),
             Self::Integer { bits, ty } => format!("{}:0x{bits:x}", ty.name()),
             Self::F32(bits) => format!("f32:0x{bits:08x}"),
+            Self::F64(bits) => format!("f64:0x{bits:016x}"),
         }
     }
 }
@@ -583,6 +613,7 @@ fn cast_integer_bits(value: ConstValue, target: ScalarType) -> u64 {
         }
         ConstValue::Integer { .. } => truncate_integer_bits(value.to_u128(), target),
         ConstValue::F32(bits) => truncate_signed_integer(f32::from_bits(bits) as i128, target),
+        ConstValue::F64(bits) => truncate_signed_integer(f64::from_bits(bits) as i128, target),
     }
 }
 
@@ -590,7 +621,7 @@ fn const_value_is_signed_integer(ty: ScalarType) -> bool {
     match ty {
         ScalarType::I32 => true,
         ScalarType::CInteger(kind) => kind.is_signed(),
-        ScalarType::F32 => false,
+        ScalarType::F32 | ScalarType::F64 => false,
     }
 }
 
@@ -601,6 +632,7 @@ fn truncate_signed_integer(value: i128, ty: ScalarType) -> u64 {
 fn truncate_integer_bits(value: u128, ty: ScalarType) -> u64 {
     let bits = match ty {
         ScalarType::I32 | ScalarType::F32 => 32,
+        ScalarType::F64 => 64,
         ScalarType::CInteger(kind) => kind.bits(),
     };
     if bits >= 64 {
@@ -614,7 +646,7 @@ fn integer_bits_to_i128(bits: u64, ty: ScalarType) -> i128 {
     let Some(kind) = (match ty {
         ScalarType::I32 => Some(CIntegerKind::Int(IntSign::Signed)),
         ScalarType::CInteger(kind) => Some(kind),
-        ScalarType::F32 => None,
+        ScalarType::F32 | ScalarType::F64 => None,
     }) else {
         return i128::from(bits);
     };

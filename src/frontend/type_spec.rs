@@ -50,6 +50,7 @@ pub enum TypeSpecBuiltin {
     Void,
     Int,
     Float,
+    Double,
 }
 
 impl TypeSpecBuiltin {
@@ -58,6 +59,7 @@ impl TypeSpecBuiltin {
             Self::Void => "void",
             Self::Int => "int",
             Self::Float => "float",
+            Self::Double => "double",
         }
     }
 }
@@ -322,13 +324,15 @@ const FIELD_MAPPINGS: &[TypeSpecFieldMapping] = &[
 pub enum TypeFeature {
     Aliases,
     ScalarIntegers,
+    ScalarFloats,
     RvvVectorIntrinsics,
 }
 
 impl TypeFeature {
-    const ALL: [Self; 3] = [
+    const ALL: [Self; 4] = [
         Self::Aliases,
         Self::ScalarIntegers,
+        Self::ScalarFloats,
         Self::RvvVectorIntrinsics,
     ];
 
@@ -336,7 +340,8 @@ impl TypeFeature {
         match self {
             Self::Aliases => 1 << 0,
             Self::ScalarIntegers => 1 << 1,
-            Self::RvvVectorIntrinsics => 1 << 2,
+            Self::ScalarFloats => 1 << 2,
+            Self::RvvVectorIntrinsics => 1 << 3,
         }
     }
 
@@ -344,6 +349,7 @@ impl TypeFeature {
         match self {
             Self::Aliases => "aliases",
             Self::ScalarIntegers => "scalar-integers",
+            Self::ScalarFloats => "scalar-floats",
             Self::RvvVectorIntrinsics => "rvv-vector-intrinsics",
         }
     }
@@ -423,6 +429,14 @@ pub(crate) fn validate_type_configuration(
     if !type_spec.aliases().is_empty() && !type_features.contains(TypeFeature::Aliases) {
         return Err(TypeConfigurationError::AliasesRequireFeature);
     }
+    if type_spec
+        .aliases()
+        .iter()
+        .any(|alias| alias.target() == TypeSpecBuiltin::Double)
+        && !type_features.contains(TypeFeature::ScalarFloats)
+    {
+        return Err(TypeConfigurationError::DoubleAliasesRequireScalarFloats);
+    }
     Ok(())
 }
 
@@ -430,6 +444,7 @@ pub(crate) fn validate_type_configuration(
 pub(crate) enum TypeConfigurationError {
     TypeFeaturesRequireCommonC { features: TypeFeatureSet },
     AliasesRequireFeature,
+    DoubleAliasesRequireScalarFloats,
 }
 
 impl fmt::Display for TypeConfigurationError {
@@ -442,6 +457,10 @@ impl fmt::Display for TypeConfigurationError {
             Self::AliasesRequireFeature => write!(
                 f,
                 "type aliases in configured aliases require type feature 'aliases'"
+            ),
+            Self::DoubleAliasesRequireScalarFloats => write!(
+                f,
+                "configured aliases targeting 'double' require type feature 'scalar-floats'"
             ),
         }
     }
@@ -704,6 +723,7 @@ fn encode_builtin(writer: &mut CanonicalWriter, builtin: TypeSpecBuiltin) {
         TypeSpecBuiltin::Void => 0,
         TypeSpecBuiltin::Int => 1,
         TypeSpecBuiltin::Float => 2,
+        TypeSpecBuiltin::Double => 3,
     });
 }
 
@@ -798,6 +818,26 @@ mod tests {
             Some(TypeSpecBuiltin::Int)
         );
         assert_eq!(super::ExecutableTypeSpec::field_mappings().len(), 3);
+    }
+
+    #[test]
+    fn parses_double_alias_target() {
+        let executable = DraftTypeSpec::from_json(
+            r#"{
+                "schema_version": 1,
+                "aliases": [
+                    { "name": "real64", "target": "double", "binding": "contextual" }
+                ]
+            }"#,
+        )
+        .expect("double alias JSON must parse")
+        .validate()
+        .expect("double alias must validate");
+
+        assert_eq!(
+            executable.alias("real64").map(|alias| alias.target()),
+            Some(TypeSpecBuiltin::Double)
+        );
     }
 
     #[test]
@@ -983,12 +1023,12 @@ mod tests {
         );
         assert!(TypeFeatureSet::empty().is_empty());
         assert_eq!(
-            "aliases,scalar-integers,rvv-vector-intrinsics".parse::<TypeFeatureSet>(),
+            "aliases,scalar-integers,scalar-floats,rvv-vector-intrinsics".parse::<TypeFeatureSet>(),
             Ok(TypeFeatureSet::all_supported())
         );
         assert_eq!(
             TypeFeatureSet::all_supported().to_string(),
-            "aliases,scalar-integers,rvv-vector-intrinsics"
+            "aliases,scalar-integers,scalar-floats,rvv-vector-intrinsics"
         );
         assert!(!TypeFeatureSet::all_supported().is_empty());
         assert_eq!(
@@ -996,11 +1036,13 @@ mod tests {
             vec![
                 TypeFeature::Aliases,
                 TypeFeature::ScalarIntegers,
+                TypeFeature::ScalarFloats,
                 TypeFeature::RvvVectorIntrinsics
             ]
         );
         assert!(TypeFeatureSet::all_supported().contains(TypeFeature::Aliases));
         assert!(TypeFeatureSet::all_supported().contains(TypeFeature::ScalarIntegers));
+        assert!(TypeFeatureSet::all_supported().contains(TypeFeature::ScalarFloats));
         assert!(TypeFeatureSet::all_supported().contains(TypeFeature::RvvVectorIntrinsics));
         assert_eq!(
             "aliases,aliases".parse::<TypeFeatureSet>(),

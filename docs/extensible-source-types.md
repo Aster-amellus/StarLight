@@ -35,9 +35,9 @@ cannot install parser code or an arbitrary grammar.
 
 Language profile, existing CommonC features, and extensible type features are
 independent gates. Enabling one never implicitly enables another. Configured
-aliases, scalar integers, and the explicit RVV intrinsic subset have separate
-gates. Later scalar formats and vector families are added only with their
-complete semantic path.
+aliases, scalar integers, scalar floating types, and the explicit RVV intrinsic
+subset have separate gates. Later scalar formats and vector families are added
+only with their complete semantic path.
 
 The default configuration remains SysY2022 with no CommonC or extensible type
 features. A non-empty type descriptor under that default must fail before
@@ -46,8 +46,10 @@ rules, and target capabilities also fail closed.
 
 ## Type Spec schema version 1
 
-Version 1 configures aliases to already supported builtin types. It deliberately
-does not claim support for new integer widths, floating formats, or vectors.
+Version 1 configures aliases to already supported builtin types. The supported
+targets are `void`, `int`, `float`, and `double`; a `double` alias requires both
+the `aliases` and `scalar-floats` gates. The schema does not define arbitrary
+integer widths, floating formats, layouts, ABI rules, or vectors.
 
 ```json
 {
@@ -62,6 +64,11 @@ does not claim support for new integer widths, floating formats, or vectors.
       "name": "reserved_float_t",
       "target": "float",
       "binding": "reserved"
+    },
+    {
+      "name": "real64_t",
+      "target": "double",
+      "binding": "contextual"
     }
   ]
 }
@@ -106,6 +113,27 @@ unknown JSON fields are validation errors.
 Each milestone keeps all earlier defaults and regressions green. A gate is not
 enabled publicly until its positive execution cases and unsupported-target
 negative cases both pass.
+
+## Executable T2 scalar subset
+
+The CommonC scalar implementation targets RV64GC with the LP64D ABI:
+
+- `scalar-integers` enables the C signed/unsigned `char`, `short`, `int`,
+  `long`, and `long long` families plus `_Bool`;
+- `scalar-floats` enables `double` as IEEE-754 binary64 with size/alignment 8/8;
+- unsuffixed CommonC floating constants are binary64, while `f`/`F` suffixes
+  select binary32; hexadecimal constants are rounded directly to the selected
+  format without an intermediate narrowing conversion;
+- the usual arithmetic conversions prefer binary64 over binary32 and integers;
+- scalar globals, locals, arrays, pointers, function arguments and returns,
+  integer/float conversions, RV64D loads/stores/arithmetic/comparisons, and
+  8-byte register spills are executable at O0 and O1;
+- LP64D floating argument registers, integer-register fallback, stack fallback,
+  and `fa0` returns follow the same ABI plan used for cross-compiler calls.
+
+`long double` and `l`/`L` constants fail with a target-specific diagnostic.
+LP64D defines `long double` as a distinct 16-byte binary128 type, so treating it
+as binary64 would be an ABI and value-semantics bug.
 
 ## Executable T4 subset
 

@@ -654,8 +654,9 @@ fn copy_is_trivial(inst: &MachineInst) -> bool {
 
 fn remove_trivial_parallel_copies(inst: &mut MachineInst) -> usize {
     let mut operands = Vec::new();
+    let mut copy_widths = Vec::new();
     let mut removed = 0usize;
-    for pair in inst.operands.chunks(2) {
+    for (pair_index, pair) in inst.operands.chunks(2).enumerate() {
         let [dst, src] = pair else {
             operands.extend_from_slice(pair);
             continue;
@@ -665,9 +666,13 @@ fn remove_trivial_parallel_copies(inst: &mut MachineInst) -> usize {
         } else {
             operands.push(dst.clone());
             operands.push(src.clone());
+            if let Some(width) = inst.copy_widths.get(pair_index).copied() {
+                copy_widths.push(width);
+            }
         }
     }
     inst.operands = operands;
+    inst.copy_widths = copy_widths;
     removed
 }
 

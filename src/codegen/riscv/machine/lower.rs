@@ -258,8 +258,13 @@ impl<'a> LowerContext<'a> {
                         int_bits_to_float: false,
                     });
                 }
-                Rv64ArgLocation::IntReg(src) if ty == MirType::F32 => {
-                    let tmp = self.temp(RegClass::Int, Some(MirType::I32), "param_int_bits");
+                Rv64ArgLocation::IntReg(src) if matches!(ty, MirType::F32 | MirType::F64) => {
+                    let bits_ty = if ty == MirType::F64 {
+                        MirType::CInteger(CIntegerKind::Long(crate::hir::IntSign::Unsigned))
+                    } else {
+                        MirType::I32
+                    };
+                    let tmp = self.temp(RegClass::Int, Some(bits_ty), "param_int_bits");
                     parallel_copies.push(reg(MachineReg::virt(tmp)));
                     parallel_copies.push(reg(MachineReg::phys(src)));
                     captured.push(CapturedParam::Reg {
@@ -304,13 +309,16 @@ impl<'a> LowerContext<'a> {
                     int_bits_to_float,
                 } => {
                     let value = if int_bits_to_float {
-                        let tmp =
-                            self.temp(RegClass::Float, Some(MirType::F32), "param_float_bits");
+                        let tmp = self.temp(RegClass::Float, Some(ty), "param_float_bits");
                         // The integer fallback carries the IEEE-754 payload, not a
-                        // numerically converted integer. `fmv.w.x` restores its low
-                        // 32 bits in the callee's floating-point register class.
+                        // numerically converted integer. The matching `fmv.*.x`
+                        // restores all source-format bits in the FP register class.
                         self.inst(
-                            MachineOpcode::Rv(RvOpcode::FmvWX),
+                            MachineOpcode::Rv(if ty == MirType::F64 {
+                                RvOpcode::FmvDX
+                            } else {
+                                RvOpcode::FmvWX
+                            }),
                             vec![reg(MachineReg::virt(tmp)), reg(value)],
                         );
                         MachineReg::virt(tmp)
@@ -322,6 +330,7 @@ impl<'a> LowerContext<'a> {
                 CapturedParam::Stack { target, ty, offset } => {
                     let (class, opcode, name) = match ty {
                         MirType::F32 => (RegClass::Float, RvOpcode::Flw, "param_stack_float"),
+                        MirType::F64 => (RegClass::Float, RvOpcode::Fld, "param_stack_double"),
                         MirType::I32 | MirType::CInteger(_) | MirType::Pointer { .. } => {
                             (RegClass::Int, RvOpcode::Ld, "param_stack_int")
                         }
@@ -1090,12 +1099,21 @@ impl<'a> LowerContext<'a> {
                     copies.push(reg(value));
                 }
                 Rv64ArgLocation::IntReg(dst) => {
-                    let value = if ty == MirType::F32 {
-                        let bits = self.temp(RegClass::Int, Some(MirType::I32), "float_arg_bits");
+                    let value = if matches!(ty, MirType::F32 | MirType::F64) {
+                        let bits_ty = if ty == MirType::F64 {
+                            MirType::CInteger(CIntegerKind::Long(crate::hir::IntSign::Unsigned))
+                        } else {
+                            MirType::I32
+                        };
+                        let bits = self.temp(RegClass::Int, Some(bits_ty), "float_arg_bits");
                         // Preserve the float bit pattern while changing only
                         // register classes for the integer-convention fallback.
                         self.inst(
-                            MachineOpcode::Rv(RvOpcode::FmvXW),
+                            MachineOpcode::Rv(if ty == MirType::F64 {
+                                RvOpcode::FmvXD
+                            } else {
+                                RvOpcode::FmvXW
+                            }),
                             vec![reg(MachineReg::virt(bits)), reg(value)],
                         );
                         MachineReg::virt(bits)
@@ -1120,7 +1138,7 @@ impl<'a> LowerContext<'a> {
         offset: i64,
     ) {
         let value = match ty {
-            MirType::F32 | MirType::Pointer { .. } => value,
+            MirType::F32 | MirType::F64 | MirType::Pointer { .. } => value,
             MirType::I32 | MirType::CInteger(_) => self.extend_scalar_for_abi(value, ty, abi),
             MirType::Void => return,
             MirType::Vector(_) | MirType::Mask(_) => return,
@@ -1128,6 +1146,7 @@ impl<'a> LowerContext<'a> {
         self.inst(
             MachineOpcode::Rv(match ty {
                 MirType::F32 => RvOpcode::Fsw,
+                MirType::F64 => RvOpcode::Fsd,
                 MirType::I32 | MirType::CInteger(_) | MirType::Pointer { .. } => RvOpcode::Sd,
                 MirType::Void => return,
                 MirType::Vector(_) | MirType::Mask(_) => return,
@@ -1232,6 +1251,7 @@ impl<'a> LowerContext<'a> {
             MirType::Void
             | MirType::I32
             | MirType::F32
+            | MirType::F64
             | MirType::Pointer { .. }
             | MirType::Vector(_)
             | MirType::Mask(_) => value,
@@ -1269,6 +1289,10 @@ impl<'a> LowerContext<'a> {
                         MachineOpcode::Rv(RvOpcode::FsgnjnS),
                         vec![reg(MachineReg::virt(dst)), reg(arg), reg(arg)],
                     ),
+                    (MirUnaryOp::Neg, ScalarType::F64) => self.inst(
+                        MachineOpcode::Rv(RvOpcode::FsgnjnD),
+                        vec![reg(MachineReg::virt(dst)), reg(arg), reg(arg)],
+                    ),
                     (MirUnaryOp::Not, ScalarType::I32 | ScalarType::CInteger(_)) => self.inst(
                         MachineOpcode::Rv(RvOpcode::Sltiu),
                         vec![reg(MachineReg::virt(dst)), reg(arg), MachineOperand::imm(1)],
@@ -1282,6 +1306,23 @@ impl<'a> LowerContext<'a> {
                         );
                         self.inst(
                             MachineOpcode::Rv(RvOpcode::FeqS),
+                            vec![
+                                reg(MachineReg::virt(eq)),
+                                reg(arg),
+                                reg(MachineReg::virt(zero)),
+                            ],
+                        );
+                        return Ok(MachineReg::virt(eq));
+                    }
+                    (MirUnaryOp::Not, ScalarType::F64) => {
+                        let zero = self.temp(RegClass::Float, Some(MirType::F64), "dzero");
+                        let eq = self.temp(RegClass::Int, Some(MirType::I32), "deqz");
+                        self.inst(
+                            MachineOpcode::Rv(RvOpcode::FmvDX),
+                            vec![reg(MachineReg::virt(zero)), reg(MachineReg::phys(ZERO))],
+                        );
+                        self.inst(
+                            MachineOpcode::Rv(RvOpcode::FeqD),
                             vec![
                                 reg(MachineReg::virt(eq)),
                                 reg(arg),
@@ -1476,6 +1517,26 @@ impl<'a> LowerContext<'a> {
             (MirBinaryOp::Sub, ScalarType::F32) => self.rv3(RvOpcode::FsubS, dst, lhs, rhs),
             (MirBinaryOp::Mul, ScalarType::F32) => self.rv3(RvOpcode::FmulS, dst, lhs, rhs),
             (MirBinaryOp::Div, ScalarType::F32) => self.rv3(RvOpcode::FdivS, dst, lhs, rhs),
+            (MirBinaryOp::Eq, ScalarType::F64) => self.rv3(RvOpcode::FeqD, dst, lhs, rhs),
+            (MirBinaryOp::Ne, ScalarType::F64) => {
+                self.rv3(RvOpcode::FeqD, dst, lhs, rhs);
+                self.inst(
+                    MachineOpcode::Rv(RvOpcode::Xori),
+                    vec![
+                        reg(MachineReg::virt(dst)),
+                        reg(MachineReg::virt(dst)),
+                        MachineOperand::imm(1),
+                    ],
+                );
+            }
+            (MirBinaryOp::Lt, ScalarType::F64) => self.rv3(RvOpcode::FltD, dst, lhs, rhs),
+            (MirBinaryOp::Le, ScalarType::F64) => self.rv3(RvOpcode::FleD, dst, lhs, rhs),
+            (MirBinaryOp::Gt, ScalarType::F64) => self.rv3(RvOpcode::FltD, dst, rhs, lhs),
+            (MirBinaryOp::Ge, ScalarType::F64) => self.rv3(RvOpcode::FleD, dst, rhs, lhs),
+            (MirBinaryOp::Add, ScalarType::F64) => self.rv3(RvOpcode::FaddD, dst, lhs, rhs),
+            (MirBinaryOp::Sub, ScalarType::F64) => self.rv3(RvOpcode::FsubD, dst, lhs, rhs),
+            (MirBinaryOp::Mul, ScalarType::F64) => self.rv3(RvOpcode::FmulD, dst, lhs, rhs),
+            (MirBinaryOp::Div, ScalarType::F64) => self.rv3(RvOpcode::FdivD, dst, lhs, rhs),
             (MirBinaryOp::And | MirBinaryOp::Or, _) => {
                 return Err(CompileError::new(
                     "internal error: short-circuit op should not reach machine lowering",
@@ -1488,7 +1549,7 @@ impl<'a> LowerContext<'a> {
                 | MirBinaryOp::BitXor
                 | MirBinaryOp::Shl
                 | MirBinaryOp::Shr,
-                ScalarType::F32,
+                ScalarType::F32 | ScalarType::F64,
             ) => {
                 return Err(CompileError::new("internal error: invalid float binary op"));
             }
@@ -2070,10 +2131,16 @@ impl<'a> LowerContext<'a> {
             let value = self.normalize_integer_value(value, from);
             return Ok(self.normalize_integer_value(value, to));
         }
-        if from == ScalarType::F32 && to == ScalarType::CInteger(CIntegerKind::Bool) {
-            let zero = self.temp(RegClass::Float, Some(MirType::F32), "fzero");
+        if matches!(from, ScalarType::F32 | ScalarType::F64)
+            && to == ScalarType::CInteger(CIntegerKind::Bool)
+        {
+            let zero = self.temp(RegClass::Float, Some(scalar_mir_type(from)), "fzero");
             self.inst(
-                MachineOpcode::Rv(RvOpcode::FcvtSW),
+                MachineOpcode::Rv(if from == ScalarType::F64 {
+                    RvOpcode::FmvDX
+                } else {
+                    RvOpcode::FmvWX
+                }),
                 vec![
                     reg(MachineReg::virt(zero)),
                     reg(MachineReg::phys(super::target::ZERO)),
@@ -2081,7 +2148,11 @@ impl<'a> LowerContext<'a> {
             );
             let eq = self.temp(RegClass::Int, Some(MirType::I32), "fbool_eqz");
             self.inst(
-                MachineOpcode::Rv(RvOpcode::FeqS),
+                MachineOpcode::Rv(if from == ScalarType::F64 {
+                    RvOpcode::FeqD
+                } else {
+                    RvOpcode::FeqS
+                }),
                 vec![
                     reg(MachineReg::virt(eq)),
                     reg(value),
@@ -2109,6 +2180,22 @@ impl<'a> LowerContext<'a> {
                 MachineOpcode::Rv(RvOpcode::FcvtWS),
                 vec![reg(MachineReg::virt(dst)), reg(value)],
             ),
+            (ScalarType::I32, ScalarType::F64) => self.inst(
+                MachineOpcode::Rv(RvOpcode::FcvtDW),
+                vec![reg(MachineReg::virt(dst)), reg(value)],
+            ),
+            (ScalarType::F64, ScalarType::I32) => self.inst(
+                MachineOpcode::Rv(RvOpcode::FcvtWD),
+                vec![reg(MachineReg::virt(dst)), reg(value)],
+            ),
+            (ScalarType::F32, ScalarType::F64) => self.inst(
+                MachineOpcode::Rv(RvOpcode::FcvtDS),
+                vec![reg(MachineReg::virt(dst)), reg(value)],
+            ),
+            (ScalarType::F64, ScalarType::F32) => self.inst(
+                MachineOpcode::Rv(RvOpcode::FcvtSD),
+                vec![reg(MachineReg::virt(dst)), reg(value)],
+            ),
             (ScalarType::CInteger(_), ScalarType::F32) => {
                 let value = self.normalize_integer_value(value, from);
                 self.inst(
@@ -2119,6 +2206,20 @@ impl<'a> LowerContext<'a> {
             (ScalarType::F32, ScalarType::CInteger(_)) => {
                 self.inst(
                     MachineOpcode::Rv(integer_from_float_opcode(to)),
+                    vec![reg(MachineReg::virt(dst)), reg(value)],
+                );
+                return Ok(self.normalize_integer_value(MachineReg::virt(dst), to));
+            }
+            (ScalarType::CInteger(_), ScalarType::F64) => {
+                let value = self.normalize_integer_value(value, from);
+                self.inst(
+                    MachineOpcode::Rv(double_from_integer_opcode(from)),
+                    vec![reg(MachineReg::virt(dst)), reg(value)],
+                );
+            }
+            (ScalarType::F64, ScalarType::CInteger(_)) => {
+                self.inst(
+                    MachineOpcode::Rv(integer_from_double_opcode(to)),
                     vec![reg(MachineReg::virt(dst)), reg(value)],
                 );
                 return Ok(self.normalize_integer_value(MachineReg::virt(dst), to));
@@ -2160,6 +2261,7 @@ impl<'a> LowerContext<'a> {
                 }
                 let bits = match value {
                     ConstValue::F32(bits) => bits as i32,
+                    ConstValue::F64(_) => value.to_f32().to_bits() as i32,
                     ConstValue::I32(value) => value,
                     ConstValue::Integer { .. } => value.to_i32(),
                 };
@@ -2172,7 +2274,7 @@ impl<'a> LowerContext<'a> {
                     ],
                 );
                 match value {
-                    ConstValue::F32(_) => self.inst(
+                    ConstValue::F32(_) | ConstValue::F64(_) => self.inst(
                         MachineOpcode::Rv(RvOpcode::FmvWX),
                         vec![reg(MachineReg::virt(dst)), reg(MachineReg::virt(int_tmp))],
                     ),
@@ -2181,6 +2283,34 @@ impl<'a> LowerContext<'a> {
                         vec![reg(MachineReg::virt(dst)), reg(MachineReg::virt(int_tmp))],
                     ),
                 }
+                MachineReg::virt(dst)
+            }
+            MirType::F64 => {
+                let dst = self.temp(RegClass::Float, Some(MirType::F64), "dconst");
+                let bits = match value {
+                    ConstValue::F64(bits) => bits,
+                    _ => value.to_f64().to_bits(),
+                };
+                if bits == 0 {
+                    self.inst(
+                        MachineOpcode::Rv(RvOpcode::FmvDX),
+                        vec![reg(MachineReg::virt(dst)), reg(MachineReg::phys(ZERO))],
+                    );
+                    return MachineReg::virt(dst);
+                }
+                let int_ty = MirType::CInteger(CIntegerKind::Long(crate::hir::IntSign::Unsigned));
+                let int_tmp = self.temp(RegClass::Int, Some(int_ty), "dconst_bits");
+                self.inst(
+                    MachineOpcode::Pseudo(PseudoOpcode::LoadImm),
+                    vec![
+                        reg(MachineReg::virt(int_tmp)),
+                        MachineOperand::imm(bits as i64),
+                    ],
+                );
+                self.inst(
+                    MachineOpcode::Rv(RvOpcode::FmvDX),
+                    vec![reg(MachineReg::virt(dst)), reg(MachineReg::virt(int_tmp))],
+                );
                 MachineReg::virt(dst)
             }
             MirType::I32 | MirType::CInteger(_) | MirType::Pointer { .. } => {
@@ -2207,6 +2337,14 @@ impl<'a> LowerContext<'a> {
                 let dst = self.temp(RegClass::Float, Some(MirType::F32), "fzero");
                 self.inst(
                     MachineOpcode::Rv(RvOpcode::FmvWX),
+                    vec![reg(MachineReg::virt(dst)), reg(MachineReg::phys(ZERO))],
+                );
+                MachineReg::virt(dst)
+            }
+            MirType::F64 => {
+                let dst = self.temp(RegClass::Float, Some(MirType::F64), "dzero");
+                self.inst(
+                    MachineOpcode::Rv(RvOpcode::FmvDX),
                     vec![reg(MachineReg::virt(dst)), reg(MachineReg::phys(ZERO))],
                 );
                 MachineReg::virt(dst)
@@ -2499,6 +2637,7 @@ impl<'a> LowerContext<'a> {
             MirType::CInteger(kind) => c_integer_load_opcode(kind),
             MirType::Pointer { .. } => RvOpcode::Ld,
             MirType::F32 => RvOpcode::Flw,
+            MirType::F64 => RvOpcode::Fld,
             MirType::Void => return MachineReg::phys(ZERO),
             MirType::Vector(_) | MirType::Mask(_) => return MachineReg::phys(ZERO),
         };
@@ -2540,6 +2679,7 @@ impl<'a> LowerContext<'a> {
             MirType::CInteger(kind) => c_integer_store_opcode(kind),
             MirType::Pointer { .. } => RvOpcode::Sd,
             MirType::F32 => RvOpcode::Fsw,
+            MirType::F64 => RvOpcode::Fsd,
             MirType::Void => return,
             MirType::Vector(_) | MirType::Mask(_) => return,
         };
@@ -2632,8 +2772,34 @@ impl<'a> LowerContext<'a> {
     }
 
     fn inst(&mut self, opcode: MachineOpcode, operands: Vec<MachineOperand>) {
-        self.machine
-            .append_inst(self.current_block, MachineInst::new(opcode, operands));
+        let copy_widths = match opcode {
+            MachineOpcode::Pseudo(PseudoOpcode::Copy) => operands
+                .chunks(2)
+                .map(|pair| self.copy_pair_width(pair))
+                .collect(),
+            MachineOpcode::Pseudo(PseudoOpcode::ParallelCopy) => operands
+                .chunks(2)
+                .map(|pair| self.copy_pair_width(pair))
+                .collect(),
+            _ => Vec::new(),
+        };
+        self.machine.append_inst(
+            self.current_block,
+            MachineInst::new(opcode, operands).with_copy_widths(copy_widths),
+        );
+    }
+
+    fn copy_pair_width(&self, pair: &[MachineOperand]) -> u8 {
+        pair.iter()
+            .filter_map(|operand| match operand {
+                MachineOperand::Reg(MachineReg::Virt(vreg)) => {
+                    self.machine.vregs.get(*vreg).and_then(|decl| decl.ty)
+                }
+                _ => None,
+            })
+            .any(|ty| ty == MirType::F64)
+            .then_some(64)
+            .unwrap_or(32)
     }
 
     fn inst_with_implicits(
@@ -2749,6 +2915,7 @@ impl<'a> LowerContext<'a> {
                 ConstValue::I32(_) => MirType::I32,
                 ConstValue::Integer { ty, .. } => scalar_mir_type(*ty),
                 ConstValue::F32(_) => MirType::F32,
+                ConstValue::F64(_) => MirType::F64,
             }),
             LirOperand::Copy(place) | LirOperand::Move(place) => self.place_type(place),
         }
@@ -2842,7 +3009,7 @@ fn reg(reg_value: MachineReg) -> MachineOperand {
 fn reg_class_for_type(ty: MirType) -> Option<RegClass> {
     match ty {
         MirType::I32 | MirType::CInteger(_) | MirType::Pointer { .. } => Some(RegClass::Int),
-        MirType::F32 => Some(RegClass::Float),
+        MirType::F32 | MirType::F64 => Some(RegClass::Float),
         MirType::Void => None,
         MirType::Vector(_) | MirType::Mask(_) => Some(RegClass::Int),
     }
@@ -2851,7 +3018,7 @@ fn reg_class_for_type(ty: MirType) -> Option<RegClass> {
 fn reg_class_for_scalar(ty: ScalarType) -> RegClass {
     match ty {
         ScalarType::I32 | ScalarType::CInteger(_) => RegClass::Int,
-        ScalarType::F32 => RegClass::Float,
+        ScalarType::F32 | ScalarType::F64 => RegClass::Float,
     }
 }
 
@@ -2860,6 +3027,7 @@ fn integer_scalar_bits(ty: ScalarType) -> u8 {
         ScalarType::I32 => 32,
         ScalarType::CInteger(kind) => kind.bits(),
         ScalarType::F32 => 32,
+        ScalarType::F64 => 64,
     }
 }
 
@@ -2867,7 +3035,7 @@ fn integer_scalar_is_signed(ty: ScalarType) -> bool {
     match ty {
         ScalarType::I32 => true,
         ScalarType::CInteger(kind) => kind.is_signed(),
-        ScalarType::F32 => false,
+        ScalarType::F32 | ScalarType::F64 => false,
     }
 }
 
@@ -2951,12 +3119,30 @@ fn float_from_integer_opcode(ty: ScalarType) -> RvOpcode {
     }
 }
 
+fn double_from_integer_opcode(ty: ScalarType) -> RvOpcode {
+    match (integer_scalar_is_64_bit(ty), integer_scalar_is_signed(ty)) {
+        (true, true) => RvOpcode::FcvtDL,
+        (true, false) => RvOpcode::FcvtDLu,
+        (false, true) => RvOpcode::FcvtDW,
+        (false, false) => RvOpcode::FcvtDWu,
+    }
+}
+
 fn integer_from_float_opcode(ty: ScalarType) -> RvOpcode {
     match (integer_scalar_is_64_bit(ty), integer_scalar_is_signed(ty)) {
         (true, true) => RvOpcode::FcvtLS,
         (true, false) => RvOpcode::FcvtLuS,
         (false, true) => RvOpcode::FcvtWS,
         (false, false) => RvOpcode::FcvtWuS,
+    }
+}
+
+fn integer_from_double_opcode(ty: ScalarType) -> RvOpcode {
+    match (integer_scalar_is_64_bit(ty), integer_scalar_is_signed(ty)) {
+        (true, true) => RvOpcode::FcvtLD,
+        (true, false) => RvOpcode::FcvtLuD,
+        (false, true) => RvOpcode::FcvtWD,
+        (false, false) => RvOpcode::FcvtWuD,
     }
 }
 
@@ -3478,6 +3664,7 @@ fn scalar_mir_type(ty: ScalarType) -> MirType {
         ScalarType::I32 => MirType::I32,
         ScalarType::CInteger(kind) => MirType::CInteger(kind),
         ScalarType::F32 => MirType::F32,
+        ScalarType::F64 => MirType::F64,
     }
 }
 

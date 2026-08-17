@@ -731,6 +731,7 @@ fn plain_scalar_operand(function: &MirFunction, value: &Operand, element: Scalar
     match value {
         Operand::Const(ConstValue::I32(_)) => element == ScalarType::I32,
         Operand::Const(ConstValue::F32(_)) => element == ScalarType::F32,
+        Operand::Const(ConstValue::F64(_)) => element == ScalarType::F64,
         Operand::Const(ConstValue::Integer { ty, .. }) => element == *ty,
         Operand::Copy(place) => matches!(
             place.as_ref(),

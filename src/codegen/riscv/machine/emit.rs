@@ -381,6 +381,7 @@ fn emit_pseudo(
                 src,
                 reg_class(&inst.operands[0])?,
                 reg_bank(&inst.operands[0])?,
+                inst.copy_widths.first().copied().unwrap_or(32),
             );
             Ok(())
         }
@@ -438,7 +439,10 @@ fn emit_pseudo(
             match reg_class(&inst.operands[0])? {
                 RegClass::Int if object.bytes <= 4 => emit_load_word(out, dst, "s0", offset, "t6"),
                 RegClass::Int => emit_load_reg(out, dst, "s0", offset, "t6"),
-                RegClass::Float => emit_load_float(out, dst, "s0", offset, "t6"),
+                RegClass::Float if object.bytes <= 4 => {
+                    emit_load_float(out, dst, "s0", offset, "t6")
+                }
+                RegClass::Float => emit_load_double(out, dst, "s0", offset, "t6"),
             }
             Ok(())
         }
@@ -460,7 +464,10 @@ fn emit_pseudo(
             match reg_class(&inst.operands[0])? {
                 RegClass::Int if object.bytes <= 4 => emit_store_word(out, src, "s0", offset, "t6"),
                 RegClass::Int => emit_store_reg(out, src, "s0", offset, "t6"),
-                RegClass::Float => emit_store_float(out, src, "s0", offset, "t6"),
+                RegClass::Float if object.bytes <= 4 => {
+                    emit_store_float(out, src, "s0", offset, "t6")
+                }
+                RegClass::Float => emit_store_double(out, src, "s0", offset, "t6"),
             }
             Ok(())
         }
@@ -495,7 +502,7 @@ fn emit_pseudo(
             inst,
             out,
         ),
-        PseudoOpcode::ParallelCopy => emit_parallel_copy(&inst.operands, out),
+        PseudoOpcode::ParallelCopy => emit_parallel_copy(&inst.operands, &inst.copy_widths, out),
     }
 }
 
@@ -607,7 +614,8 @@ fn emit_rv_inst(
         | RvOpcode::Lbu
         | RvOpcode::Lhu
         | RvOpcode::Lwu
-        | RvOpcode::Flw => {
+        | RvOpcode::Flw
+        | RvOpcode::Fld => {
             let dst = reg_name(&operands[0])?;
             let base = reg_name(&operands[1])?;
             let offset = load_store_offset(frame, &operands[2])?;
@@ -618,10 +626,16 @@ fn emit_rv_inst(
                 RvOpcode::Lw => emit_load_word(out, dst, base, offset, "t6"),
                 RvOpcode::Ld => emit_load_reg(out, dst, base, offset, "t6"),
                 RvOpcode::Flw => emit_load_float(out, dst, base, offset, "t6"),
+                RvOpcode::Fld => emit_load_double(out, dst, base, offset, "t6"),
                 _ => unreachable!(),
             }
         }
-        RvOpcode::Sb | RvOpcode::Sh | RvOpcode::Sw | RvOpcode::Sd | RvOpcode::Fsw => {
+        RvOpcode::Sb
+        | RvOpcode::Sh
+        | RvOpcode::Sw
+        | RvOpcode::Sd
+        | RvOpcode::Fsw
+        | RvOpcode::Fsd => {
             let src = reg_name(&operands[0])?;
             let base = reg_name(&operands[1])?;
             let offset = load_store_offset(frame, &operands[2])?;
@@ -632,6 +646,7 @@ fn emit_rv_inst(
                 RvOpcode::Sw => emit_store_word(out, src, base, offset, "t6"),
                 RvOpcode::Sd => emit_store_reg(out, src, base, offset, "t6"),
                 RvOpcode::Fsw => emit_store_float(out, src, base, offset, "t6"),
+                RvOpcode::Fsd => emit_store_double(out, src, base, offset, "t6"),
                 _ => unreachable!(),
             }
         }
@@ -886,10 +901,10 @@ fn estimated_inst_size_upper_bound(inst: &MachineInst) -> u64 {
     match inst.opcode {
         MachineOpcode::Rv(opcode) if opcode.is_branch() => LONG_BRANCH_BYTES,
         MachineOpcode::Rv(RvOpcode::Jal) => LONG_JUMP_BYTES,
-        MachineOpcode::Rv(RvOpcode::Lw | RvOpcode::Ld | RvOpcode::Flw) => {
+        MachineOpcode::Rv(RvOpcode::Lw | RvOpcode::Ld | RvOpcode::Flw | RvOpcode::Fld) => {
             load_store_inst_size_upper_bound(inst)
         }
-        MachineOpcode::Rv(RvOpcode::Sw | RvOpcode::Sd | RvOpcode::Fsw) => {
+        MachineOpcode::Rv(RvOpcode::Sw | RvOpcode::Sd | RvOpcode::Fsw | RvOpcode::Fsd) => {
             load_store_inst_size_upper_bound(inst)
         }
         MachineOpcode::Rv(_) => 4,
@@ -1097,13 +1112,21 @@ fn label_operand(operand: &MachineOperand) -> Result<&str, CompileError> {
     }
 }
 
-fn emit_move(out: &mut Vec<String>, dst: &str, src: &str, class: RegClass, bank: MachineRegBank) {
+fn emit_move(
+    out: &mut Vec<String>,
+    dst: &str,
+    src: &str,
+    class: RegClass,
+    bank: MachineRegBank,
+    width: u8,
+) {
     if dst == src {
         return;
     }
     match bank {
         MachineRegBank::Scalar => match class {
             RegClass::Int => out.push(format!("\tmv {dst}, {src}")),
+            RegClass::Float if width == 64 => out.push(format!("\tfsgnj.d {dst}, {src}, {src}")),
             RegClass::Float => out.push(format!("\tfsgnj.s {dst}, {src}, {src}")),
         },
         MachineRegBank::Vector | MachineRegBank::Mask => {
@@ -1118,14 +1141,16 @@ struct CopyPair {
     src: String,
     class: RegClass,
     bank: MachineRegBank,
+    width: u8,
 }
 
 fn emit_parallel_copy(
     operands: &[MachineOperand],
+    copy_widths: &[u8],
     out: &mut Vec<String>,
 ) -> Result<(), CompileError> {
     let mut pending = Vec::new();
-    for pair in operands.chunks(2) {
+    for (pair_index, pair) in operands.chunks(2).enumerate() {
         let [dst, src] = pair else {
             continue;
         };
@@ -1143,6 +1168,7 @@ fn emit_parallel_copy(
                 src: src_name,
                 class: reg_class(dst)?,
                 bank,
+                width: copy_widths.get(pair_index).copied().unwrap_or(32),
             });
         }
     }
@@ -1160,7 +1186,7 @@ fn emit_parallel_copy(
             .position(|copy| !pending.iter().any(|other| other.src == copy.dst))
         {
             let copy = pending.remove(index);
-            emit_move(out, &copy.dst, &copy.src, copy.class, copy.bank);
+            emit_move(out, &copy.dst, &copy.src, copy.class, copy.bank, copy.width);
             continue;
         }
 
@@ -1175,7 +1201,7 @@ fn emit_parallel_copy(
                 "internal error: parallel copy uses reserved scratch register '{scratch}'"
             )));
         }
-        emit_move(out, scratch, &copy.src, copy.class, copy.bank);
+        emit_move(out, scratch, &copy.src, copy.class, copy.bank, copy.width);
         for pending_copy in &mut pending {
             if pending_copy.src == copy.src {
                 pending_copy.src = scratch.to_string();
@@ -1233,7 +1259,7 @@ mod tests {
             ],
         );
         let mut emitted = Vec::new();
-        emit_parallel_copy(&inst.operands, &mut emitted)
+        emit_parallel_copy(&inst.operands, &inst.copy_widths, &mut emitted)
             .expect("physical parallel copy should emit");
 
         // Each independent cycle needs its own scratch move. Branch-range
@@ -1257,7 +1283,7 @@ mod tests {
             MachineOperand::reg(MachineReg::phys(FT11)),
             MachineOperand::reg(MachineReg::phys(FA2)),
         ];
-        let error = emit_parallel_copy(&operands, &mut Vec::new())
+        let error = emit_parallel_copy(&operands, &[], &mut Vec::new())
             .expect_err("reserved scratch conflict must not emit incorrect moves");
         assert!(
             error

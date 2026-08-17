@@ -23,6 +23,7 @@ pub enum TypeDef {
     Void,
     I32,
     F32,
+    F64,
     CInteger(CIntegerKind),
     Pointer(TypeId),
     Array { element: TypeId, len: ArrayLen },
@@ -80,6 +81,7 @@ pub struct TypeContext {
     void: TypeId,
     i32: TypeId,
     f32: TypeId,
+    f64: TypeId,
     c_bool: TypeId,
     c_plain_char: TypeId,
     c_signed_char: TypeId,
@@ -110,6 +112,7 @@ impl TypeContext {
             void: invalid,
             i32: invalid,
             f32: invalid,
+            f64: invalid,
             c_bool: invalid,
             c_plain_char: invalid,
             c_signed_char: invalid,
@@ -125,6 +128,7 @@ impl TypeContext {
         context.void = context.intern_unchecked(TypeDef::Void);
         context.i32 = context.intern_unchecked(TypeDef::I32);
         context.f32 = context.intern_unchecked(TypeDef::F32);
+        context.f64 = context.intern_unchecked(TypeDef::F64);
         context.c_bool = context.intern_unchecked(TypeDef::CInteger(CIntegerKind::Bool));
         context.c_plain_char = context.intern_unchecked(TypeDef::CInteger(CIntegerKind::PlainChar));
         context.c_signed_char =
@@ -158,6 +162,10 @@ impl TypeContext {
 
     pub const fn f32(&self) -> TypeId {
         self.f32
+    }
+
+    pub const fn f64(&self) -> TypeId {
+        self.f64
     }
 
     pub const fn c_integer(&self, kind: CIntegerKind) -> TypeId {
@@ -307,6 +315,7 @@ impl TypeContext {
             Ok(TypeDef::Void) => f.write_str("void"),
             Ok(TypeDef::I32) => f.write_str("i32"),
             Ok(TypeDef::F32) => f.write_str("f32"),
+            Ok(TypeDef::F64) => f.write_str("f64"),
             Ok(TypeDef::CInteger(kind)) => f.write_str(kind.name()),
             Ok(TypeDef::Pointer(pointee)) => {
                 f.write_str("*")?;
@@ -368,6 +377,7 @@ impl TypeContext {
             TypeDef::Void
             | TypeDef::I32
             | TypeDef::F32
+            | TypeDef::F64
             | TypeDef::CInteger(_)
             | TypeDef::Vector(_)
             | TypeDef::Mask(_) => Ok(()),
@@ -539,6 +549,7 @@ impl DataLayout {
                 size: self.scalar_size,
                 align: self.scalar_align,
             }),
+            Ok(TypeDef::F64) => Ok(ObjectLayout::new(8, 8)),
             Ok(TypeDef::CInteger(kind)) => Ok(self.c_integer_layout(*kind)),
             Ok(TypeDef::Pointer(_)) => Ok(ObjectLayout {
                 size: self.pointer_size,

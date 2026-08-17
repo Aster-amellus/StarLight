@@ -300,7 +300,9 @@ fn scev_value_from_operand(operand: &Operand) -> Option<ScevValue> {
             | Place::Index { .. }
             | Place::PointerIndex { .. } => None,
         },
-        Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) => None,
+        Operand::Const(ConstValue::F32(_) | ConstValue::F64(_) | ConstValue::Integer { .. }) => {
+            None
+        }
     }
 }
 
@@ -311,7 +313,7 @@ fn operand_is_local(operand: &Operand, local: LocalId) -> bool {
 fn operand_i32_const(operand: &Operand) -> Option<i32> {
     match operand {
         Operand::Const(ConstValue::I32(value)) => Some(*value),
-        Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. })
+        Operand::Const(ConstValue::F32(_) | ConstValue::F64(_) | ConstValue::Integer { .. })
         | Operand::Copy(_)
         | Operand::Move(_) => None,
     }

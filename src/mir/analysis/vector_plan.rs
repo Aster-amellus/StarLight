@@ -790,6 +790,9 @@ fn require_i32_operand(
         Operand::Const(ConstValue::F32(_)) => Err(VectorPlanRejectReason::UnsupportedElementType {
             element: ScalarType::F32,
         }),
+        Operand::Const(ConstValue::F64(_)) => Err(VectorPlanRejectReason::UnsupportedElementType {
+            element: ScalarType::F64,
+        }),
         Operand::Const(ConstValue::Integer { ty, .. }) => {
             Err(VectorPlanRejectReason::UnsupportedElementType { element: *ty })
         }
@@ -817,7 +820,9 @@ fn scalar_type_of_place(function: &MirFunction, place: &Place) -> Option<ScalarT
         }
         Place::Deref(local) => match function.locals.get(*local)?.ty {
             MirType::Pointer { pointee } => Some(pointee),
-            MirType::Void | MirType::I32 | MirType::F32 | MirType::CInteger(_) => None,
+            MirType::Void | MirType::I32 | MirType::F32 | MirType::F64 | MirType::CInteger(_) => {
+                None
+            }
             MirType::Vector(_) | MirType::Mask(_) => None,
         },
         Place::Index { element, .. } => Some(*element),
@@ -830,7 +835,8 @@ fn operand_is_i32(function: &MirFunction, operand: &Operand) -> bool {
     match operand {
         Operand::Const(ConstValue::I32(_)) => true,
         Operand::Copy(place) => scalar_type_of_place(function, place) == Some(ScalarType::I32),
-        Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) | Operand::Move(_) => false,
+        Operand::Const(ConstValue::F32(_) | ConstValue::F64(_) | ConstValue::Integer { .. })
+        | Operand::Move(_) => false,
     }
 }
 

@@ -431,6 +431,7 @@ fn word_text(word: u32, scalar: ScalarType) -> String {
     match scalar {
         ScalarType::I32 => ConstValue::I32(word as i32).dump(),
         ScalarType::F32 => ConstValue::F32(word).dump(),
+        ScalarType::F64 => ConstValue::F64(u64::from(word)).dump(),
         ScalarType::CInteger(_) => ConstValue::I32(word as i32).dump(),
     }
 }

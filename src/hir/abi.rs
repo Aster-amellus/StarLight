@@ -168,6 +168,15 @@ fn classify_scalar(ty: HirType, data_model: &TargetDataModel) -> Result<ScalarAb
             signed: None,
             extension: AbiExtension::None,
         }),
+        HirType::F64 => Ok(ScalarAbi {
+            class: ScalarAbiClass::Float,
+            source: ty,
+            source_bits,
+            size: layout.size,
+            align: layout.align,
+            signed: None,
+            extension: AbiExtension::None,
+        }),
         HirType::CInteger(kind) => {
             let signed = c_integer_signed(kind);
             Ok(integer_abi(
@@ -206,6 +215,7 @@ fn classify_type_id_scalar(
         TypeDef::Void => Ok(None),
         TypeDef::I32 | TypeDef::Enum(_) => Ok(Some(classify_scalar(HirType::I32, data_model)?)),
         TypeDef::F32 => Ok(Some(classify_scalar(HirType::F32, data_model)?)),
+        TypeDef::F64 => Ok(Some(classify_scalar(HirType::F64, data_model)?)),
         TypeDef::CInteger(kind) => Ok(Some(classify_scalar(HirType::CInteger(*kind), data_model)?)),
         TypeDef::Pointer(_) => Ok(Some(classify_scalar(
             HirType::Pointer {
@@ -228,6 +238,7 @@ fn classify_type_id_scalar(
 fn scalar_layout(ty: HirType, data_model: &TargetDataModel) -> Result<ObjectLayout, CompileError> {
     match ty {
         HirType::I32 | HirType::F32 => Ok(data_model.data_layout().scalar_layout()),
+        HirType::F64 => Ok(ObjectLayout::new(8, 8)),
         HirType::CInteger(kind) => Ok(data_model.data_layout().c_integer_layout(kind)),
         HirType::Pointer { .. } => Ok(data_model.data_layout().pointer_layout()),
         HirType::Void => Err(CompileError::new("void has no ABI object layout")),

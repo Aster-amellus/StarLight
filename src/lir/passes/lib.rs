@@ -76,7 +76,9 @@ fn rvalue_is_total(rvalue: &LirRvalue) -> bool {
         LirRvalue::Binary { op, rhs, ty, .. } => {
             let rhs_i32 = match rhs {
                 LirOperand::Const(ConstValue::I32(value)) => Some(*value),
-                LirOperand::Const(ConstValue::F32(_) | ConstValue::Integer { .. })
+                LirOperand::Const(
+                    ConstValue::F32(_) | ConstValue::F64(_) | ConstValue::Integer { .. },
+                )
                 | LirOperand::Copy(_)
                 | LirOperand::Move(_) => None,
             };

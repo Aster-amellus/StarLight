@@ -390,12 +390,22 @@ impl Parser {
     }
 
     fn parse_common_c_type_spec(&mut self) -> Result<CommonCTypeSpec, CompileError> {
-        if self.at(&TokenKind::IntKw) && self.next_token_is_c_integer_specifier() {
+        if self.at(&TokenKind::Long) && self.next_token_is(&TokenKind::Double) {
+            self.require_type_feature(TypeFeature::ScalarFloats, "long double type")?;
+            self.advance();
+            self.advance();
+            Err(self.error_at_previous(
+                "long double is not supported for the RV64 LP64D target; use double",
+            ))
+        } else if self.at(&TokenKind::IntKw) && self.next_token_is_c_integer_specifier() {
             self.parse_common_c_integer_type_spec()
         } else if self.eat(&TokenKind::IntKw) {
             Ok(CommonCTypeSpec::Builtin(Type::Int))
         } else if self.eat(&TokenKind::FloatKw) {
             Ok(CommonCTypeSpec::Builtin(Type::Float))
+        } else if self.eat(&TokenKind::Double) {
+            self.require_type_feature(TypeFeature::ScalarFloats, "double type")?;
+            Ok(CommonCTypeSpec::Double)
         } else if self.eat(&TokenKind::Void) {
             Ok(CommonCTypeSpec::Builtin(Type::Void))
         } else if self.current_token_is_c_integer_specifier() {
@@ -1093,6 +1103,7 @@ impl Parser {
         self.at(&TokenKind::Const)
             || self.at(&TokenKind::IntKw)
             || self.at(&TokenKind::FloatKw)
+            || self.at(&TokenKind::Double)
             || self.starts_common_c_decl()
     }
 
@@ -1101,6 +1112,7 @@ impl Parser {
             || self.at(&TokenKind::Struct)
             || self.at(&TokenKind::Union)
             || self.at(&TokenKind::Enum)
+            || self.at(&TokenKind::Double)
             || self.current_token_is_c_integer_specifier()
             || (self.common_c_type_features_enabled()
                 && matches!(
@@ -1118,6 +1130,7 @@ impl Parser {
                     .contains(CommonCFeature::FunctionPointers)
                 || self.type_features.contains(TypeFeature::Aliases)
                 || self.type_features.contains(TypeFeature::ScalarIntegers)
+                || self.type_features.contains(TypeFeature::ScalarFloats)
                 || self
                     .type_features
                     .contains(TypeFeature::RvvVectorIntrinsics))
@@ -1477,6 +1490,7 @@ impl Parser {
         match &token.kind {
             TokenKind::IntKw
             | TokenKind::FloatKw
+            | TokenKind::Double
             | TokenKind::Void
             | TokenKind::Bool
             | TokenKind::Char
@@ -1786,6 +1800,7 @@ impl Parser {
             | TokenKind::DotDotDot
             | TokenKind::IntKw
             | TokenKind::FloatKw
+            | TokenKind::Double
             | TokenKind::Void
             | TokenKind::Bool
             | TokenKind::Char

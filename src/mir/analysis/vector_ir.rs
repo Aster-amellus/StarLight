@@ -713,9 +713,10 @@ impl SlpOperand {
                     start_index: index,
                 })
             }
-            Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) | Operand::Move(_) => {
-                None
-            }
+            Operand::Const(
+                ConstValue::F32(_) | ConstValue::F64(_) | ConstValue::Integer { .. },
+            )
+            | Operand::Move(_) => None,
         }
     }
 

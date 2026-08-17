@@ -480,7 +480,9 @@ impl SsaSccpSolver {
                         .unwrap_or(*default_target);
                     self.mark_executable(target)
                 }
-                SccpValue::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) => false,
+                SccpValue::Const(
+                    ConstValue::F32(_) | ConstValue::F64(_) | ConstValue::Integer { .. },
+                ) => false,
                 SccpValue::Overdefined => {
                     let mut changed = self.mark_executable(*default_target);
                     for case in cases {
@@ -572,6 +574,7 @@ fn initial_zero_sccp_value(ty: &MirType) -> SccpValue {
             SccpValue::Const(ConstValue::zero(crate::hir::ScalarType::CInteger(*kind)))
         }
         MirType::F32 => SccpValue::Const(ConstValue::F32(0.0f32.to_bits())),
+        MirType::F64 => SccpValue::Const(ConstValue::F64(0.0f64.to_bits())),
         MirType::Void | MirType::Pointer { .. } | MirType::Vector(_) | MirType::Mask(_) => {
             SccpValue::Overdefined
         }
@@ -1158,7 +1161,9 @@ fn removable_rvalue(rvalue: &MirSsaRvalue) -> bool {
         } => {
             let rhs_i32 = match rhs {
                 MirSsaOperand::Const(ConstValue::I32(value)) => Some(*value),
-                MirSsaOperand::Const(ConstValue::F32(_) | ConstValue::Integer { .. })
+                MirSsaOperand::Const(
+                    ConstValue::F32(_) | ConstValue::F64(_) | ConstValue::Integer { .. },
+                )
                 | MirSsaOperand::Value(_)
                 | MirSsaOperand::CopyPlace(_)
                 | MirSsaOperand::MovePlace(_) => None,

@@ -113,16 +113,16 @@ pub fn global_bytes(global: &LirGlobal) -> Result<i64, CompileError> {
             .map_err(|_| CompileError::new("global exact layout size overflows i64"));
     }
     match &global.object {
-        Some(object) if matches!(object.element, ScalarType::CInteger(_)) => legacy_object_bytes(
+        Some(object) => legacy_object_bytes(
             object.element_count(),
             i64::try_from(object.element.storage_bytes())
                 .map_err(|_| CompileError::new("global scalar size overflows i64"))?,
         ),
-        Some(object) => legacy_object_bytes(object.element_count(), 4),
         None => Ok(match global.ty {
             MirType::CInteger(kind) => i64::from((kind.bits() + 7) / 8),
             MirType::Void => 0,
             MirType::I32 | MirType::F32 | MirType::Pointer { .. } => 4,
+            MirType::F64 => 8,
             MirType::Vector(_) | MirType::Mask(_) => {
                 return Err(CompileError::new(
                     "vector and predicate globals are not supported",
@@ -138,10 +138,7 @@ pub fn global_align(global: &LirGlobal) -> Result<i64, CompileError> {
             .map_err(|_| CompileError::new("global exact layout alignment overflows i64"));
     }
     if let Some(object) = &global.object {
-        if matches!(object.element, ScalarType::CInteger(_)) {
-            return Ok(scalar_align(object.element));
-        }
-        return Ok(legacy_global_align(global_bytes(global)?));
+        return Ok(scalar_align(object.element));
     }
     Ok(match global.ty {
         MirType::CInteger(kind) => scalar_align(ScalarType::CInteger(kind)),

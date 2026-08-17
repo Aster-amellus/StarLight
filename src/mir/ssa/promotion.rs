@@ -30,6 +30,7 @@ impl SsaLitePlan {
                     local.ty,
                     MirType::I32
                         | MirType::F32
+                        | MirType::F64
                         | MirType::Pointer { .. }
                         | MirType::Vector(_)
                         | MirType::Mask(_)
@@ -87,7 +88,8 @@ fn collect_address_facts(function: &MirFunction) -> AddressFacts {
                 continue;
             };
             if !function.locals.get(*target).is_some_and(|decl| {
-                decl.object.is_none() && matches!(decl.ty, MirType::I32 | MirType::F32)
+                decl.object.is_none()
+                    && matches!(decl.ty, MirType::I32 | MirType::F32 | MirType::F64)
             }) {
                 continue;
             }

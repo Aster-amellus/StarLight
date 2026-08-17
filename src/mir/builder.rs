@@ -791,6 +791,7 @@ impl<'a> FunctionBuilder<'a> {
         let one = match scalar {
             ScalarType::I32 => ConstValue::I32(1),
             ScalarType::F32 => ConstValue::F32(1.0f32.to_bits()),
+            ScalarType::F64 => ConstValue::F64(1.0f64.to_bits()),
             ScalarType::CInteger(_) => ConstValue::Integer {
                 bits: 1,
                 ty: scalar,
@@ -1513,7 +1514,9 @@ fn binary_operand_ty(
     let rhs = rhs
         .scalar()
         .ok_or_else(|| CompileError::new("binary MIR operand must be scalar"))?;
-    if lhs == ScalarType::F32 || rhs == ScalarType::F32 {
+    if lhs == ScalarType::F64 || rhs == ScalarType::F64 {
+        Ok(ScalarType::F64)
+    } else if lhs == ScalarType::F32 || rhs == ScalarType::F32 {
         Ok(ScalarType::F32)
     } else if lhs == rhs {
         Ok(lhs)

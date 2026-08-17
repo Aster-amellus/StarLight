@@ -13,7 +13,7 @@ compiler testcase.sy --emit-ssa -o testcase.ssa
 compiler testcase.sy --emit-lir -o testcase.lir
 compiler testcase.c --language-profile common-c -S -o testcase.s
 compiler testcase.c --language-profile common-c --common-c-features typedefs -S -o testcase.s
-compiler testcase.c --language-profile common-c --type-features aliases --type-spec types.json -S -o testcase.s
+compiler testcase.c --language-profile common-c --type-features aliases,scalar-floats --type-spec types.json -S -o testcase.s
 compiler vector.c --language-profile common-c --type-features scalar-integers,rvv-vector-intrinsics --target rvv10-scalable:128 -S -o vector.s
 ```
 
@@ -43,11 +43,13 @@ Current backend coverage:
   `--language-profile common-c`;
 - `--type-features <csv|all>` and `--type-spec <json-path>`: enable
   source type features and load an executable type specification. The supported
-  gates are `aliases`, `scalar-integers`, and `rvv-vector-intrinsics`; schema v1
-  JSON descriptors configure aliases only. Non-empty type features require
+  gates are `aliases`, `scalar-integers`, `scalar-floats`, and
+  `rvv-vector-intrinsics`; schema v1 JSON descriptors configure aliases only.
+  Non-empty type features require
   `--language-profile common-c`, and a spec containing aliases requires
-  `--type-features aliases`. The compiler validates the feature/spec combination
-  even when the config is built programmatically;
+  `--type-features aliases`. An alias targeting `double` additionally requires
+  `--type-features scalar-floats`. The compiler validates the feature/spec
+  combination even when the config is built programmatically;
 - supported: integer and float globals, local variables, constants, arrays,
   functions, calls, control flow, short-circuit logic, `starttime`/`stoptime`
   lowering, SysY runtime I/O calls, and RV64GC assembly accepted by
@@ -141,7 +143,7 @@ compiler testcase.sy -S -O1 -o testcase.s --dump-before simplify-cfg --dump-afte
 compiler testcase.sy -S -O1 -o testcase.s --print-pass-stats --time-passes
 compiler testcase.c -S -o testcase.s --language-profile common-c
 compiler testcase.c -S -o testcase.s --language-profile common-c --common-c-features typedefs
-compiler testcase.c -S -o testcase.s --language-profile common-c --type-features aliases --type-spec types.json
+compiler testcase.c -S -o testcase.s --language-profile common-c --type-features aliases,scalar-floats --type-spec types.json
 ```
 
 These flags enable verification or print diagnostics to stderr. They do not change the output file.
@@ -156,13 +158,15 @@ contextual typedef name or like a reserved profile keyword:
   "aliases": [
     { "name": "INT", "target": "int", "binding": "contextual" },
     { "name": "REAL", "target": "float", "binding": "contextual" },
+    { "name": "REAL64", "target": "double", "binding": "contextual" },
     { "name": "VOID", "target": "void", "binding": "reserved" }
   ]
 }
 ```
 
-Valid alias targets are `void`, `int`, and `float`. Valid bindings are
-`contextual` and `reserved`. Contextual aliases enter the ordinary typedef
+Valid alias targets are `void`, `int`, `float`, and `double`; a `double` target
+also requires `--type-features scalar-floats`. Valid bindings are `contextual`
+and `reserved`. Contextual aliases enter the ordinary typedef
 namespace and may be shadowed by inner ordinary declarations. Reserved aliases
 may be used as type specifiers but may not be redeclared or reused in other
 identifier positions such as tags, members, enum constants, variables,
@@ -363,6 +367,22 @@ the source of truth for vector width, operations, register model, tail/mask
 policy, ABI, and cost information. Custom predicated descriptors can be
 validated, but compilation rejects them until a matching executable backend
 adapter exists.
+
+### CommonC scalar types
+
+`--type-features scalar-integers,scalar-floats` enables the target's LP64D
+scalar model. The integer spellings are `_Bool`, `char`, signed/unsigned
+`char`, `short`, `int`, `long`, and `long long`, including unsigned variants.
+`double` is IEEE-754 binary64 with 8-byte size/alignment and unsuffixed CommonC
+floating constants have type `double`; `f`/`F` constants remain `float`.
+Arithmetic conversions, arrays, pointers, scalar function arguments/returns,
+integer conversions, 8-byte loads/stores/spills, and the hard-float LP64D ABI
+are lowered through HIR, MIR, LIR, and RV64D machine instructions at O0 and O1.
+
+The target is RV64GC (the standard `G` base includes I, M, A, F, and D, with C
+compression) using LP64D. `long double` and `l`/`L` floating constants are
+rejected explicitly because binary128 storage and ABI lowering are not
+implemented; they are never silently narrowed to `double`.
 
 ### Explicit RVV source subset
 

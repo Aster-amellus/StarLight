@@ -861,6 +861,7 @@ fn local_size(local: &LocalDecl) -> Result<i64, CompileError> {
     Ok(match local.ty {
         MirType::Void => 0,
         MirType::I32 | MirType::F32 => 4,
+        MirType::F64 => 8,
         MirType::CInteger(kind) => (kind.bits() as i64 + 7) / 8,
         MirType::Pointer { .. } => 8,
         MirType::Vector(_) | MirType::Mask(_) => {

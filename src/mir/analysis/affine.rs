@@ -788,7 +788,11 @@ impl AffineMemoryAccess {
         let element = element.or_else(|| match root {
             Place::Deref(pointer) => match function.locals.get(pointer)?.ty {
                 MirType::Pointer { pointee } => Some(pointee),
-                MirType::Void | MirType::I32 | MirType::F32 | MirType::CInteger(_) => None,
+                MirType::Void
+                | MirType::I32
+                | MirType::F32
+                | MirType::F64
+                | MirType::CInteger(_) => None,
                 MirType::Vector(_) | MirType::Mask(_) => None,
             },
             Place::Local(_)
@@ -1123,7 +1127,8 @@ fn flatten_place(
                 return None;
             }
         },
-        Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) | Operand::Move(_) => {
+        Operand::Const(ConstValue::F32(_) | ConstValue::F64(_) | ConstValue::Integer { .. })
+        | Operand::Move(_) => {
             return None;
         }
     };
@@ -1571,9 +1576,10 @@ impl<'a> AffineResolver<'a> {
                 | Place::Index { .. }
                 | Place::PointerIndex { .. } => None,
             },
-            Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) | Operand::Move(_) => {
-                None
-            }
+            Operand::Const(
+                ConstValue::F32(_) | ConstValue::F64(_) | ConstValue::Integer { .. },
+            )
+            | Operand::Move(_) => None,
         }
     }
 
@@ -1691,9 +1697,10 @@ impl<'a> AffineResolver<'a> {
                 | Place::Index { .. }
                 | Place::PointerIndex { .. } => None,
             },
-            Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) | Operand::Move(_) => {
-                None
-            }
+            Operand::Const(
+                ConstValue::F32(_) | ConstValue::F64(_) | ConstValue::Integer { .. },
+            )
+            | Operand::Move(_) => None,
         }
     }
 }

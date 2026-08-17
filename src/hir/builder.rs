@@ -142,6 +142,7 @@ impl HirBuilder {
                 TypeSpecBuiltin::Void => self.type_context.void(),
                 TypeSpecBuiltin::Int => self.type_context.i32(),
                 TypeSpecBuiltin::Float => self.type_context.f32(),
+                TypeSpecBuiltin::Double => self.type_context.f64(),
             };
             if alias.binding() == TypeAliasBinding::Reserved {
                 self.reserved_type_aliases.insert(alias.name().to_string());
@@ -865,6 +866,7 @@ impl HirBuilder {
             TypeDef::Void => Ok(HirType::Void),
             TypeDef::I32 => Ok(HirType::I32),
             TypeDef::F32 => Ok(HirType::F32),
+            TypeDef::F64 => Ok(HirType::F64),
             TypeDef::CInteger(kind) => Ok(HirType::CInteger(*kind)),
             TypeDef::Enum(_) => Ok(HirType::I32),
             TypeDef::Record(_) => Err(CompileError::new(format!(
@@ -885,6 +887,7 @@ impl HirBuilder {
         match self.type_context.def(ty).map_err(type_context_error)? {
             TypeDef::I32 => Ok(ParamSig::scalar(HirType::I32)),
             TypeDef::F32 => Ok(ParamSig::scalar(HirType::F32)),
+            TypeDef::F64 => Ok(ParamSig::scalar(HirType::F64)),
             TypeDef::CInteger(kind) => Ok(ParamSig::scalar(HirType::CInteger(*kind))),
             TypeDef::Enum(_) => Ok(ParamSig::scalar(HirType::I32)),
             TypeDef::Record(_) => Err(CompileError::new(format!(
@@ -908,6 +911,12 @@ impl HirBuilder {
                 TypeDef::F32 => Ok(ParamSig {
                     ty: HirType::Pointer {
                         pointee: ScalarType::F32,
+                    },
+                    array: None,
+                }),
+                TypeDef::F64 => Ok(ParamSig {
+                    ty: HirType::Pointer {
+                        pointee: ScalarType::F64,
                     },
                     array: None,
                 }),
@@ -1361,6 +1370,7 @@ impl HirBuilder {
             ast::CommonCTypeSpec::Builtin(ast::Type::Void) => Ok(self.type_context.void()),
             ast::CommonCTypeSpec::Builtin(ast::Type::Int) => Ok(self.type_context.i32()),
             ast::CommonCTypeSpec::Builtin(ast::Type::Float) => Ok(self.type_context.f32()),
+            ast::CommonCTypeSpec::Double => Ok(self.type_context.f64()),
             ast::CommonCTypeSpec::Integer(kind) => Ok(self.type_context.c_integer(*kind)),
             ast::CommonCTypeSpec::TypedefName(name) => self
                 .lookup_typedef(name)
@@ -1824,6 +1834,7 @@ impl HirBuilder {
         match self.type_context.def(ty).map_err(type_context_error)? {
             TypeDef::I32 => Ok((HirType::I32, None)),
             TypeDef::F32 => Ok((HirType::F32, None)),
+            TypeDef::F64 => Ok((HirType::F64, None)),
             TypeDef::CInteger(kind) => Ok((HirType::CInteger(*kind), None)),
             TypeDef::Enum(_) => Ok((HirType::I32, None)),
             TypeDef::Vector(vector) => Ok((HirType::Vector(*vector), None)),
@@ -1923,6 +1934,7 @@ impl HirBuilder {
             TypeDef::Void
             | TypeDef::I32
             | TypeDef::F32
+            | TypeDef::F64
             | TypeDef::CInteger(_)
             | TypeDef::Enum(_)
             | TypeDef::Vector(_)
@@ -1949,6 +1961,7 @@ impl HirBuilder {
             TypeDef::Void
             | TypeDef::I32
             | TypeDef::F32
+            | TypeDef::F64
             | TypeDef::CInteger(_)
             | TypeDef::Pointer(_)
             | TypeDef::Function { .. }
@@ -1975,6 +1988,7 @@ impl HirBuilder {
                 }
                 TypeDef::I32 => return Ok((ScalarType::I32, dims)),
                 TypeDef::F32 => return Ok((ScalarType::F32, dims)),
+                TypeDef::F64 => return Ok((ScalarType::F64, dims)),
                 TypeDef::CInteger(kind) => return Ok((ScalarType::CInteger(*kind), dims)),
                 TypeDef::Enum(_) => return Ok((ScalarType::I32, dims)),
                 _ => {
@@ -2237,6 +2251,9 @@ impl HirBuilder {
             (HirType::F32, Some(expr)) => Ok(HirStmt::Return(Some(
                 self.build_expr_as(expr, ScalarType::F32)?,
             ))),
+            (HirType::F64, Some(expr)) => Ok(HirStmt::Return(Some(
+                self.build_expr_as(expr, ScalarType::F64)?,
+            ))),
             (HirType::CInteger(kind), Some(expr)) => Ok(HirStmt::Return(Some(
                 self.build_expr_as(expr, ScalarType::CInteger(kind))?,
             ))),
@@ -2282,10 +2299,13 @@ impl HirBuilder {
                     HirExprKind::Const(value),
                 ))
             }
-            ast::Expr::Float(value) => Ok(HirExpr::new(
-                ValueType::Scalar(ScalarType::F32),
-                HirExprKind::Const(ConstValue::F32(parse_float_literal(value)?.to_bits())),
-            )),
+            ast::Expr::Float(value) => {
+                let (ty, value) = self.parse_float_literal(value)?;
+                Ok(HirExpr::new(
+                    ValueType::Scalar(ty),
+                    HirExprKind::Const(value),
+                ))
+            }
             ast::Expr::LValue(lvalue) => {
                 if let Some(value) = self.const_scalar_value(lvalue)? {
                     return Ok(HirExpr::new(
@@ -2434,7 +2454,7 @@ impl HirBuilder {
         } else {
             operand_ty
         };
-        if op == ast::BinaryOp::Rem && operand_ty == ScalarType::F32 {
+        if op == ast::BinaryOp::Rem && matches!(operand_ty, ScalarType::F32 | ScalarType::F64) {
             return Err(CompileError::new("float remainder is not supported"));
         }
         let lhs = self.cast_expr(lhs, operand_ty)?;
@@ -2869,6 +2889,7 @@ impl HirBuilder {
         match self.type_context.def(ty).map_err(type_context_error)? {
             TypeDef::I32 | TypeDef::Enum(_) => Ok(ScalarType::I32),
             TypeDef::F32 => Ok(ScalarType::F32),
+            TypeDef::F64 => Ok(ScalarType::F64),
             TypeDef::CInteger(kind) => Ok(ScalarType::CInteger(*kind)),
             TypeDef::Void
             | TypeDef::Pointer(_)
@@ -2909,7 +2930,7 @@ impl HirBuilder {
                 bits: literal.value as u64,
                 ty,
             },
-            ScalarType::F32 => {
+            ScalarType::F32 | ScalarType::F64 => {
                 return Err(CompileError::new(
                     "internal error: integer literal selected float type",
                 ));
@@ -2918,11 +2939,42 @@ impl HirBuilder {
         Ok((ty, value))
     }
 
+    fn parse_float_literal(&self, text: &str) -> Result<(ScalarType, ConstValue), CompileError> {
+        let (body, suffix) = match text.as_bytes().last().copied() {
+            Some(suffix @ (b'f' | b'F' | b'l' | b'L')) => (&text[..text.len() - 1], Some(suffix)),
+            _ => (text, None),
+        };
+        if matches!(suffix, Some(b'l' | b'L')) {
+            return Err(CompileError::new(
+                "long double literals are not supported for the RV64 LP64D target",
+            ));
+        }
+        if suffix.is_some() && !self.type_features.contains(TypeFeature::ScalarFloats) {
+            return Err(CompileError::new(
+                "floating literal suffix requires type feature 'scalar-floats'",
+            ));
+        }
+        let is_double = suffix.is_none()
+            && self.profile.supports_common_c()
+            && self.type_features.contains(TypeFeature::ScalarFloats);
+        if is_double {
+            Ok((
+                ScalarType::F64,
+                ConstValue::F64(parse_f64_literal(body)?.to_bits()),
+            ))
+        } else {
+            Ok((
+                ScalarType::F32,
+                ConstValue::F32(parse_f32_literal(body)?.to_bits()),
+            ))
+        }
+    }
+
     fn integer_kind(&self, ty: ScalarType) -> Option<CIntegerKind> {
         match ty {
             ScalarType::I32 => Some(CIntegerKind::Int(IntSign::Signed)),
             ScalarType::CInteger(kind) => Some(kind),
-            ScalarType::F32 => None,
+            ScalarType::F32 | ScalarType::F64 => None,
         }
     }
 
@@ -2946,6 +2998,9 @@ impl HirBuilder {
         lhs: ScalarType,
         rhs: ScalarType,
     ) -> Result<ScalarType, CompileError> {
+        if lhs == ScalarType::F64 || rhs == ScalarType::F64 {
+            return Ok(ScalarType::F64);
+        }
         if lhs == ScalarType::F32 || rhs == ScalarType::F32 {
             return Ok(ScalarType::F32);
         }
@@ -3199,6 +3254,7 @@ impl HirBuilder {
         match self.type_context.def(ty).map_err(type_context_error)? {
             TypeDef::I32 | TypeDef::Enum(_) => Ok(PlaceType::Scalar(ScalarType::I32)),
             TypeDef::F32 => Ok(PlaceType::Scalar(ScalarType::F32)),
+            TypeDef::F64 => Ok(PlaceType::Scalar(ScalarType::F64)),
             TypeDef::CInteger(kind) => Ok(PlaceType::Scalar(ScalarType::CInteger(*kind))),
             TypeDef::Vector(vector) => Ok(PlaceType::Vector(*vector)),
             TypeDef::Mask(mask) => Ok(PlaceType::Mask(*mask)),
@@ -3217,6 +3273,10 @@ impl HirBuilder {
                 }),
                 TypeDef::F32 => Ok(PlaceType::Pointer {
                     pointee: ScalarType::F32,
+                    dims: Vec::new(),
+                }),
+                TypeDef::F64 => Ok(PlaceType::Pointer {
+                    pointee: ScalarType::F64,
                     dims: Vec::new(),
                 }),
                 TypeDef::CInteger(kind) => Ok(PlaceType::Pointer {
@@ -3277,6 +3337,7 @@ impl HirBuilder {
             TypeDef::I32 | TypeDef::F32 | TypeDef::Enum(_) => {
                 Ok(self.data_model.data_layout().scalar_layout().size)
             }
+            TypeDef::F64 => Ok(ScalarType::F64.storage_bytes()),
             TypeDef::CInteger(kind) => {
                 Ok(self.data_model.data_layout().c_integer_layout(*kind).size)
             }
@@ -3562,6 +3623,7 @@ impl HirBuilder {
             HirType::Void => Ok(self.type_context.void()),
             HirType::I32 => Ok(self.type_context.i32()),
             HirType::F32 => Ok(self.type_context.f32()),
+            HirType::F64 => Ok(self.type_context.f64()),
             HirType::CInteger(kind) => Ok(self.type_context.c_integer(kind)),
             HirType::Pointer { pointee } => {
                 let pointee = self.scalar_type_id(pointee);
@@ -3578,6 +3640,7 @@ impl HirBuilder {
         match ty {
             ScalarType::I32 => self.type_context.i32(),
             ScalarType::F32 => self.type_context.f32(),
+            ScalarType::F64 => self.type_context.f64(),
             ScalarType::CInteger(kind) => self.type_context.c_integer(kind),
         }
     }
@@ -3994,7 +4057,7 @@ impl HirBuilder {
     }
 
     fn scalar_global_init(&self, value: ConstValue, ty: ScalarType) -> GlobalInit {
-        if matches!(ty, ScalarType::CInteger(_)) {
+        if matches!(ty, ScalarType::CInteger(_) | ScalarType::F64) {
             GlobalInit::ConstBytes(const_value_bytes(value, ty))
         } else {
             GlobalInit::ConstWords(value.to_words(ty))
@@ -4007,7 +4070,7 @@ impl HirBuilder {
         dims: &[usize],
         ty: ScalarType,
     ) -> Result<GlobalInit, CompileError> {
-        if matches!(ty, ScalarType::CInteger(_)) {
+        if matches!(ty, ScalarType::CInteger(_) | ScalarType::F64) {
             Ok(GlobalInit::ConstBytes(
                 self.flatten_const_init_bytes(init, dims, ty)?,
             ))
@@ -4088,7 +4151,7 @@ impl HirBuilder {
     fn eval_const_value(&self, expr: &ast::Expr) -> Result<ConstValue, CompileError> {
         match expr {
             ast::Expr::Int(value) => Ok(self.parse_integer_literal(value)?.1),
-            ast::Expr::Float(value) => Ok(ConstValue::F32(parse_float_literal(value)?.to_bits())),
+            ast::Expr::Float(value) => Ok(self.parse_float_literal(value)?.1),
             ast::Expr::LValue(lvalue)
                 if lvalue.indices.is_empty() && lvalue.projections.is_empty() =>
             {
@@ -4106,6 +4169,7 @@ impl HirBuilder {
                 let value = self.eval_const_value(expr)?;
                 Ok(match (op, value) {
                     (ast::UnaryOp::Pos, ConstValue::F32(bits)) => ConstValue::F32(bits),
+                    (ast::UnaryOp::Pos, ConstValue::F64(bits)) => ConstValue::F64(bits),
                     (ast::UnaryOp::Pos, value) => {
                         value.cast_to(const_integer_promotion(value.ty()))
                     }
@@ -4140,6 +4204,9 @@ impl HirBuilder {
                     (ast::UnaryOp::Neg, ConstValue::F32(bits)) => {
                         ConstValue::F32((-f32::from_bits(bits)).to_bits())
                     }
+                    (ast::UnaryOp::Neg, ConstValue::F64(bits)) => {
+                        ConstValue::F64((-f64::from_bits(bits)).to_bits())
+                    }
                     (ast::UnaryOp::Not, value) => ConstValue::I32(i32::from(!value.is_true())),
                     (ast::UnaryOp::BitNot, ConstValue::I32(value)) => ConstValue::I32(!value),
                     (ast::UnaryOp::BitNot, value @ ConstValue::Integer { ty, .. }) => {
@@ -4147,7 +4214,7 @@ impl HirBuilder {
                         let bits = value.cast_to(ty).to_u64_bits();
                         ConstValue::Integer { bits: !bits, ty }.cast_to(ty)
                     }
-                    (ast::UnaryOp::BitNot, ConstValue::F32(_)) => {
+                    (ast::UnaryOp::BitNot, ConstValue::F32(_) | ConstValue::F64(_)) => {
                         return Err(CompileError::new(
                             "bitwise not requires an integer constant",
                         ));
@@ -4220,7 +4287,7 @@ impl HirBuilder {
     fn eval_const_expr_type(&self, expr: &ast::Expr) -> Result<ScalarType, CompileError> {
         match expr {
             ast::Expr::Int(value) => Ok(self.parse_integer_literal(value)?.0),
-            ast::Expr::Float(_) => Ok(ScalarType::F32),
+            ast::Expr::Float(value) => Ok(self.parse_float_literal(value)?.0),
             ast::Expr::LValue(lvalue)
                 if lvalue.indices.is_empty() && lvalue.projections.is_empty() =>
             {
@@ -4244,15 +4311,15 @@ impl HirBuilder {
                 }
                 ast::UnaryOp::Pos => {
                     let ty = self.eval_const_expr_type(expr)?;
-                    if ty == ScalarType::F32 {
-                        Ok(ScalarType::F32)
+                    if matches!(ty, ScalarType::F32 | ScalarType::F64) {
+                        Ok(ty)
                     } else {
                         Ok(const_integer_promotion(ty))
                     }
                 }
                 ast::UnaryOp::BitNot => {
                     let ty = self.eval_const_expr_type(expr)?;
-                    if ty == ScalarType::F32 {
+                    if matches!(ty, ScalarType::F32 | ScalarType::F64) {
                         return Err(CompileError::new(
                             "bitwise not requires an integer constant",
                         ));
@@ -4261,8 +4328,8 @@ impl HirBuilder {
                 }
                 ast::UnaryOp::Neg => {
                     let ty = self.eval_const_expr_type(expr)?;
-                    if ty == ScalarType::F32 {
-                        Ok(ScalarType::F32)
+                    if matches!(ty, ScalarType::F32 | ScalarType::F64) {
+                        Ok(ty)
                     } else {
                         Ok(const_integer_promotion(ty))
                     }
@@ -4314,7 +4381,7 @@ impl HirBuilder {
                 ConstValue::Integer { .. } => i32::try_from(value.to_i128()).map_err(|_| {
                     CompileError::at(span, "enum value exceeds the current signed int ABI range")
                 }),
-                ConstValue::F32(_) => Err(CompileError::at(
+                ConstValue::F32(_) | ConstValue::F64(_) => Err(CompileError::at(
                     span,
                     "enum value must be an integer constant expression",
                 )),
@@ -4344,10 +4411,9 @@ impl HirBuilder {
                 match self.symbol(id)?.const_value {
                     Some(ConstValue::I32(value)) => Ok(i128::from(value)),
                     Some(value @ ConstValue::Integer { .. }) => Ok(value.to_i128()),
-                    Some(ConstValue::F32(_)) | None => Err(CompileError::new(format!(
-                        "'{}' is not an integer constant",
-                        lvalue.name
-                    ))),
+                    Some(ConstValue::F32(_) | ConstValue::F64(_)) | None => Err(CompileError::new(
+                        format!("'{}' is not an integer constant", lvalue.name),
+                    )),
                 }
             }
             ast::Expr::Unary { op, expr } => {
@@ -4368,7 +4434,7 @@ impl HirBuilder {
             }
             ast::Expr::Cast { target, expr } => {
                 let target = self.explicit_cast_target(target)?;
-                if target == ScalarType::F32 {
+                if matches!(target, ScalarType::F32 | ScalarType::F64) {
                     return Err(CompileError::new(
                         "enum value must be an integer constant expression",
                     ));
@@ -4453,12 +4519,14 @@ impl HirBuilder {
                 Ok(self
                     .symbol(id)?
                     .const_value
-                    .is_some_and(|value| value.ty() == ScalarType::F32))
+                    .is_some_and(|value| matches!(value.ty(), ScalarType::F32 | ScalarType::F64)))
             }
             ast::Expr::Unary { expr, .. } => self.enum_const_expr_contains_float(expr),
-            ast::Expr::Cast { target, expr } => Ok(self.explicit_cast_target(target)?
-                == ScalarType::F32
-                || self.enum_const_expr_contains_float(expr)?),
+            ast::Expr::Cast { target, expr } => Ok(matches!(
+                self.explicit_cast_target(target)?,
+                ScalarType::F32 | ScalarType::F64
+            ) || self
+                .enum_const_expr_contains_float(expr)?),
             ast::Expr::Binary { left, right, .. } => Ok(self
                 .enum_const_expr_contains_float(left)?
                 || self.enum_const_expr_contains_float(right)?),
@@ -4844,7 +4912,7 @@ fn integer_literal_candidates(literal: &ParsedIntegerLiteral) -> Vec<ScalarType>
 fn integer_literal_fits(value: u128, ty: ScalarType) -> bool {
     match ty {
         ScalarType::I32 => value <= i32::MAX as u128,
-        ScalarType::F32 => false,
+        ScalarType::F32 | ScalarType::F64 => false,
         ScalarType::CInteger(kind) if kind.is_signed() => value <= signed_integer_max(kind),
         ScalarType::CInteger(kind) => value <= unsigned_integer_max(kind),
     }
@@ -4868,7 +4936,8 @@ fn eval_const_binary(
     rhs: ConstValue,
     strict_signed_int_overflow: bool,
 ) -> Result<ConstValue, CompileError> {
-    let use_float = lhs.ty() == ScalarType::F32 || rhs.ty() == ScalarType::F32;
+    let use_f64 = lhs.ty() == ScalarType::F64 || rhs.ty() == ScalarType::F64;
+    let use_float = use_f64 || lhs.ty() == ScalarType::F32 || rhs.ty() == ScalarType::F32;
     Ok(match op {
         ast::BinaryOp::Or => ConstValue::I32(i32::from(lhs.is_true() || rhs.is_true())),
         ast::BinaryOp::And => ConstValue::I32(i32::from(lhs.is_true() && rhs.is_true())),
@@ -4883,12 +4952,16 @@ fn eval_const_binary(
                 "bitwise and shift operators require integer constants",
             ));
         }
-        ast::BinaryOp::Eq if use_float => ConstValue::I32(i32::from(lhs.to_f32() == rhs.to_f32())),
-        ast::BinaryOp::Ne if use_float => ConstValue::I32(i32::from(lhs.to_f32() != rhs.to_f32())),
-        ast::BinaryOp::Lt if use_float => ConstValue::I32(i32::from(lhs.to_f32() < rhs.to_f32())),
-        ast::BinaryOp::Le if use_float => ConstValue::I32(i32::from(lhs.to_f32() <= rhs.to_f32())),
-        ast::BinaryOp::Gt if use_float => ConstValue::I32(i32::from(lhs.to_f32() > rhs.to_f32())),
-        ast::BinaryOp::Ge if use_float => ConstValue::I32(i32::from(lhs.to_f32() >= rhs.to_f32())),
+        ast::BinaryOp::Eq if use_float => ConstValue::I32(i32::from(lhs.to_f64() == rhs.to_f64())),
+        ast::BinaryOp::Ne if use_float => ConstValue::I32(i32::from(lhs.to_f64() != rhs.to_f64())),
+        ast::BinaryOp::Lt if use_float => ConstValue::I32(i32::from(lhs.to_f64() < rhs.to_f64())),
+        ast::BinaryOp::Le if use_float => ConstValue::I32(i32::from(lhs.to_f64() <= rhs.to_f64())),
+        ast::BinaryOp::Gt if use_float => ConstValue::I32(i32::from(lhs.to_f64() > rhs.to_f64())),
+        ast::BinaryOp::Ge if use_float => ConstValue::I32(i32::from(lhs.to_f64() >= rhs.to_f64())),
+        ast::BinaryOp::Add if use_f64 => ConstValue::F64((lhs.to_f64() + rhs.to_f64()).to_bits()),
+        ast::BinaryOp::Sub if use_f64 => ConstValue::F64((lhs.to_f64() - rhs.to_f64()).to_bits()),
+        ast::BinaryOp::Mul if use_f64 => ConstValue::F64((lhs.to_f64() * rhs.to_f64()).to_bits()),
+        ast::BinaryOp::Div if use_f64 => ConstValue::F64((lhs.to_f64() / rhs.to_f64()).to_bits()),
         ast::BinaryOp::Add if use_float => ConstValue::F32((lhs.to_f32() + rhs.to_f32()).to_bits()),
         ast::BinaryOp::Sub if use_float => ConstValue::F32((lhs.to_f32() - rhs.to_f32()).to_bits()),
         ast::BinaryOp::Mul if use_float => ConstValue::F32((lhs.to_f32() * rhs.to_f32()).to_bits()),
@@ -5165,7 +5238,8 @@ fn const_binary_arithmetic_type(
     lhs: ScalarType,
     rhs: ScalarType,
 ) -> Result<ScalarType, CompileError> {
-    let has_float = lhs == ScalarType::F32 || rhs == ScalarType::F32;
+    let has_f64 = lhs == ScalarType::F64 || rhs == ScalarType::F64;
+    let has_float = has_f64 || lhs == ScalarType::F32 || rhs == ScalarType::F32;
     Ok(match op {
         ast::BinaryOp::Or
         | ast::BinaryOp::And
@@ -5200,7 +5274,11 @@ fn const_binary_arithmetic_type(
         | ast::BinaryOp::BitOr
         | ast::BinaryOp::BitXor => {
             if has_float {
-                ScalarType::F32
+                if has_f64 {
+                    ScalarType::F64
+                } else {
+                    ScalarType::F32
+                }
             } else {
                 const_usual_arithmetic_type(lhs, rhs)
             }
@@ -5209,7 +5287,9 @@ fn const_binary_arithmetic_type(
 }
 
 fn const_conditional_arithmetic_type(lhs: ScalarType, rhs: ScalarType) -> ScalarType {
-    if lhs == ScalarType::F32 || rhs == ScalarType::F32 {
+    if lhs == ScalarType::F64 || rhs == ScalarType::F64 {
+        ScalarType::F64
+    } else if lhs == ScalarType::F32 || rhs == ScalarType::F32 {
         ScalarType::F32
     } else {
         const_usual_arithmetic_type(lhs, rhs)
@@ -5227,7 +5307,7 @@ fn scalar_integer_kind(ty: ScalarType) -> Option<CIntegerKind> {
     match ty {
         ScalarType::I32 => Some(CIntegerKind::Int(IntSign::Signed)),
         ScalarType::CInteger(kind) => Some(kind),
-        ScalarType::F32 => None,
+        ScalarType::F32 | ScalarType::F64 => None,
     }
 }
 
@@ -5321,17 +5401,38 @@ fn enum_const_overflow() -> CompileError {
     CompileError::new("enum constant expression overflows signed integer range")
 }
 
-fn parse_float_literal(text: &str) -> Result<f32, CompileError> {
+fn parse_f32_literal(text: &str) -> Result<f32, CompileError> {
     let lower = text.to_ascii_lowercase();
     if lower.starts_with("0x") {
-        parse_hex_float_literal(&lower)
+        Ok(f32::from_bits(
+            parse_hex_float_literal_bits(&lower, 24, -126, 127, 127, 149)? as u32,
+        ))
     } else {
         text.parse::<f32>()
             .map_err(|_| CompileError::new(format!("invalid float literal '{text}'")))
     }
 }
 
-fn parse_hex_float_literal(text: &str) -> Result<f32, CompileError> {
+fn parse_f64_literal(text: &str) -> Result<f64, CompileError> {
+    let lower = text.to_ascii_lowercase();
+    if lower.starts_with("0x") {
+        Ok(f64::from_bits(parse_hex_float_literal_bits(
+            &lower, 53, -1022, 1023, 1023, 1074,
+        )?))
+    } else {
+        text.parse::<f64>()
+            .map_err(|_| CompileError::new(format!("invalid double literal '{text}'")))
+    }
+}
+
+fn parse_hex_float_literal_bits(
+    text: &str,
+    precision: usize,
+    min_normal_exponent: i128,
+    max_exponent: i128,
+    exponent_bias: i128,
+    subnormal_shift: i128,
+) -> Result<u64, CompileError> {
     let rest = text
         .strip_prefix("0x")
         .ok_or_else(|| CompileError::new(format!("invalid hexadecimal float literal '{text}'")))?;
@@ -5366,7 +5467,7 @@ fn parse_hex_float_literal(text: &str) -> Result<f32, CompileError> {
         )));
     }
     let Some(first_nonzero) = digits.iter().position(|digit| *digit != 0) else {
-        return Ok(0.0);
+        return Ok(0);
     };
     let digits = &digits[first_nonzero..];
     let first_width = (u8::BITS - digits[0].leading_zeros()) as usize;
@@ -5380,29 +5481,32 @@ fn parse_hex_float_literal(text: &str) -> Result<f32, CompileError> {
 
     // Keep the significand as an exact integer until the final IEEE-754
     // round-to-nearest, ties-to-even step. This avoids an intermediate f64.
-    if top_exponent > 127 {
-        return Ok(f32::INFINITY);
+    let fraction_bits = precision - 1;
+    if top_exponent > max_exponent {
+        return Ok(((max_exponent + exponent_bias + 1) as u64) << fraction_bits);
     }
-    if top_exponent >= -126 {
-        let shift = bit_length as i128 - 24;
+    if top_exponent >= min_normal_exponent {
+        let shift = bit_length as i128 - precision as i128;
         let mut rounded = round_hex_integer(digits, bit_length, shift);
-        if rounded == 1 << 24 {
+        if rounded == 1u64 << precision {
             rounded >>= 1;
             top_exponent += 1;
-            if top_exponent > 127 {
-                return Ok(f32::INFINITY);
+            if top_exponent > max_exponent {
+                return Ok(((max_exponent + exponent_bias + 1) as u64) << fraction_bits);
             }
         }
-        let exponent_bits = ((top_exponent + 127) as u32) << 23;
-        return Ok(f32::from_bits(exponent_bits | (rounded & 0x7f_ffff)));
+        let exponent_bits = ((top_exponent + exponent_bias) as u64) << fraction_bits;
+        return Ok(exponent_bits | (rounded & ((1u64 << fraction_bits) - 1)));
     }
 
-    let shift = binary_exponent.saturating_add(149).saturating_neg();
+    let shift = binary_exponent
+        .saturating_add(subnormal_shift)
+        .saturating_neg();
     let rounded = round_hex_integer(digits, bit_length, shift);
-    if rounded >= 1 << 23 {
-        Ok(f32::from_bits(1 << 23))
+    if rounded >= 1u64 << fraction_bits {
+        Ok(1u64 << fraction_bits)
     } else {
-        Ok(f32::from_bits(rounded))
+        Ok(rounded)
     }
 }
 
@@ -5430,23 +5534,23 @@ fn parse_hex_float_exponent(exponent: &str, literal: &str) -> Result<i128, Compi
     Ok(if negative { -magnitude } else { magnitude })
 }
 
-fn round_hex_integer(digits: &[u8], bit_length: usize, right_shift: i128) -> u32 {
-    // Callers choose the shift so the rounded result occupies at most the 24
-    // bits required by an f32 significand (23 bits for a subnormal).
+fn round_hex_integer(digits: &[u8], bit_length: usize, right_shift: i128) -> u64 {
+    // Callers choose the shift so the rounded result occupies at most the
+    // requested IEEE-754 significand width.
     if right_shift <= 0 {
         let left_shift = (-right_shift) as u32;
         let value = digits
             .iter()
-            .fold(0u32, |value, digit| (value << 4) | u32::from(*digit));
+            .fold(0u64, |value, digit| (value << 4) | u64::from(*digit));
         return value << left_shift;
     }
     if right_shift > bit_length as i128 {
         return 0;
     }
     let right_shift = right_shift as usize;
-    let mut quotient = 0u32;
+    let mut quotient = 0u64;
     for bit in (right_shift..bit_length).rev() {
-        quotient = (quotient << 1) | u32::from(hex_integer_bit(digits, bit));
+        quotient = (quotient << 1) | u64::from(hex_integer_bit(digits, bit));
     }
     let round_bit = right_shift != 0 && hex_integer_bit(digits, right_shift - 1);
     let sticky = right_shift > 1 && any_hex_integer_bits_below(digits, right_shift - 1);

@@ -21,6 +21,7 @@ pub enum TokenKind {
     Enum,
     IntKw,
     FloatKw,
+    Double,
     Void,
     Bool,
     Char,
@@ -156,6 +157,7 @@ impl<'a> Lexer<'a> {
                 "long" if self.profile.supports_common_c() => TokenKind::Long,
                 "int" => TokenKind::IntKw,
                 "float" => TokenKind::FloatKw,
+                "double" if self.profile.supports_common_c() => TokenKind::Double,
                 "void" => TokenKind::Void,
                 "if" => TokenKind::If,
                 "else" => TokenKind::Else,
@@ -304,6 +306,12 @@ impl<'a> Lexer<'a> {
         }
 
         let kind = if is_float {
+            if self.profile.supports_common_c()
+                && self.pos < self.bytes.len()
+                && matches!(self.peek_byte(), b'f' | b'F' | b'l' | b'L')
+            {
+                self.bump_byte();
+            }
             let text = &self.input[start..self.pos];
             TokenKind::Float(text.to_string())
         } else {

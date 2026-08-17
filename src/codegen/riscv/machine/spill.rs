@@ -158,6 +158,7 @@ impl SpillRewriter {
 fn spill_bytes(ty: Option<crate::mir::MirType>) -> i64 {
     match ty {
         Some(crate::mir::MirType::F32) | Some(crate::mir::MirType::I32) => 4,
+        Some(crate::mir::MirType::F64) => 8,
         Some(crate::mir::MirType::CInteger(kind)) => (i64::from(kind.bits()) + 7) / 8,
         Some(crate::mir::MirType::Pointer { .. }) => 8,
         Some(crate::mir::MirType::Void) | None => 8,

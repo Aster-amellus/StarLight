@@ -270,7 +270,7 @@ fn visit_rvalue_places(rvalue: &Rvalue, visit: &mut impl FnMut(&Place)) {
 fn visit_operand_places(operand: &Operand, visit: &mut impl FnMut(&Place)) {
     match operand {
         Operand::Const(ConstValue::I32(_))
-        | Operand::Const(ConstValue::F32(_) | ConstValue::Integer { .. }) => {}
+        | Operand::Const(ConstValue::F32(_) | ConstValue::F64(_) | ConstValue::Integer { .. }) => {}
         Operand::Copy(place) | Operand::Move(place) => visit_place(place, visit),
     }
 }

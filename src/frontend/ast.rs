@@ -58,6 +58,7 @@ pub struct CommonCDecl {
 #[derive(Debug, Clone, PartialEq)]
 pub enum CommonCTypeSpec {
     Builtin(Type),
+    Double,
     Integer(crate::hir::types::CIntegerKind),
     TypedefName(String),
     Record(CommonCRecordSpec),

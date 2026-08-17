@@ -771,6 +771,7 @@ fn rewrite_with_candidate_prefix_offset(
 fn scalar_size_bytes(element: ScalarType) -> i64 {
     match element {
         ScalarType::I32 | ScalarType::F32 => 4,
+        ScalarType::F64 => 8,
         ScalarType::CInteger(kind) => (i64::from(kind.bits()) + 7) / 8,
     }
 }
