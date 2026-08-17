@@ -1554,7 +1554,8 @@ impl Parser {
             self.expect(&TokenKind::RParen)?;
             return Ok(expr);
         }
-        match self.advance().kind.clone() {
+        let token = self.advance().clone();
+        match token.kind {
             TokenKind::Int(value) => Ok(Expr::Int(value)),
             TokenKind::Float(value) => Ok(Expr::Float(value)),
             TokenKind::ReservedTypeAlias(name) => {
@@ -1570,7 +1571,11 @@ impl Parser {
                         }
                     }
                     self.expect(&TokenKind::RParen)?;
-                    Ok(Expr::Call { name, args })
+                    Ok(Expr::Call {
+                        name,
+                        args,
+                        line: token.span.line,
+                    })
                 } else {
                     Ok(Expr::LValue(LValue {
                         name,

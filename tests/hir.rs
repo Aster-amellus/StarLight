@@ -92,10 +92,48 @@ fn types_runtime_calls_and_implicit_timers() {
         }
         "#,
     );
-    assert!(dump.contains("call starttime(i32:0: i32): void"));
+    assert!(dump.contains("call starttime(i32:4: i32): void"));
     assert!(dump.contains("call getarray(a: *i32): i32"));
     assert!(dump.contains("call putarray(i32:2: i32, a: *i32): i32"));
-    assert!(dump.contains("call stoptime(i32:0: i32): void"));
+    assert!(dump.contains("call stoptime(i32:7: i32): void"));
+}
+
+#[test]
+fn rounds_hex_float_literals_directly_to_f32() {
+    let dump = hir_dump(
+        r#"
+        float above_midpoint = 0x1.00000100000001p0;
+        float exact_midpoint = 0x1.000001p0;
+        float min_subnormal = 0x1p-149;
+        float underflow_midpoint = 0x1p-150;
+        float above_underflow_midpoint = 0x1.0000000000001p-150;
+        int main() {
+            float local = 0x1.00000100000001p0;
+            return local == above_midpoint;
+        }
+        "#,
+    );
+    assert!(
+        dump.contains("global var above_midpoint: f32 = f32:0x3f800001"),
+        "{dump}"
+    );
+    assert!(
+        dump.contains("global var exact_midpoint: f32 = f32:0x3f800000"),
+        "{dump}"
+    );
+    assert!(
+        dump.contains("global var min_subnormal: f32 = f32:0x00000001"),
+        "{dump}"
+    );
+    assert!(
+        dump.contains("global var underflow_midpoint: f32 = f32:0x00000000"),
+        "{dump}"
+    );
+    assert!(
+        dump.contains("global var above_underflow_midpoint: f32 = f32:0x00000001"),
+        "{dump}"
+    );
+    assert!(dump.contains("let local: f32 = f32:0x3f800001"), "{dump}");
 }
 
 #[test]

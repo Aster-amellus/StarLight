@@ -2299,7 +2299,7 @@ impl HirBuilder {
                     HirExprKind::Place(place),
                 ))
             }
-            ast::Expr::Call { name, args } => self.build_call(name, args),
+            ast::Expr::Call { name, args, line } => self.build_call(name, args, *line),
             ast::Expr::Unary { op, expr } => self.build_unary(*op, expr),
             ast::Expr::Cast { target, expr } => {
                 let target = self.explicit_cast_target(target)?;
@@ -2592,7 +2592,12 @@ impl HirBuilder {
         ))
     }
 
-    fn build_call(&mut self, name: &str, args: &[ast::Expr]) -> Result<HirExpr, CompileError> {
+    fn build_call(
+        &mut self,
+        name: &str,
+        args: &[ast::Expr],
+        line: usize,
+    ) -> Result<HirExpr, CompileError> {
         if name.starts_with("__riscv_") {
             return self.build_rvv_intrinsic(name, args);
         }
@@ -2613,7 +2618,9 @@ impl HirBuilder {
                     "{name} takes no source arguments"
                 )));
             }
-            actual_args = vec![ast::Expr::Int("0".to_string())];
+            let line = i32::try_from(line)
+                .map_err(|_| CompileError::new("source line number exceeds i32"))?;
+            actual_args = vec![ast::Expr::Int(line.to_string())];
             actual_args.as_slice()
         } else {
             args
@@ -5331,33 +5338,139 @@ fn parse_hex_float_literal(text: &str) -> Result<f32, CompileError> {
     let (significand, exponent) = rest
         .split_once('p')
         .ok_or_else(|| CompileError::new(format!("invalid hexadecimal float literal '{text}'")))?;
-    let exponent = exponent
-        .parse::<i32>()
-        .map_err(|_| CompileError::new(format!("invalid hexadecimal float literal '{text}'")))?;
-    let mut value = 0.0f64;
-    let mut frac_digits = 0i32;
+    let exponent = parse_hex_float_exponent(exponent, text)?;
+    let mut digits = Vec::new();
+    let mut frac_digits = 0usize;
     let mut seen_dot = false;
-    let mut seen_digit = false;
     for ch in significand.chars() {
         if ch == '.' {
+            if seen_dot {
+                return Err(CompileError::new(format!(
+                    "invalid hexadecimal float literal '{text}'"
+                )));
+            }
             seen_dot = true;
             continue;
         }
         let digit = ch.to_digit(16).ok_or_else(|| {
             CompileError::new(format!("invalid hexadecimal float literal '{text}'"))
         })?;
-        seen_digit = true;
-        value = value * 16.0 + f64::from(digit);
+        digits.push(digit as u8);
         if seen_dot {
             frac_digits += 1;
         }
     }
-    if !seen_digit {
+    if digits.is_empty() {
         return Err(CompileError::new(format!(
             "invalid hexadecimal float literal '{text}'"
         )));
     }
-    Ok((value * 2f64.powi(exponent - frac_digits * 4)) as f32)
+    let Some(first_nonzero) = digits.iter().position(|digit| *digit != 0) else {
+        return Ok(0.0);
+    };
+    let digits = &digits[first_nonzero..];
+    let first_width = (u8::BITS - digits[0].leading_zeros()) as usize;
+    let bit_length = (digits.len() - 1)
+        .checked_mul(4)
+        .and_then(|bits| bits.checked_add(first_width))
+        .ok_or_else(|| CompileError::new("hexadecimal float literal is too long"))?;
+    let fractional_bits = (frac_digits as i128).saturating_mul(4);
+    let binary_exponent = exponent.saturating_sub(fractional_bits);
+    let mut top_exponent = binary_exponent.saturating_add(bit_length as i128 - 1);
+
+    // Keep the significand as an exact integer until the final IEEE-754
+    // round-to-nearest, ties-to-even step. This avoids an intermediate f64.
+    if top_exponent > 127 {
+        return Ok(f32::INFINITY);
+    }
+    if top_exponent >= -126 {
+        let shift = bit_length as i128 - 24;
+        let mut rounded = round_hex_integer(digits, bit_length, shift);
+        if rounded == 1 << 24 {
+            rounded >>= 1;
+            top_exponent += 1;
+            if top_exponent > 127 {
+                return Ok(f32::INFINITY);
+            }
+        }
+        let exponent_bits = ((top_exponent + 127) as u32) << 23;
+        return Ok(f32::from_bits(exponent_bits | (rounded & 0x7f_ffff)));
+    }
+
+    let shift = binary_exponent.saturating_add(149).saturating_neg();
+    let rounded = round_hex_integer(digits, bit_length, shift);
+    if rounded >= 1 << 23 {
+        Ok(f32::from_bits(1 << 23))
+    } else {
+        Ok(f32::from_bits(rounded))
+    }
+}
+
+fn parse_hex_float_exponent(exponent: &str, literal: &str) -> Result<i128, CompileError> {
+    let (negative, digits) = match exponent.as_bytes().first() {
+        Some(b'+') => (false, &exponent[1..]),
+        Some(b'-') => (true, &exponent[1..]),
+        Some(_) => (false, exponent),
+        None => {
+            return Err(CompileError::new(format!(
+                "invalid hexadecimal float literal '{literal}'"
+            )));
+        }
+    };
+    if digits.is_empty() || !digits.bytes().all(|digit| digit.is_ascii_digit()) {
+        return Err(CompileError::new(format!(
+            "invalid hexadecimal float literal '{literal}'"
+        )));
+    }
+    let magnitude = digits.bytes().fold(0i128, |value, digit| {
+        value
+            .saturating_mul(10)
+            .saturating_add(i128::from(digit - b'0'))
+    });
+    Ok(if negative { -magnitude } else { magnitude })
+}
+
+fn round_hex_integer(digits: &[u8], bit_length: usize, right_shift: i128) -> u32 {
+    // Callers choose the shift so the rounded result occupies at most the 24
+    // bits required by an f32 significand (23 bits for a subnormal).
+    if right_shift <= 0 {
+        let left_shift = (-right_shift) as u32;
+        let value = digits
+            .iter()
+            .fold(0u32, |value, digit| (value << 4) | u32::from(*digit));
+        return value << left_shift;
+    }
+    if right_shift > bit_length as i128 {
+        return 0;
+    }
+    let right_shift = right_shift as usize;
+    let mut quotient = 0u32;
+    for bit in (right_shift..bit_length).rev() {
+        quotient = (quotient << 1) | u32::from(hex_integer_bit(digits, bit));
+    }
+    let round_bit = right_shift != 0 && hex_integer_bit(digits, right_shift - 1);
+    let sticky = right_shift > 1 && any_hex_integer_bits_below(digits, right_shift - 1);
+    if round_bit && (sticky || quotient & 1 != 0) {
+        quotient += 1;
+    }
+    quotient
+}
+
+fn hex_integer_bit(digits: &[u8], bit: usize) -> bool {
+    let digit = digits[digits.len() - 1 - bit / 4];
+    digit & (1 << (bit % 4)) != 0
+}
+
+fn any_hex_integer_bits_below(digits: &[u8], bit_count: usize) -> bool {
+    let full_digits = bit_count / 4;
+    if digits[digits.len() - full_digits..]
+        .iter()
+        .any(|digit| *digit != 0)
+    {
+        return true;
+    }
+    let remaining = bit_count % 4;
+    remaining != 0 && digits[digits.len() - 1 - full_digits] & ((1 << remaining) - 1) != 0
 }
 
 fn record_word_index(offset: u64) -> Result<usize, CompileError> {

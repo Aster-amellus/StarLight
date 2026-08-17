@@ -305,6 +305,7 @@ pub enum Expr {
     Call {
         name: String,
         args: Vec<Expr>,
+        line: usize,
     },
     Unary {
         op: UnaryOp,

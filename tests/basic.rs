@@ -118,6 +118,39 @@ fn emits_float_operations_and_calls() {
 }
 
 #[test]
+fn emits_exact_hex_float_bits_at_o0_and_o1() {
+    let source = r#"
+        int main() {
+            float value = 0x1.00000100000001p0;
+            putfloat(value);
+            return 0;
+        }
+    "#;
+    for optimize in [false, true] {
+        let asm = match compile_to_asm(source, CompileOptions { optimize }) {
+            Ok(asm) => asm,
+            Err(err) => panic!("{err}"),
+        };
+        assert!(has_li_imm(&asm, 0x3f80_0001), "optimize={optimize}\n{asm}");
+    }
+}
+
+#[test]
+fn emits_timer_call_site_lines_at_o0_and_o1() {
+    let source = "int main() {\n  starttime();\n  stoptime();\n  return 0;\n}";
+    for optimize in [false, true] {
+        let asm = match compile_to_asm(source, CompileOptions { optimize }) {
+            Ok(asm) => asm,
+            Err(err) => panic!("{err}"),
+        };
+        assert!(asm.contains("call _sysy_starttime"), "{asm}");
+        assert!(asm.contains("call _sysy_stoptime"), "{asm}");
+        assert!(has_li_imm(&asm, 2), "optimize={optimize}\n{asm}");
+        assert!(has_li_imm(&asm, 3), "optimize={optimize}\n{asm}");
+    }
+}
+
+#[test]
 fn indexes_pointer_params_by_loaded_pointer() {
     let source = r#"
         int read(int a[]) { return a[1]; }

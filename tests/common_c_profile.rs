@@ -243,8 +243,8 @@ fn switch_break_and_loop_continue_nest_independently() {
 fn common_c_keeps_sysy_timer_rewriting() {
     let hir = common_hir("int main(){ starttime(); stoptime(); return 0; }");
     let dump = hir::dump_hir(&hir);
-    assert!(dump.contains("call starttime(i32:0: i32): void"), "{dump}");
-    assert!(dump.contains("call stoptime(i32:0: i32): void"), "{dump}");
+    assert!(dump.contains("call starttime(i32:1: i32): void"), "{dump}");
+    assert!(dump.contains("call stoptime(i32:1: i32): void"), "{dump}");
 }
 
 fn common_c_semantics_source() -> &'static str {
